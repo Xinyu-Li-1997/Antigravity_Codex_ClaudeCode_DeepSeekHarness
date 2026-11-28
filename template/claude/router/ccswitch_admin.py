@@ -83,6 +83,22 @@ def default_router_port() -> int:
     return 8240 if os.name == "nt" else 8241
 
 
+def _deep_merge_profile_local(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
+    merged: Dict[str, Any] = copy.deepcopy(base)
+
+    def _merge(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+        for k, v in src.items():
+            if k == "schema_version":
+                continue
+            if isinstance(v, dict) and isinstance(dst.get(k), dict):
+                _merge(dst[k], v)
+            else:
+                dst[k] = copy.deepcopy(v)
+
+    _merge(merged, overlay)
+    return merged
+
+
 def _read_fleet_profile_candidate(candidate: Path) -> Optional[Dict[str, Any]]:
     try:
         if not candidate.is_file() or _is_reparse_or_symlink(candidate):
@@ -92,6 +108,14 @@ def _read_fleet_profile_candidate(candidate: Path) -> Optional[Dict[str, Any]]:
             return None
         if "schema_version" in doc and (isinstance(doc["schema_version"], bool) or doc["schema_version"] != 1):
             return None
+        local_cand = candidate.with_name("fleet_profile.local.json")
+        if local_cand.is_file() and not _is_reparse_or_symlink(local_cand):
+            try:
+                local_doc = json.loads(local_cand.read_text(encoding="utf-8-sig"))
+                if isinstance(local_doc, dict):
+                    doc = _deep_merge_profile_local(doc, local_doc)
+            except (OSError, UnicodeError, ValueError, RecursionError):
+                pass
         return doc
     except (OSError, UnicodeError, ValueError, RecursionError):
         return None

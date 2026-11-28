@@ -3523,9 +3523,12 @@ else:
             'max_context_window': 1000000, 'supported_efforts': ['low', 'high', 'max']})
         self.assertEqual(harness._extract_prompt_model_hint('请用 `gpt-6.1-sol` 审查'), 'gpt-6.1-sol')
         self.assertEqual(harness.choose_engine(engines, 'agy', 'role:review', user_prompt='请用 `gpt-6.1-sol` 审查'), 'codex:gpt-6.1-sol')
-        with self.assertRaises(harness.HarnessError) as disabled_prompt_k3:
-            harness.choose_engine(engines, 'agy', 'role:review', user_prompt='让 Kimi 高挡位看看')
-        self.assertEqual(disabled_prompt_k3.exception.status, 'subscription_disabled')
+        disabled_profile = json.loads(json.dumps(harness._fleet_profile()))
+        disabled_profile['subscription_matrix']['models']['k3.1-pro[1m]']['enabled'] = False
+        with patch.object(harness, '_fleet_profile', return_value=disabled_profile):
+            with self.assertRaises(harness.HarnessError) as disabled_prompt_k3:
+                harness.choose_engine(engines, 'agy', 'role:review', user_prompt='让 Kimi 高挡位看看')
+            self.assertEqual(disabled_prompt_k3.exception.status, 'subscription_disabled')
         enabled_profile_head = json.loads(json.dumps(harness._fleet_profile()))
         enabled_profile_head['subscription_matrix']['models']['k3.1-pro[1m]']['enabled'] = True
         with patch.object(harness, '_fleet_profile', return_value=enabled_profile_head):
@@ -3546,10 +3549,11 @@ else:
             self.assertFalse(harness._is_fast_engine_spec(prefix + ':fast'))
             self.assertEqual(harness._per_backend_role_target(prefix, 'fast'), '')
         self.assertEqual(harness.choose_engine(engines, 'agy', 'claude:1m'), 'claude:default')
-        self.assertFalse(harness._is_subscription_enabled('claude', 'k3.1-pro[1m]'))
-        with self.assertRaises(harness.HarnessError) as disabled_k3:
-            harness.resolve_execution_profile(engines, 'claude:k3.1-pro[1m]')
-        self.assertEqual(disabled_k3.exception.status, 'subscription_disabled')
+        with patch.object(harness, '_fleet_profile', return_value=disabled_profile):
+            self.assertFalse(harness._is_subscription_enabled('claude', 'k3.1-pro[1m]'))
+            with self.assertRaises(harness.HarnessError) as disabled_k3:
+                harness.resolve_execution_profile(engines, 'claude:k3.1-pro[1m]')
+            self.assertEqual(disabled_k3.exception.status, 'subscription_disabled')
         enabled_profile = json.loads(json.dumps(harness._fleet_profile()))
         enabled_profile['subscription_matrix']['models']['k3.1-pro[1m]']['enabled'] = True
         (self.root / 'a.py').write_text('x = 1', encoding='utf-8')
@@ -3828,6 +3832,7 @@ else:
             self.assertIn('receipt_location', stream)
         self.assertEqual([stream['headless'] for stream in streams], [False, True])
         args.workflow_goal = '核对接口定义'
+        args.caller = 'antigravity'
         streams, _ = harness._resolve_plan_streams(args, [{'channel': 'native_workflow'}], engines)
         self.assertEqual(streams[0]['subtask'], '核对接口定义')
 
@@ -3843,7 +3848,13 @@ else:
                 stream = plan('cc')
                 self.assertEqual(stream['model_display'], 'inherit -> fixture-sub')
                 self.assertEqual(stream['model'], 'fixture-sub')
-                self.assertEqual(plan('cc', 'native_workflow', '--model', 'fixture-explicit')['model_display'], 'fixture-explicit')
+                self.assertEqual(plan('cc', 'native_subagent', '--model', 'fixture-explicit')['model_display'], 'fixture-explicit')
+                with self.assertRaisesRegex(harness.HarnessError, '不支持原生通道'):
+                    plan('cc', 'native_workflow', '--model', 'fixture-explicit')
+                with self.assertRaisesRegex(harness.HarnessError, '不支持原生通道'):
+                    plan('codex', 'native_swarm')
+                with self.assertRaisesRegex(harness.HarnessError, '不支持原生通道'):
+                    plan('dsh', 'native_subagent')
             with patch.dict(os.environ, {'ANTHROPIC_MODEL': 'fixture-parent'}):
                 self.assertEqual(plan('claude')['model_display'], 'inherit (fixture-parent)')
             agy_home = Path(engines['agy']['config_home'])
@@ -3885,7 +3896,7 @@ else:
             self.assertEqual(caught.exception.status, 'quota_exhausted')
             engines['codex']['available'] = False
             with patch.object(harness, '_active_quota_record', return_value=None):
-                _, unavailable = self.capture(harness.cmd_plan, self.args('plan', *common, '--channel', 'native_swarm',
+                _, unavailable = self.capture(harness.cmd_plan, self.args('plan', *common, '--channel', 'native_subagent',
                     '--target', str(target), '--timeout', '60'))
             self.assertFalse(unavailable['streams'][0]['currently_available'])
             self.assertEqual(unavailable['streams'][0]['unavailable_reason'], 'backend_unavailable')
@@ -4777,7 +4788,8 @@ else:
 
     def test_shard1_f2_subscription_model_case_insensitive_and_1m_suffix(self):
         fp = json.loads(json.dumps(harness._fleet_profile()))
-        fp.setdefault('subscription_matrix', {}).setdefault('models', {})['k3.1-pro'] = {
+        fp.setdefault('subscription_matrix', {}).setdefault('models', {}).pop('k3.1-pro[1m]', None)
+        fp['subscription_matrix']['models']['k3.1-pro'] = {
             'agent': 'claude', 'enabled': False, 'quota_scheme': 'token_plan',
         }
         fp['subscription_matrix']['models']['deepseek-r2-pro'] = {
@@ -8616,6 +8628,101 @@ else:
              patch.object(harness.Path, 'home', return_value=posix_home), \
              patch.object(harness.shutil, 'which', side_effect=lambda cmd, *a, **kw: '/mnt/c/tools/OpenAI/Codex/bin/codex' if cmd == 'codex' else None):
             self.assertIsNone(harness._find_binary('codex'))
+
+    def test_v30_wave2_orthogonal_axes_isolation_routing_batch_gate_and_plan_dir(self):
+        """波次 2 回归：--clean-room 统一注册、隔离兼容自动选路、batch gate 多轮返修、跨端同族告警、调用端隔离默认目录。"""
+        # 1) audit / batch 均接受 --clean-room 参数
+        a_audit = self.args('audit', '--target', '.', '--clean-room')
+        a_batch = self.args('batch', '--clean-room', '--max-rounds', '3')
+        self.assertTrue(a_audit.clean_room)
+        self.assertTrue(a_batch.clean_room)
+        self.assertEqual(a_batch.max_rounds, 3)
+
+        # 2) choose_engine 与 _audit_engines 自动选路按 isolation 过滤不兼容后端
+        engines = self.four_backends()
+        self.assertNotEqual(
+            harness._engine_parts(harness.choose_engine(engines, 'codex', '', '', isolation='clean_room'))[0],
+            'agy',
+        )
+        self.assertNotIn(
+            harness._engine_parts(harness.choose_engine(engines, 'codex', '', '', isolation='hooks_only'))[0],
+            ('agy', 'dsh'),
+        )
+        left_cr, right_cr = harness._audit_engines(
+            engines, True, '', '', False, 'codex', isolation='clean_room',
+        )
+        self.assertNotEqual(harness._engine_parts(left_cr)[0], 'agy')
+        self.assertNotEqual(harness._engine_parts(right_cr)[0], 'agy')
+
+        # 3) _render_plan 显式暴露 AGY 默认 no_skills、DSH no_lifecycle_hooks、外部有头架构排除及跨端同族告警
+        ws = self.root / 'wave2_plan_ws'
+        ws.mkdir()
+        (ws / 'mod.py').write_text('x = 1\n', encoding='utf-8')
+        spec = self.root / 'wave2_same_fam.json'
+        spec.write_text(json.dumps([
+            {'stream_id': 'S1', 'target': str(ws), 'kind': 'review', 'engine': 'claude:deepseek-flash', 'subtask': '审1'},
+            {'stream_id': 'S2', 'target': str(ws), 'kind': 'review', 'engine': 'dsh:deepseek-v4-pro', 'subtask': '审2'},
+            {'stream_id': 'S3', 'target': str(ws), 'kind': 'review', 'engine': 'agy:@review', 'subtask': '审3'},
+        ]), encoding='utf-8')
+        with patch.object(harness, '_args_backends', return_value=engines):
+            rc_p, plan_out = self.capture(harness.cmd_plan, self.args(
+                'plan', '--caller', 'antigravity', '--spec-file', str(spec),
+                '--plan-dir', str(self.root / 'wave2_plans'), '--full-json',
+            ))
+        self.assertEqual(rc_p, 0)
+        self.assertIn('cross_client_same_family_warning', plan_out)
+        self.assertIn('deepseek', plan_out['cross_client_same_family_warning'])
+        md_popup = plan_out['human_popup_markdown']
+        self.assertIn('隔离：no_skills', md_popup)
+        self.assertIn('无生命周期钩子/原生文件沙箱', md_popup)
+        self.assertIn('外部有头由架构排除', md_popup)
+
+        # 4) batch kind=gate 声明 max_rounds > 1 时按轮次返修收敛，并保留顶层 verify 字段与 round_history
+        gate_spec = self.root / 'wave2_gate_loop.json'
+        gate_spec.write_text(json.dumps([{
+            'stream_id': 'G1', 'target': str(ws), 'kind': 'gate', 'engine': 'codex:code',
+            'write_scope': ['mod.py'], 'verify_cmd': 'verify', 'max_rounds': 3, 'subtask': '修复 mod.py',
+        }]), encoding='utf-8')
+        seen_prompts = []
+        verify_codes = iter([1, 0])
+
+        def fake_invoke(spec_s, root_p, prompt_s, *a, **kw):
+            seen_prompts.append(prompt_s)
+            (Path(root_p) / 'mod.py').write_text(f'x = {len(seen_prompts)}\n', encoding='utf-8')
+            return dict(TASK)
+
+        def fake_verify(*a, **kw):
+            rc = next(verify_codes)
+            return subprocess.CompletedProcess([], rc, '' if rc == 0 else 'FAIL: residue > 1e-14', '')
+
+        with patch.object(harness, '_args_backends', return_value=engines), \
+             patch.object(harness, 'invoke_engine', side_effect=fake_invoke), \
+             patch.object(harness, 'run_process', side_effect=fake_verify), \
+             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+            rc_b, b_out = self.capture(harness.cmd_batch, self.args(
+                'batch', '--caller', 'antigravity', '--spec-file', str(gate_spec),
+                '--plan-dir', str(self.root / 'wave2_plans'),
+            ))
+        self.assertEqual(rc_b, 0)
+        g1 = b_out['streams'][0]
+        self.assertEqual(g1['status'], 'ok')
+        self.assertEqual(g1['rounds_used'], 2)
+        self.assertEqual(len(g1['round_history']), 2)
+        self.assertEqual(g1['verify_exit_code'], 0)
+        self.assertIn('residue > 1e-14', seen_prompts[1])
+
+        # 5) 未显式指定 plan_dir 与环境变量时，按 caller 路由至本端状态目录，不给非 AGY 用户生成 .gemini
+        fake_home = self.root / 'caller_iso_home'
+        with patch.dict(os.environ, {}, clear=True), patch.object(harness.Path, 'home', return_value=fake_home):
+            cx_dir = harness.resolve_dispatch_plan_dir(caller='codex')
+            cl_dir = harness.resolve_dispatch_plan_dir(caller='claude')
+            dsh_dir = harness.resolve_dispatch_plan_dir(caller='dsh')
+            agy_dir = harness.resolve_dispatch_plan_dir(caller='antigravity')
+        self.assertIn('.codex', cx_dir.parts)
+        self.assertNotIn('.gemini', cx_dir.parts)
+        self.assertIn('.claude', cl_dir.parts)
+        self.assertIn('.dsh', dsh_dir.parts)
+        self.assertIn('.gemini', agy_dir.parts)
 
 
 if __name__ == '__main__':

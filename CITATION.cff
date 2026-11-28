@@ -10,21 +10,21 @@ url: "https://doi.org/10.5281/zenodo.24293507"
 doi: 10.5281/zenodo.24293507
 license: Apache-2.0
 abstract: >-
-  Shared engineering rules (R0-R11) with client-idiomatic conditional filtering,
-  a unified byte-stable single-entry lifecycle hook dispatcher (uguard_hook.py)
-  that coexists cleanly with same-host native orchestration while hard-guarding
-  workspace write boundaries, external headless dispatches, and completion bills,
-  single-source hardened read-only review subagents, zero-blacklist lexical
-  grounding and document hygiene checks, pre-read sizing and conservative
-  sharding, cross-client coverage verification, deterministic mechanical
-  reconciliation tables, read-only four-client capability evolution probes,
-  on-demand academic writing guides (cae-writing), and an on-demand four-layer
-  acyclic axiom verification machine (cae-axioms: dual-profile Python hard
-  state machine, optional zero-Mathlib Lean 4 kernel audit, and clean-room
-  packet replay) across Google Antigravity, OpenAI Codex, Claude Code, and
-  DeepSeek Harness for scientific computing, CAE, CFD, FEA, numerical PDE
-  solvers, HPC, and high-reliability software engineering, implemented purely on
-  the Python 3.11+ standard library across Windows, WSL2, and Linux.
+  Shared engineering rules (R0-R11) with client-specific conditional filtering,
+  a single-entry lifecycle hook dispatcher (uguard_hook.py) for Antigravity,
+  Codex, and Claude Code paired with native file sandboxing for DeepSeek
+  Harness, single-source hardened read-only review agents, and an offline
+  cross-client verification harness for scientific computing, CAE, CFD, FEA,
+  numerical PDE solvers, HPC, and high-reliability software engineering.
+  Same-host native orchestration runs without redundant ticket friction while
+  workspace write boundaries, compaction recovery, external headless dispatches,
+  pre-read sharding, cross-client coverage checks, mechanical reconciliation,
+  lexical grounding and document hygiene checks, on-demand academic writing
+  guides (cae-writing), and an on-demand four-layer acyclic axiom verification
+  machine (cae-axioms, with dual-profile Python state checks, optional
+  zero-Mathlib Lean 4 kernel replay, and clean-room packet replay) remain
+  deterministically enforced using only the Python 3.11+ standard library across
+  Windows, WSL2, and Linux.
 keywords:
   - scientific-computing
   - computer-aided-engineering

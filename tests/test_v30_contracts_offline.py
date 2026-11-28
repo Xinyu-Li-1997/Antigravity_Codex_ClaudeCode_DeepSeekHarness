@@ -363,8 +363,22 @@ class TestV30ContractsOffline(unittest.TestCase):
             rendered = INSTALLER.render_rules_for_client(raw_rules, client)
             self.assertNotIn("<!-- @client:", rendered, client)
             self.assertNotIn("<!-- @/client -->", rendered, client)
+            self.assertNotIn("移动文件 或执行", rendered, client)
+            self.assertNotIn("。。", rendered, client)
+            self.assertNotIn("；。", rendered, client)
         dsh_rules = INSTALLER.render_rules_for_client(raw_rules, "dsh")
-        for forbidden in ("GOAL_CANCELLED", "CC Switch", ".codex-worktrees", "status_guard.py", "reply_repeat_guard.py", "uguard_hook.py"):
+        for forbidden in (
+            "GOAL_CANCELLED",
+            "CC Switch",
+            ".codex-worktrees",
+            "status_guard.py",
+            "reply_repeat_guard.py",
+            "uguard_hook.py",
+            "readonly-*",
+            "advisory",
+            "read_file",
+            "/goal",
+        ):
             self.assertNotIn(forbidden, dsh_rules, f"DSH 规则不应包含 {forbidden}")
         cx_rules = INSTALLER.render_rules_for_client(raw_rules, "codex")
         self.assertNotIn("GOAL_CANCELLED", cx_rules)
@@ -524,9 +538,13 @@ class TestV30ContractsOffline(unittest.TestCase):
             "template/user-guard/hooks/uguard_hook.py",
             "template/user-guard/rules/AGENTS.md",
             "template/user-guard/skills/fleet-evolve/SKILL.md",
+            "template/user-guard/skills/fleet-evolve/scripts/fleet_state.py",
+            "template/user-guard/skills/cae-harness/SKILL.md",
             "template/user-guard/skills/cae-harness/fleet_profile.json",
             "template/claude/agents/readonly-auditor.md",
+            "template/claude/router/router.py",
             "template/_shared/agents_spec.json",
+            "install.ps1",
         ):
             dst = mini_repo / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -537,6 +555,9 @@ class TestV30ContractsOffline(unittest.TestCase):
             "template/user-guard/rules/AGENTS.md",
             "template/claude/agents/readonly-auditor.md",
             "template/_shared/agents_spec.json",
+            "template/user-guard/skills/fleet-evolve/scripts/fleet_state.py",
+            "template/claude/router/router.py",
+            "install.ps1",
         ):
             target = mini_repo / mutate_rel
             orig_bytes = target.read_bytes()
@@ -544,6 +565,26 @@ class TestV30ContractsOffline(unittest.TestCase):
             mutated_sha = FLEET_STATE._repo_meta(mini_repo)["core_sha256"]
             self.assertNotEqual(mutated_sha, base_sha, f"core_sha256 未覆盖 {mutate_rel}")
             target.write_bytes(orig_bytes)
+
+        # 5) @client 规则标签闭合与未知作用域严格校验；镜像同步保留用户本机 fleet_profile.local.json
+        for bad_tpl in (
+            "<!-- @client:hooks -->unclosed",
+            "stray<!-- @/client -->",
+            "<!-- @client:unknown_client -->x<!-- @/client -->",
+            "<!-- @client:hooks --><!-- @client:codex -->nested<!-- @/client --><!-- @/client -->",
+        ):
+            with self.assertRaises(ValueError, msg=bad_tpl):
+                INSTALLER.render_rules_for_client(bad_tpl, "codex")
+        tpl_dir = self.root / "tpl_preserve"
+        dst_dir = self.root / "dst_preserve"
+        (tpl_dir / "skills" / "cae-harness").mkdir(parents=True)
+        (dst_dir / "skills" / "cae-harness").mkdir(parents=True)
+        (tpl_dir / "skills" / "cae-harness" / "fleet_profile.json").write_text("{}\n", encoding="utf-8")
+        (dst_dir / "skills" / "cae-harness" / "fleet_profile.json").write_text("{}\n", encoding="utf-8")
+        local_user = dst_dir / "skills" / "cae-harness" / "fleet_profile.local.json"
+        local_user.write_text('{"roles":{}}\n', encoding="utf-8")
+        self.assertNotIn(local_user, INSTALLER._stale_mirror_files(tpl_dir, dst_dir))
+        self.assertTrue(INSTALLER.should_ignore_template_item(Path("skills/cae-harness/fleet_profile.local.json")))
 
 
 if __name__ == "__main__":

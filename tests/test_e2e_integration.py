@@ -1829,15 +1829,16 @@ class TestEndToEndIntegration(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             enforce_bytes = hooks_path.read_bytes()
             enforce_doc = json.loads(enforce_bytes)
-            # 切换 advisory -> enforce 时仅更新 policy.json 与 description 标记，hooks 命令串保持字节不变以保护 trusted_hash
+            # 切换 advisory -> enforce 时仅更新 policy.json，hooks.json 整体（含 description 与命令串）保持字节不变
+            self.assertEqual(enforce_bytes, upgraded_bytes)
             self.assertEqual(enforce_doc["hooks"], upgraded)
-            self.assertIn("mode=enforce compact_limit=2", enforce_doc["description"])
+            self.assertNotIn("[user-guard codex-handoff", enforce_doc.get("description", ""))
             self.assertEqual(json.loads(policy_path.read_bytes()), {"mode": "enforce", "compact_limit": 2})
             result = install()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(hooks_path.read_bytes(), enforce_bytes)
             migrated = json.loads(enforce_bytes)
-            migrated["description"] = legacy["description"]
+            migrated["description"] = legacy["description"] + "\n[user-guard codex-handoff v1 mode=enforce compact_limit=2]"
             hooks_path.write_text(json.dumps(migrated), encoding="utf-8")
             result = install()
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1862,7 +1863,7 @@ class TestEndToEndIntegration(unittest.TestCase):
                 "timeout": 15, "statusMessage": "检查回合回执、重复回复与交接状态",
             }
             self.assertEqual(json.loads(disabled_bytes), {
-                **expected_legacy, "description": legacy["description"] + "\n[user-guard codex-handoff v1 mode=off compact_limit=2]",
+                **expected_legacy, "description": legacy["description"],
                 "hooks": {
                     "SessionStart": [{"matcher": "^(compact|resume)$", "hooks": [expected_loader, sibling]}, other_group],
                     "Notification": other_event,
@@ -1875,7 +1876,7 @@ class TestEndToEndIntegration(unittest.TestCase):
             self.assertEqual(hooks_path.read_bytes(), disabled_bytes)
             result = install("--codex-handoff-mode", "advisory")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("mode=advisory compact_limit=2", json.loads(hooks_path.read_bytes())["description"])
+            self.assertNotIn("[user-guard codex-handoff", json.loads(hooks_path.read_bytes()).get("description", ""))
             self.assertEqual(json.loads(policy_path.read_bytes()), {"mode": "advisory", "compact_limit": 2})
 
             for malformed in (b"{bad json", b'{"hooks":{"SessionStart":{}}}', b'{"hooks":{},"hooks":{}}'):

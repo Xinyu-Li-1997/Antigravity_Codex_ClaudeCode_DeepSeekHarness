@@ -890,7 +890,7 @@ def cmd_read_plan(args):
         focus=getattr(args, 'focus', '') or '',
         clean_room=bool(getattr(args, 'clean_room', False)),
     )
-    plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None))
+    plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
     rp_dir = plan_dir / 'read_plans'
     if os.path.lexists(rp_dir) and _is_link(rp_dir):
         raise HarnessError(f'拒绝通过符号链接目录写入阅读计划: {rp_dir}')
@@ -1571,7 +1571,7 @@ def cmd_cross_check(args):
         read_plan=read_plan,
         obligations=obligations,
     )
-    plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None))
+    plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
     rec_dir = plan_dir / 'reconcile'
     if os.path.lexists(rec_dir) and _is_link(rec_dir):
         raise HarnessError(f'拒绝通过符号链接目录写入跨端核对表: {rec_dir}')

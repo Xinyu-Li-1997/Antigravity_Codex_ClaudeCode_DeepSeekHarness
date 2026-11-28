@@ -69,7 +69,7 @@
       "recommended_model_family": "sol",
       "recommended_tier": "high",
       "strengths": "现阶段独立代码与文档审查优先跨客户端调用 Codex gpt-6.2-sol、DeepSeek Harness 内置 DeepSeek-V4-Pro 及 Antigravity carbon 系列（各模型声明窗口集中维护于 subscription_matrix.models；agy:@review 与深度审查默认选低幻觉 carbon，neon 按显式点名或编码角色调用）；常规审查默认走 high 挡以兼顾吞吐与防过度挑刺，命中物理守恒、离散算子、边界条件、并发死锁或权限越界等高危关键词时由 select_task_tier 自动升至 max 挡深审；Claude Code 客户端保留完整的五类生命周期钩子、原生 --json-schema 结构化输出校验及本地 router.py 与 CC Switch 卡片通道，按 subscription_matrix 中已启用的卡片模型参与调度。",
-      "defects_and_mitigations": "Claude Code 当前启用的 DeepSeek 卡片为轻量模型 deepseek-flash[1M]，由脚本硬性拦截其冒充非 fast 审查角色主力；严禁接入第三方 Responses API 协议转换反代，无头只读调用固定附加 --permission-mode dontAsk 以规避 auto 分类器限流报错。"
+      "defects_and_mitigations": "若 Claude Code 启用轻量模型卡片（如 deepseek-flash[1M]），由脚本硬性拦截其冒充非 fast 审查角色主力；严禁接入第三方 Responses API 协议转换反代，无头只读调用固定附加 --permission-mode dontAsk 以规避 auto 分类器限流报错。"
     },
     "fast": {
       "candidates": [
@@ -157,8 +157,7 @@
       "notes": "默认跳过自动委派 ultra 挡位；若在 ~/.codex/agents/<agent>.toml 中显式设置 model，plan 原生解析优先读取该定义；单入口 uguard_hook.py 保持 hooks.json 命令串字节恒定以保护 [hooks.state] 信任哈希。"
     },
     "claude": {
-      "active_card": "DeepSeek",
-      "main_model": "deepseek-flash[1M]",
+      "main_model": "k3.1-pro[1m]",
       "subagent_model": "deepseek-flash",
       "main_tier": "xhigh",
       "context_window": 1048576,
@@ -180,7 +179,7 @@
         "readonly-reader"
       ],
       "hook_protocol": "settings_json_lifecycle",
-      "notes": "当前通过 CC Switch DeepSeek 卡片运行；只读代理通过 disallowedTools 与 permissionMode: dontAsk 实现平台级只读硬化；本机私有选卡可在不进 Git 的 fleet_profile.local.json 覆盖。"
+      "notes": "支持直连官方兼容接口或按需配合 CC Switch 与本地路由切卡；只读代理通过 disallowedTools 与 permissionMode: dontAsk 实现平台级只读硬化；本机私有选卡与个人停用项可在不进 Git 的 fleet_profile.local.json 覆盖。"
     },
     "dsh": {
       "main_model": "deepseek-flash",
@@ -270,11 +269,11 @@
       "router_subagent_model": "deepseek-flash",
       "max_context_tokens": 1048576,
       "auto_compact_window": 754975,
-      "router_card_name": "K3.1主+DS子代理",
+      "router_card_name": "PrimaryRouter",
       "managed_cards": [
         "Kimi",
         "DeepSeek",
-        "K3.1主+DS子代理"
+        "PrimaryRouter"
       ],
       "alias_map": {
         "kimi": "k3.1-pro[1m]",
@@ -789,10 +788,10 @@
       },
       "k3.1-pro[1m]": {
         "agent": "claude",
-        "enabled": false,
+        "enabled": true,
         "quota_scheme": "token_plan",
         "card": "Kimi",
-        "offline_perf_note": "当前在配置中设为停用（enabled: false），全局选路自动跳过；按需开启后可用于 1M 窗口跨文件审查",
+        "offline_perf_note": "支持 1M 窗口跨文件审查，公共基线默认启用；个人按需停用可在本机 fleet_profile.local.json 中覆盖 enabled: false",
         "context_window": 1048576
       },
       "deepseek-v4-pro": {

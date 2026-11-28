@@ -1199,8 +1199,8 @@ class TestCCSwitchAdmin(OfflineSandbox):
         cards = self.cards(db)
         self.assertEqual(cards["Kimi"]["env"]["ANTHROPIC_AUTH_TOKEN"], "tok_kimi_unit_test")
         self.assertEqual(cards["DeepSeek"]["env"]["ANTHROPIC_AUTH_TOKEN"], "tok_ds_unit_test")
-        self.assertEqual(cards["K3.1主+DS子代理"]["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8241")
-        for name in ("Kimi", "DeepSeek", "K3.1主+DS子代理"):
+        self.assertEqual(cards["PrimaryRouter"]["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8241")
+        for name in ("Kimi", "DeepSeek", "PrimaryRouter"):
             self.assertNotIn("CLAUDE_CODE_EFFORT_LEVEL", cards[name]["env"])
         self.assertNotIn("tok_kimi_unit_test", json.dumps(second))
 
@@ -2201,7 +2201,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.assertNotIn("tok_official_test", text)
         self.assertNotIn(str(self.home), text)
         self.assertEqual(self.snapshot(), before)
-        admin.switch_card(db, settings, "K3.1主+DS子代理")
+        admin.switch_card(db, settings, "PrimaryRouter")
         response = mock.MagicMock(status=200)
         response.read.return_value = json.dumps({"ok": True, "port": admin.default_router_port()}).encode()
         response.__enter__.return_value = response
@@ -2211,7 +2211,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
                                                      db, detection=detection, is_sandbox_run=True)
             health.assert_called_once()
             self.assertTrue(report["cc_switch"]["router_health"]["ok"])
-        self.assertEqual(len([card for card in report["cc_switch"]["cards"] if card["name"] in ("Kimi", "DeepSeek", "K3.1主+DS子代理")]), 3)
+        self.assertEqual(len([card for card in report["cc_switch"]["cards"] if card["name"] in ("Kimi", "DeepSeek", "PrimaryRouter")]), 3)
 
     def test_planning_and_probe_preserve_legacy_contracts(self):
         detection = {name: {"native_installed": False, "interop_available": False, "interop_status": "not_detected"}

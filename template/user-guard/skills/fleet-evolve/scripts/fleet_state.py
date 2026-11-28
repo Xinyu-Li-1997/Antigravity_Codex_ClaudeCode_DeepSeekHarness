@@ -230,22 +230,32 @@ def _repo_meta(repo_root: Path) -> Dict[str, str]:
     core_digest = hashlib.sha256()
     core_paths = [
         "install.py",
+        "install.ps1",
+        "install.sh",
         "template/user-guard/plugin.json",
         "template/user-guard/hooks.json",
         "template/user-guard/rules/AGENTS.md",
         "template/user-guard/skills/fleet-evolve/SKILL.md",
+        "template/user-guard/skills/fleet-evolve/scripts/fleet_state.py",
+        "template/user-guard/skills/cae-harness/SKILL.md",
         "template/user-guard/skills/cae-harness/fleet_profile.json",
         "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
+        "template/user-guard/skills/cae-writing/SKILL.md",
+        "template/user-guard/skills/cae-axioms/SKILL.md",
     ]
     for extra_dir, suffixes in (
         (repo_root / "template" / "user-guard" / "hooks", {".py"}),
         (repo_root / "template" / "user-guard" / "hooks" / "_lib", {".py"}),
         (repo_root / "template" / "user-guard" / "agents", {".md"}),
+        (repo_root / "template" / "user-guard" / "skills" / "cae-writing" / "references", {".md"}),
+        (repo_root / "template" / "user-guard" / "skills" / "cae-axioms" / "references", {".md"}),
         (repo_root / "template" / "codex", {".json"}),
         (repo_root / "template" / "codex" / "agents", {".toml"}),
         (repo_root / "template" / "claude", {".json"}),
         (repo_root / "template" / "claude" / "agents", {".md"}),
+        (repo_root / "template" / "claude" / "router", {".py", ".json", ".ps1", ".sh"}),
         (repo_root / "template" / "_shared", {".json", ".md"}),
+        (repo_root / "tests", {".py"}),
     ):
         if extra_dir.is_dir() and not _is_reparse_or_symlink(extra_dir):
             for sub_f in sorted(extra_dir.iterdir()):

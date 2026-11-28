@@ -1705,7 +1705,7 @@ def _effective_isolation(prefix, raw_isolation='', *, clean_room=False):
 def _validate_isolation(prefix, mode, readonly):
     if mode == 'clean_room':
         if not readonly:
-            raise HarnessError('--clean-room 仅支持只读任务，写入任务必须保留全局安全钩子')
+            raise HarnessError('--clean-room 仅支持只读任务，写入任务必须保留安全钩子或原生文件沙箱')
         if prefix == 'agy':
             raise HarnessError('agy 后端不支持剥离全局插件目录，--clean-room 请选用 codex、claude 或 dsh')
     elif mode == 'hooks_only':
@@ -2998,24 +2998,29 @@ def _same_backend_heterogeneous_right(prefix, left_spec, backends, prompt_text='
 
 
 def _audit_engines(backends, dual_blind, left_override, right_override, allow_unconfigured, caller, prompt_text='', *,
-                   ignore_cooldown=False):
+                   ignore_cooldown=False, isolation=''):
     negated = set(_extract_negated_backends(prompt_text))
     pos_backend = _extract_prompt_backend_hint(prompt_text)
     if pos_backend and pos_backend not in negated:
         negated.update(peer for peer in ('agy', 'codex', 'claude', 'dsh') if peer != pos_backend)
     if not left_override and caller == 'caller' and not pos_backend:
         available = [name for name in ('codex', 'agy', 'claude', 'dsh')
-                     if name not in negated and _peer_auto_ready(backends, name, ignore_cooldown=ignore_cooldown)]
+                     if name not in negated
+                     and _isolation_supports_backend(name, isolation)
+                     and _peer_auto_ready(backends, name, ignore_cooldown=ignore_cooldown)]
         if not available:
             if allow_unconfigured:
                 return None, None
+            if isolation:
+                raise HarnessError(f'隔离模式 {isolation} 下未发现兼容且已就绪的后端')
             raise HarnessError('未发现已就绪的 agy、codex、claude 或 dsh 后端')
         left_override = available[0] + ':default'
-    left = choose_engine(backends, caller, left_override, prompt_text, ignore_cooldown=ignore_cooldown)
+    left = choose_engine(backends, caller, left_override, prompt_text, ignore_cooldown=ignore_cooldown, isolation=isolation)
     right = None
     if dual_blind:
         name, _ = _engine_parts(left)
-        candidates = [peer for peer in ('agy', 'codex', 'claude', 'dsh') if peer != name and peer not in negated]
+        candidates = [peer for peer in ('agy', 'codex', 'claude', 'dsh')
+                      if peer != name and peer not in negated and _isolation_supports_backend(peer, isolation)]
         ready_other = next((peer for peer in candidates if _peer_auto_ready(backends, peer, ignore_cooldown=ignore_cooldown)), None)
         if not right_override and ready_other is None:
             same_het = _same_backend_heterogeneous_right(
@@ -3024,11 +3029,13 @@ def _audit_engines(backends, dual_blind, left_override, right_override, allow_un
             if same_het:
                 return left, same_het
         if not right_override and not candidates:
+            if isolation:
+                raise HarnessError(f'隔离模式 {isolation} 下仅有单一兼容后端且无同端异构双模型，请加 --single 或调整 --isolation')
             raise HarnessError('提示词已限定单一候选后端且该端无异构双模型，请加 --single 或允许跨端双路审查')
         other = ready_other or (candidates[0] if candidates else ('agy' if name == 'codex' else 'codex'))
         right_prompt = prompt_text if (right_override or '').strip().lower().startswith('role:') else ''
         right = choose_engine(backends, caller, right_override or other + ':default', right_prompt,
-                              ignore_cooldown=ignore_cooldown)
+                              ignore_cooldown=ignore_cooldown, isolation=isolation)
         if left == right:
             raise HarnessError('双路审查需要两个不同引擎或显式模型')
     return left, right

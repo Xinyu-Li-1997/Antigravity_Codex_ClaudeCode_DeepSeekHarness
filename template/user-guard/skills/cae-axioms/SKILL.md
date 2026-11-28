@@ -71,29 +71,29 @@ description: >
 
 状态机将**核验完备度轴**（`STRUCTURE_ONLY` vs `VERIFIED`）与**目标断言轴**（`NO_T_ASSERTION` vs `T_ASSERTED`）正交分离，对外通过终态严格分为三档：
 
-1. **`STRUCTURE_PASSED`**（`STRUCTURE_ONLY_UNVERIFIED`）：常规离线 `advance` 走完全部关口后的默认终态；报告显著注明未经独立净室复演，绝不输出 `PASSED_ALL_GATES`，`report --require-verified` 硬返退出码 `2`。
-2. **`VERIFIED_NO_T`**（`VERIFIED_NO_T_ASSERTION`）：**缺乏充分证明或有限域穷举证书的通用外生工程案卷最高可达终态**。须通过全单净室 `packet_replay` 逐关一致与盲推比对验签，无未编译 `ast_only` 依赖，不含离线自报探针，且具备当轮实跑探针或真内核编译验签。因仅具有限样本探针（`finite_probe_only` / `falsification_survived_only`）、非充分退出支或内生目标，诚实不对目标 $T$ 下全称肯定断言。
+1. **`STRUCTURE_PASSED`**（`STRUCTURE_ONLY_UNVERIFIED`）：常规离线 `advance` 走完全部关口后的默认终态；报告显著注明未经独立净室复演，绝不输出 `PASSED_ALL_GATES`，`report --require-verified` 硬返退出码 `2`。仅使用 `source_anchor` 或仅安装不支持 `clean_room` 的单端（如仅装 Antigravity）时，最高可达此档。
+2. **`VERIFIED_NO_T`**（`VERIFIED_NO_T_ASSERTION`）：**缺乏充分证明或有限域穷举证书的通用外生工程案卷最高可达终态**。须通过全单净室 `packet_replay` 逐关一致与盲推比对验签，无未编译 `ast_only` 依赖，不含离线自报探针，且具备当轮实跑探针（`--allow-probe-exec`）或真内核编译验签。因仅具有限样本探针（`finite_probe_only` / `falsification_survived_only`）、非充分退出支或内生目标，诚实不对目标 $T$ 下全称肯定断言。
 3. **`VERIFIED_T_ASSERTED`**（有效命题 `effective_claim_status` 为 `PASSED_ALL_GATES`；降格或重构子单的 `original_claim_status` 永久锁为 `ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED`）：全核验闭环叠加外生目标，充分证书必须由 `acceptance_witnesses` 本体承载两类载体之一。其一为 **`exhaustive_domain`**（实跑探针穷举有限可达域 $X_S$ 并锁 `domain_spec_file` 哈希），其二为 **`artifact_bound_lean`**（经真内核编译且绑定被审工件的专属 Lean 定理，禁挂内置 `LogicCore.lean` 元定理或跨槽位借证）。报告逐条披露显式桥接前提集 $B$（含外部账本防篡改留痕假设）。
 
 **双哈希精准失活**：每个锚定文件同时计算 `raw_sha256` 与严格 `\r\n -> \n` 归一化 `normalized_sha256`——带 shebang（`#!`）脚本、含 UTF-8 BOM 文件、`.sh`/`.ps1`/`.bat`/`.cmd`/`.gitattributes`/`.olean` 及 `probe_exec` 目标文件按 `raw_sha256` 判失活，普通文本按 `normalized_sha256` 跨平台稳定比对。`advance`、`export-packet`、`verify-replay` 与 `report` 均现场重算磁盘哈希与前驱摘要链，第 $k$ 关漂移仅精准将 $k$ 及下游（含作为第 $N+1$ 关的 `replay_certificate`）置为 `STALE_INVALIDATED`；若仅第 $N+1$ 关因代码升级失活则回落 `STRUCTURE_PASSED` 以便重导包复演。
 
-**轻量 `packet_replay` 协议（100% 复用 `cae_harness.py --clean-room`）**：
+**轻量 `packet_replay` 协议（复用 `cae_harness.py --clean-room`）**：
 - `export-packet` 输出纯净包目录（`manifest.json` + `blobs/<sha256>`），按单源 Schema 机械剥离主会话自评结论与自评载荷 diff，自动打包全部锚定文件的完整文件 blob、受跟踪文件树路径与哈希清单、基线机械 diff 与 `effective_claim_chain`；
-- 常规推进可离线跑至 `STRUCTURE_PASSED`。需要独立终审封板（`VERIFIED_*`）时，先经 `cae_harness.py plan` 获用户批准，再对独立包目录执行 `cae_harness.py task --clean-room --target <packet_dir> --kind review` 完成 1 次整单汇聚包隔离复演。`cae_harness` 净室镜像与内联会自动识别复演包并完整包含 `manifest.json` 与全部 `blobs/<sha256>`，亦支持 `--stage` 按需单关导包。
-- `verify-replay` 整单升格时强制传入 `--harness-plan-dir` 与 `--generator-session-id`，核验包哈希、文件树与代码版本一致、净室零改动回执、拒 `timeout_salvage`、拒顶层旁路篡改，并与 `cae_harness` 的 `APPROVED` 票据及机械对账账本交叉验签；
+- 常规推进可离线跑至 `STRUCTURE_PASSED`。需要独立终审封板（`VERIFIED_*`）时，须具备支持 `--clean-room` 的兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 无法剥离全局插件，不能升格 `VERIFIED_*`）。先经 `cae_harness.py plan --save-ticket` 生成绑定当前 `packet_sha256` 的 `clean_room` 票据并获批，再对独立包目录执行 `cae_harness.py task --clean-room --target <packet_dir> --kind review --ticket <ID>` 完成整单隔离复演。`cae_harness` 自动识别复演包并包含 `manifest.json` 与全部 `blobs/<sha256>`，也支持 `--stage` 按需单关导包。
+- `verify-replay` 整单升格时强制传入 `--harness-plan-dir` 与 `--generator-session-id`，严格校验包哈希、文件树与代码版本一致、净室零改动回执、拒 `timeout_salvage`、拒顶层旁路篡改，并与 `cae_harness` 精确绑定当前 `packet_sha256` 的 `APPROVED` 票据及含对应 `run_id` 的机械对账账本交叉验签（重导新包后旧目录旧票据绝不复用）；
 - 复演强制采用逐关三值判决（`consistent`、`inconsistent`、`insufficient_context`）与关键剥离字段独立盲推比对（`blind_assertions`），历次尝试记入哈希链 `replay_attempts` 防删改与刷榜（已升格案卷遇 `inconsistent` 立即撤销旧证书）。工具绝不自动执行包内命令，含实跑探针时升格必须传 `--allow-probe-exec` 当轮现场重跑本地案卷已锁定的 `execute: true` 探针。
 
 ### 客观见证与真内核 Lean 4 反空真门禁
 
 每个关口及关键判定项必须绑定客观见证：
-- `source_anchor`：项目内非符号链接文件路径、严格整数起止行号及原文摘录，落盘双哈希与切片哈希；
+- `source_anchor`：项目内非符号链接文件路径、严格整数起止行号及原文摘录，落盘双哈希与切片哈希；仅靠 `source_anchor` 最高止步 `STRUCTURE_PASSED`；
 - `probe_exec`：实时执行（`execute: true`，须传 `--allow-probe-exec`，满足 `VERIFIED_*` 实跑要求）或离线回执锚定（`execute: false`，回执文件必须含可解析且匹配的显式退出码标记 `exit_code`/`return_code`/`rc`，否则报 `PROBE_RECEIPT_MISSING_EXIT_CODE`，且离线自报回执最高封顶 `STRUCTURE_PASSED`）；
 - `lean_theorem`：核验通过的精确模块与 `thmInfo` 定理（真内核模式拦截 `defnInfo` 冒充报 `NOT_A_KERNEL_THEOREM`；未运行 `--run-lean` 标为 `ast_only` 且 `verified: false`，不可充当 `L3`/`S4` 外部执行器锚点，亦不可升格 `VERIFIED_*`）。
 
 Lean 4 反空真门禁实行**静态预检硬短路 + 真内核审计**双层防线：
 1. **词法与静态预检**：拦截全部公理与不安全原语（`sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`partial`、`opaque`、`implemented_by`、`extern`、`csimp`、`initialize`、`builtin_initialize`）。同时禁绝元编程与编译器逃逸指令（`run_cmd`、`run_meta`、`skipKernelTC`、`native_decide`、`ofReduceBool`、`trustCompiler`、`macro`、`elab`、`syntax`、`variable`、`include`）。
 2. **选项白名单与硬短路**：词法级 `set_option` 独占行仅放行 `set_option autoImplicit false`，并禁阴影核心逻辑保留名与零前提构造性 `Nonempty` 缺失。静态预检一旦失败立即短路，绝不启动编译器。
-3. **真内核编译与重放（`--run-lean`）**：先锁验受控驱动 `KernelAudit.lean` 自身 SHA-256，在洁净空临时目录与隔离 `LEAN_PATH` 中以 `Parser.parseHeader` 校验导入白名单，现场编译 `.olean` 并双哈希绑定，随后不启初始化器加载 `.olean` 并运行 `Kernel.Environment.replay`。
+3. **真内核编译与重放（`--run-lean`）**：内置目录真内核校验强制锁定黄金版本前缀 Lean `4.36.x`（版本失配硬报 `GOLDEN_BASELINE_VERSION_MISMATCH`），同时锁验受控驱动 `KernelAudit.lean` SHA-256。驱动在洁净临时目录与隔离 `LEAN_PATH` 中以 `Parser.parseHeader` 校验导入白名单，编译 `.olean` 并双哈希绑定，随后禁初始化器执行 `Kernel.Environment.replay`。
 4. **全常量公理与签名验签**：全常量拦截 `axiomInfo`、`opaqueInfo`、`isUnsafe`、`implemented_by`、`extern`、`csimp`、`initFn`，要求全量 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}`，并核验 `_root_.Nonempty` 精确常量、`LogicCore.ObjectiveRole` 七构造子及 40 条契约定理黄金类型签名。
 
 ## 命令示例
@@ -101,7 +101,7 @@ Lean 4 反空真门禁实行**静态预检硬短路 + 真内核审计**双层防
 将 `AXIOM_GATE` 指向本机已安装的脚本（上游维护指向 `template/user-guard/skills/cae-axioms/scripts/axiom_gate.py`）：
 
 ```powershell
-# 1. 核验纯核 Lean 4 骨架（加 --run-lean 执行真内核校验；Windows 调 WSL2 加 --wsl-lean）
+# 1. 核验纯核 Lean 4 骨架（默认锁 Lean 4.36.x；Windows 调 WSL2 加 --wsl-lean）
 python -B -X utf8 "$AXIOM_GATE" check-lean --profile core --run-lean
 python -B -X utf8 "$AXIOM_GATE" check-lean --profile cae --run-lean
 
@@ -112,7 +112,7 @@ python -B -X utf8 "$AXIOM_GATE" advance --case "<审查单.json>" --stage L0_WEL
 # 3. 根冲突锁定后执行合法出边（可派生子单继承不可变冲突历史与有效命题链）
 python -B -X utf8 "$AXIOM_GATE" resolve --case "<审查单.json>" --action downgrade_claim --new-claim "<新命题>" --stripped-claims "<剥离项>" --emit-downgraded-case "<降格子单.json>" --rationale "<依据>"
 
-# 4. 导出盲包、经 cae_harness --clean-room 复演后验签升格 VERIFIED_NO_T / VERIFIED_T_ASSERTED
+# 4. 导出盲包、经 cae_harness --clean-room（需 codex/claude/dsh 与绑定 packet_sha256 的 APPROVED 票据）复演后验签升格
 python -B -X utf8 "$AXIOM_GATE" export-packet --case "<审查单.json>" --output-dir "<复演包目录>"
 python -B -X utf8 "$AXIOM_GATE" verify-replay --case "<审查单.json>" --packet "<复演包目录>" --receipt "<净室回执.json>" --harness-plan-dir "<状态目录>" --generator-session-id "<主会话ID>" --allow-probe-exec
 

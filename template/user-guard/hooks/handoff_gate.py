@@ -1837,8 +1837,19 @@ def check_pre_tool_use_locked(payload: Dict[str, Any], state_dir: Path,
             ),
         }
 
-    # 2. manage_task / manage_subagents：允许查看或收尾后台任务（不扣减动作预算）
+    # 2. manage_task / manage_subagents：允许查看或收尾后台任务（不扣减动作预算），但拦截 manage_task(send_input) 注入执行
     if tool_name in AGY_INSPECTION_TOOLS:
+        if tool_name == "manage_task" and str(args.get("Action") or args.get("action") or "").strip().lower() == "send_input":
+            stdin_payload = str(args.get("Input") or args.get("input") or "")
+            if _classify_run_command(stdin_payload) == "blocked_always" or phase == "freeze":
+                save_gate_state(state_dir, conversation_id, gate_state)
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"【user-guard 长会话交接门禁 ({phase})】收口期禁止通过 `manage_task(send_input)` 向运行中任务注入新指令或写操作。"
+                        "请仅查看状态、清理任务并整理交接后停机。"
+                    ),
+                }
         if changed or is_image_read:
             save_gate_state(state_dir, conversation_id, gate_state)
         return None
@@ -1858,8 +1869,21 @@ def check_pre_tool_use_locked(payload: Dict[str, Any], state_dir: Path,
             }
         return None
 
-    # 4. write_file / edit_file：交接文档始终放行；非交接修改在 drain 扣减预算，在 freeze 阻断
-    if tool_name in ("write_file", "edit_file"):
+    # 4. write_file / edit_file / apply_patch：交接文档始终放行；非交接修改在 drain 扣减预算，在 freeze 阻断
+    if tool_name in ("write_file", "edit_file", "apply_patch"):
+        if tool_name == "apply_patch":
+            patch_str = str(args.get("patch") or args.get("patch_text") or args.get("input") or args.get("command") or args.get("cmd") or "")
+            base_dir = cwd or (workspace_paths[0] if workspace_paths else "")
+            patch_targets = _codex_handoff_patch_paths(patch_str, str(base_dir or ""))
+            if patch_targets:
+                if boundary_blocked:
+                    if changed:
+                        save_gate_state(state_dir, conversation_id, gate_state)
+                    return None
+                for pt in patch_targets:
+                    _record_handoff_baseline(gate_state, pt, transcript_path)
+                save_gate_state(state_dir, conversation_id, gate_state)
+                return None
         write_arg = str(
             args.get("Path")
             or args.get("path")
@@ -2245,25 +2269,37 @@ def _reconcile_codex_compactions(payload: Dict[str, Any], transcript: Path, stat
         else:
             issues.append("PostCompact 未提供回合标识，无法按回合登记")
 
+    manual_turns = {
+        obs["turn"] for obs in ledger["observations"].values()
+        if obs.get("trigger") == "manual" and obs.get("turn")
+    }
     verified_turns = set()
+    auto_record_count = 0
     unassigned = 0
     for record in ledger["records"].values():
-        if record.get("turn") and record.get("turnSource") == "record":
-            verified_turns.add(record["turn"])
+        rec_turn = record.get("turn")
+        if rec_turn and record.get("turnSource") == "record":
+            verified_turns.add(rec_turn)
+            if rec_turn not in manual_turns:
+                auto_record_count += 1
         else:
             unassigned += 1
-    observed_turns = {observation["turn"] for observation in ledger["observations"].values()}
-    unmatched = observed_turns.difference(verified_turns)
+            auto_record_count += 1
+    observed_auto_turns = {
+        observation["turn"] for observation in ledger["observations"].values()
+        if observation.get("trigger") != "manual" and observation.get("turn")
+    }
+    unmatched = observed_auto_turns.difference(verified_turns)
     # 邻接记录只提供归属线索。它可能来自上一回合或恢复快照，不能证明与 hook 事件相互独立。
     extra = max(0, len(unmatched) - unassigned)
-    record_count = len(ledger["records"])
     if unmatched and unassigned:
         issues.append("部分压缩记录未提供自身回合标识，与 PostCompact 观察可能重合")
-    state["compactionCount"] = record_count + extra
-    state["compactionRecordCount"] = record_count
+    state["manualCompactCount"] = len(manual_turns)
+    state["compactionCount"] = auto_record_count + extra
+    state["compactionRecordCount"] = auto_record_count
     state["compactionFallbackCount"] = extra
     state["compactionIssues"] = issues
-    state["compactionIdentity"] = ("mixed" if record_count and extra else "rollout_record" if record_count
+    state["compactionIdentity"] = ("mixed" if auto_record_count and extra else "rollout_record" if auto_record_count
                                   else "turn_fallback" if extra else "unknown")
 
 
@@ -2320,8 +2356,21 @@ def _codex_tool_kind(payload: Dict[str, Any]) -> Tuple[str, List[Path]]:
             else str(raw_cmd or "")
         )
         return _classify_run_command(cmd_str), []
-    if name in ("apply_patch", "edit", "write"):
-        command = str(args.get("command") or args.get("patch") or args.get("patch_text") or
+    if name == "write_stdin":
+        stdin_str = str(args.get("chars") if args.get("chars") is not None else (args.get("input") or ""))
+        if stdin_str.strip():
+            cls = _classify_run_command(stdin_str)
+            if cls == "blocked_always":
+                return "blocked_always", []
+        return "mutating_other", []
+    if name in ("apply_patch", "edit", "write", "write_file", "edit_file"):
+        if name != "apply_patch":
+            raw_fp = str(args.get("file_path") or args.get("path") or args.get("Path") or args.get("TargetFile") or "").strip()
+            if raw_fp:
+                targets = _claude_handoff_targets([raw_fp], str(payload.get("cwd") or ""))
+                if targets:
+                    return "handoff_document", targets
+        command = str(args.get("command") or args.get("patch") or args.get("patch_text") or args.get("input") or
                       (raw_input if isinstance(raw_input, str) else ""))
         targets = _codex_handoff_patch_paths(command, str(payload.get("cwd") or ""))
         if targets:
@@ -2331,7 +2380,7 @@ def _codex_tool_kind(payload: Dict[str, Any]) -> Tuple[str, List[Path]]:
 
 
 def _reconcile_claude_compactions(payload: Dict[str, Any], transcript: Path, state: Dict[str, Any]) -> None:
-    """增量登记边界；同一边界的 PostCompact / SessionStart 观察只计一次。"""
+    """增量登记边界；同一边界的 PostCompact / SessionStart 观察只计一次，显式 manual 压缩单列不入自动熔断计数。"""
     ledger = state.setdefault("claudeCompactionLedger", {"files": {}, "records": {}, "observations": {}})
     if not isinstance(ledger, dict) or any(not isinstance(ledger.get(key), dict)
                                           for key in ("files", "records", "observations")):
@@ -2341,7 +2390,12 @@ def _reconcile_claude_compactions(payload: Dict[str, Any], transcript: Path, sta
     cursor = ledger["files"].get(path_key, {})
     records = ledger["records"]
     observations = ledger["observations"]
+    manual_records = ledger.setdefault("manualRecords", {})
+    if not isinstance(manual_records, dict):
+        manual_records = {}
+        ledger["manualRecords"] = manual_records
     new_boundaries = []
+    new_manual_boundaries = []
     with transcript.open("rb") as stream:
         stat = os.fstat(stream.fileno())
         identity = [stat.st_dev, stat.st_ino]
@@ -2378,10 +2432,18 @@ def _reconcile_claude_compactions(payload: Dict[str, Any], transcript: Path, sta
             occurrence = cursor["occurrences"].get(digest, 0) + 1
             cursor["occurrences"][digest] = occurrence
             key = str(entry.get("uuid") or entry.get("id") or f"{digest}:{occurrence}")
-            if key not in records:
-                records[key] = {"path": str(transcript), "offset": row_offset}
-                new_boundaries.append(key)
+            cmeta = entry.get("compactMetadata") if isinstance(entry.get("compactMetadata"), dict) else {}
+            is_manual_entry = str(entry.get("trigger") or cmeta.get("trigger") or "").strip().lower() == "manual"
+            if is_manual_entry:
+                if key not in manual_records:
+                    manual_records[key] = {"path": str(transcript), "offset": row_offset}
+                    new_manual_boundaries.append(key)
+            else:
+                if key not in records:
+                    records[key] = {"path": str(transcript), "offset": row_offset}
+                    new_boundaries.append(key)
             cursor["latestBoundary"] = key
+            cursor["latestBoundaryManual"] = is_manual_entry
         offset = stream.tell()
         stream.seek(max(0, offset - 128))
         anchor = hashlib.sha256(stream.read(min(128, offset))).hexdigest()
@@ -2394,11 +2456,39 @@ def _reconcile_claude_compactions(payload: Dict[str, Any], transcript: Path, sta
     for pending_key, boundary in zip(pending, new_boundaries):
         observations[pending_key] = boundary
     event = payload["hook_event_name"]
+    payload_trigger = str(payload.get("trigger") or "").strip().lower()
     if event == "PostCompact" or (event == "SessionStart" and payload.get("source") == "compact"):
-        latest = cursor.get("latestBoundary", "")
-        observation_key = latest or str(payload.get("compact_id") or payload.get("event_id") or "pending_snapshot")
-        observations.setdefault(observation_key, latest)
+        if payload_trigger == "manual":
+            m_key = str(payload.get("compact_id") or payload.get("event_id") or cursor.get("latestBoundary") or f"manual:{len(manual_records) + 1}")
+            manual_records.setdefault(m_key, {"path": str(transcript), "source": event})
+        else:
+            explicit_id = str(payload.get("compact_id") or payload.get("event_id") or "").strip()
+            latest = cursor.get("latestBoundary", "")
+            last_obs_offset = cursor.get("lastCompactObsOffset")
+            transcript_advanced = isinstance(last_obs_offset, int) and offset > last_obs_offset
+            if explicit_id:
+                if latest and new_boundaries and not cursor.get("latestBoundaryManual"):
+                    observations.setdefault(latest, latest)
+                else:
+                    observations.setdefault(explicit_id, "")
+            elif latest and not cursor.get("latestBoundaryManual"):
+                if new_boundaries or event == "SessionStart" or latest not in observations or not transcript_advanced:
+                    observations.setdefault(latest, latest)
+                else:
+                    # 轨迹自上次压缩后已有新对话推进，本次新 PostCompact 抢先到达（新边界尚未刷盘），分配独立待绑定槽防漏计
+                    pending_seq = sum(1 for k in observations if k.startswith("pending_snapshot"))
+                    obs_key = "pending_snapshot" if pending_seq == 0 else f"pending_snapshot:{pending_seq + 1}"
+                    observations.setdefault(obs_key, "")
+            elif not latest:
+                if event == "PostCompact" and transcript_advanced:
+                    pending_seq = sum(1 for k in observations if k.startswith("pending_snapshot"))
+                    obs_key = "pending_snapshot" if pending_seq == 0 else f"pending_snapshot:{pending_seq + 1}"
+                    observations.setdefault(obs_key, "")
+                elif not any(not v for v in observations.values()):
+                    observations.setdefault("pending_snapshot", "")
+            cursor["lastCompactObsOffset"] = offset
     fallback = sum(not value for value in observations.values())
+    state["manualCompactCount"] = len(manual_records)
     state["compactionCount"] = max(state.get("compactionCount", 0), len(records) + fallback)
     state.update(compactionRecordCount=len(records), compactionFallbackCount=fallback,
                  compactionIssues=issues, compactionIdentity="claude_boundary" if records else "hook_snapshot")

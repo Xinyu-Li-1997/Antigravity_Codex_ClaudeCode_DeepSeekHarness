@@ -2864,11 +2864,43 @@ def _ast_workflow_tool_arguments(node, bindings):
         return None
     if len(positions) * len(fields) > _AST_MAX_CANDIDATES:
         return None
+    def _tool_args_from_call(args_tuple: Tuple[Any, ...], kw_dict: _AstDict) -> Any:
+        if len(args_tuple) > 1:
+            return args_tuple[1]
+        if any(k in kw_dict.fields for k in ("args", "Arguments", "arguments")):
+            return _ast_dict_field(kw_dict.fields, ("args", "Arguments", "arguments"))
+        rest = {k: v for k, v in kw_dict.fields.items() if k not in ("name", "tool_name", "ToolName")}
+        if rest:
+            return frozenset((_AstDict(rest),))
+        return frozenset((_AST_DYNAMIC,))
+
     return [
         (args[0] if args else _ast_dict_field(kw.fields, ("name", "tool_name", "ToolName")),
-         args[1] if len(args) > 1 else _ast_dict_field(kw.fields, ("args", "Arguments", "arguments")))
+         _tool_args_from_call(args, kw))
         for args in positions for kw in fields
     ]
+
+
+def _validate_patch_text_boundary(
+    patch_str: str,
+    label_name: str,
+    base_cwd: Optional[str],
+    allowed: List[str],
+    resolved: List[str],
+    allow_temp: bool,
+) -> Optional[Tuple[str, str, str]]:
+    edits = _APPLY_PATCH_HEADER_RE.findall(patch_str)
+    if not edits:
+        return (
+            f"{label_name} 未解析标准补丁头",
+            "<UNPARSED_PATCH>",
+            _compact_snippet(patch_str) if patch_str.strip() else "<EMPTY_PATCH>",
+        )
+    for op, raw_p in edits:
+        cand_p = raw_p.strip()
+        if not cand_p or not _is_write_target_allowed(cand_p, base_cwd, allowed, resolved, allow_temp, from_shell=False):
+            return (f"{label_name} ({op})", cand_p or "<EMPTY_PATCH_PATH>", f"*** {op}: {cand_p}")
+    return None
 
 
 def _scan_workflow_python_code(
@@ -2890,7 +2922,13 @@ def _scan_workflow_python_code(
     if direct_hit:
         return direct_hit
 
-    bindings = {_AST_CWD: frozenset((base_cwd or "",))}
+    _WF_CALL_TOOL_TOKEN = "__wf_builtin_call_tool__"
+    _WF_AGENT_TOKEN = "__wf_builtin_agent__"
+    bindings = {
+        _AST_CWD: frozenset((base_cwd or "",)),
+        "call_tool": frozenset((_WF_CALL_TOOL_TOKEN,)),
+        "agent": frozenset((_WF_AGENT_TOKEN,)),
+    }
 
     def _bad(target) -> bool:
         return _ast_bad_target(target, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp)
@@ -2899,6 +2937,12 @@ def _scan_workflow_python_code(
         for node, bindings in _iter_ast_calls_in_order(tree, bindings):
             fn = node.func
             fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if isinstance(fn, ast.Name) and fn.id in bindings:
+                bound_vals = bindings.get(fn.id, frozenset())
+                if _WF_CALL_TOOL_TOKEN in bound_vals:
+                    fn_name = "call_tool"
+                elif _WF_AGENT_TOKEN in bound_vals:
+                    fn_name = "agent"
             snippet = _compact_snippet(ast.get_source_segment(py_code, node) or "workflow call")
             chdir_hit = _track_ast_chdir(node, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, snippet)
             if chdir_hit:
@@ -2916,7 +2960,7 @@ def _scan_workflow_python_code(
                             continue
                         return "动态工作流 call_tool 工具名无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
                     tname = handoff_gate.AGY_TOOL_ALIASES.get(raw_name, raw_name)
-                    if tname not in (*FILE_MUTATION_TOOLS, "run_command", "run_workflow"):
+                    if tname not in (*FILE_MUTATION_TOOLS, "apply_patch", "run_command", "run_workflow"):
                         continue
                     for params in param_values:
                         if not isinstance(params, _AstDict) or params.uncertain:
@@ -2928,6 +2972,19 @@ def _scan_workflow_python_code(
                             targets = _ast_dict_field(fields, FILE_PATH_KEYS)
                             if _bad(targets):
                                 return f"动态工作流 call_tool({raw_name}) 修改项目外或动态路径", _format_ast_candidates(targets), snippet
+                            continue
+                        if tname == "apply_patch":
+                            patches = _ast_dict_field(fields, ("patch", "patch_text", "input", "command", "cmd"))
+                            for pval in patches:
+                                if not isinstance(pval, str):
+                                    if _AST_DEFINITION in bindings:
+                                        continue
+                                    return "动态工作流 call_tool(apply_patch) 补丁内容无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
+                                phit = _validate_patch_text_boundary(
+                                    pval, f"call_tool({raw_name})", base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp
+                                )
+                                if phit:
+                                    return f"动态工作流 {phit[0]}", phit[1], phit[2]
                             continue
                         cwds = _ast_dict_field(fields, ("Cwd", "cwd"), bindings.get(_AST_CWD, base_cwd or ""))
                         if _bad(cwds):
@@ -2946,7 +3003,9 @@ def _scan_workflow_python_code(
                                 for command in commands:
                                     if not isinstance(command, str):
                                         return "动态工作流 run_command 命令无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
-                                    hit = _detect_command_external_mutation(command, cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp)
+                                    hit = _detect_command_external_mutation(
+                                        command, cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth=depth + 1
+                                    )
                                     if hit:
                                         return f"动态工作流 call_tool(run_command): {hit[0]}", hit[1], hit[2]
                             else:
@@ -4022,13 +4081,17 @@ def _native_dispatch(name: str, args: Dict[str, Any]) -> bool:
 
 
 def _native_call_stream_weight(name: str, args: Any) -> int:
-    if name == "swarm" and isinstance(args, dict):
-        tasks = args.get("tasks") if "tasks" in args else args.get("Tasks")
-        if isinstance(tasks, list) and tasks:
-            return len(tasks)
-        raw_n = args.get("n") if "n" in args else args.get("N")
-        if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0:
-            return raw_n
+    if isinstance(args, dict):
+        if name == "swarm":
+            tasks = args.get("tasks") if "tasks" in args else args.get("Tasks")
+            if isinstance(tasks, list) and tasks:
+                return len(tasks)
+            raw_n = args.get("n") if "n" in args else args.get("N")
+            if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n > 0:
+                return raw_n
+        subagents = args.get("Subagents") if "Subagents" in args else args.get("subagents")
+        if isinstance(subagents, list) and subagents:
+            return len(subagents)
     return 1
 
 
@@ -4408,10 +4471,26 @@ _NATIVE_EXPLICIT_SLASH_RE = re.compile(
 )
 
 
-def _native_readonly(args):
-    kind = str(args.get("TypeName") or args.get("typeName") or args.get("agent_type") or args.get("subagent_type") or "self").strip()
+def _native_readonly_kind(raw_kind: Any) -> bool:
+    kind = str(raw_kind or "self").strip()
     low = kind.lower()
     return low.startswith("readonly-") or low in _NATIVE_READONLY_KINDS
+
+
+def _native_readonly(args):
+    if isinstance(args, dict):
+        subagents = args.get("Subagents") if "Subagents" in args else args.get("subagents")
+        if isinstance(subagents, list) and subagents:
+            return all(
+                isinstance(item, dict)
+                and _native_readonly_kind(
+                    item.get("TypeName") or item.get("typeName") or item.get("agent_type") or item.get("subagent_type")
+                )
+                for item in subagents
+            )
+    return _native_readonly_kind(
+        args.get("TypeName") or args.get("typeName") or args.get("agent_type") or args.get("subagent_type")
+    )
 
 
 def _is_explicit_native_command_turn(payload: Dict[str, Any]) -> bool:
@@ -4867,8 +4946,12 @@ def _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir) ->
                     "【user-guard】通用课题会话无需读取门禁钩子源码自省规则：若后台任务仍在运行，"
                     "直接简短汇报当前进展（如有未汇报重负载完工账单请一并附上成败、Token 与回执文件名）即可结束回合等待自动唤醒。",
                 )
-    command = _extract_native_shell_command(args)
-    shell = tool_name in ("run_command", "Bash", "PowerShell", "exec_command", "bash", "shell", "shell_command")
+    is_task_stdin = (
+        tool_name == "manage_task"
+        and str(args.get("Action") or args.get("action") or "").strip().lower() == "send_input"
+    )
+    command = str(args.get("Input") or args.get("input") or "") if is_task_stdin else _extract_native_shell_command(args)
+    shell = is_task_stdin or tool_name in ("run_command", "Bash", "PowerShell", "exec_command", "bash", "shell", "shell_command")
     heavy_tickets = []
     if shell:
         unpaged_git = _find_unpaged_git_command(command)
@@ -5202,8 +5285,28 @@ def _boundary_lease_scope_key(action_desc: str, ext_target: str, base_cwd: Optio
     return f"dir:{norm_parent}"
 
 
-def _transcript_has_settled_success_since(tp_path: Path, byte_offset: int) -> Tuple[Optional[bool], int]:
-    """检查自 byte_offset 起轨迹中是否出现已成功落地的工具调用结果：返回 (True=已放行成功, False=被拒绝或报错, None=尚无结果), current_size。"""
+def _extract_payload_tool_call_id(payload: Dict[str, Any]) -> str:
+    tc_obj = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    return str(
+        payload.get("tool_use_id")
+        or payload.get("call_id")
+        or payload.get("toolCallId")
+        or tc_obj.get("id")
+        or tc_obj.get("call_id")
+        or tc_obj.get("toolCallId")
+        or ""
+    ).strip()
+
+
+def _transcript_has_settled_success_since(
+    tp_path: Path,
+    byte_offset: int,
+    *,
+    expected_call_id: str = "",
+    expected_tool: str = "",
+    expected_target: str = "",
+) -> Tuple[Optional[bool], int]:
+    """检查自 byte_offset 起轨迹中与待批外部调用绑定的工具结果是否成功落地：禁止无关工具结果误激活租约。"""
     try:
         cur_size = tp_path.stat().st_size
         if cur_size <= byte_offset or byte_offset < 0:
@@ -5213,7 +5316,33 @@ def _transcript_has_settled_success_since(tp_path: Path, byte_offset: int) -> Tu
             chunk = f.read(min(cur_size - byte_offset, 512 * 1024))
     except OSError:
         return None, 0
+    exp_id = str(expected_call_id or "").strip()
+    exp_tool = _native_tool_name(str(expected_tool or "")).lower()
+    exp_norm_target = str(expected_target or "").replace("\\", "/").strip().lower()
+    exp_name_hint = Path(exp_norm_target).name if exp_norm_target and not exp_norm_target.startswith("<") else ""
+
+    def _entry_matches_binding(rec_id: str, rec_tool: str, text_blob: str) -> bool:
+        if exp_id:
+            if rec_id:
+                return rec_id == exp_id
+            # 若待批调用有明确 call_id，则无 ID 条目必须至少命中目标工具或路径特征
+        if rec_tool and exp_tool:
+            r_norm = _native_tool_name(rec_tool).lower()
+            if r_norm != exp_tool:
+                return False
+        if exp_id and not rec_id:
+            if not (rec_tool and exp_tool and _native_tool_name(rec_tool).lower() == exp_tool):
+                return False
+        if not exp_id and not rec_tool:
+            # 无调用 ID 且轨迹结果也未标工具名时，至少要求结果文本或路径上下文含待批目标名，禁止任意无关结果激活租约
+            if exp_name_hint and exp_name_hint not in text_blob.replace("\\", "/").lower():
+                return False
+            if not exp_name_hint:
+                return False
+        return True
+
     saw_outcome: Optional[bool] = None
+    call_id_to_tool: Dict[str, str] = {}
     for raw_line in chunk.splitlines():
         if not raw_line.strip():
             continue
@@ -5224,30 +5353,56 @@ def _transcript_has_settled_success_since(tp_path: Path, byte_offset: int) -> Tu
         if not isinstance(entry, dict):
             continue
         typ = entry.get("type")
+        if typ == "response_item" and isinstance(entry.get("payload"), dict):
+            pl = entry["payload"]
+            if pl.get("type") == "function_call" and pl.get("call_id"):
+                call_id_to_tool[str(pl["call_id"]).strip()] = str(pl.get("name") or "")
+        elif typ == "assistant" and isinstance(entry.get("message"), dict):
+            for blk in entry["message"].get("content") or []:
+                if isinstance(blk, dict) and blk.get("type") == "tool_use" and blk.get("id"):
+                    call_id_to_tool[str(blk["id"]).strip()] = str(blk.get("name") or "")
+        elif typ in ("TOOL_CALL", "TOOL_USE") and entry.get("id"):
+            call_id_to_tool[str(entry["id"]).strip()] = str(entry.get("name") or entry.get("tool_name") or "")
+
         if typ in ("TOOL_RESULT", "TOOL_RESPONSE") or (typ == "GENERIC" and isinstance(entry.get("tool_result"), dict)):
             res_obj = entry.get("tool_result") if isinstance(entry.get("tool_result"), dict) else {}
-            out_txt = str(entry.get("content") or res_obj.get("output") or res_obj.get("error") or "").lower()
+            rec_id = str(entry.get("call_id") or entry.get("tool_use_id") or entry.get("toolCallId") or res_obj.get("call_id") or res_obj.get("toolCallId") or "").strip()
+            rec_tool = str(entry.get("tool_name") or entry.get("name") or res_obj.get("tool_name") or res_obj.get("name") or call_id_to_tool.get(rec_id, "")).strip()
+            out_txt = str(entry.get("content") or res_obj.get("output") or res_obj.get("error") or "")
+            if not _entry_matches_binding(rec_id, rec_tool, out_txt):
+                continue
+            low_txt = out_txt.lower()
             failed = (
                 entry.get("status") == "ERROR"
                 or bool(res_obj.get("error"))
-                or "denied" in out_txt
-                or "rejected" in out_txt
-                or "cancelled" in out_txt
+                or "denied" in low_txt
+                or "rejected" in low_txt
+                or "cancelled" in low_txt
             )
             saw_outcome = not failed
         elif typ == "response_item" and isinstance(entry.get("payload"), dict):
             pl = entry["payload"]
             if pl.get("type") == "function_call_output":
-                out_txt = str(pl.get("output") or "").lower()
-                failed = "denied" in out_txt or "rejected" in out_txt or "permission" in out_txt
+                rec_id = str(pl.get("call_id") or "").strip()
+                rec_tool = str(pl.get("name") or call_id_to_tool.get(rec_id, "")).strip()
+                out_txt = str(pl.get("output") or "")
+                if not _entry_matches_binding(rec_id, rec_tool, out_txt):
+                    continue
+                low_txt = out_txt.lower()
+                failed = "denied" in low_txt or "rejected" in low_txt or "permission" in low_txt
                 saw_outcome = not failed
         elif typ == "user" and isinstance(entry.get("message"), dict):
             blocks = entry["message"].get("content")
             if isinstance(blocks, list):
                 for blk in blocks:
                     if isinstance(blk, dict) and blk.get("type") == "tool_result":
-                        out_txt = str(blk.get("content") or "").lower()
-                        failed = bool(blk.get("is_error")) or "denied" in out_txt or "rejected" in out_txt
+                        rec_id = str(blk.get("tool_use_id") or blk.get("call_id") or "").strip()
+                        rec_tool = str(blk.get("name") or call_id_to_tool.get(rec_id, "")).strip()
+                        out_txt = str(blk.get("content") or "")
+                        if not _entry_matches_binding(rec_id, rec_tool, out_txt):
+                            continue
+                        low_txt = out_txt.lower()
+                        failed = bool(blk.get("is_error")) or "denied" in low_txt or "rejected" in low_txt
                         saw_outcome = not failed
     return saw_outcome, cur_size
 
@@ -5259,8 +5414,11 @@ def _reconcile_and_check_boundary_lease_locked(
     action_desc: str,
     ext_target: str,
     base_cwd: Optional[str],
+    *,
+    call_id: str = "",
+    tool_name: str = "",
 ) -> bool:
-    """在会话状态锁内对账已获用户放行的项目外目录租约；若命中有效租约返回 True（静默放行），否则登记待确认候选并返回 False。"""
+    """在会话状态锁内对账已获用户放行的项目外目录租约；批准证据强绑定至待批工具调用标识与外部目标范围。"""
     if _is_headless_subtask() or not user_words.valid_session_id(sid):
         return False
     tp_str = str(transcript_path_raw or "").strip()
@@ -5281,7 +5439,13 @@ def _reconcile_and_check_boundary_lease_locked(
     pending = state.get("pending") if isinstance(state.get("pending"), dict) else None
     changed = False
     if pending and isinstance(pending.get("scope_key"), str) and isinstance(pending.get("offset"), int):
-        outcome, cur_size = _transcript_has_settled_success_since(tp_path, int(pending["offset"]))
+        outcome, cur_size = _transcript_has_settled_success_since(
+            tp_path,
+            int(pending["offset"]),
+            expected_call_id=str(pending.get("call_id") or ""),
+            expected_tool=str(pending.get("tool_name") or ""),
+            expected_target=str(pending.get("ext_target") or ""),
+        )
         if outcome is True:
             leases[pending["scope_key"]] = now + _BOUNDARY_LEASE_TTL_SEC
             pending = None
@@ -5298,7 +5462,14 @@ def _reconcile_and_check_boundary_lease_locked(
         if changed:
             user_words.atomic_write_json(lease_file, {"leases": leases, "pending": pending})
         return True
-    new_pending = {"scope_key": scope_key, "offset": cur_size, "created_at": now}
+    new_pending = {
+        "scope_key": scope_key,
+        "offset": cur_size,
+        "created_at": now,
+        "call_id": str(call_id or "").strip(),
+        "tool_name": _native_tool_name(str(tool_name or "")),
+        "ext_target": str(ext_target or ""),
+    }
     user_words.atomic_write_json(lease_file, {"leases": leases, "pending": new_pending})
     return False
 
@@ -5385,8 +5556,12 @@ def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
     base_cwd: Optional[str] = None
     boundary: Optional[Dict[str, Any]] = None
     boundary_act_target: Optional[Tuple[str, str]] = None
-    # 分支 0: 项目目录外文件改动硬边界门禁 (R4: 跨表面文件修改工具 / run_command / run_workflow)
-    if tool_name in (*FILE_MUTATION_TOOLS, "run_command", "run_workflow"):
+    # 分支 0: 项目目录外文件改动硬边界门禁 (R4: 跨表面文件修改工具 / apply_patch / run_command / run_workflow / manage_task(send_input))
+    is_task_stdin = (
+        tool_name == "manage_task"
+        and str(args.get("Action") or args.get("action") or "").strip().lower() == "send_input"
+    )
+    if tool_name in (*FILE_MUTATION_TOOLS, "apply_patch", "run_command", "run_workflow") or is_task_stdin:
         proj_keys, allowed_keys, allowed_res_keys, proj_display, base_cwd = _collect_boundary_context(
             payload, state_dir, logs_dir
         )
@@ -5425,6 +5600,37 @@ def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
                     boundary = _build_boundary_violation_response(
                         display_tool, act, write_arg, proj_display, conversation_id, tool_summary=summary_txt
                     )
+            elif tool_name == "apply_patch":
+                patch_text = str(
+                    args.get("patch")
+                    or args.get("patch_text")
+                    or args.get("input")
+                    or args.get("command")
+                    or args.get("cmd")
+                    or ""
+                )
+                patch_hit = _validate_patch_text_boundary(
+                    patch_text, display_tool, base_cwd, allowed_keys, allowed_res_keys, allow_os_temp
+                )
+                if patch_hit:
+                    act_desc, ext_target, clause_snip = patch_hit
+                    boundary_act_target = (act_desc, ext_target)
+                    boundary = _build_boundary_violation_response(
+                        display_tool, act_desc, ext_target, proj_display, conversation_id, snippet=clause_snip
+                    )
+            elif is_task_stdin:
+                stdin_str = str(args.get("Input") or args.get("input") or "")
+                if stdin_str.strip():
+                    ext_hit = _detect_command_external_mutation(
+                        stdin_str, cwd or base_cwd, allowed_keys, allowed_res_keys, allow_os_temp,
+                        allow_dynamic_unresolved=_is_os_sandboxed_headless_subtask(),
+                    )
+                    if ext_hit:
+                        act_desc, ext_target, clause_snip = ext_hit
+                        boundary_act_target = (f"manage_task(send_input): {act_desc}", ext_target)
+                        boundary = _build_boundary_violation_response(
+                            display_tool, boundary_act_target[0], ext_target, proj_display, conversation_id, snippet=clause_snip
+                        )
             elif tool_name == "run_workflow":
                 wf_desc = str(args.get("Description") or args.get("description") or "").strip()
                 wf_hit = _detect_workflow_external_mutation(
@@ -5469,8 +5675,10 @@ def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
                     )
 
     if not user_words.valid_session_id(conversation_id):
+        if boundary is not None:
+            return boundary
         disp = _check_dispatch_decision_locked(payload, tool_name, args, conversation_id, state_dir)
-        return {"decision": disp[0], "reason": disp[1]} if disp else boundary or {"decision": "allow"}
+        return {"decision": disp[0], "reason": disp[1]} if disp else {"decision": "allow"}
     try:
         with user_words.session_state_lock(state_dir, conversation_id):
             gate_response = handoff_gate.check_pre_tool_use_locked(payload, state_dir, boundary_blocked=boundary is not None)
@@ -5478,7 +5686,14 @@ def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
                 return gate_response
             if boundary is not None and boundary_act_target is not None and boundary.get("decision") == "force_ask":
                 if _reconcile_and_check_boundary_lease_locked(
-                    conversation_id, state_dir, transcript_path_str, boundary_act_target[0], boundary_act_target[1], cwd or base_cwd
+                    conversation_id,
+                    state_dir,
+                    transcript_path_str,
+                    boundary_act_target[0],
+                    boundary_act_target[1],
+                    cwd or base_cwd,
+                    call_id=_extract_payload_tool_call_id(payload),
+                    tool_name=tool_name,
                 ):
                     boundary = None
             if boundary is not None:
@@ -5846,9 +6061,9 @@ def _claude_check_polling(
 ) -> Dict[str, Any]:
     tool_name = _native_tool_name(tool_name)
     raw_target = ""
-    if tool_name == "Read":
-        raw_target = str(args.get("file_path") or "")
-        signature = json.dumps({key: args.get(key) for key in ("offset", "limit")}, sort_keys=True)
+    if tool_name in ("Read", "read_file", "view_file"):
+        raw_target = str(args.get("file_path") or args.get("path") or args.get("Path") or args.get("AbsolutePath") or "")
+        signature = json.dumps({key: args.get(key) for key in ("offset", "limit", "StartLine", "EndLine")}, sort_keys=True)
     elif tool_name == "Grep":
         raw_target = str(args.get("path") or cwd or "")
         signature = json.dumps({key: args.get(key) for key in
@@ -5908,13 +6123,15 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
     boundary_payload = {"cwd": cwd, "transcriptPath": payload.get("transcript_path"), "_client": client, "toolCall": {"name": "run_command", "args": {"Cwd": args.get("workdir") or args.get("Cwd") or args.get("cwd")}}}
     projects, allowed, resolved, display, base_cwd = _collect_boundary_context(boundary_payload, state_dir, logs_dir)
 
+    _NATIVE_WRITE_TOOLS = (
+        "Write", "Edit", "MultiEdit", "NotebookEdit", "write", "edit", "multiedit", "notebookedit",
+        "write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content",
+        "sed_file", "notebook_edit",
+    )
     ro_subagent = _codex_readonly_subagent_role(payload)
     if ro_subagent:
         ro_hit: Optional[Tuple[str, str, str]] = None
-        if tool_name in (
-            "Write", "Edit", "MultiEdit", "NotebookEdit", "write", "edit", "multiedit", "notebookedit",
-            "write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content",
-        ):
+        if tool_name in _NATIVE_WRITE_TOOLS:
             target = str(args.get("file_path") or args.get("notebook_path") or args.get("path") or args.get("Path") or "<FILE>").strip()
             ro_hit = (f"{tool_name} 修改文件", target, "")
         elif tool_name == "apply_patch":
@@ -5938,23 +6155,13 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
     if projects:
         allow_temp = not any(_is_standard_os_temp_key(key) for key in projects)
 
-        def _validate_patch_text(patch_str: str, label_name: str) -> Optional[Tuple[str, str, str]]:
-            edits = _APPLY_PATCH_HEADER_RE.findall(patch_str)
-            if not edits:
-                return (f"{label_name} 未解析标准补丁头", "<UNPARSED_PATCH>", _compact_snippet(patch_str) if patch_str.strip() else "<EMPTY_PATCH>")
-            for op, raw_p in edits:
-                cand_p = raw_p.strip()
-                if not cand_p or not _is_write_target_allowed(cand_p, base_cwd, allowed, resolved, allow_temp, from_shell=False):
-                    return (f"{label_name} ({op})", cand_p or "<EMPTY_PATCH_PATH>", f"*** {op}: {cand_p}")
-            return None
-
-        if tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit", "write", "edit", "multiedit", "notebookedit", "write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"):
+        if tool_name in _NATIVE_WRITE_TOOLS:
             target = str(args.get("file_path") or args.get("notebook_path") or args.get("path") or args.get("Path") or "").strip()
             if target and not _is_write_target_allowed(target, base_cwd, allowed, resolved, allow_temp, from_shell=False):
                 hit = (f"{tool_name} 创建或修改文件", target, "")
             elif not target and (args.get("patch") or args.get("patch_text") or isinstance(raw_input, str)):
                 patch_text = str(args.get("patch") or args.get("patch_text") or (raw_input if isinstance(raw_input, str) else ""))
-                hit = _validate_patch_text(patch_text, tool_name)
+                hit = _validate_patch_text_boundary(patch_text, tool_name, base_cwd, allowed, resolved, allow_temp)
         elif tool_name == "apply_patch":
             patch_text = str(
                 args.get("patch")
@@ -5964,9 +6171,9 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
                 or args.get("cmd")
                 or (raw_input if isinstance(raw_input, str) else "")
             )
-            hit = _validate_patch_text(patch_text, "apply_patch")
+            hit = _validate_patch_text_boundary(patch_text, "apply_patch", base_cwd, allowed, resolved, allow_temp)
         elif tool_name in ("Bash", "PowerShell", "exec_command", "bash", "shell", "shell_command"):
-            is_msys = os.name == "nt" and client == "claude" and tool_name in ("Bash", "bash")
+            is_msys = os.name == "nt" and client in ("claude", "codex") and tool_name in ("Bash", "bash")
             hit = _detect_command_external_mutation(
                 _extract_native_shell_command(args), base_cwd, allowed, resolved, allow_temp,
                 msys_shell=is_msys, allow_dynamic_unresolved=_is_os_sandboxed_headless_subtask(),
@@ -5978,16 +6185,24 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
                     stdin_text, base_cwd, allowed, resolved, allow_temp,
                     allow_dynamic_unresolved=_is_os_sandboxed_headless_subtask(),
                 )
-    if hit and not _is_headless_subtask() and user_words.valid_session_id(sid):
+    if hit and not _is_headless_subtask() and client != "codex" and user_words.valid_session_id(sid):
         with contextlib.suppress(OSError, ValueError):
             with user_words.session_state_lock(state_dir, sid):
                 if _reconcile_and_check_boundary_lease_locked(
-                    sid, state_dir, payload.get("transcript_path"), hit[0], hit[1], base_cwd or cwd
+                    sid,
+                    state_dir,
+                    payload.get("transcript_path"),
+                    hit[0],
+                    hit[1],
+                    base_cwd or cwd,
+                    call_id=_extract_payload_tool_call_id(payload),
+                    tool_name=tool_name,
                 ):
                     hit = None
     if hit:
         action, target, snippet = hit
-        decision = "deny" if _is_headless_subtask() else "ask"
+        # Codex PreToolUse 上游协议不支持 "ask"（会报钩子错并 fail-open 放行），因此 Codex 越界写采用 fail-closed "deny"
+        decision = "deny" if (_is_headless_subtask() or client == "codex") else "ask"
         reason = (f"【user-guard 项目目录硬边界】当前项目根目录：{display}。"
                   f"具体写删动作：{action}；项目外目标路径：{target}。")
         description = str(args.get("description") or "").strip()
@@ -5995,17 +6210,26 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
             reason += f"任务说明：{description}。"
         if snippet:
             reason += f"触发语句：{snippet}。"
-        reason += "无头子任务禁止越界写入。" if decision == "deny" else "按 R4，改动项目外业务文件或全局配置须先获得用户明确批准。"
+        if _is_headless_subtask():
+            reason += "无头子任务禁止越界写入。"
+        elif client == "codex":
+            reason += "Codex PreToolUse 不支持交互 ask 弹窗，按 R4 以 deny 安全阻断；确需改动项目外路径请先由用户明确授权。"
+        else:
+            reason += "按 R4，改动项目外业务文件或全局配置须先获得用户明确批准。"
         log_event("PreToolUse:workspace_boundary", sid, reason, logs_dir, client=client)
         return _claude_permission(decision, reason)
     if not user_words.valid_session_id(sid):
         disp = _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir)
-        return _claude_permission(disp[0], disp[1]) if disp else {}
+        if disp:
+            d_dec = "deny" if (client == "codex" and disp[0] == "ask") else disp[0]
+            return _claude_permission(d_dec, disp[1])
+        return {}
     try:
         with user_words.session_state_lock(state_dir, sid):
             disp = _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir)
             if disp:
-                return _claude_permission(disp[0], disp[1])
+                d_dec = "deny" if (client == "codex" and disp[0] == "ask") else disp[0]
+                return _claude_permission(d_dec, disp[1])
             return _claude_check_polling(tool_name, args, sid, base_cwd or cwd, state_dir, logs_dir, client=client)
     except (OSError, ValueError) as exc:
         label = "Codex" if client == "codex" else "Claude"

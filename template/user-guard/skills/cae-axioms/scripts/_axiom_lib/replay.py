@@ -422,8 +422,10 @@ def _validate_safe_ledger_id(val: str, label: str) -> str:
 
 
 def _ticket_matches_packet(tdoc: Dict[str, Any], packet_dir: Path, packet_sha: str) -> bool:
-    """校验 APPROVED 票据内至少有一条流绑定当前 packet_dir、clean_room 隔离与本次包摘要或 manifest.json。"""
+    """校验 APPROVED 票据内至少有一条流强绑定当前 packet_dir、clean_room 隔离与本次包精确 packet_sha256。"""
     if tdoc.get("status") != "APPROVED":
+        return False
+    if not packet_sha:
         return False
     pkt_res = packet_dir.resolve()
     for stream in tdoc.get("streams") or []:
@@ -442,8 +444,8 @@ def _ticket_matches_packet(tdoc: Dict[str, Any], packet_dir: Path, packet_sha: s
         except OSError:
             continue
         subtask = str(stream.get("subtask") or "")
-        files_list = [str(f) for f in (stream.get("files") or [])]
-        if packet_sha in subtask or "manifest.json" in files_list:
+        explicit_sha = str(stream.get("packet_sha256") or "").strip()
+        if explicit_sha == packet_sha or packet_sha in subtask:
             return True
     return False
 
@@ -456,13 +458,13 @@ def _verify_harness_ledger_crosscheck(
     packet_sha: str,
     explicit_ticket_id: str = "",
 ) -> Dict[str, Any]:
-    """按只读文件契约强制交叉核验 cae_harness 票据（绑定 packet_dir + clean_room + packet_sha）与对账账本（B01 / Opus B2 / S16 清零）。"""
+    """按只读文件契约强制交叉核验 cae_harness 票据（强绑定 packet_dir + clean_room + packet_sha256）与对账账本（B01 / Opus B2 / S16 清零）。"""
     plan_dir = _reject_links(harness_plan_dir, label="harness 状态目录").resolve()
     if not plan_dir.is_dir():
         raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"harness 状态目录不存在: {plan_dir}")
     checked: Dict[str, Any] = {"plan_dir": str(plan_dir), "ticket_verified": False, "reconcile_verified": False}
 
-    # 1. 强绑定核验 APPROVED 票据（显式 --ticket-id / 回执 ticket_id / 在 plan_dir 内精确反查绑定该包与净室的 APPROVED 票据）
+    # 1. 强绑定核验 APPROVED 票据（显式 --ticket-id / 回执 ticket_id / 在 plan_dir 内精确反查绑定该包 packet_sha256 与净室的 APPROVED 票据）
     ticket_id = str(explicit_ticket_id or receipt.get("ticket_id") or (receipt.get("invocation") or {}).get("ticket_id") or "").strip()
     if ticket_id:
         _validate_safe_ledger_id(ticket_id, "ticket_id")
@@ -473,12 +475,12 @@ def _verify_harness_ledger_crosscheck(
         if not _ticket_matches_packet(tdoc, packet_dir, packet_sha):
             raise GateError(
                 "REPLAY_HARNESS_LEDGER_MISMATCH",
-                f"harness 票据 {ticket_id} 非 APPROVED 或未绑定当前复演包目录、clean_room 隔离与 packet_sha256",
+                f"harness 票据 {ticket_id} 非 APPROVED 或未强绑定当前复演包目录、clean_room 隔离与精确 packet_sha256",
             )
         checked["ticket_id"] = ticket_id
         checked["ticket_verified"] = True
     else:
-        matched_tid: Optional[str] = None
+        matched_tids: List[str] = []
         for cand in sorted(plan_dir.glob("*.json")):
             if _is_link_or_reparse(cand):
                 continue
@@ -487,17 +489,16 @@ def _verify_harness_ledger_crosscheck(
             except GateError:
                 continue
             if _ticket_matches_packet(tdoc, packet_dir, packet_sha):
-                matched_tid = str(tdoc.get("ticket_id") or cand.stem)
-                break
-        if not matched_tid:
+                matched_tids.append(str(tdoc.get("ticket_id") or cand.stem))
+        if not matched_tids:
             raise GateError(
                 "REPLAY_HARNESS_LEDGER_MISMATCH",
-                "未在 harness 状态目录找到同时满足 APPROVED、clean_room 且绑定当前 packet_dir 与 packet_sha256 的派工票据",
+                "未在 harness 状态目录找到同时满足 APPROVED、clean_room 且强绑定当前 packet_dir 与精确 packet_sha256 的派工票据",
             )
-        checked["ticket_id"] = matched_tid
+        checked["ticket_id"] = matched_tids[-1]
         checked["ticket_verified"] = True
 
-    # 2. 强核验机械对账文件（禁止仅凭单边存在过关，且必须检验 run_id 格式与内容匹配）
+    # 2. 强核验机械对账文件（禁止仅凭通用标题过关，必须匹配当前 run_id 且若含 packet_sha256 声明须与当前包一致）
     rec_info = receipt.get("reconciliation")
     if not isinstance(rec_info, dict) or not str(rec_info.get("run_id") or "").strip():
         raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", "净室回执缺少 reconciliation.run_id，无法完成机械对账交叉验签")
@@ -506,8 +507,14 @@ def _verify_harness_ledger_crosscheck(
     if not rec_md.is_file():
         raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"harness 对账账本缺少 {rec_md.name}")
     rec_text = rec_md.read_text(encoding="utf-8", errors="replace")
-    if run_id not in rec_text and "机械对账" not in rec_text and "reconcile" not in rec_text.lower():
-        raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"对账文件 {rec_md.name} 内容缺少有效对账标记，疑似空壳文件")
+    if run_id not in rec_text:
+        raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"对账文件 {rec_md.name} 未包含对应 run_id({run_id})，疑似空壳或错配文件")
+    declared_rec_shas = re.findall(r"packet_sha256\s*[:=]\s*([0-9a-fA-F]{64})", rec_text)
+    if declared_rec_shas and packet_sha not in declared_rec_shas:
+        raise GateError(
+            "REPLAY_HARNESS_LEDGER_MISMATCH",
+            f"对账文件 {rec_md.name} 声明的 packet_sha256 与当前复演包({packet_sha})不匹配",
+        )
     # 若回执带 target，校验其与当前复演包目录一致
     rec_target = str(receipt.get("target") or (receipt.get("invocation") or {}).get("target_dir") or "").strip()
     if rec_target:

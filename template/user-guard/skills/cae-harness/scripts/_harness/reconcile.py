@@ -1108,7 +1108,7 @@ def cmd_reconcile(args):
     if getattr(args, 'output_md', ''):
         md_path = Path(args.output_md).expanduser()
     else:
-        plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None))
+        plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
         md_path = plan_dir / 'reconcile' / f'{run_id}_reconcile.md'
     saved_md = _write_reconciliation_artifact(report, md_path, redact=bool(getattr(args, 'redact', False)))
     md_uri = Path(saved_md).as_uri()

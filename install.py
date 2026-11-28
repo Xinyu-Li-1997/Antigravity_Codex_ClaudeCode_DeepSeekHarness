@@ -82,12 +82,37 @@ HOOK_LIB_FILES = ("__init__.py", "fs_safety.py", "shell_lex.py", "adaptive_polic
 CLAUDE_RETIRED_SCRIPTS = ("background_status.py", "read_delegation_guard.py", "receipts_stop.py")
 UPSTREAM_ONLY_SKILLS = frozenset({"fleet-evolve"})
 _CLIENT_RULE_BLOCK_RE = re.compile(r"<!--\s*@client:([a-z,|]+)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
+_CLIENT_RULE_TAG_RE = re.compile(r"<!--\s*@(/client|client:([^>]*?))\s*-->")
 _CLIENT_RULE_SCOPES: Dict[str, Set[str]] = {
     "antigravity": {"antigravity", "agy", "hooks"},
     "codex": {"codex", "hooks"},
     "claude": {"claude", "hooks"},
     "dsh": {"dsh"},
 }
+_ALL_CLIENT_RULE_SCOPES: Set[str] = set().union(*_CLIENT_RULE_SCOPES.values())
+
+
+def _validate_client_rule_tags(text: str) -> None:
+    depth = 0
+    for match in _CLIENT_RULE_TAG_RE.finditer(text):
+        directive = match.group(1)
+        if directive == "/client":
+            if depth == 0:
+                raise ValueError("规则模板存在未配对的 <!-- @/client --> 闭合标记")
+            depth -= 1
+            continue
+        if depth > 0:
+            raise ValueError("规则模板不支持嵌套 <!-- @client:... --> 条件块")
+        raw_tags = (match.group(2) or "").strip()
+        tags = [tok.strip().lower() for tok in re.split(r"[,|]", raw_tags) if tok.strip()]
+        if not tags:
+            raise ValueError("规则模板存在空作用域的 <!-- @client: --> 标记")
+        unknown = sorted(set(tags) - _ALL_CLIENT_RULE_SCOPES)
+        if unknown:
+            raise ValueError(f"规则模板包含未知 @client 作用域: {', '.join(unknown)}")
+        depth += 1
+    if depth != 0:
+        raise ValueError("规则模板存在未闭合的 <!-- @client:... --> 条件块")
 
 
 def render_rules_for_client(template_text: str, client: str = "") -> str:
@@ -101,12 +126,15 @@ def render_rules_for_client(template_text: str, client: str = "") -> str:
     active_scopes = _CLIENT_RULE_SCOPES.get(c_key)
     if active_scopes is None:
         return normalized
+    _validate_client_rule_tags(normalized)
 
     def _replace_block(match: re.Match) -> str:
         tags = {tok.strip().lower() for tok in re.split(r"[,|]", match.group(1)) if tok.strip()}
         return match.group(2) if (tags & active_scopes) else ""
 
     rendered = _CLIENT_RULE_BLOCK_RE.sub(_replace_block, normalized)
+    if _CLIENT_RULE_TAG_RE.search(rendered):
+        raise ValueError("规则模板裁剪后仍残留未解析的 @client 标记")
     rendered = re.sub(r"[ \t]+\n", "\n", rendered)
     rendered = re.sub(r"\n{3,}", "\n\n", rendered)
     return rendered
@@ -1642,6 +1670,8 @@ def detect_zotero_mcp_executable(explicit_cmd: str = "") -> Optional[str]:
 
 
 def should_ignore_template_item(path: Path) -> bool:
+    if path.name == "fleet_profile.local.json":
+        return True
     if len(path.parts) >= 2 and path.parts[0] == "hooks" and path.parts[1] in ("state", "logs"):
         return True
     if len(path.parts) >= 2 and path.parts[0] == "skills" and path.parts[1] in UPSTREAM_ONLY_SKILLS:
@@ -1746,7 +1776,7 @@ def _stale_mirror_files(
                 stale_files.append(existing)
                 continue
             rel = existing.relative_to(target_dir)
-            if "__pycache__" in rel.parts:
+            if "__pycache__" in rel.parts or fname == "fleet_profile.local.json":
                 continue
             if len(rel.parts) >= 2 and rel.parts[0] == "hooks" and rel.parts[1] in ("state", "logs"):
                 if (
@@ -2598,16 +2628,15 @@ def _codex_handoff_policy(
     def_mode, def_limit = _default_handoff_policy("codex", repo_root, model_name=model_name, effort=effort, explicit_window=explicit_window)
     mode = requested_mode if requested_mode is not None else next(iter(modes), def_mode)
     limit = requested_limit if requested_limit is not None else next(iter(limits), def_limit)
-    marker = f"[user-guard codex-handoff v1 mode={mode} compact_limit={limit}]"
+    # 交接策略统一落盘至 handoff/policy.json；若旧版 description 残留标记则清除，不再向 hooks.json 回写动态标记以免引发无谓覆写。
     if markers:
         lines = description.split("\n")
-        ending = "\r" if markers[0][1].endswith("\r") else ""
-        lines[markers[0][0]] = marker + ending
-        doc["description"] = "\n".join(lines)
-    else:
-        newline = "\r\n" if "\r\n" in description else "\n"
-        separator = newline if description and not description.endswith("\n") else ""
-        doc["description"] = description + separator + marker
+        del lines[markers[0][0]]
+        cleaned_desc = "\n".join(lines).rstrip("\r\n")
+        if cleaned_desc:
+            doc["description"] = cleaned_desc
+        else:
+            doc.pop("description", None)
     return mode, limit
 
 
@@ -4381,7 +4410,7 @@ def audit_upgrade_status(
             "agent": client, "enabled_in_profile": bool(entry.get("enabled", entry.get("enabled_in_profile", False))),
             "currently_available": bool(available), "quota_scheme": scheme,
         }
-    managed_card_names = {str(name) for name in (cl_rules.get("managed_cards") or ("Kimi", "DeepSeek", "K3.1主+DS子代理")) if name}
+    managed_card_names = {str(name) for name in (cl_rules.get("managed_cards") or ("Kimi", "DeepSeek", "PrimaryRouter")) if name}
     custom_card_refs: List[Tuple[str, str]] = []
     _card_uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
     for card in cc.get("cards") or []:
@@ -4500,7 +4529,40 @@ def audit_upgrade_status(
             and cc["schema_version"] > cc_tested_max_schema
         ):
             actions.append("review_ccswitch_schema")
-    if errors:
+    active_error_roots: List[Path] = []
+    inactive_error_roots: List[Path] = []
+    for is_on, cand_roots in (
+        (ag_active, (target_plugin_dir, gemini_root)),
+        (cx_active, (codex_root,)),
+        (cl_active, (claude_root,)),
+        (dsh_active, (dsh_root,)),
+    ):
+        for r in cand_roots:
+            try:
+                resolved_r = r.expanduser().resolve()
+            except OSError:
+                continue
+            (active_error_roots if is_on else inactive_error_roots).append(resolved_r)
+    safe_inactive_roots = [
+        ir for ir in inactive_error_roots
+        if not any(ar == ir or ar.is_relative_to(ir) for ar in active_error_roots)
+    ]
+
+    def _error_in_inactive_scope(raw_path: str) -> bool:
+        try:
+            err_p = Path(raw_path).expanduser().resolve()
+        except OSError:
+            return False
+        if not cc_active:
+            try:
+                if err_p == ccswitch_db.expanduser().resolve():
+                    return True
+            except OSError:
+                pass
+        return any(err_p == iroot or err_p.is_relative_to(iroot) for iroot in safe_inactive_roots)
+
+    active_errors = {k: v for k, v in errors.items() if not _error_in_inactive_scope(k)}
+    if active_errors:
         actions.append("repair_unreadable_configs")
     evaluated_clients = [
         cname for cname, is_on in (
@@ -4594,7 +4656,7 @@ def audit_upgrade_status(
               "adaptive_meta": _build_adaptive_meta_summary(
                   fleet_profile, ag, cx, cl, repo_root=repo_root, ag_models=ag_models, dsh=dsh,
               ),
-              "read_errors": errors}
+              "read_errors": active_errors}
     roots = [(home, "~"), (target_plugin_dir, "<antigravity>"), (codex_root, "<codex>"), (claude_root, "<claude>"),
              (dsh_root, "<dsh>"), (ccswitch_db.parent, "<ccswitch>"), (repo_root, "<repo>")]
     if detection.get("is_wsl") and not is_sandbox_run:

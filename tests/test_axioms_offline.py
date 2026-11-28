@@ -2222,7 +2222,59 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             self.assertEqual(rc_cross, 2, out_cross)
             self.assertEqual(out_cross["error_code"], "REPLAY_PACKET_HASH_MISMATCH")
 
+            # 同目录重导包旧票据复用攻击（Codex S2 漏洞修复）：旧票据仅写 manifest.json 且绑定旧 packet_sha 时必须拒绝
+            stale_plan_dir = root / "stale_ticket_plans"
+            (stale_plan_dir / "reconcile").mkdir(parents=True)
+            (stale_plan_dir / "tkt_stale_dir.json").write_text(json.dumps({
+                "ticket_id": "tkt_stale_dir",
+                "status": "APPROVED",
+                "streams": [{
+                    "stream_id": "S1",
+                    "isolation": "clean_room",
+                    "clean_room": True,
+                    "target": str(pkt_b.resolve()),
+                    "files": ["manifest.json"],
+                    "subtask": f"旧复演包 {pkt_sha_a}",
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            (stale_plan_dir / "reconcile" / "run_stale_reconcile.md").write_text(
+                f"# 机械对账 run_stale\npacket_sha256={pkt_sha_b}\n", encoding="utf-8"
+            )
             all_ok_b = mk_all_ok("exhaustive_domain")
+            r_stale_tkt = mk_receipt("r_stale_tkt.json", pkt_sha_b, all_ok_b, pkt_dir=pkt_b, tid="tkt_stale_dir", rid="run_stale", sid="replayer-stale")
+            rc_stale, out_stale = _run_gate(
+                "verify-replay", "--case", str(case_exh), "--packet", str(pkt_b), "--receipt", str(r_stale_tkt),
+                "--harness-plan-dir", str(stale_plan_dir), "--generator-session-id", "main-sess-2", "--allow-probe-exec",
+            )
+            self.assertEqual(rc_stale, 2, out_stale)
+            self.assertEqual(out_stale["error_code"], "REPLAY_HARNESS_LEDGER_MISMATCH")
+
+            # 缺失 run_id 的泛型对账文件亦须拒收
+            bad_rec_plan_dir = root / "bad_reconcile_plans"
+            (bad_rec_plan_dir / "reconcile").mkdir(parents=True)
+            (bad_rec_plan_dir / "tkt_bad_rec.json").write_text(json.dumps({
+                "ticket_id": "tkt_bad_rec",
+                "status": "APPROVED",
+                "streams": [{
+                    "stream_id": "S1",
+                    "isolation": "clean_room",
+                    "clean_room": True,
+                    "target": str(pkt_b.resolve()),
+                    "files": ["manifest.json"],
+                    "subtask": f"独立复演包 {pkt_sha_b}",
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            (bad_rec_plan_dir / "reconcile" / "run_bad_rec_reconcile.md").write_text(
+                "# 机械对账\n通用空壳表无 run_id\n", encoding="utf-8"
+            )
+            r_bad_rec = mk_receipt("r_bad_rec.json", pkt_sha_b, all_ok_b, pkt_dir=pkt_b, tid="tkt_bad_rec", rid="run_bad_rec", sid="replayer-badrec")
+            rc_brec, out_brec = _run_gate(
+                "verify-replay", "--case", str(case_exh), "--packet", str(pkt_b), "--receipt", str(r_bad_rec),
+                "--harness-plan-dir", str(bad_rec_plan_dir), "--generator-session-id", "main-sess-2", "--allow-probe-exec",
+            )
+            self.assertEqual(rc_brec, 2, out_brec)
+            self.assertEqual(out_brec["error_code"], "REPLAY_HARNESS_LEDGER_MISMATCH")
+
             r_ok_b = mk_receipt("r_ok_b.json", pkt_sha_b, all_ok_b, pkt_dir=pkt_b, tid="tkt_case_b", rid="run_case_b", sid="replayer-sess-100")
             rc_okb, out_okb = _run_gate(
                 "verify-replay", "--case", str(case_exh), "--packet", str(pkt_b), "--receipt", str(r_ok_b),

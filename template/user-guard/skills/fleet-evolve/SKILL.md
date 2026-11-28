@@ -8,16 +8,16 @@ description: >
 
 # fleet-evolve 维护规程
 
-本技能为**上游配置仓库专属维护规程**，不再下发至四端普通项目宿主目录。通用课题项目的推导、求解器实现和文档修订使用 `cae-harness`，不能借此修改宿主机配置或长期模型推荐。
+本技能为**上游配置仓库专属维护规程**，仅留本仓库使用，不向四端普通项目宿主目录分发。通用课题项目的推导、求解器实现和文档修订使用 `cae-harness`，不能借此修改宿主机配置或长期模型推荐。
 
-先核对任务授权与写入范围，再用 `scripts/fleet_state.py status` 读取工作区身份和覆盖核心脚本、钩子、规则与代理模板的 `core_sha256` 状态锁。工作区或父目录同时包含 `install.py` 与 `template/user-guard/plugin.json` 时识别为 `workspace_mode: upstream_config_repo`；在通用目录未指定 `--repo` 调用时返回 `not_upstream_config_repo`（退出码 `2`）。限定文件的实现包只完成包内工作，不调用本编排器或写入全局状态。
+先核对任务授权与写入范围，再用 `scripts/fleet_state.py status` 读取工作区身份和覆盖核心脚本、安装脚本、钩子、规则、技能、路由与测试套件的 `core_sha256` 状态锁。工作区或父目录同时包含 `install.py` 与 `template/user-guard/plugin.json` 时识别为 `workspace_mode: upstream_config_repo`；在通用目录未指定 `--repo` 调用时返回 `not_upstream_config_repo`（退出码 `2`）。限定文件的实现包只完成包内工作，不调用本编排器或写入全局状态。
 
-## 公理化元更新边界（命题 $B'$ 与反身性隔离）
+## 公理化元更新边界（反身性隔离与禁自改码）
 
-按 `cae-axioms`（`--profile core` 与 `2C` 反身生态分支）约束，本自更新模块永久遵守单向无环分工与“查提分离、禁自改码”红线：
+按 `cae-axioms`（`--profile core` 第一层 `四.3–四.4` 与第二层 `2C.3` 反身生态隔离条款）约束，本自更新模块永久遵守单向无环分工与“查提分离、禁自改码”红线：
 
 1. **允许常驻于自更新层的职责**：纯只读四端四值协议与模式能力探针（`install.py --audit-upgrade` 输出 `capability_matrix` 与双轨 `evolution_signals`）、元配置数据层提案（`fleet_profile.json` 公共基线与不进 Git 的 `fleet_profile.local.json` 本机覆盖）、只读工程改造工单与 `docs/workflow-guide.md` 模式指南漂移提醒。
-2. **硬禁自改写主体代码层**：自更新过程严禁未经明确工程立项与用户审定而静默修改 `install.py`、钩子脚本、`cae_harness.py`、代理规格或公理校验核；核心代码演进须走独立开发、全量离线回归与用户批准。
+2. **硬禁自改写主体代码层**：自更新过程严禁未经明确工程立项与用户审定而静默修改 `install.py`、钩子脚本、`cae_harness.py`、代理规格、路由脚本、`fleet_state.py` 或公理校验核；核心代码演进须走独立开发、全量离线回归与用户批准。
 3. **证据等级封顶与反空真**：工具链生态属于反身系统（`reflexive_ecology`），任何基于 `--help` 文本匹配的信号仅记为 `detected_heuristic`，绝不冒充已实测验证（`supported_verified`）；自更新审计结论在公理语义下最高封顶 `VERIFIED_NO_T`。
 
 ## 维护模式与单一配置来源
@@ -26,9 +26,9 @@ description: >
 | --- | --- | --- |
 | `full`，全面更新 | 消费 Stage 0 四端能力矩阵与 `evolution_signals`，收集官方更新和本机记录，核对客户端协议、模型能力、模式指南同步与额度类型，提出角色与基线提案。 | 提交具体方案，由用户决定后才实施数据更新、工程改造或同步。 |
 | `hygiene`，全量优化 | 基于已审定配置修正代码、钩子及路由问题，优先将纠错下沉为单测与守卫并删薄已被守住的文字规则，完成事实核对、脱敏与回归。 | 不自动升级外部工具，不自行改变长期推荐或运行阈值。 |
-| `audit`，只读巡检 | 核对配置漂移、四端能力矩阵、双轨建议码、供应商卡片、配额冷却和二进制接口（ABI）风险。 | 不安装、不升级、不刷新缓存、不改变状态。 |
+| `audit`，只读巡检 | 核对配置漂移、四端能力矩阵、20 项运维建议码与演进信号、供应商卡片、配额冷却和二进制接口（ABI）风险。 | 不安装、不升级、不刷新缓存、不改变状态，输出报告即结束。 |
 
-[fleet_profile.json](../cae-harness/fleet_profile.json) 是公共角色、基线与运行阈值的唯一配置来源，集中维护五个角色槽位、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`。本机私有卡片、个人启停与已测覆盖单独存放于不进 Git 的同级 `fleet_profile.local.json`（`hook_safety` 上限只紧不松）。常驻文档不散布时期性模型名、静态日期和运行阈值。测试可用 `CAE_FLEET_PROFILE` 与 `CAE_FLEET_PROFILE_LOCAL` 指向隔离配置。
+[fleet_profile.json](../cae-harness/fleet_profile.json) 是公共角色、基线与运行阈值的唯一配置来源，集中维护五个角色槽位、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`。本机私有卡片、个人启停与已测覆盖单独存放于不进 Git 的同级 `fleet_profile.local.json`（`hook_safety` 上限只紧不松，安装器同步时自动保留）。常驻文档不散布时期性模型名、静态日期和运行阈值。测试可用 `CAE_FLEET_PROFILE` 与 `CAE_FLEET_PROFILE_LOCAL` 指向隔离配置。
 
 ## Stage 0 与第一道门：四端协议评估与启停决策
 
@@ -41,7 +41,7 @@ description: >
 
 评估结果交用户在审批节点决定启停，写入 `subscription_matrix` 或本机 `fleet_profile.local.json`，并按两条正交能力轴拆解角色归属：① **无确定性验证器场景下的审慎拒答校准**（未闭环理论总控、论文定稿与正向立论）；② **有硬验证器约束下的代理闭环执行与挑刺吞吐**（受 `--write-scope` 与 `--verify-cmd` 约束的实现流、并行编码流与反例挑刺流）。联网刷新与本机实测日期分别写入 `capability_ledger`。
 
-第二道离线复查门禁、确认单票据、压缩恢复与完工回执核验由 `cae_harness.py` 及单入口四阶段钩子统一守卫，操作细则见 [cae-harness/SKILL.md](../cae-harness/SKILL.md)。
+第二道离线复查门禁、确认单票据、压缩恢复与完工回执核验由 `cae_harness.py` 及三端单入口钩子（配合 DSH 原生文件沙箱与外部快照）统一守卫，操作细则见 [cae-harness/SKILL.md](../cae-harness/SKILL.md)。
 
 ## 四类必须经用户审批的节点
 
@@ -63,7 +63,7 @@ python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py 
 python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py assess --caller auto
 ```
 
-重要文档按需做 `clean_room` 盲读、主会话整篇精炼重写、源码事实与公开脱敏校核。文件采用 UTF-8 无 BOM 和 LF；两份 `AGENTS.md` 各自严格小于 `16,000 B`。公开文档禁含真实用户名、内网 IP、具体硬件型号、凭据、账号精确账单指纹或会话唯一标识。验收严禁放宽容差、守恒残差与收敛阶判据，严禁删改断言或将局部补测冒充全量回归通过：
+重要文档按需经兼容后端做 `clean_room` 盲读、主会话整篇精炼重写、源码事实与公开脱敏校核。文件采用 UTF-8 无 BOM 和 LF；两份 `AGENTS.md` 各自严格小于 `16,000 B`。公开文档禁含真实用户名、内网 IP、具体硬件型号、凭据、账号精确账单指纹或会话唯一标识。验收严禁放宽容差、守恒残差与收敛阶判据，严禁删改断言或将局部补测冒充全量回归通过：
 
 ```powershell
 python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py check-grounding --target . --strict --doc-hygiene

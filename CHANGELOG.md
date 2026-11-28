@@ -2,22 +2,25 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
-## [3.0.0] - 2026-11-28
+## [3.0.0] - 2026-11-29
 
-完成四客户端原生共存、单入口钩子瘦身、规则与代理按端因地制宜分发及公理化元更新架构大版本升级：
+完成四客户端原生共存、三端单入口钩子与安全加固、规则与代理按端因地制宜分发、派工正交轴补全、公共配置去私有化、全套架构图重绘与公理化元更新架构升级：
 
-- **同端原生编排解耦与核心冲突热修（`template/user-guard/hooks/{status_guard,session_context_loader,handoff_gate,reply_repeat_guard,user_words}.py`、`template/user-guard/skills/cae-harness/scripts/_harness/engines.py`）**：
-  - 将 `cae_harness.py plan` 外置票据收口为仅硬守卫外部无头重负载（`cae_harness_headless`）与裸调无头 CLI（补齐新版 `agy -p/--print/--prompt/--input-format stream-json` 拦截）；同端只读多路子代理、用户显式发起的原生斜杠编排（如 `/teamwork`、`/boost`、`/swarm`、`/plan`、`/grill-me`、`/browser`、`run_workflow`）及原生子代理子会话直接放行，模型未获指示擅自启动可写原生多路走宿主 `ask`，全程保留 `R4` 工作区写边界硬守卫并放宽非受管插件/边车同会话续租；
-  - 四端长会话交接默认统一为 `advisory` 温和提醒（对齐 Antigravity、Codex、Claude Code 与 DSH）；手动 `/compact` 仍触发无损原话与双窗口回复归档但独立计数不计入自动压缩抖动熔断；`/goal` 激活期不因启发式阈值强杀并扩展英文取消口令，收尾期放行 `browser_close`、查询/取消定时与 `swarm/plan.json`；
-  - `reply_repeat_guard.py` 保持对外部无头 `run_id`/成败/Token/`reconcile_file` 账单、测试失败谎报、重复贴票与连续空等的硬拦截，过滤多轮准备期中间消息，将启发式文本实证门禁默认降为 `advisory` 结构化记录并豁免 `.agents/`、`skills/` 与 `SKILL.md`；修复 `invoke_edit_worker` 可写调用误传 `readonly-collaborator` 角色缺陷。
-- **单入口钩子、窄匹配与四端因地制宜分发（`template/user-guard/hooks/uguard_hook.py`、`template/{user-guard,codex,claude}/hooks.json`、`template/_shared/agents_spec.json`、`template/{user-guard,codex,claude}/agents/`、`install.py`）**：
-  - 新增四端统一单入口调度器 `uguard_hook.py`（每事件 1 个 Python 进程），将 Codex 与 Claude Code 交接策略落盘至 `hooks/state/handoff/policy.json`，使 `hooks.json` 命令串字节恒定以保护 Codex `[hooks.state]` 信任哈希；收窄 Antigravity `PreToolUse` 正则匹配以跳过高频纯 UI 与检索工具；
-  - 新增 `template/_shared/agents_spec.json` 作为三端只读代理唯一语义源，为 Claude Code 只读代理增补 `disallowedTools`、`permissionMode: dontAsk` 与 `maxTurns` 平台硬化；
-  - 在 `rules/AGENTS.md` 与 `install.py` 实现 `@client` 条件块按端裁剪分发（消除 DSH 伪硬钩子与跨端无关条文），兼容 Codex 新版 `default_permissions` 权限体，并停止将上游专属 `fleet-evolve` 下发至四端普通项目宿主目录（升级时自动清理旧残留）。
-- **结构化配置、本机覆盖层与公理化四端元更新探针（`fleet_profile.json`、`.gitignore`、`install.py`、`fleet_state.py`、`docs/workflow-guide.md`）**：
-  - 清理 `fleet_profile.json` 散文双写窗口数字，增补 `dsh` 运行期参数与 `client_capability_baselines` 四端协议/模式基线，支持不进 Git 的同级 `fleet_profile.local.json` 覆盖层（`hook_safety` 上限只紧不松）；修复 `client_catalog_rules.claude.default_fallback_alias` 与 DSH `no_lifecycle_hooks` / `native_file_sandbox` 语义区分；
-  - 严格遵循 `cae-axioms` 命题 $B'$（只读探测 + 元配置提案/只读工单，硬禁自改主体代码层，封顶 `VERIFIED_NO_T`）：扩充 `fleet_state.py` `core_sha256` 全覆钩子、规则与代理模板；在 `install.py --audit-upgrade` 新增四端四值只读能力矩阵 `capability_matrix`、`agy plugin validate --strict` 校验、`evaluated_clients`/`skipped_clients` 防空真分母，以及运维阻断轨（`recommended_actions`，补齐 `fix_codex_package_isolation`、`fix_antigravity_manifest`、`review_claude_router_primary`、`fix_claude_fallback_alias`）与演进信号轨（`evolution_signals`，含 `evolve_dsh_hard_hooks` 与 `update_mode_workflow_guide`）双轨分离；
-  - 整篇重写公开文档并在 [docs/workflow-guide.md](docs/workflow-guide.md) 新增完整的《四客户端原生模式与本仓库协作指南》。
+- **同端原生编排解耦与核心安全加固（`template/user-guard/hooks/{uguard_hook,status_guard,session_context_loader,handoff_gate,reply_repeat_guard,user_words}.py`、`template/user-guard/skills/cae-axioms/scripts/_axiom_lib/replay.py`）**：
+  - 将 `cae_harness.py plan` 外置票据收口为仅硬守卫外部无头重负载（`cae_harness_headless`）与裸调无头 CLI（补齐 `agy -p`/`--print`/`--prompt`/`--input-format stream-json` 及 `manage_task(send_input)` 拦截）。同端只读多路子代理、用户显式发起的原生斜杠编排与原生子代理会话直接放行，未获指示可写多路在 AGY/Claude 走宿主 `ask`，Codex `PreToolUse` 按 fail-closed `deny` 拦截并停用续租。
+  - 外部写入续租强绑定 `call_id`、`tool_name` 与 `ext_target`，杜绝无关工具成功误激活租约。补齐 AGY `apply_patch` 与 `run_workflow`（含 `call_tool` 与别名追踪）的 R4 写边界检查。
+  - 三端有钩子端默认交接策略统一为 `advisory`，手动 `/compact` 独立计数不入自动熔断（Claude 补齐同偏移 `PostCompact` 去重），`/goal` 激活期不启发式强杀。Codex/Claude `Stop` 先核交接再核账单并合并 `systemMessage`，`reply_repeat_guard.py` 跨端 `advisory` 写入各端日志目录并按真实压缩计数核验。
+  - 加固 `cae-axioms` `verify-replay`：要求票据精确绑定当前 `packet_sha256`（杜绝同目录重导新包复用旧票据），并强制校验机械对账账本包含对应 `run_id`。
+- **三端单入口钩子、规则裁剪校验与安装器同步加固（`install.py`、`template/_shared/agents_spec.json`、`template/{user-guard,codex,claude}/`、`fleet_state.py`）**：
+  - 新增三端单入口调度器 `uguard_hook.py`（Antigravity、Codex、Claude Code 每事件 1 个进程；DSH 明确为 `no_lifecycle_hooks` 与 `native_file_sandbox`）。Codex 与 Claude 交接策略落盘至 `hooks/state/handoff/policy.json`，切换模式保持 `hooks.json` 字节恒定以保护 Codex `[hooks.state]` 信任哈希。
+  - 新增 `template/_shared/agents_spec.json` 作为三端只读代理唯一语义源，Claude 只读代理增补 `disallowedTools`、`permissionMode: dontAsk` 与 `maxTurns` 硬化。`install.py` 对 `rules/AGENTS.md` 的 `@client` 条件块执行静态闭合与合法性校验，按端零泄漏裁剪，镜像同步自动保留用户本机 `fleet_profile.local.json`，停止向普通宿主下发 `fleet-evolve` 并按活跃客户端过滤 `read_errors`。
+  - 扩充 `fleet_state.py` `core_sha256` 校验锁覆盖全部核心脚本、`install.ps1`/`install.sh`、`fleet_state.py`、钩子、规则、代理模板、技能文档、`template/claude/router/` 与 `tests/`。
+- **公共配置解耦、派工正交轴补全与四端元更新探针（`fleet_profile.json`、`ccswitch_admin.py`、`scripts/_harness/{config,engines,dispatch,read_plan,reconcile}.py`）**：
+  - 从公共 `fleet_profile.json` 解耦个人私有 CC Switch 卡片与模型覆盖，个人覆写统一移入不进 Git 的同级 `fleet_profile.local.json`（`hook_safety` 只紧不松）；`ccswitch_admin.py` 支持自动深度合并本地覆盖。
+  - 自动选路按 `--isolation` 过滤不兼容后端；`audit` 与 `batch` 补齐 `--clean-room`，`batch` 支持 `kind=gate` 多轮返修（`--max-rounds`）；默认票据目录按调用端隔离，原生通道按宿主能力校验，计划卡披露生效隔离与跨端同族独立性提醒。
+  - 严格遵循 `cae-axioms` 第一层 `四.3–四.4` 与第二层 `2C.3` 反身隔离红线：`install.py --audit-upgrade` 输出四端四值只读 `capability_matrix`、`evaluated_clients`/`skipped_clients` 及运维阻断（`recommended_actions`）与演进信号（`evolution_signals`）双轨分离。
+- **全套架构图重绘、受众分层文档重写与写作润色（`README.md`、`AGENTS.md`、`docs/`、`docs/assets/*.svg`、`CITATION.cff`、`SKILL.md`）**：
+  - 新增 [docs/assets/user-panorama-overview.svg](docs/assets/user-panorama-overview.svg) 与 [docs/assets/subagent-routing-decision.svg](docs/assets/subagent-routing-decision.svg) 并重绘其余 4 张架构图；整篇重写并按 `cae-writing` 润色全部公开文档与契约文件，消除全部断裂条款引用并全仓零违例通过 `check-grounding --target . --strict --doc-hygiene`。
 
 ---
 

@@ -1188,7 +1188,16 @@ def _peer_auto_ready(backends, name, *, ignore_cooldown=False, allow_lightweight
                 and info.get('available') and (name not in ('claude', 'dsh') or info.get('llm_configured')))
 
 
-def _resolve_role_engine(backends, caller, role_spec, prompt_text='', *, ignore_cooldown=False):
+def _isolation_supports_backend(prefix, isolation=''):
+    iso = str(isolation or '').strip().lower()
+    if iso == 'clean_room':
+        return prefix != 'agy'
+    if iso == 'hooks_only':
+        return prefix not in ('agy', 'dsh')
+    return True
+
+
+def _resolve_role_engine(backends, caller, role_spec, prompt_text='', *, ignore_cooldown=False, isolation=''):
     role_name = role_spec.split(':', 1)[1].strip().lower()
     roles = _fleet_profile().get('roles')
     role_cfg = roles.get(role_name) if isinstance(roles, dict) else None
@@ -1202,7 +1211,9 @@ def _resolve_role_engine(backends, caller, role_spec, prompt_text='', *, ignore_
         if not isinstance(raw_cand, str) or ':' not in raw_cand:
             continue
         cand_prefix, _ = _engine_parts(raw_cand)
-        if cand_prefix not in negated and _is_subscription_enabled(cand_prefix):
+        if (cand_prefix not in negated
+                and _isolation_supports_backend(cand_prefix, isolation)
+                and _is_subscription_enabled(cand_prefix)):
             try:
                 candidate_profile = resolve_execution_profile(backends, raw_cand)
                 if (cand_prefix == 'claude' and _per_backend_role_target(cand_prefix, _engine_parts(raw_cand)[1]) != 'fast'
@@ -1213,6 +1224,8 @@ def _resolve_role_engine(backends, caller, role_spec, prompt_text='', *, ignore_
                 continue
             parsed.append((cand_prefix, raw_cand))
     if not parsed:
+        if isolation:
+            raise HarnessError(f'隔离模式 {isolation} 下角色 {role_name} 无兼容的候选后端，请改用兼容客户端或调整 --isolation')
         raise HarnessError(f'提示词已排除角色 {role_name} 的全部候选后端，请显式指定 --engine/--worker')
     ready_peers = [spec for prefix, spec in parsed if prefix != caller_backend
                    and _peer_auto_ready(backends, prefix, ignore_cooldown=ignore_cooldown, allow_lightweight=(role_name == 'fast'))]
@@ -1242,7 +1255,7 @@ def _resolve_role_engine(backends, caller, role_spec, prompt_text='', *, ignore_
     raise HarnessError(f'未发现角色 {role_name} 可用的已安装后端，请先配置对应客户端')
 
 
-def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='', *, ignore_cooldown=False):
+def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='', *, ignore_cooldown=False, isolation=''):
     if user_prompt:
         hinted = _prompt_engine_spec(backends, user_prompt)
         if hinted:
@@ -1260,7 +1273,8 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
             explicit = hinted
         prompt_text = user_prompt
     if explicit and explicit.strip().lower().startswith('role:'):
-        explicit = _resolve_role_engine(backends, caller, explicit.strip(), prompt_text, ignore_cooldown=ignore_cooldown)
+        explicit = _resolve_role_engine(backends, caller, explicit.strip(), prompt_text,
+                                        ignore_cooldown=ignore_cooldown, isolation=isolation)
         name, _ = _engine_parts(explicit)
     elif explicit:
         name, model = _engine_parts(explicit)
@@ -1277,20 +1291,28 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
         }
         order = default_orders.get(resolve_caller(caller))
         if not order:
-            raise HarnessError('请指定 --caller，或指定 --engine/--worker/--left（或 role:<math|code|review|fast>）')
+            raise HarnessError('请指定 --caller，或指定 --engine/--worker/--left（或 role:<math|code|review|fast|orchestrator>）')
         negated = _extract_negated_backends(prompt_text)
-        allowed = [peer for peer in order if peer not in negated and _is_subscription_enabled(peer, backends.get(peer, {}).get('model'))
+        allowed = [peer for peer in order if peer not in negated
+                   and _isolation_supports_backend(peer, isolation)
+                   and _is_subscription_enabled(peer, backends.get(peer, {}).get('model'))
                    and (ignore_cooldown or not _active_quota_record(peer, backends.get(peer, {})))]
         if not allowed:
-            cooled = next((peer for peer in order if peer not in negated and _is_subscription_enabled(peer)
+            cooled = next((peer for peer in order if peer not in negated
+                           and _isolation_supports_backend(peer, isolation)
+                           and _is_subscription_enabled(peer)
                            and _active_quota_record(peer, backends.get(peer, {}))), None)
             if cooled:
                 raise HarnessError('候选客户端处于配额冷却', 'quota_exhausted', preflight_blocked=True,
                                    **_quota_user_choices(cooled, _active_quota_record(cooled, backends[cooled])))
+            if isolation:
+                raise HarnessError(f'隔离模式 {isolation} 下没有兼容的可用候选后端，请显式指定兼容的 --engine/--worker 或调整 --isolation')
             raise HarnessError('提示词已排除或停用全部候选后端，请显式指定 --engine/--worker')
         ready = next((peer for peer in allowed if _peer_auto_ready(backends, peer, ignore_cooldown=ignore_cooldown)), None)
         if not ready and not ignore_cooldown:
-            cooled = next((peer for peer in order if peer not in negated and _is_subscription_enabled(peer)
+            cooled = next((peer for peer in order if peer not in negated
+                           and _isolation_supports_backend(peer, isolation)
+                           and _is_subscription_enabled(peer)
                            and backends.get(peer, {}).get('available') and _active_quota_record(peer, backends[peer])), None)
             if cooled:
                 cooldown = _active_quota_record(cooled, backends[cooled])
@@ -1301,6 +1323,7 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
             if (
                 caller_backend
                 and caller_backend not in negated
+                and _isolation_supports_backend(caller_backend, isolation)
                 and _is_subscription_enabled(caller_backend, backends.get(caller_backend, {}).get('model'))
                 and (ignore_cooldown or not _active_quota_record(caller_backend, backends.get(caller_backend, {})))
                 and _peer_auto_ready(backends, caller_backend, ignore_cooldown=ignore_cooldown)

@@ -2,14 +2,14 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
 """
-uguard_hook.py - 四端共享单入口生命周期钩子调度器（纯 Python 3.11+ 标准库）。
+uguard_hook.py - 三端（Antigravity / Codex / Claude Code）共享单入口生命周期钩子调度器（纯 Python 3.11+ 标准库）。
 
 职责：
 1. 将 Antigravity、Codex、Claude Code 的各生命周期事件收口为单一、命令串字节恒定的入口进程，
-   将 Codex 与 Claude Code 单事件双进程冷启动降为单进程进程内串联执行；
+   将 Codex 与 Claude Code 单事件双进程冷启动降为单进程进程内串联执行（DSH 当前为 no_lifecycle_hooks，不接入本调度器）；
 2. 交接模式与压缩阈值改由运行时读取 fleet_profile.json（含 fleet_profile.local.json）或状态目录
    handoff/policy.json，切换策略时无需改动 hooks.json 命令串，从而保护 Codex [hooks.state] 信任哈希；
-3. 保留原有四个独立钩子脚本供离线单元测试或直接调用兼容，入口统一受 hook_safety 墙钟与条件内存上限保护。
+3. 保留原有四个事件处理脚本（配合共享基础库 user_words.py）供离线单元测试或直接调用兼容，入口统一受 hook_safety 墙钟与条件内存上限保护。
 """
 
 import argparse
@@ -95,18 +95,22 @@ def _merge_session_start_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Di
     hso2 = r2.get("hookSpecificOutput") if isinstance(r2.get("hookSpecificOutput"), dict) else {}
     ctx1 = str(hso1.get("additionalContext") or "")
     ctx2 = str(hso2.get("additionalContext") or "")
+    sys1 = str(r1.get("systemMessage") or "")
+    sys2 = str(r2.get("systemMessage") or "")
+    merged_sys = "\n\n".join(x for x in (sys1, sys2) if x)
     if ctx1 and ctx2:
         merged = dict(r1)
         merged_hso = dict(hso1)
         merged_hso["hookEventName"] = merged_hso.get("hookEventName") or "SessionStart"
         merged_hso["additionalContext"] = ctx1 + "\n\n---\n\n" + ctx2
         merged["hookSpecificOutput"] = merged_hso
+        if merged_sys:
+            merged["systemMessage"] = merged_sys
         return merged
-    if ctx1:
-        return r1
-    if ctx2:
-        return r2
-    return r1 or r2 or {}
+    base = dict(r1 if ctx1 else (r2 if ctx2 else (r1 or r2 or {})))
+    if merged_sys:
+        base["systemMessage"] = merged_sys
+    return base
 
 
 def _merge_pre_tool_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Dict[str, Any]:
@@ -114,21 +118,28 @@ def _merge_pre_tool_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Dict[st
     hso2 = r2.get("hookSpecificOutput") if isinstance(r2.get("hookSpecificOutput"), dict) else {}
     d1 = str(hso1.get("permissionDecision") or "")
     d2 = str(hso2.get("permissionDecision") or "")
+    sys1 = str(r1.get("systemMessage") or "")
+    sys2 = str(r2.get("systemMessage") or "")
+    merged_sys = "\n\n".join(x for x in (sys1, sys2) if x)
     if d1 == "deny":
         return r1
     if d2 == "deny":
         return r2
     if d1 == "ask":
+        merged = dict(r1)
         ctx2 = str(hso2.get("additionalContext") or "")
         if ctx2:
-            merged = dict(r1)
             merged_hso = dict(hso1)
             existing_ctx = str(merged_hso.get("additionalContext") or "")
             merged_hso["additionalContext"] = (existing_ctx + "\n\n---\n\n" + ctx2) if existing_ctx else ctx2
             merged["hookSpecificOutput"] = merged_hso
-            return merged
-        return r1
-    return r2 or r1 or {}
+        if merged_sys:
+            merged["systemMessage"] = merged_sys
+        return merged
+    base = dict(r2 or r1 or {})
+    if merged_sys:
+        base["systemMessage"] = merged_sys
+    return base
 
 
 def dispatch_hook_event(
@@ -141,7 +152,7 @@ def dispatch_hook_event(
     handoff_mode: Optional[str] = None,
     compact_limit: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """统一分派四阶段钩子事件（进程内懒加载执行，零额外子进程开销）。"""
+    """统一分派三端四阶段钩子事件（进程内懒加载执行，零额外子进程开销）。"""
     ev = event or str(payload.get("hookEventName") or payload.get("hook_event_name") or payload.get("eventName") or "")
 
     if client == "antigravity":
@@ -190,11 +201,16 @@ def dispatch_hook_event(
         return _merge_pre_tool_responses(r1, r2)
 
     if ev == "Stop":
+        # 对齐 Antigravity 执行序：先核验交接门禁（若 enforce 阶段硬阻断直接返回），再跑回合账单/实证核验并保留合并 systemMessage
+        r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
+        if isinstance(r2, dict) and r2.get("decision") == "block":
+            return r2
         import reply_repeat_guard  # noqa: E402
         r1 = reply_repeat_guard.handle_claude_stop_repeat_guard({**payload, "_client": client}, state_dir, log_dir)
         if isinstance(r1, dict) and r1.get("decision") == "block":
+            if isinstance(r2, dict) and r2.get("systemMessage") and not r1.get("systemMessage"):
+                return {**r1, "systemMessage": r2["systemMessage"]}
             return r1
-        r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
         return r2 or r1 or {}
 
     return {}
@@ -206,7 +222,7 @@ def main() -> None:
 
 
 def _main_inner() -> None:
-    parser = argparse.ArgumentParser(description="user-guard 四端统一单入口生命周期钩子调度器")
+    parser = argparse.ArgumentParser(description="user-guard 三端（Antigravity / Codex / Claude Code）统一单入口生命周期钩子调度器")
     parser.add_argument("--client", choices=("antigravity", "codex", "claude"), default="antigravity")
     parser.add_argument(
         "--event",

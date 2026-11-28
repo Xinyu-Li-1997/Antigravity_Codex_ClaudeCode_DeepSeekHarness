@@ -2434,7 +2434,8 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
     def test_codex_pretool_protocol(self):
         import subprocess
         script = HOOKS_DIR / "status_guard.py"
-        for command, expected in (("codex exec work", "deny"), ("touch ../outside/data", "ask"), ("python --version", None)):
+        # Codex PreToolUse 不支持 "ask"（上游会报钩子错误并 fail-open），因此高危越界按 fail-closed "deny" 拦截
+        for command, expected in (("codex exec work", "deny"), ("touch ../outside/data", "deny"), ("python --version", None)):
             payload = {"session_id": "codex-fixture", "tool_name": "exec_command", "tool_input": {"cmd": command}, "cwd": str(self.project)}
             result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(script), "--client", "codex",
                                      "--state-dir", str(self.state), "--log-dir", str(self.logs)],
@@ -2934,11 +2935,11 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                 payload["transcript_path"] = str(transcript)
             return status_guard.handle_claude_pre_tool_use(payload, self.state, self.logs)
 
-        # 1) H1: functions. / mcp__ 前缀剥离、小写 write/edit、apply_patch 多头核验与未解析补丁拦截
+        # 1) H1: functions. / mcp__ 前缀剥离、小写 write/edit、apply_patch 多头核验与未解析补丁拦截（Codex fail-closed deny，Claude 维持 ask）
         self.assertEqual(pre_native("codex", "functions.write", {"file_path": str(self.project / "ok.py")}), {})
         self.assertEqual(
             pre_native("codex", "functions.write", {"file_path": str(outside / "bad.py")})["hookSpecificOutput"]["permissionDecision"],
-            "ask",
+            "deny",
         )
         self.assertEqual(
             pre_native("claude", "mcp__fs__edit", {"path": str(outside / "bad.py")})["hookSpecificOutput"]["permissionDecision"],
@@ -2958,7 +2959,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
             "--- a/src/ok.py\n+++ b/src/ok.py\n@@ -1 +1 @@\n-old\n+new\n",
         ):
             res_patch = pre_native("codex", "functions.apply_patch", {"patch": bad_patch})
-            self.assertEqual(res_patch["hookSpecificOutput"]["permissionDecision"], "ask", bad_patch)
+            self.assertEqual(res_patch["hookSpecificOutput"]["permissionDecision"], "deny", bad_patch)
 
         # _claude_check_polling 前缀剥离
         self.assertEqual(pre_native("codex", "functions.exec_command", {"cmd": "tail -n 5 solver_run.log"}, sid="poll-codex"), {})
@@ -3437,7 +3438,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                  "tool_name": "functions.write_stdin", "tool_input": {"session_id": 7, field: f"rm -rf {out_file}\n"}},
                 self.state, self.logs,
             )
-            self.assertEqual(ws_hit.get("hookSpecificOutput", {}).get("permissionDecision"), "ask", field)
+            self.assertEqual(ws_hit.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", field)
 
         # 4) _check_dispatch_locked 纳入 shell / shell_command 并兼容列表态 command；轮询传入 base_cwd or cwd
         for s_tool, s_input in (
@@ -3557,7 +3558,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                  "tool_name": "functions.apply_patch", "tool_input": empty_patch_inp},
                 self.state, self.logs,
             )
-            self.assertEqual(ap_res.get("hookSpecificOutput", {}).get("permissionDecision"), "ask", empty_patch_inp)
+            self.assertEqual(ap_res.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", empty_patch_inp)
 
     def test_r2_s2_05_ux_messages_pending_ticket_codex_stderr_and_env_isolation(self):
         import subprocess
@@ -3930,11 +3931,15 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         r2 = call_agy("edit_file", {"Path": str(outside / "b.py"), "Target": "x = 2", "Replacement": "x = 20"})
         self.assertEqual(r2["decision"], "force_ask")
         # 用户点击拒绝后仍必须继续弹窗
-        _append_jsonl(tp, {"type": "TOOL_RESULT", "status": "ERROR", "content": "Tool call denied by user"})
+        _append_jsonl(tp, {"type": "TOOL_RESULT", "tool_name": "edit_file", "status": "ERROR", "content": "Tool call denied by user"})
         r3 = call_agy("edit_file", {"Path": str(outside / "b.py"), "Target": "x = 2", "Replacement": "x = 20"})
         self.assertEqual(r3["decision"], "force_ask")
-        # 用户批准并成功执行后，同会话同目录后续常规编辑静默放行
-        _append_jsonl(tp, {"type": "TOOL_RESULT", "status": "DONE", "content": "Made 1 replacement"})
+        # 无关只读工具的成功回执严禁误激活待批外部写租约（Codex S1 调用绑定修复）
+        _append_jsonl(tp, {"type": "TOOL_RESULT", "tool_name": "read_file", "status": "DONE", "content": "Read ok"})
+        r3_unrelated = call_agy("edit_file", {"Path": str(outside / "b.py"), "Target": "x = 2", "Replacement": "x = 20"})
+        self.assertEqual(r3_unrelated["decision"], "force_ask")
+        # 用户批准并成功执行匹配写工具后，同会话同目录后续常规编辑静默放行
+        _append_jsonl(tp, {"type": "TOOL_RESULT", "tool_name": "edit_file", "status": "DONE", "content": "Made 1 replacement"})
         r4 = call_agy("edit_file", {"Path": str(outside / "b.py"), "Target": "x = 2", "Replacement": "x = 20"})
         self.assertEqual(r4["decision"], "allow")
         # 删除该外部目录或新建全新外部永久目录依然触发确认
@@ -4923,6 +4928,125 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         self.assertFalse(shell_lex.parse_readonly_git_prefix(["git", "grep", "-nO", "foo"])[0])
         self.assertFalse(shell_lex.parse_readonly_git_prefix(["git", "-c", "diff.external=sh", "diff"])[0])
         self.assertTrue(shell_lex.parse_readonly_git_prefix(["git", "grep", "-n", "-E", "foo|bar"])[0])
+
+    def test_v30_wave1_security_and_hook_hardening(self):
+        """波次 1 安全与钩子缺陷专项回归：AGY 补丁/工作流 AST/send_input/批量子代理、Codex fail-closed、跨端手压与日志、uguard 合并。"""
+        import importlib
+        handoff_gate = importlib.import_module("handoff_gate")
+        uguard_hook = importlib.import_module("uguard_hook")
+
+        outside = self.root / "outside_wave1"
+        outside.mkdir(exist_ok=True)
+        (outside / "ext.py").write_text("x = 1\n", encoding="utf-8")
+        (self.project / "inside.py").write_text("y = 2\n", encoding="utf-8")
+        tp = self.root / "wave1_agy.jsonl"
+        _append_jsonl(tp, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/teamwork 用 run_workflow 修复 inside.py"})
+
+        def call_agy(tool_name, tool_args, *, cid="wave1-agy-cid", call_id=""):
+            tc = {"name": tool_name, "args": tool_args}
+            if call_id:
+                tc["id"] = call_id
+            return status_guard.handle_pre_tool_use({
+                "conversationId": cid, "cwd": str(self.project), "workspacePaths": [str(self.project)],
+                "transcriptPath": str(tp), "toolCall": tc,
+            })
+
+        # 1) AGY apply_patch R4 边界：项目内放行，项目外弹窗
+        ok_patch = "*** Begin Patch\n*** Update File: inside.py\n@@\n-y = 2\n+y = 3\n*** End Patch\n"
+        bad_patch = "*** Begin Patch\n*** Update File: ../outside_wave1/ext.py\n@@\n-x = 1\n+x = 2\n*** End Patch\n"
+        self.assertEqual(call_agy("apply_patch", {"patch": ok_patch})["decision"], "allow")
+        self.assertEqual(call_agy("apply_patch", {"patch": bad_patch})["decision"], "force_ask")
+
+        # 2) AGY manage_task(Action="send_input") 拦截裸调与项目外写命令，放行安全输入
+        self.assertEqual(call_agy("manage_task", {"Action": "send_input", "TaskId": "t1", "Input": "codex exec fix\n"})["decision"], "deny")
+        self.assertEqual(call_agy("manage_task", {"Action": "send_input", "TaskId": "t1", "Input": f"touch {outside / 'leak.txt'}\n"})["decision"], "force_ask")
+        self.assertEqual(call_agy("manage_task", {"Action": "send_input", "TaskId": "t1", "Input": "y\n"})["decision"], "allow")
+
+        # 3) AGY run_workflow AST：支持真实 call_tool(name, **kwargs)，项目内放行、项目外与别名绕过拦截
+        wf_ok = 'call_tool("write_file", Path="inside.py", Content="ok", Overwrite=True)\n'
+        wf_ext = f'call_tool("write_file", Path={str(outside / "ext.py")!r}, Content="bad", Overwrite=True)\n'
+        wf_alias = 'fn = call_tool\nfn("run_command", CommandLine="touch ../outside_wave1/pwn.txt")\n'
+        self.assertEqual(call_agy("run_workflow", {"Script": wf_ok})["decision"], "allow")
+        self.assertEqual(call_agy("run_workflow", {"Script": wf_ext})["decision"], "force_ask")
+        self.assertEqual(call_agy("run_workflow", {"Script": wf_alias})["decision"], "force_ask")
+
+        # 4) AGY 批量 invoke_subagent(Subagents=[...]) 正确拆解流数与只读性
+        ro_batch = {"Subagents": [
+            {"TypeName": "readonly-auditor", "Role": "A", "Prompt": "check"},
+            {"TypeName": "readonly-reader", "Role": "B", "Prompt": "read"},
+        ]}
+        mixed_batch = {"Subagents": [
+            {"TypeName": "readonly-auditor", "Role": "A", "Prompt": "check"},
+            {"TypeName": "self", "Role": "Writer", "Prompt": "edit"},
+        ]}
+        self.assertEqual(status_guard._native_call_stream_weight("invoke_subagent", ro_batch), 2)
+        self.assertTrue(status_guard._native_readonly(ro_batch))
+        self.assertEqual(status_guard._native_call_stream_weight("invoke_subagent", mixed_batch), 2)
+        self.assertFalse(status_guard._native_readonly(mixed_batch))
+
+        # 5) 外部写租约严格绑定 call_id：不匹配 call_id 的成功回执绝不激活租约，匹配后才放行同目录编辑
+        r_ask = call_agy("edit_file", {"Path": str(outside / "ext.py"), "Target": "x = 1", "Replacement": "x = 2"}, cid="lease-bind-cid", call_id="cid-write-1")
+        self.assertEqual(r_ask["decision"], "force_ask")
+        _append_jsonl(tp, {"type": "TOOL_RESULT", "call_id": "cid-other-99", "tool_name": "edit_file", "status": "DONE", "content": "other"})
+        r_still = call_agy("edit_file", {"Path": str(outside / "ext.py"), "Target": "x = 1", "Replacement": "x = 2"}, cid="lease-bind-cid", call_id="cid-write-2")
+        self.assertEqual(r_still["decision"], "force_ask")
+        _append_jsonl(tp, {"type": "TOOL_RESULT", "call_id": "cid-write-2", "tool_name": "edit_file", "status": "DONE", "content": "Made 1 replacement"})
+        r_ok = call_agy("edit_file", {"Path": str(outside / "ext.py"), "Target": "x = 2", "Replacement": "x = 3"}, cid="lease-bind-cid", call_id="cid-write-3")
+        self.assertEqual(r_ok["decision"], "allow")
+
+        # 6) Codex / Claude 手动 /compact 不计入自动 compactionCount，Claude 连续 PostCompact 均计入
+        cx_tp = self.root / "codex_compact.jsonl"
+        _append_jsonl(cx_tp, {"type": "session_meta", "payload": {"id": "sess-cx-man", "cwd": str(self.project)}})
+        cx_state = {"conversationId": "sess-cx-man", "compactionCount": 0, "manualCompactCount": 0}
+        handoff_gate._reconcile_codex_compactions(
+            {"hook_event_name": "PostCompact", "turn_id": "turn-m1", "trigger": "manual"}, cx_tp, cx_state
+        )
+        self.assertEqual(cx_state["compactionCount"], 0)
+        self.assertEqual(cx_state["manualCompactCount"], 1)
+
+        cl_tp = self.root / "claude_compact.jsonl"
+        _append_jsonl(cl_tp, {"type": "user", "message": {"role": "user", "content": "开始分析"}})
+        cl_state = {"compactionCount": 0, "manualCompactCount": 0}
+        handoff_gate._reconcile_claude_compactions({"hook_event_name": "PostCompact", "trigger": "manual"}, cl_tp, cl_state)
+        self.assertEqual(cl_state["compactionCount"], 0)
+        self.assertEqual(cl_state["manualCompactCount"], 1)
+        handoff_gate._reconcile_claude_compactions({"hook_event_name": "PostCompact", "trigger": "auto"}, cl_tp, cl_state)
+        # 同一偏移的重复 PostCompact 投递去重为 1；有新对话推进后的第二次预刷盘 PostCompact 计为 2
+        handoff_gate._reconcile_claude_compactions({"hook_event_name": "PostCompact", "trigger": "auto"}, cl_tp, cl_state)
+        self.assertEqual(cl_state["compactionCount"], 1)
+        _append_jsonl(cl_tp, {"type": "user", "message": {"role": "user", "content": "继续推进第二阶段"}})
+        handoff_gate._reconcile_claude_compactions({"hook_event_name": "PostCompact", "trigger": "auto"}, cl_tp, cl_state)
+        self.assertEqual(cl_state["compactionCount"], 2)
+
+        # 7) reply_repeat_guard 跨端 advisory 日志写入 logs_dir/lifecycle.log，且 pending_ticket 跨行匹配不污染 blockedSignatures
+        cl_logs = self.root / "cl_custom_logs"
+        cl_logs.mkdir(exist_ok=True)
+        cl_state_dir = self.root / "cl_custom_state"
+        cl_state_dir.mkdir(exist_ok=True)
+        cl_stop_tp = self.root / "cl_stop_adv.jsonl"
+        _append_jsonl(cl_stop_tp, {"type": "user", "message": {"role": "user", "content": "核查目标服务状态"}})
+        _append_jsonl(cl_stop_tp, {"type": "assistant", "message": {"role": "assistant", "content": "已核实目标服务不存在且未连接。"}})
+        res_cl_stop = reply_repeat_guard.handle_claude_stop_repeat_guard(
+            {"_client": "claude", "session_id": "cl-adv-1", "transcript_path": str(cl_stop_tp), "last_assistant_message": "已核实目标服务不存在且未连接。"},
+            cl_state_dir, cl_logs,
+        )
+        self.assertEqual(res_cl_stop, {})
+        self.assertTrue((cl_logs / "lifecycle.log").is_file())
+        self.assertIn("Stop:advisory:unverified_negative_claim", (cl_logs / "lifecycle.log").read_text(encoding="utf-8"))
+
+        # 8) uguard_hook 合并 SessionStart 与 PreToolUse 响应时保留 systemMessage
+        m_ss = uguard_hook._merge_session_start_responses(
+            {"systemMessage": "msg-a", "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "ctx-a"}},
+            {"systemMessage": "msg-b", "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "ctx-b"}},
+        )
+        self.assertIn("msg-a", m_ss.get("systemMessage", ""))
+        self.assertIn("msg-b", m_ss.get("systemMessage", ""))
+        m_pt = uguard_hook._merge_pre_tool_responses(
+            {"systemMessage": "warn-1"},
+            {"systemMessage": "warn-2", "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}},
+        )
+        self.assertIn("warn-1", m_pt.get("systemMessage", ""))
+        self.assertIn("warn-2", m_pt.get("systemMessage", ""))
 
 
 if __name__ == "__main__":

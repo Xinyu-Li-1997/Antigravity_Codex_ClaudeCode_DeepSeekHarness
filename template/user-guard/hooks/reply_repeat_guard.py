@@ -1689,6 +1689,7 @@ def _check_turn_evidence_locked(
     *,
     client: str = "antigravity",
     defer_deliverable_review: bool = False,
+    logs_dir: Optional[Path] = None,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """统一执行三端回合实证核验（单次扫描，每回合至多拦截一次）：零探测否定、局部排查全称缺口、长文单端免审。"""
     record = state["turns"][turn_key]
@@ -1720,7 +1721,12 @@ def _check_turn_evidence_locked(
             if sig not in advisories:
                 advisories.append(sig)
                 _save_repeat_state(state_file, state, sid)
-            log_event(f"Stop:advisory:{ev_kind}", sid, reason)
+            if logs_dir is not None:
+                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                    "event": f"Stop:advisory:{ev_kind}", "client": client, "session_id": sid, "reason": reason,
+                })
+            else:
+                log_event(f"Stop:advisory:{ev_kind}", sid, reason)
             return None
         if _heavy_report_blocked(state_file.parent, sid, turn_key, payload):
             return None
@@ -1772,7 +1778,7 @@ def _check_turn_evidence_locked(
 
 
 _PENDING_TICKET_STATUS_RE = re.compile(
-    r"票据(?:[：:]|\s+)\s*`*([0-9a-fA-F_-]{8,64})`*[^\n]*?状态[：:]\s*`*PENDING`*\b",
+    r"票据(?:[：:]|\s+)\s*`*([0-9a-fA-F_-]{8,64})`*(?:[^\n]*\n?[^\n]*?)状态[：:]\s*`*PENDING`*\b",
     re.I,
 )
 
@@ -1814,10 +1820,12 @@ def _check_repeated_pending_ticket_locked(
     if shown.get(tid) != checkpoint_step:
         shown[tid] = checkpoint_step
         return None
+    ticket_sig = f"pending_ticket:{tid}:{checkpoint_step}"
     blocked_sigs = record.setdefault("blockedSignatures", [])
-    if blocked_sigs or _heavy_report_blocked(state_dir, sid, turn_key, payload):
+    blocked_tickets = record.setdefault("blockedPendingTickets", [])
+    if ticket_sig in blocked_tickets or ticket_sig in blocked_sigs or _has_terminal_block_sig(blocked_sigs) or _heavy_report_blocked(state_dir, sid, turn_key, payload):
         return None
-    blocked_sigs.append(f"pending_ticket:{tid}:{checkpoint_step}")
+    blocked_tickets.append(ticket_sig)
     record["lastStepIndex"] = step_idx
     if message_id:
         record["lastMessageId"] = message_id
@@ -2213,7 +2221,7 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
             if correction := _check_test_suite_locked(payload, reply, state_file, state, sid, turn_key, "block"):
                 return correction
             if ev_hit := _check_turn_evidence_locked(
-                payload, reply, state_file, state, sid, turn_key, "block", client=client,
+                payload, reply, state_file, state, sid, turn_key, "block", client=client, logs_dir=logs_dir,
             ):
                 ev_kind, ev_resp = ev_hit
                 user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
@@ -2223,8 +2231,17 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
             if ((step is not None and step == record["lastStepIndex"])
                     or (message_id and message_id == record.get("lastMessageId"))):
                 return {}
+            native_compact_cp = -1
+            for h_cand in (state_dir / "handoff" / f"{sid}_handoff_gate.json", state_dir / f"{sid}_handoff_gate.json"):
+                h_state = user_words._read_state_json(h_cand)
+                if isinstance(h_state, dict):
+                    cc = h_state.get("compactionCount")
+                    mc = h_state.get("manualCompactCount")
+                    if type(cc) is int or type(mc) is int:
+                        native_compact_cp = (cc if type(cc) is int else 0) + (mc if type(mc) is int else 0)
+                        break
             if ticket_block := _check_repeated_pending_ticket_locked(
-                reply, state_file, state, record, -1,
+                reply, state_file, state, record, native_compact_cp,
                 state_dir, sid, turn_key, payload, step, "block", message_id=message_id,
             ):
                 user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
