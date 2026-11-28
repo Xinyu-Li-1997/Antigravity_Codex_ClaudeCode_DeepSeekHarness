@@ -127,6 +127,11 @@ def _build_blind_stage_view(stage: str, rec: Dict[str, Any]) -> Dict[str, Any]:
             carried[k] = _strip_blind_item(v, {"objects_fixed", "relation_fixed", "constraints_fixed", "note"})
         elif k == "constraint_pairs" and isinstance(v, list):
             carried[k] = _strip_blind_item(v, {"claimed_hierarchy", "explicit_preference_declared", "co_asserted", "note"})
+        elif k == "quantifier_scopes" and isinstance(v, list):
+            carried[k] = _strip_blind_item(
+                v,
+                {"supported_domain", "supported_conditions", "existential_witness_element", "note", "witnesses"},
+            )
         elif k in ("internal_verification", "external_validation", "verification", "validation"):
             # S2 清零：仅当原值确为非空字典时标记 declared_present=True
             carried[k] = {"declared_present": isinstance(v, dict) and bool(v)}
@@ -159,6 +164,8 @@ def _build_blind_stage_view(stage: str, rec: Dict[str, Any]) -> Dict[str, Any]:
                 "stdout_sha256": w.get("stdout_sha256"),
                 "target_files": [tf.get("file") for tf in (w.get("target_files") or [])],
                 "domain_spec": (w.get("domain_spec") or {}).get("file") if isinstance(w.get("domain_spec"), dict) else None,
+                "domain_sha256": (w.get("domain_spec") or {}).get("domain_sha256") if isinstance(w.get("domain_spec"), dict) else None,
+                "exhaustive_domain_size": w.get("exhaustive_domain_size"),
             })
         elif wtype == "lean_theorem":
             witness_refs.append({
@@ -199,6 +206,9 @@ def _expected_blind_assertions_template(stage: str, rec: Dict[str, Any]) -> Dict
         if meta.get("exit_kind") == "sufficient_certificate":
             allowed_certs = " | ".join(sorted(SUFFICIENT_CERTIFICATE_KINDS))
             tpl["sufficient_certificate_kind"] = f"<{allowed_certs}>"
+            tpl["actual_state_in_reachable_domain"] = "<true | false>"
+            if meta.get("sufficient_certificate_kind") == "exhaustive_domain":
+                tpl["claimed_domain_covers_effective_claim"] = "<true | false>"
         return tpl
     return {}
 
@@ -263,6 +273,27 @@ def _verify_blind_assertions(
                         "author_value": orig_kind,
                         "replayer_value": rep_kind,
                     })
+                orig_in_reach = meta.get("actual_state_in_reachable_domain")
+                if type(orig_in_reach) is not bool:
+                    raw_exit = (rec.get("payload") or {}).get("review_exit")
+                    orig_in_reach = bool(raw_exit.get("actual_state_in_reachable_domain", False)) if isinstance(raw_exit, dict) else False
+                rep_in_reach = ba.get("actual_state_in_reachable_domain")
+                if type(rep_in_reach) is not bool or rep_in_reach != orig_in_reach:
+                    mismatches.append({
+                        "stage": st,
+                        "field": "actual_state_in_reachable_domain",
+                        "author_value": orig_in_reach,
+                        "replayer_value": rep_in_reach,
+                    })
+                if orig_kind == "exhaustive_domain":
+                    rep_cov = ba.get("claimed_domain_covers_effective_claim")
+                    if rep_cov is not True:
+                        mismatches.append({
+                            "stage": st,
+                            "field": "claimed_domain_covers_effective_claim",
+                            "author_value": True,
+                            "replayer_value": rep_cov,
+                        })
     return mismatches
 
 
@@ -507,7 +538,12 @@ def _verify_harness_ledger_crosscheck(
     if not rec_md.is_file():
         raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"harness 对账账本缺少 {rec_md.name}")
     rec_text = rec_md.read_text(encoding="utf-8", errors="replace")
-    if run_id not in rec_text:
+    has_full_run_id = run_id in rec_text
+    has_legacy_reconcile_hdr = (
+        f"# 机械对账表（`{run_id[:12]}`" in rec_text
+        and str(packet_dir.resolve()) in rec_text
+    )
+    if not (has_full_run_id or has_legacy_reconcile_hdr):
         raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"对账文件 {rec_md.name} 未包含对应 run_id({run_id})，疑似空壳或错配文件")
     declared_rec_shas = re.findall(r"packet_sha256\s*[:=]\s*([0-9a-fA-F]{64})", rec_text)
     if declared_rec_shas and packet_sha not in declared_rec_shas:

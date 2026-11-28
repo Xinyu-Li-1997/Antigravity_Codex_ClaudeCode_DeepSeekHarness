@@ -186,11 +186,11 @@ python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标�
 
 ### 2. 状态机安全不变量、双哈希失活与净室 `packet_replay`
 
-- **单源严格 Schema 与前驱哈希链**：拒绝未知键、重复 JSON 键、布尔冒充整数与字符串真值强转；每次推进重算 `stage_digest` 与 `immutable_conflict_history` 哈希链并持跨平台文件锁写盘。
-- **双哈希精准失活**：同时记录 `raw_sha256` 与 `\r\n -> \n` 归一化的 `normalized_sha256`，第 $k$ 关源码漂移仅精准将第 $k$ 关及下游置为 `STALE_INVALIDATED`；根冲突吸收态 `HALT_ROOT_CONFLICT` 绝不因文件漂移自动解锁。
-- **净室复演与票据强绑定**：`export-packet` 剥离主会话自评结论打包 `blobs`；升格 `VERIFIED_*` 需经支持 `--clean-room` 的后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）。`verify-replay` 严格交叉验签精确绑定当前 `packet_sha256` 的 `APPROVED` 票据、含对应 `run_id` 的机械对账账本、零改动净室回执与逐关盲推断言（防同目录重导包复用旧票据），且绝不自动执行包内命令，含实跑探针时升格须显式传 `--allow-probe-exec`。
+- **单源严格 Schema、分档禁区与前驱哈希链**：拒绝未知键、重复 JSON 键、布尔冒充整数与字符串真值强转；`non_formalized_zones` 按 `--profile core` 与 `cae` 隔离以防连续分析与物理标签倒灌第一层；每次推进重算 `stage_digest` 与 `immutable_conflict_history` 哈希链并持跨平台文件锁写盘。
+- **双哈希精准失活与冲突吸收态**：每个锚定文件同时记录 `raw_sha256` 与 `\r\n -> \n` 归一化的 `normalized_sha256`。第 $k$ 关源码漂移仅将第 $k$ 关及下游置为 `STALE_INVALIDATED`。`HALT_ROOT_CONFLICT`、`HALT_CLOSURE_CONFLICT` 与 `HALT_VV_CONFLICT` 绝不因文件漂移解锁，仅开放 `rebase_ontology` 与 `downgrade_claim` 出边。
+- **净室复演与票据强绑定**：`export-packet` 剥离主会话自评结论打包 `blobs`；升格 `VERIFIED_*` 需经支持 `--clean-room` 的后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）。`verify-replay` 严格交叉验签精确绑定当前 `packet_sha256` 的 `APPROVED` 票据、含完整 `run_id` 的机械对账账本、零改动净室回执与逐关盲推断言（含 `actual_state_in_reachable_domain` 与 `exhaustive_domain` 论域覆盖双锁），且绝不自动执行包内命令，含实跑探针时升格须显式传 `--allow-probe-exec`。
 
 ### 3. 纯核 Lean 4 反空真门禁与真内核重放
 
 - **静态预检硬短路**：剥离注释后逐词法拦截 `sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`partial`、`opaque`、`implemented_by`、`extern`、`csimp`、`initialize`、`run_cmd`、`native_decide` 与非法 `set_option`（仅独占行放行 `set_option autoImplicit false`），并核验零前提 `Nonempty` 见证。
-- **受控真内核编译与重放（`--run-lean` / `--wsl-lean`）**：内置目录真内核校验锁定黄金版本前缀 Lean `4.36.x`（版本失配报 `GOLDEN_BASELINE_VERSION_MISMATCH` 拒绝静默跳过），并锁验 `KernelAudit.lean` SHA-256。编译 `.olean` 在洁净临时目录与隔离 `LEAN_PATH` 中完成，随后禁初始化器执行 `Kernel.Environment.replay`，逐常量核查 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}` 与 `LogicCore.lean` 40 条黄金签名。四份纯核骨架均零 Mathlib、零 Lake，Windows 与 WSL2 可独立校验。
+- **受控真内核编译与重放（`--run-lean` / `--wsl-lean`）**：内置目录真内核校验锁定黄金版本前缀 Lean `4.36.x`（版本失配报 `GOLDEN_BASELINE_VERSION_MISMATCH` 拒绝静默跳过，自定义目录含 `LogicCore.lean` 时诚实输出版本跳过提示），并锁验 `KernelAudit.lean` SHA-256。编译 `.olean` 在洁净临时目录与隔离 `LEAN_PATH` 中完成，随后禁初始化器执行 `Kernel.Environment.replay`，逐常量核查 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}` 与 `LogicCore.lean` 44 条黄金签名。四份纯核骨架均零 Mathlib、零 Lake，Windows 与 WSL2 可独立校验。

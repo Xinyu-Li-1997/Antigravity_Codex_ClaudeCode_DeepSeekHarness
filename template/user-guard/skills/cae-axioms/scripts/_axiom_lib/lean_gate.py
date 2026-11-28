@@ -663,6 +663,7 @@ def _evaluate_kernel_audit_modules(
         })
 
     version_matches_golden = bool(lean_version and f"version {GOLDEN_LEAN_VERSION_PREFIX}" in lean_version)
+    golden_cnt = len(LOGIC_CORE_GOLDEN_TYPE_HASHES)
     if "LogicCore" in expected_modules and is_default_dir:
         if not lean_version:
             golden_summary["status"] = "version_unavailable"
@@ -670,7 +671,7 @@ def _evaluate_kernel_audit_modules(
                 "file": "LogicCore.lean",
                 "line": 1,
                 "code": "LEAN_VERSION_UNAVAILABLE",
-                "detail": "无法获取 Lean 编译器版本信息，拒绝跳过 LogicCore 40 条黄金类型签名校验",
+                "detail": f"无法获取 Lean 编译器版本信息，拒绝跳过 LogicCore {golden_cnt} 条黄金类型签名校验",
             })
         elif not version_matches_golden:
             golden_summary["status"] = "version_mismatch_skipped"
@@ -678,11 +679,21 @@ def _evaluate_kernel_audit_modules(
                 "file": "LogicCore.lean",
                 "line": 1,
                 "code": "GOLDEN_BASELINE_VERSION_MISMATCH",
-                "detail": f"当前 Lean 版本 {lean_version!r} 与黄金基线版本前缀 {GOLDEN_LEAN_VERSION_PREFIX!r} 不匹配，拒绝静默跳过 40 条黄金签名校验",
+                "detail": f"当前 Lean 版本 {lean_version!r} 与黄金基线版本前缀 {GOLDEN_LEAN_VERSION_PREFIX!r} 不匹配，拒绝静默跳过 {golden_cnt} 条黄金签名校验",
             })
         else:
             golden_summary["checked"] = True
             golden_summary["status"] = "verified"
+    elif "LogicCore" in expected_modules:
+        if version_matches_golden:
+            golden_summary["checked"] = True
+            golden_summary["status"] = "verified"
+        else:
+            golden_summary["status"] = "custom_dir_version_mismatch_skipped"
+            golden_summary["warning"] = (
+                f"自定义 --lean-dir 包含 LogicCore.lean，但当前 Lean 版本 {lean_version or 'unknown'!r} "
+                f"与黄金基线前缀 {GOLDEN_LEAN_VERSION_PREFIX!r} 不匹配，已跳过内置 {golden_cnt} 条黄金类型签名比对"
+            )
 
     for m in kernel_rep.get("modules", []):
         mod_name = str(m.get("module") or "")

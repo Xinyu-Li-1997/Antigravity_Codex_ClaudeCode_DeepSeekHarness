@@ -61,12 +61,16 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             set(rep["checked_files"]),
             {"LogicCore.lean", "ConvexDirectSum.lean", "GalileanBox.lean", "DissipationGeneric.lean"},
         )
-        # 核验四个模块核心定理（含 LogicCore 40 条纯核定理）与全部 structure/inductive Nonempty 见证
+        # 核验四个模块核心定理（含 LogicCore 44 条纯核定理）与全部 structure/inductive Nonempty 见证
         for thm in (
             "strawson_russell_bivalent_collapse",
             "semantic_trichotomy_exhaustive",
             "identity_relock_theory_nonequiv",
             "definition_relaxation_violates_original",
+            "forall_domain_antitone",
+            "forall_domain_overreach_counterexample",
+            "empty_domain_forall_not_entails_exists",
+            "exists_not_entails_forall_counterexample",
             "constraint_seven_way_exhaustive",
             "constraint_role_unique",
             "validOccupancy_iff_seven_patterns",
@@ -82,7 +86,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             "same_repr_checker_cannot_separate_mixed_fiber",
         ):
             self.assertIn(thm, rep["public_theorems"]["LogicCore"])
-        self.assertEqual(len(rep["public_theorems"]["LogicCore"]), 40)
+        self.assertEqual(len(rep["public_theorems"]["LogicCore"]), 44)
         self.assertIn("convex_shrink_preserves_proj0", rep["public_theorems"]["ConvexDirectSum"])
         self.assertIn("directSum_decomp_unique", rep["public_theorems"]["ConvexDirectSum"])
         self.assertIn("convex_quadratic_gap_ne", rep["public_theorems"]["ConvexDirectSum"])
@@ -1038,11 +1042,11 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             self.assertEqual(out_rep["lean_compiler_status"], "passed")
 
     def test_08_core_profile_universal_axiom_machine_for_non_cae_projects(self) -> None:
-        # 1) check-lean --profile core 仅核验 LogicCore.lean（40 条定理，零 CFD 耦合）
+        # 1) check-lean --profile core 仅核验 LogicCore.lean（44 条定理，零 CFD 耦合）
         rc_cl, rep_cl = _run_gate("check-lean", "--profile", "core")
         self.assertEqual(rc_cl, 0, rep_cl)
         self.assertEqual(rep_cl["checked_files"], ["LogicCore.lean"])
-        self.assertEqual(len(rep_cl["public_theorems"]["LogicCore"]), 40)
+        self.assertEqual(len(rep_cl["public_theorems"]["LogicCore"]), 44)
 
         with tempfile.TemporaryDirectory(prefix="axioms-core-") as tmp:
             root = Path(tmp).resolve()
@@ -1920,7 +1924,12 @@ class TestCaeAxiomsOffline(unittest.TestCase):
                 "target_files": ["guard.py"],
             }]
 
-            def run_core_case(name: str, l3_probe: list, extra_l3_exit: dict | None = None) -> Path:
+            def run_core_case(
+                name: str,
+                l3_probe: list,
+                extra_l3_exit: dict | None = None,
+                extra_l3_top: dict | None = None,
+            ) -> Path:
                 cf = root / f"{name}.json"
                 _run_gate("init", "--profile", "core", "--case", str(cf), "--project-root", str(proj), "--subject", name, "--claim", f"{name} 安全守卫")
                 for st, body, ex in (
@@ -1934,6 +1943,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
                     ("L3_EMPIRICAL_EXIT", {
                         "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
                         "construction_inputs": ["dev1"], "evaluation_inputs": ["eval1"],
+                        **(extra_l3_top or {}),
                         "review_exit": {
                             "exit_kind": "sufficient_certificate",
                             "bridge_premise_ref": "B_guard: guard.py 全集对应有限可达域",
@@ -2109,6 +2119,14 @@ class TestCaeAxiomsOffline(unittest.TestCase):
                 return rp
 
             def mk_all_ok(cert_kind: str = "finite_probe_only") -> dict:
+                l3_ba: dict = {
+                    "target_exogenous": True,
+                    "exit_kind": "sufficient_certificate",
+                    "sufficient_certificate_kind": cert_kind,
+                    "actual_state_in_reachable_domain": True,
+                }
+                if cert_kind == "exhaustive_domain":
+                    l3_ba["claimed_domain_covers_effective_claim"] = True
                 return {
                     "L0_WELLFORMED": {"verdict": "consistent", "requested_paths": [], "rationale": "L0 源码与良构守卫一致"},
                     "L1_ROOT_CONSISTENCY": {"verdict": "consistent", "requested_paths": [], "rationale": "L1 模块无环一致"},
@@ -2118,11 +2136,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
                     },
                     "L3_EMPIRICAL_EXIT": {
                         "verdict": "consistent", "requested_paths": [], "rationale": "L3 外生探针实证一致",
-                        "blind_assertions": {
-                            "target_exogenous": True,
-                            "exit_kind": "sufficient_certificate",
-                            "sufficient_certificate_kind": cert_kind,
-                        },
+                        "blind_assertions": l3_ba,
                     },
                 }
 
@@ -2198,7 +2212,19 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             self.assertEqual(out_rt["error_code"], "T_ASSERTION_NOT_GRANTED")
 
             # Case B：exhaustive_domain 穷举有限可达域 + 首次即通过净室复演 -> 升格 VERIFIED_T_ASSERTED（PASSED_ALL_GATES）
-            case_exh = run_core_case("case_exh", live_exhaustive_probe, {"sufficient_certificate_kind": "exhaustive_domain"})
+            pos_ok = {
+                "positive_inference_audit": {
+                    "premise_observation_satisfiable": True,
+                    "observation_non_idle": True,
+                    "dependency_chain_free_of_H": True,
+                }
+            }
+            case_exh = run_core_case(
+                "case_exh",
+                live_exhaustive_probe,
+                {"sufficient_certificate_kind": "exhaustive_domain", "claimed_domain": ["a", "b"]},
+                pos_ok,
+            )
             # Sol B04：仅篡改磁盘 current_state=VERIFIED_T_ASSERTED 伪造终态 -> report --require-t-asserted 必须拒收
             fake_exh = root / "fake_exh.json"
             fdoc = json.loads(case_exh.read_text(encoding="utf-8"))
@@ -2329,8 +2355,14 @@ class TestCaeAxiomsOffline(unittest.TestCase):
                 ("L2_CONSTRAINT_ROLE", {"decision_basis_explicit": True, "decision_basis_witnesses": src_w, "declared_constraints": [{"name": "allowed_set", "objective_role": "sufficient_only", "standard_claims": ["A->T"], "witnesses": src_w}], "witnesses": src_w}, ()),
                 ("L3_EMPIRICAL_EXIT", {
                     "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                    "positive_inference_audit": {
+                        "premise_observation_satisfiable": True,
+                        "observation_non_idle": True,
+                        "dependency_chain_free_of_H": True,
+                    },
                     "review_exit": {
                         "exit_kind": "sufficient_certificate", "sufficient_certificate_kind": "exhaustive_domain",
+                        "claimed_domain": ["a", "b"],
                         "bridge_premise_ref": "B5", "bridge_witnesses": src_w,
                         "actual_state_in_reachable_domain": True, "actual_state_accepted": True, "acceptance_witnesses": live_exhaustive_probe,
                         "target_exogenous": True, "target_exogeneity_basis": "外生",
@@ -2374,6 +2406,431 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             l3_exit_hint = sv_schema["L3_EMPIRICAL_EXIT"]["blind_assertions"]["exit_kind"]
             self.assertIn("evolution_decoupled", l3_exit_hint)
             self.assertNotIn("explicit_limit", l3_exit_hint)
+            self.assertIn("actual_state_in_reachable_domain", sv_schema["L3_EMPIRICAL_EXIT"]["blind_assertions"])
+            self.assertIn("claimed_domain_covers_effective_claim", sv_schema["L3_EMPIRICAL_EXIT"]["blind_assertions"])
+
+    def test_15_queue_b_meta_evolution_invariants(self) -> None:
+        """队列 B 元层演进全覆盖：一.5 量词与条件辖域、exhaustive_domain 双锁、blind_assertions、跨档禁区隔离、一.9 单调传染、HALT_VV_CONFLICT 出边与锁定、三.4 条件收紧、自定义 lean-dir 提示及真实 reconcile 跨模块对账契约。"""
+        with tempfile.TemporaryDirectory(prefix="axioms-queue-b-") as tmp:
+            root = Path(tmp).resolve()
+            proj = root / "proj"
+            proj.mkdir()
+            guard_py = proj / "guard.py"
+            guard_py.write_text("ALLOWED = {'a', 'b'}\ndef ok(x):\n    return x in ALLOWED\n", encoding="utf-8")
+            dom_ok = proj / "dom_ok.json"
+            dom_ok.write_text('{"domain": ["a", "b"]}\n', encoding="utf-8")
+            dom_dup = proj / "dom_dup.json"
+            dom_dup.write_text('{"domain": ["a", "a"]}\n', encoding="utf-8")
+            src_w = [{"type": "source_anchor", "file": "guard.py", "line_start": 1, "line_end": 3, "excerpt": "return x in ALLOWED"}]
+
+            def mk_probe(dom_file: str, dom_size: int) -> list:
+                return [{
+                    "type": "probe_exec",
+                    "command": f'"{sys.executable}" -B -c "import guard; assert all(guard.ok(x) for x in (\'a\', \'b\')); print(\'EXH_OK\')"',
+                    "execute": True,
+                    "expected_exit_code": 0,
+                    "expected_output_substring": "EXH_OK",
+                    "probe_role": "exhaustive_domain",
+                    "domain_spec_file": dom_file,
+                    "exhaustive_domain_size": dom_size,
+                    "target_files": ["guard.py"],
+                }]
+
+            live_exh_ok = mk_probe("dom_ok.json", 2)
+            live_fin = [{
+                "type": "probe_exec",
+                "command": f'"{sys.executable}" -B -c "import guard; assert guard.ok(\'a\'); print(\'FIN_OK\')"',
+                "execute": True,
+                "expected_exit_code": 0,
+                "expected_output_substring": "FIN_OK",
+                "target_files": ["guard.py"],
+            }]
+
+            def adv(cf: Path, st: str, body: dict, *extra: str) -> tuple[int, dict]:
+                pf = root / f"{cf.stem}_{st}_{abs(hash(json.dumps(body, sort_keys=True))) % 100000}.json"
+                pf.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+                return _run_gate("advance", "--case", str(cf), "--stage", st, "--payload", str(pf), *extra)
+
+            def init_to_l1(name: str) -> Path:
+                cf = root / f"{name}.json"
+                _run_gate("init", "--profile", "core", "--case", str(cf), "--project-root", str(proj), "--subject", name)
+                self.assertEqual(adv(cf, "L0_WELLFORMED", {"wellformed_guards": [{"expression": "ok", "status": "satisfied", "witnesses": src_w}], "witnesses": src_w})[0], 0)
+                self.assertEqual(adv(cf, "L1_ROOT_CONSISTENCY", {"root_premises_satisfiable": True, "modules": [{"name": "m1", "status": "consistent", "witnesses": src_w}], "witnesses": src_w})[0], 0)
+                return cf
+
+            # 15a: 一.5 quantifier_scopes 拦截全称超域、空论域全称、存在空域/域外见证、条件辖域剥离；合法条目放行且盲包剥离自评字段
+            c_q = init_to_l1("qscope_bad")
+            rc_qb, out_qb = adv(c_q, "L2_CONSTRAINT_ROLE", {
+                "decision_basis_explicit": True,
+                "decision_basis_witnesses": src_w,
+                "declared_constraints": [{"name": "c1", "objective_role": "necessary_only", "witnesses": src_w}],
+                "quantifier_scopes": [
+                    {
+                        "claim_id": "q_overreach", "predicate": "ok(x)", "quantifier": "forall",
+                        "claimed_domain": ["a", "b", "c"], "supported_domain": ["a", "b"], "witnesses": src_w,
+                    },
+                    {
+                        "claim_id": "q_empty_forall", "predicate": "ok(x)", "quantifier": "forall",
+                        "claimed_domain": [], "supported_domain": [], "witnesses": src_w,
+                    },
+                    {
+                        "claim_id": "q_empty_exists", "predicate": "ok(x)", "quantifier": "exists",
+                        "claimed_domain": [], "supported_domain": [], "witnesses": src_w,
+                    },
+                    {
+                        "claim_id": "q_cond_drop", "predicate": "ok(x)", "quantifier": "forall",
+                        "claimed_domain": ["a"], "supported_domain": ["a"],
+                        "claimed_conditions": ["c1"], "supported_conditions": ["c1", "c2"], "witnesses": src_w,
+                    },
+                ],
+                "witnesses": src_w,
+            })
+            self.assertEqual(rc_qb, 2, out_qb)
+            self.assertEqual(out_qb["current_state"], "HOLD_L2")
+            q_codes = {it["code"] for it in out_qb["structured_issues"]}
+            for exp in ("QUANTIFIER_DOMAIN_OVERREACH", "VACUOUS_EMPTY_DOMAIN", "MISSING_EXISTENTIAL_WITNESS", "CONDITION_SCOPE_OVERREACH"):
+                self.assertIn(exp, q_codes)
+
+            rc_qg, out_qg = adv(c_q, "L2_CONSTRAINT_ROLE", {
+                "decision_basis_explicit": True,
+                "decision_basis_witnesses": src_w,
+                "declared_constraints": [{"name": "c1", "objective_role": "necessary_only", "witnesses": src_w}],
+                "quantifier_scopes": [
+                    {
+                        "claim_id": "q_forall_ok", "predicate": "ok(x)", "quantifier": "forall",
+                        "claimed_domain": ["a", "b"], "supported_domain": ["a", "b", "extra"],
+                        "claimed_conditions": ["c1", "c2"], "supported_conditions": ["c1"], "witnesses": src_w,
+                    },
+                    {
+                        "claim_id": "q_exists_ok", "predicate": "ok(x)", "quantifier": "exists",
+                        "claimed_domain": ["a", "b"], "supported_domain": ["a"],
+                        "existential_witness_element": "a", "witnesses": src_w,
+                    },
+                ],
+                "witnesses": src_w,
+            })
+            self.assertEqual(rc_qg, 0, out_qg)
+            pkt_q = root / "pkt_q"
+            self.assertEqual(_run_gate("export-packet", "--case", str(c_q), "--output-dir", str(pkt_q))[0], 0)
+            mq = json.loads((pkt_q / "manifest.json").read_text(encoding="utf-8"))
+            l2_qs = [s for s in mq["blind_stages"] if s["stage"] == "L2_CONSTRAINT_ROLE"][0]["carried_facts"]["quantifier_scopes"]
+            self.assertEqual(len(l2_qs), 2)
+            for qitem in l2_qs:
+                self.assertNotIn("supported_domain", qitem)
+                self.assertNotIn("supported_conditions", qitem)
+                self.assertNotIn("existential_witness_element", qitem)
+                self.assertNotIn("witnesses", qitem)
+
+            # 15b + 15g: exhaustive_domain 结构解析（重元/基数失配/缺 claimed_domain/子域冒充超域）+ 三.4 positive_inference_audit 条件收紧
+            def init_to_l2(name: str) -> Path:
+                cf = init_to_l1(name)
+                self.assertEqual(adv(cf, "L2_CONSTRAINT_ROLE", {
+                    "decision_basis_explicit": True, "decision_basis_witnesses": src_w,
+                    "declared_constraints": [{"name": "c1", "objective_role": "sufficient_only", "standard_claims": ["A->T"], "witnesses": src_w}],
+                    "witnesses": src_w,
+                })[0], 0)
+                return cf
+
+            pos_full = {
+                "premise_observation_satisfiable": True,
+                "observation_non_idle": True,
+                "dependency_chain_free_of_H": True,
+            }
+            base_exit = {
+                "exit_kind": "sufficient_certificate",
+                "sufficient_certificate_kind": "exhaustive_domain",
+                "bridge_premise_ref": "B_dom",
+                "bridge_witnesses": src_w,
+                "actual_state_in_reachable_domain": True,
+                "actual_state_accepted": True,
+                "target_exogenous": True,
+                "target_exogeneity_basis": "外生有限集",
+                "shares_representation_with_generator": False,
+                "has_external_executor": True,
+                "executor_witnesses": live_fin,
+            }
+
+            # 重复元素 domain_spec -> DOMAIN_SPEC_DUPLICATE_ELEMENTS
+            c_dup = init_to_l2("dom_dup_case")
+            rc_dd, out_dd = adv(c_dup, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "positive_inference_audit": pos_full,
+                "review_exit": {**base_exit, "claimed_domain": ["a"], "acceptance_witnesses": mk_probe("dom_dup.json", 2)},
+                "witnesses": live_fin,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_dd, 2, out_dd)
+            self.assertEqual(out_dd["error_code"], "DOMAIN_SPEC_DUPLICATE_ELEMENTS")
+
+            # 基数失配 domain_spec -> DOMAIN_SPEC_SIZE_MISMATCH
+            rc_sz, out_sz = adv(c_dup, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "positive_inference_audit": pos_full,
+                "review_exit": {**base_exit, "claimed_domain": ["a", "b"], "acceptance_witnesses": mk_probe("dom_ok.json", 3)},
+                "witnesses": live_fin,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_sz, 2, out_sz)
+            self.assertEqual(out_sz["error_code"], "DOMAIN_SPEC_SIZE_MISMATCH")
+
+            # 缺 claimed_domain -> MISSING_CLAIMED_DOMAIN
+            c_nocd = init_to_l2("no_claimed_dom")
+            rc_nc, out_nc = adv(c_nocd, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "positive_inference_audit": pos_full,
+                "review_exit": {**base_exit, "acceptance_witnesses": live_exh_ok},
+                "witnesses": live_fin,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_nc, 2, out_nc)
+            self.assertIn("MISSING_CLAIMED_DOMAIN", {i["code"] for i in out_nc["structured_issues"]})
+
+            # 子域冒充超域（claimed=["a","b","c"] vs spec=["a","b"]）-> EXHAUSTIVE_DOMAIN_SUBSET_OVERREACH
+            c_sub = init_to_l2("subset_overreach")
+            rc_sb, out_sb = adv(c_sub, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "positive_inference_audit": pos_full,
+                "review_exit": {**base_exit, "claimed_domain": ["a", "b", "c"], "acceptance_witnesses": live_exh_ok},
+                "witnesses": live_fin,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_sb, 2, out_sb)
+            self.assertIn("EXHAUSTIVE_DOMAIN_SUBSET_OVERREACH", {i["code"] for i in out_sb["structured_issues"]})
+
+            # 冲击 VERIFIED_T_ASSERTED 缺 positive_inference_audit -> MISSING_POSITIVE_INFERENCE_AUDIT；缺子布尔 -> SCHEMA_TYPE_ERROR
+            c_nopos = init_to_l2("no_pos_audit")
+            rc_np, out_np = adv(c_nopos, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "review_exit": {**base_exit, "claimed_domain": ["a", "b"], "acceptance_witnesses": live_exh_ok},
+                "witnesses": live_fin,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_np, 2, out_np)
+            self.assertIn("MISSING_POSITIVE_INFERENCE_AUDIT", {i["code"] for i in out_np["structured_issues"]})
+
+            c_partpos = init_to_l2("partial_pos_audit")
+            rc_pp, out_pp = adv(c_partpos, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "positive_inference_audit": {"premise_observation_satisfiable": True},
+                "review_exit": {**base_exit, "claimed_domain": ["a", "b"], "acceptance_witnesses": live_exh_ok},
+                "witnesses": live_fin,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_pp, 2, out_pp)
+            self.assertEqual(out_pp["error_code"], "SCHEMA_TYPE_ERROR")
+
+            # 15c + 15i: actual_state_in_reachable_domain & claimed_domain_covers_effective_claim 盲推校验 + 真实 reconcile.py 跨模块对账契约
+            c_ok_exh = init_to_l2("ok_exh_replay")
+            self.assertEqual(adv(c_ok_exh, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "positive_inference_audit": pos_full,
+                "review_exit": {**base_exit, "claimed_domain": ["a", "b"], "acceptance_witnesses": live_exh_ok},
+                "witnesses": live_exh_ok,
+            }, "--allow-probe-exec")[0], 0)
+            pkt_ex = root / "pkt_ex"
+            rc_pex, out_pex = _run_gate("export-packet", "--case", str(c_ok_exh), "--output-dir", str(pkt_ex))
+            self.assertEqual(rc_pex, 0, out_pex)
+            psha = out_pex["packet_sha256"]
+
+            # 真实调用 cae_harness 装载后的 render_reconciliation_markdown 渲染机械对账表，验证完整 run_id 契约直通 verify-replay
+            import importlib.util
+            harness_py = REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "cae_harness.py"
+            h_spec = importlib.util.spec_from_file_location("_test_cae_harness_reconcile_b", harness_py)
+            assert h_spec is not None and h_spec.loader is not None
+            h_mod = importlib.util.module_from_spec(h_spec)
+            h_spec.loader.exec_module(h_mod)
+            render_reconciliation_markdown = h_mod.render_reconciliation_markdown
+
+            plan_dir_b = root / "plans_b"
+            (plan_dir_b / "reconcile").mkdir(parents=True)
+            real_run_id = "09ab4fe6e7754b009db47ffedb9cd9cb"
+            (plan_dir_b / "tkt_b1.json").write_text(json.dumps({
+                "ticket_id": "tkt_b1",
+                "status": "APPROVED",
+                "streams": [{
+                    "stream_id": "S1", "isolation": "clean_room", "clean_room": True,
+                    "target": str(pkt_ex.resolve()), "subtask": f"packet_sha256={psha}",
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            rec_md_content = render_reconciliation_markdown({
+                "run_id": real_run_id,
+                "subcommand": "task",
+                "generated_at": "2026-11-29T00:00:00Z",
+                "target_root": str(pkt_ex.resolve()),
+                "baseline_source": "frozen_receipt_snapshot",
+                "snapshot_mode": "content_sha256",
+                "changes_status": "verified",
+                "summary_line": "实改 0 文件",
+                "honesty_boundary": "纯确定性生成",
+                "counts": {},
+                "changes": {},
+                "alerts": [],
+                "pending_review": [],
+                "streams": [],
+            })
+            self.assertIn(real_run_id, rec_md_content)
+            (plan_dir_b / "reconcile" / f"{real_run_id}_reconcile.md").write_text(rec_md_content, encoding="utf-8")
+
+            def mk_rec_b(fname: str, l3_ba: dict, sid: str) -> Path:
+                rp = root / fname
+                sv = {
+                    "L0_WELLFORMED": {"verdict": "consistent", "requested_paths": [], "rationale": "ok"},
+                    "L1_ROOT_CONSISTENCY": {"verdict": "consistent", "requested_paths": [], "rationale": "ok"},
+                    "L2_CONSTRAINT_ROLE": {
+                        "verdict": "consistent", "requested_paths": [], "rationale": "ok",
+                        "blind_assertions": {"objective_roles": {"c1": "sufficient_only"}},
+                    },
+                    "L3_EMPIRICAL_EXIT": {
+                        "verdict": "consistent", "requested_paths": [], "rationale": "ok",
+                        "blind_assertions": l3_ba,
+                    },
+                }
+                rp.write_text(json.dumps({
+                    "status": "ok", "succeeded": True, "readonly": True, "scope_verified": True, "changed_files": [],
+                    "target": str(pkt_ex.resolve()), "isolation": "clean_room", "clean_room": True,
+                    "provider_session_id": sid, "engine": "codex:gpt-6.2-sol", "model": "gpt-6.2-sol",
+                    "ticket_id": "tkt_b1", "reconciliation": {"run_id": real_run_id},
+                    "result": {"content": json.dumps({"packet_sha256": psha, "stage_verdicts": sv}, ensure_ascii=False)},
+                }, ensure_ascii=False), encoding="utf-8")
+                return rp
+
+            # actual_state_in_reachable_domain 盲推冲突 -> REPLAY_ASSERTION_MISMATCH
+            r_bad_reach = mk_rec_b("r_bad_reach.json", {
+                "target_exogenous": True, "exit_kind": "sufficient_certificate",
+                "sufficient_certificate_kind": "exhaustive_domain",
+                "actual_state_in_reachable_domain": False,
+                "claimed_domain_covers_effective_claim": True,
+            }, "rep-b1")
+            rc_br1, out_br1 = _run_gate(
+                "verify-replay", "--case", str(c_ok_exh), "--packet", str(pkt_ex), "--receipt", str(r_bad_reach),
+                "--harness-plan-dir", str(plan_dir_b), "--generator-session-id", "gen-b", "--allow-probe-exec",
+            )
+            self.assertEqual(rc_br1, 2, out_br1)
+            self.assertEqual(out_br1["error_code"], "REPLAY_ASSERTION_MISMATCH")
+
+            # claimed_domain_covers_effective_claim=False 盲推否决 -> REPLAY_ASSERTION_MISMATCH
+            r_bad_cov = mk_rec_b("r_bad_cov.json", {
+                "target_exogenous": True, "exit_kind": "sufficient_certificate",
+                "sufficient_certificate_kind": "exhaustive_domain",
+                "actual_state_in_reachable_domain": True,
+                "claimed_domain_covers_effective_claim": False,
+            }, "rep-b2")
+            rc_br2, out_br2 = _run_gate(
+                "verify-replay", "--case", str(c_ok_exh), "--packet", str(pkt_ex), "--receipt", str(r_bad_cov),
+                "--harness-plan-dir", str(plan_dir_b), "--generator-session-id", "gen-b", "--allow-probe-exec",
+            )
+            self.assertEqual(rc_br2, 2, out_br2)
+            self.assertEqual(out_br2["error_code"], "REPLAY_ASSERTION_MISMATCH")
+
+            # 全匹配 + 真实 reconcile.py 对账表 -> 升格通过
+            r_good_b = mk_rec_b("r_good_b.json", {
+                "target_exogenous": True, "exit_kind": "sufficient_certificate",
+                "sufficient_certificate_kind": "exhaustive_domain",
+                "actual_state_in_reachable_domain": True,
+                "claimed_domain_covers_effective_claim": True,
+            }, "rep-b3")
+            rc_gb, out_gb = _run_gate(
+                "verify-replay", "--case", str(c_ok_exh), "--packet", str(pkt_ex), "--receipt", str(r_good_b),
+                "--harness-plan-dir", str(plan_dir_b), "--generator-session-id", "gen-b", "--allow-probe-exec",
+            )
+            self.assertEqual(rc_gb, 0, out_gb)
+            self.assertEqual(out_gb["verification_level"], "VERIFIED")
+
+            # 15d: NON_FORMALIZED_ZONES 跨档隔离（core 拒绝物理/连续分析标签）
+            c_zone = root / "zone_core.json"
+            _run_gate("init", "--profile", "core", "--case", str(c_zone), "--project-root", str(proj), "--subject", "ZoneCore")
+            rc_zc, out_zc = adv(c_zone, "L0_WELLFORMED", {
+                "wellformed_guards": [{"expression": "ok", "status": "satisfied", "witnesses": src_w}],
+                "non_formalized_zones": ["sobolev_illposed"],
+                "witnesses": src_w,
+            })
+            self.assertEqual(rc_zc, 2, out_zc)
+            self.assertEqual(out_zc["error_code"], "ZONE_PROFILE_MISMATCH")
+
+            c_zcae = root / "zone_cae.json"
+            _run_gate("init", "--profile", "cae", "--case", str(c_zcae), "--project-root", str(proj), "--subject", "ZoneCae")
+            rc_ze, out_ze = adv(c_zcae, "S0_TYPING", {
+                "domain_guards": [{"expression": "M>0", "status": "satisfied", "witnesses": src_w}],
+                "non_formalized_zones": ["sobolev_illposed"],
+                "witnesses": src_w,
+            })
+            self.assertEqual(rc_ze, 0, out_ze)
+
+            # 15e: 一.9 L1 DAG 状态单调传染与孤立 inherited_failure 拦截
+            c_inf = root / "l1_inf.json"
+            _run_gate("init", "--profile", "core", "--case", str(c_inf), "--project-root", str(proj), "--subject", "MonotoneInf")
+            self.assertEqual(adv(c_inf, "L0_WELLFORMED", {"wellformed_guards": [{"expression": "ok", "status": "satisfied", "witnesses": src_w}], "witnesses": src_w})[0], 0)
+            rc_inf, out_inf = adv(c_inf, "L1_ROOT_CONSISTENCY", {
+                "root_premises_satisfiable": True,
+                "modules": [
+                    {"name": "mod_root", "status": "unsat_core", "witnesses": src_w},
+                    {"name": "mod_mid", "status": "consistent", "depends_on": ["mod_root"], "witnesses": src_w},
+                    {"name": "mod_leaf", "status": "consistent", "depends_on": ["mod_mid"], "witnesses": src_w},
+                    {"name": "mod_orphan", "status": "inherited_failure", "witnesses": src_w},
+                ],
+                "witnesses": src_w,
+            })
+            self.assertEqual(rc_inf, 2, out_inf)
+            inf_codes = {i["code"] for i in out_inf["structured_issues"]}
+            self.assertIn("L1_MONOTONE_INFECTION_VIOLATION", inf_codes)
+            self.assertIn("L1_ORPHAN_INHERITED_FAILURE", inf_codes)
+            inf_doc = json.loads(c_inf.read_text(encoding="utf-8"))
+            self.assertEqual(inf_doc["stage_records"]["L1_ROOT_CONSISTENCY"]["meta"]["inferred_inherited_failures"], ["mod_leaf", "mod_mid"])
+
+            # 15f: HALT_VV_CONFLICT 改文件不解锁（LOCKED_HISTORY_STATES）+ 开放 downgrade_claim / rebase_ontology 出边
+            c_vv = init_to_l2("vv_halt_exit")
+            rc_vv, out_vv = adv(c_vv, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"},
+                "external_validation": {"status": "failed"},
+                "review_exit": {
+                    "exit_kind": "nonperceivable_constraint", "exit_basis_ref": "B", "exit_witnesses": live_fin,
+                    "target_exogenous": True, "target_exogeneity_basis": "外生",
+                    "shares_representation_with_generator": False, "has_external_executor": True, "executor_witnesses": live_fin,
+                },
+                "witnesses": live_fin,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_vv, 2, out_vv)
+            self.assertEqual(out_vv["current_state"], "HALT_VV_CONFLICT")
+
+            # 改源码调 report 绝不解锁 HALT_VV_CONFLICT
+            guard_py.write_text("ALLOWED = {'a', 'b', 'tamper'}\ndef ok(x):\n    return x in ALLOWED\n", encoding="utf-8")
+            rc_vvr, out_vvr = _run_gate("report", "--case", str(c_vv))
+            self.assertEqual(rc_vvr, 0, out_vvr)
+            self.assertEqual(out_vvr["current_state"], "HALT_VV_CONFLICT")
+            guard_py.write_text("ALLOWED = {'a', 'b'}\ndef ok(x):\n    return x in ALLOWED\n", encoding="utf-8")
+
+            c_vv_dg = root / "vv_downgraded.json"
+            rc_dg, out_dg = _run_gate(
+                "resolve", "--case", str(c_vv), "--action", "downgrade_claim",
+                "--new-claim", "收缩后仅覆盖已验证子集", "--stripped-claims", "失败实测项",
+                "--emit-downgraded-case", str(c_vv_dg), "--rationale", "依一.4与三.3实证失败后降格",
+            )
+            self.assertEqual(rc_dg, 0, out_dg)
+            self.assertEqual(out_dg["current_state"], "DOWNGRADED_NEW_CLAIM")
+            self.assertEqual(out_dg["original_claim_status"], "VV_FAILED_PERMANENT_DOWNGRADED")
+            dg_doc = json.loads(c_vv_dg.read_text(encoding="utf-8"))
+            self.assertEqual(len(dg_doc["immutable_conflict_history"]), 1)
+
+            # 15h: 自定义 --lean-dir 含 LogicCore.lean 非 4.36. 版本 golden_signature 诚实跳过提示
+            scripts_dir = str(AXIOMS_DIR / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            from _axiom_lib.lean_gate import _evaluate_kernel_audit_modules
+
+            _, _, _, _, _, g_custom_old = _evaluate_kernel_audit_modules(
+                {"ok": True, "stage": "kernel_audit", "modules": [{"module": "LogicCore", "ok": True, "replay_ok": True, "constant_count": 1, "theorems": [], "inductives": [], "nonempty_targets": [], "all_axioms": []}]},
+                expected_modules=["LogicCore"],
+                allowed_import_modules={"Init", "LogicCore"},
+                lean_version="Lean (version 4.37.0, target: x86_64)",
+                is_default_dir=False,
+            )
+            self.assertEqual(g_custom_old["status"], "custom_dir_version_mismatch_skipped")
+            self.assertFalse(g_custom_old["checked"])
+            self.assertIn("warning", g_custom_old)
+
+            _, _, _, _, _, g_custom_match = _evaluate_kernel_audit_modules(
+                {"ok": True, "stage": "kernel_audit", "modules": [{"module": "LogicCore", "ok": True, "replay_ok": True, "constant_count": 1, "theorems": [], "inductives": [], "nonempty_targets": [], "all_axioms": []}]},
+                expected_modules=["LogicCore"],
+                allowed_import_modules={"Init", "LogicCore"},
+                lean_version="Lean (version 4.36.0, target: x86_64)",
+                is_default_dir=False,
+            )
+            self.assertEqual(g_custom_match["status"], "verified")
+            self.assertTrue(g_custom_match["checked"])
 
 
 if __name__ == "__main__":

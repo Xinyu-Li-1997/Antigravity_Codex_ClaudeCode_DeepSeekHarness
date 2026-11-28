@@ -605,7 +605,7 @@ def cmd_advance(args: argparse.Namespace) -> int:
             allow_probe_exec=bool(args.allow_probe_exec),
             context_label="witnesses",
         )
-        zones = _validate_non_formalized_zones(payload)
+        zones = _validate_non_formalized_zones(payload, profile=profile)
         verdict, structured_issues, item_witnesses, eval_meta = _STAGE_EVALUATORS[stage](
             payload,
             project_root,
@@ -908,8 +908,11 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             }, ensure_ascii=False, indent=2))
             return 0
 
-        if cur_state not in {"HALT_ROOT_CONFLICT", "HALT_CLOSURE_CONFLICT"}:
-            raise GateError("INVALID_RESOLVE_STATE", f"rebase_ontology/downgrade_claim 仅允许在 HALT_ROOT_CONFLICT 或 HALT_CLOSURE_CONFLICT 调用，当前为 {cur_state}")
+        if cur_state not in {"HALT_ROOT_CONFLICT", "HALT_CLOSURE_CONFLICT", "HALT_VV_CONFLICT"}:
+            raise GateError(
+                "INVALID_RESOLVE_STATE",
+                f"rebase_ontology/downgrade_claim 仅允许在 HALT_ROOT_CONFLICT、HALT_CLOSURE_CONFLICT 或 HALT_VV_CONFLICT 调用，当前为 {cur_state}",
+            )
 
         if action == "rebase_ontology":
             new_ontology = str(args.new_ontology or "").strip()
@@ -944,7 +947,12 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 )
 
             prior_status = str(case_doc.get("original_claim_status") or "")
-            perm_status = "ILL_FORMED_PERMANENT_REBASED" if prior_status.startswith("ILL_FORMED") else "UNSAT_PERMANENT_REBASED"
+            if prior_status.startswith("ILL_FORMED"):
+                perm_status = "ILL_FORMED_PERMANENT_REBASED"
+            elif prior_status == "VV_FAILED":
+                perm_status = "VV_FAILED_PERMANENT_REBASED"
+            else:
+                perm_status = "UNSAT_PERMANENT_REBASED"
             tx_id = uuid.uuid4().hex if rebased_path is not None else None
             entry = {
                 "resolved_at": _now_utc_iso(),
@@ -1019,7 +1027,12 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 )
 
             prior_status = str(case_doc.get("original_claim_status") or "")
-            perm_status = "ILL_FORMED_PERMANENT_DOWNGRADED" if prior_status.startswith("ILL_FORMED") else "UNSAT_PERMANENT_DOWNGRADED"
+            if prior_status.startswith("ILL_FORMED"):
+                perm_status = "ILL_FORMED_PERMANENT_DOWNGRADED"
+            elif prior_status == "VV_FAILED":
+                perm_status = "VV_FAILED_PERMANENT_DOWNGRADED"
+            else:
+                perm_status = "UNSAT_PERMANENT_DOWNGRADED"
             tx_id = uuid.uuid4().hex if downgraded_path is not None else None
             entry = {
                 "resolved_at": _now_utc_iso(),

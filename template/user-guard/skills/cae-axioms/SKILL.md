@@ -37,7 +37,7 @@ description: >
 | 组件路径 | 确定性职责 |
 | --- | --- |
 | [scripts/axiom_gate.py](scripts/axiom_gate.py) | 薄 CLI 入口与非符号链接安全装载器，调度 `_axiom_lib/` 全部子命令与统一结构化退出码 |
-| [lean/LogicCore.lean](lean/LogicCore.lean) | 精化子类型定义域守卫、一.4 外延语义三分与回锁、一.8 保编号互斥七分与并列三分、一.9 链截断与防消症/菱形反例及映射纤维不可分引理（40 条公开契约定理） |
+| [lean/LogicCore.lean](lean/LogicCore.lean) | 精化子类型定义域守卫、一.4 外延语义三分与回锁、一.5 量词与条件辖域、一.8 保编号互斥七分与并列三分、一.9 链截断与防消症/菱形反例及映射纤维不可分引理（44 条公开契约定理） |
 | [lean/ConvexDirectSum.lean](lean/ConvexDirectSum.lean) | 参数化非退化有序交换环（附 `Int` 构造见证）、幂等直和分解与核方向保投影分量、两点加权二次偏差不等式、双极限矛盾及标量泛函双向反例 |
 | [lean/GalileanBox.lean](lean/GalileanBox.lean) | 非退化有序交换环与正测度控制体守卫、横截交换与重合奇异界面合并对消、一维伽利略线性表示与质心系唯一性、平行轴恒等式及共动通量纯化（洛伦兹母体与热力学二节未形式化） |
 | [lean/DissipationGeneric.lean](lean/DissipationGeneric.lean) | 非退化有序交换环、反对称零二次型、对称半正定有限差非负熵产及算子级双退化正交（含三维双活跃见证；Onsager-Casimir 宇称互易未形式化） |
@@ -46,12 +46,12 @@ description: >
 
 状态机按 `--profile` 严格隔离通用第一层与科学计算扩展档；全部关口载荷受单源严格 Schema 约束（拒未知字段、重复键、非标准数值、布尔冒充整数及字符串真值强转），且推进前从前驱记录重建并核验 `stage_digest` 链与冲突历史哈希链，杜绝跳步：
 
-**通用第一层档（`--profile core`，零物理与 CAE 字段，仅依赖 `LogicCore.lean` 40 条定理）**：
+**通用第一层档（`--profile core`，零物理与 CAE 字段，`non_formalized_zones` 仅开放第一层四项通用禁区，仅依赖 `LogicCore.lean` 44 条定理）**：
 
 1. **`L0_WELLFORMED`**（一.1–一.3 良构与保守定义）：核验载体与命题分离、前置类别或接口守卫（支持三类编码体制 `static_multisort`、`refined_subtype`、`base_sort_predicate`）及定义的新颖性、非循环性与 $\exists!$ 存在唯一性。
-2. **`L1_ROOT_CONSISTENCY`**（一.4 + 一.9 根层可满足与有限模块 DAG）：核验根前提可满足性、共断言有限模块名唯一性、`depends_on` 引用完整与 DAG 无环性（检测到循环依赖直接锁入 `HALT_ROOT_CONFLICT`）、多组件跨文件边界规范化属性对账（`boundary_contracts`）、备选分支隔离与防消症伪相容。
-3. **`L2_CONSTRAINT_ROLE`**（一.6–一.8 七分角色、并列律与比较基准）：核验欠封闭基准显式化、每条规则或测试指标对目标 $T$ 的保编号七分、禁 `unclassified` 放行与越权升格、逻辑并列禁虚构高低、比较三要素及反伪折中；仅纯欠封闭转入 `HOLD_L2` 后开放 `declare_undetermined`。
-4. **`L3_EMPIRICAL_EXIT`**（三.1–三.5 + 四.1–四.4 实证防循环与反身退出）：强制分离内部校核（融贯）与外部独立实测（符合）、拦截构造与评估输入泄漏、核验三.4 防空真与非循环确立、要求非空外生性判定依据 `target_exogeneity_basis`（内生目标强制标记 `reflexive_ecology` 并提示挂载 `2C`），并同等拒收未编译 `ast_only` 定理充当外部执行器锚点。
+2. **`L1_ROOT_CONSISTENCY`**（一.4 + 一.9 根层可满足与有限模块 DAG）：核验根前提可满足性、共断言有限模块名唯一性、`depends_on` 引用完整、DAG 无环性与不可满足状态单调传染（阻断受传染下游自标 `consistent` 及无根冲突的孤立 `inherited_failure`）、多组件跨文件边界规范化属性对账（`boundary_contracts`）、备选分支隔离与防消症伪相容。
+3. **`L2_CONSTRAINT_ROLE`**（一.5–一.8 量词辖域、七分角色、并列律与比较基准）：核验欠封闭基准显式化与可选结构化 `quantifier_scopes`（拦截全称超域、空论域全称、存在缺域内见证及条件剥离）。同时核验保编号七分、禁 `unclassified` 放行与越权升格、并列律、比较三要素及反伪折中。仅纯欠封闭转入 `HOLD_L2` 后开放 `declare_undetermined`。
+4. **`L3_EMPIRICAL_EXIT`**（三.1–三.5 + 四.1–四.4 实证防循环与反身退出）：强制分离内部校核与外部独立实测，拦截构造与评估输入泄漏。显式填写或冲击正向充分证书时核验完整三.4 `positive_inference_audit`，同时要求非空外生性依据 `target_exogeneity_basis`（内生目标强制标 `reflexive_ecology`），并拒收未编译 `ast_only` 定理。
 
 **科学计算扩展档（`--profile cae`，面向科学计算与力学建模的独立五关链，内嵌第一层核心判据并叠加层 1.5、层 2M 与第二层，默认档位；通用软件保守定义与模块 DAG 检查请用 `--profile core`）**：
 
@@ -61,7 +61,7 @@ description: >
 4. **`S3_CLOSURE_CONSTRAINT`**（闭合基准与约束原型）：核验欠封闭基准显式化、附加约束原型（`I`、`II`、`III`、`IV.1`、`IV.2`）与一.8 保编号七分角色，拦截 `IV.1` 非退化弯曲封闭冲突（无论单开或与 `II` 同开）、偶宇称可逆项挂耗散不等式及凹熵共轭符号矛盾；仅纯欠封闭 `MISSING_CLOSURE_BASIS` 在 `HOLD_S3` 开放 `declare_undetermined`。
 5. **`S4_LOCAL_SPECTRAL_VV`**（下位局部适定与校核确认）：仅在 `S0` 至 `S3` 全通过后开放，核验零点/残差/误差三分、校核与确认分离、标定与确认集互斥、外生性依据 `target_exogeneity_basis`、反身退出三支（同等拒收 `ast_only`）及代理或降阶模型离线总成本。
 
-一旦在根层关口（`L0`/`L1` 或 `S0`–`S2`）确立冲突，状态机立即锁入吸收态 **`HALT_ROOT_CONFLICT`**。单案由跨平台内核文件锁（`msvcrt.locking` / `fcntl.flock`）保护，且文件漂移绝不解除锁定。根冲突合法出边均依一.4 同一律回锁，支持子单写入前后半段中断后的事务幂等续交，且子单永久继承不可变 `root_claim`、`immutable_conflict_history` 与 `effective_claim_chain`：
+一旦在根层关口（`L0`/`L1` 或 `S0`–`S2`）确立冲突，状态机立即锁入吸收态 **`HALT_ROOT_CONFLICT`**（闭合冲突与实证冲突分别锁入 **`HALT_CLOSURE_CONFLICT`** 与 **`HALT_VV_CONFLICT`**）。单案由跨平台内核文件锁（`msvcrt.locking` / `fcntl.flock`）保护，且文件漂移绝不解除锁定。上述三类锁定冲突态的合法出边均依一.4 同一律回锁，支持子单写入前后半段中断后的事务幂等续交，且子单永久继承不可变 `root_claim`、`immutable_conflict_history` 与 `effective_claim_chain`：
 - `rebase_ontology`：更换构造本体重新立项，可选 `--emit-rebased-case` 生成新子单；
 - `downgrade_claim`：显式声明剥离范围与新命题，可选 `--emit-downgraded-case` 生成新降格子单（原命题永久保持 `ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED`，报告页眉强制提示原命题不可满足）。
 
@@ -73,7 +73,7 @@ description: >
 
 1. **`STRUCTURE_PASSED`**（`STRUCTURE_ONLY_UNVERIFIED`）：常规离线 `advance` 走完全部关口后的默认终态；报告显著注明未经独立净室复演，绝不输出 `PASSED_ALL_GATES`，`report --require-verified` 硬返退出码 `2`。仅使用 `source_anchor` 或仅安装不支持 `clean_room` 的单端（如仅装 Antigravity）时，最高可达此档。
 2. **`VERIFIED_NO_T`**（`VERIFIED_NO_T_ASSERTION`）：**缺乏充分证明或有限域穷举证书的通用外生工程案卷最高可达终态**。须通过全单净室 `packet_replay` 逐关一致与盲推比对验签，无未编译 `ast_only` 依赖，不含离线自报探针，且具备当轮实跑探针（`--allow-probe-exec`）或真内核编译验签。因仅具有限样本探针（`finite_probe_only` / `falsification_survived_only`）、非充分退出支或内生目标，诚实不对目标 $T$ 下全称肯定断言。
-3. **`VERIFIED_T_ASSERTED`**（有效命题 `effective_claim_status` 为 `PASSED_ALL_GATES`；降格或重构子单的 `original_claim_status` 永久锁为 `ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED`）：全核验闭环叠加外生目标，充分证书必须由 `acceptance_witnesses` 本体承载两类载体之一。其一为 **`exhaustive_domain`**（实跑探针穷举有限可达域 $X_S$ 并锁 `domain_spec_file` 哈希），其二为 **`artifact_bound_lean`**（经真内核编译且绑定被审工件的专属 Lean 定理，禁挂内置 `LogicCore.lean` 元定理或跨槽位借证）。报告逐条披露显式桥接前提集 $B$（含外部账本防篡改留痕假设）。
+3. **`VERIFIED_T_ASSERTED`**（有效命题 `effective_claim_status` 为 `PASSED_ALL_GATES`；降格或重构子单的 `original_claim_status` 永久锁为 `ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED`）：全核验闭环叠加外生目标，充分证书须由 `acceptance_witnesses` 承载两类载体之一。其一为 **`exhaustive_domain`**，由实跑探针解析去重 `domain_spec_file` 元素集与基数并机械核验覆盖 `review_exit.claimed_domain`，再经净室盲推 `claimed_domain_covers_effective_claim` 锁死全域覆盖。其二为 **`artifact_bound_lean`**，要求经真内核编译且绑定被审工件的项目专属 Lean 定理（禁挂内置 `LogicCore.lean` 元定理或跨槽位借证）。报告逐条披露显式桥接前提集 $B$（含外部账本防篡改留痕假设）。
 
 **双哈希精准失活**：每个锚定文件同时计算 `raw_sha256` 与严格 `\r\n -> \n` 归一化 `normalized_sha256`——带 shebang（`#!`）脚本、含 UTF-8 BOM 文件、`.sh`/`.ps1`/`.bat`/`.cmd`/`.gitattributes`/`.olean` 及 `probe_exec` 目标文件按 `raw_sha256` 判失活，普通文本按 `normalized_sha256` 跨平台稳定比对。`advance`、`export-packet`、`verify-replay` 与 `report` 均现场重算磁盘哈希与前驱摘要链，第 $k$ 关漂移仅精准将 $k$ 及下游（含作为第 $N+1$ 关的 `replay_certificate`）置为 `STALE_INVALIDATED`；若仅第 $N+1$ 关因代码升级失活则回落 `STRUCTURE_PASSED` 以便重导包复演。
 
@@ -81,7 +81,7 @@ description: >
 - `export-packet` 输出纯净包目录（`manifest.json` + `blobs/<sha256>`），按单源 Schema 机械剥离主会话自评结论与自评载荷 diff，自动打包全部锚定文件的完整文件 blob、受跟踪文件树路径与哈希清单、基线机械 diff 与 `effective_claim_chain`；
 - 常规推进可离线跑至 `STRUCTURE_PASSED`。需要独立终审封板（`VERIFIED_*`）时，须具备支持 `--clean-room` 的兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 无法剥离全局插件，不能升格 `VERIFIED_*`）。先经 `cae_harness.py plan --save-ticket` 生成绑定当前 `packet_sha256` 的 `clean_room` 票据并获批，再对独立包目录执行 `cae_harness.py task --clean-room --target <packet_dir> --kind review --ticket <ID>` 完成整单隔离复演。`cae_harness` 自动识别复演包并包含 `manifest.json` 与全部 `blobs/<sha256>`，也支持 `--stage` 按需单关导包。
 - `verify-replay` 整单升格时强制传入 `--harness-plan-dir` 与 `--generator-session-id`，严格校验包哈希、文件树与代码版本一致、净室零改动回执、拒 `timeout_salvage`、拒顶层旁路篡改，并与 `cae_harness` 精确绑定当前 `packet_sha256` 的 `APPROVED` 票据及含对应 `run_id` 的机械对账账本交叉验签（重导新包后旧目录旧票据绝不复用）；
-- 复演强制采用逐关三值判决（`consistent`、`inconsistent`、`insufficient_context`）与关键剥离字段独立盲推比对（`blind_assertions`），历次尝试记入哈希链 `replay_attempts` 防删改与刷榜（已升格案卷遇 `inconsistent` 立即撤销旧证书）。工具绝不自动执行包内命令，含实跑探针时升格必须传 `--allow-probe-exec` 当轮现场重跑本地案卷已锁定的 `execute: true` 探针。
+- 复演强制采用逐关三值判决（`consistent`、`inconsistent`、`insufficient_context`）与关键剥离字段盲推比对（`blind_assertions`，覆盖角色、外生性、退出与证书类型、`actual_state_in_reachable_domain` 及 `claimed_domain_covers_effective_claim`）。历次尝试记入哈希链 `replay_attempts` 防刷榜，已升格案卷遇 `inconsistent` 立即撤销旧证书。工具绝不自动执行包内命令，含实跑探针时升格须传 `--allow-probe-exec` 重跑本地已锁定的 `execute: true` 探针。
 
 ### 客观见证与真内核 Lean 4 反空真门禁
 
@@ -94,7 +94,7 @@ Lean 4 反空真门禁实行**静态预检硬短路 + 真内核审计**双层防
 1. **词法与静态预检**：拦截全部公理与不安全原语（`sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`partial`、`opaque`、`implemented_by`、`extern`、`csimp`、`initialize`、`builtin_initialize`）。同时禁绝元编程与编译器逃逸指令（`run_cmd`、`run_meta`、`skipKernelTC`、`native_decide`、`ofReduceBool`、`trustCompiler`、`macro`、`elab`、`syntax`、`variable`、`include`）。
 2. **选项白名单与硬短路**：词法级 `set_option` 独占行仅放行 `set_option autoImplicit false`，并禁阴影核心逻辑保留名与零前提构造性 `Nonempty` 缺失。静态预检一旦失败立即短路，绝不启动编译器。
 3. **真内核编译与重放（`--run-lean`）**：内置目录真内核校验强制锁定黄金版本前缀 Lean `4.36.x`（版本失配硬报 `GOLDEN_BASELINE_VERSION_MISMATCH`），同时锁验受控驱动 `KernelAudit.lean` SHA-256。驱动在洁净临时目录与隔离 `LEAN_PATH` 中以 `Parser.parseHeader` 校验导入白名单，编译 `.olean` 并双哈希绑定，随后禁初始化器执行 `Kernel.Environment.replay`。
-4. **全常量公理与签名验签**：全常量拦截 `axiomInfo`、`opaqueInfo`、`isUnsafe`、`implemented_by`、`extern`、`csimp`、`initFn`，要求全量 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}`，并核验 `_root_.Nonempty` 精确常量、`LogicCore.ObjectiveRole` 七构造子及 40 条契约定理黄金类型签名。
+4. **全常量公理与签名验签**：全常量拦截 `axiomInfo`、`opaqueInfo`、`isUnsafe`、`implemented_by`、`extern`、`csimp`、`initFn`，要求全量 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}`。同时核验 `_root_.Nonempty` 精确常量、`LogicCore.ObjectiveRole` 七构造子及 44 条契约定理黄金签名；自定义 `--lean-dir` 含 `LogicCore.lean` 且版本非 `4.36.x` 时诚实标注跳过告警。
 
 ## 命令示例
 

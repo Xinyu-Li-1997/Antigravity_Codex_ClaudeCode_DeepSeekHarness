@@ -17,6 +17,7 @@ from .contract import (
     GateError,
     _NONINTERACTIVE_ENV,
     _reject_links,
+    canonical_json_sha256,
     compute_bytes_hashes,
     compute_file_hashes,
     hashes_match_disk,
@@ -216,14 +217,39 @@ def _verify_single_witness(
                 _, rel_tf, tf_hash, _ = _anchor_project_file(tf, project_root, label=f"{context_label} target_files", force_raw=True)
                 bound_targets.append({"file": rel_tf, **tf_hash})
 
-        # exhaustive_domain 充分证书必须绑定有限可达域枚举文件与基数（O-B1）
+        # exhaustive_domain 充分证书必须绑定结构化有限可达域枚举文件与基数（O-B1 / 队列 B 一.5 绑定）
         domain_spec_entry: Optional[Dict[str, Any]] = None
         exhaustive_size: Optional[int] = None
         if probe_role == "exhaustive_domain":
             raw_dom = strict_str(witness.get("domain_spec_file"), f"{context_label}.domain_spec_file")
             exhaustive_size = strict_int(witness.get("exhaustive_domain_size"), f"{context_label}.exhaustive_domain_size", min_value=1)
-            _, rel_dom, dom_hash, _ = _anchor_project_file(raw_dom, project_root, label=f"{context_label} domain_spec_file")
-            domain_spec_entry = {"file": rel_dom, **dom_hash}
+            _, rel_dom, dom_hash, dom_bytes = _anchor_project_file(raw_dom, project_root, label=f"{context_label} domain_spec_file")
+            dom_obj = loads_strict_json(dom_bytes.decode("utf-8-sig", errors="replace"), label=f"{context_label} domain_spec_file")
+            if not isinstance(dom_obj, dict):
+                raise GateError("DOMAIN_SPEC_INVALID", f"{context_label}: domain_spec_file 顶层必须为 JSON 对象（含非空 domain 数组）")
+            dom_elements = strict_str_list(
+                dom_obj.get("domain"),
+                f"{context_label}.domain_spec_file.domain",
+                non_empty=True,
+                allow_none=False,
+            )
+            if len(set(dom_elements)) != len(dom_elements):
+                raise GateError(
+                    "DOMAIN_SPEC_DUPLICATE_ELEMENTS",
+                    f"{context_label}: domain_spec_file.domain 包含重复元素，禁止以重复元素虚增穷举基数",
+                )
+            if len(dom_elements) != exhaustive_size:
+                raise GateError(
+                    "DOMAIN_SPEC_SIZE_MISMATCH",
+                    f"{context_label}: domain_spec_file.domain 元素数（{len(dom_elements)}）与声明 exhaustive_domain_size（{exhaustive_size}）不一致",
+                )
+            sorted_dom = sorted(dom_elements)
+            domain_spec_entry = {
+                "file": rel_dom,
+                **dom_hash,
+                "domain_elements": sorted_dom,
+                "domain_sha256": canonical_json_sha256(sorted_dom),
+            }
         elif witness.get("domain_spec_file") is not None or witness.get("exhaustive_domain_size") is not None:
             raise GateError(
                 "SCHEMA_VALUE_ERROR",

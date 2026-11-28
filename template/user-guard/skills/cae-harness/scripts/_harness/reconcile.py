@@ -914,6 +914,7 @@ def render_reconciliation_markdown(report):
     lines = [
         f"# 机械对账表（`{report.get('run_id', '')[:12]}` · `{report.get('subcommand', 'reconcile')}`）",
         '',
+        f"- **运行标识**：`{report.get('run_id', '')}`",
         f"- **生成时间**：`{report.get('generated_at', '')}`",
         f"- **目标根目录**：`{report.get('target_root', '')}`",
         f"- **基线口径**：`{report.get('baseline_source', '')}`（快照模式：`{report.get('snapshot_mode', '')}`；改动核验：`{report.get('changes_status', '')}`）",

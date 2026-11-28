@@ -83,6 +83,7 @@ TERMINAL_ADVANCE_BLOCK_STATES = frozenset({
 LOCKED_HISTORY_STATES = frozenset({
     "HALT_ROOT_CONFLICT",
     "HALT_CLOSURE_CONFLICT",
+    "HALT_VV_CONFLICT",
     "REBASED",
     "DOWNGRADED_NEW_CLAIM",
 })
@@ -156,19 +157,31 @@ PARITY_TYPES = frozenset({"even_reversible", "odd_dissipative"})
 
 ENTROPY_SIGN_CONVENTIONS = frozenset({"concave_s_plus_ds_dU", "convex_eta_minus_deta_dU"})
 
+QUANTIFIER_KINDS = frozenset({"forall", "exists"})
+
 EXIT_KINDS = frozenset({"nonperceivable_constraint", "sufficient_certificate", "evolution_decoupled"})
 
-NON_FORMALIZED_ZONES = frozenset({
+CORE_NON_FORMALIZED_ZONES = frozenset({
     "natural_language_extraction",
     "human_stakeholder_preference",
     "empirical_environment_drift",
+    "reflexive_ecology",
+})
+
+CAE_EXTRA_NON_FORMALIZED_ZONES = frozenset({
     "schwartz_distribution",
     "sobolev_illposed",
     "kolmogorov_n_width",
     "subcontinuum_cluster",
     "empirical_validation_sensor",
-    "reflexive_ecology",
 })
+
+PROFILE_NON_FORMALIZED_ZONES: Dict[str, frozenset[str]] = {
+    "core": CORE_NON_FORMALIZED_ZONES,
+    "cae": CORE_NON_FORMALIZED_ZONES | CAE_EXTRA_NON_FORMALIZED_ZONES,
+}
+
+NON_FORMALIZED_ZONES = PROFILE_NON_FORMALIZED_ZONES["cae"]
 
 FEEDBACK_LAYERS = frozenset({"1", "1.5", "2", "2M", "state_machine", "lean"})
 
@@ -238,6 +251,10 @@ REQUIRED_THEOREMS: Dict[str, Tuple[str, ...]] = {
         "semantic_trichotomy_disjoint",
         "identity_relock_theory_nonequiv",
         "definition_relaxation_violates_original",
+        "forall_domain_antitone",
+        "forall_domain_overreach_counterexample",
+        "empty_domain_forall_not_entails_exists",
+        "exists_not_entails_forall_counterexample",
         "admissibleConstraintProblem_nonempty",
         "disjunctive_guard_not_entails_domain",
         "branchSign_nonempty",
@@ -274,7 +291,7 @@ REQUIRED_THEOREMS: Dict[str, Tuple[str, ...]] = {
     ),
 }
 
-# Lean 4.36.x 双端实测锁定的 LogicCore 40 条公开契约定理内核类型签名摘要（防空真签名掉包）
+# Lean 4.36.x 双端实测锁定的 LogicCore 44 条公开契约定理内核类型签名摘要（防空真签名掉包）
 LOGIC_CORE_GOLDEN_TYPE_HASHES: Dict[str, str] = {
     "domainGuarded_nonempty": "de67f6d09231b54f",
     "domainGuarded_inhabited_eval": "5e079a6b3dd895bd",
@@ -283,6 +300,10 @@ LOGIC_CORE_GOLDEN_TYPE_HASHES: Dict[str, str] = {
     "semantic_trichotomy_disjoint": "c145bcdcd8cd697e",
     "identity_relock_theory_nonequiv": "9978b5621fc21e62",
     "definition_relaxation_violates_original": "3a68aab2fbfd9ef9",
+    "forall_domain_antitone": "053526b4e947417f",
+    "forall_domain_overreach_counterexample": "34d379a45b8b5e6f",
+    "empty_domain_forall_not_entails_exists": "b2228a4bfdbcd2eb",
+    "exists_not_entails_forall_counterexample": "3cc9f686b17dcb32",
     "admissibleConstraintProblem_nonempty": "d2d9b4b3029a0d7a",
     "disjunctive_guard_not_entails_domain": "5ddfead3df6e62b8",
     "branchSign_nonempty": "430c4e05d05b82e1",
@@ -352,6 +373,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, str]] = {
         "declared_constraints": "carry",
         "constraint_pairs": "carry",
         "comparisons": "carry",
+        "quantifier_scopes": "carry",
         "pseudo_moderation_detected": "strip",
     },
     "L3_EMPIRICAL_EXIT": {
@@ -387,6 +409,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, str]] = {
         "closure_assumptions_explicit": "strip",
         "closure_witnesses": "carry",
         "declared_constraints": "carry",
+        "quantifier_scopes": "carry",
         "mechanisms": "carry",
         "entropy_sign_convention": "carry",
         "operator_sign_consistent": "strip",
@@ -416,6 +439,7 @@ REVIEW_EXIT_FIELD_VISIBILITY: Dict[str, str] = {
     "has_external_executor": "strip",
     "executor_witnesses": "carry",
     "sufficient_certificate_kind": "strip",
+    "claimed_domain": "carry",
     "bridge_premise_ref": "carry",
     "bridge_witnesses": "carry",
     "actual_state_in_reachable_domain": "strip",

@@ -91,10 +91,10 @@
   <g>
     <rect x="32" y="324" width="510" height="250" rx="14" fill="#eaf2ff" stroke="#8fb3e8" stroke-width="1.5"/>
     <text x="52" y="356" class="heading">通用第一层档（--profile core）四关链</text>
-    <text x="52" y="382" class="small">零物理与 CAE 字段，仅依赖 LogicCore.lean 40 条定理</text>
+    <text x="52" y="382" class="small">零物理与 CAE 字段，仅依赖 LogicCore.lean 44 条定理</text>
     <text x="52" y="412" class="body">1. L0_WELLFORMED：载体分离、编码体制与保守定义。</text>
     <text x="52" y="440" class="body">2. L1_ROOT_CONSISTENCY：根可满足与模块 DAG 无环。</text>
-    <text x="52" y="468" class="body">3. L2_CONSTRAINT_ROLE：欠封闭、一.8 七分与并列律。</text>
+    <text x="52" y="468" class="body">3. L2_CONSTRAINT_ROLE：欠封闭、一.5 辖域与一.8 七分。</text>
     <text x="52" y="496" class="body">4. L3_EMPIRICAL_EXIT：融贯符合分离与外生退出。</text>
     <text x="52" y="532" class="small">纯欠封闭在 HOLD_L2 开放 declare_undetermined；</text>
     <text x="52" y="554" class="small">全关离线推进默认止步 STRUCTURE_PASSED。</text>
@@ -149,8 +149,8 @@
   <g>
     <rect x="738" y="640" width="670" height="196" rx="14" fill="#ffffff" stroke="#b5c8e5" stroke-width="1.5"/>
     <text x="760" y="670" class="heading">可选零 Mathlib 纯核 Lean 4 真内核校验（--run-lean / --wsl-lean）</text>
-    <text x="760" y="698" class="body">四份纯核骨架：LogicCore（40 条）、ConvexDirectSum、GalileanBox、DissipationGeneric；</text>
-    <text x="760" y="724" class="body">按档位加载（零 Mathlib / 零 Lake）；默认锁 Lean 4.36.x（可加 --allow-untested-lean）。</text>
+    <text x="760" y="698" class="body">四份纯核骨架：LogicCore（44 条）、ConvexDirectSum、GalileanBox、DissipationGeneric；</text>
+    <text x="760" y="724" class="body">按档位加载（零 Mathlib / 零 Lake）；内置目录默认锁 Lean 4.36.x。</text>
     <text x="760" y="750" class="body">静态预检拦截 sorry、axiom、unsafe、native_decide 后即刻短路；</text>
     <text x="760" y="776" class="body">受控驱动 KernelAudit.lean 在洁净临时目录现编 .olean 并执行真内核 replay，</text>
     <text x="760" y="802" class="body">全量公理闭包严限 propext、Classical.choice 与 Quot.sound。</text>

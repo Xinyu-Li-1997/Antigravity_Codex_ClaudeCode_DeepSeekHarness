@@ -6,6 +6,7 @@
   - 公理足迹：仅依赖 Lean 标准古典内核（#print axioms ⊆ {propext, Classical.choice, Quot.sound}）
   - 一.2 精化子类型定义域守卫、非空求值见证、经典二值坍缩与析取豁免反例
   - 一.4 外延语义互斥三分（显式含 Satisfiable）与非平凡定义松弛回锁定理
+  - 一.5 量词与条件辖域（论域逆变保真、超域外推反例、可空全称不推存在、存在不推全称）
   - 一.8 保编号互斥七分（(σ_A, σ_¬A) 生成式、逆否桥接、四格占用等价、7 类独立见证）与约束间互斥三分并列律
   - 一.9 单调层级链最早根冲突唯一性与向下传染、多冲突核命中必要性、Δ1↦Δ2 防消症反例与菱形合取反例
   - 纯映射纤维引理（支撑三.4 非单射逆推非唯一与四.2/四.4 同源表征复核不可分性，零经验公理）
@@ -133,6 +134,44 @@ theorem definition_relaxation_violates_original {M : Type u} {Base C_orig C_new 
     fun m hm hCo => hOrig m ⟨hm.1, hCo⟩
   cases hNew with
   | intro m hm => exact ⟨hEnt, ⟨m, ⟨hm, hEnt m hm⟩⟩⟩
+
+-- ============================================================================
+-- 二之一、一.5 量词与条件辖域（论域逆变、超域外推反例、可空全称不推存在、存在不推全称）
+-- ============================================================================
+
+theorem forall_domain_antitone {α : Type u} {D_sub D_sup : α → Prop} {P : α → Prop}
+    (hSub : ∀ x : α, D_sub x → D_sup x)
+    (hAll : ∀ x : α, D_sup x → P x) :
+    ∀ x : α, D_sub x → P x :=
+  fun x hx => hAll x (hSub x hx)
+
+theorem forall_domain_overreach_counterexample :
+    ∃ (D_sup D_clm P : Bool → Prop),
+      (∀ x : Bool, D_sup x → P x) ∧
+      (∃ x : Bool, D_clm x ∧ ¬ D_sup x) ∧
+      ¬ (∀ x : Bool, D_clm x → P x) :=
+  ⟨fun b => b = true,
+   fun _ => True,
+   fun b => b = true,
+   ⟨fun _ h => h,
+    ⟨false, ⟨trivial, by decide⟩⟩,
+    fun h => Bool.noConfusion (h false trivial)⟩⟩
+
+theorem empty_domain_forall_not_entails_exists :
+    ∃ (D P : Bool → Prop),
+      (∀ x : Bool, D x → P x) ∧ ¬ (∃ x : Bool, D x ∧ P x) :=
+  ⟨fun _ => False,
+   fun _ => True,
+   ⟨fun _ h => False.elim h,
+    fun ⟨_, hD, _⟩ => hD⟩⟩
+
+theorem exists_not_entails_forall_counterexample :
+    ∃ (D P : Bool → Prop),
+      (∃ x : Bool, D x ∧ P x) ∧ ¬ (∀ x : Bool, D x → P x) :=
+  ⟨fun _ => True,
+   fun b => b = true,
+   ⟨⟨true, ⟨trivial, rfl⟩⟩,
+    fun h => Bool.noConfusion (h false trivial)⟩⟩
 
 -- ============================================================================
 -- 三、一.8 保编号互斥七分（生成式 + 四格桥接 + 7 实例）与约束间三分并列律

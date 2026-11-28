@@ -17,6 +17,8 @@ from .contract import (
     NON_FORMALIZED_ZONES,
     OBJECTIVE_ROLES,
     PARITY_TYPES,
+    PROFILE_NON_FORMALIZED_ZONES,
+    QUANTIFIER_KINDS,
     REVIEW_EXIT_FIELD_VISIBILITY,
     ROLE_IMPLIED_CLAIMS,
     STAGE_FIELD_SPECS,
@@ -50,19 +52,119 @@ def _validate_stage_top_fields(stage: str, payload: Dict[str, Any]) -> None:
         strict_str_list(payload.get("scope_exclusions"), f"{stage}.scope_exclusions", allow_none=False)
 
 
-def _validate_non_formalized_zones(payload: Dict[str, Any]) -> List[str]:
+def _validate_non_formalized_zones(payload: Dict[str, Any], *, profile: str = "cae") -> List[str]:
     zones = payload.get("non_formalized_zones", [])
     if zones is None:
         return []
     if not isinstance(zones, list):
         raise GateError("SCHEMA_TYPE_ERROR", "non_formalized_zones 必须为字符串数组", {"field": "non_formalized_zones"})
+    allowed_for_profile = PROFILE_NON_FORMALIZED_ZONES.get(profile, NON_FORMALIZED_ZONES)
     cleaned: List[str] = []
     for idx, item in enumerate(zones, 1):
         tag = strict_str(item, f"non_formalized_zones[{idx}]")
         if tag not in NON_FORMALIZED_ZONES:
             raise GateError("UNKNOWN_ZONE_TAG", f"未登记的禁区标签: {tag!r}")
+        if tag not in allowed_for_profile:
+            raise GateError(
+                "ZONE_PROFILE_MISMATCH",
+                f"--profile {profile} 禁止使用跨档禁区标签 {tag!r}（仅允许: {sorted(allowed_for_profile)}），防止物理与连续分析术语倒灌第一层",
+                {"profile": profile, "tag": tag, "allowed": sorted(allowed_for_profile)},
+            )
         cleaned.append(tag)
     return cleaned
+
+
+def _evaluate_quantifier_scopes(
+    payload: Dict[str, Any],
+    project_root: Path,
+    lean_audit: Dict[str, Any],
+    *,
+    allow_probe_exec: bool,
+    stage_label: str,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]], int]:
+    """第一层零.1 与一.5 量词及条件辖域机械判定（全称论域逆变、存在域内见证、条件前件禁剥离）。"""
+    raw_scopes = payload.get("quantifier_scopes")
+    if raw_scopes is None:
+        return [], [], 0
+    if not isinstance(raw_scopes, list):
+        raise GateError("SCHEMA_TYPE_ERROR", f"{stage_label}.quantifier_scopes 必须为列表")
+    issues: List[Dict[str, str]] = []
+    extra_witnesses: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    for idx, item in enumerate(raw_scopes, 1):
+        fp = f"{stage_label}.quantifier_scopes[{idx}]"
+        if not isinstance(item, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", f"{fp} 必须为对象")
+        reject_unknown_fields(
+            item,
+            (
+                "claim_id",
+                "predicate",
+                "quantifier",
+                "claimed_domain",
+                "supported_domain",
+                "claimed_conditions",
+                "supported_conditions",
+                "existential_witness_element",
+                "witnesses",
+                "note",
+            ),
+            fp,
+        )
+        cid = strict_str(item.get("claim_id"), f"{fp}.claim_id")
+        if cid in seen_ids:
+            raise GateError("DUPLICATE_QUANTIFIER_CLAIM_ID", f"{stage_label}.quantifier_scopes 存在重复 claim_id: {cid!r}")
+        seen_ids.add(cid)
+        pred = strict_str(item.get("predicate"), f"{fp}.predicate")
+        quant = strict_str(item.get("quantifier"), f"{fp}.quantifier", allowed=QUANTIFIER_KINDS)
+        claimed_dom = strict_str_list(item.get("claimed_domain"), f"{fp}.claimed_domain", non_empty=False, allow_none=False)
+        supported_dom = strict_str_list(item.get("supported_domain"), f"{fp}.supported_domain", non_empty=False, allow_none=False)
+        claimed_conds = strict_str_list(item.get("claimed_conditions"), f"{fp}.claimed_conditions", non_empty=False, allow_none=True)
+        supported_conds = strict_str_list(item.get("supported_conditions"), f"{fp}.supported_conditions", non_empty=False, allow_none=True)
+        qw = _verify_witness_list(
+            item.get("witnesses"),
+            project_root,
+            lean_audit,
+            allow_probe_exec=allow_probe_exec,
+            context_label=f"{fp}({cid}).witnesses",
+        )
+        extra_witnesses.extend(qw)
+
+        # 条件辖域禁剥离：见证所需前提条件集合必须被宣称条件集合完整保留（C_sup ⊆ C_clm）
+        dropped_conds = sorted(set(supported_conds) - set(claimed_conds))
+        if dropped_conds:
+            issues.append(_mk_issue(
+                "OVERREACH",
+                "CONDITION_SCOPE_OVERREACH",
+                f"{stage_label} 条件辖域越权（一.5）：'{cid}'（谓词 {pred}）宣称缺失见证依赖的前置条件 {dropped_conds}，严禁将条件断言无条件化或擅自扩域",
+            ))
+
+        if quant == "forall":
+            if item.get("existential_witness_element") is not None:
+                raise GateError("SCHEMA_VALUE_ERROR", f"{fp}: quantifier=forall 不得填写 existential_witness_element")
+            if not claimed_dom:
+                issues.append(_mk_issue(
+                    "OVERREACH",
+                    "VACUOUS_EMPTY_DOMAIN",
+                    f"{stage_label} 空论域全称空真（零.1 / 一.5）：'{cid}'（谓词 {pred}）的 claimed_domain 为空，禁止以空域全称冒充非空实质断言",
+                ))
+            else:
+                uncovered = sorted(set(claimed_dom) - set(supported_dom))
+                if uncovered:
+                    issues.append(_mk_issue(
+                        "OVERREACH",
+                        "QUANTIFIER_DOMAIN_OVERREACH",
+                        f"{stage_label} 全称量词超域越权（一.5）：'{cid}'（谓词 {pred}）宣称覆盖 {uncovered} 超出客观见证支撑子域",
+                    ))
+        else:
+            wit_elem = strict_str(item.get("existential_witness_element"), f"{fp}.existential_witness_element", non_empty=False, default="")
+            if not wit_elem or wit_elem not in set(claimed_dom) or wit_elem not in set(supported_dom):
+                issues.append(_mk_issue(
+                    "OVERREACH",
+                    "MISSING_EXISTENTIAL_WITNESS",
+                    f"{stage_label} 存在量词缺域内具体见证（零.1 / 一.5）：'{cid}'（谓词 {pred}）须在 claimed_domain ∩ supported_domain 中给出有效 existential_witness_element（空域包含不推出存在）",
+                ))
+    return issues, extra_witnesses, len(raw_scopes)
 
 
 def _normalize_objective_role(raw_role: str) -> Optional[str]:
@@ -381,9 +483,19 @@ def _evaluate_s3_closure_constraint(
                 f"S3 凹熵共轭符号矛盾（层 2M 三.2）：声明 {sign_conv} 但本构算子符号不一致",
             ))
 
+    q_issues, q_witnesses, q_count = _evaluate_quantifier_scopes(
+        payload,
+        project_root,
+        lean_audit,
+        allow_probe_exec=allow_probe_exec,
+        stage_label="S3",
+    )
+    issues.extend(q_issues)
+    extra_witnesses.extend(q_witnesses)
+
     if payload.get("verdict") == "conflict":
         issues.append(_mk_issue("UNSAT", "S3_EXPLICIT_CONFLICT", payload.get("conflict_summary") or "S3_CLOSURE_CONSTRAINT 显式报告闭合或约束冲突"))
-    s3_meta = {"constraint_count": len(constraints), "constraint_roles": s3_constraint_roles}
+    s3_meta = {"constraint_count": len(constraints), "constraint_roles": s3_constraint_roles, "quantifier_scope_count": q_count}
     return ("conflict", issues, extra_witnesses, s3_meta) if issues else ("pass", [], extra_witnesses, s3_meta)
 
 
@@ -394,6 +506,7 @@ def _evaluate_review_exit_block(
     *,
     allow_probe_exec: bool,
     stage_label: str,
+    profile: str,
 ) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]], Dict[str, Any]]:
     """第一层四.1–四.4 通用反身退出三支、外生性依据与充分证书证明载体分级核验（core/L3 与 cae/S4 共用）。"""
     issues: List[Dict[str, str]] = []
@@ -409,6 +522,17 @@ def _evaluate_review_exit_block(
     shares_repr = strict_bool(review_exit.get("shares_representation_with_generator"), f"{stage_label}.review_exit.shares_representation_with_generator")
     has_ext_exec = strict_bool(review_exit.get("has_external_executor"), f"{stage_label}.review_exit.has_external_executor")
 
+    claimed_dom: List[str] = []
+    if review_exit.get("claimed_domain") is not None:
+        claimed_dom = strict_str_list(
+            review_exit.get("claimed_domain"),
+            f"{stage_label}.review_exit.claimed_domain",
+            non_empty=True,
+            allow_none=False,
+        )
+        if len(set(claimed_dom)) != len(claimed_dom):
+            raise GateError("SCHEMA_VALUE_ERROR", f"{stage_label}.review_exit.claimed_domain 禁止包含重复元素")
+
     # O-B7：强制外生性判定依据（拒裸布尔）
     exog_basis = strict_str(review_exit.get("target_exogeneity_basis"), f"{stage_label}.review_exit.target_exogeneity_basis")
     if review_exit.get("target_exogeneity_witnesses") is not None:
@@ -421,7 +545,7 @@ def _evaluate_review_exit_block(
         )
         extra_witnesses.extend(tw)
 
-    zones = _validate_non_formalized_zones(payload)
+    zones = _validate_non_formalized_zones(payload, profile=profile)
     endogenous_requires_2c = False
     if not target_exogenous:
         endogenous_requires_2c = True
@@ -476,6 +600,7 @@ def _evaluate_review_exit_block(
         extra_witnesses.extend(ew)
 
     actual_state_accepted_verified = False
+    actual_state_in_reachable_recorded: Optional[bool] = None
     bridge_premises: List[str] = []
     sufficient_cert_kind = "finite_probe_only"
     falsification_survived_only = False
@@ -501,6 +626,7 @@ def _evaluate_review_exit_block(
         )
         extra_witnesses.extend(bw)
         in_reachable = strict_bool(review_exit.get("actual_state_in_reachable_domain"), f"{stage_label}.review_exit.actual_state_in_reachable_domain", default=False)
+        actual_state_in_reachable_recorded = in_reachable
         state_accepted = strict_bool(review_exit.get("actual_state_accepted"), f"{stage_label}.review_exit.actual_state_accepted", default=False)
         declared_cert_kind = (
             strict_str(review_exit.get("sufficient_certificate_kind"), f"{stage_label}.review_exit.sufficient_certificate_kind", allowed=SUFFICIENT_CERTIFICATE_KINDS)
@@ -520,14 +646,32 @@ def _evaluate_review_exit_block(
             all_aw_verified = all(w.get("verified") is True for w in aw)
             actual_state_accepted_verified = all_aw_verified and bool(aw)
 
-            # B07 清零：充分证书证明载体必须由 acceptance_witnesses（aw）本体承载，严禁从 bridge/executor 跨用途借证
-            has_exhaustive_probe = any(
-                w.get("type") == "probe_exec"
+            # B07 + 队列 B 一.5 绑定：充分证书证明载体必须由 acceptance_witnesses（aw）本体承载，且 exhaustive_domain 须覆盖 claimed_domain
+            exhaustive_probes = [
+                w for w in aw
+                if w.get("type") == "probe_exec"
                 and w.get("probe_role") == "exhaustive_domain"
                 and w.get("live_verified") is True
                 and isinstance(w.get("domain_spec"), dict)
-                for w in aw
-            )
+                and isinstance(w["domain_spec"].get("domain_elements"), list)
+                and bool(w["domain_spec"]["domain_elements"])
+            ]
+            has_exhaustive_probe = bool(exhaustive_probes)
+            claimed_set = set(claimed_dom)
+
+            def _uncovered_claimed_domain() -> List[str]:
+                if not claimed_set or not exhaustive_probes:
+                    return sorted(claimed_set)
+                best_uncovered: Optional[List[str]] = None
+                for pw in exhaustive_probes:
+                    covered = set(pw["domain_spec"]["domain_elements"])
+                    diff = sorted(claimed_set - covered)
+                    if not diff:
+                        return []
+                    if best_uncovered is None or len(diff) < len(best_uncovered):
+                        best_uncovered = diff
+                return best_uncovered or []
+
             has_artifact_bound_lean = any(
                 w.get("type") == "lean_theorem"
                 and w.get("verified") is True
@@ -557,13 +701,35 @@ def _evaluate_review_exit_block(
                         "MISSING_EXHAUSTIVE_DOMAIN_WITNESS",
                         f"{stage_label} 申报 exhaustive_domain 充分证书，acceptance_witnesses 中缺少实跑通过且绑定 domain_spec_file 哈希的穷举探针（禁止从其他槽位借证）",
                     ))
+                elif not claimed_dom:
+                    issues.append(_mk_issue(
+                        "VV_FAILED",
+                        "MISSING_CLAIMED_DOMAIN",
+                        f"{stage_label} 申报 exhaustive_domain 充分证书时必须在 review_exit.claimed_domain 声明非空宣称论域元素集合以绑定 effective_claim（一.5 / 四.4）",
+                    ))
                 else:
-                    sufficient_cert_kind = "exhaustive_domain"
+                    uncovered = _uncovered_claimed_domain()
+                    if uncovered:
+                        issues.append(_mk_issue(
+                            "OVERREACH",
+                            "EXHAUSTIVE_DOMAIN_SUBSET_OVERREACH",
+                            f"{stage_label} 子域穷举冒充超域全称（一.5 / 四.4）：review_exit.claimed_domain 含未覆盖元素 {uncovered}，超出 acceptance_witnesses 中 exhaustive_domain 探针论域",
+                        ))
+                    else:
+                        sufficient_cert_kind = "exhaustive_domain"
             else:
                 if has_artifact_bound_lean and not has_builtin_meta_in_aw:
                     sufficient_cert_kind = "artifact_bound_lean"
-                elif has_exhaustive_probe:
-                    sufficient_cert_kind = "exhaustive_domain"
+                elif has_exhaustive_probe and claimed_dom:
+                    uncovered = _uncovered_claimed_domain()
+                    if uncovered:
+                        issues.append(_mk_issue(
+                            "OVERREACH",
+                            "EXHAUSTIVE_DOMAIN_SUBSET_OVERREACH",
+                            f"{stage_label} 子域穷举冒充超域全称（一.5 / 四.4）：review_exit.claimed_domain 含未覆盖元素 {uncovered}，超出 acceptance_witnesses 中 exhaustive_domain 探针论域",
+                        ))
+                    else:
+                        sufficient_cert_kind = "exhaustive_domain"
                 else:
                     sufficient_cert_kind = "finite_probe_only"
                     falsification_survived_only = True
@@ -604,8 +770,10 @@ def _evaluate_review_exit_block(
         "target_exogenous": target_exogenous,
         "target_exogeneity_basis": exog_basis,
         "endogenous_requires_2c": endogenous_requires_2c,
+        "actual_state_in_reachable_domain": actual_state_in_reachable_recorded,
         "actual_state_accepted_verified": actual_state_accepted_verified,
         "sufficient_certificate_kind": sufficient_cert_kind,
+        "claimed_domain": sorted(claimed_dom) if claimed_dom else [],
         "falsification_survived_only": falsification_survived_only,
         "scope_exclusions": scope_exclusions,
         "bridge_premises": bridge_premises,
@@ -725,6 +893,7 @@ def _evaluate_l1_root_consistency(
 
     seen_names: Set[str] = set()
     dep_graph: Dict[str, List[str]] = {}
+    mod_status_map: Dict[str, str] = {}
     for idx, mod in enumerate(modules, 1):
         if not isinstance(mod, dict):
             raise GateError("SCHEMA_TYPE_ERROR", f"modules[{idx}] 必须为对象")
@@ -734,6 +903,7 @@ def _evaluate_l1_root_consistency(
         if mname in seen_names:
             raise GateError("L1_DUPLICATE_MODULE_NAME", f"L1 共断言模块名称重复: {mname!r}")
         seen_names.add(mname)
+        mod_status_map[mname] = mstatus
         deps = strict_str_list(mod.get("depends_on"), f"modules[{idx}].depends_on", allow_none=True)
         dep_graph[mname] = deps
 
@@ -752,18 +922,49 @@ def _evaluate_l1_root_consistency(
             detail = strict_str(mod.get("detail"), f"modules[{idx}].detail", non_empty=False, default=mname) or mname
             issues.append(_mk_issue("UNSAT", "L1_INHERITED_UPSTREAM_FAILURE", f"L1 模块继承上游冲突或派生失效 ({mname}): {detail}"))
 
-    # B3 清零：验证 depends_on 引用存在性与 DAG 无环性
+    # B3 + 队列 B 一.9：验证 depends_on 引用存在性、DAG 无环性与不可满足状态单调传染
     for mname, deps in dep_graph.items():
         for dep in deps:
             if dep not in seen_names:
                 raise GateError("L1_UNKNOWN_DEPENDENCY", f"L1 模块 {mname!r} 依赖未声明的模块 {dep!r}")
     cycle = _detect_dependency_cycle(dep_graph)
+    infected_by: Dict[str, Set[str]] = {}
     if cycle is not None:
         issues.append(_mk_issue(
             "UNSAT",
             "L1_DEPENDENCY_CYCLE",
             f"L1 违反一.9 有限依赖有向无环图（DAG）：检测到模块循环依赖 {' -> '.join(cycle)}",
         ))
+    else:
+        dependents: Dict[str, List[str]] = {n: [] for n in seen_names}
+        for mname, deps in dep_graph.items():
+            for dep in deps:
+                dependents[dep].append(mname)
+        unsat_roots = [n for n, st in mod_status_map.items() if st == "unsat_core"]
+        for root_mod in unsat_roots:
+            queue = list(dependents.get(root_mod, ()))
+            visited: Set[str] = set()
+            while queue:
+                cur = queue.pop(0)
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                infected_by.setdefault(cur, set()).add(root_mod)
+                queue.extend(dependents.get(cur, ()))
+        for mname in sorted(infected_by.keys()):
+            if mod_status_map.get(mname) == "consistent":
+                issues.append(_mk_issue(
+                    "UNSAT",
+                    "L1_MONOTONE_INFECTION_VIOLATION",
+                    f"L1 违反一.9 单调传染律：模块 '{mname}' 传递依赖于极小不可满足核 {sorted(infected_by[mname])}，严禁标为 consistent",
+                ))
+        for mname, mstatus in sorted(mod_status_map.items()):
+            if mstatus == "inherited_failure" and (mname not in infected_by) and root_sat:
+                issues.append(_mk_issue(
+                    "UNSAT",
+                    "L1_ORPHAN_INHERITED_FAILURE",
+                    f"L1 违反一.9 上游派生失效定义：模块 '{mname}' 标为 inherited_failure，但根前提可满足且无任何上游祖先为 unsat_core",
+                ))
 
     # ATK-3 + B08 清零：跨记录按 object_name 全局聚合边界属性对账并要求共享属性键全覆盖
     boundary_contracts = payload.get("boundary_contracts")
@@ -828,7 +1029,11 @@ def _evaluate_l1_root_consistency(
     if payload.get("verdict") == "conflict":
         issues.append(_mk_issue("UNSAT", "L1_EXPLICIT_CONFLICT", payload.get("conflict_summary") or "L1_ROOT_CONSISTENCY 显式报告根层不可满足冲突"))
 
-    meta = {"module_count": len(modules), "root_premises_satisfiable": root_sat}
+    meta = {
+        "module_count": len(modules),
+        "root_premises_satisfiable": root_sat,
+        "inferred_inherited_failures": sorted(infected_by.keys()),
+    }
     return ("conflict", issues, extra_witnesses, meta) if issues else ("pass", [], extra_witnesses, meta)
 
 
@@ -986,6 +1191,16 @@ def _evaluate_l2_constraint_role(
                 f"L2 违反一.7 比较语义完备性：'{cclaim}' 未同时显式固定比较对象、比较关系与约束条件",
             ))
 
+    q_issues, q_witnesses, q_count = _evaluate_quantifier_scopes(
+        payload,
+        project_root,
+        lean_audit,
+        allow_probe_exec=allow_probe_exec,
+        stage_label="L2",
+    )
+    issues.extend(q_issues)
+    extra_witnesses.extend(q_witnesses)
+
     if payload.get("pseudo_moderation_detected") is not None:
         if strict_bool(payload.get("pseudo_moderation_detected"), "L2_CONSTRAINT_ROLE.pseudo_moderation_detected"):
             issues.append(_mk_issue(
@@ -1002,6 +1217,7 @@ def _evaluate_l2_constraint_role(
         "constraint_roles": l2_constraint_roles,
         "pair_count": len(pairs),
         "comparison_count": len(comparisons),
+        "quantifier_scope_count": q_count,
     }
     return ("conflict", issues, extra_witnesses, meta) if issues else ("pass", [], extra_witnesses, meta)
 
@@ -1039,16 +1255,21 @@ def _evaluate_l3_empirical_exit(
         issues.append(_mk_issue("VV_FAILED", "DATASET_LEAKAGE", f"L3 拟合/构造与独立检验泄漏（三.2）：条目 {overlap} 同时出现在 construction_inputs 与 evaluation_inputs"))
 
     pos_audit = payload.get("positive_inference_audit")
+    pos_audit_all_true = False
     if pos_audit is not None:
         if not isinstance(pos_audit, dict):
             raise GateError("SCHEMA_TYPE_ERROR", "positive_inference_audit 必须为对象")
         reject_unknown_fields(pos_audit, ("premise_observation_satisfiable", "observation_non_idle", "dependency_chain_free_of_H", "note"), "positive_inference_audit")
-        if pos_audit.get("premise_observation_satisfiable") is not None and not strict_bool(pos_audit.get("premise_observation_satisfiable"), "positive_inference_audit.premise_observation_satisfiable"):
+        p_sat = strict_bool(pos_audit.get("premise_observation_satisfiable"), "positive_inference_audit.premise_observation_satisfiable")
+        o_non_idle = strict_bool(pos_audit.get("observation_non_idle"), "positive_inference_audit.observation_non_idle")
+        dep_free = strict_bool(pos_audit.get("dependency_chain_free_of_H"), "positive_inference_audit.dependency_chain_free_of_H")
+        if not p_sat:
             issues.append(_mk_issue("VV_FAILED", "VACUOUS_PREDICTION_AGREEMENT", "L3 违反三.4：A ∪ {H, o_act} 不可满足，存在空真预测相合"))
-        if pos_audit.get("observation_non_idle") is not None and not strict_bool(pos_audit.get("observation_non_idle"), "positive_inference_audit.observation_non_idle"):
+        if not o_non_idle:
             issues.append(_mk_issue("VV_FAILED", "IDLE_OBSERVATION_CLAIM", "L3 违反三.4：背景前提已蕴含 H（A ⊨ H），本次观测属闲置观测"))
-        if pos_audit.get("dependency_chain_free_of_H") is not None and not strict_bool(pos_audit.get("dependency_chain_free_of_H"), "positive_inference_audit.dependency_chain_free_of_H"):
+        if not dep_free:
             issues.append(_mk_issue("VV_FAILED", "CIRCULAR_CONFIRMATION", "L3 违反三.4：辅助前提或实测陈述的取得/解释依赖链含待检假说 H，退化为循环论证"))
+        pos_audit_all_true = p_sat and o_non_idle and dep_free
 
     exit_issues, exit_witnesses, exit_meta = _evaluate_review_exit_block(
         payload,
@@ -1056,9 +1277,18 @@ def _evaluate_l3_empirical_exit(
         lean_audit,
         allow_probe_exec=allow_probe_exec,
         stage_label="L3",
+        profile="core",
     )
     issues.extend(exit_issues)
     extra_witnesses.extend(exit_witnesses)
+
+    # 队列 B 三.4 条件收紧（方案 B）：仅在外部实测通过且申报正向充分证书（冲击 VERIFIED_T_ASSERTED）时必填 positive_inference_audit
+    if val_status == "passed" and exit_meta["t_assertion_eligible"] is True and pos_audit is None:
+        issues.append(_mk_issue(
+            "VV_FAILED",
+            "MISSING_POSITIVE_INFERENCE_AUDIT",
+            "L3 违反三.4：外部实测通过且申报正向充分证书（冲击 VERIFIED_T_ASSERTED）时，必须提供完整的 positive_inference_audit（非空真、非闲置、非循环）",
+        ))
 
     if payload.get("verdict") == "conflict":
         issues.append(_mk_issue("VV_FAILED", "L3_EXPLICIT_CONFLICT", payload.get("conflict_summary") or "L3_EMPIRICAL_EXIT 显式报告实证或反身退出冲突"))
@@ -1067,6 +1297,7 @@ def _evaluate_l3_empirical_exit(
         ver_status == "passed"
         and val_status == "passed"
         and exit_meta["t_assertion_eligible"] is True
+        and pos_audit_all_true
     )
     meta = {
         **exit_meta,
@@ -1129,6 +1360,7 @@ def _evaluate_s4_local_spectral_vv(
         lean_audit,
         allow_probe_exec=allow_probe_exec,
         stage_label="S4",
+        profile="cae",
     )
     issues.extend(exit_issues)
     extra_witnesses.extend(exit_witnesses)
