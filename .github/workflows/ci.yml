@@ -136,12 +136,10 @@ jobs:
               pycache_leaks = [str(p.relative_to(repo)) for p in (repo / "template").rglob("__pycache__")]
               assert not pycache_leaks, f"Upgrade audit without -B wrote __pycache__: {pycache_leaks}"
               assert (report.get("errors") == [] if "errors" in report else True) and not report.get("read_errors"), report
-              allowed_actions = {"refresh_codex_model_catalog"}
-              actual_actions = set(report["summary"]["recommended_actions"])
-              assert actual_actions <= allowed_actions, report["summary"]
+              assert set(report["summary"]["recommended_actions"]) <= {"refresh_codex_model_catalog"}, report["summary"]
               assert set(report["summary"].get("evaluated_clients") or []) == {"antigravity", "codex", "claude", "dsh"}, report["summary"]
               assert report["summary"].get("skipped_clients") == [], report["summary"]
-              assert report["summary"].get("all_aligned") is (not actual_actions), report["summary"]
+              assert report["summary"].get("all_aligned") is (not report["summary"]["recommended_actions"]), report["summary"]
               cap_matrix = report.get("capability_matrix") or {}
               assert set(cap_matrix.keys()) >= {"antigravity", "codex", "claude", "dsh"}, cap_matrix.keys()
               for name in ("antigravity", "codex", "claude", "dsh"):
