@@ -1078,6 +1078,260 @@ def _hygiene_audit_theorem_shells(rel_path, doc_text, record):
         )
 
 
+def _audit_svg_hygiene(rel_path, raw_text, record):
+    """对 SVG 可见文本与基础几何（右溢框、兄弟胶囊碰撞、箭头双翼遮挡、连续斜杠串）做机械卫生校验。"""
+    import xml.etree.ElementTree as ET
+
+    for line_no, plain in _iter_visible_doc_lines(rel_path, raw_text):
+        for sm in _HYGIENE_SLASH_CHAIN_RE.finditer(plain):
+            tok = sm.group(1)
+            if re.search(r'[\u4e00-\u9fff]', tok):
+                record(
+                    rel_path, line_no, 'slash_chain', tok,
+                    'SVG 可见文本存在四段及以上连续斜杠术语串，建议改写为自然工程表述',
+                )
+
+    try:
+        tree = ET.fromstring(raw_text)
+    except ET.ParseError:
+        return
+
+    fonts = {}
+    bolds = {}
+    strokes = {}
+    for m in re.finditer(r'\.([A-Za-z0-9_-]+)\s*\{([^}]*)\}', raw_text):
+        cls, body = m.group(1), m.group(2)
+        fm = re.search(r'font-size\s*:\s*([0-9.]+)\s*px', body)
+        if fm:
+            fonts[cls] = float(fm.group(1))
+        if re.search(r'font-weight\s*:\s*(?:700|800|bold)', body):
+            bolds[cls] = True
+        sm = re.search(r'stroke-width\s*:\s*([0-9.]+)', body)
+        if sm:
+            strokes[cls] = float(sm.group(1))
+
+    def _parse_segs(d_attr):
+        toks = re.findall(r'[MLHVZmlhvz]|-?\d+(?:\.\d+)?', d_attr)
+        segs, i, cx, cy = [], 0, 0.0, 0.0
+        cmd = ''
+        while i < len(toks):
+            if toks[i].isalpha():
+                cmd = toks[i]
+                i += 1
+                continue
+            if cmd == 'M' and i + 1 < len(toks):
+                cx, cy = float(toks[i]), float(toks[i + 1])
+                i += 2
+                cmd = 'L'
+            elif cmd == 'L' and i + 1 < len(toks):
+                nx, ny = float(toks[i]), float(toks[i + 1])
+                segs.append((cx, cy, nx, ny))
+                cx, cy = nx, ny
+                i += 2
+            else:
+                i += 1
+        return segs
+
+    def _est_w(txt, fpx, is_bold):
+        scale = 1.07 if is_bold else 1.0
+        return sum((fpx * 1.0 if ord(ch) > 127 else fpx * 0.57) for ch in txt) * scale
+
+    vb_parts = (tree.attrib.get('viewBox') or '').split()
+    vb_w = float(vb_parts[2]) if len(vb_parts) >= 4 else float(tree.attrib.get('width', 1440) or 1440)
+    elems = list(tree.iter())
+    rects = []
+    for idx, el in enumerate(elems):
+        if el.tag.endswith('rect'):
+            try:
+                rw = float(el.attrib.get('width', 0))
+                rh = float(el.attrib.get('height', 0))
+                if rw < vb_w - 2 and rw > 0 and rh > 0:
+                    rects.append((idx, float(el.attrib.get('x', 0)), float(el.attrib.get('y', 0)), rw, rh))
+            except ValueError:
+                continue
+
+    for idx, el in enumerate(elems):
+        if el.tag.endswith('text') and (el.text or '').strip() and 'rotate' not in (el.attrib.get('transform') or ''):
+            txt = (el.text or '').strip()
+            cls = (el.attrib.get('class') or '').strip()
+            st = el.attrib.get('style') or ''
+            fm = re.search(r'font-size\s*:\s*([0-9.]+)\s*px', st)
+            fpx = float(fm.group(1)) if fm else fonts.get(cls, 13.5)
+            is_bold = bool(re.search(r'font-weight\s*:\s*(?:700|800|bold)', st)) or bolds.get(cls, False)
+            try:
+                x, y = float(el.attrib.get('x', 0)), float(el.attrib.get('y', 0))
+            except ValueError:
+                continue
+            w = _est_w(txt, fpx, is_bold)
+            anc = el.attrib.get('text-anchor', 'start')
+            x0 = x - w / 2 if anc == 'middle' else (x - w if anc == 'end' else x)
+            x1 = x0 + w
+            y0, y1 = y - fpx * 0.85, y + fpx * 0.2
+            cands = [r for r in rects if r[1] <= x <= r[1] + r[3] and r[2] <= y <= r[2] + r[4]]
+            if cands:
+                inner = min(cands, key=lambda r: r[3] * r[4])
+                if x1 > inner[1] + inner[3] - 1.0:
+                    record(
+                        rel_path, 1, 'svg_text_overflow',
+                        f'{txt[:60]} ({x1:.1f} > {inner[1] + inner[3]:.1f})',
+                        'SVG 盒内文本右边界溢出或紧贴外框，请收短文案或增宽卡片',
+                    )
+                for r in rects:
+                    if r == inner:
+                        continue
+                    if (
+                        r[4] <= 32
+                        and r[1] >= inner[1] and r[1] + r[3] <= inner[1] + inner[3]
+                        and r[2] >= inner[2] and r[2] + r[4] <= inner[2] + inner[4]
+                        and not (r[1] <= x <= r[1] + r[3] and r[2] <= y <= r[2] + r[4])
+                    ):
+                        if (x1 > r[1] - 2.0 and x0 < r[1] + r[3] + 2.0) and (y1 > r[2] and y0 < r[2] + r[4]):
+                            record(
+                                rel_path, 1, 'svg_pill_collision',
+                                f'{txt[:48]} vs pill[{r[1]:.0f},{r[1]+r[3]:.0f}]',
+                                'SVG 标题文本与同卡片右侧胶囊发生水平碰撞，请调整字号或胶囊布局',
+                            )
+        elif el.tag.endswith('path') and el.attrib.get('d'):
+            cls = (el.attrib.get('class') or '').strip()
+            has_marker = (
+                bool(el.attrib.get('marker-end'))
+                or 'marker-end' in (el.attrib.get('style') or '')
+                or (cls.startswith('link') and cls != 'link-plain')
+            )
+            if not has_marker:
+                continue
+            try:
+                sw = strokes.get(cls, float(el.attrib.get('stroke-width', 2.0)))
+            except ValueError:
+                sw = 2.0
+            segs = _parse_segs(el.attrib['d'])
+            if not segs:
+                continue
+            sx0, sy0, sx1, sy1 = segs[-1]
+            wing = 8.0 * sw
+            if abs(sx0 - sx1) < 0.5:
+                wy0 = sy1 - wing if sy1 > sy0 else sy1
+                wy1 = sy1 if sy1 > sy0 else sy1 + wing
+                wx0, wx1 = sx1 - 4.0 * sw, sx1 + 4.0 * sw
+            elif abs(sy0 - sy1) < 0.5:
+                wx0 = sx1 - wing if sx1 > sx0 else sx1
+                wx1 = sx1 if sx1 > sx0 else sx1 + wing
+                wy0, wy1 = sy1 - 4.0 * sw, sy1 + 4.0 * sw
+            else:
+                continue
+            for ridx, rx, ry, rw, rh in rects:
+                if ridx > idx and (rx < wx1 and rx + rw > wx0 and ry < wy1 and ry + rh > wy0):
+                    record(
+                        rel_path, 1, 'svg_arrowhead_occluded',
+                        f"{el.attrib['d']} vs rect({rx:.0f},{ry:.0f},{rw:.0f},{rh:.0f})",
+                        'SVG 箭头双翼被后绘制胶囊或矩形遮挡，请拉大垂直/水平间距',
+                    )
+
+
+def _collect_upstream_release_sync(root, git_env):
+    """只读核验上游仓库版本元信息（plugin.json / CHANGELOG.md / CITATION.cff）及本地 Git 标签滞后状态。"""
+    plugin_p = root / 'template' / 'user-guard' / 'plugin.json'
+    changelog_p = root / 'CHANGELOG.md'
+    citation_p = root / 'CITATION.cff'
+    version_findings = []
+    plugin_ver = ''
+    if plugin_p.is_file():
+        try:
+            plugin_ver = str((json.loads(plugin_p.read_text(encoding='utf-8-sig')) or {}).get('version') or '').strip()
+        except (OSError, ValueError):
+            plugin_ver = ''
+    changelog_ver = ''
+    if changelog_p.is_file():
+        m_cl = re.search(r'(?m)^## \[([^\]]+)\]', _optional_text(changelog_p))
+        if m_cl:
+            changelog_ver = m_cl.group(1).strip()
+    citation_ver = ''
+    if citation_p.is_file():
+        m_cf = re.search(r'(?m)^version\s*:\s*["\']?([^"\'\r\n#]+)["\']?', _optional_text(citation_p))
+        if m_cf:
+            citation_ver = m_cf.group(1).strip()
+    if plugin_ver:
+        if changelog_ver and changelog_ver != plugin_ver:
+            version_findings.append({
+                'file': 'CHANGELOG.md',
+                'line': 1,
+                'category': 'version_metadata_mismatch',
+                'token': f'{changelog_ver} != {plugin_ver}',
+                'reason': f'CHANGELOG.md 顶部版本（{changelog_ver}）与 template/user-guard/plugin.json（{plugin_ver}）不一致',
+            })
+        if citation_p.is_file() and citation_ver != plugin_ver:
+            version_findings.append({
+                'file': 'CITATION.cff',
+                'line': 1,
+                'category': 'version_metadata_mismatch',
+                'token': f'{citation_ver or "<missing>"} != {plugin_ver}',
+                'reason': f'CITATION.cff version（{citation_ver or "缺失"}）与 template/user-guard/plugin.json（{plugin_ver}）不一致',
+            })
+
+    expected_tag = f'V{plugin_ver}' if plugin_ver else ''
+    sync = {
+        'plugin_version': plugin_ver or None,
+        'changelog_version': changelog_ver or None,
+        'citation_version': citation_ver or None,
+        'expected_tag': expected_tag or None,
+        'head_commit': None,
+        'latest_tag': None,
+        'latest_tag_commit': None,
+        'expected_tag_exists': False,
+        'expected_tag_matches_head': False,
+        'commits_since_latest_tag': None,
+        'needs_release_reminder': False,
+        'reminder': '',
+    }
+    try:
+        head_p = subprocess.run(
+            ['git', '-C', str(root), 'rev-parse', 'HEAD'],
+            env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+        )
+        if head_p.returncode == 0:
+            head_sha = head_p.stdout.strip()
+            sync['head_commit'] = head_sha
+            desc_p = subprocess.run(
+                ['git', '-C', str(root), 'describe', '--tags', '--abbrev=0'],
+                env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+            )
+            if desc_p.returncode == 0 and desc_p.stdout.strip():
+                latest_tag = desc_p.stdout.strip()
+                sync['latest_tag'] = latest_tag
+                lt_p = subprocess.run(
+                    ['git', '-C', str(root), 'rev-parse', f'{latest_tag}^{{commit}}'],
+                    env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+                )
+                if lt_p.returncode == 0:
+                    sync['latest_tag_commit'] = lt_p.stdout.strip()
+                cnt_p = subprocess.run(
+                    ['git', '-C', str(root), 'rev-list', '--count', f'{latest_tag}..HEAD'],
+                    env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+                )
+                if cnt_p.returncode == 0 and cnt_p.stdout.strip().isdigit():
+                    sync['commits_since_latest_tag'] = int(cnt_p.stdout.strip())
+            if expected_tag:
+                et_p = subprocess.run(
+                    ['git', '-C', str(root), 'rev-parse', f'{expected_tag}^{{commit}}'],
+                    env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+                )
+                if et_p.returncode == 0 and et_p.stdout.strip():
+                    sync['expected_tag_exists'] = True
+                    sync['expected_tag_matches_head'] = (et_p.stdout.strip() == head_sha)
+            if (
+                (expected_tag and not sync['expected_tag_matches_head'])
+                or (isinstance(sync['commits_since_latest_tag'], int) and sync['commits_since_latest_tag'] > 0)
+            ):
+                sync['needs_release_reminder'] = True
+                sync['reminder'] = (
+                    f"本地提交/版本（{plugin_ver or 'unknown'}）已领先最近标签（{sync['latest_tag'] or '无'}），"
+                    f"推送后须提醒用户确认新建标签 {expected_tag or 'V<version>'}、发布 GitHub Release 并核对 Zenodo DOI 与仓库网页显示（严禁重打已发标签）。"
+                )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return version_findings, sync
+
+
 def _audit_docs_hygiene(
     doc_entries,
     *,
@@ -1113,6 +1367,9 @@ def _audit_docs_hygiene(
 
     for rel_path, doc_text in doc_entries:
         ext = Path(rel_path).suffix.lower()
+        if ext == '.svg':
+            _audit_svg_hygiene(rel_path, doc_text, record)
+            continue
         if ext not in ('.md', '.tex', '.rst'):
             continue
         is_changelog = Path(rel_path).name.upper() == 'CHANGELOG.MD'
@@ -1346,12 +1603,13 @@ def audit_doc_grounding(
     hygiene_entries = []
     hygiene_paths = {}
     for fpath, rel in doc_files:
-        is_hygiene_doc = fpath.suffix.lower() in ('.md', '.tex', '.rst')
+        ext_low = fpath.suffix.lower()
+        is_hygiene_doc = ext_low in ('.md', '.tex', '.rst')
         if hygiene_only and not is_hygiene_doc:
             continue
         checked_files.append(rel)
         raw_doc = _optional_text(fpath)
-        if effective_hygiene and is_hygiene_doc:
+        if effective_hygiene and (is_hygiene_doc or (not hygiene_only and ext_low == '.svg')):
             hygiene_entries.append((rel, raw_doc))
             hygiene_paths[rel] = fpath
         if hygiene_only:
@@ -1390,8 +1648,12 @@ def audit_doc_grounding(
         })
     if effective_hygiene and hygiene_entries:
         all_findings.extend(_audit_docs_hygiene(hygiene_entries, root_dir=root, file_paths=hygiene_paths))
+    release_sync = None
+    if is_upstream_repo and not hygiene_only and target.resolve() == root.resolve():
+        ver_findings, release_sync = _collect_upstream_release_sync(root, git_env)
+        all_findings.extend(ver_findings)
     by_category = collections.Counter(item['category'] for item in all_findings)
-    return {
+    report = {
         'ok': not all_findings,
         'root': str(root),
         'target': str(target),
@@ -1404,6 +1666,9 @@ def audit_doc_grounding(
         'counts_by_category': dict(sorted(by_category.items())),
         'findings': all_findings,
     }
+    if release_sync is not None:
+        report['release_sync'] = release_sync
+    return report
 
 
 def cmd_check_grounding(args):

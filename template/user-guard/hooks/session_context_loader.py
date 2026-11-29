@@ -1225,11 +1225,12 @@ def main() -> None:
 
 def _main_inner() -> None:
     parser = argparse.ArgumentParser(description="Antigravity, Codex & Claude Code Compaction Context Loader Hook")
-    parser.add_argument("--client", type=str, default="antigravity", choices=("antigravity", "codex", "claude"), help="Host client type")
+    parser.add_argument("--client", type=str, default="auto", choices=("auto", "antigravity", "codex", "claude"), help="Host client type")
     parser.add_argument("--event", type=str, default="", help="Hook event name: SessionStart or PreInvocation")
     parser.add_argument("--state-dir", type=str, default="", help="Optional state directory override (used by Codex and Claude hooks)")
     parser.add_argument("--log", type=str, default="", help="Optional JSONL log file path override (used by Codex and Claude hooks)")
     args, _ = parser.parse_known_args()
+    args.client = user_words.detect_hook_client(args.client, __file__, args.state_dir)
 
     payload: Dict[str, Any] = {}
     try:
@@ -1240,6 +1241,7 @@ def _main_inner() -> None:
             sys.stderr.write(f"{client_label} session_context_loader JSON parse error: {e}\n")
             sys.exit(2)
         log_event(args.event or "Unknown", "unknown", f"Failed to parse stdin JSON: {e}")
+    args.client = user_words.detect_hook_client(args.client, __file__, args.state_dir, payload)
 
     if args.client in ("codex", "claude"):
         try:

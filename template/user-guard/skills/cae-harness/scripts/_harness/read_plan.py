@@ -288,11 +288,12 @@ def _build_read_plan_dependency_order(root_path, records):
     return ordered_records, edges
 
 
-def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode):
+def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode, *, clean_room=False):
     """离线解析读前评估的目标执行引擎与各自安全窗口、内联上限和单端并发上限。"""
     hd = _headless_tunables()
     fallback_budget = _positive_int(hd.get('unlisted_window_fallback_tokens')) or 120_000
     worker_caps = hd.get('batch_max_workers_per_backend') or {}
+    candidate_order = ('codex', 'dsh', 'claude') if clean_room else ('codex', 'dsh', 'agy', 'claude')
     specs = []
     if raw_engines:
         for item in raw_engines:
@@ -301,11 +302,13 @@ def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode)
                 if s and s not in specs:
                     specs.append(s)
     else:
-        ready = [p for p in ('codex', 'dsh', 'agy', 'claude') if _peer_auto_ready(backends, p)]
+        ready = [p for p in candidate_order if _peer_auto_ready(backends, p)]
         if cross_client_mode in ('risk-tiered', 'all-engines') and len(ready) >= 2:
             specs = [f'{ready[0]}:@review', f'{ready[1]}:@review']
         elif ready:
             specs = [f'{ready[0]}:@review']
+        elif clean_room:
+            raise HarnessError('read-plan --clean-room 仅支持 codex、claude 或 dsh，当前无可用兼容后端')
         else:
             specs = ['codex:default']
 
@@ -313,12 +316,20 @@ def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode)
     seen_specs = set()
     for raw_spec in specs:
         try:
-            chosen = choose_engine(backends, caller, raw_spec) if raw_spec.startswith('role:') else raw_spec
+            chosen = (
+                choose_engine(backends, caller, raw_spec, isolation='clean_room' if clean_room else '')
+                if raw_spec.startswith('role:')
+                else raw_spec
+            )
         except HarnessError:
+            if clean_room and raw_spec.startswith('role:'):
+                raise
             chosen = raw_spec
         prefix, _ = _engine_parts(chosen)
         if prefix not in backends:
             raise HarnessError(f'read-plan 遇到未知后端引擎规格: {raw_spec}')
+        if clean_room and prefix not in ('codex', 'claude', 'dsh'):
+            raise HarnessError(f'read-plan --clean-room 不支持后端 {prefix}（仅限 codex、claude 或 dsh）')
         try:
             prof = resolve_execution_profile(backends, chosen, 'high', kind='review')
             cap = prof.get('capacity') or {}
@@ -390,7 +401,9 @@ def build_read_plan(
         conservative_ratio = _READ_PLAN_DEFAULT_CONSERVATIVE_RATIO
 
     resolved_backends = backends if backends is not None else discover_backends(refresh_model_cache=False)
-    engine_profiles = _resolve_read_plan_engines(resolved_backends, caller, engines, cross_client_mode)
+    engine_profiles = _resolve_read_plan_engines(
+        resolved_backends, caller, engines, cross_client_mode, clean_room=bool(clean_room)
+    )
 
     min_input_budget = min(ep['input_budget_tokens'] for ep in engine_profiles)
     min_inline_cap = min(ep['inline_cap_bytes'] for ep in engine_profiles)
@@ -645,8 +658,15 @@ def build_read_plan(
                     '_read_plan_shard_id': sh['shard_id'],
                     '_read_plan_line_ranges': sh['line_ranges'],
                 }
-                if clean_room and ep['clean_room_supported']:
+                if sh['line_ranges']:
+                    stream_entry['file_line_ranges'] = {
+                        str(lr['file']): [int(lr['line_start']), int(lr['line_end'])]
+                        for lr in sh['line_ranges']
+                        if isinstance(lr, dict) and lr.get('file')
+                    }
+                if clean_room:
                     stream_entry['isolation'] = 'clean_room'
+                    stream_entry['clean_room'] = True
                 spec_streams.append(stream_entry)
                 stream_seq += 1
             else:
@@ -654,7 +674,7 @@ def build_read_plan(
         if not placed_any:
             # 极端保底：强行放置一条防死循环
             sh, ep = next_remaining.pop(0)
-            spec_streams.append({
+            fallback_entry = {
                 'stream_id': f'R{wave_num}_S{stream_seq}',
                 'wave': wave_num,
                 'channel': 'cae_harness_headless',
@@ -665,7 +685,17 @@ def build_read_plan(
                 'subtask': f"分片 P{sh['shard_id']} 只读核对。",
                 '_read_plan_shard_id': sh['shard_id'],
                 '_read_plan_line_ranges': sh['line_ranges'],
-            })
+            }
+            if sh['line_ranges']:
+                fallback_entry['file_line_ranges'] = {
+                    str(lr['file']): [int(lr['line_start']), int(lr['line_end'])]
+                    for lr in sh['line_ranges']
+                    if isinstance(lr, dict) and lr.get('file')
+                }
+            if clean_room:
+                fallback_entry['isolation'] = 'clean_room'
+                fallback_entry['clean_room'] = True
+            spec_streams.append(fallback_entry)
             stream_seq += 1
         remaining_items = next_remaining
         wave_num += 1
@@ -978,6 +1008,18 @@ _CROSS_CHECK_BAD_POLARITY_RE = re.compile(
 )
 
 
+def _safe_cross_check_engine_prefix(eng_str):
+    raw = str(eng_str or '').strip()
+    if not raw:
+        return 'unknown'
+    if ':' in raw:
+        try:
+            return _engine_parts(raw)[0]
+        except HarnessError:
+            return raw.split(':', 1)[0].strip().lower() or 'unknown'
+    return raw.lower()
+
+
 def _extract_cross_check_streams(receipt_obj, root_path):
     """将 batch / audit / task 回执统一标准化为跨端核对流列表，保留原始终态、交付凭据与发现项。"""
     if not isinstance(receipt_obj, dict):
@@ -1010,8 +1052,8 @@ def _extract_cross_check_streams(receipt_obj, root_path):
         inv = st.get('invocation') if isinstance(st.get('invocation'), dict) else {}
         eng = str(st.get('engine') or receipt_obj.get('engine') or '').strip()
         if not eng:
-            eng = f'unknown:{idx}'
-        prefix, _ = _engine_parts(eng) if ':' in eng else (eng.lower(), '')
+            eng = f'unknown_engine_{idx}'
+        prefix = _safe_cross_check_engine_prefix(eng)
         sid = str(
             st.get('stream_id')
             or (f"{st['side']}-S{st['shard_id']}" if st.get('side') and st.get('shard_id') is not None
@@ -1119,7 +1161,7 @@ def build_cross_check_report(
     def _add_eng(eng_str):
         if eng_str and eng_str not in expected_engines:
             expected_engines.append(eng_str)
-            engine_prefix_map[eng_str] = _engine_parts(eng_str)[0] if ':' in eng_str else eng_str.lower()
+            engine_prefix_map[eng_str] = _safe_cross_check_engine_prefix(eng_str)
 
     def _add_file(rel):
         if rel and rel not in denominator_files:
@@ -1185,17 +1227,28 @@ def build_cross_check_report(
         for eng in expected_engines:
             eng_streams = [st for st in all_streams if st['engine'] == eng]
             assigned_streams = [st for st in eng_streams if rel in st['planned_files'] or rel in st['delivered_files'] or rel in st['self_reported_read_files']]
+            planned_streams = [st for st in eng_streams if rel in st['planned_files']]
             ok_delivered = any(st['succeeded'] and rel in st['delivered_files'] for st in eng_streams)
             ok_reported = any(st['succeeded'] and rel in st['self_reported_read_files'] for st in eng_streams)
             any_failed = any((not st['succeeded']) and (rel in st['planned_files']) for st in eng_streams)
-            if ok_delivered:
+            all_planned_delivered = (
+                bool(planned_streams)
+                and all(st['succeeded'] and rel in st['delivered_files'] for st in planned_streams)
+            )
+            if any_failed:
+                cell = 'failed_or_timeout'
+                failed_item = {'file': rel, 'engine': eng}
+                if ok_delivered:
+                    failed_item['partial_delivered'] = True
+                failed_or_timeout_cells.append(failed_item)
+            elif ok_delivered and (all_planned_delivered or not planned_streams):
                 cell = 'delivered'
                 delivered_engs.append(eng)
                 delivered_clients.add(engine_prefix_map.get(eng, eng))
-            elif any_failed:
-                cell = 'failed_or_timeout'
-                failed_or_timeout_cells.append({'file': rel, 'engine': eng})
-            elif ok_reported:
+            elif ok_reported and not planned_streams:
+                cell = 'reported_only'
+                reported_only_cells.append({'file': rel, 'engine': eng})
+            elif ok_reported and all(st['succeeded'] and (rel in st['delivered_files'] or rel in st['self_reported_read_files']) for st in planned_streams):
                 cell = 'reported_only'
                 reported_only_cells.append({'file': rel, 'engine': eng})
             elif assigned_streams:

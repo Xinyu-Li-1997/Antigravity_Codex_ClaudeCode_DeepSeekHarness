@@ -7742,6 +7742,8 @@ else:
             git_ok = True
         except (OSError, subprocess.SubprocessError):
             git_ok = False
+        if not git_ok:
+            self.skipTest('当前环境不可用 git，跳过 git 基线漂移分支测试')
 
         baseline_file = self.root / 'frozen_baseline.json'
         code_save, saved = self.capture(
@@ -8723,6 +8725,144 @@ else:
         self.assertIn('.claude', cl_dir.parts)
         self.assertIn('.dsh', dsh_dir.parts)
         self.assertIn('.gemini', agy_dir.parts)
+
+    def test_v301_sharding_isolation_gate_and_crosscheck_hardening(self):
+        """v3.0.1 跨端审查修复回归：按行分片全链保真、read-plan/override --clean-room 隔离、cross-check 容错与 batch gate 三缺陷。"""
+        proj = self.root / 'v301_proj'
+        proj.mkdir()
+        big_file = proj / 'huge_solver.py'
+        big_file.write_text('\n'.join(f'x_{i} = {i}  # ' + ('a' * 80) for i in range(1, 3001)) + '\n', encoding='utf-8')
+
+        # 1) read-plan --clean-room 排除 agy，单 agy 硬报 HarnessError；双端时输出流保留 isolation=clean_room 与公开 file_line_ranges
+        only_agy_backends = {
+            'agy': {'available': True, 'authenticated': True, 'auth_status': 'authenticated', 'default_model': 'gemini-4-neon'},
+            'codex': {'available': False}, 'claude': {'available': False}, 'dsh': {'available': False},
+        }
+        with self.assertRaisesRegex(harness.HarnessError, 'clean-room'):
+            harness.build_read_plan(proj, files=['huge_solver.py'], backends=only_agy_backends, caller='antigravity', clean_room=True)
+
+        mixed_backends = {
+            'agy': {'available': True, 'authenticated': True, 'auth_status': 'authenticated', 'default_model': 'gemini-4-neon'},
+            'codex': {'available': True, 'authenticated': True, 'auth_status': 'authenticated', 'default_model': 'gpt-6.2-astra'},
+            'claude': {'available': False}, 'dsh': {'available': False},
+        }
+        rp = harness.build_read_plan(
+            proj, files=['huge_solver.py'], backends=mixed_backends, caller='antigravity',
+            shard_tokens=10000, clean_room=True,
+        )
+        self.assertTrue(rp['spec_streams'])
+        for st in rp['spec_streams']:
+            self.assertTrue(st['engine'].startswith('codex:'), st)
+            self.assertEqual(st.get('isolation'), 'clean_room')
+            self.assertTrue(st.get('clean_room'))
+            self.assertIn('file_line_ranges', st)
+
+        # 2) --emit-spec 保留 file_line_ranges；_inline_readonly_prompt 按行段切片内联超大文件，不被整文件体积直接丢弃
+        spec_out = self.root / 'emitted_v301_spec.json'
+        with patch.object(harness, '_args_backends', return_value=mixed_backends):
+            rc_rp, _ = self.capture(harness.cmd_read_plan, self.args(
+                'read-plan', '--target', str(proj), '--files', 'huge_solver.py',
+                '--shard-tokens', '10000', '--clean-room', '--emit-spec', str(spec_out),
+                '--plan-dir', str(self.root / 'rp_plans'),
+            ))
+        self.assertEqual(rc_rp, 0)
+        emitted = json.loads(spec_out.read_text(encoding='utf-8'))
+        self.assertTrue(emitted and 'file_line_ranges' in emitted[0])
+
+        inlined_files, inline_summary = [], {}
+        with patch.object(harness, '_inline_readonly_cap_bytes', return_value=4096):
+            prompt_out = harness._inline_readonly_prompt(
+                '请核对切片', proj, ['huge_solver.py'],
+                included=inlined_files, summary=inline_summary, prefix='codex',
+                file_line_ranges={'huge_solver.py': [50, 60]},
+            )
+        self.assertIn('huge_solver.py', inlined_files)
+        self.assertEqual(inline_summary['inlined_count'], 1)
+        self.assertIn('=== FILE: huge_solver.py (lines 50-60) ===', prompt_out)
+        self.assertIn('50: x_50 = 50', prompt_out)
+        self.assertNotIn('61: x_61 = 61', prompt_out)
+
+        # 3) build_cross_check_report：首片成功末片超时必报 failed_or_timeout（partial_delivered=True），且缺失 engine 回执不崩溃
+        cc_rep = harness.build_cross_check_report(
+            proj,
+            receipts=[
+                {'streams': [
+                    {'stream_id': 'S1', 'engine': 'codex:gpt-6.2-astra', 'status': 'ok', 'succeeded': True, 'planned_files': ['huge_solver.py'], 'invocation': {'citation_audit': {'inlined_files': ['huge_solver.py'], 'actual_files_read': []}}},
+                    {'stream_id': 'S2', 'engine': 'codex:gpt-6.2-astra', 'status': 'timeout', 'succeeded': False, 'planned_files': ['huge_solver.py'], 'invocation': {'citation_audit': {'inlined_files': [], 'actual_files_read': []}}},
+                    {'stream_id': 'S3', 'status': 'ok', 'succeeded': True, 'planned_files': ['huge_solver.py'], 'invocation': {'citation_audit': {'inlined_files': ['huge_solver.py'], 'actual_files_read': []}}},
+                ]},
+            ],
+        )
+        self.assertEqual(cc_rep['coverage_matrix']['huge_solver.py']['codex:gpt-6.2-astra'], 'failed_or_timeout')
+        self.assertTrue(any(c.get('partial_delivered') is True for c in cc_rep['failed_or_timeout_cells']))
+        self.assertIn('unknown_engine_3', cc_rep['coverage_matrix']['huge_solver.py'])
+
+        # 4) batch kind=gate：多轮 Token 跨轮累加 + 次轮前刷新快照防首轮 verify 产物误报越界 + CLI --max-rounds 覆写 spec.max_rounds
+        gate_proj = self.root / 'v301_gate_proj'
+        gate_proj.mkdir()
+        (gate_proj / 'solver.py').write_text('val = 1\n', encoding='utf-8')
+        gate_spec = self.root / 'v301_gate_spec.json'
+        gate_spec.write_text(json.dumps([{
+            'stream_id': 'G1', 'kind': 'gate', 'engine': 'codex:gpt-6.2-astra',
+            'target': str(gate_proj), 'write_scope': ['solver.py'],
+            'verify_cmd': 'check', 'max_rounds': 1, 'subtask': '修通校验',
+        }]), encoding='utf-8')
+        round_calls = {'n': 0}
+
+        def fake_invoke(*a, **kw):
+            round_calls['n'] += 1
+            (gate_proj / 'solver.py').write_text(f'val = {round_calls["n"] + 1}\n', encoding='utf-8')
+            kw['receipt']['token_usage'] = {
+                'input_tokens': 100 * round_calls['n'],
+                'output_tokens': 10 * round_calls['n'],
+                'total_tokens': 110 * round_calls['n'],
+                'usage_source': 'cli_reported',
+            }
+            return {'summary': f'round {round_calls["n"]}'}
+
+        def fake_verify(*a, **kw):
+            from types import SimpleNamespace
+            if round_calls['n'] == 1:
+                # 首轮失败在 write_scope 外生成测试日志产物，次轮不应误判工人越界
+                (gate_proj / 'verify_artifact.log').write_text('fail log\n', encoding='utf-8')
+                return SimpleNamespace(returncode=1, stdout='', stderr='first fail')
+            return SimpleNamespace(returncode=0, stdout='PASS', stderr='')
+
+        with patch.object(harness, '_args_backends', return_value=mixed_backends), \
+             patch.object(harness, 'invoke_engine', side_effect=fake_invoke), \
+             patch.object(harness, 'run_process', side_effect=fake_verify), \
+             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+            rc_bg, bg_out = self.capture(harness.cmd_batch, self.args(
+                'batch', '--caller', 'antigravity', '--spec-file', str(gate_spec),
+                '--max-rounds', '2', '--plan-dir', str(self.root / 'gate_plans'),
+            ))
+        self.assertEqual(rc_bg, 0, bg_out)
+        g1 = bg_out['streams'][0]
+        self.assertEqual(g1['status'], 'ok', g1)
+        self.assertEqual(g1['rounds_used'], 2)
+        self.assertEqual(g1['token_usage']['input_tokens'], 300)
+        self.assertEqual(g1['token_usage']['output_tokens'], 30)
+        self.assertEqual(g1['token_usage']['total_tokens'], 330)
+
+        # 5) 去 AGY 默认回落、点名动词“发起”识别与复演包对账 packet_sha256 输出
+        self.assertEqual(harness._extract_prompt_backend_hint('优先发起 codex 旗舰模型做审查'), 'codex')
+        self.assertEqual(harness._extract_prompt_backend_hint('派发 claude code 复核'), 'claude')
+        neutral_home = self.root / 'neutral_home'
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(harness.Path, 'home', return_value=neutral_home), \
+             patch.object(harness, '_infer_caller_from_script_path', return_value=''):
+            neutral_dir = harness.resolve_dispatch_plan_dir(caller='auto')
+        self.assertNotIn('.gemini', neutral_dir.parts)
+        self.assertIn('.cae-harness', neutral_dir.parts)
+
+        pkt_rec = self.root / 'pkt_rec_demo'
+        pkt_rec.mkdir()
+        fake_sha = 'a' * 64
+        (pkt_rec / 'manifest.json').write_text(json.dumps({'packet_sha256': fake_sha}), encoding='utf-8')
+        rec_rep = harness.build_reconciliation_report(pkt_rec, run_id='1234567890abcdef1234567890abcdef', subcommand='task')
+        self.assertEqual(rec_rep['packet_sha256'], fake_sha)
+        rec_md = harness.render_reconciliation_markdown(rec_rep)
+        self.assertIn(f'packet_sha256: {fake_sha}', rec_md)
 
 
 if __name__ == '__main__':

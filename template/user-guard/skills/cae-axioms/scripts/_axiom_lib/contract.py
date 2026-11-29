@@ -159,6 +159,19 @@ ENTROPY_SIGN_CONVENTIONS = frozenset({"concave_s_plus_ds_dU", "convex_eta_minus_
 
 QUANTIFIER_KINDS = frozenset({"forall", "exists"})
 
+IV1_MODES = frozenset({
+    "universal_average_closure",
+    "linear_projection_cross_image",
+    "linear_projection_in_image",
+})
+
+BUILTIN_META_LEAN_MODULES = frozenset({
+    "LogicCore",
+    "ConvexDirectSum",
+    "GalileanBox",
+    "DissipationGeneric",
+})
+
 EXIT_KINDS = frozenset({"nonperceivable_constraint", "sufficient_certificate", "evolution_decoupled"})
 
 CORE_NON_FORMALIZED_ZONES = frozenset({
@@ -220,7 +233,9 @@ FORBIDDEN_LEAN_TOKENS = (
     "ofReduceBool",
     "trustCompiler",
     "macro",
+    "macro_rules",
     "elab",
+    "elab_rules",
     "syntax",
     "variable",
     "include",
@@ -422,6 +437,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, str]] = {
         "validation_datasets": "carry",
         "residual_error_separated": "strip",
         "residual_error_witnesses": "carry",
+        "positive_inference_audit": "carry",
         "review_exit": "carry",
         "is_surrogate_or_rom": "carry",
         "strong_classical_baseline": "carry",

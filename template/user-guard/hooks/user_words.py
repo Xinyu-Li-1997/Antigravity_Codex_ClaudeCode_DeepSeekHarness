@@ -96,19 +96,88 @@ DEFAULT_COMPACTION_TUNABLES: Dict[str, Any] = {
 _is_reparse_or_link = _fs_safety.is_reparse_or_link
 
 
-def global_cae_harness_skill_dirs() -> List[Path]:
-    """返回四端宿主机全局安装下的 skills/cae-harness 候选根目录列表。"""
+def detect_hook_client(
+    explicit: Optional[str] = None,
+    script_path: Optional[Any] = None,
+    state_dir: Optional[Any] = None,
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    default: str = "antigravity",
+) -> str:
+    """按显式参数、宿主环境变量、状态目录/脚本安装路径与载荷线索识别当前钩子客户端，避免非 AGY 宿主静默落回 AGY。"""
+    raw = str(explicit or "").strip().lower()
+    raw = {"cc": "claude", "agy": "antigravity"}.get(raw, raw)
+    if raw in ("antigravity", "codex", "claude"):
+        return raw
+
+    def _from_path(candidate: Any) -> str:
+        if not candidate:
+            return ""
+        try:
+            parts = {p.lower() for p in Path(str(candidate)).expanduser().absolute().parts}
+        except OSError:
+            return ""
+        if ".codex" in parts:
+            return "codex"
+        if ".claude" in parts:
+            return "claude"
+        if ".gemini" in parts:
+            return "antigravity"
+        return ""
+
+    # 1) 优先依据显式传入的 state_dir 与已安装脚本路径判断
+    for path_hint in (state_dir, script_path):
+        detected = _from_path(path_hint)
+        if detected:
+            return detected
+
+    # 2) 依据宿主环境变量判断
+    env_caller = os.environ.get("CAE_HARNESS_CALLER", "").strip().lower()
+    env_caller = {"cc": "claude", "agy": "antigravity"}.get(env_caller, env_caller)
+    if env_caller in ("antigravity", "codex", "claude"):
+        return env_caller
+    if any(os.environ.get(k, "").strip() for k in ("CODEX_THREAD_ID", "CODEX_CI")):
+        return "codex"
+    if any(os.environ.get(k, "").strip() for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_SESSION_ID")):
+        return "claude"
+    if any(os.environ.get(k, "").strip() for k in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "AGY_CONVERSATION_ID", "ANTIGRAVITY_APP_DATA_DIR")):
+        return "antigravity"
+
+    # 3) 依据 stdin 载荷路径线索判断
+    if isinstance(payload, dict):
+        for key in ("transcript_path", "transcriptPath", "session_file", "cwd"):
+            detected = _from_path(payload.get(key))
+            if detected:
+                return detected
+    return default
+
+
+def global_cae_harness_skill_dirs(client: Optional[str] = None) -> List[Path]:
+    """返回四端宿主机全局安装下的 skills/cae-harness 候选根目录列表，优先排布当前宿主客户端目录。"""
     home = Path.home()
     codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
     claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
     dsh_home = Path(os.environ.get("DSH_HOME") or (home / ".dsh")).expanduser()
-    return [
-        home / ".gemini" / "config" / "plugins" / "user-guard" / "skills" / "cae-harness",
-        home / ".gemini" / "antigravity" / "plugins" / "user-guard" / "skills" / "cae-harness",
-        codex_home / "skills" / "cae-harness",
-        claude_home / "skills" / "cae-harness",
-        dsh_home / "skills" / "cae-harness",
-    ]
+    by_client = {
+        "antigravity": [
+            home / ".gemini" / "config" / "plugins" / "user-guard" / "skills" / "cae-harness",
+            home / ".gemini" / "antigravity" / "plugins" / "user-guard" / "skills" / "cae-harness",
+        ],
+        "codex": [codex_home / "skills" / "cae-harness"],
+        "claude": [claude_home / "skills" / "cae-harness"],
+        "dsh": [dsh_home / "skills" / "cae-harness"],
+    }
+    cur = detect_hook_client(client, __file__, default="")
+    if not cur and any(os.environ.get(k, "").strip() for k in ("DSH_SESSION_ID", "DSH_PROFILE")):
+        cur = "dsh"
+    order = [cur] if cur in by_client else []
+    for name in ("codex", "claude", "antigravity", "dsh"):
+        if name not in order:
+            order.append(name)
+    out: List[Path] = []
+    for name in order:
+        out.extend(by_client[name])
+    return out
 
 
 def _valid_profile_schema_version(parsed: Any, *, allow_omitted: bool = True) -> bool:
@@ -122,23 +191,28 @@ def _valid_profile_schema_version(parsed: Any, *, allow_omitted: bool = True) ->
 
 def deep_merge_profile_overlay(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
     """合并本机私有覆盖层 fleet_profile.local.json：仅做受控键值覆写，禁止覆盖核心结构化 schema_version 或放宽 hook_safety 安全硬下限。"""
+    import math
     merged: Dict[str, Any] = dict(base)
     for k, v in overlay.items():
         if k == "schema_version":
             continue
-        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+        if k == "hook_safety" and isinstance(merged.get(k), dict):
+            if not isinstance(v, dict):
+                continue
             sub = deep_merge_profile_overlay(merged[k], v)
-            if k == "hook_safety":
-                # 遵循公理边界“只能收紧、禁止覆盖放宽安全上限”
-                base_hs = base.get("hook_safety") if isinstance(base.get("hook_safety"), dict) else {}
-                for bound_k in ("max_rss_mib", "wall_timeout_sec"):
-                    if bound_k in base_hs and bound_k in sub:
-                        try:
-                            if float(sub[bound_k]) > float(base_hs[bound_k]):
-                                sub[bound_k] = base_hs[bound_k]
-                        except (TypeError, ValueError):
-                            sub[bound_k] = base_hs[bound_k]
+            # 遵循公理边界“只能收紧、禁止覆盖放宽安全上限”
+            base_hs = base.get("hook_safety") if isinstance(base.get("hook_safety"), dict) else {}
+            for bound_k, floor_val in (("wall_timeout_sec", 3), ("max_rss_mib", 256)):
+                if bound_k in base_hs:
+                    bv, mv = base_hs.get(bound_k), sub.get(bound_k)
+                    if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)):
+                        if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(float(mv)) and float(mv) > 0:
+                            sub[bound_k] = max(floor_val, min(bv, mv))
+                        else:
+                            sub[bound_k] = bv
             merged[k] = sub
+        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = deep_merge_profile_overlay(merged[k], v)
         else:
             merged[k] = v
     return merged
@@ -539,27 +613,42 @@ def resolve_compact_transcript_path(raw_path: Path) -> Path:
 valid_session_id = _fs_safety.valid_session_id
 
 
-def get_plugin_data_state_dir() -> Path:
-    """定位插件持久状态；隔离环境不读取真实宿主状态。"""
+def get_plugin_data_state_dir(client: Optional[str] = None) -> Path:
+    """定位当前客户端持久状态；隔离环境不读取真实宿主状态，非 AGY 端不静默回落 .gemini。"""
     if os.environ.get("USER_GUARD_STATE_DIR"):
         return Path(os.environ["USER_GUARD_STATE_DIR"]).expanduser()
     if os.environ.get("PLUGIN_DATA"):
         return Path(os.environ["PLUGIN_DATA"]).expanduser() / "state"
-    return Path.home() / ".gemini/antigravity/plugin_data/user-guard/state"
+    cur = detect_hook_client(client, __file__, default="")
+    home = Path.home()
+    if cur == "codex":
+        return Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser() / "hooks" / "state"
+    if cur == "claude":
+        return Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser() / "hooks" / "state"
+    if cur == "antigravity":
+        return home / ".gemini/antigravity/plugin_data/user-guard/state"
+    if any(os.environ.get(k, "").strip() for k in ("DSH_SESSION_ID", "DSH_PROFILE")):
+        return Path(os.environ.get("DSH_HOME") or (home / ".dsh")).expanduser() / "hooks" / "state"
+    return home / ".cae-harness" / "state"
 
 
-def candidate_dispatch_plan_dirs(state_dir=None, extra_plan_dirs=()) -> List[Path]:
+def candidate_dispatch_plan_dirs(state_dir=None, extra_plan_dirs=(), *, client: Optional[str] = None) -> List[Path]:
     raw_candidates: List[Path] = []
     for directory in extra_plan_dirs:
         raw_candidates.append(Path(directory).expanduser().absolute())
     if os.environ.get("CAE_PLAN_STATE_DIR"):
         raw_candidates.append(Path(os.environ["CAE_PLAN_STATE_DIR"]).expanduser().absolute())
+    state_client = ""
     if state_dir is not None:
         root = Path(state_dir).expanduser().absolute()
         raw_candidates.append(root / "dispatch_plans")
         if root.name in ("handoff", "session-context"):
             raw_candidates.append(root.parent / "dispatch_plans")
-    raw_candidates.append(get_plugin_data_state_dir().expanduser().absolute() / "dispatch_plans")
+        state_client = detect_hook_client(client, None, root, default="")
+    has_env_override = bool(os.environ.get("USER_GUARD_STATE_DIR") or os.environ.get("PLUGIN_DATA"))
+    # 若已显式传入非 AGY 宿主的 state_dir 且无全局状态环境变量覆写，禁止跨宿主追加 ~/.gemini 票据目录
+    if has_env_override or state_dir is None or state_client == "antigravity":
+        raw_candidates.append(get_plugin_data_state_dir(client or state_client or None).expanduser().absolute() / "dispatch_plans")
     resolved_candidates: List[Path] = []
     for cand in raw_candidates:
         if _is_reparse_or_link(cand) or _is_reparse_or_link(cand.parent):

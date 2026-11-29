@@ -77,7 +77,7 @@
     <text x="70" y="722" class="heading">4. 定量验收、机械对账与按需专项技能</text>
     <text x="70" y="750" class="body">只读比对文件快照；可写 gate 锁白名单并跑通验收命令，R4 写边界全程硬守。</text>
     <text x="70" y="776" class="body">外部重负载完工输出 reconcile 对账表；多端审查经 cross-check 查盲区与分歧。</text>
-    <text x="70" y="802" class="body">文档经 check-grounding --doc-hygiene 校验；按需点名启用 cae-writing / cae-axioms。</text>
+    <text x="70" y="802" class="body">文档经 check-grounding 校核；按需点名启用 cae-writing 与 cae-axioms。</text>
   </g>
 
   <!-- Center Workspace Mode Isolation Divider -->
@@ -114,25 +114,25 @@
 
   <!-- Branch after Step 2: audit exits cleanly on right; full/hygiene goes down to Step 3 -->
   <path class="link" d="M 960 466 L 960 508"/>
-  <text x="802" y="493" class="badge">仅 full / hygiene 变更路径</text>
-  <path class="link-green" d="M 1240 466 L 1240 492 L 1388 492"/>
-  <text x="1152" y="485" class="badge-green">audit 只读巡检输出报告即止</text>
+  <text x="780" y="493" class="badge">仅 full / hygiene 变更路径</text>
+  <path class="link-green" d="M 1184 466 L 1184 494 L 1388 494"/>
+  <text x="1198" y="485" class="badge-green">audit 只读巡检输出报告即止</text>
 
   <g>
     <rect x="766" y="510" width="624" height="150" rx="12" fill="#fff8e8" stroke="#dbb464"/>
     <text x="786" y="540" class="heading">3. 四类人工审批节点（触及时必须停下拍板）</text>
     <text x="786" y="568" class="body">① 审定客户端/模型推荐矩阵、运行阈值及订阅启停开关；</text>
     <text x="786" y="594" class="body">② 写入本机全局配置目录（先 --dry-run 预览）或切换主会话客户端；</text>
-    <text x="786" y="620" class="body">③ Python、CUDA、WSL 等编译型科学计算包 ABI 升级；④ 执行 git push。</text>
+    <text x="786" y="620" class="body">③ Python/CUDA/WSL 等 ABI 升级；④ git push 与发版标签 / Release。</text>
   </g>
 
   <path class="link" d="M 1078 660 L 1078 690"/>
 
   <g>
     <rect x="766" y="692" width="624" height="156" rx="12" fill="#eefaf4" stroke="#82bfa0"/>
-    <text x="786" y="722" class="heading">4. 双端同步、重启核验与全仓离线验收</text>
+    <text x="786" y="722" class="heading">4. 双端同步、全仓验收与发版提醒</text>
     <text x="786" y="750" class="body">获批后同步本机；同时使用 Windows 与 WSL2 时须两侧分别同步并核验零漂移。</text>
     <text x="786" y="776" class="body">主会话客户端升级或切换时，经重启前后两步状态锁核验归位。</text>
-    <text x="786" y="802" class="body">最终通过全量回归、公开脱敏与 check-grounding --strict --doc-hygiene。</text>
+    <text x="786" y="802" class="body">全量回归与 check-grounding 过关；推后提醒确认标签、Release 与 DOI。</text>
   </g>
 </svg>

@@ -3015,6 +3015,23 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
                 self.assertEqual(handoff_gate._claude_handoff_targets([bad_cand], str(sym_proj)), [], bad_cand)
                 bad_patch = f"*** Begin Patch\n*** Add File: {bad_cand}\n+bad\n*** End Patch\n"
                 self.assertEqual(handoff_gate._codex_handoff_patch_paths(bad_patch, str(sym_proj)), [], bad_cand)
+        else:
+            # 无软链权限 Windows 回退：以 Path.resolve 模拟逃逸子目录解析到项目外，确保拦截逻辑仍实际执行
+            escape_link.mkdir(exist_ok=True)
+            orig_resolve = Path.resolve
+
+            def _fake_escape_resolve(p, *a, **kw):
+                if p == escape_link or escape_link in p.parents:
+                    rel = p.relative_to(escape_link) if p != escape_link else Path(".")
+                    return orig_resolve(outside_dir / rel)
+                return orig_resolve(p, *a, **kw)
+
+            with mock.patch.object(Path, "resolve", _fake_escape_resolve):
+                self.assertEqual(len(handoff_gate._claude_handoff_targets(["handoff.md"], str(real_proj))), 1)
+                for bad_cand in ("../outside_h9/handoff.md", "escape_sub/handoff.md"):
+                    self.assertEqual(handoff_gate._claude_handoff_targets([bad_cand], str(real_proj)), [], bad_cand)
+                    bad_patch = f"*** Begin Patch\n*** Add File: {bad_cand}\n+bad\n*** End Patch\n"
+                    self.assertEqual(handoff_gate._codex_handoff_patch_paths(bad_patch, str(real_proj)), [], bad_cand)
 
         # 4) H9-3: Stop 事件 last_assistant_message 为空时回退从 transcript 提取本回合最新助手交接回复
         valid_handoff_reply = (
@@ -3124,6 +3141,19 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         if symlink_ok:
             user_words.append_jsonl_log(sym_log, {"event": "test", "message": "should_not_write"})
             self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_INTACT\n")
+        else:
+            from types import SimpleNamespace
+            sym_log.write_text("KEEP_INTACT\n", encoding="utf-8")
+            orig_lstat = Path.lstat
+
+            def _fake_log_lstat(p, *a, **kw):
+                if p == sym_log:
+                    return SimpleNamespace(st_mode=0o100644, st_file_attributes=0x400, st_reparse_tag=0xA000000C)
+                return orig_lstat(p, *a, **kw)
+
+            with mock.patch.object(Path, "lstat", _fake_log_lstat):
+                user_words.append_jsonl_log(sym_log, {"event": "test", "message": "should_not_write"})
+            self.assertEqual(sym_log.read_text(encoding="utf-8"), "KEEP_INTACT\n")
 
         # 3) H8: extract_agy_archive 兼容嵌套 JSON 与尾随花括号的子代理创建回执
         agy_tp = self.root / "agy_nested_sub.jsonl"

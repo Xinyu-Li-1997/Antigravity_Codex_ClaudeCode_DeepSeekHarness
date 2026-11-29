@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1100" viewBox="0 0 1440 1100" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1180" viewBox="0 0 1440 1180" role="img" aria-labelledby="title desc">
   <title id="title">四客户端协作总览：入口、子代理通道与后台校验</title>
-  <desc id="desc">展示四客户端对等入口、客户端原生与 cae-harness 外部无头双通道分工、底层三端钩子与 DSH 沙箱底座，以及点名按需加载的专项技能侧栏。</desc>
+  <desc id="desc">展示四客户端对等入口、客户端原生与 cae-harness 外部无头双通道分工、底层三端钩子与 DSH 沙箱底座，以及独立旁路按需加载的专项技能侧栏。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
       <path d="M 0 1 L 8 5 L 0 9" fill="none" stroke="#64748b" stroke-width="1.8"/>
@@ -11,208 +11,213 @@
     <marker id="arrow-amber" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
       <path d="M 0 1 L 8 5 L 0 9" fill="none" stroke="#b7791f" stroke-width="1.8"/>
     </marker>
-    <marker id="arrow-purple" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
-      <path d="M 0 1 L 8 5 L 0 9" fill="none" stroke="#6b46c1" stroke-width="1.8"/>
-    </marker>
   </defs>
   <style>
     text { font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; fill: #1e293b; }
     .title { font-size: 26px; font-weight: 700; }
-    .subtitle { font-size: 15px; fill: #475569; }
-    .layer-tag { font-size: 13.5px; font-weight: 700; fill: #334155; }
-    .card-title { font-size: 16.5px; font-weight: 700; }
-    .heading { font-size: 18px; font-weight: 700; }
+    .subtitle { font-size: 14.5px; fill: #475569; }
+    .layer-tag { font-size: 14px; font-weight: 700; fill: #334155; }
+    .card-title { font-size: 15.5px; font-weight: 700; }
+    .heading { font-size: 17.5px; font-weight: 700; }
+    .subhead { font-size: 14.5px; font-weight: 700; }
     .body { font-size: 13.5px; fill: #334155; }
-    .small { font-size: 12.5px; fill: #475569; }
+    .small { font-size: 13px; fill: #475569; }
     .pill-green { font-size: 12.5px; font-weight: 700; fill: #1e6040; }
     .pill-amber { font-size: 12.5px; font-weight: 700; fill: #8c5308; }
     .pill-purple { font-size: 12.5px; font-weight: 700; fill: #553c9a; }
     .pill-blue { font-size: 12.5px; font-weight: 700; fill: #1d4ed8; }
+    .pill-slate { font-size: 12.5px; font-weight: 700; fill: #334155; }
+    .pill-rose { font-size: 12.5px; font-weight: 700; fill: #9d174d; }
     .link { fill: none; stroke: #64748b; stroke-width: 2; marker-end: url(#arrow); }
-    .link-dash-purple { fill: none; stroke: #6b46c1; stroke-width: 2; stroke-dasharray: 6 4; marker-end: url(#arrow-purple); }
+    .link-plain { fill: none; stroke: #64748b; stroke-width: 2; }
     .link-green { fill: none; stroke: #2f855a; stroke-width: 2.2; marker-end: url(#arrow-green); }
     .link-amber { fill: none; stroke: #b7791f; stroke-width: 2.2; marker-end: url(#arrow-amber); }
   </style>
 
   <!-- Canvas -->
-  <rect width="1440" height="1100" rx="18" fill="#f4f7fb"/>
+  <rect width="1440" height="1180" rx="18" fill="#f4f7fb"/>
   <text x="36" y="46" class="title">四客户端协作总览：入口、子代理通道与后台校验</text>
-  <text x="36" y="74" class="subtitle">运行 install.py 同步至用户级目录后即可在课题仓库使用：同端任务走原生能力，跨端盲审、白名单验收与分片经 cae-harness 调度。</text>
+  <text x="36" y="74" class="subtitle">运行 install.py 同步至用户级目录后即可在课题仓库使用：不跨端且无需隔离验收或分片时走当前端原生能力，其余经 cae-harness 调度。</text>
 
   <!-- LAYER 1: Four Peer Clients -->
-  <rect x="28" y="96" width="1384" height="196" rx="16" fill="#eaf2ff" stroke="#adc6eb" stroke-width="1.5"/>
-  <text x="48" y="124" class="layer-tag">第一层 · 客户端主会话入口（四端对等，支持单端独立使用或 Windows 与 WSL2 双侧同步）</text>
+  <rect x="28" y="96" width="1384" height="198" rx="16" fill="#eaf2ff" stroke="#adc6eb" stroke-width="1.5"/>
+  <text x="48" y="122" class="layer-tag">第一层 · 客户端主会话入口（四端对等，同步裁剪规则与 3 项课题技能；支持单端或 Win / WSL2 双侧）</text>
 
   <!-- Client 1: Antigravity -->
   <g>
-    <rect x="48" y="140" width="322" height="136" rx="12" fill="#ffffff" stroke="#9ec0eb"/>
-    <rect x="252" y="152" width="106" height="24" rx="12" fill="#dbeafe"/>
-    <text x="305" y="168" text-anchor="middle" class="pill-blue">单入口 4 钩子</text>
-    <text x="64" y="170" class="card-title">Antigravity (agy)</text>
-    <text x="64" y="196" class="small">同步：~/.gemini/config/plugins/</text>
-    <text x="64" y="214" class="small">user-guard（不改动 GEMINI.md）</text>
-    <text x="64" y="238" class="body">原生：/plan /teamwork /swarm /boost</text>
-    <text x="64" y="260" class="body">与 /goal /compact /browser、readonly-*</text>
+    <rect x="48" y="140" width="322" height="138" rx="12" fill="#ffffff" stroke="#9ec0eb"/>
+    <rect x="252" y="150" width="106" height="24" rx="12" fill="#dbeafe"/>
+    <text x="305" y="166" text-anchor="middle" class="pill-blue">单入口 4 钩子</text>
+    <text x="64" y="168" class="card-title">Antigravity (agy)</text>
+    <text x="64" y="194" class="small">同步：~/.gemini/config/plugins/</text>
+    <text x="64" y="214" class="small">user-guard（不动 GEMINI.md）</text>
+    <text x="64" y="238" class="small">原生：/plan /teamwork /swarm /boost</text>
+    <text x="64" y="260" class="small">与 /goal /browser（无 clean_room）</text>
   </g>
 
   <!-- Client 2: Codex -->
   <g>
-    <rect x="388" y="140" width="322" height="136" rx="12" fill="#ffffff" stroke="#9ec0eb"/>
-    <rect x="592" y="152" width="106" height="24" rx="12" fill="#dbeafe"/>
-    <text x="645" y="168" text-anchor="middle" class="pill-blue">单入口 5 钩子</text>
-    <text x="404" y="170" class="card-title">Codex (codex)</text>
-    <text x="404" y="196" class="small">同步：~/.codex（首次需执行 /hooks）</text>
+    <rect x="388" y="140" width="322" height="138" rx="12" fill="#ffffff" stroke="#9ec0eb"/>
+    <rect x="592" y="150" width="106" height="24" rx="12" fill="#dbeafe"/>
+    <text x="645" y="166" text-anchor="middle" class="pill-blue">单入口 5 钩子</text>
+    <text x="404" y="168" class="card-title">Codex (codex)</text>
+    <text x="404" y="194" class="small">同步：~/.codex（首次需执行 /hooks）</text>
     <text x="404" y="214" class="small">PreToolUse 覆盖 Bash 并配合 OS 沙箱</text>
-    <text x="404" y="238" class="body">原生：spawn_agent、review、sandbox</text>
-    <text x="404" y="260" class="body">兼容 default_permissions 与只读角色</text>
+    <text x="404" y="238" class="small">原生：spawn_agent、review、sandbox</text>
+    <text x="404" y="260" class="small">兼容 default_permissions 与只读角色</text>
   </g>
 
   <!-- Client 3: Claude Code -->
   <g>
-    <rect x="728" y="140" width="322" height="136" rx="12" fill="#ffffff" stroke="#9ec0eb"/>
-    <rect x="932" y="152" width="106" height="24" rx="12" fill="#dbeafe"/>
-    <text x="985" y="168" text-anchor="middle" class="pill-blue">单入口 5 钩子</text>
-    <text x="744" y="170" class="card-title">Claude Code (claude)</text>
-    <text x="744" y="196" class="small">同步：~/.claude（硬化只读代理）</text>
+    <rect x="728" y="140" width="322" height="138" rx="12" fill="#ffffff" stroke="#9ec0eb"/>
+    <rect x="932" y="150" width="106" height="24" rx="12" fill="#dbeafe"/>
+    <text x="985" y="166" text-anchor="middle" class="pill-blue">单入口 5 钩子</text>
+    <text x="744" y="168" class="card-title">Claude Code (cc)</text>
+    <text x="744" y="194" class="small">同步：~/.claude（平台硬化只读代理）</text>
     <text x="744" y="214" class="small">disallowedTools + dontAsk 平台硬化</text>
-    <text x="744" y="238" class="body">原生：Plan、Agent、--worktree、--bg</text>
-    <text x="744" y="260" class="body">按需配合 CC Switch 切卡与本地路由</text>
+    <text x="744" y="238" class="small">原生：Plan、Agent、--worktree、--bg</text>
+    <text x="744" y="260" class="small">按需配合 CC Switch 切卡与本地路由</text>
   </g>
 
   <!-- Client 4: DSH -->
   <g>
-    <rect x="1068" y="140" width="324" height="136" rx="12" fill="#ffffff" stroke="#9ec0eb"/>
-    <rect x="1264" y="152" width="114" height="24" rx="12" fill="#e2e8f0"/>
-    <text x="1321" y="168" text-anchor="middle" class="layer-tag">原生文件沙箱</text>
-    <text x="1084" y="170" class="card-title">DSH (dsh)</text>
-    <text x="1084" y="196" class="small">同步：~/.dsh（裁剪规则 + 3 项技能）</text>
+    <rect x="1068" y="140" width="324" height="138" rx="12" fill="#ffffff" stroke="#9ec0eb"/>
+    <rect x="1264" y="150" width="114" height="24" rx="12" fill="#e2e8f0"/>
+    <text x="1321" y="166" text-anchor="middle" class="pill-slate">原生文件沙箱</text>
+    <text x="1084" y="168" class="card-title">DSH (dsh)</text>
+    <text x="1084" y="194" class="small">同步：~/.dsh（裁剪规则与 3 项技能）</text>
     <text x="1084" y="214" class="small">当前无生命周期钩子（持续探针跟踪）</text>
-    <text x="1084" y="238" class="body">单端快查或外部 fast/code/review 节点</text>
-    <text x="1084" y="260" class="body">由原生沙箱与外部快照联合兜底</text>
+    <text x="1084" y="238" class="small">单端快查或外部 fast / code / review</text>
+    <text x="1084" y="260" class="small">由原生文件沙箱与外部快照联合兜底</text>
   </g>
 
-  <!-- Flow Arrows from Layer 1 to Layer 2 -->
-  <path class="link-green" d="M 366 292 L 366 338"/>
-  <path class="link-amber" d="M 1074 292 L 1074 338"/>
-  <rect x="158" y="300" width="416" height="26" rx="13" fill="#dcfce7" stroke="#86efac"/>
-  <text x="366" y="317" text-anchor="middle" class="pill-green">同端常规任务（不跨端、不设隔离验收）→ 宿主原生通道</text>
-  <rect x="826" y="300" width="496" height="26" rx="13" fill="#fef3c7" stroke="#fcd34d"/>
-  <text x="1074" y="317" text-anchor="middle" class="pill-amber">跨端协作、空上下文盲审、白名单验收或大仓分片 → cae-harness</text>
+  <!-- Symmetric Bus Arrows from Layer 1 Center to Layer 2 (no single-client ownership bias, zero wing occlusion) -->
+  <path class="link-plain" d="M 720 294 L 720 312"/>
+  <path class="link-green" d="M 720 312 L 366 312 L 366 380"/>
+  <path class="link-amber" d="M 720 312 L 1074 312 L 1074 380"/>
+  <rect x="146" y="324" width="440" height="26" rx="13" fill="#dcfce7" stroke="#86efac"/>
+  <text x="366" y="341" text-anchor="middle" class="pill-green">同端常规任务（不跨端、不设隔离验收）→ 宿主原生通道</text>
+  <rect x="814" y="324" width="520" height="26" rx="13" fill="#fef3c7" stroke="#fcd34d"/>
+  <text x="1074" y="341" text-anchor="middle" class="pill-amber">跨端协作、空上下文盲审、白名单验收或大仓分片 → cae-harness</text>
 
   <!-- LAYER 2: Two Clear Subagent Lanes -->
   <!-- Left Lane: Same-host Native -->
   <g>
-    <rect x="28" y="340" width="676" height="292" rx="16" fill="#eefaf4" stroke="#74c69d" stroke-width="1.8"/>
-    <rect x="560" y="358" width="124" height="26" rx="13" fill="#d1fae5"/>
-    <text x="622" y="375" text-anchor="middle" class="pill-green">免外置票据</text>
-    <text x="50" y="378" class="heading">通道 A：当前客户端内部子代理与原生模式</text>
-    <text x="50" y="404" class="small">用于同端局部修改、多文件检索、原生多代理协作、交互规划与长时任务</text>
+    <rect x="28" y="382" width="676" height="312" rx="16" fill="#eefaf4" stroke="#74c69d" stroke-width="1.8"/>
+    <rect x="560" y="400" width="124" height="26" rx="13" fill="#d1fae5"/>
+    <text x="622" y="417" text-anchor="middle" class="pill-green">免外置票据</text>
+    <text x="50" y="420" class="heading">通道 A：当前客户端内部子代理与原生模式</text>
+    <text x="50" y="444" class="small">适用于任一当前宿主的局部修改、多文件检索、原生多代理协作与交互规划</text>
 
-    <rect x="50" y="420" width="632" height="90" rx="10" fill="#ffffff" stroke="#a7e3c4"/>
-    <text x="68" y="445" class="card-title" style="font-size:15px">直接放行（不触发 cae-harness 外置确认单）</text>
-    <text x="68" y="470" class="body">• AGY 原生斜杠：/teamwork、/swarm、/boost、/plan、/grill-me、/browser、/goal</text>
-    <text x="68" y="494" class="body">• 三端只读代理（readonly-reader/auditor/collaborator）、AGY research、Codex/Claude 原生只读</text>
+    <rect x="50" y="460" width="632" height="112" rx="10" fill="#ffffff" stroke="#a7e3c4"/>
+    <text x="68" y="484" class="subhead">直接放行（四端按各自宿主协议对等执行，不触发外置票据）</text>
+    <text x="68" y="508" class="small">• 同端编排：AGY（/plan /teamwork /swarm /goal）、Codex（spawn_agent / review）</text>
+    <text x="68" y="530" class="small">• Claude（Plan / Agent / --worktree）直通；DSH 靠裁剪规则与原生文件沙箱执行</text>
+    <text x="68" y="552" class="small">• 同端只读：三端 readonly-reader/auditor/collaborator 与各宿主内置只读</text>
 
-    <rect x="50" y="524" width="632" height="90" rx="10" fill="#ffffff" stroke="#a7e3c4"/>
-    <text x="68" y="549" class="card-title" style="font-size:15px">权限与职责边界</text>
-    <text x="68" y="574" class="body">• AGY/Claude 未指示的可写多代理交宿主 ask；Codex 越界按 fail-closed deny 拦截</text>
-    <text x="68" y="598" class="body">• 全程守卫 R4 项目目录外写边界；同端只读不替代跨模型独立盲审</text>
+    <rect x="50" y="586" width="632" height="88" rx="10" fill="#ffffff" stroke="#a7e3c4"/>
+    <text x="68" y="610" class="subhead">权限与职责边界</text>
+    <text x="68" y="634" class="small">• AGY / Claude 未指示的可写多代理交宿主 ask；Codex 越界按 fail-closed deny 拦截</text>
+    <text x="68" y="656" class="small">• 全程守卫 R4 项目目录外写边界；同端只读不替代跨模型独立盲审</text>
   </g>
 
   <!-- Right Lane: External cae-harness -->
   <g>
-    <rect x="736" y="340" width="676" height="292" rx="16" fill="#fff9eb" stroke="#e0b256" stroke-width="1.8"/>
-    <rect x="1196" y="358" width="196" height="26" rx="13" fill="#fef3c7"/>
-    <text x="1294" y="375" text-anchor="middle" class="pill-amber">重负载三句话摘要获批</text>
-    <text x="758" y="378" class="heading">通道 B：cae-harness 外部无头子进程</text>
-    <text x="758" y="404" class="small">外部跨端仅支持无头子进程（外部有头由架构排除）；轻任务在阈值内静默执行</text>
+    <rect x="736" y="382" width="676" height="312" rx="16" fill="#fff9eb" stroke="#e0b256" stroke-width="1.8"/>
+    <rect x="1196" y="400" width="196" height="26" rx="13" fill="#fef3c7"/>
+    <text x="1294" y="417" text-anchor="middle" class="pill-amber">重负载摘要与链接获批</text>
+    <text x="758" y="420" class="heading">通道 B：cae-harness 外部无头子进程</text>
+    <text x="758" y="444" class="small">外部跨端仅支持无头子进程（外部有头由架构排除）；轻任务在阈值内静默执行</text>
 
-    <rect x="758" y="420" width="632" height="90" rx="10" fill="#ffffff" stroke="#edd08f"/>
-    <text x="776" y="445" class="card-title" style="font-size:15px">适用外部无头通道的四类典型场景</text>
-    <text x="776" y="470" class="body">① 跨客户端显式指定（P0 锁定目标端）</text>
-    <text x="1084" y="470" class="body">② 空上下文盲审（clean_room）</text>
-    <text x="776" y="494" class="body">③ 白名单写入与定量验测（gate）</text>
-    <text x="1084" y="494" class="body">④ 大仓分片与盲区核对（read-plan）</text>
+    <rect x="758" y="460" width="632" height="112" rx="10" fill="#ffffff" stroke="#edd08f"/>
+    <text x="776" y="484" class="subhead">适用外部无头通道的四类典型场景</text>
+    <text x="776" y="508" class="small">① 跨客户端显式指定（P0 锁端）</text>
+    <text x="1076" y="508" class="small">② 空上下文盲审（仅 codex/claude/dsh）</text>
+    <text x="776" y="530" class="small">③ 白名单写入与定量验收（gate）</text>
+    <text x="1076" y="530" class="small">④ 大仓分片与盲区核对（read-plan）</text>
+    <text x="776" y="552" class="small">• 四级正交隔离（full / no_skills / hooks_only / clean_room；单装 AGY 不支持）</text>
 
-    <rect x="758" y="524" width="632" height="90" rx="10" fill="#ffffff" stroke="#edd08f"/>
-    <text x="776" y="549" class="card-title" style="font-size:15px">离线核查、隔离分级与机械对账</text>
-    <text x="776" y="574" class="body">• 派工前离线复查路由与可读额度，明细写入票据卡片，对话仅展三句话摘要</text>
-    <text x="776" y="598" class="body">• 完工自动生成 reconcile 机械对账表；三端 Stop 钩子硬核验账单与回执链接</text>
+    <rect x="758" y="586" width="632" height="88" rx="10" fill="#ffffff" stroke="#edd08f"/>
+    <text x="776" y="610" class="subhead">离线核查、票据登记与机械对账</text>
+    <text x="776" y="634" class="small">• plan 离线核查路由与额度并落票据卡；对话展三句话摘要与链接，获批登记后执行</text>
+    <text x="776" y="656" class="small">• 完工自动生成 reconcile 机械对账表；三端 Stop 钩子硬核验账单与回执链接</text>
   </g>
 
-  <!-- Direct Foundation Support Arrows: Layer 2 rests directly on Layer 3 (Foundation) -->
-  <path class="link" d="M 366 632 L 366 676"/>
-  <path class="link" d="M 1074 632 L 1074 676"/>
-  <text x="720" y="660" text-anchor="middle" class="small">双通道均由下方常驻安全底座与动态配置支撑（下方按需技能栏仅在点名或维护时旁路调用）</text>
+  <!-- Upward Foundation Support Arrows: Layer 3 supports Layer 2 -->
+  <path class="link" d="M 366 746 L 366 696"/>
+  <path class="link" d="M 1074 746 L 1074 696"/>
+  <text x="720" y="726" text-anchor="middle" class="small">上方双通道均由本层常驻安全底座与动态配置支撑（下方专项技能栏仅在点名或维护时独立旁路调用）</text>
 
   <!-- LAYER 3 (Foundation): Always-On Safety Foundation & Dynamic Config -->
-  <rect x="28" y="678" width="1384" height="192" rx="16" fill="#ffffff" stroke="#94a3b8" stroke-width="1.8"/>
-  <text x="48" y="708" class="heading">底层底座 · 三端单入口钩子、DSH 沙箱与动态配置（install.py 同步后自动生效）</text>
+  <rect x="28" y="748" width="1384" height="196" rx="16" fill="#ffffff" stroke="#94a3b8" stroke-width="1.8"/>
+  <text x="48" y="778" class="heading">底层底座 · 三端单入口钩子、DSH 沙箱与动态配置（同步后生效；Codex 首次需执行 /hooks 信任）</text>
 
   <g>
-    <rect x="48" y="726" width="322" height="126" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
-    <text x="64" y="752" class="card-title" style="font-size:15px">三端单入口钩子 + DSH 沙箱</text>
-    <text x="64" y="778" class="small">AGY / Codex / Claude 每事件启 1 进程，</text>
-    <text x="64" y="800" class="small">策略落 policy.json 护 Codex 信任哈希；</text>
-    <text x="64" y="822" class="small">DSH 无钩子，靠原生文件沙箱与快照。</text>
+    <rect x="48" y="796" width="322" height="130" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="64" y="822" class="subhead">三端单入口钩子 + DSH 沙箱</text>
+    <text x="64" y="848" class="small">AGY / Codex / Claude 每事件启 1 进程，</text>
+    <text x="64" y="872" class="small">策略统一落 policy.json（护 Codex 哈希）；</text>
+    <text x="64" y="896" class="small">DSH 无钩子，靠原生文件沙箱与快照。</text>
   </g>
 
   <g>
-    <rect x="388" y="726" width="322" height="126" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
-    <text x="404" y="752" class="card-title" style="font-size:15px">R4 写边界与裸调 CLI 拦截</text>
-    <text x="404" y="778" class="small">拦截项目目录外写删、补丁与会话删除，</text>
-    <text x="404" y="800" class="small">外部续租绑定具体调用标识与目标；</text>
-    <text x="404" y="822" class="small">拦截绕过票据的裸调无头 CLI 命令。</text>
+    <rect x="388" y="796" width="322" height="130" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="404" y="822" class="subhead">R4 写边界与裸调 CLI 拦截</text>
+    <text x="404" y="848" class="small">拦截项目目录外写删、补丁与会话删除，</text>
+    <text x="404" y="872" class="small">外部续租绑定具体调用标识与目标；</text>
+    <text x="404" y="896" class="small">拦截绕过票据的裸调无头 CLI 命令。</text>
   </g>
 
   <g>
-    <rect x="728" y="726" width="322" height="126" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
-    <text x="744" y="752" class="card-title" style="font-size:15px">R9 压缩恢复与交接门禁</text>
-    <text x="744" y="778" class="small">三端有钩子端默认 advisory 提醒；</text>
-    <text x="744" y="800" class="small">压缩后还原原话与双窗口回复索引，</text>
-    <text x="744" y="822" class="small">手动压缩不计熔断，AGY /goal 防误杀。</text>
+    <rect x="728" y="796" width="322" height="130" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="744" y="822" class="subhead">R9 压缩恢复与交接门禁</text>
+    <text x="744" y="848" class="small">三端钩子默认 advisory，还原原话与回复；</text>
+    <text x="744" y="872" class="small">手动 /compact 不计熔断，AGY 护 /goal；</text>
+    <text x="744" y="896" class="small">DSH 无钩子，长会话按体量人工交接。</text>
   </g>
 
   <g>
-    <rect x="1068" y="726" width="324" height="126" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
-    <text x="1084" y="752" class="card-title" style="font-size:15px">动态配置与本机私有覆盖</text>
-    <text x="1084" y="778" class="small">公共角色与阈值存于 fleet_profile.json；</text>
-    <text x="1084" y="800" class="small">本机私有覆盖放同级 local 覆盖文件</text>
-    <text x="1084" y="822" class="small">（不进 Git，安全上限只紧不松）。</text>
+    <rect x="1068" y="796" width="324" height="130" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="1084" y="822" class="subhead">动态配置与本机私有覆盖</text>
+    <text x="1084" y="848" class="small">公共角色与阈值存于 fleet_profile.json；</text>
+    <text x="1084" y="872" class="small">本机私有覆盖放同级 local 覆盖文件</text>
+    <text x="1084" y="896" class="small">（不进 Git，安全上限只紧不松）。</text>
   </g>
 
-  <!-- Dashed Sidecar Invocation Arrow from Layer 2/Foundation to On-Demand Skills -->
-  <path class="link-dash-purple" d="M 720 870 L 720 906"/>
-  <text x="734" y="894" class="pill-purple">按需旁路调用（日常不自动触发、零常驻钩子）</text>
+  <!-- Neutral Dashed Separator: On-Demand Skills are independent user-invoked sidecars (NOT invoked by Layer 3 hooks) -->
+  <line x1="48" y1="968" x2="424" y2="968" stroke="#c4b5fd" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <line x1="1016" y1="968" x2="1392" y2="968" stroke="#c4b5fd" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <rect x="434" y="955" width="572" height="26" rx="13" fill="#f3e8ff" stroke="#c4b5fd"/>
+  <text x="720" y="972" text-anchor="middle" class="pill-purple">按需独立旁路（仅用户点名或上游维护显式加载，零常驻钩子、不由底座触发）</text>
 
   <!-- LAYER 4 (Sidecar): On-Demand Specialized Skills -->
-  <rect x="28" y="908" width="1384" height="168" rx="16" fill="#f5f0ff" stroke="#bdaae0" stroke-width="1.5"/>
-  <text x="48" y="936" class="layer-tag">按需专项技能侧栏（仅用户明确点名或在上游配置仓维护时按需加载）</text>
+  <rect x="28" y="992" width="1384" height="168" rx="16" fill="#f5f0ff" stroke="#bdaae0" stroke-width="1.5"/>
+  <text x="48" y="1020" class="layer-tag">按需专项技能侧栏（仅用户明确点名或在上游配置仓维护时按需加载）</text>
 
   <g>
-    <rect x="48" y="952" width="434" height="106" rx="12" fill="#ffffff" stroke="#c8b7e6"/>
-    <rect x="364" y="964" width="104" height="22" rx="11" fill="#ede9fe"/>
-    <text x="416" y="979" text-anchor="middle" class="pill-purple">下发至四端</text>
-    <text x="66" y="980" class="card-title" style="font-size:16px">cae-writing · 学术与工程写作</text>
-    <text x="66" y="1008" class="small">按论文、专著、报告与审稿回复体裁提供规范，</text>
-    <text x="66" y="1032" class="small">配合 check-grounding --doc-hygiene 校核表达。</text>
+    <rect x="48" y="1036" width="434" height="106" rx="12" fill="#ffffff" stroke="#c8b7e6"/>
+    <rect x="364" y="1048" width="104" height="22" rx="11" fill="#ede9fe"/>
+    <text x="416" y="1063" text-anchor="middle" class="pill-purple">下发至四端</text>
+    <text x="66" y="1064" class="card-title">cae-writing · 学术与工程写作</text>
+    <text x="66" y="1092" class="small">按论文、专著、报告与审稿回复体裁提供规范，</text>
+    <text x="66" y="1116" class="small">配合 check-grounding --doc-hygiene 校核表达。</text>
   </g>
 
   <g>
-    <rect x="502" y="952" width="436" height="106" rx="12" fill="#ffffff" stroke="#c8b7e6"/>
-    <rect x="820" y="964" width="104" height="22" rx="11" fill="#ede9fe"/>
-    <text x="872" y="979" text-anchor="middle" class="pill-purple">下发至四端</text>
-    <text x="520" y="980" class="card-title" style="font-size:16px">cae-axioms · 公理审查状态机</text>
-    <text x="520" y="1008" class="small">四层无环法典与双档状态机（core / cae），</text>
-    <text x="520" y="1032" class="small">可选纯核 Lean 4 校验与净室 packet_replay。</text>
+    <rect x="502" y="1036" width="436" height="106" rx="12" fill="#ffffff" stroke="#c8b7e6"/>
+    <rect x="820" y="1048" width="104" height="22" rx="11" fill="#ede9fe"/>
+    <text x="872" y="1063" text-anchor="middle" class="pill-purple">下发至四端</text>
+    <text x="520" y="1064" class="card-title">cae-axioms · 公理审查状态机</text>
+    <text x="520" y="1092" class="small">四层无环法典与双档状态机（core / cae），</text>
+    <text x="520" y="1116" class="small">可选纯核 Lean 4 校验与净室 packet_replay。</text>
   </g>
 
   <g>
-    <rect x="958" y="952" width="434" height="106" rx="12" fill="#ffffff" stroke="#c8b7e6"/>
-    <rect x="1256" y="964" width="122" height="22" rx="11" fill="#fce7f3"/>
-    <text x="1317" y="979" text-anchor="middle" class="layer-tag" style="fill:#9d174d">仅留本配置仓</text>
-    <text x="976" y="980" class="card-title" style="font-size:16px">fleet-evolve · 四端配置巡检</text>
-    <text x="976" y="1008" class="small">不下发至课题目录；只读探测能力矩阵与信号，</text>
-    <text x="976" y="1032" class="small">严禁静默改主体代码，审定后同步本机。</text>
+    <rect x="958" y="1036" width="434" height="106" rx="12" fill="#ffffff" stroke="#c8b7e6"/>
+    <rect x="1256" y="1048" width="122" height="22" rx="11" fill="#fce7f3"/>
+    <text x="1317" y="1063" text-anchor="middle" class="pill-rose">仅留本配置仓</text>
+    <text x="976" y="1064" class="card-title">fleet-evolve · 四端配置巡检</text>
+    <text x="976" y="1092" class="small">不下发至课题目录；只读探测能力矩阵与信号，</text>
+    <text x="976" y="1116" class="small">严禁静默改主体代码，审定后同步本机。</text>
   </g>
 </svg>

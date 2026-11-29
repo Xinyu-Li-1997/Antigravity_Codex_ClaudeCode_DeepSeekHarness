@@ -1006,7 +1006,7 @@ def cmd_task(args):
                                    profile=profile, batch=batch, receipt=invocation, clean_room=clean_room,
                                    isolation=task_iso if task_iso_explicit else '',
                                    inline_readonly=getattr(args, 'inline_readonly', True), ephemeral=getattr(args, 'ephemeral', False),
-                                   plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes)
+                                   plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes, caller=caller)
         except HarnessError as exc:
             fb_engine = _local_fallback_engine(caller, engine, backends, text, clean_room=clean_room,
                                                isolation=task_iso if task_iso_explicit else '') if (
@@ -1039,7 +1039,7 @@ def cmd_task(args):
                                    profile=fb_profile, batch=batch, receipt=invocation, clean_room=clean_room,
                                    isolation=task_iso if task_iso_explicit else '',
                                    inline_readonly=getattr(args, 'inline_readonly', True), ephemeral=getattr(args, 'ephemeral', False),
-                                   plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes)
+                                   plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes, caller=caller)
     except Exception as exc:
         status = getattr(exc, 'status', 'failed')
         error = {'error': str(exc), **getattr(exc, 'details', {})}
@@ -1123,6 +1123,23 @@ def _atomic_json(path, value):
     _atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + '\n')
 
 
+def _infer_caller_from_script_path():
+    """在未显式传入 caller 且未检测到宿主环境变量时，依据脚本安装根目录识别当前客户端。"""
+    try:
+        parts = {p.lower() for p in Path(__file__).resolve().parts}
+    except OSError:
+        return ''
+    if '.codex' in parts:
+        return 'codex'
+    if '.claude' in parts:
+        return 'claude'
+    if '.dsh' in parts:
+        return 'dsh'
+    if '.gemini' in parts:
+        return 'antigravity'
+    return ''
+
+
 def resolve_dispatch_plan_dir(state_dir=None, caller=None):
     extra_checks = ()
     if state_dir:
@@ -1137,14 +1154,18 @@ def resolve_dispatch_plan_dir(state_dir=None, caller=None):
         raw = plugin_root / 'state' / 'dispatch_plans'
     else:
         caller_key = resolve_caller(caller or 'auto')
+        if caller_key == 'caller':
+            caller_key = _infer_caller_from_script_path() or 'caller'
         if caller_key == 'codex':
             raw = (Path(_codex_home(None)[0]) / 'hooks' / 'state' / 'dispatch_plans').expanduser()
         elif caller_key == 'claude':
             raw = (Path(_claude_home(None)[0]) / 'hooks' / 'state' / 'dispatch_plans').expanduser()
         elif caller_key == 'dsh':
             raw = (Path(_dsh_home(None)[0]) / 'state' / 'dispatch_plans').expanduser()
-        else:
+        elif caller_key == 'antigravity':
             raw = (Path.home() / '.gemini' / 'antigravity' / 'plugin_data' / 'user-guard' / 'state' / 'dispatch_plans').expanduser()
+        else:
+            raw = (Path.home() / '.cae-harness' / 'state' / 'dispatch_plans').expanduser()
     for candidate in (*extra_checks, raw.parent, raw):
         if os.path.lexists(candidate) and _is_link(candidate):
             raise HarnessError(f'拒绝使用符号链接作为票据状态目录: {candidate}', 'ticket_invalid')
@@ -1889,7 +1910,7 @@ def _native_plan_model(prefix, info, requested_model, agent_type=''):
     if model:
         display = 'inherit -> ' + model if sub_model else 'inherit (' + model + ')'
     elif agy_cli_fallback:
-        display = f'inherit (跟随 Antigravity IDE 当前会话模型；CLI 默认：{agy_cli_fallback})'
+        display = f'inherit (跟随当前宿主会话模型；CLI 默认：{agy_cli_fallback})'
     else:
         display = 'inherit (跟随当前前端所选模型)'
     return model, display, home, config
@@ -2695,7 +2716,7 @@ def _supersede_overlapping_pending_tickets(approved_ticket, plan_dir):
     }
     if not approved_channels:
         return []
-    plan_dir = resolve_dispatch_plan_dir(plan_dir)
+    plan_dir = resolve_dispatch_plan_dir(plan_dir, caller=approved_ticket.get('caller'))
     superseded = []
     for path in sorted(plan_dir.glob('*.json')):
         if _is_link(path) or path.name.startswith('session_'):
@@ -2741,7 +2762,7 @@ def _supersede_overlapping_pending_tickets(approved_ticket, plan_dir):
 
 def _save_plan(ticket, plan_dir):
     tid = _safe_state_id(ticket.get('ticket_id', ''))
-    plan_dir = resolve_dispatch_plan_dir(plan_dir)
+    plan_dir = resolve_dispatch_plan_dir(plan_dir, caller=ticket.get('caller'))
     if isinstance(ticket.get('streams'), list):
         ticket['streams'] = _clean_plan_streams(ticket['streams'])
     ticket['plan_hash'] = _plan_hash(ticket)
@@ -2908,8 +2929,14 @@ def cmd_plan(args):
                         locked_model_target = False
                         if 'engine' in override:
                             sub_clean = stream.get('subtask', '') if not _extract_prompt_model_hint(stream.get('subtask', '')) else ''
+                            ov_iso = _normalize_isolation(
+                                stream.get('isolation', orig_stream.get('isolation', getattr(args, 'isolation', ''))),
+                                clean_room=bool(stream.get('clean_room', orig_stream.get('clean_room', getattr(args, 'clean_room', False)))),
+                            )
+                            ov_auto_iso = ov_iso if str(stream.get('requested_engine') or '').startswith('role:') else ''
                             engine = choose_engine(backends, args.caller, stream['requested_engine'], sub_clean, '',
-                                                   ignore_cooldown=getattr(args, 'retry_quota', False))
+                                                   ignore_cooldown=getattr(args, 'retry_quota', False),
+                                                   isolation=ov_auto_iso)
                             locked_model_target = True
                         else:
                             orig_prefix = _engine_parts(orig_stream['engine'])[0]
@@ -3284,10 +3311,13 @@ def cmd_batch(args):
             files, negative, contract = _input_envelope(args, target, stream)
             if files:
                 result['planned_files'] = list(files)
+            stream_line_ranges = stream.get('file_line_ranges') if isinstance(stream.get('file_line_ranges'), dict) else None
+            if stream_line_ranges:
+                result['file_line_ranges'] = {str(k): list(v) for k, v in stream_line_ranges.items() if isinstance(v, (list, tuple)) and len(v) == 2}
             is_gate_loop = (not readonly and stream['kind'] == 'gate' and bool(stream.get('verify_cmd')))
             stream_max_rounds = (
-                _positive_int(stream.get('max_rounds'))
-                or _positive_int(getattr(args, 'max_rounds', None))
+                _positive_int(getattr(args, 'max_rounds', None))
+                or _positive_int(stream.get('max_rounds'))
                 or 1
             ) if is_gate_loop else 1
             with _workspace_guard(root, None if readonly else scopes) as peer_scopes:
@@ -3295,7 +3325,6 @@ def cmd_batch(args):
                     scopes, include_build=bool((stream.get('verify_cmd') or '').strip())
                 )
                 snap_patterns = read_agentignore_patterns(root)
-                before = snapshot_files(root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
                 base_batch_prompt = _task_prompt(
                     stream['kind'], caller_label, target, readonly, scopes,
                     stream.get('subtask', ''), _input_contract(files, negative, contract),
@@ -3303,7 +3332,9 @@ def cmd_batch(args):
                 round_history = []
                 last_verify_error = ''
                 acc_usage = None
+                all_worker_changed = set()
                 for round_num in range(1, stream_max_rounds + 1):
+                    before = snapshot_files(root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
                     round_inv = {} if stream_max_rounds > 1 else invocation
                     round_prompt = (
                         base_batch_prompt
@@ -3325,21 +3356,32 @@ def cmd_batch(args):
                                                          profile=profile, receipt=round_inv, batch=quota_batch,
                                                          clean_room=stream.get('clean_room', False),
                                                          isolation=stream.get('isolation', ''),
-                                                         inline_readonly=stream.get('inline_readonly', args.inline_readonly))
+                                                         inline_readonly=stream.get('inline_readonly', args.inline_readonly),
+                                                         file_line_ranges=stream_line_ranges,
+                                                         caller=getattr(args, 'caller', None))
                         result['status'] = 'ok'
                     finally:
                         if stream_max_rounds > 1:
                             invocation.clear()
                             invocation.update(round_inv)
                             ru = round_inv.get('token_usage')
-                            if isinstance(ru, dict) and ru.get('reported'):
+                            ru_reported = isinstance(ru, dict) and (
+                                bool(ru.get('reported'))
+                                or (bool(ru.get('usage_source')) and ru.get('usage_source') != 'unreported_by_cli')
+                                or isinstance(ru.get('total_tokens'), int)
+                            )
+                            if ru_reported:
                                 if acc_usage is None:
                                     acc_usage = dict(ru)
                                 else:
                                     for tk in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens'):
-                                        if isinstance(ru.get(tk), int) and isinstance(acc_usage.get(tk), int):
-                                            acc_usage[tk] += ru[tk]
-                                invocation['token_usage'] = acc_usage
+                                        rv = ru.get(tk)
+                                        av = acc_usage.get(tk)
+                                        if isinstance(rv, int) and not isinstance(rv, bool):
+                                            acc_usage[tk] = (av if isinstance(av, int) and not isinstance(av, bool) else 0) + rv
+                                invocation['token_usage'] = dict(acc_usage)
+                            elif acc_usage is not None:
+                                invocation['token_usage'] = dict(acc_usage)
                         scope = _safe_changes_report(
                             before, root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns
                         )
@@ -3365,6 +3407,10 @@ def cmd_batch(args):
                             scope['scope_violations'] = []
                             scope['changed_files'] = []
                             scope['scope_check'] = 'external_concurrent_drift'
+                        if isinstance(scope.get('changed_files'), list):
+                            all_worker_changed.update(scope['changed_files'])
+                            if stream_max_rounds > 1 and all_worker_changed:
+                                scope['changed_files'] = sorted(all_worker_changed)
                         result.update(scope)
                         if scope.get('scope_violations'):
                             result['status'] = 'scope_violation'
@@ -3608,7 +3654,8 @@ def cmd_followup(args):
                                           followup_tier, retry_quota=args.retry_quota, receipt=invocation,
                                           clean_room=bool(previous.get('clean_room', False)),
                                           isolation=previous.get('isolation', ''),
-                                          resume=previous, plan_dir=state, write_scope=scopes, inline_readonly=False)
+                                          resume=previous, plan_dir=state, write_scope=scopes, inline_readonly=False,
+                                          caller=getattr(args, 'caller', None))
         payload['status'] = 'ok'
     except HarnessError as exc:
         payload.update(status=exc.status, error=str(exc), **exc.details)

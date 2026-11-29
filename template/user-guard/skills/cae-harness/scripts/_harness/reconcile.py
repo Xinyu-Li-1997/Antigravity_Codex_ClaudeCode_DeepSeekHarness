@@ -847,12 +847,24 @@ def build_reconciliation_report(
         summary_parts.append(f'缺口 {obligation_gap_count + readonly_gap_count + cross_gap_count} 项')
     summary_line = '；'.join(summary_parts)
 
+    packet_sha256 = None
+    manifest_p = root_path / 'manifest.json'
+    if manifest_p.is_file() and not _is_link(manifest_p):
+        try:
+            m_obj = json.loads(manifest_p.read_text(encoding='utf-8-sig'))
+            cand_sha = str((m_obj or {}).get('packet_sha256') or '').strip()
+            if re.fullmatch(r'[0-9a-fA-F]{64}', cand_sha):
+                packet_sha256 = cand_sha
+        except (OSError, ValueError):
+            packet_sha256 = None
+
     return {
         'schema_version': 1,
         'run_id': run_id,
         'subcommand': subcommand,
         'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         'target_root': str(root_path),
+        'packet_sha256': packet_sha256,
         'baseline_source': baseline_source,
         'snapshot_mode': snapshot_mode,
         'changes_status': changes_status,
@@ -917,6 +929,11 @@ def render_reconciliation_markdown(report):
         f"- **运行标识**：`{report.get('run_id', '')}`",
         f"- **生成时间**：`{report.get('generated_at', '')}`",
         f"- **目标根目录**：`{report.get('target_root', '')}`",
+        *(
+            [f"- **复演包摘要**：`packet_sha256: {report['packet_sha256']}`"]
+            if report.get('packet_sha256')
+            else []
+        ),
         f"- **基线口径**：`{report.get('baseline_source', '')}`（快照模式：`{report.get('snapshot_mode', '')}`；改动核验：`{report.get('changes_status', '')}`）",
         f"- **Git 版本**：基线 `{report.get('base_git_head') or '无'}` → 当前 `{report.get('current_git_head') or '无'}`",
         f"- **一句话摘要**：{report.get('summary_line', '')}",

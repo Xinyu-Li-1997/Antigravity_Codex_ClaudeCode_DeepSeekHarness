@@ -2752,7 +2752,8 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                 sid = "async-writer-" + client
                 with unittest.mock.patch.object(reply_repeat_guard, "NATIVE_BILL_GATE_MODE", "enforce"):
                     result = self.stop(client, sid, "完成；Token 1；回执稍后补")
-                    self.assertIn(result["decision"], ("continue", "block"))
+                    expected_decision = "continue" if client == "antigravity" else "block"
+                    self.assertEqual(result["decision"], expected_decision, client)
                     self.assertIn("write", result["reason"])
                     self.assertNotIn("reason", self.stop(client, sid, "1 路完成；Token 无法统计；子代理日志见 transcript.jsonl"))
                     state = json.loads((self.state / (sid + "_heavy_report_guard.json")).read_text(encoding="utf-8"))
@@ -3519,6 +3520,33 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                     self.state, self.logs,
                 )
                 self.assertEqual(cl_w.get("hookSpecificOutput", {}).get("permissionDecision"), "ask", tricky_name)
+        else:
+            # 无软链权限 Windows 回退：以 Path.resolve 重定向模拟尾标点文件名指向项目外，禁止静默跳过断言
+            orig_resolve = Path.resolve
+            for tricky_name, ext_name in (("safe_base)", "secret_paren.txt"), ("safe_quote'", "secret_quote.txt")):
+                tricky_path = self.project / tricky_name
+                tricky_path.write_text("stub", encoding="utf-8")
+
+                def _fake_resolve(p, *a, _tp=tricky_path, _ext=outside / ext_name, **kw):
+                    if p == _tp:
+                        return orig_resolve(_ext)
+                    return orig_resolve(p, *a, **kw)
+
+                with unittest.mock.patch.object(Path, "resolve", _fake_resolve):
+                    ag_w = status_guard.handle_pre_tool_use({
+                        "conversationId": "r2-from-shell",
+                        "cwd": str(self.project),
+                        "workspacePaths": [str(self.project)],
+                        "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(tricky_path), "CodeContent": "x"}},
+                    })
+                    self.assertEqual(ag_w["decision"], "force_ask", tricky_name)
+                    cl_w = status_guard.handle_claude_pre_tool_use(
+                        {"_client": "claude", "session_id": "r2-fs-cl", "cwd": str(self.project),
+                         "tool_name": "Write", "tool_input": {"file_path": str(tricky_path)}},
+                        self.state, self.logs,
+                    )
+                    self.assertEqual(cl_w.get("hookSpecificOutput", {}).get("permissionDecision"), "ask", tricky_name)
+                tricky_path.unlink()
 
         # 3) 非首字符 ${OUT:-...} 与 $1 拦截；$PWD / $TMP / ${env:TEMP} 放行；POSIX %20 文件名不误拦；空 apply_patch 保守拦截
         for dyn_bad in (
@@ -3626,7 +3654,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         ):
             with self.subTest(cmd=cmd):
                 res = self.pre("run_command", {"CommandLine": cmd})
-                self.assertIn(res["decision"], ("force_ask", "deny"), cmd)
+                self.assertEqual(res["decision"], "force_ask", cmd)
 
         # 2>&1 is safe fd duplication, not external file redirect
         self.assertEqual(self.pre("run_command", {"CommandLine": "git status 2>&1"})["decision"], "allow")
@@ -3938,8 +3966,12 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         _append_jsonl(tp, {"type": "TOOL_RESULT", "tool_name": "read_file", "status": "DONE", "content": "Read ok"})
         r3_unrelated = call_agy("edit_file", {"Path": str(outside / "b.py"), "Target": "x = 2", "Replacement": "x = 20"})
         self.assertEqual(r3_unrelated["decision"], "force_ask")
-        # 用户批准并成功执行匹配写工具后，同会话同目录后续常规编辑静默放行
-        _append_jsonl(tp, {"type": "TOOL_RESULT", "tool_name": "edit_file", "status": "DONE", "content": "Made 1 replacement"})
+        # 同名但指向项目内无关文件的 edit_file 回执同样不可误激活外部目录租约
+        _append_jsonl(tp, {"type": "TOOL_RESULT", "tool_name": "edit_file", "status": "DONE", "content": "Made 1 replacement in inside_only.py"})
+        r3_wrong_file = call_agy("edit_file", {"Path": str(outside / "b.py"), "Target": "x = 2", "Replacement": "x = 20"})
+        self.assertEqual(r3_wrong_file["decision"], "force_ask")
+        # 用户批准并成功执行匹配写工具且命中目标文件后，同会话同目录后续常规编辑静默放行
+        _append_jsonl(tp, {"type": "TOOL_RESULT", "tool_name": "edit_file", "status": "DONE", "content": f"Made 1 replacement in {outside / 'b.py'}"})
         r4 = call_agy("edit_file", {"Path": str(outside / "b.py"), "Target": "x = 2", "Replacement": "x = 20"})
         self.assertEqual(r4["decision"], "allow")
         # 删除该外部目录或新建全新外部永久目录依然触发确认

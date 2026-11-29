@@ -38,7 +38,7 @@
 | 客户端选项 | 同步内容与宿主协议适配 |
 | --- | --- |
 | `--app antigravity` | `~/.gemini/config/plugins/user-guard` 中的裁剪规则、3 项课题技能、动态配置、只读代理与窄匹配单入口 4 类事件钩子；按选项配置 `zotero-mcp`。 |
-| `--app codex` | `~/.codex/AGENTS.md`、`agents/*.toml`、单入口 5 类事件钩子（策略落 `handoff/policy.json`，切换策略不改 `hooks.json` 字节，保护 `[hooks.state]` 信任哈希；`PreToolUse` 覆盖 `Bash` 并按 fail-closed `deny` 配合 OS 沙箱）与 3 项课题技能；兼容 `default_permissions` 权限体并按选项配置 `zotero-mcp`。 |
+| `--app codex` | `~/.codex/AGENTS.md`、`agents/*.toml`、单入口 5 类事件钩子（策略落 `handoff/policy.json`，在 `advisory` 与 `enforce` 间切换不改 `hooks.json` 字节以保护 `[hooks.state]` 信任哈希；`PreToolUse` 覆盖 `Bash` 并按 fail-closed `deny` 配合 OS 沙箱）与 3 项课题技能；兼容 `default_permissions` 权限体并按选项配置 `zotero-mcp`。 |
 | `--app claude` | `~/.claude/CLAUDE.md`、平台硬化只读代理（`disallowedTools` + `permissionMode: dontAsk` + `maxTurns`）、单入口 5 类事件钩子与 3 项课题技能；按动态配置补缺 `effortLevel`。 |
 | `--app dsh` | `~/.dsh/AGENTS.md`（按 `@client` 裁剪剔除伪硬钩子与只读代理条款，写明原生文件沙箱与 `no_lifecycle_hooks`）与 3 项课题技能，复用既有 `.credentials.yaml`。 |
 
@@ -46,7 +46,7 @@
 
 | 共有防护阶段 | 对应入口与核心职责 |
 | --- | --- |
-| 恢复与调用前 | `uguard_hook.py --event SessionStart/PreInvocation/PostCompact` 驱动 `session_context_loader.py` 与 `handoff_gate.py`，去噪恢复原话、实质子代理摘要、未决票据总览与对账指针，并将手动 `/compact` 独立归档而不计入自动熔断。 |
+| 恢复与调用前 | `uguard_hook.py --event SessionStart/PreInvocation` 驱动 `session_context_loader.py` 与 `handoff_gate.py`，去噪恢复原话、实质子代理摘要、未决票据总览与对账指针并将手动 `/compact` 独立归档；`PostCompact` 驱动 `handoff_gate.py` 登记压缩计数与同偏移去重。 |
 | 新指令提交时 | `uguard_hook.py --event UserPromptSubmit`（Antigravity 在 `PreInvocation` 对账）评估交接阶段或宽限期，三端有钩子端默认均为 `advisory` 温和提醒，Antigravity `/goal` 激活期不启发式强杀。 |
 | 工具执行前 | `uguard_hook.py --event PreToolUse` 驱动 `status_guard.py` 与 `handoff_gate.py`：硬守卫 R4 项目目录边界（外部续租强绑定调用标识与外部目标）、`apply_patch`/`run_workflow`/`manage_task(send_input)`、只读子代理与外部无头票据及裸调 CLI；放行同端只读多路与用户显式原生斜杠编排，AGY/Claude 未指示可写多路走宿主 `ask`，Codex 越界按 fail-closed `deny`。 |
 | 回合结束时 | `uguard_hook.py --event Stop` 驱动 `handoff_gate.py` 与 `reply_repeat_guard.py`：对外部无头 `run_id`、成败、Token 与 `reconcile_file` 账单、测试失败谎报、重复贴票与连续空等硬拦截；启发式实证门禁默认 `advisory` 记录并豁免 `.agents/`、`skills/` 与 `skill.md`。 |
@@ -76,4 +76,4 @@ python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py 
 python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 ```
 
-涉及审批节点用 `fleet_state.py propose` 登记具体方案；全局同步附 `install.py --dry-run --yes` 清单，获批后执行 `approve` 与同步，最后经 `clear --verified --readback-done` 通过事实锚定门禁归位。未经明确批准不执行 `git push`。
+涉及审批节点用 `fleet_state.py propose` 登记具体方案；全局同步附 `install.py --dry-run --yes` 清单，获批后执行 `approve`、双侧同步及各端 `install.py --audit-upgrade` 零漂移核验，最后经 `clear --verified --readback-done` 通过事实锚定门禁归位。未经明确批准不执行 `git push`、打标签或发布 Release；推送前须核对 `plugin.json`、`CHANGELOG.md` 与 `CITATION.cff` 版本一致且不复用已发标签，推送后须依据 `release_sync` 主动提醒用户确认新建标签、发布 GitHub Release 并核对 Zenodo DOI 与仓库网页显示。

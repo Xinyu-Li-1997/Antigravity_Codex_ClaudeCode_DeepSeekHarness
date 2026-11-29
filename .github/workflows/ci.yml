@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['V*', 'v*']
   pull_request:
 
 permissions:
@@ -27,6 +28,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
@@ -134,10 +136,25 @@ jobs:
               assert not pycache_leaks, f"Upgrade audit without -B wrote __pycache__: {pycache_leaks}"
               assert (report.get("errors") == [] if "errors" in report else True) and not report.get("read_errors"), report
               assert set(report["summary"]["recommended_actions"]) <= {"refresh_codex_model_catalog"}, report["summary"]
+              assert report["summary"].get("all_aligned") is True, report["summary"]
+              cap_matrix = report.get("capability_matrix") or {}
+              assert set(cap_matrix.keys()) >= {"antigravity", "codex", "claude", "dsh"}, cap_matrix.keys()
               for name in ("antigravity", "codex", "claude", "dsh"):
                   assert report[name]["drift_files"] == [], report[name]
+                  assert isinstance(cap_matrix[name], dict) and cap_matrix[name], cap_matrix[name]
               assert report["claude"]["router"]["drift_files"] == [], report["claude"]["router"]
               assert report["claude"]["router"]["config_exists"] is True, report["claude"]["router"]
+
+          # Version, CITATION.cff, CHANGELOG.md, and Git tag parity check
+          import re as _re
+          plugin_ver = json.loads((repo / "template" / "user-guard" / "plugin.json").read_text(encoding="utf-8"))["version"]
+          cl_m = _re.search(r"(?m)^## \[([^\]]+)\]", (repo / "CHANGELOG.md").read_text(encoding="utf-8"))
+          cf_m = _re.search(r'(?m)^version\s*:\s*["\']?([^"\'\r\n#]+)["\']?', (repo / "CITATION.cff").read_text(encoding="utf-8"))
+          assert cl_m and cl_m.group(1).strip() == plugin_ver, f"CHANGELOG mismatch vs plugin.json ({plugin_ver})"
+          assert cf_m and cf_m.group(1).strip() == plugin_ver, f"CITATION.cff mismatch vs plugin.json ({plugin_ver})"
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              tag_name = os.environ.get("GITHUB_REF_NAME", "").strip()
+              assert tag_name.lstrip("Vv") == plugin_ver, f"Tag {tag_name!r} != plugin.json version {plugin_ver!r}"
 
           unittest_proc = subprocess.run(
               [*py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],

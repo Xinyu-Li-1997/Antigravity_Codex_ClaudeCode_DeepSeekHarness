@@ -84,13 +84,27 @@ def default_router_port() -> int:
 
 
 def _deep_merge_profile_local(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
+    import math
     merged: Dict[str, Any] = copy.deepcopy(base)
 
     def _merge(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         for k, v in src.items():
             if k == "schema_version":
                 continue
-            if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            if k == "hook_safety" and isinstance(dst.get(k), dict):
+                if not isinstance(v, dict):
+                    continue
+                orig_sub = copy.deepcopy(dst[k])
+                _merge(dst[k], v)
+                for bound_key, floor_val in (("wall_timeout_sec", 3), ("max_rss_mib", 256)):
+                    if bound_key in orig_sub:
+                        bv, mv = orig_sub.get(bound_key), dst[k].get(bound_key)
+                        if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)):
+                            if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(float(mv)) and float(mv) > 0:
+                                dst[k][bound_key] = max(floor_val, min(bv, mv))
+                            else:
+                                dst[k][bound_key] = bv
+            elif isinstance(v, dict) and isinstance(dst.get(k), dict):
                 _merge(dst[k], v)
             else:
                 dst[k] = copy.deepcopy(v)
@@ -108,7 +122,8 @@ def _read_fleet_profile_candidate(candidate: Path) -> Optional[Dict[str, Any]]:
             return None
         if "schema_version" in doc and (isinstance(doc["schema_version"], bool) or doc["schema_version"] != 1):
             return None
-        local_cand = candidate.with_name("fleet_profile.local.json")
+        env_local = os.environ.get("CAE_FLEET_PROFILE_LOCAL", "").strip()
+        local_cand = Path(env_local).expanduser() if env_local else candidate.with_name("fleet_profile.local.json")
         if local_cand.is_file() and not _is_reparse_or_symlink(local_cand):
             try:
                 local_doc = json.loads(local_cand.read_text(encoding="utf-8-sig"))

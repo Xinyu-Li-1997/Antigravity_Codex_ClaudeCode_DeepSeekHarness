@@ -5322,10 +5322,9 @@ def _transcript_has_settled_success_since(
     exp_name_hint = Path(exp_norm_target).name if exp_norm_target and not exp_norm_target.startswith("<") else ""
 
     def _entry_matches_binding(rec_id: str, rec_tool: str, text_blob: str) -> bool:
-        if exp_id:
-            if rec_id:
-                return rec_id == exp_id
-            # 若待批调用有明确 call_id，则无 ID 条目必须至少命中目标工具或路径特征
+        if exp_id and rec_id:
+            return rec_id == exp_id
+        # 只要未通过双向 call_id 精确配对，必须同时满足工具名（若已知）与待批外部目标路径特征
         if rec_tool and exp_tool:
             r_norm = _native_tool_name(rec_tool).lower()
             if r_norm != exp_tool:
@@ -5333,12 +5332,11 @@ def _transcript_has_settled_success_since(
         if exp_id and not rec_id:
             if not (rec_tool and exp_tool and _native_tool_name(rec_tool).lower() == exp_tool):
                 return False
-        if not exp_id and not rec_tool:
-            # 无调用 ID 且轨迹结果也未标工具名时，至少要求结果文本或路径上下文含待批目标名，禁止任意无关结果激活租约
-            if exp_name_hint and exp_name_hint not in text_blob.replace("\\", "/").lower():
-                return False
-            if not exp_name_hint:
-                return False
+        if not exp_name_hint:
+            return False
+        norm_blob = text_blob.replace("\\", "/").lower()
+        if exp_name_hint not in norm_blob:
+            return False
         return True
 
     saw_outcome: Optional[bool] = None
@@ -6244,10 +6242,11 @@ def main() -> None:
 
 def _main_inner() -> None:
     parser = argparse.ArgumentParser(description="项目目录边界与防空转门禁")
-    parser.add_argument("--client", choices=("antigravity", "claude", "codex"), default="antigravity")
+    parser.add_argument("--client", choices=("auto", "antigravity", "claude", "codex"), default="auto")
     parser.add_argument("--state-dir", default="")
     parser.add_argument("--log-dir", default="")
     args, _ = parser.parse_known_args()
+    args.client = user_words.detect_hook_client(args.client, __file__, args.state_dir)
     payload: Dict[str, Any] = {}
     try:
         payload = user_words.read_hook_payload()
@@ -6257,6 +6256,7 @@ def _main_inner() -> None:
             sys.stderr.write(f"{client_label} PreToolUse JSON parse error: {e}\n")
         else:
             log_event("PreToolUse:status_guard", "unknown", f"Failed to parse stdin JSON: {e}")
+    args.client = user_words.detect_hook_client(args.client, __file__, args.state_dir, payload)
 
     try:
         response = (handle_claude_pre_tool_use({**payload, "_client": args.client}, Path(args.state_dir) if args.state_dir else None,

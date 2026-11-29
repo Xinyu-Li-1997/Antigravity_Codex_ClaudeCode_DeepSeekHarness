@@ -75,10 +75,10 @@
 
 | 客户端 | 同步目录与防护边界 | 日常怎么用（原生模式与本仓库配合） |
 | --- | --- | --- |
-| **Antigravity** (`agy`) | `~/.gemini/config/plugins/user-guard`<br>窄匹配单入口 4 钩子（不动 `GEMINI.md`） | 同端规划与协作直接用 `/plan`、`/grill-me`、`/teamwork`、`/swarm`、`/boost`、`/goal`、`/compact`、`/browser`；单装 AGY 不支持 `clean_room`，跨端盲审或公理复演可配合其余三端 |
-| **Codex** (`codex`) | `~/.codex`<br>单入口 5 钩子（策略落盘不改注册表） | 首次同步后在 Codex 执行 `/hooks` 确认信任哈希；`PreToolUse` 覆盖 `Bash` 越界（fail-closed `deny`）并与 OS 沙箱互补；同端用 `spawn_agent` 与 `/review`，跨端对照走 `cae-harness` |
-| **Claude Code** (`claude`) | `~/.claude`<br>`settings.json` 单入口 5 钩子 | 同端讨论与并行改动直接用 `Plan`、`Agent`（平台硬化只读代理）、`--worktree`、`--bg`；直连官方兼容接口或按需用 CC Switch 切卡，跨端高吞吐编码与独立复核交 `cae-harness` |
-| **DeepSeek Harness** (`dsh`) | `~/.dsh`<br>裁剪软规则 + 原生文件沙箱 | 安装后即用裁剪规则与三项技能，单端快查或作为外部无头 `fast`/`code`/`review` 节点被调用；当前无生命周期硬钩子，依赖原生文件沙箱与外部快照，体检持续追踪上游演进 |
+| **Antigravity** (`agy`) | `~/.gemini/config/plugins/`<br>`user-guard`（窄匹配 4 钩子，不动 `GEMINI.md`） | 同端用 `/plan`、`/grill-me`、`/teamwork`、`/swarm`、`/boost`、`/goal`、`/compact`、`/browser`；单装不支持 `clean_room`，跨端盲审配合其余三端 |
+| **Codex** (`codex`) | `~/.codex`<br>单入口 5 钩子（策略落盘不改注册表） | 首次同步后执行 `/hooks` 确认信任哈希；`PreToolUse` 覆盖 `Bash` 越界（fail-closed `deny`）并与 OS 沙箱互补；同端用 `spawn_agent` 与 `/review`，跨端走 `cae-harness` |
+| **Claude Code** (`claude`) | `~/.claude`<br>`settings.json` 单入口 5 钩子 | 同端用 `Plan`、`Agent`（平台硬化只读代理）、`--worktree`、`--bg`；直连官方接口或按需切卡，跨端高吞吐编码与独立复核交 `cae-harness` |
+| **DeepSeek Harness** (`dsh`) | `~/.dsh`<br>裁剪软规则 + 原生文件沙箱 | 安装后即用裁剪规则与三项技能，单端快查或作外部无头 `fast`/`code`/`review` 节点；当前无生命周期钩子，由原生沙箱与外部快照兜底 |
 
 ### 3. 按需公理审查架构（`cae-axioms`）
 
@@ -119,20 +119,21 @@
 
 ```text
 Antigravity_Codex_ClaudeCode_DeepSeekHarness/
-├── README.md                              # T0 入口总览：安装上手、风险防护、四端适配与文档导航
-├── AGENTS.md, CHANGELOG.md                # 上游配置仓库维护说明与版本更新日志
-├── LICENSE, NOTICE, CITATION.cff          # Apache License 2.0、原创归属声明与学术引用元数据
-├── LEGAL.md, SECURITY.md, CONTRIBUTING.md # 商标免责边界、漏洞披露、DCO 贡献与行为准则（含 CODE_OF_CONDUCT.md）
-├── .github/                               # 跨平台离线 CI 流水线、Issue 与 Pull Request 合规模板
-├── .timestamps/                           # RFC 3161 时间戳凭证与 DOI 发版说明
-├── install.py, install.ps1, install.sh    # 按端裁剪同步、四端能力探针、双端对齐与 ABI 检查
-├── docs/                                  # 日常工作流与四端原生模式指南、架构参考及 6 张 SVG 图示
+├── README.md                           # T0 入口总览：安装上手、风险防护与四端适配
+├── AGENTS.md, CHANGELOG.md             # 上游配置仓库维护说明与版本更新日志
+├── LICENSE, NOTICE, CITATION.cff       # Apache License 2.0、归属与学术引用元数据
+├── LEGAL.md, SECURITY.md               # 商标免责边界、合规说明与漏洞披露政策
+├── CONTRIBUTING.md, CODE_OF_CONDUCT.md # DCO 贡献流程与社区行为准则
+├── .github/                            # 跨平台离线 CI 流水线、Issue 与 PR 合规模板
+├── .timestamps/                        # RFC 3161 时间戳凭证与 DOI 发版说明
+├── install.py, install.ps1, install.sh # 按端裁剪同步、四端探针、双端对齐与 ABI 检查
+├── docs/                               # 日常工作流、四端原生模式、架构参考与 6 张 SVG
 ├── template/
-│   ├── _shared/                           # 三端只读代理唯一语义源
-│   ├── user-guard/                        # 共用规则 (R0–R11)、三端单入口钩子、动态配置、课题技能与上游维护技能
-│   ├── codex/                             # Codex 单入口事件钩子与只读子代理模板
-│   └── claude/                            # Claude Code 单入口事件钩子、硬化只读代理、本地路由与切卡脚本
-└── tests/                                 # 多平台安装、钩子、调度器、公理状态机与文档卫生离线回归套件
+│   ├── _shared/                        # 三端只读代理统一语义契约源
+│   ├── user-guard/                     # 共用规则 (R0–R11)、单入口钩子、配置与四项技能
+│   ├── codex/                          # Codex 单入口事件钩子与只读子代理模板
+│   └── claude/                         # Claude Code 单入口钩子、硬化代理与本地路由
+└── tests/                              # 多平台安装、钩子、调度、公理与文档离线回归
 ```
 
 ---

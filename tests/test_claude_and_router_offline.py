@@ -3695,6 +3695,21 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
                 evil_state_link.symlink_to(ext_skill, target_is_directory=True)
                 run_install(*args, code=2)
                 evil_state_link.unlink()
+            else:
+                # 无软链权限 Windows 回退：以 Path.lstat 重解析点属性模拟托管目录内的恶意链接，绝不静默跳过安全断言
+                evil_router = self.claude_home / "router/evil_reparse.py"
+                evil_router.write_text("# dummy\n", encoding="utf-8")
+                orig_lstat = Path.lstat
+
+                def _fake_lstat(p, *a, **kw):
+                    if p == evil_router:
+                        return SimpleNamespace(st_mode=0o100644, st_file_attributes=0x400, st_reparse_tag=0xA000000C)
+                    return orig_lstat(p, *a, **kw)
+
+                with mock.patch.object(Path, "lstat", _fake_lstat):
+                    with self.assertRaises(ValueError):
+                        installer._validate_path(evil_router, directory=False)
+                evil_router.unlink()
 
             # R5-2: migrating to --claude-handoff-mode off removes empty PostCompact and UserPromptSubmit groups
             settings_path = self.claude_home / "settings.json"
@@ -4627,6 +4642,23 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         if symlink_ok:
             self.assertIn("hooks/state/evil_link.json", detected_rels)
             self.assertIn("hooks/logs/evil_dir_link", detected_rels)
+        else:
+            # 无软链权限 Windows 回退：构造真实占位文件/目录并模拟重解析点 Path.lstat 确认 _stale_mirror_files 必检出
+            sym_state_file.write_text("{}", encoding="utf-8")
+            sym_logs_dir.mkdir(parents=True, exist_ok=True)
+            orig_lstat = Path.lstat
+
+            def _fake_reparse_lstat(p, *a, **kw):
+                if p in (sym_state_file, sym_logs_dir):
+                    return SimpleNamespace(st_mode=0o100644, st_file_attributes=0x400, st_reparse_tag=0xA000000C)
+                return orig_lstat(p, *a, **kw)
+
+            with mock.patch.object(Path, "lstat", _fake_reparse_lstat):
+                mock_rels = {p.relative_to(target_ug).as_posix() for p in installer._stale_mirror_files(tpl_ug, target_ug)}
+            self.assertIn("hooks/state/evil_link.json", mock_rels)
+            self.assertIn("hooks/logs/evil_dir_link", mock_rels)
+            sym_state_file.unlink()
+            sym_logs_dir.rmdir()
         self.assertIn("retired_empty_dir/nested", detected_rels)
         self.assertIn("hooks/state/retired_state_subdir", detected_rels)
         self.assertNotIn("hooks/state/handoff", detected_rels)
@@ -4938,6 +4970,20 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
             with self.assertRaises(harness_mod.HarnessError):
                 harness_mod._atomic_text(sym_target, "hijacked")
             self.assertEqual(real_target.read_text(encoding="utf-8"), "orig")
+        else:
+            reparse_note = plan_dir / "reparse_note.txt"
+            reparse_note.write_text("orig", encoding="utf-8")
+            orig_lstat = Path.lstat
+
+            def _fake_atomic_lstat(p, *a, **kw):
+                if p == reparse_note:
+                    return SimpleNamespace(st_mode=0o100644, st_file_attributes=0x400, st_reparse_tag=0xA000000C)
+                return orig_lstat(p, *a, **kw)
+
+            with mock.patch.object(Path, "lstat", _fake_atomic_lstat):
+                with self.assertRaises(harness_mod.HarnessError):
+                    harness_mod._atomic_text(reparse_note, "hijacked")
+            self.assertEqual(reparse_note.read_text(encoding="utf-8"), "orig")
 
         # 3) install._probe_dsh_hook_capability & probe_apps dsh native_binary probe
         dsh_none = installer._probe_dsh_hook_capability(None)

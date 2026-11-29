@@ -107,6 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--project-root", required=True, help="待审项目根目录")
     p_init.add_argument("--subject", required=True, help="待审系统、模块、模型或命题名称")
     p_init.add_argument("--claim", default="", help="待审核心宣称（缺省同 --subject）")
+    p_init.add_argument("--caller", default="", help="可选发起客户端标识（antigravity/codex/claude/dsh；缺省自动识别或留空）")
     p_init.add_argument("--lean-dir", default="", help="自定义 .lean 文件目录")
     p_init.add_argument("--force", action="store_true", help="允许覆盖已有无冲突历史的初稿审查单")
 

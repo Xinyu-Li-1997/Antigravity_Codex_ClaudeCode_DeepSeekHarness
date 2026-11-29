@@ -1167,7 +1167,24 @@ def _format_omitted_list_suffix(omitted):
     return prefix_text + ', '.join(shown) + tail
 
 
-def _inline_readonly_prompt(prompt, root, rel_files=None, *, exclude_agent_instructions=False, included=None, summary=None, prefix=''):
+def _lookup_inline_line_range(file_line_ranges, rel):
+    if not isinstance(file_line_ranges, dict) or not rel:
+        return None
+    norm = str(rel).replace('\\', '/').lstrip('./')
+    raw = file_line_ranges.get(norm)
+    if raw is None:
+        for k, v in file_line_ranges.items():
+            if str(k).replace('\\', '/').lstrip('./') == norm:
+                raw = v
+                break
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        s, e = raw[0], raw[1]
+        if type(s) is int and type(e) is int and s >= 1 and e >= s:
+            return (s, e)
+    return None
+
+
+def _inline_readonly_prompt(prompt, root, rel_files=None, *, exclude_agent_instructions=False, included=None, summary=None, prefix='', file_line_ranges=None):
     root = Path(root).resolve()
     norm_rels = [_literal_input_path(rel) for rel in rel_files] if rel_files is not None else None
     explicit_single = norm_rels is not None and len(norm_rels) == 1
@@ -1210,15 +1227,30 @@ def _inline_readonly_prompt(prompt, root, rel_files=None, *, exclude_agent_instr
             path.resolve().relative_to(root)
             if _is_link(path) or any(_is_link(parent) for parent in path.parents if parent != root and root in parent.parents):
                 raise ValueError('linked source')
-            if path.stat().st_size > cap:
-                omitted.append(rel)
-                cap_omitted_count += 1
-                continue
-            text = path.read_text(encoding='utf-8')
-            if '\0' in text:
-                raise ValueError('binary source')
-            numbered = '\n'.join(f'{index}: {line}' for index, line in enumerate(text.splitlines(), 1))
-            block = f'=== FILE: {rel} ===\n{numbered}\n\n'
+            line_range = _lookup_inline_line_range(file_line_ranges, rel)
+            if line_range is not None:
+                start_ln, end_ln = line_range
+                sliced_lines = []
+                with path.open('r', encoding='utf-8') as fh:
+                    for lineno, raw_line in enumerate(fh, 1):
+                        if '\0' in raw_line:
+                            raise ValueError('binary source')
+                        if lineno > end_ln:
+                            break
+                        if lineno >= start_ln:
+                            sliced_lines.append(f'{lineno}: {raw_line.rstrip(chr(10)).rstrip(chr(13))}')
+                numbered = '\n'.join(sliced_lines)
+                block = f'=== FILE: {rel} (lines {start_ln}-{end_ln}) ===\n{numbered}\n\n'
+            else:
+                if path.stat().st_size > cap:
+                    omitted.append(rel)
+                    cap_omitted_count += 1
+                    continue
+                text = path.read_text(encoding='utf-8')
+                if '\0' in text:
+                    raise ValueError('binary source')
+                numbered = '\n'.join(f'{index}: {line}' for index, line in enumerate(text.splitlines(), 1))
+                block = f'=== FILE: {rel} ===\n{numbered}\n\n'
             block_size = len(block.encode('utf-8'))
             if size + block_size > cap:
                 omitted.append(rel)
@@ -1830,7 +1862,7 @@ def _turn_made_model_progress(prefix, raw_out, events, raw_file_text=''):
 def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, timeout_sec=600,
                   agent='readonly-collaborator', stage_files=None, effort=None, retry_quota=False,
                   *, profile=None, batch=None, receipt=None, clean_room=False, isolation='', inline_readonly=None,
-                  ephemeral=False, plan_dir=None, resume=None, write_scope=()):
+                  ephemeral=False, plan_dir=None, resume=None, write_scope=(), file_line_ranges=None, caller=None):
     wall_start = time.monotonic()
     wall_deadline = wall_start + timeout_sec
     hd = _headless_tunables()
@@ -1888,7 +1920,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
         store_id = _safe_state_id(resume['session_store_id']) if resume and resume.get('session_store_id') else uuid.uuid4().hex
         if needs_stage and persist:
             # 续接时先持会话锁再重建同一路径，满足会话对工作目录的校验并防并发冲突。
-            resolved_plan = resolve_dispatch_plan_dir(plan_dir)
+            resolved_plan = resolve_dispatch_plan_dir(plan_dir, caller=caller)
             cleanup.enter_context(_directory_file_lock(resolved_plan / 'headless_sessions', f'stage_{store_id}', '无头会话暂存'))
             temp_path = Path(temp_parent or tempfile.gettempdir()) / f'cae-harness-{store_id}'
             if temp_path.exists() and not _is_link(temp_path):
@@ -1990,7 +2022,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
         isolated = home is not None and home.is_relative_to(temp_path)
         archive = None
         if isolated and persist:
-            archive = resolve_dispatch_plan_dir(plan_dir) / 'headless_sessions' / prefix / store_id
+            archive = resolve_dispatch_plan_dir(plan_dir, caller=caller) / 'headless_sessions' / prefix / store_id
             if any(os.path.lexists(p) and _is_link(p) for p in (archive, *archive.parents)):
                 raise HarnessError('会话归档路径不能经过链接')
             cleanup.enter_context(_directory_file_lock(archive.parent, store_id, '无头会话归档'))
@@ -2321,8 +2353,11 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             if readonly and (inline_readonly is True or (inline_readonly is None and clean_room)):
                 inline_summary = {}
                 prompt = _inline_readonly_prompt(prompt, exec_dir, stage_files, exclude_agent_instructions=clean_room,
-                                                 included=inlined, summary=inline_summary, prefix=prefix)
+                                                 included=inlined, summary=inline_summary, prefix=prefix,
+                                                 file_line_ranges=file_line_ranges)
                 receipt['inline_readonly_summary'] = inline_summary
+                if isinstance(file_line_ranges, dict) and file_line_ranges:
+                    receipt['file_line_ranges'] = {str(k): list(v) for k, v in file_line_ranges.items()}
             if prefix == 'codex' and _is_appcontainer_or_interop_codex(info) and not clean_room and not resume:
                 if readonly:
                     prompt += (

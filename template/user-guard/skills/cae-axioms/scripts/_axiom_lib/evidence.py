@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .contract import (
+    BUILTIN_META_LEAN_MODULES,
     PROBE_ROLES,
     GateError,
     _NONINTERACTIVE_ENV,
@@ -92,6 +93,63 @@ def _anchor_project_file(
     rel = resolved.relative_to(root_resolved).as_posix()
     raw_bytes = resolved.read_bytes()
     return resolved, rel, compute_bytes_hashes(raw_bytes, resolved, force_raw=force_raw), raw_bytes
+
+
+def _verify_exhaustive_domain_stdout(
+    stdout_text: str,
+    expected_elements: List[str],
+    expected_domain_sha256: str,
+    context_label: str,
+) -> List[str]:
+    """核对 exhaustive_domain 探针实跑 stdout 输出的结构化已验证元素集，禁止探针硬编码漏测域文件新增元素。"""
+    parsed_obj: Optional[Dict[str, Any]] = None
+    candidates: List[str] = []
+    stripped = stdout_text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    for raw_line in reversed(stdout_text.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("AXIOM_EXHAUSTIVE_RESULT="):
+            candidates.append(line.split("=", 1)[1].strip())
+        elif line.startswith("{") and line.endswith("}") and "verified_domain" in line:
+            candidates.append(line)
+    for cand in candidates:
+        try:
+            obj = loads_strict_json(cand, label=f"{context_label} 穷举探针输出")
+        except GateError as exc:
+            if exc.code in ("SCHEMA_DUPLICATE_KEY", "SCHEMA_NONSTANDARD_NUMBER"):
+                raise
+            continue
+        if isinstance(obj, dict) and "verified_domain" in obj:
+            parsed_obj = obj
+            break
+    if parsed_obj is None:
+        raise GateError(
+            "PROBE_DOMAIN_COVERAGE_MISMATCH",
+            f"{context_label}: exhaustive_domain 实跑探针必须在 stdout 输出含 verified_domain 数组的 JSON（或 AXIOM_EXHAUSTIVE_RESULT={{...}}）以机械核对逐元素覆盖",
+        )
+    verified_list = strict_str_list(
+        parsed_obj.get("verified_domain"),
+        f"{context_label}.stdout.verified_domain",
+        non_empty=True,
+        allow_none=False,
+    )
+    if parsed_obj.get("domain_sha256") is not None:
+        reported_sha = strict_str(parsed_obj.get("domain_sha256"), f"{context_label}.stdout.domain_sha256")
+        if reported_sha != expected_domain_sha256:
+            raise GateError(
+                "PROBE_DOMAIN_COVERAGE_MISMATCH",
+                f"{context_label}: 探针输出的 domain_sha256({reported_sha}) 与 domain_spec_file({expected_domain_sha256}) 不一致",
+            )
+    missing = sorted(set(expected_elements) - set(verified_list))
+    if missing:
+        raise GateError(
+            "PROBE_DOMAIN_COVERAGE_MISMATCH",
+            f"{context_label}: exhaustive_domain 探针实际执行集合遗漏 domain_spec_file 元素 {missing}",
+        )
+    return sorted(set(verified_list))
 
 
 def _verify_single_witness(
@@ -181,10 +239,14 @@ def _verify_single_witness(
         if witness.get("artifact_binding") is not None:
             artifact_binding = strict_str(witness.get("artifact_binding"), f"{context_label}.artifact_binding")
 
-        is_builtin_meta = bool(lean_audit.get("is_default_dir")) and module == "LogicCore"
         src_path_str = (lean_audit.get("source_paths") or {}).get(module, "")
         src_sha = (lean_audit.get("source_hashes") or {}).get(module, "")
         src_hash_rec = (lean_audit.get("source_hash_records") or {}).get(module) or {}
+        builtin_hashes = set(lean_audit.get("builtin_meta_source_hashes") or ())
+        is_builtin_meta = (
+            module in BUILTIN_META_LEAN_MODULES
+            or (bool(src_sha) and src_sha in builtin_hashes)
+        )
         return {
             "type": "lean_theorem",
             "module": module,
@@ -268,6 +330,9 @@ def _verify_single_witness(
                 if not run_dir.is_relative_to(project_root.resolve()) or not run_dir.is_dir():
                     raise GateError("WITNESS_OUT_OF_SCOPE", f"{context_label}: 探针工作目录非法或越界: {sub_cwd}")
             env = {**os.environ, **_NONINTERACTIVE_ENV}
+            if domain_spec_entry is not None:
+                env["AXIOM_DOMAIN_SPEC_FILE"] = str((project_root / domain_spec_entry["file"]).resolve())
+                env["AXIOM_DOMAIN_SHA256"] = str(domain_spec_entry["domain_sha256"])
             try:
                 proc = subprocess.run(
                     cmd,
@@ -293,6 +358,16 @@ def _verify_single_witness(
                 exp_sub = strict_str(witness.get("expected_output_substring"), f"{context_label}.expected_output_substring", non_empty=False)
             if exp_sub and exp_sub not in proc.stdout:
                 raise GateError("PROBE_OUTPUT_MISMATCH", f"{context_label}: 探针实跑 stdout 未包含预期片段: {exp_sub}")
+            verified_domain: Optional[List[str]] = None
+            verified_domain_sha: Optional[str] = None
+            if probe_role == "exhaustive_domain" and domain_spec_entry is not None:
+                verified_domain = _verify_exhaustive_domain_stdout(
+                    proc.stdout,
+                    domain_spec_entry["domain_elements"],
+                    domain_spec_entry["domain_sha256"],
+                    context_label,
+                )
+                verified_domain_sha = canonical_json_sha256(verified_domain)
             return {
                 "type": "probe_exec",
                 "command": cmd,
@@ -307,6 +382,8 @@ def _verify_single_witness(
                 "target_files": bound_targets,
                 "domain_spec": domain_spec_entry,
                 "exhaustive_domain_size": exhaustive_size,
+                "verified_domain": verified_domain,
+                "verified_domain_sha256": verified_domain_sha,
                 "verification_level": "live_executed",
                 "live_verified": True,
                 "verified": True,
@@ -451,6 +528,11 @@ def rerun_live_probe(witness: Dict[str, Any], project_root: Path) -> Dict[str, A
         if not run_dir.is_relative_to(project_root.resolve()) or not run_dir.is_dir():
             raise GateError("WITNESS_OUT_OF_SCOPE", f"探针工作目录非法或越界: {sub_cwd}")
     env = {**os.environ, **_NONINTERACTIVE_ENV}
+    dom_entry = witness.get("domain_spec") if isinstance(witness.get("domain_spec"), dict) else None
+    if witness.get("probe_role") == "exhaustive_domain" and dom_entry and dom_entry.get("file"):
+        env["AXIOM_DOMAIN_SPEC_FILE"] = str((project_root / str(dom_entry["file"])).resolve())
+        if dom_entry.get("domain_sha256"):
+            env["AXIOM_DOMAIN_SHA256"] = str(dom_entry["domain_sha256"])
     try:
         proc = subprocess.run(
             cmd,
@@ -469,6 +551,13 @@ def rerun_live_probe(witness: Dict[str, Any], project_root: Path) -> Dict[str, A
         raise GateError("PROBE_EXIT_MISMATCH", f"终态重跑探针退出码 {proc.returncode} 与预期 {expected_code} 不符")
     if exp_sub and exp_sub not in proc.stdout:
         raise GateError("PROBE_OUTPUT_MISMATCH", f"终态重跑探针未输出预期片段: {exp_sub}")
+    if witness.get("probe_role") == "exhaustive_domain" and dom_entry:
+        _verify_exhaustive_domain_stdout(
+            proc.stdout,
+            list(dom_entry.get("domain_elements") or []),
+            str(dom_entry.get("domain_sha256") or ""),
+            "rerun_live_probe",
+        )
     return {
         "command": cmd,
         "exit_code": proc.returncode,

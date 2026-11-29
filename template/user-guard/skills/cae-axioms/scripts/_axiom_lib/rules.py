@@ -13,6 +13,7 @@ from .contract import (
     ENCODING_REGIMES,
     ENTROPY_SIGN_CONVENTIONS,
     EXIT_KINDS,
+    IV1_MODES,
     LEGACY_ROLE_ALIASES,
     NON_FORMALIZED_ZONES,
     OBJECTIVE_ROLES,
@@ -312,7 +313,10 @@ def _evaluate_s2_symmetry_jump(
     if state_dim is not None or jump_eqs is not None:
         sd = strict_int(state_dim, "S2_SYMMETRY_JUMP.state_dim", min_value=1)
         je = strict_int(jump_eqs, "S2_SYMMETRY_JUMP.independent_jump_relations", min_value=0)
-        if je > sd and not extra_compat:
+        # 层 1.5 二.A.2：间断处含波后状态 u_R (m 维) 与间断速度 s 共 m+1 个未知量；
+        # 单凭方程数达 m+1 不必推矛盾（如标量 Burgers 恰定特解），仅严格超过 m+1 且未证相容时由计数判超定，
+        # m+1 方程在目标跳跃域上代数不相容时须通过 overdetermined_jump_conflict 显式报告。
+        if je > sd + 1 and not extra_compat:
             issues.append(_mk_issue(
                 "UNSAT",
                 "OVERDETERMINED_JUMP",
@@ -358,6 +362,7 @@ def _evaluate_s3_closure_constraint(
         raise GateError("MISSING_CONSTRAINTS", "S3_CLOSURE_CONSTRAINT 必须提供非空 declared_constraints 列表")
 
     active_prototypes: Set[str] = set()
+    iv1_conflict_items: List[str] = []
     s3_constraint_roles: Dict[str, str] = {}
     allowed_roles_desc = sorted(OBJECTIVE_ROLES | COGNITIVE_ROLES)
     for idx, item in enumerate(constraints, 1):
@@ -365,11 +370,16 @@ def _evaluate_s3_closure_constraint(
             raise GateError("SCHEMA_TYPE_ERROR", f"declared_constraints[{idx}] 必须为对象")
         reject_unknown_fields(
             item,
-            ("name", "prototype", "objective_role", "witnesses", "standard_claims", "claimed_as_axiom_standard", "norm_equiv_witnesses", "note"),
+            ("name", "prototype", "iv1_mode", "objective_role", "witnesses", "standard_claims", "claimed_as_axiom_standard", "norm_equiv_witnesses", "note"),
             f"declared_constraints[{idx}]",
         )
         cname = strict_str(item.get("name"), f"declared_constraints[{idx}].name")
         proto = strict_str(item.get("prototype"), f"declared_constraints[{idx}].prototype", allowed=CONSTRAINT_PROTOTYPES)
+        iv1_mode: Optional[str] = None
+        if item.get("iv1_mode") is not None:
+            if proto != "IV.1":
+                raise GateError("SCHEMA_VALUE_ERROR", f"declared_constraints[{idx}].iv1_mode 仅允许用于原型 IV.1")
+            iv1_mode = strict_str(item.get("iv1_mode"), f"declared_constraints[{idx}].iv1_mode", allowed=IV1_MODES)
         raw_role = strict_str(item.get("objective_role"), f"declared_constraints[{idx}].objective_role")
         role = _normalize_objective_role(raw_role)
         if role is None:
@@ -384,6 +394,11 @@ def _evaluate_s3_closure_constraint(
         )
         extra_witnesses.extend(item_w)
         active_prototypes.add(proto)
+        if proto == "IV.1":
+            eff_iv1_mode = iv1_mode or "universal_average_closure"
+            # 层 1.5 2B.1 / 三.3：仅当显式声明 linear_projection_in_image（M ⊆ Im(Π)）且具非空客观见证时相容
+            if eff_iv1_mode != "linear_projection_in_image" or not item_w:
+                iv1_conflict_items.append(cname)
 
         claims: Set[str] = set()
         if item.get("standard_claims") is not None:
@@ -439,7 +454,7 @@ def _evaluate_s3_closure_constraint(
                 )
                 extra_witnesses.extend(nw)
 
-    if "IV.1" in active_prototypes:
+    if iv1_conflict_items:
         if "II" in active_prototypes:
             issues.append(_mk_issue(
                 "UNSAT",
@@ -646,7 +661,8 @@ def _evaluate_review_exit_block(
             all_aw_verified = all(w.get("verified") is True for w in aw)
             actual_state_accepted_verified = all_aw_verified and bool(aw)
 
-            # B07 + 队列 B 一.5 绑定：充分证书证明载体必须由 acceptance_witnesses（aw）本体承载，且 exhaustive_domain 须覆盖 claimed_domain
+            # B07 + 队列 B 一.5 绑定：充分证书证明载体必须由 acceptance_witnesses（aw）本体承载，
+            # 且 exhaustive_domain 须实跑输出逐元素覆盖集并覆盖 claimed_domain
             exhaustive_probes = [
                 w for w in aw
                 if w.get("type") == "probe_exec"
@@ -655,6 +671,8 @@ def _evaluate_review_exit_block(
                 and isinstance(w.get("domain_spec"), dict)
                 and isinstance(w["domain_spec"].get("domain_elements"), list)
                 and bool(w["domain_spec"]["domain_elements"])
+                and isinstance(w.get("verified_domain"), list)
+                and set(w["domain_spec"]["domain_elements"]).issubset(set(w["verified_domain"]))
             ]
             has_exhaustive_probe = bool(exhaustive_probes)
             claimed_set = set(claimed_dom)
@@ -664,7 +682,7 @@ def _evaluate_review_exit_block(
                     return sorted(claimed_set)
                 best_uncovered: Optional[List[str]] = None
                 for pw in exhaustive_probes:
-                    covered = set(pw["domain_spec"]["domain_elements"])
+                    covered = set(pw["domain_spec"]["domain_elements"]) & set(pw["verified_domain"])
                     diff = sorted(claimed_set - covered)
                     if not diff:
                         return []
@@ -677,7 +695,7 @@ def _evaluate_review_exit_block(
                 and w.get("verified") is True
                 and w.get("verification_level") == "kernel_compiled"
                 and (not w.get("is_builtin_meta_module"))
-                and (bool(w.get("artifact_files")) or bool(w.get("artifact_binding")))
+                and bool(w.get("artifact_files"))
                 for w in aw
             )
             has_builtin_meta_in_aw = any(
@@ -690,7 +708,7 @@ def _evaluate_review_exit_block(
                     issues.append(_mk_issue(
                         "VV_FAILED",
                         "UNBOUND_META_THEOREM",
-                        f"{stage_label} 申报 artifact_bound_lean 充分证书，acceptance_witnesses 必须全部为经真内核编译且绑定被审工件的项目专属 Lean 见证（严禁混入内置 LogicCore.lean 元定理或跨用途借证）",
+                        f"{stage_label} 申报 artifact_bound_lean 充分证书，acceptance_witnesses 必须全部为经真内核编译且绑定 artifact_files 文件哈希的项目专属 Lean 见证（严禁混入内置元定理骨架或仅写空口 artifact_binding 字符串）",
                     ))
                 else:
                     sufficient_cert_kind = "artifact_bound_lean"
@@ -699,7 +717,7 @@ def _evaluate_review_exit_block(
                     issues.append(_mk_issue(
                         "VV_FAILED",
                         "MISSING_EXHAUSTIVE_DOMAIN_WITNESS",
-                        f"{stage_label} 申报 exhaustive_domain 充分证书，acceptance_witnesses 中缺少实跑通过且绑定 domain_spec_file 哈希的穷举探针（禁止从其他槽位借证）",
+                        f"{stage_label} 申报 exhaustive_domain 充分证书，acceptance_witnesses 中缺少实跑通过且经逐元素覆盖校验的穷举探针（禁止从其他槽位借证）",
                     ))
                 elif not claimed_dom:
                     issues.append(_mk_issue(
@@ -717,6 +735,9 @@ def _evaluate_review_exit_block(
                         ))
                     else:
                         sufficient_cert_kind = "exhaustive_domain"
+            elif declared_cert_kind == "finite_probe_only":
+                sufficient_cert_kind = "finite_probe_only"
+                falsification_survived_only = True
             else:
                 if has_artifact_bound_lean and not has_builtin_meta_in_aw:
                     sufficient_cert_kind = "artifact_bound_lean"
@@ -1354,6 +1375,23 @@ def _evaluate_s4_local_spectral_vv(
         )
         extra_witnesses.extend(rw)
 
+    pos_audit = payload.get("positive_inference_audit")
+    pos_audit_all_true = False
+    if pos_audit is not None:
+        if not isinstance(pos_audit, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", "positive_inference_audit 必须为对象")
+        reject_unknown_fields(pos_audit, ("premise_observation_satisfiable", "observation_non_idle", "dependency_chain_free_of_H", "note"), "positive_inference_audit")
+        p_sat = strict_bool(pos_audit.get("premise_observation_satisfiable"), "positive_inference_audit.premise_observation_satisfiable")
+        o_non_idle = strict_bool(pos_audit.get("observation_non_idle"), "positive_inference_audit.observation_non_idle")
+        dep_free = strict_bool(pos_audit.get("dependency_chain_free_of_H"), "positive_inference_audit.dependency_chain_free_of_H")
+        if not p_sat:
+            issues.append(_mk_issue("VV_FAILED", "VACUOUS_PREDICTION_AGREEMENT", "S4 违反三.4：A ∪ {H, o_act} 不可满足，存在空真预测相合"))
+        if not o_non_idle:
+            issues.append(_mk_issue("VV_FAILED", "IDLE_OBSERVATION_CLAIM", "S4 违反三.4：背景前提已蕴含 H（A ⊨ H），本次观测属闲置观测"))
+        if not dep_free:
+            issues.append(_mk_issue("VV_FAILED", "CIRCULAR_CONFIRMATION", "S4 违反三.4：辅助前提或实测陈述的取得/解释依赖链含待检假说 H，退化为循环论证"))
+        pos_audit_all_true = p_sat and o_non_idle and dep_free
+
     exit_issues, exit_witnesses, exit_meta = _evaluate_review_exit_block(
         payload,
         project_root,
@@ -1364,6 +1402,13 @@ def _evaluate_s4_local_spectral_vv(
     )
     issues.extend(exit_issues)
     extra_witnesses.extend(exit_witnesses)
+
+    if val_status == "passed" and exit_meta["t_assertion_eligible"] is True and pos_audit is None:
+        issues.append(_mk_issue(
+            "VV_FAILED",
+            "MISSING_POSITIVE_INFERENCE_AUDIT",
+            "S4 违反三.4：独立确认通过且申报正向充分证书（冲击 VERIFIED_T_ASSERTED）时，必须提供完整的 positive_inference_audit（非空真、非闲置、非循环）",
+        ))
 
     if strict_bool(payload.get("is_surrogate_or_rom"), "S4_LOCAL_SPECTRAL_VV.is_surrogate_or_rom", default=False):
         if payload.get("strong_classical_baseline") is None or not strict_str(payload.get("strong_classical_baseline"), "strong_classical_baseline", non_empty=False):
@@ -1387,6 +1432,7 @@ def _evaluate_s4_local_spectral_vv(
         ver_status == "passed"
         and val_status == "passed"
         and exit_meta["t_assertion_eligible"] is True
+        and pos_audit_all_true
     )
     meta = {
         **exit_meta,

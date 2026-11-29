@@ -41,8 +41,30 @@ from .lean_gate import audit_lean_suite
 from .rules import _STAGE_EVALUATORS, _validate_non_formalized_zones
 
 
+def _detect_neutral_caller(explicit: str = "") -> str:
+    """中性识别发起客户端，绝不在未知宿主下默认偏向任一单端。"""
+    import os
+    raw = str(explicit or "").strip().lower()
+    raw = {"cc": "claude", "agy": "antigravity"}.get(raw, raw)
+    if raw in ("antigravity", "codex", "claude", "dsh"):
+        return raw
+    env_caller = os.environ.get("CAE_HARNESS_CALLER", "").strip().lower()
+    env_caller = {"cc": "claude", "agy": "antigravity"}.get(env_caller, env_caller)
+    if env_caller in ("antigravity", "codex", "claude", "dsh"):
+        return env_caller
+    if any(os.environ.get(k, "").strip() for k in ("CODEX_THREAD_ID", "CODEX_CI")):
+        return "codex"
+    if any(os.environ.get(k, "").strip() for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_SESSION_ID")):
+        return "claude"
+    if any(os.environ.get(k, "").strip() for k in ("DSH_SESSION_ID", "DSH_PROFILE")):
+        return "dsh"
+    if any(os.environ.get(k, "").strip() for k in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "AGY_CONVERSATION_ID", "ANTIGRAVITY_APP_DATA_DIR")):
+        return "antigravity"
+    return ""
+
+
 def _capture_git_baseline(project_root: Path) -> Dict[str, Any]:
-    """记录 init 时的基线 Git HEAD 与树哈希（非 Git 目录优雅留空）。"""
+    """记录 init 时的基线 Git HEAD、树哈希及本地标签同步态（非 Git 目录优雅留空）。"""
     try:
         head = subprocess.check_output(
             ["git", "rev-parse", "HEAD"],
@@ -58,9 +80,49 @@ def _capture_git_baseline(project_root: Path) -> Dict[str, Any]:
             text=True,
             timeout=5,
         ).strip()
-        return {"is_git_repo": True, "head_commit": head, "tree_sha": tree}
+        head_tags: List[str] = []
+        latest_tag: Optional[str] = None
+        commits_since_latest_tag: Optional[int] = None
+        try:
+            ht_out = subprocess.check_output(
+                ["git", "tag", "--points-at", "HEAD"],
+                cwd=str(project_root), stderr=subprocess.DEVNULL, text=True, timeout=5,
+            )
+            head_tags = [ln.strip() for ln in ht_out.splitlines() if ln.strip()]
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            lt_out = subprocess.check_output(
+                ["git", "describe", "--tags", "--abbrev=0"],
+                cwd=str(project_root), stderr=subprocess.DEVNULL, text=True, timeout=5,
+            ).strip()
+            if lt_out:
+                latest_tag = lt_out
+                cnt_out = subprocess.check_output(
+                    ["git", "rev-list", "--count", f"{latest_tag}..HEAD"],
+                    cwd=str(project_root), stderr=subprocess.DEVNULL, text=True, timeout=5,
+                ).strip()
+                if cnt_out.isdigit():
+                    commits_since_latest_tag = int(cnt_out)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return {
+            "is_git_repo": True,
+            "head_commit": head,
+            "tree_sha": tree,
+            "head_tags": head_tags,
+            "latest_tag": latest_tag,
+            "commits_since_latest_tag": commits_since_latest_tag,
+        }
     except (OSError, subprocess.SubprocessError):
-        return {"is_git_repo": False, "head_commit": None, "tree_sha": None}
+        return {
+            "is_git_repo": False,
+            "head_commit": None,
+            "tree_sha": None,
+            "head_tags": [],
+            "latest_tag": None,
+            "commits_since_latest_tag": None,
+        }
 
 
 def _append_conflict_history(case_doc: Dict[str, Any], stage: str, structured_issues: List[Dict[str, str]]) -> None:
@@ -350,6 +412,10 @@ def reconcile_case_freshness(
             cert_drifts.append("gate_sha256_mismatch")
         if cert.get("lean_driver_sha256") != cur_code_shas["lean_driver_sha256"]:
             cert_drifts.append("lean_driver_sha256_mismatch")
+        if cert.get("case_head_digest"):
+            cur_last_digest = str((records.get(stages[-1]) or {}).get("stage_digest") or "")
+            if cert.get("case_head_digest") != cur_last_digest:
+                cert_drifts.append("case_head_digest_mismatch")
         if cert_drifts:
             cert["status"] = "STALE_INVALIDATED"
             cert["stale_reason"] = "REPLAY_CERT_STALE"
@@ -476,6 +542,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             "created_at": now,
             "updated_at": now,
             "project_root": str(project_root),
+            "initiator_caller": _detect_neutral_caller(getattr(args, "caller", "") or ""),
             "init_baseline": _capture_git_baseline(project_root),
             "gate_sha256": code_shas["gate_sha256"],
             "lean_driver_sha256": code_shas["lean_driver_sha256"],
@@ -1078,9 +1145,16 @@ def cmd_resolve(args: argparse.Namespace) -> int:
 
 
 _FEEDBACK_SENSITIVE_PATTERNS = (
-    ("宿主机用户路径", re.compile(r"(?i)[A-Z]:\\Users\\[^\\\s]+")),
-    ("POSIX用户路径", re.compile(r"/(?:Users|home)/[^/\s]+")),
-    ("私网或回环IP", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.0\.0\.1)\b")),
+    ("宿主机用户路径", re.compile(r"(?i)[A-Z]:[/\\]Users[/\\][^/\\\s]+")),
+    ("POSIX用户路径", re.compile(r"(?i)/(?:Users|home)/[^/\s]+")),
+    (
+        "私网或回环IP",
+        re.compile(
+            r"(?i)(?:\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
+            r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
+            r"|(?<![0-9a-f:])(?:::1|(?:fc|fd)[0-9a-f]{2}:[0-9a-f:]+|fe80:[0-9a-f:]+)(?![0-9a-f:]))"
+        ),
+    ),
 )
 
 _LAYER1_PHYSICS_POLLUTION_RE = re.compile(
@@ -1334,6 +1408,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             or cert.get("artifacts_union_sha256") != cur_artifacts_hash
             or cert.get("gate_sha256") != cur_code_shas["gate_sha256"]
             or cert.get("lean_driver_sha256") != cur_code_shas["lean_driver_sha256"]
+            or (cert.get("case_head_digest") and cert.get("case_head_digest") != str((records.get(stages[-1]) or {}).get("stage_digest") or ""))
         ):
             raise GateError(
                 "CASE_NOT_VERIFIED",
@@ -1377,11 +1452,12 @@ def cmd_report(args: argparse.Namespace) -> int:
         md_dest = _atomic_write_text(md_target, md_text)
         md_path_str = str(md_dest)
 
-    print(json.dumps({
+    report_payload: Dict[str, Any] = {
         "ok": lean_audit["ok"],
         "schema_version": SCHEMA_VERSION,
         "profile": profile,
         "case_file": str(case_path),
+        "initiator_caller": case_doc.get("initiator_caller") or "",
         "current_state": cur_state,
         "verification_level": case_doc.get("verification_level"),
         "t_assertion_level": case_doc.get("t_assertion_level"),
@@ -1396,5 +1472,10 @@ def cmd_report(args: argparse.Namespace) -> int:
         "lean_compiler_version": lean_audit["lean_compiler"].get("version"),
         "output_md": md_path_str,
         "feedback_count": len(case_doc.get("evolution_feedback") or []),
-    }, ensure_ascii=False, indent=2))
+    }
+    if require_verified and cur_state == "VERIFIED_NO_T":
+        report_payload["t_assertion_notice"] = (
+            "当前处于 VERIFIED_NO_T（不含目标 T 正向断言；若需确认正向覆盖或发布完备性，请改用 --require-t-asserted）。"
+        )
+    print(json.dumps(report_payload, ensure_ascii=False, indent=2))
     return 0 if lean_audit["ok"] else 2

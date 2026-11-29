@@ -2,29 +2,53 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.0.1] - 2026-11-29
+
+基于双端（原生 `/swarm` 7 路并行 + 外部跨端独立对抗审查）全仓与 GitHub 线上网页交叉只读审计，完成队列 A/B 元层演进归集、13 项阻断级安全/状态机/调度/测试缺陷修复、4 张 SVG 几何渲染修复与文档口径校准：
+
+- **公理引擎与 Lean 4 安全、数学规则及净室协议加固（`template/user-guard/skills/cae-axioms/{lean/LogicCore.lean,scripts/_axiom_lib/*,SKILL.md}`、`tests/test_axioms_offline.py`）**：
+  - **Lean 4 静态预检防绕过**：重写 `_strip_lean_comments_and_strings`，正确解析原始字符串 `r#*"..."#*`（不解析内部反斜杠且未闭合 fail-closed）与插值字符串 `<ident>!"..."`（保留 `{...}` 内嵌代码），并新增拦截 `macro_rules`、`elab_rules` 与 `#reduce`，堵死原始/插值字符串绕过预检并在编译期执行 `#eval` 的高危漏洞。
+  - **净室导包与盲审防泄密**：`export-packet` 与 `verify-replay` 在计算受跟踪文件树摘要时统一排除案卷自身（受 Git 跟踪案卷不再因导包回写触发 `REPLAY_FILE_TREE_DRIFT`）并消除同文件二次读盘窗口；`_expected_blind_assertions_template` 改为固定分支无关模板，杜绝向净室复演方泄露作者退出与证书分支；`verify-replay` 兼容还原 `cae_harness --output` 默认脱敏的 `<HOME>`/`<TEMP>` 路径前缀，并补齐 `feedback` 大小写路径与 IPv6/回环段脱敏正则。
+  - **数学规则与充分证书对齐法典**：对齐层 1.5 `二.A.2` 与 `2B.1`，`S2` 仅对严格超定（`independent_jump_relations > state_dim + 1`）或显式 `overdetermined_jump_conflict` 判 `UNSAT`（不误锁标量 Burgers 等 $m+1$ 恰定相容例）；`S3` 为原型 `IV.1` 增加可选 `iv1_mode`（缺省保守拦截，仅显式声明 `linear_projection_in_image` 且具实证见证时放行象空间内投影相容例）。`exhaustive_domain` 实跑探针强制输出结构化 `verified_domain` 清单逐元素覆盖 `domain_spec_file`（探针与终态重跑双向校验）；`artifact_bound_lean` 将四份内置骨架全数标为元模块、强制绑定 `artifact_files` 文件哈希、盲包透传 `artifact_binding`，且尊重显式保守声明 `finite_probe_only`。
+  - **公理状态机元层演进与纯核 Lean 4 补齐（含 `16285a0` 归集）**：在 `L2_CONSTRAINT_ROLE` / `S3_CLOSURE_CONSTRAINT` 落地 `quantifier_scopes`（第一层 `零.1` 与 `一.5`）、`NON_FORMALIZED_ZONES` 双档隔离、`L1` DAG 单调传染与孤立 `inherited_failure` 校验、`HALT_VV_CONFLICT` 纳入 `LOCKED_HISTORY_STATES` 及出边、`三.4` `positive_inference_audit` 条件收紧、自定义 `--lean-dir` 非 `4.36.x` 诚实跳过提示、`_harness/reconcile.py` 表头补齐完整 32 位 `run_id`，以及 `LogicCore.lean` 4 条零公理 `一.5` 纯核定理（40 → 44 条，经 WSL2 Lean `4.36.0` 真内核重放更新黄金签名）。
+- **跨端调度器按行分片、净室隔离与多轮 `batch gate` 修复（`template/user-guard/skills/cae-harness/scripts/_harness/{read_plan,engines,dispatch,config}.py`、`tests/test_harness_offline.py`）**：
+  - **按行分片全链保真**：`read-plan --emit-spec` 保留公开字段 `file_line_ranges`；`_inline_readonly_prompt` 按行段流式切片并带真实行号内联超大文件（不再按整文件体积直接丢弃）；`build_cross_check_report` 对跨多片拆分的 `(file, engine)` 优先暴露失败/超时并标记 `partial_delivered`，杜绝首片成功掩盖后片超时。
+  - **隔离过滤与边缘健壮性**：`build_read_plan` 将 `clean_room` 传入 `_resolve_read_plan_engines` 严格排除不兼容端且无可用后端直接报错，兜底分支同步保留 `isolation='clean_room'`；`plan --approve-ticket --override-json` 覆写 `role:*` 时保留 `isolation` 过滤；`cross-check` 遇缺失 `engine` 回执安全降级不抛错；`invoke_engine` 透传 `caller` 保持会话归档按调用端隔离。
+  - **多轮 `batch kind=gate` 三缺陷修复**：修复多轮 Token 累计死代码（按 `usage_source`/`total_tokens` 跨轮累加）、每轮工人执行前刷新快照防首轮 `verify_cmd` 产物误判 `scope_violation`，并将 CLI `--max-rounds` 修正为优先覆写 `stream.max_rounds`。
+- **钩子、安装器、自更新守卫与测试可信度加固（`template/user-guard/hooks/{uguard_hook,status_guard,user_words}.py`、`install.py`、`fleet_state.py`、`ccswitch_admin.py`、`tests/`）**：
+  - 修复 `uguard_hook.py` `Stop` 事件双路 `systemMessage` 合并丢消息缺陷；加固 `status_guard.py` 外部写入续租在缺 `call_id` 路径必须校验目标文件名特征；在 `install.py`、`user_words.py`、`_harness/config.py` 与 `ccswitch_admin.py` 四处统一加固 `hook_safety` 合并（忽略非字典覆盖，拒绝 `bool`/`NaN`/`Inf`/`<=0` 并夹紧下限）。
+  - 修复 `install.py` DSH 同时命中硬钩子与主版本跃迁时 `elif` 吞信号问题；`fleet_state.py` 门禁兼容开启 `doc_hygiene=True` 并补齐目录级软链/重解析点校验；`ccswitch_admin.py` 补齐 `CAE_FLEET_PROFILE_LOCAL` 支持。
+  - 消灭 6 处软链安全测试在无权限 Windows 上的静默 PASS（补齐 `Path.lstat` 重解析点回退）、修复 `07-N5` 与 Gate C 2 处测试假覆盖、收紧宽泛断言，并新增 **6 张 SVG 几何防溢框/防穿字/防断连回归测试**与 **`plugin.json` / `CHANGELOG.md` 版本一致性测试**。
+- **去单一宿主默认偏置、发版标签闭环与公理机器深度加固（`dispatch.py`、`catalog.py`、`reconcile.py`、`grounding.py`、`user_words.py`、`uguard_hook.py`、`fleet_state.py`、`cae-axioms`、`.github/workflows/ci.yml`、`CITATION.cff`、`docs/assets/*.svg`）**：
+  - **去 AGY 默认化与跨端路由对等**：`dispatch.py` 未知调用端不再静默落盘 `.gemini`（优先按脚本安装根识别，中性回落 `~/.cae-harness/state/dispatch_plans`）并在 `_save_plan`/`_supersede_prior_pending_tickets` 透传 `caller`；`user_words.py` 新增 `detect_hook_client`，四钩子默认 `--client auto` 按环境/路径/载荷识别宿主，`candidate_dispatch_plan_dirs` 不再向 Codex/Claude 会话跨宿主追加 `.gemini` 票据目录；`catalog.py` 补齐“发起/派发/启动”点名动词；`docs/workflow-guide.md` 与 `cae-harness/SKILL.md` 将四端 `$HARNESS` 示例对等注释；`ci.yml` 新增四端 `capability_matrix` 与 `all_aligned` 平等断言。
+  - **Git 标签 / Release / Zenodo / 网页机械闭环**：`CITATION.cff` 补齐 `version` 与 `date-released`；`grounding.py` 与 `fleet_state.py` 均新增 `plugin.json`/`CHANGELOG.md`/`CITATION.cff` 三方版本一致校验及本地 `release_sync` 标签滞后提醒；`ci.yml` 增加 `V*`/`v*` 标签触发与版本一致性门禁；全局规则 `R3.1.4`、`AGENTS.md` 与 `fleet-evolve/SKILL.md` 明确推送后须主动提醒新建标签、发布 Release 并核对 DOI 与网页。
+  - **`cae-axioms` 五处细缝与不变量补齐**：`S4_LOCAL_SPECTRAL_VV` 补齐与 `L3` 对等的 `positive_inference_audit`；`reconcile.py` 对复演包目录输出 `packet_sha256` 行且 `replay.py` 强校验对账包锚定与票据 `session_id`；`verify-replay --run-lean` 锁存 `manifest_case_head_digest` 与 `case_head_digest` 供 freshness 核验；自定义 `--lean-dir` 拷贝或改名内置骨架仍受源哈希识别阻断 `UNBOUND_META_THEOREM`；`init` 新增中性 `--caller` 与 `head_tags`/`latest_tag` 基线，`report --require-verified` 放行 `VERIFIED_NO_T` 时输出非正向提醒。
+  - **全景图重构与 SVG 机械卫生下沉**：彻底重绘 `user-panorama-overview.svg` 并校准 `subagent-routing-decision.svg`（对称总线、四端并列原生模式、修复 `Claude Code (cc)` 胶囊碰撞与 `106px` 等宽、修复箭头双翼遮挡、修正 Layer 3→2 支撑箭头方向与 Layer 4 独立旁路、修正 Codex `/hooks` 与单装 AGY 无 `clean_room` 矛盾、消除生造词 `定量验测`）；将真实 CSS 字号/加粗、右溢框、兄弟胶囊碰撞与箭头双翼遮挡守卫直接下沉至 `grounding.py --doc-hygiene` 与 `test_v30_contracts_offline.py`。
+- **线上 SVG 渲染修复、首页横滚优化与文档口径对齐（`docs/assets/*.svg`、`README.md`、`AGENTS.md`、`docs/`、`SECURITY.md`、`SKILL.md`）**：
+  - 修复 4 张架构图实测视觉硬伤：`user-panorama-overview.svg` 文字右溢卡片边框与标签偏紧、`architecture-overview.svg` 橙色竖箭穿字、`axiom-machine-architecture.svg` 水平蓝线横穿文字与共享总线悬空断连 `133px`、`user-and-evolution-flow.svg` 绿虚线穿字与灰箭头翼擦字，全部经本机 Chromium 逐图复检零缺陷。
+  - 优化 `README.md` 桌面端表格 2 与目录树代码块宽度消除横向滚动；精确对齐 `PostCompact`/`SessionStart` 分工、Codex `hooks.json` `advisory`/`enforce` 切换字节恒定边界、`agents_spec.json` 契约源定位、Codex 只读代理 `sandbox_mode`、`SECURITY.md` 单入口钩子描述及 `CHANGELOG.md` 历史范围表述。
+
+---
+
 ## [3.0.0] - 2026-11-29
 
-完成四客户端原生共存、三端单入口钩子与安全加固、规则与代理按端因地制宜分发、派工正交轴补全、公共配置去私有化、全套架构图重绘与公理化元更新架构升级：
+完成四客户端原生共存、三端单入口钩子与安全加固、规则与代理按端因地制宜分发、派工正交轴补全、公共配置去私有化、全套架构图重绘与公理化元更新架构升级（对应远端标签 `V3.0.0` 基线及同日队列 A 硬化）：
 
 - **同端原生编排解耦与核心安全加固（`template/user-guard/hooks/{uguard_hook,status_guard,session_context_loader,handoff_gate,reply_repeat_guard,user_words}.py`、`template/user-guard/skills/cae-axioms/scripts/_axiom_lib/replay.py`）**：
   - 将 `cae_harness.py plan` 外置票据收口为仅硬守卫外部无头重负载（`cae_harness_headless`）与裸调无头 CLI（补齐 `agy -p`/`--print`/`--prompt`/`--input-format stream-json` 及 `manage_task(send_input)` 拦截）。同端只读多路子代理、用户显式发起的原生斜杠编排与原生子代理会话直接放行，未获指示可写多路在 AGY/Claude 走宿主 `ask`，Codex `PreToolUse` 按 fail-closed `deny` 拦截并停用续租。
   - 外部写入续租强绑定 `call_id`、`tool_name` 与 `ext_target`，杜绝无关工具成功误激活租约。补齐 AGY `apply_patch` 与 `run_workflow`（含 `call_tool` 与别名追踪）的 R4 写边界检查。
   - 三端有钩子端默认交接策略统一为 `advisory`，手动 `/compact` 独立计数不入自动熔断（Claude 补齐同偏移 `PostCompact` 去重），`/goal` 激活期不启发式强杀。Codex/Claude `Stop` 先核交接再核账单并合并 `systemMessage`，`reply_repeat_guard.py` 跨端 `advisory` 写入各端日志目录并按真实压缩计数核验。
-  - 加固 `cae-axioms` `verify-replay`：要求票据精确绑定当前 `packet_sha256`（杜绝同目录重导新包复用旧票据），并强制校验机械对账账本包含对应 `run_id`；同步在 `_harness/reconcile.py` 表头补全完整 32 位 `run_id` 行以消除跨模块截断契约断层。
-- **公理状态机元层演进与纯核 Lean 4 补齐（`template/user-guard/skills/cae-axioms/{lean/LogicCore.lean,scripts/_axiom_lib/*,SKILL.md}`、`tests/test_axioms_offline.py`）**：
-  - 在 `L2_CONSTRAINT_ROLE`（并兼容开放至 `S3_CLOSURE_CONSTRAINT`）新增可选结构化字段 `quantifier_scopes`（第一层 `零.1` 与 `一.5`），机械拦截全称超域外推、空论域全称空真、存在缺域内具体见证及前置条件剥离；`exhaustive_domain` 严格解析去重 `domain_spec_file` 元素集与基数并机械绑定 `review_exit.claimed_domain`，同时将 `actual_state_in_reachable_domain` 与 `claimed_domain_covers_effective_claim` 纳入净室 `blind_assertions` 比对。
-  - 将 `NON_FORMALIZED_ZONES` 按 `--profile core` 与 `cae` 分档隔离以拦截物理与连续分析词倒灌第一层；在 `L1_ROOT_CONSISTENCY` 落地 `一.9` DAG 不可满足状态单调传染与孤立 `inherited_failure` 校验；将 `HALT_VV_CONFLICT` 纳入 `LOCKED_HISTORY_STATES` 封堵改文件解锁逃逸并开放 `rebase_ontology` 与 `downgrade_claim` 合法出边；条件收紧 `三.4` `positive_inference_audit`（显式填写须三键齐全，冲击 `VERIFIED_T_ASSERTED` 时强制齐备）；补齐自定义 `--lean-dir` 含 `LogicCore.lean` 非 `4.36.x` 版本时的 `golden_signature` 诚实跳过提示。
-  - 在 `LogicCore.lean` 补齐 4 条零公理 `一.5` 纯核定理（40 → 44 条）并经 WSL2 Lean `4.36.0` 真内核重放更新黄金类型签名。
+  - 加固 `cae-axioms` `verify-replay`：要求票据精确绑定当前 `packet_sha256`（杜绝同目录重导新包复用旧票据），并强制校验机械对账账本包含对应 `run_id`。
 - **三端单入口钩子、规则裁剪校验与安装器同步加固（`install.py`、`template/_shared/agents_spec.json`、`template/{user-guard,codex,claude}/`、`fleet_state.py`）**：
-  - 新增三端单入口调度器 `uguard_hook.py`（Antigravity、Codex、Claude Code 每事件 1 个进程；DSH 明确为 `no_lifecycle_hooks` 与 `native_file_sandbox`）。Codex 与 Claude 交接策略落盘至 `hooks/state/handoff/policy.json`，切换模式保持 `hooks.json` 字节恒定以保护 Codex `[hooks.state]` 信任哈希。
-  - 新增 `template/_shared/agents_spec.json` 作为三端只读代理唯一语义源，Claude 只读代理增补 `disallowedTools`、`permissionMode: dontAsk` 与 `maxTurns` 硬化。`install.py` 对 `rules/AGENTS.md` 的 `@client` 条件块执行静态闭合与合法性校验，按端零泄漏裁剪，镜像同步自动保留用户本机 `fleet_profile.local.json`，停止向普通宿主下发 `fleet-evolve` 并按活跃客户端过滤 `read_errors`。
+  - 新增三端单入口调度器 `uguard_hook.py`（Antigravity、Codex、Claude Code 每事件 1 个进程；DSH 明确为 `no_lifecycle_hooks` 与 `native_file_sandbox`）。Codex 与 Claude 交接策略落盘至 `hooks/state/handoff/policy.json`，在 `advisory` 与 `enforce` 间切换保持 `hooks.json` 字节恒定以保护 Codex `[hooks.state]` 信任哈希。
+  - 新增 `template/_shared/agents_spec.json` 作为三端只读代理统一语义契约源，Claude 只读代理增补 `disallowedTools`、`permissionMode: dontAsk` 与 `maxTurns` 硬化。`install.py` 对 `rules/AGENTS.md` 的 `@client` 条件块执行静态闭合与合法性校验，按端零泄漏裁剪，镜像同步自动保留用户本机 `fleet_profile.local.json`，停止向普通宿主下发 `fleet-evolve` 并按活跃客户端过滤 `read_errors`。
   - 扩充 `fleet_state.py` `core_sha256` 校验锁覆盖全部核心脚本、`install.ps1`/`install.sh`、`fleet_state.py`、钩子、规则、代理模板、技能文档、`template/claude/router/` 与 `tests/`。
 - **公共配置解耦、派工正交轴补全与四端元更新探针（`fleet_profile.json`、`ccswitch_admin.py`、`scripts/_harness/{config,engines,dispatch,read_plan,reconcile}.py`）**：
   - 从公共 `fleet_profile.json` 解耦个人私有 CC Switch 卡片与模型覆盖，个人覆写统一移入不进 Git 的同级 `fleet_profile.local.json`（`hook_safety` 只紧不松）；`ccswitch_admin.py` 支持自动深度合并本地覆盖。
   - 自动选路按 `--isolation` 过滤不兼容后端；`audit` 与 `batch` 补齐 `--clean-room`，`batch` 支持 `kind=gate` 多轮返修（`--max-rounds`）；默认票据目录按调用端隔离，原生通道按宿主能力校验，计划卡披露生效隔离与跨端同族独立性提醒。
   - 严格遵循 `cae-axioms` 第一层 `四.3–四.4` 与第二层 `2C.3` 反身隔离红线：`install.py --audit-upgrade` 输出四端四值只读 `capability_matrix`、`evaluated_clients`/`skipped_clients` 及运维阻断（`recommended_actions`）与演进信号（`evolution_signals`）双轨分离。
 - **全套架构图重绘、受众分层文档重写与写作润色（`README.md`、`AGENTS.md`、`docs/`、`docs/assets/*.svg`、`CITATION.cff`、`SKILL.md`）**：
-  - 新增 [docs/assets/user-panorama-overview.svg](docs/assets/user-panorama-overview.svg) 与 [docs/assets/subagent-routing-decision.svg](docs/assets/subagent-routing-decision.svg) 并重绘其余 4 张架构图；整篇重写并按 `cae-writing` 润色全部公开文档与契约文件，消除全部断裂条款引用并全仓零违例通过 `check-grounding --target . --strict --doc-hygiene`。
+  - 新增 [docs/assets/user-panorama-overview.svg](docs/assets/user-panorama-overview.svg) 与 [docs/assets/subagent-routing-decision.svg](docs/assets/subagent-routing-decision.svg) 并重绘其余 4 张架构图；整篇重写并按 `cae-writing` 润色核心公开文档与契约文件（`README.md`、`AGENTS.md`、`docs/`、`template/user-guard/README.md`、`SKILL.md` 与 `CITATION.cff`），消除全部断裂条款引用并全仓零违例通过 `check-grounding --target . --strict --doc-hygiene`。
 
 ---
 

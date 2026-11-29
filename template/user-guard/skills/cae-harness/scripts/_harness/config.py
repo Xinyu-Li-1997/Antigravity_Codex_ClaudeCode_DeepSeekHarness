@@ -137,22 +137,27 @@ def _fleet_profile_path():
 
 
 def _deep_merge_local_overlay(base, overlay):
+    import math
     merged = dict(base)
     for k, v in overlay.items():
         if k == 'schema_version':
             continue
-        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+        if k == 'hook_safety' and isinstance(merged.get(k), dict):
+            if not isinstance(v, dict):
+                continue
             sub = _deep_merge_local_overlay(merged[k], v)
-            if k == 'hook_safety':
-                base_hs = base.get('hook_safety') if isinstance(base.get('hook_safety'), dict) else {}
-                for bound_k in ('max_rss_mib', 'wall_timeout_sec'):
-                    if bound_k in base_hs and bound_k in sub:
-                        try:
-                            if float(sub[bound_k]) > float(base_hs[bound_k]):
-                                sub[bound_k] = base_hs[bound_k]
-                        except (TypeError, ValueError):
-                            sub[bound_k] = base_hs[bound_k]
+            base_hs = base.get('hook_safety') if isinstance(base.get('hook_safety'), dict) else {}
+            for bound_k, floor_val in (('wall_timeout_sec', 3), ('max_rss_mib', 256)):
+                if bound_k in base_hs:
+                    bv, mv = base_hs.get(bound_k), sub.get(bound_k)
+                    if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)):
+                        if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(float(mv)) and float(mv) > 0:
+                            sub[bound_k] = max(floor_val, min(bv, mv))
+                        else:
+                            sub[bound_k] = bv
             merged[k] = sub
+        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_local_overlay(merged[k], v)
         else:
             merged[k] = v
     return merged

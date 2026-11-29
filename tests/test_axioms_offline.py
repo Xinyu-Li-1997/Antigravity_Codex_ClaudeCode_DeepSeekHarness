@@ -592,7 +592,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
                 "symmetry_group": "galilean",
                 "formulation_type": "nonconservative_product",
                 "state_dim": 6,
-                "independent_jump_relations": 7,
+                "independent_jump_relations": 8,
                 "witnesses": tex_wit,
             }), encoding="utf-8")
             rc2, out2 = _run_gate("advance", "--case", str(case2), "--stage", "S2_SYMMETRY_JUMP", "--payload", str(s2_bad))
@@ -1382,19 +1382,30 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             self.assertIn("KERNEL_MISSING_NONEMPTY_WITNESS", c4)
             self.assertIn("DISALLOWED_KERNEL_AXIOM", c4)
 
-            # 07-N5：initialize IO.Process.exit 0 劫持尝试（不触发退出）+ 嵌套块注释 import Init.System.IO（07-N6）
-            d_n5 = base / "n5_init"
-            d_n5.mkdir()
-            (d_n5 / "N5.lean").write_text(
-                "/- outer /- inner -/ -/\n"
-                "import Init.System.IO\n"
+            # 07-N5a：纯 initialize IO.Process.exit 0（无非法 import）真正进入编译与 KernelAudit.lean，不触发退出并报 KERNEL_FORBIDDEN_INIT_OR_CSIMP
+            d_n5a = base / "n5a_init_only"
+            d_n5a.mkdir()
+            (d_n5a / "N5a.lean").write_text(
                 "initialize IO.Process.exit 0\n"
                 "theorem ok_t : True := trivial\n",
                 encoding="utf-8",
             )
-            r5 = audit_lean_suite(d_n5, run_lean=True, allow_static_bypass_for_kernel_test=True)
-            self.assertFalse(r5["ok"], r5)
-            self.assertIn("FORBIDDEN_HEADER_IMPORT", {v["code"] for v in r5["violations"]})
+            r5a = audit_lean_suite(d_n5a, run_lean=True, allow_static_bypass_for_kernel_test=True)
+            self.assertFalse(r5a["ok"], r5a)
+            self.assertIn("KERNEL_FORBIDDEN_INIT_OR_CSIMP", {v["code"] for v in r5a["violations"]})
+
+            # 07-N6：嵌套块注释后紧跟 import Init.System.IO 被 header-batch 提前报 FORBIDDEN_HEADER_IMPORT 短路
+            d_n6 = base / "n6_nested_import"
+            d_n6.mkdir()
+            (d_n6 / "N6.lean").write_text(
+                "/- outer /- inner -/ -/\n"
+                "import Init.System.IO\n"
+                "theorem ok_t : True := trivial\n",
+                encoding="utf-8",
+            )
+            r6 = audit_lean_suite(d_n6, run_lean=True, allow_static_bypass_for_kernel_test=True)
+            self.assertFalse(r6["ok"], r6)
+            self.assertIn("FORBIDDEN_HEADER_IMPORT", {v["code"] for v in r6["violations"]})
 
             # 07-N7：仅靠 native_decide（源码未写 ofReduceBool 字面量）触发非白名单公理 -> DISALLOWED_KERNEL_AXIOM
             d_n7 = base / "n7_nativedec"
@@ -1918,7 +1929,13 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             }]
             live_exhaustive_probe = [{
                 "type": "probe_exec",
-                "command": f'"{sys.executable}" -B -c "import guard; assert all(guard.ok(x) for x in (\'a\', \'b\')); print(\'EXHAUSTIVE_OK\')"',
+                "command": (
+                    f'"{sys.executable}" -B -c "import json, os, guard; '
+                    'dom=json.load(open(os.environ[\'AXIOM_DOMAIN_SPEC_FILE\'], encoding=\'utf-8\'))[\'domain\']; '
+                    'assert all(guard.ok(x) for x in dom); '
+                    'print(\'EXHAUSTIVE_OK\'); '
+                    'print(json.dumps({\'verified_domain\': dom, \'domain_sha256\': os.environ[\'AXIOM_DOMAIN_SHA256\']}))"'
+                ),
                 "execute": True, "expected_exit_code": 0, "expected_output_substring": "EXHAUSTIVE_OK",
                 "probe_role": "exhaustive_domain", "domain_spec_file": "domain_enum.json", "exhaustive_domain_size": 2,
                 "target_files": ["guard.py"],
@@ -2426,7 +2443,13 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             def mk_probe(dom_file: str, dom_size: int) -> list:
                 return [{
                     "type": "probe_exec",
-                    "command": f'"{sys.executable}" -B -c "import guard; assert all(guard.ok(x) for x in (\'a\', \'b\')); print(\'EXH_OK\')"',
+                    "command": (
+                        f'"{sys.executable}" -B -c "import json, os, guard; '
+                        'dom=json.load(open(os.environ[\'AXIOM_DOMAIN_SPEC_FILE\'], encoding=\'utf-8\'))[\'domain\']; '
+                        'assert all(guard.ok(x) for x in dom); '
+                        'print(\'EXH_OK\'); '
+                        'print(json.dumps({\'verified_domain\': dom, \'domain_sha256\': os.environ[\'AXIOM_DOMAIN_SHA256\']}))"'
+                    ),
                     "execute": True,
                     "expected_exit_code": 0,
                     "expected_output_substring": "EXH_OK",
@@ -2831,6 +2854,329 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             )
             self.assertEqual(g_custom_match["status"], "verified")
             self.assertTrue(g_custom_match["checked"])
+
+    def test_16_audit_hardening_and_negative_branches(self) -> None:
+        """v3.0.1 跨端对抗审查全量加固：Lean 原始/插值字符串预检、S2/S3 相容边界、穷举探针对账、仓内案卷导包不自毁、盲审模板无泄密、artifact_bound_lean 与核心负例。"""
+        scripts_dir = str(GATE_SCRIPT.parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from _axiom_lib.lean_gate import _evaluate_kernel_audit_modules, audit_lean_suite
+        from _axiom_lib import contract as ax_contract
+
+        with tempfile.TemporaryDirectory(prefix="axioms-v301-") as tmp:
+            root = Path(tmp).resolve()
+
+            # 16a: Lean 静态预检拦住原始字符串 r#"\"# 逃逸、插值字符串 s!"{by native_decide}"、macro_rules/elab_rules/#reduce
+            d_raw = root / "lean_raw_escape"
+            d_raw.mkdir()
+            (d_raw / "RawEscape.lean").write_text(
+                'def s : String := r#"\\"#\n'
+                "set_option debug.skipKernelTC true\n"
+                '#eval IO.println "EXEC_DURING_COMPILE"\n'
+                '-- "\n'
+                "theorem t : True := trivial\n",
+                encoding="utf-8",
+            )
+            r_raw = audit_lean_suite(d_raw, run_lean=False)
+            raw_codes = {v["code"] for v in r_raw["violations"]}
+            self.assertFalse(r_raw["ok"], r_raw)
+            self.assertIn("FORBIDDEN_SET_OPTION", raw_codes)
+            self.assertIn("FORBIDDEN_LEAN_DIRECTIVE", raw_codes)
+            self.assertIn("FORBIDDEN_LEAN_TOKEN", raw_codes)
+
+            d_interp = root / "lean_interp_escape"
+            d_interp.mkdir()
+            (d_interp / "InterpEscape.lean").write_text(
+                'def m : String := s!"val={by native_decide}"\n'
+                "macro_rules | `(1) => `(2)\n"
+                "elab_rules : term | `(1) => throwUnsupportedSyntax\n"
+                "#reduce 1 + 1\n"
+                "theorem t : True := trivial\n",
+                encoding="utf-8",
+            )
+            r_interp = audit_lean_suite(d_interp, run_lean=False)
+            interp_details = "\n".join(v["detail"] for v in r_interp["violations"])
+            self.assertFalse(r_interp["ok"], r_interp)
+            self.assertIn("native_decide", interp_details)
+            self.assertIn("macro_rules", interp_details)
+            self.assertIn("elab_rules", interp_details)
+            self.assertIn("FORBIDDEN_LEAN_DIRECTIVE", {v["code"] for v in r_interp["violations"]})
+
+            # 16b: 默认目录黄金版本失配硬报 GOLDEN_BASELINE_VERSION_MISMATCH
+            v_def, _, _, _, _, g_def = _evaluate_kernel_audit_modules(
+                {"ok": True, "stage": "kernel_audit", "modules": [{"module": "LogicCore", "ok": True, "replay_ok": True, "constant_count": 1, "theorems": [], "inductives": [], "nonempty_targets": [], "all_axioms": []}]},
+                expected_modules=["LogicCore"],
+                allowed_import_modules={"Init", "LogicCore"},
+                lean_version="Lean (version 4.37.0, target: x86_64)",
+                is_default_dir=True,
+            )
+            self.assertEqual(g_def["status"], "version_mismatch_skipped")
+            self.assertIn("GOLDEN_BASELINE_VERSION_MISMATCH", {v["code"] for v in v_def})
+
+            # 16c: S2 标量 Burgers m=1, je=2（m+1 恰定）不误锁；显式代数不相容仍锁；S3 原型 IV.1 linear_projection_in_image 放行且支持 S3 quantifier_scopes
+            proj = root / "proj"
+            proj.mkdir()
+            model_txt = proj / "model.py"
+            model_txt.write_text("ALLOWED = {'a', 'b', 'c'}\ndef ok(x):\n    return x in ALLOWED\n", encoding="utf-8")
+            (proj / "dom_ab.json").write_text('{"domain": ["a", "b"]}\n', encoding="utf-8")
+            (proj / "dom_abc.json").write_text('{"domain": ["a", "b", "c"]}\n', encoding="utf-8")
+            wit = [{"type": "source_anchor", "file": "model.py", "line_start": 1, "line_end": 3, "excerpt": "return x in ALLOWED"}]
+
+            def adv_json(cf: Path, st: str, body: dict, *extra: str) -> tuple[int, dict]:
+                pf = root / f"{cf.stem}_{st}_{abs(hash(json.dumps(body, sort_keys=True))) % 100000}.json"
+                pf.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+                return _run_gate("advance", "--case", str(cf), "--stage", st, "--payload", str(pf), *extra)
+
+            c_cae = root / "cae_compat.json"
+            self.assertEqual(_run_gate("init", "--profile", "cae", "--case", str(c_cae), "--project-root", str(proj), "--subject", "burgers_parabola")[0], 0)
+            self.assertEqual(adv_json(c_cae, "S0_TYPING", {"encoding_regime": "static_multisort", "domain_guards": [{"expression": "u finite", "status": "satisfied", "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_cae, "S1_ROOT_MEASURE", {"measure_checks": {"shrink_limit_vs_positive_measure": {"status": "pass"}, "singular_measure_product": {"status": "pass"}, "nonlinear_average_commutativity": {"status": "pass"}}, "witnesses": wit})[0], 0)
+            rc_burg, out_burg = adv_json(c_cae, "S2_SYMMETRY_JUMP", {
+                "symmetry_group": "galilean",
+                "formulation_type": "conservative_divergence",
+                "state_dim": 1,
+                "independent_jump_relations": 2,
+                "witnesses": wit,
+            })
+            self.assertEqual(rc_burg, 0, out_burg)
+            rc_s3_proj, out_s3_proj = adv_json(c_cae, "S3_CLOSURE_CONSTRAINT", {
+                "closure_assumptions_explicit": True,
+                "closure_witnesses": wit,
+                "declared_constraints": [{
+                    "name": "parabola_xy_proj",
+                    "prototype": "IV.1",
+                    "iv1_mode": "linear_projection_in_image",
+                    "objective_role": "independent",
+                    "witnesses": wit,
+                }],
+                "quantifier_scopes": [{
+                    "claim_id": "s3_q1", "predicate": "proj_inv", "quantifier": "forall",
+                    "claimed_domain": ["a", "b"], "supported_domain": ["a", "b"], "witnesses": wit,
+                }],
+                "witnesses": wit,
+            })
+            self.assertEqual(rc_s3_proj, 0, out_s3_proj)
+
+            # 16d: exhaustive_domain 探针硬编码漏掉域文件新增元素 'c' -> PROBE_DOMAIN_COVERAGE_MISMATCH
+            c_cov = root / "cov_check.json"
+            self.assertEqual(_run_gate("init", "--profile", "core", "--case", str(c_cov), "--project-root", str(proj), "--subject", "cov")[0], 0)
+            self.assertEqual(adv_json(c_cov, "L0_WELLFORMED", {"wellformed_guards": [{"expression": "ok", "status": "satisfied", "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_cov, "L1_ROOT_CONSISTENCY", {"root_premises_satisfiable": True, "modules": [{"name": "m1", "status": "consistent", "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_cov, "L2_CONSTRAINT_ROLE", {"decision_basis_explicit": True, "decision_basis_witnesses": wit, "declared_constraints": [{"name": "c1", "objective_role": "sufficient_only", "standard_claims": ["A->T"], "witnesses": wit}], "witnesses": wit})[0], 0)
+            stale_probe = [{
+                "type": "probe_exec",
+                "command": f'"{sys.executable}" -B -c "import json; print(\'OK\'); print(json.dumps({{\'verified_domain\': [\'a\', \'b\']}}))"',
+                "execute": True, "expected_exit_code": 0, "expected_output_substring": "OK",
+                "probe_role": "exhaustive_domain", "domain_spec_file": "dom_abc.json", "exhaustive_domain_size": 3,
+                "target_files": ["model.py"],
+            }]
+            rc_stale, out_stale = adv_json(c_cov, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "positive_inference_audit": {"premise_observation_satisfiable": True, "observation_non_idle": True, "dependency_chain_free_of_H": True},
+                "review_exit": {
+                    "exit_kind": "sufficient_certificate", "sufficient_certificate_kind": "exhaustive_domain",
+                    "claimed_domain": ["a", "b", "c"], "bridge_premise_ref": "B", "bridge_witnesses": wit,
+                    "actual_state_in_reachable_domain": True, "actual_state_accepted": True,
+                    "acceptance_witnesses": stale_probe, "target_exogenous": True, "target_exogeneity_basis": "外生",
+                    "shares_representation_with_generator": False, "has_external_executor": True, "executor_witnesses": stale_probe,
+                },
+                "witnesses": stale_probe,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_stale, 2, out_stale)
+            self.assertEqual(out_stale["error_code"], "PROBE_DOMAIN_COVERAGE_MISMATCH")
+
+            # 16e: 仓内（含 Git 跟踪）案卷导包不触发 REPLAY_FILE_TREE_DRIFT；篡改源码必报 REPLAY_FILE_TREE_DRIFT；盲审模板分支无关；<HOME>/<TEMP> 脱敏回执可验签
+            good_probe = [{
+                "type": "probe_exec",
+                "command": (
+                    f'"{sys.executable}" -B -c "import json, os, model; '
+                    'dom=json.load(open(os.environ[\'AXIOM_DOMAIN_SPEC_FILE\'], encoding=\'utf-8\'))[\'domain\']; '
+                    'assert all(model.ok(x) for x in dom); '
+                    'print(\'EXH_OK\'); '
+                    'print(json.dumps({\'verified_domain\': dom, \'domain_sha256\': os.environ[\'AXIOM_DOMAIN_SHA256\']}))"'
+                ),
+                "execute": True, "expected_exit_code": 0, "expected_output_substring": "EXH_OK",
+                "probe_role": "exhaustive_domain", "domain_spec_file": "dom_ab.json", "exhaustive_domain_size": 2,
+                "target_files": ["model.py"],
+            }]
+            fin_probe = [{
+                "type": "probe_exec",
+                "command": f'"{sys.executable}" -B -c "import model; assert model.ok(\'a\'); print(\'FIN_OK\')"',
+                "execute": True, "expected_exit_code": 0, "expected_output_substring": "FIN_OK",
+                "target_files": ["model.py"],
+            }]
+            # 显式保守声明 finite_probe_only 即使提供穷举探针也不自动升格
+            c_cons = root / "conservative_exit.json"
+            self.assertEqual(_run_gate("init", "--profile", "core", "--case", str(c_cons), "--project-root", str(proj), "--subject", "cons")[0], 0)
+            self.assertEqual(adv_json(c_cons, "L0_WELLFORMED", {"wellformed_guards": [{"expression": "ok", "status": "satisfied", "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_cons, "L1_ROOT_CONSISTENCY", {"root_premises_satisfiable": True, "modules": [{"name": "m1", "status": "consistent", "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_cons, "L2_CONSTRAINT_ROLE", {"decision_basis_explicit": True, "decision_basis_witnesses": wit, "declared_constraints": [{"name": "c1", "objective_role": "sufficient_only", "standard_claims": ["A->T"], "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_cons, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "review_exit": {
+                    "exit_kind": "nonperceivable_constraint", "exit_basis_ref": "non_perc_ref", "exit_witnesses": wit,
+                    "target_exogenous": True, "target_exogeneity_basis": "外生",
+                    "shares_representation_with_generator": False, "has_external_executor": True, "executor_witnesses": fin_probe,
+                },
+                "witnesses": fin_probe,
+            }, "--allow-probe-exec")[0], 0)
+            pkt_nonperc = root / "pkt_nonperc"
+            self.assertEqual(_run_gate("export-packet", "--case", str(c_cons), "--output-dir", str(pkt_nonperc))[0], 0)
+
+            in_repo_case = proj / "tracked_case.json"
+            self.assertEqual(_run_gate("init", "--profile", "core", "--case", str(in_repo_case), "--project-root", str(proj), "--subject", "in_repo")[0], 0)
+            self.assertEqual(adv_json(in_repo_case, "L0_WELLFORMED", {"wellformed_guards": [{"expression": "ok", "status": "satisfied", "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(in_repo_case, "L1_ROOT_CONSISTENCY", {"root_premises_satisfiable": True, "modules": [{"name": "m1", "status": "consistent", "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(in_repo_case, "L2_CONSTRAINT_ROLE", {"decision_basis_explicit": True, "decision_basis_witnesses": wit, "declared_constraints": [{"name": "c1", "objective_role": "sufficient_only", "standard_claims": ["A->T"], "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(in_repo_case, "L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"}, "external_validation": {"status": "passed"},
+                "positive_inference_audit": {"premise_observation_satisfiable": True, "observation_non_idle": True, "dependency_chain_free_of_H": True},
+                "review_exit": {
+                    "exit_kind": "sufficient_certificate", "sufficient_certificate_kind": "exhaustive_domain",
+                    "claimed_domain": ["a", "b"], "bridge_premise_ref": "B", "bridge_witnesses": wit,
+                    "actual_state_in_reachable_domain": True, "actual_state_accepted": True,
+                    "acceptance_witnesses": good_probe, "target_exogenous": True, "target_exogeneity_basis": "外生",
+                    "shares_representation_with_generator": False, "has_external_executor": True, "executor_witnesses": good_probe,
+                },
+                "witnesses": good_probe,
+            }, "--allow-probe-exec")[0], 0)
+            pkt_inrepo = root / "pkt_inrepo"
+            self.assertEqual(_run_gate("export-packet", "--case", str(in_repo_case), "--output-dir", str(pkt_inrepo))[0], 0)
+
+            m_nonperc = json.loads((pkt_nonperc / "manifest.json").read_text(encoding="utf-8"))
+            m_inrepo = json.loads((pkt_inrepo / "manifest.json").read_text(encoding="utf-8"))
+            # 盲审模板在 nonperceivable_constraint 与 sufficient_certificate(exhaustive_domain) 间字节完全一致，零分支泄密
+            self.assertEqual(
+                m_nonperc["expected_replay_schema"]["stage_verdicts"]["L3_EMPIRICAL_EXIT"]["blind_assertions"],
+                m_inrepo["expected_replay_schema"]["stage_verdicts"]["L3_EMPIRICAL_EXIT"]["blind_assertions"],
+            )
+            self.assertEqual(m_inrepo["excluded_case_rel_path"], "tracked_case.json")
+
+            # 构造与 <TEMP> 脱敏路径兼容的净室回执并完成 verify-replay（验证仓内案卷导包不自毁）
+            plan_dir = root / "plans"
+            (plan_dir / "reconcile").mkdir(parents=True)
+            run_id = "abcd1234abcd1234abcd1234abcd1234"
+            (plan_dir / "t1.json").write_text(json.dumps({
+                "ticket_id": "t1", "status": "APPROVED", "session_id": "gen-v301", "caller": "codex",
+                "streams": [{"stream_id": "S1", "target": str(pkt_inrepo), "isolation": "clean_room", "clean_room": True, "packet_sha256": m_inrepo["packet_sha256"]}],
+            }), encoding="utf-8")
+            (plan_dir / "reconcile" / f"{run_id}_reconcile.md").write_text(
+                f"# 机械对账表\n- **运行标识**：`{run_id}`\n- **复演包摘要**：`packet_sha256: {m_inrepo['packet_sha256']}`\n",
+                encoding="utf-8",
+            )
+            redacted_pkt = "<TEMP>/" + pkt_inrepo.relative_to(Path(tempfile.gettempdir()).resolve()).as_posix()
+            replay_json = {
+                "packet_sha256": m_inrepo["packet_sha256"],
+                "stage_verdicts": {
+                    "L0_WELLFORMED": {"verdict": "consistent", "requested_paths": [], "rationale": "ok"},
+                    "L1_ROOT_CONSISTENCY": {"verdict": "consistent", "requested_paths": [], "rationale": "ok"},
+                    "L2_CONSTRAINT_ROLE": {"verdict": "consistent", "requested_paths": [], "rationale": "ok", "blind_assertions": {"objective_roles": {"c1": "sufficient_only"}}},
+                    "L3_EMPIRICAL_EXIT": {"verdict": "consistent", "requested_paths": [], "rationale": "ok", "blind_assertions": {"target_exogenous": True, "exit_kind": "sufficient_certificate", "sufficient_certificate_kind": "exhaustive_domain", "actual_state_in_reachable_domain": True, "claimed_domain_covers_effective_claim": True}},
+                },
+            }
+            rec_path = root / "redacted_receipt.json"
+            rec_path.write_text(json.dumps({
+                "status": "ok", "succeeded": True, "readonly": True, "scope_verified": True, "changed_files": [],
+                "isolation": "clean_room", "clean_room": True, "provider_session_id": "replayer-v301",
+                "target": redacted_pkt,
+                "reconciliation": {"run_id": run_id},
+                "result": {"summary": "ok", "content": json.dumps(replay_json, ensure_ascii=False)},
+            }, ensure_ascii=False), encoding="utf-8")
+            rc_vr, out_vr = _run_gate(
+                "verify-replay", "--case", str(in_repo_case), "--packet", str(pkt_inrepo),
+                "--receipt", str(rec_path), "--harness-plan-dir", str(plan_dir),
+                "--generator-session-id", "gen-v301", "--allow-probe-exec",
+            )
+            self.assertEqual(rc_vr, 0, out_vr)
+            self.assertEqual(out_vr["current_state"], "VERIFIED_T_ASSERTED")
+
+            # 篡改仓库内非案卷文件 -> 立刻触发 REPLAY_FILE_TREE_DRIFT
+            (proj / "extra_unanchored.txt").write_text("tamper\n", encoding="utf-8")
+            rc_drift, out_drift = _run_gate(
+                "verify-replay", "--case", str(in_repo_case), "--packet", str(pkt_inrepo),
+                "--receipt", str(rec_path), "--harness-plan-dir", str(plan_dir),
+                "--generator-session-id", "gen-v301", "--allow-probe-exec",
+            )
+            self.assertEqual(rc_drift, 2, out_drift)
+            self.assertEqual(out_drift["error_code"], "REPLAY_FILE_TREE_DRIFT")
+
+            # 16f: feedback 大小写路径与 IPv6/回环段脱敏拦截（字符串拼接避免触发仓内字面量脱敏自检）
+            bad_samples = (
+                "C:" + "/USERS/" + "alice/code",
+                "fe80" + "::1",
+                ":" + ":1",
+                ".".join(("127", "0", "1", "1")),
+            )
+            for bad_fb in bad_samples:
+                rc_fb, out_fb = _run_gate(
+                    "feedback", "--case", str(c_cons), "--target-layer", "state_machine",
+                    "--violated-axiom", "一.6",
+                    "--summary", f"泄露检查 {bad_fb}", "--rationale", "详细复现说明，非占位反例。",
+                    "--proposed-artifact", "case.py",
+                )
+                self.assertEqual(rc_fb, 2, (bad_fb, out_fb))
+                self.assertEqual(out_fb["error_code"], "FEEDBACK_SENSITIVE_PATH_LEAK")
+
+            # 16g: 四份内置 Lean 骨架全数列入 BUILTIN_META_LEAN_MODULES，且复制至自定义 --lean-dir 仍识别为内置元模块
+            self.assertEqual(
+                ax_contract.BUILTIN_META_LEAN_MODULES,
+                frozenset({"LogicCore", "ConvexDirectSum", "GalileanBox", "DissipationGeneric"}),
+            )
+            custom_copy_dir = root / "copied_meta_lean"
+            custom_copy_dir.mkdir()
+            orig_lc = (GATE_SCRIPT.parent.parent / "lean" / "LogicCore.lean").read_bytes()
+            (custom_copy_dir / "RenamedMetaCopy.lean").write_bytes(orig_lc)
+            from _axiom_lib import lean_gate as ax_lean  # type: ignore
+            copy_audit = ax_lean.audit_lean_suite(custom_copy_dir, run_lean=False, profile="core")
+            self.assertIn(copy_audit["source_hashes"]["RenamedMetaCopy"], copy_audit["builtin_meta_source_hashes"])
+            from _axiom_lib import evidence as ax_evidence  # type: ignore
+            sample_thm = copy_audit["public_theorems"]["RenamedMetaCopy"][0]
+            meta_wit = ax_evidence._verify_single_witness(
+                {"type": "lean_theorem", "module": "RenamedMetaCopy", "theorem": sample_thm},
+                proj, copy_audit, allow_probe_exec=False, context_label="custom_copy",
+            )
+            self.assertTrue(meta_wit["is_builtin_meta_module"])
+
+            # 16h: S4_LOCAL_SPECTRAL_VV 冲击正向充分证书时同样强制要求三.4 positive_inference_audit；且票据 session_id 与对账包锚定强校验
+            c_s4_pos = root / "s4_pos.json"
+            self.assertEqual(_run_gate("init", "--profile", "cae", "--caller", "codex", "--case", str(c_s4_pos), "--project-root", str(proj), "--subject", "s4_pos_audit")[0], 0)
+            s4_init_doc = json.loads(c_s4_pos.read_text(encoding="utf-8"))
+            self.assertEqual(s4_init_doc["initiator_caller"], "codex")
+            self.assertIn("latest_tag", s4_init_doc["init_baseline"])
+            self.assertEqual(adv_json(c_s4_pos, "S0_TYPING", {"encoding_regime": "static_multisort", "domain_guards": [{"expression": "u finite", "status": "satisfied", "witnesses": wit}], "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_s4_pos, "S1_ROOT_MEASURE", {"measure_checks": {"shrink_limit_vs_positive_measure": {"status": "pass"}, "singular_measure_product": {"status": "pass"}, "nonlinear_average_commutativity": {"status": "pass"}}, "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_s4_pos, "S2_SYMMETRY_JUMP", {"symmetry_group": "galilean", "formulation_type": "conservative_divergence", "state_dim": 1, "independent_jump_relations": 2, "witnesses": wit})[0], 0)
+            self.assertEqual(adv_json(c_s4_pos, "S3_CLOSURE_CONSTRAINT", {"closure_assumptions_explicit": True, "closure_witnesses": wit, "declared_constraints": [{"name": "c1", "objective_role": "sufficient_only", "prototype": "II", "standard_claims": ["A->T"], "witnesses": wit}], "witnesses": wit})[0], 0)
+            rc_s4_miss, out_s4_miss = adv_json(c_s4_pos, "S4_LOCAL_SPECTRAL_VV", {
+                "verification": {"status": "passed"}, "validation": {"status": "passed"},
+                "residual_error_separated": True, "residual_error_witnesses": wit,
+                "review_exit": {
+                    "exit_kind": "sufficient_certificate", "sufficient_certificate_kind": "exhaustive_domain",
+                    "claimed_domain": ["a", "b"], "bridge_premise_ref": "B", "bridge_witnesses": wit,
+                    "actual_state_in_reachable_domain": True, "actual_state_accepted": True,
+                    "acceptance_witnesses": good_probe, "target_exogenous": True, "target_exogeneity_basis": "外生",
+                    "shares_representation_with_generator": False, "has_external_executor": True, "executor_witnesses": good_probe,
+                },
+                "witnesses": good_probe,
+            }, "--allow-probe-exec")
+            self.assertEqual(rc_s4_miss, 2, out_s4_miss)
+            self.assertIn("MISSING_POSITIVE_INFERENCE_AUDIT", {it["code"] for it in out_s4_miss.get("structured_issues", [])})
+
+            # 跨会话票据 session_id 错配与缺包锚定的无关对账表均被硬拦截
+            from _axiom_lib import replay as ax_replay  # type: ignore
+            bad_tid = {"ticket_id": "t_bad", "status": "APPROVED", "session_id": "other-session", "streams": [{"target": str(pkt_inrepo), "isolation": "clean_room", "packet_sha256": m_inrepo["packet_sha256"]}]}
+            self.assertFalse(ax_replay._ticket_matches_packet(bad_tid, pkt_inrepo, m_inrepo["packet_sha256"], generator_session_id="gen-v301"))
+            self.assertTrue(ax_replay._ticket_matches_packet({**bad_tid, "session_id": "gen-v301"}, pkt_inrepo, m_inrepo["packet_sha256"], generator_session_id="gen-v301"))
+            unanchored_plan = root / "unanchored_plans"
+            (unanchored_plan / "reconcile").mkdir(parents=True)
+            (unanchored_plan / "t1.json").write_text((plan_dir / "t1.json").read_text(encoding="utf-8"), encoding="utf-8")
+            (unanchored_plan / "reconcile" / f"{run_id}_reconcile.md").write_text(f"# 机械对账表\n- **运行标识**：`{run_id}`\n- **目标根目录**：`/unrelated/dir`\n", encoding="utf-8")
+            with self.assertRaises(ax_contract.GateError) as ctx_unanc:
+                ax_replay._verify_harness_ledger_crosscheck(
+                    {"reconciliation": {"run_id": run_id}, "ticket_id": "t1"},
+                    unanchored_plan, packet_dir=pkt_inrepo, packet_sha=m_inrepo["packet_sha256"], generator_session_id="gen-v301",
+                )
+            self.assertEqual(ctx_unanc.exception.code, "REPLAY_HARNESS_LEDGER_MISMATCH")
 
 
 if __name__ == "__main__":

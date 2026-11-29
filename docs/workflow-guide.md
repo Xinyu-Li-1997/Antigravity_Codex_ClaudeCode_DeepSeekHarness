@@ -66,7 +66,7 @@
 | `codex review` | 本机交互终端快速评审当前工作区改动 | 适合同端快评；重大架构或跨模型盲审再交给 `cae-harness audit` 或 `batch` |
 | `codex sandbox` 与 `default_permissions` | 操作系统级目录与命令写边界防护 | 安装器兼容新版 `default_permissions`；因上游 `PreToolUse` 主要覆盖 `Bash` 且不支持 `ask`，越界命令按 fail-closed `deny` 拦截，其余文件写边界由 OS 沙箱兜底 |
 | `codex agents` 与 `spawn_agent` | 原生子代理并行读写 | 仓库下发的 `readonly-*.toml` 声明只读提示约束（上游角色配置不覆写父会话 `sandbox_mode`，须配合父会话沙箱边界）；同端只读直接放行 |
-| `codex plugin` 与 `codex doctor` | 管理 Codex 扩展包与排查环境健康 | 与 `install.py --audit-upgrade` 互补；交接策略单独落盘 `handoff/policy.json`，切换策略不改动 `hooks.json` 字节，保护 `[hooks.state]` 信任哈希 |
+| `codex plugin` 与 `codex doctor` | 管理 Codex 扩展包与排查环境健康 | 与 `install.py --audit-upgrade` 互补；交接策略单独落盘 `handoff/policy.json`，在 `advisory` 与 `enforce` 间切换不改动 `hooks.json` 字节，保护 `[hooks.state]` 信任哈希 |
 
 ### 3. Claude Code（`claude`）原生模式与配合
 
@@ -74,7 +74,7 @@
 | --- | --- | --- |
 | `Agent`、`Task` 与 `claude --agents` | 委派只读审查或隔离实现子代理 | 仓库下发的 `readonly-*.md` 通过 `disallowedTools`、`permissionMode: dontAsk` 与 `maxTurns` 实现平台级硬只读 |
 | `claude --worktree` | 隔离 Git 工作树试错或独立实现 | 与仓库 `R4` 写边界协同；切忌在未获授权的项目外目录手工创建工作树 |
-| `claude --autocompact` 与 `--bg` | 长上下文自动压缩与后台会话执行 | 与单入口 `uguard_hook.py` 的 `SessionStart` 和 `PostCompact` 无损原话恢复配合，手动 `/compact` 独立计数 |
+| `claude --autocompact` 与 `--bg` | 长上下文自动压缩与后台会话执行 | 与单入口 `uguard_hook.py` 配合：`SessionStart` 负责无损原话与票据恢复，`PostCompact` 负责压缩计数登记与同偏移去重，手动 `/compact` 独立计数 |
 | CC Switch 卡片与 `router.py` | 多供应商切换或主从分流 | 直连官方兼容接口即可开箱使用；多卡切换推荐用配套 `ccswitch_admin.py`，本机私有卡片与模型启停覆盖存入不进 Git 的 `fleet_profile.local.json` |
 
 ### 4. DeepSeek Harness（`dsh`）原生模式与配合
@@ -95,19 +95,19 @@
 需要手动调用 `cae_harness.py` 时，Windows 统一使用 `python -B -X utf8`，WSL2 与 Linux 使用 `python3 -B -X utf8`（下文 PowerShell 续行符 `` ` `` 在 Bash 中请替换为 `\`；`<...>` 按实际课题替换，未传 `--plan-dir` 时状态目录自动按当前调用端隔离落盘）。先将 `HARNESS` 指向本机任意已安装客户端对应的技能脚本：
 
 ```powershell
-# Windows PowerShell（按本机已安装客户端任选一行）：
-$HARNESS = "$HOME\.gemini\config\plugins\user-guard\skills\cae-harness\scripts\cae_harness.py" # Antigravity
-# $HARNESS = "$HOME\.codex\skills\cae-harness\scripts\cae_harness.py"                         # Codex
-# $HARNESS = "$HOME\.claude\skills\cae-harness\scripts\cae_harness.py"                        # Claude Code
-# $HARNESS = "$HOME\.dsh\skills\cae-harness\scripts\cae_harness.py"                           # DeepSeek Harness (DSH)
+# Windows PowerShell（按当前使用的客户端取消对应行注释）：
+# $HARNESS = "$HOME\.gemini\config\plugins\user-guard\skills\cae-harness\scripts\cae_harness.py" # Antigravity
+# $HARNESS = "$HOME\.codex\skills\cae-harness\scripts\cae_harness.py"                            # Codex
+# $HARNESS = "$HOME\.claude\skills\cae-harness\scripts\cae_harness.py"                           # Claude Code
+# $HARNESS = "$HOME\.dsh\skills\cae-harness\scripts\cae_harness.py"                              # DeepSeek Harness (DSH)
 ```
 
 ```bash
-# WSL2 与 Linux Bash（按本机已安装客户端任选一行）：
-HARNESS="$HOME/.gemini/config/plugins/user-guard/skills/cae-harness/scripts/cae_harness.py"    # Antigravity
-# HARNESS="$HOME/.codex/skills/cae-harness/scripts/cae_harness.py"                            # Codex
-# HARNESS="$HOME/.claude/skills/cae-harness/scripts/cae_harness.py"                           # Claude Code
-# HARNESS="$HOME/.dsh/skills/cae-harness/scripts/cae_harness.py"                              # DeepSeek Harness (DSH)
+# WSL2 与 Linux Bash（按当前使用的客户端取消对应行注释）：
+# HARNESS="$HOME/.gemini/config/plugins/user-guard/skills/cae-harness/scripts/cae_harness.py"    # Antigravity
+# HARNESS="$HOME/.codex/skills/cae-harness/scripts/cae_harness.py"                               # Codex
+# HARNESS="$HOME/.claude/skills/cae-harness/scripts/cae_harness.py"                              # Claude Code
+# HARNESS="$HOME/.dsh/skills/cae-harness/scripts/cae_harness.py"                                 # DeepSeek Harness (DSH)
 ```
 
 派工前可离线核查本机各端可用状态（仅读取本地配置，不触发联网刷新，也不调用模型）：

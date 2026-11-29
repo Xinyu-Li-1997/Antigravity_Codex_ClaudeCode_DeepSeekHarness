@@ -150,7 +150,12 @@ def _run_repo_grounding_gate(repo_root: Path) -> Dict[str, Any]:
             raise ImportError("cae_harness.py has no import spec or loader")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        result = module.audit_doc_grounding(repo_root, repo_root)
+        import inspect
+        sig = inspect.signature(module.audit_doc_grounding)
+        if "doc_hygiene" in sig.parameters:
+            result = module.audit_doc_grounding(repo_root, repo_root, doc_hygiene=True)
+        else:
+            result = module.audit_doc_grounding(repo_root, repo_root)
         if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
             raise ValueError("grounding gate returned an invalid result")
         return result
@@ -262,22 +267,24 @@ def _repo_meta(repo_root: Path) -> Dict[str, str]:
                 if sub_f.is_file() and sub_f.suffix in suffixes and not _is_reparse_or_symlink(sub_f):
                     core_paths.append(sub_f.relative_to(repo_root).as_posix())
     harness_pkg = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "_harness"
-    if harness_pkg.is_dir():
+    if harness_pkg.is_dir() and not _is_reparse_or_symlink(harness_pkg):
         for sub_py in sorted(harness_pkg.glob("*.py")):
             if sub_py.is_file() and not _is_reparse_or_symlink(sub_py):
                 core_paths.append(sub_py.relative_to(repo_root).as_posix())
     axioms_root = repo_root / "template" / "user-guard" / "skills" / "cae-axioms"
-    if axioms_root.is_dir():
-        axiom_gate_py = axioms_root / "scripts" / "axiom_gate.py"
-        if axiom_gate_py.is_file() and not _is_reparse_or_symlink(axiom_gate_py):
-            core_paths.append(axiom_gate_py.relative_to(repo_root).as_posix())
-        axiom_pkg = axioms_root / "scripts" / "_axiom_lib"
-        if axiom_pkg.is_dir():
-            for sub_f in sorted(axiom_pkg.iterdir()):
-                if sub_f.is_file() and sub_f.suffix in {".py", ".lean"} and not _is_reparse_or_symlink(sub_f):
-                    core_paths.append(sub_f.relative_to(repo_root).as_posix())
+    if axioms_root.is_dir() and not _is_reparse_or_symlink(axioms_root):
+        axiom_scripts_dir = axioms_root / "scripts"
+        if axiom_scripts_dir.is_dir() and not _is_reparse_or_symlink(axiom_scripts_dir):
+            axiom_gate_py = axiom_scripts_dir / "axiom_gate.py"
+            if axiom_gate_py.is_file() and not _is_reparse_or_symlink(axiom_gate_py):
+                core_paths.append(axiom_gate_py.relative_to(repo_root).as_posix())
+            axiom_pkg = axiom_scripts_dir / "_axiom_lib"
+            if axiom_pkg.is_dir() and not _is_reparse_or_symlink(axiom_pkg):
+                for sub_f in sorted(axiom_pkg.iterdir()):
+                    if sub_f.is_file() and sub_f.suffix in {".py", ".lean"} and not _is_reparse_or_symlink(sub_f):
+                        core_paths.append(sub_f.relative_to(repo_root).as_posix())
         axiom_lean = axioms_root / "lean"
-        if axiom_lean.is_dir():
+        if axiom_lean.is_dir() and not _is_reparse_or_symlink(axiom_lean):
             for lean_f in sorted(axiom_lean.glob("*.lean")):
                 if lean_f.is_file() and not _is_reparse_or_symlink(lean_f):
                     core_paths.append(lean_f.relative_to(repo_root).as_posix())
@@ -310,6 +317,99 @@ def _repo_meta(repo_root: Path) -> Dict[str, str]:
         "profile_sha256": profile_sha256,
         "core_sha256": core_digest.hexdigest(),
     }
+
+
+def _repo_release_sync(repo_root: Path, plugin_version: str) -> Dict[str, Any]:
+    """只读核查本地 Git 标签、CHANGELOG 与 CITATION.cff 是否落后于当前版本/提交，输出确定性发版提醒。"""
+    import re
+    ver = str(plugin_version or "").strip()
+    expected_tag = f"V{ver}" if ver else ""
+    changelog_ver = ""
+    cl_path = repo_root / "CHANGELOG.md"
+    if cl_path.is_file() and not _is_reparse_or_symlink(cl_path):
+        try:
+            m_cl = re.search(r"(?m)^## \[([^\]]+)\]", cl_path.read_text(encoding="utf-8-sig", errors="replace"))
+            if m_cl:
+                changelog_ver = m_cl.group(1).strip()
+        except OSError:
+            pass
+    citation_ver = ""
+    cf_path = repo_root / "CITATION.cff"
+    if cf_path.is_file() and not _is_reparse_or_symlink(cf_path):
+        try:
+            m_cf = re.search(r'(?m)^version\s*:\s*["\']?([^"\'\r\n#]+)["\']?', cf_path.read_text(encoding="utf-8-sig", errors="replace"))
+            if m_cf:
+                citation_ver = m_cf.group(1).strip()
+        except OSError:
+            pass
+    metadata_aligned = bool(
+        ver
+        and (not changelog_ver or changelog_ver == ver)
+        and (not cf_path.is_file() or citation_ver == ver)
+    )
+    info: Dict[str, Any] = {
+        "plugin_version": ver or None,
+        "changelog_version": changelog_ver or None,
+        "citation_version": citation_ver or None,
+        "metadata_aligned": metadata_aligned,
+        "expected_tag": expected_tag or None,
+        "head_commit": None,
+        "latest_tag": None,
+        "latest_tag_commit": None,
+        "expected_tag_exists": False,
+        "expected_tag_matches_head": False,
+        "commits_since_latest_tag": None,
+        "needs_release_reminder": False,
+        "reminder": "",
+    }
+    git_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_SCRUB}
+    try:
+        head_p = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+        )
+        if head_p.returncode == 0 and head_p.stdout.strip():
+            head_sha = head_p.stdout.strip()
+            info["head_commit"] = head_sha
+            desc_p = subprocess.run(
+                ["git", "describe", "--tags", "--abbrev=0"],
+                cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+            )
+            if desc_p.returncode == 0 and desc_p.stdout.strip():
+                latest_tag = desc_p.stdout.strip()
+                info["latest_tag"] = latest_tag
+                lt_p = subprocess.run(
+                    ["git", "rev-parse", f"{latest_tag}^{{commit}}"],
+                    cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+                )
+                if lt_p.returncode == 0:
+                    info["latest_tag_commit"] = lt_p.stdout.strip()
+                cnt_p = subprocess.run(
+                    ["git", "rev-list", "--count", f"{latest_tag}..HEAD"],
+                    cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+                )
+                if cnt_p.returncode == 0 and cnt_p.stdout.strip().isdigit():
+                    info["commits_since_latest_tag"] = int(cnt_p.stdout.strip())
+            if expected_tag:
+                et_p = subprocess.run(
+                    ["git", "rev-parse", f"{expected_tag}^{{commit}}"],
+                    cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+                )
+                if et_p.returncode == 0 and et_p.stdout.strip():
+                    info["expected_tag_exists"] = True
+                    info["expected_tag_matches_head"] = (et_p.stdout.strip() == head_sha)
+            if (
+                (expected_tag and not info["expected_tag_matches_head"])
+                or (isinstance(info["commits_since_latest_tag"], int) and info["commits_since_latest_tag"] > 0)
+            ):
+                info["needs_release_reminder"] = True
+                info["reminder"] = (
+                    f"本地提交/版本（{ver or 'unknown'}）领先最近标签（{info['latest_tag'] or '无'}），"
+                    f"推送后须提醒用户确认新建标签 {expected_tag or 'V<version>'}、发布 GitHub Release 并核对 Zenodo DOI 与仓库网页显示（禁重打旧标签）。"
+                )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return info
 
 
 def _is_aligned_with_repo(saved: Dict[str, Any], meta: Dict[str, str]) -> bool:
@@ -597,6 +697,7 @@ def main(argv: list[str] | None = None) -> int:
             "stale_reason": stale_reason,
             "state_file": str(state_file),
             "current_repo": meta,
+            "release_sync": _repo_release_sync(repo_root, meta.get("plugin_version", "")),
             "saved": saved or None,
         }, ensure_ascii=False, indent=2))
         return 0
@@ -846,6 +947,7 @@ def main(argv: list[str] | None = None) -> int:
             "phase": "IDLE",
             "verified": bool(args.verified),
             "readback_verified": bool(args.verified and args.readback_done),
+            "release_sync": _repo_release_sync(repo_root, meta.get("plugin_version", "")),
         }
         if args.verified and not args.readback_done:
             out["notice"] = "pending_cold_readback"

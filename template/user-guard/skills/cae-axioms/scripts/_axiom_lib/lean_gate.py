@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .contract import (
     ALLOWED_LEAN_AXIOMS,
+    BUILTIN_META_LEAN_MODULES,
     FORBIDDEN_LEAN_IMPORTS,
     FORBIDDEN_LEAN_TOKENS,
     GOLDEN_LEAN_VERSION_PREFIX,
@@ -37,12 +38,12 @@ from .contract import (
 
 
 def _strip_lean_comments_and_strings(source: str) -> str:
-    """剥离 Lean 4 行注释 --、可嵌套块注释 /- ... -/、字符串字面量与字符字面量 '...'，保留换行符以便行号对齐。"""
+    """剥离 Lean 4 行注释 --、可嵌套块注释 /- ... -/、普通/原始字符串与字符字面量，并保留插值字符串 {...} 内嵌代码。"""
     out: List[str] = []
     idx = 0
     n = len(source)
     block_depth = 0
-    in_string = False
+    interp_stack: List[int] = []  # 栈顶 0 表示插值字面量段，>=1 表示 {...} 内嵌表达式花括号嵌套深度
     while idx < n:
         ch = source[idx]
         nxt = source[idx + 1] if idx + 1 < n else ""
@@ -62,12 +63,16 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                 out.append(" ")
                 idx += 1
             continue
-        if in_string:
+        if interp_stack and interp_stack[-1] == 0:
             if ch == "\\" and idx + 1 < n:
-                out.append("  ")
+                out.append(" \n" if nxt == "\n" else "  ")
                 idx += 2
+            elif ch == "{":
+                interp_stack[-1] = 1
+                out.append(" ")
+                idx += 1
             elif ch == '"':
-                in_string = False
+                interp_stack.pop()
                 out.append(" ")
                 idx += 1
             elif ch == "\n":
@@ -87,10 +92,53 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                 out.append(" ")
                 idx += 1
             continue
+        # Lean 4 原始字符串 r#*"..."#*（内部不解析反斜杠转义；未闭合则 fail-closed 保留后续代码）
+        if ch == "r":
+            prev_ch = source[idx - 1] if idx > 0 else ""
+            if not (prev_ch.isalnum() or prev_ch in ("_", "'")):
+                j = idx + 1
+                while j < n and source[j] == "#":
+                    j += 1
+                if j < n and source[j] == '"':
+                    hashes = j - (idx + 1)
+                    closing = '"' + ("#" * hashes)
+                    end_pos = source.find(closing, j + 1)
+                    if end_pos != -1:
+                        seg_end = end_pos + len(closing)
+                        out.append("".join("\n" if c == "\n" else " " for c in source[idx:seg_end]))
+                        idx = seg_end
+                        continue
+                    # 未闭合原始字符串：不吞后续代码，仅擦除起始定界符
+                    out.append(" " * (j + 1 - idx))
+                    idx = j + 1
+                    continue
+        # Lean 4 插值字符串 <ident>!"..."（保留 {...} 内嵌代码，防止 s!"{by native_decide}" 绕过静态预检）
+        if ch == "!" and nxt == '"':
+            prev_ch = source[idx - 1] if idx > 0 else ""
+            if prev_ch.isalnum() or prev_ch in ("_", "'"):
+                interp_stack.append(0)
+                out.append("  ")
+                idx += 2
+                continue
+        # 普通字符串字面量（未闭合则 fail-closed 保留后续代码）
         if ch == '"':
-            in_string = True
-            out.append(" ")
-            idx += 1
+            j = idx + 1
+            closed = False
+            while j < n:
+                if source[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if source[j] == '"':
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if closed:
+                out.append("".join("\n" if c == "\n" else " " for c in source[idx:j]))
+                idx = j
+            else:
+                out.append(" ")
+                idx += 1
             continue
         # Lean 4 字符字面量：区分标识符撇号后缀（前驱为字母/数字/_/'）与真实字符字面量 'c' / '\...'
         if ch == "'":
@@ -111,6 +159,17 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                     out.append(" " * (j - idx + 1))
                     idx = j + 1
                     continue
+        if interp_stack:
+            if ch == "{":
+                interp_stack[-1] += 1
+                out.append(ch)
+                idx += 1
+                continue
+            if ch == "}":
+                interp_stack[-1] -= 1
+                out.append(" " if interp_stack[-1] == 0 else ch)
+                idx += 1
+                continue
         out.append(ch)
         idx += 1
     return "".join(out)
@@ -973,12 +1032,12 @@ def audit_lean_suite(
                         "code": "FORBIDDEN_QUOTED_IDENT",
                         "detail": "纯核 Lean 骨架禁止使用法式引号标识符 «...» 以防绕过定理索引与公理核验",
                     })
-                if re.search(r"(?:^|\s)#(?:exit|eval)\b", line):
+                if re.search(r"(?:^|\s)#(?:exit|eval|reduce)\b", line):
                     violations.append({
                         "file": fpath.name,
                         "line": lineno,
                         "code": "FORBIDDEN_LEAN_DIRECTIVE",
-                        "detail": "禁止使用 #exit 提前截断内核检查或 #eval 在编译期执行求值",
+                        "detail": "禁止使用 #exit 提前截断内核检查或 #eval / #reduce 在编译期执行求值",
                     })
                 for tok in FORBIDDEN_LEAN_TOKENS:
                     if re.search(rf"(?<![A-Za-z0-9_'])\b{re.escape(tok)}\b(?![A-Za-z0-9_'])", line):
@@ -1193,11 +1252,22 @@ def audit_lean_suite(
 
     ast_ok = len(violations) == 0
     overall_ok = ast_ok and (not run_lean or compiler_info["status"] == "passed")
+    builtin_meta_source_hashes: List[str] = []
+    default_dir = _default_lean_dir()
+    if default_dir.is_dir():
+        for bmod in sorted(BUILTIN_META_LEAN_MODULES):
+            bp = default_dir / f"{bmod}.lean"
+            if bp.is_file() and not _is_link_or_reparse(bp):
+                try:
+                    builtin_meta_source_hashes.append(compute_bytes_hashes(bp.read_bytes(), bp)["artifact_sha256"])
+                except OSError:
+                    pass
 
     return {
         "ok": overall_ok,
         "ast_gate_ok": ast_ok,
         "is_default_dir": is_default_dir,
+        "builtin_meta_source_hashes": sorted(set(builtin_meta_source_hashes)),
         "lean_dir": str(root),
         "checked_files": [p.name for p in lean_files],
         "source_paths": source_paths,

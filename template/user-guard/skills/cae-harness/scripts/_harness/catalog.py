@@ -378,7 +378,7 @@ def _extract_negated_backends(prompt_text):
 
 def _extract_prompt_backend_hint(prompt_text):
     text = _semantic_text(prompt_text)
-    action = r'(?:请)?(?:使用|调用|采用|切到|切换至|指定|选用|改用|交给|让|用)\s*'
+    action = r'(?:请)?(?:使用|调用|采用|切到|切换至|指定|选用|改用|交给|让|用|发起|派发|启动)\s*'
     english = r'\b(?:use|invoke|via|switch\s+to)\s+'
     candidates = []
     backend_names = '|'.join(_BACKEND_HINT_NAMES.values())

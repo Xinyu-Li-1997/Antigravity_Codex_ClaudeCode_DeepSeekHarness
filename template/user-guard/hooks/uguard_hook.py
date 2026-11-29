@@ -8,7 +8,7 @@ uguard_hook.py - 三端（Antigravity / Codex / Claude Code）共享单入口生
 1. 将 Antigravity、Codex、Claude Code 的各生命周期事件收口为单一、命令串字节恒定的入口进程，
    将 Codex 与 Claude Code 单事件双进程冷启动降为单进程进程内串联执行（DSH 当前为 no_lifecycle_hooks，不接入本调度器）；
 2. 交接模式与压缩阈值改由运行时读取 fleet_profile.json（含 fleet_profile.local.json）或状态目录
-   handoff/policy.json，切换策略时无需改动 hooks.json 命令串，从而保护 Codex [hooks.state] 信任哈希；
+   handoff/policy.json，在 advisory 与 enforce 间切换策略时无需改动 hooks.json 命令串，从而保护 Codex [hooks.state] 信任哈希；
 3. 保留原有四个事件处理脚本（配合共享基础库 user_words.py）供离线单元测试或直接调用兼容，入口统一受 hook_safety 墙钟与条件内存上限保护。
 """
 
@@ -207,11 +207,23 @@ def dispatch_hook_event(
             return r2
         import reply_repeat_guard  # noqa: E402
         r1 = reply_repeat_guard.handle_claude_stop_repeat_guard({**payload, "_client": client}, state_dir, log_dir)
+        msg1 = str(r1.get("systemMessage") or "").strip() if isinstance(r1, dict) else ""
+        msg2 = str(r2.get("systemMessage") or "").strip() if isinstance(r2, dict) else ""
+        merged_msg = (
+            msg1
+            if (msg1 and (not msg2 or msg2 in msg1))
+            else (msg2 if (msg2 and (not msg1 or msg1 in msg2)) else (f"{msg2}\n\n{msg1}" if (msg1 and msg2) else ""))
+        )
         if isinstance(r1, dict) and r1.get("decision") == "block":
-            if isinstance(r2, dict) and r2.get("systemMessage") and not r1.get("systemMessage"):
-                return {**r1, "systemMessage": r2["systemMessage"]}
-            return r1
-        return r2 or r1 or {}
+            return {**r1, "systemMessage": merged_msg} if merged_msg else r1
+        merged: Dict[str, Any] = {}
+        if isinstance(r1, dict):
+            merged.update(r1)
+        if isinstance(r2, dict):
+            merged.update(r2)
+        if merged_msg:
+            merged["systemMessage"] = merged_msg
+        return merged
 
     return {}
 
@@ -223,7 +235,7 @@ def main() -> None:
 
 def _main_inner() -> None:
     parser = argparse.ArgumentParser(description="user-guard 三端（Antigravity / Codex / Claude Code）统一单入口生命周期钩子调度器")
-    parser.add_argument("--client", choices=("antigravity", "codex", "claude"), default="antigravity")
+    parser.add_argument("--client", choices=("auto", "antigravity", "codex", "claude"), default="auto")
     parser.add_argument(
         "--event",
         choices=("SessionStart", "PreInvocation", "PostCompact", "UserPromptSubmit", "PreToolUse", "Stop", ""),
@@ -234,23 +246,25 @@ def _main_inner() -> None:
     parser.add_argument("--handoff-mode", choices=("advisory", "enforce", "off"), default=None)
     parser.add_argument("--compact-limit", type=int, default=None)
     args, _ = parser.parse_known_args()
+    client = user_words.detect_hook_client(args.client, __file__, args.state_dir)
 
     payload: Dict[str, Any] = {}
     try:
         payload = user_words.read_hook_payload()
     except (OSError, ValueError) as exc:
-        if args.client in ("codex", "claude") and args.event == "SessionStart":
-            label = "Codex" if args.client == "codex" else "Claude"
+        if client in ("codex", "claude") and args.event == "SessionStart":
+            label = "Codex" if client == "codex" else "Claude"
             sys.stderr.write(f"{label} uguard_hook SessionStart JSON parse error: {exc}\n")
             sys.exit(2)
-        if args.client in ("codex", "claude"):
-            label = "Codex" if args.client == "codex" else "Claude"
+        if client in ("codex", "claude"):
+            label = "Codex" if client == "codex" else "Claude"
             sys.stderr.write(f"{label} uguard_hook {args.event or 'Unknown'} JSON parse error: {exc}\n")
+    client = user_words.detect_hook_client(args.client, __file__, args.state_dir, payload)
 
     ev = args.event or str(payload.get("hookEventName") or payload.get("hook_event_name") or payload.get("eventName") or "")
     try:
         response = dispatch_hook_event(
-            args.client,
+            client,
             ev,
             payload,
             state_dir_str=args.state_dir,

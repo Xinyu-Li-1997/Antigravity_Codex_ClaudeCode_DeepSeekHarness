@@ -8,7 +8,7 @@
 
 | 类别 | 是否在本仓库安全范围内 | 说明 |
 | --- | --- | --- |
-| 本仓库脚本、安装器与钩子 | 是 | 覆盖 `install.py`、`install.ps1`、`install.sh`、`cae_harness.py` 及 `_harness/`、`axiom_gate.py` 及 `_axiom_lib/`、`KernelAudit.lean`、`fleet_state.py`、共用 5 个生命周期钩子及 `hooks/_lib/`、`router.py`、`ccswitch_admin.py` 与辅助 Shell 脚本 |
+| 本仓库脚本、安装器与钩子 | 是 | 覆盖 `install.py`、`install.ps1`、`install.sh`、`cae_harness.py` 及 `_harness/`、`axiom_gate.py` 及 `_axiom_lib/`、`KernelAudit.lean`、`fleet_state.py`、三端单入口钩子调度器 `uguard_hook.py`、4 个事件处理脚本、`user_words.py` 及 `hooks/_lib/`、`router.py`、`ccswitch_admin.py` 与辅助 Shell 脚本 |
 | 文档脱敏、静默执行与状态机守卫 | 是 | 覆盖路径边界校验、符号链接防御、凭据脱敏规则、`axiom_gate.py` 探针显式授权（`--allow-probe-exec`）与复演包零自动执行边界及 CI 回归测试 |
 | 第三方官方客户端、编译器与服务 | 否 | Antigravity、Codex、Claude Code、DeepSeek Harness（DSH）、CC Switch、Zotero、`zotero-mcp`、Lean 4 / `elan` 及上游模型接口的安全问题请直接向对应厂商或项目方报告 |
 | 用户自建代理与外部环境 | 否 | 用户本机操作系统、外部网络代理及自行填写的密钥保管由用户自行负责 |

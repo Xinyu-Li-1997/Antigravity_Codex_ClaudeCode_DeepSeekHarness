@@ -2284,10 +2284,11 @@ def main() -> None:
 
 def _main_inner() -> None:
     parser = argparse.ArgumentParser(description="Stop 短状态等待回复门禁")
-    parser.add_argument("--client", choices=("antigravity", "claude", "codex"), default="antigravity")
+    parser.add_argument("--client", choices=("auto", "antigravity", "claude", "codex"), default="auto")
     parser.add_argument("--state-dir", default="")
     parser.add_argument("--log-dir", default="")
     args, _ = parser.parse_known_args()
+    args.client = user_words.detect_hook_client(args.client, __file__, args.state_dir)
     payload: Dict[str, Any] = {}
     try:
         payload = user_words.read_hook_payload()
@@ -2297,6 +2298,7 @@ def _main_inner() -> None:
             sys.stderr.write(f"{client_label} Stop JSON parse error: {e}\n")
         else:
             log_event("Stop:reply_repeat_guard", "unknown", f"Failed to parse stdin JSON: {e}")
+    args.client = user_words.detect_hook_client(args.client, __file__, args.state_dir, payload)
 
     try:
         response = (handle_claude_stop_repeat_guard({**payload, "_client": args.client}, Path(args.state_dir) if args.state_dir else None,

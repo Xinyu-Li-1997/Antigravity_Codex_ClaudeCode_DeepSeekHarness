@@ -60,11 +60,11 @@ description: >
 将 `HARNESS` 指向本机已安装技能脚本（上游维护可用 `template/user-guard/skills/cae-harness/scripts/cae_harness.py`）；Windows 用 `python -B -X utf8`，WSL2 与 Linux 用 `python3 -B -X utf8`：
 
 ```powershell
-# Windows PowerShell（按所用客户端选一行）：
-$HARNESS = "$HOME\.gemini\config\plugins\user-guard\skills\cae-harness\scripts\cae_harness.py" # Antigravity
-# $HARNESS = "$HOME\.codex\skills\cae-harness\scripts\cae_harness.py"                         # Codex
-# $HARNESS = "$HOME\.claude\skills\cae-harness\scripts\cae_harness.py"                        # Claude Code
-# $HARNESS = "$HOME\.dsh\skills\cae-harness\scripts\cae_harness.py"                           # DSH
+# Windows PowerShell（按当前使用的客户端取消对应行注释）：
+# $HARNESS = "$HOME\.gemini\config\plugins\user-guard\skills\cae-harness\scripts\cae_harness.py" # Antigravity
+# $HARNESS = "$HOME\.codex\skills\cae-harness\scripts\cae_harness.py"                            # Codex
+# $HARNESS = "$HOME\.claude\skills\cae-harness\scripts\cae_harness.py"                           # Claude Code
+# $HARNESS = "$HOME\.dsh\skills\cae-harness\scripts\cae_harness.py"                              # DSH
 ```
 
 ```powershell

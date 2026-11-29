@@ -57,7 +57,7 @@
 
   <!-- Parallel Split after Stage 1: Left = External Headless (with Stage 2 plan), Right = Internal Native (bypasses plan!) -->
   <path class="link-amber" d="M 367 412 L 367 458"/>
-  <text x="150" y="442" class="tag-amber">外部跨端无头路径（须经离线 plan 与重负载持票）</text>
+  <text x="382" y="442" class="tag-amber">外部跨端无头路径（须经离线 plan 与重负载持票）</text>
   <path class="link-green" d="M 1073 412 L 1073 458"/>
   <text x="1088" y="442" class="tag-green">同端原生路径（不经外置 plan，直达宿主原生编排）</text>
 

@@ -142,24 +142,28 @@ def render_rules_for_client(template_text: str, client: str = "") -> str:
 
 def _deep_merge_profile_overlay(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
     """合并本机 fleet_profile.local.json 覆盖层，禁止覆写 schema_version 且对 hook_safety 上限只紧不松。"""
+    import math
     merged: Dict[str, Any] = copy.deepcopy(base)
 
     def _merge(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         for k, v in src.items():
             if k == "schema_version":
                 continue
-            if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            if k == "hook_safety" and isinstance(dst.get(k), dict):
+                if not isinstance(v, dict):
+                    continue
                 orig_sub = copy.deepcopy(dst[k])
                 _merge(dst[k], v)
-                if k == "hook_safety":
-                    for bound_key, floor_val in (("wall_timeout_sec", 3), ("max_rss_mib", 256)):
-                        if bound_key in orig_sub and bound_key in dst[k]:
-                            bv, mv = orig_sub.get(bound_key), dst[k].get(bound_key)
-                            if isinstance(bv, (int, float)) and not isinstance(bv, bool):
-                                if isinstance(mv, (int, float)) and not isinstance(mv, bool):
-                                    dst[k][bound_key] = max(floor_val, min(bv, mv))
-                                else:
-                                    dst[k][bound_key] = bv
+                for bound_key, floor_val in (("wall_timeout_sec", 3), ("max_rss_mib", 256)):
+                    if bound_key in orig_sub:
+                        bv, mv = orig_sub.get(bound_key), dst[k].get(bound_key)
+                        if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)):
+                            if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(float(mv)) and float(mv) > 0:
+                                dst[k][bound_key] = max(floor_val, min(bv, mv))
+                            else:
+                                dst[k][bound_key] = bv
+            elif isinstance(v, dict) and isinstance(dst.get(k), dict):
+                _merge(dst[k], v)
             else:
                 dst[k] = copy.deepcopy(v)
 
@@ -1326,7 +1330,7 @@ def _probe_client_capabilities(
                     "requires_doc_update": True,
                     "detail": "DSH CLI --help 检出生命周期钩子关键词（启发式探测），建议立项评估硬钩子适配并补齐实测用例",
                 })
-            elif new_actionable_signals or major_bump:
+            if new_actionable_signals or major_bump:
                 evolution_signals.append({
                     "code": f"evolve_{client_name}_capabilities",
                     "client": client_name,
@@ -4893,7 +4897,7 @@ def main() -> None:
     tests_dir = repo_root / "tests"
 
     if not template_dir.is_dir():
-        print(f"[!] 错误：找不到反重力插件模板目录 {template_dir}", file=sys.stderr)
+        print(f"[!] 错误：找不到四客户端模板目录 {template_dir}", file=sys.stderr)
         sys.exit(1)
 
     if not args.skip_test and not args.dry_run and not tests_dir.is_dir():
