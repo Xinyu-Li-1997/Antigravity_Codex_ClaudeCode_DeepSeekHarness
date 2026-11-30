@@ -849,7 +849,7 @@ def _workflow_recovery_blocks(session_id: str, state_dir: Path, ticket=None, *, 
 
 
 def _handle_context_locked(conversation_id: str, event_name: str, explicit_source: str,
-                           transcript_path: Path, state_dir: Path,
+                           transcript_path: Path, state_dir: Path, logs_dir: Path,
                            payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     state_file = state_dir / f"{conversation_id}_compaction.json"
     state = _load_compaction_state(state_file, conversation_id)
@@ -864,6 +864,13 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
     if not has_user_input:
         if state_changed:
             user_words.atomic_write_json(state_file, state)
+        if event_name == "PreInvocation" and (state_dir / f"{conversation_id}_repeat_guard.json").is_file():
+            import reply_repeat_guard
+
+            # 轨迹重置后可能还没有新用户行，仍需清理旧轨迹的待决记录。
+            reply_repeat_guard.refresh_pending_empty(
+                payload or {}, transcript_path, state_dir, logs_dir, conversation_id, "antigravity",
+            )
         return {"injectSteps": []}
 
     pending_tickets = user_words.find_session_pending_tickets(conversation_id, state_dir)
@@ -990,6 +997,15 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
     if state_changed:
         user_words.atomic_write_json(state_file, state)
 
+    if event_name == "PreInvocation":
+        import reply_repeat_guard
+
+        reminder = reply_repeat_guard.refresh_pending_empty(
+            payload or {}, transcript_path, state_dir, logs_dir, conversation_id, "antigravity", before_model=True,
+        ).notice
+        if reminder:
+            injected_blocks.append(reminder)
+
     if not injected_blocks:
         return {"injectSteps": []}
 
@@ -1016,10 +1032,19 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "PreInvocati
     transcript_path_str = payload.get("transcriptPath")
     explicit_source = str(payload.get("source") or payload.get("eventSource") or "").strip().lower()
 
-    if explicit_source in ("startup", "fresh", "new"):
+    if explicit_source in ("startup", "fresh", "new", "clear", "reset"):
         if event_name == "SessionStart":
-            state_dir, _ = get_data_dirs()
+            state_dir, logs_dir = get_data_dirs()
             user_words.sweep_stale_lock_files(state_dir, HOOKS_DIR)
+            import reply_repeat_guard
+
+            reset_path = None
+            if isinstance(transcript_path_str, str) and transcript_path_str:
+                try:
+                    reset_path = user_words.resolve_compact_transcript_path(Path(transcript_path_str).expanduser())
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            reply_repeat_guard.clear_pending_empty_checks(state_dir, logs_dir, conversation_id, "antigravity", reset_path)
         log_event(event_name, conversation_id, f"Explicit {explicit_source} start. Skipping injection.")
         return {"injectSteps": []}
 
@@ -1030,13 +1055,13 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "PreInvocati
     if not transcript_path.exists() or not transcript_path.is_file():
         return {"injectSteps": []}
 
-    state_dir, _ = get_data_dirs()
+    state_dir, logs_dir = get_data_dirs()
     if event_name == "SessionStart":
         user_words.sweep_stale_lock_files(state_dir, HOOKS_DIR)
     try:
         with user_words.session_state_lock(state_dir, conversation_id):
             return _handle_context_locked(
-                conversation_id, event_name, explicit_source, transcript_path, state_dir, payload=payload
+                conversation_id, event_name, explicit_source, transcript_path, state_dir, logs_dir, payload=payload
             )
     except (TimeoutError, OSError) as exc:
         log_event(event_name, conversation_id, f"上下文状态未更新（{exc}）")

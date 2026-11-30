@@ -4167,6 +4167,111 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         self.assertIn("read_file", cl_ctx)
         self.assertIn("归档正文 SHA-256 与校验清单一致", cl_ctx)
 
+    def test_phase_b_pattern_1b_cross_turn_and_user_prompt_submit(self):
+        import reply_repeat_guard
+        import uguard_hook
+        from unittest import mock
+
+        state_dir = self.root / "phase_b_state"
+        logs_dir = self.root / "phase_b_logs"
+        state_dir.mkdir(exist_ok=True)
+        logs_dir.mkdir(exist_ok=True)
+
+        # 1) Antigravity 思考中并发插话延迟落盘空 DONE（Pattern 1B）：下轮 PreInvocation 提醒一次并立刻清空，随后零注入
+        agy_sid = "agy-p1b-e2e"
+        agy_tp = self.root / "agy_p1b_e2e.jsonl"
+        _append_jsonl(agy_tp, {"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "content": "请评估定性判断是否准确"})
+        _append_jsonl(agy_tp, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "status": "RUNNING", "thinking": "ongoing analysis"})
+        _append_jsonl(agy_tp, {"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 2, "content": "补充聚焦性能与展望"})
+        with mock.patch.object(session_context_loader, "get_data_dirs", return_value=(state_dir, logs_dir)):
+            # 抢占瞬间前序步骤仍 RUNNING，入队待查且暂不误报
+            out_pre1 = session_context_loader.handle_pre_invocation({"conversationId": agy_sid, "transcriptPath": str(agy_tp)})
+            self.assertEqual(out_pre1["injectSteps"], [])
+            # 随后前序步骤延迟落盘为纯思考空 DONE
+            _append_jsonl(agy_tp, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "status": "DONE", "thinking": "finished long draft", "thinking_tokens": 25654})
+            out_pre2 = session_context_loader.handle_pre_invocation({"conversationId": agy_sid, "transcriptPath": str(agy_tp)})
+            injected = "\n".join(s["systemMessage"]["systemMessage"] for s in out_pre2["injectSteps"])
+            self.assertIn("空白交付提醒", injected)
+            self.assertIn("Delivery:pattern_1b", (logs_dir / "lifecycle.log").read_text(encoding="utf-8"))
+            # 提醒已消费，再次 PreInvocation 零注入
+            out_pre3 = session_context_loader.handle_pre_invocation({"conversationId": agy_sid, "transcriptPath": str(agy_tp)})
+            self.assertEqual(out_pre3["injectSteps"], [])
+
+        # 2) Codex 与 Claude 默认 advisory/normal 会话：UserPromptSubmit 独立分支注入并与 handoff_gate 合并去重，正常对话零注入
+        for client in ("codex", "claude"):
+            sid = f"{client}-p1b-ups"
+            tp = self.root / f"{sid}.jsonl"
+            if client == "codex":
+                _append_jsonl(tp, {"type": "session_meta", "payload": {"id": sid, "cwd": str(self.root), "source": "cli"}})
+                _append_jsonl(tp, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}})
+                _append_jsonl(tp, {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "核查性能边界"}]}})
+                _append_jsonl(tp, {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "internal thought"}]}})
+                _append_jsonl(tp, {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}})
+            else:
+                _append_jsonl(tp, {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "核查性能边界"}})
+                _append_jsonl(tp, {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "thinking", "thinking": "internal thought"}]}})
+            res_ups = uguard_hook.dispatch_hook_event(
+                client=client, event="UserPromptSubmit",
+                payload={"session_id": sid, "transcript_path": str(tp), "prompt": "继续细化说明", "cwd": str(self.root)},
+                state_dir_str=str(state_dir), log_dir_str=str(logs_dir),
+            )
+            ctx = res_ups.get("hookSpecificOutput", {}).get("additionalContext", "")
+            self.assertIn("空白交付提醒", ctx, client)
+            # 消费后再查零注入
+            res_ups2 = uguard_hook.dispatch_hook_event(
+                client=client, event="UserPromptSubmit",
+                payload={"session_id": sid, "transcript_path": str(tp), "prompt": "继续细化说明", "cwd": str(self.root)},
+                state_dir_str=str(state_dir), log_dir_str=str(logs_dir),
+            )
+            self.assertEqual(res_ups2, {}, client)
+
+        # 合并去重验证
+        merged_ctx = uguard_hook._merge_prompt_context(
+            {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "交接温和提醒"}},
+            reply_repeat_guard._EMPTY_CHECK_NOTICE,
+        )
+        combined = merged_ctx["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("交接温和提醒", combined)
+        self.assertIn("空白交付提醒", combined)
+        deduped = uguard_hook._merge_prompt_context(merged_ctx, reply_repeat_guard._EMPTY_CHECK_NOTICE)
+        self.assertEqual(deduped["hookSpecificOutput"]["additionalContext"].count("空白交付提醒"), 1)
+
+        # 正常对话零注入
+        norm_sid = "cx-normal-zero"
+        norm_tp = self.root / f"{norm_sid}.jsonl"
+        _append_jsonl(norm_tp, {"type": "session_meta", "payload": {"id": norm_sid, "cwd": str(self.root), "source": "cli"}})
+        _append_jsonl(norm_tp, {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "读取配置"}]}})
+        _append_jsonl(norm_tp, {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已完成配置核对并确认关键字段无漂移。"}]}})
+        res_norm = uguard_hook.dispatch_hook_event(
+            client="codex", event="UserPromptSubmit",
+            payload={"session_id": norm_sid, "transcript_path": str(norm_tp), "prompt": "下一步", "cwd": str(self.root)},
+            state_dir_str=str(state_dir), log_dir_str=str(logs_dir),
+        )
+        self.assertEqual(res_norm, {})
+
+        # 3) S3 阻断 #3 回归：T1 迟到 Stop（带 T1 正文、无 turn_id）到达时 T2 已空终态，绝不错标 T2 已交付，T3 仍准确提醒 T2
+        late_sid = "cx-late-stop-t1"
+        late_tp = self.root / f"{late_sid}.jsonl"
+        t1_body = "第一轮已经完成网格收敛阶验证并产出完整表格。"
+        _append_jsonl(late_tp, {"type": "session_meta", "payload": {"id": late_sid, "cwd": str(self.root), "source": "cli"}})
+        _append_jsonl(late_tp, {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "执行第一轮"}]}})
+        _append_jsonl(late_tp, {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": t1_body}]}})
+        _append_jsonl(late_tp, {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "执行第二轮深度分析"}]}})
+        _append_jsonl(late_tp, {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "deep second turn thoughts"}]}})
+        _append_jsonl(late_tp, {"type": "event_msg", "payload": {"type": "task_complete"}})
+        # T1 迟到 Stop 无 turn_id
+        reply_repeat_guard.check_native_pending_empty(
+            {"session_id": late_sid, "transcript_path": str(late_tp), "last_assistant_message": t1_body},
+            state_dir, logs_dir, "codex", before_model=False,
+        )
+        # T3 提交时必须仍提醒 T2 空交付
+        res_t3 = uguard_hook.dispatch_hook_event(
+            client="codex", event="UserPromptSubmit",
+            payload={"session_id": late_sid, "transcript_path": str(late_tp), "prompt": "进入第三轮", "cwd": str(self.root)},
+            state_dir_str=str(state_dir), log_dir_str=str(logs_dir),
+        )
+        self.assertIn("空白交付提醒", res_t3.get("hookSpecificOutput", {}).get("additionalContext", ""))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

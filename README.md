@@ -35,7 +35,7 @@
 | 模块 | 生效方式 | 提供什么能力与平时怎么用 | 深入文档 |
 | --- | --- | --- | --- |
 | **1. 共用工程规则（`R0–R11`）** | 同步后自动加载 | 统一中文工程表述、原文行号复核、写边界与验收红线；按客户端协议自动裁剪，保留个人规则尾段 | [全局规则模板](template/user-guard/rules/AGENTS.md) |
-| **2. 后台安全护航** | 同步后自动运行 | AGY、Codex、Claude 三端单入口钩子与 DSH 原生沙箱联合防护：拦截越界写删与裸调 CLI，压缩后还原原话与未决票据，默认温和交接提醒并硬核验测试与外部账单 | [钩子与协议映射](docs/architecture-and-hooks.md#三全通道确认票据与三端四阶段钩子) |
+| **2. 后台安全护航** | 同步后自动运行 | AGY、Codex、Claude 三端单入口钩子与 DSH 原生沙箱联合防护：拦截越界写删与裸调 CLI，压缩后还原原话与未决票据，默认温和交接提醒，自动追回空白交付并硬核验测试与外部账单 | [钩子与协议映射](docs/architecture-and-hooks.md#三全通道确认票据与三端四阶段钩子) |
 | **3. 只读审查代理（`readonly-*`）** | 同端直接呼出（免票据） | 三端同源的原文摘录、逐行核对与独立推导只读角色，禁止修改文件或运行测试，适合源码初筛与文献核查 | [代理语义契约源](template/_shared/agents_spec.json) |
 | **4. 跨端调度与离线工具（`cae-harness`）** | 跨端或手动按需调用 | 支持显式点名锁端、四级隔离、白名单编码门禁（`gate`）与四项纯离线工具：分片评估（`read-plan`）、跨端查盲区（`cross-check`）、机械对账（`reconcile`）与文档卫生校验（`check-grounding`） | [工作流指南](docs/workflow-guide.md#三任务分流显式点名与角色选路) · [参数契约](template/user-guard/skills/cae-harness/SKILL.md) |
 | **5. 按需专项技能** | **仅点名时加载**（零常驻钩子） | `cae-writing` 规范论文、专著、报告与审稿回复写作；`cae-axioms` 提供双档硬公理状态机、净室复演与可选 Lean 4 纯核验签 | [写作规范](template/user-guard/skills/cae-writing/SKILL.md) · [公理状态机](template/user-guard/skills/cae-axioms/SKILL.md) |

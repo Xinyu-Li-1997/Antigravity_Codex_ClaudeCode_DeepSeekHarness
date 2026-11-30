@@ -46,10 +46,10 @@
 
 | 共有防护阶段 | 对应入口与核心职责 |
 | --- | --- |
-| 恢复与调用前 | `uguard_hook.py --event SessionStart/PreInvocation` 驱动 `session_context_loader.py` 与 `handoff_gate.py`，去噪恢复原话、实质子代理摘要、未决票据总览与对账指针并将手动 `/compact` 独立归档；`PostCompact` 驱动 `handoff_gate.py` 登记压缩计数与同偏移去重。 |
-| 新指令提交时 | `uguard_hook.py --event UserPromptSubmit`（Antigravity 在 `PreInvocation` 对账）评估交接阶段或宽限期，三端有钩子端默认均为 `advisory` 温和提醒，Antigravity `/goal` 激活期不启发式强杀。 |
+| 恢复与调用前 | `uguard_hook.py --event SessionStart/PreInvocation` 驱动 `session_context_loader.py` 与 `handoff_gate.py`，去噪恢复原话、实质子代理摘要、未决票据总览与对账指针并将手动 `/compact` 独立归档；Antigravity `PreInvocation` 同步回查延迟落盘的跨轮空白交付并按需注入一次温和提醒；`PostCompact` 驱动 `handoff_gate.py` 登记压缩计数与同偏移去重。 |
+| 新指令提交时 | `uguard_hook.py --event UserPromptSubmit`（Antigravity 在 `PreInvocation` 对账）评估交接阶段或宽限期（三端有钩子端默认均为 `advisory`，Antigravity `/goal` 激活期不启发式强杀），并在 Codex 与 Claude Code 附加独立轻量跨轮空白交付检查（无异常零注入，命中时与交接上下文去重合并，不改 `hooks.json` 字节）。 |
 | 工具执行前 | `uguard_hook.py --event PreToolUse` 驱动 `status_guard.py` 与 `handoff_gate.py`：硬守卫 R4 项目目录边界（外部续租强绑定调用标识与外部目标）、`apply_patch`/`run_workflow`/`manage_task(send_input)`、只读子代理与外部无头票据及裸调 CLI；放行同端只读多路与用户显式原生斜杠编排，AGY/Claude 未指示可写多路走宿主 `ask`，Codex 越界按 fail-closed `deny`。 |
-| 回合结束时 | `uguard_hook.py --event Stop` 驱动 `handoff_gate.py` 与 `reply_repeat_guard.py`：对外部无头 `run_id`、成败、Token 与 `reconcile_file` 账单、测试失败谎报、重复贴票与连续空等硬拦截；启发式实证门禁默认 `advisory` 记录并豁免 `.agents/`、`skills/` 与 `skill.md`。 |
+| 回合结束时 | `uguard_hook.py --event Stop` 驱动 `handoff_gate.py` 与 `reply_repeat_guard.py`：保护 Codex `continue: false` 硬停机不被覆盖；四通道核验纯思考空停与空输出拒收后的元确认误报并执行单次硬追回，对外部无头 `run_id`、成败、Token 与 `reconcile_file` 账单、测试失败谎报、重复贴票与连续空等硬拦截；启发式实证门禁默认 `advisory` 记录并豁免 `.agents/`、`skills/` 与 `skill.md`。 |
 
 Claude 默认随钩子同步 `~/.claude/hooks/ccswitch_admin.py`（`--no-claude-hooks` 跳过，`--with-cc-router` 另行分发 `~/.claude/router/`）；仅在获授权并传 `--disable-ccswitch-prompts` 或 `--purge-ccswitch-legacy` 时，先在线备份 `cc-switch.db` 再处理旧记录。
 

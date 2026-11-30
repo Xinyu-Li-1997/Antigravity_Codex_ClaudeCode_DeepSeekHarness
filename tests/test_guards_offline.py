@@ -2326,10 +2326,17 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
             with self.subTest(allowed=cmd):
                 self.assertEqual(self.pre("run_command", {"CommandLine": cmd})["decision"], "allow")
         fake_hook = self.project / ".gemini/config/plugins/user-guard/hooks/reply_repeat_guard.py"
-        res_hook = self.pre("read_file", {"Path": str(fake_hook)})
-        self.assertEqual(res_hook["decision"], "deny")
-        self.assertIn("无需读取门禁钩子源码", res_hook["reason"])
-        self.assertEqual(self.pre("read_file", {"Path": str(self.project / "sess_user_words.md")})["decision"], "allow")
+        is_file = Path.is_file
+
+        def standalone_project_file(path):
+            # 临时目录设在仓内时，模拟通用课题目录的独立祖先链。
+            return path != REPO_ROOT / "install.py" and is_file(path)
+
+        with unittest.mock.patch.object(Path, "is_file", standalone_project_file):
+            res_hook = self.pre("read_file", {"Path": str(fake_hook)})
+            self.assertEqual(res_hook["decision"], "deny")
+            self.assertIn("无需读取门禁钩子源码", res_hook["reason"])
+            self.assertEqual(self.pre("read_file", {"Path": str(self.project / "sess_user_words.md")})["decision"], "allow")
         up_res = status_guard.handle_pre_tool_use({
             "conversationId": "session-fixture",
             "cwd": str(REPO_ROOT),
@@ -5079,6 +5086,346 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         )
         self.assertIn("warn-1", m_pt.get("systemMessage", ""))
         self.assertIn("warn-2", m_pt.get("systemMessage", ""))
+
+    def test_pattern_1b_late_done_is_confirmed_then_consumed_once(self) -> None:
+        import session_context_loader
+
+        sid = "agy-late-done"
+        payload = {"conversationId": sid, "transcriptPath": str(self.trace), "terminationReason": "model_stop"}
+        state_file = self.state / f"{sid}_repeat_guard.json"
+        _append_jsonl(self.trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "RUNNING", "thinking_tokens": 3})
+        _append_jsonl(self.trace, {"type": "USER_INPUT", "step_index": 3, "content": "请补充推导"})
+        self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+        pending = json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"]
+        self.assertEqual(len(pending), 1)
+        self.assertFalse(pending[0]["confirmed"])
+
+        _append_jsonl(self.trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "DONE", "thinking_tokens": 3})
+        self.assertEqual(reply_repeat_guard.handle_stop_repeat_guard(payload), {"decision": "allow"})
+        pending = json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"]
+        self.assertTrue(pending[0]["confirmed"])
+
+        with unittest.mock.patch.object(reply_repeat_guard, "_save_repeat_state", side_effect=OSError("写入失败")):
+            self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"], pending)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(session_context_loader.handle_pre_invocation, [payload, payload]))
+        self.assertEqual(results.count({"injectSteps": []}), 1)
+        step, = next(result["injectSteps"] for result in results if result["injectSteps"])
+        self.assertIn("用户尚未收到正文", step["systemMessage"]["systemMessage"])
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"], [])
+        events = [json.loads(line) for line in (self.logs / "lifecycle.log").read_text(encoding="utf-8").splitlines()]
+        hits = [event for event in events if event["event"] == "Delivery:pattern_1b"]
+        self.assertEqual([event["terminal_class"] for event in hits], ["thinking_only_empty"])
+
+    def test_pattern_1b_rechecks_a_step_rewritten_before_the_compaction_cursor(self) -> None:
+        import session_context_loader
+
+        sid = "agy-rewritten-step"
+        payload = {"conversationId": sid, "transcriptPath": str(self.trace)}
+        _append_jsonl(self.trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "RUNNING", "thinking_tokens": 3})
+        _append_jsonl(self.trace, {"type": "USER_INPUT", "step_index": 3, "content": "请补充推导"})
+        self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+        compaction_file = self.state / f"{sid}_compaction.json"
+        cursor = json.loads(compaction_file.read_text(encoding="utf-8"))["scannedByteOffset"]
+
+        snapshot = self.trace.read_bytes().replace(b'"RUNNING"', b'"DONE"   ')
+        self.assertEqual(len(snapshot), cursor)
+        self.trace.write_bytes(snapshot)
+        result = session_context_loader.handle_pre_invocation(payload)
+        self.assertIn("用户尚未收到正文", result["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+
+    def test_pattern_1b_pending_queue_is_bounded_and_clears_on_delivery(self) -> None:
+        import session_context_loader
+
+        sid = "agy-pending-cap"
+        state_file = self.state / f"{sid}_repeat_guard.json"
+        payload = {"conversationId": sid, "transcriptPath": str(self.trace), "terminationReason": "model_stop"}
+        for index in range(2, 15, 2):
+            _append_jsonl(self.trace, {"type": "PLANNER_RESPONSE", "step_index": index,
+                                      "status": "RUNNING", "thinking_tokens": 3})
+            _append_jsonl(self.trace, {"type": "USER_INPUT", "step_index": index + 1,
+                                      "content": f"继续核对第 {index} 项"})
+            self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        pending = state["pendingEmptyCheckSteps"]
+        self.assertEqual([item["user"][0] for item in pending], [7, 9, 11, 13])
+        self.assertTrue(all(not item["confirmed"] for item in pending))
+        self.assertEqual(state["version"], 2)
+
+        _append_jsonl(self.trace, {"type": "PLANNER_RESPONSE", "step_index": 16, "status": "DONE",
+                                  "content": "补充核对结果。边界通量成对抵消，守恒残差为零。"})
+        _append_jsonl(self.trace, {"type": "PLANNER_RESPONSE", "step_index": 14,
+                                  "status": "DONE", "thinking": "推导草稿"})
+        self.assertEqual(reply_repeat_guard.handle_stop_repeat_guard(payload), {"decision": "allow"})
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"], [])
+        self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+        log_file = self.logs / "lifecycle.log"
+        if log_file.is_file():
+            self.assertNotIn("Delivery:pattern_1b", log_file.read_text(encoding="utf-8"))
+
+    def test_pattern_1b_clears_on_cancel_topic_switch_and_reset(self) -> None:
+        import session_context_loader
+
+        for index, action in enumerate(("取消上一个请求", "切换话题：介绍网格生成", "startup", "replace", "truncate")):
+            with self.subTest(action=action):
+                sid = f"agy-interruption-{index}"
+                trace = self.root / f"{sid}.jsonl"
+                payload = {"conversationId": sid, "transcriptPath": str(trace), "terminationReason": "model_stop"}
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 1, "content": "说明边界条件"})
+                _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "RUNNING", "thinking_tokens": 3})
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 3, "content": "请补齐推导"})
+                self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+                _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "DONE", "thinking_tokens": 3})
+                self.assertEqual(reply_repeat_guard.handle_stop_repeat_guard(payload), {"decision": "allow"})
+                state_file = self.state / f"{sid}_repeat_guard.json"
+                self.assertTrue(json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"][0]["confirmed"])
+
+                if action == "startup":
+                    session_context_loader.handle_session_start({**payload, "source": "startup"})
+                    _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 4, "status": "DONE", "thinking_tokens": 3})
+                    _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 5, "content": "另开一个会话"})
+                elif action == "replace":
+                    replacement = trace.with_suffix(".next.jsonl")
+                    _append_jsonl(replacement, {"type": "USER_INPUT", "step_index": 1, "content": "另开一个会话"})
+                    replacement.replace(trace)
+                elif action == "truncate":
+                    trace.write_bytes(b"")
+                else:
+                    _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 4, "content": action})
+                self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+                self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"], [])
+
+    def test_phase_a_delivery_guard_and_codex_stop_merge(self) -> None:
+        from unittest import mock
+        import uguard_hook
+
+        state_dir = self.root / "phase_a_state"
+        logs_dir = self.root / "phase_a_logs"
+        state_dir.mkdir(exist_ok=True)
+        logs_dir.mkdir(exist_ok=True)
+
+        # 1) Antigravity Pattern 1A：定语型 300+ 字元确认与双向复盘元确认均触发单次硬阻断，重复同轮或续跑态放行
+        agy_tp = self.root / "agy_pattern_1a.jsonl"
+        meta_with_clause = (
+            "上一轮关于当前求解器性能与展望的详细定性体检报告已生成。\n\n"
+            "请问接下来您希望我做哪一项？\n"
+            "1. 按当前口径整理精简版说明文档与核对表；\n"
+            "2. 先核查核心公开模块边界；\n"
+            "3. 继续讨论具体数值算例的收敛判据与边界条件细节。"
+        )
+        _append_jsonl(agy_tp, {"type": "USER_INPUT", "step_index": 0, "content": "请评估当前求解器性能与展望"})
+        _append_jsonl(agy_tp, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "thinking": "deep critique", "tool_calls": [{"name": "read_file", "id": "c1"}]})
+        _append_jsonl(agy_tp, {"type": "GENERIC", "step_index": 2, "tool_result": "ok", "call_id": "c1"})
+        _append_jsonl(agy_tp, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 3, "thinking": "long internal draft", "thinking_tokens": 21298})
+        _append_jsonl(agy_tp, {"type": "ERROR_MESSAGE", "step_index": 4, "content": "Error: model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again"})
+        _append_jsonl(agy_tp, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 5, "thinking": "retry meta ack", "content": meta_with_clause})
+
+        with mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(state_dir, logs_dir)):
+            base_payload = {
+                "conversationId": "agy-p1a-clause",
+                "terminationReason": "model_stop",
+                "transcriptPath": str(agy_tp),
+                "lastUserInput": "请评估当前求解器性能与展望",
+            }
+            r1 = reply_repeat_guard.handle_stop_repeat_guard(base_payload)
+            self.assertEqual(r1["decision"], "continue")
+            self.assertIn("上一轮正文为空", r1["reason"])
+            # 单次原子熔断：同轮二次触发放行
+            r2 = reply_repeat_guard.handle_stop_repeat_guard(base_payload)
+            self.assertEqual(r2["decision"], "allow")
+            # continuationActive=True 直接放行
+            r_cont = reply_repeat_guard.handle_stop_repeat_guard({**base_payload, "continuationActive": True})
+            self.assertEqual(r_cont["decision"], "allow")
+
+            # 2) Antigravity 同轮先调工具再纯思考空停（无重试），命中 thinking_only_empty_output 单次阻断
+            agy_empty = self.root / "agy_thinking_empty.jsonl"
+            _append_jsonl(agy_empty, {"type": "USER_INPUT", "step_index": 0, "content": "复核离散边界条件"})
+            _append_jsonl(agy_empty, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "tool_calls": [{"name": "read_file", "id": "c2"}]})
+            _append_jsonl(agy_empty, {"type": "GENERIC", "step_index": 2, "tool_result": "lines", "call_id": "c2"})
+            _append_jsonl(agy_empty, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 3, "thinking": "only thoughts", "thinking_tokens": 13854})
+            r_empty = reply_repeat_guard.handle_stop_repeat_guard({
+                "conversationId": "agy-empty-after-tool",
+                "terminationReason": "model_stop",
+                "transcriptPath": str(agy_empty),
+                "lastUserInput": "复核离散边界条件",
+            })
+            self.assertEqual(r_empty["decision"], "continue")
+            self.assertIn("Stop:delivery_guard", (logs_dir / "lifecycle.log").read_text(encoding="utf-8"))
+
+            # 3) 负例零误杀：合法短回复、实质正文交付、可见拒答、max_tokens、网络 EOF 均不误拦
+            for name, records, last_content in (
+                (
+                    "valid-short",
+                    [
+                        {"type": "USER_INPUT", "step_index": 0, "content": "确认是否继续？"},
+                        {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "content": "是，已确认继续。"},
+                    ],
+                    "是，已确认继续。",
+                ),
+                (
+                    "substantive-after-retry",
+                    [
+                        {"type": "USER_INPUT", "step_index": 0, "content": "给出双向复盘"},
+                        {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "thinking": "draft"},
+                        {"type": "ERROR_MESSAGE", "step_index": 2, "content": "Error: model output error: model output must contain either output text or tool calls, these cannot both be empty"},
+                        {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 3, "content": "上一轮已为您做了双向复盘，以下补发完整表格：\n\n| 维度 | 结论 |\n| --- | --- |\n| 精度 | 通过 |\n"},
+                    ],
+                    None,
+                ),
+                (
+                    "visible-refusal",
+                    [
+                        {"type": "USER_INPUT", "step_index": 0, "content": "尝试危险操作"},
+                        {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "stop_reason": "refusal", "content": "无法执行该请求。"},
+                    ],
+                    "无法执行该请求。",
+                ),
+                (
+                    "max-tokens-trunc",
+                    [
+                        {"type": "USER_INPUT", "step_index": 0, "content": "输出长报告"},
+                        {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "finish_reason": "max_tokens", "thinking": "thought"},
+                    ],
+                    "",
+                ),
+                (
+                    "network-eof",
+                    [
+                        {"type": "USER_INPUT", "step_index": 0, "content": "执行分析"},
+                        {"type": "ERROR_MESSAGE", "step_index": 1, "content": "API error (attempt 1): stream reading error: unexpected EOF"},
+                        {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 2, "thinking": "partial"},
+                    ],
+                    "",
+                ),
+            ):
+                tp_neg = self.root / f"agy_neg_{name}.jsonl"
+                for rec in records:
+                    _append_jsonl(tp_neg, rec)
+                res_neg = reply_repeat_guard.handle_stop_repeat_guard({
+                    "conversationId": f"agy-neg-{name}",
+                    "terminationReason": "model_stop",
+                    "transcriptPath": str(tp_neg),
+                })
+                self.assertEqual(res_neg["decision"], "allow", f"负例 {name} 不应误拦截: {res_neg}")
+
+        # 4) Codex 未刷盘重试元回复（Pattern 1A）与 Claude 分离 thinking 块均触发 block，stop_hook_active=True 放行
+        cx_tp = self.root / "codex_p1a_unflushed.jsonl"
+        _append_jsonl(cx_tp, {"type": "session_meta", "payload": {"id": "cx-p1a-1", "cwd": str(self.project), "source": "cli"}})
+        _append_jsonl(cx_tp, {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "评估架构方案"}]}})
+        _append_jsonl(cx_tp, {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "long thoughts"}]}})
+        _append_jsonl(cx_tp, {"type": "event_msg", "payload": {"type": "error", "message": "model output must contain either output text or tool calls"}})
+        cx_payload = {
+            "_client": "codex",
+            "session_id": "cx-p1a-1",
+            "transcript_path": str(cx_tp),
+            "last_assistant_message": "上一轮已为您做了双向复盘，您可以直接查看这个平衡判断。",
+        }
+        r_cx = reply_repeat_guard.handle_claude_stop_repeat_guard(cx_payload, state_dir, logs_dir)
+        self.assertEqual(r_cx.get("decision"), "block")
+        r_cx_repeat = reply_repeat_guard.handle_claude_stop_repeat_guard(cx_payload, state_dir, logs_dir)
+        self.assertEqual(r_cx_repeat, {})
+        r_cx_active = reply_repeat_guard.handle_claude_stop_repeat_guard({**cx_payload, "stop_hook_active": True}, state_dir, logs_dir)
+        self.assertEqual(r_cx_active, {})
+
+        cl_tp = self.root / "claude_p1a.jsonl"
+        _append_jsonl(cl_tp, {"type": "user", "message": {"role": "user", "content": "核对架构权衡"}})
+        _append_jsonl(cl_tp, {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "deep reasoning"}]}})
+        _append_jsonl(cl_tp, {"type": "error", "message": "model output must contain either output text or tool calls"})
+        _append_jsonl(cl_tp, {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": "The prior analysis delivery is complete. Let me know which next step you prefer."},
+        ]}})
+        cl_payload = {
+            "_client": "claude",
+            "session_id": "cl-p1a-1",
+            "transcript_path": str(cl_tp),
+            "last_assistant_message": "The prior analysis delivery is complete. Let me know which next step you prefer.",
+        }
+        r_cl = reply_repeat_guard.handle_claude_stop_repeat_guard(cl_payload, state_dir, logs_dir)
+        self.assertEqual(r_cl.get("decision"), "block")
+
+        # 5) uguard_hook Codex Stop 合并保护：handoff_gate 返回 continue=False 时 r1 不得覆写终止指令，仅合并 systemMessage
+        with mock.patch.object(
+            uguard_hook, "_run_native_handoff",
+            return_value={"continue": False, "stopReason": "已记录交接结构", "systemMessage": "handoff-msg"},
+        ), mock.patch.object(
+            reply_repeat_guard, "handle_claude_stop_repeat_guard",
+            return_value={"decision": "block", "reason": "blocked", "systemMessage": "repeat-msg"},
+        ):
+            merged = uguard_hook.dispatch_hook_event(
+                client="codex", event="Stop", payload={"session_id": "cx-merge-1"},
+                state_dir_str=str(state_dir), log_dir_str=str(logs_dir),
+            )
+            self.assertIs(merged.get("continue"), False)
+            self.assertEqual(merged.get("stopReason"), "已记录交接结构")
+            self.assertNotIn("decision", merged)
+            self.assertIn("handoff-msg", merged.get("systemMessage", ""))
+            self.assertIn("repeat-msg", merged.get("systemMessage", ""))
+
+        # 6) S3 阻断 #1：handoff_gate 返回 continue=False 时，即便复读守卫抛异常或遇到 content:null 也不丢硬停机
+        cx_null_tp = self.root / "codex_null_content.jsonl"
+        _append_jsonl(cx_null_tp, {"type": "session_meta", "payload": {"id": "cx-null-1", "cwd": str(self.project), "source": "cli"}})
+        _append_jsonl(cx_null_tp, {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "核对"}]}})
+        _append_jsonl(cx_null_tp, {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": None}})
+        _, _, null_reply, _ = reply_repeat_guard._codex_turn_reply({"_client": "codex", "session_id": "cx-null-1", "transcript_path": str(cx_null_tp)})
+        self.assertEqual(null_reply, "")
+        with mock.patch.object(
+            uguard_hook, "_run_native_handoff",
+            return_value={"continue": False, "stopReason": "交接硬停机"},
+        ), mock.patch.object(
+            reply_repeat_guard, "handle_claude_stop_repeat_guard",
+            side_effect=RuntimeError("boom"),
+        ):
+            safe_stop = uguard_hook.dispatch_hook_event(
+                client="codex", event="Stop", payload={"session_id": "cx-merge-err"},
+                state_dir_str=str(state_dir), log_dir_str=str(logs_dir),
+            )
+            self.assertIs(safe_stop.get("continue"), False)
+            self.assertEqual(safe_stop.get("stopReason"), "交接硬停机")
+
+        # 7) S3 阻断 #2a：拒收后补答含定量工程结论不误拦；阻断 #2b：无新 last_assistant_message 时不倒置旧元回复
+        with mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(state_dir, logs_dir)):
+            agy_metric = self.root / "agy_metric_reply.jsonl"
+            _append_jsonl(agy_metric, {"type": "USER_INPUT", "step_index": 0, "content": "给出最大位移计算结果"})
+            _append_jsonl(agy_metric, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "thinking": "compute"})
+            _append_jsonl(agy_metric, {"type": "ERROR_MESSAGE", "step_index": 2, "content": "Error: model output error: model output must contain either output text or tool calls, these cannot both be empty"})
+            _append_jsonl(agy_metric, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 3, "content": "上一轮已完成计算。最大位移为 0.42 mm，低于 1 mm 限值。"})
+            r_metric = reply_repeat_guard.handle_stop_repeat_guard({
+                "conversationId": "agy-metric-ok",
+                "terminationReason": "model_stop",
+                "transcriptPath": str(agy_metric),
+            })
+            self.assertEqual(r_metric["decision"], "allow")
+
+            # S3 建议 #1：Antigravity 同轮插入 SYSTEM_MESSAGE 不截断 Pattern 1A 前两段证据
+            agy_sys = self.root / "agy_sys_mid.jsonl"
+            _append_jsonl(agy_sys, {"type": "USER_INPUT", "step_index": 0, "content": "复盘对比口径"})
+            _append_jsonl(agy_sys, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "thinking": "deep review"})
+            _append_jsonl(agy_sys, {"type": "ERROR_MESSAGE", "step_index": 2, "content": "Error: model output error: model output must contain either output text or tool calls, these cannot both be empty"})
+            _append_jsonl(agy_sys, {"type": "SYSTEM_MESSAGE", "step_index": 3, "content": "[Message] background task finished"})
+            _append_jsonl(agy_sys, {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 4, "content": "上一轮已为您做了双向复盘，您可以直接查看这个平衡判断。"})
+            r_sys = reply_repeat_guard.handle_stop_repeat_guard({
+                "conversationId": "agy-sys-mid",
+                "terminationReason": "model_stop",
+                "transcriptPath": str(agy_sys),
+            })
+            self.assertEqual(r_sys["decision"], "continue")
+
+        cx_inv = self.root / "codex_inverted_order.jsonl"
+        _append_jsonl(cx_inv, {"type": "session_meta", "payload": {"id": "cx-inv-1", "cwd": str(self.project), "source": "cli"}})
+        _append_jsonl(cx_inv, {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "继续检查"}]}})
+        _append_jsonl(cx_inv, {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "上一轮已为您整理结论。"}]}})
+        _append_jsonl(cx_inv, {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "more thoughts"}]}})
+        _append_jsonl(cx_inv, {"type": "event_msg", "payload": {"type": "error", "message": "model output must contain either output text or tool calls"}})
+        r_inv = reply_repeat_guard.handle_claude_stop_repeat_guard(
+            {"_client": "codex", "session_id": "cx-inv-1", "transcript_path": str(cx_inv)},
+            state_dir, logs_dir,
+        )
+        self.assertEqual(r_inv, {})
 
 
 if __name__ == "__main__":

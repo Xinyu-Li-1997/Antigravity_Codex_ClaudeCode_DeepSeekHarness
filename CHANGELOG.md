@@ -2,6 +2,23 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.0.2] - 2026-11-29
+
+围绕跨客户端与多类大模型的“纯思考零正文（Thinking-Only Empty Output）”及重试“已交付幻觉”故障，在三端 `hooks.json` 字节零改动的前提下落地跨端空白交付追回、跨轮并发抢占提醒、无头引擎正文/推理拆栏与净室漏件披露，并归集发版标签 CI 修复：
+
+- **三端单入口空白交付追回与跨轮并发抢占提醒（`template/user-guard/hooks/{reply_repeat_guard,session_context_loader,uguard_hook}.py`、`tests/test_guards_offline.py`、`tests/test_lifecycle_offline.py`）**：
+  - **四通道统一归一化与 `Stop` 单次硬追回**：在 `reply_repeat_guard.py` 中将 Antigravity、Codex 与 Claude Code 轨迹统一归一化为推理态、可见正文、工具活动与终态类别四通道，明确区分可见拒答、`max_tokens` 截断、网络 EOF 与纯思考空输出。修复 `Stop` 空正文短路放行盲区，对“无重试纯思考空停（支持先调工具后末步纯思考空停）”与“前序纯思考空步 + 空输出拒收报错 + 重试空壳元确认短回复”三段铁证默认执行单次硬阻断追回正文，同时排除带定量工程结论或结构化正文的正常补答、防止无新 `last_assistant_message` 时倒置旧文本、忽略同轮后台 `SYSTEM_MESSAGE` 干扰，并通过 `repeat_guard.json` `version == 2` 可选字段 `deliveryGuardBlockedTurns` 实施单轮单次原子熔断。
+  - **跨轮并发抢占追踪与 `UserPromptSubmit` 轻量分支**：新增有界 `pendingEmptyCheckSteps`（上限 4 条）跟踪因思考期间用户追加输入而延迟落盘为空 `DONE` 的前序回合，在 Antigravity `PreInvocation` 与 Codex/Claude `UserPromptSubmit`（在 `uguard_hook.py` 新增独立轻量上下文检查分支并与 `handoff_gate` 的 `additionalContext` 去重合并）注入一次温和提醒并在消费、补充交付、取消或会话重置时清理；缺失 `turn_id` 的迟到 `Stop` 不得覆盖已空终态新轮，三端 `hooks.json` 保持字节恒定以保护 Codex `[hooks.state]` 信任哈希。
+  - **Codex `Stop` 硬停机合并加固**：加固 `uguard_hook.py` `Stop` 合并路径，当 `handoff_gate` 已返回 `continue: false` 时隔离复读守卫异常且绝不覆写硬停机指令；同步修复 `_codex_turn_reply` 处理 `content: null` 的健壮性。
+- **无头调度器正文/推理拆栏、软超时隔离与净室透明披露（`template/user-guard/skills/cae-harness/scripts/_harness/engines.py`、`template/user-guard/rules/AGENTS.md`、`tests/test_harness_offline.py`、`tests/test_v30_contracts_offline.py`）**：
+  - `_session_trace` 将正式可见回复（`last_messages`）与内部推理摘录（经 `_redact_runtime_secret` 脱敏的 `reasoning_excerpt`）拆栏分列，不再以推理文本冒充正式交付；软超时 `completed_output()` 过滤纯推理事件，杜绝内部思考草稿中的 JSON 被误解包为成功回执；进程正常退出但仅产生内部思考时于 `invalid_output` 附加 `delivery_anomaly: "thinking_only_empty_output"` 与不覆盖前置诊断（如 `soft-denying`）的提示。
+  - `_inline_readonly_prompt` 在多文件 `clean_room` 过滤代理规则文件时不再静默报零省略，改为显式写入 `excluded_instruction_files` 与 `omitted_files`。
+  - 在全局规则模板 `R3.6` 增补 `@client:dsh` 无钩子端空白回复与续接自检兜底条款及 `@client:hooks` 配套约束（通过四端零禁词与 `< 16,000 B` 离线契约测试）。
+- **发版 CI 对齐、真内核测试心跳与文档同步（`.github/workflows/ci.yml`、`tests/test_axioms_offline.py`、`README.md`、`AGENTS.md`、`docs/`、`template/user-guard/`、`CITATION.cff`）**：
+  - 归集 `28a719a` 与 `675c365` 对沙箱 `all_aligned` 断言及入口总览的修复，确保新补丁标签完整通过全套离线与标签版本一致性 CI 门禁；将 `tests/test_axioms_offline.py` 中真实 Lean 编译器校验（`--run-lean`/`--wsl-lean`）改为周期心跳进度提醒加宽松防死锁兜底（普通离线子命令保持 `30s` 限值），避免本机冷编被短硬限时误杀；同步更新四级受众文档与版本号元数据。
+
+---
+
 ## [3.0.1] - 2026-11-29
 
 基于双端（原生 `/swarm` 7 路并行 + 外部跨端独立对抗审查）全仓与 GitHub 线上网页交叉只读审计，完成队列 A/B 元层演进归集、13 项阻断级安全/状态机/调度/测试缺陷修复、4 张 SVG 几何渲染修复与文档口径校准：
@@ -370,7 +387,7 @@
 
 ## [1.18.3] - 2026-11-21
 
-基于 WSL2 重型科学计算课题会话（`V14 总控`）真实轨迹复盘，消除待批票据跨后台唤醒重复刷屏、Windows `codex.exe` 只读关闭内联盲读跳票与完工账单反引号误拦，并将日常对话确认展示精简为 3 句话极简确认条加本地明细文件链接：
+基于 WSL2 重型科学计算长会话真实轨迹复盘，消除待批票据跨后台唤醒重复刷屏、Windows `codex.exe` 只读关闭内联盲读跳票与完工账单反引号误拦，并将日常对话确认展示精简为 3 句话极简确认条加本地明细文件链接：
 
 - **日常对话 3 句话极简确认条 `chat_brief` 与后台唤醒防重复贴票（`cae_harness.py`、`reply_repeat_guard.py`、`status_guard.py`、`user_words.py`）**：
   - `cae_harness.py plan` 在保留 `<ticket_id>_card.md`（内含 4 列总览表与 14 项完整参数明细）、`compact_summary_card` 与 `compact_handoff_prompt_block` 供明细文件、压缩恢复及跨会话强制交接使用的同时，新增面向日常对话的 3 句话极简确认条 `chat_brief`（一句话目标与读写边界及各路模型挡位、可点击 `<ticket_id>_card.md` 链接、加粗确认动作提示），彻底取消日常聊天框贴表占窗；

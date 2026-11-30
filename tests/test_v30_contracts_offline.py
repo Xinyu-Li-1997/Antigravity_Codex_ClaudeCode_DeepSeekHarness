@@ -386,7 +386,9 @@ class TestV30ContractsOffline(unittest.TestCase):
             self.assertNotIn("移动文件 或执行", rendered, client)
             self.assertNotIn("。。", rendered, client)
             self.assertNotIn("；。", rendered, client)
+            self.assertLess(len(rendered.encode("utf-8")), 16000, f"{client} 规则渲染超过 16000 B")
         dsh_rules = INSTALLER.render_rules_for_client(raw_rules, "dsh")
+        self.assertIn("每轮结束前自检可见正文与工具交付", dsh_rules)
         for forbidden in (
             "GOAL_CANCELLED",
             "CC Switch",

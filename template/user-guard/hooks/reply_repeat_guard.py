@@ -3,13 +3,14 @@
 """
 reply_repeat_guard.py - Stop 阶段长会话交接核查与重复等待回复拦截钩子 (user-guard)
 
-在模型准备结束当前回合时执行两项检查（互不干扰后台正常任务）：
+在模型准备结束当前回合时执行以下检查：
 1. 长会话收尾阶段（drain / freeze）交接核查（配合 handoff_gate.py）：
    - 检查是否已写入非空交接文档，或在回复中给出可直接复制的【新对话提示词】；开启 /goal 时同步检查末尾是否包含 `<!-- GOAL_CANCELLED -->` 标记（每个用户回合最多提醒补齐一次）。
 2. 连续重复空等回复拦截：
    - 读取会话轨迹末尾窗口（文件超过 256 KB 时仅扫描尾部窗口，单回合超长时向前分块定位回合起点）；
    - 判断最新回复是否属于无实质进展的短等待提示（不超过 300 字符、含后台运行等待词、不含向用户提问或请用户决定的词）；
    - 相邻回复按保留数字的归一化文本比对（保留迭代步数与残差数值），仅当同一回合连续三次输出内容相近的无增量短等待回复时触发一次拦截提醒。
+3. 核实空白交付与空输出拒收后的误报，按回合记录补正并至多阻断一次；跨轮抢占仅在下次调用前提醒。
 """
 
 # ① 常量、阈值与宿主依赖
@@ -22,8 +23,9 @@ import os
 import re
 import sys
 import traceback
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 HOOKS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOOKS_DIR))
@@ -202,6 +204,9 @@ def _load_repeat_state(
             data = json.loads(state_file.read_text(encoding="utf-8-sig"))
             if (isinstance(data, dict) and data.get("version") == 2
                     and data.get("conversationId") == conversation_id and isinstance(data.get("turns"), dict)):
+                delivery_turns = data.get("deliveryGuardBlockedTurns", [])
+                if not isinstance(delivery_turns, list) or any(not isinstance(key, str) or not key for key in delivery_turns):
+                    raise ValueError("空白交付补正记录格式错误")
                 for record in data["turns"].values():
                     if (not isinstance(record, dict)
                             or type(record.get("consecutiveShortWaitCount")) is not int
@@ -320,12 +325,15 @@ def _iter_located_lines_before_offset(
     transcript_path: Path,
     end_offset: int,
     lower_bound: int = 0,
+    *,
+    chunk_bytes: Optional[int] = None,
 ):
     pos = end_offset
     carry = b""
+    block_size = chunk_bytes or TAIL_SCAN_BYTES
     with open(transcript_path, "rb") as f:
         while pos > lower_bound:
-            chunk_start = max(lower_bound, pos - TAIL_SCAN_BYTES)
+            chunk_start = max(lower_bound, pos - block_size)
             f.seek(chunk_start)
             chunk = f.read(pos - chunk_start)
             buf = chunk + carry
@@ -433,6 +441,7 @@ def extract_current_turn_latest_reply(transcript_path_str: Optional[str]) -> Tup
 
     turn_key = "turn_0_initial"
     turn_start_pos = 0
+    turn_start_step = None
 
     for i in range(len(steps) - 1, -1, -1):
         st = steps[i]
@@ -441,6 +450,7 @@ def extract_current_turn_latest_reply(transcript_path_str: Optional[str]) -> Tup
             c_hash = hashlib.sha256(str(st.get("content", "")).encode("utf-8")).hexdigest()[:12]
             turn_key = f"turn_{s_idx}_{c_hash}"
             turn_start_pos = i + 1
+            turn_start_step = st.get("step_index")
             break
 
     if turn_key == "turn_0_initial" and window_start_offset > 0:
@@ -451,6 +461,8 @@ def extract_current_turn_latest_reply(transcript_path_str: Optional[str]) -> Tup
     latest_is_truncated = False
 
     for pos, st in enumerate(steps[turn_start_pos:], start=turn_start_pos):
+        if type(turn_start_step) is int and type(st.get("step_index")) is int and st["step_index"] < turn_start_step:
+            continue
         if st.get("type") == "PLANNER_RESPONSE" or st.get("source") == "MODEL":
             # 排除工具输出 GENERIC 步骤
             if st.get("type") == "GENERIC":
@@ -497,6 +509,680 @@ def extract_current_turn_latest_reply(transcript_path_str: Optional[str]) -> Tup
         latest_text = full_map.get(latest_step_idx) or latest_text
 
     return turn_key, latest_step_idx, latest_text
+
+
+_DELIVERY_STOP_FIELDS = ("terminationReason", "termination_reason", "stop_reason", "stopReason",
+                         "finish_reason", "finishReason", "finished_reason")
+_DELIVERY_NORMAL_STOPS = {"model_stop", "no_tool_call", "end_turn", "stop", "stop_sequence", "completed"}
+_DELIVERY_DONE_STATES = {"done", "success", "completed"}
+_DELIVERY_OPEN_STATES = {"queued", "pending", "running", "in_progress", "streaming", "started"}
+_DELIVERY_TOKEN_LIMITS = {"max_tokens", "max_output_tokens", "max_completion_tokens", "length", "token_limit"}
+_DELIVERY_NETWORK_ENDS = {"eof", "unexpected_eof", "network_eof", "network_error", "stream_error",
+                          "connection_reset", "connection_closed"}
+_DELIVERY_TOOL_TYPES = {"tool_call", "tool_use", "tool_result", "tool_response", "function_call",
+                        "function_call_output", "custom_tool_call", "custom_tool_call_output", "local_shell_call",
+                        "local_shell_call_output", "web_search_call", "web_search_call_output"}
+_EMPTY_OUTPUT_ERROR_RE = re.compile(r"\bmodel output must contain either (?:an? )?output text or tool calls\b", re.I)
+_NETWORK_END_RE = re.compile(r"\b(?:eof|(?:connection|stream) (?:reset|closed|disconnected))\b", re.I)
+_META_DELIVERY_RE = re.compile(
+    r"(?:(?:在)?(?:上一轮|前一轮|上一次|刚才)(?:回复|答复|对话)?(?:中|里)?[^。！？!?\n]{0,48}"
+    r"已(?:经)?(?:为(?:您|你))?(?:完整|详细)?(?:生成|做|输出|完成|提交|交付|整理|给出|提供|复盘|分析|汇报|总结)"
+    r"|(?:I\s+(?:have\s+)?(?:already\s+)?|as\s+)?(?:previously|already)\s+(?:delivered|generated|provided|completed|written|summarized)"
+    r"|(?:the\s+)?prior\s+(?:analysis|review|report|turn|response)\s+delivery)",
+    re.I,
+)
+_SUBSTANTIVE_MARKDOWN_RE = re.compile(r"(?m)(?:^```|^\s*\|(?:\s*:?-+:?\s*\|)+)")
+_HEADING_LINE_RE = re.compile(r"(?m)^\s*#{2,4}\s+\S")
+_SUBSTANTIVE_METRIC_RE = re.compile(
+    r"(?:\b\d+(?:\.\d+)?[eE][+-]?\d+\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:mm|cm|m|km|ms|us|ns|Hz|kHz|MHz|GHz|Pa|kPa|MPa|GPa|K|deg|rad|GiB|MiB|GB|MB|KB|B|s|%|‰)\b"
+    r"|(?:<=|>=|==|!=|<|>|≈|≤|≥|=)\s*-?\d+(?:\.\d+)?"
+    r"|(?:误差|残差|位移|应力|压力|温度|收敛|速度|耗时|吞吐|峰值|限值|阈值|阶数|精度)[^。！？!?\n]{0,16}-?\d+(?:\.\d+)?)",
+    re.I,
+)
+
+
+class _DeliveryChannels(NamedTuple):
+    has_reasoning: bool = False
+    visible_text: str = ""
+    has_tool_activity: bool = False
+    terminal_class: str = ""
+
+    @property
+    def has_visible_text(self) -> bool:
+        return bool(self.visible_text)
+
+
+def _delivery_word(value: Any) -> str:
+    return re.sub(r"[\s-]+", "_", value.strip().casefold()) if isinstance(value, str) else ""
+
+
+def _delivery_terminal(entry: Dict[str, Any], node: Dict[str, Any], kind: str) -> str:
+    reasons = {_delivery_word(row.get(field)) for row in (entry, node) for field in _DELIVERY_STOP_FIELDS}
+    if kind in ("task_complete", "turn_aborted", "error_message", "error", "api_error"):
+        reasons.add(_delivery_word(node.get("reason")))
+    incomplete = node.get("incomplete_details")
+    if isinstance(incomplete, dict):
+        reasons.add(_delivery_word(incomplete.get("reason")))
+    if kind in _DELIVERY_TOKEN_LIMITS or reasons & _DELIVERY_TOKEN_LIMITS:
+        return "max_tokens"
+    if kind in _DELIVERY_NETWORK_ENDS or reasons & _DELIVERY_NETWORK_ENDS:
+        return "network_eof"
+    if kind in ("error_message", "error", "api_error", "turn_aborted", "turn.failed") or entry.get("isApiErrorMessage") is True:
+        diagnostics = []
+        for key in ("content", "message", "error", "short_error", "reason"):
+            value = node.get(key)
+            if isinstance(value, dict):
+                value = value.get("message") or value.get("reason")
+            if isinstance(value, str):
+                diagnostics.append(value)
+        detail = " ".join(" ".join(diagnostics).split())
+        if _NETWORK_END_RE.search(detail):
+            return "network_eof"
+        if _EMPTY_OUTPUT_ERROR_RE.search(detail):
+            return "empty_output_rejected"
+        return "error"
+    return ""
+
+
+def _delivery_node(entry: Dict[str, Any], client: str) -> Dict[str, Any]:
+    if client == "codex" and entry.get("type") in ("response_item", "event_msg") and isinstance(entry.get("payload"), dict):
+        return entry["payload"]
+    if client == "claude" and isinstance(entry.get("message"), dict):
+        return entry["message"]
+    return entry
+
+
+def _extract_delivery_channels(entry: Dict[str, Any], client: str) -> _DeliveryChannels:
+    outer_kind = entry.get("type")
+    node = _delivery_node(entry, client)
+    kind = _delivery_word(node.get("type") if client == "codex" else outer_kind)
+    is_assistant = (kind == "planner_response" if client == "antigravity" else
+                    kind == "assistant" if client == "claude" else kind == "message" and node.get("role") == "assistant")
+    content = node.get("content")
+    text_parts = [content.strip()] if is_assistant and isinstance(content, str) and content.strip() else []
+    has_reasoning = client == "codex" and kind == "reasoning"
+    has_tool = kind in _DELIVERY_TOOL_TYPES
+    explicit_refusal = False
+
+    if client == "antigravity" and is_assistant:
+        thinking, tokens = node.get("thinking"), node.get("thinking_tokens")
+        has_reasoning = (isinstance(thinking, str) and bool(thinking.strip())) or (type(tokens) is int and tokens > 0)
+        calls = node.get("tool_calls")
+        has_tool = isinstance(calls, list) and any(
+            isinstance(call, dict) and (call.get("name") or user_words._tool_call_id(call, is_call=True))
+            for call in calls
+        )
+    if client == "antigravity" and kind == "generic":
+        has_tool = bool(node.get("tool_result") or user_words._tool_call_id(node))
+    if client == "claude" and outer_kind == "user":
+        has_tool = bool(user_words._claude_tool_result_ids(entry) or entry.get("toolUseResult"))
+    if is_assistant and isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            has_reasoning |= block_type in ("thinking", "redacted_thinking", "reasoning")
+            has_tool |= block_type in ("tool_use", "tool_call")
+            if block_type in ("text", "output_text", "refusal"):
+                text = block.get("text")
+                if block_type == "refusal":
+                    text = block.get("refusal") or text
+                if isinstance(text, str) and text.strip():
+                    text_parts.append(text.strip())
+                    explicit_refusal |= block_type == "refusal"
+
+    terminal = _delivery_terminal(entry, node, kind)
+    truncated = node.get("truncated_fields")
+    if not terminal and isinstance(truncated, list) and "content" in truncated:
+        terminal = "truncated"
+    if not terminal:
+        if text_parts:
+            refusal = explicit_refusal or any(_delivery_word(node.get(field)) in ("refusal", "safety", "content_filter")
+                                              for field in _DELIVERY_STOP_FIELDS)
+            terminal = "visible_refusal" if refusal else "visible_text"
+        elif has_tool:
+            terminal = "tool_activity"
+        elif has_reasoning:
+            terminal = "thinking_only_empty"
+        elif client == "antigravity" and is_assistant:
+            terminal = "empty_output"
+    return _DeliveryChannels(has_reasoning, "\n".join(text_parts), has_tool, terminal)
+
+
+def _is_meta_delivery(text: str) -> bool:
+    # 仅在前置三段铁证（前序纯思考空步 + 空输出拒收报错）成立时生效；
+    # 覆盖真实重试中“首句宣称上一轮已交付 + 简短后续询问”的元回复，同时排除实质正文与定量结论补答。
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) > 800:
+        return False
+    if (_SUBSTANTIVE_MARKDOWN_RE.search(cleaned)
+            or len(_HEADING_LINE_RE.findall(cleaned)) >= 2
+            or _SUBSTANTIVE_METRIC_RE.search(cleaned)):
+        return False
+    lead = re.sub(r"[*`]+", "", cleaned[:240])
+    return bool(_META_DELIVERY_RE.search(lead))
+
+
+def _delivery_anomaly(path: Path, client: str, reply: str,
+                      prior_turn_offsets: frozenset[int] = frozenset(),
+                      reply_from_payload: bool = False) -> Optional[Tuple[str, _DeliveryChannels]]:
+    end = path.stat().st_size
+    lower_bound = max(0, end - user_words.MAX_HOOK_INPUT_CHARS)
+    steps = []
+    for offset, raw in _iter_located_lines_before_offset(path, end, lower_bound):
+        if offset in prior_turn_offsets or not raw.strip():
+            continue
+        try:
+            entry = json.loads(user_words.decode_jsonl_line(raw))
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(entry, dict):
+            return None
+        if client == "claude" and (entry.get("isSidechain") is True or entry.get("isMeta") is True):
+            continue
+        if (_is_turn_boundary_step(entry, allow_system_message=False) if client == "antigravity" else
+                _is_explicit_user_step(entry) or _empty_check_user_text(entry, path, client)):
+            boundary = entry.get("step_index")
+            if client == "antigravity" and type(boundary) is int:
+                steps = [(index, channels) for index, channels in steps if type(index) is not int or index > boundary]
+            break
+        if _delivery_word(_delivery_node(entry, client).get("status")) in _DELIVERY_OPEN_STATES:
+            continue
+        channels = _extract_delivery_channels(entry, client)
+        if channels.terminal_class:
+            steps.append((entry.get("step_index"), channels))
+    else:
+        if lower_bound:
+            return None
+    if not steps:
+        return None
+
+    steps = [channels for _, channels in steps]
+    latest = steps[0]
+    if not reply and latest.terminal_class == "thinking_only_empty":
+        # 允许同轮前序先调工具（如 read_file/run_command）后末步纯思考空停；
+        # 仅当末段连续空思考之前直接遇到网络/长度/显式报错，或最新工具之后已有可见正文时放行。
+        blocked_tail_ok = True
+        for step in steps[1:]:
+            if step.terminal_class in ("thinking_only_empty", "empty_output"):
+                continue
+            if step.terminal_class == "tool_activity":
+                break
+            if step.terminal_class in ("visible_text", "visible_refusal", "max_tokens", "network_eof", "error", "truncated"):
+                blocked_tail_ok = False
+                break
+            break
+        if blocked_tail_ok:
+            return "thinking_only_empty_output", latest
+        return None
+
+    reply_stripped = reply.strip() if isinstance(reply, str) else ""
+    if not reply_stripped or not _is_meta_delivery(reply_stripped):
+        return None
+
+    # 兼容两种落盘时序：
+    # 1) 重试回复已落盘为 steps[0]（visible_text 或 truncated 且无工具调用）；
+    # 2) 仅当宿主通过 last_assistant_message 显式传入未刷盘新回复时，允许 steps[0] 仍为 empty_output_rejected 或其后紧邻的分离 reasoning，
+    #    避免无新正文时把轨迹里拒收前的旧元回复倒置误判为拒收后补答。
+    if latest.terminal_class in ("visible_text", "truncated"):
+        if latest.has_tool_activity:
+            return None
+        if latest.terminal_class == "visible_text" and reply_stripped != latest.visible_text:
+            return None
+        preceding = 1
+        meta_channels = latest if latest.has_visible_text else _DeliveryChannels(latest.has_reasoning, reply_stripped, False, "visible_text")
+    elif client != "antigravity" and reply_from_payload and latest.terminal_class in ("empty_output_rejected", "thinking_only_empty"):
+        preceding = 0
+        meta_channels = _DeliveryChannels(latest.has_reasoning, reply_stripped, False, "visible_text")
+    else:
+        return None
+
+    # Codex 与 Claude 可以把同一轮回复的推理和正文分开写入。
+    if client != "antigravity":
+        while preceding < len(steps) and steps[preceding].terminal_class == "thinking_only_empty":
+            preceding += 1
+    if (preceding + 1 < len(steps) and steps[preceding].terminal_class == "empty_output_rejected"
+            and steps[preceding + 1].terminal_class == "thinking_only_empty"):
+        return "pattern_1a", meta_channels
+    return None
+
+
+def _check_delivery_locked(payload, path, reply, state_dir, logs_dir, sid, turn_key, client, prior_turn_offsets=()):
+    if path is None or payload.get("error") or (reply and not _is_meta_delivery(reply)):
+        return None
+    stop_reasons = {_delivery_word(payload.get(field)) for field in _DELIVERY_STOP_FIELDS} - {""}
+    if stop_reasons - _DELIVERY_NORMAL_STOPS:
+        return None
+    raw_supplied = payload.get("last_assistant_message")
+    reply_from_payload = isinstance(raw_supplied, str) and bool(raw_supplied.strip())
+    finding = _delivery_anomaly(path, client, reply, prior_turn_offsets, reply_from_payload=reply_from_payload)
+    if finding is None:
+        return None
+    anomaly, channels = finding
+    state_file = state_dir / f"{sid}_repeat_guard.json"
+    state = _load_repeat_state(state_file, sid, logs_dir, client=client)
+    blocked_turns = state.setdefault("deliveryGuardBlockedTurns", [])
+    if turn_key in blocked_turns:
+        return {"decision": "allow"} if client == "antigravity" else {}
+    blocked_turns.append(turn_key)
+    _save_repeat_state(state_file, state, sid)
+    user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+        "timestamp": get_current_iso_time(), "event": "Stop:delivery_guard", "client": client,
+        "session_id": sid, "turn_key": turn_key, "delivery_anomaly": anomaly,
+        "has_reasoning": channels.has_reasoning, "has_visible_text": channels.has_visible_text,
+        "has_tool_activity": channels.has_tool_activity, "terminal_class": channels.terminal_class,
+    })
+    return {
+        "decision": "continue" if client == "antigravity" else "block",
+        "reason": "【user-guard 空白交付补正】上一轮正文为空，用户完全未看到该正文。请立即在当前回复中完整输出所需正文。",
+    }
+
+
+_PENDING_EMPTY_LIMIT = 4
+_EMPTY_CHECK_BYTES = 256 * 1024
+_EMPTY_CHECK_READ_BYTES = 8 * 1024
+_EMPTY_CHECK_TERMINALS = {"task_complete", "turn_complete"}
+_EMPTY_CHECK_ABORTS = {"turn_aborted", "turn_failed", "turn_cancelled", "turn_canceled", "turn.failed"}
+_EMPTY_CHECK_CLEAR_RE = re.compile(
+    r"(?:/(?:cancel|stop|clear|reset|new|new-topic)(?:\s|$)"
+    r"|(?:请)?(?:切换|换|改)(?:到|个|一个|另一(?:个)?)?(?:新)?(?:话题|主题|问题)(?:[：:，,。.!！\s]|$)"
+    r"|(?:新话题|新主题|另一个话题|聊点别的)(?:[：:，,。.!！\s]|$)"
+    r"|(?:请)?(?:先)?(?:取消|停止|放弃)(?:(?:上一轮|上一个|之前的|刚才的|当前的)?(?:任务|请求|回答|交付|操作))?[。.!！\s]*$"
+    r"|(?:算了|到此为止|不用补发了|不用回答上一轮了)[。.!！\s]*$"
+    r"|(?:(?:please )?switch topics?|(?:a )?new topic|forget (?:it|my previous request))(?:\b|$)"
+    r"|(?:please )?(?:cancel|stop)(?: (?:it|that|(?:the |my )?(?:previous |last )?(?:request|task)))?[.!\s]*$)",
+    re.I,
+)
+_EMPTY_CHECK_NOTICE = (
+    "【user-guard 空白交付提醒】前序轮次仅有内部思考，用户尚未收到正文。"
+    "请勿假定用户已看过该轮内容，并按当前指令补发仍需交付的正文。"
+)
+
+
+@dataclass
+class _EmptyCheckTurn:
+    position: int
+    row_offset: int
+    user_text: str
+    anchor: str
+    turn_id: str = ""
+    tail: str = "open"
+    delivered: bool = False
+    completed_without_text: bool = False
+    delivered_hashes: Set[str] = field(default_factory=set)
+
+    @property
+    def key(self) -> List[Any]:
+        return [self.position, self.anchor]
+
+
+class _EmptyCheckResult(NamedTuple):
+    notice: str = ""
+    prior_turn_offsets: frozenset[int] = frozenset()
+
+
+def _is_empty_check_reset(text: str) -> bool:
+    return bool(_EMPTY_CHECK_CLEAR_RE.match(text)) or user_words.agy_goal_command(text) is False
+
+
+def _is_delivery_body(text: str) -> bool:
+    return bool(text.strip()) and not (_is_meta_delivery(text) or is_short_status_reply(text))
+
+
+def _observe_empty_check_step(turn: _EmptyCheckTurn, entry: Dict[str, Any], client: str) -> None:
+    node = _delivery_node(entry, client)
+    kind = _delivery_word(node.get("type") if client == "codex" else entry.get("type"))
+    channels = _extract_delivery_channels(entry, client)
+    reason_values = {_delivery_word(item.get(field)) for item in (node, entry) for field in _DELIVERY_STOP_FIELDS} - {""}
+    status = _delivery_word(node.get("status") or entry.get("status"))
+    terminal_event = kind in _EMPTY_CHECK_TERMINALS
+    if terminal_event and (reason := _delivery_word(node.get("reason"))):
+        reason_values.add(reason)
+    unexpected_stop = reason_values - _DELIVERY_NORMAL_STOPS
+    streaming = status in _DELIVERY_OPEN_STATES
+    done = not streaming and (terminal_event or status in _DELIVERY_DONE_STATES or bool(reason_values & _DELIVERY_NORMAL_STOPS))
+    body = channels.visible_text
+    if terminal_event and isinstance(node.get("last_agent_message"), str):
+        body = node["last_agent_message"].strip() or body
+    if (entry.get("error") or node.get("error") or status in ("error", "failed", "cancelled", "canceled", "aborted", "interrupted")
+            or kind in _EMPTY_CHECK_ABORTS
+            or channels.terminal_class in ("error", "max_tokens", "network_eof", "empty_output_rejected", "truncated")):
+        turn.tail = "closed"
+        turn.completed_without_text = False
+        return
+    if body and not (streaming or node.get("phase") == "commentary" or channels.has_tool_activity):
+        if _is_delivery_body(body):
+            turn.delivered = True
+            if len(turn.delivered_hashes) < 8:
+                turn.delivered_hashes.add(hashlib.sha256(body.strip().encode("utf-8", errors="surrogatepass")).hexdigest()[:16])
+        if turn.delivered or turn.tail != "empty":
+            turn.tail = "closed"
+    elif body or channels.has_tool_activity:
+        turn.tail = "open"
+        turn.completed_without_text = False
+    elif unexpected_stop:
+        turn.tail = "closed"
+        turn.completed_without_text = False
+    elif channels.has_reasoning:
+        # 原生轨迹可以分笔写入思考与结束标记，AGY 的 DONE 属于单个步骤。
+        turn.tail = "empty" if not streaming and (done or turn.completed_without_text) else "thinking"
+    elif done and (terminal_event or (client == "claude" and kind == "assistant")):
+        if turn.tail == "thinking":
+            turn.tail = "empty"
+        turn.completed_without_text = True
+    elif done and (kind == "planner_response" or kind == "assistant"):
+        turn.tail = "closed"
+    elif streaming and kind in ("planner_response", "assistant"):
+        turn.tail = "open"
+
+
+def _empty_check_user_text(entry: Dict[str, Any], path: Path, client: str) -> str:
+    if client == "codex" and entry.get("type") == "event_msg":
+        node = _delivery_node(entry, client)
+        if node.get("type") == "user_message":
+            return user_words.clean_user_content(node.get("message"))
+    return user_words.transcript_user_text(entry, path)
+
+
+def _empty_check_turns(
+    path: Path, end: int, client: str, *, recent_only: bool = False,
+) -> Tuple[List[_EmptyCheckTurn], frozenset[int]]:
+    """回查固定大小的轨迹尾部。AGY 按逻辑步骤排序，同一步以最后写入的记录为准。"""
+    rows = []
+    remaining_users = _PENDING_EMPTY_LIMIT + 2
+    newer_user = ""
+    for offset, raw in _iter_located_lines_before_offset(
+        path, end, max(0, end - _EMPTY_CHECK_BYTES), chunk_bytes=_EMPTY_CHECK_READ_BYTES,
+    ):
+        if not raw.strip():
+            continue
+        entry = json.loads(user_words.decode_jsonl_line(raw))
+        if not isinstance(entry, dict) or entry.get("isSidechain"):
+            continue
+        is_agy_user = client == "antigravity" and _is_explicit_user_step(entry)
+        text = ""
+        if not entry.get("isMeta") and (is_agy_user or client != "antigravity"):
+            text = _empty_check_user_text(entry, path, client)
+        if recent_only and text and text != newer_user:
+            remaining_users -= 1
+            if not remaining_users:
+                break
+            newer_user = text
+        rows.append((offset, entry, text))
+    rows.reverse()
+    if client == "antigravity":
+        latest = {entry["step_index"]: (offset, entry, text) for offset, entry, text in rows
+                  if type(entry.get("step_index")) is int}
+        rows = [latest[index] for index in sorted(latest)]
+
+    turns: List[_EmptyCheckTurn] = []
+    owners: Dict[str, _EmptyCheckTurn] = {}
+    prior_rows: List[Tuple[int, _EmptyCheckTurn]] = []
+    unowned_offsets: Set[int] = set()
+    active_id = ""
+    last_user_kind = ""
+    for offset, entry, text in rows:
+        outer_kind = entry.get("type")
+        node = _delivery_node(entry, client)
+        if client == "codex" and outer_kind == "turn_context" and isinstance(entry.get("payload"), dict):
+            node = entry["payload"]
+        kind = _delivery_word(node.get("type"))
+        native_id = str(node.get("turn_id") or entry.get("turn_id") or "") if client != "antigravity" else ""
+        row_id = str(entry.get("uuid") or "") if client == "claude" else ""
+        if client == "codex" and (kind in ("task_started", "turn_started") or outer_kind == "turn_context"):
+            known_owner = owners.get(native_id)
+            if native_id and (known_owner is None or known_owner is turns[-1]):
+                active_id = native_id
+            if (outer_kind == "turn_context" and last_user_kind and turns and native_id
+                    and known_owner is None and not turns[-1].turn_id):
+                turns[-1].turn_id = native_id
+                owners[native_id] = turns[-1]
+            continue
+        if text or (client == "antigravity" and not entry.get("isMeta") and _is_explicit_user_step(entry)):
+            position = entry["step_index"] if client == "antigravity" else offset
+            turn_id = native_id or active_id
+            # Codex 可以相邻记录同一条原生输入的两种表示。
+            if (client == "codex" and turns and {last_user_kind, outer_kind} == {"event_msg", "response_item"}
+                    and text == turns[-1].user_text and (not turn_id or not turns[-1].turn_id or turn_id == turns[-1].turn_id)):
+                if turn_id and not turns[-1].turn_id:
+                    turns[-1].turn_id = turn_id
+                    owners[turn_id] = turns[-1]
+                last_user_kind = ""
+                continue
+            anchor = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+            turns.append(_EmptyCheckTurn(position, offset, text, anchor, turn_id))
+            last_user_kind = outer_kind if isinstance(outer_kind, str) else ""
+            if turn_id:
+                owners[turn_id] = turns[-1]
+            if row_id:
+                owners[row_id] = turns[-1]
+            continue
+        if not turns:
+            continue
+
+        parent = str(entry.get("parentUuid") or "") if client == "claude" else ""
+        message_id = str(node.get("id") or "") if client == "claude" and outer_kind == "assistant" else ""
+        owner = owners.get(native_id) or owners.get(parent) or owners.get(message_id)
+        if owner is None and (native_id or parent):
+            unowned_offsets.add(offset)
+            continue
+        owner = owner or turns[-1]
+        if row_id:
+            owners[row_id] = owner
+        if message_id:
+            owners[message_id] = owner
+        if not entry.get("isMeta"):
+            _observe_empty_check_step(owner, entry, client)
+        if client == "codex" and owner is turns[-1] and (
+            kind in _EMPTY_CHECK_TERMINALS | _EMPTY_CHECK_ABORTS | _DELIVERY_TOOL_TYPES | {"message", "reasoning"}
+            or (outer_kind == "event_msg" and kind == "agent_message")
+        ):
+            last_user_kind = ""
+        prior_rows.append((offset, owner))
+        if client == "codex" and owner.turn_id == active_id and kind in _EMPTY_CHECK_TERMINALS | _EMPTY_CHECK_ABORTS:
+            active_id = ""
+
+    if not turns:
+        return [], frozenset()
+    current = turns[-1]
+    # 迟到记录虽然追加在新输入之后，仍属于旧回合，Stop 的同轮拦截必须跳过。
+    unowned_offsets.update(offset for offset, owner in prior_rows if owner is not current)
+    return turns, frozenset(offset for offset in unowned_offsets if offset > current.row_offset)
+
+
+def _empty_check_user_key(value: Any) -> bool:
+    return (isinstance(value, list) and len(value) == 2 and type(value[0]) is int and value[0] >= 0
+            and isinstance(value[1], str) and len(value[1]) == 16)
+
+
+def _empty_check_stat_key(stat: os.stat_result) -> Tuple[int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _empty_check_source(path: Path, stat: os.stat_result) -> List[Any]:
+    path_hash = hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()[:16]
+    return [path_hash, stat.st_dev, stat.st_ino]
+
+
+def refresh_pending_empty(
+    payload: Dict[str, Any], path: Optional[Path], state_dir: Path, logs_dir: Path, sid: str, client: str,
+    *, before_model: bool = False, lock_on_change: bool = False,
+) -> _EmptyCheckResult:
+    """默认由调用方持锁。原生提交无状态变化时只读，需写入时取锁复核。"""
+    if path is None:
+        return _EmptyCheckResult()
+    prior_offsets = frozenset()
+    try:
+        state_file = state_dir / f"{sid}_repeat_guard.json"
+        state = _load_repeat_state(state_file, sid, logs_dir, client=client)
+        previous = state.get("pendingEmptyCheckSteps", [])
+        cursor = state.get("pendingEmptyCheckCursor")
+        stat = path.stat()
+        recent_only = before_model and client != "antigravity" and not previous
+        turns, prior_offsets = _empty_check_turns(path, stat.st_size, client, recent_only=recent_only)
+        if _empty_check_stat_key(stat) != _empty_check_stat_key(path.stat()):
+            return _EmptyCheckResult()
+        if (not isinstance(previous, list) or len(previous) > _PENDING_EMPTY_LIMIT
+                or any(not isinstance(record, dict) or not _empty_check_user_key(record.get("user"))
+                       or type(record.get("confirmed")) is not bool for record in previous)):
+            return _EmptyCheckResult(prior_turn_offsets=prior_offsets)
+        if cursor is not None and (not isinstance(cursor, dict) or not _empty_check_user_key(cursor.get("user"))
+                                   or type(cursor.get("size", 0)) is not int):
+            return _EmptyCheckResult(prior_turn_offsets=prior_offsets)
+
+        client_prompt = user_words.clean_user_content(payload.get("prompt")) if before_model and client != "antigravity" else ""
+        prompt_reset = _is_empty_check_reset(client_prompt)
+        current = turns[-1] if turns else None
+        frontier = cursor["user"][0] if cursor else -1
+        by_position = {turn.position: turn for turn in turns}
+        identity = _empty_check_source(path, stat)
+        stale = cursor is not None and (
+            cursor.get("source") != identity
+            or (current is None and (stat.st_size == 0 or stat.st_size < cursor.get("size", 0)))
+            or (current is not None and (
+                current.position < frontier or (frontier >= turns[0].position and (
+                    frontier not in by_position or by_position[frontier].key != cursor["user"]
+                ))
+            ))
+        )
+        # 尾部缺少用户边界时保留待决记录，直到可复核或收到明确的清理信号。
+        if current is None and not (stale or prompt_reset):
+            return _EmptyCheckResult(prior_turn_offsets=prior_offsets)
+
+        previous_by_position = {record["user"][0]: record for record in previous}
+        queue: List[Dict[str, Any]] = []
+        ready: List[Dict[str, Any]] = []
+        latest_crossed = None
+        retire = None
+        if current is not None and not stale:
+            hook_turn = str(payload.get("turn_id") or "")
+            prompt_not_written = bool(client_prompt and (client_prompt != current.user_text or (
+                hook_turn and current.turn_id and hook_turn != current.turn_id
+            )))
+            crossed = turns if prompt_not_written else turns[:-1]
+            latest_crossed = crossed[-1] if crossed else None
+            supplied = payload.get("last_assistant_message")
+            if not before_model and isinstance(supplied, str) and _is_delivery_body(supplied):
+                # Stop 可早于正文刷盘。带回合 ID 的迟到 Stop 按其所属回合结算；
+                # 缺少回合 ID 时绝不将已在更早回合落盘的正文或迟到正文错记到已空终态的新回合上。
+                if hook_turn:
+                    target = next((turn for turn in reversed(turns) if turn.turn_id == hook_turn), None)
+                else:
+                    supplied_hash = hashlib.sha256(supplied.strip().encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+                    belongs_to_prior = any(supplied_hash in turn.delivered_hashes for turn in turns[:-1])
+                    target = None if (belongs_to_prior or current.tail == "empty") else current
+                if target is not None and not target.delivered:
+                    target.delivered = True
+                    if target.tail in ("thinking", "empty"):
+                        retire = target
+            clear_through = max((turn.position for turn in turns
+                                 if turn.delivered or _is_empty_check_reset(turn.user_text)), default=-1)
+            if prompt_reset:
+                clear_through = max(clear_through, current.position)
+                if prompt_not_written and (previous or current.tail in ("thinking", "empty")):
+                    retire = current
+            queue.extend(record for record in previous if clear_through < record["user"][0] < turns[0].position)
+            last_crossed = latest_crossed.position if latest_crossed else -1
+            for turn in turns:
+                record = previous_by_position.get(turn.position)
+                if record is None and not frontier < turn.position <= last_crossed:
+                    continue
+                if (turn.position <= clear_through or turn.tail == "closed"
+                        or (record is not None and record["user"] != turn.key)):
+                    continue
+                queue.append({"user": turn.key, "confirmed": turn.tail == "empty"})
+            queue = queue[-_PENDING_EMPTY_LIMIT:]
+            ready = [record for record in queue if record["confirmed"] and record["user"][0] in by_position]
+
+        notice = _EMPTY_CHECK_NOTICE if before_model and ready else ""
+        if notice:
+            queue = [record for record in queue if record not in ready]
+        if stale or queue != previous or notice or (retire is not None and retire.position > frontier):
+            if lock_on_change:
+                with user_words.session_state_lock(state_dir, sid):
+                    return refresh_pending_empty(payload, path, state_dir, logs_dir, sid, client, before_model=before_model)
+            if stale:
+                state.pop("pendingEmptyCheckCursor", None)
+                cursor_turn = current
+            else:
+                cursor_turn = latest_crossed
+                if retire is not None and (cursor_turn is None or retire.position > cursor_turn.position):
+                    cursor_turn = retire
+                if cursor_turn is not None and cursor_turn.position <= frontier:
+                    cursor_turn = None
+            if cursor_turn is not None:
+                state["pendingEmptyCheckCursor"] = {"source": identity, "size": stat.st_size, "user": cursor_turn.key}
+            state["pendingEmptyCheckSteps"] = queue
+            _save_repeat_state(state_file, state, sid)
+
+        for record in ready:
+            if previous_by_position.get(record["user"][0], {}).get("confirmed"):
+                continue
+            user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                "timestamp": get_current_iso_time(), "event": "Delivery:pattern_1b", "client": client,
+                "session_id": sid, "turn_cursor": record["user"][0], "delivery_anomaly": "pattern_1b",
+                "terminal_class": "thinking_only_empty",
+            })
+        return _EmptyCheckResult(notice, prior_offsets)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return _EmptyCheckResult(prior_turn_offsets=prior_offsets)
+
+
+def clear_pending_empty_checks(state_dir: Path, logs_dir: Path, sid: str, client: str,
+                               path: Optional[Path] = None) -> None:
+    """新会话清掉旧待决步，防止随后重播旧回合。"""
+    try:
+        state_file = state_dir / f"{sid}_repeat_guard.json"
+        if not user_words.valid_session_id(sid) or not state_file.is_file():
+            return
+        with user_words.session_state_lock(state_dir, sid):
+            state = _load_repeat_state(state_file, sid, logs_dir, client=client)
+            if not state.get("pendingEmptyCheckSteps") and "pendingEmptyCheckCursor" not in state:
+                return
+            if path is not None:
+                try:
+                    stat = path.stat()
+                    turns, _ = _empty_check_turns(path, stat.st_size, client)
+                    if turns and _empty_check_stat_key(stat) == _empty_check_stat_key(path.stat()):
+                        state["pendingEmptyCheckCursor"] = {
+                            "source": _empty_check_source(path, stat), "size": stat.st_size, "user": turns[-1].key,
+                        }
+                except (OSError, ValueError, TypeError, RecursionError):
+                    pass
+            state["pendingEmptyCheckSteps"] = []
+            _save_repeat_state(state_file, state, sid)
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+
+
+def check_native_pending_empty(payload: Dict[str, Any], state_dir: Path, logs_dir: Path,
+                               client: str, *, before_model: bool) -> str:
+    """原生事件按显式主轨迹尾部检查待决回合。"""
+    if not payload.get("transcript_path") or os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0"):
+        return ""
+    try:
+        resolve = user_words.codex_hook_session if client == "codex" else user_words.claude_hook_session
+        sid, path, _, skip = resolve(payload)
+        if skip or path is None:
+            return ""
+        return refresh_pending_empty(payload, path, state_dir, logs_dir, sid, client,
+                                     before_model=before_model, lock_on_change=True).notice
+    except (OSError, ValueError, TypeError, RecursionError):
+        return ""
+
+
+def clear_native_pending_empty(payload: Dict[str, Any], state_dir: Path, logs_dir: Path, client: str) -> None:
+    try:
+        sid = str(payload.get("session_id") or "").strip()
+        if not user_words.valid_session_id(sid) or not (state_dir / f"{sid}_repeat_guard.json").is_file():
+            return
+        resolve = user_words.codex_hook_session if client == "codex" else user_words.claude_hook_session
+        _, path, _, skip = resolve(payload)
+        if not skip:
+            clear_pending_empty_checks(state_dir, logs_dir, sid, client, path)
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
 
 
 # ④ 短等待识别、数值标记与相邻回复相似度
@@ -1840,8 +2526,10 @@ def _check_repeated_pending_ticket_locked(
     }
 
 
-def _handle_stop_locked(payload: Dict[str, Any], state_dir: Path, conversation_id: str) -> Dict[str, Any]:
-    turn_key, step_idx, latest_reply = extract_current_turn_latest_reply(payload.get("transcriptPath"))
+def _handle_stop_locked(payload: Dict[str, Any], state_dir: Path, logs_dir: Path, conversation_id: str,
+                        path: Optional[Path]) -> Dict[str, Any]:
+    raw_path = payload.get("transcriptPath")
+    turn_key, step_idx, latest_reply = extract_current_turn_latest_reply(raw_path)
 
     # 若当前会话处于长会话 Stage-2 (drain/freeze)，优先验收交接完整性与 /goal 停止标记（每回合至多阻断 1 次）
     last_input = user_words.clean_user_content(payload.get("lastUserInput"))
@@ -1867,6 +2555,10 @@ def _handle_stop_locked(payload: Dict[str, Any], state_dir: Path, conversation_i
     heavy = _check_heavy_report_locked(payload, state_dir, conversation_id, turn_key, latest_reply, "continue")
     if heavy:
         return heavy
+    delivery = _check_delivery_locked(payload, path, latest_reply, state_dir, logs_dir,
+                                      conversation_id, turn_key, "antigravity")
+    if delivery is not None:
+        return delivery
     if not latest_reply:
         return {"decision": "allow"}
 
@@ -1962,27 +2654,28 @@ def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
     conversation_id = str(payload.get("conversationId") or "unknown_session").strip()
     termination_reason = str(payload.get("terminationReason") or "").strip().casefold()
 
-    # 1. 非正常无工具结束时直接放行
-    if (termination_reason not in ("model_stop", "no_tool_call") or payload.get("error")
-            or not user_words.valid_session_id(conversation_id)):
+    if not user_words.valid_session_id(conversation_id):
         return {"decision": "allow"}
 
-    # 2. 官方防死循环协议规范：续跑态绝不二次阻断，但若续跑已补齐完工账单则先销账再放行，避免跨回合残留死循环
-    if payload.get("continuationActive") is True or payload.get("continuation_active") is True or payload.get("stop_hook_active") is True:
-        state_dir, _ = get_data_dirs()
-        try:
-            with user_words.session_state_lock(state_dir, conversation_id):
-                turn_key, _, latest_reply = extract_current_turn_latest_reply(payload.get("transcriptPath"))
-                _check_heavy_report_locked(payload, state_dir, conversation_id, turn_key, latest_reply, "continue", reconcile_only=True)
-        except (OSError, ValueError):
-            pass
+    normal_stop = termination_reason in ("model_stop", "no_tool_call") and not payload.get("error")
+    continuation = any(payload.get(key) is True for key in ("continuationActive", "continuation_active", "stop_hook_active"))
+    raw_path = payload.get("transcriptPath")
+    if not normal_stop and not raw_path:
         return {"decision": "allow"}
-
-    state_dir, _ = get_data_dirs()
+    state_dir, logs_dir = get_data_dirs()
     try:
         with user_words.session_state_lock(state_dir, conversation_id):
-            return _handle_stop_locked(payload, state_dir, conversation_id)
-    except (OSError, ValueError) as exc:
+            path = user_words.resolve_compact_transcript_path(Path(raw_path).expanduser()) if isinstance(raw_path, str) else None
+            refresh_pending_empty(payload, path, state_dir, logs_dir, conversation_id, "antigravity")
+            if not normal_stop:
+                return {"decision": "allow"}
+            if continuation:
+                # 续跑先核销已补齐的完工账单，再放行。
+                turn_key, _, latest_reply = extract_current_turn_latest_reply(raw_path)
+                _check_heavy_report_locked(payload, state_dir, conversation_id, turn_key, latest_reply, "continue", reconcile_only=True)
+                return {"decision": "allow"}
+            return _handle_stop_locked(payload, state_dir, logs_dir, conversation_id, path)
+    except (OSError, ValueError, RecursionError) as exc:
         log_event("Stop:state_error", conversation_id, f"Stop 状态未更新（{exc}）")
         return {"decision": "allow"}
 
@@ -2126,13 +2819,15 @@ def _codex_turn_reply(payload):
                         continue
                     typ = entry.get("type")
                     rec = entry.get("payload") if typ == "response_item" else None
-                    if _is_explicit_user_step(entry) or user_words.transcript_user_text(entry, path):
+                    if _is_explicit_user_step(entry) or _empty_check_user_text(entry, path, "codex"):
                         flushed_step = None
                         flushed_reply = ""
                         saw_tool_after_assistant = False
                         continue
                     if isinstance(rec, dict) and rec.get("type") == "message" and rec.get("role") == "assistant":
-                        text = "\n".join(b.get("text", "") for b in rec.get("content", []) if isinstance(b, dict) and isinstance(b.get("text"), str))
+                        raw_content = rec.get("content")
+                        content_blocks = raw_content if isinstance(raw_content, list) else []
+                        text = "\n".join(b.get("text", "") for b in content_blocks if isinstance(b, dict) and isinstance(b.get("text"), str))
                         if text.strip():
                             flushed_step = row_offset
                             flushed_reply = text
@@ -2168,6 +2863,8 @@ def _codex_turn_reply(payload):
 
 def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional[Path] = None,
                                    logs_dir: Optional[Path] = None) -> Dict[str, Any]:
+    if os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0"):
+        return {}
     _sync_repeat_tunables()
     continuation = (
         payload.get("stop_hook_active") is True
@@ -2177,7 +2874,9 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
     client = payload.get("_client", "claude")
     home = Path(os.environ.get("CODEX_HOME" if client == "codex" else "CLAUDE_CONFIG_DIR") or Path.home() / (".codex" if client == "codex" else ".claude")).expanduser()
     resolved_state_dir = Path(state_dir).expanduser() if state_dir is not None else home / "hooks" / "state"
+    logs_dir = Path(logs_dir).expanduser() if logs_dir is not None else home / "hooks" / "logs"
     if continuation:
+        check_native_pending_empty(payload, resolved_state_dir, logs_dir, client, before_model=False)
         if not resolved_state_dir.is_dir():
             return {}
         raw_sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
@@ -2195,7 +2894,7 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
         except (OSError, ValueError):
             pass
         return {}
-    sid, _, _, skip = (
+    sid, transcript, _, skip = (
         user_words.codex_hook_session(payload)
         if client == "codex"
         else user_words.claude_hook_session(payload)
@@ -2203,13 +2902,17 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
     if skip or not user_words.valid_session_id(sid):
         return {}
     state_dir = resolved_state_dir
-    logs_dir = Path(logs_dir).expanduser() if logs_dir is not None else home / "hooks" / "logs"
     turn_key, step, reply, message_id = (_codex_turn_reply(payload) if client == "codex" else _claude_turn_reply(payload))
     try:
         with user_words.session_state_lock(state_dir, sid):
+            cross_turn = refresh_pending_empty(payload, transcript, state_dir, logs_dir, sid, client)
             heavy = _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, "block")
             if heavy:
                 return heavy
+            delivery = _check_delivery_locked(payload, transcript, reply, state_dir, logs_dir, sid, turn_key, client,
+                                              cross_turn.prior_turn_offsets)
+            if delivery is not None:
+                return delivery
             if not reply:
                 return {}
             state_file = state_dir / f"{sid}_repeat_guard.json"
@@ -2268,7 +2971,7 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
                     "turn_key": turn_key, "count": record["consecutiveShortWaitCount"],
                 })
                 return {"decision": "block", "reason": _build_block_reason_text(client=client)}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
             "event": "Stop:state_error", "client": client, "session_id": sid, "message": str(exc),
         })

@@ -1201,18 +1201,21 @@ def _inline_readonly_prompt(prompt, root, rel_files=None, *, exclude_agent_instr
             records = raw_records
     else:
         records = [{'rel_path': rel, 'path': root / rel} for rel in norm_rels]
+        excluded_instructions = []
         if exclude_agent_instructions and not explicit_single:
-            filtered = [
-                item for item in records
-                if posixpath.basename(item['rel_path']).upper() not in _AGENT_INSTRUCTION_FILENAMES
-            ]
+            filtered = []
+            for item in records:
+                if posixpath.basename(item['rel_path']).upper() in _AGENT_INSTRUCTION_FILENAMES:
+                    excluded_instructions.append(item['rel_path'])
+                else:
+                    filtered.append(item)
             if records and not filtered:
                 raise HarnessError(_CLEAN_ROOM_ONLY_INSTR_ERROR)
             records = filtered
     cap = _inline_readonly_cap_bytes(prefix)
     header_full = '\n\n所需目标文件原文已附带精确行号内联在下方，请勿再重复调用文件读取工具遍历工作区。\n'
     header_partial = '\n\n以下已内联文件附带精确行号，对已内联文件请勿再重复调用文件读取工具；未内联清单中的非敏感文本文件可按需单次读取。\n'
-    blocks, block_rels, omitted, cap_omitted_count = [], [], [], 0
+    blocks, block_rels, omitted, cap_omitted_count = [], [], list(excluded_instructions if norm_rels is not None else []), 0
     size = max(len(header_full.encode('utf-8')), len(header_partial.encode('utf-8')))
     for item in records:
         path, rel = Path(item['path']), item['rel_path']
@@ -1286,6 +1289,8 @@ def _inline_readonly_prompt(prompt, root, rel_files=None, *, exclude_agent_instr
             omitted_files=list(omitted[:_INLINE_OMITTED_RECEIPT_MAX_ITEMS]),
             omitted_files_truncated=len(omitted) > _INLINE_OMITTED_RECEIPT_MAX_ITEMS,
         )
+        if norm_rels is not None and excluded_instructions:
+            summary['excluded_instruction_files'] = list(excluded_instructions)
     header = header_partial if omitted else header_full
     suffix = _format_omitted_list_suffix(omitted)
     return prompt + (header + ''.join(blocks) if blocks else '') + suffix
@@ -1517,17 +1522,106 @@ def _output_block_has_error(block):
     return False
 
 
+_STREAM_REASONING_TYPES = frozenset({
+    'reasoning', 'agent_reasoning', 'thinking', 'redacted_thinking', 'thinking_delta',
+    'reasoning_text', 'summary_text',
+})
+_STREAM_ASSISTANT_TYPES = frozenset({
+    'agent_message', 'agent_response', 'assistant', 'assistant/message', 'planner_response',
+    'text', 'final', 'result',
+})
+_STREAM_TOOL_TYPES = frozenset({
+    'tool', 'tool_call', 'tool_use', 'tool_result', 'tool/result', 'function_call', 'function_call_output',
+    'custom_tool_call', 'custom_tool_call_output', 'local_shell_call', 'local_shell_call_output',
+    'command_execution', 'exec_command_end', 'web_search_call', 'web_search_call_output',
+})
+
+
+def _stream_event_parts(event):
+    node = next((event[k] for k in ('item', 'step_update', 'payload', 'data', 'result')
+                 if isinstance(event.get(k), dict)), event)
+    kind = str(node.get('type') or node.get('step_type') or event.get('type') or event.get('event') or '').lower()
+    if isinstance(node.get('message'), dict):
+        node = node['message']
+    blocks = node.get('content')
+    return kind, node, blocks if isinstance(blocks, list) else []
+
+
+def _stream_output_channels(kind, node, blocks):
+    assistant, reasoning = [], []
+    reasoning_fields = ('thinking', 'reasoning', 'reasoning_content')
+    text_fields = ('text', 'text_delta', 'message', 'response', 'result', 'content', 'refusal')
+    is_reasoning = kind in _STREAM_REASONING_TYPES or str(node.get('type') or '').lower() in _STREAM_REASONING_TYPES
+    has_reasoning = is_reasoning or (type(node.get('thinking_tokens')) is int and node['thinking_tokens'] > 0)
+    is_assistant = (kind in _STREAM_ASSISTANT_TYPES or node.get('role') == 'assistant'
+                    or (not kind and isinstance(node.get('summary'), str) and ('content' in node or 'findings' in node)))
+    has_tool = False
+    summary = node.get('summary')
+    summary_blocks = summary if is_reasoning and isinstance(summary, list) else []
+    for block in (node, *blocks, *summary_blocks):
+        if not isinstance(block, dict):
+            continue
+        block_type = str(block.get('type') or (kind if block is node else '')).lower()
+        explicit_reasoning = is_reasoning or block_type in _STREAM_REASONING_TYPES
+        if explicit_reasoning:
+            has_reasoning = True
+        fields = (*reasoning_fields, *text_fields, 'summary') if explicit_reasoning else reasoning_fields
+        thought = next((block[k] for k in fields if isinstance(block.get(k), str) and block[k].strip()), '')
+        if thought:
+            reasoning.append(thought)
+            has_reasoning = True
+        if explicit_reasoning:
+            continue
+        calls = block.get('tool_calls')
+        if isinstance(calls, list) and any(isinstance(call, dict) and (call.get('name') or call.get('id')) for call in calls):
+            has_tool = True
+        if (block_type in _STREAM_TOOL_TYPES or (block is node and kind in _STREAM_TOOL_TYPES)) and any(
+            block.get(k) for k in ('name', 'tool', 'tool_name', 'tool_info', 'id', 'call_id', 'tool_use_id',
+                                   'command', 'output', 'action')
+        ):
+            has_tool = True
+            continue
+        if is_assistant and (block is node or block_type in ('text', 'output_text', 'refusal')):
+            msg = next((block[k] for k in text_fields if isinstance(block.get(k), str) and block[k].strip()), '')
+            if msg:
+                assistant.append(msg)
+            elif block is node and kind in ('final', 'result') and node.get('structured_output'):
+                assistant.append(json.dumps(node['structured_output'], ensure_ascii=False))
+    return assistant, reasoning, has_reasoning, has_tool
+
+
+def _stream_thinking_only(events):
+    has_reasoning = False
+    for event in events:
+        kind, node, blocks = _stream_event_parts(event)
+        assistant, _, reasoning, has_tool = _stream_output_channels(kind, node, blocks)
+        if assistant or has_tool or kind in ('error', 'error_message', 'turn.failed', 'turn_aborted'):
+            return False
+        has_reasoning |= reasoning
+    return has_reasoning
+
+
+def _bounded_message_tail(messages):
+    remaining, tail = 2500, []
+    for msg in reversed(messages):
+        if not remaining:
+            break
+        tail.append(msg[-remaining:])
+        remaining -= len(tail[-1])
+    return tail[::-1]
+
+
 def _session_trace(events, root, stage_dir):
     reads, pending, totals = set(), {}, {}
-    assistant_msgs, reasoning_msgs = collections.deque(maxlen=4), collections.deque(maxlen=3)
+    assistant_msgs, reasoning_msgs = collections.deque(maxlen=3), collections.deque(maxlen=3)
     for event in events:
-        node = next((event[k] for k in ('item', 'step_update', 'payload', 'data', 'result')
-                     if isinstance(event.get(k), dict)), event)
-        kind = node.get('type') or node.get('step_type') or event.get('type') or event.get('event')
-        if isinstance(node.get('message'), dict):
-            node = node['message']
-        blocks = node.get('content')
-        blocks = blocks if isinstance(blocks, list) else []
+        kind, node, blocks = _stream_event_parts(event)
+        assistant, reasoning, _, _ = _stream_output_channels(kind, node, blocks)
+        for messages, channel in ((assistant, assistant_msgs), (reasoning, reasoning_msgs)):
+            for msg in messages:
+                clipped = msg[-2500:]
+                if clipped not in channel:
+                    channel.append(clipped)
         for block in (node, *blocks):
             if not isinstance(block, dict):
                 continue
@@ -1584,33 +1678,11 @@ def _session_trace(events, root, stage_dir):
                     rel = _normalize_rel_file(path, current)
                     if not ntpath.isabs(rel) and '\0' not in rel and _is_resolved_within(current / rel, current):
                         reads.add(rel)
-            is_reasoning = kind in ('reasoning', 'agent_reasoning', 'thinking')
-            is_assistant = (
-                kind in ('agent_message', 'agent_response', 'assistant', 'assistant/message', 'text', 'final', 'result')
-                or (node.get('role') == 'assistant' and not is_reasoning)
-                or ('summary' in node and not is_reasoning)
-            )
-            if is_reasoning or is_assistant:
-                msg = next((block[k] for k in ('text', 'thinking', 'text_delta', 'message', 'response', 'result', 'content')
-                            if isinstance(block.get(k), str) and block[k].strip()), None)
-                if isinstance(msg, str) and msg.strip():
-                    clipped = msg[-2500:]
-                    target_q = reasoning_msgs if is_reasoning else assistant_msgs
-                    if clipped not in target_q:
-                        target_q.append(clipped)
         if kind == 'token_count' and isinstance(node.get('info'), dict):
             totals = node['info'].get('total_token_usage') or totals
-    # 优先保留正式助手回复，避免被短推理小标题挤出队列；无正式回复时回退到推理片段。
-    selected = list(assistant_msgs)[-3:] if assistant_msgs else list(reasoning_msgs)
-    # 从最新片段向前分配字符预算。
-    remaining, tail = 2500, []
-    for msg in reversed(selected):
-        if remaining:
-            tail.append(msg[-remaining:])
-            remaining -= len(tail[-1])
     if stage_dir and reads:
         reads = _rewrite_staged_paths({'read_files': sorted(reads)}, stage_dir)['read_files']
-    return sorted(reads), tail[::-1], totals
+    return sorted(reads), _bounded_message_tail(assistant_msgs), _bounded_message_tail(reasoning_msgs), totals
 
 
 _CITATION_SPAN_RE = re.compile(
@@ -2240,9 +2312,9 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 result = subprocess.CompletedProcess(command, exc.details.get('returncode'),
                                                      exc.details.get('partial_stdout', ''), exc.details.get('partial_stderr', ''))
             receipt['invocation_started'] |= process_failure is None or bool(process_failure.details.get('process_started'))
-            raw = _optional_text(turn_output_file)
+            raw_file = _optional_text(turn_output_file)
             events = list(_json_events(result.stdout.splitlines()))
-            outputs.append((result.stdout, result.stderr, events, raw))
+            outputs.append((result.stdout, result.stderr, events, raw_file))
             receipt['returncode'] = result.returncode
             if process_failure is not None and (result.returncode is None or process_failure.details.get('cleanup_errors')):
                 raise process_failure
@@ -2285,7 +2357,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 # is allowed only in model listing before planning and execution.
                 raise HarnessError(f'{prefix} 执行失败，退出码 {result.returncode}', returncode=result.returncode,
                                    stderr=redacted_stderr)
-            raw = raw or result.stdout
+            raw = raw_file or result.stdout
             try:
                 parsed = _extract_json_object(raw, schema)
             except HarnessError as exc:
@@ -2306,6 +2378,13 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         exc.details.setdefault(
                             'diagnostic_hint',
                             'agy 无头只读模式下触发了工具权限软拒绝（soft-denying），通常因尝试读取工作目录外文件所致，请检查目标目录或 --add-dir 范围。',
+                        )
+                    if (exc.status == 'invalid_output' and result.returncode == 0 and not raw_file.strip()
+                            and _stream_thinking_only(events)):
+                        exc.details['delivery_anomaly'] = 'thinking_only_empty_output'
+                        exc.details.setdefault(
+                            'diagnostic_hint',
+                            '本次回合仅产生内部思考，用户未收到正文，也没有有效工具活动。续接时请完整输出正文及所需的 JSON 回执。',
                         )
                 raise
             _mark_quota_success(prefix, info, batch)
@@ -2331,9 +2410,20 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
 
         def completed_output():
             out, _, events, raw = outputs[-1]
-            candidates = (json.dumps(e.get('item') or e) for e in reversed(events)
-                          if e.get('type') in ('item.completed', 'final', 'result') or e.get('event') == 'result')
-            for candidate in itertools.chain((raw, out), candidates):
+            candidates = []
+            for e in reversed(events):
+                if not (e.get('type') in ('item.completed', 'final', 'result') or e.get('event') == 'result'):
+                    continue
+                kind, node, blocks = _stream_event_parts(e)
+                assistant_parts, _, is_reason, _ = _stream_output_channels(kind, node, blocks)
+                # 严禁将仅包含内部推理草稿（reasoning/thinking）的事件误解包为正式交付回执。
+                if is_reason and not assistant_parts:
+                    continue
+                candidates.append(json.dumps(e.get('item') or e))
+            primary = (raw,) if events else (raw, out)
+            for candidate in itertools.chain(primary, candidates):
+                if not candidate:
+                    continue
                 with contextlib.suppress(ValueError, HarnessError, RecursionError):
                     return _extract_json_object(candidate, schema, strict=True)
             return None
@@ -2438,18 +2528,22 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
         finally:
             if stage_dir is not None and stage_before is not None:
                 receipt['staged_scope'] = _safe_changes_report(stage_before, stage_dir, [], readonly, ignore_patterns=stage_ignore_patterns)
-            paths, reads, messages, totals = [], [], [], None
+            paths = []
+            def output_events():
+                for _, _, stream, raw in outputs:
+                    yield from stream
+                    if raw.strip():
+                        yield {'type': 'agent_message', 'text': raw}
+
             try:
                 paths = session_logs()
                 with contextlib.ExitStack() as logs:
                     events = (e for path in paths if path.suffix == '.jsonl' and not _is_link(path)
                               for e in _json_events(logs.enter_context(path.open(encoding='utf-8-sig', errors='replace'))))
-                    events = itertools.chain(events, (e for _, _, stream, _ in outputs for e in stream),
-                                             ({'type': 'agent_message', 'text': raw} for _, _, _, raw in outputs if raw))
-                    reads, messages, totals = _session_trace(events, target_dir, stage_dir)
+                    reads, messages, reasoning, totals = _session_trace(itertools.chain(events, output_events()), target_dir, stage_dir)
             except OSError as exc:
                 receipt['session_log_error'] = str(exc)
-                reads, messages, totals = _session_trace((e for _, _, stream, _ in outputs for e in stream), target_dir, stage_dir)
+                reads, messages, reasoning, totals = _session_trace(output_events(), target_dir, stage_dir)
             if archive and paths and not receipt.get('session_log_error'):
                 try:
                     for path in paths:
@@ -2503,7 +2597,8 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 if wrapup_stalled:
                     can_resume = False
                 salvage = dict(provider_session_id=sid, resumable=can_resume,
-                               actual_files_read=reads, changed_files_on_disk=None, last_messages=messages)
+                               actual_files_read=reads, changed_files_on_disk=None, last_messages=messages,
+                               reasoning_excerpt=[_redact_runtime_secret(item) for item in reasoning])
                 if wrapup_stalled:
                     reason_code = wrapup_blocked_reason or 'agy_wrapup_stalled_without_model_turn'
                     salvage['resume_blocked_reason'] = reason_code

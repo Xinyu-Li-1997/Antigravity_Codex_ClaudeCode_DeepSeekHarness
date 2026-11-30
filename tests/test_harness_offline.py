@@ -6649,6 +6649,8 @@ else:
                     'input_tokens': 110, 'cached_input_tokens': 20, 'output_tokens': 33}}}},
                 {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': [
                     {'type': 'output_text', 'text': '已有中间结论'}]}},
+                {'type': 'response_item', 'payload': {'type': 'reasoning', 'summary': [
+                    {'type': 'summary_text', 'text': '检查离散边界'}]}},
             ]
             trace.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
             source.write_text('x = 2\n', encoding='utf-8')
@@ -6669,6 +6671,7 @@ else:
             self.assertEqual(salvage['actual_files_read'], ['flux.py'])
             self.assertEqual(salvage['provider_session_id'], sid)
             self.assertEqual(salvage['last_messages'], ['已有中间结论'])
+            self.assertEqual(salvage['reasoning_excerpt'], ['检查离散边界'])
             self.assertTrue(salvage['resumable'])
             store = sessions / 'headless_sessions' / 'codex' / report['invocation']['session_store_id']
             self.assertTrue((store / rollout).is_file())
@@ -6678,6 +6681,68 @@ else:
         self.assertEqual(followup['provider_session_id'], sid)
         self.assertEqual(followup['token_usage_summary']['total_tokens'], 16)
         self.assertEqual(followup['changed_files'], [])
+
+    def test_thinking_only_timeout_retains_diagnostic_excerpt(self):
+        assistant = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'thinking', 'thinking': '检查边界条件'},
+            {'type': 'redacted_thinking', 'data': 'opaque-fixture'},
+            {'type': 'text', 'text': '  '},
+        ]}}
+        receipt = {}
+        failure = harness.HarnessError('deadline', 'timeout', process_started=True, partial_stdout=json.dumps(assistant))
+        with patch.object(harness, '_prepare_execution'), patch.object(harness, 'run_process', side_effect=failure):
+            with self.assertRaises(harness.HarnessError) as caught:
+                harness.invoke_engine('claude:default', self.root, '核对边界条件', self.four_backends(),
+                                      harness.TASK_JSON_SCHEMA, readonly=False, timeout_sec=30, receipt=receipt)
+        self.assertEqual(caught.exception.status, 'timeout')
+        salvage = caught.exception.details['timeout_salvage']
+        self.assertEqual(salvage, receipt['timeout_salvage'])
+        self.assertEqual(salvage['last_messages'], [])
+        self.assertEqual(salvage['reasoning_excerpt'], ['检查边界条件'])
+
+    def test_zero_exit_thinking_only_adds_details_to_invalid_output(self):
+        samples = (
+            ('agy', {'event': 'step_update', 'step_update': {
+                'step_type': 'planner_response', 'thinking_tokens': 12, 'thinking': '检查边界条件', 'content': '',
+            }}),
+            ('codex', {'type': 'item.completed', 'item': {'type': 'reasoning', 'text': '检查边界条件'}}),
+            ('claude', {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+                {'type': 'thinking', 'thinking': '检查边界条件'}, {'type': 'text', 'text': '  '},
+            ]}}),
+            ('dsh', {'type': 'message', 'role': 'assistant', 'reasoning_content': '检查边界条件'}),
+        )
+        engines = self.four_backends()
+        for provider, thought in samples:
+            with self.subTest(provider=provider), patch.object(harness, '_prepare_execution'), patch.object(
+                harness, 'run_process', return_value=subprocess.CompletedProcess([], 0, json.dumps(thought), ''),
+            ):
+                with self.assertRaises(harness.OutputParseError) as caught:
+                    harness.invoke_engine(provider + ':default', self.root, '核对边界条件', engines,
+                                          harness.TASK_JSON_SCHEMA, readonly=False, timeout_sec=30)
+                self.assertEqual(caught.exception.status, 'invalid_output')
+                details = caught.exception.details
+                self.assertEqual(details['delivery_anomaly'], 'thinking_only_empty_output')
+                self.assertIn('用户未收到正文', details['diagnostic_hint'])
+                self.assertIn('完整输出正文', details['diagnostic_hint'])
+
+        thought = samples[1][1]
+        visible = {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '边界不相容。'}}
+        tool = {'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'cat model.py', 'exit_code': 0}}
+        tool_only = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': 'call-fixture', 'name': 'Read', 'input': {'file_path': 'model.py'}},
+        ]}}
+        for events, returncode, status in (([], 0, 'invalid_output'), ([thought, visible], 0, 'invalid_output'),
+                                          ([thought, tool], 0, 'invalid_output'), ([thought, tool_only], 0, 'invalid_output'),
+                                          ([thought], 2, 'failed')):
+            stdout = '\n'.join(map(json.dumps, events))
+            with self.subTest(events=events, returncode=returncode), patch.object(harness, '_prepare_execution'), patch.object(
+                harness, 'run_process', return_value=subprocess.CompletedProcess([], returncode, stdout, ''),
+            ):
+                with self.assertRaises(harness.HarnessError) as caught:
+                    harness.invoke_engine('codex:default', self.root, '核对边界条件', engines,
+                                          harness.TASK_JSON_SCHEMA, readonly=False, timeout_sec=30)
+                self.assertEqual(caught.exception.status, status)
+                self.assertNotIn('delivery_anomaly', caught.exception.details)
 
     def test_v118_followup_selects_stream_and_checks_readonly_snapshot(self):
         file = self.root / 'model.py'
@@ -6921,7 +6986,7 @@ else:
 
         short_stage = self.root / 'RUNNER~1' / 'staged'
         with patch.object(Path, 'resolve', autospec=True, side_effect=expand_short_runner):
-            reads, _, _ = harness._session_trace(
+            reads, _, _, _ = harness._session_trace(
                 [{'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'cat src/flux.py', 'exit_code': 0}}],
                 self.root,
                 short_stage,
@@ -7075,7 +7140,7 @@ else:
             self.assertEqual(out, TASK)
             self.assertEqual(rec_p.get('wrapup_effort'), 'low')
 
-        # 2. _session_trace preserves assistant agent_message ahead of reasoning headers & parses PowerShell read commands accurately
+        # 2. _session_trace 分栏保留正文与思考，同时识别 PowerShell 读取命令
         for rel in ('src/flux.jl', 'notes/spec.md', 'scripts/check_all.jl'):
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -7092,11 +7157,12 @@ else:
             {'type': 'item.completed', 'item': {'type': 'reasoning', 'text': '**Checking B**'}},
             {'type': 'item.completed', 'item': {'type': 'reasoning', 'text': '**Checking C**'}},
         ]
-        reads, msgs, _ = harness._session_trace(trace_events, self.root, None)
+        reads, msgs, reasoning, _ = harness._session_trace(trace_events, self.root, None)
         self.assertEqual(reads, ['notes/spec.md', 'scripts/check_all.jl', 'src/flux.jl'])
         self.assertEqual(msgs, ['已定位核心计数缺陷：CPU 磁盘路径峰值误计。'])
-        # Fallback to reasoning when no assistant message exists
-        _, only_reason, _ = harness._session_trace(trace_events[-3:], self.root, None)
+        self.assertEqual(reasoning, ['**Checking A**', '**Checking B**', '**Checking C**'])
+        _, no_reply, only_reason, _ = harness._session_trace(trace_events[-3:], self.root, None)
+        self.assertEqual(no_reply, [])
         self.assertEqual(only_reason, ['**Checking A**', '**Checking B**', '**Checking C**'])
 
         # 3. choose_engine keeps explicit same-backend model when user_prompt only names backend generically
@@ -8377,7 +8443,7 @@ else:
                 },
             },
         ]
-        reads, _, _ = harness._session_trace(events, proj, None)
+        reads, _, _, _ = harness._session_trace(events, proj, None)
         self.assertEqual(reads, ['src/paper/manuscript.md'])
 
         # 2) _citation_audit 支持简写文件名/子路径唯一匹配已打开文件
@@ -8863,6 +8929,56 @@ else:
         self.assertEqual(rec_rep['packet_sha256'], fake_sha)
         rec_md = harness.render_reconciliation_markdown(rec_rep)
         self.assertIn(f'packet_sha256: {fake_sha}', rec_md)
+
+    def test_v302_s3_clean_room_omission_and_soft_timeout_reasoning_isolation(self):
+        """v3.0.2: 净室多文件剔除规则文件不静默报 0 省略；软超时 completed_output 不将 reasoning 草稿 JSON 误当正式回执。"""
+        # 1) 阻断 #5：净室多文件显式含 AGENTS.md 时，summary 诚实披露 excluded_instruction_files 与 omitted_count
+        cr = self.root / 's3_clean_room_multi'
+        cr.mkdir()
+        (cr / 'AGENTS.md').write_text('# private rules\n', encoding='utf-8')
+        (cr / 'mod.py').write_text('x = 1\n', encoding='utf-8')
+        summary = {}
+        prompt = harness._inline_readonly_prompt(
+            '审阅目标', cr, ['AGENTS.md', 'mod.py'], exclude_agent_instructions=True, summary=summary, prefix='codex',
+        )
+        self.assertEqual(summary.get('inlined_count'), 1)
+        self.assertEqual(summary.get('omitted_count'), 1)
+        self.assertEqual(summary.get('excluded_instruction_files'), ['AGENTS.md'])
+        self.assertIn('AGENTS.md', summary.get('omitted_files') or [])
+        self.assertIn('以下已内联文件附带精确行号', prompt)
+        self.assertNotIn('private rules', prompt)
+
+        # 2) 阻断 #4 + 建议 #2：软超时时 reasoning 中的合法 Schema JSON 绝不误判为成功，且 reasoning_excerpt 经敏感脱敏
+        fake_secret = 'sk' + '-' + 'x' * 24 + '123456'
+        fake_json_in_thought = json.dumps({
+            'summary': 'draft thought', 'content': f'token {fake_secret}',
+            'evidence': [], 'unverified': [],
+        }, ensure_ascii=False)
+        reasoning_event = json.dumps({'type': 'item.completed', 'item': {'type': 'reasoning', 'text': fake_json_in_thought}}, ensure_ascii=False)
+        engines = self.four_backends()
+        receipt = {}
+        timeout_exc = harness.HarnessError('timeout', 'timeout', timeout_sec=10, process_started=True,
+                                           partial_stdout=reasoning_event + '\n', partial_stderr='')
+        with patch.object(harness, '_prepare_execution'), \
+             patch.object(harness, 'run_process', side_effect=timeout_exc):
+            with self.assertRaises(harness.HarnessError) as caught:
+                harness.invoke_engine('codex:default', self.root, '核对模块', engines,
+                                      harness.TASK_JSON_SCHEMA, readonly=False, timeout_sec=200, receipt=receipt)
+        self.assertEqual(caught.exception.status, 'timeout')
+        salvage = receipt.get('timeout_salvage') or {}
+        self.assertEqual(salvage.get('last_messages'), [])
+        self.assertTrue(salvage.get('reasoning_excerpt'))
+        self.assertNotIn(fake_secret, '\n'.join(salvage['reasoning_excerpt']))
+
+        # 3) 建议 #2：agy soft-denying 提示不被纯思考提示覆盖
+        agy_thought = json.dumps({'event': 'step_update', 'step_update': {'type': 'planner_response', 'thinking': 'only thought'}}, ensure_ascii=False)
+        with patch.object(harness, '_prepare_execution'), \
+             patch.object(harness, 'run_process', return_value=subprocess.CompletedProcess([], 0, agy_thought + '\n', 'soft-denying read')):
+            with self.assertRaises(harness.OutputParseError) as caught_agy:
+                harness.invoke_engine('agy:default', self.root, '核对模块', engines,
+                                      harness.TASK_JSON_SCHEMA, readonly=True, timeout_sec=30)
+        self.assertEqual(caught_agy.exception.details.get('delivery_anomaly'), 'thinking_only_empty_output')
+        self.assertIn('soft-denying', caught_agy.exception.details.get('diagnostic_hint', ''))
 
 
 if __name__ == '__main__':

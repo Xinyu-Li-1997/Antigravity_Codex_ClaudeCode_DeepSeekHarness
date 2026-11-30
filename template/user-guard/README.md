@@ -9,7 +9,7 @@
 | [plugin.json](plugin.json)、[hooks.json](hooks.json)、[assets/logo.svg](assets/logo.svg) | 插件元数据清单、Antigravity 窄匹配单入口事件绑定配置与图标 |
 | [rules/AGENTS.md](rules/AGENTS.md) | 四客户端共用的全局工程规则唯一模板 `R0–R11`（含 `@client` 条件裁剪块），安装时保留用户自定义尾段 |
 | [agents/](agents/) | Antigravity 只读代理模板（与 [agents_spec.json](../_shared/agents_spec.json) 同源），禁止修改文件或运行测试 |
-| [hooks/](hooks/) | 三端单入口调度器 `uguard_hook.py`（服务 Antigravity、Codex、Claude Code；DSH 为 `no_lifecycle_hooks`）、四个事件处理脚本及共享基础库（`user_words.py` 与 `_lib/`），负责上下文恢复、写边界守卫、跨端票据核验、默认 `advisory` 交接与回合结束检查 |
+| [hooks/](hooks/) | 三端单入口调度器 `uguard_hook.py`（服务 Antigravity、Codex、Claude Code；DSH 为 `no_lifecycle_hooks`）、四个事件处理脚本及共享基础库（`user_words.py` 与 `_lib/`），负责上下文恢复、写边界守卫、跨端票据核验、空白交付追回与跨轮提醒、默认 `advisory` 交接与回合结束检查 |
 | [skills/cae-harness/](skills/cae-harness/) | 跨客户端无头调度与离线确定性核验技能，含公共动态配置 [fleet_profile.json](skills/cae-harness/fleet_profile.json)（叠加不进 Git 且同步保留的同级 `fleet_profile.local.json`） |
 | [skills/cae-writing/](skills/cae-writing/) | 按需加载的学术写作与改稿技能，按体裁提供论文、专著、报告与审稿回复结构指南（严守保密红线、零常驻钩子） |
 | [skills/cae-axioms/](skills/cae-axioms/) | 仅在点名时按需加载的公理审查技能，包含四层条款级单向公理分册、双档硬公理状态机、零 Mathlib 纯核 Lean 4 真内核校验与净室 `packet_replay` 协议（零常驻钩子） |

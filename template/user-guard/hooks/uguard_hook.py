@@ -113,6 +113,18 @@ def _merge_session_start_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Di
     return base
 
 
+def _merge_prompt_context(response: Dict[str, Any], reminder: str) -> Dict[str, Any]:
+    if not reminder:
+        return response
+    hso = response.get("hookSpecificOutput")
+    hso = dict(hso) if isinstance(hso, dict) else {}
+    context = str(hso.get("additionalContext") or "")
+    hso["hookEventName"] = "UserPromptSubmit"
+    if reminder not in context:
+        hso["additionalContext"] = f"{context}\n\n---\n\n{reminder}" if context else reminder
+    return {**response, "hookSpecificOutput": hso}
+
+
 def _merge_pre_tool_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Dict[str, Any]:
     hso1 = r1.get("hookSpecificOutput") if isinstance(r1.get("hookSpecificOutput"), dict) else {}
     hso2 = r2.get("hookSpecificOutput") if isinstance(r2.get("hookSpecificOutput"), dict) else {}
@@ -174,6 +186,11 @@ def dispatch_hook_event(
 
     if ev == "SessionStart":
         import session_context_loader  # noqa: E402
+        source = str(payload.get("source") or "").strip().casefold()
+        if source in ("startup", "fresh", "new", "clear", "reset"):
+            import reply_repeat_guard
+
+            reply_repeat_guard.clear_native_pending_empty(payload, state_dir, log_dir, client)
         loader = (
             session_context_loader.handle_claude_session_start
             if client == "claude"
@@ -188,8 +205,17 @@ def dispatch_hook_event(
         r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
         return _merge_session_start_responses(r1, r2)
 
-    if ev in ("PostCompact", "UserPromptSubmit"):
+    if ev == "PostCompact":
         return _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
+
+    if ev == "UserPromptSubmit":
+        handoff = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
+        if not payload.get("transcript_path") or handoff.get("continue") is False:
+            return handoff
+        import reply_repeat_guard
+
+        reminder = reply_repeat_guard.check_native_pending_empty(payload, state_dir, log_dir, client, before_model=True)
+        return _merge_prompt_context(handoff, reminder)
 
     if ev == "PreToolUse":
         import status_guard  # noqa: E402
@@ -203,10 +229,18 @@ def dispatch_hook_event(
     if ev == "Stop":
         # 对齐 Antigravity 执行序：先核验交接门禁（若 enforce 阶段硬阻断直接返回），再跑回合账单/实证核验并保留合并 systemMessage
         r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
-        if isinstance(r2, dict) and r2.get("decision") == "block":
-            return r2
         import reply_repeat_guard  # noqa: E402
-        r1 = reply_repeat_guard.handle_claude_stop_repeat_guard({**payload, "_client": client}, state_dir, log_dir)
+        if isinstance(r2, dict) and r2.get("decision") == "block" and r2.get("continue") is not False:
+            reply_repeat_guard.check_native_pending_empty(payload, state_dir, log_dir, client, before_model=False)
+            return r2
+        hard_stop = isinstance(r2, dict) and r2.get("continue") is False
+        if hard_stop:
+            try:
+                r1 = reply_repeat_guard.handle_claude_stop_repeat_guard({**payload, "_client": client}, state_dir, log_dir)
+            except Exception:
+                r1 = {}
+        else:
+            r1 = reply_repeat_guard.handle_claude_stop_repeat_guard({**payload, "_client": client}, state_dir, log_dir)
         msg1 = str(r1.get("systemMessage") or "").strip() if isinstance(r1, dict) else ""
         msg2 = str(r2.get("systemMessage") or "").strip() if isinstance(r2, dict) else ""
         merged_msg = (
@@ -214,6 +248,8 @@ def dispatch_hook_event(
             if (msg1 and (not msg2 or msg2 in msg1))
             else (msg2 if (msg2 and (not msg1 or msg1 in msg2)) else (f"{msg2}\n\n{msg1}" if (msg1 and msg2) else ""))
         )
+        if hard_stop:
+            return {**r2, "systemMessage": merged_msg} if merged_msg else r2
         if isinstance(r1, dict) and r1.get("decision") == "block":
             return {**r1, "systemMessage": merged_msg} if merged_msg else r1
         merged: Dict[str, Any] = {}

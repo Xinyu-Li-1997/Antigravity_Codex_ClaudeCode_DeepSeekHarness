@@ -18,11 +18,11 @@
 | [cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 与 `scripts/_harness/` | 通用 + 上游 | 跨端无头调度与离线诊断总控：P0 点名锁定、隔离兼容选路与风险升挡、`--isolation` 四级隔离、多轮 `batch gate`、跨端同族告警、调用端隔离状态目录，以及 `check-grounding`、`read-plan`、`cross-check`、`reconcile` 四项离线工具 |
 | [skills/cae-writing/](../template/user-guard/skills/cae-writing/SKILL.md) | 通用 | 按需学术写作与改稿技能：按体裁分册加载期刊论文、专著、报告与审稿回复指南，严守审稿保密伦理，零常驻钩子 |
 | [skills/cae-axioms/](../template/user-guard/skills/cae-axioms/SKILL.md) | 通用 | 点名触发的公理审查与硬状态机技能：承载四层条款级单向公理分册与 [文献溯源](../template/user-guard/skills/cae-axioms/references/layer-citations.md)、双档状态机（`axiom_gate.py` 与 `_axiom_lib/`）、零 Mathlib 纯核 Lean 4 真内核驱动及净室 `packet_replay` 协议，零常驻钩子 |
-| [uguard_hook.py](../template/user-guard/hooks/uguard_hook.py) | 通用 + 上游 | 三端统一单入口钩子调度器（Antigravity、Codex、Claude Code）：按 `--client` 与 `--event` 懒加载串联下述四个事件处理脚本，每事件仅启 1 个 Python 进程，合并保留 `systemMessage` 并从 `handoff/policy.json` 读取交接策略 |
+| [uguard_hook.py](../template/user-guard/hooks/uguard_hook.py) | 通用 + 上游 | 三端统一单入口钩子调度器（Antigravity、Codex、Claude Code）：按 `--client` 与 `--event` 懒加载串联下述四个事件处理脚本，每事件仅启 1 个 Python 进程，合并保留 `systemMessage` 与 `additionalContext`（保护 Codex `Stop` `continue: false` 硬停机），并从 `handoff/policy.json` 读取交接策略 |
 | [user_words.py](../template/user-guard/hooks/user_words.py) 与 `hooks/_lib/` | 通用 + 上游 | 跨平台文件锁、原子写、三端轨迹去噪与双窗口回复归档、`fleet_profile.local.json` 覆盖层合并；`_lib/` 含 `fs_safety.py`、`shell_lex.py`、`adaptive_policy.py` 与 `process_guard.py` |
-| [session_context_loader.py](../template/user-guard/hooks/session_context_loader.py) | 通用 + 上游 | 恢复与调用前门禁：普通回合零字节注入；自动压缩与手动 `/compact` 后分块补回原话、实质子代理摘要、未决票据总览与对账指针，并将手动 `/compact` 独立计数 |
+| [session_context_loader.py](../template/user-guard/hooks/session_context_loader.py) | 通用 + 上游 | 恢复与调用前门禁：普通回合零字节注入；自动压缩与手动 `/compact` 后分块补回原话、实质子代理摘要、未决票据总览与对账指针（手动 `/compact` 独立计数）；Antigravity `PreInvocation` 同步回查并提醒延迟落盘的跨轮空白交付 |
 | [status_guard.py](../template/user-guard/hooks/status_guard.py) | 通用 + 上游 | 工具执行前门禁：守卫 `R4` 写边界（外部续租强绑定调用标识与目标）、`apply_patch`、`run_workflow` AST、`manage_task(send_input)`、只读代理与外部无头票据及裸调 CLI；放行同端只读多路与显式原生斜杠编排，AGY/Claude 未指示可写多路走宿主 `ask`，Codex 按 fail-closed `deny` |
-| [reply_repeat_guard.py](../template/user-guard/hooks/reply_repeat_guard.py) | 通用 + 上游 | 回合结束门禁（`CAE_HARNESS_DEPTH` 无头子进程跳过）：对外部无头 `run_id`、成败、Token 与 `reconcile_file` 账单、测试失败谎报、重复贴票与连续空等硬拦截；启发式实证默认 `advisory` 写入各端日志目录并豁免 `.agents/`、`skills/` 与 `skill.md` |
+| [reply_repeat_guard.py](../template/user-guard/hooks/reply_repeat_guard.py) | 通用 + 上游 | 回合结束门禁（`CAE_HARNESS_DEPTH` 无头子进程跳过）：四通道归一化核验纯思考空停与空输出拒收后的元确认误报并执行单次硬追回，维护有界 `pendingEmptyCheckSteps` 跨轮抢占提醒；对外部无头 `run_id`、成败、Token 与 `reconcile_file` 账单、测试失败谎报、重复贴票与连续空等硬拦截；启发式实证默认 `advisory` 写入各端日志目录并豁免 `.agents/`、`skills/` 与 `skill.md` |
 | [handoff_gate.py](../template/user-guard/hooks/handoff_gate.py) | 通用 + 上游 | 长会话分级交接门禁：三端有钩子端默认均为 `advisory`；三端均将手动 `/compact` 独立计数不入自动熔断，Antigravity `/goal` 激活期不启发式强杀（支持中英文取消口令），仅硬触发进入 `drain` 并放行 `browser_close`、查询或取消定时与 `swarm/plan.json` |
 | [install.py](../install.py)、`install.ps1`、`install.sh` | 上游专属 | 校验非符号链接与非重解析点后按端裁剪分发三项课题技能与原生配置（`fleet-evolve` 仅留上游仓，同步保留用户本机 `fleet_profile.local.json`）；`--audit-upgrade` 输出四端四值 `capability_matrix` 与双轨信号 |
 | [fleet_state.py](../template/user-guard/skills/fleet-evolve/scripts/fleet_state.py) | 上游专属 | 核验 `upstream_config_repo` 身份；管理提案审批锁（`propose`/`approve`）、全覆核心脚本/安装脚本/钩子/规则/技能/路由/测试的 `core_sha256` 校验锁与重启重入锁 |
@@ -72,10 +72,10 @@
 
 | 防护阶段 | 对应入口与模块 | 核心确定性行为 |
 | --- | --- | --- |
-| **会话恢复与调用前** | `uguard_hook.py` -> `session_context_loader.py` + `handoff_gate.py` | 无新压缩时零字节注入；`SessionStart` 与 Antigravity `PreInvocation` 补回原话、实质子代理摘要、未决票据总览与对账指针，`PostCompact` 登记压缩计数与去重 |
-| **新指令提交时** | `uguard_hook.py` -> `handoff_gate.py`（Antigravity 在 `PreInvocation` 对账） | 识别简短明确的交接、暂缓或中英文 `/goal` 取消指令，长文引用不误触 |
+| **会话恢复与调用前** | `uguard_hook.py` -> `session_context_loader.py` + `handoff_gate.py` + `reply_repeat_guard.py` | 无新压缩且无未消费空白交付时零字节注入；`SessionStart` 与 Antigravity `PreInvocation` 补回原话、实质子代理摘要、未决票据总览与对账指针，`PreInvocation` 同步回查延迟落盘的跨轮空白交付（`pendingEmptyCheckSteps`）并注入一次温和提醒，`PostCompact` 登记压缩计数与去重 |
+| **新指令提交时** | `uguard_hook.py` -> `handoff_gate.py` + `reply_repeat_guard.py`（Antigravity 在 `PreInvocation` 对账） | 识别简短明确的交接、暂缓或中英文 `/goal` 取消指令（长文引用不误触）；Codex 与 Claude Code 同步执行独立轻量跨轮空白交付检查并在命中时与交接上下文去重合并（无异常零注入，不改动 `hooks.json` 字节） |
 | **工具执行前** | `uguard_hook.py` -> `status_guard.py` + `handoff_gate.py` | 守卫 `R4` 写边界与调用绑定续租、只读子代理、防空转轮询与外部票据，交互工作流放行工作区内动态路径 |
-| **回合结束时** | `uguard_hook.py` -> `handoff_gate.py` + `reply_repeat_guard.py` | 统一先核交接再核账单并合并 `systemMessage`；对外部无头账单、测试失败谎报、重复贴票与连续空等硬拦截，启发式实证默认 `advisory` 记入各端日志 |
+| **回合结束时** | `uguard_hook.py` -> `handoff_gate.py` + `reply_repeat_guard.py` | 统一先核交接再核账单并合并 `systemMessage`（保护 Codex `continue: false` 硬停机不被覆盖）；四通道核验纯思考空停与空输出拒收后的元确认误报并执行单次硬追回（排除定量结论补答、可见拒答、`max_tokens` 截断与网络 EOF），对外部无头账单、测试失败谎报、重复贴票与连续空等硬拦截，启发式实证默认 `advisory` 记入各端日志 |
 
 | 客户端 | 全局目录与宿主协议真实边界 |
 | --- | --- |

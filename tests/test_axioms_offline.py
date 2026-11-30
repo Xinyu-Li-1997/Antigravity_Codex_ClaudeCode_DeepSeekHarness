@@ -19,23 +19,59 @@ GATE_SCRIPT = AXIOMS_DIR / "scripts" / "axiom_gate.py"
 LEAN_DIR = AXIOMS_DIR / "lean"
 
 
-def _run_gate(*args: str, cwd: Path = REPO_ROOT) -> tuple[int, dict]:
-    proc = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", str(GATE_SCRIPT), *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-    )
+def _run_gate(*args: str, cwd: Path = REPO_ROOT, timeout: int | None = None, heartbeat_sec: int = 30) -> tuple[int, dict]:
+    is_real_lean = any(a in ("--run-lean", "--wsl-lean") for a in args)
+    effective_timeout = timeout if timeout is not None else (300 if is_real_lean else 30)
+    cmd = [sys.executable, "-B", "-X", "utf8", str(GATE_SCRIPT), *args]
+    if not is_real_lean:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=effective_timeout,
+        )
+        stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+    else:
+        # 真实 Lean 编译与真内核重放耗时受本机负载影响较大：改用周期心跳进度提醒 + 宽松防挂死兜底，
+        # 避免短硬限时误杀正常编译，同时在真死锁时及时终止子进程树。
+        import time as _time
+        started = _time.monotonic()
+        with subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        ) as child:
+            while True:
+                elapsed = _time.monotonic() - started
+                remaining = effective_timeout - elapsed
+                if remaining <= 0:
+                    child.kill()
+                    stdout, stderr = child.communicate()
+                    raise subprocess.TimeoutExpired(cmd, effective_timeout, output=stdout, stderr=stderr)
+                try:
+                    stdout, stderr = child.communicate(timeout=min(heartbeat_sec, remaining))
+                    returncode = child.returncode
+                    break
+                except subprocess.TimeoutExpired:
+                    print(
+                        f"[axioms-lean-heartbeat] {' '.join(args[:2])} 仍在执行真内核校验，已耗时 {int(_time.monotonic() - started)}s...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
     try:
-        payload = json.loads(proc.stdout)
+        payload = json.loads(stdout)
     except ValueError as exc:
         raise AssertionError(
-            f"axiom_gate.py 输出非法 JSON (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            f"axiom_gate.py 输出非法 JSON (rc={returncode}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         ) from exc
-    return proc.returncode, payload
+    return returncode, payload
 
 
 class TestCaeAxiomsOffline(unittest.TestCase):
