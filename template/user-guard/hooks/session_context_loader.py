@@ -865,12 +865,15 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
         if state_changed:
             user_words.atomic_write_json(state_file, state)
         if event_name == "PreInvocation" and (state_dir / f"{conversation_id}_repeat_guard.json").is_file():
-            import reply_repeat_guard
+            try:
+                import reply_repeat_guard  # noqa: E402
 
-            # 轨迹重置后可能还没有新用户行，仍需清理旧轨迹的待决记录。
-            reply_repeat_guard.refresh_pending_empty(
-                payload or {}, transcript_path, state_dir, logs_dir, conversation_id, "antigravity",
-            )
+                # 轨迹重置后可能还没有新用户行，仍需清理旧轨迹的待决记录。
+                reply_repeat_guard.refresh_pending_empty(
+                    payload or {}, transcript_path, state_dir, logs_dir, conversation_id, "antigravity",
+                )
+            except ImportError:
+                pass
         return {"injectSteps": []}
 
     pending_tickets = user_words.find_session_pending_tickets(conversation_id, state_dir)
@@ -998,13 +1001,16 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
         user_words.atomic_write_json(state_file, state)
 
     if event_name == "PreInvocation":
-        import reply_repeat_guard
+        try:
+            import reply_repeat_guard  # noqa: E402
 
-        reminder = reply_repeat_guard.refresh_pending_empty(
-            payload or {}, transcript_path, state_dir, logs_dir, conversation_id, "antigravity", before_model=True,
-        ).notice
-        if reminder:
-            injected_blocks.append(reminder)
+            reminder = reply_repeat_guard.refresh_pending_empty(
+                payload or {}, transcript_path, state_dir, logs_dir, conversation_id, "antigravity", before_model=True,
+            ).notice
+            if reminder:
+                injected_blocks.append(reminder)
+        except ImportError:
+            pass
 
     if not injected_blocks:
         return {"injectSteps": []}
@@ -1036,15 +1042,22 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "PreInvocati
         if event_name == "SessionStart":
             state_dir, logs_dir = get_data_dirs()
             user_words.sweep_stale_lock_files(state_dir, HOOKS_DIR)
-            import reply_repeat_guard
-
-            reset_path = None
-            if isinstance(transcript_path_str, str) and transcript_path_str:
+            if (
+                user_words.valid_session_id(conversation_id)
+                and (state_dir / f"{conversation_id}_repeat_guard.json").is_file()
+            ):
                 try:
-                    reset_path = user_words.resolve_compact_transcript_path(Path(transcript_path_str).expanduser())
-                except (OSError, ValueError, RuntimeError):
+                    import reply_repeat_guard  # noqa: E402
+
+                    reset_path = None
+                    if isinstance(transcript_path_str, str) and transcript_path_str:
+                        try:
+                            reset_path = user_words.resolve_compact_transcript_path(Path(transcript_path_str).expanduser())
+                        except (OSError, ValueError, RuntimeError):
+                            pass
+                    reply_repeat_guard.clear_pending_empty_checks(state_dir, logs_dir, conversation_id, "antigravity", reset_path)
+                except ImportError:
                     pass
-            reply_repeat_guard.clear_pending_empty_checks(state_dir, logs_dir, conversation_id, "antigravity", reset_path)
         log_event(event_name, conversation_id, f"Explicit {explicit_source} start. Skipping injection.")
         return {"injectSteps": []}
 

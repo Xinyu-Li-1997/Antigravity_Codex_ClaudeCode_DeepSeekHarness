@@ -2,6 +2,17 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.0.3] - 2026-11-30
+
+修复 `V3.0.2` 在 POSIX 精简钩子子集下暴露的 `SessionStart` 无条件跨模块导入缺陷，补齐三端按需延迟加载与缺失隔离及跨平台回归验证：
+
+- **三端 `SessionStart` / `PreInvocation` / `UserPromptSubmit` 按需延迟导入与缺失隔离（`template/user-guard/hooks/{uguard_hook,session_context_loader}.py`、`tests/test_guards_offline.py`）**：
+  - 将 `uguard_hook.py`（Codex / Claude Code）与 `session_context_loader.py`（Antigravity）中 `SessionStart` 重置分支的 `reply_repeat_guard` 导入改为先核验有效会话标识且 `<session_id>_repeat_guard.json` 存在后再按需加载，消除常规新会话启动时无谓导入复读守卫模块的冷启动开销，并修复 POSIX 最小脚本集测试 `test_21_posix_codex_hook_special_path_round_trip` 因缺少可选模块而返回空对象、丢失 `hookSpecificOutput` 的问题。
+  - 为 `SessionStart`、`PreInvocation` 与 `UserPromptSubmit` 的跨模块复读守卫调用统一补齐 `ImportError` 隔离，确保单模块缺失时主上下文恢复与交接门禁不中断；三端 `hooks.json` 继续保持字节恒定。
+  - 新增跨平台回归用例 `test_session_start_and_prompt_survive_missing_repeat_guard`，覆盖最小脚本子集下的 Codex/Claude `SessionStart` 与 `UserPromptSubmit` 降级、常规 `startup` 零热加载断言以及含待决状态时的重置清理。
+
+---
+
 ## [3.0.2] - 2026-11-29
 
 围绕跨客户端与多类大模型的“纯思考零正文（Thinking-Only Empty Output）”及重试“已交付幻觉”故障，在三端 `hooks.json` 字节零改动的前提下落地跨端空白交付追回、跨轮并发抢占提醒、无头引擎正文/推理拆栏与净室漏件披露，并归集发版标签 CI 修复：

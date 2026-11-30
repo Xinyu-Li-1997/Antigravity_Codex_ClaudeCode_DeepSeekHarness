@@ -187,10 +187,18 @@ def dispatch_hook_event(
     if ev == "SessionStart":
         import session_context_loader  # noqa: E402
         source = str(payload.get("source") or "").strip().casefold()
-        if source in ("startup", "fresh", "new", "clear", "reset"):
-            import reply_repeat_guard
+        sid = str(payload.get("session_id") or "").strip()
+        if (
+            source in ("startup", "fresh", "new", "clear", "reset")
+            and user_words.valid_session_id(sid)
+            and (state_dir / f"{sid}_repeat_guard.json").is_file()
+        ):
+            try:
+                import reply_repeat_guard  # noqa: E402
 
-            reply_repeat_guard.clear_native_pending_empty(payload, state_dir, log_dir, client)
+                reply_repeat_guard.clear_native_pending_empty(payload, state_dir, log_dir, client)
+            except ImportError:
+                pass
         loader = (
             session_context_loader.handle_claude_session_start
             if client == "claude"
@@ -212,9 +220,12 @@ def dispatch_hook_event(
         handoff = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
         if not payload.get("transcript_path") or handoff.get("continue") is False:
             return handoff
-        import reply_repeat_guard
+        try:
+            import reply_repeat_guard  # noqa: E402
 
-        reminder = reply_repeat_guard.check_native_pending_empty(payload, state_dir, log_dir, client, before_model=True)
+            reminder = reply_repeat_guard.check_native_pending_empty(payload, state_dir, log_dir, client, before_model=True)
+        except ImportError:
+            return handoff
         return _merge_prompt_context(handoff, reminder)
 
     if ev == "PreToolUse":

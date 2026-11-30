@@ -5427,6 +5427,101 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         )
         self.assertEqual(r_inv, {})
 
+    def test_session_start_and_prompt_survive_missing_repeat_guard(self) -> None:
+        import shutil
+        import subprocess
+        import uguard_hook
+
+        hooks_src = _resolve_hooks_dir()
+        minimal_dir = self.root / "minimal_hooks"
+        minimal_dir.mkdir()
+        for name in ("uguard_hook.py", "session_context_loader.py", "handoff_gate.py", "user_words.py"):
+            shutil.copy2(hooks_src / name, minimal_dir / name)
+        if (hooks_src / "_lib").is_dir():
+            shutil.copytree(hooks_src / "_lib", minimal_dir / "_lib")
+
+        state_dir = self.root / "min_state"
+        logs_dir = self.root / "min_logs"
+        state_dir.mkdir()
+        logs_dir.mkdir()
+
+        # 1) 仅含 SessionStart 最小脚本集（不含 reply_repeat_guard.py）时，Codex 与 Claude 的 startup 均正常输出 hookSpecificOutput，
+        #    即便同会话已残留 _repeat_guard.json 也不崩溃。
+        for client, sid in (("codex", "min-cx-startup"), ("claude", "min-cl-startup")):
+            for pre_seed in (False, True):
+                if pre_seed:
+                    (state_dir / f"{sid}_repeat_guard.json").write_text(
+                        json.dumps({
+                            "version": 2, "conversationId": sid, "turns": {},
+                            "pendingEmptyCheckSteps": [{"user": [1, "a"], "confirmed": True}],
+                        }),
+                        encoding="utf-8",
+                    )
+                payload = {"hook_event_name": "SessionStart", "session_id": sid, "source": "startup"}
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-I", "-B", "-X", "utf8",
+                        str(minimal_dir / "uguard_hook.py"),
+                        "--client", client, "--event", "SessionStart",
+                        "--state-dir", str(state_dir), "--log-dir", str(logs_dir),
+                    ],
+                    input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8", timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = json.loads(proc.stdout)
+                self.assertEqual(out.get("hookSpecificOutput", {}).get("hookEventName"), "SessionStart", out)
+
+        # 2) 同一最小脚本集下，UserPromptSubmit 带 transcript_path 时缺失 reply_repeat_guard.py 仍安全降级
+        tp = self.root / "min_codex.jsonl"
+        _append_jsonl(tp, {"type": "session_meta", "payload": {"id": "min-cx-prompt", "cwd": str(self.project), "source": "cli"}})
+        proc_up = subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-X", "utf8",
+                str(minimal_dir / "uguard_hook.py"),
+                "--client", "codex", "--event", "UserPromptSubmit",
+                "--state-dir", str(state_dir), "--log-dir", str(logs_dir),
+            ],
+            input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "min-cx-prompt", "transcript_path": str(tp), "prompt": "继续"}),
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(proc_up.returncode, 0, proc_up.stderr)
+        self.assertIsInstance(json.loads(proc_up.stdout), dict)
+
+        # 3) 完整脚本集下：无 _repeat_guard.json 时新会话 startup 零延迟跳过导入 reply_repeat_guard；存在时正常清空 pendingEmptyCheckSteps
+        probe_script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "import uguard_hook; "
+            "res = uguard_hook.dispatch_hook_event('codex', 'SessionStart', "
+            "{'session_id': 'fresh-no-import', 'source': 'startup'}, "
+            "state_dir_str=sys.argv[2], log_dir_str=sys.argv[3]); "
+            "assert res.get('hookSpecificOutput', {}).get('hookEventName') == 'SessionStart', res; "
+            "assert 'reply_repeat_guard' not in sys.modules, 'unexpected eager import'"
+        )
+        proc_lazy = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", "-c", probe_script, str(hooks_src), str(state_dir), str(logs_dir)],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(proc_lazy.returncode, 0, proc_lazy.stderr)
+
+        full_sid = "full-cx-reset"
+        full_tp = self.root / "full_codex_reset.jsonl"
+        _append_jsonl(full_tp, {"type": "session_meta", "payload": {"id": full_sid, "cwd": str(self.project), "source": "cli"}})
+        full_state_file = state_dir / f"{full_sid}_repeat_guard.json"
+        full_state_file.write_text(
+            json.dumps({
+                "version": 2, "conversationId": full_sid, "turns": {},
+                "pendingEmptyCheckSteps": [{"user": [10, "deadbeef"], "confirmed": True}],
+            }),
+            encoding="utf-8",
+        )
+        res_reset = uguard_hook.dispatch_hook_event(
+            "codex", "SessionStart",
+            {"session_id": full_sid, "source": "startup", "transcript_path": str(full_tp)},
+            state_dir_str=str(state_dir), log_dir_str=str(logs_dir),
+        )
+        self.assertEqual(res_reset.get("hookSpecificOutput", {}).get("hookEventName"), "SessionStart")
+        self.assertEqual(json.loads(full_state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
