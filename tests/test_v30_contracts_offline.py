@@ -662,154 +662,38 @@ class TestV30ContractsOffline(unittest.TestCase):
         )
         self.assertIsNone(outcome)
 
-        # 4) 6 张 docs/assets/*.svg 机械几何自检：解析真实 CSS 字号与加粗、零溢框、零兄弟胶囊碰撞、零箭头双翼遮挡、零正交线穿字、零悬空断连
-        def parse_css_styles(svg_text: str):
-            fonts, bolds, strokes = {}, {}, {}
-            for m in re.finditer(r"\.([A-Za-z0-9_-]+)\s*\{([^}]*)\}", svg_text):
-                cls, body = m.group(1), m.group(2)
-                fm = re.search(r"font-size\s*:\s*([0-9.]+)\s*px", body)
-                if fm:
-                    fonts[cls] = float(fm.group(1))
-                if re.search(r"font-weight\s*:\s*(?:700|800|bold)", body):
-                    bolds[cls] = True
-                sm = re.search(r"stroke-width\s*:\s*([0-9.]+)", body)
-                if sm:
-                    strokes[cls] = float(sm.group(1))
-            return fonts, bolds, strokes
-
-        def est_width(txt: str, fpx: float, is_bold: bool = False) -> float:
-            scale = 1.07 if is_bold else 1.0
-            return sum((fpx * 1.0 if ord(c) > 127 else fpx * 0.57) for c in txt) * scale
-
-        def parse_segs(d: str) -> list[tuple[float, float, float, float]]:
-            toks = re.findall(r"[MLHVZmlhvz]|-?\d+(?:\.\d+)?", d)
-            segs, i, cx, cy, sx, sy = [], 0, 0.0, 0.0, 0.0, 0.0
-            cmd = ""
-            while i < len(toks):
-                if toks[i].isalpha():
-                    cmd = toks[i]
-                    i += 1
-                    continue
-                if cmd == "M":
-                    cx, cy = float(toks[i]), float(toks[i + 1])
-                    sx, sy = cx, cy
-                    i += 2
-                    cmd = "L"
-                elif cmd == "L":
-                    nx, ny = float(toks[i]), float(toks[i + 1])
-                    segs.append((cx, cy, nx, ny))
-                    cx, cy = nx, ny
-                    i += 2
-                else:
-                    i += 1
-            return segs
+        # 4) 6 张 docs/assets/*.svg 机械几何自检（复用 cae_harness.audit_svg_geometry 单源实现，消除双套几何代码漂移）
+        harness_spec = importlib.util.spec_from_file_location(
+            "cae_harness_svg_audit",
+            REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "cae_harness.py",
+        )
+        harness_mod = importlib.util.module_from_spec(harness_spec)
+        harness_spec.loader.exec_module(harness_mod)
+        audit_svg_geometry = harness_mod.audit_svg_geometry
 
         svg_files = sorted((REPO_ROOT / "docs" / "assets").glob("*.svg"))
         self.assertEqual(len(svg_files), 6)
         for sf in svg_files:
             raw_svg = sf.read_text(encoding="utf-8")
-            fonts, bolds, strokes = parse_css_styles(raw_svg)
-            tree = ET.fromstring(raw_svg)
-            vb = [float(v) for v in (tree.attrib.get("viewBox") or "0 0 1440 900").split()]
-            elems = list(tree.iter())
-            rects_ordered = [
-                (idx, float(r.attrib.get("x", 0)), float(r.attrib.get("y", 0)), float(r.attrib.get("width", 0)), float(r.attrib.get("height", 0)))
-                for idx, r in enumerate(elems) if r.tag.endswith("rect") and float(r.attrib.get("width", 0)) < vb[2] - 2
-            ]
-            rects = [(x, y, w, h) for _, x, y, w, h in rects_ordered]
-            paths_ordered = [(idx, p) for idx, p in enumerate(elems) if p.tag.endswith("path") and p.attrib.get("d")]
-            all_segs = [(p, parse_segs(p.attrib["d"])) for _, p in paths_ordered]
-            texts = [t for t in elems if t.tag.endswith("text") and (t.text or "").strip() and "rotate" not in (t.attrib.get("transform") or "")]
+            geo_findings = audit_svg_geometry(f"docs/assets/{sf.name}", raw_svg)
+            self.assertEqual(geo_findings, [], f"{sf.name} 存在 SVG 几何或缩进违规: {geo_findings}")
 
-            # 4a) 盒内文本右边界不溢出其最内层父 rect，且不与同卡右侧兄弟胶囊碰撞
-            for t in texts:
-                cls = (t.attrib.get("class") or "").strip()
-                st = t.attrib.get("style") or ""
-                fm = re.search(r"font-size\s*:\s*([0-9.]+)\s*px", st)
-                fpx = float(fm.group(1)) if fm else fonts.get(cls, 13.5)
-                is_bold = bool(re.search(r"font-weight\s*:\s*(?:700|800|bold)", st)) or bolds.get(cls, False)
-                x, y = float(t.attrib.get("x", 0)), float(t.attrib.get("y", 0))
-                w = est_width(t.text.strip(), fpx, is_bold)
-                anchor = t.attrib.get("text-anchor", "start")
-                x0 = x - w / 2 if anchor == "middle" else (x - w if anchor == "end" else x)
-                x1 = x0 + w
-                y0, y1 = y - fpx * 0.85, y + fpx * 0.2
-                cands = [r for r in rects if r[0] <= x <= r[0] + r[2] and r[1] <= y <= r[1] + r[3]]
-                if cands:
-                    inner = min(cands, key=lambda r: r[2] * r[3])
-                    self.assertLessEqual(x1, inner[0] + inner[2] - 1.0, f"{sf.name} 文本右溢边框: {t.text!r} ({x1:.1f} > {inner[0]+inner[2]:.1f})")
-                    for r in rects:
-                        if r == inner:
-                            continue
-                        if (
-                            r[3] <= 32
-                            and r[0] >= inner[0] and r[0] + r[2] <= inner[0] + inner[2]
-                            and r[1] >= inner[1] and r[1] + r[3] <= inner[1] + inner[3]
-                            and not (r[0] <= x <= r[0] + r[2] and r[1] <= y <= r[1] + r[3])
-                        ):
-                            collides = (x1 > r[0] - 2.0 and x0 < r[0] + r[2] + 2.0) and (y1 > r[1] and y0 < r[1] + r[3])
-                            self.assertFalse(collides, f"{sf.name} 标题文本与兄弟胶囊碰撞: {t.text!r} [{x0:.1f},{x1:.1f}] vs pill {r}")
+        # 4a) 关键三张架构/流程 SVG 的事实与结构不变量（Wave 4）
+        arch_svg = (REPO_ROOT / "docs" / "assets" / "architecture-overview.svg").read_text(encoding="utf-8")
+        self.assertIn("维护旁路：fleet-evolve（上游专属）", arch_svg)
+        self.assertIn("不接入日常课题运行时路径", arch_svg)
+        axiom_svg = (REPO_ROOT / "docs" / "assets" / "axiom-machine-architecture.svg").read_text(encoding="utf-8")
+        for halt_state in ("HALT_ROOT_CONFLICT", "HALT_CLOSURE_CONFLICT", "HALT_VV_CONFLICT"):
+            self.assertIn(halt_state, axiom_svg)
+        life_svg = (REPO_ROOT / "docs" / "assets" / "lifecycle-and-verification.svg").read_text(encoding="utf-8")
+        self.assertIn("新指令提交时：handoff_gate.py", life_svg)
+        self.assertIn("工具执行前：status_guard.py", life_svg)
 
-            # 4b) 无不透明胶囊底衬的独立连线标签不得被路径线段正交贯穿
-            for t in texts:
-                cls = (t.attrib.get("class") or "").strip()
-                if cls in ("pill-blue", "pill-green", "pill-amber", "pill-purple", "pill-slate", "pill-rose", "layer-tag", "title", "subtitle"):
-                    continue
-                x, y = float(t.attrib.get("x", 0)), float(t.attrib.get("y", 0))
-                fpx = fonts.get(cls, 13.5)
-                w = est_width(t.text.strip(), fpx, bolds.get(cls, False))
-                anchor = t.attrib.get("text-anchor", "start")
-                x0 = x - w / 2 if anchor == "middle" else (x - w if anchor == "end" else x)
-                x1 = x0 + w
-                y0, y1 = y - fpx * 0.8, y + fpx * 0.2
-                inside_card = any(r[0] <= x <= r[0] + r[2] and r[1] <= y <= r[1] + r[3] for r in rects)
-                if inside_card:
-                    continue
-                for _, segs in all_segs:
-                    for sx0, sy0, sx1, sy1 in segs:
-                        if abs(sx0 - sx1) < 0.5:  # 垂直线
-                            lx, ly0, ly1 = sx0, min(sy0, sy1), max(sy0, sy1)
-                            if (x0 + 2 < lx < x1 - 2) and (ly0 < y1 - 1 and ly1 > y0 + 1):
-                                self.fail(f"{sf.name} 垂直线段 x={lx} 贯穿文本 {t.text!r} ([{x0:.1f},{x1:.1f}], y=[{y0:.1f},{y1:.1f}])")
-                        elif abs(sy0 - sy1) < 0.5:  # 水平线
-                            ly, lx0, lx1 = sy0, min(sx0, sx1), max(sx0, sx1)
-                            if (y0 + 2 < ly < y1 - 2) and (lx0 < x1 - 1 and lx1 > x0 + 1):
-                                self.fail(f"{sf.name} 水平线段 y={ly} 贯穿文本 {t.text!r} ([{x0:.1f},{x1:.1f}], y=[{y0:.1f},{y1:.1f}])")
-
-            # 4c) 路径起点须附着于某个 rect 边界或另一条路径线段，且箭头双翼不被后绘制矩形遮挡
-            for idx_p, ((p_ord, p), (_, segs)) in enumerate(zip(paths_ordered, all_segs)):
-                if not segs:
-                    continue
-                px, py = segs[0][0], segs[0][1]
-                on_rect = any(
-                    (r[0] - 4 <= px <= r[0] + r[2] + 4 and (abs(py - r[1]) <= 4 or abs(py - (r[1] + r[3])) <= 4))
-                    or (r[1] - 4 <= py <= r[1] + r[3] + 4 and (abs(px - r[0]) <= 4 or abs(px - (r[0] + r[2])) <= 4))
-                    for r in rects
-                )
-                on_other_path = any(
-                    (min(a0, a1) - 4 <= px <= max(a0, a1) + 4 and min(b0, b1) - 4 <= py <= max(b0, b1) + 4
-                     and (abs(px - a0) <= 4 if abs(a0 - a1) < 0.5 else (abs(py - b0) <= 4 if abs(b0 - b1) < 0.5 else True)))
-                    for j, (_, osegs) in enumerate(all_segs) if j != idx_p for a0, b0, a1, b1 in osegs
-                )
-                self.assertTrue(on_rect or on_other_path, f"{sf.name} 检测到悬空断连路径起点 ({px}, {py}): d={p.attrib['d']!r}")
-                pcls = (p.attrib.get("class") or "").strip()
-                has_marker = bool(p.attrib.get("marker-end")) or "marker-end" in (p.attrib.get("style") or "") or (pcls.startswith("link") and pcls != "link-plain")
-                if has_marker:
-                    sw = strokes.get(pcls, float(p.attrib.get("stroke-width", 2.0)))
-                    sx0, sy0, sx1, sy1 = segs[-1]
-                    wing = 8.0 * sw
-                    if abs(sx0 - sx1) < 0.5:
-                        wy0, wy1 = (sy1 - wing, sy1) if sy1 > sy0 else (sy1, sy1 + wing)
-                        wx0, wx1 = sx1 - 4.0 * sw, sx1 + 4.0 * sw
-                    elif abs(sy0 - sy1) < 0.5:
-                        wx0, wx1 = (sx1 - wing, sx1) if sx1 > sx0 else (sx1, sx1 + wing)
-                        wy0, wy1 = sy1 - 4.0 * sw, sy1 + 4.0 * sw
-                    else:
-                        continue
-                    for r_ord, rx, ry, rw, rh in rects_ordered:
-                        if r_ord > p_ord:
-                            occluded = rx < wx1 and rx + rw > wx0 and ry < wy1 and ry + rh > wy0
-                            self.assertFalse(occluded, f"{sf.name} 箭头双翼被后绘矩形遮挡: d={p.attrib['d']!r} vs rect({rx},{ry},{rw},{rh})")
+        # 4b) Codex 渲染规则 R4 不再声称不支持的“外部续租”
+        raw_rules = (REPO_ROOT / "template" / "user-guard" / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        codex_rules = INSTALLER.render_rules_for_client(raw_rules, "codex")
+        self.assertNotIn("外部续租", codex_rules)
+        self.assertIn("Bash` 越界直拒", codex_rules)
 
         # 4d) user-panorama-overview.svg 四端对等、事实自洽与无生造词契约
         pano_txt = (REPO_ROOT / "docs" / "assets" / "user-panorama-overview.svg").read_text(encoding="utf-8")

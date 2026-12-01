@@ -8,7 +8,7 @@
 
 ## 一、系统总览与子代理通道选择
 
-本节概述仓库的四层协作结构与子代理分流规则，便于在常规课题研发中按需选择执行通道。
+本节概述四客户端整体协作流程与子代理分流规则，便于在常规课题研发中按需选择执行通道。
 
 ![四客户端协作总览：入口、子代理通道与后台校验](assets/user-panorama-overview.svg)
 
@@ -31,7 +31,7 @@
 | 三端同端启动多路只读子代理并行查阅源码并摘录行号 | 当前客户端**内部只读**（`readonly-*`） | 免外置票据，直接放行 | 按宿主只读约束执行，禁止修改文件与运行测试 |
 | AGY 或 Claude 常规对话中模型提议启动可写内部多代理 | 当前客户端**内部原生** | 由宿主弹出原生确认（`ask`） | 全程执行 `R4` 项目目录外写边界拦截 |
 | 指定另一客户端编写求解器或独立交叉审查 | **`cae-harness` 外部无头** | 重负载展三句话摘要与票据明细，批准后执行 | 离线核查路由与可读额度，完工生成机械对账表 |
-| 以空上下文（`clean_room`）委托独立模型盲审文稿 | **`cae-harness` 外部无头** | 展摘要并登记票据，批准后执行（限 `codex`/`claude`/`dsh`） | 剥离草稿与历史以防锚定偏见，前后核验文件快照 |
+| 以空上下文（`clean_room`）委托独立模型盲审文稿 | **`cae-harness` 外部无头** | 展摘要并登记票据，批准后执行（限 `codex`、`claude` 或 `dsh`） | 剥离草稿与历史以防锚定偏见，前后核验文件快照 |
 | 评估大仓库体积后分波次跨端审阅并检查覆盖盲区 | **`cae-harness` 外部无头** | `read-plan` 离线评估，执行批次持票确认 | 控制单波次上下文体积，`cross-check` 输出覆盖与分歧 |
 | 限定目录白名单修改源码并强制运行定量单测 | **`cae-harness` 外部无头** | `gate` 持票绑定写入范围与验收命令 | 越界写入拒收，通过验收后输出 `reconcile` 对账表 |
 
@@ -65,7 +65,7 @@
 | --- | --- | --- |
 | `codex review` | 本机交互终端快速评审当前工作区改动 | 适合同端快评；重大架构或跨模型盲审再交给 `cae-harness audit` 或 `batch` |
 | `codex sandbox` 与 `default_permissions` | 操作系统级目录与命令写边界防护 | 安装器兼容新版 `default_permissions`；因上游 `PreToolUse` 主要覆盖 `Bash` 且不支持 `ask`，越界命令按 fail-closed `deny` 拦截，其余文件写边界由 OS 沙箱兜底 |
-| `codex agents` 与 `spawn_agent` | 原生子代理并行读写 | 仓库下发的 `readonly-*.toml` 声明只读提示约束（上游角色配置不覆写父会话 `sandbox_mode`，须配合父会话沙箱边界）；同端只读直接放行 |
+| `codex agents` 与 `spawn_agent` | 原生子代理并行读写 | 仓库下发的 `readonly-*.toml` 声明只读提示约束与自身 `sandbox_mode = "read-only"`（不覆写父会话沙箱配置，须配合父会话沙箱边界）；同端只读直接放行 |
 | `codex plugin` 与 `codex doctor` | 管理 Codex 扩展包与排查环境健康 | 与 `install.py --audit-upgrade` 互补；交接策略单独落盘 `handoff/policy.json`，在 `advisory` 与 `enforce` 间切换不改动 `hooks.json` 字节，保护 `[hooks.state]` 信任哈希 |
 
 ### 3. Claude Code（`claude`）原生模式与配合
@@ -211,7 +211,7 @@ python -B -X utf8 "$HARNESS" reconcile `
 
 外部无头子进程无法访问主会话历史。在 `--task-file` 中写明以下五项，可显著降低返工概率：
 
-1. **物理方程与符号约定**：守恒变量顺序、无量纲参考量（ $L_{\text{ref}}, U_{\text{ref}}, \rho_{\text{ref}}$ ）、界面单位外法向 $\mathbf{n}$ 指向、状态方程与边界相容条件；
+1. **物理方程与符号约定**：守恒变量顺序、无量纲参考量（如 $L_{\text{ref}}, U_{\text{ref}}, \rho_{\text{ref}}$ ）、界面单位外法向 $\mathbf{n}$ 指向、状态方程与边界相容条件；
 2. **目标工作区路径**：对应 `--target` 根目录；
 3. **必读源码与精确行号**：标明参考实现与测试夹具的起止行号，避免无范围扫描大目录导致超时；
 4. **写范围白名单与禁止项**：可写任务配合 `--write-scope` 限定路径，只读任务声明零修改，明文禁止放宽容差或删改断言；
@@ -223,8 +223,8 @@ python -B -X utf8 "$HARNESS" reconcile `
 # 任务：实现二维可压缩 Euler 方程 HLLC 界面通量并通过离散守恒测试
 
 ## 1. 物理与符号约定
-- 控制方程：二维守恒型可压缩 Euler 方程，守恒变量顺序 `U = [rho, rho*u, rho*v, E]^T`，理想气体状态方程 `p = (gamma - 1) * (E - 0.5 * rho * (u^2 + v^2))`，`gamma = 1.4`。
-- 法向与通量方向：单元界面单位外法向 `n = (nx, ny)` 由左单元 `L` 指向右单元 `R`；返回值 `F_hat` 为沿 `n` 流出左单元 `L` 的数值通量（右单元累加 `-F_hat`）。
+- 控制方程：二维守恒型可压缩 Euler 方程，守恒变量顺序 `U = [rho, rho*u, rho*v, E]^T`（`E` 为单位体积总能），理想气体状态方程 `p = (gamma - 1) * (E - 0.5 * rho * (u^2 + v^2))`，`gamma = 1.4`。
+- 法向与通量方向：单元界面单位外法向 `n = (nx, ny)` 由左单元 `L` 指向右单元 `R`；返回值 `F_hat` 为沿 `n` 流出左单元 `L` 的数值通量（右单元对应界面累加 `-F_hat`）。
 
 ## 2. 必读源码与参考接口
 - `src/flux/rusanov.py` 第 1–68 行：对齐 `compute_flux(u_left, u_right, normal, gamma)` 签名与负密度、负压强保护逻辑。
@@ -235,8 +235,8 @@ python -B -X utf8 "$HARNESS" reconcile `
 - 严禁放宽双精度容差（`rtol=1e-13, atol=1e-14`）或删改已有断言。
 
 ## 4. 定量验收判据
-- 静止接触间断算例精确保持密度阶跃无数值耗散抹平；
-- 周期网格随机扰动初值单步推进后，全局质量、动量、总能离散守恒残差均小于 `1e-14`。
+- 静止接触间断算例（左右法向速度 `un = 0`、压强相等 `pL = pR = p`、密度存在阶跃）界面数值通量在双精度容差内等于 `[0, p*nx, p*ny, 0]^T`，跨间断零数值耗散抹平；
+- 周期网格 `O(1)` 无量纲随机扰动初值单步推进后，全局质量、动量、总能离散守恒残差均小于 `1e-14`。
 ````
 
 先经 `plan` 登记写入范围与验收命令并取得批准，再持 `--ticket` 启动 `gate` 验收闭环。若验收未通过，脚本在配置项 `default_gate_max_rounds` 限定的轮次上限内回传原始报错信息供子进程修正；超出上限仍未通过时立即中止，交由人工裁定：
@@ -309,8 +309,8 @@ flowchart TD
 
 1. **按任务性质选择档位（`--profile`）**：通用软件架构、配置策略与跨模块边界审查选用 `--profile core`（四关链 `L0`–`L3`，零物理与 CAE 字段）；偏微分方程离散、理性力学与工程仿真建模选用 `--profile cae`（五关链 `S0`–`S4`，叠加层 1.5、层 2M 与第二层 `2A`）。
 2. **离线推进结构审查，根冲突即刻截断**：将 `AXIOM_GATE` 指向本机已安装的 `skills/cae-axioms/scripts/axiom_gate.py`，依次执行 `init` 与 `advance`。任一根层关口确立不可满足冲突时锁入 `HALT_ROOT_CONFLICT`，仅允许经 `resolve` 派生新子单；离线走完到达 `STRUCTURE_PASSED` 不等于独立核验通过，严禁脱离 `verify-replay` 整单升格回执在纯文本报告中口头颁发 `VERIFIED_*` 标签。
-3. **需要独立终审封板时执行净室复演与可选 Lean 4 校验**：运行 `export-packet` 导出剥离主会话自评的盲包，经 `cae_harness.py plan --save-ticket` 登记绑定当前 `packet_sha256` 的 `clean_room` 票据并获批。再经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 无法执行 `clean_room`，最高止步 `STRUCTURE_PASSED`）对包目录运行 `cae_harness.py task --clean-room --kind review`。随后运行 `verify-replay` 交叉验签票据、对账 `run_id` 与实跑探针（`--allow-probe-exec`）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时（默认内置目录版本失配会硬报错），可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 调 WSL2 加 `--wsl-lean`）执行零 Mathlib 真内核重放核验。
+3. **需要独立终审封板时执行净室复演与可选 Lean 4 校验**：运行 `export-packet` 导出剥离主会话自评的盲包，经 `cae_harness.py plan --save-ticket` 登记绑定当前 `packet_sha256` 的 `clean_room` 票据并获批。再经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 无法执行 `clean_room`，最高止步 `STRUCTURE_PASSED`）持票对包目录运行 `cae_harness.py task --clean-room --target "<复演包目录>" --kind review --ticket "<票据标识>"`。随后运行 `verify-replay` 交叉验签票据、对账 `run_id` 与实跑探针（`--allow-probe-exec`）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时（默认内置目录版本失配会硬报错），可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 调 WSL2 加 `--wsl-lean`）执行零 Mathlib 真内核重放核验。
 
 ### 2. 按需学术写作与改稿（`cae-writing`）
 
-撰写或大幅改写中文期刊论文、英文期刊论文、学术专著、科研报告及审稿回复时，可点名启用 [cae-writing](../template/user-guard/skills/cae-writing/SKILL.md)。协作上坚持项目自有术语与格式优先、由单一主执笔保持全篇叙事连贯；长篇稿件（超 20 KB）先在会话 `scratch/` 提炼已核实的公式与数值锚点表，再按逻辑章节有界分块落盘并将定稿、双语镜像与净室盲读拆分为独立零压缩会话。终稿经兼容后端运行 `cae_harness.py task --isolation clean_room --kind review` 盲读查断层，并以 `check-grounding --target "<项目根目录>" --strict --doc-hygiene` 统一核验；处于同行评议保密期的他人未发表稿件严禁输入在线模型。
+撰写或大幅改写中文期刊论文、英文期刊论文、学术专著、科研报告及审稿回复时，可点名启用 [cae-writing](../template/user-guard/skills/cae-writing/SKILL.md)。协作上坚持项目自有术语与格式优先、由单一主执笔保持全篇叙事连贯；长篇稿件（超 20 KB）先在会话临时笔记区（如 Antigravity 会话 `scratch/` 或项目外草稿目录）提炼已核实的公式与数值锚点表，再按逻辑章节有界分块落盘并将定稿、双语镜像与净室盲读拆分为独立零压缩会话。终稿经兼容后端运行 `cae_harness.py task --isolation clean_room --kind review` 盲读查断层，并以 `check-grounding --target "<项目根目录>" --strict --doc-hygiene` 统一核验；处于同行评议保密期的他人未发表稿件严禁输入在线模型。

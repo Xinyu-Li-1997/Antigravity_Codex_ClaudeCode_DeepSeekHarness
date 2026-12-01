@@ -25,7 +25,7 @@
 | [reply_repeat_guard.py](../template/user-guard/hooks/reply_repeat_guard.py) | 通用 + 上游 | 回合结束门禁（`CAE_HARNESS_DEPTH` 无头子进程跳过）：四通道归一化核验纯思考空停与空输出拒收后的元确认误报并执行单次硬追回，维护有界 `pendingEmptyCheckSteps` 跨轮抢占提醒（仅由明确取消补发语句清除）；对外部无头 `run_id`、成败、Token 与 `reconcile_file` 账单、测试失败谎报、重复贴票与连续空等硬拦截；启发式实证默认 `advisory` 落日志（Gate B 窄限于数据与实验存量断言，后台复核验可信终态与文档覆盖，提示词按独立章节剥离，豁免 `.agents/`、`skills/` 与 `skill.md`） |
 | [handoff_gate.py](../template/user-guard/hooks/handoff_gate.py) | 通用 + 上游 | 长会话分级交接门禁：三端有钩子端默认 `advisory`（Stage-1 仅报压力指标与读图开销，不阻拦探索）；三端均将手动 `/compact` 独立计数不入自动熔断，Antigravity `/goal` 激活期不启发式强杀（支持中英文取消口令），交接模板按需附“已否决／作废路线”且未取消票据按真态交接，硬触发 `drain` 放行 `browser_close`、定时查询取消与 `swarm/plan.json` |
 | [install.py](../install.py)、`install.ps1`、`install.sh` | 上游专属 | 校验非符号链接与非重解析点后按端裁剪分发三项课题技能与原生配置（`fleet-evolve` 仅留上游仓，同步保留用户本机 `fleet_profile.local.json`）；`--audit-upgrade` 输出四端四值 `capability_matrix` 与双轨信号 |
-| [fleet_state.py](../template/user-guard/skills/fleet-evolve/scripts/fleet_state.py) | 上游专属 | 核验 `upstream_config_repo` 身份；管理提案审批锁（`propose`/`approve`）、全覆核心脚本/安装脚本/钩子/规则/技能/路由/测试的 `core_sha256` 校验锁与重启重入锁 |
+| [fleet_state.py](../template/user-guard/skills/fleet-evolve/scripts/fleet_state.py) | 上游专属 | 核验 `upstream_config_repo` 身份；管理提案审批锁（`propose`/`approve`），以及覆盖核心脚本、安装脚本、钩子、规则、代理模板、技能、路由与测试的 `core_sha256` 校验锁与重启重入锁 |
 | [router.py](../template/claude/router/router.py)、[ccswitch_admin.py](../template/claude/router/ccswitch_admin.py) | 通用 + 上游 | 本地回环 `/v1/messages` 前缀分流（注入卡片密钥转发非回环上游时强制 HTTPS、脱敏日志、遇 401/403 刷新缓存）及支持 `fleet_profile.local.json` 覆盖与 SQLite 在线备份的 CC Switch 切卡 |
 
 `workspace_mode` 依据工作区或父目录是否同时存在 `install.py` 与 `template/user-guard/plugin.json`，自动区分 `upstream_config_repo`（上游配置仓）与 `general_project`（通用课题仓）。独立运行的 `fleet_state.py` 在通用目录未传 `--repo` 时返回 `not_upstream_config_repo`（退出码 `2`）。
@@ -63,7 +63,7 @@
 
 `cae_harness.py plan` 落盘 `<ticket_id>.json` 与 `<ticket_id>_card.md`（未传 `--plan-dir` 时按调用端隔离目录落盘），同时生成 3 句话 `chat_brief` 与精简交接片段；多路跨端流共享同族模型时附带独立性提醒。执行时三端 `status_guard.py` 分层执行四项检查：
 
-1. **硬拦截裸调无头 CLI**：拆壳识别环境变量前缀、`cmd /c`、`powershell -EncodedCommand`、`bash -lc`、`wsl`、`sudo`、`timeout` 与 `manage_task(send_input)`。拦截覆盖 `codex exec`、`claude -p`、`dsh --profile headless` 及 `agy task`、`agy -p`/`--print`/`--prompt`/`--input-format stream-json`；
+1. **硬拦截裸调无头 CLI**：拆壳识别环境变量前缀、`cmd /c`、`powershell -EncodedCommand`、`bash -lc`、`wsl`、`sudo`、`timeout` 与 `manage_task(send_input)`。拦截覆盖 `codex exec`、`claude -p`、`dsh --profile headless`，以及 `agy task`、`agy -p`、`--print`、`--prompt` 与 `--input-format stream-json`；
 2. **硬核验外部重负载票据**：轻任务在阈值内静默放行；重负载校验当前会话有效 `APPROVED` 票据的 `--plan-dir`、`--isolation`、`--write-scope` 子集及 `--verify-cmd` 一致性（`followup` 继承原回执读写与隔离属性）；
 3. **同端原生编排无摩擦共存**：同端只读原生子代理（含多路并行与批量 `Subagents`）、Antigravity 用户显式原生斜杠编排（如 `/teamwork`、`/boost`、`/swarm`、`/plan`、`/grill-me`、`/browser`、`run_workflow`）及原生子代理会话（无人类 `USER_INPUT`）直接放行；AGY 与 Claude 未获指示启动可写原生多代理时返回宿主 `ask` 确认；
 4. **全程守卫工作区写边界**：覆盖常规文件写删、`apply_patch`、`run_workflow` 静态 AST 与 `manage_task(send_input)`；外部写续租强绑定待批调用标识（`call_id`）、工具名与外部目标范围，禁止无关成功结果误激活租约，无头越界一律硬阻断。
@@ -87,13 +87,13 @@
 ### 3. 压缩双块恢复与跨会话接力不变量
 
 - **已核实原话单调合并与有界缺口复核**：`_handle_context_locked` 将落盘资格与提示去重解耦，在轨迹签名一致时按会话、稳定记录标识与正文指纹合并保留旧归档已核实记录，按步骤单列未核实缺口，成功写盘后再提交覆盖基线与文件摘要。静止缺口停止周期性全量空转，仅在新检查点或可补齐缺口的轨迹变更时重触发，瞬态读写失败做有界重试。
-- **短句纠正区分与超预算裁定优先**：三端共用格式器 `build_compaction_system_message` 删去字符长度捷径，先识纠正与撤回再匹配完整且已核实的回指肯定，明确推翻时折叠旧助手大纲并留归档指针。超预算路径先为最新用户指令与少量已核实裁定留白，将纯历史开篇轮次压缩并加注后续已核实裁定优先，按实计入标题、围栏与跨区间省略开销，保持 `subagent_head_ratio` 不变。
+- **短句纠正区分与超预算裁定优先**：三端共用格式器 `build_compaction_system_message` 不依赖字符长度启发式，先识别短句纠正与撤回，再匹配完整且已核实的回指肯定，明确推翻时折叠旧助手大纲并留归档指针。超预算路径先为最新用户指令与少量已核实裁定留白，将纯历史开篇轮次压缩并加注后续已核实裁定优先，按实计入标题、围栏与跨区间省略开销，保持 `subagent_head_ratio` 不变。
 - **防二次截断与双窗口助手归档**：在最近 `recent_subagent_window` 条子代理返回中固定保留最新一条，归档与内联基于完整 `raw_body` 独立截取并由 `_close_unbalanced_fence` 闭合代码块围栏。`select_compaction_window_assistant_replies` 与 `save_assistant_replies_markdown` 仅提取两压缩边界间的实质助手回复独立落盘，与用户原话物理隔离。
 - **未决工作流独立分区与条件性作废路线**：`collapse_historical_cards` 折叠历史长表，`render_pending_workflow_block` 独立读取磁盘 `<ticket_id>.json`。交接模板在发生路线变更时按需补充“已否决／作废路线”（含来源与替代方向）并将已推翻旧总纲标为历史来源；`plan --resume-ticket` 保留原 `session_id` 不自动改绑，失效票据可按用户授权用 `plan --cancel-ticket` 取消（已批准须加 `--force`，`freeze` 拒绝该变更命令，未取消者仍按真实状态交接）。
 
 ### 4. 实证门禁边界与按需两步盲审
 
-- **实证门禁窄匹配与终态验真（`reply_repeat_guard.py`）**：Gate B 收窄至局部探测下的现有数据、算例、实验与证据存量全称断言，移除无资产主语的重做或重写触发并避免否定句误报，同时补全路径参数提取并收紧索引文件名识别；`advisory` 模式下 A、B 命中记录不再截断同回合 C 的观测日志。后台 `check-grounding` 审查仅在可信终态且证明覆盖本轮正式交付文档时确认复核通过；交接提示词豁免按独立标题章节边界剥离，正文提及标记词不再隐藏后续内容。
+- **实证门禁窄匹配与终态验真（`reply_repeat_guard.py`）**：Gate B 限定于局部探测下的现有数据、算例、实验与证据存量全称断言（排除无资产主语的重做或重写表述及否定句误报，提取路径参数并严格匹配索引文件名）；`advisory` 模式下前序启发式门禁命中不截断同回合后续实证门禁的观测日志。后台 `check-grounding` 审查仅在可信终态且证明覆盖本轮正式交付文档时确认复核通过；交接提示词豁免按独立标题章节边界剥离，正文提及标记词不再隐藏后续内容。
 - **按需净室两步盲审**：重大路线分歧时按需启用两步盲审，不挂载生命周期钩子，也不作每轮常驻流程。首步经兼容后端以 `--isolation clean_room` 仅传入用户原话、原始问题与外生约束盲推最小原语与反例；次步再对照仓库核验现役契约、守恒基线与真实调用方，汇总转述保留限定条件与免责但书。
 
 ---
@@ -115,10 +115,10 @@
 
 ### 3. 单分片安全输入预算公式（`_execution_budget`）
 
-`subscription_matrix.models` 按客户端实际生效的活跃窗口记录。设 `input_budget_safety_ratio` 为安全系数 $\alpha$ ， $W_{\text{selec}\text{ted}}$ 为声明窗口， $p_{\text{eff}}$ 为本地目录有效窗口百分比（缺省 `100`）， $W_{\text{compact}}$ 为适用的自动压缩上限，单分片安全输入预算按下式计算：
+`subscription_matrix.models` 按客户端实际生效的活跃窗口记录。设 `input_budget_safety_ratio` 为安全系数 $\alpha$ ， $W_{\text{selected}}$ 为声明窗口， $p_{\text{eff}}$ 为本地目录有效窗口百分比（缺省 `100`）， $W_{\text{compact}}$ 为适用的自动压缩上限（未设上限时取 $C_{\text{plan}} = W_{\text{eff}}$），单分片安全输入预算按下式计算：
 
 $$
-W_{\text{eff}} = \left\lfloor W_{\text{selec}\text{ted}} \times \frac{p_{\text{eff}}}{100} \right\rfloor, \quad C_{\text{plan}} = \min(W_{\text{eff}}, \space W_{\text{compact}}), \quad B_{\text{input}} = \left\lfloor \alpha C_{\text{plan}} \right\rfloor
+W_{\text{eff}} = \left\lfloor W_{\text{selected}} \times \frac{p_{\text{eff}}}{100} \right\rfloor, \quad C_{\text{plan}} = \min(W_{\text{eff}},\, W_{\text{compact}}), \quad B_{\text{input}} = \left\lfloor \alpha C_{\text{plan}} \right\rfloor
 $$
 
 未声明整数窗口的模型回退使用 `unlisted_window_fallback_tokens`。
@@ -166,16 +166,16 @@ python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标�
 
 ### 4. 交接模式切换与按文件名精确卸载
 
-- **切换或关闭 Codex / Claude Code 长会话交接门禁**（策略写入 `hooks/state/handoff/policy.json`，在 `advisory` 与 `enforce` 间切换保持 `hooks.json` 整体字节不变，保护 Codex 信任哈希）：
+- **切换或关闭 Codex / Claude Code 长会话交接门禁**：在 `advisory` 与 `enforce` 间切换仅更新 `hooks/state/handoff/policy.json`，保持 `hooks.json` 与 `settings.json` 整体字节不变以保护 Codex 信任哈希。切至 `off` 时，除写入 `policy.json` 外还会移除 `PostCompact` 与 `UserPromptSubmit` 托管事件，Codex 需重新在 `/hooks` 确认信任：
   ```powershell
   python -B -X utf8 install.py --app codex --codex-handoff-mode off
   python -B -X utf8 install.py --app claude --claude-handoff-mode off
   ```
-- **按托管文件名精确卸载**（请勿删除整个 `hooks/` 或使用 `readonly-*` 通配符以免误删自建脚本与自建代理）：
-  1. **Antigravity**：删除 `~/.gemini/config/plugins/user-guard` 与 `~/.gemini/antigravity/plugin_data/user-guard`。
+- **按托管文件名精确卸载**（请勿删除整个 `hooks/` 或使用 `readonly-*` 通配符以免误删自建脚本与自建代理；若保留个人选卡与覆盖配置，删除目录前先备份各端 `skills/cae-harness/fleet_profile.local.json`）：
+  1. **Antigravity**：备份 `~/.gemini/config/plugins/user-guard/skills/cae-harness/fleet_profile.local.json`（如有）后，删除 `~/.gemini/config/plugins/user-guard` 与 `~/.gemini/antigravity/plugin_data/user-guard`。
   2. **Codex 与 Claude Code 托管钩子**：仅删除 `hooks/` 下托管脚本 `uguard_hook.py`、`user_words.py`、`session_context_loader.py`、`status_guard.py`、`reply_repeat_guard.py`、`handoff_gate.py`（Claude 含 `ccswitch_admin.py`）。同时按需清理 `hooks/_lib/` 及停用的 `hooks/state/` 与 `hooks/logs/`。
-  3. **托管代理、技能与可选路由**：仅按文件名删除 `~/.codex/agents/` 下的 `readonly-auditor.toml`、`readonly-collaborator.toml`、`readonly-reader.toml`，以及 `~/.claude/agents/` 下的三份同名 `.md` 代理文件。再删除各端 `skills/` 下的 `cae-harness`、`cae-writing`、`cae-axioms`（及旧版残留 `fleet-evolve`）与可选 `~/.claude/router/`。
-  4. **宿主配置与规则文件**：从 `~/.codex/hooks.json` 与 `~/.claude/settings.json` 移除托管钩子项；三端顶层规则文件若无个人内容可直接删除，若有自定义尾段则仅删去标准 `R0–R11` 至 `## 工具与运行环境` 章节。
+  3. **托管代理、技能与可选路由**：仅按文件名删除 `~/.codex/agents/` 下的 `readonly-auditor.toml`、`readonly-collaborator.toml`、`readonly-reader.toml`，以及 `~/.claude/agents/` 下的三份同名 `.md` 代理文件。备份私有 `fleet_profile.local.json`（如有）后再删除各端 `skills/` 下的 `cae-harness`、`cae-writing`、`cae-axioms`（及旧版残留 `fleet-evolve`）与可选 `~/.claude/router/`。
+  4. **宿主配置与规则文件**：从 `~/.codex/hooks.json` 与 `~/.claude/settings.json` 移除托管钩子项；Codex、Claude Code 与 DSH 的顶层规则文件（`~/.codex/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.dsh/AGENTS.md`）若无个人内容可直接删除，若有自定义尾段则仅删去标准 `R0–R11` 至 `## 工具与运行环境` 章节。
 
 ---
 
@@ -198,5 +198,5 @@ python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标�
 
 ### 3. 纯核 Lean 4 反空真门禁与真内核重放
 
-- **静态预检硬短路**：剥离注释、原始字符串与字符字面量并保留插值字符串内嵌代码，逐词法拦截不安全原语与元编程指令（`sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`partial`、`opaque`、`implemented_by`、`extern`、`csimp`、`initialize`、`run_cmd`、`native_decide`、`macro_rules`、`elab_rules`、`#eval`、`#reduce`）。静态预检、原生与 WSL 真内核三层统一校验受审源码模块身份（拒绝保留名 `Init`、禁名与含点号非法模块文件）并共用 `Init` 及本轮合法源码模块白名单，仅独占行放行 `set_option autoImplicit false` 并核验零前提 `Nonempty` 见证。
+- **静态预检硬短路**：剥离注释、原始字符串与字符字面量并保留插值字符串内嵌代码，逐词法拦截不安全原语与元编程指令（`sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`partial`、`opaque`、`implemented_by`、`extern`、`csimp`、`initialize`、`run_cmd`、`native_decide`、`macro_rules`、`elab_rules`、`#eval`、`#reduce` 等）。静态预检、原生与 WSL 真内核三层统一校验受审源码模块身份（拒绝保留名 `Init`、禁名与含点号非法模块文件）并共用 `Init` 及本轮合法源码模块白名单，仅独占行放行 `set_option autoImplicit false` 并核验零前提 `Nonempty` 见证。
 - **受控真内核编译与重放（`--run-lean` / `--wsl-lean`）**：内置目录真内核校验锁定黄金版本前缀 Lean `4.36.x`（版本失配报 `GOLDEN_BASELINE_VERSION_MISMATCH` 拒绝静默跳过，自定义目录含 `LogicCore.lean` 时诚实输出版本跳过提示），并锁验 `KernelAudit.lean` SHA-256。原生与 WSL 编译 `.olean` 前先对受审模块按 `import` 依赖执行确定性拓扑排序（循环导入显式拦截），在洁净临时目录与隔离 `LEAN_PATH` 中完成编译，随后禁初始化器执行 `Kernel.Environment.replay`，逐常量核查 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}` 与 `LogicCore.lean` 44 条黄金签名。四份纯核骨架均零 Mathlib、零 Lake，Windows 与 WSL2 可独立校验。

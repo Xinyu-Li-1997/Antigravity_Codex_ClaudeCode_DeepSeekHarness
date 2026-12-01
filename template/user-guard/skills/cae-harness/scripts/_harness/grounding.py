@@ -1078,23 +1078,36 @@ def _hygiene_audit_theorem_shells(rel_path, doc_text, record):
         )
 
 
-def _audit_svg_hygiene(rel_path, raw_text, record):
-    """对 SVG 可见文本与基础几何（右溢框、兄弟胶囊碰撞、箭头双翼遮挡、连续斜杠串）做机械卫生校验。"""
+def audit_svg_geometry(rel_path, raw_text):
+    """单源 SVG 几何与排版自检（右溢框、兄弟胶囊碰撞、正交线穿字、悬空断连路径、箭头双翼遮挡、前导空格缩进塌陷）。"""
     import xml.etree.ElementTree as ET
 
-    for line_no, plain in _iter_visible_doc_lines(rel_path, raw_text):
-        for sm in _HYGIENE_SLASH_CHAIN_RE.finditer(plain):
-            tok = sm.group(1)
-            if re.search(r'[\u4e00-\u9fff]', tok):
-                record(
-                    rel_path, line_no, 'slash_chain', tok,
-                    'SVG 可见文本存在四段及以上连续斜杠术语串，建议改写为自然工程表述',
-                )
+    findings = []
+
+    def emit(line_no, category, token, reason):
+        findings.append({
+            'file': rel_path,
+            'line': line_no,
+            'category': category,
+            'token': token,
+            'reason': reason,
+        })
+
+    for line_no, raw_ln in enumerate(raw_text.splitlines(), 1):
+        m_lead = re.search(r'<text\b[^>]*>([ \t]+)(\S[^<]*)', raw_ln)
+        if m_lead:
+            emit(
+                line_no,
+                'svg_leading_space_indent',
+                m_lead.group(2)[:48],
+                'SVG <text> 含前导空格（XML 会折叠缩进），请改用精确 x 坐标缩进',
+            )
 
     try:
         tree = ET.fromstring(raw_text)
-    except ET.ParseError:
-        return
+    except ET.ParseError as exc:
+        emit(1, 'svg_parse_error', str(exc)[:80], 'SVG XML 解析失败')
+        return findings
 
     fonts = {}
     bolds = {}
@@ -1140,6 +1153,8 @@ def _audit_svg_hygiene(rel_path, raw_text, record):
     vb_w = float(vb_parts[2]) if len(vb_parts) >= 4 else float(tree.attrib.get('width', 1440) or 1440)
     elems = list(tree.iter())
     rects = []
+    paths_ordered = []
+    texts = []
     for idx, el in enumerate(elems):
         if el.tag.endswith('rect'):
             try:
@@ -1149,83 +1164,143 @@ def _audit_svg_hygiene(rel_path, raw_text, record):
                     rects.append((idx, float(el.attrib.get('x', 0)), float(el.attrib.get('y', 0)), rw, rh))
             except ValueError:
                 continue
-
-    for idx, el in enumerate(elems):
-        if el.tag.endswith('text') and (el.text or '').strip() and 'rotate' not in (el.attrib.get('transform') or ''):
-            txt = (el.text or '').strip()
-            cls = (el.attrib.get('class') or '').strip()
-            st = el.attrib.get('style') or ''
-            fm = re.search(r'font-size\s*:\s*([0-9.]+)\s*px', st)
-            fpx = float(fm.group(1)) if fm else fonts.get(cls, 13.5)
-            is_bold = bool(re.search(r'font-weight\s*:\s*(?:700|800|bold)', st)) or bolds.get(cls, False)
-            try:
-                x, y = float(el.attrib.get('x', 0)), float(el.attrib.get('y', 0))
-            except ValueError:
-                continue
-            w = _est_w(txt, fpx, is_bold)
-            anc = el.attrib.get('text-anchor', 'start')
-            x0 = x - w / 2 if anc == 'middle' else (x - w if anc == 'end' else x)
-            x1 = x0 + w
-            y0, y1 = y - fpx * 0.85, y + fpx * 0.2
-            cands = [r for r in rects if r[1] <= x <= r[1] + r[3] and r[2] <= y <= r[2] + r[4]]
-            if cands:
-                inner = min(cands, key=lambda r: r[3] * r[4])
-                if x1 > inner[1] + inner[3] - 1.0:
-                    record(
-                        rel_path, 1, 'svg_text_overflow',
-                        f'{txt[:60]} ({x1:.1f} > {inner[1] + inner[3]:.1f})',
-                        'SVG 盒内文本右边界溢出或紧贴外框，请收短文案或增宽卡片',
-                    )
-                for r in rects:
-                    if r == inner:
-                        continue
-                    if (
-                        r[4] <= 32
-                        and r[1] >= inner[1] and r[1] + r[3] <= inner[1] + inner[3]
-                        and r[2] >= inner[2] and r[2] + r[4] <= inner[2] + inner[4]
-                        and not (r[1] <= x <= r[1] + r[3] and r[2] <= y <= r[2] + r[4])
-                    ):
-                        if (x1 > r[1] - 2.0 and x0 < r[1] + r[3] + 2.0) and (y1 > r[2] and y0 < r[2] + r[4]):
-                            record(
-                                rel_path, 1, 'svg_pill_collision',
-                                f'{txt[:48]} vs pill[{r[1]:.0f},{r[1]+r[3]:.0f}]',
-                                'SVG 标题文本与同卡片右侧胶囊发生水平碰撞，请调整字号或胶囊布局',
-                            )
         elif el.tag.endswith('path') and el.attrib.get('d'):
-            cls = (el.attrib.get('class') or '').strip()
-            has_marker = (
-                bool(el.attrib.get('marker-end'))
-                or 'marker-end' in (el.attrib.get('style') or '')
-                or (cls.startswith('link') and cls != 'link-plain')
+            paths_ordered.append((idx, el, _parse_segs(el.attrib['d'])))
+        elif el.tag.endswith('text') and (el.text or '').strip() and 'rotate' not in (el.attrib.get('transform') or ''):
+            texts.append(el)
+
+    pill_or_title_classes = {
+        'pill-blue', 'pill-green', 'pill-amber', 'pill-purple', 'pill-slate', 'pill-rose',
+        'layer-tag', 'title', 'subtitle',
+    }
+
+    for el in texts:
+        txt = (el.text or '').strip()
+        cls = (el.attrib.get('class') or '').strip()
+        st = el.attrib.get('style') or ''
+        fm = re.search(r'font-size\s*:\s*([0-9.]+)\s*px', st)
+        fpx = float(fm.group(1)) if fm else fonts.get(cls, 13.5)
+        is_bold = bool(re.search(r'font-weight\s*:\s*(?:700|800|bold)', st)) or bolds.get(cls, False)
+        try:
+            x, y = float(el.attrib.get('x', 0)), float(el.attrib.get('y', 0))
+        except ValueError:
+            continue
+        w = _est_w(txt, fpx, is_bold)
+        anc = el.attrib.get('text-anchor', 'start')
+        x0 = x - w / 2 if anc == 'middle' else (x - w if anc == 'end' else x)
+        x1 = x0 + w
+        y0, y1 = y - fpx * 0.85, y + fpx * 0.2
+        cands = [r for r in rects if r[1] <= x <= r[1] + r[3] and r[2] <= y <= r[2] + r[4]]
+        if cands:
+            inner = min(cands, key=lambda r: r[3] * r[4])
+            if x1 > inner[1] + inner[3] - 1.0:
+                emit(
+                    1, 'svg_text_overflow',
+                    f'{txt[:60]} ({x1:.1f} > {inner[1] + inner[3]:.1f})',
+                    'SVG 盒内文本右边界溢出或紧贴外框，请收短文案或增宽卡片',
+                )
+            for r in rects:
+                if r == inner:
+                    continue
+                if (
+                    r[4] <= 32
+                    and r[1] >= inner[1] and r[1] + r[3] <= inner[1] + inner[3]
+                    and r[2] >= inner[2] and r[2] + r[4] <= inner[2] + inner[4]
+                    and not (r[1] <= x <= r[1] + r[3] and r[2] <= y <= r[2] + r[4])
+                ):
+                    if (x1 > r[1] - 2.0 and x0 < r[1] + r[3] + 2.0) and (y1 > r[2] and y0 < r[2] + r[4]):
+                        emit(
+                            1, 'svg_pill_collision',
+                            f'{txt[:48]} vs pill[{r[1]:.0f},{r[1]+r[3]:.0f}]',
+                            'SVG 标题文本与同卡片右侧胶囊发生水平碰撞，请调整字号或胶囊布局',
+                        )
+        elif cls not in pill_or_title_classes:
+            ly_top, ly_bot = y - fpx * 0.8, y + fpx * 0.2
+            for _, _, segs in paths_ordered:
+                for sx0, sy0, sx1, sy1 in segs:
+                    if abs(sx0 - sx1) < 0.5:
+                        lx, y_lo, y_hi = sx0, min(sy0, sy1), max(sy0, sy1)
+                        if (x0 + 2 < lx < x1 - 2) and (y_lo < ly_bot - 1 and y_hi > ly_top + 1):
+                            emit(
+                                1, 'svg_line_crosses_text',
+                                f'x={lx:.0f} crosses {txt[:40]}',
+                                'SVG 垂直线段正交贯穿无底衬独立文本，请调整标签坐标或连线位置',
+                            )
+                    elif abs(sy0 - sy1) < 0.5:
+                        ly, x_lo, x_hi = sy0, min(sx0, sx1), max(sx0, sx1)
+                        if (ly_top + 2 < ly < ly_bot - 2) and (x_lo < x1 - 1 and x_hi > x0 + 1):
+                            emit(
+                                1, 'svg_line_crosses_text',
+                                f'y={ly:.0f} crosses {txt[:40]}',
+                                'SVG 水平线段正交贯穿无底衬独立文本，请调整标签坐标或连线位置',
+                            )
+
+    for idx_p, (p_ord, el, segs) in enumerate(paths_ordered):
+        if not segs:
+            continue
+        px, py = segs[0][0], segs[0][1]
+        on_rect = any(
+            (rx - 4 <= px <= rx + rw + 4 and (abs(py - ry) <= 4 or abs(py - (ry + rh)) <= 4))
+            or (ry - 4 <= py <= ry + rh + 4 and (abs(px - rx) <= 4 or abs(px - (rx + rw)) <= 4))
+            for _, rx, ry, rw, rh in rects
+        )
+        on_other_path = any(
+            (min(a0, a1) - 4 <= px <= max(a0, a1) + 4 and min(b0, b1) - 4 <= py <= max(b0, b1) + 4
+             and (abs(px - a0) <= 4 if abs(a0 - a1) < 0.5 else (abs(py - b0) <= 4 if abs(b0 - b1) < 0.5 else True)))
+            for j, (_, _, osegs) in enumerate(paths_ordered) if j != idx_p for a0, b0, a1, b1 in osegs
+        )
+        if not (on_rect or on_other_path):
+            emit(
+                1, 'svg_disconnected_path',
+                f"({px:.0f},{py:.0f}) d={el.attrib['d'][:60]}",
+                'SVG 路径起点未附着于任何矩形边界或相邻路径（疑似悬空断连）',
             )
-            if not has_marker:
-                continue
-            try:
-                sw = strokes.get(cls, float(el.attrib.get('stroke-width', 2.0)))
-            except ValueError:
-                sw = 2.0
-            segs = _parse_segs(el.attrib['d'])
-            if not segs:
-                continue
-            sx0, sy0, sx1, sy1 = segs[-1]
-            wing = 8.0 * sw
-            if abs(sx0 - sx1) < 0.5:
-                wy0 = sy1 - wing if sy1 > sy0 else sy1
-                wy1 = sy1 if sy1 > sy0 else sy1 + wing
-                wx0, wx1 = sx1 - 4.0 * sw, sx1 + 4.0 * sw
-            elif abs(sy0 - sy1) < 0.5:
-                wx0 = sx1 - wing if sx1 > sx0 else sx1
-                wx1 = sx1 if sx1 > sx0 else sx1 + wing
-                wy0, wy1 = sy1 - 4.0 * sw, sy1 + 4.0 * sw
-            else:
-                continue
-            for ridx, rx, ry, rw, rh in rects:
-                if ridx > idx and (rx < wx1 and rx + rw > wx0 and ry < wy1 and ry + rh > wy0):
-                    record(
-                        rel_path, 1, 'svg_arrowhead_occluded',
-                        f"{el.attrib['d']} vs rect({rx:.0f},{ry:.0f},{rw:.0f},{rh:.0f})",
-                        'SVG 箭头双翼被后绘制胶囊或矩形遮挡，请拉大垂直/水平间距',
-                    )
+        cls = (el.attrib.get('class') or '').strip()
+        has_marker = (
+            bool(el.attrib.get('marker-end'))
+            or 'marker-end' in (el.attrib.get('style') or '')
+            or (cls.startswith('link') and cls != 'link-plain')
+        )
+        if not has_marker:
+            continue
+        try:
+            sw = strokes.get(cls, float(el.attrib.get('stroke-width', 2.0)))
+        except ValueError:
+            sw = 2.0
+        sx0, sy0, sx1, sy1 = segs[-1]
+        wing = 8.0 * sw
+        if abs(sx0 - sx1) < 0.5:
+            wy0 = sy1 - wing if sy1 > sy0 else sy1
+            wy1 = sy1 if sy1 > sy0 else sy1 + wing
+            wx0, wx1 = sx1 - 4.0 * sw, sx1 + 4.0 * sw
+        elif abs(sy0 - sy1) < 0.5:
+            wx0 = sx1 - wing if sx1 > sx0 else sx1
+            wx1 = sx1 if sx1 > sx0 else sx1 + wing
+            wy0, wy1 = sy1 - 4.0 * sw, sy1 + 4.0 * sw
+        else:
+            continue
+        for ridx, rx, ry, rw, rh in rects:
+            if ridx > p_ord and (rx < wx1 and rx + rw > wx0 and ry < wy1 and ry + rh > wy0):
+                emit(
+                    1, 'svg_arrowhead_occluded',
+                    f"{el.attrib['d']} vs rect({rx:.0f},{ry:.0f},{rw:.0f},{rh:.0f})",
+                    'SVG 箭头双翼被后绘制胶囊或矩形遮挡，请拉大垂直/水平间距',
+                )
+    return findings
+
+
+def _audit_svg_hygiene(rel_path, raw_text, record):
+    """对 SVG 可见文本与基础几何（单源 audit_svg_geometry + 连续斜杠串）做机械卫生校验。"""
+    for line_no, plain in _iter_visible_doc_lines(rel_path, raw_text):
+        for sm in _HYGIENE_SLASH_CHAIN_RE.finditer(plain):
+            tok = sm.group(1)
+            if re.search(r'[\u4e00-\u9fff]', tok):
+                record(
+                    rel_path, line_no, 'slash_chain', tok,
+                    'SVG 可见文本存在四段及以上连续斜杠术语串，建议改写为自然工程表述',
+                )
+    for item in audit_svg_geometry(rel_path, raw_text):
+        record(item['file'], item['line'], item['category'], item['token'], item['reason'])
 
 
 def _collect_upstream_release_sync(root, git_env):

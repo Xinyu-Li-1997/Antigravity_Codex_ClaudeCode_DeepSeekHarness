@@ -13,7 +13,7 @@ description: >
 
 全套公理体系按**条款级单向无环图**（DAG）维护，严禁下层学科特例向顶层回灌：
 
-- **条款级依赖边**：`第一层（零.1、零.3、一节、五.1） -> 层 1.5`；`第一层 + 层 1.5（一至二节） + 2A·D1–D2 -> 层 2M`（`D1–D3` 不依赖层 2M）；`第一层 + 层 1.5 + D1–D3 + 层 2M -> 2A 审查规范`；`第一层 + T1 -> 2B`、`第一层 + R1–R3 -> 2C`。
+- **条款级依赖边**：`第一层（零.1、零.3、一节、五.1） -> 层 1.5`；`第一层 + 层 1.5（一至二节） + 2A·D1–D2 -> 层 2M`（`2A·D1–D3` 不依赖层 2M）；`第一层 + 层 1.5 + 2A·D1–D3 + 层 2M -> 2A 审查规范`；`第一层 + 2B·T1 -> 2B`、`第一层 + 2C·R1–R3 -> 2C`。
 
 | 依赖序位 | 文件路径 | 状态与职责边界 |
 | --- | --- | --- |
@@ -53,13 +53,13 @@ description: >
 
 1. **`S0_TYPING`**（偏算子定义域守卫与一.2 编码体制）：核验正质量与正测度下界等定义域守卫，按 `encoding_regime` 区分 `ILL_FORMED_ROOT` 与 `UNSAT_ROOT_CONFLICT`。
 2. **`S1_ROOT_MEASURE`**（根层测度-微分化归）：核验收缩极限与正测度下界相容性、奇异界面测度乘积良构性与非线性平均不对易。
-3. **`S2_SYMMETRY_JUMP`**（对称群与间断跳跃）：核验同阶惯性时空对称群一致性、散度弱解等价性与间断跳跃超定冲突（$m+1$ 未知量下严格超定或显式代数不相容即锁死）。
+3. **`S2_SYMMETRY_JUMP`**（对称群与间断跳跃）：核验同阶惯性时空对称群一致性、散度弱解等价性与间断跳跃超定冲突（$m+1$ 个跳跃未知量下严格超定或显式代数不相容即锁死）。
 4. **`S3_CLOSURE_CONSTRAINT`**（闭合基准与约束原型）：核验欠封闭基准、附加约束原型（`I`、`II`、`III`、`IV.1`、`IV.2`）与一.8 七分角色。默认拦截 `IV.1` 弯曲封闭冲突（仅显式 `iv1_mode: linear_projection_in_image` 即满足 $\Pi(\mathcal{M}) \subseteq \mathcal{M}$ 且具实证见证时放行），同时拦截偶宇称可逆项挂耗散不等式与凹熵共轭符号矛盾；纯欠封闭 `MISSING_CLOSURE_BASIS` 在 `HOLD_S3` 开放 `declare_undetermined`。
-5. **`S4_LOCAL_SPECTRAL_VV`**（下位局部适定与校核确认）：仅 `S0`–`S3` 全通过后开放，核验零点/残差/误差三分、校核与确认分离、标定与确认集互斥、三.4 `positive_inference_audit`、`target_exogeneity_basis`、反身退出三支（拒收 `ast_only`）及代理/降阶模型离线总成本。
+5. **`S4_LOCAL_SPECTRAL_VV`**（下位局部适定与校核确认）：仅 `S0`–`S3` 全通过后开放，核验零点、残差与误差三分、校核与确认分离、标定与确认集互斥、三.4 `positive_inference_audit`、`target_exogeneity_basis`、反身退出三支（拒收 `ast_only`）及代理/降阶模型离线总成本。
 
 根层（`L0`/`L1` 或 `S0`–`S2`）、闭合与实证冲突分别锁入吸收态 **`HALT_ROOT_CONFLICT`**、**`HALT_CLOSURE_CONFLICT`** 与 **`HALT_VV_CONFLICT`**，单案受内核文件锁（`msvcrt.locking` / `fcntl.flock`）保护且文件漂移不解除锁定。三类吸收态的合法出边依一.4 同一律回锁，支持事务幂等续交，且派生子单永久继承不可变 `root_claim`、`immutable_conflict_history` 与 `effective_claim_chain`：
 - `rebase_ontology`：更换构造本体立项，可选 `--emit-rebased-case` 生成子单（写入显式谱系事件，冲突派生子单原命题永久锁定 `ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED`，后续 `advance` 仅更新 `effective_claim_status`）；
-- `downgrade_claim`：显式声明剥离范围与新命题，可选 `--emit-downgraded-case` 生成降格子单（原命题同享永久锁定，报告与盲包按真实原始失败类型如实区分 `ILL_FORMED`/`VV_FAILED`/`UNSAT`）。
+- `downgrade_claim`：显式声明剥离范围与新命题，可选 `--emit-downgraded-case` 生成降格子单（原命题同享永久锁定，报告与盲包按真实原始失败类型如实区分 `ILL_FORMED`、`VV_FAILED` 与 `UNSAT`）。
 
 纯欠封闭挂起态（`HOLD_L2` / `HOLD_S3` 且仅有 `MISSING_CLOSURE_BASIS`）单独开放 `declare_undetermined` 出边。
 
@@ -73,7 +73,7 @@ description: >
 
 **状态标签防伪红线**：严禁脱离 `axiom_gate.py verify-replay` 整单升格回执在纯文本报告中口头颁发 `VERIFIED_NO_T`、`VERIFIED_T_ASSERTED` 或 `PASSED_ALL_GATES` 等机器终态标签。单关 `REPLAY_VERIFIED` 不等于整单升格，离线 `STRUCTURE_PASSED` 亦须由状态机实跑产出；纸面审查只如实陈述已核查项、包摘要与待验项。
 
-**双哈希精准失活**：锚定文件同时计算 `raw_sha256` 与 `\r\n -> \n` 归一化 `normalized_sha256`（带 shebang、含 UTF-8 BOM、脚本/配置/`.olean` 及 `probe_exec` 目标按 `raw_sha256` 判失活，普通文本按 `normalized_sha256` 比对）。各命令现场重算哈希与前驱摘要链，第 $k$ 关漂移精准置 $k$ 及下游（含 `replay_certificate`）为 `STALE_INVALIDATED`；仅第 $N+1$ 关因升级失活则回落 `STRUCTURE_PASSED`。
+**双哈希精准失活**：锚定文件同时计算 `raw_sha256` 与 `\r\n -> \n` 归一化 `normalized_sha256`（带 shebang、含 UTF-8 BOM、脚本、配置、`.olean` 及 `probe_exec` 目标按 `raw_sha256` 判失活，普通文本按 `normalized_sha256` 比对）。各命令现场重算哈希与前驱摘要链，第 $k$ 关漂移精准置 $k$ 及下游（含 `replay_certificate`）为 `STALE_INVALIDATED`；仅第 $N+1$ 关因升级失活则回落 `STRUCTURE_PASSED`。
 
 **轻量 `packet_replay` 协议（复用 `cae_harness.py --clean-room`）**：
 - `export-packet` 输出纯净包（`manifest.json` + `blobs/<sha256>`），按单源 Schema 机械剥离自评结论与载荷 diff，输出分支无关的固定盲审模板、受跟踪文件树哈希（排除案卷自身）、基线机械 diff 与 `effective_claim_chain`。
@@ -90,7 +90,7 @@ description: >
 
 Lean 4 反空真门禁实行**静态预检硬短路 + 真内核审计**双层防线：
 1. **词法与静态预检**：剥离注释、原始字符串与字符字面量并保留插值字符串内嵌代码。拦截公理与不安全原语（`sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`partial`、`opaque`、`implemented_by`、`extern`、`csimp`、`initialize`、`builtin_initialize`）。同步禁绝元编程与编译器逃逸指令（`run_cmd`、`run_meta`、`skipKernelTC`、`native_decide`、`ofReduceBool`、`trustCompiler`、`macro`、`macro_rules`、`elab`、`elab_rules`、`syntax`、`variable`、`include`、`#eval`、`#reduce`）。
-2. **白名单、模块身份与硬短路**：词法级 `set_option` 独占行仅放行 `set_option autoImplicit false`，禁阴影核心保留名与零前提构造性 `Nonempty` 缺失。三层统一校验本地模块身份，拒收符号链接（含悬空软链接）、标准库与禁用包保留名（`Init`/`Lean`/`Lake` 及外部依赖名，报 `FORBIDDEN_LOCAL_MODULE_NAME`）及含点号或非法扁平文件名（`INVALID_LOCAL_MODULE_NAME`）；导入白名单统一限定为 `Init` 及本轮合法同目录模块，按依赖拓扑排序并以强连通分量精准拦截循环导入（`CYCLIC_LEAN_IMPORT`），静态失败即硬短路。
+2. **白名单、模块身份与硬短路**：词法级 `set_option` 独占行仅放行 `set_option autoImplicit false`，禁阴影核心保留名与零前提构造性 `Nonempty` 缺失。三层统一校验本地模块身份，拒收符号链接（含悬空软链接）、标准库与禁用包保留名（`Init`、`Lean`、`Lake` 及外部依赖名，报 `FORBIDDEN_LOCAL_MODULE_NAME`）及含点号或非法扁平文件名（`INVALID_LOCAL_MODULE_NAME`）；导入白名单统一限定为 `Init` 及本轮合法同目录模块，按依赖拓扑排序并以强连通分量精准拦截循环导入（`CYCLIC_LEAN_IMPORT`），静态失败即硬短路。
 3. **真内核编译与重放（`--run-lean`）**：内置目录锁黄金版本前缀 Lean `4.36.x`（失配报 `GOLDEN_BASELINE_VERSION_MISMATCH`）并锁验 `KernelAudit.lean` SHA-256。驱动在洁净临时目录与隔离 `LEAN_PATH` 中用 `Parser.parseHeader` 校验导入白名单，按拓扑序编译 `.olean` 并双哈希绑定，禁初始化器执行 `Kernel.Environment.replay`，非零退出码一律 fail-closed。
 4. **全常量公理与签名验签**：全常量拦截 `axiomInfo`、`opaqueInfo`、`isUnsafe`、`implemented_by`、`extern`、`csimp`、`initFn`，要求 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}`。同步核验 `_root_.Nonempty`、`LogicCore.ObjectiveRole` 七构造子及 44 条契约定理黄金签名；自定义目录非 `4.36.x` 时诚实标注跳过告警。
 

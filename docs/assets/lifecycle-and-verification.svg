@@ -37,7 +37,7 @@
   <!-- Compaction Trigger & Return Flow (Normal Compaction Returns to Active Session!) -->
   <path class="link" d="M 862 184 L 916 184"/>
   <text x="866" y="176" style="font-size:12px;fill:#475569">压缩</text>
-  <path class="link-green" d="M 916 324 L 888 324 L 888 536 L 864 536"/>
+  <path class="link-green" d="M 918 324 L 888 324 L 888 536 L 864 536"/>
   <text x="876" y="438" text-anchor="middle" class="tag-green" transform="rotate(-90 876 438)">常规压缩恢复后回流继续执行</text>
 
   <!-- Hard-Trigger / Explicit Handoff Branch -->
@@ -111,12 +111,13 @@
   <!-- Bottom Bar -->
   <g>
     <rect x="32" y="850" width="1376" height="232" rx="14" fill="#ffffff" stroke="#b5c8e5"/>
-    <text x="54" y="884" class="heading">单入口调度器 uguard_hook.py（三端钩子）与 DSH 原生沙箱适配</text>
-    <text x="54" y="916" class="body">• 恢复与调用前：uguard_hook.py 驱动 session_context_loader.py 与 handoff_gate.py 还原原话、双窗口索引与交接状态。</text>
-    <text x="54" y="942" class="body">• 新指令与工具前：status_guard.py 查写边界、轮询、裸调 CLI 与外部票据；同端只读多路与显式原生斜杠直接放行。</text>
-    <text x="54" y="968" class="body">• 回合结束时：reply_repeat_guard.py 与 handoff_gate.py 硬验外部账单、测试成败与重复空等，启发式门禁默认 advisory。</text>
-    <text x="54" y="994" class="body">• 四端协议映射：AGY 窄匹配 4 事件；Codex/Claude 单进程 5 事件（Codex 覆盖 Bash 并靠 OS 沙箱兜底）；DSH 为 no_lifecycle_hooks。</text>
-    <text x="54" y="1020" class="body">• 共享基础库：user_words.py 与 hooks/_lib/ 承载跨平台锁、本机覆盖层（hook_safety 只紧不松）、自适应阈值与持久化。</text>
-    <text x="54" y="1046" class="body">• 离线确定性工具：check-grounding（含 --doc-hygiene）、read-plan、cross-check 与 reconcile 四端通用。</text>
+    <text x="54" y="882" class="heading">单入口调度器 uguard_hook.py（三端钩子）与 DSH 原生沙箱适配</text>
+    <text x="54" y="910" class="body">• 恢复与调用前：uguard_hook.py 驱动 session_context_loader.py 与 handoff_gate.py 还原原话、双窗口索引与交接状态。</text>
+    <text x="54" y="936" class="body">• 新指令提交时：handoff_gate.py 评估交接阶段或宽限期，reply_repeat_guard.py（Codex/Claude）核验跨轮空白交付。</text>
+    <text x="54" y="962" class="body">• 工具执行前：status_guard.py 与 handoff_gate.py 查写边界、轮询、裸调 CLI 与外部票据；同端只读与显式斜杠放行。</text>
+    <text x="54" y="988" class="body">• 回合结束时：reply_repeat_guard.py 与 handoff_gate.py 硬验外部账单、测试成败与重复空等，启发式门禁默认 advisory。</text>
+    <text x="54" y="1014" class="body">• 四端协议映射：AGY 窄匹配 4 事件；Codex/Claude 单进程 5 事件（Codex 覆盖 Bash 并靠 OS 沙箱兜底）；DSH 为 no_lifecycle_hooks。</text>
+    <text x="54" y="1040" class="body">• 共享基础库：user_words.py 与 hooks/_lib/ 承载跨平台锁、本机覆盖层（hook_safety 只紧不松）、自适应阈值与持久化。</text>
+    <text x="54" y="1066" class="body">• 离线确定性工具：check-grounding（含 --doc-hygiene）、read-plan、cross-check 与 reconcile 四端通用。</text>
   </g>
 </svg>

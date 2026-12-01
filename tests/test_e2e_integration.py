@@ -762,19 +762,25 @@ class TestEndToEndIntegration(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     harnesses = []
                     if mode != "codex":
-                        for relative in ("plugin.json", "assets/logo.svg", "hooks/status_guard.py", "hooks/handoff_gate.py"):
+                        for relative in ("plugin.json", "assets/logo.svg", "hooks/uguard_hook.py", "hooks/status_guard.py", "hooks/handoff_gate.py"):
                             self.assertTrue((plugin / relative).is_file(), relative)
                         harnesses.append(plugin / "skills" / "cae-harness" / "scripts" / "cae_harness.py")
                         hooks = json.loads((plugin / "hooks.json").read_text(encoding="utf-8"))["user-guard-lifecycle"]
-                        command = _build_subprocess_cmd(hooks["PreToolUse"][0]["hooks"][0]["command"])
+                        agy_ptu_raw = hooks["PreToolUse"][0]["hooks"][0]["command"]
+                        self.assertIn("uguard_hook.py", agy_ptu_raw)
+                        command = _build_subprocess_cmd(agy_ptu_raw)
                         proc = subprocess.run(command, cwd=plugin, env=env, input=json.dumps({"conversationId": "installed-hook", "toolCall": {"name": "read_file", "args": {}}}), capture_output=True, text=True, encoding="utf-8", timeout=15)
                         self.assertEqual(proc.returncode, 0, proc.stderr)
                         self.assertEqual(json.loads(proc.stdout)["decision"], "allow")
                     if mode != "antigravity":
-                        for relative in ("hooks.json", "hooks/user_words.py", "hooks/handoff_gate.py", "hooks/session_context_loader.py"):
+                        for relative in ("hooks.json", "hooks/uguard_hook.py", "hooks/user_words.py", "hooks/handoff_gate.py", "hooks/session_context_loader.py"):
                             self.assertTrue((codex / relative).is_file(), relative)
                         harnesses.append(codex / "skills" / "cae-harness" / "scripts" / "cae_harness.py")
-                        proc = subprocess.run([sys.executable, "-B", "-X", "utf8", str(codex / "hooks" / "handoff_gate.py"), "--client", "codex"], env=env, input=json.dumps({"hook_event_name": "PreToolUse"}), capture_output=True, text=True, encoding="utf-8", timeout=15)
+                        codex_hooks = json.loads((codex / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+                        codex_ptu_raw = codex_hooks["PreToolUse"][0]["hooks"][0]["command"]
+                        self.assertIn("uguard_hook.py", codex_ptu_raw)
+                        codex_ptu_cmd = _build_subprocess_cmd(codex_ptu_raw)
+                        proc = subprocess.run(codex_ptu_cmd, cwd=codex, env=env, input=json.dumps({"hook_event_name": "PreToolUse", "session_id": "codex-e2e", "cwd": str(sandbox), "tool_name": "Bash", "tool_input": {"command": "echo ok"}}), capture_output=True, text=True, encoding="utf-8", timeout=15)
                         self.assertEqual(proc.returncode, 0, proc.stderr)
                         self.assertIsInstance(json.loads(proc.stdout), dict)
                     for script in harnesses:
@@ -784,6 +790,10 @@ class TestEndToEndIntegration(unittest.TestCase):
                         self.assertIn("assess", proc.stdout)
 
     def test_dsh_installer_guard_cli_checks_all_peer_paths(self):
+        hooks_cfg = json.loads((ACTIVE_PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))["user-guard-lifecycle"]
+        ptu_raw = hooks_cfg["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("uguard_hook.py", ptu_raw)
+        ptu_cmd = _build_subprocess_cmd(ptu_raw)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             env = {**os.environ, 'CAE_HARNESS_DEPTH': '1', 'PLUGIN_DATA': str(root / 'guard-data')}
@@ -796,8 +806,8 @@ class TestEndToEndIntegration(unittest.TestCase):
                     payload = {'conversationId': 'dsh-cli-guard', 'cwd': str(root), 'workspacePaths': [str(root)],
                                'toolCall': {'name': 'run_command', 'args': {'CommandLine':
                                    'python -B install.py ' + flags + ' --no-zotero --skip-test'}}}
-                    result = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(ACTIVE_PLUGIN_DIR / 'hooks/status_guard.py')],
-                                            cwd=root, env=env, input=json.dumps(payload), capture_output=True,
+                    result = subprocess.run(ptu_cmd,
+                                            cwd=str(ACTIVE_PLUGIN_DIR), env=env, input=json.dumps(payload), capture_output=True,
                                             text=True, encoding='utf-8', timeout=15)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout)['decision'], expected)

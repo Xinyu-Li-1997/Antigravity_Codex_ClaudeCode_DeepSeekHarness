@@ -65,14 +65,14 @@
 
 ### 1. 四个客户端各自怎么用
 
-无论您主用哪一端，都按“同端用原生、跨端交调度”配合；各原生模式的详细说明见 [四客户端原生模式与本仓库协作指南](docs/workflow-guide.md#二四客户端原生模式与本仓库协作指南)：
+无论你主用哪一端，都按“同端用原生、跨端交调度”配合；各原生模式的详细说明见 [四客户端原生模式与本仓库协作指南](docs/workflow-guide.md#二四客户端原生模式与本仓库协作指南)：
 
 | 客户端 | 同步目录与防护边界 | 平时怎么用（原生模式与本仓库配合） |
 | --- | --- | --- |
 | **Antigravity** (`agy`) | `~/.gemini/config/plugins/`<br>`user-guard`（单入口 4 钩子，不动 `GEMINI.md`） | 同端直接用 `/plan`、`/grill-me`、`/teamwork`、`/swarm`、`/boost`、`/goal`、`/compact`、`/browser` 与只读代理；单装不含 `clean_room`，跨端盲审配合其余三端 |
 | **Codex** (`codex`) | `~/.codex`<br>单入口 5 钩子（策略落盘护信任哈希） | 首次同步后执行 `/hooks` 确认信任；`PreToolUse` 按 fail-closed `deny` 拦 `Bash` 越界并与 OS 沙箱互补；同端用 `spawn_agent` 与 `/review`，跨端走 `cae-harness` |
 | **Claude Code** (`claude`) | `~/.claude`<br>`settings.json` 单入口 5 钩子 | 同端用 `Plan`、`Agent`（平台硬化只读代理）、`--worktree`、`--bg`；支持官方直连或配套 `ccswitch_admin.py` 与本地回环路由，跨端核验交 `cae-harness` |
-| **DeepSeek Harness** (`dsh`) | `~/.dsh`<br>裁剪规则 + 三技能 + 原生文件沙箱 | 安装后即用，适合单端快查或作为外部无头 `fast`/`code`/`review`/`clean_room` 节点；当前无生命周期钩子，由原生沙箱与外部快照兜底 |
+| **DeepSeek Harness** (`dsh`) | `~/.dsh`<br>裁剪规则 + 三技能 + 原生文件沙箱 | 安装后即用，适合单端快查，或作为外部无头通道的 `fast`、`code`、`review` 角色与 `clean_room` 净室节点；当前无生命周期钩子，由原生沙箱与外部快照兜底 |
 
 ### 2. 六类常见课题任务怎么开口
 
