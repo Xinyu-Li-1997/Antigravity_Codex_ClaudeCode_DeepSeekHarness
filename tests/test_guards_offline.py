@@ -5522,6 +5522,909 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         self.assertEqual(res_reset.get("hookSpecificOutput", {}).get("hookEventName"), "SessionStart")
         self.assertEqual(json.loads(full_state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"], [])
 
+    def test_s2_a4_gate_b_narrowing_scope_evidence_and_advisory_non_swallow(self) -> None:
+        """S2 A4: 窄化 Gate B（放行架构推翻与否定句，守卫资产存量全称断言与限定范围）、路径范围提取、索引文件名收紧及 advisory 不吞 C。"""
+        def run_agy_stop(sid: str, rows: list, reply: str, *, mode: str = "advisory", active: bool = False):
+            tp = self.root / f"s2_a4_{sid}_{mode}.jsonl"
+            full_rows = [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "核查架构与资产"}]
+            full_rows.extend(rows)
+            full_rows.append({"step_index": len(full_rows), "type": "PLANNER_RESPONSE", "content": reply})
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in full_rows) + "\n", encoding="utf-8")
+            with unittest.mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", mode), \
+                    unittest.mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(self.state, self.logs)):
+                return reply_repeat_guard.handle_stop_repeat_guard({
+                    "conversationId": f"{sid}-{mode}",
+                    "transcriptPath": str(tp),
+                    "terminationReason": "model_stop",
+                    "fullyIdle": True,
+                    "continuationActive": active,
+                })
+
+        narrow_read = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "r1", "name": "read_file", "args": {"Path": json.dumps("data/MATRIX.json")}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "r1", "status": "DONE", "content": '{"cases": 2}'},
+        ]
+
+        # 1) 架构推翻建议、否定重写、非资产存量重跑及范围限定结论：advisory 零命中、enforce 均放行
+        allowed_replies = [
+            ("arch-overthrow", "这个模块需要推倒重来，建议采用统一框架替换旧接口。"),
+            ("arch-rewrite", "当前代码实现不足，建议重写整套架构并补齐核心算法。"),
+            ("neg-overthrow", "不需要推倒重来，也不需要重写整套求解器。"),
+            ("neg-data-gap", "现有数据并非不足，不需要重跑整套算例。"),
+            ("neg-prefix-gap", "并非现有数据不足，而是边界离散格式有误。"),
+            ("neg-en-gap", "Existing data is not insufficient, and no insufficient data was found."),
+            ("non-inventory-rerun", "修改边界条件后需要重跑整套算例以刷新基线。"),
+            ("scoped-local-cn", "仅核查了 data/MATRIX.json，单从该文件看数据不足，尚未核查全仓其余目录。"),
+            ("scoped-file-cn", "只看了 data/MATRIX.json，该文件内算例不足，其余目录尚未排查。"),
+            ("scoped-en", "Checked only data/MATRIX.json; from this file alone, insufficient data, haven't checked other directories."),
+        ]
+        for tag, reply in allowed_replies:
+            with self.subTest(allowed=tag):
+                res_adv = run_agy_stop(f"ok-{tag}", narrow_read, reply, mode="advisory")
+                self.assertEqual(res_adv["decision"], "allow")
+                st_adv = json.loads((self.state / f"ok-{tag}-advisory_repeat_guard.json").read_text(encoding="utf-8"))
+                self.assertFalse(any("partial-scope-verdict" in t.get("advisories", []) for t in st_adv["turns"].values()), tag)
+                res_enf = run_agy_stop(f"ok-{tag}", narrow_read, reply, mode="enforce")
+                self.assertEqual(res_enf["decision"], "allow", f"不应被 Gate B 误拦截: {tag}")
+
+        # 2) 全仓资产存量不足断言、绑定资产存量的“重跑整套”以及披着局部排查外衣的全仓断言：advisory 记录、enforce 精准拦截
+        blocked_replies = [
+            ("global-inventory", "现有数据存量严重不足，无法支撑当前发表结论。"),
+            ("bound-rerun", "仓库缺少基准算例，必须重跑整套实验。"),
+            ("global-leap-after-scope", "仅核查了 data/MATRIX.json，但全仓现有数据严重不足，无法支撑当前结论。"),
+            ("unscoped-after-scope", "仅核查了 data/MATRIX.json，现有数据本身确实不够。"),
+            ("incidental-file-mention", "该文件记录了 2 个算例，现有数据本身确实不够。"),
+            ("scope-unrelated-clause", "仅核查了 data/MATRIX.json，单从该文件看格式正常，现有数据本身确实不够，尚未核查其余目录。"),
+        ]
+        for tag, reply in blocked_replies:
+            with self.subTest(blocked=tag):
+                res_adv = run_agy_stop(f"blk-{tag}", narrow_read, reply, mode="advisory")
+                self.assertEqual(res_adv["decision"], "allow")
+                st_adv = json.loads((self.state / f"blk-{tag}-advisory_repeat_guard.json").read_text(encoding="utf-8"))
+                self.assertTrue(any("partial-scope-verdict" in t.get("advisories", []) for t in st_adv["turns"].values()), tag)
+                res_enf = run_agy_stop(f"blk-{tag}", narrow_read, reply, mode="enforce")
+                self.assertEqual(res_enf["decision"], "continue", f"应在 enforce 下触发 Gate B: {tag}")
+                self.assertIn("局部排查防全称缺口结论", res_enf.get("reason", ""))
+                self.assertIn("现有数据/算例/实验/证据存量不足", res_enf.get("reason", ""))
+                self.assertNotIn("实现不足", res_enf.get("reason", ""))
+                self.assertNotIn("需整体重做", res_enf.get("reason", ""))
+
+        # 3) _is_index_path 精确识别真实索引/总纲文件名，不把 src/mapper.py 或 protocol.md 误判为已查索引
+        for non_idx in (
+            "src/mapper.py", "docs/mapper.md", "docs/heatmap.md", "docs/protocol.md",
+            "docs/spectral_method.md", "manifests/case_01.json", "data/color_map.json", "src/index.py",
+        ):
+            self.assertFalse(reply_repeat_guard._is_index_path(non_idx), non_idx)
+        for real_idx in (
+            "docs/records/repository_map.md", "docs/index.md", "AGENTS.md", "README.md",
+            "data/repo_map.json", "docs/项目总纲.md", "docs/资产索引.md", "data/asset_manifest.json",
+        ):
+            self.assertTrue(reply_repeat_guard._is_index_path(real_idx), real_idx)
+
+        # 4) AbsolutePath / absolute_path / file_path / TargetFile 范围提取 + mapper.py vs 真实索引端到端核验
+        mapper_abs_rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "m1", "name": "view_file", "args": {"AbsolutePath": r"D:\repo\src\mapper.py"}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "m1", "status": "DONE", "content": "def map_grid(): pass"},
+        ]
+        res_mapper = run_agy_stop("abs-mapper", mapper_abs_rows, "现有数据存量严重不足，无法支撑结论。", mode="enforce")
+        self.assertEqual(res_mapper["decision"], "continue", "仅读 src/mapper.py 不应被误记为已查索引")
+
+        index_abs_rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "i1", "name": "view_file", "args": {"AbsolutePath": r"D:\repo\docs\index.md"}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "i1", "status": "DONE", "content": "# Repo Index"},
+        ]
+        res_idx = run_agy_stop("abs-index", index_abs_rows, "现有数据存量严重不足，无法支撑结论。", mode="enforce")
+        self.assertEqual(res_idx["decision"], "allow", "经 AbsolutePath 读取真实索引 docs/index.md 应放行 Gate B")
+
+        four_files_abs_rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "f1", "name": "view_file", "args": {"AbsolutePath": r"D:\repo\data\case1.csv"}},
+                {"id": "f2", "name": "read_file", "args": {"absolute_path": r"D:\repo\data\case2.csv"}},
+                {"id": "f3", "name": "read_file", "args": {"file_path": r"D:\repo\data\case3.csv"}},
+                {"id": "f4", "name": "read_file", "args": {"TargetFile": r"D:\repo\data\case4.csv"}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "f1", "status": "DONE", "content": "1"},
+            {"step_index": 3, "type": "GENERIC", "call_id": "f2", "status": "DONE", "content": "2"},
+            {"step_index": 4, "type": "GENERIC", "call_id": "f3", "status": "DONE", "content": "3"},
+            {"step_index": 5, "type": "GENERIC", "call_id": "f4", "status": "DONE", "content": "4"},
+        ]
+        res_four = run_agy_stop("abs-four", four_files_abs_rows, "现有数据存量严重不足，无法支撑结论。", mode="enforce")
+        self.assertEqual(res_four["decision"], "allow", "通过 AbsolutePath/absolute_path/file_path/TargetFile 查满 4 个文件不应被误判为 0 路径")
+
+        # 5) advisory 模式下 A/B 记录后绝不吞掉同回合 Gate C 观测日志；enforce 下同回合仍至多拦截一次
+        big_doc = "# Spec\n\n" + ("Detailed derivation and conservation verification.\n" * 120)
+        both_bc_rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "r1", "name": "read_file", "args": {"Path": json.dumps("data/MATRIX.json")}},
+                {"id": "w1", "name": "write_file", "args": {"Path": json.dumps("docs/new_spec.md"), "Content": json.dumps(big_doc)}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "r1", "status": "DONE", "content": "{}"},
+            {"step_index": 3, "type": "GENERIC", "call_id": "w1", "status": "DONE", "content": "Created docs/new_spec.md"},
+        ]
+        both_reply = "现有数据存量严重不足，已完成 docs/new_spec.md 定稿交付。"
+        self.assertEqual(run_agy_stop("both-bc", both_bc_rows, both_reply, mode="advisory")["decision"], "allow")
+        st_bc = json.loads((self.state / "both-bc-advisory_repeat_guard.json").read_text(encoding="utf-8"))
+        adv_sigs = [sig for t in st_bc["turns"].values() for sig in t.get("advisories", [])]
+        self.assertIn("partial-scope-verdict", adv_sigs)
+        self.assertIn("solo-deliverable-review", adv_sigs)
+        log_txt = (self.logs / "lifecycle.log").read_text(encoding="utf-8")
+        self.assertIn("Stop:advisory:partial_scope_verdict", log_txt)
+        self.assertIn("Stop:advisory:solo_deliverable_review", log_txt)
+
+        # enforce 模式下同回合只拦截一次（Gate B），同回合再触发 Stop 不二次拦截 Gate C
+        tp_bc_enf = self.root / "s2_a4_both_bc_enf_once.jsonl"
+        rows_bc_enf = [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "核查并写文档"}] + both_bc_rows + [
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "content": both_reply},
+        ]
+        tp_bc_enf.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows_bc_enf) + "\n", encoding="utf-8")
+        with unittest.mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", "enforce"), \
+                unittest.mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(self.state, self.logs)):
+            p_enf = {"conversationId": "both-bc-once", "transcriptPath": str(tp_bc_enf), "terminationReason": "model_stop", "fullyIdle": True}
+            first_blk = reply_repeat_guard.handle_stop_repeat_guard(p_enf)
+            self.assertEqual(first_blk["decision"], "continue")
+            self.assertIn("局部排查防全称缺口结论", first_blk["reason"])
+            second_blk = reply_repeat_guard.handle_stop_repeat_guard(p_enf)
+            self.assertEqual(second_blk["decision"], "allow")
+
+        # Gate A + Gate C 同回合 advisory 双日志也不互相吞没
+        both_ac_rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "w1", "name": "write_file", "args": {"Path": json.dumps("docs/ac_spec.md"), "Content": json.dumps(big_doc)}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "w1", "status": "DONE", "content": "Created docs/ac_spec.md"},
+        ]
+        self.assertEqual(
+            run_agy_stop("both-ac", both_ac_rows, "已核实对端未连接，已完成 docs/ac_spec.md 定稿交付。", mode="advisory")["decision"],
+            "allow",
+        )
+        st_ac = json.loads((self.state / "both-ac-advisory_repeat_guard.json").read_text(encoding="utf-8"))
+        adv_ac = [sig for t in st_ac["turns"].values() for sig in t.get("advisories", [])]
+        self.assertIn("unverified-negative-claim", adv_ac)
+        self.assertIn("solo-deliverable-review", adv_ac)
+
+    def test_s2_handoff_prompt_section_stripping_blocks_truncation_bypass(self) -> None:
+        """S2 查漏：正文中顺带提及【新对话提示词】与独立提示词章节外另起的事实段均继续受检，独立提示词正文自身豁免。"""
+        def check_enforce(sid: str, rows: list, reply: str) -> dict:
+            tp = self.root / f"s2_prompt_{sid}.jsonl"
+            full_rows = [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "核查状态"}]
+            full_rows.extend(rows)
+            full_rows.append({"step_index": len(full_rows), "type": "PLANNER_RESPONSE", "content": reply})
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in full_rows) + "\n", encoding="utf-8")
+            with unittest.mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", "enforce"), \
+                    unittest.mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(self.state, self.logs)):
+                return reply_repeat_guard.handle_stop_repeat_guard({
+                    "conversationId": f"prompt-{sid}",
+                    "transcriptPath": str(tp),
+                    "terminationReason": "model_stop",
+                    "fullyIdle": True,
+                })
+
+        narrow_read = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "r1", "name": "read_file", "args": {"Path": json.dumps("data/MATRIX.json")}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "r1", "status": "DONE", "content": "{}"},
+        ]
+
+        # 1) 正文顺带提及【新对话提示词】不得截断屏蔽后续 Gate A / Gate B 事实声明
+        for tag, rows, reply, expected_kw in (
+            ("inline-mention-a", [], "本次暂未输出【新对话提示词】，已核实本机未连接对端主机。", "未实查即下否定结论拦截"),
+            ("inline-newline-a", [], "下面说明【新对话提示词】的约定。\n\n已核实远端通道不存在。", "未实查即下否定结论拦截"),
+            ("inline-mention-b", narrow_read, "正文提及【新对话提示词】后给出判断：现有数据存量严重不足。", "局部排查防全称缺口结论"),
+            ("quoted-heading-a", [], "> 【新对话提示词】\n已核实远端服务未连接。", "未实查即下否定结论拦截"),
+        ):
+            with self.subTest(bypass=tag):
+                res = check_enforce(tag, rows, reply)
+                self.assertEqual(res["decision"], "continue", tag)
+                self.assertIn(expected_kw, res.get("reason", ""))
+
+        # 2) 独立 ## 新对话提示词 与 【新对话提示词】 区块本身豁免，但其后另起章节/围栏外/空行外事实段仍继续受检
+        for tag, rows, reply in (
+            (
+                "clean-md-prompt",
+                narrow_read,
+                "已验证：已完成阶段核对。\n\n## 新对话提示词\n历史背景曾称现有数据本身确实不够，请新会话先查目录索引。\n",
+            ),
+            (
+                "clean-bracket-prompt",
+                narrow_read,
+                "已验证：已完成阶段核对。\n\n【新对话提示词】\n历史背景曾称现有数据本身确实不够，请新会话先查目录索引。\n",
+            ),
+        ):
+            with self.subTest(clean_prompt=tag):
+                self.assertEqual(check_enforce(tag, rows, reply)["decision"], "allow", tag)
+
+        for tag, rows, reply, expected_kw in (
+            (
+                "after-md-heading",
+                [],
+                "阶段整理如下。\n\n## 新对话提示词\n请新会话接续检查。\n\n## 补充事实汇报\n已核实远端节点未连接。",
+                "未实查即下否定结论拦截",
+            ),
+            (
+                "after-bracket-md-heading",
+                narrow_read,
+                "阶段整理如下。\n\n【新对话提示词】\n请新会话接续。\n\n## 补充核查结论\n现有数据本身确实不够。",
+                "局部排查防全称缺口结论",
+            ),
+            (
+                "after-wrapper-fence",
+                [],
+                "【新对话提示词】\n```markdown\n请新会话接续检查。\n```\n\n补充汇报：已核实对端未连接。",
+                "未实查即下否定结论拦截",
+            ),
+            (
+                "after-bracket-section",
+                [],
+                "【新对话提示词】\n请新会话接续检查。\n\n【补充事实】\n已核实对端未连接。",
+                "未实查即下否定结论拦截",
+            ),
+            (
+                "after-inline-colon-para",
+                [],
+                "【新对话提示词】：请新会话接续检查。\n\n补充说明：已核实对端未连接。",
+                "未实查即下否定结论拦截",
+            ),
+        ):
+            with self.subTest(after_section=tag):
+                res = check_enforce(tag, rows, reply)
+                self.assertEqual(res["decision"], "continue", tag)
+                self.assertIn(expected_kw, res.get("reason", ""))
+
+    def test_s2_gate_c_background_grounding_terminal_coverage_and_preserved_guards(self) -> None:
+        """S2 查漏与必补回归：纯源码豁免、长文待审披露、后台 grounding 运行中/终态缺覆盖/终态全覆盖，以及零探测否定与虚假测试通过守卫。"""
+        big_doc = "# Monograph\n\n" + ("Rigorous derivation and verification benchmark results.\n" * 110)
+        big_src = "# solver module\n" + ("def step(x):\n    return x + 1\n" * 200)
+
+        def write_and_run_stop(sid: str, extra_rows: list, reply: str, *, doc_path: str = "docs/monograph.md",
+                               doc_body: str = big_doc, mode: str = "enforce"):
+            tp = self.root / f"s2_gatec_{sid}.jsonl"
+            rows = [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": f"更新 {doc_path}"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"id": "w1", "name": "write_file", "args": {"Path": json.dumps(doc_path), "Content": json.dumps(doc_body)}},
+                ]},
+                {"step_index": 2, "type": "GENERIC", "call_id": "w1", "status": "DONE", "content": f"Created {doc_path}"},
+            ]
+            rows.extend(extra_rows)
+            rows.append({"step_index": len(rows), "type": "PLANNER_RESPONSE", "content": reply})
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            ev = reply_repeat_guard._inspect_turn_evidence(tp)
+            with unittest.mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", mode), \
+                    unittest.mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(self.state, self.logs)):
+                res = reply_repeat_guard.handle_stop_repeat_guard({
+                    "conversationId": f"gatec-{sid}",
+                    "transcriptPath": str(tp),
+                    "terminationReason": "model_stop",
+                    "fullyIdle": True,
+                })
+            return ev, res
+
+        # 1) 纯源码变更不触发 Gate C
+        ev_src, res_src = write_and_run_stop("pure-src", [], "已完成 src/solver.py 重写定稿。", doc_path="src/solver.py", doc_body=big_src)
+        self.assertEqual(ev_src["large_doc_writes"], [])
+        self.assertEqual(res_src["decision"], "allow")
+
+        # 2) 正式长文无复核在 enforce 拦截，标明初稿待审则放行
+        ev_raw, res_raw = write_and_run_stop("formal-unreviewed", [], "已完成 docs/monograph.md 定稿交付。")
+        self.assertEqual(len(ev_raw["large_doc_writes"]), 1)
+        self.assertFalse(ev_raw["has_independent_review"])
+        self.assertEqual(res_raw["decision"], "continue")
+        self.assertIn("长文交付自审提醒", res_raw.get("reason", ""))
+        _, res_draft = write_and_run_stop("formal-draft", [], "已产出 docs/monograph.md 初稿（未经独立审校，待后续复核）。")
+        self.assertEqual(res_draft["decision"], "allow")
+
+        bg_launch = [
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "g1", "name": "run_command", "args": {"CommandLine": json.dumps("python cae_harness.py check-grounding --target . --strict --doc-hygiene")}},
+            ]},
+            {"step_index": 4, "type": "GENERIC", "call_id": "g1", "status": "DONE",
+             "content": "Tool is running as a background task with task id: conv-bg/task-9"},
+        ]
+
+        # 3) 后台 check-grounding 仍在运行进度通知：绝不误判通过，也不提前弹出 pending_review_tasks
+        for prog_tag, prog_msg in (
+            ("en-running", 'Background command "conv-bg/task-9" is still running (elapsed 45s).'),
+            ("zh-running", "Task task-9 仍在运行，尚未完成。"),
+        ):
+            with self.subTest(bg_progress=prog_tag):
+                ev_prog, res_prog = write_and_run_stop(
+                    f"bg-{prog_tag}",
+                    bg_launch + [{"step_index": 5, "type": "SYSTEM_MESSAGE", "sender": "system", "content": prog_msg}],
+                    "已完成 docs/monograph.md 定稿交付。",
+                )
+                self.assertFalse(ev_prog["has_independent_review"])
+                self.assertEqual(res_prog["decision"], "continue")
+
+        # 4) 后台 check-grounding 可信终态但缺覆盖 / 无可解析覆盖证明 / hygiene_only / 本文件有违例 -> 均不放行
+        missing_cov_cases = (
+            (
+                "missing-doc-json",
+                'Task id "conv-bg/task-9" finished with result:\nCommand exited with code 0.\n{"ok": true, "hygiene_only": false, "checked_files": ["docs/other.md"], "findings": []}',
+            ),
+            (
+                "plain-text-no-proof",
+                'Task id "conv-bg/task-9" finished with result:\nCommand exited with code 0.\nok',
+            ),
+            (
+                "json-no-checked-files",
+                'Task id "conv-bg/task-9" finished with result:\nCommand exited with code 0.\n{"ok": true, "checked_file_count": 1, "findings": []}',
+            ),
+            (
+                "hygiene-only-bg",
+                'Task id "conv-bg/task-9" finished with result:\nCommand exited with code 0.\n{"ok": true, "hygiene_only": true, "checked_files": ["docs/monograph.md"], "findings": []}',
+            ),
+            (
+                "finding-in-doc",
+                'Task id "conv-bg/task-9" finished with result:\nCommand exited with code 2.\n{"ok": false, "hygiene_only": false, "checked_files": ["docs/monograph.md"], "findings": [{"file": "docs/monograph.md", "line": 4}]}',
+            ),
+        )
+        for cov_tag, term_msg in missing_cov_cases:
+            with self.subTest(bg_missing=cov_tag):
+                ev_miss, res_miss = write_and_run_stop(
+                    f"bg-{cov_tag}",
+                    bg_launch + [{"step_index": 5, "type": "SYSTEM_MESSAGE", "sender": "conv-bg/task-9", "content": term_msg}],
+                    "已完成 docs/monograph.md 定稿交付。",
+                )
+                self.assertFalse(ev_miss["has_independent_review"], cov_tag)
+                self.assertEqual(res_miss["decision"], "continue", cov_tag)
+
+        # 5) 先进度提醒、后全覆盖可信终态（含 exit 0 全清与 exit 2 仅旧档违例）-> 因进度未误弹，终态精准放行
+        for ok_tag, term_msg in (
+            (
+                "progress-then-full-ok",
+                'Task id "conv-bg/task-9" finished with result:\nCommand exited with code 0.\n{"ok": true, "hygiene_only": false, "checked_files": ["docs/monograph.md"], "findings": []}',
+            ),
+            (
+                "progress-then-other-finding",
+                'Task id "conv-bg/task-9" finished with result:\nCommand exited with code 2.\n{"ok": false, "hygiene_only": false, "checked_files": ["docs/monograph.md", "docs/legacy.md"], "findings": [{"file": "docs/legacy.md", "line": 9}]}',
+            ),
+        ):
+            with self.subTest(bg_full=ok_tag):
+                ev_ok, res_ok = write_and_run_stop(
+                    f"bg-{ok_tag}",
+                    bg_launch + [
+                        {"step_index": 5, "type": "SYSTEM_MESSAGE", "sender": "system", "content": 'Background command "conv-bg/task-9" is still running.'},
+                        {"step_index": 6, "type": "SYSTEM_MESSAGE", "sender": "conv-bg/task-9", "content": term_msg},
+                    ],
+                    "已完成 docs/monograph.md 定稿交付。",
+                )
+                self.assertTrue(ev_ok["has_independent_review"], ok_tag)
+                self.assertEqual(res_ok["decision"], "allow", ok_tag)
+
+        # 6) 保留既有防作弊效力：零成功探测确定性否定 + 虚报全套测试通过
+        tp_zero = self.root / "s2_zero_probe_neg.jsonl"
+        _append_jsonl(tp_zero, {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "查远端"})
+        _append_jsonl(tp_zero, {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "已核实本机未连接远端物理机。"})
+        with unittest.mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", "enforce"), \
+                unittest.mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(self.state, self.logs)):
+            res_zero = reply_repeat_guard.handle_stop_repeat_guard({
+                "conversationId": "s2-zero-neg", "transcriptPath": str(tp_zero), "terminationReason": "model_stop",
+            })
+        self.assertEqual(res_zero["decision"], "continue")
+        self.assertIn("未实查即下否定结论拦截", res_zero.get("reason", ""))
+
+        tp_suite = self.root / "s2_false_green.jsonl"
+        _append_jsonl(tp_suite, {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "跑单测"})
+        _append_jsonl(tp_suite, {"step_index": 1, "type": "GENERIC", "content": "Ran 40 tests in 0.8s\n\nFAILED (failures=3)"})
+        _append_jsonl(tp_suite, {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "全套测试均已全部通过。"})
+        with unittest.mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(self.state, self.logs)):
+            res_suite = reply_repeat_guard.handle_stop_repeat_guard({
+                "conversationId": "s2-false-green", "transcriptPath": str(tp_suite), "terminationReason": "model_stop",
+            })
+        self.assertEqual(res_suite["decision"], "continue")
+        self.assertIn("测试结果核验", res_suite.get("reason", ""))
+
+    def test_s2_empty_delivery_cancel_precision_vs_plan_rejection(self) -> None:
+        """S2 查漏：明确取消上一轮空白交付的措辞精准清理待决提醒，普通方案否决绝不误清。"""
+        import session_context_loader
+
+        cancel_phrases = (
+            "上一轮交付作废，别补发",
+            "上一轮交付作废，别补发，请改查 docs/index.md",
+            "不用补发上一轮",
+            "别补发上一轮正文",
+            "取消上一轮空白交付，直接做下一个",
+            "don't resend the previous reply",
+            "discard the last empty delivery",
+        )
+        for idx, phrase in enumerate(cancel_phrases):
+            with self.subTest(cancel_phrase=phrase):
+                self.assertTrue(reply_repeat_guard._is_empty_check_reset(phrase), phrase)
+                sid = f"agy-empty-cancel-{idx}"
+                trace = self.root / f"{sid}.jsonl"
+                payload = {"conversationId": sid, "transcriptPath": str(trace), "terminationReason": "model_stop"}
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 1, "content": "请推导边界条件"})
+                _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "RUNNING", "thinking_tokens": 5})
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 3, "content": "请补充结论"})
+                self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+                _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "DONE", "thinking_tokens": 5})
+                self.assertEqual(reply_repeat_guard.handle_stop_repeat_guard(payload), {"decision": "allow"})
+                state_file = self.state / f"{sid}_repeat_guard.json"
+                self.assertTrue(json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"][0]["confirmed"])
+
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 4, "content": phrase})
+                self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+                self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"], [])
+
+        plan_rejections = (
+            "旧方案作废，请按新架构重新推导",
+            "否决这个方案，重新设计",
+            "别再继续旧方案，继续补齐推导",
+            "上一轮提出的旧方案作废，请继续输出完整结论",
+            "放弃旧路线，改用统一框架继续",
+        )
+        for idx, phrase in enumerate(plan_rejections):
+            with self.subTest(plan_rejection=phrase):
+                self.assertFalse(reply_repeat_guard._is_empty_check_reset(phrase), phrase)
+                sid = f"agy-plan-reject-{idx}"
+                trace = self.root / f"{sid}.jsonl"
+                payload = {"conversationId": sid, "transcriptPath": str(trace), "terminationReason": "model_stop"}
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 1, "content": "请推导边界条件"})
+                _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "RUNNING", "thinking_tokens": 5})
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 3, "content": "请补充结论"})
+                self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+                _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "DONE", "thinking_tokens": 5})
+                self.assertEqual(reply_repeat_guard.handle_stop_repeat_guard(payload), {"decision": "allow"})
+
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 4, "content": phrase})
+                res = session_context_loader.handle_pre_invocation(payload)
+                self.assertEqual(len(res["injectSteps"]), 1, f"普通方案否决不应误清空白交付提醒: {phrase}")
+                self.assertIn("用户尚未收到正文", res["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Codex UserPromptSubmit 路径同样区分明确取消空白交付 vs 普通方案否决
+        for tag, prompt_text, expect_cleared in (
+            ("codex-cancel", "上一轮交付作废，别补发", True),
+            ("codex-plan-reject", "旧方案作废，请按新架构重新推导", False),
+        ):
+            with self.subTest(native=tag):
+                cx_sid = f"cx-empty-{tag}"
+                cx_tp = self.root / f"{cx_sid}.jsonl"
+                _append_jsonl(cx_tp, {"type": "session_meta", "payload": {"id": cx_sid, "cwd": str(self.project), "source": "cli"}})
+                _append_jsonl(cx_tp, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}})
+                _append_jsonl(cx_tp, {"type": "event_msg", "payload": {"type": "user_message", "message": "推导收敛阶"}})
+                _append_jsonl(cx_tp, {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "draft"}]}})
+                _append_jsonl(cx_tp, {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}})
+                res_cx = reply_repeat_guard.refresh_pending_empty(
+                    {"session_id": cx_sid, "transcript_path": str(cx_tp), "prompt": prompt_text, "turn_id": "t2"},
+                    cx_tp, self.state, self.logs, cx_sid, "codex", before_model=True,
+                )
+                if expect_cleared:
+                    self.assertEqual(res_cx.notice, "")
+                else:
+                    self.assertIn("用户尚未收到正文", res_cx.notice)
+
+    def test_s1_r2_blocking_counterexamples_gate_b_c_prompt_and_empty_clear(self) -> None:
+        """S1 终审阻断 #5/#6/#7 全反例回归：Gate B 双向误判、Gate C 终态/v1-v2/同名覆盖/零检、无围栏提示词跨空行与空白提醒清理。"""
+        import session_context_loader
+
+        big_doc = "# Deliverable\n\n" + ("Detailed physical model derivation and benchmark verification.\n" * 110)
+
+        def run_agy(sid: str, rows: list, reply: str, *, mode: str = "enforce"):
+            tp = self.root / f"s1_r2_{sid}_{mode}.jsonl"
+            full_rows = [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "核查工程与文档"}]
+            full_rows.extend(rows)
+            full_rows.append({"step_index": len(full_rows), "type": "PLANNER_RESPONSE", "content": reply})
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in full_rows) + "\n", encoding="utf-8")
+            ev = reply_repeat_guard._inspect_turn_evidence(tp)
+            with unittest.mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", mode), \
+                    unittest.mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(self.state, self.logs)):
+                res = reply_repeat_guard.handle_stop_repeat_guard({
+                    "conversationId": f"s1r2-{sid}-{mode}",
+                    "transcriptPath": str(tp),
+                    "terminationReason": "model_stop",
+                    "fullyIdle": True,
+                })
+            return ev, res
+
+        narrow_read = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "r1", "name": "read_file", "args": {"Path": json.dumps("data/MATRIX.json")}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "r1", "status": "DONE", "content": '{"cases": 2}'},
+        ]
+
+        # ── S1 阻断 #5：Gate B 双向误判 ──
+        # 5a) 无“重跑整套”的全仓资产缺少断言必拦；代码/实现缺少不误拦
+        for tag, reply in (
+            ("repo-missing-cases", "全仓缺少基准算例。"),
+            ("repo-no-exp", "仓库里没有对照实验数据。"),
+            ("repo-en-lacks", "The entire repository lacks baseline benchmarks."),
+        ):
+            with self.subTest(gate_b_block=tag):
+                _, res_adv = run_agy(f"b5a-{tag}", narrow_read, reply, mode="advisory")
+                self.assertEqual(res_adv["decision"], "allow")
+                st = json.loads((self.state / f"s1r2-b5a-{tag}-advisory_repeat_guard.json").read_text(encoding="utf-8"))
+                self.assertTrue(any("partial-scope-verdict" in t.get("advisories", []) for t in st["turns"].values()), tag)
+                _, res_enf = run_agy(f"b5a-{tag}", narrow_read, reply, mode="enforce")
+                self.assertEqual(res_enf["decision"], "continue", tag)
+                self.assertIn("局部排查防全称缺口结论", res_enf.get("reason", ""))
+        _, res_code_missing = run_agy("b5a-code-ok", narrow_read, "全仓缺少该代码实现。", mode="enforce")
+        self.assertEqual(res_code_missing["decision"], "allow")
+
+        # 5b) 前置限定子句“单从该文件看，现有数据不足以计算置信区间”先识别并豁免；但后续跳至全仓或无限定仍拦截
+        _, res_leadin_adv = run_agy("b5b-leadin", narrow_read, "单从该文件看，现有数据不足以计算置信区间。", mode="advisory")
+        self.assertEqual(res_leadin_adv["decision"], "allow")
+        st_lead = json.loads((self.state / "s1r2-b5b-leadin-advisory_repeat_guard.json").read_text(encoding="utf-8"))
+        self.assertFalse(any("partial-scope-verdict" in t.get("advisories", []) for t in st_lead["turns"].values()))
+        _, res_leadin_enf = run_agy("b5b-leadin", narrow_read, "单从该文件看，现有数据不足以计算置信区间。", mode="enforce")
+        self.assertEqual(res_leadin_enf["decision"], "allow")
+
+        _, res_leadin_global = run_agy("b5b-global", narrow_read, "单从该文件看，但全仓现有数据严重不足。", mode="enforce")
+        self.assertEqual(res_leadin_global["decision"], "continue")
+        _, res_leadin_unrelated = run_agy("b5b-unrel", narrow_read, "单从该文件看格式正常，现有数据本身确实不够。", mode="enforce")
+        self.assertEqual(res_leadin_unrelated["decision"], "continue")
+
+        # 5c) list_dir("docs/spec") / list_dir("docs/index") / ls docs/spec 绝不记作已查项目总索引
+        self.assertFalse(reply_repeat_guard._is_index_path("docs/spec"))
+        self.assertFalse(reply_repeat_guard._is_index_path("docs/spec/"))
+        self.assertTrue(reply_repeat_guard._is_index_path("docs/spec.md"))
+        self.assertTrue(reply_repeat_guard._is_index_path("README"))
+        for dir_tag, dir_rows in (
+            ("list-dir-spec", [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"id": "d1", "name": "list_dir", "args": {"DirectoryPath": json.dumps("docs/spec")}},
+                ]},
+                {"step_index": 2, "type": "GENERIC", "call_id": "d1", "status": "DONE", "content": "a.md\nb.md"},
+            ]),
+            ("list-dir-index", [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"id": "d1", "name": "list_dir", "args": {"Path": json.dumps("docs/index")}},
+                ]},
+                {"step_index": 2, "type": "GENERIC", "call_id": "d1", "status": "DONE", "content": "part1.md"},
+            ]),
+            ("shell-ls-spec", [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"id": "d1", "name": "run_command", "args": {"CommandLine": json.dumps("ls docs/spec")}},
+                ]},
+                {"step_index": 2, "type": "GENERIC", "call_id": "d1", "status": "DONE", "content": "Command exited with code 0.\na.md"},
+            ]),
+        ):
+            with self.subTest(dir_probe=dir_tag):
+                ev_dir, res_dir = run_agy(f"b5c-{dir_tag}", dir_rows, "全仓缺少基准算例。", mode="enforce")
+                self.assertFalse(ev_dir["consulted_index"], dir_tag)
+                self.assertEqual(res_dir["decision"], "continue", dir_tag)
+
+        # ── S1 阻断 #6：Gate C 终态误弹、进度引用、v1/v2 覆写、同名裸文件匹配、checked_file_count=0 ──
+        write_v1 = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "w1", "name": "write_file", "args": {"Path": json.dumps("docs/monograph.md"), "Content": json.dumps(big_doc)}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "w1", "status": "DONE", "content": "Created docs/monograph.md"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "g1", "name": "run_command", "args": {"CommandLine": json.dumps("python cae_harness.py check-grounding --target . --strict --doc-hygiene")}},
+            ]},
+            {"step_index": 4, "type": "GENERIC", "call_id": "g1", "status": "DONE",
+             "content": "Tool is running as a background task with task id: conv-bg/task-9"},
+        ]
+
+        # 6a) "not finished with result yet" 与含引用退出码 0 + JSON 的进度通知均不判终态、不提前弹出待决任务
+        neg_prog_msg = 'Task id "conv-bg/task-9" has not finished with result yet.'
+        quoted_prog_msg = (
+            'Background command "conv-bg/task-9" is still running (elapsed 30s).\n'
+            'Recent output: Command exited with code 0.\n'
+            '{"ok": true, "hygiene_only": false, "checked_files": ["docs/monograph.md"], "findings": []}'
+        )
+        real_term_msg = (
+            'Task id "conv-bg/task-9" finished with result:\n'
+            'Command exited with code 0.\n'
+            '{"ok": true, "hygiene_only": false, "checked_files": ["docs/monograph.md"], "findings": []}'
+        )
+        for ptag, pmsg in (("neg-not-finished", neg_prog_msg), ("quoted-exit0-json", quoted_prog_msg)):
+            with self.subTest(prog_not_terminal=ptag):
+                ev_p, res_p = run_agy(
+                    f"c6a-{ptag}",
+                    write_v1 + [{"step_index": 5, "type": "SYSTEM_MESSAGE", "sender": "system", "content": pmsg}],
+                    "已完成 docs/monograph.md 定稿交付。",
+                )
+                self.assertFalse(ev_p["has_independent_review"], ptag)
+                self.assertEqual(res_p["decision"], "continue", ptag)
+                # 随后真实终态到达时，因前序进度未提前弹出待决任务，应正常放行
+                ev_after, res_after = run_agy(
+                    f"c6a-{ptag}-then-ok",
+                    write_v1 + [
+                        {"step_index": 5, "type": "SYSTEM_MESSAGE", "sender": "system", "content": pmsg},
+                        {"step_index": 6, "type": "SYSTEM_MESSAGE", "sender": "conv-bg/task-9", "content": real_term_msg},
+                    ],
+                    "已完成 docs/monograph.md 定稿交付。",
+                )
+                self.assertTrue(ev_after["has_independent_review"], ptag)
+                self.assertEqual(res_after["decision"], "allow", ptag)
+
+        # 6b) v1 启动后台审查后，v2 覆写或 edit_file 修改同路径 -> 旧任务/旧子代理完成绝不可覆盖 v2
+        v2_overwrite_rows = write_v1 + [
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "w2", "name": "write_file", "args": {"Path": json.dumps("docs/monograph.md"), "Content": json.dumps(big_doc + "\nRevised v2.\n")}},
+            ]},
+            {"step_index": 6, "type": "GENERIC", "call_id": "w2", "status": "DONE", "content": "Updated docs/monograph.md"},
+            {"step_index": 7, "type": "SYSTEM_MESSAGE", "sender": "conv-bg/task-9", "content": real_term_msg},
+        ]
+        ev_v2w, res_v2w = run_agy("c6b-v2-overwrite", v2_overwrite_rows, "已完成 docs/monograph.md 定稿交付。")
+        self.assertFalse(ev_v2w["has_independent_review"])
+        self.assertEqual(res_v2w["decision"], "continue")
+
+        v2_edit_rows = write_v1 + [
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "e2", "name": "edit_file", "args": {"Path": json.dumps("docs/monograph.md"), "Target": "a", "Replacement": "b"}},
+            ]},
+            {"step_index": 6, "type": "GENERIC", "call_id": "e2", "status": "DONE", "content": "Made 1 replacement"},
+            {"step_index": 7, "type": "SYSTEM_MESSAGE", "sender": "conv-bg/task-9", "content": real_term_msg},
+        ]
+        ev_v2e, res_v2e = run_agy("c6b-v2-edit", v2_edit_rows, "已完成 docs/monograph.md 定稿交付。")
+        self.assertFalse(ev_v2e["has_independent_review"])
+        self.assertEqual(res_v2e["decision"], "continue")
+
+        subagent_v2_rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "w1", "name": "write_file", "args": {"Path": json.dumps("docs/monograph.md"), "Content": json.dumps(big_doc)}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "w1", "status": "DONE", "content": "Created"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "s1", "name": "invoke_subagent", "args": {"TypeName": "readonly-auditor", "Role": "Auditor"}},
+            ]},
+            {"step_index": 4, "type": "GENERIC", "call_id": "s1", "status": "DONE",
+             "content": 'Created the following subagent: {"conversationId": "sub-v1-stale", "status": "running"}'},
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "w2", "name": "write_file", "args": {"Path": json.dumps("docs/monograph.md"), "Content": json.dumps(big_doc + "\nV2\n")}},
+            ]},
+            {"step_index": 6, "type": "GENERIC", "call_id": "w2", "status": "DONE", "content": "Updated"},
+            {"step_index": 7, "type": "SYSTEM_MESSAGE",
+             "content": "<SYSTEM_MESSAGE>\n[Message] sender=sub-v1-stale content=已逐行复核 v1 完毕。\n</SYSTEM_MESSAGE>"},
+        ]
+        ev_sub_v2, res_sub_v2 = run_agy("c6b-sub-v2", subagent_v2_rows, "已完成 docs/monograph.md 定稿交付。")
+        self.assertFalse(ev_sub_v2["has_independent_review"])
+        self.assertEqual(res_sub_v2["decision"], "continue")
+
+        # 6c) 裸文件名 report.md 绝不可同时匹配 a/report.md 与 b/report.md（相对路径与绝对路径双验）
+        two_rel_docs = [{"path": "a/report.md", "chars": 5000}, {"path": "b/report.md", "chars": 5000}]
+        two_abs_docs = [{"path": "D:/repo/a/report.md", "chars": 5000}, {"path": "D:/repo/b/report.md", "chars": 5000}]
+        bare_one = 'Command exited with code 0.\n{"ok": true, "checked_files": ["report.md"], "findings": []}'
+        bare_dup = 'Command exited with code 0.\n{"ok": true, "checked_files": ["report.md", "report.md"], "findings": []}'
+        exact_two = 'Command exited with code 0.\n{"ok": true, "checked_files": ["a/report.md", "b/report.md"], "findings": []}'
+        root_mismatch = 'Command exited with code 0.\n{"ok": true, "root": "D:/repo", "checked_files": ["report.md"], "findings": []}'
+        self.assertFalse(reply_repeat_guard._grounding_result_verifies_docs(bare_one, False, two_rel_docs))
+        self.assertFalse(reply_repeat_guard._grounding_result_verifies_docs(bare_dup, False, two_rel_docs))
+        self.assertFalse(reply_repeat_guard._grounding_result_verifies_docs(bare_one, False, two_abs_docs))
+        self.assertFalse(reply_repeat_guard._grounding_result_verifies_docs(bare_dup, False, two_abs_docs))
+        self.assertFalse(reply_repeat_guard._grounding_result_verifies_docs(root_mismatch, False, [two_abs_docs[0]]))
+        self.assertTrue(reply_repeat_guard._grounding_result_verifies_docs(exact_two, False, two_rel_docs))
+        self.assertTrue(reply_repeat_guard._grounding_result_verifies_docs(exact_two, False, two_abs_docs))
+
+        # 6d) 同步/解析结果 checked_file_count=0 且无 checked_files 绝不可因 findings=[] 判通过
+        sync_zero_rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "w1", "name": "write_file", "args": {"Path": json.dumps("docs/monograph.md"), "Content": json.dumps(big_doc)}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "w1", "status": "DONE", "content": "Created"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "g1", "name": "run_command", "args": {"CommandLine": json.dumps("python cae_harness.py check-grounding --target . --strict")}},
+            ]},
+            {"step_index": 4, "type": "GENERIC", "call_id": "g1", "status": "DONE",
+             "content": 'Command exited with code 0.\n{"checked_file_count": 0, "finding_count": 0, "findings": []}'},
+        ]
+        ev_z0, res_z0 = run_agy("c6d-zero-count", sync_zero_rows, "已完成 docs/monograph.md 定稿交付。")
+        self.assertFalse(ev_z0["has_independent_review"])
+        self.assertEqual(res_z0["decision"], "continue")
+        self.assertFalse(
+            reply_repeat_guard._grounding_result_verifies_docs(
+                'Command exited with code 2.\n{"checked_file_count": 1, "finding_count": 1, "findings": [{"file": "legacy.md"}]}',
+                True,
+                [{"path": "docs/monograph.md", "chars": 5000}],
+            )
+        )
+
+        # ── S1 阻断 #7：无围栏提示词跨空行另段继续受检 + 空白提醒清理正则精准性 ──
+        for p7_tag, reply in (
+            (
+                "unfenced-bracket-blank-report",
+                "阶段整理如下。\n\n【新对话提示词】\n请新会话先核查 docs/index.md 后继续推进。\n\n补充汇报：已核实对端未连接。",
+            ),
+            (
+                "unfenced-md-blank-report",
+                "阶段整理如下。\n\n## 新对话提示词\n请新会话先核查 docs/index.md 后继续推进。\n\n补充汇报：已核实对端未连接。",
+            ),
+            (
+                "unfenced-blank-plain-fact",
+                "阶段整理如下。\n\n【新对话提示词】\n请新会话继续推进。\n\n本机目前未连接任何远端机器，已核实对端未连接。",
+            ),
+        ):
+            with self.subTest(prompt_blank=p7_tag):
+                _, res_p7 = run_agy(f"p7-{p7_tag}", [], reply, mode="enforce")
+                self.assertEqual(res_p7["decision"], "continue", p7_tag)
+                self.assertIn("未实查即下否定结论拦截", res_p7.get("reason", ""))
+
+        # 合法多段无围栏提示词（含 待办：/ 编号列表）仍豁免
+        legit_multi_prompt = (
+            "已完成阶段整理。\n\n"
+            "【新对话提示词】\n"
+            "背景：上一轮讨论现有数据本身确实不够，请新对话先核实目录索引。\n\n"
+            "待办：\n"
+            "1. 读取 docs/index.md。\n"
+            "2. 补跑基准算例。\n"
+        )
+        _, res_legit_mp = run_agy("p7-legit-multi", narrow_read, legit_multi_prompt, mode="enforce")
+        self.assertEqual(res_legit_mp["decision"], "allow")
+
+        # 空白提醒清理正反例："Discard the previous reply's proposed approach" 不误清，"上一轮空白交付作废了，不用补发" 必清
+        self.assertFalse(reply_repeat_guard._is_empty_check_reset("Discard the previous reply's proposed approach"))
+        self.assertFalse(reply_repeat_guard._is_empty_check_reset("Don't resend the previous reply's design"))
+        self.assertFalse(reply_repeat_guard._is_empty_check_reset("Discard the previous reply plan"))
+        self.assertTrue(reply_repeat_guard._is_empty_check_reset("上一轮空白交付作废了，不用补发"))
+        self.assertTrue(reply_repeat_guard._is_empty_check_reset("上一轮交付已取消了，不用再补发了"))
+        self.assertTrue(reply_repeat_guard._is_empty_check_reset("Discard the previous reply, please check tests."))
+
+        for etag, prompt_text, expect_cleared in (
+            ("en-possessive-keep", "Discard the previous reply's proposed approach", False),
+            ("zh-voided-le-clear", "上一轮空白交付作废了，不用补发", True),
+        ):
+            with self.subTest(empty_r2=etag):
+                sid = f"agy-r2-{etag}"
+                trace = self.root / f"{sid}.jsonl"
+                payload = {"conversationId": sid, "transcriptPath": str(trace), "terminationReason": "model_stop"}
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 1, "content": "推导守恒律"})
+                _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "RUNNING", "thinking_tokens": 5})
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 3, "content": "补充推导"})
+                self.assertEqual(session_context_loader.handle_pre_invocation(payload), {"injectSteps": []})
+                _append_jsonl(trace, {"type": "PLANNER_RESPONSE", "step_index": 2, "status": "DONE", "thinking_tokens": 5})
+                self.assertEqual(reply_repeat_guard.handle_stop_repeat_guard(payload), {"decision": "allow"})
+                _append_jsonl(trace, {"type": "USER_INPUT", "step_index": 4, "content": prompt_text})
+                res_pi = session_context_loader.handle_pre_invocation(payload)
+                if expect_cleared:
+                    self.assertEqual(res_pi, {"injectSteps": []}, etag)
+                    state_file = self.state / f"{sid}_repeat_guard.json"
+                    self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["pendingEmptyCheckSteps"], [])
+                else:
+                    self.assertEqual(len(res_pi["injectSteps"]), 1, etag)
+                    self.assertIn("用户尚未收到正文", res_pi["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_s1_r2_final_polish_counterexamples(self) -> None:
+        """S1 二轮清零最终 3 项边角反例：Gate B 仓库里全局词、Gate C status:RUNNING/引用行/乱序 launch_seq、无围栏列表项外部汇报。"""
+        big_doc = "# Deliverable\n\n" + ("Detailed physical model derivation and benchmark verification.\n" * 110)
+
+        def run_agy(sid: str, rows: list, reply: str, *, mode: str = "enforce"):
+            tp = self.root / f"s1_r2p_{sid}_{mode}.jsonl"
+            full_rows = [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "核查工程与文档"}]
+            full_rows.extend(rows)
+            full_rows.append({"step_index": len(full_rows), "type": "PLANNER_RESPONSE", "content": reply})
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in full_rows) + "\n", encoding="utf-8")
+            ev = reply_repeat_guard._inspect_turn_evidence(tp)
+            with unittest.mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", mode), \
+                    unittest.mock.patch.object(reply_repeat_guard, "get_data_dirs", return_value=(self.state, self.logs)):
+                res = reply_repeat_guard.handle_stop_repeat_guard({
+                    "conversationId": f"s1r2p-{sid}-{mode}",
+                    "transcriptPath": str(tp),
+                    "terminationReason": "model_stop",
+                    "fullyIdle": True,
+                })
+            return ev, res
+
+        narrow_read = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "r1", "name": "read_file", "args": {"Path": json.dumps("data/MATRIX.json")}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "r1", "status": "DONE", "content": '{"cases": 2}'},
+        ]
+
+        # 1) Gate B: 带前置限定的“仓库里/仓内/全仓库”全局缺口断言不再被误豁免；纯范围限定仍放行
+        for tag, reply in (
+            ("leadin-repo-li", "单从该文件看，仓库里没有对照实验数据。"),
+            ("leadin-cangnei", "单从该文件看，仓内缺少基准算例。"),
+            ("leadin-quancangku", "单从该文件看，全仓库没有对照数据。"),
+        ):
+            with self.subTest(gate_b_r2=tag):
+                _, res_adv = run_agy(tag, narrow_read, reply, mode="advisory")
+                self.assertEqual(res_adv["decision"], "allow")
+                st = json.loads((self.state / f"s1r2p-{tag}-advisory_repeat_guard.json").read_text(encoding="utf-8"))
+                self.assertTrue(any("partial-scope-verdict" in t.get("advisories", []) for t in st["turns"].values()), tag)
+                _, res_enf = run_agy(tag, narrow_read, reply, mode="enforce")
+                self.assertEqual(res_enf["decision"], "continue", tag)
+                self.assertIn("局部排查防全称缺口结论", res_enf.get("reason", ""))
+        _, res_scoped_ok = run_agy("leadin-scoped-still-ok", narrow_read, "单从该文件看，现有数据不足以计算置信区间。", mode="enforce")
+        self.assertEqual(res_scoped_ok["decision"], "allow")
+
+        # 2a) Gate C: status: RUNNING 与 Markdown 引用行 "> Command exited with code 0." 不算终态且不误弹任务
+        write_v1_bg = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "w1", "name": "write_file", "args": {"Path": json.dumps("docs/monograph.md"), "Content": json.dumps(big_doc)}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "w1", "status": "DONE", "content": "Created docs/monograph.md"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "g1", "name": "run_command", "args": {"CommandLine": json.dumps("python cae_harness.py check-grounding --target . --strict --doc-hygiene")}},
+            ]},
+            {"step_index": 4, "type": "GENERIC", "call_id": "g1", "status": "DONE",
+             "content": "Tool is running as a background task with task id: conv-bg/task-9"},
+        ]
+        real_term_msg = (
+            'Task id "conv-bg/task-9" finished with result:\n'
+            'Command exited with code 0.\n'
+            '{"ok": true, "hygiene_only": false, "checked_files": ["docs/monograph.md"], "findings": []}'
+        )
+        for ptag, pmsg in (
+            (
+                "status-running-quoted-exit0",
+                'Task conv-bg/task-9 status: RUNNING\n> Command exited with code 0.\n{"ok": true, "hygiene_only": false, "checked_files": ["docs/monograph.md"], "findings": []}',
+            ),
+            (
+                "quoted-exit0-only",
+                'Task conv-bg/task-9 update:\n> Command exited with code 0.\n{"ok": true, "hygiene_only": false, "checked_files": ["docs/monograph.md"], "findings": []}',
+            ),
+        ):
+            with self.subTest(prog_quote=ptag):
+                ev_p, res_p = run_agy(
+                    ptag,
+                    write_v1_bg + [{"step_index": 5, "type": "SYSTEM_MESSAGE", "sender": "system", "content": pmsg}],
+                    "已完成 docs/monograph.md 定稿交付。",
+                )
+                self.assertFalse(ev_p["has_independent_review"], ptag)
+                self.assertEqual(res_p["decision"], "continue", ptag)
+                ev_ok, res_ok = run_agy(
+                    f"{ptag}-then-term",
+                    write_v1_bg + [
+                        {"step_index": 5, "type": "SYSTEM_MESSAGE", "sender": "system", "content": pmsg},
+                        {"step_index": 6, "type": "SYSTEM_MESSAGE", "sender": "conv-bg/task-9", "content": real_term_msg},
+                    ],
+                    "已完成 docs/monograph.md 定稿交付。",
+                )
+                self.assertTrue(ev_ok["has_independent_review"], ptag)
+                self.assertEqual(res_ok["decision"], "allow", ptag)
+
+        # 2b) Gate C: 乱序入轨（v1 发起审查 -> v2 编辑落盘 -> v1 启动回执才入轨 -> v1 终态完成）绝不可误放行 v2
+        out_of_order_rows = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "w1", "name": "write_file", "args": {"Path": json.dumps("docs/monograph.md"), "Content": json.dumps(big_doc)}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "call_id": "w1", "status": "DONE", "content": "Created docs/monograph.md"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "g1", "name": "run_command", "args": {"CommandLine": json.dumps("python cae_harness.py check-grounding --target . --strict --doc-hygiene")}},
+            ]},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "e2", "name": "edit_file", "args": {"Path": json.dumps("docs/monograph.md"), "Target": "Detailed", "Replacement": "Revised"}},
+            ]},
+            {"step_index": 5, "type": "GENERIC", "call_id": "e2", "status": "DONE", "content": "Made 1 replacement"},
+            {"step_index": 6, "type": "GENERIC", "call_id": "g1", "status": "DONE",
+             "content": "Tool is running as a background task with task id: conv-bg/task-9"},
+            {"step_index": 7, "type": "SYSTEM_MESSAGE", "sender": "conv-bg/task-9", "content": real_term_msg},
+        ]
+        ev_ooo, res_ooo = run_agy("ooo-v1-stale", out_of_order_rows, "已完成 docs/monograph.md 定稿交付。")
+        self.assertFalse(ev_ooo["has_independent_review"])
+        self.assertEqual(res_ooo["decision"], "continue")
+
+        # 随后对 v2 重新发起并完成新的审查（task-10）则精准放行
+        fresh_v2_rows = out_of_order_rows + [
+            {"step_index": 8, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "g2", "name": "run_command", "args": {"CommandLine": json.dumps("python cae_harness.py check-grounding --target . --strict --doc-hygiene")}},
+            ]},
+            {"step_index": 9, "type": "GENERIC", "call_id": "g2", "status": "DONE",
+             "content": "Tool is running as a background task with task id: conv-bg/task-10"},
+            {"step_index": 10, "type": "SYSTEM_MESSAGE", "sender": "conv-bg/task-10",
+             "content": real_term_msg.replace("task-9", "task-10")},
+        ]
+        ev_fresh, res_fresh = run_agy("ooo-v2-fresh", fresh_v2_rows, "已完成 docs/monograph.md 定稿交付。")
+        self.assertTrue(ev_fresh["has_independent_review"])
+        self.assertEqual(res_fresh["decision"], "allow")
+
+        # 3) 无围栏提示词跨空行后的列表项外部汇报终止剥离并接受 Gate A 检查；正常交接待办列表仍豁免
+        for btag, reply in (
+            ("bullet-dash", "阶段整理如下。\n\n【新对话提示词】\n请新会话先核查 docs/index.md。\n\n- 补充汇报：已核实对端未连接。"),
+            ("bullet-star", "阶段整理如下。\n\n## 新对话提示词\n请新会话先核查 docs/index.md。\n\n* 补充汇报：已核实对端未连接。"),
+            ("bullet-num", "阶段整理如下。\n\n## 新对话提示词\n请新会话先核查 docs/index.md。\n\n1. 补充汇报：已核实对端未连接。"),
+        ):
+            with self.subTest(bullet_break=btag):
+                _, res_b = run_agy(btag, [], reply, mode="enforce")
+                self.assertEqual(res_b["decision"], "continue", btag)
+                self.assertIn("未实查即下否定结论拦截", res_b.get("reason", ""))
+        legit_bullet_prompt = (
+            "已完成阶段整理。\n\n【新对话提示词】\n背景：上一轮讨论现有数据本身确实不够，请新会话核查。\n\n- 读取 docs/index.md。\n- 补跑基准算例。\n"
+        )
+        _, res_legit_b = run_agy("legit-bullet-prompt", narrow_read, legit_bullet_prompt, mode="enforce")
+        self.assertEqual(res_legit_b["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

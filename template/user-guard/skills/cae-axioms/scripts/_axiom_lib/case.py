@@ -41,6 +41,230 @@ from .lean_gate import audit_lean_suite
 from .rules import _STAGE_EVALUATORS, _validate_non_formalized_zones
 
 
+_CONFLICT_DERIVED_LINEAGE_KINDS = frozenset({"rebase_ontology", "downgrade_claim"})
+_ORIGINAL_CONFLICT_LOCKED_STATUS = "ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED"
+_ROOT_NOT_CONFLICTED_ORIGIN = "ROOT_NOT_CONFLICTED"
+_HALT_FAILURE_STATUSES = frozenset({
+    "ILL_FORMED_ROOT",
+    "UNSAT_ROOT_CONFLICT",
+    "UNSAT_CLOSURE_CONFLICT",
+    "VV_FAILED",
+})
+
+
+def _is_non_conflict_generalization_lineage(case_doc: Dict[str, Any]) -> bool:
+    """判断案卷是否已脱离原始 root_claim 且仅经历非冲突推广谱系（尚未经过任何冲突出边）。"""
+    if _is_conflict_derived_child_case(case_doc):
+        return False
+    chain = case_doc.get("effective_claim_chain")
+    if isinstance(chain, list) and len(chain) > 1:
+        non_root_kinds = [
+            str(e.get("kind") or "").strip()
+            for e in chain[1:]
+            if isinstance(e, dict)
+        ]
+        if non_root_kinds and all(bool(k) and k not in _CONFLICT_DERIVED_LINEAGE_KINDS for k in non_root_kinds):
+            return True
+    root_claim = str(case_doc.get("root_claim") or case_doc.get("original_claim") or "")
+    eff_claim = str(case_doc.get("effective_claim") or root_claim)
+    ev_kind = str(case_doc.get("lineage_event_kind") or "").strip()
+    if ev_kind and ev_kind not in _CONFLICT_DERIVED_LINEAGE_KINDS and root_claim and eff_claim != root_claim:
+        return True
+    return False
+
+
+def _is_conflict_derived_child_case(case_doc: Dict[str, Any]) -> bool:
+    """严格按显式冲突派生谱系证据判断是否为冲突派生子单，绝不因链长、普通 parent_case 或旧版遗留锁状态误锁非冲突链。"""
+    chain = case_doc.get("effective_claim_chain")
+    has_typed_non_root = False
+    if isinstance(chain, list) and len(chain) > 1:
+        non_root_entries = [e for e in chain[1:] if isinstance(e, dict)]
+        non_root_kinds = [str(e.get("kind") or "").strip() for e in non_root_entries]
+        if any(k in _CONFLICT_DERIVED_LINEAGE_KINDS for k in non_root_kinds):
+            return True
+        if non_root_kinds and all(bool(k) for k in non_root_kinds):
+            has_typed_non_root = True
+            # 全部非根谱系节点均明确标注为非冲突事件，严禁被旧版锁字段或 parent_case 续锁
+            if (
+                case_doc.get("derived_from_conflict") is not True
+                and str(case_doc.get("lineage_event_kind") or "").strip() not in _CONFLICT_DERIVED_LINEAGE_KINDS
+            ):
+                return False
+
+    if case_doc.get("derived_from_conflict") is True:
+        return True
+    if str(case_doc.get("lineage_event_kind") or "").strip() in _CONFLICT_DERIVED_LINEAGE_KINDS:
+        return True
+
+    # 兼容旧版冲突派生子单（仅当无明确非冲突类型链、且同时具备冲突出边来源路径与非空祖先冲突历史）
+    if not has_typed_non_root:
+        has_conflict_parent_link = bool(
+            str(case_doc.get("rebased_from_case") or "").strip()
+            or str(case_doc.get("downgraded_from_case") or "").strip()
+        )
+        if has_conflict_parent_link and bool(case_doc.get("immutable_conflict_history")):
+            return True
+    return False
+
+
+def _infer_failure_status_from_conflict_entry(entry: Dict[str, Any], profile: str) -> Optional[str]:
+    """根据冲突历史条目中的 stage 与 structured_issues 精确还原终止失败类型。"""
+    if not isinstance(entry, dict) or profile not in PROFILE_STAGES:
+        return None
+    stage = str(entry.get("stage") or "").strip()
+    if not stage:
+        return None
+    s_issues = entry.get("structured_issues") or []
+    kinds = [
+        str(it.get("kind") or "").strip()
+        for it in s_issues
+        if isinstance(it, dict) and str(it.get("kind") or "").strip()
+    ]
+    primary_kind = max(kinds, key=lambda k: ISSUE_KIND_PRIORITY.get(k, 0)) if kinds else ""
+    if stage in PROFILE_ROOT_HALT_STAGES[profile]:
+        return "ILL_FORMED_ROOT" if primary_kind == "ILL_FORMED" else "UNSAT_ROOT_CONFLICT"
+    if stage == PROFILE_HOLD_STAGE[profile]:
+        return "UNSAT_CLOSURE_CONFLICT" if primary_kind in ("ILL_FORMED", "UNSAT") else "UNDERDETERMINED_OR_OVERREACH_HOLD"
+    if stage in PROFILE_STAGES[profile]:
+        return "VV_FAILED"
+    return None
+
+
+def _recover_current_halt_failure_status(case_doc: Dict[str, Any]) -> str:
+    """从当前案卷的 HALT_* 状态、stage_records 与本代冲突历史恢复真实失败类型，免疫旧版子单残留 effective_claim_status=PENDING。"""
+    profile = _case_profile(case_doc)
+    cur_state = str(case_doc.get("current_state") or "")
+    records = case_doc.get("stage_records") or {}
+
+    if cur_state == "HALT_VV_CONFLICT":
+        return "VV_FAILED"
+    if cur_state == "HALT_CLOSURE_CONFLICT":
+        return "UNSAT_CLOSURE_CONFLICT"
+    if cur_state == "HALT_ROOT_CONFLICT":
+        rc_stage = str(case_doc.get("root_conflict_stage") or "").strip()
+        cand_stages = ([rc_stage] if rc_stage else []) + [
+            st for st in PROFILE_ROOT_HALT_STAGES[profile] if st != rc_stage
+        ]
+        for st in cand_stages:
+            rec = records.get(st)
+            if isinstance(rec, dict) and rec.get("verdict") == "conflict":
+                pkind = str(rec.get("primary_issue_kind") or "").strip()
+                if not pkind:
+                    inferred = _infer_failure_status_from_conflict_entry(
+                        {"stage": st, "structured_issues": rec.get("structured_issues") or []},
+                        profile,
+                    )
+                    if inferred in _HALT_FAILURE_STATUSES:
+                        return inferred
+                return "ILL_FORMED_ROOT" if pkind == "ILL_FORMED" else "UNSAT_ROOT_CONFLICT"
+
+    eff_claim = str(case_doc.get("effective_claim") or case_doc.get("root_claim") or "")
+    for entry in reversed(case_doc.get("immutable_conflict_history") or []):
+        if not isinstance(entry, dict):
+            continue
+        if eff_claim and str(entry.get("effective_claim") or "") != eff_claim:
+            continue
+        inferred = _infer_failure_status_from_conflict_entry(entry, profile)
+        if inferred in _HALT_FAILURE_STATUSES:
+            return inferred
+
+    eff_status = str(case_doc.get("effective_claim_status") or "").strip()
+    if eff_status in _HALT_FAILURE_STATUSES:
+        return eff_status
+    orig_status = str(case_doc.get("original_claim_status") or "").strip()
+    if orig_status in _HALT_FAILURE_STATUSES:
+        return orig_status
+    return "UNSAT_ROOT_CONFLICT"
+
+
+def _resolve_root_failure_origin(case_doc: Dict[str, Any]) -> str:
+    """精确还原原始 root_claim 的真实终止失败类型；若原根命题经非冲突推广后才在子代失败，严禁将子代失败归给根命题。"""
+    recorded = str(case_doc.get("root_conflict_origin_status") or "").strip()
+    if recorded in _HALT_FAILURE_STATUSES or recorded == _ROOT_NOT_CONFLICTED_ORIGIN:
+        return recorded
+
+    chain = case_doc.get("effective_claim_chain") or []
+    root_claim = str(case_doc.get("root_claim") or case_doc.get("original_claim") or "")
+    eff_claim = str(case_doc.get("effective_claim") or root_claim)
+    is_direct_root = (
+        not _is_conflict_derived_child_case(case_doc)
+        and not _is_non_conflict_generalization_lineage(case_doc)
+        and (not isinstance(chain, list) or len(chain) <= 1)
+        and (not root_claim or eff_claim == root_claim)
+    )
+
+    if is_direct_root:
+        cur_state = str(case_doc.get("current_state") or "")
+        if cur_state in {"HALT_ROOT_CONFLICT", "HALT_CLOSURE_CONFLICT", "HALT_VV_CONFLICT"}:
+            return _recover_current_halt_failure_status(case_doc)
+        orig = str(case_doc.get("original_claim_status") or "").strip()
+        if orig in _HALT_FAILURE_STATUSES:
+            return orig
+        if orig.startswith("ILL_FORMED"):
+            return "ILL_FORMED_ROOT"
+        if orig.startswith("VV_FAILED"):
+            return "VV_FAILED"
+        if orig.startswith("UNSAT"):
+            return "UNSAT_ROOT_CONFLICT"
+        return ""
+
+    # 仅当有效命题链的第一步出边（chain[1]，直接离开 root_claim）属于冲突派生时，其 parent_failure_status 才代表 root_claim 的失败类型
+    first_step_kind = ""
+    if isinstance(chain, list) and len(chain) > 1 and isinstance(chain[1], dict):
+        first_step_kind = str(chain[1].get("kind") or "").strip()
+        if first_step_kind in _CONFLICT_DERIVED_LINEAGE_KINDS:
+            pfs = str(chain[1].get("parent_failure_status") or "").strip()
+            if pfs in _HALT_FAILURE_STATUSES:
+                return pfs
+
+    history = case_doc.get("immutable_conflict_history") or []
+    if history:
+        profile = _case_profile(case_doc)
+        root_matches: List[str] = []
+        for entry in history:
+            if not isinstance(entry, dict):
+                continue
+            if root_claim and str(entry.get("effective_claim") or "") == root_claim:
+                inferred = _infer_failure_status_from_conflict_entry(entry, profile)
+                if inferred in _HALT_FAILURE_STATUSES:
+                    root_matches.append(inferred)
+        if root_matches:
+            return root_matches[-1]
+
+    # 若离开 root_claim 的第一步为显式非冲突推广事件且根命题无任何终止冲突记录，明确标为原根命题未冲突
+    if (first_step_kind and first_step_kind not in _CONFLICT_DERIVED_LINEAGE_KINDS) or _is_non_conflict_generalization_lineage(case_doc):
+        return _ROOT_NOT_CONFLICTED_ORIGIN
+    return ""
+
+
+def _describe_root_conflict_origin(case_doc: Dict[str, Any]) -> Tuple[str, str]:
+    """返回 (origin_code, 中文原命题失败类型描述)，在报告与复演盲包间保持四类来源精确一致。"""
+    origin = _resolve_root_failure_origin(case_doc)
+    if origin == _ROOT_NOT_CONFLICTED_ORIGIN:
+        return origin, "未曾于本案冲突态失败（本次降格或重构源于非冲突推广后的下级父命题失败，详见 effective_claim_chain）"
+    if origin.startswith("ILL_FORMED"):
+        return origin, "在原语义下不良构（ILL_FORMED）"
+    if origin == "VV_FAILED":
+        return origin, "在原语义下实证确认失败（VV_FAILED）"
+    if origin in ("UNSAT_ROOT_CONFLICT", "UNSAT_CLOSURE_CONFLICT"):
+        return origin, "在原语义下不可满足（UNSAT）"
+    return origin, "在原语义下已于冲突态锁定（具体失败类别见谱系与冲突历史）"
+
+
+def _set_claim_statuses(case_doc: Dict[str, Any], effective_status: str) -> None:
+    """更新现行有效命题状态：保护冲突派生原判，同时绝不将非冲突推广子代的失败归给未冲突的原根命题。"""
+    case_doc["effective_claim_status"] = effective_status
+    if _is_conflict_derived_child_case(case_doc):
+        if _resolve_root_failure_origin(case_doc) == _ROOT_NOT_CONFLICTED_ORIGIN:
+            case_doc["original_claim_status"] = _ROOT_NOT_CONFLICTED_ORIGIN
+        else:
+            case_doc["original_claim_status"] = _ORIGINAL_CONFLICT_LOCKED_STATUS
+    elif _is_non_conflict_generalization_lineage(case_doc):
+        case_doc["original_claim_status"] = _ROOT_NOT_CONFLICTED_ORIGIN
+    else:
+        case_doc["original_claim_status"] = effective_status
+
+
 def _detect_neutral_caller(explicit: str = "") -> str:
     """中性识别发起客户端，绝不在未知宿主下默认偏向任一单端。"""
     import os
@@ -323,12 +547,7 @@ def _invalidate_from_stage(
     case_doc["verification_level"] = "STRUCTURE_ONLY"
     case_doc["t_assertion_level"] = "NO_T_ASSERTION"
     case_doc["current_state"] = "STALE_INVALIDATED"
-    if len(case_doc.get("effective_claim_chain") or []) > 1:
-        case_doc["original_claim_status"] = "ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED"
-        case_doc["effective_claim_status"] = "STALE_INVALIDATED"
-    else:
-        case_doc["original_claim_status"] = "STALE_INVALIDATED"
-        case_doc["effective_claim_status"] = "STALE_INVALIDATED"
+    _set_claim_statuses(case_doc, "STALE_INVALIDATED")
     case_doc["next_stage"] = stages[start_idx]
     case_doc["updated_at"] = _now_utc_iso()
 
@@ -431,12 +650,7 @@ def reconcile_case_freshness(
                 for s in stages
             )
             case_doc["current_state"] = "STRUCTURE_PASSED" if all_n_pass else "STALE_INVALIDATED"
-            if len(case_doc.get("effective_claim_chain") or []) > 1:
-                case_doc["original_claim_status"] = "ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED"
-                case_doc["effective_claim_status"] = "STRUCTURE_ONLY_UNVERIFIED" if all_n_pass else "STALE_INVALIDATED"
-            else:
-                case_doc["original_claim_status"] = "STRUCTURE_ONLY_UNVERIFIED" if all_n_pass else "STALE_INVALIDATED"
-                case_doc["effective_claim_status"] = case_doc["original_claim_status"]
+            _set_claim_statuses(case_doc, "STRUCTURE_ONLY_UNVERIFIED" if all_n_pass else "STALE_INVALIDATED")
             case_doc["updated_at"] = _now_utc_iso()
             if persist_on_invalidation and case_path is not None:
                 _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
@@ -554,6 +768,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             "effective_claim_chain": claim_chain,
             "effective_claim_hash": eff_claim_hash,
             "original_claim_status": "PENDING",
+            "effective_claim_status": "PENDING",
             "verification_level": "STRUCTURE_ONLY",
             "t_assertion_level": "NO_T_ASSERTION",
             "current_state": "INIT",
@@ -736,31 +951,31 @@ def cmd_advance(args: argparse.Namespace) -> int:
                 case_doc["current_state"] = "HALT_ROOT_CONFLICT"
                 case_doc["root_conflict_stage"] = stage
                 case_doc["next_stage"] = None
-                case_doc["original_claim_status"] = "ILL_FORMED_ROOT" if primary_kind == "ILL_FORMED" else "UNSAT_ROOT_CONFLICT"
+                _set_claim_statuses(case_doc, "ILL_FORMED_ROOT" if primary_kind == "ILL_FORMED" else "UNSAT_ROOT_CONFLICT")
             elif stage == hold_stage:
                 if primary_kind in ("ILL_FORMED", "UNSAT"):
                     case_doc["current_state"] = "HALT_CLOSURE_CONFLICT"
                     case_doc["next_stage"] = None
-                    case_doc["original_claim_status"] = "UNSAT_CLOSURE_CONFLICT"
+                    _set_claim_statuses(case_doc, "UNSAT_CLOSURE_CONFLICT")
                 else:
                     case_doc["current_state"] = hold_state
                     case_doc["next_stage"] = hold_stage
-                    case_doc["original_claim_status"] = "UNDERDETERMINED_OR_OVERREACH_HOLD"
+                    _set_claim_statuses(case_doc, "UNDERDETERMINED_OR_OVERREACH_HOLD")
             else:
                 case_doc["current_state"] = "HALT_VV_CONFLICT"
                 case_doc["next_stage"] = None
-                case_doc["original_claim_status"] = "VV_FAILED"
+                _set_claim_statuses(case_doc, "VV_FAILED")
         else:
             if stage_idx + 1 < len(stages):
                 case_doc["current_state"] = f"PASSED_{stage}"
                 case_doc["next_stage"] = stages[stage_idx + 1]
-                case_doc["original_claim_status"] = "PENDING"
+                _set_claim_statuses(case_doc, "PENDING")
             else:
                 # 双正交轴：末关 advance 未经净室 packet_replay 封顶在 STRUCTURE_PASSED（O-B1 / B4）
                 case_doc["verification_level"] = "STRUCTURE_ONLY"
                 case_doc["t_assertion_level"] = "NO_T_ASSERTION"
                 case_doc["current_state"] = "STRUCTURE_PASSED"
-                case_doc["original_claim_status"] = "STRUCTURE_ONLY_UNVERIFIED"
+                _set_claim_statuses(case_doc, "STRUCTURE_ONLY_UNVERIFIED")
                 case_doc["next_stage"] = None
 
         _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
@@ -776,6 +991,7 @@ def cmd_advance(args: argparse.Namespace) -> int:
         "verification_level": case_doc["verification_level"],
         "t_assertion_level": case_doc["t_assertion_level"],
         "original_claim_status": case_doc["original_claim_status"],
+        "effective_claim_status": case_doc.get("effective_claim_status", case_doc["original_claim_status"]),
         "next_stage": case_doc["next_stage"],
         "first_conflict_stage": case_doc.get("first_conflict_stage"),
         "stage_digest": stage_digest,
@@ -804,13 +1020,17 @@ def _build_child_case_doc(
 
     parent_chain = list(parent_doc.get("effective_claim_chain") or [])
     new_sha = hashlib.sha256(new_claim_text.encode("utf-8")).hexdigest()
+    parent_failure_status = _recover_current_halt_failure_status(parent_doc)
+    root_origin_status = _resolve_root_failure_origin(parent_doc)
+    parent_resolved = str(parent_path.resolve())
     child_chain = parent_chain + [{
         "seq": len(parent_chain),
         "kind": action,
         "claim": new_claim_text,
         "claim_sha256": new_sha,
         "recorded_at": now,
-        "parent_case": str(parent_path.resolve()),
+        "parent_case": parent_resolved,
+        "parent_failure_status": parent_failure_status,
     }]
     eff_hash = canonical_json_sha256(child_chain)
     tag = "rebased" if action == "rebase_ontology" else "downgraded"
@@ -830,11 +1050,21 @@ def _build_child_case_doc(
         "effective_claim": new_claim_text,
         "effective_claim_chain": child_chain,
         "effective_claim_hash": eff_hash,
-        "original_claim_status": "ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED",
+        "original_claim_status": (
+            _ROOT_NOT_CONFLICTED_ORIGIN
+            if root_origin_status == _ROOT_NOT_CONFLICTED_ORIGIN
+            else _ORIGINAL_CONFLICT_LOCKED_STATUS
+        ),
         "effective_claim_status": "PENDING",
+        "derived_from_conflict": True,
+        "lineage_event_kind": action,
+        "parent_conflict_failure_status": parent_failure_status,
+        "root_conflict_origin_status": root_origin_status,
         "verification_level": "STRUCTURE_ONLY",
         "t_assertion_level": "NO_T_ASSERTION",
-        "rebased_from_case": str(parent_path.resolve()),
+        "parent_case": parent_resolved,
+        "rebased_from_case": parent_resolved if action == "rebase_ontology" else None,
+        "downgraded_from_case": parent_resolved if action == "downgrade_claim" else None,
         "current_state": "INIT",
         "next_stage": stages[0],
         "root_conflict_stage": None,
@@ -908,6 +1138,7 @@ def _resume_pending_child_tx_if_matching(
         "tx_id": tx.get("tx_id"),
         "current_state": case_doc["current_state"],
         "original_claim_status": case_doc["original_claim_status"],
+        "effective_claim_status": case_doc.get("effective_claim_status", case_doc["original_claim_status"]),
         "rebased_case_file": str(child_path) if action == "rebase_ontology" else None,
         "downgraded_case_file": str(child_path) if action == "downgrade_claim" else None,
     }
@@ -963,7 +1194,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             }
             case_doc["resolutions"].append(entry)
             case_doc["current_state"] = "DECLARED_UNDETERMINED"
-            case_doc["original_claim_status"] = "UNDETERMINED_EXPLICIT"
+            _set_claim_statuses(case_doc, "UNDETERMINED_EXPLICIT")
             case_doc["next_stage"] = None
             case_doc["updated_at"] = _now_utc_iso()
             _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
@@ -972,6 +1203,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 "action": action,
                 "current_state": case_doc["current_state"],
                 "original_claim_status": case_doc["original_claim_status"],
+                "effective_claim_status": case_doc["effective_claim_status"],
             }, ensure_ascii=False, indent=2))
             return 0
 
@@ -1013,7 +1245,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                     lean_dir=Path(args.lean_dir) if args.lean_dir else None,
                 )
 
-            prior_status = str(case_doc.get("original_claim_status") or "")
+            prior_status = _recover_current_halt_failure_status(case_doc)
             if prior_status.startswith("ILL_FORMED"):
                 perm_status = "ILL_FORMED_PERMANENT_REBASED"
             elif prior_status == "VV_FAILED":
@@ -1031,7 +1263,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             }
             case_doc["resolutions"].append(entry)
             case_doc["current_state"] = "REBASED"
-            case_doc["original_claim_status"] = perm_status
+            _set_claim_statuses(case_doc, perm_status)
             case_doc["updated_at"] = _now_utc_iso()
             if rebased_path is not None and rebased_doc is not None:
                 case_doc["pending_child_tx"] = {
@@ -1054,6 +1286,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 "action": action,
                 "current_state": case_doc["current_state"],
                 "original_claim_status": case_doc["original_claim_status"],
+                "effective_claim_status": case_doc["effective_claim_status"],
                 "rebased_case_file": rebased_path_str,
             }, ensure_ascii=False, indent=2))
             return 0
@@ -1093,7 +1326,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                     lean_dir=Path(args.lean_dir) if args.lean_dir else None,
                 )
 
-            prior_status = str(case_doc.get("original_claim_status") or "")
+            prior_status = _recover_current_halt_failure_status(case_doc)
             if prior_status.startswith("ILL_FORMED"):
                 perm_status = "ILL_FORMED_PERMANENT_DOWNGRADED"
             elif prior_status == "VV_FAILED":
@@ -1113,7 +1346,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             }
             case_doc["resolutions"].append(entry)
             case_doc["current_state"] = "DOWNGRADED_NEW_CLAIM"
-            case_doc["original_claim_status"] = perm_status
+            _set_claim_statuses(case_doc, perm_status)
             case_doc["updated_at"] = _now_utc_iso()
             if downgraded_path is not None and downgraded_doc is not None:
                 case_doc["pending_child_tx"] = {
@@ -1136,6 +1369,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 "action": action,
                 "current_state": case_doc["current_state"],
                 "original_claim_status": case_doc["original_claim_status"],
+                "effective_claim_status": case_doc["effective_claim_status"],
                 "new_claim": new_claim,
                 "downgraded_case_file": dg_path_str,
             }, ensure_ascii=False, indent=2))
@@ -1249,16 +1483,16 @@ def _render_report_markdown(case_doc: Dict[str, Any], lean_audit: Dict[str, Any]
     cur_state = str(case_doc.get("current_state") or "")
     v_level = str(case_doc.get("verification_level") or "STRUCTURE_ONLY")
     t_level = str(case_doc.get("t_assertion_level") or "NO_T_ASSERTION")
-    claim_chain = case_doc.get("effective_claim_chain") or []
-    is_downgraded_or_rebased = len(claim_chain) > 1
+    is_conflict_derived = _is_conflict_derived_child_case(case_doc)
 
     lines = [
         f"# 硬公理状态机审查报告：{case_doc.get('subject', '')}",
         "",
     ]
-    if is_downgraded_or_rebased:
+    if is_conflict_derived:
+        _, origin_desc = _describe_root_conflict_origin(case_doc)
         lines += [
-            f"> **一.4 同一律回锁提示**：原命题「{case_doc.get('root_claim', '')}」在原语义下不可满足；本报告当前仅就有效命题「{case_doc.get('effective_claim', '')}」评定，绝不冒充原宣称成立。",
+            f"> **一.4 同一律回锁提示**：原命题「{case_doc.get('root_claim', '')}」{origin_desc}（`{case_doc.get('original_claim_status', _ORIGINAL_CONFLICT_LOCKED_STATUS)}`）；本报告当前仅就有效命题「{case_doc.get('effective_claim', '')}」评定，绝不冒充原宣称成立。",
             "",
         ]
     if cur_state == "STRUCTURE_PASSED":
@@ -1462,6 +1696,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         "verification_level": case_doc.get("verification_level"),
         "t_assertion_level": case_doc.get("t_assertion_level"),
         "original_claim_status": case_doc.get("original_claim_status"),
+        "effective_claim_status": case_doc.get("effective_claim_status", case_doc.get("original_claim_status")),
         "root_claim": case_doc.get("root_claim"),
         "effective_claim": case_doc.get("effective_claim"),
         "root_conflict_stage": case_doc.get("root_conflict_stage"),

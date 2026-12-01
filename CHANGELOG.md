@@ -2,6 +2,26 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.0.4] - 2026-12-01
+
+面向长对话跨轮重构与架构升格场景，针对压缩恢复旧档冻结、短句纠偏误判确认、交接缺少已否决路线、实证门禁漏验、`cae-axioms` 冲突派生子单状态覆写与 Lean 多文件依赖校验缺陷，经原生并行实现与两轮双路跨端 `clean_room` 独立审查完成全量修复与文档对齐（三端 `hooks.json` 保持字节零改动）：
+
+- **三端上下文压缩恢复与交接门禁加固（`template/user-guard/hooks/{session_context_loader,handoff_gate}.py`、`tests/test_lifecycle_offline.py`）**：
+  - **解耦归档落盘与缺口复核，消除旧档冻结与 30s 无限空转**：修复已有完整归档遇单步未核实选项或同缺口复核时拒绝落盘最新用户原话的问题；改以会话、稳定记录标识与归一化正文指纹（兼容 Windows `\r\n`/裸 `\r` 迁移、拒绝损坏缓存并消歧正文粘贴伪分节）核验覆盖后增量落盘并单列缺口步骤；瞬态读写故障实行退避与有界重试（普通紧凑轨迹追加不再重置计数），并在尾行半截 JSON 或 `OSError` 异常分支继续调用 `_reconcile_agy_controls` 保留迟到控制指令对账。
+  - **消除短句纠偏自我回音室与超预算旧立项挤压**：删除 `len(latest) <= 120` 无条件回读捷径，区分否定/撤回/纠正、带说明否定选项（覆盖三端 `ask_question_answer` 格式）与直接肯定，动作绑定步骤提取不再被参考步骤劫持，明确推翻轮自动折叠旧助手大纲；三端共用超预算格式器优先保障最新用户指令、关键已核实裁定与归档路径行可读，仅作历史背景的第 1 轮收紧至 `<= 500` 字并标注后续裁定优先，迭代收紧 `_close_unbalanced_fence` 确保极紧预算下围栏 100% 闭合且不超上限。
+  - **交接模板补齐条件性已否决路线**：移除 Stage-1 advisory 压制探索措辞，在 `drain`/`freeze` 及 Codex/Claude 共用交接模板增设条件性“已否决／作废路线”（注明路线或票据标识、用户原话出处与当前替代方向）及历史旧总纲标注，保留 `freeze` 变更命令拦截、四要素与未取消票据真实状态交接契约。
+- **实证门禁窄收口、终态防误判与空白提醒清理精细化（`template/user-guard/hooks/reply_repeat_guard.py`、`tests/test_guards_offline.py`）**：
+  - **Gate B 窄化与范围证据补齐**：将 Gate B 全称缺口检测收窄至现有数据、算例、实验与证据存量断言（不误伤架构重构讨论，同时补齐“仓库里/仓内/全仓库”范围词与前置限定子句豁免）；补齐 `AbsolutePath` 等路径字段，收紧 `_is_index_path` 避免 `src/mapper.py` 与局部目录列表误记为已查总索引；`advisory` 模式下 A/B 命中后继续记录同回合 C 观测。
+  - **堵住 Gate C 终态与提示词截断两处高危漏验**：拦截含否定词与 `status: RUNNING` 的未完工进度通知及 `>` 引用行伪终态；审查任务按工具发起调用时刻绑定 `launch_seq` 杜绝旧版审查覆写新版文档；禁止裸文件名跨目录多匹配及 `checked_file_count: 0` 空检查冒充通过；无围栏 `【新对话提示词】` 剥离改为按真实章节与跨空行外部汇报段（含列表项）终止，不再因正文中提及该标记截断全文；精细化跨轮空白交付提醒取消正则，防误清普通方案否决。
+- **`cae-axioms` 冲突派生原判锁、Lean 4 三层等价拓扑编译与软法典对齐（`template/user-guard/skills/cae-axioms/{SKILL.md,references/layer2-domain-audit.md,scripts/_axiom_lib/{case,replay,lean_gate}.py}`、`tests/test_axioms_offline.py`）**：
+  - **冲突派生谱系精准锁定与盲包/撤证闭环**：引入显式冲突派生谱系判定并淘汰按链长隐式推断 UNSAT，修复冲突派生子单及孙单在后续 `advance`/`declare_undetermined`/失活/复演中覆写 `original_claim_status` 的缺陷；旧单续办准确从冲突记录恢复本代与祖先失败类型，非冲突推广链不再误锁或把子代失败归罪于根命题；`export-packet` 按真实失败类型区分 `ILL_FORMED`/`VV_FAILED`/`UNSAT`，已 `VERIFIED_*` 案卷重跑复演遇现场探针失败时原子撤销旧证书并降回 `STRUCTURE_PASSED`。
+  - **Lean 4 门禁三层等价白名单与确定性拓扑排序**：静态预检、原生与 WSL2 三层统一校验本地模块身份（硬拒含悬空软链接在内的符号链接、保留名 `Init`/禁名文件与含点号扁平文件，静态正则支持 Unicode 标识符，禁止 `allow_static_bypass_for_kernel_test=True` 配 `run_lean=False`），统一导入白名单为 `Init` 及本轮合法同目录源码模块，按导入依赖执行 Kahn 拓扑排序并以 Tarjan SCC 剔除桥节点误报，修复真内核非零退出码 `ok` 判断倒置实现 fail-closed。
+  - **软法典低侵入增强与严格体量守卫**：在 `SKILL.md`（正文严控 `< 24,000 B` 通过 `agy plugin validate --strict` 零警告）与 `layer2-domain-audit.md` 增补轻量 Step 0（前提版本/替代关系核验、新支自身推矛盾才准否决、落实第一层 `三.5` 沉没工时归零与简约性候选边界）、相关命题 Q4/Q5 对偶自检及禁止脱离 `verify-replay` 口头颁发 `VERIFIED_*` 红线，封板第一层零改动、保持零常驻钩子。
+- **全局规则双向举证与分层文档同步（`template/user-guard/rules/AGENTS.md`、`template/user-guard/skills/cae-harness/SKILL.md`、`docs/{workflow-guide,architecture-and-hooks}.md`、`AGENTS.md`、`template/user-guard/plugin.json`、`CITATION.cff`）**：
+  - 在 `R3.1`/`R3.6`/`R6`/`R8`/`R9.4` 融入单源拍板与双向对称举证、外部审查保留但书、经用户确认前提变更后显式归档换测与条件性已否决路线（四端裁剪均严控 `< 16,000 B` 且零禁词）；`cae-harness/SKILL.md` 补齐按需方向争议两步净室盲审及 `plan --cancel-ticket`（含 `--force` 独立取消分支）；同步 T1/T2/T3 受众文档与 `3.0.4` 版本元数据。
+
+---
+
 ## [3.0.3] - 2026-11-30
 
 修复 `V3.0.2` 在 POSIX 精简钩子子集下暴露的 `SessionStart` 无条件跨模块导入缺陷，补齐三端按需延迟加载与缺失隔离及跨平台回归验证：

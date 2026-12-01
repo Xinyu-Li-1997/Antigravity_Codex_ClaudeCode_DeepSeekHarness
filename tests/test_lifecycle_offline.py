@@ -4272,6 +4272,1110 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         )
         self.assertIn("空白交付提醒", res_t3.get("hookSpecificOutput", {}).get("additionalContext", ""))
 
+    def test_s2_a0_archive_coverage_updates_preservation_and_bounded_retries(self):
+        """S2 必补回归 1：落盘覆盖与提醒解耦、同缺口新增/补全落盘、保留旧覆盖保护、静止缺口去空转、旧状态迁移、保存故障与提交中断。"""
+        # 1) 旧盘 1-3（完整），候选 1-17 且单步未核实选项（Step 707）-> 新增 4-17 必须入盘，缺口精确到步骤
+        cid = "agy-s2-a0-grow"
+        tp = self.root / "a0_grow" / "transcript.jsonl"
+        full_tp = self.root / "a0_grow" / "transcript_full.jsonl"
+        for i in range(1, 4):
+            _append_jsonl(tp, {"step_index": i * 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                               "content": f"<USER_REQUEST>\n第 {i} 轮原始需求\n</USER_REQUEST>"})
+        _append_jsonl(tp, {"step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT"})
+        payload = {"conversationId": cid, "transcriptPath": str(tp)}
+
+        r1 = session_context_loader.handle_pre_invocation(payload)
+        self.assertEqual(len(r1["injectSteps"]), 1)
+        arch_file = self.state / f"{cid}_user_words.md"
+        comp_file = self.state / f"{cid}_compaction.json"
+        self.assertTrue(arch_file.is_file())
+        st1 = json.loads(comp_file.read_text(encoding="utf-8"))
+        self.assertTrue(st1["archiveComplete"])
+        self.assertEqual(len(st1["archiveCoverage"]["records"]), 3)
+        self.assertEqual(st1["archiveCoverage"]["fileSha256"], hashlib.sha256(arch_file.read_bytes()).hexdigest())
+
+        # 追加第 4-17 轮 + Step 707 来源未核实选项 + CHECKPOINT #800
+        for i in range(4, 18):
+            _append_jsonl(tp, {"step_index": 100 + i * 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                               "content": f"<USER_REQUEST>\n第 {i} 轮最新推进细节\n</USER_REQUEST>"})
+        _append_jsonl(tp, {"step_index": 706, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                           "tool_calls": [{"name": "ask_question"}]})
+        _append_jsonl(tp, {"step_index": 707, "source": "MODEL", "type": "GENERIC", "content": "User selected: 未核实选项"})
+        _append_jsonl(tp, {"step_index": 800, "source": "SYSTEM", "type": "CHECKPOINT"})
+
+        r2 = session_context_loader.handle_pre_invocation(payload)
+        self.assertEqual(len(r2["injectSteps"]), 1)
+        disk_text = arch_file.read_text(encoding="utf-8")
+        self.assertIn("第 1 轮原始需求", disk_text)
+        self.assertIn("第 17 轮最新推进细节", disk_text)
+        self.assertIn("步骤 707 的选项回答来源未核实", disk_text)
+        st2 = json.loads(comp_file.read_text(encoding="utf-8"))
+        self.assertFalse(st2["archiveComplete"])
+        self.assertEqual(len(st2["archiveCoverage"]["records"]), 17)
+        self.assertEqual(st2["archiveCoverage"]["fileSha256"], hashlib.sha256(arch_file.read_bytes()).hexdigest())
+        self.assertEqual(st2["pendingArchive"]["unverifiedAnswers"], [707])
+
+        # 2) 静止缺口（仅 unverifiedAnswers）在伪时钟推进 + 普通追加时零重复全量提取
+        fake_now = [1_800_000_000.0]
+        with mock.patch.object(session_context_loader.time, "time", side_effect=lambda: fake_now[0]), \
+             mock.patch.object(user_words, "extract_agy_archive", wraps=user_words.extract_agy_archive) as spy_extract:
+            for step_delta in (35.0, 120.0, 600.0):
+                fake_now[0] += step_delta
+                _append_jsonl(tp, {"step_index": int(810 + step_delta), "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                   "content": f"<USER_REQUEST>\n普通追加轮次 {int(step_delta)}\n</USER_REQUEST>"})
+                res_idle = session_context_loader.handle_pre_invocation(payload)
+                self.assertEqual(res_idle["injectSteps"], [])
+            self.assertEqual(spy_extract.call_count, 0, "静止缺口不应因时钟流逝或普通紧凑轨迹追加触发周期性全量扫描")
+
+        # 3) 复核中保持同一 issues：新增真实轮次 与 同条数补齐正文 均须解耦落盘（且不重复注入）
+        cid_same = "agy-s2-a0-same-issue"
+        tp_same = self.root / "a0_same" / "transcript.jsonl"
+        full_same = self.root / "a0_same" / "transcript_full.jsonl"
+        _append_jsonl(tp_same, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                "content": "<USER_REQUEST>\n首轮短截断", "truncated_fields": ["content"]})
+        _append_jsonl(tp_same, {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                "content": "<USER_REQUEST>\n第二轮待补", "truncated_fields": ["content"]})
+        _append_jsonl(tp_same, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_same = {"conversationId": cid_same, "transcriptPath": str(tp_same)}
+        self.assertEqual(len(session_context_loader.handle_pre_invocation(pay_same)["injectSteps"]), 1)
+        arch_same = self.state / f"{cid_same}_user_words.md"
+        self.assertIn("首轮短截断", arch_same.read_text(encoding="utf-8"))
+
+        # 3a) 同缺口复核 + 新增真实第 3 轮（写入无关 full 行触发 full_changed，issues 仍为 [0, 2] 未变）
+        _append_jsonl(tp_same, {"step_index": 12, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                "content": "<USER_REQUEST>\n同缺口下新增第三轮\n</USER_REQUEST>"})
+        _append_jsonl(full_same, {"step_index": 999, "type": "PLANNER_RESPONSE", "content": "无关条目"})
+        res_same_add = session_context_loader.handle_pre_invocation(pay_same)
+        self.assertEqual(res_same_add["injectSteps"], [], "同缺口复核不应重复注入提示")
+        self.assertIn("同缺口下新增第三轮", arch_same.read_text(encoding="utf-8"), "同缺口复核新增已核实轮次必须入盘")
+
+        # 3b) 同条数补齐迟到正文且 issues 列表刻意保持不变（模拟另一缺口不变同时某截断记录补齐）
+        _append_jsonl(full_same, {"step_index": 0, "type": "USER_INPUT",
+                                  "content": "<USER_REQUEST>\n首轮已补齐完整正文\n</USER_REQUEST>"})
+        cur_pending_issues = json.loads((self.state / f"{cid_same}_compaction.json").read_text(encoding="utf-8"))["pendingArchive"]["issues"]
+        orig_extract = user_words.extract_agy_archive
+
+        def _same_issue_completed(*args, **kwargs):
+            res = orig_extract(*args, **kwargs)
+            res["unresolved_steps"] = [0, 2]  # 让 issues 字符串保持与上次一致
+            # 但保留 step 0 已补全完整正文（truncated=False）
+            for w in res["words"]:
+                if w["step_index"] == 0:
+                    w["truncated"] = False
+            return res
+
+        with mock.patch.object(user_words, "extract_agy_archive", side_effect=_same_issue_completed):
+            res_same_fill = session_context_loader.handle_pre_invocation(pay_same)
+        self.assertEqual(res_same_fill["injectSteps"], [])
+        self.assertEqual(
+            json.loads((self.state / f"{cid_same}_compaction.json").read_text(encoding="utf-8"))["pendingArchive"]["issues"],
+            cur_pending_issues,
+        )
+        self.assertIn("首轮已补齐完整正文", arch_same.read_text(encoding="utf-8"), "同条数迟到补齐正文必须落盘")
+
+        # 4) 较长候选漏掉旧已验证记录、轨迹替换、提取中变化时均须保留旧覆盖
+        cid_prot = "agy-s2-a0-protect"
+        tp_prot = self.root / "a0_prot" / "transcript.jsonl"
+        for i in range(1, 4):
+            _append_jsonl(tp_prot, {"step_index": i * 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                    "content": f"<USER_REQUEST>\n受保护记录_{i}\n</USER_REQUEST>"})
+        _append_jsonl(tp_prot, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_prot = {"conversationId": cid_prot, "transcriptPath": str(tp_prot)}
+        session_context_loader.handle_pre_invocation(pay_prot)
+        arch_prot = self.state / f"{cid_prot}_user_words.md"
+        orig_prot_bytes = arch_prot.read_bytes()
+
+        # 4a) 较长候选（10 条）但漏掉旧已核实 step 4 -> 保留旧盘
+        _append_jsonl(tp_prot, {"step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT"})
+        dropped_words = [
+            {"turn": 1, "step_index": 2, "created_at": "", "kind": "user_input", "content": "受保护记录_1", "truncated": False},
+            {"turn": 2, "step_index": 6, "created_at": "", "kind": "user_input", "content": "受保护记录_3", "truncated": False},
+        ] + [
+            {"turn": k, "step_index": 100 + k, "created_at": "", "kind": "user_input", "content": f"新增_{k}", "truncated": False}
+            for k in range(3, 11)
+        ]
+        with mock.patch.object(user_words, "extract_agy_archive", return_value={
+            "words": dropped_words, "subagent_returns": [], "assistant_window": {"replies": []},
+            "unresolved_steps": [], "unverified_answers": [], "issues": [],
+        }):
+            r_drop = session_context_loader.handle_pre_invocation(pay_prot)
+        self.assertEqual(arch_prot.read_bytes(), orig_prot_bytes, "漏掉旧已核实记录的较长候选不得覆盖旧归档")
+        self.assertIn("保留已有归档", r_drop["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # 4b) 提取中轨迹变化 -> 保留旧盘并标 transientFailure
+        _append_jsonl(tp_prot, {"step_index": 22, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "新增_4"})
+        _append_jsonl(tp_prot, {"step_index": 30, "source": "SYSTEM", "type": "CHECKPOINT"})
+
+        def _mutate_during_extract(*args, **kwargs):
+            res = orig_extract(*args, **kwargs)
+            _append_jsonl(tp_prot, {"step_index": 31, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "并发落盘"})
+            return res
+
+        with mock.patch.object(user_words, "extract_agy_archive", side_effect=_mutate_during_extract):
+            session_context_loader.handle_pre_invocation(pay_prot)
+        self.assertEqual(arch_prot.read_bytes(), orig_prot_bytes, "提取中轨迹变化不得覆盖旧归档")
+        st_mut = json.loads((self.state / f"{cid_prot}_compaction.json").read_text(encoding="utf-8"))
+        self.assertTrue(st_mut["pendingArchive"]["transientFailure"])
+
+        # 4c) 轨迹替换（新 inode）-> 保留旧盘
+        repl_tp = self.root / "a0_prot" / "replaced.jsonl"
+        for i in range(1, 6):
+            _append_jsonl(repl_tp, {"step_index": i * 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                    "content": f"<USER_REQUEST>\n受保护记录_{i}\n</USER_REQUEST>"})
+        _append_jsonl(repl_tp, {"step_index": 40, "source": "SYSTEM", "type": "CHECKPOINT"})
+        os.replace(repl_tp, tp_prot)
+        session_context_loader.handle_pre_invocation(pay_prot)
+        self.assertEqual(arch_prot.read_bytes(), orig_prot_bytes, "轨迹文件身份替换不得静默覆盖旧归档")
+
+        # 5) 迟到全文（无空转）+ 保存故障有界重试 + 旧状态迁移 + 提交中断自愈
+        cid_late = "agy-s2-a0-late-full"
+        tp_late = self.root / "a0_late" / "transcript.jsonl"
+        full_late = self.root / "a0_late" / "transcript_full.jsonl"
+        _append_jsonl(tp_late, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                "content": "短预览", "truncated_fields": ["content"]})
+        _append_jsonl(tp_late, {"step_index": 5, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_late = {"conversationId": cid_late, "transcriptPath": str(tp_late)}
+        clk = [1_900_000_000.0]
+        with mock.patch.object(session_context_loader.time, "time", side_effect=lambda: clk[0]), \
+             mock.patch.object(user_words, "extract_agy_archive", wraps=user_words.extract_agy_archive) as spy_late:
+            session_context_loader.handle_pre_invocation(pay_late)
+            self.assertEqual(spy_late.call_count, 1)
+            for _ in range(3):
+                clk[0] += 60.0
+                self.assertEqual(session_context_loader.handle_pre_invocation(pay_late)["injectSteps"], [])
+            self.assertEqual(spy_late.call_count, 1, "未出现 transcript_full 变化时不应按 30s 周期空转重提")
+            _append_jsonl(full_late, {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\n迟到补齐的正文\n</USER_REQUEST>"})
+            repaired = session_context_loader.handle_pre_invocation(pay_late)
+            self.assertEqual(spy_late.call_count, 2)
+            self.assertIn("迟到补齐的正文", repaired["injectSteps"][0]["systemMessage"]["systemMessage"])
+            st_late = json.loads((self.state / f"{cid_late}_compaction.json").read_text(encoding="utf-8"))
+            self.assertTrue(st_late["archiveComplete"])
+            self.assertNotIn("pendingArchive", st_late)
+
+        # 5b) 保存故障有界重试（上限 MAX_TRANSIENT_ARCHIVE_RETRIES=3 次后停止，恢复后成功提交）
+        cid_fail = "agy-s2-a0-save-fail"
+        tp_fail = self.root / "a0_fail" / "transcript.jsonl"
+        _append_jsonl(tp_fail, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "测试保存故障"})
+        _append_jsonl(tp_fail, {"step_index": 4, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_fail = {"conversationId": cid_fail, "transcriptPath": str(tp_fail)}
+        clk_f = [2_000_000_000.0]
+        with mock.patch.object(session_context_loader.time, "time", side_effect=lambda: clk_f[0]), \
+             mock.patch.object(user_words, "save_user_words_markdown", side_effect=OSError("disk locked")), \
+             mock.patch.object(user_words, "extract_agy_archive", wraps=user_words.extract_agy_archive) as spy_fail:
+            session_context_loader.handle_pre_invocation(pay_fail)  # 初始触发（call 1, retryCount=0）
+            for _ in range(5):
+                clk_f[0] += 35.0
+                session_context_loader.handle_pre_invocation(pay_fail)
+            self.assertEqual(spy_fail.call_count, 1 + session_context_loader.MAX_TRANSIENT_ARCHIVE_RETRIES)
+        st_fail = json.loads((self.state / f"{cid_fail}_compaction.json").read_text(encoding="utf-8"))
+        self.assertFalse(st_fail["archiveComplete"])
+        self.assertEqual(st_fail["archiveCoverage"], {})
+
+        # 5c) 旧状态迁移（无 archiveCoverage 字段的 v6 状态 + 磁盘旧档，含 \r\n 与裸 \r 换行）与不可对账旧档保护
+        cid_mig = "agy-s2-a0-legacy-mig"
+        tp_mig = self.root / "a0_mig" / "transcript.jsonl"
+        _append_jsonl(tp_mig, {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                               "content": "<USER_REQUEST>\n旧档轮_1 第一行\r\n第二行\r第三行\n</USER_REQUEST>"})
+        for i in range(2, 4):
+            _append_jsonl(tp_mig, {"step_index": i * 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"旧档轮_{i}"})
+        _append_jsonl(tp_mig, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_mig = {"conversationId": cid_mig, "transcriptPath": str(tp_mig)}
+        session_context_loader.handle_pre_invocation(pay_mig)
+        comp_mig = self.state / f"{cid_mig}_compaction.json"
+        legacy_st = json.loads(comp_mig.read_text(encoding="utf-8"))
+        legacy_st.pop("archiveCoverage", None)
+        comp_mig.write_text(json.dumps(legacy_st), encoding="utf-8")
+        # 追加第 4 轮 + 未核实选项 + CP #20，验证旧状态（含 \r\n 与裸 \r）可从磁盘旧档准确对账并平滑增量保存
+        _append_jsonl(tp_mig, {"step_index": 12, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "旧档迁移新增轮_4"})
+        _append_jsonl(tp_mig, {"step_index": 14, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "ask_question"}]})
+        _append_jsonl(tp_mig, {"step_index": 15, "source": "MODEL", "type": "GENERIC", "content": "User selected: x"})
+        _append_jsonl(tp_mig, {"step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT"})
+        r_mig = session_context_loader.handle_pre_invocation(pay_mig)
+        mig_disk = (self.state / f"{cid_mig}_user_words.md").read_text(encoding="utf-8")
+        self.assertIn("旧档迁移新增轮_4", mig_disk)
+        self.assertIn("旧档轮_1 第一行", mig_disk)
+        self.assertIn("第三行", mig_disk)
+        self.assertNotIn("正文变化", r_mig["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(len(json.loads(comp_mig.read_text(encoding="utf-8"))["archiveCoverage"]["records"]), 4)
+
+        # 不可对账旧档（身份或格式被破坏）必须保留旧正文并标明范围无法对账
+        cid_bad = "agy-s2-a0-unreconcilable"
+        tp_bad = self.root / "a0_bad" / "transcript.jsonl"
+        _append_jsonl(tp_bad, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "正常记录"})
+        _append_jsonl(tp_bad, {"step_index": 5, "source": "SYSTEM", "type": "CHECKPOINT"})
+        bad_arch = self.state / f"{cid_bad}_user_words.md"
+        bad_arch.parent.mkdir(parents=True, exist_ok=True)
+        bad_arch.write_text("# 非标准旧归档\n不可破坏的手工记录\n", encoding="utf-8")
+        r_bad = session_context_loader.handle_pre_invocation({"conversationId": cid_bad, "transcriptPath": str(tp_bad)})
+        self.assertIn("不可破坏的手工记录", bad_arch.read_text(encoding="utf-8"))
+        self.assertIn("范围无法对账", r_bad["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # 5d) 提交中断（归档已写盘，但状态 JSON 原子提交失败一次）-> 下轮从磁盘文件摘要对账恢复并守住已入盘轮次
+        cid_int = "agy-s2-a0-commit-interrupt"
+        tp_int = self.root / "a0_int" / "transcript.jsonl"
+        _append_jsonl(tp_int, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "提交前第1轮"})
+        _append_jsonl(tp_int, {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "提交前第2轮"})
+        _append_jsonl(tp_int, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_int = {"conversationId": cid_int, "transcriptPath": str(tp_int)}
+        real_atomic_json = user_words.atomic_write_json
+        comp_int_path = self.state / f"{cid_int}_compaction.json"
+
+        def _fail_state_commit(path, data, *args, **kwargs):
+            if Path(path) == comp_int_path:
+                raise OSError("simulated power loss during state commit")
+            return real_atomic_json(path, data, *args, **kwargs)
+
+        with mock.patch.object(user_words, "atomic_write_json", side_effect=_fail_state_commit):
+            res_int = session_context_loader.handle_pre_invocation(pay_int)
+        self.assertEqual(res_int["injectSteps"], [])
+        arch_int = self.state / f"{cid_int}_user_words.md"
+        self.assertTrue(arch_int.is_file(), "归档文件已在提交中断前落盘")
+        self.assertFalse(comp_int_path.exists(), "状态提交已中断")
+        # 恢复后，哪怕此时模拟漏掉第 2 轮，磁盘对账仍应识破并保留磁盘 1-2 轮
+        with mock.patch.object(user_words, "extract_agy_archive", return_value={
+            "words": [{"turn": 1, "step_index": 0, "created_at": "", "kind": "user_input", "content": "提交前第1轮", "truncated": False}],
+            "subagent_returns": [], "assistant_window": {"replies": []},
+            "unresolved_steps": [], "unverified_answers": [], "issues": [],
+        }):
+            session_context_loader.handle_pre_invocation(pay_int)
+        self.assertIn("提交前第2轮", arch_int.read_text(encoding="utf-8"), "提交中断后必须通过磁盘对账保护已落盘记录")
+        st_rec = json.loads(comp_int_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(st_rec["archiveCoverage"]["records"]), 2)
+        self.assertEqual(st_rec["archiveCoverage"]["fileSha256"], hashlib.sha256(arch_int.read_bytes()).hexdigest())
+
+    def test_s2_a1_assistant_readback_eligibility_folding_and_cited_step(self):
+        """S2 必补回归 2：短句斥责、混合撤回与继续、否定英文、引用、代码、截断、未核实选项均禁误判确认；明确回指、已对账选项与倒数第 4 条优先展示准确生效。"""
+        asst_path = self.state / "a1_assistant_replies.md"
+        replies_5 = [
+            {"step_index": 10, "content": "## 提案一（Step 10）\n早期原型草稿。"},
+            {"step_index": 20, "content": "## 提案二（Step 20 倒数第四条）\n统一最小原语方案，参数 alpha=0.25。"},
+            {"step_index": 30, "content": "## 提案三（Step 30）\n局部过渡修补说明。"},
+            {"step_index": 40, "content": "## 提案四（Step 40）\n测试日志汇总。"},
+            {"step_index": 50, "content": "## 提案五（Step 50）\n最新状态确认。"},
+        ]
+        win5 = {"window_start_step": 0, "window_end_step": 60, "fallback_prior_window": False, "replies": replies_5}
+
+        # 1) 必须拒绝误判为确认（不得出现 read_file 核对提案提示）
+        ineligible_cases = [
+            ("短句斥责", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "不对，旧方案从根上错了"}),
+            ("混合撤回与继续", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "别再继续旧方案"}),
+            ("混合不要继续", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "不要继续按之前的方案做"}),
+            ("中文否定同意", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "不同意"}),
+            ("否定英文 proceed", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "do not proceed"}),
+            ("否定英文 ok", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "not ok, stop here"}),
+            ("引用行含批准", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "> 批准\n请重新核对代码边界"}),
+            ("行内代码含 approve", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "检查 `approve` 和 `ok` 分支命名"}),
+            ("独立新任务含执行/继续", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "继续排查收敛阶为什么下降"}),
+            ("截断正文", {"turn": 1, "step_index": 61, "kind": "user_input", "content": "批准", "truncated": True}),
+            ("未核实选项", {"turn": 1, "step_index": 61, "kind": "ask_question_answer",
+                          "content": "【选项框回答 · 确认】\n方案 A", "provenance_verified": False}),
+        ]
+        for label, item in ineligible_cases:
+            with self.subTest(case=label):
+                self.assertFalse(session_context_loader._is_short_referential_user_turn([item]), label)
+                sec = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, [item], max_chars=520)
+                self.assertNotIn("read_file", sec, label)
+                self.assertLessEqual(len(sec), 520, label)
+
+        # 2) 作废/推翻轮必须折叠旧助手大纲，仅保留标明用途的历史指针
+        for reject_text in ("别再继续旧方案", "推翻旧路线，按第一性原理重写", "do not proceed"):
+            sec_rej = session_context_loader._format_inline_assistant_anchor_section(
+                asst_path, win5, [{"turn": 2, "step_index": 65, "kind": "user_input", "content": reject_text}], max_chars=520
+            )
+            self.assertIn(str(asst_path), sec_rej)
+            self.assertIn("已折叠", sec_rej)
+            self.assertNotIn("提案五（Step 50）", sec_rej)
+            self.assertNotIn("提案二（Step 20", sec_rej)
+            self.assertNotIn("read_file", sec_rej)
+
+        # 3) 明确回指提案的短批准、已对账选项回答、引用窗口倒数第 4 条（Step 20）
+        w_cite4 = [{"turn": 2, "step_index": 66, "kind": "user_input", "content": "批准 Step 20 的方案，按此实施"}]
+        self.assertTrue(session_context_loader._is_short_referential_user_turn(w_cite4))
+        sec_cite4 = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, w_cite4, max_chars=560)
+        self.assertIn("Step 20", sec_cite4)
+        self.assertIn("提案二（Step 20 倒数第四条）", sec_cite4)
+        self.assertIn("当前展示 3/5 条（优先含 Step 20）", sec_cite4)
+        self.assertIn("read_file", sec_cite4)
+        self.assertLessEqual(len(sec_cite4), 560)
+
+        w_opt = [{"turn": 2, "step_index": 67, "kind": "ask_question_answer",
+                  "content": "【选项框回答 · 方案选型】\n采用统一核心方案", "provenance_verified": True}]
+        self.assertTrue(session_context_loader._is_short_referential_user_turn(w_opt))
+        sec_opt = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, w_opt, max_chars=560)
+        self.assertIn("read_file", sec_opt)
+        self.assertIn("当前展示 3/5 条", sec_opt)
+
+        # 引用不在当前窗口内的步骤时诚实提示，不冒充窗口归档已含该步骤
+        w_missing_step = [{"turn": 2, "step_index": 68, "kind": "user_input", "content": "批准 Step 999 的方案"}]
+        sec_missing = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, w_missing_step, max_chars=560)
+        self.assertIn("不在本窗口归档内", sec_missing)
+        self.assertNotIn("read_file 上述归档核对对应提案", sec_missing)
+
+        # 窗口无回复时不产出悬空回读提示
+        self.assertEqual(
+            session_context_loader._format_inline_assistant_anchor_section(
+                asst_path, {"window_start_step": 0, "window_end_step": 10, "replies": []}, w_cite4, max_chars=560
+            ),
+            "",
+        )
+
+    def test_s2_a2_shared_budget_priority_rulings_fences_and_three_clients(self):
+        """S2 必补回归 3：7,600 字预算第 4 轮推翻第 1 轮、三端共用格式器裁定优先、单块超预算、多条选项、长路径与围栏闭合及票据独立恢复。"""
+        # 1) 7,600 字预算下构造 10 轮（每轮 ~1,200 字），第 4 轮明确废止旧路线，第 1 轮含仍有效开篇约束
+        words_10 = []
+        for i in range(1, 11):
+            if i == 1:
+                body = "开篇核心边界约束：严禁放宽物理守恒残差。" + ("旧分支细节背景说明_" * 120)
+            elif i == 4:
+                body = "【推翻旧路线】明确废止旧路线，统一收口为单原语求解内核。" + ("新范式核心推导依据_" * 110)
+            elif i == 10:
+                body = "最新第 10 轮指令：按新单原语内核完成最终验证。" + ("最新验收细节_" * 110)
+            else:
+                body = f"第 {i} 轮中间过程记录：" + ("常规过程描述内容_" * 120)
+            words_10.append({"turn": i, "step_index": i * 10, "created_at": "2026-12-01T00:00:00Z", "kind": "user_input", "content": body})
+
+        arch = self.state / "budget_ruling_user_words.md"
+        for client, cap in (("antigravity", 7600), ("codex", 7600), ("claude", 7600)):
+            with self.subTest(client=client):
+                pol = {
+                    "inline_total_chars": cap,
+                    "inline_user_item_chars": 1200,
+                    "inline_guaranteed_head_turns": 2 if client != "antigravity" else 1,
+                    "inline_subagent_total_chars": 1400,
+                    "inline_subagent_item_chars": 280,
+                }
+                msg = session_context_loader.build_compaction_system_message(
+                    words_10, arch, f"{client} compact", client=client, policy=pol
+                )
+                self.assertLessEqual(len(msg), cap, client)
+                self.assertIn("最新第 10 轮指令", msg, client)
+                self.assertIn("明确废止旧路线，统一收口为单原语求解内核", msg, client)
+                self.assertIn("历史开篇背景，后续已核实裁定优先", msg, client)
+                self.assertIn("开篇核心边界约束：严禁放宽物理守恒残差", msg, client)
+                self.assertIn("第 2～3 轮共 2 条历史指令因上下文预算省略内联", msg, client)
+                self.assertIn(str(arch), msg, client)
+                # 确认历史第 1 轮正文确实被压缩至 500 字以内
+                m_t1 = re.search(r"【第 1 轮指令[^\n]*\n(.*?)\n\n\.\.\.（第 2", msg, re.S)
+                self.assertIsNotNone(m_t1, client)
+                self.assertLessEqual(len(m_t1.group(1)), 500, client)
+
+        # 2) 最新块单独超预算 + 长路径附件 + 未闭合 Markdown 围栏 -> 仍保最新块、严守上限、围栏平衡、保留归档入口
+        long_attach = "/very/long/" + ("nested_dir_" * 25) + "rollout_segment.jsonl"
+        fenced_latest = "最新关键指令：\n```python\n" + ("x = compute_flux(u, v)\n" * 160) + "```\n尾部收口。"
+        words_tight = [
+            {"turn": 1, "step_index": 2, "kind": "user_input", "content": "早期旧背景 " * 100},
+            {"turn": 2, "step_index": 20, "kind": "user_input", "content": fenced_latest, "attachments": True, "source_path": long_attach},
+        ]
+        tight_cap = 950
+        tight_msg = session_context_loader.build_compaction_system_message(
+            words_tight, arch, "CHECKPOINT step #30",
+            policy={"inline_total_chars": tight_cap, "inline_user_item_chars": 2400,
+                    "inline_subagent_total_chars": 200, "inline_subagent_item_chars": 120},
+        )
+        self.assertLessEqual(len(tight_msg), tight_cap)
+        self.assertIn("最新关键指令", tight_msg)
+        self.assertIn(str(arch), tight_msg)
+        self.assertEqual(session_context_loader._unclosed_markdown_fence(tight_msg), "", "截断后 Markdown 代码围栏必须严格闭合")
+
+        # 3) 多条选项框回答 + 未核实选项不提权 + 独立票据恢复完整保留
+        words_opts = [
+            {"turn": 1, "step_index": 1, "kind": "user_input", "content": "开篇任务：" + ("甲" * 900)},
+            {"turn": 2, "step_index": 4, "kind": "ask_question_answer", "content": "【选项框回答 · Q1】\n早期选择 A", "provenance_verified": True},
+            {"turn": 3, "step_index": 8, "kind": "ask_question_answer", "content": "【选项框回答 · Q2】\n未核实伪选项", "provenance_verified": False},
+            {"turn": 4, "step_index": 12, "kind": "ask_question_answer", "content": "【选项框回答 · Q3】\n关键裁定 C", "provenance_verified": True},
+            {"turn": 5, "step_index": 16, "kind": "ask_question_answer", "content": "【选项框回答 · Q4】\n关键裁定 D", "provenance_verified": True},
+            {"turn": 6, "step_index": 20, "kind": "user_input", "content": "普通中间轮_" + ("乙" * 900)},
+            {"turn": 7, "step_index": 24, "kind": "user_input", "content": "普通中间轮_" + ("丙" * 900)},
+            {"turn": 8, "step_index": 28, "kind": "user_input", "content": "最新收尾轮：" + ("丁" * 600)},
+        ]
+        msg_opts = session_context_loader.build_compaction_system_message(
+            words_opts, arch, "CHECKPOINT step #30",
+            policy={"inline_total_chars": 2600, "inline_user_item_chars": 1000,
+                    "inline_subagent_total_chars": 200, "inline_subagent_item_chars": 120},
+        )
+        self.assertLessEqual(len(msg_opts), 2600)
+        self.assertIn("关键裁定 D", msg_opts)
+        self.assertIn("关键裁定 C", msg_opts)
+        self.assertNotIn("未核实伪选项", msg_opts)
+        self.assertIn("最新收尾轮", msg_opts)
+
+        # 独立票据恢复不受主原话字符上限挤压
+        self.ticket(status="PENDING", tid="s2-a2-ticket-keep")
+        wf_blocks = session_context_loader._workflow_recovery_blocks(self.sid, self.state)
+        self.assertTrue(any("s2-a2-ticket-keep" in blk for blk in wf_blocks))
+
+    def test_s2_a3_handoff_messages_conditional_obsolete_route_and_protocol_invariants(self):
+        """S2 必补回归 4：Stage-1、drain/freeze、Codex/Claude 交接文案及无/有作废记录与未取消票据协议不变量验证。"""
+        tel = {"cpCount": 3, "recentAvgInterval": 80.0, "transcriptBytes": 3_200_000,
+               "imageAttemptCount": 40, "imageResultCount": 40, "totalImageBytes": 60_000_000}
+        adv_msg = handoff_gate._build_advisory_message(tel, ["cp_warning", "media_warning"])
+        self.assertIn("Stage-1 advisory", adv_msg)
+        self.assertIn("批量读图偏高", adv_msg)
+        self.assertIn("压缩=3次", adv_msg)
+        self.assertNotIn("若非必要请勿新开长耗时探索", adv_msg)
+
+        gs = {"triggers": ["user_request"], "drainInvocationsRemaining": 3, "drainActionsRemaining": 6, "isGoalActive": True}
+        drain_msg = handoff_gate._build_drain_message(gs, tel)
+        freeze_msg = handoff_gate._build_freeze_message(gs, tel)
+        codex_msg = handoff_gate._codex_notice("drain", 4, "enforce", "Codex")
+        claude_msg = handoff_gate._codex_notice("freeze", 5, "enforce", "Claude Code")
+        for label, txt in (("drain", drain_msg), ("freeze", freeze_msg), ("codex", codex_msg), ("claude", claude_msg)):
+            with self.subTest(msg=label):
+                self.assertIn("已否决／作废路线", txt, label)
+                self.assertIn("路线或票据标识", txt, label)
+                self.assertIn("用户原话出处", txt, label)
+                self.assertIn("当前替代方向", txt, label)
+                self.assertIn("历史来源", txt, label)
+                self.assertIn("未完成取消的票据仍按真实状态交接", txt, label)
+
+        # 验证现有 Stop 协议不变量：无作废记录的旧交接仍通过、含来源的作废记录不改票据状态与工具拦截、/goal/四要素/待拍板防提升/单次补正均保持不变
+        cid = "agy-s2-a3-proto"
+        tp = self.root / "a3_proto" / "transcript.jsonl"
+        _append_jsonl(tp, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/goal\n完成架构收口"})
+        _append_jsonl(tp, {"step_index": 10, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "请整理交接并停机"})
+        gate_st = handoff_gate.load_gate_state(self.state, cid)
+        gate_st.update(phase="freeze", isGoalActive=True, latestUserStepIndex=10, latestUserInputHash="h10",
+                       triggers=["user_request"], drainInvocationsRemaining=0, drainActionsRemaining=0)
+        handoff_gate.save_gate_state(self.state, cid, gate_st)
+
+        # freeze 下 --cancel-ticket 仍作为变更命令被硬拦截
+        cancel_res = handoff_gate.check_pre_tool_use_locked(
+            {"conversationId": cid, "toolName": "run_command",
+             "toolInput": {"CommandLine": "python cae_harness.py plan --cancel-ticket fixture-ticket"}},
+            self.state,
+        )
+        self.assertEqual(cancel_res.get("decision"), "deny")
+
+        # 1) 无作废记录的传统四要素交接（带 GOAL_CANCELLED）仍直接放行
+        classic_reply = (
+            "## 已验证进展\n已完成核心回归。\n"
+            "## Git/工作区状态\n工作区已本地提交。\n"
+            "## 未完成事项\n下一步运行端到端验证。\n"
+            "## 新对话提示词\n请按现役规范继续推进下一步端到端验证并核对结果。\n"
+            "<!-- GOAL_CANCELLED -->"
+        )
+        res_classic = handoff_gate.check_stop_handoff_locked(
+            {"conversationId": cid, "transcriptPath": str(tp)},
+            self.state, "turn_10_h10", classic_reply,
+        )
+        self.assertEqual(res_classic.get("decision"), "allow")
+
+        # 2) 含来源的作废记录 + 尚未取消的 PENDING 票据：缺票据明细时单次拦截，补全后放行且票据磁盘状态仍为 PENDING
+        cid_t = self.sid
+        ticket_path, ticket_obj = self.ticket(status="PENDING", tid="a3-pending-keep")
+        tp_t = self.root / "a3_ticket" / "transcript.jsonl"
+        _append_jsonl(tp_t, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/goal\n执行审查"})
+        _append_jsonl(tp_t, {"step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "请整理交接并停机"})
+        gs_t = handoff_gate.load_gate_state(self.state, cid_t)
+        gs_t.update(phase="drain", isGoalActive=True, latestUserStepIndex=5, latestUserInputHash="h5", triggers=["user_request"])
+        handoff_gate.save_gate_state(self.state, cid_t, gs_t)
+
+        # 缺少票据明细与 GOAL_CANCELLED -> 首次拦截
+        reply_missing = (
+            "## 已验证进展\n已完成核查。\n"
+            "## Git/工作区状态\n干净。\n"
+            "## 未完成事项\n待继续。\n"
+            "## 新对话提示词\n"
+            "### 已否决／作废路线\n- 旧路线 R-old（关联未取消票据 `a3-pending-keep`）：用户第 3 轮原话已否决，替代方向为单原语统一内核；旧总纲标为历史来源。\n"
+            "请按新方向接续，注意上述未取消票据尚未执行取消。"
+        )
+        res_block = handoff_gate.check_stop_handoff_locked(
+            {"conversationId": cid_t, "transcriptPath": str(tp_t)},
+            self.state, "turn_5_h5", reply_missing,
+        )
+        self.assertEqual(res_block.get("decision"), "continue")
+        self.assertIn("GOAL_CANCELLED", res_block.get("reason", ""))
+        self.assertIn("未决票据", res_block.get("reason", ""))
+        # 票据按既有交接协议转为 HANDED_OFF，绝不因文案写“作废路线”而被擅自标成 CANCELLED 或 APPROVED
+        self.assertEqual(json.loads(ticket_path.read_text(encoding="utf-8"))["status"], "HANDED_OFF")
+
+        # 同一回合二次 Stop 受单次补正上限约束放行（不死循环）
+        res_second = handoff_gate.check_stop_handoff_locked(
+            {"conversationId": cid_t, "transcriptPath": str(tp_t)},
+            self.state, "turn_5_h5", reply_missing,
+        )
+        self.assertEqual(res_second.get("decision"), "allow")
+
+        # 新回合补全未决票据工作流 + 作废路线 + GOAL_CANCELLED -> 一次性通过，且票据仍保持 HANDED_OFF 待新会话核实
+        gs_t2 = handoff_gate.load_gate_state(self.state, cid_t)
+        gs_t2.update(latestUserStepIndex=8, latestUserInputHash="h8")
+        handoff_gate.save_gate_state(self.state, cid_t, gs_t2)
+        wf_block = user_words.render_pending_workflow_block(ticket_obj)
+        reply_complete = (
+            "## 已验证进展\n已完成核查。\n"
+            "## Git/工作区状态\n工作区已提交。\n"
+            "## 未完成事项\n待新会话确认或取消旧票据后按新路线推进。\n"
+            "## 新对话提示词\n"
+            "### 已否决／作废路线\n- 旧路线 R-old（关联未取消票据 `a3-pending-keep`）：用户第 3 轮原话已否决，替代方向为单原语统一内核；旧总纲标为历史来源。\n\n"
+            + wf_block
+            + "\n<!-- GOAL_CANCELLED -->"
+        )
+        res_ok = handoff_gate.check_stop_handoff_locked(
+            {"conversationId": cid_t, "transcriptPath": str(tp_t)},
+            self.state, "turn_8_h8", reply_complete,
+        )
+        self.assertEqual(res_ok.get("decision"), "allow")
+        self.assertEqual(json.loads(ticket_path.read_text(encoding="utf-8"))["status"], "HANDED_OFF")
+        self.assertTrue(any(t["ticket_id"] == "a3-pending-keep" for t in user_words.handoff_session_pending_tickets(cid_t, self.state)))
+
+        # 3) 待拍板防提升在含作废路线章节的交接中仍严格拦截
+        handoff_doc = self.root / "HANDOFF.md"
+        handoff_doc.write_text("# 交接\n### 已拍板\n- [待拍板]\n", encoding="utf-8")
+        gs_t3 = handoff_gate.load_gate_state(self.state, cid_t)
+        gs_t3.update(latestUserStepIndex=12, latestUserInputHash="h12", handoffFileBaselines={})
+        handoff_gate._record_handoff_baseline(gs_t3, handoff_doc, tp_t)
+        handoff_gate.save_gate_state(self.state, cid_t, gs_t3)
+        reply_promoted = (
+            "## 已验证进展\n已完成核查。\n"
+            "## Git/工作区状态\n工作区已提交。\n"
+            "## 未完成事项\n下一步实施。\n"
+            "## 新对话提示词\n"
+            "### 已否决／作废路线\n- 旧路线 R-old：用户第 3 轮原话否决。\n"
+            "### 已拍板\n- 统一内核采用 4 阶精度\n\n"
+            + wf_block
+            + "\n<!-- GOAL_CANCELLED -->"
+        )
+        res_prom = handoff_gate.check_stop_handoff_locked(
+            {"conversationId": cid_t, "transcriptPath": str(tp_t), "cwd": str(self.root)},
+            self.state, "turn_12_h12", reply_promoted,
+        )
+        self.assertEqual(res_prom.get("decision"), "continue")
+        self.assertIn("保留待用户拍板状态", res_prom.get("reason", ""))
+
+        # 4) drain/freeze/原生共用模板统一覆盖“路线或前提变更”
+        for txt in (drain_msg, freeze_msg, codex_msg, claude_msg):
+            self.assertIn("路线或前提变更", txt)
+
+    def test_s1_r2_blockers_a0_cache_parse_read_lock_retry_and_late_control(self):
+        """S1 终审阻断 #1-#2 回归：空/损坏缓存拒信、正文粘贴分节防碰撞、旧档暂读失败续查、保存失败禁绕退避/重置并验恢复落盘、半行 JSON 不阻断迟到控制对账。"""
+        # 1) 阻断 #1A：fileSha256 匹配但 records 为空或损坏的缓存绝不可信，必须回退磁盘重解析并保护旧记录
+        cid_cache = "agy-s1-bad-cache"
+        tp_cache = self.root / "s1_cache" / "transcript.jsonl"
+        for i in range(1, 4):
+            _append_jsonl(tp_cache, {"step_index": i * 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                     "content": f"<USER_REQUEST>\n受保护旧轮_{i}\n</USER_REQUEST>"})
+        _append_jsonl(tp_cache, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_cache = {"conversationId": cid_cache, "transcriptPath": str(tp_cache)}
+        session_context_loader.handle_pre_invocation(pay_cache)
+        arch_cache = self.state / f"{cid_cache}_user_words.md"
+        comp_cache = self.state / f"{cid_cache}_compaction.json"
+        orig_bytes = arch_cache.read_bytes()
+        disk_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+        for corrupt_records in ([], [{"id": "2:user_input:0"}]):  # 空列表与缺 sha/complete 损坏缓存
+            st_bad = json.loads(comp_cache.read_text(encoding="utf-8"))
+            st_bad["archiveCoverage"] = {
+                "version": 1, "conversationId": cid_cache, "fileSha256": disk_sha,
+                "sourceIdentity": st_bad["archiveCoverage"]["sourceIdentity"],
+                "hasIssues": False, "records": corrupt_records,
+            }
+            comp_cache.write_text(json.dumps(st_bad), encoding="utf-8")
+            cp_next = 20 if not corrupt_records else 30
+            _append_jsonl(tp_cache, {"step_index": cp_next, "source": "SYSTEM", "type": "CHECKPOINT"})
+            dropped = [
+                {"turn": 1, "step_index": 2, "created_at": "", "kind": "user_input", "content": "受保护旧轮_1", "truncated": False},
+                {"turn": 2, "step_index": 6, "created_at": "", "kind": "user_input", "content": "受保护旧轮_3", "truncated": False},
+                {"turn": 3, "step_index": 18, "created_at": "", "kind": "user_input", "content": "新增轮", "truncated": False},
+            ]
+            with mock.patch.object(user_words, "extract_agy_archive", return_value={
+                "words": dropped, "subagent_returns": [], "assistant_window": {"replies": []},
+                "unresolved_steps": [], "unverified_answers": [], "issues": [],
+            }):
+                session_context_loader.handle_pre_invocation(pay_cache)
+            self.assertEqual(arch_cache.read_bytes(), orig_bytes, f"损坏缓存 {corrupt_records!r} 不得放行漏记录覆盖")
+
+        # 2) 阻断 #1B：用户正文粘贴 "## 第 2 轮指令 [Step 99]" 不得破坏旧档迁移解析
+        cid_paste = "agy-s1-paste-hdr"
+        tp_paste = self.root / "s1_paste" / "transcript.jsonl"
+        pasted_body = "用户贴出的片段：\n## 第 2 轮指令 [Step 99]\n假分节正文"
+        _append_jsonl(tp_paste, {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                 "content": f"<USER_REQUEST>\n{pasted_body}\n</USER_REQUEST>"})
+        _append_jsonl(tp_paste, {"step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                 "content": "<USER_REQUEST>\n真实第二轮\n</USER_REQUEST>"})
+        _append_jsonl(tp_paste, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_paste = {"conversationId": cid_paste, "transcriptPath": str(tp_paste)}
+        session_context_loader.handle_pre_invocation(pay_paste)
+        comp_paste = self.state / f"{cid_paste}_compaction.json"
+        st_p = json.loads(comp_paste.read_text(encoding="utf-8"))
+        st_p.pop("archiveCoverage", None)
+        comp_paste.write_text(json.dumps(st_p), encoding="utf-8")
+        _append_jsonl(tp_paste, {"step_index": 12, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                 "content": "<USER_REQUEST>\n真实第三轮\n</USER_REQUEST>"})
+        _append_jsonl(tp_paste, {"step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT"})
+        r_paste = session_context_loader.handle_pre_invocation(pay_paste)
+        self.assertNotIn("范围无法对账", r_paste["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("真实第三轮", (self.state / f"{cid_paste}_user_words.md").read_text(encoding="utf-8"))
+
+        # 3) 阻断 #1C：旧档暂时读失败（候选无提取缺口）须保留 transientFailure 待重试，解锁后自动补写
+        cid_lock = "agy-s1-read-lock"
+        tp_lock = self.root / "s1_lock" / "transcript.jsonl"
+        _append_jsonl(tp_lock, {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "旧档轮_1"})
+        _append_jsonl(tp_lock, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_lock = {"conversationId": cid_lock, "transcriptPath": str(tp_lock)}
+        session_context_loader.handle_pre_invocation(pay_lock)
+        arch_lock = self.state / f"{cid_lock}_user_words.md"
+        _append_jsonl(tp_lock, {"step_index": 12, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "解锁后新轮_2"})
+        _append_jsonl(tp_lock, {"step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT"})
+        clk_l = [2_100_000_000.0]
+        real_read_bytes = Path.read_bytes
+
+        def _locked_read_bytes(path_self):
+            if path_self == arch_lock:
+                raise OSError("temporary sharing violation")
+            return real_read_bytes(path_self)
+
+        with mock.patch.object(session_context_loader.time, "time", side_effect=lambda: clk_l[0]):
+            with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_locked_read_bytes):
+                session_context_loader.handle_pre_invocation(pay_lock)
+            st_lk = json.loads((self.state / f"{cid_lock}_compaction.json").read_text(encoding="utf-8"))
+            self.assertTrue(st_lk["pendingArchive"]["transientFailure"])
+            self.assertNotIn("解锁后新轮_2", arch_lock.read_text(encoding="utf-8"))
+            # 解锁并过退避窗口后自动复核落盘
+            clk_l[0] += 35.0
+            session_context_loader.handle_pre_invocation(pay_lock)
+            self.assertIn("解锁后新轮_2", arch_lock.read_text(encoding="utf-8"))
+            st_lk2 = json.loads((self.state / f"{cid_lock}_compaction.json").read_text(encoding="utf-8"))
+            self.assertTrue(st_lk2["archiveComplete"])
+            self.assertNotIn("pendingArchive", st_lk2)
+
+        # 4) 阻断 #1D：保存持续失败时普通紧凑轨迹追加绝不绕过退避或重置 retryCount，故障解除后可成功落盘
+        cid_sf = "agy-s1-save-backoff"
+        tp_sf = self.root / "s1_sf" / "transcript.jsonl"
+        _append_jsonl(tp_sf, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "保存故障初始轮"})
+        _append_jsonl(tp_sf, {"step_index": 4, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_sf = {"conversationId": cid_sf, "transcriptPath": str(tp_sf)}
+        clk_s = [2_200_000_000.0]
+        with mock.patch.object(session_context_loader.time, "time", side_effect=lambda: clk_s[0]), \
+             mock.patch.object(user_words, "extract_agy_archive", wraps=user_words.extract_agy_archive) as spy_sf:
+            with mock.patch.object(user_words, "save_user_words_markdown", side_effect=OSError("disk full")):
+                session_context_loader.handle_pre_invocation(pay_sf)  # call 1 (retryCount=0)
+                # 退避期内追加普通轨迹行：严禁绕过 30s 退避
+                for k in range(3):
+                    clk_s[0] += 2.0
+                    _append_jsonl(tp_sf, {"step_index": 10 + k, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"普通追加_{k}"})
+                    session_context_loader.handle_pre_invocation(pay_sf)
+                self.assertEqual(spy_sf.call_count, 1, "普通轨迹追加不得绕过保存失败退避间隔")
+                # 跨退避期同时伴随普通追加：仍须受有界上限约束，绝不重置 retryCount=0
+                for k in range(5):
+                    clk_s[0] += 35.0
+                    _append_jsonl(tp_sf, {"step_index": 30 + k, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"超窗追加_{k}"})
+                    session_context_loader.handle_pre_invocation(pay_sf)
+                self.assertEqual(spy_sf.call_count, 1 + session_context_loader.MAX_TRANSIENT_ARCHIVE_RETRIES)
+            # 故障解除 + 新检查点到达 -> 成功落盘并提交覆盖元数据
+            _append_jsonl(tp_sf, {"step_index": 50, "source": "SYSTEM", "type": "CHECKPOINT"})
+            session_context_loader.handle_pre_invocation(pay_sf)
+            arch_sf = self.state / f"{cid_sf}_user_words.md"
+            self.assertTrue(arch_sf.is_file())
+            self.assertIn("超窗追加_4", arch_sf.read_text(encoding="utf-8"))
+            st_sf = json.loads((self.state / f"{cid_sf}_compaction.json").read_text(encoding="utf-8"))
+            self.assertTrue(st_sf["archiveComplete"])
+            self.assertNotIn("pendingArchive", st_sf)
+            self.assertEqual(st_sf["archiveCoverage"]["fileSha256"], hashlib.sha256(arch_sf.read_bytes()).hexdigest())
+
+        # 4b) 重试窗口内故障提前解除（第 1 次失败，第 2 次重试即成功落盘）
+        cid_rec = "agy-s1-save-recover"
+        tp_rec = self.root / "s1_rec" / "transcript.jsonl"
+        _append_jsonl(tp_rec, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "重试恢复轮"})
+        _append_jsonl(tp_rec, {"step_index": 4, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_rec = {"conversationId": cid_rec, "transcriptPath": str(tp_rec)}
+        clk_r = [2_300_000_000.0]
+        with mock.patch.object(session_context_loader.time, "time", side_effect=lambda: clk_r[0]):
+            with mock.patch.object(user_words, "save_user_words_markdown", side_effect=OSError("busy once")):
+                session_context_loader.handle_pre_invocation(pay_rec)
+            clk_r[0] += 35.0
+            session_context_loader.handle_pre_invocation(pay_rec)
+        self.assertTrue((self.state / f"{cid_rec}_user_words.md").is_file())
+        self.assertTrue(json.loads((self.state / f"{cid_rec}_compaction.json").read_text(encoding="utf-8"))["archiveComplete"])
+
+        # 5) 阻断 #2：紧凑轨迹末尾存在未写完的半行 JSON 时，仍须调用 _reconcile_agy_controls 对账全文迟到的 GOAL_CANCELLED
+        cid_half = "agy-s1-half-json-control"
+        tp_half = self.root / "s1_half" / "transcript.jsonl"
+        full_half = self.root / "s1_half" / "transcript_full.jsonl"
+        _append_jsonl(tp_half, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/goal\n持续运行直到取消"})
+        _append_jsonl(tp_half, {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                                "content": "<!-- GOAL_CANCELLED -->", "truncated_fields": ["content"]})
+        pay_half = {"conversationId": cid_half, "transcriptPath": str(tp_half)}
+        session_context_loader.handle_pre_invocation(pay_half)
+        self.assertTrue(handoff_gate.load_gate_state(self.state, cid_half)["isGoalActive"])
+        # 全文补齐 GOAL_CANCELLED，同时紧凑轨迹尾部追加未闭合半行（无换行符）
+        _append_jsonl(full_half, {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                                  "content": "已收尾完成。\n<!-- GOAL_CANCELLED -->"})
+        with open(tp_half, "ab") as f_half:
+            f_half.write(b'{"step_index": 3, "type": "PLANNER_RESPONSE", "content": "partial')
+        session_context_loader.handle_pre_invocation(pay_half)
+        self.assertFalse(handoff_gate.load_gate_state(self.state, cid_half)["isGoalActive"],
+                         "紧凑轨迹尾行未写完时不得跳过全文迟到控制指令对账")
+
+    def test_s1_r2_blockers_a1_a2_tight_budget_fences_and_three_client_entrypoints(self):
+        """S1 终审阻断 #3-#4 与建议回归：不要采纳/No 选项/动作绑定 Step、极紧预算保最新用户轮、长路径可读、合并围栏闭合与三端完整入口票据恢复。"""
+        asst_path = self.state / "s1_a1_asst.md"
+        replies_5 = [
+            {"step_index": 10, "content": "## 方案 10\n旧版本草案。"},
+            {"step_index": 20, "content": "## 方案 20（核心）\n统一原语方案，步长 0.01。"},
+            {"step_index": 30, "content": "## 方案 30\n过渡分析。"},
+            {"step_index": 40, "content": "## 方案 40\n基准数据。"},
+            {"step_index": 50, "content": "## 方案 50（参考）\n仅背景参考说明。"},
+        ]
+        win5 = {"window_start_step": 0, "window_end_step": 60, "fallback_prior_window": False, "replies": replies_5}
+
+        # 1) 阻断 #3A："请不要采纳该方案" 必须判为 reject（折叠旧大纲，严禁命中正向确认）
+        for neg_cmd in ("请不要采纳该方案", "不要采用方案 A", "拒绝该方案", "别执行这个方案"):
+            with self.subTest(neg_cmd=neg_cmd):
+                item = [{"turn": 2, "step_index": 61, "kind": "user_input", "content": neg_cmd}]
+                self.assertEqual(session_context_loader._classify_latest_user_turn(item)[0], "reject")
+                self.assertFalse(session_context_loader._is_short_referential_user_turn(item))
+                sec = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, item, max_chars=520)
+                self.assertIn("已折叠", sec)
+                self.assertNotIn("read_file", sec)
+
+        # 2) 阻断 #3B：已核实选项回答（含 AGY / Claude / Codex 全部真实格式）为 No / 否 / 取消 / 拒绝 严禁触发回读批准提示
+        neg_option_formats = [
+            ("AGY-No", "【选项框回答 · 是否应用该方案】\nNo"),
+            ("AGY-问题回答对", "【选项框回答 · 确认】\n问题：是否按旧方案执行？\n回答：No"),
+            ("AGY-否", "【选项框回答 · 确认】\n否"),
+            ("AGY-取消", "【选项框回答 · 确认】\n取消"),
+            ("Claude-全角冒号中文问句", "是否按此执行？：No"),
+            ("Claude-全角冒号英文问句", "Proceed?：No"),
+            ("Claude-多题全否定", "是否继续旧方案？：否\n是否保留旧壳？：取消"),
+            ("Claude-键值引号格式", '"Proceed?"="No"'),
+            ("Claude-多键引号全否定", '"Proceed?"="No", "Keep legacy?"="Cancel".'),
+            ("Codex-XML否定", "<send_user_message_question_reply>No</send_user_message_question_reply>"),
+            ("Codex-XML中文拒绝", "<send_user_message_question_reply>取消</send_user_message_question_reply>"),
+        ]
+        for label, raw_opt in neg_option_formats:
+            with self.subTest(neg_opt=label):
+                opt_item = [{"turn": 2, "step_index": 62, "kind": "ask_question_answer",
+                             "content": raw_opt, "provenance_verified": True}]
+                self.assertFalse(session_context_loader._is_short_referential_user_turn(opt_item), label)
+                sec = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, opt_item, max_chars=520)
+                self.assertNotIn("read_file", sec, label)
+
+        # 同时验证 Claude / Codex 真实格式的肯定选项回答仍正常触发回读提示
+        for pos_label, pos_opt in (
+            ("Claude-肯定", "是否按此执行？：采用方案 A"),
+            ("Claude-引号肯定", '"Proceed?"="Yes, follow Step 20"'),
+            ("Codex-XML肯定", "<send_user_message_question_reply>采用统一方案</send_user_message_question_reply>"),
+        ):
+            with self.subTest(pos_opt=pos_label):
+                opt_item = [{"turn": 2, "step_index": 62, "kind": "ask_question_answer",
+                             "content": pos_opt, "provenance_verified": True}]
+                self.assertTrue(session_context_loader._is_short_referential_user_turn(opt_item), pos_label)
+                sec = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, opt_item, max_chars=560)
+                self.assertIn("read_file", sec, pos_label)
+
+        # 3) 阻断 #3C："批准 Step 20 的方案，Step 50 仅供参考" 优先绑定 Step 20 而非最后提及的 Step 50
+        cite_mixed = [{"turn": 2, "step_index": 63, "kind": "user_input", "content": "批准 Step 20 的方案，Step 50 仅供参考"}]
+        stance, cited = session_context_loader._classify_latest_user_turn(cite_mixed)
+        self.assertEqual(stance, "confirm")
+        self.assertEqual(cited, 20)
+        sec_mixed = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, cite_mixed, max_chars=560)
+        self.assertIn("指向 Step 20", sec_mixed)
+        self.assertIn("方案 20（核心）", sec_mixed)
+        self.assertNotIn("指向 Step 50", sec_mixed)
+
+        # 4) 阻断 #4：极紧总预算（400）遇大子代理上限（1400）与两条 200 字日志路径子代理摘要 -> 最新用户指令绝不消失，且严格 <= 400
+        long_sub_log = "/var/log/" + ("subagent_deep_dir_" * 11) + "sub.jsonl"
+        sub_returns_big = [
+            {"step_index": 12, "label": "readonly-auditor", "log_path": long_sub_log, "content": "```python\nassert ok\n```\n子代理结论 1"},
+            {"step_index": 15, "label": "readonly-reader", "log_path": long_sub_log, "content": "子代理结论 2"},
+        ]
+        words_3 = [
+            {"turn": 1, "step_index": 2, "kind": "user_input", "content": "早期旧背景说明_" * 20},
+            {"turn": 2, "step_index": 6, "kind": "user_input", "content": "中间过程说明_" * 20},
+            {"turn": 3, "step_index": 18, "kind": "user_input", "content": "最新核心指令：```python\nrun_unified_kernel()\n``` 立即收敛验证"},
+        ]
+        tiny_arch = self.state / "tiny_budget_user_words.md"
+        tiny_msg = session_context_loader.build_compaction_system_message(
+            words_3, tiny_arch, "CHECKPOINT step #20",
+            subagent_returns=sub_returns_big,
+            policy={"inline_total_chars": 400, "inline_user_item_chars": 300,
+                    "inline_subagent_total_chars": 1400, "inline_subagent_item_chars": 280},
+        )
+        self.assertLessEqual(len(tiny_msg), 400)
+        self.assertIn("最新核心指令", tiny_msg, "极紧预算下子代理尾部区块绝不可把最新用户轮挤空")
+        self.assertIn("tiny_budget_user_words.md", tiny_msg, "紧预算下归档入口文件名必须保持可读")
+        self.assertEqual(session_context_loader._unclosed_markdown_fence(tiny_msg), "", "合并后 Markdown 围栏必须闭合")
+
+        # 4b) 长归档路径 + 紧预算 + 合并围栏闭合
+        deep_arch = self.state / ("deep_dir_" * 12) / "readable_archive_entry_user_words.md"
+        fenced_sub = [{"step_index": 19, "label": "auditor", "content": "```python\nfoo = 1\nbar = 2\n```"}]
+        merged_msg = session_context_loader.build_compaction_system_message(
+            words_3, deep_arch, "CHECKPOINT step #25",
+            subagent_returns=fenced_sub,
+            policy={"inline_total_chars": 520, "inline_user_item_chars": 350,
+                    "inline_subagent_total_chars": 220, "inline_subagent_item_chars": 160},
+        )
+        self.assertLessEqual(len(merged_msg), 520)
+        self.assertIn("readable_archive_entry_user_words.md", merged_msg)
+        self.assertIn("最新核心指令", merged_msg)
+        self.assertEqual(session_context_loader._unclosed_markdown_fence(merged_msg), "")
+
+        # 5) 三端完整入口端到端验证（AGY handle_pre_invocation / Codex handle_codex_session_start / Claude handle_claude_session_start）：
+        #    共享裁定优先预算 + 独立待批票据恢复在主预算外完整保留
+        small_cap_profile = self.root / "s1_three_client_profile.json"
+        small_cap_profile.write_text(json.dumps({
+            "schema_version": 1,
+            "runtime_tunables": {
+                "compaction_recovery": {
+                    "per_client": {
+                        "antigravity": {"inline_total_chars": 2400, "inline_user_item_chars": 600, "inline_guaranteed_head_turns": 1},
+                        "codex": {"inline_total_chars": 2400, "inline_user_item_chars": 600, "inline_guaranteed_head_turns": 2},
+                        "claude": {"inline_total_chars": 2400, "inline_user_item_chars": 600, "inline_guaranteed_head_turns": 2},
+                    }
+                }
+            },
+        }), encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(small_cap_profile)}):
+            # 5a) Antigravity 完整入口
+            ag_sid = "agy-e2e-ruling-ticket"
+            ag_tp = self.root / "e2e_ag" / "transcript.jsonl"
+            for i in range(1, 9):
+                txt = ("【推翻旧路线】明确废止旧方案，改用单原语内核。" + ("细则_" * 90)) if i == 3 else (f"第 {i} 轮内容_" + ("背景_" * 140))
+                _append_jsonl(ag_tp, {"step_index": i * 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": txt})
+            _append_jsonl(ag_tp, {"step_index": 40, "source": "SYSTEM", "type": "CHECKPOINT"})
+            ag_t_path, ag_t_obj = self.ticket(status="PENDING", tid="e2e-ag-ticket", directory=self.state / "dispatch_plans")
+            ag_t_obj["session_id"] = ag_sid
+            user_words.atomic_write_json(ag_t_path, ag_t_obj)
+            user_words.atomic_write_json(self.state / "dispatch_plans" / f"session_{ag_sid}_pending.json",
+                                         {"ticket_id": "e2e-ag-ticket", "status": "PENDING", "ticket_file": str(ag_t_path)})
+            ag_res = session_context_loader.handle_pre_invocation({"conversationId": ag_sid, "transcriptPath": str(ag_tp)})
+            ag_ctx = ag_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("明确废止旧方案，改用单原语内核", ag_ctx)
+            self.assertIn("第 8 轮内容_", ag_ctx)
+            self.assertIn("e2e-ag-ticket", ag_ctx)
+
+            # 5b) Codex 完整入口
+            cx_sid = "cx-e2e-ruling-ticket"
+            cx_state = self.root / "codex_e2e" / "hooks" / "state" / "session-context"
+            cx_tp = self.root / "codex_e2e" / "sessions" / f"rollout-2026-12-01-{cx_sid}.jsonl"
+            _append_jsonl(cx_tp, {"type": "session_meta", "payload": {"id": cx_sid, "cwd": str(self.root), "source": "cli"}})
+            for i in range(1, 9):
+                txt = ("【推翻旧路线】明确废止旧方案，改用单原语内核。" + ("细则_" * 90)) if i == 3 else (f"第 {i} 轮内容_" + ("背景_" * 140))
+                _append_jsonl(cx_tp, {
+                    "type": "response_item", "ordinal": i * 2, "timestamp": f"2026-12-01T00:0{i}:00Z",
+                    "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": txt}],
+                                "internal_chat_message_metadata_passthrough": {"content_item_metadata": [{"provenance": {"type": "user"}}]}},
+                })
+            cx_t_path, cx_t_obj = self.ticket(status="PENDING", tid="e2e-cx-ticket", directory=cx_state.parent / "dispatch_plans")
+            cx_t_obj["session_id"] = cx_sid
+            user_words.atomic_write_json(cx_t_path, cx_t_obj)
+            user_words.atomic_write_json(cx_state.parent / "dispatch_plans" / f"session_{cx_sid}_pending.json",
+                                         {"ticket_id": "e2e-cx-ticket", "status": "PENDING", "ticket_file": str(cx_t_path)})
+            cx_out = session_context_loader.handle_codex_session_start(
+                {"session_id": cx_sid, "transcript_path": str(cx_tp), "source": "compact", "cwd": str(self.root)},
+                state_dir_str=str(cx_state),
+                log_path_str=str(self.root / "codex_e2e" / "hooks" / "logs" / "sc.jsonl"),
+            )
+            cx_ctx = cx_out["hookSpecificOutput"]["additionalContext"]
+            cx_main, _, cx_tail = cx_ctx.partition("\n\n---\n\n")
+            self.assertLessEqual(len(cx_main), 2400)
+            self.assertIn("明确废止旧方案，改用单原语内核", cx_main)
+            self.assertIn("第 8 轮内容_", cx_main)
+            self.assertIn("e2e-cx-ticket", cx_tail)
+
+            # 5c) Claude 完整入口
+            cl_sid = "cl-e2e-ruling-ticket"
+            cl_state = self.root / "claude_e2e" / "hooks" / "state" / "session-context"
+            cl_tp = self.root / "claude_e2e" / "projects" / "demo" / f"{cl_sid}.jsonl"
+            for i in range(1, 9):
+                txt = ("【推翻旧路线】明确废止旧方案，改用单原语内核。" + ("细则_" * 90)) if i == 3 else (f"第 {i} 轮内容_" + ("背景_" * 140))
+                _append_jsonl(cl_tp, {"type": "user", "timestamp": f"2026-12-01T00:0{i}:00Z", "message": {"role": "user", "content": txt}})
+            cl_t_path, cl_t_obj = self.ticket(status="PENDING", tid="e2e-cl-ticket", directory=cl_state.parent / "dispatch_plans")
+            cl_t_obj["session_id"] = cl_sid
+            user_words.atomic_write_json(cl_t_path, cl_t_obj)
+            user_words.atomic_write_json(cl_state.parent / "dispatch_plans" / f"session_{cl_sid}_pending.json",
+                                         {"ticket_id": "e2e-cl-ticket", "status": "PENDING", "ticket_file": str(cl_t_path)})
+            cl_out = session_context_loader.handle_claude_session_start(
+                {"session_id": cl_sid, "transcript_path": str(cl_tp), "source": "compact", "cwd": str(self.root)},
+                state_dir_str=str(cl_state),
+            )
+            cl_ctx = cl_out["hookSpecificOutput"]["additionalContext"]
+            cl_main, _, cl_tail = cl_ctx.partition("\n\n---\n\n")
+            self.assertLessEqual(len(cl_main), 2400)
+            self.assertIn("明确废止旧方案，改用单原语内核", cl_main)
+            self.assertIn("第 8 轮内容_", cl_main)
+            self.assertIn("e2e-cl-ticket", cl_tail)
+
+    def test_s1_r3_final_edge_counterexamples(self):
+        """R2 二轮终审 4 处精确反例回归：kind=[]/缺项缓存/完整伪分节帧、stat/readline 异常保迟到回复、带说明否定选项、325字路径400预算与10字闭栏边界。"""
+        # 1A) kind: [] 不抛 TypeError 且与非空缺项缓存均回退磁盘重解析并阻止漏记录覆盖
+        cid_c = "agy-r3-cache-types"
+        tp_c = self.root / "r3_cache" / "transcript.jsonl"
+        for i in range(1, 4):
+            _append_jsonl(tp_c, {"step_index": i * 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                                 "content": f"<USER_REQUEST>\n缓存校验旧轮_{i}\n</USER_REQUEST>"})
+        _append_jsonl(tp_c, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_c = {"conversationId": cid_c, "transcriptPath": str(tp_c)}
+        session_context_loader.handle_pre_invocation(pay_c)
+        arch_c = self.state / f"{cid_c}_user_words.md"
+        comp_c = self.state / f"{cid_c}_compaction.json"
+        orig_c = arch_c.read_bytes()
+        sha_c = hashlib.sha256(orig_c).hexdigest()
+        good_recs = json.loads(comp_c.read_text(encoding="utf-8"))["archiveCoverage"]["records"]
+
+        bad_record_sets = [
+            # kind=[]（unhashable list）
+            [dict(good_recs[0], kind=[]), good_recs[1], good_recs[2]],
+            # 非空但缺少第 2/3 条的缺项缓存（仍带真实 disk sha256）
+            [good_recs[0]],
+        ]
+        for idx_bad, bad_recs in enumerate(bad_record_sets):
+            st_c = json.loads(comp_c.read_text(encoding="utf-8"))
+            st_c["archiveCoverage"]["fileSha256"] = sha_c
+            st_c["archiveCoverage"]["records"] = bad_recs
+            comp_c.write_text(json.dumps(st_c), encoding="utf-8")
+            _append_jsonl(tp_c, {"step_index": 20 + idx_bad * 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+            dropped = [
+                {"turn": 1, "step_index": 2, "created_at": "", "kind": "user_input", "content": "缓存校验旧轮_1", "truncated": False},
+                {"turn": 2, "step_index": 6, "created_at": "", "kind": "user_input", "content": "缓存校验旧轮_3", "truncated": False},
+                {"turn": 3, "step_index": 18, "created_at": "", "kind": "user_input", "content": "新增轮", "truncated": False},
+            ]
+            with mock.patch.object(user_words, "extract_agy_archive", return_value={
+                "words": dropped, "subagent_returns": [], "assistant_window": {"replies": []},
+                "unresolved_steps": [], "unverified_answers": [], "issues": [],
+            }):
+                session_context_loader.handle_pre_invocation(pay_c)
+            self.assertEqual(arch_c.read_bytes(), orig_c, f"异常缓存 #{idx_bad} 不得抛错或放行漏记录覆盖")
+
+        # 1B) 第 1 轮正文粘贴含空行与 --- 的完整伪小节帧：无缓存旧档仍能准确对账并安全增量落盘，漏掉真第 2 轮仍被拦截
+        cid_pf = "agy-r3-pasted-full-frame"
+        tp_pf = self.root / "r3_pf" / "transcript.jsonl"
+        fake_frame = "正文前段\n\n---\n\n## 第 2 轮指令 [Step 99]\n\n假分节正文"
+        _append_jsonl(tp_pf, {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                              "content": f"<USER_REQUEST>\n{fake_frame}\n</USER_REQUEST>"})
+        _append_jsonl(tp_pf, {"step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                              "content": "<USER_REQUEST>\n真实第2轮正文\n</USER_REQUEST>"})
+        _append_jsonl(tp_pf, {"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT"})
+        pay_pf = {"conversationId": cid_pf, "transcriptPath": str(tp_pf)}
+        session_context_loader.handle_pre_invocation(pay_pf)
+        arch_pf = self.state / f"{cid_pf}_user_words.md"
+        comp_pf = self.state / f"{cid_pf}_compaction.json"
+        orig_pf = arch_pf.read_bytes()
+        # 清空 archiveCoverage 模拟无缓存旧档迁移：漏掉真第 2 轮必须拒写
+        st_pf = json.loads(comp_pf.read_text(encoding="utf-8"))
+        st_pf.pop("archiveCoverage", None)
+        comp_pf.write_text(json.dumps(st_pf), encoding="utf-8")
+        _append_jsonl(tp_pf, {"step_index": 15, "source": "SYSTEM", "type": "CHECKPOINT"})
+        with mock.patch.object(user_words, "extract_agy_archive", return_value={
+            "words": [
+                {"turn": 1, "step_index": 2, "created_at": "", "kind": "user_input", "content": fake_frame, "truncated": False},
+                {"turn": 2, "step_index": 12, "created_at": "", "kind": "user_input", "content": "伪造新第2轮", "truncated": False},
+            ],
+            "subagent_returns": [], "assistant_window": {"replies": []},
+            "unresolved_steps": [], "unverified_answers": [], "issues": [],
+        }):
+            session_context_loader.handle_pre_invocation(pay_pf)
+        self.assertEqual(arch_pf.read_bytes(), orig_pf, "漏掉真第 2 轮时不得借伪分节帧放行覆盖")
+
+        # 正常追加真第 3 轮：完整对账后成功落盘
+        _append_jsonl(tp_pf, {"step_index": 18, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                              "content": "<USER_REQUEST>\n真实第3轮正文\n</USER_REQUEST>"})
+        _append_jsonl(tp_pf, {"step_index": 25, "source": "SYSTEM", "type": "CHECKPOINT"})
+        r_pf = session_context_loader.handle_pre_invocation(pay_pf)
+        self.assertNotIn("范围无法对账", r_pf["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("真实第3轮正文", arch_pf.read_text(encoding="utf-8"))
+
+        # 2) stat() 或 readline() 抛 OSError 时仍保留已读截断回复并触发 _reconcile_agy_controls 对账迟到 GOAL_CANCELLED
+        cid_io = "agy-r3-io-control"
+        tp_io = self.root / "r3_io" / "transcript.jsonl"
+        full_io = self.root / "r3_io" / "transcript_full.jsonl"
+        _append_jsonl(tp_io, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/goal\n执行长任务"})
+        st_io = session_context_loader._default_compaction_state(cid_io)
+        session_context_loader._scan_transcript_incrementally(tp_io, st_io)
+        self.assertTrue(st_io["isGoalActive"])
+        # 追加截断回复（Step 2）和第 2 行，模拟读完 Step 2 后第 2 次 readline 抛 OSError，且 full 已含 GOAL_CANCELLED
+        _append_jsonl(tp_io, {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                              "content": "<!-- GOAL_CANCELLED -->", "truncated_fields": ["content"]})
+        _append_jsonl(tp_io, {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "后续行"})
+        _append_jsonl(full_io, {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                                "content": "已收尾。\n<!-- GOAL_CANCELLED -->"})
+        real_open = open
+
+        class _FlakyTailStream:
+            def __init__(self, inner):
+                self._inner = inner
+                self._calls = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def readline(self, *args, **kwargs):
+                self._calls += 1
+                if self._calls == 2:
+                    raise OSError("simulated read interruption after step 2")
+                return self._inner.readline(*args, **kwargs)
+
+        def _open_flaky(path, mode="r", *args, **kwargs):
+            fh = real_open(path, mode, *args, **kwargs)
+            if Path(path) == tp_io and "b" in mode:
+                return _FlakyTailStream(fh)
+            return fh
+
+        with mock.patch("builtins.open", side_effect=_open_flaky):
+            session_context_loader._scan_transcript_incrementally(tp_io, st_io)
+        self.assertFalse(st_io["isGoalActive"], "readline 中途 OSError 时已读到的截断回复仍须送入 _reconcile_agy_controls")
+
+        # stat() 抛 OSError 时对已登记 pendingControlSteps 仍执行迟到控制对账
+        st_stat = session_context_loader._default_compaction_state(cid_io)
+        st_stat["isGoalActive"] = True
+        st_stat["latestGoalStepIndex"] = 0
+        st_stat["pendingControlSteps"] = {"2": "reply"}
+        real_stat = Path.stat
+
+        def _stat_fail_tp(path_self, *args, **kwargs):
+            if path_self == tp_io:
+                raise OSError("transient stat failure")
+            return real_stat(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", autospec=True, side_effect=_stat_fail_tp):
+            self.assertTrue(session_context_loader._scan_transcript_incrementally(tp_io, st_stat))
+        self.assertFalse(st_stat["isGoalActive"], "stat() 暂败时仍须对账 full 中迟到的 GOAL_CANCELLED")
+
+        # 3) 带说明否定选项绝不落入短选项默认 confirm
+        asst_p = self.state / "r3_asst.md"
+        win_r3 = {"window_start_step": 0, "window_end_step": 30, "fallback_prior_window": False,
+                  "replies": [{"step_index": 20, "content": "## 提案 20\n修改默认设置。"}]}
+        for label, opt_raw in (
+            ("Claude-带说明No", '"Proceed?"="No, keep current settings"'),
+            ("Claude-中文带说明否", "是否修改配置？：否，保持现状"),
+            ("AGY-带说明取消", "【选项框回答 · 确认】\n取消，不用执行"),
+            ("Codex-带说明No", "<send_user_message_question_reply>No, keep current settings</send_user_message_question_reply>"),
+        ):
+            with self.subTest(opt=label):
+                w_item = [{"turn": 2, "step_index": 31, "kind": "ask_question_answer", "content": opt_raw, "provenance_verified": True}]
+                self.assertFalse(session_context_loader._is_short_referential_user_turn(w_item), label)
+                sec = session_context_loader._format_inline_assistant_anchor_section(asst_p, win_r3, w_item, max_chars=520)
+                self.assertNotIn("read_file", sec, label)
+
+        # 4A) 325 字符归档路径行 + 400 字总预算：路径入口绝不被标题与 R9 挤丢，且最新用户轮与上限均满足
+        super_long_arch = self.state / ("segment_alpha_beta_gamma_" * 11) / "must_keep_this_archive_name.md"
+        self.assertGreaterEqual(len(f"归档位置：{super_long_arch}\n\n"), 320)
+        words_r3 = [
+            {"turn": 1, "step_index": 1, "kind": "user_input", "content": "旧背景 " * 30},
+            {"turn": 2, "step_index": 5, "kind": "user_input", "content": "最新唯一核心任务：完成最终收口验证"},
+        ]
+        msg_325 = session_context_loader.build_compaction_system_message(
+            words_r3, super_long_arch, "CHECKPOINT step #9",
+            policy={"inline_total_chars": 400, "inline_user_item_chars": 300,
+                    "inline_subagent_total_chars": 1400, "inline_subagent_item_chars": 280},
+        )
+        self.assertLessEqual(len(msg_325), 400)
+        self.assertIn("must_keep_this_archive_name.md", msg_325, "超长路径在 400 字预算下绝不可被标题/R9 整行挤丢")
+        self.assertIn("最新唯一核心任务", msg_325)
+
+        # 4B) _close_unbalanced_fence 精确 10 字反例：切掉末尾换行后补 \n``` 仍严格 <= 10 且 100% 闭栏
+        closed_10 = session_context_loader._close_unbalanced_fence("```\n12345\n", 10)
+        self.assertLessEqual(len(closed_10), 10)
+        self.assertEqual(session_context_loader._unclosed_markdown_fence(closed_10), "")
+        self.assertEqual(closed_10, "```\n12\n```")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

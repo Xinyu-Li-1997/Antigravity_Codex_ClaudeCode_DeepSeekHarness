@@ -790,8 +790,17 @@ _EMPTY_CHECK_CLEAR_RE = re.compile(
     r"|(?:新话题|新主题|另一个话题|聊点别的)(?:[：:，,。.!！\s]|$)"
     r"|(?:请)?(?:先)?(?:取消|停止|放弃)(?:(?:上一轮|上一个|之前的|刚才的|当前的)?(?:任务|请求|回答|交付|操作))?[。.!！\s]*$"
     r"|(?:算了|到此为止|不用补发了|不用回答上一轮了)[。.!！\s]*$"
+    r"|(?:请)?(?:上一轮|上轮|前序|刚才|之前)(?:的)?(?:空白)?(?:交付|回复|回答|正文|输出)"
+    r"(?:(?:已|已经)?(?:作废|取消|废止)了?|不要了)(?:[，,；;\s]*(?:请)?(?:别|不要|不用|无需|不必)(?:再)?(?:补发|重发|回复|输出)了?)?(?:[：:，,；;。.!！\s]|$)"
+    r"|(?:请)?(?:上一轮|上轮|前序|刚才|之前)(?:的)?(?:空白)?(?:交付|回复|回答|正文|输出)"
+    r"(?:请)?(?:别|不要|不用|无需|不必)(?:再)?(?:补发|重发|回复|输出)了?(?:[：:，,；;。.!！\s]|$)"
+    r"|(?:请)?(?:先)?(?:取消|作废|放弃)(?:上一轮|上轮|前序|刚才|之前)(?:的)?(?:空白)?(?:交付|回复|回答|正文|输出)(?:了)?(?:[：:，,；;。.!！\s]|$)"
+    r"|(?:请)?(?:上一轮|上轮)(?:先)?(?:别|不要|不用|无需|不必)(?:再)?(?:补发|重发|回答|回复)(?:了)?(?:[：:，,；;。.!！\s]|$)"
+    r"|(?:请)?(?:别|不要|不用|无需|不必)(?:再)?(?:补发|重发)(?:(?:上一轮|上轮|前序|刚才|之前)(?:的)?(?:空白)?(?:交付|回复|回答|正文|输出|内容)?)?(?:了)?(?:[：:，,；;。.!！\s]|$)"
     r"|(?:(?:please )?switch topics?|(?:a )?new topic|forget (?:it|my previous request))(?:\b|$)"
-    r"|(?:please )?(?:cancel|stop)(?: (?:it|that|(?:the |my )?(?:previous |last )?(?:request|task)))?[.!\s]*$)",
+    r"|(?:please )?(?:cancel|stop)(?: (?:it|that|(?:the |my )?(?:previous |last )?(?:request|task)))?[.!\s]*$"
+    r"|(?:please )?(?:do not|don't|no need to|skip)\s+(?:resend|re-?send|re-?deliver|deliver)\s+(?:the\s+)?(?:previous|last|prior)\s+(?:empty\s+)?(?:reply|response|delivery|output|turn)(?![’']s\b)(?:[.,;!?]|$|\s+(?:and|then|please|just|instead|directly|switch|move|now|check|focus|work)\b)"
+    r"|(?:please )?(?:discard|cancel|drop)\s+(?:the\s+)?(?:previous|last|prior)\s+(?:empty\s+)?(?:delivery|reply|response|output)(?![’']s\b)(?:[.,;!?]|$|\s+(?:and|then|please|just|instead|directly|switch|move|now|check|focus|work)\b))",
     re.I,
 )
 _EMPTY_CHECK_NOTICE = (
@@ -823,7 +832,10 @@ class _EmptyCheckResult(NamedTuple):
 
 
 def _is_empty_check_reset(text: str) -> bool:
-    return bool(_EMPTY_CHECK_CLEAR_RE.match(text)) or user_words.agy_goal_command(text) is False
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return bool(_EMPTY_CHECK_CLEAR_RE.match(cleaned)) or user_words.agy_goal_command(cleaned) is False
 
 
 def _is_delivery_body(text: str) -> bool:
@@ -1800,11 +1812,80 @@ _STRONG_NEGATIVE_CLAIM_RE = re.compile(
     r"(?:未连接|没有连接|并未连接|并没有连接|没有连到|并没有连到|未挂载|没有映射|无映射网络盘|查不到|无法访问|不存在|未安装|没有安装|未配置|不可用|没有现成的?远端连接|\bnot\s+connected\b|\bnot\s+mounted\b|\bnot\s+installed\b|\bdoes\s+not\s+exist\b|\bnot\s+available\b)",
     re.I,
 )
+_GAP_ASSET_NOUN = r"(?:数据|算例|实验|图件|图表|证据|材料)"
+_GAP_ASSET_SCOPE = r"(?:现有|当前|仓库|全仓|全仓库|仓内|全库|底层|整体|全套)"
+_GAP_REPO_SCOPE = r"(?:全仓|全仓库|仓内|全库|仓库(?:中|里|内|整体|现有)?|整个(?:仓库|项目|工程)|项目(?:中|里|内)?|全套|整体)"
+_GAP_INVENTORY_PRED = (
+    r"(?:确实|明显|严重|根本|整体|普遍)?"
+    r"(?:不够|不足|匮乏|缺失(?:很多|大量|严重)|(?:严重|大量|普遍|整体)缺失|不支撑|撑不起|无法支撑|达不到)"
+)
 _SWEEPING_GAP_VERDICT_RE = re.compile(
-    r"(?:(?:现有|当前|仓库|底层|整体|全套)?(?:数据|算例|实验|图件|图表|证据|材料|代码|实现)(?:本身)?(?:确实|明显|严重|根本|整体)?(?:不够|不足|缺失(?:很多|大量|严重)|不支撑|撑不起|无法支撑|达不到)"
-    r"|(?:必须|只能|需要)(?:重做|重跑整套|重写整套|推倒重来|补齐核心算法|新增算法创新)"
-    r"|\b(?:underlying|existing|current)\s+(?:data|results|evidence|benchmarks)\s+(?:is|are)\s+(?:insufficient|lacking|missing)\b"
-    r"|\binsufficient\s+(?:data|results|evidence|benchmarks)\b)",
+    rf"(?:(?:{_GAP_ASSET_SCOPE})?(?:的)?{_GAP_ASSET_NOUN}(?:(?:[、和与及]){_GAP_ASSET_NOUN})*(?:本身|存量)?{_GAP_INVENTORY_PRED}"
+    rf"|(?:{_GAP_ASSET_SCOPE})(?:的)?{_GAP_ASSET_NOUN}(?:(?:[、和与及]){_GAP_ASSET_NOUN})*存量(?:确实|明显|严重|根本|整体)?(?:缺失|短缺|不全|空白|太少)"
+    rf"|{_GAP_REPO_SCOPE}(?:中|里|内)?(?:确实|明显|严重|根本|整体|普遍)?(?:缺少|缺乏|缺失|没有(?:足够(?:的)?)?|并?无|不存在)(?:任何|足够(?:的)?)?(?:关键|基础|基准|对照|对比|完整|有效|可用)?(?:的)?{_GAP_ASSET_NOUN}(?:(?:[、和与及]){_GAP_ASSET_NOUN})*(?:存量|样本|集|支撑)?"
+    rf"|(?:缺少|缺乏|缺失|没有足够(?:的)?)(?:全仓|全库|仓库(?:的)?|整个(?:仓库|项目)(?:的)?|全套(?:的)?|整体(?:的)?)(?:关键|基础|基准|对照|对比)?{_GAP_ASSET_NOUN}(?:(?:[、和与及]){_GAP_ASSET_NOUN})*"
+    rf"|\b(?:underlying|existing|current|repository|repo)\s+(?:data|results|evidence|benchmarks)\s+(?:is|are)\s+(?:insufficient|lacking|missing)\b"
+    rf"|\b(?:the\s+)?(?:entire\s+|whole\s+)?(?:repo|repository|project)\s+(?:lacks|is\s+missing|has\s+no|does\s+not\s+have(?:\s+enough)?)\s+(?:baseline\s+|benchmark\s+|sufficient\s+)?(?:data|results|evidence|benchmarks|cases|experiments)\b"
+    rf"|\binsufficient\s+(?:data|results|evidence|benchmarks)\b)",
+    re.I,
+)
+_GAP_RERUN_SUITE_RE = re.compile(
+    r"(?<!不)(?<!无)(?<!未)(?<!非)(?<!勿)(?<!不必)(?<!无需)(?<!无须)(?<!未必)"
+    r"(?:必须|只能|需要)\s*重跑整套",
+    re.I,
+)
+_GAP_RERUN_INVENTORY_HINT_RE = re.compile(
+    rf"(?:(?:{_GAP_ASSET_SCOPE})(?:的)?{_GAP_ASSET_NOUN}(?:(?:[、和与及]){_GAP_ASSET_NOUN})*(?:本身|存量|基线)?"
+    rf"(?:确实|明显|严重|根本|整体|普遍)?(?:不够|不足|缺失|缺少|缺乏|短缺|匮乏|不全|空白|太少|不支撑|撑不起|无法支撑|达不到)"
+    rf"|(?:缺少|缺乏|缺失|没有足够(?:的)?)(?:{_GAP_ASSET_SCOPE})?(?:的)?(?:关键|基础|基准|对比)?{_GAP_ASSET_NOUN}(?:存量|样本)?)",
+    re.I,
+)
+_GAP_NEG_PREFIX_RE = re.compile(
+    r"(?:并非(?:因为|由于|是)?|不是(?:因为)?|并不是|并不|不认为|不存在|不在于|没有(?:出现|发现)?|未(?:见|发现|出现)|无需|无须|不必|不一定|是否|未必|绝非|谈不上|算不上|不缺|\b(?:not|no|never|without|whether)\b)\s*$",
+    re.I,
+)
+_GAP_NEG_SUFFIX_RE = re.compile(
+    r"^(?:的(?:说法|判断|结论|假设|前提))?(?:不成立|并不成立|有误|不对|无依据|待证)",
+    re.I,
+)
+_GAP_GLOBAL_SCOPE_RE = re.compile(
+    r"(?:全仓|全仓库|仓内|全库|全套|整个(?:仓库|项目|工程|代码库)|仓库(?:中|里|内|整体|全局|现有|当前)?"
+    r"|项目(?:中|里|内)(?:确实|明显|严重|根本|整体|普遍)?(?:缺少|缺乏|缺失|没有|并?无|不存在)|全局|整体(?:上)?|底层"
+    r"|重跑整套"
+    r"|\b(?:entire|whole)\s+(?:repo|repository|project|codebase)\b|\brepository[- ]wide\b|\boverall\b"
+    r"|\b(?:repo|repository)\s+(?:data|results|evidence|benchmarks|lacks|is\s+missing|has\s+no|does\s+not\s+have)\b)",
+    re.I,
+)
+_GAP_CONCLUSION_SCOPED_RE = re.compile(
+    r"(?:单从(?:该|此|上述|目前|当前|已读|已查)|仅从(?:该|此|上述|已读|已查)"
+    r"|(?:就|在|从)(?:该|此|上述|已查|已读|当前已读|这份|这几份)[^\n。！？；，,]{0,12}(?:看|而言|来说|范围|内|中|里)"
+    r"|(?:该|此|上述|这份|本)(?:文件|目录|样本|片段|表|矩阵|子集)(?:内|中|里)(?:的)?"
+    r"|仅?基于(?:已读|上述|该|此)|目前可见|已查范围内?|局部范围内?"
+    r"|\b(?:within\s+this\s+(?:file|scope|sample)|from\s+this\s+file\s+alone|based\s+only\s+on|in\s+the\s+inspected\s+(?:file|files|scope))\b)",
+    re.I,
+)
+_GAP_LEADIN_SCOPED_RE = re.compile(
+    r"^(?:(?:仅|单)?(?:从|就|在)(?:该|此|上述|已读|已查|目前|当前|这份|这几份)[^\n。！？；，,]{0,18}(?:看|而言|来说|范围内?|内|中|里)"
+    r"|(?:仅)?基于(?:已读|已查|上述|该|此)(?:的)?(?:文件|目录|样本|片段|记录|表|矩阵|子集|内容)?(?:看|而言|来说)?"
+    r"|\b(?:from\s+this\s+file\s+alone|based\s+only\s+on\s+[^\n.;,]{1,36}|within\s+this\s+(?:file|scope|sample)|in\s+the\s+inspected\s+(?:file|files|scope))\b)\s*$",
+    re.I,
+)
+_GAP_UNSCOPED_SUBJECT_RE = re.compile(
+    r"(?:现有|当前|仓库|全仓|全库|底层|整体|全套|\b(?:existing|current|underlying|repository|repo)\s+(?:data|results|evidence|benchmarks)\b)",
+    re.I,
+)
+_GAP_CONTRASTIVE_LEAP_RE = re.compile(
+    r"^\s*(?:但|但是|不过|仍然|依然|还是|可见|足以说明|因此说明|由此可见|\b(?:but|yet|however|so|therefore)\b)",
+    re.I,
+)
+_GAP_LOCAL_INSPECT_RE = re.compile(
+    r"(?:仅核查了|只核查了|仅查看了|只看了|仅检查了|只检查了|仅扫描了|仅排查了|只查了"
+    r"|\bchecked\s+only\b|\bonly\s+inspected\b)",
+    re.I,
+)
+_GAP_UNCHECKED_HEDGE_RE = re.compile(
+    r"(?:尚未核查|尚未排查|尚未盘点|未全量盘点|尚未核实|尚未确认|暂未确认|未核实|待核实|待确认|尚不确定"
+    r"|\bhaven'?t\s+checked\b|\bnot\s+yet\s+(?:checked|verified)\b)",
     re.I,
 )
 _SCOPE_DISCLOSURE_RE = re.compile(
@@ -1827,11 +1908,38 @@ _BACKGROUND_PENDING_RE = re.compile(
     r"(?:running\s+as\s+a\s+background\s+task|running\s+in\s+(?:the\s+)?background|background\s+task.*started|Task\s+id\s+\S+\s+started|Created\s+the\s+following\s+subagent)",
     re.I,
 )
-_INDEX_PATH_HINTS = (
-    "map", "index", "manifest", "catalog", "scope", "spec", "rulings", "studies",
-    "inventory", "readme", "agents", "claude", "outline", "toc", "overview",
-    "总览", "索引", "目录", "清单", "规范", "总纲",
+_TASK_PROGRESS_RE = re.compile(
+    r"(?:\b(?:is\s+still\s+running|still\s+running|in\s+progress|status\s*[:=]\s*[\"']?(?:running|pending|in[_ -]?progress|queued)[\"']?|not\s+(?:yet\s+)?(?:finished|completed|done|exited)|hasn'?t\s+(?:finished|completed))\b"
+    r"|仍在运行|还在运行|正在运行|运行中|尚未完成|还未完成|未完成|尚未结束|还没结束)",
+    re.I,
 )
+_TASK_EXPLICIT_TERMINAL_RE = re.compile(
+    r"(?:\bexited\s+with\s+code\s+0\b|(?<!not\s)(?<!yet\s)\bfinished\s+with\s+result\b)",
+    re.I,
+)
+_TASK_SUCCESS_TERMINAL_RE = re.compile(
+    r"(?:(?<!not\s)(?<!yet\s)\b(?:finished|completed)\b|\bexited\s+with\s+code\s+0\b|(?<!未)(?<!尚)(?<!没)完成)",
+    re.I,
+)
+_TASK_FAIL_TERMINAL_RE = re.compile(
+    r"(?:\b(?:failed|timed\s*out|killed|terminated|aborted|cancelled|canceled)\b|已失败|已终止|已取消|运行超时)",
+    re.I,
+)
+_INDEX_FILE_EXTS = frozenset({
+    "", ".md", ".markdown", ".rst", ".txt", ".tex", ".json", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".in",
+})
+_INDEX_DOC_EXTS = frozenset({"", ".md", ".markdown", ".rst", ".txt", ".tex"})
+_INDEX_EXTENSIONLESS_NAMES = frozenset({
+    "readme", "index", "manifest", "agents", "claude", "toc", "inventory", "catalog",
+})
+_INDEX_EXACT_TOKENS = frozenset({
+    "index", "manifest", "catalog", "inventory", "readme", "agents", "claude",
+    "outline", "toc", "overview", "rulings", "studies", "scope", "spec", "sitemap", "roadmap", "registry",
+})
+_INDEX_MAP_CONTEXT_TOKENS = frozenset({
+    "repo", "repository", "project", "asset", "assets", "file", "files", "doc", "docs", "codebase", "site", "workspace",
+})
+_INDEX_ZH_HINTS = ("总览", "索引", "目录", "清单", "规范", "总纲")
 _BROAD_SEARCH_CMD_RE = re.compile(
     r"(?:\b(?:find|tree|rg|ripgrep|fd)\b|\bgrep\s+-[A-Za-z]*[rR]|\bgit\s+ls-files\b|\bGet-ChildItem\b[^\n]*-Recurse)",
     re.I,
@@ -1875,14 +1983,75 @@ def _has_empirical_negative_claim(text: str, *, preprocessed: bool = False) -> b
     return False
 
 
+def _gap_clause_bounds(seg: str, pos: int) -> Tuple[int, int]:
+    start = 0
+    for sep in ("，", ",", "；", ";"):
+        idx = seg.rfind(sep, 0, pos)
+        if idx != -1 and idx + 1 > start:
+            start = idx + 1
+    end = len(seg)
+    for sep in ("，", ",", "；", ";"):
+        idx = seg.find(sep, pos)
+        if idx != -1 and idx < end:
+            end = idx
+    return start, end
+
+
+def _gap_match_is_negated(seg: str, start: int, end: int) -> bool:
+    clause_start, _ = _gap_clause_bounds(seg, start)
+    prefix = seg[clause_start:start].strip()
+    if _GAP_NEG_PREFIX_RE.search(prefix):
+        return True
+    suffix = seg[end:].strip()
+    if _GAP_NEG_SUFFIX_RE.match(suffix):
+        return True
+    return False
+
+
+def _is_scoped_gap_conclusion(seg: str, start: int, end: int) -> bool:
+    clause_start, clause_end = _gap_clause_bounds(seg, start)
+    clause = seg[clause_start:clause_end].strip()
+    if _GAP_GLOBAL_SCOPE_RE.search(clause):
+        return False
+    if _GAP_CONCLUSION_SCOPED_RE.search(clause):
+        return True
+    if _GAP_CONTRASTIVE_LEAP_RE.search(clause):
+        return False
+    if clause_start > 0:
+        prev_start, prev_end = _gap_clause_bounds(seg, max(0, clause_start - 2))
+        prev_clause = seg[prev_start:prev_end].strip()
+        if _GAP_LEADIN_SCOPED_RE.search(prev_clause):
+            return True
+    if _GAP_UNSCOPED_SUBJECT_RE.search(clause):
+        return False
+    if _GAP_LOCAL_INSPECT_RE.search(seg) and _GAP_UNCHECKED_HEDGE_RE.search(seg):
+        return True
+    return False
+
+
 def _has_sweeping_gap_verdict(plain: str) -> bool:
     for sentence in re.split(r"[。！？\n]+", plain):
         seg = sentence.strip()
-        if (not seg or _UNVERIFIED_NEG_META_RE.search(seg)
-                or _UNVERIFIED_NEG_HEDGE_RE.search(seg) or _SCOPE_DISCLOSURE_RE.search(seg)):
+        if not seg or _UNVERIFIED_NEG_META_RE.search(seg):
             continue
-        if _SWEEPING_GAP_VERDICT_RE.search(seg):
-            return True
+        # 1. 检测对现有数据/算例/实验/图件/证据存量不足的全称断言（排除否定句与限定在已查范围内的结论）
+        for m in _SWEEPING_GAP_VERDICT_RE.finditer(seg):
+            if _gap_match_is_negated(seg, m.start(), m.end()):
+                continue
+            if not _is_scoped_gap_conclusion(seg, m.start(), m.end()):
+                return True
+        # 2. “重跑整套”仅在同句绑定具体资产存量不足断言且均未被否定时命中
+        has_rerun = any(
+            not _gap_match_is_negated(seg, rm.start(), rm.end())
+            for rm in _GAP_RERUN_SUITE_RE.finditer(seg)
+        )
+        if has_rerun:
+            has_asset_hint = any(
+                not _gap_match_is_negated(seg, hm.start(), hm.end())
+                for hm in _GAP_RERUN_INVENTORY_HINT_RE.finditer(seg)
+            )
+            if has_asset_hint:
+                return True
     return False
 
 
@@ -1926,57 +2095,240 @@ def _norm_doc_cmp_path(raw: str) -> str:
     return s
 
 
-def _doc_paths_match(doc_path: str, cand_path: str) -> bool:
+def _is_abs_norm_path(norm_path: str) -> bool:
+    return bool(norm_path.startswith("/") or re.match(r"^[a-z]:/", norm_path))
+
+
+def _doc_paths_match(doc_path: str, cand_path: str, *, root: str = "") -> bool:
     a = _norm_doc_cmp_path(doc_path)
     b = _norm_doc_cmp_path(cand_path)
     if not a or not b:
         return False
-    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+    norm_root = _norm_doc_cmp_path(root).rstrip("/") if root else ""
+    if norm_root and _is_abs_norm_path(norm_root) and not _is_abs_norm_path(b):
+        cand_abs = f"{norm_root}/{b}"
+        if _is_abs_norm_path(a):
+            return a == cand_abs
+        return a == b
+    if a == b:
+        return True
+    if _is_abs_norm_path(a) != _is_abs_norm_path(b):
+        abs_p, rel_p = (a, b) if _is_abs_norm_path(a) else (b, a)
+        return abs_p.endswith("/" + rel_p)
+    return False
 
 
-def _grounding_result_verifies_docs(text: str, is_err: bool, written_docs: List[Dict[str, Any]]) -> bool:
+def _finding_refers_to_doc(doc_path: str, finding_path: str, *, root: str = "") -> bool:
+    """对 findings 采保守匹配（fail-closed）：严格匹配或无 root 时同文件名尾匹配均判命中违例。"""
+    if _doc_paths_match(doc_path, finding_path, root=root):
+        return True
+    if root:
+        return False
+    a = _norm_doc_cmp_path(doc_path)
+    b = _norm_doc_cmp_path(finding_path)
+    return bool(a and b and ("/" not in b) and a.endswith("/" + b))
+
+
+def _checked_files_cover_docs(
+    checked_strs: List[str],
+    written_docs: List[Dict[str, Any]],
+    *,
+    root: str = "",
+) -> bool:
+    """核验 checked_files 无歧义一对一覆盖全部本轮正式交付文档，防止单个裸文件名同时顶替多份同名交付。"""
+    doc_paths = [str(d.get("path") or "") for d in written_docs if d.get("path")]
+    if not doc_paths:
+        return True
+    if len(checked_strs) < len(doc_paths):
+        return False
+    covered: Set[int] = set()
+    for cf in checked_strs:
+        matched_indices = [idx for idx, dp in enumerate(doc_paths) if _doc_paths_match(dp, cf, root=root)]
+        if len(matched_indices) == 1:
+            covered.add(matched_indices[0])
+    return len(covered) == len(doc_paths)
+
+
+def _extract_grounding_report_json(text: str) -> Optional[Dict[str, Any]]:
+    if not any(key in text for key in ('"checked_files"', '"checked_file_count"', '"findings"')):
+        return None
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        j_start = text.find("{", pos)
+        if j_start == -1:
+            return None
+        try:
+            obj, end = decoder.raw_decode(text, j_start)
+        except ValueError:
+            pos = j_start + 1
+            continue
+        if isinstance(obj, dict) and any(k in obj for k in ("checked_files", "checked_file_count", "findings")):
+            return obj
+        pos = end
+
+
+def _task_notification_header(sys_txt: str) -> str:
+    """抽取系统通知信封头（剥离 Markdown 引用行，截至输出正文/JSON/日志体前最多 3 行），防进度正文引用终态词或退出码干扰判定。"""
+    header_lines: List[str] = []
+    for raw_ln in sys_txt.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln in ("<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>"):
+            continue
+        if ln.startswith(">"):
+            continue
+        if ln.startswith("[Message]") and "content=" in ln:
+            ln = ln.split("content=", 1)[1].strip()
+            if not ln or ln.startswith(">"):
+                continue
+        if ln.startswith("{") or re.match(
+            r"^(?:Command\s+output|Recent\s+output|Log\s+output|Log|Output|Stdout|Stderr)\s*[:：]",
+            ln,
+            re.I,
+        ):
+            break
+        header_lines.append(ln)
+        if len(header_lines) >= 3:
+            break
+    return "\n".join(header_lines)
+
+
+def _is_credible_task_terminal(sys_txt: str) -> Tuple[bool, bool]:
+    """判定后台任务系统通知是否为可信终态。进度/否定未完成头优先直接判非终态，返回 (is_terminal, is_err)。"""
+    header = _task_notification_header(sys_txt)
+    if not header:
+        return False, False
+    if _TASK_PROGRESS_RE.search(header) or _BACKGROUND_PENDING_RE.search(header):
+        return False, False
+    has_nonzero = bool(_NONZERO_EXIT_RE.search(header))
+    has_denied = bool(_TOOL_DENIED_OR_ERR_RE.search(header))
+    has_fail = bool(_TASK_FAIL_TERMINAL_RE.search(header))
+    if has_nonzero or has_denied:
+        return True, True
+    if re.search(r"\bexited\s+with\s+code\s+0\b", header, re.I):
+        return True, False
+    if _TASK_EXPLICIT_TERMINAL_RE.search(header):
+        return True, has_fail
+    if has_fail:
+        return True, True
+    if _TASK_SUCCESS_TERMINAL_RE.search(header):
+        return True, False
+    return False, False
+
+
+def _plain_grounding_proves_doc_coverage(text: str, written_docs: List[Dict[str, Any]]) -> bool:
+    """无 JSON 结构时，仅在文本明确给出通过信号且逐一覆盖本轮全部正式文档路径时才判覆盖。"""
+    if not written_docs or re.search(r"hygiene[_-]only", text, re.I):
+        return False
+    if not re.search(
+        r"(?:0\s+findings|finding_count[\"']?\s*[:=]\s*0|\"ok\"\s*:\s*true|零漂移|零违例|核验通过|grounding\s+passed)",
+        text,
+        re.I,
+    ):
+        return False
+    norm_text = text.replace("\\", "/").lower()
+    for doc in written_docs:
+        doc_norm = _norm_doc_cmp_path(doc.get("path", ""))
+        if not doc_norm:
+            return False
+        if not re.search(rf"(?<![a-z0-9_./-]){re.escape(doc_norm)}(?![a-z0-9_./-])", norm_text):
+            return False
+    return True
+
+
+def _grounding_result_verifies_docs(
+    text: str,
+    is_err: bool,
+    written_docs: List[Dict[str, Any]],
+    *,
+    require_explicit_coverage: bool = False,
+) -> bool:
     """核验 check-grounding 输出是否完整覆盖本轮写入的全部正式文档，且未启用 --hygiene-only 逃逸事实锚定。"""
     if _TOOL_DENIED_OR_ERR_RE.search(text):
         return False
-    parsed_rep: Optional[Dict[str, Any]] = None
-    if '"checked_files"' in text or '"checked_file_count"' in text or '"findings"' in text:
-        j_start = text.find("{")
-        j_end = text.rfind("}")
-        if j_start != -1 and j_end > j_start:
-            try:
-                obj = json.loads(text[j_start : j_end + 1])
-                if isinstance(obj, dict):
-                    parsed_rep = obj
-            except ValueError:
-                parsed_rep = None
+    header = _task_notification_header(text)
+    if _BACKGROUND_PENDING_RE.search(header) or _TASK_PROGRESS_RE.search(header):
+        return False
+    if _BACKGROUND_PENDING_RE.search(text):
+        return False
+    parsed_rep = _extract_grounding_report_json(text)
     if parsed_rep is not None:
         if parsed_rep.get("hygiene_only") is True:
             return False
+        rep_root = str(parsed_rep.get("root") or "").strip()
         checked_files = parsed_rep.get("checked_files")
-        if isinstance(checked_files, list) and written_docs:
-            checked_strs = [str(x) for x in checked_files if isinstance(x, str)]
-            if not all(any(_doc_paths_match(d["path"], cf) for cf in checked_strs) for d in written_docs):
-                return False
+        raw_count = parsed_rep.get("checked_file_count")
+        checked_count = raw_count if type(raw_count) is int else None
         findings = parsed_rep.get("findings")
+        finding_files: List[str] = []
         if isinstance(findings, list):
             finding_files = [
                 str(f.get("file") or "")
                 for f in findings
                 if isinstance(f, dict) and f.get("file")
             ]
+        if written_docs:
+            if isinstance(checked_files, list):
+                checked_strs = [str(x) for x in checked_files if isinstance(x, str)]
+                if not _checked_files_cover_docs(checked_strs, written_docs, root=rep_root):
+                    return False
+                if checked_count is not None and checked_count < len(written_docs):
+                    return False
+            else:
+                if require_explicit_coverage:
+                    return False
+                if checked_count is None or checked_count < len(written_docs):
+                    return False
+                other_finding_files = {
+                    _norm_doc_cmp_path(ff)
+                    for ff in finding_files
+                    if ff and not any(_finding_refers_to_doc(d["path"], ff, root=rep_root) for d in written_docs)
+                }
+                if checked_count < len(written_docs) + len(other_finding_files):
+                    return False
+        if isinstance(findings, list):
             if written_docs and any(
-                _doc_paths_match(d["path"], ff) for d in written_docs for ff in finding_files
+                _finding_refers_to_doc(d["path"], ff, root=rep_root) for d in written_docs for ff in finding_files
             ):
+                return False
+            if is_err and not finding_files:
                 return False
             if not written_docs and is_err and finding_files:
                 return False
             return True
-    return not is_err
+        if require_explicit_coverage:
+            return False
+    if is_err or _TASK_FAIL_TERMINAL_RE.search(header):
+        return False
+    if require_explicit_coverage and written_docs:
+        return _plain_grounding_proves_doc_coverage(text, written_docs)
+    return True
 
 
 def _is_index_path(path_str: str) -> bool:
-    low = path_str.replace("\\", "/").lower()
-    return any(hint in low for hint in _INDEX_PATH_HINTS)
+    norm = path_str.replace("\\", "/").strip()
+    if not norm or norm.endswith("/"):
+        return False
+    p = Path(norm)
+    ext = p.suffix.lower()
+    if ext not in _INDEX_FILE_EXTS:
+        return False
+    stem = p.stem.lower()
+    if not stem:
+        return False
+    if ext == "":
+        return stem in _INDEX_EXTENSIONLESS_NAMES or any(hint in stem for hint in _INDEX_ZH_HINTS)
+    if any(hint in stem for hint in _INDEX_ZH_HINTS):
+        return True
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", stem) if tok]
+    if not tokens:
+        return False
+    token_set = set(tokens)
+    if token_set & _INDEX_EXACT_TOKENS:
+        return True
+    if "map" in token_set and (ext in _INDEX_DOC_EXTS or bool(token_set & _INDEX_MAP_CONTEXT_TOKENS)):
+        return True
+    return False
 
 
 def _is_broad_shell_search(cmd_str: str) -> bool:
@@ -2045,16 +2397,17 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
     consulted_index = False
     large_doc_writes: List[Dict[str, Any]] = []
     seen_writes: Set[str] = set()
-    result_seq = 0
-    latest_write_seq = -1
-    verified_review_seq = -1
+    event_seq = 0
+    latest_write_call_seq = -1
+    latest_write_settle_seq = -1
+    verified_reviews: List[Tuple[int, int]] = []
 
     pending_by_id: Dict[str, Dict[str, Any]] = {}
     pending_unid: List[Dict[str, Any]] = []
-    pending_review_agents: Set[str] = set()
-    pending_review_tasks: Dict[str, bool] = {}
+    pending_review_agents: Dict[str, int] = {}
+    pending_review_tasks: Dict[str, Dict[str, Any]] = {}
 
-    def _register_pending_review(text: str, is_grounding: bool) -> None:
+    def _register_pending_review(text: str, is_grounding: bool, launch_seq: int) -> None:
         parsed_sub = user_words.parse_agy_created_subagent(text)
         sub_cid = ""
         if isinstance(parsed_sub, dict):
@@ -2067,59 +2420,73 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
         elif isinstance(parsed_sub, str):
             sub_cid = parsed_sub.strip()
         if sub_cid:
-            pending_review_agents.add(sub_cid)
+            pending_review_agents[sub_cid] = launch_seq
         for m_tid in re.finditer(
-            r"\b(?:Task\s+id|task_id|Command\s+id)\s*[:：]?\s*([A-Za-z0-9_/-]+)|\b(task-\d+)\b",
+            r"\b(?:Task\s+id|task_id|Command\s+id)\s*[:：]?\s*[\"']?([A-Za-z0-9_/-]+)|\b(task-\d+)\b",
             text,
             re.I,
         ):
             tid = (m_tid.group(1) or m_tid.group(2) or "").strip()
             if tid:
-                pending_review_tasks[tid] = is_grounding
+                entry_info = {"is_grounding": is_grounding, "launch_seq": launch_seq}
+                pending_review_tasks[tid] = entry_info
                 if "/" in tid:
-                    pending_review_tasks[tid.rsplit("/", 1)[-1]] = is_grounding
+                    pending_review_tasks[tid.rsplit("/", 1)[-1]] = entry_info
 
     def _settle_result(call_id: str, text: str, is_err: bool) -> None:
-        nonlocal total, succeeded, failed, consulted_index, result_seq, latest_write_seq, verified_review_seq
-        result_seq += 1
+        nonlocal total, succeeded, failed, consulted_index, event_seq, latest_write_call_seq, latest_write_settle_seq
+        event_seq += 1
         meta = pending_by_id.pop(call_id, None) if call_id else None
         if meta is None and not call_id and pending_unid:
             meta = pending_unid.pop(0)
 
         if meta is not None:
             kind = meta["kind"]
+            meta_call_seq = int(meta.get("call_seq", event_seq))
             if kind == "ui":
                 return
             if is_err:
                 if kind == "probe":
                     total += 1
                     failed += 1
-                elif kind == "review" and meta.get("is_grounding"):
+                elif kind == "review" and meta.get("is_grounding") and not meta.get("grounding_hygiene_only"):
                     if _grounding_result_verifies_docs(text, True, large_doc_writes):
-                        verified_review_seq = result_seq
+                        verified_reviews.append((meta_call_seq, event_seq))
                 return
             if kind == "write_doc":
                 for doc_info in meta.get("doc_infos") or ():
                     if doc_info and doc_info["path"] not in seen_writes:
                         seen_writes.add(doc_info["path"])
                         large_doc_writes.append(doc_info)
-                latest_write_seq = result_seq
+                latest_write_call_seq = max(latest_write_call_seq, meta_call_seq)
+                latest_write_settle_seq = event_seq
+                return
+            if kind == "edit_doc":
+                edit_paths = meta.get("edit_paths") or ()
+                if large_doc_writes and any(
+                    _doc_paths_match(d["path"], ep) for d in large_doc_writes for ep in edit_paths
+                ):
+                    latest_write_call_seq = max(latest_write_call_seq, meta_call_seq)
+                    latest_write_settle_seq = event_seq
                 return
             if kind == "review":
+                if meta.get("grounding_hygiene_only"):
+                    return
                 if _BACKGROUND_PENDING_RE.search(text):
-                    _register_pending_review(text, bool(meta.get("is_grounding")))
+                    _register_pending_review(text, bool(meta.get("is_grounding")), meta_call_seq)
                 elif meta.get("is_grounding"):
                     if _grounding_result_verifies_docs(text, False, large_doc_writes):
-                        verified_review_seq = result_seq
+                        verified_reviews.append((meta_call_seq, event_seq))
                 else:
-                    verified_review_seq = result_seq
+                    verified_reviews.append((meta_call_seq, event_seq))
                 return
             if kind == "probe":
                 total += 1
                 succeeded += 1
+                allow_index = bool(meta.get("check_index", True))
                 for p in meta["paths"]:
                     checked_paths.add(p)
-                    if _is_index_path(p):
+                    if allow_index and _is_index_path(p):
                         consulted_index = True
                 if meta["broad_search"]:
                     consulted_index = True
@@ -2144,6 +2511,7 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
             continue
 
         for call_id, tool_name, parsed, raw_text in _iter_entry_tool_calls(entry):
+            event_seq += 1
             tlow = tool_name.lower()
             raw_cmd = parsed.get("CommandLine") or parsed.get("command") or parsed.get("cmd") or ""
             cmd_str = (
@@ -2151,26 +2519,58 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
                 if isinstance(raw_cmd, list)
                 else user_words._unquote_proto_scalar(raw_cmd)
             )
-            meta: Dict[str, Any] = {"kind": "other", "paths": [], "broad_search": False, "doc_infos": [], "is_grounding": False}
+            meta: Dict[str, Any] = {
+                "kind": "other",
+                "call_seq": event_seq,
+                "paths": [],
+                "broad_search": False,
+                "check_index": True,
+                "doc_infos": [],
+                "edit_paths": [],
+                "is_grounding": False,
+                "grounding_hygiene_only": False,
+            }
             if tlow in ("update_focus", "update_steps"):
                 meta["kind"] = "ui"
             elif _HARNESS_REVIEW_CMD_RE.search(cmd_str or raw_text):
                 meta["kind"] = "review"
                 meta["is_grounding"] = bool(re.search(r"\bcheck-grounding\b", cmd_str or raw_text, re.I))
+                meta["grounding_hygiene_only"] = bool(
+                    meta["is_grounding"] and re.search(r"--hygiene-only\b", cmd_str or raw_text, re.I)
+                )
             elif tlow in ("invoke_subagent", "spawn_agent", "agent", "task", "subagent", "dispatch_agent", "run_workflow", "swarm"):
                 if re.search(r"(?:audit|review|collaborator|verifier|readonly-auditor|readonly-collaborator)", raw_text, re.I):
                     meta["kind"] = "review"
-            elif tlow in ("read_file", "read", "view_file", "list_dir", "ls"):
+            elif tlow in ("read_file", "read", "view_file", "list_dir", "list_directory", "ls"):
                 meta["kind"] = "probe"
+                meta["check_index"] = tlow in ("read_file", "read", "view_file")
                 p_val = user_words._unquote_proto_scalar(
-                    parsed.get("Path") or parsed.get("file_path") or parsed.get("path") or parsed.get("DirectoryPath") or ""
+                    parsed.get("AbsolutePath")
+                    or parsed.get("absolute_path")
+                    or parsed.get("FilePath")
+                    or parsed.get("file_path")
+                    or parsed.get("Path")
+                    or parsed.get("path")
+                    or parsed.get("TargetFile")
+                    or parsed.get("target_file")
+                    or parsed.get("DirectoryPath")
+                    or parsed.get("directory_path")
+                    or ""
                 )
                 if p_val:
                     meta["paths"].append(p_val.replace("\\", "/").lower())
-            elif tlow in ("grep_search", "grep", "find_by_name", "glob"):
+            elif tlow in ("grep_search", "grep", "find_by_name", "glob", "search_files"):
                 meta["kind"] = "probe"
                 p_val = user_words._unquote_proto_scalar(
-                    parsed.get("SearchPath") or parsed.get("SearchDirectory") or parsed.get("path") or ""
+                    parsed.get("SearchPath")
+                    or parsed.get("search_path")
+                    or parsed.get("SearchDirectory")
+                    or parsed.get("search_directory")
+                    or parsed.get("AbsolutePath")
+                    or parsed.get("absolute_path")
+                    or parsed.get("Path")
+                    or parsed.get("path")
+                    or ""
                 )
                 if p_val:
                     meta["paths"].append(p_val.replace("\\", "/").lower())
@@ -2179,11 +2579,37 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
             elif tlow in ("run_command", "bash", "exec_command", "shell", "local_shell_call"):
                 meta["kind"] = "probe"
                 meta["broad_search"] = _is_broad_shell_search(cmd_str)
+                if not meta["broad_search"] and re.match(r"^\s*(?:ls|dir|gci|get-childitem)\b", cmd_str, re.I):
+                    meta["check_index"] = False
                 for tok in re.findall(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+(?:\.[A-Za-z0-9]+)?|\b[A-Za-z0-9_.-]+\.(?:md|tex|rst|json|toml|yaml|yml|py|f90|cpp|c|h)\b", cmd_str):
                     meta["paths"].append(tok.replace("\\", "/").lower())
+            elif tlow in ("edit_file", "replace_file_content", "multi_replace_file_content", "sed_file", "edit"):
+                raw_target = (
+                    parsed.get("AbsolutePath")
+                    or parsed.get("absolute_path")
+                    or parsed.get("FilePath")
+                    or parsed.get("Path")
+                    or parsed.get("file_path")
+                    or parsed.get("TargetFile")
+                    or parsed.get("target_file")
+                    or parsed.get("path")
+                    or ""
+                )
+                ok_doc, norm_doc = _is_formal_deliverable_doc(str(raw_target))
+                if ok_doc and norm_doc:
+                    meta["kind"] = "edit_doc"
+                    meta["edit_paths"] = [norm_doc]
             elif tlow in ("write_file", "write_to_file", "write", "create_file"):
                 raw_target = (
-                    parsed.get("Path") or parsed.get("file_path") or parsed.get("TargetFile") or parsed.get("path") or ""
+                    parsed.get("AbsolutePath")
+                    or parsed.get("absolute_path")
+                    or parsed.get("FilePath")
+                    or parsed.get("Path")
+                    or parsed.get("file_path")
+                    or parsed.get("TargetFile")
+                    or parsed.get("target_file")
+                    or parsed.get("path")
+                    or ""
                 )
                 is_append = str(parsed.get("Append") or parsed.get("append") or "").strip().lower() == "true"
                 ok_doc, norm_doc = _is_formal_deliverable_doc(str(raw_target))
@@ -2202,11 +2628,18 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
                     if size_chars >= _LARGE_DOC_REWRITE_MIN_CHARS:
                         meta["kind"] = "write_doc"
                         meta["doc_infos"] = [{"path": norm_doc, "chars": size_chars}]
+                    else:
+                        meta["kind"] = "edit_doc"
+                        meta["edit_paths"] = [norm_doc]
+                elif ok_doc and norm_doc:
+                    meta["kind"] = "edit_doc"
+                    meta["edit_paths"] = [norm_doc]
             elif tlow == "apply_patch":
                 patch_text = str(parsed.get("input") or parsed.get("patch") or raw_text or "")
                 cur_doc = ""
                 cur_added = 0
                 doc_infos: List[Dict[str, Any]] = []
+                touched_docs: List[str] = []
                 for pline in patch_text.splitlines():
                     pm = re.match(r"^\*\*\*\s+(?:Add|Update)\s+File:\s+(.+)$", pline.strip())
                     if pm:
@@ -2214,6 +2647,8 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
                             doc_infos.append({"path": cur_doc, "chars": cur_added})
                         ok_doc, norm_doc = _is_formal_deliverable_doc(pm.group(1))
                         cur_doc = norm_doc if ok_doc else ""
+                        if cur_doc:
+                            touched_docs.append(cur_doc)
                         cur_added = 0
                     elif cur_doc and pline.startswith("+") and not pline.startswith("+++"):
                         cur_added += len(pline)
@@ -2222,6 +2657,9 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
                 if doc_infos:
                     meta["kind"] = "write_doc"
                     meta["doc_infos"] = doc_infos
+                elif touched_docs:
+                    meta["kind"] = "edit_doc"
+                    meta["edit_paths"] = touched_docs
 
             if call_id:
                 pending_by_id[call_id] = meta
@@ -2236,17 +2674,18 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
                 None,
             )
             if matched_agent is not None:
+                has_return_body = bool(user_words._extract_agy_subagent_return_body(sys_txt)[1])
+                agent_terminal, agent_err = _is_credible_task_terminal(sys_txt)
+                if not has_return_body and not agent_terminal:
+                    continue
+                agent_launch_seq = pending_review_agents.pop(matched_agent)
                 if (
                     not _NONZERO_EXIT_RE.search(sys_txt)
                     and not _TOOL_DENIED_OR_ERR_RE.search(sys_txt)
-                    and (
-                        bool(user_words._extract_agy_subagent_return_body(sys_txt)[1])
-                        or bool(re.search(r"finished|completed|完成", sys_txt, re.I))
-                    )
+                    and (has_return_body or (agent_terminal and not agent_err))
                 ):
-                    result_seq += 1
-                    verified_review_seq = result_seq
-                pending_review_agents.discard(matched_agent)
+                    event_seq += 1
+                    verified_reviews.append((agent_launch_seq, event_seq))
                 continue
             matched_task = next(
                 (
@@ -2258,19 +2697,26 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
                 None,
             )
             if matched_task is not None:
-                is_g_task = pending_review_tasks.pop(matched_task)
+                is_terminal, is_err = _is_credible_task_terminal(sys_txt)
+                if not is_terminal:
+                    continue
+                task_info = pending_review_tasks.pop(matched_task)
+                is_g_task = bool(task_info.get("is_grounding"))
+                task_launch_seq = int(task_info.get("launch_seq", -1))
+                if "/" in matched_task:
+                    pending_review_tasks.pop(matched_task.rsplit("/", 1)[-1], None)
+                else:
+                    for alias_tid in [k for k in pending_review_tasks if k.endswith("/" + matched_task)]:
+                        pending_review_tasks.pop(alias_tid, None)
                 if is_g_task:
-                    if _grounding_result_verifies_docs(sys_txt, bool(_NONZERO_EXIT_RE.search(sys_txt)), large_doc_writes):
-                        result_seq += 1
-                        verified_review_seq = result_seq
-                elif (
-                    re.search(r"finished|completed|exited\s+with\s+code\s+0|完成", sys_txt, re.I)
-                    and not _NONZERO_EXIT_RE.search(sys_txt)
-                    and not _TOOL_DENIED_OR_ERR_RE.search(sys_txt)
-                    and not re.search(r"\b(?:failed|timed\s*out|killed)\b", sys_txt, re.I)
-                ):
-                    result_seq += 1
-                    verified_review_seq = result_seq
+                    if _grounding_result_verifies_docs(
+                        sys_txt, is_err, large_doc_writes, require_explicit_coverage=True
+                    ):
+                        event_seq += 1
+                        verified_reviews.append((task_launch_seq, event_seq))
+                elif not is_err:
+                    event_seq += 1
+                    verified_reviews.append((task_launch_seq, event_seq))
             continue
 
         if entry.get("type") in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
@@ -2335,7 +2781,13 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
         "checked_paths": checked_paths,
         "consulted_index": consulted_index,
         "large_doc_writes": large_doc_writes,
-        "has_independent_review": bool(latest_write_seq >= 0 and verified_review_seq > latest_write_seq),
+        "has_independent_review": bool(
+            latest_write_call_seq >= 0
+            and any(
+                cs > latest_write_call_seq and fs > latest_write_settle_seq
+                for cs, fs in verified_reviews
+            )
+        ),
         "active_model": active_model,
     }
 
@@ -2364,6 +2816,212 @@ def _code_family_mismatch_hint(client: str, active_model: str, payload: Dict[str
     return ""
 
 
+_PROMPT_SUBBLOCK_RE = re.compile(
+    r"^(?:新对话待选重负载工作流|未决重负载工作流|待确认派工|已否决|作废路线|新对话提示词|下一对话提示词|"
+    r"接续提示词|交接提示词|新会话提示词|待(?:用户)?拍板|待确认|请在此填入)",
+    re.I,
+)
+_PROMPT_CONT_PARA_RE = re.compile(
+    r"^(?:\*{0,2}(?:(?:工作流)?背景|要做什么(?:与后续计划)?|预计后果(?:与边界影响)?|已验证(?:进展)?|已完成|Git[^\n：:]{0,12}|工作区[^\n：:]{0,12}"
+    r"|未完成(?:事项)?|待办(?:事项)?|下一步(?:待办)?|剩余(?:事项)?|已否决[^\n：:]{0,12}|作废路线|替代路线|已拍板|作者决定|用户已确认"
+    r"|待(?:用户)?拍板|待确认|票据|状态|当前状态|恢复命令|选项卡|离线性能[^\n：:]{0,12}|完整\s*14\s*项[^\n：:]{0,12}"
+    r"|历史(?:背景|来源)|注意事项?|验收(?:要求|命令|标准)|执行(?:要求|步骤|范围)|约束|前提|目标|入口)\*{0,2}\s*[:：]"
+    r"|请(?:新对话|新会话|在?新(?:对话|会话)中?|读取|先|继续|核对|核查|按|基于|从当前|勿|不要)"
+    r"|\b(?:please\s+(?:read|continue|check|verify|resume|start|do\s+not)|(?:next\s+steps?|remaining|background|context|status|git|todo|verified|obsolete\s+routes?|superseded)\s*:))",
+    re.I,
+)
+_PROMPT_EXTERNAL_BREAK_RE = re.compile(
+    r"^\s*(?:(?:[-*•+]|(?:\(?[0-9一二三四五六七八九十]+[.)、．]|[①②③④⑤⑥⑦⑧⑨⑩]))\s*)?"
+    r"(?:\*{0,2}(?:补充(?:汇报|说明|核查|结论)?|另外|顺便|附注|本轮(?:补充|汇报|核查)?|总结|结论)\*{0,2}(?:[：:，,]|$)|(?:已核实|已实查|经核查|经核实|现有数据|全仓))",
+    re.I,
+)
+
+
+def _match_handoff_prompt_heading(raw_line: str, plain_line: str) -> Optional[Tuple[int, str, bool]]:
+    """复用 handoff_gate.PROMPT_MARKER_RE 识别独立起行的交接提示词标题。返回 (md_level, inline_body, is_bullet)。"""
+    if not plain_line:
+        return None
+    heading, *tail = re.split(r"[:：]", plain_line, maxsplit=1)
+    cleaned = heading.strip("#*【】[] \t")
+    is_bullet = bool(re.match(r"^\s*(?:[-*+]\s+|\(?[0-9一二三四五六七八九十]+[.)、．]\s*)", raw_line))
+    cleaned = re.sub(
+        r"^(?:[-*+]\s+|\(?[0-9一二三四五六七八九十]+[.)、．]\s*)",
+        "",
+        cleaned,
+    ).strip("#*【】[] \t")
+    if not handoff_gate.PROMPT_MARKER_RE.fullmatch(cleaned):
+        return None
+    md_match = re.match(r"^\s*(#{1,6})\s+", raw_line)
+    md_level = len(md_match.group(1)) if md_match else 0
+    inline_body = tail[0].strip() if tail else ""
+    return md_level, inline_body, is_bullet
+
+
+def _is_prompt_continuation_line(raw_line: str, stripped: str) -> bool:
+    """判定无围栏交接提示词在空行之后的新起行是否仍属提示词结构延续，避免吞掉跨空行外部汇报段。"""
+    if _PROMPT_EXTERNAL_BREAK_RE.search(stripped):
+        return False
+    if stripped.startswith("|"):
+        return True
+    if re.match(r"^\s*(?:[-*+]\s+|\(?[0-9一二三四五六七八九十]+[.)、．]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)", raw_line):
+        return True
+    if re.match(r"^\s*#{1,6}\s+", raw_line):
+        return True
+    if br_m := re.match(r"^\s*\*{0,2}【([^】\n]{2,36})】", raw_line):
+        if _PROMPT_SUBBLOCK_RE.search(br_m.group(1).strip()):
+            return True
+    if _PROMPT_CONT_PARA_RE.search(stripped):
+        return True
+    return False
+
+
+def _strip_handoff_prompt_sections(reply: str) -> str:
+    """按真实标题与区块界限剥离交接提示词区块，仅豁免提示词正文，保留正文提及与区块外事实汇报继续受检。"""
+    raw_lines = reply.splitlines()
+    plain_lines = list(user_words.markdown_unquoted_lines(reply))
+    kept: List[str] = []
+
+    in_prompt = False
+    prompt_md_level = 0
+    prompt_inline_para = False
+    prompt_inline_bullet = False
+    prompt_wait_fence = False
+    prompt_has_content = False
+    saw_blank_in_prompt = False
+    prompt_in_wrapper_fence = False
+    prompt_wrapper_fence_ch = ""
+    prompt_wrapper_fence_len = 0
+    prompt_intro_lines = 0
+    fence_ch = ""
+    fence_len = 0
+
+    for raw_line, plain_line in zip(raw_lines, plain_lines):
+        stripped = raw_line.strip()
+        fmatch = user_words.MARKDOWN_FENCE_RE.match(raw_line)
+        if not in_prompt:
+            if fence_ch:
+                if fmatch and fmatch[1][0] == fence_ch and len(fmatch[1]) >= fence_len and not fmatch[2].strip():
+                    fence_ch = ""
+                    fence_len = 0
+                kept.append("")
+                continue
+            if fmatch:
+                fence_ch = fmatch[1][0]
+                fence_len = len(fmatch[1])
+                kept.append("")
+                continue
+            hm = _match_handoff_prompt_heading(raw_line, plain_line)
+            if hm is not None:
+                md_level, inline_body, is_bullet = hm
+                in_prompt = True
+                prompt_md_level = md_level
+                prompt_inline_para = bool(inline_body) and not inline_body.endswith((":", "："))
+                prompt_inline_bullet = is_bullet and prompt_inline_para
+                prompt_wait_fence = not prompt_inline_para
+                prompt_has_content = prompt_inline_para
+                saw_blank_in_prompt = False
+                prompt_in_wrapper_fence = False
+                prompt_wrapper_fence_ch = ""
+                prompt_wrapper_fence_len = 0
+                prompt_intro_lines = 0
+                continue
+            kept.append(plain_line)
+            continue
+
+        if prompt_in_wrapper_fence:
+            if (
+                fmatch
+                and fmatch[1][0] == prompt_wrapper_fence_ch
+                and len(fmatch[1]) >= prompt_wrapper_fence_len
+                and not fmatch[2].strip()
+            ):
+                in_prompt = False
+                prompt_in_wrapper_fence = False
+                prompt_wrapper_fence_ch = ""
+                prompt_wrapper_fence_len = 0
+                prompt_has_content = False
+                saw_blank_in_prompt = False
+            continue
+
+        if fence_ch:
+            if fmatch and fmatch[1][0] == fence_ch and len(fmatch[1]) >= fence_len and not fmatch[2].strip():
+                fence_ch = ""
+                fence_len = 0
+            continue
+
+        if fmatch:
+            saw_blank_in_prompt = False
+            prompt_has_content = True
+            if prompt_wait_fence:
+                prompt_wait_fence = False
+                prompt_in_wrapper_fence = True
+                prompt_wrapper_fence_ch = fmatch[1][0]
+                prompt_wrapper_fence_len = len(fmatch[1])
+            else:
+                fence_ch = fmatch[1][0]
+                fence_len = len(fmatch[1])
+            continue
+
+        if not stripped:
+            if prompt_inline_para:
+                in_prompt = False
+                prompt_inline_para = False
+                prompt_has_content = False
+                saw_blank_in_prompt = False
+            elif prompt_has_content:
+                saw_blank_in_prompt = True
+            continue
+
+        new_section = False
+        if prompt_inline_bullet and re.match(r"^\s*(?:[-*+]\s+|\(?[0-9一二三四五六七八九十]+[.)、．]\s*)", raw_line):
+            new_section = True
+        elif re.match(r"^\s*(?:[-*_]\s*){3,}$", raw_line):
+            new_section = True
+        elif md_h := re.match(r"^\s*(#{1,6})\s+", raw_line):
+            if not re.match(r"^\s*####\s+流\s+.+（14\s*项完整参数明细）\s*$", raw_line):
+                if prompt_md_level == 0 or len(md_h.group(1)) <= prompt_md_level:
+                    new_section = True
+        elif br_h := re.match(r"^\s*\*{0,2}【([^】\n]{2,24})】\*{0,2}\s*$", raw_line):
+            if not _PROMPT_SUBBLOCK_RE.search(br_h.group(1).strip()):
+                new_section = True
+        elif saw_blank_in_prompt and not _is_prompt_continuation_line(raw_line, stripped):
+            new_section = True
+
+        if new_section:
+            in_prompt = False
+            prompt_inline_para = False
+            prompt_wait_fence = False
+            prompt_has_content = False
+            saw_blank_in_prompt = False
+            hm2 = _match_handoff_prompt_heading(raw_line, plain_line)
+            if hm2 is not None:
+                md_level, inline_body, is_bullet = hm2
+                in_prompt = True
+                prompt_md_level = md_level
+                prompt_inline_para = bool(inline_body) and not inline_body.endswith((":", "："))
+                prompt_inline_bullet = is_bullet and prompt_inline_para
+                prompt_wait_fence = not prompt_inline_para
+                prompt_has_content = prompt_inline_para
+                saw_blank_in_prompt = False
+                prompt_intro_lines = 0
+                continue
+            kept.append(plain_line)
+            continue
+
+        saw_blank_in_prompt = False
+        if re.match(r"^\s*#{1,6}\s+", raw_line):
+            prompt_has_content = False
+        else:
+            prompt_has_content = True
+        if prompt_wait_fence:
+            if prompt_intro_lines < 2 and stripped.endswith((":", "：")) and len(stripped) <= 60:
+                prompt_intro_lines += 1
+            else:
+                prompt_wait_fence = False
+
+    return "\n".join(kept).strip()
+
+
 def _check_turn_evidence_locked(
     payload: Dict[str, Any],
     reply: str,
@@ -2377,16 +3035,15 @@ def _check_turn_evidence_locked(
     defer_deliverable_review: bool = False,
     logs_dir: Optional[Path] = None,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
-    """统一执行三端回合实证核验（单次扫描，每回合至多拦截一次）：零探测否定、局部排查全称缺口、长文单端免审。"""
+    """统一执行三端回合实证核验（单次扫描，enforce 下每回合至多拦截一次，advisory 下独立记录各门禁观测）。"""
     record = state["turns"][turn_key]
     if _has_terminal_block_sig(record["blockedSignatures"]):
         return None
     raw_path = payload.get("transcriptPath") or payload.get("transcript_path")
     if not raw_path:
         return None
-    unquoted = "\n".join(user_words.markdown_unquoted_lines(reply))
-    # 仅豁免【新对话提示词】正文段落，保留其之前的事实汇报继续受检
-    body_for_check = unquoted.split("【新对话提示词】", 1)[0].strip() if "【新对话提示词】" in unquoted else unquoted
+    # 按真实交接提示词标题与章节界限仅剥离提示词区块，保留正文顺带提及与章节外事实汇报继续受检
+    body_for_check = _strip_handoff_prompt_sections(reply)
     if not body_for_check:
         return None
     plain = _strip_inline_code_spans(body_for_check)
@@ -2434,17 +3091,19 @@ def _check_turn_evidence_locked(
                 "不得直接宣称“已核实未连接/不存在/不可用”。"
                 "请按 R3.6/R4 先对本机已连渠道执行只读核实，或如实标明尚未核查。"
             )
-        return _emit_evidence_hit("unverified_negative_claim", "unverified-negative-claim", reason)
+        if hit := _emit_evidence_hit("unverified_negative_claim", "unverified-negative-claim", reason):
+            return hit
 
-    # Gate B: 仅核查少量局部路径（未读索引/清单且未做全仓检索）却下“现有数据/材料不足或需整体重做”的全称缺口定论
+    # Gate B: 仅核查少量局部路径（未读索引/清单且未做全仓检索）却下“现有数据/算例/实验/证据存量不足”的全称缺口定论
     if (has_gap_verdict and ev["succeeded"] > 0 and not ev["turn_truncated"]
             and not ev["consulted_index"] and len(ev["checked_paths"]) <= 3):
         reason = (
             "【user-guard 局部排查防全称缺口结论】本轮仅核查了少量局部路径（未读取项目总览/资产索引，也未执行全仓检索），"
-            "却直接给出了“现有数据/材料/实现不足或需整体重做”的全局定论。"
-            "请按 R3.6 先补查项目索引、资产目录或全仓检索核实存量，或如实标明“仅核查了哪些路径、尚未核查其余目录”。"
+            "却直接给出了“现有数据/算例/实验/证据存量不足”的全称定论。"
+            "请按 R3.6 先补查项目索引、资产目录或全仓检索核实存量，或将结论明确限定在已查路径范围内并标明尚未核查其余目录。"
         )
-        return _emit_evidence_hit("partial_scope_verdict", "partial-scope-verdict", reason)
+        if hit := _emit_evidence_hit("partial_scope_verdict", "partial-scope-verdict", reason):
+            return hit
 
     # Gate C: 单端整篇写入正式长文（.tex / .md / .rst）却无覆盖当前交付的独立复核记录且未标明初稿待审
     if (not defer_deliverable_review and ev["large_doc_writes"] and not ev["has_independent_review"]
@@ -2458,7 +3117,8 @@ def _check_turn_evidence_locked(
             "若确为阶段初稿，请如实标明“初稿待独立审校”及未核验范围。"
             + (f" {model_hint}" if model_hint else "")
         )
-        return _emit_evidence_hit("solo_deliverable_review", "solo-deliverable-review", reason)
+        if hit := _emit_evidence_hit("solo_deliverable_review", "solo-deliverable-review", reason):
+            return hit
 
     return None
 

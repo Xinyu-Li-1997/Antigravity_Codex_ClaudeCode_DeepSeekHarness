@@ -20,10 +20,10 @@
 | [skills/cae-axioms/](../template/user-guard/skills/cae-axioms/SKILL.md) | 通用 | 点名触发的公理审查与硬状态机技能：承载四层条款级单向公理分册与 [文献溯源](../template/user-guard/skills/cae-axioms/references/layer-citations.md)、双档状态机（`axiom_gate.py` 与 `_axiom_lib/`）、零 Mathlib 纯核 Lean 4 真内核驱动及净室 `packet_replay` 协议，零常驻钩子 |
 | [uguard_hook.py](../template/user-guard/hooks/uguard_hook.py) | 通用 + 上游 | 三端统一单入口钩子调度器（Antigravity、Codex、Claude Code）：按 `--client` 与 `--event` 懒加载串联下述四个事件处理脚本，每事件仅启 1 个 Python 进程，合并保留 `systemMessage` 与 `additionalContext`（保护 Codex `Stop` `continue: false` 硬停机），并从 `handoff/policy.json` 读取交接策略 |
 | [user_words.py](../template/user-guard/hooks/user_words.py) 与 `hooks/_lib/` | 通用 + 上游 | 跨平台文件锁、原子写、三端轨迹去噪与双窗口回复归档、`fleet_profile.local.json` 覆盖层合并；`_lib/` 含 `fs_safety.py`、`shell_lex.py`、`adaptive_policy.py` 与 `process_guard.py` |
-| [session_context_loader.py](../template/user-guard/hooks/session_context_loader.py) | 通用 + 上游 | 恢复与调用前门禁：普通回合零字节注入；自动压缩与手动 `/compact` 后分块补回原话、实质子代理摘要、未决票据总览与对账指针（手动 `/compact` 独立计数）；Antigravity `PreInvocation` 同步回查并提醒延迟落盘的跨轮空白交付 |
+| [session_context_loader.py](../template/user-guard/hooks/session_context_loader.py) | 通用 + 上游 | 恢复与调用前门禁：普通回合零字节注入；自动压缩与手动 `/compact` 后单调合并已核实原话并逐步单列未核实缺口、区分短句纠正与有效回指肯定、超预算优先保障最新指令与近期已核实裁定，并回补实质子代理摘要、未决票据总览与对账指针；Antigravity `PreInvocation` 同步回查延迟落盘的跨轮空白交付 |
 | [status_guard.py](../template/user-guard/hooks/status_guard.py) | 通用 + 上游 | 工具执行前门禁：守卫 `R4` 写边界（外部续租强绑定调用标识与目标）、`apply_patch`、`run_workflow` AST、`manage_task(send_input)`、只读代理与外部无头票据及裸调 CLI；放行同端只读多路与显式原生斜杠编排，AGY/Claude 未指示可写多路走宿主 `ask`，Codex 按 fail-closed `deny` |
-| [reply_repeat_guard.py](../template/user-guard/hooks/reply_repeat_guard.py) | 通用 + 上游 | 回合结束门禁（`CAE_HARNESS_DEPTH` 无头子进程跳过）：四通道归一化核验纯思考空停与空输出拒收后的元确认误报并执行单次硬追回，维护有界 `pendingEmptyCheckSteps` 跨轮抢占提醒；对外部无头 `run_id`、成败、Token 与 `reconcile_file` 账单、测试失败谎报、重复贴票与连续空等硬拦截；启发式实证默认 `advisory` 写入各端日志目录并豁免 `.agents/`、`skills/` 与 `skill.md` |
-| [handoff_gate.py](../template/user-guard/hooks/handoff_gate.py) | 通用 + 上游 | 长会话分级交接门禁：三端有钩子端默认均为 `advisory`；三端均将手动 `/compact` 独立计数不入自动熔断，Antigravity `/goal` 激活期不启发式强杀（支持中英文取消口令），仅硬触发进入 `drain` 并放行 `browser_close`、查询或取消定时与 `swarm/plan.json` |
+| [reply_repeat_guard.py](../template/user-guard/hooks/reply_repeat_guard.py) | 通用 + 上游 | 回合结束门禁（`CAE_HARNESS_DEPTH` 无头子进程跳过）：四通道归一化核验纯思考空停与空输出拒收后的元确认误报并执行单次硬追回，维护有界 `pendingEmptyCheckSteps` 跨轮抢占提醒（仅由明确取消补发语句清除）；对外部无头 `run_id`、成败、Token 与 `reconcile_file` 账单、测试失败谎报、重复贴票与连续空等硬拦截；启发式实证默认 `advisory` 落日志（Gate B 窄限于数据与实验存量断言，后台复核验可信终态与文档覆盖，提示词按独立章节剥离，豁免 `.agents/`、`skills/` 与 `skill.md`） |
+| [handoff_gate.py](../template/user-guard/hooks/handoff_gate.py) | 通用 + 上游 | 长会话分级交接门禁：三端有钩子端默认 `advisory`（Stage-1 仅报压力指标与读图开销，不阻拦探索）；三端均将手动 `/compact` 独立计数不入自动熔断，Antigravity `/goal` 激活期不启发式强杀（支持中英文取消口令），交接模板按需附“已否决／作废路线”且未取消票据按真态交接，硬触发 `drain` 放行 `browser_close`、定时查询取消与 `swarm/plan.json` |
 | [install.py](../install.py)、`install.ps1`、`install.sh` | 上游专属 | 校验非符号链接与非重解析点后按端裁剪分发三项课题技能与原生配置（`fleet-evolve` 仅留上游仓，同步保留用户本机 `fleet_profile.local.json`）；`--audit-upgrade` 输出四端四值 `capability_matrix` 与双轨信号 |
 | [fleet_state.py](../template/user-guard/skills/fleet-evolve/scripts/fleet_state.py) | 上游专属 | 核验 `upstream_config_repo` 身份；管理提案审批锁（`propose`/`approve`）、全覆核心脚本/安装脚本/钩子/规则/技能/路由/测试的 `core_sha256` 校验锁与重启重入锁 |
 | [router.py](../template/claude/router/router.py)、[ccswitch_admin.py](../template/claude/router/ccswitch_admin.py) | 通用 + 上游 | 本地回环 `/v1/messages` 前缀分流（注入卡片密钥转发非回环上游时强制 HTTPS、脱敏日志、遇 401/403 刷新缓存）及支持 `fleet_profile.local.json` 覆盖与 SQLite 在线备份的 CC Switch 切卡 |
@@ -86,9 +86,15 @@
 
 ### 3. 压缩双块恢复与跨会话接力不变量
 
-- **防二次截断与围栏闭合**：在最近 `recent_subagent_window` 条子代理返回中固定保留最新一条，归档与内联均基于完整 `raw_body` 独立截取；截断位置处于代码块内时，由 `_close_unbalanced_fence` 自动闭合围栏。
-- **双压缩窗口助手回复归档**：三端恢复钩子经 `select_compaction_window_assistant_replies` 与 `save_assistant_replies_markdown` 仅提取两次压缩边界间的实质助手回复，独立写入 `<session_id>_assistant_replies.md` 并与用户原话清单物理隔离。系统注入仅附路径与标题索引；遇简短确认指令时提示查阅归档核对完整方案。
-- **未决工作流独立分区**：`collapse_historical_cards` 折叠历史长表；`render_pending_workflow_block` 独立于原话预算直接读取磁盘 `<ticket_id>.json`。`plan --resume-ticket` 保留原 `session_id` 且不自动改绑，跨会话执行须重建当前会话票据。
+- **已核实原话单调合并与有界缺口复核**：`_handle_context_locked` 将落盘资格与提示去重解耦，在轨迹签名一致时按会话、稳定记录标识与正文指纹合并保留旧归档已核实记录，按步骤单列未核实缺口，成功写盘后再提交覆盖基线与文件摘要。静止缺口停止周期性全量空转，仅在新检查点或可补齐缺口的轨迹变更时重触发，瞬态读写失败做有界重试。
+- **短句纠正区分与超预算裁定优先**：三端共用格式器 `build_compaction_system_message` 删去字符长度捷径，先识纠正与撤回再匹配完整且已核实的回指肯定，明确推翻时折叠旧助手大纲并留归档指针。超预算路径先为最新用户指令与少量已核实裁定留白，将纯历史开篇轮次压缩并加注后续已核实裁定优先，按实计入标题、围栏与跨区间省略开销，保持 `subagent_head_ratio` 不变。
+- **防二次截断与双窗口助手归档**：在最近 `recent_subagent_window` 条子代理返回中固定保留最新一条，归档与内联基于完整 `raw_body` 独立截取并由 `_close_unbalanced_fence` 闭合代码块围栏。`select_compaction_window_assistant_replies` 与 `save_assistant_replies_markdown` 仅提取两压缩边界间的实质助手回复独立落盘，与用户原话物理隔离。
+- **未决工作流独立分区与条件性作废路线**：`collapse_historical_cards` 折叠历史长表，`render_pending_workflow_block` 独立读取磁盘 `<ticket_id>.json`。交接模板在发生路线变更时按需补充“已否决／作废路线”（含来源与替代方向）并将已推翻旧总纲标为历史来源；`plan --resume-ticket` 保留原 `session_id` 不自动改绑，失效票据可按用户授权用 `plan --cancel-ticket` 取消（已批准须加 `--force`，`freeze` 拒绝该变更命令，未取消者仍按真实状态交接）。
+
+### 4. 实证门禁边界与按需两步盲审
+
+- **实证门禁窄匹配与终态验真（`reply_repeat_guard.py`）**：Gate B 收窄至局部探测下的现有数据、算例、实验与证据存量全称断言，移除无资产主语的重做或重写触发并避免否定句误报，同时补全路径参数提取并收紧索引文件名识别；`advisory` 模式下 A、B 命中记录不再截断同回合 C 的观测日志。后台 `check-grounding` 审查仅在可信终态且证明覆盖本轮正式交付文档时确认复核通过；交接提示词豁免按独立标题章节边界剥离，正文提及标记词不再隐藏后续内容。
+- **按需净室两步盲审**：重大路线分歧时按需启用两步盲审，不挂载生命周期钩子，也不作每轮常驻流程。首步经兼容后端以 `--isolation clean_room` 仅传入用户原话、原始问题与外生约束盲推最小原语与反例；次步再对照仓库核验现役契约、守恒基线与真实调用方，汇总转述保留限定条件与免责但书。
 
 ---
 
@@ -187,10 +193,10 @@ python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标�
 ### 2. 状态机安全不变量、双哈希失活与净室 `packet_replay`
 
 - **单源严格 Schema、分档禁区与前驱哈希链**：拒绝未知键、重复 JSON 键、布尔冒充整数与字符串真值强转；`non_formalized_zones` 按 `--profile core` 与 `cae` 隔离以防连续分析与物理标签倒灌第一层；每次推进重算 `stage_digest` 与 `immutable_conflict_history` 哈希链并持跨平台文件锁写盘。
-- **双哈希精准失活与冲突吸收态**：每个锚定文件同时记录 `raw_sha256` 与 `\r\n -> \n` 归一化的 `normalized_sha256`。第 $k$ 关源码漂移仅将第 $k$ 关及下游置为 `STALE_INVALIDATED`。`HALT_ROOT_CONFLICT`、`HALT_CLOSURE_CONFLICT` 与 `HALT_VV_CONFLICT` 绝不因文件漂移解锁，仅开放 `rebase_ontology` 与 `downgrade_claim` 出边。
-- **净室复演与票据强绑定**：`export-packet` 剥离主会话自评结论，输出分支无关的固定盲审模板与 `blobs`，并自动排除案卷自身以防受跟踪案卷触发文件树漂移。升格 `VERIFIED_*` 需经支持 `--clean-room` 的后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）。`verify-replay` 交叉验签精确绑定当前 `packet_sha256` 的 `APPROVED` 票据、机械对账账本（默认核验完整 32 位 `run_id`，向后兼容旧式短标题加目录路径）、零改动净室回执（兼容 `<HOME>` 与 `<TEMP>` 脱敏路径还原）及逐关盲推断言，绝不自动执行包内命令。含实跑探针时升格须传 `--allow-probe-exec`，且 `exhaustive_domain` 探针须输出结构化 `verified_domain` 清单逐元素对账。
+- **双哈希精准失活与冲突吸收态**：每个锚定文件同时记录 `raw_sha256` 与 `\r\n -> \n` 归一化的 `normalized_sha256`。第 $k$ 关源码漂移仅将第 $k$ 关及下游置为 `STALE_INVALIDATED`。`HALT_ROOT_CONFLICT`、`HALT_CLOSURE_CONFLICT` 与 `HALT_VV_CONFLICT` 绝不因文件漂移解锁，仅开放 `rebase_ontology` 与 `downgrade_claim` 出边，冲突派生子单永久锁定 `ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED` 而不被后续 `advance` 覆写。
+- **净室复演与票据强绑定**：`export-packet` 剥离主会话自评结论，输出分支无关的固定盲审模板与 `blobs`，并自动排除案卷自身以防受跟踪案卷触发文件树漂移。升格 `VERIFIED_*` 需经支持 `--clean-room` 的后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`），严禁脱离 `verify-replay` 整单升格回执在纯文本报告中口头颁发状态标签。`verify-replay` 交叉验签精确绑定当前 `packet_sha256` 的 `APPROVED` 票据、机械对账账本（默认核验完整 32 位 `run_id`，向后兼容旧式短标题加目录路径）、零改动净室回执（兼容 `<HOME>` 与 `<TEMP>` 脱敏路径还原）及逐关盲推断言，绝不自动执行包内命令。含实跑探针时升格须传 `--allow-probe-exec`，且 `exhaustive_domain` 探针须输出结构化 `verified_domain` 清单逐元素对账。
 
 ### 3. 纯核 Lean 4 反空真门禁与真内核重放
 
-- **静态预检硬短路**：剥离注释、原始字符串与字符字面量并保留插值字符串内嵌代码，逐词法拦截不安全原语与元编程指令（`sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`partial`、`opaque`、`implemented_by`、`extern`、`csimp`、`initialize`、`run_cmd`、`native_decide`、`macro_rules`、`elab_rules`、`#eval`、`#reduce`）。同时仅独占行放行 `set_option autoImplicit false` 并核验零前提 `Nonempty` 见证。
-- **受控真内核编译与重放（`--run-lean` / `--wsl-lean`）**：内置目录真内核校验锁定黄金版本前缀 Lean `4.36.x`（版本失配报 `GOLDEN_BASELINE_VERSION_MISMATCH` 拒绝静默跳过，自定义目录含 `LogicCore.lean` 时诚实输出版本跳过提示），并锁验 `KernelAudit.lean` SHA-256。编译 `.olean` 在洁净临时目录与隔离 `LEAN_PATH` 中完成，随后禁初始化器执行 `Kernel.Environment.replay`，逐常量核查 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}` 与 `LogicCore.lean` 44 条黄金签名。四份纯核骨架均零 Mathlib、零 Lake，Windows 与 WSL2 可独立校验。
+- **静态预检硬短路**：剥离注释、原始字符串与字符字面量并保留插值字符串内嵌代码，逐词法拦截不安全原语与元编程指令（`sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`partial`、`opaque`、`implemented_by`、`extern`、`csimp`、`initialize`、`run_cmd`、`native_decide`、`macro_rules`、`elab_rules`、`#eval`、`#reduce`）。静态预检、原生与 WSL 真内核三层统一校验受审源码模块身份（拒绝保留名 `Init`、禁名与含点号非法模块文件）并共用 `Init` 及本轮合法源码模块白名单，仅独占行放行 `set_option autoImplicit false` 并核验零前提 `Nonempty` 见证。
+- **受控真内核编译与重放（`--run-lean` / `--wsl-lean`）**：内置目录真内核校验锁定黄金版本前缀 Lean `4.36.x`（版本失配报 `GOLDEN_BASELINE_VERSION_MISMATCH` 拒绝静默跳过，自定义目录含 `LogicCore.lean` 时诚实输出版本跳过提示），并锁验 `KernelAudit.lean` SHA-256。原生与 WSL 编译 `.olean` 前先对受审模块按 `import` 依赖执行确定性拓扑排序（循环导入显式拦截），在洁净临时目录与隔离 `LEAN_PATH` 中完成编译，随后禁初始化器执行 `Kernel.Environment.replay`，逐常量核查 `collectAxioms` 闭包属于 `{propext, Classical.choice, Quot.sound}` 与 `LogicCore.lean` 44 条黄金签名。四份纯核骨架均零 Mathlib、零 Lake，Windows 与 WSL2 可独立校验。

@@ -19,8 +19,11 @@ from .case import (
     _case_profile,
     _collect_all_stage_artifact_hashes,
     _compute_stage_digest,
+    _describe_root_conflict_origin,
+    _is_conflict_derived_child_case,
     _reconstruct_expected_next_stage,
     _resolve_case_project_root,
+    _set_claim_statuses,
     _verify_case_schema_version,
     _verify_conflict_history_chain,
     reconcile_case_freshness,
@@ -808,6 +811,20 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         artifacts_union_sha = canonical_json_sha256(_collect_all_stage_artifact_hashes(case_doc))
         code_shas = compute_gate_code_sha256()
 
+        is_conflict_child = _is_conflict_derived_child_case(case_doc)
+        if is_conflict_child:
+            origin_code, origin_desc = _describe_root_conflict_origin(case_doc)
+            lineage_instruction = (
+                f"（本单系冲突派生子单，原命题 root_claim {origin_desc}，"
+                "严禁将现行有效命题冒充原命题）。"
+            )
+        else:
+            origin_code = ""
+            lineage_instruction = (
+                "（若发生过冲突派生，须按 effective_claim_chain 与冲突历史区分原命题系不良构、实证失败或不可满足，"
+                "严禁将有效命题冒充原命题）。"
+            )
+
         manifest_body: Dict[str, Any] = {
             "packet_version": REPLAY_PROTOCOL_VERSION,
             "schema_version": SCHEMA_VERSION,
@@ -818,6 +835,7 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
             "extra_included_paths": sorted(set(extra_included_paths)),
             "root_claim": case_doc.get("root_claim"),
             "root_claim_sha256": case_doc.get("root_claim_sha256"),
+            "root_conflict_origin_status": origin_code or None,
             "effective_claim": case_doc.get("effective_claim"),
             "effective_claim_chain": case_doc.get("effective_claim_chain"),
             "effective_claim_hash": case_doc.get("effective_claim_hash"),
@@ -833,7 +851,7 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
             "blind_stages": blind_stages,
             "replay_instructions": (
                 "请仅基于本包内 manifest.json 与 blobs/<sha256> 独立逐关复演有效命题 effective_claim"
-                "（若发生过降格，原命题 root_claim 已知不可满足，严禁将有效命题冒充原命题）。"
+                f"{lineage_instruction}"
                 "对 covered_stages 中每一关输出三值判决 consistent / inconsistent / insufficient_context"
                 "（缺上下文时在 requested_paths 中列出缺失文件路径，严禁脑补），并在 blind_assertions 中独立给出关键被剥离判断供机械比对。"
             ),
@@ -886,6 +904,24 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         "clean_room_note": "请经 cae_harness.py plan 审批后，对独立包目录执行 cae_harness.py task --clean-room --target <packet_dir> --kind review，再将回执交 verify-replay 验签。",
     }, ensure_ascii=False, indent=2))
     return 0
+
+
+def _revoke_existing_verified_certificate(
+    case_doc: Dict[str, Any],
+    *,
+    revoked_status: str,
+    attempt_seq: int,
+) -> None:
+    """若案卷已有生效的 VERIFIED 复演证书，遇复演否决或现场探针实证失败立即撤销旧证书并降回 STRUCTURE_PASSED。"""
+    old_cert = case_doc.get("replay_certificate")
+    if isinstance(old_cert, dict) and old_cert.get("status") == "REPLAY_VERIFIED":
+        old_cert["status"] = revoked_status
+        old_cert["revoked_at"] = _now_utc_iso()
+        old_cert["revoked_by_attempt_seq"] = attempt_seq
+        case_doc["verification_level"] = "STRUCTURE_ONLY"
+        case_doc["t_assertion_level"] = "NO_T_ASSERTION"
+        case_doc["current_state"] = "STRUCTURE_PASSED"
+        _set_claim_statuses(case_doc, "STRUCTURE_ONLY_UNVERIFIED")
 
 
 def _append_replay_attempt(case_doc: Dict[str, Any], entry_body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1169,20 +1205,11 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
 
         if inconsistent_stages or blind_mismatches:
             # B10 清零：若该案卷此前已升格 VERIFIED_*，一旦被合法净室复演否决，立即撤销旧证书并降回 STRUCTURE_PASSED！
-            old_cert = case_doc.get("replay_certificate")
-            if isinstance(old_cert, dict) and old_cert.get("status") == "REPLAY_VERIFIED":
-                old_cert["status"] = "REVOKED_BY_REPLAY_CONFLICT"
-                old_cert["revoked_at"] = _now_utc_iso()
-                old_cert["revoked_by_attempt_seq"] = attempt_entry["attempt_seq"]
-                case_doc["verification_level"] = "STRUCTURE_ONLY"
-                case_doc["t_assertion_level"] = "NO_T_ASSERTION"
-                case_doc["current_state"] = "STRUCTURE_PASSED"
-                if len(case_doc.get("effective_claim_chain") or []) > 1:
-                    case_doc["original_claim_status"] = "ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED"
-                    case_doc["effective_claim_status"] = "STRUCTURE_ONLY_UNVERIFIED"
-                else:
-                    case_doc["original_claim_status"] = "STRUCTURE_ONLY_UNVERIFIED"
-                    case_doc["effective_claim_status"] = "STRUCTURE_ONLY_UNVERIFIED"
+            _revoke_existing_verified_certificate(
+                case_doc,
+                revoked_status="REVOKED_BY_REPLAY_CONFLICT",
+                attempt_seq=attempt_entry["attempt_seq"],
+            )
             _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
             if inconsistent_stages:
                 raise GateError(
@@ -1284,7 +1311,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                         "PROBE_RERUN_REQUIRED_FOR_VERIFIED",
                         "升格 VERIFIED 时必须显式传入 --allow-probe-exec 以在终态哈希下现场重跑本地已锁定实跑探针",
                     )
-                # B10 清零：重跑探针失败也要保留失败账本记录，绝不丢账
+                # B10 清零：重跑探针失败须保留失败账本记录，并同步撤销已失信的既有 VERIFIED 证书，绝不让旧证书继续通过 --require-verified
                 try:
                     for pw in live_probes:
                         rerun_probes.append(rerun_live_probe(pw, project_root))
@@ -1292,6 +1319,11 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                     attempt_entry["outcome"] = "probe_rerun_failed"
                     body_no_h = {k: v for k, v in attempt_entry.items() if k != "entry_hash"}
                     attempt_entry["entry_hash"] = canonical_json_sha256(body_no_h)[:24]
+                    _revoke_existing_verified_certificate(
+                        case_doc,
+                        revoked_status="REVOKED_BY_PROBE_RERUN_FAILURE",
+                        attempt_seq=attempt_entry["attempt_seq"],
+                    )
                     _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
                     raise
 
@@ -1322,7 +1354,6 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             case_doc["verification_level"] = "VERIFIED"
             last_meta = (records[stages[-1]].get("meta") or {})
             can_assert_t = (last_meta.get("allow_t_assertion") is True) and (not packet_fitting_suspected)
-            is_child_claim = len(case_doc.get("effective_claim_chain") or []) > 1
             if can_assert_t:
                 case_doc["t_assertion_level"] = "T_ASSERTED"
                 case_doc["current_state"] = "VERIFIED_T_ASSERTED"
@@ -1331,9 +1362,8 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 case_doc["t_assertion_level"] = "NO_T_ASSERTION"
                 case_doc["current_state"] = "VERIFIED_NO_T"
                 eff_status = "VERIFIED_NO_T_ASSERTION"
-            # Opus B5 清零：降格/重构子单升格绝不改写 original_claim_status，原命题永久标为不可满足
-            case_doc["effective_claim_status"] = eff_status
-            case_doc["original_claim_status"] = "ORIGINAL_UNSAT_DOWNGRADED_OR_REBASED" if is_child_claim else eff_status
+            # Opus B5 清零：按显式谱系事件保护冲突派生子单的 original_claim_status，淘汰链长隐式推断
+            _set_claim_statuses(case_doc, eff_status)
         else:
             stage_certs = case_doc.setdefault("stage_replay_certificates", {})
             for st in covered_stages:

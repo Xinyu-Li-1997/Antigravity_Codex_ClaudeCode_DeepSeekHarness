@@ -105,6 +105,7 @@ def _default_compaction_state(conversation_id: str) -> Dict[str, Any]:
         "lastInjectedCheckpointStep": -1,
         "explicitResumeInjected": False,
         "archiveComplete": False,
+        "archiveCoverage": {},
         "lastExplicitCompact": [],
         "hasExplicitUserInput": False,
         "checkpointSteps": [],
@@ -146,7 +147,7 @@ def _load_compaction_state(state_file: Path, conversation_id: str) -> Dict[str, 
                 for key in default.keys() - {"lastInjectedCheckpointStep", "explicitResumeInjected"}:
                     merged[key] = default[key]
             for key in ("scannedTranscriptIdentity", "scannedTranscriptAnchor", "scannedTranscriptMtimeNs",
-                        "archiveComplete", "lastExplicitCompact"):
+                        "archiveComplete", "archiveCoverage", "lastExplicitCompact"):
                 if merged[key] is None:
                     merged[key] = default[key]
             for key in default:
@@ -267,7 +268,7 @@ def _scan_transcript_incrementally(
     try:
         file_stat = transcript_path.stat()
     except OSError:
-        return False
+        return _reconcile_agy_controls(transcript_path, state, [])
 
     file_size = file_stat.st_size
     offset = int(state.get("scannedByteOffset", 0))
@@ -290,11 +291,15 @@ def _scan_transcript_incrementally(
             # 用打开后的文件身份确定快照，避免轨迹替换时把旧游标或空白重置写回磁盘。
             opened = os.fstat(stream.fileno())
             if [opened.st_dev, opened.st_ino] != identity:
-                return False
+                return _reconcile_agy_controls(transcript_path, state, [])
             if needs_reset:
                 previous_checkpoint = state["lastInjectedCheckpointStep"] if prev_name != transcript_path.name else -1
+                preserved_complete = bool(state.get("archiveComplete", False))
+                preserved_coverage = state.get("archiveCoverage") if isinstance(state.get("archiveCoverage"), dict) else {}
                 state.update(_default_compaction_state(state["conversationId"]))
                 state["lastInjectedCheckpointStep"] = previous_checkpoint
+                state["archiveComplete"] = preserved_complete
+                state["archiveCoverage"] = preserved_coverage
                 state.pop("pendingArchive", None)
                 offset = 0
                 changed = True
@@ -306,7 +311,11 @@ def _scan_transcript_incrementally(
                 offset and state.get("scannedTranscriptAnchor") not in (None, "", anchor)
             )
             if rewritten:
+                preserved_complete = bool(state.get("archiveComplete", False))
+                preserved_coverage = state.get("archiveCoverage") if isinstance(state.get("archiveCoverage"), dict) else {}
                 state.update(_default_compaction_state(state["conversationId"]))
+                state["archiveComplete"] = preserved_complete
+                state["archiveCoverage"] = preserved_coverage
                 state.pop("pendingArchive", None)
                 offset = new_offset = 0
                 scanned_tail = b""
@@ -353,9 +362,9 @@ def _scan_transcript_incrementally(
                         or step.get("source") == "USER_EXPLICIT" or step.get("media") or step.get("tool_calls")):
                     parsed_steps.append(step)
     except OSError:
-        return changed
+        return _reconcile_agy_controls(transcript_path, state, parsed_steps) or changed
     if new_offset == offset:
-        return changed
+        return _reconcile_agy_controls(transcript_path, state, parsed_steps) or changed
 
     latest_cp = int(state.get("latestCheckpointStep", -1))
     has_user = bool(state.get("hasExplicitUserInput", False))
@@ -512,49 +521,70 @@ def _unclosed_markdown_fence(text: str) -> str:
 
 
 def _close_unbalanced_fence(text: str, max_len: Optional[int] = None) -> str:
-    if max_len is not None and len(text) > max_len:
-        text = text[:max_len]
+    if max_len is not None:
+        limit: Optional[int] = max(0, int(max_len))
+        if len(text) > limit:
+            text = text[:limit]
+    else:
+        limit = None
     fence = _unclosed_markdown_fence(text)
     if not fence:
         return text
-    closing = ("\n" if text and not text.endswith("\n") else "") + fence
-    if max_len is not None and len(text) + len(closing) > max_len:
-        keep = max(0, max_len - len(closing))
+    if limit is None:
+        closing = ("\n" if text and not text.endswith("\n") else "") + fence
+        return text + closing
+    while True:
+        closing = ("\n" if text and not text.endswith("\n") else "") + fence
+        if len(text) + len(closing) <= limit:
+            return text + closing
+        keep = limit - len(closing)
+        if keep <= 0:
+            return ""
         text = text[:keep]
         fence = _unclosed_markdown_fence(text)
         if not fence:
             return text
-        closing = ("\n" if text and not text.endswith("\n") else "") + fence
-        if len(text) + len(closing) > max_len:
-            return text[:max_len]
-    return text + closing
 
 
 def _truncate_single_item(content: str, turn: int, max_chars: int = MAX_INLINE_ITEM_CHARS) -> str:
-    if len(content) <= max_chars:
-        return _close_unbalanced_fence(content)
+    limit = max(0, int(max_chars))
+    if limit <= 0:
+        return ""
+    if len(content) <= limit:
+        return _close_unbalanced_fence(content, limit)
     marker = f"\n...[第 {turn} 条记录的中间部分省略]...\n"
-    usable = max(max_chars - len(marker), 80)
-    tail_len = min(120, max(usable // 3, 25))
-    head_len = max(usable - tail_len, 40)
-    head_part = _close_unbalanced_fence(content[:head_len].rstrip())
-    tail_part = _close_unbalanced_fence(content[-tail_len:].lstrip())
-    return f"{head_part}{marker}{tail_part}"
+    if limit <= len(marker) + 20:
+        return _close_unbalanced_fence(content, limit)
+    usable = limit - len(marker)
+    tail_len = min(120, max(usable // 3, 10))
+    head_len = max(1, usable - tail_len)
+    head_part = _close_unbalanced_fence(content[:head_len].rstrip(), head_len)
+    tail_raw = content[-tail_len:].lstrip()
+    rem_tail = max(0, limit - len(head_part) - len(marker))
+    tail_part = _close_unbalanced_fence(tail_raw, rem_tail)
+    combined = f"{head_part}{marker}{tail_part}"
+    return _close_unbalanced_fence(combined, limit)
 
 
 def _format_inline_subagent_section(
     subagent_returns: List[Dict[str, Any]],
     policy: Optional[Dict[str, Any]] = None,
+    *,
+    max_total_chars: Optional[int] = None,
 ) -> str:
     if not subagent_returns:
         return ""
     cfg = policy if isinstance(policy, dict) else _resolve_loader_policy("")
     sub_total_cap = int(cfg["inline_subagent_total_chars"])
+    if max_total_chars is not None:
+        sub_total_cap = min(sub_total_cap, max(0, int(max_total_chars)))
     sub_item_cap = int(cfg["inline_subagent_item_chars"])
     sub_head_ratio = float(cfg.get("subagent_head_ratio", 0.58))
     title = "【最近子代理返回摘要（采纳前须按 R6 核对原文件或子代理日志）】"
+    if sub_total_cap <= len(title) + 20:
+        return ""
     chosen_blocks: List[str] = []
-    used = len(title) + 2
+    used = len(title) + 3
     for item in reversed(subagent_returns):
         label = str(item.get("label") or item.get("agent_id") or "subagent").strip()
         trunc_tag = " | 轨迹截断" if item.get("truncated") else ""
@@ -563,30 +593,233 @@ def _format_inline_subagent_section(
         collapsed_sub_text = user_words.collapse_historical_cards(raw_sub_text)
         body = _close_unbalanced_fence(user_words.summarize_subagent_return(collapsed_sub_text, sub_item_cap, sub_head_ratio))
         blk = f"· [{label} | Step {item['step_index']}{trunc_tag}]{log_hint}\n{body}"
-        cost = len(blk) + (2 if chosen_blocks else 1)
-        if used + cost > sub_total_cap:
+        sep_cost = 2 if chosen_blocks else 0
+        if used + sep_cost + len(blk) > sub_total_cap:
             break
         chosen_blocks.append(blk)
-        used += cost
+        used += sep_cost + len(blk)
     if not chosen_blocks:
         return ""
     chosen_blocks.reverse()
     return "\n\n" + title + "\n" + "\n\n".join(chosen_blocks)
 
 
-_SHORT_REFERENTIAL_CONFIRM_RE = re.compile(
-    r"(?:批准|同意|确认|按你建议|按推荐|按方案|照此|就这么|可以|继续|执行|全按|采纳|一并做|ok\b|yes\b|approve|proceed|lgtm|go ahead)",
+_INLINE_CODE_SPAN_RE = re.compile(r"`[^`\r\n]*`")
+_CITED_STEP_RE = re.compile(r"(?i)(?:\bstep\s*#?\s*(\d+)\b|第\s*(\d+)\s*步)")
+_ACTION_BOUND_STEP_RE = re.compile(
+    r"(?:批准|同意|采纳|采用|确认|按|照|执行|实施|遵循|approve|proceed\s+with|follow|adopt|use)"
+    r"[^\n，,。；;]{0,16}?(?:\bstep\s*#?\s*(\d+)\b|第\s*(\d+)\s*步)",
+    re.I,
+)
+_REF_ONLY_STEP_RE = re.compile(
+    r"(?:\bstep\s*#?\s*\d+\b|第\s*\d+\s*步)[^\n，,。；;]{0,10}"
+    r"(?:仅供参考|仅作参考|仅作背景|不用管|忽略即可|作为参考|\bfor\s+reference\s+only\b|\bfyi\b)",
     re.I,
 )
 
+_TURN_OVERTURN_OR_REJECT_RE = re.compile(
+    r"(?:推翻|否决|作废|废弃|废止|撤回|推倒重来|重写整套|彻底重写|全盘推翻|另起炉灶|"
+    r"(?:别|不要|不要再|别再|不再|停止|禁止|切勿|勿|拒绝)(?:继续|按|采纳|采用|批准|同意|确认|执行|实施|使用|保留|照此|沿用)|"
+    r"别再|不要再|拒绝|不同意|不批准|不认可|不采纳|不采用|不接受|驳回|打回|"
+    r"不对|全错了|搞错了|方案错了|方向错了|路线错了|旧方案错|旧路线错|"
+    r"\b(?:do\s+not|don't|cannot|can't|won't|never|stop)\s+(?:proceed|approve|continue|follow|use|keep|adopt|apply)\b|"
+    r"\b(?:not\s+(?:ok|okay|approved|agreed)|reject(?:ed)?|overturn(?:ed)?|revert|scrap|discard|cancel\s+previous|withdraw)\b)",
+    re.I,
+)
+_TURN_NEGATED_CONFIRM_RE = re.compile(
+    r"(?:先别|先不要|暂不|暂缓|暂停|别急着|未批准|没批准|尚未批准|不是批准|并非同意|纠正|更正|改一下|修改一下|不是这样|不行|不可以|"
+    r"\bno\b[,，!！.\s]*(?:stop|wait|don't|do\s+not|not\b|thanks?\b)|"
+    r"\b(?:hold\s+off|wait|not\s+yet|disagree|incorrect|wrong)\b)",
+    re.I,
+)
+_NEGATIVE_OPTION_RE = re.compile(
+    r"^(?:(?:no|nope|nah|cancel(?:led|ed)?|reject(?:ed)?|decline(?:d)?|deny|denied|abort|stop|skip|none)\b"
+    r"(?:[\s,，.;；:：!！\-—/]|$)"
+    r"|(?:否|不是|不要|不用|不需要|取消|拒绝|放弃|暂不|跳过|均不选|都不选|不执行|不采纳|不同意|不批准)"
+    r"(?:[\s,，。.;；:：!！\-—/、]|$))",
+    re.I,
+)
+_PURE_SHORT_CONFIRM_RE = re.compile(
+    r"^(?:(?:好的|好|行|嗯|可以|没问题|收到)[，,、\s]*)?"
+    r"(?:批准|同意|确认|采纳|照此(?:执行|办理|处理)?|就这么(?:办|做|定)|全按(?:此|上面|上述|推荐|建议)?(?:执行|做)?|一并做|"
+    r"按(?:你|上述|上面|前述|这个|该|原|推荐)?(?:建议|方案|计划|提案|第\s*\d+\s*步|step\s*#?\s*\d+)|"
+    r"ok|okay|yes|approve(?:d)?|proceed|lgtm|go\s+ahead)"
+    r"(?:[，,、\s]*(?:继续|执行|开始|做吧|处理|实施|推进|落盘|吧|了|即可|proceed|go\s+ahead))?[。！!.～~]*$",
+    re.I,
+)
+_PROPOSAL_REFERENTIAL_CONFIRM_RE = re.compile(
+    r"(?:按你建议|按推荐|按\s*(?:该|此|上述|上面|刚才|前文|原|第\s*\d+\s*步|step\s*#?\s*\d+)?方案|"
+    r"按\s*(?:此|上述|上面|该)计划|按\s*(?:step\s*#?\s*\d+|第\s*\d+\s*步)|照此|就这么|全按|"
+    r"采纳\s*(?:上述|该|此|方案|建议|提案|第\s*\d+\s*步|step\s*#?\s*\d+)|"
+    r"批准\s*(?:上述|该|此|方案|计划|提案|执行|第\s*\d+\s*步|step\s*#?\s*\d+)|"
+    r"同意\s*(?:上述|该|此|方案|计划|提案|建议|第\s*\d+\s*步|step\s*#?\s*\d+)|"
+    r"\b(?:approve|proceed\s+with|go\s+ahead\s+with|follow)\s+(?:this|that|the\s+plan|the\s+proposal|step\s*#?\s*\d+)\b)",
+    re.I,
+)
+_EXPLICIT_RULING_LANDMARK_RE = re.compile(
+    r"(?:\[R8\]|【(?:新定论|最新定论|最终定论|拍板|裁定|推翻旧路线|作废旧路线|路线变更|方向变更)】|"
+    r"(?:推翻|废止|作废|废弃|取消|否定)(?:此前|之前|前面|第\s*\d+\s*轮|原|旧)(?:路线|方案|分类|假设|架构|分支|结论|计划)|"
+    r"(?:路线|方向|方案|架构)(?:切换|变更|推翻|重构)为|"
+    r"(?:最终|正式|明确)(?:拍板|定论|裁定|决定)|"
+    r"(?:以本轮|从现在起|自此)(?:为准|统一|改为))",
+    re.I,
+)
+
+_MAX_HISTORICAL_HEAD_BODY_CHARS = 500
+_MAX_PINNED_RULINGS = 3
+
+
+def _extract_unquoted_prose(content: Any) -> str:
+    if not isinstance(content, str) or not content.strip():
+        return ""
+    lines = [
+        _INLINE_CODE_SPAN_RE.sub(" ", ln).strip()
+        for ln in user_words.markdown_unquoted_lines(content)
+    ]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+_CODEX_OPTION_REPLY_RE = re.compile(
+    r"^<send_user_message_question_reply>([\s\S]+?)</send_user_message_question_reply>$",
+    re.I,
+)
+_CLAUDE_QUOTED_QA_PAIR_RE = re.compile(r'"(?:[^"\\]|\\.)*"\s*=\s*"((?:[^"\\]|\\.)*)"')
+_OPTION_ANSWER_PREFIX_RE = re.compile(r"^(?:回答|答案|选择|user\s+selected|answer|selected)\s*[:：]\s*(.+)$", re.I)
+_OPTION_QUESTION_PREFIX_RE = re.compile(r"^(?:问题|question)\s*[:：]", re.I)
+_OPTION_QMARK_KV_RE = re.compile(r"^.+?[?？]\s*[:：]\s*(.+)$")
+
+
+def _extract_ask_option_answers(plain: str) -> List[str]:
+    """兼容 AGY / Codex / Claude 真实 ask_question_answer 格式，抽取非空回答值列表。"""
+    text = plain.strip()
+    if not text:
+        return []
+    m_cx = _CODEX_OPTION_REPLY_RE.fullmatch(text)
+    if m_cx:
+        text = m_cx.group(1).strip()
+        if not text:
+            return []
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if raw_lines and raw_lines[0].startswith("【选项框回答") and raw_lines[0].endswith("】"):
+        raw_lines = raw_lines[1:]
+    body = "\n".join(raw_lines).strip()
+    if not body:
+        return []
+
+    # 兼容 Claude 字符串格式：'"Proceed?"="No"' 或 '"Q1"="No", "Q2"="Cancel".'
+    qa_matches = list(_CLAUDE_QUOTED_QA_PAIR_RE.finditer(body))
+    if qa_matches:
+        residual = _CLAUDE_QUOTED_QA_PAIR_RE.sub("", body)
+        if not residual.strip(" ,，;；.。"):
+            vals = [m.group(1).replace('\\"', '"').strip() for m in qa_matches]
+            return [v for v in vals if v]
+
+    # 若正文包含显式“回答/Answer：”行，则跳过单独的“问题/Question：”引导行
+    has_explicit_answer_line = any(_OPTION_ANSWER_PREFIX_RE.match(ln) for ln in raw_lines)
+    answers: List[str] = []
+    for ln in raw_lines:
+        item = re.sub(r"^(?:[-*+]\s+|\d+[.)、]\s*)", "", ln).strip()
+        if not item:
+            continue
+        if has_explicit_answer_line and _OPTION_QUESTION_PREFIX_RE.match(item):
+            continue
+        m_ans = _OPTION_ANSWER_PREFIX_RE.match(item)
+        if m_ans:
+            val = m_ans.group(1).strip()
+            if val:
+                answers.append(val)
+            continue
+        m_qkv = _OPTION_QMARK_KV_RE.match(item)
+        if m_qkv:
+            val = m_qkv.group(1).strip()
+            if val:
+                answers.append(val)
+            continue
+        if "：" in item:
+            _, _, rhs = item.partition("：")
+            val = rhs.strip()
+            if val:
+                answers.append(val)
+                continue
+        answers.append(item)
+    return answers
+
+
+def _extract_cited_step(plain: str) -> Optional[int]:
+    if not plain:
+        return None
+    action_matches = list(_ACTION_BOUND_STEP_RE.finditer(plain))
+    if action_matches:
+        raw = action_matches[-1].group(1) or action_matches[-1].group(2)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    cleaned = _REF_ONLY_STEP_RE.sub(" ", plain)
+    matches = list(_CITED_STEP_RE.finditer(cleaned))
+    if not matches:
+        matches = list(_CITED_STEP_RE.finditer(plain))
+    if not matches:
+        return None
+    raw = matches[-1].group(1) or matches[-1].group(2)
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _classify_latest_user_turn(words: List[Dict[str, Any]]) -> Tuple[str, Optional[int]]:
+    """对最新用户轮次做来源与语义分级：返回 (stance, cited_step)，stance 为 confirm/reject/neutral。"""
+    if not words:
+        return "neutral", None
+    latest_item = words[-1]
+    if not isinstance(latest_item, dict):
+        return "neutral", None
+    if latest_item.get("truncated") or latest_item.get("provenance_verified") is False:
+        return "neutral", None
+    plain = _extract_unquoted_prose(latest_item.get("content"))
+    if not plain:
+        return "neutral", None
+    is_option = latest_item.get("kind") == "ask_question_answer"
+    option_answers = _extract_ask_option_answers(plain) if is_option else []
+    eval_text = ("\n".join(option_answers).strip() or plain) if is_option else plain
+    cited_step = _extract_cited_step(eval_text)
+    if _TURN_OVERTURN_OR_REJECT_RE.search(eval_text):
+        return "reject", cited_step
+    if is_option and option_answers and all(_NEGATIVE_OPTION_RE.match(ans.strip()) for ans in option_answers):
+        return "neutral", cited_step
+    if _NEGATIVE_OPTION_RE.match(eval_text.strip()):
+        return "neutral", cited_step
+    if _TURN_NEGATED_CONFIRM_RE.search(eval_text):
+        return "neutral", cited_step
+    if eval_text.rstrip().endswith(("?", "？")):
+        return "neutral", cited_step
+    if is_option:
+        if len(plain) <= 240:
+            return "confirm", cited_step
+        return "neutral", cited_step
+    if len(plain) <= 200 and (
+        _PURE_SHORT_CONFIRM_RE.fullmatch(plain) or _PROPOSAL_REFERENTIAL_CONFIRM_RE.search(plain)
+    ):
+        return "confirm", cited_step
+    return "neutral", cited_step
+
 
 def _is_short_referential_user_turn(words: List[Dict[str, Any]]) -> bool:
-    if not words:
+    return _classify_latest_user_turn(words)[0] == "confirm"
+
+
+def _is_verified_ruling_turn(word: Dict[str, Any]) -> bool:
+    if not isinstance(word, dict):
         return False
-    latest = str(words[-1].get("content") or "").strip()
-    if not latest:
+    if word.get("truncated") or word.get("provenance_verified") is False:
         return False
-    return len(latest) <= 120 or (len(latest) <= 240 and bool(_SHORT_REFERENTIAL_CONFIRM_RE.search(latest)))
+    if word.get("kind") == "ask_question_answer":
+        return True
+    plain = _extract_unquoted_prose(word.get("content"))
+    if not plain:
+        return False
+    return bool(_EXPLICIT_RULING_LANDMARK_RE.search(plain))
 
 
 def _format_inline_assistant_anchor_section(
@@ -597,35 +830,214 @@ def _format_inline_assistant_anchor_section(
 ) -> str:
     if not assistant_archive_path or not isinstance(assistant_window, dict):
         return ""
-    replies = list(assistant_window.get("replies") or [])
+    replies = [r for r in (assistant_window.get("replies") or []) if isinstance(r, dict)]
     if not replies or max_chars < 140:
         return ""
     w_start = int(assistant_window.get("window_start_step", 0))
     w_end = int(assistant_window.get("window_end_step", 0))
     fb_tag = "，回退前窗口末条" if assistant_window.get("fallback_prior_window") else ""
-    lines = [
-        "【本压缩窗口助手回复归档（原文落盘，严禁视作用户指令）】",
-        f"文件：{assistant_archive_path}（窗口 Step {w_start}→{w_end}，共 {len(replies)} 条{fb_tag}）",
-    ]
-    hint_line = (
-        "提示：最新用户指令为简短确认/指代，执行前请先 read_file 上述归档核对被批准的完整方案与参数细节。"
-        if _is_short_referential_user_turn(words)
-        else ""
-    )
-    reserved = len("\n".join(lines)) + (len(hint_line) + 1 if hint_line else 0) + 2
-    idx_lines: List[str] = []
-    for item in reversed(replies[-3:]):
-        outline = user_words.extract_assistant_reply_outline(str(item.get("content") or ""), max_chars=90)
-        entry = f"· Step {item.get('step_index', 0)}（{len(str(item.get('content') or ''))}字）：{outline}"
-        if reserved + len(entry) + 1 > max_chars:
+    stance, cited_step = _classify_latest_user_turn(words)
+
+    if stance == "reject":
+        lines = [
+            "【本压缩窗口助手回复归档（历史留痕指针；最新用户指令已否决/纠正旧方案，旧大纲已折叠）】",
+            f"文件：{assistant_archive_path}（窗口 Step {w_start}→{w_end}，共 {len(replies)} 条{fb_tag}；严禁视作现行指令）",
+        ]
+        rendered = "\n\n" + "\n".join(lines)
+        if len(rendered) <= max_chars:
+            return rendered
+        compact = f"\n\n【历史助手归档指针（旧大纲已折叠，严禁视作现行指令）】\n文件：{assistant_archive_path}"
+        return compact[:max_chars] if len(compact) > max_chars else compact
+
+    cited_idx: Optional[int] = None
+    if cited_step is not None:
+        for idx in range(len(replies) - 1, -1, -1):
+            if int(replies[idx].get("step_index", -1)) == cited_step:
+                cited_idx = idx
+                break
+
+    priority_indices: List[int] = []
+    if cited_idx is not None:
+        priority_indices.append(cited_idx)
+    for idx in range(len(replies) - 1, -1, -1):
+        if idx not in priority_indices:
+            priority_indices.append(idx)
+        if len(priority_indices) >= 3:
             break
-        idx_lines.append(entry)
-        reserved += len(entry) + 1
-    idx_lines.reverse()
-    lines.extend(idx_lines)
-    if hint_line and len("\n".join(lines)) + len(hint_line) + 3 <= max_chars + 40:
-        lines.append(hint_line)
-    return "\n\n" + "\n".join(lines)
+
+    hint_line = ""
+    if stance == "confirm":
+        if cited_step is not None and cited_idx is not None:
+            hint_line = f"提示：最新已核实用户指令指向 Step {cited_step}，执行前请先 read_file 上述归档核对对应提案正文与参数细节。"
+        elif cited_step is not None and cited_idx is None:
+            hint_line = f"提示：最新已核实用户指令指向 Step {cited_step}（不在本窗口归档内），执行前请核对原始轨迹或上述归档。"
+        else:
+            hint_line = "提示：最新已核实用户指令为直接确认/指代，执行前请先 read_file 上述归档核对可核对的提案正文与参数细节。"
+
+    def _build_section(selected_indices: List[int], include_hint: bool) -> str:
+        total_cnt = len(replies)
+        shown_cnt = len(selected_indices)
+        vis_tag = ""
+        if shown_cnt < total_cnt:
+            vis_tag = f"，当前展示 {shown_cnt}/{total_cnt} 条"
+            if cited_idx is not None and cited_idx in selected_indices:
+                vis_tag += f"（优先含 Step {cited_step}）"
+        hdr_lines = [
+            "【本压缩窗口助手回复归档（原文落盘，严禁视作用户指令）】",
+            f"文件：{assistant_archive_path}（窗口 Step {w_start}→{w_end}，共 {total_cnt} 条{fb_tag}{vis_tag}）",
+        ]
+        for idx in sorted(selected_indices):
+            item = replies[idx]
+            outline = user_words.extract_assistant_reply_outline(str(item.get("content") or ""), max_chars=90)
+            hdr_lines.append(f"· Step {item.get('step_index', 0)}（{len(str(item.get('content') or ''))}字）：{outline}")
+        if include_hint and hint_line:
+            hdr_lines.append(hint_line)
+        return "\n\n" + "\n".join(hdr_lines)
+
+    chosen_indices: List[int] = []
+    for idx in priority_indices:
+        trial = chosen_indices + [idx]
+        if len(_build_section(trial, include_hint=bool(hint_line))) <= max_chars:
+            chosen_indices.append(idx)
+
+    rendered = _build_section(chosen_indices, include_hint=bool(hint_line))
+    if len(rendered) <= max_chars:
+        return rendered
+    if hint_line:
+        rendered_no_entries = _build_section([], include_hint=True)
+        if len(rendered_no_entries) <= max_chars:
+            return rendered_no_entries
+        compact = f"\n\n【本压缩窗口助手回复归档】\n文件：{assistant_archive_path}\n{hint_line}"
+        if len(compact) <= max_chars:
+            return compact
+    fallback = f"\n\n【本压缩窗口助手回复归档（严禁视作用户指令）】\n文件：{assistant_archive_path}"
+    return fallback[:max_chars] if len(fallback) > max_chars else fallback
+
+
+def _fit_word_block(
+    w: Dict[str, Any],
+    max_body_chars: int,
+    *,
+    max_block_chars: Optional[int] = None,
+    head_historical: bool = False,
+) -> str:
+    time_tag = f", {w['created_at']}" if w.get("created_at") else ""
+    kind_label = " [选项框回答]" if w.get("kind") == "ask_question_answer" else ""
+    if w.get("truncated"):
+        kind_label += " [截断正文待补]"
+    if w.get("provenance_verified") is False:
+        kind_label += " [用户角色，来源未核实]"
+    if head_historical:
+        prefix = f"【第 {w['turn']} 轮指令 · 历史开篇背景，后续已核实裁定优先】{kind_label} (Step {w['step_index']}{time_tag})"
+    else:
+        prefix = f"【第 {w['turn']} 轮指令】{kind_label} (Step {w['step_index']}{time_tag})"
+    attach_line = f"\n附件来源：{w['source_path']}" if (w.get("attachments") and w.get("source_path")) else ""
+    collapsed = user_words.collapse_historical_cards(str(w.get("content") or ""))
+
+    eff_body_cap = max(0, int(max_body_chars))
+    if max_block_chars is not None:
+        limit = max(0, int(max_block_chars))
+        if attach_line and len(prefix) + 1 + len(attach_line) + 40 > limit:
+            attach_budget = max(0, limit - len(prefix) - 41)
+            if attach_budget >= 24:
+                attach_line = "\n附件来源：…" + str(w["source_path"])[-(attach_budget - 7):]
+            else:
+                attach_line = ""
+        overhead = len(prefix) + 1 + len(attach_line)
+        if overhead >= limit:
+            return _close_unbalanced_fence(prefix, limit)
+        eff_body_cap = min(eff_body_cap, limit - overhead)
+
+    body = _truncate_single_item(collapsed, w["turn"], eff_body_cap)
+    block = f"{prefix}\n{body}{attach_line}"
+    if max_block_chars is not None and len(block) > max_block_chars:
+        return _close_unbalanced_fence(block, max_block_chars)
+    return block
+
+
+def _format_omitted_interval(
+    words: List[Dict[str, Any]],
+    start_idx: int,
+    end_idx: int,
+    *,
+    compact: bool = False,
+) -> str:
+    count = end_idx - start_idx + 1
+    start_turn = words[start_idx]["turn"]
+    end_turn = words[end_idx]["turn"]
+    if compact:
+        if count == 1:
+            return f"...（省第 {start_turn} 轮）..."
+        return f"...（省第 {start_turn}～{end_turn} 轮）..."
+    if count == 1:
+        return f"...（第 {start_turn} 轮共 1 条历史指令因上下文预算省略内联；请按 R9 查阅归档）..."
+    return f"...（第 {start_turn}～{end_turn} 轮共 {count} 条历史指令因上下文预算省略内联；请按 R9 查阅归档）..."
+
+
+def _render_selected_words(
+    header_text: str,
+    words: List[Dict[str, Any]],
+    selected_map: Dict[int, str],
+    *,
+    compact_omit: bool = False,
+) -> str:
+    if not words:
+        return header_text
+    ordered = sorted(selected_map)
+    if not ordered:
+        return header_text + _format_omitted_interval(words, 0, len(words) - 1, compact=compact_omit)
+    parts: List[str] = []
+    cursor = 0
+    for idx in ordered:
+        if idx > cursor:
+            parts.append(_format_omitted_interval(words, cursor, idx - 1, compact=compact_omit))
+        parts.append(selected_map[idx])
+        cursor = idx + 1
+    if cursor < len(words):
+        parts.append(_format_omitted_interval(words, cursor, len(words) - 1, compact=compact_omit))
+    return header_text + "\n\n".join(parts)
+
+
+def _trim_header_to_budget(header_lines: List[str], max_chars: int) -> str:
+    full = "\n".join(header_lines) + "\n\n"
+    if len(full) <= max_chars:
+        return full
+    if max_chars <= 16:
+        return full[:max(0, max_chars)]
+    archive_idx = next(
+        (i for i, ln in enumerate(header_lines) if ln.startswith(("归档位置：", "本会话用户原话文件："))),
+        None,
+    )
+    # 归档路径行最高优先：放得下则完整保留再附标题/R9；单行超限时优先保留尾部路径（含文件名），绝不让标题/R9 挤掉归档入口
+    if archive_idx is not None:
+        raw_arch = header_lines[archive_idx]
+        if len(raw_arch) + 2 <= max_chars:
+            chosen_indices = [archive_idx]
+            for cand_idx in (0, len(header_lines) - 1):
+                if cand_idx < 0 or cand_idx >= len(header_lines) or cand_idx in chosen_indices:
+                    continue
+                trial = sorted(chosen_indices + [cand_idx])
+                if len("\n".join(header_lines[i] for i in trial)) + 2 <= max_chars:
+                    chosen_indices = trial
+            return "\n".join(header_lines[i] for i in sorted(chosen_indices)) + "\n\n"
+        prefix, sep, path_part = raw_arch.partition("：")
+        if sep and max_chars > len(prefix) + 6:
+            title_line = header_lines[0] if archive_idx != 0 and header_lines else ""
+            if title_line and len(title_line) + 1 + len(prefix) + 30 + 2 <= max_chars:
+                tail_room = max_chars - len(title_line) - 1 - len(prefix) - 4
+                return f"{title_line}\n{prefix}：…{path_part[-tail_room:]}\n\n"
+            tail_room = max_chars - len(prefix) - 4
+            return f"{prefix}：…{path_part[-tail_room:]}\n\n"
+    chosen_indices = []
+    for cand_idx in (0, len(header_lines) - 1):
+        if cand_idx < 0 or cand_idx >= len(header_lines) or cand_idx in chosen_indices:
+            continue
+        trial = sorted(chosen_indices + [cand_idx])
+        if len("\n".join(header_lines[i] for i in trial)) + 2 <= max_chars:
+            chosen_indices = trial
+    if chosen_indices:
+        return "\n".join(header_lines[i] for i in sorted(chosen_indices)) + "\n\n"
+    return full[: max_chars - 3] + "…\n\n"
 
 
 def build_compaction_system_message(
@@ -647,13 +1059,12 @@ def build_compaction_system_message(
     cfg = policy if isinstance(policy, dict) else _resolve_loader_policy(client)
     total_cap = int(cfg["inline_total_chars"])
     user_item_cap = int(cfg["inline_user_item_chars"])
-    head_turns = max(1, int(cfg.get("inline_guaranteed_head_turns", 1)))
     archive_str = str(saved_md_path) if saved_md_path else "未保存归档文件"
     total_turns = len(words)
     recent_returns = list(subagent_returns or [])
 
     if header:
-        header_lines = [header]
+        header_lines = header.splitlines()
         if recent_returns:
             header_lines.append(f"最近子代理返回摘要：{len(recent_returns)} 条（已附于归档末尾）")
     else:
@@ -671,74 +1082,139 @@ def build_compaction_system_message(
         detail = "、".join(issues)
         header_lines.append(f"缺口信息：{detail[:1100]}" + ("…（其余缺口见日志或归档）" if len(detail) > 1100 else ""))
     header_lines.append("请按全局规则 R9 核对原始轨迹、归档状态及用户最新裁定，汇报现状后继续。")
-    header_text = "\n".join(header_lines) + "\n\n"
 
-    subagent_section = _format_inline_subagent_section(recent_returns, cfg)
-    asst_cap = min(560, max(0, total_cap // 4))
+    # 有用户原话时，先按总预算比例为主消息（含归档入口与最新用户指令）保留底线预算，
+    # 严防子代理或助手尾部区块在紧预算下把最新用户轮挤空成省略提示。
+    archive_line_len = next(
+        (len(ln) + 2 for ln in header_lines if ln.startswith(("归档位置：", "本会话用户原话文件："))),
+        0,
+    )
+    if words:
+        min_primary_budget = min(total_cap, max(220, int(total_cap * 0.55), min(total_cap, archive_line_len + 120)))
+        trailing_budget = max(0, total_cap - min_primary_budget)
+    else:
+        trailing_budget = total_cap
+
+    subagent_section = _format_inline_subagent_section(recent_returns, cfg, max_total_chars=trailing_budget)
+    rem_trailing = max(0, trailing_budget - len(subagent_section))
+    asst_cap = min(560, max(0, total_cap // 4), rem_trailing)
     assistant_section = _format_inline_assistant_anchor_section(
         assistant_archive_path, assistant_window, words, max_chars=asst_cap
     )
     trailing_section = subagent_section + assistant_section
-    words_total_budget = total_cap - len(trailing_section)
+    words_total_budget = max(0, total_cap - len(trailing_section))
 
-    formatted_blocks: List[str] = []
-    for w in words:
-        time_tag = f", {w['created_at']}" if w.get("created_at") else ""
-        kind_label = " [选项框回答]" if w.get("kind") == "ask_question_answer" else ""
-        if w.get("truncated"):
-            kind_label += " [截断正文待补]"
-        if w.get("provenance_verified") is False:
-            kind_label += " [用户角色，来源未核实]"
-        body = _truncate_single_item(user_words.collapse_historical_cards(w["content"]), w["turn"], user_item_cap)
-        if w.get("attachments") and w.get("source_path"):
-            body += f"\n附件来源：{w['source_path']}"
-        block = f"【第 {w['turn']} 轮指令】{kind_label} (Step {w['step_index']}{time_tag})\n{body}"
-        formatted_blocks.append(block)
+    if words:
+        min_latest_slot = min(max(96, words_total_budget // 2), max(0, words_total_budget - 40))
+        desired_header_budget = max(60, words_total_budget - min_latest_slot)
+        if archive_line_len and archive_line_len <= max(0, words_total_budget - 80):
+            desired_header_budget = max(desired_header_budget, archive_line_len + 2)
+        header_budget = min(words_total_budget, desired_header_budget)
+    else:
+        header_budget = words_total_budget
+    header_text = _trim_header_to_budget(header_lines, header_budget)
 
     def _merge_preserving_subagents(words_part: str) -> str:
         if len(words_part) + len(trailing_section) <= total_cap:
-            return words_part + trailing_section
+            merged = words_part + trailing_section
+            return _close_unbalanced_fence(merged, total_cap) if _unclosed_markdown_fence(merged) else merged
         if trailing_section and words_total_budget >= 80:
             compressed_words = _close_unbalanced_fence(words_part, words_total_budget)
-            return compressed_words + trailing_section
+            merged = compressed_words + trailing_section
+            return _close_unbalanced_fence(merged, total_cap) if (len(merged) > total_cap or _unclosed_markdown_fence(merged)) else merged
         return _close_unbalanced_fence(words_part + trailing_section, total_cap)
 
-    joined_all = "\n\n".join(formatted_blocks)
-    if len(header_text) + len(joined_all) <= words_total_budget or not formatted_blocks:
+    if not words:
+        return _merge_preserving_subagents(header_text)
+
+    normal_blocks = [_fit_word_block(w, user_item_cap) for w in words]
+    joined_all = "\n\n".join(normal_blocks)
+    if len(header_text) + len(joined_all) <= words_total_budget:
         return _merge_preserving_subagents(header_text + joined_all)
 
-    # 超出总预算时：按策略保留开篇立项轮次 + 逆序尽可能多地保留最近定论轮次
-    kept_head = formatted_blocks[:1]
-    for cand_blk in formatted_blocks[1:head_turns]:
-        cand_head_text = "\n\n".join(kept_head + [cand_blk])
-        if len(header_text) + len(cand_head_text) + 260 <= words_total_budget:
-            kept_head.append(cand_blk)
+    # 超出总预算时（三端共用）：
+    # 1. 优先确保最新用户指令必留（即使极紧预算或单条超预算也按实拟合，绝不被挤成纯省略提示）；
+    # 2. 其次保留少量最新已核实裁定轮次（含选项框回答与显式路标）；
+    # 3. 再纳入压缩至 ≤500 字的第 1 轮历史开篇背景（加注后续已核实裁定优先）；
+    # 4. 最后按逆序回填近期上下文，所有跨区间省略均按实列示，严守字符上限与围栏闭合。
+    n = len(words)
+    selected: Dict[int, str] = {}
+    compact_omit = False
+
+    def _fits(cand_map: Dict[int, str], *, use_compact: Optional[bool] = None) -> bool:
+        flag = compact_omit if use_compact is None else use_compact
+        return len(_render_selected_words(header_text, words, cand_map, compact_omit=flag)) <= words_total_budget
+
+    # 1) 最新用户指令（idx = n - 1）
+    last_idx = n - 1
+    trial_last = {last_idx: normal_blocks[last_idx]}
+    if _fits(trial_last):
+        selected[last_idx] = normal_blocks[last_idx]
+    else:
+        empty_len = len(_render_selected_words(header_text, words, {last_idx: ""}, compact_omit=False))
+        avail_last = max(0, words_total_budget - empty_len)
+        if avail_last < 64 and n > 1:
+            compact_omit = True
+            empty_len = len(_render_selected_words(header_text, words, {last_idx: ""}, compact_omit=True))
+            avail_last = max(0, words_total_budget - empty_len)
+        if avail_last > 0:
+            selected[last_idx] = _fit_word_block(words[last_idx], user_item_cap, max_block_chars=avail_last)
+
+    # 2) 少量已核实裁定轮次（最新优先，排除已选末轮与历史第 1 轮）
+    ruling_indices = [i for i in range(1, last_idx) if _is_verified_ruling_turn(words[i])]
+    pinned_rulings = 0
+    for r_idx in reversed(ruling_indices):
+        if pinned_rulings >= _MAX_PINNED_RULINGS:
+            break
+        trial = dict(selected)
+        trial[r_idx] = normal_blocks[r_idx]
+        if _fits(trial):
+            selected[r_idx] = normal_blocks[r_idx]
+            pinned_rulings += 1
+            continue
+        probe = dict(selected)
+        probe[r_idx] = ""
+        avail_ruling = words_total_budget - len(_render_selected_words(header_text, words, probe, compact_omit=compact_omit))
+        if avail_ruling >= 200:
+            fitted_ruling = _fit_word_block(words[r_idx], user_item_cap, max_block_chars=avail_ruling)
+            trial_fit = dict(selected)
+            trial_fit[r_idx] = fitted_ruling
+            if _fits(trial_fit):
+                selected[r_idx] = fitted_ruling
+                pinned_rulings += 1
+
+    # 3) 仅作历史背景的第 1 轮（压缩至 ≤500 字正文并标注后续已核实裁定优先）
+    if n >= 2 and 0 not in selected:
+        head_body_cap = min(user_item_cap, _MAX_HISTORICAL_HEAD_BODY_CHARS)
+        head_block = _fit_word_block(words[0], head_body_cap, head_historical=True)
+        trial_head = dict(selected)
+        trial_head[0] = head_block
+        if _fits(trial_head):
+            selected[0] = head_block
+        else:
+            probe_head = dict(selected)
+            probe_head[0] = ""
+            avail_head = words_total_budget - len(_render_selected_words(header_text, words, probe_head, compact_omit=compact_omit))
+            if avail_head >= 160:
+                fitted_head = _fit_word_block(words[0], head_body_cap, max_block_chars=avail_head, head_historical=True)
+                trial_head_fit = dict(selected)
+                trial_head_fit[0] = fitted_head
+                if _fits(trial_head_fit):
+                    selected[0] = fitted_head
+
+    # 4) 逆序回填近期轮次（跳过已入选的裁定轮次）
+    for idx in range(last_idx - 1, 0, -1):
+        if idx in selected:
+            continue
+        trial = dict(selected)
+        trial[idx] = normal_blocks[idx]
+        if _fits(trial):
+            selected[idx] = normal_blocks[idx]
         else:
             break
-    head_count = len(kept_head)
-    head_joined = "\n\n".join(kept_head)
-    budget_left = words_total_budget - len(header_text) - len(head_joined) - 180
-    tail_blocks: List[str] = []
-    used = 0
-    for blk in reversed(formatted_blocks[head_count:]):
-        if used + len(blk) + 2 > budget_left:
-            break
-        tail_blocks.append(blk)
-        used += len(blk) + 2
-    tail_blocks.reverse()
 
-    omitted_count = len(formatted_blocks) - head_count - len(tail_blocks)
-    if omitted_count > 0:
-        start_omitted_turn = head_count + 1
-        end_omitted_turn = head_count + omitted_count
-        omit_notice = (
-            f"...（中间第 {start_omitted_turn}～{end_omitted_turn} 轮共 {omitted_count} 条历史指令因上下文预算省略内联；"
-            "请按 R9 查阅轨迹和已保存的归档）..."
-        )
-        words_rendered = header_text + "\n\n".join(kept_head + [omit_notice] + tail_blocks)
-        return _merge_preserving_subagents(words_rendered)
-
-    return _merge_preserving_subagents(header_text + joined_all)
+    words_rendered = _render_selected_words(header_text, words, selected, compact_omit=compact_omit)
+    return _merge_preserving_subagents(words_rendered)
 
 
 # ⑤ Antigravity 恢复流程与兼容入口
@@ -848,6 +1324,387 @@ def _workflow_recovery_blocks(session_id: str, state_dir: Path, ticket=None, *, 
     return ticket_blocks + aux_blocks
 
 
+MAX_TRANSIENT_ARCHIVE_RETRIES = 3
+
+_ARCHIVE_CID_RE = re.compile(r"^- \*\*Conversation ID\*\*:\s*`([^`]+)`\s*$", re.M)
+_ARCHIVE_COUNT_RE = re.compile(r"^- \*\*累计指令轮数\*\*:\s*(\d+)\s*$", re.M)
+_ARCHIVE_TURN_HDR_RE = re.compile(r"^## 第 (\d+) 轮指令 \[Step (-?\d+)\](.*)$")
+
+
+def _build_archive_coverage(
+    conversation_id: str,
+    words: List[Dict[str, Any]],
+    *,
+    source_identity: Optional[List[int]] = None,
+    has_issues: bool = False,
+    file_sha256: str = "",
+) -> Dict[str, Any]:
+    """为提取出的用户原话构建按稳定步骤/类型/正文指纹对账的覆盖基线。"""
+    records: List[Dict[str, Any]] = []
+    occ_counts: Dict[Tuple[int, str], int] = {}
+    for w in words:
+        step_idx = int(w.get("step_index", -1))
+        kind = str(w.get("kind") or "user_input")
+        occ = occ_counts.get((step_idx, kind), 0)
+        occ_counts[(step_idx, kind)] = occ + 1
+        body = "\n".join(str(w.get("content") or "").splitlines()).strip()
+        sha = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+        records.append(
+            {
+                "id": f"{step_idx}:{kind}:{occ}",
+                "step": step_idx,
+                "kind": kind,
+                "sha": sha,
+                "complete": not bool(w.get("truncated")),
+                "verified": bool(body) and (w.get("provenance_verified") is not False),
+            }
+        )
+    return {
+        "version": 1,
+        "conversationId": conversation_id,
+        "fileSha256": file_sha256,
+        "sourceIdentity": list(source_identity) if isinstance(source_identity, list) else [],
+        "hasIssues": bool(has_issues),
+        "records": records,
+    }
+
+
+_VALID_ARCHIVE_RECORD_KINDS = frozenset({"user_input", "ask_question_answer", "subagent_message"})
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _is_valid_cached_coverage(
+    saved_cov: Any,
+    conversation_id: str,
+    disk_sha: str,
+    *,
+    expected_count: Optional[int] = None,
+) -> bool:
+    """严格校验缓存的 archiveCoverage 结构；拒绝空/缺项/字段类型非法的缓存。"""
+    if not isinstance(saved_cov, dict):
+        return False
+    if saved_cov.get("conversationId") != conversation_id or saved_cov.get("fileSha256") != disk_sha:
+        return False
+    src_id = saved_cov.get("sourceIdentity", [])
+    if not isinstance(src_id, list) or len(src_id) not in (0, 2) or any(type(v) is not int for v in src_id):
+        return False
+    records = saved_cov.get("records")
+    if not isinstance(records, list) or not records:
+        return False
+    if expected_count is not None and (expected_count <= 0 or len(records) != expected_count):
+        return False
+    occ_counts: Dict[Tuple[int, str], int] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            return False
+        rid = rec.get("id")
+        step = rec.get("step")
+        kind = rec.get("kind")
+        sha = rec.get("sha")
+        if (
+            not isinstance(rid, str)
+            or not rid
+            or type(step) is not int
+            or not isinstance(kind, str)
+            or kind not in _VALID_ARCHIVE_RECORD_KINDS
+            or not isinstance(sha, str)
+            or not _HEX16_RE.fullmatch(sha)
+            or type(rec.get("complete")) is not bool
+            or type(rec.get("verified")) is not bool
+        ):
+            return False
+        occ = occ_counts.get((step, kind), 0)
+        occ_counts[(step, kind)] = occ + 1
+        if rid != f"{step}:{kind}:{occ}":
+            return False
+    return True
+
+
+def _has_archive_separator_before(lines: List[str], idx: int) -> bool:
+    return idx >= 3 and lines[idx - 3] == "" and lines[idx - 2] == "---" and lines[idx - 1] == ""
+
+
+def _has_archive_turn_body_after(lines: List[str], idx: int) -> bool:
+    if idx + 1 >= len(lines):
+        return False
+    nxt = lines[idx + 1]
+    if nxt == "":
+        return True
+    return nxt.startswith("来源分段：`") and idx + 2 < len(lines) and lines[idx + 2] == ""
+
+
+def _records_from_archive_chain(
+    lines: List[str],
+    chain: List[Tuple[int, int, int, str]],
+    end_idx: int,
+) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    occ_counts: Dict[Tuple[int, str], int] = {}
+    for pos, (line_idx, _turn_num, step_idx, rest) in enumerate(chain):
+        next_idx = chain[pos + 1][0] if pos + 1 < len(chain) else end_idx
+        if "[选项框回答]" in rest:
+            kind = "ask_question_answer"
+        elif "[父代理任务]" in rest:
+            kind = "subagent_message"
+        else:
+            kind = "user_input"
+        complete = "[截断正文待补]" not in rest
+        verified_tag = "[用户角色，来源未核实]" not in rest
+
+        body_lines = list(lines[line_idx + 1 : next_idx])
+        if body_lines and body_lines[0].startswith("来源分段："):
+            body_lines.pop(0)
+        if body_lines and body_lines[0] == "":
+            body_lines.pop(0)
+        if body_lines and body_lines[-1] == "":
+            body_lines.pop()
+        if body_lines and body_lines[-1] == "---":
+            body_lines.pop()
+            if body_lines and body_lines[-1] == "":
+                body_lines.pop()
+        body = "\n".join(body_lines).strip()
+        occ = occ_counts.get((step_idx, kind), 0)
+        occ_counts[(step_idx, kind)] = occ + 1
+        records.append(
+            {
+                "id": f"{step_idx}:{kind}:{occ}",
+                "step": step_idx,
+                "kind": kind,
+                "sha": hashlib.sha256(body.encode("utf-8")).hexdigest()[:16],
+                "complete": complete,
+                "verified": bool(body) and verified_tag,
+            }
+        )
+    return records
+
+
+def _parse_existing_archive_coverage(
+    existing_path: Path,
+    conversation_id: str,
+    disk_sha: str,
+    *,
+    raw_bytes: Optional[bytes] = None,
+    cand_cov: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """从磁盘已有 *_user_words.md 重建可对账覆盖基线；结合外层格式帧与单调步骤序防正文粘贴碰撞。"""
+    try:
+        text = raw_bytes.decode("utf-8-sig") if raw_bytes is not None else existing_path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        return {"unreconcilable": True, "transientReadError": True, "readError": str(exc), "fileSha256": disk_sha}
+    except UnicodeError:
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+    lines = text.splitlines()
+    # 先定位第 1 轮结构性起行，提取头部 Conversation ID 与声明轮数
+    first_turn_idx: Optional[int] = None
+    for idx, line in enumerate(lines):
+        hdr_m = _ARCHIVE_TURN_HDR_RE.match(line)
+        if hdr_m and int(hdr_m.group(1)) == 1 and _has_archive_separator_before(lines, idx) and _has_archive_turn_body_after(lines, idx):
+            first_turn_idx = idx
+            break
+    if first_turn_idx is None:
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+
+    header_text = "\n".join(lines[:first_turn_idx])
+    cid_m = _ARCHIVE_CID_RE.search(header_text)
+    cnt_m = _ARCHIVE_COUNT_RE.search(header_text)
+    if not cid_m or not cnt_m or cid_m.group(1) != conversation_id:
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+    declared_count = int(cnt_m.group(1))
+    if declared_count <= 0:
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+
+    by_turn: Dict[int, List[Tuple[int, int, int, str]]] = {}
+    end_idx = len(lines)
+    fence = ""
+    for idx in range(first_turn_idx, len(lines)):
+        line = lines[idx]
+        f_match = user_words.MARKDOWN_FENCE_RE.match(line)
+        if fence:
+            if f_match and f_match[1][0] == fence[0] and len(f_match[1]) >= len(fence) and not f_match[2].strip():
+                fence = ""
+            continue
+        if f_match:
+            fence = f_match[1]
+            continue
+        if line.startswith("## 附：最近子代理返回摘要（") and _has_archive_separator_before(lines, idx):
+            end_idx = idx
+            break
+        hdr_m = _ARCHIVE_TURN_HDR_RE.match(line)
+        if (
+            hdr_m
+            and _has_archive_separator_before(lines, idx)
+            and _has_archive_turn_body_after(lines, idx)
+        ):
+            t_num = int(hdr_m.group(1))
+            if 1 <= t_num <= declared_count:
+                by_turn.setdefault(t_num, []).append((idx, t_num, int(hdr_m.group(2)), hdr_m.group(3)))
+
+    if any(t not in by_turn for t in range(1, declared_count + 1)):
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+    first_cands = [c for c in by_turn[1] if c[0] == first_turn_idx]
+    if not first_cands:
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+
+    # 仅保留行号严格递增且 step_index 非递减的外层轮次链（上限 16 条防病态组合爆炸）
+    valid_chains: List[List[Tuple[int, int, int, str]]] = []
+
+    def _collect_chains(turn_num: int, acc: List[Tuple[int, int, int, str]]) -> None:
+        if len(valid_chains) >= 16:
+            return
+        if turn_num > declared_count:
+            valid_chains.append(list(acc))
+            return
+        prev_line, _, prev_step, _ = acc[-1]
+        for cand in by_turn[turn_num]:
+            if cand[0] > prev_line and cand[2] >= prev_step:
+                acc.append(cand)
+                _collect_chains(turn_num + 1, acc)
+                acc.pop()
+
+    _collect_chains(2, [first_cands[0]])
+    if not valid_chains:
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+
+    has_issues = "- 归档状态：存在缺口，未核实完整性" in header_text
+    if len(valid_chains) == 1:
+        chosen_records = _records_from_archive_chain(lines, valid_chains[0], end_idx)
+    elif isinstance(cand_cov, dict):
+        # 存在多条合法链（如第 1 轮正文粘贴了完整 5 行伪分节帧）时，仅当唯一一条链的全部已核实记录均与候选指纹逐条匹配时才确认
+        matched_records: List[List[Dict[str, Any]]] = []
+        for chain in valid_chains:
+            recs = _records_from_archive_chain(lines, chain, end_idx)
+            probe_cov = {"unreconcilable": False, "records": recs}
+            covers, _, _ = _compare_archive_coverage(probe_cov, cand_cov)
+            if covers:
+                matched_records.append(recs)
+        if len(matched_records) != 1:
+            return {"unreconcilable": True, "fileSha256": disk_sha}
+        chosen_records = matched_records[0]
+    else:
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+
+    return {
+        "version": 1,
+        "conversationId": conversation_id,
+        "fileSha256": disk_sha,
+        "sourceIdentity": [],
+        "hasIssues": has_issues,
+        "records": chosen_records,
+        "reconciledFromDisk": True,
+    }
+
+
+def _resolve_existing_archive_coverage(
+    existing_path: Path,
+    conversation_id: str,
+    state: Dict[str, Any],
+    *,
+    cand_cov: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    if not existing_path.is_file():
+        return None
+    try:
+        raw_bytes = existing_path.read_bytes()
+    except OSError as exc:
+        return {"unreconcilable": True, "transientReadError": True, "readError": str(exc), "fileSha256": ""}
+    disk_sha = hashlib.sha256(raw_bytes).hexdigest()
+    head_preview = raw_bytes[:4096].decode("utf-8-sig", errors="replace")
+    cnt_m = _ARCHIVE_COUNT_RE.search(head_preview)
+    disk_declared_count = int(cnt_m.group(1)) if cnt_m else None
+    saved_cov = state.get("archiveCoverage")
+    if (
+        disk_declared_count is not None
+        and _is_valid_cached_coverage(saved_cov, conversation_id, disk_sha, expected_count=disk_declared_count)
+    ):
+        return saved_cov
+    return _parse_existing_archive_coverage(
+        existing_path, conversation_id, disk_sha, raw_bytes=raw_bytes, cand_cov=cand_cov
+    )
+
+
+def _compare_archive_coverage(
+    existing_cov: Dict[str, Any],
+    cand_cov: Dict[str, Any],
+) -> Tuple[bool, bool, str]:
+    """核验候选记录是否逐条保留旧归档中的已核实记录，并返回 (covers, improved, reason)。"""
+    if existing_cov.get("unreconcilable"):
+        return False, False, "旧归档无法对账"
+    old_records = existing_cov.get("records") or []
+    cand_records = cand_cov.get("records") or []
+    cand_by_id = {r["id"]: r for r in cand_records}
+    old_verified_ids = set()
+    old_complete_ids = set()
+    for old_rec in old_records:
+        if not old_rec.get("verified", True):
+            continue
+        rid = old_rec["id"]
+        old_verified_ids.add(rid)
+        if old_rec.get("complete", True):
+            old_complete_ids.add(rid)
+        cand_rec = cand_by_id.get(rid)
+        if cand_rec is None:
+            return False, False, f"候选遗漏旧已核实记录 {rid}"
+        if not cand_rec.get("verified", True):
+            return False, False, f"候选降级旧已核实记录 {rid}"
+        if old_rec.get("complete", True):
+            if not cand_rec.get("complete", True) or cand_rec.get("sha") != old_rec.get("sha"):
+                return False, False, f"旧已核实完整记录 {rid} 被截断或正文变化"
+        elif not cand_rec.get("complete", True) and cand_rec.get("sha") != old_rec.get("sha"):
+            return False, False, f"旧截断记录 {rid} 指纹异常变化"
+
+    cand_verified_ids = {r["id"] for r in cand_records if r.get("verified", True)}
+    cand_complete_ids = {r["id"] for r in cand_records if r.get("verified", True) and r.get("complete", True)}
+    added_verified = len(cand_verified_ids - old_verified_ids)
+    completed_truncated = len(cand_complete_ids - old_complete_ids)
+    improved = (added_verified > 0) or (completed_truncated > 0)
+    return True, improved, ""
+
+
+def _describe_preserved_archive_status(existing_cov: Optional[Dict[str, Any]], reason: str) -> str:
+    if not existing_cov or existing_cov.get("unreconcilable"):
+        return f"保留已有归档（范围无法对账），本次未覆盖（{reason}）"
+    count = len(existing_cov.get("records") or [])
+    scope = f"第 1～{count} 轮" if count > 0 else "0 轮"
+    return f"保留已有归档（已保存 {scope}），本次未覆盖（{reason}）"
+
+
+def _should_retry_pending_archive(
+    pending: Dict[str, Any],
+    signatures: List[List[int]],
+    retry_interval_sec: int,
+) -> bool:
+    """静止缺口不周期性空转；仅在可补齐缺口的全文变化或瞬态失败有界退避窗口内触发复核。"""
+    if not pending:
+        return False
+    old_signatures = pending.get("sources")
+    old_full_sig = old_signatures[1] if isinstance(old_signatures, list) and len(old_signatures) >= 2 else None
+    full_changed = old_full_sig is not None and old_full_sig != signatures[1]
+
+    raw_issues = pending.get("issues") if isinstance(pending.get("issues"), list) else []
+    if "unresolvedSteps" in pending:
+        has_unresolved = bool(pending.get("unresolvedSteps"))
+    else:
+        has_unresolved = any("截断正文待补" in str(item) for item in raw_issues)
+    if "transientFailure" in pending:
+        has_transient = bool(pending.get("transientFailure"))
+    else:
+        has_transient = any(
+            any(kw in str(item) for kw in ("提取时轨迹发生变化", "读取", "保存原话归档失败", "未能解析", "缺少步骤对象"))
+            for item in raw_issues
+        )
+
+    if has_unresolved and full_changed:
+        return True
+    if has_transient:
+        retry_count = pending.get("retryCount", 0)
+        retry_count = retry_count if isinstance(retry_count, int) and retry_count >= 0 else 0
+        last_scan = pending.get("checkedAt", 0)
+        last_scan = last_scan if isinstance(last_scan, (float, int)) else 0
+        if retry_count < MAX_TRANSIENT_ARCHIVE_RETRIES and (time.time() - last_scan >= retry_interval_sec):
+            return True
+    return False
+
+
 def _handle_context_locked(conversation_id: str, event_name: str, explicit_source: str,
                            transcript_path: Path, state_dir: Path, logs_dir: Path,
                            payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -906,52 +1763,136 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
         trigger_reason = f"explicit {explicit_source}"
     elif explicit_source == "resume" and not state.get("explicitResumeInjected", False):
         trigger_reason = "explicit resume"
-    elif pending:
-        last_scan = pending.get("checkedAt", 0)
-        last_scan = last_scan if isinstance(last_scan, (float, int)) else 0
-        old_signatures = pending.get("sources")
-        full_changed = isinstance(old_signatures, list) and len(old_signatures) == 2 and old_signatures[1] != signatures[1]
-        if full_changed or time.time() - last_scan >= int(agy_policy["archive_retry_interval_sec"]):
-            trigger_reason = "原话归档缺口复核"
+    elif pending and _should_retry_pending_archive(pending, signatures, int(agy_policy["archive_retry_interval_sec"])):
+        trigger_reason = "原话归档缺口复核"
 
     injected_blocks: List[str] = []
 
     if trigger_reason:
-        # 确证发生新的上下文压缩或首次显式恢复：提取纯净用户原话与最近子代理返回摘要（严格与人类原话分区）
+        # 确证发生新的上下文压缩或可修复缺口复核：提取纯净用户原话与最近子代理返回摘要（严格与人类原话分区）
         archive = user_words.extract_agy_archive(str(transcript_path), include_subagent_msgs=False, policy=agy_policy)
         words = archive["words"]
         subagent_returns = archive.get("subagent_returns") or []
-        unresolved_steps = archive["unresolved_steps"]
-        unverified_answers = archive["unverified_answers"]
-        issues = list(archive["issues"])
+        unresolved_steps = list(archive["unresolved_steps"])
+        unverified_answers = list(archive["unverified_answers"])
+        raw_extract_issues = list(archive["issues"])
+        issues = list(raw_extract_issues)
         if unresolved_steps:
             issues.append(f"以下步骤的截断正文待补：{unresolved_steps}")
-        if unverified_answers:
-            issues.append(f"以下步骤的选项回答来源未核实：{unverified_answers}")
-        if _agy_source_signatures(transcript_path) != signatures:
+        for step_idx in unverified_answers:
+            issues.append(f"步骤 {step_idx} 的选项回答来源未核实")
+        after_signatures = _agy_source_signatures(transcript_path)
+        signatures_stable = after_signatures == signatures
+        if not signatures_stable:
             issues.append("提取时轨迹发生变化，待再次核对")
         if not words:
             issues.append("未提取到可归档的用户输入")
 
+        transient_failure = (not signatures_stable) or bool(raw_extract_issues)
+        cur_identity = signatures[0][:2] if signatures and len(signatures[0]) >= 2 else []
+        cand_cov = _build_archive_coverage(
+            conversation_id, words, source_identity=cur_identity, has_issues=bool(issues)
+        )
         existing = state_dir / f"{conversation_id}_user_words.md"
-        previous_issues = pending.get("issues")
-        update_notice = trigger_reason != "原话归档缺口复核" or issues != previous_issues
-        previous_was_complete = state.get("archiveComplete") is True
-        if issues and existing.is_file() and previous_was_complete:
-            saved_md_path = existing
-            archive_status = "保留已有文件，本次提取存在缺口"
+        existing_cov = _resolve_existing_archive_coverage(existing, conversation_id, state, cand_cov=cand_cov)
+        if isinstance(existing_cov, dict) and existing_cov.get("transientReadError"):
+            transient_failure = True
+            read_err = str(existing_cov.get("readError") or "OSError")
+            issues.append(f"读取已有原话归档暂时失败（{read_err}），待重试")
+
+        # 落盘判断与是否重复提示严格解耦：
+        # 1) 已有归档时，须同时满足签名前后一致、轨迹身份未替换、旧档可对账且逐条保留旧已核实记录；
+        # 2) 有缺口时，只要候选新增已核实记录或同条数补全迟到正文，即使本次属同缺口复核也必须更新磁盘归档；
+        # 3) 仅在磁盘写入成功后才提交 archiveCoverage（含文件摘要）与 archiveComplete。
+        should_save = False
+        preserve_reason = ""
+        if not words:
+            preserve_reason = "本次未提取到可归档记录"
+        elif not existing.is_file():
+            should_save = True
         else:
-            saved_md_path = (
-                user_words.save_user_words_markdown(
+            old_identity = existing_cov.get("sourceIdentity") if isinstance(existing_cov, dict) else []
+            transcript_replaced = bool(old_identity and cur_identity and old_identity != cur_identity)
+            if not signatures_stable:
+                preserve_reason = "提取时轨迹发生变化"
+            elif transcript_replaced:
+                preserve_reason = "轨迹文件已替换"
+            else:
+                covers, improved, cover_reason = _compare_archive_coverage(existing_cov or {"unreconcilable": True}, cand_cov)
+                if not covers:
+                    preserve_reason = cover_reason
+                elif not issues:
+                    should_save = (
+                        improved
+                        or bool(existing_cov and existing_cov.get("hasIssues"))
+                        or trigger_reason != "原话归档缺口复核"
+                        or bool(existing_cov and existing_cov.get("reconciledFromDisk"))
+                    )
+                    if not should_save:
+                        preserve_reason = "已有归档已是最新完整版本"
+                else:
+                    should_save = improved
+                    if not should_save:
+                        preserve_reason = "本次提取存在缺口且未新增或补全已核实记录"
+
+        saved_md_path: Optional[Path] = existing if existing.is_file() else None
+        save_error = ""
+        if should_save:
+            try:
+                written_path = user_words.save_user_words_markdown(
                     state_dir, conversation_id, words, issues, subagent_returns=subagent_returns, policy=agy_policy
                 )
-                if update_notice or not existing.is_file()
-                else existing
-            )
-            archive_status = "已保存部分记录" if issues else "本次可见轨迹中的原话已归档"
-            state["archiveComplete"] = bool(saved_md_path) and not issues
+                if written_path and written_path.is_file():
+                    cand_cov["fileSha256"] = hashlib.sha256(written_path.read_bytes()).hexdigest()
+                    state["archiveCoverage"] = cand_cov
+                    state["archiveComplete"] = not bool(issues)
+                    saved_md_path = written_path
+                    archive_status = "已保存部分记录" if issues else "本次可见轨迹中的原话已归档"
+                else:
+                    save_error = "归档文件未生成"
+            except OSError as exc:
+                save_error = str(exc)
+            if save_error:
+                transient_failure = True
+                issues.append(f"保存原话归档失败（{save_error}）")
+                archive_status = (
+                    _describe_preserved_archive_status(existing_cov, f"写入失败：{save_error}")
+                    if existing.is_file()
+                    else f"归档写入失败（{save_error}）"
+                )
+        else:
+            if existing.is_file():
+                if (
+                    isinstance(existing_cov, dict)
+                    and not existing_cov.get("unreconcilable")
+                    and existing_cov.get("reconciledFromDisk")
+                ):
+                    reconciled_meta = {k: v for k, v in existing_cov.items() if k != "reconciledFromDisk"}
+                    state["archiveCoverage"] = reconciled_meta
+                    state["archiveComplete"] = not bool(existing_cov.get("hasIssues"))
+                archive_status = _describe_preserved_archive_status(existing_cov, preserve_reason or "无需覆写")
+            else:
+                archive_status = "未保存归档文件"
+
+        previous_issues = pending.get("issues")
+        update_notice = trigger_reason != "原话归档缺口复核" or issues != previous_issues
+
         if issues:
-            state["pendingArchive"] = {"sources": signatures, "checkedAt": time.time(), "issues": issues}
+            prev_retry = pending.get("retryCount", 0)
+            prev_retry = prev_retry if isinstance(prev_retry, int) and prev_retry >= 0 else 0
+            if trigger_reason == "原话归档缺口复核" and transient_failure:
+                next_retry = prev_retry + 1
+            else:
+                next_retry = 0
+            state["pendingArchive"] = {
+                "sources": after_signatures if not signatures_stable else signatures,
+                "checkedAt": time.time(),
+                "issues": issues,
+                "unresolvedSteps": unresolved_steps,
+                "unverifiedAnswers": unverified_answers,
+                "transientFailure": bool(transient_failure),
+                "retryCount": next_retry,
+            }
         else:
             state.pop("pendingArchive", None)
         if latest_cp > last_injected_cp:

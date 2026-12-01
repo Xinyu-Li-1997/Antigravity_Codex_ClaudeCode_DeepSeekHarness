@@ -140,13 +140,14 @@ python -B -X utf8 "$HARNESS" assess --caller auto --redact
 | `hooks_only` | 仅保留底层凭据与安全钩子，剥离全局规则与技能 | 仅 `codex`、`claude`；`agy` 与当前 `dsh` 显式拒绝 |
 | `clean_room` | 仅保留凭据，剥离规则、钩子、技能、项目说明与斜杠命令 | 仅 `codex`、`claude`、`dsh`（且限只读）；单装 `agy` 不支持此级别 |
 
-### 3. 五类常见协作模式
+### 3. 六类常见协作模式
 
-具体模型映射与阈值集中维护于 [fleet_profile.json](../template/user-guard/skills/cae-harness/fleet_profile.json)（可由同级 `fleet_profile.local.json` 做本机覆盖）。针对以下五类协作场景，可在指令中直接声明需求以启用对应编排：
+具体模型映射与阈值集中维护于 [fleet_profile.json](../template/user-guard/skills/cae-harness/fleet_profile.json)（可由同级 `fleet_profile.local.json` 做本机覆盖）。针对以下六类协作场景，可在指令中直接声明需求以启用对应编排：
 
 | 协作目标 | 指令表述示例 | 实际编排方式 |
 | --- | --- | --- |
 | **重大架构独立双方案** | “请两家客户端各自独立产出方案，不提供主会话草稿” | 通过 `batch` 或 `clean_room` 仅传入用户需求与背景，独立生成两版方案后逐条对比合并，避免锚定偏见 |
+| **方向争议两步净室盲审** | “先盲推最小方案与反例，再对照现役契约与调用方核查” | 仅在路线存在实质分歧时按需启动，不作常驻流程：首步经 `clean_room` 仅传用户原话、原始问题与外生约束盲推原语与反例，次步再回仓库核验契约与调用方，转述保留审查但书 |
 | **早期方案论证与风险排查** | “并行比较几种离散与存储方案，核算主要限制条件” | 并行评估候选方案的显存与计算复杂度边界，定稿前由主会话对比汇总并归档结论 |
 | **关键命题正反双路推导** | “对此命题开展正向推导并由另一路寻找反例与奇点边界” | 分两路执行：一路由审慎模型完成正向推导，另一路按高推理挡位对照初稿排查反例与退化边界 |
 | **限定或排除特定客户端** | “排除 Codex，使用其余可用端并行审查”或“仅在单端双路审查” | 跳过被排除的客户端；仅在 `agy` 单端受限时 `audit` 自动配对同端双系列，其余单端双审需显式指定双模型 |
@@ -197,7 +198,7 @@ python -B -X utf8 "$HARNESS" reconcile `
 
 四项操作要点：
 
-- **简洁确认单**：小范围单路只读在 `dispatch_confirmation` 轻任务阈值内静默执行；外部无头重负载先经 `plan` 将 4 列总览与 14 项明细写入 `<ticket_id>_card.md`，对话界面仅显示三句话确认摘要与文件链接，登记 `plan --approve-ticket` 后放行执行。
+- **简洁确认单与失效清理**：小范围单路只读在 `dispatch_confirmation` 轻任务阈值内静默执行；外部无头重负载先经 `plan` 将 4 列总览与 14 项明细写入 `<ticket_id>_card.md`，对话界面仅显示三句话确认摘要与文件链接，登记 `plan --approve-ticket` 后放行执行。方向变更导致未决票据确已作废时，经用户授权并核实票据号与当前状态后，可用 `plan --cancel-ticket` 取消（已批准票据须附加 `--force`）。
 - **跨端双审显式指定两端**：两个 `role:review` 不保证自动落到不同客户端，双源交叉审阅应显式指定不同厂商两端（如 `codex:@review` 与 `dsh:@review`）或直接调用 `audit --left ... --right ...`；跨端共享同族模型时 `plan` 会给出独立性提醒。
 - **波次联动与门禁返修**：多波次 `batch` 中，前序波次同目录可写流失败时，后续波次默认中止（仅显式声明 `"run_on_upstream_failure": true` 的只读流继续执行）；`kind=gate` 流可显式声明 `max_rounds`（或命令行 `--max-rounds`）启用多轮返修循环。
 - **完工自动生成对账表**：外部重负载完成后自动写入确定性机械对账表 `<run_id>_reconcile.md`（不向目标业务仓库写入文件），记录实际修改与未同步更新的文件及静态依赖，并由三端回合结束钩子硬核验回执与对账表链接。
@@ -275,11 +276,11 @@ flowchart TD
    ```powershell
    python -B -X utf8 "$HARNESS" followup --receipt "<回执路径>" --stream S1 --task "补充核对第 42 行边界条件符号" --output "<追问回执>" --redact
    ```
-2. **压缩恢复与跨会话接力**：Antigravity、Codex、Claude Code 三端有钩子端的交接门禁默认均为 `advisory` 温和提醒（DSH 无生命周期钩子，长会话需人工适时收口）。三端发生自动压缩或手动 `/compact` 后，钩子分块还原历轮用户原话、实质子任务结论、未决票据总览与对账指针，并将两次压缩间的实质助手回复独立落盘供查阅。切换至新会话后，先离线复核旧票据，再在当前会话中重建确认单后执行：
+2. **压缩恢复与跨会话接力**：Antigravity、Codex、Claude Code 三端有钩子端的交接门禁默认采用温和提醒（DSH 无生命周期钩子，长会话需人工适时收口）。自动压缩或手动 `/compact` 后，钩子在保底已有已核实原话的前提下增量补录新轮次并标注缺口，超预算时优先保留最新用户指令与关键裁定，同时压缩历史开篇背景并标明后续已核实裁定优先。系统仅对明确回指提案的简短肯定提示查阅助手回复归档，短句纠正或撤回不会误判为同意。发生路线变更时，交接提示词按需补录已否决与替代路线，将被推翻旧总纲标为历史版本，未完成取消的票据继续按真实状态交接；切换至新会话后，先离线复核旧票据，再在当前会话中重建确认单或按授权取消作废票据：
    ```powershell
    python -B -X utf8 "$HARNESS" plan --resume-ticket "<票据标识>" --plan-dir "<授权票据目录>" --user-prompt "<用户点名原话>"
    ```
-3. **确定性核验与主会话终审**：三端回合结束钩子对纯思考零正文停机、空输出拒收后的元确认误报、外部重负载回执、机械对账链接、局部补测冒充全过与重复空等执行硬拦截，并在调用前自动提醒因并发插话导致的跨轮空白交付（DSH 依托裁剪规则自检与无头引擎校验兜底）；对启发式文本实证默认记录结构化提醒。所有后台回执与引用行号仍须由主会话按 `R6` 亲自打开原文件逐行复核。
+3. **确定性核验与主会话终审**：三端回合结束钩子对纯思考零正文停机、空输出拒收后的元确认误报、外部重负载回执、机械对账链接、局部补测冒充全过与重复空等执行硬拦截，并在调用前自动提醒因并发插话导致的跨轮空白交付（DSH 依托裁剪规则自检与无头引擎校验兜底）。启发式实证默认仅记提醒，且局部探测全称定论检查仅针对数据、算例与实验存量盘点，不阻拦架构重构讨论；经用户确认前提变更时，可显式归档旧基线并为新契约建立带失败判据的新测试。所有后台回执与引用行号仍须由主会话按 `R6` 亲自打开原文件逐行复核，转述外部审查意见须完整保留限定条件与免责但书。
 
 阶段汇报与合入审查须如实标注当前所处的四级定量证据，未执行环节直接标明“未验证”：
 
@@ -307,7 +308,7 @@ flowchart TD
 实际使用按三步推进：
 
 1. **按任务性质选择档位（`--profile`）**：通用软件架构、配置策略与跨模块边界审查选用 `--profile core`（四关链 `L0`–`L3`，零物理与 CAE 字段）；偏微分方程离散、理性力学与工程仿真建模选用 `--profile cae`（五关链 `S0`–`S4`，叠加层 1.5、层 2M 与第二层 `2A`）。
-2. **离线推进结构审查，根冲突即刻截断**：将 `AXIOM_GATE` 指向本机已安装的 `skills/cae-axioms/scripts/axiom_gate.py`，依次执行 `init` 与 `advance`。任一根层关口确立不可满足冲突时锁入 `HALT_ROOT_CONFLICT`，仅允许经 `resolve` 派生新子单；离线走完到达 `STRUCTURE_PASSED` 不等于独立核验通过。
+2. **离线推进结构审查，根冲突即刻截断**：将 `AXIOM_GATE` 指向本机已安装的 `skills/cae-axioms/scripts/axiom_gate.py`，依次执行 `init` 与 `advance`。任一根层关口确立不可满足冲突时锁入 `HALT_ROOT_CONFLICT`，仅允许经 `resolve` 派生新子单；离线走完到达 `STRUCTURE_PASSED` 不等于独立核验通过，严禁脱离 `verify-replay` 整单升格回执在纯文本报告中口头颁发 `VERIFIED_*` 标签。
 3. **需要独立终审封板时执行净室复演与可选 Lean 4 校验**：运行 `export-packet` 导出剥离主会话自评的盲包，经 `cae_harness.py plan --save-ticket` 登记绑定当前 `packet_sha256` 的 `clean_room` 票据并获批。再经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 无法执行 `clean_room`，最高止步 `STRUCTURE_PASSED`）对包目录运行 `cae_harness.py task --clean-room --kind review`。随后运行 `verify-replay` 交叉验签票据、对账 `run_id` 与实跑探针（`--allow-probe-exec`）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时（默认内置目录版本失配会硬报错），可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 调 WSL2 加 `--wsl-lean`）执行零 Mathlib 真内核重放核验。
 
 ### 2. 按需学术写作与改稿（`cae-writing`）

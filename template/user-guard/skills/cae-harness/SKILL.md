@@ -30,12 +30,13 @@ description: >
 | 确定性机械对账 | `reconcile --target <目录>` | 纯离线零模型调用：核对已更新与未更新代码或文档、强显式依赖、义务结算及可选 `--cross-check` 并轨，写出可点击 Markdown 账表。 |
 | 省额度快检 | 按实际工作选择 `--kind` | 用 `--engine role:fast`；不存在 `--kind fast`。 |
 
-五个槽位的候选、声明窗口与推荐挡位读取 [fleet_profile.json](fleet_profile.json)（叠加不进 Git 且同步保留的同级 `fleet_profile.local.json`），默认跳过自动委派 `ultra`。常规协作按四条原则编排：
+五个槽位的候选、声明窗口与推荐挡位读取 [fleet_profile.json](fleet_profile.json)（叠加不进 Git 且同步保留的同级 `fleet_profile.local.json`），默认跳过自动委派 `ultra`。常规协作按五条原则编排：
 
 1. **常规编码与异构验收**：成块编码与 `gate` 门禁走 `role:code`（Antigravity 内部 `native_swarm` 用 `swarm_worker_model_family`），审查与正向推导走跨端或审慎槽位；主会话用高吞吐编码系列统筹时，后台验收流自动切至低幻觉审慎系列。
 2. **重大方案防锚定双出**：面对重大架构、物理建模或软件结构抉择，优先用 `batch` 或 `--isolation clean_room` 仅传入用户原话与必要背景（不附主控草稿与倾向）独立盲出双方案，再由主会话逐条核验合并交用户拍板。
 3. **未闭环推导正反双流**：缺乏现成单元测试时，编排“审慎模型正向推导 + 高算力模型对照初稿排查反例与奇点边界”双流。单端自动异构双路 `audit` 当前适用于具备 `deep_families` 与 `code_families` 双系列的 `agy` 后端，其余单端双审请显式指定两个不同模型或跨端组合。
 4. **审查分级、风险分层挡位与轮次收敛**：审查发现区分阻断级（`critical` 或 `high` 且写清触发或复现链路的实质缺陷）与建议级（`medium` 或 `low` 仅作参考，不借极端假想反复打回）；`role:review` 常规任务按配置推荐挡位运行，命中物理守恒、离散算子、边界条件、并发死锁或权限越界等高风险关键词时自动升至 `max` 挡深审；门禁按配置的 `default_gate_max_rounds` 封顶，超时未收敛交用户拍板。
+5. **方向争议按需净室两步盲审**：仅在架构或路线存在实质分歧时按需启用，不挂入日常常驻流程或生命周期钩子。第一步经兼容后端以 `--isolation clean_room` 仅传入用户原话、原始问题与外生约束，独立盲推最小原语与可检验反例；第二步再对照仓库核验现役契约、守恒基线与真实调用方。主会话汇总转述须保留会改变结论的审查但书与限定条件。
 
 ## 持久化会话、输入信封与超时抢救
 
@@ -51,7 +52,7 @@ description: >
 
 轻任务按 `runtime_tunables.dispatch_confirmation` 静默执行（单路只读带 `--files` 时按声明文件数计量）。外部无头重负载（`cae_harness_headless`）须先经 `plan` 落盘 `<ticket_id>.json` 与 `<ticket_id>_card.md`（原生通道按宿主能力校验：`native_swarm` 与 `native_workflow` 仅限 Antigravity，`native_subagent` 支持 AGY、Codex、Claude，DSH 不支持标准原生子代理通道）。明细文件包含 4 列总览表与 14 项字段，显式披露生效隔离级别（包括 `agy` 默认 `no_skills` 与 `dsh` 无生命周期钩子）、外部无头架构边界，并在多路跨端流共享同一模型家族时弹出跨端同族独立性提醒。日常对话仅展示 3 句话 `chat_brief` 与明细链接（本地交互勿传 `--redact` 以保留可点击链接）。
 
-获批后以 `plan --approve-ticket` 登记，其中 `--override-json` 对外部无头仅可微调 `engine`、`tier` 或 `timeout`，对原生通道仅可微调 `tier` 或 `timeout`（禁止微调 `engine`）；规划阶段可选 `--obligations-file` 附带显式义务清单随票据落盘。执行绑定 `--ticket` 时还会校验 `--write-scope`（须为获批范围子集）与 `--verify-cmd` 一致性。`batch` 仅执行 `cae_harness_headless` 通道并按整数 `wave` 升序运行：前波次同目录可写流失败默认阻断后续波次为 `upstream_wave_failed`（仅声明 `run_on_upstream_failure: true` 的只读流放行），同波次互不重叠 `write_scope` 可安全并发；`kind=gate` 流声明 `max_rounds > 1`（或传入 `--max-rounds`）时按真实报错回传执行多轮返修循环。
+获批后以 `plan --approve-ticket` 登记，其中 `--override-json` 对外部无头仅可微调 `engine`、`tier` 或 `timeout`，对原生通道仅可微调 `tier` 或 `timeout`（禁止微调 `engine`）；规划阶段可选 `--obligations-file` 附带显式义务清单随票据落盘。路线变更导致未决或已交接票据确已失效时，须先取得用户授权并核实确切票据标识与当前终态，再用 `plan --cancel-ticket <票据标识>` 取消为 `CANCELLED`（已批准票据须另加 `--force`，强制冻结阶段会拒绝此类变更命令；未完成取消者仍按真实状态交接）。执行绑定 `--ticket` 时还会校验 `--write-scope`（须为获批范围子集）与 `--verify-cmd` 一致性。`batch` 仅执行 `cae_harness_headless` 通道并按整数 `wave` 升序运行：前波次同目录可写流失败默认阻断后续波次为 `upstream_wave_failed`（仅声明 `run_on_upstream_failure: true` 的只读流放行），同波次互不重叠 `write_scope` 可安全并发；`kind=gate` 流声明 `max_rounds > 1`（或传入 `--max-rounds`）时按真实报错回传执行多轮返修循环。
 
 重负载派单完工硬触发生成机械对账表落盘至 `<plan_dir>/reconcile/<run_id>_reconcile.md`（不污染目标业务仓库），回执仅附精简 `reconciliation` 摘要与 `chat_line` 链接。压缩恢复、交接门禁与完工回执核验由 `uguard_hook.py` 统一在三端（Antigravity、Codex、Claude Code）守卫，对外部无头账单按 `run_id` 硬核验回执与 `reconcile_file` 查看链接；单流回复省略默认流号 `S1` 时须匹配具体模型名，仅在未记录具体模型名时可用任务状态词替代。DSH 侧依托原生文件沙箱与外部快照，主会话仍须逐路复核状态、Token 明细与汇总算术。
 
@@ -85,15 +86,20 @@ python -B -X utf8 "$HARNESS" reconcile --target "<项目根目录>" --base-ref H
 ]
 ```
 
-确认、批准、批处理、续接追问及 `gate` 强制验收示例：
+确认、批准、批处理、续接追问、`gate` 强制验收及独立取消失效票据示例：
 
 ```powershell
+# 1) 正常派工流程：生成确认票据 -> 批准 -> 批处理执行 -> 续接追问 -> 恢复查看 / gate 门禁验收
 python -B -X utf8 "$HARNESS" plan --spec-file "<工作流文件>" --tier high --session-id "<会话标识>" --workflow-bg "核心文档已重写" --workflow-goal "分波次核对实现" --workflow-impact "只读核查并生成回执"
 python -B -X utf8 "$HARNESS" plan --approve-ticket "<票据标识>" --session-id "<会话标识>"
 python -B -X utf8 "$HARNESS" batch --ticket "<票据标识>" --session-id "<会话标识>" --output "<回执路径>" --redact
 python -B -X utf8 "$HARNESS" followup --receipt "<回执路径>" --stream S1 --task "补充核对第 42 行边界条件符号" --output "<追问回执>" --redact
 python -B -X utf8 "$HARNESS" plan --resume-ticket "<票据标识>"
-python -B -X utf8 "$HARNESS" gate --worker role:code --target "<项目根目录>" --write-scope "<相对路径>" --verify-cmd "<验收命令>" --task-file "<任务文件>" --ticket "<票据标识>" --session-id "<会话标识>"
+python -B -X utf8 "$HARNESS" gate --worker role:code --target "<项目根目录>" --write-scope "<相对路径>" --verify-cmd "<验收命令>" --task-file "<任务文件>" --ticket "<门禁票据标识>" --session-id "<会话标识>"
+
+# 2) 独立取消分支（仅用于确已作废的独立票据；取消后不可再用该票据执行 batch/gate）
+python -B -X utf8 "$HARNESS" plan --cancel-ticket "<待决作废票据标识>" --session-id "<会话标识>"
+python -B -X utf8 "$HARNESS" plan --cancel-ticket "<已批准作废票据标识>" --session-id "<会话标识>" --force
 ```
 
 ## 只读隔离与结果验收
