@@ -11,6 +11,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -215,10 +216,97 @@ def _default_ttl_seconds(repo_root: Path | None = None) -> int:
     return 86400
 
 
+def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
+    """收集仓库主体代码与全部模板分发资产的相对路径清单；遇到符号链接或重解析点 fail-closed 拒绝。"""
+    def _reject_link(path: Path) -> None:
+        if _is_reparse_or_symlink(path):
+            raise ValueError(f"refusing symlink or reparse point in core manifest: {path}")
+
+    core_paths: List[str] = [
+        "AGENTS.md",
+        "install.py",
+        "install.ps1",
+        "install.sh",
+        "template/user-guard/README.md",
+        "template/user-guard/plugin.json",
+        "template/user-guard/hooks.json",
+        "template/user-guard/rules/AGENTS.md",
+        "template/user-guard/skills/fleet-evolve/SKILL.md",
+        "template/user-guard/skills/fleet-evolve/scripts/fleet_state.py",
+        "template/user-guard/skills/cae-harness/SKILL.md",
+        "template/user-guard/skills/cae-harness/fleet_profile.json",
+        "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
+        "template/user-guard/skills/cae-writing/SKILL.md",
+        "template/user-guard/skills/cae-axioms/SKILL.md",
+    ]
+    for rel in core_paths:
+        _reject_link(repo_root / rel)
+
+    scan_specs = (
+        (repo_root / "template" / "user-guard" / "assets", {".svg", ".png"}),
+        (repo_root / "template" / "user-guard" / "hooks", {".py"}),
+        (repo_root / "template" / "user-guard" / "hooks" / "_lib", {".py"}),
+        (repo_root / "template" / "user-guard" / "agents", {".md"}),
+        (repo_root / "template" / "user-guard" / "skills" / "cae-writing" / "references", {".md"}),
+        (repo_root / "template" / "user-guard" / "skills" / "cae-axioms" / "references", {".md"}),
+        (repo_root / "template" / "codex", {".json"}),
+        (repo_root / "template" / "codex" / "agents", {".toml"}),
+        (repo_root / "template" / "claude", {".json"}),
+        (repo_root / "template" / "claude" / "agents", {".md"}),
+        (repo_root / "template" / "claude" / "router", {".py", ".json", ".ps1", ".sh"}),
+        (repo_root / "template" / "_shared", {".json", ".md"}),
+        (repo_root / "tests", {".py"}),
+    )
+    for extra_dir, suffixes in scan_specs:
+        _reject_link(extra_dir)
+        if extra_dir.is_dir():
+            for sub_f in sorted(extra_dir.iterdir()):
+                if sub_f.suffix in suffixes:
+                    _reject_link(sub_f)
+                    if sub_f.is_file():
+                        core_paths.append(sub_f.relative_to(repo_root).as_posix())
+    harness_pkg = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "_harness"
+    _reject_link(harness_pkg)
+    if harness_pkg.is_dir():
+        for sub_py in sorted(harness_pkg.glob("*.py")):
+            _reject_link(sub_py)
+            if sub_py.is_file():
+                core_paths.append(sub_py.relative_to(repo_root).as_posix())
+    axioms_root = repo_root / "template" / "user-guard" / "skills" / "cae-axioms"
+    _reject_link(axioms_root)
+    if axioms_root.is_dir():
+        axiom_scripts_dir = axioms_root / "scripts"
+        _reject_link(axiom_scripts_dir)
+        if axiom_scripts_dir.is_dir():
+            axiom_gate_py = axiom_scripts_dir / "axiom_gate.py"
+            _reject_link(axiom_gate_py)
+            if axiom_gate_py.is_file():
+                core_paths.append(axiom_gate_py.relative_to(repo_root).as_posix())
+            axiom_pkg = axiom_scripts_dir / "_axiom_lib"
+            _reject_link(axiom_pkg)
+            if axiom_pkg.is_dir():
+                for sub_f in sorted(axiom_pkg.iterdir()):
+                    if sub_f.suffix in {".py", ".lean"}:
+                        _reject_link(sub_f)
+                        if sub_f.is_file():
+                            core_paths.append(sub_f.relative_to(repo_root).as_posix())
+        axiom_lean = axioms_root / "lean"
+        _reject_link(axiom_lean)
+        if axiom_lean.is_dir():
+            for lean_f in sorted(axiom_lean.glob("*.lean")):
+                _reject_link(lean_f)
+                if lean_f.is_file():
+                    core_paths.append(lean_f.relative_to(repo_root).as_posix())
+    return list(dict.fromkeys(core_paths))
+
+
 def _repo_meta(repo_root: Path) -> Dict[str, str]:
     plugin_json = repo_root / "template" / "user-guard" / "plugin.json"
     skill_md = repo_root / "template" / "user-guard" / "skills" / "fleet-evolve" / "SKILL.md"
     profile_json = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "fleet_profile.json"
+    for p_check in (plugin_json, skill_md, profile_json):
+        if _is_reparse_or_symlink(p_check):
+            raise ValueError(f"refusing symlink or reparse point in core metadata: {p_check}")
     plugin_version = ""
     if plugin_json.is_file():
         try:
@@ -233,63 +321,11 @@ def _repo_meta(repo_root: Path) -> Dict[str, str]:
     skill_sha256 = hashlib.sha256(skill_md.read_bytes()).hexdigest() if skill_md.is_file() else ""
     profile_sha256 = hashlib.sha256(profile_json.read_bytes()).hexdigest() if profile_json.is_file() else ""
     core_digest = hashlib.sha256()
-    core_paths = [
-        "install.py",
-        "install.ps1",
-        "install.sh",
-        "template/user-guard/plugin.json",
-        "template/user-guard/hooks.json",
-        "template/user-guard/rules/AGENTS.md",
-        "template/user-guard/skills/fleet-evolve/SKILL.md",
-        "template/user-guard/skills/fleet-evolve/scripts/fleet_state.py",
-        "template/user-guard/skills/cae-harness/SKILL.md",
-        "template/user-guard/skills/cae-harness/fleet_profile.json",
-        "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
-        "template/user-guard/skills/cae-writing/SKILL.md",
-        "template/user-guard/skills/cae-axioms/SKILL.md",
-    ]
-    for extra_dir, suffixes in (
-        (repo_root / "template" / "user-guard" / "hooks", {".py"}),
-        (repo_root / "template" / "user-guard" / "hooks" / "_lib", {".py"}),
-        (repo_root / "template" / "user-guard" / "agents", {".md"}),
-        (repo_root / "template" / "user-guard" / "skills" / "cae-writing" / "references", {".md"}),
-        (repo_root / "template" / "user-guard" / "skills" / "cae-axioms" / "references", {".md"}),
-        (repo_root / "template" / "codex", {".json"}),
-        (repo_root / "template" / "codex" / "agents", {".toml"}),
-        (repo_root / "template" / "claude", {".json"}),
-        (repo_root / "template" / "claude" / "agents", {".md"}),
-        (repo_root / "template" / "claude" / "router", {".py", ".json", ".ps1", ".sh"}),
-        (repo_root / "template" / "_shared", {".json", ".md"}),
-        (repo_root / "tests", {".py"}),
-    ):
-        if extra_dir.is_dir() and not _is_reparse_or_symlink(extra_dir):
-            for sub_f in sorted(extra_dir.iterdir()):
-                if sub_f.is_file() and sub_f.suffix in suffixes and not _is_reparse_or_symlink(sub_f):
-                    core_paths.append(sub_f.relative_to(repo_root).as_posix())
-    harness_pkg = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "_harness"
-    if harness_pkg.is_dir() and not _is_reparse_or_symlink(harness_pkg):
-        for sub_py in sorted(harness_pkg.glob("*.py")):
-            if sub_py.is_file() and not _is_reparse_or_symlink(sub_py):
-                core_paths.append(sub_py.relative_to(repo_root).as_posix())
-    axioms_root = repo_root / "template" / "user-guard" / "skills" / "cae-axioms"
-    if axioms_root.is_dir() and not _is_reparse_or_symlink(axioms_root):
-        axiom_scripts_dir = axioms_root / "scripts"
-        if axiom_scripts_dir.is_dir() and not _is_reparse_or_symlink(axiom_scripts_dir):
-            axiom_gate_py = axiom_scripts_dir / "axiom_gate.py"
-            if axiom_gate_py.is_file() and not _is_reparse_or_symlink(axiom_gate_py):
-                core_paths.append(axiom_gate_py.relative_to(repo_root).as_posix())
-            axiom_pkg = axiom_scripts_dir / "_axiom_lib"
-            if axiom_pkg.is_dir() and not _is_reparse_or_symlink(axiom_pkg):
-                for sub_f in sorted(axiom_pkg.iterdir()):
-                    if sub_f.is_file() and sub_f.suffix in {".py", ".lean"} and not _is_reparse_or_symlink(sub_f):
-                        core_paths.append(sub_f.relative_to(repo_root).as_posix())
-        axiom_lean = axioms_root / "lean"
-        if axiom_lean.is_dir() and not _is_reparse_or_symlink(axiom_lean):
-            for lean_f in sorted(axiom_lean.glob("*.lean")):
-                if lean_f.is_file() and not _is_reparse_or_symlink(lean_f):
-                    core_paths.append(lean_f.relative_to(repo_root).as_posix())
+    core_paths = _collect_core_manifest_paths(repo_root)
     for rel in core_paths:
         target = repo_root / rel
+        if _is_reparse_or_symlink(target):
+            raise ValueError(f"refusing symlink or reparse point in core manifest: {target}")
         core_digest.update(rel.encode("utf-8") + b"\0")
         if target.is_file():
             core_digest.update(hashlib.sha256(target.read_bytes()).digest())
@@ -627,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_app = sub.add_parser("approve", help="Record explicit user sign-off on the proposed client-model table")
     p_app.add_argument("--session-id", required=True)
+    p_app.add_argument("--proposal-id", default="", help="Optional proposal_id binding to prevent cross-session mis-approval")
 
     p_rec = sub.add_parser("record-pass1", help="Record Pass 1 completion awaiting Master reload")
     p_rec.add_argument("--session-id", required=True)
@@ -716,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
                     "schema_version": 1,
                     "phase": "AWAITING_USER_APPROVAL",
                     "execution_side": _side(),
+                    "proposal_id": secrets.token_hex(8),
                     "proposing_session_id": sid,
                     "proposal_summary": summary,
                     "updated_at_epoch": now,
@@ -776,10 +814,16 @@ def main(argv: list[str] | None = None) -> int:
                 if now - _int_field(saved, "updated_at_epoch", 0) > _int_field(saved, "ttl_seconds", default_ttl, positive=True):
                     print(json.dumps({"ok": False, "reason": "expired_ttl", "saved": saved}, ensure_ascii=False, indent=2))
                     return 2
+                req_pid = str(getattr(args, "proposal_id", "") or "").strip()
+                if req_pid and saved.get("proposal_id") != req_pid:
+                    print(json.dumps({"ok": False, "reason": "proposal_id_mismatch", "saved": saved}, ensure_ascii=False, indent=2))
+                    return 2
                 payload = {
                     "schema_version": 1,
                     "phase": "IDLE",
                     "user_approved": True,
+                    "proposing_session_id": saved.get("proposing_session_id"),
+                    "approved_proposal_id": saved.get("proposal_id"),
                     "approved_by_session_id": sid,
                     "approved_at_epoch": now,
                     "approved_proposal_summary": saved.get("proposal_summary"),
@@ -826,16 +870,19 @@ def main(argv: list[str] | None = None) -> int:
                     ):
                         print(json.dumps({"ok": False, "reason": "active_user_approval", "saved": existing}, ensure_ascii=False, indent=2))
                         return 2
+                    pass1_owner = existing.get("pass1_session_id")
                     if (
                         existing.get("phase") == "AWAITING_MASTER_RELOAD"
                         and existing.get("execution_side") == _side()
-                        and claimed_by
-                        and claimed_by != sid
                         and now - _int_field(existing, "updated_at_epoch", 0) <= _int_field(existing, "ttl_seconds", default_ttl, positive=True)
                         and _is_aligned_with_repo(existing, meta)
                     ):
-                        print(json.dumps({"ok": False, "reason": "active_pass2_claimed", "saved": existing}, ensure_ascii=False, indent=2))
-                        return 2
+                        if claimed_by and claimed_by != sid:
+                            print(json.dumps({"ok": False, "reason": "active_pass2_claimed", "saved": existing}, ensure_ascii=False, indent=2))
+                            return 2
+                        if not claimed_by and pass1_owner and pass1_owner != sid:
+                            print(json.dumps({"ok": False, "reason": "active_master_reload", "saved": existing}, ensure_ascii=False, indent=2))
+                            return 2
                 _atomic_write_json(state_file, payload)
             print(json.dumps({"ok": True, "state_file": str(state_file), "state": payload}, ensure_ascii=False, indent=2))
             return 0

@@ -5911,5 +5911,141 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         self.assertIn("--sync-model-defaults --skip-test", proc.stdout)
 
 
+class TestWave2RouterAndCCSwitchHardening(OfflineSandbox):
+    def _make_handler(self, cfg, body=b"", headers=None, path="/v1/messages", method="POST"):
+        from email.message import Message
+        import threading
+        h = object.__new__(router.Handler)
+        h.server = SimpleNamespace(cfg=cfg, inflight_sem=threading.BoundedSemaphore(2))
+        h.path = path
+        h.command = method
+        h.headers = Message()
+        for k, v in (headers or {}).items():
+            h.headers[k] = v
+        if body and "Content-Length" not in h.headers and "Transfer-Encoding" not in h.headers:
+            h.headers["Content-Length"] = str(len(body))
+        h.rfile = io.BytesIO(body)
+        h.wfile = io.BytesIO()
+        h.send_response = mock.Mock()
+        h.send_header = mock.Mock()
+        h.end_headers = mock.Mock()
+        h.send_error = mock.Mock()
+        return h
+
+    def test_router_overlays_local_profile_and_rejects_symlink_override(self):
+        profile_dir = self.root / "fleet_local_test"
+        profile_dir.mkdir()
+        base = profile_dir / "fleet_profile.json"
+        local = profile_dir / "fleet_profile.local.json"
+        base.write_text(json.dumps({
+            "schema_version": 1,
+            "runtime_tunables": {"headless_dispatch": {"router": {"port": 8240, "wsl_port": 8241, "timeout_sec": 300}}},
+        }), encoding="utf-8")
+        local.write_text(json.dumps({
+            "runtime_tunables": {"headless_dispatch": {"router": {"port": 8299, "wsl_port": 8299, "timeout_sec": 450}}},
+        }), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(base)}, clear=False):
+            rt = router._load_fleet_router_tunables()
+        self.assertEqual(rt["port"], 8299)
+        self.assertEqual(rt["timeout_sec"], 450)
+
+        with mock.patch.object(router, "_is_reparse_or_symlink", side_effect=lambda p: Path(p) == local):
+            with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(base)}, clear=False):
+                rt_sym = router._load_fleet_router_tunables()
+        self.assertEqual(rt_sym["port"], 8240)
+        self.assertEqual(rt_sym["timeout_sec"], 300)
+
+    def test_router_host_validation_supports_loopback_subnet_and_rejects_malformed(self):
+        cfg = router._clone_base_defaults()
+        for ok_host in ("127.0.0.1:8240", "127.0.0.2:8240", "localhost:8240", "[::1]:8240", "127.255.255.254"):
+            h = self._make_handler(cfg, headers={"Host": ok_host})
+            self.assertTrue(h._validate_local_request_headers(), ok_host)
+        self.assertEqual(router._request_target_path("http://127.0.0.2:8240/v1/messages"), "/v1/messages")
+
+        for bad_host in (
+            "baduser@127.0.0.1:8240", "127.0.0.1/evil", "127.0.0.1?q=1", "127.0.0.1#frag",
+            "127.0.0.1:80:80", "127.0.0.1:abc", "127.0.0.1:99999", "evil.example:8240",
+        ):
+            h = self._make_handler(cfg, headers={"Host": bad_host})
+            self.assertFalse(h._validate_local_request_headers(), bad_host)
+            h.send_error.assert_called_once()
+            self.assertEqual(h.send_error.call_args.args[0], 403)
+
+    def test_router_rejects_compressed_and_malformed_json_without_default_key_fallback(self):
+        cfg = router._clone_base_defaults()
+        h_ce = self._make_handler(
+            cfg,
+            body=b'{"model":"deepseek-chat"}',
+            headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+        )
+        with mock.patch.object(router, "card_key") as key_mock, \
+                mock.patch.object(router.http.client, "HTTPSConnection") as conn_mock:
+            h_ce.do_POST()
+        h_ce.send_error.assert_called_once_with(415, "compressed request body not supported by local router")
+        key_mock.assert_not_called()
+        conn_mock.assert_not_called()
+
+        for payload_bytes, expected_msg in (
+            (b"{broken-json", "invalid JSON request body"),
+            (b'["not","an","object"]', "JSON request body must be an object"),
+        ):
+            h_bad = self._make_handler(
+                cfg,
+                body=payload_bytes,
+                headers={"Content-Type": "application/json"},
+            )
+            with mock.patch.object(router, "card_key") as key_mock, \
+                    mock.patch.object(router.http.client, "HTTPSConnection") as conn_mock:
+                h_bad.do_POST()
+            h_bad.send_error.assert_called_once_with(400, expected_msg)
+            key_mock.assert_not_called()
+            conn_mock.assert_not_called()
+
+    def test_switch_card_guards_backup_failure_and_concurrent_settings_mutation(self):
+        db = self.root / "cc_wave2.db"
+        settings = self.claude_home / "settings.json"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"env": {"ANTHROPIC_MODEL": "old"}}, indent=2) + "\n", encoding="utf-8")
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("CREATE TABLE providers (id TEXT PRIMARY KEY, app_type TEXT, name TEXT, settings_config TEXT, is_current INTEGER DEFAULT 0)")
+            con.execute("CREATE TABLE prompts (id TEXT PRIMARY KEY, app_type TEXT, name TEXT, enabled INTEGER DEFAULT 0)")
+            con.execute("CREATE TABLE skills (id TEXT PRIMARY KEY, name TEXT, enabled_claude INTEGER DEFAULT 0, enabled_codex INTEGER DEFAULT 0)")
+            con.execute("PRAGMA user_version=29")
+            con.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config, is_current) VALUES (?, 'claude', ?, ?, 1)",
+                ("p1", "Kimi", json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://api.kimi.com/coding", "ANTHROPIC_MODEL": "kimi"}})),
+            )
+            con.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config, is_current) VALUES (?, 'claude', ?, ?, 0)",
+                ("p2", "DeepSeek", json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic", "ANTHROPIC_MODEL": "deepseek"}})),
+            )
+            con.commit()
+
+        # 1) Backup write failure cleans up orphan db_backup and rolls back DB cleanly
+        orig_open = admin.os.open
+        def fail_settings_backup(path, *a, **kw):
+            if "bak-before-live-switch" in str(path):
+                raise OSError("disk full on settings backup")
+            return orig_open(path, *a, **kw)
+        with mock.patch.object(admin.os, "open", side_effect=fail_settings_backup):
+            with self.assertRaises(OSError):
+                admin.switch_card(db, settings, "DeepSeek")
+        self.assertEqual(list(db.parent.glob("*.bak-before-live-switch-*")), [])
+
+        # 2) Concurrent settings.json change between initial read and write aborts without clobbering
+        orig_backup = admin.backup_sqlite_database
+        def mutate_settings_during_backup(src, dst):
+            orig_backup(src, dst)
+            settings.write_text(json.dumps({"env": {"ANTHROPIC_MODEL": "concurrent-user-edit"}}, indent=2) + "\n", encoding="utf-8")
+        with mock.patch.object(admin, "backup_sqlite_database", side_effect=mutate_settings_during_backup):
+            with self.assertRaisesRegex(RuntimeError, "changed concurrently"):
+                admin.switch_card(db, settings, "DeepSeek")
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8"))["env"]["ANTHROPIC_MODEL"], "concurrent-user-edit")
+        self.assertEqual(list(db.parent.glob("*.bak-before-live-switch-*")), [])
+        with closing(sqlite3.connect(db)) as con:
+            cur_name = con.execute("SELECT name FROM providers WHERE app_type='claude' AND is_current=1").fetchone()[0]
+        self.assertEqual(cur_name, "Kimi")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3034,11 +3034,12 @@ def extract_codex_session_words(
                     or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
                     != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
                 issues.append(f"读取时分段未稳定或不完整: {seg_path.name}")
+            observed_size = max(initial_size, after.st_size, offset)
             sources.append(
                 {
                     "path": str(seg_path),
                     "complete_offset": offset,
-                    "observed_size": initial_size,
+                    "observed_size": observed_size,
                     "sha256": digest.hexdigest(),
                 }
             )
@@ -3661,8 +3662,9 @@ def extract_claude_user_words(
                 or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
                 != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
             issues.append("读取时 Claude 轨迹发生变化，待再次核对")
-        sources.append({"path": str(transcript_path), "complete_offset": min(offset, before.st_size),
-                        "observed_size": before.st_size, "sha256": digest.hexdigest()})
+        observed_size = max(before.st_size, after.st_size, offset)
+        sources.append({"path": str(transcript_path), "complete_offset": offset,
+                        "observed_size": observed_size, "sha256": digest.hexdigest()})
     except OSError as exc:
         issues.append(f"读取 Claude 轨迹失败（{exc}）")
     return {

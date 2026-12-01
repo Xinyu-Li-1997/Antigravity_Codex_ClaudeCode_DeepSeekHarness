@@ -1023,17 +1023,24 @@ def _handoff_prompt_body(text: str, *, subsections: bool = False) -> str:
     return "\n".join(body_lines)
 
 
-def _pending_decision_promoted(state, reply, transcript, cwd):
-    prompt = _handoff_prompt_body(reply, subsections=True)
-    sections = re.split(r"(?m)^[ \t#*+-]*(?:已拍板|作者决定|用户已确认)[ \t*]*(?:[:：]|$)", prompt)[1:]
-    decisions = set()
+def _extract_decided_items(text: str) -> set[str]:
+    norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
+    sections = re.split(r"(?m)^[ \t#*+-]*(?:已拍板|作者决定|用户已确认)[ \t*]*(?:[:：]|$)", norm_text)[1:]
+    decisions: set[str] = set()
     for part in sections:
         body = re.split(r"\n[ \t]*(?:#{1,6}\s|`{3,}|~{3,})", part, maxsplit=1)[0]
-        if not PENDING_DECISION_RE.search(body):
-            for item in re.split(r"[\n；;]+", body):
-                cleaned = re.sub(r"\s+", "", re.sub(r"^\s*(?:[-*+]|\d+[.)、])\s*", "", item)).strip("*`~-：:")
-                if cleaned:
-                    decisions.add(cleaned)
+        for item in re.split(r"[\n；;]+", body):
+            if PENDING_DECISION_RE.search(item):
+                continue
+            cleaned = re.sub(r"\s+", "", re.sub(r"^\s*(?:[-*+]|\d+[.)、])\s*", "", item)).strip("*`~-：:")
+            if cleaned:
+                decisions.add(cleaned)
+    return decisions
+
+
+def _pending_decision_promoted(state, reply, transcript, cwd):
+    prompt = _handoff_prompt_body(reply, subsections=True)
+    decisions = _extract_decided_items(prompt)
     if not decisions:
         return False
     baselines = {Path(path): baseline for path, baseline in state.get("handoffFileBaselines", {}).items()}
@@ -1049,6 +1056,14 @@ def _pending_decision_promoted(state, reply, transcript, cwd):
               and current.get("path") == baseline.get("path") and PENDING_DECISION_RE.search(current.get("text") or "")):
             pending.append(current)
     if not pending:
+        return False
+    baseline_decided: set[str] = set()
+    for item in pending:
+        base_text = item.get("text") or ""
+        if base_text:
+            baseline_decided.update(_extract_decided_items(base_text))
+    decisions.difference_update(baseline_decided)
+    if not decisions:
         return False
     for offset, entry in _handoff_tail_entries(transcript):
         for line in user_words.markdown_unquoted_lines(user_words.transcript_user_text(entry, transcript)):
@@ -1941,9 +1956,18 @@ def check_pre_tool_use_locked(payload: Dict[str, Any], state_dir: Path,
 
     # 5. send_message / post_message / swarm_wait：仅允许在 drain 消耗 1 次动作通知收尾，freeze 冻结阻断
     if tool_name in ("send_message", "post_message", "swarm_wait"):
-        if phase == "freeze" or int(gate_state.get("drainActionsRemaining", 0)) <= 0:
-            if phase != "freeze":
-                gate_state["enteredFreezeAtStep"] = tel["latestStep"]
+        if phase == "freeze":
+            save_gate_state(state_dir, conversation_id, gate_state)
+            return {
+                "decision": "deny",
+                "reason": f"【user-guard 长会话交接门禁 (freeze)】已冻结，禁止再通过 `{tool_name}` 唤醒或等待后台子代理。请直接整理交接并停机。",
+            }
+        if boundary_blocked:
+            if changed:
+                save_gate_state(state_dir, conversation_id, gate_state)
+            return None
+        if int(gate_state.get("drainActionsRemaining", 0)) <= 0:
+            gate_state["enteredFreezeAtStep"] = tel["latestStep"]
             gate_state["phase"] = "freeze"
             save_gate_state(state_dir, conversation_id, gate_state)
             return {
@@ -2003,9 +2027,15 @@ def check_pre_tool_use_locked(payload: Dict[str, Any], state_dir: Path,
         save_gate_state(state_dir, conversation_id, gate_state)
         return None
 
-    if phase == "freeze" or int(gate_state.get("drainActionsRemaining", 0)) <= 0:
-        if phase != "freeze":
-            gate_state["enteredFreezeAtStep"] = tel["latestStep"]
+    if phase == "freeze":
+        save_gate_state(state_dir, conversation_id, gate_state)
+        return {"decision": "deny", "reason": "【user-guard 冻结】当前工具缺少可核实的只读或交接用途。"}
+    if boundary_blocked:
+        if changed:
+            save_gate_state(state_dir, conversation_id, gate_state)
+        return None
+    if int(gate_state.get("drainActionsRemaining", 0)) <= 0:
+        gate_state["enteredFreezeAtStep"] = tel["latestStep"]
         gate_state["phase"] = "freeze"
         save_gate_state(state_dir, conversation_id, gate_state)
         return {"decision": "deny", "reason": "【user-guard 冻结】当前工具缺少可核实的只读或交接用途。"}
@@ -2276,17 +2306,27 @@ def _reconcile_codex_compactions(payload: Dict[str, Any], transcript: Path, stat
         if obs.get("trigger") == "manual" and obs.get("turn")
     }
     verified_turns = set()
+    matched_manual_turns = set()
     auto_record_count = 0
     unassigned = 0
     for record in ledger["records"].values():
         rec_turn = record.get("turn")
         if rec_turn and record.get("turnSource") == "record":
             verified_turns.add(rec_turn)
-            if rec_turn not in manual_turns:
+            if rec_turn in manual_turns:
+                matched_manual_turns.add(rec_turn)
+            else:
                 auto_record_count += 1
+        elif rec_turn and rec_turn in manual_turns and rec_turn not in matched_manual_turns:
+            matched_manual_turns.add(rec_turn)
         else:
             unassigned += 1
             auto_record_count += 1
+    unmatched_manual = manual_turns - matched_manual_turns
+    if unmatched_manual and unassigned:
+        manual_absorb = min(len(unmatched_manual), unassigned)
+        auto_record_count -= manual_absorb
+        unassigned -= manual_absorb
     observed_auto_turns = {
         observation["turn"] for observation in ledger["observations"].values()
         if observation.get("trigger") != "manual" and observation.get("turn")
@@ -2772,17 +2812,17 @@ def _handle_native_handoff(
         mode_explicit = (not is_default_pair) if _mode_explicit is None else bool(_mode_explicit)
         limit_explicit = (not is_default_pair) if _limit_explicit is None else bool(_limit_explicit)
 
-        if (not mode_explicit or is_default_pair) and mode == "advisory" and resolved_mode != "advisory":
+        if (not mode_explicit or (is_default_pair and bool(client_cfg.get("model_mode_override")))) and mode == "advisory" and resolved_mode != "advisory":
             mode = resolved_mode
         if mode == "off":
             return {}
-        if (not limit_explicit or is_default_pair) and compact_limit == 0 and resolved_limit > 0:
+        if (not limit_explicit or (is_default_pair and bool(client_cfg.get("model_limit_override")))) and compact_limit == 0 and resolved_limit > 0:
             compact_limit = resolved_limit
 
         if event not in state["observedEvents"]:
             state["observedEvents"].append(event)
         state.update(mode=mode, compactLimit=compact_limit, lastModel=eff_model or "unknown")
-        if mode == "advisory" and state["phase"] in ("drain", "freeze"):
+        if mode == "advisory" and not state.get("explicitHandoff") and state["phase"] in ("drain", "freeze"):
             state["phase"] = "advisory"
         if client == "claude":
             _reconcile_claude_compactions(payload, transcript, state)
@@ -2804,19 +2844,24 @@ def _handle_native_handoff(
             if user_event_is_new:
                 state["lastUserEvent"] = user_key
                 state["stopCorrectionRequested"] = False
+                is_explicit_slash_handoff = bool(re.fullmatch(r"/handoff", prompt, re.IGNORECASE))
                 # 只处理短而明确的用户指令，引用长文中的相同短语不改变门禁。
                 if len(prompt) <= 160 and CODEX_OVERRIDE_REQUEST_RE.fullmatch(prompt):
                     state.update(phase="overridden", overrideUntilCount=count + OVERRIDE_SNOOZE_CPS,
+                                 explicitHandoff=False,
                                  stopCorrectionRequested=False, handoffRecorded=False, toolDecisions={},
                                  handoffFileBaselines={})
                     enter_drain = False
-                elif mode == "enforce" and CODEX_HANDOFF_REQUEST_RE.fullmatch(prompt):
+                elif (mode == "enforce" and CODEX_HANDOFF_REQUEST_RE.fullmatch(prompt)) or is_explicit_slash_handoff:
                     enter_drain = state["phase"] not in ("drain", "freeze")
+                    if is_explicit_slash_handoff:
+                        state["explicitHandoff"] = True
         if enter_drain:
             state.update(phase="drain", drainActionsRemaining=client_drain_actions,
                          stopCorrectionRequested=False, handoffRecorded=False, toolDecisions={},
                          handoffFileBaselines={})
         phase = state["phase"]
+        enforce_active = mode == "enforce" or bool(state.get("explicitHandoff"))
         client_label = "Claude" if client == "claude" else "Codex"
         notice = _codex_notice(phase, count, mode, client_label=client_label)
         tickets = (user_words.handoff_session_pending_tickets(sid, state_dir)
@@ -2830,7 +2875,7 @@ def _handle_native_handoff(
                 response = _codex_context(event, notice)
         elif event == "UserPromptSubmit" and user_event_is_new and (phase in ("drain", "freeze", "overridden")):
             response = _codex_context(event, notice)
-        elif event == "PreToolUse" and mode == "enforce" and phase in ("drain", "freeze"):
+        elif event == "PreToolUse" and enforce_active and phase in ("drain", "freeze"):
             tool_id = str(payload.get("tool_use_id") or "")
             previous = state.setdefault("toolDecisions", {})
             if tool_id and tool_id in previous:
@@ -2873,7 +2918,7 @@ def _handle_native_handoff(
             if tool_id:
                 previous[tool_id] = response
                 state["toolDecisions"] = dict(list(previous.items())[-512:])
-        elif event == "Stop" and mode == "enforce" and phase in ("drain", "freeze"):
+        elif event == "Stop" and enforce_active and phase in ("drain", "freeze"):
             reply = str(payload.get("last_assistant_message") or "")
             if not reply.strip():
                 reply = _extract_native_turn_latest_reply(transcript, client)

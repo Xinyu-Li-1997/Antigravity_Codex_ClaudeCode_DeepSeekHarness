@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import copy
 from contextlib import closing
+import hashlib
 import json
 import os
 import re
@@ -1108,7 +1109,9 @@ def switch_card(
                 )
         if not isinstance(raw_target, str):
             raise ValueError("Target card settings_config must be a JSON string")
+        original_stat = settings_path.stat()
         original_bytes = settings_path.read_bytes()
+        original_sha256 = hashlib.sha256(original_bytes).hexdigest()
         try:
             target_cfg = json.loads(raw_target)
             original_cfg = json.loads(original_bytes.decode("utf-8-sig"))
@@ -1139,24 +1142,32 @@ def switch_card(
         timestamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns()}"
         db_backup = Path(f"{db_path}.bak-before-live-switch-{timestamp}")
         settings_backup = Path(f"{settings_path}.bak-before-live-switch-{timestamp}")
-        _validate_nonlink_path(settings_path)
-        _validate_nonlink_path(settings_backup)
-        backup_sqlite_database(db_path, db_backup)
-        sb_fd = os.open(str(settings_backup), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            with os.fdopen(sb_fd, "wb") as sb_handle:
-                sb_fd = -1
-                sb_handle.write(original_bytes)
-                sb_handle.flush()
-                os.fsync(sb_handle.fileno())
-            if os.name == "posix":
-                os.chmod(settings_backup, 0o600)
-        finally:
-            if sb_fd >= 0:
-                os.close(sb_fd)
         published = False
         restore_ok = True
         try:
+            _validate_nonlink_path(settings_path)
+            _validate_nonlink_path(settings_backup)
+            backup_sqlite_database(db_path, db_backup)
+            sb_fd = os.open(str(settings_backup), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(sb_fd, "wb") as sb_handle:
+                    sb_fd = -1
+                    sb_handle.write(original_bytes)
+                    sb_handle.flush()
+                    os.fsync(sb_handle.fileno())
+                if os.name == "posix":
+                    os.chmod(settings_backup, 0o600)
+            finally:
+                if sb_fd >= 0:
+                    os.close(sb_fd)
+            _validate_nonlink_path(settings_path)
+            current_stat = settings_path.stat()
+            current_bytes = settings_path.read_bytes()
+            if (
+                current_stat.st_mtime_ns != original_stat.st_mtime_ns
+                or hashlib.sha256(current_bytes).hexdigest() != original_sha256
+            ):
+                raise RuntimeError("Claude settings.json changed concurrently during switch; retry switch-card")
             con.execute("UPDATE providers SET is_current=0 WHERE app_type='claude'")
             changed = con.execute(
                 "UPDATE providers SET is_current=1 WHERE app_type='claude' AND id=?",

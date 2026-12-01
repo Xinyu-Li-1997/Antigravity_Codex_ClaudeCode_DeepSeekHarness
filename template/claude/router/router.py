@@ -124,6 +124,18 @@ def _is_reparse_or_symlink(path):
     return False
 
 
+def _deep_merge_profile_local(base, override):
+    merged = copy.deepcopy(base)
+    if not isinstance(override, dict):
+        return merged
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_profile_local(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 def _read_router_tunables_from_file(cand):
     try:
         if _is_reparse_or_symlink(cand) or not cand.is_file():
@@ -131,6 +143,15 @@ def _read_router_tunables_from_file(cand):
         data = json.loads(cand.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict) or isinstance(data.get("schema_version"), bool) or data.get("schema_version") != 1:
             return None
+        env_local = os.environ.get("CAE_FLEET_PROFILE_LOCAL", "").strip()
+        local_cand = Path(env_local).expanduser() if env_local else cand.with_name("fleet_profile.local.json")
+        if local_cand.is_file() and not _is_reparse_or_symlink(local_cand):
+            try:
+                local_doc = json.loads(local_cand.read_text(encoding="utf-8-sig"))
+                if isinstance(local_doc, dict):
+                    data = _deep_merge_profile_local(data, local_doc)
+            except (OSError, UnicodeError, ValueError, RecursionError):
+                pass
         rt = (((data.get("runtime_tunables") or {}).get("headless_dispatch") or {}).get("router") or {})
         return rt if isinstance(rt, dict) else {}
     except (OSError, UnicodeError, ValueError, RecursionError):
@@ -705,6 +726,27 @@ _CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAb
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def _is_valid_loopback_host_header(raw_host):
+    if not isinstance(raw_host, str):
+        return False
+    vs = raw_host.strip()
+    if not vs or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in vs):
+        return False
+    if any(ch in vs for ch in ("@", "/", "?", "#", "\\")):
+        return False
+    try:
+        parsed = urlsplit("//" + vs)
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.path or parsed.query or parsed.fragment:
+            return False
+        _ = parsed.port
+        host = parsed.hostname or ""
+    except ValueError:
+        return False
+    return _is_loopback_host(host)
+
+
 def _request_target_path(raw_path):
     if not isinstance(raw_path, str) or not raw_path:
         raise ValueError("request target must be non-empty")
@@ -712,7 +754,7 @@ def _request_target_path(raw_path):
         raise ValueError("request target contains invalid or control characters")
     if raw_path.lower().startswith(("http://", "https://")):
         parts = urlsplit(raw_path)
-        if not parts.hostname or parts.hostname.lower() not in _LOOPBACK_HOSTS:
+        if not parts.hostname or not _is_loopback_host(parts.hostname):
             raise ValueError("absolute request target must target loopback host")
         rel_path = parts.path if parts.path.startswith("/") else ("/" + parts.path if parts.path else "/")
         if rel_path.startswith("//"):
@@ -759,11 +801,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._safe_send_error(403, "cross-site fetch forbidden")
                 return False
             if kl == "host":
-                try:
-                    parsed_host = (urlsplit("//" + vs).hostname or "").lower()
-                except ValueError:
-                    parsed_host = ""
-                if parsed_host not in _LOOPBACK_HOSTS:
+                if not _is_valid_loopback_host_header(vs):
                     self._safe_send_error(403, "non-loopback Host header forbidden")
                     return False
         return True
@@ -878,12 +916,26 @@ class Handler(BaseHTTPRequestHandler):
         rec = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "m": self.command,
                "path": req_target.split("?")[0], "transport": "direct"}
         upstream, route, data = cfg["default_upstream"], None, None
+        raw_ces = [
+            tok.strip().lower()
+            for k, v in self.headers.items()
+            if k.lower() == "content-encoding"
+            for tok in str(v or "").split(",")
+            if tok.strip()
+        ]
+        if body and any(tok != "identity" for tok in raw_ces):
+            self._safe_send_error(415, "compressed request body not supported by local router")
+            return
         ctype = self.headers.get("Content-Type", "")
         if body and "json" in ctype.lower():
             try:
                 data = json.loads(body)
-            except (ValueError, RecursionError):
-                data = None
+            except (ValueError, UnicodeError, RecursionError):
+                self._safe_send_error(400, "invalid JSON request body")
+                return
+            if not isinstance(data, dict):
+                self._safe_send_error(400, "JSON request body must be an object")
+                return
         model = data.get("model", "") if isinstance(data, dict) else ""
         if not isinstance(model, str):
             self._safe_send_error(400, "model must be a string")

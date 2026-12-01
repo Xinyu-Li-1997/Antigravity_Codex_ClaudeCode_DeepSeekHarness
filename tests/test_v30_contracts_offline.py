@@ -866,5 +866,134 @@ class TestV30ContractsOffline(unittest.TestCase):
             self.assertIn("svg_pill_collision", {f["category"] for f in rep_bad_svg["findings"]})
 
 
+class TestWave2InstallAndFleetStateHardening(unittest.TestCase):
+    def test_sync_global_rules_preserves_unmanaged_nonempty_file_and_commonmark_fences(self) -> None:
+        tpl = REPO_ROOT / "template" / "user-guard" / "rules" / "AGENTS.md"
+        with tempfile.TemporaryDirectory(prefix="wave2-rules-") as td:
+            target = Path(td) / "CLAUDE.md"
+            user_orig = "# 我的项目私规\n- R10. 自定义工具。\n- 请保留全部自定义说明。\n"
+            target.write_text(user_orig, encoding="utf-8")
+            INSTALLER._sync_global_rules(tpl, target, "Claude", False, client="claude")
+            first = target.read_text(encoding="utf-8")
+            self.assertIn("## 本机自定义规则（安装前保留）", first)
+            self.assertIn("请保留全部自定义说明", first)
+            self.assertIn("L1. 自定义工具。", first)
+            self.assertTrue(INSTALLER._rules_equal(target.read_bytes(), tpl.read_bytes(), client="claude"))
+
+            # 重跑完全幂等，绝不重复套壳
+            INSTALLER._sync_global_rules(tpl, target, "Claude", False, client="claude")
+            self.assertEqual(target.read_text(encoding="utf-8"), first)
+            self.assertEqual(first.count("## 本机自定义规则（安装前保留）"), 1)
+
+        # CommonMark：4 空格缩进反引号不是围栏，不得吞掉其后的 ## 工具与运行环境；3 空格以内才是合法围栏
+        indented_non_fence = "# 规则\n    ```md\n## 工具与运行环境\n- R10.\n\n## 我的尾巴\n- ok\n"
+        pos = INSTALLER._find_custom_rules_tail_start(indented_non_fence)
+        self.assertIsNotNone(pos)
+        self.assertTrue(indented_non_fence[pos:].startswith("## 我的尾巴"))
+
+    def test_retired_skill_symlink_and_dynamic_loader_symlinks_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wave2-links-") as td:
+            root = Path(td)
+            skills_root = root / "skills"
+            skills_root.mkdir()
+            retired = skills_root / "fleet-evolve"
+            retired.mkdir()
+            with mock.patch.object(INSTALLER, "_is_link_or_junction", side_effect=lambda p: Path(p) == retired):
+                with self.assertRaisesRegex(ValueError, "符号链接|目录联接"):
+                    INSTALLER._clean_retired_upstream_skills(skills_root, dry_run=False)
+
+            policy_p = root / "template/user-guard/hooks/_lib/adaptive_policy.py"
+            policy_p.parent.mkdir(parents=True, exist_ok=True)
+            policy_p.write_text("X = 1\n", encoding="utf-8")
+            with mock.patch.object(INSTALLER, "_is_link_or_junction", side_effect=lambda p: Path(p) == policy_p):
+                with self.assertRaisesRegex(ValueError, "符号链接|目录联接"):
+                    INSTALLER._load_adaptive_policy_readonly(root)
+
+            cc_p = root / "template/claude/router/ccswitch_admin.py"
+            cc_p.parent.mkdir(parents=True, exist_ok=True)
+            cc_p.write_text("X = 1\n", encoding="utf-8")
+            with mock.patch.object(INSTALLER, "_is_link_or_junction", side_effect=lambda p: Path(p) == cc_p):
+                with self.assertRaises(ValueError):
+                    INSTALLER._load_ccswitch_admin(root)
+
+    def test_windows_py_launcher_version_flag_recognized_without_duplicate_hook(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wave2-py311-") as td:
+            codex_root = Path(td) / ".codex"
+            hook_script = codex_root / "hooks" / "uguard_hook.py"
+            hook_script.parent.mkdir(parents=True, exist_ok=True)
+            hook_script.write_text("# stub\n", encoding="utf-8")
+            fake_py = Path(td) / "py.exe"
+            fake_py.write_text("", encoding="utf-8")
+            candidates = [
+                ("py.exe", str(fake_py), ["-3"]),
+                ("py.exe", str(fake_py), ["-3.11"]),
+            ]
+            cmd = (
+                f'"{fake_py}" -3.11 -X utf8 -I -B "{hook_script.as_posix()}" '
+                f'--client codex --event PreToolUse '
+                f'--state-dir "{(codex_root / "hooks" / "state").as_posix()}" '
+                f'--log-dir "{(codex_root / "hooks" / "logs").as_posix()}"'
+            )
+            managed = INSTALLER._codex_managed_hook({"type": "command", "command": cmd}, codex_root, candidates)
+            self.assertIsNotNone(managed)
+            self.assertEqual(managed.kind, "uguard")
+            self.assertIsNotNone(managed.interpreter)
+            self.assertEqual(managed.interpreter[1], ["-3.11"])
+
+    def test_fleet_state_core_manifest_covers_all_templates_symlinks_fail_closed_and_locks(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        # 1) 硬契约：fleet_state._collect_core_manifest_paths 覆盖 template/ 下全部模板文件（排除 __pycache__ 与本地私有覆盖）
+        manifest = set(FLEET_STATE._collect_core_manifest_paths(REPO_ROOT))
+        actual_templates = {
+            p.relative_to(REPO_ROOT).as_posix()
+            for p in (REPO_ROOT / "template").rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts and p.name != "fleet_profile.local.json"
+        }
+        missing = sorted(actual_templates - manifest)
+        self.assertEqual(missing, [], f"fleet_state core_sha256 清单漏盖模板资产: {missing}")
+        self.assertIn("AGENTS.md", manifest)
+        self.assertIn("template/user-guard/README.md", manifest)
+        self.assertIn("template/user-guard/assets/logo.svg", manifest)
+
+        # 2) _repo_meta 遇到核心文件或扫描目录内的符号链接/重解析点必须 fail-closed 抛 ValueError
+        target_asset = REPO_ROOT / "template" / "user-guard" / "assets" / "logo.svg"
+        with mock.patch.object(FLEET_STATE, "_is_reparse_or_symlink", side_effect=lambda p: Path(p) == target_asset):
+            with self.assertRaisesRegex(ValueError, "symlink or reparse"):
+                FLEET_STATE._repo_meta(REPO_ROOT)
+
+        # 3) propose -> approve --proposal-id 防错批，record-pass1 封堵未认领活跃锁被他会话覆写
+        with tempfile.TemporaryDirectory(prefix="wave2-fs-") as td:
+            state_dir = Path(td) / "state"
+            state_dir.mkdir()
+            def run_fs(*cli_args):
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(state_dir)}), redirect_stdout(buf):
+                    rc = FLEET_STATE.main(["--repo", str(REPO_ROOT), *cli_args])
+                return rc, json.loads(buf.getvalue())
+
+            rc, prop = run_fs("propose", "--session-id", "sess_a", "--summary", "update")
+            self.assertEqual(rc, 0)
+            pid = prop["state"]["proposal_id"]
+            self.assertTrue(pid)
+            rc_bad, bad = run_fs("approve", "--session-id", "sess_b", "--proposal-id", "wrongid")
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(bad["reason"], "proposal_id_mismatch")
+            rc_ok, ok = run_fs("approve", "--session-id", "sess_b", "--proposal-id", pid)
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(ok["state"]["approved_proposal_id"], pid)
+            self.assertEqual(ok["state"]["proposing_session_id"], "sess_a")
+
+            rc_p1, _ = run_fs("record-pass1", "--session-id", "sess_p1", "--target-master", "codex")
+            self.assertEqual(rc_p1, 0)
+            rc_hijack, hijack = run_fs("record-pass1", "--session-id", "sess_other", "--target-master", "claude")
+            self.assertEqual(rc_hijack, 2)
+            self.assertEqual(hijack["reason"], "active_master_reload")
+            # 同会话重入允许幂等更新
+            rc_same, _ = run_fs("record-pass1", "--session-id", "sess_p1", "--target-master", "codex")
+            self.assertEqual(rc_same, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

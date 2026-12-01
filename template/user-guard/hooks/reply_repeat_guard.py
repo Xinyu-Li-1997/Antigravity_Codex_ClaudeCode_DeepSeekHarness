@@ -909,7 +909,10 @@ def _empty_check_turns(
     ):
         if not raw.strip():
             continue
-        entry = json.loads(user_words.decode_jsonl_line(raw))
+        try:
+            entry = json.loads(user_words.decode_jsonl_line(raw))
+        except (ValueError, RecursionError):
+            continue
         if not isinstance(entry, dict) or entry.get("isSidechain"):
             continue
         is_agy_user = client == "antigravity" and _is_explicit_user_step(entry)
@@ -1664,7 +1667,8 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
                     missing_reconcile = True
     unquoted_reply = "\n".join(user_words.markdown_unquoted_lines(reply))
     non_neg_claims = re.sub(
-        r"(?:未|没有|并未|并非|非|不(?:能|可|应|要|得|宣称)?|勿|切勿)\s*(?:全部|全数)(?:成功|完成|通过)"
+        r"(?:未|没有|并未|并非|非|严禁|禁止|勿|切勿|不(?:能|可|应|要|得)?)\s*"
+        r"(?:宣称|声称|写成|误报为?|报告为?|视作|当作|认为|算作)?\s*(?:全部|全数)(?:成功|完成|通过)"
         r"|(?:全部|全数)(?:成功|完成|通过)\s*[:：]\s*(?:false|否|0)\b"
         r"|\bnot\s+all\s+(?:succeeded|completed|passed)\b"
         r"|\ball_succeeded\s*[:=]\s*false\b",
@@ -1687,7 +1691,8 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
     contradicted = (has_incomplete_entry and claims_all_ok) or (has_failed_stream and not failure)
     if status and tokens and receipt and bound and not contradicted:
         verified_ids = [str(entry["run_id"]) for entry in entries if not entry.get("native") and entry.get("run_id")]
-        user_words.mark_heavy_completions_reported(sid, state_dir, run_ids=verified_ids or None)
+        if verified_ids:
+            user_words.mark_heavy_completions_reported(sid, state_dir, run_ids=verified_ids)
         state["native_reported"] = native_key
         if native:
             state["reported_native_ids"] = list(dict.fromkeys(state.get("reported_native_ids", []) + [
@@ -1710,7 +1715,7 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
             turn_key in (handoff.get("stopGateBlockedTurnKeys") or [])
             or handoff.get("stopCorrectionRequested") is True
             or (
-                handoff.get("mode") == "enforce"
+                (handoff.get("mode") == "enforce" or handoff.get("explicitHandoff") is True)
                 and handoff.get("phase") in ("drain", "freeze")
                 and handoff.get("handoffRecorded") is not True
             )
@@ -3036,6 +3041,10 @@ def _check_turn_evidence_locked(
     logs_dir: Optional[Path] = None,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """统一执行三端回合实证核验（单次扫描，enforce 下每回合至多拦截一次，advisory 下独立记录各门禁观测）。"""
+    # Gate A/B/C 属于基于回复措辞的启发式实证检查（D3 决策：默认 advisory 记录日志不硬阻断，enforce 模式才阻断；off 时直接早退）
+    ev_mode = str(EVIDENCE_GATE_MODE or "advisory").strip().lower()
+    if ev_mode == "off":
+        return None
     record = state["turns"][turn_key]
     if _has_terminal_block_sig(record["blockedSignatures"]):
         return None
@@ -3051,11 +3060,6 @@ def _check_turn_evidence_locked(
     has_gap_verdict = _has_sweeping_gap_verdict(plain)
     ev = _inspect_turn_evidence(user_words.resolve_compact_transcript_path(Path(raw_path).expanduser()))
     if ev is None:
-        return None
-
-    # Gate A/B/C 属于基于回复措辞的启发式实证检查（D3 决策：默认 advisory 记录日志不硬阻断，enforce 模式才阻断）
-    ev_mode = str(EVIDENCE_GATE_MODE or "advisory").strip().lower()
-    if ev_mode == "off":
         return None
 
     def _emit_evidence_hit(ev_kind: str, sig: str, reason: str) -> Optional[Tuple[str, Dict[str, Any]]]:
@@ -3484,7 +3488,12 @@ def _codex_turn_reply(payload):
                         flushed_reply = ""
                         saw_tool_after_assistant = False
                         continue
-                    if isinstance(rec, dict) and rec.get("type") == "message" and rec.get("role") == "assistant":
+                    if (
+                        isinstance(rec, dict)
+                        and rec.get("type") == "message"
+                        and rec.get("role") == "assistant"
+                        and rec.get("phase") != "commentary"
+                    ):
                         raw_content = rec.get("content")
                         content_blocks = raw_content if isinstance(raw_content, list) else []
                         text = "\n".join(b.get("text", "") for b in content_blocks if isinstance(b, dict) and isinstance(b.get("text"), str))

@@ -428,21 +428,27 @@ def resolve_adaptive_handoff_policy(
     cw = infer_context_window(profile, eff_client, model_name, eff_explicit)
     w_scale = compute_window_scale(eff_client, cw)
 
+    model_mode_override = False
+    model_limit_override = False
     if isinstance(meta.get("handoff_mode"), str) and meta["handoff_mode"].strip().lower() in {"advisory", "enforce", "off"}:
         mode = meta["handoff_mode"].strip().lower()
+        model_mode_override = True
     if isinstance(meta.get("compact_limit_override"), int) and not isinstance(meta.get("compact_limit_override"), bool):
         limit = max(0, int(meta["compact_limit_override"]))
+        model_limit_override = True
     elif limit > 0 and abs(w_scale - 1.0) > 1e-6:
         limit = max(1, int(round(limit * (1.0 + (w_scale - 1.0) * 0.5))))
 
     if norm_client == "antigravity" and abs(w_scale - 1.0) > 1e-6:
-        for k in ("advisory_transcript_mib", "drain_transcript_mib"):
+        for k in ("advisory_transcript_mib", "drain_transcript_mib", "drain_full_transcript_mib"):
             cur_v = cfg.get(k)
             if isinstance(cur_v, (int, float)) and not isinstance(cur_v, bool):
                 cfg[k] = max(1, int(round(cur_v * w_scale)))
 
     cfg["default_mode"] = mode
     cfg["default_compact_limit"] = limit
+    cfg["model_mode_override"] = model_mode_override
+    cfg["model_limit_override"] = model_limit_override
     cfg["effective_context_window"] = cw
     return cfg
 
@@ -525,14 +531,18 @@ def resolve_adaptive_card_params(
     parsed_max = _parse_strict_pos_int(max_context)
     max_ctx_int = parsed_max if parsed_max is not None else fallback_ctx
 
-    default_compact_int = (
+    scaled_compact = max(1, int(round(max_ctx_int * 0.72)))
+    if max_ctx_int >= 65536:
+        scaled_compact = max(65536, scaled_compact)
+    default_compact_int = min(
+        max_ctx_int,
         fallback_compact
         if (parsed_max is None and fallback_compact is not None)
         else (
             cl_rule_compact
             if (parsed_max is None and cl_rule_compact is not None and cl_rule_max is not None and cl_rule_max == max_ctx_int)
-            else max(65536, int(round(max_ctx_int * 0.72)))
-        )
+            else scaled_compact
+        ),
     )
     parsed_compact = _parse_strict_pos_int(compact_window)
     compact_int = parsed_compact if parsed_compact is not None else default_compact_int

@@ -214,8 +214,11 @@ def _default_claude_effort(repo_root: Optional[Path] = None) -> str:
 def _load_adaptive_policy_readonly(repo_root: Optional[Path] = None) -> Optional[ModuleType]:
     base_root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parent
     policy_path = base_root / "template/user-guard/hooks/_lib/adaptive_policy.py"
+    if _is_link_or_junction(policy_path):
+        raise ValueError(f"拒绝从符号链接或目录联接加载自适应策略模块: {policy_path}")
     if not policy_path.is_file():
         return None
+    _validate_path(policy_path, directory=False, allow_hardlinks=True)
     try:
         mod = ModuleType("_install_adaptive_policy")
         mod.__file__ = str(policy_path)
@@ -2147,11 +2150,15 @@ def _managed_skill_names(template_dir: Path) -> List[str]:
 
 def _clean_retired_upstream_skills(skills_root: Path, dry_run: bool = False) -> None:
     """清理升级前旧版同步到宿主技能目录的上游专属维护技能（如 fleet-evolve）。"""
-    if not skills_root.is_dir() or _is_link_or_junction(skills_root):
+    if _is_link_or_junction(skills_root):
+        raise ValueError(f"拒绝穿过符号链接或目录联接清理旧技能目录: {skills_root}")
+    if not skills_root.is_dir():
         return
     for name in sorted(UPSTREAM_ONLY_SKILLS):
         retired_dir = skills_root / name
-        if not retired_dir.exists() or _is_link_or_junction(retired_dir) or not retired_dir.is_dir():
+        if _is_link_or_junction(retired_dir):
+            raise ValueError(f"拒绝穿过符号链接或目录联接清理旧技能目录: {retired_dir}")
+        if not retired_dir.exists() or not retired_dir.is_dir():
             continue
         _validate_path(retired_dir, directory=True)
         _validate_tree_links(retired_dir)
@@ -2375,8 +2382,12 @@ def _sync_codex_global_rules(template_rules_path: Path, codex_root: Path, dry_ru
 _LOCAL_ENV_COLLISIONS = re.compile(r"^([ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?(?:#{1,6}[ \t]+)?(?:\*{1,2})?)(R10|R11)\.", re.MULTILINE)
 
 
-def _find_custom_rules_tail_start(text: str) -> Optional[int]:
-    fence_re = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_PRESERVED_CUSTOM_RULES_HEADING = "## 本机自定义规则（安装前保留）"
+
+
+def _analyze_rules_sections(text: str) -> Tuple[Optional[int], bool]:
+    """按 CommonMark 代码围栏规则定位受管锚点（## 工具与运行环境）与自定义尾段起点。"""
+    fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
     env_sec_re = re.compile(r"^##[ \t]+工具与([^\r\n]*)[^\S\n]*(?:\r?\n|$)")
     h2_re = re.compile(r"^##[ \t]+\S[^\r\n]*")
     in_fence_char = ""
@@ -2389,12 +2400,16 @@ def _find_custom_rules_tail_start(text: str) -> Optional[int]:
         f_match = fence_re.match(line)
         if f_match:
             marker = f_match.group(1)
+            trailing = line[f_match.end():]
             if not in_fence_char:
-                in_fence_char, in_fence_len = marker[0], len(marker)
-            elif marker[0] == in_fence_char and len(marker) >= in_fence_len and not line[f_match.end():].strip():
+                if not (marker[0] == "`" and "`" in trailing):
+                    in_fence_char, in_fence_len = marker[0], len(marker)
+                    pos += len(line)
+                    continue
+            elif marker[0] == in_fence_char and len(marker) >= in_fence_len and not trailing.strip():
                 in_fence_char, in_fence_len = "", 0
-            pos += len(line)
-            continue
+                pos += len(line)
+                continue
         if not in_fence_char:
             env_m = env_sec_re.match(line)
             if env_m:
@@ -2407,8 +2422,12 @@ def _find_custom_rules_tail_start(text: str) -> Optional[int]:
                 following_start = pos
         pos += len(line)
     if custom_env_start is not None and following_start is not None:
-        return min(custom_env_start, following_start)
-    return custom_env_start if custom_env_start is not None else following_start
+        return min(custom_env_start, following_start), standard_env_seen
+    return (custom_env_start if custom_env_start is not None else following_start), standard_env_seen
+
+
+def _find_custom_rules_tail_start(text: str) -> Optional[int]:
+    return _analyze_rules_sections(text)[0]
 
 
 def _sync_global_rules(
@@ -2424,7 +2443,7 @@ def _sync_global_rules(
     original = _read_optional_bytes(codex_agents)
     existing = _decode_utf8(codex_agents, original or b"")
 
-    tail_start = _find_custom_rules_tail_start(existing)
+    tail_start, standard_env_seen = _analyze_rules_sections(existing)
     newline = "\r\n" if "\r\n" in existing else "\n"
     if tail_start is not None:
         custom_tail = _LOCAL_ENV_COLLISIONS.sub(
@@ -2434,6 +2453,18 @@ def _sync_global_rules(
         # 旧版安装器为尾段补一个末尾换行，继续兼容这一输出约定。
         if not custom_tail.endswith("\n"):
             custom_tail += newline
+        prefix = template_text.rstrip()
+        merged = (prefix.replace("\n", newline) + newline * 2 if prefix else "") + custom_tail
+    elif existing.strip() and not standard_env_seen and existing.replace("\r\n", "\n").rstrip() != template_text.rstrip():
+        # 首次覆盖非空且无受管锚点的既有用户规则文件时，完整保留为自定义尾段避免静默丢失。
+        preserved_raw = _LOCAL_ENV_COLLISIONS.sub(
+            lambda match: match[1] + ("L1" if match[2] == "R10" else "L2") + ".",
+            existing.strip(),
+        )
+        if re.match(rf"^##[ \t]+{re.escape(_PRESERVED_CUSTOM_RULES_HEADING[3:])}(?:\s|$)", preserved_raw):
+            custom_tail = preserved_raw + newline
+        else:
+            custom_tail = _PRESERVED_CUSTOM_RULES_HEADING + newline * 2 + preserved_raw + newline
         prefix = template_text.rstrip()
         merged = (prefix.replace("\n", newline) + newline * 2 if prefix else "") + custom_tail
     else:
@@ -2549,11 +2580,13 @@ def _codex_managed_hook(
         if not path_prefix and ("/" in executable or "\\" in executable):
             return ManagedCodexHook("custom", None)
         command = executable.lower() if os.name == "nt" else executable
+        token_launcher = tokens[1:2] if exe_name in {"py", "py.exe"} and tokens[1:2] in PY_LAUNCHER_ARGS else []
         interpreter = next(
             ((path, flags) for name, path, flags in candidates
-             if (path_prefix and _same_nonlink_path(Path(executable), Path(path)))
-             or (not path_prefix and name and command == name)
-             or (not path_prefix and os.name == "nt" and name and command + ".exe" == name)),
+             if ((path_prefix and _same_nonlink_path(Path(executable), Path(path)))
+                 or (not path_prefix and name and command == name)
+                 or (not path_prefix and os.name == "nt" and name and command + ".exe" == name))
+             and (not token_launcher or flags == token_launcher)),
             None,
         )
         if not path_prefix and interpreter is not None:
@@ -3223,6 +3256,7 @@ def _sync_cc_router(template_dir: Path, claude_root: Path, dry_run: bool = False
 
 def _load_ccswitch_admin(repo_root: Path) -> ModuleType:
     source = repo_root / "template" / "claude" / "router" / "ccswitch_admin.py"
+    _validate_path(source, directory=False, allow_hardlinks=True)
     module = ModuleType("installer_ccswitch_admin")
     module.__file__ = str(source)
     # 不通过导入机制生成字节码缓存，即使调用方没有启用 -B，体检也保持零写入。
@@ -5029,6 +5063,14 @@ def main() -> None:
                 checked = validate_install_target(dst, repo_root)
                 _validate_mirror(template_dir / "skills" / checked.name, checked)
                 validated.append(checked)
+            for skills_root in sorted({dst.parent for dst in validated}):
+                for retired_name in sorted(UPSTREAM_ONLY_SKILLS):
+                    retired_dir = skills_root / retired_name
+                    if _is_link_or_junction(retired_dir):
+                        raise ValueError(f"拒绝通过符号链接或目录联接处理旧技能目录: {retired_dir}")
+                    if retired_dir.exists() and retired_dir.is_dir():
+                        _validate_path(retired_dir, directory=True)
+                        _validate_tree_links(retired_dir)
             return validated
 
         default_plugin_root = default_config_root / "plugins" / "user-guard"

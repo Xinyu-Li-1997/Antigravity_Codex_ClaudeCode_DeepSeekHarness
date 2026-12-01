@@ -286,6 +286,7 @@ def _scan_transcript_incrementally(
     parsed_steps: List[Dict[str, Any]] = []
     latest_scanned_step = -1
     new_offset = 0 if needs_reset else offset
+    prior_injected_on_inode_replace = -1
     try:
         with open(transcript_path, "rb") as stream:
             # 用打开后的文件身份确定快照，避免轨迹替换时把旧游标或空白重置写回磁盘。
@@ -293,6 +294,8 @@ def _scan_transcript_incrementally(
             if [opened.st_dev, opened.st_ino] != identity:
                 return _reconcile_agy_controls(transcript_path, state, [])
             if needs_reset:
+                if prev_name == transcript_path.name and prev_id and prev_id != identity:
+                    prior_injected_on_inode_replace = int(state.get("lastInjectedCheckpointStep", -1))
                 previous_checkpoint = state["lastInjectedCheckpointStep"] if prev_name != transcript_path.name else -1
                 preserved_complete = bool(state.get("archiveComplete", False))
                 preserved_coverage = state.get("archiveCoverage") if isinstance(state.get("archiveCoverage"), dict) else {}
@@ -492,6 +495,12 @@ def _scan_transcript_incrementally(
     state["latestCheckpointStep"] = latest_cp
     state["hasExplicitUserInput"] = has_user
     state["checkpointSteps"] = sorted(cp_seen)
+    if (
+        prior_injected_on_inode_replace >= 0
+        and prior_injected_on_inode_replace in cp_seen
+        and latest_cp == prior_injected_on_inode_replace
+    ):
+        state["lastInjectedCheckpointStep"] = prior_injected_on_inode_replace
     state["manualCompactSteps"] = sorted(manual_cp_seen)
     state["pendingManualCompact"] = pending_manual_compact
     state["mediaStepCount"] = media_step_count

@@ -5377,6 +5377,230 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         self.assertEqual(closed_10, "```\n12\n```")
 
 
+class TestWave2LifecycleHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="wave2-lifecycle-")
+        self.root = Path(self._tmp.name)
+        self.state = self.root / "state"
+        self.logs = self.root / "logs"
+        self.state.mkdir()
+        self.logs.mkdir()
+        self.orig_env = dict(os.environ)
+        os.environ["USER_GUARD_STATE_DIR"] = str(self.state)
+        os.environ["USER_GUARD_LOGS_DIR"] = str(self.logs)
+        os.environ["PLUGIN_DATA"] = str(self.root / "plugin_data")
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self.orig_env)
+        self._tmp.cleanup()
+
+    def test_explicit_slash_handoff_in_advisory_and_explicit_advisory_pair_respected(self) -> None:
+        import handoff_gate
+
+        sid = "wave2-slash-handoff"
+        tp = self.root / f"rollout-2026-12-01T00-00-00-{sid}.jsonl"
+        _append_jsonl(tp, {"type": "session_meta", "payload": {"id": sid, "cwd": str(self.root), "source": "cli"}})
+        base = {"session_id": sid, "transcript_path": str(tp), "cwd": str(self.root), "turn_id": "t1"}
+
+        # 1) 默认 advisory 下显式 /handoff 必须进入 drain 且不被后续 PreToolUse 冲回 advisory
+        res = handoff_gate.handle_codex_handoff({**base, "hook_event_name": "UserPromptSubmit", "prompt": "/handoff"}, self.state, "advisory", 0)
+        self.assertIn("additionalContext", res.get("hookSpecificOutput", {}))
+        st = json.loads((self.state / f"{sid}_handoff_gate.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["phase"], "drain")
+        self.assertTrue(st.get("explicitHandoff"))
+        denied = handoff_gate.handle_codex_handoff({**base, "hook_event_name": "PreToolUse", "tool_name": "spawn_agent", "tool_input": {}}, self.state, "advisory", 0)
+        self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # 2) _mode_explicit=True + _limit_explicit=True 时 advisory+0 不得被配置中的 enforce+3 覆盖
+        sid2 = "wave2-explicit-adv"
+        tp2 = self.root / f"rollout-2026-12-01T00-00-00-{sid2}.jsonl"
+        _append_jsonl(tp2, {"type": "session_meta", "payload": {"id": sid2, "cwd": str(self.root), "source": "cli"}})
+        base2 = {"session_id": sid2, "transcript_path": str(tp2), "cwd": str(self.root), "turn_id": "t2"}
+        with mock.patch.object(handoff_gate._adaptive_policy, "resolve_adaptive_handoff_policy",
+                               return_value={"default_mode": "enforce", "default_compact_limit": 3}):
+            handoff_gate._handle_native_handoff(
+                {**base2, "hook_event_name": "SessionStart", "source": "startup"},
+                self.state, "advisory", 0, "codex", _mode_explicit=True, _limit_explicit=True,
+            )
+        st2 = json.loads((self.state / f"{sid2}_handoff_gate.json").read_text(encoding="utf-8"))
+        self.assertEqual(st2["mode"], "advisory")
+        self.assertEqual(st2["compactLimit"], 0)
+
+    def test_codex_manual_compact_without_record_turn_id_and_pending_decision_with_history(self) -> None:
+        import handoff_gate
+
+        # 1) Codex 手动 /compact 的 compacted 记录无自身 turn_id 时不得计入自动压缩次数
+        sid = "wave2-manual-compact"
+        tp = self.root / f"rollout-2026-12-01T00-00-00-{sid}.jsonl"
+        _append_jsonl(tp, {"type": "session_meta", "payload": {"id": sid, "cwd": str(self.root), "source": "cli"}})
+        _append_jsonl(tp, {"type": "turn_context", "payload": {"turn_id": "t-manual-1"}})
+        _append_jsonl(tp, {"type": "compacted", "timestamp": "2026-12-01T00:00:01Z", "payload": {"message": "summary"}})
+        handoff_gate.handle_codex_handoff(
+            {"session_id": sid, "transcript_path": str(tp), "cwd": str(self.root),
+             "hook_event_name": "PostCompact", "turn_id": "t-manual-1", "trigger": "manual"},
+            self.state, "enforce", 1,
+        )
+        st = json.loads((self.state / f"{sid}_handoff_gate.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["manualCompactCount"], 1)
+        self.assertEqual(st["compactionCount"], 0)
+        self.assertNotEqual(st["phase"], "drain")
+
+        # 2) HANDOFF.md 同时含历史已拍板项和待拍板占位时，保留历史已拍板项不得误拦
+        doc = self.root / "HANDOFF.md"
+        doc.write_text("# 交接\n## 已拍板\n- 继续使用标准库实现\n## 待拍板\n- 网格细化级别：[待拍板]\n", encoding="utf-8")
+        valid_reply = (
+            "已验证：单测通过。Git 工作区干净。未完成：波次3。\n【新对话提示词】\n"
+            "## 已拍板\n- 继续使用标准库实现\n## 待拍板\n- 网格细化级别：[待拍板]\n"
+        )
+        self.assertFalse(handoff_gate._pending_decision_promoted({}, valid_reply, tp, str(self.root)))
+        bad_reply = (
+            "已验证：单测通过。Git 工作区干净。未完成：波次3。\n【新对话提示词】\n"
+            "## 已拍板\n- 继续使用标准库实现\n- 网格细化级别：采用超细网格\n"
+        )
+        self.assertTrue(handoff_gate._pending_decision_promoted({}, bad_reply, tp, str(self.root)))
+
+    def test_boundary_blocked_does_not_burn_drain_budget_in_branch5_and_fallback(self) -> None:
+        import handoff_gate
+
+        cid = "wave2-boundary-budget"
+        tp = self.root / "agy_budget.jsonl"
+        _append_jsonl(tp, {"type": "USER_INPUT", "step_index": 0, "content": "测试"})
+        st = handoff_gate.default_gate_state(cid)
+        st.update(phase="drain", drainActionsRemaining=2)
+        handoff_gate.save_gate_state(self.state, cid, st)
+        for tname in ("send_message", "unknown_custom_tool"):
+            res = handoff_gate.check_pre_tool_use_locked(
+                {"conversationId": cid, "transcriptPath": str(tp), "toolCall": {"name": tname, "args": {}}},
+                self.state, boundary_blocked=True,
+            )
+            self.assertIsNone(res)
+            self.assertEqual(handoff_gate.load_gate_state(self.state, cid)["drainActionsRemaining"], 2)
+
+    def test_concurrent_append_offset_and_agy_lossless_inode_replace(self) -> None:
+        from types import SimpleNamespace
+
+        # 1) Claude 轨迹读取期间并发追加导致 offset > before.st_size 时，complete_offset 须与 sha256 对齐且 <= observed_size
+        cl_tp = self.root / "claude_concurrent.jsonl"
+        line1 = json.dumps({"type": "user", "timestamp": "2026-12-01T00:00:00Z", "message": {"role": "user", "content": "第一轮指令"}}, ensure_ascii=False).encode("utf-8") + b"\n"
+        line2 = json.dumps({"type": "user", "timestamp": "2026-12-01T00:00:01Z", "message": {"role": "user", "content": "并发追加指令"}}, ensure_ascii=False).encode("utf-8") + b"\n"
+        cl_tp.write_bytes(line1 + line2)
+        real_fstat = os.fstat
+        calls = {"n": 0}
+        def fake_fstat(fd):
+            st = real_fstat(fd)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino, st_size=len(line1), st_mtime_ns=st.st_mtime_ns)
+            return st
+        with mock.patch.object(user_words.os, "fstat", side_effect=fake_fstat):
+            res = user_words.extract_claude_user_words(cl_tp)
+        src = res["sources"][0]
+        self.assertEqual(src["complete_offset"], len(line1) + len(line2))
+        self.assertLessEqual(src["complete_offset"], src["observed_size"])
+        self.assertEqual(src["sha256"], hashlib.sha256(line1 + line2).hexdigest())
+
+        # 2) AGY 轨迹无损原子替换（新 st_ino，保留全部旧原话并保留已注入检查点）不重注入旧检查点，同时保留原归档防静默覆写
+        cid = "wave2-agy-inode-lossless"
+        tp = self.root / "transcript.jsonl"
+        _append_jsonl(tp, {"type": "USER_INPUT", "step_index": 0, "content": "第一轮原话"})
+        _append_jsonl(tp, {"type": "CHECKPOINT", "step_index": 10})
+        payload = {"conversationId": cid, "transcriptPath": str(tp)}
+        first = session_context_loader.handle_pre_invocation(payload)
+        self.assertEqual(len(first["injectSteps"]), 1)
+        orig_arch = (self.state / f"{cid}_user_words.md").read_bytes()
+        rep = self.root / "transcript.tmp"
+        _append_jsonl(rep, {"type": "USER_INPUT", "step_index": 0, "content": "第一轮原话"})
+        _append_jsonl(rep, {"type": "CHECKPOINT", "step_index": 10})
+        _append_jsonl(rep, {"type": "USER_INPUT", "step_index": 11, "content": "原子替换后的新指令"})
+        os.replace(rep, tp)
+        second = session_context_loader.handle_pre_invocation(payload)
+        self.assertEqual(second["injectSteps"], [], "无损原子替换未出现新检查点时不应重复注入旧检查点")
+        _append_jsonl(tp, {"type": "CHECKPOINT", "step_index": 20})
+        third = session_context_loader.handle_pre_invocation(payload)
+        self.assertEqual(len(third["injectSteps"]), 1)
+        self.assertIn("原子替换后的新指令", third["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual((self.state / f"{cid}_user_words.md").read_bytes(), orig_arch)
+
+    def test_reply_repeat_guard_negation_race_off_early_exit_malformed_tail_and_commentary(self) -> None:
+        import reply_repeat_guard
+        from _lib import adaptive_policy
+
+        # 1) 否定前缀组合（不可宣称全部成功 / 严禁宣称全部通过）不误报为矛盾
+        sid = "wave2-rrg"
+        run_id = "run-ext-concurrent-1"
+        hc_dir = self.state / "heavy_completions"
+        hc_dir.mkdir(parents=True, exist_ok=True)
+        user_words.atomic_write_json(
+            hc_dir / f"{sid}.json",
+            {"schema_version": 1, "entries": [{
+                "run_id": run_id, "subcommand": "batch", "all_succeeded": False, "reported": False,
+                "receipt_file": "r.json", "reconcile_file": "run-ext-concurrent-1_reconcile.md",
+                "streams": [{"stream_id": "S1", "engine": "codex:gpt-6.2-sol", "model": "gpt-6.2-sol",
+                             "succeeded": False, "status": "failed",
+                             "token_usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5, "total_tokens": 15, "usage_source": "cli_reported"}}],
+                "token_usage_summary": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5, "total_tokens": 15, "reported_streams": 1, "unreported_streams": 0},
+            }]},
+        )
+        reply = (
+            "S1 失败（failed，不可宣称全部成功；严禁宣称全部通过）。"
+            "Token: input=10 + output=5 = 15。回执 r.json；对账 run-ext-concurrent-1_reconcile.md。"
+        )
+        block = reply_repeat_guard._check_heavy_report_locked(
+            {"conversationId": sid}, self.state, sid, "tk1", reply, "continue",
+        )
+        self.assertIsNone(block)
+
+        # 1b) 仅原生汇报（verified_ids 为空）绝不调用 mark_heavy_completions_reported(run_ids=None) 清零并发外部账单
+        native_only = {
+            "native": True, "subcommand": "native_subagent", "all_succeeded": True,
+            "turn_key": "tk_nat",
+            "streams": [{"native_id": "n1", "stream_id": "N1", "role": "auditor", "succeeded": True, "status": "ok"}],
+        }
+        with mock.patch.object(reply_repeat_guard, "NATIVE_BILL_GATE_MODE", "enforce"), \
+                mock.patch.object(reply_repeat_guard, "_native_completion_bill", return_value=native_only), \
+                mock.patch.object(user_words, "load_unreported_heavy_completions", return_value=[]), \
+                mock.patch.object(user_words, "mark_heavy_completions_reported") as mark_mock:
+            res_nat = reply_repeat_guard._check_heavy_report_locked(
+                {"conversationId": sid},
+                self.state, sid, "tk_nat",
+                "auditor 1 路成功，Token: input=10 + output=5 = 15，日志 agent.jsonl。",
+                "continue",
+            )
+            self.assertIsNone(res_nat)
+            mark_mock.assert_not_called()
+
+        # 2) evidence_gate_mode == "off" 早退，完全跳过 _inspect_turn_evidence 磁盘扫描
+        with mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", "off"), \
+                mock.patch.object(reply_repeat_guard, "_inspect_turn_evidence") as inspect_mock:
+            st = {"turns": {"tk2": {"blockedSignatures": []}}}
+            res = reply_repeat_guard._check_turn_evidence_locked(
+                {"transcriptPath": str(self.root / "missing.jsonl")}, "已核实不存在", self.state / "r.json", st, sid, "tk2", "continue",
+            )
+            self.assertIsNone(res)
+            inspect_mock.assert_not_called()
+
+        # 3) _empty_check_turns 跳过单行损坏 JSON 不丢弃整块尾部；_codex_turn_reply 排除 commentary
+        cx_tp = self.root / "codex_commentary.jsonl"
+        _append_jsonl(cx_tp, {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "执行检查"}]}})
+        with cx_tp.open("ab") as fh:
+            fh.write(b"{corrupt-json-line\n")
+        _append_jsonl(cx_tp, {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "中间思考说明"}]}})
+        turns, _ = reply_repeat_guard._empty_check_turns(cx_tp, cx_tp.stat().st_size, "codex")
+        self.assertEqual(len(turns), 1)
+        _, _, cx_reply, _ = reply_repeat_guard._codex_turn_reply({"transcript_path": str(cx_tp), "last_assistant_message": ""})
+        self.assertEqual(cx_reply, "")
+
+        # 4) adaptive_policy 64k 小窗口不倒挂，且 drain_full_transcript_mib 随窗口缩放
+        card_cfg = adaptive_policy.resolve_adaptive_card_params({}, max_context="64000")
+        self.assertLessEqual(int(card_cfg["compact_window"]), 64000)
+        hp = adaptive_policy.resolve_adaptive_handoff_policy(
+            {"runtime_tunables": {"handoff_thresholds": {"antigravity": {"advisory_transcript_mib": 6, "drain_transcript_mib": 12, "drain_full_transcript_mib": 20}}}},
+            "antigravity", explicit_window=400000,
+        )
+        self.assertGreater(hp["drain_full_transcript_mib"], 20)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
