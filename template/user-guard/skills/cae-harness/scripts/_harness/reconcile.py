@@ -25,60 +25,98 @@ _RECONCILE_MAX_ACTIVE_FILES = 4000
 _RECONCILE_TOP_SCREEN_ITEMS = 10
 
 
-def _reconcile_git_porcelain(root):
-    """只读读取 Git 工作树脏文件状态（含未跟踪文件）；非 Git 仓库或失败时返回 None。"""
+def _reconcile_git_prefix(root):
+    """返回 root 相对于所属 Git 仓库根目录的 POSIX 前缀（位于仓库根时为空字符串；非仓库返回 None）。"""
     try:
-        proc = subprocess.run(
-            ['git', '-C', str(root), 'status', '--porcelain=v1', '-uall'],
+        top_proc = subprocess.run(
+            ['git', '--no-optional-locks', '-c', 'core.quotepath=false', '-C', str(root), 'rev-parse', '--show-toplevel'],
             env=_clean_git_env(), capture_output=True, text=True,
             encoding='utf-8', errors='replace', timeout=15,
+        )
+        if top_proc.returncode != 0:
+            return None
+        top_path = Path((top_proc.stdout or '').strip()).resolve()
+        root_resolved = Path(root).expanduser().resolve()
+        if root_resolved == top_path:
+            return ''
+        if root_resolved.is_relative_to(top_path):
+            return root_resolved.relative_to(top_path).as_posix() + '/'
+        return ''
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _strip_git_subpath_prefix(raw_path, prefix):
+    norm = str(raw_path or '').replace('\\', '/').lstrip('./')
+    if not norm:
+        return None
+    if not prefix:
+        return norm
+    if os.name == 'nt':
+        if not norm.casefold().startswith(prefix.casefold()):
+            return None
+        return norm[len(prefix):] or None
+    if not norm.startswith(prefix):
+        return None
+    return norm[len(prefix):] or None
+
+
+def _reconcile_git_porcelain(root):
+    """只读读取 Git 工作树脏文件状态（含未跟踪文件与中文路径，裁剪至 root 相对路径）；失败返回 None。"""
+    prefix = _reconcile_git_prefix(root)
+    if prefix is None:
+        return None
+    try:
+        proc = subprocess.run(
+            ['git', '--no-optional-locks', '-c', 'core.quotepath=false', '-C', str(root),
+             'status', '--porcelain=v1', '-z', '--no-renames', '-uall', '--', '.'],
+            env=_clean_git_env(), capture_output=True, timeout=15,
         )
         if proc.returncode != 0:
             return None
     except (OSError, subprocess.SubprocessError):
         return None
     dirty = {}
-    for raw in (proc.stdout or '').splitlines():
-        if len(raw) < 4:
+    for entry in (proc.stdout or b'').split(b'\0'):
+        if len(entry) < 4:
             continue
-        code = raw[:2]
-        path_part = raw[3:].strip()
-        if ' -> ' in path_part:
-            path_part = path_part.split(' -> ', 1)[1].strip()
-        if path_part.startswith('"') and path_part.endswith('"'):
-            path_part = path_part[1:-1]
-        norm = path_part.replace('\\', '/').lstrip('./')
-        if norm:
-            dirty[norm] = code.strip() or code
+        code = entry[:2].decode('ascii', errors='replace')
+        rel = _strip_git_subpath_prefix(entry[3:].decode('utf-8', errors='replace'), prefix)
+        if rel:
+            dirty[rel] = code.strip() or code
     return dirty
 
 
 def _reconcile_git_diff_names(root, base_ref):
-    """对比指定 Git 基线引用与当前工作树（覆盖已提交、暂存、未暂存与未跟踪文件）。"""
+    """对比指定 Git 基线引用与当前工作树（覆盖已提交、暂存、未暂存与未跟踪文件，精确支持中文与子目录）。"""
+    prefix = _reconcile_git_prefix(root)
+    if prefix is None:
+        return None
     try:
         resolved = subprocess.run(
-            ['git', '-C', str(root), 'rev-parse', '--verify', str(base_ref) + '^{commit}'],
+            ['git', '--no-optional-locks', '-c', 'core.quotepath=false', '-C', str(root),
+             'rev-parse', '--verify', str(base_ref) + '^{commit}'],
             env=_clean_git_env(), capture_output=True, text=True,
             encoding='utf-8', errors='replace', timeout=15,
         )
         if resolved.returncode != 0:
             return None
         diff_proc = subprocess.run(
-            ['git', '-C', str(root), 'diff', '--name-status', '--no-renames', str(base_ref)],
-            env=_clean_git_env(), capture_output=True, text=True,
-            encoding='utf-8', errors='replace', timeout=20,
+            ['git', '--no-optional-locks', '-c', 'core.quotepath=false', '-C', str(root),
+             'diff', '--name-status', '--no-renames', '-z', str(base_ref), '--', '.'],
+            env=_clean_git_env(), capture_output=True, timeout=20,
         )
         if diff_proc.returncode != 0:
             return None
     except (OSError, subprocess.SubprocessError):
         return None
     added, modified, deleted = set(), set(), set()
-    for raw in (diff_proc.stdout or '').splitlines():
-        parts = raw.split('\t', 1)
-        if len(parts) != 2:
-            continue
-        st_code = parts[0].strip()[:1].upper()
-        rel = parts[1].strip().replace('\\', '/').lstrip('./')
+    tokens = [tok for tok in (diff_proc.stdout or b'').split(b'\0') if tok]
+    idx = 0
+    while idx + 1 < len(tokens):
+        st_code = tokens[idx].decode('ascii', errors='replace').strip()[:1].upper()
+        rel = _strip_git_subpath_prefix(tokens[idx + 1].decode('utf-8', errors='replace'), prefix)
+        idx += 2
         if not rel:
             continue
         if st_code == 'A':
@@ -356,6 +394,7 @@ def build_reconciliation_report(
         and payload.get('scope_verified', True) is True
     )
     payload_stream_changes = None
+    payload_streams_partial_unverified = False
     if isinstance(payload, dict) and isinstance(payload.get('streams'), list):
         _st_changed = set()
         _st_any_verified = False
@@ -372,17 +411,32 @@ def build_reconciliation_report(
             payload_scope_unverified = True
         elif _st_any_verified:
             payload_stream_changes = sorted(_st_changed)
+            payload_streams_partial_unverified = _st_any_unverified
 
     base_head_hint = baseline.get('git_head') if isinstance(baseline, dict) else None
+    payload_base_commit = (
+        str(payload.get('base_commit') or '').strip()
+        if isinstance(payload, dict) else ''
+    )
     has_frozen_snapshot = isinstance(baseline, dict) and isinstance(baseline.get('snapshot'), dict)
     committed_during_run = bool(base_head_hint and current_git_head and base_head_hint != current_git_head)
 
-    if payload_scope_unverified and not base_ref:
+    if base_ref and root_path.is_dir():
+        git_diff = _reconcile_git_diff_names(root_path, base_ref)
+        if git_diff is not None:
+            added_files = git_diff['added']
+            modified_files = git_diff['modified']
+            deleted_files = git_diff['deleted']
+            base_git_head = git_diff['base_commit']
+            baseline_source = f'git_ref:{base_ref}'
+            snapshot_mode = 'git_diff_working_tree'
+            changes_status = 'verified'
+    elif payload_scope_unverified:
         baseline_source = 'payload_scope_unverified'
         snapshot_mode = 'none'
         changes_status = 'unknown'
-        base_git_head = base_head_hint or (payload.get('base_commit') if isinstance(payload, dict) else None)
-    elif payload_has_verified_changes and not base_ref and not committed_during_run:
+        base_git_head = base_head_hint or payload_base_commit or None
+    elif payload_has_verified_changes and not committed_during_run:
         raw_changed = _normalize_reconcile_paths(payload.get('changed_files'), root_path)
         before_snap = baseline.get('snapshot') if has_frozen_snapshot else None
         for rel in raw_changed:
@@ -400,8 +454,8 @@ def build_reconciliation_report(
         baseline_source = 'frozen_receipt_snapshot' if isinstance(baseline, dict) else 'receipt_snapshot_diff'
         snapshot_mode = str(baseline.get('snapshot_mode') or 'receipt_snapshot') if isinstance(baseline, dict) else 'receipt_snapshot'
         changes_status = 'verified'
-        base_git_head = base_head_hint or payload.get('base_commit')
-    elif payload_stream_changes is not None and not base_ref and not committed_during_run:
+        base_git_head = base_head_hint or payload_base_commit or None
+    elif payload_stream_changes is not None and not committed_during_run:
         before_snap = baseline.get('snapshot') if has_frozen_snapshot else None
         for rel in payload_stream_changes:
             if root_path.is_dir() and not (root_path / rel).exists():
@@ -417,8 +471,8 @@ def build_reconciliation_report(
             )
         baseline_source = 'batch_stream_snapshots'
         snapshot_mode = 'receipt_snapshot'
-        changes_status = 'verified'
-        base_git_head = base_head_hint
+        changes_status = 'partial_unverified' if payload_streams_partial_unverified else 'verified'
+        base_git_head = base_head_hint or payload_base_commit or None
     elif has_frozen_snapshot and root_path.is_dir():
         # 有冻结内容/元数据快照时优先按起止快照比对：既可捕获任务内 git commit，又能精准隔离任务前已脏但未再改动的文件
         before_snap = baseline['snapshot']
@@ -457,14 +511,14 @@ def build_reconciliation_report(
             baseline_source = 'frozen_git_head_diff'
             snapshot_mode = 'git_diff_working_tree'
             changes_status = 'verified'
-    elif base_ref and root_path.is_dir():
-        git_diff = _reconcile_git_diff_names(root_path, base_ref)
+    elif payload_base_commit and root_path.is_dir():
+        git_diff = _reconcile_git_diff_names(root_path, payload_base_commit)
         if git_diff is not None:
             added_files = git_diff['added']
             modified_files = git_diff['modified']
             deleted_files = git_diff['deleted']
             base_git_head = git_diff['base_commit']
-            baseline_source = f'git_ref:{base_ref}'
+            baseline_source = 'receipt_base_commit_diff'
             snapshot_mode = 'git_diff_working_tree'
             changes_status = 'verified'
     elif root_path.is_dir() and current_git_head:
@@ -511,6 +565,13 @@ def build_reconciliation_report(
     all_delivered_files = set()
     all_unverified_planned = set()
     all_citation_gaps = []
+    is_gate_history = (
+        isinstance(payload, dict)
+        and isinstance(payload.get('history'), list)
+        and not isinstance(payload.get('streams'), list)
+        and 'completed_units' not in payload
+    )
+    gate_final_ok = bool(is_gate_history and (payload.get('status') == 'ok' or payload.get('gate_passed') is True))
     if isinstance(payload, dict):
         raw_streams = _result_streams(payload)
         for idx, st in enumerate(raw_streams, 1):
@@ -520,7 +581,8 @@ def build_reconciliation_report(
             sid = str(
                 st.get('stream_id')
                 or (f"{st['side']}-S{st['shard_id']}" if st.get('side') and st.get('shard_id') is not None
-                    else f"S{st['shard_id']}" if st.get('shard_id') is not None else f'S{idx}')
+                    else f"S{st['shard_id']}" if st.get('shard_id') is not None
+                    else f"R{st['round']}" if is_gate_history and st.get('round') is not None else f'S{idx}')
             )
             planned = _normalize_reconcile_paths(
                 st.get('planned_files') or st.get('files') or inv.get('files') or [], root_path,
@@ -542,17 +604,30 @@ def build_reconciliation_report(
                 all_citation_gaps.append({'stream_id': sid, 'kind': 'unopened_cited_file', 'file': uf})
             for oor in out_of_range:
                 all_citation_gaps.append({'stream_id': sid, 'kind': 'out_of_range_line', 'detail': oor})
+            if is_gate_history:
+                round_passed = st.get('passed')
+                round_vc = st.get('verify_exit_code')
+                row_succeeded = bool(
+                    round_passed if isinstance(round_passed, bool)
+                    else (round_vc == 0 if round_vc is not None else st.get('succeeded', payload.get('status') == 'ok'))
+                )
+                row_status = str(st.get('status') or ('ok' if row_succeeded else 'verification_failed'))
+                row_ver_exec = bool(st.get('verification_executed', round_vc is not None))
+            else:
+                row_status = str(st.get('status') or ('ok' if st.get('succeeded', payload.get('status') == 'ok') else 'failed'))
+                row_succeeded = bool(st.get('succeeded', st.get('status', payload.get('status')) == 'ok'))
+                row_ver_exec = bool(st.get('verification_executed', payload.get('verification_executed', False)))
             stream_rows.append({
                 'stream_id': sid,
                 'engine': str(st.get('engine') or payload.get('engine') or ''),
                 'model': str(st.get('model') or payload.get('model') or ''),
-                'status': str(st.get('status') or ('ok' if st.get('succeeded', payload.get('status') == 'ok') else 'failed')),
-                'succeeded': bool(st.get('succeeded', st.get('status', payload.get('status')) == 'ok')),
+                'status': row_status,
+                'succeeded': row_succeeded,
                 'planned_count': len(planned),
-                'delivered_count': len(delivered),
+                'delivered_count': len(set(planned) & set(delivered)) if planned else len(delivered),
                 'unverified_planned': unverified_planned,
                 'citation_gap_count': len(missing_cited) + len(unopened_cited) + len(out_of_range),
-                'verification_executed': bool(st.get('verification_executed', payload.get('verification_executed', False))),
+                'verification_executed': row_ver_exec,
                 'verify_exit_code': st.get('verify_exit_code', payload.get('verify_exit_code')),
             })
 
@@ -719,10 +794,18 @@ def build_reconciliation_report(
             else:
                 st_label, detail = '未改·待复核', '缺少本版复核交付凭据'
         elif kind == 'test':
-            executed = any(row['verification_executed'] for row in stream_rows)
-            passed = executed and all(
-                (row['verify_exit_code'] == 0) for row in stream_rows if row['verification_executed']
-            )
+            executed_rows = [row for row in stream_rows if row['verification_executed']]
+            if is_gate_history:
+                executed = bool(executed_rows) or bool(isinstance(payload, dict) and payload.get('verification_executed'))
+                passed = bool(
+                    executed and (
+                        gate_final_ok
+                        or (executed_rows and executed_rows[-1]['verify_exit_code'] == 0)
+                    )
+                )
+            else:
+                executed = bool(executed_rows)
+                passed = executed and all((row['verify_exit_code'] == 0) for row in executed_rows)
             if passed:
                 st_label, detail = '已满足', '受管验收命令已运行且退出码为 0'
             elif executed:
@@ -730,7 +813,14 @@ def build_reconciliation_report(
             else:
                 st_label, detail = '缺凭据', '本回执中未观测到受管测试执行记录'
         elif kind == 'final_audit':
-            if stream_rows and all(row['succeeded'] for row in stream_rows):
+            if is_gate_history:
+                if gate_final_ok:
+                    st_label, detail = '已满足', '门禁循环已收敛通过'
+                elif stream_rows:
+                    st_label, detail = '已失败', '门禁循环最终未通过'
+                else:
+                    st_label, detail = '缺凭据', '缺少门禁终态回执'
+            elif stream_rows and all(row['succeeded'] for row in stream_rows):
                 st_label, detail = '已满足', '全部派单流成功终态'
             elif stream_rows:
                 st_label, detail = '已失败', '存在未成功的派单流'
@@ -740,8 +830,15 @@ def build_reconciliation_report(
             st_label, detail = '未知', f'未识别的义务类型: {kind}'
         obligation_results.append({**ob, 'status': st_label, 'detail': detail})
 
-    # 派单自动派生核验项（越界写、测试失败、流失败）
+    # 派单自动派生核验项（越界写、测试失败、流失败、快照未核验）
     derived_alerts = []
+    if changes_status == 'partial_unverified':
+        derived_alerts.append({
+            'severity': 'red',
+            'kind': 'scope_unverified',
+            'target': 'batch_streams',
+            'detail': '批处理存在部分流工作区快照核验失败（scope_verified=false），实改清单不完整',
+        })
     if isinstance(payload, dict):
         violations = list(payload.get('scope_violations') or [])
         for st in _result_streams(payload):
@@ -754,7 +851,7 @@ def build_reconciliation_report(
                 'target': ', '.join(sorted(set(str(v) for v in violations))[:5]),
                 'detail': f'检测到 {len(set(violations))} 处写入越界',
             })
-        failed_streams = [row['stream_id'] for row in stream_rows if not row['succeeded']]
+        failed_streams = [] if gate_final_ok else [row['stream_id'] for row in stream_rows if not row['succeeded']]
         if failed_streams:
             derived_alerts.append({
                 'severity': 'red',
@@ -834,15 +931,21 @@ def build_reconciliation_report(
         len(cross_summary['shared_blind_spots']) + cross_summary['divergent_findings_count'] + cross_summary['cross_shard_unverified_count']
         if isinstance(cross_summary, dict) else 0
     )
+    planned_delivered_count = len(all_planned_files & all_delivered_files) if all_planned_files else len(all_delivered_files)
     summary_parts = [
-        f"实改 {len(changed_all)} 文件（源码 {len(changed_by_category['code'])}、测试 {len(changed_by_category['test'])}、文档 {len(changed_by_category['doc'])}、配置 {len(changed_by_category['config'])}）"
-        if changes_status == 'verified' else '改动状态未知（缺基线）',
+        (
+            f"实改 {len(changed_all)} 文件（源码 {len(changed_by_category['code'])}、测试 {len(changed_by_category['test'])}、文档 {len(changed_by_category['doc'])}、配置 {len(changed_by_category['config'])}）"
+            + ('（部分流快照未核验）' if changes_status == 'partial_unverified' else '')
+        )
+        if changes_status in ('verified', 'partial_unverified') else '改动状态未知（缺基线）',
         f'强关联未更新文档 {pending_doc_count} 份',
     ]
     if pending_test_count:
         summary_parts.append(f'强关联未更新测试 {pending_test_count} 份')
-    if all_planned_files or all_delivered_files:
-        summary_parts.append(f'只读交付 {len(all_delivered_files)}/{max(len(all_planned_files), len(all_delivered_files))}')
+    if all_planned_files:
+        summary_parts.append(f'只读交付 {planned_delivered_count}/{len(all_planned_files)}')
+    elif all_delivered_files:
+        summary_parts.append(f'只读交付 {len(all_delivered_files)}/{len(all_delivered_files)}')
     if obligation_gap_count or readonly_gap_count or cross_gap_count:
         summary_parts.append(f'缺口 {obligation_gap_count + readonly_gap_count + cross_gap_count} 项')
     summary_line = '；'.join(summary_parts)

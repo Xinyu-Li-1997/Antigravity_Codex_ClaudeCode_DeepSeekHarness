@@ -81,7 +81,8 @@ def _is_unsafe_harness_link(path: Path) -> bool:
 
 
 def _load_harness_submodules(namespace: dict, scripts_dir: Path) -> None:
-    if _is_unsafe_harness_link(scripts_dir) or not scripts_dir.is_dir():
+    if (any(_is_unsafe_harness_link(path) for path in (*reversed(scripts_dir.parents), scripts_dir))
+            or not scripts_dir.is_dir()):
         raise RuntimeError(f'缺少或非法脚本目录: {scripts_dir}')
     pkg_dir = scripts_dir / '_harness'
     if _is_unsafe_harness_link(pkg_dir) or not pkg_dir.is_dir():
@@ -95,8 +96,10 @@ def _load_harness_submodules(namespace: dict, scripts_dir: Path) -> None:
         exec(code, namespace)
 
 
-_HARNESS_SCRIPTS_DIR = Path(__file__).resolve().parent
-_load_harness_submodules(globals(), _HARNESS_SCRIPTS_DIR)
+_HARNESS_SCRIPT = Path(__file__).absolute()
+if _is_unsafe_harness_link(_HARNESS_SCRIPT):
+    raise RuntimeError(f'非法脚本链接: {_HARNESS_SCRIPT}')
+_load_harness_submodules(globals(), _HARNESS_SCRIPT.parent)
 
 
 if __name__ == '__main__':

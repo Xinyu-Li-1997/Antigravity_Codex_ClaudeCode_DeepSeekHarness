@@ -8980,6 +8980,257 @@ else:
         self.assertEqual(caught_agy.exception.details.get('delivery_anomaly'), 'thinking_only_empty_output')
         self.assertIn('soft-denying', caught_agy.exception.details.get('diagnostic_hint', ''))
 
+    def test_v305_wave1_engines_snapshot_scope_and_config_hardening(self):
+        """v3.0.5 Wave 1: 引擎解析、软超时工具隔离、写域防放大、脏小文件 SHA-256、本地覆盖与额度解析回归。"""
+        ws = self.root / 'w1_scope_ws'
+        (ws / 'src').mkdir(parents=True)
+        (ws / 'src' / 'a.py').write_text('x = 1\n', encoding='utf-8')
+        # 1) _scope_subset_of 拒绝复合通配符探针绕过、文件当目录前缀、缺失字面文件
+        self.assertFalse(harness._scope_subset_of(['src/*probe*.py'], ['*probe*'], target_root=ws))
+        self.assertFalse(harness._scope_subset_of(['src/a.py/sub.py'], ['src/a.py'], target_root=ws))
+        self.assertFalse(harness._scope_subset_of(['src/missing.py'], ['src/*.py'], target_root=ws))
+        self.assertTrue(harness._scope_subset_of(['src/a.py'], ['src/*.py'], target_root=ws))
+        self.assertTrue(harness._scope_subset_of(['src/a.py'], ['src'], target_root=ws))
+        # _changes_report 拦截“单文件被删改替换为同名目录”类型逃逸
+        before_snap = harness.snapshot_files(ws)
+        (ws / 'src' / 'a.py').unlink()
+        (ws / 'src' / 'a.py').mkdir()
+        (ws / 'src' / 'a.py' / 'evil.txt').write_text('escape\n', encoding='utf-8')
+        rep_dir_escape = harness._changes_report(before_snap, ws, ['src/a.py'], readonly=False)
+        self.assertIn('src/a.py/evil.txt', rep_dir_escape['scope_violations'])
+
+        # 2) _decode_output_json 先标准 json.loads，不破坏合法 \n / \\frac
+        valid_json = '{"summary": "ok", "content": "Plan A:\\n\\\\frac{1}{2}", "evidence": [], "unverified": []}'
+        decoded = harness._decode_output_json(valid_json)
+        self.assertEqual(decoded['content'], 'Plan A:\n\\frac{1}{2}')
+
+        # 3) 软超时 completed_output 跳过工具事件，且 partial_stdout/stderr 与 last_messages 脱敏
+        fake_secret = 'sk' + '-' + 'z' * 24 + '987654'
+        schema_str = json.dumps({'summary': 'tool fake', 'content': 'from tool', 'evidence': [], 'unverified': []})
+        tool_event = json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'cat a.json', 'output': schema_str}})
+        msg_event = json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': f'secret={fake_secret}'}})
+        timeout_exc = harness.HarnessError(
+            'timeout', 'timeout', timeout_sec=10, process_started=True,
+            partial_stdout=tool_event + '\n' + msg_event + '\n',
+            partial_stderr=f'err token={fake_secret}',
+        )
+        receipt = {}
+        with patch.object(harness, '_prepare_execution'), \
+             patch.object(harness, 'run_process', side_effect=timeout_exc):
+            with self.assertRaises(harness.HarnessError) as caught_t:
+                harness.invoke_engine('codex:default', ws, '核对模块', self.four_backends(),
+                                      harness.TASK_JSON_SCHEMA, readonly=False, timeout_sec=200, receipt=receipt)
+        self.assertEqual(caught_t.exception.status, 'timeout')
+        self.assertNotIn(fake_secret, caught_t.exception.details.get('partial_stdout', ''))
+        self.assertNotIn(fake_secret, caught_t.exception.details.get('partial_stderr', ''))
+        self.assertNotIn(fake_secret, '\n'.join((receipt.get('timeout_salvage') or {}).get('last_messages') or []))
+
+        # 4) fast_stat=True 对 Git 已脏 <=2 MiB 小文件补算 SHA-256；_workspace_unchanged 拦截 HEAD/索引变更
+        repo = self.root / 'w1_git_fast'
+        repo.mkdir()
+        git_env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',
+                   'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+        for cmd in (['git', 'init'], ['git', 'config', 'user.email', 't@t'], ['git', 'config', 'user.name', 't']):
+            subprocess.run(cmd, cwd=repo, check=True, capture_output=True, env=git_env)
+        f_dirty = repo / 'data.txt'
+        f_dirty.write_text('aaaa\n', encoding='utf-8')
+        subprocess.run(['git', 'add', 'data.txt'], cwd=repo, check=True, capture_output=True, env=git_env)
+        subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo, check=True, capture_output=True, env=git_env)
+        # 使文件处于已脏状态后拍照
+        f_dirty.write_text('bbbb\n', encoding='utf-8')
+        st_before = f_dirty.stat()
+        snap1 = harness.snapshot_files(repo, fast_stat=True)
+        self.assertTrue(snap1['data.txt'].startswith('stat:'))
+        # 同长度篡改并重置 mtime_ns
+        f_dirty.write_text('cccc\n', encoding='utf-8')
+        os.utime(f_dirty, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        snap2 = harness.snapshot_files(repo, fast_stat=True)
+        self.assertIn('data.txt', harness.changed_files(snap1, snap2))
+        # 提交改变 HEAD/索引，即使文件列表与内容同快照前一致，_workspace_unchanged 也必须判 False
+        snap_pre_commit = harness.snapshot_files(repo, fast_stat=False)
+        subprocess.run(['git', 'add', 'data.txt'], cwd=repo, check=True, capture_output=True, env=git_env)
+        subprocess.run(['git', 'commit', '-m', 'second'], cwd=repo, check=True, capture_output=True, env=git_env)
+        self.assertFalse(harness._workspace_unchanged(snap_pre_commit, repo))
+
+        # 5) _deep_merge_local_overlay 保护关键 dict 不被非 dict 覆盖 + _codex_rate_limit_snapshot
+        merged = harness._deep_merge_local_overlay(
+            {'runtime_tunables': {'a': 1}, 'loop_guards': {'b': 2}, 'hook_safety': {'wall_timeout_sec': 10}},
+            {'runtime_tunables': None, 'loop_guards': 'bad', 'hook_safety': []},
+        )
+        self.assertEqual(merged['runtime_tunables'], {'a': 1})
+        self.assertEqual(merged['loop_guards'], {'b': 2})
+        self.assertEqual(merged['hook_safety']['wall_timeout_sec'], 10)
+        rl = harness._codex_rate_limit_snapshot({
+            'rateLimitsByLimitId': {
+                'codex': {
+                    'limitId': 'codex',
+                    'primary': {'windowDurationMins': 300, 'usedPercent': 12.5, 'resetsAt': 1800000000},
+                    'secondary': {'windowDurationMins': 10080, 'usedPercent': 40, 'resetsAt': 1800500000},
+                }
+            }
+        })
+        self.assertEqual(rl['windows']['5h_window']['used_pct'], '12.5%')
+        self.assertEqual(rl['windows']['weekly_window']['used_pct'], '40%')
+
+    def test_v305_wave1_dispatch_reconcile_and_read_plan_hardening(self):
+        """v3.0.5 Wave 1: gate 快照一致性、followup/batch 票据锁边、reconcile 准确性、read_plan 修复与行段核销回归。"""
+        # 1) run_physics_gate_loop 跨 500 文件阈值锁定 fast_stat 一致，不误报全仓越界
+        gate_ws = self.root / 'w1_gate_fast'
+        gate_ws.mkdir()
+        (gate_ws / 'target.py').write_text('v = 0\n', encoding='utf-8')
+        orig_thresh = harness._FAST_SNAPSHOT_FILE_THRESHOLD
+        try:
+            harness._FAST_SNAPSHOT_FILE_THRESHOLD = 2
+            def worker_add_files(_prompt, _round):
+                (gate_ws / 'target.py').write_text('v = 1\n', encoding='utf-8')
+                (gate_ws / 'extra1.py').write_text('1\n', encoding='utf-8')
+                (gate_ws / 'extra2.py').write_text('2\n', encoding='utf-8')
+                return dict(TASK)
+            gate_res = harness.run_physics_gate_loop(
+                gate_ws, '修 target', 'ok', worker_add_files,
+                verify_fn=lambda _c, _d: (0, 'OK'), max_rounds=1, write_scope=['target.py', 'extra*.py'],
+            )
+            self.assertEqual(gate_res['status'], 'ok', gate_res)
+            self.assertEqual(gate_res['scope_violations'], [])
+        finally:
+            harness._FAST_SNAPSHOT_FILE_THRESHOLD = orig_thresh
+
+        # 2) cmd_followup --ticket 拦截子目录票据放大到父目录及引擎/隔离漂移
+        parent_ws = self.root / 'w1_fu_parent'
+        sub_ws = parent_ws / 'sub'
+        sub_ws.mkdir(parents=True)
+        (sub_ws / 'mod.py').write_text('x = 1\n', encoding='utf-8')
+        fu_rec = self.root / 'w1_fu_rec.json'
+        fu_rec.write_text(json.dumps({
+            'target': str(parent_ws), 'engine': 'codex:gpt-5.4', 'model': 'gpt-5.4', 'readonly': True,
+            'invocation': {'provider_session_id': 'sid-fu-1', 'isolation': 'clean_room', 'clean_room': True},
+        }), encoding='utf-8')
+        bad_ticket_subdir = {'streams': [{
+            'channel': 'cae_harness_headless', 'target': str(sub_ws), 'kind': 'review',
+            'engine': 'codex:gpt-5.4', 'model': 'gpt-5.4', 'timeout': 300, 'isolation': 'clean_room', 'clean_room': True,
+        }]}
+        with patch.object(harness, '_begin_dispatch', side_effect=lambda a: setattr(a, '_approved_ticket', bad_ticket_subdir)):
+            with self.assertRaises(harness.HarnessError) as e_sub:
+                harness.cmd_followup(self.args('followup', '--receipt', str(fu_rec), '--task', '继续', '--dry-run'))
+            self.assertEqual(e_sub.exception.status, 'ticket_invalid')
+        bad_ticket_iso = {'streams': [{
+            'channel': 'cae_harness_headless', 'target': str(parent_ws), 'kind': 'review',
+            'engine': 'codex:gpt-5.4', 'model': 'gpt-5.4', 'timeout': 300, 'isolation': 'full', 'clean_room': False,
+        }]}
+        with patch.object(harness, '_begin_dispatch', side_effect=lambda a: setattr(a, '_approved_ticket', bad_ticket_iso)):
+            with self.assertRaises(harness.HarnessError) as e_iso:
+                harness.cmd_followup(self.args('followup', '--receipt', str(fu_rec), '--task', '继续', '--dry-run'))
+            self.assertEqual(e_iso.exception.status, 'ticket_invalid')
+
+        # 3) cmd_batch 持票拒收越限 --max-rounds；波次结算支持含 [1] 字面文件名
+        b_ws = self.root / 'w1_batch_ws'
+        b_ws.mkdir()
+        (b_ws / 'case_[1].py').write_text('a = 1\n', encoding='utf-8')
+        (b_ws / 'other.py').write_text('b = 1\n', encoding='utf-8')
+        engines = self.four_backends()
+        plans = self.root / 'w1_plans'
+        spec_b = self.root / 'w1_batch_spec.json'
+        spec_b.write_text(json.dumps([{
+            'stream_id': 'G1', 'target': str(b_ws), 'kind': 'gate', 'engine': 'codex:default',
+            'write_scope': ['other.py'], 'verify_cmd': 'echo ok', 'max_rounds': 2,
+        }]), encoding='utf-8')
+        with patch.object(harness, '_args_backends', return_value=engines), \
+             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+            _, tk = self.capture(harness.cmd_plan, self.args(
+                'plan', '--caller', 'antigravity', '--spec-file', str(spec_b), '--plan-dir', str(plans), '--save-ticket'))
+            harness.cmd_plan(self.args(
+                'plan', '--caller', 'antigravity', '--plan-dir', str(plans), '--approve-ticket', tk['ticket_id']))
+            _, over_rep = self.capture(harness.cmd_batch, self.args(
+                'batch', '--caller', 'antigravity', '--plan-dir', str(plans), '--ticket', tk['ticket_id'], '--max-rounds', '5'))
+        self.assertEqual(over_rep['streams'][0]['status'], 'ticket_invalid')
+
+        # 4) reconcile: 中文子目录路径裁剪 + --base-ref 优先于 --baseline-file + 交集覆盖 + gate 多轮通过 + batch 部分未核验
+        r_repo = self.root / 'w1_rec_repo'
+        r_sub = r_repo / '子目录'
+        r_sub.mkdir(parents=True)
+        git_env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',
+                   'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'}
+        for cmd in (['git', 'init'], ['git', 'config', 'user.email', 't@t'], ['git', 'config', 'user.name', 't']):
+            subprocess.run(cmd, cwd=r_repo, check=True, capture_output=True, env=git_env)
+        (r_sub / '热传导.py').write_text('T = 1\n', encoding='utf-8')
+        subprocess.run(['git', 'add', '.'], cwd=r_repo, check=True, capture_output=True, env=git_env)
+        subprocess.run(['git', 'commit', '-m', 'c1'], cwd=r_repo, check=True, capture_output=True, env=git_env)
+        c1 = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=r_repo, check=True, capture_output=True, text=True, env=git_env).stdout.strip()
+        (r_sub / '热传导.py').write_text('T = 2\n', encoding='utf-8')
+        subprocess.run(['git', 'add', '.'], cwd=r_repo, check=True, capture_output=True, env=git_env)
+        subprocess.run(['git', 'commit', '-m', 'c2'], cwd=r_repo, check=True, capture_output=True, env=git_env)
+        # 传最新冻结基线（零差异）+ 显式 base_ref=c1 -> base_ref 必须优先并精确裁剪出 '热传导.py'
+        fresh_base = harness.capture_reconcile_baseline(r_sub)
+        rec_ref = harness.build_reconciliation_report(r_sub, baseline=fresh_base, base_ref=c1)
+        self.assertEqual(rec_ref['baseline_source'], f'git_ref:{c1}')
+        self.assertEqual(rec_ref['changes']['modified'], ['热传导.py'])
+        # 交集只读覆盖 + batch 部分 scope_verified=False 不伪装 verified
+        rec_cov = harness.build_reconciliation_report(r_sub, payload={
+            'streams': [
+                {'stream_id': 'S1', 'status': 'ok', 'succeeded': True, 'scope_verified': True, 'changed_files': ['热传导.py'],
+                 'planned_files': ['a.py', 'b.py'], 'citation_audit': {'inlined_files': ['a.py', 'c.py'], 'actual_files_read': []}},
+                {'stream_id': 'S2', 'status': 'failed', 'succeeded': False, 'scope_verified': False, 'changed_files': None},
+            ],
+        })
+        self.assertEqual(rec_cov['changes_status'], 'partial_unverified')
+        self.assertIn('只读交付 1/2', rec_cov['summary_line'])
+        self.assertTrue(any(al['kind'] == 'scope_unverified' for al in rec_cov['alerts']))
+        # cmd_gate 多轮 Round 1 失败 Round 2 通过不报 stream_not_ok，test/final_audit 义务满足
+        rec_gate = harness.build_reconciliation_report(
+            r_sub,
+            payload={
+                'status': 'ok', 'gate_passed': True, 'verification_executed': True, 'verify_exit_code': 0,
+                'changed_files': ['热传导.py'], 'scope_verified': True,
+                'history': [
+                    {'round': 1, 'passed': False, 'verify_exit_code': 1},
+                    {'round': 2, 'passed': True, 'verify_exit_code': 0},
+                ],
+            },
+            obligations=[{'id': 'T1', 'kind': 'test', 'target': ''}, {'id': 'F1', 'kind': 'final_audit', 'target': ''}],
+        )
+        self.assertFalse(any(al['kind'] == 'stream_not_ok' for al in rec_gate['alerts']))
+        self.assertEqual({ob['id']: ob['status'] for ob in rec_gate['obligations']}, {'T1': '已满足', 'F1': '已满足'})
+
+        # 5) read_plan: probe_backends 缺省不 NameError、>8192B 行数精确、--isolation 接入、anchor_reference_only 不污染分母、cross-check 行段核销
+        rp_ws = self.root / 'w1_rp_ws'
+        rp_ws.mkdir()
+        big_lines = ''.join(f'x_{i} = {i}\n' for i in range(1200))  # > 10 KiB, trailing \n
+        (rp_ws / 'big.py').write_text(big_lines, encoding='utf-8')
+        (rp_ws / 'huge_shared.md').write_text('# H\n' + ('shared line content\n' * 1500), encoding='utf-8')
+        with patch.object(harness, 'probe_backends', return_value=engines):
+            rp_default = harness.build_read_plan(
+                rp_ws, files=['big.py'], shared_files=['huge_shared.md'],
+                caller='antigravity', shard_tokens=4000, isolation='hooks_only',
+            )
+        self.assertEqual(rp_default['budget']['shared_mode'], 'anchor_reference_only')
+        self.assertNotIn('huge_shared.md', rp_default['planned_files'])
+        self.assertFalse(any(ob['target'] == 'huge_shared.md' for ob in rp_default['obligations']))
+        self.assertTrue(all(st.get('isolation') == 'hooks_only' for st in rp_default['spec_streams']))
+        recs, _, _, _ = harness._read_plan_collect_files(rp_ws, explicit_files=['big.py'])
+        self.assertEqual(recs[0]['line_count'], 1200)
+        # 模拟 read_plan 拆 2 行段但回执只交付第 1 行段 -> cross-check 必须拦截不得标为 delivered
+        rp_split = {
+            'engines': [{'engine': 'codex:default'}],
+            'planned_files': ['big.py'],
+            'shards': [
+                {'shard_id': 1, 'files': ['big.py'], 'assigned_engines': ['codex:default'],
+                 'line_ranges': [{'file': 'big.py', 'line_start': 1, 'line_end': 600}]},
+                {'shard_id': 2, 'files': ['big.py'], 'assigned_engines': ['codex:default'],
+                 'line_ranges': [{'file': 'big.py', 'line_start': 581, 'line_end': 1200}]},
+            ],
+        }
+        cc_partial = harness.build_cross_check_report(
+            rp_ws,
+            read_plan=rp_split,
+            receipts=[{'streams': [{
+                'stream_id': 'S1', 'engine': 'codex:default', 'status': 'ok', 'succeeded': True,
+                'planned_files': ['big.py'], 'file_line_ranges': {'big.py': [1, 600]},
+                'citation_audit': {'inlined_files': ['big.py'], 'actual_files_read': []},
+            }]}],
+        )
+        self.assertEqual(cc_partial['coverage_matrix']['big.py']['codex:default'], 'missing_from_envelope')
+        self.assertTrue(any(c.get('partial_line_range_only') for c in cc_partial['missing_envelope_cells']))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

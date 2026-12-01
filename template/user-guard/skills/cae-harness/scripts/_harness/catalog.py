@@ -965,13 +965,14 @@ def _current_catalog(info):
                 and catalog.get('freshness') == 'within_assessment_window')
 
 
-def _refresh_codex_listing(info, batch):
-    _enforce_preflight_quota({'codex': info}, ('codex:default',), batch=batch)
+def _refresh_codex_listing(info, batch, *, require_fresh_cache=True, refresh_model_cache=True):
+    _enforce_preflight_quota({'codex': info}, ('codex:default',), batch=batch,
+                             cleanup_expired=refresh_model_cache)
     try:
         listing = _query_codex_listing(info)
     except HarnessError as exc:
         detail = str(exc.details.get('stderr') or exc)
-        if _is_quota_exhausted(detail):
+        if refresh_model_cache and _is_quota_exhausted(detail):
             cooldown = _record_quota_exhausted('codex', info, detail, batch=batch)
             raise HarnessError('Codex 模型目录查询遇到额度限制，停止派工', 'quota_exhausted',
                                preflight_blocked=False, execution_environment=_execution_environment(info),
@@ -979,7 +980,7 @@ def _refresh_codex_listing(info, batch):
         raise
     fetched = datetime.datetime.now(datetime.timezone.utc)
     models, catalog = _read_codex_catalog(info['config_home'], fetched)
-    if catalog['freshness'] != 'within_assessment_window':
+    if require_fresh_cache and catalog['freshness'] != 'within_assessment_window':
         raise HarnessError('Codex 模型列表已返回，但同侧客户端缓存缺少有效的采集时间或模型记录，停止派工。',
                            model_catalog=catalog, execution_environment=_execution_environment(info))
     cached_by_slug = {record['slug']: record for record in models}
@@ -1513,6 +1514,15 @@ def probe_backends(codex_input_budget=None, agy_input_budget=None, discover_mode
         'cached_effective_context_percent': selected.get('effective_context_window_percent'),
         'requested_input_budget_tokens': requested, 'capability_source': 'local_config_and_cache',
         'capacity_notice': '配置和缓存供预算估算，实际模型权限、压缩阈值及完整读取仍需执行验证。'}
+    if discover_models and binary:
+        try:
+            _refresh_codex_listing(codex, _QuotaBatch(), require_fresh_cache=False, refresh_model_cache=refresh_model_cache)
+        except HarnessError as exc:
+            if exc.status == 'cancelled':
+                raise
+            codex['discovery_error'] = str(exc)
+    elif discover_models:
+        codex['discovery_error'] = 'codex_not_detected'
     requested = agy_input_budget or _positive_int(os.environ.get('CAE_AGY_INPUT_BUDGET'))
     agy = _agy_info(_find_binary('agy'), requested, now)
     if discover_models and agy.get('binary'):
@@ -1545,7 +1555,7 @@ def probe_backends(codex_input_budget=None, agy_input_budget=None, discover_mode
         info['budget_model'] = prof['model']
         info['safe_input_budget_tokens'] = prof['capacity']['input_budget_tokens']
         info['budget_source'] = prof['capacity']['budget_source']
-        cooldown = _load_active_quota_cooldown(name, info, cleanup_expired=refresh_model_cache)
+        cooldown = _load_active_quota_cooldown(name, info, cleanup_expired=discover_models and refresh_model_cache)
         info['quota_status'] = 'exhausted_cached' if cooldown else 'unknown_until_called'
         info['quota_cooldown'] = cooldown
     return result_map

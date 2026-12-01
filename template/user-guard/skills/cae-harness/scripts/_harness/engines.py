@@ -628,19 +628,22 @@ def _repair_unclosed_json_tail(text):
 
 
 def _loads_relaxed_dict(candidate):
-    attempts = (
-        (_repair_json_string_escapes(candidate), candidate)
-        if _has_unrepaired_latex_escape(candidate)
-        else (candidate, _repair_json_string_escapes(candidate))
-    )
-    for attempt in attempts:
+    try:
+        parsed = json.loads(candidate, strict=False)
+    except ValueError:
+        repaired = _repair_json_string_escapes(candidate)
+    except RecursionError:
+        return None
+    else:
+        return parsed if isinstance(parsed, dict) else None
+    if repaired != candidate:
         try:
-            parsed = json.loads(attempt, strict=False)
+            parsed = json.loads(repaired, strict=False)
             if isinstance(parsed, dict):
                 return parsed
         except (ValueError, RecursionError):
-            continue
-    for attempt in attempts:
+            pass
+    for attempt in dict.fromkeys((repaired, candidate)):
         repaired_tail = _repair_unclosed_json_tail(attempt)
         if not repaired_tail:
             continue
@@ -653,17 +656,22 @@ def _loads_relaxed_dict(candidate):
     return None
 
 
+def _load_stream_event(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        repaired = _repair_json_string_escapes(text)
+        if repaired == text:
+            raise
+        return json.loads(repaired)
+
+
 def _decode_output_json(raw_text):
     raw = _strip_dsml_tail(raw_text.strip().lstrip('\ufeff'))
     if not raw:
         raise OutputParseError('子任务输出为空')
     try:
-        first_raw = (
-            _repair_json_string_escapes(raw)
-            if raw.startswith(('{', '[')) and _has_unrepaired_latex_escape(raw)
-            else raw
-        )
-        return json.loads(first_raw)
+        return json.loads(raw)
     except RecursionError as exc:
         raise OutputParseError('JSON 嵌套过深') from exc
     except ValueError as exc:
@@ -709,7 +717,7 @@ def _decode_output_json(raw_text):
                 stripped = _strip_dsml_tail(line.strip())
                 if not stripped or stripped.startswith('[llm-'):
                     continue
-                events.append(json.loads(_repair_json_string_escapes(stripped) if _has_unrepaired_latex_escape(stripped) else stripped))
+                events.append(_load_stream_event(stripped))
         except (ValueError, RecursionError) as decode_error:
             # 兼容 CLI wrapper（如 Windows .CMD / 插件提示行）混入少量非 JSON 诊断行的 JSONL 事件流
             tolerant_events = []
@@ -718,7 +726,7 @@ def _decode_output_json(raw_text):
                 if not stripped or not (stripped.startswith('{') and stripped.endswith('}')):
                     continue
                 try:
-                    ev_obj = json.loads(_repair_json_string_escapes(stripped) if _has_unrepaired_latex_escape(stripped) else stripped)
+                    ev_obj = _load_stream_event(stripped)
                 except (ValueError, RecursionError):
                     continue
                 if isinstance(ev_obj, dict):
@@ -745,24 +753,21 @@ def _decode_output_json(raw_text):
                 if brace_idx < 0:
                     break
                 search_pos = brace_idx + 1
-                slice_text = raw[brace_idx:]
-                repaired_slice = _repair_json_string_escapes(slice_text)
-                attempts = (
-                    ((repaired_slice, True), (slice_text, False))
-                    if _has_unrepaired_latex_escape(slice_text)
-                    else ((slice_text, False), (repaired_slice, True))
-                )
-                decoded = None
-                for slice_used, was_repaired in attempts:
+                slice_used = raw[brace_idx:]
+                was_repaired = False
+                try:
+                    candidate_obj, rel_end = decoder.raw_decode(slice_used)
+                except ValueError:
+                    repaired_slice = _repair_json_string_escapes(slice_used)
+                    if repaired_slice == slice_used:
+                        continue
                     try:
-                        candidate_obj, rel_end = decoder.raw_decode(slice_used, 0)
-                        decoded = (candidate_obj, slice_used, rel_end, was_repaired)
-                        break
+                        candidate_obj, rel_end = decoder.raw_decode(repaired_slice)
                     except (ValueError, RecursionError):
                         continue
-                if decoded is None:
+                    slice_used, was_repaired = repaired_slice, True
+                except RecursionError:
                     continue
-                candidate_obj, slice_used, rel_end, was_repaired = decoded
                 if isinstance(candidate_obj, dict) and candidate_obj:
                     tail_rest = _strip_dsml_tail(slice_used[rel_end:]).strip()
                     if not tail_rest or re.fullmatch(r'```+', tail_rest):
@@ -843,7 +848,34 @@ def _read_rpc_lines(stream, inbox, stopped=None):
         publish(None)
 
 
-def _query_codex_stdio(command, cwd, env, native_pid_file, timeout_sec):
+def _codex_rate_limit_snapshot(response):
+    buckets = response.get('rateLimitsByLimitId')
+    rate = buckets.get('codex') if isinstance(buckets, dict) else None
+    if not isinstance(rate, dict):
+        rate = response.get('rateLimits')
+    if not isinstance(rate, dict) or rate.get('limitId') not in (None, 'codex'):
+        return {}
+    windows = {}
+    labels = {300: '5h_window', 10080: 'weekly_window'}
+    for name in ('primary', 'secondary'):
+        window = rate.get(name)
+        if not isinstance(window, dict):
+            continue
+        minutes, used = window.get('windowDurationMins'), window.get('usedPercent')
+        if type(minutes) is not int or minutes not in labels or type(used) not in (int, float) or not 0 <= used <= 100:
+            continue
+        reset = window.get('resetsAt')
+        windows[labels[minutes]] = {
+            'used_pct': f'{used:g}%',
+            'resets_at': reset if type(reset) is int and reset > 0 else None,
+        }
+    if not windows:
+        return {}
+    return {'source': 'codex_app_server_account_rate_limits',
+            'fetched_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'windows': windows}
+
+
+def _query_codex_stdio(command, cwd, env, native_pid_file, timeout_sec, *, quota_snapshot=None):
     if _CANCELLED.is_set():
         raise HarnessError('任务已取消', 'cancelled')
     deadline = time.monotonic() + timeout_sec
@@ -890,12 +922,15 @@ def _query_codex_stdio(command, cwd, env, native_pid_file, timeout_sec):
     def send(message):
         outbox.put(json.dumps(message) + '\n')
 
-    def rpc(number, method, params):
-        send({'id': number, 'method': method, 'params': params})
+    def rpc(number, method, params=None, *, rpc_deadline=deadline):
+        message = {'id': number, 'method': method}
+        if params is not None:
+            message['params'] = params
+        send(message)
         while True:
             if _CANCELLED.is_set():
                 raise HarnessError('任务已取消', 'cancelled')
-            remaining = deadline - time.monotonic()
+            remaining = rpc_deadline - time.monotonic()
             if remaining <= 0:
                 raise HarnessError('Codex 模型目录查询超时', 'timeout')
             try:
@@ -912,7 +947,7 @@ def _query_codex_stdio(command, cwd, env, native_pid_file, timeout_sec):
                 raise HarnessError('Codex app-server 在返回模型目录前退出')
             try:
                 event = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(event, dict) or event.get('id') != number or 'method' in event:
                 continue
@@ -952,6 +987,16 @@ def _query_codex_stdio(command, cwd, env, native_pid_file, timeout_sec):
             raise HarnessError('Codex 模型目录超出查询页数上限')
         if not listing:
             raise HarnessError('Codex 模型目录为空，停止派工')
+        now = time.monotonic()
+        if quota_snapshot is not None and now < deadline:
+            # One optional request on the existing server after model pagination.
+            try:
+                response = rpc(12, 'account/rateLimits/read', rpc_deadline=min(deadline, now + 2))
+            except HarnessError as exc:
+                if exc.status == 'cancelled':
+                    raise
+            else:
+                quota_snapshot.update(_codex_rate_limit_snapshot(response))
         return listing
     except HarnessError as exc:
         failure = exc
@@ -998,6 +1043,7 @@ def _query_codex_listing(info, timeout_sec=30):
     if not home or not binary:
         raise HarnessError('未发现 Codex 或其配置目录，无法刷新模型列表')
     command = [binary, 'app-server', '--stdio']
+    quota_snapshot = {}
     if info.get('windows_interop'):
         if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
             raise HarnessError('WSL 跨端查询需要 powershell.exe 与 taskkill.exe 进行进程监督')
@@ -1005,10 +1051,15 @@ def _query_codex_listing(info, timeout_sec=30):
         with tempfile.TemporaryDirectory(prefix='cae-harness-', dir=windows_temp) as temp:
             cwd = Path(temp)
             command, pid_file = _interop_command(command, cwd, cwd, None, home)
-            return _query_codex_stdio(command, cwd, None, pid_file, timeout_sec)
-    env = os.environ.copy()
-    env.update(CODEX_HOME=home, CAE_HARNESS_DEPTH='1')
-    return _query_codex_stdio(command, None, env, None, timeout_sec)
+            listing = _query_codex_stdio(command, cwd, None, pid_file, timeout_sec, quota_snapshot=quota_snapshot)
+    else:
+        env = os.environ.copy()
+        env.update(CODEX_HOME=home, CAE_HARNESS_DEPTH='1')
+        listing = _query_codex_stdio(command, None, env, None, timeout_sec, quota_snapshot=quota_snapshot)
+    info.pop('online_quota_snapshot', None)
+    if quota_snapshot:
+        info['online_quota_snapshot'] = quota_snapshot
+    return listing
 
 
 def _quota_startup_only(stdout):
@@ -1533,7 +1584,7 @@ _STREAM_ASSISTANT_TYPES = frozenset({
 _STREAM_TOOL_TYPES = frozenset({
     'tool', 'tool_call', 'tool_use', 'tool_result', 'tool/result', 'function_call', 'function_call_output',
     'custom_tool_call', 'custom_tool_call_output', 'local_shell_call', 'local_shell_call_output',
-    'command_execution', 'exec_command_end', 'web_search_call', 'web_search_call_output',
+    'command_execution', 'exec_command_end', 'mcp_tool_call', 'dynamic_tool_call', 'web_search_call', 'web_search_call_output',
 })
 
 
@@ -1575,10 +1626,8 @@ def _stream_output_channels(kind, node, blocks):
         calls = block.get('tool_calls')
         if isinstance(calls, list) and any(isinstance(call, dict) and (call.get('name') or call.get('id')) for call in calls):
             has_tool = True
-        if (block_type in _STREAM_TOOL_TYPES or (block is node and kind in _STREAM_TOOL_TYPES)) and any(
-            block.get(k) for k in ('name', 'tool', 'tool_name', 'tool_info', 'id', 'call_id', 'tool_use_id',
-                                   'command', 'output', 'action')
-        ):
+        if (block_type in _STREAM_TOOL_TYPES or block.get('role') == 'tool'
+                or (block is node and kind in _STREAM_TOOL_TYPES)):
             has_tool = True
             continue
         if is_assistant and (block is node or block_type in ('text', 'output_text', 'refusal')):
@@ -2115,7 +2164,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 receipt['provider_session_id'] = sid
             return paths
 
-        def _wrapup_model_and_effort():
+        def _wrapup_effort():
             if prefix == 'codex':
                 rec = _exact_model_record(info.get('models', []), model) if model else {}
                 supported = [str(lv).lower() for lv in (rec.get('supported_efforts') or ()) if lv]
@@ -2123,53 +2172,25 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 non_del = [lv for lv in supported if lv not in delegating]
                 for cand in ('low', 'minimal', 'medium'):
                     if not non_del or cand in non_del:
-                        return model, cand, cand
-                return model, non_del[0], non_del[0]
-            if prefix in ('claude', 'dsh'):
-                return model, 'low', 'low'
-            if prefix == 'agy':
-                family, slug_tier = _agy_slug_tier(model)
-                if slug_tier:
-                    if slug_tier in ('low', 'minimal'):
-                        return model, None, slug_tier
-                    cands = ('low', 'minimal') if slug_tier == 'medium' else ('low', 'minimal', 'medium')
-                    catalog_models = info.get('models') or ()
-                    for cand in cands:
-                        target_slug = f'{family}-{cand}'
-                        rec = next(
-                            (m for m in catalog_models
-                             if isinstance(m, dict)
-                             and str(m.get('slug') or '').strip().lower() == target_slug
-                             and _model_category('agy', m) != 'hidden_or_internal'),
-                            None,
-                        )
-                        if rec is not None:
-                            return rec['slug'], None, cand
-                    return model, effort, slug_tier
-                if profile.get('effort_option_supported') is not False:
-                    return model, 'low', 'low'
-                return model, effort, effort
-            return model, effort, effort
+                        return cand
+                return non_del[0]
+            return 'low'
 
         def turn(readonly, exec_prompt, budget, session_id, wrapup=False):
             native_pid_file = None
             win_target = translate(exec_dir)
             turn_output_file = (temp_path / 'result_wrapup.json') if wrapup else output_file
-            turn_model, turn_effort, wrapup_effort_label = (
-                _wrapup_model_and_effort() if wrapup else (model, effort, None)
-            )
+            turn_effort = _wrapup_effort() if wrapup else effort
             if wrapup:
-                receipt['wrapup_effort'] = wrapup_effort_label
-                if turn_model and turn_model != model:
-                    receipt['wrapup_model'] = turn_model
+                receipt['wrapup_effort'] = turn_effort
             agy_print_sec = None
             agy_grace_used = 0
             if prefix == 'codex':
                 command = [binary, 'exec', '--json', '-s', 'read-only' if readonly else 'workspace-write',
                            '-c', 'approval_policy="never"',
                            '--skip-git-repo-check', '-C', win_target, '--output-schema', translate(schema_file), '-o', translate(turn_output_file)]
-                if turn_model:
-                    command.extend(['-m', turn_model])
+                if model:
+                    command.extend(['-m', model])
                 if turn_effort:
                     command.extend(['-c', f'model_reasoning_effort="{turn_effort}"'])
                 context_window = profile['capacity']['cli_context_window_tokens']
@@ -2182,18 +2203,9 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 command.append('-')
                 input_text = exec_prompt
             elif prefix == 'agy':
-                grace = max(1, int(hd.get('agy_timeout_grace_sec', 15)))
                 elapsed_pre = time.monotonic() - wall_start
-                if not soft:
-                    agy_print_sec = max(1, int(timeout_sec - int(elapsed_pre)))
-                    agy_grace_used = grace
-                elif not wrapup:
-                    agy_print_sec = max(1, int(budget - int(elapsed_pre)))
-                    headroom = max(1, int(timeout_sec - elapsed_pre - agy_print_sec - 20))
-                    agy_grace_used = min(grace, headroom)
-                else:
-                    agy_print_sec = max(1, int(timeout_sec - int(elapsed_pre)))
-                    agy_grace_used = min(grace, 10)
+                agy_print_sec = max(1, int(timeout_sec - int(elapsed_pre)))
+                agy_grace_used = max(1, int(hd.get('agy_timeout_grace_sec', 15)))
                 command = [binary, '--input-format', 'stream-json', '--output-format', 'stream-json',
                            '--print-timeout', f'{agy_print_sec}s', '--json-schema', translate(schema_file)]
                 if session_id:
@@ -2201,12 +2213,12 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 if iso_mode != 'full':
                     command.append('--disable-slash-commands')
                 command.append('--sandbox')
-                if turn_model:
-                    command.extend(['--model', turn_model])
-                if turn_effort and profile.get('effort_option_supported') is not False and not _agy_slug_tier(turn_model)[1]:
+                if model:
+                    command.extend(['--model', model])
+                if turn_effort and profile.get('effort_option_supported') is not False and not _agy_slug_tier(model)[1]:
                     command.extend(['--effort', turn_effort])
                 if readonly:
-                    command.extend(['--agent', 'readonly-collaborator' if wrapup else agent])
+                    command.extend(['--agent', agent])
                     if not clean_room and stage_dir is None:
                         repo_anchor = _enclosing_git_root(exec_dir)
                         if repo_anchor is not None:
@@ -2415,9 +2427,8 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 if not (e.get('type') in ('item.completed', 'final', 'result') or e.get('event') == 'result'):
                     continue
                 kind, node, blocks = _stream_event_parts(e)
-                assistant_parts, _, is_reason, _ = _stream_output_channels(kind, node, blocks)
-                # 严禁将仅包含内部推理草稿（reasoning/thinking）的事件误解包为正式交付回执。
-                if is_reason and not assistant_parts:
+                assistant_parts, _, is_reason, has_tool = _stream_output_channels(kind, node, blocks)
+                if has_tool or (is_reason and not assistant_parts):
                     continue
                 candidates.append(json.dumps(e.get('item') or e))
             primary = (raw,) if events else (raw, out)
@@ -2428,8 +2439,6 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     return _extract_json_object(candidate, schema, strict=True)
             return None
 
-        wrapup_stalled = False
-        wrapup_blocked_reason = ''
         try:
             if needs_stage:
                 stage_dir = _stage_wsl_readonly_workspace(target_dir, temp_path, stage_files, exclude_agent_instructions=clean_room)
@@ -2473,20 +2482,6 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 if parsed is None:
                     with contextlib.suppress(OSError):
                         session_logs()
-                    primary_stderr = str(exc.details.get('stderr') or '')
-                    if outputs:
-                        primary_stderr = primary_stderr + '\n' + str(outputs[-1][1] or '')
-                    if (
-                        prefix == 'agy'
-                        and exc.details.get('finished_reason') == 'print_timeout'
-                        and 'with turn in progress' in primary_stderr.lower()
-                    ):
-                        wrapup_stalled = True
-                        wrapup_blocked_reason = 'agy_background_turn_in_progress'
-                        receipt['wrapup_stalled'] = True
-                        exc.details['wrapup_stalled'] = True
-                        exc.details['wrapup_status'] = 'skipped_background_turn_active'
-                        raise
                     sid = receipt['provider_session_id']
                     remaining = wall_deadline - time.monotonic()
                     if not (sid and receipt['invocation_started'] and remaining >= 20 and not _CANCELLED.is_set()):
@@ -2510,13 +2505,6 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                                 exc.details['wrapup_timeout_sec'] = wrapup.details['timeout_sec']
                             if wrapup.details.get('cleanup_errors'):
                                 exc.details['cleanup_errors'] = wrapup.details['cleanup_errors']
-                            if prefix == 'agy' and wrapup.status == 'timeout' and len(outputs) >= 2:
-                                w_out, _, w_events, w_raw = outputs[-1]
-                                if not _turn_made_model_progress('agy', w_out, w_events, w_raw):
-                                    wrapup_stalled = True
-                                    wrapup_blocked_reason = 'agy_wrapup_stalled_without_model_turn'
-                                    receipt['wrapup_stalled'] = True
-                                    exc.details['wrapup_stalled'] = True
                             raise exc from wrapup
                     receipt['soft_timeout_wrapup'] = True
             if stage_dir is not None:
@@ -2553,18 +2541,9 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     receipt['session_log_error'] = str(exc)
             timed_out = failure is not None and failure.status == 'timeout'
             usages = [extract_cli_token_usage(prefix, out, err) for out, err, _, _ in outputs]
-            if prefix == 'agy' and len(usages) > 1:
-                # agy --conversation 续接返回的 result.usage 为全会话累计值，取各字段最大值避免主回合与收口重复叠加。
-                reported_items = [u for u in usages if u.get('usage_source') != 'unreported_by_cli']
-                reported = len(reported_items)
-                usage = {}
-                for k in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'total_tokens'):
-                    vals = [u[k] for u in reported_items if type(u.get(k)) is int]
-                    usage[k] = max(vals) if vals else None
-            else:
-                usage = _usage_summary([{'token_usage': u} for u in usages])
-                reported = usage.pop('reported_streams')
-                usage.pop('unreported_streams')
+            usage = _usage_summary([{'token_usage': u} for u in usages])
+            reported = usage.pop('reported_streams')
+            usage.pop('unreported_streams')
             if totals and not resume_id and (reported < len(outputs) or timed_out):
                 rollup = extract_cli_token_usage(prefix, json.dumps({'usage': totals}))
                 if not reported or (rollup['total_tokens'] or 0) >= (usage['total_tokens'] or 0):
@@ -2573,45 +2552,35 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             usage['usage_source'] = ('cli_partial_on_timeout' if partial else 'cli_reported') if reported else 'unreported_by_cli'
             receipt['token_usage'] = usage
             if failure is not None:
-                failure.details.update(partial_stdout='\n'.join(out for out, _, _, _ in outputs),
-                                       partial_stderr='\n'.join(err for _, err, _, _ in outputs))
+                partial_stderr = '\n'.join(err for _, err, _, _ in outputs)
+                failure.details.update(
+                    partial_stdout=_redact_runtime_secret('\n'.join(out for out, _, _, _ in outputs)),
+                    partial_stderr=_redact_runtime_secret(partial_stderr),
+                )
             if timed_out:
-                if (
+                agy_background_turn = (
                     prefix == 'agy'
-                    and not wrapup_stalled
-                    and (
-                        getattr(failure, 'details', {}).get('finished_reason') == 'print_timeout'
-                        or _is_agy_print_timeout_text(failure.details.get('partial_stderr') or '')
-                    )
-                    and 'with turn in progress' in (
-                        (failure.details.get('stderr') or '') + '\n' + (failure.details.get('partial_stderr') or '')
-                    ).lower()
-                ):
-                    wrapup_stalled = True
-                    wrapup_blocked_reason = 'agy_background_turn_in_progress'
+                    and (failure.details.get('finished_reason') == 'print_timeout'
+                         or _is_agy_print_timeout_text(partial_stderr))
+                    and 'with turn in progress' in ((failure.details.get('stderr') or '') + '\n' + partial_stderr).lower()
+                )
+                if agy_background_turn:
                     receipt['wrapup_stalled'] = True
                     failure.details['wrapup_stalled'] = True
                     failure.details['wrapup_status'] = 'skipped_background_turn_active'
                 sid = receipt['provider_session_id']
-                can_resume = bool(sid and (not isolated or (paths and not receipt.get('session_log_error'))))
-                if wrapup_stalled:
-                    can_resume = False
+                can_resume = bool(not agy_background_turn and sid
+                                  and (not isolated or (paths and not receipt.get('session_log_error'))))
                 salvage = dict(provider_session_id=sid, resumable=can_resume,
-                               actual_files_read=reads, changed_files_on_disk=None, last_messages=messages,
+                               actual_files_read=reads, changed_files_on_disk=None,
+                               last_messages=[_redact_runtime_secret(item) for item in messages],
                                reasoning_excerpt=[_redact_runtime_secret(item) for item in reasoning])
-                if wrapup_stalled:
-                    reason_code = wrapup_blocked_reason or 'agy_wrapup_stalled_without_model_turn'
-                    salvage['resume_blocked_reason'] = reason_code
-                    if reason_code == 'agy_background_turn_in_progress':
-                        salvage['resume_warning'] = (
-                            'agy 主回合触发 --print-timeout 时后台回合仍在执行且 CLI 未取消该回合，'
-                            '立即同会话续接将被阻塞卡死；已跳过收口并禁止继续 followup，请按分片缩减输入后新开会话。'
-                        )
-                    else:
-                        salvage['resume_warning'] = (
-                            'agy 收口续接超时且未进入模型推理（0 token 且无模型响应事件），'
-                            '原会话状态疑似异常或已锁死；禁止继续 followup，请按分片缩减输入后新开会话。'
-                        )
+                if agy_background_turn:
+                    salvage['resume_blocked_reason'] = 'agy_background_turn_in_progress'
+                    salvage['resume_warning'] = (
+                        'agy 主回合触发 --print-timeout 时后台回合仍在执行且 CLI 未取消该回合，'
+                        '同会话续接会继续阻塞。请缩减分片输入后新开会话。'
+                    )
                 receipt['timeout_salvage'] = failure.details['timeout_salvage'] = salvage
             if readonly and parsed is not None:
                 receipt['citation_audit'] = _citation_audit(parsed, target_dir, reads, inlined, stage_dir=stage_dir)
@@ -2666,6 +2635,58 @@ def read_agentignore_patterns(root):
 
 _FAST_SNAPSHOT_FILE_THRESHOLD = 500
 _FAST_SNAPSHOT_BYTES_THRESHOLD = 32 * 1024 * 1024
+_FAST_SNAPSHOT_DIRTY_HASH_LIMIT = 2 * 1024 * 1024
+
+
+class _FileSnapshot(dict):
+    """文件指纹映射。Git 元数据独立于路径键，供零改动核验使用。"""
+
+    git_state = None
+
+
+def _snapshot_git(root, *, include_dirty):
+    try:
+        root = root.resolve()
+        for git_root in (root, *root.parents):
+            marker = git_root / '.git'
+            if os.path.lexists(marker):
+                if _is_link(marker):
+                    return False, set()
+                break
+        else:
+            return None, set()
+
+        env = _clean_git_env()
+
+        def git(cwd, *args, check=True):
+            return subprocess.run(
+                ['git', '--no-optional-locks', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false',
+                 '-C', str(cwd), *args],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=check,
+            )
+
+        head = git(git_root, 'rev-parse', '--verify', '--quiet', 'HEAD', check=False)
+        if head.returncode and (head.returncode != 1 or head.stderr):
+            return False, set()
+        index = git(git_root, 'ls-files', '--stage', '-v', '-z').stdout
+        git_state = (head.stdout.strip(), hashlib.sha256(index).hexdigest())
+        dirty = set()
+        if include_dirty:
+            prefix = root.relative_to(git_root).as_posix() + '/' if root != git_root else ''
+            if os.name == 'nt':
+                prefix = prefix.casefold()
+            status = git(root, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--', '.')
+            for entry in status.stdout.split(b'\0'):
+                if not entry:
+                    continue
+                path = os.fsdecode(entry[3:])
+                if os.name == 'nt':
+                    path = path.casefold()
+                if path.startswith(prefix):
+                    dirty.add(path[len(prefix):])
+        return git_state, dirty
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False, set()
 
 
 def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=None):
@@ -2688,7 +2709,7 @@ def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=No
         raise HarnessError(f'无法遍历目录 {location}: {exc}', snapshot_path=location) from exc
 
     try:
-        result = {'.': 'directory:' + str(stat.S_IMODE(root.stat().st_mode))}
+        result = _FileSnapshot({'.': 'directory:' + str(stat.S_IMODE(root.stat().st_mode))})
     except OSError as exc:
         raise HarnessError(f'无法核对目标目录: {exc}', snapshot_path='.') from exc
     regular_files = []
@@ -2729,18 +2750,20 @@ def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=No
         if fast_stat is not None
         else (len(regular_files) > _FAST_SNAPSHOT_FILE_THRESHOLD or total_regular_bytes > _FAST_SNAPSHOT_BYTES_THRESHOLD)
     )
+    result.git_state, dirty = _snapshot_git(root, include_dirty=use_fast_stat)
     for rel, path, st in regular_files:
+        mode = stat.S_IMODE(st.st_mode)
         if use_fast_stat:
-            result[rel] = f'stat:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{stat.S_IMODE(st.st_mode)}'
-        else:
-            try:
-                digest = hashlib.sha256()
-                with path.open('rb') as stream:
-                    for block in iter(lambda: stream.read(1024 * 1024), b''):
-                        digest.update(block)
-                result[rel] = digest.hexdigest() + ':' + str(stat.S_IMODE(st.st_mode))
-            except OSError as exc:
-                raise HarnessError(f'无法核对文件 {rel}: {exc}', snapshot_path=rel) from exc
+            result[rel] = f'stat:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{mode}'
+            key = rel.casefold() if os.name == 'nt' else rel
+            if st.st_size > _FAST_SNAPSHOT_DIRTY_HASH_LIMIT or key not in dirty:
+                continue
+        try:
+            with path.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        except OSError as exc:
+            raise HarnessError(f'无法核对文件 {rel}: {exc}', snapshot_path=rel) from exc
+        result[rel] = f'{result[rel]}:{digest}' if use_fast_stat else f'{digest}:{mode}'
     return result
 
 
@@ -2792,7 +2815,7 @@ def _expand_globstar_variants(pat):
     return variants
 
 
-def _scope_matches(path, scopes, casefold=False):
+def _scope_matches(path, scopes, casefold=False, *, file_only_scopes=None):
     def key(value):
         return value.casefold() if (casefold or os.name == 'nt') else value
 
@@ -2804,7 +2827,9 @@ def _scope_matches(path, scopes, casefold=False):
             return True
         if pat.endswith('/*') and target == pat[:-2]:
             return True
-        if not any(ch in pattern for ch in '*?[]') and target.startswith(pat + '/'):
+        if (not any(ch in pattern for ch in '*?[]')
+                and not (file_only_scopes and pat in file_only_scopes)
+                and target.startswith(pat + '/')):
             return True
     return False
 
@@ -2816,46 +2841,38 @@ def _scope_subset_of(req_scopes, allowed_scopes, target_root=None):
         return True
     if not reqs or not allows:
         return False
-    root_path = Path(target_root).expanduser().resolve() if target_root is not None else None
+    root_path = Path(target_root) if target_root is not None else None
 
     def key(value):
         return value.casefold() if os.name == 'nt' else value
+
+    def existing_type(pattern):
+        if root_path is None:
+            return None
+        path = root_path
+        try:
+            for part in pattern.split('/'):
+                path /= part
+                attrs = path.lstat()
+                if _is_link(path, st=attrs):
+                    return None
+        except OSError:
+            return None
+        return stat.S_IFMT(attrs.st_mode)
 
     def single_covered(req_pat, allow_pat):
         rk, ak = key(req_pat), key(allow_pat)
         if rk == ak or ak in ('*', '**'):
             return True
-        # Subtree wildcard or directory prefix on allow_pat
-        subtree_prefix = None
         if not any(ch in allow_pat for ch in '*?[]'):
-            allow_is_existing_file = bool(root_path is not None and (root_path / allow_pat).is_file())
-            if not allow_is_existing_file:
-                subtree_prefix = ak
-        elif ak.endswith('/*') and not any(ch in allow_pat[:-2] for ch in '*?[]'):
-            subtree_prefix = ak[:-2]
-        elif ak.endswith('/**') and not any(ch in allow_pat[:-3] for ch in '*?[]'):
-            subtree_prefix = ak[:-3]
-        if subtree_prefix is not None:
-            return rk == subtree_prefix or rk.startswith(subtree_prefix + '/')
-        # Concrete file path on req_pat against glob allow_pat
-        if not any(ch in req_pat for ch in '*?[]'):
-            if root_path is not None and (root_path / req_pat).is_dir():
-                return False
-            return _scope_matches(req_pat, [allow_pat])
-        if '[' in req_pat or '[' in allow_pat:
-            return False
-        s1 = 'zzprobe0'
-        s2 = 'qqprobe9'
-        while s1 in ak or s1 in rk:
-            s1 += 'x'
-        while s2 in ak or s2 in rk:
-            s2 += 'y'
-        for star_sub, q_sub in ((s1, '0'), (s2 + '/nested', '9'), (s1 + '_' + s2, 'z')):
-            probe = re.sub(r'\*{2,}', star_sub, req_pat)
-            probe = probe.replace('*', star_sub).replace('?', q_sub)
-            if not _scope_matches(probe, [allow_pat]):
-                return False
-        return True
+            return rk.startswith(ak + '/') and existing_type(allow_pat) == stat.S_IFDIR
+        subtree, _, tail = ak.rpartition('/')
+        if tail in ('*', '**') and not any(ch in subtree for ch in '*?[]'):
+            return rk == subtree or rk.startswith(subtree + '/')
+        # 仅以现存普通文件匹配复合通配符。目录和缺失路径都可能产生子路径。
+        return (not any(ch in req_pat for ch in '*?[]')
+                and existing_type(req_pat) == stat.S_IFREG
+                and _scope_matches(req_pat, [allow_pat]))
 
     return all(any(single_covered(r, a) for a in allows) for r in reqs)
 
@@ -2884,23 +2901,41 @@ def _snapshot_ignore_dirs_for(scopes=(), *, include_build=False):
     return ignored
 
 
-def _changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None):
+def _changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None, check_git=False):
     before_uses_stat = any(
         isinstance(val, str) and val.startswith('stat:')
         for key, val in (before or {}).items()
         if key != '.' and not key.endswith('/')
     )
     after = snapshot_files(root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, fast_stat=before_uses_stat)
+    if check_git:
+        previous_git_state = getattr(before, 'git_state', None)
+        if previous_git_state is False or previous_git_state != getattr(after, 'git_state', None):
+            raise HarnessError('工作区 Git HEAD 或索引发生变化或无法核对')
     changes = changed_files(before, after)
-    violations = changes if readonly else [path for path in changes if scopes and not _scope_matches(path, scopes)]
+    if readonly or not scopes:
+        violations = changes if readonly else []
+    else:
+        before_files = {
+            (k.casefold() if os.name == 'nt' else k)
+            for k in (before or {})
+            if k != '.' and not k.endswith('/')
+        }
+        before_dirs = {
+            (k[:-1].casefold() if os.name == 'nt' else k[:-1])
+            for k in (before or {})
+            if k != '.' and k.endswith('/')
+        }
+        file_only_scopes = before_files - before_dirs
+        violations = [path for path in changes if not _scope_matches(path, scopes, file_only_scopes=file_only_scopes)]
     return {'changed_files': changes, 'scope_violations': violations, 'scope_check': 'post_execution_snapshot',
             'scope_notice': '需使用独立任务目录，快照无法区分并发写入来源，检查不自动回滚。'}
 
 
-def _safe_changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None):
+def _safe_changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None, check_git=False):
     try:
         report = _changes_report(
-            before, root, scopes, readonly, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns
+            before, root, scopes, readonly, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, check_git=check_git
         )
         report['scope_verified'] = True
         return report
@@ -2918,7 +2953,9 @@ def _safe_changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ig
 def _workspace_unchanged(before, root, ignore_dirs=None, ignore_patterns=None):
     if before is None:
         return False
-    scope = _safe_changes_report(before, root, [], True, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+    scope = _safe_changes_report(
+        before, root, [], True, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, check_git=True,
+    )
     return scope['scope_verified'] and not scope['changed_files']
 
 

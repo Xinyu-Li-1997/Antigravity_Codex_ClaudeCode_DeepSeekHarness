@@ -142,9 +142,10 @@ def _deep_merge_local_overlay(base, overlay):
     for k, v in overlay.items():
         if k == 'schema_version':
             continue
+        if (k in ('runtime_tunables', 'loop_guards', 'hook_safety')
+                and isinstance(merged.get(k), dict) and not isinstance(v, dict)):
+            continue
         if k == 'hook_safety' and isinstance(merged.get(k), dict):
-            if not isinstance(v, dict):
-                continue
             sub = _deep_merge_local_overlay(merged[k], v)
             base_hs = base.get('hook_safety') if isinstance(base.get('hook_safety'), dict) else {}
             for bound_k, floor_val in (('wall_timeout_sec', 3), ('max_rss_mib', 256)):
@@ -165,13 +166,16 @@ def _deep_merge_local_overlay(base, overlay):
 
 def _fleet_profile_local_path(profile_path):
     env_local = os.environ.get('CAE_FLEET_PROFILE_LOCAL', '').strip()
-    if env_local:
-        cand = Path(env_local).expanduser().resolve()
-        return cand if (cand.is_file() and not _is_link(cand)) else None
-    if os.environ.get('CAE_FLEET_PROFILE', '').strip():
+    if not env_local and os.environ.get('CAE_FLEET_PROFILE', '').strip():
         return None
-    sibling = profile_path.with_name('fleet_profile.local.json')
-    return sibling if (sibling.is_file() and not _is_link(sibling)) else None
+    try:
+        path = Path(env_local).expanduser() if env_local else profile_path.with_name('fleet_profile.local.json')
+        path = path.absolute()
+        if any(_is_link(part) for part in (*reversed(path.parents), path)):
+            return None
+        return path.resolve(strict=True) if path.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _fleet_profile():

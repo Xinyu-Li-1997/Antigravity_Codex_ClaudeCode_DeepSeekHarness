@@ -55,11 +55,14 @@ def _read_plan_collect_files(root_path, *, explicit_files=None, include_dirs=Non
                 skipped.append({'file': rel_posix, 'reason': 'binary_file'})
                 return
             line_count = 0
+            last_byte = b''
             with open(resolved, 'rb') as fh:
                 for chunk in iter(lambda: fh.read(65536), b''):
                     line_count += chunk.count(b'\n')
+                    if chunk:
+                        last_byte = chunk[-1:]
             if raw_bytes > 0:
-                line_count = max(1, line_count + (0 if sample.endswith(b'\n') and raw_bytes <= 8192 else 1))
+                line_count = max(1, line_count + (0 if last_byte == b'\n' else 1))
             records.append({
                 'rel_path': rel_posix,
                 'bytes': raw_bytes,
@@ -288,12 +291,19 @@ def _build_read_plan_dependency_order(root_path, records):
     return ordered_records, edges
 
 
-def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode, *, clean_room=False):
+def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode, *, clean_room=False, isolation=''):
     """离线解析读前评估的目标执行引擎与各自安全窗口、内联上限和单端并发上限。"""
     hd = _headless_tunables()
     fallback_budget = _positive_int(hd.get('unlisted_window_fallback_tokens')) or 120_000
     worker_caps = hd.get('batch_max_workers_per_backend') or {}
-    candidate_order = ('codex', 'dsh', 'claude') if clean_room else ('codex', 'dsh', 'agy', 'claude')
+    eff_iso = _normalize_isolation(isolation, clean_room=bool(clean_room))
+    is_clean_room = eff_iso == 'clean_room'
+    if eff_iso == 'hooks_only':
+        candidate_order = ('codex', 'claude')
+    elif is_clean_room:
+        candidate_order = ('codex', 'dsh', 'claude')
+    else:
+        candidate_order = ('codex', 'dsh', 'agy', 'claude')
     specs = []
     if raw_engines:
         for item in raw_engines:
@@ -307,8 +317,10 @@ def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode,
             specs = [f'{ready[0]}:@review', f'{ready[1]}:@review']
         elif ready:
             specs = [f'{ready[0]}:@review']
-        elif clean_room:
+        elif is_clean_room:
             raise HarnessError('read-plan --clean-room 仅支持 codex、claude 或 dsh，当前无可用兼容后端')
+        elif eff_iso == 'hooks_only':
+            raise HarnessError('read-plan --isolation hooks_only 仅支持 codex 或 claude，当前无可用兼容后端')
         else:
             specs = ['codex:default']
 
@@ -317,19 +329,19 @@ def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode,
     for raw_spec in specs:
         try:
             chosen = (
-                choose_engine(backends, caller, raw_spec, isolation='clean_room' if clean_room else '')
+                choose_engine(backends, caller, raw_spec, isolation=eff_iso)
                 if raw_spec.startswith('role:')
                 else raw_spec
             )
         except HarnessError:
-            if clean_room and raw_spec.startswith('role:'):
+            if eff_iso and raw_spec.startswith('role:'):
                 raise
             chosen = raw_spec
         prefix, _ = _engine_parts(chosen)
         if prefix not in backends:
             raise HarnessError(f'read-plan 遇到未知后端引擎规格: {raw_spec}')
-        if clean_room and prefix not in ('codex', 'claude', 'dsh'):
-            raise HarnessError(f'read-plan --clean-room 不支持后端 {prefix}（仅限 codex、claude 或 dsh）')
+        if eff_iso:
+            _validate_isolation(prefix, eff_iso, readonly=True)
         try:
             prof = resolve_execution_profile(backends, chosen, 'high', kind='review')
             cap = prof.get('capacity') or {}
@@ -379,6 +391,7 @@ def build_read_plan(
     include_dirs=None,
     focus='',
     clean_room=False,
+    isolation='',
 ):
     """纯离线读前尺寸评估与保守层级分片规划（双口径硬约束 + 超大单文件行段切分 + 跨端波次编排）。"""
     root_path = Path(target_root).expanduser().resolve()
@@ -400,9 +413,10 @@ def build_read_plan(
     except (TypeError, ValueError):
         conservative_ratio = _READ_PLAN_DEFAULT_CONSERVATIVE_RATIO
 
-    resolved_backends = backends if backends is not None else discover_backends(refresh_model_cache=False)
+    eff_iso = _normalize_isolation(isolation, clean_room=bool(clean_room))
+    resolved_backends = backends if backends is not None else probe_backends(refresh_model_cache=False)
     engine_profiles = _resolve_read_plan_engines(
-        resolved_backends, caller, engines, cross_client_mode, clean_room=bool(clean_room)
+        resolved_backends, caller, engines, cross_client_mode, clean_room=(eff_iso == 'clean_room'), isolation=eff_iso
     )
 
     min_input_budget = min(ep['input_budget_tokens'] for ep in engine_profiles)
@@ -659,44 +673,26 @@ def build_read_plan(
                     '_read_plan_line_ranges': sh['line_ranges'],
                 }
                 if sh['line_ranges']:
-                    stream_entry['file_line_ranges'] = {
-                        str(lr['file']): [int(lr['line_start']), int(lr['line_end'])]
-                        for lr in sh['line_ranges']
-                        if isinstance(lr, dict) and lr.get('file')
-                    }
-                if clean_room:
-                    stream_entry['isolation'] = 'clean_room'
-                    stream_entry['clean_room'] = True
+                    merged_ranges = {}
+                    for lr in sh['line_ranges']:
+                        if not (isinstance(lr, dict) and lr.get('file')):
+                            continue
+                        fk = str(lr['file'])
+                        ls, le = int(lr['line_start']), int(lr['line_end'])
+                        if fk in merged_ranges:
+                            merged_ranges[fk] = [min(merged_ranges[fk][0], ls), max(merged_ranges[fk][1], le)]
+                        else:
+                            merged_ranges[fk] = [ls, le]
+                    if merged_ranges:
+                        stream_entry['file_line_ranges'] = merged_ranges
+                if eff_iso:
+                    stream_entry['isolation'] = eff_iso
+                    if eff_iso == 'clean_room':
+                        stream_entry['clean_room'] = True
                 spec_streams.append(stream_entry)
                 stream_seq += 1
             else:
                 next_remaining.append((sh, ep))
-        if not placed_any:
-            # 极端保底：强行放置一条防死循环
-            sh, ep = next_remaining.pop(0)
-            fallback_entry = {
-                'stream_id': f'R{wave_num}_S{stream_seq}',
-                'wave': wave_num,
-                'channel': 'cae_harness_headless',
-                'kind': 'review',
-                'engine': ep['engine'],
-                'target': str(root_path),
-                'files': list(sh['files']),
-                'subtask': f"分片 P{sh['shard_id']} 只读核对。",
-                '_read_plan_shard_id': sh['shard_id'],
-                '_read_plan_line_ranges': sh['line_ranges'],
-            }
-            if sh['line_ranges']:
-                fallback_entry['file_line_ranges'] = {
-                    str(lr['file']): [int(lr['line_start']), int(lr['line_end'])]
-                    for lr in sh['line_ranges']
-                    if isinstance(lr, dict) and lr.get('file')
-                }
-            if clean_room:
-                fallback_entry['isolation'] = 'clean_room'
-                fallback_entry['clean_room'] = True
-            spec_streams.append(fallback_entry)
-            stream_seq += 1
         remaining_items = next_remaining
         wave_num += 1
 
@@ -705,10 +701,11 @@ def build_read_plan(
     total_inlined_bytes = sum(r['inlined_bytes'] for r in all_records)
     total_tokens = sum(r['tokens'] for r in all_records)
 
-    # 配套显式义务列表（每个计划文件一条 read 义务 + 存在跨端或跨片边时补一条 final_audit 义务）
+    # 配套显式义务列表（anchor_reference_only 模式下共享材料未分配至各分片信封，不计入必读义务分母）
+    assigned_records = target_records if shared_mode == 'anchor_reference_only' else all_records
     planned_obligations = [
         {'id': f'READ-{idx}', 'kind': 'read', 'target': r['rel_path']}
-        for idx, r in enumerate(all_records, 1)
+        for idx, r in enumerate(assigned_records, 1)
     ]
     if len(engine_profiles) >= 2 or cross_shard_edges:
         planned_obligations.append({'id': 'AUDIT-CROSS', 'kind': 'final_audit', 'target': ''})
@@ -772,7 +769,7 @@ def build_read_plan(
             'scan_truncated': scan_truncated,
         },
         'shared_files': [r['rel_path'] for r in shared_records],
-        'planned_files': [r['rel_path'] for r in all_records],
+        'planned_files': [r['rel_path'] for r in assigned_records],
         'oversized_splits': oversized_splits,
         'shards': [
             {k: v for k, v in sh.items() if k != 'units'}
@@ -919,6 +916,7 @@ def cmd_read_plan(args):
         include_dirs=getattr(args, 'include_dirs', None) or None,
         focus=getattr(args, 'focus', '') or '',
         clean_room=bool(getattr(args, 'clean_room', False)),
+        isolation=getattr(args, 'isolation', '') or '',
     )
     plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
     rp_dir = plan_dir / 'read_plans'
@@ -1114,6 +1112,22 @@ def _extract_cross_check_streams(receipt_obj, root_path):
                 'stream_status': st_status,
             })
 
+        raw_ranges = st.get('file_line_ranges') or inv.get('file_line_ranges')
+        norm_ranges = {}
+        if isinstance(raw_ranges, dict):
+            for rk, rv in raw_ranges.items():
+                if isinstance(rv, (list, tuple)) and len(rv) == 2:
+                    try:
+                        ls_r, le_r = int(rv[0]), int(rv[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if ls_r > 0 and le_r >= ls_r:
+                        try:
+                            nrel = _normalize_rel_file(str(rk), root_path)
+                        except HarnessError:
+                            nrel = str(rk).replace('\\', '/').lstrip('./')
+                        norm_ranges[nrel] = (ls_r, le_r)
+
         out.append({
             'stream_id': sid,
             'engine': eng,
@@ -1124,6 +1138,7 @@ def _extract_cross_check_streams(receipt_obj, root_path):
             'planned_files': planned,
             'delivered_files': delivered,
             'self_reported_read_files': self_read,
+            'file_line_ranges': norm_ranges,
             'citation_gap_count': len(missing_cited) + len(unopened_cited) + len(out_of_range),
             'findings': norm_findings,
         })
@@ -1152,10 +1167,11 @@ def build_cross_check_report(
     for rec in (receipts or []):
         all_streams.extend(_extract_cross_check_streams(rec, root_path))
 
-    # 1. 构建分母（计划文件 × 期望执行端）
+    # 1. 构建分母（计划文件 × 期望执行端，含超大文件期望行段）
     expected_engines = []
     engine_prefix_map = {}
     planned_file_engines = {}  # file -> set(expected_engines) from read_plan
+    planned_file_ranges = {}  # (file, engine) -> list[(line_start, line_end)]
     denominator_files = []
 
     def _add_eng(eng_str):
@@ -1182,6 +1198,17 @@ def build_cross_check_report(
             for rel in _normalize_reconcile_paths(sh.get('files') or [], root_path):
                 _add_file(rel)
                 planned_file_engines.setdefault(rel, set()).update(sh_engs)
+            for lr in sh.get('line_ranges') or []:
+                if not isinstance(lr, dict) or not lr.get('file'):
+                    continue
+                try:
+                    ls_r, le_r = int(lr['line_start']), int(lr['line_end'])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if ls_r > 0 and le_r >= ls_r:
+                    nrel = _normalize_rel_file(str(lr['file']), root_path)
+                    for e in sh_engs:
+                        planned_file_ranges.setdefault((nrel, e), []).append((ls_r, le_r))
         shared_rels = _normalize_reconcile_paths(read_plan.get('shared_files') or [], root_path)
         if shared_rels and (read_plan.get('budget') or {}).get('shared_mode') == 'inlined_per_shard':
             for rel in shared_rels:
@@ -1220,6 +1247,26 @@ def build_cross_check_report(
     missing_envelope_cells = []
     reported_only_cells = []
 
+    def _ranges_covered(req_ranges, ok_deliv_streams, rel):
+        if not req_ranges:
+            return True
+        if not ok_deliv_streams:
+            return False
+        delivered_spans = []
+        for st in ok_deliv_streams:
+            fr = (st.get('file_line_ranges') or {}).get(rel)
+            if fr is None:
+                return True
+            delivered_spans.append((int(fr[0]), int(fr[1])))
+        delivered_spans.sort()
+        merged = []
+        for s_lo, s_hi in delivered_spans:
+            if merged and s_lo <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], s_hi))
+            else:
+                merged.append((s_lo, s_hi))
+        return all(any(cs <= rs and ce >= re for cs, ce in merged) for rs, re in req_ranges)
+
     for rel in denominator_files:
         row_map = {}
         delivered_engs = []
@@ -1228,23 +1275,29 @@ def build_cross_check_report(
             eng_streams = [st for st in all_streams if st['engine'] == eng]
             assigned_streams = [st for st in eng_streams if rel in st['planned_files'] or rel in st['delivered_files'] or rel in st['self_reported_read_files']]
             planned_streams = [st for st in eng_streams if rel in st['planned_files']]
-            ok_delivered = any(st['succeeded'] and rel in st['delivered_files'] for st in eng_streams)
+            ok_deliv_streams = [st for st in eng_streams if st['succeeded'] and rel in st['delivered_files']]
+            ok_delivered = bool(ok_deliv_streams)
             ok_reported = any(st['succeeded'] and rel in st['self_reported_read_files'] for st in eng_streams)
             any_failed = any((not st['succeeded']) and (rel in st['planned_files']) for st in eng_streams)
             all_planned_delivered = (
                 bool(planned_streams)
                 and all(st['succeeded'] and rel in st['delivered_files'] for st in planned_streams)
             )
+            req_ranges = planned_file_ranges.get((rel, eng))
+            ranges_ok = _ranges_covered(req_ranges, ok_deliv_streams, rel)
             if any_failed:
                 cell = 'failed_or_timeout'
                 failed_item = {'file': rel, 'engine': eng}
                 if ok_delivered:
                     failed_item['partial_delivered'] = True
                 failed_or_timeout_cells.append(failed_item)
-            elif ok_delivered and (all_planned_delivered or not planned_streams):
+            elif ok_delivered and (all_planned_delivered or not planned_streams) and ranges_ok:
                 cell = 'delivered'
                 delivered_engs.append(eng)
                 delivered_clients.add(engine_prefix_map.get(eng, eng))
+            elif ok_delivered and not ranges_ok:
+                cell = 'missing_from_envelope'
+                missing_envelope_cells.append({'file': rel, 'engine': eng, 'partial_line_range_only': True})
             elif ok_reported and not planned_streams:
                 cell = 'reported_only'
                 reported_only_cells.append({'file': rel, 'engine': eng})

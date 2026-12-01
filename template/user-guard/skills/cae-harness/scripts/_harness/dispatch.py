@@ -37,10 +37,11 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
     status = 'verification_failed'
     last_error = ''
     scope_failure = {}
+    fast_stat = None
 
     def checked_snapshot(phase, round_number=None):
         try:
-            return snapshot_files(target_dir, ignore_dirs=ignored, ignore_patterns=ignore_patterns)
+            return snapshot_files(target_dir, ignore_dirs=ignored, ignore_patterns=ignore_patterns, fast_stat=fast_stat)
         except (HarnessError, OSError) as exc:
             scope_failure.update(scope_error_phase=phase, scope_error=str(exc))
             if round_number is not None:
@@ -51,6 +52,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             return None
 
     initial = checked_snapshot('preflight')
+    fast_stat = any(isinstance(value, str) and value.startswith('stat:') for value in (initial or {}).values())
     rounds = range(1, max_rounds + 1) if initial is not None else ()
     for number in rounds:
         before_worker = initial if number == 1 else checked_snapshot('pre_worker', number)
@@ -2885,135 +2887,6 @@ def cmd_plan(args):
                 profile_fields = ('spec', 'model', 'reasoning_effort', 'cli_effort')
                 expected_profiles = [{key: stream.get('execution_profile', {}).get(key) for key in profile_fields}
                                      for stream in candidate_streams]
-                # 微调的预期值先按用户指定引擎和挡位计算；第二道门仍负责检查可用性和漂移。
-                if args.approve_ticket and args.override_json:
-                    for orig_stream, stream, core, profile_core in zip(orig_streams, candidate_streams, expected, expected_profiles):
-                        override = overrides.get(stream['stream_id'], {})
-                        if not (set(override) & {'engine', 'tier'}):
-                            continue
-                        if stream.get('channel', 'cae_harness_headless') != 'cae_harness_headless':
-                            if 'tier' in override:
-                                sub_sample = stream.get('subtask', '')
-                                tier, tier_reason = select_task_tier(
-                                    stream['tier'], stream['kind'],
-                                    '' if sub_sample == args.user_prompt else sub_sample,
-                                    stream.get('file_count', 1), stream.get('estimated_tokens', 0),
-                                )
-                                core['tier'] = tier
-                                if (stream.get('channel') == 'native_swarm'
-                                        and not stream.get('requested_model')
-                                        and not _extract_prompt_model_hint(args.user_prompt)):
-                                    caller_p = resolve_caller(stream.get('caller') or args.caller)
-                                    p_prefix = 'agy' if caller_p == 'antigravity' else caller_p
-                                    eff_swarm_tier = (
-                                        '' if stream['tier'] == 'auto'
-                                        and not tier_reason.startswith(('user_description_', 'economy_'))
-                                        else tier
-                                    )
-                                    p_info = backends.get(p_prefix, {})
-                                    p_inh, _, _, _ = _native_plan_model(
-                                        p_prefix, p_info, 'inherit',
-                                        agent_type=stream.get('agent_type') or getattr(args, 'agent_type', '') or 'self',
-                                    )
-                                    sm, _, st = _native_swarm_worker_model(
-                                        p_prefix, p_info, stream['kind'], eff_swarm_tier,
-                                        parent_model=p_inh or '',
-                                    )
-                                    if sm:
-                                        core['model'] = sm
-                                        core['engine'] = p_prefix + ':' + sm
-                                        core['tier'] = st or tier
-                                        profile_core['model'] = sm
-                                        profile_core['spec'] = p_prefix + ':' + sm
-                            continue
-                        locked_model_target = False
-                        if 'engine' in override:
-                            sub_clean = stream.get('subtask', '') if not _extract_prompt_model_hint(stream.get('subtask', '')) else ''
-                            ov_iso = _normalize_isolation(
-                                stream.get('isolation', orig_stream.get('isolation', getattr(args, 'isolation', ''))),
-                                clean_room=bool(stream.get('clean_room', orig_stream.get('clean_room', getattr(args, 'clean_room', False)))),
-                            )
-                            ov_auto_iso = ov_iso if str(stream.get('requested_engine') or '').startswith('role:') else ''
-                            engine = choose_engine(backends, args.caller, stream['requested_engine'], sub_clean, '',
-                                                   ignore_cooldown=getattr(args, 'retry_quota', False),
-                                                   isolation=ov_auto_iso)
-                            locked_model_target = True
-                        else:
-                            orig_prefix = _engine_parts(orig_stream['engine'])[0]
-                            orig_model = orig_stream.get('model') or ''
-                            orig_tier = orig_stream.get('tier') or 'max'
-                            orig_prof_src = (orig_stream.get('execution_profile') or {}).get('profile_source')
-                            orig_check_text = args.user_prompt or orig_stream.get('subtask', '')
-                            if orig_prof_src and orig_prof_src != 'prompt_fuzzy_model' and _extract_prompt_model_hint(orig_check_text):
-                                orig_check_text = orig_stream.get('subtask', '') if not _extract_prompt_model_hint(orig_stream.get('subtask', '')) else ''
-                            still_current = False
-                            if orig_model:
-                                try:
-                                    orig_check = resolve_execution_profile(
-                                        backends, orig_stream['engine'], orig_tier, orig_check_text,
-                                        orig_stream['kind'], estimated_tokens=orig_stream.get('estimated_tokens', 0),
-                                    )
-                                    still_current = (
-                                        not orig_check.get('execution_blocked_reason')
-                                        and orig_check.get('model') == orig_model
-                                    )
-                                except HarnessError:
-                                    still_current = False
-                            if not still_current:
-                                sub_sample = stream.get('subtask', '')
-                                tier, _ = select_task_tier(
-                                    stream['tier'], stream['kind'],
-                                    '' if sub_sample == args.user_prompt else sub_sample,
-                                    stream.get('file_count', 1), stream.get('estimated_tokens', 0), engine=orig_stream['engine'],
-                                )
-                                core['tier'] = tier
-                                continue
-                            cand_family = _agy_slug_tier(orig_model)[0] if orig_prefix == 'agy' else ''
-                            if cand_family and any(
-                                _agy_slug_tier(m.get('slug'))[0] == cand_family
-                                for m in backends.get('agy', {}).get('models', [])
-                            ):
-                                engine = f'agy:{cand_family}'
-                            else:
-                                # 只改挡位且未发生目录漂移时锁定原具体模型并同步更新 core。
-                                engine = orig_prefix + ':' + (orig_model or 'default')
-                            locked_model_target = True
-                        if 'tier' in override:
-                            sub_sample = stream.get('subtask', '')
-                            tier, _ = select_task_tier(
-                                stream['tier'], stream['kind'],
-                                '' if sub_sample == args.user_prompt else sub_sample,
-                                stream.get('file_count', 1), stream.get('estimated_tokens', 0), engine=engine,
-                            )
-                        else:
-                            eff_user_tier = '' if 'engine' in override else args.user_prompt
-                            eff_sub_tier = (
-                                (stream.get('subtask', '') if not _extract_prompt_model_hint(stream.get('subtask', '')) else '')
-                                if 'engine' in override else stream.get('subtask', '')
-                            )
-                            tier, _ = _resolve_effective_tier(stream['tier'], stream['kind'], eff_user_tier, eff_sub_tier, engine)
-                        prof_text = (
-                            (stream.get('subtask', '') if not _extract_prompt_model_hint(stream.get('subtask', '')) else '')
-                            if locked_model_target
-                            else (args.user_prompt or stream.get('subtask', ''))
-                        )
-                        profile = resolve_execution_profile(
-                            backends, engine, tier, prof_text, stream['kind'],
-                            estimated_tokens=stream.get('estimated_tokens', 0),
-                        )
-                        _require_execution_profile(profile)
-                        ov_prefix, _ = _engine_parts(engine)
-                        ov_quota = inspect_backend_quota_and_availability(
-                            ov_prefix, backends[ov_prefix], profile['model'],
-                            redact_usage=getattr(args, 'redact', False),
-                            ignore_cooldown=getattr(args, 'retry_quota', False),
-                        )
-                        core.update(engine=engine, model=profile['model'], tier=profile['tier'],
-                                    context_window=profile['capacity']['selected_window_tokens'],
-                                    currently_available=ov_quota['currently_available'],
-                                    unavailable_reason=ov_quota['unavailable_reason'],
-                                    quota_exceeded=ov_quota['quota_exceeded'])
-                        profile_core.update({key: profile.get(key) for key in profile_fields})
                 has_engine_override = any(isinstance(ov, dict) and 'engine' in ov for ov in overrides.values())
                 try:
                     streams, switched = _resolve_plan_streams(args, candidate_streams, backends)
@@ -3034,37 +2907,43 @@ def cmd_plan(args):
                            for stream, core in zip(streams, orig_expected)):
                         raise
                     switched = True
-                drift = switched or any(any(stream.get(key) != value for key, value in core.items())
-                                        for stream, core in zip(streams, expected)) or any(
-                    any(stream.get('execution_profile', {}).get(key) != value for key, value in core.items())
-                    for stream, core in zip(streams, expected_profiles))
-                if args.approve_ticket and drift:
-                    if ticket.get('status') == 'APPROVED' and not forced:
-                        unavail_streams = [stream for stream in streams if not stream.get('currently_available')]
-                        if unavail_streams:
-                            unavail_desc = '；'.join(
-                                f"{s.get('stream_id', '?')}[{s.get('channel', 'cae_harness_headless')}]"
-                                f"({s.get('unavailable_reason') or 'unavailable'})"
-                                for s in unavail_streams
-                            )
-                            raise HarnessError(
-                                f'二次检查门拒绝批准不可用的工作流：{unavail_desc}',
-                                'quota_exhausted' if any(s.get('quota_exceeded') for s in unavail_streams) else 'failed',
-                                unavailable_streams=[
-                                    {
-                                        'stream_id': s.get('stream_id'),
-                                        'channel': s.get('channel', 'cae_harness_headless'),
-                                        'client': s.get('client'),
-                                        'unavailable_reason': s.get('unavailable_reason'),
-                                    }
-                                    for s in unavail_streams
-                                ],
-                            )
-                        raise HarnessError('已批准票据在通道漂移时不可静默降级为待决状态，如需重置请传 --force', 'ticket_invalid')
-                    ticket.update(streams=streams, status='PENDING', is_heavy=_is_heavy_streams(streams, switched))
-                    _save_plan(ticket, plan_dir)
-                    raise HarnessError('确认期间通道可用性或选路发生变化，已更新确认单，请重新向用户展示确认', 'ticket_changed')
+
+                def _stream_drifted(orig_s, new_s, core, pcore):
+                    ov = overrides.get(orig_s['stream_id'], {}) if (args.approve_ticket and args.override_json) else {}
+                    if not (set(ov) & {'engine', 'tier'}):
+                        return (
+                            any(new_s.get(key) != val for key, val in core.items())
+                            or any(new_s.get('execution_profile', {}).get(key) != val for key, val in pcore.items())
+                        )
+                    if 'engine' in ov:
+                        return False
+                    # 仅微调 tier：由 _resolve_plan_streams 单源解析；检查通道/可用性及原模型或同族是否外部漂移。
+                    if any(new_s.get(k) != orig_s.get(k) for k in ('channel', 'currently_available', 'unavailable_reason', 'quota_exceeded')):
+                        return True
+                    if orig_s.get('channel', 'cae_harness_headless') != 'cae_harness_headless':
+                        return new_s.get('client') != orig_s.get('client')
+                    orig_prefix = _engine_parts(orig_s['engine'])[0]
+                    new_prefix = _engine_parts(new_s['engine'])[0]
+                    if new_prefix != orig_prefix:
+                        return True
+                    orig_model = orig_s.get('model') or ''
+                    new_model = new_s.get('model') or ''
+                    if orig_prefix == 'agy' and orig_model and new_model:
+                        orig_fam = _agy_slug_tier(orig_model)[0]
+                        new_fam = _agy_slug_tier(new_model)[0]
+                        if orig_fam and orig_fam == new_fam:
+                            return False
+                    return bool(orig_model and new_model != orig_model)
+
+                drift = switched or any(
+                    _stream_drifted(orig_s, new_s, core, pcore)
+                    for orig_s, new_s, core, pcore in zip(orig_streams, streams, expected, expected_profiles)
+                )
                 if args.approve_ticket:
+                    if drift and (ticket.get('status') != 'APPROVED' or forced):
+                        ticket.update(streams=streams, status='PENDING', is_heavy=_is_heavy_streams(streams, switched))
+                        _save_plan(ticket, plan_dir)
+                        raise HarnessError('确认期间通道可用性或选路发生变化，已更新确认单，请重新向用户展示确认', 'ticket_changed')
                     unavail_streams = [stream for stream in streams if not stream.get('currently_available')]
                     if unavail_streams:
                         unavail_desc = '；'.join(
@@ -3085,6 +2964,8 @@ def cmd_plan(args):
                                 for s in unavail_streams
                             ],
                         )
+                    if drift:
+                        raise HarnessError('已批准票据在通道漂移时不可静默降级为待决状态，如需重置请传 --force', 'ticket_invalid')
                 changed = orig_streams != streams
                 if ticket.get('status') == 'APPROVED' and not args.approve_ticket and not forced:
                     spec_fields = ('engine', 'model', 'tier', 'timeout', 'channel', 'context_window')
@@ -3216,8 +3097,13 @@ def cmd_batch(args):
                     peer_scopes.extend(scope)
             token = (root, scopes, peer_scopes)
             active_ws.append(token)
+
+        def snapshot_peers():
+            with ws_cond:
+                return tuple(peer_scopes)
+
         try:
-            yield peer_scopes
+            yield snapshot_peers
         finally:
             with ws_cond:
                 active_ws.remove(token)
@@ -3315,12 +3201,21 @@ def cmd_batch(args):
             if stream_line_ranges:
                 result['file_line_ranges'] = {str(k): list(v) for k, v in stream_line_ranges.items() if isinstance(v, (list, tuple)) and len(v) == 2}
             is_gate_loop = (not readonly and stream['kind'] == 'gate' and bool(stream.get('verify_cmd')))
+            cli_max_rounds = _positive_int(getattr(args, 'max_rounds', None))
+            stream_approved_rounds = _positive_int(stream.get('max_rounds'))
+            if is_gate_loop and getattr(args, '_approved_ticket', None) and cli_max_rounds is not None:
+                approved_cap = stream_approved_rounds or 1
+                if cli_max_rounds > approved_cap:
+                    raise HarnessError(
+                        f'CLI --max-rounds ({cli_max_rounds}) 超出获批票据允许的轮次上限 ({approved_cap})',
+                        'ticket_invalid',
+                    )
             stream_max_rounds = (
-                _positive_int(getattr(args, 'max_rounds', None))
-                or _positive_int(stream.get('max_rounds'))
+                cli_max_rounds
+                or stream_approved_rounds
                 or 1
             ) if is_gate_loop else 1
-            with _workspace_guard(root, None if readonly else scopes) as peer_scopes:
+            with _workspace_guard(root, None if readonly else scopes) as snapshot_peers:
                 snap_ignored = None if readonly else _snapshot_ignore_dirs_for(
                     scopes, include_build=bool((stream.get('verify_cmd') or '').strip())
                 )
@@ -3333,6 +3228,8 @@ def cmd_batch(args):
                 last_verify_error = ''
                 acc_usage = None
                 all_worker_changed = set()
+                all_peer_masked = set()
+                fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
                 for round_num in range(1, stream_max_rounds + 1):
                     before = snapshot_files(root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
                     round_inv = {} if stream_max_rounds > 1 else invocation
@@ -3387,19 +3284,23 @@ def cmd_batch(args):
                         )
                         staged_scope = invocation.pop('staged_scope', None)
                         staged_violations = list(staged_scope.get('scope_violations') or ()) if isinstance(staged_scope, dict) else []
+                        staged_ok = (staged_scope.get('scope_verified', False) is True) if isinstance(staged_scope, dict) else True
                         if isinstance(staged_scope, dict):
                             scope = _merge_staged_scope_report(scope, staged_scope)
-                        fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
-                        peer_masked = [p for p in (scope.get('scope_violations') or []) if peer_scopes and _scope_matches(p, peer_scopes, fold)]
+                        cur_peers = snapshot_peers()
+                        peer_masked = [p for p in (scope.get('scope_violations') or []) if cur_peers and _scope_matches(p, cur_peers, fold)]
                         for field in ('changed_files', 'scope_violations'):
-                            if peer_scopes and scope[field] is not None:
-                                scope[field] = [p for p in scope[field] if not _scope_matches(p, peer_scopes, fold)]
+                            if cur_peers and scope[field] is not None:
+                                scope[field] = [p for p in scope[field] if not _scope_matches(p, cur_peers, fold)]
                         if peer_masked:
-                            result['_peer_masked'] = (str(root), fold, peer_masked)
-                        # OS 级强制只读沙箱且暂存目录零越界时，主目录快照捕获的变动源于外部并发进程，记录而不误判 scope_violation。
+                            all_peer_masked.update(peer_masked)
+                            result['_peer_masked'] = (str(root), fold, sorted(all_peer_masked))
+                        # OS 级强制只读沙箱且快照（含暂存目录）核验无越界时，主目录变动源于外部并发进程，记录而不误判 scope_violation。
                         if (
                             readonly
                             and invocation.get('os_readonly_enforced') is True
+                            and scope.get('scope_verified') is True
+                            and staged_ok
                             and not staged_violations
                             and scope.get('scope_violations')
                         ):
@@ -3533,7 +3434,14 @@ def cmd_batch(args):
             masked = results[index].pop('_peer_masked', None)
             if masked:
                 rkey, fold, paths = masked
-                unclaimed = [p for p in paths if not _scope_matches(p, claimed.get(rkey, ()), fold)]
+                claimed_keys = {
+                    (c.rstrip('/').casefold() if fold else c.rstrip('/'))
+                    for c in claimed.get(rkey, ())
+                }
+                unclaimed = [
+                    p for p in paths
+                    if (p.rstrip('/').casefold() if fold else p.rstrip('/')) not in claimed_keys
+                ]
                 if unclaimed:
                     results[index]['changed_files'] = sorted(set(results[index].get('changed_files') or ()) | set(unclaimed))
                     results[index]['scope_violations'] = sorted(set(results[index].get('scope_violations') or ()) | set(unclaimed))
@@ -3603,27 +3511,53 @@ def cmd_followup(args):
         raise HarnessError('回执缺少有效的原工作目录、引擎或读写属性')
     root = root.resolve()
     scopes = _scope_patterns(previous.get('write_scope', source.get('write_scope', [])))
-    ticket = getattr(args, '_approved_ticket', None)
-    if ticket:
-        matched = [
-            s for s in ticket['streams']
-            if s.get('channel', 'cae_harness_headless') == 'cae_harness_headless'
-            and (Path(s['target']).resolve() == root or Path(s['target']).resolve().parent == root)
-            and (s['kind'] not in ('code', 'gate')) == readonly
-            and (readonly or _scope_subset_of(scopes, s.get('write_scope') or [], target_root=root))
-            and args.timeout <= s['timeout']
-        ]
-        if not matched:
-            raise HarnessError('续接目标、读写范围或超时与获批票据不一致', 'ticket_invalid')
-    prompt = ('续接原会话，保持其工作目录和输入范围。' +
-              ('仅作只读核对。' if readonly else f'允许写入范围 {scopes}。') +
-              '\n' + _task_text(args) + '\n按给定 JSON Schema 返回结果。')
     prev_model = (
         previous.get('model')
         or previous.get('actual_model')
         or previous.get('model_requested_to_cli')
         or source.get('model')
     )
+    ticket = getattr(args, '_approved_ticket', None)
+    if ticket:
+        prev_prefix, prev_spec_model = _engine_parts(engine)
+        prev_eff_model = prev_model or ('' if prev_spec_model in ('', 'default') or prev_spec_model.startswith('@') else prev_spec_model)
+        prev_iso, _ = _effective_isolation(
+            prev_prefix, previous.get('isolation', ''), clean_room=bool(previous.get('clean_room', False)),
+        )
+
+        def _followup_stream_matches(s):
+            if s.get('channel', 'cae_harness_headless') != 'cae_harness_headless':
+                return False
+            st_target = Path(s['target']).resolve()
+            if not (st_target == root or (st_target.is_file() and st_target.parent == root)):
+                return False
+            if (s['kind'] not in ('code', 'gate')) != readonly:
+                return False
+            if not (readonly or _scope_subset_of(scopes, s.get('write_scope') or [], target_root=root)):
+                return False
+            if args.timeout > s['timeout']:
+                return False
+            st_prefix, st_spec_model = _engine_parts(s.get('engine') or '')
+            if st_prefix != prev_prefix:
+                return False
+            st_model = (
+                s.get('model')
+                or (s.get('execution_profile') or {}).get('model')
+                or ('' if st_spec_model in ('', 'default') or st_spec_model.startswith('@') else st_spec_model)
+            )
+            if st_model and prev_eff_model and st_model != prev_eff_model:
+                return False
+            st_iso, _ = _effective_isolation(
+                st_prefix, s.get('isolation', ''), clean_room=bool(s.get('clean_room', False)),
+            )
+            return st_iso == prev_iso
+
+        matched = [s for s in ticket['streams'] if _followup_stream_matches(s)]
+        if not matched:
+            raise HarnessError('续接目标、引擎、模型、隔离模式、读写范围或超时与获批票据不一致', 'ticket_invalid')
+    prompt = ('续接原会话，保持其工作目录和输入范围。' +
+              ('仅作只读核对。' if readonly else f'允许写入范围 {scopes}。') +
+              '\n' + _task_text(args) + '\n按给定 JSON Schema 返回结果。')
     prev_status = str(previous.get('status') or source.get('status') or '').strip().lower()
     was_timeout = prev_status == 'timeout' or bool(salvage)
     explicit_effort = str(getattr(args, 'effort', '') or getattr(args, 'tier', '') or '').strip().lower()
@@ -3833,6 +3767,7 @@ def build_arg_parser():
     for command in (audit, gate, task, plan, batch):
         command.add_argument('--inline-readonly', action=argparse.BooleanOptionalAction, default=True,
                              help='为只读无头任务自动内联小文件带行号原文')
+    for command in (audit, gate, task, plan, batch, read_plan):
         command.add_argument('--isolation', choices=list(ISOLATION_CHOICES), default='',
                              help='隔离级别：full 保留规则/钩子/技能；no_skills 仅剥离全局技能与斜杠命令；hooks_only 保留安全钩子并剥离全局规则/技能（仅 codex/claude）；clean_room 等同 --clean-room（仅只读 codex/claude/dsh）')
     return parser
