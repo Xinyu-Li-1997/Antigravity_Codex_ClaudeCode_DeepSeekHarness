@@ -455,10 +455,13 @@ class TestClaudeStatusGuard(OfflineSandbox):
                 self.assertEqual(self.guard(name, **args), {})
 
     def test_only_claude_runtime_directories_are_exempt(self):
-        for name in ("projects", "todos", "session-env", "statsig", "telemetry", "hooks/state", "hooks/logs"):
+        for name in ("projects", "todos", "session-env", "statsig", "telemetry", "hooks/logs"):
             with self.subTest(name=name):
                 self.assertEqual(self.guard("Write", file_path=str(self.claude_home / name / "record.json")), {})
-        for name in ("CLAUDE.md", "settings.json", "settings.local.json", "agents/reader.md", "hooks/status_guard.py", "router/router.py"):
+        for name in (
+            "CLAUDE.md", "settings.json", "settings.local.json", "agents/reader.md",
+            "hooks/status_guard.py", "hooks/state/record.json", "router/router.py",
+        ):
             with self.subTest(name=name):
                 response = self.guard("Write", file_path=str(self.claude_home / name))["hookSpecificOutput"]
                 self.assertEqual(response["permissionDecision"], "ask")

@@ -7,7 +7,7 @@ status_guard.py - PreToolUse 项目目录写边界、长会话收尾限制与重
 1. 项目目录外文件改动拦截（对应全局规则 R4）：
    - 检查 write_file / edit_file 及跨端文件编辑工具对当前项目根目录以外路径的写入；
    - 解析内联 Python AST 语法树与 Shell 命令子句，拦截向项目目录外创建 git worktree（如 ../.codex-worktrees）、增删改外部文件或运行全局配置同步（区分只读打开、容器 .copy()、文档字符串与外部工具调用，避免误报）；
-   - 自动放行操作系统标准临时目录、当前客户端会话记录与制品目录（brain / plugin_data / memories / sessions 等）、标准缓存目录（~/.cache）以及 Windows 与 WSL 指向同一项目的挂载路径；
+   - 放行会话制品、brain、scratch、日志和非工作区临时目录，核对 Windows 与 WSL 的项目挂载路径，并单独保护门禁状态目录；
    - 交互式主会话遇到项目外写操作时返回 force_ask / ask，列出任务意图、写删动作、外部目标路径与触发语句请用户确认；后台无头子进程（CAE_HARNESS_DEPTH >= 1）直接返回 deny。
 2. 长会话收尾阶段限制（配合 handoff_gate.py）：
    - 在 drain / freeze 阶段拦截新开子代理、后台任务编排、图片读取与 git push，按剩余动作次数限制修改与执行，同时放行只读核对、交接文档编写和本地 git add / git commit。
@@ -19,8 +19,6 @@ status_guard.py - PreToolUse 项目目录写边界、长会话收尾限制与重
 
 import argparse
 import ast
-import base64
-import binascii
 import contextlib
 import hashlib
 import itertools
@@ -35,6 +33,7 @@ import sys
 import tempfile
 import time
 import traceback
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -189,7 +188,7 @@ _DOTNET_IO_MUTATE_RE = re.compile(
 _SHELL_REDIRECT_RE = re.compile(
     r"""(?:&>{1,2}|(?<![->=&])(?:\d+)?(?:>&(?![0-9-](?:\s|$|[;|&<>()])|[>&=(])|(?:>{1,2}\|?|<>)(?![>&=(])))\s*((?:\$\{[^}\r\n]*\}|\$'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|\\[\s;|&<>()"']|[^\s;|&<>()"'])+)""",
 )
-_APPLY_PATCH_HEADER_RE = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
+_APPLY_PATCH_HEADER_RE = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to):([^\r\n]*)", re.MULTILINE)
 _PY_FALLBACK_PAIRS = (
     ("Python 写入文件 (open)", re.compile(
         r"""\bopen\s*\(\s*(['"][^'"]+['"])\s*,\s*['"][^'"]*[wax+][^'"]*['"]""")),
@@ -1116,11 +1115,29 @@ def _resolve_nearest_existing(
         return None
 
 
+@dataclass(frozen=True)
+class _BoundaryRoots:
+    allowed: List[str]
+    protected_state: set[str]
+
+    def __iter__(self):
+        return iter(self.allowed)
+
+    def __len__(self) -> int:
+        return len(self.allowed)
+
+    def __contains__(self, item: object) -> bool:
+        return item in self.allowed
+
+    def __bool__(self) -> bool:
+        return bool(self.allowed)
+
+
 def _collect_boundary_context(
     payload: Dict[str, Any],
     state_dir: Path,
     logs_dir: Path,
-) -> Tuple[List[str], List[str], List[str], str, Optional[str]]:
+) -> Tuple[List[str], _BoundaryRoots, List[str], str, Optional[str]]:
     """
     构建当前会话的项目目录边界上下文：
     返回 (project_norm_keys, allowed_norm_keys, allowed_resolved_keys, project_display, base_cwd)
@@ -1133,7 +1150,7 @@ def _collect_boundary_context(
         raw_projects = [cwd_raw]
 
     if not raw_projects:
-        return [], [], [], "", cwd_raw or None
+        return [], _BoundaryRoots([], set()), [], "", cwd_raw or None
 
     tool_call = payload.get("toolCall")
     args = tool_call.get("args") if isinstance(tool_call, dict) else None
@@ -1153,8 +1170,9 @@ def _collect_boundary_context(
     home_p = Path.home()
     codex_home = Path(os.environ.get("CODEX_HOME") or home_p / ".codex").expanduser()
     gemini_home = home_p / ".gemini"
+    state_roots = {state_dir, HOOKS_DIR / "state"}
+    trusted_aliases = {str(logs_dir)}
     internal_raw: List[str] = [
-        str(state_dir),
         str(logs_dir),
         str(home_p / ".cache"),
         str(home_p / ".cargo" / "registry"),
@@ -1173,16 +1191,31 @@ def _collect_boundary_context(
     if payload.get("_client") == "claude":
         claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home_p / ".claude").expanduser()
         internal_raw.extend(str(claude_home / name) for name in (
-            "projects", "todos", "session-env", "statsig", "telemetry", "hooks/state", "hooks/logs",
+            "projects", "todos", "session-env", "statsig", "telemetry", "hooks/logs",
         ))
+    for client_home, env_key in ((".codex", "CODEX_HOME"), (".claude", "CLAUDE_CONFIG_DIR"), (".dsh", "DSH_HOME")):
+        state_roots.add(home_p / client_home / "hooks" / "state")
+        if os.environ.get(env_key):
+            state_roots.add(Path(os.environ[env_key]).expanduser() / "hooks" / "state")
     for host in ("antigravity", "antigravity-cli", "antigravity-ide"):
+        plugin_data = gemini_home / host / "plugin_data"
+        state_roots.update((plugin_data / "state", plugin_data / "user-guard" / "state"))
         internal_raw.extend(str(gemini_home / host / name) for name in (
-            "brain", "plugin_data", "conversations", "annotations", "knowledge", "scratch",
+            "brain", "conversations", "annotations", "knowledge", "scratch",
             "sidecar_data", "cache", "log", "logs",
         ))
+        internal_raw.extend((str(plugin_data / "logs"), str(plugin_data / "user-guard" / "logs")))
     internal_raw.extend(str(gemini_home / name) for name in ("logs", "sandbox"))
+    for env_key in ("USER_GUARD_STATE_DIR", "CAE_PLAN_STATE_DIR"):
+        if value := os.environ.get(env_key, "").strip():
+            state_roots.add(Path(value).expanduser())
+    if value := os.environ.get("PLUGIN_DATA", "").strip():
+        plugin_data = Path(value).expanduser()
+        state_roots.update((plugin_data / "state", plugin_data / "user-guard" / "state"))
     if not workspace_in_os_temp:
-        internal_raw.append(tempfile.gettempdir())
+        temp_dir = tempfile.gettempdir()
+        internal_raw.append(temp_dir)
+        trusted_aliases.add(temp_dir)
 
     art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
     if art_dir:
@@ -1206,18 +1239,24 @@ def _collect_boundary_context(
         if item in raw_projects:
             if rk:
                 allowed_resolved_keys.append(rk)
-        elif rk and (rk == nk or item in (str(state_dir), str(logs_dir), tempfile.gettempdir())):
+        elif rk and (rk == nk or item in trusted_aliases):
             allowed_resolved_keys.append(rk)
         else:
-            # 缓存、轨迹等目录只有物理位置与登记的标准目录一致时才适用例外。
+            # 制品目录只有物理位置与登记目录一致时才适用例外。
             continue
         if nk and nk not in allowed_norm_keys:
             allowed_norm_keys.append(nk)
-        if (item in raw_projects or item in (str(state_dir), str(logs_dir), tempfile.gettempdir())) and rk:
+        if (item in raw_projects or item in trusted_aliases) and rk:
             allowed_norm_keys.append(rk)
 
+    protected_state = set()
+    for path in state_roots:
+        protected_state.add(_normalize_cross_env_lexical(str(path)))
+        resolved = _resolve_nearest_existing(str(path), None)
+        if resolved is not None:
+            protected_state.add(_normalize_cross_env_lexical(str(resolved)))
     project_display = ", ".join(raw_projects)
-    return project_norm_keys, allowed_norm_keys, allowed_resolved_keys, project_display, base_cwd
+    return project_norm_keys, _BoundaryRoots(allowed_norm_keys, protected_state - {""}), allowed_resolved_keys, project_display, base_cwd
 
 
 _decode_ansi_c_quotes = _shell_lex.decode_ansi_c_quotes
@@ -1229,7 +1268,7 @@ _unquote_shell_word = _shell_lex.unquote_shell_word
 def _is_write_target_allowed(
     raw_target: str,
     base_cwd: Optional[str],
-    allowed_norm_keys: List[str],
+    allowed_norm_keys: List[str] | _BoundaryRoots,
     allowed_resolved_keys: List[str],
     allow_os_temp: bool = True,
     wsl_distribution: Optional[str] = None,
@@ -1253,7 +1292,10 @@ def _is_write_target_allowed(
     lex_key = _normalize_cross_env_lexical(cleaned, base_cwd, from_shell=from_shell, **msys_kw)
     if not lex_key:
         return True
-    if not any(_is_under_norm_key(lex_key, rk) for rk in allowed_norm_keys):
+    roots = allowed_norm_keys if isinstance(allowed_norm_keys, _BoundaryRoots) else _BoundaryRoots(allowed_norm_keys, set())
+    if any(_is_under_norm_key(lex_key, rk) for rk in roots.protected_state):
+        return False
+    if not any(_is_under_norm_key(lex_key, rk) for rk in roots.allowed):
         return (wsl_distribution is not None and allow_os_temp
                 and _is_wsl_standard_temp_path(cleaned, wsl_distribution))
 
@@ -1268,6 +1310,8 @@ def _is_write_target_allowed(
             return False
     if resolved_p is not None and allowed_resolved_keys:
         res_key = _normalize_cross_env_lexical(str(resolved_p))
+        if any(_is_under_norm_key(res_key, rk) for rk in roots.protected_state):
+            return False
         if not any(_is_under_norm_key(res_key, ark) for ark in allowed_resolved_keys):
             return False
     return True
@@ -2881,26 +2925,27 @@ def _ast_workflow_tool_arguments(node, bindings):
     ]
 
 
-def _validate_patch_text_boundary(
+def _patch_boundary_hits(
     patch_str: str,
     label_name: str,
     base_cwd: Optional[str],
     allowed: List[str],
     resolved: List[str],
     allow_temp: bool,
-) -> Optional[Tuple[str, str, str]]:
+) -> List[Tuple[str, str, str]]:
     edits = _APPLY_PATCH_HEADER_RE.findall(patch_str)
     if not edits:
-        return (
+        return [(
             f"{label_name} 未解析标准补丁头",
             "<UNPARSED_PATCH>",
             _compact_snippet(patch_str) if patch_str.strip() else "<EMPTY_PATCH>",
-        )
+        )]
+    hits = []
     for op, raw_p in edits:
         cand_p = raw_p.strip()
         if not cand_p or not _is_write_target_allowed(cand_p, base_cwd, allowed, resolved, allow_temp, from_shell=False):
-            return (f"{label_name} ({op})", cand_p or "<EMPTY_PATCH_PATH>", f"*** {op}: {cand_p}")
-    return None
+            hits.append((f"{label_name} ({op})", cand_p or "<EMPTY_PATCH_PATH>", f"*** {op}: {cand_p}"))
+    return hits
 
 
 def _scan_workflow_python_code(
@@ -2960,7 +3005,7 @@ def _scan_workflow_python_code(
                             continue
                         return "动态工作流 call_tool 工具名无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
                     tname = handoff_gate.AGY_TOOL_ALIASES.get(raw_name, raw_name)
-                    if tname not in (*FILE_MUTATION_TOOLS, "apply_patch", "run_command", "run_workflow"):
+                    if tname not in (*FILE_MUTATION_TOOLS, "apply_patch", "run_command", "run_workflow", "manage_task"):
                         continue
                     for params in param_values:
                         if not isinstance(params, _AstDict) or params.uncertain:
@@ -2980,12 +3025,21 @@ def _scan_workflow_python_code(
                                     if _AST_DEFINITION in bindings:
                                         continue
                                     return "动态工作流 call_tool(apply_patch) 补丁内容无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
-                                phit = _validate_patch_text_boundary(
+                                patch_hits = _patch_boundary_hits(
                                     pval, f"call_tool({raw_name})", base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp
                                 )
-                                if phit:
+                                if patch_hits:
+                                    phit = patch_hits[0]
+                                    if len(patch_hits) > 1:
+                                        return "动态工作流补丁包含多个项目外目标", phit[1], phit[2]
                                     return f"动态工作流 {phit[0]}", phit[1], phit[2]
                             continue
+                        if tname == "manage_task":
+                            actions = _ast_dict_field(fields, ("Action", "action"))
+                            if any(not isinstance(action, str) for action in actions):
+                                return "动态工作流 manage_task 动作无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                            if not any(action.strip().lower() == "send_input" for action in actions):
+                                continue
                         cwds = _ast_dict_field(fields, ("Cwd", "cwd"), bindings.get(_AST_CWD, base_cwd or ""))
                         if _bad(cwds):
                             return f"动态工作流 call_tool({raw_name}) 指定项目外或动态 Cwd", _format_ast_candidates(cwds), snippet
@@ -2998,16 +3052,19 @@ def _scan_workflow_python_code(
                                 if _AST_DEFINITION in bindings:
                                     continue
                                 return "动态工作流工作目录无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
-                            if tname == "run_command":
-                                commands = _ast_dict_field(fields, ("CommandLine", "command_line", "command"))
+                            if tname in ("run_command", "manage_task"):
+                                keys = ("Input", "input") if tname == "manage_task" else ("CommandLine", "command_line", "command")
+                                commands = _ast_dict_field(fields, keys)
                                 for command in commands:
                                     if not isinstance(command, str):
-                                        return "动态工作流 run_command 命令无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                                        return f"动态工作流 {tname} 命令无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                                    if _dispatch_gate_enabled() and any(_is_bare_headless_cli(tokens) for tokens in _dispatch_commands(command)):
+                                        return f"动态工作流 {tname} 裸调无头客户端", "<BARE_HEADLESS_CLI>", snippet
                                     hit = _detect_command_external_mutation(
                                         command, cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth=depth + 1
                                     )
                                     if hit:
-                                        return f"动态工作流 call_tool(run_command): {hit[0]}", hit[1], hit[2]
+                                        return f"动态工作流 call_tool({tname}): {hit[0]}", hit[1], hit[2]
                             else:
                                 if depth >= 3:
                                     return "动态工作流嵌套超出静态审查上限", "<DYNAMIC_UNRESOLVED>", snippet
@@ -3121,175 +3178,11 @@ def _compact_snippet(text: str, max_len: int = 140) -> str:
     return flat if len(flat) <= max_len else flat[: max_len - 3] + "..."
 
 
-_INVALID_ENCODED_SENTINEL = "\x00__INVALID_ENCODED_COMMAND__"
+_INVALID_ENCODED_SENTINEL = _shell_lex.INVALID_ENCODED_COMMAND
 _INLINE_PY_MARKER_RE = re.compile(r"__INLINE_PY_(\d+)__")
 
 
-_SHELL_BIN_PREFIX_RE = r"""(?:"[^"\r\n]*[\\/]|'[^'\r\n]*[\\/]|[^\s"';|&()]+[\\/]|["'])?"""
-
-
-def _read_unquoted_shell_word(text: str, start_idx: int) -> Optional[Tuple[str, int]]:
-    """读取首个非空白 Shell 词元（兼容拼接引号与反斜杠转义），返回 (unquoted_word, end_idx)。"""
-    n = len(text)
-    idx = start_idx
-    while idx < n and text[idx] in " \t":
-        idx += 1
-    if idx >= n or text[idx] in "\r\n;|&<>()":
-        return None
-    word_start = idx
-    while idx < n and text[idx] not in " \t\r\n;|&<>()":
-        if text[idx : idx + 2] == "$'":
-            ansi = _decode_ansi_c_quotes(text, idx)
-            if ansi is None:
-                return None
-            idx = ansi[1]
-            continue
-        if text[idx] in ("'", '"'):
-            q = _read_quoted_arg(text, idx)
-            if q is None:
-                return None
-            idx = q[1]
-            continue
-        if text[idx] == "\\" and idx + 1 < n:
-            idx += 2
-            continue
-        idx += 1
-    if idx <= word_start:
-        return None
-    return _unquote_shell_word(text[word_start:idx]), idx
-
-
-def _unwrap_shell_script_with_tail(cmd: str) -> Optional[Tuple[str, str]]:
-    """提取壳包装的内层脚本及外层同子句尾随部分（重定向或位置参数），返回 (inner_script, outer_tail)。"""
-    lead_prefix = (
-        r"^\s*(?:&\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"
-        r"(?:(?:eval|exec)\b(?:\s+(?:-[cl]|-a\s+\S+|--))*\s+)*"
-        rf"""(?:{_SHELL_BIN_PREFIX_RE}wsl(?:\.exe)?["']?\b(?:\s+(?:-(?:d|u)|--(?:distribution|user|cd))\s+(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|\S+)|\s+(?:--|-e|--exec|-[A-Za-z]+))*\s+)?"""
-    )
-    _ps_enc_sw = r"(?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)"
-    _ps_cmd_sw = r"c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?"
-    m_enc = re.match(
-        lead_prefix
-        + rf"""{_SHELL_BIN_PREFIX_RE}(?:pwsh(?:\.exe)?|powershell(?:\.exe)?)\b["']?"""
-        + rf"(?:\s+(?:-(?:ExecutionPolicy|ep|WindowStyle|w|InputFormat|OutputFormat|ConfigurationName|WorkingDirectory|Version|v)\s+\S+|-(?!{_ps_enc_sw}\b)[A-Za-z]+))*"
-        + rf"""\s+["']?-{_ps_enc_sw}["']?(?:\s+|$)""",
-        cmd,
-        re.IGNORECASE,
-    )
-    if m_enc:
-        rest = cmd[m_enc.end() :].strip()
-        if not rest:
-            return _INVALID_ENCODED_SENTINEL, ""
-        if rest[0] in ("'", '"') or rest.startswith("$'"):
-            q_enc = _read_quoted_arg(rest, 0)
-            if not q_enc:
-                return _INVALID_ENCODED_SENTINEL, ""
-            raw_b64_seg = rest[: q_enc[1]]
-            b64_raw = q_enc[0].strip()
-            enc_tail = rest[q_enc[1] :].strip()
-        else:
-            m_b64 = re.match(r"^([^\s;|&<>()]+)(.*)$", rest, re.DOTALL)
-            if not m_b64:
-                return _INVALID_ENCODED_SENTINEL, ""
-            raw_b64_seg = m_b64.group(1)
-            b64_raw = raw_b64_seg.strip()
-            enc_tail = m_b64.group(2).strip()
-        if enc_tail:
-            if enc_tail.startswith((";", "|")) or (enc_tail.startswith("&") and not enc_tail.startswith("&>")):
-                return None
-            if len(_split_shell_clauses("true " + enc_tail)) > 1:
-                return None
-        if (
-            not b64_raw
-            or "$" in b64_raw
-            or (not raw_b64_seg.startswith("'") and "$" in raw_b64_seg)
-            or _has_unexpanded_dynamic_var(b64_raw, is_cmd_or_win=True)
-        ):
-            return _INVALID_ENCODED_SENTINEL, ""
-        try:
-            raw_bytes = base64.b64decode(b64_raw, validate=True)
-            if not raw_bytes or len(raw_bytes) % 2 != 0:
-                return _INVALID_ENCODED_SENTINEL, ""
-            decoded = raw_bytes.decode("utf-16-le")
-            if not decoded.strip() or "\x00" in decoded:
-                return _INVALID_ENCODED_SENTINEL, ""
-            return decoded, enc_tail
-        except (binascii.Error, ValueError, UnicodeDecodeError):
-            return _INVALID_ENCODED_SENTINEL, ""
-
-    _posix_sh_opts = r"(?:\s+(?:--[a-z-]+\b|[+-][oO]\s+\S+|-[A-Za-z]*[oO]\b\s+\S+|-(?![A-Za-z]*c\b)[A-Za-z]+|\+[A-Za-z]+))*"
-    _ps_sh_opts = (
-        rf"(?:\s+(?:-(?:ExecutionPolicy|ep|WindowStyle|w|InputFormat|OutputFormat|ConfigurationName|WorkingDirectory|Version|v)\s+\S+"
-        rf"|-(?!(?:[A-Za-z]*c|{_ps_cmd_sw})\b)[A-Za-z]+))*"
-    )
-    _cmd_sh_opts = r"(?:\s+/(?![ck]\b)[A-Za-z](?::[A-Za-z]+)?)*"
-    m = re.match(
-        lead_prefix
-        + rf"""{_SHELL_BIN_PREFIX_RE}(?:"""
-        + rf"""(?P<sh_posix>bash|sh|zsh)\b["']?{_posix_sh_opts}\s+(?P<sw_posix>["']?-[A-Za-z]*c["']?)"""
-        + rf"""|(?P<sh_ps>pwsh(?:\.exe)?|powershell(?:\.exe)?)\b["']?{_ps_sh_opts}\s+(?P<sw_ps>["']?-(?:{_ps_cmd_sw})["']?)"""
-        + rf"""|(?P<sh_cmd>cmd(?:\.exe)?)\b["']?{_cmd_sh_opts}\s+(?P<sw_cmd>["']?/[ck]["']?)"""
-        + r""")\s+""",
-        cmd,
-        re.IGNORECASE,
-    )
-    if not m:
-        return None
-    sh_raw = m.group("sh_posix") or m.group("sh_ps") or m.group("sh_cmd") or ""
-    sw_raw = m.group("sw_posix") or m.group("sw_ps") or m.group("sw_cmd") or ""
-    sh_low = sh_raw.lower().removesuffix(".exe")
-    sw_low = sw_raw.strip("\"'").lower()
-    if sh_low in ("bash", "sh", "zsh") and not re.fullmatch(r"-[a-z]*c", sw_low):
-        return None
-    if sh_low in ("pwsh", "powershell") and not (sw_low.startswith("-c") and "-command".startswith(sw_low)):
-        return None
-    if sh_low == "cmd" and sw_low not in ("/c", "/k"):
-        return None
-
-    arg_idx = m.end()
-    while arg_idx < len(cmd) and cmd[arg_idx] in " \t":
-        arg_idx += 1
-    if arg_idx >= len(cmd):
-        return None
-
-    q_res = _read_quoted_arg(cmd, arg_idx)
-    if q_res is None:
-        if sh_low in ("pwsh", "powershell", "cmd"):
-            rest = cmd[arg_idx:].strip()
-            return (rest, "") if rest else None
-        word_res = _read_unquoted_shell_word(cmd, arg_idx)
-        if word_res is None:
-            return None
-        first_word, end_w = word_res
-        tail = cmd[end_w:].strip()
-        if tail:
-            if tail.startswith((";", "|")) or (tail.startswith("&") and not tail.startswith("&>")):
-                return None
-            if len(_split_shell_clauses("true " + tail)) > 1:
-                return None
-        return (first_word, tail) if first_word else None
-
-    inner_parts = [q_res[0]]
-    end_q = q_res[1]
-    while end_q < len(cmd) and cmd[end_q] not in " \t\r\n;|&<>()":
-        nxt_q = _read_quoted_arg(cmd, end_q)
-        if nxt_q is not None:
-            inner_parts.append(nxt_q[0])
-            end_q = nxt_q[1]
-            continue
-        if cmd[end_q] == "\\" and end_q + 1 < len(cmd):
-            inner_parts.append(cmd[end_q + 1])
-            end_q += 2
-            continue
-        inner_parts.append(cmd[end_q])
-        end_q += 1
-    tail = cmd[end_q:].strip()
-    if tail:
-        if tail.startswith((";", "|")) or (tail.startswith("&") and not tail.startswith("&>")):
-            return None
-        if len(_split_shell_clauses("true " + tail)) > 1:
-            return None
-    return "".join(inner_parts), tail
+_unwrap_shell_script_with_tail = _shell_lex.unwrap_shell_script
 
 
 def _unwrap_shell_script_layer(cmd: str) -> Optional[str]:
@@ -3557,6 +3450,91 @@ def _try_record_shell_local_var(
     return False
 
 
+def _detect_installer_boundary(
+    clause: str,
+    base_cwd: Optional[str],
+    allowed_norm_keys: List[str] | _BoundaryRoots,
+    allowed_resolved_keys: List[str],
+    allow_os_temp: bool,
+    wsl_distribution: Optional[str],
+    msys_shell: bool,
+) -> Optional[Tuple[str, str, str]]:
+    """核对安装目标以及 CC Switch 清理涉及的相邻目录。"""
+    for m_inst in (_INSTALLER_INVOKE_RE.finditer(clause) if "install." in clause.casefold() else ()):
+        if _pos_inside_quotes(clause, m_inst.start()):
+            continue
+        prefix_seg = clause[m_inst.start():m_inst.start(1)]
+        if re.search(r"(?:^|\s)-m\s+py_compile\b", prefix_seg, re.IGNORECASE):
+            continue
+        tail_args = m_inst.group(1) or ""
+        arg_tokens = _safe_split_tokens(tail_args)
+        value_flags = {
+            "--app", "--target-dir", "--codex-home", "--codex-skills-dir", "--claude-home", "--dsh-home",
+            "--ccswitch-db", "--zotero-cmd", "--codex-handoff-mode", "--codex-handoff-compactions",
+            "--claude-handoff-mode", "--claude-handoff-compactions",
+        }
+        options = {flag: [] for flag in value_flags}
+        switches = set()
+        idx = 0
+        while idx < len(arg_tokens):
+            token = arg_tokens[idx]
+            flag, equal, value = token.partition("=")
+            idx += 1
+            if flag.startswith("--") and flag not in value_flags:
+                # argparse 接受无歧义的长选项前缀，路径选项也必须进入边界核验。
+                matches = [name for name in (*value_flags, "--purge-ccswitch-legacy") if name.startswith(flag)]
+                if len(matches) == 1:
+                    flag = matches[0]
+            if flag in value_flags:
+                if not equal:
+                    value = arg_tokens[idx] if idx < len(arg_tokens) else ""
+                    idx += 1
+                options[flag].append(value)
+            else:
+                switches.add(flag.lower() if not equal else token.lower())
+        if switches & {"--dry-run", "-dryrun", "--probe-apps", "--audit-upgrade"}:
+            continue
+        target_dirs = options["--target-dir"]
+        skills_dirs = options["--codex-skills-dir"]
+        codex_homes = options["--codex-home"]
+        claude_homes = options["--claude-home"]
+        dsh_homes = options["--dsh-home"]
+        ccswitch_dbs = options["--ccswitch-db"]
+        app = options["--app"][-1] if options["--app"] else "auto"
+        has_codex_target = bool(codex_homes or skills_dirs)
+        has_explicit_targets = bool(target_dirs or has_codex_target or claude_homes or dsh_homes)
+        complete = {
+            "all": bool(target_dirs and has_codex_target and claude_homes),
+            "both": bool(target_dirs and has_codex_target and not (claude_homes or dsh_homes)),
+            "antigravity": bool(target_dirs and not (codex_homes or skills_dirs or claude_homes or dsh_homes)),
+            "codex": bool((codex_homes or skills_dirs) and not (target_dirs or claude_homes or dsh_homes)),
+            "claude": bool(claude_homes and not (target_dirs or codex_homes or skills_dirs or dsh_homes)),
+            "dsh": bool(dsh_homes and not (target_dirs or codex_homes or skills_dirs or claude_homes)),
+            # install.py 的 auto 模式在指定任一目标后只同步显式选中的客户端。
+            "auto": has_explicit_targets,
+        }.get(app, False)
+        if complete and "--no-zotero" in switches:
+            sandbox_targets = target_dirs + skills_dirs + codex_homes + claude_homes + dsh_homes + ccswitch_dbs
+            if "--purge-ccswitch-legacy" in switches and ccswitch_dbs:
+                db_path = _unquote_shell_word(ccswitch_dbs[-1]).replace(chr(92), "/")
+                db_parent = posixpath.dirname(db_path)
+                sandbox_targets += [posixpath.join(db_parent, name) for name in ("skills", "backups")]
+            if all(
+                value and (base_cwd is not None or _is_anchored_path_str(_unquote_shell_word(value)))
+                and _is_write_target_allowed(
+                    value, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp,
+                    wsl_distribution, msys_shell=msys_shell,
+                ) for value in sandbox_targets
+            ):
+                continue
+        return (
+            "执行全局配置同步安装 (将更新本机 ~/.gemini/config、~/.codex、~/.claude 或 ~/.dsh)",
+            "~/.gemini/config/plugins/user-guard, ~/.codex, ~/.claude, ~/.dsh",
+            _compact_snippet(m_inst.group(0)),
+        )
+    return None
+
+
 def _detect_command_external_mutation(
     command_line: str,
     base_cwd: Optional[str],
@@ -3658,65 +3636,7 @@ def _detect_command_external_mutation(
                 ):
                     return "创建项目外 Git 工作树 (git worktree add)", wt_path, _compact_snippet(m_wt.group(0))
 
-    # 2. 专项拦截: 执行生产级全局安装脚本 (默认改写四端全局配置或 ~/.cc-switch)
-    for m_inst in (_INSTALLER_INVOKE_RE.finditer(shell_masked) if "install." in shell_masked.casefold() else ()):
-        if _pos_inside_quotes(shell_masked, m_inst.start()):
-            continue
-        prefix_seg = shell_masked[m_inst.start():m_inst.start(1)]
-        if re.search(r"(?:^|\s)-m\s+py_compile\b", prefix_seg, re.IGNORECASE):
-            continue
-        tail_args = m_inst.group(1) or ""
-        arg_tokens = _safe_split_tokens(tail_args)
-        value_flags = {
-            "--app", "--target-dir", "--codex-home", "--codex-skills-dir", "--claude-home", "--dsh-home",
-            "--ccswitch-db", "--zotero-cmd", "--codex-handoff-mode", "--codex-handoff-compactions",
-            "--claude-handoff-mode", "--claude-handoff-compactions",
-        }
-        options = {flag: [] for flag in value_flags}
-        switches = set()
-        idx = 0
-        while idx < len(arg_tokens):
-            token = arg_tokens[idx]
-            flag, equal, value = token.partition("=")
-            idx += 1
-            if flag in value_flags:
-                if not equal:
-                    value = arg_tokens[idx] if idx < len(arg_tokens) else ""
-                    idx += 1
-                options[flag].append(value)
-            else:
-                switches.add(token.lower())
-        if switches & {"--dry-run", "-dryrun", "--probe-apps", "--audit-upgrade"}:
-            continue
-        target_dirs = options["--target-dir"]
-        skills_dirs = options["--codex-skills-dir"]
-        codex_homes = options["--codex-home"]
-        claude_homes = options["--claude-home"]
-        dsh_homes = options["--dsh-home"]
-        ccswitch_dbs = options["--ccswitch-db"]
-        app = options["--app"][-1] if options["--app"] else "auto"
-        complete = {
-            "all": bool(target_dirs and (codex_homes or skills_dirs) and claude_homes),
-            "both": bool(target_dirs and (codex_homes or skills_dirs) and not (claude_homes or dsh_homes)),
-            "antigravity": bool(target_dirs and not (codex_homes or skills_dirs or claude_homes or dsh_homes)),
-            "codex": bool((codex_homes or skills_dirs) and not (target_dirs or claude_homes or dsh_homes)),
-            "claude": bool(claude_homes and not (target_dirs or codex_homes or skills_dirs or dsh_homes)),
-            "dsh": bool(dsh_homes and not (target_dirs or codex_homes or skills_dirs or claude_homes)),
-            "auto": bool(target_dirs or codex_homes or skills_dirs or claude_homes or dsh_homes),
-        }.get(app, False)
-        if complete and "--no-zotero" in switches:
-            sandbox_targets = target_dirs + skills_dirs + codex_homes + claude_homes + dsh_homes + ccswitch_dbs
-            if all(value and _is_write_target_allowed(
-                value, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution
-            ) for value in sandbox_targets):
-                continue
-        return (
-            "执行全局配置同步安装 (将更新本机 ~/.gemini/config、~/.codex、~/.claude 或 ~/.dsh)",
-            "~/.gemini/config/plugins/user-guard, ~/.codex, ~/.claude, ~/.dsh",
-            _compact_snippet(m_inst.group(0)),
-        )
-
-    # 3. 检查 PowerShell .NET [IO.File] / [IO.Directory] 写删方法
+    # 2. 检查 PowerShell .NET [IO.File] / [IO.Directory] 写删方法
     for m_net in _DOTNET_IO_MUTATE_RE.finditer(shell_masked):
         cls_name, method_name, raw_args = m_net.group(1), m_net.group(2), m_net.group(3)
         parts = [p.strip().strip("\"'") for p in raw_args.split(",") if p.strip()]
@@ -3731,7 +3651,7 @@ def _detect_command_external_mutation(
             ):
                 return f".NET 文件写删操作 ([IO.{cls_name}]::{method_name})", cand, _compact_snippet(m_net.group(0))
 
-    # 4. 按子句跟踪多子句目录切换与简单局部变量，逐子句检查输出重定向、内联 Python、嵌套拆壳与写删移动复制命令
+    # 3. 跟踪目录切换与局部变量，逐子句检查重定向、内联脚本、安装器与写删命令。
     clause_cwd = base_cwd
     local_vars: Dict[str, Optional[str]] = {}
     scanned_py_indices: set[int] = set()
@@ -3911,6 +3831,13 @@ def _detect_command_external_mutation(
 
         if lookup_only or idx >= n_tok:
             continue
+
+        installer_hit = _detect_installer_boundary(
+            clause, effective_cwd, allowed_norm_keys, allowed_resolved_keys,
+            allow_os_temp, wsl_distribution, msys_shell,
+        )
+        if installer_hit:
+            return installer_hit
 
         cmd_tokens = tokens[idx:]
         raw_head = cmd_tokens[0]
@@ -4683,92 +4610,14 @@ def _find_unpaged_git_command(command: str, depth: int = 0) -> Optional[str]:
         clause = raw_stmt.strip().strip("()")
         if not clause:
             continue
-        inner = _unwrap_shell_script_with_tail(clause)
-        if inner is not None and inner[0] and inner[0] != _INVALID_ENCODED_SENTINEL:
-            hit = _find_unpaged_git_command(inner[0], depth + 1)
+        tokens, inner = _shell_lex.peel_shell_command(clause, respect_pager=True)
+        if inner is not None:
+            hit = _find_unpaged_git_command(inner, depth + 1)
             if hit:
                 return hit
             continue
-        tokens = _safe_split_tokens(clause)
-        while tokens:
+        if tokens:
             head = Path(tokens[0].replace(chr(92), "/")).name.lower().removesuffix(".exe")
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-                if tokens[0].split("=", 1)[0].upper() in ("GIT_PAGER", "PAGER"):
-                    tokens = []
-                    break
-                tokens.pop(0)
-                continue
-            if head in ("&", "call", "if", "then", "else", "elif", "while", "until", "do", "!", "command", "exec"):
-                tokens.pop(0)
-                continue
-            if head == "env":
-                idx = 1
-                saw_no_pager_env = False
-                while idx < len(tokens) and (tokens[idx].startswith("-") or "=" in tokens[idx]):
-                    fl = tokens[idx]
-                    idx += 1
-                    if fl == "--":
-                        break
-                    if re.search(r"(?:^|=)(?:GIT_PAGER|PAGER)=", fl, re.I):
-                        saw_no_pager_env = True
-                    if fl in _shell_lex.WRAPPER_VALUE_FLAGS["env"] and idx < len(tokens):
-                        idx += 1
-                if saw_no_pager_env:
-                    tokens = []
-                    break
-                tokens = tokens[idx:]
-                continue
-            wrapped_git = _shell_lex.consume_leading_wrapper(
-                tokens, 0, allow_subsystem=False, allow_wsl_only=True, allow_exec=True, allow_systemd_run=True,
-            )
-            if wrapped_git is not None:
-                if wrapped_git["lookup_only"] or wrapped_git["saw_no_pager_env"]:
-                    tokens = []
-                    break
-                tokens = tokens[wrapped_git["next_idx"]:]
-                if tokens:
-                    m_sh = re.search(r"\b(?:(?:ba|z)?sh|pwsh|powershell)(?:\.exe)?\s+(?:-[A-Za-z]*c|-command)\s+", clause, re.I)
-                    if m_sh:
-                        hit = _find_unpaged_git_command(_shell_lex.unquote_shell_word(clause[m_sh.end():].strip()), depth + 1)
-                        if hit:
-                            return hit
-                        tokens = []
-                        break
-                    sub_inner = _unwrap_shell_script_with_tail(" ".join(shlex.quote(t) for t in tokens))
-                    if sub_inner is not None and sub_inner[0] and sub_inner[0] != _INVALID_ENCODED_SENTINEL:
-                        hit = _find_unpaged_git_command(sub_inner[0], depth + 1)
-                        if hit:
-                            return hit
-                        tokens = []
-                        break
-                continue
-            if head in ("bash", "sh", "zsh", "pwsh", "powershell", "cmd"):
-                m_sh = re.search(r"\b(?:(?:ba|z)?sh|pwsh|powershell)(?:\.exe)?\s+(?:-[A-Za-z]*c|-command)\s+", clause, re.I)
-                if m_sh:
-                    hit = _find_unpaged_git_command(_shell_lex.unquote_shell_word(clause[m_sh.end():].strip()), depth + 1)
-                    if hit:
-                        return hit
-                    tokens = []
-                    break
-                sub_inner = _unwrap_shell_script_with_tail(" ".join(shlex.quote(t) for t in tokens))
-                if sub_inner is not None and sub_inner[0] and sub_inner[0] != _INVALID_ENCODED_SENTINEL:
-                    hit = _find_unpaged_git_command(sub_inner[0], depth + 1)
-                    if hit:
-                        return hit
-                elif head == "cmd":
-                    mk = next((k for k, tok in enumerate(tokens[1:], 1) if tok.lower() in ("/c", "/k")), None)
-                    if mk is not None:
-                        hit = _find_unpaged_git_command(" ".join(tokens[mk + 1:]), depth + 1)
-                        if hit:
-                            return hit
-                else:
-                    mk = next((k for k, tok in enumerate(tokens[1:], 1) if tok.lower() == "-command" or re.fullmatch(r"-[a-z]*c", tok.lower())), None)
-                    if mk is not None and mk + 1 < len(tokens):
-                        hit = _find_unpaged_git_command(" ".join(tokens[mk + 1:]), depth + 1)
-                        if hit:
-                            return hit
-                tokens = []
-                break
             if head == "git":
                 gi = 1
                 safe_pager = False
@@ -4800,7 +4649,6 @@ def _find_unpaged_git_command(command: str, depth: int = 0) -> Optional[str]:
                     rest = [r.lower() for r in tokens[gi + 1:]]
                     if not any(r in ("-h", "--help", "-q", "--quiet") for r in rest) and not (subcmd == "diff" and "--exit-code" in rest):
                         return " ".join(tokens[:min(len(tokens), 6)])
-            break
     return None
 
 
@@ -4827,87 +4675,13 @@ def _find_hanging_gui_command(command: str, depth: int = 0) -> Optional[str]:
         clause = raw_clause.strip().strip("()")
         if not clause or not _GUI_HANG_HINT_RE.search(clause):
             continue
-        inner = _unwrap_shell_script_with_tail(clause)
-        if inner is not None and inner[0] and inner[0] != _INVALID_ENCODED_SENTINEL:
-            hit = _find_hanging_gui_command(inner[0], depth + 1)
+        tokens, inner = _shell_lex.peel_shell_command(clause, stop_at_timeout=True)
+        if inner is not None:
+            hit = _find_hanging_gui_command(inner, depth + 1)
             if hit:
                 return hit
             continue
-        tokens = _safe_split_tokens(clause)
-        bounded_by_timeout = False
-        while tokens:
-            tok0 = _unquote_shell_word(tokens[0])
-            head = Path(tok0.replace("\\", "/")).name.lower().removesuffix(".exe")
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok0):
-                tokens.pop(0)
-                continue
-            if head in ("&", "call", "if", "then", "else", "elif", "while", "until", "do", "!", "command", "exec", "nohup"):
-                tokens.pop(0)
-                continue
-            if head == "timeout":
-                bounded_by_timeout = True
-                break
-            if head in ("wsl", "sudo", "nice", "env"):
-                takes_val = {
-                    "wsl": ("-d", "--distribution", "-u", "--user", "--cd"),
-                    "sudo": ("-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-T", "--command-timeout", "-r", "--role", "-t", "--type", "-D", "--chdir", "-R", "--chroot"),
-                    "nice": ("-n", "--adjustment"),
-                    "env": ("-u", "--unset", "-C", "--chdir"),
-                }[head]
-                idx = 1
-                while idx < len(tokens) and (tokens[idx].startswith("-") or (head == "env" and "=" in tokens[idx])):
-                    fl = tokens[idx]
-                    idx += 1
-                    if fl == "--" or (head == "wsl" and fl in ("-e", "--exec")):
-                        break
-                    if fl in takes_val and idx < len(tokens):
-                        idx += 1
-                tokens = tokens[idx:]
-                if tokens:
-                    m_sh = re.search(r"\b(?:(?:ba|z)?sh|pwsh|powershell)(?:\.exe)?\s+(?:-[A-Za-z]*c|-command)\s+", clause, re.I)
-                    if m_sh:
-                        hit = _find_hanging_gui_command(_shell_lex.unquote_shell_word(clause[m_sh.end():].strip()), depth + 1)
-                        if hit:
-                            return hit
-                        tokens = []
-                        break
-                    sub_inner = _unwrap_shell_script_with_tail(" ".join(shlex.quote(t) for t in tokens))
-                    if sub_inner is not None and sub_inner[0] and sub_inner[0] != _INVALID_ENCODED_SENTINEL:
-                        hit = _find_hanging_gui_command(sub_inner[0], depth + 1)
-                        if hit:
-                            return hit
-                        tokens = []
-                        break
-                continue
-            if head in ("bash", "sh", "zsh", "pwsh", "powershell", "cmd"):
-                m_sh = re.search(r"\b(?:(?:ba|z)?sh|pwsh|powershell)(?:\.exe)?\s+(?:-[A-Za-z]*c|-command)\s+", clause, re.I)
-                if m_sh:
-                    hit = _find_hanging_gui_command(_shell_lex.unquote_shell_word(clause[m_sh.end():].strip()), depth + 1)
-                    if hit:
-                        return hit
-                    tokens = []
-                    break
-                sub_inner = _unwrap_shell_script_with_tail(" ".join(shlex.quote(t) for t in tokens))
-                if sub_inner is not None and sub_inner[0] and sub_inner[0] != _INVALID_ENCODED_SENTINEL:
-                    hit = _find_hanging_gui_command(sub_inner[0], depth + 1)
-                    if hit:
-                        return hit
-                elif head == "cmd":
-                    mk = next((k for k, tok in enumerate(tokens[1:], 1) if tok.lower() in ("/c", "/k")), None)
-                    if mk is not None:
-                        hit = _find_hanging_gui_command(" ".join(tokens[mk + 1:]), depth + 1)
-                        if hit:
-                            return hit
-                else:
-                    mk = next((k for k, tok in enumerate(tokens[1:], 1) if tok.lower() == "-command" or re.fullmatch(r"-[a-z]*c", tok.lower())), None)
-                    if mk is not None and mk + 1 < len(tokens):
-                        hit = _find_hanging_gui_command(" ".join(tokens[mk + 1:]), depth + 1)
-                        if hit:
-                            return hit
-                tokens = []
-                break
-            break
-        if bounded_by_timeout or not tokens:
+        if not tokens:
             continue
         exec_norm = _unquote_shell_word(tokens[0]).replace("\\", "/")
         exec_low = exec_norm.lower()
@@ -4923,10 +4697,40 @@ def _find_hanging_gui_command(command: str, depth: int = 0) -> Optional[str]:
     return None
 
 
-def _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir) -> Optional[Tuple[str, str]]:
-    """返回 None（放行）或 (decision, reason)，其中 decision 为 'deny'（跨端/裸调硬阻断）或 'ask'（未显式授权的同端可写原生派工确认）。"""
-    if _is_headless_subtask() or os.environ.get("USER_GUARD_DISABLE_TICKET_GATE") == "1":
-        return None
+_BARE_HEADLESS_REASON = (
+    "【user-guard】禁止直接调用第三方子代理 CLI。请改用 cae_harness.py，"
+    "保留声明窗口、非委派挡位、快照核验与额度检查。"
+)
+
+
+def _dispatch_gate_enabled() -> bool:
+    return not _is_headless_subtask() and os.environ.get("USER_GUARD_DISABLE_TICKET_GATE") != "1"
+
+
+def _dispatch_command_name(token: str) -> str:
+    return re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", Path(token.replace(chr(92), "/")).name.lower())
+
+
+def _is_bare_headless_cli(tokens: List[str]) -> bool:
+    head, tail = _dispatch_command_name(tokens[0]), tokens[1:]
+    low = [t.lower() for t in tail]
+    if any(t in low for t in ("--help", "-h", "--version")) or low[:2] in (["auth", "status"], ["plugin", "validate"]) or low[:1] == ["models"]:
+        return False
+    bare_agy_headless = head == "agy" and (
+        "task" in low
+        or any(t in ("-p", "--print", "--prompt") for t in low)
+        or "--input-format=stream-json" in low
+        or any(low[i:i+2] == ["--input-format", "stream-json"] for i in range(len(low)))
+    )
+    return (head == "codex" and "exec" in low or head == "claude" and any(t in low for t in ("-p", "--print"))
+            or head == "dsh" and ("--profile=headless" in low or any(low[i:i+2] == ["--profile", "headless"] for i in range(len(low))))
+            or bare_agy_headless)
+
+
+def _screen_dispatch(payload, tool_name, args, command):
+    """只读预审命令及重负载范围，票据状态由会话锁内的检查处理。"""
+    if not _dispatch_gate_enabled():
+        return None, []
     tool_name = _native_tool_name(tool_name)
     if tool_name in ("read_file", "Read", "view_file"):
         read_target = str(
@@ -4945,22 +4749,16 @@ def _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir) ->
                     "deny",
                     "【user-guard】通用课题会话无需读取门禁钩子源码自省规则：若后台任务仍在运行，"
                     "直接简短汇报当前进展（如有未汇报重负载完工账单请一并附上成败、Token 与回执文件名）即可结束回合等待自动唤醒。",
-                )
-    is_task_stdin = (
-        tool_name == "manage_task"
-        and str(args.get("Action") or args.get("action") or "").strip().lower() == "send_input"
-    )
-    command = str(args.get("Input") or args.get("input") or "") if is_task_stdin else _extract_native_shell_command(args)
-    shell = is_task_stdin or tool_name in ("run_command", "Bash", "PowerShell", "exec_command", "bash", "shell", "shell_command")
+                ), []
     heavy_tickets = []
-    if shell:
+    if command:
         unpaged_git = _find_unpaged_git_command(command)
         if unpaged_git:
             return (
                 "deny",
                 f"【user-guard】禁止在伪终端裸跑可能拉起交互式分页器的 Git 命令（{unpaged_git}），"
                 "否则 /usr/bin/pager (less) 会等待按键卡死后台任务；请改用 `git --no-pager ...` 或前置 `GIT_PAGER=cat`。",
-            )
+            ), []
         if not args.get("IsDaemon"):
             hanging_gui = _find_hanging_gui_command(command)
             if hanging_gui:
@@ -4970,12 +4768,9 @@ def _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir) ->
                     "这类程序常忽略 --version/--help 或拉起界面导致后台任务永久卡死；"
                     "查询版本请改用 `install.py --audit-upgrade` 或只读包元数据（PE/product.json/dpkg），"
                     "调用 CLI 请使用 `agy`/`codex`/`claude`/`dsh`，确需测试可执行文件请外包 `timeout`。",
-                )
+                ), []
         for tokens in _dispatch_commands(command):
-            names = [
-                re.sub(r"\.(?:exe|cmd|bat|ps1)$", "", Path(t.replace(chr(92), "/")).name.lower())
-                for t in tokens
-            ]
+            names = [_dispatch_command_name(token) for token in tokens]
             if "cae_harness.py" in names and (names[0] == "cae_harness.py" or re.fullmatch(r"(?:python(?:[0-9.]+)?|py)", names[0])):
                 tail = tokens[names.index("cae_harness.py") + 1:]
                 if _harness_tail_is_help(tail):
@@ -5071,21 +4866,16 @@ def _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir) ->
                         or code_task or long_task or large_target or ticket_supplied)):
                     heavy_tickets.append((_dispatch_option(tail, "--ticket"), extra_plan_dirs))
                 continue
-            head, tail = names[0], tokens[1:]
-            low = [t.lower() for t in tail]
-            if any(t in low for t in ("--help", "-h", "--version")) or low[:2] in (["auth", "status"], ["plugin", "validate"]) or low[:1] == ["models"]:
-                continue
-            bare_agy_headless = head == "agy" and (
-                "task" in low
-                or any(t in ("-p", "--print", "--prompt") for t in low)
-                or "--input-format=stream-json" in low
-                or any(low[i:i+2] == ["--input-format", "stream-json"] for i in range(len(low)))
-            )
-            bare = (head == "codex" and "exec" in low or head == "claude" and any(t in low for t in ("-p", "--print"))
-                    or head == "dsh" and ("--profile=headless" in low or any(low[i:i+2] == ["--profile", "headless"] for i in range(len(low))))
-                    or bare_agy_headless)
-            if bare:
-                return ("deny", "【user-guard】禁止直接调用第三方子代理 CLI。请改用 cae_harness.py，保留声明窗口、非委派挡位、快照核验与额度检查。")
+            if _is_bare_headless_cli(tokens):
+                return ("deny", _BARE_HEADLESS_REASON), []
+    return None, heavy_tickets
+
+
+def _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir, heavy_tickets) -> Optional[Tuple[str, str]]:
+    """核验依赖会话状态的票据和原生派工权限。"""
+    if not _dispatch_gate_enabled():
+        return None
+    tool_name = _native_tool_name(tool_name)
     native = _native_dispatch(tool_name, args)
     if not (native or heavy_tickets):
         return None
@@ -5199,11 +4989,6 @@ def _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir) ->
     return None
 
 
-def _check_dispatch_locked(payload, tool_name, args, sid, state_dir):
-    hit = _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir)
-    return hit[1] if hit else None
-
-
 def _ticket_required_reason(sid, state_dir=None, extra_plan_dirs=()):
     harness_script = _resolve_cae_harness_script(HOOKS_DIR)
     pending_ticket = next(
@@ -5232,7 +5017,9 @@ _PROTECTED_EXTERNAL_PREFIXES = (
 )
 
 
-def _boundary_lease_scope_key(action_desc: str, ext_target: str, base_cwd: Optional[str]) -> Optional[str]:
+def _boundary_lease_scope_key(
+    action_desc: str, ext_target: str, base_cwd: Optional[str], protected_state: set[str],
+) -> Optional[str]:
     """仅对全局同步安装或已存在的非系统外部业务目录内的常规文件编辑生成同会话租约键；新建外部永久目录、删除/移动与系统路径永不自动续租。"""
     if "执行全局配置同步安装" in action_desc:
         return "installer_global_sync"
@@ -5260,7 +5047,13 @@ def _boundary_lease_scope_key(action_desc: str, ext_target: str, base_cwd: Optio
         if not parent_dir.is_dir() or is_reparse_or_link(parent_dir):
             return None
         resolved_parent = parent_dir.resolve()
+        candidate_keys = (
+            _normalize_cross_env_lexical(str(cand), from_shell=False),
+            _normalize_cross_env_lexical(str(cand.resolve()), from_shell=False),
+        )
     except (OSError, RuntimeError, ValueError):
+        return None
+    if any(_is_under_norm_key(key, root) for key in candidate_keys for root in protected_state):
         return None
     norm_parent = _normalize_cross_env_lexical(str(resolved_parent), from_shell=False)
     if not norm_parent or norm_parent in ("/", "/mnt") or re.fullmatch(r"/mnt/[a-z]", norm_parent):
@@ -5413,6 +5206,7 @@ def _reconcile_and_check_boundary_lease_locked(
     ext_target: str,
     base_cwd: Optional[str],
     *,
+    protected_state: set[str],
     call_id: str = "",
     tool_name: str = "",
 ) -> bool:
@@ -5425,7 +5219,7 @@ def _reconcile_and_check_boundary_lease_locked(
     tp_path = Path(tp_str).expanduser()
     if not tp_path.is_file() or is_reparse_or_link(tp_path):
         return False
-    scope_key = _boundary_lease_scope_key(action_desc, ext_target, base_cwd)
+    scope_key = _boundary_lease_scope_key(action_desc, ext_target, base_cwd, protected_state)
     if not scope_key:
         return False
     lease_file = state_dir / f"{sid}_boundary_leases.json"
@@ -5533,183 +5327,106 @@ def _build_boundary_violation_response(
 
 # ⑦ PreToolUse 调度与命令行主入口
 
-def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """处理 PreToolUse 门禁请求"""
-    _sync_status_tunables()
-    conversation_id = str(payload.get("conversationId") or "unknown_session").strip()
-    workspace_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
-    transcript_path_str = payload.get("transcriptPath")
+_NATIVE_WRITE_TOOLS = (*FILE_MUTATION_TOOLS, "Write", "Edit", "MultiEdit", "NotebookEdit",
+                       "write", "edit", "multiedit", "notebookedit")
+_SHELL_TOOLS = ("run_command", "Bash", "PowerShell", "exec_command", "bash", "shell", "shell_command")
 
-    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    raw_tool_name = str(tool_call.get("name") or tool_call.get("tool_name") or "").strip()
-    tool_name = handoff_gate.AGY_TOOL_ALIASES.get(raw_tool_name, raw_tool_name)
-    display_tool = raw_tool_name or tool_name
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
 
-    payload_cwd = payload.get("cwd") or (workspace_paths[0] if workspace_paths else None)
-    command_cwd = (args.get("Cwd") or args.get("cwd")) if tool_name in ("run_command", "run_workflow") else None
-    cwd = _ast_resolve_cwd(str(command_cwd), payload_cwd) if command_cwd else payload_cwd
-    state_dir, logs_dir = get_data_dirs()
+def _file_write_targets(args: Dict[str, Any], *, native: bool) -> List[str]:
+    if not native:
+        target = next((str(args[key]).strip() for key in FILE_PATH_KEYS if args.get(key)), "")
+        return [target] if target else []
+    keys = ("file_path", "notebook_path", "path", "Path", *FILE_PATH_KEYS)
+    targets = (str(args[key]).strip() for key in keys if args.get(key))
+    return list(dict.fromkeys(target for target in targets if target))
 
-    base_cwd: Optional[str] = None
-    boundary: Optional[Dict[str, Any]] = None
-    boundary_act_target: Optional[Tuple[str, str]] = None
-    # 分支 0: 项目目录外文件改动硬边界门禁 (R4: 跨表面文件修改工具 / apply_patch / run_command / run_workflow / manage_task(send_input))
-    is_task_stdin = (
-        tool_name == "manage_task"
-        and str(args.get("Action") or args.get("action") or "").strip().lower() == "send_input"
-    )
-    if tool_name in (*FILE_MUTATION_TOOLS, "apply_patch", "run_command", "run_workflow") or is_task_stdin:
-        proj_keys, allowed_keys, allowed_res_keys, proj_display, base_cwd = _collect_boundary_context(
-            payload, state_dir, logs_dir
-        )
-        if proj_keys:
-            allow_os_temp = not any(_is_standard_os_temp_key(pk) for pk in proj_keys)
-            if tool_name in FILE_MUTATION_TOOLS:
-                write_arg = str(
-                    args.get("Path")
-                    or args.get("path")
-                    or args.get("AbsolutePath")
-                    or args.get("absolute_path")
-                    or args.get("FilePath")
-                    or args.get("TargetFile")
-                    or args.get("target_file")
-                    or args.get("file_path")
-                    or args.get("NotebookPath")
-                    or args.get("notebook_path")
-                    or ""
-                ).strip()
-                if write_arg and not _is_write_target_allowed(
-                    write_arg, base_cwd, allowed_keys, allowed_res_keys, allow_os_temp, from_shell=False
-                ):
-                    if tool_name in EDIT_FILE_TOOLS:
-                        t_lines = len(str(args.get("Target") or args.get("TargetContent") or "").splitlines()) or 1
-                        r_lines = len(str(args.get("Replacement") or args.get("ReplacementContent") or "").splitlines())
-                        act = f"修改项目外已有文件 ({display_tool}: 替换 {t_lines} 行 -> {r_lines} 行)"
-                    elif args.get("Append"):
-                        content_txt = str(args.get("Content") or args.get("CodeContent") or "")
-                        act = f"向项目外文件追加内容 ({display_tool} Append=true, {len(content_txt)} 字符)"
-                    else:
-                        content_txt = str(args.get("Content") or args.get("CodeContent") or "")
-                        act = f"创建或覆写项目外文件 ({display_tool}, {len(content_txt)} 字符)"
-                    meta = args.get("ArtifactMetadata") if isinstance(args.get("ArtifactMetadata"), dict) else {}
-                    summary_txt = str(meta.get("Summary") or "").splitlines()[0].strip() if meta.get("Summary") else ""
-                    boundary_act_target = (act, write_arg)
-                    boundary = _build_boundary_violation_response(
-                        display_tool, act, write_arg, proj_display, conversation_id, tool_summary=summary_txt
-                    )
-            elif tool_name == "apply_patch":
-                patch_text = str(
-                    args.get("patch")
-                    or args.get("patch_text")
-                    or args.get("input")
-                    or args.get("command")
-                    or args.get("cmd")
-                    or ""
-                )
-                patch_hit = _validate_patch_text_boundary(
-                    patch_text, display_tool, base_cwd, allowed_keys, allowed_res_keys, allow_os_temp
-                )
-                if patch_hit:
-                    act_desc, ext_target, clause_snip = patch_hit
-                    boundary_act_target = (act_desc, ext_target)
-                    boundary = _build_boundary_violation_response(
-                        display_tool, act_desc, ext_target, proj_display, conversation_id, snippet=clause_snip
-                    )
-            elif is_task_stdin:
-                stdin_str = str(args.get("Input") or args.get("input") or "")
-                if stdin_str.strip():
-                    ext_hit = _detect_command_external_mutation(
-                        stdin_str, cwd or base_cwd, allowed_keys, allowed_res_keys, allow_os_temp,
-                        allow_dynamic_unresolved=_is_os_sandboxed_headless_subtask(),
-                    )
-                    if ext_hit:
-                        act_desc, ext_target, clause_snip = ext_hit
-                        boundary_act_target = (f"manage_task(send_input): {act_desc}", ext_target)
-                        boundary = _build_boundary_violation_response(
-                            display_tool, boundary_act_target[0], ext_target, proj_display, conversation_id, snippet=clause_snip
-                        )
-            elif tool_name == "run_workflow":
-                wf_desc = str(args.get("Description") or args.get("description") or "").strip()
-                wf_hit = _detect_workflow_external_mutation(
-                    args,
-                    str(payload.get("cwd") or proj_display.split(",")[0].strip()),
-                    base_cwd,
-                    workspace_paths,
-                    allowed_keys,
-                    allowed_res_keys,
-                    allow_os_temp,
-                )
-                if wf_hit:
-                    act_desc, ext_target, clause_snip = wf_hit
-                    boundary_act_target = (act_desc, ext_target)
-                    boundary = _build_boundary_violation_response(
-                        display_tool,
-                        act_desc,
-                        ext_target,
-                        proj_display,
-                        conversation_id,
-                        tool_summary=wf_desc,
-                        snippet=clause_snip,
-                    )
+
+def _pre_tool_command(tool_name: str, args: Dict[str, Any], *, native: bool) -> str:
+    if tool_name == "manage_task" and str(args.get("Action") or args.get("action") or "").strip().lower() == "send_input":
+        return str(args.get("Input") or args.get("input") or "")
+    if tool_name.lower() == "write_stdin":
+        return str(args.get("chars") if args.get("chars") is not None else (args.get("input") or ""))
+    if tool_name not in _SHELL_TOOLS:
+        return ""
+    if not native:
+        return str(args.get("CommandLine") or args.get("command_line") or args.get("command") or "")
+    return _extract_native_shell_command(args)
+
+
+def _agy_file_write_action(tool_name, display_tool, args):
+    if tool_name in EDIT_FILE_TOOLS:
+        target_lines = len(str(args.get("Target") or args.get("TargetContent") or "").splitlines()) or 1
+        replacement_lines = len(str(args.get("Replacement") or args.get("ReplacementContent") or "").splitlines())
+        return f"修改项目外已有文件 ({display_tool}: 替换 {target_lines} 行 -> {replacement_lines} 行)"
+    content = str(args.get("Content") or args.get("CodeContent") or "")
+    if args.get("Append"):
+        return f"向项目外文件追加内容 ({display_tool} Append=true, {len(content)} 字符)"
+    return f"创建或覆写项目外文件 ({display_tool}, {len(content)} 字符)"
+
+
+def _check_tool_boundary(tool_name, display_tool, args, raw_input, command, boundary_payload, context, *, native):
+    projects, allowed, resolved, display, base_cwd = context
+    if not projects:
+        return [], ""
+    allow_temp = not any(_is_standard_os_temp_key(key) for key in projects)
+    summary = str(args.get("description") or "").strip()
+    write_tools = _NATIVE_WRITE_TOOLS if native else FILE_MUTATION_TOOLS
+    patch_keys = ("patch", "patch_text")
+    if tool_name in write_tools:
+        targets = _file_write_targets(args, native=native)
+        if targets:
+            blocked = [
+                target for target in targets
+                if not _is_write_target_allowed(target, base_cwd, allowed, resolved, allow_temp, from_shell=False)
+            ]
+            if not blocked:
+                return [], ""
+            if native:
+                action = f"{tool_name} 创建或修改文件"
             else:
-                cmd_str = str(args.get("CommandLine") or args.get("command_line") or args.get("command") or "")
-                cmd_summary = str(args.get("toolSummary") or args.get("description") or "").strip()
-                ext_hit = _detect_command_external_mutation(
-                    cmd_str, cwd or base_cwd, allowed_keys, allowed_res_keys, allow_os_temp,
-                    allow_dynamic_unresolved=_is_os_sandboxed_headless_subtask(),
-                )
-                if ext_hit:
-                    act_desc, ext_target, clause_snip = ext_hit
-                    boundary_act_target = (act_desc, ext_target)
-                    boundary = _build_boundary_violation_response(
-                        display_tool,
-                        act_desc,
-                        ext_target,
-                        proj_display,
-                        conversation_id,
-                        tool_summary=cmd_summary,
-                        snippet=clause_snip,
-                    )
+                action = _agy_file_write_action(tool_name, display_tool, args)
+                meta = args.get("ArtifactMetadata")
+                summary = str(meta.get("Summary") or "").strip() if isinstance(meta, dict) else ""
+                summary = summary.splitlines()[0] if summary else ""
+            return [(action, target, "") for target in blocked], summary
+        if not native or not (args.get("patch") or args.get("patch_text") or isinstance(raw_input, str)):
+            return [], ""
+    elif tool_name == "apply_patch":
+        patch_keys += ("input", "command", "cmd")
+    elif tool_name == "run_workflow":
+        summary = str(args.get("Description") or args.get("description") or "").strip()
+        hit = _detect_workflow_external_mutation(
+            args, str(boundary_payload.get("cwd") or display.split(",")[0].strip()),
+            base_cwd, boundary_payload.get("workspacePaths") or [], allowed, resolved, allow_temp,
+        )
+        return [hit] if hit else [], summary
+    elif command:
+        msys = native and os.name == "nt" and tool_name in ("Bash", "bash")
+        hit = _detect_command_external_mutation(
+            command, base_cwd, allowed, resolved, allow_temp, msys_shell=msys,
+            allow_dynamic_unresolved=_is_os_sandboxed_headless_subtask(),
+        )
+        if hit and tool_name == "manage_task":
+            hit = (f"manage_task(send_input): {hit[0]}", hit[1], hit[2])
+        if not native:
+            summary = str(args.get("toolSummary") or args.get("description") or "").strip()
+        return [hit] if hit else [], summary
+    else:
+        return [], ""
 
-    if not user_words.valid_session_id(conversation_id):
-        if boundary is not None:
-            return boundary
-        disp = _check_dispatch_decision_locked(payload, tool_name, args, conversation_id, state_dir)
-        return {"decision": disp[0], "reason": disp[1]} if disp else {"decision": "allow"}
-    try:
-        with user_words.session_state_lock(state_dir, conversation_id):
-            gate_response = handoff_gate.check_pre_tool_use_locked(payload, state_dir, boundary_blocked=boundary is not None)
-            if gate_response is not None:
-                return gate_response
-            if boundary is not None and boundary_act_target is not None and boundary.get("decision") == "force_ask":
-                if _reconcile_and_check_boundary_lease_locked(
-                    conversation_id,
-                    state_dir,
-                    transcript_path_str,
-                    boundary_act_target[0],
-                    boundary_act_target[1],
-                    cwd or base_cwd,
-                    call_id=_extract_payload_tool_call_id(payload),
-                    tool_name=tool_name,
-                ):
-                    boundary = None
-            if boundary is not None:
-                return boundary
-            disp = _check_dispatch_decision_locked(payload, tool_name, args, conversation_id, state_dir)
-            if disp:
-                return {"decision": disp[0], "reason": disp[1]}
-            try:
-                return _check_polling_locked(tool_name, args, conversation_id, base_cwd or cwd, workspace_paths, transcript_path_str,
-                                             state_dir, logs_dir)
-            except (OSError, ValueError) as exc:
-                log_event("PreToolUse:poll_state_error", conversation_id, f"轮询状态未更新（{exc}）")
-                return {"decision": "allow"}
-    except (OSError, ValueError) as exc:
-        log_event("PreToolUse:state_error", conversation_id, f"工具门禁状态未更新（{exc}）")
-        if (state_dir / f"{conversation_id}_handoff_gate.json").exists():
-            return {"decision": "deny", "reason": "【user-guard】无法核实会话交接阶段。请重试该工具或直接收尾。"}
-        return boundary or {"decision": "allow"}
+    fallback = raw_input if isinstance(raw_input, str) else ""
+    patch_text = next((str(args[key]) for key in patch_keys if args.get(key)), fallback)
+    return _patch_boundary_hits(patch_text, display_tool, base_cwd, allowed, resolved, allow_temp), summary
+
+
+def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
+    tool_call = payload.get("toolCall")
+    tool_call = tool_call if isinstance(tool_call, dict) else {}
+    raw_name = str(tool_call.get("name") or tool_call.get("tool_name") or "").strip()
+    tool_name = handoff_gate.AGY_TOOL_ALIASES.get(raw_name, raw_name)
+    return _pre_tool_use(
+        payload, payload, "antigravity", tool_name, raw_name, tool_call.get("args"), *get_data_dirs(),
+    )
 
 
 def _claude_permission(decision: str, reason: str) -> Dict[str, Any]:
@@ -6104,40 +5821,20 @@ def _claude_check_polling(
     return {}
 
 
-def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path] = None,
-                               logs_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """Claude / Codex PreToolUse：项目边界、只读子代理防护与证据查询门禁，放行使用空对象。"""
-    _sync_status_tunables()
-    sid = str(payload.get("session_id") or "unknown_session").strip()
-    client = str(payload.get("_client") or "claude")
-    home = Path(os.environ.get("CODEX_HOME" if client == "codex" else "CLAUDE_CONFIG_DIR") or Path.home() / (".codex" if client == "codex" else ".claude")).expanduser()
-    state_dir = Path(state_dir).expanduser() if state_dir is not None else home / "hooks" / "state"
-    logs_dir = Path(logs_dir).expanduser() if logs_dir is not None else home / "hooks" / "logs"
-    raw_tool_name = str(payload.get("tool_name") or "").strip()
-    tool_name = _native_tool_name(raw_tool_name)
-    raw_input = payload.get("tool_input")
-    args = raw_input if isinstance(raw_input, dict) else {}
-    cwd = str(payload.get("cwd") or "").strip() or None
-    boundary_payload = {"cwd": cwd, "transcriptPath": payload.get("transcript_path"), "_client": client, "toolCall": {"name": "run_command", "args": {"Cwd": args.get("workdir") or args.get("Cwd") or args.get("cwd")}}}
-    projects, allowed, resolved, display, base_cwd = _collect_boundary_context(boundary_payload, state_dir, logs_dir)
-
-    _NATIVE_WRITE_TOOLS = (
-        "Write", "Edit", "MultiEdit", "NotebookEdit", "write", "edit", "multiedit", "notebookedit",
-        "write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content",
-        "sed_file", "notebook_edit",
-    )
+def _native_readonly_violation(payload, tool_name, args, command, base_cwd, sid, logs_dir, client):
     ro_subagent = _codex_readonly_subagent_role(payload)
     if ro_subagent:
         ro_hit: Optional[Tuple[str, str, str]] = None
         if tool_name in _NATIVE_WRITE_TOOLS:
-            target = str(args.get("file_path") or args.get("notebook_path") or args.get("path") or args.get("Path") or "<FILE>").strip()
+            targets = _file_write_targets(args, native=True)
+            target = targets[0] if targets else "<FILE>"
             ro_hit = (f"{tool_name} 修改文件", target, "")
         elif tool_name == "apply_patch":
             ro_hit = ("apply_patch 修改文件", "<PATCH>", "")
         elif tool_name.lower() == "write_stdin":
             ro_hit = ("write_stdin 向会话写入标准输入", f"session_id={args.get('session_id', '<SESSION>')}", "")
-        elif tool_name in ("Bash", "PowerShell", "exec_command", "bash", "run_command", "shell", "shell_command"):
-            ro_hit = _detect_readonly_subagent_command_mutation(_extract_native_shell_command(args), base_cwd or cwd)
+        elif tool_name in _SHELL_TOOLS:
+            ro_hit = _detect_readonly_subagent_command_mutation(command, base_cwd)
         if ro_hit:
             ro_act, ro_tgt, ro_snip = ro_hit
             ro_reason = (
@@ -6149,90 +5846,124 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
             log_event("PreToolUse:readonly_subagent", sid, ro_reason, logs_dir, client=client)
             return _claude_permission("deny", ro_reason)
 
-    hit = None
-    if projects:
-        allow_temp = not any(_is_standard_os_temp_key(key) for key in projects)
+    return None
 
-        if tool_name in _NATIVE_WRITE_TOOLS:
-            target = str(args.get("file_path") or args.get("notebook_path") or args.get("path") or args.get("Path") or "").strip()
-            if target and not _is_write_target_allowed(target, base_cwd, allowed, resolved, allow_temp, from_shell=False):
-                hit = (f"{tool_name} 创建或修改文件", target, "")
-            elif not target and (args.get("patch") or args.get("patch_text") or isinstance(raw_input, str)):
-                patch_text = str(args.get("patch") or args.get("patch_text") or (raw_input if isinstance(raw_input, str) else ""))
-                hit = _validate_patch_text_boundary(patch_text, tool_name, base_cwd, allowed, resolved, allow_temp)
-        elif tool_name == "apply_patch":
-            patch_text = str(
-                args.get("patch")
-                or args.get("patch_text")
-                or args.get("input")
-                or args.get("command")
-                or args.get("cmd")
-                or (raw_input if isinstance(raw_input, str) else "")
-            )
-            hit = _validate_patch_text_boundary(patch_text, "apply_patch", base_cwd, allowed, resolved, allow_temp)
-        elif tool_name in ("Bash", "PowerShell", "exec_command", "bash", "shell", "shell_command"):
-            is_msys = os.name == "nt" and client in ("claude", "codex") and tool_name in ("Bash", "bash")
-            hit = _detect_command_external_mutation(
-                _extract_native_shell_command(args), base_cwd, allowed, resolved, allow_temp,
-                msys_shell=is_msys, allow_dynamic_unresolved=_is_os_sandboxed_headless_subtask(),
-            )
-        elif tool_name.lower() == "write_stdin":
-            stdin_text = str(args.get("chars") if args.get("chars") is not None else (args.get("input") or ""))
-            if stdin_text.strip():
-                hit = _detect_command_external_mutation(
-                    stdin_text, base_cwd, allowed, resolved, allow_temp,
-                    allow_dynamic_unresolved=_is_os_sandboxed_headless_subtask(),
-                )
-    if hit and not _is_headless_subtask() and client != "codex" and user_words.valid_session_id(sid):
-        with contextlib.suppress(OSError, ValueError):
-            with user_words.session_state_lock(state_dir, sid):
-                if _reconcile_and_check_boundary_lease_locked(
-                    sid,
-                    state_dir,
-                    payload.get("transcript_path"),
-                    hit[0],
-                    hit[1],
-                    base_cwd or cwd,
-                    call_id=_extract_payload_tool_call_id(payload),
-                    tool_name=tool_name,
-                ):
-                    hit = None
-    if hit:
-        action, target, snippet = hit
-        # Codex PreToolUse 上游协议不支持 "ask"（会报钩子错并 fail-open 放行），因此 Codex 越界写采用 fail-closed "deny"
-        decision = "deny" if (_is_headless_subtask() or client == "codex") else "ask"
-        reason = (f"【user-guard 项目目录硬边界】当前项目根目录：{display}。"
-                  f"具体写删动作：{action}；项目外目标路径：{target}。")
-        description = str(args.get("description") or "").strip()
-        if description:
-            reason += f"任务说明：{description}。"
-        if snippet:
-            reason += f"触发语句：{snippet}。"
-        if _is_headless_subtask():
-            reason += "无头子任务禁止越界写入。"
-        elif client == "codex":
-            reason += "Codex PreToolUse 不支持交互 ask 弹窗，按 R4 以 deny 安全阻断；确需改动项目外路径请先由用户明确授权。"
-        else:
-            reason += "按 R4，改动项目外业务文件或全局配置须先获得用户明确批准。"
-        log_event("PreToolUse:workspace_boundary", sid, reason, logs_dir, client=client)
-        return _claude_permission(decision, reason)
+
+def _native_boundary_response(hit, display, summary, sid, logs_dir, client):
+    action, target, snippet = hit
+    # Codex PreToolUse 上游协议不支持 "ask"（会报钩子错并 fail-open 放行），因此 Codex 越界写采用 fail-closed "deny"
+    decision = "deny" if (_is_headless_subtask() or client == "codex") else "ask"
+    reason = (f"【user-guard 项目目录硬边界】当前项目根目录：{display}。"
+              f"具体写删动作：{action}；项目外目标路径：{target}。")
+    if summary:
+        reason += f"任务说明：{summary}。"
+    if snippet:
+        reason += f"触发语句：{snippet}。"
+    if _is_headless_subtask():
+        reason += "无头子任务禁止越界写入。"
+    elif client == "codex":
+        reason += "Codex PreToolUse 不支持交互 ask 弹窗，按 R4 以 deny 安全阻断；确需改动项目外路径请先由用户明确授权。"
+    else:
+        reason += "按 R4，改动项目外业务文件或全局配置须先获得用户明确批准。"
+    log_event("PreToolUse:workspace_boundary", sid, reason, logs_dir, client=client)
+    return _claude_permission(decision, reason)
+
+
+def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir):
+    """统一执行静态核验、会话事务和宿主响应转换。"""
+    _sync_status_tunables()
+    native = client != "antigravity"
+    sid_key, trace_key = ("session_id", "transcript_path") if native else ("conversationId", "transcriptPath")
+    sid = str(payload.get(sid_key) or "unknown_session").strip()
+    trace = payload.get(trace_key)
+    args = raw_input if isinstance(raw_input, dict) else {}
+    command = _pre_tool_command(tool_name, args, native=native)
+    context = _collect_boundary_context(boundary_payload, state_dir, logs_dir)
+    _, roots, _, display, base_cwd = context
+
+    def respond(decision, reason):
+        if not native:
+            return {"decision": decision, "reason": reason}
+        return _claude_permission("deny" if client == "codex" and decision == "ask" else decision, reason)
+
+    def boundary_response(hit):
+        if native:
+            return _native_boundary_response(hit, display, summary, sid, logs_dir, client)
+        return _build_boundary_violation_response(display_tool, hit[0], hit[1], display, sid,
+                                                  tool_summary=summary, snippet=hit[2])
+
+    if native:
+        readonly = _native_readonly_violation(payload, tool_name, args, command, base_cwd, sid, logs_dir, client)
+        if readonly:
+            return readonly
+
+    hits, summary = _check_tool_boundary(
+        tool_name, display_tool, args, raw_input, command, boundary_payload, context, native=native,
+    )
+    if any(hit[1] == "<BARE_HEADLESS_CLI>" for hit in hits):
+        return respond("deny", _BARE_HEADLESS_REASON)
+    if hits and (_is_headless_subtask() or client == "codex"):
+        return boundary_response(hits[0])
+    static_decision, heavy_tickets = _screen_dispatch(payload, tool_name, args, command)
+    if static_decision:
+        return respond(*static_decision)
+
+    allow = {} if native else {"decision": "allow"}
     if not user_words.valid_session_id(sid):
-        disp = _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir)
-        if disp:
-            d_dec = "deny" if (client == "codex" and disp[0] == "ask") else disp[0]
-            return _claude_permission(d_dec, disp[1])
-        return {}
+        if hits:
+            return boundary_response(hits[0])
+        decision = _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir, heavy_tickets)
+        return respond(*decision) if decision else allow
+
     try:
         with user_words.session_state_lock(state_dir, sid):
-            disp = _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir)
-            if disp:
-                d_dec = "deny" if (client == "codex" and disp[0] == "ask") else disp[0]
-                return _claude_permission(d_dec, disp[1])
-            return _claude_check_polling(tool_name, args, sid, base_cwd or cwd, state_dir, logs_dir, client=client)
-    except (OSError, ValueError) as exc:
-        label = "Codex" if client == "codex" else "Claude"
-        log_event("PreToolUse:state_error", sid, f"{label} 轮询状态未更新（{exc}）", logs_dir, client=client)
-        return {}
+            if not native:
+                handoff = handoff_gate.check_pre_tool_use_locked(payload, state_dir, boundary_blocked=bool(hits))
+                if handoff is not None:
+                    return handoff
+            call_id = _extract_payload_tool_call_id(payload) if hits else ""
+            for action, target, snippet in hits:
+                if not _reconcile_and_check_boundary_lease_locked(
+                    sid, state_dir, trace, action, target, base_cwd, protected_state=roots.protected_state,
+                    call_id=call_id, tool_name=tool_name,
+                ):
+                    return boundary_response((action, target, snippet))
+            decision = _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir, heavy_tickets)
+            if decision:
+                return respond(*decision)
+            try:
+                if native:
+                    return _claude_check_polling(tool_name, args, sid, base_cwd, state_dir, logs_dir, client=client)
+                projects = payload.get("workspacePaths")
+                workspace_paths = projects if isinstance(projects, list) else []
+                return _check_polling_locked(tool_name, args, sid, base_cwd, workspace_paths, trace, state_dir, logs_dir)
+            except (OSError, ValueError) as exc:
+                log_event("PreToolUse:poll_state_error", sid, f"轮询状态未更新（{exc}）", logs_dir, client=client)
+                return allow
+    except Exception as exc:
+        with contextlib.suppress(OSError, ValueError):
+            log_event("PreToolUse:state_error", sid, f"工具门禁状态未更新（{exc}）", logs_dir, client=client)
+        return respond("deny", "【user-guard】无法核实工具门禁会话状态，请重试该工具。")
+
+
+def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path] = None,
+                               logs_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """适配 Claude 与 Codex 的 PreToolUse 请求。"""
+    client = str(payload.get("_client") or "claude")
+    home_name, env_key = (".codex", "CODEX_HOME") if client == "codex" else (".claude", "CLAUDE_CONFIG_DIR")
+    home = Path(os.environ.get(env_key) or Path.home() / home_name).expanduser()
+    state_dir = Path(state_dir).expanduser() if state_dir is not None else home / "hooks" / "state"
+    logs_dir = Path(logs_dir).expanduser() if logs_dir is not None else home / "hooks" / "logs"
+    tool_name = _native_tool_name(str(payload.get("tool_name") or "").strip())
+    raw_input = payload.get("tool_input")
+    args = raw_input if isinstance(raw_input, dict) else {}
+    boundary_payload = {
+        "_client": client,
+        "cwd": payload.get("cwd"),
+        "transcriptPath": payload.get("transcript_path"),
+        "toolCall": {"name": "run_command", "args": {"Cwd": args.get("workdir") or args.get("Cwd") or args.get("cwd")}},
+    }
+    return _pre_tool_use(payload, boundary_payload, client, tool_name, tool_name, raw_input, state_dir, logs_dir)
 
 
 def main() -> None:
@@ -6241,36 +5972,28 @@ def main() -> None:
 
 
 def _main_inner() -> None:
+    from uguard_hook import pre_tool_failure, read_tool_hook_payload
+
     parser = argparse.ArgumentParser(description="项目目录边界与防空转门禁")
     parser.add_argument("--client", choices=("auto", "antigravity", "claude", "codex"), default="auto")
     parser.add_argument("--state-dir", default="")
     parser.add_argument("--log-dir", default="")
     args, _ = parser.parse_known_args()
-    args.client = user_words.detect_hook_client(args.client, __file__, args.state_dir)
-    payload: Dict[str, Any] = {}
+    client = user_words.detect_hook_client(args.client, __file__, args.state_dir)
     try:
-        payload = user_words.read_hook_payload()
+        payload = read_tool_hook_payload()
     except (OSError, ValueError) as e:
-        if args.client in ("claude", "codex"):
-            client_label = "Codex" if args.client == "codex" else "Claude"
-            sys.stderr.write(f"{client_label} PreToolUse JSON parse error: {e}\n")
-        else:
-            log_event("PreToolUse:status_guard", "unknown", f"Failed to parse stdin JSON: {e}")
-    args.client = user_words.detect_hook_client(args.client, __file__, args.state_dir, payload)
-
-    try:
-        response = (handle_claude_pre_tool_use({**payload, "_client": args.client}, Path(args.state_dir) if args.state_dir else None,
-                                              Path(args.log_dir) if args.log_dir else None)
-                    if args.client in ("claude", "codex") else handle_pre_tool_use(payload))
-    except Exception as e:
-        stack_str = traceback.format_exc()
-        if args.client in ("claude", "codex"):
-            client_label = "Codex" if args.client == "codex" else "Claude"
-            sys.stderr.write(f"{client_label} PreToolUse: {e}\n")
-            response = {}
-        else:
-            log_event("PreToolUse:status_guard", str(payload.get("conversationId", "unknown")), f"Exception: {e}\n{stack_str}")
-            response = {"decision": "allow"}
+        sys.stderr.write(f"{client.title()} PreToolUse JSON parse error: {e}\n")
+        response = pre_tool_failure(client, "【user-guard】工具请求载荷无效或超限。")
+    else:
+        client = user_words.detect_hook_client(args.client, __file__, args.state_dir, payload)
+        try:
+            response = (handle_claude_pre_tool_use({**payload, "_client": client}, Path(args.state_dir) if args.state_dir else None,
+                                                  Path(args.log_dir) if args.log_dir else None)
+                        if client in ("claude", "codex") else handle_pre_tool_use(payload))
+        except Exception as e:
+            sys.stderr.write(f"{client.title()} PreToolUse: {e}\n{traceback.format_exc()}\n")
+            response = pre_tool_failure(client, "【user-guard】无法完成工具门禁核验，请重试该工具。")
 
     sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
     sys.stdout.flush()

@@ -5,6 +5,8 @@ shell_lex.py - Shared shell lexing, quoting, ANSI-C $'...' decoding, and substit
 Pure Python standard library only.
 """
 
+import base64
+import binascii
 import os
 import re
 import shlex
@@ -895,6 +897,238 @@ READONLY_GIT_SUBCOMMANDS = frozenset({
     "status", "log", "show", "diff", "rev-parse", "ls-files",
     "cat-file", "grep", "blame", "describe", "shortlog", "reflog",
 })
+
+
+INVALID_ENCODED_COMMAND = "\x00__INVALID_ENCODED_COMMAND__"
+
+
+_SHELL_BIN_PREFIX_RE = r"""(?:"[^"\r\n]*[\\/]|'[^'\r\n]*[\\/]|[^\s"';|&()]+[\\/]|["'])?"""
+
+
+def _read_unquoted_shell_word(text: str, start_idx: int) -> Optional[Tuple[str, int]]:
+    """读取首个非空白 Shell 词元（兼容拼接引号与反斜杠转义），返回 (unquoted_word, end_idx)。"""
+    n = len(text)
+    idx = start_idx
+    while idx < n and text[idx] in " \t":
+        idx += 1
+    if idx >= n or text[idx] in "\r\n;|&<>()":
+        return None
+    word_start = idx
+    while idx < n and text[idx] not in " \t\r\n;|&<>()":
+        if text[idx : idx + 2] == "$'":
+            ansi = decode_ansi_c_quotes(text, idx)
+            if ansi is None:
+                return None
+            idx = ansi[1]
+            continue
+        if text[idx] in ("'", '"'):
+            q = read_quoted_arg(text, idx)
+            if q is None:
+                return None
+            idx = q[1]
+            continue
+        if text[idx] == "\\" and idx + 1 < n:
+            idx += 2
+            continue
+        idx += 1
+    if idx <= word_start:
+        return None
+    return unquote_shell_word(text[word_start:idx]), idx
+
+
+def unwrap_shell_script(cmd: str) -> Optional[Tuple[str, str]]:
+    """提取壳包装的内层脚本及外层同子句尾随部分（重定向或位置参数），返回 (inner_script, outer_tail)。"""
+    lead_prefix = (
+        r"^\s*(?:&\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"
+        r"(?:(?:eval|exec)\b(?:\s+(?:-[cl]|-a\s+\S+|--))*\s+)*"
+        rf"""(?:{_SHELL_BIN_PREFIX_RE}wsl(?:\.exe)?["']?\b(?:\s+(?:-(?:d|u)|--(?:distribution|user|cd))\s+(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|\S+)|\s+(?:--|-e|--exec|-[A-Za-z]+))*\s+)?"""
+    )
+    _ps_enc_sw = r"(?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)"
+    _ps_cmd_sw = r"c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?"
+    m_enc = re.match(
+        lead_prefix
+        + rf"""{_SHELL_BIN_PREFIX_RE}(?:pwsh(?:\.exe)?|powershell(?:\.exe)?)\b["']?"""
+        + rf"(?:\s+(?:-(?:ExecutionPolicy|ep|WindowStyle|w|InputFormat|OutputFormat|ConfigurationName|WorkingDirectory|Version|v)\s+\S+|-(?!{_ps_enc_sw}\b)[A-Za-z]+))*"
+        + rf"""\s+["']?-{_ps_enc_sw}["']?(?:\s+|$)""",
+        cmd,
+        re.IGNORECASE,
+    )
+    if m_enc:
+        rest = cmd[m_enc.end() :].strip()
+        if not rest:
+            return INVALID_ENCODED_COMMAND, ""
+        if rest[0] in ("'", '"') or rest.startswith("$'"):
+            q_enc = read_quoted_arg(rest, 0)
+            if not q_enc:
+                return INVALID_ENCODED_COMMAND, ""
+            raw_b64_seg = rest[: q_enc[1]]
+            b64_raw = q_enc[0].strip()
+            enc_tail = rest[q_enc[1] :].strip()
+        else:
+            m_b64 = re.match(r"^([^\s;|&<>()]+)(.*)$", rest, re.DOTALL)
+            if not m_b64:
+                return INVALID_ENCODED_COMMAND, ""
+            raw_b64_seg = m_b64.group(1)
+            b64_raw = raw_b64_seg.strip()
+            enc_tail = m_b64.group(2).strip()
+        if enc_tail:
+            if enc_tail.startswith((";", "|")) or (enc_tail.startswith("&") and not enc_tail.startswith("&>")):
+                return None
+            if len(split_shell_clauses("true " + enc_tail)) > 1:
+                return None
+        if (
+            not b64_raw
+            or "$" in b64_raw
+            or (not raw_b64_seg.startswith("'") and "$" in raw_b64_seg)
+            or re.search(r"%[A-Za-z_][A-Za-z_0-9]*%", b64_raw)
+        ):
+            return INVALID_ENCODED_COMMAND, ""
+        try:
+            raw_bytes = base64.b64decode(b64_raw, validate=True)
+            if not raw_bytes or len(raw_bytes) % 2 != 0:
+                return INVALID_ENCODED_COMMAND, ""
+            decoded = raw_bytes.decode("utf-16-le")
+            if not decoded.strip() or "\x00" in decoded:
+                return INVALID_ENCODED_COMMAND, ""
+            return decoded, enc_tail
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            return INVALID_ENCODED_COMMAND, ""
+
+    _posix_sh_opts = r"(?:\s+(?:--[a-z-]+\b|[+-][oO]\s+\S+|-[A-Za-z]*[oO]\b\s+\S+|-(?![A-Za-z]*c\b)[A-Za-z]+|\+[A-Za-z]+))*"
+    _ps_sh_opts = (
+        rf"(?:\s+(?:-(?:ExecutionPolicy|ep|WindowStyle|w|InputFormat|OutputFormat|ConfigurationName|WorkingDirectory|Version|v)\s+\S+"
+        rf"|-(?!(?:[A-Za-z]*c|{_ps_cmd_sw})\b)[A-Za-z]+))*"
+    )
+    _cmd_sh_opts = r"(?:\s+/(?![ck]\b)[A-Za-z](?::[A-Za-z]+)?)*"
+    m = re.match(
+        lead_prefix
+        + rf"""{_SHELL_BIN_PREFIX_RE}(?:"""
+        + rf"""(?P<sh_posix>bash|sh|zsh)\b["']?{_posix_sh_opts}\s+(?P<sw_posix>["']?-[A-Za-z]*c["']?)"""
+        + rf"""|(?P<sh_ps>pwsh(?:\.exe)?|powershell(?:\.exe)?)\b["']?{_ps_sh_opts}\s+(?P<sw_ps>["']?-(?:{_ps_cmd_sw})["']?)"""
+        + rf"""|(?P<sh_cmd>cmd(?:\.exe)?)\b["']?{_cmd_sh_opts}\s+(?P<sw_cmd>["']?/[ck]["']?)"""
+        + r""")\s+""",
+        cmd,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    sh_raw = m.group("sh_posix") or m.group("sh_ps") or m.group("sh_cmd") or ""
+    sw_raw = m.group("sw_posix") or m.group("sw_ps") or m.group("sw_cmd") or ""
+    sh_low = sh_raw.lower().removesuffix(".exe")
+    sw_low = sw_raw.strip("\"'").lower()
+    if sh_low in ("bash", "sh", "zsh") and not re.fullmatch(r"-[a-z]*c", sw_low):
+        return None
+    if sh_low in ("pwsh", "powershell") and not (sw_low.startswith("-c") and "-command".startswith(sw_low)):
+        return None
+    if sh_low == "cmd" and sw_low not in ("/c", "/k"):
+        return None
+
+    arg_idx = m.end()
+    while arg_idx < len(cmd) and cmd[arg_idx] in " \t":
+        arg_idx += 1
+    if arg_idx >= len(cmd):
+        return None
+
+    q_res = read_quoted_arg(cmd, arg_idx)
+    if q_res is None:
+        if sh_low in ("pwsh", "powershell", "cmd"):
+            rest = cmd[arg_idx:].strip()
+            return (rest, "") if rest else None
+        word_res = _read_unquoted_shell_word(cmd, arg_idx)
+        if word_res is None:
+            return None
+        first_word, end_w = word_res
+        tail = cmd[end_w:].strip()
+        if tail:
+            if tail.startswith((";", "|")) or (tail.startswith("&") and not tail.startswith("&>")):
+                return None
+            if len(split_shell_clauses("true " + tail)) > 1:
+                return None
+        return (first_word, tail) if first_word else None
+
+    inner_parts = [q_res[0]]
+    end_q = q_res[1]
+    while end_q < len(cmd) and cmd[end_q] not in " \t\r\n;|&<>()":
+        nxt_q = read_quoted_arg(cmd, end_q)
+        if nxt_q is not None:
+            inner_parts.append(nxt_q[0])
+            end_q = nxt_q[1]
+            continue
+        if cmd[end_q] == "\\" and end_q + 1 < len(cmd):
+            inner_parts.append(cmd[end_q + 1])
+            end_q += 2
+            continue
+        inner_parts.append(cmd[end_q])
+        end_q += 1
+    tail = cmd[end_q:].strip()
+    if tail:
+        if tail.startswith((";", "|")) or (tail.startswith("&") and not tail.startswith("&>")):
+            return None
+        if len(split_shell_clauses("true " + tail)) > 1:
+            return None
+    return "".join(inner_parts), tail
+
+
+def peel_shell_command(
+    clause: str, *, respect_pager: bool = False, stop_at_timeout: bool = False,
+) -> Tuple[List[str], Optional[str]]:
+    """剥离命令前缀，返回可检查的参数列表或需要递归检查的内层脚本。"""
+    pair = unwrap_shell_script(clause)
+    if pair and pair[0] and pair[0] != INVALID_ENCODED_COMMAND:
+        return [], pair[0]
+
+    tokens = safe_split_tokens(clause)
+    index = 0
+    while index < len(tokens):
+        token = unquote_shell_word(tokens[index])
+        head = Path(token.replace(chr(92), "/")).name.lower().removesuffix(".exe")
+        if re.match(r"^[A-Za-z_]\w*=", token):
+            if respect_pager and token.split("=", 1)[0].upper() in ("GIT_PAGER", "PAGER"):
+                return [], None
+            index += 1
+            continue
+        if head in ("&", "call", "if", "then", "else", "elif", "while", "until", "do", "!"):
+            index += 1
+            continue
+        if stop_at_timeout and head == "timeout":
+            return [], None
+        if head in ("bash", "sh", "zsh", "pwsh", "powershell", "cmd"):
+            # 有外部包装器时，优先从原命令提取脚本，保留其中的引号和空白。
+            marker = re.search(r"\b(?:(?:ba|z)?sh|pwsh|powershell)(?:\.exe)?\s+(?:-[A-Za-z]*c|-command)\s+", clause, re.I)
+            if marker:
+                return [], unquote_shell_word(clause[marker.end():].strip())
+            shell_tokens = tokens[index:]
+            pair = unwrap_shell_script(" ".join(shlex.quote(t) for t in shell_tokens))
+            if pair and pair[0] and pair[0] != INVALID_ENCODED_COMMAND:
+                return [], pair[0]
+            flags = ("/c", "/k") if head == "cmd" else ("-command",)
+            for flag_index, flag in enumerate(shell_tokens[1:], 1):
+                low = flag.lower()
+                if low in flags or (head != "cmd" and re.fullmatch(r"-[a-z]*c", low)):
+                    return [], " ".join(shell_tokens[flag_index + 1:])
+            return [], None
+        if head == "env":
+            index += 1
+            while index < len(tokens) and (tokens[index].startswith("-") or "=" in tokens[index]):
+                flag = tokens[index]
+                index += 1
+                if flag == "--":
+                    break
+                if respect_pager and re.search(r"(?:^|=)(?:GIT_PAGER|PAGER)=", flag, re.I):
+                    return [], None
+                if flag in WRAPPER_VALUE_FLAGS["env"] and index < len(tokens):
+                    index += 1
+            continue
+        wrapper = consume_leading_wrapper(
+            tokens, index, unquote=unquote_shell_word, allow_subsystem=False,
+            allow_wsl_only=True, allow_exec=True, allow_systemd_run=True,
+        )
+        if wrapper is None:
+            return tokens[index:], None
+        if wrapper["lookup_only"] or (respect_pager and wrapper["saw_no_pager_env"]):
+            return [], None
+        index = wrapper["next_idx"]
+    return [], None
 
 
 def parse_readonly_git_prefix(tokens: List[str]) -> Tuple[bool, Optional[str], List[str]]:

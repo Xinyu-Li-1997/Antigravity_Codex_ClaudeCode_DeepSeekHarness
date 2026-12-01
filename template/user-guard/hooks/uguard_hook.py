@@ -38,6 +38,35 @@ def _default_native_dirs(client: str, state_dir_arg: str, log_dir_arg: str) -> T
     return state_dir, log_dir
 
 
+def pre_tool_failure(client: str, reason: str) -> Dict[str, Any]:
+    if client == "antigravity":
+        return {"decision": "deny", "reason": reason}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"无效的 JSON 数值 {value}")
+
+
+def read_tool_hook_payload() -> Dict[str, Any]:
+    """PreToolUse 按 UTF-8 字节限制请求体，避免超限或空白输入进入工具门禁。"""
+    limit = 8 * 1024 * 1024
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    raw = stream.read(limit + 1) if not sys.stdin.isatty() else b""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    if len(raw) > limit:
+        raise ValueError("钩子输入超过 8 MiB 上限")
+    try:
+        payload = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
+    except RecursionError as exc:
+        raise ValueError("钩子输入嵌套过深") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("钩子输入必须为 JSON 对象")
+    return payload
+
+
 def _load_handoff_policy_override(handoff_state_dir: Path) -> Tuple[Optional[str], Optional[int]]:
     """读取用户经 install.py 显式设置的交接策略文件 handoff/policy.json（忽略符号链接）。"""
     policy_path = handoff_state_dir / "policy.json"
@@ -87,6 +116,8 @@ def _run_native_handoff(
     except Exception as exc:
         label = "Claude" if client == "claude" else "Codex"
         sys.stderr.write(f"{label} handoff hook: {exc}\n")
+        if event == "PreToolUse":
+            return pre_tool_failure(client, "【user-guard】无法核实会话交接状态，请重试该工具。")
         return {"systemMessage": f"{label} 长会话门禁本次处理失败，未更新保护状态；请检查钩子错误。"}
 
 
@@ -297,8 +328,12 @@ def _main_inner() -> None:
 
     payload: Dict[str, Any] = {}
     try:
-        payload = user_words.read_hook_payload()
+        payload = read_tool_hook_payload() if args.event in ("", "PreToolUse") else user_words.read_hook_payload()
     except (OSError, ValueError) as exc:
+        if args.event in ("", "PreToolUse"):
+            sys.stderr.write(f"{client.title()} uguard_hook PreToolUse JSON parse error: {exc}\n")
+            print(json.dumps(pre_tool_failure(client, "【user-guard】工具请求载荷无效或超限。"), ensure_ascii=False))
+            return
         if client in ("codex", "claude") and args.event == "SessionStart":
             label = "Codex" if client == "codex" else "Claude"
             sys.stderr.write(f"{label} uguard_hook SessionStart JSON parse error: {exc}\n")
@@ -321,14 +356,17 @@ def _main_inner() -> None:
         )
     except Exception as exc:
         stack_str = traceback.format_exc()
-        if args.client in ("codex", "claude"):
-            label = "Codex" if args.client == "codex" else "Claude"
+        if ev == "PreToolUse":
+            sys.stderr.write(f"{client.title()} uguard_hook {ev}: {exc}\n{stack_str}")
+            response = pre_tool_failure(client, "【user-guard】无法完成工具门禁核验，请重试该工具。")
+        elif client in ("codex", "claude"):
+            label = "Codex" if client == "codex" else "Claude"
             sys.stderr.write(f"{label} uguard_hook {ev}: {exc}\n")
             response = {}
         else:
             if ev in ("SessionStart", "PreInvocation"):
                 response = {"injectSteps": []}
-            elif ev in ("PreToolUse", "Stop"):
+            elif ev == "Stop":
                 response = {"decision": "allow"}
             else:
                 response = {}

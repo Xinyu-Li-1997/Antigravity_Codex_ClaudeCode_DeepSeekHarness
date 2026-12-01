@@ -367,12 +367,22 @@ class TestGuardsOffline(unittest.TestCase):
             str(proj / "src" / "solver.py"),
             "docs/report.md",
             str(art_dir / "scratch" / "calc.py"),
-            str(self.plugin_data / "state" / "note.json"),
+            str(self.plugin_data / "logs" / "note.json"),
         ):
             res = status_guard.handle_pre_tool_use(
                 {**base_payload, "toolCall": {"name": "write_file", "args": {"Path": target_p}}}
             )
             self.assertEqual(res["decision"], "allow", f"允许范围内的路径 {target_p} 必须放行")
+
+        # 守卫状态目录（含 state 及其别名）禁止直接写入放行
+        for protected_p in (
+            str(self.plugin_data / "state" / "note.json"),
+            str(Path.home() / ".gemini/antigravity/plugin_data/user-guard/state/conv_user_words.md"),
+        ):
+            res = status_guard.handle_pre_tool_use(
+                {**base_payload, "toolCall": {"name": "write_file", "args": {"Path": protected_p}}}
+            )
+            self.assertEqual(res["decision"], "force_ask", f"守卫状态目录 {protected_p} 不可豁免放行")
 
         # 验证非临时目录项目支持跨端等价路径、系统临时目录、子代理/宿主对话记忆及 ~/.cache 正常放行
         cross_payload = {
@@ -384,7 +394,7 @@ class TestGuardsOffline(unittest.TestCase):
             "/mnt/x/Projects/myproj/src/a.py",
             str(Path(tempfile.gettempdir()) / "cae_stage_check.json"),
             str(Path.home() / ".gemini/antigravity/brain/subagent-uuid-001/scratch/note.md"),
-            str(Path.home() / ".gemini/antigravity/plugin_data/user-guard/state/conv_user_words.md"),
+            str(Path.home() / ".gemini/antigravity/plugin_data/user-guard/logs/trace.log"),
             str(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "memories/proj_memo.json"),
             str(Path.home() / ".cache/solver-venv/pip-wheel.json"),
         ):
@@ -2436,7 +2446,11 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                 with unittest.mock.patch.object(status_guard.tempfile, "gettempdir", return_value=str(link) if field == "temp" else tempfile.gettempdir()):
                     _, lexical, resolved, _, cwd = status_guard._collect_boundary_context({"cwd": str(self.project)}, state, logs)
                     for target in (link / "guard.json", physical / "guard.json"):
-                        self.assertTrue(status_guard._is_write_target_allowed(str(target), cwd, lexical, resolved), str(target))
+                        allowed = status_guard._is_write_target_allowed(str(target), cwd, lexical, resolved)
+                        if field == "state":
+                            self.assertFalse(allowed, f"守卫状态目录及其解析别名不可豁免: {target}")
+                        else:
+                            self.assertTrue(allowed, str(target))
 
     def test_codex_pretool_protocol(self):
         import subprocess
@@ -6424,6 +6438,243 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         )
         _, res_legit_b = run_agy("legit-bullet-prompt", narrow_read, legit_bullet_prompt, mode="enforce")
         self.assertEqual(res_legit_b["decision"], "allow")
+
+
+class TestWave2ToolGate(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="wave2-tool-gate-", dir=REPO_ROOT)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.project = self.root / "project"
+        self.plugin_data = self.project / "plugin_data"
+        self.state = self.plugin_data / "state"
+        self.logs = self.root / "logs"
+        self.home = self.root / "home"
+        self.outside = self.root / "outside"
+        self.trace = self.root / "transcript.jsonl"
+        for directory in (self.state, self.logs, self.home, self.outside):
+            directory.mkdir(parents=True)
+        self.trace.write_text("", encoding="utf-8")
+        env = unittest.mock.patch.dict(os.environ, _scrub_host_env(
+            HOME=str(self.home), USERPROFILE=str(self.home), PLUGIN_DATA=str(self.plugin_data),
+            USER_GUARD_STATE_DIR=str(self.state), USER_GUARD_LOGS_DIR=str(self.logs),
+            USER_GUARD_ENFORCE_TICKET_GATE="1",
+        ), clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def pre(self, client, name, args, **extra):
+        common = {"cwd": str(self.project), "lastUserInput": "/teamwork 核验工具边界"}
+        if client == "antigravity":
+            result = status_guard.handle_pre_tool_use({
+                **common, "conversationId": "wave2", "transcriptPath": str(self.trace),
+                "toolCall": {"name": name, "args": args}, **extra,
+            })
+            return result["decision"], result.get("reason", "")
+        result = status_guard.handle_claude_pre_tool_use({
+            **common, "_client": client, "session_id": "wave2", "transcript_path": str(self.trace),
+            "tool_name": name, "tool_input": args, **extra,
+        }, self.state, self.logs).get("hookSpecificOutput", {})
+        return result.get("permissionDecision", "allow"), result.get("permissionDecisionReason", "")
+
+    def test_state_is_protected_even_inside_project_artifacts_and_logs(self):
+        artifacts = self.root / "brain" / "wave2"
+        roots = (
+            self.state / "dispatch_plans",
+            self.state / "handoff",
+            self.state,
+            self.plugin_data / "user-guard" / "state",
+            self.home / ".codex" / "hooks" / "state",
+            self.home / ".claude" / "hooks" / "state",
+            self.home / ".gemini" / "antigravity" / "plugin_data" / "user-guard" / "state",
+        )
+        for directory in roots:
+            with self.subTest(directory=directory):
+                target = str(directory / "wave2_boundary_leases.json")
+                self.assertEqual(self.pre("antigravity", "write_file", {"Path": target},
+                                          artifactDirectoryPath=str(directory))[0], "force_ask")
+                self.assertEqual(self.pre("codex", "Write", {"file_path": target})[0], "deny")
+        for directory in (self.logs, artifacts / "scratch", self.home / ".gemini" / "antigravity" / "brain"):
+            with self.subTest(directory=directory):
+                self.assertEqual(self.pre("antigravity", "write_file", {"Path": str(directory / "note.txt")},
+                                          artifactDirectoryPath=str(artifacts))[0], "allow")
+
+        original = status_guard._resolve_nearest_existing
+        alias = self.logs / "state-alias"
+
+        def resolve(raw, base, **kwargs):
+            target = Path(raw)
+            if target.is_relative_to(alias):
+                return self.state / target.relative_to(alias)
+            return original(raw, base, **kwargs)
+
+        with unittest.mock.patch.object(status_guard, "_resolve_nearest_existing", side_effect=resolve):
+            self.assertEqual(self.pre("codex", "Write", {"file_path": str(alias / "state.json")})[0], "deny")
+
+    def test_state_directory_does_not_reuse_existing_write_lease(self):
+        scope = "dir:" + status_guard._normalize_cross_env_lexical(str(self.state))
+        lease = self.state / "wave2_boundary_leases.json"
+        user_words.atomic_write_json(lease, {"leases": {scope: time.time() + 60}, "pending": None})
+        for client, tool, decision in (("antigravity", "edit_file", "force_ask"), ("claude", "Edit", "ask")):
+            with self.subTest(client=client):
+                self.assertEqual(self.pre(client, tool, {"Path": str(self.state / "status.json")})[0], decision)
+        self.assertIsNone(json.loads(lease.read_text(encoding="utf-8"))["pending"])
+
+    def test_entrypoints_deny_bad_json_and_enforce_eight_mib_in_bytes(self):
+        import subprocess
+
+        limit = 8 * 1024 * 1024
+        oversized = '{"padding":"'.encode() + "界".encode() * (limit // 3) + b'"}'
+        self.assertGreater(len(oversized), limit)
+        for script, args in (("status_guard.py", []), ("uguard_hook.py", ["--event", "PreToolUse"])):
+            for client in ("antigravity", "claude", "codex"):
+                for raw in (b"{malformed", b'{"value":NaN}', b"[]", oversized):
+                    with self.subTest(script=script, client=client, size=len(raw)):
+                        proc = subprocess.run(
+                            [sys.executable, "-B", "-X", "utf8", str(HOOKS_DIR / script), "--client", "auto",
+                             "--state-dir", str(self.state), "--log-dir", str(self.logs), *args],
+                            input=raw, capture_output=True, timeout=10, check=True,
+                            env={**os.environ, "CAE_HARNESS_CALLER": client},
+                        )
+                        result = json.loads(proc.stdout)
+                        if client == "antigravity":
+                            self.assertEqual(result["decision"], "deny")
+                        else:
+                            self.assertEqual(result["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+                            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+                        self.assertIn(client.title().encode(), proc.stderr)
+
+    def test_auto_client_exception_uses_detected_native_protocol(self):
+        import io
+        import uguard_hook
+
+        for event in ("PreToolUse", "Stop"):
+            with self.subTest(event=event), unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_CALLER": "codex"}):
+                output, error = io.StringIO(), io.StringIO()
+                argv = ["uguard_hook.py", "--event", event]
+                with unittest.mock.patch.multiple(sys, argv=argv, stdin=io.StringIO("{}"), stdout=output, stderr=error):
+                    with unittest.mock.patch.object(uguard_hook, "dispatch_hook_event", side_effect=OSError("fixture")):
+                        uguard_hook._main_inner()
+                result = json.loads(output.getvalue())
+                self.assertIn(f"Codex uguard_hook {event}", error.getvalue())
+                if event == "PreToolUse":
+                    self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+                else:
+                    self.assertEqual(result, {})
+
+    def test_static_checks_precede_lock_and_lock_timeout_fails_closed(self):
+        def _state_lock_calls(mock_lock):
+            return [c for c in mock_lock.call_args_list if c.args and Path(c.args[0]) == self.state]
+
+        with unittest.mock.patch.object(user_words, "session_state_lock", side_effect=TimeoutError("fixture")) as lock:
+            for client, shell, command_key in (("antigravity", "run_command", "CommandLine"),
+                                                ("claude", "Bash", "command"), ("codex", "Bash", "command")):
+                with self.subTest(client=client):
+                    decision, reason = self.pre(client, shell, {command_key: "codex exec work"})
+                    self.assertEqual(decision, "deny")
+                    self.assertIn("禁止直接调用", reason)
+                    self.assertEqual(_state_lock_calls(lock), [])
+                    with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+                        decision, reason = self.pre(client, shell, {command_key: "touch ../outside/data.txt"})
+                        self.assertEqual(decision, "deny")
+                        self.assertIn("../outside/data.txt", reason)
+                        self.assertEqual(_state_lock_calls(lock), [])
+                    decision, reason = self.pre(client, shell, {command_key: "python --version"})
+                    self.assertEqual(decision, "deny")
+                    self.assertIn("无法核实工具门禁会话状态", reason)
+                    self.assertEqual(len(_state_lock_calls(lock)), 1)
+                    lock.reset_mock()
+
+    def test_installer_auto_and_dsh_require_containment_at_effective_cwd(self):
+        cases = (
+            ("python install.py --app auto --no-zotero", "deny"),
+            ("python install.py --app auto --dsh-home local/dsh --no-zotero", "allow"),
+            ("python install.py --app auto --claude-home local/cl --dsh-home ../outside/dsh --no-zotero", "deny"),
+            ("python install.py --app auto --claude-home local/cl --dsh-hom ../outside/dsh --no-zotero", "deny"),
+            ("cd ../outside && python install.py --app auto --dsh-home dsh --no-zotero", "deny"),
+            ("cd ../outside && python install.py --app auto --dsh-home ../project/dsh --no-zotero", "allow"),
+        )
+        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+            for command, expected in cases:
+                with self.subTest(command=command):
+                    self.assertEqual(self.pre("antigravity", "run_command", {"CommandLine": command})[0], expected)
+
+    def test_installer_purge_checks_ccswitch_skills_and_backups(self):
+        base = "python install.py --app auto --dsh-home local/dsh --no-zotero"
+        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+            for directory in ("skills", "backups"):
+                with self.subTest(directory=directory):
+                    protected = self.project / "ccswitch" / directory
+                    with unittest.mock.patch.dict(os.environ, {"CAE_PLAN_STATE_DIR": str(protected)}):
+                        self.assertEqual(self.pre("antigravity", "run_command", {
+                            "CommandLine": base + " --purge-ccswitch-legacy",
+                        })[0], "allow")  # 沙箱缺省不操作宿主数据库。
+                        for flag in ("--purge-ccswitch-legacy", "--purge-ccswitch-leg"):
+                            self.assertEqual(self.pre("antigravity", "run_command", {
+                                "CommandLine": base + f" {flag} --ccswitch-db ccswitch/main.db",
+                            })[0], "deny")
+
+    def test_patch_lease_for_first_target_cannot_authorize_later_target(self):
+        first_dir = self.root / "first"
+        first_dir.mkdir()
+        scope = lambda directory: "dir:" + status_guard._normalize_cross_env_lexical(str(directory))
+        lease = self.state / "wave2_boundary_leases.json"
+        patch = ("*** Begin Patch\n"
+                 "*** Update File: ../first/one.txt\n@@\n-old\n+new\n"
+                 "*** Add File: ../outside/two.txt\n+new\n*** End Patch\n")
+        expiry = time.time() + 60
+        for client, required_decision in (("antigravity", "force_ask"), ("claude", "ask")):
+            with self.subTest(client=client):
+                user_words.atomic_write_json(lease, {"leases": {scope(first_dir): expiry}, "pending": None})
+                decision, reason = self.pre(client, "apply_patch", {"patch": patch})
+                self.assertEqual(decision, required_decision)
+                self.assertIn("../outside/two.txt", reason)
+                self.assertEqual(json.loads(lease.read_text(encoding="utf-8"))["pending"]["ext_target"],
+                                 "../outside/two.txt")
+                user_words.atomic_write_json(lease, {
+                    "leases": {scope(first_dir): expiry, scope(self.outside): expiry}, "pending": None,
+                })
+                self.assertEqual(self.pre(client, "apply_patch", {"patch": patch})[0], "allow")
+                moved = patch.replace("*** Add File: ../outside/two.txt", "*** Move to: ../outside/two.txt")
+                self.assertEqual(self.pre(client, "apply_patch", {"patch": moved})[0], required_decision)
+
+    def test_workflow_manage_task_send_input_passes_through_static_guards(self):
+        for command, expected, reason_fragment in (
+            ("codex exec work", "deny", "禁止直接调用"),
+            ("touch ../outside/leak.txt", "force_ask", "manage_task"),
+            ("touch local.txt", "allow", ""),
+        ):
+            with self.subTest(command=command):
+                script = f'call_tool("manage_task", Action="send_input", TaskId="task-1", Input={command!r})'
+                decision, reason = self.pre("antigravity", "run_workflow", {"Script": script})
+                self.assertEqual(decision, expected)
+                if reason_fragment:
+                    self.assertIn(reason_fragment, reason)
+
+    def test_native_write_tools_check_path_aliases_and_conflicting_fields(self):
+        keys = ("Path", "path", "AbsolutePath", "absolute_path", "FilePath", "TargetFile",
+                "target_file", "file_path", "NotebookPath", "notebook_path")
+        for client, expected in (("claude", "ask"), ("codex", "deny")):
+            for key in keys:
+                with self.subTest(client=client, key=key):
+                    decision, reason = self.pre(client, "Edit", {key: "../outside/alias.txt"})
+                    self.assertEqual(decision, expected)
+                    self.assertIn("../outside/alias.txt", reason)
+            decision, _ = self.pre(client, "Edit", {"file_path": "local.txt", "TargetFile": "../outside/other.txt"})
+            self.assertEqual(decision, expected)
+
+    def test_shared_shell_unwrapping_keeps_pager_and_timeout_rules(self):
+        for command, expected, fragment in (
+            ("env -u OTHER sudo bash -c 'git log -1'", "deny", "--no-pager"),
+            ("env -u OTHER sudo bash -c 'antigravity --version'", "deny", "GUI"),
+            ("env -u OTHER timeout 2 bash -c 'antigravity --version'", "allow", ""),
+            ("env -u OTHER sudo bash -c 'git --no-pager log -1'", "allow", ""),
+        ):
+            with self.subTest(command=command):
+                decision, reason = self.pre("antigravity", "run_command", {"CommandLine": command})
+                self.assertEqual(decision, expected)
+                if fragment:
+                    self.assertIn(fragment, reason)
 
 
 if __name__ == "__main__":
