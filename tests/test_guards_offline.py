@@ -6526,15 +6526,19 @@ class TestWave2ToolGate(unittest.TestCase):
         limit = 8 * 1024 * 1024
         oversized = '{"padding":"'.encode() + "界".encode() * (limit // 3) + b'"}'
         self.assertGreater(len(oversized), limit)
+        client_dirs = {"antigravity": ".gemini", "claude": ".claude", "codex": ".codex"}
         for script, args in (("status_guard.py", []), ("uguard_hook.py", ["--event", "PreToolUse"])):
             for client in ("antigravity", "claude", "codex"):
+                # 安装后测试中 HOOKS_DIR 可能位于 ~/.gemini/...，需以客户端专属 state-dir 测试 --client auto 路径优先级。
+                client_state = self.root / client_dirs[client] / "state"
+                client_state.mkdir(parents=True, exist_ok=True)
                 for raw in (b"{malformed", b'{"value":NaN}', b"[]", oversized):
                     with self.subTest(script=script, client=client, size=len(raw)):
                         proc = subprocess.run(
                             [sys.executable, "-B", "-X", "utf8", str(HOOKS_DIR / script), "--client", "auto",
-                             "--state-dir", str(self.state), "--log-dir", str(self.logs), *args],
+                             "--state-dir", str(client_state), "--log-dir", str(self.logs), *args],
                             input=raw, capture_output=True, timeout=10, check=True,
-                            env={**os.environ, "CAE_HARNESS_CALLER": client},
+                            env=_scrub_host_env(CAE_HARNESS_CALLER=client),
                         )
                         result = json.loads(proc.stdout)
                         if client == "antigravity":
@@ -6543,18 +6547,33 @@ class TestWave2ToolGate(unittest.TestCase):
                             self.assertEqual(result["hookSpecificOutput"]["hookEventName"], "PreToolUse")
                             self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
                         self.assertIn(client.title().encode(), proc.stderr)
+            # 模板中性路径下，无客户端路径线索时应由 CAE_HARNESS_CALLER 识别客户端协议。
+            neutral_script = REPO_ROOT / "template" / "user-guard" / "hooks" / script
+            with self.subTest(script=script, mode="neutral_env_fallback"):
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(neutral_script), "--client", "auto",
+                     "--state-dir", str(self.state), "--log-dir", str(self.logs), *args],
+                    input=b"{malformed", capture_output=True, timeout=10, check=True,
+                    env=_scrub_host_env(CAE_HARNESS_CALLER="codex"),
+                )
+                result = json.loads(proc.stdout)
+                self.assertEqual(result["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+                self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn(b"Codex", proc.stderr)
 
     def test_auto_client_exception_uses_detected_native_protocol(self):
         import io
         import uguard_hook
 
+        neutral_file = str(self.root / "uguard_hook.py")
         for event in ("PreToolUse", "Stop"):
-            with self.subTest(event=event), unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_CALLER": "codex"}):
+            with self.subTest(event=event), unittest.mock.patch.dict(os.environ, _scrub_host_env(CAE_HARNESS_CALLER="codex"), clear=True):
                 output, error = io.StringIO(), io.StringIO()
                 argv = ["uguard_hook.py", "--event", event]
-                with unittest.mock.patch.multiple(sys, argv=argv, stdin=io.StringIO("{}"), stdout=output, stderr=error):
-                    with unittest.mock.patch.object(uguard_hook, "dispatch_hook_event", side_effect=OSError("fixture")):
-                        uguard_hook._main_inner()
+                with unittest.mock.patch.object(uguard_hook, "__file__", neutral_file):
+                    with unittest.mock.patch.multiple(sys, argv=argv, stdin=io.StringIO("{}"), stdout=output, stderr=error):
+                        with unittest.mock.patch.object(uguard_hook, "dispatch_hook_event", side_effect=OSError("fixture")):
+                            uguard_hook._main_inner()
                 result = json.loads(output.getvalue())
                 self.assertIn(f"Codex uguard_hook {event}", error.getvalue())
                 if event == "PreToolUse":
