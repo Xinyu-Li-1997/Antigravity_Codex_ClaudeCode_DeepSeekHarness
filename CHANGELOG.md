@@ -2,6 +2,28 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.0.5] - 2026-12-01
+
+面向全仓安全边界加固、零契约退化同构去重与双侧实测终验，围绕跨端调度内核、三端单入口生命周期钩子、安装分发与路由、公理机器与 Lean 4 真内核、架构图及分层文档完成全量修补与回归闭环（三端 `hooks.json` 保持字节零改动）：
+
+- **跨端调度内核、快照对账与分片加固（`template/user-guard/skills/cae-harness/scripts/_harness/{engines,dispatch,reconcile,read_plan,config,catalog}.py`、`cae_harness.py`、`tests/test_harness_offline.py`）**：
+  - **写域与快照防绕过**：收紧 `_scope_subset_of` 消除公共子串、零层 `globstar` 省略与字面目录放大绕过。`snapshot_files` 在 `fast_stat=True` 路径对 Git 已脏小文件补算 SHA-256 并在零改动核验中补记 `HEAD` 与索引变化。软超时 `completed_output()` 过滤 `has_tool` 事件防止工具输出冒充回执。
+  - **派工、对账与分片修复**：`cmd_followup --ticket` 补核 `engine`、`model` 与 `isolation` 并补齐父目录匹配 `is_file()` 校验。`cmd_batch` 修复 `os_readonly_enforced` 漏检 `staged_readonly_workspace`，对重叠物理目录的可写流在波次内串行化以消除 `peer_scopes` 竞态，并校验 `--max-rounds` 与顶层全失败状态。`reconcile.py` 补齐 `-c core.quotepath=false`、子目录相对路径裁剪、交集覆盖率与 `gate`/`batch` 终态判定修复。`read_plan.py` 补齐 `read-plan --isolation` 注册、合并同片同文件多行段并按行段核销 `cross-check`。
+  - **去重与只读副作用清理**：`_decode_output_json` 改为标准 `json.loads` 优先并移除旧式转义预扫，删除不可达软超时与分片死代码，合并 `cmd_plan --override-json` 双算逻辑。只读 `probe_backends` 移除默认删文件副作用，补齐部分输出脱敏、`fleet_profile.local.json` 先校验后解析软链守卫，并在显式 `probe --discover-models` 中顺带读取本机 Codex 限流快照。
+- **单入口钩子、生命周期门禁、安装器、状态锁与 Claude 路由加固（`template/user-guard/hooks/*`、`install.py`、`fleet_state.py`、`template/claude/router/*`、`tests/test_{guards,lifecycle,claude_and_router}_offline.py`）**：
+  - **工具门禁加固与同构去重**：将 `state_dir` 移出 R4 可写白名单，超限或畸形 `PreToolUse` 载荷及锁异常一律 fail-closed，并将无锁静态检查前移至会话锁外。补齐 `install.py` 沙箱条件检查、多目标补丁逐项校验、`run_workflow` 与 `manage_task` 守卫及 Claude/Codex 路径键覆盖。提取公共 `_lib/shell_lex.py` 并合并三端公共 `PreToolUse` 核验管线。
+  - **生命周期与门禁误报修复**：修复默认 `advisory` 模式下显式交接指令失效、显式 `advisory` 零宽限被覆写与 Codex 手动 `/compact` 误计自动熔断。修复并发轨迹追加与索引替换引发的归档冻结，收紧 `reply_repeat_guard.py` 否定前缀与并发核销竞态并前移 `off` 早退，同步修正 `handoff_gate.py` 历史拍板误拦与 `adaptive_policy.py` 小窗口阈值倒挂。
+  - **安装分发、状态锁与路由硬化**：`install.py` 自动保留无标准标题的自建规则为自定义尾段，补齐 `fleet-evolve` 残留与脚本执行前软链检查，统一 `@client` 解析并避免重装重复追加 `py.exe` 参数。`fleet_state.py` 强化未认领重载锁防覆写、提案摘要绑定与 `core_sha256` 资产全覆盖。`router.py` 叠加 `fleet_profile.local.json` 并收紧 `Host`、回环地址与畸形请求校验，`ccswitch_admin.py` 加固切卡备份与配置并发比对。
+- **公理机器 `cae-axioms` 与 Lean 4 真内核加固及同构瘦身（`template/user-guard/skills/cae-axioms/{SKILL.md,references/*,scripts/_axiom_lib/*}`、`tests/test_axioms_offline.py`）**：
+  - **Lean 4 静态与真内核双层防伪**：拦截 `;#eval`、`;#exit`、`;#reduce` 与 `@[init]`/`@[command_elab]` 等元编程逃逸，封堵大小写不敏感文件系统上的保留模块名劫持与冲突，并将空真定理签名检查推广至全部公开定理。统一原生与 WSL2 内核审计驱动并移除重复脚本副本，经本机 Windows 与 WSL2 Lean 4.36.0 真内核完成内置骨架与对抗用例实测。
+  - **原子复演、传递依赖与状态机收敛**：`export-packet` 与 `evidence.py` 追踪并打包 `.lean` 源码及传递本地导入依赖，`cmd_verify_replay` 改为副本完整核验后再原子落盘。`S4` 审计改为 `strip`，补齐 `-c core.quotepath=false`、强制 `entry_hash` 链校验、非 Git 目录导出排除输出目录及母子案卷有序双锁。合并 `rules.py` 双档校验与 `case.py` 子单事务重复实现。
+  - **软公理分册数学严谨性精化**：在 `layer1_5-math-computation.md`、`layer2m-rational-mechanics.md` 与 `cae-axioms/SKILL.md` 中精化高维间断跳跃代数不相容前提、纯线性层柱面投影沿 $z$ 轴限定、紧闭单元节点插值型基充要条件与多线性基边界、热力学正测度域内部齐次偏导与凸耗散势零点梯度条件，并修正局部笔误与内部术语冲突。
+- **分层文档校准、SVG 单源几何守卫与集成测试升级（`README.md`、`docs/`、`template/_shared/agents_spec.json`、`template/codex/agents/`、`template/user-guard/{rules/AGENTS.md,skills/cae-writing/SKILL.md,plugin.json}`、`grounding.py`、`tests/test_{v30_contracts_offline,e2e_integration}.py`、`CITATION.cff`）**：
+  - 修复 `rules/AGENTS.md` Codex 端描述冲突（四端裁剪严控 `< 16,000 B`）、三端只读代理模板细微漂移与 `cae-writing` 非特定宿主目录假设。校准二维 Euler HLLC 静止接触间断判据、预算公式排版、`handoff-mode off` 真实钩子行为及卸载备份说明，并统一全仓书面措辞与脱敏红线。
+  - 重绘并校准 `architecture-overview.svg`、`axiom-machine-architecture.svg` 与 `lifecycle-and-verification.svg`（外移上游维护旁路、居中三类冲突吸收态消除连线穿插、修正钩子阶段归属与 12 处前导空格塌陷），将 SVG 几何检查收口为 `grounding.py` 单源实现 `audit_svg_geometry`。升级端到端集成测试改为解析已安装 `hooks.json` 运行现役单入口 `uguard_hook.py`，并同步 `3.0.5` 版本元数据。
+
+---
+
 ## [3.0.4] - 2026-12-01
 
 面向长对话跨轮重构与架构升格场景，针对压缩恢复旧档冻结、短句纠偏误判确认、交接缺少已否决路线、实证门禁漏验、`cae-axioms` 冲突派生子单状态覆写与 Lean 多文件依赖校验缺陷，经原生并行实现与两轮双路跨端 `clean_room` 独立审查完成全量修复与文档对齐（三端 `hooks.json` 保持字节零改动）：
