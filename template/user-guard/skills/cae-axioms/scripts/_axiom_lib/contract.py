@@ -437,7 +437,7 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, str]] = {
         "validation_datasets": "carry",
         "residual_error_separated": "strip",
         "residual_error_witnesses": "carry",
-        "positive_inference_audit": "carry",
+        "positive_inference_audit": "strip",
         "review_exit": "carry",
         "is_surrogate_or_rom": "carry",
         "strong_classical_baseline": "carry",

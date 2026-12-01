@@ -202,6 +202,180 @@ def _detect_dependency_cycle(dep_graph: Dict[str, List[str]]) -> Optional[List[s
     return None
 
 
+def _evaluate_guards_list(
+    guards: List[Any],
+    *,
+    field_name: str,
+    default_regime: str,
+    pred_conflict_prefix: str,
+    guard_violated_prefix: str,
+    project_root: Path,
+    lean_audit: Dict[str, Any],
+    allow_probe_exec: bool,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]]]:
+    """双档（S0 domain_guards / L0 wellformed_guards）共用的前置定义域与良构守卫校验器。"""
+    issues: List[Dict[str, str]] = []
+    extra_witnesses: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(guards, 1):
+        if not isinstance(entry, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", f"{field_name}[{idx}] 必须为对象")
+        reject_unknown_fields(entry, ("expression", "status", "encoding_regime", "witnesses", "note"), f"{field_name}[{idx}]")
+        expr = strict_str(entry.get("expression"), f"{field_name}[{idx}].expression")
+        status = strict_str(entry.get("status"), f"{field_name}[{idx}].status", allowed={"satisfied", "violated"})
+        regime = strict_str(entry.get("encoding_regime"), f"{field_name}[{idx}].encoding_regime", allowed=ENCODING_REGIMES, default=default_regime)
+        gw = _verify_witness_list(
+            entry.get("witnesses"),
+            project_root,
+            lean_audit,
+            allow_probe_exec=allow_probe_exec,
+            context_label=f"{field_name}[{idx}].witnesses",
+        )
+        extra_witnesses.extend(gw)
+        if status == "violated":
+            if regime == "base_sort_predicate":
+                issues.append(_mk_issue("UNSAT", "DOMAIN_PREDICATE_CONFLICT", f"{pred_conflict_prefix}: {expr}"))
+            else:
+                issues.append(_mk_issue("ILL_FORMED", "DOMAIN_GUARD_VIOLATED", f"{guard_violated_prefix}（一.2 {regime} 不良构）: {expr}"))
+    return issues, extra_witnesses
+
+
+def _evaluate_declared_constraints_list(
+    constraints: List[Any],
+    *,
+    stage_label: str,
+    allow_prototype: bool,
+    project_root: Path,
+    lean_audit: Dict[str, Any],
+    allow_probe_exec: bool,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]], Dict[str, str], Set[str], List[str]]:
+    """双档（S3 / L2）共用的一.8 附加约束保编号七分与越权申称校验器。"""
+    issues: List[Dict[str, str]] = []
+    extra_witnesses: List[Dict[str, Any]] = []
+    constraint_roles: Dict[str, str] = {}
+    active_prototypes: Set[str] = set()
+    iv1_conflict_items: List[str] = []
+    allowed_roles_desc = sorted(OBJECTIVE_ROLES | COGNITIVE_ROLES)
+    allowed_fields = (
+        ("name", "prototype", "iv1_mode", "objective_role", "witnesses", "standard_claims", "claimed_as_axiom_standard", "norm_equiv_witnesses", "note")
+        if allow_prototype
+        else ("name", "objective_role", "witnesses", "standard_claims", "claimed_as_axiom_standard", "note")
+    )
+    for idx, item in enumerate(constraints, 1):
+        if not isinstance(item, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", f"declared_constraints[{idx}] 必须为对象")
+        reject_unknown_fields(item, allowed_fields, f"declared_constraints[{idx}]")
+        cname = strict_str(item.get("name"), f"declared_constraints[{idx}].name")
+        proto = ""
+        iv1_mode: Optional[str] = None
+        if allow_prototype:
+            proto = strict_str(item.get("prototype"), f"declared_constraints[{idx}].prototype", allowed=CONSTRAINT_PROTOTYPES)
+            if item.get("iv1_mode") is not None:
+                if proto != "IV.1":
+                    raise GateError("SCHEMA_VALUE_ERROR", f"declared_constraints[{idx}].iv1_mode 仅允许用于原型 IV.1")
+                iv1_mode = strict_str(item.get("iv1_mode"), f"declared_constraints[{idx}].iv1_mode", allowed=IV1_MODES)
+        raw_role = strict_str(item.get("objective_role"), f"declared_constraints[{idx}].objective_role")
+        role = _normalize_objective_role(raw_role)
+        if role is None:
+            raise GateError("SCHEMA_VALUE_ERROR", f"declared_constraints[{idx}].objective_role 非法: {raw_role!r}（允许: {allowed_roles_desc}）")
+        constraint_roles[cname] = role
+        item_w = _verify_witness_list(
+            item.get("witnesses"),
+            project_root,
+            lean_audit,
+            allow_probe_exec=allow_probe_exec,
+            context_label=f"declared_constraints[{idx}]({cname}).witnesses",
+        )
+        extra_witnesses.extend(item_w)
+        if allow_prototype:
+            active_prototypes.add(proto)
+            if proto == "IV.1":
+                eff_iv1_mode = iv1_mode or "universal_average_closure"
+                # 层 1.5 2B.1 / 三.3：仅当显式声明 linear_projection_in_image（满足 Π(M) ⊆ M）且具非空客观见证时相容
+                if eff_iv1_mode != "linear_projection_in_image" or not item_w:
+                    iv1_conflict_items.append(cname)
+
+        claims: Set[str] = set()
+        if item.get("standard_claims") is not None:
+            claims.update(strict_str_list(item.get("standard_claims"), f"declared_constraints[{idx}].standard_claims", allowed=STANDARD_CLAIMS, allow_none=False))
+        claimed_std = strict_bool(item.get("claimed_as_axiom_standard"), f"declared_constraints[{idx}].claimed_as_axiom_standard", default=False)
+        if claimed_std and not claims:
+            claims = {"A->T", "not_A->not_T"}
+
+        if role == "unclassified":
+            issues.append(_mk_issue(
+                "UNDETERMINED",
+                "UNCLASSIFIED_CONSTRAINT",
+                f"{stage_label} 约束 '{cname}' 尚处认知态 unclassified（一.8 严禁未核验直接放行或冒充第 5 类）",
+            ))
+            if claims:
+                issues.append(_mk_issue(
+                    "OVERREACH",
+                    "UNCLASSIFIED_STANDARD_CLAIM",
+                    f"{stage_label} 约束越权：未判定约束 '{cname}' 不得提出任何方向性标准申称 {sorted(claims)}",
+                ))
+            continue
+
+        if role in ("veto_only", "complementary_veto"):
+            issues.append(_mk_issue(
+                "UNSAT",
+                "CONSTRAINT_VETO_CONFLICT",
+                f"{stage_label} 约束否决冲突：约束 '{cname}' 相对联合断言目标处于一.8 第 4 类否决状态（{role}）",
+            ))
+
+        allowed_for_role = ROLE_IMPLIED_CLAIMS[role]
+        bad_claims = sorted(claims - allowed_for_role)
+        if bad_claims:
+            overreach_msg = (
+                f"{stage_label} 约束越权（一.8 全原型禁令）：原型 {proto} 约束 '{cname}'（角色 {role}）不得申称未获蕴含的标准 {bad_claims}"
+                if allow_prototype
+                else f"{stage_label} 约束越权（一.8）：约束 '{cname}'（角色 {role}）不得申称未获蕴含的标准 {bad_claims}"
+            )
+            issues.append(_mk_issue("OVERREACH", "CONSTRAINT_STANDARD_OVERREACH", overreach_msg))
+
+        if allow_prototype and proto == "IV.2" and (role in ("iff", "sufficient_only", "necessary_only") or bool(claims)):
+            if not item.get("norm_equiv_witnesses"):
+                issues.append(_mk_issue(
+                    "OVERREACH",
+                    "PROTO_IV2_MISSING_NORM_WITNESS",
+                    f"{stage_label} 原型 IV.2 约束越权：'{cname}' 宣称正向/必要地位或标准时须绑定 norm_equiv_witnesses（比较函数/强制性/局部等价与定理前提见证，禁止裸布尔证明位）",
+                ))
+            else:
+                nw = _verify_witness_list(
+                    item.get("norm_equiv_witnesses"),
+                    project_root,
+                    lean_audit,
+                    allow_probe_exec=allow_probe_exec,
+                    context_label=f"declared_constraints[{idx}]({cname}).norm_equiv_witnesses",
+                )
+                extra_witnesses.extend(nw)
+    return issues, extra_witnesses, constraint_roles, active_prototypes, iv1_conflict_items
+
+
+def _evaluate_positive_inference_audit(
+    payload: Dict[str, Any],
+    *,
+    stage_label: str,
+) -> Tuple[List[Dict[str, str]], bool, bool]:
+    """双档（L3 / S4）共用的第一层三.4 正向实证推理三条件校验器。"""
+    pos_audit = payload.get("positive_inference_audit")
+    if pos_audit is None:
+        return [], False, False
+    if not isinstance(pos_audit, dict):
+        raise GateError("SCHEMA_TYPE_ERROR", "positive_inference_audit 必须为对象")
+    reject_unknown_fields(pos_audit, ("premise_observation_satisfiable", "observation_non_idle", "dependency_chain_free_of_H", "note"), "positive_inference_audit")
+    p_sat = strict_bool(pos_audit.get("premise_observation_satisfiable"), "positive_inference_audit.premise_observation_satisfiable")
+    o_non_idle = strict_bool(pos_audit.get("observation_non_idle"), "positive_inference_audit.observation_non_idle")
+    dep_free = strict_bool(pos_audit.get("dependency_chain_free_of_H"), "positive_inference_audit.dependency_chain_free_of_H")
+    issues: List[Dict[str, str]] = []
+    if not p_sat:
+        issues.append(_mk_issue("VV_FAILED", "VACUOUS_PREDICTION_AGREEMENT", f"{stage_label} 违反三.4：A ∪ {{H, o_act}} 不可满足，存在空真预测相合"))
+    if not o_non_idle:
+        issues.append(_mk_issue("VV_FAILED", "IDLE_OBSERVATION_CLAIM", f"{stage_label} 违反三.4：背景前提已蕴含 H（A ⊨ H），本次观测属闲置观测"))
+    if not dep_free:
+        issues.append(_mk_issue("VV_FAILED", "CIRCULAR_CONFIRMATION", f"{stage_label} 违反三.4：辅助前提或实测陈述的取得/解释依赖链含待检假说 H，退化为循环论证"))
+    return issues, True, (p_sat and o_non_idle and dep_free)
+
+
 def _evaluate_s0_typing(
     payload: Dict[str, Any],
     project_root: Path,
@@ -219,28 +393,16 @@ def _evaluate_s0_typing(
     guards = payload.get("domain_guards")
     if not isinstance(guards, list) or not guards:
         raise GateError("MISSING_DOMAIN_GUARDS", "S0_TYPING 必须声明非空 domain_guards 列表（如 M > 0, V_k >= V_min > 0）")
-    issues: List[Dict[str, str]] = []
-    extra_witnesses: List[Dict[str, Any]] = []
-    for idx, entry in enumerate(guards, 1):
-        if not isinstance(entry, dict):
-            raise GateError("SCHEMA_TYPE_ERROR", f"domain_guards[{idx}] 必须为对象")
-        reject_unknown_fields(entry, ("expression", "status", "encoding_regime", "witnesses", "note"), f"domain_guards[{idx}]")
-        expr = strict_str(entry.get("expression"), f"domain_guards[{idx}].expression")
-        status = strict_str(entry.get("status"), f"domain_guards[{idx}].status", allowed={"satisfied", "violated"})
-        regime = strict_str(entry.get("encoding_regime"), f"domain_guards[{idx}].encoding_regime", allowed=ENCODING_REGIMES, default=default_regime)
-        gw = _verify_witness_list(
-            entry.get("witnesses"),
-            project_root,
-            lean_audit,
-            allow_probe_exec=allow_probe_exec,
-            context_label=f"domain_guards[{idx}].witnesses",
-        )
-        extra_witnesses.extend(gw)
-        if status == "violated":
-            if regime == "base_sort_predicate":
-                issues.append(_mk_issue("UNSAT", "DOMAIN_PREDICATE_CONFLICT", f"基类谓词编码下定义域前提冲突（一.2 / 一.4 良构不可满足）: {expr}"))
-            else:
-                issues.append(_mk_issue("ILL_FORMED", "DOMAIN_GUARD_VIOLATED", f"偏算子定义域守卫违约（一.2 {regime} 不良构）: {expr}"))
+    issues, extra_witnesses = _evaluate_guards_list(
+        guards,
+        field_name="domain_guards",
+        default_regime=default_regime,
+        pred_conflict_prefix="基类谓词编码下定义域前提冲突（一.2 / 一.4 良构不可满足）",
+        guard_violated_prefix="偏算子定义域守卫违约",
+        project_root=project_root,
+        lean_audit=lean_audit,
+        allow_probe_exec=allow_probe_exec,
+    )
     if payload.get("verdict") == "conflict":
         summary = payload.get("conflict_summary") or ""
         if default_regime == "base_sort_predicate":
@@ -361,98 +523,16 @@ def _evaluate_s3_closure_constraint(
     if not isinstance(constraints, list) or not constraints:
         raise GateError("MISSING_CONSTRAINTS", "S3_CLOSURE_CONSTRAINT 必须提供非空 declared_constraints 列表")
 
-    active_prototypes: Set[str] = set()
-    iv1_conflict_items: List[str] = []
-    s3_constraint_roles: Dict[str, str] = {}
-    allowed_roles_desc = sorted(OBJECTIVE_ROLES | COGNITIVE_ROLES)
-    for idx, item in enumerate(constraints, 1):
-        if not isinstance(item, dict):
-            raise GateError("SCHEMA_TYPE_ERROR", f"declared_constraints[{idx}] 必须为对象")
-        reject_unknown_fields(
-            item,
-            ("name", "prototype", "iv1_mode", "objective_role", "witnesses", "standard_claims", "claimed_as_axiom_standard", "norm_equiv_witnesses", "note"),
-            f"declared_constraints[{idx}]",
-        )
-        cname = strict_str(item.get("name"), f"declared_constraints[{idx}].name")
-        proto = strict_str(item.get("prototype"), f"declared_constraints[{idx}].prototype", allowed=CONSTRAINT_PROTOTYPES)
-        iv1_mode: Optional[str] = None
-        if item.get("iv1_mode") is not None:
-            if proto != "IV.1":
-                raise GateError("SCHEMA_VALUE_ERROR", f"declared_constraints[{idx}].iv1_mode 仅允许用于原型 IV.1")
-            iv1_mode = strict_str(item.get("iv1_mode"), f"declared_constraints[{idx}].iv1_mode", allowed=IV1_MODES)
-        raw_role = strict_str(item.get("objective_role"), f"declared_constraints[{idx}].objective_role")
-        role = _normalize_objective_role(raw_role)
-        if role is None:
-            raise GateError("SCHEMA_VALUE_ERROR", f"declared_constraints[{idx}].objective_role 非法: {raw_role!r}（允许: {allowed_roles_desc}）")
-        s3_constraint_roles[cname] = role
-        item_w = _verify_witness_list(
-            item.get("witnesses"),
-            project_root,
-            lean_audit,
-            allow_probe_exec=allow_probe_exec,
-            context_label=f"declared_constraints[{idx}]({cname}).witnesses",
-        )
-        extra_witnesses.extend(item_w)
-        active_prototypes.add(proto)
-        if proto == "IV.1":
-            eff_iv1_mode = iv1_mode or "universal_average_closure"
-            # 层 1.5 2B.1 / 三.3：仅当显式声明 linear_projection_in_image（M ⊆ Im(Π)）且具非空客观见证时相容
-            if eff_iv1_mode != "linear_projection_in_image" or not item_w:
-                iv1_conflict_items.append(cname)
-
-        claims: Set[str] = set()
-        if item.get("standard_claims") is not None:
-            claims.update(strict_str_list(item.get("standard_claims"), f"declared_constraints[{idx}].standard_claims", allowed=STANDARD_CLAIMS, allow_none=False))
-        claimed_std = strict_bool(item.get("claimed_as_axiom_standard"), f"declared_constraints[{idx}].claimed_as_axiom_standard", default=False)
-        if claimed_std and not claims:
-            claims = {"A->T", "not_A->not_T"}
-
-        if role == "unclassified":
-            issues.append(_mk_issue(
-                "UNDETERMINED",
-                "UNCLASSIFIED_CONSTRAINT",
-                f"S3 约束 '{cname}' 尚处认知态 unclassified（一.8 严禁未核验直接放行或冒充第 5 类）",
-            ))
-            if claims:
-                issues.append(_mk_issue(
-                    "OVERREACH",
-                    "UNCLASSIFIED_STANDARD_CLAIM",
-                    f"S3 约束越权：未判定约束 '{cname}' 不得提出任何方向性标准申称 {sorted(claims)}",
-                ))
-            continue
-
-        if role in ("veto_only", "complementary_veto"):
-            issues.append(_mk_issue(
-                "UNSAT",
-                "CONSTRAINT_VETO_CONFLICT",
-                f"S3 约束否决冲突：约束 '{cname}' 相对联合断言目标处于一.8 第 4 类否决状态（{role}）",
-            ))
-
-        allowed_for_role = ROLE_IMPLIED_CLAIMS[role]
-        bad_claims = sorted(claims - allowed_for_role)
-        if bad_claims:
-            issues.append(_mk_issue(
-                "OVERREACH",
-                "CONSTRAINT_STANDARD_OVERREACH",
-                f"S3 约束越权（一.8 全原型禁令）：原型 {proto} 约束 '{cname}'（角色 {role}）不得申称未获蕴含的标准 {bad_claims}",
-            ))
-
-        if proto == "IV.2" and (role in ("iff", "sufficient_only", "necessary_only") or bool(claims)):
-            if not item.get("norm_equiv_witnesses"):
-                issues.append(_mk_issue(
-                    "OVERREACH",
-                    "PROTO_IV2_MISSING_NORM_WITNESS",
-                    f"S3 原型 IV.2 约束越权：'{cname}' 宣称正向/必要地位或标准时须绑定 norm_equiv_witnesses（比较函数/强制性/局部等价与定理前提见证，禁止裸布尔证明位）",
-                ))
-            else:
-                nw = _verify_witness_list(
-                    item.get("norm_equiv_witnesses"),
-                    project_root,
-                    lean_audit,
-                    allow_probe_exec=allow_probe_exec,
-                    context_label=f"declared_constraints[{idx}]({cname}).norm_equiv_witnesses",
-                )
-                extra_witnesses.extend(nw)
+    c_issues, c_witnesses, s3_constraint_roles, active_prototypes, iv1_conflict_items = _evaluate_declared_constraints_list(
+        constraints,
+        stage_label="S3",
+        allow_prototype=True,
+        project_root=project_root,
+        lean_audit=lean_audit,
+        allow_probe_exec=allow_probe_exec,
+    )
+    issues.extend(c_issues)
+    extra_witnesses.extend(c_witnesses)
 
     if iv1_conflict_items:
         if "II" in active_prototypes:
@@ -829,26 +909,18 @@ def _evaluate_l0_wellformed(
         if not strict_bool(payload.get("carrier_vs_proposition_checked"), "L0_WELLFORMED.carrier_vs_proposition_checked"):
             issues.append(_mk_issue("ILL_FORMED", "CARRIER_PROPOSITION_CONFLATION", "L0 违反一.1：未将符号载体局部差错与命题语义及推演污染独立核验"))
 
-    for idx, entry in enumerate(guards, 1):
-        if not isinstance(entry, dict):
-            raise GateError("SCHEMA_TYPE_ERROR", f"wellformed_guards[{idx}] 必须为对象")
-        reject_unknown_fields(entry, ("expression", "status", "encoding_regime", "witnesses", "note"), f"wellformed_guards[{idx}]")
-        expr = strict_str(entry.get("expression"), f"wellformed_guards[{idx}].expression")
-        status = strict_str(entry.get("status"), f"wellformed_guards[{idx}].status", allowed={"satisfied", "violated"})
-        regime = strict_str(entry.get("encoding_regime"), f"wellformed_guards[{idx}].encoding_regime", allowed=ENCODING_REGIMES, default=default_regime)
-        gw = _verify_witness_list(
-            entry.get("witnesses"),
-            project_root,
-            lean_audit,
-            allow_probe_exec=allow_probe_exec,
-            context_label=f"wellformed_guards[{idx}].witnesses",
-        )
-        extra_witnesses.extend(gw)
-        if status == "violated":
-            if regime == "base_sort_predicate":
-                issues.append(_mk_issue("UNSAT", "DOMAIN_PREDICATE_CONFLICT", f"L0 基类谓词编码下前置域前提冲突（一.2 / 一.4 良构不可满足）: {expr}"))
-            else:
-                issues.append(_mk_issue("ILL_FORMED", "DOMAIN_GUARD_VIOLATED", f"L0 类型或前置守卫违约（一.2 {regime} 不良构）: {expr}"))
+    g_issues, g_witnesses = _evaluate_guards_list(
+        guards,
+        field_name="wellformed_guards",
+        default_regime=default_regime,
+        pred_conflict_prefix="L0 基类谓词编码下前置域前提冲突（一.2 / 一.4 良构不可满足）",
+        guard_violated_prefix="L0 类型或前置守卫违约",
+        project_root=project_root,
+        lean_audit=lean_audit,
+        allow_probe_exec=allow_probe_exec,
+    )
+    issues.extend(g_issues)
+    extra_witnesses.extend(g_witnesses)
 
     definitions = payload.get("definitions")
     if definitions is None:
@@ -1091,67 +1163,16 @@ def _evaluate_l2_constraint_role(
     if not isinstance(constraints, list) or not constraints:
         raise GateError("MISSING_CONSTRAINTS", "L2_CONSTRAINT_ROLE 必须提供非空 declared_constraints 列表（一.8 保编号七分核验）")
 
-    allowed_roles_desc = sorted(OBJECTIVE_ROLES | COGNITIVE_ROLES)
-    l2_constraint_roles: Dict[str, str] = {}
-    for idx, item in enumerate(constraints, 1):
-        if not isinstance(item, dict):
-            raise GateError("SCHEMA_TYPE_ERROR", f"declared_constraints[{idx}] 必须为对象")
-        reject_unknown_fields(
-            item,
-            ("name", "objective_role", "witnesses", "standard_claims", "claimed_as_axiom_standard", "note"),
-            f"declared_constraints[{idx}]",
-        )
-        cname = strict_str(item.get("name"), f"declared_constraints[{idx}].name")
-        raw_role = strict_str(item.get("objective_role"), f"declared_constraints[{idx}].objective_role")
-        role = _normalize_objective_role(raw_role)
-        if role is None:
-            raise GateError("SCHEMA_VALUE_ERROR", f"declared_constraints[{idx}].objective_role 非法: {raw_role!r}（允许: {allowed_roles_desc}）")
-        l2_constraint_roles[cname] = role
-        item_w = _verify_witness_list(
-            item.get("witnesses"),
-            project_root,
-            lean_audit,
-            allow_probe_exec=allow_probe_exec,
-            context_label=f"declared_constraints[{idx}]({cname}).witnesses",
-        )
-        extra_witnesses.extend(item_w)
-
-        claims: Set[str] = set()
-        if item.get("standard_claims") is not None:
-            claims.update(strict_str_list(item.get("standard_claims"), f"declared_constraints[{idx}].standard_claims", allowed=STANDARD_CLAIMS, allow_none=False))
-        claimed_std = strict_bool(item.get("claimed_as_axiom_standard"), f"declared_constraints[{idx}].claimed_as_axiom_standard", default=False)
-        if claimed_std and not claims:
-            claims = {"A->T", "not_A->not_T"}
-
-        if role == "unclassified":
-            issues.append(_mk_issue(
-                "UNDETERMINED",
-                "UNCLASSIFIED_CONSTRAINT",
-                f"L2 约束 '{cname}' 尚处认知态 unclassified（一.8 严禁未核验直接放行或冒充第 5 类）",
-            ))
-            if claims:
-                issues.append(_mk_issue(
-                    "OVERREACH",
-                    "UNCLASSIFIED_STANDARD_CLAIM",
-                    f"L2 约束越权：未判定约束 '{cname}' 不得提出任何方向性标准申称 {sorted(claims)}",
-                ))
-            continue
-
-        if role in ("veto_only", "complementary_veto"):
-            issues.append(_mk_issue(
-                "UNSAT",
-                "CONSTRAINT_VETO_CONFLICT",
-                f"L2 约束否决冲突：约束 '{cname}' 相对联合断言目标处于一.8 第 4 类否决状态（{role}）",
-            ))
-
-        allowed_for_role = ROLE_IMPLIED_CLAIMS[role]
-        bad_claims = sorted(claims - allowed_for_role)
-        if bad_claims:
-            issues.append(_mk_issue(
-                "OVERREACH",
-                "CONSTRAINT_STANDARD_OVERREACH",
-                f"L2 约束越权（一.8）：约束 '{cname}'（角色 {role}）不得申称未获蕴含的标准 {bad_claims}",
-            ))
+    c_issues, c_witnesses, l2_constraint_roles, _, _ = _evaluate_declared_constraints_list(
+        constraints,
+        stage_label="L2",
+        allow_prototype=False,
+        project_root=project_root,
+        lean_audit=lean_audit,
+        allow_probe_exec=allow_probe_exec,
+    )
+    issues.extend(c_issues)
+    extra_witnesses.extend(c_witnesses)
 
     pairs = payload.get("constraint_pairs")
     if pairs is None:
@@ -1275,22 +1296,8 @@ def _evaluate_l3_empirical_exit(
     if overlap:
         issues.append(_mk_issue("VV_FAILED", "DATASET_LEAKAGE", f"L3 拟合/构造与独立检验泄漏（三.2）：条目 {overlap} 同时出现在 construction_inputs 与 evaluation_inputs"))
 
-    pos_audit = payload.get("positive_inference_audit")
-    pos_audit_all_true = False
-    if pos_audit is not None:
-        if not isinstance(pos_audit, dict):
-            raise GateError("SCHEMA_TYPE_ERROR", "positive_inference_audit 必须为对象")
-        reject_unknown_fields(pos_audit, ("premise_observation_satisfiable", "observation_non_idle", "dependency_chain_free_of_H", "note"), "positive_inference_audit")
-        p_sat = strict_bool(pos_audit.get("premise_observation_satisfiable"), "positive_inference_audit.premise_observation_satisfiable")
-        o_non_idle = strict_bool(pos_audit.get("observation_non_idle"), "positive_inference_audit.observation_non_idle")
-        dep_free = strict_bool(pos_audit.get("dependency_chain_free_of_H"), "positive_inference_audit.dependency_chain_free_of_H")
-        if not p_sat:
-            issues.append(_mk_issue("VV_FAILED", "VACUOUS_PREDICTION_AGREEMENT", "L3 违反三.4：A ∪ {H, o_act} 不可满足，存在空真预测相合"))
-        if not o_non_idle:
-            issues.append(_mk_issue("VV_FAILED", "IDLE_OBSERVATION_CLAIM", "L3 违反三.4：背景前提已蕴含 H（A ⊨ H），本次观测属闲置观测"))
-        if not dep_free:
-            issues.append(_mk_issue("VV_FAILED", "CIRCULAR_CONFIRMATION", "L3 违反三.4：辅助前提或实测陈述的取得/解释依赖链含待检假说 H，退化为循环论证"))
-        pos_audit_all_true = p_sat and o_non_idle and dep_free
+    pos_issues, pos_present, pos_audit_all_true = _evaluate_positive_inference_audit(payload, stage_label="L3")
+    issues.extend(pos_issues)
 
     exit_issues, exit_witnesses, exit_meta = _evaluate_review_exit_block(
         payload,
@@ -1304,7 +1311,7 @@ def _evaluate_l3_empirical_exit(
     extra_witnesses.extend(exit_witnesses)
 
     # 队列 B 三.4 条件收紧（方案 B）：仅在外部实测通过且申报正向充分证书（冲击 VERIFIED_T_ASSERTED）时必填 positive_inference_audit
-    if val_status == "passed" and exit_meta["t_assertion_eligible"] is True and pos_audit is None:
+    if val_status == "passed" and exit_meta["t_assertion_eligible"] is True and not pos_present:
         issues.append(_mk_issue(
             "VV_FAILED",
             "MISSING_POSITIVE_INFERENCE_AUDIT",
@@ -1375,22 +1382,8 @@ def _evaluate_s4_local_spectral_vv(
         )
         extra_witnesses.extend(rw)
 
-    pos_audit = payload.get("positive_inference_audit")
-    pos_audit_all_true = False
-    if pos_audit is not None:
-        if not isinstance(pos_audit, dict):
-            raise GateError("SCHEMA_TYPE_ERROR", "positive_inference_audit 必须为对象")
-        reject_unknown_fields(pos_audit, ("premise_observation_satisfiable", "observation_non_idle", "dependency_chain_free_of_H", "note"), "positive_inference_audit")
-        p_sat = strict_bool(pos_audit.get("premise_observation_satisfiable"), "positive_inference_audit.premise_observation_satisfiable")
-        o_non_idle = strict_bool(pos_audit.get("observation_non_idle"), "positive_inference_audit.observation_non_idle")
-        dep_free = strict_bool(pos_audit.get("dependency_chain_free_of_H"), "positive_inference_audit.dependency_chain_free_of_H")
-        if not p_sat:
-            issues.append(_mk_issue("VV_FAILED", "VACUOUS_PREDICTION_AGREEMENT", "S4 违反三.4：A ∪ {H, o_act} 不可满足，存在空真预测相合"))
-        if not o_non_idle:
-            issues.append(_mk_issue("VV_FAILED", "IDLE_OBSERVATION_CLAIM", "S4 违反三.4：背景前提已蕴含 H（A ⊨ H），本次观测属闲置观测"))
-        if not dep_free:
-            issues.append(_mk_issue("VV_FAILED", "CIRCULAR_CONFIRMATION", "S4 违反三.4：辅助前提或实测陈述的取得/解释依赖链含待检假说 H，退化为循环论证"))
-        pos_audit_all_true = p_sat and o_non_idle and dep_free
+    pos_issues, pos_present, pos_audit_all_true = _evaluate_positive_inference_audit(payload, stage_label="S4")
+    issues.extend(pos_issues)
 
     exit_issues, exit_witnesses, exit_meta = _evaluate_review_exit_block(
         payload,
@@ -1403,7 +1396,7 @@ def _evaluate_s4_local_spectral_vv(
     issues.extend(exit_issues)
     extra_witnesses.extend(exit_witnesses)
 
-    if val_status == "passed" and exit_meta["t_assertion_eligible"] is True and pos_audit is None:
+    if val_status == "passed" and exit_meta["t_assertion_eligible"] is True and not pos_present:
         issues.append(_mk_issue(
             "VV_FAILED",
             "MISSING_POSITIVE_INFERENCE_AUDIT",

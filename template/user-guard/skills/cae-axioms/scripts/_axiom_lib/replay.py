@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -70,6 +71,7 @@ _TREE_SKIP_DIRS = frozenset({
 _ARTIFACT_KIND_PRIORITY = {
     "probe_target": 50,
     "domain_spec": 40,
+    "lean_source": 35,
     "lean_artifact": 30,
     "probe_receipt": 25,
     "source_file": 20,
@@ -181,6 +183,14 @@ def _build_blind_stage_view(stage: str, rec: Dict[str, Any]) -> Dict[str, Any]:
                 "kernel_full_name": w.get("kernel_full_name"),
                 "verification_level": w.get("verification_level"),
                 "lean_source_sha256": w.get("lean_source_sha256"),
+                "lean_local_imports": [
+                    {
+                        "module": d.get("module"),
+                        "lean_source_sha256": d.get("lean_source_sha256"),
+                    }
+                    for d in (w.get("lean_local_imports") or [])
+                    if isinstance(d, dict) and d.get("module")
+                ],
                 "kernel_type_sha256": w.get("kernel_type_sha256"),
                 "artifact_binding": w.get("artifact_binding") or "",
                 "artifact_files": [af.get("file") for af in (w.get("artifact_files") or [])],
@@ -302,14 +312,24 @@ def _verify_blind_assertions(
     return mismatches
 
 
+def _is_under_excluded_prefix(norm_rel: str, excluded_prefixes: Set[str]) -> bool:
+    return any(norm_rel == pfx or norm_rel.startswith(pfx + "/") for pfx in excluded_prefixes)
+
+
 def _collect_project_file_tree_hashes(
     project_root: Path,
     *,
     excluded_rel_paths: Optional[Set[str]] = None,
+    excluded_rel_prefixes: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """机械派生受跟踪文件树路径->哈希清单（使用 git ls-files -z 防非 ASCII 路径跳过，并排除案卷自身防导包回写自毁）。"""
+    """机械派生受跟踪文件树路径->哈希清单（使用 git ls-files -z 防非 ASCII 路径跳过，并排除案卷自身与复演包目录防导包回写自毁）。"""
     root_res = _reject_links(project_root, label="课题根目录").resolve()
     excluded = {str(p).replace("\\", "/").lstrip("./") for p in (excluded_rel_paths or set()) if p}
+    excl_prefixes = {
+        str(p).replace("\\", "/").lstrip("./").rstrip("/")
+        for p in (excluded_rel_prefixes or set())
+        if str(p).replace("\\", "/").lstrip("./").rstrip("/")
+    }
     rel_paths: List[str] = []
     used_git = False
     try:
@@ -330,8 +350,17 @@ def _collect_project_file_tree_hashes(
 
     if not used_git:
         for dirpath, dirnames, filenames in os.walk(root_res):
-            dirnames[:] = sorted(d for d in dirnames if d not in _TREE_SKIP_DIRS)
             dp = Path(dirpath)
+            rel_dir = "" if dp == root_res else dp.relative_to(root_res).as_posix()
+            kept_dirs: List[str] = []
+            for d in sorted(dirnames):
+                if d in _TREE_SKIP_DIRS:
+                    continue
+                sub_rel = f"{rel_dir}/{d}" if rel_dir else d
+                if excl_prefixes and _is_under_excluded_prefix(sub_rel, excl_prefixes):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
             for fn in sorted(filenames):
                 fp = dp / fn
                 if _is_link_or_reparse(fp):
@@ -341,7 +370,7 @@ def _collect_project_file_tree_hashes(
     entries: List[Dict[str, Any]] = []
     for rel in sorted(set(rel_paths)):
         norm_rel = rel.replace("\\", "/").lstrip("./")
-        if norm_rel in excluded:
+        if norm_rel in excluded or (excl_prefixes and _is_under_excluded_prefix(norm_rel, excl_prefixes)):
             continue
         fp = root_res / rel
         if not fp.is_file() or _is_link_or_reparse(fp):
@@ -362,14 +391,20 @@ def _capture_mechanical_git_diff(
     base_head: Optional[str],
     *,
     excluded_rel_paths: Optional[Set[str]] = None,
+    excluded_rel_prefixes: Optional[Set[str]] = None,
 ) -> Optional[str]:
-    """机械捕获基线 diff，自动剥离案卷 JSON 与含公理自评载荷字段的 JSON diff 块（B09 防泄漏）。"""
+    """机械捕获基线 diff，关闭 core.quotepath 防非 ASCII 路径逃逸，自动剥离案卷 JSON 与含公理自评载荷字段的 JSON diff 块（B09 防泄漏）。"""
     if not base_head:
         return None
     excl = excluded_rel_paths or set()
+    excl_prefixes = {
+        str(p).replace("\\", "/").lstrip("./").rstrip("/")
+        for p in (excluded_rel_prefixes or set())
+        if str(p).replace("\\", "/").lstrip("./").rstrip("/")
+    }
     try:
         raw_diff = subprocess.check_output(
-            ["git", "diff", base_head],
+            ["git", "-c", "core.quotepath=false", "diff", base_head],
             cwd=str(project_root),
             stderr=subprocess.DEVNULL,
             text=True,
@@ -378,7 +413,7 @@ def _capture_mechanical_git_diff(
             timeout=10,
         )
         status_txt = subprocess.check_output(
-            ["git", "status", "--short"],
+            ["git", "-c", "core.quotepath=false", "status", "--short"],
             cwd=str(project_root),
             stderr=subprocess.DEVNULL,
             text=True,
@@ -389,7 +424,7 @@ def _capture_mechanical_git_diff(
     except (OSError, subprocess.SubprocessError):
         return None
 
-    # 逐文件块过滤掉案卷本身与含自评载荷特征的 JSON 文件块
+    # 逐文件块过滤掉案卷本身、复演包目录与含自评载荷特征的 JSON 文件块
     filtered_blocks: List[str] = []
     skipped_files: List[str] = []
     if raw_diff.strip():
@@ -400,8 +435,9 @@ def _capture_mechanical_git_diff(
             first_line = blk.splitlines()[0]
             m_hdr = re.match(r"^diff --git a/(.+?) b/(.+)$", first_line)
             b_path = m_hdr.group(2).strip() if m_hdr else ""
-            is_excluded_path = b_path in excl
-            is_sensitive_json = b_path.lower().endswith(".json") and any(mk in blk for mk in _SENSITIVE_DIFF_MARKERS)
+            norm_b = b_path.replace("\\", "/").lstrip("./")
+            is_excluded_path = (norm_b in excl) or (bool(excl_prefixes) and _is_under_excluded_prefix(norm_b, excl_prefixes))
+            is_sensitive_json = norm_b.lower().endswith(".json") and any(mk in blk for mk in _SENSITIVE_DIFF_MARKERS)
             if is_excluded_path or is_sensitive_json:
                 skipped_files.append(b_path or "<unknown>")
                 continue
@@ -629,13 +665,15 @@ def _verify_replay_attempts_chain(case_doc: Dict[str, Any]) -> None:
             raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条非对象")
         if entry.get("attempt_seq") != idx:
             raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 序号断裂：期望 {idx}，实际 {entry.get('attempt_seq')!r}")
-        if "entry_hash" in entry:
-            if entry.get("prev_hash") != expected_prev:
-                raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条 prev_hash 断裂")
-            body = {k: v for k, v in entry.items() if k != "entry_hash"}
-            if canonical_json_sha256(body)[:24] != entry["entry_hash"]:
-                raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条哈希校验失败")
-            expected_prev = str(entry["entry_hash"])
+        entry_hash = entry.get("entry_hash")
+        if not isinstance(entry_hash, str) or not entry_hash:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条缺少有效 entry_hash")
+        if entry.get("prev_hash") != expected_prev:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条 prev_hash 断裂")
+        body = {k: v for k, v in entry.items() if k != "entry_hash"}
+        if canonical_json_sha256(body)[:24] != entry_hash:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条哈希校验失败")
+        expected_prev = entry_hash
 
 
 def _safe_clear_existing_packet_dir(out_dir: Path, *, project_root: Path, case_path: Path) -> None:
@@ -711,12 +749,26 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         blobs_dir.mkdir(parents=True, exist_ok=True)
 
         # S12 清零：按优先级合并同一文件的 kind，确保 probe_target 始终保留 raw 哈希模式
+        root_res = project_root.resolve()
         rel_files_to_pack: Dict[str, str] = {}
+        external_lean_to_pack: Dict[str, Path] = {}
 
         def _add_pack_file(rpath: str, kind: str) -> None:
             prev = rel_files_to_pack.get(rpath)
             if prev is None or _ARTIFACT_KIND_PRIORITY.get(kind, 0) > _ARTIFACT_KIND_PRIORITY.get(prev, 0):
                 rel_files_to_pack[rpath] = kind
+
+        def _add_lean_source_file(lpath_raw: str, mod_name: str) -> None:
+            if not lpath_raw:
+                return
+            lp = _reject_links(Path(lpath_raw), label="Lean 源码包内制品").resolve()
+            if not lp.is_file():
+                raise GateError("WITNESS_FILE_MISSING", f"导包时找不到 Lean 源码文件: {lpath_raw}")
+            if lp.is_relative_to(root_res):
+                _add_pack_file(lp.relative_to(root_res).as_posix(), "lean_source")
+            else:
+                safe_mod = re.sub(r"[^A-Za-z0-9_'-]", "_", str(mod_name or lp.stem))
+                external_lean_to_pack[f"__lean__/{safe_mod}.lean"] = lp
 
         for st in covered_stages:
             rec = records[st]
@@ -734,11 +786,14 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
                     if isinstance(dom, dict) and dom.get("file"):
                         _add_pack_file(str(dom["file"]), "domain_spec")
                 elif wtype == "lean_theorem":
+                    _add_lean_source_file(str(w.get("lean_source_path") or ""), str(w.get("module") or ""))
+                    for dep in w.get("lean_local_imports") or []:
+                        if isinstance(dep, dict):
+                            _add_lean_source_file(str(dep.get("lean_source_path") or ""), str(dep.get("module") or ""))
                     for af in w.get("artifact_files") or []:
                         if af.get("file"):
                             _add_pack_file(str(af["file"]), "lean_artifact")
 
-        root_res = project_root.resolve()
         extra_included_paths: List[str] = []
         for extra_rel in (getattr(args, "include_path", None) or []):
             cand = _reject_links(root_res / extra_rel, label="include-path").resolve()
@@ -749,7 +804,9 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
             extra_included_paths.append(rel_posix)
 
         artifacts: List[Dict[str, Any]] = []
-        for idx, (rel_path, kind) in enumerate(sorted(rel_files_to_pack.items()), 1):
+        art_idx = 0
+        for rel_path, kind in sorted(rel_files_to_pack.items()):
+            art_idx += 1
             fp = _reject_links(root_res / rel_path, label="包内制品").resolve()
             if not fp.is_relative_to(root_res) or not fp.is_file():
                 raise GateError("WITNESS_FILE_MISSING", f"导包时找不到锚定文件: {rel_path}")
@@ -757,22 +814,44 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
             blob_sha = _write_blob(blobs_dir, raw_bytes)
             h = compute_bytes_hashes(raw_bytes, fp, force_raw=(kind == "probe_target"))
             artifacts.append({
-                "id": f"art_{idx:03d}",
+                "id": f"art_{art_idx:03d}",
                 "rel_path": rel_path,
                 "kind": kind,
                 "blob_sha256": blob_sha,
                 **h,
             })
+        for logical_rel, lp in sorted(external_lean_to_pack.items()):
+            art_idx += 1
+            raw_bytes = lp.read_bytes()
+            blob_sha = _write_blob(blobs_dir, raw_bytes)
+            h = compute_bytes_hashes(raw_bytes, lp)
+            artifacts.append({
+                "id": f"art_{art_idx:03d}",
+                "rel_path": logical_rel,
+                "kind": "lean_source",
+                "blob_sha256": blob_sha,
+                **h,
+            })
 
         excl_case: Set[str] = set()
+        excl_prefixes: Set[str] = set()
         excluded_case_rel: Optional[str] = None
+        excluded_packet_dir_rel: Optional[str] = None
         case_res = case_path.resolve()
         if case_res.is_relative_to(root_res):
             excluded_case_rel = case_res.relative_to(root_res).as_posix()
             excl_case.add(excluded_case_rel)
             lock_rel = (case_res.parent / f".{case_res.name}.lock").relative_to(root_res).as_posix()
             excl_case.add(lock_rel)
-        tree_entries = _collect_project_file_tree_hashes(project_root, excluded_rel_paths=excl_case)
+        out_res = out_dir.resolve()
+        if out_res.is_relative_to(root_res) and out_res != root_res:
+            excluded_packet_dir_rel = out_res.relative_to(root_res).as_posix()
+            excl_prefixes.add(excluded_packet_dir_rel)
+        tree_entries = _collect_project_file_tree_hashes(
+            project_root,
+            excluded_rel_paths=excl_case,
+            excluded_rel_prefixes=excl_prefixes,
+        )
         tree_bytes = (json.dumps(tree_entries, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
         tree_blob_sha = _write_blob(blobs_dir, tree_bytes)
         artifacts.append({
@@ -788,7 +867,12 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         })
 
         base_head = (case_doc.get("init_baseline") or {}).get("head_commit")
-        diff_text = _capture_mechanical_git_diff(project_root, base_head, excluded_rel_paths=excl_case)
+        diff_text = _capture_mechanical_git_diff(
+            project_root,
+            base_head,
+            excluded_rel_paths=excl_case,
+            excluded_rel_prefixes=excl_prefixes,
+        )
         diff_blob_sha: Optional[str] = None
         if diff_text is not None:
             diff_bytes = diff_text.encode("utf-8")
@@ -845,6 +929,7 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
             "case_head_digest": case_head_digest,
             "artifacts_union_sha256": artifacts_union_sha,
             "excluded_case_rel_path": excluded_case_rel,
+            "excluded_packet_dir_rel_path": excluded_packet_dir_rel,
             "file_tree_blob_sha256": tree_blob_sha,
             "git_diff_blob_sha256": diff_blob_sha,
             "artifacts": artifacts,
@@ -1032,21 +1117,35 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 "REPLAY_PACKET_HASH_MISMATCH",
                 "复演包与当前审查单的有效命题、锚定哈希、关口摘要或状态机/驱动代码版本不匹配",
             )
-        # 校验受跟踪文件树自导包后未发生未锚定依赖篡改（B02；排除案卷自身及其提交锁文件防导包回写与 Windows 锁读取自毁）
+        # 校验受跟踪文件树自导包后未发生未锚定依赖篡改（B02；排除案卷自身、提交锁与包内复演目录防导包回写自毁）
         root_res_verify = project_root.resolve()
         verify_excl_case: Set[str] = set()
+        verify_excl_prefixes: Set[str] = set()
         expected_excl_rel: Optional[str] = None
+        expected_pkt_excl_rel: Optional[str] = None
         case_res_verify = case_path.resolve()
         if case_res_verify.is_relative_to(root_res_verify):
             expected_excl_rel = case_res_verify.relative_to(root_res_verify).as_posix()
             verify_excl_case.add(expected_excl_rel)
             verify_excl_case.add((case_res_verify.parent / f".{case_res_verify.name}.lock").relative_to(root_res_verify).as_posix())
+        if packet_dir.is_relative_to(root_res_verify) and packet_dir != root_res_verify:
+            expected_pkt_excl_rel = packet_dir.relative_to(root_res_verify).as_posix()
+            verify_excl_prefixes.add(expected_pkt_excl_rel)
         if manifest.get("excluded_case_rel_path") != expected_excl_rel:
             raise GateError(
                 "REPLAY_PACKET_HASH_MISMATCH",
                 "复演包声明的 excluded_case_rel_path 与当前审查单路径不匹配",
             )
-        cur_tree_entries = _collect_project_file_tree_hashes(project_root, excluded_rel_paths=verify_excl_case)
+        if "excluded_packet_dir_rel_path" in manifest and manifest.get("excluded_packet_dir_rel_path") != expected_pkt_excl_rel:
+            raise GateError(
+                "REPLAY_PACKET_HASH_MISMATCH",
+                "复演包声明的 excluded_packet_dir_rel_path 与当前复演包路径不匹配",
+            )
+        cur_tree_entries = _collect_project_file_tree_hashes(
+            project_root,
+            excluded_rel_paths=verify_excl_case,
+            excluded_rel_prefixes=verify_excl_prefixes,
+        )
         cur_tree_sha = hashlib.sha256(
             (json.dumps(cur_tree_entries, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
         ).hexdigest()
@@ -1230,14 +1329,16 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 {"insufficient_stages": insufficient_stages, "requested_paths": requested_paths, "attempt_seq": attempt_entry["attempt_seq"]},
             )
 
-        # 5. 全覆盖关口均为 consistent 且盲推比对通过：处理整单终态升格或单关复演（O-B1 / O-B2 / B03 / B4 / B5）
+        # 5. 全覆盖关口均为 consistent 且盲推比对通过：在独立工作副本上完成全部 Lean 升级与探针重跑后再原子落盘（杜绝半升格 BROKEN_STAGE_CHAIN）
         rerun_probes: List[Dict[str, Any]] = []
         if is_full_case_upgrade:
             pre_lean_head_digest = cur_head_digest
-            # 5a) B03 / Opus B3 清零：逐条精准核验每条 ast_only Lean 见证，严禁批量标记未审计外部模块，并重算摘要链
+            work_doc = copy.deepcopy(case_doc)
+            work_records = work_doc.get("stage_records") or {}
+            # 5a) B03 / Opus B3 清零：在工作副本上逐条精准核验每条 ast_only Lean 见证与传递本地导入，严禁半升格落盘
             lean_witnesses = [
                 (st, w) for st in stages
-                for w in (records[st].get("witnesses") or [])
+                for w in (work_records[st].get("witnesses") or [])
                 if w.get("type") == "lean_theorem"
             ]
             ast_only_leaks = [(st, w) for st, w in lean_witnesses if w.get("verification_level") != "kernel_compiled"]
@@ -1261,6 +1362,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 k_thms_by_mod = lean_audit.get("kernel_theorems") or {}
                 ambig_by_mod = lean_audit.get("ambiguous_short_names") or {}
                 src_hashes_by_mod = lean_audit.get("source_hashes") or {}
+                trans_by_mod = lean_audit.get("local_transitive_imports") or {}
                 for st, w in ast_only_leaks:
                     mod = str(w.get("module") or "")
                     thm = str(w.get("theorem") or "")
@@ -1268,25 +1370,36 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                         _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
                         raise GateError("AMBIGUOUS_THEOREM_NAME", f"{st} 见证 {mod}.{thm} 存在短名歧义，禁止升格")
                     k_info = (k_thms_by_mod.get(mod) or {}).get(thm)
-                    if not k_info or (w.get("lean_source_sha256") and src_hashes_by_mod.get(mod) != w.get("lean_source_sha256")):
+                    deps_ok = True
+                    recorded_deps = [d for d in (w.get("lean_local_imports") or []) if isinstance(d, dict) and d.get("module")]
+                    if mod in trans_by_mod:
+                        rec_dep_mods = sorted(str(d["module"]) for d in recorded_deps)
+                        if rec_dep_mods != sorted(str(x) for x in (trans_by_mod.get(mod) or [])):
+                            deps_ok = False
+                    for dep in recorded_deps:
+                        dmod = str(dep["module"])
+                        if dep.get("lean_source_sha256") and src_hashes_by_mod.get(dmod) != dep.get("lean_source_sha256"):
+                            deps_ok = False
+                            break
+                    if not k_info or not deps_ok or (w.get("lean_source_sha256") and src_hashes_by_mod.get(mod) != w.get("lean_source_sha256")):
                         _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
                         raise GateError(
                             "UNVERIFIED_AST_ONLY_LEAN",
-                            f"{st} 的 Lean 见证 {mod}.{thm} 未在当前 --run-lean 审计套件中逐条命中或源哈希不匹配，禁止批量升格为 kernel_compiled",
+                            f"{st} 的 Lean 见证 {mod}.{thm} 未在当前 --run-lean 审计套件中逐条命中或源码/传递导入哈希不匹配，禁止批量升格为 kernel_compiled",
                         )
                     w["verification_level"] = "kernel_compiled"
                     w["verified"] = True
                     w["lean_compiler_status"] = "passed"
                     w["kernel_full_name"] = k_info["full_name"]
                     w["kernel_type_sha256"] = k_info["type_sha256"]
-                _recompute_case_stage_chain(case_doc, stages)
-                cur_artifacts_union_sha = canonical_json_sha256(_collect_all_stage_artifact_hashes(case_doc))
-            post_lean_head_digest = str((records.get(last_st) or {}).get("stage_digest") or "")
+                _recompute_case_stage_chain(work_doc, stages)
+                cur_artifacts_union_sha = canonical_json_sha256(_collect_all_stage_artifact_hashes(work_doc))
+            post_lean_head_digest = str((work_records.get(last_st) or {}).get("stage_digest") or "")
 
             # 5b) Opus B4 / B10 清零：禁止任何离线自报探针混入升格；含实跑探针强制当轮 --allow-probe-exec 重跑且先落盘尝试账本
             all_probes = [
                 w for st in stages
-                for w in (records[st].get("witnesses") or [])
+                for w in (work_records[st].get("witnesses") or [])
                 if w.get("type") == "probe_exec"
             ]
             offline_probes = [w for w in all_probes if not (w.get("live_verified") is True and w.get("execute") is True)]
@@ -1311,7 +1424,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                         "PROBE_RERUN_REQUIRED_FOR_VERIFIED",
                         "升格 VERIFIED 时必须显式传入 --allow-probe-exec 以在终态哈希下现场重跑本地已锁定实跑探针",
                     )
-                # B10 清零：重跑探针失败须保留失败账本记录，并同步撤销已失信的既有 VERIFIED 证书，绝不让旧证书继续通过 --require-verified
+                # B10 清零：重跑探针失败须在未突变原案卷上保留失败账本并撤销既有 VERIFIED 证书，严禁写入半升格副本
                 try:
                     for pw in live_probes:
                         rerun_probes.append(rerun_live_probe(pw, project_root))
@@ -1336,7 +1449,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 "lean_upgraded_during_replay": bool(ast_only_leaks),
                 "artifacts_union_sha256": cur_artifacts_union_sha,
                 "file_tree_blob_sha256": cur_tree_sha,
-                "effective_claim_hash": case_doc.get("effective_claim_hash"),
+                "effective_claim_hash": work_doc.get("effective_claim_hash"),
                 "gate_sha256": cur_code_shas["gate_sha256"],
                 "lean_driver_sha256": cur_code_shas["lean_driver_sha256"],
                 "replayer_session_id": replayer_sid,
@@ -1350,20 +1463,21 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 "rerun_live_probes_count": len(rerun_probes),
                 "stage_verdicts": parsed_sv,
             }
-            case_doc["replay_certificate"] = cert
-            case_doc["verification_level"] = "VERIFIED"
-            last_meta = (records[stages[-1]].get("meta") or {})
+            work_doc["replay_certificate"] = cert
+            work_doc["verification_level"] = "VERIFIED"
+            last_meta = (work_records[stages[-1]].get("meta") or {})
             can_assert_t = (last_meta.get("allow_t_assertion") is True) and (not packet_fitting_suspected)
             if can_assert_t:
-                case_doc["t_assertion_level"] = "T_ASSERTED"
-                case_doc["current_state"] = "VERIFIED_T_ASSERTED"
+                work_doc["t_assertion_level"] = "T_ASSERTED"
+                work_doc["current_state"] = "VERIFIED_T_ASSERTED"
                 eff_status = "PASSED_ALL_GATES"
             else:
-                case_doc["t_assertion_level"] = "NO_T_ASSERTION"
-                case_doc["current_state"] = "VERIFIED_NO_T"
+                work_doc["t_assertion_level"] = "NO_T_ASSERTION"
+                work_doc["current_state"] = "VERIFIED_NO_T"
                 eff_status = "VERIFIED_NO_T_ASSERTION"
             # Opus B5 清零：按显式谱系事件保护冲突派生子单的 original_claim_status，淘汰链长隐式推断
-            _set_claim_statuses(case_doc, eff_status)
+            _set_claim_statuses(work_doc, eff_status)
+            case_doc = work_doc
         else:
             stage_certs = case_doc.setdefault("stage_replay_certificates", {})
             for st in covered_stages:

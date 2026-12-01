@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import re
@@ -512,6 +513,9 @@ def _collect_all_stage_artifact_hashes(case_doc: Dict[str, Any]) -> Dict[str, st
             elif wtype == "lean_theorem":
                 if w.get("module") and w.get("lean_source_sha256"):
                     out[f"lean:{w['module']}"] = str(w["lean_source_sha256"])
+                for dep in w.get("lean_local_imports") or []:
+                    if isinstance(dep, dict) and dep.get("module") and dep.get("lean_source_sha256"):
+                        out[f"lean_dep:{dep['module']}"] = str(dep["lean_source_sha256"])
                 for af in w.get("artifact_files") or []:
                     if af.get("file"):
                         out[f"lean_art:{af['file']}"] = str(af.get("artifact_sha256") or "")
@@ -1144,9 +1148,112 @@ def _resume_pending_child_tx_if_matching(
     }
 
 
+@contextmanager
+def _ordered_case_locks(*paths: Path):
+    """按规范化绝对路径全局排序获取多份审查单内核锁，彻底杜绝母子单并发互锁死锁。"""
+    unique_by_key: Dict[Tuple[str, str], Path] = {}
+    for p in paths:
+        res_str = str(p.resolve())
+        key = (res_str.casefold(), res_str)
+        if key not in unique_by_key:
+            unique_by_key[key] = p
+    ordered = [unique_by_key[k] for k in sorted(unique_by_key.keys())]
+    with ExitStack() as stack:
+        for lp in ordered:
+            stack.enter_context(case_file_lock(lp))
+        yield
+
+
+def _commit_conflict_resolution_with_child(
+    case_doc: Dict[str, Any],
+    case_path: Path,
+    *,
+    action: str,
+    new_claim_text: str,
+    child_path: Optional[Path],
+    force: bool,
+    lean_dir: Optional[Path],
+    target_state: str,
+    status_suffix: str,
+    entry_fields: Dict[str, Any],
+) -> Optional[str]:
+    """统一执行 rebase_ontology / downgrade_claim 的子单预校验、永久状态锁定与 pending_child_tx 原子双写事务。"""
+    child_doc: Optional[Dict[str, Any]] = None
+    if child_path is not None:
+        if child_path.exists():
+            if not force:
+                label = "新建重构审查单" if action == "rebase_ontology" else "新建降格审查单"
+                raise GateError("REBASED_CASE_EXISTS", f"{label}路径已存在（如需覆盖请显式传 --force）: {child_path}")
+            flag = "--emit-rebased-case" if action == "rebase_ontology" else "--emit-downgraded-case"
+            _assert_target_not_locked_case(child_path, action_label=f"{action} {flag}")
+        child_doc = _build_child_case_doc(
+            case_doc,
+            case_path,
+            action=action,
+            new_claim_text=new_claim_text,
+            lean_dir=lean_dir,
+        )
+
+    prior_status = _recover_current_halt_failure_status(case_doc)
+    if prior_status.startswith("ILL_FORMED"):
+        perm_status = f"ILL_FORMED_PERMANENT_{status_suffix}"
+    elif prior_status == "VV_FAILED":
+        perm_status = f"VV_FAILED_PERMANENT_{status_suffix}"
+    else:
+        perm_status = f"UNSAT_PERMANENT_{status_suffix}"
+
+    tx_id = uuid.uuid4().hex if child_path is not None else None
+    entry = {
+        "resolved_at": _now_utc_iso(),
+        "action": action,
+        **entry_fields,
+        "tx_id": tx_id,
+    }
+    case_doc["resolutions"].append(entry)
+    case_doc["current_state"] = target_state
+    _set_claim_statuses(case_doc, perm_status)
+    case_doc["updated_at"] = _now_utc_iso()
+    if child_path is not None and child_doc is not None:
+        case_doc["pending_child_tx"] = {
+            "tx_id": tx_id,
+            "action": action,
+            "target_path": str(child_path.resolve()),
+            "child_doc": child_doc,
+        }
+    _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+
+    child_path_str: Optional[str] = None
+    if child_path is not None and child_doc is not None:
+        _atomic_write_text(child_path, json.dumps(child_doc, ensure_ascii=False, indent=2) + "\n")
+        child_path_str = str(child_path)
+        case_doc["pending_child_tx"] = None
+        _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+    return child_path_str
+
+
 def cmd_resolve(args: argparse.Namespace) -> int:
     case_path = _reject_links(Path(args.case), label="审查单路径")
-    with case_file_lock(case_path):
+    action = str(args.action or "").strip()
+    target_child_path: Optional[Path] = None
+    if action in {"rebase_ontology", "downgrade_claim"}:
+        raw_child = (
+            str(args.emit_rebased_case or "").strip()
+            if action == "rebase_ontology"
+            else str(getattr(args, "emit_downgraded_case", "") or "").strip()
+        )
+        if raw_child:
+            child_label = "新建重构审查单" if action == "rebase_ontology" else "新建降格审查单"
+            child_flag = "--emit-rebased-case" if action == "rebase_ontology" else "--emit-downgraded-case"
+            target_child_path = _reject_links(Path(raw_child), label=child_label)
+            if target_child_path.resolve() == case_path.resolve():
+                raise GateError("SAME_CASE_PATH", f"{child_flag} 严禁与当前母审查单 --case 指向同一路径")
+            if target_child_path.is_dir():
+                raise GateError("INVALID_TARGET_PATH", f"{child_flag} 目标路径是目录而非文件: {target_child_path}")
+            if target_child_path.parent.exists() and not target_child_path.parent.is_dir():
+                raise GateError("INVALID_TARGET_PATH", f"{child_flag} 父路径不是目录: {target_child_path.parent}")
+
+    lock_targets = [case_path, target_child_path] if target_child_path is not None else [case_path]
+    with _ordered_case_locks(*lock_targets):
         case_doc = _read_json(case_path, label="审查单")
         _verify_case_schema_version(case_doc)
         _verify_conflict_history_chain(case_doc)
@@ -1154,7 +1261,6 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         hold_stage = PROFILE_HOLD_STAGE[profile]
         hold_state = PROFILE_HOLD_STATE[profile]
         cur_state = str(case_doc.get("current_state") or "")
-        action = str(args.action or "").strip()
         rationale = str(args.rationale or "").strip()
         if not rationale:
             raise GateError("INVALID_ARG", "resolve 必须提供非空 --rationale")
@@ -1213,74 +1319,35 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                 f"rebase_ontology/downgrade_claim 仅允许在 HALT_ROOT_CONFLICT、HALT_CLOSURE_CONFLICT 或 HALT_VV_CONFLICT 调用，当前为 {cur_state}",
             )
 
+        existing_claims_norm = {
+            _normalize_claim_text(str(case_doc.get("root_claim") or "")),
+            _normalize_claim_text(str(case_doc.get("effective_claim") or "")),
+        }
+        lean_dir_opt = Path(args.lean_dir) if args.lean_dir else None
+
         if action == "rebase_ontology":
             new_ontology = str(args.new_ontology or "").strip()
             if not new_ontology:
                 raise GateError("INVALID_ARG", "rebase_ontology 必须提供非空 --new-ontology")
-            if _normalize_claim_text(new_ontology) in {
-                _normalize_claim_text(str(case_doc.get("root_claim") or "")),
-                _normalize_claim_text(str(case_doc.get("effective_claim") or "")),
-            }:
+            if _normalize_claim_text(new_ontology) in existing_claims_norm:
                 raise GateError("IDENTICAL_CLAIM_REJECTED", "rebase_ontology 的 --new-ontology 规范化后与原/现行宣称完全相同，拒绝原地复述")
 
-            rebased_path: Optional[Path] = None
-            rebased_doc: Optional[Dict[str, Any]] = None
-            if args.emit_rebased_case:
-                rebased_path = _reject_links(Path(args.emit_rebased_case), label="新建重构审查单")
-                if rebased_path.resolve() == case_path.resolve():
-                    raise GateError("SAME_CASE_PATH", "--emit-rebased-case 严禁与当前母审查单 --case 指向同一路径")
-                if rebased_path.is_dir():
-                    raise GateError("INVALID_TARGET_PATH", f"--emit-rebased-case 目标路径是目录而非文件: {rebased_path}")
-                if rebased_path.parent.exists() and not rebased_path.parent.is_dir():
-                    raise GateError("INVALID_TARGET_PATH", f"--emit-rebased-case 父路径不是目录: {rebased_path.parent}")
-                if rebased_path.exists():
-                    if not args.force:
-                        raise GateError("REBASED_CASE_EXISTS", f"新建重构审查单路径已存在（如需覆盖请显式传 --force）: {rebased_path}")
-                    _assert_target_not_locked_case(rebased_path, action_label="rebase_ontology --emit-rebased-case")
-                rebased_doc = _build_child_case_doc(
-                    case_doc,
-                    case_path,
-                    action="rebase_ontology",
-                    new_claim_text=new_ontology,
-                    lean_dir=Path(args.lean_dir) if args.lean_dir else None,
-                )
-
-            prior_status = _recover_current_halt_failure_status(case_doc)
-            if prior_status.startswith("ILL_FORMED"):
-                perm_status = "ILL_FORMED_PERMANENT_REBASED"
-            elif prior_status == "VV_FAILED":
-                perm_status = "VV_FAILED_PERMANENT_REBASED"
-            else:
-                perm_status = "UNSAT_PERMANENT_REBASED"
-            tx_id = uuid.uuid4().hex if rebased_path is not None else None
-            entry = {
-                "resolved_at": _now_utc_iso(),
-                "action": "rebase_ontology",
-                "new_ontology": new_ontology,
-                "rationale": rationale,
-                "original_claim_preserved_invalid": True,
-                "tx_id": tx_id,
-            }
-            case_doc["resolutions"].append(entry)
-            case_doc["current_state"] = "REBASED"
-            _set_claim_statuses(case_doc, perm_status)
-            case_doc["updated_at"] = _now_utc_iso()
-            if rebased_path is not None and rebased_doc is not None:
-                case_doc["pending_child_tx"] = {
-                    "tx_id": tx_id,
-                    "action": "rebase_ontology",
-                    "target_path": str(rebased_path.resolve()),
-                    "child_doc": rebased_doc,
-                }
-            _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
-
-            rebased_path_str: Optional[str] = None
-            if rebased_path is not None and rebased_doc is not None:
-                _atomic_write_text(rebased_path, json.dumps(rebased_doc, ensure_ascii=False, indent=2) + "\n")
-                rebased_path_str = str(rebased_path)
-                case_doc["pending_child_tx"] = None
-                _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
-
+            rebased_path_str = _commit_conflict_resolution_with_child(
+                case_doc,
+                case_path,
+                action="rebase_ontology",
+                new_claim_text=new_ontology,
+                child_path=target_child_path,
+                force=bool(args.force),
+                lean_dir=lean_dir_opt,
+                target_state="REBASED",
+                status_suffix="REBASED",
+                entry_fields={
+                    "new_ontology": new_ontology,
+                    "rationale": rationale,
+                    "original_claim_preserved_invalid": True,
+                },
+            )
             print(json.dumps({
                 "ok": True,
                 "action": action,
@@ -1295,75 +1362,31 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             new_claim = str(args.new_claim or "").strip()
             if not new_claim:
                 raise GateError("INVALID_ARG", "downgrade_claim 必须提供非空 --new-claim（新概念与新命题声明）")
-            if _normalize_claim_text(new_claim) in {
-                _normalize_claim_text(str(case_doc.get("root_claim") or "")),
-                _normalize_claim_text(str(case_doc.get("effective_claim") or "")),
-            }:
+            if _normalize_claim_text(new_claim) in existing_claims_norm:
                 raise GateError("IDENTICAL_CLAIM_REJECTED", "downgrade_claim 的 --new-claim 规范化后与原/现行宣称完全相同，违背一.4 同一律回锁")
             stripped = [s.strip() for s in (args.stripped_claims or []) if s.strip()]
             nonconv = str(args.nonconvergence_tag or "").strip()
             if not stripped and not nonconv:
                 raise GateError("MISSING_DOWNGRADE_SCOPE", "downgrade_claim 至少须提供 --stripped-claims 或 --nonconvergence-tag 之一以明示剥离范围")
 
-            downgraded_path: Optional[Path] = None
-            downgraded_doc: Optional[Dict[str, Any]] = None
-            emit_dg = str(getattr(args, "emit_downgraded_case", "") or "").strip()
-            if emit_dg:
-                downgraded_path = _reject_links(Path(emit_dg), label="新建降格审查单")
-                if downgraded_path.resolve() == case_path.resolve():
-                    raise GateError("SAME_CASE_PATH", "--emit-downgraded-case 严禁与当前母审查单 --case 指向同一路径")
-                if downgraded_path.is_dir():
-                    raise GateError("INVALID_TARGET_PATH", f"--emit-downgraded-case 目标路径是目录而非文件: {downgraded_path}")
-                if downgraded_path.exists():
-                    if not args.force:
-                        raise GateError("REBASED_CASE_EXISTS", f"新建降格审查单路径已存在（如需覆盖请显式传 --force）: {downgraded_path}")
-                    _assert_target_not_locked_case(downgraded_path, action_label="downgrade_claim --emit-downgraded-case")
-                downgraded_doc = _build_child_case_doc(
-                    case_doc,
-                    case_path,
-                    action="downgrade_claim",
-                    new_claim_text=new_claim,
-                    lean_dir=Path(args.lean_dir) if args.lean_dir else None,
-                )
-
-            prior_status = _recover_current_halt_failure_status(case_doc)
-            if prior_status.startswith("ILL_FORMED"):
-                perm_status = "ILL_FORMED_PERMANENT_DOWNGRADED"
-            elif prior_status == "VV_FAILED":
-                perm_status = "VV_FAILED_PERMANENT_DOWNGRADED"
-            else:
-                perm_status = "UNSAT_PERMANENT_DOWNGRADED"
-            tx_id = uuid.uuid4().hex if downgraded_path is not None else None
-            entry = {
-                "resolved_at": _now_utc_iso(),
-                "action": "downgrade_claim",
-                "new_claim": new_claim,
-                "stripped_claims": stripped,
-                "nonconvergence_tag": nonconv,
-                "rationale": rationale,
-                "tx_id": tx_id,
-                "identity_relock_note": "依第一层一.4 同一律回锁，新概念与新命题不改变原语义下原命题不成立的既定事实",
-            }
-            case_doc["resolutions"].append(entry)
-            case_doc["current_state"] = "DOWNGRADED_NEW_CLAIM"
-            _set_claim_statuses(case_doc, perm_status)
-            case_doc["updated_at"] = _now_utc_iso()
-            if downgraded_path is not None and downgraded_doc is not None:
-                case_doc["pending_child_tx"] = {
-                    "tx_id": tx_id,
-                    "action": "downgrade_claim",
-                    "target_path": str(downgraded_path.resolve()),
-                    "child_doc": downgraded_doc,
-                }
-            _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
-
-            dg_path_str: Optional[str] = None
-            if downgraded_path is not None and downgraded_doc is not None:
-                _atomic_write_text(downgraded_path, json.dumps(downgraded_doc, ensure_ascii=False, indent=2) + "\n")
-                dg_path_str = str(downgraded_path)
-                case_doc["pending_child_tx"] = None
-                _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
-
+            dg_path_str = _commit_conflict_resolution_with_child(
+                case_doc,
+                case_path,
+                action="downgrade_claim",
+                new_claim_text=new_claim,
+                child_path=target_child_path,
+                force=bool(args.force),
+                lean_dir=lean_dir_opt,
+                target_state="DOWNGRADED_NEW_CLAIM",
+                status_suffix="DOWNGRADED",
+                entry_fields={
+                    "new_claim": new_claim,
+                    "stripped_claims": stripped,
+                    "nonconvergence_tag": nonconv,
+                    "rationale": rationale,
+                    "identity_relock_note": "依第一层一.4 同一律回锁，新概念与新命题不改变原语义下原命题不成立的既定事实",
+                },
+            )
             print(json.dumps({
                 "ok": True,
                 "action": action,

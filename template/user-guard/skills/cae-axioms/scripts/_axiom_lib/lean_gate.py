@@ -397,7 +397,11 @@ def _check_set_option_lexical(cleaned: str, fname: str) -> List[Dict[str, Any]]:
 
 _RESERVED_LEAN_STDLIB_ROOTS = frozenset({"Init", "Lean", "Lake"})
 _FORBIDDEN_LOCAL_MODULE_ROOTS = frozenset(FORBIDDEN_LEAN_IMPORTS) | _RESERVED_LEAN_STDLIB_ROOTS
+_FORBIDDEN_LOCAL_MODULE_ROOTS_FOLDED = frozenset(name.casefold() for name in _FORBIDDEN_LOCAL_MODULE_ROOTS)
 _LEAN_IMPORT_RE = re.compile(r"(?<![\w'.])\bimport\s+(?:all\s+)?([^\s;()\[\]{}]+)", re.UNICODE)
+_FORBIDDEN_LEAN_ATTR_RE = re.compile(
+    r"@\[[^\]]*\b(?:init|builtin_init|command_elab|term_elab|attr_elab|macro)\b"
+)
 
 
 def _is_valid_flat_lean_module_name(stem: str) -> bool:
@@ -413,26 +417,70 @@ def _is_valid_flat_lean_module_name(stem: str) -> bool:
     return True
 
 
-def _validate_local_lean_module_identity(fpath: Path) -> Optional[Dict[str, Any]]:
-    """暂存与编译前统一校验本地模块身份：拒符号链接、标准库/禁用包保留名及含点号/非法扁平文件名。"""
-    if _is_link_or_reparse(fpath):
-        return {"file": fpath.name, "line": 1, "code": "SYMLINK_REJECTED", "detail": "禁止符号链接"}
-    stem = fpath.stem
-    if stem in _FORBIDDEN_LOCAL_MODULE_ROOTS:
+def _validate_local_lean_module_name(stem: str, filename: str) -> Optional[Dict[str, Any]]:
+    """统一校验本地 Lean 模块名：大小写不敏感拦截标准库/禁用包保留名（防 Windows NTFS 劫持）与非法扁平文件名。"""
+    if stem in _FORBIDDEN_LOCAL_MODULE_ROOTS or stem.casefold() in _FORBIDDEN_LOCAL_MODULE_ROOTS_FOLDED:
         return {
-            "file": fpath.name,
+            "file": filename,
             "line": 1,
             "code": "FORBIDDEN_LOCAL_MODULE_NAME",
-            "detail": f"禁止本地 Lean 模块文件占用标准库或禁用包保留名: {fpath.name}",
+            "detail": f"禁止本地 Lean 模块文件占用标准库或禁用包保留名（含大小写变体）: {filename}",
         }
     if not _is_valid_flat_lean_module_name(stem):
         return {
-            "file": fpath.name,
+            "file": filename,
             "line": 1,
             "code": "INVALID_LOCAL_MODULE_NAME",
-            "detail": f"禁止含点号或非法字符的扁平 Lean 模块文件名: {fpath.name}",
+            "detail": f"禁止含点号或非法字符的扁平 Lean 模块文件名: {filename}",
         }
     return None
+
+
+def _validate_local_lean_module_identity(fpath: Path) -> Optional[Dict[str, Any]]:
+    """暂存与编译前统一校验本地模块身份：拒符号链接、标准库/禁用包保留名（含大小写变体）及含点号/非法扁平文件名。"""
+    if _is_link_or_reparse(fpath):
+        return {"file": fpath.name, "line": 1, "code": "SYMLINK_REJECTED", "detail": "禁止符号链接"}
+    return _validate_local_lean_module_name(fpath.stem, fpath.name)
+
+
+def _validate_local_lean_file_set(lean_files: List[Path]) -> Tuple[List[Path], List[Dict[str, Any]]]:
+    """批量校验本地 Lean 模块文件集合身份及同目录大小写不敏感重名碰撞。"""
+    valid: List[Path] = []
+    violations: List[Dict[str, Any]] = []
+    seen_folded: Dict[str, str] = {}
+    for fpath in lean_files:
+        ident_viol = _validate_local_lean_module_identity(fpath)
+        if ident_viol is not None:
+            violations.append(ident_viol)
+            continue
+        folded = fpath.stem.casefold()
+        if folded in seen_folded and seen_folded[folded] != fpath.name:
+            violations.append({
+                "file": fpath.name,
+                "line": 1,
+                "code": "INVALID_LOCAL_MODULE_NAME",
+                "detail": f"同目录存在大小写碰撞的 Lean 模块文件名: {seen_folded[folded]} 与 {fpath.name}",
+            })
+            continue
+        seen_folded[folded] = fpath.name
+        valid.append(fpath)
+    return valid, violations
+
+
+def _compute_transitive_local_imports(deps_by_module: Dict[str, Set[str]]) -> Dict[str, List[str]]:
+    """计算同目录每个 Lean 模块的传递本地导入依赖闭包（不含自身，按字典序稳定排序）。"""
+    out: Dict[str, List[str]] = {}
+    for mod in sorted(deps_by_module.keys()):
+        visited: Set[str] = set()
+        stack = list(deps_by_module.get(mod) or ())
+        while stack:
+            cur = stack.pop()
+            if cur == mod or cur in visited:
+                continue
+            visited.add(cur)
+            stack.extend(deps_by_module.get(cur) or ())
+        out[mod] = sorted(visited)
+    return out
 
 
 def _extract_true_cycle_members(
@@ -518,21 +566,33 @@ def _topo_sort_lean_modules(
     return ordered, cycle_mods
 
 
-def _run_kernel_audit_native(
-    lean_files: List[Path],
-    raw_sources: Dict[str, str],
-    driver_path: Path,
-    *,
-    lean_exe: str,
-    libdir: str,
-    allowed_import_modules: Set[str],
-) -> Dict[str, Any]:
-    """在洁净空临时目录 + 隔离 LEAN_PATH 中执行 AST 头部检查、现编 .olean 与真内核 KernelAudit 审计。"""
+def _run_kernel_audit_from_spec(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Native 与 WSL2 共用的单源隔离内核审计执行器（在洁净临时目录执行 header-batch、拓扑现编 .olean 与 audit-batch）。"""
+    lean_exe = str(cfg["lean_exe"])
+    libdir = str(cfg["libdir"])
+    driver = str(cfg["driver"])
+    allowed_import_modules = set(cfg.get("allowed_imports") or ("Init",))
+    file_specs = list(cfg.get("files") or [])
+
     pre_viols: List[Dict[str, Any]] = []
-    for fpath in lean_files:
-        ident_viol = _validate_local_lean_module_identity(fpath)
-        if ident_viol is not None:
-            pre_viols.append(ident_viol)
+    seen_folded: Dict[str, str] = {}
+    for item in file_specs:
+        mod = str(item["module"])
+        fname = str(item["name"])
+        viol = _validate_local_lean_module_name(mod, fname)
+        if viol is not None:
+            pre_viols.append(viol)
+            continue
+        folded = mod.casefold()
+        if folded in seen_folded and seen_folded[folded] != fname:
+            pre_viols.append({
+                "file": fname,
+                "line": 1,
+                "code": "INVALID_LOCAL_MODULE_NAME",
+                "detail": f"同目录存在大小写碰撞的 Lean 模块文件名: {seen_folded[folded]} 与 {fname}",
+            })
+            continue
+        seen_folded[folded] = fname
     if pre_viols:
         return {
             "ok": False,
@@ -546,16 +606,17 @@ def _run_kernel_audit_native(
         tmp_path = Path(tmp_dir)
         env["LEAN_PATH"] = f"{tmp_dir}{os.pathsep}{libdir}"
         staged: List[Tuple[str, Path, str]] = []
-        for fpath in lean_files:
-            raw = raw_sources[fpath.name]
-            dst = tmp_path / fpath.name
+        for item in file_specs:
+            mod = str(item["module"])
+            raw = str(item["source"])
+            dst = tmp_path / str(item["name"])
             dst.write_text(raw, encoding="utf-8", newline="\n")
             src_sha = hashlib.sha256(raw.replace("\r\n", "\n").encode("utf-8")).hexdigest()
-            staged.append((fpath.stem, dst, src_sha))
+            staged.append((mod, dst, src_sha))
 
         # 第一步：编译前调用 Lean.Parser.parseHeader 校验全部显式与隐式导入（越权即硬短路，绝不编译！）
         header_proc = subprocess.run(
-            [lean_exe, "--run", str(driver_path), "header-batch", *(str(dst) for _, dst, _ in staged)],
+            [lean_exe, "--run", driver, "header-batch", *(str(dst) for _, dst, _ in staged)],
             cwd=tmp_dir,
             env=env,
             capture_output=True,
@@ -653,17 +714,20 @@ def _run_kernel_audit_native(
             else:
                 all_compiled = False
 
+        header_deps_sorted = {m: sorted(ds) for m, ds in sorted(header_deps.items())}
         if not all_compiled:
             return {
                 "ok": False,
                 "stage": "compile_olean",
+                "compile_order": ordered_mods,
+                "header_deps": header_deps_sorted,
                 "compile_results": compile_results,
                 "modules": [],
             }
 
         # 第三步：单次启动 KernelAudit.lean audit-batch 完成内核重放、安全/扩展属性与全量 collectAxioms 校验
         audit_proc = subprocess.run(
-            [lean_exe, "--run", str(driver_path), "audit-batch", *compiled_pairs],
+            [lean_exe, "--run", driver, "audit-batch", *compiled_pairs],
             cwd=tmp_dir,
             env=env,
             capture_output=True,
@@ -677,6 +741,8 @@ def _run_kernel_audit_native(
             return {
                 "ok": False,
                 "stage": "kernel_audit",
+                "compile_order": ordered_mods,
+                "header_deps": header_deps_sorted,
                 "compile_results": compile_results,
                 "error": (audit_proc.stderr.strip() or audit_proc.stdout.strip())[-600:],
                 "modules": [],
@@ -687,9 +753,37 @@ def _run_kernel_audit_native(
             "audit_returncode": audit_proc.returncode,
             "stage": "kernel_audit",
             "compile_order": ordered_mods,
+            "header_deps": header_deps_sorted,
             "compile_results": compile_results,
             "modules": audit_rep.get("modules", []),
         }
+
+
+def _run_kernel_audit_native(
+    lean_files: List[Path],
+    raw_sources: Dict[str, str],
+    driver_path: Path,
+    *,
+    lean_exe: str,
+    libdir: str,
+    allowed_import_modules: Set[str],
+) -> Dict[str, Any]:
+    """在洁净空临时目录 + 隔离 LEAN_PATH 中执行 AST 头部检查、现编 .olean 与真内核 KernelAudit 审计。"""
+    _, pre_viols = _validate_local_lean_file_set(lean_files)
+    if pre_viols:
+        return {
+            "ok": False,
+            "stage": "parse_header",
+            "violations": pre_viols,
+            "modules": [],
+        }
+    return _run_kernel_audit_from_spec({
+        "lean_exe": lean_exe,
+        "libdir": libdir,
+        "driver": str(driver_path),
+        "allowed_imports": sorted(allowed_import_modules),
+        "files": [{"module": p.stem, "name": p.name, "source": raw_sources[p.name]} for p in lean_files],
+    })
 
 
 def _run_kernel_audit_wsl(
@@ -701,12 +795,8 @@ def _run_kernel_audit_wsl(
     libdir: str,
     allowed_import_modules: Set[str],
 ) -> Dict[str, Any]:
-    """通过 WSL2 原生临时目录执行隔离编译与 KernelAudit.lean 审计，彻底规避 /mnt/c 性能与空格路径坑。"""
-    pre_viols: List[Dict[str, Any]] = []
-    for fpath in lean_files:
-        ident_viol = _validate_local_lean_module_identity(fpath)
-        if ident_viol is not None:
-            pre_viols.append(ident_viol)
+    """通过 WSL2 原生临时目录复用同源 _run_kernel_audit_from_spec 执行隔离编译与 KernelAudit 审计。"""
+    _, pre_viols = _validate_local_lean_file_set(lean_files)
     if pre_viols:
         return {
             "ok": False,
@@ -716,168 +806,23 @@ def _run_kernel_audit_wsl(
         }
 
     env = {**os.environ, **_NONINTERACTIVE_ENV}
-    wsl_driver = _to_wsl_path(driver_path)
     payload_in = {
+        "scripts_dir": _to_wsl_path(Path(__file__).resolve().parents[1]),
         "lean_exe": lean_exe,
         "libdir": libdir,
-        "driver": wsl_driver,
+        "driver": _to_wsl_path(driver_path),
         "allowed_imports": sorted(allowed_import_modules),
-        "forbidden_local_roots": sorted(_FORBIDDEN_LOCAL_MODULE_ROOTS),
         "files": [{"module": p.stem, "name": p.name, "source": raw_sources[p.name]} for p in lean_files],
     }
-    wsl_runner = r"""
-import hashlib, heapq, json, os, pathlib, subprocess, sys, tempfile
-
-cfg = json.loads(sys.stdin.read())
-lean_exe = cfg["lean_exe"]
-libdir = cfg["libdir"]
-driver = cfg["driver"]
-allowed = set(cfg["allowed_imports"])
-forbidden_roots = set(cfg.get("forbidden_local_roots") or ("Init", "Lean", "Lake", "Mathlib", "Batteries", "Aesop", "Std"))
-
-def valid_flat_mod(stem):
-    if not stem or "." in stem or "«" in stem or "»" in stem:
-        return False
-    if not (stem[0] == "_" or stem[0].isalpha()):
-        return False
-    return all(ch == "_" or ch == "'" or ch.isalnum() for ch in stem[1:])
-
-pre_viol = []
-for item in cfg["files"]:
-    m = item["module"]
-    fn = item["name"]
-    if m in forbidden_roots:
-        pre_viol.append({"file": fn, "line": 1, "code": "FORBIDDEN_LOCAL_MODULE_NAME", "detail": f"禁止本地 Lean 模块文件占用标准库或禁用包保留名: {fn}"})
-    elif not valid_flat_mod(m):
-        pre_viol.append({"file": fn, "line": 1, "code": "INVALID_LOCAL_MODULE_NAME", "detail": f"禁止含点号或非法字符的扁平 Lean 模块文件名: {fn}"})
-if pre_viol:
-    print(json.dumps({"ok": False, "stage": "parse_header", "violations": pre_viol, "modules": []}))
-    sys.exit(0)
-
-with tempfile.TemporaryDirectory(prefix="axiom-ka-wsl-") as td:
-    tdp = pathlib.Path(td)
-    env = {**os.environ, "LEAN_PATH": f"{td}:{libdir}"}
-    staged = []
-    for item in cfg["files"]:
-        dst = tdp / item["name"]
-        dst.write_text(item["source"], encoding="utf-8", newline="\n")
-        src_sha = hashlib.sha256(item["source"].replace("\r\n", "\n").encode("utf-8")).hexdigest()
-        staged.append((item["module"], dst, src_sha))
-
-    hp = subprocess.run([lean_exe, "--run", driver, "header-batch", *(str(d) for _, d, _ in staged)],
-                        cwd=td, env=env, capture_output=True, text=True, timeout=90)
-    hlines = [ln for ln in hp.stdout.splitlines() if ln.strip()]
-    if hp.returncode != 0 or not hlines or not hlines[-1].startswith("{"):
-        print(json.dumps({"ok": False, "stage": "parse_header", "error": (hp.stderr or hp.stdout)[-600:], "modules": []}))
-        sys.exit(0)
-    hrep = json.loads(hlines[-1])
-    staged_by_mod = {mod: (mod, dst, src_sha) for mod, dst, src_sha in staged}
-    local_mods = set(staged_by_mod.keys())
-    header_deps = {m: set() for m in local_mods}
-    hviol = []
-    for hitem in hrep.get("files", []):
-        hf = pathlib.Path(str(hitem.get("file") or "")).name
-        hmod = pathlib.Path(hf).stem
-        for err in hitem.get("parse_errors", []):
-            hviol.append({"file": hf, "line": 1, "code": "HEADER_PARSE_ERROR", "detail": f"Parser.parseHeader 诊断错误: {err}"})
-        for imp in hitem.get("imports", []):
-            if imp not in allowed:
-                hviol.append({"file": hf, "line": 1, "code": "FORBIDDEN_HEADER_IMPORT", "detail": f"Parser.parseHeader 检出未授权导入: {imp}"})
-            elif imp != "Init" and hmod in header_deps and imp in local_mods:
-                header_deps[hmod].add(imp)
-    if hviol:
-        print(json.dumps({"ok": False, "stage": "parse_header", "violations": hviol, "modules": []}))
-        sys.exit(0)
-
-    indeg = {m: 0 for m in local_mods}
-    dependents = {m: [] for m in local_mods}
-    for mod in sorted(local_mods):
-        ldeps = sorted(d for d in header_deps.get(mod, set()) if d in local_mods)
-        indeg[mod] = len(ldeps)
-        for dep in ldeps:
-            dependents[dep].append(mod)
-    heap = [m for m, deg in indeg.items() if deg == 0]
-    heapq.heapify(heap)
-    ordered = []
-    while heap:
-        cur = heapq.heappop(heap)
-        ordered.append(cur)
-        for nxt in dependents[cur]:
-            indeg[nxt] -= 1
-            if indeg[nxt] == 0:
-                heapq.heappush(heap, nxt)
-    if len(ordered) != len(local_mods):
-        rem = {m for m in local_mods if indeg[m] > 0}
-        adj = {m: sorted(d for d in header_deps.get(m, set()) if d in rem) for m in sorted(rem)}
-        idx_cnt = [0]
-        indices = {}
-        lowlink = {}
-        stack = []
-        on_stack = set()
-        cycle_nodes = set()
-        def sc(v):
-            indices[v] = lowlink[v] = idx_cnt[0]
-            idx_cnt[0] += 1
-            stack.append(v)
-            on_stack.add(v)
-            for w in adj[v]:
-                if w not in indices:
-                    sc(w)
-                    if lowlink[w] < lowlink[v]:
-                        lowlink[v] = lowlink[w]
-                elif w in on_stack and indices[w] < lowlink[v]:
-                    lowlink[v] = indices[w]
-            if lowlink[v] == indices[v]:
-                scc = []
-                while True:
-                    w = stack.pop()
-                    on_stack.remove(w)
-                    scc.append(w)
-                    if w == v:
-                        break
-                if len(scc) > 1 or (len(scc) == 1 and v in adj[v]):
-                    cycle_nodes.update(scc)
-        for v in sorted(rem):
-            if v not in indices:
-                sc(v)
-        cmods = sorted(cycle_nodes) if cycle_nodes else sorted(rem)
-        cviol = [{"file": f"{cm}.lean", "line": 1, "code": "CYCLIC_LEAN_IMPORT", "detail": f"Parser.parseHeader 检测到同目录 Lean 模块循环导入（含自导入）: {', '.join(cmods)}"} for cm in cmods]
-        print(json.dumps({"ok": False, "stage": "parse_header", "violations": cviol, "modules": []}))
-        sys.exit(0)
-    staged = [staged_by_mod[m] for m in ordered]
-
-    cresults = {}
-    pairs = []
-    all_ok = True
-    for mod, dst, src_sha in staged:
-        olean = tdp / f"{mod}.olean"
-        cp = subprocess.run([lean_exe, "-o", str(olean), str(dst)], cwd=td, env=env, capture_output=True, text=True, timeout=90)
-        osha = hashlib.sha256(olean.read_bytes()).hexdigest() if (cp.returncode == 0 and olean.is_file()) else None
-        cresults[mod] = {
-            "file": dst.name, "module": mod, "returncode": cp.returncode,
-            "source_sha256": src_sha, "olean_sha256": osha,
-            "stderr_tail": (cp.stderr.strip() or cp.stdout.strip())[-600:],
-        }
-        if cp.returncode == 0 and osha:
-            pairs.extend([mod, str(dst)])
-        else:
-            all_ok = False
-    if not all_ok:
-        print(json.dumps({"ok": False, "stage": "compile_olean", "compile_order": ordered, "compile_results": cresults, "modules": []}))
-        sys.exit(0)
-
-    ap = subprocess.run([lean_exe, "--run", driver, "audit-batch", *pairs],
-                        cwd=td, env=env, capture_output=True, text=True, timeout=120)
-    alines = [ln for ln in ap.stdout.splitlines() if ln.strip()]
-    if not alines or not alines[-1].startswith("{"):
-        print(json.dumps({"ok": False, "stage": "kernel_audit", "compile_order": ordered, "compile_results": cresults, "error": (ap.stderr or ap.stdout)[-600:], "modules": []}))
-        sys.exit(0)
-    arep = json.loads(alines[-1])
-    print(json.dumps({"ok": bool(arep.get("ok")) and ap.returncode == 0, "audit_returncode": ap.returncode, "stage": "kernel_audit", "compile_order": ordered, "compile_results": cresults, "modules": arep.get("modules", [])}))
-"""
+    wsl_bootstrap = (
+        "import json, sys; cfg = json.loads(sys.stdin.read()); "
+        "sys.path.insert(0, cfg['scripts_dir']); "
+        "from _axiom_lib.lean_gate import _run_kernel_audit_from_spec; "
+        "print(json.dumps(_run_kernel_audit_from_spec(cfg), ensure_ascii=False))"
+    )
     try:
         proc = subprocess.run(
-            ["wsl", "--", "python3", "-B", "-X", "utf8", "-c", wsl_runner],
+            ["wsl", "--", "python3", "-B", "-X", "utf8", "-c", wsl_bootstrap],
             input=json.dumps(payload_in, ensure_ascii=False),
             env=env,
             capture_output=True,
@@ -1154,6 +1099,14 @@ def _evaluate_kernel_audit_modules(
             }
             mod_thms[full_name] = t_entry
             short_to_fulls.setdefault(short_name, []).append(full_name)
+            if t_entry["has_false_hyp"] or t_entry["trivial_true"]:
+                mod_ok = False
+                violations.append({
+                    "file": fname,
+                    "line": 1,
+                    "code": "VACUOUS_THEOREM_SIGNATURE",
+                    "detail": f"内核定理 {mod_name}.{full_name} 含 False 前件或退化为 True 结论",
+                })
 
         ambig_list: List[str] = []
         for sname, fulls in short_to_fulls.items():
@@ -1186,14 +1139,6 @@ def _evaluate_kernel_audit_modules(
                         "detail": f"内核模块 {mod_name} 缺少必含 thmInfo 定理: {req}",
                     })
                     continue
-                if tinfo["has_false_hyp"] or tinfo["trivial_true"]:
-                    mod_ok = False
-                    violations.append({
-                        "file": fname,
-                        "line": 1,
-                        "code": "VACUOUS_THEOREM_SIGNATURE",
-                        "detail": f"内核定理 {mod_name}.{req} 含 False 前件或退化为 True 结论",
-                    })
                 if mod_name == "LogicCore" and version_matches_golden and req in LOGIC_CORE_GOLDEN_TYPE_HASHES:
                     golden_summary["checked_count"] = int(golden_summary["checked_count"]) + 1
                     expected_sig = LOGIC_CORE_GOLDEN_TYPE_HASHES[req]
@@ -1257,14 +1202,7 @@ def audit_lean_suite(
     if not lean_files:
         raise GateError("LEAN_FILES_MISSING", f"Lean 目录下未找到 .lean 文件: {root}")
 
-    valid_lean_files: List[Path] = []
-    violations: List[Dict[str, Any]] = []
-    for fpath in lean_files:
-        ident_viol = _validate_local_lean_module_identity(fpath)
-        if ident_viol is not None:
-            violations.append(ident_viol)
-        else:
-            valid_lean_files.append(fpath)
+    valid_lean_files, violations = _validate_local_lean_file_set(lean_files)
 
     local_modules: Set[str] = {p.stem for p in valid_lean_files}
     allowed_imports: Set[str] = {"Init"} | local_modules
@@ -1306,6 +1244,14 @@ def audit_lean_suite(
                     })
                 elif target_mod != "Init" and target_mod in local_modules:
                     static_local_deps.setdefault(module, set()).add(target_mod)
+            for m_attr in _FORBIDDEN_LEAN_ATTR_RE.finditer(cleaned):
+                attr_lineno = cleaned.count("\n", 0, m_attr.start()) + 1
+                violations.append({
+                    "file": fpath.name,
+                    "line": attr_lineno,
+                    "code": "FORBIDDEN_LEAN_ATTR",
+                    "detail": f"禁止使用初始化器或元编程属性标注: {m_attr.group(0)}",
+                })
             for lineno, line in enumerate(cleaned.splitlines(), 1):
                 if "«" in line or "»" in line:
                     violations.append({
@@ -1314,7 +1260,7 @@ def audit_lean_suite(
                         "code": "FORBIDDEN_QUOTED_IDENT",
                         "detail": "纯核 Lean 骨架禁止使用法式引号标识符 «...» 以防绕过定理索引与公理核验",
                     })
-                if re.search(r"(?:^|\s)#(?:exit|eval|reduce)\b", line):
+                if re.search(r"(?<![A-Za-z0-9_'.])#(?:exit|eval|reduce)\b", line):
                     violations.append({
                         "file": fpath.name,
                         "line": lineno,
@@ -1481,6 +1427,8 @@ def audit_lean_suite(
         "status": "not_requested",
     }
 
+    effective_local_deps: Dict[str, Set[str]] = {m: set(ds) for m, ds in static_local_deps.items()}
+
     # B1 硬短路：静态预检一旦失败，严禁启动真实 Lean 编译器执行不可信源码
     if run_lean and not static_ok:
         compiler_info["status"] = "skipped_due_to_static_violations"
@@ -1548,11 +1496,19 @@ def audit_lean_suite(
                 )
                 if isinstance(krep.get("compile_order"), list):
                     compile_order = [str(m) for m in krep["compile_order"]]
+                if isinstance(krep.get("header_deps"), dict):
+                    effective_local_deps = {
+                        str(m): {str(d) for d in (ds or []) if str(d) in local_modules}
+                        for m, ds in krep["header_deps"].items()
+                    }
                 violations.extend(k_viols)
                 compiler_info["files"] = file_results
                 compiler_info["golden_signature"] = golden_summary
                 all_files_ok = bool(krep.get("ok")) and bool(file_results) and all(f["ok"] for f in file_results) and not k_viols
                 compiler_info["status"] = "passed" if all_files_ok else "failed"
+
+    local_direct_imports = {m: sorted(ds) for m, ds in sorted(effective_local_deps.items())}
+    local_transitive_imports = _compute_transitive_local_imports(effective_local_deps)
 
     ast_ok = len(violations) == 0
     overall_ok = ast_ok and (not run_lean or compiler_info["status"] == "passed")
@@ -1575,6 +1531,8 @@ def audit_lean_suite(
         "lean_dir": str(root),
         "checked_files": [p.name for p in lean_files],
         "compile_order": compile_order,
+        "local_direct_imports": local_direct_imports,
+        "local_transitive_imports": local_transitive_imports,
         "source_paths": source_paths,
         "source_hashes": source_hashes,
         "source_hash_records": source_hash_records,

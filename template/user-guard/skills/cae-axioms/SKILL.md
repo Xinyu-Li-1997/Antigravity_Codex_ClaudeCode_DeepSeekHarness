@@ -54,7 +54,7 @@ description: >
 1. **`S0_TYPING`**（偏算子定义域守卫与一.2 编码体制）：核验正质量与正测度下界等定义域守卫，按 `encoding_regime` 区分 `ILL_FORMED_ROOT` 与 `UNSAT_ROOT_CONFLICT`。
 2. **`S1_ROOT_MEASURE`**（根层测度-微分化归）：核验收缩极限与正测度下界相容性、奇异界面测度乘积良构性与非线性平均不对易。
 3. **`S2_SYMMETRY_JUMP`**（对称群与间断跳跃）：核验同阶惯性时空对称群一致性、散度弱解等价性与间断跳跃超定冲突（$m+1$ 未知量下严格超定或显式代数不相容即锁死）。
-4. **`S3_CLOSURE_CONSTRAINT`**（闭合基准与约束原型）：核验欠封闭基准、附加约束原型（`I`、`II`、`III`、`IV.1`、`IV.2`）与一.8 七分角色。默认拦截 `IV.1` 弯曲封闭冲突（仅显式 `iv1_mode: linear_projection_in_image` 且具实证见证放行），同时拦截偶宇称可逆项挂耗散不等式与凹熵共轭符号矛盾；纯欠封闭 `MISSING_CLOSURE_BASIS` 在 `HOLD_S3` 开放 `declare_undetermined`。
+4. **`S3_CLOSURE_CONSTRAINT`**（闭合基准与约束原型）：核验欠封闭基准、附加约束原型（`I`、`II`、`III`、`IV.1`、`IV.2`）与一.8 七分角色。默认拦截 `IV.1` 弯曲封闭冲突（仅显式 `iv1_mode: linear_projection_in_image` 即满足 $\Pi(\mathcal{M}) \subseteq \mathcal{M}$ 且具实证见证时放行），同时拦截偶宇称可逆项挂耗散不等式与凹熵共轭符号矛盾；纯欠封闭 `MISSING_CLOSURE_BASIS` 在 `HOLD_S3` 开放 `declare_undetermined`。
 5. **`S4_LOCAL_SPECTRAL_VV`**（下位局部适定与校核确认）：仅 `S0`–`S3` 全通过后开放，核验零点/残差/误差三分、校核与确认分离、标定与确认集互斥、三.4 `positive_inference_audit`、`target_exogeneity_basis`、反身退出三支（拒收 `ast_only`）及代理/降阶模型离线总成本。
 
 根层（`L0`/`L1` 或 `S0`–`S2`）、闭合与实证冲突分别锁入吸收态 **`HALT_ROOT_CONFLICT`**、**`HALT_CLOSURE_CONFLICT`** 与 **`HALT_VV_CONFLICT`**，单案受内核文件锁（`msvcrt.locking` / `fcntl.flock`）保护且文件漂移不解除锁定。三类吸收态的合法出边依一.4 同一律回锁，支持事务幂等续交，且派生子单永久继承不可变 `root_claim`、`immutable_conflict_history` 与 `effective_claim_chain`：

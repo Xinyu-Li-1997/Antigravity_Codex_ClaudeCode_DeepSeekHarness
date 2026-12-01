@@ -239,9 +239,24 @@ def _verify_single_witness(
         if witness.get("artifact_binding") is not None:
             artifact_binding = strict_str(witness.get("artifact_binding"), f"{context_label}.artifact_binding")
 
-        src_path_str = (lean_audit.get("source_paths") or {}).get(module, "")
-        src_sha = (lean_audit.get("source_hashes") or {}).get(module, "")
-        src_hash_rec = (lean_audit.get("source_hash_records") or {}).get(module) or {}
+        src_paths_map = lean_audit.get("source_paths") or {}
+        src_hashes_map = lean_audit.get("source_hashes") or {}
+        src_hrecs_map = lean_audit.get("source_hash_records") or {}
+        src_path_str = src_paths_map.get(module, "")
+        src_sha = src_hashes_map.get(module, "")
+        src_hash_rec = src_hrecs_map.get(module) or {}
+        lean_local_imports: List[Dict[str, Any]] = []
+        for dep_mod in (lean_audit.get("local_transitive_imports") or {}).get(module) or []:
+            dep_path = str(src_paths_map.get(dep_mod) or "")
+            dep_sha = str(src_hashes_map.get(dep_mod) or "")
+            dep_hrec = src_hrecs_map.get(dep_mod) or {}
+            if dep_path or dep_sha:
+                lean_local_imports.append({
+                    "module": str(dep_mod),
+                    "lean_source_path": dep_path,
+                    "lean_source_sha256": dep_sha,
+                    "lean_source_hash_record": dep_hrec,
+                })
         builtin_hashes = set(lean_audit.get("builtin_meta_source_hashes") or ())
         is_builtin_meta = (
             module in BUILTIN_META_LEAN_MODULES
@@ -255,6 +270,7 @@ def _verify_single_witness(
             "lean_source_path": src_path_str,
             "lean_source_sha256": src_sha,
             "lean_source_hash_record": src_hash_rec,
+            "lean_local_imports": lean_local_imports,
             "is_builtin_meta_module": is_builtin_meta,
             "artifact_binding": artifact_binding,
             "artifact_files": bound_artifacts,
@@ -490,22 +506,38 @@ def recompute_witness_drift(witnesses: List[Dict[str, Any]], project_root: Path)
                 if not ok:
                     drifts.append({"type": "probe_domain_spec", "file": rel_dom, "reason": reason})
         elif wtype == "lean_theorem":
-            lpath = str(w.get("lean_source_path") or "")
-            lsha = str(w.get("lean_source_sha256") or "")
-            lrec = w.get("lean_source_hash_record")
-            if lpath and (lsha or isinstance(lrec, dict)):
+            def _check_lean_src_drift(lpath: str, lsha: str, lrec: Any, *, drift_type: str, reason_prefix: str) -> None:
+                if not lpath or not (lsha or isinstance(lrec, dict)):
+                    return
                 lp = Path(lpath)
                 if isinstance(lrec, dict) and lrec.get("artifact_sha256"):
                     ok, reason = hashes_match_disk(lrec, lp)
                     if not ok:
-                        drifts.append({"type": wtype, "file": lpath, "reason": f"lean_source_{reason}"})
+                        drifts.append({"type": drift_type, "file": lpath, "reason": f"{reason_prefix}{reason}"})
                 else:
                     try:
                         checked_lp = _reject_links(lp, label="Lean 源码路径")
                         if not checked_lp.is_file() or compute_file_hashes(checked_lp)["normalized_sha256"] != lsha:
-                            drifts.append({"type": wtype, "file": lpath, "reason": "lean_source_sha256_mismatch"})
+                            drifts.append({"type": drift_type, "file": lpath, "reason": f"{reason_prefix}sha256_mismatch"})
                     except GateError:
-                        drifts.append({"type": wtype, "file": lpath, "reason": "lean_source_unsafe_path"})
+                        drifts.append({"type": drift_type, "file": lpath, "reason": f"{reason_prefix}unsafe_path"})
+
+            _check_lean_src_drift(
+                str(w.get("lean_source_path") or ""),
+                str(w.get("lean_source_sha256") or ""),
+                w.get("lean_source_hash_record"),
+                drift_type=wtype,
+                reason_prefix="lean_source_",
+            )
+            for dep in w.get("lean_local_imports") or []:
+                if isinstance(dep, dict):
+                    _check_lean_src_drift(
+                        str(dep.get("lean_source_path") or ""),
+                        str(dep.get("lean_source_sha256") or ""),
+                        dep.get("lean_source_hash_record"),
+                        drift_type="lean_local_import",
+                        reason_prefix="lean_import_",
+                    )
             for af in w.get("artifact_files") or []:
                 rel_af = str(af.get("file") or "")
                 ok, reason = hashes_match_disk(af, root_res / rel_af, project_root=root_res)

@@ -42,7 +42,7 @@
 
 1. **均质纯相正测度子体的局域平衡基本势公设**（接层 1.5 一.1, 一.2）
    在内部微观弛豫时间远小于宏观演化尺度的局域热力学平衡窗口内，设每个排他、均质且满足 $V_k \ge V_{\min} > 0,\; M_{a,k} > 0$ 的纯相子域由内禀广延量 $\mathbf{Y}_k = (E_{i,k}, V_k, M_{1,k},\dots)$ 上的单值 $C^2$ 基本广延熵 $S_k(\mathbf{Y}_k)$ 完备刻画，并单列绝对温度为正（$T_k > 0$）之热力学前提，满足两项性质：
-   - 一阶正齐次性 $S_k(\lambda\mathbf{Y}_k) = \lambda S_k(\mathbf{Y}_k)\;(\lambda > 0)$。由此，温度倒数 $1/T_k = \partial S_k/\partial E_{i,k} > 0$、压温比 $p_k/T_k = \partial S_k/\partial V_k$ 与**单位质量比化学势**除以温度 $-\mu_{a,k}/T_k = \partial S_k/\partial M_{a,k}$ 均为零阶齐次且与体积尺度无关。
+   - 一阶正齐次性 $S_k(\lambda\mathbf{Y}_k) = \lambda S_k(\mathbf{Y}_k)$（对 $\lambda > 0$ 且 $\lambda\mathbf{Y}_k$ 落于正测度域，即 $\lambda V_k \ge V_{\min}$；或沿射线作正齐次锥延拓后对任意 $\lambda > 0$ 成立）。由此，温度倒数 $1/T_k = \partial S_k/\partial E_{i,k} > 0$、压温比 $p_k/T_k = \partial S_k/\partial V_k$ 与**单位质量比化学势**除以温度 $-\mu_{a,k}/T_k = \partial S_k/\partial M_{a,k}$ 均为零阶齐次且与体积尺度无关。
    - 固定体积（或固定总质量）切片上的约化熵密度在热力学稳定开域 $\mathcal{D}_{\mathrm{th},k}$ 内**二阶 Hessian 严格负定**。对**单组分（或固定组成）简单可压缩体系**且 $T_k > 0$，该条件等价于 $c_{v,k} > 0$ 与等温体积模量 $K_{T,k} := -v(\partial p/\partial v)_T > 0$（从而导出实绝热声速 $c_{s,k}^2 > 0$）。对**允许组成变化的多组分体系**，标量三项不再充分，必须核查完整约化 Hessian（或其组成 Schur 补）负定以排除相分离失稳。凡将同一收缩族同时施加 $\mu(K) \to 0$ 与固定绝对正测度下界 $\mu(K) \ge V_{\min} > 0$ 的公设，因违反层 1.5 `2A.1` 判定为不成立。
 
 2. **复合正测度区域的受约束平衡上卷积与亚连续延拓边界**（接层 1.5 零.3, 2B.1, 2B.2）

@@ -4023,6 +4023,351 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             self.assertIn("严禁将旧支增量", layer2_md)
             self.assertIn("新旧两支同时失效", layer2_md)
 
+    def test_19_wave3_security_atomicity_and_live_lean_hardening(self) -> None:
+        """Wave 3: Lean 预检与真内核反空真/对抗实测、传递依赖打包失活、原子复演、entry_hash 与非 Git 导包回归。"""
+        import hashlib
+        import sys as _sys
+        from unittest import mock as _mock
+
+        scripts_dir = str(AXIOMS_DIR / "scripts")
+        if scripts_dir not in _sys.path:
+            _sys.path.insert(0, scripts_dir)
+        from _axiom_lib import case as ax_case
+        from _axiom_lib import contract as ax_contract
+        from _axiom_lib import lean_gate as ax_lean
+        from _axiom_lib import replay as ax_replay
+
+        with tempfile.TemporaryDirectory(prefix="axioms-wave3-") as tmp:
+            root = Path(tmp).resolve()
+
+            # 19a: 静态预检封堵 ;#eval / ;#exit / ;#reduce、@[init] / @[command_elab]（含跨行）与 NTFS 大小写保留名
+            d_esc = root / "lean_static_esc"
+            d_esc.mkdir()
+            (d_esc / "Esc.lean").write_text(
+                "def initVal : Nat := 1;#eval 1 + 1\n"
+                "def x : Nat := 2;#exit\n"
+                "@[\n  init\n]\ndef sneakyInit : IO Unit := pure ()\n"
+                "@[command_elab myCmd] def sneakyElab : Nat := 0\n"
+                "theorem ok_eq : 1 = 1 := rfl\n",
+                encoding="utf-8",
+            )
+            r_esc = ax_lean.audit_lean_suite(d_esc, run_lean=False)
+            self.assertFalse(r_esc["ok"], r_esc)
+            esc_codes = {v["code"] for v in r_esc["violations"]}
+            self.assertIn("FORBIDDEN_LEAN_DIRECTIVE", esc_codes)
+            self.assertIn("FORBIDDEN_LEAN_ATTR", esc_codes)
+
+            # 普通变量名含 init 不应误触发 FORBIDDEN_LEAN_ATTR
+            d_clean_init = root / "lean_clean_init_var"
+            d_clean_init.mkdir()
+            (d_clean_init / "CleanInit.lean").write_text(
+                "def init : Nat := 1\ntheorem init_eq : init = 1 := rfl\n",
+                encoding="utf-8",
+            )
+            r_clean_init = ax_lean.audit_lean_suite(d_clean_init, run_lean=False)
+            self.assertTrue(r_clean_init["ok"], r_clean_init)
+
+            # Windows NTFS 大小写不敏感保留名劫持（init.lean / lEaN.lean）
+            d_case = root / "lean_case_hijack"
+            d_case.mkdir()
+            (d_case / "init.lean").write_text("theorem h : 1 = 1 := rfl\n", encoding="utf-8")
+            (d_case / "lEaN.lean").write_text("theorem h2 : 1 = 1 := rfl\n", encoding="utf-8")
+            r_case = ax_lean.audit_lean_suite(d_case, run_lean=False)
+            self.assertFalse(r_case["ok"], r_case)
+            case_viols = [v for v in r_case["violations"] if v["code"] == "FORBIDDEN_LOCAL_MODULE_NAME"]
+            self.assertEqual(len(case_viols), 2, case_viols)
+
+            # 19b: 非 Git 项目内打包 .lean 与传递本地导入、out_dir 在 project_root 内防树漂移、S4 positive_inference_audit 剥离与传递依赖失活
+            proj = root / "nongit_proj"
+            lean_proj = proj / "lean"
+            lean_proj.mkdir(parents=True)
+            (proj / "solver.py").write_text("def step(x):\n    return x + 1\n", encoding="utf-8")
+            (proj / "probe.py").write_text("print('WAVE3_PROBE_OK')\n", encoding="utf-8")
+            (lean_proj / "BaseHelper.lean").write_text(
+                "def helperVal : Nat := 2\n"
+                "theorem helper_eq : helperVal = 2 := rfl\n",
+                encoding="utf-8",
+            )
+            (lean_proj / "CertMain.lean").write_text(
+                "import BaseHelper\n"
+                "theorem cert_eq : helperVal + 1 = 3 := rfl\n",
+                encoding="utf-8",
+            )
+            src_wit = [{"type": "source_anchor", "file": "solver.py", "line_start": 1, "line_end": 2, "excerpt": "return x + 1"}]
+            lean_wit = [{"type": "lean_theorem", "module": "CertMain", "theorem": "cert_eq"}]
+            live_probe_wit = [{
+                "type": "probe_exec",
+                "command": f'"{_sys.executable}" -B probe.py',
+                "execute": True,
+                "expected_exit_code": 0,
+                "expected_output_substring": "WAVE3_PROBE_OK",
+                "target_files": ["probe.py"],
+            }]
+
+            c_cae = proj / "case_cae.json"
+            rc_init, _ = _run_gate("init", "--profile", "cae", "--case", str(c_cae), "--project-root", str(proj), "--subject", "Wave3Transitive", "--lean-dir", str(lean_proj))
+            self.assertEqual(rc_init, 0)
+
+            def _adv(stage: str, payload: dict, extra_args: list[str] | None = None) -> dict:
+                pf = root / f"pl_{stage}.json"
+                pf.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                cmd = ["advance", "--case", str(c_cae), "--stage", stage, "--payload", str(pf), "--lean-dir", str(lean_proj)]
+                if extra_args:
+                    cmd.extend(extra_args)
+                rc, out = _run_gate(*cmd)
+                self.assertEqual(rc, 0, out)
+                return out
+
+            _adv("S0_TYPING", {
+                "encoding_regime": "refined_subtype",
+                "domain_guards": [{"expression": "M > 0", "status": "satisfied", "witnesses": lean_wit}],
+                "witnesses": src_wit,
+            })
+            _adv("S1_ROOT_MEASURE", {
+                "measure_checks": {
+                    "shrink_limit_vs_positive_measure": {"status": "pass"},
+                    "singular_measure_product": {"status": "not_applicable", "reason": "无奇异界面"},
+                    "nonlinear_average_commutativity": {"status": "pass"},
+                },
+                "witnesses": src_wit,
+            })
+            _adv("S2_SYMMETRY_JUMP", {
+                "symmetry_group": "galilean",
+                "formulation_type": "conservative_divergence",
+                "mixed_symmetry_groups": False,
+                "witnesses": src_wit,
+            })
+            _adv("S3_CLOSURE_CONSTRAINT", {
+                "closure_assumptions_explicit": True,
+                "closure_witnesses": src_wit,
+                "declared_constraints": [{"name": "c_dom", "prototype": "I", "objective_role": "necessary_only", "witnesses": src_wit}],
+                "witnesses": src_wit,
+            })
+            _adv("S4_LOCAL_SPECTRAL_VV", {
+                "verification": {"status": "passed"},
+                "validation": {"status": "passed"},
+                "residual_error_separated": True,
+                "residual_error_witnesses": src_wit,
+                "positive_inference_audit": {
+                    "premise_observation_satisfiable": True,
+                    "observation_non_idle": True,
+                    "dependency_chain_free_of_H": True,
+                },
+                "review_exit": {
+                    "exit_kind": "evolution_decoupled",
+                    "target_exogenous": True,
+                    "target_exogeneity_basis": "外部实跑探针",
+                    "shares_representation_with_generator": False,
+                    "has_external_executor": True,
+                    "executor_witnesses": live_probe_wit,
+                    "exit_basis_ref": "probe.py",
+                    "exit_witnesses": live_probe_wit,
+                },
+                "witnesses": live_probe_wit,
+            }, ["--allow-probe-exec"])
+
+            # 导出包到非 Git project_root 内部子目录，验证排除前缀与 .lean/传递依赖打包及 S4 positive_inference_audit 剥离
+            pkt_inside = proj / ".replay_pkt"
+            rc_exp, out_exp = _run_gate("export-packet", "--case", str(c_cae), "--output-dir", str(pkt_inside))
+            self.assertEqual(rc_exp, 0, out_exp)
+            manifest = json.loads((pkt_inside / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest.get("excluded_packet_dir_rel_path"), ".replay_pkt")
+            art_paths = {a["rel_path"]: a["kind"] for a in manifest["artifacts"]}
+            self.assertEqual(art_paths.get("lean/CertMain.lean"), "lean_source")
+            self.assertEqual(art_paths.get("lean/BaseHelper.lean"), "lean_source")
+            # S4 盲包中必须剥离 positive_inference_audit
+            s4_blind = next(st for st in manifest["blind_stages"] if st["stage"] == "S4_LOCAL_SPECTRAL_VV")
+            self.assertNotIn("positive_inference_audit", s4_blind["carried_facts"])
+            # 文件树哈希在导包后（manifest.json 已落盘于 proj/.replay_pkt 内）仍须严格匹配，不触发自死锁
+            cur_tree = ax_replay._collect_project_file_tree_hashes(
+                proj,
+                excluded_rel_paths={"case_cae.json", ".case_cae.json.lock"},
+                excluded_rel_prefixes={".replay_pkt"},
+            )
+            cur_tree_sha = hashlib.sha256(
+                (json.dumps(cur_tree, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(manifest["file_tree_blob_sha256"], cur_tree_sha)
+
+            # 19c: cmd_verify_replay 工作副本原子性（中途 Lean 升级失败绝不留下半升格 BROKEN_STAGE_CHAIN）
+            case_before_fail = json.loads(c_cae.read_text(encoding="utf-8"))
+            # 构造第 2 条 ast_only 见证的升级失败场景：S0 原本含 1 条 ast_only CertMain，我们把 _run_lean mock 成返回缺项的审计结果
+            plan_dir = root / "plan_dir"
+            (plan_dir / "reconcile").mkdir(parents=True)
+            tid = "tkt_wave3_atom"
+            run_id = "run_wave3_atom"
+            pkt_sha = manifest["packet_sha256"]
+            (plan_dir / f"{tid}.json").write_text(json.dumps({
+                "ticket_id": tid, "status": "APPROVED", "session_id": "gen-w3",
+                "streams": [{"stream_id": "S1", "target": str(pkt_inside.resolve()), "isolation": "clean_room", "clean_room": True, "packet_sha256": pkt_sha}],
+            }), encoding="utf-8")
+            rec_md = plan_dir / "reconcile" / f"{run_id}_reconcile.md"
+            rec_md.write_text(
+                f"# 对账\n- **运行标识**：`{run_id}`\n- **复演包摘要**：`packet_sha256: {pkt_sha}`\n",
+                encoding="utf-8",
+            )
+            verdict_payload = {
+                "packet_sha256": pkt_sha,
+                "stage_verdicts": {
+                    "S0_TYPING": {"verdict": "consistent", "requested_paths": [], "rationale": "ok"},
+                    "S1_ROOT_MEASURE": {"verdict": "consistent", "requested_paths": [], "rationale": "ok"},
+                    "S2_SYMMETRY_JUMP": {"verdict": "consistent", "requested_paths": [], "rationale": "ok"},
+                    "S3_CLOSURE_CONSTRAINT": {"verdict": "consistent", "requested_paths": [], "rationale": "ok", "blind_assertions": {"objective_roles": {"c_dom": "necessary_only"}}},
+                    "S4_LOCAL_SPECTRAL_VV": {
+                        "verdict": "consistent", "requested_paths": [], "rationale": "ok",
+                        "blind_assertions": {
+                            "target_exogenous": True, "exit_kind": "evolution_decoupled",
+                            "sufficient_certificate_kind": None, "actual_state_in_reachable_domain": None,
+                            "claimed_domain_covers_effective_claim": None,
+                        },
+                    },
+                },
+            }
+            receipt_file = root / "receipt_atom.json"
+            receipt_file.write_text(json.dumps({
+                "status": "ok", "succeeded": True, "readonly": True, "scope_verified": True, "changed_files": [],
+                "isolation": "clean_room", "clean_room": True, "provider_session_id": "rep-w3-1",
+                "target": str(pkt_inside.resolve()), "ticket_id": tid,
+                "engine": "codex", "model": "mock-model",
+                "reconciliation": {"run_id": run_id},
+                "result": {"content": json.dumps(verdict_payload, ensure_ascii=False)},
+            }, ensure_ascii=False), encoding="utf-8")
+            # 故意在没有 --run-lean 时调用 verify-replay -> 报 UNVERIFIED_AST_ONLY_LEAN，但原案卷摘要链完好无损
+            rc_vf, out_vf = _run_gate(
+                "verify-replay", "--case", str(c_cae), "--packet", str(pkt_inside),
+                "--receipt", str(receipt_file), "--harness-plan-dir", str(plan_dir),
+                "--generator-session-id", "gen-w3", "--allow-probe-exec",
+            )
+            self.assertEqual(rc_vf, 2, out_vf)
+            self.assertEqual(out_vf["error_code"], "UNVERIFIED_AST_ONLY_LEAN")
+            case_after_fail = json.loads(c_cae.read_text(encoding="utf-8"))
+            self.assertEqual(case_after_fail["stage_records"], case_before_fail["stage_records"])
+            ax_case._reconstruct_expected_next_stage(case_after_fail)
+
+            # 再模拟 Lean 升级成功但随后探针重跑失败（或缺少 --allow-probe-exec），确认工作副本绝不半升格污染磁盘！
+            import argparse as _ap
+            lean_audit_real = ax_lean.audit_lean_suite(lean_proj, run_lean=False)
+            mock_lean_pass = {
+                **lean_audit_real,
+                "ok": True,
+                "kernel_theorems": {
+                    "CertMain": {
+                        "cert_eq": {"full_name": "CertMain.cert_eq", "axioms": [], "has_false_hyp": False, "trivial_true": False, "type_sha256": "deadbeef12345678"}
+                    }
+                },
+                "ambiguous_short_names": {"CertMain": []},
+                "lean_compiler": {"requested": True, "executed": True, "status": "passed", "files": []},
+            }
+            ns_mid = _ap.Namespace(
+                case=str(c_cae), packet=str(pkt_inside), receipt=str(receipt_file),
+                project_root="", harness_plan_dir=str(plan_dir), ticket_id="",
+                generator_session_id="gen-w3", generator_model_family="",
+                run_lean=True, lean_dir=str(lean_proj), lean_cmd="", wsl_lean=False,
+                allow_probe_exec=False,  # Lean 升格在工作副本完成后，到 5b 缺 --allow-probe-exec 中途失败！
+            )
+            with _mock.patch.object(ax_replay, "audit_lean_suite", return_value=mock_lean_pass):
+                with self.assertRaises(ax_contract.GateError) as ctx_mid:
+                    ax_replay.cmd_verify_replay(ns_mid)
+            self.assertEqual(ctx_mid.exception.code, "PROBE_RERUN_REQUIRED_FOR_VERIFIED")
+            case_after_mid = json.loads(c_cae.read_text(encoding="utf-8"))
+            self.assertEqual(case_after_mid["stage_records"], case_before_fail["stage_records"])
+            s0_lean_w = next(w for w in case_after_mid["stage_records"]["S0_TYPING"]["witnesses"] if w.get("type") == "lean_theorem")
+            self.assertEqual(s0_lean_w["verification_level"], "ast_only")
+            ax_case._reconstruct_expected_next_stage(case_after_mid)
+
+            # 修改 BaseHelper.lean 触发传递本地导入新鲜度失活！
+            (lean_proj / "BaseHelper.lean").write_text(
+                "def helperVal : Nat := 99\n"
+                "theorem helper_eq : helperVal = 99 := rfl\n",
+                encoding="utf-8",
+            )
+            fresh_after_dep_edit = ax_case.reconcile_case_freshness(json.loads(c_cae.read_text(encoding="utf-8")), proj)
+            self.assertFalse(fresh_after_dep_edit["fresh"], fresh_after_dep_edit)
+            self.assertEqual(fresh_after_dep_edit["error_code"], "STALE_WITNESS_HASH")
+            self.assertTrue(any(d.get("type") == "lean_local_import" for d in fresh_after_dep_edit["drifts"]), fresh_after_dep_edit)
+
+            # 19d: _verify_replay_attempts_chain 缺失 entry_hash 必须报 REPLAY_ATTEMPTS_TAMPERED
+            tampered_doc = json.loads(c_cae.read_text(encoding="utf-8"))
+            self.assertTrue(tampered_doc["replay_attempts"])
+            tampered_doc["replay_attempts"][0].pop("entry_hash", None)
+            with self.assertRaises(ax_contract.GateError) as ctx_tamper:
+                ax_replay._verify_replay_attempts_chain(tampered_doc)
+            self.assertEqual(ctx_tamper.exception.code, "REPLAY_ATTEMPTS_TAMPERED")
+
+            # 19e: _capture_mechanical_git_diff 对中文（非 ASCII）路径启用 -c core.quotepath=false 精确排除
+            git_proj = root / "git_cjk"
+            git_proj.mkdir()
+            if shutil.which("git"):
+                subprocess.run(["git", "init"], cwd=str(git_proj), check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "test@localhost"], cwd=str(git_proj), check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=str(git_proj), check=True, capture_output=True)
+                (git_proj / "审查单.json").write_text('{"a": 1}\n', encoding="utf-8")
+                (git_proj / "core.py").write_text("x = 1\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=str(git_proj), check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=str(git_proj), check=True, capture_output=True)
+                head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(git_proj), text=True).strip()
+                (git_proj / "审查单.json").write_text('{"a": 2}\n', encoding="utf-8")
+                (git_proj / "core.py").write_text("x = 2\n", encoding="utf-8")
+                diff_txt = ax_replay._capture_mechanical_git_diff(git_proj, head_sha, excluded_rel_paths={"审查单.json"})
+                self.assertIsNotNone(diff_txt)
+                self.assertIn("REDACTED_SELF_EVAL_DIFF_PATHS", diff_txt)
+                self.assertIn("审查单.json", diff_txt.split("=== GIT DIFF FROM")[0])
+                self.assertNotIn("diff --git a/审查单.json", diff_txt)
+                self.assertIn("diff --git a/core.py", diff_txt)
+
+            # 19f: _ordered_case_locks 无论传参顺序如何，按规范化路径一致排序加锁
+            lock_order: list[str] = []
+            from contextlib import contextmanager as _cm
+
+            @_cm
+            def _rec_lock(p: Path):
+                lock_order.append(p.name)
+                yield
+
+            p_a = root / "a_case.json"
+            p_b = root / "z_case.json"
+            with _mock.patch.object(ax_case, "case_file_lock", _rec_lock):
+                with ax_case._ordered_case_locks(p_b, p_a):
+                    pass
+                with ax_case._ordered_case_locks(p_a, p_b):
+                    pass
+            self.assertEqual(lock_order, ["a_case.json", "z_case.json", "a_case.json", "z_case.json"])
+
+            # 19g: 本机装有真实 Lean 4 时，实测对抗校验 KernelAudit.lean(loadExts=false) 拦截 4 类危险扩展 + 非默认目录公开定理反空真
+            if ax_lean._find_lean_executable():
+                d_adv = root / "lean_live_adv"
+                d_adv.mkdir()
+                (d_adv / "Adv.lean").write_text(
+                    '@[extern "lean_nat_add"] def extAdd (a b : Nat) : Nat := a + b\n'
+                    "def implNat (n : Nat) : Nat := n\n"
+                    "@[implemented_by implNat] def specNat (n : Nat) : Nat := n + 0\n"
+                    "def fA (n : Nat) : Nat := n\n"
+                    "def fB (n : Nat) : Nat := n + 0\n"
+                    "@[csimp] theorem fg : @fA = @fB := by funext n; simp [fA, fB]\n"
+                    "@[init] def badInit : IO Unit := pure ()\n"
+                    "theorem ok_base : 1 + 1 = 2 := rfl\n",
+                    encoding="utf-8",
+                )
+                r_adv = ax_lean.audit_lean_suite(d_adv, run_lean=True, allow_static_bypass_for_kernel_test=True)
+                self.assertFalse(r_adv["ok"], r_adv)
+                adv_codes = {v["code"] for v in r_adv["violations"]}
+                self.assertIn("KERNEL_FORBIDDEN_EXTERN_OR_OPAQUE", adv_codes)
+                self.assertIn("KERNEL_UNSAFE_OR_PARTIAL", adv_codes)
+                self.assertIn("KERNEL_FORBIDDEN_INIT_OR_CSIMP", adv_codes)
+
+                # 非默认项目目录的公开定理含 False 前件或退化为 True 结论均被真内核拦截 VACUOUS_THEOREM_SIGNATURE
+                d_vac = root / "lean_live_vacuous"
+                d_vac.mkdir()
+                (d_vac / "VacProj.lean").write_text(
+                    "theorem vac_false : False → 1 = 2 := False.elim\n"
+                    "theorem vac_true : 1 = 1 → True := fun _ => trivial\n",
+                    encoding="utf-8",
+                )
+                r_vac = ax_lean.audit_lean_suite(d_vac, run_lean=True)
+                self.assertFalse(r_vac["ok"], r_vac)
+                vac_viols = [v for v in r_vac["violations"] if v["code"] == "VACUOUS_THEOREM_SIGNATURE"]
+                self.assertGreaterEqual(len(vac_viols), 2, r_vac["violations"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
