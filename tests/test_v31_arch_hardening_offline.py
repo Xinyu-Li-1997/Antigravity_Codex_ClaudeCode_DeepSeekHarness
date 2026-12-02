@@ -5924,6 +5924,48 @@ class TestV31CodexR5R6HarnessHardeningOffline(unittest.TestCase):
         em_svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40em" height="20em"><rect width="10" height="10"/></svg>'
         self.assertEqual(HARNESS_UPSTREAM_AUDIT.audit_svg_geometry("docs/em.svg", em_svg), [])
 
+    def test_ccswitch_schema30_baseline_and_schema31_alert(self) -> None:
+        """实库核验 CC Switch v4.0.46 schema 30 放行，超基线 schema 31 必触发 review_ccswitch_schema 告警。"""
+        import sqlite3
+        from contextlib import closing
+
+        admin = _load_module("ccswitch_admin_v31_s30", REPO_ROOT / "template/claude/router/ccswitch_admin.py")
+        self.assertEqual(admin.TESTED_MAX_SCHEMA, 30)
+
+        for ver, expect_alert in ((30, False), (31, True)):
+            sbx = self.root / f"ccswitch_s{ver}"
+            db_path = sbx / ".cc-switch" / "cc-switch.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(db_path)) as con:
+                con.execute("CREATE TABLE providers (id TEXT PRIMARY KEY, app_type TEXT, name TEXT, settings_config TEXT, is_current INTEGER DEFAULT 0)")
+                con.execute("CREATE TABLE prompts (id TEXT PRIMARY KEY, app_type TEXT, name TEXT, enabled INTEGER DEFAULT 0)")
+                con.execute("CREATE TABLE skills (id TEXT PRIMARY KEY, name TEXT, enabled_claude INTEGER DEFAULT 0, enabled_codex INTEGER DEFAULT 0)")
+                con.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
+                con.execute(f"PRAGMA user_version={ver}")
+                con.commit()
+
+            fake_det = {
+                "platform": sys.platform, "is_wsl": False, "wsl_probe": None,
+                "antigravity": {"native_installed": False, "native_binary": None, "interop_available": False},
+                "codex": {"native_installed": False, "native_binary": None, "interop_available": False},
+                "claude": {"native_installed": False, "native_binary": None, "interop_available": False},
+                "dsh": {"native_installed": False, "native_binary": None, "interop_available": False},
+                "cc_switch": {"native_installed": True, "native_desktop_binary": "cc-switch", "interop_available": False},
+            }
+            with mock.patch.object(INSTALLER.Path, "home", return_value=sbx):
+                rep = INSTALLER.audit_upgrade_status(
+                    REPO_ROOT, app_scope="all",
+                    codex_root=sbx / ".codex", claude_root=sbx / ".claude",
+                    dsh_home=sbx / ".dsh", ccswitch_db=db_path,
+                    detection=fake_det, is_sandbox_run=True,
+                )
+            self.assertEqual(rep["cc_switch"]["schema_version"], ver)
+            if expect_alert:
+                self.assertIn("review_ccswitch_schema", rep["summary"]["recommended_actions"])
+                self.assertFalse(rep["summary"]["all_aligned"])
+            else:
+                self.assertNotIn("review_ccswitch_schema", rep["summary"]["recommended_actions"])
+
 
 if __name__ == "__main__":
     unittest.main()

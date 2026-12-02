@@ -5829,7 +5829,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
     def test_v212_codex_package_discovery_isolation_schema29_and_sync_notice(self):
         """V2.1.2: 独立 codex-package 优先级、混放 ~/.local 体检告警、schema 29 与 review_ccswitch_schema 及缺缓存汇总提示。"""
         admin = _load_module("ccswitch_admin_v212", REPO_ROOT / "template/claude/router/ccswitch_admin.py")
-        self.assertEqual(admin.TESTED_MAX_SCHEMA, 29)
+        self.assertGreaterEqual(admin.TESTED_MAX_SCHEMA, 29)
 
         # 1) Windows _native_cli 与 detect_installed_apps 均须优先独立 codex-package 而非更新 mtime 的 MSIX
         fake_home = self.root / "v212_home"

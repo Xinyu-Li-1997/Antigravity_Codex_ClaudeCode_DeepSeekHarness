@@ -20,7 +20,7 @@
   - **跨工作区参考文件、空思考收口、超时抢救与批次归约（`engines.py`、`dispatch.py`、`reconcile.py`、`grounding.py`）**：为 `task`/`audit`/`gate`/`plan`/`batch`/`followup` 新增 `--ref-files` 与流字段 `ref_files`，启动前校核绝对路径无链接，临时镜像至 `.cae_ref_inputs/` 并在结束后仅清理本次新建镜像与空目录，同步接入 `citation_audit` 与跨工作区未声明路径前置诊断；`thinking_only_empty_output` 同会话最多触发一次禁工具紧凑只读收口（`thinking_only_wrapup`）；软硬超时优先抢救通过 Schema 的终态回执（`timeout_completed_output_salvaged`），遇终态失败事件立即返回不再误捞旧回执；`batch` 新增 `delivery_outcome`（`ok`/`partial`/`failed`）、`succeeded_count`、`failed_count`、`total_headless_streams` 与 `all_failed` 确定性归约字段并由 `reconcile.py` 优先消费；`grounding.py` 收紧字节容量语义锚定并跨 `KiB`/`MiB`/`GiB` 精确分数等价比对，`upstream_audit.py` 安全跳过无像素尺寸的响应式 SVG。
 - **声明式安装计划、零写盘体检、文档整篇重写与离线回归扩充（`install.py`、`tests/test_v31_arch_hardening_offline.py`、`tests/test_harness_offline.py`、`README.md`、`docs/`、`AGENTS.md`、`template/user-guard/{README.md,rules/AGENTS.md,skills/cae-harness/SKILL.md,plugin.json}`、`CITATION.cff`）**：
   - `install.py` 委托底层原语至 `uguard_core.py`，由单源清单构造器统一向三端 `hooks/_lib/`、四端 `_harness/uguard_core.py` 与可选 `~/.claude/router/uguard_core.py` 分发并纳入漂移体检；引入声明式 `InstallPlan` 与“先写脚本与库 → 再提交策略与注册表 → 成功后清理退役脚本与缓存”的安全提交序；将 `audit_upgrade_status` 拆分为 11 项单一职责子函数并在零写盘作用域内执行，CC-Switch 只读元数据未命中时不创建临时目录或拉起子进程；修复章内受管条目后追加自定义规则及无标准标题文件的保留与幂等迁移。
-  - 新增 `tests/test_v31_arch_hardening_offline.py`（82 项架构不变量与专项边界回归用例）并同步补强 `tests/test_harness_offline.py`；按 T0–T3 受众分层整篇重写并润色全仓公开与契约文档，同步 `3.1.0` 版本元数据。
+  - 新增 `tests/test_v31_arch_hardening_offline.py`（83 项架构不变量与专项边界回归用例）并同步补强 `tests/test_harness_offline.py`；核验 CC Switch `v4.0.46` SQLite `schema 30` 核心四表列兼容并将 `ccswitch_admin.py` 的 `TESTED_MAX_SCHEMA` 升级至 `30`；同步刷新 `fleet_profile.json` 实测基线（Antigravity CLI `1.5.21`、Claude Code `2.1.334`），按 T0–T3 受众分层整篇重写并润色全仓公开与契约文档，同步 `3.1.0` 版本元数据。
 
 ---
 
