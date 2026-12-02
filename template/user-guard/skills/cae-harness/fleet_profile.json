@@ -594,6 +594,7 @@
         ],
         "probe_watch_signals": [
           "PostToolUse",
+          "PostInvocation",
           "SubagentStart",
           "SubagentStop",
           "PostCompact",
@@ -605,6 +606,7 @@
         ],
         "deferred_or_excluded_capabilities": {
           "PostToolUse": "deferred_phase2",
+          "PostInvocation": "deferred_phase2",
           "SubagentStart": "deferred_phase2",
           "SubagentStop": "deferred_phase2",
           "PostCompact": "deferred_phase2",

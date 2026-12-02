@@ -148,6 +148,16 @@ def _merge_pre_tool_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Dict[st
     return base
 
 
+def _arm_decision_timeout_fallback(self_guard: Any, decision_resp: Dict[str, Any]) -> None:
+    """已形成硬阻断或硬停机决定后，在次级核验前注册墙钟超时兜底 JSON，避免超时丢失既有裁定。"""
+    if self_guard is not None and hasattr(self_guard, "set_timeout_stdout"):
+        try:
+            encoded = (json.dumps(decision_resp, ensure_ascii=False) + "\n").encode("utf-8")
+        except (TypeError, ValueError):
+            return
+        self_guard.set_timeout_stdout(encoded)
+
+
 def dispatch_hook_event(
     client: str,
     event: str,
@@ -157,6 +167,7 @@ def dispatch_hook_event(
     log_dir_str: str = "",
     handoff_mode: Optional[str] = None,
     compact_limit: Optional[int] = None,
+    self_guard: Any = None,
 ) -> Dict[str, Any]:
     """统一分派三端四阶段钩子事件（进程内懒加载执行，零额外子进程开销）。"""
     ev = event or str(payload.get("hookEventName") or payload.get("hook_event_name") or payload.get("eventName") or "")
@@ -236,10 +247,12 @@ def dispatch_hook_event(
         r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
         import reply_repeat_guard  # noqa: E402
         if isinstance(r2, dict) and r2.get("decision") == "block" and r2.get("continue") is not False:
+            _arm_decision_timeout_fallback(self_guard, r2)
             reply_repeat_guard.check_native_pending_empty(payload, state_dir, log_dir, client, before_model=False)
             return r2
         hard_stop = isinstance(r2, dict) and r2.get("continue") is False
         if hard_stop:
+            _arm_decision_timeout_fallback(self_guard, r2)
             try:
                 r1 = reply_repeat_guard.handle_claude_stop_repeat_guard({**payload, "_client": client}, state_dir, log_dir)
             except Exception:
@@ -321,6 +334,8 @@ def _main_inner(self_guard: Any = None) -> None:
         if client in ("codex", "claude"):
             label = "Codex" if client == "codex" else "Claude"
             sys.stderr.write(f"{label} uguard_hook {args.event or 'Unknown'} JSON parse error: {exc}\n")
+        else:
+            sys.stderr.write(f"Antigravity uguard_hook {args.event or 'Unknown'} JSON parse error: {exc}\n")
     client = user_words.detect_hook_client(args.client, __file__, args.state_dir, payload)
 
     ev = args.event or str(payload.get("hookEventName") or payload.get("hook_event_name") or payload.get("eventName") or "")
@@ -335,6 +350,7 @@ def _main_inner(self_guard: Any = None) -> None:
             log_dir_str=args.log_dir,
             handoff_mode=args.handoff_mode,
             compact_limit=args.compact_limit,
+            self_guard=self_guard,
         )
     except Exception as exc:
         stack_str = traceback.format_exc()

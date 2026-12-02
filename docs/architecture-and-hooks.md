@@ -33,7 +33,7 @@
 | `_uguard.py` | 轻量化原语加载器，优先读取同级 `uguard_core.py`，仓内回退至 `hooks/_lib/` 并保留等强度降级实现 |
 | `config.py` | 全局常量、回执 Schema、动态配置合并与跨平台路径及 WSL 互操作工具 |
 | `catalog.py` | 模型目录解析、P0 点名锁定、任务风险升挡、执行画像与额度冷却门禁 |
-| `drivers.py` | 四端无头 CLI 驱动适配与四级隔离命令构造（含 DSH 收口独立补丁路径） |
+| `drivers.py` | 四端无头 CLI 驱动适配与四级隔离命令构造（含 Codex 隔离目录 `[hooks.state]` 路径重映射与 Windows `unelevated` 沙箱、DSH 收口独立补丁路径） |
 | `worktree.py` | 可写流工作树隔离（`git_worktree` / `temp_copy`）、缓存环境隔离、仓库顶层统一加锁冲突检测与四阶段逆序回滚原子回写 |
 | `engines.py` | 进程树监督、JSON 流解析、跨工作区 `--ref-files` 镜像暂存（`.cae_ref_inputs/`）、纯思考空输出单次只读收口、软硬超时 Schema 抢救与引用核验 |
 | `upstream_audit.py` | 上游专属审计：SVG 像素几何检查（自动安全跳过无像素尺寸的响应式 SVG）与版本标签同步核验 |
@@ -109,7 +109,7 @@
 | **会话恢复与调用前** | `uguard_hook.py` 驱动 `session_context_loader.py`、`handoff_gate.py` 与按需延迟加载的 `reply_repeat_guard.py`：常态零注入；压缩后单调合并原话并回补实质子代理摘要与未决票据；`PostCompact` 与 `SessionStart(compact)` 经 `_reconcile_claude_compactions` 统一锚定边界，覆盖手动 `/compact`、预刷盘先到与重复投递，杜绝 Claude 自动压缩漏计或双计 |
 | **新指令提交时** | `uguard_hook.py` 驱动 `handoff_gate.py`（Antigravity 在 `PreInvocation` 对账）识别交接、暂缓与中英文 `/goal` 取消口令；Codex 与 Claude 同步执行轻量跨轮空白交付检查并与交接上下文去重合并（无异常零注入，不改动 `hooks.json` 字节） |
 | **工具执行前** | `uguard_hook.py` 驱动 `status_guard.py` 与 `handoff_gate.py`：`handoff_gate.py` 为原生 `PreToolUse` 提供**加锁前零扫盘零刷盘只读快通道**，校验祖先链无链接、策略有效（默认 `policy.json` 不遮蔽本机 `fleet_profile.local.json` 的 `enforce` 覆盖）与状态结构完整且无待对账槽时直接返回 `{}`；慢路径仅在语义状态实质变化时写盘 |
-| **回合结束时** | `uguard_hook.py` 串联 `handoff_gate.py` 与 `reply_repeat_guard.py`（保护 Codex `continue: false` 硬停机并合并双方 `systemMessage`）；**确定性硬门禁与软语义提醒严格隔离**，软启发式解析异常仅记日志不中断硬不变量；合并 `stdout`/`stderr`/`tool_result` 全字段拦截测试失败谎报，候选深拷贝落盘成功后再提交内存状态 |
+| **回合结束时** | `uguard_hook.py` 串联 `handoff_gate.py` 与 `reply_repeat_guard.py`（已形成 Codex `continue: false` 硬停机或 `block` 后先注册墙钟超时兜底 JSON 再跑次级核验，并合并双方 `systemMessage`）；**确定性硬门禁与软语义提醒严格隔离**，软启发式解析异常仅记日志不中断硬不变量；合并 `stdout`/`stderr`/`tool_result` 全字段拦截测试失败谎报，候选深拷贝落盘成功后再提交内存状态 |
 
 | 客户端 | 全局目录与宿主协议边界 |
 | --- | --- |
@@ -169,7 +169,7 @@ $$
     - CC Switch 卡片与数据库（4 项）：`disable_ccswitch_prompts`、`align_ccswitch_card`、`inspect_ccswitch_schema`、`review_ccswitch_schema`；
     - 活跃范围配置可读性（1 项）：`repair_unreadable_configs`；
     - 当 `cross_side_status.dual_side_sync_required` 为 `true` 时，须在 Windows 与 WSL2 两侧分别同步。
-  - **演进信号轨（`summary.evolution_signals`，不影响日常 `all_aligned`）**：含 `evolve_dsh_hard_hooks`、`evolve_<client>_capabilities` 与 `update_mode_workflow_guide`。
+  - **演进信号轨（`summary.evolution_signals`，不影响日常 `all_aligned`）**：含 `evolve_dsh_hard_hooks`、`evolve_<client>_capabilities` 与 `update_mode_workflow_guide`；Antigravity 钩子事件按内置 `hooks.md` 核验并同步 `plugin validate` 实测结果。
 
 ### 2. 上游维护（`fleet-evolve`）与跨平台 `core_sha256` 校验锁
 

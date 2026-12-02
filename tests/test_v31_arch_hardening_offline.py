@@ -4257,6 +4257,139 @@ class TestV31CodexR1R3HardeningOffline(unittest.TestCase):
         self.assertEqual(proc2.stdout.strip(), "", f"非 PreToolUse 超时不得输出 PreToolUse deny JSON: {proc2.stdout!r}")
         self.assertNotEqual(proc2.returncode, 0)
 
+    def test_stop_hard_decision_preserved_on_secondary_timeout_and_agy_parse_error_logged(self) -> None:
+        env = {
+            **os.environ,
+            "PLUGIN_DATA": str(self.root / "plugin_data"),
+            "USER_GUARD_STATE_DIR": str(self.state),
+            "USER_GUARD_LOGS_DIR": str(self.logs),
+        }
+
+        # 1) Codex Stop: handoff_gate 已形成 continue=False 硬停机后，reply_repeat_guard 超时仍须输出既有硬停机 JSON
+        runner_hard_stop = (
+            "import io, json, sys, time\n"
+            f"sys.path.insert(0, {str(HOOKS_DIR)!r})\n"
+            "from unittest import mock\n"
+            "import uguard_hook, reply_repeat_guard\n"
+            "from _lib import process_guard\n"
+            "orig_guard = process_guard.install_hook_self_guard\n"
+            "def short_guard(hooks_dir, **kw):\n"
+            "    kw['wall_timeout_sec'] = 0.2\n"
+            "    return orig_guard(hooks_dir, **kw)\n"
+            "sys.argv = ['uguard_hook.py', '--client', 'codex', '--event', 'Stop']\n"
+            "payload = {'hook_event_name': 'Stop', 'session_id': 'stop-hard-to'}\n"
+            "sys.stdin = io.StringIO(json.dumps(payload))\n"
+            "r2 = {'continue': False, 'stopReason': '已记录交接结构', 'systemMessage': 'handoff-hard-stop'}\n"
+            "with mock.patch.object(uguard_hook, 'install_hook_self_guard', side_effect=short_guard), \\\n"
+            "     mock.patch.object(uguard_hook, '_run_native_handoff', return_value=r2), \\\n"
+            "     mock.patch.object(reply_repeat_guard, 'handle_claude_stop_repeat_guard', side_effect=lambda *a, **kw: time.sleep(5)):\n"
+            "    uguard_hook.main()\n"
+        )
+        proc_hard = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-c", runner_hard_stop],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc_hard.returncode, 0, f"stderr={proc_hard.stderr!r}, stdout={proc_hard.stdout!r}")
+        self.assertIn("hook wall-clock timeout", proc_hard.stderr)
+        parsed_hard = json.loads(proc_hard.stdout.strip())
+        self.assertIs(parsed_hard.get("continue"), False)
+        self.assertEqual(parsed_hard.get("stopReason"), "已记录交接结构")
+        self.assertEqual(parsed_hard.get("systemMessage"), "handoff-hard-stop")
+
+        # 2) Claude Stop: handoff_gate 已形成 decision=block 后，check_native_pending_empty 超时仍须输出既有 block JSON
+        runner_block_stop = (
+            "import io, json, sys, time\n"
+            f"sys.path.insert(0, {str(HOOKS_DIR)!r})\n"
+            "from unittest import mock\n"
+            "import uguard_hook, reply_repeat_guard\n"
+            "from _lib import process_guard\n"
+            "orig_guard = process_guard.install_hook_self_guard\n"
+            "def short_guard(hooks_dir, **kw):\n"
+            "    kw['wall_timeout_sec'] = 0.2\n"
+            "    return orig_guard(hooks_dir, **kw)\n"
+            "sys.argv = ['uguard_hook.py', '--client', 'claude', '--event', 'Stop']\n"
+            "payload = {'hook_event_name': 'Stop', 'session_id': 'stop-block-to'}\n"
+            "sys.stdin = io.StringIO(json.dumps(payload))\n"
+            "r2 = {'decision': 'block', 'reason': '交接阶段强制阻断'}\n"
+            "with mock.patch.object(uguard_hook, 'install_hook_self_guard', side_effect=short_guard), \\\n"
+            "     mock.patch.object(uguard_hook, '_run_native_handoff', return_value=r2), \\\n"
+            "     mock.patch.object(reply_repeat_guard, 'check_native_pending_empty', side_effect=lambda *a, **kw: time.sleep(5)):\n"
+            "    uguard_hook.main()\n"
+        )
+        proc_blk = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-c", runner_block_stop],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc_blk.returncode, 0, f"stderr={proc_blk.stderr!r}, stdout={proc_blk.stdout!r}")
+        self.assertIn("hook wall-clock timeout", proc_blk.stderr)
+        parsed_blk = json.loads(proc_blk.stdout.strip())
+        self.assertEqual(parsed_blk.get("decision"), "block")
+        self.assertEqual(parsed_blk.get("reason"), "交接阶段强制阻断")
+
+        # 3) 对照：Stop 未形成硬停机/硬阻断时，reply_repeat_guard 超时仍保持空 stdout + 非零退出码
+        runner_open_stop = (
+            "import io, json, sys, time\n"
+            f"sys.path.insert(0, {str(HOOKS_DIR)!r})\n"
+            "from unittest import mock\n"
+            "import uguard_hook, reply_repeat_guard\n"
+            "from _lib import process_guard\n"
+            "orig_guard = process_guard.install_hook_self_guard\n"
+            "def short_guard(hooks_dir, **kw):\n"
+            "    kw['wall_timeout_sec'] = 0.2\n"
+            "    return orig_guard(hooks_dir, **kw)\n"
+            "sys.argv = ['uguard_hook.py', '--client', 'codex', '--event', 'Stop']\n"
+            "payload = {'hook_event_name': 'Stop', 'session_id': 'stop-open-to'}\n"
+            "sys.stdin = io.StringIO(json.dumps(payload))\n"
+            "with mock.patch.object(uguard_hook, 'install_hook_self_guard', side_effect=short_guard), \\\n"
+            "     mock.patch.object(uguard_hook, '_run_native_handoff', return_value={}), \\\n"
+            "     mock.patch.object(reply_repeat_guard, 'handle_claude_stop_repeat_guard', side_effect=lambda *a, **kw: time.sleep(5)):\n"
+            "    uguard_hook.main()\n"
+        )
+        proc_open = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-c", runner_open_stop],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc_open.stdout.strip(), "", f"未形成硬决定时 Stop 超时应保持空 stdout: {proc_open.stdout!r}")
+        self.assertNotEqual(proc_open.returncode, 0)
+
+        # 4) Antigravity 非 PreToolUse 载荷 JSON 解析异常须写 stderr 诊断并安全返回合法 JSON
+        for ev, expected_key, expected_val in (
+            ("SessionStart", "injectSteps", []),
+            ("PreInvocation", "injectSteps", []),
+            ("Stop", "decision", "allow"),
+        ):
+            with self.subTest(event=ev):
+                proc_agy = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(HOOKS_DIR / "uguard_hook.py"),
+                     "--client", "antigravity", "--event", ev],
+                    input="{malformed",
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc_agy.returncode, 0, f"stderr={proc_agy.stderr!r}, stdout={proc_agy.stdout!r}")
+                self.assertIn(f"Antigravity uguard_hook {ev} JSON parse error", proc_agy.stderr)
+                parsed_agy = json.loads(proc_agy.stdout.strip())
+                self.assertEqual(parsed_agy.get(expected_key), expected_val, parsed_agy)
+
     def test_r2_2_ast_starred_expansion_budget_intercepted_before_allocation(self) -> None:
         # 1) _ast_workflow_tool_arguments 星号展开乘积超限在分配前拦截（零 MemoryError、毫秒级收敛）
         call_node = ast.parse("call_tool(*a, *b, *c)").body[0].value
@@ -5971,6 +6104,103 @@ class TestV31CodexR5R6HarnessHardeningOffline(unittest.TestCase):
                 self.assertFalse(rep["summary"]["all_aligned"])
             else:
                 self.assertNotIn("review_ccswitch_schema", rep["summary"]["recommended_actions"])
+
+    def test_codex_isolated_hooks_state_remap_and_windows_unelevated_sandbox(self) -> None:
+        """Codex hooks_only/no_skills 临时 CODEX_HOME 须重映射 [hooks.state] 路径键且 Windows 隔离模式使用 unelevated 沙箱。"""
+        from _harness import drivers as harness_drivers
+
+        # 1) 路径键重映射：单引号 Windows 键、双引号转义键均精确重映射；外源路径键绝不误改；trusted_hash 原样保留
+        src_home = self.root / "src_codex"
+        iso_home = self.root / "iso_codex"
+        src_home.mkdir()
+        iso_home.mkdir()
+        src_hooks = src_home / "hooks.json"
+        iso_hooks = iso_home / "hooks.json"
+        src_hooks.write_text('{"hooks": {}}', encoding="utf-8")
+        iso_hooks.write_text('{"hooks": {}}', encoding="utf-8")
+
+        src_hooks_str = str(src_hooks)
+        src_hooks_dq = json.dumps(f"{src_hooks_str}:stop:0:0", ensure_ascii=False)
+        foreign_dq = json.dumps("/other/place/hooks.json:pre_tool_use:0:0", ensure_ascii=False)
+        cfg_text = (
+            "[windows]\nsandbox = \"elevated\"\n\n"
+            f"[hooks.state.'{src_hooks_str}:pre_tool_use:0:0']\n"
+            "trusted_hash = \"sha256:aaaa\"\n\n"
+            f"[hooks.state.{src_hooks_dq}]\n"
+            "trusted_hash = \"sha256:bbbb\"\n\n"
+            f"[hooks.state.{foreign_dq}]\n"
+            "trusted_hash = \"sha256:cccc\"\n"
+        )
+        (iso_home / "config.toml").write_text(cfg_text, encoding="utf-8")
+        harness_drivers._remap_codex_isolated_hooks_state(src_home, iso_home, interop=False)
+        remapped = (iso_home / "config.toml").read_text(encoding="utf-8")
+        iso_hooks_str = str(iso_hooks)
+        self.assertIn(f"[hooks.state.'{iso_hooks_str}:pre_tool_use:0:0']", remapped)
+        self.assertIn('trusted_hash = "sha256:aaaa"', remapped)
+        self.assertIn(f"[hooks.state.{json.dumps(f'{iso_hooks_str}:stop:0:0', ensure_ascii=False)}]", remapped)
+        self.assertIn('trusted_hash = "sha256:bbbb"', remapped)
+        self.assertIn(f"[hooks.state.{foreign_dq}]", remapped)
+        self.assertNotIn(f"[hooks.state.'{src_hooks_str}:pre_tool_use:0:0']", remapped)
+
+        # 2) build_turn_command: Windows 隔离模式传 windows.sandbox="unelevated"，full 模式不强覆写
+        drv = harness_drivers.CodexDriver()
+        prof = {"capacity": {"cli_context_window_tokens": 872000}}
+        common_kw = dict(
+            binary="codex.exe", info={}, model="gpt-6.2-sol", profile=prof,
+            schema={}, schema_file=self.root / "s.json", turn_output_file=self.root / "o.json",
+            temp_path=self.root, exec_dir=self.root, home=iso_home, translate=str,
+            readonly=True, exec_prompt="hi", session_id=None, claude_id=None,
+            persist=False, clean_room=False, clean_claude_settings=None,
+            agent=None, stage_dir=None, turn_effort="low", wrapup=False,
+            interop=False, env={}, wall_start=0.0, timeout_sec=60, hd={},
+        )
+        cmd_iso = drv.build_turn_command(iso_mode="hooks_only", **common_kw)["command"]
+        self.assertIn('windows.sandbox="unelevated"', cmd_iso)
+        cmd_full = drv.build_turn_command(iso_mode="full", **common_kw)["command"]
+        self.assertNotIn('windows.sandbox="unelevated"', cmd_full)
+
+    def test_agy_capability_probe_uses_hooks_md_and_manifest_validation(self) -> None:
+        """Antigravity 能力探针须依据内置 hooks.md 判定钩子事件（缺文档时返回 unknown_not_probed 而非 unsupported），并同步 plugin validate 结果。"""
+        live_pf = json.loads(
+            (REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "fleet_profile.json").read_text(encoding="utf-8")
+        )
+        active_agy = {"antigravity": True, "codex": False, "claude": False, "dsh": False}
+        det_agy = {"antigravity": {"native_binary": "/bin/agy"}}
+
+        def fake_agy_cmd(binary: str, args: list, timeout: int = 3):
+            if args[:2] == ["plugin", "validate"]:
+                return 0, "ok", ""
+            return 0, "Usage: agy --settings --mode --sandbox --effort\nCommands:\n  plugin", ""
+
+        # 1) hooks.md 存在且含 PostToolUse + PostInvocation -> 精确识别为 detected_heuristic；plugin validate 为 supported_verified
+        fake_hooks_doc = "# Lifecycle Hooks\n| `SessionStart` |\n| `PreToolUse` |\n| `PostToolUse` |\n| `PreInvocation` |\n| `PostInvocation` |\n| `Stop` |\n"
+        with mock.patch.object(INSTALLER, "_run_readonly_cli_cmd", side_effect=fake_agy_cmd), \
+             mock.patch.object(INSTALLER, "_read_agy_hooks_doc_text", return_value=fake_hooks_doc):
+            mat_doc, sigs_doc, mf_doc = INSTALLER._probe_client_capabilities(
+                det_agy, {"antigravity": "1.5.21"}, live_pf, REPO_ROOT,
+                is_sandbox_run=False, active_clients=active_agy,
+            )
+        self.assertFalse(mf_doc)
+        self.assertEqual(sigs_doc, [])
+        agy_sigs = mat_doc["antigravity"]["signals"]
+        self.assertEqual(agy_sigs["PostToolUse"], "detected_heuristic")
+        self.assertEqual(agy_sigs["PostInvocation"], "detected_heuristic")
+        self.assertEqual(agy_sigs["SubagentStart"], "unsupported")
+        self.assertEqual(agy_sigs["plugin validate"], "supported_verified")
+        self.assertIn("PostToolUse", mat_doc["antigravity"]["tolerated_signals"])
+        self.assertIn("PostInvocation", mat_doc["antigravity"]["tolerated_signals"])
+        self.assertIn("plugin validate", mat_doc["antigravity"]["tolerated_signals"])
+
+        # 2) hooks.md 不存在 -> 钩子事件必须为 unknown_not_probed，绝不误判为 unsupported
+        with mock.patch.object(INSTALLER, "_run_readonly_cli_cmd", side_effect=fake_agy_cmd), \
+             mock.patch.object(INSTALLER, "_read_agy_hooks_doc_text", return_value=None):
+            mat_nodoc, _, _ = INSTALLER._probe_client_capabilities(
+                det_agy, {"antigravity": "1.5.21"}, live_pf, REPO_ROOT,
+                is_sandbox_run=False, active_clients=active_agy,
+            )
+        nodoc_sigs = mat_nodoc["antigravity"]["signals"]
+        for ev_sig in ("PostToolUse", "PostInvocation", "SubagentStart", "SubagentStop", "PostCompact"):
+            self.assertEqual(nodoc_sigs[ev_sig], "unknown_not_probed", f"{ev_sig} 缺 hooks.md 时不得误报 unsupported")
 
 
 if __name__ == "__main__":

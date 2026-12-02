@@ -165,6 +165,91 @@ class BackendDriver:
         return False
 
 
+_CODEX_HOOK_STATE_HEADER_RE = re.compile(
+    r"^(\s*\[hooks\.state\.)('([^']*)'|\"((?:[^\"\\]|\\.)*)\")(\]\s*(?:#.*)?)$"
+)
+_CODEX_HOOK_STATE_KEY_RE = re.compile(r"^(.*hooks\.json)(:[^:]+:\d+:\d+)$", re.IGNORECASE)
+
+
+def _norm_codex_hooks_path(path_str: str, windows_mode: bool) -> str:
+    raw = str(path_str or '').strip()
+    if raw.startswith('\\\\?\\'):
+        raw = raw[4:]
+    if windows_mode:
+        return os.path.normcase(raw.replace('/', '\\')).rstrip('\\')
+    return os.path.normpath(raw)
+
+
+def _remap_codex_isolated_hooks_state(src_home: Path, iso_codex: Path, *, interop: bool) -> None:
+    """在临时 CODEX_HOME 的 config.toml 副本中仅重映射源 hooks.json 路径键，保留用户已确认的 trusted_hash。"""
+    cfg_path = iso_codex / 'config.toml'
+    iso_hooks = iso_codex / 'hooks.json'
+    src_hooks = src_home / 'hooks.json'
+    if not (cfg_path.is_file() and iso_hooks.is_file() and src_hooks.is_file()):
+        return
+    if _is_link(cfg_path) or _is_link(iso_hooks) or _is_link(src_hooks):
+        return
+    try:
+        text = cfg_path.read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return
+
+    windows_mode = bool(os.name == 'nt' or interop)
+    target_hooks_str = _wsl_path(iso_hooks) if interop else str(iso_hooks)
+    src_candidates = {
+        _norm_codex_hooks_path(str(src_hooks), windows_mode),
+    }
+    try:
+        src_candidates.add(_norm_codex_hooks_path(str(src_hooks.resolve()), windows_mode))
+    except OSError:
+        pass
+    if interop:
+        src_candidates.add(_norm_codex_hooks_path(_wsl_path(src_hooks), True))
+
+    changed = False
+    out_lines: List[str] = []
+    for line in text.splitlines(keepends=True):
+        eol = ''
+        if line.endswith('\r\n'):
+            body, eol = line[:-2], '\r\n'
+        elif line.endswith('\n'):
+            body, eol = line[:-1], '\n'
+        else:
+            body = line
+        m = _CODEX_HOOK_STATE_HEADER_RE.match(body)
+        if not m:
+            out_lines.append(line)
+            continue
+        prefix, quoted, sq_val, dq_val, tail = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        if sq_val is not None:
+            decoded_key = sq_val
+            was_single = True
+        else:
+            try:
+                decoded_key = json.loads(quoted)
+            except ValueError:
+                decoded_key = dq_val or ''
+            was_single = False
+        km = _CODEX_HOOK_STATE_KEY_RE.match(decoded_key)
+        if not km:
+            out_lines.append(line)
+            continue
+        key_path, key_suffix = km.group(1), km.group(2)
+        key_win = windows_mode or ('\\' in key_path) or (len(key_path) >= 2 and key_path[1] == ':')
+        if _norm_codex_hooks_path(key_path, key_win) not in src_candidates:
+            out_lines.append(line)
+            continue
+        new_key = target_hooks_str + key_suffix
+        if was_single and "'" not in new_key:
+            new_quoted = f"'{new_key}'"
+        else:
+            new_quoted = json.dumps(new_key, ensure_ascii=False)
+        out_lines.append(f'{prefix}{new_quoted}{tail}{eol}')
+        changed = True
+    if changed:
+        cfg_path.write_text(''.join(out_lines), encoding='utf-8')
+
+
 class CodexDriver(BackendDriver):
     prefix = 'codex'
 
@@ -187,6 +272,7 @@ class CodexDriver(BackendDriver):
                         shutil.copy2(fsrc, iso_codex / fname)
                 if iso_mode in ('hooks_only', 'no_skills'):
                     _copy_tree_no_links(src_home / 'hooks', iso_codex / 'hooks')
+                    _remap_codex_isolated_hooks_state(src_home, iso_codex, interop=interop)
                 if iso_mode == 'no_skills':
                     _copy_tree_no_links(src_home / 'agents', iso_codex / 'agents')
             effective_home = str(iso_codex)
@@ -235,6 +321,11 @@ class CodexDriver(BackendDriver):
             '--skip-git-repo-check', '-C', win_target,
             '--output-schema', translate(schema_file), '-o', translate(turn_output_file),
         ]
+        if iso_mode in ('no_skills', 'hooks_only', 'clean_room') and (
+            os.name == 'nt' or interop or str(binary or '').lower().endswith('.exe')
+        ):
+            # 临时隔离 CODEX_HOME 不含宿主机 elevated .sandbox/setup_marker.json，强制 unelevated 避免无头沙箱初始化死锁
+            command.extend(['-c', 'windows.sandbox="unelevated"'])
         if ref_add_dir is not None and not session_id:
             command.extend(['--add-dir', translate(ref_add_dir)])
         if model:

@@ -2,6 +2,22 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.1.2] - 2026-12-02
+
+面向多客户端隔离执行稳定性、单入口 `Stop` 超时兜底与能力探针准确性的专项加固（三端 `hooks.json` 保持字节零改动，继续保护 Codex `[hooks.state]` 信任哈希）：
+
+- **单入口 `Stop` 硬裁定超时保护与解析可观测性（`template/user-guard/hooks/uguard_hook.py`、`tests/test_v31_arch_hardening_offline.py`）**：
+  - 在 Codex 与 Claude Code 原生 `Stop` 路径中，当 `handoff_gate` 已形成 `continue: false` 硬停机或 `decision: "block"` 硬阻断后，先通过 `_arm_decision_timeout_fallback` 将既有裁定注册为看门狗超时兜底 JSON，再执行次级 `reply_repeat_guard` 核验，杜绝次级检查触发墙钟超时时丢失已形成的硬停机决定。
+  - 为 Antigravity 非 `PreToolUse` 事件（`SessionStart`、`PreInvocation`、`Stop`）解析 stdin 载荷异常补充 `stderr` 诊断输出，消除静默吞错。
+- **Codex 隔离模式 `[hooks.state]` 路径键重映射与 Windows 沙箱防死锁（`template/user-guard/skills/cae-harness/scripts/_harness/drivers.py`、`tests/test_v31_arch_hardening_offline.py`）**：
+  - 新增 `_remap_codex_isolated_hooks_state`，在 `hooks_only` 与 `no_skills` 隔离模式复制 `config.toml` 至临时 `CODEX_HOME` 时，仅精确重映射源 `hooks.json` 对应的 `[hooks.state]` 路径键前缀至临时 `hooks.json`（完整沿用用户已确认的 `trusted_hash`，绝不跳过钩子信任校验，也不改写外源键），修复临时隔离目录下 Codex 钩子因路径键失配而未触发的问题。
+  - 在 Windows 隔离模式（`hooks_only`、`no_skills`、`clean_room`）显式传入 `-c windows.sandbox="unelevated"`，解决临时 `CODEX_HOME` 缺少宿主机 `elevated` 沙箱初始化标记导致的无头命令死锁（`full` 模式沿用原配置不变）。
+- **Antigravity 能力探针口径修正与文档同步（`install.py`、`template/user-guard/skills/cae-harness/fleet_profile.json`、`docs/architecture-and-hooks.md`、`README.md`、`template/user-guard/plugin.json`、`CITATION.cff`）**：
+  - `install.py` 新增 `_read_agy_hooks_doc_text` 读取 Antigravity 内置 `agy-customizations/docs/hooks.md`（校验全路径无链接）判定钩子事件，修复仅扫描 `agy --help` 将已支持的 `PostToolUse` 误判为 `unsupported` 的问题（缺失文档时如实返回 `unknown_not_probed`）；同步将 `plugin validate --strict` 实测结果回填至能力矩阵，并在 `fleet_profile.json` 基线补记 `PostInvocation`（`deferred_phase2`）。
+  - 归集 `README.md` 发布徽章修复，同步更新 `docs/architecture-and-hooks.md` 与 `3.1.2` 版本元数据，并补充上述三项修复的离线回归测试。
+
+---
+
 ## [3.1.1] - 2026-12-02
 
 面向双平台（Windows / Linux × Python 3.11 / 3.13）沙箱安装联动回归测试的跨平台确定性补强（归集 `3.1.0` 全量四层架构重构、安全原语单源统一、可写流隔离工作树与全仓文档重构，三端 `hooks.json` 仍保持字节零改动）：

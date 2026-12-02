@@ -1294,6 +1294,32 @@ def _parse_semver_tuple(raw: Any) -> Tuple[int, ...]:
     return tuple(int(part) for part in nums[:3]) if nums else ()
 
 
+_AGY_HOOK_EVENT_SIGNAL_RE = re.compile(r"^[A-Z][A-Za-z0-9]+$")
+
+
+def _read_agy_hooks_doc_text() -> Optional[str]:
+    """只读读取 Antigravity 内置 agy-customizations/docs/hooks.md（校验非符号链接），用于核实钩子事件声明。"""
+    home = Path.home()
+    for subdir in ("antigravity", "antigravity-ide", "antigravity-cli"):
+        cand = home / ".gemini" / subdir / "builtin" / "skills" / "agy-customizations" / "docs" / "hooks.md"
+        try:
+            if not cand.is_file() or _is_link_or_junction(cand):
+                continue
+            parent = cand.parent
+            linked = False
+            while parent != home and parent != parent.parent:
+                if _is_link_or_junction(parent):
+                    linked = True
+                    break
+                parent = parent.parent
+            if linked:
+                continue
+            return cand.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            continue
+    return None
+
+
 def _probe_client_capabilities(
     detection: Dict[str, Any],
     cli_versions: Dict[str, Any],
@@ -1338,10 +1364,17 @@ def _probe_client_capabilities(
         if not is_sandbox_run and isinstance(binary, str) and binary.strip():
             rc, out_txt, err_txt = _run_readonly_cli_cmd(binary, ["--help"], timeout=3)
             combined_help = (out_txt + "\n" + err_txt).strip()
+            agy_hooks_doc = _read_agy_hooks_doc_text() if client_name == "antigravity" else None
             if rc == 0 and combined_help:
                 probe_status = "probed_help"
                 for sig in watch_signals:
-                    matched = (sig in combined_help) if sig.startswith("-") or "." in sig or " " in sig else bool(re.search(rf"\b{re.escape(sig)}\b", combined_help))
+                    if client_name == "antigravity" and _AGY_HOOK_EVENT_SIGNAL_RE.match(sig):
+                        if agy_hooks_doc is None:
+                            signal_states[sig] = "unknown_not_probed"
+                            continue
+                        matched = bool(re.search(rf"\b{re.escape(sig)}\b", agy_hooks_doc))
+                    else:
+                        matched = (sig in combined_help) if sig.startswith("-") or "." in sig or " " in sig else bool(re.search(rf"\b{re.escape(sig)}\b", combined_help))
                     if matched:
                         signal_states[sig] = "detected_heuristic"
                         if sig in deferred_map:
@@ -1363,6 +1396,17 @@ def _probe_client_capabilities(
                         manifest_failed = True
                     else:
                         manifest_validation = {"state": "unknown_not_probed", "ok": None}
+                if "plugin validate" in signal_states and manifest_validation is not None:
+                    mv_state = manifest_validation.get("state")
+                    if mv_state == "supported_verified":
+                        signal_states["plugin validate"] = "supported_verified"
+                        if "plugin validate" in deferred_map:
+                            if "plugin validate" not in tolerated_signals:
+                                tolerated_signals.append("plugin validate")
+                        elif "plugin validate" not in new_actionable_signals:
+                            new_actionable_signals.append("plugin validate")
+                    elif mv_state == "unknown_not_probed":
+                        signal_states["plugin validate"] = "unknown_not_probed"
 
         if client_name == "dsh" and det.get("hard_hooks_supported"):
             if "PreToolUse" not in new_actionable_signals and "hooks.json" not in new_actionable_signals:
