@@ -2,6 +2,168 @@
 # SPDX-License-Identifier: Apache-2.0
 """_harness.dispatch - 物理门禁循环、全通道确认票据、批处理编排与 CLI 主入口。"""
 
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import copy
+import datetime
+import hashlib
+import ipaddress
+import itertools
+import json
+import math
+import ntpath
+import os
+import posixpath
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from . import _facade, worktree
+from .catalog import (
+    _QuotaBatch,
+    _agy_config,
+    _agy_families,
+    _agy_family_order,
+    _agy_slug_tier,
+    _can_fallback_agy,
+    _capability_matrix,
+    _current_catalog,
+    _enforce_preflight_quota,
+    _exact_model_record,
+    _execution_budget,
+    _execution_environment,
+    _extract_prompt_backend_hint,
+    _extract_prompt_model_hint,
+    _local_fallback_engine,
+    _match_agy_family,
+    _model_category,
+    _per_backend_role_target,
+    _pick_agy_tagged_family,
+    _prompt_engine_spec,
+    _quota_can_replay,
+    _quota_fallback_record,
+    _record_quota_exhausted,
+    _redact_runtime_secret,
+    _refresh_agy_listing,
+    _refresh_codex_listing,
+    _require_execution_profile,
+    _resolve_effective_tier,
+    _resolve_explicit_agy_record,
+    _tokens_lower,
+    _verify_claude_llm_ready,
+    _verify_dsh_llm_ready,
+    probe_backends,
+    resolve_execution_profile,
+    select_task_tier,
+)
+from .config import (
+    AUDIT_JSON_SCHEMA,
+    EFFORT_LADDER,
+    EXIT_CODES,
+    HarnessError,
+    ISOLATION_CHOICES,
+    OutputParseError,
+    QUOTA_LOCK,
+    TASK_JSON_SCHEMA,
+    TIER_CHOICES,
+    _AGENT_INSTRUCTION_FILENAMES,
+    _CANCELLED,
+    _CHILD_SCRUB_SESSION_ENV_VARS,
+    _CLEAN_ROOM_ONLY_INSTR_ERROR,
+    _GIT_REPO_ENV_VARS,
+    _SESSION_ID_ENV_VARS,
+    _SESSION_QUOTA_BLOCKED,
+    _agy_home,
+    _atomic_json,
+    _atomic_text,
+    _catalog_rules,
+    _claude_home,
+    _clean_git_env,
+    _codex_home,
+    _confirmation_tunables,
+    _directory_file_lock,
+    _dsh_home,
+    _engine_parts,
+    _find_windows_agy_in_wsl,
+    _fleet_profile,
+    _headless_tunables,
+    _is_link,
+    _is_subscription_enabled,
+    _literal_input_path,
+    _local_command,
+    _optional_text,
+    _positive_int,
+    _read_json,
+    _require_subscription,
+    _resolve_role_engine,
+    _safe_state_id,
+    _top_level_toml,
+    choose_engine,
+    detect_workspace_mode,
+    emit_event,
+    inspect_backend_quota_and_availability,
+    resolve_caller,
+)
+from .engines import (
+    _TARGET_METRICS_MAX_FILES,
+    _audit_engines,
+    _audit_estimate,
+    _build_audit_prompt,
+    _cancel_signal,
+    _check_readonly_inline_transport,
+    _check_writable_transport,
+    _effective_isolation,
+    _inline_readonly_cap_bytes,
+    _normalize_isolation,
+    _normalize_rel_file,
+    _safe_changes_report,
+    _scope_matches,
+    _scope_patterns,
+    _scope_subset_of,
+    _snapshot_ignore_dirs_for,
+    _validate_isolation,
+    _validate_schema,
+    _workspace_unchanged,
+    changed_files,
+    collect_target_files,
+    estimate_tokens_from_bytes,
+    extract_cli_token_usage,
+    invoke_edit_worker,
+    invoke_engine,
+    invoke_readonly_engine,
+    merge_blind_findings,
+    read_agentignore_patterns,
+    run_process,
+    select_audit_plan,
+    snapshot_files,
+    validate_reference_files,
+)
+from .grounding import (
+    _audit_single_doc_text,
+    _build_grounding_anchor,
+    _infer_project_anchor_root,
+    cmd_check_grounding,
+)
+from .read_plan import cmd_cross_check, cmd_read_plan
+from .reconcile import (
+    _normalize_obligations,
+    _normalize_reconcile_paths,
+    _write_reconciliation_artifact,
+    build_reconciliation_report,
+    capture_reconcile_baseline,
+    cmd_reconcile,
+)
+
 # ════════════════════════════════════════════════════════════════════════════
 # ⑦ 物理门禁循环与五大 CLI 子命令入口
 # ════════════════════════════════════════════════════════════════════════════
@@ -10,22 +172,66 @@
 _AGY_BATCH_LAUNCH_STAGGER_SEC = 1.5
 
 
+def _build_verify_env(base_env=None):
+    source = os.environ if base_env is None else base_env
+    verify_env = {
+        k: v for k, v in source.items()
+        if k not in _GIT_REPO_ENV_VARS and k not in _CHILD_SCRUB_SESSION_ENV_VARS
+    }
+    verify_env['CAE_HARNESS_DEPTH'] = '1'
+    return verify_env
+
+
+_VERIFY_BUILD_DIRS = frozenset({
+    'build', 'dist', 'target', '.pytest_cache', '.mypy_cache', '.ruff_cache', '__pycache__', '.cache',
+})
+_VERIFY_LOG_SUFFIXES = ('.log',)
+_VERIFY_LOG_NAMES = frozenset({'.coverage', 'coverage.xml', 'junit.xml'})
+
+
+def _is_verify_build_artifact(rel_path, *, initial_keys=None, negative=(), fold=False):
+    """仅放行验收命令生成的标准构建/缓存目录产物，以及本任务开工前不存在的新增日志/覆盖率文件。"""
+    norm = str(rel_path or '').replace('\\', '/').lstrip('/')
+    if not norm:
+        return False
+    if negative and _scope_matches(norm, negative, fold):
+        return False
+    head, sep, _ = norm.partition('/')
+    if sep and (head.casefold() if fold else head) in _VERIFY_BUILD_DIRS:
+        return True
+    base_name = posixpath.basename(norm).casefold()
+    if base_name in _VERIFY_LOG_NAMES or base_name.endswith(_VERIFY_LOG_SUFFIXES):
+        if initial_keys is not None:
+            key_norm = norm.casefold() if fold else norm
+            if key_norm not in initial_keys:
+                return True
+    return False
+
+
+def _mark_uncommitted_worktree_changes(record, iso_changes=None):
+    """隔离工作树未提交回宿主仓时，将隔离区改动转存至 uncommitted_worktree_changes 并清零宿主 changed_files。"""
+    changes = list(record.get('changed_files') or ()) if iso_changes is None else list(iso_changes or ())
+    if changes:
+        record['uncommitted_worktree_changes'] = sorted(dict.fromkeys(changes))
+    record['changed_files'] = []
+    record['isolated_worktree_committed'] = False
+
+
 def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_fn=None, max_rounds=3,
-                          caller='caller', timeout_sec=600, write_scope=None):
+                          caller='caller', timeout_sec=600, write_scope=None, *, verify_base_env=None,
+                          negative_scope_files=None):
     if not str(verify_cmd).strip():
         raise HarnessError('--verify-cmd 不能为空白命令')
 
     def default_verify(command, directory):
-        verify_env = {
-            k: v for k, v in os.environ.items()
-            if k not in _GIT_REPO_ENV_VARS and k not in _CHILD_SCRUB_SESSION_ENV_VARS
-        }
-        verify_env['CAE_HARNESS_DEPTH'] = '1'
+        verify_env = _build_verify_env(verify_base_env)
         result = run_process(command, directory, timeout_sec=timeout_sec, shell=True, env=verify_env, check=False)
         return result.returncode, (result.stdout + '\n' + result.stderr).strip()
 
     verifier = verify_fn or default_verify
     scopes = _scope_patterns(write_scope or [])
+    neg_scopes = _scope_patterns(negative_scope_files or [])
+    fold = os.name == 'nt' or Path(target_dir).expanduser().resolve().as_posix().startswith('/mnt/')
     # Gate 必须记录验收生成的 build 产物，并检查工作代理是否越界修改它们。
     # 其余缓存目录沿用默认排除配置；显式授权的顶层目录重新纳入快照。
     ignored = _snapshot_ignore_dirs_for(scopes, include_build=True)
@@ -33,6 +239,8 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
     worker_changes = set()
     verification_changes = set()
     violations = set()
+    verification_scope_violations = set()
+    scope_check_label = 'post_worker_snapshot'
     history = []
     status = 'verification_failed'
     last_error = ''
@@ -52,6 +260,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             return None
 
     initial = checked_snapshot('preflight')
+    initial_keys = {(k.casefold() if fold else k) for k in initial} if initial is not None else None
     fast_stat = any(isinstance(value, str) and value.startswith('stat:') for value in (initial or {}).values())
     rounds = range(1, max_rounds + 1) if initial is not None else ()
     for number in rounds:
@@ -83,7 +292,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             break
         round_changes = changed_files(before_worker, after_worker)
         worker_changes.update(round_changes)
-        round_violations = [path for path in round_changes if scopes and not _scope_matches(path, scopes)]
+        round_violations = [path for path in round_changes if scopes and not _scope_matches(path, scopes, fold)]
         violations.update(round_violations)
         entry['worker_changed_files'] = round_changes
         if round_violations:
@@ -113,6 +322,25 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             verify_changes = changed_files(after_worker, after_verify)
             verification_changes.update(verify_changes)
             entry['verification_changed_files'] = verify_changes
+            verify_violations = [
+                path for path in verify_changes
+                if scopes
+                and not _scope_matches(path, scopes, fold)
+                and not _is_verify_build_artifact(
+                    path, initial_keys=initial_keys, negative=neg_scopes, fold=fold,
+                )
+            ]
+            if verify_violations:
+                violations.update(verify_violations)
+                verification_scope_violations.update(verify_violations)
+                scope_check_label = 'post_verify_snapshot'
+                status = 'scope_violation'
+                entry.update(
+                    passed=False,
+                    status='scope_violation',
+                    verification_scope_violations=sorted(verify_violations),
+                    scope_violations=sorted(set(entry.get('scope_violations') or ()) | set(verify_violations)),
+                )
         history.append(entry)
         if status in ('ok', 'failed', 'cancelled', 'timeout', 'scope_violation', 'invalid_output', 'quota_exhausted'):
             break
@@ -124,15 +352,19 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
     scope_error = {'error': scope_failure['scope_error'], **scope_failure} if scope_failure else {}
     if scope_failure and status not in ('quota_exhausted', 'cancelled', 'timeout', 'scope_violation'):
         status = 'failed'
+    extra_verify_viols = (
+        {'verification_scope_violations': sorted(verification_scope_violations)}
+        if verification_scope_violations else {}
+    )
     return {'status': status, 'gate_passed': status == 'ok', 'circuit_breaker_triggered': status != 'ok',
             'rounds_used': len(history), 'verify_cmd': verify_cmd, 'history': history,
             'verification_executed': any(item.get('verification_executed') for item in history),
             'caller': caller, 'handoff_to_caller': True, 'changed_files': changes,
             'worker_changed_files': sorted(worker_changes), 'verification_changed_files': sorted(verification_changes),
-            'scope_violations': sorted(violations), 'scope_check': 'unverified' if scope_failure else 'post_worker_snapshot',
+            'scope_violations': sorted(violations), 'scope_check': 'unverified' if scope_failure else scope_check_label,
             'scope_verified': not scope_failure,
-            'scope_notice': '需使用独立任务目录，快照无法区分并发写入来源。验收命令产物单独记录，检查不自动回滚。',
-            **extra_quota, **scope_error}
+            'scope_notice': '需使用独立任务目录，快照无法区分并发写入来源。验收命令产物单独记录，非白名单越界写按 scope_violation 拦截。',
+            **extra_verify_viols, **extra_quota, **scope_error}
 
 
 def _args_backends(args, *, refresh_model_cache=None):
@@ -171,11 +403,21 @@ def _input_envelope(args, target, stream=None):
     return list(dict.fromkeys(selected)), negative, contract
 
 
-def _literal_input_path(value):
-    path = value.replace('\\', '/') if isinstance(value, str) else ''
-    if not path or path.startswith('/') or ntpath.isabs(path) or ntpath.splitdrive(path)[0] or '..' in path.split('/') or '\0' in path:
-        raise HarnessError(f'files 必须使用目标目录内的相对路径: {value!r}')
-    return posixpath.normpath(path)
+def _validate_ref_files(raw_ref_files, *, target_dir=None, unredact=False):
+    """统一复用 engines.validate_reference_files 校验跨工作区只读参考文件（含 WSL 路径转换、链接与敏感文件拒收、dict 归约与脱敏还原）。"""
+    if not raw_ref_files:
+        return []
+    validated = validate_reference_files(raw_ref_files, target_dir=target_dir, unredact=unredact)
+    return [rec['logical_path'] for rec in validated]
+
+
+def _resolve_ref_files(args, stream=None, *, target_dir=None, unredact=False):
+    stream = stream or {}
+    if 'ref_files' in stream and stream['ref_files'] is not None:
+        raw = stream['ref_files']
+    else:
+        raw = getattr(args, 'ref_files', []) if args is not None else []
+    return _validate_ref_files(raw, target_dir=target_dir, unredact=unredact)
 
 
 def _input_contract(files, negative, contract):
@@ -375,7 +617,9 @@ def _profile_payload(profile):
                                           'profile_source', 'effort_source', 'quota_status')} | {'execution_profile': profile}
 
 
-def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, scopes, profile, kind, estimated_tokens, batch):
+def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, scopes, profile, kind, estimated_tokens, batch,
+                  *, verify_base_env=None, ref_files=None, worker_extra_env=None, logical_target_dir=None,
+                  negative_scope_files=None):
     receipts = []
     current = profile
     prefix, _ = _engine_parts(engine)
@@ -398,14 +642,25 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
         invocation = {}
         entry = {'execution_profile': current, 'invocation': invocation, 'variant_changed': variant_key(current) != variant_key(previous)}
         receipts.append(entry)
+        extra_kw = {'ref_files': ref_files} if ref_files else {}
+        if worker_extra_env is not None:
+            extra_kw['extra_env'] = worker_extra_env
+        if logical_target_dir is not None:
+            extra_kw['logical_target_dir'] = logical_target_dir
         return invoke_edit_worker(current['spec'], root, prompt, backends, args.timeout, current['cli_effort'], args.retry_quota,
                                   profile=current, batch=batch, receipt=invocation,
                                   isolation=getattr(args, 'isolation', ''), stage_files=getattr(args, '_stage_files', None),
                                   ephemeral=getattr(args, 'ephemeral', False), plan_dir=getattr(args, 'plan_dir', ''),
-                                  write_scope=scopes)
+                                  write_scope=scopes, **extra_kw)
 
+    gate_kw = {}
+    if verify_base_env is not None:
+        gate_kw['verify_base_env'] = verify_base_env
+    if negative_scope_files:
+        gate_kw['negative_scope_files'] = negative_scope_files
     result = run_physics_gate_loop(root, f'任务目标 {requested_target}。\n' + text, args.verify_cmd, worker,
-                                   max_rounds=args.max_rounds, caller=caller, timeout_sec=args.timeout, write_scope=scopes)
+                                   max_rounds=args.max_rounds, caller=caller, timeout_sec=args.timeout,
+                                   write_scope=scopes, **gate_kw)
     for entry, receipt in zip(result['history'], receipts):
         entry.update(receipt)
         entry['escalated'] = receipt['variant_changed'] and bool(receipt['invocation'].get('invocation_started'))
@@ -432,34 +687,102 @@ def _gate_can_replay(result, before, root, ignore_dirs=None, ignore_patterns=Non
 
 def _run_gate_with_fallback(args, root, requested_target, text, caller, engine, backends,
                             scopes, profile, kind, estimated_tokens, batch, meta, before,
-                            *, ignore_dirs=None, ignore_patterns=None):
-    result = _run_cli_gate(args, root, requested_target, text, caller, engine, backends,
-                           scopes, profile, kind, estimated_tokens, batch)
-    if (result.get('status') != 'quota_exhausted' or not getattr(args, 'fallback_on_quota', False)
-            or getattr(args, '_approved_ticket', None) or 'quota_fallback' in meta
-            or not _gate_can_replay(result, before, root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)):
+                            *, ignore_dirs=None, ignore_patterns=None, ref_files=None,
+                            negative_scope_files=None):
+    prefix, _ = _engine_parts(engine)
+    interop = bool(backends.get(prefix, {}).get('windows_interop', False))
+    use_iso_wt, wt_reason = worktree.should_use_isolated_worktree(
+        root, readonly=False, dry_run=getattr(args, 'dry_run', False), interop=interop,
+    )
+
+    def _execute_in_dir(exec_root, exec_target, replay_before, verify_base_env, logical_root=None):
+        res = _run_cli_gate(args, exec_root, exec_target, text, caller, engine, backends,
+                            scopes, profile, kind, estimated_tokens, batch,
+                            verify_base_env=verify_base_env, ref_files=ref_files,
+                            worker_extra_env=verify_base_env, logical_target_dir=logical_root,
+                            negative_scope_files=negative_scope_files)
+        if (res.get('status') != 'quota_exhausted' or not getattr(args, 'fallback_on_quota', False)
+                or getattr(args, '_approved_ticket', None) or 'quota_fallback' in meta
+                or not _gate_can_replay(res, replay_before, exec_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)):
+            return res
+        fallback = _local_fallback_engine(caller, engine, backends, text, isolation=getattr(args, 'isolation', ''))
+        if not fallback:
+            return res
+        meta['quota_fallback'] = _quota_fallback_record(engine, fallback, res)
+        try:
+            _prepare_execution(backends, (fallback,), batch)
+            if not _workspace_unchanged(replay_before, exec_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns):
+                meta.pop('quota_fallback')
+                return res
+            selected = _planned_profile(args, backends, fallback, profile['tier'], profile['tier_reason'],
+                                         text, kind, estimated_tokens)
+            _require_execution_profile(selected)
+        except HarnessError as exc:
+            # 本侧准备失败时保留原额度回执与门禁历史，便于总控复核两次尝试。
+            return {**res, 'status': exc.status, 'error': str(exc), **exc.details}
+        meta.update(engine=fallback)
+        if 'worker_engine' in meta:
+            meta['worker_engine'] = fallback
+        meta.update(_profile_payload(selected))
+        return _run_cli_gate(args, exec_root, exec_target, text, caller, fallback, backends,
+                             scopes, selected, kind, estimated_tokens, batch,
+                             verify_base_env=verify_base_env, ref_files=ref_files,
+                             worker_extra_env=verify_base_env, logical_target_dir=logical_root,
+                             negative_scope_files=negative_scope_files)
+
+    if not use_iso_wt:
+        return _execute_in_dir(root, requested_target, before, None, None)
+
+    with worktree.create_isolated_worktree(
+        root, mode=wt_reason, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns,
+    ) as wt:
+        iso_target = (wt.iso_root / requested_target.relative_to(root)) if requested_target.is_file() else wt.iso_root
+        result = _execute_in_dir(wt.iso_root, iso_target, wt.iso_before_snap, wt.tool_env, root)
+        for h_entry in result.get('history') or ():
+            h_inv = h_entry.get('invocation') if isinstance(h_entry, dict) else None
+            if isinstance(h_inv, dict):
+                h_inv['target_dir'] = str(root)
+                h_inv.setdefault('worktree_exec_dir', str(wt.iso_root))
+        result['isolated_worktree'] = True
+        result['isolated_worktree_mode'] = wt.mode
+        if (
+            result.get('status') == 'ok'
+            and result.get('gate_passed')
+            and result.get('scope_verified')
+            and not result.get('scope_violations')
+        ):
+            try:
+                commit_res = worktree.commit_isolated_changes(
+                    wt, scopes, allowed_paths=result.get('worker_changed_files') or [],
+                )
+            except HarnessError as exc:
+                result.update(
+                    status=exc.status,
+                    gate_passed=False,
+                    circuit_breaker_triggered=True,
+                    error=str(exc),
+                    **exc.details,
+                )
+                _mark_uncommitted_worktree_changes(result)
+                return result
+            if commit_res.get('committed'):
+                committed_files = list(commit_res.get('committed_files', []))
+                result['isolated_worktree_committed'] = True
+                result['committed_files'] = committed_files
+                result['changed_files'] = list(committed_files)
+            else:
+                sr = commit_res.get('scope_report') or {}
+                viols = sorted(set(result.get('scope_violations') or ()) | set(sr.get('scope_violations') or ()))
+                result.update(
+                    status='scope_violation' if viols else 'failed',
+                    gate_passed=False,
+                    circuit_breaker_triggered=True,
+                    scope_violations=viols,
+                )
+                _mark_uncommitted_worktree_changes(result)
+        else:
+            _mark_uncommitted_worktree_changes(result)
         return result
-    fallback = _local_fallback_engine(caller, engine, backends, text, isolation=getattr(args, 'isolation', ''))
-    if not fallback:
-        return result
-    meta['quota_fallback'] = _quota_fallback_record(engine, fallback, result)
-    try:
-        _prepare_execution(backends, (fallback,), batch)
-        if not _workspace_unchanged(before, root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns):
-            meta.pop('quota_fallback')
-            return result
-        selected = _planned_profile(args, backends, fallback, profile['tier'], profile['tier_reason'],
-                                     text, kind, estimated_tokens)
-        _require_execution_profile(selected)
-    except HarnessError as exc:
-        # 本侧准备失败时保留原额度回执与门禁历史，便于总控复核两次尝试。
-        return {**result, 'status': exc.status, 'error': str(exc), **exc.details}
-    meta.update(engine=fallback)
-    if 'worker_engine' in meta:
-        meta['worker_engine'] = fallback
-    meta.update(_profile_payload(selected))
-    return _run_cli_gate(args, root, requested_target, text, caller, fallback, backends,
-                         scopes, selected, kind, estimated_tokens, batch)
 
 
 def _print(payload):
@@ -575,6 +898,7 @@ def cmd_assess(args):
 def cmd_audit(args):
     _begin_dispatch(args)
     target, root = _target(args)
+    ref_files = _resolve_ref_files(args)
     caller = resolve_caller(args.caller)
     backends = _args_backends(args)
     if getattr(args, 'user_prompt', ''):
@@ -678,6 +1002,8 @@ def cmd_audit(args):
             profiles[side] = _planned_profile(args, backends, engine, tier, tier_reason, args.focus, 'audit', estimate['estimated_tokens'])
     if raw_audit_iso:
         meta['isolation'] = raw_audit_iso
+    if ref_files:
+        meta['ref_files'] = list(ref_files)
     for profile in profiles.values():
         _check_ticket_execution(args, profile, target, 'review')
     plan = select_audit_plan(total_tokens, records, backends, args.strategy, not args.single, args.left, args.right,
@@ -696,17 +1022,20 @@ def cmd_audit(args):
     findings = {'left': [], 'right': []}
     errors, completed = [], []
     max_workers_cfg = _positive_int(_headless_tunables().get('audit_max_workers')) or 4
+    parent_facade_id = _facade.current_facade_id()
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers_cfg, max(1, len(tasks)))) as pool:
         futures = {}
         for side, unit in tasks:
             profile = profiles[side]
             receipt = {}
-            future = pool.submit(invoke_readonly_engine, profile['spec'], root, _build_audit_prompt(unit, args.focus),
+            extra_audit_kw = {'ref_files': ref_files} if ref_files else {}
+            future = pool.submit(_facade.run_in_facade_context, parent_facade_id,
+                                 invoke_readonly_engine, profile['spec'], root, _build_audit_prompt(unit, args.focus),
                                  backends, args.timeout, unit['files'], profile['cli_effort'], args.retry_quota,
                                  profile=profile, batch=batch, receipt=receipt,
                                  inline_readonly=getattr(args, 'inline_readonly', True), ephemeral=getattr(args, 'ephemeral', False),
                                  plan_dir=getattr(args, 'plan_dir', ''),
-                                 isolation=raw_audit_iso)
+                                 isolation=raw_audit_iso, **extra_audit_kw)
             futures[future] = side, unit, receipt
         for future in concurrent.futures.as_completed(futures):
             side, unit, receipt = futures[future]
@@ -817,6 +1146,7 @@ def cmd_gate(args):
     if not str(args.verify_cmd).strip():
         raise HarnessError('--verify-cmd 不能为空白命令')
     requested_target, root = _target(args)
+    ref_files = _resolve_ref_files(args, target_dir=root)
     text = _task_text(args)
     backends = _args_backends(args)
     caller = resolve_caller(args.caller)
@@ -837,6 +1167,8 @@ def cmd_gate(args):
             'requested_tier': args.tier, 'selected_tier': tier, 'tier_reason': tier_reason,
             'target': str(root), 'requested_target': str(requested_target), 'verification_executed': False,
             'isolation': gate_iso}
+    if ref_files:
+        meta['ref_files'] = list(ref_files)
     snap_ignored = _snapshot_ignore_dirs_for(scopes, include_build=True)
     snap_patterns = read_agentignore_patterns(root) if not args.dry_run else None
     fallback_before = (
@@ -882,7 +1214,7 @@ def cmd_gate(args):
         result = _run_gate_with_fallback(
             args, root, requested_target, text, caller, engine, backends,
             scopes, profile, 'gate', est_tokens, batch, meta, fallback_before,
-            ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+            ignore_dirs=snap_ignored, ignore_patterns=snap_patterns, ref_files=ref_files or None,
         )
     except HarnessError as exc:
         return _dispatch_print(args, {'status': exc.status, **meta, 'base_commit': base, 'error': str(exc), **exc.details})
@@ -896,6 +1228,7 @@ def cmd_task(args):
     requested_target, root = _target(args)
     text = _task_text(args)
     files, negative, contract = _input_envelope(args, requested_target)
+    ref_files = _resolve_ref_files(args)
     args._stage_files = files or None
     boundary = _input_contract(files, negative, contract)
     caller = resolve_caller(args.caller)
@@ -977,6 +1310,8 @@ def cmd_task(args):
     _require_execution_profile(profile)
     if files:
         payload['planned_files'] = list(files)
+    if ref_files:
+        payload['ref_files'] = list(ref_files)
     args._reconcile_target_root = root
     if args.kind == 'code' and args.verify_cmd:
         args._reconcile_baseline = capture_reconcile_baseline(
@@ -987,7 +1322,8 @@ def cmd_task(args):
             result = _run_gate_with_fallback(
                 args, root, requested_target, text + boundary, caller, engine, backends,
                 scopes, profile, args.kind, est_tokens, batch, payload, fallback_before,
-                ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                ignore_dirs=snap_ignored, ignore_patterns=snap_patterns, ref_files=ref_files or None,
+                negative_scope_files=negative or None,
             )
         except HarnessError as exc:
             return _dispatch_print(args, {'status': exc.status, **payload, 'result': {}, 'changed_files': [],
@@ -999,66 +1335,177 @@ def cmd_task(args):
     args._reconcile_baseline = capture_reconcile_baseline(
         root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns, pre_snapshot=before,
     )
-    prompt = _task_prompt(args.kind, caller, requested_target, readonly, scopes, text, boundary)
-    result, error, status, invocation = {}, {}, 'ok', {}
-    try:
+    interop = bool(backends.get(prefix, {}).get('windows_interop', False))
+    use_iso_wt, wt_reason = worktree.should_use_isolated_worktree(
+        root, readonly=readonly, dry_run=args.dry_run, interop=interop,
+    )
+    extra_ref_kw = {'ref_files': ref_files} if ref_files else {}
+
+    def _run_task_body(exec_root, exec_target, snap_before, *, wt_env=None, logical_root=None):
+        nonlocal engine, prefix
+        prompt = _task_prompt(args.kind, caller, exec_target, readonly, scopes, text, boundary)
+        res_obj, err_obj, st_val, inv_obj = {}, {}, 'ok', {}
+        call_extra_kw = dict(extra_ref_kw)
+        if wt_env is not None:
+            call_extra_kw['extra_env'] = wt_env
+        if logical_root is not None:
+            call_extra_kw['logical_target_dir'] = logical_root
         try:
-            result = invoke_engine(profile['spec'], root, prompt, backends, TASK_JSON_SCHEMA,
-                                   readonly, args.timeout, 'readonly-collaborator', args._stage_files, profile['cli_effort'], args.retry_quota,
-                                   profile=profile, batch=batch, receipt=invocation, clean_room=clean_room,
-                                   isolation=task_iso if task_iso_explicit else '',
-                                   inline_readonly=getattr(args, 'inline_readonly', True), ephemeral=getattr(args, 'ephemeral', False),
-                                   plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes, caller=caller)
-        except HarnessError as exc:
-            fb_engine = _local_fallback_engine(caller, engine, backends, text, clean_room=clean_room,
-                                               isolation=task_iso if task_iso_explicit else '') if (
-                getattr(exc, 'status', None) == 'quota_exhausted'
-                and getattr(args, 'fallback_on_quota', False)
-                and not getattr(args, '_approved_ticket', None)
-                and 'quota_fallback' not in payload
-                and _quota_can_replay(exc.details, invocation)
-                and _workspace_unchanged(before, root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
-                and _workspace_unchanged(fallback_before, root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
-            ) else None
-            if not fb_engine or (clean_room and fb_engine.startswith('agy')):
-                raise
-            payload['quota_fallback'] = _quota_fallback_record(engine, fb_engine, exc.details)
-            _prepare_execution(backends, (fb_engine,), batch, dry_run=False)
-            if not _workspace_unchanged(before, root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns):
-                payload.pop('quota_fallback')
-                raise
-            fb_profile = _planned_profile(args, backends, fb_engine, tier, tier_reason, text, args.kind, est_tokens)
-            _require_execution_profile(fb_profile)
-            engine = fb_engine
-            prefix, _ = _engine_parts(engine)
-            fb_iso, _ = _effective_isolation(prefix, raw_iso_arg, clean_room=clean_room)
-            payload['engine'] = engine
-            payload['isolation'] = fb_iso
-            payload.update(_profile_payload(fb_profile))
-            invocation = {}
-            result = invoke_engine(fb_profile['spec'], root, prompt, backends, TASK_JSON_SCHEMA,
-                                   readonly, args.timeout, 'readonly-collaborator', args._stage_files, fb_profile['cli_effort'], args.retry_quota,
-                                   profile=fb_profile, batch=batch, receipt=invocation, clean_room=clean_room,
-                                   isolation=task_iso if task_iso_explicit else '',
-                                   inline_readonly=getattr(args, 'inline_readonly', True), ephemeral=getattr(args, 'ephemeral', False),
-                                   plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes, caller=caller)
-    except Exception as exc:
-        status = getattr(exc, 'status', 'failed')
-        error = {'error': str(exc), **getattr(exc, 'details', {})}
-    finally:
-        staged_scope = invocation.pop('staged_scope', None) if (readonly and invocation.get('staged_readonly_workspace')) else None
-        scope = dict(staged_scope) if isinstance(staged_scope, dict) else _safe_changes_report(
+            try:
+                res_obj = invoke_engine(profile['spec'], exec_root, prompt, backends, TASK_JSON_SCHEMA,
+                                        readonly, args.timeout, 'readonly-collaborator', args._stage_files, profile['cli_effort'], args.retry_quota,
+                                        profile=profile, batch=batch, receipt=inv_obj, clean_room=clean_room,
+                                        isolation=task_iso if task_iso_explicit else '',
+                                        inline_readonly=getattr(args, 'inline_readonly', True), ephemeral=getattr(args, 'ephemeral', False),
+                                        plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes, caller=caller,
+                                        **call_extra_kw)
+            except HarnessError as exc:
+                fb_engine = _local_fallback_engine(caller, engine, backends, text, clean_room=clean_room,
+                                                   isolation=task_iso if task_iso_explicit else '') if (
+                    getattr(exc, 'status', None) == 'quota_exhausted'
+                    and getattr(args, 'fallback_on_quota', False)
+                    and not getattr(args, '_approved_ticket', None)
+                    and 'quota_fallback' not in payload
+                    and _quota_can_replay(exc.details, inv_obj)
+                    and _workspace_unchanged(snap_before, exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
+                    and (use_iso_wt or _workspace_unchanged(fallback_before, root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns))
+                ) else None
+                if not fb_engine or (clean_room and fb_engine.startswith('agy')):
+                    raise
+                payload['quota_fallback'] = _quota_fallback_record(engine, fb_engine, exc.details)
+                _prepare_execution(backends, (fb_engine,), batch, dry_run=False)
+                if not _workspace_unchanged(snap_before, exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns):
+                    payload.pop('quota_fallback')
+                    raise
+                fb_profile = _planned_profile(args, backends, fb_engine, tier, tier_reason, text, args.kind, est_tokens)
+                _require_execution_profile(fb_profile)
+                engine = fb_engine
+                prefix, _ = _engine_parts(engine)
+                fb_iso, _ = _effective_isolation(prefix, raw_iso_arg, clean_room=clean_room)
+                payload['engine'] = engine
+                payload['isolation'] = fb_iso
+                payload.update(_profile_payload(fb_profile))
+                inv_obj = {}
+                res_obj = invoke_engine(fb_profile['spec'], exec_root, prompt, backends, TASK_JSON_SCHEMA,
+                                        readonly, args.timeout, 'readonly-collaborator', args._stage_files, fb_profile['cli_effort'], args.retry_quota,
+                                        profile=fb_profile, batch=batch, receipt=inv_obj, clean_room=clean_room,
+                                        isolation=task_iso if task_iso_explicit else '',
+                                        inline_readonly=getattr(args, 'inline_readonly', True), ephemeral=getattr(args, 'ephemeral', False),
+                                        plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes, caller=caller,
+                                        **call_extra_kw)
+        except Exception as exc:
+            st_val = getattr(exc, 'status', 'failed')
+            err_obj = {'error': str(exc), **getattr(exc, 'details', {})}
+        return res_obj, err_obj, st_val, inv_obj
+
+    if use_iso_wt:
+        with worktree.create_isolated_worktree(
+            root, mode=wt_reason, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+        ) as wt:
+            iso_target = (wt.iso_root / requested_target.relative_to(root)) if requested_target.is_file() else wt.iso_root
+            result, error, status, invocation = _run_task_body(
+                wt.iso_root, iso_target, wt.iso_before_snap, wt_env=wt.tool_env, logical_root=root,
+            )
+            if isinstance(invocation, dict):
+                invocation['target_dir'] = str(root)
+                invocation.setdefault('worktree_exec_dir', str(wt.iso_root))
+            scope = _safe_changes_report(
+                wt.iso_before_snap, wt.iso_root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns
+            )
+            payload['isolated_worktree'] = True
+            payload['isolated_worktree_mode'] = wt.mode
+            payload['quota_status'] = backends.get(prefix, {}).get('quota_status', payload['quota_status'])
+            if not scope.get('scope_verified', True) and status == 'ok':
+                status = 'failed'
+                error.setdefault('error', scope.get('scope_error') or '工作区快照核对失败')
+            elif scope['scope_violations']:
+                status = 'scope_violation'
+            if status == 'ok' and scope.get('scope_verified') and not scope.get('scope_violations'):
+                try:
+                    commit_res = worktree.commit_isolated_changes(wt, scopes)
+                except HarnessError as exc:
+                    status = exc.status
+                    error = {'error': str(exc), **exc.details}
+                    iso_changes = list(scope.get('changed_files') or ())
+                    if iso_changes:
+                        payload['uncommitted_worktree_changes'] = sorted(dict.fromkeys(iso_changes))
+                    payload['isolated_worktree_committed'] = False
+                    scope = dict(scope)
+                    scope['changed_files'] = []
+                else:
+                    if commit_res.get('committed'):
+                        committed_files = list(commit_res.get('committed_files', []))
+                        payload['isolated_worktree_committed'] = True
+                        payload['committed_files'] = committed_files
+                        scope = dict(commit_res.get('scope_report', scope))
+                        scope['changed_files'] = list(committed_files)
+                    else:
+                        scope = dict(commit_res.get('scope_report', scope))
+                        iso_changes = list(scope.get('changed_files') or ())
+                        if iso_changes:
+                            payload['uncommitted_worktree_changes'] = sorted(dict.fromkeys(iso_changes))
+                        payload['isolated_worktree_committed'] = False
+                        scope['changed_files'] = []
+                        status = 'scope_violation' if scope.get('scope_violations') else 'failed'
+            else:
+                iso_changes = list(scope.get('changed_files') or ())
+                if iso_changes:
+                    payload['uncommitted_worktree_changes'] = sorted(dict.fromkeys(iso_changes))
+                payload['isolated_worktree_committed'] = False
+                scope = dict(scope)
+                scope['changed_files'] = []
+    else:
+        result, error, status, invocation = _run_task_body(root, requested_target, before)
+        staged_declared = bool(readonly and invocation.get('staged_readonly_workspace'))
+        staged_scope = (
+            invocation.pop('staged_scope', None)
+            if (readonly and (staged_declared or isinstance(invocation.get('staged_scope'), dict)))
+            else None
+        )
+        staged_missing = staged_declared and not isinstance(staged_scope, dict)
+        staged_violations = list(staged_scope.get('scope_violations') or ()) if isinstance(staged_scope, dict) else []
+        staged_ok = (
+            False if staged_missing
+            else ((staged_scope.get('scope_verified', False) is True) if isinstance(staged_scope, dict) else True)
+        )
+        # 始终核对宿主仓快照并与 staged_scope 合并，与 batch/audit/followup 保持一致（不再跳过宿主扫描）。
+        scope = _safe_changes_report(
             before, root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns
         )
+        if isinstance(staged_scope, dict):
+            scope = _merge_staged_scope_report(scope, staged_scope)
+        elif staged_missing:
+            scope = dict(scope)
+            scope['scope_verified'] = False
+            scope['scope_check'] = 'staged_scope_missing'
+            scope.setdefault('scope_error', '已声明暂存只读工作区但缺少 staged_scope 核验报告')
         if staged_scope and error.get('timeout_salvage'):
             error['timeout_salvage']['changed_files_on_disk'] = _safe_changes_report(before, root, scopes, readonly,
                                                                                   ignore_patterns=snap_patterns)['changed_files']
-    payload['quota_status'] = backends.get(prefix, {}).get('quota_status', payload['quota_status'])
-    if not scope.get('scope_verified', True) and status == 'ok':
-        status = 'failed'
-        error.setdefault('error', scope.get('scope_error') or '工作区快照核对失败')
-    elif scope['scope_violations']:
-        status = 'scope_violation'
+        # B10-2: 仅当 OS 级只读沙箱已强制启用且暂存区核验无越界时，主目录磁盘并发漂移不误判 scope_violation。
+        if (
+            readonly
+            and invocation.get('os_readonly_enforced') is True
+            and scope.get('scope_verified') is True
+            and staged_ok
+            and not staged_violations
+            and scope.get('scope_violations')
+        ):
+            drift_paths = list(scope['scope_violations'])
+            payload['concurrent_unattributed_changes'] = drift_paths
+            payload['external_concurrent_changes'] = drift_paths
+            payload['concurrent_drift_notice'] = (
+                'OS 级只读沙箱已强制启用且暂存核验无越界，检测到外部并发写入导致的无关变更，已豁免误判 scope_violation。'
+            )
+            scope['scope_violations'] = []
+            scope['changed_files'] = []
+            scope['scope_check'] = 'external_concurrent_drift'
+        payload['quota_status'] = backends.get(prefix, {}).get('quota_status', payload['quota_status'])
+        if not scope.get('scope_verified', True) and status == 'ok':
+            status = 'failed'
+            error.setdefault('error', scope.get('scope_error') or '工作区快照核对失败')
+        elif scope['scope_violations']:
+            status = 'scope_violation'
     if args.kind == 'polish' and status == 'ok' and isinstance(result, dict) and isinstance(result.get('content'), str):
         payload['grounding_audit'] = _compute_polish_grounding_audit(requested_target, result['content'], text)
     if args.kind == 'code' and status == 'ok' and scope.get('scope_verified') and not scope.get('changed_files'):
@@ -1089,40 +1536,6 @@ def _compute_polish_grounding_audit(requested_target, polished_content, extra_te
         'finding_count': len(drift_hits),
         'findings': drift_hits,
     }
-
-
-def _atomic_text(path, content):
-    raw_path = Path(path).expanduser()
-    for candidate in (raw_path, raw_path.parent, *raw_path.parent.parents):
-        if os.path.lexists(candidate) and _is_link(candidate):
-            raise HarnessError(f'拒绝通过符号链接写入文件: {candidate}')
-    path = raw_path.resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    for candidate in (raw_path, raw_path.parent, *raw_path.parent.parents, path, path.parent, *path.parent.parents):
-        if os.path.lexists(candidate) and _is_link(candidate):
-            raise HarnessError(f'拒绝通过符号链接写入文件: {candidate}')
-    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    try:
-        with temporary.open('x', encoding='utf-8', newline='\n') as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        for attempt in range(5):
-            if os.path.lexists(path) and _is_link(path):
-                raise HarnessError(f'拒绝通过符号链接写入文件: {path}')
-            try:
-                os.replace(temporary, path)
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(0.01 * (2 ** attempt))
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def _atomic_json(path, value):
-    _atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + '\n')
 
 
 def _infer_caller_from_script_path():
@@ -1172,13 +1585,6 @@ def resolve_dispatch_plan_dir(state_dir=None, caller=None):
         if os.path.lexists(candidate) and _is_link(candidate):
             raise HarnessError(f'拒绝使用符号链接作为票据状态目录: {candidate}', 'ticket_invalid')
     return raw.resolve()
-
-
-def _safe_state_id(value):
-    value = str(value)
-    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
-        raise HarnessError('票据或会话标识符只能含字母、数字、下划线与连字符', 'ticket_invalid')
-    return value
 
 
 def _caller_session_id(args):
@@ -1356,10 +1762,12 @@ def _check_ticket_execution(args, profile, target, kind, text=None, *, write_sco
     if not matches:
         raise HarnessError(f'隔离模式（{req_iso}）与获批票据不一致', 'ticket_invalid')
     requested_input = _input_envelope(args, resolved_target)
+    requested_refs = _resolve_ref_files(args, target_dir=target_root)
     matches = [s for s in matches if s.get('ephemeral', False) == getattr(args, 'ephemeral', False)
-               and _input_envelope(None, resolved_target, s) == requested_input]
+               and _input_envelope(None, resolved_target, s) == requested_input
+               and _resolve_ref_files(None, s, target_dir=target_root) == requested_refs]
     if not matches:
-        raise HarnessError('输入文件、负向范围或会话持久化与获批票据不一致', 'ticket_invalid')
+        raise HarnessError('输入文件、参考文件、负向范围或会话持久化与获批票据不一致', 'ticket_invalid')
     if text is not None:
         accepted_texts = {text.strip()}
         raw_body = _raw_task_body(args)
@@ -1719,78 +2127,8 @@ def record_heavy_completion_for_stop_hook(args, payload):
 _COMPLETION_LOCK = threading.Lock()
 
 
-@contextlib.contextmanager
-def _directory_file_lock(directory, lock_id, label='重负载完工记录'):
-    directory = Path(directory).expanduser()
-    for candidate in (directory, directory.parent):
-        if os.path.lexists(candidate) and _is_link(candidate):
-            raise HarnessError(f'{label}目录不可为符号链接')
-    directory.mkdir(parents=True, exist_ok=True)
-    for candidate in (directory, directory.parent):
-        if os.path.lexists(candidate) and _is_link(candidate):
-            raise HarnessError(f'{label}目录不可为符号链接')
-    lock_path = directory / ('.' + _safe_state_id(lock_id) + '.lock')
-    for _attempt in range(8):
-        if os.path.lexists(lock_path) and _is_link(lock_path):
-            raise HarnessError(f'{label}锁路径不可为符号链接')
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
-        fd = os.open(lock_path, flags, 0o600)
-        locked = False
-        try:
-            opened_st = os.fstat(fd)
-            if not stat.S_ISREG(opened_st.st_mode) or opened_st.st_nlink > 1:
-                raise HarnessError(f'{label}锁必须为独立普通文件')
-            if os.name == 'nt':
-                import msvcrt
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                locked = True
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                locked = True
-            opened_after = os.fstat(fd)
-            try:
-                path_st = lock_path.lstat()
-            except FileNotFoundError:
-                path_st = None
-            if path_st is not None and _is_link(lock_path, st=path_st):
-                raise HarnessError(f'{label}锁路径不可为符号链接')
-            if (
-                not stat.S_ISREG(opened_after.st_mode)
-                or opened_after.st_nlink > 1
-                or (path_st is not None and not stat.S_ISREG(path_st.st_mode))
-            ):
-                raise HarnessError(f'{label}锁必须为独立普通文件')
-            if (
-                path_st is None
-                or ((os.name != 'nt' and opened_after.st_nlink == 0) or opened_after.st_nlink > 1)
-                or (
-                    (opened_after.st_dev or path_st.st_dev or opened_after.st_ino or path_st.st_ino)
-                    and (opened_after.st_dev, opened_after.st_ino) != (path_st.st_dev, path_st.st_ino)
-                )
-            ):
-                continue
-            yield
-            return
-        finally:
-            if locked:
-                with contextlib.suppress(OSError):
-                    if os.name == 'nt':
-                        import msvcrt
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-            if fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-    raise HarnessError(f'{label}锁文件在加锁期间发生并发替换，无法稳定获取文件锁')
-
-
 def _heavy_completion_file_lock(directory, session_id):
-    return _directory_file_lock(directory, session_id, label='重负载完工记录')
+    return _directory_file_lock(directory, _safe_state_id(session_id), label='重负载完工记录')
 
 
 def _plan_dir_lock(plan_dir):
@@ -2189,9 +2527,20 @@ def _resolve_plan_streams(args, streams, backends):
                 or type(run_on_upstream_failure) is not bool or type(allow_over_budget) is not bool):
             raise HarnessError('工作流 wave 必须为整数，ephemeral、run_on_upstream_failure 与 allow_over_budget 必须为布尔值')
         files, negative, contract = _input_envelope(args, target, stream)
+        has_explicit_stream_refs = ('ref_files' in stream and stream['ref_files'] is not None)
+        if has_explicit_stream_refs and not isinstance(stream['ref_files'], (list, tuple, str, Path)):
+            raise HarnessError(f'工作流 ref_files 必须为路径列表: {stream["ref_files"]!r}', 'invalid_ref_file')
+        stream_ref_files = _resolve_ref_files(args, stream)
         stream.update(files=files, negative_scope_files=negative, env_contract=contract,
                       wave=wave, ephemeral=ephemeral, run_on_upstream_failure=run_on_upstream_failure,
                       allow_over_budget=allow_over_budget)
+        if stream_ref_files:
+            stream['ref_files'] = list(stream_ref_files)
+        elif has_explicit_stream_refs:
+            # 保留显式声明的空参考列表，防止 batch 二次解析时错误继承全局 --ref-files。
+            stream['ref_files'] = []
+        elif 'ref_files' in stream:
+            stream.pop('ref_files', None)
         channel = stream.get('channel') or getattr(args, 'channel', 'cae_harness_headless')
         if channel not in _PLAN_CHANNEL_LABELS:
             raise HarnessError('工作流 channel 无效')
@@ -3075,9 +3424,28 @@ def cmd_batch(args):
     limits = _headless_tunables().get('batch_max_workers_per_backend', {})
     blocked, lock = set(), threading.Lock()
     ws_cond, active_ws = threading.Condition(), []
+    parent_facade_id = _facade.current_facade_id()
 
-    def _ws_conflicts(r1, s1, r2, s2):
-        if r1 == r2 and s1 and s2:
+    wave_writable_roots = {}
+    for _st in streams:
+        if _st.get('kind') in ('code', 'gate'):
+            try:
+                _tp = Path(str(_st.get('target') or '')).expanduser().resolve()
+                _rt = _tp if _tp.is_dir() else _tp.parent
+                wave_writable_roots.setdefault(_st.get('wave', 1), []).append(_rt)
+            except OSError:
+                continue
+
+    def _has_concurrent_writable_peer(wave_num, root_path):
+        peers = wave_writable_roots.get(wave_num) or ()
+        overlaps = sum(
+            1 for r2 in peers
+            if root_path == r2 or root_path in r2.parents or r2 in root_path.parents
+        )
+        return overlaps >= 2
+
+    def _ws_conflicts(r1, s1, fs1, r2, s2, fs2):
+        if r1 == r2 and s1 and s2 and not (fs1 or fs2):
             fold = os.name == 'nt' or r1.as_posix().startswith('/mnt/')
             def stem(pattern):
                 return re.split(r'[*?\[]', pattern, 1)[0].rpartition('/')[0] if re.search(r'[*?\[]', pattern) else pattern
@@ -3086,16 +3454,16 @@ def cmd_batch(args):
         return (s1 is not None or s2 is not None) and (r1 == r2 or r1 in r2.parents or r2 in r1.parents)
 
     @contextlib.contextmanager
-    def _workspace_guard(root, scopes):
+    def _workspace_guard(root, scopes, *, force_serial=False):
         peer_scopes = []
         with ws_cond:
-            while any(_ws_conflicts(root, scopes, ar, scope) for ar, scope, _ in active_ws):
+            while any(_ws_conflicts(root, scopes, force_serial, ar, scope, afs) for ar, scope, _, afs in active_ws):
                 ws_cond.wait()
-            for peer_root, scope, peers in active_ws:
+            for peer_root, scope, peers, _ in active_ws:
                 if root == peer_root and scopes and scope:
                     peers.extend(scopes)
                     peer_scopes.extend(scope)
-            token = (root, scopes, peer_scopes)
+            token = (root, scopes, peer_scopes, force_serial)
             active_ws.append(token)
 
         def snapshot_peers():
@@ -3115,8 +3483,8 @@ def cmd_batch(args):
         engine = stream['engine']
         prefix, _ = _engine_parts(engine)
         invocation = {}
-        result = {'stream_id': stream['stream_id'], 'engine': engine, 'wave': stream.get('wave', 1),
-                  'invocation': invocation, 'status': 'failed'}
+        result = {'stream_id': stream['stream_id'], 'kind': stream['kind'], 'engine': engine,
+                  'wave': stream.get('wave', 1), 'invocation': invocation, 'status': 'failed'}
         try:
             target = Path(stream['target']).resolve()
             root = target if target.is_dir() else target.parent
@@ -3151,6 +3519,9 @@ def cmd_batch(args):
                     approved_iso, _ = _effective_isolation(prefix, stream.get('isolation', ''), clean_room=bool(stream.get('clean_room', False)))
                     if cli_iso != approved_iso:
                         raise HarnessError(f'隔离模式（{cli_iso}）与获批票据（{approved_iso}）不一致', 'ticket_invalid')
+                cli_refs = _validate_ref_files(getattr(args, 'ref_files', []))
+                if cli_refs and cli_refs != _validate_ref_files(stream.get('ref_files') or []):
+                    raise HarnessError('参考文件清单与获批票据不一致', 'ticket_invalid')
                 tier = stream['tier']
                 if stream.get('execution_profile', {}).get('profile_source') != 'prompt_fuzzy_model' and _extract_prompt_model_hint(text):
                     text = stream.get('subtask', '') if not _extract_prompt_model_hint(stream.get('subtask', '')) else ''
@@ -3188,6 +3559,9 @@ def cmd_batch(args):
             result['model'] = profile['model']
             if not target.exists():
                 raise HarnessError(f'工作流目标不存在: {target}')
+            stream_ref_files = _resolve_ref_files(args, stream)
+            if stream_ref_files:
+                result['ref_files'] = list(stream_ref_files)
             if args.dry_run:
                 result.update(status='ok', dry_run=True)
                 return result
@@ -3215,153 +3589,340 @@ def cmd_batch(args):
                 or stream_approved_rounds
                 or 1
             ) if is_gate_loop else 1
-            with _workspace_guard(root, None if readonly else scopes) as snapshot_peers:
+            interop = bool(backends.get(prefix, {}).get('windows_interop', False))
+            use_iso_wt, wt_reason = worktree.should_use_isolated_worktree(
+                root, readonly=readonly, dry_run=args.dry_run, interop=interop,
+            )
+            if not readonly and not use_iso_wt and wt_reason == 'not_a_git_repo' and _has_concurrent_writable_peer(stream.get('wave', 1), root):
+                # R6-2: 非 Git 目录同波次存在并发可写流时自动升级为 temp_copy 隔离工作树，避免共享目录认领误豁免。
+                use_iso_wt, wt_reason = True, 'temp_copy'
+            force_serial_ws = bool(
+                not readonly and not use_iso_wt and wt_reason in ('disabled_by_env', 'disabled_by_profile', 'windows_interop')
+            )
+            extra_ref_kw = {'ref_files': stream_ref_files} if stream_ref_files else {}
+            with _workspace_guard(root, None if readonly else scopes, force_serial=force_serial_ws) as snapshot_peers:
                 snap_ignored = None if readonly else _snapshot_ignore_dirs_for(
                     scopes, include_build=bool((stream.get('verify_cmd') or '').strip())
                 )
                 snap_patterns = read_agentignore_patterns(root)
-                base_batch_prompt = _task_prompt(
-                    stream['kind'], caller_label, target, readonly, scopes,
-                    stream.get('subtask', ''), _input_contract(files, negative, contract),
-                )
-                round_history = []
-                last_verify_error = ''
-                acc_usage = None
-                all_worker_changed = set()
-                all_peer_masked = set()
-                fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
-                for round_num in range(1, stream_max_rounds + 1):
-                    before = snapshot_files(root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
-                    round_inv = {} if stream_max_rounds > 1 else invocation
-                    round_prompt = (
-                        base_batch_prompt
-                        if round_num == 1
-                        else (
-                            base_batch_prompt
-                            + f"\n\n第 {round_num - 1} 轮验收命令（{stream['verify_cmd']}）未通过，请依据真实报错修复，严禁放宽容差或删改断言：\n"
-                            + last_verify_error[-3500:]
-                        )
+                wt_cm = (
+                    worktree.create_isolated_worktree(
+                        root, mode=wt_reason, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
                     )
-                    try:
-                        result['result'] = invoke_engine(profile['spec'], root, round_prompt, backends,
-                                                         TASK_JSON_SCHEMA, readonly, stream['timeout'],
-                                                         agent=stream.get('agent_type') or 'readonly-collaborator',
-                                                         stage_files=files or None, ephemeral=stream.get('ephemeral', False),
-                                                         plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes,
-                                                         effort=profile.get('cli_effort'),
-                                                         retry_quota=args.retry_quota,
-                                                         profile=profile, receipt=round_inv, batch=quota_batch,
-                                                         clean_room=stream.get('clean_room', False),
-                                                         isolation=stream.get('isolation', ''),
-                                                         inline_readonly=stream.get('inline_readonly', args.inline_readonly),
-                                                         file_line_ranges=stream_line_ranges,
-                                                         caller=getattr(args, 'caller', None))
-                        result['status'] = 'ok'
-                    finally:
-                        if stream_max_rounds > 1:
-                            invocation.clear()
-                            invocation.update(round_inv)
-                            ru = round_inv.get('token_usage')
-                            ru_reported = isinstance(ru, dict) and (
-                                bool(ru.get('reported'))
-                                or (bool(ru.get('usage_source')) and ru.get('usage_source') != 'unreported_by_cli')
-                                or isinstance(ru.get('total_tokens'), int)
+                    if use_iso_wt
+                    else contextlib.nullcontext(None)
+                )
+                with wt_cm as wt:
+                    exec_root = wt.iso_root if wt is not None else root
+                    exec_target = (
+                        (wt.iso_root / target.relative_to(root)) if target.is_file() else wt.iso_root
+                    ) if wt is not None else target
+                    verify_env_base = wt.tool_env if wt is not None else None
+                    batch_invoke_extra = dict(extra_ref_kw)
+                    if wt is not None:
+                        result['isolated_worktree'] = True
+                        result['isolated_worktree_mode'] = wt.mode
+                        batch_invoke_extra['extra_env'] = wt.tool_env
+                        batch_invoke_extra['logical_target_dir'] = root
+                    base_batch_prompt = _task_prompt(
+                        stream['kind'], caller_label, exec_target, readonly, scopes,
+                        stream.get('subtask', ''), _input_contract(files, negative, contract),
+                    )
+                    round_history = []
+                    last_verify_error = ''
+                    acc_usage = None
+                    all_worker_changed = set()
+                    all_verify_changed = set()
+                    all_peer_masked_entries = []
+                    owned_claim_entries = []
+                    fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
+                    stream_initial_keys = None
+
+                    for round_num in range(1, stream_max_rounds + 1):
+                        round_start = time.monotonic()
+                        before = snapshot_files(exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
+                        if stream_initial_keys is None:
+                            stream_initial_keys = {
+                                (k.casefold() if fold else k) for k in before
+                            }
+                        round_inv = {} if stream_max_rounds > 1 else invocation
+                        round_prompt = (
+                            base_batch_prompt
+                            if round_num == 1
+                            else (
+                                base_batch_prompt
+                                + f"\n\n第 {round_num - 1} 轮验收命令（{stream['verify_cmd']}）未通过，请依据真实报错修复，严禁放宽容差或删改断言：\n"
+                                + last_verify_error[-3500:]
                             )
-                            if ru_reported:
-                                if acc_usage is None:
-                                    acc_usage = dict(ru)
-                                else:
-                                    for tk in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens'):
-                                        rv = ru.get(tk)
-                                        av = acc_usage.get(tk)
-                                        if isinstance(rv, int) and not isinstance(rv, bool):
-                                            acc_usage[tk] = (av if isinstance(av, int) and not isinstance(av, bool) else 0) + rv
-                                invocation['token_usage'] = dict(acc_usage)
-                            elif acc_usage is not None:
-                                invocation['token_usage'] = dict(acc_usage)
-                        scope = _safe_changes_report(
-                            before, root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns
                         )
-                        staged_scope = invocation.pop('staged_scope', None)
-                        staged_violations = list(staged_scope.get('scope_violations') or ()) if isinstance(staged_scope, dict) else []
-                        staged_ok = (staged_scope.get('scope_verified', False) is True) if isinstance(staged_scope, dict) else True
-                        if isinstance(staged_scope, dict):
-                            scope = _merge_staged_scope_report(scope, staged_scope)
-                        cur_peers = snapshot_peers()
-                        peer_masked = [p for p in (scope.get('scope_violations') or []) if cur_peers and _scope_matches(p, cur_peers, fold)]
-                        for field in ('changed_files', 'scope_violations'):
-                            if cur_peers and scope[field] is not None:
-                                scope[field] = [p for p in scope[field] if not _scope_matches(p, cur_peers, fold)]
-                        if peer_masked:
-                            all_peer_masked.update(peer_masked)
-                            result['_peer_masked'] = (str(root), fold, sorted(all_peer_masked))
-                        # OS 级强制只读沙箱且快照（含暂存目录）核验无越界时，主目录变动源于外部并发进程，记录而不误判 scope_violation。
-                        if (
-                            readonly
-                            and invocation.get('os_readonly_enforced') is True
-                            and scope.get('scope_verified') is True
-                            and staged_ok
-                            and not staged_violations
-                            and scope.get('scope_violations')
-                        ):
-                            result['external_concurrent_changes'] = list(scope['scope_violations'])
-                            scope['scope_violations'] = []
-                            scope['changed_files'] = []
-                            scope['scope_check'] = 'external_concurrent_drift'
-                        if isinstance(scope.get('changed_files'), list):
-                            all_worker_changed.update(scope['changed_files'])
-                            if stream_max_rounds > 1 and all_worker_changed:
-                                scope['changed_files'] = sorted(all_worker_changed)
-                        result.update(scope)
-                        if scope.get('scope_violations'):
-                            result['status'] = 'scope_violation'
-                        elif not scope.get('scope_verified'):
-                            result['status'] = 'failed'
-                        elif result['status'] == 'ok' and stream['kind'] == 'code' and not scope.get('changed_files'):
-                            result['no_files_changed'] = True
-                            result['no_files_changed_notice'] = '可写编码流退出码为 0 但磁盘零改动，请核查是否因门禁或前置条件停手。'
-                    if result['status'] != 'ok':
-                        break
-                    if (
-                        stream['kind'] == 'polish'
-                        and isinstance(result.get('result'), dict)
-                        and isinstance(result['result'].get('content'), str)
-                    ):
-                        result['grounding_audit'] = _compute_polish_grounding_audit(
-                            target, result['result']['content'], stream.get('subtask', '')
-                        )
-                    if not readonly and stream.get('verify_cmd'):
-                        verify_env = {
-                            k: v for k, v in os.environ.items()
-                            if k not in _GIT_REPO_ENV_VARS and k not in _CHILD_SCRUB_SESSION_ENV_VARS
-                        }
-                        verify_env['CAE_HARNESS_DEPTH'] = '1'
-                        verification = run_process(
-                            stream['verify_cmd'], root, timeout_sec=stream['timeout'], shell=True, env=verify_env, check=False,
-                        )
-                        verify_full = ((verification.stdout or '') + '\n' + (verification.stderr or '')).strip()
-                        result['verification_executed'] = True
-                        result['verify_exit_code'] = verification.returncode
-                        result['verify_output_tail'] = verify_full[-2000:]
-                        result['rounds_used'] = round_num
-                        round_history.append({
-                            'round': round_num,
-                            'passed': verification.returncode == 0,
-                            'verify_exit_code': verification.returncode,
-                            'verify_output_tail': verify_full[-2000:],
-                        })
-                        if verification.returncode == 0:
+                        try:
+                            result['result'] = invoke_engine(profile['spec'], exec_root, round_prompt, backends,
+                                                             TASK_JSON_SCHEMA, readonly, stream['timeout'],
+                                                             agent=stream.get('agent_type') or 'readonly-collaborator',
+                                                             stage_files=files or None, ephemeral=stream.get('ephemeral', False),
+                                                             plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes,
+                                                             effort=profile.get('cli_effort'),
+                                                             retry_quota=args.retry_quota,
+                                                             profile=profile, receipt=round_inv, batch=quota_batch,
+                                                             clean_room=stream.get('clean_room', False),
+                                                             isolation=stream.get('isolation', ''),
+                                                             inline_readonly=stream.get('inline_readonly', args.inline_readonly),
+                                                             file_line_ranges=stream_line_ranges,
+                                                             caller=getattr(args, 'caller', None),
+                                                             **batch_invoke_extra)
                             result['status'] = 'ok'
+                        finally:
+                            if wt is not None and isinstance(round_inv, dict):
+                                round_inv['target_dir'] = str(root)
+                                round_inv.setdefault('worktree_exec_dir', str(wt.iso_root))
+                            if stream_max_rounds > 1:
+                                invocation.clear()
+                                invocation.update(round_inv)
+                                ru = round_inv.get('token_usage')
+                                ru_reported = isinstance(ru, dict) and (
+                                    bool(ru.get('reported'))
+                                    or (bool(ru.get('usage_source')) and ru.get('usage_source') != 'unreported_by_cli')
+                                    or isinstance(ru.get('total_tokens'), int)
+                                )
+                                if ru_reported:
+                                    if acc_usage is None:
+                                        acc_usage = dict(ru)
+                                    else:
+                                        for tk in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens'):
+                                            rv = ru.get(tk)
+                                            av = acc_usage.get(tk)
+                                            if isinstance(rv, int) and not isinstance(rv, bool):
+                                                acc_usage[tk] = (av if isinstance(av, int) and not isinstance(av, bool) else 0) + rv
+                                    invocation['token_usage'] = dict(acc_usage)
+                                elif acc_usage is not None:
+                                    invocation['token_usage'] = dict(acc_usage)
+                            scope = _safe_changes_report(
+                                before, exec_root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns
+                            )
+                            round_end = time.monotonic()
+                            staged_declared = bool(readonly and invocation.get('staged_readonly_workspace'))
+                            staged_scope = invocation.pop('staged_scope', None)
+                            staged_missing = staged_declared and not isinstance(staged_scope, dict)
+                            staged_violations = list(staged_scope.get('scope_violations') or ()) if isinstance(staged_scope, dict) else []
+                            staged_ok = (
+                                False if staged_missing
+                                else ((staged_scope.get('scope_verified', False) is True) if isinstance(staged_scope, dict) else True)
+                            )
+                            if isinstance(staged_scope, dict):
+                                scope = _merge_staged_scope_report(scope, staged_scope)
+                            elif staged_missing:
+                                scope = dict(scope)
+                                scope['scope_verified'] = False
+                                scope['scope_check'] = 'staged_scope_missing'
+                                scope.setdefault('scope_error', '已声明暂存只读工作区但缺少 staged_scope 核验报告')
+                            cur_peers = () if wt is not None else snapshot_peers()
+                            peer_masked = [p for p in (scope.get('scope_violations') or []) if cur_peers and _scope_matches(p, cur_peers, fold)]
+                            for field in ('changed_files', 'scope_violations'):
+                                if cur_peers and scope[field] is not None:
+                                    scope[field] = [p for p in scope[field] if not _scope_matches(p, cur_peers, fold)]
+                            if peer_masked:
+                                for mp in peer_masked:
+                                    all_peer_masked_entries.append((
+                                        mp,
+                                        worktree._snapshot_single_entry(exec_root, mp.rstrip('/')),
+                                        round_start,
+                                        round_end,
+                                    ))
+                                result['_peer_masked'] = (str(root), fold, list(all_peer_masked_entries))
+                            # OS 级强制只读沙箱且快照（含暂存目录）核验无越界时，主目录变动源于外部并发进程，记录而不误判 scope_violation。
+                            if (
+                                readonly
+                                and invocation.get('os_readonly_enforced') is True
+                                and scope.get('scope_verified') is True
+                                and staged_ok
+                                and not staged_violations
+                                and scope.get('scope_violations')
+                            ):
+                                result['external_concurrent_changes'] = list(scope['scope_violations'])
+                                scope['scope_violations'] = []
+                                scope['changed_files'] = []
+                                scope['scope_check'] = 'external_concurrent_drift'
+                            if (
+                                not readonly
+                                and wt is None
+                                and scope.get('scope_verified') is True
+                                and not scope.get('scope_violations')
+                                and round_inv.get('invocation_started') is not False
+                                and isinstance(scope.get('changed_files'), list)
+                                and scope['changed_files']
+                            ):
+                                viol_set = set(scope.get('scope_violations') or ())
+                                for cp in scope['changed_files']:
+                                    if cp not in viol_set and (not scopes or _scope_matches(cp, scopes, fold)):
+                                        owned_claim_entries.append((
+                                            cp,
+                                            worktree._snapshot_single_entry(exec_root, cp.rstrip('/')),
+                                            round_start,
+                                            round_end,
+                                        ))
+                                if owned_claim_entries:
+                                    result['_owned_claims'] = (str(root), fold, list(owned_claim_entries))
+                            if isinstance(scope.get('changed_files'), list):
+                                all_worker_changed.update(scope['changed_files'])
+                                if stream_max_rounds > 1 and all_worker_changed:
+                                    scope['changed_files'] = sorted(all_worker_changed)
+                            result.update(scope)
+                            if scope.get('scope_violations'):
+                                result['status'] = 'scope_violation'
+                            elif not scope.get('scope_verified'):
+                                result['status'] = 'failed'
+                            elif result['status'] == 'ok' and stream['kind'] == 'code' and not scope.get('changed_files'):
+                                result['no_files_changed'] = True
+                                result['no_files_changed_notice'] = '可写编码流退出码为 0 但磁盘零改动，请核查是否因门禁或前置条件停手。'
+                        if result['status'] != 'ok':
                             break
-                        result['status'] = 'verification_failed'
-                        last_verify_error = verify_full
-                    else:
-                        break
-                if stream_max_rounds > 1 and round_history:
-                    result['round_history'] = round_history
+                        if (
+                            stream['kind'] == 'polish'
+                            and isinstance(result.get('result'), dict)
+                            and isinstance(result['result'].get('content'), str)
+                        ):
+                            result['grounding_audit'] = _compute_polish_grounding_audit(
+                                target, result['result']['content'], stream.get('subtask', '')
+                            )
+                        if not readonly and stream.get('verify_cmd'):
+                            verify_env = _build_verify_env(verify_env_base)
+                            after_worker_snap = snapshot_files(
+                                exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                            )
+                            verify_start = time.monotonic()
+                            verification = run_process(
+                                stream['verify_cmd'], exec_root, timeout_sec=stream['timeout'],
+                                shell=True, env=verify_env, check=False,
+                            )
+                            verify_full = ((verification.stdout or '') + '\n' + (verification.stderr or '')).strip()
+                            result['verification_executed'] = True
+                            result['verify_exit_code'] = verification.returncode
+                            result['verify_output_tail'] = verify_full[-2000:]
+                            result['rounds_used'] = round_num
+                            round_entry = {
+                                'round': round_num,
+                                'passed': verification.returncode == 0,
+                                'verify_exit_code': verification.returncode,
+                                'verify_output_tail': verify_full[-2000:],
+                            }
+                            # W5: 每一轮 verify_cmd 结束后均执行范围复核（防首轮失败写出越界文件在后续轮次被基准吸收）；
+                            # 同时豁免标准构建与测试缓存目录产物（build/dist/target/.pytest_cache 等），不误杀常规构建验收。
+                            post_verify_scope = _safe_changes_report(
+                                after_worker_snap, exec_root, scopes, False,
+                                ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                            )
+                            verify_end = time.monotonic()
+                            v_peers = () if wt is not None else snapshot_peers()
+                            v_peer_masked = [
+                                p for p in (post_verify_scope.get('scope_violations') or [])
+                                if v_peers and _scope_matches(p, v_peers, fold)
+                            ]
+                            for field in ('changed_files', 'scope_violations'):
+                                if v_peers and post_verify_scope[field] is not None:
+                                    post_verify_scope[field] = [
+                                        p for p in post_verify_scope[field]
+                                        if not _scope_matches(p, v_peers, fold)
+                                    ]
+                            if v_peer_masked:
+                                for mp in v_peer_masked:
+                                    all_peer_masked_entries.append((
+                                        mp,
+                                        worktree._snapshot_single_entry(exec_root, mp.rstrip('/')),
+                                        verify_start,
+                                        verify_end,
+                                    ))
+                                result['_peer_masked'] = (str(root), fold, list(all_peer_masked_entries))
+                            v_changed = post_verify_scope.get('changed_files')
+                            if isinstance(v_changed, list):
+                                all_verify_changed.update(v_changed)
+                                round_entry['verification_changed_files'] = list(v_changed)
+                            if not post_verify_scope.get('scope_verified', True):
+                                result['scope_verified'] = False
+                                result['scope_check'] = 'post_verify_snapshot'
+                                if post_verify_scope.get('scope_error'):
+                                    result['scope_error'] = post_verify_scope['scope_error']
+                                round_entry['passed'] = False
+                                round_history.append(round_entry)
+                                result['status'] = 'failed'
+                                break
+                            v_viols = [
+                                p for p in (post_verify_scope.get('scope_violations') or ())
+                                if not _is_verify_build_artifact(
+                                    p, initial_keys=stream_initial_keys, negative=negative, fold=fold,
+                                )
+                            ]
+                            if v_viols:
+                                result['verification_scope_violations'] = sorted(
+                                    set(result.get('verification_scope_violations') or ()) | set(v_viols)
+                                )
+                                result['scope_violations'] = sorted(
+                                    set(result.get('scope_violations') or ()) | set(v_viols)
+                                )
+                                result['changed_files'] = sorted(
+                                    set(result.get('changed_files') or ()) | set(v_viols)
+                                )
+                                result['scope_check'] = 'post_verify_snapshot'
+                                round_entry['passed'] = False
+                                round_entry['verification_scope_violations'] = v_viols
+                                round_history.append(round_entry)
+                                result['status'] = 'scope_violation'
+                                break
+                            round_history.append(round_entry)
+                            if verification.returncode == 0:
+                                result['status'] = 'ok'
+                                break
+                            result['status'] = 'verification_failed'
+                            last_verify_error = verify_full
+                        else:
+                            break
+                    if stream_max_rounds > 1 and round_history:
+                        result['round_history'] = round_history
+                    if all_verify_changed:
+                        result['verification_changed_files'] = sorted(all_verify_changed)
+                    if wt is not None:
+                        if (
+                            result['status'] == 'ok'
+                            and result.get('scope_verified')
+                            and not result.get('scope_violations')
+                        ):
+                            commit_paths = sorted(all_worker_changed) if stream.get('verify_cmd') else None
+                            commit_t0 = time.monotonic()
+                            commit_res = worktree.commit_isolated_changes(
+                                wt, scopes, allowed_paths=commit_paths,
+                            )
+                            commit_t1 = time.monotonic()
+                            if commit_res.get('committed'):
+                                committed_files = list(commit_res.get('committed_files', []))
+                                result['isolated_worktree_committed'] = True
+                                result['committed_files'] = committed_files
+                                result['changed_files'] = list(committed_files)
+                                # 混合波次中将成功原子回写到宿主仓的授权路径登记入 _owned_claims，避免同波次共享目录流误背 scope_violation
+                                wt_claim_entries = []
+                                for cp in committed_files:
+                                    if not scopes or _scope_matches(cp, scopes, fold):
+                                        wt_claim_entries.append((
+                                            cp,
+                                            worktree._snapshot_single_entry(root, cp.rstrip('/')),
+                                            commit_t0,
+                                            commit_t1,
+                                        ))
+                                if wt_claim_entries:
+                                    result['_owned_claims'] = (str(root), fold, wt_claim_entries)
+                            else:
+                                sr = commit_res.get('scope_report') or {}
+                                viols = sorted(
+                                    set(result.get('scope_violations') or ()) | set(sr.get('scope_violations') or ())
+                                )
+                                result['scope_violations'] = viols
+                                result['status'] = 'scope_violation' if viols else 'failed'
+                                _mark_uncommitted_worktree_changes(result)
+                        else:
+                            _mark_uncommitted_worktree_changes(result)
         except Exception as exc:
             status = getattr(exc, 'status', 'failed')
             details = getattr(exc, 'details', {})
+            if result.get('isolated_worktree') and result.get('isolated_worktree_committed') is not True:
+                _mark_uncommitted_worktree_changes(result)
             if result['status'] != 'scope_violation':
                 result['status'] = status
             result.update(error=str(exc), **details)
@@ -3397,27 +3958,30 @@ def cmd_batch(args):
         groups = waves.setdefault(stream.get('wave', 1), {})
         groups.setdefault(_engine_parts(stream['engine'])[0], []).append((index, stream))
     def run_backend(item):
-        prefix, group = item
-        stagger = _AGY_BATCH_LAUNCH_STAGGER_SEC if (prefix == 'agy' and not args.dry_run and len(group) > 1) else 0.0
-        stagger_lock = threading.Lock()
-        next_launch_at = [0.0]
+        with _facade.facade_context(parent_facade_id):
+            prefix, group = item
+            stagger_sec = _facade.resolve('_AGY_BATCH_LAUNCH_STAGGER_SEC', _AGY_BATCH_LAUNCH_STAGGER_SEC)
+            stagger = stagger_sec if (prefix == 'agy' and not args.dry_run and len(group) > 1) else 0.0
+            stagger_lock = threading.Lock()
+            next_launch_at = [0.0]
 
-        def run_paced(stream):
-            if stagger > 0.0:
-                delay = 0.0
-                with stagger_lock:
-                    now = time.monotonic()
-                    if next_launch_at[0] > now:
-                        delay = next_launch_at[0] - now
-                        next_launch_at[0] += stagger
-                    else:
-                        next_launch_at[0] = now + stagger
-                if delay > 0.0:
-                    time.sleep(delay)
-            return run(stream)
+            def run_paced(stream):
+                with _facade.facade_context(parent_facade_id):
+                    if stagger > 0.0:
+                        delay = 0.0
+                        with stagger_lock:
+                            now = time.monotonic()
+                            if next_launch_at[0] > now:
+                                delay = next_launch_at[0] - now
+                                next_launch_at[0] += stagger
+                            else:
+                                next_launch_at[0] = now + stagger
+                        if delay > 0.0:
+                            time.sleep(delay)
+                    return run(stream)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=_positive_int(limits.get(prefix)) or 2) as pool:
-            return list(zip((index for index, _ in group), pool.map(run_paced, (stream for _, stream in group))))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=_positive_int(limits.get(prefix)) or 2) as pool:
+                return list(zip((index for index, _ in group), pool.map(run_paced, (stream for _, stream in group))))
     results = [None] * len(streams)
     for _, groups in sorted(waves.items()):
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
@@ -3425,23 +3989,59 @@ def cmd_batch(args):
                 for index, result in group:
                     results[index] = result
         wave_items = list(itertools.chain.from_iterable(groups.values()))
-        claimed = {}
+        # B10-2 / W4:
+        # - 隔离工作树流（wt is not None）仅在 succeeded 且原子提交成功后认领已回写授权路径；
+        # - 共享目录流（wt is None）禁止未启动、预检/额度/票据失败、越界或零改动流认领；
+        # - 认领匹配强制同哈希（m_val == o_val），移除 m_t1 <= o_t1 宽容项，严防越界覆写逃逸。
+        _NON_CLAIMABLE_STATUSES = frozenset({
+            'scope_violation', 'quota_exhausted', 'ticket_invalid', 'upstream_wave_failed', 'cancelled',
+        })
+        owned_by_root = {}
         for index, stream in wave_items:
-            if stream['kind'] in ('code', 'gate') and results[index].get('changed_files'):
-                tgt = Path(stream['target']).resolve()
-                claimed.setdefault(str(tgt if tgt.is_dir() else tgt.parent), set()).update(results[index]['changed_files'])
+            res_i = results[index]
+            owned_meta = res_i.pop('_owned_claims', None)
+            if not owned_meta or stream['kind'] not in ('code', 'gate'):
+                continue
+            if res_i.get('scope_verified') is not True or res_i.get('scope_violations'):
+                continue
+            if res_i.get('isolated_worktree'):
+                if res_i.get('succeeded') is not True or res_i.get('isolated_worktree_committed') is not True:
+                    continue
+            else:
+                inv_i = res_i.get('invocation') if isinstance(res_i.get('invocation'), dict) else {}
+                if (
+                    res_i.get('status') in _NON_CLAIMABLE_STATUSES
+                    or res_i.get('preflight_blocked')
+                    or res_i.get('queue_aborted')
+                    or inv_i.get('invocation_started') is False
+                    or not res_i.get('changed_files')
+                ):
+                    continue
+            o_rkey, o_fold, o_entries = owned_meta
+            for o_path, o_val, o_t0, o_t1 in o_entries:
+                norm_k = o_path.rstrip('/').casefold() if o_fold else o_path.rstrip('/')
+                owned_by_root.setdefault(o_rkey, {}).setdefault(norm_k, []).append(
+                    (index, o_val, o_t0, o_t1)
+                )
         for index, stream in wave_items:
             masked = results[index].pop('_peer_masked', None)
             if masked:
-                rkey, fold, paths = masked
-                claimed_keys = {
-                    (c.rstrip('/').casefold() if fold else c.rstrip('/'))
-                    for c in claimed.get(rkey, ())
-                }
-                unclaimed = [
-                    p for p in paths
-                    if (p.rstrip('/').casefold() if fold else p.rstrip('/')) not in claimed_keys
-                ]
+                rkey, fold, entries = masked
+                root_claims = owned_by_root.get(rkey, {})
+                unclaimed = []
+                for p, m_val, m_t0, m_t1 in entries:
+                    norm_p = p.rstrip('/').casefold() if fold else p.rstrip('/')
+                    claimants = root_claims.get(norm_p, ())
+                    legit_owner = any(
+                        owner_idx != index
+                        and o_t0 <= m_t1
+                        and m_t0 <= o_t1
+                        and m_val == o_val
+                        for owner_idx, o_val, o_t0, o_t1 in claimants
+                    )
+                    if not legit_owner:
+                        unclaimed.append(p)
+                unclaimed = sorted(dict.fromkeys(unclaimed))
                 if unclaimed:
                     results[index]['changed_files'] = sorted(set(results[index].get('changed_files') or ()) | set(unclaimed))
                     results[index]['scope_violations'] = sorted(set(results[index].get('scope_violations') or ()) | set(unclaimed))
@@ -3451,7 +4051,25 @@ def cmd_batch(args):
             if not results[index]['succeeded'] and stream['kind'] in ('code', 'gate'):
                 target = Path(stream['target']).resolve()
                 failed_roots.add(target if target.is_dir() else target.parent)
-    out_payload = {'status': 'ok' if all(s['succeeded'] for s in results) else 'partial', 'streams': results}
+    total_headless_streams = len(results)
+    succeeded_count = sum(1 for s in results if s.get('succeeded'))
+    failed_count = total_headless_streams - succeeded_count
+    all_failed = bool(total_headless_streams > 0 and succeeded_count == 0)
+    if total_headless_streams > 0 and succeeded_count == total_headless_streams:
+        delivery_outcome = 'ok'
+    elif all_failed:
+        delivery_outcome = 'failed'
+    else:
+        delivery_outcome = 'partial'
+    out_payload = {
+        'status': 'ok' if all(s['succeeded'] for s in results) else 'partial',
+        'delivery_outcome': delivery_outcome,
+        'succeeded_count': succeeded_count,
+        'failed_count': failed_count,
+        'total_headless_streams': total_headless_streams,
+        'all_failed': all_failed,
+        'streams': results,
+    }
     if native_streams:
         out_payload['skipped_native_streams'] = [
             {
@@ -3476,6 +4094,52 @@ def _positive_arg(raw):
 def _unredact_local_path(raw):
     text = str(raw or '').replace('<HOME>', str(Path.home())).replace('<TEMP>', tempfile.gettempdir())
     return Path(text) if text else Path()
+
+
+def _normalize_file_line_ranges(raw_ranges, root_path=None, *, fold=False):
+    """规范化文件行段映射，用于续接票据精确匹配与透传。"""
+    if not isinstance(raw_ranges, dict):
+        return {}
+    out = {}
+    for rk, rv in raw_ranges.items():
+        if not (isinstance(rv, (list, tuple)) and len(rv) == 2):
+            continue
+        s_raw, e_raw = rv[0], rv[1]
+        if isinstance(s_raw, bool) or isinstance(e_raw, bool):
+            continue
+        try:
+            ls, le = int(s_raw), int(e_raw)
+        except (TypeError, ValueError):
+            continue
+        if ls <= 0 or le < ls:
+            continue
+        key_str = str(rk or '').strip()
+        if not key_str:
+            continue
+        if root_path is not None:
+            try:
+                norm_k = _normalize_rel_file(key_str, root_path)
+            except HarnessError:
+                norm_k = key_str.replace('\\', '/').lstrip('./')
+        else:
+            norm_k = key_str.replace('\\', '/').lstrip('./')
+        out[norm_k.casefold() if fold else norm_k] = (ls, le)
+    return out
+
+
+def _infer_followup_kind(source, previous):
+    for candidate in (previous.get('kind'), source.get('kind')):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip().lower()
+    if (
+        'side' in previous
+        or 'shard_id' in previous
+        or 'completed_units' in source
+        or 'consensus_findings' in source
+        or previous.get('agent_type') == 'readonly-auditor'
+    ):
+        return 'audit'
+    return 'task'
 
 
 def cmd_followup(args):
@@ -3511,12 +4175,31 @@ def cmd_followup(args):
         raise HarnessError('回执缺少有效的原工作目录、引擎或读写属性')
     root = root.resolve()
     scopes = _scope_patterns(previous.get('write_scope', source.get('write_scope', [])))
+    cli_followup_refs = getattr(args, 'ref_files', None) or []
+    if cli_followup_refs:
+        followup_ref_files = _validate_ref_files(cli_followup_refs, target_dir=root, unredact=False)
+    else:
+        raw_prev_refs = previous.get('ref_files') or source.get('ref_files') or []
+        followup_ref_files = _validate_ref_files(raw_prev_refs, target_dir=root, unredact=True) if raw_prev_refs else []
     prev_model = (
         previous.get('model')
         or previous.get('actual_model')
         or previous.get('model_requested_to_cli')
         or source.get('model')
     )
+    raw_line_ranges = previous.get('file_line_ranges')
+    if not isinstance(raw_line_ranges, dict):
+        raw_line_ranges = source.get('file_line_ranges') if isinstance(source.get('file_line_ranges'), dict) else None
+    prev_line_ranges = (
+        {
+            str(k): list(v)
+            for k, v in raw_line_ranges.items()
+            if isinstance(v, (list, tuple)) and len(v) == 2
+        }
+        if isinstance(raw_line_ranges, dict) else None
+    ) or None
+    fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
+    prev_norm_ranges = _normalize_file_line_ranges(prev_line_ranges, root, fold=fold)
     ticket = getattr(args, '_approved_ticket', None)
     if ticket:
         prev_prefix, prev_spec_model = _engine_parts(engine)
@@ -3550,11 +4233,16 @@ def cmd_followup(args):
             st_iso, _ = _effective_isolation(
                 st_prefix, s.get('isolation', ''), clean_room=bool(s.get('clean_room', False)),
             )
-            return st_iso == prev_iso
+            if st_iso != prev_iso:
+                return False
+            st_norm_ranges = _normalize_file_line_ranges(s.get('file_line_ranges'), root, fold=fold)
+            if st_norm_ranges != prev_norm_ranges:
+                return False
+            return _resolve_ref_files(None, s, target_dir=root) == followup_ref_files
 
         matched = [s for s in ticket['streams'] if _followup_stream_matches(s)]
         if not matched:
-            raise HarnessError('续接目标、引擎、模型、隔离模式、读写范围或超时与获批票据不一致', 'ticket_invalid')
+            raise HarnessError('续接目标、引擎、模型、隔离模式、参考文件、行段范围、读写范围或超时与获批票据不一致', 'ticket_invalid')
     prompt = ('续接原会话，保持其工作目录和输入范围。' +
               ('仅作只读核对。' if readonly else f'允许写入范围 {scopes}。') +
               '\n' + _task_text(args) + '\n按给定 JSON Schema 返回结果。')
@@ -3568,7 +4256,20 @@ def cmd_followup(args):
         followup_tier = str(_headless_tunables().get('followup_default_effort') or 'medium').strip().lower()
     else:
         followup_tier = previous.get('tier')
-    invocation, payload = {}, {'target': str(root), 'engine': engine, 'model': prev_model, 'readonly': readonly}
+    followup_kind = _infer_followup_kind(source, previous)
+    followup_schema = AUDIT_JSON_SCHEMA if followup_kind == 'audit' else TASK_JSON_SCHEMA
+    prev_files = previous.get('files') if previous.get('files') is not None else previous.get('planned_files')
+    invocation, payload = {}, {
+        'target': str(root),
+        'engine': engine,
+        'model': prev_model,
+        'readonly': readonly,
+        'kind': followup_kind,
+    }
+    if prev_line_ranges:
+        payload['file_line_ranges'] = prev_line_ranges
+    if followup_ref_files:
+        payload['ref_files'] = list(followup_ref_files)
     if args.dry_run:
         return _dispatch_print(args, {**payload, 'status': 'ok', 'dry_run': True, 'followup_tier': followup_tier,
                                       'changed_files': [], 'scope_violations': [], 'scope_verified': True, 'invocation': invocation})
@@ -3582,22 +4283,35 @@ def cmd_followup(args):
     )
     raw_session_plan_dir = str(previous.get('session_plan_dir') or '').strip()
     state = args.plan_dir or (str(_unredact_local_path(raw_session_plan_dir)) if raw_session_plan_dir else '')
+    default_agent = 'readonly-auditor' if followup_kind == 'audit' else 'readonly-collaborator'
+    extra_followup_kw = {}
+    if prev_line_ranges:
+        extra_followup_kw['file_line_ranges'] = prev_line_ranges
+    if followup_ref_files:
+        extra_followup_kw['ref_files'] = followup_ref_files
     try:
-        payload['result'] = invoke_engine(engine, root, prompt, backends, TASK_JSON_SCHEMA, readonly, args.timeout,
-                                          previous.get('agent_type', 'readonly-collaborator'), previous.get('files'),
+        payload['result'] = invoke_engine(engine, root, prompt, backends, followup_schema, readonly, args.timeout,
+                                          previous.get('agent_type') or default_agent, prev_files,
                                           followup_tier, retry_quota=args.retry_quota, receipt=invocation,
                                           clean_room=bool(previous.get('clean_room', False)),
                                           isolation=previous.get('isolation', ''),
                                           resume=previous, plan_dir=state, write_scope=scopes, inline_readonly=False,
-                                          caller=getattr(args, 'caller', None))
+                                          caller=getattr(args, 'caller', None), **extra_followup_kw)
         payload['status'] = 'ok'
     except HarnessError as exc:
         payload.update(status=exc.status, error=str(exc), **exc.details)
     if invocation.get('actual_model') or invocation.get('model_requested_to_cli'):
         payload['model'] = invocation.get('actual_model') or invocation.get('model_requested_to_cli')
     scope = _safe_changes_report(before, root, scopes, readonly, ignore_dirs=ignored, ignore_patterns=patterns)
-    if invocation.get('staged_scope'):
-        scope = _merge_staged_scope_report(scope, invocation.pop('staged_scope'))
+    staged_declared = bool(readonly and invocation.get('staged_readonly_workspace'))
+    staged_scope = invocation.pop('staged_scope', None)
+    if isinstance(staged_scope, dict):
+        scope = _merge_staged_scope_report(scope, staged_scope)
+    elif staged_declared:
+        scope = dict(scope)
+        scope['scope_verified'] = False
+        scope['scope_check'] = 'staged_scope_missing'
+        scope.setdefault('scope_error', '已声明暂存只读工作区但缺少 staged_scope 核验报告')
     if scope['scope_violations'] or not scope['scope_verified']:
         payload['status'] = 'scope_violation' if scope['scope_violations'] else 'failed'
     return _dispatch_print(args, {**payload, **scope, 'invocation': invocation})
@@ -3726,6 +4440,11 @@ def build_arg_parser():
     for command in (task, plan, batch):
         command.add_argument('--files', action='append', default=[])
         command.add_argument('--negative-scope-file', action='append', default=[])
+    for command in (task, audit, gate, plan, batch, followup):
+        command.add_argument(
+            '--ref-files', action='append', default=[],
+            help='可选工作区外只读参考文件绝对路径（可重复传入；启动前校验存在且非符号链接）',
+        )
     for command in (gate, task, followup):
         group = command.add_mutually_exclusive_group(required=True)
         group.add_argument('--task')
@@ -3810,5 +4529,8 @@ def main():
         err_payload = {'status': 'failed', 'error': str(exc), 'caller': resolve_caller(args.caller)}
         code = _print(_redact_public(err_payload) if getattr(args, 'redact', False) else err_payload)
     sys.exit(code)
+
+
+_facade.wrap_module_functions(globals())
 
 

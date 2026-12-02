@@ -29,6 +29,8 @@ if str(_HOOKS_DIR_SELF) not in sys.path:
     sys.path.insert(0, str(_HOOKS_DIR_SELF))
 from _lib import fs_safety as _fs_safety
 from _lib import adaptive_policy as _adaptive_policy
+from _lib import uguard_core as _uguard_core
+from _lib import transcript_adapter as _transcript_adapter
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 MAX_HOOK_INPUT_CHARS = 8 * 1024 * 1024
@@ -190,32 +192,8 @@ def _valid_profile_schema_version(parsed: Any, *, allow_omitted: bool = True) ->
 
 
 def deep_merge_profile_overlay(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
-    """合并本机私有覆盖层 fleet_profile.local.json：仅做受控键值覆写，禁止覆盖核心结构化 schema_version 或放宽 hook_safety 安全硬下限。"""
-    import math
-    merged: Dict[str, Any] = dict(base)
-    for k, v in overlay.items():
-        if k == "schema_version":
-            continue
-        if k == "hook_safety" and isinstance(merged.get(k), dict):
-            if not isinstance(v, dict):
-                continue
-            sub = deep_merge_profile_overlay(merged[k], v)
-            # 遵循公理边界“只能收紧、禁止覆盖放宽安全上限”
-            base_hs = base.get("hook_safety") if isinstance(base.get("hook_safety"), dict) else {}
-            for bound_k, floor_val in (("wall_timeout_sec", 3), ("max_rss_mib", 256)):
-                if bound_k in base_hs:
-                    bv, mv = base_hs.get(bound_k), sub.get(bound_k)
-                    if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)):
-                        if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(float(mv)) and float(mv) > 0:
-                            sub[bound_k] = max(floor_val, min(bv, mv))
-                        else:
-                            sub[bound_k] = bv
-            merged[k] = sub
-        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
-            merged[k] = deep_merge_profile_overlay(merged[k], v)
-        else:
-            merged[k] = v
-    return merged
+    """合并本机私有覆盖层 fleet_profile.local.json：委托 uguard_core，禁止覆盖 schema_version 或放宽 hook_safety 安全硬下限。"""
+    return _uguard_core.merge_profile_overlay(base, overlay, clamp_safety=True)
 
 
 def _resolve_local_overlay_path(profile_path: Path) -> Optional[Path]:
@@ -243,15 +221,15 @@ def load_fleet_profile(anchor_dir: Optional[Path] = None) -> Dict[str, Any]:
                 cache_key: Any = ("override_file", str(cand), st.st_mtime_ns, st.st_size, local_sig)
                 if _FLEET_PROFILE_CACHE.get("key") == cache_key:
                     return _FLEET_PROFILE_CACHE["data"]
-                parsed = json.loads(cand.read_text(encoding="utf-8-sig"))
-                if _valid_profile_schema_version(parsed, allow_omitted=True):
-                    if local_path is not None:
-                        try:
-                            ov = json.loads(local_path.read_text(encoding="utf-8-sig"))
-                            if isinstance(ov, dict):
-                                parsed = deep_merge_profile_overlay(parsed, ov)
-                        except (OSError, UnicodeError, ValueError, RecursionError):
-                            pass
+                parsed = _uguard_core.try_load_profile_with_local(
+                    cand,
+                    require_base_schema_version=False,
+                    clamp_safety=True,
+                    local_path=local_path,
+                    allow_sibling_local=False,
+                    link_check=_is_reparse_or_link,
+                )
+                if parsed is not None:
                     _FLEET_PROFILE_CACHE["key"] = cache_key
                     _FLEET_PROFILE_CACHE["version"] = int(_FLEET_PROFILE_CACHE.get("version", 0)) + 1
                     _FLEET_PROFILE_CACHE["data"] = parsed
@@ -284,15 +262,15 @@ def load_fleet_profile(anchor_dir: Optional[Path] = None) -> Dict[str, Any]:
             cache_key = ("file", str(cand), st.st_mtime_ns, st.st_size, local_sig)
             if _FLEET_PROFILE_CACHE.get("key") == cache_key:
                 return _FLEET_PROFILE_CACHE["data"]
-            parsed = json.loads(cand.read_text(encoding="utf-8-sig"))
-            if _valid_profile_schema_version(parsed, allow_omitted=False):
-                if local_path is not None:
-                    try:
-                        ov = json.loads(local_path.read_text(encoding="utf-8-sig"))
-                        if isinstance(ov, dict):
-                            parsed = deep_merge_profile_overlay(parsed, ov)
-                    except (OSError, UnicodeError, ValueError, RecursionError):
-                        pass
+            parsed = _uguard_core.try_load_profile_with_local(
+                cand,
+                require_base_schema_version=True,
+                clamp_safety=True,
+                local_path=local_path,
+                allow_sibling_local=False,
+                link_check=_is_reparse_or_link,
+            )
+            if parsed is not None:
                 _FLEET_PROFILE_CACHE["key"] = cache_key
                 _FLEET_PROFILE_CACHE["version"] = int(_FLEET_PROFILE_CACHE.get("version", 0)) + 1
                 _FLEET_PROFILE_CACHE["data"] = parsed
@@ -331,14 +309,7 @@ def get_runtime_tunables(section: str = "", anchor_dir: Optional[Path] = None) -
     return sub if isinstance(sub, dict) else {}
 
 
-def _coerce_pos_int(raw: Any, fallback: int, minimum: int = 1) -> int:
-    if isinstance(raw, bool):
-        return fallback
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return fallback
-    return val if val >= minimum else fallback
+_coerce_pos_int = _uguard_core.coerce_pos_int
 
 
 def _coerce_ratio(raw: Any, fallback: float, low: float = 0.20, high: float = 0.85) -> float:
@@ -2366,11 +2337,7 @@ def strip_win_extended_prefix(path_str: str) -> str:
 
 
 def _canonical_path_key(p: Path) -> str:
-    try:
-        s = str(p.resolve())
-    except (OSError, RuntimeError, ValueError):
-        s = os.path.abspath(str(p))
-    return s.casefold() if os.name == "nt" else s
+    return _transcript_adapter.canonical_path_key(p)
 
 
 read_bounded_first_line = _fs_safety.read_bounded_first_line
@@ -2553,9 +2520,16 @@ def _extract_codex_record(
         return None, None
 
     content = payload.get("content")
+    if content is None:
+        return None, None
     meta_pass = payload.get("internal_chat_message_metadata_passthrough")
     raw_meta_items = meta_pass.get("content_item_metadata") if isinstance(meta_pass, dict) else None
-    blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        blocks = content
+    elif isinstance(content, dict):
+        blocks = [content]
+    else:
+        blocks = [{"type": "text", "text": content}]
     origins = ["unknown"] * len(blocks)
     if isinstance(raw_meta_items, list) and len(raw_meta_items) == len(blocks):
         for index, item in enumerate(raw_meta_items):
@@ -2686,21 +2660,7 @@ def _parse_codex_json_maybe(raw: Any) -> Any:
 
 
 def _codex_output_to_text(raw: Any) -> str:
-    if isinstance(raw, str):
-        return raw.strip()
-    if isinstance(raw, list):
-        parts: List[str] = []
-        for item in raw:
-            if isinstance(item, str) and item.strip():
-                parts.append(item.strip())
-            elif isinstance(item, dict):
-                for key in ("text", "output_text", "content"):
-                    val = item.get(key)
-                    if isinstance(val, str) and val.strip():
-                        parts.append(val.strip())
-                        break
-        return "\n".join(parts).strip()
-    return ""
+    return _transcript_adapter.normalize_text_content(raw, include_dict=False)
 
 
 def _resolve_codex_subagent_log(agent_id: str, rollouts: List[Path], main_keys: Set[str]) -> str:
@@ -2853,6 +2813,7 @@ def extract_codex_session_words(
             "issues": issues or ["未找到可读的 Codex 会话分段"],
             "complete": False,
             "provenance_corrected": False,
+            "unrecorded_source_error": False,
         }
 
     codex_root: Optional[Path] = None
@@ -2882,12 +2843,17 @@ def extract_codex_session_words(
     codex_head_ratio = float(codex_policy["subagent_head_ratio"])
     harness = _HarnessArchiveCollector(segments[0], codex_policy)
     global_step_counter = 0
+    unrecorded_source_error = False
 
     for seg_path in segments:
         harness.path = seg_path
         digest = hashlib.sha256()
         offset = 0
         bad_lines = 0
+        seg_start_records = len(records)
+        seg_start_prov = provenance_corrected
+        seg_start_sub = len(raw_subagent_returns)
+        seg_start_asst = len(raw_codex_assistant)
 
         try:
             with open(seg_path, "rb") as f:
@@ -3045,6 +3011,14 @@ def extract_codex_session_words(
             )
         except OSError as exc:
             issues.append(f"读取分段失败 ({seg_path.name}): {exc}")
+            if (
+                offset > 0
+                or len(records) != seg_start_records
+                or provenance_corrected != seg_start_prov
+                or len(raw_subagent_returns) != seg_start_sub
+                or len(raw_codex_assistant) != seg_start_asst
+            ):
+                unrecorded_source_error = True
 
     rendered = [_codex_word_from_record(record) for record in records]
     words = [word for word in rendered if word is not None]
@@ -3073,7 +3047,184 @@ def extract_codex_session_words(
         "issues": issues,
         "complete": len(issues) == 0,
         "provenance_corrected": provenance_corrected,
+        "unrecorded_source_error": unrecorded_source_error,
     }
+
+
+def _publication_intent_path(md_path: Path, sid: str) -> Path:
+    """返回两步发布的预写意图记录路径（与 .lock 同级隐藏点文件，成功提交清单后立即清除）。"""
+    return md_path.parent / f".{sid}.pub_intent.json"
+
+
+def _validate_publication_manifest(
+    manifest: Any,
+    md_path: Path,
+    sid: str,
+    archive_format: str,
+    *,
+    allow_legacy: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """校验归档清单或预写意图记录的完整结构，返回 (manifest, is_legacy)。"""
+    if not isinstance(manifest, dict):
+        return None, False
+    sources = manifest.get("sources")
+    count = manifest.get("count")
+    last_time = manifest.get("last_time")
+    manifest_format = manifest.get("format")
+    legacy = bool(allow_legacy and archive_format == CODEX_ARCHIVE_FORMAT and manifest_format == CODEX_LEGACY_ARCHIVE_FORMAT)
+    complete = manifest.get("complete")
+    generation = manifest.get("generation", 0)
+    if (
+        (manifest_format != archive_format and not legacy)
+        or manifest.get("id") != sid
+        or manifest.get("file") != str(md_path)
+        or not isinstance(manifest.get("sha256"), str)
+        or not SHA256_RE.fullmatch(manifest["sha256"])
+        or type(count) is not int or count < 0
+        or (last_time is not None and not isinstance(last_time, str))
+        or (not legacy and type(complete) is not bool)
+        or type(generation) is not int or generation < 0
+        or not isinstance(sources, list) or not sources
+    ):
+        return None, False
+    for source in sources:
+        if (
+            not isinstance(source, dict)
+            or not isinstance(source.get("path"), str) or not source["path"]
+            or not isinstance(source.get("sha256"), str) or not SHA256_RE.fullmatch(source["sha256"])
+            or type(source.get("complete_offset")) is not int or type(source.get("observed_size")) is not int
+            or source["complete_offset"] < 0 or source["observed_size"] < 0
+            or source["complete_offset"] > source["observed_size"]
+            or (not legacy and complete and source["complete_offset"] != source["observed_size"])
+            or (legacy and source["complete_offset"] == 0)
+        ):
+            return None, False
+    return manifest, legacy
+
+
+def _write_publication_intent(intent_path: Path, manifest: Dict[str, Any]) -> None:
+    """在写新正文前落盘预写发布意图（走底层 atomic_write_bytes，避免干扰清单写入原子性）。"""
+    payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _fs_safety.atomic_write_bytes(intent_path, payload, link_check=_is_reparse_or_link)
+
+
+def _clear_publication_intent(intent_path: Path) -> None:
+    if not _is_reparse_or_link(intent_path):
+        with contextlib.suppress(OSError):
+            intent_path.unlink(missing_ok=True)
+
+
+def _read_publication_intent(
+    md_path: Path, sid: str, archive_format: str, body_sha: str
+) -> Optional[Dict[str, Any]]:
+    """读取并校验与磁盘现有正文 SHA-256 精确一致的未决预写意图。"""
+    intent_path = _publication_intent_path(md_path, sid)
+    if _is_reparse_or_link(intent_path) or not intent_path.is_file():
+        return None
+    try:
+        raw = json.loads(intent_path.read_text(encoding="utf-8-sig"))
+    except (ValueError, OSError, RecursionError):
+        return None
+    validated, _ = _validate_publication_manifest(raw, md_path, sid, archive_format, allow_legacy=False)
+    if validated is None or validated.get("sha256") != body_sha:
+        return None
+    return validated
+
+
+def _strip_subagent_appendix_for_prefix_check(body_text: str) -> Optional[str]:
+    """仅对无缺口标准归档正文剥离末尾子代理附录与摘要数行，用于无意图旧中断盘面的前缀证明。"""
+    if "- 归档状态：存在缺口，未核实完整性" in body_text:
+        return None
+    marker = "\n## 附：最近子代理返回摘要（"
+    cut = body_text.rfind(marker)
+    if cut == -1:
+        return None
+    head = body_text[:cut]
+    lines = head.splitlines()
+    filtered: List[str] = []
+    removed_meta = False
+    for line in lines:
+        if not removed_meta and line.startswith("- **最近子代理返回摘要数**: "):
+            removed_meta = True
+            continue
+        filtered.append(line)
+    if not removed_meta:
+        return None
+    return "\n".join(filtered) + "\n"
+
+
+def _body_matches_words_prefix(
+    sid: str,
+    body_bytes: bytes,
+    body_sha: str,
+    words: List[Dict[str, Any]],
+    min_count: int,
+    *,
+    subagent_returns: Optional[List[Dict[str, Any]]] = None,
+    policy: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    当磁盘存在合法现役格式旧清单与不匹配正文但无预写意图时（如升级前中断残留），
+    仅当旧正文严格等价于本次完整重建前 k 条原话的确定性输出时，才证明其未含本次漏读记录。
+    """
+    if not body_bytes or not body_sha:
+        return False
+    try:
+        body_text = body_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if "- 归档状态：存在缺口，未核实完整性" in body_text:
+        return False
+    total = len(words)
+    low = max(0, min(int(min_count), total))
+    # 优先从正文头部提取累计轮数直击精确 k，再补充首尾有界候选
+    candidates: List[int] = []
+    cnt_match = re.search(r"^- \*\*累计指令轮数\*\*:\s*(\d+)\s*$", body_text[:4096], re.M)
+    if cnt_match:
+        declared_k = int(cnt_match.group(1))
+        if low <= declared_k <= total:
+            candidates.append(declared_k)
+    for k in range(total, max(low - 1, total - 32), -1):
+        if k not in candidates:
+            candidates.append(k)
+    for k in range(low, min(total + 1, low + 16)):
+        if k not in candidates:
+            candidates.append(k)
+
+    stripped_body = _strip_subagent_appendix_for_prefix_check(body_text)
+    for k in candidates:
+        prefix_words = words[:k]
+        rendered_no_sub = format_user_words_markdown(
+            sid, prefix_words, None, subagent_returns=None, policy=policy
+        )
+        if hashlib.sha256(rendered_no_sub.encode("utf-8")).hexdigest() == body_sha:
+            return True
+        if subagent_returns:
+            rendered_with_sub = format_user_words_markdown(
+                sid, prefix_words, None, subagent_returns=subagent_returns, policy=policy
+            )
+            if hashlib.sha256(rendered_with_sub.encode("utf-8")).hexdigest() == body_sha:
+                return True
+        if stripped_body is not None and rendered_no_sub == stripped_body:
+            return True
+    return False
+
+
+_INTERNAL_PUBLICATION_KEYS = (
+    "body_sha256",
+    "_body_bytes",
+    "previous_manifest_sources",
+    "previous_manifest_count",
+    "previous_manifest_complete",
+    "manifest_format_valid",
+    "legacy_hash_mismatch",
+    "pending_intent_sources",
+    "pending_intent_generation",
+    "pending_intent_complete",
+    "pending_intent_count",
+    "pending_intent_manifest",
+    "generation",
+)
 
 
 def _read_codex_publication(md_path: Path, meta_path: Path, sid: str,
@@ -3082,61 +3233,93 @@ def _read_codex_publication(md_path: Path, meta_path: Path, sid: str,
         "file": str(md_path), "available": False, "manifest_verified": False, "verified": False,
         "preserved": False, "count": None, "last_time": None, "sources": [],
     }
+
+    def _attach_previous_manifest_sources() -> None:
+        if _is_reparse_or_link(meta_path) or not meta_path.is_file():
+            return
+        try:
+            raw_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        except (ValueError, OSError, RecursionError):
+            return
+        prev_manifest, prev_legacy = _validate_publication_manifest(raw_meta, md_path, sid, archive_format)
+        if prev_manifest is not None:
+            saved.update(
+                previous_manifest_sources=prev_manifest["sources"],
+                previous_manifest_count=prev_manifest["count"],
+                previous_manifest_complete=bool(prev_manifest.get("complete")),
+                manifest_format_valid=not prev_legacy,
+                generation=int(prev_manifest.get("generation", 0) or 0),
+            )
+
+    if _is_reparse_or_link(md_path):
+        saved["existing_unreadable"] = True
+        saved["issue"] = "归档正文路径不得为符号链接或重解析点"
+        _attach_previous_manifest_sources()
+        return saved
     try:
         body = md_path.read_bytes()
         saved["body_sha256"] = hashlib.sha256(body).hexdigest()
+        saved["_body_bytes"] = body
         body.decode("utf-8")
     except FileNotFoundError:
         if meta_path.is_file():
             saved["issue"] = "校验清单存在，归档正文缺失"
+            _attach_previous_manifest_sources()
         return saved
     except (OSError, UnicodeDecodeError):
+        saved["existing_unreadable"] = True
         saved["issue"] = "归档正文无法读取"
+        _attach_previous_manifest_sources()
         return saved
 
     saved["available"] = True
     digest = saved["body_sha256"]
+    pending_intent = _read_publication_intent(md_path, sid, archive_format, digest)
+    if pending_intent is not None:
+        saved.update(
+            pending_intent_sources=pending_intent["sources"],
+            pending_intent_generation=int(pending_intent.get("generation", 0) or 0),
+            pending_intent_complete=bool(pending_intent.get("complete", False)),
+            pending_intent_count=int(pending_intent.get("count", 0)),
+            pending_intent_manifest=pending_intent,
+        )
+
     try:
-        manifest = json.loads(meta_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(manifest, dict):
-            raise ValueError
-        sources = manifest.get("sources")
-        count = manifest.get("count")
-        last_time = manifest.get("last_time")
-        manifest_format = manifest.get("format")
-        legacy = archive_format == CODEX_ARCHIVE_FORMAT and manifest_format == CODEX_LEGACY_ARCHIVE_FORMAT
-        complete = manifest.get("complete")
-        if (
-            (manifest_format != archive_format and not legacy) or manifest.get("id") != sid
-            or manifest.get("file") != str(md_path) or not isinstance(manifest.get("sha256"), str)
-            or not SHA256_RE.fullmatch(manifest["sha256"])
-            or type(count) is not int or count < 0
-            or (last_time is not None and not isinstance(last_time, str))
-            or (not legacy and type(complete) is not bool)
-            or not isinstance(sources, list) or not sources
-        ):
-            raise ValueError
-        for source in sources:
-            if (
-                not isinstance(source, dict) or not isinstance(source.get("path"), str) or not source["path"]
-                or not isinstance(source.get("sha256"), str) or not SHA256_RE.fullmatch(source["sha256"])
-                or type(source.get("complete_offset")) is not int or type(source.get("observed_size")) is not int
-                or source["complete_offset"] < 0 or source["observed_size"] < 0
-                or source["complete_offset"] > source["observed_size"]
-                or (not legacy and complete and source["complete_offset"] != source["observed_size"])
-                or (legacy and source["complete_offset"] == 0)
-            ):
-                raise ValueError
+        manifest_raw = json.loads(meta_path.read_text(encoding="utf-8-sig"))
     except (ValueError, OSError, RecursionError):
         saved["issue"] = "校验清单格式无效或无法读取，归档完整性未验证"
         return saved
+    manifest, legacy = _validate_publication_manifest(manifest_raw, md_path, sid, archive_format)
+    if manifest is None:
+        saved["issue"] = "校验清单格式无效或无法读取，归档完整性未验证"
+        return saved
+
+    sources = manifest["sources"]
+    count = manifest["count"]
+    last_time = manifest.get("last_time")
+    complete = manifest.get("complete")
+    generation = int(manifest.get("generation", 0) or 0)
     if manifest["sha256"] != digest:
-        saved.update(issue="归档正文哈希与校验清单不匹配", previous_manifest_sources=sources)
+        saved.update(
+            issue="归档正文哈希与校验清单不匹配",
+            previous_manifest_sources=sources,
+            previous_manifest_count=count,
+            previous_manifest_complete=bool(complete),
+            manifest_format_valid=not legacy,
+            generation=generation,
+        )
         if legacy:
             saved["legacy_hash_mismatch"] = True
         return saved
-    saved.update(manifest_verified=True, verified=not legacy and complete is True, count=count, last_time=last_time,
-                 sources=sources, sha256=digest)
+    saved.update(
+        manifest_verified=True,
+        verified=not legacy and complete is True,
+        count=count,
+        last_time=last_time,
+        sources=sources,
+        sha256=digest,
+        generation=generation,
+    )
     if legacy:
         saved.update(legacy_manifest=True, issue="旧版归档正文哈希与清单一致，记录完整性未验证")
     elif not complete:
@@ -3181,7 +3364,205 @@ def _missing_codex_source_coverage(previous: List[Dict[str, Any]], current: List
                 break
         else:
             missing.append(old["path"])
-    return missing
+    return list(dict.fromkeys(missing))
+
+
+def _publish_verified_archive_locked(
+    md_path: Path,
+    meta_path: Path,
+    sid: str,
+    archive_format: str,
+    previous: Dict[str, Any],
+    words: List[Dict[str, Any]],
+    subagent_returns: List[Dict[str, Any]],
+    issues: List[str],
+    sources: List[Dict[str, Any]],
+    complete: bool,
+    *,
+    can_publish_source: bool,
+    provenance_corrected: bool,
+    missing_prefix_msg: str,
+    policy: Dict[str, Any],
+    unrecorded_source_error: bool = False,
+) -> Tuple[bool, Dict[str, Any]]:
+    """
+    Codex / Claude 共用的原子归档发布与中断恢复事务（须在 session_state_lock 内调用）：
+    - 同时校验旧清单来源与未决预写意图来源的字节前缀覆盖；
+    - 支持通过预写意图（或合法旧清单 + 确定性前缀证明）原子恢复两步写盘中断，消除永久 unresolved_body 死锁；
+    - 严守“无法证明覆盖现有正文或来源未完整记账时绝不静默覆写”的防丢原话不变量。
+    """
+    existing_unreadable = bool(previous.get("existing_unreadable"))
+    recorded_source_keys = {
+        _canonical_path_key(Path(item["path"]))
+        for item in sources
+        if isinstance(item, dict) and item.get("path")
+    }
+    has_untracked_word_source = any(
+        isinstance(w, dict)
+        and w.get("source_path")
+        and _canonical_path_key(Path(str(w["source_path"]))) not in recorded_source_keys
+        for w in words
+    )
+    if unrecorded_source_error or has_untracked_word_source:
+        complete = False
+    effective_can_publish = bool(
+        can_publish_source
+        and sources
+        and not unrecorded_source_error
+        and not has_untracked_word_source
+        and not existing_unreadable
+    )
+
+    manifest_sources = previous.get("previous_manifest_sources") or previous.get("sources") or []
+    intent_sources = previous.get("pending_intent_sources") or []
+    missing = _missing_codex_source_coverage(list(manifest_sources) + list(intent_sources), sources)
+    if missing:
+        complete = False
+        issues.append(missing_prefix_msg + "、".join(missing))
+
+    md_text = format_user_words_markdown(
+        sid, words, issues, subagent_returns=subagent_returns, policy=policy
+    )
+    md_sha = hashlib.sha256(md_text.encode("utf-8")).hexdigest()
+    body_sha = previous.get("body_sha256")
+    legacy_mismatch = bool(previous.get("legacy_hash_mismatch"))
+
+    # WAL 前滚恢复（仅在来源覆盖完备 missing==[] 且现有正文可读时执行，绝不掩盖缺失分段）：
+    # 若磁盘 md 已精确匹配已校验的 pending_intent（上次写完 md 后、提交 meta 前崩溃，含 Codex v1->v2 升级中断），
+    # 且本轮因坏行导致 complete=False（H9a）或即将覆写为新正文 body_sha!=md_sha（H9b），
+    # 须先安全前滚提交 meta 至 pending_intent 并清除旧意图，杜绝永久 unresolved_body 与二次崩溃哈希失配死锁。
+    roll_forward_failed = False
+    pending_manifest = previous.get("pending_intent_manifest")
+    if (
+        not missing
+        and not existing_unreadable
+        and isinstance(pending_manifest, dict)
+        and not previous.get("manifest_verified")
+        and body_sha
+        and pending_manifest.get("sha256") == body_sha
+        and int(pending_manifest.get("generation", 0) or 0) >= int(previous.get("generation", 0) or 0)
+        and (not complete or body_sha != md_sha)
+    ):
+        intent_path_rf = _publication_intent_path(md_path, sid)
+        try:
+            atomic_write_json(meta_path, pending_manifest)
+            _clear_publication_intent(intent_path_rf)
+            previous = _read_codex_publication(md_path, meta_path, sid, archive_format)
+            existing_unreadable = bool(previous.get("existing_unreadable"))
+            body_sha = previous.get("body_sha256")
+            legacy_mismatch = bool(previous.get("legacy_hash_mismatch"))
+            intent_sources = previous.get("pending_intent_sources") or []
+            pending_manifest = previous.get("pending_intent_manifest")
+            if existing_unreadable:
+                effective_can_publish = False
+        except OSError as exc:
+            roll_forward_failed = True
+            complete = False
+            issues.append(f"归档未决意图前滚提交失败（{exc}）")
+
+    can_update_partial = (not existing_unreadable) and (
+        provenance_corrected or (bool(words) and (not previous["available"] or (
+            previous["manifest_verified"] and not previous["verified"] and len(words) >= previous["count"]
+        )))
+    )
+
+    exact_body_match = bool(body_sha and body_sha == md_sha and sources and not legacy_mismatch and not existing_unreadable)
+    intent_covers_all = bool(
+        body_sha
+        and not existing_unreadable
+        and not previous["manifest_verified"]
+        and isinstance(pending_manifest, dict)
+        and pending_manifest.get("sha256") == body_sha
+        and int(pending_manifest.get("generation", 0) or 0) >= int(previous.get("generation", 0) or 0)
+        and intent_sources
+        and sources
+        and not missing
+    )
+    can_recover_via_intent = intent_covers_all and (
+        complete
+        or (
+            not previous.get("pending_intent_complete")
+            and bool(words)
+            and len(words) >= int(previous.get("pending_intent_count", 0))
+        )
+    )
+    prefix_verified_recovery = False
+    if (
+        body_sha
+        and not existing_unreadable
+        and not previous["manifest_verified"]
+        and not exact_body_match
+        and not can_recover_via_intent
+        and not legacy_mismatch
+        and previous.get("manifest_format_valid")
+        and complete
+        and not missing
+        and sources
+    ):
+        prefix_verified_recovery = _body_matches_words_prefix(
+            sid,
+            previous.get("_body_bytes") or b"",
+            body_sha,
+            words,
+            int(previous.get("previous_manifest_count", 0) or 0),
+            subagent_returns=subagent_returns,
+            policy=policy,
+        )
+
+    can_restore_manifest = exact_body_match or can_recover_via_intent or prefix_verified_recovery
+    unresolved_body = bool(
+        existing_unreadable
+        or (body_sha and not previous["manifest_verified"] and not can_restore_manifest)
+    )
+    if existing_unreadable:
+        complete = False
+        issues.append("现有归档正文暂时无法读取，已保留原文件")
+    elif unresolved_body:
+        complete = False
+        issues.append("未能证明本次重建覆盖现有归档正文，已保留原正文")
+
+    if previous.get("legacy_manifest"):
+        should_publish = effective_can_publish and complete
+    else:
+        should_publish = effective_can_publish and (complete or can_update_partial or can_restore_manifest)
+
+    saved = previous
+    if not missing and not unresolved_body and should_publish and not roll_forward_failed and bool(sources):
+        prev_gen = max(
+            int(previous.get("generation", 0) or 0),
+            int(previous.get("pending_intent_generation", 0) or 0),
+        )
+        manifest = {
+            "format": archive_format,
+            "id": sid,
+            "file": str(md_path),
+            "count": len(words),
+            "last_time": words[-1]["created_at"] if words else None,
+            "sources": sources,
+            "sha256": md_sha,
+            "complete": complete,
+            "generation": prev_gen + 1,
+        }
+        intent_path = _publication_intent_path(md_path, sid)
+        try:
+            if body_sha != md_sha:
+                _write_publication_intent(intent_path, manifest)
+                atomic_write_text(md_path, md_text)
+            atomic_write_json(meta_path, manifest)
+            _clear_publication_intent(intent_path)
+        except OSError as exc:
+            complete = False
+            issues.append(f"归档发布中断（{exc}）")
+        saved = _read_codex_publication(md_path, meta_path, sid, archive_format)
+        if not saved["manifest_verified"]:
+            complete = False
+    if not complete and saved.get("verified") and saved.get("sha256") == previous.get("sha256"):
+        saved["preserved"] = True
+    if saved.get("issue"):
+        issues.append(saved["issue"])
+    for internal_key in _INTERNAL_PUBLICATION_KEYS:
+        saved.pop(internal_key, None)
+    return complete, saved
 
 
 def refresh_codex_session_archive(
@@ -3192,7 +3573,7 @@ def refresh_codex_session_archive(
     identity_error: Optional[str] = None,
     policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """串行发布原话与校验清单。发布中断时，按磁盘上实际可核验的一对文件判定。"""
+    """串行发布原话与校验清单。发布中断时，凭预写意图与来源覆盖原子恢复或安全保留原正文。"""
     sid = session_id.strip()
     if not valid_session_id(sid):
         return {"complete": False, "words": [], "subagent_returns": [], "issues": [identity_error or "无效的 session_id"],
@@ -3213,52 +3594,23 @@ def refresh_codex_session_archive(
         words = parsed["words"]
         subagent_returns = parsed.get("subagent_returns") or []
         issues = list(parsed["issues"])
-        complete = bool(parsed["complete"])
-        saved = previous
-        recorded_sources = previous.get("previous_manifest_sources") or previous["sources"]
-        missing = _missing_codex_source_coverage(recorded_sources, parsed["sources"])
-        if missing:
-            complete = False
-            issues.append("本次无法核对已有归档分段的来源覆盖：" + "、".join(missing))
-        can_update_partial = parsed["provenance_corrected"] or (bool(words) and (not previous["available"] or (
-            previous["manifest_verified"] and not previous["verified"] and len(words) >= previous["count"]
-        )))
-        md_text = format_user_words_markdown(
-            sid, words, issues, subagent_returns=subagent_returns, policy=codex_policy
+        complete, saved = _publish_verified_archive_locked(
+            md_path,
+            meta_path,
+            sid,
+            CODEX_ARCHIVE_FORMAT,
+            previous,
+            words,
+            subagent_returns,
+            issues,
+            parsed["sources"],
+            bool(parsed["complete"]),
+            can_publish_source=True,
+            provenance_corrected=bool(parsed["provenance_corrected"]),
+            missing_prefix_msg="本次无法核对已有归档分段的来源覆盖：",
+            policy=codex_policy,
+            unrecorded_source_error=bool(parsed.get("unrecorded_source_error")),
         )
-        md_sha = hashlib.sha256(md_text.encode("utf-8")).hexdigest()
-        body_sha = previous.get("body_sha256")
-        can_restore_manifest = bool(body_sha and body_sha == md_sha and parsed["sources"])
-        if previous.get("legacy_hash_mismatch"):
-            can_restore_manifest = False
-        unresolved_body = bool(body_sha and not previous["manifest_verified"] and not can_restore_manifest)
-        if unresolved_body:
-            complete = False
-            issues.append("未能证明本次重建覆盖现有归档正文，已保留原正文")
-        if previous.get("legacy_manifest"):
-            should_publish = complete
-        else:
-            should_publish = complete or can_update_partial or can_restore_manifest
-        if not missing and not unresolved_body and should_publish:
-            try:
-                manifest = {
-                    "format": CODEX_ARCHIVE_FORMAT, "id": sid, "file": str(md_path), "count": len(words),
-                    "last_time": words[-1]["created_at"] if words else None, "sources": parsed["sources"],
-                    "sha256": md_sha, "complete": complete,
-                }
-                if body_sha != md_sha:
-                    atomic_write_text(md_path, md_text)
-                atomic_write_json(meta_path, manifest)
-            except OSError as exc:
-                complete = False
-                issues.append(f"归档发布中断（{exc}）")
-            saved = _read_codex_publication(md_path, meta_path, sid)
-            if not saved["manifest_verified"]:
-                complete = False
-        if not complete and saved["verified"] and saved.get("sha256") == previous.get("sha256"):
-            saved["preserved"] = True
-        if saved.get("issue"):
-            issues.append(saved["issue"])
 
         assistant_window = parsed.get("assistant_window") or select_compaction_window_assistant_replies([], [])
         assistant_archive_file = ""
@@ -3269,9 +3621,6 @@ def refresh_codex_session_archive(
                     assistant_archive_file = str(saved_asst)
             except OSError:
                 pass
-    saved.pop("body_sha256", None)
-    saved.pop("previous_manifest_sources", None)
-    saved.pop("legacy_hash_mismatch", None)
     return {
         "complete": complete,
         "words": words,
@@ -3294,8 +3643,12 @@ CLAUDE_INJECTED_TAG_RE = re.compile(
 )
 
 
-def claude_hook_session(payload: Dict[str, Any]) -> Tuple[str, Optional[Path], str, bool]:
-    """定位显式主轨迹；子代理支线与无头子任务返回 skip=True，未传路径时仅查 projects 下同 ID 主会话。"""
+def claude_hook_session(
+    payload: Dict[str, Any],
+    *,
+    require_session_anchor: bool = False,
+) -> Tuple[str, Optional[Path], str, bool]:
+    """定位并核验显式或主目录 Claude 轨迹的 sessionId 绑定；子代理与无头子任务返回 skip=True。"""
     sid = str(payload.get("session_id") or "").strip()
     if os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0"):
         return sid, None, "", True
@@ -3308,14 +3661,27 @@ def claude_hook_session(payload: Dict[str, Any]) -> Tuple[str, Optional[Path], s
         path = Path(raw).expanduser()
         if any(part.lower() == "subagents" for part in path.parts):
             return sid, None, "", True
+        if _is_reparse_or_link(path):
+            return sid, None, "Claude 轨迹路径不得为符号链接或重解析点", False
         if path.is_file():
+            ok, err = _transcript_adapter.verify_claude_transcript_session(
+                path, sid, require_session_anchor=require_session_anchor
+            )
+            if not ok:
+                return sid, None, err, False
             return sid, path, "", False
     else:
         home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
         candidates = list((home / "projects").glob(f"*/{sid}.jsonl"))
-        candidates = [path for path in candidates if path.is_file()]
+        candidates = [path for path in candidates if not _is_reparse_or_link(path) and path.is_file()]
         if candidates:
-            return sid, max(candidates, key=lambda path: path.stat().st_mtime_ns), "", False
+            latest = max(candidates, key=lambda path: path.stat().st_mtime_ns)
+            ok, err = _transcript_adapter.verify_claude_transcript_session(
+                latest, sid, require_session_anchor=True
+            )
+            if not ok:
+                return sid, None, err, False
+            return sid, latest, "", False
     return sid, None, "未找到 Claude 会话轨迹文件", False
 
 
@@ -3578,8 +3944,10 @@ def extract_claude_user_words(
     transcript_path: Path,
     *,
     policy: Optional[Dict[str, Any]] = None,
+    expected_session_id: Optional[str] = None,
+    require_session_anchor: bool = True,
 ) -> Dict[str, Any]:
-    """逐行严格解码并记录读取缺口；合并排队输入并提取最近子代理返回摘要。"""
+    """逐行严格解码、全程核验 sessionId 绑定并记录读取缺口；合并排队输入并提取最近子代理返回摘要。"""
     words: List[Dict[str, Any]] = []
     subagent_returns: List[Dict[str, Any]] = []
     claude_compaction_steps: List[int] = []
@@ -3588,15 +3956,65 @@ def extract_claude_user_words(
     sources: List[Dict[str, Any]] = []
     digest = hashlib.sha256()
     offset = 0
+    bytes_read = 0
     queued_index: Optional[int] = None
     question_ids: Set[str] = set()
     pending_subagents: Dict[str, Dict[str, str]] = {}
     claude_policy = policy if isinstance(policy, dict) else get_compaction_tunables("claude")
     harness = _HarnessArchiveCollector(transcript_path, claude_policy)
+    expected_sid = str(expected_session_id or "").strip()
+    saw_matching_sid = False
+    unrecorded_source_error = False
+
+    def _mismatch_result(reason: str) -> Dict[str, Any]:
+        return {
+            "words": [],
+            "subagent_returns": [],
+            "assistant_window": select_compaction_window_assistant_replies([], []),
+            "issues": [reason],
+            "sources": [],
+            "complete": False,
+            "session_mismatch": True,
+            "unrecorded_source_error": False,
+        }
+
+    if _is_reparse_or_link(transcript_path):
+        return _mismatch_result("Claude 轨迹路径不得为符号链接或重解析点")
+    if expected_sid and _transcript_adapter._claude_projects_stem_mismatch(transcript_path, expected_sid):
+        return _mismatch_result(
+            f"Claude 轨迹文件名与 session_id 不匹配（期望 {expected_sid}，实际 {transcript_path.stem}）"
+        )
     try:
         with transcript_path.open("rb") as stream:
             before = os.fstat(stream.fileno())
             for line_index, raw in enumerate(stream, 1):
+                bytes_read += len(raw)
+                if not raw.endswith(b"\n"):
+                    # 未闭合尾行绝不纳入来源前缀偏移与哈希，确保半行修复重写后覆盖校验正常通过；
+                    # 同时仍对半行中的显式异会话/冲突 ID 别名做只读拒止检查。
+                    if expected_sid and (b"sessionId" in raw or b"session_id" in raw or b"\\u" in raw):
+                        try:
+                            partial_entry = json.loads(decode_jsonl_line(raw))
+                        except (ValueError, RecursionError):
+                            for m in _transcript_adapter._RAW_CLAUDE_SID_RE.finditer(raw):
+                                cand_sid = m.group(1).decode("utf-8", errors="ignore").strip()
+                                if cand_sid and cand_sid != expected_sid:
+                                    return _mismatch_result(
+                                        f"Claude 轨迹 sessionId 不匹配（期望 {expected_sid}，实际 {cand_sid}）"
+                                    )
+                        else:
+                            part_sids = _transcript_adapter.extract_claude_record_session_ids(partial_entry)
+                            if len(part_sids) > 1:
+                                return _mismatch_result(
+                                    f"Claude 轨迹单条记录存在冲突 sessionId 别名（期望 {expected_sid}，实际 {', '.join(part_sids)}）"
+                                )
+                            if part_sids and part_sids[0] != expected_sid:
+                                return _mismatch_result(
+                                    f"Claude 轨迹 sessionId 不匹配（期望 {expected_sid}，实际 {part_sids[0]}）"
+                                )
+                    issues.append(f"Claude 轨迹第 {line_index} 行末尾未闭合，待再次核对")
+                    queued_index = None
+                    break
                 digest.update(raw)
                 offset += len(raw)
                 if not raw.strip():
@@ -3606,9 +4024,28 @@ def extract_claude_user_words(
                     if not isinstance(entry, dict) or not isinstance(entry.get("type"), str):
                         raise ValueError("记录缺少 type")
                 except (ValueError, RecursionError) as exc:
+                    if expected_sid and (b"sessionId" in raw or b"session_id" in raw):
+                        for m in _transcript_adapter._RAW_CLAUDE_SID_RE.finditer(raw):
+                            cand_sid = m.group(1).decode("utf-8", errors="ignore").strip()
+                            if cand_sid and cand_sid != expected_sid:
+                                return _mismatch_result(
+                                    f"Claude 轨迹 sessionId 不匹配（期望 {expected_sid}，实际 {cand_sid}）"
+                                )
                     issues.append(f"Claude 轨迹第 {line_index} 行无法解析（{exc}）")
                     queued_index = None
                     continue
+                if expected_sid:
+                    rec_sids = _transcript_adapter.extract_claude_record_session_ids(entry)
+                    if len(rec_sids) > 1:
+                        return _mismatch_result(
+                            f"Claude 轨迹单条记录存在冲突 sessionId 别名（期望 {expected_sid}，实际 {', '.join(rec_sids)}）"
+                        )
+                    if rec_sids:
+                        if rec_sids[0] != expected_sid:
+                            return _mismatch_result(
+                                f"Claude 轨迹 sessionId 不匹配（期望 {expected_sid}，实际 {rec_sids[0]}）"
+                            )
+                        saw_matching_sid = True
                 harness.feed(entry, line_index)
                 if (
                     entry.get("type") == "system"
@@ -3656,17 +4093,26 @@ def extract_claude_user_words(
                 queued_index = len(words) - 1 if kind == "queued_command" else None
             after = os.fstat(stream.fileno())
         current = transcript_path.stat()
-        if (offset != before.st_size
+        if (
+            expected_sid
+            and require_session_anchor
+            and not saw_matching_sid
+            and not _transcript_adapter._claude_path_is_session_bound(transcript_path, expected_sid)
+        ):
+            return _mismatch_result(f"Claude 非标准轨迹路径缺少匹配的 sessionId 锚点（期望 {expected_sid}）")
+        if (bytes_read != before.st_size
                 or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
                 != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
                 or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
                 != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
             issues.append("读取时 Claude 轨迹发生变化，待再次核对")
-        observed_size = max(before.st_size, after.st_size, offset)
+        observed_size = max(before.st_size, after.st_size, bytes_read, offset)
         sources.append({"path": str(transcript_path), "complete_offset": offset,
                         "observed_size": observed_size, "sha256": digest.hexdigest()})
     except OSError as exc:
         issues.append(f"读取 Claude 轨迹失败（{exc}）")
+        if bytes_read > 0 or words:
+            unrecorded_source_error = True
     return {
         "words": words,
         "subagent_returns": select_recent_subagent_returns(
@@ -3677,6 +4123,7 @@ def extract_claude_user_words(
         "issues": issues,
         "sources": sources,
         "complete": not issues,
+        "unrecorded_source_error": unrecorded_source_error,
     }
 
 
@@ -3687,10 +4134,14 @@ def archive_claude_session_words(
     policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """按 Codex SessionStart 的目录与恢复安全规则发布 Claude 原话、最近子代理摘要及 SHA-256 清单。"""
-    sid, transcript, error, skip = claude_hook_session(payload)
+    sid, transcript, error, skip = claude_hook_session(payload, require_session_anchor=True)
+    hook_session_mismatch = bool(
+        error and any(kw in error for kw in ("不匹配", "冲突", "符号链接", "重解析点", "锚点"))
+    )
     result: Dict[str, Any] = {"complete": False, "words": [], "subagent_returns": [],
                               "issues": [error] if error else [],
-                              "saved": {}, "meta_path": "", "segments": [], "skipped": skip}
+                              "saved": {}, "meta_path": "", "segments": [], "skipped": skip,
+                              "session_mismatch": hook_session_mismatch}
     if skip or not sid:
         return result
     user_words_dir = state_dir.parent / "user-words" if state_dir.name == "session-context" else state_dir / "user-words"
@@ -3700,65 +4151,58 @@ def archive_claude_session_words(
     claude_policy = policy if isinstance(policy, dict) else get_compaction_tunables("claude")
     with session_state_lock(user_words_dir, sid):
         previous = _read_codex_publication(md_path, meta_path, sid, CLAUDE_ARCHIVE_FORMAT)
-        parsed = extract_claude_user_words(transcript, policy=claude_policy) if transcript else result
-        words = parsed["words"]
-        subagent_returns = parsed.get("subagent_returns") or []
-        issues = list(parsed["issues"])
-        sources = parsed.get("sources", [])
-        complete = bool(transcript is not None and not issues)
-        recorded_sources = previous.get("previous_manifest_sources") or previous.get("sources", [])
-        missing = _missing_codex_source_coverage(recorded_sources, sources)
-        if missing:
-            complete = False
-            issues.append("本次轨迹未覆盖已有归档来源：" + "、".join(missing))
-        can_update_partial = bool(words) and (not previous["available"] or (
-            previous["manifest_verified"] and not previous["verified"] and len(words) >= previous["count"]
-        ))
-        md_text = format_user_words_markdown(
-            sid, words, issues, subagent_returns=subagent_returns, policy=claude_policy
+        parsed = (
+            extract_claude_user_words(
+                transcript, policy=claude_policy, expected_session_id=sid, require_session_anchor=True
+            )
+            if transcript
+            else result
         )
-        md_sha = hashlib.sha256(md_text.encode("utf-8")).hexdigest()
-        body_sha = previous.get("body_sha256")
-        can_restore_manifest = bool(body_sha and body_sha == md_sha and sources and not previous.get("legacy_hash_mismatch"))
-        unresolved_body = bool(body_sha and not previous["manifest_verified"] and not can_restore_manifest)
-        if unresolved_body:
-            complete = False
-            issues.append("未能证明本次重建覆盖现有归档正文，已保留原正文")
-        saved = previous
-        should_publish = (transcript is not None and not missing and not unresolved_body
-                          and (complete or can_update_partial or can_restore_manifest))
-        if should_publish:
-            try:
-                manifest = {"format": CLAUDE_ARCHIVE_FORMAT, "id": sid, "file": str(md_path),
-                            "count": len(words), "last_time": words[-1]["created_at"] if words else None,
-                            "sources": sources, "sha256": md_sha, "complete": complete}
-                if body_sha != md_sha:
-                    atomic_write_text(md_path, md_text)
-                atomic_write_json(meta_path, manifest)
-            except OSError as exc:
-                complete = False
-                issues.append(f"归档发布中断（{exc}）")
-            saved = _read_codex_publication(md_path, meta_path, sid, CLAUDE_ARCHIVE_FORMAT)
-            if not saved["manifest_verified"]:
-                complete = False
-        if not complete and saved.get("verified") and saved.get("sha256") == previous.get("sha256"):
-            saved["preserved"] = True
-        if saved.get("issue"):
-            issues.append(saved["issue"])
-        saved.pop("body_sha256", None)
-        saved.pop("previous_manifest_sources", None)
-        saved.pop("legacy_hash_mismatch", None)
-        assistant_window = parsed.get("assistant_window") or select_compaction_window_assistant_replies([], [])
+        session_mismatch = bool(parsed.get("session_mismatch")) or hook_session_mismatch
+        effective_transcript = None if session_mismatch else transcript
+        words = [] if session_mismatch else parsed["words"]
+        subagent_returns = [] if session_mismatch else (parsed.get("subagent_returns") or [])
+        issues = list(parsed["issues"])
+        sources = [] if session_mismatch else parsed.get("sources", [])
+        complete, saved = _publish_verified_archive_locked(
+            md_path,
+            meta_path,
+            sid,
+            CLAUDE_ARCHIVE_FORMAT,
+            previous,
+            words,
+            subagent_returns,
+            issues,
+            sources,
+            bool(effective_transcript is not None and not issues),
+            can_publish_source=effective_transcript is not None,
+            provenance_corrected=False,
+            missing_prefix_msg="本次轨迹未覆盖已有归档来源：",
+            policy=claude_policy,
+            unrecorded_source_error=bool(parsed.get("unrecorded_source_error")),
+        )
+        assistant_window = (
+            select_compaction_window_assistant_replies([], [])
+            if session_mismatch
+            else (parsed.get("assistant_window") or select_compaction_window_assistant_replies([], []))
+        )
         assistant_archive_file = ""
-        if assistant_window.get("replies"):
+        if assistant_window.get("replies") and not session_mismatch:
             try:
                 saved_asst = save_assistant_replies_markdown(user_words_dir, sid, assistant_window)
                 if saved_asst is not None:
                     assistant_archive_file = str(saved_asst)
             except OSError:
                 pass
-        result.update(complete=complete and saved.get("verified", False), words=words,
-                      subagent_returns=subagent_returns, assistant_window=assistant_window,
-                      assistant_archive_file=assistant_archive_file, issues=issues,
-                      saved=saved, segments=[str(transcript)] if transcript else [])
+        result.update(
+            complete=complete and saved.get("verified", False),
+            words=words,
+            subagent_returns=subagent_returns,
+            assistant_window=assistant_window,
+            assistant_archive_file=assistant_archive_file,
+            issues=issues,
+            saved=saved,
+            segments=[str(effective_transcript)] if effective_transcript else [],
+            session_mismatch=session_mismatch,
+        )
     return result

@@ -7576,10 +7576,19 @@ else:
                 raise PermissionError(13, 'WinError 32: result.json locked')
             return orig_unlink(path_self, *args, **kwargs)
 
+        skipped_temp_dirs = []
+
+        def _skip_ignore_rmtree(p, ignore_errors=False, **kw):
+            if ignore_errors:
+                skipped_temp_dirs.append(Path(p))
+                return None
+            return orig_rmtree(p)
+
+        self.addCleanup(lambda: [orig_rmtree(d, ignore_errors=True) for d in skipped_temp_dirs if d.exists()])
         with patch.object(harness.time, 'monotonic', side_effect=lambda: cx_now[0]), \
              patch.object(harness, 'run_process', side_effect=run_cx_wrapup), \
              patch.object(Path, 'unlink', autospec=True, side_effect=forbid_result_unlink), \
-             patch.object(harness, '_rmtree_retry', side_effect=lambda p, ignore_errors=False, **kw: None if ignore_errors else orig_rmtree(p)):
+             patch.object(harness, '_rmtree_retry', side_effect=_skip_ignore_rmtree):
             res_win32 = harness.invoke_engine(
                 'codex:gpt-6.2-astra', self.root, '主任务', cap_engines, harness.TASK_JSON_SCHEMA,
                 readonly=True, timeout_sec=900,

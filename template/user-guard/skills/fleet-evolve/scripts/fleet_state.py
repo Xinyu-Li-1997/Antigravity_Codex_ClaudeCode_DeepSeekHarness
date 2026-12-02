@@ -8,22 +8,107 @@ from __future__ import annotations
 import argparse
 import contextlib
 from contextlib import contextmanager
+import errno
 import hashlib
+import importlib.util
 import json
 import os
 import secrets
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
+_UGUARD_CORE: Any = None
+
+
+def _bootstrap_is_link(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+        tag = getattr(st, "st_reparse_tag", None)
+        if not isinstance(tag, int) or isinstance(tag, bool) or tag == 0:
+            return True
+        return tag not in (0x80000013, 0x80000017) and not (0x9000001A <= tag <= 0x9000F01A and (tag & 0xFFFF0FFF) == 0x9000001A)
+    return False
+
+
+def _bootstrap_has_link_in_chain(path: Path) -> bool:
+    cur = Path(os.path.abspath(str(path)))
+    for anc in (cur, *cur.parents):
+        if _bootstrap_is_link(anc):
+            return True
+    return False
+
+
+def _is_trusted_repo_anchor(root: Path) -> bool:
+    if _bootstrap_has_link_in_chain(root):
+        return False
+    install_py = root / "install.py"
+    plugin_json = root / "template" / "user-guard" / "plugin.json"
+    try:
+        if _bootstrap_has_link_in_chain(install_py) or not install_py.is_file():
+            return False
+        if _bootstrap_has_link_in_chain(plugin_json) or not plugin_json.is_file():
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _ensure_uguard_core(extra_repo_root: Optional[Path] = None) -> Any:
+    global _UGUARD_CORE
+    if _UGUARD_CORE is not None:
+        return _UGUARD_CORE
+    here = Path(__file__).resolve()
+    # fleet_state.py 为上游配置仓库专属运维脚本，仅从已纳入 core_sha256 清单的
+    # template/user-guard/hooks/_lib/uguard_core.py 加载，杜绝未入清单的同级副本漂移盲区。
+    candidates: List[Path] = []
+    if (
+        len(here.parents) > 5
+        and here.parents[0].name == "scripts"
+        and here.parents[1].name == "fleet-evolve"
+        and here.parents[2].name == "skills"
+        and here.parents[3].name == "user-guard"
+        and here.parents[4].name == "template"
+        and _is_trusted_repo_anchor(here.parents[5])
+    ):
+        candidates.append(here.parents[5] / "template" / "user-guard" / "hooks" / "_lib" / "uguard_core.py")
+    if extra_repo_root is not None:
+        extra_root = Path(os.path.abspath(str(extra_repo_root)))
+        if _is_trusted_repo_anchor(extra_root):
+            candidates.append(extra_root / "template" / "user-guard" / "hooks" / "_lib" / "uguard_core.py")
+    for cand in candidates:
+        try:
+            if _bootstrap_has_link_in_chain(cand) or not cand.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("_uguard_core_fleet_state", cand)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _UGUARD_CORE = mod
+            return mod
+        except (OSError, ImportError, SyntaxError, ValueError, RuntimeError):
+            continue
+    return None
+
+
+def _require_uguard_core(extra_repo_root: Optional[Path] = None) -> Any:
+    mod = _ensure_uguard_core(extra_repo_root)
+    if mod is None:
+        raise RuntimeError("Missing shared primitive module uguard_core.py")
+    return mod
+
+
+_ensure_uguard_core()
 
 
 def _side() -> str:
@@ -42,24 +127,18 @@ _GIT_ENV_SCRUB = frozenset({
 })
 
 
-_WIN_LINK_REPARSE_TAGS = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-})
-
-
 def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        st = path.lstat()
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
-        tag = getattr(st, "st_reparse_tag", 0)
-        return tag == 0 or tag in _WIN_LINK_REPARSE_TAGS
-    return False
+    core = _ensure_uguard_core()
+    if core is not None:
+        return bool(core.is_reparse_or_link(path))
+    return _bootstrap_is_link(path)
+
+
+def _sorted_posix_paths(paths: Iterable[Path], repo_root: Path) -> List[Path]:
+    core = _ensure_uguard_core(repo_root)
+    if core is not None:
+        return core.sorted_posix_paths(paths, repo_root)
+    return sorted(paths, key=lambda p: p.relative_to(repo_root).as_posix().encode("utf-8"))
 
 
 def _reject_symlink_chain(path: Path) -> Path:
@@ -254,13 +333,13 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         (repo_root / "template" / "claude", {".json"}),
         (repo_root / "template" / "claude" / "agents", {".md"}),
         (repo_root / "template" / "claude" / "router", {".py", ".json", ".ps1", ".sh"}),
-        (repo_root / "template" / "_shared", {".json", ".md"}),
+        (repo_root / "template" / "_shared", {".json", ".md", ".py"}),
         (repo_root / "tests", {".py"}),
     )
     for extra_dir, suffixes in scan_specs:
         _reject_link(extra_dir)
         if extra_dir.is_dir():
-            for sub_f in sorted(extra_dir.iterdir()):
+            for sub_f in _sorted_posix_paths(extra_dir.iterdir(), repo_root):
                 if sub_f.suffix in suffixes:
                     _reject_link(sub_f)
                     if sub_f.is_file():
@@ -268,7 +347,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
     harness_pkg = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "_harness"
     _reject_link(harness_pkg)
     if harness_pkg.is_dir():
-        for sub_py in sorted(harness_pkg.glob("*.py")):
+        for sub_py in _sorted_posix_paths(harness_pkg.glob("*.py"), repo_root):
             _reject_link(sub_py)
             if sub_py.is_file():
                 core_paths.append(sub_py.relative_to(repo_root).as_posix())
@@ -285,7 +364,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
             axiom_pkg = axiom_scripts_dir / "_axiom_lib"
             _reject_link(axiom_pkg)
             if axiom_pkg.is_dir():
-                for sub_f in sorted(axiom_pkg.iterdir()):
+                for sub_f in _sorted_posix_paths(axiom_pkg.iterdir(), repo_root):
                     if sub_f.suffix in {".py", ".lean"}:
                         _reject_link(sub_f)
                         if sub_f.is_file():
@@ -293,7 +372,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         axiom_lean = axioms_root / "lean"
         _reject_link(axiom_lean)
         if axiom_lean.is_dir():
-            for lean_f in sorted(axiom_lean.glob("*.lean")):
+            for lean_f in _sorted_posix_paths(axiom_lean.glob("*.lean"), repo_root):
                 _reject_link(lean_f)
                 if lean_f.is_file():
                     core_paths.append(lean_f.relative_to(repo_root).as_posix())
@@ -481,109 +560,52 @@ def _state_lock(state_file: Path) -> Iterator[None]:
     lock_path = state_file.with_suffix(state_file.suffix + ".lock")
     if _is_reparse_or_symlink(lock_path):
         raise ValueError(f"Refusing symbolic link or reparse point in fleet-evolve state path: {lock_path}")
-    leaf_created = not state_file.parent.exists()
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    _reject_symlink_chain(state_file)
-    if leaf_created and os.name == "posix":
-        state_file.parent.chmod(0o700)
-    if _is_reparse_or_symlink(state_file) or _is_reparse_or_symlink(lock_path):
-        raise ValueError(f"Refusing symbolic link or reparse point in fleet-evolve state path: {lock_path}")
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    for _attempt in range(8):
-        if _is_reparse_or_symlink(lock_path):
-            raise ValueError(f"Refusing symbolic link or reparse point in fleet-evolve state path: {lock_path}")
-        fd = os.open(lock_path, flags, 0o600)
-        locked = False
-        try:
-            opened_st = os.fstat(fd)
-            if not stat.S_ISREG(opened_st.st_mode) or opened_st.st_nlink > 1:
-                raise ValueError(f"Refusing non-regular or hardlinked fleet-evolve lock file: {lock_path}")
-            if os.name == "nt":
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                locked = True
-            else:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                locked = True
-            opened_after = os.fstat(fd)
-            try:
-                path_st = lock_path.lstat()
-            except FileNotFoundError:
-                path_st = None
-            if path_st is not None and _is_reparse_or_symlink(lock_path):
-                raise ValueError(f"Refusing symbolic link or reparse point in fleet-evolve state path: {lock_path}")
-            if (
-                not stat.S_ISREG(opened_after.st_mode)
-                or opened_after.st_nlink > 1
-                or (path_st is not None and not stat.S_ISREG(path_st.st_mode))
-            ):
-                raise ValueError(f"Refusing non-regular or hardlinked fleet-evolve lock file: {lock_path}")
-            if (
-                path_st is None
-                or ((os.name != "nt" and opened_after.st_nlink == 0) or opened_after.st_nlink > 1)
-                or (
-                    (opened_after.st_dev or path_st.st_dev or opened_after.st_ino or path_st.st_ino)
-                    and (opened_after.st_dev, opened_after.st_ino) != (path_st.st_dev, path_st.st_ino)
-                )
-            ):
-                continue
-            yield
-            return
-        finally:
-            if locked:
-                with contextlib.suppress(OSError):
-                    if os.name == "nt":
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-            if fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-    raise ValueError(f"Lock file replaced concurrently while acquiring fleet-evolve lock: {lock_path}")
+    core = _require_uguard_core()
+    lock_cm = core.advisory_file_lock(
+        lock_path,
+        timeout_sec=15.0,
+        error_message=f"Lock file replaced concurrently while acquiring fleet-evolve lock: {lock_path}",
+        dir_mode=0o700,
+        link_check=_is_reparse_or_symlink,
+    )
+    try:
+        lock_cm.__enter__()
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            raise ValueError(
+                f"Refusing symbolic link, reparse point, or hardlinked fleet-evolve lock file: {lock_path}"
+            ) from exc
+        raise
+    exc_info: Any = (None, None, None)
+    try:
+        yield
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        lock_cm.__exit__(*exc_info)
 
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     _reject_symlink_chain(path)
-    data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    leaf_created = not path.parent.exists()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _reject_symlink_chain(path)
-    if leaf_created and os.name == "posix":
-        path.parent.chmod(0o700)
-    fd, tmp = tempfile.mkstemp(prefix=".fleet-state-", suffix=".json", dir=str(path.parent))
-    fd_open = True
+    core = _require_uguard_core()
     try:
-        handle = os.fdopen(fd, "wb")
-        fd_open = False
-        with handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if os.name == "posix":
-            os.chmod(tmp, 0o600)
-        if _is_reparse_or_symlink(path) or _is_reparse_or_symlink(path.parent):
-            raise ValueError(f"Refusing symbolic link or reparse point in fleet-evolve state path: {path}")
-        try:
-            existing_st = path.lstat()
-        except FileNotFoundError:
-            existing_st = None
-        if existing_st is not None and (not stat.S_ISREG(existing_st.st_mode) or existing_st.st_nlink > 1):
-            raise ValueError(f"Refusing non-regular or hardlinked fleet-evolve state file: {path}")
-        for attempt in range(5):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(0.02)
-    finally:
-        if fd_open:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        core.atomic_write_json(
+            path,
+            payload,
+            mode=0o600,
+            indent=2,
+            fsync=True,
+            dir_mode=0o700,
+            reject_hardlink=True,
+            link_check=_is_reparse_or_symlink,
+        )
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            raise ValueError(
+                f"Refusing symbolic link, reparse point, or hardlinked fleet-evolve state file: {path}"
+            ) from exc
+        raise
 
 
 def _int_field(data: Dict[str, Any], key: str, default: int, *, positive: bool = False) -> int:
@@ -691,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
             "error": str(exc),
         }, ensure_ascii=False, indent=2))
         return 2
+    _ensure_uguard_core(repo_root)
     try:
         default_ttl = _default_ttl_seconds(repo_root)
         if args.cmd in ("propose", "record-pass1") and args.ttl is None:

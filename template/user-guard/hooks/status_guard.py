@@ -41,7 +41,14 @@ HOOKS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOOKS_DIR))
 import handoff_gate  # noqa: E402
 import user_words  # noqa: E402
+from _lib import uguard_core as _core  # noqa: E402
 from _lib.fs_safety import is_reparse_or_link  # noqa: E402
+from _lib.hook_io import (  # noqa: E402
+    peek_hook_cli_flags as _peek_hook_cli_flags,
+    pre_tool_failure,
+    read_tool_hook_payload,
+    timeout_fallback_stdout as _timeout_fallback_stdout,
+)
 from _lib.process_guard import apply_noninteractive_env, install_hook_self_guard  # noqa: E402
 from _lib import shell_lex as _shell_lex  # noqa: E402
 
@@ -1425,6 +1432,7 @@ def _join_ast_path_parts(parts: List[str]) -> Optional[str]:
 _AST_DYNAMIC = object()
 _AST_CWD = object()
 _AST_DEFINITION = object()
+_AST_BUDGET = object()
 _AST_MAX_CANDIDATES = 64
 _AST_OS_EXEC_SPAWN = {
     "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
@@ -1528,18 +1536,248 @@ def _is_safe_rel_glob(pat: str) -> bool:
     return all(seg != ".." for seg in pat.replace("\\", "/").split("/"))
 
 
-def _copy_ast_bindings(bindings):
-    memo = {}
+_AST_MAX_DICT_KEYS = 64
+_AST_MAX_MERGE_DEPTH = 6
+_AST_MAX_COPY_DEPTH = 16
+_AST_MAX_TUPLE_DEPTH = 8
+_AST_MAX_TUPLE_NODES = 1024
+_AST_MAX_STR_LEN = 4096
+_AST_MAX_VISITED_NODES = 16000
+_AST_MAX_SCAN_SEC = 2.5
+_AST_MAX_COPY_DICTS = 2048
+_AST_MAX_COPY_ENTRIES = 32768
+_AST_MAX_MERGE_STEPS = 8192
+_AST_MAX_PRODUCT_STEPS = 256
 
-    def copy_value(value):
+
+class _AstBudgetExceeded(RuntimeError):
+    pass
+
+
+_AstScanBudgetExceeded = _AstBudgetExceeded
+
+
+class _AstBudget:
+    """AST 静态求值与分支拷贝/合并统一分配预算，防止深嵌套 _AstDict、字符串翻倍或笛卡尔积触发 MemoryError。"""
+
+    __slots__ = ("visited_nodes", "deadline", "copied_dicts", "copied_entries", "merge_steps", "product_steps")
+
+    def __init__(self, max_scan_sec: Optional[float] = None) -> None:
+        sec = _AST_MAX_SCAN_SEC if max_scan_sec is None else max_scan_sec
+        self.visited_nodes = 0
+        self.deadline = time.monotonic() + sec
+        self.copied_dicts = 0
+        self.copied_entries = 0
+        self.merge_steps = 0
+        self.product_steps = 0
+
+    def check_deadline(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise _AstBudgetExceeded("AST wall-clock budget exceeded")
+
+    def step_node(self) -> None:
+        self.visited_nodes += 1
+        if self.visited_nodes > _AST_MAX_VISITED_NODES or (
+            (self.visited_nodes & 0xFF) == 0 and time.monotonic() > self.deadline
+        ):
+            raise _AstBudgetExceeded("AST visited nodes or wall-clock budget exceeded")
+
+    def charge_copy_dict(self) -> None:
+        self.copied_dicts += 1
+        if self.copied_dicts > _AST_MAX_COPY_DICTS:
+            raise _AstBudgetExceeded("AST copied dict budget exceeded")
+        if (self.copied_dicts & 0x3F) == 0:
+            self.check_deadline()
+
+    def charge_copy_entries(self, count: int = 1) -> None:
+        self.copied_entries += count
+        if self.copied_entries > _AST_MAX_COPY_ENTRIES:
+            raise _AstBudgetExceeded("AST copied binding entries budget exceeded")
+        if (self.copied_entries & 0xFF) == 0:
+            self.check_deadline()
+
+    def charge_merge_step(self, count: int = 1) -> None:
+        self.merge_steps += count
+        if self.merge_steps > _AST_MAX_MERGE_STEPS:
+            raise _AstBudgetExceeded("AST merge step budget exceeded")
+        if (self.merge_steps & 0x3F) == 0:
+            self.check_deadline()
+
+    def charge_product_step(self, count: int = 1) -> None:
+        self.product_steps += count
+        if self.product_steps > _AST_MAX_COPY_ENTRIES:
+            raise _AstBudgetExceeded("AST product step budget exceeded")
+        if (self.product_steps & 0x3F) == 0:
+            self.check_deadline()
+
+
+def _ast_tuple_depth(
+    value: Any,
+    limit: int = _AST_MAX_TUPLE_DEPTH,
+    budget: Optional[_AstBudget] = None,
+    _memo: Optional[Dict[int, int]] = None,
+) -> int:
+    """按对象 id 记忆化计算 tuple 嵌套深度，配合 deadline 与步数预算阻断指数 DAG 遍历。"""
+    if not isinstance(value, tuple):
+        return 0
+    if limit <= 0:
+        return 1
+    memo = _memo if _memo is not None else {}
+    steps = 0
+
+    def _depth(obj: tuple) -> int:
+        nonlocal steps
+        oid = id(obj)
+        cached = memo.get(oid)
+        if cached is not None:
+            return cached
+        steps += 1
+        if (steps & 0x3F) == 0 and budget is not None:
+            budget.check_deadline()
+        if steps > _AST_MAX_COPY_ENTRIES:
+            raise _AstBudgetExceeded("AST tuple depth inspection budget exceeded")
+        best = 0
+        for item in obj:
+            if isinstance(item, tuple):
+                d = _depth(item)
+                if d > best:
+                    best = d
+                    if best >= limit:
+                        res = limit + 1
+                        memo[oid] = res
+                        return res
+        res = best + 1
+        memo[oid] = res
+        return res
+
+    return _depth(value)
+
+
+def _ast_tuple_unfolded_nodes(
+    value: Any,
+    max_nodes: int = _AST_MAX_TUPLE_NODES,
+    budget: Optional[_AstBudget] = None,
+    _memo: Optional[Dict[int, int]] = None,
+) -> int:
+    """按对象 id 记忆化计算 tuple DAG 展开节点数（封顶 max_nodes+1），防止 CPython 未记忆化 tuplehash 卡死。"""
+    if not isinstance(value, tuple):
+        return 1
+    memo = _memo if _memo is not None else {}
+    steps = 0
+
+    def _count(obj: tuple) -> int:
+        nonlocal steps
+        oid = id(obj)
+        cached = memo.get(oid)
+        if cached is not None:
+            return cached
+        steps += 1
+        if (steps & 0x3F) == 0 and budget is not None:
+            budget.check_deadline()
+        if steps > _AST_MAX_COPY_ENTRIES:
+            raise _AstBudgetExceeded("AST tuple node count budget exceeded")
+        total = 1
+        for item in obj:
+            total += _count(item) if isinstance(item, tuple) else 1
+            if total > max_nodes:
+                res = max_nodes + 1
+                memo[oid] = res
+                return res
+        memo[oid] = total
+        return total
+
+    return _count(value)
+
+
+def _copy_ast_bindings(bindings, budget: Optional[_AstBudget] = None):
+    memo: Dict[int, Any] = {}
+    local_dicts = 0
+    local_entries = 0
+
+    def copy_value(value, depth: int = 0):
+        nonlocal local_dicts, local_entries
         if isinstance(value, _AstDict):
-            if value not in memo:
-                memo[value] = _AstDict(uncertain=value.uncertain)
-                memo[value].fields = {key: frozenset(copy_value(v) for v in values) for key, values in value.fields.items()}
-            return memo[value]
+            if depth > _AST_MAX_COPY_DEPTH:
+                raise _AstBudgetExceeded("AST dict nesting depth exceeded during copy")
+            vid = id(value)
+            cached = memo.get(vid)
+            if cached is not None:
+                return cached
+            local_dicts += 1
+            if local_dicts > _AST_MAX_COPY_DICTS:
+                raise _AstBudgetExceeded("AST dict copy count exceeded")
+            if budget is not None:
+                budget.charge_copy_dict()
+            if value.uncertain:
+                cloned = _AstDict(uncertain=True)
+                memo[vid] = cloned
+                return cloned
+            if len(value.fields) > _AST_MAX_DICT_KEYS:
+                raise _AstBudgetExceeded("AST dict key count exceeded during copy")
+            cloned = _AstDict(uncertain=False)
+            memo[vid] = cloned
+            copied_fields = {}
+            for key, values in value.fields.items():
+                vals = _ast_values(values)
+                local_entries += 1 + len(vals)
+                if local_entries > _AST_MAX_COPY_ENTRIES:
+                    raise _AstBudgetExceeded("AST binding copy entries exceeded")
+                if budget is not None:
+                    budget.charge_copy_entries(1 + len(vals))
+                if len(vals) > _AST_MAX_CANDIDATES:
+                    copied_fields[key] = frozenset((_AST_DYNAMIC,))
+                else:
+                    copied_fields[key] = frozenset(copy_value(v, depth + 1) for v in vals)
+            cloned.fields = copied_fields
+            return cloned
+        if isinstance(value, tuple):
+            if depth > _AST_MAX_COPY_DEPTH:
+                raise _AstBudgetExceeded("AST tuple nesting depth exceeded during copy")
+            vid = id(value)
+            cached = memo.get(vid)
+            if cached is not None:
+                return cached
+            local_entries += 1 + len(value)
+            if local_entries > _AST_MAX_COPY_ENTRIES:
+                raise _AstBudgetExceeded("AST tuple copy entries exceeded")
+            if budget is not None:
+                budget.charge_copy_entries(1 + len(value))
+            cloned_tuple = tuple(copy_value(item, depth + 1) for item in value)
+            memo[vid] = cloned_tuple
+            return cloned_tuple
+        if isinstance(value, frozenset):
+            if depth > _AST_MAX_COPY_DEPTH:
+                raise _AstBudgetExceeded("AST frozenset nesting depth exceeded during copy")
+            vid = id(value)
+            cached = memo.get(vid)
+            if cached is not None:
+                return cached
+            local_entries += 1 + len(value)
+            if local_entries > _AST_MAX_COPY_ENTRIES:
+                raise _AstBudgetExceeded("AST frozenset copy entries exceeded")
+            if budget is not None:
+                budget.charge_copy_entries(1 + len(value))
+            cloned_fs = frozenset(copy_value(item, depth + 1) for item in value)
+            memo[vid] = cloned_fs
+            return cloned_fs
         return value
 
-    return {key: frozenset(copy_value(value) for value in _ast_values(values)) for key, values in bindings.items()}
+    copied_bindings = {}
+    for key, values in bindings.items():
+        if key is _AST_BUDGET:
+            copied_bindings[_AST_BUDGET] = values
+            continue
+        vals = _ast_values(values)
+        local_entries += 1 + len(vals)
+        if local_entries > _AST_MAX_COPY_ENTRIES:
+            raise _AstBudgetExceeded("AST top-level binding copy entries exceeded")
+        if budget is not None:
+            budget.charge_copy_entries(1 + len(vals))
+        if len(vals) > _AST_MAX_CANDIDATES:
+            copied_bindings[key] = frozenset((_AST_DYNAMIC,))
+        else:
+            copied_bindings[key] = frozenset(copy_value(value, 0) for value in vals)
+    return copied_bindings
 
 
 def _ast_resolve_cwd(value, base):
@@ -1552,14 +1790,33 @@ def _ast_values(value):
     return value if isinstance(value, frozenset) else frozenset((value,))
 
 
-def _ast_product(parts, combine):
+def _ast_product(parts, combine, budget: Optional[_AstBudget] = None, max_str_len: int = _AST_MAX_STR_LEN):
     if not parts or any(_AST_DYNAMIC in part for part in parts):
         return frozenset((_AST_DYNAMIC,))
+    if any(len(part) == 0 for part in parts):
+        return frozenset()
+    est = 1
+    for part in parts:
+        est *= len(part)
+        if est > _AST_MAX_PRODUCT_STEPS:
+            if budget is not None:
+                budget.charge_product_step(_AST_MAX_PRODUCT_STEPS)
+            return frozenset((_AST_DYNAMIC,))
     result = set()
+    steps = 0
     for values in itertools.product(*parts):
+        steps += 1
+        if budget is not None:
+            budget.charge_product_step(1)
+        if steps > _AST_MAX_PRODUCT_STEPS:
+            return frozenset((_AST_DYNAMIC,))
         if not all(isinstance(value, str) for value in values):
             return frozenset((_AST_DYNAMIC,))
+        if sum(len(value) for value in values) > max_str_len:
+            return frozenset((_AST_DYNAMIC,))
         combined = combine(values)
+        if not isinstance(combined, str) or len(combined) > max_str_len:
+            return frozenset((_AST_DYNAMIC,))
         if any(isinstance(value, _AstTempPath) for value in values):
             root = _normalize_cross_env_lexical(tempfile.gettempdir())
             if _is_under_norm_key(_normalize_cross_env_lexical(combined), root):
@@ -1633,9 +1890,38 @@ def _ast_lexical_parent(raw: str) -> Optional[str]:
     return parent
 
 
-def _eval_ast_path_candidates(node, bindings):
+def _ast_path_name_or_stem(raw: str, attr: str) -> Any:
+    """精确求值 Path.name / Path.stem：保留 '..' 防止 Path('..').name 被替换为安全占位符导致 R4 越界绕过。"""
+    if isinstance(raw, _AstSafeSegment):
+        return _AstSafeSegment("__ast_safe_seg__")
+    if isinstance(raw, _AstSubtree):
+        base_norm = str(raw).strip().replace("\\", "/").rstrip("/")
+        if not base_norm or base_norm in (".", "..") or base_norm.endswith("/.."):
+            return _AST_DYNAMIC
+        return _AstSafeSegment("__ast_safe_seg__")
+    if not raw or any(ch in raw for ch in ("\x00", "$", "%")):
+        return _AST_DYNAMIC
+    if re.match(r"^[A-Za-z]:", raw) or raw.startswith("\\\\") or "\\" in raw:
+        pp = PureWindowsPath(raw)
+    else:
+        pp = PurePosixPath(raw)
+    val = pp.name if attr == "name" else pp.stem
+    if val == "..":
+        return ".."
+    if not val or val == "." or val.strip() == ".." or any(ch in val for ch in ("/", "\\", ":", "\x00", "$", "%")):
+        return _AST_DYNAMIC
+    return val
+
+
+def _eval_ast_path_candidates(node, bindings, budget: Optional[_AstBudget] = None):
     """保留全部候选绑定；表达式存在但无法求值时显式返回未知值。"""
     dynamic = frozenset((_AST_DYNAMIC,))
+    if budget is None and isinstance(bindings, dict):
+        maybe_budget = bindings.get(_AST_BUDGET)
+        if isinstance(maybe_budget, _AstBudget):
+            budget = maybe_budget
+    if budget is not None:
+        budget.step_node()
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, int, type(None))):
         return frozenset((node.value,))
     if isinstance(node, ast.Lambda):
@@ -1646,18 +1932,18 @@ def _eval_ast_path_candidates(node, bindings):
         if node.attr == "executable":
             if isinstance(node.value, ast.Name) and node.value.id == "sys" and "sys" not in bindings:
                 return frozenset((sys.executable,))
-            owners = _eval_ast_path_candidates(node.value, bindings)
+            owners = _eval_ast_path_candidates(node.value, bindings, budget=budget)
             if any(isinstance(owner, _AstModule) and owner.name == "sys" for owner in owners):
                 return frozenset((sys.executable,))
         if node.attr == "O_RDONLY":
             if isinstance(node.value, ast.Name) and node.value.id == "os" and "os" not in bindings:
                 return frozenset((0,))
-            owners = _eval_ast_path_candidates(node.value, bindings)
+            owners = _eval_ast_path_candidates(node.value, bindings, budget=budget)
             if any(isinstance(owner, _AstModule) and owner.name == "os" for owner in owners):
                 return frozenset((0,))
-        owners = _eval_ast_path_candidates(node.value, bindings)
+        owners = _eval_ast_path_candidates(node.value, bindings, budget=budget)
         if node.attr in ("name", "stem") and owners and all(isinstance(o, str) for o in owners):
-            return frozenset((_AstSafeSegment("__ast_safe_seg__"),))
+            return frozenset(_ast_path_name_or_stem(o, node.attr) for o in owners)
         if node.attr == "parent" and owners and all(
             isinstance(o, str) and not isinstance(o, (_AstSubtree, _AstSafeSegment)) for o in owners
         ):
@@ -1684,17 +1970,38 @@ def _eval_ast_path_candidates(node, bindings):
                     attr_vals.add(_AstBoundMethod(fn_cand, owner))
         return frozenset(attr_vals) or dynamic
     if isinstance(node, (ast.List, ast.Tuple)):
-        parts = [_eval_ast_path_candidates(elt, bindings) for elt in node.elts]
+        if len(node.elts) > _AST_MAX_TUPLE_NODES:
+            return dynamic
+        parts = [_eval_ast_path_candidates(elt, bindings, budget=budget) for elt in node.elts]
         if any(_AST_DYNAMIC in part for part in parts):
             return dynamic
+        if any(len(part) == 0 for part in parts):
+            return frozenset()
+        est = 1
+        for part in parts:
+            est *= len(part)
+            if est >= _AST_MAX_CANDIDATES or est > _AST_MAX_PRODUCT_STEPS:
+                if budget is not None:
+                    budget.charge_product_step(min(est, _AST_MAX_PRODUCT_STEPS))
+                return dynamic
         values = set()
+        steps = 0
         for items in itertools.product(*parts):
+            steps += 1
+            if budget is not None:
+                budget.charge_product_step(1)
+            if (
+                steps > _AST_MAX_PRODUCT_STEPS
+                or _ast_tuple_depth(items, budget=budget) > _AST_MAX_TUPLE_DEPTH
+                or _ast_tuple_unfolded_nodes(items, budget=budget) > _AST_MAX_TUPLE_NODES
+            ):
+                return dynamic
             values.add(items)
             if len(values) >= _AST_MAX_CANDIDATES:
                 return dynamic
         return frozenset(values)
     if isinstance(node, ast.NamedExpr):
-        return _eval_ast_path_candidates(node.value, bindings)
+        return _eval_ast_path_candidates(node.value, bindings, budget=budget)
     if isinstance(node, ast.JoinedStr):
         parts = []
         for part in node.values:
@@ -1710,24 +2017,30 @@ def _eval_ast_path_candidates(node, bindings):
                         fmt_spec = "".join(seg.value for seg in part.format_spec.values)
                     else:
                         fmt_spec = None
-                if fmt_spec is None:
+                if fmt_spec is None or len(fmt_spec) > 32 or any(
+                    int(m.group(0)) > _AST_MAX_STR_LEN for m in re.finditer(r"\d+", fmt_spec)
+                ):
                     parts.append(dynamic)
                     continue
                 formatted = set()
-                for cand_val in _eval_ast_path_candidates(part.value, bindings):
+                for cand_val in _eval_ast_path_candidates(part.value, bindings, budget=budget):
                     if isinstance(cand_val, _AstSafeSegment) and _is_safe_segment_literal(fmt_spec or "s"):
                         formatted.add(_AstSafeSegment("__ast_safe_seg__"))
                     elif isinstance(cand_val, (str, int)) and not isinstance(cand_val, bool):
                         try:
-                            formatted.add(format(cand_val, fmt_spec) if fmt_spec else str(cand_val))
+                            out_val = format(cand_val, fmt_spec) if fmt_spec else str(cand_val)
+                            if len(out_val) > _AST_MAX_STR_LEN:
+                                formatted.add(_AST_DYNAMIC)
+                            else:
+                                formatted.add(out_val)
                         except (ValueError, TypeError):
                             formatted.add(_AST_DYNAMIC)
                     else:
                         formatted.add(_AST_DYNAMIC)
                 parts.append(frozenset(formatted) or dynamic)
             else:
-                parts.append(_eval_ast_path_candidates(part, bindings))
-        joined = _ast_product(parts, lambda values: "".join(values))
+                parts.append(_eval_ast_path_candidates(part, bindings, budget=budget))
+        joined = _ast_product(parts, lambda values: "".join(values), budget=budget)
         if any(isinstance(p_item, _AstSafeSegment) for part in parts for p_item in part):
             upgraded = set()
             for jv in joined:
@@ -1738,40 +2051,74 @@ def _eval_ast_path_candidates(node, bindings):
             return frozenset(upgraded)
         return joined
     if isinstance(node, ast.IfExp):
-        return _eval_ast_path_candidates(node.body, bindings) | _eval_ast_path_candidates(node.orelse, bindings)
+        return _merge_ast_value_sets(
+            (
+                _eval_ast_path_candidates(node.body, bindings, budget=budget),
+                _eval_ast_path_candidates(node.orelse, bindings, budget=budget),
+            ),
+            depth=0,
+            budget=budget,
+        )
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
-        left, right = (_eval_ast_path_candidates(expr, bindings) for expr in (node.left, node.right))
+        left, right = (_eval_ast_path_candidates(expr, bindings, budget=budget) for expr in (node.left, node.right))
         if isinstance(node.op, ast.Add):
-            return _ast_product([left, right], lambda values: "".join(values))
+            return _ast_product([left, right], lambda values: "".join(values), budget=budget)
         # 绝对右操作数覆盖左操作数；未知值始终传播。
-        return _ast_product([left, right], lambda values: _join_ast_path_parts(list(values)))
+        return _ast_product([left, right], lambda values: _join_ast_path_parts(list(values)), budget=budget)
     if isinstance(node, ast.Dict):
         states = [_AstDict()]
         for key, value in zip(node.keys, node.values):
-            values = _eval_ast_path_candidates(value, bindings)
+            values = _eval_ast_path_candidates(value, bindings, budget=budget)
             if key is None:
+                prod_size = len(states) * len(values)
+                if prod_size > _AST_MAX_CANDIDATES:
+                    if budget is not None:
+                        budget.charge_product_step(min(prod_size, _AST_MAX_PRODUCT_STEPS))
+                    return dynamic
                 expanded = []
                 for state in states:
                     for other in values:
+                        if budget is not None:
+                            budget.charge_product_step(1)
                         if isinstance(other, _AstDict):
-                            expanded.append(_AstDict({**state.fields, **other.fields}, state.uncertain or other.uncertain))
+                            if state.uncertain or other.uncertain:
+                                expanded.append(_AstDict(uncertain=True))
+                            else:
+                                merged_f = {**state.fields, **other.fields}
+                                if len(merged_f) > _AST_MAX_DICT_KEYS:
+                                    expanded.append(_AstDict(uncertain=True))
+                                else:
+                                    expanded.append(_AstDict(merged_f, False))
                         else:
-                            expanded.append(_AstDict(dict(state.fields), True))
+                            expanded.append(_AstDict(uncertain=True))
+                        if len(expanded) > _AST_MAX_CANDIDATES:
+                            return dynamic
                 states = expanded
             elif isinstance(key, ast.Constant) and isinstance(key.value, str):
                 for state in states:
-                    state.fields[key.value] = values  # Python 重复键由后值覆盖。
+                    if state.uncertain or (key.value not in state.fields and len(state.fields) >= _AST_MAX_DICT_KEYS):
+                        state.uncertain = True
+                        state.fields.clear()
+                    else:
+                        state.fields[key.value] = values  # Python 重复键由后值覆盖。
             else:
                 for state in states:
                     state.uncertain = True
+                    state.fields.clear()
             if len(states) > _AST_MAX_CANDIDATES:
                 return dynamic
         return frozenset(states)
     if isinstance(node, ast.Subscript):
-        keys = _eval_ast_path_candidates(node.slice, bindings)
+        keys = _eval_ast_path_candidates(node.slice, bindings, budget=budget)
         result = set()
-        for value in _eval_ast_path_candidates(node.value, bindings):
+        steps = 0
+        for value in _eval_ast_path_candidates(node.value, bindings, budget=budget):
             for key in keys:
+                steps += 1
+                if budget is not None:
+                    budget.charge_product_step(1)
+                if steps > _AST_MAX_PRODUCT_STEPS:
+                    return dynamic
                 if isinstance(value, _AstDict) and not value.uncertain:
                     result.update(value.fields.get(key, dynamic))
                 elif isinstance(value, tuple):
@@ -1781,9 +2128,11 @@ def _eval_ast_path_candidates(node, bindings):
                         result.update(value or dynamic)
                 else:
                     result.update(dynamic)
+                if len(result) > _AST_MAX_CANDIDATES:
+                    return dynamic
         return frozenset(result) or dynamic
     if isinstance(node, ast.Call):
-        fn_cands = _eval_ast_path_candidates(node.func, bindings)
+        fn_cands = _eval_ast_path_candidates(node.func, bindings, budget=budget)
         cls_cands = frozenset(c for c in fn_cands if isinstance(c, _AstClass))
         if cls_cands:
             return cls_cands
@@ -1801,11 +2150,17 @@ def _eval_ast_path_candidates(node, bindings):
                     mods.add(_AST_DYNAMIC)
             return frozenset(mods) or dynamic
         if isinstance(node.func, ast.Name) and node.func.id == "getattr" and "getattr" not in bindings and len(node.args) >= 2:
-            owners = _eval_ast_path_candidates(node.args[0], bindings)
-            attrs = _eval_ast_path_candidates(node.args[1], bindings)
+            owners = _eval_ast_path_candidates(node.args[0], bindings, budget=budget)
+            attrs = _eval_ast_path_candidates(node.args[1], bindings, budget=budget)
             resolved_attrs = set()
+            g_steps = 0
             for owner in owners:
                 for attr in attrs:
+                    g_steps += 1
+                    if budget is not None:
+                        budget.charge_product_step(1)
+                    if g_steps > _AST_MAX_PRODUCT_STEPS or len(resolved_attrs) > _AST_MAX_CANDIDATES:
+                        return dynamic
                     if isinstance(owner, _AstModule) and isinstance(attr, str):
                         if owner.name == "sys" and attr == "executable":
                             resolved_attrs.add(sys.executable)
@@ -1828,36 +2183,45 @@ def _eval_ast_path_candidates(node, bindings):
         if name == "cwd" and isinstance(node.func, ast.Attribute) and not node.args and not node.keywords:
             return frozenset((c or ".") if isinstance(c, str) else _AST_DYNAMIC for c in _ast_values(bindings.get(_AST_CWD, ".")))
         if name in ("iterdir", "glob", "rglob") and isinstance(node.func, ast.Attribute) and not _ast_has_unpacking(node) and not node.keywords:
-            bases = _eval_ast_path_candidates(node.func.value, bindings)
+            bases = _eval_ast_path_candidates(node.func.value, bindings, budget=budget)
             if name == "iterdir" and not node.args:
                 return frozenset(_AstSubtree(b) if isinstance(b, str) and not isinstance(b, _AstSafeSegment) else _AST_DYNAMIC for b in bases)
             if name in ("glob", "rglob") and len(node.args) == 1:
-                pats = _eval_ast_path_candidates(node.args[0], bindings)
+                pats = _eval_ast_path_candidates(node.args[0], bindings, budget=budget)
                 if pats and all(isinstance(pt, str) and _is_safe_rel_glob(pt) for pt in pats):
                     return frozenset(_AstSubtree(b) if isinstance(b, str) and not isinstance(b, _AstSafeSegment) else _AST_DYNAMIC for b in bases)
         if name == "join" and isinstance(node.func, ast.Attribute):
-            seps = _eval_ast_path_candidates(node.func.value, bindings)
+            seps = _eval_ast_path_candidates(node.func.value, bindings, budget=budget)
             if seps and all(type(s) is str for s in seps):
                 if len(node.args) != 1 or node.keywords or _ast_has_unpacking(node):
                     return dynamic
-                seqs = _eval_ast_path_candidates(node.args[0], bindings)
+                seqs = _eval_ast_path_candidates(node.args[0], bindings, budget=budget)
                 if seqs and all(isinstance(seq, tuple) and all(type(item) is str for item in seq) for seq in seqs):
                     joined_vals = set()
+                    j_steps = 0
                     for sep in seps:
                         for seq in seqs:
+                            j_steps += 1
+                            if budget is not None:
+                                budget.charge_product_step(1)
+                            if j_steps > _AST_MAX_PRODUCT_STEPS:
+                                return dynamic
+                            est_len = sum(len(item) for item in seq) + len(sep) * max(0, len(seq) - 1)
+                            if est_len > _AST_MAX_STR_LEN:
+                                return dynamic
                             joined_vals.add(sep.join(seq))
                             if len(joined_vals) > _AST_MAX_CANDIDATES:
                                 return dynamic
                     return frozenset(joined_vals) or dynamic
                 return dynamic
         if name in ("Path", "PurePath", "WindowsPath", "PosixPath", "expanduser", "abspath", "realpath", "resolve", "join", "joinpath", "str"):
-            parts = [_eval_ast_path_candidates(arg, bindings) for arg in node.args]
+            parts = [_eval_ast_path_candidates(arg, bindings, budget=budget) for arg in node.args]
             is_path_ctor = name in ("Path", "PurePath", "WindowsPath", "PosixPath")
             if name in ("joinpath", "expanduser", "resolve") or (not node.args and isinstance(node.func, ast.Attribute) and not is_path_ctor):
-                parts.insert(0, _eval_ast_path_candidates(node.func.value, bindings))
+                parts.insert(0, _eval_ast_path_candidates(node.func.value, bindings, budget=budget))
             if not parts and is_path_ctor:
                 return frozenset((".",))
-            return _ast_product(parts, lambda values: _join_ast_path_parts(list(values)))
+            return _ast_product(parts, lambda values: _join_ast_path_parts(list(values)), budget=budget)
     return dynamic
 
 
@@ -1920,31 +2284,51 @@ def _bind_ast_target(target, value, bindings):
         for container in _eval_ast_path_candidates(target.value, bindings):
             if isinstance(container, _AstDict):
                 if len(keys) == 1 and all(isinstance(key, str) for key in keys):
-                    container.fields[next(iter(keys))] = value
+                    k = next(iter(keys))
+                    if container.uncertain or (k not in container.fields and len(container.fields) >= _AST_MAX_DICT_KEYS):
+                        container.uncertain = True
+                        container.fields.clear()
+                    else:
+                        container.fields[k] = value
                 else:
                     container.uncertain = True
+                    container.fields.clear()
 
 
-_AST_MAX_DICT_KEYS = 64
-_AST_MAX_MERGE_DEPTH = 6
-_AST_MAX_VISITED_NODES = 16000
-_AST_MAX_SCAN_SEC = 2.5
+_AST_MERGE_IN_PROGRESS = object()
 
 
-class _AstScanBudgetExceeded(RuntimeError):
-    pass
+def _merge_ast_value_sets(
+    value_sets,
+    depth: int = 0,
+    budget: Optional[_AstBudget] = None,
+    memo: Optional[Dict[Tuple[int, ...], Any]] = None,
+    _local_steps: Optional[List[int]] = None,
+):
+    """保守合并多分支候选值集合：按字典对象元组记忆化并施加硬步数预算，杜绝 DAG/跨分支 64^k 指数内存爆炸。"""
+    if _local_steps is None:
+        _local_steps = [0]
+    _local_steps[0] += 1
+    if _local_steps[0] > _AST_MAX_MERGE_STEPS:
+        raise _AstBudgetExceeded("AST value-set merge step budget exceeded")
+    if budget is not None:
+        budget.charge_merge_step(1)
 
-
-def _merge_ast_value_sets(value_sets, depth: int = 0):
-    """保守合并多分支候选值集合：所有 _AstDict 按键归并为单一字典，杜绝跨分支 4^k 指数膨胀。"""
     dicts = []
+    seen_dict_ids = set()
     scalars = set()
     for vs in value_sets:
         for item in _ast_values(vs):
             if isinstance(item, _AstDict):
-                dicts.append(item)
+                item_id = id(item)
+                if item_id not in seen_dict_ids:
+                    seen_dict_ids.add(item_id)
+                    dicts.append(item)
             else:
                 scalars.add(item)
+                if len(scalars) > _AST_MAX_CANDIDATES:
+                    scalars = {_AST_DYNAMIC}
+                    break
     if len(scalars) > _AST_MAX_CANDIDATES:
         scalars = {_AST_DYNAMIC}
     if dicts:
@@ -1953,19 +2337,35 @@ def _merge_ast_value_sets(value_sets, depth: int = 0):
         elif len(dicts) == 1:
             scalars.add(dicts[0])
         else:
-            uncertain = any(d.uncertain for d in dicts)
-            all_keys = set().union(*(d.fields.keys() for d in dicts))
-            if uncertain or len(all_keys) > _AST_MAX_DICT_KEYS:
-                scalars.add(_AstDict(uncertain=True))
+            dict_key = tuple(id(d) for d in dicts)
+            if memo is not None and dict_key in memo:
+                cached = memo[dict_key]
+                scalars.add(_AstDict(uncertain=True) if cached is _AST_MERGE_IN_PROGRESS else cached)
             else:
-                merged_fields = {}
-                dyn = frozenset((_AST_DYNAMIC,))
-                for field_key in all_keys:
-                    merged_fields[field_key] = _merge_ast_value_sets(
-                        (d.fields.get(field_key, dyn) for d in dicts),
-                        depth=depth + 1,
-                    )
-                scalars.add(_AstDict(merged_fields, uncertain=False))
+                uncertain = any(d.uncertain for d in dicts)
+                all_keys = set().union(*(d.fields.keys() for d in dicts)) if not uncertain else set()
+                if uncertain or len(all_keys) > _AST_MAX_DICT_KEYS:
+                    merged_dict = _AstDict(uncertain=True)
+                    if memo is not None:
+                        memo[dict_key] = merged_dict
+                    scalars.add(merged_dict)
+                else:
+                    if memo is not None:
+                        memo[dict_key] = _AST_MERGE_IN_PROGRESS
+                    merged_fields = {}
+                    dyn = frozenset((_AST_DYNAMIC,))
+                    for field_key in all_keys:
+                        merged_fields[field_key] = _merge_ast_value_sets(
+                            (d.fields.get(field_key, dyn) for d in dicts),
+                            depth=depth + 1,
+                            budget=budget,
+                            memo=memo,
+                            _local_steps=_local_steps,
+                        )
+                    merged_dict = _AstDict(merged_fields, uncertain=False)
+                    if memo is not None:
+                        memo[dict_key] = merged_dict
+                    scalars.add(merged_dict)
     return frozenset(scalars)
 
 
@@ -1987,12 +2387,20 @@ def _ast_loop_elem_candidates(iter_node: ast.AST, scope: Dict[Any, Any]) -> froz
     return frozenset((_AST_DYNAMIC,))
 
 
-def _merge_ast_bindings(bindings, alternatives):
+def _merge_ast_bindings(bindings, alternatives, budget: Optional[_AstBudget] = None):
     dyn = frozenset((_AST_DYNAMIC,))
-    for key in set().union(*(set(state) for state in alternatives)):
+    memo: Dict[Tuple[int, ...], Any] = {}
+    local_steps = [0]
+    all_keys = set().union(*(set(state) for state in alternatives)) if alternatives else set()
+    for key in all_keys:
+        if key is _AST_BUDGET:
+            continue
         bindings[key] = _merge_ast_value_sets(
             (state.get(key, dyn) for state in alternatives),
             depth=0,
+            budget=budget,
+            memo=memo,
+            _local_steps=local_steps,
         )
 
 
@@ -2111,25 +2519,35 @@ def _is_ast_fn_pure_readonly(fn_node, local, tree_ctx, param_names) -> bool:
     return True
 
 
-def _ast_arg_blocks_pure_skip(val) -> bool:
+def _ast_arg_blocks_pure_skip(val, _depth: int = 0, _memo: Optional[Dict[int, bool]] = None) -> bool:
+    if _depth > _AST_MAX_TUPLE_DEPTH:
+        return True
     if isinstance(val, (_AstCallable, _AstClass, _AstBoundMethod, _AstDict)):
         return True
     if isinstance(val, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         return not getattr(val, "_guard_pure_readonly", False)
     if isinstance(val, tuple):
-        return any(_ast_arg_blocks_pure_skip(item) for item in val)
+        memo = _memo if _memo is not None else {}
+        vid = id(val)
+        cached = memo.get(vid)
+        if cached is not None:
+            return cached
+        res = any(_ast_arg_blocks_pure_skip(item, _depth + 1, memo) for item in val)
+        memo[vid] = res
+        return res
     return False
 
 
 def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=None, enclosing_params=frozenset()):
     """按求值顺序遍历；分支保守合并，纯只读函数跳过调用点重复展开，其余函数按实参重新审查。"""
     if budget is None:
-        budget = [0, time.monotonic() + _AST_MAX_SCAN_SEC]
+        existing_budget = bindings.get(_AST_BUDGET) if isinstance(bindings, dict) else None
+        budget = existing_budget if isinstance(existing_budget, _AstBudget) else _AstBudget()
+    if isinstance(bindings, dict) and bindings.get(_AST_BUDGET) is not budget:
+        bindings[_AST_BUDGET] = budget
     if tree_ctx is None:
         tree_ctx = _collect_ast_tree_ctx(node)
-    budget[0] += 1
-    if budget[0] > _AST_MAX_VISITED_NODES or ((budget[0] & 0xFF) == 0 and time.monotonic() > budget[1]):
-        raise _AstScanBudgetExceeded()
+    budget.step_node()
     walk = lambda child, scope=bindings: _iter_ast_calls_in_order(
         child, scope, active, budget, tree_ctx, enclosing_params
     )
@@ -2151,10 +2569,17 @@ def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=No
         defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
         for value in defaults:
             yield from walk(value)
-        node._guard_defaults = {arg.arg: _eval_ast_path_candidates(value, bindings)
-                                for arg, value in zip((list(node.args.posonlyargs) + list(node.args.args))[-len(node.args.defaults):], node.args.defaults)}
-        node._guard_defaults.update({arg.arg: _eval_ast_path_candidates(value, bindings)
-                                    for arg, value in zip(node.args.kwonlyargs, node.args.kw_defaults) if value is not None})
+        raw_defaults = {
+            arg.arg: _eval_ast_path_candidates(value, bindings, budget=budget)
+            for arg, value in zip((list(node.args.posonlyargs) + list(node.args.args))[-len(node.args.defaults):], node.args.defaults)
+        }
+        raw_defaults.update({
+            arg.arg: _eval_ast_path_candidates(value, bindings, budget=budget)
+            for arg, value in zip(node.args.kwonlyargs, node.args.kw_defaults)
+            if value is not None
+        })
+        # 深拷贝默认参数绑定快照，防止函数定义扫描或死函数体反向污染外层 _AstDict / tuple 内 _AstDict
+        node._guard_defaults = _copy_ast_bindings(raw_defaults, budget=budget)
         node._guard_globals = frozenset(
             name for sub in ast.walk(node) if isinstance(sub, (ast.Global, ast.Nonlocal)) for name in sub.names
         )
@@ -2162,10 +2587,11 @@ def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=No
             bindings[node.name] = frozenset((node,))
         # 定义时检查已知危险路径；未知形参留待调用点叠加实参后核验。
         node._guard_pure_readonly = False
-        local = _copy_ast_bindings(bindings)
+        local = _copy_ast_bindings(bindings, budget=budget)
         local[_AST_DEFINITION] = frozenset((True,))
+        def_defaults = _copy_ast_bindings(node._guard_defaults, budget=budget)
         for arg in params:
-            local[arg.arg] = node._guard_defaults.get(arg.arg, frozenset((_AST_DYNAMIC,)))
+            local[arg.arg] = def_defaults.get(arg.arg, frozenset((_AST_DYNAMIC,)))
         own_params = {arg.arg for arg in params}
         if node.args.vararg:
             own_params.add(node.args.vararg.arg)
@@ -2179,7 +2605,7 @@ def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=No
     if isinstance(node, ast.ClassDef):
         for expr in list(node.decorator_list) + list(node.bases) + list(node.keywords):
             yield from walk(expr)
-        local = _copy_ast_bindings(bindings)
+        local = _copy_ast_bindings(bindings, budget=budget)
         for stmt in node.body:
             yield from walk(stmt, local)
         methods = {
@@ -2199,7 +2625,7 @@ def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=No
             yield from walk(stmt)
         return
     if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-        local = _copy_ast_bindings(bindings)
+        local = _copy_ast_bindings(bindings, budget=budget)
         for gen in node.generators:
             yield from walk(gen.iter, local)
             _bind_ast_target(gen.target, _ast_loop_elem_candidates(gen.iter, local), local)
@@ -2226,10 +2652,10 @@ def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=No
                     continue
                 branches.append(branch if isinstance(branch, list) else [branch])
         exhaustive_if = isinstance(node, (ast.If, ast.IfExp)) and bool(node.orelse)
-        alternatives = [] if exhaustive_if else [_copy_ast_bindings(bindings)]
+        alternatives = [] if exhaustive_if else [_copy_ast_bindings(bindings, budget=budget)]
         loop_elems = _ast_loop_elem_candidates(node.iter, bindings) if isinstance(node, (ast.For, ast.AsyncFor)) else None
         for branch in branches:
-            local = _copy_ast_bindings(bindings)
+            local = _copy_ast_bindings(bindings, budget=budget)
             if loop_elems is not None:
                 _bind_ast_target(node.target, loop_elems, local)
             if isinstance(node, ast.Match):
@@ -2246,7 +2672,7 @@ def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=No
             for stmt in branch:
                 yield from walk(stmt, local)
             alternatives.append(local)
-        _merge_ast_bindings(bindings, alternatives)
+        _merge_ast_bindings(bindings, alternatives, budget=budget)
         for stmt in getattr(node, "finalbody", []):
             yield from walk(stmt)
         return
@@ -2321,11 +2747,12 @@ def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=No
                 )
             ):
                 continue
-            local = _copy_ast_bindings(bindings)
+            local = _copy_ast_bindings(bindings, budget=budget)
             local.pop(_AST_DEFINITION, None)
             params = list(function.args.posonlyargs) + list(function.args.args)
+            call_defaults = _copy_ast_bindings(function._guard_defaults, budget=budget)
             for arg in params + list(function.args.kwonlyargs):
-                local[arg.arg] = function._guard_defaults.get(arg.arg, frozenset((_AST_DYNAMIC,)))
+                local[arg.arg] = call_defaults.get(arg.arg, frozenset((_AST_DYNAMIC,)))
             eff_args = ([ast.Constant(value=None)] if bound_self is not None else []) + list(node.args)
             for idx_p, (param, value) in enumerate(zip(params, eff_args)):
                 if idx_p == 0 and bound_self is not None:
@@ -2352,7 +2779,7 @@ def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=No
                     continue
                 if esc_fn in active or len(active) >= 12:
                     continue
-                esc_local = _copy_ast_bindings(bindings)
+                esc_local = _copy_ast_bindings(bindings, budget=budget)
                 esc_local.pop(_AST_DEFINITION, None)
                 for arg in list(esc_fn.args.posonlyargs) + list(esc_fn.args.args) + list(esc_fn.args.kwonlyargs):
                     esc_local[arg.arg] = frozenset((_AST_DYNAMIC,))
@@ -2691,7 +3118,15 @@ def _scan_inline_python_code(
                                     return hit
                                 cwds = frozenset((_AST_DYNAMIC,))
                             else:
-                                resolved = _ast_product([cwds, specified], lambda parts: _ast_resolve_cwd(parts[1], parts[0])) if specified else frozenset()
+                                resolved = (
+                                    _ast_product(
+                                        [cwds, specified],
+                                        lambda parts: _ast_resolve_cwd(parts[1], parts[0]),
+                                        budget=bindings.get(_AST_BUDGET) if isinstance(bindings.get(_AST_BUDGET), _AstBudget) else None,
+                                    )
+                                    if specified
+                                    else frozenset()
+                                )
                                 cwds = resolved | (cwds if None in raw_cwds else frozenset())
                         commands = _ast_call_arg_candidates(node, 0, ("args", "command", "cmd"), bindings)
                         for command in commands:
@@ -2862,7 +3297,7 @@ def _scan_inline_python_code(
                                 return hit
         except RecursionError:
             return "内联 Python 语法树嵌套深度超出静态审查上限", "<AST_RECURSION_LIMIT>", _compact_snippet(used_src)
-        except _AstScanBudgetExceeded:
+        except (_AstScanBudgetExceeded, MemoryError):
             return "内联 Python 静态审查超出预算上限", "<AST_BUDGET_LIMIT>", _compact_snippet(used_src)
         if has_raw_nul:
             return "内联 Python 含空字节无法静态确证安全", "<NUL_BYTE>", _compact_snippet(py_code.replace("\x00", "\\x00"))
@@ -2887,27 +3322,67 @@ def _ast_dict_field(fields, keys, default=_AST_DYNAMIC):
 
 
 def _ast_workflow_tool_arguments(node, bindings):
-    """仅展开静态确定的序列与字典；未知解包不能覆盖已知安全实参而获准。"""
-    positions = [()]
+    """仅展开静态确定的序列与字典；未知解包不能覆盖已知安全实参而获准。展开前先预检乘积规模与预算防 MemoryError。"""
+    budget = bindings.get(_AST_BUDGET) if isinstance(bindings, dict) else None
+    if not isinstance(budget, _AstBudget):
+        budget = None
+    positions: List[Tuple[Any, ...]] = [()]
     for arg in node.args:
         if isinstance(arg, ast.Starred):
-            expanded = _eval_ast_path_candidates(arg.value, bindings)
+            expanded = _eval_ast_path_candidates(arg.value, bindings, budget=budget)
             if any(not isinstance(value, tuple) for value in expanded):
                 return None
-            positions = [prev + tuple(_ast_values(item) for item in value) for prev in positions for value in expanded]
+            prod_count = len(positions) * len(expanded)
+            if prod_count > _AST_MAX_CANDIDATES:
+                if budget is not None:
+                    budget.charge_product_step(min(prod_count, _AST_MAX_COPY_ENTRIES + 1))
+                return None
+            total_items = 0
+            for value in expanded:
+                if len(value) > _AST_MAX_TUPLE_NODES:
+                    return None
+                total_items += len(value)
+            alloc_cost = len(positions) * total_items
+            if alloc_cost > _AST_MAX_COPY_ENTRIES:
+                if budget is not None:
+                    budget.charge_copy_entries(alloc_cost)
+                return None
+            if budget is not None:
+                budget.charge_product_step(max(1, prod_count))
+                if alloc_cost > 0:
+                    budget.charge_copy_entries(alloc_cost)
+            wrapped_expanded = [tuple(_ast_values(item) for item in value) for value in expanded]
+            next_positions: List[Tuple[Any, ...]] = []
+            for prev in positions:
+                for wval in wrapped_expanded:
+                    if len(prev) + len(wval) > _AST_MAX_TUPLE_NODES:
+                        return None
+                    next_positions.append(prev + wval)
+            positions = next_positions
         else:
-            values = _eval_ast_path_candidates(arg, bindings)
-            positions = [prev + (values,) for prev in positions]
+            values = _eval_ast_path_candidates(arg, bindings, budget=budget)
+            if budget is not None:
+                budget.charge_product_step(max(1, len(positions)))
+            next_positions = []
+            for prev in positions:
+                if len(prev) + 1 > _AST_MAX_TUPLE_NODES:
+                    return None
+                next_positions.append(prev + (values,))
+            positions = next_positions
         if len(positions) > _AST_MAX_CANDIDATES:
             return None
     fields = _eval_ast_path_candidates(ast.Dict(
         keys=[ast.Constant(value=kw.arg) if kw.arg is not None else None for kw in node.keywords],
         values=[kw.value for kw in node.keywords],
-    ), bindings)
+    ), bindings, budget=budget)
     if any(not isinstance(value, _AstDict) or value.uncertain for value in fields):
         return None
     if len(positions) * len(fields) > _AST_MAX_CANDIDATES:
+        if budget is not None:
+            budget.charge_product_step(min(len(positions) * len(fields), _AST_MAX_COPY_ENTRIES + 1))
         return None
+    if budget is not None and positions and fields:
+        budget.charge_product_step(len(positions) * len(fields))
     def _tool_args_from_call(args_tuple: Tuple[Any, ...], kw_dict: _AstDict) -> Any:
         if len(args_tuple) > 1:
             return args_tuple[1]
@@ -3046,6 +3521,7 @@ def _scan_workflow_python_code(
                         resolved_cwds = _ast_product(
                             [_ast_values(bindings.get(_AST_CWD, base_cwd or "")), cwds],
                             lambda parts: _ast_resolve_cwd(parts[1], parts[0]),
+                            budget=bindings.get(_AST_BUDGET) if isinstance(bindings.get(_AST_BUDGET), _AstBudget) else None,
                         )
                         for cwd in resolved_cwds:
                             if not isinstance(cwd, str):
@@ -3099,7 +3575,7 @@ def _scan_workflow_python_code(
                                 return "动态工作流 agent() 指定项目外工作目录", _format_ast_candidates(ag_cwd), snippet
     except RecursionError:
         return "动态工作流语法树嵌套深度超出静态审查上限", "<AST_RECURSION_LIMIT>", _compact_snippet(py_code)
-    except _AstScanBudgetExceeded:
+    except (_AstScanBudgetExceeded, MemoryError):
         return "动态工作流静态审查超出预算上限", "<AST_BUDGET_LIMIT>", _compact_snippet(py_code)
     return None
 
@@ -3998,8 +4474,14 @@ def _heavy_min_streams() -> int:
         return 2
 
 
+_AGY_TOOL_ALIASES_LOWER: Dict[str, str] = {
+    k.lower(): v for k, v in handoff_gate.AGY_TOOL_ALIASES.items()
+}
+
+
 def _native_tool_name(name: str) -> str:
-    return name.rsplit(".", 1)[-1].rsplit("__", 1)[-1]
+    base = name.rsplit(".", 1)[-1].rsplit("__", 1)[-1].rsplit(":", 1)[-1]
+    return _AGY_TOOL_ALIASES_LOWER.get(base.lower(), base)
 
 
 def _native_dispatch(name: str, args: Dict[str, Any]) -> bool:
@@ -4572,10 +5054,86 @@ def _load_harness_metrics_module(script: Path) -> Any:
     return metrics
 
 
-def _find_unpaged_git_command(command: str, depth: int = 0) -> Optional[str]:
+_SAFE_PAGER_VALUES = frozenset({"", "cat", "true"})
+_SAFE_GIT_CORE_PAGER_VALUES = frozenset({"", "cat"})
+_SAFE_GIT_CMD_PAGER_VALUES = frozenset({"", "cat", "false", "0", "no", "off"})
+_INLINE_PAGER_ASSIGN_RE = re.compile(
+    r"""(?:^|[\s;|&(=])(?:\$env:)?(GIT_PAGER|PAGER)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;|&()]*))""",
+    re.I,
+)
+
+
+def _extract_clause_pager_env(
+    raw_clause: str,
+    mask_clause: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """仅从当前子句未被引号/注释包裹的环境赋值中提取 (GIT_PAGER, PAGER) 末次值，不跨分句或引号内脚本泄漏。"""
+    mask = (
+        mask_clause
+        if (mask_clause is not None and len(mask_clause) == len(raw_clause))
+        else _shell_lex.strip_quoted_segments(raw_clause)
+    )
+    git_pager_val: Optional[str] = None
+    pager_val: Optional[str] = None
+    for m in _INLINE_PAGER_ASSIGN_RE.finditer(raw_clause):
+        var_name = m.group(1).upper()
+        if mask[m.start(1):m.end(1)].upper() != var_name:
+            continue
+        raw_val = next((g for g in m.groups()[1:] if g is not None), "")
+        cleaned = raw_val.strip().lower()
+        if var_name == "GIT_PAGER":
+            git_pager_val = cleaned
+        else:
+            pager_val = cleaned
+    return git_pager_val, pager_val
+
+
+def _inline_git_pager_disabled(command: str) -> bool:
+    """按 Git 优先级（GIT_PAGER 严格高于 PAGER）判定单子句内联赋值是否确证禁用了分页器。"""
+    git_pager_val, pager_val = _extract_clause_pager_env(command)
+    if git_pager_val is not None:
+        return git_pager_val in _SAFE_PAGER_VALUES
+    if pager_val is not None:
+        return pager_val in _SAFE_PAGER_VALUES
+    return False
+
+
+def _is_persistent_pager_stmt(mask_stmt: str) -> bool:
+    stripped = mask_stmt.strip()
+    return bool(
+        re.match(r"^(?:export|set)\s+", stripped, re.I)
+        or re.match(r"^\$env:(?:GIT_PAGER|PAGER)\s*=", stripped, re.I)
+    )
+
+
+def _apply_git_c_pager_spec(
+    spec: str,
+    core_pager_safe: Optional[bool],
+    cmd_pager_safe: Dict[str, bool],
+) -> Optional[bool]:
+    """精确解析 git -c core.pager=... 与 -c pager.<cmd>=...：仅 core.pager=cat/"" 与 pager.<cmd>=false/cat/"" 视为禁分页。"""
+    key, sep, val = spec.partition("=")
+    if not sep:
+        return core_pager_safe
+    k = key.strip().lower()
+    v = val.strip().strip("\"'").strip().lower()
+    if k == "core.pager":
+        return v in _SAFE_GIT_CORE_PAGER_VALUES
+    if k.startswith("pager.") and len(k) > len("pager."):
+        sub = k[len("pager."):]
+        cmd_pager_safe[sub] = v in _SAFE_GIT_CMD_PAGER_VALUES
+    return core_pager_safe
+
+
+def _find_unpaged_git_command(
+    command: str,
+    depth: int = 0,
+    *,
+    noninteractive_tty: bool = False,
+    inherited_git_pager: Optional[str] = None,
+    inherited_pager: Optional[str] = None,
+) -> Optional[str]:
     if depth > MAX_WRAPPER_DEPTH or not command or not re.search(r"\bgit\b", command, re.I):
-        return None
-    if re.search(r"(?:^|[\s;|&(])(?:\$env:)?(?:GIT_PAGER|PAGER)\s*=", command, re.I):
         return None
     masked = _shell_lex.strip_quoted_segments(command)
     chars = list(masked)
@@ -4598,8 +5156,23 @@ def _find_unpaged_git_command(command: str, depth: int = 0) -> Optional[str]:
         stmts.append((command[pos:m.start()], masked_no_sub[pos:m.start()]))
         pos = m.end()
     stmts.append((command[pos:], masked_no_sub[pos:]))
+    cur_gp = inherited_git_pager
+    cur_pg = inherited_pager
     for raw_stmt, mask_stmt in stmts:
-        if not raw_stmt.strip() or not re.search(r"\bgit\b", raw_stmt, re.I):
+        if not raw_stmt.strip():
+            continue
+        mask_stripped = mask_stmt.strip()
+        if re.match(r"^unset\s+.*\bGIT_PAGER\b", mask_stripped, re.I):
+            cur_gp = None
+        if re.match(r"^unset\s+.*\bPAGER\b", mask_stripped, re.I):
+            cur_pg = None
+        if _is_persistent_pager_stmt(mask_stmt):
+            stmt_gp, stmt_pg = _extract_clause_pager_env(raw_stmt, mask_stmt)
+            if stmt_gp is not None:
+                cur_gp = stmt_gp
+            if stmt_pg is not None:
+                cur_pg = stmt_pg
+        if not re.search(r"\bgit\b", raw_stmt, re.I):
             continue
         pipe_parts = list(re.finditer(r"(?<!\|)\|(?!\|)", mask_stmt))
         if pipe_parts:
@@ -4607,12 +5180,28 @@ def _find_unpaged_git_command(command: str, depth: int = 0) -> Optional[str]:
             raw_stmt, mask_stmt = raw_stmt[last_p:], mask_stmt[last_p:]
         if re.search(r"(?<![2])>", mask_stmt):
             continue
-        clause = raw_stmt.strip().strip("()")
+        start_i = 0
+        end_i = len(raw_stmt)
+        while start_i < end_i and raw_stmt[start_i] in " \t\r\n(":
+            start_i += 1
+        while end_i > start_i and raw_stmt[end_i - 1] in " \t\r\n)":
+            end_i -= 1
+        clause = raw_stmt[start_i:end_i]
+        mask_clause = mask_stmt[start_i:end_i]
         if not clause:
             continue
-        tokens, inner = _shell_lex.peel_shell_command(clause, respect_pager=True)
+        clause_gp, clause_pg = _extract_clause_pager_env(clause, mask_clause)
+        eff_gp = clause_gp if clause_gp is not None else cur_gp
+        eff_pg = clause_pg if clause_pg is not None else cur_pg
+        tokens, inner = _shell_lex.peel_shell_command(clause, respect_pager=False)
         if inner is not None:
-            hit = _find_unpaged_git_command(inner, depth + 1)
+            hit = _find_unpaged_git_command(
+                inner,
+                depth + 1,
+                noninteractive_tty=noninteractive_tty,
+                inherited_git_pager=eff_gp,
+                inherited_pager=eff_pg,
+            )
             if hit:
                 return hit
             continue
@@ -4620,34 +5209,69 @@ def _find_unpaged_git_command(command: str, depth: int = 0) -> Optional[str]:
             head = Path(tokens[0].replace(chr(92), "/")).name.lower().removesuffix(".exe")
             if head == "git":
                 gi = 1
-                safe_pager = False
+                no_pager_flag = False
+                explicit_paginate = False
+                core_pager_safe: Optional[bool] = None
+                cmd_pager_safe: Dict[str, bool] = {}
                 subcmd = ""
                 while gi < len(tokens):
                     gt = tokens[gi]
                     gl = gt.lower()
-                    if gt in ("-P", "--no-pager") or gl.startswith(("-c=core.pager=", "--config-env=core.pager")):
-                        safe_pager = True
-                        break
+                    if gt in ("-P", "--no-pager"):
+                        no_pager_flag = True
+                        explicit_paginate = False
+                        gi += 1
+                        continue
+                    if gt in ("-p", "--paginate"):
+                        explicit_paginate = True
+                        no_pager_flag = False
+                        gi += 1
+                        continue
                     if gl in ("-h", "--help", "-v", "--version"):
-                        safe_pager = True
+                        no_pager_flag = True
+                        explicit_paginate = False
                         break
+                    if gl.startswith("--config-env="):
+                        gi += 1
+                        continue
+                    if gl.startswith("-c="):
+                        core_pager_safe = _apply_git_c_pager_spec(gt[3:], core_pager_safe, cmd_pager_safe)
+                        gi += 1
+                        continue
                     if gt in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env") and gi + 1 < len(tokens):
-                        if gt == "-c" and tokens[gi + 1].lower().startswith(("core.pager=", "pager.")):
-                            safe_pager = True
-                            break
+                        if gt == "-c":
+                            core_pager_safe = _apply_git_c_pager_spec(tokens[gi + 1], core_pager_safe, cmd_pager_safe)
                         gi += 2
                         continue
-                    if gt.startswith("-c") and len(gt) > 2 and gt[2:].lower().startswith(("core.pager=", "pager.")):
-                        safe_pager = True
-                        break
+                    if gt.startswith("-c") and len(gt) > 2:
+                        core_pager_safe = _apply_git_c_pager_spec(gt[2:], core_pager_safe, cmd_pager_safe)
+                        gi += 1
+                        continue
                     if gt.startswith("-"):
                         gi += 1
                         continue
                     subcmd = gl
                     break
-                if not safe_pager and subcmd in ("log", "show", "diff", "reflog", "shortlog"):
+                # Git 实际生效优先级：-P/--no-pager > pager.<cmd>=false > GIT_PAGER > core.pager > PAGER
+                if no_pager_flag:
+                    safe_pager = True
+                elif cmd_pager_safe.get(subcmd) is True:
+                    safe_pager = True
+                elif eff_gp is not None:
+                    safe_pager = eff_gp in _SAFE_PAGER_VALUES
+                elif subcmd in cmd_pager_safe:
+                    safe_pager = cmd_pager_safe[subcmd]
+                elif core_pager_safe is not None:
+                    safe_pager = core_pager_safe
+                elif eff_pg is not None:
+                    safe_pager = eff_pg in _SAFE_PAGER_VALUES
+                else:
+                    safe_pager = False
+                if not safe_pager and (explicit_paginate or (not noninteractive_tty and subcmd in ("log", "show", "diff", "reflog", "shortlog"))):
                     rest = [r.lower() for r in tokens[gi + 1:]]
-                    if not any(r in ("-h", "--help", "-q", "--quiet") for r in rest) and not (subcmd == "diff" and "--exit-code" in rest):
+                    if not any(r in ("-h", "--help", "-q", "--quiet") for r in rest) and not (
+                        not explicit_paginate and subcmd == "diff" and "--exit-code" in rest
+                    ):
                         return " ".join(tokens[:min(len(tokens), 6)])
     return None
 
@@ -4727,6 +5351,44 @@ def _is_bare_headless_cli(tokens: List[str]) -> bool:
             or bare_agy_headless)
 
 
+def _shell_pager_state(payload: Dict[str, Any], tool_name: str, args: Dict[str, Any]) -> Tuple[bool, bool]:
+    """返回 (env_pager_disabled, tty_disabled)：遵循 GIT_PAGER > PAGER 优先级，且 tty/pty 冲突时不误判非交互。"""
+    env_pager_disabled = False
+    env_map = args.get("env") if isinstance(args.get("env"), dict) else None
+    if env_map:
+        norm_env: Dict[str, Any] = {}
+        for env_k, env_v in env_map.items():
+            norm_env[str(env_k).strip().upper()] = env_v
+        if "GIT_PAGER" in norm_env:
+            gp = norm_env["GIT_PAGER"]
+            env_pager_disabled = isinstance(gp, str) and gp.strip().lower() in _SAFE_PAGER_VALUES
+        elif "PAGER" in norm_env:
+            pg = norm_env["PAGER"]
+            env_pager_disabled = isinstance(pg, str) and pg.strip().lower() in _SAFE_PAGER_VALUES
+
+    tty_keys = ("tty", "TTY", "pty", "PTY", "interactive", "Interactive", "use_tty", "allocate_tty")
+    saw_tty_true = False
+    saw_tty_false = False
+    for container in (args, payload):
+        if not isinstance(container, dict):
+            continue
+        for key in tty_keys:
+            val = container.get(key)
+            if val is True:
+                saw_tty_true = True
+            elif val is False:
+                saw_tty_false = True
+    is_code_mode = str(tool_name or "").strip().lower() == "code_mode"
+    tty_disabled = (not saw_tty_true) and (saw_tty_false or is_code_mode)
+    return env_pager_disabled, tty_disabled
+
+
+def _is_noninteractive_shell_call(payload: Dict[str, Any], tool_name: str, args: Dict[str, Any]) -> bool:
+    """识别显式声明非交互/无 PTY 或环境变量禁用分页的命令调用，遵循 GIT_PAGER > PAGER 且 tty/pty 冲突不放行。"""
+    env_pager_disabled, tty_disabled = _shell_pager_state(payload, tool_name, args)
+    return env_pager_disabled or tty_disabled
+
+
 def _screen_dispatch(payload, tool_name, args, command):
     """只读预审命令及重负载范围，票据状态由会话锁内的检查处理。"""
     if not _dispatch_gate_enabled():
@@ -4752,13 +5414,15 @@ def _screen_dispatch(payload, tool_name, args, command):
                 ), []
     heavy_tickets = []
     if command:
-        unpaged_git = _find_unpaged_git_command(command)
-        if unpaged_git:
-            return (
-                "deny",
-                f"【user-guard】禁止在伪终端裸跑可能拉起交互式分页器的 Git 命令（{unpaged_git}），"
-                "否则 /usr/bin/pager (less) 会等待按键卡死后台任务；请改用 `git --no-pager ...` 或前置 `GIT_PAGER=cat`。",
-            ), []
+        env_pager_disabled, tty_disabled = _shell_pager_state(payload, tool_name, args)
+        if not env_pager_disabled:
+            unpaged_git = _find_unpaged_git_command(command, noninteractive_tty=tty_disabled)
+            if unpaged_git:
+                return (
+                    "deny",
+                    f"【user-guard】禁止在伪终端裸跑可能拉起交互式分页器的 Git 命令（{unpaged_git}），"
+                    "否则 /usr/bin/pager (less) 会等待按键卡死后台任务；请改用 `git --no-pager ...` 或前置 `GIT_PAGER=cat`。",
+                ), []
         if not args.get("IsDaemon"):
             hanging_gui = _find_hanging_gui_command(command)
             if hanging_gui:
@@ -5091,6 +5755,12 @@ def _extract_payload_tool_call_id(payload: Dict[str, Any]) -> str:
     ).strip()
 
 
+_LEASE_SCAN_CHUNK_BYTES = 512 * 1024
+_LEASE_SCAN_MAX_BYTES = 16 * 1024 * 1024
+_LEASE_SCAN_MAX_LINE_BYTES = 8 * 1024 * 1024
+_MAX_PENDING_BOUNDARY_LEASES = 16
+
+
 def _transcript_has_settled_success_since(
     tp_path: Path,
     byte_offset: int,
@@ -5098,60 +5768,87 @@ def _transcript_has_settled_success_since(
     expected_call_id: str = "",
     expected_tool: str = "",
     expected_target: str = "",
+    required_path_hint: str = "",
+    disallow_fallback: bool = False,
+    max_scan_bytes: int = _LEASE_SCAN_MAX_BYTES,
 ) -> Tuple[Optional[bool], int]:
-    """检查自 byte_offset 起轨迹中与待批外部调用绑定的工具结果是否成功落地：禁止无关工具结果误激活租约。"""
+    """按块 LF 分帧扫描自 byte_offset 起已落盘的完整记录；遇 >8 MiB 超长 LF 行跳帧推进游标，绝不卡死也不送入 json.loads，且不越过末尾未闭合半行。"""
     try:
         cur_size = tp_path.stat().st_size
         if cur_size <= byte_offset or byte_offset < 0:
             return None, cur_size
-        with tp_path.open("rb") as f:
-            f.seek(byte_offset)
-            chunk = f.read(min(cur_size - byte_offset, 512 * 1024))
     except OSError:
         return None, 0
+
     exp_id = str(expected_call_id or "").strip()
     exp_tool = _native_tool_name(str(expected_tool or "")).lower()
     exp_norm_target = str(expected_target or "").replace("\\", "/").strip().lower()
     exp_name_hint = Path(exp_norm_target).name if exp_norm_target and not exp_norm_target.startswith("<") else ""
+    req_path_hint = str(required_path_hint or "").replace("\\", "/").strip().lower()
 
     def _entry_matches_binding(rec_id: str, rec_tool: str, text_blob: str) -> bool:
         if exp_id and rec_id:
-            return rec_id == exp_id
-        # 只要未通过双向 call_id 精确配对，必须同时满足工具名（若已知）与待批外部目标路径特征
-        if rec_tool and exp_tool:
-            r_norm = _native_tool_name(rec_tool).lower()
-            if r_norm != exp_tool:
+            if rec_id != exp_id:
                 return False
-        if exp_id and not rec_id:
-            if not (rec_tool and exp_tool and _native_tool_name(rec_tool).lower() == exp_tool):
+            if rec_tool and exp_tool and _native_tool_name(rec_tool).lower() != exp_tool:
                 return False
+            return True
+        if disallow_fallback:
+            return False
+        # 未通过双向 call_id 精确配对时，必须具备明确工具名且归一化后匹配预期写工具，并命中目标文件名；
+        # 轨迹记录缺失 rec_tool 时绝不得仅凭 basename 子串命中写租约。
+        if not rec_tool:
+            return False
+        r_norm = _native_tool_name(rec_tool).lower()
+        if exp_tool and r_norm != exp_tool:
+            return False
         if not exp_name_hint:
             return False
         norm_blob = text_blob.replace("\\", "/").lower()
+        if req_path_hint:
+            pat = r"(?:^|[^a-z0-9_.-])" + re.escape(req_path_hint) + r"(?:$|[^a-z0-9_.-])"
+            if not re.search(pat, norm_blob):
+                return False
+            return True
         if exp_name_hint not in norm_blob:
             return False
         return True
 
     saw_outcome: Optional[bool] = None
     call_id_to_tool: Dict[str, str] = {}
-    for raw_line in chunk.splitlines():
+    scanned_offset = byte_offset
+    total_read = 0
+    carry = b""
+    scan_cap = max(_LEASE_SCAN_CHUNK_BYTES, int(max_scan_bytes))
+
+    def _record_outcome(failed: bool) -> None:
+        nonlocal saw_outcome
+        # 同一待批目标一旦先见明确失败/拒绝，保持 fail-closed，后续记录不得将其翻转为 True
+        if failed:
+            saw_outcome = False
+        elif saw_outcome is None:
+            saw_outcome = True
+
+    def _process_raw_line(raw_line: bytes) -> None:
         if not raw_line.strip():
-            continue
+            return
         try:
-            entry = json.loads(user_words.decode_jsonl_line(raw_line))
-        except (ValueError, RecursionError):
-            continue
+            entry = json.loads(_core.decode_jsonl_line(raw_line))
+        except (ValueError, UnicodeError, RecursionError):
+            return
         if not isinstance(entry, dict):
-            continue
+            return
         typ = entry.get("type")
         if typ == "response_item" and isinstance(entry.get("payload"), dict):
             pl = entry["payload"]
             if pl.get("type") == "function_call" and pl.get("call_id"):
                 call_id_to_tool[str(pl["call_id"]).strip()] = str(pl.get("name") or "")
         elif typ == "assistant" and isinstance(entry.get("message"), dict):
-            for blk in entry["message"].get("content") or []:
-                if isinstance(blk, dict) and blk.get("type") == "tool_use" and blk.get("id"):
-                    call_id_to_tool[str(blk["id"]).strip()] = str(blk.get("name") or "")
+            msg_content = entry["message"].get("content")
+            if isinstance(msg_content, list):
+                for blk in msg_content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use" and blk.get("id"):
+                        call_id_to_tool[str(blk["id"]).strip()] = str(blk.get("name") or "")
         elif typ in ("TOOL_CALL", "TOOL_USE") and entry.get("id"):
             call_id_to_tool[str(entry["id"]).strip()] = str(entry.get("name") or entry.get("tool_name") or "")
 
@@ -5161,7 +5858,7 @@ def _transcript_has_settled_success_since(
             rec_tool = str(entry.get("tool_name") or entry.get("name") or res_obj.get("tool_name") or res_obj.get("name") or call_id_to_tool.get(rec_id, "")).strip()
             out_txt = str(entry.get("content") or res_obj.get("output") or res_obj.get("error") or "")
             if not _entry_matches_binding(rec_id, rec_tool, out_txt):
-                continue
+                return
             low_txt = out_txt.lower()
             failed = (
                 entry.get("status") == "ERROR"
@@ -5170,7 +5867,7 @@ def _transcript_has_settled_success_since(
                 or "rejected" in low_txt
                 or "cancelled" in low_txt
             )
-            saw_outcome = not failed
+            _record_outcome(failed)
         elif typ == "response_item" and isinstance(entry.get("payload"), dict):
             pl = entry["payload"]
             if pl.get("type") == "function_call_output":
@@ -5178,10 +5875,10 @@ def _transcript_has_settled_success_since(
                 rec_tool = str(pl.get("name") or call_id_to_tool.get(rec_id, "")).strip()
                 out_txt = str(pl.get("output") or "")
                 if not _entry_matches_binding(rec_id, rec_tool, out_txt):
-                    continue
+                    return
                 low_txt = out_txt.lower()
                 failed = "denied" in low_txt or "rejected" in low_txt or "permission" in low_txt
-                saw_outcome = not failed
+                _record_outcome(failed)
         elif typ == "user" and isinstance(entry.get("message"), dict):
             blocks = entry["message"].get("content")
             if isinstance(blocks, list):
@@ -5194,8 +5891,144 @@ def _transcript_has_settled_success_since(
                             continue
                         low_txt = out_txt.lower()
                         failed = bool(blk.get("is_error")) or "denied" in low_txt or "rejected" in low_txt
-                        saw_outcome = not failed
-    return saw_outcome, cur_size
+                        _record_outcome(failed)
+
+    skipping_oversize = False
+    skipped_line_bytes = 0
+    try:
+        with tp_path.open("rb") as f:
+            f.seek(byte_offset)
+            while total_read < scan_cap:
+                to_read = min(_LEASE_SCAN_CHUNK_BYTES, scan_cap - total_read)
+                raw_chunk = f.read(to_read)
+                if not raw_chunk:
+                    break
+                total_read += len(raw_chunk)
+
+                if skipping_oversize:
+                    nl_pos = raw_chunk.find(b"\n")
+                    if nl_pos == -1:
+                        skipped_line_bytes += len(raw_chunk)
+                        continue
+                    scanned_offset += skipped_line_bytes + nl_pos + 1
+                    skipping_oversize = False
+                    skipped_line_bytes = 0
+                    raw_chunk = raw_chunk[nl_pos + 1 :]
+                    if not raw_chunk:
+                        continue
+
+                pos = 0
+                chunk_len = len(raw_chunk)
+                while pos < chunk_len:
+                    nl_pos = raw_chunk.find(b"\n", pos)
+                    if nl_pos == -1:
+                        rem = raw_chunk[pos:]
+                        if len(carry) + len(rem) > _LEASE_SCAN_MAX_LINE_BYTES:
+                            skipped_line_bytes = len(carry) + len(rem)
+                            carry = b""
+                            skipping_oversize = True
+                        else:
+                            carry += rem
+                        break
+                    seg = raw_chunk[pos : nl_pos + 1]
+                    line_total_len = len(carry) + len(seg)
+                    if line_total_len > _LEASE_SCAN_MAX_LINE_BYTES:
+                        carry = b""
+                        scanned_offset += line_total_len
+                    else:
+                        full_line = carry + seg
+                        carry = b""
+                        raw_line = full_line[:-1]
+                        if raw_line.endswith(b"\r"):
+                            raw_line = raw_line[:-1]
+                        _process_raw_line(raw_line)
+                        scanned_offset += line_total_len
+                    pos = nl_pos + 1
+    except OSError:
+        return saw_outcome, scanned_offset
+    return saw_outcome, scanned_offset
+
+
+def _pending_lease_slot_key(item: Dict[str, Any]) -> str:
+    cid = str(item.get("call_id") or "").strip()
+    if cid:
+        return f"id:{cid}"
+    return (
+        f"target:{_native_tool_name(str(item.get('tool_name') or '')).lower()}"
+        f"|{item.get('scope_key') or ''}|{item.get('ext_target') or ''}"
+    )
+
+
+def _load_pending_boundary_queue(state: Dict[str, Any], now: float) -> List[Dict[str, Any]]:
+    """合并读取新多槽 pending_queue 与旧单槽 pending，过滤过期项并保持最多 16 槽有界队列。"""
+    candidates: List[Dict[str, Any]] = []
+    raw_queue = state.get("pending_queue")
+    if isinstance(raw_queue, list):
+        candidates.extend(item for item in raw_queue if isinstance(item, dict))
+    legacy_pending = state.get("pending")
+    if isinstance(legacy_pending, dict):
+        candidates.append(legacy_pending)
+    deduped: Dict[str, Dict[str, Any]] = {}
+    for item in candidates:
+        scope = item.get("scope_key")
+        off = item.get("offset")
+        if not isinstance(scope, str) or not scope or type(off) is not int or off < 0:
+            continue
+        created = item.get("created_at")
+        if isinstance(created, (int, float)) and not isinstance(created, bool):
+            if now - float(created) > _BOUNDARY_LEASE_TTL_SEC:
+                continue
+        slot = _pending_lease_slot_key(item)
+        if slot in deduped:
+            del deduped[slot]
+        deduped[slot] = dict(item)
+    items = list(deduped.values())
+    if len(items) > _MAX_PENDING_BOUNDARY_LEASES:
+        items = items[-_MAX_PENDING_BOUNDARY_LEASES:]
+    return items
+
+
+def _apply_pending_path_hints(pending_queue: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """当 pending_queue 存在多个不同目录的同名未决目标时，为碰撞项持久化最小可区分父目录后缀，禁止单回执跨目录或跨轮误激租约。"""
+    parsed: List[Tuple[str, List[str], str]] = []
+    for item in pending_queue:
+        scope = str(item.get("scope_key") or "")
+        norm_t = str(item.get("ext_target") or "").replace("\\", "/").strip().lower()
+        segs = [s for s in norm_t.split("/") if s] if norm_t and not norm_t.startswith("<") else []
+        bname = segs[-1] if segs else ""
+        parsed.append((scope, segs, bname))
+
+    updated: List[Dict[str, Any]] = []
+    for idx, (item, (scope, segs, bname)) in enumerate(zip(pending_queue, parsed)):
+        prev_hint = str(item.get("required_path_hint") or "").replace("\\", "/").strip().lower()
+        prev_disallow = bool(item.get("disallow_fallback"))
+        if not bname:
+            updated.append(item)
+            continue
+        colliding = [
+            other_segs
+            for j, (other_scope, other_segs, other_bname) in enumerate(parsed)
+            if j != idx and other_bname == bname and other_scope != scope
+        ]
+        if not colliding:
+            updated.append(item)
+            continue
+        if len(segs) < 2:
+            updated.append({**item, "required_path_hint": prev_hint, "disallow_fallback": True})
+            continue
+        chosen = ""
+        for k in range(2, len(segs) + 1):
+            cand_tail = segs[-k:]
+            if all(other_segs[-k:] != cand_tail for other_segs in colliding):
+                chosen = "/".join(cand_tail)
+                break
+        if not chosen:
+            updated.append({**item, "required_path_hint": prev_hint, "disallow_fallback": True})
+        else:
+            # 若已有更长的历史消歧后缀则保留更严格者，防止兄弟项获批移除后退化回纯文件名匹配
+            eff_hint = prev_hint if (prev_hint and len(prev_hint.split("/")) > len(chosen.split("/"))) else chosen
+            updated.append({**item, "required_path_hint": eff_hint, "disallow_fallback": prev_disallow})
+    return updated
 
 
 def _reconcile_and_check_boundary_lease_locked(
@@ -5210,7 +6043,7 @@ def _reconcile_and_check_boundary_lease_locked(
     call_id: str = "",
     tool_name: str = "",
 ) -> bool:
-    """在会话状态锁内对账已获用户放行的项目外目录租约；批准证据强绑定至待批工具调用标识与外部目标范围。"""
+    """在会话状态锁内对账已获用户放行的项目外目录租约；支持并发多槽 pending 队列并强绑定调用标识与外部目标范围。"""
     if _is_headless_subtask() or not user_words.valid_session_id(sid):
         return False
     tp_str = str(transcript_path_raw or "").strip()
@@ -5222,38 +6055,66 @@ def _reconcile_and_check_boundary_lease_locked(
     scope_key = _boundary_lease_scope_key(action_desc, ext_target, base_cwd, protected_state)
     if not scope_key:
         return False
+    try:
+        cur_size = tp_path.stat().st_size
+    except OSError:
+        return False
+
     lease_file = state_dir / f"{sid}_boundary_leases.json"
     raw_state = user_words._read_state_json(lease_file)
     state = raw_state if isinstance(raw_state, dict) else {}
     leases = dict(state.get("leases")) if isinstance(state.get("leases"), dict) else {}
     now = time.time()
     leases = {k: float(exp) for k, exp in leases.items() if isinstance(exp, (int, float)) and float(exp) > now}
-    pending = state.get("pending") if isinstance(state.get("pending"), dict) else None
-    changed = False
-    if pending and isinstance(pending.get("scope_key"), str) and isinstance(pending.get("offset"), int):
-        outcome, cur_size = _transcript_has_settled_success_since(
+    raw_pending = _load_pending_boundary_queue(state, now)
+    pending_queue = _apply_pending_path_hints(raw_pending)
+    changed = pending_queue != raw_pending
+    remaining_pending: List[Dict[str, Any]] = []
+    granted_scopes: set[str] = set()
+
+    for item in pending_queue:
+        item_scope = str(item["scope_key"])
+        item_offset = int(item["offset"])
+        if item_scope in leases:
+            changed = True
+            continue
+        outcome, scanned_offset = _transcript_has_settled_success_since(
             tp_path,
-            int(pending["offset"]),
-            expected_call_id=str(pending.get("call_id") or ""),
-            expected_tool=str(pending.get("tool_name") or ""),
-            expected_target=str(pending.get("ext_target") or ""),
+            item_offset,
+            expected_call_id=str(item.get("call_id") or ""),
+            expected_tool=str(item.get("tool_name") or ""),
+            expected_target=str(item.get("ext_target") or ""),
+            required_path_hint=str(item.get("required_path_hint") or ""),
+            disallow_fallback=bool(item.get("disallow_fallback")),
         )
         if outcome is True:
-            leases[pending["scope_key"]] = now + _BOUNDARY_LEASE_TTL_SEC
-            pending = None
+            leases[item_scope] = now + _BOUNDARY_LEASE_TTL_SEC
+            granted_scopes.add(item_scope)
             changed = True
         elif outcome is False:
-            pending = None
             changed = True
-    else:
-        try:
-            cur_size = tp_path.stat().st_size
-        except OSError:
-            return False
+        else:
+            # 仅当本轮扫描命中总字节上限（未读到文件尾）时推进已完整扫描的游标，避免重复扫巨型历史又保留 call_id_to_tool 上下文
+            if scanned_offset > item_offset and (cur_size - item_offset) > _LEASE_SCAN_MAX_BYTES:
+                item = {**item, "offset": scanned_offset}
+                changed = True
+            remaining_pending.append(item)
+
+    if granted_scopes:
+        remaining_pending = [item for item in remaining_pending if item["scope_key"] not in granted_scopes]
+
     if scope_key in leases:
         if changed:
-            user_words.atomic_write_json(lease_file, {"leases": leases, "pending": pending})
+            user_words.atomic_write_json(
+                lease_file,
+                {
+                    "leases": leases,
+                    "pending": remaining_pending[-1] if remaining_pending else None,
+                    "pending_queue": remaining_pending,
+                },
+            )
         return True
+
     new_pending = {
         "scope_key": scope_key,
         "offset": cur_size,
@@ -5262,7 +6123,26 @@ def _reconcile_and_check_boundary_lease_locked(
         "tool_name": _native_tool_name(str(tool_name or "")),
         "ext_target": str(ext_target or ""),
     }
-    user_words.atomic_write_json(lease_file, {"leases": leases, "pending": new_pending})
+    new_slot = _pending_lease_slot_key(new_pending)
+    prev_same = next((item for item in remaining_pending if _pending_lease_slot_key(item) == new_slot), None)
+    if prev_same is not None:
+        if prev_same.get("required_path_hint"):
+            new_pending["required_path_hint"] = prev_same["required_path_hint"]
+        if prev_same.get("disallow_fallback"):
+            new_pending["disallow_fallback"] = True
+    remaining_pending = [item for item in remaining_pending if _pending_lease_slot_key(item) != new_slot]
+    remaining_pending.append(new_pending)
+    remaining_pending = _apply_pending_path_hints(remaining_pending)
+    if len(remaining_pending) > _MAX_PENDING_BOUNDARY_LEASES:
+        remaining_pending = remaining_pending[-_MAX_PENDING_BOUNDARY_LEASES:]
+    user_words.atomic_write_json(
+        lease_file,
+        {
+            "leases": leases,
+            "pending": remaining_pending[-1],
+            "pending_queue": remaining_pending,
+        },
+    )
     return False
 
 
@@ -5967,13 +6847,29 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
 
 
 def main() -> None:
-    with install_hook_self_guard(HOOKS_DIR):
-        _main_inner()
+    argv = sys.argv[1:]
+    is_help = False
+    for tok in argv:
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            is_help = True
+            break
+    if is_help:
+        with install_hook_self_guard(HOOKS_DIR) as guard:
+            _main_inner(guard)
+        return
+    cli_client, _cli_event, cli_state_dir = _peek_hook_cli_flags(argv)
+    tentative_client = user_words.detect_hook_client(cli_client, __file__, cli_state_dir)
+    with install_hook_self_guard(
+        HOOKS_DIR,
+        event_name="PreToolUse",
+        timeout_stdout_bytes=_timeout_fallback_stdout(tentative_client, "PreToolUse"),
+    ) as guard:
+        _main_inner(guard)
 
 
-def _main_inner() -> None:
-    from uguard_hook import pre_tool_failure, read_tool_hook_payload
-
+def _main_inner(self_guard: Any = None) -> None:
     parser = argparse.ArgumentParser(description="项目目录边界与防空转门禁")
     parser.add_argument("--client", choices=("auto", "antigravity", "claude", "codex"), default="auto")
     parser.add_argument("--state-dir", default="")
@@ -5995,6 +6891,9 @@ def _main_inner() -> None:
             sys.stderr.write(f"{client.title()} PreToolUse: {e}\n{traceback.format_exc()}\n")
             response = pre_tool_failure(client, "【user-guard】无法完成工具门禁核验，请重试该工具。")
 
+    if self_guard is not None and hasattr(self_guard, "disarm"):
+        if not self_guard.disarm():
+            return
     sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 

@@ -2,6 +2,43 @@
 # SPDX-License-Identifier: Apache-2.0
 """_harness.grounding - 零黑名单确定性事实锚定与通用文档卫生校验引擎。"""
 
+from __future__ import annotations
+
+import collections
+import contextlib
+import fnmatch
+from fractions import Fraction
+import json
+import os
+import re
+import subprocess
+import tempfile
+import tomllib
+from pathlib import Path
+
+from . import _facade
+from .config import (
+    HarnessError,
+    IGNORED_DIRS,
+    _atomic_json,
+    _clean_git_env,
+    _headless_tunables,
+    _is_link,
+    _optional_text,
+    _positive_int,
+    detect_workspace_mode,
+)
+from .upstream_audit import _collect_upstream_release_sync, audit_svg_geometry
+
+
+def _dispatch_attr(name):
+    override = _facade.resolve(name, None)
+    if override is not None:
+        return override
+    from . import dispatch as _dispatch
+    return getattr(_dispatch, name)
+
+
 _GROUNDING_GENERIC_ACRONYMS = frozenset({
     'API', 'CLI', 'CPU', 'GPU', 'RAM', 'OOM', 'ROM', 'SSD', 'SSH', 'SSL', 'TLS', 'TCP', 'UDP', 'DNS', 'URL', 'URI',
     'HTTP', 'HTTPS', 'JSON', 'JSONL', 'YAML', 'TOML', 'XML', 'HTML', 'CSS', 'SVG', 'PNG', 'JPG', 'PDF', 'DER', 'UTF',
@@ -55,8 +92,15 @@ def _extract_cjk_2grams(text):
     }
 
 
+_CAPACITY_THRESHOLD_CTX_RE = re.compile(
+    r'(?:上限|阈值|限制|超限|最大|最小|缓冲|输入|内存|预算|配额|钩子|'
+    r'\b(?:hook|stdin|input|buffer|rss|memory|cap|limit|max|threshold|quota)\b)',
+    re.I,
+)
+
+
 def _extract_anchor_numbers(text):
-    nums = {'0', '1', '2', '3', '4', '5', '7', '8', '10', '16', '32', '64', '100', '128', '256', '512', '1024'}
+    nums = {'0', '1', '2', '3', '4', '5', '7', '8', '10', '100'}
     for raw in re.findall(r'(?<![A-Za-z_])\d[\d_,]*(?:\.\d+)?(?![A-Za-z_])', text or ''):
         cleaned = raw.replace(',', '').replace('_', '')
         nums.add(cleaned)
@@ -86,6 +130,131 @@ def _extract_anchor_numbers(text):
             except ValueError:
                 pass
     return nums
+
+
+_CAP_UNIT_SCALES = {
+    'kib': 1024,
+    'mib': 1024 ** 2,
+    'gib': 1024 ** 3,
+}
+
+_BYTE_SEMANTIC_CTX_RE = re.compile(
+    r'(?:(?:^|[^A-Za-z0-9])(?:bytes?|octets?|mem(?:ory)?|rss|ram|vram|heap|buf(?:fer)?|chunk|'
+    r'stdin|stdout|stderr|filesize|file_size|max_size|min_size|block_size|page_size|slab_size|'
+    r'payload_size|body_size|cache_size|disk|storage|alloc|read_size|write_size|byte_len|'
+    r'byte_limit|size_limit|mem_limit|memory_limit|kib|mib|gib|kb|mb|gb)(?:$|[^A-Za-z0-9])|'
+    r'_(?:bytes?|mem|memory|rss|ram|buf|buffer|chunk|size|sz|kib|mib|gib|kb|mb|gb)\b|'
+    r'\b(?:bytes?|mem|memory|rss|ram|buf|buffer|chunk|size|kib|mib|gib)_|'
+    r'\.(?:read|read1|recv|peek)\s*\(|'
+    r'(?:字节|内存|显存|磁盘|缓存|体积|大小|容量))',
+    re.I,
+)
+
+_NON_BYTE_UNIT_CTX_RE = re.compile(
+    r'(?:(?:^|_)tokens?\b|\btokens?(?:_|$)|(?:^|_)chars?\b|(?:^|_)lines?\b|'
+    r'(?:^|_)turns?\b|(?:^|_)steps?\b|(?:^|_)secs?\b|(?:^|_)seconds?\b|(?:^|_)ms\b|'
+    r'(?:^|_)count\b|(?:^|_)ports?\b|(?:^|_)iters?\b|(?:^|_)iterations?\b|'
+    r'(?:^|_)context_window\b)',
+    re.I,
+)
+
+_EXPLICIT_BYTE_KEY_RE = re.compile(r'(?:bytes?|octets?|kib|mib|gib|kb|mb|gb)', re.I)
+
+
+def _capacity_to_bytes(raw_val, family):
+    scale = _CAP_UNIT_SCALES.get(family)
+    if not scale:
+        return None
+    cleaned = str(raw_val or '').replace(',', '').replace('_', '').strip()
+    if not cleaned:
+        return None
+    try:
+        frac = Fraction(cleaned) * scale
+    except (ValueError, ZeroDivisionError):
+        return None
+    return frac if frac > 0 else None
+
+
+def _extract_anchor_capacity_units(text):
+    """按字节语义与统一字节值提取源码/配置中真实声明的字节容量阈值，排除非字节计数并支持跨单位等价核验。"""
+    units = {'kib': set(), 'mib': set(), 'gib': set(), 'bytes': set()}
+    src = text or ''
+    if not src:
+        return units
+
+    def register_bytes(frac_bytes):
+        if frac_bytes is None or frac_bytes <= 0:
+            return
+        units['bytes'].add(frac_bytes)
+        if frac_bytes.denominator == 1:
+            ival = frac_bytes.numerator
+            if ival >= 1024 ** 3 and ival % (1024 ** 3) == 0:
+                units['gib'].add(str(ival // (1024 ** 3)))
+            if ival >= 1024 ** 2 and ival % (1024 ** 2) == 0:
+                units['mib'].add(str(ival // (1024 ** 2)))
+            if ival >= 1024 and ival % 1024 == 0:
+                units['kib'].add(str(ival // 1024))
+
+    def add_val(family, raw_val):
+        cleaned = str(raw_val or '').replace(',', '').replace('_', '').strip()
+        if not cleaned:
+            return
+        units[family].add(cleaned)
+        if '.' in cleaned:
+            with contextlib.suppress(ValueError):
+                units[family].add(f'{float(cleaned):g}')
+        register_bytes(_capacity_to_bytes(cleaned, family))
+
+    for m in re.finditer(r'(?<![A-Za-z0-9_.-])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(KB|KiB|MB|MiB|GB|GiB)\b', src, re.I):
+        u = m.group(2).lower()
+        fam = 'mib' if u in ('mb', 'mib') else ('kib' if u in ('kb', 'kib') else 'gib')
+        add_val(fam, m.group(1))
+    for m in re.finditer(r'(?<![A-Za-z0-9_])(?:(\d+)\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024|(\d+)\s*\*\s*1024\s*\*\*\s*3|(\d+)\s*<<\s*30)\b', src):
+        add_val('gib', next(g for g in m.groups() if g is not None))
+    for m in re.finditer(r'(?<![A-Za-z0-9_])(?:(\d+)\s*\*\s*1024\s*\*\s*1024(?!\s*\*\s*1024)|(\d+)\s*\*\s*1024\s*\*\*\s*2|(\d+)\s*<<\s*20)\b', src):
+        add_val('mib', next(g for g in m.groups() if g is not None))
+    for m in re.finditer(r'(?<![A-Za-z0-9_])(?:(\d+)\s*\*\s*1024\b(?!\s*\*\s*1024|\s*\*\*)|(\d+)\s*<<\s*10\b)', src):
+        add_val('kib', next(g for g in m.groups() if g is not None))
+    if re.search(r'(?<!\*\s)\b1024\s*(?:\*\s*1024\s*\*\s*1024|\*\*\s*3)\b', src):
+        add_val('gib', '1')
+    if re.search(r'(?<!\*\s)\b1024\s*(?:\*\s*1024(?!\s*\*\s*1024)|\*\*\s*2)\b', src):
+        add_val('mib', '1')
+    for fam, pat in (
+        ('mib', r'(?i)(?:_mib|max_mb|_mb)["\']?\s*(?:\)*\s*or\s+|[:=]\s*|,\s*)(\d+(?:\.\d+)?)\b'),
+        ('kib', r'(?i)(?:_kib|max_kb|_kb)["\']?\s*(?:\)*\s*or\s+|[:=]\s*|,\s*)(\d+(?:\.\d+)?)\b'),
+        ('gib', r'(?i)(?:_gib|max_gb|_gb)["\']?\s*(?:\)*\s*or\s+|[:=]\s*|,\s*)(\d+(?:\.\d+)?)\b'),
+    ):
+        for m in re.finditer(pat, src):
+            add_val(fam, m.group(1))
+    for m in re.finditer(r'(?i)\b[A-Za-z0-9_]*_kib\b\s*=\s*(?:min|max)\([^)\n]*?,\s*(\d+)\)', src):
+        add_val('kib', m.group(1))
+    for m in re.finditer(r'(?i)\b[A-Za-z0-9_]*_mib\b\s*=\s*(?:min|max)\([^)\n]*?,\s*(\d+)\)', src):
+        add_val('mib', m.group(1))
+    for m in re.finditer(r'(?<![A-Za-z_])(\d[\d_]*)(?![A-Za-z_])', src):
+        cleaned = m.group(1).replace('_', '')
+        if not cleaned.isdigit():
+            continue
+        ival = int(cleaned)
+        if ival < 1024 or ival % 1024 != 0:
+            continue
+        line_start = src.rfind('\n', 0, m.start()) + 1
+        line_end = src.find('\n', m.end())
+        if line_end < 0:
+            line_end = len(src)
+        before_seg = src[line_start:m.start()]
+        after_seg = src[m.end():line_end]
+        # 仅采集具备明确字节/内存语义的裸整数，排除 MAX_TOKENS、行数、超时等非字节计数。
+        lhs_ids = re.findall(r'[A-Za-z_][A-Za-z0-9_]*', before_seg)
+        nearest_id = lhs_ids[-1] if lhs_ids else ''
+        if nearest_id and _NON_BYTE_UNIT_CTX_RE.search(nearest_id) and not _EXPLICIT_BYTE_KEY_RE.search(nearest_id):
+            continue
+        line_ctx = before_seg + ' ' + after_seg
+        if not _BYTE_SEMANTIC_CTX_RE.search(line_ctx):
+            continue
+        if _NON_BYTE_UNIT_CTX_RE.search(before_seg) and not _EXPLICIT_BYTE_KEY_RE.search(before_seg):
+            continue
+        register_bytes(Fraction(ival, 1))
+    return units
 
 
 def _collect_toml_keys(obj, out):
@@ -192,6 +361,7 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
         return ''
 
     words, flags, cjk2, numbers, repo_names, dynamic_file_globs = (set() for _ in range(6))
+    capacity_units = {'kib': set(), 'mib': set(), 'gib': set(), 'bytes': set()}
 
     def add_text(text):
         low = text.lower()
@@ -200,6 +370,9 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
         flags.update(re.findall(r'(?<![a-z0-9])(--[a-z0-9][a-z0-9_-]*)', low))
         cjk2.update(_extract_cjk_2grams(text))
         numbers.update(_extract_anchor_numbers(text))
+        extracted_caps = _extract_anchor_capacity_units(text)
+        for fam in capacity_units:
+            capacity_units[fam].update(extracted_caps[fam])
 
     add_text(' '.join(_GROUNDING_CLIENT_READONLY_TOOLS))
     for dirpath, dirs, files in os.walk(root_dir, followlinks=False):
@@ -247,6 +420,7 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
         'flags': flags,
         'cjk2': cjk2,
         'numbers': numbers,
+        'capacity_units': capacity_units,
         'repo_names': repo_names,
         'dynamic_file_globs': dynamic_file_globs,
     }
@@ -539,6 +713,11 @@ def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_u
     baseline_files |= {Path(p).name for p in baseline_files}
     baseline_cjk2 = _extract_cjk_2grams(baseline_text) if baseline_text else set()
     baseline_nums = _extract_anchor_numbers(baseline_text) if baseline_text else set()
+    baseline_cap_units = (
+        _extract_anchor_capacity_units(baseline_text)
+        if baseline_text
+        else {'kib': set(), 'mib': set(), 'gib': set(), 'bytes': set()}
+    )
 
     def record(line_no, category, token, reason):
         key = (rel_path, line_no, category, token)
@@ -608,13 +787,49 @@ def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_u
                 continue
             record(line_no, 'ungrounded_acronym', acro, '大写技术缩写在仓库源码、配置与允许锚点中无对应依据')
 
-        # 3. 带容量/比例/阈值单位的定量数字（防止重写时编造死数字或与 fleet_profile.json 失步）
-        for num_m in re.finditer(r'(?<![A-Za-z0-9_.-])(\d{1,3}(?:,\d{3})+|\d{2,}(?:\.\d+)?)\s*(token|tokens|字符|KB|KiB|MB|MiB|%)', prose_no_urls, re.I):
+        # 3. 带容量/比例/阈值单位的定量数字（防止重写时编造死数字或与 fleet_profile.json / 源码常量失步）
+        anchor_caps_map = anchor.get('capacity_units') or {}
+        for num_m in re.finditer(
+            r'(?<![A-Za-z0-9_.-])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(token|tokens|字符|KB|KiB|MB|MiB|GB|GiB|%)',
+            prose_no_urls,
+            re.I,
+        ):
             raw_num, unit = num_m.group(1), num_m.group(2)
             # 跳过区间近似表达（如 200k–260k）以外的精确数字前先归一化
             norm_num = raw_num.replace(',', '')
-            if norm_num in anchor['numbers'] or norm_num in baseline_nums:
-                continue
+            unit_low = unit.lower()
+            cap_family = (
+                'mib' if unit_low in ('mb', 'mib')
+                else 'kib' if unit_low in ('kb', 'kib')
+                else 'gib' if unit_low in ('gb', 'gib')
+                else ''
+            )
+            if not cap_family:
+                if len(norm_num) < 2 and '.' not in norm_num:
+                    continue
+                if norm_num in anchor['numbers'] or norm_num in baseline_nums:
+                    continue
+            else:
+                ctx_slice = prose_no_urls[max(0, num_m.start() - 24):min(len(prose_no_urls), num_m.end() + 24)]
+                strict_cap = (cap_family in ('mib', 'gib')) or bool(_CAPACITY_THRESHOLD_CTX_RE.search(ctx_slice))
+                unit_anchor_set = anchor_caps_map.get(cap_family, set())
+                unit_base_set = baseline_cap_units.get(cap_family, set())
+                anchor_bytes_set = anchor_caps_map.get('bytes', set())
+                base_bytes_set = baseline_cap_units.get('bytes', set())
+                cand_bytes = _capacity_to_bytes(norm_num, cap_family)
+                cap_matched = (
+                    norm_num in unit_anchor_set
+                    or norm_num in unit_base_set
+                    or (cand_bytes is not None and (cand_bytes in anchor_bytes_set or cand_bytes in base_bytes_set))
+                )
+                if strict_cap:
+                    if cap_matched:
+                        continue
+                else:
+                    if len(norm_num) < 2 and '.' not in norm_num:
+                        continue
+                    if cap_matched or norm_num in anchor['numbers'] or norm_num in baseline_nums:
+                        continue
             num_reason = (
                 '定量数值未在 fleet_profile.json 或源码常量中找到对应依据'
                 if is_upstream_repo
@@ -1078,219 +1293,8 @@ def _hygiene_audit_theorem_shells(rel_path, doc_text, record):
         )
 
 
-def audit_svg_geometry(rel_path, raw_text):
-    """单源 SVG 几何与排版自检（右溢框、兄弟胶囊碰撞、正交线穿字、悬空断连路径、箭头双翼遮挡、前导空格缩进塌陷）。"""
-    import xml.etree.ElementTree as ET
-
-    findings = []
-
-    def emit(line_no, category, token, reason):
-        findings.append({
-            'file': rel_path,
-            'line': line_no,
-            'category': category,
-            'token': token,
-            'reason': reason,
-        })
-
-    for line_no, raw_ln in enumerate(raw_text.splitlines(), 1):
-        m_lead = re.search(r'<text\b[^>]*>([ \t]+)(\S[^<]*)', raw_ln)
-        if m_lead:
-            emit(
-                line_no,
-                'svg_leading_space_indent',
-                m_lead.group(2)[:48],
-                'SVG <text> 含前导空格（XML 会折叠缩进），请改用精确 x 坐标缩进',
-            )
-
-    try:
-        tree = ET.fromstring(raw_text)
-    except ET.ParseError as exc:
-        emit(1, 'svg_parse_error', str(exc)[:80], 'SVG XML 解析失败')
-        return findings
-
-    fonts = {}
-    bolds = {}
-    strokes = {}
-    for m in re.finditer(r'\.([A-Za-z0-9_-]+)\s*\{([^}]*)\}', raw_text):
-        cls, body = m.group(1), m.group(2)
-        fm = re.search(r'font-size\s*:\s*([0-9.]+)\s*px', body)
-        if fm:
-            fonts[cls] = float(fm.group(1))
-        if re.search(r'font-weight\s*:\s*(?:700|800|bold)', body):
-            bolds[cls] = True
-        sm = re.search(r'stroke-width\s*:\s*([0-9.]+)', body)
-        if sm:
-            strokes[cls] = float(sm.group(1))
-
-    def _parse_segs(d_attr):
-        toks = re.findall(r'[MLHVZmlhvz]|-?\d+(?:\.\d+)?', d_attr)
-        segs, i, cx, cy = [], 0, 0.0, 0.0
-        cmd = ''
-        while i < len(toks):
-            if toks[i].isalpha():
-                cmd = toks[i]
-                i += 1
-                continue
-            if cmd == 'M' and i + 1 < len(toks):
-                cx, cy = float(toks[i]), float(toks[i + 1])
-                i += 2
-                cmd = 'L'
-            elif cmd == 'L' and i + 1 < len(toks):
-                nx, ny = float(toks[i]), float(toks[i + 1])
-                segs.append((cx, cy, nx, ny))
-                cx, cy = nx, ny
-                i += 2
-            else:
-                i += 1
-        return segs
-
-    def _est_w(txt, fpx, is_bold):
-        scale = 1.07 if is_bold else 1.0
-        return sum((fpx * 1.0 if ord(ch) > 127 else fpx * 0.57) for ch in txt) * scale
-
-    vb_parts = (tree.attrib.get('viewBox') or '').split()
-    vb_w = float(vb_parts[2]) if len(vb_parts) >= 4 else float(tree.attrib.get('width', 1440) or 1440)
-    elems = list(tree.iter())
-    rects = []
-    paths_ordered = []
-    texts = []
-    for idx, el in enumerate(elems):
-        if el.tag.endswith('rect'):
-            try:
-                rw = float(el.attrib.get('width', 0))
-                rh = float(el.attrib.get('height', 0))
-                if rw < vb_w - 2 and rw > 0 and rh > 0:
-                    rects.append((idx, float(el.attrib.get('x', 0)), float(el.attrib.get('y', 0)), rw, rh))
-            except ValueError:
-                continue
-        elif el.tag.endswith('path') and el.attrib.get('d'):
-            paths_ordered.append((idx, el, _parse_segs(el.attrib['d'])))
-        elif el.tag.endswith('text') and (el.text or '').strip() and 'rotate' not in (el.attrib.get('transform') or ''):
-            texts.append(el)
-
-    pill_or_title_classes = {
-        'pill-blue', 'pill-green', 'pill-amber', 'pill-purple', 'pill-slate', 'pill-rose',
-        'layer-tag', 'title', 'subtitle',
-    }
-
-    for el in texts:
-        txt = (el.text or '').strip()
-        cls = (el.attrib.get('class') or '').strip()
-        st = el.attrib.get('style') or ''
-        fm = re.search(r'font-size\s*:\s*([0-9.]+)\s*px', st)
-        fpx = float(fm.group(1)) if fm else fonts.get(cls, 13.5)
-        is_bold = bool(re.search(r'font-weight\s*:\s*(?:700|800|bold)', st)) or bolds.get(cls, False)
-        try:
-            x, y = float(el.attrib.get('x', 0)), float(el.attrib.get('y', 0))
-        except ValueError:
-            continue
-        w = _est_w(txt, fpx, is_bold)
-        anc = el.attrib.get('text-anchor', 'start')
-        x0 = x - w / 2 if anc == 'middle' else (x - w if anc == 'end' else x)
-        x1 = x0 + w
-        y0, y1 = y - fpx * 0.85, y + fpx * 0.2
-        cands = [r for r in rects if r[1] <= x <= r[1] + r[3] and r[2] <= y <= r[2] + r[4]]
-        if cands:
-            inner = min(cands, key=lambda r: r[3] * r[4])
-            if x1 > inner[1] + inner[3] - 1.0:
-                emit(
-                    1, 'svg_text_overflow',
-                    f'{txt[:60]} ({x1:.1f} > {inner[1] + inner[3]:.1f})',
-                    'SVG 盒内文本右边界溢出或紧贴外框，请收短文案或增宽卡片',
-                )
-            for r in rects:
-                if r == inner:
-                    continue
-                if (
-                    r[4] <= 32
-                    and r[1] >= inner[1] and r[1] + r[3] <= inner[1] + inner[3]
-                    and r[2] >= inner[2] and r[2] + r[4] <= inner[2] + inner[4]
-                    and not (r[1] <= x <= r[1] + r[3] and r[2] <= y <= r[2] + r[4])
-                ):
-                    if (x1 > r[1] - 2.0 and x0 < r[1] + r[3] + 2.0) and (y1 > r[2] and y0 < r[2] + r[4]):
-                        emit(
-                            1, 'svg_pill_collision',
-                            f'{txt[:48]} vs pill[{r[1]:.0f},{r[1]+r[3]:.0f}]',
-                            'SVG 标题文本与同卡片右侧胶囊发生水平碰撞，请调整字号或胶囊布局',
-                        )
-        elif cls not in pill_or_title_classes:
-            ly_top, ly_bot = y - fpx * 0.8, y + fpx * 0.2
-            for _, _, segs in paths_ordered:
-                for sx0, sy0, sx1, sy1 in segs:
-                    if abs(sx0 - sx1) < 0.5:
-                        lx, y_lo, y_hi = sx0, min(sy0, sy1), max(sy0, sy1)
-                        if (x0 + 2 < lx < x1 - 2) and (y_lo < ly_bot - 1 and y_hi > ly_top + 1):
-                            emit(
-                                1, 'svg_line_crosses_text',
-                                f'x={lx:.0f} crosses {txt[:40]}',
-                                'SVG 垂直线段正交贯穿无底衬独立文本，请调整标签坐标或连线位置',
-                            )
-                    elif abs(sy0 - sy1) < 0.5:
-                        ly, x_lo, x_hi = sy0, min(sx0, sx1), max(sx0, sx1)
-                        if (ly_top + 2 < ly < ly_bot - 2) and (x_lo < x1 - 1 and x_hi > x0 + 1):
-                            emit(
-                                1, 'svg_line_crosses_text',
-                                f'y={ly:.0f} crosses {txt[:40]}',
-                                'SVG 水平线段正交贯穿无底衬独立文本，请调整标签坐标或连线位置',
-                            )
-
-    for idx_p, (p_ord, el, segs) in enumerate(paths_ordered):
-        if not segs:
-            continue
-        px, py = segs[0][0], segs[0][1]
-        on_rect = any(
-            (rx - 4 <= px <= rx + rw + 4 and (abs(py - ry) <= 4 or abs(py - (ry + rh)) <= 4))
-            or (ry - 4 <= py <= ry + rh + 4 and (abs(px - rx) <= 4 or abs(px - (rx + rw)) <= 4))
-            for _, rx, ry, rw, rh in rects
-        )
-        on_other_path = any(
-            (min(a0, a1) - 4 <= px <= max(a0, a1) + 4 and min(b0, b1) - 4 <= py <= max(b0, b1) + 4
-             and (abs(px - a0) <= 4 if abs(a0 - a1) < 0.5 else (abs(py - b0) <= 4 if abs(b0 - b1) < 0.5 else True)))
-            for j, (_, _, osegs) in enumerate(paths_ordered) if j != idx_p for a0, b0, a1, b1 in osegs
-        )
-        if not (on_rect or on_other_path):
-            emit(
-                1, 'svg_disconnected_path',
-                f"({px:.0f},{py:.0f}) d={el.attrib['d'][:60]}",
-                'SVG 路径起点未附着于任何矩形边界或相邻路径（疑似悬空断连）',
-            )
-        cls = (el.attrib.get('class') or '').strip()
-        has_marker = (
-            bool(el.attrib.get('marker-end'))
-            or 'marker-end' in (el.attrib.get('style') or '')
-            or (cls.startswith('link') and cls != 'link-plain')
-        )
-        if not has_marker:
-            continue
-        try:
-            sw = strokes.get(cls, float(el.attrib.get('stroke-width', 2.0)))
-        except ValueError:
-            sw = 2.0
-        sx0, sy0, sx1, sy1 = segs[-1]
-        wing = 8.0 * sw
-        if abs(sx0 - sx1) < 0.5:
-            wy0 = sy1 - wing if sy1 > sy0 else sy1
-            wy1 = sy1 if sy1 > sy0 else sy1 + wing
-            wx0, wx1 = sx1 - 4.0 * sw, sx1 + 4.0 * sw
-        elif abs(sy0 - sy1) < 0.5:
-            wx0 = sx1 - wing if sx1 > sx0 else sx1
-            wx1 = sx1 if sx1 > sx0 else sx1 + wing
-            wy0, wy1 = sy1 - 4.0 * sw, sy1 + 4.0 * sw
-        else:
-            continue
-        for ridx, rx, ry, rw, rh in rects:
-            if ridx > p_ord and (rx < wx1 and rx + rw > wx0 and ry < wy1 and ry + rh > wy0):
-                emit(
-                    1, 'svg_arrowhead_occluded',
-                    f"{el.attrib['d']} vs rect({rx:.0f},{ry:.0f},{rw:.0f},{rh:.0f})",
-                    'SVG 箭头双翼被后绘制胶囊或矩形遮挡，请拉大垂直/水平间距',
-                )
-    return findings
-
-
 def _audit_svg_hygiene(rel_path, raw_text, record):
-    """对 SVG 可见文本与基础几何（单源 audit_svg_geometry + 连续斜杠串）做机械卫生校验。"""
+    """对 SVG 可见文本与基础几何（单源 upstream_audit.audit_svg_geometry + 连续斜杠串）做机械卫生校验。"""
     for line_no, plain in _iter_visible_doc_lines(rel_path, raw_text):
         for sm in _HYGIENE_SLASH_CHAIN_RE.finditer(plain):
             tok = sm.group(1)
@@ -1301,110 +1305,6 @@ def _audit_svg_hygiene(rel_path, raw_text, record):
                 )
     for item in audit_svg_geometry(rel_path, raw_text):
         record(item['file'], item['line'], item['category'], item['token'], item['reason'])
-
-
-def _collect_upstream_release_sync(root, git_env):
-    """只读核验上游仓库版本元信息（plugin.json / CHANGELOG.md / CITATION.cff）及本地 Git 标签滞后状态。"""
-    plugin_p = root / 'template' / 'user-guard' / 'plugin.json'
-    changelog_p = root / 'CHANGELOG.md'
-    citation_p = root / 'CITATION.cff'
-    version_findings = []
-    plugin_ver = ''
-    if plugin_p.is_file():
-        try:
-            plugin_ver = str((json.loads(plugin_p.read_text(encoding='utf-8-sig')) or {}).get('version') or '').strip()
-        except (OSError, ValueError):
-            plugin_ver = ''
-    changelog_ver = ''
-    if changelog_p.is_file():
-        m_cl = re.search(r'(?m)^## \[([^\]]+)\]', _optional_text(changelog_p))
-        if m_cl:
-            changelog_ver = m_cl.group(1).strip()
-    citation_ver = ''
-    if citation_p.is_file():
-        m_cf = re.search(r'(?m)^version\s*:\s*["\']?([^"\'\r\n#]+)["\']?', _optional_text(citation_p))
-        if m_cf:
-            citation_ver = m_cf.group(1).strip()
-    if plugin_ver:
-        if changelog_ver and changelog_ver != plugin_ver:
-            version_findings.append({
-                'file': 'CHANGELOG.md',
-                'line': 1,
-                'category': 'version_metadata_mismatch',
-                'token': f'{changelog_ver} != {plugin_ver}',
-                'reason': f'CHANGELOG.md 顶部版本（{changelog_ver}）与 template/user-guard/plugin.json（{plugin_ver}）不一致',
-            })
-        if citation_p.is_file() and citation_ver != plugin_ver:
-            version_findings.append({
-                'file': 'CITATION.cff',
-                'line': 1,
-                'category': 'version_metadata_mismatch',
-                'token': f'{citation_ver or "<missing>"} != {plugin_ver}',
-                'reason': f'CITATION.cff version（{citation_ver or "缺失"}）与 template/user-guard/plugin.json（{plugin_ver}）不一致',
-            })
-
-    expected_tag = f'V{plugin_ver}' if plugin_ver else ''
-    sync = {
-        'plugin_version': plugin_ver or None,
-        'changelog_version': changelog_ver or None,
-        'citation_version': citation_ver or None,
-        'expected_tag': expected_tag or None,
-        'head_commit': None,
-        'latest_tag': None,
-        'latest_tag_commit': None,
-        'expected_tag_exists': False,
-        'expected_tag_matches_head': False,
-        'commits_since_latest_tag': None,
-        'needs_release_reminder': False,
-        'reminder': '',
-    }
-    try:
-        head_p = subprocess.run(
-            ['git', '-C', str(root), 'rev-parse', 'HEAD'],
-            env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
-        )
-        if head_p.returncode == 0:
-            head_sha = head_p.stdout.strip()
-            sync['head_commit'] = head_sha
-            desc_p = subprocess.run(
-                ['git', '-C', str(root), 'describe', '--tags', '--abbrev=0'],
-                env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
-            )
-            if desc_p.returncode == 0 and desc_p.stdout.strip():
-                latest_tag = desc_p.stdout.strip()
-                sync['latest_tag'] = latest_tag
-                lt_p = subprocess.run(
-                    ['git', '-C', str(root), 'rev-parse', f'{latest_tag}^{{commit}}'],
-                    env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
-                )
-                if lt_p.returncode == 0:
-                    sync['latest_tag_commit'] = lt_p.stdout.strip()
-                cnt_p = subprocess.run(
-                    ['git', '-C', str(root), 'rev-list', '--count', f'{latest_tag}..HEAD'],
-                    env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
-                )
-                if cnt_p.returncode == 0 and cnt_p.stdout.strip().isdigit():
-                    sync['commits_since_latest_tag'] = int(cnt_p.stdout.strip())
-            if expected_tag:
-                et_p = subprocess.run(
-                    ['git', '-C', str(root), 'rev-parse', f'{expected_tag}^{{commit}}'],
-                    env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
-                )
-                if et_p.returncode == 0 and et_p.stdout.strip():
-                    sync['expected_tag_exists'] = True
-                    sync['expected_tag_matches_head'] = (et_p.stdout.strip() == head_sha)
-            if (
-                (expected_tag and not sync['expected_tag_matches_head'])
-                or (isinstance(sync['commits_since_latest_tag'], int) and sync['commits_since_latest_tag'] > 0)
-            ):
-                sync['needs_release_reminder'] = True
-                sync['reminder'] = (
-                    f"本地提交/版本（{plugin_ver or 'unknown'}）已领先最近标签（{sync['latest_tag'] or '无'}），"
-                    f"推送后须提醒用户确认新建标签 {expected_tag or 'V<version>'}、发布 GitHub Release 并核对 Zenodo DOI 与仓库网页显示（严禁重打已发标签）。"
-                )
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return version_findings, sync
 
 
 def _audit_docs_hygiene(
@@ -1775,6 +1675,9 @@ def cmd_check_grounding(args):
             raise HarnessError(f'--output 路径不可覆盖待审计的目标文档: {dest}')
         payload['output_file'] = str(dest_resolved)
         _atomic_json(dest, payload)
-    return _print(payload)
+    return _dispatch_attr('_print')(payload)
+
+
+_facade.wrap_module_functions(globals())
 
 

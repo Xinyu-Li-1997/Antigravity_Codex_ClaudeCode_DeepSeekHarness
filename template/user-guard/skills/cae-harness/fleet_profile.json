@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profile_id": "fleet-snapshot-v3",
-  "evaluated_at": "2026-11-28",
+  "evaluated_at": "2026-12-02",
   "evaluation_policy": {
     "bidirectional_strength_and_defect_audit": true,
     "all_roles_dynamic": true,
@@ -551,8 +551,8 @@
     }
   },
   "capability_ledger": {
-    "last_online_refresh_at": "2026-11-28",
-    "local_bench_verified_at": "2026-11-28",
+    "last_online_refresh_at": "2026-12-02",
+    "local_bench_verified_at": "2026-12-02",
     "online_refresh_module": "fleet-evolve",
     "dispatch_online_lookup": false
   },
@@ -561,7 +561,7 @@
     "mode_guide_doc": "docs/workflow-guide.md",
     "clients": {
       "antigravity": {
-        "tested_cli_version": "1.5.19",
+        "tested_cli_version": "1.5.21",
         "tested_desktop_version": "2.36.0",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "plugin_lifecycle_hooks",

@@ -2,6 +2,114 @@
 # SPDX-License-Identifier: Apache-2.0
 """_harness.engines - 进程树监督、JSON 流解析、轨迹与引用审计、无头执行与工作区快照。"""
 
+from __future__ import annotations
+
+import collections
+import contextlib
+import datetime
+import fnmatch
+import hashlib
+import itertools
+import json
+import ntpath
+import os
+import posixpath
+import queue
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import uuid
+from pathlib import Path
+
+from . import _facade, drivers
+from .catalog import (
+    _QuotaBatch,
+    _agy_slug_tier,
+    _credential_scalar,
+    _enforce_preflight_quota,
+    _exact_model_record,
+    _execution_environment,
+    _extract_negated_backends,
+    _extract_prompt_backend_hint,
+    _extract_prompt_model_hint,
+    _is_quota_exhausted,
+    _mark_quota_success,
+    _quota_user_choices,
+    _record_quota_exhausted,
+    _redact_runtime_secret,
+    _require_execution_profile,
+    _tokens_lower,
+    _usable_credential,
+    _verify_claude_router_card_key,
+    resolve_execution_profile,
+    select_task_tier,
+)
+from .config import (
+    AUDIT_JSON_SCHEMA,
+    HarnessError,
+    IGNORED_DIRS,
+    ISOLATION_CHOICES,
+    NAMED_TEXT_FILES,
+    OutputParseError,
+    SOURCE_EXTENSIONS,
+    STAGED_PROMPT_SUFFIX,
+    TASK_JSON_SCHEMA,
+    _AGENT_INSTRUCTION_FILENAMES,
+    _CANCELLED,
+    _CHILD_SCRUB_SESSION_ENV_VARS,
+    _CLEAN_ROOM_ONLY_INSTR_ERROR,
+    _NONINTERACTIVE_ENV,
+    _STAGED_NEUTRAL_PREFIX,
+    _STAGED_NEUTRAL_SUFFIX,
+    _atomic_text,
+    _catalog_rules,
+    _clean_git_env,
+    _directory_file_lock,
+    _engine_parts,
+    _headless_tunables,
+    _interop_command,
+    _is_link,
+    _is_posix,
+    _isolation_supports_backend,
+    _literal_input_path,
+    _managed_temp_dir,
+    _optional_text,
+    _peer_auto_ready,
+    _positive_int,
+    _read_json,
+    _require_subscription,
+    _rmtree_retry,
+    _safe_state_id,
+    _stage_wsl_readonly_workspace,
+    _windows_env,
+    _wsl_path,
+    choose_engine,
+    emit_event,
+)
+from .drivers import (
+    SOFT_TIMEOUT_WRAPUP_PROMPT,
+    THINKING_ONLY_WRAPUP_PROMPT,
+    _copy_tree_no_links,
+    _is_appcontainer_or_interop_codex,
+    get_driver,
+)
+
+
+def _dispatch_attr(name):
+    override = _facade.resolve(name, None)
+    if override is not None:
+        return override
+    from . import dispatch as _dispatch
+    return getattr(_dispatch, name)
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # ⑤ 进程树监督、JSON 流解析、App-Server RPC 与无头执行
 # ════════════════════════════════════════════════════════════════════════════
@@ -1048,8 +1156,7 @@ def _query_codex_listing(info, timeout_sec=30):
         if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
             raise HarnessError('WSL 跨端查询需要 powershell.exe 与 taskkill.exe 进行进程监督')
         windows_temp = _wsl_path(Path(_windows_env('TEMP')), windows=False)
-        with tempfile.TemporaryDirectory(prefix='cae-harness-', dir=windows_temp) as temp:
-            cwd = Path(temp)
+        with _managed_temp_dir(prefix='cae-harness-', dir=windows_temp) as cwd:
             command, pid_file = _interop_command(command, cwd, cwd, None, home)
             listing = _query_codex_stdio(command, cwd, None, pid_file, timeout_sec, quota_snapshot=quota_snapshot)
     else:
@@ -1160,9 +1267,10 @@ def _dsh_supports_cli_permission_flags(binary, env=None, *, interop=False):
     except OSError:
         return False
     key = (str(binary), stamp, bool(interop))
+    cache = _facade.resolve('_DSH_PERMISSION_CACHE', _DSH_PERMISSION_CACHE)
     with _DSH_PERMISSION_LOCK:
-        if key in _DSH_PERMISSION_CACHE:
-            return _DSH_PERMISSION_CACHE[key]
+        if key in cache:
+            return cache[key]
         try:
             probe_cmd = [binary, '--profile', 'headless', '--help']
             if interop and _is_posix() and str(binary).lower().endswith(('.cmd', '.bat')):
@@ -1176,7 +1284,7 @@ def _dsh_supports_cli_permission_flags(binary, env=None, *, interop=False):
             supported = '--permission-mode' in output
         except (OSError, HarnessError, subprocess.TimeoutExpired):
             return False
-        _DSH_PERMISSION_CACHE[key] = supported
+        cache[key] = supported
         return supported
 
 
@@ -1317,11 +1425,12 @@ def _inline_readonly_prompt(prompt, root, rel_files=None, *, exclude_agent_instr
             omitted.append(rel)
     if str(prefix or '').strip().lower() == 'codex':
         # Codex CLI 单条输入协议硬上限约 1,048,576 字符；预留安全余量防止 input_too_large。
+        codex_max_chars = _facade.resolve('_CODEX_MAX_PROMPT_CHARS', _CODEX_MAX_PROMPT_CHARS)
         while blocks:
             candidate_suffix = _format_omitted_list_suffix(omitted)
             candidate_header = header_partial if omitted else header_full
             total_chars = len(prompt) + len(candidate_header) + sum(len(b) for b in blocks) + len(candidate_suffix)
-            if total_chars <= _CODEX_MAX_PROMPT_CHARS:
+            if total_chars <= codex_max_chars:
                 break
             dropped_block = blocks.pop()
             dropped_rel = block_rels.pop()
@@ -1331,14 +1440,15 @@ def _inline_readonly_prompt(prompt, root, rel_files=None, *, exclude_agent_instr
     if included is not None:
         included.extend(block_rels)
     if isinstance(summary, dict):
+        omitted_cap = _facade.resolve('_INLINE_OMITTED_RECEIPT_MAX_ITEMS', _INLINE_OMITTED_RECEIPT_MAX_ITEMS)
         summary.update(
             inlined_count=len(blocks),
             omitted_count=len(omitted),
             cap_omitted_count=cap_omitted_count,
             inlined_bytes=size if blocks else 0,
             cap_bytes=cap,
-            omitted_files=list(omitted[:_INLINE_OMITTED_RECEIPT_MAX_ITEMS]),
-            omitted_files_truncated=len(omitted) > _INLINE_OMITTED_RECEIPT_MAX_ITEMS,
+            omitted_files=list(omitted[:omitted_cap]),
+            omitted_files_truncated=len(omitted) > omitted_cap,
         )
         if norm_rels is not None and excluded_instructions:
             summary['excluded_instruction_files'] = list(excluded_instructions)
@@ -1660,8 +1770,236 @@ def _bounded_message_tail(messages):
     return tail[::-1]
 
 
-def _session_trace(events, root, stage_dir):
+_STAGING_SEG_CH = r'[^\s/\\:`"\'<>|()\[\]{}*?：,，;；。、！？【】「」『』（）]'
+_STAGING_SEG = rf'{_STAGING_SEG_CH}+(?: +{_STAGING_SEG_CH}+)*'
+_STAGED_WORKSPACE_PREFIX_RE = re.compile(
+    r'(?i)'
+    r'(?:file:///(?=[A-Za-z]:|<HOME>|<TEMP>)|file://(?=/))?'
+    r'(?:'
+    r'(?:(?:\\\\\?\\(?:UNC\\)?|//\?/(?:UNC/)?)(?:[A-Za-z]:[/\\]|[^/\\\s:`"\'<>|()\[\]{}]+[/\\])'
+    r'|(?:\\\\|//)[^/\\\s:`"\'<>|()\[\]{}]+[/\\]'
+    r'|(?:<HOME>|<TEMP>|[A-Za-z]:)[/\\]'
+    r'|/)'
+    rf'(?:{_STAGING_SEG}[/\\])*'
+    r')?'
+    r'(?:<STAGING>|cae-harness-[A-Za-z0-9_-]+)[/\\]workspace[/\\]'
+)
+
+
+def _stage_dir_prefixes(stage_dir):
+    if stage_dir is None:
+        return []
+    sp = Path(stage_dir)
+    prefixes = [
+        (str(sp).replace('\\', '/').rstrip('/') + '/', os.name == 'nt'),
+        (str(sp.resolve()).replace('\\', '/').rstrip('/') + '/', os.name == 'nt'),
+    ]
+    if _is_posix() and shutil.which('wslpath'):
+        try:
+            prefixes.append((_wsl_path(sp, windows=True).replace('\\', '/').rstrip('/') + '/', True))
+        except HarnessError:
+            pass
+    return prefixes
+
+
+def _strip_redacted_or_concrete_staging_prefix(raw_path, stage_dir=None):
+    """剥离实际暂存目录前缀及脱敏占位前缀（如 <HOME>/AppData/Local/Temp/<STAGING>/workspace/、`<STAGING>/workspace/`），还原仓库相对路径。"""
+    if not isinstance(raw_path, str):
+        return raw_path
+    norm = raw_path.strip().replace('\\', '/')
+    for prefix, ci in _stage_dir_prefixes(stage_dir):
+        v = norm.casefold() if ci else norm
+        b = prefix.casefold() if ci else prefix
+        if v.startswith(b):
+            return posixpath.normpath(norm[len(prefix):])
+    m = _STAGED_WORKSPACE_PREFIX_RE.match(norm)
+    if m:
+        stripped = norm[m.end():].lstrip('/')
+        return posixpath.normpath(stripped) if stripped else raw_path
+    return raw_path
+
+
+def _rewrite_staged_paths(parsed, stage_dir):
+    # Windows 可改变回执中的大小写；使用镜像里保留的原拼写还原 ext4 路径，并同步剥离脱敏或真实暂存前缀。
+    original_paths = {}
+    neutral_map = {}
+    neutral_basename_targets = collections.defaultdict(list)
+    stage_path = Path(stage_dir) if stage_dir is not None else None
+    if stage_path is not None and stage_path.is_dir():
+        for directory, _dirs, files in os.walk(stage_path):
+            rel_dir = Path(directory).relative_to(stage_path)
+            for name in files:
+                relative = (rel_dir / name).as_posix()
+                if name.startswith(_STAGED_NEUTRAL_PREFIX) and name.endswith(_STAGED_NEUTRAL_SUFFIX):
+                    orig_name = name[len(_STAGED_NEUTRAL_PREFIX):-len(_STAGED_NEUTRAL_SUFFIX)]
+                    orig_rel = (rel_dir / orig_name).as_posix()
+                    original_paths[relative.casefold()] = orig_rel
+                    original_paths[orig_rel.casefold()] = orig_rel
+                    neutral_map[relative] = orig_rel
+                    neutral_basename_targets[name.casefold()].append((name, orig_rel))
+                else:
+                    original_paths[relative.casefold()] = relative
+
+    unique_neutral_basenames = {}
+    for base_key, entries in neutral_basename_targets.items():
+        if len(entries) == 1:
+            base_name, orig_rel = entries[0]
+            original_paths.setdefault(base_key, orig_rel)
+            unique_neutral_basenames[base_name] = orig_rel
+
+    prefixes = _stage_dir_prefixes(stage_path)
+
+    def _clean(raw_path):
+        if not isinstance(raw_path, str):
+            return raw_path
+        norm = raw_path.strip().replace('\\', '/')
+        stripped = _strip_redacted_or_concrete_staging_prefix(norm, stage_path)
+        if stripped != norm:
+            return original_paths.get(stripped.casefold(), stripped)
+        return original_paths.get(posixpath.normpath(norm).casefold(), raw_path)
+
+    text_replacements = []
+    if neutral_map:
+        for staged_rel, orig_rel in sorted(neutral_map.items(), key=lambda kv: -len(kv[0])):
+            staged_bs = staged_rel.replace('/', '\\')
+            for prefix, _ in prefixes:
+                prefix_bs = prefix.replace('/', '\\')
+                text_replacements.append((prefix + staged_rel, orig_rel))
+                if prefix_bs != prefix or staged_bs != staged_rel:
+                    text_replacements.append((prefix_bs + staged_bs, orig_rel))
+            text_replacements.append((staged_rel, orig_rel))
+            if staged_bs != staged_rel:
+                text_replacements.append((staged_bs, orig_rel))
+        for base_name, orig_rel in sorted(unique_neutral_basenames.items(), key=lambda kv: -len(kv[0])):
+            if base_name not in neutral_map:
+                text_replacements.append((base_name, orig_rel))
+    seen_prefixes = set()
+    for prefix, _ in sorted(prefixes, key=lambda item: -len(item[0])):
+        for variant in (prefix, prefix.replace('/', '\\')):
+            low_v = variant.casefold()
+            if low_v not in seen_prefixes:
+                seen_prefixes.add(low_v)
+                text_replacements.append((variant, ''))
+
+    def _rewrite_text(val):
+        if not isinstance(val, str):
+            return val
+        for pat_str, repl_str in text_replacements:
+            if pat_str:
+                val = re.sub(re.escape(pat_str), lambda _, r=repl_str: r, val, flags=re.I)
+        val = _STAGED_WORKSPACE_PREFIX_RE.sub('', val)
+        return val
+
+    if 'read_files' in parsed:
+        parsed['read_files'] = [_clean(item) for item in parsed['read_files']]
+    if 'unread_files' in parsed:
+        parsed['unread_files'] = [
+            {**item, 'file': _clean(item['file']),
+             **({'reason': _rewrite_text(item['reason'])} if isinstance(item.get('reason'), str) else {})}
+            for item in parsed['unread_files']
+        ]
+    if isinstance(parsed.get('summary'), str):
+        parsed['summary'] = _rewrite_text(parsed['summary'])
+    if isinstance(parsed.get('content'), str):
+        parsed['content'] = _rewrite_text(parsed['content'])
+    if isinstance(parsed.get('evidence'), list):
+        parsed['evidence'] = [_rewrite_text(item) for item in parsed['evidence']]
+    if isinstance(parsed.get('unverified'), list):
+        parsed['unverified'] = [_rewrite_text(item) for item in parsed['unverified']]
+    if 'findings' in parsed:
+        parsed['findings'] = [
+            {
+                k: (_clean(v) if k == 'file' else _rewrite_text(v) if isinstance(v, str) else v)
+                for k, v in item.items()
+            }
+            for item in parsed['findings']
+        ]
+    return parsed
+
+
+def _build_ref_file_lookup(ref_files):
+    """构建本次有效跨工作区参考文件的多别名查找表（映射逻辑路径/镜像路径/相对路径/唯一文件名 -> (规范标识, 磁盘路径)）。"""
+    lookup = {}
+    name_counts = collections.Counter()
+    parsed_entries = []
+    fold = os.name == 'nt'
+    for item in (ref_files or ()):
+        if isinstance(item, dict):
+            logical = str(item.get('logical_path') or item.get('path') or '').strip()
+            mirror_p = str(item.get('mirror_path') or '').strip()
+            mirror_rel = str(item.get('mirror_rel_path') or '').strip()
+            mirror_disp = str(item.get('mirror_display') or '').strip()
+            name = str(item.get('name') or (Path(logical).name if logical else '')).strip()
+        elif isinstance(item, (str, Path)):
+            logical = str(item).strip()
+            mirror_p = ''
+            mirror_rel = ''
+            mirror_disp = ''
+            name = Path(logical).name if logical else ''
+        else:
+            continue
+        disk_path = None
+        for cand_str in (mirror_p, logical):
+            if not cand_str:
+                continue
+            cand_p = Path(cand_str)
+            with contextlib.suppress(OSError):
+                if os.path.lexists(cand_p) and not _is_link(cand_p) and cand_p.is_file():
+                    disk_path = cand_p.resolve()
+                    break
+        if disk_path is None:
+            continue
+        canon = (mirror_rel or name or logical).replace('\\', '/')
+        while canon.startswith('./'):
+            canon = canon[2:]
+        if name:
+            name_counts[name.casefold() if fold else name] += 1
+        parsed_entries.append((canon, disk_path, (mirror_rel, mirror_p, mirror_disp, logical), name))
+
+    def _norm_key(raw_key):
+        text = str(raw_key or '').strip().replace('\\', '/')
+        while text.startswith('./'):
+            text = text[2:]
+        return text.casefold() if fold else text
+
+    for canon, disk_path, keys, name in parsed_entries:
+        val = (canon, disk_path)
+        lookup[_norm_key(canon)] = val
+        lookup[_norm_key(str(disk_path))] = val
+        for raw_k in keys:
+            if raw_k:
+                lookup[_norm_key(raw_k)] = val
+        if name:
+            nk = name.casefold() if fold else name
+            if name_counts[nk] == 1 and nk not in lookup:
+                lookup[nk] = val
+    return lookup
+
+
+def _lookup_ref_file(raw_path, ref_lookup):
+    if not ref_lookup or not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    fold = os.name == 'nt'
+    norm = raw_path.strip().replace('\\', '/')
+    while norm.startswith('./'):
+        norm = norm[2:]
+    key = norm.casefold() if fold else norm
+    hit = ref_lookup.get(key)
+    if hit is not None:
+        return hit
+    with contextlib.suppress(OSError, ValueError):
+        p = Path(raw_path.strip())
+        if p.is_absolute() and os.path.lexists(p) and not _is_link(p):
+            rkey = str(p.resolve()).replace('\\', '/')
+            hit = ref_lookup.get(rkey.casefold() if fold else rkey)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _session_trace(events, root, stage_dir, *, ref_files=None):
     reads, pending, totals = set(), {}, {}
+    ref_lookup = _build_ref_file_lookup(ref_files)
     assistant_msgs, reasoning_msgs = collections.deque(maxlen=3), collections.deque(maxlen=3)
     for event in events:
         kind, node, blocks = _stream_event_parts(event)
@@ -1724,9 +2062,14 @@ def _session_trace(events, root, stage_dir):
             for path in paths:
                 if isinstance(path, str):
                     current = stage_dir or root
-                    rel = _normalize_rel_file(path, current)
+                    cleaned_path = _strip_redacted_or_concrete_staging_prefix(path, stage_dir)
+                    rel = _normalize_rel_file(cleaned_path, current)
                     if not ntpath.isabs(rel) and '\0' not in rel and _is_resolved_within(current / rel, current):
                         reads.add(rel)
+                    elif ref_lookup:
+                        ref_hit = _lookup_ref_file(path, ref_lookup) or _lookup_ref_file(cleaned_path, ref_lookup)
+                        if ref_hit is not None:
+                            reads.add(ref_hit[0])
         if kind == 'token_count' and isinstance(node.get('info'), dict):
             totals = node['info'].get('total_token_usage') or totals
     if stage_dir and reads:
@@ -1763,23 +2106,59 @@ def _is_plausible_citation_candidate(candidate, root):
     return False
 
 
-def _citation_audit(result, root, reads, inlined, stage_dir=None):
+def _citation_audit(result, root, reads, inlined, stage_dir=None, *, ref_files=None):
+    root = Path(root)
+    stage_path = Path(stage_dir) if stage_dir is not None else None
+    stage_prefixes = _stage_dir_prefixes(stage_path)
+    ref_lookup = _build_ref_file_lookup(ref_files)
+
+    def _strip_body_staging(text):
+        if not isinstance(text, str) or not text:
+            return ''
+        val = text
+        for prefix, _ in sorted(stage_prefixes, key=lambda item: -len(item[0])):
+            for variant in (prefix, prefix.replace('/', '\\')):
+                if variant:
+                    val = re.sub(re.escape(variant), '', val, flags=re.I)
+        val = _STAGED_WORKSPACE_PREFIX_RE.sub('', val)
+        return val
+
+    def _clean_ref_path(raw):
+        if not isinstance(raw, str):
+            return ''
+        stripped = _strip_redacted_or_concrete_staging_prefix(raw, stage_path)
+        norm = stripped.replace('\\', '/')
+        base = posixpath.basename(norm)
+        if base.startswith(_STAGED_NEUTRAL_PREFIX) and base.endswith(_STAGED_NEUTRAL_SUFFIX):
+            orig_base = base[len(_STAGED_NEUTRAL_PREFIX):-len(_STAGED_NEUTRAL_SUFFIX)]
+            parent = posixpath.dirname(norm)
+            norm = posixpath.join(parent, orig_base) if parent and parent != '.' else orig_base
+        return norm
+
+    clean_reads = [_clean_ref_path(p) for p in reads]
+    clean_inlined = [_clean_ref_path(p) for p in inlined]
     findings = result.get('findings', [])
-    refs = {(f['file'], f['line_start'], f['line_end']) for f in findings}
+    refs = {(_clean_ref_path(f['file']), f['line_start'], f['line_end']) for f in findings}
     for body in (result.get('content', ''), *result.get('evidence', []), *(f['evidence'] for f in findings)):
-        for match in _CITATION_SPAN_RE.finditer(body):
+        clean_body = _strip_body_staging(body)
+        for match in _CITATION_SPAN_RE.finditer(clean_body):
             g = match.groups()
             quoted = g[0] or g[3]
             bare = g[6]
             start = g[1] or g[4] or g[7]
             end = g[2] or g[5] or g[8]
-            candidate = (quoted or bare).strip().lstrip('[').rstrip('.,;:')
+            candidate = _clean_ref_path((quoted or bare).strip().lstrip('[').rstrip('.,;:'))
             if _is_plausible_citation_candidate(candidate, root) and (
                 quoted or re.search(r'[./\\]|#L', match[0]) or (root / candidate).is_file()
             ):
                 refs.add((candidate, int(start), int(end or start)))
-    audit = dict(actual_files_read=reads, inlined_files=inlined, missing_files=[], out_of_range_lines=[], unopened_cited_files=[])
-    lengths, opened = {}, set(reads) | set(inlined)
+    audit = dict(actual_files_read=clean_reads, inlined_files=clean_inlined, missing_files=[], out_of_range_lines=[], unopened_cited_files=[])
+    lengths, opened = {}, set(clean_reads) | set(clean_inlined)
+    if ref_lookup:
+        for item_p in list(opened):
+            ref_hit = _lookup_ref_file(item_p, ref_lookup)
+            if ref_hit is not None:
+                opened.add(ref_hit[0])
 
     def _resolve_opened_alias(rel_cand):
         if rel_cand in opened:
@@ -1805,11 +2184,12 @@ def _citation_audit(result, root, reads, inlined, stage_dir=None):
         return rel_cand
 
     for path, start, end in sorted(refs):
-        rel = _normalize_rel_file(path, root)
+        cleaned = _clean_ref_path(path)
+        rel = _normalize_rel_file(cleaned, root)
         direct_exists = (
             not ntpath.isabs(rel) and not rel.startswith('/')
             and (
-                (stage_dir is not None and _is_resolved_within(stage_dir / rel, stage_dir) and (stage_dir / rel).is_file())
+                (stage_path is not None and _is_resolved_within(stage_path / rel, stage_path) and (stage_path / rel).is_file())
                 or (_is_resolved_within(root / rel, root) and (root / rel).is_file())
             )
         )
@@ -1817,14 +2197,38 @@ def _citation_audit(result, root, reads, inlined, stage_dir=None):
             aliased = _resolve_opened_alias(rel)
             if aliased != rel:
                 rel = aliased
-        base_dir = stage_dir if stage_dir and (stage_dir / rel).is_file() else root
-        file = base_dir / rel
-        if rel not in lengths:
-            lengths[rel] = None
-            if not ntpath.isabs(rel) and not rel.startswith('/') and _is_resolved_within(file, base_dir) and file.is_file():
-                with contextlib.suppress(OSError):
-                    with file.open(encoding='utf-8-sig', errors='replace') as stream:
-                        lengths[rel] = sum(1 for _ in stream)
+                direct_exists = (
+                    not ntpath.isabs(rel) and not rel.startswith('/')
+                    and (
+                        (stage_path is not None and _is_resolved_within(stage_path / rel, stage_path) and (stage_path / rel).is_file())
+                        or (_is_resolved_within(root / rel, root) and (root / rel).is_file())
+                    )
+                )
+        ref_hit = None
+        if not direct_exists and ref_lookup:
+            ref_hit = (
+                _lookup_ref_file(cleaned, ref_lookup)
+                or _lookup_ref_file(rel, ref_lookup)
+            )
+            if ref_hit is not None:
+                rel = ref_hit[0]
+        if ref_hit is not None:
+            ref_disk_path = ref_hit[1]
+            if rel not in lengths:
+                lengths[rel] = None
+                if os.path.lexists(ref_disk_path) and not _is_link(ref_disk_path) and ref_disk_path.is_file():
+                    with contextlib.suppress(OSError):
+                        with ref_disk_path.open(encoding='utf-8-sig', errors='replace') as stream:
+                            lengths[rel] = sum(1 for _ in stream)
+        else:
+            base_dir = stage_path if stage_path and (stage_path / rel).is_file() else root
+            file = base_dir / rel
+            if rel not in lengths:
+                lengths[rel] = None
+                if not ntpath.isabs(rel) and not rel.startswith('/') and _is_resolved_within(file, base_dir) and file.is_file():
+                    with contextlib.suppress(OSError):
+                        with file.open(encoding='utf-8-sig', errors='replace') as stream:
+                            lengths[rel] = sum(1 for _ in stream)
         count = lengths[rel]
         if count is None:
             audit['missing_files'].append(rel)
@@ -1868,39 +2272,6 @@ def _validate_isolation(prefix, mode, readonly):
             raise HarnessError('dsh 当前无原生生命周期硬钩子（no_lifecycle_hooks，仅原生文件沙箱），不支持 hooks_only 隔离，请选用 no_skills、clean_room 或改用 codex/claude')
 
 
-def _copy_tree_no_links(src_dir, dst_dir):
-    src_dir = Path(src_dir)
-    dst_dir = Path(dst_dir)
-    if not src_dir.is_dir() or _is_link(src_dir):
-        return
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for root, dirs, files in os.walk(src_dir):
-        root_path = Path(root)
-        rel_root = root_path.relative_to(src_dir)
-        kept = []
-        for dirname in sorted(dirs):
-            if dirname == '__pycache__':
-                continue
-            cand = root_path / dirname
-            if not _is_link(cand):
-                kept.append(dirname)
-                (dst_dir / rel_root / dirname).mkdir(parents=True, exist_ok=True)
-        dirs[:] = kept
-        for fname in sorted(files):
-            fsrc = root_path / fname
-            if not _is_link(fsrc) and fsrc.is_file():
-                shutil.copy2(fsrc, dst_dir / rel_root / fname)
-
-
-def _is_appcontainer_or_interop_codex(info):
-    if not isinstance(info, dict):
-        return False
-    if info.get('windows_interop'):
-        return True
-    binary_norm = str(info.get('binary') or '').replace('\\', '/').lower()
-    return '/windowsapps/' in binary_norm or '/openai/codex/bin/' in binary_norm
-
-
 def _check_writable_transport(target, info, readonly):
     if not readonly and info.get('windows_interop') and _wsl_path(target).startswith('\\\\'):
         raise HarnessError(f'WSL 纯 Linux 文件系统路径无法在 Windows {Path(info["binary"]).name} 沙箱内直接写入',
@@ -1920,24 +2291,385 @@ _AGY_NON_PROGRESS_EVENTS = frozenset({
     'init', 'user_input', 'system_message', 'system', 'notice', 'heartbeat', 'ping',
 })
 
+_REF_INPUTS_DIRNAME = '.cae_ref_inputs'
+_REF_INLINE_MAX_BYTES = 128 * 1024
+_REF_STAGE_MAX_BYTES = 32 * 1024 * 1024
+_REF_SECRET_NAME_RE = re.compile(r'(?i)^(?:\.env(?:\..*)?|auth\.json|\.credentials(?:\..*)?|.*\.pem|.*\.key|.*private[_-]?key.*)$')
+_WIN_FORBIDDEN_NAME_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_WIN_RESERVED_NAME_RE = re.compile(r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$', re.I)
+_PROMPT_ABS_PATH_RE = re.compile(
+    r'(?<![A-Za-z0-9_:/\\])'
+    r'(?:'
+    r'([A-Za-z]:[/\\][^\s`"\'<>|()\[\]{}：,，;；。、！？【】「」『』（）]{3,260})'
+    r'|(/(?:home|Users|mnt/[a-z]|tmp|var/tmp|root|opt)/[^\s`"\'<>|()\[\]{}：,，;；。、！？【】「」『』（）]{2,260})'
+    r')'
+)
 
-def _rmtree_retry(path, *, ignore_errors=False, retries=5, delay=0.1):
-    target = Path(path)
-    if not os.path.lexists(target):
-        return
-    last_exc = None
-    for attempt in range(max(1, retries)):
+
+def _has_unsafe_ancestor_or_link(path):
+    abs_p = Path(os.path.abspath(str(path)))
+    return any(_is_link(part) for part in (*reversed(abs_p.parents), abs_p))
+
+
+def validate_reference_files(ref_files, *, target_dir=None, unredact=False):
+    """校验跨工作区只读参考文件：存在性、普通文件、拒绝符号链接/重解析点与敏感凭据文件。"""
+    if not ref_files:
+        return []
+    if isinstance(ref_files, (str, Path, dict)):
+        raw_items = [ref_files]
+    elif isinstance(ref_files, (list, tuple)):
+        raw_items = list(ref_files)
+    else:
+        raise HarnessError(f'ref_files 必须为文件路径列表: {ref_files!r}', 'invalid_ref_file')
+    base_dir = Path(target_dir).expanduser().resolve() if target_dir is not None else Path.cwd().resolve()
+    if base_dir.is_file():
+        base_dir = base_dir.parent
+    validated = []
+    seen = set()
+    for raw in raw_items:
+        if isinstance(raw, dict):
+            raw = raw.get('logical_path') or raw.get('path') or raw.get('raw')
+        if not isinstance(raw, (str, Path)):
+            raise HarnessError(f'ref_files 元素必须为路径字符串: {raw!r}', 'invalid_ref_file')
+        text = str(raw).strip()
+        if not text:
+            continue
+        if '\0' in text:
+            raise HarnessError(f'ref_files 路径含非法空字符: {text!r}', 'invalid_ref_file')
+        if unredact:
+            text = text.replace('<HOME>', str(Path.home())).replace('<TEMP>', tempfile.gettempdir())
+        norm_text = text
+        if _is_posix() and re.match(r'^[A-Za-z]:[/\\]', text) and shutil.which('wslpath'):
+            try:
+                norm_text = _wsl_path(text, windows=False)
+            except HarnessError:
+                pass
+        cand = Path(norm_text).expanduser()
+        if not cand.is_absolute():
+            cand = base_dir / cand
+        abs_cand = Path(os.path.abspath(str(cand)))
+        if _has_unsafe_ancestor_or_link(abs_cand):
+            raise HarnessError(f'只读参考文件或其父目录不可为符号链接或重解析点: {text}', 'invalid_ref_file')
+        if not os.path.lexists(abs_cand):
+            raise HarnessError(f'只读参考文件不存在: {text}', 'invalid_ref_file')
         try:
-            shutil.rmtree(target)
-            return
-        except FileNotFoundError:
-            return
+            resolved = abs_cand.resolve(strict=True)
+            st = resolved.lstat()
         except OSError as exc:
-            last_exc = exc
-            if attempt + 1 < retries:
-                time.sleep(delay * (attempt + 1))
-    if not ignore_errors and last_exc is not None:
-        raise last_exc
+            raise HarnessError(f'无法访问只读参考文件 {text}: {exc}', 'invalid_ref_file') from exc
+        if _is_link(resolved, st=st) or not stat.S_ISREG(st.st_mode):
+            raise HarnessError(f'只读参考文件必须为普通文件且不可为链接: {text}', 'invalid_ref_file')
+        if _REF_SECRET_NAME_RE.match(resolved.name):
+            raise HarnessError(f'拒绝引入敏感凭据或私钥文件作为只读参考文件: {resolved.name}', 'invalid_ref_file')
+        dedup_key = str(resolved).casefold() if os.name == 'nt' else str(resolved)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        try:
+            with resolved.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        except OSError as exc:
+            raise HarnessError(f'无法读取只读参考文件 {text}: {exc}', 'invalid_ref_file') from exc
+        validated.append({
+            'raw': text,
+            'path': resolved,
+            'logical_path': str(resolved),
+            'name': resolved.name,
+            'bytes': int(st.st_size),
+            'sha256': digest,
+        })
+    return validated
+
+
+def _safe_ref_filename(name, idx, digest, used_names):
+    cleaned = _WIN_FORBIDDEN_NAME_RE.sub('_', str(name or 'ref.txt')).strip(' .') or f'ref_{idx}.txt'
+    if _WIN_RESERVED_NAME_RE.match(cleaned):
+        cleaned = f'ref_{cleaned}'
+    key = cleaned.casefold()
+    if key not in used_names:
+        used_names.add(key)
+        return cleaned
+    candidate = f'{idx:02d}_{digest[:8]}_{cleaned}'
+    used_names.add(candidate.casefold())
+    return candidate
+
+
+def stage_reference_files(
+    ref_files,
+    stage_root,
+    *,
+    target_dir=None,
+    inline_cap_bytes=None,
+    mirror_to_dir=True,
+    subdir='',
+    prefix='',
+    dirname=_REF_INPUTS_DIRNAME,
+    external_mirror=False,
+    translate=None,
+):
+    """校验并将跨工作区只读参考文件安全内联或镜像至独占临时/暂存只读目录（严禁污染真实业务仓）。"""
+    records = validate_reference_files(ref_files, target_dir=target_dir)
+    if not records:
+        return {
+            'staged_dir': None,
+            'outer_dir': None,
+            'created_outer': False,
+            'created_staged': False,
+            'created_files': [],
+            'external_mirror': bool(external_mirror),
+            'files': [],
+            'inlined_files': [],
+            'mirrored_files': [],
+            'prompt_section': '',
+            'total_bytes': 0,
+        }
+    total_bytes = sum(r['bytes'] for r in records)
+    if total_bytes > _REF_STAGE_MAX_BYTES:
+        limit_mib = max(1, _REF_STAGE_MAX_BYTES // (1024 * 1024))
+        raise HarnessError(f'只读参考文件总体积超出 {limit_mib} MiB 上限，请精简 --ref-files 清单', 'invalid_ref_file')
+    eff_inline_cap = (
+        int(inline_cap_bytes)
+        if isinstance(inline_cap_bytes, int) and inline_cap_bytes >= 0
+        else min(_inline_readonly_cap_bytes(prefix) // 2, _REF_INLINE_MAX_BYTES)
+    )
+    path_fmt = translate or str
+    dir_token = str(dirname or _REF_INPUTS_DIRNAME).strip('/\\') or _REF_INPUTS_DIRNAME
+    outer_dir = None
+    staged_dir = None
+    created_outer = False
+    created_staged = False
+    created_files = []
+    try:
+        if mirror_to_dir and stage_root is not None:
+            root_p = Path(stage_root)
+            if root_p.is_file():
+                root_p = root_p.parent
+            if _has_unsafe_ancestor_or_link(root_p):
+                raise HarnessError(f'拒绝在符号链接目录下创建参考文件镜像: {root_p}', 'invalid_ref_file')
+            outer_dir = root_p / dir_token
+            if os.path.lexists(outer_dir) and _is_link(outer_dir):
+                raise HarnessError(f'拒绝使用符号链接作为参考文件镜像目录: {outer_dir}', 'invalid_ref_file')
+            created_outer = not outer_dir.exists()
+            staged_dir = (outer_dir / _safe_state_id(subdir)) if subdir else outer_dir
+            if os.path.lexists(staged_dir) and _is_link(staged_dir):
+                raise HarnessError(f'拒绝使用符号链接作为参考文件镜像目录: {staged_dir}', 'invalid_ref_file')
+            created_staged = not staged_dir.exists()
+            staged_dir.mkdir(parents=True, exist_ok=True)
+            staged_resolved = staged_dir.resolve()
+        else:
+            staged_resolved = None
+        used_names = set()
+        staged_entries = []
+        inlined_files = []
+        mirrored_files = []
+        inlined_blocks = []
+        used_inline_bytes = 0
+        for idx, rec in enumerate(records, 1):
+            fname = _safe_ref_filename(rec['name'], idx, rec['sha256'], used_names)
+            mirror_rel = (
+                posixpath.join(dir_token, subdir, fname) if subdir
+                else posixpath.join(dir_token, fname)
+            )
+            mirrored_path = None
+            if staged_dir is not None and staged_resolved is not None:
+                dst = staged_dir / fname
+                if os.path.lexists(dst) and _is_link(dst):
+                    raise HarnessError(f'拒绝向符号链接路径写入只读参考镜像: {dst}', 'invalid_ref_file')
+                if os.path.lexists(dst):
+                    raise HarnessError(f'只读参考镜像目标已存在冲突: {dst}', 'invalid_ref_file')
+                if not Path(os.path.abspath(str(dst))).resolve().is_relative_to(staged_resolved):
+                    raise HarnessError(f'只读参考镜像目标越界: {dst}', 'invalid_ref_file')
+                shutil.copy2(rec['path'], dst)
+                created_files.append(dst)
+                with contextlib.suppress(OSError):
+                    os.chmod(dst, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+                mirrored_path = dst
+                mirrored_files.append(path_fmt(dst) if external_mirror else mirror_rel)
+            is_inlined = False
+            if eff_inline_cap > 0 and rec['bytes'] <= eff_inline_cap:
+                try:
+                    raw_bytes = rec['path'].read_bytes()
+                    if b'\x00' not in raw_bytes:
+                        text = raw_bytes.decode('utf-8-sig')
+                        numbered = '\n'.join(f'{ln}: {line}' for ln, line in enumerate(text.splitlines(), 1))
+                        block = f'=== REF_FILE: {mirror_rel} (source: {rec["name"]}, sha256: {rec["sha256"][:12]}) ===\n{numbered}\n\n'
+                        bsize = len(block.encode('utf-8'))
+                        if used_inline_bytes + bsize <= eff_inline_cap:
+                            inlined_blocks.append(block)
+                            used_inline_bytes += bsize
+                            inlined_files.append(mirror_rel)
+                            is_inlined = True
+                except (OSError, UnicodeDecodeError):
+                    pass
+            entry_display = (
+                path_fmt(mirrored_path)
+                if (external_mirror and mirrored_path is not None)
+                else (mirror_rel if mirrored_path is not None else rec['name'])
+            )
+            staged_entries.append({
+                'logical_path': rec['logical_path'],
+                'name': rec['name'],
+                'mirror_rel_path': mirror_rel if mirrored_path is not None else rec['name'],
+                'mirror_path': str(mirrored_path) if mirrored_path is not None else None,
+                'mirror_display': entry_display,
+                'bytes': rec['bytes'],
+                'sha256': rec['sha256'],
+                'inlined': is_inlined,
+                'mirrored': mirrored_path is not None,
+            })
+    except Exception:
+        cleanup_staged_reference_files({
+            'staged_dir': staged_dir,
+            'outer_dir': outer_dir,
+            'created_staged': created_staged,
+            'created_outer': created_outer,
+            'created_files': [str(p) for p in created_files],
+        })
+        raise
+    lines = ['\n\n[跨工作区只读参考文件说明] 以下工作区外只读参考文件已安全校验并引入（严禁修改，仅作只读参考）：']
+    for item in staged_entries:
+        mode_tag = '已内联且镜像' if (item['inlined'] and item['mirrored']) else ('已内联' if item['inlined'] else '已只读镜像')
+        lines.append(
+            f"- `{item['mirror_display']}`（原文件名 `{item['name']}`，{item['bytes']} B，sha256 `{item['sha256'][:12]}`，{mode_tag}）"
+        )
+    mirror_hint = (
+        f'独占临时只读目录 `{path_fmt(staged_dir)}` 下只读查看'
+        if (external_mirror and staged_dir is not None)
+        else f'工作区相对路径 `{dir_token}/...` 下只读查看'
+    )
+    if inlined_blocks:
+        lines.append(f'\n以下已内联参考文件附带精确行号，请优先直接基于内联原文引用；未内联镜像文件可在{mirror_hint}：\n')
+        lines.append(''.join(inlined_blocks).rstrip())
+    elif mirrored_files:
+        lines.append(f'上述参考文件已只读镜像至{mirror_hint}。')
+    return {
+        'staged_dir': staged_dir,
+        'outer_dir': outer_dir,
+        'created_outer': created_outer,
+        'created_staged': created_staged,
+        'created_files': [str(p) for p in created_files],
+        'external_mirror': bool(external_mirror),
+        'files': staged_entries,
+        'inlined_files': inlined_files,
+        'mirrored_files': mirrored_files,
+        'prompt_section': '\n'.join(lines),
+        'total_bytes': total_bytes,
+    }
+
+
+def cleanup_staged_reference_files(staged_info):
+    """仅精确清理本次 stage_reference_files 实际创建的镜像文件与空目录，绝不误删已有目录中的非本次文件。"""
+    if not isinstance(staged_info, dict):
+        return
+    raw_staged = staged_info.get('staged_dir')
+    raw_outer = staged_info.get('outer_dir')
+    staged_dir = Path(raw_staged) if raw_staged is not None else None
+    outer_dir = Path(raw_outer) if raw_outer is not None else None
+    staged_resolved = None
+    if staged_dir is not None and os.path.lexists(staged_dir) and not _is_link(staged_dir) and staged_dir.is_dir():
+        with contextlib.suppress(OSError):
+            staged_resolved = staged_dir.resolve()
+    raw_created = staged_info.get('created_files')
+    if isinstance(raw_created, (list, tuple)):
+        file_targets = [Path(p) for p in raw_created if p]
+    else:
+        file_targets = [
+            Path(entry['mirror_path'])
+            for entry in (staged_info.get('files') or ())
+            if isinstance(entry, dict) and entry.get('mirrored') and entry.get('mirror_path')
+        ]
+    for fp in file_targets:
+        if not os.path.lexists(fp) or _is_link(fp) or not fp.is_file():
+            continue
+        if staged_resolved is not None:
+            try:
+                if not fp.resolve().is_relative_to(staged_resolved):
+                    continue
+            except OSError:
+                continue
+        with contextlib.suppress(OSError):
+            os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
+        with contextlib.suppress(OSError):
+            fp.unlink()
+    if (
+        staged_dir is not None
+        and staged_info.get('created_staged', False) is True
+        and os.path.lexists(staged_dir)
+        and not _is_link(staged_dir)
+        and staged_dir.is_dir()
+    ):
+        with contextlib.suppress(OSError):
+            os.chmod(staged_dir, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        with contextlib.suppress(OSError):
+            staged_dir.rmdir()
+    if (
+        outer_dir is not None
+        and outer_dir != staged_dir
+        and staged_info.get('created_outer', False) is True
+        and os.path.lexists(outer_dir)
+        and not _is_link(outer_dir)
+        and outer_dir.is_dir()
+    ):
+        with contextlib.suppress(OSError):
+            outer_dir.rmdir()
+
+
+def _detect_undeclared_cross_workspace_paths(prompt, target_dir, ref_files=None, *, interop=False):
+    """检测提示词中明显的未声明跨工作区绝对路径（如 brain/scratch 路径或 Win interop 下的 WSL /home 路径）。"""
+    if not isinstance(prompt, str) or not prompt:
+        return [], []
+    root = Path(target_dir).expanduser().resolve() if target_dir is not None else None
+    if root is not None and root.is_file():
+        root = root.parent
+    declared = set()
+    for item in (ref_files or ()):
+        raw = str(item.get('logical_path') if isinstance(item, dict) else item).strip().replace('\\', '/')
+        if raw:
+            declared.add(raw.casefold() if (os.name == 'nt' or interop) else raw)
+            declared.add(posixpath.basename(raw).casefold())
+    scrubbed = re.sub(r'https?://\S+|file://\S+', ' ', prompt)
+    undeclared = []
+    seen = set()
+    has_wsl_home_in_interop = False
+    for match in _PROMPT_ABS_PATH_RE.finditer(scrubbed):
+        cand = (match.group(1) or match.group(2) or '').rstrip('.,;:!?')
+        if not cand or '<' in cand or '>' in cand:
+            continue
+        norm = cand.replace('\\', '/')
+        low = norm.lower()
+        # 仅关注明显的跨工作区文档/草稿/外部文件绝对路径，避免误报普通路径片段
+        looks_file_or_ext = bool(
+            re.search(r'/(?:brain|scratch|appdata|\.gemini|\.codex|\.claude|\.dsh)/', low)
+            or re.search(r'\.[a-z0-9]{1,8}$', low)
+        )
+        if not looks_file_or_ext:
+            continue
+        key = norm.casefold() if (os.name == 'nt' or interop) else norm
+        if key in declared or posixpath.basename(norm).casefold() in declared:
+            continue
+        if root is not None:
+            try:
+                p_obj = Path(cand)
+                if p_obj.is_absolute() and p_obj.resolve().is_relative_to(root):
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                pass
+            root_norm = str(root).replace('\\', '/').rstrip('/') + '/'
+            if (norm.casefold().startswith(root_norm.casefold()) if (os.name == 'nt' or interop) else norm.startswith(root_norm)):
+                continue
+        if key not in seen:
+            seen.add(key)
+            undeclared.append(cand)
+            if interop and norm.startswith(('/home/', '/root/', '/tmp/', '/var/tmp/')):
+                has_wsl_home_in_interop = True
+    hints = []
+    if undeclared:
+        sample = ', '.join(undeclared[:5]) + (f' 等 {len(undeclared)} 处' if len(undeclared) > 5 else '')
+        hint = f'检测到提示词引用了未通过 --ref-files 声明的工作区外绝对路径（{sample}）；建议经 --ref-files 通道安全传入，防止只读沙箱或跨侧无法访问。'
+        if has_wsl_home_in_interop:
+            hint += ' 当前为 Windows 跨侧互操作（windows_interop），Windows 子进程无法直接读取 WSL Linux 绝对路径（如 <WSL_HOME>/...），请务必改由 --ref-files 镜像引入。'
+        hints.append(hint)
+    return undeclared, hints
 
 
 def _turn_made_model_progress(prefix, raw_out, events, raw_file_text=''):
@@ -1980,14 +2712,70 @@ def _turn_made_model_progress(prefix, raw_out, events, raw_file_text=''):
     return False
 
 
+def _codex_home_has_mcp_servers(effective_home):
+    """保守检查隔离 CODEX_HOME 的 config.toml 是否配置了外部 MCP 服务（存在或无法解析时返回 True）。"""
+    if not effective_home:
+        return False
+    cfg_path = Path(effective_home) / 'config.toml'
+    if not os.path.lexists(cfg_path):
+        return False
+    if _is_link(cfg_path) or not cfg_path.is_file():
+        return True
+    try:
+        doc = tomllib.loads(cfg_path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return True
+    if not isinstance(doc, dict):
+        return True
+    return bool(doc.get('mcp_servers'))
+
+
+def _is_os_readonly_enforced(prefix, readonly, iso_mode, effective_home):
+    """仅当确认处于无外部可写 MCP 的只读隔离沙箱（非 iso_mode='full'）时返回 True。"""
+    if not readonly:
+        return False
+    if prefix == 'codex':
+        if iso_mode == 'clean_room':
+            return True
+        if iso_mode == 'no_skills':
+            return not _codex_home_has_mcp_servers(effective_home)
+        return False
+    if prefix == 'claude':
+        # Claude clean_room 使用 --bare --permission-mode dontAsk --tools Read,Grep,Glob --permission-prompts none
+        return iso_mode == 'clean_room'
+    return False
+
+
+_TERMINAL_ERROR_EVENT_TYPES = frozenset({
+    'turn.failed', 'turn_failed', 'error', 'error_message',
+    'turn_aborted', 'cancelled', 'canceled', 'session.error', 'stream_error',
+    'response.failed', 'response.incomplete', 'response.cancelled', 'run.failed', 'run.cancelled',
+})
+
+_TERMINAL_ERROR_FINISH_REASONS = frozenset({
+    'error', 'failed', 'cancelled', 'canceled', 'interrupted', 'print_timeout',
+})
+
+_TERMINAL_ERROR_SUBTYPES = frozenset({
+    'error', 'error_during_execution', 'error_max_turns', 'cancelled', 'canceled',
+})
+
+_TERMINAL_ERROR_STATUSES = frozenset({
+    'failed', 'error', 'cancelled', 'canceled', 'interrupted', 'timeout',
+    'partial', 'incomplete', 'invalid',
+})
+
+
 def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, timeout_sec=600,
                   agent='readonly-collaborator', stage_files=None, effort=None, retry_quota=False,
                   *, profile=None, batch=None, receipt=None, clean_room=False, isolation='', inline_readonly=None,
-                  ephemeral=False, plan_dir=None, resume=None, write_scope=(), file_line_ranges=None, caller=None):
+                  ephemeral=False, plan_dir=None, resume=None, write_scope=(), file_line_ranges=None, caller=None,
+                  ref_files=None, extra_env=None, logical_target_dir=None):
     wall_start = time.monotonic()
     wall_deadline = wall_start + timeout_sec
     hd = _headless_tunables()
     prefix, _ = _engine_parts(spec)
+    driver = get_driver(prefix)
     persist = bool(resume) or (not ephemeral and hd.get('persist_sessions_by_default', True))
     # agy --print-timeout 超时时后台回合仍在执行（with turn in progress），同会话 wrapup 必然跳过或阻塞；
     # 因此不对 agy 提前按 soft_timeout_ratio 倒扣主回合预算，把完整 timeout_sec 全额交给主回合。
@@ -2003,20 +2791,29 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
     if not info.get('available'):
         raise HarnessError(f'未发现所选后端 {prefix}')
     if profile is None:
-        _prepare_execution(backends, (spec,), batch)
+        _dispatch_attr('_prepare_execution')(backends, (spec,), batch)
         info = backends[prefix]
         profile = resolve_execution_profile(backends, spec, effort or 'max')
     _require_execution_profile(profile)
     _require_subscription(prefix, profile.get('model'))
     _, model = _engine_parts(profile['spec'])
     effort = profile['cli_effort']
+    recorded_target_dir = logical_target_dir if logical_target_dir is not None else target_dir
     receipt = {} if receipt is None else receipt
     receipt.update(requested_engine=profile['requested_engine'], execution_environment=_execution_environment(info),
                    model_requested_to_cli=model or None, actual_model=None, effective_effort=None,
                    declared_effort=profile['declared_effort'], launch_attempted=False, invocation_started=False,
-                   provider_session_id=None, target_dir=str(target_dir), engine=profile['spec'], readonly=readonly,
+                   provider_session_id=None, target_dir=str(recorded_target_dir), engine=profile['spec'], readonly=readonly,
                    write_scope=list(write_scope), files=stage_files, agent_type=agent, tier=profile['tier'],
                    persist_session=persist)
+    if logical_target_dir is not None:
+        try:
+            if Path(logical_target_dir).resolve() != Path(target_dir).resolve():
+                receipt['worktree_exec_dir'] = str(target_dir)
+        except OSError:
+            if str(logical_target_dir) != str(target_dir):
+                receipt['worktree_exec_dir'] = str(target_dir)
+    validated_refs = validate_reference_files(ref_files, target_dir=recorded_target_dir) if ref_files else []
     _enforce_preflight_quota(backends, (spec,), batch=batch)
     binary = info['binary']
     if prefix == 'agy' and not info.get('execution_config_supported', True):
@@ -2028,6 +2825,12 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
     interop = info.get('windows_interop', False)
     _check_writable_transport(target_dir, info, readonly)
     _check_readonly_inline_transport(prefix, info, readonly, inline_readonly, is_resume=bool(resume))
+    undeclared_refs, preflight_diags = _detect_undeclared_cross_workspace_paths(
+        prompt, recorded_target_dir, validated_refs, interop=interop,
+    )
+    if undeclared_refs:
+        receipt['undeclared_ref_paths'] = undeclared_refs
+        receipt.setdefault('preflight_diagnostics', []).extend(preflight_diags)
     translate = _wsl_path if interop else str
     needs_stage = clean_room or (interop and translate(target_dir).startswith('\\\\'))
     temp_parent = None
@@ -2041,109 +2844,39 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
         store_id = _safe_state_id(resume['session_store_id']) if resume and resume.get('session_store_id') else uuid.uuid4().hex
         if needs_stage and persist:
             # 续接时先持会话锁再重建同一路径，满足会话对工作目录的校验并防并发冲突。
-            resolved_plan = resolve_dispatch_plan_dir(plan_dir, caller=caller)
+            resolved_plan = _dispatch_attr('resolve_dispatch_plan_dir')(plan_dir, caller=caller)
             cleanup.enter_context(_directory_file_lock(resolved_plan / 'headless_sessions', f'stage_{store_id}', '无头会话暂存'))
-            temp_path = Path(temp_parent or tempfile.gettempdir()) / f'cae-harness-{store_id}'
-            if temp_path.exists() and not _is_link(temp_path):
-                _rmtree_retry(temp_path)
-            temp_path.mkdir(mode=0o700)
-            cleanup.callback(_rmtree_retry, temp_path, ignore_errors=True)
+            fixed_temp = Path(temp_parent or tempfile.gettempdir()) / f'cae-harness-{store_id}'
+            temp_path = cleanup.enter_context(_managed_temp_dir(fixed_path=fixed_temp))
             receipt.update(session_store_id=store_id, session_plan_dir=str(resolved_plan))
         else:
-            temp_path = Path(tempfile.mkdtemp(prefix='cae-harness-', dir=temp_parent))
-            cleanup.callback(_rmtree_retry, temp_path, ignore_errors=True)
+            temp_path = cleanup.enter_context(_managed_temp_dir(prefix='cae-harness-', dir=temp_parent))
         schema_file = temp_path / 'schema.json'
         schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding='utf-8')
         output_file = temp_path / 'result.json'
         env = os.environ.copy()
+        if isinstance(extra_env, dict):
+            for ek, ev in extra_env.items():
+                if isinstance(ek, str) and isinstance(ev, str):
+                    env[ek] = ev
         for _scrub_k in _CHILD_SCRUB_SESSION_ENV_VARS:
             env.pop(_scrub_k, None)
         env['CAE_HARNESS_DEPTH'] = '1'
-        if prefix == 'codex':
-            env['CAE_HARNESS_OS_SANDBOX'] = 'read-only' if readonly else 'workspace-write'
-        else:
-            env.pop('CAE_HARNESS_OS_SANDBOX', None)
-        effective_codex_home = info.get('config_home')
-        effective_claude_home = info.get('config_home')
-        effective_dsh_home = info.get('config_home')
-        clean_claude_settings = None
-        if iso_mode in ('no_skills', 'hooks_only', 'clean_room'):
-            src_home = Path(info['config_home']) if info.get('config_home') else None
-            if prefix == 'codex':
-                iso_codex = temp_path / ('clean-codex-home' if clean_room else f'iso-{iso_mode}-codex-home')
-                iso_codex.mkdir(parents=True, exist_ok=True)
-                if src_home and src_home.is_dir():
-                    copy_files = ('auth.json', 'models_cache.json')
-                    if iso_mode == 'hooks_only':
-                        copy_files = ('auth.json', 'models_cache.json', 'config.toml', 'hooks.json')
-                    elif iso_mode == 'no_skills':
-                        copy_files = ('auth.json', 'models_cache.json', 'config.toml', 'AGENTS.md', 'hooks.json')
-                    for fname in copy_files:
-                        fsrc = src_home / fname
-                        if fsrc.is_file() and not _is_link(fsrc):
-                            shutil.copy2(fsrc, iso_codex / fname)
-                    if iso_mode in ('hooks_only', 'no_skills'):
-                        _copy_tree_no_links(src_home / 'hooks', iso_codex / 'hooks')
-                    if iso_mode == 'no_skills':
-                        _copy_tree_no_links(src_home / 'agents', iso_codex / 'agents')
-                effective_codex_home = str(iso_codex)
-            elif prefix == 'claude':
-                if iso_mode == 'hooks_only' or (clean_room and persist):
-                    iso_claude = temp_path / f'iso-{iso_mode}-claude-home'
-                    iso_claude.mkdir()
-                    effective_claude_home = str(iso_claude)
-                    creds_src = src_home / '.credentials.json' if src_home else None
-                    if creds_src and creds_src.is_file() and not _is_link(creds_src):
-                        shutil.copy2(creds_src, iso_claude)
-                settings_path = src_home / 'settings.json' if src_home else None
-                settings = _read_json(settings_path) if settings_path and settings_path.is_file() and not _is_link(settings_path) else {}
-                settings = settings if isinstance(settings, dict) else {}
-                if clean_room:
-                    env_only = {k: settings[k] for k, typ in (('env', dict), ('apiKeyHelper', str))
-                                if isinstance(settings.get(k), typ) and settings[k]}
-                    clean_claude_settings = temp_path / 'clean-claude-settings.json'
-                    clean_claude_settings.write_text(json.dumps(env_only, ensure_ascii=False), encoding='utf-8')
-                elif iso_mode == 'hooks_only':
-                    hooks_cfg = {k: settings[k] for k in ('env', 'hooks', 'effortLevel', 'permissions', 'apiKeyHelper', 'model')
-                                 if k in settings}
-                    (iso_claude / 'settings.json').write_text(json.dumps(hooks_cfg, ensure_ascii=False), encoding='utf-8')
-                    if src_home:
-                        _copy_tree_no_links(src_home / 'hooks', iso_claude / 'hooks')
-            elif prefix == 'dsh' and iso_mode in ('no_skills', 'clean_room'):
-                iso_dsh = temp_path / ('clean-dsh-home' if clean_room else 'iso-no-skills-dsh-home')
-                iso_dsh.mkdir(parents=True, exist_ok=True)
-                if src_home and (src_home / '.credentials.yaml').is_file() and not _is_link(src_home / '.credentials.yaml'):
-                    shutil.copy2(src_home / '.credentials.yaml', iso_dsh / '.credentials.yaml')
-                if iso_mode == 'no_skills' and src_home and (src_home / 'AGENTS.md').is_file() and not _is_link(src_home / 'AGENTS.md'):
-                    shutil.copy2(src_home / 'AGENTS.md', iso_dsh / 'AGENTS.md')
-                effective_dsh_home = str(iso_dsh)
-        if prefix == 'codex' and effective_codex_home and not interop:
-            env['CODEX_HOME'] = effective_codex_home
-        if prefix == 'claude' and effective_claude_home and not interop:
-            env['CLAUDE_CONFIG_DIR'] = effective_claude_home
-        if prefix == 'dsh':
-            src_home = Path(info.get('config_home') or Path.home() / '.dsh')
-            if not _usable_credential(env.get('DEEPSEEK_API_KEY')):
-                key_value = _dsh_dotenv_key(src_home)
-                if key_value:
-                    env['DEEPSEEK_API_KEY'] = key_value
-            if info.get('credential_source') == 'account':
-                env.pop('DEEPSEEK_API_KEY', None)
-            env['DSH_TELEMETRY_DISABLED'] = '1'
-            if effective_dsh_home and not interop:
-                env['DSH_HOME'] = effective_dsh_home
+        iso_ctx = driver.prepare_isolation(
+            info=info, temp_path=temp_path, iso_mode=iso_mode, clean_room=clean_room,
+            persist=persist, interop=interop, readonly=readonly, env=env,
+        )
+        effective_home = iso_ctx['effective_home']
+        clean_claude_settings = iso_ctx['clean_claude_settings']
         exec_dir = target_dir
-        stage_dir = stage_before = failure = parsed = None
+        stage_dir = stage_before = failure = parsed = ref_add_dir = ref_staged = None
         inlined, outputs = [], []
-        home = {'codex': effective_codex_home, 'claude': effective_claude_home,
-                'agy': info.get('config_home'), 'dsh': effective_dsh_home}[prefix]
-        if prefix == 'dsh' and not persist:
-            home = str(temp_path)
+        home = str(temp_path) if (prefix == 'dsh' and not persist) else effective_home
         home = Path(home) if home else None
         isolated = home is not None and home.is_relative_to(temp_path)
         archive = None
         if isolated and persist:
-            archive = resolve_dispatch_plan_dir(plan_dir, caller=caller) / 'headless_sessions' / prefix / store_id
+            archive = _dispatch_attr('resolve_dispatch_plan_dir')(plan_dir, caller=caller) / 'headless_sessions' / prefix / store_id
             if any(os.path.lexists(p) and _is_link(p) for p in (archive, *archive.parents)):
                 raise HarnessError('会话归档路径不能经过链接')
             cleanup.enter_context(_directory_file_lock(archive.parent, store_id, '无头会话归档'))
@@ -2164,144 +2897,37 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 receipt['provider_session_id'] = sid
             return paths
 
-        def _wrapup_effort():
-            if prefix == 'codex':
-                rec = _exact_model_record(info.get('models', []), model) if model else {}
-                supported = [str(lv).lower() for lv in (rec.get('supported_efforts') or ()) if lv]
-                delegating = {str(lv).lower() for lv in (rec.get('delegating_efforts') or ()) if lv}
-                non_del = [lv for lv in supported if lv not in delegating]
-                for cand in ('low', 'minimal', 'medium'):
-                    if not non_del or cand in non_del:
-                        return cand
-                return non_del[0]
-            return 'low'
-
         def turn(readonly, exec_prompt, budget, session_id, wrapup=False):
             native_pid_file = None
-            win_target = translate(exec_dir)
             turn_output_file = (temp_path / 'result_wrapup.json') if wrapup else output_file
-            turn_effort = _wrapup_effort() if wrapup else effort
+            turn_effort = driver.wrapup_effort(info, model) if wrapup else effort
             if wrapup:
                 receipt['wrapup_effort'] = turn_effort
-            agy_print_sec = None
-            agy_grace_used = 0
-            if prefix == 'codex':
-                command = [binary, 'exec', '--json', '-s', 'read-only' if readonly else 'workspace-write',
-                           '-c', 'approval_policy="never"',
-                           '--skip-git-repo-check', '-C', win_target, '--output-schema', translate(schema_file), '-o', translate(turn_output_file)]
-                if model:
-                    command.extend(['-m', model])
-                if turn_effort:
-                    command.extend(['-c', f'model_reasoning_effort="{turn_effort}"'])
-                context_window = profile['capacity']['cli_context_window_tokens']
-                if context_window:
-                    command.extend(['-c', f'model_context_window={context_window}'])
-                if not persist:
-                    command.append('--ephemeral')
-                if session_id:
-                    command.extend(['resume', session_id])
-                command.append('-')
-                input_text = exec_prompt
-            elif prefix == 'agy':
-                elapsed_pre = time.monotonic() - wall_start
-                agy_print_sec = max(1, int(timeout_sec - int(elapsed_pre)))
-                agy_grace_used = max(1, int(hd.get('agy_timeout_grace_sec', 15)))
-                command = [binary, '--input-format', 'stream-json', '--output-format', 'stream-json',
-                           '--print-timeout', f'{agy_print_sec}s', '--json-schema', translate(schema_file)]
-                if session_id:
-                    command.extend(['--conversation', session_id])
-                if iso_mode != 'full':
-                    command.append('--disable-slash-commands')
-                command.append('--sandbox')
-                if model:
-                    command.extend(['--model', model])
-                if turn_effort and profile.get('effort_option_supported') is not False and not _agy_slug_tier(model)[1]:
-                    command.extend(['--effort', turn_effort])
-                if readonly:
-                    command.extend(['--agent', agent])
-                    if not clean_room and stage_dir is None:
-                        repo_anchor = _enclosing_git_root(exec_dir)
-                        if repo_anchor is not None:
-                            command.extend(['--add-dir', translate(repo_anchor)])
-                else:
-                    command.extend(['--mode', 'accept-edits', '--dangerously-skip-permissions'])
-                input_text = json.dumps({'event': 'user', 'message': {'content': exec_prompt}}, ensure_ascii=False) + '\n'
-            elif prefix == 'claude':
-                command = [binary, '-p', '--output-format', 'stream-json', '--verbose',
-                           '--json-schema', json.dumps(schema, ensure_ascii=False)]
-                command.extend(['--resume', session_id] if session_id else
-                               ['--session-id', claude_id] if persist else ['--no-session-persistence'])
-                if clean_room:
-                    command.extend(['--bare', '--disable-slash-commands'])
-                    if persist:
-                        command.extend(['--system-prompt-snapshot', 'on'])
-                    if clean_claude_settings is not None:
-                        command.extend(['--settings', translate(clean_claude_settings)])
-                elif iso_mode in ('no_skills', 'hooks_only'):
-                    command.append('--disable-slash-commands')
-                if model:
-                    command.extend(['--model', model])
-                if turn_effort in ('low', 'medium', 'high', 'xhigh', 'max'):
-                    command.extend(['--effort', turn_effort])
-                if readonly:
-                    command.extend(['--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob', '--permission-prompts', 'none'])
-                else:
-                    command.extend(['--permission-mode', 'bypassPermissions', '--tools', 'Read,Grep,Glob,Edit,Write,Bash'])
-                input_text = exec_prompt
-            else:
-                supports_perm_flags = _dsh_supports_cli_permission_flags(binary, env, interop=interop)
-                mode_str = 'read-only' if readonly else 'workspace-write'
-                patch_file = temp_path / 'dsh-headless.patch.yml'
-                provider = 'deepseek-official' if info.get('dsh_provider') == 'deepseek-official' else 'deepseek-account'
-                dsh_default_slug = str(_catalog_rules('dsh').get('default_model') or info.get('model') or 'default')
-                legacy_permissions = (
-                    '- id: sandbox-policy\n  config:\n    mode: ' + mode_str + '\n'
-                    '- id: approval\n  config:\n    policy: never\n- id: permission\n  config:\n    mode: ' + mode_str + '\n'
-                ) if not supports_perm_flags else ''
-                storage = ('- id: session-persistence-jsonl\n  config:\n    compression: none\n    root: '
-                           + json.dumps(translate(home / 'headless-sessions')) + '\n') if home else ''
-                patch_file.write_text(
-                    legacy_permissions + storage + '- id: credentials\n  disabled: false\n- id: authorization\n  disabled: false\n'
-                    '- id: deepseek-account\n  disabled: false\n- id: agent-default-model\n'
-                    "  name: '@deepseek-ai/dsh-agent-default-model'\n  config:\n"
-                    f'    provider: {provider}\n    model: {json.dumps(model or dsh_default_slug)}\n'
-                    f'    reasoningEffort: {turn_effort or "high"}\n', encoding='utf-8')
-                command = [binary, '--profile', 'headless', '--patch', translate(patch_file), '--json']
-                if session_id:
-                    command.extend(['--session-id', session_id])
-                if supports_perm_flags:
-                    command.extend(['--permission-mode', mode_str, '--approval-policy', 'never'])
-                else:
-                    env['DSH_PERMISSION_MODE'] = mode_str
-                command.append('-')
-                req_keys = ', '.join(schema.get('required', ()))
-                exec_prompt = (f'{exec_prompt}\n\n单模型直接完成，严禁在工具内部派生子代理；'
-                               f'请仅输出一个以 {{ 开头、以 }} 结尾且严格符合以下 JSON Schema 的单行或多行 JSON 对象'
-                               f'（必含顶层键：{req_keys}；JSON 字符串内的反斜杠如 Windows 路径与 LaTeX 公式必须转义为双反斜杠 \\\\），'
-                               f'严禁输出外层 Markdown 代码块围栏或任何额外解释文字：\n'
-                               f'{json.dumps(schema, ensure_ascii=False)}')
-                input_text = exec_prompt
+            built = driver.build_turn_command(
+                binary=binary, info=info, model=model, profile=profile, schema=schema,
+                schema_file=schema_file, turn_output_file=turn_output_file, temp_path=temp_path,
+                exec_dir=exec_dir, home=home, translate=translate, readonly=readonly,
+                exec_prompt=exec_prompt, session_id=session_id, claude_id=claude_id,
+                persist=persist, iso_mode=iso_mode, clean_room=clean_room,
+                clean_claude_settings=clean_claude_settings, agent=agent, stage_dir=stage_dir,
+                turn_effort=turn_effort, wrapup=wrapup, interop=interop, env=env,
+                wall_start=wall_start, timeout_sec=timeout_sec, hd=hd, ref_add_dir=ref_add_dir,
+            )
+            command = built['command']
+            input_text = built['input_text']
+            agy_print_sec = built['agy_print_sec']
+            agy_grace_used = built['agy_grace_used']
             if not receipt['launch_attempted']:
                 receipt.update(argv=list(command), work_dir=str(exec_dir), staged_readonly_workspace=stage_dir is not None,
                                clean_room=clean_room, isolation=iso_mode,
-                               os_readonly_enforced=bool(readonly and prefix == 'codex'),
+                               os_readonly_enforced=_is_os_readonly_enforced(prefix, readonly, iso_mode, effective_home),
                                inline_readonly=bool(readonly and (inline_readonly is True or (inline_readonly is None and clean_room))),
                                command_transport='windows_interop' if interop else 'native')
             if interop:
-                extra_env = {}
-                if env.get('CAE_HARNESS_OS_SANDBOX'):
-                    extra_env['CAE_HARNESS_OS_SANDBOX'] = env['CAE_HARNESS_OS_SANDBOX']
-                if prefix == 'claude' and effective_claude_home:
-                    extra_env['CLAUDE_CONFIG_DIR'] = _wsl_path(Path(effective_claude_home))
-                elif prefix == 'dsh' and effective_dsh_home:
-                    extra_env.update({'DSH_HOME': _wsl_path(Path(effective_dsh_home)), 'DSH_TELEMETRY_DISABLED': '1'})
-                    if env.get('DEEPSEEK_API_KEY'):
-                        extra_env['DEEPSEEK_API_KEY'] = env['DEEPSEEK_API_KEY']
-                    if env.get('DSH_PERMISSION_MODE'):
-                        extra_env['DSH_PERMISSION_MODE'] = env['DSH_PERMISSION_MODE']
+                interop_env = driver.interop_extra_env(env, effective_home)
                 command, native_pid_file = _interop_command(command, exec_dir, temp_path, input_text,
-                                                            effective_codex_home if prefix == 'codex' else None,
-                                                            extra_env=extra_env)
+                                                            driver.interop_codex_home(effective_home),
+                                                            extra_env=interop_env)
                 input_text = None
             # Queued units must recheck after staging. A success already in flight
             # cannot clear a failure recorded by another unit in this same batch.
@@ -2334,24 +2960,8 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                                  for line in (result.stderr or '').splitlines())
             receipt['startup_only'] = (_quota_startup_only(result.stdout) and startup_stderr
                                        and not (turn_output_file.exists() and turn_output_file.stat().st_size))
-            if prefix == 'agy' and result.returncode == 0:
-                # 仅解释 stderr 中明确的终止诊断；普通警告不参与失败分类。
-                diagnostics = [line.strip() for line in (result.stderr or '').splitlines()
-                               if _parse_agy_error_line(line) is not None or re.match(
-                                   r'^(?:\[agy\]\s+print timeout after\b|error:\s+print timeout after\b)', line.strip(), re.I)]
-                if diagnostics:
-                    detail = '\n'.join(diagnostics)
-                    redacted_detail = _redact_runtime_secret(detail)
-                    if _is_agy_print_timeout_text(detail):
-                        raise HarnessError('agy 执行触发 --print-timeout 超时', 'timeout',
-                                           timeout_sec=agy_print_sec, returncode=0,
-                                           finished_reason='print_timeout', stderr=redacted_detail[-2000:])
-                    if _is_quota_exhausted(detail):
-                        cooldown = _record_quota_exhausted(prefix, info, detail, batch=batch)
-                        raise HarnessError('agy 额度不足或已达用量上限，已停止并记录冷却状态',
-                                           'quota_exhausted', preflight_blocked=False, returncode=0,
-                                           stderr=redacted_detail[-2000:], **_quota_user_choices(prefix, cooldown))
-                    raise HarnessError('agy 返回终止错误诊断', 'failed', returncode=0, stderr=redacted_detail[-2000:])
+            if result.returncode == 0:
+                driver.check_zero_exit_diagnostics(result, info=info, batch=batch, agy_print_sec=agy_print_sec)
             if result.returncode:
                 detail = _backend_diagnostics(result)
                 structured = _backend_diagnostics(result, structured_only=True)
@@ -2400,35 +3010,54 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         )
                 raise
             _mark_quota_success(prefix, info, batch)
-            if prefix == 'claude':
-                envelope = next((ev for ev in reversed(events) if ev.get('type') == 'result'), {})
-                model_usage = envelope.get('modelUsage') if isinstance(envelope, dict) else None
-                if isinstance(envelope, dict):
-                    if isinstance(envelope.get('total_cost_usd'), (int, float)):
-                        receipt['total_cost_usd'] = envelope['total_cost_usd']
-                    if isinstance(model_usage, dict):
-                        receipt['modelUsage'] = model_usage
-                if isinstance(model_usage, dict) and model_usage:
-                    receipt['actual_model'] = next(iter(model_usage))
-                    receipt['actual_model_source'] = 'claude_result_model_usage'
-            if prefix == 'agy':
-                for event in events:
-                    init = event.get('init') if event.get('event') == 'init' else None
-                    if isinstance(init, dict) and isinstance(init.get('model'), str):
-                        receipt['actual_model'] = init['model']
-                        receipt['actual_model_source'] = 'agy_init_event'
-                        break
+            driver.extract_actual_model(events, receipt)
             return parsed
 
         def completed_output():
             out, _, events, raw = outputs[-1]
             candidates = []
             for e in reversed(events):
+                if not isinstance(e, dict):
+                    continue
+                ev_type = str(e.get('type') or e.get('event') or '').strip().lower()
+                kind, node, blocks = _stream_event_parts(e)
+                if (
+                    ev_type in _TERMINAL_ERROR_EVENT_TYPES
+                    or kind in _TERMINAL_ERROR_EVENT_TYPES
+                    or e.get('is_error') is True
+                    or (isinstance(node, dict) and node.get('is_error') is True)
+                ):
+                    return None
+                if ev_type in ('result', 'final') or kind in ('result', 'final'):
+                    if e.get('type') == 'final' and not (
+                        isinstance(e.get('reason'), dict)
+                        and str(e['reason'].get('kind') or '').strip().lower() == 'completed'
+                    ):
+                        return None
+                    for check_dict in (e, node):
+                        if not isinstance(check_dict, dict):
+                            continue
+                        st_val = str(check_dict.get('status') or '').strip().lower()
+                        fin = str(check_dict.get('finished_reason') or '').strip().lower()
+                        sub = str(check_dict.get('subtype') or '').strip().lower()
+                        if (
+                            st_val in _TERMINAL_ERROR_STATUSES
+                            or fin in _TERMINAL_ERROR_FINISH_REASONS
+                            or sub in _TERMINAL_ERROR_SUBTYPES
+                            or sub.startswith('error')
+                            or check_dict.get('is_error') is True
+                            or bool(check_dict.get('error'))
+                            or bool(_extract_errors_text(check_dict.get('errors')))
+                        ):
+                            return None
+                assistant_parts, _, is_reason, has_tool = _stream_output_channels(kind, node, blocks)
+                step_type = str(node.get('step_type') or '').strip().lower() if isinstance(node, dict) else ''
+                if has_tool or kind in _STREAM_TOOL_TYPES or step_type in _STREAM_TOOL_TYPES:
+                    # 更晚的工具活动说明前序 item.completed 已过时，立即停止逆扫绝不误捞旧文本。
+                    break
                 if not (e.get('type') in ('item.completed', 'final', 'result') or e.get('event') == 'result'):
                     continue
-                kind, node, blocks = _stream_event_parts(e)
-                assistant_parts, _, is_reason, has_tool = _stream_output_channels(kind, node, blocks)
-                if has_tool or (is_reason and not assistant_parts):
+                if is_reason and not assistant_parts:
                     continue
                 candidates.append(json.dumps(e.get('item') or e))
             primary = (raw,) if events else (raw, out)
@@ -2457,29 +3086,105 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 receipt['inline_readonly_summary'] = inline_summary
                 if isinstance(file_line_ranges, dict) and file_line_ranges:
                     receipt['file_line_ranges'] = {str(k): list(v) for k, v in file_line_ranges.items()}
-            if prefix == 'codex' and _is_appcontainer_or_interop_codex(info) and not clean_room and not resume:
-                if readonly:
-                    prompt += (
-                        '\n[Windows Codex 只读沙箱边界] 本沙箱禁止调用 wsl.exe（将返回 Wsl/E_ACCESSDENIED），'
-                        '且 PowerShell 处于受限语言模式（禁止 .NET 构造器与非常规静态方法，且可能无 rg）；'
-                        '请优先直接基于已内联原文或简单 Get-Content/Select-String 读取。'
+            if validated_refs:
+                # 严禁在真实业务仓下创建 .cae_ref_inputs/：仅在暂存只读工作区或本次调用独占 temp_path 下镜像，零污染用户目录。
+                if stage_dir is not None:
+                    ref_staged = stage_reference_files(
+                        [r['path'] for r in validated_refs],
+                        stage_dir,
+                        target_dir=recorded_target_dir,
+                        mirror_to_dir=True,
+                        subdir='',
+                        prefix=prefix,
+                        dirname=_REF_INPUTS_DIRNAME,
+                        external_mirror=False,
+                        translate=translate,
                     )
                 else:
-                    prompt += (
-                        '\n[Windows Codex 沙箱边界] 本沙箱禁止调用 wsl.exe（将返回 Wsl/E_ACCESSDENIED）；'
-                        '若项目门禁涉及 WSL，请在回执 unverified 中如实披露并按授权范围处理，严禁反复重试 wsl.exe；'
-                        '验证或编译产生的临时目录请置于系统临时区或退出前彻底清理，严禁在工作区根目录遗留未授权临时目录。'
+                    ref_staged = stage_reference_files(
+                        [r['path'] for r in validated_refs],
+                        temp_path,
+                        target_dir=recorded_target_dir,
+                        mirror_to_dir=True,
+                        subdir='',
+                        prefix=prefix,
+                        dirname='cae_ref_inputs',
+                        external_mirror=True,
+                        translate=translate,
                     )
+                    ref_add_dir = ref_staged['staged_dir']
+                if ref_staged['staged_dir'] is not None:
+                    cleanup.callback(cleanup_staged_reference_files, ref_staged)
+                if ref_staged['prompt_section']:
+                    prompt += ref_staged['prompt_section']
+                receipt['ref_files'] = ref_staged['files']
+                receipt['ref_files_summary'] = {
+                    'count': len(ref_staged['files']),
+                    'inlined_count': len(ref_staged['inlined_files']),
+                    'mirrored_count': len(ref_staged['mirrored_files']),
+                    'total_bytes': ref_staged['total_bytes'],
+                }
+                for entry in ref_staged['files']:
+                    if entry.get('inlined') and entry.get('mirror_rel_path'):
+                        inlined.append(entry['mirror_rel_path'])
+            prompt = driver.decorate_prompt(prompt, info=info, readonly=readonly, clean_room=clean_room, resume=resume)
             try:
                 parsed = turn(readonly, prompt, primary_budget, resume_id)
             except HarnessError as exc:
-                if exc.status != 'timeout' or not soft or exc.details.get('cleanup_errors'):
-                    raise
-                if 'timeout_sec' in exc.details:
-                    exc.details.setdefault('primary_timeout_sec', exc.details['timeout_sec'])
-                    exc.details['timeout_sec'] = timeout_sec
-                parsed = completed_output() if outputs else None
-                if parsed is None:
+                if exc.status == 'timeout' and not exc.details.get('cleanup_errors'):
+                    if soft and 'timeout_sec' in exc.details:
+                        exc.details.setdefault('primary_timeout_sec', exc.details['timeout_sec'])
+                        exc.details['timeout_sec'] = timeout_sec
+                    is_agy_zero_exit_diag_timeout = (
+                        prefix == 'agy'
+                        and exc.details.get('returncode') == 0
+                        and exc.details.get('finished_reason') == 'print_timeout'
+                    )
+                    # B11-1: 无论是否启用 soft timeout（含 agy），超时时先抢救已发出的合法终态 JSON 回执
+                    # （显式零退出码 stderr 终态诊断覆盖契约除外）。
+                    parsed = completed_output() if (outputs and not is_agy_zero_exit_diag_timeout) else None
+                    if parsed is not None:
+                        receipt['timeout_completed_output_salvaged'] = True
+                        _mark_quota_success(prefix, info, batch)
+                        driver.extract_actual_model(outputs[-1][2], receipt)
+                    else:
+                        if not soft:
+                            raise
+                        with contextlib.suppress(OSError):
+                            session_logs()
+                        sid = receipt['provider_session_id']
+                        remaining = wall_deadline - time.monotonic()
+                        if not (sid and receipt['invocation_started'] and remaining >= 20 and not _CANCELLED.is_set()):
+                            raise
+                        try:
+                            parsed = turn(True, SOFT_TIMEOUT_WRAPUP_PROMPT, int(remaining), sid, wrapup=True)
+                        except HarnessError as wrapup:
+                            if wrapup.status in ('cancelled', 'quota_exhausted'):
+                                wrapup.details['primary_status'] = exc.status
+                                raise
+                            parsed = (completed_output() if wrapup.status == 'timeout'
+                                      and not wrapup.details.get('cleanup_errors') and len(outputs) > 1 else None)
+                            if parsed is None:
+                                exc.details['wrapup_status'] = wrapup.status
+                                if wrapup.status == 'timeout' and 'timeout_sec' in wrapup.details:
+                                    exc.details['wrapup_timeout_sec'] = wrapup.details['timeout_sec']
+                                if wrapup.details.get('cleanup_errors'):
+                                    exc.details['cleanup_errors'] = wrapup.details['cleanup_errors']
+                                raise exc from wrapup
+                            receipt['timeout_completed_output_salvaged'] = True
+                            _mark_quota_success(prefix, info, batch)
+                            driver.extract_actual_model(outputs[-1][2], receipt)
+                        receipt['soft_timeout_wrapup'] = True
+                elif (
+                    readonly
+                    and exc.status == 'invalid_output'
+                    and exc.details.get('delivery_anomaly') == 'thinking_only_empty_output'
+                    and not exc.details.get('cleanup_errors')
+                    and persist
+                    and prefix != 'agy'
+                    and not _CANCELLED.is_set()
+                ):
+                    # B11-2: 仅对只读任务的纯思考空输出在具备可续接会话与足够剩余时间时发起最多 1 次禁工具紧凑 wrapup。
                     with contextlib.suppress(OSError):
                         session_logs()
                     sid = receipt['provider_session_id']
@@ -2487,12 +3192,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     if not (sid and receipt['invocation_started'] and remaining >= 20 and not _CANCELLED.is_set()):
                         raise
                     try:
-                        parsed = turn(
-                            True,
-                            '立即停止工具调用。仅根据已读上下文和已完成工作，按原 JSON Schema 紧凑收口：'
-                            '将总输出控制在约 1500 tokens 以内，只保留核心结论、关键阻断项或改动项的精确文件路径与行号及未完事项，严禁长段复述或全文重写。',
-                            int(remaining), sid, wrapup=True,
-                        )
+                        parsed = turn(True, THINKING_ONLY_WRAPUP_PROMPT, int(remaining), sid, wrapup=True)
                     except HarnessError as wrapup:
                         if wrapup.status in ('cancelled', 'quota_exhausted'):
                             wrapup.details['primary_status'] = exc.status
@@ -2506,7 +3206,12 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                             if wrapup.details.get('cleanup_errors'):
                                 exc.details['cleanup_errors'] = wrapup.details['cleanup_errors']
                             raise exc from wrapup
-                    receipt['soft_timeout_wrapup'] = True
+                        receipt['timeout_completed_output_salvaged'] = True
+                        _mark_quota_success(prefix, info, batch)
+                        driver.extract_actual_model(outputs[-1][2], receipt)
+                    receipt['thinking_only_wrapup'] = True
+                else:
+                    raise
             if stage_dir is not None:
                 parsed = _rewrite_staged_paths(parsed, stage_dir)
             return parsed
@@ -2523,15 +3228,20 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     if raw.strip():
                         yield {'type': 'agent_message', 'text': raw}
 
+            active_ref_entries = ref_staged.get('files') if isinstance(ref_staged, dict) else None
             try:
                 paths = session_logs()
                 with contextlib.ExitStack() as logs:
                     events = (e for path in paths if path.suffix == '.jsonl' and not _is_link(path)
                               for e in _json_events(logs.enter_context(path.open(encoding='utf-8-sig', errors='replace'))))
-                    reads, messages, reasoning, totals = _session_trace(itertools.chain(events, output_events()), target_dir, stage_dir)
+                    reads, messages, reasoning, totals = _session_trace(
+                        itertools.chain(events, output_events()), target_dir, stage_dir, ref_files=active_ref_entries,
+                    )
             except OSError as exc:
                 receipt['session_log_error'] = str(exc)
-                reads, messages, reasoning, totals = _session_trace(output_events(), target_dir, stage_dir)
+                reads, messages, reasoning, totals = _session_trace(
+                    output_events(), target_dir, stage_dir, ref_files=active_ref_entries,
+                )
             if archive and paths and not receipt.get('session_log_error'):
                 try:
                     for path in paths:
@@ -2541,7 +3251,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     receipt['session_log_error'] = str(exc)
             timed_out = failure is not None and failure.status == 'timeout'
             usages = [extract_cli_token_usage(prefix, out, err) for out, err, _, _ in outputs]
-            usage = _usage_summary([{'token_usage': u} for u in usages])
+            usage = _dispatch_attr('_usage_summary')([{'token_usage': u} for u in usages])
             reported = usage.pop('reported_streams')
             usage.pop('unreported_streams')
             if totals and not resume_id and (reported < len(outputs) or timed_out):
@@ -2551,6 +3261,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             partial = timed_out or (0 < reported < len(outputs))
             usage['usage_source'] = ('cli_partial_on_timeout' if partial else 'cli_reported') if reported else 'unreported_by_cli'
             receipt['token_usage'] = usage
+            partial_stderr = ''
             if failure is not None:
                 partial_stderr = '\n'.join(err for _, err, _, _ in outputs)
                 failure.details.update(
@@ -2558,12 +3269,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     partial_stderr=_redact_runtime_secret(partial_stderr),
                 )
             if timed_out:
-                agy_background_turn = (
-                    prefix == 'agy'
-                    and (failure.details.get('finished_reason') == 'print_timeout'
-                         or _is_agy_print_timeout_text(partial_stderr))
-                    and 'with turn in progress' in ((failure.details.get('stderr') or '') + '\n' + partial_stderr).lower()
-                )
+                agy_background_turn = driver.is_background_turn_active(failure, partial_stderr)
                 if agy_background_turn:
                     receipt['wrapup_stalled'] = True
                     failure.details['wrapup_stalled'] = True
@@ -2583,7 +3289,9 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     )
                 receipt['timeout_salvage'] = failure.details['timeout_salvage'] = salvage
             if readonly and parsed is not None:
-                receipt['citation_audit'] = _citation_audit(parsed, target_dir, reads, inlined, stage_dir=stage_dir)
+                receipt['citation_audit'] = _citation_audit(
+                    parsed, target_dir, reads, inlined, stage_dir=stage_dir, ref_files=active_ref_entries,
+                )
             receipt['elapsed_sec'] = round(time.monotonic() - wall_start, 6)
 
 
@@ -2608,8 +3316,11 @@ def invoke_edit_worker(spec, target_dir, prompt, backends, timeout_sec=600, effo
 
 
 def _snapshot_ignored_dirs():
-    return set(_headless_tunables().get('snapshot_ignored_dirs',
-               ['.git', '.venv', 'venv', 'build', 'dist', 'runs', '__pycache__', 'node_modules', '.cache', '.julia']))
+    ignored = set(_headless_tunables().get('snapshot_ignored_dirs',
+                  ['.git', '.venv', 'venv', 'build', 'dist', 'runs', '__pycache__', 'node_modules',
+                   '.cache', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'target', '.julia']))
+    ignored.add(_REF_INPUTS_DIRNAME)
+    return ignored
 
 
 def read_agentignore_patterns(root):
@@ -2745,10 +3456,13 @@ def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=No
                         total_regular_bytes += raw_size
             except OSError as exc:
                 raise HarnessError(f'无法核对文件 {rel}: {exc}', snapshot_path=rel) from exc
+    fast_file_threshold = _facade.resolve('_FAST_SNAPSHOT_FILE_THRESHOLD', _FAST_SNAPSHOT_FILE_THRESHOLD)
+    fast_bytes_threshold = _facade.resolve('_FAST_SNAPSHOT_BYTES_THRESHOLD', _FAST_SNAPSHOT_BYTES_THRESHOLD)
+    fast_dirty_limit = _facade.resolve('_FAST_SNAPSHOT_DIRTY_HASH_LIMIT', _FAST_SNAPSHOT_DIRTY_HASH_LIMIT)
     use_fast_stat = (
         bool(fast_stat)
         if fast_stat is not None
-        else (len(regular_files) > _FAST_SNAPSHOT_FILE_THRESHOLD or total_regular_bytes > _FAST_SNAPSHOT_BYTES_THRESHOLD)
+        else (len(regular_files) > fast_file_threshold or total_regular_bytes > fast_bytes_threshold)
     )
     result.git_state, dirty = _snapshot_git(root, include_dirty=use_fast_stat)
     for rel, path, st in regular_files:
@@ -2756,7 +3470,7 @@ def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=No
         if use_fast_stat:
             result[rel] = f'stat:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{mode}'
             key = rel.casefold() if os.name == 'nt' else rel
-            if st.st_size > _FAST_SNAPSHOT_DIRTY_HASH_LIMIT or key not in dirty:
+            if st.st_size > fast_dirty_limit or key not in dirty:
                 continue
         try:
             with path.open('rb') as stream:
@@ -3315,5 +4029,8 @@ def merge_blind_findings(left_findings, right_findings, left_engine, right_engin
         item.setdefault('r6_verification_required', True)
     key = lambda item: (-ranks[item['severity']], item['file'], item['line_start'])
     return {'consensus_findings': sorted(consensus, key=key), 'single_source_findings': sorted(singles, key=key)}
+
+
+_facade.wrap_module_functions(globals())
 
 

@@ -21,6 +21,7 @@ import base64
 import copy
 import fnmatch
 import http.client
+import importlib.util
 import ipaddress
 import json
 import math
@@ -100,17 +101,10 @@ _log_lock = threading.Lock()
 _INFLIGHT_SEM = threading.BoundedSemaphore(64)
 
 
-_WIN_LINK_REPARSE_TAGS = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-})
-
-
-def _is_reparse_or_symlink(path):
-    if path.is_symlink():
-        return True
+def _bootstrap_is_link(path):
+    p = path if isinstance(path, Path) else Path(path)
     try:
-        st = path.lstat()
+        st = p.lstat()
     except OSError:
         return False
     if stat.S_ISLNK(st.st_mode):
@@ -118,17 +112,98 @@ def _is_reparse_or_symlink(path):
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
         tag = getattr(st, "st_reparse_tag", None)
-        if not isinstance(tag, int):
+        if not isinstance(tag, int) or isinstance(tag, bool) or tag == 0:
             return True
-        return tag == 0 or tag in _WIN_LINK_REPARSE_TAGS
+        return tag not in (0x80000013, 0x80000017) and not (0x9000001A <= tag <= 0x9000F01A and (tag & 0xFFFF0FFF) == 0x9000001A)
     return False
 
 
+def _bootstrap_has_link_in_chain(path):
+    cur = Path(os.path.abspath(str(path)))
+    for anc in (cur, *cur.parents):
+        if _bootstrap_is_link(anc):
+            return True
+    return False
+
+
+def _is_trusted_repo_anchor(root):
+    if _bootstrap_has_link_in_chain(root):
+        return False
+    install_py = root / "install.py"
+    plugin_json = root / "template" / "user-guard" / "plugin.json"
+    try:
+        if _bootstrap_has_link_in_chain(install_py) or not install_py.is_file():
+            return False
+        if _bootstrap_has_link_in_chain(plugin_json) or not plugin_json.is_file():
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _is_shared_temp_or_root(path):
+    try:
+        resolved = path.resolve()
+        if resolved == resolved.parent:
+            return True
+        shared = {Path(tempfile.gettempdir()).resolve()}
+        for raw in ("/tmp", "/var/tmp"):
+            try:
+                shared.add(Path(raw).resolve())
+            except OSError:
+                pass
+        return resolved in shared
+    except OSError:
+        return True
+
+
+def _load_uguard_core():
+    here_dir = Path(HERE)
+    candidates = [here_dir / "uguard_core.py"]
+    if here_dir.name == "router" and not _is_shared_temp_or_root(here_dir.parent):
+        candidates.append(here_dir.parent / "hooks" / "_lib" / "uguard_core.py")
+    if (
+        len(here_dir.parents) > 2
+        and here_dir.name == "router"
+        and here_dir.parent.name == "claude"
+        and here_dir.parents[1].name == "template"
+        and _is_trusted_repo_anchor(here_dir.parents[2])
+    ):
+        candidates.append(here_dir.parents[2] / "template" / "user-guard" / "hooks" / "_lib" / "uguard_core.py")
+    for cand in candidates:
+        try:
+            if _bootstrap_has_link_in_chain(cand) or not cand.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("_uguard_core_router", cand)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except (OSError, ImportError, SyntaxError, ValueError, RuntimeError):
+            continue
+    return None
+
+
+_UGUARD_CORE = _load_uguard_core()
+
+
+def _is_reparse_or_symlink(path):
+    p = path if isinstance(path, Path) else Path(path)
+    if _UGUARD_CORE is not None:
+        return bool(_UGUARD_CORE.is_reparse_or_link(p))
+    return _bootstrap_is_link(p)
+
+
 def _deep_merge_profile_local(base, override):
+    if _UGUARD_CORE is not None:
+        return _UGUARD_CORE.merge_profile_overlay(base, override, clamp_safety=True)
     merged = copy.deepcopy(base)
     if not isinstance(override, dict):
         return merged
     for key, value in override.items():
+        if key == "schema_version":
+            continue
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = _deep_merge_profile_local(merged[key], value)
         else:
@@ -137,6 +212,17 @@ def _deep_merge_profile_local(base, override):
 
 
 def _read_router_tunables_from_file(cand):
+    if _UGUARD_CORE is not None:
+        data = _UGUARD_CORE.try_load_profile_with_local(
+            cand,
+            require_base_schema_version=True,
+            clamp_safety=True,
+            link_check=_is_reparse_or_symlink,
+        )
+        if data is None:
+            return None
+        rt = (((data.get("runtime_tunables") or {}).get("headless_dispatch") or {}).get("router") or {})
+        return rt if isinstance(rt, dict) else {}
     try:
         if _is_reparse_or_symlink(cand) or not cand.is_file():
             return None

@@ -28,6 +28,7 @@ HOOKS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOOKS_DIR))
 import user_words  # noqa: E402
 from _lib import adaptive_policy as _adaptive_policy  # noqa: E402
+from _lib import transcript_adapter as _transcript_adapter  # noqa: E402
 from _lib.process_guard import install_hook_self_guard  # noqa: E402
 
 user_words.ensure_utf8_stdio()
@@ -103,6 +104,8 @@ def _default_compaction_state(conversation_id: str) -> Dict[str, Any]:
         "scannedTranscriptMtimeNs": -1,
         "latestCheckpointStep": -1,
         "lastInjectedCheckpointStep": -1,
+        "priorInjectedCheckpointStep": -1,
+        "lastArchivedCheckpointStep": -1,
         "explicitResumeInjected": False,
         "archiveComplete": False,
         "archiveCoverage": {},
@@ -144,10 +147,10 @@ def _load_compaction_state(state_file: Path, conversation_id: str) -> Dict[str, 
             merged = dict(default)
             merged.update(data)
             if int(data.get("telemetryVersion", 1)) < default["telemetryVersion"]:
-                for key in default.keys() - {"lastInjectedCheckpointStep", "explicitResumeInjected"}:
+                for key in default.keys() - {"lastInjectedCheckpointStep", "priorInjectedCheckpointStep", "lastArchivedCheckpointStep", "explicitResumeInjected"}:
                     merged[key] = default[key]
             for key in ("scannedTranscriptIdentity", "scannedTranscriptAnchor", "scannedTranscriptMtimeNs",
-                        "archiveComplete", "archiveCoverage", "lastExplicitCompact"):
+                        "priorInjectedCheckpointStep", "lastArchivedCheckpointStep", "archiveComplete", "archiveCoverage", "lastExplicitCompact"):
                 if merged[key] is None:
                     merged[key] = default[key]
             for key in default:
@@ -169,14 +172,10 @@ def _load_compaction_state(state_file: Path, conversation_id: str) -> Dict[str, 
 
 
 def _agy_source_signatures(transcript_path: Path) -> List[List[int]]:
-    signatures: List[List[int]] = []
-    for path in (transcript_path, transcript_path.parent / "transcript_full.jsonl"):
-        try:
-            stat = path.stat()
-            signatures.append([stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns])
-        except OSError:
-            signatures.append([])
-    return signatures
+    return [
+        _transcript_adapter.stat_signature_list(path)
+        for path in (transcript_path, transcript_path.parent / "transcript_full.jsonl")
+    ]
 
 
 def _append_codex_log(log_path: Path, entry: Dict[str, Any]) -> None:
@@ -256,6 +255,31 @@ def _reconcile_agy_controls(transcript_path: Path, state: Dict[str, Any], steps:
     return True
 
 
+def _reset_compaction_state_preserving_archive(
+    state: Dict[str, Any],
+    *,
+    last_injected_cp: int,
+    prior_injected_cp: int,
+) -> None:
+    """重置轨迹扫描态，但严格保留归档覆盖基线、待复核上下文与跨重置待对账注入游标；轨迹换 inode/重写时重置归档重试计数。"""
+    preserved_archived_cp = int(state.get("lastArchivedCheckpointStep", -1))
+    preserved_complete = bool(state.get("archiveComplete", False))
+    preserved_coverage = state.get("archiveCoverage") if isinstance(state.get("archiveCoverage"), dict) else {}
+    preserved_pending = state.get("pendingArchive") if isinstance(state.get("pendingArchive"), dict) else None
+    state.update(_default_compaction_state(state["conversationId"]))
+    state["lastInjectedCheckpointStep"] = last_injected_cp
+    state["priorInjectedCheckpointStep"] = prior_injected_cp
+    state["lastArchivedCheckpointStep"] = preserved_archived_cp
+    state["archiveComplete"] = preserved_complete
+    state["archiveCoverage"] = preserved_coverage
+    if preserved_pending is not None:
+        reset_pending = dict(preserved_pending)
+        reset_pending["retryCount"] = 0
+        reset_pending["checkedAt"] = 0.0
+        reset_pending["sourceReset"] = True
+        state["pendingArchive"] = reset_pending
+
+
 def _scan_transcript_incrementally(
     transcript_path: Path,
     state: Dict[str, Any],
@@ -275,55 +299,52 @@ def _scan_transcript_incrementally(
     prev_name = str(state.get("scannedTranscriptName") or "")
     prev_id = state.get("scannedTranscriptIdentity")
     identity = [file_stat.st_dev, file_stat.st_ino]
-    changed = False
-
-    needs_reset = (
-        (prev_name and prev_name != transcript_path.name)
-        or file_size < offset
-        or (prev_id and prev_id != identity)
+    prior_injected = max(
+        int(state.get("lastInjectedCheckpointStep", -1)),
+        int(state.get("priorInjectedCheckpointStep", -1)),
     )
+
+    is_name_switch = bool(prev_name and prev_name != transcript_path.name)
+    is_inode_replace = bool(prev_id and prev_id != identity)
+    needs_reset = is_name_switch or file_size < offset or is_inode_replace
 
     parsed_steps: List[Dict[str, Any]] = []
     latest_scanned_step = -1
-    new_offset = 0 if needs_reset else offset
-    prior_injected_on_inode_replace = -1
+    will_reset = needs_reset
+    scan_offset = 0 if needs_reset else offset
+    new_offset = scan_offset
+    scanned_tail = b""
     try:
         with open(transcript_path, "rb") as stream:
             # 用打开后的文件身份确定快照，避免轨迹替换时把旧游标或空白重置写回磁盘。
             opened = os.fstat(stream.fileno())
             if [opened.st_dev, opened.st_ino] != identity:
                 return _reconcile_agy_controls(transcript_path, state, [])
-            if needs_reset:
-                if prev_name == transcript_path.name and prev_id and prev_id != identity:
-                    prior_injected_on_inode_replace = int(state.get("lastInjectedCheckpointStep", -1))
-                previous_checkpoint = state["lastInjectedCheckpointStep"] if prev_name != transcript_path.name else -1
-                preserved_complete = bool(state.get("archiveComplete", False))
-                preserved_coverage = state.get("archiveCoverage") if isinstance(state.get("archiveCoverage"), dict) else {}
-                state.update(_default_compaction_state(state["conversationId"]))
-                state["lastInjectedCheckpointStep"] = previous_checkpoint
-                state["archiveComplete"] = preserved_complete
-                state["archiveCoverage"] = preserved_coverage
-                state.pop("pendingArchive", None)
-                offset = 0
-                changed = True
             file_size = opened.st_size
-            stream.seek(max(0, offset - 128))
-            scanned_tail = stream.read(min(128, offset))
-            anchor = hashlib.sha256(scanned_tail).hexdigest()
-            rewritten = file_size < offset or bool(
-                offset and state.get("scannedTranscriptAnchor") not in (None, "", anchor)
-            )
-            if rewritten:
-                preserved_complete = bool(state.get("archiveComplete", False))
-                preserved_coverage = state.get("archiveCoverage") if isinstance(state.get("archiveCoverage"), dict) else {}
-                state.update(_default_compaction_state(state["conversationId"]))
-                state["archiveComplete"] = preserved_complete
-                state["archiveCoverage"] = preserved_coverage
-                state.pop("pendingArchive", None)
-                offset = new_offset = 0
-                scanned_tail = b""
-                changed = True
-            if file_size == offset:
+            if not needs_reset:
+                if file_size < offset:
+                    will_reset = True
+                    scan_offset = 0
+                else:
+                    stream.seek(max(0, offset - 128))
+                    scanned_tail = stream.read(min(128, offset))
+                    anchor = hashlib.sha256(scanned_tail).hexdigest()
+                    if offset and state.get("scannedTranscriptAnchor") not in (None, "", anchor):
+                        will_reset = True
+                        scan_offset = 0
+                        scanned_tail = b""
+            new_offset = scan_offset
+
+            if file_size == scan_offset:
+                changed = False
+                if will_reset:
+                    # 瞬时 0 字节重置时保留 priorInjectedCheckpointStep 供后续新内容对账，防旧检查点重复注入
+                    _reset_compaction_state_preserving_archive(
+                        state,
+                        last_injected_cp=(prior_injected if is_name_switch else -1),
+                        prior_injected_cp=(-1 if is_name_switch else prior_injected),
+                    )
+                    changed = True
                 tail_anchor = hashlib.sha256(scanned_tail).hexdigest()
                 core_same = (
                     state.get("scannedTranscriptName") == transcript_path.name
@@ -342,12 +363,15 @@ def _scan_transcript_incrementally(
                     )
                     changed = True
                 return _reconcile_agy_controls(transcript_path, state, []) or changed
-            stream.seek(offset)
+
+            stream.seek(scan_offset)
             # 逐行读取固定大小的文件快照。保留未完成尾行的起点，下轮从原位置重读；
             # 不能仅靠末尾的右花括号判断 JSON 完整，也不能按 Unicode 行分隔符拆正文。
             while stream.tell() < file_size:
                 row_offset = stream.tell()
                 raw_line = stream.readline(file_size - row_offset)
+                if not raw_line:
+                    break
                 try:
                     step = json.loads(user_words.decode_jsonl_line(raw_line)) if raw_line.strip() else None
                 except (ValueError, RecursionError):
@@ -365,9 +389,17 @@ def _scan_transcript_incrementally(
                         or step.get("source") == "USER_EXPLICIT" or step.get("media") or step.get("tool_calls")):
                     parsed_steps.append(step)
     except OSError:
-        return _reconcile_agy_controls(transcript_path, state, parsed_steps) or changed
-    if new_offset == offset:
-        return _reconcile_agy_controls(transcript_path, state, parsed_steps) or changed
+        return _reconcile_agy_controls(transcript_path, state, parsed_steps)
+    if new_offset == scan_offset:
+        # 新 inode 或同 inode 重写首行半写未落盘时，绝不提前清空 lastInjectedCheckpointStep 或覆盖旧身份
+        return _reconcile_agy_controls(transcript_path, state, parsed_steps)
+
+    if will_reset:
+        _reset_compaction_state_preserving_archive(
+            state,
+            last_injected_cp=(prior_injected if is_name_switch else -1),
+            prior_injected_cp=(-1 if is_name_switch else prior_injected),
+        )
 
     latest_cp = int(state.get("latestCheckpointStep", -1))
     has_user = bool(state.get("hasExplicitUserInput", False))
@@ -495,12 +527,17 @@ def _scan_transcript_incrementally(
     state["latestCheckpointStep"] = latest_cp
     state["hasExplicitUserInput"] = has_user
     state["checkpointSteps"] = sorted(cp_seen)
+    active_prior_injected = int(state.get("priorInjectedCheckpointStep", -1))
     if (
-        prior_injected_on_inode_replace >= 0
-        and prior_injected_on_inode_replace in cp_seen
-        and latest_cp == prior_injected_on_inode_replace
+        active_prior_injected >= 0
+        and active_prior_injected in cp_seen
+        and latest_cp >= active_prior_injected
     ):
-        state["lastInjectedCheckpointStep"] = prior_injected_on_inode_replace
+        state["lastInjectedCheckpointStep"] = max(
+            int(state.get("lastInjectedCheckpointStep", -1)),
+            active_prior_injected,
+        )
+        state["priorInjectedCheckpointStep"] = -1
     state["manualCompactSteps"] = sorted(manual_cp_seen)
     state["pendingManualCompact"] = pending_manual_compact
     state["mediaStepCount"] = media_step_count
@@ -1337,6 +1374,7 @@ MAX_TRANSIENT_ARCHIVE_RETRIES = 3
 
 _ARCHIVE_CID_RE = re.compile(r"^- \*\*Conversation ID\*\*:\s*`([^`]+)`\s*$", re.M)
 _ARCHIVE_COUNT_RE = re.compile(r"^- \*\*累计指令轮数\*\*:\s*(\d+)\s*$", re.M)
+_ARCHIVE_SUBAGENT_COUNT_RE = re.compile(r"^- \*\*最近子代理返回摘要数\*\*:\s*(\d+)\s*$", re.M)
 _ARCHIVE_TURN_HDR_RE = re.compile(r"^## 第 (\d+) 轮指令 \[Step (-?\d+)\](.*)$")
 
 
@@ -1487,6 +1525,432 @@ def _records_from_archive_chain(
     return records
 
 
+_STRICT_ARCHIVE_TURN_REST_RE = re.compile(
+    r"^(?: \[选项框回答\]| \[父代理任务\])?(?: \[截断正文待补\])?(?: \[用户角色，来源未核实\])?(?: \([^()\n]+\))?$"
+)
+_ARCHIVE_TURN_TS_RE = re.compile(r" \([^()\n]+\)$")
+
+
+def _parse_archive_turn_meta(rest: str) -> Tuple[str, bool, bool]:
+    if "[选项框回答]" in rest:
+        kind = "ask_question_answer"
+    elif "[父代理任务]" in rest:
+        kind = "subagent_message"
+    else:
+        kind = "user_input"
+    complete = "[截断正文待补]" not in rest
+    verified_tag = "[用户角色，来源未核实]" not in rest
+    return kind, complete, verified_tag
+
+
+def _record_from_archive_segment(
+    lines: List[str],
+    line_idx: int,
+    next_idx: int,
+    step_idx: int,
+    rest: str,
+    occ: int,
+) -> Dict[str, Any]:
+    kind, complete, verified_tag = _parse_archive_turn_meta(rest)
+    body = _extract_archive_turn_body(lines, line_idx, next_idx)
+    return {
+        "id": f"{step_idx}:{kind}:{occ}",
+        "step": step_idx,
+        "kind": kind,
+        "sha": hashlib.sha256(body.encode("utf-8")).hexdigest()[:16],
+        "complete": complete,
+        "verified": bool(body) and verified_tag,
+    }
+
+
+def _record_compatible_with_cand_cov(
+    rec: Dict[str, Any],
+    cand_by_id: Dict[str, Dict[str, Any]],
+    *,
+    allow_unverified_skip: bool = True,
+    allow_unverified_records: bool = True,
+) -> bool:
+    if not rec.get("verified", True):
+        if not allow_unverified_records:
+            return False
+        if allow_unverified_skip:
+            return True
+        cand_rec = cand_by_id.get(rec["id"])
+        return bool(cand_rec is not None and cand_rec.get("sha") == rec.get("sha"))
+    cand_rec = cand_by_id.get(rec["id"])
+    if cand_rec is None or not cand_rec.get("verified", True):
+        return False
+    if rec.get("complete", True):
+        return bool(cand_rec.get("complete", True) and cand_rec.get("sha") == rec.get("sha"))
+    return bool(cand_rec.get("complete", True) or cand_rec.get("sha") == rec.get("sha"))
+
+
+def _sort_turn_candidates(
+    cands: List[Tuple[int, int, int, str]],
+    first_has_ts: bool,
+) -> List[Tuple[int, int, int, str]]:
+    """按严格外层格式与时间戳特征排序候选，并优先尝试较后行号（防正文内早出现的伪造头挤占配额）。"""
+    strict_cands = [c for c in cands if _STRICT_ARCHIVE_TURN_REST_RE.fullmatch(c[3])]
+    pool = strict_cands if strict_cands else list(cands)
+    return sorted(
+        pool,
+        key=lambda c: (
+            0 if _STRICT_ARCHIVE_TURN_REST_RE.fullmatch(c[3]) else 1,
+            0 if (bool(_ARCHIVE_TURN_TS_RE.search(c[3])) == first_has_ts) else 1,
+            -c[0],
+        ),
+    )
+
+
+def _collect_archive_chains(
+    by_turn: Dict[int, List[Tuple[int, int, int, str]]],
+    first_cand: Tuple[int, int, int, str],
+    declared_count: int,
+    *,
+    max_chains: int = 16,
+) -> Tuple[List[List[Tuple[int, int, int, str]]], bool]:
+    """迭代式有界回溯收集行号严格递增且 step_index 非递减的外层轮次链，彻底消除长会话 RecursionError。"""
+    if declared_count <= 1:
+        return [[first_cand]], False
+    first_has_ts = bool(_ARCHIVE_TURN_TS_RE.search(first_cand[3]))
+    sorted_by_turn: Dict[int, List[Tuple[int, int, int, str]]] = {
+        t: _sort_turn_candidates(cands, first_has_ts)
+        for t, cands in by_turn.items()
+    }
+    valid_chains: List[List[Tuple[int, int, int, str]]] = []
+    acc: List[Tuple[int, int, int, str]] = [first_cand]
+    stack: List[Tuple[int, int]] = [(2, 0)]
+    visits = 0
+    max_visits = max(declared_count * 16, 4096)
+    budget_exceeded = False
+    while stack and len(valid_chains) < max_chains:
+        if visits >= max_visits:
+            budget_exceeded = True
+            break
+        turn_num, cand_pos = stack[-1]
+        cands = sorted_by_turn.get(turn_num) or ()
+        prev_line, _, prev_step, _ = acc[-1]
+        descended = False
+        while cand_pos < len(cands):
+            cand = cands[cand_pos]
+            cand_pos += 1
+            visits += 1
+            if visits > max_visits:
+                budget_exceeded = True
+                break
+            if cand[0] > prev_line and cand[2] >= prev_step:
+                stack[-1] = (turn_num, cand_pos)
+                if turn_num == declared_count:
+                    valid_chains.append(acc + [cand])
+                    if len(valid_chains) >= max_chains:
+                        break
+                else:
+                    acc.append(cand)
+                    stack.append((turn_num + 1, 0))
+                    descended = True
+                    break
+        if budget_exceeded:
+            break
+        if not descended:
+            stack.pop()
+            if stack:
+                acc.pop()
+    return valid_chains, budget_exceeded
+
+
+def _collect_archive_chains_guided(
+    lines: List[str],
+    by_turn: Dict[int, List[Tuple[int, int, int, str]]],
+    first_cand: Tuple[int, int, int, str],
+    declared_count: int,
+    cand_cov: Dict[str, Any],
+    end_candidates_fn: Any,
+    *,
+    require_unclosed_fence: bool = False,
+    allow_unverified_records: bool = True,
+    max_matches: int = 2,
+) -> Tuple[List[List[Dict[str, Any]]], bool]:
+    """基于 cand_cov 逐段实时剪枝的迭代式链匹配：以 O(N) 消除多轮伪造头引发的 2^k 组合爆炸。"""
+    cand_records = cand_cov.get("records") or []
+    cand_by_id = {r["id"]: r for r in cand_records if isinstance(r, dict) and r.get("id")}
+    cand_step_kinds = {
+        (r["step"], r["kind"])
+        for r in cand_records
+        if isinstance(r, dict) and r.get("verified", True)
+    }
+    cand_all_step_kinds = {
+        (r["step"], r["kind"])
+        for r in cand_records
+        if isinstance(r, dict) and r.get("step") is not None and r.get("kind")
+    }
+
+    def _try_finalize(
+        chain_cands: List[Tuple[int, int, int, str]],
+        prefix_recs: List[Dict[str, Any]],
+        occ_counts: Dict[Tuple[int, str], int],
+    ) -> Optional[List[Dict[str, Any]]]:
+        last_line, _lt, last_step, last_rest = chain_cands[-1]
+        last_kind, _, _ = _parse_archive_turn_meta(last_rest)
+        last_occ = occ_counts.get((last_step, last_kind), 0)
+        for end_idx in end_candidates_fn(chain_cands):
+            if require_unclosed_fence and not _chain_has_unclosed_fence(lines, chain_cands, end_idx):
+                continue
+            last_rec = _record_from_archive_segment(lines, last_line, end_idx, last_step, last_rest, last_occ)
+            if _record_compatible_with_cand_cov(
+                last_rec,
+                cand_by_id,
+                allow_unverified_skip=False,
+                allow_unverified_records=allow_unverified_records,
+            ):
+                return prefix_recs + [last_rec]
+        return None
+
+    if declared_count <= 1:
+        hit = _try_finalize([first_cand], [], {})
+        return ([hit] if hit is not None else []), False
+
+    first_has_ts = bool(_ARCHIVE_TURN_TS_RE.search(first_cand[3]))
+    pruned_by_turn: Dict[int, List[Tuple[int, int, int, str]]] = {}
+    for t in range(2, declared_count + 1):
+        raw_cands = by_turn.get(t) or []
+        kept: List[Tuple[int, int, int, str]] = []
+        for c in raw_cands:
+            c_kind, _, c_vtag = _parse_archive_turn_meta(c[3])
+            if c_vtag:
+                if (c[2], c_kind) in cand_step_kinds:
+                    kept.append(c)
+            elif allow_unverified_records and (c[2], c_kind) in cand_all_step_kinds:
+                kept.append(c)
+        if not kept:
+            return [], False
+        pruned_by_turn[t] = _sort_turn_candidates(kept, first_has_ts)
+
+    matched_records: List[List[Dict[str, Any]]] = []
+    acc_cands: List[Tuple[int, int, int, str]] = [first_cand]
+    acc_recs: List[Dict[str, Any]] = []
+    occ_counts: Dict[Tuple[int, str], int] = {}
+    occ_history: List[Tuple[int, str]] = []
+    stack: List[Tuple[int, int]] = [(2, 0)]
+    visits = 0
+    max_visits = max(declared_count * 64, 8192)
+    budget_exceeded = False
+
+    while stack and len(matched_records) < max_matches:
+        if visits >= max_visits:
+            budget_exceeded = True
+            break
+        turn_num, cand_pos = stack[-1]
+        cands = pruned_by_turn.get(turn_num) or ()
+        prev_line, _, prev_step, prev_rest = acc_cands[-1]
+        prev_kind, _, _ = _parse_archive_turn_meta(prev_rest)
+        prev_occ = occ_counts.get((prev_step, prev_kind), 0)
+        descended = False
+        while cand_pos < len(cands):
+            cand = cands[cand_pos]
+            cand_pos += 1
+            visits += 1
+            if visits > max_visits:
+                budget_exceeded = True
+                break
+            if not (cand[0] > prev_line and cand[2] >= prev_step):
+                continue
+            prev_rec = _record_from_archive_segment(lines, prev_line, cand[0], prev_step, prev_rest, prev_occ)
+            if not _record_compatible_with_cand_cov(
+                prev_rec,
+                cand_by_id,
+                allow_unverified_skip=False,
+                allow_unverified_records=allow_unverified_records,
+            ):
+                continue
+            stack[-1] = (turn_num, cand_pos)
+            occ_key = (prev_step, prev_kind)
+            occ_counts[occ_key] = prev_occ + 1
+            if turn_num == declared_count:
+                hit = _try_finalize(acc_cands + [cand], acc_recs + [prev_rec], occ_counts)
+                occ_counts[occ_key] = prev_occ
+                if hit is not None:
+                    matched_records.append(hit)
+                    if len(matched_records) >= max_matches:
+                        break
+            else:
+                acc_cands.append(cand)
+                acc_recs.append(prev_rec)
+                occ_history.append(occ_key)
+                stack.append((turn_num + 1, 0))
+                descended = True
+                break
+        if budget_exceeded:
+            break
+        if not descended:
+            stack.pop()
+            if stack:
+                acc_cands.pop()
+                acc_recs.pop()
+                popped_key = occ_history.pop()
+                occ_counts[popped_key] = occ_counts.get(popped_key, 1) - 1
+                if occ_counts[popped_key] <= 0:
+                    occ_counts.pop(popped_key, None)
+    return matched_records, budget_exceeded
+
+
+def _extract_archive_turn_body(lines: List[str], line_idx: int, next_idx: int) -> str:
+    body_lines = list(lines[line_idx + 1 : next_idx])
+    if body_lines and body_lines[0].startswith("来源分段："):
+        body_lines.pop(0)
+    if body_lines and body_lines[0] == "":
+        body_lines.pop(0)
+    if body_lines and body_lines[-1] == "":
+        body_lines.pop()
+    if body_lines and body_lines[-1] == "---":
+        body_lines.pop()
+        if body_lines and body_lines[-1] == "":
+            body_lines.pop()
+    return "\n".join(body_lines).strip()
+
+
+def _chain_has_unclosed_fence(
+    lines: List[str],
+    chain: List[Tuple[int, int, int, str]],
+    end_idx: int,
+) -> bool:
+    for pos, (line_idx, _t, _s, _r) in enumerate(chain):
+        next_idx = chain[pos + 1][0] if pos + 1 < len(chain) else end_idx
+        if _unclosed_markdown_fence(_extract_archive_turn_body(lines, line_idx, next_idx)):
+            return True
+    return False
+
+
+def _is_structural_subagent_appendix_header(
+    lines: List[str],
+    idx: int,
+    declared_subagent_count: int,
+) -> bool:
+    expected_prefix = f"## 附：最近子代理返回摘要（最近 {declared_subagent_count} 条"
+    return (
+        lines[idx].startswith(expected_prefix)
+        and lines[idx].endswith("采纳前须按 R6 核对原文件或子代理日志）")
+        and idx + 2 < len(lines)
+        and lines[idx + 1] == ""
+        and lines[idx + 2].startswith("### 1. ")
+    )
+
+
+def _resolve_fallback_end_idx(
+    lines: List[str],
+    subagent_hdrs: List[int],
+    last_turn_line: int,
+    declared_subagent_count: Optional[int],
+) -> int:
+    if declared_subagent_count is None or declared_subagent_count <= 0:
+        return len(lines)
+    after_last = [idx for idx in subagent_hdrs if idx > last_turn_line]
+    if not after_last:
+        return len(lines)
+    structural = [idx for idx in after_last if _is_structural_subagent_appendix_header(lines, idx, declared_subagent_count)]
+    if structural:
+        return structural[-1]
+    expected_prefix = f"## 附：最近子代理返回摘要（最近 {declared_subagent_count} 条"
+    exact = [idx for idx in after_last if lines[idx].startswith(expected_prefix)]
+    return exact[-1] if exact else after_last[-1]
+
+
+def _candidate_end_indices(
+    lines: List[str],
+    subagent_hdrs: List[int],
+    last_turn_line: int,
+    declared_subagent_count: Optional[int],
+) -> List[int]:
+    if declared_subagent_count is None or declared_subagent_count <= 0:
+        return [len(lines)]
+    after_last = [idx for idx in subagent_hdrs if idx > last_turn_line]
+    if not after_last:
+        return [len(lines)]
+    primary = _resolve_fallback_end_idx(lines, subagent_hdrs, last_turn_line, declared_subagent_count)
+    ordered = [primary]
+    for idx in reversed(after_last):
+        if idx not in ordered:
+            ordered.append(idx)
+    return ordered
+
+
+def _is_blocked_by_closed_fence(
+    lines: List[str],
+    closed_fences: List[Tuple[int, int]],
+    idx: int,
+) -> bool:
+    """判断行号 idx 是否严格落在一个已闭合代码围栏内部且切分会孤立该围栏闭合行（制造伪未闭合围栏）。"""
+    for open_idx, close_idx in closed_fences:
+        if not (open_idx < idx < close_idx):
+            continue
+        inner_fence = ""
+        for j in range(idx + 1, close_idx):
+            fm = user_words.MARKDOWN_FENCE_RE.match(lines[j])
+            if inner_fence:
+                if fm and fm[1][0] == inner_fence[0] and len(fm[1]) >= len(inner_fence) and not fm[2].strip():
+                    inner_fence = ""
+            elif fm:
+                inner_fence = fm[1]
+        close_m = user_words.MARKDOWN_FENCE_RE.match(lines[close_idx])
+        closed_by_inner = bool(
+            inner_fence
+            and close_m
+            and close_m[1][0] == inner_fence[0]
+            and len(close_m[1]) >= len(inner_fence)
+            and not close_m[2].strip()
+        )
+        if not closed_by_inner:
+            return True
+    return False
+
+
+def _scan_archive_turn_candidates(
+    lines: List[str],
+    first_turn_idx: int,
+    declared_count: int,
+    *,
+    respect_fences: bool,
+    blocked_closed_fences: Optional[List[Tuple[int, int]]] = None,
+) -> Tuple[Dict[int, List[Tuple[int, int, int, str]]], int, bool, List[int], bool, List[Tuple[int, int]]]:
+    by_turn: Dict[int, List[Tuple[int, int, int, str]]] = {}
+    end_idx = len(lines)
+    subagent_hdrs: List[int] = []
+    fence = ""
+    fence_open_idx = -1
+    any_fence_seen = False
+    closed_fences: List[Tuple[int, int]] = []
+    for idx in range(first_turn_idx, len(lines)):
+        line = lines[idx]
+        if respect_fences:
+            f_match = user_words.MARKDOWN_FENCE_RE.match(line)
+            if fence:
+                if f_match and f_match[1][0] == fence[0] and len(f_match[1]) >= len(fence) and not f_match[2].strip():
+                    closed_fences.append((fence_open_idx, idx))
+                    fence = ""
+                    fence_open_idx = -1
+                continue
+            if f_match:
+                any_fence_seen = True
+                fence = f_match[1]
+                fence_open_idx = idx
+                continue
+        elif blocked_closed_fences and _is_blocked_by_closed_fence(lines, blocked_closed_fences, idx):
+            continue
+        if line.startswith("## 附：最近子代理返回摘要（") and _has_archive_separator_before(lines, idx):
+            # 不在此提前 break：若用户正文引用了同名子代理附录标题，后续合法外层轮次头仍须被扫描识别。
+            subagent_hdrs.append(idx)
+            continue
+        hdr_m = _ARCHIVE_TURN_HDR_RE.match(line)
+        if (
+            hdr_m
+            and _has_archive_separator_before(lines, idx)
+            and _has_archive_turn_body_after(lines, idx)
+        ):
+            t_num = int(hdr_m.group(1))
+            if 1 <= t_num <= declared_count:
+                by_turn.setdefault(t_num, []).append((idx, t_num, int(hdr_m.group(2)), hdr_m.group(3)))
+    return by_turn, end_idx, any_fence_seen, subagent_hdrs, bool(fence), closed_fences
+
+
 def _parse_existing_archive_coverage(
     existing_path: Path,
     conversation_id: str,
@@ -1495,7 +1959,7 @@ def _parse_existing_archive_coverage(
     raw_bytes: Optional[bytes] = None,
     cand_cov: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """从磁盘已有 *_user_words.md 重建可对账覆盖基线；结合外层格式帧与单调步骤序防正文粘贴碰撞。"""
+    """从磁盘已有 *_user_words.md 重建可对账覆盖基线；结合外层格式帧、迭代回溯与未闭合围栏回退防正文粘贴碰撞。"""
     try:
         text = raw_bytes.decode("utf-8-sig") if raw_bytes is not None else existing_path.read_text(encoding="utf-8-sig")
     except OSError as exc:
@@ -1521,70 +1985,176 @@ def _parse_existing_archive_coverage(
     declared_count = int(cnt_m.group(1))
     if declared_count <= 0:
         return {"unreconcilable": True, "fileSha256": disk_sha}
-
-    by_turn: Dict[int, List[Tuple[int, int, int, str]]] = {}
-    end_idx = len(lines)
-    fence = ""
-    for idx in range(first_turn_idx, len(lines)):
-        line = lines[idx]
-        f_match = user_words.MARKDOWN_FENCE_RE.match(line)
-        if fence:
-            if f_match and f_match[1][0] == fence[0] and len(f_match[1]) >= len(fence) and not f_match[2].strip():
-                fence = ""
-            continue
-        if f_match:
-            fence = f_match[1]
-            continue
-        if line.startswith("## 附：最近子代理返回摘要（") and _has_archive_separator_before(lines, idx):
-            end_idx = idx
-            break
-        hdr_m = _ARCHIVE_TURN_HDR_RE.match(line)
-        if (
-            hdr_m
-            and _has_archive_separator_before(lines, idx)
-            and _has_archive_turn_body_after(lines, idx)
-        ):
-            t_num = int(hdr_m.group(1))
-            if 1 <= t_num <= declared_count:
-                by_turn.setdefault(t_num, []).append((idx, t_num, int(hdr_m.group(2)), hdr_m.group(3)))
-
-    if any(t not in by_turn for t in range(1, declared_count + 1)):
-        return {"unreconcilable": True, "fileSha256": disk_sha}
-    first_cands = [c for c in by_turn[1] if c[0] == first_turn_idx]
-    if not first_cands:
-        return {"unreconcilable": True, "fileSha256": disk_sha}
-
-    # 仅保留行号严格递增且 step_index 非递减的外层轮次链（上限 16 条防病态组合爆炸）
-    valid_chains: List[List[Tuple[int, int, int, str]]] = []
-
-    def _collect_chains(turn_num: int, acc: List[Tuple[int, int, int, str]]) -> None:
-        if len(valid_chains) >= 16:
-            return
-        if turn_num > declared_count:
-            valid_chains.append(list(acc))
-            return
-        prev_line, _, prev_step, _ = acc[-1]
-        for cand in by_turn[turn_num]:
-            if cand[0] > prev_line and cand[2] >= prev_step:
-                acc.append(cand)
-                _collect_chains(turn_num + 1, acc)
-                acc.pop()
-
-    _collect_chains(2, [first_cands[0]])
-    if not valid_chains:
-        return {"unreconcilable": True, "fileSha256": disk_sha}
-
+    sub_cnt_m = _ARCHIVE_SUBAGENT_COUNT_RE.search(header_text)
+    declared_sub_cnt = int(sub_cnt_m.group(1)) if sub_cnt_m else None
     has_issues = "- 归档状态：存在缺口，未核实完整性" in header_text
+
+    def _build_ok(recs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "conversationId": conversation_id,
+            "fileSha256": disk_sha,
+            "sourceIdentity": [],
+            "hasIssues": has_issues,
+            "records": recs,
+            "reconciledFromDisk": True,
+        }
+
+    # Pass 1：严格围栏扫描（围栏正常闭合时完全屏蔽代码块内伪造轮次头，且不在正文引用子代理附录处误截断）
+    by_turn, _, any_fence_seen, pass1_sub_hdrs, ended_in_fence, pass1_closed_fences = _scan_archive_turn_candidates(
+        lines, first_turn_idx, declared_count, respect_fences=True
+    )
+    # 末轮未闭合代码围栏吞掉子代理附录时，独立采集所有带外层分隔线的子代理附录头供 Pass 1 链定位附录边界
+    raw_sub_hdrs: List[int] = []
+    if declared_sub_cnt and declared_sub_cnt > 0 and ended_in_fence:
+        raw_sub_hdrs = [
+            idx
+            for idx in range(first_turn_idx, len(lines))
+            if lines[idx].startswith("## 附：最近子代理返回摘要（")
+            and _has_archive_separator_before(lines, idx)
+            and not _is_blocked_by_closed_fence(lines, pass1_closed_fences, idx)
+        ]
+
+    def _pass1_end_candidates(chain: List[Tuple[int, int, int, str]]) -> List[int]:
+        last_line = chain[-1][0]
+        cands = _candidate_end_indices(lines, pass1_sub_hdrs, last_line, declared_sub_cnt)
+        if (
+            declared_sub_cnt
+            and declared_sub_cnt > 0
+            and cands == [len(lines)]
+            and raw_sub_hdrs
+            and _chain_has_unclosed_fence(lines, chain, len(lines))
+        ):
+            return _candidate_end_indices(lines, raw_sub_hdrs, last_line, declared_sub_cnt)
+        return cands
+
+    def _pass1_primary_end(chain: List[Tuple[int, int, int, str]]) -> int:
+        return _pass1_end_candidates(chain)[0]
+
+    pass1_has_all = not any(t not in by_turn for t in range(1, declared_count + 1))
+    pass1_first = [c for c in by_turn.get(1, []) if c[0] == first_turn_idx] if pass1_has_all else []
+
+    # 优先在 cand_cov 存在时走线性剪枝引导匹配，根治 2^k 多轮伪造头挤占 max_chains 配额
+    if isinstance(cand_cov, dict) and pass1_first:
+        guided_hits, guided_exceeded = _collect_archive_chains_guided(
+            lines,
+            by_turn,
+            pass1_first[0],
+            declared_count,
+            cand_cov,
+            _pass1_end_candidates,
+            allow_unverified_records=has_issues,
+        )
+        if not guided_exceeded and len(guided_hits) == 1:
+            return _build_ok(guided_hits[0])
+        if len(guided_hits) >= 2:
+            return {"unreconcilable": True, "fileSha256": disk_sha}
+
+    used_unclosed_fence_fallback = False
+    fallback_subagent_hdrs: List[int] = []
+    valid_chains: List[List[Tuple[int, int, int, str]]] = []
+    budget_exceeded = False
+
+    if pass1_first:
+        valid_chains, budget_exceeded = _collect_archive_chains(by_turn, pass1_first[0], declared_count)
+
+    # Pass 2：仅当严格围栏扫描实际因未闭合围栏吞掉后续轮次头或附录而无唯一闭合链时，才做有界回退；
+    # 严禁在 Pass 1 已找到唯一合法外层链且无未闭合围栏时仅因短候选不匹配就退回 Pass 2 拆开闭合围栏内部示例。
+    pass1_has_unverified = any(
+        not _parse_archive_turn_meta(c[3])[2]
+        for ch in valid_chains
+        for c in ch
+    )
+    need_pass2 = (
+        any_fence_seen
+        and (
+            not valid_chains
+            or budget_exceeded
+            or (
+                declared_sub_cnt is not None
+                and declared_sub_cnt > 0
+                and ended_in_fence
+                and all(_pass1_primary_end(ch) == len(lines) for ch in valid_chains)
+            )
+            or (
+                ended_in_fence
+                and (
+                    pass1_has_unverified
+                    or (len(valid_chains) >= 2 and isinstance(cand_cov, dict))
+                )
+            )
+        )
+    )
+    if need_pass2:
+        fb_by_turn, _, _, fallback_subagent_hdrs, _, _ = _scan_archive_turn_candidates(
+            lines,
+            first_turn_idx,
+            declared_count,
+            respect_fences=False,
+            blocked_closed_fences=pass1_closed_fences,
+        )
+        if not any(t not in fb_by_turn for t in range(1, declared_count + 1)):
+            fb_first_cands = [c for c in fb_by_turn[1] if c[0] == first_turn_idx]
+            if fb_first_cands:
+                def _pass2_end_candidates(chain: List[Tuple[int, int, int, str]]) -> List[int]:
+                    return _candidate_end_indices(lines, fallback_subagent_hdrs, chain[-1][0], declared_sub_cnt)
+
+                if isinstance(cand_cov, dict):
+                    fb_guided, fb_g_exceeded = _collect_archive_chains_guided(
+                        lines,
+                        fb_by_turn,
+                        fb_first_cands[0],
+                        declared_count,
+                        cand_cov,
+                        _pass2_end_candidates,
+                        require_unclosed_fence=True,
+                        allow_unverified_records=has_issues,
+                    )
+                    if not fb_g_exceeded and len(fb_guided) == 1:
+                        return _build_ok(fb_guided[0])
+                    if len(fb_guided) >= 2:
+                        return {"unreconcilable": True, "fileSha256": disk_sha}
+
+                fb_chains, fb_exceeded = _collect_archive_chains(fb_by_turn, fb_first_cands[0], declared_count)
+                if fb_chains and not fb_exceeded:
+                    # 仅保留确实包含未闭合代码围栏的轮次链，防止正常闭合围栏内的伪造头绕过保护
+                    filtered_chains = [
+                        chain
+                        for chain in fb_chains
+                        if _chain_has_unclosed_fence(
+                            lines,
+                            chain,
+                            _resolve_fallback_end_idx(lines, fallback_subagent_hdrs, chain[-1][0], declared_sub_cnt),
+                        )
+                    ]
+                    if filtered_chains:
+                        valid_chains = filtered_chains
+                        budget_exceeded = False
+                        used_unclosed_fence_fallback = True
+
+    if budget_exceeded or not valid_chains:
+        return {"unreconcilable": True, "fileSha256": disk_sha}
+
+    def _chain_end(chain: List[Tuple[int, int, int, str]]) -> int:
+        if used_unclosed_fence_fallback:
+            return _resolve_fallback_end_idx(lines, fallback_subagent_hdrs, chain[-1][0], declared_sub_cnt)
+        return _pass1_primary_end(chain)
+
     if len(valid_chains) == 1:
-        chosen_records = _records_from_archive_chain(lines, valid_chains[0], end_idx)
+        chosen_records = _records_from_archive_chain(lines, valid_chains[0], _chain_end(valid_chains[0]))
     elif isinstance(cand_cov, dict):
-        # 存在多条合法链（如第 1 轮正文粘贴了完整 5 行伪分节帧）时，仅当唯一一条链的全部已核实记录均与候选指纹逐条匹配时才确认
+        # 存在多条合法链（如第 1 轮正文粘贴了完整 5 行伪分节帧）时，仅当唯一一条链的全部记录（禁止未核实标签免检）均与候选指纹逐条匹配时才确认
+        cand_records_mc = cand_cov.get("records") or []
+        cand_by_id_mc = {r["id"]: r for r in cand_records_mc if isinstance(r, dict) and r.get("id")}
         matched_records: List[List[Dict[str, Any]]] = []
         for chain in valid_chains:
-            recs = _records_from_archive_chain(lines, chain, end_idx)
-            probe_cov = {"unreconcilable": False, "records": recs}
-            covers, _, _ = _compare_archive_coverage(probe_cov, cand_cov)
-            if covers:
+            recs = _records_from_archive_chain(lines, chain, _chain_end(chain))
+            if all(
+                _record_compatible_with_cand_cov(
+                    r, cand_by_id_mc, allow_unverified_skip=False, allow_unverified_records=has_issues
+                )
+                for r in recs
+            ):
                 matched_records.append(recs)
         if len(matched_records) != 1:
             return {"unreconcilable": True, "fileSha256": disk_sha}
@@ -1592,15 +2162,7 @@ def _parse_existing_archive_coverage(
     else:
         return {"unreconcilable": True, "fileSha256": disk_sha}
 
-    return {
-        "version": 1,
-        "conversationId": conversation_id,
-        "fileSha256": disk_sha,
-        "sourceIdentity": [],
-        "hasIssues": has_issues,
-        "records": chosen_records,
-        "reconciledFromDisk": True,
-    }
+    return _build_ok(chosen_records)
 
 
 def _resolve_existing_archive_coverage(
@@ -1677,23 +2239,65 @@ def _describe_preserved_archive_status(existing_cov: Optional[Dict[str, Any]], r
     return f"保留已有归档（已保存 {scope}），本次未覆盖（{reason}）"
 
 
+def _pending_source_change_flags(
+    pending: Dict[str, Any],
+    signatures: List[List[int]],
+) -> Tuple[bool, bool, bool, bool, bool, bool]:
+    """计算 pendingArchive 相对当前源签名的变更特征：(tp_changed, full_changed, tp_identity_changed, tp_shrunk, tp_grew, is_save_failure)。"""
+    old_signatures = pending.get("sources")
+    old_tp_sig = old_signatures[0] if isinstance(old_signatures, list) and len(old_signatures) >= 1 else None
+    old_full_sig = old_signatures[1] if isinstance(old_signatures, list) and len(old_signatures) >= 2 else None
+    full_changed = old_full_sig is not None and old_full_sig != signatures[1]
+    tp_changed = old_tp_sig is not None and old_tp_sig != signatures[0]
+    tp_identity_changed = bool(
+        isinstance(old_tp_sig, list)
+        and len(old_tp_sig) >= 2
+        and isinstance(signatures[0], list)
+        and len(signatures[0]) >= 2
+        and old_tp_sig[:2] != signatures[0][:2]
+    )
+    tp_shrunk = bool(
+        isinstance(old_tp_sig, list)
+        and len(old_tp_sig) >= 3
+        and isinstance(signatures[0], list)
+        and len(signatures[0]) >= 3
+        and signatures[0][2] < old_tp_sig[2]
+    )
+    tp_grew = bool(
+        isinstance(old_tp_sig, list)
+        and len(old_tp_sig) >= 3
+        and isinstance(signatures[0], list)
+        and len(signatures[0]) >= 3
+        and signatures[0][2] > old_tp_sig[2]
+    )
+    raw_issues = pending.get("issues") if isinstance(pending.get("issues"), list) else []
+    if "saveFailure" in pending:
+        is_save_failure = bool(pending.get("saveFailure"))
+    else:
+        is_save_failure = any(
+            ("保存原话归档失败" in str(item) or "读取已有原话归档暂时失败" in str(item))
+            for item in raw_issues
+        )
+    return tp_changed, full_changed, tp_identity_changed, tp_shrunk, tp_grew, is_save_failure
+
+
 def _should_retry_pending_archive(
     pending: Dict[str, Any],
     signatures: List[List[int]],
     retry_interval_sec: int,
 ) -> bool:
-    """静止缺口不周期性空转；仅在可补齐缺口的全文变化或瞬态失败有界退避窗口内触发复核。"""
+    """静止缺口不周期性空转；仅在物理源换 inode/重写/修复、全文变化或瞬态失败有界退避窗口内触发复核。"""
     if not pending:
         return False
-    old_signatures = pending.get("sources")
-    old_full_sig = old_signatures[1] if isinstance(old_signatures, list) and len(old_signatures) >= 2 else None
-    full_changed = old_full_sig is not None and old_full_sig != signatures[1]
-
+    tp_changed, full_changed, tp_identity_changed, tp_shrunk, tp_grew, is_save_failure = (
+        _pending_source_change_flags(pending, signatures)
+    )
     raw_issues = pending.get("issues") if isinstance(pending.get("issues"), list) else []
     if "unresolvedSteps" in pending:
         has_unresolved = bool(pending.get("unresolvedSteps"))
     else:
         has_unresolved = any("截断正文待补" in str(item) for item in raw_issues)
+    has_preserved_gap = bool(pending.get("preservedReason"))
     if "transientFailure" in pending:
         has_transient = bool(pending.get("transientFailure"))
     else:
@@ -1702,9 +2306,17 @@ def _should_retry_pending_archive(
             for item in raw_issues
         )
 
-    if has_unresolved and full_changed:
+    if pending.get("sourceReset"):
+        return True
+    if has_unresolved and (full_changed or tp_identity_changed):
+        return True
+    if has_preserved_gap and (tp_identity_changed or tp_changed or full_changed):
         return True
     if has_transient:
+        if tp_identity_changed or full_changed or tp_shrunk:
+            return True
+        if (not is_save_failure) and tp_grew:
+            return True
         retry_count = pending.get("retryCount", 0)
         retry_count = retry_count if isinstance(retry_count, int) and retry_count >= 0 else 0
         last_scan = pending.get("checkedAt", 0)
@@ -1778,75 +2390,146 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
     injected_blocks: List[str] = []
 
     if trigger_reason:
-        # 确证发生新的上下文压缩或可修复缺口复核：提取纯净用户原话与最近子代理返回摘要（严格与人类原话分区）
-        archive = user_words.extract_agy_archive(str(transcript_path), include_subagent_msgs=False, policy=agy_policy)
-        words = archive["words"]
-        subagent_returns = archive.get("subagent_returns") or []
-        unresolved_steps = list(archive["unresolved_steps"])
-        unverified_answers = list(archive["unverified_answers"])
-        raw_extract_issues = list(archive["issues"])
-        issues = list(raw_extract_issues)
-        if unresolved_steps:
-            issues.append(f"以下步骤的截断正文待补：{unresolved_steps}")
-        for step_idx in unverified_answers:
-            issues.append(f"步骤 {step_idx} 的选项回答来源未核实")
-        after_signatures = _agy_source_signatures(transcript_path)
-        signatures_stable = after_signatures == signatures
-        if not signatures_stable:
-            issues.append("提取时轨迹发生变化，待再次核对")
-        if not words:
-            issues.append("未提取到可归档的用户输入")
-
-        transient_failure = (not signatures_stable) or bool(raw_extract_issues)
-        cur_identity = signatures[0][:2] if signatures and len(signatures[0]) >= 2 else []
-        cand_cov = _build_archive_coverage(
-            conversation_id, words, source_identity=cur_identity, has_issues=bool(issues)
+        _, pend_full_changed, pend_id_changed, pend_tp_shrunk, pend_tp_grew, pend_was_save_failure = (
+            _pending_source_change_flags(pending, signatures)
+            if pending
+            else (False, False, False, False, False, False)
         )
-        existing = state_dir / f"{conversation_id}_user_words.md"
-        existing_cov = _resolve_existing_archive_coverage(existing, conversation_id, state, cand_cov=cand_cov)
-        if isinstance(existing_cov, dict) and existing_cov.get("transientReadError"):
-            transient_failure = True
-            read_err = str(existing_cov.get("readError") or "OSError")
-            issues.append(f"读取已有原话归档暂时失败（{read_err}），待重试")
+        retry_reset_source = bool(
+            pending.get("sourceReset")
+            or pend_id_changed
+            or pend_full_changed
+            or pend_tp_shrunk
+            or ((not pend_was_save_failure) and pend_tp_grew)
+        )
 
-        # 落盘判断与是否重复提示严格解耦：
-        # 1) 已有归档时，须同时满足签名前后一致、轨迹身份未替换、旧档可对账且逐条保留旧已核实记录；
-        # 2) 有缺口时，只要候选新增已核实记录或同条数补全迟到正文，即使本次属同缺口复核也必须更新磁盘归档；
-        # 3) 仅在磁盘写入成功后才提交 archiveCoverage（含文件摘要）与 archiveComplete。
-        should_save = False
-        preserve_reason = ""
-        if not words:
-            preserve_reason = "本次未提取到可归档记录"
-        elif not existing.is_file():
-            should_save = True
+        session_binding = _transcript_adapter.verify_agy_transcript_session(transcript_path, conversation_id)
+        agy_session_mismatch = bool(session_binding.mismatch)
+        cur_identity = signatures[0][:2] if signatures and len(signatures[0]) >= 2 else []
+        existing = state_dir / f"{conversation_id}_user_words.md"
+
+        if agy_session_mismatch:
+            archive = {"words": [], "subagent_returns": [], "assistant_window": None,
+                       "unresolved_steps": [], "unverified_answers": [], "issues": []}
+            words = []
+            subagent_returns = []
+            unresolved_steps = []
+            unverified_answers = []
+            raw_extract_issues = []
+            preserve_reason = session_binding.reason or "轨迹会话标识不匹配"
+            issues = [preserve_reason]
+            after_signatures = _agy_source_signatures(transcript_path)
+            signatures_stable = after_signatures == signatures
+            transient_failure = False
+            cand_cov = _build_archive_coverage(
+                conversation_id, [], source_identity=cur_identity, has_issues=True
+            )
+            existing_cov = _resolve_existing_archive_coverage(existing, conversation_id, state)
+            should_save = False
+            archive_identity_refresh_only = False
         else:
-            old_identity = existing_cov.get("sourceIdentity") if isinstance(existing_cov, dict) else []
-            transcript_replaced = bool(old_identity and cur_identity and old_identity != cur_identity)
+            # 确证发生新的上下文压缩或可修复缺口复核：提取纯净用户原话与最近子代理返回摘要（严格与人类原话分区）
+            archive = user_words.extract_agy_archive(str(transcript_path), include_subagent_msgs=False, policy=agy_policy)
+            words = archive["words"]
+            subagent_returns = archive.get("subagent_returns") or []
+            unresolved_steps = list(archive["unresolved_steps"])
+            unverified_answers = list(archive["unverified_answers"])
+            raw_extract_issues = list(archive["issues"])
+            issues = list(raw_extract_issues)
+            if unresolved_steps:
+                issues.append(f"以下步骤的截断正文待补：{unresolved_steps}")
+            for step_idx in unverified_answers:
+                issues.append(f"步骤 {step_idx} 的选项回答来源未核实")
+            after_signatures = _agy_source_signatures(transcript_path)
+            signatures_stable = after_signatures == signatures
             if not signatures_stable:
-                preserve_reason = "提取时轨迹发生变化"
-            elif transcript_replaced:
-                preserve_reason = "轨迹文件已替换"
-            else:
-                covers, improved, cover_reason = _compare_archive_coverage(existing_cov or {"unreconcilable": True}, cand_cov)
-                if not covers:
-                    preserve_reason = cover_reason
-                elif not issues:
-                    should_save = (
-                        improved
-                        or bool(existing_cov and existing_cov.get("hasIssues"))
-                        or trigger_reason != "原话归档缺口复核"
-                        or bool(existing_cov and existing_cov.get("reconciledFromDisk"))
+                after_binding = _transcript_adapter.verify_agy_transcript_session(
+                    transcript_path, conversation_id, use_cache=False
+                )
+                if after_binding.mismatch:
+                    session_binding = after_binding
+                    agy_session_mismatch = True
+                    archive = {"words": [], "subagent_returns": [], "assistant_window": None,
+                               "unresolved_steps": [], "unverified_answers": [], "issues": []}
+                    words = []
+                    subagent_returns = []
+                    unresolved_steps = []
+                    unverified_answers = []
+                    raw_extract_issues = []
+                    preserve_reason = after_binding.reason or "轨迹会话标识不匹配"
+                    issues = [preserve_reason]
+                    transient_failure = False
+                    cand_cov = _build_archive_coverage(
+                        conversation_id, [], source_identity=cur_identity, has_issues=True
                     )
-                    if not should_save:
-                        preserve_reason = "已有归档已是最新完整版本"
+                    existing_cov = _resolve_existing_archive_coverage(existing, conversation_id, state)
+                    should_save = False
+                    archive_identity_refresh_only = False
                 else:
-                    should_save = improved
-                    if not should_save:
-                        preserve_reason = "本次提取存在缺口且未新增或补全已核实记录"
+                    issues.append("提取时轨迹发生变化，待再次核对")
+            if not agy_session_mismatch:
+                if not words:
+                    issues.append("未提取到可归档的用户输入")
+
+                transient_failure = (not signatures_stable) or bool(raw_extract_issues)
+                cand_cov = _build_archive_coverage(
+                    conversation_id, words, source_identity=cur_identity, has_issues=bool(issues)
+                )
+                existing_cov = _resolve_existing_archive_coverage(existing, conversation_id, state, cand_cov=cand_cov)
+                if isinstance(existing_cov, dict) and existing_cov.get("transientReadError"):
+                    transient_failure = True
+                    read_err = str(existing_cov.get("readError") or "OSError")
+                    issues.append(f"读取已有原话归档暂时失败（{read_err}），待重试")
+
+                # 落盘判断与是否重复提示严格解耦：
+                # 1) 已有归档时，须满足签名前后一致、旧档可对账且逐条保留旧已核实记录；
+                #    物理文件身份变化时，核实会话绑定后改以逐条来源覆盖证明连续性（未证实绑定或会话不匹配时仍保守留旧档）；
+                # 2) 有缺口时，只要候选新增已核实记录或同条数补全迟到正文，即使本次属同缺口复核也必须更新磁盘归档；
+                # 3) 仅在磁盘写入成功后才提交 archiveCoverage（含文件摘要）、archiveComplete 与 lastArchivedCheckpointStep。
+                should_save = False
+                preserve_reason = ""
+                archive_identity_refresh_only = False
+                if not words:
+                    preserve_reason = "本次未提取到可归档记录"
+                elif not existing.is_file():
+                    should_save = True
+                else:
+                    old_identity = existing_cov.get("sourceIdentity") if isinstance(existing_cov, dict) else []
+                    transcript_replaced = bool(old_identity and cur_identity and old_identity != cur_identity)
+                    if not signatures_stable:
+                        preserve_reason = "提取时轨迹发生变化"
+                    elif transcript_replaced and (session_binding is None or not session_binding.bound):
+                        preserve_reason = (
+                            session_binding.reason
+                            if (session_binding is not None and session_binding.reason)
+                            else "轨迹文件已替换"
+                        )
+                    else:
+                        covers, improved, cover_reason = _compare_archive_coverage(existing_cov or {"unreconcilable": True}, cand_cov)
+                        if not covers:
+                            preserve_reason = cover_reason
+                        elif not issues:
+                            should_save = (
+                                improved
+                                or bool(existing_cov and existing_cov.get("hasIssues"))
+                                or trigger_reason != "原话归档缺口复核"
+                                or bool(existing_cov and existing_cov.get("reconciledFromDisk"))
+                                or transcript_replaced
+                                or latest_cp > int(state.get("lastArchivedCheckpointStep", -1))
+                            )
+                            if not should_save:
+                                preserve_reason = "已有归档已是最新完整版本"
+                        else:
+                            should_save = improved
+                            if not should_save:
+                                preserve_reason = "本次提取存在缺口且未新增或补全已核实记录"
+                                if transcript_replaced and isinstance(existing_cov, dict) and not existing_cov.get("unreconcilable"):
+                                    archive_identity_refresh_only = True
 
         saved_md_path: Optional[Path] = existing if existing.is_file() else None
         save_error = ""
-        if should_save:
+        archive_updated_or_current = False
+        if should_save and not agy_session_mismatch:
             try:
                 written_path = user_words.save_user_words_markdown(
                     state_dir, conversation_id, words, issues, subagent_returns=subagent_returns, policy=agy_policy
@@ -1856,6 +2539,7 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
                     state["archiveCoverage"] = cand_cov
                     state["archiveComplete"] = not bool(issues)
                     saved_md_path = written_path
+                    archive_updated_or_current = True
                     archive_status = "已保存部分记录" if issues else "本次可见轨迹中的原话已归档"
                 else:
                     save_error = "归档文件未生成"
@@ -1872,24 +2556,43 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
         else:
             if existing.is_file():
                 if (
-                    isinstance(existing_cov, dict)
+                    not agy_session_mismatch
+                    and isinstance(existing_cov, dict)
                     and not existing_cov.get("unreconcilable")
                     and existing_cov.get("reconciledFromDisk")
                 ):
                     reconciled_meta = {k: v for k, v in existing_cov.items() if k != "reconciledFromDisk"}
+                    if archive_identity_refresh_only and cur_identity:
+                        reconciled_meta["sourceIdentity"] = list(cur_identity)
                     state["archiveCoverage"] = reconciled_meta
                     state["archiveComplete"] = not bool(existing_cov.get("hasIssues"))
+                elif (
+                    not agy_session_mismatch
+                    and archive_identity_refresh_only
+                    and isinstance(state.get("archiveCoverage"), dict)
+                    and cur_identity
+                ):
+                    refreshed_cov = dict(state["archiveCoverage"])
+                    refreshed_cov["sourceIdentity"] = list(cur_identity)
+                    state["archiveCoverage"] = refreshed_cov
+                if preserve_reason == "已有归档已是最新完整版本":
+                    archive_updated_or_current = True
                 archive_status = _describe_preserved_archive_status(existing_cov, preserve_reason or "无需覆写")
             else:
-                archive_status = "未保存归档文件"
+                archive_status = f"未保存归档文件（{preserve_reason}）" if agy_session_mismatch else "未保存归档文件"
 
         previous_issues = pending.get("issues")
-        update_notice = trigger_reason != "原话归档缺口复核" or issues != previous_issues
+        update_notice = (not agy_session_mismatch) and (
+            trigger_reason != "原话归档缺口复核" or issues != previous_issues
+        )
+        save_failure = bool(save_error) or bool(
+            isinstance(existing_cov, dict) and existing_cov.get("transientReadError")
+        )
 
         if issues:
             prev_retry = pending.get("retryCount", 0)
             prev_retry = prev_retry if isinstance(prev_retry, int) and prev_retry >= 0 else 0
-            if trigger_reason == "原话归档缺口复核" and transient_failure:
+            if trigger_reason == "原话归档缺口复核" and transient_failure and not retry_reset_source:
                 next_retry = prev_retry + 1
             else:
                 next_retry = 0
@@ -1900,18 +2603,38 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
                 "unresolvedSteps": unresolved_steps,
                 "unverifiedAnswers": unverified_answers,
                 "transientFailure": bool(transient_failure),
+                "saveFailure": bool(save_failure),
+                "sourceReset": False,
                 "retryCount": next_retry,
+                "preservedReason": preserve_reason if not archive_updated_or_current else "",
             }
-        else:
+        elif archive_updated_or_current:
             state.pop("pendingArchive", None)
-        if latest_cp > last_injected_cp:
+        else:
+            # 归档未实际更新时绝不误清 pendingArchive，保留待对账上下文（transientFailure=False 避免静止空转）
+            state["pendingArchive"] = {
+                "sources": after_signatures if not signatures_stable else signatures,
+                "checkedAt": time.time(),
+                "issues": list(pending.get("issues") or []) if isinstance(pending.get("issues"), list) else [],
+                "unresolvedSteps": list(pending.get("unresolvedSteps") or []) if isinstance(pending.get("unresolvedSteps"), list) else [],
+                "unverifiedAnswers": list(pending.get("unverifiedAnswers") or []) if isinstance(pending.get("unverifiedAnswers"), list) else [],
+                "transientFailure": False,
+                "saveFailure": False,
+                "sourceReset": False,
+                "retryCount": 0,
+                "preservedReason": preserve_reason or "归档未更新",
+            }
+        if latest_cp > last_injected_cp and update_notice and not agy_session_mismatch:
             state["lastInjectedCheckpointStep"] = latest_cp
-        if explicit_source == "resume":
+            state["priorInjectedCheckpointStep"] = -1
+        if archive_updated_or_current and not issues and not agy_session_mismatch and latest_cp > int(state.get("lastArchivedCheckpointStep", -1)):
+            state["lastArchivedCheckpointStep"] = latest_cp
+        if explicit_source == "resume" and update_notice and not agy_session_mismatch:
             state["explicitResumeInjected"] = True
-        if explicit_source in ("compact", "compaction"):
+        if explicit_source in ("compact", "compaction") and archive_updated_or_current and not issues and not agy_session_mismatch:
             state["lastExplicitCompact"] = signatures[0]
         state_changed = True
-        if update_notice:
+        if update_notice and not agy_session_mismatch:
             assistant_window = archive.get("assistant_window")
             assistant_archive_path: Optional[Path] = None
             if isinstance(assistant_window, dict) and assistant_window.get("replies"):
@@ -1939,7 +2662,8 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
             event_name, conversation_id, f"原话归档检查：{trigger_reason}（{archive_status}）",
             {"wordCount": len(words), "subagentReturnCount": len(subagent_returns),
              "latestCheckpointStep": latest_cp, "unresolvedSteps": unresolved_steps,
-             "unverifiedAnswers": unverified_answers, "issues": issues},
+             "unverifiedAnswers": unverified_answers, "issues": issues,
+             "sessionMismatch": agy_session_mismatch},
         )
 
     if gate_res.get("advisoryNotice") and not gate_res.get("mandateMessage"):
@@ -2178,13 +2902,18 @@ def handle_claude_session_start(
     if saved.get("available"):
         lines.append(f"校验清单：{result['meta_path']}")
     claude_cap = int(claude_policy["inline_total_chars"])
-    claude_asst_file = str(result.get("assistant_archive_file") or "").strip()
+    session_mismatch = bool(result.get("session_mismatch"))
+    words_for_ctx = [] if session_mismatch else result["words"]
+    segments_for_ctx = [] if session_mismatch else result["segments"]
+    subagents_for_ctx = [] if session_mismatch else result.get("subagent_returns")
+    claude_asst_file = "" if session_mismatch else str(result.get("assistant_archive_file") or "").strip()
+    asst_win_for_ctx = None if session_mismatch else result.get("assistant_window")
     full_context = build_compaction_system_message(
-        result["words"], Path(saved["file"]) if saved.get("available") else None, f"Claude {source}",
-        header="\n".join(lines), issues=result["issues"], source_paths=result["segments"],
-        subagent_returns=result.get("subagent_returns"),
+        words_for_ctx, Path(saved["file"]) if saved.get("available") else None, f"Claude {source}",
+        header="\n".join(lines), issues=result["issues"], source_paths=segments_for_ctx,
+        subagent_returns=subagents_for_ctx,
         assistant_archive_path=Path(claude_asst_file) if claude_asst_file else None,
-        assistant_window=result.get("assistant_window"),
+        assistant_window=asst_win_for_ctx,
         client="claude", policy=claude_policy,
     )
     # 路径、来源和时间戳也可能很长，最终输出仍须遵守 SessionStart 字符预算。

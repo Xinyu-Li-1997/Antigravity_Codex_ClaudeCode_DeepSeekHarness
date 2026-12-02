@@ -2,6 +2,85 @@
 # SPDX-License-Identifier: Apache-2.0
 """_harness.catalog - 模型目录、语义线索、挡位策略、执行画像与额度冷却门禁。"""
 
+from __future__ import annotations
+
+import datetime
+import hashlib
+import ipaddress
+import json
+import math
+import ntpath
+import os
+import posixpath
+import re
+import shutil
+import socket
+import sqlite3
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener, urlopen
+
+from . import _facade
+from .config import (
+    ECONOMY_DOWNGRADE_CUES,
+    EFFORT_LADDER,
+    HIGH_COMPLEXITY_CUES,
+    HarnessError,
+    NON_AI_MODEL_STOPWORDS,
+    PHYSICAL_SUBSTANCE_TAGS,
+    PHYSICS_MODEL_CONTEXT_RE,
+    PROMPT_MODEL_HINT_PATTERNS,
+    QUOTA_ERROR_RE,
+    QUOTA_LOCK,
+    ROUTER_MODEL_TAGS,
+    TIER_CHOICES,
+    TRIVIAL_SURFACE_CUES,
+    _AGY_AUTH_REQUIRED,
+    _CUE_BOUNDARIES,
+    _NEGATION,
+    _QUOTA_EVENT_NAME,
+    _SESSION_QUOTA_BLOCKED,
+    _agy_home,
+    _catalog_max_age_seconds,
+    _catalog_rules,
+    _claude_home,
+    _codex_home,
+    _deep_model_tags,
+    _dsh_home,
+    _engine_parts,
+    _fast_model_tags,
+    _find_binary,
+    _find_windows_agy_in_wsl,
+    _find_windows_claude_in_wsl,
+    _fleet_profile,
+    _headless_tunables,
+    _interop_command,
+    _is_lightweight,
+    _is_posix,
+    _is_subscription_enabled,
+    _load_claude_router_config,
+    _loopback_router_alive,
+    _managed_temp_dir,
+    _optional_text,
+    _peer_auto_ready,
+    _positive_int,
+    _ps_literal,
+    _read_json,
+    _require_subscription,
+    _resolve_claude_router_card,
+    _subscription_model,
+    _top_level_toml,
+    _windows_env,
+    _wsl_path,
+    resolve_caller,
+)
+
+_STDLIB_URLOPEN = urlopen
+
 # ════════════════════════════════════════════════════════════════════════════
 # ③ 模型目录、语义线索、挡位策略与执行画像
 # ════════════════════════════════════════════════════════════════════════════
@@ -966,10 +1045,11 @@ def _current_catalog(info):
 
 
 def _refresh_codex_listing(info, batch, *, require_fresh_cache=True, refresh_model_cache=True):
+    from . import engines as _engines
     _enforce_preflight_quota({'codex': info}, ('codex:default',), batch=batch,
                              cleanup_expired=refresh_model_cache)
     try:
-        listing = _query_codex_listing(info)
+        listing = _engines._query_codex_listing(info)
     except HarnessError as exc:
         detail = str(exc.details.get('stderr') or exc)
         if refresh_model_cache and _is_quota_exhausted(detail):
@@ -1063,18 +1143,18 @@ def _fallback_agy_info(info):
 
 
 def _run_agy_listing(info):
+    from . import engines as _engines
     binary = info['binary']
     command = [binary, 'models']
     query_timeout = _positive_int(_headless_tunables().get('catalog_query_timeout_sec')) or 30
     if not info.get('windows_interop'):
-        return run_process(command, Path.cwd(), timeout_sec=query_timeout, check=False)
+        return _engines.run_process(command, Path.cwd(), timeout_sec=query_timeout, check=False)
     if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
         raise HarnessError('WSL 跨端查询需要 powershell.exe 与 taskkill.exe 进行进程监督')
     windows_temp = _wsl_path(Path(_windows_env('TEMP')), windows=False)
-    with tempfile.TemporaryDirectory(prefix='cae-harness-', dir=windows_temp) as temp:
-        path = Path(temp)
+    with _managed_temp_dir(prefix='cae-harness-', dir=windows_temp) as path:
         command, pid_file = _interop_command(command, path, path, '', None)
-        return run_process(command, path, timeout_sec=query_timeout, native_pid_file=pid_file, check=False)
+        return _engines.run_process(command, path, timeout_sec=query_timeout, native_pid_file=pid_file, check=False)
 
 
 def _refresh_agy_listing(info, batch, *, refresh_model_cache, record_quota=True):
@@ -1211,13 +1291,6 @@ def _usable_credential(value):
             and not value.strip().startswith('<') and '\r' not in value and '\n' not in value)
 
 
-def _optional_text(path):
-    try:
-        return path.read_text(encoding='utf-8-sig')
-    except (OSError, UnicodeError):
-        return ''
-
-
 def _credential_scalar(value):
     value = value.strip()
     if value.startswith('#'):
@@ -1290,9 +1363,10 @@ def _claude_info(binary, requested=None):
 
 
 def _dsh_info(binary, requested=None):
+    from . import engines as _engines
     root, interop = _dsh_home(binary)
     env_api_key = _usable_credential(os.environ.get('DEEPSEEK_API_KEY'))
-    dotenv_api_key = bool(_dsh_dotenv_key(root))
+    dotenv_api_key = bool(_engines._dsh_dotenv_key(root))
     yaml_api_key = False
     account = False
     # 仅识别凭据文件中两种官方提供方及其密钥字段，不实现通用 YAML 解析器。
@@ -1337,22 +1411,23 @@ def _dsh_info(binary, requested=None):
 
 
 def _run_claude_auth(info):
+    from . import engines as _engines
     command = [info['binary'], 'auth', 'status']
     if not info.get('windows_interop'):
         env = os.environ.copy()
         env['CLAUDE_CONFIG_DIR'] = info['config_home']
-        return run_process(command, Path.cwd(), timeout_sec=15, env=env, check=False)
+        return _engines.run_process(command, Path.cwd(), timeout_sec=15, env=env, check=False)
     if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
         raise HarnessError('WSL 跨端认证查询需要 powershell.exe 与 taskkill.exe')
     windows_temp = _wsl_path(Path(_windows_env('TEMP')), windows=False)
-    with tempfile.TemporaryDirectory(prefix='cae-harness-', dir=windows_temp) as temp:
-        path = Path(temp)
+    with _managed_temp_dir(prefix='cae-harness-', dir=windows_temp) as path:
         command, pid_file = _interop_command(command, path, path, '', extra_env={
             'CLAUDE_CONFIG_DIR': _wsl_path(Path(info['config_home']))})
-        return run_process(command, path, timeout_sec=15, native_pid_file=pid_file, check=False)
+        return _engines.run_process(command, path, timeout_sec=15, native_pid_file=pid_file, check=False)
 
 
 def _probe_router_health(info):
+    from . import engines as _engines
     health_url = info['base_url'].rstrip('/') + '/__router/health'
     if info.get('windows_interop'):
         if not shutil.which('powershell.exe'):
@@ -1360,15 +1435,16 @@ def _probe_router_health(info):
         script = (f"try {{ $r = Invoke-RestMethod -Uri {_ps_literal(health_url)} -TimeoutSec 2; "
                   "if ($r.ok -eq $true) { exit 0 } else { exit 1 } } catch { exit 1 }")
         try:
-            return run_process(['powershell.exe', '-NoProfile', '-Command', script], Path.cwd(), timeout_sec=5).returncode == 0
+            return _engines.run_process(['powershell.exe', '-NoProfile', '-Command', script], Path.cwd(), timeout_sec=5).returncode == 0
         except HarnessError:
             return False
     try:
         is_loopback = (urlsplit(health_url).hostname or '').lower() in ('127.0.0.1', 'localhost', '::1')
+        active_urlopen = _facade.resolve('urlopen', urlopen)
         open_fn = (
             build_opener(ProxyHandler({})).open
-            if is_loopback and urlopen is _STDLIB_URLOPEN
-            else urlopen
+            if is_loopback and active_urlopen is _STDLIB_URLOPEN
+            else active_urlopen
         )
         with open_fn(health_url, timeout=2.0) as response:
             return response.status == 200 and json.load(response).get('ok') is True
@@ -1855,11 +1931,12 @@ def _enforce_preflight_quota(backends, specs, retry_quota=False, *, batch=None, 
 
 
 def _local_fallback_engine(caller, engine, backends, prompt_text='', *, clean_room=False, isolation='', exclude_prefixes=()):
+    from . import engines as _engines
     cur_prefix, _ = _engine_parts(engine)
     if _extract_prompt_backend_hint(prompt_text) or _extract_prompt_model_hint(prompt_text):
         return None
     excluded = set(_extract_negated_backends(prompt_text)) | {str(p).strip().lower() for p in exclude_prefixes if p}
-    norm_iso = _normalize_isolation(isolation, clean_room=clean_room)
+    norm_iso = _engines._normalize_isolation(isolation, clean_room=clean_room)
     if norm_iso == 'clean_room':
         excluded.add('agy')
     elif norm_iso == 'hooks_only':
@@ -1889,5 +1966,8 @@ def _quota_fallback_record(from_engine, to_engine, details):
 def _quota_can_replay(details, invocation):
     return (bool(details.get('preflight_blocked')) or invocation.get('startup_only') is True
             or not invocation.get('invocation_started', invocation.get('launch_attempted', False)))
+
+
+_facade.wrap_module_functions(globals())
 
 

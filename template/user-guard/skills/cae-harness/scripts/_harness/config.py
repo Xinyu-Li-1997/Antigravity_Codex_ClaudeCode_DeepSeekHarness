@@ -2,6 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """_harness.config - 全局常量、回执 Schema、动态配置与跨平台路径/WSL 互操作工具。"""
 
+from __future__ import annotations
+
+import atexit
+import base64
+import collections
+import contextlib
+import datetime
+import errno
+import json
+import math
+import ntpath
+import os
+import posixpath
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import _facade, _uguard
+
 # ════════════════════════════════════════════════════════════════════════════
 # ① 全局常量、异常与回执 JSON Schema
 # ════════════════════════════════════════════════════════════════════════════
@@ -133,35 +162,11 @@ def _fleet_profile_path():
     override = os.environ.get('CAE_FLEET_PROFILE', '').strip()
     if override:
         return Path(override).expanduser().resolve()
-    return Path(__file__).resolve().parent.parent / 'fleet_profile.json'
+    return Path(__file__).resolve().parents[2] / 'fleet_profile.json'
 
 
 def _deep_merge_local_overlay(base, overlay):
-    import math
-    merged = dict(base)
-    for k, v in overlay.items():
-        if k == 'schema_version':
-            continue
-        if (k in ('runtime_tunables', 'loop_guards', 'hook_safety')
-                and isinstance(merged.get(k), dict) and not isinstance(v, dict)):
-            continue
-        if k == 'hook_safety' and isinstance(merged.get(k), dict):
-            sub = _deep_merge_local_overlay(merged[k], v)
-            base_hs = base.get('hook_safety') if isinstance(base.get('hook_safety'), dict) else {}
-            for bound_k, floor_val in (('wall_timeout_sec', 3), ('max_rss_mib', 256)):
-                if bound_k in base_hs:
-                    bv, mv = base_hs.get(bound_k), sub.get(bound_k)
-                    if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)):
-                        if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(float(mv)) and float(mv) > 0:
-                            sub[bound_k] = max(floor_val, min(bv, mv))
-                        else:
-                            sub[bound_k] = bv
-            merged[k] = sub
-        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
-            merged[k] = _deep_merge_local_overlay(merged[k], v)
-        else:
-            merged[k] = v
-    return merged
+    return _uguard.merge_profile_overlay(base, overlay, clamp_safety=True)
 
 
 def _fleet_profile_local_path(profile_path):
@@ -222,12 +227,13 @@ def _headless_tunables():
 
 
 def _catalog_max_age_seconds():
-    if CATALOG_MAX_AGE_SECONDS != _DEFAULT_CATALOG_MAX_AGE_SECONDS:
-        return CATALOG_MAX_AGE_SECONDS
+    cur_max = _facade.resolve('CATALOG_MAX_AGE_SECONDS', CATALOG_MAX_AGE_SECONDS)
+    if cur_max != _DEFAULT_CATALOG_MAX_AGE_SECONDS:
+        return cur_max
     days = _headless_tunables().get('catalog_max_age_days')
     if isinstance(days, int) and not isinstance(days, bool) and days > 0:
         return days * 24 * 60 * 60
-    return CATALOG_MAX_AGE_SECONDS
+    return cur_max
 
 
 GENERAL_PROJECT_CAPABILITIES = (
@@ -345,10 +351,11 @@ MAX_INTEROP_STAGE_BYTES = _DEFAULT_MAX_INTEROP_STAGE_BYTES
 
 
 def _max_interop_stage_bytes():
-    if MAX_INTEROP_STAGE_BYTES != _DEFAULT_MAX_INTEROP_STAGE_BYTES:
-        return MAX_INTEROP_STAGE_BYTES
+    cur_max = _facade.resolve('MAX_INTEROP_STAGE_BYTES', MAX_INTEROP_STAGE_BYTES)
+    if cur_max != _DEFAULT_MAX_INTEROP_STAGE_BYTES:
+        return cur_max
     mib = _positive_int(_headless_tunables().get('interop_stage_max_mib'))
-    return mib * 1024 * 1024 if mib else MAX_INTEROP_STAGE_BYTES
+    return mib * 1024 * 1024 if mib else cur_max
 
 
 STAGED_PROMPT_SUFFIX = '\n[跨端只读工作区说明] 当前目录已按原相对路径只读镜像目标文件，请直接在当前目录下按相对路径读取。'
@@ -902,7 +909,8 @@ def _subscription_model(model_slug, prefix=None):
     if exact:
         return exact
     if norm_prefix == 'agy' or norm_prefix is None:
-        family_base = _agy_slug_tier(key)[0]
+        from . import catalog as _catalog
+        family_base = _catalog._agy_slug_tier(key)[0]
         if family_base and family_base != key:
             fam_rec = _lookup_key(family_base)
             if fam_rec and (
@@ -929,8 +937,9 @@ def _require_subscription(prefix, model_slug=None):
 
 
 def _is_lightweight(prefix, slug):
+    from . import catalog as _catalog
     return bool(_subscription_model(slug, prefix).get('lightweight')
-                or _tokens_lower(slug) & _fast_model_tags(prefix))
+                or _catalog._tokens_lower(slug) & _fast_model_tags(prefix))
 
 
 def _recent_rollout_events(info):
@@ -1155,10 +1164,12 @@ def inspect_backend_quota_and_availability(prefix, info, model_slug=None, redact
         exceeded = card.get('quota_exceeded', False)
         quantitative_known = card.get('quantitative_quota_known', False)
         if info.get('uses_local_router') or info.get('llm_source') == 'local_router':
-            router_ok = _probe_router_health(info) if info.get('windows_interop') else _loopback_router_alive(info.get('base_url', ''))
+            from . import catalog as _catalog
+            router_ok = _catalog._probe_router_health(info) if info.get('windows_interop') else _loopback_router_alive(info.get('base_url', ''))
             if not router_ok:
                 reason = reason or 'local_router_unavailable'
-    cooldown = None if ignore_cooldown else _active_quota_record(prefix, info)
+    from . import catalog as _catalog
+    cooldown = None if ignore_cooldown else _catalog._active_quota_record(prefix, info)
     if cooldown:
         exceeded = True
         reset = cooldown.get('cooldown_until') or cooldown.get('cooldown_until_epoch') or cooldown.get('resets_at') or reset
@@ -1186,6 +1197,7 @@ def inspect_backend_quota_and_availability(prefix, info, model_slug=None, redact
 
 
 def _peer_auto_ready(backends, name, *, ignore_cooldown=False, allow_lightweight=False):
+    from . import catalog as _catalog
     info = backends.get(name, {})
     if name == 'claude' and info.get('uses_local_router') is True and info.get('router_alive') is False:
         return False
@@ -1193,7 +1205,7 @@ def _peer_auto_ready(backends, name, *, ignore_cooldown=False, allow_lightweight
             and _is_lightweight('claude', info.get('model'))):
         return False
     return bool(_is_subscription_enabled(name, info.get('model'))
-                and (ignore_cooldown or not _active_quota_record(name, info))
+                and (ignore_cooldown or not _catalog._active_quota_record(name, info))
                 and info.get('available') and (name not in ('claude', 'dsh') or info.get('llm_configured')))
 
 
@@ -1207,13 +1219,14 @@ def _isolation_supports_backend(prefix, isolation=''):
 
 
 def _resolve_role_engine(backends, caller, role_spec, prompt_text='', *, ignore_cooldown=False, isolation=''):
+    from . import catalog as _catalog
     role_name = role_spec.split(':', 1)[1].strip().lower()
     roles = _fleet_profile().get('roles')
     role_cfg = roles.get(role_name) if isinstance(roles, dict) else None
     candidates = role_cfg.get('candidates') if isinstance(role_cfg, dict) else None
     if not isinstance(candidates, list) or not candidates:
         raise HarnessError(f'未知或未配置的角色槽位: {role_name!r}（支持 role:math、role:code、role:review、role:fast、role:orchestrator）')
-    negated = _extract_negated_backends(prompt_text)
+    negated = _catalog._extract_negated_backends(prompt_text)
     caller_backend = {'antigravity': 'agy', 'codex': 'codex', 'claude': 'claude', 'dsh': 'dsh'}.get(resolve_caller(caller))
     parsed = []
     for raw_cand in candidates:
@@ -1224,8 +1237,8 @@ def _resolve_role_engine(backends, caller, role_spec, prompt_text='', *, ignore_
                 and _isolation_supports_backend(cand_prefix, isolation)
                 and _is_subscription_enabled(cand_prefix)):
             try:
-                candidate_profile = resolve_execution_profile(backends, raw_cand)
-                if (cand_prefix == 'claude' and _per_backend_role_target(cand_prefix, _engine_parts(raw_cand)[1]) != 'fast'
+                candidate_profile = _catalog.resolve_execution_profile(backends, raw_cand)
+                if (cand_prefix == 'claude' and _catalog._per_backend_role_target(cand_prefix, _engine_parts(raw_cand)[1]) != 'fast'
                         and (_is_lightweight('claude', candidate_profile.get('model'))
                              or not _is_subscription_enabled(cand_prefix, candidate_profile.get('model')))):
                     continue
@@ -1244,35 +1257,36 @@ def _resolve_role_engine(backends, caller, role_spec, prompt_text='', *, ignore_
     if ready_any:
         return ready_any[0]
     avail_any = [spec for prefix, spec in parsed if backends.get(prefix, {}).get('available')
-                 and (ignore_cooldown or not _active_quota_record(prefix, backends[prefix]))]
+                 and (ignore_cooldown or not _catalog._active_quota_record(prefix, backends[prefix]))]
     if avail_any:
         return avail_any[0]
     if not ignore_cooldown:
         cooled_pair = next(
-            ((p, _active_quota_record(p, backends.get(p, {}))) for p, _ in parsed
-             if backends.get(p, {}).get('available') and _active_quota_record(p, backends.get(p, {}))),
+            ((p, _catalog._active_quota_record(p, backends.get(p, {}))) for p, _ in parsed
+             if backends.get(p, {}).get('available') and _catalog._active_quota_record(p, backends.get(p, {}))),
             None,
         ) or next(
-            ((p, _active_quota_record(p, backends.get(p, {}))) for p, _ in parsed
-             if _active_quota_record(p, backends.get(p, {}))),
+            ((p, _catalog._active_quota_record(p, backends.get(p, {}))) for p, _ in parsed
+             if _catalog._active_quota_record(p, backends.get(p, {}))),
             None,
         )
         if cooled_pair:
             cooled_p, cooled_rec = cooled_pair
             raise HarnessError('角色候选均不可用或处于配额冷却', 'quota_exhausted', preflight_blocked=True,
-                               **_quota_user_choices(cooled_p, cooled_rec))
+                               **_catalog._quota_user_choices(cooled_p, cooled_rec))
     raise HarnessError(f'未发现角色 {role_name} 可用的已安装后端，请先配置对应客户端')
 
 
 def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='', *, ignore_cooldown=False, isolation=''):
+    from . import catalog as _catalog
     if user_prompt:
-        hinted = _prompt_engine_spec(backends, user_prompt)
+        hinted = _catalog._prompt_engine_spec(backends, user_prompt)
         if hinted:
             original = (explicit or '').strip().lower()
             slot = (original.split(':', 1)[1] if original.startswith('role:')
-                    else _per_backend_role_target(*_engine_parts(original)) if original else '')
-            backend = _extract_prompt_backend_hint(user_prompt)
-            if backend and not _extract_prompt_model_hint(user_prompt):
+                    else _catalog._per_backend_role_target(*_engine_parts(original)) if original else '')
+            backend = _catalog._extract_prompt_backend_hint(user_prompt)
+            if backend and not _catalog._extract_prompt_model_hint(user_prompt):
                 if slot:
                     hinted = f'{backend}:@{slot}'
                 elif explicit and not original.startswith('role:'):
@@ -1288,7 +1302,7 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
     elif explicit:
         name, model = _engine_parts(explicit)
         explicit = name + ':' + (model or 'default')
-    elif hinted := _extract_prompt_backend_hint(prompt_text):
+    elif hinted := _catalog._extract_prompt_backend_hint(prompt_text):
         name, explicit = hinted, hinted + ':default'
     else:
         fallback_map = _fleet_profile().get('peer_fallback_order')
@@ -1301,19 +1315,19 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
         order = default_orders.get(resolve_caller(caller))
         if not order:
             raise HarnessError('请指定 --caller，或指定 --engine/--worker/--left（或 role:<math|code|review|fast|orchestrator>）')
-        negated = _extract_negated_backends(prompt_text)
+        negated = _catalog._extract_negated_backends(prompt_text)
         allowed = [peer for peer in order if peer not in negated
                    and _isolation_supports_backend(peer, isolation)
                    and _is_subscription_enabled(peer, backends.get(peer, {}).get('model'))
-                   and (ignore_cooldown or not _active_quota_record(peer, backends.get(peer, {})))]
+                   and (ignore_cooldown or not _catalog._active_quota_record(peer, backends.get(peer, {})))]
         if not allowed:
             cooled = next((peer for peer in order if peer not in negated
                            and _isolation_supports_backend(peer, isolation)
                            and _is_subscription_enabled(peer)
-                           and _active_quota_record(peer, backends.get(peer, {}))), None)
+                           and _catalog._active_quota_record(peer, backends.get(peer, {}))), None)
             if cooled:
                 raise HarnessError('候选客户端处于配额冷却', 'quota_exhausted', preflight_blocked=True,
-                                   **_quota_user_choices(cooled, _active_quota_record(cooled, backends[cooled])))
+                                   **_catalog._quota_user_choices(cooled, _catalog._active_quota_record(cooled, backends[cooled])))
             if isolation:
                 raise HarnessError(f'隔离模式 {isolation} 下没有兼容的可用候选后端，请显式指定兼容的 --engine/--worker 或调整 --isolation')
             raise HarnessError('提示词已排除或停用全部候选后端，请显式指定 --engine/--worker')
@@ -1322,11 +1336,11 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
             cooled = next((peer for peer in order if peer not in negated
                            and _isolation_supports_backend(peer, isolation)
                            and _is_subscription_enabled(peer)
-                           and backends.get(peer, {}).get('available') and _active_quota_record(peer, backends[peer])), None)
+                           and backends.get(peer, {}).get('available') and _catalog._active_quota_record(peer, backends[peer])), None)
             if cooled:
-                cooldown = _active_quota_record(cooled, backends[cooled])
+                cooldown = _catalog._active_quota_record(cooled, backends[cooled])
                 raise HarnessError('候选客户端处于配额冷却', 'quota_exhausted', preflight_blocked=True,
-                                   **_quota_user_choices(cooled, cooldown))
+                                   **_catalog._quota_user_choices(cooled, cooldown))
         if not ready:
             caller_backend = {'antigravity': 'agy', 'codex': 'codex', 'claude': 'claude', 'dsh': 'dsh'}.get(resolve_caller(caller))
             if (
@@ -1334,7 +1348,7 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
                 and caller_backend not in negated
                 and _isolation_supports_backend(caller_backend, isolation)
                 and _is_subscription_enabled(caller_backend, backends.get(caller_backend, {}).get('model'))
-                and (ignore_cooldown or not _active_quota_record(caller_backend, backends.get(caller_backend, {})))
+                and (ignore_cooldown or not _catalog._active_quota_record(caller_backend, backends.get(caller_backend, {})))
                 and _peer_auto_ready(backends, caller_backend, ignore_cooldown=ignore_cooldown)
             ):
                 ready = caller_backend
@@ -1346,23 +1360,146 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
     return explicit
 
 
-_WIN_LINK_REPARSE_TAGS = frozenset({
-    getattr(stat, 'IO_REPARSE_TAG_SYMLINK', 0xA000000C),
-    getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003),
-})
+_WIN_LINK_REPARSE_TAGS = _uguard._WIN_LINK_REPARSE_TAGS
 
 
 def _is_link(path, *, st=None):
-    st = path.lstat() if st is None else st
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attributes = getattr(st, 'st_file_attributes', 0) or 0
-    if bool(attributes & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)):
-        tag = getattr(st, 'st_reparse_tag', None)
-        if not isinstance(tag, int):
-            return True
-        return tag == 0 or tag in _WIN_LINK_REPARSE_TAGS
-    return False
+    if st is not None:
+        return _uguard.is_reparse_or_link_stat(st)
+    return _uguard.is_reparse_or_link(path)
+
+
+def _optional_text(path):
+    try:
+        return Path(path).read_text(encoding='utf-8-sig')
+    except (OSError, UnicodeError):
+        return ''
+
+
+def _literal_input_path(value):
+    path = value.replace('\\', '/') if isinstance(value, str) else ''
+    if not path or path.startswith('/') or ntpath.isabs(path) or ntpath.splitdrive(path)[0] or '..' in path.split('/') or '\0' in path:
+        raise HarnessError(f'files 必须使用目标目录内的相对路径: {value!r}')
+    return posixpath.normpath(path)
+
+
+def _safe_state_id(value):
+    text = str(value or '').strip()
+    if not text or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', text):
+        raise HarnessError('票据或会话标识符只能含字母、数字、下划线与连字符', 'ticket_invalid')
+    return text
+
+
+def _atomic_text(path, content):
+    raw_path = Path(path).expanduser()
+    try:
+        _uguard.atomic_write_text(
+            raw_path,
+            content,
+            mode=0o600,
+            newline='\n',
+            fsync=True,
+            link_check=_is_link,
+        )
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            raise HarnessError(f'拒绝通过符号链接写入文件: {exc.filename or raw_path}') from exc
+        raise
+
+
+def _atomic_json(path, value):
+    _atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + '\n')
+
+
+@contextlib.contextmanager
+def _directory_file_lock(directory, lock_id, label='重负载完工记录'):
+    directory = Path(directory).expanduser()
+    lock_path = directory / ('.' + _safe_state_id(lock_id) + '.lock')
+    try:
+        with _uguard.advisory_file_lock(
+            lock_path,
+            timeout_sec=30.0,
+            error_message=f'无法获取{label}文件锁，请稍后重试',
+            write_token=False,
+            link_check=_is_link,
+        ):
+            yield
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            raise HarnessError(f'{label}锁路径不可为符号链接或非常规文件: {exc.filename or lock_path}') from exc
+        raise
+    except TimeoutError as exc:
+        raise HarnessError(str(exc)) from exc
+
+
+_PENDING_TEMP_DIRS = set()
+_PENDING_TEMP_LOCK = threading.Lock()
+
+
+def _sweep_pending_temp_dirs():
+    with _PENDING_TEMP_LOCK:
+        paths = list(_PENDING_TEMP_DIRS)
+        _PENDING_TEMP_DIRS.clear()
+    for p in paths:
+        with contextlib.suppress(OSError):
+            _rmtree_retry(p, ignore_errors=True, retries=2, delay=0.05)
+
+
+atexit.register(_sweep_pending_temp_dirs)
+
+
+def _rmtree_retry(path, *, ignore_errors=False, retries=5, delay=0.1):
+    target = Path(path)
+    if not os.path.lexists(target):
+        return
+
+    def _clear_ro(func, item_path, exc_obj):
+        with contextlib.suppress(OSError):
+            os.chmod(
+                item_path,
+                stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(item_path) else 0),
+            )
+            func(item_path)
+            return
+        raise (exc_obj[1] if isinstance(exc_obj, tuple) else exc_obj)
+
+    rm_kwargs = {'onexc': _clear_ro} if sys.version_info >= (3, 12) else {'onerror': _clear_ro}
+    last_exc = None
+    for attempt in range(max(1, retries)):
+        try:
+            shutil.rmtree(target, **rm_kwargs)
+            with _PENDING_TEMP_LOCK:
+                _PENDING_TEMP_DIRS.discard(str(target))
+            return
+        except FileNotFoundError:
+            with _PENDING_TEMP_LOCK:
+                _PENDING_TEMP_DIRS.discard(str(target))
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(delay * (attempt + 1))
+    if os.path.lexists(target):
+        with _PENDING_TEMP_LOCK:
+            _PENDING_TEMP_DIRS.add(str(target))
+    if not ignore_errors and last_exc is not None:
+        raise last_exc
+
+
+@contextlib.contextmanager
+def _managed_temp_dir(*, prefix='cae-harness-', dir=None, fixed_path=None):
+    """在 try/finally 中严格创建与销毁临时目录（支持只读权限清除与 Windows 句柄释放重试）。"""
+    if fixed_path is not None:
+        temp_path = Path(fixed_path)
+        if temp_path.exists() and not _is_link(temp_path):
+            _rmtree_retry(temp_path)
+        temp_path.mkdir(mode=0o700)
+    else:
+        temp_path = Path(tempfile.mkdtemp(prefix=prefix, dir=dir))
+    try:
+        yield temp_path
+    finally:
+        _rmtree_retry(temp_path, ignore_errors=True)
 
 
 def _ps_literal(text):
@@ -1381,7 +1518,8 @@ def _stage_wsl_readonly_workspace(target_dir, stage_root, rel_files=None, *, exc
     stage_dir = stage_root / 'workspace'
     stage_dir.mkdir(parents=True, exist_ok=True)
     if rel_files is None:
-        raw_records = collect_target_files(target_dir)
+        from . import engines as _engines
+        raw_records = _engines.collect_target_files(target_dir)
         if exclude_agent_instructions:
             records = [
                 item for item in raw_records
@@ -1444,100 +1582,6 @@ def _stage_wsl_readonly_workspace(target_dir, stage_root, rel_files=None, *, exc
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item['path'], dst)
     return stage_dir
-
-
-def _rewrite_staged_paths(parsed, stage_dir):
-    # Windows 可改变回执中的大小写；使用镜像里保留的原拼写还原 ext4 路径。
-    original_paths = {}
-    neutral_map = {}
-    neutral_basename_targets = collections.defaultdict(list)
-    for directory, _dirs, files in os.walk(stage_dir):
-        rel_dir = Path(directory).relative_to(stage_dir)
-        for name in files:
-            relative = (rel_dir / name).as_posix()
-            if name.startswith(_STAGED_NEUTRAL_PREFIX) and name.endswith(_STAGED_NEUTRAL_SUFFIX):
-                orig_name = name[len(_STAGED_NEUTRAL_PREFIX):-len(_STAGED_NEUTRAL_SUFFIX)]
-                orig_rel = (rel_dir / orig_name).as_posix()
-                original_paths[relative.casefold()] = orig_rel
-                original_paths[orig_rel.casefold()] = orig_rel
-                neutral_map[relative] = orig_rel
-                neutral_basename_targets[name.casefold()].append((name, orig_rel))
-            else:
-                original_paths[relative.casefold()] = relative
-
-    unique_neutral_basenames = {}
-    for base_key, entries in neutral_basename_targets.items():
-        if len(entries) == 1:
-            base_name, orig_rel = entries[0]
-            original_paths.setdefault(base_key, orig_rel)
-            unique_neutral_basenames[base_name] = orig_rel
-
-    prefixes = [(str(stage_dir).replace('\\', '/').rstrip('/') + '/', os.name == 'nt'),
-                (str(stage_dir.resolve()).replace('\\', '/').rstrip('/') + '/', os.name == 'nt')]
-    if _is_posix() and shutil.which('wslpath'):
-        try:
-            prefixes.append((_wsl_path(stage_dir, windows=True).replace('\\', '/').rstrip('/') + '/', True))
-        except HarnessError:
-            pass
-
-    def _clean(raw_path):
-        norm = raw_path.strip().replace('\\', '/')
-        for prefix, case_insensitive in prefixes:
-            value = norm.casefold() if case_insensitive else norm
-            base = prefix.casefold() if case_insensitive else prefix
-            if value.startswith(base):
-                relative = posixpath.normpath(norm[len(prefix):])
-                return original_paths.get(relative.casefold(), relative)
-        return original_paths.get(posixpath.normpath(norm).casefold(), raw_path)
-
-    text_replacements = []
-    if neutral_map:
-        for staged_rel, orig_rel in sorted(neutral_map.items(), key=lambda kv: -len(kv[0])):
-            staged_bs = staged_rel.replace('/', '\\')
-            for prefix, _ in prefixes:
-                prefix_bs = prefix.replace('/', '\\')
-                text_replacements.append((prefix + staged_rel, orig_rel))
-                if prefix_bs != prefix or staged_bs != staged_rel:
-                    text_replacements.append((prefix_bs + staged_bs, orig_rel))
-            text_replacements.append((staged_rel, orig_rel))
-            if staged_bs != staged_rel:
-                text_replacements.append((staged_bs, orig_rel))
-        for base_name, orig_rel in sorted(unique_neutral_basenames.items(), key=lambda kv: -len(kv[0])):
-            if base_name not in neutral_map:
-                text_replacements.append((base_name, orig_rel))
-
-    def _rewrite_text(val):
-        if not isinstance(val, str) or not text_replacements:
-            return val
-        for pat_str, repl_str in text_replacements:
-            val = re.sub(re.escape(pat_str), lambda _, r=repl_str: r, val, flags=re.I)
-        return val
-
-    if 'read_files' in parsed:
-        parsed['read_files'] = [_clean(item) for item in parsed['read_files']]
-    if 'unread_files' in parsed:
-        parsed['unread_files'] = [
-            {**item, 'file': _clean(item['file']),
-             **({'reason': _rewrite_text(item['reason'])} if isinstance(item.get('reason'), str) else {})}
-            for item in parsed['unread_files']
-        ]
-    if isinstance(parsed.get('summary'), str):
-        parsed['summary'] = _rewrite_text(parsed['summary'])
-    if isinstance(parsed.get('content'), str):
-        parsed['content'] = _rewrite_text(parsed['content'])
-    if isinstance(parsed.get('evidence'), list):
-        parsed['evidence'] = [_rewrite_text(item) for item in parsed['evidence']]
-    if isinstance(parsed.get('unverified'), list):
-        parsed['unverified'] = [_rewrite_text(item) for item in parsed['unverified']]
-    if 'findings' in parsed:
-        parsed['findings'] = [
-            {
-                k: (_clean(v) if k == 'file' else _rewrite_text(v) if isinstance(v, str) else v)
-                for k, v in item.items()
-            }
-            for item in parsed['findings']
-        ]
-    return parsed
 
 
 def _interop_command(command, work_dir, temp_dir, input_text, codex_home=None, extra_env: dict[str, str] | None = None):
@@ -1608,5 +1652,8 @@ def _interop_command(command, work_dir, temp_dir, input_text, codex_home=None, e
     ])
     encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
     return ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], pid_file
+
+
+_facade.wrap_module_functions(globals())
 
 

@@ -16,7 +16,10 @@ Antigravity、Codex、Claude Code 与 DeepSeek Harness 全局配置安装脚本�
 """
 
 import argparse
+import contextlib
+import contextvars
 import copy
+from dataclasses import dataclass, field
 import datetime
 import hashlib
 import importlib.metadata
@@ -40,7 +43,7 @@ if sys.version_info < (3, 11):
 
 import tomllib
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 from types import ModuleType
 from urllib.parse import urlsplit
 
@@ -78,10 +81,19 @@ LEGACY_PYTHON_FLAGS = ([], ["-B"], ["-I", "-B"], HOOK_PYTHON_FLAGS)
 HANDOFF_MARKER = re.compile(r"\[user-guard codex-handoff v1 mode=(advisory|enforce|off) compact_limit=([0-9]+)\]")
 CLAUDE_HOOK_SCRIPTS = ("uguard_hook.py", "user_words.py", "session_context_loader.py", "status_guard.py", "reply_repeat_guard.py", "handoff_gate.py")
 CODEX_HOOK_ENTRIES = ("uguard_hook.py", "session_context_loader.py", "status_guard.py", "reply_repeat_guard.py", "handoff_gate.py")
-HOOK_LIB_FILES = ("__init__.py", "fs_safety.py", "shell_lex.py", "adaptive_policy.py", "process_guard.py")
+HOOK_LIB_FILES = (
+    "__init__.py",
+    "uguard_core.py",
+    "fs_safety.py",
+    "shell_lex.py",
+    "adaptive_policy.py",
+    "process_guard.py",
+    "transcript_adapter.py",
+    "hook_io.py",
+)
 CLAUDE_RETIRED_SCRIPTS = ("background_status.py", "read_delegation_guard.py", "receipts_stop.py")
 UPSTREAM_ONLY_SKILLS = frozenset({"fleet-evolve"})
-_CLIENT_RULE_BLOCK_RE = re.compile(r"<!--\s*@client:([a-z,|]+)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
+_CLIENT_RULE_BLOCK_RE = re.compile(r"<!--\s*@client:([A-Za-z,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
 _CLIENT_RULE_TAG_RE = re.compile(r"<!--\s*@(/client|client:([^>]*?))\s*-->")
 _CLIENT_RULE_SCOPES: Dict[str, Set[str]] = {
     "antigravity": {"antigravity", "agy", "hooks"},
@@ -140,8 +152,59 @@ def render_rules_for_client(template_text: str, client: str = "") -> str:
     return rendered
 
 
+def _bootstrap_is_link(path: Path) -> bool:
+    """孤立环境缺少 uguard_core.py 时的最小符号链接与重解析点校验兜底。"""
+    p = path if isinstance(path, Path) else Path(path)
+    try:
+        metadata = p.lstat()
+    except OSError:
+        return False
+    mode = getattr(metadata, "st_mode", None)
+    if isinstance(mode, int) and not isinstance(mode, bool):
+        if stat.S_ISLNK(mode):
+            return True
+    else:
+        try:
+            if p.is_symlink():
+                return True
+        except OSError:
+            pass
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    attributes = getattr(metadata, "st_file_attributes", 0)
+    if not (isinstance(attributes, int) and not isinstance(attributes, bool) and (attributes & reparse_flag)):
+        return False
+    tag = getattr(metadata, "st_reparse_tag", None)
+    if not isinstance(tag, int) or isinstance(tag, bool) or tag == 0:
+        return True
+    if tag in (0x80000013, 0x80000017) or (0x9000001A <= tag <= 0x9000F01A and (tag & 0xFFFF0FFF) == 0x9000001A):
+        return False
+    return True
+
+
+def _load_uguard_core(repo_root: Optional[Path] = None) -> Optional[ModuleType]:
+    """零字节码只读加载单源核心原语 template/user-guard/hooks/_lib/uguard_core.py。"""
+    base = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parent
+    core_path = base / "template" / "user-guard" / "hooks" / "_lib" / "uguard_core.py"
+    try:
+        if any(_bootstrap_is_link(anc) for anc in (core_path, *core_path.parents)):
+            return None
+        if not core_path.is_file():
+            return None
+        mod = ModuleType("_install_uguard_core")
+        mod.__file__ = str(core_path)
+        exec(compile(core_path.read_bytes(), str(core_path), "exec"), mod.__dict__)
+        return mod
+    except (OSError, SyntaxError, ValueError, RuntimeError):
+        return None
+
+
+_UGUARD_CORE: Optional[ModuleType] = _load_uguard_core()
+
+
 def _deep_merge_profile_overlay(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
-    """合并本机 fleet_profile.local.json 覆盖层，禁止覆写 schema_version 且对 hook_safety 上限只紧不松。"""
+    """合并本机 fleet_profile.local.json 覆盖层，委托 uguard_core 并保留孤立环境兜底。"""
+    if _UGUARD_CORE is not None:
+        return _UGUARD_CORE.merge_profile_overlay(base, overlay, clamp_safety=True)
     import math
     merged: Dict[str, Any] = copy.deepcopy(base)
 
@@ -164,6 +227,8 @@ def _deep_merge_profile_overlay(base: Dict[str, Any], overlay: Dict[str, Any]) -
                                 dst[k][bound_key] = bv
             elif isinstance(v, dict) and isinstance(dst.get(k), dict):
                 _merge(dst[k], v)
+            elif k in ("runtime_tunables", "loop_guards", "hook_safety") and isinstance(dst.get(k), dict):
+                continue
             else:
                 dst[k] = copy.deepcopy(v)
 
@@ -180,15 +245,26 @@ def _load_fleet_profile(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         candidates.append(Path(env_override).expanduser())
     base = repo_root if repo_root is not None else Path(__file__).resolve().parent
     candidates.append(base / "template/user-guard/skills/cae-harness/fleet_profile.json")
+    local_override_path = Path(local_override).expanduser() if local_override else None
     for candidate in candidates:
+        if _UGUARD_CORE is not None:
+            loaded = _UGUARD_CORE.try_load_profile_with_local(
+                candidate,
+                require_base_schema_version=False,
+                clamp_safety=True,
+                local_path=local_override_path,
+                allow_sibling_local=not bool(env_override),
+                link_check=_is_link_or_junction,
+            )
+            if loaded is not None:
+                return loaded
+            continue
         try:
             if candidate.is_file() and not _is_link_or_junction(candidate):
                 parsed = json.loads(candidate.read_text(encoding="utf-8-sig"))
                 if isinstance(parsed, dict):
-                    local_path: Optional[Path] = None
-                    if local_override:
-                        local_path = Path(local_override).expanduser()
-                    elif not env_override:
+                    local_path: Optional[Path] = local_override_path
+                    if local_path is None and not env_override:
                         local_path = candidate.parent / "fleet_profile.local.json"
                     if local_path is not None:
                         try:
@@ -276,20 +352,9 @@ def _is_wsl() -> bool:
 
 
 def _is_link_or_junction(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        return False
-    attributes = getattr(metadata, "st_file_attributes", 0)
-    tag = getattr(metadata, "st_reparse_tag", 0)
-    if os.name == "nt" and tag:
-        return tag in (
-            getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-            getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-        )
-    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    if _UGUARD_CORE is not None:
+        return bool(_UGUARD_CORE.is_reparse_or_link(path))
+    return _bootstrap_is_link(path)
 
 
 def _same_nonlink_path(left: Path, right: Path) -> bool:
@@ -423,12 +488,27 @@ def _decode_utf8(path: Path, raw: bytes) -> str:
 
 
 def _atomic_write(change: FileChange) -> None:
-    """先核对旧内容，再原子替换，避免中断留下半截文件或覆盖同期修改。"""
+    """先核对旧内容，再委托 uguard_core 原子替换，避免中断留下半截文件或覆盖同期修改。"""
     path = _validate_path(change.path, directory=False)
     original, content = change.original, change.content
     if _read_optional_bytes(path) != original:
         raise ValueError(f"{path} 在安装期间发生变更，请重新运行安装器。")
     if content == original:
+        return
+    if _UGUARD_CORE is not None:
+        target_mode = stat.S_IMODE(path.stat().st_mode) if original is not None else 0o600
+        if os.name == "nt":
+            target_mode |= stat.S_IWUSR
+        if _read_optional_bytes(path) != original:
+            raise ValueError(f"{path} 在安装期间发生变更，请重新运行安装器。")
+        _UGUARD_CORE.atomic_write_bytes(
+            path,
+            content,
+            mode=target_mode,
+            fsync=True,
+            reject_hardlink=True,
+            link_check=_is_link_or_junction,
+        )
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     _validate_path(path, directory=False)
@@ -1693,6 +1773,102 @@ def _template_files(template_dir: Path) -> List[Path]:
     ]
 
 
+def _extra_mirror_files(template_dir: Path) -> Dict[Path, Path]:
+    """返回须随镜像一同下发至独立运行目录的共享原语文件映射（目标相对路径 -> 单源文件路径）。"""
+    extras: Dict[Path, Path] = {}
+    plugin_core = template_dir / "hooks" / "_lib" / "uguard_core.py"
+    if (
+        plugin_core.is_file()
+        and (template_dir / "skills" / "cae-harness" / "scripts" / "_harness").is_dir()
+    ):
+        rel = Path("skills/cae-harness/scripts/_harness/uguard_core.py")
+        if not (template_dir / rel).is_file():
+            extras[rel] = plugin_core
+    elif template_dir.name == "cae-harness" and (template_dir / "scripts" / "_harness").is_dir():
+        sibling_core = template_dir.parent.parent / "hooks" / "_lib" / "uguard_core.py"
+        rel = Path("scripts/_harness/uguard_core.py")
+        if sibling_core.is_file() and not (template_dir / rel).is_file():
+            extras[rel] = sibling_core
+    return extras
+
+
+def _template_mirror_entries(template_dir: Path) -> List[Tuple[Path, Path]]:
+    """统一镜像清单构造器：合并模板树文件与附加独立原语（如 _harness/uguard_core.py）。"""
+    entries: List[Tuple[Path, Path]] = [
+        (item, item.relative_to(template_dir)) for item in _template_files(template_dir)
+    ]
+    seen_rels = {rel for _, rel in entries}
+    for rel, src in sorted(_extra_mirror_files(template_dir).items(), key=lambda pair: pair[0].as_posix()):
+        if rel not in seen_rels:
+            entries.append((src, rel))
+            seen_rels.add(rel)
+    return entries
+
+
+def _hook_lib_manifest(hooks_template_dir: Path) -> List[Tuple[Path, str]]:
+    """统一返回 hooks/_lib 共享库清单（按存在性保护并行扩展期）。"""
+    src_lib_dir = hooks_template_dir / "_lib"
+    return [
+        (src_lib_dir / lib_name, f"hooks/_lib/{lib_name}")
+        for lib_name in HOOK_LIB_FILES
+        if (src_lib_dir / lib_name).is_file()
+    ]
+
+
+def _managed_skill_manifest(template_dir: Path, skill_names: Optional[List[str]] = None) -> List[Tuple[Path, str]]:
+    """统一返回受管课题技能清单（含独立目录原语如 _harness/uguard_core.py）。"""
+    names = _managed_skill_names(template_dir) if skill_names is None else skill_names
+    result: List[Tuple[Path, str]] = []
+    for sname in names:
+        skill_dir = template_dir / "skills" / sname
+        if not skill_dir.is_dir():
+            continue
+        for src, rel in _template_mirror_entries(skill_dir):
+            result.append((src, f"skills/{sname}/{rel.as_posix()}"))
+    return result
+
+
+def _cc_router_template_sources(template_dir: Path) -> List[Tuple[Path, str]]:
+    """统一返回 Claude 本地路由器模板清单（同步与体检共享，含 uguard_core.py）。"""
+    sources: List[Tuple[Path, str]] = [(source, source.name) for source in _template_files(template_dir)]
+    uguard_core = template_dir.parent.parent / "user-guard" / "hooks" / "_lib" / "uguard_core.py"
+    if uguard_core.is_file() and all(rel != "uguard_core.py" for _, rel in sources):
+        sources.append((uguard_core, "uguard_core.py"))
+    return sources
+
+
+def _client_asset_sources(client: str, repo_root: Path) -> List[Tuple[Path, str]]:
+    """四端受管资产清单唯一单源构造器，供预演、同步与升级体检共享。"""
+    template = repo_root / "template" / "user-guard"
+    if client == "antigravity":
+        return [
+            (src, rel.as_posix())
+            for src, rel in _template_mirror_entries(template)
+            if rel.as_posix() != "hooks.json"
+        ]
+    skill_sources = _managed_skill_manifest(template)
+    if client == "codex":
+        return [
+            (template / "rules/AGENTS.md", "AGENTS.md"),
+            *((source, "agents/" + source.name) for source in sorted((repo_root / "template/codex/agents").glob("*.toml"))),
+            *((template / "hooks" / name, "hooks/" + name) for name in _codex_hook_script_names()),
+            *_hook_lib_manifest(template / "hooks"),
+            *skill_sources,
+        ]
+    if client == "claude":
+        return [
+            (template / "rules/AGENTS.md", "CLAUDE.md"),
+            *((source, "agents/" + source.name) for source in sorted((repo_root / "template/claude/agents").glob("readonly-*.md"))),
+            *((template / "hooks" / name, "hooks/" + name) for name in _claude_hook_script_names()),
+            *_hook_lib_manifest(template / "hooks"),
+            (repo_root / "template/claude/router/ccswitch_admin.py", "hooks/ccswitch_admin.py"),
+            *skill_sources,
+        ]
+    if client == "dsh":
+        return [(template / "rules/AGENTS.md", "AGENTS.md"), *skill_sources]
+    raise ValueError(f"未知客户端资产清单标识: {client}")
+
+
 def _is_valid_python_exe_name(exe_name: str) -> bool:
     low = exe_name.lower()
     if low in {"py", "py.exe", "python", "python.exe", "python3", "python3.exe", "python3t", "python3t.exe"}:
@@ -1763,7 +1939,7 @@ def _stale_mirror_files(
     if not target_dir.exists() or _is_link_or_junction(target_dir) or not target_dir.is_dir():
         return []
     if expected_rel_files is None:
-        expected_rel_files = {item.relative_to(template_dir) for item in _template_files(template_dir)}
+        expected_rel_files = {rel for _, rel in _template_mirror_entries(template_dir)}
     stale_files: List[Path] = []
     for parent, dirs, files in os.walk(target_dir, followlinks=False):
         parent_path = Path(parent)
@@ -1814,7 +1990,7 @@ def _stale_mirror_files(
 
 
 def _validate_mirror(template_dir: Path, target_dir: Path) -> None:
-    """写入和清理共用一次完整校验，拒绝目录重叠及源、目标树中的链接。"""
+    """写入和清理共用一次完整校验，拒绝目录重叠、源/目标树链接以及待清理陈旧文件/硬链接。"""
     _validate_path(template_dir, directory=True)
     if not template_dir.is_dir():
         raise ValueError(f"找不到安装模板目录 {template_dir}")
@@ -1824,8 +2000,23 @@ def _validate_mirror(template_dir: Path, target_dir: Path) -> None:
         raise ValueError(f"安装目标与模板目录重叠: {target_dir}")
     _validate_tree_links(template_dir)
     _validate_tree_links(target_dir)
-    for item in _template_files(template_dir):
-        _validate_path(target_dir / item.relative_to(template_dir), directory=False)
+    entries = _template_mirror_entries(template_dir)
+    expected_rel_files = {rel for _, rel in entries}
+    for src, rel in entries:
+        _validate_path(src, directory=False, allow_hardlinks=True)
+        _validate_path(target_dir / rel, directory=False)
+    if target_dir.exists():
+        for stale_file in _stale_mirror_files(template_dir, target_dir, expected_rel_files):
+            if stale_file.is_dir() and not _is_link_or_junction(stale_file):
+                _validate_path(stale_file, directory=True)
+            else:
+                _validate_path(stale_file, directory=False)
+        for existing in sorted(target_dir.rglob("*")):
+            if existing.is_dir():
+                rel = existing.relative_to(target_dir)
+                if existing.name == "__pycache__" and not any(parent.name == "__pycache__" for parent in rel.parents):
+                    _validate_path(existing, directory=True)
+                    _validate_tree_links(existing)
 
 
 def mirror_sync_plugin(
@@ -1837,11 +2028,10 @@ def mirror_sync_plugin(
     保留运行态历史归档（如 hooks/state/*_user_words.md 与 hooks/logs/lifecycle.log），但清除废弃 *_stop_gate.json。
     """
     _validate_mirror(template_dir, target_plugin_dir)
-    files = _template_files(template_dir)
-    expected_rel_files = {item.relative_to(template_dir) for item in files}
+    entries = _template_mirror_entries(template_dir)
+    expected_rel_files = {rel for _, rel in entries}
     pending_updates: List[Tuple[Path, FileChange]] = []
-    for src in files:
-        rel = src.relative_to(template_dir)
+    for src, rel in entries:
         dst = target_plugin_dir / rel
         original = _read_optional_bytes(dst)
         if hooks_bytes is not None and rel == Path("hooks.json"):
@@ -2379,14 +2569,59 @@ def _sync_codex_global_rules(template_rules_path: Path, codex_root: Path, dry_ru
     _sync_global_rules(template_rules_path, codex_root / "AGENTS.md", "Codex", dry_run, client="codex")
 
 
-_LOCAL_ENV_COLLISIONS = re.compile(r"^([ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?(?:#{1,6}[ \t]+)?(?:\*{1,2})?)(R10|R11)\.", re.MULTILINE)
+_LOCAL_ENV_COLLISIONS = re.compile(
+    r"^([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|•[ \t]*)?(?:#{1,6}[ \t]+)?(?:\*{1,2})?)(R10|R11)\.",
+    re.MULTILINE,
+)
+_MANAGED_ENV_ITEM_RE = re.compile(r"^[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?(?:\*{1,2})?(R10|R11)\.")
+_INDENTED_LIST_ITEM_RE = re.compile(r"^[ \t]+(?:(?:[-*+]|\d+[.)])[ \t]+|•[ \t]*)")
+
+
+def _migrate_local_env_collisions(text: str) -> str:
+    """在自定义尾段将行首冲突编号 R10./R11. 迁移为 L1./L2.，按 CommonMark 规则跳过 fenced 代码块内部。"""
+    fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+    in_fence_char = ""
+    in_fence_len = 0
+    out: List[str] = []
+    for line in text.splitlines(keepends=True):
+        f_match = fence_re.match(line)
+        if f_match:
+            marker = f_match.group(1)
+            trailing = line[f_match.end():]
+            if not in_fence_char:
+                if not (marker[0] == "`" and "`" in trailing):
+                    in_fence_char, in_fence_len = marker[0], len(marker)
+                    out.append(line)
+                    continue
+            elif marker[0] == in_fence_char and len(marker) >= in_fence_len and not trailing.strip():
+                in_fence_char, in_fence_len = "", 0
+                out.append(line)
+                continue
+        if in_fence_char:
+            out.append(line)
+        else:
+            out.append(
+                _LOCAL_ENV_COLLISIONS.sub(
+                    lambda match: match[1] + ("L1" if match[2] == "R10" else "L2") + ".",
+                    line,
+                    count=1,
+                )
+            )
+    return "".join(out)
 
 
 _PRESERVED_CUSTOM_RULES_HEADING = "## 本机自定义规则（安装前保留）"
 
 
-def _analyze_rules_sections(text: str) -> Tuple[Optional[int], bool]:
-    """按 CommonMark 代码围栏规则定位受管锚点（## 工具与运行环境）与自定义尾段起点。"""
+class RulesSectionAnalysis(NamedTuple):
+    tail_start: Optional[int]
+    standard_env_seen: bool
+    tail_kind: str
+    had_blank_before_tail: bool
+
+
+def _inspect_rules_sections(text: str) -> RulesSectionAnalysis:
+    """按 CommonMark 代码围栏规则定位受管锚点（## 工具与运行环境）与自定义尾段起点（含章内末尾追加的自定义条目）。"""
     fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
     env_sec_re = re.compile(r"^##[ \t]+工具与([^\r\n]*)[^\S\n]*(?:\r?\n|$)")
     h2_re = re.compile(r"^##[ \t]+\S[^\r\n]*")
@@ -2394,9 +2629,63 @@ def _analyze_rules_sections(text: str) -> Tuple[Optional[int], bool]:
     in_fence_len = 0
     custom_env_start: Optional[int] = None
     standard_env_seen = False
+    in_standard_env = False
+    in_managed_item = False
+    seen_managed_env_rules: Set[str] = set()
+    blank_since_managed = False
     following_start: Optional[int] = None
+    inline_tail_start: Optional[int] = None
+    inline_had_blank = False
     pos = 0
     for line in text.splitlines(keepends=True):
+        if in_standard_env and not in_fence_char:
+            env_m = env_sec_re.match(line)
+            if env_m:
+                in_standard_env = False
+                in_managed_item = False
+                if env_m.group(1).strip() == "运行环境":
+                    if following_start is None:
+                        following_start = pos
+                elif custom_env_start is None:
+                    custom_env_start = pos
+                pos += len(line)
+                continue
+            if h2_re.match(line):
+                in_standard_env = False
+                in_managed_item = False
+                if following_start is None:
+                    following_start = pos
+                pos += len(line)
+                continue
+            if not line.strip():
+                blank_since_managed = True
+                in_managed_item = False
+                pos += len(line)
+                continue
+            managed_m = _MANAGED_ENV_ITEM_RE.match(line)
+            if managed_m:
+                if managed_m.group(1) not in seen_managed_env_rules:
+                    seen_managed_env_rules.add(managed_m.group(1))
+                    blank_since_managed = False
+                    in_managed_item = True
+                    pos += len(line)
+                    continue
+            elif (
+                in_managed_item
+                and not blank_since_managed
+                and line[:1] in (" ", "\t")
+                and not fence_re.match(line)
+                and ("R11" not in seen_managed_env_rules or not _INDENTED_LIST_ITEM_RE.match(line))
+            ):
+                # 跳过受管 R10./R11. 紧邻缩进续行（尤其 R10. 与 R11. 之间），避免提前截断将受管 R11. 复制成假 L2.
+                pos += len(line)
+                continue
+            if inline_tail_start is None:
+                inline_tail_start = pos
+                inline_had_blank = blank_since_managed
+            in_standard_env = False
+            in_managed_item = False
+
         f_match = fence_re.match(line)
         if f_match:
             marker = f_match.group(1)
@@ -2416,18 +2705,80 @@ def _analyze_rules_sections(text: str) -> Tuple[Optional[int], bool]:
                 if env_m.group(1).strip() == "运行环境":
                     if not standard_env_seen:
                         standard_env_seen = True
+                        if custom_env_start is None:
+                            in_standard_env = True
+                            in_managed_item = False
+                            seen_managed_env_rules.clear()
+                            blank_since_managed = False
                 elif custom_env_start is None:
                     custom_env_start = pos
             elif standard_env_seen and following_start is None and h2_re.match(line):
                 following_start = pos
         pos += len(line)
-    if custom_env_start is not None and following_start is not None:
-        return min(custom_env_start, following_start), standard_env_seen
-    return (custom_env_start if custom_env_start is not None else following_start), standard_env_seen
+
+    candidates: List[Tuple[int, str, bool]] = []
+    if custom_env_start is not None:
+        candidates.append((custom_env_start, "heading", True))
+    if following_start is not None:
+        candidates.append((following_start, "heading", True))
+    if inline_tail_start is not None:
+        candidates.append((inline_tail_start, "inline", inline_had_blank))
+    if candidates:
+        tail_start, tail_kind, had_blank = min(candidates, key=lambda item: item[0])
+        return RulesSectionAnalysis(tail_start, standard_env_seen, tail_kind, had_blank)
+    return RulesSectionAnalysis(None, standard_env_seen, "none", False)
+
+
+def _analyze_rules_sections(text: str) -> Tuple[Optional[int], bool]:
+    """按 CommonMark 代码围栏规则定位受管锚点（## 工具与运行环境）与自定义尾段起点。"""
+    info = _inspect_rules_sections(text)
+    return info.tail_start, info.standard_env_seen
 
 
 def _find_custom_rules_tail_start(text: str) -> Optional[int]:
-    return _analyze_rules_sections(text)[0]
+    return _inspect_rules_sections(text).tail_start
+
+
+def _is_legacy_managed_rules_prefix(prefix_text: str) -> bool:
+    """判断无标准 `## 工具与运行环境` 锚点时，自定义 `## 工具与...` 标题前的前文是否属于旧版受管模板。"""
+    stripped = prefix_text.strip()
+    if not stripped:
+        return True
+    if stripped == "# 旧规则":
+        return True
+    if re.match(r"^#[ \t]+用户规则（[^）\r\n]*）[ \t]*(?:\r?\n|$)", stripped):
+        return True
+    return False
+
+
+def _wrap_preserved_custom_rules(existing: str, prefix: str, newline: str) -> str:
+    preserved_raw = _migrate_local_env_collisions(existing.strip())
+    if re.match(rf"^##[ \t]+{re.escape(_PRESERVED_CUSTOM_RULES_HEADING[3:])}(?:\s|$)", preserved_raw):
+        custom_tail = preserved_raw + newline
+    else:
+        custom_tail = _PRESERVED_CUSTOM_RULES_HEADING + newline * 2 + preserved_raw + newline
+    return (prefix.replace("\n", newline) + newline * 2 if prefix else "") + custom_tail
+
+
+def _merge_global_rules(existing: str, template_text: str) -> str:
+    """将客户端裁剪后的模板与既有规则合并，无损保留自定义尾段（含章内追加条目）并迁移 R10/R11 冲突编号。"""
+    info = _inspect_rules_sections(existing)
+    newline = "\r\n" if "\r\n" in existing else "\n"
+    prefix = template_text.rstrip()
+    if info.tail_start is not None:
+        if not info.standard_env_seen and not _is_legacy_managed_rules_prefix(existing[:info.tail_start]):
+            # 首次接管无标准 `## 工具与运行环境` 的用户规则文件、且含自定义 `## 工具与...` 标题时，完整保留标题前用户正文与该标题章节。
+            return _wrap_preserved_custom_rules(existing, prefix, newline)
+        custom_tail = _migrate_local_env_collisions(existing[info.tail_start:])
+        # 旧版安装器为尾段补一个末尾换行，继续兼容这一输出约定。
+        if not custom_tail.endswith("\n"):
+            custom_tail += newline
+        sep = (newline * 2 if info.had_blank_before_tail else newline) if info.tail_kind == "inline" else (newline * 2)
+        return (prefix.replace("\n", newline) + sep if prefix else "") + custom_tail
+    if existing.strip() and not info.standard_env_seen and existing.replace("\r\n", "\n").rstrip() != prefix:
+        # 首次覆盖非空且无受管锚点的既有用户规则文件时，完整保留为自定义尾段避免静默丢失。
+        return _wrap_preserved_custom_rules(existing, prefix, newline)
+    return (prefix + "\n").replace("\n", newline)
 
 
 def _sync_global_rules(
@@ -2442,33 +2793,7 @@ def _sync_global_rules(
     codex_agents = rules_path
     original = _read_optional_bytes(codex_agents)
     existing = _decode_utf8(codex_agents, original or b"")
-
-    tail_start, standard_env_seen = _analyze_rules_sections(existing)
-    newline = "\r\n" if "\r\n" in existing else "\n"
-    if tail_start is not None:
-        custom_tail = _LOCAL_ENV_COLLISIONS.sub(
-            lambda match: match[1] + ("L1" if match[2] == "R10" else "L2") + ".",
-            existing[tail_start:],
-        )
-        # 旧版安装器为尾段补一个末尾换行，继续兼容这一输出约定。
-        if not custom_tail.endswith("\n"):
-            custom_tail += newline
-        prefix = template_text.rstrip()
-        merged = (prefix.replace("\n", newline) + newline * 2 if prefix else "") + custom_tail
-    elif existing.strip() and not standard_env_seen and existing.replace("\r\n", "\n").rstrip() != template_text.rstrip():
-        # 首次覆盖非空且无受管锚点的既有用户规则文件时，完整保留为自定义尾段避免静默丢失。
-        preserved_raw = _LOCAL_ENV_COLLISIONS.sub(
-            lambda match: match[1] + ("L1" if match[2] == "R10" else "L2") + ".",
-            existing.strip(),
-        )
-        if re.match(rf"^##[ \t]+{re.escape(_PRESERVED_CUSTOM_RULES_HEADING[3:])}(?:\s|$)", preserved_raw):
-            custom_tail = preserved_raw + newline
-        else:
-            custom_tail = _PRESERVED_CUSTOM_RULES_HEADING + newline * 2 + preserved_raw + newline
-        prefix = template_text.rstrip()
-        merged = (prefix.replace("\n", newline) + newline * 2 if prefix else "") + custom_tail
-    else:
-        merged = (template_text.rstrip() + "\n").replace("\n", newline)
+    merged = _merge_global_rules(existing, template_text)
 
     if existing == merged:
         print(f"[*] {label} 全局规则 {rules_path.name} 已是最新状态。")
@@ -2648,8 +2973,12 @@ def _codex_handoff_policy(
     description = doc.get("description", "")
     if not isinstance(description, str):
         raise ValueError("Codex 钩子 description 字段必须是字符串")
-    markers = [(index, line) for index, line in enumerate(description.split("\n"))
-               if line.startswith("[user-guard codex-handoff")]
+    marker_prefix = "[user-guard codex-handoff"
+    markers = [
+        (index, line)
+        for index, line in enumerate(description.split("\n"))
+        if line.startswith(marker_prefix)
+    ]
     if markers:
         match = HANDOFF_MARKER.fullmatch(markers[0][1].removesuffix("\r"))
         if len(markers) != 1 or match is None:
@@ -2899,6 +3228,24 @@ def _sync_codex_hooks(
             if not dry_run:
                 _atomic_write(FileChange(dst_lib, original, src_bytes))
 
+    if scripts_updated:
+        action = "将同步" if dry_run else "已同步"
+        prefix = "[Dry-Run]" if dry_run else "[+]"
+        print(f"{prefix} {action} Codex 钩子脚本至 {dst_hooks_dir}: {', '.join(scripts_updated)}")
+
+    # 安全提交序：1) 先写入新钩子与 _lib -> 2) 提交 hooks.json 注册表 -> 3) 注册表成功后落盘 policy.json -> 4) 清理缓存与废弃锁文件
+    if plan.change is None:
+        print("[*] Codex 钩子注册表已是最新状态，保留现有文件字节。")
+    elif dry_run:
+        print(f"[Dry-Run] 将合并 Codex 钩子注册表 {hooks_path}（交接模式 {mode}，压缩次数阈值 {compact_limit}）")
+    else:
+        _atomic_write(plan.change)
+        print(f"[+] 已合并 Codex 钩子注册表 {hooks_path}（交接模式 {mode}，压缩次数阈值 {compact_limit}）")
+        print("[!] 若本机 Codex 已启用钩子信任哈希（[hooks.state]），请在 Codex 交互终端执行 /hooks 复核并重新信任变更后的钩子。")
+
+    policy_change = _handoff_policy_file_change(dst_hooks_dir / "state" / "handoff", mode, compact_limit)
+    _apply_file_change(policy_change, dry_run)
+
     for pycache_dir in (dst_hooks_dir / "__pycache__", dst_hooks_dir / "_lib" / "__pycache__"):
         _validate_path(pycache_dir, directory=True)
         _validate_tree_links(pycache_dir)
@@ -2908,23 +3255,6 @@ def _sync_codex_hooks(
             else:
                 shutil.rmtree(pycache_dir)
     _clean_legacy_session_lock_files(dst_hooks_dir / "state", dry_run=dry_run)
-
-    if scripts_updated:
-        action = "将同步" if dry_run else "已同步"
-        prefix = "[Dry-Run]" if dry_run else "[+]"
-        print(f"{prefix} {action} Codex 钩子脚本至 {dst_hooks_dir}: {', '.join(scripts_updated)}")
-
-    policy_change = _handoff_policy_file_change(dst_hooks_dir / "state" / "handoff", mode, compact_limit)
-    _apply_file_change(policy_change, dry_run)
-
-    if plan.change is None:
-        print("[*] Codex 钩子注册表已是最新状态，保留现有文件字节。")
-    elif dry_run:
-        print(f"[Dry-Run] 将合并 Codex 钩子注册表 {hooks_path}（交接模式 {mode}，压缩次数阈值 {compact_limit}）")
-    else:
-        _atomic_write(plan.change)
-        print(f"[+] 已合并 Codex 钩子注册表 {hooks_path}（交接模式 {mode}，压缩次数阈值 {compact_limit}）")
-        print("[!] 若本机 Codex 已启用钩子信任哈希（[hooks.state]），请在 Codex 交互终端执行 /hooks 复核并重新信任变更后的钩子。")
 
 
 def _validate_codex_assets(
@@ -3183,10 +3513,62 @@ def _claude_hook_script_names() -> List[str]:
     return list(CLAUDE_HOOK_SCRIPTS)
 
 
+def _claude_referenced_retired_scripts(
+    settings_path: Path, plan: CodexHooksPlan, *, dry_run: bool
+) -> Set[str]:
+    """检查已提交（或 dry-run 计划态）的 settings.json 中是否仍有自定义 handler 引用退役脚本名，防断链删除。"""
+    raw: Optional[bytes]
+    if dry_run and plan.change is not None:
+        raw = plan.change.content
+    else:
+        raw = _read_optional_bytes(settings_path)
+    if raw is None:
+        return set()
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeError, ValueError, RecursionError):
+        return set(CLAUDE_RETIRED_SCRIPTS)
+    if not isinstance(doc, dict):
+        return set(CLAUDE_RETIRED_SCRIPTS)
+    events = doc.get("hooks")
+    if not isinstance(events, dict):
+        return set()
+    referenced: Set[str] = set()
+    retired_set = set(CLAUDE_RETIRED_SCRIPTS)
+    for groups in events.values():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                continue
+            for handler in group["hooks"]:
+                if not isinstance(handler, dict):
+                    continue
+                for tok in _claude_hook_tokens(handler):
+                    tok_name = PureWindowsPath(tok).name
+                    if tok_name in retired_set:
+                        referenced.add(tok_name)
+                cmd = handler.get("command")
+                if isinstance(cmd, str):
+                    for name in retired_set:
+                        if name in cmd:
+                            referenced.add(name)
+                args = handler.get("args")
+                if isinstance(args, list):
+                    for arg in args:
+                        if isinstance(arg, str):
+                            for name in retired_set:
+                                if name in arg:
+                                    referenced.add(name)
+    return referenced
+
+
 def _sync_claude_hooks(
     source_hooks: Path, claude_root: Path, plan: CodexHooksPlan, dry_run: bool = False,
 ) -> None:
+    """按安全事务提交序同步 Claude 钩子：1) 写入脚本与 _lib -> 2) 提交 settings.json 注册表 -> 3) 落盘 policy.json -> 4) 清理无引用退役脚本与缓存。"""
     hooks_dir = claude_root / "hooks"
+    # 阶段 1：写入/更新新钩子脚本与共享库 _lib
     for name in _claude_hook_script_names():
         target = hooks_dir / name
         original, content = _read_optional_bytes(target), (source_hooks / name).read_bytes()
@@ -3204,8 +3586,16 @@ def _sync_claude_hooks(
             original, content = _read_optional_bytes(target_lib), src_lib.read_bytes()
             if original != content:
                 _apply_file_change(FileChange(target_lib, original, content), dry_run)
-    retired = list(CLAUDE_RETIRED_SCRIPTS)
-    for name in retired:
+    # 阶段 2：先提交 settings.json 注册表，成功后再落盘 handoff/policy.json（避免注册表写入失败留下混合状态或断链）
+    _apply_file_change(plan.change, dry_run)
+    policy_change = _handoff_policy_file_change(hooks_dir / "state" / "handoff", plan.mode, plan.compact_limit)
+    _apply_file_change(policy_change, dry_run)
+    # 阶段 3：注册表成功落盘后清理未被 settings.json 自定义 handler 引用的退役脚本、__pycache__ 与废弃会话锁文件
+    referenced_retired = _claude_referenced_retired_scripts(claude_root / "settings.json", plan, dry_run=dry_run)
+    for name in CLAUDE_RETIRED_SCRIPTS:
+        if name in referenced_retired:
+            print(f"[!] 保留 Claude 钩子脚本 {hooks_dir / name}（settings.json 中仍有自定义 handler 引用）。")
+            continue
         target = _validate_path(hooks_dir / name, directory=False)
         if target.exists():
             if dry_run:
@@ -3220,13 +3610,10 @@ def _sync_claude_hooks(
             else:
                 shutil.rmtree(cache)
     _clean_legacy_session_lock_files(hooks_dir / "state", dry_run=dry_run)
-    policy_change = _handoff_policy_file_change(hooks_dir / "state" / "handoff", plan.mode, plan.compact_limit)
-    _apply_file_change(policy_change, dry_run)
-    _apply_file_change(plan.change, dry_run)
 
 
 def _cc_router_files(template_dir: Path, claude_root: Path) -> List[Tuple[Path, Path]]:
-    pairs = [(source, claude_root / "router" / source.name) for source in _template_files(template_dir)]
+    pairs = [(source, claude_root / "router" / rel) for source, rel in _cc_router_template_sources(template_dir)]
     primary = claude_root / "router" / "router.json"
     if not primary.exists():
         pairs.append((template_dir / ("router.windows.json" if os.name == "nt" else "router.wsl.json"), primary))
@@ -3428,7 +3815,12 @@ def _read_desktop_app_version(desktop_binary: Optional[str]) -> Optional[str]:
         res_dir = app_root / "resources"
         if _is_link_or_junction(res_dir):
             continue
-        for rel, prefer_ide_only in (("resources/app/product.json", True), ("resources/app/package.json", False)):
+        for rel, prefer_ide_only in (
+            ("resources/app/product.json", True),
+            ("resources/app/package.json", False),
+            ("resources/tauri.conf.json", False),
+            ("resources/package.json", False),
+        ):
             cand = app_root / rel
             try:
                 if (
@@ -3440,6 +3832,8 @@ def _read_desktop_app_version(desktop_binary: Optional[str]) -> Optional[str]:
                     doc = json.loads(cand.read_text(encoding="utf-8-sig"))
                     if isinstance(doc, dict):
                         ver = doc.get("ideVersion") if prefer_ide_only else (doc.get("ideVersion") or doc.get("version"))
+                        if not ver and not prefer_ide_only and isinstance(doc.get("package"), dict):
+                            ver = doc["package"].get("version")
                         if isinstance(ver, str) and ver.strip():
                             return ver.strip()
             except (OSError, ValueError, TypeError, RecursionError):
@@ -3491,6 +3885,19 @@ def _read_desktop_app_version(desktop_binary: Optional[str]) -> Optional[str]:
     return None
 
 
+_AUDIT_ZERO_DISK_WRITE: contextvars.ContextVar[bool] = contextvars.ContextVar("_AUDIT_ZERO_DISK_WRITE", default=False)
+
+
+@contextlib.contextmanager
+def _zero_disk_write_audit_scope() -> Iterator[None]:
+    """在 --audit-upgrade 体检期间开启严格零磁盘写入域，禁止为 CC-Switch 创建临时目录。"""
+    token = _AUDIT_ZERO_DISK_WRITE.set(True)
+    try:
+        yield
+    finally:
+        _AUDIT_ZERO_DISK_WRITE.reset(token)
+
+
 def _audit_cli(info: Dict[str, Any]) -> Dict[str, Any]:
     report = {key: info.get(key) for key in (
         "native_installed", "native_binary", "native_desktop_binary", "native_status", "interop_status",
@@ -3505,6 +3912,9 @@ def _audit_cli(info: Dict[str, Any]) -> Dict[str, Any]:
                 report["version"] = offline_ver
                 if not report["desktop_version"]:
                     report["desktop_version"] = offline_ver
+                return report
+            if _AUDIT_ZERO_DISK_WRITE.get():
+                # --audit-upgrade 严格零磁盘写入：离线元数据未命中时不创建临时目录、不拉起 GUI/子进程
                 return report
         try:
             cmd = (
@@ -3574,10 +3984,12 @@ def _rules_equal(actual_raw: bytes, expected_raw: bytes, *, client: str = "") ->
     expected_text = expected_raw.decode("utf-8-sig").replace("\r\n", "\n")
     if client:
         expected_text = render_rules_for_client(expected_text, client)
-    tail_start = _find_custom_rules_tail_start(actual_text)
-    if tail_start is not None:
-        return (actual_text[:tail_start].rstrip() == expected_text.rstrip()
-                and _LOCAL_ENV_COLLISIONS.search(actual_text[tail_start:]) is None)
+    info = _inspect_rules_sections(actual_text)
+    if info.tail_start is not None:
+        return (
+            actual_text[:info.tail_start].rstrip() == expected_text.rstrip()
+            and _LOCAL_ENV_COLLISIONS.search(actual_text[info.tail_start:]) is None
+        )
     return actual_text.rstrip() == expected_text.rstrip()
 
 
@@ -3920,35 +4332,20 @@ def _audit_codex_hook_trust(
     }
 
 
-def audit_upgrade_status(
-    repo_root: Optional[Path] = None, target_plugin_dir: Optional[Path] = None,
-    codex_root: Optional[Path] = None, claude_root: Optional[Path] = None,
-    ccswitch_db: Optional[Path] = None, *, detection: Optional[Dict[str, Any]] = None,
-    is_sandbox_run: bool = False, app_scope: str = "auto", expect_cc_router: bool = False,
-    dsh_home: Optional[Path] = None,
-) -> Dict[str, Any]:
-    """只读本地资产、模型目录和卡片状态；不刷新目录、不修改配置。"""
-    explicit_ag = target_plugin_dir is not None
-    explicit_cx = codex_root is not None
-    explicit_cl = claude_root is not None
-    explicit_cc = ccswitch_db is not None
-    explicit_dsh = dsh_home is not None
-    repo_root = Path(repo_root or Path(__file__).resolve().parent)
-    home = Path.home()
-    target_plugin_dir = Path(target_plugin_dir or home / ".gemini/config/plugins/user-guard")
-    codex_root = Path(codex_root or os.environ.get("CODEX_HOME") or home / ".codex")
-    claude_root = Path(claude_root or os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")
-    dsh_root = Path(dsh_home or os.environ.get("DSH_HOME") or home / ".dsh").expanduser().absolute()
-    ccswitch_db = Path(ccswitch_db or home / ".cc-switch/cc-switch.db")
-    target_plugin_dir, codex_root, claude_root, ccswitch_db = (
-        path.expanduser().absolute() for path in (target_plugin_dir, codex_root, claude_root, ccswitch_db)
-    )
-    detection = detect_installed_apps() if detection is None else detection
-    errors: Dict[str, str] = {}
-    secrets: Set[str] = set()
-    template = repo_root / "template/user-guard"
+@dataclass
+class _AuditContext:
+    """升级体检共享只读上下文（统一错误收集、脱敏密钥收集、漂移核对与镜像陈旧扫描）。"""
 
-    def collect_secrets(doc: Any) -> None:
+    repo_root: Path
+    template: Path
+    home: Path
+    detection: Dict[str, Any]
+    fleet_profile: Dict[str, Any]
+    is_sandbox_run: bool
+    errors: Dict[str, str] = field(default_factory=dict)
+    secrets: Set[str] = field(default_factory=set)
+
+    def collect_secrets(self, doc: Any) -> None:
         if isinstance(doc, dict):
             for key, value in doc.items():
                 if re.search(
@@ -3962,32 +4359,34 @@ def audit_upgrade_status(
                         and (not value.strip().isdigit() or is_pwd)
                         and value.strip().lower() not in {"via-router", "present", "missing", "placeholder", "n/a", "true", "false", "none", "null"}
                     ):
-                        secrets.add(value)
-                collect_secrets(value)
+                        self.secrets.add(value)
+                self.collect_secrets(value)
         elif isinstance(doc, list):
             for item in doc:
-                collect_secrets(item)
+                self.collect_secrets(item)
 
-    def read_json(path: Path, *, allow_hardlinks: bool = False) -> Dict[str, Any]:
+    def read_json(self, path: Path, *, allow_hardlinks: bool = False) -> Dict[str, Any]:
         try:
             result = _read_json_object(path, _read_optional_bytes(path, allow_hardlinks=allow_hardlinks))
-            collect_secrets(result)
+            self.collect_secrets(result)
             return result
         except (OSError, ValueError, RuntimeError) as exc:
-            errors[str(path)] = type(exc).__name__
+            self.errors[str(path)] = type(exc).__name__
             return {}
 
-    def read_raw(path: Path) -> Optional[bytes]:
+    def read_raw(self, path: Path) -> Optional[bytes]:
         try:
             return _read_optional_bytes(path)
         except (OSError, ValueError, RuntimeError) as exc:
-            errors[str(path)] = type(exc).__name__
+            self.errors[str(path)] = type(exc).__name__
             return None
 
-    def drift(root: Path, sources: List[Tuple[Path, str]], *, core_rules: bool = False, client: str = "") -> List[str]:
-        result = []
+    def check_drift(
+        self, root: Path, sources: List[Tuple[Path, str]], *, core_rules: bool = False, client: str = "",
+    ) -> List[str]:
+        result: List[str] = []
         for source, relative in sources:
-            actual = read_raw(root / relative)
+            actual = self.read_raw(root / relative)
             expected = source.read_bytes()
             try:
                 if actual is None:
@@ -4005,25 +4404,51 @@ def audit_upgrade_status(
                 result.append(relative)
         return result
 
-    repo_version = read_json(template / "plugin.json", allow_hardlinks=True).get("version")
-    ag = _audit_cli(detection.get("antigravity", {}))
-    ag.update(plugin_exists=target_plugin_dir.is_dir(), installed_version=read_json(target_plugin_dir / "plugin.json").get("version"))
-    version_tuple = lambda value: tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
-    ag["upgrade_recommended"] = version_tuple(ag["installed_version"]) < version_tuple(repo_version)
-    ag_sources = [(source, source.relative_to(template).as_posix()) for source in _template_files(template)
-                  if source.relative_to(template).as_posix() != "hooks.json"]
-    ag["drift_files"] = drift(target_plugin_dir, ag_sources, client="antigravity")
-    def extend_stale_mirror_drift(drift_list: List[str], tpl_dir: Path, dst_dir: Path, rel_root: Path) -> None:
+    def extend_stale_mirror_drift(
+        self, drift_list: List[str], tpl_dir: Path, dst_dir: Path, rel_root: Path,
+    ) -> None:
         try:
             for stale in _stale_mirror_files(tpl_dir, dst_dir):
                 rel_posix = stale.relative_to(rel_root).as_posix()
                 if rel_posix not in drift_list:
                     drift_list.append(rel_posix)
         except OSError as exc:
-            errors[str(dst_dir)] = type(exc).__name__
+            self.errors[str(dst_dir)] = type(exc).__name__
 
-    extend_stale_mirror_drift(ag["drift_files"], template, target_plugin_dir, target_plugin_dir)
-    installed_ag_hooks = read_json(target_plugin_dir / "hooks.json")
+    def extend_skill_drift(self, drift_list: List[str], client_root: Path, managed_skill_names: List[str]) -> None:
+        for sname in managed_skill_names:
+            self.extend_stale_mirror_drift(
+                drift_list, self.template / "skills" / sname, client_root / "skills" / sname, client_root,
+            )
+        for retired_sk in sorted(UPSTREAM_ONLY_SKILLS):
+            retired_dir = client_root / "skills" / retired_sk
+            if retired_dir.is_dir() and not _is_link_or_junction(retired_dir):
+                drift_list.append(f"skills/{retired_sk}")
+
+
+def _audit_antigravity_client(
+    ctx: _AuditContext, target_plugin_dir: Path, repo_version: Any,
+) -> Tuple[Dict[str, Any], Path, List[Dict[str, Any]]]:
+    """评估 Antigravity 插件版本、资产漂移、hooks.json 校验与本地模型目录。"""
+    cat_rules = ctx.fleet_profile.get("client_catalog_rules", {}) if isinstance(ctx.fleet_profile.get("client_catalog_rules"), dict) else {}
+    agy_rules = cat_rules.get("agy", {}) if isinstance(cat_rules.get("agy"), dict) else {}
+    retiring_patterns = [
+        str(pat) for pat in ((ctx.fleet_profile.get("excluded_or_retiring") or {}).get("agy_retiring_patterns") or ()) if pat
+    ]
+    retiring_re = re.compile("|".join(f"(?:{pat})" for pat in retiring_patterns), re.I) if retiring_patterns else None
+
+    ag = _audit_cli(ctx.detection.get("antigravity", {}))
+    ag.update(
+        plugin_exists=target_plugin_dir.is_dir(),
+        installed_version=ctx.read_json(target_plugin_dir / "plugin.json").get("version"),
+    )
+    version_tuple = lambda value: tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
+    ag["upgrade_recommended"] = version_tuple(ag["installed_version"]) < version_tuple(repo_version)
+    ag_sources = _client_asset_sources("antigravity", ctx.repo_root)
+    ag["drift_files"] = ctx.check_drift(target_plugin_dir, ag_sources, client="antigravity")
+    ctx.extend_stale_mirror_drift(ag["drift_files"], ctx.template, target_plugin_dir, target_plugin_dir)
+
+    installed_ag_hooks = ctx.read_json(target_plugin_dir / "hooks.json")
     try:
         lifecycle = installed_ag_hooks["user-guard-lifecycle"]
         first = next(iter(lifecycle.values()))[0]
@@ -4031,39 +4456,43 @@ def audit_upgrade_status(
         if (
             not sep
             or not _is_valid_hook_python_prefix(prefix)
-            or installed_ag_hooks != json.loads(_agy_hooks_bytes((template / "hooks.json").read_bytes(), prefix))
+            or installed_ag_hooks != json.loads(_agy_hooks_bytes((ctx.template / "hooks.json").read_bytes(), prefix))
         ):
             ag["drift_files"].append("hooks.json")
     except (KeyError, IndexError, TypeError, ValueError, StopIteration, AttributeError):
         ag["drift_files"].append("hooks.json")
+
     if target_plugin_dir.parent.name == "plugins" and target_plugin_dir.parent.parent.name == "config":
         gemini_root = target_plugin_dir.parent.parent.parent
     elif target_plugin_dir.parent.name == "plugins":
         gemini_root = target_plugin_dir.parent.parent
     else:
         gemini_root = target_plugin_dir.parent
-    ag_settings = read_json(gemini_root / "antigravity-cli/settings.json", allow_hardlinks=True)
-    ag_desktop = read_json(gemini_root / "config/config.json", allow_hardlinks=True).get("userSettings", {})
+
+    ag_settings = ctx.read_json(gemini_root / "antigravity-cli/settings.json", allow_hardlinks=True)
+    ag_desktop = ctx.read_json(gemini_root / "config/config.json", allow_hardlinks=True).get("userSettings", {})
     desktop_model = ag_desktop.get("model") if isinstance(ag_desktop, dict) else None
-    ag["configured_model"] = ag_settings.get("model") or desktop_model or read_json(gemini_root / "antigravity/settings.json", allow_hardlinks=True).get("model")
-    ag_models = read_json(gemini_root / "antigravity-cli/cache/cae_models_cache.json", allow_hardlinks=True).get("models", [])
+    ag["configured_model"] = (
+        ag_settings.get("model")
+        or desktop_model
+        or ctx.read_json(gemini_root / "antigravity/settings.json", allow_hardlinks=True).get("model")
+    )
+    ag_models = ctx.read_json(gemini_root / "antigravity-cli/cache/cae_models_cache.json", allow_hardlinks=True).get("models", [])
     if not ag_models:
-        ag_models = read_json(gemini_root / "antigravity/cache/cae_models_cache.json", allow_hardlinks=True).get("models", [])
+        ag_models = ctx.read_json(gemini_root / "antigravity/cache/cae_models_cache.json", allow_hardlinks=True).get("models", [])
     if not isinstance(ag_models, list):
         ag_models = []
     ag_models = [item for item in ag_models if isinstance(item, dict) and isinstance(item.get("slug"), str)]
-    fleet_profile = _load_fleet_profile(repo_root)
-    cat_rules = fleet_profile.get("client_catalog_rules", {}) if isinstance(fleet_profile.get("client_catalog_rules"), dict) else {}
-    agy_rules = cat_rules.get("agy", {}) if isinstance(cat_rules.get("agy"), dict) else {}
-    cx_rules = cat_rules.get("codex", {}) if isinstance(cat_rules.get("codex"), dict) else {}
-    cl_rules = cat_rules.get("claude", {}) if isinstance(cat_rules.get("claude"), dict) else {}
-    retiring_patterns = [
-        str(pat) for pat in ((fleet_profile.get("excluded_or_retiring") or {}).get("agy_retiring_patterns") or ()) if pat
-    ]
-    retiring_re = re.compile("|".join(f"(?:{pat})" for pat in retiring_patterns), re.I) if retiring_patterns else None
 
-    ag["model_catalog"] = [{"slug": item["slug"], "generation": list(_model_generation(item["slug"])),
-                             "declared_max_context_window": _model_window(item), "supported_efforts": _model_efforts(item)} for item in ag_models]
+    ag["model_catalog"] = [
+        {
+            "slug": item["slug"],
+            "generation": list(_model_generation(item["slug"])),
+            "declared_max_context_window": _model_window(item),
+            "supported_efforts": _model_efforts(item),
+        }
+        for item in ag_models
+    ]
     agy_priorities = [str(tok).lower() for tok in (agy_rules.get("family_priority") or ("pro",))]
     eligible_agy, agy_light_tokens = _filter_agy_catalog_models(ag_models, agy_rules)
     non_light_agy = [item for item in eligible_agy if not (_agy_slug_tokens(item["slug"]) & agy_light_tokens)] or eligible_agy
@@ -4091,18 +4520,59 @@ def audit_upgrade_status(
     if ag["configured_model_retiring"] and ag["configured_model"] not in ag["retiring_models"]:
         ag["retiring_models"].append(ag["configured_model"])
     ag["catalog_source"] = "local_cache"
+    return ag, gemini_root, ag_models
 
-    cx = _audit_cli(detection.get("codex", {}))
+
+def _audit_codex_package_isolation(raw_cx_bin: Any, home: Path) -> Optional[str]:
+    if not isinstance(raw_cx_bin, str) or not raw_cx_bin.strip():
+        return None
+    try:
+        cx_bin_path = Path(raw_cx_bin).expanduser().resolve()
+        pkg_root = cx_bin_path.parent.parent
+        if not (pkg_root / "codex-package.json").is_file():
+            return None
+        shared_local = (home / ".local").resolve()
+        if pkg_root == shared_local:
+            return (
+                "Codex 完整包直接混放于共享 ~/.local 根目录，同目录其他工具符号链接会触发 "
+                "package link escapes its root；建议迁移至独立目录 ~/.local/share/codex-package/。"
+            )
+        bin_dir = pkg_root / "bin"
+        if bin_dir.is_dir():
+            for entry in bin_dir.iterdir():
+                if entry.is_symlink():
+                    try:
+                        if not entry.resolve().is_relative_to(pkg_root):
+                            return (
+                                f"Codex 完整包 bin 目录存在指向包根外部的符号链接（{entry.name}），"
+                                "可能触发 package link escapes its root。"
+                            )
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return None
+
+
+def _audit_codex_client(
+    ctx: _AuditContext, codex_root: Path, managed_skill_names: List[str],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """评估 Codex 配置、模型目录对齐、资产漂移、hooks.json 对齐与 [hooks.state] 信任覆盖。"""
+    cat_rules = ctx.fleet_profile.get("client_catalog_rules", {}) if isinstance(ctx.fleet_profile.get("client_catalog_rules"), dict) else {}
+    cx_rules = cat_rules.get("codex", {}) if isinstance(cat_rules.get("codex"), dict) else {}
+
+    cx = _audit_cli(ctx.detection.get("codex", {}))
     config_path = codex_root / "config.toml"
     try:
-        config = _parse_toml(_decode_utf8(config_path, read_raw(config_path) or b""), config_path)
-        collect_secrets(config)
+        config = _parse_toml(_decode_utf8(config_path, ctx.read_raw(config_path) or b""), config_path)
+        ctx.collect_secrets(config)
     except ValueError as exc:
-        errors[str(config_path)] = type(exc).__name__
+        ctx.errors[str(config_path)] = type(exc).__name__
         config = {}
     cx.update({key: config.get(key) for key in ("model", "model_reasoning_effort", "model_context_window")})
-    cx_models = read_json(codex_root / "models_cache.json", allow_hardlinks=True).get("models", [])
+    cx_models = ctx.read_json(codex_root / "models_cache.json", allow_hardlinks=True).get("models", [])
     cx_models = [item for item in cx_models if isinstance(item, dict) and isinstance(item.get("slug"), str)] if isinstance(cx_models, list) else []
+
     workhorse_fams = [str(fam).lower() for fam in (cx_rules.get("workhorse_families") or ())]
     deep_fams = [str(fam).lower() for fam in (cx_rules.get("deep_tags") or ())]
     tracked_fams = list(dict.fromkeys([*workhorse_fams, *deep_fams]))
@@ -4115,15 +4585,16 @@ def audit_upgrade_status(
     fam_match = re.fullmatch(rf"gpt-\d+(?:\.\d+)*-({fam_pattern})", str(cx["model"]), re.I) if fam_pattern else None
     family_latest = by_fam.get(fam_match.group(1).lower()) if fam_match else workhorse_latest
     latest = family_latest if (fam_match and cx_models) else (family_latest or selected)
+
     cx["latest_workhorse_slug"] = (workhorse_latest or {}).get("slug")
     cx["latest_deep_slug"] = (deep_latest or {}).get("slug")
     cx["latest_sol_slug"], cx["latest_astra_slug"] = cx["latest_workhorse_slug"], cx["latest_deep_slug"]
     cx["declared_max_context_window"] = _model_window(latest or {})
     cx["supported_efforts"] = _model_efforts(latest or {})
-    reasons = []
+    reasons: List[str] = []
     codex_interop_only = bool(
         not cx.get("native_installed")
-        and (detection.get("codex", {}).get("interop_available") or cx.get("interop_status") == "executable_detected")
+        and (ctx.detection.get("codex", {}).get("interop_available") or cx.get("interop_status") == "executable_detected")
         and not cx_models
         and cx.get("model") is None
     )
@@ -4138,31 +4609,23 @@ def audit_upgrade_status(
         best_effort = max(cx["supported_efforts"], key=EFFORT_ORDER.index, default=None)
         if best_effort is None or cx["model_reasoning_effort"] != best_effort:
             reasons.append("思考强度未对齐目录中的最高单模型挡位")
-    cx.update(model_aligned=not reasons, upgrade_recommended=bool(reasons), alignment_reasons=reasons,
-              catalog_source="interop_delegated" if codex_interop_only else "local_cache")
-    codex_doc = read_json(codex_root / "hooks.json")
-    cx_sources = [(template / "rules/AGENTS.md", "AGENTS.md")]
-    cx_sources += [(source, "agents/" + source.name) for source in sorted((repo_root / "template/codex/agents").glob("*.toml"))]
-    cx_sources += [(template / "hooks" / name, "hooks/" + name) for name in _codex_hook_script_names()]
-    cx_sources += [(template / "hooks" / "_lib" / lib_name, "hooks/_lib/" + lib_name) for lib_name in HOOK_LIB_FILES if (template / "hooks" / "_lib" / lib_name).is_file()]
-    managed_skill_names = _managed_skill_names(template)
-    skill_sources = [
-        (source, source.relative_to(template).as_posix())
-        for sname in managed_skill_names
-        for source in _template_files(template / "skills" / sname)
-    ]
-    cx_sources += skill_sources
-    cx["drift_files"] = drift(codex_root, cx_sources, core_rules=True, client="codex")
-    for sname in managed_skill_names:
-        extend_stale_mirror_drift(cx["drift_files"], template / "skills" / sname, codex_root / "skills" / sname, codex_root)
-    for retired_sk in sorted(UPSTREAM_ONLY_SKILLS):
-        if (codex_root / "skills" / retired_sk).is_dir() and not _is_link_or_junction(codex_root / "skills" / retired_sk):
-            cx["drift_files"].append(f"skills/{retired_sk}")
+    cx.update(
+        model_aligned=not reasons,
+        upgrade_recommended=bool(reasons),
+        alignment_reasons=reasons,
+        catalog_source="interop_delegated" if codex_interop_only else "local_cache",
+    )
+
     codex_hooks_path = codex_root / "hooks.json"
+    codex_doc = ctx.read_json(codex_hooks_path)
+    cx["drift_files"] = ctx.check_drift(
+        codex_root, _client_asset_sources("codex", ctx.repo_root), core_rules=True, client="codex",
+    )
+    ctx.extend_skill_drift(cx["drift_files"], codex_root, managed_skill_names)
     try:
         cx_plan = _plan_codex_hooks(
-            codex_hooks_path, repo_root / "template/codex/hooks.json", "python3 -X utf8 -I -B",
-            verify_interpreters=False, repo_root=repo_root,
+            codex_hooks_path, ctx.repo_root / "template/codex/hooks.json", "python3 -X utf8 -I -B",
+            verify_interpreters=False, repo_root=ctx.repo_root,
         )
         expected_cx_doc = json.loads(cx_plan.change.content.decode("utf-8-sig")) if cx_plan.change else codex_doc
 
@@ -4191,58 +4654,43 @@ def audit_upgrade_status(
                                 break
             return sorted(result, key=repr)
 
-        cx["hooks_aligned"] = codex_hooks_path.is_file() and codex_hook_layout(codex_doc, check_exe=True) == codex_hook_layout(expected_cx_doc, check_exe=False)
+        cx["hooks_aligned"] = codex_hooks_path.is_file() and (
+            codex_hook_layout(codex_doc, check_exe=True) == codex_hook_layout(expected_cx_doc, check_exe=False)
+        )
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         cx["hooks_aligned"] = False
     if not cx["hooks_aligned"]:
         cx["drift_files"].append("hooks.json")
     cx["hooks_trust"] = _audit_codex_hook_trust(
         codex_root, codex_hooks_path, codex_doc, config,
-        codex_version=cx.get("version"), is_sandbox_run=is_sandbox_run,
+        codex_version=cx.get("version"), is_sandbox_run=ctx.is_sandbox_run,
         hooks_aligned=cx["hooks_aligned"],
     )
-    pkg_iso_warn: Optional[str] = None
-    raw_cx_bin = cx.get("native_binary")
-    if isinstance(raw_cx_bin, str) and raw_cx_bin.strip():
-        try:
-            cx_bin_path = Path(raw_cx_bin).expanduser().resolve()
-            pkg_root = cx_bin_path.parent.parent
-            if (pkg_root / "codex-package.json").is_file():
-                shared_local = (home / ".local").resolve()
-                if pkg_root == shared_local:
-                    pkg_iso_warn = (
-                        "Codex 完整包直接混放于共享 ~/.local 根目录，同目录其他工具符号链接会触发 "
-                        "package link escapes its root；建议迁移至独立目录 ~/.local/share/codex-package/。"
-                    )
-                else:
-                    bin_dir = pkg_root / "bin"
-                    if bin_dir.is_dir():
-                        for entry in bin_dir.iterdir():
-                            if entry.is_symlink():
-                                try:
-                                    if not entry.resolve().is_relative_to(pkg_root):
-                                        pkg_iso_warn = (
-                                            f"Codex 完整包 bin 目录存在指向包根外部的符号链接（{entry.name}），"
-                                            "可能触发 package link escapes its root。"
-                                        )
-                                        break
-                                except OSError:
-                                    pass
-        except OSError:
-            pass
-    cx["package_isolation_warning"] = pkg_iso_warn
+    cx["package_isolation_warning"] = _audit_codex_package_isolation(cx.get("native_binary"), ctx.home)
+    return cx, cx_models, latest
 
-    cl = _audit_cli(detection.get("claude", {}))
+
+def _audit_claude_client(
+    ctx: _AuditContext, claude_root: Path, managed_skill_names: List[str],
+) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+    """评估 Claude Code settings.json、钩子注册对齐、资产漂移与本地路由器状态。"""
+    cl = _audit_cli(ctx.detection.get("claude", {}))
     settings_path = claude_root / "settings.json"
-    settings = read_json(settings_path)
+    settings = ctx.read_json(settings_path)
     env = settings.get("env", {})
     env = env if isinstance(env, dict) else {}
-    cl.update(effortLevel=settings.get("effortLevel"), locked_effort_env="CLAUDE_CODE_EFFORT_LEVEL" in env,
-              model_mapping={key: env.get(key) for key in ("ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_CONTEXT_TOKENS")})
+    cl.update(
+        effortLevel=settings.get("effortLevel"),
+        locked_effort_env="CLAUDE_CODE_EFFORT_LEVEL" in env,
+        model_mapping={key: env.get(key) for key in ("ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_CONTEXT_TOKENS")},
+    )
     try:
-        plan = _plan_claude_settings(settings_path, repo_root / "template/claude/hooks.json", "python3 -X utf8 -I -B",
-                                    include_model=False, verify_interpreters=False, repo_root=repo_root)
+        plan = _plan_claude_settings(
+            settings_path, ctx.repo_root / "template/claude/hooks.json", "python3 -X utf8 -I -B",
+            include_model=False, verify_interpreters=False, repo_root=ctx.repo_root,
+        )
         expected_doc = json.loads(plan.change.content.decode("utf-8-sig")) if plan.change else settings
+
         def hook_layout(doc: Dict[str, Any], *, check_exe: bool = False) -> List[Any]:
             result = []
             for event, groups in doc.get("hooks", {}).items():
@@ -4258,80 +4706,120 @@ def audit_upgrade_status(
                             )
                             result.append((event, group.get("matcher"), name, tokens[prefix_end:], "args" in handler, exe_ok))
             return sorted(result, key=repr)
-        cl["hooks_aligned"] = settings_path.is_file() and hook_layout(settings, check_exe=True) == hook_layout(expected_doc, check_exe=False)
+
+        cl["hooks_aligned"] = settings_path.is_file() and (
+            hook_layout(settings, check_exe=True) == hook_layout(expected_doc, check_exe=False)
+        )
     except (OSError, ValueError, TypeError, KeyError):
         cl["hooks_aligned"] = False
-    cl_sources = [(template / "rules/AGENTS.md", "CLAUDE.md")]
-    cl_sources += [(source, "agents/" + source.name) for source in sorted((repo_root / "template/claude/agents").glob("readonly-*.md"))]
-    cl_sources += [(template / "hooks" / name, "hooks/" + name) for name in _claude_hook_script_names()]
-    cl_sources += [(template / "hooks" / "_lib" / lib_name, "hooks/_lib/" + lib_name) for lib_name in HOOK_LIB_FILES if (template / "hooks" / "_lib" / lib_name).is_file()]
-    cl_sources += [(repo_root / "template/claude/router/ccswitch_admin.py", "hooks/ccswitch_admin.py")]
-    cl_sources += skill_sources
-    cl["drift_files"] = drift(claude_root, cl_sources, core_rules=True, client="claude")
-    cl["drift_files"].extend("hooks/" + name for name in CLAUDE_RETIRED_SCRIPTS if read_raw(claude_root / "hooks" / name) is not None)
-    for sname in managed_skill_names:
-        extend_stale_mirror_drift(cl["drift_files"], template / "skills" / sname, claude_root / "skills" / sname, claude_root)
-    for retired_sk in sorted(UPSTREAM_ONLY_SKILLS):
-        if (claude_root / "skills" / retired_sk).is_dir() and not _is_link_or_junction(claude_root / "skills" / retired_sk):
-            cl["drift_files"].append(f"skills/{retired_sk}")
+
+    cl["drift_files"] = ctx.check_drift(
+        claude_root, _client_asset_sources("claude", ctx.repo_root), core_rules=True, client="claude",
+    )
+    cl["drift_files"].extend(
+        "hooks/" + name for name in CLAUDE_RETIRED_SCRIPTS if ctx.read_raw(claude_root / "hooks" / name) is not None
+    )
+    ctx.extend_skill_drift(cl["drift_files"], claude_root, managed_skill_names)
     if not cl["hooks_aligned"]:
         cl["drift_files"].append("settings.json")
-    router_sources = [(source, source.name) for source in _template_files(repo_root / "template/claude/router")]
-    router_drift = drift(claude_root / "router", router_sources)
-    cl["router"] = {"installed": (claude_root / "router/router.py").is_file(), "drift_files": router_drift,
-                    "config_exists": (claude_root / "router/router.json").is_file(),
-                    "static_timeout_override": None,
-                    "template_hashes": {relative: hashlib.sha256(source.read_bytes()).hexdigest() for source, relative in router_sources}}
 
-    dsh_det = detection.get("dsh", {})
+    router_sources = _cc_router_template_sources(ctx.repo_root / "template/claude/router")
+    router_drift = ctx.check_drift(claude_root / "router", router_sources)
+    cl["router"] = {
+        "installed": (claude_root / "router/router.py").is_file(),
+        "drift_files": router_drift,
+        "config_exists": (claude_root / "router/router.json").is_file(),
+        "static_timeout_override": None,
+        "template_hashes": {relative: hashlib.sha256(source.read_bytes()).hexdigest() for source, relative in router_sources},
+    }
+    return cl, env, router_drift
+
+
+def _audit_dsh_client(
+    ctx: _AuditContext, dsh_root: Path, managed_skill_names: List[str],
+) -> Dict[str, Any]:
+    """评估 DeepSeek Harness 协议特征、规则与技能漂移及凭据存在状态。"""
+    dsh_det = ctx.detection.get("dsh", {})
     dsh = _audit_cli(dsh_det)
     dsh["hook_protocol"] = dsh_det.get("hook_protocol", "no_lifecycle_hooks")
     dsh["sandbox_enforced"] = dsh_det.get("sandbox_enforced", "native_file_sandbox")
     dsh["hard_hooks_supported"] = bool(dsh_det.get("hard_hooks_supported", False))
     dsh["evidence_state"] = dsh_det.get("evidence_state", "unknown_not_probed")
     dsh["meta_update_trigger"] = dsh_det.get("meta_update_trigger", "awaiting_upstream_dsh_hooks")
-    dsh["drift_files"] = drift(dsh_root, [(template / "rules/AGENTS.md", "AGENTS.md"), *skill_sources], core_rules=True, client="dsh")
-    for sname in managed_skill_names:
-        extend_stale_mirror_drift(dsh["drift_files"], template / "skills" / sname, dsh_root / "skills" / sname, dsh_root)
-    for retired_sk in sorted(UPSTREAM_ONLY_SKILLS):
-        if (dsh_root / "skills" / retired_sk).is_dir() and not _is_link_or_junction(dsh_root / "skills" / retired_sk):
-            dsh["drift_files"].append(f"skills/{retired_sk}")
+    dsh["drift_files"] = ctx.check_drift(
+        dsh_root, _client_asset_sources("dsh", ctx.repo_root), core_rules=True, client="dsh",
+    )
+    ctx.extend_skill_drift(dsh["drift_files"], dsh_root, managed_skill_names)
     dsh["credentials_present"] = any((dsh_root / name).is_file() for name in (".credentials.yaml", ".env"))
+    return dsh
+
+
+def _resolve_audit_active_clients(
+    app_scope: str,
+    *,
+    explicit: Dict[str, bool],
+    reports: Dict[str, Dict[str, Any]],
+    dirs: Dict[str, Path],
+    is_sandbox_run: bool,
+) -> Dict[str, bool]:
+    """解析本次体检激活的客户端集合，并将未激活且目录不存在的端漂移置空。"""
     if app_scope == "all":
-        ag_active, cx_active, cl_active = True, True, True
-        dsh_active = bool(explicit_dsh or (not is_sandbox_run and (dsh.get("native_installed") or dsh_root.is_dir())))
+        active = {
+            "antigravity": True,
+            "codex": True,
+            "claude": True,
+            "dsh": bool(explicit["dsh"] or (not is_sandbox_run and (reports["dsh"].get("native_installed") or dirs["dsh"].is_dir()))),
+        }
     elif app_scope == "both":
-        ag_active, cx_active, cl_active, dsh_active = True, True, False, False
-    elif app_scope == "antigravity":
-        ag_active, cx_active, cl_active, dsh_active = True, False, False, False
-    elif app_scope == "codex":
-        ag_active, cx_active, cl_active, dsh_active = False, True, False, False
-    elif app_scope == "claude":
-        ag_active, cx_active, cl_active, dsh_active = False, False, True, False
-    elif app_scope == "dsh":
-        ag_active, cx_active, cl_active, dsh_active = False, False, False, True
-    elif explicit_ag or explicit_cx or explicit_cl or explicit_dsh:
-        ag_active, cx_active, cl_active, dsh_active = explicit_ag, explicit_cx, explicit_cl, explicit_dsh
+        active = {"antigravity": True, "codex": True, "claude": False, "dsh": False}
+    elif app_scope in {"antigravity", "codex", "claude", "dsh"}:
+        active = {name: (name == app_scope) for name in ("antigravity", "codex", "claude", "dsh")}
+    elif any(explicit[name] for name in ("antigravity", "codex", "claude", "dsh")):
+        active = {name: explicit[name] for name in ("antigravity", "codex", "claude", "dsh")}
     else:
-        ag_active = bool(ag.get("native_installed") or target_plugin_dir.is_dir())
-        cx_active = bool(cx.get("native_installed") or codex_root.is_dir())
-        cl_active = bool(cl.get("native_installed") or claude_root.is_dir())
-        dsh_active = bool(not is_sandbox_run and (dsh.get("native_installed") or dsh_root.is_dir()))
-        if not (ag_active or cx_active or cl_active or dsh_active):
-            ag_active = cx_active = cl_active = True
+        active = {
+            "antigravity": bool(reports["antigravity"].get("native_installed") or dirs["antigravity"].is_dir()),
+            "codex": bool(reports["codex"].get("native_installed") or dirs["codex"].is_dir()),
+            "claude": bool(reports["claude"].get("native_installed") or dirs["claude"].is_dir()),
+            "dsh": bool(not is_sandbox_run and (reports["dsh"].get("native_installed") or dirs["dsh"].is_dir())),
+        }
+        if not any(active.values()):
+            active = {"antigravity": True, "codex": True, "claude": True, "dsh": False}
 
-    for peer_report, is_active, peer_dir in (
-        (ag, ag_active, target_plugin_dir),
-        (cx, cx_active, codex_root),
-        (cl, cl_active, claude_root),
-        (dsh, dsh_active, dsh_root),
-    ):
-        peer_report["active"] = is_active
-        if not is_active and not peer_dir.is_dir():
-            peer_report["drift_files"] = []
+    for name in ("antigravity", "codex", "claude", "dsh"):
+        reports[name]["active"] = active[name]
+        if not active[name] and not dirs[name].is_dir():
+            reports[name]["drift_files"] = []
+    return active
 
-    cc = _audit_cli(detection.get("cc_switch", {}))
-    tunables = fleet_profile.get("runtime_tunables") if isinstance(fleet_profile.get("runtime_tunables"), dict) else {}
+
+def _url_points_to_local_router(raw_url: Any, expected_port: int) -> bool:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return False
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+        and parsed.port == expected_port
+    )
+
+
+def _audit_ccswitch_and_router(
+    ctx: _AuditContext,
+    cl: Dict[str, Any],
+    env: Dict[str, Any],
+    claude_root: Path,
+    ccswitch_db: Path,
+    *,
+    cl_active: bool,
+    inspect_cc_db: bool,
+) -> Tuple[Dict[str, Any], int, bool, Optional[int]]:
+    """只读评估 CC-Switch 数据库卡片、旧提示词/技能开关与本地路由器端口健康度。"""
+    cc = _audit_cli(ctx.detection.get("cc_switch", {}))
+    tunables = ctx.fleet_profile.get("runtime_tunables") if isinstance(ctx.fleet_profile.get("runtime_tunables"), dict) else {}
     hd_tunables = tunables.get("headless_dispatch") if isinstance(tunables.get("headless_dispatch"), dict) else {}
     router_tunables = hd_tunables.get("router") if isinstance(hd_tunables.get("router"), dict) else {}
     default_port_key = "port" if os.name == "nt" else "wsl_port"
@@ -4344,7 +4832,7 @@ def audit_upgrade_status(
     )
     router_cfg_path = claude_root / "router/router.json"
     if router_cfg_path.is_file():
-        custom_router_cfg = read_json(router_cfg_path)
+        custom_router_cfg = ctx.read_json(router_cfg_path)
         if isinstance(custom_router_cfg, dict):
             custom_port = custom_router_cfg.get("port")
             if isinstance(custom_port, int) and not isinstance(custom_port, bool) and 1 <= custom_port <= 65535:
@@ -4355,26 +4843,12 @@ def audit_upgrade_status(
                     cl["router"]["static_timeout_override"] = raw_timeout
                     break
 
-    def _url_points_to_local_router(raw_url: Any, expected_port: int) -> bool:
-        if not isinstance(raw_url, str) or not raw_url.strip():
-            return False
-        try:
-            parsed = urlsplit(raw_url.strip())
-        except ValueError:
-            return False
-        return (
-            parsed.scheme.lower() in {"http", "https"}
-            and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
-            and parsed.port == expected_port
-        )
-
+    settings_path = claude_root / "settings.json"
     settings_uses_router = _url_points_to_local_router(env.get("ANTHROPIC_BASE_URL"), port)
-    card_uses_router = False
-    inspect_cc_db = not is_sandbox_run or explicit_cc
     cc_tested_max_schema: Optional[int] = None
     if inspect_cc_db:
         try:
-            admin = _load_ccswitch_admin(repo_root)
+            admin = _load_ccswitch_admin(ctx.repo_root)
             cc_tested_max_schema = getattr(admin, "TESTED_MAX_SCHEMA", None)
             probe_port = port if (cl_active and settings_uses_router) else None
             cc.update(admin.inspect_status(ccswitch_db, settings_path, router_port=probe_port))
@@ -4386,7 +4860,10 @@ def audit_upgrade_status(
             elif not uses_local_router:
                 cc.pop("router_health", None)
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
-            cc.update(db_exists=ccswitch_db.is_file(), schema_version=None, enabled_prompts=[], enabled_skills=[], inspection_error=type(exc).__name__)
+            cc.update(
+                db_exists=ccswitch_db.is_file(), schema_version=None,
+                enabled_prompts=[], enabled_skills=[], inspection_error=type(exc).__name__,
+            )
             uses_local_router = settings_uses_router
     else:
         cc.update(
@@ -4395,21 +4872,30 @@ def audit_upgrade_status(
             skills_dir_entries=[], settings_aligned=None,
         )
         uses_local_router = settings_uses_router
+    return cc, port, uses_local_router, cc_tested_max_schema
+
+
+def _evaluate_subscription_candidates(
+    fleet_profile: Dict[str, Any],
+    detection: Dict[str, Any],
+    peer_reports: Dict[str, Dict[str, Any]],
+    catalogs: Dict[str, List[Dict[str, Any]]],
+    cc: Dict[str, Any],
+    dsh: Dict[str, Any],
+) -> Dict[str, Any]:
+    """按 fleet_profile 订阅矩阵评估四端客户端与各模型当前实测可用性。"""
     matrix = fleet_profile.get("subscription_matrix", {})
     matrix = matrix if isinstance(matrix, dict) else {}
     subscription_candidates: Dict[str, Any] = {"agents": {}, "models": {}}
-    peer_reports = {"agy": ag, "codex": cx, "claude": cl, "dsh": dsh}
     for client, entry in (matrix.get("agents") or {}).items():
         if not isinstance(entry, dict):
             continue
         detected = detection.get("antigravity" if client == "agy" else client, {})
         subscription_candidates["agents"][client] = {
             "enabled_in_profile": bool(entry.get("enabled", entry.get("enabled_in_profile", False))),
-            "currently_available": bool(peer_reports.get(client, {}).get("native_installed")
-                                        or detected.get("interop_available")),
+            "currently_available": bool(peer_reports.get(client, {}).get("native_installed") or detected.get("interop_available")),
             "quota_scheme": entry.get("quota_scheme"),
         }
-    catalogs = {"agy": ag_models, "codex": cx_models}
     for model, entry in (matrix.get("models") or {}).items():
         if not isinstance(entry, dict):
             continue
@@ -4421,10 +4907,14 @@ def audit_upgrade_status(
             not peer_reports.get(str(client), {}).get("native_installed") and detected_client.get("interop_available")
         )
         if entry.get("card"):
-            cards = [card for card in (cc.get("cards") or []) if isinstance(card, dict)
-                     and card.get("app_type") == client and card.get("name") == entry["card"]]
-            ready_cards = [card for card in cards if not card.get("invalid_json")
-                           and card.get("token") in {"present", "via-router"}]
+            cards = [
+                card for card in (cc.get("cards") or [])
+                if isinstance(card, dict) and card.get("app_type") == client and card.get("name") == entry["card"]
+            ]
+            ready_cards = [
+                card for card in cards
+                if not card.get("invalid_json") and card.get("token") in {"present", "via-router"}
+            ]
             available = available and bool(ready_cards)
             scheme = next((card["quota_scheme"] for card in ready_cards if card.get("quota_scheme")), scheme)
         elif client in catalogs:
@@ -4445,12 +4935,19 @@ def audit_upgrade_status(
                 dsh["credentials_present"] or bool(os.environ.get("DEEPSEEK_API_KEY")) or interop_delegated
             )
         subscription_candidates["models"][model] = {
-            "agent": client, "enabled_in_profile": bool(entry.get("enabled", entry.get("enabled_in_profile", False))),
-            "currently_available": bool(available), "quota_scheme": scheme,
+            "agent": client,
+            "enabled_in_profile": bool(entry.get("enabled", entry.get("enabled_in_profile", False))),
+            "currently_available": bool(available),
+            "quota_scheme": scheme,
         }
+    return subscription_candidates
+
+
+def _redact_ccswitch_inventory(cc: Dict[str, Any], cl_rules: Dict[str, Any], port: int) -> None:
+    """脱敏自定义卡片、提示词、技能与 UUID，避免本机私有名称进入体检报告。"""
     managed_card_names = {str(name) for name in (cl_rules.get("managed_cards") or ("Kimi", "DeepSeek", "PrimaryRouter")) if name}
     custom_card_refs: List[Tuple[str, str]] = []
-    _card_uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+    card_uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
     for card in cc.get("cards") or []:
         if not isinstance(card, dict):
             continue
@@ -4459,13 +4956,13 @@ def audit_upgrade_status(
                 custom_card_refs.append((card["app_type"], card["name"]))
             card["id"] = "<custom-card-id>"
             card["name"] = "<custom-card>"
-        elif isinstance(card.get("id"), str) and _card_uuid_re.fullmatch(card["id"]):
+        elif isinstance(card.get("id"), str) and card_uuid_re.fullmatch(card["id"]):
             card["id"] = "<managed-card-id>"
     if isinstance(cc.get("current_claude_card"), dict):
         if cc["current_claude_card"].get("name") not in managed_card_names:
             cc["current_claude_card"]["id"] = "<custom-card-id>"
             cc["current_claude_card"]["name"] = "<custom-card>"
-        elif isinstance(cc["current_claude_card"].get("id"), str) and _card_uuid_re.fullmatch(cc["current_claude_card"]["id"]):
+        elif isinstance(cc["current_claude_card"].get("id"), str) and card_uuid_re.fullmatch(cc["current_claude_card"]["id"]):
             cc["current_claude_card"]["id"] = "<managed-card-id>"
     if custom_card_refs and isinstance(cc.get("warnings"), list):
         ordered_refs = sorted(set(custom_card_refs), key=lambda item: len(item[1]), reverse=True)
@@ -4488,54 +4985,59 @@ def audit_upgrade_status(
     cc["legacy_residue_present"] = bool(
         cc.get("stored_prompt_count") or cc.get("stored_skill_count") or cc.get("skills_dir_entries")
     )
-    router_active = cl_active and bool(
-        expect_cc_router or cl["router"]["installed"] or cl["router"]["config_exists"] or uses_local_router
-    )
-    cc_active = cl_active and inspect_cc_db and bool(not is_sandbox_run or ccswitch_db.is_file())
-    capability_matrix, evolution_signals, manifest_failed = _probe_client_capabilities(
-        detection,
-        {
-            "antigravity": ag.get("version"),
-            "codex": cx.get("version"),
-            "claude": cl.get("version"),
-            "dsh": dsh.get("version"),
-        },
-        fleet_profile,
-        repo_root,
-        is_sandbox_run=is_sandbox_run,
-        active_clients={
-            "antigravity": ag_active,
-            "codex": cx_active,
-            "claude": cl_active,
-            "dsh": dsh_active,
-        },
-    )
+
+
+def _collect_recommended_actions(
+    ctx: _AuditContext,
+    *,
+    active: Dict[str, bool],
+    ag: Dict[str, Any],
+    cx: Dict[str, Any],
+    cl: Dict[str, Any],
+    dsh: Dict[str, Any],
+    cc: Dict[str, Any],
+    codex_latest: Optional[Dict[str, Any]],
+    router_drift: List[str],
+    router_active: bool,
+    cc_active: bool,
+    uses_local_router: bool,
+    cc_tested_max_schema: Optional[int],
+    manifest_failed: bool,
+    roots_by_client: Dict[str, Tuple[Path, ...]],
+    ccswitch_db: Path,
+) -> Tuple[List[str], Dict[str, str]]:
+    """汇总双轨体检中的操作建议（recommended_actions）并按激活域过滤读取错误。"""
+    cat_rules = ctx.fleet_profile.get("client_catalog_rules", {}) if isinstance(ctx.fleet_profile.get("client_catalog_rules"), dict) else {}
+    cl_rules = cat_rules.get("claude", {}) if isinstance(cat_rules.get("claude"), dict) else {}
+    matrix = ctx.fleet_profile.get("subscription_matrix", {})
+    matrix = matrix if isinstance(matrix, dict) else {}
     excluded_vendor_ids = {
         str(item.get("vendor") or "").strip().lower()
-        for item in ((fleet_profile.get("excluded_or_retiring") or {}).get("excluded_vendors") or ())
+        for item in ((ctx.fleet_profile.get("excluded_or_retiring") or {}).get("excluded_vendors") or ())
         if isinstance(item, dict)
     }
-    actions = []
-    if ag_active:
+
+    actions: List[str] = []
+    if active["antigravity"]:
         if ag["drift_files"] or ag["upgrade_recommended"]:
             actions.append("sync_antigravity_plugin")
         if ag["configured_model_retiring"]:
             actions.append("review_antigravity_models")
         if manifest_failed:
             actions.append("fix_antigravity_manifest")
-    if cx_active:
+    if active["codex"]:
         if cx["drift_files"]:
             actions.append("sync_codex")
         if cx["upgrade_recommended"]:
-            actions.append("sync_codex_model_defaults" if latest else "refresh_codex_model_catalog")
+            actions.append("sync_codex_model_defaults" if codex_latest else "refresh_codex_model_catalog")
         if (cx.get("hooks_trust") or {}).get("status") == "untrusted_or_partial":
             actions.append("review_codex_hook_trust")
         if cx.get("package_isolation_warning"):
             actions.append("fix_codex_package_isolation")
-    if cl_active:
+    if active["claude"]:
         if cl["drift_files"]:
             actions.append("sync_claude")
-        if cl["effortLevel"] != _default_claude_effort(repo_root) or cl["locked_effort_env"]:
+        if cl["effortLevel"] != _default_claude_effort(ctx.repo_root) or cl["locked_effort_env"]:
             actions.append("sync_claude_model_defaults")
         if "anthropic_native_claude" in excluded_vendor_ids:
             fb_alias = str(cl_rules.get("default_fallback_alias") or "").strip().lower()
@@ -4546,9 +5048,8 @@ def audit_upgrade_status(
             rp_entry = (matrix.get("models") or {}).get(rp_model) if rp_model else None
             if isinstance(rp_entry, dict) and rp_entry.get("enabled") is False:
                 actions.append("review_claude_router_primary")
-    if dsh_active:
-        if dsh["drift_files"]:
-            actions.append("sync_dsh")
+    if active["dsh"] and dsh["drift_files"]:
+        actions.append("sync_dsh")
     if router_active and (router_drift or not cl["router"]["config_exists"]):
         actions.append("sync_cc_router")
     if cc_active:
@@ -4567,14 +5068,11 @@ def audit_upgrade_status(
             and cc["schema_version"] > cc_tested_max_schema
         ):
             actions.append("review_ccswitch_schema")
+
     active_error_roots: List[Path] = []
     inactive_error_roots: List[Path] = []
-    for is_on, cand_roots in (
-        (ag_active, (target_plugin_dir, gemini_root)),
-        (cx_active, (codex_root,)),
-        (cl_active, (claude_root,)),
-        (dsh_active, (dsh_root,)),
-    ):
+    for cname, cand_roots in roots_by_client.items():
+        is_on = active[cname]
         for r in cand_roots:
             try:
                 resolved_r = r.expanduser().resolve()
@@ -4599,22 +5097,14 @@ def audit_upgrade_status(
                 pass
         return any(err_p == iroot or err_p.is_relative_to(iroot) for iroot in safe_inactive_roots)
 
-    active_errors = {k: v for k, v in errors.items() if not _error_in_inactive_scope(k)}
+    active_errors = {k: v for k, v in ctx.errors.items() if not _error_in_inactive_scope(k)}
     if active_errors:
         actions.append("repair_unreadable_configs")
-    evaluated_clients = [
-        cname for cname, is_on in (
-            ("antigravity", ag_active), ("codex", cx_active), ("claude", cl_active), ("dsh", dsh_active),
-        ) if is_on
-    ]
-    skipped_clients = [
-        cname for cname, is_on in (
-            ("antigravity", ag_active), ("codex", cx_active), ("claude", cl_active), ("dsh", dsh_active),
-        ) if not is_on
-    ]
-    toolchain = _audit_host_toolchain(is_sandbox_run=is_sandbox_run, detection=detection)
-    eval_policy = fleet_profile.get("evaluation_policy") if isinstance(fleet_profile.get("evaluation_policy"), dict) else {}
-    native_profiles = fleet_profile.get("native_agent_profiles") if isinstance(fleet_profile.get("native_agent_profiles"), dict) else {}
+    return actions, active_errors
+
+
+def _build_cross_side_status(detection: Dict[str, Any], *, is_sandbox_run: bool) -> Dict[str, Any]:
+    """汇总 Windows 与 WSL2 跨侧环境探测状态与双侧同步提示。"""
     wsl_probe_data = detection.get("wsl_probe") if isinstance(detection.get("wsl_probe"), dict) else {}
     peer_apps_detected: Dict[str, bool] = {}
     peer_probe_status = "not_applicable"
@@ -4661,7 +5151,7 @@ def audit_upgrade_status(
             peer_audit_hint = (
                 "存在未启动的 WSL2 发行版（只读探测不自动拉起），请启动目标 WSL2 发行版后在对侧单独执行 install.py --audit-upgrade 核对双端配置。"
             )
-    cross_side_status = {
+    return {
         "current_side": "windows" if os.name == "nt" else ("wsl" if detection.get("is_wsl") else "posix"),
         "peer_side": "wsl" if os.name == "nt" else ("windows" if detection.get("is_wsl") else None),
         "peer_probe_status": peer_probe_status,
@@ -4670,38 +5160,159 @@ def audit_upgrade_status(
         "dual_side_sync_required": bool(not is_sandbox_run and peer_side_present),
         "peer_audit_hint": peer_audit_hint,
     }
-    report = {"plugin_version": repo_version,
-              "fleet_profile": {
-                  "profile_id": fleet_profile.get("profile_id"),
-                  "evaluated_at": fleet_profile.get("evaluated_at"),
-                  "all_roles_dynamic": bool(eval_policy.get("all_roles_dynamic", True)),
-                  "dynamic_tunables_enabled": bool(eval_policy.get("dynamic_tunables_enabled", isinstance(fleet_profile.get("runtime_tunables"), dict))),
-                  "native_agent_profiles_configured": sorted(k for k in native_profiles if isinstance(k, str)),
-              },
-              "host": {"platform": sys.platform, "python_version": sys.version.split()[0], "is_wsl": detection.get("is_wsl"),
-                       "wsl_probe": detection.get("wsl_probe"), "toolchain": toolchain},
-              "cross_side_status": cross_side_status,
-              "antigravity": ag, "codex": cx, "claude": cl, "dsh": dsh, "cc_switch": cc,
-              "subscription_candidates": subscription_candidates,
-              "capability_matrix": capability_matrix,
-              "summary": {
-                  "all_aligned": not actions,
-                  "recommended_actions": actions,
-                  "evolution_signals": evolution_signals,
-                  "evaluated_clients": evaluated_clients,
-                  "skipped_clients": skipped_clients,
-              },
-              "adaptive_meta": _build_adaptive_meta_summary(
-                  fleet_profile, ag, cx, cl, repo_root=repo_root, ag_models=ag_models, dsh=dsh,
-              ),
-              "read_errors": active_errors}
-    roots = [(home, "~"), (target_plugin_dir, "<antigravity>"), (codex_root, "<codex>"), (claude_root, "<claude>"),
-             (dsh_root, "<dsh>"), (ccswitch_db.parent, "<ccswitch>"), (repo_root, "<repo>")]
-    if detection.get("is_wsl") and not is_sandbox_run:
-        win_home = _probe_wsl_windows_profile_dir()
-        if win_home is not None:
-            roots.append((win_home, "<home>"))
-    return _audit_redact(report, roots, secrets)
+
+
+def audit_upgrade_status(
+    repo_root: Optional[Path] = None, target_plugin_dir: Optional[Path] = None,
+    codex_root: Optional[Path] = None, claude_root: Optional[Path] = None,
+    ccswitch_db: Optional[Path] = None, *, detection: Optional[Dict[str, Any]] = None,
+    is_sandbox_run: bool = False, app_scope: str = "auto", expect_cc_router: bool = False,
+    dsh_home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """只读本地资产、模型目录和卡片状态；严格零磁盘写入、不刷新目录、不修改配置。"""
+    with _zero_disk_write_audit_scope():
+        explicit = {
+            "antigravity": target_plugin_dir is not None,
+            "codex": codex_root is not None,
+            "claude": claude_root is not None,
+            "cc": ccswitch_db is not None,
+            "dsh": dsh_home is not None,
+        }
+        repo_root = Path(repo_root or Path(__file__).resolve().parent)
+        home = Path.home()
+        target_plugin_dir = Path(target_plugin_dir or home / ".gemini/config/plugins/user-guard").expanduser().absolute()
+        codex_root = Path(codex_root or os.environ.get("CODEX_HOME") or home / ".codex").expanduser().absolute()
+        claude_root = Path(claude_root or os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser().absolute()
+        dsh_root = Path(dsh_home or os.environ.get("DSH_HOME") or home / ".dsh").expanduser().absolute()
+        ccswitch_db = Path(ccswitch_db or home / ".cc-switch/cc-switch.db").expanduser().absolute()
+        detection = detect_installed_apps() if detection is None else detection
+        template = repo_root / "template/user-guard"
+        fleet_profile = _load_fleet_profile(repo_root)
+        ctx = _AuditContext(
+            repo_root=repo_root,
+            template=template,
+            home=home,
+            detection=detection,
+            fleet_profile=fleet_profile,
+            is_sandbox_run=is_sandbox_run,
+        )
+
+        repo_version = ctx.read_json(template / "plugin.json", allow_hardlinks=True).get("version")
+        managed_skill_names = _managed_skill_names(template)
+        ag, gemini_root, ag_models = _audit_antigravity_client(ctx, target_plugin_dir, repo_version)
+        cx, cx_models, codex_latest = _audit_codex_client(ctx, codex_root, managed_skill_names)
+        cl, env, router_drift = _audit_claude_client(ctx, claude_root, managed_skill_names)
+        dsh = _audit_dsh_client(ctx, dsh_root, managed_skill_names)
+
+        active = _resolve_audit_active_clients(
+            app_scope,
+            explicit=explicit,
+            reports={"antigravity": ag, "codex": cx, "claude": cl, "dsh": dsh},
+            dirs={"antigravity": target_plugin_dir, "codex": codex_root, "claude": claude_root, "dsh": dsh_root},
+            is_sandbox_run=is_sandbox_run,
+        )
+        inspect_cc_db = not is_sandbox_run or explicit["cc"]
+        cc, port, uses_local_router, cc_tested_max_schema = _audit_ccswitch_and_router(
+            ctx, cl, env, claude_root, ccswitch_db,
+            cl_active=active["claude"], inspect_cc_db=inspect_cc_db,
+        )
+        subscription_candidates = _evaluate_subscription_candidates(
+            fleet_profile, detection, {"agy": ag, "codex": cx, "claude": cl, "dsh": dsh},
+            {"agy": ag_models, "codex": cx_models}, cc, dsh,
+        )
+        cat_rules = fleet_profile.get("client_catalog_rules", {}) if isinstance(fleet_profile.get("client_catalog_rules"), dict) else {}
+        cl_rules = cat_rules.get("claude", {}) if isinstance(cat_rules.get("claude"), dict) else {}
+        _redact_ccswitch_inventory(cc, cl_rules, port)
+
+        router_active = active["claude"] and bool(
+            expect_cc_router or cl["router"]["installed"] or cl["router"]["config_exists"] or uses_local_router
+        )
+        cc_active = active["claude"] and inspect_cc_db and bool(not is_sandbox_run or ccswitch_db.is_file())
+        capability_matrix, evolution_signals, manifest_failed = _probe_client_capabilities(
+            detection,
+            {
+                "antigravity": ag.get("version"),
+                "codex": cx.get("version"),
+                "claude": cl.get("version"),
+                "dsh": dsh.get("version"),
+            },
+            fleet_profile,
+            repo_root,
+            is_sandbox_run=is_sandbox_run,
+            active_clients=active,
+        )
+        actions, active_errors = _collect_recommended_actions(
+            ctx,
+            active=active,
+            ag=ag, cx=cx, cl=cl, dsh=dsh, cc=cc,
+            codex_latest=codex_latest,
+            router_drift=router_drift,
+            router_active=router_active,
+            cc_active=cc_active,
+            uses_local_router=uses_local_router,
+            cc_tested_max_schema=cc_tested_max_schema,
+            manifest_failed=manifest_failed,
+            roots_by_client={
+                "antigravity": (target_plugin_dir, gemini_root),
+                "codex": (codex_root,),
+                "claude": (claude_root,),
+                "dsh": (dsh_root,),
+            },
+            ccswitch_db=ccswitch_db,
+        )
+        evaluated_clients = [cname for cname in ("antigravity", "codex", "claude", "dsh") if active[cname]]
+        skipped_clients = [cname for cname in ("antigravity", "codex", "claude", "dsh") if not active[cname]]
+        toolchain = _audit_host_toolchain(is_sandbox_run=is_sandbox_run, detection=detection)
+        eval_policy = fleet_profile.get("evaluation_policy") if isinstance(fleet_profile.get("evaluation_policy"), dict) else {}
+        native_profiles = fleet_profile.get("native_agent_profiles") if isinstance(fleet_profile.get("native_agent_profiles"), dict) else {}
+        cross_side_status = _build_cross_side_status(detection, is_sandbox_run=is_sandbox_run)
+
+        report = {
+            "plugin_version": repo_version,
+            "fleet_profile": {
+                "profile_id": fleet_profile.get("profile_id"),
+                "evaluated_at": fleet_profile.get("evaluated_at"),
+                "all_roles_dynamic": bool(eval_policy.get("all_roles_dynamic", True)),
+                "dynamic_tunables_enabled": bool(eval_policy.get("dynamic_tunables_enabled", isinstance(fleet_profile.get("runtime_tunables"), dict))),
+                "native_agent_profiles_configured": sorted(k for k in native_profiles if isinstance(k, str)),
+            },
+            "host": {
+                "platform": sys.platform,
+                "python_version": sys.version.split()[0],
+                "is_wsl": detection.get("is_wsl"),
+                "wsl_probe": detection.get("wsl_probe"),
+                "toolchain": toolchain,
+            },
+            "cross_side_status": cross_side_status,
+            "antigravity": ag,
+            "codex": cx,
+            "claude": cl,
+            "dsh": dsh,
+            "cc_switch": cc,
+            "subscription_candidates": subscription_candidates,
+            "capability_matrix": capability_matrix,
+            "summary": {
+                "all_aligned": not actions,
+                "recommended_actions": actions,
+                "evolution_signals": evolution_signals,
+                "evaluated_clients": evaluated_clients,
+                "skipped_clients": skipped_clients,
+            },
+            "adaptive_meta": _build_adaptive_meta_summary(
+                fleet_profile, ag, cx, cl, repo_root=repo_root, ag_models=ag_models, dsh=dsh,
+            ),
+            "read_errors": active_errors,
+        }
+        roots = [
+            (home, "~"), (target_plugin_dir, "<antigravity>"), (codex_root, "<codex>"),
+            (claude_root, "<claude>"), (dsh_root, "<dsh>"), (ccswitch_db.parent, "<ccswitch>"),
+            (repo_root, "<repo>"),
+        ]
+        if detection.get("is_wsl") and not is_sandbox_run:
+            win_home = _probe_wsl_windows_profile_dir()
+            if win_home is not None:
+                roots.append((win_home, "<home>"))
+        return _audit_redact(report, roots, ctx.secrets)
 
 
 # 八、CLI 参数、预演与主安装流程
@@ -4827,6 +5438,405 @@ def resolve_multi_app_plan(
     if not _confirm_single_app_install(label, " / ".join(missing_labels), interactive, auto_yes, dry_run):
         sys.exit(0)
     return installed
+
+
+@dataclass
+class AntigravitySyncPlan:
+    target_plugin_dir: Path
+    template_dir: Path
+    hooks_bytes: bytes
+    rules_bytes: bytes
+    zotero_change: Optional[FileChange] = None
+    model_changes: List[FileChange] = field(default_factory=list)
+
+
+@dataclass
+class CodexSyncPlan:
+    codex_root: Optional[Path]
+    codex_template_dir: Path
+    template_dir: Path
+    full_sync: bool
+    skill_dirs: List[Path]
+    sync_rules: bool
+    sync_agents: bool
+    hooks_plan: Optional[CodexHooksPlan] = None
+    config_change: Optional[FileChange] = None
+
+
+@dataclass
+class ClaudeSyncPlan:
+    claude_root: Path
+    claude_template_dir: Path
+    template_dir: Path
+    skill_names: List[str]
+    sync_skills: bool
+    sync_rules: bool
+    sync_agents: bool
+    sync_hooks: bool
+    with_cc_router: bool
+    settings_plan: CodexHooksPlan
+
+
+@dataclass
+class DshSyncPlan:
+    dsh_root: Path
+    template_dir: Path
+    skill_names: List[str]
+    sync_rules: bool
+    sync_skills: bool
+
+
+@dataclass
+class InstallPlan:
+    """声明式四客户端同步计划：先完成全部只读预检与内存合并，再按安全事务序统一下发。"""
+
+    repo_root: Path
+    template_dir: Path
+    py_cmd: Optional[str]
+    antigravity: Optional[AntigravitySyncPlan] = None
+    codex: Optional[CodexSyncPlan] = None
+    claude: Optional[ClaudeSyncPlan] = None
+    dsh: Optional[DshSyncPlan] = None
+    retire_ccswitch: bool = False
+    ccswitch_db: Optional[Path] = None
+    purge_ccswitch_legacy: bool = False
+    ccswitch_admin: Optional[ModuleType] = None
+    ccswitch_sandbox_skipped: bool = False
+    notices: List[str] = field(default_factory=list)
+
+
+class ClientSyncAdapter:
+    """四端同步适配器簇：统一驱动 --dry-run 预演与正式原子落盘。"""
+
+    @staticmethod
+    def apply_antigravity(plan: AntigravitySyncPlan, *, dry_run: bool) -> None:
+        mirror_sync_plugin(
+            plan.template_dir, plan.target_plugin_dir, dry_run=dry_run,
+            hooks_bytes=plan.hooks_bytes, rules_bytes=plan.rules_bytes,
+        )
+        _apply_file_change(plan.zotero_change, dry_run)
+        for change in plan.model_changes:
+            _apply_file_change(change, dry_run)
+
+    @staticmethod
+    def apply_codex(plan: CodexSyncPlan, *, dry_run: bool) -> None:
+        for skill_dst in plan.skill_dirs:
+            mirror_sync_plugin(plan.template_dir / "skills" / skill_dst.name, skill_dst, dry_run=dry_run)
+        if plan.skill_dirs:
+            _clean_retired_upstream_skills(plan.skill_dirs[0].parent, dry_run=dry_run)
+        if plan.full_sync and plan.codex_root is not None:
+            if not dry_run:
+                plan.codex_root.mkdir(parents=True, exist_ok=True)
+            if plan.sync_rules:
+                _sync_codex_global_rules(plan.template_dir / "rules" / "AGENTS.md", plan.codex_root, dry_run=dry_run)
+            if plan.sync_agents:
+                _sync_codex_agents(plan.codex_template_dir, plan.codex_root, dry_run=dry_run)
+            if plan.hooks_plan is not None:
+                _sync_codex_hooks(plan.template_dir / "hooks", plan.codex_root, plan.hooks_plan, dry_run=dry_run)
+            _apply_file_change(plan.config_change, dry_run)
+
+    @staticmethod
+    def apply_claude(plan: ClaudeSyncPlan, *, dry_run: bool) -> None:
+        if plan.sync_skills:
+            for name in plan.skill_names:
+                mirror_sync_plugin(plan.template_dir / "skills" / name, plan.claude_root / "skills" / name, dry_run=dry_run)
+            _clean_retired_upstream_skills(plan.claude_root / "skills", dry_run=dry_run)
+        if plan.sync_rules:
+            _sync_claude_global_rules(plan.template_dir / "rules/AGENTS.md", plan.claude_root, dry_run)
+        if plan.sync_agents:
+            _sync_claude_agents(plan.claude_template_dir, plan.claude_root, dry_run)
+        if plan.sync_hooks:
+            _sync_claude_hooks(plan.template_dir / "hooks", plan.claude_root, plan.settings_plan, dry_run)
+            admin_target = plan.claude_root / "hooks/ccswitch_admin.py"
+            admin_original = _read_optional_bytes(admin_target)
+            admin_content = (plan.claude_template_dir / "router/ccswitch_admin.py").read_bytes()
+            if admin_original != admin_content:
+                _apply_file_change(FileChange(admin_target, admin_original, admin_content), dry_run)
+        else:
+            _apply_file_change(plan.settings_plan.change, dry_run)
+        if plan.with_cc_router:
+            _sync_cc_router(plan.claude_template_dir / "router", plan.claude_root, dry_run)
+
+    @staticmethod
+    def apply_dsh(plan: DshSyncPlan, *, dry_run: bool) -> None:
+        if plan.sync_rules:
+            _sync_global_rules(
+                plan.template_dir / "rules/AGENTS.md", plan.dsh_root / "AGENTS.md",
+                "DeepSeek Harness", dry_run, client="dsh",
+            )
+        if plan.sync_skills:
+            for name in plan.skill_names:
+                mirror_sync_plugin(plan.template_dir / "skills" / name, plan.dsh_root / "skills" / name, dry_run=dry_run)
+            _clean_retired_upstream_skills(plan.dsh_root / "skills", dry_run=dry_run)
+
+    @classmethod
+    def execute(cls, plan: InstallPlan, *, dry_run: bool) -> None:
+        if plan.antigravity is not None:
+            cls.apply_antigravity(plan.antigravity, dry_run=dry_run)
+        if plan.codex is not None:
+            cls.apply_codex(plan.codex, dry_run=dry_run)
+        if plan.claude is not None:
+            cls.apply_claude(plan.claude, dry_run=dry_run)
+        if plan.dsh is not None:
+            cls.apply_dsh(plan.dsh, dry_run=dry_run)
+        if plan.retire_ccswitch and plan.ccswitch_admin is not None and plan.ccswitch_db is not None:
+            result = plan.ccswitch_admin.retire_prompts_and_skills(
+                plan.ccswitch_db, purge=plan.purge_ccswitch_legacy, dry_run=dry_run,
+            )
+            if plan.purge_ccswitch_legacy:
+                print(
+                    f"[*] CC Switch 退役资产清理: 提示词 {result['purged_prompts']} 条, "
+                    f"技能 {result['purged_skills']} 条, 归档目录 {result['archived_skills_dir']}; 备份: {result['backup']}"
+                )
+            else:
+                print(
+                    f"[*] CC Switch 提示词/技能禁用: 提示词 {len(result['disabled_prompts'])} 条, "
+                    f"技能 {len(result['disabled_skills'])} 条; 备份: {result['backup']}"
+                )
+        elif plan.ccswitch_sandbox_skipped:
+            print("[*] 沙箱未显式指定 --ccswitch-db，跳过宿主提示词与技能数据库。")
+
+
+def build_install_plan(
+    *,
+    repo_root: Path,
+    args: argparse.Namespace,
+    install_ag: bool,
+    install_cx: bool,
+    install_cl: bool,
+    install_dsh: bool,
+    is_sandbox_run: bool,
+    zotero_exe: Optional[str],
+) -> InstallPlan:
+    """集中完成路径边界校验、模板校验、配置内存规划与 CC-Switch schema 预检，构建声明式 InstallPlan。"""
+    template_dir = repo_root / "template" / "user-guard"
+    codex_template_dir = repo_root / "template" / "codex"
+    claude_template_dir = repo_root / "template" / "claude"
+
+    default_config_root = Path.home() / ".gemini" / "config"
+    configured_codex_env = os.environ.get("CODEX_HOME", "").strip()
+    default_codex_root = Path(configured_codex_env).expanduser() if configured_codex_env else (Path.home() / ".codex")
+    default_claude_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    default_dsh_root = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh").expanduser()
+
+    claude_root = (Path(args.claude_home).expanduser().absolute() if args.claude_home else default_claude_root.absolute()) if install_cl else None
+    dsh_root = (Path(args.dsh_home).expanduser().absolute() if args.dsh_home else default_dsh_root.absolute()) if install_dsh else None
+    ccswitch_db = Path(args.ccswitch_db).expanduser().absolute() if args.ccswitch_db else Path.home() / ".cc-switch/cc-switch.db"
+    retire_ccswitch = (args.disable_ccswitch_prompts or args.purge_ccswitch_legacy) and (not is_sandbox_run or bool(args.ccswitch_db))
+
+    target_plugin_dir: Optional[Path] = None
+    if install_ag:
+        target_plugin_dir = Path(args.target_dir).expanduser().absolute() if args.target_dir else (default_config_root / "plugins" / "user-guard")
+
+    skill_names = _managed_skill_names(template_dir)
+    codex_root: Optional[Path] = None
+    full_codex_sync = False
+    codex_skill_dirs: List[Path] = []
+    if install_cx:
+        if args.codex_skills_dir and not args.codex_home:
+            full_codex_sync = False
+            codex_skill_dirs = [
+                path for name in skill_names
+                if (path := codex_skill_target(args.codex_skills_dir, False, args.no_codex_skill, name)) is not None
+            ]
+        else:
+            full_codex_sync = True
+            codex_root = Path(args.codex_home).expanduser().absolute() if args.codex_home else default_codex_root.absolute()
+            if not args.no_codex_skill:
+                codex_skill_dirs = [codex_root / "skills" / name for name in skill_names]
+
+    def _paths_overlap(left_path: Path, right_path: Path) -> bool:
+        lp, rp = left_path.resolve(), right_path.resolve()
+        return lp == rp or lp in rp.parents or rp in lp.parents
+
+    def _validate_skill_targets(skill_paths: List[Path]) -> List[Path]:
+        validated: List[Path] = []
+        for dst in skill_paths:
+            checked = validate_install_target(dst, repo_root)
+            _validate_mirror(template_dir / "skills" / checked.name, checked)
+            validated.append(checked)
+        for skills_root in sorted({dst.parent for dst in validated}):
+            for retired_name in sorted(UPSTREAM_ONLY_SKILLS):
+                retired_dir = skills_root / retired_name
+                if _is_link_or_junction(retired_dir):
+                    raise ValueError(f"拒绝通过符号链接或目录联接处理旧技能目录: {retired_dir}")
+                if retired_dir.exists() and retired_dir.is_dir():
+                    _validate_path(retired_dir, directory=True)
+                    _validate_tree_links(retired_dir)
+        return validated
+
+    agy_config_root = None
+    if target_plugin_dir is not None:
+        target_plugin_dir = validate_install_target(target_plugin_dir, repo_root)
+        _validate_mirror(template_dir, target_plugin_dir)
+        standard_layout = target_plugin_dir == target_plugin_dir.parent.parent / "plugins" / "user-guard"
+        if zotero_exe and not standard_layout:
+            raise ValueError("为反重力配置 Zotero MCP 时，--target-dir 必须为 <配置目录>/plugins/user-guard。")
+        if standard_layout and not args.no_zotero:
+            config_root = target_plugin_dir.parent.parent
+            if zotero_exe:
+                user_root = Path.home().resolve()
+                unsafe_roots = {user_root, *user_root.parents, repo_root, *repo_root.parents}
+                if config_root in unsafe_roots or repo_root in config_root.parents:
+                    raise ValueError(f"反重力 Zotero MCP 配置目录需独立于源码仓库和系统根目录: {config_root}")
+            agy_config_root = config_root
+
+    default_plugin_root = default_config_root / "plugins" / "user-guard"
+    if target_plugin_dir is not None and any(
+        _paths_overlap(target_plugin_dir, other)
+        for other in (default_codex_root, Path.home() / ".codex", default_claude_root, default_dsh_root)
+    ):
+        raise ValueError("反重力插件目录不能与其他客户端配置目录相互包含")
+    if codex_root is not None:
+        codex_root = validate_codex_home_target(codex_root, repo_root)
+        if any(_paths_overlap(codex_root, other) for other in (default_plugin_root, default_claude_root, default_dsh_root)):
+            raise ValueError("Codex 目录不能与其他客户端配置目录相互包含")
+        if not args.no_codex_skill:
+            codex_skill_dirs = [codex_root / "skills" / name for name in skill_names]
+    if codex_skill_dirs:
+        codex_skill_dirs = _validate_skill_targets(codex_skill_dirs)
+    if claude_root is not None:
+        claude_root = validate_codex_home_target(claude_root, repo_root, label="Claude")
+        if any(_paths_overlap(claude_root, other) for other in (default_plugin_root, default_codex_root, default_dsh_root)):
+            raise ValueError("Claude 目录不能与其他客户端配置目录相互包含")
+        if not args.no_claude_skill:
+            _validate_skill_targets([claude_root / "skills" / name for name in skill_names])
+    if dsh_root is not None:
+        dsh_root = validate_codex_home_target(dsh_root, repo_root, label="DSH")
+        if any(_paths_overlap(dsh_root, other) for other in (default_plugin_root, default_codex_root, default_claude_root)):
+            raise ValueError("DSH 目录不能与其他客户端配置目录相互包含")
+        if not args.no_dsh_rules:
+            _decode_utf8(dsh_root / "AGENTS.md", _read_optional_bytes(dsh_root / "AGENTS.md") or b"")
+        if not args.no_dsh_skill:
+            _validate_skill_targets([dsh_root / "skills" / name for name in skill_names])
+
+    targets = [*(path for path in (target_plugin_dir, codex_root, claude_root, dsh_root) if path is not None), *codex_skill_dirs]
+    for index, left in enumerate(targets):
+        for right in targets[index + 1:]:
+            if left == codex_root and right in codex_skill_dirs:
+                continue  # Codex 自带的托管技能目录是明确约定的从属资产。
+            if left == right or left in right.parents or right in left.parents:
+                raise ValueError("不同客户端的安装目标不能相互包含")
+
+    agy_zotero_change = None
+    if agy_config_root is not None:
+        mcp_path = agy_config_root / "mcp_config.json"
+        if mcp_path in {codex_root, *codex_skill_dirs}:
+            raise ValueError(f"反重力 Zotero 配置文件与 Codex 目标目录冲突: {mcp_path}")
+        agy_zotero_change = _plan_user_zotero(agy_config_root, zotero_exe)
+
+    py_cmd = None
+    if target_plugin_dir is not None or (codex_root is not None and not args.no_codex_hooks) or (claude_root is not None and not args.no_claude_hooks):
+        py_cmd = detect_hook_python_command(antigravity=target_plugin_dir is not None)
+
+    install_notices: List[str] = []
+    agy_plan: Optional[AntigravitySyncPlan] = None
+    if target_plugin_dir is not None:
+        agy_hooks = _agy_hooks_bytes((template_dir / "hooks.json").read_bytes(), py_cmd or "")
+        raw_agy_rules = _decode_utf8(
+            template_dir / "rules" / "AGENTS.md",
+            (template_dir / "rules" / "AGENTS.md").read_bytes(),
+        )
+        agy_rules_bytes = render_rules_for_client(raw_agy_rules, "antigravity").encode("utf-8")
+        agy_model_changes: List[FileChange] = []
+        if target_plugin_dir == (default_config_root / "plugins" / "user-guard").resolve() and not args.no_model_config:
+            agy_model_changes = _plan_agy_model(
+                default_config_root.parent, dry_run=args.dry_run, overwrite=args.sync_model_defaults,
+                repo_root=repo_root,
+            )
+        agy_plan = AntigravitySyncPlan(
+            target_plugin_dir=target_plugin_dir,
+            template_dir=template_dir,
+            hooks_bytes=agy_hooks,
+            rules_bytes=agy_rules_bytes,
+            zotero_change=agy_zotero_change,
+            model_changes=agy_model_changes,
+        )
+
+    codex_plan: Optional[CodexSyncPlan] = None
+    if install_cx:
+        codex_config_change = None
+        codex_hooks_plan = None
+        if codex_root is not None:
+            _validate_path(codex_root / "config.toml", directory=False)
+            codex_config_change = _plan_codex_config(
+                codex_root, include_sandbox=not args.no_sandbox_config, include_model=not args.no_model_config,
+                overwrite_model=args.sync_model_defaults, zotero_exe=zotero_exe, repo_root=repo_root,
+                notices=install_notices,
+            )
+            if not args.no_codex_hooks:
+                codex_hooks_plan = _plan_codex_hooks(
+                    codex_root / "hooks.json", codex_template_dir / "hooks.json", py_cmd or "",
+                    args.codex_handoff_mode, args.codex_handoff_compactions, repo_root=repo_root,
+                    config_bytes=codex_config_change.content if codex_config_change is not None else None,
+                )
+            _validate_codex_assets(codex_root, codex_template_dir, args, codex_hooks_plan)
+        codex_plan = CodexSyncPlan(
+            codex_root=codex_root,
+            codex_template_dir=codex_template_dir,
+            template_dir=template_dir,
+            full_sync=full_codex_sync,
+            skill_dirs=codex_skill_dirs,
+            sync_rules=not args.no_codex_rules,
+            sync_agents=not args.no_codex_agents,
+            hooks_plan=codex_hooks_plan,
+            config_change=codex_config_change,
+        )
+
+    claude_plan: Optional[ClaudeSyncPlan] = None
+    if claude_root is not None:
+        claude_settings_plan = _plan_claude_settings(
+            claude_root / "settings.json", claude_template_dir / "hooks.json", py_cmd or "", args.claude_handoff_mode,
+            args.claude_handoff_compactions, include_hooks=not args.no_claude_hooks,
+            include_model=not args.no_model_config, overwrite_model=args.sync_model_defaults,
+            repo_root=repo_root,
+        )
+        _validate_claude_assets(repo_root, claude_root, args)
+        claude_plan = ClaudeSyncPlan(
+            claude_root=claude_root,
+            claude_template_dir=claude_template_dir,
+            template_dir=template_dir,
+            skill_names=skill_names,
+            sync_skills=not args.no_claude_skill,
+            sync_rules=not args.no_claude_rules,
+            sync_agents=not args.no_claude_agents,
+            sync_hooks=not args.no_claude_hooks,
+            with_cc_router=bool(args.with_cc_router),
+            settings_plan=claude_settings_plan,
+        )
+
+    dsh_plan: Optional[DshSyncPlan] = None
+    if dsh_root is not None:
+        dsh_plan = DshSyncPlan(
+            dsh_root=dsh_root,
+            template_dir=template_dir,
+            skill_names=skill_names,
+            sync_rules=not args.no_dsh_rules,
+            sync_skills=not args.no_dsh_skill,
+        )
+
+    ccswitch_admin = None
+    if retire_ccswitch:
+        _validate_path(ccswitch_db, directory=False)
+        ccswitch_admin = _load_ccswitch_admin(repo_root)
+        # 先只读验证 schema，再写入客户端资产；预演不备份、不改库。
+        ccswitch_admin.retire_prompts_and_skills(ccswitch_db, purge=args.purge_ccswitch_legacy, dry_run=True)
+
+    return InstallPlan(
+        repo_root=repo_root,
+        template_dir=template_dir,
+        py_cmd=py_cmd,
+        antigravity=agy_plan,
+        codex=codex_plan,
+        claude=claude_plan,
+        dsh=dsh_plan,
+        retire_ccswitch=retire_ccswitch,
+        ccswitch_db=ccswitch_db if retire_ccswitch else None,
+        purge_ccswitch_legacy=bool(args.purge_ccswitch_legacy),
+        ccswitch_admin=ccswitch_admin,
+        ccswitch_sandbox_skipped=bool((args.disable_ccswitch_prompts or args.purge_ccswitch_legacy) and not retire_ccswitch),
+        notices=install_notices,
+    )
 
 
 def main() -> None:
@@ -4980,43 +5990,8 @@ def main() -> None:
             detection=detection, interactive=is_interactive, auto_yes=args.yes, dry_run=args.dry_run,
         )
 
-    default_config_root = Path.home() / ".gemini" / "config"
-    configured_codex_env = os.environ.get("CODEX_HOME", "").strip()
-    default_codex_root = Path(configured_codex_env).expanduser() if configured_codex_env else (Path.home() / ".codex")
-    default_claude_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
-    claude_root = Path(args.claude_home).expanduser().absolute() if args.claude_home else default_claude_root.absolute()
-    claude_root = claude_root if install_cl else None
-    dsh_root = (Path(args.dsh_home).expanduser().absolute() if args.dsh_home else default_dsh_root.absolute()) if install_dsh else None
-    ccswitch_db = Path(args.ccswitch_db).expanduser().absolute() if args.ccswitch_db else Path.home() / ".cc-switch/cc-switch.db"
-    retire_ccswitch = (args.disable_ccswitch_prompts or args.purge_ccswitch_legacy) and (not is_sandbox_run or bool(args.ccswitch_db))
     if args.with_cc_router and not install_cl:
         parser.error("--with-cc-router 需要选择 Claude 安装")
-
-    target_plugin_dir: Optional[Path] = None
-    if install_ag:
-        if args.target_dir:
-            target_plugin_dir = Path(args.target_dir).expanduser().absolute()
-        else:
-            target_plugin_dir = default_config_root / "plugins" / "user-guard"
-
-    skill_names = _managed_skill_names(template_dir)
-    codex_root: Optional[Path] = None
-    full_codex_sync = False
-    codex_skill_dirs: List[Path] = []
-
-    if install_cx:
-        if args.codex_skills_dir and not args.codex_home:
-            # 兼容仅指定 --codex-skills-dir 的轻量技能隔离同步模式
-            full_codex_sync = False
-            codex_skill_dirs = [
-                path for name in skill_names
-                if (path := codex_skill_target(args.codex_skills_dir, False, args.no_codex_skill, name)) is not None
-            ]
-        else:
-            full_codex_sync = True
-            codex_root = Path(args.codex_home).expanduser().absolute() if args.codex_home else default_codex_root.absolute()
-            if not args.no_codex_skill:
-                codex_skill_dirs = [codex_root / "skills" / name for name in skill_names]
 
     zotero_exe: Optional[str] = None
     if not args.no_zotero and (not is_sandbox_run or args.zotero_cmd):
@@ -5029,144 +6004,39 @@ def main() -> None:
         if not zotero_exe:
             print("[*] 未在本机检测到 zotero-mcp 可执行文件。")
 
-    codex_hooks_plan = None
-    codex_config_change = None
-    agy_hooks = None
-    agy_zotero_change = None
-    agy_model_changes: List[FileChange] = []
-    py_cmd = None
-    claude_settings_plan = None
-    ccswitch_admin = None
     try:
-        agy_config_root = None
-        if target_plugin_dir is not None:
-            target_plugin_dir = validate_install_target(target_plugin_dir, repo_root)
-            _validate_mirror(template_dir, target_plugin_dir)
-            standard_layout = target_plugin_dir == target_plugin_dir.parent.parent / "plugins" / "user-guard"
-            if zotero_exe and not standard_layout:
-                raise ValueError("为反重力配置 Zotero MCP 时，--target-dir 必须为 <配置目录>/plugins/user-guard。")
-            if standard_layout and not args.no_zotero:
-                config_root = target_plugin_dir.parent.parent
-                if zotero_exe:
-                    user_root = Path.home().resolve()
-                    unsafe_roots = {user_root, *user_root.parents, repo_root, *repo_root.parents}
-                    if config_root in unsafe_roots or repo_root in config_root.parents:
-                        raise ValueError(f"反重力 Zotero MCP 配置目录需独立于源码仓库和系统根目录: {config_root}")
-                agy_config_root = config_root
-        def _paths_overlap(left_path: Path, right_path: Path) -> bool:
-            lp, rp = left_path.resolve(), right_path.resolve()
-            return lp == rp or lp in rp.parents or rp in lp.parents
-
-        def _validate_skill_targets(skill_paths: List[Path]) -> List[Path]:
-            validated: List[Path] = []
-            for dst in skill_paths:
-                checked = validate_install_target(dst, repo_root)
-                _validate_mirror(template_dir / "skills" / checked.name, checked)
-                validated.append(checked)
-            for skills_root in sorted({dst.parent for dst in validated}):
-                for retired_name in sorted(UPSTREAM_ONLY_SKILLS):
-                    retired_dir = skills_root / retired_name
-                    if _is_link_or_junction(retired_dir):
-                        raise ValueError(f"拒绝通过符号链接或目录联接处理旧技能目录: {retired_dir}")
-                    if retired_dir.exists() and retired_dir.is_dir():
-                        _validate_path(retired_dir, directory=True)
-                        _validate_tree_links(retired_dir)
-            return validated
-
-        default_plugin_root = default_config_root / "plugins" / "user-guard"
-        if target_plugin_dir is not None and any(
-            _paths_overlap(target_plugin_dir, other)
-            for other in (default_codex_root, Path.home() / ".codex", default_claude_root, default_dsh_root)
-        ):
-            raise ValueError("反重力插件目录不能与其他客户端配置目录相互包含")
-        if codex_root is not None:
-            codex_root = validate_codex_home_target(codex_root, repo_root)
-            if any(_paths_overlap(codex_root, other) for other in (default_plugin_root, default_claude_root, default_dsh_root)):
-                raise ValueError("Codex 目录不能与其他客户端配置目录相互包含")
-            if not args.no_codex_skill:
-                codex_skill_dirs = [codex_root / "skills" / name for name in skill_names]
-        if codex_skill_dirs:
-            codex_skill_dirs = _validate_skill_targets(codex_skill_dirs)
-        if claude_root is not None:
-            claude_root = validate_codex_home_target(claude_root, repo_root, label="Claude")
-            if any(_paths_overlap(claude_root, other) for other in (default_plugin_root, default_codex_root, default_dsh_root)):
-                raise ValueError("Claude 目录不能与其他客户端配置目录相互包含")
-            if not args.no_claude_skill:
-                _validate_skill_targets([claude_root / "skills" / name for name in skill_names])
-        if dsh_root is not None:
-            dsh_root = validate_codex_home_target(dsh_root, repo_root, label="DSH")
-            if any(_paths_overlap(dsh_root, other) for other in (default_plugin_root, default_codex_root, default_claude_root)):
-                raise ValueError("DSH 目录不能与其他客户端配置目录相互包含")
-            if not args.no_dsh_rules:
-                _decode_utf8(dsh_root / "AGENTS.md", _read_optional_bytes(dsh_root / "AGENTS.md") or b"")
-            if not args.no_dsh_skill:
-                _validate_skill_targets([dsh_root / "skills" / name for name in skill_names])
-        targets = [*(path for path in (target_plugin_dir, codex_root, claude_root, dsh_root) if path is not None), *codex_skill_dirs]
-        for index, left in enumerate(targets):
-            for right in targets[index + 1:]:
-                if left == codex_root and right in codex_skill_dirs:
-                    continue  # Codex 自带的托管技能目录是明确约定的从属资产。
-                if left == right or left in right.parents or right in left.parents:
-                    raise ValueError("不同客户端的安装目标不能相互包含")
-        if agy_config_root is not None:
-            mcp_path = agy_config_root / "mcp_config.json"
-            if mcp_path in {codex_root, *codex_skill_dirs}:
-                raise ValueError(f"反重力 Zotero 配置文件与 Codex 目标目录冲突: {mcp_path}")
-            agy_zotero_change = _plan_user_zotero(agy_config_root, zotero_exe)
-        if target_plugin_dir is not None or (codex_root is not None and not args.no_codex_hooks) or (claude_root is not None and not args.no_claude_hooks):
-            py_cmd = detect_hook_python_command(antigravity=target_plugin_dir is not None)
-        agy_rules_bytes = None
-        if target_plugin_dir is not None:
-            agy_hooks = _agy_hooks_bytes((template_dir / "hooks.json").read_bytes(), py_cmd)
-            raw_agy_rules = _decode_utf8(
-                template_dir / "rules" / "AGENTS.md",
-                (template_dir / "rules" / "AGENTS.md").read_bytes(),
-            )
-            agy_rules_bytes = render_rules_for_client(raw_agy_rules, "antigravity").encode("utf-8")
-        install_notices: List[str] = []
-        if codex_root is not None:
-            _validate_path(codex_root / "config.toml", directory=False)
-            codex_config_change = _plan_codex_config(
-                codex_root, include_sandbox=not args.no_sandbox_config, include_model=not args.no_model_config,
-                overwrite_model=args.sync_model_defaults, zotero_exe=zotero_exe, repo_root=repo_root,
-                notices=install_notices,
-            )
-            if not args.no_codex_hooks:
-                codex_hooks_plan = _plan_codex_hooks(
-                    codex_root / "hooks.json", codex_template_dir / "hooks.json", py_cmd,
-                    args.codex_handoff_mode, args.codex_handoff_compactions, repo_root=repo_root,
-                    config_bytes=codex_config_change.content if codex_config_change is not None else None,
-                )
-            _validate_codex_assets(codex_root, codex_template_dir, args, codex_hooks_plan)
-        if claude_root is not None:
-            claude_settings_plan = _plan_claude_settings(
-                claude_root / "settings.json", claude_template_dir / "hooks.json", py_cmd or "", args.claude_handoff_mode,
-                args.claude_handoff_compactions, include_hooks=not args.no_claude_hooks,
-                include_model=not args.no_model_config, overwrite_model=args.sync_model_defaults,
-                repo_root=repo_root,
-            )
-            _validate_claude_assets(repo_root, claude_root, args)
-        if retire_ccswitch:
-            _validate_path(ccswitch_db, directory=False)
-            ccswitch_admin = _load_ccswitch_admin(repo_root)
-            # 先只读验证 schema，再写入客户端资产；预演不备份、不改库。
-            ccswitch_admin.retire_prompts_and_skills(ccswitch_db, purge=args.purge_ccswitch_legacy, dry_run=True)
-        if target_plugin_dir == (default_config_root / "plugins" / "user-guard").resolve() and not args.no_model_config:
-            agy_model_changes = _plan_agy_model(
-                default_config_root.parent, dry_run=args.dry_run, overwrite=args.sync_model_defaults,
-                repo_root=repo_root,
-            )
+        plan = build_install_plan(
+            repo_root=repo_root,
+            args=args,
+            install_ag=install_ag,
+            install_cx=install_cx,
+            install_cl=install_cl,
+            install_dsh=install_dsh,
+            is_sandbox_run=is_sandbox_run,
+            zotero_exe=zotero_exe,
+        )
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
-    mode_desc = " + ".join(name for name, enabled in (("反重力", install_ag), ("Codex", install_cx), ("Claude Code", install_cl), ("DeepSeek Harness", install_dsh)) if enabled)
+
+    target_plugin_dir = plan.antigravity.target_plugin_dir if plan.antigravity is not None else None
+    codex_root = plan.codex.codex_root if plan.codex is not None else None
+    codex_skill_dirs = plan.codex.skill_dirs if plan.codex is not None else []
+    claude_root = plan.claude.claude_root if plan.claude is not None else None
+    dsh_root = plan.dsh.dsh_root if plan.dsh is not None else None
+    install_notices = plan.notices
+    mode_desc = " + ".join(
+        name for name, enabled in (
+            ("反重力", install_ag), ("Codex", install_cx), ("Claude Code", install_cl), ("DeepSeek Harness", install_dsh),
+        ) if enabled
+    )
 
     print("=" * 80)
     print("  Antigravity、Codex、Claude Code 与 DeepSeek Harness 统一工作流安装程序")
     print("=" * 80)
     print(f"[*] 仓库根目录   : {repo_root}")
     print(f"[*] 部署目标模式 : {mode_desc}")
-    if py_cmd is not None:
-        print(f"[*] 钩子运行命令 : {py_cmd}")
+    if plan.py_cmd is not None:
+        print(f"[*] 钩子运行命令 : {plan.py_cmd}")
     if target_plugin_dir is not None:
         print(f"[*] 反重力插件路径: {target_plugin_dir}")
     if codex_root is not None:
@@ -5180,75 +6050,7 @@ def main() -> None:
     print("-" * 80)
 
     try:
-        # 部署反重力侧。
-        if target_plugin_dir is not None:
-            mirror_sync_plugin(
-                template_dir, target_plugin_dir, dry_run=args.dry_run,
-                hooks_bytes=agy_hooks, rules_bytes=agy_rules_bytes,
-            )
-            _apply_file_change(agy_zotero_change, args.dry_run)
-            for change in agy_model_changes:
-                _apply_file_change(change, args.dry_run)
-
-        # 部署 Codex 侧。
-        if install_cx:
-            for skill_dst in codex_skill_dirs:
-                mirror_sync_plugin(template_dir / "skills" / skill_dst.name, skill_dst, dry_run=args.dry_run)
-            if codex_skill_dirs:
-                _clean_retired_upstream_skills(codex_skill_dirs[0].parent, dry_run=args.dry_run)
-            if full_codex_sync and codex_root is not None:
-                if not args.dry_run:
-                    codex_root.mkdir(parents=True, exist_ok=True)
-                if not args.no_codex_rules:
-                    _sync_codex_global_rules(template_dir / "rules" / "AGENTS.md", codex_root, dry_run=args.dry_run)
-                if not args.no_codex_agents:
-                    _sync_codex_agents(codex_template_dir, codex_root, dry_run=args.dry_run)
-                if codex_hooks_plan is not None:
-                    _sync_codex_hooks(template_dir / "hooks", codex_root, codex_hooks_plan, dry_run=args.dry_run)
-                _apply_file_change(codex_config_change, args.dry_run)
-        if claude_root is not None:
-            if not args.no_claude_skill:
-                for name in skill_names:
-                    mirror_sync_plugin(template_dir / "skills" / name, claude_root / "skills" / name, dry_run=args.dry_run)
-                _clean_retired_upstream_skills(claude_root / "skills", dry_run=args.dry_run)
-            if not args.no_claude_rules:
-                _sync_claude_global_rules(template_dir / "rules/AGENTS.md", claude_root, args.dry_run)
-            if not args.no_claude_agents:
-                _sync_claude_agents(claude_template_dir, claude_root, args.dry_run)
-            if not args.no_claude_hooks:
-                _sync_claude_hooks(template_dir / "hooks", claude_root, claude_settings_plan, args.dry_run)
-                admin_target = claude_root / "hooks/ccswitch_admin.py"
-                admin_original = _read_optional_bytes(admin_target)
-                admin_content = (claude_template_dir / "router/ccswitch_admin.py").read_bytes()
-                if admin_original != admin_content:
-                    _apply_file_change(FileChange(admin_target, admin_original, admin_content), args.dry_run)
-            else:
-                _apply_file_change(claude_settings_plan.change, args.dry_run)
-            if args.with_cc_router:
-                _sync_cc_router(claude_template_dir / "router", claude_root, args.dry_run)
-        if dsh_root is not None:
-            if not args.no_dsh_rules:
-                _sync_global_rules(template_dir / "rules/AGENTS.md", dsh_root / "AGENTS.md", "DeepSeek Harness", args.dry_run, client="dsh")
-            if not args.no_dsh_skill:
-                for name in skill_names:
-                    mirror_sync_plugin(template_dir / "skills" / name, dsh_root / "skills" / name, dry_run=args.dry_run)
-                _clean_retired_upstream_skills(dsh_root / "skills", dry_run=args.dry_run)
-        if retire_ccswitch:
-            result = ccswitch_admin.retire_prompts_and_skills(
-                ccswitch_db, purge=args.purge_ccswitch_legacy, dry_run=args.dry_run
-            )
-            if args.purge_ccswitch_legacy:
-                print(
-                    f"[*] CC Switch 退役资产清理: 提示词 {result['purged_prompts']} 条, "
-                    f"技能 {result['purged_skills']} 条, 归档目录 {result['archived_skills_dir']}; 备份: {result['backup']}"
-                )
-            else:
-                print(
-                    f"[*] CC Switch 提示词/技能禁用: 提示词 {len(result['disabled_prompts'])} 条, "
-                    f"技能 {len(result['disabled_skills'])} 条; 备份: {result['backup']}"
-                )
-        elif args.disable_ccswitch_prompts or args.purge_ccswitch_legacy:
-            print("[*] 沙箱未显式指定 --ccswitch-db，跳过宿主提示词与技能数据库。")
+        ClientSyncAdapter.execute(plan, dry_run=args.dry_run)
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"[!] 配置同步失败: {exc}", file=sys.stderr)
         sys.exit(1)

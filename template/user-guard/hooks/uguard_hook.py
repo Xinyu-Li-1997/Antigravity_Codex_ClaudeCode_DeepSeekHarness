@@ -24,6 +24,13 @@ HOOKS_DIR = Path(__file__).resolve().parent
 if str(HOOKS_DIR) not in sys.path:
     sys.path.insert(0, str(HOOKS_DIR))
 
+from _lib.hook_io import (  # noqa: E402
+    load_handoff_policy_override as _load_handoff_policy_override,
+    peek_hook_cli_flags as _peek_hook_cli_flags,
+    pre_tool_failure,
+    read_tool_hook_payload,
+    timeout_fallback_stdout as _timeout_fallback_stdout,
+)
 from _lib.process_guard import install_hook_self_guard  # noqa: E402
 import user_words  # noqa: E402
 
@@ -36,53 +43,6 @@ def _default_native_dirs(client: str, state_dir_arg: str, log_dir_arg: str) -> T
     state_dir = Path(state_dir_arg).expanduser() if state_dir_arg else (home / "hooks" / "state")
     log_dir = Path(log_dir_arg).expanduser() if log_dir_arg else (home / "hooks" / "logs")
     return state_dir, log_dir
-
-
-def pre_tool_failure(client: str, reason: str) -> Dict[str, Any]:
-    if client == "antigravity":
-        return {"decision": "deny", "reason": reason}
-    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                   "permissionDecisionReason": reason}}
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"无效的 JSON 数值 {value}")
-
-
-def read_tool_hook_payload() -> Dict[str, Any]:
-    """PreToolUse 按 UTF-8 字节限制请求体，避免超限或空白输入进入工具门禁。"""
-    limit = 8 * 1024 * 1024
-    stream = getattr(sys.stdin, "buffer", sys.stdin)
-    raw = stream.read(limit + 1) if not sys.stdin.isatty() else b""
-    if isinstance(raw, str):
-        raw = raw.encode("utf-8")
-    if len(raw) > limit:
-        raise ValueError("钩子输入超过 8 MiB 上限")
-    try:
-        payload = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant)
-    except RecursionError as exc:
-        raise ValueError("钩子输入嵌套过深") from exc
-    if not isinstance(payload, dict):
-        raise ValueError("钩子输入必须为 JSON 对象")
-    return payload
-
-
-def _load_handoff_policy_override(handoff_state_dir: Path) -> Tuple[Optional[str], Optional[int]]:
-    """读取用户经 install.py 显式设置的交接策略文件 handoff/policy.json（忽略符号链接）。"""
-    policy_path = handoff_state_dir / "policy.json"
-    try:
-        if policy_path.is_symlink() or not policy_path.is_file():
-            return None, None
-        doc = json.loads(policy_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(doc, dict):
-            return None, None
-        raw_mode = str(doc.get("mode") or "").strip().lower()
-        mode = raw_mode if raw_mode in ("advisory", "enforce", "off") else None
-        raw_lim = doc.get("compact_limit")
-        limit = int(raw_lim) if isinstance(raw_lim, int) and not isinstance(raw_lim, bool) and raw_lim >= 0 else None
-        return mode, limit
-    except (OSError, ValueError, TypeError):
-        return None, None
 
 
 def _run_native_handoff(
@@ -98,6 +58,9 @@ def _run_native_handoff(
     eff_limit = cli_limit if cli_limit is not None else file_limit
     if eff_mode == "off":
         return {}
+    # 默认 policy.json（advisory / compact_limit=0）不视为显式强覆写，避免静默屏蔽 fleet_profile.local.json 的 enforce 覆盖
+    mode_explicit = (cli_mode is not None) or (file_mode is not None and file_mode != "advisory")
+    limit_explicit = (cli_limit is not None) or (file_limit is not None and file_limit > 0)
     import handoff_gate  # noqa: E402
 
     ev_payload = dict(payload)
@@ -110,8 +73,8 @@ def _run_native_handoff(
             eff_mode if eff_mode is not None else "advisory",
             eff_limit if eff_limit is not None else 0,
             client,
-            _mode_explicit=(eff_mode is not None),
-            _limit_explicit=(eff_limit is not None),
+            _mode_explicit=mode_explicit,
+            _limit_explicit=limit_explicit,
         )
     except Exception as exc:
         label = "Claude" if client == "claude" else "Codex"
@@ -306,12 +269,29 @@ def dispatch_hook_event(
     return {}
 
 
+def _emit_hook_response(response: Dict[str, Any], self_guard: Any = None) -> None:
+    """在写出并刷出正常 JSON 前原子撤防自保计时器/信号，彻底杜绝超时双 JSON 拼接竞态。"""
+    if self_guard is not None and hasattr(self_guard, "disarm"):
+        if not self_guard.disarm():
+            return
+    sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
 def main() -> None:
-    with install_hook_self_guard(HOOKS_DIR):
-        _main_inner()
+    cli_client, cli_event, cli_state_dir = _peek_hook_cli_flags(sys.argv[1:])
+    tentative_client = user_words.detect_hook_client(cli_client, __file__, cli_state_dir)
+    # 省略 --event 时在载荷解析前先保守按 PreToolUse fail-closed 武装，载荷确认真实事件后再精确更新（非 PreToolUse 清空）
+    initial_timeout_out = _timeout_fallback_stdout(tentative_client, cli_event or "PreToolUse")
+    with install_hook_self_guard(
+        HOOKS_DIR,
+        event_name=cli_event,
+        timeout_stdout_bytes=initial_timeout_out,
+    ) as guard:
+        _main_inner(guard)
 
 
-def _main_inner() -> None:
+def _main_inner(self_guard: Any = None) -> None:
     parser = argparse.ArgumentParser(description="user-guard 三端（Antigravity / Codex / Claude Code）统一单入口生命周期钩子调度器")
     parser.add_argument("--client", choices=("auto", "antigravity", "codex", "claude"), default="auto")
     parser.add_argument(
@@ -332,7 +312,7 @@ def _main_inner() -> None:
     except (OSError, ValueError) as exc:
         if args.event in ("", "PreToolUse"):
             sys.stderr.write(f"{client.title()} uguard_hook PreToolUse JSON parse error: {exc}\n")
-            print(json.dumps(pre_tool_failure(client, "【user-guard】工具请求载荷无效或超限。"), ensure_ascii=False))
+            _emit_hook_response(pre_tool_failure(client, "【user-guard】工具请求载荷无效或超限。"), self_guard)
             return
         if client in ("codex", "claude") and args.event == "SessionStart":
             label = "Codex" if client == "codex" else "Claude"
@@ -344,6 +324,8 @@ def _main_inner() -> None:
     client = user_words.detect_hook_client(args.client, __file__, args.state_dir, payload)
 
     ev = args.event or str(payload.get("hookEventName") or payload.get("hook_event_name") or payload.get("eventName") or "")
+    if self_guard is not None and hasattr(self_guard, "set_timeout_stdout"):
+        self_guard.set_timeout_stdout(_timeout_fallback_stdout(client, ev))
     try:
         response = dispatch_hook_event(
             client,
@@ -372,8 +354,7 @@ def _main_inner() -> None:
                 response = {}
             sys.stderr.write(f"Antigravity uguard_hook {ev}: {exc}\n{stack_str}\n")
 
-    sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    _emit_hook_response(response, self_guard)
 
 
 if __name__ == "__main__":

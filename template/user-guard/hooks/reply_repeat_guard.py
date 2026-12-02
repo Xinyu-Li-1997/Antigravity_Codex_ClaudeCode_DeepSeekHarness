@@ -16,6 +16,7 @@ reply_repeat_guard.py - Stop 阶段长会话交接核查与重复等待回复拦
 # ① 常量、阈值与宿主依赖
 
 import argparse
+import copy
 import difflib
 import hashlib
 import json
@@ -303,6 +304,76 @@ def _read_tail_steps_with_offset(transcript_path: Path) -> Tuple[List[Dict[str, 
     return steps, start_offset
 
 
+class _TranscriptTailCache:
+    """单次 Stop 锁内复用已读取的轨迹尾窗视图；命中前校验 (st_mtime_ns, st_size)，防同次 Stop 迟到落盘被旧缓存放过。"""
+
+    __slots__ = ("_entries",)
+
+    def __init__(self) -> None:
+        self._entries: Dict[str, Tuple[Tuple[int, int], Tuple[List[Dict[str, Any]], int]]] = {}
+
+    def get(self, transcript_path: Path) -> Tuple[List[Dict[str, Any]], int]:
+        key = str(transcript_path)
+        try:
+            st = transcript_path.stat()
+            sig: Optional[Tuple[int, int]] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        cached = self._entries.get(key)
+        if cached is not None and sig is not None and cached[0] == sig:
+            return cached[1]
+        data = _read_tail_steps_with_offset(transcript_path)
+        if sig is not None:
+            try:
+                st_after = transcript_path.stat()
+                sig_after: Optional[Tuple[int, int]] = (st_after.st_mtime_ns, st_after.st_size)
+            except OSError:
+                sig_after = None
+            if sig_after == sig:
+                self._entries[key] = (sig_after, data)
+            else:
+                self._entries.pop(key, None)
+        else:
+            self._entries.pop(key, None)
+        return data
+
+
+def _coerce_output_text(raw: Any) -> str:
+    """将轨迹工具输出（str / list / dict / 标量 / None）安全归一化为文本，杜绝非字符串交给 re.sub 触发 TypeError；空 dict/list 归为空文本。"""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        if not raw:
+            return ""
+        converted = user_words._codex_output_to_text(raw)
+        if converted:
+            return converted
+        parts = [_coerce_output_text(item) for item in raw]
+        return "\n".join(p for p in parts if p)
+    if isinstance(raw, dict):
+        if not raw:
+            return ""
+        parts: List[str] = []
+        text_keys = ("stdout", "stderr", "output", "text", "output_text", "content", "error")
+        for key in text_keys:
+            val = raw.get(key)
+            if val is not None:
+                sub = _coerce_output_text(val)
+                if sub.strip() and sub not in parts:
+                    parts.append(sub)
+        if parts:
+            return "\n".join(parts)
+        if all(k in text_keys for k in raw):
+            return ""
+        try:
+            return json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(raw)
+    return str(raw)
+
+
 def _is_explicit_user_step(step: Dict[str, Any]) -> bool:
     return step.get("type") == "USER_INPUT" or step.get("source") == "USER_EXPLICIT"
 
@@ -419,7 +490,11 @@ def _has_explicit_user_before_offset(transcript_path: Path, end_offset: int) -> 
     return False
 
 
-def extract_current_turn_latest_reply(transcript_path_str: Optional[str]) -> Tuple[str, Optional[int], str]:
+def extract_current_turn_latest_reply(
+    transcript_path_str: Optional[str],
+    *,
+    tail_cache: Optional[_TranscriptTailCache] = None,
+) -> Tuple[str, Optional[int], str]:
     """
     提取当前回合键 turn_key、最新一条模型文本回复的游标（step_index 或 row_offset）及其内容。
     """
@@ -430,7 +505,7 @@ def extract_current_turn_latest_reply(transcript_path_str: Optional[str]) -> Tup
     if not tp.exists() or not tp.is_file():
         return "turn_0_initial", None, ""
 
-    steps, window_start_offset = _read_tail_steps_with_offset(tp)
+    steps, window_start_offset = tail_cache.get(tp) if tail_cache is not None else _read_tail_steps_with_offset(tp)
     if not steps and window_start_offset <= 0:
         return "turn_0_initial", None, ""
 
@@ -767,12 +842,15 @@ def _check_delivery_locked(payload, path, reply, state_dir, logs_dir, sid, turn_
         return {"decision": "allow"} if client == "antigravity" else {}
     blocked_turns.append(turn_key)
     _save_repeat_state(state_file, state, sid)
-    user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
-        "timestamp": get_current_iso_time(), "event": "Stop:delivery_guard", "client": client,
-        "session_id": sid, "turn_key": turn_key, "delivery_anomaly": anomaly,
-        "has_reasoning": channels.has_reasoning, "has_visible_text": channels.has_visible_text,
-        "has_tool_activity": channels.has_tool_activity, "terminal_class": channels.terminal_class,
-    })
+    try:
+        user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+            "timestamp": get_current_iso_time(), "event": "Stop:delivery_guard", "client": client,
+            "session_id": sid, "turn_key": turn_key, "delivery_anomaly": anomaly,
+            "has_reasoning": channels.has_reasoning, "has_visible_text": channels.has_visible_text,
+            "has_tool_activity": channels.has_tool_activity, "terminal_class": channels.terminal_class,
+        })
+    except OSError:
+        pass
     return {
         "decision": "continue" if client == "antigravity" else "block",
         "reason": "【user-guard 空白交付补正】上一轮正文为空，用户完全未看到该正文。请立即在当前回复中完整输出所需正文。",
@@ -1134,11 +1212,14 @@ def refresh_pending_empty(
         for record in ready:
             if previous_by_position.get(record["user"][0], {}).get("confirmed"):
                 continue
-            user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
-                "timestamp": get_current_iso_time(), "event": "Delivery:pattern_1b", "client": client,
-                "session_id": sid, "turn_cursor": record["user"][0], "delivery_anomaly": "pattern_1b",
-                "terminal_class": "thinking_only_empty",
-            })
+            try:
+                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                    "timestamp": get_current_iso_time(), "event": "Delivery:pattern_1b", "client": client,
+                    "session_id": sid, "turn_cursor": record["user"][0], "delivery_anomaly": "pattern_1b",
+                    "terminal_class": "thinking_only_empty",
+                })
+            except OSError:
+                pass
         return _EmptyCheckResult(notice, prior_offsets)
     except (OSError, ValueError, TypeError, RecursionError):
         return _EmptyCheckResult(prior_turn_offsets=prior_offsets)
@@ -1440,7 +1521,8 @@ def _native_completion_bill(payload, state=None):
                             finish(task_id, tasks[task_id], notice.group(2), bool(re.search(
                                 r"failed|timed out|失败|超时", notice.group(2), re.I)))
                 elif typ == "user":
-                    msg = entry.get("message") or {}
+                    raw_msg = entry.get("message")
+                    msg = raw_msg if isinstance(raw_msg, dict) else {}
                     result = entry.get("toolUseResult") or {}
                     if not isinstance(result, dict):
                         result = {}
@@ -1465,7 +1547,8 @@ def _native_completion_bill(payload, state=None):
                             call, log = agents[aid]
                             finish(aid, call, result or block.get("content"), bool(block.get("is_error")), log)
                 elif typ == "assistant":
-                    msg = entry.get("message") or {}
+                    raw_msg = entry.get("message")
+                    msg = raw_msg if isinstance(raw_msg, dict) else {}
                     for block in msg.get("content", []) if isinstance(msg.get("content"), list) else []:
                         if not isinstance(block, dict) or block.get("name") != "TaskOutput":
                             continue
@@ -1473,7 +1556,8 @@ def _native_completion_bill(payload, state=None):
                         if isinstance(args, dict):
                             wait_calls[str(block.get("id") or "")] = str(args.get("task_id") or "")
                 elif typ == "response_item":
-                    rec = entry.get("payload") or {}
+                    raw_rec = entry.get("payload")
+                    rec = raw_rec if isinstance(raw_rec, dict) else {}
                     if rec.get("type") != "function_call_output":
                         continue
                     key = str(rec.get("call_id") or "")
@@ -1736,8 +1820,8 @@ _SUITE_RESULTS = re.compile(
     r"(?:[^\n|]*\|)?[ \t]*(?P<julia_pass>\d+)[ \t]+(?:\d+[ \t]+)?(?P<julia_total>\d+)(?=[ \t\r]|$)", re.M)
 
 
-def _turn_suite_results(path):
-    steps, _ = _read_tail_steps_with_offset(path)
+def _turn_suite_results(path, *, tail_cache: Optional[_TranscriptTailCache] = None):
+    steps, _ = tail_cache.get(path) if tail_cache is not None else _read_tail_steps_with_offset(path)
     start = next((i + 1 for i in range(len(steps) - 1, -1, -1)
                   if _is_explicit_user_step(steps[i]) or user_words.transcript_user_text(steps[i], path)), 0)
     for entry in steps[start:]:
@@ -1745,15 +1829,36 @@ def _turn_suite_results(path):
             continue
         if entry.get("type") in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
             result = entry.get("tool_result")
-            outputs = [entry.get("content") or (result.get("output") if isinstance(result, dict) else entry.get("output"))]
+            raw_content = entry.get("content")
+            content_text = _coerce_output_text(raw_content) if raw_content is not None else ""
+            outputs = []
+            if content_text.strip():
+                outputs.append(content_text)
+            if isinstance(result, dict):
+                res_text = _coerce_output_text(result)
+                if res_text.strip() and res_text.strip() != content_text.strip():
+                    outputs.append(res_text)
+            elif not outputs:
+                fallback_out = entry.get("output") if entry.get("output") is not None else result
+                if fallback_out is not None:
+                    outputs.append(fallback_out)
         else:
             outputs = [obj.get("output", obj.get("content"))
                        for obj in user_words._HarnessArchiveCollector._objects(entry, parse_text=False)
                        if obj.get("type") in ("function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_result")]
         for raw in outputs:
-            if isinstance(raw, dict):
-                raw = raw.get("stdout") or raw.get("output")
-            output = re.sub(r"\x1b\[[0-9;]*m", "", user_words._codex_output_to_text(raw))
+            if isinstance(raw, str):
+                stripped_raw = raw.strip()
+                if stripped_raw.startswith("{") and stripped_raw.endswith("}"):
+                    try:
+                        parsed_raw = json.loads(stripped_raw)
+                        if isinstance(parsed_raw, dict) and any(
+                            k in parsed_raw for k in ("stdout", "stderr", "output", "text", "output_text", "content", "error")
+                        ):
+                            raw = parsed_raw
+                    except (ValueError, RecursionError):
+                        pass
+            output = re.sub(r"\x1b\[[0-9;]*m", "", _coerce_output_text(raw))
             for result in _SUITE_RESULTS.finditer(output):
                 if result["unittest"]:
                     yield int(result["unittest"]), result["outcome"] == "OK"
@@ -1770,7 +1875,17 @@ def _has_terminal_block_sig(blocked_sigs: List[str]) -> bool:
     return any(not str(sig).startswith("wait:") for sig in (blocked_sigs or ()))
 
 
-def _check_test_suite_locked(payload, reply, state_file, state, sid, turn_key, decision):
+def _check_test_suite_locked(
+    payload,
+    reply,
+    state_file,
+    state,
+    sid,
+    turn_key,
+    decision,
+    *,
+    tail_cache: Optional[_TranscriptTailCache] = None,
+):
     record = state["turns"][turn_key]
     green = r"(?:全绿|全部通过|全过|\bpassed\b)"
     reply = "\n".join(user_words.markdown_unquoted_lines(reply))
@@ -1780,7 +1895,10 @@ def _check_test_suite_locked(payload, reply, state_file, state, sid, turn_key, d
     if not raw_path:
         return None
     passes_since_failure = {}
-    for size, passed in _turn_suite_results(user_words.resolve_compact_transcript_path(Path(raw_path).expanduser())):
+    for size, passed in _turn_suite_results(
+        user_words.resolve_compact_transcript_path(Path(raw_path).expanduser()),
+        tail_cache=tail_cache,
+    ):
         if passed:
             passes_since_failure = {total: max(largest, size) for total, largest in passes_since_failure.items() if size < total}
         elif size >= 20:
@@ -1792,8 +1910,10 @@ def _check_test_suite_locked(payload, reply, state_file, state, sid, turn_key, d
         if 2 * largest < total and re.search(claim_re, reply, re.I):
             if _heavy_report_blocked(state_file.parent, sid, turn_key, payload):
                 return None
+            candidate_state = copy.deepcopy(state)
+            candidate_state["turns"][turn_key].setdefault("blockedSignatures", []).append("test-suite")
+            _save_repeat_state(state_file, candidate_state, sid)
             record["blockedSignatures"].append("test-suite")
-            _save_repeat_state(state_file, state, sid)
             reason = (
                 f"【user-guard 测试结果核验】{total} 项测试的运行有失败。请按 R3.6 分别报告已通过的局部补测和待复跑的全量回归。"
                 if largest > 0
@@ -2378,11 +2498,15 @@ def _iter_entry_tool_calls(entry: Dict[str, Any]):
         yield call_id, name, parsed_dict, raw_text
 
 
-def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
+def _inspect_turn_evidence(
+    path: Path,
+    *,
+    tail_cache: Optional[_TranscriptTailCache] = None,
+) -> Optional[Dict[str, Any]]:
     """单次扫描跨三端轨迹窗口，绑定工具调用与终态结果，汇总本回合探测、范围、长文整写与审查证据。"""
     if not path.is_file():
         return None
-    steps, start_offset = _read_tail_steps_with_offset(path)
+    steps, start_offset = tail_cache.get(path) if tail_cache is not None else _read_tail_steps_with_offset(path)
     user_boundary = next(
         (
             i
@@ -2727,10 +2851,21 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
         if entry.get("type") in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
             result = entry.get("tool_result")
             raw = entry.get("content")
-            if raw is None:
-                raw = result.get("output") if isinstance(result, dict) else entry.get("output")
-            text = re.sub(r"\x1b\[[0-9;]*m", "", user_words._codex_output_to_text(raw))
+            content_text = _coerce_output_text(raw) if raw is not None else ""
+            if not content_text.strip():
+                if isinstance(result, dict):
+                    content_text = _coerce_output_text(result)
+                elif entry.get("output") is not None:
+                    content_text = _coerce_output_text(entry.get("output"))
+                elif result is not None:
+                    content_text = _coerce_output_text(result)
+            text = re.sub(r"\x1b\[[0-9;]*m", "", content_text)
             status_err = str(entry.get("status") or "").strip().upper() == "ERROR"
+            if not status_err and isinstance(result, dict):
+                meta_res = result.get("metadata")
+                ec_res = meta_res.get("exit_code") if isinstance(meta_res, dict) else result.get("exit_code")
+                if isinstance(ec_res, int) and not isinstance(ec_res, bool) and ec_res != 0:
+                    status_err = True
             res_cid = user_words._tool_call_id(entry) or (
                 user_words._tool_call_id(result) if isinstance(result, dict) else ""
             )
@@ -2753,11 +2888,11 @@ def _inspect_turn_evidence(path: Path) -> Optional[Dict[str, Any]]:
                 if isinstance(raw, dict):
                     meta_obj = raw.get("metadata")
                     ec_raw = meta_obj.get("exit_code") if isinstance(meta_obj, dict) else raw.get("exit_code")
-                    if isinstance(ec_raw, int) and ec_raw != 0:
+                    if isinstance(ec_raw, int) and not isinstance(ec_raw, bool) and ec_raw != 0:
                         is_err = True
-                    raw_text = raw.get("stdout") or raw.get("output") or json.dumps(raw, ensure_ascii=False)
+                    raw_text = _coerce_output_text(raw)
                 else:
-                    raw_text = user_words._codex_output_to_text(raw)
+                    raw_text = _coerce_output_text(raw)
                 text = re.sub(r"\x1b\[[0-9;]*m", "", raw_text)
                 if not is_err and text.strip().startswith("{"):
                     try:
@@ -3039,6 +3174,7 @@ def _check_turn_evidence_locked(
     client: str = "antigravity",
     defer_deliverable_review: bool = False,
     logs_dir: Optional[Path] = None,
+    tail_cache: Optional[_TranscriptTailCache] = None,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """统一执行三端回合实证核验（单次扫描，enforce 下每回合至多拦截一次，advisory 下独立记录各门禁观测）。"""
     # Gate A/B/C 属于基于回复措辞的启发式实证检查（D3 决策：默认 advisory 记录日志不硬阻断，enforce 模式才阻断；off 时直接早退）
@@ -3058,27 +3194,44 @@ def _check_turn_evidence_locked(
     plain = _strip_inline_code_spans(body_for_check)
     has_emp_neg = _has_empirical_negative_claim(plain, preprocessed=True)
     has_gap_verdict = _has_sweeping_gap_verdict(plain)
-    ev = _inspect_turn_evidence(user_words.resolve_compact_transcript_path(Path(raw_path).expanduser()))
+    ev = _inspect_turn_evidence(
+        user_words.resolve_compact_transcript_path(Path(raw_path).expanduser()),
+        tail_cache=tail_cache,
+    )
     if ev is None:
         return None
 
     def _emit_evidence_hit(ev_kind: str, sig: str, reason: str) -> Optional[Tuple[str, Dict[str, Any]]]:
         if ev_mode != "enforce":
-            advisories = record.setdefault("advisories", [])
+            advisories = record.get("advisories")
+            if not isinstance(advisories, list):
+                advisories = []
             if sig not in advisories:
-                advisories.append(sig)
-                _save_repeat_state(state_file, state, sid)
-            if logs_dir is not None:
-                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
-                    "event": f"Stop:advisory:{ev_kind}", "client": client, "session_id": sid, "reason": reason,
-                })
-            else:
-                log_event(f"Stop:advisory:{ev_kind}", sid, reason)
+                candidate_state = copy.deepcopy(state)
+                cand_rec = candidate_state["turns"][turn_key]
+                cand_adv = cand_rec.get("advisories")
+                if not isinstance(cand_adv, list):
+                    cand_adv = []
+                    cand_rec["advisories"] = cand_adv
+                cand_adv.append(sig)
+                _save_repeat_state(state_file, candidate_state, sid)
+                record.setdefault("advisories", []).append(sig)
+            try:
+                if logs_dir is not None:
+                    user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                        "event": f"Stop:advisory:{ev_kind}", "client": client, "session_id": sid, "reason": reason,
+                    })
+                else:
+                    log_event(f"Stop:advisory:{ev_kind}", sid, reason)
+            except OSError:
+                pass
             return None
         if _heavy_report_blocked(state_file.parent, sid, turn_key, payload):
             return None
+        candidate_state = copy.deepcopy(state)
+        candidate_state["turns"][turn_key].setdefault("blockedSignatures", []).append(sig)
+        _save_repeat_state(state_file, candidate_state, sid)
         record["blockedSignatures"].append(sig)
-        _save_repeat_state(state_file, state, sid)
         return ev_kind, {"decision": decision, "reason": reason}
 
     # Gate A: 零成功探测或全报错探测却宣称“已核实未连接/不存在/不可用”（尾窗截断时不误拦）
@@ -3175,11 +3328,17 @@ def _check_repeated_pending_ticket_locked(
     blocked_tickets = record.setdefault("blockedPendingTickets", [])
     if ticket_sig in blocked_tickets or ticket_sig in blocked_sigs or _has_terminal_block_sig(blocked_sigs) or _heavy_report_blocked(state_dir, sid, turn_key, payload):
         return None
+    candidate_state = copy.deepcopy(state)
+    cand_rec = candidate_state["turns"][turn_key]
+    cand_rec.setdefault("blockedPendingTickets", []).append(ticket_sig)
+    cand_rec["lastStepIndex"] = step_idx
+    if message_id:
+        cand_rec["lastMessageId"] = message_id
+    _save_repeat_state(state_file, candidate_state, sid)
     blocked_tickets.append(ticket_sig)
     record["lastStepIndex"] = step_idx
     if message_id:
         record["lastMessageId"] = message_id
-    _save_repeat_state(state_file, state, sid)
     short_tid = tid[:8]
     return {
         "decision": decision,
@@ -3190,12 +3349,197 @@ def _check_repeated_pending_ticket_locked(
     }
 
 
+def _run_soft_evidence_gate_isolated(
+    payload: Dict[str, Any],
+    reply: str,
+    state_file: Path,
+    state: Dict[str, Any],
+    sid: str,
+    turn_key: str,
+    decision: str,
+    *,
+    client: str,
+    defer_deliverable_review: bool = False,
+    logs_dir: Optional[Path] = None,
+    tail_cache: Optional[_TranscriptTailCache] = None,
+) -> Optional[Dict[str, Any]]:
+    """软语义启发式层（Gate A/B/C）：与确定性硬门禁隔离，任何解析异常仅记日志并降级放行，绝不中断后续硬不变量。"""
+    try:
+        ev_hit = _check_turn_evidence_locked(
+            payload,
+            reply,
+            state_file,
+            state,
+            sid,
+            turn_key,
+            decision,
+            client=client,
+            defer_deliverable_review=defer_deliverable_review,
+            logs_dir=logs_dir,
+            tail_cache=tail_cache,
+        )
+    except Exception as exc:
+        try:
+            if logs_dir is not None and client != "antigravity":
+                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                    "event": "Stop:evidence_gate_error", "client": client, "session_id": sid,
+                    "turn_key": turn_key, "message": str(exc),
+                })
+            else:
+                log_event("Stop:evidence_gate_error", sid, f"启发式实证核验异常已隔离（{exc}）")
+        except Exception:
+            pass
+        return None
+    if not ev_hit:
+        return None
+    ev_kind, ev_resp = ev_hit
+    try:
+        if logs_dir is not None and client != "antigravity":
+            user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                "event": f"Stop:{ev_kind}", "client": client, "session_id": sid, "turn_key": turn_key,
+            })
+        else:
+            log_event("Stop:reply_repeat_guard", sid, f"BLOCKED {ev_kind} in {turn_key}")
+    except OSError:
+        pass
+    return ev_resp
+
+
+def _run_deterministic_repeat_and_ticket_guards_locked(
+    payload: Dict[str, Any],
+    reply: str,
+    state_file: Path,
+    state: Dict[str, Any],
+    record: Dict[str, Any],
+    checkpoint_step: int,
+    state_dir: Path,
+    logs_dir: Optional[Path],
+    sid: str,
+    turn_key: str,
+    step_idx: Optional[int],
+    decision: str,
+    *,
+    client: str,
+    message_id: str = "",
+) -> Dict[str, Any]:
+    """确定性硬不变量层（步序幂等、重复贴待批票据卡与连续同质短空等阻断）。"""
+    allow_resp: Dict[str, Any] = {"decision": "allow"} if client == "antigravity" else {}
+    last_step = record.get("lastStepIndex")
+    if client == "antigravity":
+        if step_idx is not None and isinstance(last_step, int) and step_idx <= last_step:
+            return allow_resp
+    else:
+        if (step_idx is not None and step_idx == last_step) or (
+            message_id and message_id == record.get("lastMessageId")
+        ):
+            return allow_resp
+
+    if ticket_block := _check_repeated_pending_ticket_locked(
+        reply,
+        state_file,
+        state,
+        record,
+        checkpoint_step,
+        state_dir,
+        sid,
+        turn_key,
+        payload,
+        step_idx,
+        decision,
+        message_id=message_id,
+    ):
+        try:
+            if logs_dir is not None and client != "antigravity":
+                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                    "event": "Stop:repeated_pending_ticket", "client": client, "session_id": sid, "turn_key": turn_key,
+                })
+            else:
+                log_event("Stop:reply_repeat_guard", sid, f"BLOCKED repeated pending ticket card in {turn_key}")
+        except OSError:
+            pass
+        return ticket_block
+
+    if not is_short_status_reply(reply):
+        record["consecutiveShortWaitCount"] = 0
+        record["lastNormalizedReply"] = ""
+        record["lastStepIndex"] = step_idx
+        if client != "antigravity":
+            record["lastMessageId"] = message_id
+        _save_repeat_state(state_file, state, sid)
+        return allow_resp
+
+    curr_norm = normalize_reply_text(reply)
+    prev_norm = str(record.get("lastNormalizedReply") or "")
+    prev_count = int(record.get("consecutiveShortWaitCount", 0))
+    if prev_count > 0 and are_replies_homogeneous(prev_norm, curr_norm):
+        count = prev_count + 1
+    else:
+        # 首次出现短等待回复，或本条包含新的迭代步数/实质进展信息 -> 从 1 重新计数
+        count = 1
+
+    blocked_sigs: List[str] = record.setdefault("blockedSignatures", [])
+    sig = hashlib.sha256(curr_norm.encode("utf-8")).hexdigest()[:16]
+    block = (
+        count >= CONSECUTIVE_WAIT_LIMIT
+        and not blocked_sigs
+        and not _heavy_report_blocked(state_dir, sid, turn_key, payload)
+    )
+    candidate_state = copy.deepcopy(state)
+    cand_rec = candidate_state["turns"][turn_key]
+    cand_rec["consecutiveShortWaitCount"] = count
+    cand_rec["lastNormalizedReply"] = curr_norm
+    cand_rec["lastStepIndex"] = step_idx
+    if client != "antigravity":
+        cand_rec["lastMessageId"] = message_id
+    if block:
+        cand_rec.setdefault("blockedSignatures", []).append(f"wait:{sig}")
+    _save_repeat_state(state_file, candidate_state, sid)
+    record["consecutiveShortWaitCount"] = count
+    record["lastNormalizedReply"] = curr_norm
+    record["lastStepIndex"] = step_idx
+    if client != "antigravity":
+        record["lastMessageId"] = message_id
+    if block:
+        blocked_sigs.append(f"wait:{sig}")
+    if block:
+        try:
+            if logs_dir is not None and client != "antigravity":
+                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                    "event": "Stop:reply_repeat_guard", "client": client, "session_id": sid,
+                    "turn_key": turn_key, "count": count,
+                })
+            else:
+                log_event(
+                    "Stop:reply_repeat_guard",
+                    sid,
+                    f"BLOCKED homogeneous short wait reply (count={count}) in {turn_key}",
+                )
+        except OSError:
+            pass
+        return {
+            "decision": decision,
+            "reason": _build_block_reason_text(client=client),
+        }
+
+    if client == "antigravity":
+        try:
+            log_event(
+                "Stop:reply_repeat_guard",
+                sid,
+                f"ALLOWED short wait reply (count={count}/{CONSECUTIVE_WAIT_LIMIT}) in {turn_key}",
+            )
+        except OSError:
+            pass
+    return allow_resp
+
+
 def _handle_stop_locked(payload: Dict[str, Any], state_dir: Path, logs_dir: Path, conversation_id: str,
                         path: Optional[Path]) -> Dict[str, Any]:
     raw_path = payload.get("transcriptPath")
-    turn_key, step_idx, latest_reply = extract_current_turn_latest_reply(raw_path)
+    tail_cache = _TranscriptTailCache()
+    turn_key, step_idx, latest_reply = extract_current_turn_latest_reply(raw_path, tail_cache=tail_cache)
 
-    # 若当前会话处于长会话 Stage-2 (drain/freeze)，优先验收交接完整性与 /goal 停止标记（每回合至多阻断 1 次）
+    # 1) 确定性硬不变量前段：交接硬门禁、重负载账单核验与空白交付追回
     last_input = user_words.clean_user_content(payload.get("lastUserInput"))
     goal_active = user_words.agy_goal_command(last_input)
     compaction_cp = -1
@@ -3239,75 +3583,43 @@ def _handle_stop_locked(payload: Dict[str, Any], state_dir: Path, logs_dir: Path
         },
     )
 
-    # 后台任务或子代理尚未全部空闲（fullyIdle=False）时，仅推迟 Gate C 长文交付自审提醒，
-    # 虚假测试“全过”宣称、零探测否定结论与局部全称缺口定论依然即时拦截。
-    if correction := _check_test_suite_locked(payload, latest_reply, state_file, state, conversation_id, turn_key, "continue"):
-        return correction
-    if ev_hit := _check_turn_evidence_locked(
-        payload, latest_reply, state_file, state, conversation_id, turn_key, "continue",
-        client="antigravity", defer_deliverable_review=(payload.get("fullyIdle") is False),
+    # 2) 确定性硬不变量：测试失败谎报拦截（复用单次尾窗缓存）
+    if correction := _check_test_suite_locked(
+        payload, latest_reply, state_file, state, conversation_id, turn_key, "continue", tail_cache=tail_cache
     ):
-        ev_kind, ev_resp = ev_hit
-        log_event("Stop:reply_repeat_guard", conversation_id, f"BLOCKED {ev_kind} in {turn_key}")
+        return correction
+
+    # 3) 软语义启发式层（Gate A/B/C，独立异常隔离，绝不中断后续确定性硬不变量）
+    if ev_resp := _run_soft_evidence_gate_isolated(
+        payload,
+        latest_reply,
+        state_file,
+        state,
+        conversation_id,
+        turn_key,
+        "continue",
+        client="antigravity",
+        defer_deliverable_review=(payload.get("fullyIdle") is False),
+        tail_cache=tail_cache,
+    ):
         return ev_resp
 
-    # 同一 step_index 幂等保护（防止重复投递误累加）
-    last_step = turn_rec.get("lastStepIndex")
-    if step_idx is not None and isinstance(last_step, int) and step_idx <= last_step:
-        return {"decision": "allow"}
-
-    if ticket_block := _check_repeated_pending_ticket_locked(
-        latest_reply, state_file, state, turn_rec, compaction_cp,
-        state_dir, conversation_id, turn_key, payload, step_idx, "continue",
-    ):
-        log_event("Stop:reply_repeat_guard", conversation_id, f"BLOCKED repeated pending ticket card in {turn_key}")
-        return ticket_block
-
-    if not is_short_status_reply(latest_reply):
-        turn_rec["consecutiveShortWaitCount"] = 0
-        turn_rec["lastNormalizedReply"] = ""
-        turn_rec["lastStepIndex"] = step_idx
-        _save_repeat_state(state_file, state, conversation_id)
-        return {"decision": "allow"}
-
-    curr_norm = normalize_reply_text(latest_reply)
-    prev_norm = str(turn_rec.get("lastNormalizedReply") or "")
-    prev_count = int(turn_rec.get("consecutiveShortWaitCount", 0))
-
-    if prev_count > 0 and are_replies_homogeneous(prev_norm, curr_norm):
-        count = prev_count + 1
-    else:
-        # 首次出现短等待回复，或本条包含新的迭代步数/实质进展信息 -> 从 1 重新计数
-        count = 1
-
-    turn_rec["consecutiveShortWaitCount"] = count
-    turn_rec["lastNormalizedReply"] = curr_norm
-    turn_rec["lastStepIndex"] = step_idx
-
-    blocked_sigs: List[str] = turn_rec.setdefault("blockedSignatures", [])
-    sig = hashlib.sha256(curr_norm.encode("utf-8")).hexdigest()[:16]
-
-    # fullyIdle=false 仍可能需要交接，也允许单次防重复提醒。它只表示存在后台任务。
-    if count >= CONSECUTIVE_WAIT_LIMIT and not blocked_sigs and not _heavy_report_blocked(state_dir, conversation_id, turn_key, payload):
-        blocked_sigs.append(f"wait:{sig}")
-        _save_repeat_state(state_file, state, conversation_id)
-        log_event(
-            "Stop:reply_repeat_guard",
-            conversation_id,
-            f"BLOCKED homogeneous short wait reply (count={count}) in {turn_key}",
-        )
-        return {
-            "decision": "continue",
-            "reason": _build_block_reason_text(),
-        }
-
-    _save_repeat_state(state_file, state, conversation_id)
-    log_event(
-        "Stop:reply_repeat_guard",
+    # 4) 确定性硬不变量后段：步序幂等、重复贴票防刷屏与连续同质短空等拦截
+    return _run_deterministic_repeat_and_ticket_guards_locked(
+        payload,
+        latest_reply,
+        state_file,
+        state,
+        turn_rec,
+        compaction_cp,
+        state_dir,
+        None,
         conversation_id,
-        f"ALLOWED short wait reply (count={count}/{CONSECUTIVE_WAIT_LIMIT}) in {turn_key}",
+        turn_key,
+        step_idx,
+        "continue",
+        client="antigravity",
     )
-    return {"decision": "allow"}
 
 
 def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3340,7 +3652,10 @@ def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
                 return {"decision": "allow"}
             return _handle_stop_locked(payload, state_dir, logs_dir, conversation_id, path)
     except (OSError, ValueError, RecursionError) as exc:
-        log_event("Stop:state_error", conversation_id, f"Stop 状态未更新（{exc}）")
+        try:
+            log_event("Stop:state_error", conversation_id, f"Stop 状态未更新（{exc}）")
+        except OSError:
+            pass
         return {"decision": "allow"}
 
 
@@ -3495,8 +3810,27 @@ def _codex_turn_reply(payload):
                         and rec.get("phase") != "commentary"
                     ):
                         raw_content = rec.get("content")
-                        content_blocks = raw_content if isinstance(raw_content, list) else []
-                        text = "\n".join(b.get("text", "") for b in content_blocks if isinstance(b, dict) and isinstance(b.get("text"), str))
+                        if isinstance(raw_content, list):
+                            c_parts: List[str] = []
+                            for b in raw_content:
+                                if isinstance(b, str) and b:
+                                    c_parts.append(b)
+                                elif isinstance(b, dict):
+                                    val = b.get("text")
+                                    if not isinstance(val, str):
+                                        val = b.get("output_text")
+                                    if isinstance(val, str) and val:
+                                        c_parts.append(val)
+                            text = "\n".join(c_parts)
+                        elif isinstance(raw_content, str):
+                            text = raw_content
+                        elif isinstance(raw_content, dict):
+                            val = raw_content.get("text")
+                            if not isinstance(val, str):
+                                val = raw_content.get("output_text")
+                            text = val if isinstance(val, str) else ""
+                        else:
+                            text = ""
                         if text.strip():
                             flushed_step = row_offset
                             flushed_reply = text
@@ -3572,8 +3906,10 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
         return {}
     state_dir = resolved_state_dir
     turn_key, step, reply, message_id = (_codex_turn_reply(payload) if client == "codex" else _claude_turn_reply(payload))
+    tail_cache = _TranscriptTailCache()
     try:
         with user_words.session_state_lock(state_dir, sid):
+            # 1) 确定性硬不变量前段：跨轮空白交付刷新、重负载账单核验与本轮空白交付追回
             cross_turn = refresh_pending_empty(payload, transcript, state_dir, logs_dir, sid, client)
             heavy = _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, "block")
             if heavy:
@@ -3590,19 +3926,29 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
                 "consecutiveShortWaitCount": 0, "lastNormalizedReply": "", "lastStepIndex": None,
                 "blockedSignatures": [],
             })
-            if correction := _check_test_suite_locked(payload, reply, state_file, state, sid, turn_key, "block"):
-                return correction
-            if ev_hit := _check_turn_evidence_locked(
-                payload, reply, state_file, state, sid, turn_key, "block", client=client, logs_dir=logs_dir,
+
+            # 2) 确定性硬不变量：测试失败谎报拦截（复用单次尾窗缓存）
+            if correction := _check_test_suite_locked(
+                payload, reply, state_file, state, sid, turn_key, "block", tail_cache=tail_cache
             ):
-                ev_kind, ev_resp = ev_hit
-                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
-                    "event": f"Stop:{ev_kind}", "client": client, "session_id": sid, "turn_key": turn_key,
-                })
+                return correction
+
+            # 3) 软语义启发式层（Gate A/B/C，独立异常隔离，绝不中断后续确定性硬不变量）
+            if ev_resp := _run_soft_evidence_gate_isolated(
+                payload,
+                reply,
+                state_file,
+                state,
+                sid,
+                turn_key,
+                "block",
+                client=client,
+                logs_dir=logs_dir,
+                tail_cache=tail_cache,
+            ):
                 return ev_resp
-            if ((step is not None and step == record["lastStepIndex"])
-                    or (message_id and message_id == record.get("lastMessageId"))):
-                return {}
+
+            # 4) 确定性硬不变量后段：步序幂等、重复贴票防刷屏与连续同质短空等拦截
             native_compact_cp = -1
             for h_cand in (state_dir / "handoff" / f"{sid}_handoff_gate.json", state_dir / f"{sid}_handoff_gate.json"):
                 h_state = user_words._read_state_json(h_cand)
@@ -3612,38 +3958,29 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
                     if type(cc) is int or type(mc) is int:
                         native_compact_cp = (cc if type(cc) is int else 0) + (mc if type(mc) is int else 0)
                         break
-            if ticket_block := _check_repeated_pending_ticket_locked(
-                reply, state_file, state, record, native_compact_cp,
-                state_dir, sid, turn_key, payload, step, "block", message_id=message_id,
-            ):
-                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
-                    "event": "Stop:repeated_pending_ticket", "client": client, "session_id": sid, "turn_key": turn_key,
-                })
-                return ticket_block
-            record.update(lastStepIndex=step, lastMessageId=message_id)
-            if is_short_status_reply(reply):
-                normalized = normalize_reply_text(reply)
-                previous = record["lastNormalizedReply"]
-                record["consecutiveShortWaitCount"] = (record["consecutiveShortWaitCount"] + 1
-                    if are_replies_homogeneous(previous, normalized) else 1)
-                record["lastNormalizedReply"] = normalized
-            else:
-                record.update(consecutiveShortWaitCount=0, lastNormalizedReply="")
-            block = (record["consecutiveShortWaitCount"] >= CONSECUTIVE_WAIT_LIMIT and not record["blockedSignatures"]
-                     and not _heavy_report_blocked(state_dir, sid, turn_key, payload))
-            if block:
-                record["blockedSignatures"].append("wait:" + hashlib.sha256(record["lastNormalizedReply"].encode("utf-8")).hexdigest()[:16])
-            _save_repeat_state(state_file, state, sid)
-            if block:
-                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
-                    "event": "Stop:reply_repeat_guard", "client": client, "session_id": sid,
-                    "turn_key": turn_key, "count": record["consecutiveShortWaitCount"],
-                })
-                return {"decision": "block", "reason": _build_block_reason_text(client=client)}
+            return _run_deterministic_repeat_and_ticket_guards_locked(
+                payload,
+                reply,
+                state_file,
+                state,
+                record,
+                native_compact_cp,
+                state_dir,
+                logs_dir,
+                sid,
+                turn_key,
+                step,
+                "block",
+                client=client,
+                message_id=message_id,
+            )
     except (OSError, ValueError, RecursionError) as exc:
-        user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
-            "event": "Stop:state_error", "client": client, "session_id": sid, "message": str(exc),
-        })
+        try:
+            user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                "event": "Stop:state_error", "client": client, "session_id": sid, "message": str(exc),
+            })
+        except OSError:
+            pass
     return {}
 
 

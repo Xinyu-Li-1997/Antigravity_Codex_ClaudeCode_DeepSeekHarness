@@ -2,6 +2,28 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.1.0] - 2026-12-02
+
+围绕四层架构收敛与核心安全、并发、隔离及恢复链路加固，完成底层安全原语单源统一、跨端调度真 Python 包重构、可写流隔离工作树与原子回写、生命周期钩子热路径加速与事务恢复、声明式安装计划以及全仓四级分层文档整篇重写（Codex 与 Claude Code 的 `hooks.json` 保持字节零改动，保护 Codex `[hooks.state]` 信任哈希）：
+
+- **底层安全原语单源收敛与无循环依赖底座（`template/user-guard/hooks/_lib/{uguard_core,transcript_adapter,hook_io,process_guard,fs_safety}.py`、`template/user-guard/skills/fleet-evolve/scripts/fleet_state.py`、`template/claude/router/{router,ccswitch_admin}.py`）**：
+  - **唯一底层原语真源（`uguard_core.py`）**：统一承载符号链接与 Windows 重解析点判定、拒绝硬链接与祖先链链接校验的原子写盘（归一化换行防双重回车）、跨平台文件锁（防目录逃逸与锁替换）、严格 LF（`0x0A`）分帧 JSONL 读取、`fleet_profile.local.json` 覆盖层合并与递归 `hook_safety` 只紧不松夹紧（含 `event_wall_timeout_sec`），以及跨平台一致的 UTF-8 POSIX 字节序路径排序。`fs_safety.py` 收缩为向后兼容转发门面。
+  - **彻底切断循环依赖与事件感知自保护**：`process_guard.py` 消除对 `user_words.py` 的反向导入，按生命周期事件应用默认墙钟上限（`PostCompact`/`UserPromptSubmit` `8 s`，`PreToolUse`/`Stop` `12 s`，`SessionStart`/`PreInvocation` `25 s`），并在写出正常 JSON 前以原子 `disarm()` 配合超时 `os._exit()` 杜绝双份输出。新增单向下沉的 `hooks/_lib/transcript_adapter.py` 与 `hooks/_lib/hook_io.py`，统一四端文件快照、LF 增量与尾窗读取（含读后 `fstat` 核验与尾窗首行保护）、内容块归一化、全量会话身份串话校验，以及 `PreToolUse` `8 MiB` UTF-8 载荷上限与 `handoff/policy.json` 全祖先链链接检查。
+  - **受限锚点边界与双侧 `core_sha256` 逐字节一致**：`fleet_state.py`、`router.py`、`ccswitch_admin.py` 与 `_harness/_uguard.py` 移除无上界向上遍历，仅校验受控安装布局与仓内非链接锚点；`fleet_state.py` 仅从纳入 `core_sha256` 清单的 `hooks/_lib/uguard_core.py` 加载核心原语，并使 Windows 与 WSL2 `core_sha256` 按 UTF-8 POSIX 字节序逐字节一致。
+- **三端单入口生命周期钩子加速、防双计与事务恢复加固（`template/user-guard/hooks/{uguard_hook,status_guard,handoff_gate,reply_repeat_guard,session_context_loader,user_words}.py`、`template/user-guard/hooks.json`）**：
+  - **工具门禁硬预算与并发租约对账（`status_guard.py`、`uguard_hook.py`）**：单向导入 `_lib/hook_io.py` 解除反向依赖，启动早期即按事件安装自保护；静态 AST 扫描引入 `_AstBudget` 硬预算、按对象标识记忆化、超长字符串前置截断与 `tuple`/`frozenset` 默认参数深拷贝防污染，超限安全收敛为 `<AST_BUDGET_LIMIT>`；外部写续租对账升级为 `512 KiB` 分块流式 LF 扫描（上限 `16 MiB`）与 16 槽有界并发待批队列，规范化工具别名并保证失败状态单调不可翻转；支持明确非交互调用（`tty=False` 或分页禁用且未显式请求分页）放行只读 `git log`/`diff`/`show`（`GIT_PAGER` 优先于 `PAGER`）。
+  - **原生快通道、压缩防双计与 Stop 分层隔离（`handoff_gate.py`、`reply_repeat_guard.py`）**：原生 `PreToolUse` 新增锁前零扫盘零刷盘只读快通道（放行前校验祖先链无链接、策略有效与状态结构完整，默认 `policy.json` 不屏蔽本机 `fleet_profile.local.json` 的 `enforce` 覆盖）；重构 Claude 压缩对账 `_reconcile_claude_compactions`，正确处理手动 `/compact`、预刷盘 `PostCompact` 与 `SessionStart(compact)` 的先后与重复投递，杜绝漏计与双计；`reply_repeat_guard.py` 将确定性硬门禁与软语义提醒严格隔离，合并 `stdout`/`stderr`/`tool_result` 全字段识别测试失败谎报，并改为候选深拷贝落盘成功后再提交内存状态。
+  - **轨迹归档预写意图恢复与防冻结（`user_words.py`、`session_context_loader.py`）**：引入预写发布意图文件（`.<sid>.pub_intent.json`）与单调代次（`generation`），支持两步写盘中断后的确定性前滚恢复，同时严拒来源不全、旧档不可读或非法覆写；Antigravity 换轨迹文件身份经会话绑定与覆盖核验后自动解冻，长会话旧档回建改为迭代式有界扫描消除深度递归异常与未闭合围栏吞轮次缺陷；Claude 与 Antigravity 同步核查单记录全部会话标识别名阻断跨会话串话。
+- **跨端无头调度真包化、隔离工作树与确定性批次归约（`template/user-guard/skills/cae-harness/scripts/cae_harness.py`、`_harness/{__init__,_facade,_uguard,config,catalog,drivers,worktree,engines,upstream_audit,grounding,reconcile,read_plan,dispatch}.py`）**：
+  - **真 Python 包导入（零 `exec()`）**：彻底移除 `cae_harness.py` 的 `compile()`/`exec()` 装配逻辑，改为进程锁保护下的物理路径 `spec_from_file_location` 真包加载与祖先链重解析点校验，拆出 `_facade.py`、`_uguard.py`、`drivers.py`、`worktree.py` 与 `upstream_audit.py`，并透传门面上下文至并发工作线程。
+  - **可写流工作树隔离与原子回写（`worktree.py`、`dispatch.py`、`reconcile.py`）**：可写 `task`、`gate` 与 `batch` 流在独立隔离工作树（Git 仓库用 `git_worktree`，非 Git 并发流用 `temp_copy`，并隔离工具缓存环境变量）中运行；通过白名单与验收复核后，在按仓库顶层统一的锁内执行冲突校验与支持四阶段逆序回滚的原子回写（过滤验收构建产物），失败、越界或冲突直接丢弃隔离区并将未提交变更转存至 `uncommitted_worktree_changes`（宿主 `changed_files` 置空）。`cmd_gate` 与 `batch kind=gate` 均补齐验收后快照越界复核，`reconcile.py` 严验终态字段不回退历史通过轮次。
+  - **跨工作区参考文件、空思考收口、超时抢救与批次归约（`engines.py`、`dispatch.py`、`reconcile.py`、`grounding.py`）**：为 `task`/`audit`/`gate`/`plan`/`batch`/`followup` 新增 `--ref-files` 与流字段 `ref_files`，启动前校核绝对路径无链接，临时镜像至 `.cae_ref_inputs/` 并在结束后仅清理本次新建镜像与空目录，同步接入 `citation_audit` 与跨工作区未声明路径前置诊断；`thinking_only_empty_output` 同会话最多触发一次禁工具紧凑只读收口（`thinking_only_wrapup`）；软硬超时优先抢救通过 Schema 的终态回执（`timeout_completed_output_salvaged`），遇终态失败事件立即返回不再误捞旧回执；`batch` 新增 `delivery_outcome`（`ok`/`partial`/`failed`）、`succeeded_count`、`failed_count`、`total_headless_streams` 与 `all_failed` 确定性归约字段并由 `reconcile.py` 优先消费；`grounding.py` 收紧字节容量语义锚定并跨 `KiB`/`MiB`/`GiB` 精确分数等价比对，`upstream_audit.py` 安全跳过无像素尺寸的响应式 SVG。
+- **声明式安装计划、零写盘体检、文档整篇重写与离线回归扩充（`install.py`、`tests/test_v31_arch_hardening_offline.py`、`tests/test_harness_offline.py`、`README.md`、`docs/`、`AGENTS.md`、`template/user-guard/{README.md,rules/AGENTS.md,skills/cae-harness/SKILL.md,plugin.json}`、`CITATION.cff`）**：
+  - `install.py` 委托底层原语至 `uguard_core.py`，由单源清单构造器统一向三端 `hooks/_lib/`、四端 `_harness/uguard_core.py` 与可选 `~/.claude/router/uguard_core.py` 分发并纳入漂移体检；引入声明式 `InstallPlan` 与“先写脚本与库 → 再提交策略与注册表 → 成功后清理退役脚本与缓存”的安全提交序；将 `audit_upgrade_status` 拆分为 11 项单一职责子函数并在零写盘作用域内执行，CC-Switch 只读元数据未命中时不创建临时目录或拉起子进程；修复章内受管条目后追加自定义规则及无标准标题文件的保留与幂等迁移。
+  - 新增 `tests/test_v31_arch_hardening_offline.py`（82 项架构不变量与专项边界回归用例）并同步补强 `tests/test_harness_offline.py`；按 T0–T3 受众分层整篇重写并润色全仓公开与契约文档，同步 `3.1.0` 版本元数据。
+
+---
+
 ## [3.0.5] - 2026-12-01
 
 面向全仓安全边界加固、零契约退化同构去重与双侧实测终验，围绕跨端调度内核、三端单入口生命周期钩子、安装分发与路由、公理机器与 Lean 4 真内核、架构图及分层文档完成全量修补与回归闭环（三端 `hooks.json` 保持字节零改动）：

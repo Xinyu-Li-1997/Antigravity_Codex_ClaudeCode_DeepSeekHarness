@@ -2,6 +2,52 @@
 # SPDX-License-Identifier: Apache-2.0
 """_harness.reconcile - 统一基线冻结、义务结算与确定性机械对账表引擎。"""
 
+from __future__ import annotations
+
+import ast
+import datetime
+import json
+import os
+import re
+import stat
+import subprocess
+import uuid
+from pathlib import Path
+
+from . import _facade
+from .config import (
+    HarnessError,
+    IGNORED_DIRS,
+    NAMED_TEXT_FILES,
+    SOURCE_EXTENSIONS,
+    _atomic_json,
+    _atomic_text,
+    _clean_git_env,
+    _headless_tunables,
+    _is_link,
+    _positive_int,
+    _read_json,
+)
+from .engines import (
+    _normalize_rel_file,
+    _snapshot_ignored_dirs,
+    read_agentignore_patterns,
+    snapshot_files,
+)
+from .grounding import (
+    _grounding_excluded_dirs,
+    _iter_visible_doc_lines,
+)
+
+
+def _dispatch_attr(name):
+    override = _facade.resolve(name, None)
+    if override is not None:
+        return override
+    from . import dispatch as _dispatch
+    return getattr(_dispatch, name)
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # ⑦B 统一基线冻结、义务结算与确定性机械对账表引擎
 # ════════════════════════════════════════════════════════════════════════════
@@ -158,11 +204,12 @@ def capture_reconcile_baseline(root, *, ignore_dirs=None, ignore_patterns=None, 
             if isinstance(val, str) and val.startswith('stat:'):
                 uses_stat = True
     dirty_map = _reconcile_git_porcelain(root_path) if root_path.is_dir() else None
+    git_head_fn = _dispatch_attr('_git_head')
     return {
         'schema_version': 1,
         'root': str(root_path),
         'captured_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        'git_head': _git_head(root_path) if root_path.is_dir() else None,
+        'git_head': git_head_fn(root_path) if root_path.is_dir() else None,
         'git_dirty_files': sorted(dirty_map) if isinstance(dirty_map, dict) else [],
         'snapshot_mode': ('stat_metadata' if uses_stat else 'content_sha256') if snap is not None else 'none',
         'ignore_dirs': sorted(ignore_dirs) if ignore_dirs else None,
@@ -356,6 +403,244 @@ def _normalize_reconcile_paths(raw_list, root_path):
     return sorted(set(out))
 
 
+def _host_changed_files_from_entry(entry):
+    """提取实际已落盘宿主仓的变更清单；隔离工作树未提交回宿主时恒返回空列表。"""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get('isolated_worktree') is True:
+        if entry.get('isolated_worktree_committed') is True:
+            if isinstance(entry.get('committed_files'), list):
+                return list(entry['committed_files'])
+            if isinstance(entry.get('changed_files'), list):
+                return list(entry['changed_files'])
+            return []
+        return []
+    if isinstance(entry.get('changed_files'), list):
+        return list(entry['changed_files'])
+    return None
+
+
+def _normalize_client_token(raw):
+    text = str(raw or '').strip().lower()
+    if not text:
+        return ''
+    if ':' in text:
+        text = text.split(':', 1)[0].strip()
+    aliases = {
+        'antigravity': 'agy',
+        'cc': 'claude',
+        'claude-code': 'claude',
+        'deepseek': 'dsh',
+    }
+    return aliases.get(text, text)
+
+
+def _parse_obligation_line_range(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        s_raw, e_raw = raw[0], raw[1]
+        if isinstance(s_raw, bool) or isinstance(e_raw, bool):
+            return None
+        try:
+            ls, le = int(s_raw), int(e_raw)
+        except (TypeError, ValueError):
+            return None
+        return (ls, le) if (ls > 0 and le >= ls) else None
+    if isinstance(raw, dict):
+        s_raw = raw.get('line_start', raw.get('start'))
+        e_raw = raw.get('line_end', raw.get('end'))
+        if isinstance(s_raw, bool) or isinstance(e_raw, bool):
+            return None
+        try:
+            ls, le = int(s_raw), int(e_raw)
+        except (TypeError, ValueError):
+            return None
+        return (ls, le) if (ls > 0 and le >= ls) else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        m = re.fullmatch(r'L?(\d+)\s*[-–~:]\s*L?(\d+)', text, re.I)
+        if m:
+            ls, le = int(m.group(1)), int(m.group(2))
+            return (ls, le) if (ls > 0 and le >= ls) else None
+        m1 = re.fullmatch(r'L?(\d+)', text, re.I)
+        if m1:
+            ln = int(m1.group(1))
+            return (ln, ln) if ln > 0 else None
+    return None
+
+
+def _normalize_stream_line_ranges(raw_ranges, root_path):
+    out = {}
+    if not isinstance(raw_ranges, dict):
+        return out
+    for rk, rv in raw_ranges.items():
+        parsed = _parse_obligation_line_range(rv)
+        if parsed is None:
+            continue
+        key_str = str(rk or '').strip()
+        if not key_str:
+            continue
+        if root_path is not None:
+            try:
+                norm_k = _normalize_rel_file(key_str, root_path)
+            except HarnessError:
+                norm_k = key_str.replace('\\', '/').lstrip('./')
+        else:
+            norm_k = key_str.replace('\\', '/').lstrip('./')
+        out[norm_k] = parsed
+    return out
+
+
+def _records_cover_line_range(records, norm_tgt, req_range):
+    if not records:
+        return False
+    if req_range is None:
+        return True
+    spans = []
+    for rec in records:
+        fr = (rec.get('file_line_ranges') or {}).get(norm_tgt)
+        if fr is None:
+            # 未限制行段的整文件交付覆盖任意要求行段
+            return True
+        spans.append((int(fr[0]), int(fr[1])))
+    if not spans:
+        return False
+    spans.sort()
+    merged = []
+    for s_lo, s_hi in spans:
+        if merged and s_lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], s_hi))
+        else:
+            merged.append((s_lo, s_hi))
+    return any(cs <= req_range[0] and ce >= req_range[1] for cs, ce in merged)
+
+
+def _check_read_obligation(tgt, ob_line_range, required_clients, delivered_records, root_path):
+    if not tgt:
+        return '未知', '未指定目标路径'
+    try:
+        norm_tgt = _normalize_rel_file(tgt, root_path) if root_path else str(tgt).replace('\\', '/').lstrip('./')
+    except HarnessError:
+        norm_tgt = str(tgt).replace('\\', '/').lstrip('./')
+    req_range = _parse_obligation_line_range(ob_line_range)
+    raw_clients = [str(c).strip() for c in (required_clients or ()) if str(c or '').strip()]
+    cand_records = [r for r in delivered_records if r.get('succeeded') and norm_tgt in r.get('delivered', ())]
+    if not raw_clients:
+        if not cand_records:
+            return '缺凭据', '未在已证实交付集合中观测到该文件'
+        if req_range is not None and not _records_cover_line_range(cand_records, norm_tgt, req_range):
+            return '缺凭据', f'已交付行段未覆盖要求行段 L{req_range[0]}-L{req_range[1]}'
+        if req_range is not None:
+            return '已满足', f'已证实交付且覆盖行段 L{req_range[0]}-L{req_range[1]}'
+        return '已满足', '已证实交付（内联或回执读取记录命中）'
+
+    missing_clients = []
+    uncovered_clients = []
+    for rc_raw in raw_clients:
+        rc_low = rc_raw.lower()
+        rc_norm = _normalize_client_token(rc_raw)
+        if ':' in rc_low:
+            matched = [r for r in cand_records if str(r.get('engine') or '').strip().lower() == rc_low]
+        else:
+            matched = [r for r in cand_records if r.get('client') == rc_norm]
+        if not matched:
+            missing_clients.append(rc_raw)
+        elif req_range is not None and not _records_cover_line_range(matched, norm_tgt, req_range):
+            uncovered_clients.append(rc_raw)
+    if missing_clients or uncovered_clients:
+        parts = []
+        if missing_clients:
+            parts.append(f'缺少客户端 {", ".join(missing_clients)} 的交付凭据')
+        if uncovered_clients and req_range is not None:
+            parts.append(f'客户端 {", ".join(uncovered_clients)} 未覆盖要求行段 L{req_range[0]}-L{req_range[1]}')
+        return '缺凭据', '；'.join(parts)
+    if req_range is not None:
+        return '已满足', f'指定客户端（{", ".join(raw_clients)}）已证实交付且覆盖行段 L{req_range[0]}-L{req_range[1]}'
+    return '已满足', f'指定客户端（{", ".join(raw_clients)}）已证实交付'
+
+
+def _extract_payload_delivery_summary(payload, stream_rows, *, is_gate_history=False, gate_final_ok=False):
+    """优先消费 batch 回执新增的确定性归约字段，向后兼容旧回执缺少该字段时回退逐流统计。"""
+    has_explicit = isinstance(payload, dict) and (
+        (isinstance(payload.get('delivery_outcome'), str)
+         and payload.get('delivery_outcome').strip().lower() in ('ok', 'partial', 'failed'))
+        or isinstance(payload.get('all_failed'), bool)
+        or (type(payload.get('succeeded_count')) is int and payload['succeeded_count'] >= 0)
+        or (type(payload.get('failed_count')) is int and payload['failed_count'] >= 0)
+    )
+    if has_explicit:
+        raw_succ = payload.get('succeeded_count')
+        raw_fail = payload.get('failed_count')
+        raw_total = payload.get('total_headless_streams')
+        succ_cnt = raw_succ if (type(raw_succ) is int and raw_succ >= 0) else sum(1 for r in stream_rows if r['succeeded'])
+        fail_cnt = raw_fail if (type(raw_fail) is int and raw_fail >= 0) else sum(1 for r in stream_rows if not r['succeeded'])
+        total_cnt = raw_total if (type(raw_total) is int and raw_total >= 0) else (succ_cnt + fail_cnt)
+        raw_outcome = str(payload.get('delivery_outcome') or '').strip().lower()
+        if raw_outcome not in ('ok', 'partial', 'failed'):
+            if payload.get('all_failed') is True:
+                raw_outcome = 'failed'
+            elif fail_cnt == 0 and total_cnt > 0:
+                raw_outcome = 'ok'
+            elif succ_cnt == 0 and fail_cnt > 0:
+                raw_outcome = 'failed'
+            elif fail_cnt > 0:
+                raw_outcome = 'partial'
+            else:
+                raw_outcome = None
+        all_failed = (
+            payload['all_failed']
+            if isinstance(payload.get('all_failed'), bool)
+            else (raw_outcome == 'failed' or (succ_cnt == 0 and fail_cnt > 0))
+        )
+        return {
+            'source': 'payload_deterministic_summary',
+            'delivery_outcome': raw_outcome,
+            'all_failed': all_failed,
+            'succeeded_count': succ_cnt,
+            'failed_count': fail_cnt,
+            'total_headless_streams': total_cnt,
+        }
+    if is_gate_history:
+        if gate_final_ok:
+            total_rounds = len(stream_rows)
+            if not total_rounds:
+                return None
+            return {
+                'source': 'stream_rows_fallback',
+                'delivery_outcome': 'ok',
+                'all_failed': False,
+                'succeeded_count': total_rounds,
+                'failed_count': 0,
+                'total_headless_streams': total_rounds,
+            }
+        # 顶层 gate 未通过或隔离工作树回写失败时，绝不可回退历史 passed=true 轮次冒充交付成功。
+        round_fails = sum(1 for r in stream_rows if not r['succeeded'])
+        total_cnt = max(1, len(stream_rows))
+        return {
+            'source': 'gate_final_status',
+            'delivery_outcome': 'failed',
+            'all_failed': True,
+            'succeeded_count': 0,
+            'failed_count': max(1, round_fails),
+            'total_headless_streams': total_cnt,
+        }
+    if not stream_rows:
+        return None
+    succ_cnt = sum(1 for r in stream_rows if r['succeeded'])
+    fail_cnt = len(stream_rows) - succ_cnt
+    all_failed = succ_cnt == 0 and fail_cnt > 0
+    outcome = 'ok' if fail_cnt == 0 else ('failed' if all_failed else 'partial')
+    return {
+        'source': 'stream_rows_fallback',
+        'delivery_outcome': outcome,
+        'all_failed': all_failed,
+        'succeeded_count': succ_cnt,
+        'failed_count': fail_cnt,
+        'total_headless_streams': len(stream_rows),
+    }
+
+
 def build_reconciliation_report(
     target_root,
     *,
@@ -383,14 +668,15 @@ def build_reconciliation_report(
     added_files, modified_files, deleted_files = [], [], []
     preexisting_dirty_unchanged = []
     base_git_head = None
-    current_git_head = _git_head(root_path) if root_path.is_dir() else None
+    current_git_head = _dispatch_attr('_git_head')(root_path) if root_path.is_dir() else None
 
     payload_scope_unverified = (
         isinstance(payload, dict) and payload.get('scope_verified') is False
     )
+    payload_host_changes = _host_changed_files_from_entry(payload)
     payload_has_verified_changes = (
         isinstance(payload, dict)
-        and isinstance(payload.get('changed_files'), list)
+        and isinstance(payload_host_changes, list)
         and payload.get('scope_verified', True) is True
     )
     payload_stream_changes = None
@@ -404,9 +690,11 @@ def build_reconciliation_report(
                 continue
             if _st.get('scope_verified') is False:
                 _st_any_unverified = True
-            elif isinstance(_st.get('changed_files'), list) and _st.get('scope_verified', True):
-                _st_any_verified = True
-                _st_changed.update(_normalize_reconcile_paths(_st.get('changed_files'), root_path))
+            else:
+                _st_host_changes = _host_changed_files_from_entry(_st)
+                if isinstance(_st_host_changes, list) and _st.get('scope_verified', True):
+                    _st_any_verified = True
+                    _st_changed.update(_normalize_reconcile_paths(_st_host_changes, root_path))
         if _st_any_unverified and not _st_any_verified:
             payload_scope_unverified = True
         elif _st_any_verified:
@@ -437,7 +725,7 @@ def build_reconciliation_report(
         changes_status = 'unknown'
         base_git_head = base_head_hint or payload_base_commit or None
     elif payload_has_verified_changes and not committed_during_run:
-        raw_changed = _normalize_reconcile_paths(payload.get('changed_files'), root_path)
+        raw_changed = _normalize_reconcile_paths(payload_host_changes, root_path)
         before_snap = baseline.get('snapshot') if has_frozen_snapshot else None
         for rel in raw_changed:
             if root_path.is_dir() and not (root_path / rel).exists():
@@ -561,6 +849,7 @@ def build_reconciliation_report(
 
     # 3. 派单流与只读覆盖对账（区分计划文件、可证实交付、引用缺口与测试验收）
     stream_rows = []
+    delivered_records = []
     all_planned_files = set()
     all_delivered_files = set()
     all_unverified_planned = set()
@@ -571,9 +860,17 @@ def build_reconciliation_report(
         and not isinstance(payload.get('streams'), list)
         and 'completed_units' not in payload
     )
-    gate_final_ok = bool(is_gate_history and (payload.get('status') == 'ok' or payload.get('gate_passed') is True))
+    gate_final_ok = bool(
+        is_gate_history
+        and payload.get('status') == 'ok'
+        and payload.get('gate_passed') is not False
+        and payload.get('isolated_worktree_committed') is not False
+        and payload.get('scope_verified') is not False
+        and not payload.get('scope_violations')
+    )
+    result_streams_fn = _dispatch_attr('_result_streams')
     if isinstance(payload, dict):
-        raw_streams = _result_streams(payload)
+        raw_streams = result_streams_fn(payload)
         for idx, st in enumerate(raw_streams, 1):
             if not isinstance(st, dict):
                 continue
@@ -615,11 +912,29 @@ def build_reconciliation_report(
                 row_ver_exec = bool(st.get('verification_executed', round_vc is not None))
             else:
                 row_status = str(st.get('status') or ('ok' if st.get('succeeded', payload.get('status') == 'ok') else 'failed'))
-                row_succeeded = bool(st.get('succeeded', st.get('status', payload.get('status')) == 'ok'))
+                row_succeeded = (
+                    bool(st.get('succeeded', st.get('status', payload.get('status')) == 'ok'))
+                    and st.get('isolated_worktree_committed') is not False
+                    and (payload.get('isolated_worktree_committed') is not False if st is payload else True)
+                )
                 row_ver_exec = bool(st.get('verification_executed', payload.get('verification_executed', False)))
+            row_engine = str(st.get('engine') or inv.get('engine') or payload.get('engine') or '')
+            row_client = _normalize_client_token(st.get('client') or row_engine)
+            row_ranges = _normalize_stream_line_ranges(
+                st.get('file_line_ranges') or inv.get('file_line_ranges') or (payload.get('file_line_ranges') if st is payload else None),
+                root_path,
+            )
+            delivered_records.append({
+                'stream_id': sid,
+                'engine': row_engine,
+                'client': row_client,
+                'succeeded': row_succeeded,
+                'delivered': set(delivered),
+                'file_line_ranges': row_ranges,
+            })
             stream_rows.append({
                 'stream_id': sid,
-                'engine': str(st.get('engine') or payload.get('engine') or ''),
+                'engine': row_engine,
                 'model': str(st.get('model') or payload.get('model') or ''),
                 'status': row_status,
                 'succeeded': row_succeeded,
@@ -630,6 +945,9 @@ def build_reconciliation_report(
                 'verification_executed': row_ver_exec,
                 'verify_exit_code': st.get('verify_exit_code', payload.get('verify_exit_code')),
             })
+    delivery_summary = _extract_payload_delivery_summary(
+        payload, stream_rows, is_gate_history=is_gate_history, gate_final_ok=gate_final_ok,
+    )
 
     # 4. 确定性结构逻辑关系图（AST 直接导入 + Markdown 显式相对链接 + 强反引号引用 vs 普通词法提及计数）
     relations = []
@@ -771,12 +1089,9 @@ def build_reconciliation_report(
         kind = ob['kind']
         tgt = ob['target']
         if kind == 'read':
-            if not tgt:
-                st_label, detail = '未知', '未指定目标路径'
-            elif tgt in all_delivered_files:
-                st_label, detail = '已满足', '已证实交付（内联或回执读取记录命中）'
-            else:
-                st_label, detail = '缺凭据', '未在已证实交付集合中观测到该文件'
+            st_label, detail = _check_read_obligation(
+                tgt, ob.get('line_range'), ob.get('required_clients'), delivered_records, root_path,
+            )
         elif kind == 'modify':
             if not tgt:
                 st_label, detail = '未知', '未指定目标路径'
@@ -787,12 +1102,14 @@ def build_reconciliation_report(
             else:
                 st_label, detail = '未改·待复核', '要求修改但起止内容未变'
         elif kind == 'review':
-            if tgt and tgt in all_delivered_files:
-                st_label, detail = '已满足', '目标已证实交付审查'
-            elif tgt and tgt in changed_set:
-                st_label, detail = '已满足', '本轮已修改覆盖'
-            else:
-                st_label, detail = '未改·待复核', '缺少本版复核交付凭据'
+            st_label, detail = _check_read_obligation(
+                tgt, ob.get('line_range'), ob.get('required_clients'), delivered_records, root_path,
+            )
+            if st_label != '已满足':
+                if tgt and not ob.get('required_clients') and _parse_obligation_line_range(ob.get('line_range')) is None and tgt in changed_set:
+                    st_label, detail = '已满足', '本轮已修改覆盖'
+                elif st_label == '缺凭据' and not ob.get('required_clients') and _parse_obligation_line_range(ob.get('line_range')) is None:
+                    st_label, detail = '未改·待复核', '缺少本版复核交付凭据'
         elif kind == 'test':
             executed_rows = [row for row in stream_rows if row['verification_executed']]
             if is_gate_history:
@@ -800,26 +1117,43 @@ def build_reconciliation_report(
                 passed = bool(
                     executed and (
                         gate_final_ok
-                        or (executed_rows and executed_rows[-1]['verify_exit_code'] == 0)
+                        or (
+                            executed_rows
+                            and executed_rows[-1]['verify_exit_code'] == 0
+                            and executed_rows[-1]['status'] != 'scope_violation'
+                            and executed_rows[-1]['succeeded']
+                        )
                     )
                 )
             else:
                 executed = bool(executed_rows)
-                passed = executed and all((row['verify_exit_code'] == 0) for row in executed_rows)
+                passed = executed and all(
+                    (row['verify_exit_code'] == 0 and row['status'] != 'scope_violation')
+                    for row in executed_rows
+                )
             if passed:
                 st_label, detail = '已满足', '受管验收命令已运行且退出码为 0'
             elif executed:
-                st_label, detail = '已失败', '受管验收命令退出码非零'
+                st_label, detail = '已失败', '受管验收命令退出码非零或触发验收越界'
             else:
                 st_label, detail = '缺凭据', '本回执中未观测到受管测试执行记录'
         elif kind == 'final_audit':
             if is_gate_history:
                 if gate_final_ok:
                     st_label, detail = '已满足', '门禁循环已收敛通过'
-                elif stream_rows:
-                    st_label, detail = '已失败', '门禁循环最终未通过'
+                elif stream_rows or (isinstance(payload, dict) and (payload.get('status') != 'ok' or payload.get('isolated_worktree_committed') is False)):
+                    st_label, detail = '已失败', '门禁循环最终未通过或隔离工作树回写失败'
                 else:
                     st_label, detail = '缺凭据', '缺少门禁终态回执'
+            elif delivery_summary and delivery_summary['source'] == 'payload_deterministic_summary':
+                if (delivery_summary['delivery_outcome'] == 'ok'
+                        and not delivery_summary['all_failed']
+                        and delivery_summary['failed_count'] == 0):
+                    st_label, detail = '已满足', '全部派单流成功终态'
+                elif delivery_summary['all_failed'] or delivery_summary['delivery_outcome'] == 'failed':
+                    st_label, detail = '已失败', f"全部 {delivery_summary['failed_count']} 路派单流失败（all_failed=true）"
+                else:
+                    st_label, detail = '已失败', f"存在 {delivery_summary['failed_count']} 路未成功的派单流"
             elif stream_rows and all(row['succeeded'] for row in stream_rows):
                 st_label, detail = '已满足', '全部派单流成功终态'
             elif stream_rows:
@@ -841,7 +1175,7 @@ def build_reconciliation_report(
         })
     if isinstance(payload, dict):
         violations = list(payload.get('scope_violations') or [])
-        for st in _result_streams(payload):
+        for st in result_streams_fn(payload):
             if isinstance(st, dict) and st.get('scope_violations'):
                 violations.extend(st['scope_violations'])
         if violations:
@@ -852,12 +1186,32 @@ def build_reconciliation_report(
                 'detail': f'检测到 {len(set(violations))} 处写入越界',
             })
         failed_streams = [] if gate_final_ok else [row['stream_id'] for row in stream_rows if not row['succeeded']]
-        if failed_streams:
+        if not gate_final_ok and delivery_summary and (
+            delivery_summary['all_failed'] or delivery_summary['delivery_outcome'] == 'failed'
+        ):
+            fail_cnt = delivery_summary['failed_count'] or len(failed_streams)
             derived_alerts.append({
                 'severity': 'red',
                 'kind': 'stream_not_ok',
-                'target': ', '.join(failed_streams),
-                'detail': f'存在 {len(failed_streams)} 路未成功流（不可宣称全部成功）',
+                'target': ', '.join(failed_streams) or 'all_streams',
+                'detail': f'全部 {fail_cnt} 路派单流失败（delivery_outcome=failed，0 路成功，不可宣称部分或全部成功）',
+            })
+        elif failed_streams or (
+            not gate_final_ok
+            and delivery_summary
+            and delivery_summary['source'] == 'payload_deterministic_summary'
+            and delivery_summary['failed_count'] > 0
+        ):
+            fail_cnt = (
+                delivery_summary['failed_count']
+                if (delivery_summary and delivery_summary['source'] == 'payload_deterministic_summary')
+                else len(failed_streams)
+            )
+            derived_alerts.append({
+                'severity': 'red',
+                'kind': 'stream_not_ok',
+                'target': ', '.join(failed_streams) or f'{fail_cnt} streams',
+                'detail': f'存在 {fail_cnt} 路未成功流（不可宣称全部成功）',
             })
     for ob in obligation_results:
         if ob['status'] in ('已失败', '缺凭据', '未改·待复核'):
@@ -948,6 +1302,13 @@ def build_reconciliation_report(
         summary_parts.append(f'只读交付 {len(all_delivered_files)}/{len(all_delivered_files)}')
     if obligation_gap_count or readonly_gap_count or cross_gap_count:
         summary_parts.append(f'缺口 {obligation_gap_count + readonly_gap_count + cross_gap_count} 项')
+    failed_streams_count = int(delivery_summary['failed_count']) if isinstance(delivery_summary, dict) else 0
+    succeeded_streams_count = int(delivery_summary['succeeded_count']) if isinstance(delivery_summary, dict) else 0
+    if failed_streams_count > 0:
+        if delivery_summary and delivery_summary.get('all_failed'):
+            summary_parts.append(f'全部失败（失败流 {failed_streams_count} 路）')
+        else:
+            summary_parts.append(f'失败流 {failed_streams_count} 路（成功 {succeeded_streams_count} 路）')
     summary_line = '；'.join(summary_parts)
 
     packet_sha256 = None
@@ -971,6 +1332,10 @@ def build_reconciliation_report(
         'baseline_source': baseline_source,
         'snapshot_mode': snapshot_mode,
         'changes_status': changes_status,
+        'delivery_outcome': delivery_summary['delivery_outcome'] if delivery_summary else None,
+        'all_failed': delivery_summary['all_failed'] if delivery_summary else False,
+        'succeeded_count': delivery_summary['succeeded_count'] if delivery_summary else 0,
+        'failed_count': delivery_summary['failed_count'] if delivery_summary else 0,
         'base_git_head': base_git_head,
         'current_git_head': current_git_head,
         'preexisting_dirty_unchanged': preexisting_dirty_unchanged,
@@ -996,6 +1361,9 @@ def build_reconciliation_report(
             'citation_gaps': len(all_citation_gaps),
             'obligations_total': len(obligation_results),
             'obligation_gaps': obligation_gap_count,
+            'streams_succeeded': delivery_summary['succeeded_count'] if delivery_summary else 0,
+            'streams_failed': delivery_summary['failed_count'] if delivery_summary else 0,
+            'streams_total': delivery_summary['total_headless_streams'] if delivery_summary else 0,
         },
         'changes': {
             'added': added_files,
@@ -1120,6 +1488,13 @@ def render_reconciliation_markdown(report):
 
     lines.extend(['', '---', '', '## 四、派单流状态、只读交付覆盖与义务结算', ''])
     streams = report.get('streams') or []
+    if report.get('delivery_outcome'):
+        lines.append(
+            f"- **派单归约终态**：`delivery_outcome={report['delivery_outcome']}`"
+            f"（成功 `{report.get('succeeded_count', 0)}` / 失败 `{report.get('failed_count', 0)}`"
+            f"；`all_failed={'true' if report.get('all_failed') else 'false'}`）"
+        )
+        lines.append('')
     if streams:
         lines.append('| 流号 | 引擎 / 模型 | 终态 | 计划文件 | 可证实交付 | 引用缺口 | 验收命令 |')
         lines.append('| --- | --- | --- | ---: | ---: | ---: | --- |')
@@ -1168,21 +1543,23 @@ def _write_reconciliation_artifact(report, md_path, *, json_path=None, redact=Fa
         if os.path.lexists(anc) and _is_link(anc):
             raise HarnessError(f'拒绝通过符号链接写入机械对账表: {anc}')
     md_text = render_reconciliation_markdown(report)
-    if redact:
-        md_text = _redact_public(md_text)
+    redact_fn = _dispatch_attr('_redact_public') if redact else None
+    if redact_fn is not None:
+        md_text = redact_fn(md_text)
     _atomic_text(md_target, md_text)
     if json_path is not None:
         jt = Path(json_path).expanduser()
         for anc in (jt.parent, jt):
             if os.path.lexists(anc) and _is_link(anc):
                 raise HarnessError(f'拒绝通过符号链接写入机械对账 JSON: {anc}')
-        _atomic_json(jt, _redact_public(report) if redact else report)
+        _atomic_json(jt, redact_fn(report) if redact_fn is not None else report)
     return str(md_target.resolve())
 
 
 def cmd_reconcile(args):
     """用户点名离线硬触发：生成纯确定性机械对账表并返回单行摘要与查看链接。"""
-    target, root = _target(args)
+    target, root = _dispatch_attr('_target')(args)
+    inspection_print = _dispatch_attr('_inspection_print')
     if getattr(args, 'save_baseline', ''):
         snap_patterns = read_agentignore_patterns(root) if root.is_dir() else None
         base_obj = capture_reconcile_baseline(root, ignore_patterns=snap_patterns)
@@ -1199,7 +1576,7 @@ def cmd_reconcile(args):
             'tracked_file_count': len(base_obj.get('snapshot') or {}),
             'preexisting_dirty_count': len(base_obj.get('git_dirty_files') or []),
         }
-        return _inspection_print(args, res)
+        return inspection_print(args, res)
 
     baseline = None
     if getattr(args, 'baseline_file', ''):
@@ -1229,7 +1606,7 @@ def cmd_reconcile(args):
     if getattr(args, 'output_md', ''):
         md_path = Path(args.output_md).expanduser()
     else:
-        plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
+        plan_dir = _dispatch_attr('resolve_dispatch_plan_dir')(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
         md_path = plan_dir / 'reconcile' / f'{run_id}_reconcile.md'
     saved_md = _write_reconciliation_artifact(report, md_path, redact=bool(getattr(args, 'redact', False)))
     md_uri = Path(saved_md).as_uri()
@@ -1243,10 +1620,17 @@ def cmd_reconcile(args):
         'counts': report['counts'],
         'baseline_source': report['baseline_source'],
         'changes_status': report['changes_status'],
+        'delivery_outcome': report['delivery_outcome'],
+        'all_failed': report['all_failed'],
+        'succeeded_count': report['succeeded_count'],
+        'failed_count': report['failed_count'],
         'alerts': report['alerts'][:_RECONCILE_TOP_SCREEN_ITEMS],
         'pending_review_top': report['pending_review'][:_RECONCILE_TOP_SCREEN_ITEMS],
         'honesty_boundary': report['honesty_boundary'],
     }
-    return _inspection_print(args, out)
+    return inspection_print(args, out)
+
+
+_facade.wrap_module_functions(globals())
 
 

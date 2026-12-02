@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import copy
 from contextlib import closing
+import errno
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -72,6 +74,95 @@ RESIDUE_ENV = (
 )
 
 
+def _bootstrap_is_link(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+        tag = getattr(st, "st_reparse_tag", None)
+        if not isinstance(tag, int) or isinstance(tag, bool) or tag == 0:
+            return True
+        return tag not in (0x80000013, 0x80000017) and not (0x9000001A <= tag <= 0x9000F01A and (tag & 0xFFFF0FFF) == 0x9000001A)
+    return False
+
+
+def _bootstrap_has_link_in_chain(path: Path) -> bool:
+    cur = Path(os.path.abspath(str(path)))
+    for anc in (cur, *cur.parents):
+        if _bootstrap_is_link(anc):
+            return True
+    return False
+
+
+def _is_trusted_repo_anchor(root: Path) -> bool:
+    if _bootstrap_has_link_in_chain(root):
+        return False
+    install_py = root / "install.py"
+    plugin_json = root / "template" / "user-guard" / "plugin.json"
+    try:
+        if _bootstrap_has_link_in_chain(install_py) or not install_py.is_file():
+            return False
+        if _bootstrap_has_link_in_chain(plugin_json) or not plugin_json.is_file():
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _is_shared_temp_or_root(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+        if resolved == resolved.parent:
+            return True
+        shared = {Path(tempfile.gettempdir()).resolve()}
+        for raw in ("/tmp", "/var/tmp"):
+            try:
+                shared.add(Path(raw).resolve())
+            except OSError:
+                pass
+        return resolved in shared
+    except OSError:
+        return True
+
+
+def _load_uguard_core() -> Any:
+    here_dir = Path(os.path.realpath(__file__)).parent
+    candidates: List[Path] = [
+        here_dir / "uguard_core.py",
+        here_dir / "_lib" / "uguard_core.py",
+    ]
+    if here_dir.name == "router" and not _is_shared_temp_or_root(here_dir.parent):
+        candidates.append(here_dir.parent / "hooks" / "_lib" / "uguard_core.py")
+    if (
+        len(here_dir.parents) > 2
+        and here_dir.name == "router"
+        and here_dir.parent.name == "claude"
+        and here_dir.parents[1].name == "template"
+        and _is_trusted_repo_anchor(here_dir.parents[2])
+    ):
+        candidates.append(here_dir.parents[2] / "template" / "user-guard" / "hooks" / "_lib" / "uguard_core.py")
+    for cand in candidates:
+        try:
+            if _bootstrap_has_link_in_chain(cand) or not cand.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location("_uguard_core_ccswitch", cand)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except (OSError, ImportError, SyntaxError, ValueError, RuntimeError):
+            continue
+    return None
+
+
+_UGUARD_CORE = _load_uguard_core()
+
+
 def default_router_port() -> int:
     doc = _load_fleet_profile_doc()
     if isinstance(doc, dict):
@@ -85,6 +176,8 @@ def default_router_port() -> int:
 
 
 def _deep_merge_profile_local(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
+    if _UGUARD_CORE is not None:
+        return _UGUARD_CORE.merge_profile_overlay(base, overlay, clamp_safety=True)
     import math
     merged: Dict[str, Any] = copy.deepcopy(base)
 
@@ -115,6 +208,13 @@ def _deep_merge_profile_local(base: Dict[str, Any], overlay: Dict[str, Any]) -> 
 
 
 def _read_fleet_profile_candidate(candidate: Path) -> Optional[Dict[str, Any]]:
+    if _UGUARD_CORE is not None:
+        return _UGUARD_CORE.try_load_profile_with_local(
+            candidate,
+            require_base_schema_version=False,
+            clamp_safety=True,
+            link_check=_is_reparse_or_symlink,
+        )
     try:
         if not candidate.is_file() or _is_reparse_or_symlink(candidate):
             return None
@@ -239,6 +339,20 @@ def _validate_nonlink_path(path: Path) -> Path:
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     target = _validate_nonlink_path(path)
+    if _UGUARD_CORE is not None:
+        try:
+            _UGUARD_CORE.atomic_write_bytes(
+                target,
+                data,
+                mode=0o600,
+                fsync=True,
+                link_check=_is_reparse_or_symlink,
+            )
+            return
+        except OSError as exc:
+            if exc.errno == errno.EINVAL:
+                raise ValueError(f"Refusing to write through symbolic link or reparse point: {target}") from exc
+            raise
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".claude-switch-", suffix=".json", dir=str(target.parent))
     try:
@@ -294,28 +408,14 @@ def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
-_WIN_LINK_REPARSE_TAGS = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
-})
-
-
 def _quote_sql_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        st = path.lstat()
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
-        tag = getattr(st, "st_reparse_tag", 0)
-        return tag == 0 or tag in _WIN_LINK_REPARSE_TAGS
-    return False
+    if _UGUARD_CORE is not None:
+        return bool(_UGUARD_CORE.is_reparse_or_link(path))
+    return _bootstrap_is_link(path)
 
 
 def _query_skills_state(con: sqlite3.Connection) -> Tuple[int, List[str], List[Dict[str, Any]]]:

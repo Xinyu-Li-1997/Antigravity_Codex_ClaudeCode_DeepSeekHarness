@@ -16,7 +16,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(?:run_command|command_status|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|sed_file|notebook_edit|apply_patch|read_file|view_file|view_image|open_image|generate_image|imagegen|manage_task|run_workflow|swarm|invoke_subagent|define_subagent|manage_subagents|send_message|post_message|swarm_wait|schedule|browser_.*|call_mcp_tool)$",
+        "matcher": "^(?:run_command|command_status|write_file|write_to_file|edit_file|replace_file_content|sed_file|apply_patch|read_file|view_file|view_image|open_image|generate_image|imagegen|manage_task|run_workflow|swarm|invoke_subagent|define_subagent|manage_subagents|send_message|post_message|swarm_wait|schedule|browser_.*|call_mcp_tool)$",
         "hooks": [
           {
             "type": "command",

@@ -2,6 +2,59 @@
 # SPDX-License-Identifier: Apache-2.0
 """_harness.read_plan - 读前尺寸评估、保守层级分片规划与跨端盲读汇总核对。"""
 
+from __future__ import annotations
+
+import datetime
+import os
+import re
+import uuid
+from pathlib import Path
+
+from . import _facade
+from .catalog import probe_backends, resolve_execution_profile
+from .config import (
+    HarnessError,
+    IGNORED_DIRS,
+    _atomic_json,
+    _atomic_text,
+    _engine_parts,
+    _headless_tunables,
+    _is_link,
+    _peer_auto_ready,
+    _positive_int,
+    _read_json,
+    _safe_state_id,
+    choose_engine,
+    resolve_caller,
+)
+from .engines import (
+    _inline_readonly_cap_bytes,
+    _normalize_isolation,
+    _normalize_rel_file,
+    _snapshot_ignored_dirs,
+    _validate_isolation,
+    estimate_tokens_from_bytes,
+)
+from .reconcile import (
+    _RECONCILE_MAX_ACTIVE_FILES,
+    _RECONCILE_TOP_SCREEN_ITEMS,
+    _classify_reconcile_file,
+    _extract_md_links_and_citations,
+    _extract_py_ast_metadata,
+    _normalize_obligations,
+    _normalize_reconcile_paths,
+    _reconcile_excluded_dirs,
+)
+
+
+def _dispatch_attr(name):
+    override = _facade.resolve(name, None)
+    if override is not None:
+        return override
+    from . import dispatch as _dispatch
+    return getattr(_dispatch, name)
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # ⑦C 阶段 2：读前尺寸评估、超大单文件行段切分与保守层级分片规划（read-plan）
 # ════════════════════════════════════════════════════════════════════════════
@@ -896,9 +949,9 @@ def render_read_plan_markdown(plan_report):
 
 def cmd_read_plan(args):
     """纯离线读前尺寸评估与保守层级分片规划入口：输出 3 句话简报并落盘完整清单与可选 spec.json。"""
-    target, _root = _target(args)
+    target, _root = _dispatch_attr('_target')(args)
     caller = resolve_caller(args.caller)
-    backends = _args_backends(args, refresh_model_cache=False)
+    backends = _dispatch_attr('_args_backends')(args, refresh_model_cache=False)
     plan_id = uuid.uuid4().hex
     report = build_read_plan(
         target,
@@ -918,21 +971,22 @@ def cmd_read_plan(args):
         clean_room=bool(getattr(args, 'clean_room', False)),
         isolation=getattr(args, 'isolation', '') or '',
     )
-    plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
+    plan_dir = _dispatch_attr('resolve_dispatch_plan_dir')(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
     rp_dir = plan_dir / 'read_plans'
     if os.path.lexists(rp_dir) and _is_link(rp_dir):
         raise HarnessError(f'拒绝通过符号链接目录写入阅读计划: {rp_dir}')
     md_path = Path(args.output_md).expanduser() if getattr(args, 'output_md', '') else (rp_dir / f'{plan_id}_read_plan.md')
     json_path = rp_dir / f'{plan_id}_read_plan.json'
     redact = bool(getattr(args, 'redact', False))
+    redact_fn = _dispatch_attr('_redact_public') if redact else None
     for anc in (md_path.parent, md_path, json_path.parent, json_path):
         if os.path.lexists(anc) and _is_link(anc):
             raise HarnessError(f'拒绝通过符号链接写入阅读计划文件: {anc}')
     md_text = render_read_plan_markdown(report)
-    if redact:
-        md_text = _redact_public(md_text)
+    if redact_fn is not None:
+        md_text = redact_fn(md_text)
     _atomic_text(md_path, md_text)
-    _atomic_json(json_path, _redact_public(report) if redact else report)
+    _atomic_json(json_path, redact_fn(report) if redact_fn is not None else report)
     saved_md = str(md_path.resolve())
     saved_json = str(json_path.resolve())
 
@@ -946,10 +1000,10 @@ def cmd_read_plan(args):
             {k: v for k, v in st.items() if not k.startswith('_')}
             for st in report['spec_streams']
         ]
-        _atomic_json(spec_out, _redact_public(clean_streams) if redact else clean_streams)
+        _atomic_json(spec_out, redact_fn(clean_streams) if redact_fn is not None else clean_streams)
         emitted_spec = str(spec_out.resolve())
 
-    sid = _session_id(args)
+    sid = _dispatch_attr('_session_id')(args)
     if sid:
         ptr_path = rp_dir / f'session_{_safe_state_id(sid)}_latest.json'
         if not (os.path.lexists(ptr_path) and _is_link(ptr_path)):
@@ -988,7 +1042,7 @@ def cmd_read_plan(args):
         'excluded_archive_dirs': report['excluded_archive_dirs'],
         'honesty_boundary': report['honesty_boundary'],
     }
-    return _inspection_print(args, out)
+    return _dispatch_attr('_inspection_print')(args, out)
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1042,7 +1096,7 @@ def _extract_cross_check_streams(receipt_obj, root_path):
             if eng:
                 audit_findings_by_engine.setdefault(eng, []).append(sf)
 
-    raw_streams = _result_streams(receipt_obj)
+    raw_streams = _dispatch_attr('_result_streams')(receipt_obj)
     attached_audit_engines = set()
     for idx, st in enumerate(raw_streams, 1):
         if not isinstance(st, dict):
@@ -1651,7 +1705,7 @@ def render_cross_check_markdown(report):
 
 def cmd_cross_check(args):
     """纯离线跨端分片读取汇总核对入口：对比多份回执与阅读计划分母并落盘 Markdown/JSON。"""
-    target, root = _target(args)
+    target, root = _dispatch_attr('_target')(args)
     raw_receipts = getattr(args, 'receipt', None) or []
     if not raw_receipts:
         raise HarnessError('cross-check 至少需要一份 --receipt 回执 JSON 路径')
@@ -1677,21 +1731,22 @@ def cmd_cross_check(args):
         read_plan=read_plan,
         obligations=obligations,
     )
-    plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
+    plan_dir = _dispatch_attr('resolve_dispatch_plan_dir')(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
     rec_dir = plan_dir / 'reconcile'
     if os.path.lexists(rec_dir) and _is_link(rec_dir):
         raise HarnessError(f'拒绝通过符号链接目录写入跨端核对表: {rec_dir}')
     md_path = Path(args.output_md).expanduser() if getattr(args, 'output_md', '') else (rec_dir / f'{run_id}_cross_check.md')
     json_path = rec_dir / f'{run_id}_cross_check.json'
     redact = bool(getattr(args, 'redact', False))
+    redact_fn = _dispatch_attr('_redact_public') if redact else None
     for anc in (md_path.parent, md_path, json_path.parent, json_path):
         if os.path.lexists(anc) and _is_link(anc):
             raise HarnessError(f'拒绝通过符号链接写入跨端核对文件: {anc}')
     md_text = render_cross_check_markdown(report)
-    if redact:
-        md_text = _redact_public(md_text)
+    if redact_fn is not None:
+        md_text = redact_fn(md_text)
     _atomic_text(md_path, md_text)
-    _atomic_json(json_path, _redact_public(report) if redact else report)
+    _atomic_json(json_path, redact_fn(report) if redact_fn is not None else report)
     saved_md = str(md_path.resolve())
     saved_json = str(json_path.resolve())
 
@@ -1710,6 +1765,9 @@ def cmd_cross_check(args):
         'r6_source_check_top': report['r6_source_check_list'][:_RECONCILE_TOP_SCREEN_ITEMS],
         'honesty_boundary': report['honesty_boundary'],
     }
-    return _inspection_print(args, out)
+    return _dispatch_attr('_inspection_print')(args, out)
+
+
+_facade.wrap_module_functions(globals())
 
 

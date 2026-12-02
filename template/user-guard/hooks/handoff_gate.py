@@ -40,6 +40,11 @@ if str(HOOKS_DIR) not in sys.path:
 import user_words  # noqa: E402
 from _lib import adaptive_policy as _adaptive_policy  # noqa: E402
 from _lib import shell_lex as _shell_lex  # noqa: E402
+from _lib import uguard_core as _core  # noqa: E402
+from _lib.hook_io import (  # noqa: E402
+    load_handoff_policy_override as _load_handoff_policy_override,
+    pre_tool_failure as _pre_tool_failure,
+)
 from _lib.process_guard import install_hook_self_guard  # noqa: E402
 
 user_words.ensure_utf8_stdio()
@@ -2251,7 +2256,7 @@ def _scan_codex_compactions(transcript: Path, ledger: Dict[str, Any]) -> Optiona
             offset = stream.tell()
             stream.seek(max(0, offset - 128))
             anchor = hashlib.sha256(stream.read(min(128, offset))).hexdigest()
-            cursor.update(offset=offset, anchor=anchor)
+            cursor.update(offset=offset, anchor=anchor, partialTail=(offset < stat.st_size))
             ledger["files"][path_key] = cursor
             if cursor.get("unreadable"):
                 return "轨迹中存在不可解析的相关记录"
@@ -2423,6 +2428,7 @@ def _codex_tool_kind(payload: Dict[str, Any]) -> Tuple[str, List[Path]]:
 
 def _reconcile_claude_compactions(payload: Dict[str, Any], transcript: Path, state: Dict[str, Any]) -> None:
     """增量登记边界；同一边界的 PostCompact / SessionStart 观察只计一次，显式 manual 压缩单列不入自动熔断计数。"""
+    had_ledger = "claudeCompactionLedger" in state
     ledger = state.setdefault("claudeCompactionLedger", {"files": {}, "records": {}, "observations": {}})
     if not isinstance(ledger, dict) or any(not isinstance(ledger.get(key), dict)
                                           for key in ("files", "records", "observations")):
@@ -2436,8 +2442,25 @@ def _reconcile_claude_compactions(payload: Dict[str, Any], transcript: Path, sta
     if not isinstance(manual_records, dict):
         manual_records = {}
         ledger["manualRecords"] = manual_records
-    new_boundaries = []
-    new_manual_boundaries = []
+    obs_meta = ledger.setdefault("observationMeta", {})
+    if not isinstance(obs_meta, dict):
+        obs_meta = {}
+        ledger["observationMeta"] = obs_meta
+    obs_aliases = ledger.setdefault("observationAliases", {})
+    if not isinstance(obs_aliases, dict):
+        obs_aliases = {}
+        ledger["observationAliases"] = obs_aliases
+    if not had_ledger:
+        raw_prev = state.get("compactionCount", 0)
+        if type(raw_prev) is int and raw_prev > 0:
+            ledger.setdefault("legacyBaseCount", raw_prev)
+    raw_legacy = ledger.get("legacyBaseCount", 0)
+    legacy_base = raw_legacy if type(raw_legacy) is int and raw_legacy >= 0 else 0
+
+    new_boundaries: List[str] = []
+    new_manual_boundaries: List[str] = []
+    new_boundary_events: List[Tuple[str, bool]] = []
+    partial_tail = False
     with transcript.open("rb") as stream:
         stat = os.fstat(stream.fileno())
         identity = [stat.st_dev, stat.st_ino]
@@ -2457,6 +2480,7 @@ def _reconcile_claude_compactions(payload: Dict[str, Any], transcript: Path, sta
             raw = stream.readline(stat.st_size - row_offset)
             if not raw.endswith(b"\n"):
                 stream.seek(row_offset)
+                partial_tail = True
                 issues.append("Claude 轨迹末尾记录待写完")
                 break
             if not raw.strip():
@@ -2478,60 +2502,316 @@ def _reconcile_claude_compactions(payload: Dict[str, Any], transcript: Path, sta
             is_manual_entry = str(entry.get("trigger") or cmeta.get("trigger") or "").strip().lower() == "manual"
             if is_manual_entry:
                 if key not in manual_records:
-                    manual_records[key] = {"path": str(transcript), "offset": row_offset}
+                    inherited_pc = False
+                    inherited_ss = False
+                    # 若此前已有预刷盘手动 hook 占位键（manual:* 且无落盘 offset），由真实手动边界回绑替换并继承配对标记防双计
+                    for syn_key in list(manual_records.keys()):
+                        syn_val = manual_records.get(syn_key)
+                        if (
+                            isinstance(syn_key, str)
+                            and syn_key.startswith("manual:")
+                            and isinstance(syn_val, dict)
+                            and "offset" not in syn_val
+                        ):
+                            inherited_pc = bool(syn_val.get("paired_post_compact") or syn_val.get("source") == "PostCompact")
+                            inherited_ss = bool(syn_val.get("paired_session_start") or syn_val.get("source") == "SessionStart")
+                            manual_records.pop(syn_key, None)
+                            break
+                    m_rec: Dict[str, Any] = {"path": str(transcript), "offset": row_offset}
+                    if inherited_pc:
+                        m_rec["paired_post_compact"] = True
+                    if inherited_ss:
+                        m_rec["paired_session_start"] = True
+                    manual_records[key] = m_rec
                     new_manual_boundaries.append(key)
+                    new_boundary_events.append((key, True))
             else:
                 if key not in records:
                     records[key] = {"path": str(transcript), "offset": row_offset}
                     new_boundaries.append(key)
+                    new_boundary_events.append((key, False))
             cursor["latestBoundary"] = key
             cursor["latestBoundaryManual"] = is_manual_entry
+            cursor["latestBoundaryEndOffset"] = stream.tell()
         offset = stream.tell()
         stream.seek(max(0, offset - 128))
         anchor = hashlib.sha256(stream.read(min(128, offset))).hexdigest()
-        cursor.update(offset=offset, anchor=anchor)
+        cursor.update(offset=offset, anchor=anchor, partialTail=partial_tail)
         ledger["files"][path_key] = cursor
     if cursor.get("unreadable"):
         issues.append("Claude 轨迹存在不可解析记录")
-    # 先到达的 hook 观察在边界刷盘后并入对应记录，避免两套来源相加。
-    pending = [key for key, value in observations.items() if not value]
-    for pending_key, boundary in zip(pending, new_boundaries):
-        observations[pending_key] = boundary
+
+    def _copy_slot_pairing(slot_key: str, target_rec: Any) -> None:
+        if not isinstance(target_rec, dict):
+            return
+        meta = obs_meta.get(slot_key)
+        if not isinstance(meta, dict):
+            return
+        if meta.get("paired_post_compact") or meta.get("event") == "PostCompact":
+            target_rec["paired_post_compact"] = True
+        if meta.get("paired_session_start") or meta.get("event") == "SessionStart":
+            target_rec["paired_session_start"] = True
+
+    def _mark_record_event(target_rec: Any, ev_name: str) -> None:
+        if not isinstance(target_rec, dict):
+            return
+        if ev_name == "PostCompact":
+            target_rec["paired_post_compact"] = True
+        elif ev_name == "SessionStart":
+            target_rec["paired_session_start"] = True
+
+    # 先到达的 hook 观察在边界刷盘后按时间序回绑（含手动边界回绑未声明 trigger 的 SessionStart 观察），避免双计或永久幻影计数。
+    for boundary_key, is_manual_boundary in new_boundary_events:
+        if not is_manual_boundary:
+            bound_slot: Optional[str] = None
+            if boundary_key in observations and not observations[boundary_key]:
+                observations[boundary_key] = boundary_key
+                bound_slot = boundary_key
+            elif boundary_key in obs_aliases and observations.get(obs_aliases[boundary_key]) == "":
+                bound_slot = obs_aliases[boundary_key]
+                observations[bound_slot] = boundary_key
+            else:
+                for pending_key, value in observations.items():
+                    if not value:
+                        observations[pending_key] = boundary_key
+                        bound_slot = pending_key
+                        break
+            if bound_slot is not None:
+                _copy_slot_pairing(bound_slot, records.get(boundary_key))
+        else:
+            manual_tag = f"manual:{boundary_key}"
+            bound_slot = None
+            if boundary_key in observations and not observations[boundary_key]:
+                observations[boundary_key] = manual_tag
+                bound_slot = boundary_key
+            elif boundary_key in obs_aliases and observations.get(obs_aliases[boundary_key]) == "":
+                bound_slot = obs_aliases[boundary_key]
+                observations[bound_slot] = manual_tag
+            else:
+                for pending_key, value in observations.items():
+                    if not value:
+                        p_meta = obs_meta.get(pending_key)
+                        if not (isinstance(p_meta, dict) and p_meta.get("explicit_auto") is True):
+                            observations[pending_key] = manual_tag
+                            bound_slot = pending_key
+                            break
+            if bound_slot is not None:
+                _copy_slot_pairing(bound_slot, manual_records.get(boundary_key))
+
     event = payload["hook_event_name"]
     payload_trigger = str(payload.get("trigger") or "").strip().lower()
     if event == "PostCompact" or (event == "SessionStart" and payload.get("source") == "compact"):
+        explicit_id = str(payload.get("compact_id") or payload.get("event_id") or "").strip()
+        latest = str(cursor.get("latestBoundary") or "")
+        latest_is_manual = bool(cursor.get("latestBoundaryManual"))
+        latest_end_offset = cursor.get("latestBoundaryEndOffset")
+        last_obs_offset = cursor.get("lastCompactObsOffset")
+        last_manual_obs_offset = cursor.get("lastManualObsOffset")
+        transcript_advanced = isinstance(last_obs_offset, int) and offset > last_obs_offset
+        advanced_past_latest = isinstance(latest_end_offset, int) and offset > latest_end_offset
+        bound_auto_boundaries = {v for v in observations.values() if v and v in records}
+
+        def _find_unbound_slot_at_offset(target_offset: int, *, only_ambiguous: bool = False) -> Optional[str]:
+            for k, val in observations.items():
+                if val:
+                    continue
+                meta = obs_meta.get(k)
+                if only_ambiguous and isinstance(meta, dict) and meta.get("explicit_auto") is True:
+                    continue
+                if isinstance(meta, dict) and meta.get("offset") == target_offset:
+                    return k
+                if meta is None and not transcript_advanced:
+                    return k
+            return None
+
+        def _find_reusable_unbound_slot() -> Optional[str]:
+            if new_boundaries or new_manual_boundaries:
+                return None
+            if not transcript_advanced:
+                same_off = _find_unbound_slot_at_offset(offset)
+                if same_off is not None:
+                    return same_off
+            if event == "SessionStart":
+                for k, val in observations.items():
+                    if val:
+                        continue
+                    meta = obs_meta.get(k)
+                    if not isinstance(meta, dict):
+                        return k
+                    if (meta.get("paired_post_compact") or meta.get("event") == "PostCompact") and not meta.get("paired_session_start"):
+                        return k
+            elif event == "PostCompact":
+                for k, val in observations.items():
+                    if val:
+                        continue
+                    meta = obs_meta.get(k)
+                    if not isinstance(meta, dict):
+                        return k
+                    if (meta.get("paired_session_start") or meta.get("event") == "SessionStart") and not meta.get("paired_post_compact"):
+                        return k
+            return None
+
+        def _alloc_pending_slot(preferred_key: str, *, explicit_auto: bool) -> str:
+            if preferred_key:
+                obs_key = preferred_key
+            else:
+                pending_seq = sum(1 for k in observations if k.startswith("pending_snapshot"))
+                obs_key = "pending_snapshot" if pending_seq == 0 else f"pending_snapshot:{pending_seq + 1}"
+            observations.setdefault(obs_key, "")
+            obs_meta[obs_key] = {
+                "offset": offset,
+                "explicit_auto": bool(explicit_auto),
+                "event": event,
+                "paired_session_start": event == "SessionStart",
+                "paired_post_compact": event == "PostCompact",
+            }
+            return obs_key
+
         if payload_trigger == "manual":
-            m_key = str(payload.get("compact_id") or payload.get("event_id") or cursor.get("latestBoundary") or f"manual:{len(manual_records) + 1}")
-            manual_records.setdefault(m_key, {"path": str(transcript), "source": event})
+            latest_manual_rec = manual_records.get(latest) if (latest and latest_is_manual) else None
+            latest_manual_unpaired = (
+                isinstance(latest_manual_rec, dict)
+                and (
+                    (event == "PostCompact" and not latest_manual_rec.get("paired_post_compact"))
+                    or (event == "SessionStart" and not latest_manual_rec.get("paired_session_start"))
+                )
+            )
+            if explicit_id and explicit_id in manual_records:
+                m_key = explicit_id
+            elif latest_is_manual and (latest_manual_unpaired or not advanced_past_latest):
+                m_key = latest
+            elif explicit_id:
+                m_key = explicit_id
+            else:
+                m_key = f"manual:{len(manual_records) + 1}"
+            rec_m = manual_records.setdefault(m_key, {"path": str(transcript), "source": event})
+            _mark_record_event(rec_m, event)
+            if explicit_id and explicit_id != m_key:
+                obs_aliases[explicit_id] = f"manual:{m_key}"
+            # 若此前先收到未带 trigger 的 SessionStart(compact) 建了未定待绑槽（含中间穿插普通行），由本条手动事件立即回绑归属手动
+            amb_slot = _find_unbound_slot_at_offset(offset, only_ambiguous=True)
+            if amb_slot is None and event == "PostCompact":
+                for k, val in observations.items():
+                    if val:
+                        continue
+                    meta = obs_meta.get(k)
+                    if (
+                        isinstance(meta, dict)
+                        and meta.get("explicit_auto") is not True
+                        and (meta.get("paired_session_start") or meta.get("event") == "SessionStart")
+                        and not meta.get("paired_post_compact")
+                    ):
+                        amb_slot = k
+                        break
+            if amb_slot is not None:
+                observations[amb_slot] = f"manual:{m_key}"
+                _copy_slot_pairing(amb_slot, rec_m)
+            cursor["lastManualObsOffset"] = offset
+            cursor["lastManualBoundaryKey"] = m_key
+            cursor["lastCompactObsOffset"] = offset
         else:
-            explicit_id = str(payload.get("compact_id") or payload.get("event_id") or "").strip()
-            latest = cursor.get("latestBoundary", "")
-            last_obs_offset = cursor.get("lastCompactObsOffset")
-            transcript_advanced = isinstance(last_obs_offset, int) and offset > last_obs_offset
-            if explicit_id:
-                if latest and new_boundaries and not cursor.get("latestBoundaryManual"):
-                    observations.setdefault(latest, latest)
+            canon_id = str(obs_aliases.get(explicit_id, explicit_id)) if explicit_id else ""
+            if explicit_id and (explicit_id in manual_records or canon_id.startswith("manual:")):
+                pass
+            elif canon_id and canon_id in observations:
+                if not observations[canon_id]:
+                    if isinstance(obs_meta.get(canon_id), dict):
+                        if payload_trigger == "auto":
+                            obs_meta[canon_id]["explicit_auto"] = True
+                        if event == "SessionStart":
+                            obs_meta[canon_id]["paired_session_start"] = True
+                        elif event == "PostCompact":
+                            obs_meta[canon_id]["paired_post_compact"] = True
+                    if latest and not latest_is_manual and (
+                        canon_id in records or (latest not in bound_auto_boundaries and not advanced_past_latest)
+                    ):
+                        target_b = canon_id if canon_id in records else latest
+                        observations[canon_id] = target_b
+                        _copy_slot_pairing(canon_id, records.get(target_b))
+                        _mark_record_event(records.get(target_b), event)
+                        if event == "PostCompact":
+                            cursor["lastPostCompactBoundary"] = target_b
                 else:
-                    observations.setdefault(explicit_id, "")
-            elif latest and not cursor.get("latestBoundaryManual"):
-                if new_boundaries or event == "SessionStart" or latest not in observations or not transcript_advanced:
-                    observations.setdefault(latest, latest)
+                    bound_b = observations[canon_id]
+                    if bound_b in records:
+                        _mark_record_event(records.get(bound_b), event)
+            elif explicit_id and explicit_id in records:
+                observations[explicit_id] = explicit_id
+                _mark_record_event(records.get(explicit_id), event)
+                if event == "PostCompact":
+                    cursor["lastPostCompactBoundary"] = explicit_id
+            else:
+                same_slot = _find_reusable_unbound_slot()
+                latest_manual_rec = manual_records.get(latest) if (latest and latest_is_manual) else None
+                is_manual_session_start = (
+                    event == "SessionStart"
+                    and payload_trigger != "auto"
+                    and (
+                        (bool(new_manual_boundaries) and not new_boundaries)
+                        or (latest_is_manual and not advanced_past_latest and not transcript_advanced)
+                        or (isinstance(last_manual_obs_offset, int) and last_manual_obs_offset == offset and not transcript_advanced)
+                    )
+                )
+                if same_slot is not None:
+                    # 同一偏移未推进的预刷盘观察（或未配对 PostCompact/SessionStart 互补槽）复用同一待绑槽，杜绝普通行推进后双槽双计
+                    if explicit_id:
+                        obs_aliases[explicit_id] = same_slot
+                    if isinstance(obs_meta.get(same_slot), dict):
+                        if payload_trigger == "auto":
+                            obs_meta[same_slot]["explicit_auto"] = True
+                        if event == "SessionStart":
+                            obs_meta[same_slot]["paired_session_start"] = True
+                        elif event == "PostCompact":
+                            obs_meta[same_slot]["paired_post_compact"] = True
+                elif is_manual_session_start:
+                    # 手动 /compact 触发的 SessionStart(compact) 不建自动待绑槽
+                    m_ref = latest if latest_is_manual else str(cursor.get("lastManualBoundaryKey") or "manual")
+                    if isinstance(latest_manual_rec, dict):
+                        latest_manual_rec["paired_session_start"] = True
+                    if explicit_id:
+                        observations[explicit_id] = f"manual:{m_ref}"
+                elif latest and not latest_is_manual:
+                    latest_rec = records.get(latest)
+                    unbound_latest_waiting = latest not in bound_auto_boundaries and (
+                        not isinstance(last_obs_offset, int)
+                        or not isinstance(latest_end_offset, int)
+                        or last_obs_offset < latest_end_offset
+                    )
+                    latest_awaiting_pair = isinstance(latest_rec, dict) and (
+                        (event == "SessionStart" and bool(latest_rec.get("paired_post_compact")) and not bool(latest_rec.get("paired_session_start")))
+                        or (event == "PostCompact" and bool(latest_rec.get("paired_session_start")) and not bool(latest_rec.get("paired_post_compact")))
+                    )
+                    can_bind_latest = (
+                        bool(new_boundaries)
+                        or unbound_latest_waiting
+                        or latest_awaiting_pair
+                        or (
+                            not transcript_advanced
+                            and (
+                                event == "SessionStart"
+                                or not explicit_id
+                                or cursor.get("lastPostCompactBoundary") != latest
+                            )
+                        )
+                    )
+                    if can_bind_latest:
+                        if explicit_id:
+                            observations[explicit_id] = latest
+                        else:
+                            observations.setdefault(latest, latest)
+                        _mark_record_event(latest_rec, event)
+                        if event == "PostCompact":
+                            cursor["lastPostCompactBoundary"] = latest
+                    else:
+                        # 轨迹自上次已完成配对压缩后继续推进（含第 2 次自动压缩的预刷盘 SessionStart/PostCompact），分配独立待绑定槽
+                        _alloc_pending_slot(explicit_id, explicit_auto=(payload_trigger == "auto"))
                 else:
-                    # 轨迹自上次压缩后已有新对话推进，本次新 PostCompact 抢先到达（新边界尚未刷盘），分配独立待绑定槽防漏计
-                    pending_seq = sum(1 for k in observations if k.startswith("pending_snapshot"))
-                    obs_key = "pending_snapshot" if pending_seq == 0 else f"pending_snapshot:{pending_seq + 1}"
-                    observations.setdefault(obs_key, "")
-            elif not latest:
-                if event == "PostCompact" and transcript_advanced:
-                    pending_seq = sum(1 for k in observations if k.startswith("pending_snapshot"))
-                    obs_key = "pending_snapshot" if pending_seq == 0 else f"pending_snapshot:{pending_seq + 1}"
-                    observations.setdefault(obs_key, "")
-                elif not any(not v for v in observations.values()):
-                    observations.setdefault("pending_snapshot", "")
+                    # 尚无自动边界或最近边界为手动 /compact（latestBoundaryManual=True）时，为自动压缩分配独立待绑定槽
+                    _alloc_pending_slot(explicit_id, explicit_auto=(payload_trigger == "auto"))
             cursor["lastCompactObsOffset"] = offset
     fallback = sum(not value for value in observations.values())
     state["manualCompactCount"] = len(manual_records)
-    state["compactionCount"] = max(state.get("compactionCount", 0), len(records) + fallback)
+    state["compactionCount"] = legacy_base + len(records) + fallback
     state.update(compactionRecordCount=len(records), compactionFallbackCount=fallback,
                  compactionIssues=issues, compactionIdentity="claude_boundary" if records else "hook_snapshot")
 
@@ -2685,10 +2965,28 @@ def _extract_native_turn_latest_reply(transcript: Path, client: str) -> str:
             codex_chunks.clear()
             continue
         if isinstance(rec, dict) and rec.get("type") == "message" and rec.get("role") == "assistant":
-            text = "\n".join(
-                b.get("text", "") for b in rec.get("content", [])
-                if isinstance(b, dict) and isinstance(b.get("text"), str)
-            )
+            content_blocks = rec.get("content")
+            if isinstance(content_blocks, list):
+                parts: List[str] = []
+                for b in content_blocks:
+                    if isinstance(b, str) and b:
+                        parts.append(b)
+                    elif isinstance(b, dict):
+                        val = b.get("text")
+                        if not isinstance(val, str):
+                            val = b.get("output_text")
+                        if isinstance(val, str) and val:
+                            parts.append(val)
+                text = "\n".join(parts)
+            elif isinstance(content_blocks, str):
+                text = content_blocks
+            elif isinstance(content_blocks, dict):
+                val = content_blocks.get("text")
+                if not isinstance(val, str):
+                    val = content_blocks.get("output_text")
+                text = val if isinstance(val, str) else ""
+            else:
+                text = ""
             if text.strip():
                 codex_chunks.append(text.strip())
         elif (
@@ -2719,6 +3017,263 @@ def handle_claude_handoff(payload: Dict[str, Any], state_dir: Path, mode: str = 
                           compact_limit: int = 0) -> Dict[str, Any]:
     """Claude 原生生命周期入口；Stop 只补正一次，不使用 Codex 停机字段。"""
     return _handle_native_handoff(payload, state_dir, mode, compact_limit, "claude")
+
+
+def _resolve_effective_native_mode_and_limit(
+    mode: str,
+    compact_limit: int,
+    client: str,
+    eff_model: str,
+    eff_effort: str,
+    _mode_explicit: Optional[bool],
+    _limit_explicit: Optional[bool],
+) -> Tuple[str, int]:
+    """统一求解 Codex/Claude 运行时有效模式与压缩阈值（快路径与慢路径单源复用）。"""
+    client_cfg = _adaptive_policy.resolve_adaptive_handoff_policy(
+        user_words.load_fleet_profile(HOOKS_DIR), client, eff_model, eff_effort
+    )
+    cfg_mode = str(client_cfg.get("default_mode") or "advisory").strip().lower()
+    resolved_mode = cfg_mode if cfg_mode in ("advisory", "enforce", "off") else "advisory"
+    resolved_limit = user_words._coerce_pos_int(client_cfg.get("default_compact_limit"), 0, minimum=0)
+
+    is_default_pair = (mode == "advisory" and compact_limit == 0)
+    mode_explicit = (not is_default_pair) if _mode_explicit is None else bool(_mode_explicit)
+    limit_explicit = (not is_default_pair) if _limit_explicit is None else bool(_limit_explicit)
+
+    eff_mode = mode
+    eff_limit = compact_limit
+    if (
+        (not mode_explicit or (is_default_pair and bool(client_cfg.get("model_mode_override"))))
+        and eff_mode == "advisory"
+        and resolved_mode != "advisory"
+    ):
+        eff_mode = resolved_mode
+    if (
+        (not limit_explicit or (is_default_pair and bool(client_cfg.get("model_limit_override"))))
+        and eff_limit == 0
+        and resolved_limit > 0
+    ):
+        eff_limit = resolved_limit
+    return eff_mode, eff_limit
+
+
+def _has_pending_compaction_reconcile(state: Dict[str, Any], client: str) -> bool:
+    """判断会话是否存在尚未落盘绑定、未闭合尾行或待定归属的压缩观察（若存在则需退出快通道走慢路径补扫对账）。"""
+    fc = state.get("compactionFallbackCount")
+    if isinstance(fc, int) and not isinstance(fc, bool) and fc > 0:
+        return True
+    issues = state.get("compactionIssues")
+    if isinstance(issues, list) and len(issues) > 0:
+        return True
+    if client == "claude":
+        ledger = state.get("claudeCompactionLedger")
+        if isinstance(ledger, dict):
+            if isinstance(ledger.get("observations"), dict) and any(not v for v in ledger["observations"].values()):
+                return True
+            if isinstance(ledger.get("files"), dict) and any(
+                isinstance(cur, dict) and (bool(cur.get("partialTail")) or bool(cur.get("unreadable")))
+                for cur in ledger["files"].values()
+            ):
+                return True
+    else:
+        ledger = state.get("compactionLedger")
+        if isinstance(ledger, dict) and isinstance(ledger.get("files"), dict):
+            if any(
+                isinstance(cur, dict)
+                and (bool(cur.get("pendingRecord")) or bool(cur.get("partialTail")) or bool(cur.get("unreadable")))
+                for cur in ledger["files"].values()
+            ):
+                return True
+    return False
+
+
+def _gate_state_semantic_snapshot(state: Dict[str, Any]) -> str:
+    """计算排除 updatedAt 后的状态语义快照，用于跳过无语义变更的重复 fsync 落盘。"""
+    return json.dumps(
+        {k: v for k, v in state.items() if k != "updatedAt"},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+
+
+def _has_reparse_or_link_in_chain(target: Path) -> bool:
+    """检查原始未折叠路径、绝对路径及其全部祖先目录是否包含符号链接或 Windows 重解析点。"""
+    p = Path(target)
+    target_abs = Path(os.path.abspath(str(p)))
+    seen: set[str] = set()
+    for cand in (p, *p.parents, target_abs, *target_abs.parents):
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _core.is_reparse_or_link(cand):
+            return True
+    return False
+
+
+def _apply_handoff_policy_override(
+    state_dir: Path,
+    mode: str,
+    compact_limit: int,
+    _mode_explicit: Optional[bool],
+    _limit_explicit: Optional[bool],
+) -> Tuple[str, int, bool, bool]:
+    """在未显式指定 mode/compact_limit 时统一读取 state_dir/policy.json（仅在 state_dir 链无符号链接时生效）。"""
+    is_default_pair = (mode == "advisory" and compact_limit == 0)
+    mode_explicit = (not is_default_pair) if _mode_explicit is None else bool(_mode_explicit)
+    limit_explicit = (not is_default_pair) if _limit_explicit is None else bool(_limit_explicit)
+    if (not mode_explicit or not limit_explicit) and not _has_reparse_or_link_in_chain(state_dir):
+        policy_path = state_dir / "policy.json"
+        if not _core.is_reparse_or_link(policy_path):
+            file_mode, file_limit = _load_handoff_policy_override(state_dir)
+            if not mode_explicit and file_mode is not None:
+                mode = file_mode
+                # 默认 policy.json（advisory / compact_limit=0）不视为显式强覆写，保持与 uguard_hook.py S3 语义一致
+                mode_explicit = file_mode != "advisory"
+            if not limit_explicit and file_limit is not None:
+                compact_limit = file_limit
+                limit_explicit = file_limit > 0
+    return mode, compact_limit, mode_explicit, limit_explicit
+
+
+def _validate_native_state_schema(state: Any, client: str, sid: str, label: str) -> None:
+    """严格校验原生门禁持久状态的关键字段与类型（快路径与慢路径单源复用，防状态损坏 fail-open）。"""
+    if (
+        not isinstance(state, dict)
+        or state.get("client") != client
+        or type(state.get("version")) is not int
+        or state.get("version") != 1
+        or state.get("conversationId") != sid
+        or not isinstance(state.get("observedEvents"), list)
+        or not isinstance(state.get("phase"), str)
+        or state.get("phase") not in ("normal", "advisory", "drain", "freeze", "overridden")
+    ):
+        raise ValueError(f"{label} 门禁状态格式不兼容，保留原文件")
+    for key, expected in (
+        ("drainActionsRemaining", int),
+        ("overrideUntilCount", int),
+        ("lastUserEvent", str),
+        ("stopCorrectionRequested", bool),
+        ("handoffRecorded", bool),
+    ):
+        if type(state.get(key)) is not expected:
+            raise ValueError(f"{label} 门禁状态字段 {key} 格式错误")
+    if state["drainActionsRemaining"] < 0:
+        raise ValueError(f"{label} 排空动作预算不能为负数")
+    if type(state.get("compactionCount")) is not int or state["compactionCount"] < 0:
+        raise ValueError(f"{label} 门禁状态字段 compactionCount 格式错误")
+    if "explicitHandoff" in state and type(state["explicitHandoff"]) is not bool:
+        raise ValueError(f"{label} 门禁状态字段 explicitHandoff 格式错误")
+    if "mode" in state and (not isinstance(state["mode"], str) or state["mode"] not in ("advisory", "enforce", "off")):
+        raise ValueError(f"{label} 门禁状态字段 mode 格式错误")
+    if "compactionFallbackCount" in state and (
+        type(state["compactionFallbackCount"]) is not int or state["compactionFallbackCount"] < 0
+    ):
+        raise ValueError(f"{label} 门禁状态字段 compactionFallbackCount 格式错误")
+    if "lastModel" in state and state["lastModel"] is not None and not isinstance(state["lastModel"], str):
+        raise ValueError(f"{label} 门禁状态字段 lastModel 格式错误")
+    if "compactionKeys" in state and not isinstance(state["compactionKeys"], list):
+        raise ValueError(f"{label} 门禁状态字段 compactionKeys 格式错误")
+    for key in ("toolDecisions", "handoffFileBaselines"):
+        if key in state and not isinstance(state[key], dict):
+            raise ValueError(f"{label} 门禁状态字段 {key} 必须为对象")
+    if client == "claude" and "claudeCompactionLedger" in state:
+        ledger = state["claudeCompactionLedger"]
+        if not isinstance(ledger, dict) or any(
+            not isinstance(ledger.get(k), dict) for k in ("files", "records", "observations")
+        ):
+            raise ValueError("Claude 压缩对账状态格式错误，保留原文件")
+        for cur in ledger["files"].values():
+            if not isinstance(cur, dict) or type(cur.get("offset", 0)) is not int or cur.get("offset", 0) < 0:
+                raise ValueError("Claude 压缩轨迹游标格式错误")
+            if "occurrences" in cur and not isinstance(cur["occurrences"], dict):
+                raise ValueError("Claude 压缩轨迹出现次数格式错误")
+    elif client != "claude" and "compactionLedger" in state and state["compactionLedger"] is not None:
+        ledger = state["compactionLedger"]
+        if not isinstance(ledger, dict) or any(
+            not isinstance(ledger.get(k), dict) for k in ("files", "records", "observations")
+        ):
+            raise ValueError("压缩对账状态格式错误，保留原文件")
+        if (
+            any(
+                not isinstance(row, dict)
+                or not isinstance(row.get("turn"), str)
+                or not isinstance(row.get("turnSource"), str)
+                for row in ledger["records"].values()
+            )
+            or any(
+                not isinstance(row, dict) or not isinstance(row.get("turn"), str)
+                for row in ledger["observations"].values()
+            )
+        ):
+            raise ValueError("压缩对账记录格式错误，保留原文件")
+
+
+def _try_native_pre_tool_fast_path(
+    payload: Dict[str, Any],
+    state_dir: Path,
+    sid: str,
+    mode: str,
+    compact_limit: int,
+    client: str,
+    _mode_explicit: Optional[bool],
+    _limit_explicit: Optional[bool],
+) -> Optional[Dict[str, Any]]:
+    """原生 PreToolUse 热路径只读快通道：确认无链接污染 + advisory + 状态完整 + 非 explicitHandoff + 无需对账时零锁零写返回 {}。"""
+    if mode != "advisory":
+        return None
+    # 快路径放行前必须先校验 state_dir 及其全部祖先链无符号链接/重解析点，任一命链接立即退回慢路径 fail-closed
+    if _has_reparse_or_link_in_chain(state_dir):
+        return None
+    if state_dir.exists() and not state_dir.is_dir():
+        return None
+    if _core.is_reparse_or_link(state_dir / "policy.json"):
+        return None
+
+    eff_in_mode, eff_in_limit, mode_exp, limit_exp = _apply_handoff_policy_override(
+        state_dir, mode, compact_limit, _mode_explicit, _limit_explicit
+    )
+    if eff_in_mode == "off":
+        return {}
+    if eff_in_mode != "advisory":
+        return None
+
+    state_path = _gate_state_path(state_dir, sid)
+    if _has_reparse_or_link_in_chain(state_path):
+        return None
+
+    raw_m, eff_e = _extract_runtime_model_and_effort(client, payload)
+    clean_m = "" if raw_m.lower() == "unknown" else raw_m
+
+    if state_path.exists():
+        if not state_path.is_file():
+            return None
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+            _validate_native_state_schema(state, client, sid, "Claude" if client == "claude" else "Codex")
+        except (OSError, ValueError, TypeError, RecursionError):
+            return None
+        if state.get("phase") not in ("normal", "advisory"):
+            return None
+        if state.get("explicitHandoff", False) is not False:
+            return None
+        if state.get("mode", "advisory") != "advisory":
+            return None
+        if _has_pending_compaction_reconcile(state, client):
+            return None
+        stored_m = str(state.get("lastModel") or "").strip()
+        if stored_m.lower() == "unknown":
+            stored_m = ""
+        eff_model = clean_m or stored_m
+    else:
+        eff_model = clean_m
+
+    eff_mode, _ = _resolve_effective_native_mode_and_limit(
+        eff_in_mode, eff_in_limit, client, eff_model, eff_e, mode_exp, limit_exp
+    )
+    if eff_mode in ("advisory", "off"):
+        return {}
+    return None
 
 
 def _handle_native_handoff(
@@ -2761,29 +3316,25 @@ def _handle_native_handoff(
         return {"systemMessage": f"{label} 长会话门禁未更新。{identity_error}。"}
     if not user_words.valid_session_id(sid):
         return {}
+    if event == "PreToolUse":
+        fast_resp = _try_native_pre_tool_fast_path(
+            payload, state_dir, sid, mode, compact_limit, client, _mode_explicit, _limit_explicit
+        )
+        if fast_resp is not None:
+            return fast_resp
     with user_words.session_state_lock(state_dir, sid):
         state_path = _gate_state_path(state_dir, sid)
         state_existed = state_path.exists()
         if state_existed:
             state = json.loads(state_path.read_text(encoding="utf-8-sig"))
-            if (not isinstance(state, dict) or state.get("client") != client or state.get("version") != 1
-                    or state.get("conversationId") != sid or not isinstance(state.get("observedEvents"), list)
-                    or state.get("phase") not in ("normal", "advisory", "drain", "freeze", "overridden")):
-                raise ValueError(f"{label} 门禁状态格式不兼容，保留原文件")
-            for key, expected in (("drainActionsRemaining", int), ("overrideUntilCount", int),
-                                  ("lastUserEvent", str), ("stopCorrectionRequested", bool), ("handoffRecorded", bool)):
-                if type(state.get(key)) is not expected:
-                    raise ValueError(f"{label} 门禁状态字段 {key} 格式错误")
-            if state["drainActionsRemaining"] < 0:
-                raise ValueError(f"{label} 排空动作预算不能为负数")
-            for key in ("toolDecisions", "handoffFileBaselines"):
-                if key in state and not isinstance(state[key], dict):
-                    raise ValueError(f"{label} 门禁状态字段 {key} 必须为对象")
+            _validate_native_state_schema(state, client, sid, label)
+            initial_snapshot: Optional[str] = _gate_state_semantic_snapshot(state)
         else:
             state = {"client": client, "version": 1, "conversationId": sid, "phase": "normal",
                      "compactionKeys": [], "compactionCount": 0, "observedEvents": [],
                      "drainActionsRemaining": 0, "overrideUntilCount": -1,
                      "lastUserEvent": "", "stopCorrectionRequested": False, "handoffRecorded": False}
+            initial_snapshot = None
 
         raw_m, _e = _extract_runtime_model_and_effort(client, payload)
         clean_m = "" if raw_m.lower() == "unknown" else raw_m
@@ -2801,36 +3352,42 @@ def _handle_native_handoff(
         if not state_existed:
             state["drainActionsRemaining"] = client_drain_actions
 
-        client_cfg = _adaptive_policy.resolve_adaptive_handoff_policy(
-            user_words.load_fleet_profile(HOOKS_DIR), client, eff_model, _e
+        # 慢路径同样读取 policy.json（与 uguard_hook 与快路径保持单源一致），杜绝退回慢路径后静默退化回 advisory
+        mode, compact_limit, mode_exp, limit_exp = _apply_handoff_policy_override(
+            state_dir, mode, compact_limit, _mode_explicit, _limit_explicit
         )
-        cfg_mode = str(client_cfg.get("default_mode") or "advisory").strip().lower()
-        resolved_mode = cfg_mode if cfg_mode in ("advisory", "enforce", "off") else "advisory"
-        resolved_limit = user_words._coerce_pos_int(client_cfg.get("default_compact_limit"), 0, minimum=0)
-
-        is_default_pair = (mode == "advisory" and compact_limit == 0)
-        mode_explicit = (not is_default_pair) if _mode_explicit is None else bool(_mode_explicit)
-        limit_explicit = (not is_default_pair) if _limit_explicit is None else bool(_limit_explicit)
-
-        if (not mode_explicit or (is_default_pair and bool(client_cfg.get("model_mode_override")))) and mode == "advisory" and resolved_mode != "advisory":
-            mode = resolved_mode
         if mode == "off":
             return {}
-        if (not limit_explicit or (is_default_pair and bool(client_cfg.get("model_limit_override")))) and compact_limit == 0 and resolved_limit > 0:
-            compact_limit = resolved_limit
+
+        mode, compact_limit = _resolve_effective_native_mode_and_limit(
+            mode, compact_limit, client, eff_model, _e, mode_exp, limit_exp
+        )
+        if mode == "off":
+            return {}
 
         if event not in state["observedEvents"]:
             state["observedEvents"].append(event)
         state.update(mode=mode, compactLimit=compact_limit, lastModel=eff_model or "unknown")
         if mode == "advisory" and not state.get("explicitHandoff") and state["phase"] in ("drain", "freeze"):
             state["phase"] = "advisory"
+        prev_compaction_count = int(state.get("compactionCount", 0))
         if client == "claude":
             _reconcile_claude_compactions(payload, transcript, state)
         else:
             _reconcile_codex_compactions(payload, transcript, state)
-        if state["phase"] == "normal" and (event == "PostCompact" or state["compactionCount"]):
-            state["phase"] = "advisory"
         count = state["compactionCount"]
+        if (
+            client == "claude"
+            and mode == "enforce"
+            and compact_limit > 0
+            and prev_compaction_count >= compact_limit > count
+            and state["phase"] == "drain"
+            and not state.get("explicitHandoff")
+        ):
+            # 预刷盘未标 trigger 的 SessionStart 经手动边界回绑归属手动后，解除因幻影计数误触发的 drain
+            state["phase"] = "advisory" if count > 0 else "normal"
+        if state["phase"] == "normal" and (event == "PostCompact" or count):
+            state["phase"] = "advisory"
         if state["phase"] == "overridden" and count >= state["overrideUntilCount"]:
             state["phase"] = "advisory"
         enter_drain = (mode == "enforce" and compact_limit > 0 and count >= compact_limit
@@ -2879,7 +3436,8 @@ def _handle_native_handoff(
             tool_id = str(payload.get("tool_use_id") or "")
             previous = state.setdefault("toolDecisions", {})
             if tool_id and tool_id in previous:
-                save_gate_state(state_dir, sid, state)
+                if _gate_state_semantic_snapshot(state) != initial_snapshot:
+                    save_gate_state(state_dir, sid, state)
                 return previous[tool_id]
             kind, targets = _claude_tool_kind(payload) if client == "claude" else _codex_tool_kind(payload)
             if kind == "blocked_always" or (phase == "freeze" and kind == "mutating_other"):
@@ -2919,7 +3477,13 @@ def _handle_native_handoff(
                 previous[tool_id] = response
                 state["toolDecisions"] = dict(list(previous.items())[-512:])
         elif event == "Stop" and enforce_active and phase in ("drain", "freeze"):
-            reply = str(payload.get("last_assistant_message") or "")
+            raw_lam = payload.get("last_assistant_message")
+            if isinstance(raw_lam, str):
+                reply = raw_lam
+            elif isinstance(raw_lam, (list, dict)):
+                reply = user_words._transcript_adapter.normalize_text_content(raw_lam)
+            else:
+                reply = ""
             if not reply.strip():
                 reply = _extract_native_turn_latest_reply(transcript, client)
             cwd = payload.get("cwd")
@@ -2946,7 +3510,8 @@ def _handle_native_handoff(
                     "④ 独立【新对话提示词】章节（如 `## 新对话提示词`，正文不少于 15 字且可直接复制粘贴）。"
                 )
                 response = {"decision": "block", "reason": notice + (PENDING_DECISION_NOTICE if promoted else four_elements)}
-        save_gate_state(state_dir, sid, state)
+        if _gate_state_semantic_snapshot(state) != initial_snapshot:
+            save_gate_state(state_dir, sid, state)
         return response
 
 
@@ -2972,6 +3537,7 @@ def _main_inner() -> None:
     parser.add_argument("--compact-limit", type=int, default=None)
     parser.add_argument("--state-dir", default=None)
     args = parser.parse_args()
+    payload: Dict[str, Any] = {}
     try:
         payload = user_words.read_hook_payload()
         mode_explicit = args.mode is not None
@@ -2979,6 +3545,9 @@ def _main_inner() -> None:
         raw_mode = args.mode if mode_explicit else "advisory"
         raw_limit = args.compact_limit if limit_explicit else 0
         state_dir = Path(args.state_dir).expanduser() if args.state_dir else _default_native_state_dir(args.client)
+        raw_mode, raw_limit, mode_explicit, limit_explicit = _apply_handoff_policy_override(
+            state_dir, raw_mode, raw_limit, mode_explicit, limit_explicit
+        )
         response = _handle_native_handoff(
             payload,
             state_dir,
@@ -2989,10 +3558,13 @@ def _main_inner() -> None:
             _limit_explicit=limit_explicit,
         )
     except Exception as exc:
-        # 状态/协议异常时不伪装已受保护，不在失败的钩子中无限继续。
+        # 状态/协议异常时不伪装已受保护，不在失败的钩子中无限继续；PreToolUse 严格 fail-closed deny。
         label = "Claude" if args.client == "claude" else "Codex"
         sys.stderr.write(f"{label} handoff hook: {exc}\n")
-        response = {"systemMessage": f"{label} 长会话门禁本次处理失败，未更新保护状态；请检查钩子错误。"}
+        if isinstance(payload, dict) and str(payload.get("hook_event_name") or "") == "PreToolUse":
+            response = _pre_tool_failure(args.client, "【user-guard】无法核实会话交接状态，请重试该工具。")
+        else:
+            response = {"systemMessage": f"{label} 长会话门禁本次处理失败，未更新保护状态；请检查钩子错误。"}
     sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
 
 
