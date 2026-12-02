@@ -236,6 +236,7 @@ def _load_harness_submodules(namespace: dict, scripts_dir: Path) -> None:
             if _unsafe_link(mod_path) or not mod_path.is_file():
                 raise RuntimeError(f'缺少或非法子模块文件: {mod_path}')
 
+        namespace['_HARNESS_PKG_NAME'] = pkg_name
         namespace['_HARNESS_SUBMODULES'] = submodules
         for mod_name in submodules:
             mod = importlib.import_module(f'{pkg_name}.{mod_name}')

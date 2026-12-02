@@ -57,16 +57,17 @@ def _load_module(name: str, path: Path):
 INSTALLER = _load_module("installer_v31_test", REPO_ROOT / "install.py")
 FLEET_STATE = _load_module("fleet_state_v31_test", FLEET_STATE_SCRIPT)
 HARNESS = _load_module("cae_harness_v31_test", HARNESS_SCRIPT)
+_HARNESS_PKG = getattr(HARNESS, "_HARNESS_PKG_NAME", None) or HARNESS.HarnessError.__module__.rsplit(".", 1)[0]
 
-import _harness._facade as HARNESS_FACADE  # noqa: E402
-import _harness._uguard as HARNESS_UGUARD  # noqa: E402
-import _harness.dispatch as HARNESS_DISPATCH  # noqa: E402
-import _harness.drivers as HARNESS_DRIVERS  # noqa: E402
-import _harness.engines as HARNESS_ENGINES  # noqa: E402
-import _harness.grounding as HARNESS_GROUNDING  # noqa: E402
-import _harness.reconcile as HARNESS_RECONCILE  # noqa: E402
-import _harness.upstream_audit as HARNESS_UPSTREAM_AUDIT  # noqa: E402
-import _harness.worktree as HARNESS_WORKTREE  # noqa: E402
+HARNESS_FACADE = importlib.import_module(f"{_HARNESS_PKG}._facade")
+HARNESS_UGUARD = importlib.import_module(f"{_HARNESS_PKG}._uguard")
+HARNESS_DISPATCH = importlib.import_module(f"{_HARNESS_PKG}.dispatch")
+HARNESS_DRIVERS = importlib.import_module(f"{_HARNESS_PKG}.drivers")
+HARNESS_ENGINES = importlib.import_module(f"{_HARNESS_PKG}.engines")
+HARNESS_GROUNDING = importlib.import_module(f"{_HARNESS_PKG}.grounding")
+HARNESS_RECONCILE = importlib.import_module(f"{_HARNESS_PKG}.reconcile")
+HARNESS_UPSTREAM_AUDIT = importlib.import_module(f"{_HARNESS_PKG}.upstream_audit")
+HARNESS_WORKTREE = importlib.import_module(f"{_HARNESS_PKG}.worktree")
 
 _TASK_OK = {
     "summary": "completed",
@@ -3459,6 +3460,7 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        diff_start_barrier = threading.Barrier(2, timeout=10)
         s1_done = threading.Event()
         s1_after_masked_snap = threading.Event()
         s1_tid: list[int] = []
@@ -3471,6 +3473,7 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
             return snap
 
         def run_diff_hash(spec, target_dir, prompt, backends, schema, *rest, **kwargs):
+            diff_start_barrier.wait()
             if "edit a" in prompt:
                 s1_tid.append(threading.get_ident())
                 (ws2 / "a.py").write_text("a = 20\n", encoding="utf-8")
@@ -3510,13 +3513,15 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
         both_barrier = threading.Barrier(2, timeout=10)
 
         def run_violating_peer(spec, target_dir, prompt, backends, schema, *rest, **kwargs):
+            # 先同步确保两路均已采集原始 before_snapshot，避免快线程提前落盘污染对端基线
+            both_barrier.wait()
             if "edit b" in prompt:
                 (ws3 / "b.py").write_text("B_BY_VIOLATOR\n", encoding="utf-8")
                 (ws3 / "c.py").write_text("ROGUE_C\n", encoding="utf-8")
-                both_barrier.wait()
-                return dict(_TASK_OK)
+            else:
+                (ws3 / "a.py").write_text("a = 30\n", encoding="utf-8")
+            # 再同步确保两路写入均落盘后再各自采集 after_snapshot
             both_barrier.wait()
-            (ws3 / "a.py").write_text("a = 30\n", encoding="utf-8")
             return dict(_TASK_OK)
 
         with mock.patch.object(HARNESS, "_args_backends", return_value=be), \
@@ -4740,10 +4745,11 @@ class TestV31CodexR4RecoveryHardeningOffline(unittest.TestCase):
         out_dir = self.state / "r4_1_out"
         out_dir.mkdir()
         real_stat = Path.stat
+        seg_b_real = os.path.realpath(os.fspath(seg_b))
         seg_b_stat_calls = [0]
 
         def fail_seg_b_post_stat(p: Path, *a, **kw):
-            if p.resolve() == seg_b.resolve():
+            if os.path.realpath(os.fspath(p)) == seg_b_real:
                 seg_b_stat_calls[0] += 1
                 # discover 阶段 is_file()/lstat 与首次 stat 放行，extract 末尾 current = seg_path.stat() 抛 OSError
                 if seg_b_stat_calls[0] >= 3:

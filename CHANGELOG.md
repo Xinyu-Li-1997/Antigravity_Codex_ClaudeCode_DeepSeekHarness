@@ -2,6 +2,16 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.1.1] - 2026-12-02
+
+面向双平台（Windows / Linux × Python 3.11 / 3.13）沙箱安装联动回归测试的跨平台确定性补强（归集 `3.1.0` 全量四层架构重构、安全原语单源统一、可写流隔离工作树与全仓文档重构，三端 `hooks.json` 仍保持字节零改动）：
+
+- **跨平台沙箱回归与包名绑定加固（`template/user-guard/skills/cae-harness/scripts/cae_harness.py`、`tests/test_v31_arch_hardening_offline.py`）**：
+  - `cae_harness.py` 在真包加载完成后向门面命名空间导出 `_HARNESS_PKG_NAME`，使同进程多路径加载（如 `install.py --app all` 注入 `USER_GUARD_INSTALLED_*` 联动运行全量单测）时外部调用方与测试套件可精确绑定同一 `_harness` 隔离包实例，彻底消除跨副本模块分裂。
+  - 修正 `tests/test_v31_arch_hardening_offline.py` 中 `test_r4_1` 在 mock `Path.stat` 回调内调用 `Path.resolve()` 导致的 Linux 及 Python 3.11 递归异常（改为预先计算 `os.path.realpath`），并为 `test_w4` 共享目录并发越界回归补齐双阶段线程屏障消除快线程基线竞态。
+
+---
+
 ## [3.1.0] - 2026-12-02
 
 围绕四层架构收敛与核心安全、并发、隔离及恢复链路加固，完成底层安全原语单源统一、跨端调度真 Python 包重构、可写流隔离工作树与原子回写、生命周期钩子热路径加速与事务恢复、声明式安装计划以及全仓四级分层文档整篇重写（Codex 与 Claude Code 的 `hooks.json` 保持字节零改动，保护 Codex `[hooks.state]` 信任哈希）：
