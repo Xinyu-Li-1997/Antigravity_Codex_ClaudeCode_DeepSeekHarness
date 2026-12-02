@@ -659,7 +659,7 @@
         }
       },
       "claude": {
-        "tested_cli_version": "2.1.332",
+        "tested_cli_version": "2.1.334",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "settings_json_lifecycle",
         "adapted_hook_events": [
