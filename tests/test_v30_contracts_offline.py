@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -877,6 +878,79 @@ class TestWave2InstallAndFleetStateHardening(unittest.TestCase):
             # 同会话重入允许幂等更新
             rc_same, _ = run_fs("record-pass1", "--session-id", "sess_p1", "--target-master", "codex")
             self.assertEqual(rc_same, 0)
+
+    def test_release_sync_version_bump_reminder_and_ci_regression_timeout(self) -> None:
+        # 1) install.py 回归超时 >= 1200s，ci.yml --app all 沙箱安装带 --skip-test 避免与独立 unittest 重复跑两遍
+        self.assertGreaterEqual(INSTALLER.REGRESSION_TIMEOUT_SECONDS, 1200)
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('"--app", "all"', ci_text)
+        all_line = next(ln for ln in ci_text.splitlines() if '"--app", "all"' in ln)
+        self.assertIn('"--skip-test"', all_line)
+        self.assertIn('"-m", "unittest", "discover"', ci_text)
+
+        # 2) release_sync 区分“旧标签已存在但本地有新提交（须先升版本）”与“版本已递增待打新标签”
+        h_mod = _load_module(
+            "cae_harness_release_sync_test",
+            REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "cae_harness.py",
+        )
+        with tempfile.TemporaryDirectory(prefix="rel-sync-") as td:
+            repo = Path(td)
+            (repo / "template" / "user-guard").mkdir(parents=True)
+            (repo / "install.py").write_text("# stub\n", encoding="utf-8")
+
+            def set_ver(v: str) -> None:
+                (repo / "template" / "user-guard" / "plugin.json").write_text(
+                    json.dumps({"name": "user-guard", "version": v}), encoding="utf-8"
+                )
+                (repo / "CHANGELOG.md").write_text(f"# 更新日志\n\n## [{v}] - 2026-12-03\n", encoding="utf-8")
+                (repo / "CITATION.cff").write_text(f'cff-version: 1.2.0\nversion: "{v}"\n', encoding="utf-8")
+
+            git_env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+            git_env.update(
+                GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.com",
+                GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.com",
+            )
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(repo), *args], env=git_env, check=True, capture_output=True)
+
+            git("init")
+            set_ver("1.0.0")
+            git("add", ".")
+            git("commit", "-m", "v1.0.0")
+            git("tag", "V1.0.0")
+
+            # 标签与 HEAD 对齐 -> 无需提醒
+            rs_eq = FLEET_STATE._repo_release_sync(repo, "1.0.0")
+            _, ua_eq = h_mod._collect_upstream_release_sync(repo, git_env)
+            for s in (rs_eq, ua_eq):
+                self.assertFalse(s["needs_release_reminder"])
+                self.assertFalse(s["needs_version_bump"])
+
+            # 在 V1.0.0 后追加 1 个本地提交但未升版本 -> 必须提示先升版本，禁新建 V1.0.0
+            (repo / "note.txt").write_text("extra\n", encoding="utf-8")
+            git("add", "note.txt")
+            git("commit", "-m", "extra local commit")
+            rs_bump = FLEET_STATE._repo_release_sync(repo, "1.0.0")
+            _, ua_bump = h_mod._collect_upstream_release_sync(repo, git_env)
+            for s in (rs_bump, ua_bump):
+                self.assertTrue(s["expected_tag_exists"])
+                self.assertFalse(s["expected_tag_matches_head"])
+                self.assertTrue(s["needs_release_reminder"])
+                self.assertTrue(s["needs_version_bump"])
+                self.assertIn("须先同步递增", s["reminder"])
+                self.assertNotIn("新建标签 V1.0.0", s["reminder"])
+
+            # 递增至 1.0.1 但尚未打 V1.0.1 -> 提示新建标签 V1.0.1，needs_version_bump 为 False
+            set_ver("1.0.1")
+            git("add", ".")
+            git("commit", "-m", "bump 1.0.1")
+            rs_tag = FLEET_STATE._repo_release_sync(repo, "1.0.1")
+            _, ua_tag = h_mod._collect_upstream_release_sync(repo, git_env)
+            for s in (rs_tag, ua_tag):
+                self.assertFalse(s["expected_tag_exists"])
+                self.assertTrue(s["needs_release_reminder"])
+                self.assertFalse(s["needs_version_bump"])
+                self.assertIn("新建标签 V1.0.1", s["reminder"])
 
 
 if __name__ == "__main__":

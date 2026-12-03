@@ -63,7 +63,7 @@ IGNORED_SUFFIXES = {".pyc", ".pyo", ".pyd"}
 EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 ZOTERO_ENV = {"ZOTERO_LOCAL": "true", "PYTHON_DOTENV_DISABLED": "1", "NO_PROXY": "localhost,127.0.0.1"}
 UTF8_BOM = b"\xef\xbb\xbf"
-REGRESSION_TIMEOUT_SECONDS = 600
+REGRESSION_TIMEOUT_SECONDS = 1200
 
 
 TOML_STRING = r'''(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')'''

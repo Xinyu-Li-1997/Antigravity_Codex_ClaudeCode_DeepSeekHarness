@@ -312,6 +312,7 @@ def _collect_upstream_release_sync(root, git_env):
         'expected_tag_exists': False,
         'expected_tag_matches_head': False,
         'commits_since_latest_tag': None,
+        'needs_version_bump': False,
         'needs_release_reminder': False,
         'reminder': '',
     }
@@ -355,10 +356,20 @@ def _collect_upstream_release_sync(root, git_env):
                 or (isinstance(sync['commits_since_latest_tag'], int) and sync['commits_since_latest_tag'] > 0)
             ):
                 sync['needs_release_reminder'] = True
-                sync['reminder'] = (
-                    f"本地提交/版本（{plugin_ver or 'unknown'}）已领先最近标签（{sync['latest_tag'] or '无'}），"
-                    f"推送后须提醒用户确认新建标签 {expected_tag or 'V<version>'}、发布 GitHub Release 并核对 Zenodo DOI 与仓库网页显示（严禁重打已发标签）。"
-                )
+                if expected_tag and sync['expected_tag_exists'] and not sync['expected_tag_matches_head']:
+                    sync['needs_version_bump'] = True
+                    cnt = sync['commits_since_latest_tag']
+                    lead_hint = f'领先 {cnt} 个提交' if isinstance(cnt, int) and cnt > 0 else '已偏离原提交'
+                    sync['reminder'] = (
+                        f"当前版本 {plugin_ver or 'unknown'} 对应标签 {expected_tag} 已存在，但本地提交{lead_hint}；"
+                        f"若准备发版推送，须先同步递增 plugin.json、CHANGELOG.md 与 CITATION.cff 版本号，"
+                        f"再新建下一版本标签与 GitHub Release 并核对 Zenodo DOI（严禁复用或移动已发标签 {expected_tag}）。"
+                    )
+                else:
+                    sync['reminder'] = (
+                        f"本地版本（{plugin_ver or 'unknown'}）已领先最近标签（{sync['latest_tag'] or '无'}），"
+                        f"推送后须提醒用户确认新建标签 {expected_tag or 'V<version>'}、发布 GitHub Release 并核对 Zenodo DOI 与仓库网页显示（严禁重打已发标签）。"
+                    )
     except (OSError, subprocess.SubprocessError):
         pass
     return version_findings, sync
