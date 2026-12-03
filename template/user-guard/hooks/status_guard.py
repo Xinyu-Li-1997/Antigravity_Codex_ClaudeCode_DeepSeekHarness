@@ -24,6 +24,7 @@ import hashlib
 import itertools
 import importlib.util
 import json
+import math
 import os
 import posixpath
 import re
@@ -643,6 +644,319 @@ def _locate_task_log_file(transcript_path_str: Optional[str], task_id: str) -> O
     return safe_candidates[0] if safe_candidates else None
 
 
+_HARNESS_OBS_SUBCMDS = frozenset({"status", "trace", "wait"})
+_HARNESS_TERMINAL_LIVE_STATUSES = frozenset({
+    "ok", "partial", "failed", "timeout", "cancelled", "scope_violation",
+    "quota_exhausted", "blocked", "worktree_commit_conflict", "worktree_commit_error",
+    "verification_failed", "invalid_output", "not_found", "upstream_wave_failed",
+    "ticket_invalid", "session_not_resumable", "not_ready",
+})
+
+
+def _safe_obs_id_token(raw: str, default: str = "S1") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw or "").strip()).strip("_")
+    return cleaned[:128] if cleaned else default
+
+
+def _parse_harness_obs_commands(cmd_line: str) -> Tuple[List[Dict[str, str]], bool]:
+    """解析命令行中的 `cae_harness.py status/trace/wait` 查询；无 cae_harness.py 时 O(1) 立即返回。"""
+    if not cmd_line or "cae_harness.py" not in cmd_line.lower():
+        return [], False
+    all_cmds = list(_dispatch_commands(cmd_line))
+    if not all_cmds:
+        return [], False
+    obs_cmds: List[Dict[str, str]] = []
+    for tokens in all_cmds:
+        names = [_dispatch_command_name(token) for token in tokens]
+        if "cae_harness.py" not in names:
+            continue
+        if not (names[0] == "cae_harness.py" or re.fullmatch(r"(?:python(?:[0-9.]+)?|py)", names[0])):
+            continue
+        tail = tokens[names.index("cae_harness.py") + 1:]
+        if not tail or _harness_tail_is_help(tail):
+            continue
+        subcmd = tail[0]
+        if subcmd not in _HARNESS_OBS_SUBCMDS:
+            continue
+        raw_types = _dispatch_multi_options(tail, "--types")
+        norm_types = ",".join(
+            sorted({part.strip().lower() for item in raw_types for part in item.split(",") if part.strip()})
+        )
+        obs_cmds.append({
+            "subcmd": subcmd,
+            "run_id": (_dispatch_option(tail, "--run-id") or "").strip(),
+            "stream": (_dispatch_option(tail, "--stream") or "").strip(),
+            "offset": (_dispatch_option(tail, "--offset") or "0").strip(),
+            "limit": (_dispatch_option(tail, "--limit") or "").strip(),
+            "types": norm_types,
+            "mode": (_dispatch_option(tail, "--mode") or "all").strip().lower(),
+            "timeout": (_dispatch_option(tail, "--timeout") or "30").strip(),
+            "poll_interval": (_dispatch_option(tail, "--poll-interval") or "0.5").strip(),
+            "plan_dir": (_dispatch_option(tail, "--plan-dir") or "").strip(),
+            "caller": (_dispatch_option(tail, "--caller") or "auto").strip().lower(),
+        })
+    return obs_cmds, bool(obs_cmds and len(obs_cmds) == len(all_cmds))
+
+
+def _harness_obs_plan_dir(query: Dict[str, str], base_cwd: Optional[str], state_dir: Path,
+                          client: str) -> Optional[Path]:
+    plan_opt = query.get("plan_dir") or ""
+    if not plan_opt:
+        plan_opt = os.environ.get("CAE_PLAN_STATE_DIR", "")
+        if not plan_opt and os.environ.get("USER_GUARD_STATE_DIR"):
+            plan_opt = str(Path(os.environ["USER_GUARD_STATE_DIR"]) / "dispatch_plans")
+        if not plan_opt and os.environ.get("PLUGIN_DATA"):
+            plan_opt = str(Path(os.environ["PLUGIN_DATA"]) / "state" / "dispatch_plans")
+        if not plan_opt:
+            caller = query.get("caller", "auto")
+            if caller == "cc":
+                caller = "claude"
+            if caller not in ("auto", client):
+                return None
+            plan_opt = str(state_dir / "dispatch_plans")
+    host_path = _host_path_string(plan_opt, base_cwd, from_shell=bool(query.get("plan_dir")))
+    if host_path is None:
+        return None
+    raw = Path(host_path).expanduser()
+    base = Path(base_cwd).expanduser() if base_cwd else Path.cwd()
+    plan_dir = (raw if raw.is_absolute() else base / raw).absolute()
+    if any(os.path.lexists(p) and is_reparse_or_link(p) for p in (plan_dir, *plan_dir.parents)):
+        return None
+    return Path(os.path.abspath(plan_dir))
+
+
+def _read_harness_obs_snapshot(query: Dict[str, str], base_cwd: Optional[str], state_dir: Path,
+                               *, client: str = "antigravity") -> Optional[Dict[str, Any]]:
+    plan_dir = _harness_obs_plan_dir(query, base_cwd, state_dir, client)
+    if plan_dir is None:
+        return None
+
+    subcmd = query["subcmd"]
+    run_id = query["run_id"]
+    key = f"harness_obs:{os.path.normcase(str(plan_dir))}:{subcmd}"
+    live_dir = plan_dir / "live"
+    if os.path.lexists(live_dir) and is_reparse_or_link(live_dir):
+        return None
+
+    if subcmd == "status" and not run_id:
+        try:
+            limit = int(query["limit"] or 20)
+        except ValueError:
+            return None
+        if limit <= 0:
+            return None
+        list_sig: List[List[Any]] = []
+        if live_dir.is_dir():
+            for cand in sorted(live_dir.glob("*.json")):
+                if is_reparse_or_link(cand) or not cand.is_file():
+                    continue
+                try:
+                    st = cand.stat()
+                    list_sig.append([cand.name, int(st.st_size), int(st.st_mtime_ns)])
+                except OSError:
+                    continue
+        return {
+            "key": f"{key}:__list__",
+            "snapshot": {
+                "run_id": "__list__", "cursor": f"lim={limit}",
+                "list_sig": hashlib.sha256(json.dumps(list_sig).encode("utf-8")).hexdigest(),
+            },
+            "allow_always": False,
+            "run_id": "__list__",
+            "state_version": None,
+            "live_status": None,
+        }
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id):
+        return None
+    safe_rid = run_id
+    live_file = live_dir / f"{safe_rid}.json"
+    state_version: Optional[int] = None
+    live_status: Optional[str] = None
+    completed_streams = []
+    expired = False
+    if live_file.is_file() and not is_reparse_or_link(live_file):
+        try:
+            doc = json.loads(live_file.read_text(encoding="utf-8-sig"))
+            if isinstance(doc, dict):
+                sv = doc.get("state_version")
+                if isinstance(sv, int) and not isinstance(sv, bool):
+                    state_version = sv
+                st_str = doc.get("status")
+                if isinstance(st_str, str) and st_str.strip():
+                    live_status = st_str.strip()
+                streams = doc.get("streams")
+                if isinstance(streams, dict):
+                    completed_streams = sorted(sid for sid, stream in streams.items()
+                                               if isinstance(stream, dict)
+                                               and isinstance(stream.get("status"), str)
+                                               and stream["status"] in _HARNESS_TERMINAL_LIVE_STATUSES)
+                expires = doc.get("observer_expires_epoch")
+                expired = type(expires) in (int, float) and 0 < expires <= time.time()
+        except (OSError, ValueError, RecursionError):
+            pass
+
+    if subcmd == "trace":
+        try:
+            offset = int(query["offset"])
+            limit = int(query["limit"] or 100)
+        except ValueError:
+            return None
+        if offset < 0 or limit <= 0:
+            return None
+        traces_dir = plan_dir / "traces"
+        trace_size: Optional[int] = None
+        safe_stream = _safe_obs_id_token(query["stream"]) if query["stream"] else ""
+        if traces_dir.is_dir() and not is_reparse_or_link(traces_dir):
+            tpath: Optional[Path] = None
+            if safe_stream:
+                tpath = traces_dir / f"{safe_rid}_{safe_stream}.jsonl"
+            else:
+                cands = sorted(
+                    p for p in traces_dir.glob(f"{safe_rid}_*.jsonl")
+                    if p.is_file() and not is_reparse_or_link(p)
+                )
+                if cands:
+                    tpath = cands[0]
+                    safe_stream = tpath.stem[len(safe_rid) + 1:]
+            if tpath is not None and tpath.is_file() and not is_reparse_or_link(tpath):
+                try:
+                    trace_size = int(tpath.stat().st_size)
+                except OSError:
+                    trace_size = None
+        cursor_sig = f"off={offset}|lim={min(limit, 1000)}|types={query['types']}"
+        return {
+            "key": f"{key}:{safe_rid}:{safe_stream or 'S1'}",
+            "snapshot": {
+                "run_id": safe_rid,
+                "cursor": cursor_sig,
+                "state_version": state_version,
+                "trace_size": trace_size,
+            },
+            "allow_always": False,
+            "run_id": safe_rid,
+            "state_version": state_version,
+            "live_status": live_status,
+        }
+
+    receipt = plan_dir / "receipts" / f"{safe_rid}_receipt.json"
+    published = not is_reparse_or_link(receipt.parent) and receipt.is_file() and not is_reparse_or_link(receipt)
+    stale = expired and not published and live_status not in _HARNESS_TERMINAL_LIVE_STATUSES
+    if subcmd == "wait":
+        try:
+            timeout = float(query["timeout"])
+            interval = float(query["poll_interval"]) or 0.5
+        except ValueError:
+            return None
+        if not math.isfinite(timeout) or not math.isfinite(interval):
+            return None
+        immediate = (not live_status or published or stale or live_status in _HARNESS_TERMINAL_LIVE_STATUSES
+                     or (query["mode"] == "any" and bool(completed_streams)))
+        return {
+            "key": f"{key}:{safe_rid}",
+            "snapshot": {
+                "run_id": safe_rid,
+                "cursor": f"mode={query['mode']}",
+                "state_version": state_version,
+                "live_status": live_status,
+                "completed_streams": completed_streams,
+                "stale": stale,
+                "receipt_exists": published,
+            },
+            "allow_always": not immediate and timeout >= max(0.05, min(5.0, interval)),
+            "run_id": safe_rid,
+            "state_version": state_version,
+            "live_status": live_status,
+        }
+
+    return {
+        "key": f"{key}:{safe_rid}",
+        "snapshot": {
+            "run_id": safe_rid,
+            "cursor": "",
+            "state_version": state_version,
+            "live_status": live_status,
+            "stale": stale,
+            "receipt_exists": published,
+        },
+        "allow_always": False,
+        "run_id": safe_rid,
+        "state_version": state_version,
+        "live_status": live_status,
+    }
+
+
+def _check_harness_obs_polling_locked(
+    cmd_line: str,
+    sid: str,
+    base_cwd: Optional[str],
+    state_dir: Path,
+    logs_dir: Path,
+    *,
+    client: str = "antigravity",
+) -> Tuple[Optional[Tuple[str, str]], bool]:
+    """按 (run_id, cursor, state_version) 拦截 cae_harness.py status/trace/wait 空转轮询。"""
+    obs_cmds, exclusive = _parse_harness_obs_commands(cmd_line)
+    if not obs_cmds:
+        return None, False
+    state_file = state_dir / f"{sid}_status_guard.json"
+    state = _load_guard_state(state_file, sid, logs_dir, client=client)
+    records = state.setdefault("records", {})
+    staged = {}
+    for query in obs_cmds:
+        obs_info = _read_harness_obs_snapshot(query, base_cwd, state_dir, client=client)
+        if obs_info is None:
+            continue
+        obs_key = obs_info["key"]
+        snap = obs_info["snapshot"]
+        prev = staged.get(obs_key, records.get(obs_key))
+        if not obs_info["allow_always"] and isinstance(prev, dict) and prev.get("snapshot") == snap:
+            q_cnt = int(prev.get("queryCount", 1)) + 1
+            # 同一工具调用里尚未执行的查询不能写入已读记录。
+            persisted = records.get(obs_key)
+            if isinstance(persisted, dict) and persisted.get("snapshot") == snap:
+                persisted["queryCount"] = int(persisted.get("queryCount", 1)) + 1
+                persisted["lastBlockedAt"] = get_current_iso_time()
+                _save_guard_state(state_file, state, sid)
+            subcmd = query["subcmd"]
+            rid = obs_info["run_id"]
+            sv = obs_info["state_version"]
+            if subcmd == "trace":
+                reason = (
+                    f"【user-guard 防空转门禁阻断】轨迹查询 `cae_harness.py trace --run-id {rid}` 的游标（{snap['cursor']}）、"
+                    f"state_version（{sv}）与轨迹字节数自上次查询后未发生变化。请推进 `--offset` 游标、等待任务进展后再查，或改用 `cae_harness.py wait`。"
+                )
+            elif subcmd == "wait":
+                reason = (
+                    f"【user-guard 防空转门禁阻断】运行 `{rid}` 的等待条件与状态版本（{sv}）未变。"
+                    "请查看现有状态或回执，仍在运行时可使用足够长的观察时限。"
+                )
+            else:
+                reason = (
+                    f"【user-guard 防空转门禁阻断】运行态查询 `cae_harness.py status`（run_id={rid}，state_version={sv}）"
+                    "自上次读取后未发生任何状态推进。请改用 `cae_harness.py wait --run-id ...` 或等待后台任务通知后再查。"
+                )
+            log_event(
+                "PreToolUse:status_guard",
+                sid,
+                f"DENIED unchanged harness {subcmd} run_id={rid} sv={sv} (query #{q_cnt})",
+                logs_dir,
+                client=client,
+            )
+            return ("deny", reason), exclusive
+        staged[obs_key] = {
+            "type": "harness_obs_query",
+            "subcmd": query["subcmd"],
+            "snapshot": snap,
+            "queryCount": 1,
+            "lastAllowedAt": get_current_iso_time(),
+        }
+    if staged:
+        records.update(staged)
+        _save_guard_state(state_file, state, sid)
+    return None, exclusive
+
+
 def _check_polling_locked(tool_name: str, args: Dict[str, Any], conversation_id: str, cwd: Optional[str],
                           workspace_paths: List[str], transcript_path_str: Optional[str], state_dir: Path,
                           logs_dir: Path) -> Dict[str, Any]:
@@ -673,6 +987,13 @@ def _check_polling_locked(tool_name: str, args: Dict[str, Any], conversation_id:
             param_sig = f"s={start_line}:e={end_line}:b={byte_offset}"
         else:
             cmd_line = str(args.get("CommandLine") or args.get("command_line") or args.get("command") or "")
+            obs_decision, obs_exclusive = _check_harness_obs_polling_locked(
+                cmd_line, conversation_id, cwd, state_dir, logs_dir, client="antigravity",
+            )
+            if obs_decision is not None:
+                return {"decision": obs_decision[0], "reason": obs_decision[1]}
+            if obs_exclusive:
+                return {"decision": "allow"}
             raw_target, is_subsystem_cmd, param_sig = parse_run_command_evidence(cmd_line)
             if not raw_target:
                 return {"decision": "allow"}
@@ -6665,7 +6986,15 @@ def _claude_check_polling(
                                 ("pattern", "glob", "output_mode", "head_limit", "offset", "type", "-i", "-n", "-A", "-B", "-C", "multiline")},
                                sort_keys=True, ensure_ascii=False)
     elif tool_name in ("Bash", "PowerShell", "exec_command", "bash", "shell", "shell_command"):
-        raw_target, subsystem, signature = parse_run_command_evidence(_extract_native_shell_command(args))
+        native_cmd = _extract_native_shell_command(args)
+        obs_decision, obs_exclusive = _check_harness_obs_polling_locked(
+            native_cmd, sid, cwd, state_dir, logs_dir, client=client,
+        )
+        if obs_decision is not None:
+            return _claude_permission(obs_decision[0], obs_decision[1])
+        if obs_exclusive:
+            return {}
+        raw_target, subsystem, signature = parse_run_command_evidence(native_cmd)
         if subsystem:
             return {}
     else:

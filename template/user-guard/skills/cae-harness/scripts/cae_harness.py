@@ -58,6 +58,7 @@ _HARNESS_SUBMODULES = (
     'catalog',
     'drivers',
     'worktree',
+    'observability',
     'engines',
     'upstream_audit',
     'grounding',

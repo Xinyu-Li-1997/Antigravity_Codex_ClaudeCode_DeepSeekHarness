@@ -372,18 +372,35 @@ def _export_bounded_partial_streams(stdout_text, stderr_text, *, redact=False,
     return bounded_out, bounded_err, bool(trunc_out or trunc_err)
 
 
-def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=False, native_pid_file=None, *, check=True):
+def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=False, native_pid_file=None,
+                *, check=True, on_line=None, stall_timeout_sec=None):
     if _CANCELLED.is_set():
         raise HarnessError('任务已取消', 'cancelled', partial_stdout='', partial_stderr='')
-    deadline = time.monotonic() + timeout_sec
+    started_mono = time.monotonic()
+    deadline = started_mono + timeout_sec
+    eff_stall = float(stall_timeout_sec) if (stall_timeout_sec is not None and float(stall_timeout_sec) > 0) else None
+    last_progress_mono = started_mono
+    progress_lock = threading.Lock()
+    if eff_stall is not None and on_line is None:
+        from .observability import _progress_callback
+        on_line = _progress_callback('', is_verify=True)
     proc = _start_process(command, cwd, {**(os.environ if env is None else env), **_NONINTERACTIVE_ENV}, shell)
     stdout, stderr, io_errors = [], [], []
     failure = None
 
-    def read_lines(pipe, chunks):
+    def read_lines(pipe, chunks, stream_name):
+        nonlocal last_progress_mono
         try:
             for line in pipe:
                 chunks.append(line)
+                if on_line is not None:
+                    try:
+                        progressed = bool(on_line(stream_name, line))
+                    except Exception:
+                        progressed = False
+                    if progressed and eff_stall is not None:
+                        with progress_lock:
+                            last_progress_mono = time.monotonic()
         except (OSError, ValueError) as exc:
             io_errors.append(str(exc))
 
@@ -397,8 +414,8 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
         except (OSError, ValueError) as exc:
             io_errors.append(str(exc))
 
-    threads = [threading.Thread(target=read_lines, args=(pipe, chunks), daemon=True)
-               for pipe, chunks in ((proc.stdout, stdout), (proc.stderr, stderr))]
+    threads = [threading.Thread(target=read_lines, args=(pipe, chunks, sname), daemon=True)
+               for pipe, chunks, sname in ((proc.stdout, stdout, 'stdout'), (proc.stderr, stderr, 'stderr'))]
     threads.append(threading.Thread(target=write_input, daemon=True))
     try:
         emit_event('process_started', pid=proc.pid)
@@ -408,16 +425,36 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
         while proc.poll() is None or any(t.is_alive() for t in threads):
             if _CANCELLED.is_set():
                 raise HarnessError('任务已取消', 'cancelled')
-            remaining = deadline - time.monotonic()
+            now_mono = time.monotonic()
+            remaining = deadline - now_mono
             if remaining <= 0:
-                raise HarnessError('子进程超时', 'timeout', timeout_sec=timeout_sec)
+                raise HarnessError(
+                    '子进程超时', 'timeout',
+                    timeout_sec=timeout_sec, hard_timeout_sec=timeout_sec, timeout_kind='hard_wall_timeout',
+                )
+            wait_budget = remaining
+            if eff_stall is not None:
+                with progress_lock:
+                    idle_sec = time.monotonic() - last_progress_mono
+                stall_remaining = eff_stall - idle_sec
+                if stall_remaining <= 0:
+                    raise HarnessError(
+                        f'子进程连续 {int(idle_sec)}s 无实质进展，触发停滞看门狗超时',
+                        'timeout',
+                        timeout_sec=eff_stall,
+                        hard_timeout_sec=timeout_sec,
+                        stall_timeout_sec=eff_stall,
+                        idle_sec=round(idle_sec, 3),
+                        timeout_kind='stall_no_progress',
+                    )
+                wait_budget = min(wait_budget, stall_remaining)
             if proc.returncode is not None and not reaping:
                 # 父进程退出后，后代仍可能持有管道写端。
                 reaping = True
                 cleanup_errors = _terminate_tree(proc, native_pid_file)
                 if cleanup_errors:
                     raise HarnessError('父进程退出后无法核实后代清理', cleanup_errors=cleanup_errors)
-            _CANCELLED.wait(min(remaining, 0.05))
+            _CANCELLED.wait(min(wait_budget, 0.05))
         if _CANCELLED.is_set():
             raise HarnessError('任务已取消', 'cancelled')
         emit_event('process_finished', pid=proc.pid, returncode=proc.returncode)
@@ -1763,23 +1800,29 @@ _STREAM_REASONING_TYPES = frozenset({
 })
 _STREAM_ASSISTANT_TYPES = frozenset({
     'agent_message', 'agent_response', 'assistant', 'assistant/message', 'planner_response',
-    'text', 'final', 'result',
+    'text', 'text_delta', 'output_text', 'final', 'result',
 })
 _STREAM_TOOL_TYPES = frozenset({
     'tool', 'tool_call', 'tool_use', 'tool_result', 'tool/result', 'function_call', 'function_call_output',
     'custom_tool_call', 'custom_tool_call_output', 'local_shell_call', 'local_shell_call_output',
     'command_execution', 'exec_command_end', 'mcp_tool_call', 'dynamic_tool_call', 'web_search_call', 'web_search_call_output',
+    'input_json_delta',
 })
 
 
 def _stream_event_parts(event):
+    if event.get('type') == 'stream_event' and isinstance(event.get('event'), dict):
+        event = event['event']
+        node = next((event[k] for k in ('delta', 'content_block') if isinstance(event.get(k), dict)), event)
+        if node is not event:
+            return str(node.get('type') or event.get('type') or '').lower(), node, []
     node = next((event[k] for k in ('item', 'step_update', 'payload', 'data', 'result')
                  if isinstance(event.get(k), dict)), event)
     kind = str(node.get('type') or node.get('step_type') or event.get('type') or event.get('event') or '').lower()
     if isinstance(node.get('message'), dict):
         node = node['message']
     blocks = node.get('content')
-    return kind, node, blocks if isinstance(blocks, list) else []
+    return kind.strip(), node, blocks if isinstance(blocks, list) else []
 
 
 def _stream_output_channels(kind, node, blocks):
@@ -2840,11 +2883,40 @@ _TERMINAL_ERROR_STATUSES = frozenset({
 })
 
 
+def _call_run_process(command, cwd, input_text=None, timeout_sec=600, *, env=None, shell=False,
+                      native_pid_file=None, check=True, on_line=None, stall_timeout_sec=None):
+    """兼容旧单测对 run_process 的固定签名 mock，同时向真实 run_process 透传旁路事件与停滞看门狗参数。"""
+    kwargs = {'env': env, 'native_pid_file': native_pid_file}
+    if shell:
+        kwargs['shell'] = shell
+    if check is not True:
+        kwargs['check'] = check
+    if on_line is not None or stall_timeout_sec is not None:
+        import inspect
+        target_fn = _facade.resolve('run_process', run_process)
+        sig_target = target_fn
+        se = getattr(target_fn, 'side_effect', None)
+        if callable(se) and not isinstance(se, type):
+            sig_target = se
+        try:
+            sig = inspect.signature(sig_target)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params, has_varkw = {}, True
+        if on_line is not None and (has_varkw or 'on_line' in params):
+            kwargs['on_line'] = on_line
+        if stall_timeout_sec is not None and (has_varkw or 'stall_timeout_sec' in params):
+            kwargs['stall_timeout_sec'] = stall_timeout_sec
+    return run_process(command, cwd, input_text, timeout_sec, **kwargs)
+
+
 def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, timeout_sec=600,
                   agent='readonly-collaborator', stage_files=None, effort=None, retry_quota=False,
                   *, profile=None, batch=None, receipt=None, clean_room=False, isolation='', inline_readonly=None,
                   ephemeral=False, plan_dir=None, resume=None, write_scope=(), file_line_ranges=None, caller=None,
-                  ref_files=None, extra_env=None, logical_target_dir=None, soft_timeout_wrapup=None):
+                  ref_files=None, extra_env=None, logical_target_dir=None, soft_timeout_wrapup=None,
+                  observer=None, stream_id='S1', stall_timeout_sec=None, round_num=1):
     wall_start = time.monotonic()
     wall_deadline = wall_start + timeout_sec
     hd = _headless_tunables()
@@ -3019,10 +3091,48 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     raise HarnessError('前置暂存或处理已耗尽墙钟超时预算', 'timeout')
             process_failure = None
             receipt['launch_attempted'] = True
+            eff_stall = (
+                float(stall_timeout_sec)
+                if (stall_timeout_sec is not None and float(stall_timeout_sec) > 0)
+                else None
+            )
+            if eff_stall is not None:
+                receipt['stall_timeout_sec'] = eff_stall
+            if observer is not None:
+                if not wrapup:
+                    observer.mark_stream_started(
+                        stream_id,
+                        engine=profile['spec'],
+                        model=model or '',
+                        kind='readonly' if readonly else 'writable',
+                        readonly=readonly,
+                        round_num=round_num,
+                        stall_timeout_sec=eff_stall,
+                        hard_timeout_sec=timeout_sec,
+                    )
+                else:
+                    observer.mark_stream_phase(stream_id, 'wrapup', round_num=round_num, summary=f'{stream_id} soft_timeout_wrapup')
+                obs_meta = observer.metadata()
+                if obs_meta.get('live_file'):
+                    receipt['run_id'] = obs_meta['run_id']
+                    if obs_meta['trace_files'].get(stream_id):
+                        receipt['trace_file'] = obs_meta['trace_files'][stream_id]
+            obs_on_line = None
+            if observer is not None or eff_stall is not None:
+                from .observability import _progress_callback
+                obs_on_line = _progress_callback(prefix, observer=observer, stream_id=stream_id)
             try:
-                result = run_process(command, exec_dir, input_text, proc_timeout, env=env, native_pid_file=native_pid_file)
+                result = _call_run_process(
+                    command, exec_dir, input_text, proc_timeout,
+                    env=env, native_pid_file=native_pid_file,
+                    on_line=obs_on_line,
+                    stall_timeout_sec=eff_stall,
+                )
             except HarnessError as exc:
                 process_failure = exc
+                if exc.details.get('timeout_kind') == 'stall_no_progress':
+                    receipt['stalled'] = True
+                    receipt['timeout_kind'] = 'stall_no_progress'
                 raw_partial_out = getattr(exc, '_raw_partial_stdout', None)
                 if raw_partial_out is None:
                     raw_partial_out = exc.details.get('partial_stdout', '')
@@ -3248,7 +3358,10 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 parsed = turn(readonly, prompt, primary_budget, resume_id)
             except HarnessError as exc:
                 if exc.status == 'timeout' and not exc.details.get('cleanup_errors'):
-                    if soft and 'timeout_sec' in exc.details:
+                    stalled = exc.details.get('timeout_kind') == 'stall_no_progress'
+                    if stalled:
+                        exc.details['hard_timeout_sec'] = timeout_sec
+                    elif soft and 'timeout_sec' in exc.details:
                         exc.details.setdefault('primary_timeout_sec', exc.details['timeout_sec'])
                         exc.details['timeout_sec'] = timeout_sec
                     is_agy_zero_exit_diag_timeout = (
@@ -3264,7 +3377,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         _mark_quota_success(prefix, info, batch)
                         driver.extract_actual_model(outputs[-1][2], receipt)
                     else:
-                        if not soft:
+                        if not soft or stalled:
                             raise
                         with contextlib.suppress(OSError):
                             session_logs()

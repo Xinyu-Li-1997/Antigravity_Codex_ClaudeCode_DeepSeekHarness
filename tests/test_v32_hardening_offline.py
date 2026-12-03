@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""tests/test_v32_hardening_offline.py - v3.2+ Batch 1 P0 现役瑕疵修复专项离线回归测试。"""
+"""tests/test_v32_hardening_offline.py - v3.2+ 硬化批次专项离线回归测试（Batch 1–2）。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -26,7 +29,9 @@ for _p in (str(HOOKS_DIR), str(HARNESS_SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import handoff_gate  # noqa: E402
 import reply_repeat_guard  # noqa: E402
+import status_guard  # noqa: E402
 import user_words  # noqa: E402
 
 
@@ -45,6 +50,7 @@ _HARNESS_PKG = getattr(HARNESS, "_HARNESS_PKG_NAME", None) or HARNESS.HarnessErr
 
 HARNESS_DISPATCH = importlib.import_module(f"{_HARNESS_PKG}.dispatch")
 HARNESS_ENGINES = importlib.import_module(f"{_HARNESS_PKG}.engines")
+HARNESS_OBS = importlib.import_module(f"{_HARNESS_PKG}.observability")
 HARNESS_RECONCILE = importlib.import_module(f"{_HARNESS_PKG}.reconcile")
 HARNESS_WORKTREE = importlib.import_module(f"{_HARNESS_PKG}.worktree")
 
@@ -80,6 +86,12 @@ def _make_backends():
                     "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
                 },
             ],
+            "model_catalog": {
+                "source": "codex_client_cache",
+                "model_count": 2,
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "freshness": "within_assessment_window",
+            },
             "config_home": str(Path.home() / ".codex"),
             "windows_interop": False,
             "subscription_enabled": True,
@@ -1126,6 +1138,867 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
         degen = reply_repeat_guard.inspect_output_degeneration("正文已完成。\n" + ("\n" * 60) + "结束。")
         self.assertEqual(degen.get("blank_severity"), "extreme", f"预期检出连续空行退化: {degen}")
         self.assertGreaterEqual(int(degen.get("max_blank_nl", 0)), 60)
+
+
+class TestV32Batch2ObservabilityOffline(unittest.TestCase):
+    """覆盖 Batch 2（四端通用旁路 trace、双时间戳心跳、进展看门狗、离线 status/trace/wait、可写粒度提示与防空转钩子）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="v32-b2-obs-")
+        self.root = Path(self._tmp.name)
+        self.ws = self.root / "ws"
+        self.ws.mkdir(parents=True)
+        (self.ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+        self.plan_dir = self.root / "plans"
+        self.plan_dir.mkdir(parents=True)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "CAE_HARNESS_DEPTH": "",
+                "CAE_DISABLE_HEAVY_COMPLETIONS": "1",
+                "CAE_DISABLE_OBSERVABILITY": "",
+                "USER_GUARD_DISABLE_TICKET_GATE": "",
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_b2_1_observability_submodule_independently_importable_and_facade_exports(self) -> None:
+        code = (
+            "import importlib, sys\n"
+            f"sys.path.insert(0, {str(HARNESS_SCRIPTS_DIR)!r})\n"
+            "mod = importlib.import_module('_harness.observability')\n"
+            "assert hasattr(mod, 'RunObserver') and hasattr(mod, 'read_trace_page')\n"
+            "print('OBS_IMPORT_OK')\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", code], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"独立导入失败: {proc.stderr}")
+        self.assertIn("OBS_IMPORT_OK", proc.stdout)
+        for sym in ("RunObserver", "normalize_stream_line", "read_live_run", "list_live_runs", "read_trace_page", "wait_for_run", "cmd_status", "cmd_trace", "cmd_wait"):
+            self.assertTrue(hasattr(HARNESS, sym), f"门面 cae_harness 缺少导出符号: {sym}")
+
+    def test_b2_2_normalize_four_clients_soft_denying_and_redaction(self) -> None:
+        # Codex: init / reasoning / tool / usage / error
+        ev_init = HARNESS_OBS.normalize_stream_line("codex", "stdout", '{"type":"thread.started","thread_id":"t1"}')
+        self.assertEqual(ev_init["event_type"], "session_init")
+        self.assertTrue(ev_init["is_progress"])
+
+        private_address = ".".join(map(str, (192, 168, 10, 55)))
+        ev_reason = HARNESS_OBS.normalize_stream_line("codex", "stdout", json.dumps({
+            "type": "item.completed", "item": {"type": "reasoning", "text": f"checking {private_address}"},
+        }))
+        self.assertEqual(ev_reason["event_type"], "reasoning")
+        self.assertTrue(ev_reason["is_progress"])
+        self.assertNotIn(private_address, ev_reason["summary"])
+        self.assertIn("<PRIVATE_IP>", ev_reason["summary"])
+
+        # Claude: assistant content block with tool_use + error_max_turns
+        ev_claude_tool = HARNESS_OBS.normalize_stream_line(
+            "claude", "stdout",
+            '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}',
+        )
+        self.assertEqual(ev_claude_tool["event_type"], "tool_call")
+        self.assertTrue(ev_claude_tool["is_progress"])
+
+        ev_claude_err = HARNESS_OBS.normalize_stream_line("claude", "stdout", '{"type":"result","subtype":"error_max_turns"}')
+        self.assertEqual(ev_claude_err["event_type"], "error")
+        self.assertFalse(ev_claude_err["is_progress"])
+
+        # AGY: AGY_ERROR + soft-denying warning (must NOT count as progress!)
+        fixture_key = "-".join(("sk", "ant", "api03", "secretTokenValue1234567890"))
+        ev_agy_err = HARNESS_OBS.normalize_stream_line("agy", "stderr", f"AGY_ERROR: model unavailable {fixture_key}")
+        self.assertEqual(ev_agy_err["event_type"], "error")
+        self.assertFalse(ev_agy_err["is_progress"])
+        self.assertNotIn("secretTokenValue", ev_agy_err["summary"])
+
+        ev_soft = HARNESS_OBS.normalize_stream_line("codex", "stderr", "Warning: soft-denying write outside sandbox")
+        self.assertEqual(ev_soft["event_type"], "warning")
+        self.assertEqual(ev_soft["warning_code"], "soft_denying")
+        self.assertFalse(ev_soft["is_progress"], "soft-denying 严禁冒充实质进展")
+
+        # DSH: plain text stdout = progress; stderr = heartbeat
+        ev_dsh_out = HARNESS_OBS.normalize_stream_line("dsh", "stdout", "Analyzing convergence order...")
+        self.assertTrue(ev_dsh_out["is_progress"])
+        ev_dsh_err = HARNESS_OBS.normalize_stream_line("dsh", "stderr", "connected")
+        self.assertFalse(ev_dsh_err["is_progress"])
+
+        # verify_cmd: normal output = progress; soft-denying = warning non-progress
+        ev_ver = HARNESS_OBS.normalize_stream_line("codex", "stdout", "Ran 12 tests in 0.4s", is_verify=True)
+        self.assertEqual(ev_ver["event_type"], "verify_output")
+        self.assertTrue(ev_ver["is_progress"])
+        ev_ver_sd = HARNESS_OBS.normalize_stream_line("codex", "stderr", "soft-denying access", is_verify=True)
+        self.assertFalse(ev_ver_sd["is_progress"])
+        self.assertEqual(ev_ver_sd["warning_code"], "soft_denying")
+
+    def test_b2_progress_decodes_protocol_fields_before_diagnostic_text(self) -> None:
+        samples = (
+            ("agy", {"step_update": {"step_type": "tool", "name": "read"}}, "tool_call"),
+            ("claude", {"type": "stream_event", "event": {"type": "content_block_delta",
+                         "delta": {"type": "text_delta", "text": "more output"}}}, "assistant"),
+            ("dsh", {"role": "assistant", "content": "working"}, "assistant"),
+            ("codex", {"type": "item.completed", "item": {"type": "agent_message",
+                        "text": "The soft-denying warning was reproduced"}}, "assistant"),
+        )
+        for client, payload, expected in samples:
+            with self.subTest(client=client):
+                event = HARNESS_OBS.normalize_stream_line(client, "stdout", json.dumps(payload))
+                self.assertEqual(event["event_type"], expected)
+                self.assertTrue(event["is_progress"])
+        retry = HARNESS_OBS.normalize_stream_line("codex", "stderr", "retrying", is_verify=True)
+        self.assertFalse(retry["is_progress"])
+        self.assertEqual(retry["warning_code"], "transient_retry")
+        address = ".".join(map(str, (192, 168, 33, 5)))
+        error = HARNESS_OBS.normalize_stream_line("claude", "stdout", json.dumps({
+            "type": "result", "subtype": f"error {address}",
+        }))
+        self.assertNotIn(address, json.dumps(error))
+
+    def test_b2_3_run_observer_dual_timestamps_throttle_and_nonblocking_drop(self) -> None:
+        obs = HARNESS_OBS.RunObserver(
+            "run_dual_ts", self.plan_dir, subcommand="batch",
+            streams_meta=[{"stream_id": "S1", "engine": "codex:gpt-6.2-astra", "kind": "code", "readonly": False}],
+            heartbeat_interval_sec=0.3,
+        )
+        try:
+            live0 = HARNESS_OBS.read_live_run(self.plan_dir, "run_dual_ts")
+            self.assertIsNotNone(live0)
+            self.assertEqual(live0["status"], "running")
+            self.assertEqual(live0["state_version"], 1)
+
+            obs.mark_stream_started("S1", engine="codex:gpt-6.2-astra", kind="code", readonly=False, pid=4321)
+            time.sleep(0.05)
+            st_before = dict(obs._stream_states["S1"])
+            prev_progress_ep = st_before["last_progress_epoch"]
+
+            # soft-denying 仅推进 heartbeat 与告警计数，绝不推进 last_progress_epoch
+            is_prog_sd = obs.on_process_line("S1", "codex", "stderr", "Warning: soft-denying tool call")
+            self.assertFalse(is_prog_sd)
+            st_after_sd = dict(obs._stream_states["S1"])
+            self.assertEqual(st_after_sd["last_progress_epoch"], prev_progress_ep)
+            self.assertGreaterEqual(st_after_sd["last_heartbeat_epoch"], prev_progress_ep)
+            self.assertEqual(st_after_sd["soft_deny_count"], 1)
+            self.assertIn("soft_denying", obs._warnings)
+
+            # 实质进展事件推进 last_progress_epoch 并递增 state_version
+            time.sleep(0.05)
+            is_prog_ok = obs.on_process_line("S1", "codex", "stdout", '{"type":"item.completed","item":{"type":"reasoning","text":"done"}}')
+            self.assertTrue(is_prog_ok)
+            st_after_ok = dict(obs._stream_states["S1"])
+            self.assertGreater(st_after_ok["last_progress_epoch"], prev_progress_ep)
+            self.assertEqual(st_after_ok["progress_event_count"], 1)
+
+            obs.mark_stream_finished("S1", "ok")
+            obs.finish("ok")
+        finally:
+            obs.close()
+
+        live_end = HARNESS_OBS.read_live_run(self.plan_dir, "run_dual_ts")
+        self.assertEqual(live_end["status"], "ok")
+        self.assertFalse(live_end["still_running"])
+        self.assertEqual(live_end["streams"]["S1"]["soft_deny_count"], 1)
+        self.assertIn("soft_denying", live_end["warnings"])
+
+        # 队列满时非阻塞丢弃并记 dropped_events，绝不阻塞主管道线程
+        obs_drop = HARNESS_OBS.RunObserver(
+            "run_drop_test", self.plan_dir, subcommand="task",
+            streams_meta=[{"stream_id": "S1", "engine": "codex:m", "kind": "review", "readonly": True}],
+            enabled=True, queue_maxsize=16,
+        )
+        try:
+            with mock.patch.object(obs_drop, "_enqueue", return_value=False):
+                obs_drop.on_process_line("S1", "codex", "stdout", '{"type":"item.completed","item":{"type":"reasoning","text":"x"}}')
+            self.assertEqual(obs_drop._stream_states["S1"]["dropped_events"], 1)
+            self.assertIn("dropped_trace_events", obs_drop._warnings)
+        finally:
+            obs_drop.close()
+
+    def test_b2_live_flushes_progress_after_quiet_interval(self) -> None:
+        run_id = "run_quiet_progress"
+        obs = HARNESS_OBS.RunObserver(run_id, self.plan_dir, heartbeat_interval_sec=0.8)
+        try:
+            self.assertTrue(obs.on_process_line(
+                "S1", "codex", "stdout", '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}',
+            ))
+            deadline = time.monotonic() + 3.0
+            while True:
+                live = HARNESS_OBS.read_live_run(self.plan_dir, run_id)
+                stream = live["streams"].get("S1", {}) if live is not None else {}
+                if stream.get("progress_event_count") == 1 or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(live)
+            self.assertEqual(live["status"], "running")
+            self.assertEqual(stream.get("progress_event_count"), 1, "子进程静默后仍应发布最后一次进展")
+        finally:
+            obs.close()
+
+    def test_b2_terminal_snapshot_follows_trace_drain(self) -> None:
+        run_id = "run_drain_before_terminal"
+        trace_file = self.plan_dir / "traces" / f"{run_id}_S1.jsonl"
+        trace_started = threading.Event()
+        release_trace = threading.Event()
+        terminal_writes = []
+        open_trace = HARNESS_OBS._open_append_no_link
+        atomic_json = HARNESS_OBS._atomic_json
+
+        def pause_first_append(path):
+            if not trace_started.is_set():
+                trace_started.set()
+                if not release_trace.wait(5):
+                    raise OSError("测试未释放轨迹写入")
+            return open_trace(path)
+
+        def record_terminal(path, doc):
+            if doc["status"] == "ok":
+                text = trace_file.read_text(encoding="utf-8") if trace_file.is_file() else ""
+                messages = [json.loads(line)["summary"] for line in text.splitlines()]
+                terminal_writes.append((threading.current_thread(), messages))
+            return atomic_json(path, doc)
+
+        queued = [f"event {index}" for index in range(16)]
+        with (
+            mock.patch.object(HARNESS_OBS, "_open_append_no_link", side_effect=pause_first_append),
+            mock.patch.object(HARNESS_OBS, "_atomic_json", side_effect=record_terminal),
+            HARNESS_OBS.RunObserver(run_id, self.plan_dir, queue_maxsize=16) as obs,
+        ):
+            try:
+                obs.on_process_line("S1", "dsh", "stdout", "first")
+                self.assertTrue(trace_started.wait(3))
+                for message in queued:
+                    obs.on_process_line("S1", "dsh", "stdout", message)
+                obs.on_process_line("S1", "dsh", "stdout", "overflow")
+                obs.finish("ok")
+                obs.on_process_line("late", "dsh", "stdout", "event after finish")
+                self.assertEqual(HARNESS_OBS.read_live_run(self.plan_dir, run_id)["status"], "running")
+            finally:
+                release_trace.set()
+
+        self.assertEqual(terminal_writes, [(obs._writer_thread, ["first", *queued])])
+        live = HARNESS_OBS.read_live_run(self.plan_dir, run_id)
+        self.assertEqual(live["status"], "ok")
+        self.assertEqual(set(live["streams"]), {"S1"})
+        self.assertEqual(live["streams"]["S1"]["dropped_events"], 1)
+
+    def test_b2_slow_close_keeps_terminal_publication_on_writer(self) -> None:
+        append_started = threading.Event()
+        release_append = threading.Event()
+        open_trace = HARNESS_OBS._open_append_no_link
+
+        def pause_append(path):
+            append_started.set()
+            if not release_append.wait(6):
+                raise OSError("测试未释放轨迹写入")
+            return open_trace(path)
+
+        with (
+            mock.patch.object(HARNESS_OBS, "_open_append_no_link", side_effect=pause_append),
+            HARNESS_OBS.RunObserver("run_slow_close", self.plan_dir) as obs,
+        ):
+            try:
+                obs.on_process_line("S1", "dsh", "stdout", "pending")
+                self.assertTrue(append_started.wait(3))
+                obs.finish("ok")
+                obs.close()
+                self.assertTrue(obs.metadata()["degraded"])
+                live = HARNESS_OBS.read_live_run(self.plan_dir, obs.run_id)
+                self.assertEqual(live["status"], "running")
+            finally:
+                release_append.set()
+
+        live = HARNESS_OBS.read_live_run(self.plan_dir, obs.run_id)
+        self.assertEqual(live["status"], "ok")
+        self.assertIn("writer_close_timeout", live["warnings"])
+        page = HARNESS_OBS.read_trace_page(self.plan_dir, obs.run_id, stream_id="S1")
+        self.assertEqual([event["summary"] for event in page["events"]], ["pending"])
+
+    def test_b2_trace_append_failure_keeps_live_and_later_events(self) -> None:
+        with (
+            mock.patch.object(
+                HARNESS_OBS, "_open_append_no_link", wraps=HARNESS_OBS._open_append_no_link,
+                side_effect=[OSError("轨迹追加失败"), mock.DEFAULT, mock.DEFAULT],
+            ),
+            HARNESS_OBS.RunObserver("run_trace_retry", self.plan_dir) as obs,
+        ):
+            obs.on_process_line("S1", "dsh", "stdout", "failed append")
+            obs.on_process_line("S2", "dsh", "stdout", "other stream")
+            obs.on_process_line("S1", "dsh", "stdout", "later event")
+            obs.finish("ok")
+
+        live = HARNESS_OBS.read_live_run(self.plan_dir, obs.run_id)
+        self.assertEqual(live["status"], "ok")
+        self.assertEqual(live["streams"]["S1"]["dropped_events"], 1)
+        for stream_id, expected in (("S1", "later event"), ("S2", "other stream")):
+            page = HARNESS_OBS.read_trace_page(self.plan_dir, obs.run_id, stream_id=stream_id)
+            self.assertEqual([event["summary"] for event in page["events"]], [expected])
+
+    def test_b2_live_retries_without_waiting_for_another_event(self) -> None:
+        progress_written = threading.Event()
+        failures = set()
+        atomic_json = HARNESS_OBS._atomic_json
+
+        def fail_first_write(path, doc):
+            phase = doc["status"] if doc["streams"] else "initial"
+            if phase not in failures:
+                failures.add(phase)
+                if phase == "running":
+                    raise HARNESS.HarnessError("进展快照暂不可写")
+                raise OSError(f"{phase} 快照暂不可写")
+            atomic_json(path, doc)
+            if phase == "running":
+                progress_written.set()
+
+        with (
+            mock.patch.object(HARNESS_OBS, "_atomic_json", side_effect=fail_first_write),
+            HARNESS_OBS.RunObserver("run_live_retry", self.plan_dir, heartbeat_interval_sec=0.05) as obs,
+        ):
+            obs.on_process_line("S1", "dsh", "stdout", "progress")
+            self.assertTrue(progress_written.wait(3))
+            live = HARNESS_OBS.read_live_run(self.plan_dir, obs.run_id)
+            self.assertEqual(live["streams"]["S1"]["progress_event_count"], 1)
+            obs.finish("ok")
+
+        self.assertEqual(failures, {"initial", "running", "ok"})
+        live = HARNESS_OBS.read_live_run(self.plan_dir, obs.run_id)
+        self.assertEqual(live["status"], "ok")
+        page = HARNESS_OBS.read_trace_page(self.plan_dir, obs.run_id, stream_id="S1")
+        self.assertEqual([event["summary"] for event in page["events"]], ["progress"])
+
+    def test_b2_4_run_process_progress_watchdog_vs_hard_ceiling(self) -> None:
+        # 1) 持续产生实质进展的子进程：总耗时超过 stall_timeout_sec，仍正常完成（仅受硬上限约束）
+        active_code = (
+            "import json, time\n"
+            "for i in range(6):\n"
+            "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'reasoning', 'text': f'step {i}'}}), flush=True)\n"
+            "    time.sleep(0.14)\n"
+        )
+        prog_cb = lambda sn, ln: bool(HARNESS_OBS.normalize_stream_line("codex", sn, ln)["is_progress"]) if ln.strip() else False
+        proc = HARNESS_ENGINES.run_process(
+            [sys.executable, "-B", "-X", "utf8", "-c", active_code],
+            self.ws, timeout_sec=5, check=True, on_line=prog_cb, stall_timeout_sec=0.45,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("step 5", proc.stdout)
+
+        # 2) 静默假死子进程：在 stall_timeout_sec 处快速终止并回报 stall_no_progress
+        silent_code = (
+            "import json, time\n"
+            "print(json.dumps({'type': 'thread.started'}), flush=True)\n"
+            "time.sleep(6)\n"
+        )
+        t0 = time.monotonic()
+        with self.assertRaises(HARNESS.HarnessError) as caught_silent:
+            HARNESS_ENGINES.run_process(
+                [sys.executable, "-B", "-X", "utf8", "-c", silent_code],
+                self.ws, timeout_sec=6, check=True, on_line=prog_cb, stall_timeout_sec=0.45,
+            )
+        elapsed_silent = time.monotonic() - t0
+        self.assertEqual(caught_silent.exception.status, "timeout")
+        self.assertEqual(caught_silent.exception.details.get("timeout_kind"), "stall_no_progress")
+        self.assertLess(elapsed_silent, 3.5, "静默停滞应在 stall_timeout_sec 后及时终止，而非拖满硬超时")
+
+        # 3) 仅刷 soft-denying 告警的假活子进程：不得刷新 last_progress，必须在 stall_timeout_sec 处终止
+        spam_code = (
+            "import sys, time\n"
+            "for _ in range(40):\n"
+            "    print('Warning: soft-denying repeated probe', file=sys.stderr, flush=True)\n"
+            "    time.sleep(0.12)\n"
+        )
+        t1 = time.monotonic()
+        with self.assertRaises(HARNESS.HarnessError) as caught_spam:
+            HARNESS_ENGINES.run_process(
+                [sys.executable, "-B", "-X", "utf8", "-c", spam_code],
+                self.ws, timeout_sec=6, check=True, on_line=prog_cb, stall_timeout_sec=0.45,
+            )
+        self.assertEqual(caught_spam.exception.status, "timeout")
+        self.assertEqual(caught_spam.exception.details.get("timeout_kind"), "stall_no_progress")
+        self.assertLess(time.monotonic() - t1, 3.5, "soft-denying 刷屏严禁欺骗进展看门狗")
+
+    def test_b2_5_offline_cli_status_trace_pagination_and_wait_never_kills(self) -> None:
+        run_id = "run_cli_obs_01"
+        live_dir = self.plan_dir / "live"
+        traces_dir = self.plan_dir / "traces"
+        live_dir.mkdir(parents=True, exist_ok=True)
+        traces_dir.mkdir(parents=True, exist_ok=True)
+
+        live_doc = {
+            "schema_version": 1, "run_id": run_id, "subcommand": "batch",
+            "status": "running", "state_version": 3,
+            "started_epoch": time.time() - 5.0,
+            "last_heartbeat_epoch": time.time() - 0.5,
+            "last_progress_epoch": time.time() - 1.0,
+            "active_streams": 1, "completed_streams": 1, "total_streams": 2,
+            "warnings": [],
+            "streams": {
+                "S1": {"stream_id": "S1", "status": "ok"},
+                "S2": {"stream_id": "S2", "status": "running"},
+            },
+        }
+        (live_dir / f"{run_id}.json").write_text(json.dumps(live_doc, ensure_ascii=False), encoding="utf-8")
+
+        # 构造 > 80 KiB 轨迹以验证 64 KiB 单页上限、字节游标翻页、--types 过滤与尾部半行保护
+        trace_file = traces_dir / f"{run_id}_S1.jsonl"
+        written_events = []
+        with trace_file.open("wb") as fh:
+            for idx in range(220):
+                ev = {
+                    "ts": "2026-12-03T10:00:00+00:00",
+                    "epoch": 1700000000.0 + idx,
+                    "channel": "stdout",
+                    "client": "codex",
+                    "event_type": "warning" if idx % 10 == 0 else "reasoning",
+                    "is_progress": idx % 10 != 0,
+                    "summary": f"ev-{idx:03d}-" + ("a" * 380),
+                }
+                written_events.append(ev)
+                fh.write((json.dumps(ev, separators=(",", ":")) + "\n").encode("utf-8"))
+            # 追加半行未落盘换行 JSON
+            fh.write(b'{"ts":"2026-12-03T10:05:00+00:00","event_type":"reasoning","summary":"half-line')
+
+        # 1) trace 翻页：严格 <= 64 KiB 且完整读完 220 条，绝不吞掉尾部半行
+        collected = []
+        offset = 0
+        pages = 0
+        while pages < 10:
+            page = HARNESS_OBS.read_trace_page(self.plan_dir, run_id, stream_id="S1", offset=offset, limit=500)
+            self.assertEqual(page["status"], "ok")
+            self.assertLessEqual(page["page_bytes"], HARNESS_OBS.TRACE_PAGE_MAX_BYTES)
+            collected.extend(page["events"])
+            pages += 1
+            if page["next_offset"] == offset:
+                break
+            offset = page["next_offset"]
+        self.assertGreaterEqual(pages, 2, "超过 64 KiB 的轨迹必须分多页返回")
+        self.assertEqual(len(collected), 220, "分页读取必须精确还原全部完整行且不解析尾部半行")
+        self.assertLess(offset, trace_file.stat().st_size, "游标必须停在尾部半行之前")
+
+        # 2) --types 过滤 + CLI cmd_trace / cmd_status
+        buf_tr = io.StringIO()
+        with mock.patch("sys.stdout", buf_tr):
+            HARNESS_OBS.cmd_trace(_parse_args(
+                "trace", "--run-id", run_id, "--stream", "S1", "--types", "warning",
+                "--plan-dir", str(self.plan_dir),
+            ))
+        tr_out = json.loads(buf_tr.getvalue())
+        self.assertEqual(tr_out["status"], "ok")
+        self.assertEqual(len(tr_out["events"]), 22)
+        self.assertTrue(all(ev["event_type"] == "warning" for ev in tr_out["events"]))
+
+        buf_st = io.StringIO()
+        with mock.patch("sys.stdout", buf_st):
+            HARNESS_OBS.cmd_status(_parse_args("status", "--run-id", run_id, "--plan-dir", str(self.plan_dir)))
+        st_out = json.loads(buf_st.getvalue())
+        self.assertEqual(st_out["status"], "ok")
+        self.assertEqual(st_out["live"]["state_version"], 3)
+        self.assertTrue(st_out["live"]["still_running"])
+
+        buf_list = io.StringIO()
+        with mock.patch("sys.stdout", buf_list):
+            HARNESS_OBS.cmd_status(_parse_args("status", "--plan-dir", str(self.plan_dir)))
+        list_out = json.loads(buf_list.getvalue())
+        self.assertEqual(list_out["count"], 1)
+        self.assertEqual(list_out["runs"][0]["run_id"], run_id)
+
+        # 3) 超大单行（> 64 KiB）保护：单页字节仍受 64 KiB 上限约束
+        big_trace = traces_dir / f"{run_id}_BIG.jsonl"
+        big_trace.write_text(json.dumps({"event_type": "assistant", "summary": "Z" * (80 * 1024)}) + "\n", encoding="utf-8")
+        big_page = HARNESS_OBS.read_trace_page(self.plan_dir, run_id, stream_id="BIG")
+        self.assertLessEqual(big_page["page_bytes"], HARNESS_OBS.TRACE_PAGE_MAX_BYTES)
+        self.assertTrue(big_page["events"][0].get("truncated"))
+
+        # 4) wait --mode any 立即命中已完成的 S1
+        res_any = HARNESS_OBS.wait_for_run(self.plan_dir, run_id, mode="any", timeout_sec=1.0, poll_interval=0.05)
+        self.assertEqual(res_any["wait_outcome"], "stream_completed")
+        self.assertEqual(res_any["completed_stream_ids"], ["S1"])
+        self.assertFalse(res_any["killed_any_process"])
+
+        # 5) wait --mode all 超时仅结束观察，绝不杀任务且不改运行态
+        res_to = HARNESS_OBS.wait_for_run(self.plan_dir, run_id, mode="all", timeout_sec=0.15, poll_interval=0.05)
+        self.assertEqual(res_to["wait_outcome"], "observation_timeout")
+        self.assertTrue(res_to["timed_out"])
+        self.assertTrue(res_to["still_running"])
+        self.assertFalse(res_to["killed_any_process"])
+
+        # 最后一条流已结束时，批次仍可能正在验收或落盘。
+        finalizing_doc = dict(live_doc)
+        finalizing_doc["streams"] = {
+            "S1": {"stream_id": "S1", "status": "ok"},
+            "S2": {"stream_id": "S2", "status": "ok"},
+        }
+        (live_dir / f"{run_id}.json").write_text(json.dumps(finalizing_doc, ensure_ascii=False), encoding="utf-8")
+        res_finalizing = HARNESS_OBS.wait_for_run(self.plan_dir, run_id, mode="all", timeout_sec=0)
+        self.assertEqual(res_finalizing["wait_outcome"], "observation_timeout")
+        self.assertTrue(res_finalizing["still_running"])
+
+        # 6) wait --mode all 随后台状态转为终态后立即返回 completed
+        def _mark_done():
+            time.sleep(0.12)
+            done_doc = dict(live_doc)
+            done_doc["status"] = "ok"
+            done_doc["state_version"] = 4
+            done_doc["streams"] = {"S1": {"stream_id": "S1", "status": "ok"}, "S2": {"stream_id": "S2", "status": "ok"}}
+            (live_dir / f"{run_id}.json").write_text(json.dumps(done_doc, ensure_ascii=False), encoding="utf-8")
+
+        t = threading.Thread(target=_mark_done, daemon=True)
+        t.start()
+        res_all = HARNESS_OBS.wait_for_run(self.plan_dir, run_id, mode="all", timeout_sec=2.0, poll_interval=0.05)
+        t.join(timeout=2.0)
+        self.assertEqual(res_all["wait_outcome"], "completed")
+        self.assertFalse(res_all["still_running"])
+        self.assertEqual(res_all["live"]["state_version"], 4)
+
+    def test_b2_trace_compaction_enforces_byte_cap_for_all_fields(self) -> None:
+        run_id = "run_wide_fields"
+        folder = self.plan_dir / "traces"
+        folder.mkdir()
+        path = folder / f"{run_id}_S1.jsonl"
+        event = {"event_type": "测" * 800, "ts": "x" * 2048, "summary": "末" * 250}
+        path.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
+        page = HARNESS_OBS.read_trace_page(self.plan_dir, run_id, max_bytes=1024)
+        self.assertTrue(page["events"][0]["truncated"])
+        self.assertLessEqual(page["page_bytes"], 1024)
+        self.assertEqual(page["next_offset"], path.stat().st_size)
+        self.assertLessEqual(len(HARNESS_OBS._truncate_utf8("甲乙𠀀", 5).encode("utf-8")), 5)
+        self.assertEqual(HARNESS_OBS._truncate_utf8("甲乙𠀀", 6), "甲...")
+
+    def test_b2_trace_cursor_keeps_partial_record_when_file_grows(self) -> None:
+        folder = self.plan_dir / "traces"
+        folder.mkdir()
+        path = folder / "run_append_S1.jsonl"
+        head = b'{"event_type":"assistant","summary":"first"}\n'
+        path.write_bytes(head + b'{"event_type":"assistant","summary":"sec')
+        info = path.stat()
+        old_fstat = os.fstat
+        file_reads = 0
+
+        def append_after_snapshot(fd):
+            nonlocal file_reads
+            opened = old_fstat(fd)
+            if os.path.samestat(info, opened):
+                file_reads += 1
+                if file_reads == 2:
+                    with path.open("ab") as stream:
+                        stream.write(b'ond"}\n')
+            return opened
+
+        with mock.patch.object(HARNESS_OBS.os, "fstat", side_effect=append_after_snapshot):
+            first = HARNESS_OBS.read_trace_page(self.plan_dir, "run_append")
+        self.assertEqual(first["next_offset"], len(head))
+        self.assertEqual([event["summary"] for event in first["events"]], ["first"])
+        second = HARNESS_OBS.read_trace_page(self.plan_dir, "run_append", offset=first["next_offset"])
+        self.assertEqual([event["summary"] for event in second["events"]], ["second"])
+        self.assertTrue(second["eof"])
+
+    def test_b2_observation_recovers_receipt_or_reports_stale_without_asserting_death(self) -> None:
+        rid = "run_stale"
+        live_dir = self.plan_dir / "live"
+        live_dir.mkdir()
+        now = time.time()
+        live_dir.joinpath(rid + ".json").write_text(json.dumps({
+            "run_id": rid, "status": "running", "state_version": 1, "observer_expires_epoch": now - 1,
+        }), encoding="utf-8")
+        stale = HARNESS_OBS.wait_for_run(self.plan_dir, rid, timeout_sec=0)
+        self.assertEqual(stale["wait_outcome"], "stale")
+        self.assertIsNone(stale["still_running"])
+        self.assertFalse(stale["killed_any_process"])
+
+        receipt = self.plan_dir / "receipts" / f"{rid}_receipt.json"
+        receipt.parent.mkdir()
+        receipt.write_text(json.dumps({"run_id": rid, "status": "ok"}), encoding="utf-8")
+        finished = HARNESS_OBS.wait_for_run(self.plan_dir, rid, timeout_sec=0)
+        self.assertEqual(finished["wait_outcome"], "completed")
+        self.assertEqual(finished["live"]["receipt_file"], str(receipt))
+        self.assertFalse(finished["live"]["observation_stale"])
+
+    def test_b2_trace_rejects_same_inode_shared_with_another_path(self) -> None:
+        folder = self.plan_dir / "traces"
+        folder.mkdir()
+        source = self.root / "fixture.jsonl"
+        source.write_text('{"event_type":"assistant","summary":"fixture"}\n', encoding="utf-8")
+        trace = folder / "run_linked_S1.jsonl"
+        os.link(source, trace)
+        self.assertEqual(HARNESS_OBS.read_trace_page(self.plan_dir, "run_linked")["status"], "not_found")
+        with self.assertRaises(OSError):
+            HARNESS_OBS._open_append_no_link(trace)
+
+    def test_b2_watchdog_without_observer_has_the_same_progress_rule(self) -> None:
+        seen = []
+
+        def stalled(command, cwd, input_text, timeout, **kwargs):
+            seen.append(kwargs["stall_timeout_sec"])
+            on_line = kwargs["on_line"]
+            self.assertFalse(on_line("stderr", "Warning: soft-denying read"))
+            self.assertTrue(on_line("stdout", '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}'))
+            raise HARNESS.HarnessError(
+                "stall", "timeout", timeout_kind="stall_no_progress", timeout_sec=2,
+                stall_timeout_sec=2, process_started=True, partial_stdout='{"type":"thread.started","thread_id":"fixture"}',
+            )
+
+        with mock.patch.object(HARNESS_ENGINES, "run_process", side_effect=stalled), self.assertRaises(HARNESS.HarnessError) as caught:
+            HARNESS_ENGINES.invoke_engine(
+                "codex:gpt-6.2-sol", self.ws, "核对", _make_backends(), HARNESS.TASK_JSON_SCHEMA,
+                timeout_sec=180, stall_timeout_sec=2,
+            )
+        self.assertEqual(seen, [2], "无进展超时不启动新一轮收尾调用")
+        self.assertEqual(caught.exception.details["timeout_kind"], "stall_no_progress")
+        self.assertEqual(caught.exception.details["timeout_sec"], 2)
+        self.assertEqual(caught.exception.details["hard_timeout_sec"], 180)
+
+    def test_b2_verification_watchdog_ignores_retry_output(self) -> None:
+        with mock.patch.object(HARNESS_DISPATCH, "run_process") as process:
+            HARNESS_DISPATCH._run_observed_verification(
+                "verify", self.ws, timeout=10, env={}, observer=None,
+                client="codex", stream_id="S1", stall_timeout=2,
+            )
+        self.assertEqual(process.call_args.kwargs["stall_timeout_sec"], 2)
+        on_line = process.call_args.kwargs["on_line"]
+        self.assertFalse(on_line("stderr", "retrying after transient error"))
+        self.assertTrue(on_line("stdout", "Ran 15 tests"))
+
+        script = "import time\nfor _ in range(16):\n print('retrying', flush=True)\n time.sleep(0.08)"
+        with self.assertRaises(HARNESS.HarnessError) as caught:
+            HARNESS_ENGINES.run_process(
+                [sys.executable, "-B", "-X", "utf8", "-c", script], self.ws,
+                timeout_sec=3, stall_timeout_sec=0.5,
+            )
+        self.assertEqual(caught.exception.details["timeout_kind"], "stall_no_progress")
+
+    def test_b2_6_end_to_end_batch_live_trace_and_plan_writable_granularity_warning(self) -> None:
+        be = _make_backends()
+        # 1) plan 可写粒度软提示：单文件 > 128 KiB 触发 writable_granularity_warning，不阻断建票
+        big_w = self.ws / "huge_code.py"
+        big_w.write_text("# " + ("x" * 100) + "\n" * 1 + ("a = 1  # " + ("y" * 90) + "\n") * 1500, encoding="utf-8")
+        self.assertGreater(big_w.stat().st_size, 128 * 1024)
+        p_args = _parse_args("plan", "--target", str(self.ws), "--caller", "antigravity", "--tier", "high", "--stall-timeout", "180")
+        s_big, _ = HARNESS_DISPATCH._resolve_plan_streams(
+            p_args,
+            [{
+                "stream_id": "S1", "kind": "code", "engine": "codex:gpt-6.2-astra",
+                "target": str(self.ws), "write_scope": ["huge_code.py"], "subtask": "改动超大文件",
+            }],
+            be,
+        )
+        self.assertTrue(s_big[0]["writable_granularity_warning"])
+        self.assertEqual(s_big[0].get("stall_timeout"), 180)
+        self.assertTrue(any("粒度偏大" in w for w in s_big[0]["capacity_warnings"]))
+
+        s_small, _ = HARNESS_DISPATCH._resolve_plan_streams(
+            p_args,
+            [{
+                "stream_id": "S1", "kind": "code", "engine": "codex:gpt-6.2-astra",
+                "target": str(self.ws), "write_scope": ["a.py"], "subtask": "改动小文件",
+            }],
+            be,
+        )
+        self.assertFalse(s_small[0]["writable_granularity_warning"])
+
+        # 2) 端到端 cmd_batch 自动写出 live/<run_id>.json 与 traces/<run_id>_S1.jsonl 并共用 run_id
+        spec_file = self.root / "b2_spec.json"
+        spec_file.write_text(json.dumps([{
+            "stream_id": "S1", "kind": "review", "engine": "codex:gpt-6.2-astra",
+            "target": str(self.ws), "files": ["a.py"], "subtask": "只读复核",
+        }]), encoding="utf-8")
+
+        def fake_inv(spec, exec_root, prompt, backends, schema, readonly, timeout, *a, **kw):
+            obs = kw.get("observer")
+            if obs is not None:
+                obs.mark_stream_started(kw.get("stream_id", "S1"), engine=spec, kind="review", readonly=True)
+                obs.on_process_line(kw.get("stream_id", "S1"), "codex", "stdout", '{"type":"item.completed","item":{"type":"reasoning","text":"audited a.py"}}')
+            return dict(_TASK_OK)
+
+        explicit_receipt = self.root / "batch_result.json"
+        atomic_json = HARNESS_OBS._atomic_json
+        terminal_receipts = []
+
+        def record_publication(path, snapshot):
+            if snapshot["status"] == "ok":
+                recorded = json.loads(explicit_receipt.read_text(encoding="utf-8")) if explicit_receipt.is_file() else {}
+                terminal_receipts.append(recorded.get("run_id"))
+            return atomic_json(path, snapshot)
+
+        buf = io.StringIO()
+        with mock.patch.object(HARNESS_DISPATCH, "_args_backends", return_value=be), \
+             mock.patch.object(HARNESS_DISPATCH, "_prepare_execution"), \
+             mock.patch.object(HARNESS_DISPATCH, "invoke_engine", side_effect=fake_inv), \
+             mock.patch.object(HARNESS_OBS, "_atomic_json", side_effect=record_publication), \
+             mock.patch("sys.stdout", buf):
+            HARNESS_DISPATCH.cmd_batch(_parse_args(
+                "batch", "--spec-file", str(spec_file), "--caller", "antigravity",
+                "--plan-dir", str(self.plan_dir), "--stall-timeout", "120", "--output", str(explicit_receipt),
+            ))
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["status"], "ok")
+        rid = out["run_id"]
+        self.assertTrue(rid)
+        self.assertIn("observability", out)
+        live = HARNESS_OBS.read_live_run(self.plan_dir, rid)
+        self.assertIsNotNone(live)
+        self.assertEqual(live["status"], "ok")
+        self.assertEqual(terminal_receipts, [rid], "终态发布时显式回执必须已存在并关联同一运行")
+        self.assertEqual(live["receipt_file"], str(explicit_receipt))
+        self.assertTrue(live["receipt_exists"])
+        self.assertEqual(live["streams"]["S1"]["status"], "ok")
+        page = HARNESS_OBS.read_trace_page(self.plan_dir, rid, stream_id="S1")
+        self.assertEqual(page["status"], "ok")
+        self.assertTrue(any(ev["event_type"] == "reasoning" for ev in page["events"]))
+
+        # 3) 当 --plan-dir 位于目标工作区内部时，RunObserver 必须自动停写以免污染目标快照并触发误报 scope_violation
+        nested_plan = self.ws / ".nested_plans"
+        buf_nested = io.StringIO()
+        with mock.patch.object(HARNESS_DISPATCH, "_args_backends", return_value=be), \
+             mock.patch.object(HARNESS_DISPATCH, "_prepare_execution"), \
+             mock.patch.object(HARNESS_DISPATCH, "invoke_engine", side_effect=fake_inv), \
+             mock.patch("sys.stdout", buf_nested):
+            HARNESS_DISPATCH.cmd_batch(_parse_args(
+                "batch", "--spec-file", str(spec_file), "--caller", "antigravity",
+                "--plan-dir", str(nested_plan),
+            ))
+        out_nested = json.loads(buf_nested.getvalue())
+        self.assertEqual(out_nested["status"], "ok")
+        self.assertEqual(out_nested["streams"][0]["scope_violations"], [])
+        self.assertFalse(nested_plan.exists(), "plan_dir 位于目标目录内部时不得向目标目录写 live/traces")
+
+    def test_b2_batch_preflight_error_closes_allocated_run(self) -> None:
+        spec_file = self.root / "failing_batch.json"
+        spec_file.write_text(json.dumps([{
+            "stream_id": "S1", "kind": "review", "engine": "codex:gpt-6.2-astra",
+            "target": str(self.ws), "files": ["a.py"], "subtask": "核对",
+        }]), encoding="utf-8")
+        args = _parse_args("batch", "--spec-file", str(spec_file), "--plan-dir", str(self.plan_dir))
+        with (
+            mock.patch.object(HARNESS_DISPATCH, "_args_backends", return_value=_make_backends()),
+            mock.patch.object(HARNESS_DISPATCH, "capture_reconcile_baseline", side_effect=OSError("baseline unavailable")),
+            mock.patch.object(HARNESS_DISPATCH, "invoke_engine") as invoke,
+            self.assertRaises(OSError),
+        ):
+            HARNESS_DISPATCH.cmd_batch(args)
+        invoke.assert_not_called()
+        self.assertEqual(HARNESS_OBS.read_live_run(self.plan_dir, args._run_id)["status"], "failed")
+
+    def test_b2_observation_guard_commits_only_allowed_compound_queries(self) -> None:
+        state_dir, logs_dir = self.root / "status_state", self.root / "status_logs"
+        state_dir.mkdir()
+        logs_dir.mkdir()
+        plan = self.root / "active_plan"
+        folder = plan / "live"
+        folder.mkdir(parents=True)
+        for rid in ("new", "old"):
+            (folder / f"{rid}.json").write_text(json.dumps({
+                "run_id": rid, "status": "running", "state_version": 1,
+                "streams": {"S1": {"status": "ok"}, "S2": {"status": "running"}},
+            }), encoding="utf-8")
+        head = f'python -B -X utf8 "{HARNESS_SCRIPT}"'
+
+        def decision(query, client="codex"):
+            return status_guard._check_harness_obs_polling_locked(
+                query, f"{client}-compound", str(self.ws), state_dir, logs_dir, client=client,
+            )[0]
+
+        old = head + " status --run-id old"
+        new = head + " status --run-id new"
+        with mock.patch.dict(os.environ, {"CAE_PLAN_STATE_DIR": str(plan)}):
+            for client in ("antigravity", "claude", "codex"):
+                with self.subTest(client=client):
+                    self.assertIsNone(decision(old, client))
+                    self.assertEqual(decision(f"{new} && {old}", client)[0], "deny")
+                    self.assertIsNone(decision(new, client))
+                    wait = head + " wait --run-id old --mode any"
+                    self.assertIsNone(decision(wait, client))
+                    self.assertEqual(decision(wait, client)[0], "deny")
+            old_live = folder / "old.json"
+            old_live.write_text(json.dumps({"run_id": "old", "status": "running", "state_version": 2}), encoding="utf-8")
+            self.assertIsNone(decision(old))
+
+    def test_b2_7_handoff_gate_and_status_guard_anti_spin_polling_across_clients(self) -> None:
+        # 1) handoff_gate 分类：纯只读查询归 readonly_inspect，带 --output 归 mutating_other
+        for sub in ("status", "trace --run-id r1", "wait --run-id r1 --timeout 5"):
+            cmd = f"python -B -X utf8 {HARNESS_SCRIPT} {sub}"
+            self.assertEqual(handoff_gate._classify_run_command(cmd), "readonly_inspect", f"应放行只读子命令: {sub}")
+        self.assertEqual(
+            handoff_gate._classify_run_command(f"python {HARNESS_SCRIPT} status --output out.json"),
+            "mutating_other",
+        )
+        for subcommand, run_args in (("status", ()), ("trace", ("--run-id", "r1")), ("wait", ("--run-id", "r1"))):
+            with self.subTest(subcommand=subcommand):
+                cmd = f'python "{HARNESS_SCRIPT}" {subcommand} {" ".join(run_args)} --out=out.json'
+                self.assertEqual(handoff_gate._classify_run_command(cmd), "mutating_other")
+                with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                    _parse_args(subcommand, *run_args, "--out=out.json")
+        self.assertEqual(status_guard._HARNESS_TERMINAL_LIVE_STATUSES, HARNESS_OBS.TERMINAL_LIVE_STATUSES)
+
+        # 2) status_guard 在 Antigravity / Claude / Codex 下放行常规离线查询（零重票）并按 (run_id, cursor, state_version) 防空转
+        state_dir = self.root / "guard_state"
+        logs_dir = self.root / "guard_logs"
+        state_dir.mkdir(parents=True)
+        logs_dir.mkdir(parents=True)
+        obs_plan = state_dir / "dispatch_plans"
+        live_dir = obs_plan / "live"
+        traces_dir = obs_plan / "traces"
+        live_dir.mkdir(parents=True)
+        traces_dir.mkdir(parents=True)
+        rid = "run_guard_01"
+        live_file = live_dir / f"{rid}.json"
+        trace_file = traces_dir / f"{rid}_S1.jsonl"
+        live_file.write_text(json.dumps({"run_id": rid, "status": "running", "state_version": 1}), encoding="utf-8")
+        trace_file.write_text('{"event_type":"reasoning","summary":"line1"}\n', encoding="utf-8")
+
+        status_cmd = f"python -B -X utf8 {HARNESS_SCRIPT} status --run-id {rid} --plan-dir {obs_plan}"
+        trace_cmd_0 = f"python -B -X utf8 {HARNESS_SCRIPT} trace --run-id {rid} --stream S1 --offset 0 --plan-dir {obs_plan}"
+        trace_cmd_next = f"python -B -X utf8 {HARNESS_SCRIPT} trace --run-id {rid} --stream S1 --offset 44 --plan-dir {obs_plan}"
+        wait_cmd = f"python -B -X utf8 {HARNESS_SCRIPT} wait --run-id {rid} --timeout 2 --plan-dir {obs_plan}"
+
+        # 确认 _screen_dispatch 对 status/trace/wait 不要求重负载票据
+        for cmd in (status_cmd, trace_cmd_0, wait_cmd):
+            dec, tickets = status_guard._screen_dispatch({"cwd": str(self.ws)}, "run_command", {"CommandLine": cmd}, cmd)
+            self.assertIsNone(dec)
+            self.assertEqual(tickets, [], f"离线查询不应触发重负载票据: {cmd}")
+
+        # Antigravity (run_command) 完整验证
+        sid_agy = "agy-obs-guard-01"
+        r1 = status_guard._check_polling_locked("run_command", {"CommandLine": status_cmd}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(r1["decision"], "allow")
+        r2 = status_guard._check_polling_locked("run_command", {"CommandLine": status_cmd}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(r2["decision"], "deny", "state_version 未变时连续 status 必须被防空转拦截")
+        # state_version 推进后立即放行
+        live_file.write_text(json.dumps({"run_id": rid, "status": "running", "state_version": 2}), encoding="utf-8")
+        r3 = status_guard._check_polling_locked("run_command", {"CommandLine": status_cmd}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(r3["decision"], "allow")
+
+        # trace 游标防空转：同 offset+sv+size 拦截，推进 offset 或文件增量后立即放行
+        t1 = status_guard._check_polling_locked("run_command", {"CommandLine": trace_cmd_0}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(t1["decision"], "allow")
+        t2 = status_guard._check_polling_locked("run_command", {"CommandLine": trace_cmd_0}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(t2["decision"], "deny")
+        t3 = status_guard._check_polling_locked("run_command", {"CommandLine": trace_cmd_next}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(t3["decision"], "allow")
+        t4 = status_guard._check_polling_locked("run_command", {"CommandLine": trace_cmd_next}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(t4["decision"], "deny")
+        with trace_file.open("a", encoding="utf-8") as fh:
+            fh.write('{"event_type":"reasoning","summary":"line2"}\n')
+        t5 = status_guard._check_polling_locked("run_command", {"CommandLine": trace_cmd_next}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(t5["decision"], "allow")
+
+        # wait 在 running 期允许重复等待；进入终态后禁止无意义空转
+        w1 = status_guard._check_polling_locked("run_command", {"CommandLine": wait_cmd}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        w2 = status_guard._check_polling_locked("run_command", {"CommandLine": wait_cmd}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(w1["decision"], "allow")
+        self.assertEqual(w2["decision"], "allow")
+        live_file.write_text(json.dumps({"run_id": rid, "status": "ok", "state_version": 3}), encoding="utf-8")
+        w3 = status_guard._check_polling_locked("run_command", {"CommandLine": wait_cmd}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        w4 = status_guard._check_polling_locked("run_command", {"CommandLine": wait_cmd}, sid_agy, str(self.ws), [str(self.ws)], None, state_dir, logs_dir)
+        self.assertEqual(w3["decision"], "allow")
+        self.assertEqual(w4["decision"], "deny")
+
+        # Claude (Bash) 与 Codex (exec_command) 同口径生效
+        for cli_name, tool_nm, arg_key in (("claude", "Bash", "command"), ("codex", "exec_command", "cmd")):
+            sid_cli = f"{cli_name}-obs-guard-01"
+            c1 = status_guard._claude_check_polling(tool_nm, {arg_key: status_cmd}, sid_cli, str(self.ws), state_dir, logs_dir, client=cli_name)
+            self.assertEqual(c1, {}, f"{cli_name} 首次 status 应放行")
+            c2 = status_guard._claude_check_polling(tool_nm, {arg_key: status_cmd}, sid_cli, str(self.ws), state_dir, logs_dir, client=cli_name)
+            self.assertEqual(c2.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{cli_name} 重复无进展 status 应拦截")
 
 
 if __name__ == "__main__":

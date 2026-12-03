@@ -722,7 +722,7 @@ def _git_branch_is_readonly(subargs: List[str]) -> bool:
 _HARNESS_NON_DISPATCH_SUBCMDS = (
     "check-grounding", "assess", "probe", "plan",
     "reconcile", "read-plan", "cross-check",
-    "--help", "-h", "status",
+    "--help", "-h", "status", "trace", "wait",
 )
 
 
@@ -739,8 +739,13 @@ def _is_readonly_harness_subcommand(sub_tokens: List[str]) -> bool:
         "--mark-handed-off",
         "--cancel-ticket",
         "--discover-models",
+        "--refresh-usage",
     )
-    return not any(tok in mutating_flags or any(tok.startswith(f + "=") for f in mutating_flags) for tok in sub_tokens[1:])
+    for token in sub_tokens[1:]:
+        flag = token.partition("=")[0]
+        if flag.startswith("--") and len(flag) > 2 and any(full.startswith(flag) for full in mutating_flags):
+            return False
+    return True
 
 
 def _classify_run_command(cmd_str: str, is_daemon: bool = False, _depth: int = 0) -> str:
