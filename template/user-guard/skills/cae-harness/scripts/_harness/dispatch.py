@@ -19,6 +19,7 @@ import ntpath
 import os
 import posixpath
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -128,6 +129,8 @@ from .engines import (
     _lookup_inline_line_range,
     _normalize_isolation,
     _normalize_rel_file,
+    _reject_resume,
+    _resume_blocker,
     _safe_changes_report,
     _scope_matches,
     _scope_patterns,
@@ -275,9 +278,109 @@ def _mark_uncommitted_worktree_changes(record, iso_changes=None, *, rollback_fai
     record['changed_files'] = []
 
 
+_VERIFY_INPUT_NAME = re.compile(
+    r'^(?:test|verify|assertions?|conftest)(?:[_.-]|$)|(?:^|[_.-])(?:tests?|[ar]?tol|tolerances?|thresholds?)(?:[_.-]|$)',
+    re.I,
+)
+_VERIFY_INPUT_OPTIONS = frozenset({
+    '--config', '--config-file', '--tolerance', '--tolerance-file', '--thresholds', '--threshold-file',
+    '--baseline', '--baseline-file', '--rtol-file', '--atol-file', '--start-directory',
+})
+
+
+def _protect_verification_inputs(command, directory, scopes):
+    """Keep existing, explicitly named acceptance inputs outside the worker's write scope."""
+    root = Path(directory).resolve()
+    fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
+    conflicts = set()
+
+    def writable(path):
+        rel = path.relative_to(root).as_posix()
+        return rel if not scopes or _scope_matches(rel, scopes, fold) else None
+
+    def inspect(script, cwd, *, unwrap):
+        lexer = shlex.shlex(script, posix=True, punctuation_chars=';&|()<>\n')
+        lexer.whitespace = ' \t\r'
+        lexer.whitespace_split = True
+        if os.name == 'nt':
+            lexer.escape = ''
+        try:
+            words = list(lexer)
+        except ValueError:
+            return
+        for separator, group in itertools.groupby(words, lambda word: bool(word and all(ch in ';&|()<>\n' for ch in word))):
+            if separator:
+                continue
+            argv = list(group)
+            names = [ntpath.basename(word).lower().removesuffix('.exe') for word in argv]
+            if names[0] in ('cd', 'pushd') and len(argv) > 1:
+                path = (cwd / argv[-1]).resolve()
+                if path.is_relative_to(root) and path.is_dir():
+                    cwd = path
+                continue
+            if unwrap and names[0] in ('sh', 'bash', 'pwsh', 'powershell', 'cmd'):
+                for index, word in enumerate(argv[:-1]):
+                    if word.lower() in ('-c', '-lc', '-command', '/c'):
+                        inspect(argv[index + 1], cwd, unwrap=False)
+                        break
+                continue
+            pytest = any(name in ('pytest', 'py.test') for name in names)
+            unittest = any(name == 'unittest' for name in names)
+            option = ''
+            for word in argv:
+                if word.startswith('-'):
+                    option, _, value = word.partition('=')
+                    if not value:
+                        continue
+                else:
+                    value = word
+                value = value.split('::', 1)[0]
+                named_option = (option in _VERIFY_INPUT_OPTIONS or (pytest and option == '-c')
+                                or (unittest and option == '-s'))
+                option = ''
+                if not value or '\0' in value:
+                    continue
+                raw_path = Path(os.path.abspath(cwd / value))
+                path = raw_path.resolve()
+                if unittest and not path.exists() and re.fullmatch(r'[\w.]+', value):
+                    parts = value.split('.')
+                    for end in range(len(parts), 0, -1):
+                        module = cwd.joinpath(*parts[:end]).with_suffix('.py')
+                        if module.is_file():
+                            path = module.resolve()
+                            break
+                if not (path.is_relative_to(root) or raw_path.is_relative_to(root)):
+                    continue
+                inside = raw_path if raw_path.is_relative_to(root) else path
+                test_dir = any(part.casefold() in ('test', 'tests') for part in inside.relative_to(root).parts)
+                if (path.is_file() or _is_link(raw_path)) and (
+                    pytest or unittest or named_option or test_dir or _VERIFY_INPUT_NAME.search(inside.name)
+                ):
+                    for candidate in {path, raw_path}:
+                        if candidate.is_relative_to(root) and (rel := writable(candidate)):
+                            conflicts.add(rel)
+                elif path.is_relative_to(root) and path.is_dir() and (pytest or unittest or test_dir):
+                    for base, dirs, files in os.walk(path):
+                        dirs[:] = [name for name in dirs if name not in ('.git', '__pycache__', '.venv', 'node_modules')]
+                        for name in files:
+                            if test_dir or _VERIFY_INPUT_NAME.search(name):
+                                if rel := writable(Path(base) / name):
+                                    conflicts.add(rel)
+                                    break
+                        if conflicts:
+                            break
+
+    inspect(str(command), root, unwrap=True)
+    if conflicts:
+        raise HarnessError(
+            '验收命令显式引用的现有测试、配置或容差文件不得位于本流的写入范围内',
+            'scope_violation', preflight_blocked=True, verification_protected_paths=sorted(conflicts),
+        )
+
+
 def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_fn=None, max_rounds=3,
                           caller='caller', timeout_sec=600, write_scope=None, *, verify_base_env=None,
-                          negative_scope_files=None):
+                          negative_scope_files=None, history=None):
     if not str(verify_cmd).strip():
         raise HarnessError('--verify-cmd 不能为空白命令')
 
@@ -288,6 +391,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
 
     verifier = verify_fn or default_verify
     scopes = _scope_patterns(write_scope or [])
+    _protect_verification_inputs(verify_cmd, target_dir, scopes)
     neg_scopes = _scope_patterns(negative_scope_files or [])
     fold = os.name == 'nt' or Path(target_dir).expanduser().resolve().as_posix().startswith('/mnt/')
     # Gate 必须记录验收生成的 build 产物，并检查工作代理是否越界修改它们。
@@ -299,7 +403,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
     violations = set()
     verification_scope_violations = set()
     scope_check_label = 'post_worker_snapshot'
-    history = []
+    history = [] if history is None else history
     status = 'verification_failed'
     last_error = ''
     scope_failure = {}
@@ -349,6 +453,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             history.append(entry)
             break
         round_changes = changed_files(before_worker, after_worker)
+        entry['scope_verified'] = True
         worker_changes.update(round_changes)
         round_violations = [path for path in round_changes if scopes and not _scope_matches(path, scopes, fold)]
         violations.update(round_violations)
@@ -362,11 +467,14 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
                 entry['verification_executed'] = True
                 code, output = verifier(verify_cmd, target_dir)
                 status = 'ok' if code == 0 else 'verification_failed'
-                entry.update(verify_exit_code=code, verify_output_tail=output[-2000:], passed=code == 0, status=status)
+                entry.update(verification_executed=True, verify_exit_code=code, verify_output_tail=output[-2000:],
+                             passed=code == 0, status=status)
                 last_error = output
             except HarnessError as exc:
                 status = exc.status
                 entry.update(error=str(exc), status=exc.status, **exc.details)
+                if 'process_started' in exc.details:
+                    entry['verification_executed'] = exc.details['process_started'] is True
                 last_error = str(exc)
             except Exception as exc:
                 status = 'failed'
@@ -400,7 +508,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
                     scope_violations=sorted(set(entry.get('scope_violations') or ()) | set(verify_violations)),
                 )
         history.append(entry)
-        if status in ('ok', 'failed', 'cancelled', 'timeout', 'scope_violation', 'invalid_output', 'quota_exhausted', 'blocked'):
+        if status != 'verification_failed' or not entry['verification_executed']:
             break
     final = checked_snapshot('final') if not scope_failure else None
     changes = changed_files(initial, final) if final is not None else None
@@ -716,10 +824,56 @@ def _profile_payload(profile):
                                           'profile_source', 'effort_source', 'quota_status')} | {'execution_profile': profile}
 
 
+def _invoke_gate_round(worker, *args, previous, round_number, isolated, variant_changed=False,
+                       gate_references=None, **kwargs):
+    """Use the prior round only after a completed, scope-checked verifier failure."""
+    invocation = kwargs['receipt']
+    resume = None
+    if gate_references is not None:
+        kwargs['gate_references'] = gate_references
+    if previous is not None:
+        saved = previous['invocation']
+        reason, warning = _resume_blocker(saved)
+        if reason == 'agy_background_turn_in_progress':
+            _reject_resume(saved.get('provider_session_id'), reason, warning)
+        code = previous.get('verify_exit_code')
+        if variant_changed:
+            reason = 'execution_variant_changed'
+        elif round_number > 3:
+            reason = 'automatic_resume_limit'
+        elif (previous.get('status') != 'verification_failed' or previous.get('verification_executed') is not True
+              or type(code) is not int or code <= 0 or code in (126, 127, 9009)):
+            reason = 'verification_failure_unconfirmed'
+        elif not isolated or previous.get('scope_verified') is not True or previous.get('scope_violations'):
+            reason = 'isolated_scope_unconfirmed'
+        elif kwargs.get('ephemeral') or not saved.get('persist_session'):
+            reason = 'session_persistence_disabled'
+        elif (not reason and (saved.get('resumable') is not True or saved.get('invocation_started') is not True
+                              or not saved.get('provider_session_id') or not saved.get('session_store_id'))):
+            reason = 'session_unavailable'
+        if reason:
+            invocation['resume_skip_reason'] = reason
+        else:
+            resume = saved
+    invocation['session_start'] = 'warm' if resume else 'cold'
+    if not resume:
+        return worker(*args, **kwargs)
+    try:
+        return worker(*args, resume=resume, gate_resume=True, **kwargs)
+    except HarnessError as exc:
+        if (exc.status != 'session_not_resumable' or exc.details.get('resume_preflight_cold_allowed') is not True
+                or invocation.get('launch_attempted')):
+            raise
+        invocation.clear()
+        invocation.update(session_start='cold', resume_fallback_reason=exc.details['resume_blocked_reason'])
+        return worker(*args, **kwargs)
+
+
 def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, scopes, profile, kind, estimated_tokens, batch,
                   *, verify_base_env=None, ref_files=None, worker_extra_env=None, logical_target_dir=None,
                   negative_scope_files=None, observer=None, stream_id='S1'):
     receipts = []
+    history = []
     current = profile
     prefix, _ = _engine_parts(engine)
     retry_on_failure = (args.tier == 'auto' and profile['tier'] not in ('max', 'ultra')
@@ -755,6 +909,7 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
                     current = candidate
         invocation = {}
         entry = {'execution_profile': current, 'invocation': invocation, 'variant_changed': variant_key(current) != variant_key(previous)}
+        prior_round = {**history[-1], **receipts[-1]} if history else None
         if escalation_blocked_reason:
             entry['escalation_blocked_reason'] = escalation_blocked_reason
         receipts.append(entry)
@@ -769,11 +924,14 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
         if gate_stall is not None:
             obs_kw['stall_timeout_sec'] = gate_stall
         extra_kw.update(_filter_obs_kwargs('invoke_edit_worker', invoke_edit_worker, obs_kw))
-        return invoke_edit_worker(current['spec'], root, prompt, backends, args.timeout, current['cli_effort'], args.retry_quota,
-                                  profile=current, batch=batch, receipt=invocation,
-                                  isolation=getattr(args, 'isolation', ''), stage_files=getattr(args, '_stage_files', None),
-                                  ephemeral=getattr(args, 'ephemeral', False), plan_dir=getattr(args, 'plan_dir', ''),
-                                  write_scope=scopes, **extra_kw)
+        return _invoke_gate_round(
+            invoke_edit_worker, current['spec'], root, prompt, backends, args.timeout, current['cli_effort'], args.retry_quota,
+            previous=prior_round, round_number=number, isolated=logical_target_dir is not None,
+            variant_changed=entry['variant_changed'], gate_references=gate_references, profile=current, batch=batch,
+            receipt=invocation, isolation=getattr(args, 'isolation', ''), stage_files=getattr(args, '_stage_files', None),
+            ephemeral=getattr(args, 'ephemeral', False), plan_dir=getattr(args, 'plan_dir', ''),
+            caller=getattr(args, 'caller', None), write_scope=scopes, **extra_kw,
+        )
 
     gate_kw = {}
     if verify_base_env is not None:
@@ -791,9 +949,12 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
             )
             return res.returncode, (res.stdout + '\n' + res.stderr).strip()
         gate_kw['verify_fn'] = _observed_verify
-    result = run_physics_gate_loop(root, f'任务目标 {requested_target}。\n' + text, args.verify_cmd, worker,
-                                   max_rounds=args.max_rounds, caller=caller, timeout_sec=args.timeout,
-                                   write_scope=scopes, **gate_kw)
+    with contextlib.ExitStack() as ref_cleanup:
+        gate_references = {'cleanup': ref_cleanup} if ref_files and prefix == 'codex' else None
+        result = run_physics_gate_loop(
+            root, f'任务目标 {requested_target}。\n' + text, args.verify_cmd, worker, max_rounds=args.max_rounds,
+            caller=caller, timeout_sec=args.timeout, write_scope=scopes, history=history, **gate_kw,
+        )
     for entry, receipt in zip(result['history'], receipts):
         entry.update(receipt)
         entry['escalated'] = receipt['variant_changed'] and bool(receipt['invocation'].get('invocation_started'))
@@ -1325,6 +1486,8 @@ def cmd_gate(args):
     scopes = _scope_patterns(args.write_scope)
     if requested_target.is_file() and not scopes:
         scopes = [requested_target.relative_to(root).as_posix()]
+    if args.dry_run:
+        _protect_verification_inputs(args.verify_cmd, root, scopes)
     file_count, est_tokens = _target_metrics(requested_target, text)
     tier, tier_reason = select_task_tier(args.tier, 'gate', text, file_count, est_tokens, engine=args.worker or engine)
     batch = _QuotaBatch(args.retry_quota)
@@ -1442,6 +1605,8 @@ def cmd_task(args):
     rel_single_file = requested_target.relative_to(root).as_posix() if requested_target.is_file() else None
     if not readonly and rel_single_file and not scopes:
         scopes = [rel_single_file]
+    if args.dry_run and not readonly and args.verify_cmd:
+        _protect_verification_inputs(args.verify_cmd, root, scopes)
     base = _git_head(root)
     if args.base_commit:
         expected = _local_command(['git', '-C', str(root), 'rev-parse', args.base_commit + '^{commit}'])
@@ -2238,10 +2403,24 @@ def _usage_summary(streams):
     keys = ('input_tokens', 'cached_input_tokens', 'output_tokens', 'total_tokens')
     usages = [item.get('token_usage') or item.get('invocation', {}).get('token_usage')
               or extract_cli_token_usage('', '') for item in streams]
-    reported = sum(usage.get('usage_source') in ('cli_reported', 'cli_partial_on_timeout') for usage in usages)
-    return {**{key: (sum(u[key] for u in usages if isinstance(u.get(key), int))
-                      if any(isinstance(u.get(key), int) for u in usages) else None) for key in keys},
+    counts = {key: [u[key] for u in usages if type(u.get(key)) is int and u[key] >= 0] for key in keys}
+    reported = sum(any(type(usage.get(key)) is int and usage[key] >= 0 for key in keys) for usage in usages)
+    return {**{key: sum(values) if values else None for key, values in counts.items()},
             'reported_streams': reported, 'unreported_streams': len(usages) - reported}
+
+
+def _fold_round_usage(invocations):
+    usages = [inv.get('token_usage') for inv in invocations if inv.get('invocation_started') is not False]
+    result = _usage_summary([{'token_usage': usage} for usage in usages])
+    reported = result.pop('reported_streams')
+    unreported = result.pop('unreported_streams')
+    if not reported:
+        source = 'unreported_by_cli'
+    elif any(usage and usage.get('usage_source') == 'cli_partial_on_timeout' for usage in usages):
+        source = 'cli_partial_on_timeout'
+    else:
+        source = 'cli_reported'
+    return {**result, 'usage_source': source, 'reported_rounds': reported, 'unreported_rounds': unreported}
 
 
 def _light_file_limit(cfg, has_explicit_files=False):
@@ -4013,10 +4192,12 @@ def cmd_batch(args):
             stream_ref_files = _resolve_ref_files(args, stream)
             if stream_ref_files:
                 result['ref_files'] = list(stream_ref_files)
+            scopes = _scope_patterns(stream.get('write_scope', []))
+            if not readonly and stream.get('verify_cmd'):
+                _protect_verification_inputs(stream['verify_cmd'], root, scopes)
             if args.dry_run:
                 result.update(status='ok', dry_run=True)
                 return result
-            scopes = _scope_patterns(stream.get('write_scope', []))
             if not readonly and not scopes:
                 raise HarnessError('批处理编码任务必须声明 write_scope')
             files, negative, contract = _input_envelope(args, target, stream)
@@ -4063,7 +4244,7 @@ def cmd_batch(args):
                     if use_iso_wt
                     else contextlib.nullcontext(None)
                 )
-                with wt_cm as wt:
+                with wt_cm as wt, contextlib.ExitStack() as ref_cleanup:
                     exec_root = wt.iso_root if wt is not None else root
                     exec_target = (
                         (wt.iso_root / target.relative_to(root)) if target.is_file() else wt.iso_root
@@ -4077,6 +4258,7 @@ def cmd_batch(args):
                         batch_invoke_extra['logical_target_dir'] = root
                     if not readonly:
                         batch_invoke_extra['soft_timeout_wrapup'] = False
+                    gate_references = {'cleanup': ref_cleanup} if is_gate_loop and stream_ref_files and prefix == 'codex' else None
                     base_batch_prompt = _task_prompt(
                         stream['kind'], caller_label, exec_target, readonly, scopes,
                         stream.get('subtask', ''), _input_contract(files, negative, contract),
@@ -4084,7 +4266,6 @@ def cmd_batch(args):
                     round_history = []
                     round_invocations = []
                     last_verify_error = ''
-                    acc_usage = None
                     all_verify_changed = set()
                     all_peer_masked_entries = []
                     owned_claim_entries = []
@@ -4244,7 +4425,13 @@ def cmd_batch(args):
                                     **batch_invoke_extra,
                                     **_filter_obs_kwargs('invoke_engine', invoke_engine, round_obs_kw),
                                 }
-                                result['result'] = invoke_engine(profile['spec'], exec_root, round_prompt, backends,
+                                worker = invoke_engine
+                                if is_gate_loop:
+                                    worker = functools.partial(
+                                        _invoke_gate_round, worker, previous=round_history[-1] if round_history else None,
+                                        round_number=round_num, isolated=wt is not None, gate_references=gate_references,
+                                    )
+                                result['result'] = worker(profile['spec'], exec_root, round_prompt, backends,
                                                                  TASK_JSON_SCHEMA, readonly, stream['timeout'],
                                                                  agent=stream.get('agent_type') or 'readonly-collaborator',
                                                                  stage_files=files or None, ephemeral=stream.get('ephemeral', False),
@@ -4275,24 +4462,7 @@ def cmd_batch(args):
                                     invocation.clear()
                                     invocation.update(latest_inv_meta)
                                     invocation['round_invocations'] = list(round_invocations)
-                                    ru = round_inv.get('token_usage')
-                                    ru_reported = isinstance(ru, dict) and (
-                                        bool(ru.get('reported'))
-                                        or (bool(ru.get('usage_source')) and ru.get('usage_source') != 'unreported_by_cli')
-                                        or isinstance(ru.get('total_tokens'), int)
-                                    )
-                                    if ru_reported:
-                                        if acc_usage is None:
-                                            acc_usage = dict(ru)
-                                        else:
-                                            for tk in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens'):
-                                                rv = ru.get(tk)
-                                                av = acc_usage.get(tk)
-                                                if isinstance(rv, int) and not isinstance(rv, bool):
-                                                    acc_usage[tk] = (av if isinstance(av, int) and not isinstance(av, bool) else 0) + rv
-                                        invocation['token_usage'] = dict(acc_usage)
-                                    elif acc_usage is not None:
-                                        invocation['token_usage'] = dict(acc_usage)
+                                    invocation['token_usage'] = _fold_round_usage(round_invocations)
                                 else:
                                     round_inv_snapshot = dict(round_inv)
                                 scope_after_snap = {}
@@ -4392,6 +4562,8 @@ def cmd_batch(args):
                                 'provider_session_id': round_inv_snapshot.get('provider_session_id') if isinstance(round_inv_snapshot, dict) else None,
                                 'token_usage': round_inv_snapshot.get('token_usage') if isinstance(round_inv_snapshot, dict) else None,
                                 'invocation': round_inv_snapshot,
+                                 'scope_verified': result.get('scope_verified'),
+                                 'scope_violations': list(result.get('scope_violations') or []),
                                 'worker_changed_files': list(round_worker_changed),
                             }
                             if round_exc is not None:
@@ -4527,6 +4699,7 @@ def cmd_batch(args):
                                     if post_verify_scope.get('scope_error'):
                                         result['scope_error'] = post_verify_scope['scope_error']
                                     round_entry['passed'] = False
+                                    round_entry['scope_verified'] = False
                                     round_entry['status'] = 'failed'
                                     round_history.append(round_entry)
                                     result['status'] = 'failed'
@@ -4550,6 +4723,7 @@ def cmd_batch(args):
                                     result['scope_check'] = 'post_verify_snapshot'
                                     round_entry['passed'] = False
                                     round_entry['status'] = 'scope_violation'
+                                    round_entry['scope_violations'] = v_viols
                                     round_entry['verification_scope_violations'] = v_viols
                                     round_history.append(round_entry)
                                     result['status'] = 'scope_violation'
@@ -4893,13 +5067,9 @@ def cmd_followup(args):
     salvage = previous.get('timeout_salvage') if isinstance(previous.get('timeout_salvage'), dict) else None
     if salvage is None and len(_result_streams(source)) == 1 and isinstance(source.get('timeout_salvage'), dict):
         salvage = source.get('timeout_salvage')
-    if isinstance(salvage, dict) and salvage.get('resumable') is False:
-        raise HarnessError(
-            salvage.get('resume_warning') or '原会话回执已标记为不可续接（timeout_salvage.resumable=false），请按分片新开会话',
-            'session_not_resumable',
-            provider_session_id=previous.get('provider_session_id'),
-            resume_blocked_reason=salvage.get('resume_blocked_reason') or 'marked_not_resumable',
-        )
+    blocked, warning = _resume_blocker({**previous, 'timeout_salvage': salvage})
+    if blocked:
+        _reject_resume(previous.get('provider_session_id'), blocked, warning)
     root = _unredact_local_path(previous.get('target_dir') or source.get('target') or '')
     readonly = previous.get('readonly', source.get('readonly'))
     engine = previous.get('engine') or source.get('engine')

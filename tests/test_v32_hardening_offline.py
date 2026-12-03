@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""tests/test_v32_hardening_offline.py - v3.2+ 硬化批次专项离线回归测试（Batch 1–2）。"""
+"""tests/test_v32_hardening_offline.py - v3.2+ 硬化批次专项离线回归测试（Batch 1–3）。"""
 
 from __future__ import annotations
 
@@ -1999,6 +1999,338 @@ class TestV32Batch2ObservabilityOffline(unittest.TestCase):
             self.assertEqual(c1, {}, f"{cli_name} 首次 status 应放行")
             c2 = status_guard._claude_check_polling(tool_nm, {arg_key: status_cmd}, sid_cli, str(self.ws), state_dir, logs_dir, client=cli_name)
             self.assertEqual(c2.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{cli_name} 重复无进展 status 应拦截")
+
+
+class TestV32Batch3GateContinuationOffline(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="v32-b3-gate-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ws = self.root / "work"
+        self.ws.mkdir()
+        (self.ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+        self.plans = self.root / "plans"
+        self.backends = _make_backends()
+        for name, info in self.backends.items():
+            info["config_home"] = str(self.root / name)
+        env = mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "", "CAE_DISABLE_HEAVY_COMPLETIONS": "1",
+                                         "CAE_DISABLE_OBSERVABILITY": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    @staticmethod
+    def _rollout_event(input_tokens, cached_tokens, output_tokens, *, increment=None):
+        usage = {"input_tokens": input_tokens, "cached_input_tokens": cached_tokens, "output_tokens": output_tokens}
+        info = {"total_token_usage": usage}
+        if increment is not None:
+            info["last_token_usage"] = dict(zip(usage, increment))
+        return {"type": "event_msg", "payload": {"type": "token_count", "info": info}}
+
+    def _dispatch_codex(self, mode, rounds, *, lose_archive=False, reset_usage=False, wrong_identity=False):
+        ref = self.root / "reference.bin"
+        ref.write_bytes(b"reference\0fixture")
+        engine = "codex:gpt-6.2-sol"
+        verify_cmd = "verify-fixture"
+        launches, checks = [], []
+        totals = {}
+        mirror_root = None
+
+        def run(argv, cwd, prompt=None, timeout_sec=None, *, env=None, **_):
+            nonlocal mirror_root
+            if argv == verify_cmd:
+                checks.append(Path(cwd))
+                if lose_archive and len(checks) == 1:
+                    archive = next((self.plans / "headless_sessions" / "codex").glob("*/sessions/rollout-*.jsonl"))
+                    archive.unlink()
+                return subprocess.CompletedProcess(argv, int(len(checks) < rounds), "verification fixture", "")
+            number = len(launches) + 1
+            warm = "resume" in argv
+            sid = argv[argv.index("resume") + 1] if warm else f"fixture-session-{number}"
+            log = Path(env["CODEX_HOME"]) / "sessions" / f"rollout-{sid}.jsonl"
+            old = totals.get(sid, (0, 0, 0))
+            increment = (min(number, 3) * 10, min(number, 3) * 2, min(number, 3) * 3)
+            if warm:
+                self.assertTrue(log.is_file())
+                self.assertNotIn("--add-dir", argv)
+                self.assertTrue(next(mirror_root.glob("reference.bin")).is_file())
+                self.assertIn(str(mirror_root), prompt)
+            else:
+                self.assertIn("--add-dir", argv)
+                mirror_root = Path(argv[argv.index("--add-dir") + 1])
+                self.assertEqual((mirror_root / "reference.bin").read_bytes(), ref.read_bytes())
+                log.parent.mkdir(parents=True)
+                log.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid}}) + "\n", encoding="utf-8")
+            launches.append((Path(cwd), sid, warm, mirror_root))
+            totals[sid] = tuple(a + b for a, b in zip(old, increment))
+            with log.open("a", encoding="utf-8", newline="\n") as stream:
+                if reset_usage and warm:
+                    # New meter is bigger than the old one but did not adopt it.
+                    stream.write(json.dumps(self._rollout_event(35, 8, 11, increment=(35, 8, 11))) + "\n")
+                else:
+                    stream.write(json.dumps(self._rollout_event(*totals[sid], increment=increment)) + "\n")
+            Path(argv[argv.index("-o") + 1]).write_text(json.dumps(_TASK_OK), encoding="utf-8")
+            (Path(cwd) / "a.py").write_text(f"x = {number + 1}\n", encoding="utf-8")
+            output = [{"type": "thread.started", "thread_id": "other-session" if wrong_identity and warm else sid}]
+            if not warm or number == 3:
+                output.append({
+                    "type": "turn.completed",
+                    "usage": dict(zip(("input_tokens", "cached_input_tokens", "output_tokens"), increment)),
+                })
+            return subprocess.CompletedProcess(argv, 0, "\n".join(map(json.dumps, output)), "")
+
+        common = ("--caller", "codex", "--plan-dir", str(self.plans))
+        if mode == "gate":
+            argv = ("gate", *common, "--worker", engine, "--target", str(self.ws), "--task", "fix a.py",
+                    "--tier", "high", "--isolation", "no_skills", "--max-rounds", str(rounds),
+                    "--verify-cmd", verify_cmd, "--write-scope", "a.py", "--ref-files", str(ref))
+            entry = HARNESS_DISPATCH.cmd_gate
+        else:
+            spec = self.root / "batch.json"
+            spec.write_text(json.dumps([{
+                "kind": "gate", "engine": engine, "target": str(self.ws), "subtask": "fix a.py",
+                "tier": "high", "isolation": "no_skills", "max_rounds": rounds, "timeout": 60,
+                "verify_cmd": verify_cmd, "write_scope": ["a.py"], "ref_files": [str(ref)],
+            }]), encoding="utf-8")
+            argv = ("batch", *common, "--spec-file", str(spec))
+            entry = HARNESS_DISPATCH.cmd_batch
+        buf = io.StringIO()
+        with mock.patch.object(HARNESS_DISPATCH, "_args_backends", return_value=self.backends), \
+             mock.patch.object(HARNESS_DISPATCH, "_prepare_execution"), \
+             mock.patch.object(HARNESS_WORKTREE, "should_use_isolated_worktree", return_value=(True, "temp_copy")), \
+             mock.patch.object(HARNESS_DISPATCH, "run_process", side_effect=run), \
+             mock.patch.object(HARNESS_ENGINES, "run_process", side_effect=run), mock.patch("sys.stdout", buf):
+            entry(_parse_args(*argv))
+        output = json.loads(buf.getvalue())
+        result = output if mode == "gate" else output["streams"][0]
+        history = result["history" if mode == "gate" else "round_history"]
+        self.assertTrue(all(cwd == launches[0][0] for cwd in checks))
+        self.assertTrue(all(cwd == launches[0][0] and cwd != self.ws for cwd, *_ in launches))
+        self.assertTrue(all(not mirror.exists() for *_, mirror in launches))
+        return output, result, history, launches, checks
+
+    def test_gate_same_archive_two_warm_rounds_and_token_deltas(self) -> None:
+        output, result, history, launches, _ = self._dispatch_codex("gate", 4)
+        self.assertTrue(result["gate_passed"], result)
+        self.assertEqual([warm for _, _, warm, _ in launches], [False, True, True, False])
+        self.assertEqual([entry["invocation"]["session_start"] for entry in history], ["cold", "warm", "warm", "cold"])
+        stores = [entry["invocation"]["session_store_id"] for entry in history]
+        self.assertEqual(stores[:3], [stores[0]] * 3)
+        self.assertNotEqual(stores[0], stores[3])
+        self.assertEqual(history[3]["invocation"]["resume_skip_reason"], "automatic_resume_limit")
+        self.assertEqual([entry["token_usage"]["total_tokens"] for entry in history], [13, 26, 39, 39])
+        self.assertEqual(output["token_usage_summary"]["total_tokens"], 117)
+        self.assertTrue(result["isolated_worktree_committed"])
+        self.assertEqual((self.ws / "a.py").read_text(encoding="utf-8"), "x = 5\n")
+
+    def test_batch_same_session_and_needed_cold_fallback(self) -> None:
+        for lose_archive in (False, True):
+            with self.subTest(lose_archive=lose_archive):
+                self.plans = self.root / f"plans-{lose_archive}"
+                output, result, history, launches, checks = self._dispatch_codex("batch", 2, lose_archive=lose_archive)
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(len(checks), 2)
+                self.assertEqual([warm for _, _, warm, _ in launches], [False, not lose_archive])
+                self.assertEqual(output["token_usage_summary"]["total_tokens"], 39)
+                self.assertEqual(result["invocation"]["token_usage"]["reported_rounds"], 2)
+                second = history[1]["invocation"]
+                if lose_archive:
+                    self.assertEqual(second["resume_fallback_reason"], "session_history_missing_or_invalid")
+                    self.assertNotEqual(second["session_store_id"], history[0]["invocation"]["session_store_id"])
+                else:
+                    self.assertEqual(second["provider_session_id"], history[0]["provider_session_id"])
+
+    def test_resumed_meter_reset_is_unknown_and_identity_mismatch_stops(self) -> None:
+        output, result, history, _, _ = self._dispatch_codex("batch", 2, reset_usage=True)
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(history[1]["token_usage"]["usage_source"], "unreported_by_cli")
+        self.assertEqual(result["invocation"]["token_usage"]["unreported_rounds"], 1)
+        self.assertEqual(output["token_usage_summary"]["total_tokens"], 13)
+        self.plans = self.root / "other-plans"
+        (self.ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+        _, result, history, launches, checks = self._dispatch_codex("gate", 2, wrong_identity=True)
+        self.assertEqual(result["status"], "session_not_resumable")
+        self.assertEqual(history[1]["resume_blocked_reason"], "session_identity_unconfirmed")
+        self.assertEqual(len(launches), 2)
+        self.assertEqual(len(checks), 1)
+        self.assertFalse(result["isolated_worktree_committed"])
+        self.assertEqual((self.ws / "a.py").read_text(encoding="utf-8"), "x = 1\n")
+
+    def test_round_policy_requires_completed_verification_scope_and_unchanged_profile(self) -> None:
+        previous = {"status": "verification_failed", "verification_executed": True, "verify_exit_code": 1,
+                    "scope_verified": True, "scope_violations": [], "invocation": {
+                        "persist_session": True, "resumable": True, "invocation_started": True,
+                        "provider_session_id": "fixture-id", "session_store_id": "store-id",
+                    }}
+        cases = [({}, {}, None), ({"verification_executed": False}, {}, "verification_failure_unconfirmed"),
+                 ({"verify_exit_code": 127}, {}, "verification_failure_unconfirmed"),
+                 ({"scope_verified": False}, {}, "isolated_scope_unconfirmed"),
+                 ({"scope_violations": ["a.py"]}, {}, "isolated_scope_unconfirmed"),
+                 ({}, {"isolated": False}, "isolated_scope_unconfirmed"),
+                 ({}, {"variant_changed": True}, "execution_variant_changed"),
+                 ({}, {"ephemeral": True}, "session_persistence_disabled")]
+        for prior, options, skip in cases:
+            with self.subTest(skip=skip):
+                worker, invocation = mock.Mock(), {}
+                kwargs = {"round_number": 2, "isolated": True, **options}
+                HARNESS_DISPATCH._invoke_gate_round(worker, previous={**previous, **prior}, receipt=invocation, **kwargs)
+                self.assertEqual(worker.call_count, 1)
+                self.assertEqual(invocation.get("resume_skip_reason"), skip)
+                self.assertEqual(worker.call_args.kwargs.get("resume"), previous["invocation"] if skip is None else None)
+
+    def test_active_agy_session_is_rejected_at_engine_entry(self) -> None:
+        resume = {"provider_session_id": "fixture-id", "timeout_salvage": {
+            "resumable": True, "resume_blocked_reason": "agy_background_turn_in_progress",
+        }}
+        with mock.patch.object(HARNESS_ENGINES, "run_process") as process:
+            with self.assertRaises(HARNESS.HarnessError) as caught:
+                HARNESS_ENGINES.invoke_engine("agy:default", self.ws, "reply", self.backends,
+                                              HARNESS.TASK_JSON_SCHEMA, resume=resume)
+        self.assertEqual(caught.exception.status, "session_not_resumable")
+        self.assertEqual(caught.exception.details["resume_blocked_reason"], "agy_background_turn_in_progress")
+        process.assert_not_called()
+
+    def test_explicit_files_and_discovery_paths_stay_outside_write_scope(self) -> None:
+        tests = self.ws / "tests"
+        tests.mkdir()
+        (tests / "test_flux.py").write_text("assert True\n", encoding="utf-8")
+        (tests / "test spaces.py").write_text("assert True\n", encoding="utf-8")
+        (self.ws / "kinetics.toml").write_text("rtol = 1e-6\n", encoding="utf-8")
+        cases = [
+            ("python -m pytest tests/test_flux.py::test_flux", ["tests/*.py"]),
+            ('pytest "tests/test spaces.py"', ["tests/**"]),
+            ("python -m unittest tests.test_flux.TestFlux", ["tests/test_flux.py"]),
+            ("python -m unittest discover -s tests", ["tests/test_flux.py"]),
+            ("verify-fixture --tolerance-file=kinetics.toml", ["kinetics.toml"]),
+            ("cd tests && pytest test_flux.py", ["tests/test_flux.py"]),
+        ]
+        for command, scope in cases:
+            with self.subTest(command=command):
+                worker, verify = mock.Mock(), mock.Mock()
+                with self.assertRaises(HARNESS.HarnessError) as caught:
+                    HARNESS_DISPATCH.run_physics_gate_loop(self.ws, "fix", command, worker, verify, write_scope=scope)
+                self.assertEqual(caught.exception.status, "scope_violation")
+                self.assertTrue(caught.exception.details["preflight_blocked"])
+                self.assertTrue(caught.exception.details["verification_protected_paths"])
+                worker.assert_not_called()
+                verify.assert_not_called()
+        for command in ("python -m py_compile a.py", "pytest tests/test_flux.py"):
+            worker = mock.Mock(return_value="done")
+            result = HARNESS_DISPATCH.run_physics_gate_loop(
+                self.ws, "fix", command, worker, mock.Mock(return_value=(0, "")), write_scope=["a.py"],
+            )
+            self.assertTrue(result["gate_passed"])
+            worker.assert_called_once()
+
+    def test_dsh_add_dir_and_exact_persisted_session_required(self) -> None:
+        home = self.root / "dsh"
+        info = {**self.backends["codex"], "binary": "dsh", "family": "dsh", "config_home": str(home),
+                "llm_configured": True, "llm_source": "api_key", "dsh_provider": "deepseek-official",
+                "model": "deepseek-v4-pro", "models": [{"slug": "deepseek-v4-pro"}]}
+        be = {**self.backends, "dsh": info}
+        ref = self.root / "reference.md"
+        ref.write_text("reference fixture", encoding="utf-8")
+        log = home / "headless-sessions" / "workspace" / "session-fixture" / "session.v4.jsonl"
+        receipt = {}
+        commands = []
+
+        def run(argv, cwd, *_args, **_kwargs):
+            mirror = Path(argv[argv.index("--add-dir") + 1])
+            self.assertEqual((mirror / ref.name).read_bytes(), ref.read_bytes())
+            commands.append(list(argv))
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(json.dumps({"type": "session", "id": "session-fixture", "cwd": str(cwd)}) + "\n",
+                           encoding="utf-8")
+            output = [
+                {"type": "session", "sessionId": "session-fixture"},
+                {"type": "status", "phase": "step_end", "turn": len(commands), "step": 1,
+                 "usage": {"inputTokens": 7, "cacheReadTokens": 4, "outputTokens": 2, "totalTokens": 13}},
+                {"type": "final", "sessionId": "session-fixture", "reason": {"kind": "completed"}, "text": json.dumps(_TASK_OK)},
+            ]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(map(json.dumps, output)), "")
+
+        params = {"readonly": False, "plan_dir": self.plans, "ref_files": [str(ref)]}
+        with mock.patch.object(HARNESS_DISPATCH, "_prepare_execution"), \
+             mock.patch.object(HARNESS_ENGINES, "_dsh_supports_cli_permission_flags", return_value=True), \
+             mock.patch.object(HARNESS_ENGINES, "run_process", side_effect=run) as process:
+            HARNESS_ENGINES.invoke_engine("dsh:default", self.ws, "edit", be, HARNESS.TASK_JSON_SCHEMA,
+                                          receipt=receipt, **params)
+            self.assertTrue(receipt["resumable"], receipt)
+            followup = {}
+            HARNESS_ENGINES.invoke_engine("dsh:default", self.ws, "repair", be, HARNESS.TASK_JSON_SCHEMA,
+                                          resume=receipt, receipt=followup, **params)
+            self.assertEqual(commands[1][commands[1].index("--session-id") + 1], "session-fixture")
+            self.assertEqual(followup["token_usage"]["total_tokens"], 13)
+            for header in ({"id": "another-session", "cwd": str(self.ws)}, {"id": "session-fixture", "cwd": str(self.root)}):
+                log.write_text(json.dumps({"type": "session", **header}) + "\n", encoding="utf-8")
+                with self.assertRaises(HARNESS.HarnessError) as caught:
+                    HARNESS_ENGINES.invoke_engine("dsh:default", self.ws, "repair", be, HARNESS.TASK_JSON_SCHEMA,
+                                                  resume=receipt, **params)
+                self.assertEqual(caught.exception.details["resume_blocked_reason"], "session_history_missing_or_invalid")
+            self.assertEqual(process.call_count, 2)
+
+    def test_claude_summary_and_dsh_step_reports_are_not_double_counted(self) -> None:
+        usage = {"input_tokens": 5, "cache_read_input_tokens": 7, "output_tokens": 3}
+        accumulated = {"fixture": {"inputTokens": 50, "cacheReadInputTokens": 70, "outputTokens": 30}}
+        summary = {"type": "result", "modelUsage": accumulated, "usage": usage}
+        self.assertIsNone(HARNESS_ENGINES.extract_cli_token_usage("claude", json.dumps(summary), resumed=True)["total_tokens"])
+        increments = {"fixture": {"inputTokens": 5, "cacheReadInputTokens": 7, "outputTokens": 3}}
+        result = {**summary, "model_usage_since_last_result": increments}
+        rows = [dict(result, result_index=i) for i in (0, 1)]
+        stream = "\n".join(map(json.dumps, rows + rows))
+        self.assertEqual(HARNESS_ENGINES.extract_cli_token_usage("claude", stream, resumed=True)["total_tokens"], 30)
+        self.assertIsNone(HARNESS_ENGINES.extract_cli_token_usage("claude", json.dumps(rows[1]),
+                                                                 resumed=True)["total_tokens"])
+        steps = [
+            {"type": "status", "phase": "step_end", "turn": 2, "step": i,
+             "usage": {"inputTokens": i, "outputTokens": 1, "totalTokens": i + 1}}
+            for i in (1, 2)
+        ]
+        stream = "\n".join(map(json.dumps, steps * 2))
+        self.assertEqual(HARNESS_ENGINES.extract_cli_token_usage("dsh", stream, resumed=True)["total_tokens"], 5)
+        stream += "\n" + json.dumps({"type": "status", "phase": "step_end", "turn": 2, "step": 3})
+        self.assertIsNone(HARNESS_ENGINES.extract_cli_token_usage("dsh", stream, resumed=True)["total_tokens"])
+
+    def test_agy_resumed_usage_is_bounded_by_new_user_input(self) -> None:
+        home = Path(self.backends["agy"]["config_home"])
+        log = home / "antigravity-cli" / "brain" / "agy-fixture" / ".system_generated" / "logs" / "transcript_full.jsonl"
+        receipt, resumed_receipt = {}, {}
+        sid = "agy-fixture"
+        engine = "agy:claude-opus-5-5-high"
+
+        def row(step, kind, **values):
+            return {"type": kind, "step_index": step, **values}
+
+        def run(argv, *_args, **_kwargs):
+            resumed = "--conversation" in argv
+            if resumed:
+                self.assertEqual(argv[argv.index("--conversation") + 1], sid)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            before = json.loads(log.read_text(encoding="utf-8").splitlines()[1]) if resumed else None
+            if before:
+                self.assertEqual(before["input_tokens"], 30)
+            index = 4 if resumed else 0
+            counts = {"input_tokens": 9, "cache_read_tokens": 7, "output_tokens": 2} if resumed else {
+                "input_tokens": 30, "cache_read_tokens": 12, "output_tokens": 5,
+            }
+            with log.open("a", encoding="utf-8") as stream:
+                for event in (row(index, "USER_INPUT"), row(index + 1, "PLANNER_RESPONSE", **counts)):
+                    stream.write(json.dumps(event) + "\n")
+            usage = {"input_tokens": 39, "cache_read_tokens": 19, "output_tokens": 7} if resumed else counts
+            output = [
+                {"event": "init", "conversation_id": sid},
+                {"event": "result", "result": {"structured_output": _TASK_OK, "usage": usage}},
+            ]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(map(json.dumps, output)), "")
+
+        params = {"readonly": False, "plan_dir": self.plans}
+        with mock.patch.object(HARNESS_DISPATCH, "_prepare_execution"), \
+             mock.patch.object(HARNESS_ENGINES, "run_process", side_effect=run):
+            HARNESS_ENGINES.invoke_engine(engine, self.ws, "edit", self.backends, HARNESS.TASK_JSON_SCHEMA,
+                                          receipt=receipt, **params)
+            HARNESS_ENGINES.invoke_engine(engine, self.ws, "repair", self.backends, HARNESS.TASK_JSON_SCHEMA,
+                                          receipt=resumed_receipt, resume=receipt, **params)
+        self.assertEqual(receipt["token_usage"]["total_tokens"], 47)
+        self.assertEqual(resumed_receipt["token_usage"]["total_tokens"], 18)
 
 
 if __name__ == "__main__":

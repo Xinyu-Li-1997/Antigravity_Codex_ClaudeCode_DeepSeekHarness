@@ -1568,14 +1568,50 @@ def _inline_readonly_prompt(prompt, root, rel_files=None, *, exclude_agent_instr
     return prompt + (header + ''.join(blocks) if blocks else '') + suffix
 
 
-def extract_cli_token_usage(prefix, raw_stdout, raw_stderr=''):
+def extract_cli_token_usage(prefix, raw_stdout, raw_stderr='', *, resumed=False):
     unknown = {'input_tokens': None, 'cached_input_tokens': None, 'output_tokens': None,
                'total_tokens': None, 'usage_source': 'unreported_by_cli'}
     reports = []
+    dsh_steps = {}
+    claude_results = {}
+
+    def model_counts(models):
+        fields = (('inputTokens', 'input_tokens'), ('outputTokens', 'output_tokens'),
+                  ('cacheReadInputTokens', 'cache_read_input_tokens'),
+                  ('cacheCreationInputTokens', 'cache_creation_input_tokens'))
+        counts = {}
+        for source, target in fields:
+            values = [integer(usage.get(source)) for usage in models.values() if isinstance(usage, dict)]
+            if values and all(value is not None for value in values):
+                counts[target] = sum(values)
+        return counts
+
     def visit(value, terminal=False):
         if not isinstance(value, dict):
             return
         terminal = terminal or value.get('type') in ('final', 'result', 'turn.completed') or value.get('event') in ('final', 'result')
+        if prefix == 'claude' and value.get('type') == 'result':
+            increments = value.get('model_usage_since_last_result')
+            index = integer(value.get('result_index'))
+            if index is None:
+                index = len(claude_results)
+            increment = normalize(model_counts(increments)) if isinstance(increments, dict) else None
+            if index in claude_results and claude_results[index] != increment:
+                increment = None
+            claude_results[index] = increment
+        # Claude result.usage and modelUsage can both restore historic totals.
+        # Per-message counters on a resumed stream cover individual calls only.
+        if (prefix == 'claude' or prefix == 'agy') and resumed:
+            return
+        if prefix == 'dsh' and value.get('type') == 'status' and value.get('phase') == 'step_end':
+            turn, step = value.get('turn'), value.get('step')
+            if type(turn) is int and type(step) is int:
+                usage = normalize(value.get('usage') or {}) if isinstance(value.get('usage'), dict) else None
+                key = (turn, step)
+                if key in dsh_steps and dsh_steps[key] != usage:
+                    usage = None
+                dsh_steps[key] = usage
+                return
         for key in ('usage', 'tokenUsage', 'tokens'):
             usage = value.get(key)
             if isinstance(usage, dict):
@@ -1583,14 +1619,7 @@ def extract_cli_token_usage(prefix, raw_stdout, raw_stderr=''):
         if prefix == 'claude' and isinstance(value.get('modelUsage'), dict) and not any(
                 isinstance(value.get(key), dict) and any(v is not None for v in normalize(value[key]).values())
                 for key in ('usage', 'tokenUsage', 'tokens')):
-            aggregate = {}
-            for source, target in (('inputTokens', 'input_tokens'), ('outputTokens', 'output_tokens'),
-                                   ('cacheReadInputTokens', 'cache_read_input_tokens'),
-                                   ('cacheCreationInputTokens', 'cache_creation_input_tokens')):
-                counts = [integer(usage.get(source)) for usage in value['modelUsage'].values() if isinstance(usage, dict)]
-                if any(count is not None for count in counts):
-                    aggregate[target] = sum(count for count in counts if count is not None)
-            reports.append((aggregate, terminal))
+            reports.append((model_counts(value['modelUsage']), terminal))
         # Only structured envelopes are examined; generated result text is never treated as telemetry.
         for key in ('payload', 'data', 'message', 'info', 'result', 'step_update'):
             if isinstance(value.get(key), dict):
@@ -1647,17 +1676,28 @@ def extract_cli_token_usage(prefix, raw_stdout, raw_stderr=''):
                     continue
     usable = [(normalize(usage), terminal) for usage, terminal in reports]
     usable = [(usage, terminal) for usage, terminal in usable if any(v is not None for v in usage.values())]
-    if not usable:
-        return unknown
     finals = [usage for usage, terminal in usable if terminal]
-    if finals:
+    complete_reports = dsh_steps.values() if dsh_steps and not finals else ()
+    if claude_results and sorted(claude_results) == list(range(len(claude_results))) and all(claude_results.values()):
+        complete_reports = claude_results.values()
+    if complete_reports:
+        result = {
+            key: sum(usage[key] for usage in complete_reports)
+            if all(usage is not None and usage.get(key) is not None for usage in complete_reports) else None
+            for key in unknown if key != 'usage_source'
+        }
+        if not any(value is not None for value in result.values()) and finals:
+            result = finals[-1]
+    elif finals:
         result = finals[-1]
+    elif not usable:
+        return unknown
     elif prefix in ('codex', 'claude'):
         result = usable[-1][0]
     else:
         result = {key: (sum(usage[key] for usage, _ in usable if usage[key] is not None)
                         if any(usage[key] is not None for usage, _ in usable) else None) for key in unknown if key != 'usage_source'}
-    return {**result, 'usage_source': 'cli_reported'}
+    return {**result, 'usage_source': 'cli_reported'} if any(v is not None for v in result.values()) else unknown
 
 
 def _json_events(lines):
@@ -1684,18 +1724,183 @@ def _provider_id(event):
 def _session_logs(prefix, home, sid, isolated):
     if not (home and (sid or isolated)):
         return []
+
+    def candidates(subdir, pattern):
+        return sorted(p for p in (home / subdir).glob(pattern)
+                      if not _has_unsafe_ancestor_or_link(p) and p.is_file())
+
     if prefix == 'dsh':
         pat = f'**/{sid or "*"}/session*.jsonl*'
         for sub in ('headless-sessions', 'sessions'):
-            found = sorted(p for p in (home / sub).glob(pat) if p.is_file() and not _is_link(p))
+            found = candidates(sub, pat)
             if found:
                 return found
         return []
     subdir = {'codex': 'sessions', 'claude': 'projects', 'agy': 'antigravity-cli/brain'}[prefix]
     patterns = {'codex': f'**/rollout-*{sid or ""}.jsonl', 'claude': f'**/{sid}.jsonl',
                 'agy': f'{sid}/.system_generated/logs/transcript*.jsonl'}
-    return sorted(p for p in (home / subdir).glob(patterns[prefix])
-                  if p.is_file() and not _is_link(p))
+    return candidates(subdir, patterns[prefix])
+
+
+def _resume_log_exists(prefix, paths, sid, work_dir):
+    for path in paths:
+        if path.suffix != '.jsonl' or _has_unsafe_ancestor_or_link(path):
+            continue
+        try:
+            with path.open(encoding='utf-8-sig', errors='replace') as stream:
+                header = next(_json_events([stream.readline(64 * 1024)]), {})
+        except OSError:
+            continue
+        if not header:
+            continue
+        if prefix != 'dsh':
+            header_sid = _provider_id(header)
+            if header_sid is None or header_sid == sid:
+                return True
+            continue
+        # DSH opens the persisted session for the exact physical cwd.
+        cwd = header.get('cwd')
+        def normpath(value):
+            return ntpath.normcase(ntpath.normpath(value)) if ntpath.splitdrive(work_dir)[0] else posixpath.normpath(value)
+        if (header.get('type') == 'session' and _provider_id(header) == sid
+                and isinstance(cwd, str) and normpath(cwd) == normpath(work_dir)):
+            return True
+    return False
+
+
+def _resume_blocker(receipt):
+    salvage = receipt.get('timeout_salvage')
+    sources = (receipt, salvage) if isinstance(salvage, dict) else (receipt,)
+    for source in sources:
+        if source.get('resume_blocked_reason') == 'agy_background_turn_in_progress':
+            return 'agy_background_turn_in_progress', source.get('resume_warning')
+    for source in sources:
+        if source.get('resumable') is False:
+            return source.get('resume_blocked_reason') or 'marked_not_resumable', source.get('resume_warning')
+    return None, None
+
+
+def _reject_resume(sid, reason, warning=None, *, cold_allowed=False):
+    raise HarnessError(
+        warning or '原会话无法续接，请核对会话归档、隔离目录及回执',
+        'session_not_resumable', provider_session_id=sid, resume_blocked_reason=reason,
+        resume_preflight_cold_allowed=cold_allowed,
+    )
+
+
+def _session_token_checkpoint(prefix, paths, *, previous=None):
+    """Read a cumulative counter only from one unambiguous native log."""
+    if prefix not in ('codex', 'claude') or len(paths) != 1 or paths[0].suffix != '.jsonl':
+        return None
+    path = paths[0]
+    try:
+        with path.open('rb') as stream:
+            current = os.fstat(stream.fileno())
+            marker = None
+            last = None
+            if previous:
+                old_path, old_stat, last, marker = previous
+                if (old_path != path or not os.path.samestat(old_stat, current) or current.st_size <= old_stat.st_size):
+                    return None
+                stream.seek(old_stat.st_size - 1)
+                if stream.read(1) != b'\n':
+                    return None
+            changed = False
+            for event in _json_events(line.decode('utf-8-sig', errors='replace') for line in stream):
+                if prefix == 'codex' and event.get('type') == 'event_msg':
+                    payload = event.get('payload')
+                    info = payload.get('info') if isinstance(payload, dict) and payload.get('type') == 'token_count' else None
+                    if not isinstance(info, dict) or not isinstance(info.get('total_token_usage'), dict):
+                        continue
+                    current_usage = extract_cli_token_usage(prefix, json.dumps({'usage': info['total_token_usage']}))
+                    if previous:
+                        # A resumed rollout can restart its counters. Only an
+                        # unchanged sample or one that adds the last request
+                        # to the old totals proves continuity.
+                        increment = extract_cli_token_usage(prefix, json.dumps({'usage': info.get('last_token_usage')}))
+                        for key in ('input_tokens', 'output_tokens', 'total_tokens'):
+                            old, new = last.get(key), current_usage.get(key)
+                            if old is None or new is None or (new != old and new - old != increment.get(key)):
+                                return None
+                elif prefix == 'claude' and event.get('type') == 'cost-state' and isinstance(event.get('modelUsage'), dict):
+                    session_start = event.get('startTime')
+                    if previous and (marker is None or marker != session_start):
+                        return None
+                    marker = session_start
+                    current_usage = extract_cli_token_usage(prefix, json.dumps({'modelUsage': event['modelUsage']}))
+                else:
+                    continue
+                last = current_usage
+                changed = True
+            if not changed or stream.tell() != current.st_size:
+                return None
+    except OSError:
+        return None
+    return path, current, last, marker
+
+
+def _session_usage_delta(before, after):
+    if not before or not after:
+        return None
+    _, _, old_usage, _ = before
+    _, _, new_usage, _ = after
+    delta = {}
+    for key, new in new_usage.items():
+        if key == 'usage_source':
+            continue
+        old = old_usage.get(key)
+        if old is not None and new is not None and new < old:
+            return None
+        delta[key] = new - old if new is not None and old is not None else None
+    # Rate-limit events can repeat old counters without any new billable call.
+    if not any(value for value in delta.values()):
+        return None
+    return {**delta, 'usage_source': 'cli_reported'}
+
+
+def _agy_usage_checkpoint(paths, *, previous=None):
+    """Separate new planner calls from the historical steps replayed on resume."""
+    path = next((p for p in paths if p.name == 'transcript_full.jsonl'), None)
+    path = path or next((p for p in paths if p.name == 'transcript.jsonl'), None)
+    if path is None or (previous and path != previous[0]):
+        return None
+    digest = hashlib.sha256()
+    pos = replies = user_steps = 0
+    last_step = -1
+    totals = [0, 0, 0]
+    try:
+        with path.open(encoding='utf-8-sig', errors='replace') as stream:
+            for event in _json_events(stream):
+                kind = event.get('type')
+                if kind not in ('USER_INPUT', 'PLANNER_RESPONSE'):
+                    continue
+                step = event.get('step_index')
+                if type(step) is not int or step <= last_step:
+                    return None
+                last_step = step
+                counters = [event.get(key) for key in ('input_tokens', 'cache_read_tokens', 'output_tokens')]
+                digest.update(json.dumps([kind, step, event.get('created_at'), counters]).encode('utf-8') + b'\n')
+                pos += 1
+                if not previous or pos <= previous[1]:
+                    if previous and pos == previous[1] and digest.hexdigest() != previous[2]:
+                        return None
+                    continue
+                if kind == 'USER_INPUT':
+                    user_steps += 1
+                elif user_steps == 1 and all(type(value) is int and value >= 0 for value in counters):
+                    totals = [old + new for old, new in zip(totals, counters)]
+                    replies += 1
+                else:
+                    return None
+    except OSError:
+        return None
+    if not previous:
+        return (path, pos, digest.hexdigest()) if pos else None
+    if user_steps != 1 or not replies:
+        return None
+    inp, cached, out = totals
+    return {'input_tokens': inp + cached, 'cached_input_tokens': cached, 'output_tokens': out,
+            'total_tokens': inp + cached + out, 'usage_source': 'cli_reported'}
 
 
 def _is_resolved_within(candidate, base_dir):
@@ -2916,12 +3121,17 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                   *, profile=None, batch=None, receipt=None, clean_room=False, isolation='', inline_readonly=None,
                   ephemeral=False, plan_dir=None, resume=None, write_scope=(), file_line_ranges=None, caller=None,
                   ref_files=None, extra_env=None, logical_target_dir=None, soft_timeout_wrapup=None,
-                  observer=None, stream_id='S1', stall_timeout_sec=None, round_num=1):
+                  observer=None, stream_id='S1', stall_timeout_sec=None, round_num=1,
+                  gate_resume=False, gate_references=None):
     wall_start = time.monotonic()
     wall_deadline = wall_start + timeout_sec
     hd = _headless_tunables()
     prefix, _ = _engine_parts(spec)
     driver = get_driver(prefix)
+    if resume:
+        blocked, warning = _resume_blocker(resume)
+        if blocked:
+            _reject_resume(resume.get('provider_session_id'), blocked, warning)
     persist = bool(resume) or (not ephemeral and hd.get('persist_sessions_by_default', True))
     # agy --print-timeout 超时时后台回合仍在执行（with turn in progress），同会话 wrapup 必然跳过或阻塞；
     # 带 write_scope 的可写编码流在 85% 强杀切只读 wrapup 会直接腰斩编辑并可能引发 Windows 文件锁；
@@ -2953,7 +3163,8 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                    declared_effort=profile['declared_effort'], launch_attempted=False, invocation_started=False,
                    provider_session_id=None, target_dir=str(recorded_target_dir), engine=profile['spec'], readonly=readonly,
                    write_scope=list(write_scope), files=stage_files, agent_type=agent, tier=profile['tier'],
-                   persist_session=persist)
+                    persist_session=persist, resumable=False, cli_effort=effort,
+                    cli_context_window_tokens=profile['capacity']['cli_context_window_tokens'])
     if logical_target_dir is not None:
         try:
             if Path(logical_target_dir).resolve() != Path(target_dir).resolve():
@@ -2990,13 +3201,41 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
     with contextlib.ExitStack() as cleanup:
         resume_id = _safe_state_id(resume['provider_session_id']) if resume else None
         store_id = _safe_state_id(resume['session_store_id']) if resume and resume.get('session_store_id') else uuid.uuid4().hex
+        resolved_plan = _dispatch_attr('resolve_dispatch_plan_dir')(plan_dir, caller=caller) if persist else None
+        if gate_resume:
+            expected = {
+                key: receipt[key] for key in ('engine', 'model_requested_to_cli', 'tier', 'cli_effort',
+                                              'cli_context_window_tokens', 'execution_environment', 'target_dir',
+                                              'worktree_exec_dir', 'write_scope') if key in receipt
+            }
+            expected.update(work_dir=str(target_dir), isolation=iso_mode, readonly=False,
+                            session_plan_dir=str(resolved_plan))
+            if (not resume_id or not resume.get('session_store_id') or not receipt.get('worktree_exec_dir')
+                    or not all(resume.get(key) == value for key, value in expected.items())):
+                _reject_resume(resume_id, 'session_context_changed', cold_allowed=True)
+            reference_keys = ('logical_path', 'sha256')
+            previous_refs = resume.get('ref_files') or []
+            if [tuple(r.get(k) for k in reference_keys) for r in previous_refs] != [
+                tuple(r[k] for k in reference_keys) for r in validated_refs
+            ]:
+                _reject_resume(resume_id, 'reference_inputs_changed', cold_allowed=True)
+            if prefix == 'codex' and validated_refs:
+                retained = gate_references and gate_references.get('staged')
+                if not retained or retained['files'] != previous_refs:
+                    _reject_resume(resume_id, 'reference_mirror_missing', cold_allowed=True)
+                try:
+                    mirrored = validate_reference_files([r['mirror_path'] for r in previous_refs])
+                except HarnessError:
+                    _reject_resume(resume_id, 'reference_mirror_unavailable', cold_allowed=True)
+                if [r['sha256'] for r in mirrored] != [r['sha256'] for r in validated_refs]:
+                    _reject_resume(resume_id, 'reference_mirror_changed', cold_allowed=True)
+        if persist:
+            receipt.update(session_store_id=store_id, session_plan_dir=str(resolved_plan))
         if needs_stage and persist:
             # 续接时先持会话锁再重建同一路径，满足会话对工作目录的校验并防并发冲突。
-            resolved_plan = _dispatch_attr('resolve_dispatch_plan_dir')(plan_dir, caller=caller)
             cleanup.enter_context(_directory_file_lock(resolved_plan / 'headless_sessions', f'stage_{store_id}', '无头会话暂存'))
             fixed_temp = Path(temp_parent or tempfile.gettempdir()) / f'cae-harness-{store_id}'
             temp_path = cleanup.enter_context(_managed_temp_dir(fixed_path=fixed_temp))
-            receipt.update(session_store_id=store_id, session_plan_dir=str(resolved_plan))
         else:
             temp_path = cleanup.enter_context(_managed_temp_dir(prefix='cae-harness-', dir=temp_parent))
         schema_file = temp_path / 'schema.json'
@@ -3024,16 +3263,25 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
         isolated = home is not None and home.is_relative_to(temp_path)
         archive = None
         if isolated and persist:
-            archive = _dispatch_attr('resolve_dispatch_plan_dir')(plan_dir, caller=caller) / 'headless_sessions' / prefix / store_id
+            archive = resolved_plan / 'headless_sessions' / prefix / store_id
             if any(os.path.lexists(p) and _is_link(p) for p in (archive, *archive.parents)):
                 raise HarnessError('会话归档路径不能经过链接')
             cleanup.enter_context(_directory_file_lock(archive.parent, store_id, '无头会话归档'))
             if resume and resume.get('session_store_id'):
                 if not archive.is_dir():
-                    raise HarnessError('找不到原会话归档，请核对 --plan-dir')
+                    _reject_resume(resume_id, 'session_archive_missing', cold_allowed=gate_resume)
                 _copy_tree_no_links(archive, home)
-            receipt.update(session_store_id=store_id, session_plan_dir=str(archive.parents[2]))
+        elif resume_id and resume.get('session_store_id'):
+            cleanup.enter_context(_directory_file_lock(
+                resolved_plan / 'headless_sessions' / prefix, store_id, '无头会话续接',
+            ))
+        if persist:
+            receipt['session_history_archived'] = archive is not None
+        if gate_resume and resume.get('session_history_archived') is not (archive is not None):
+            _reject_resume(resume_id, 'session_archive_changed', cold_allowed=True)
         claude_id = str(uuid.uuid4()) if prefix == 'claude' and persist else None
+        usage_before = None
+        identity_rejected = False
 
         def session_logs():
             sid = resume_id or next((sid for _, _, events, _ in outputs for e in events if (sid := _provider_id(e))), None)
@@ -3046,6 +3294,11 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             return paths
 
         def turn(readonly, exec_prompt, budget, session_id, wrapup=False):
+            nonlocal identity_rejected
+            if wrapup and prefix == 'dsh' and not _resume_log_exists(
+                prefix, _session_logs(prefix, home, session_id, isolated), session_id, translate(exec_dir),
+            ):
+                _reject_resume(session_id, 'session_history_missing_or_invalid')
             native_pid_file = None
             turn_output_file = (temp_path / 'result_wrapup.json') if wrapup else output_file
             turn_effort = driver.wrapup_effort(info, model) if wrapup else effort
@@ -3171,6 +3424,16 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 # is allowed only in model listing before planning and execution.
                 raise HarnessError(f'{prefix} 执行失败，退出码 {result.returncode}', returncode=result.returncode,
                                    stderr=redacted_stderr)
+            if session_id:
+                returned_ids = {
+                    sid for event in events
+                    if (event.get('type') or event.get('event')) in
+                    ('thread.started', 'system', 'init', 'session', 'session_meta', 'result', 'final')
+                    and (sid := _provider_id(event))
+                }
+                if returned_ids - {session_id} or ((gate_resume or prefix == 'dsh') and not returned_ids):
+                    identity_rejected = True
+                    _reject_resume(session_id, 'session_identity_unconfirmed')
             raw = raw_file or result.stdout
             try:
                 parsed = _extract_json_object(raw, schema)
@@ -3312,7 +3575,16 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 receipt['inline_readonly_summary'] = inline_summary
                 if isinstance(file_line_ranges, dict) and file_line_ranges:
                     receipt['file_line_ranges'] = {str(k): list(v) for k, v in file_line_ranges.items()}
+            if resume_id:
+                resume_paths = _session_logs(prefix, home, resume_id, isolated)
+                if (gate_resume or prefix == 'dsh' or archive is not None) and not _resume_log_exists(
+                    prefix, resume_paths, resume_id, translate(exec_dir),
+                ):
+                    _reject_resume(resume_id, 'session_history_missing_or_invalid', cold_allowed=gate_resume)
+                usage_before = (_agy_usage_checkpoint(resume_paths) if prefix == 'agy'
+                                else _session_token_checkpoint(prefix, resume_paths))
             if validated_refs:
+                retain_refs = prefix == 'codex' and gate_references is not None and persist and stage_dir is None
                 # 严禁在真实业务仓下创建 .cae_ref_inputs/：仅在暂存只读工作区或本次调用独占 temp_path 下镜像，零污染用户目录。
                 if stage_dir is not None:
                     ref_staged = stage_reference_files(
@@ -3327,19 +3599,29 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         translate=translate,
                     )
                 else:
-                    ref_staged = stage_reference_files(
-                        [r['path'] for r in validated_refs],
-                        temp_path,
-                        target_dir=recorded_target_dir,
-                        mirror_to_dir=True,
-                        subdir='',
-                        prefix=prefix,
-                        dirname='cae_ref_inputs',
-                        external_mirror=True,
-                        translate=translate,
-                    )
+                    if retain_refs and gate_resume:
+                        ref_staged = gate_references['staged']
+                    else:
+                        ref_root = temp_path
+                        if retain_refs:
+                            ref_scope = gate_references['cleanup']
+                            ref_scope.close()
+                            ref_root = ref_scope.enter_context(_managed_temp_dir(dir=temp_parent))
+                        ref_staged = stage_reference_files(
+                            [r['path'] for r in validated_refs],
+                            ref_root,
+                            target_dir=recorded_target_dir,
+                            mirror_to_dir=True,
+                            subdir='',
+                            prefix=prefix,
+                            dirname='cae_ref_inputs',
+                            external_mirror=True,
+                            translate=translate,
+                        )
+                        if retain_refs:
+                            gate_references['staged'] = ref_staged
                     ref_add_dir = ref_staged['staged_dir']
-                if ref_staged['staged_dir'] is not None:
+                if ref_staged['staged_dir'] is not None and not retain_refs:
                     cleanup.callback(cleanup_staged_reference_files, ref_staged)
                 if ref_staged['prompt_section']:
                     prompt += ref_staged['prompt_section']
@@ -3358,6 +3640,8 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 parsed = turn(readonly, prompt, primary_budget, resume_id)
             except HarnessError as exc:
                 if exc.status == 'timeout' and not exc.details.get('cleanup_errors'):
+                    if driver.is_background_turn_active(exc, outputs[-1][1] if outputs else ''):
+                        raise
                     stalled = exc.details.get('timeout_kind') == 'stall_no_progress'
                     if stalled:
                         exc.details['hard_timeout_sec'] = timeout_sec
@@ -3471,25 +3755,45 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 reads, messages, reasoning, totals = _session_trace(
                     output_events(), target_dir, stage_dir, ref_files=active_ref_entries,
                 )
-            if archive and paths and not receipt.get('session_log_error'):
+            if archive and paths and receipt['invocation_started'] and not identity_rejected and not receipt.get('session_log_error'):
                 try:
                     for path in paths:
-                        if not _is_link(path) and path.is_file():
+                        if path.suffix == '.jsonl' and not _has_unsafe_ancestor_or_link(path) and path.is_file():
                             _atomic_text(archive / path.relative_to(home), path.read_text(encoding='utf-8-sig', errors='replace'))
                 except (OSError, HarnessError) as exc:
                     receipt['session_log_error'] = str(exc)
             timed_out = failure is not None and failure.status == 'timeout'
-            usages = [extract_cli_token_usage(prefix, out, err) for out, err, _, _ in outputs]
+            usages = [extract_cli_token_usage(prefix, out, err, resumed=bool(resume_id) or index > 0)
+                      for index, (out, err, _, _) in enumerate(outputs)]
             usage = _dispatch_attr('_usage_summary')([{'token_usage': u} for u in usages])
             reported = usage.pop('reported_streams')
             usage.pop('unreported_streams')
-            if totals and not resume_id and (reported < len(outputs) or timed_out):
-                rollup = extract_cli_token_usage(prefix, json.dumps({'usage': totals}))
-                if not reported or (rollup['total_tokens'] or 0) >= (usage['total_tokens'] or 0):
+            if not identity_rejected and (reported < len(outputs) or timed_out):
+                if resume_id and not usage_before:
+                    rollup = None
+                elif resume_id and prefix == 'agy':
+                    rollup = _agy_usage_checkpoint(paths, previous=usage_before)
+                elif resume_id:
+                    rollup = _session_usage_delta(usage_before, _session_token_checkpoint(prefix, paths, previous=usage_before))
+                else:
+                    rollup = extract_cli_token_usage(prefix, json.dumps({'usage': totals}))
+                if rollup and rollup['usage_source'] == 'cli_reported' and all(
+                    value is None or (rollup.get(key) is not None and rollup[key] >= value)
+                    for key, value in usage.items()
+                ):
                     usage, reported = rollup, int(rollup['usage_source'] == 'cli_reported') * max(1, len(outputs))
             partial = timed_out or (0 < reported < len(outputs))
             usage['usage_source'] = ('cli_partial_on_timeout' if partial else 'cli_reported') if reported else 'unreported_by_cli'
             receipt['token_usage'] = usage
+            sid = receipt['provider_session_id']
+            durable_session = bool(sid and not receipt.get('session_log_error')
+                                   and _resume_log_exists(prefix, paths, sid, translate(exec_dir)))
+            # Native Codex, AGY and Claude can resolve an explicit followup by
+            # ID even when the local transcript has not arrived. Automatic
+            # gate resumes still require a verified log at launch.
+            can_lookup_native = not isolated and prefix != 'dsh'
+            receipt['resumable'] = bool(persist and sid and not identity_rejected and failure is None
+                                        and (durable_session or can_lookup_native))
             partial_stderr = ''
             if failure is not None:
                 full_stdout = '\n'.join(out for out, _, _, _ in outputs)
@@ -3509,9 +3813,8 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     receipt['wrapup_stalled'] = True
                     failure.details['wrapup_stalled'] = True
                     failure.details['wrapup_status'] = 'skipped_background_turn_active'
-                sid = receipt['provider_session_id']
-                can_resume = bool(not agy_background_turn and sid
-                                  and (not isolated or (paths and not receipt.get('session_log_error'))))
+                can_resume = bool(not agy_background_turn and sid and not failure.details.get('cleanup_errors')
+                                  and (durable_session or can_lookup_native))
                 salvage = dict(provider_session_id=sid, resumable=can_resume,
                                actual_files_read=reads, changed_files_on_disk=None,
                                last_messages=[_redact_runtime_secret(item) for item in messages],
@@ -3523,6 +3826,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         '同会话续接会继续阻塞。请缩减分片输入后新开会话。'
                     )
                 receipt['timeout_salvage'] = failure.details['timeout_salvage'] = salvage
+                receipt['resumable'] = can_resume
             if readonly and parsed is not None:
                 receipt['citation_audit'] = _citation_audit(
                     parsed, target_dir, reads, inlined, stage_dir=stage_dir, ref_files=active_ref_entries,

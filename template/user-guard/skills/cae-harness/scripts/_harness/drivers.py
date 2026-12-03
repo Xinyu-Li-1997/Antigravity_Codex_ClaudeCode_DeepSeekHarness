@@ -598,6 +598,8 @@ class DshDriver(BackendDriver):
         command = [binary, '--profile', 'headless', '--patch', translate(patch_file), '--json']
         if session_id:
             command.extend(['--session-id', session_id])
+        if ref_add_dir is not None:
+            command.extend(['--add-dir', translate(ref_add_dir)])
         if supports_perm_flags:
             command.extend(['--permission-mode', mode_str, '--approval-policy', 'never'])
         else:

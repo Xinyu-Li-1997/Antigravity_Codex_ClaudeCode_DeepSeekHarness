@@ -55,6 +55,12 @@ AUDIT = {'summary': '已核对', 'findings': [], 'read_files': ['a.py'], 'unread
 TASK = {'summary': '已推导', 'content': '证明正文', 'evidence': ['输入定义'], 'unverified': []}
 
 
+def _persist_dsh_session_fixture(env, sid, cwd):
+    log = Path(env['DSH_HOME']) / 'headless-sessions' / 'workspace' / sid / 'session.v4.jsonl'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(json.dumps({'type': 'session', 'id': sid, 'cwd': str(cwd)}) + '\n', encoding='utf-8')
+
+
 _INSTALLED_GUARD_ENV_KEYS = frozenset({
     'USER_GUARD_INSTALLED_CODEX_DIR',
     'USER_GUARD_INSTALLED_CLAUDE_DIR',
@@ -6582,13 +6588,15 @@ else:
                             self.assertEqual(argv[argv.index(resume_flag) + 1], provider + '-s1')
                             if provider == 'claude':
                                 self.assertIn('--tools', argv)
-                            return subprocess.CompletedProcess(argv, 0, json.dumps(final), '')
+                            return subprocess.CompletedProcess(argv, 0, '\n'.join(map(json.dumps, (init, final))), '')
                         if provider == 'claude':
                             self.assertEqual('--no-session-persistence' in argv, ephemeral)
                             self.assertEqual('--session-id' in argv, not ephemeral)
                         if provider == 'dsh':
                             patch = Path(argv[argv.index('--patch') + 1]).read_text(encoding='utf-8')
                             self.assertIn('compression: none', patch)
+                            if not ephemeral:
+                                _persist_dsh_session_fixture(kwargs['env'], 'dsh-s1', cwd)
                         now[0] = 90
                         raise harness.HarnessError('deadline', 'timeout', process_started=True, partial_stdout=json.dumps(init))
 
@@ -7138,7 +7146,9 @@ else:
                     else:
                         patch_txt = Path(argv[argv.index('--patch') + 1]).read_text(encoding='utf-8')
                         self.assertIn('reasoningEffort: low', patch_txt)
-                    return subprocess.CompletedProcess(argv, 0, json.dumps(final), '')
+                    return subprocess.CompletedProcess(argv, 0, '\n'.join(map(json.dumps, (init, final))), '')
+                if provider == 'dsh':
+                    _persist_dsh_session_fixture(kwargs['env'], init['sessionId'], cwd)
                 clk[0] = 90
                 raise harness.HarnessError('deadline', 'timeout', timeout_sec=timeout, process_started=True, partial_stdout=json.dumps(init))
 
