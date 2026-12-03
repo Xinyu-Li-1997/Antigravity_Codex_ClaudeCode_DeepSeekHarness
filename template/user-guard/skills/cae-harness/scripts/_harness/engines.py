@@ -319,6 +319,59 @@ def _reap_process(proc, native_pid_file=None):
     return errors
 
 
+_PARTIAL_DIAG_FIELD_MAX_BYTES = 32 * 1024
+_PARTIAL_DIAG_TOTAL_MAX_BYTES = 48 * 1024
+_PARTIAL_DIAG_TRUNCATED_PREFIX = '...[truncated_head]...\n'
+
+
+def _bounded_utf8_tail(text, max_bytes):
+    """按 UTF-8 字节上限截断保留尾部诊断文本，避免破坏多字节字符边界。"""
+    if not text:
+        return '', False
+    raw = str(text)
+    encoded = raw.encode('utf-8', errors='replace')
+    if max_bytes <= 0:
+        return '', bool(encoded)
+    if len(encoded) <= max_bytes:
+        return raw, False
+    prefix_bytes = _PARTIAL_DIAG_TRUNCATED_PREFIX.encode('utf-8')
+    if max_bytes <= len(prefix_bytes):
+        sliced = encoded[-max_bytes:]
+        while sliced and (sliced[0] & 0xC0) == 0x80:
+            sliced = sliced[1:]
+        return sliced.decode('utf-8', errors='replace'), True
+    budget = max_bytes - len(prefix_bytes)
+    sliced = encoded[-budget:]
+    while sliced and (sliced[0] & 0xC0) == 0x80:
+        sliced = sliced[1:]
+    return _PARTIAL_DIAG_TRUNCATED_PREFIX + sliced.decode('utf-8', errors='replace'), True
+
+
+def _export_bounded_partial_streams(stdout_text, stderr_text, *, redact=False,
+                                    field_cap=_PARTIAL_DIAG_FIELD_MAX_BYTES,
+                                    total_cap=_PARTIAL_DIAG_TOTAL_MAX_BYTES):
+    """对外导出有界 partial_stdout/partial_stderr：可选先脱敏，再按单字段与总字节上限保留尾部。"""
+    out_s = _redact_runtime_secret(stdout_text or '') if redact else str(stdout_text or '')
+    err_s = _redact_runtime_secret(stderr_text or '') if redact else str(stderr_text or '')
+    out_len = len(out_s.encode('utf-8', errors='replace'))
+    err_len = len(err_s.encode('utf-8', errors='replace'))
+    if out_len <= field_cap and err_len <= field_cap and (out_len + err_len) <= total_cap:
+        return out_s, err_s, False
+    half = total_cap // 2
+    if err_len <= half:
+        err_budget = min(field_cap, err_len)
+        out_budget = min(field_cap, max(0, total_cap - err_budget))
+    elif out_len <= half:
+        out_budget = min(field_cap, out_len)
+        err_budget = min(field_cap, max(0, total_cap - out_budget))
+    else:
+        err_budget = min(field_cap, half)
+        out_budget = min(field_cap, max(0, total_cap - err_budget))
+    bounded_out, trunc_out = _bounded_utf8_tail(out_s, out_budget)
+    bounded_err, trunc_err = _bounded_utf8_tail(err_s, err_budget)
+    return bounded_out, bounded_err, bool(trunc_out or trunc_err)
+
+
 def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=False, native_pid_file=None, *, check=True):
     if _CANCELLED.is_set():
         raise HarnessError('任务已取消', 'cancelled', partial_stdout='', partial_stderr='')
@@ -385,14 +438,28 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
             cleanup_errors.append('Child pipe reader/writer did not stop')
         else:
             cleanup_errors.extend(_close_process_streams(proc))
-        if isinstance(failure, HarnessError):
-            failure.details.update(process_started=True, partial_stdout=''.join(stdout), partial_stderr=''.join(stderr))
-        if cleanup_errors:
-            if failure is None:
-                raise HarnessError('子进程资源回收未完成', cleanup_errors=cleanup_errors,
-                                   partial_stdout=''.join(stdout), partial_stderr=''.join(stderr))
-            else:
-                _note_cleanup_errors(failure, cleanup_errors)
+        if isinstance(failure, HarnessError) or cleanup_errors:
+            raw_out = ''.join(stdout)
+            raw_err = ''.join(stderr)
+            exp_out, exp_err, exp_trunc = _export_bounded_partial_streams(raw_out, raw_err, redact=False)
+            if isinstance(failure, HarnessError):
+                failure._raw_partial_stdout = raw_out
+                failure._raw_partial_stderr = raw_err
+                failure.details.update(process_started=True, partial_stdout=exp_out, partial_stderr=exp_err)
+                if exp_trunc:
+                    failure.details['partial_output_truncated'] = True
+            if cleanup_errors:
+                if failure is None:
+                    cleanup_exc = HarnessError(
+                        '子进程资源回收未完成', cleanup_errors=cleanup_errors,
+                        partial_stdout=exp_out, partial_stderr=exp_err,
+                        **({'partial_output_truncated': True} if exp_trunc else {}),
+                    )
+                    cleanup_exc._raw_partial_stdout = raw_out
+                    cleanup_exc._raw_partial_stderr = raw_err
+                    raise cleanup_exc
+                else:
+                    _note_cleanup_errors(failure, cleanup_errors)
 
 
 def _cancel_signal(_signum, _frame):
@@ -1326,14 +1393,21 @@ def _format_omitted_list_suffix(omitted):
     return prefix_text + ', '.join(shown) + tail
 
 
+def _strip_leading_dot_slash(path_str):
+    s = str(path_str or '').replace('\\', '/')
+    while s.startswith('./'):
+        s = s[2:]
+    return s
+
+
 def _lookup_inline_line_range(file_line_ranges, rel):
     if not isinstance(file_line_ranges, dict) or not rel:
         return None
-    norm = str(rel).replace('\\', '/').lstrip('./')
+    norm = _strip_leading_dot_slash(rel)
     raw = file_line_ranges.get(norm)
     if raw is None:
         for k, v in file_line_ranges.items():
-            if str(k).replace('\\', '/').lstrip('./') == norm:
+            if _strip_leading_dot_slash(k) == norm:
                 raw = v
                 break
     if isinstance(raw, (list, tuple)) and len(raw) == 2:
@@ -2080,10 +2154,10 @@ def _session_trace(events, root, stage_dir, *, ref_files=None):
 _CITATION_SPAN_RE = re.compile(
     r'\x60([^\x60\r\n]+?)(?:#L|:)(\d+)(?:(?:-L?)(\d+))?\x60'
     r'|\x60([^\x60\r\n]+?)\x60(?:#L|:)(\d+)(?:(?:-L?)(\d+))?'
-    r'|([^\s\x60<>()\[\]"\'：,，;；。、！？【】「」『』（）｜–—]+?)(?:#L|:)(\d+)(?:(?:-L?)(\d+))?'
+    r'|([^\s\x60<>()\[\]"\'：,，;；。、！？【】「」『』（）〔〕｜–—]+?)(?:#L|:)(\d+)(?:(?:-L?)(\d+))?'
 )
 
-_CITATION_NOISE_CHARS_RE = re.compile(r'[\s｜、，；：！？【】「」『』（）{}\*\?<>"]')
+_CITATION_NOISE_CHARS_RE = re.compile(r'[\s｜、，；：！？【】「」『』（）〔〕{}\*\?<>"]')
 _CITATION_PURE_EXT_RE = re.compile(r'^(?:\.[A-Za-z0-9_-]+)+$')
 
 
@@ -2770,7 +2844,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                   agent='readonly-collaborator', stage_files=None, effort=None, retry_quota=False,
                   *, profile=None, batch=None, receipt=None, clean_room=False, isolation='', inline_readonly=None,
                   ephemeral=False, plan_dir=None, resume=None, write_scope=(), file_line_ranges=None, caller=None,
-                  ref_files=None, extra_env=None, logical_target_dir=None):
+                  ref_files=None, extra_env=None, logical_target_dir=None, soft_timeout_wrapup=None):
     wall_start = time.monotonic()
     wall_deadline = wall_start + timeout_sec
     hd = _headless_tunables()
@@ -2778,8 +2852,10 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
     driver = get_driver(prefix)
     persist = bool(resume) or (not ephemeral and hd.get('persist_sessions_by_default', True))
     # agy --print-timeout 超时时后台回合仍在执行（with turn in progress），同会话 wrapup 必然跳过或阻塞；
-    # 因此不对 agy 提前按 soft_timeout_ratio 倒扣主回合预算，把完整 timeout_sec 全额交给主回合。
-    soft = persist and timeout_sec >= 120 and prefix != 'agy'
+    # 带 write_scope 的可写编码流在 85% 强杀切只读 wrapup 会直接腰斩编辑并可能引发 Windows 文件锁；
+    # 因此上述场景均把完整 timeout_sec 交给主回合（底层无 write_scope 调用保留兼容默认值）。
+    allow_soft = bool(soft_timeout_wrapup) if soft_timeout_wrapup is not None else (readonly or not write_scope)
+    soft = allow_soft and persist and timeout_sec >= 120 and prefix != 'agy'
     primary_budget = (min(timeout_sec - hd.get('wrapup_min_sec', 30),
                           max(timeout_sec - hd.get('wrapup_max_sec', 150), int(timeout_sec * hd.get('soft_timeout_ratio', .85))))
                       if soft else timeout_sec)
@@ -2947,8 +3023,14 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 result = run_process(command, exec_dir, input_text, proc_timeout, env=env, native_pid_file=native_pid_file)
             except HarnessError as exc:
                 process_failure = exc
+                raw_partial_out = getattr(exc, '_raw_partial_stdout', None)
+                if raw_partial_out is None:
+                    raw_partial_out = exc.details.get('partial_stdout', '')
+                raw_partial_err = getattr(exc, '_raw_partial_stderr', None)
+                if raw_partial_err is None:
+                    raw_partial_err = exc.details.get('partial_stderr', '')
                 result = subprocess.CompletedProcess(command, exc.details.get('returncode'),
-                                                     exc.details.get('partial_stdout', ''), exc.details.get('partial_stderr', ''))
+                                                     raw_partial_out, raw_partial_err)
             receipt['invocation_started'] |= process_failure is None or bool(process_failure.details.get('process_started'))
             raw_file = _optional_text(turn_output_file)
             events = list(_json_events(result.stdout.splitlines()))
@@ -3014,7 +3096,19 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             return parsed
 
         def completed_output():
-            out, _, events, raw = outputs[-1]
+            out, err, events, raw = outputs[-1]
+            if prefix == 'agy':
+                for raw_line in itertools.chain((out or '').splitlines(), (err or '').splitlines()):
+                    if raw_line.strip().startswith('AGY_ERROR:'):
+                        return None
+            if raw:
+                with contextlib.suppress(ValueError, RecursionError):
+                    raw_obj = json.loads(raw.lstrip('\ufeff'))
+                    if isinstance(raw_obj, dict):
+                        try:
+                            _check_output_status(raw_obj)
+                        except HarnessError:
+                            return None
             candidates = []
             for e in reversed(events):
                 if not isinstance(e, dict):
@@ -3052,10 +3146,32 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                             return None
                 assistant_parts, _, is_reason, has_tool = _stream_output_channels(kind, node, blocks)
                 step_type = str(node.get('step_type') or '').strip().lower() if isinstance(node, dict) else ''
-                if has_tool or kind in _STREAM_TOOL_TYPES or step_type in _STREAM_TOOL_TYPES:
+                if (
+                    has_tool
+                    or ev_type in _STREAM_TOOL_TYPES
+                    or kind in _STREAM_TOOL_TYPES
+                    or step_type in _STREAM_TOOL_TYPES
+                ):
                     # 更晚的工具活动说明前序 item.completed 已过时，立即停止逆扫绝不误捞旧文本。
                     break
                 if not (e.get('type') in ('item.completed', 'final', 'result') or e.get('event') == 'result'):
+                    # 裸单行独立 JSON 对象（无事件包装 type/event）先检终态错误短路，再纳入严格 Schema 校验候选，
+                    # 同时严格受上方终态错误事件与更晚工具活动短路逻辑约束，绝不误救过时或报错输出。
+                    if not e.get('type') and not e.get('event'):
+                        bare_st = str(e.get('status') or '').strip().lower()
+                        bare_fin = str(e.get('finished_reason') or '').strip().lower()
+                        bare_sub = str(e.get('subtype') or '').strip().lower()
+                        if (
+                            bare_st in _TERMINAL_ERROR_STATUSES
+                            or bare_fin in _TERMINAL_ERROR_FINISH_REASONS
+                            or bare_sub in _TERMINAL_ERROR_SUBTYPES
+                            or bare_sub.startswith('error')
+                            or e.get('is_error') is True
+                            or bool(e.get('error'))
+                            or bool(_extract_errors_text(e.get('errors')))
+                        ):
+                            return None
+                        candidates.append(json.dumps(e, ensure_ascii=False))
                     continue
                 if is_reason and not assistant_parts:
                     continue
@@ -3263,11 +3379,17 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             receipt['token_usage'] = usage
             partial_stderr = ''
             if failure is not None:
+                full_stdout = '\n'.join(out for out, _, _, _ in outputs)
                 partial_stderr = '\n'.join(err for _, err, _, _ in outputs)
+                failure._raw_partial_stdout = full_stdout
+                failure._raw_partial_stderr = partial_stderr
+                exp_out, exp_err, exp_trunc = _export_bounded_partial_streams(full_stdout, partial_stderr, redact=True)
                 failure.details.update(
-                    partial_stdout=_redact_runtime_secret('\n'.join(out for out, _, _, _ in outputs)),
-                    partial_stderr=_redact_runtime_secret(partial_stderr),
+                    partial_stdout=exp_out,
+                    partial_stderr=exp_err,
                 )
+                if exp_trunc:
+                    failure.details['partial_output_truncated'] = True
             if timed_out:
                 agy_background_turn = driver.is_background_turn_active(failure, partial_stderr)
                 if agy_background_turn:
@@ -3304,6 +3426,7 @@ def invoke_readonly_engine(spec, target_dir, prompt, backends, timeout_sec=600, 
 
 def invoke_edit_worker(spec, target_dir, prompt, backends, timeout_sec=600, effort=None, retry_quota=False,
                        *, profile=None, batch=None, receipt=None, isolation='', stage_files=None, **session):
+    session.setdefault('soft_timeout_wrapup', False)
     result = invoke_engine(spec, target_dir, prompt, backends, TASK_JSON_SCHEMA, False, timeout_sec,
                            None, stage_files, effort, retry_quota, profile=profile, batch=batch, receipt=receipt,
                            isolation=isolation, **session)

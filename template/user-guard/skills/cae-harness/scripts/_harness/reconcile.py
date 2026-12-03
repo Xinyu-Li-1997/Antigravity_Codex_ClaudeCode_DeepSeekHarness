@@ -382,7 +382,7 @@ def _normalize_obligations(raw_obligations):
         oid = str(item.get('id') or f'OBL-{idx}').strip()
         kind = str(item.get('kind') or 'review').strip().lower()
         target = str(item.get('target') or '').strip().replace('\\', '/').lstrip('./')
-        items.append({
+        rec = {
             'id': oid,
             'kind': kind,
             'target': target,
@@ -390,7 +390,16 @@ def _normalize_obligations(raw_obligations):
             'required_clients': list(item.get('required_clients') or []),
             'source': str(item.get('source') or 'plan').strip(),
             'description': str(item.get('description') or '').strip(),
-        })
+        }
+        raw_sid = str(item.get('stream_id') or '').strip()
+        if raw_sid:
+            rec['stream_id'] = raw_sid
+        raw_sids = item.get('stream_ids')
+        if isinstance(raw_sids, (list, tuple)):
+            norm_sids = [str(s).strip() for s in raw_sids if str(s or '').strip()]
+            if norm_sids:
+                rec['stream_ids'] = norm_sids
+        items.append(rec)
     return items
 
 
@@ -403,9 +412,23 @@ def _normalize_reconcile_paths(raw_list, root_path):
     return sorted(set(out))
 
 
-def _host_changed_files_from_entry(entry):
-    """提取实际已落盘宿主仓的变更清单；隔离工作树未提交回宿主时恒返回空列表。"""
+def _entry_host_unverified(entry):
+    """判定回执或流条目是否处于宿主改动未核验状态（含快照失败与回写回滚失败）。"""
     if not isinstance(entry, dict):
+        return False
+    return bool(
+        entry.get('scope_verified') is False
+        or entry.get('host_changes_unverified') is True
+        or entry.get('rollback_ok') is False
+        or bool(entry.get('rollback_errors'))
+    )
+
+
+def _host_changed_files_from_entry(entry):
+    """提取实际已落盘宿主仓的变更清单；回滚/快照未核验返回 None，隔离区未提交且无回滚失败时返回空列表。"""
+    if not isinstance(entry, dict):
+        return None
+    if _entry_host_unverified(entry):
         return None
     if entry.get('isolated_worktree') is True:
         if entry.get('isolated_worktree_committed') is True:
@@ -562,6 +585,32 @@ def _check_read_obligation(tgt, ob_line_range, required_clients, delivered_recor
 
 def _extract_payload_delivery_summary(payload, stream_rows, *, is_gate_history=False, gate_final_ok=False):
     """优先消费 batch 回执新增的确定性归约字段，向后兼容旧回执缺少该字段时回退逐流统计。"""
+    if is_gate_history:
+        total_rounds = len(stream_rows)
+        if gate_final_ok:
+            if not total_rounds:
+                return None
+            # 单路多轮 gate 按 1 个派单流结算终态，逐轮明细保留在 stream_rows 中，不再把轮次数冒充并发流数。
+            return {
+                'source': 'gate_final_status',
+                'delivery_outcome': 'ok',
+                'all_failed': False,
+                'succeeded_count': 1,
+                'failed_count': 0,
+                'total_headless_streams': 1,
+                'rounds_total': total_rounds,
+            }
+        # 顶层 gate 未通过或隔离工作树回写失败时，绝不可回退历史 passed=true 轮次冒充交付成功，
+        # 且单路 gate 固定按 1 流失败结算（succeeded=0, failed=1, total=1），消除多轮账目矛盾。
+        return {
+            'source': 'gate_final_status',
+            'delivery_outcome': 'failed',
+            'all_failed': True,
+            'succeeded_count': 0,
+            'failed_count': 1,
+            'total_headless_streams': 1,
+            'rounds_total': total_rounds,
+        }
     has_explicit = isinstance(payload, dict) and (
         (isinstance(payload.get('delivery_outcome'), str)
          and payload.get('delivery_outcome').strip().lower() in ('ok', 'partial', 'failed'))
@@ -599,30 +648,6 @@ def _extract_payload_delivery_summary(payload, stream_rows, *, is_gate_history=F
             'all_failed': all_failed,
             'succeeded_count': succ_cnt,
             'failed_count': fail_cnt,
-            'total_headless_streams': total_cnt,
-        }
-    if is_gate_history:
-        if gate_final_ok:
-            total_rounds = len(stream_rows)
-            if not total_rounds:
-                return None
-            return {
-                'source': 'stream_rows_fallback',
-                'delivery_outcome': 'ok',
-                'all_failed': False,
-                'succeeded_count': total_rounds,
-                'failed_count': 0,
-                'total_headless_streams': total_rounds,
-            }
-        # 顶层 gate 未通过或隔离工作树回写失败时，绝不可回退历史 passed=true 轮次冒充交付成功。
-        round_fails = sum(1 for r in stream_rows if not r['succeeded'])
-        total_cnt = max(1, len(stream_rows))
-        return {
-            'source': 'gate_final_status',
-            'delivery_outcome': 'failed',
-            'all_failed': True,
-            'succeeded_count': 0,
-            'failed_count': max(1, round_fails),
             'total_headless_streams': total_cnt,
         }
     if not stream_rows:
@@ -670,14 +695,12 @@ def build_reconciliation_report(
     base_git_head = None
     current_git_head = _dispatch_attr('_git_head')(root_path) if root_path.is_dir() else None
 
-    payload_scope_unverified = (
-        isinstance(payload, dict) and payload.get('scope_verified') is False
-    )
+    payload_scope_unverified = _entry_host_unverified(payload)
     payload_host_changes = _host_changed_files_from_entry(payload)
     payload_has_verified_changes = (
         isinstance(payload, dict)
         and isinstance(payload_host_changes, list)
-        and payload.get('scope_verified', True) is True
+        and not payload_scope_unverified
     )
     payload_stream_changes = None
     payload_streams_partial_unverified = False
@@ -688,13 +711,16 @@ def build_reconciliation_report(
         for _st in payload['streams']:
             if not isinstance(_st, dict):
                 continue
-            if _st.get('scope_verified') is False:
+            if _entry_host_unverified(_st):
                 _st_any_unverified = True
             else:
                 _st_host_changes = _host_changed_files_from_entry(_st)
-                if isinstance(_st_host_changes, list) and _st.get('scope_verified', True):
+                if isinstance(_st_host_changes, list) and not _entry_host_unverified(_st):
                     _st_any_verified = True
                     _st_changed.update(_normalize_reconcile_paths(_st_host_changes, root_path))
+        if _st_any_unverified:
+            # 任一流处于宿主未核验态（含回滚失败）时，严禁被顶层空 changed_files 掩盖为 verified。
+            payload_has_verified_changes = False
         if _st_any_unverified and not _st_any_verified:
             payload_scope_unverified = True
         elif _st_any_verified:
@@ -865,9 +891,14 @@ def build_reconciliation_report(
         and payload.get('status') == 'ok'
         and payload.get('gate_passed') is not False
         and payload.get('isolated_worktree_committed') is not False
-        and payload.get('scope_verified') is not False
+        and not _entry_host_unverified(payload)
         and not payload.get('scope_violations')
     )
+    ticket_streams_by_id = {}
+    if isinstance(ticket, dict) and isinstance(ticket.get('streams'), list):
+        for t_st in ticket['streams']:
+            if isinstance(t_st, dict) and t_st.get('stream_id'):
+                ticket_streams_by_id[str(t_st['stream_id']).strip()] = t_st
     result_streams_fn = _dispatch_attr('_result_streams')
     if isinstance(payload, dict):
         raw_streams = result_streams_fn(payload)
@@ -881,8 +912,12 @@ def build_reconciliation_report(
                     else f"S{st['shard_id']}" if st.get('shard_id') is not None
                     else f"R{st['round']}" if is_gate_history and st.get('round') is not None else f'S{idx}')
             )
+            t_stream = ticket_streams_by_id.get(sid) or {}
             planned = _normalize_reconcile_paths(
                 st.get('planned_files') or st.get('files') or inv.get('files') or [], root_path,
+            )
+            st_write_scope = _normalize_reconcile_paths(
+                st.get('write_scope') or inv.get('write_scope') or t_stream.get('write_scope') or [], root_path,
             )
             ca = st.get('citation_audit') or inv.get('citation_audit') or {}
             inlined = _normalize_reconcile_paths(ca.get('inlined_files') or [], root_path)
@@ -910,6 +945,11 @@ def build_reconciliation_report(
                 )
                 row_status = str(st.get('status') or ('ok' if row_succeeded else 'verification_failed'))
                 row_ver_exec = bool(st.get('verification_executed', round_vc is not None))
+                row_scope_verified = (
+                    False if (st.get('scope_verified') is False or _entry_host_unverified(payload))
+                    else True
+                )
+                row_scope_viols = list(st.get('scope_violations') or ())
             else:
                 row_status = str(st.get('status') or ('ok' if st.get('succeeded', payload.get('status') == 'ok') else 'failed'))
                 row_succeeded = (
@@ -917,7 +957,19 @@ def build_reconciliation_report(
                     and st.get('isolated_worktree_committed') is not False
                     and (payload.get('isolated_worktree_committed') is not False if st is payload else True)
                 )
-                row_ver_exec = bool(st.get('verification_executed', payload.get('verification_executed', False)))
+                row_ver_exec = bool(
+                    st.get('verification_executed')
+                    if 'verification_executed' in st
+                    else (payload.get('verification_executed', False) if st is payload else False)
+                )
+                row_scope_verified = not _entry_host_unverified(st) and not (_entry_host_unverified(payload) if st is payload else False)
+                row_scope_viols = list(st.get('scope_violations') or ())
+            row_kind = str(st.get('kind') or t_stream.get('kind') or (payload.get('kind') if st is payload else '') or '').strip().lower()
+            row_verify_cmd = str(
+                st.get('verify_cmd') or inv.get('verify_cmd') or t_stream.get('verify_cmd')
+                or (payload.get('verify_cmd') if (st is payload or is_gate_history) else '') or ''
+            ).strip()
+            row_requires_verification = bool(row_ver_exec or row_verify_cmd or row_kind == 'gate')
             row_engine = str(st.get('engine') or inv.get('engine') or payload.get('engine') or '')
             row_client = _normalize_client_token(st.get('client') or row_engine)
             row_ranges = _normalize_stream_line_ranges(
@@ -934,6 +986,7 @@ def build_reconciliation_report(
             })
             stream_rows.append({
                 'stream_id': sid,
+                'kind': row_kind,
                 'engine': row_engine,
                 'model': str(st.get('model') or payload.get('model') or ''),
                 'status': row_status,
@@ -943,7 +996,20 @@ def build_reconciliation_report(
                 'unverified_planned': unverified_planned,
                 'citation_gap_count': len(missing_cited) + len(unopened_cited) + len(out_of_range),
                 'verification_executed': row_ver_exec,
-                'verify_exit_code': st.get('verify_exit_code', payload.get('verify_exit_code')),
+                'verify_exit_code': (
+                    st.get('verify_exit_code')
+                    if 'verify_exit_code' in st
+                    else (payload.get('verify_exit_code') if st is payload else None)
+                ),
+                'isolated_worktree_committed': (
+                    st.get('isolated_worktree_committed')
+                    if 'isolated_worktree_committed' in st
+                    else (payload.get('isolated_worktree_committed') if st is payload else None)
+                ),
+                'requires_verification': row_requires_verification,
+                'scope_verified': row_scope_verified,
+                'scope_violations': row_scope_viols,
+                'bound_paths': sorted(set(planned) | set(st_write_scope) | set(_normalize_reconcile_paths(st.get('changed_files') or [], root_path))),
             })
     delivery_summary = _extract_payload_delivery_summary(
         payload, stream_rows, is_gate_history=is_gate_history, gate_final_ok=gate_final_ok,
@@ -1111,32 +1177,93 @@ def build_reconciliation_report(
                 elif st_label == '缺凭据' and not ob.get('required_clients') and _parse_obligation_line_range(ob.get('line_range')) is None:
                     st_label, detail = '未改·待复核', '缺少本版复核交付凭据'
         elif kind == 'test':
-            executed_rows = [row for row in stream_rows if row['verification_executed']]
+            def _row_test_passed(row):
+                return bool(
+                    row['verification_executed']
+                    and row['verify_exit_code'] == 0
+                    and row['status'] in ('ok', 'worktree_commit_conflict')
+                    and row.get('scope_verified', True) is not False
+                    and not row.get('scope_violations')
+                )
+
+            bound_sids = []
+            if ob.get('stream_id'):
+                bound_sids.append(str(ob['stream_id']).strip())
+            if isinstance(ob.get('stream_ids'), (list, tuple)):
+                bound_sids.extend(str(s).strip() for s in ob['stream_ids'] if str(s or '').strip())
             if is_gate_history:
-                executed = bool(executed_rows) or bool(isinstance(payload, dict) and payload.get('verification_executed'))
-                passed = bool(
-                    executed and (
-                        gate_final_ok
-                        or (
-                            executed_rows
-                            and executed_rows[-1]['verify_exit_code'] == 0
-                            and executed_rows[-1]['status'] != 'scope_violation'
-                            and executed_rows[-1]['succeeded']
+                missing_gate_sids = []
+                if bound_sids:
+                    gate_valid_ids = {row['stream_id'] for row in stream_rows}
+                    top_sid = str(payload.get('stream_id') or '').strip() if isinstance(payload, dict) else ''
+                    gate_valid_ids.add(top_sid or 'S1')
+                    missing_gate_sids = sorted(set(bound_sids) - gate_valid_ids)
+                if missing_gate_sids:
+                    st_label, detail = '缺凭据', f'单路 gate 回执缺少绑定流 {", ".join(missing_gate_sids)} 的测试验收凭据'
+                else:
+                    executed_rows = [row for row in stream_rows if row['verification_executed']]
+                    executed = bool(executed_rows) or bool(isinstance(payload, dict) and payload.get('verification_executed'))
+                    top_scope_ok = not _entry_host_unverified(payload) and not (isinstance(payload, dict) and payload.get('scope_violations'))
+                    passed = bool(
+                        executed
+                        and top_scope_ok
+                        and (
+                            gate_final_ok
+                            or (
+                                executed_rows
+                                and _row_test_passed(executed_rows[-1])
+                                and executed_rows[-1]['succeeded']
+                            )
                         )
                     )
-                )
+                    if passed:
+                        st_label, detail = '已满足', '受管验收命令已运行且退出码为 0 且范围核验通过'
+                        if isinstance(payload, dict) and payload.get('isolated_worktree_committed') is False:
+                            detail += '（注意：隔离工作树未交付宿主）'
+                    elif executed:
+                        st_label, detail = '已失败', '受管验收命令退出码非零、触发验收越界或范围核验未通过'
+                    else:
+                        st_label, detail = '缺凭据', '本回执中未观测到受管测试执行记录'
             else:
-                executed = bool(executed_rows)
-                passed = executed and all(
-                    (row['verify_exit_code'] == 0 and row['status'] != 'scope_violation')
-                    for row in executed_rows
-                )
-            if passed:
-                st_label, detail = '已满足', '受管验收命令已运行且退出码为 0'
-            elif executed:
-                st_label, detail = '已失败', '受管验收命令退出码非零或触发验收越界'
-            else:
-                st_label, detail = '缺凭据', '本回执中未观测到受管测试执行记录'
+                target_unmatched = False
+                if bound_sids:
+                    sid_set = set(bound_sids)
+                    scoped_rows = [row for row in stream_rows if row['stream_id'] in sid_set]
+                    missing_bound_sids = sorted(sid_set - {row['stream_id'] for row in scoped_rows})
+                else:
+                    missing_bound_sids = []
+                    if tgt:
+                        target_matched = [row for row in stream_rows if tgt in (row.get('bound_paths') or ())]
+                        if not target_matched:
+                            target_unmatched = True
+                            base_rows = []
+                        else:
+                            base_rows = target_matched
+                    else:
+                        base_rows = stream_rows
+                    req_rows = [row for row in base_rows if row.get('requires_verification')]
+                    scoped_rows = req_rows if req_rows else [row for row in base_rows if row['verification_executed']]
+                if missing_bound_sids:
+                    st_label, detail = '缺凭据', f'缺少绑定流 {", ".join(missing_bound_sids)} 的测试验收凭据'
+                elif target_unmatched:
+                    st_label, detail = '缺凭据', f'未找到与目标 `{tgt}` 绑定的流验收凭据'
+                elif not scoped_rows:
+                    st_label, detail = '缺凭据', '本回执中未观测到受管测试执行记录'
+                else:
+                    skipped_rows = [row for row in scoped_rows if not row['verification_executed']]
+                    failed_exec_rows = [row for row in scoped_rows if row['verification_executed'] and not _row_test_passed(row)]
+                    if failed_exec_rows:
+                        bad_ids = ', '.join(row['stream_id'] for row in failed_exec_rows)
+                        st_label, detail = '已失败', f'流 {bad_ids} 受管验收未通过、触发越界或范围核验失败'
+                    elif skipped_rows:
+                        skip_ids = ', '.join(row['stream_id'] for row in skipped_rows)
+                        any_skip_failed = any(not row['succeeded'] for row in skipped_rows)
+                        st_label = '已失败' if any_skip_failed else '缺凭据'
+                        detail = f'需验收流 {skip_ids} 未执行受管验收，不可由其他流退出码 0 掩盖'
+                    else:
+                        st_label, detail = '已满足', '对应流受管验收命令均已运行且退出码为 0、范围核验通过'
+                        if any(row.get('isolated_worktree_committed') is False or row['status'] == 'worktree_commit_conflict' for row in scoped_rows):
+                            detail += '（注意：存在隔离工作树测试通过但未交付宿主的流）'
         elif kind == 'final_audit':
             if is_gate_history:
                 if gate_final_ok:

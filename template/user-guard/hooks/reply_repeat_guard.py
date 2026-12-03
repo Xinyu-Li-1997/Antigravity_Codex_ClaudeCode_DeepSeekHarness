@@ -26,7 +26,7 @@ import sys
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 HOOKS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(HOOKS_DIR))
@@ -1889,6 +1889,440 @@ def _has_token_report(reply: str) -> bool:
     return False
 
 
+_TOKEN_INT_RE = re.compile(r"(?<![A-Za-z0-9_])(?<!\d\.)(?<!\d,)(\d{1,3}(?:,\d{3})+|\d+)(?![A-Za-z0-9_]|,\d|\.[A-Za-z0-9_])")
+_TOKEN_NOISE_STRIP_RE = re.compile(
+    r"\]\([^)\n]+\)"
+    r"|(?:file|https?)://\S+"
+    r"|(?<![A-Za-z0-9_])\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*(?:(?:ms|sec|s|KiB|MiB|GiB|KB|MB|GB)(?![A-Za-z0-9_])|秒|分钟|小时)"
+    r"|(?<![A-Za-z0-9_])\d+\s*(?:个|份|路|轮|条|次|项|行|处|页|文件|测试|字节)",
+    re.I,
+)
+_TOKEN_CONTEXT_LINE_RE = re.compile(
+    r"tokens?|total_tokens|input_tokens|output_tokens|cached_input_tokens|reasoning_tokens|用量|汇总|总计",
+    re.I,
+)
+_TOKEN_EXPLICIT_SUMMARY_RE = re.compile(
+    r"(?:token\s*(?:汇总|总计|合计)|总\s*tokens?|汇总|总计|合计)\s*[:：=]?\s*(?:共\s*)?[`*_]*(\d{1,3}(?:,\d{3})+|\d+)(?![A-Za-z0-9_]|,\d|\.[A-Za-z0-9_])",
+    re.I,
+)
+_TOKEN_TOTAL_KEY_RE = re.compile(
+    r"\btotal_tokens\s*[:：=]\s*[`*_]*(\d{1,3}(?:,\d{3})+|\d+)(?![A-Za-z0-9_]|,\d|\.[A-Za-z0-9_])",
+    re.I,
+)
+_TOKEN_SUMMARY_MARKER_RE = re.compile(r"汇总|总计|合计|token_usage_summary", re.I)
+_TOKEN_UNREPORTED_RE = re.compile(r"无法统计|未暴露|未提供|未上报|不暴露|不提供|unreported|unknown|N/?A", re.I)
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+
+
+def _strip_token_noise(text: str, run_ids: Sequence[str] = ()) -> str:
+    cleaned = _TOKEN_NOISE_STRIP_RE.sub(" ", text)
+    for rid in run_ids:
+        if not rid:
+            continue
+        cleaned = re.sub(re.escape(rid), " ", cleaned, flags=re.I)
+        if len(rid) >= 8:
+            cleaned = re.sub(re.escape(rid[:8]), " ", cleaned, flags=re.I)
+    return cleaned
+
+
+def _extract_reply_ints(text: str, run_ids: Sequence[str] = ()) -> set:
+    cleaned = _strip_token_noise(text, run_ids)
+    values = set()
+    for match in _TOKEN_INT_RE.finditer(cleaned):
+        try:
+            values.add(int(match.group(1).replace(",", "")))
+        except ValueError:
+            continue
+    return values
+
+
+def _collect_token_context_ints_and_table_rows(reply: str, run_ids: Sequence[str] = ()) -> Tuple[set, Dict[int, set]]:
+    """提取回复中 Token 语境下的规范化整数集合，以及 Markdown 表格每行 Token 列的整数集合。"""
+    lines = reply.splitlines()
+    context_ints: set = set()
+    table_token_ints_by_line: Dict[int, set] = {}
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if (
+            idx + 2 < len(lines)
+            and "|" in line
+            and re.search(r"tokens?|用量", line, re.I)
+            and _MD_TABLE_SEP_RE.match(lines[idx + 1])
+        ):
+            hdr_cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            token_cols = [c_idx for c_idx, cell in enumerate(hdr_cells) if re.search(r"tokens?|用量", cell, re.I)]
+            if token_cols:
+                r_idx = idx + 2
+                while r_idx < len(lines) and "|" in lines[r_idx]:
+                    row_cells = [c.strip() for c in lines[r_idx].strip().strip("|").split("|")]
+                    row_ints: set = set()
+                    for c_idx in token_cols:
+                        if c_idx < len(row_cells):
+                            row_ints.update(_extract_reply_ints(row_cells[c_idx], run_ids))
+                    if row_ints:
+                        table_token_ints_by_line[r_idx] = row_ints
+                        context_ints.update(row_ints)
+                    r_idx += 1
+                idx = r_idx
+                continue
+        if _TOKEN_CONTEXT_LINE_RE.search(line):
+            # 按句号/分号/换行分句，仅从命中 Token/用量/汇总语境的分句收集数字，避免正文“修改 12 个文件”偶然冒充 total_tokens=12。
+            for clause in re.split(r"[。；;\n]", line):
+                if _TOKEN_CONTEXT_LINE_RE.search(clause):
+                    context_ints.update(_extract_reply_ints(clause, run_ids))
+        idx += 1
+    return context_ints, table_token_ints_by_line
+
+
+def _verify_heavy_token_truth(reply: str, entries: Sequence[Dict[str, Any]]) -> Tuple[bool, str]:
+    """核验回复中汇报的 Token 整数是否与磁盘重负载账单真实暴露值一致。
+
+    同时兼容单行汇总写法、多条目合并总计、Markdown 表格、千分位逗号、英文句末句点及
+    unreported_by_cli 诚实说明，并拦截汇总错报/自相矛盾、子串冒充（123 冒充 12）、
+    同句噪声诱饵、同流多行/同行张冠李戴、跨运行同名流混淆以及全未暴露时的虚报整数。
+    """
+    ext_entries = [e for e in entries if isinstance(e, dict) and not e.get("native")]
+    if not ext_entries:
+        return True, ""
+
+    run_ids = [str(e.get("run_id") or "") for e in ext_entries if e.get("run_id")]
+    context_ints, table_token_ints_by_line = _collect_token_context_ints_and_table_rows(reply, run_ids)
+    lines = reply.splitlines()
+
+    def _int_or_none(val: Any) -> Optional[int]:
+        return val if type(val) is int else None
+
+    def _sid_pattern(sid_tok: str) -> str:
+        return rf"(?<![A-Za-z0-9_.-]){re.escape(sid_tok)}(?!(?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]))"
+
+    def _line_has_sid(line_text: str, sid_tok: str) -> bool:
+        if not sid_tok:
+            return False
+        return bool(re.search(_sid_pattern(sid_tok), line_text, re.I))
+
+    def _row_matches_ints(r_total: Optional[int], r_in: Optional[int], r_out: Optional[int], vals: set) -> bool:
+        total_hit = (r_total is not None and r_total in vals)
+        parts_hit = (r_in is not None and r_out is not None and r_in in vals and r_out in vals)
+        single_part_hit = (
+            r_total is None
+            and any(v is not None for v in (r_in, r_out))
+            and all(v in vals for v in (r_in, r_out) if v is not None)
+        )
+        return bool(total_hit or parts_hit or single_part_hit)
+
+    exposed_entry_totals: List[int] = []
+    exposed_entry_parts: List[Tuple[Optional[int], Optional[int]]] = []
+    all_ext_sids: List[str] = []
+    exposed_rows_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    any_exposed_row_int = False
+
+    # 为每个外部条目预构建唯一标识线索（用于跨运行复用同名 S1 时按 run_id/回执/对账文件名归属）。
+    receipt_fname_counts: Dict[str, int] = {}
+    for entry in ext_entries:
+        rf = str(entry.get("receipt_file") or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if rf:
+            receipt_fname_counts[rf] = receipt_fname_counts.get(rf, 0) + 1
+
+    entry_markers: List[List[str]] = []
+    for e_idx, entry in enumerate(ext_entries):
+        markers: List[str] = []
+        rid = str(entry.get("run_id") or "").strip()
+        if rid:
+            markers.append(rid)
+            if len(rid) >= 8:
+                markers.append(rid[:8])
+        rf_name = str(entry.get("receipt_file") or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if rf_name and receipt_fname_counts.get(rf_name.casefold(), 0) == 1:
+            markers.append(rf_name)
+        rec_name = str(entry.get("reconcile_file") or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if rec_name:
+            markers.append(rec_name)
+        entry_markers.append(markers)
+
+        summary = entry.get("token_usage_summary") if isinstance(entry.get("token_usage_summary"), dict) else {}
+        s_total = _int_or_none(summary.get("total_tokens"))
+        s_in = _int_or_none(summary.get("input_tokens"))
+        s_out = _int_or_none(summary.get("output_tokens"))
+        rows = [r for r in (entry.get("streams") or []) if isinstance(r, dict)]
+        for r in rows:
+            rsid = str(r.get("stream_id") or "").strip()
+            if rsid:
+                all_ext_sids.append(rsid)
+            tu = r.get("token_usage") if isinstance(r.get("token_usage"), dict) else {}
+            r_total = _int_or_none(tu.get("total_tokens"))
+            r_in = _int_or_none(tu.get("input_tokens"))
+            r_out = _int_or_none(tu.get("output_tokens"))
+            if r_total is not None or r_in is not None or r_out is not None:
+                any_exposed_row_int = True
+                if rsid:
+                    exposed_rows_by_sid.setdefault(rsid.casefold(), []).append({
+                        "entry_idx": e_idx,
+                        "stream_id": rsid,
+                        "r_total": r_total,
+                        "r_in": r_in,
+                        "r_out": r_out,
+                    })
+        row_totals = [_int_or_none((r.get("token_usage") or {}).get("total_tokens")) for r in rows]
+        if rows and all(v is not None for v in row_totals):
+            # 全部流均暴露 total_tokens 时，以流算术和作为权威汇总真值（防旧 summary 残留不一致）。
+            s_total = sum(v for v in row_totals if v is not None)
+        elif s_total is None and rows:
+            valid_totals = [v for v in row_totals if v is not None]
+            if valid_totals:
+                s_total = sum(valid_totals)
+        if s_total is not None:
+            exposed_entry_totals.append(s_total)
+        elif s_in is not None or s_out is not None:
+            exposed_entry_parts.append((s_in, s_out))
+
+    # 0) 全部外部账单均未暴露任何整数 Token 时，严禁凭空虚报具体整数 Token。
+    if not exposed_entry_totals and not exposed_entry_parts and not any_exposed_row_int:
+        if context_ints and not _TOKEN_UNREPORTED_RE.search(reply):
+            return False, "磁盘账单未暴露整数 Token（unreported_by_cli），回复须如实说明未暴露或无法统计，不可虚报整数 Token。"
+        return True, ""
+
+    unique_sids = list(dict.fromkeys(all_ext_sids))
+
+    # 1) 汇总层真值校验：暴露了整数 total_tokens 时，回复 Token 语境下必须出现真实汇总值（多条目支持各条汇总或合并总和），
+    #    且任何显式声明的汇总数字均不得与真值矛盾（阻断“S1 明细 12 + 显式汇总 13”绕过）。
+    if exposed_entry_totals:
+        grand_total = sum(exposed_entry_totals)
+        allowed_summary_totals = set(exposed_entry_totals) | {grand_total}
+        if len(exposed_entry_totals) == 1:
+            expected_total = exposed_entry_totals[0]
+            expected_desc = f"total_tokens={expected_total}"
+            if expected_total not in context_ints:
+                return False, f"回复中的 Token 汇总数值与磁盘账单真值（{expected_desc}）不符。"
+        else:
+            expected_desc = f"各次汇总 {exposed_entry_totals}，合并总计 {grand_total}"
+            all_each_present = all(val in context_ints for val in exposed_entry_totals)
+            grand_present = grand_total in context_ints
+            if not (all_each_present or grand_present):
+                return False, f"回复中的 Token 汇总数值与磁盘账单真值不符（{expected_desc}）。"
+
+        for l_idx, line in enumerate(lines):
+            if l_idx in table_token_ints_by_line:
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                first_cell = cells[0] if cells else ""
+                if (
+                    first_cell
+                    and re.search(r"^(?:token\s*)?(?:汇总|总计|合计|total|summary)$|汇总|总计|合计", first_cell, re.I)
+                    and not any(_line_has_sid(first_cell, s) for s in unique_sids)
+                ):
+                    row_vals = table_token_ints_by_line[l_idx]
+                    if row_vals and not (row_vals & allowed_summary_totals):
+                        return False, f"表格汇总行 Token 数值（{sorted(row_vals)}）与磁盘账单真值（{expected_desc}）不符。"
+                continue
+            line_has_any_sid = any(_line_has_sid(line, s) for s in unique_sids)
+            for clause in re.split(r"[。；;\n]", line):
+                if not clause.strip():
+                    continue
+                cleaned_clause = _strip_token_noise(clause, run_ids)
+                for m in _TOKEN_EXPLICIT_SUMMARY_RE.finditer(cleaned_clause):
+                    val = int(m.group(1).replace(",", ""))
+                    if val not in allowed_summary_totals:
+                        return False, f"回复中显式声明的 Token 汇总数值（{val}）与磁盘账单真值（{expected_desc}）不符。"
+                clause_has_summary = bool(_TOKEN_SUMMARY_MARKER_RE.search(clause))
+                if clause_has_summary or not line_has_any_sid:
+                    for m in _TOKEN_TOTAL_KEY_RE.finditer(cleaned_clause):
+                        val = int(m.group(1).replace(",", ""))
+                        if val not in allowed_summary_totals:
+                            return False, f"回复中显式声明的 total_tokens（{val}）与磁盘账单真值（{expected_desc}）不符。"
+    elif exposed_entry_parts:
+        for s_in, s_out in exposed_entry_parts:
+            needed = [v for v in (s_in, s_out) if v is not None]
+            if needed and not all(v in context_ints for v in needed):
+                return False, f"回复中的 Token 分项数值与磁盘账单真值（{needed}）不符。"
+
+    # 2) 流级真值校验：覆盖独立行、表格行、下一行续写、以及同一行多流分段标注，并按 run 标识隔离跨运行同名流。
+    def _line_entry_hint(line_idx: int) -> Optional[int]:
+        for lookback in range(0, 4):
+            idx = line_idx - lookback
+            if idx < 0:
+                break
+            probe = lines[idx]
+            matched_entries = [
+                e_idx for e_idx, markers in enumerate(entry_markers)
+                if any(_line_has_sid(probe, mk) for mk in markers)
+            ]
+            if len(matched_entries) == 1:
+                return matched_entries[0]
+            if len(matched_entries) > 1:
+                return None
+        return None
+
+    def _strip_summary_tail_clauses(line_text: str, sid_tok: str) -> str:
+        # 仅保留包含该流标识（或不含显式汇总关键词）的分句，避免同行“总计 488,082”掩盖该流自身的错误数字。
+        clauses = re.split(r"[。；;]", line_text)
+        kept = [
+            cl for cl in clauses
+            if _line_has_sid(cl, sid_tok) or not _TOKEN_SUMMARY_MARKER_RE.search(cl)
+        ]
+        return " ".join(kept) if kept else line_text
+
+    occurrences_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+    for l_idx, line in enumerate(lines):
+        spans: List[Tuple[int, int, str]] = []
+        for sid_tok in unique_sids:
+            m = re.search(_sid_pattern(sid_tok), line, re.I)
+            if m:
+                spans.append((m.start(), m.end(), sid_tok))
+        if not spans:
+            continue
+        spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        # 去除重叠匹配
+        non_overlapping: List[Tuple[int, int, str]] = []
+        last_end = -1
+        for st_p, en_p, sid_tok in spans:
+            if st_p >= last_end:
+                non_overlapping.append((st_p, en_p, sid_tok))
+                last_end = en_p
+
+        if len(non_overlapping) == 1:
+            sid_tok = non_overlapping[0][2]
+            sid_key = sid_tok.casefold()
+            if sid_key not in exposed_rows_by_sid:
+                continue
+            occ_ints: Optional[set] = None
+            is_table = False
+            if l_idx in table_token_ints_by_line:
+                occ_ints = set(table_token_ints_by_line[l_idx])
+                is_table = True
+            elif _TOKEN_CONTEXT_LINE_RE.search(line):
+                scoped_line = _strip_summary_tail_clauses(line, sid_tok)
+                cand_ints = _extract_reply_ints(scoped_line, run_ids)
+                if cand_ints:
+                    occ_ints = cand_ints
+            elif l_idx + 1 < len(lines):
+                nxt = lines[l_idx + 1]
+                if (
+                    nxt.strip()
+                    and not any(_line_has_sid(nxt, osid) for osid in unique_sids if osid.casefold() != sid_key)
+                    and not _TOKEN_SUMMARY_MARKER_RE.search(nxt)
+                    and _TOKEN_CONTEXT_LINE_RE.search(nxt)
+                ):
+                    cand_ints = _extract_reply_ints(nxt, run_ids)
+                    if cand_ints:
+                        occ_ints = cand_ints
+            if occ_ints:
+                occurrences_by_sid.setdefault(sid_key, []).append({
+                    "line_idx": l_idx,
+                    "ints": occ_ints,
+                    "is_table": is_table,
+                    "entry_hint": _line_entry_hint(l_idx),
+                })
+        else:
+            # 同一行出现多个流（如“S1 Token 460,956，S2 Token 70,132”）：按流出现位置切片逐段核验；
+            # 仅当较前流段已带流级 Token 或末流段紧贴流标识声明 Token（如“S2 Token ...”）时归属流级，
+            # 避免把“S1 成功，S2 部分完成，状态 timeout，Token 26”末尾的整批汇总误归属给 S2。
+            raw_segments: List[Tuple[str, str]] = []
+            for pos_i, (_, en_p, sid_tok) in enumerate(non_overlapping):
+                seg_end = non_overlapping[pos_i + 1][0] if pos_i + 1 < len(non_overlapping) else len(line)
+                seg = line[en_p:seg_end]
+                if pos_i + 1 == len(non_overlapping):
+                    sum_m = _TOKEN_SUMMARY_MARKER_RE.search(seg)
+                    if sum_m:
+                        seg = seg[:sum_m.start()]
+                raw_segments.append((sid_tok, seg))
+            line_hint = _line_entry_hint(l_idx)
+            any_prior_seg_had_tok = False
+            for pos_i, (sid_tok, seg) in enumerate(raw_segments):
+                sid_key = sid_tok.casefold()
+                is_last = (pos_i + 1 == len(raw_segments))
+                seg_clause = re.split(r"[。；;]", seg, maxsplit=1)[0]
+                if not is_last:
+                    cand_seg = seg if _TOKEN_CONTEXT_LINE_RE.search(seg) else ""
+                    seg_ints = _extract_reply_ints(cand_seg, run_ids) if cand_seg else set()
+                    if seg_ints:
+                        any_prior_seg_had_tok = True
+                        if sid_key in exposed_rows_by_sid:
+                            occurrences_by_sid.setdefault(sid_key, []).append({
+                                "line_idx": l_idx,
+                                "ints": seg_ints,
+                                "is_table": False,
+                                "entry_hint": line_hint,
+                            })
+                else:
+                    direct_attached = bool(re.match(
+                        r"^\s*(?:[:：=（(]\s*)?(?:tokens?|total_tokens|input_tokens|output_tokens|小计|用量)",
+                        seg_clause,
+                        re.I,
+                    ))
+                    cand_seg = ""
+                    if any_prior_seg_had_tok and _TOKEN_CONTEXT_LINE_RE.search(seg_clause):
+                        cand_seg = seg_clause
+                    elif direct_attached:
+                        cand_seg = re.split(r"[，,。；;]", seg_clause, maxsplit=1)[0]
+                    if cand_seg and sid_key in exposed_rows_by_sid:
+                        seg_ints = _extract_reply_ints(cand_seg, run_ids)
+                        if seg_ints:
+                            occurrences_by_sid.setdefault(sid_key, []).append({
+                                "line_idx": l_idx,
+                                "ints": seg_ints,
+                                "is_table": False,
+                                "entry_hint": line_hint,
+                            })
+
+    for sid_key, group_rows in exposed_rows_by_sid.items():
+        occs = occurrences_by_sid.get(sid_key) or []
+        if not occs:
+            continue
+        display_sid = group_rows[0]["stream_id"]
+        if len(group_rows) == 1:
+            row = group_rows[0]
+            expected_desc = (
+                f"total_tokens={row['r_total']}" if row["r_total"] is not None
+                else f"input_tokens={row['r_in']}, output_tokens={row['r_out']}"
+            )
+            # 表格行逐行强校验（每条独立表格行不得错误），非表格行允许跨行拆分输入/输出但总集合须命中。
+            for occ in occs:
+                if occ["is_table"] and not _row_matches_ints(row["r_total"], row["r_in"], row["r_out"], occ["ints"]):
+                    return False, f"流 {display_sid} 表格行汇报的 Token 数值与磁盘账单真值（{expected_desc}）不符。"
+            merged_ints: set = set()
+            for occ in occs:
+                merged_ints.update(occ["ints"])
+            if not _row_matches_ints(row["r_total"], row["r_in"], row["r_out"], merged_ints):
+                return False, f"流 {display_sid} 汇报的 Token 数值与磁盘账单真值（{expected_desc}）不符。"
+        else:
+            # 跨运行复用同名 stream_id（如两次运行均含 S1）：优先按行/上下文 run 线索绑定校验，未绑定行至少命中某次运行且不可重复漏报。
+            rows_by_eidx = {r["entry_idx"]: r for r in group_rows}
+            matched_eidxs: set = set()
+            for occ in occs:
+                ehint = occ["entry_hint"]
+                if ehint is not None and ehint in rows_by_eidx:
+                    target_row = rows_by_eidx[ehint]
+                    if not _row_matches_ints(target_row["r_total"], target_row["r_in"], target_row["r_out"], occ["ints"]):
+                        exp_d = (
+                            f"total_tokens={target_row['r_total']}" if target_row["r_total"] is not None
+                            else f"input_tokens={target_row['r_in']}, output_tokens={target_row['r_out']}"
+                        )
+                        return False, f"流 {display_sid}（对应运行）汇报的 Token 数值与磁盘账单真值（{exp_d}）不符。"
+                    matched_eidxs.add(ehint)
+                else:
+                    matching = [
+                        r["entry_idx"] for r in group_rows
+                        if _row_matches_ints(r["r_total"], r["r_in"], r["r_out"], occ["ints"])
+                    ]
+                    if not matching:
+                        exp_list = [
+                            (f"total_tokens={r['r_total']}" if r["r_total"] is not None else f"{r['r_in']}/{r['r_out']}")
+                            for r in group_rows
+                        ]
+                        return False, f"流 {display_sid} 汇报的 Token 数值与各次运行账单真值（{exp_list}）均不符。"
+                    # 优先分配尚未命中的运行，避免两次运行都写同一数值漏掉另一运行的真值。
+                    picked = next((e for e in matching if e not in matched_eidxs), matching[0])
+                    matched_eidxs.add(picked)
+            if len(occs) >= len(group_rows) and len(matched_eidxs) < len(group_rows):
+                exp_list = [
+                    (f"total_tokens={r['r_total']}" if r["r_total"] is not None else f"{r['r_in']}/{r['r_out']}")
+                    for r in group_rows
+                ]
+                return False, f"同名流 {display_sid} 在多轮运行中的 Token 汇报未覆盖全部运行真值（{exp_list}）。"
+    return True, ""
+
+
 def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decision, *, reconcile_only: bool = False):
     if (
         os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0")
@@ -1914,6 +2348,7 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
                         r"invalid_output|verification_failed|scope_violation)\b", facts, re.I)
     status = failure or re.search(r"成功|完成|通过|\b(?:succeeded|completed|passed|ok)\b", reply, re.I)
     tokens = _has_token_report(reply)
+    token_truth_ok, token_truth_hint = _verify_heavy_token_truth(reply, entries) if tokens else (True, "")
     receipt = bool(re.search(r"receipt|回执|轨迹|日志|[\w-]+\.(?:jsonl|json|log)\b", reply, re.I))
     def has_token(token):
         if not token:
@@ -1998,7 +2433,7 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
     )
     claims_all_ok = bool(re.search(r"(?:全部|全数)(?:成功|完成|通过)|\ball\s+(?:succeeded|completed|passed)\b", non_neg_claims, re.I))
     contradicted = (has_incomplete_entry and claims_all_ok) or (has_failed_stream and not failure)
-    if status and tokens and receipt and bound and not contradicted:
+    if status and tokens and token_truth_ok and receipt and bound and not contradicted:
         verified_ids = [str(entry["run_id"]) for entry in entries if not entry.get("native") and entry.get("run_id")]
         if verified_ids:
             user_words.mark_heavy_completions_reported(sid, state_dir, run_ids=verified_ids)
@@ -2033,6 +2468,8 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
     state["blocked"] = True
     user_words.atomic_write_json(state_file, state)
     correction = "磁盘账单含未成功的任务，请如实说明失败、超时或部分完成情况，勿写成全部成功。" if contradicted else ""
+    if not token_truth_ok and token_truth_hint:
+        correction = (correction + token_truth_hint) if correction else token_truth_hint
     reconcile_hint = "、机械对账表查看链接" if missing_reconcile else ""
     return {"decision": decision, "reason": "【user-guard 重负载完工核验】" + correction + f"请在本轮回复补齐各路成败、Token 明细与汇总、回执或子代理日志位置{reconcile_hint}。磁盘账单如下：\n" + _render_heavy_bill(entries)}
 

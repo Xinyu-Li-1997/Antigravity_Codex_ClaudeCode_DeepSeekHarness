@@ -825,11 +825,14 @@ def commit_isolated_changes(
                 if not (os.path.lexists(p) and (not fold or _exact_case_exists(src_root, rel_str))):
                     try:
                         p.mkdir(parents=True, exist_ok=True)
-                        if os.name == 'posix':
-                            with contextlib.suppress(OSError):
-                                os.chmod(p, orig_mode)
                     except OSError as rb_exc:
                         rb_errors.append(f'mkdir {rel_str}: {rb_exc}')
+                    else:
+                        if os.name == 'posix' and orig_mode:
+                            try:
+                                os.chmod(p, orig_mode)
+                            except OSError as rb_exc:
+                                rb_errors.append(f'chmod {rel_str}: {rb_exc}')
             # Phase R4: 恢复原为 file 的原文件字节与权限
             for rel_str in reversed(touched_rels):
                 orig_kind, p, orig_bytes, orig_mode = backup_map[rel_str]
@@ -893,16 +896,40 @@ def commit_isolated_changes(
             }
         except (OSError, HarnessError) as exc:
             rb_errors = _rollback_touched()
+            host_residual = None
+            if rb_errors:
+                try:
+                    before_uses_stat = any(
+                        isinstance(val, str) and val.startswith('stat:')
+                        for key, val in (wt.src_before_snap or {}).items()
+                        if key != '.' and not key.endswith('/')
+                    )
+                    host_after = _engines.snapshot_files(
+                        src_root, ignore_dirs=wt.ignore_dirs, ignore_patterns=wt.ignore_patterns,
+                        fast_stat=before_uses_stat,
+                    )
+                    host_residual = _engines.changed_files(wt.src_before_snap, host_after)
+                except (OSError, HarnessError):
+                    host_residual = None
             if isinstance(exc, HarnessError):
                 exc.details.setdefault('rollback_ok', not rb_errors)
                 if rb_errors:
                     exc.details['rollback_errors'] = rb_errors
+                    exc.details['host_changes_unverified'] = True
+                    if host_residual is not None:
+                        exc.details['host_residual_changes'] = host_residual
                 raise
+            extra_rb = {}
+            if rb_errors:
+                extra_rb['rollback_errors'] = rb_errors
+                extra_rb['host_changes_unverified'] = True
+                if host_residual is not None:
+                    extra_rb['host_residual_changes'] = host_residual
             raise HarnessError(
                 f'隔离工作树原子回写失败: {exc}',
                 'worktree_commit_error',
                 rollback_ok=not rb_errors,
-                **({'rollback_errors': rb_errors} if rb_errors else {}),
+                **extra_rb,
             ) from exc
         return {
             'committed': True,

@@ -124,6 +124,7 @@ from .engines import (
     _check_writable_transport,
     _effective_isolation,
     _inline_readonly_cap_bytes,
+    _lookup_inline_line_range,
     _normalize_isolation,
     _normalize_rel_file,
     _safe_changes_report,
@@ -131,6 +132,7 @@ from .engines import (
     _scope_patterns,
     _scope_subset_of,
     _snapshot_ignore_dirs_for,
+    _strip_leading_dot_slash,
     _validate_isolation,
     _validate_schema,
     _workspace_unchanged,
@@ -208,13 +210,36 @@ def _is_verify_build_artifact(rel_path, *, initial_keys=None, negative=(), fold=
     return False
 
 
-def _mark_uncommitted_worktree_changes(record, iso_changes=None):
-    """隔离工作树未提交回宿主仓时，将隔离区改动转存至 uncommitted_worktree_changes 并清零宿主 changed_files。"""
+def _mark_uncommitted_worktree_changes(record, iso_changes=None, *, rollback_failed=False, host_residual_changes=None):
+    """隔离工作树未提交回宿主仓时，将隔离区改动转存至 uncommitted_worktree_changes 并结算宿主 changed_files。
+
+    当回写回滚失败（rollback_ok=False / rollback_errors 非空 / host_changes_unverified）时，
+    严禁清零宿主 changed_files 为 []，防止下游对账将其误判为已核验零改动。
+    """
     changes = list(record.get('changed_files') or ()) if iso_changes is None else list(iso_changes or ())
     if changes:
         record['uncommitted_worktree_changes'] = sorted(dict.fromkeys(changes))
-    record['changed_files'] = []
     record['isolated_worktree_committed'] = False
+    is_rb_failed = bool(
+        rollback_failed
+        or record.get('rollback_ok') is False
+        or bool(record.get('rollback_errors'))
+        or record.get('host_changes_unverified') is True
+    )
+    if is_rb_failed:
+        record['host_changes_unverified'] = True
+        record['scope_verified'] = False
+        record['scope_check'] = 'rollback_failed_unverified'
+        residual = (
+            host_residual_changes
+            if host_residual_changes is not None
+            else record.get('host_residual_changes')
+        )
+        if isinstance(residual, (list, tuple, set)):
+            record['host_residual_changes'] = sorted(dict.fromkeys(str(p) for p in residual))
+        record['changed_files'] = None
+        return
+    record['changed_files'] = []
 
 
 def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_fn=None, max_rounds=3,
@@ -342,7 +367,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
                     scope_violations=sorted(set(entry.get('scope_violations') or ()) | set(verify_violations)),
                 )
         history.append(entry)
-        if status in ('ok', 'failed', 'cancelled', 'timeout', 'scope_violation', 'invalid_output', 'quota_exhausted'):
+        if status in ('ok', 'failed', 'cancelled', 'timeout', 'scope_violation', 'invalid_output', 'quota_exhausted', 'blocked'):
             break
     final = checked_snapshot('final') if not scope_failure else None
     changes = changed_files(initial, final) if final is not None else None
@@ -463,21 +488,58 @@ def _git_head(root):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _target_metrics(requested_target, text, *, write_scope=None, cache=None):
+def _file_effective_bytes(path, rel, file_line_ranges=None):
+    """计算显式文件有效字节数：若声明 file_line_ranges，则按真实 1-based 闭区间切片估算字节，否则取 lstat 整文件字节。"""
+    path = Path(path)
+    try:
+        if _is_link(path) or not path.is_file():
+            return 0
+        full_size = path.lstat().st_size
+    except OSError:
+        return 0
+    line_range = _lookup_inline_line_range(file_line_ranges, rel) if file_line_ranges else None
+    if line_range is None:
+        return full_size
+    start_ln, end_ln = line_range
+    try:
+        sliced_lines = []
+        with path.open('r', encoding='utf-8') as fh:
+            for lineno, raw_line in enumerate(fh, 1):
+                if '\0' in raw_line:
+                    return full_size
+                if lineno > end_ln:
+                    break
+                if lineno >= start_ln:
+                    sliced_lines.append(f'{lineno}: {raw_line.rstrip(chr(10)).rstrip(chr(13))}')
+        header = f'=== FILE: {rel} (lines {start_ln}-{end_ln}) ===\n'
+        body = '\n'.join(sliced_lines) + '\n\n'
+        return len((header + body).encode('utf-8'))
+    except (OSError, ValueError):
+        return full_size
+
+
+def _line_ranges_cache_token(file_line_ranges):
+    if not isinstance(file_line_ranges, dict) or not file_line_ranges:
+        return ()
+    items = []
+    for k, v in file_line_ranges.items():
+        if isinstance(v, (list, tuple)) and len(v) == 2 and type(v[0]) is int and type(v[1]) is int:
+            items.append((_strip_leading_dot_slash(k), v[0], v[1]))
+    return tuple(sorted(items))
+
+
+def _target_metrics(requested_target, text, *, write_scope=None, cache=None, file_line_ranges=None):
     prompt_tokens = estimate_tokens_from_bytes(len((text or '').encode('utf-8')))
     try:
         target = Path(requested_target).expanduser().resolve()
         if target.is_file():
-            try:
-                size = target.stat().st_size
-            except OSError:
-                size = 0
+            size = _file_effective_bytes(target, target.name, file_line_ranges=file_line_ranges)
             return 1, estimate_tokens_from_bytes(size) + prompt_tokens
         scopes = []
         if write_scope:
             raw_scopes = [write_scope] if isinstance(write_scope, str) else list(write_scope)
             scopes = [s.strip().replace('\\', '/') for s in raw_scopes if isinstance(s, str) and s.strip()]
-        cache_key = (str(target), tuple(scopes))
+        cache_key = (str(target), tuple(scopes), _line_ranges_cache_token(file_line_ranges))
         if isinstance(cache, dict) and cache_key in cache:
             base_count, base_tokens = cache[cache_key]
             return base_count, base_tokens + prompt_tokens
@@ -495,11 +557,9 @@ def _target_metrics(requested_target, text, *, write_scope=None, cache=None):
                     continue
                 any_resolved = True
                 if cand.is_file():
-                    try:
-                        scoped_tokens += estimate_tokens_from_bytes(cand.lstat().st_size)
-                        scoped_count += 1
-                    except OSError:
-                        continue
+                    eff_bytes = _file_effective_bytes(cand, rel, file_line_ranges=file_line_ranges)
+                    scoped_tokens += estimate_tokens_from_bytes(eff_bytes)
+                    scoped_count += 1
                 elif cand.is_dir():
                     sub_recs = collect_target_files(
                         cand, verify_readable=False, respect_agentignore=True, max_files=_TARGET_METRICS_MAX_FILES
@@ -633,15 +693,31 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
     def worker(prompt, number):
         nonlocal current
         previous = current
+        escalation_blocked_reason = None
         if number == 2 and retry_on_failure:
             candidate = _planned_profile(args, backends, engine, 'max', 'gate_retry_escalated_max', text, kind, estimated_tokens)
             old = previous.get('declared_effort')
             new = candidate.get('declared_effort')
             if (not candidate.get('execution_blocked_reason') and variant_key(candidate) != variant_key(previous)
                     and new in EFFORT_LADDER and (old is None or EFFORT_LADDER.index(new) > EFFORT_LADDER.index(old))):
-                current = candidate
+                ticket_allows_escalation = True
+                if getattr(args, '_approved_ticket', None):
+                    try:
+                        _check_ticket_execution(
+                            args, candidate, requested_target, kind, text,
+                            write_scope=scopes, verify_cmd=args.verify_cmd,
+                        )
+                    except HarnessError as exc:
+                        if exc.status != 'ticket_invalid':
+                            raise
+                        ticket_allows_escalation = False
+                        escalation_blocked_reason = 'approved_ticket_constraint'
+                if ticket_allows_escalation:
+                    current = candidate
         invocation = {}
         entry = {'execution_profile': current, 'invocation': invocation, 'variant_changed': variant_key(current) != variant_key(previous)}
+        if escalation_blocked_reason:
+            entry['escalation_blocked_reason'] = escalation_blocked_reason
         receipts.append(entry)
         extra_kw = {'ref_files': ref_files} if ref_files else {}
         if worker_extra_env is not None:
@@ -1351,6 +1427,8 @@ def cmd_task(args):
             call_extra_kw['extra_env'] = wt_env
         if logical_root is not None:
             call_extra_kw['logical_target_dir'] = logical_root
+        if not readonly:
+            call_extra_kw['soft_timeout_wrapup'] = False
         try:
             try:
                 res_obj = invoke_engine(profile['spec'], exec_root, prompt, backends, TASK_JSON_SCHEMA,
@@ -1432,7 +1510,24 @@ def cmd_task(args):
                         payload['uncommitted_worktree_changes'] = sorted(dict.fromkeys(iso_changes))
                     payload['isolated_worktree_committed'] = False
                     scope = dict(scope)
-                    scope['changed_files'] = []
+                    rb_failed = (
+                        exc.details.get('rollback_ok') is False
+                        or bool(exc.details.get('rollback_errors'))
+                        or exc.details.get('host_changes_unverified') is True
+                    )
+                    if rb_failed:
+                        payload['host_changes_unverified'] = True
+                        if isinstance(exc.details.get('host_residual_changes'), (list, tuple, set)):
+                            sorted_residual = sorted(
+                                dict.fromkeys(str(p) for p in exc.details['host_residual_changes'])
+                            )
+                            payload['host_residual_changes'] = sorted_residual
+                            error['host_residual_changes'] = list(sorted_residual)
+                        scope['scope_verified'] = False
+                        scope['scope_check'] = 'rollback_failed_unverified'
+                        scope['changed_files'] = None
+                    else:
+                        scope['changed_files'] = []
                 else:
                     if commit_res.get('committed'):
                         committed_files = list(commit_res.get('committed_files', []))
@@ -1993,6 +2088,17 @@ def _resolve_reconcile_target_root(args, payload):
     return None
 
 
+def _write_explicit_output_receipt(args, payload, target_path=None):
+    out_path = target_path if target_path is not None else getattr(args, 'output', '')
+    if not out_path:
+        return False
+    streams = _result_streams(payload)
+    public = dict(payload)
+    public['sanitized_invocation'] = _redact_public([stream.get('invocation', {}) for stream in streams])
+    _atomic_json(out_path, public if getattr(args, 'no_redact_output', False) else _redact_public(public))
+    return True
+
+
 def record_heavy_completion_for_stop_hook(args, payload):
     if (getattr(args, 'dry_run', False) or os.environ.get('CAE_HARNESS_DEPTH')
             or os.environ.get('CAE_DISABLE_HEAVY_COMPLETIONS') == '1'):
@@ -2068,8 +2174,11 @@ def record_heavy_completion_for_stop_hook(args, payload):
             'alert_count': len(rec_report['alerts']),
             'pending_review_count': len(rec_report['pending_review']),
         }
-    # Explicit --output is written by _dispatch_print after all metadata is attached.
-    if not raw_out:
+    # 严格落盘序：先原子落盘显式 --output（或默认回执文件），确认回执落盘成功后再持锁发布 heavy_completions 通知。
+    if raw_out:
+        _write_explicit_output_receipt(args, payload, raw_receipt)
+        setattr(args, '_explicit_output_written', True)
+    else:
         _atomic_json(raw_receipt, _redact_public(payload))
     session_id = _session_id(args)
     if session_id:
@@ -2151,11 +2260,10 @@ def _dispatch_print(args, payload):
     payload.setdefault('elapsed_sec', round(time.monotonic() - getattr(args, '_dispatch_started', time.monotonic()), 6))
     payload['succeeded'] = payload.get('status') == 'ok'
     payload['token_usage_summary'] = _usage_summary(streams)
+    setattr(args, '_explicit_output_written', False)
     record_heavy_completion_for_stop_hook(args, payload)
-    if getattr(args, 'output', ''):
-        public = dict(payload)
-        public['sanitized_invocation'] = _redact_public([stream.get('invocation', {}) for stream in streams])
-        _atomic_json(args.output, public if getattr(args, 'no_redact_output', False) else _redact_public(public))
+    if getattr(args, 'output', '') and not getattr(args, '_explicit_output_written', False):
+        _write_explicit_output_receipt(args, payload)
     return _print(_redact_public(payload) if getattr(args, 'redact', False) else payload)
 
 
@@ -2309,17 +2417,14 @@ def _native_swarm_worker_model(prefix, info, kind, raw_tier='', parent_model='')
     return None, None, None
 
 
-def _plan_explicit_file_records(target, files):
+def _plan_explicit_file_records(target, files, *, file_line_ranges=None):
     if not files:
         return []
     root = target.parent if target.is_file() else target
     records = []
     for rel in files:
         path = root / rel
-        try:
-            size = path.lstat().st_size if path.is_file() else 0
-        except OSError:
-            size = 0
+        size = _file_effective_bytes(path, rel, file_line_ranges=file_line_ranges)
         records.append({'rel_path': rel, 'bytes': size, 'tokens': estimate_tokens_from_bytes(size)})
     return records
 
@@ -2357,14 +2462,14 @@ def _suggest_plan_shards(file_records, target_tokens, *, input_budget=None, inli
     return shards
 
 
-def _plan_capacity_assessment(target, files, readonly, channel, inline_readonly, profile, estimated_tokens, *, prefix=''):
+def _plan_capacity_assessment(target, files, readonly, channel, inline_readonly, profile, estimated_tokens, *, prefix='', file_line_ranges=None):
     hd = _headless_tunables()
     capacity = profile.get('capacity', {})
     selected_window = capacity.get('selected_window_tokens')
     input_budget = capacity.get('input_budget_tokens')
     inline_cap_bytes = _inline_readonly_cap_bytes(prefix)
     shard_target = _positive_int(hd.get('default_shard_tokens')) or 120_000
-    records = _plan_explicit_file_records(target, files)
+    records = _plan_explicit_file_records(target, files, file_line_ranges=file_line_ranges)
     explicit_scope = bool(records)
     explicit_bytes = sum(rec['bytes'] for rec in records)
     ratio = round(estimated_tokens / selected_window, 4) if selected_window else None
@@ -2566,11 +2671,14 @@ def _resolve_plan_streams(args, streams, backends):
         requested = stream.get('requested_engine', stream.get('engine')) or args.engine
         requested_model = stream.get('requested_model', stream.get('model', getattr(args, 'model', ''))) or ''
         stream_write_scope = stream.get('write_scope', getattr(args, 'write_scope', None))
+        stream_line_ranges = stream.get('file_line_ranges') if isinstance(stream.get('file_line_ranges'), dict) else None
+        effective_plan_line_ranges = stream_line_ranges if kind not in ('code', 'gate') else None
         count, tokens = _target_metrics(
             target.parent if files and target.is_file() else target,
             stream.get('subtask', '') + _input_contract(files, negative, contract),
             write_scope=files or (stream_write_scope if kind in ('code', 'gate') else None),
             cache=metrics_cache,
+            file_line_ranges=effective_plan_line_ranges,
         )
         if channel != 'cae_harness_headless':
             caller = resolve_caller(stream.get('caller') or args.caller)
@@ -2636,7 +2744,8 @@ def _resolve_plan_streams(args, streams, backends):
                                                             redact_usage=getattr(args, 'redact', False),
                                                             ignore_cooldown=getattr(args, 'retry_quota', False))
             cap_assess = _plan_capacity_assessment(
-                target, files, kind not in ('code', 'gate'), channel, False, profile, tokens, prefix=prefix,
+                target, files, kind not in ('code', 'gate'), channel, False, profile, tokens,
+                prefix=prefix, file_line_ranges=effective_plan_line_ranges,
             )
             log_dir = home / ('sessions' if prefix == 'codex' else 'projects' if prefix == 'claude' else 'antigravity' if prefix == 'agy' else 'sessions')
             chosen = {**{k: v for k, v in stream.items() if k != 'quota_warning'},
@@ -2765,7 +2874,8 @@ def _resolve_plan_streams(args, streams, backends):
                     stream_switched = True
                     continue
                 cap_assess = _plan_capacity_assessment(
-                    target, files, eff_readonly, channel, eff_inline_ro, profile, tokens, prefix=prefix,
+                    target, files, eff_readonly, channel, eff_inline_ro, profile, tokens,
+                    prefix=prefix, file_line_ranges=effective_plan_line_ranges,
                 )
                 if cap_assess['over_context_window'] and not allow_over_budget:
                     shard_note = (f'（已生成 {len(cap_assess["suggested_shards"])} 组建议分片）'
@@ -3524,6 +3634,7 @@ def cmd_batch(args):
         invocation = {}
         result = {'stream_id': stream['stream_id'], 'kind': stream['kind'], 'engine': engine,
                   'wave': stream.get('wave', 1), 'invocation': invocation, 'status': 'failed'}
+        all_worker_changed = set()
         try:
             target = Path(stream['target']).resolve()
             root = target if target.is_dir() else target.parent
@@ -3663,19 +3774,26 @@ def cmd_batch(args):
                         result['isolated_worktree_mode'] = wt.mode
                         batch_invoke_extra['extra_env'] = wt.tool_env
                         batch_invoke_extra['logical_target_dir'] = root
+                    if not readonly:
+                        batch_invoke_extra['soft_timeout_wrapup'] = False
                     base_batch_prompt = _task_prompt(
                         stream['kind'], caller_label, exec_target, readonly, scopes,
                         stream.get('subtask', ''), _input_contract(files, negative, contract),
                     )
                     round_history = []
+                    round_invocations = []
                     last_verify_error = ''
                     acc_usage = None
-                    all_worker_changed = set()
                     all_verify_changed = set()
                     all_peer_masked_entries = []
                     owned_claim_entries = []
                     fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
+                    stream_initial_snap = None
                     stream_initial_keys = None
+                    stream_fast_stat = None
+                    stream_initial_hashes = {}
+                    latest_exec_snap = None
+                    net_worker_changed = []
 
                     def _host_snap_lock():
                         return (
@@ -3684,271 +3802,475 @@ def cmd_batch(args):
                             else contextlib.nullcontext()
                         )
 
-                    for round_num in range(1, stream_max_rounds + 1):
-                        round_start = time.monotonic()
-                        with _host_snap_lock():
-                            before = snapshot_files(exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
-                        if stream_initial_keys is None:
-                            stream_initial_keys = {
-                                (k.casefold() if fold else k) for k in before
-                            }
-                        round_inv = {} if stream_max_rounds > 1 else invocation
-                        round_prompt = (
-                            base_batch_prompt
-                            if round_num == 1
-                            else (
-                                base_batch_prompt
-                                + f"\n\n第 {round_num - 1} 轮验收命令（{stream['verify_cmd']}）未通过，请依据真实报错修复，严禁放宽容差或删改断言：\n"
-                                + last_verify_error[-3500:]
-                            )
+                    def _capture_initial_scope_hashes(snap_dict):
+                        # 在 fast_stat 模式下为白名单内有界普通文件预采初始 SHA-256，用于多轮 A->B->A 还原核验。
+                        hashes = {}
+                        total_hashed_bytes = 0
+                        for rel_k, val in snap_dict.items():
+                            if rel_k == '.' or rel_k.endswith('/') or not isinstance(val, str) or not val.startswith('stat:'):
+                                continue
+                            if scopes and not _scope_matches(rel_k, scopes, fold):
+                                continue
+                            if len(hashes) >= 256 or total_hashed_bytes >= 16 * 1024 * 1024:
+                                break
+                            fpath = exec_root / rel_k
+                            try:
+                                if _is_link(fpath):
+                                    continue
+                                st_obj = fpath.lstat()
+                                if not stat.S_ISREG(st_obj.st_mode) or st_obj.st_size > 4 * 1024 * 1024:
+                                    continue
+                                with fpath.open('rb') as fh:
+                                    digest = hashlib.file_digest(fh, 'sha256').hexdigest()
+                                hashes[rel_k] = (stat.S_IMODE(st_obj.st_mode), digest)
+                                total_hashed_bytes += st_obj.st_size
+                            except OSError:
+                                continue
+                        return hashes
+
+                    def _is_restored_fast_stat(rel_path, before_val, after_val):
+                        if not (isinstance(before_val, str) and isinstance(after_val, str)):
+                            return False
+                        if not (before_val.startswith('stat:') and after_val.startswith('stat:')):
+                            return False
+                        b_parts = before_val.split(':')
+                        a_parts = after_val.split(':')
+                        if len(b_parts) >= 6 and len(a_parts) >= 6:
+                            # stat:size:mtime:ctime:mode:sha256
+                            if b_parts[1] == a_parts[1] and b_parts[4] == a_parts[4] and b_parts[5] == a_parts[5]:
+                                return True
+                        init_meta = stream_initial_hashes.get(rel_path)
+                        if init_meta is not None:
+                            fpath = exec_root / rel_path
+                            try:
+                                if not _is_link(fpath):
+                                    st_obj = fpath.lstat()
+                                    if stat.S_ISREG(st_obj.st_mode):
+                                        with fpath.open('rb') as fh:
+                                            cur_digest = hashlib.file_digest(fh, 'sha256').hexdigest()
+                                        if (stat.S_IMODE(st_obj.st_mode), cur_digest) == init_meta:
+                                            return True
+                            except OSError:
+                                return False
+                        return False
+
+                    def _settle_multi_round_net_changes():
+                        nonlocal net_worker_changed
+                        net_worker_changed = sorted(all_worker_changed)
+                        if not (stream_max_rounds > 1 and not readonly and stream_initial_snap is not None):
+                            return
+                        if result.get('scope_verified') is not True:
+                            return
+                        final_snap = latest_exec_snap
+                        if not isinstance(final_snap, dict):
+                            try:
+                                with _host_snap_lock():
+                                    final_snap = snapshot_files(
+                                        exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                                        fast_stat=stream_fast_stat,
+                                    )
+                            except (HarnessError, OSError) as snap_exc:
+                                result['scope_verified'] = False
+                                result['scope_check'] = 'unverified'
+                                result['changed_files'] = None
+                                result.setdefault('scope_error', str(snap_exc))
+                                return
+                        net_changed = changed_files(stream_initial_snap, final_snap)
+                        masked_paths = {entry[0] for entry in all_peer_masked_entries}
+                        if masked_paths:
+                            net_changed = [p for p in net_changed if p not in masked_paths]
+                        if stream_fast_stat:
+                            net_changed = [
+                                p for p in net_changed
+                                if not _is_restored_fast_stat(p, stream_initial_snap.get(p), final_snap.get(p))
+                            ]
+                        net_worker_changed = sorted(p for p in net_changed if p in all_worker_changed)
+                        attributed_paths = (
+                            all_worker_changed
+                            | set(result.get('verification_scope_violations') or ())
+                            | set(result.get('scope_violations') or ())
                         )
-                        try:
-                            result['result'] = invoke_engine(profile['spec'], exec_root, round_prompt, backends,
-                                                             TASK_JSON_SCHEMA, readonly, stream['timeout'],
-                                                             agent=stream.get('agent_type') or 'readonly-collaborator',
-                                                             stage_files=files or None, ephemeral=stream.get('ephemeral', False),
-                                                             plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes,
-                                                             effort=profile.get('cli_effort'),
-                                                             retry_quota=args.retry_quota,
-                                                             profile=profile, receipt=round_inv, batch=quota_batch,
-                                                             clean_room=stream.get('clean_room', False),
-                                                             isolation=stream.get('isolation', ''),
-                                                             inline_readonly=stream.get('inline_readonly', args.inline_readonly),
-                                                             file_line_ranges=stream_line_ranges,
-                                                             caller=getattr(args, 'caller', None),
-                                                             **batch_invoke_extra)
-                            result['status'] = 'ok'
-                        finally:
-                            if wt is not None and isinstance(round_inv, dict):
-                                round_inv['target_dir'] = str(root)
-                                round_inv.setdefault('worktree_exec_dir', str(wt.iso_root))
-                            if stream_max_rounds > 1:
-                                invocation.clear()
-                                invocation.update(round_inv)
-                                ru = round_inv.get('token_usage')
-                                ru_reported = isinstance(ru, dict) and (
-                                    bool(ru.get('reported'))
-                                    or (bool(ru.get('usage_source')) and ru.get('usage_source') != 'unreported_by_cli')
-                                    or isinstance(ru.get('total_tokens'), int)
-                                )
-                                if ru_reported:
-                                    if acc_usage is None:
-                                        acc_usage = dict(ru)
-                                    else:
-                                        for tk in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens'):
-                                            rv = ru.get(tk)
-                                            av = acc_usage.get(tk)
-                                            if isinstance(rv, int) and not isinstance(rv, bool):
-                                                acc_usage[tk] = (av if isinstance(av, int) and not isinstance(av, bool) else 0) + rv
-                                    invocation['token_usage'] = dict(acc_usage)
-                                elif acc_usage is not None:
-                                    invocation['token_usage'] = dict(acc_usage)
-                            scope_after_snap = {}
+                        net_attributed = sorted(p for p in net_changed if p in attributed_paths)
+                        result['changed_files'] = net_attributed
+                        if result['status'] == 'ok' and not net_attributed:
+                            result['no_files_changed'] = True
+                            result['no_files_changed_notice'] = '可写门禁流验收通过但起止净改动为空。'
+
+                    try:
+                        for round_num in range(1, stream_max_rounds + 1):
+                            round_start = time.monotonic()
                             with _host_snap_lock():
-                                scope = _safe_changes_report(
-                                    before, exec_root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
-                                    out_after=scope_after_snap,
+                                before = snapshot_files(
+                                    exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                                    fast_stat=stream_fast_stat,
                                 )
-                            round_end = time.monotonic()
-                            staged_declared = bool(readonly and invocation.get('staged_readonly_workspace'))
-                            staged_scope = invocation.pop('staged_scope', None)
-                            staged_missing = staged_declared and not isinstance(staged_scope, dict)
-                            staged_violations = list(staged_scope.get('scope_violations') or ()) if isinstance(staged_scope, dict) else []
-                            staged_ok = (
-                                False if staged_missing
-                                else ((staged_scope.get('scope_verified', False) is True) if isinstance(staged_scope, dict) else True)
+                            if stream_initial_snap is None:
+                                stream_initial_snap = before
+                                stream_initial_keys = {
+                                    (k.casefold() if fold else k) for k in before
+                                }
+                                stream_fast_stat = any(
+                                    isinstance(val, str) and val.startswith('stat:')
+                                    for key, val in before.items()
+                                    if key != '.' and not key.endswith('/')
+                                )
+                                if stream_max_rounds > 1 and not readonly and stream_fast_stat:
+                                    stream_initial_hashes = _capture_initial_scope_hashes(before)
+                            if round_num > 1:
+                                # 进入新一轮返修前清除上轮残留顶层正文与验收字段，防止本轮失败后误导终态。
+                                for _stale_k in ('result', 'verification_executed', 'verify_exit_code',
+                                                 'verify_output_tail', 'no_files_changed', 'no_files_changed_notice'):
+                                    result.pop(_stale_k, None)
+                            round_inv = {} if stream_max_rounds > 1 else invocation
+                            round_prompt = (
+                                base_batch_prompt
+                                if round_num == 1
+                                else (
+                                    base_batch_prompt
+                                    + f"\n\n第 {round_num - 1} 轮验收命令（{stream['verify_cmd']}）未通过，请依据真实报错修复，严禁放宽容差或删改断言：\n"
+                                    + last_verify_error[-3500:]
+                                )
                             )
-                            if isinstance(staged_scope, dict):
-                                scope = _merge_staged_scope_report(scope, staged_scope)
-                            elif staged_missing:
-                                scope = dict(scope)
-                                scope['scope_verified'] = False
-                                scope['scope_check'] = 'staged_scope_missing'
-                                scope.setdefault('scope_error', '已声明暂存只读工作区但缺少 staged_scope 核验报告')
-                            cur_peers = () if wt is not None else snapshot_peers()
-                            peer_masked = [p for p in (scope.get('scope_violations') or []) if cur_peers and _scope_matches(p, cur_peers, fold)]
-                            for field in ('changed_files', 'scope_violations'):
-                                if cur_peers and scope[field] is not None:
-                                    scope[field] = [p for p in scope[field] if not _scope_matches(p, cur_peers, fold)]
-                            if peer_masked:
-                                for mp in peer_masked:
-                                    mp_val = scope_after_snap.get(mp)
-                                    if mp_val is None and mp.endswith('/'):
-                                        mp_val = scope_after_snap.get(mp.rstrip('/'))
-                                    all_peer_masked_entries.append((
-                                        mp,
-                                        mp_val,
-                                        round_start,
-                                        round_end,
-                                    ))
-                                result['_peer_masked'] = (str(root), fold, list(all_peer_masked_entries))
-                            # OS 级强制只读沙箱且快照（含暂存目录）核验无越界时，主目录变动源于外部并发进程，记录而不误判 scope_violation。
-                            if (
-                                readonly
-                                and invocation.get('os_readonly_enforced') is True
-                                and scope.get('scope_verified') is True
-                                and staged_ok
-                                and not staged_violations
-                                and scope.get('scope_violations')
-                            ):
-                                result['external_concurrent_changes'] = list(scope['scope_violations'])
-                                scope['scope_violations'] = []
-                                scope['changed_files'] = []
-                                scope['scope_check'] = 'external_concurrent_drift'
-                            if (
-                                not readonly
-                                and wt is None
-                                and scope.get('scope_verified') is True
-                                and not scope.get('scope_violations')
-                                and round_inv.get('invocation_started') is not False
-                                and isinstance(scope.get('changed_files'), list)
-                                and scope['changed_files']
-                            ):
-                                viol_set = set(scope.get('scope_violations') or ())
-                                for cp in scope['changed_files']:
-                                    if cp not in viol_set and (not scopes or _scope_matches(cp, scopes, fold)):
-                                        cp_val = scope_after_snap.get(cp)
-                                        if cp_val is None and cp.endswith('/'):
-                                            cp_val = scope_after_snap.get(cp.rstrip('/'))
-                                        owned_claim_entries.append((
-                                            cp,
-                                            cp_val,
+                            round_exc = None
+                            round_inv_snapshot = None
+                            round_worker_changed = []
+                            try:
+                                result['result'] = invoke_engine(profile['spec'], exec_root, round_prompt, backends,
+                                                                 TASK_JSON_SCHEMA, readonly, stream['timeout'],
+                                                                 agent=stream.get('agent_type') or 'readonly-collaborator',
+                                                                 stage_files=files or None, ephemeral=stream.get('ephemeral', False),
+                                                                 plan_dir=getattr(args, 'plan_dir', ''), write_scope=scopes,
+                                                                 effort=profile.get('cli_effort'),
+                                                                 retry_quota=args.retry_quota,
+                                                                 profile=profile, receipt=round_inv, batch=quota_batch,
+                                                                 clean_room=stream.get('clean_room', False),
+                                                                 isolation=stream.get('isolation', ''),
+                                                                 inline_readonly=stream.get('inline_readonly', args.inline_readonly),
+                                                                 file_line_ranges=stream_line_ranges,
+                                                                 caller=getattr(args, 'caller', None),
+                                                                 **batch_invoke_extra)
+                                result['status'] = 'ok'
+                            except Exception as _r_exc:
+                                round_exc = _r_exc
+                                if result.get('status') != 'scope_violation':
+                                    result['status'] = getattr(_r_exc, 'status', 'failed')
+                            finally:
+                                if wt is not None and isinstance(round_inv, dict):
+                                    round_inv['target_dir'] = str(root)
+                                    round_inv.setdefault('worktree_exec_dir', str(wt.iso_root))
+                                if stream_max_rounds > 1:
+                                    round_inv_snapshot = dict(round_inv)
+                                    round_invocations.append(round_inv_snapshot)
+                                    # 从本轮凭据重建顶层 invocation，防止上一轮 argv/returncode 残留污染未启动轮次，仅显式保留累计用量与历史。
+                                    latest_inv_meta = {k: v for k, v in round_inv.items() if k != 'token_usage'}
+                                    invocation.clear()
+                                    invocation.update(latest_inv_meta)
+                                    invocation['round_invocations'] = list(round_invocations)
+                                    ru = round_inv.get('token_usage')
+                                    ru_reported = isinstance(ru, dict) and (
+                                        bool(ru.get('reported'))
+                                        or (bool(ru.get('usage_source')) and ru.get('usage_source') != 'unreported_by_cli')
+                                        or isinstance(ru.get('total_tokens'), int)
+                                    )
+                                    if ru_reported:
+                                        if acc_usage is None:
+                                            acc_usage = dict(ru)
+                                        else:
+                                            for tk in ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens'):
+                                                rv = ru.get(tk)
+                                                av = acc_usage.get(tk)
+                                                if isinstance(rv, int) and not isinstance(rv, bool):
+                                                    acc_usage[tk] = (av if isinstance(av, int) and not isinstance(av, bool) else 0) + rv
+                                        invocation['token_usage'] = dict(acc_usage)
+                                    elif acc_usage is not None:
+                                        invocation['token_usage'] = dict(acc_usage)
+                                else:
+                                    round_inv_snapshot = dict(round_inv)
+                                scope_after_snap = {}
+                                with _host_snap_lock():
+                                    scope = _safe_changes_report(
+                                        before, exec_root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                                        out_after=scope_after_snap,
+                                    )
+                                if scope_after_snap:
+                                    latest_exec_snap = scope_after_snap
+                                round_end = time.monotonic()
+                                staged_declared = bool(readonly and invocation.get('staged_readonly_workspace'))
+                                staged_scope = invocation.pop('staged_scope', None)
+                                if isinstance(round_inv_snapshot, dict):
+                                    round_inv_snapshot.pop('staged_scope', None)
+                                staged_missing = staged_declared and not isinstance(staged_scope, dict)
+                                staged_violations = list(staged_scope.get('scope_violations') or ()) if isinstance(staged_scope, dict) else []
+                                staged_ok = (
+                                    False if staged_missing
+                                    else ((staged_scope.get('scope_verified', False) is True) if isinstance(staged_scope, dict) else True)
+                                )
+                                if isinstance(staged_scope, dict):
+                                    scope = _merge_staged_scope_report(scope, staged_scope)
+                                elif staged_missing:
+                                    scope = dict(scope)
+                                    scope['scope_verified'] = False
+                                    scope['scope_check'] = 'staged_scope_missing'
+                                    scope.setdefault('scope_error', '已声明暂存只读工作区但缺少 staged_scope 核验报告')
+                                cur_peers = () if wt is not None else snapshot_peers()
+                                peer_masked = [p for p in (scope.get('scope_violations') or []) if cur_peers and _scope_matches(p, cur_peers, fold)]
+                                for field in ('changed_files', 'scope_violations'):
+                                    if cur_peers and scope[field] is not None:
+                                        scope[field] = [p for p in scope[field] if not _scope_matches(p, cur_peers, fold)]
+                                if peer_masked:
+                                    for mp in peer_masked:
+                                        mp_val = scope_after_snap.get(mp)
+                                        if mp_val is None and mp.endswith('/'):
+                                            mp_val = scope_after_snap.get(mp.rstrip('/'))
+                                        all_peer_masked_entries.append((
+                                            mp,
+                                            mp_val,
                                             round_start,
                                             round_end,
                                         ))
-                                if owned_claim_entries:
-                                    result['_owned_claims'] = (str(root), fold, list(owned_claim_entries))
-                            if isinstance(scope.get('changed_files'), list):
-                                all_worker_changed.update(scope['changed_files'])
-                                if stream_max_rounds > 1 and all_worker_changed:
-                                    scope['changed_files'] = sorted(all_worker_changed)
-                            result.update(scope)
-                            if scope.get('scope_violations'):
-                                result['status'] = 'scope_violation'
-                            elif not scope.get('scope_verified'):
-                                result['status'] = 'failed'
-                            elif result['status'] == 'ok' and stream['kind'] == 'code' and not scope.get('changed_files'):
-                                result['no_files_changed'] = True
-                                result['no_files_changed_notice'] = '可写编码流退出码为 0 但磁盘零改动，请核查是否因门禁或前置条件停手。'
-                        if result['status'] != 'ok':
-                            break
-                        if (
-                            stream['kind'] == 'polish'
-                            and isinstance(result.get('result'), dict)
-                            and isinstance(result['result'].get('content'), str)
-                        ):
-                            result['grounding_audit'] = _compute_polish_grounding_audit(
-                                target, result['result']['content'], stream.get('subtask', '')
-                            )
-                        if not readonly and stream.get('verify_cmd'):
-                            verify_env = _build_verify_env(verify_env_base)
-                            with _host_snap_lock():
-                                after_worker_snap = snapshot_files(
-                                    exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
-                                )
-                            verify_start = time.monotonic()
-                            verification = run_process(
-                                stream['verify_cmd'], exec_root, timeout_sec=stream['timeout'],
-                                shell=True, env=verify_env, check=False,
-                            )
-                            verify_full = ((verification.stdout or '') + '\n' + (verification.stderr or '')).strip()
-                            result['verification_executed'] = True
-                            result['verify_exit_code'] = verification.returncode
-                            result['verify_output_tail'] = verify_full[-2000:]
-                            result['rounds_used'] = round_num
-                            round_entry = {
+                                    result['_peer_masked'] = (str(root), fold, list(all_peer_masked_entries))
+                                # OS 级强制只读沙箱且快照（含暂存目录）核验无越界时，主目录变动源于外部并发进程，记录而不误判 scope_violation。
+                                if (
+                                    readonly
+                                    and invocation.get('os_readonly_enforced') is True
+                                    and scope.get('scope_verified') is True
+                                    and staged_ok
+                                    and not staged_violations
+                                    and scope.get('scope_violations')
+                                ):
+                                    result['external_concurrent_changes'] = list(scope['scope_violations'])
+                                    scope['scope_violations'] = []
+                                    scope['changed_files'] = []
+                                    scope['scope_check'] = 'external_concurrent_drift'
+                                if (
+                                    not readonly
+                                    and wt is None
+                                    and scope.get('scope_verified') is True
+                                    and not scope.get('scope_violations')
+                                    and round_inv.get('invocation_started') is not False
+                                    and isinstance(scope.get('changed_files'), list)
+                                    and scope['changed_files']
+                                ):
+                                    viol_set = set(scope.get('scope_violations') or ())
+                                    for cp in scope['changed_files']:
+                                        if cp not in viol_set and (not scopes or _scope_matches(cp, scopes, fold)):
+                                            cp_val = scope_after_snap.get(cp)
+                                            if cp_val is None and cp.endswith('/'):
+                                                cp_val = scope_after_snap.get(cp.rstrip('/'))
+                                            owned_claim_entries.append((
+                                                cp,
+                                                cp_val,
+                                                round_start,
+                                                round_end,
+                                            ))
+                                    if owned_claim_entries:
+                                        result['_owned_claims'] = (str(root), fold, list(owned_claim_entries))
+                                if isinstance(scope.get('changed_files'), list):
+                                    round_worker_changed = list(scope['changed_files'])
+                                    all_worker_changed.update(round_worker_changed)
+                                result.update(scope)
+                                if scope.get('scope_violations'):
+                                    result['status'] = 'scope_violation'
+                                elif not scope.get('scope_verified'):
+                                    result['status'] = 'failed'
+                                elif result['status'] == 'ok' and stream['kind'] == 'code' and not scope.get('changed_files'):
+                                    result['no_files_changed'] = True
+                                    result['no_files_changed_notice'] = '可写编码流退出码为 0 但磁盘零改动，请核查是否因门禁或前置条件停手。'
+                            round_meta = {
                                 'round': round_num,
-                                'passed': verification.returncode == 0,
-                                'verify_exit_code': verification.returncode,
-                                'verify_output_tail': verify_full[-2000:],
+                                'status': result['status'],
+                                'model': result.get('model'),
+                                'provider_session_id': round_inv_snapshot.get('provider_session_id') if isinstance(round_inv_snapshot, dict) else None,
+                                'token_usage': round_inv_snapshot.get('token_usage') if isinstance(round_inv_snapshot, dict) else None,
+                                'invocation': round_inv_snapshot,
+                                'worker_changed_files': list(round_worker_changed),
                             }
-                            # W5: 每一轮 verify_cmd 结束后均执行范围复核（防首轮失败写出越界文件在后续轮次被基准吸收）；
-                            # 同时豁免标准构建与测试缓存目录产物（build/dist/target/.pytest_cache 等），不误杀常规构建验收。
-                            verify_after_snap = {}
-                            with _host_snap_lock():
-                                post_verify_scope = _safe_changes_report(
-                                    after_worker_snap, exec_root, scopes, False,
-                                    ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
-                                    out_after=verify_after_snap,
+                            if round_exc is not None:
+                                if stream_max_rounds > 1 or stream.get('verify_cmd'):
+                                    round_history.append({
+                                        **round_meta,
+                                        'passed': False,
+                                        'verification_executed': False,
+                                        'verify_exit_code': None,
+                                        'error': str(round_exc),
+                                    })
+                                    result['rounds_used'] = round_num
+                                    result['round_history'] = list(round_history)
+                                raise round_exc
+                            if result['status'] != 'ok':
+                                if stream_max_rounds > 1 or stream.get('verify_cmd'):
+                                    round_history.append({
+                                        **round_meta,
+                                        'passed': False,
+                                        'verification_executed': False,
+                                        'verify_exit_code': None,
+                                    })
+                                    result['rounds_used'] = round_num
+                                    result['round_history'] = list(round_history)
+                                break
+                            if (
+                                stream['kind'] == 'polish'
+                                and isinstance(result.get('result'), dict)
+                                and isinstance(result['result'].get('content'), str)
+                            ):
+                                result['grounding_audit'] = _compute_polish_grounding_audit(
+                                    target, result['result']['content'], stream.get('subtask', '')
                                 )
-                            verify_end = time.monotonic()
-                            v_peers = () if wt is not None else snapshot_peers()
-                            v_peer_masked = [
-                                p for p in (post_verify_scope.get('scope_violations') or [])
-                                if v_peers and _scope_matches(p, v_peers, fold)
-                            ]
-                            for field in ('changed_files', 'scope_violations'):
-                                if v_peers and post_verify_scope[field] is not None:
-                                    post_verify_scope[field] = [
-                                        p for p in post_verify_scope[field]
-                                        if not _scope_matches(p, v_peers, fold)
-                                    ]
-                            if v_peer_masked:
-                                for mp in v_peer_masked:
-                                    mp_val = verify_after_snap.get(mp)
-                                    if mp_val is None and mp.endswith('/'):
-                                        mp_val = verify_after_snap.get(mp.rstrip('/'))
-                                    all_peer_masked_entries.append((
-                                        mp,
-                                        mp_val,
-                                        verify_start,
-                                        verify_end,
-                                    ))
-                                result['_peer_masked'] = (str(root), fold, list(all_peer_masked_entries))
-                            v_changed = post_verify_scope.get('changed_files')
-                            if isinstance(v_changed, list):
-                                all_verify_changed.update(v_changed)
-                                round_entry['verification_changed_files'] = list(v_changed)
-                            if not post_verify_scope.get('scope_verified', True):
-                                result['scope_verified'] = False
-                                result['scope_check'] = 'post_verify_snapshot'
-                                if post_verify_scope.get('scope_error'):
-                                    result['scope_error'] = post_verify_scope['scope_error']
-                                round_entry['passed'] = False
+                            if not readonly and stream.get('verify_cmd'):
+                                verify_env = _build_verify_env(verify_env_base)
+                                with _host_snap_lock():
+                                    after_worker_snap = snapshot_files(
+                                        exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                                        fast_stat=stream_fast_stat,
+                                    )
+                                verify_start = time.monotonic()
+                                verify_exc = None
+                                verification = None
+                                try:
+                                    verification = run_process(
+                                        stream['verify_cmd'], exec_root, timeout_sec=stream['timeout'],
+                                        shell=True, env=verify_env, check=False,
+                                    )
+                                except Exception as _v_exc:
+                                    verify_exc = _v_exc
+                                if verify_exc is None and verification is not None:
+                                    verify_full = ((verification.stdout or '') + '\n' + (verification.stderr or '')).strip()
+                                    v_exit_code = verification.returncode
+                                    v_passed = v_exit_code == 0
+                                    verify_started = True
+                                else:
+                                    v_details = getattr(verify_exc, 'details', {}) or {}
+                                    v_out = getattr(verify_exc, '_raw_partial_stdout', None)
+                                    if v_out is None:
+                                        v_out = v_details.get('partial_stdout', '')
+                                    v_err = getattr(verify_exc, '_raw_partial_stderr', None)
+                                    if v_err is None:
+                                        v_err = v_details.get('partial_stderr', '')
+                                    verify_full = '\n'.join(p for p in (str(v_out or '').strip(), str(v_err or '').strip(), str(verify_exc)) if p).strip()
+                                    v_exit_code = v_details.get('returncode')
+                                    v_passed = False
+                                    verify_started = bool(v_details.get('process_started'))
+                                result['verification_executed'] = verify_started
+                                result['verify_exit_code'] = v_exit_code
+                                result['verify_output_tail'] = verify_full[-2000:]
+                                result['rounds_used'] = round_num
+                                round_entry = {
+                                    **round_meta,
+                                    'passed': v_passed,
+                                    'verification_executed': verify_started,
+                                    'verify_exit_code': v_exit_code,
+                                    'verify_output_tail': verify_full[-2000:],
+                                    'status': (
+                                        'ok' if v_passed
+                                        else (getattr(verify_exc, 'status', 'failed') if verify_exc is not None else 'verification_failed')
+                                    ),
+                                }
+                                if verify_exc is not None:
+                                    round_entry['error'] = str(verify_exc)
+                                # W5: 每一轮 verify_cmd 结束后（含异常路径）均执行范围复核（防首轮失败或超时写出越界文件）；
+                                # 同时豁免标准构建与测试缓存目录产物（build/dist/target/.pytest_cache 等），不误杀常规构建验收。
+                                verify_after_snap = {}
+                                with _host_snap_lock():
+                                    post_verify_scope = _safe_changes_report(
+                                        after_worker_snap, exec_root, scopes, False,
+                                        ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                                        out_after=verify_after_snap,
+                                    )
+                                if verify_after_snap:
+                                    latest_exec_snap = verify_after_snap
+                                verify_end = time.monotonic()
+                                v_peers = () if wt is not None else snapshot_peers()
+                                v_peer_masked = [
+                                    p for p in (post_verify_scope.get('scope_violations') or [])
+                                    if v_peers and _scope_matches(p, v_peers, fold)
+                                ]
+                                for field in ('changed_files', 'scope_violations'):
+                                    if v_peers and post_verify_scope[field] is not None:
+                                        post_verify_scope[field] = [
+                                            p for p in post_verify_scope[field]
+                                            if not _scope_matches(p, v_peers, fold)
+                                        ]
+                                if v_peer_masked:
+                                    for mp in v_peer_masked:
+                                        mp_val = verify_after_snap.get(mp)
+                                        if mp_val is None and mp.endswith('/'):
+                                            mp_val = verify_after_snap.get(mp.rstrip('/'))
+                                        all_peer_masked_entries.append((
+                                            mp,
+                                            mp_val,
+                                            verify_start,
+                                            verify_end,
+                                        ))
+                                    result['_peer_masked'] = (str(root), fold, list(all_peer_masked_entries))
+                                v_changed = post_verify_scope.get('changed_files')
+                                if isinstance(v_changed, list):
+                                    all_verify_changed.update(v_changed)
+                                    round_entry['verification_changed_files'] = list(v_changed)
+                                if not post_verify_scope.get('scope_verified', True):
+                                    result['scope_verified'] = False
+                                    result['scope_check'] = 'post_verify_snapshot'
+                                    result['changed_files'] = None
+                                    if post_verify_scope.get('scope_error'):
+                                        result['scope_error'] = post_verify_scope['scope_error']
+                                    round_entry['passed'] = False
+                                    round_entry['status'] = 'failed'
+                                    round_history.append(round_entry)
+                                    result['status'] = 'failed'
+                                    break
+                                v_viols = [
+                                    p for p in (post_verify_scope.get('scope_violations') or ())
+                                    if not _is_verify_build_artifact(
+                                        p, initial_keys=stream_initial_keys, negative=negative, fold=fold,
+                                    )
+                                ]
+                                if v_viols:
+                                    result['verification_scope_violations'] = sorted(
+                                        set(result.get('verification_scope_violations') or ()) | set(v_viols)
+                                    )
+                                    result['scope_violations'] = sorted(
+                                        set(result.get('scope_violations') or ()) | set(v_viols)
+                                    )
+                                    result['changed_files'] = sorted(
+                                        set(result.get('changed_files') or ()) | set(v_viols)
+                                    )
+                                    result['scope_check'] = 'post_verify_snapshot'
+                                    round_entry['passed'] = False
+                                    round_entry['status'] = 'scope_violation'
+                                    round_entry['verification_scope_violations'] = v_viols
+                                    round_history.append(round_entry)
+                                    result['status'] = 'scope_violation'
+                                    break
+                                if verify_exc is not None:
+                                    round_history.append(round_entry)
+                                    v_status = getattr(verify_exc, 'status', 'failed')
+                                    v_det = {
+                                        k: v for k, v in (getattr(verify_exc, 'details', {}) or {}).items()
+                                        if k not in ('status', 'changed_files', 'scope_verified', 'scope_violations', 'returncode')
+                                    }
+                                    result['status'] = v_status
+                                    result.update(error=str(verify_exc), **v_det)
+                                    break
                                 round_history.append(round_entry)
-                                result['status'] = 'failed'
+                                if v_passed:
+                                    result['status'] = 'ok'
+                                    break
+                                result['status'] = 'verification_failed'
+                                last_verify_error = verify_full
+                            else:
                                 break
-                            v_viols = [
-                                p for p in (post_verify_scope.get('scope_violations') or ())
-                                if not _is_verify_build_artifact(
-                                    p, initial_keys=stream_initial_keys, negative=negative, fold=fold,
-                                )
-                            ]
-                            if v_viols:
-                                result['verification_scope_violations'] = sorted(
-                                    set(result.get('verification_scope_violations') or ()) | set(v_viols)
-                                )
-                                result['scope_violations'] = sorted(
-                                    set(result.get('scope_violations') or ()) | set(v_viols)
-                                )
-                                result['changed_files'] = sorted(
-                                    set(result.get('changed_files') or ()) | set(v_viols)
-                                )
-                                result['scope_check'] = 'post_verify_snapshot'
-                                round_entry['passed'] = False
-                                round_entry['verification_scope_violations'] = v_viols
-                                round_history.append(round_entry)
-                                result['status'] = 'scope_violation'
-                                break
-                            round_history.append(round_entry)
-                            if verification.returncode == 0:
-                                result['status'] = 'ok'
-                                break
-                            result['status'] = 'verification_failed'
-                            last_verify_error = verify_full
-                        else:
-                            break
-                    if stream_max_rounds > 1 and round_history:
-                        result['round_history'] = round_history
-                    if all_verify_changed:
-                        result['verification_changed_files'] = sorted(all_verify_changed)
+                    finally:
+                        if stream_max_rounds > 1 and round_history:
+                            result['round_history'] = list(round_history)
+                        if all_verify_changed:
+                            result['verification_changed_files'] = sorted(all_verify_changed)
+                        _settle_multi_round_net_changes()
                     if wt is not None:
                         if (
                             result['status'] == 'ok'
                             and result.get('scope_verified')
                             and not result.get('scope_violations')
                         ):
-                            commit_paths = sorted(all_worker_changed) if stream.get('verify_cmd') else None
+                            commit_paths = net_worker_changed if stream.get('verify_cmd') else None
                             commit_t0 = time.monotonic()
                             commit_res = worktree.commit_isolated_changes(
                                 wt, scopes, allowed_paths=commit_paths,
@@ -3959,6 +4281,9 @@ def cmd_batch(args):
                                 result['isolated_worktree_committed'] = True
                                 result['committed_files'] = committed_files
                                 result['changed_files'] = list(committed_files)
+                                if not committed_files and stream.get('verify_cmd'):
+                                    result['no_files_changed'] = True
+                                    result.setdefault('no_files_changed_notice', '可写门禁流验收通过但起止净改动为空。')
                                 # 混合波次中将成功原子回写到宿主仓的授权路径登记入 _owned_claims，避免同波次共享目录流误背 scope_violation
                                 commit_snaps = commit_res.get('committed_snapshots') or {}
                                 wt_claim_entries = []
@@ -3984,17 +4309,33 @@ def cmd_batch(args):
                                 )
                                 result['scope_violations'] = viols
                                 result['status'] = 'scope_violation' if viols else 'failed'
-                                _mark_uncommitted_worktree_changes(result)
+                                _mark_uncommitted_worktree_changes(
+                                    result,
+                                    iso_changes=sorted(all_worker_changed | set(result.get('changed_files') or ())),
+                                )
                         else:
-                            _mark_uncommitted_worktree_changes(result)
+                            _mark_uncommitted_worktree_changes(
+                                result,
+                                iso_changes=sorted(all_worker_changed | set(result.get('changed_files') or ())),
+                            )
         except Exception as exc:
             status = getattr(exc, 'status', 'failed')
             details = getattr(exc, 'details', {})
-            if result.get('isolated_worktree') and result.get('isolated_worktree_committed') is not True:
-                _mark_uncommitted_worktree_changes(result)
             if result['status'] != 'scope_violation':
                 result['status'] = status
             result.update(error=str(exc), **details)
+            if result.get('isolated_worktree') and result.get('isolated_worktree_committed') is not True:
+                rb_failed = (
+                    details.get('rollback_ok') is False
+                    or bool(details.get('rollback_errors'))
+                    or details.get('host_changes_unverified') is True
+                )
+                _mark_uncommitted_worktree_changes(
+                    result,
+                    iso_changes=sorted(all_worker_changed | set(result.get('changed_files') or ())),
+                    rollback_failed=rb_failed,
+                    host_residual_changes=details.get('host_residual_changes'),
+                )
             if status == 'quota_exhausted':
                 with lock:
                     blocked.add(prefix)
@@ -4358,6 +4699,8 @@ def cmd_followup(args):
         extra_followup_kw['file_line_ranges'] = prev_line_ranges
     if followup_ref_files:
         extra_followup_kw['ref_files'] = followup_ref_files
+    if not readonly:
+        extra_followup_kw['soft_timeout_wrapup'] = False
     try:
         payload['result'] = invoke_engine(engine, root, prompt, backends, followup_schema, readonly, args.timeout,
                                           previous.get('agent_type') or default_agent, prev_files,
