@@ -121,6 +121,8 @@ def _default_compaction_state(conversation_id: str) -> Dict[str, Any]:
         "transcriptImageAttemptSizes": {},
         "hostBannerStep": -1,
         "latestStepIndex": -1,
+        "latestContextTokens": 0,
+        "latestContextStep": -1,
         "latestUserStepIndex": -1,
         "latestUserInputHash": "",
         "latestUserInputPreview": "",
@@ -157,6 +159,7 @@ def _load_compaction_state(state_file: Path, conversation_id: str) -> Dict[str, 
                 if type(merged[key]) is not type(default[key]):
                     raise ValueError(f"字段 {key} 格式错误")
             if (merged["scannedByteOffset"] < 0
+                    or merged["latestContextTokens"] < 0
                     or any(type(value) is not int or value < 0 for value in merged["checkpointSteps"])
                     or any(type(value) is not int or value < 0
                            for key in ("transcriptImageSizes", "transcriptImageAttemptSizes")
@@ -414,6 +417,8 @@ def _scan_transcript_incrementally(
     img_result_count = int(state.get("transcriptImageResultCount", 0))
     host_banner_step = int(state.get("hostBannerStep", -1))
     latest_step = max(int(state.get("latestStepIndex", -1)), latest_scanned_step)
+    latest_ctx_tokens = max(0, int(state.get("latestContextTokens", 0)))
+    latest_ctx_step = int(state.get("latestContextStep", -1))
 
     max_tracked_images = int(_resolve_loader_policy("antigravity")["max_tracked_images"])
 
@@ -468,6 +473,23 @@ def _scan_transcript_incrementally(
             if pending_manual_compact:
                 manual_cp_seen.add(cp_num)
                 pending_manual_compact = False
+            if cp_num > latest_ctx_step:
+                latest_ctx_tokens = 0
+                latest_ctx_step = cp_num
+
+        if s_type == "PLANNER_RESPONSE":
+            raw_in = step.get("input_tokens")
+            raw_cache = step.get("cache_read_tokens")
+            in_tok = raw_in if (type(raw_in) is int and raw_in >= 0) else 0
+            cache_tok = raw_cache if (type(raw_cache) is int and raw_cache >= 0) else 0
+            ctx_tok = in_tok + cache_tok
+            if ctx_tok > 0:
+                if type(step_idx) is int:
+                    if step_idx >= latest_ctx_step:
+                        latest_ctx_tokens = ctx_tok
+                        latest_ctx_step = step_idx
+                else:
+                    latest_ctx_tokens = ctx_tok
 
         if s_type == "USER_INPUT" or s_source == "USER_EXPLICIT":
             has_user = True
@@ -547,6 +569,8 @@ def _scan_transcript_incrementally(
     state["transcriptImageAttemptSizes"] = attempt_sizes
     state["hostBannerStep"] = host_banner_step
     state["latestStepIndex"] = latest_step
+    state["latestContextTokens"] = latest_ctx_tokens
+    state["latestContextStep"] = latest_ctx_step
     _reconcile_agy_controls(transcript_path, state, parsed_steps)
     state["updatedAt"] = get_current_iso_time()
     return True

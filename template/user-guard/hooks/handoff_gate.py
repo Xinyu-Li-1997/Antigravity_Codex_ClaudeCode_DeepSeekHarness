@@ -62,6 +62,11 @@ ADVISORY_THRASH_AVG_INTERVAL = 90.0
 ADVISORY_MEDIA_STEPS = 60
 ADVISORY_IMAGE_CALLS = 35
 ADVISORY_IMAGE_BYTES = 50 * 1024 * 1024
+# 无自动压缩时的长会话步数与上下文 Token 温控提醒（仅进入 Stage-1 advisory，绝不触发 drain/freeze）
+ADVISORY_NO_COMPACT_STEPS = 200
+ADVISORY_NO_COMPACT_STEP_BUCKET = 100
+ADVISORY_CONTEXT_TOKENS = 180_000
+ADVISORY_CONTEXT_TOKEN_BUCKET = 60_000
 
 DRAIN_CP_THRESHOLD = 5
 DRAIN_THRASH_MIN_CP = 4
@@ -378,6 +383,8 @@ def default_gate_state(conversation_id: str) -> Dict[str, Any]:
         "stopGateBlockedTurnKeys": [],
         "lastAdvisoryCp": -1,
         "lastAdvisoryImageMilestone": 0,
+        "lastAdvisoryStepBucket": 0,
+        "lastAdvisoryTokenBucket": 0,
         "lastAdvisoryTriggers": [],
         "updatedAt": user_words.current_iso_time(),
     }
@@ -403,7 +410,8 @@ def load_gate_state(state_dir: Path, conversation_id: str) -> Dict[str, Any]:
         merged["gateSchemaVersion"] = int(raw.get("gateSchemaVersion", 1))
         for key in ("triggers", "handoffFileBaselines", "imageReads", "stopGateBlockedTurnKeys",
                     "lastAdvisoryTriggers", "drainInvocationsRemaining", "drainActionsRemaining",
-                    "imageReadCallCount", "overrideUntilCheckpoint", "overrideUntilStep", "bannerTriggerHostStep"):
+                    "imageReadCallCount", "overrideUntilCheckpoint", "overrideUntilStep", "bannerTriggerHostStep",
+                    "lastAdvisoryStepBucket", "lastAdvisoryTokenBucket"):
             if type(merged[key]) is not type(default[key]):
                 raise ValueError(f"门禁状态字段 {key} 格式错误")
         if merged["phase"] not in ("normal", "advisory", "drain", "freeze", "overridden"):
@@ -412,6 +420,7 @@ def load_gate_state(state_dir: Path, conversation_id: str) -> Dict[str, Any]:
                 for item in merged[key])
                 or any(type(value) is not int or value < 0 for value in merged["imageReads"].values())
                 or merged["drainInvocationsRemaining"] < 0 or merged["drainActionsRemaining"] < 0
+                or merged["lastAdvisoryStepBucket"] < 0 or merged["lastAdvisoryTokenBucket"] < 0
                 or type(merged["isGoalActive"]) is not bool):
             raise ValueError("门禁状态含无效预算或遥测记录")
         return merged
@@ -1352,6 +1361,14 @@ def _merge_telemetry(
         int(compaction_state.get("latestStepIndex", -1)),
         cp_steps[-1] if cp_steps else -1,
     )
+    all_cp_steps = sorted({int(x) for x in cp_steps_raw if isinstance(x, int) and x >= 0})
+    last_any_cp = all_cp_steps[-1] if all_cp_steps else -1
+    if last_any_cp >= 0 and latest_step >= last_any_cp:
+        steps_since_last_cp = latest_step - last_any_cp
+    else:
+        steps_since_last_cp = latest_step if latest_step >= 0 else 0
+    raw_ctx_tokens = compaction_state.get("latestContextTokens", 0)
+    latest_ctx_tokens = raw_ctx_tokens if (type(raw_ctx_tokens) is int and raw_ctx_tokens > 0) else 0
     u_step = int(compaction_state.get("latestUserStepIndex", -1))
     turn_cp_count = sum(1 for s in cp_steps if u_step >= 0 and s > u_step)
     turn_step_span = (latest_step - u_step) if (u_step >= 0 and latest_step > u_step) else 0
@@ -1372,6 +1389,8 @@ def _merge_telemetry(
         "recordedImageBytes": sum(v for v in recorded_imgs.values() if isinstance(v, int) and v >= 0),
         "totalImageBytes": total_image_bytes,
         "latestStep": latest_step,
+        "stepsSinceLastCompact": steps_since_last_cp,
+        "latestContextTokens": latest_ctx_tokens,
         "latestUserInputHash": str(compaction_state.get("latestUserInputHash") or ""),
         "latestUserInputPreview": str(compaction_state.get("latestUserInputPreview") or ""),
         "latestUserHandoffIntent": compaction_state.get("latestUserHandoffIntent"),
@@ -1396,7 +1415,9 @@ def _evaluate_triggers(tel: Dict[str, Any], user_text: str) -> Tuple[List[str], 
     media_steps = tel["mediaStepCount"]
     img_calls = tel["imageCallCount"]
     img_bytes = tel["totalImageBytes"]
-    latest_step = tel["latestStep"]
+    latest_step = int(tel.get("latestStep", -1) or -1)
+    ctx_tokens = int(tel.get("latestContextTokens", 0) or 0)
+    no_compact_steps = int(tel.get("stepsSinceLastCompact", latest_step) or 0)
 
     # Stage 1 (零阻断温控预警)
     if cp_count >= ADVISORY_CP_THRESHOLD:
@@ -1409,6 +1430,11 @@ def _evaluate_triggers(tel: Dict[str, Any], user_text: str) -> Tuple[List[str], 
         advisory_hits.append("media_warning")
     if img_bytes >= ADVISORY_IMAGE_BYTES:
         advisory_hits.append("image_bytes_warning")
+    if cp_count == 0 and (
+        no_compact_steps >= ADVISORY_NO_COMPACT_STEPS
+        or ctx_tokens >= ADVISORY_CONTEXT_TOKENS
+    ):
+        advisory_hits.append("long_session_no_compact")
 
     # Stage 2 (强收口硬门禁)
     user_report = tel.get("latestUserBannerReport")
@@ -1450,17 +1476,30 @@ def _format_telemetry_brief(tel: Dict[str, Any]) -> str:
     mb_tp = tel["transcriptBytes"] / (1024 * 1024)
     mb_img = tel["totalImageBytes"] / (1024 * 1024)
     avg_txt = f"{tel['recentAvgInterval']:.0f}" if tel["recentAvgInterval"] is not None else "N/A"
-    return (
+    base = (
         f"压缩={tel['cpCount']}次, 近期均值间隔={avg_txt}步, "
         f"transcript={mb_tp:.2f}MB，读图尝试={tel['imageAttemptCount']}次，"
         f"轨迹图片结果={tel['imageResultCount']}步，图片文件估算={mb_img:.1f}MB"
     )
+    latest_step = int(tel.get("latestStep", -1) or -1)
+    ctx_tokens = int(tel.get("latestContextTokens", 0) or 0)
+    extra_bits: List[str] = []
+    if latest_step >= 0:
+        extra_bits.append(f"当前步数={latest_step}")
+    if ctx_tokens > 0:
+        extra_bits.append(f"最近上下文={ctx_tokens // 1000}k tokens")
+    if extra_bits:
+        return base + "，" + "，".join(extra_bits)
+    return base
 
 
 def _build_advisory_message(tel: Dict[str, Any], triggers: List[str]) -> str:
-    extra = ""
+    extras: List[str] = []
     if "media_warning" in triggers or "image_bytes_warning" in triggers:
-        extra = "；检测到批量读图偏高，请改用已提取文本/脚本核对，避免无谓大图耗尽上下文。"
+        extras.append("检测到批量读图偏高，请改用已提取文本/脚本核对，避免无谓大图耗尽上下文")
+    if "long_session_no_compact" in triggers:
+        extras.append("未发生自动压缩但步数或上下文已偏高，切勿中断在途子代理，请在当前阶段边界整理交接并手动 `/compact` 或开新会话")
+    extra = ("；" + "；".join(extras) + "。") if extras else ""
     return (
         f"【长会话提醒 · Stage-1 advisory】当前会话达到启发式收口预警阈值（{_format_telemetry_brief(tel)}）。"
         f"建议在完成本原子单元并提交本地 Git 后适时整理交接{extra}"
@@ -1663,11 +1702,26 @@ def _refresh_phase_from_telemetry(
         )
         return True
 
-    if effective_advisory_hits and prev_phase == "advisory":
-        for tr in effective_advisory_hits:
-            if tr not in gate_state["triggers"]:
-                gate_state["triggers"].append(tr)
-                changed = True
+    if prev_phase == "advisory":
+        if (
+            "long_session_no_compact" in (gate_state.get("triggers") or [])
+            and "long_session_no_compact" not in effective_advisory_hits
+        ):
+            gate_state["triggers"] = [tr for tr in gate_state["triggers"] if tr != "long_session_no_compact"]
+            gate_state["lastAdvisoryTriggers"] = [
+                tr for tr in (gate_state.get("lastAdvisoryTriggers") or []) if tr != "long_session_no_compact"
+            ]
+            gate_state["lastAdvisoryStepBucket"] = 0
+            gate_state["lastAdvisoryTokenBucket"] = 0
+            changed = True
+            if not gate_state["triggers"] and not effective_advisory_hits:
+                gate_state["phase"] = "normal"
+                return True
+        if effective_advisory_hits:
+            for tr in effective_advisory_hits:
+                if tr not in gate_state["triggers"]:
+                    gate_state["triggers"].append(tr)
+                    changed = True
 
     return changed
 
@@ -1708,13 +1762,26 @@ def evaluate_pre_invocation_locked(
         img_milestone = int(tel["imageCallCount"]) // 25
         curr_triggers = list(gate_state.get("triggers") or [])
         prev_adv_triggers = set(gate_state.get("lastAdvisoryTriggers") or [])
+        step_bucket = 0
+        tok_bucket = 0
+        if cp_now == 0 and "long_session_no_compact" in curr_triggers:
+            no_compact_steps_now = int(tel.get("stepsSinceLastCompact", tel.get("latestStep", -1)) or -1)
+            ctx_tokens_now = int(tel.get("latestContextTokens", 0) or 0)
+            if no_compact_steps_now >= ADVISORY_NO_COMPACT_STEPS and ADVISORY_NO_COMPACT_STEP_BUCKET > 0:
+                step_bucket = no_compact_steps_now // ADVISORY_NO_COMPACT_STEP_BUCKET
+            if ctx_tokens_now >= ADVISORY_CONTEXT_TOKENS and ADVISORY_CONTEXT_TOKEN_BUCKET > 0:
+                tok_bucket = ctx_tokens_now // ADVISORY_CONTEXT_TOKEN_BUCKET
         if (
             cp_now > int(gate_state.get("lastAdvisoryCp", -1))
             or img_milestone > int(gate_state.get("lastAdvisoryImageMilestone", 0))
+            or step_bucket > int(gate_state.get("lastAdvisoryStepBucket", 0))
+            or tok_bucket > int(gate_state.get("lastAdvisoryTokenBucket", 0))
             or bool(set(curr_triggers) - prev_adv_triggers)
         ):
             gate_state["lastAdvisoryCp"] = cp_now
             gate_state["lastAdvisoryImageMilestone"] = img_milestone
+            gate_state["lastAdvisoryStepBucket"] = max(int(gate_state.get("lastAdvisoryStepBucket", 0)), step_bucket)
+            gate_state["lastAdvisoryTokenBucket"] = max(int(gate_state.get("lastAdvisoryTokenBucket", 0)), tok_bucket)
             gate_state["lastAdvisoryTriggers"] = curr_triggers
             advisory_notice = _build_advisory_message(tel, curr_triggers)
             changed = True

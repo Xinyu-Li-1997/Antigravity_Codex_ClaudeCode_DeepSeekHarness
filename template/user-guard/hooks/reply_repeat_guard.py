@@ -44,6 +44,10 @@ CORE_SIMILARITY_THRESHOLD = 0.75
 CONSECUTIVE_WAIT_LIMIT = 3
 EVIDENCE_GATE_MODE = "advisory"
 NATIVE_BILL_GATE_MODE = "advisory"
+TRAILING_NEWLINES_ADVISORY_MIN = 8
+TRAILING_NEWLINES_SEVERE_MIN = 16
+TRAILING_NEWLINES_EXTREME_MIN = 40
+DEGENERATION_SESSION_BLOCK_LIMIT = 3
 
 _REPEAT_BUILTINS: Dict[str, Any] = {
     "MAX_SHORT_REPLY_CHARS": MAX_SHORT_REPLY_CHARS,
@@ -1353,6 +1357,227 @@ def are_replies_homogeneous(prev_norm: str, curr_norm: str) -> bool:
     if core_prev and core_curr:
         return difflib.SequenceMatcher(None, core_prev, core_curr).ratio() >= CORE_SIMILARITY_THRESHOLD
     return False
+
+
+# ④.5 可见正文输出退化检测（尾随/末段空行失控与内部思考/自检通道泄露）
+
+_THOUGHT_LEAK_CHANNEL_RE = re.compile(
+    r"(?:"
+    r"why\s+did\s+my\s+thought\s+slip|"
+    r"thought\s+slip(?:ped)?\s+out|"
+    r"didn['’]t\s+close\s+(?:my\s+)?thought|"
+    r"i(?:'m|’m|\s+am)\s+inside\s+<?thought>?|"
+    r"emitted\s+it\s+in\s+(?:the\s+)?output\s+(?:channel|again)|"
+    r"already\s+wrote\b.{0,48}\bin\s+the\s+output\s+channel|"
+    r"in\s+the\s+output\s+channel\s+and\s+then\s+kept\s+typing|"
+    r"</thought>"
+    r")",
+    re.IGNORECASE,
+)
+_THOUGHT_SELFCHECK_PREFIX_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?失[误誤]\s*(?:check|检查|檢查)?\s*(?:[:：\-—→>？?]|$)",
+    re.IGNORECASE,
+)
+_THOUGHT_SELFCHECK_PANIC_RE = re.compile(
+    r"(?:"
+    r"wait\s+a\s+second|"
+    r"stop\s+immediately|"
+    r"zero\s+stray\s+(?:lines|text)|"
+    r"clean\s+output\s+(?:ready|only)|"
+    r"just\s+clean\s+chinese\s+text|"
+    r"delete\s+that\s+before\s+typing|"
+    r"never\s+put\s+that\s+in\s+output|"
+    r"no\s+more\s+tokens|"
+    r"inside\s+<?thought>?|"
+    r"output\s+channel|"
+    r"\bno\s*!"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _measure_unquoted_blank_runs(text: str) -> Tuple[int, int]:
+    """统计原始可见正文的真实尾随换行数与围栏代码块之外的最大连续换行数。"""
+    if not text:
+        return 0, 0
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    true_trailing_nl = len(norm) - len(norm.rstrip("\n"))
+    max_blank_nl = true_trailing_nl
+    fence = ""
+    blank_lines = 0
+    saw_content = False
+    for line in norm.split("\n"):
+        match = user_words.MARKDOWN_FENCE_RE.match(line)
+        if fence:
+            if match and match[1][0] == fence[0] and len(match[1]) >= len(fence) and not match[2].strip():
+                fence = ""
+                saw_content = True
+            blank_lines = 0
+            continue
+        if match:
+            if blank_lines > 0:
+                gap_nl = blank_lines + (1 if saw_content else 0)
+                if gap_nl > max_blank_nl:
+                    max_blank_nl = gap_nl
+            fence = match[1]
+            blank_lines = 0
+            continue
+        if not line.strip():
+            blank_lines += 1
+            if blank_lines > max_blank_nl:
+                max_blank_nl = blank_lines
+        else:
+            if blank_lines > 0:
+                gap_nl = blank_lines + (1 if saw_content else 0)
+                if gap_nl > max_blank_nl:
+                    max_blank_nl = gap_nl
+            blank_lines = 0
+            saw_content = True
+    return true_trailing_nl, max_blank_nl
+
+
+def _detect_visible_thought_leak(text: str) -> Optional[str]:
+    """检测剥离围栏代码、引用块与行内代码后，可见正文中是否混入内部思考/自检通道泄露。"""
+    if not text:
+        return None
+    unquoted = [_strip_inline_code_spans(line) for line in user_words.markdown_unquoted_lines(text)]
+    for idx, line in enumerate(unquoted):
+        seg = line.strip()
+        if not seg:
+            continue
+        if _THOUGHT_LEAK_CHANNEL_RE.search(seg):
+            return "thought_channel_leak"
+        if _THOUGHT_SELFCHECK_PREFIX_RE.match(seg):
+            window = seg
+            if idx + 1 < len(unquoted) and unquoted[idx + 1].strip():
+                window = seg + " " + unquoted[idx + 1].strip()
+            if _THOUGHT_SELFCHECK_PANIC_RE.search(window):
+                return "thought_selfcheck_leak"
+    return None
+
+
+def inspect_output_degeneration(text: str) -> Dict[str, Any]:
+    """在任何 strip/归一化前检查可见正文的尾随空行失控与思考通道泄露。"""
+    true_trailing_nl, max_blank_nl = _measure_unquoted_blank_runs(text)
+    leak_kind = _detect_visible_thought_leak(text)
+    blank_severity = "none"
+    if max_blank_nl >= TRAILING_NEWLINES_EXTREME_MIN:
+        blank_severity = "extreme"
+    elif max_blank_nl >= TRAILING_NEWLINES_SEVERE_MIN:
+        blank_severity = "severe"
+    elif max_blank_nl >= TRAILING_NEWLINES_ADVISORY_MIN:
+        blank_severity = "advisory"
+    return {
+        "true_trailing_nl": true_trailing_nl,
+        "max_blank_nl": max_blank_nl,
+        "blank_severity": blank_severity,
+        "leak_kind": leak_kind,
+    }
+
+
+def _build_degeneration_block_reason() -> str:
+    return (
+        "【user-guard 输出退化守卫】检测到上一条可见正文末尾混入异常连续空行或内部自检/思考片段。"
+        "请仅重新输出面向用户的简洁干净正文并立即结束，不要在句末追加多余空行，也不要复述、引用或解释本提醒。"
+    )
+
+
+def _check_output_degeneration_locked(
+    payload: Dict[str, Any],
+    reply: str,
+    state_file: Path,
+    state: Dict[str, Any],
+    record: Dict[str, Any],
+    state_dir: Path,
+    logs_dir: Optional[Path],
+    sid: str,
+    turn_key: str,
+    step_idx: Optional[int],
+    decision: str,
+    *,
+    client: str,
+    message_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    """对可见正文的尾随空行失控与思考通道泄露执行软告警与受上限约束的硬阻断。"""
+    diag = inspect_output_degeneration(reply)
+    leak_kind = diag["leak_kind"]
+    blank_sev = diag["blank_severity"]
+    max_blank = int(diag["max_blank_nl"])
+    if not leak_kind and blank_sev == "none":
+        return None
+
+    prev_severe_hits = int(record.get("severeBlankLineHits", 0))
+    new_severe_hits = prev_severe_hits + 1 if blank_sev in ("severe", "extreme") else prev_severe_hits
+    blocked_sigs: List[str] = record.setdefault("blockedSignatures", [])
+    session_blocks = int(state.get("degenerationBlockCount", 0))
+
+    should_block = bool(
+        leak_kind
+        or blank_sev == "extreme"
+        or (blank_sev == "severe" and new_severe_hits >= 2)
+    )
+    can_block = (
+        should_block
+        and "degen:turn" not in blocked_sigs
+        and session_blocks < DEGENERATION_SESSION_BLOCK_LIMIT
+        and not _heavy_report_blocked(state_dir, sid, turn_key, payload)
+    )
+
+    candidate_state = copy.deepcopy(state)
+    cand_rec = candidate_state["turns"][turn_key]
+    cand_rec["severeBlankLineHits"] = new_severe_hits
+    if can_block:
+        cand_rec["lastStepIndex"] = step_idx
+        if client != "antigravity":
+            cand_rec["lastMessageId"] = message_id
+        cand_rec.setdefault("blockedSignatures", []).append("degen:turn")
+        candidate_state["degenerationBlockCount"] = session_blocks + 1
+    _save_repeat_state(state_file, candidate_state, sid)
+    record["severeBlankLineHits"] = new_severe_hits
+    if can_block:
+        record["lastStepIndex"] = step_idx
+        if client != "antigravity":
+            record["lastMessageId"] = message_id
+        blocked_sigs.append("degen:turn")
+        state["degenerationBlockCount"] = session_blocks + 1
+
+    kind_label = leak_kind or f"blank_lines_{blank_sev}"
+    try:
+        if can_block:
+            if logs_dir is not None and client != "antigravity":
+                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                    "event": "Stop:output_degeneration", "client": client, "session_id": sid,
+                    "turn_key": turn_key, "kind": kind_label, "max_blank_nl": max_blank,
+                })
+            else:
+                log_event(
+                    "Stop:reply_repeat_guard",
+                    sid,
+                    f"BLOCKED output degeneration ({kind_label}, max_blank_nl={max_blank}) in {turn_key}",
+                )
+        else:
+            if logs_dir is not None and client != "antigravity":
+                user_words.append_jsonl_log(logs_dir / "lifecycle.log", {
+                    "event": "Stop:advisory:output_degeneration", "client": client, "session_id": sid,
+                    "turn_key": turn_key, "kind": kind_label, "max_blank_nl": max_blank,
+                    "severe_hits": new_severe_hits, "session_blocks": session_blocks,
+                })
+            else:
+                log_event(
+                    "Stop:advisory:output_degeneration",
+                    sid,
+                    f"OBSERVED output degeneration ({kind_label}, max_blank_nl={max_blank}, "
+                    f"severe_hits={new_severe_hits}, session_blocks={session_blocks}) in {turn_key}",
+                )
+    except OSError:
+        pass
+
+    if can_block:
+        return {
+            "decision": decision,
+            "reason": _build_degeneration_block_reason(),
+        }
+    return None
 
 
 # ⑤ Stop 交接终审与每回合一次的防重复提醒
@@ -3433,6 +3658,23 @@ def _run_deterministic_repeat_and_ticket_guards_locked(
             message_id and message_id == record.get("lastMessageId")
         ):
             return allow_resp
+
+    if degen_block := _check_output_degeneration_locked(
+        payload,
+        reply,
+        state_file,
+        state,
+        record,
+        state_dir,
+        logs_dir,
+        sid,
+        turn_key,
+        step_idx,
+        decision,
+        client=client,
+        message_id=message_id,
+    ):
+        return degen_block
 
     if ticket_block := _check_repeated_pending_ticket_locked(
         reply,

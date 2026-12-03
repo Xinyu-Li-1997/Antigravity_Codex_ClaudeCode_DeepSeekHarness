@@ -9445,6 +9445,77 @@ else:
             harness._run_agy_usage(interop_info)
         self.assertEqual(captured_cmd, [['C:\\agy.exe', 'usage', '--json']])
 
+    def test_heterogeneous_multi_stream_spec_preserves_engines_under_global_user_prompt(self):
+        """2C/2D 回归：多流异构显式 --spec-file 不被全局 --user-prompt 首个后端抢占，单流/同质流 P0 点名仍生效。"""
+        engines = self.four_backends()
+        codex_slug = engines['codex']['models'][0]['slug']
+        dsh_slug = engines['dsh']['models'][-1]['slug']
+        target = self.root / 'demo_multi.py'
+        target.write_text('x = 1\n', encoding='utf-8')
+        plans = self.root / 'multi_stream_plans'
+
+        # 1) 多流异构显式引擎（codex + dsh）配合含首个后端词的全局 --user-prompt，两流均保持各自显式引擎
+        spec_file = self.root / 'hetero_spec.json'
+        spec_file.write_text(json.dumps([
+            {'stream_id': 'S1', 'engine': f'codex:{codex_slug}', 'tier': 'max', 'kind': 'review', 'subtask': '审查日志与源码'},
+            {'stream_id': 'S2', 'engine': f'dsh:{dsh_slug}', 'tier': 'max', 'kind': 'review', 'subtask': '独立审查根因'},
+        ]), encoding='utf-8')
+        with patch.object(harness, '_args_backends', return_value=engines):
+            code, view = self.capture(
+                harness.cmd_plan,
+                self.args('plan', '--caller', 'antigravity', '--target', str(target),
+                          '--spec-file', str(spec_file), '--user-prompt', '用codex旗舰和ds4.1f深度审查一下',
+                          '--plan-dir', str(plans)),
+            )
+        self.assertEqual(code, 0)
+        by_id = {s['stream_id']: s for s in view['streams']}
+        self.assertEqual(by_id['S1']['engine'], f'codex:{codex_slug}')
+        self.assertEqual(by_id['S2']['engine'], f'dsh:{dsh_slug}')
+
+        # 2) 分离 engine/model 字段的异构多流规格同样保真
+        spec_split = self.root / 'hetero_split_spec.json'
+        spec_split.write_text(json.dumps([
+            {'stream_id': 'S1', 'engine': 'codex', 'model': codex_slug, 'tier': 'max', 'kind': 'review', 'subtask': '流 1'},
+            {'stream_id': 'S2', 'engine': 'dsh', 'model': dsh_slug, 'tier': 'max', 'kind': 'review', 'subtask': '流 2'},
+        ]), encoding='utf-8')
+        with patch.object(harness, '_args_backends', return_value=engines):
+            code2, view2 = self.capture(
+                harness.cmd_plan,
+                self.args('plan', '--caller', 'antigravity', '--target', str(target),
+                          '--spec-file', str(spec_split), '--user-prompt', '用codex旗舰和ds4.1f深度审查',
+                          '--plan-dir', str(plans)),
+            )
+        self.assertEqual(code2, 0)
+        by_id2 = {s['stream_id']: s for s in view2['streams']}
+        self.assertEqual(by_id2['S1']['engine'], f'codex:{codex_slug}')
+        self.assertEqual(by_id2['S2']['engine'], f'dsh:{dsh_slug}')
+
+        # 3) 单流场景与同质 role: 多流场景中，全局 --user-prompt 的 P0 后端覆盖契约保持原样
+        with patch.object(harness, '_args_backends', return_value=engines):
+            code_single, view_single = self.capture(
+                harness.cmd_plan,
+                self.args('plan', '--caller', 'antigravity', '--target', str(target),
+                          '--engine', f'dsh:{dsh_slug}', '--user-prompt', '请用codex审查一下',
+                          '--plan-dir', str(plans)),
+            )
+        self.assertEqual(code_single, 0)
+        self.assertTrue(view_single['streams'][0]['engine'].startswith('codex:'))
+
+        spec_roles = self.root / 'role_spec.json'
+        spec_roles.write_text(json.dumps([
+            {'stream_id': 'S1', 'engine': 'role:review', 'kind': 'review', 'subtask': '流 1'},
+            {'stream_id': 'S2', 'engine': 'role:math', 'kind': 'math', 'subtask': '流 2'},
+        ]), encoding='utf-8')
+        with patch.object(harness, '_args_backends', return_value=engines):
+            code_roles, view_roles = self.capture(
+                harness.cmd_plan,
+                self.args('plan', '--caller', 'antigravity', '--target', str(target),
+                          '--spec-file', str(spec_roles), '--user-prompt', '请用dsh处理全部流',
+                          '--plan-dir', str(plans)),
+            )
+        self.assertEqual(code_roles, 0)
+        self.assertTrue(all(s['engine'].startswith('dsh:') for s in view_roles['streams']))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

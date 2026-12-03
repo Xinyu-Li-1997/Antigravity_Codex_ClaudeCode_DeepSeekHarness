@@ -5600,6 +5600,165 @@ class TestWave2LifecycleHardening(unittest.TestCase):
         )
         self.assertGreater(hp["drain_full_transcript_mib"], 20)
 
+    def test_output_degeneration_guard_forensic_fixtures_and_anti_fp(self) -> None:
+        """2A/2D 回归：尾随空行失控与可见思考/自检串泄露硬拦截、单回合与会话上限、零回显及零误伤。"""
+        import reply_repeat_guard
+
+        # 1) 真实取证夹具 A（step 279：288 尾随换行 + 失誤检查自检语）
+        leak_step279 = "继续等待任务完成。" + ("\n" * 288) + "失誤检查 — zero stray lines! Clean output ready!"
+        sig_279 = reply_repeat_guard.inspect_output_degeneration(leak_step279)
+        self.assertEqual(sig_279["leak_kind"], "thought_selfcheck_leak")
+        self.assertGreaterEqual(sig_279["max_blank_nl"], 280)
+        self.assertEqual(sig_279["blank_severity"], "extreme")
+
+        # 2) 真实取证夹具 B（step 502：含问号 ? 的通道泄露与自纠恐慌，不能被问号豁免或 strip 绕过）
+        leak_step502 = (
+            "继续等待子任务汇报。\n"
+            "失误 check -> WAIT A SECOND! Stop! Why did my thought slip out? "
+            "Oh no, I didn't close thought before writing? No, I wrote 继续等待... in output and then added 失误 check...! STOP IMMEDIATELY!"
+        )
+        sig_502 = reply_repeat_guard.inspect_output_degeneration(leak_step502)
+        self.assertEqual(sig_502["leak_kind"], "thought_channel_leak")
+
+        # 走完整 Antigravity Stop 路径验证：命中硬拦截、绝不回显泄露原文、且单回合最多拦截 1 次
+        cid = "wave2-degen-agy"
+        tp = self.root / "degen_agy" / "transcript.jsonl"
+        _append_jsonl(tp, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "继续监控"})
+        _append_jsonl(tp, {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": leak_step502})
+        res1 = reply_repeat_guard.handle_stop_repeat_guard({
+            "conversationId": cid, "transcriptPath": str(tp), "terminationReason": "no_tool_call",
+        })
+        self.assertEqual(res1.get("decision"), "continue")
+        reason1 = str(res1.get("reason") or "")
+        self.assertNotIn("WAIT A SECOND", reason1)
+        self.assertNotIn("thought slip", reason1)
+        self.assertNotIn("失误 check", reason1)
+        # 同回合再次触发同一类型退化不再死循环拦截
+        _append_jsonl(tp, {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": leak_step279})
+        res2 = reply_repeat_guard.handle_stop_repeat_guard({
+            "conversationId": cid, "transcriptPath": str(tp), "terminationReason": "no_tool_call",
+        })
+        self.assertEqual(res2.get("decision"), "allow")
+
+        # 3) 两击规则：16..39 连续尾随空行同回合首次仅记软日志，第 2 次命中硬拦截；>=40 首次即硬拦截
+        cid_nl = "wave2-degen-nl"
+        tp_nl = self.root / "degen_nl" / "transcript.jsonl"
+        _append_jsonl(tp_nl, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "等待后台"})
+        _append_jsonl(tp_nl, {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "任务仍在运行。" + ("\n" * 20)})
+        res_nl1 = reply_repeat_guard.handle_stop_repeat_guard({
+            "conversationId": cid_nl, "transcriptPath": str(tp_nl), "terminationReason": "no_tool_call",
+        })
+        self.assertEqual(res_nl1.get("decision"), "allow")
+        _append_jsonl(tp_nl, {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "任务仍在运行。" + ("\n" * 22)})
+        blk_nl = reply_repeat_guard.handle_stop_repeat_guard({
+            "conversationId": cid_nl, "transcriptPath": str(tp_nl), "terminationReason": "no_tool_call",
+        })
+        self.assertEqual(blk_nl.get("decision"), "continue")
+
+        # 4) 会话硬拦截上限（最多 3 次，第 4 个新回合只记日志并放行，绝不死锁）
+        cid_cap = "wave2-degen-cap"
+        tp_cap = self.root / "degen_cap" / "transcript.jsonl"
+        step_n = 0
+        for turn_i in range(4):
+            _append_jsonl(tp_cap, {"step_index": step_n, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"第 {turn_i + 1} 轮"})
+            step_n += 1
+            _append_jsonl(tp_cap, {"step_index": step_n, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "说明正文" + ("\n" * 45)})
+            step_n += 1
+            out_i = reply_repeat_guard.handle_stop_repeat_guard({
+                "conversationId": cid_cap, "transcriptPath": str(tp_cap), "terminationReason": "no_tool_call",
+            })
+            if turn_i < reply_repeat_guard.DEGENERATION_SESSION_BLOCK_LIMIT:
+                self.assertEqual(out_i.get("decision"), "continue", f"turn {turn_i} should block")
+            else:
+                self.assertEqual(out_i.get("decision"), "allow", "超过会话拦截上限后应仅记录日志并放行")
+
+        # 5) 反误伤边界：代码块、引用块、行内代码、正常 2-5 个空行及正常提问均 0 误伤
+        safe_samples = [
+            "分析示例：\n```text\n失误 check -> WAIT A SECOND! Why did my thought slip out? STOP IMMEDIATELY!\n" + ("\n" * 60) + "```\n以上为日志样本。",
+            "> 失误 check -> WAIT A SECOND! Why did my thought slip out? STOP IMMEDIATELY!\n\n以上是用户引用的异常日志。",
+            "根因定位到关键字 `WAIT A SECOND`、`thought slip` 与 `失误 check`，是否需要立刻应用补丁？\n\n\n\n",
+            "全部单元测试已完成，请确认是否继续同步到 WSL2？\n\n\n\n\n",
+        ]
+        for idx, sample in enumerate(safe_samples):
+            with self.subTest(safe_idx=idx):
+                sig = reply_repeat_guard.inspect_output_degeneration(sample)
+                self.assertIsNone(sig["leak_kind"], sample)
+                self.assertEqual(sig["blank_severity"], "none", sample)
+                self.assertLess(sig["true_trailing_nl"], reply_repeat_guard.TRAILING_NEWLINES_ADVISORY_MIN)
+                self.assertLess(sig["max_blank_nl"], reply_repeat_guard.TRAILING_NEWLINES_ADVISORY_MIN)
+
+    def test_long_session_no_compact_advisory_tokens_and_bucketing(self) -> None:
+        """2B/2D 回归：0 压缩高步数/高 Token 触发 Stage-1 advisory，永不进 drain/freeze，分桶去重且 /compact 后复位。"""
+        import handoff_gate
+
+        cid = "wave2-no-compact-adv"
+        tp = self.root / "no_compact" / "transcript.jsonl"
+        _append_jsonl(tp, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "启动 V18 总控长任务"})
+        # 复现 cffd8af3 特征：504 步、3392 + 298740 = 302132 tokens、0 次 CHECKPOINT、< 1 MiB
+        _append_jsonl(tp, {
+            "step_index": 502, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "input_tokens": 3392, "cache_read_tokens": 298740, "output_tokens": 250,
+            "response": "继续监控子代理进度。",
+        })
+        _append_jsonl(tp, {"step_index": 504, "source": "MODEL", "type": "PLANNER_RESPONSE", "response": "等待阶段汇报。"})
+
+        # 即使在 enforce 模式下，long_session_no_compact 也只进入 Stage-1 advisory，绝不触发 drain/freeze
+        with mock.patch.object(handoff_gate, "DEFAULT_AGY_HANDOFF_MODE", "enforce"):
+            out1 = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
+            comp1 = json.loads((self.state / f"{cid}_compaction.json").read_text(encoding="utf-8"))
+            self.assertEqual(comp1["latestContextTokens"], 302132)
+            self.assertEqual(comp1["latestContextStep"], 502)
+            gate1 = handoff_gate.load_gate_state(self.state, cid)
+            self.assertEqual(gate1["phase"], "advisory")
+            self.assertEqual(gate1["triggers"], ["long_session_no_compact"])
+            self.assertEqual(len(out1["injectSteps"]), 1)
+            adv_txt = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Stage-1 advisory", adv_txt)
+            self.assertIn("302k tokens", adv_txt)
+            self.assertIn("切勿中断在途子代理", adv_txt)
+
+            # 同桶心跳（step 505 / 303k tokens，仍在 500-step 桶与 300k-token 桶）不得重复刷屏
+            _append_jsonl(tp, {
+                "step_index": 505, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "input_tokens": 3500, "cache_read_tokens": 299500, "response": "心跳",
+            })
+            out2 = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
+            self.assertEqual(out2["injectSteps"], [])
+            self.assertEqual(handoff_gate.load_gate_state(self.state, cid)["phase"], "advisory")
+
+            # 跨过下一个 100 步桶（step 600）仅再提醒 1 次，且仍不进 drain
+            _append_jsonl(tp, {"step_index": 600, "source": "MODEL", "type": "PLANNER_RESPONSE", "response": "推进阶段"})
+            out3 = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
+            self.assertEqual(len(out3["injectSteps"]), 1)
+            self.assertIn("Stage-1 advisory", out3["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertEqual(handoff_gate.load_gate_state(self.state, cid)["phase"], "advisory")
+            out3_repeat = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
+            self.assertEqual(out3_repeat["injectSteps"], [])
+
+            # 跨过下一个 60k token 桶（360k tokens）仅再提醒 1 次
+            _append_jsonl(tp, {
+                "step_index": 605, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "input_tokens": 5000, "cache_read_tokens": 356000, "response": "阶段总结",
+            })
+            out4 = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
+            self.assertEqual(len(out4["injectSteps"]), 1)
+            self.assertIn("361k tokens", out4["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # 手动 /compact 后检查点重置步差与上下文计数，退出 long_session_no_compact 回到 normal
+            _append_jsonl(tp, {"step_index": 610, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/compact"})
+            _append_jsonl(tp, {"step_index": 611, "source": "SYSTEM", "type": "CHECKPOINT"})
+            _append_jsonl(tp, {
+                "step_index": 612, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "input_tokens": 12000, "cache_read_tokens": 40000, "response": "已压缩继续。",
+            })
+            out5 = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
+            gate5 = handoff_gate.load_gate_state(self.state, cid)
+            self.assertEqual(gate5["phase"], "normal")
+            self.assertEqual(gate5["triggers"], [])
+            self.assertEqual(gate5["lastAdvisoryStepBucket"], 0)
+            self.assertEqual(gate5["lastAdvisoryTokenBucket"], 0)
+            self.assertFalse(any("Stage-1 advisory" in s["systemMessage"]["systemMessage"] for s in out5["injectSteps"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

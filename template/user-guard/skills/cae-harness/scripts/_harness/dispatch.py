@@ -2484,6 +2484,22 @@ def _resolve_plan_streams(args, streams, backends):
     resolved, switched = [], False
     ids = set()
     metrics_cache = {}
+    explicit_stream_backends = set()
+    if len(streams) > 1:
+        for item in streams:
+            if not isinstance(item, dict):
+                continue
+            raw_eng = item.get('requested_engine', item.get('engine'))
+            if isinstance(raw_eng, str) and raw_eng.strip():
+                eng_stripped = raw_eng.strip()
+                if not eng_stripped.lower().startswith('role:'):
+                    try:
+                        eng_prefix, _ = _engine_parts(eng_stripped)
+                    except HarnessError:
+                        eng_prefix = ''
+                    if eng_prefix:
+                        explicit_stream_backends.add(eng_prefix)
+    heterogeneous_explicit_streams = len(explicit_stream_backends) >= 2
     for index, original in enumerate(streams, 1):
         if not isinstance(original, dict):
             raise HarnessError('工作流条目必须为对象')
@@ -2679,10 +2695,18 @@ def _resolve_plan_streams(args, streams, backends):
                 else:
                     requested_model = orig_model
                     locked_tier_model = True
-        eff_user_engine = '' if (override_engine or locked_tier_model) else user_text
+        stream_has_explicit_backend = (
+            heterogeneous_explicit_streams
+            and isinstance(requested, str)
+            and bool(requested.strip())
+            and not requested.strip().lower().startswith('role:')
+        )
+        lock_stream_engine = override_engine or locked_tier_model or stream_has_explicit_backend
+        eff_user_engine = '' if lock_stream_engine else user_text
         eff_text_engine = (
             (stream.get('subtask', '') if not _extract_prompt_model_hint(stream.get('subtask', '')) else '')
-            if (override_engine or locked_tier_model) else text
+            if (override_engine or locked_tier_model)
+            else (stream.get('subtask', '') if stream_has_explicit_backend else text)
         )
         excluded = set()
         last_error = None
