@@ -9249,6 +9249,202 @@ else:
         self.assertEqual(cc_partial['coverage_matrix']['big.py']['codex:default'], 'missing_from_envelope')
         self.assertTrue(any(c.get('partial_line_range_only') for c in cc_partial['missing_envelope_cells']))
 
+    def test_agy_usage_parse_cache_ttl_soft_warn_block_and_redaction(self):
+        future_5h = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)
+        future_7d = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=5)
+        iso_5h = future_5h.replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+        iso_7d = future_7d.replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+        sample_json = json.dumps({
+            'conversation_id': '',
+            'status': 'SUCCESS',
+            'command': {
+                'name': 'usage',
+                'data': {
+                    'groups': [
+                        {
+                            'name': 'Gemini Models',
+                            'buckets': [
+                                {'id': 'gemini-weekly', 'window': 'weekly', 'remaining_fraction': 0.1615335, 'reset_time': iso_7d},
+                                {'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.8461729, 'reset_time': iso_5h},
+                            ],
+                        },
+                        {
+                            'name': 'Claude and GPT models',
+                            'buckets': [
+                                {'id': '3p-weekly', 'window': 'weekly', 'remaining_fraction': 0, 'reset_time': iso_5h},
+                                {'id': '3p-5h', 'window': '5h', 'disabled': True, 'remaining_fraction': 1},
+                            ],
+                        },
+                    ],
+                },
+            },
+        })
+        parsed = harness._parse_agy_usage(sample_json)
+        self.assertEqual(parsed['source'], 'agy_usage_cli')
+        self.assertEqual(parsed['windows']['5h_window']['used_pct'], '15.4%')
+        self.assertEqual(parsed['windows']['weekly_window']['used_pct'], '83.8%')
+        self.assertEqual(parsed['groups']['third_party']['windows']['weekly_window']['used_pct'], '100%')
+        self.assertTrue(parsed['groups']['third_party']['windows']['5h_window']['disabled'])
+        self.assertEqual(harness._parse_agy_usage('not json at all'), {})
+
+        # 1) _refresh_agy_usage 写缓存 + 离线读取软预警 + 公开脱敏 + 3p 组 100% 熔断
+        engines = self.four_backends()
+        agy_info = engines['agy']
+        agy_info['execution_config_supported'] = True
+        ok_proc = subprocess.CompletedProcess(['agy', 'usage', '--json'], 0, sample_json, '')
+        with patch.object(harness, '_run_agy_usage', return_value=ok_proc):
+            snap = harness._refresh_agy_usage(agy_info, write_cache=True)
+        self.assertIsNotNone(snap)
+        cache_file = Path(agy_info['config_home']) / 'antigravity-cli' / 'cache' / 'cae_usage_cache.json'
+        self.assertTrue(cache_file.is_file())
+
+        # 纯离线从缓存读取（移除内存 online_quota_snapshot）
+        agy_info.pop('online_quota_snapshot', None)
+        q_gem = harness.inspect_backend_quota_and_availability('agy', agy_info, 'gemini-4-neon')
+        self.assertTrue(q_gem['currently_available'])
+        self.assertFalse(q_gem['quota_exceeded'])
+        self.assertIn('within_quota', q_gem['quota_summary'])
+        self.assertIn('5h_window:15.4%', q_gem['quota_summary'])
+        self.assertIn('weekly_window:83.8%', q_gem['quota_summary'])
+        self.assertIn('weekly_window 已用 83.8%', q_gem['quota_warning'])
+        self.assertIn('剩余 16.2%', q_gem['quota_warning'])
+
+        q_gem_red = harness.inspect_backend_quota_and_availability('agy', agy_info, 'gemini-4-neon', redact_usage=True)
+        self.assertNotIn('%', q_gem_red['quota_summary'])
+        self.assertNotIn('%', q_gem_red['quota_warning'])
+
+        # 3p 组 weekly=100% 且 5h disabled -> 触发 quota_exceeded（跳过 disabled 5h）
+        q_3p = harness.inspect_backend_quota_and_availability('agy', agy_info, 'claude-opus-5-5')
+        self.assertTrue(q_3p['quota_exceeded'])
+        self.assertFalse(q_3p['currently_available'])
+        self.assertEqual(q_3p['unavailable_reason'], 'quota_exhausted')
+        self.assertIn('weekly_window:100%', q_3p['quota_summary'])
+        self.assertNotIn('5h_window', q_3p['quota_summary'])
+        self.assertNotIn('quota_warning', q_3p)
+
+        # 2) 旧版 agy 无 usage 子命令时静默降级不抛错
+        fail_proc = subprocess.CompletedProcess(['agy', 'usage', '--json'], 2, '', 'unknown subcommand: usage')
+        agy_old = dict(agy_info)
+        with patch.object(harness, '_run_agy_usage', return_value=fail_proc):
+            self.assertIsNone(harness._refresh_agy_usage(agy_old, write_cache=False))
+
+        # 3) 窗口过 reset_time 自动归 0% 且不再预警/熔断
+        past_epoch = int(time.time()) - 10
+        expired_snap = {
+            'source': 'agy_usage_cli',
+            'fetched_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'fetched_at_epoch': time.time(),
+            'windows': {'weekly_window': {'used_pct': '100%', 'resets_at': past_epoch, 'disabled': False}},
+            'groups': {'gemini': {'name': 'Gemini Models', 'windows': {
+                'weekly_window': {'used_pct': '100%', 'resets_at': past_epoch, 'disabled': False},
+            }}},
+        }
+        cache_file.write_text(json.dumps(expired_snap), encoding='utf-8')
+        q_exp = harness.inspect_backend_quota_and_availability('agy', agy_info, 'gemini-4-neon')
+        self.assertTrue(q_exp['currently_available'])
+        self.assertFalse(q_exp['quota_exceeded'])
+        self.assertIn('weekly_window:0%', q_exp['quota_summary'])
+        self.assertNotIn('quota_warning', q_exp)
+
+        # 4) 缓存超过 agy_usage_cache_ttl_sec 回退 remaining_unknown
+        stale_snap = json.loads(json.dumps(parsed))
+        stale_snap['fetched_at_epoch'] = time.time() - 20000
+        cache_file.write_text(json.dumps(stale_snap), encoding='utf-8')
+        q_stale = harness.inspect_backend_quota_and_availability('agy', agy_info, 'gemini-4-neon')
+        self.assertTrue(q_stale['currently_available'])
+        self.assertIn('no_local_cooldown (remaining_unknown)', q_stale['quota_summary'])
+        self.assertNotIn('quota_warning', q_stale)
+
+        # 5) Codex 同样享受 quota_warn_percent 软预警（85% 预警不阻断）
+        codex_sessions = Path(engines['codex']['config_home']) / 'sessions' / 'day'
+        codex_sessions.mkdir(parents=True, exist_ok=True)
+        (codex_sessions / 'rollout-warn.jsonl').write_text(json.dumps({
+            'payload': {'rate_limits': {'secondary': {
+                'used_percent': 85.0, 'window_minutes': 10080, 'resets_at': int(time.time()) + 3600,
+            }}},
+        }), encoding='utf-8')
+        q_cdx = harness.inspect_backend_quota_and_availability('codex', engines['codex'])
+        self.assertTrue(q_cdx['currently_available'])
+        self.assertFalse(q_cdx['quota_exceeded'])
+        self.assertIn('weekly_window 已用 85%', q_cdx['quota_warning'])
+
+        # 6) plan 展示额度预警、--redact 脱敏与 100% 熔断自动切流/点名报错 + 恢复后清除旧预警
+        cache_file.write_text(json.dumps(parsed), encoding='utf-8')
+        target = self.root / 'demo.py'
+        target.write_text('x = 1\n', encoding='utf-8')
+        plans = self.root / 'agy_usage_plans'
+        with patch.object(harness, '_args_backends', return_value=engines):
+            code, view = self.capture(
+                harness.cmd_plan,
+                self.args('plan', '--caller', 'codex', '--target', str(target), '--engine', 'agy:default',
+                          '--timeout', '60', '--plan-dir', str(plans), '--save-ticket'),
+            )
+        self.assertEqual(code, 0)
+        self.assertIn('weekly_window 已用 83.8%', view['chat_brief'])
+        self.assertIn('weekly_window 已用 83.8%', view['compact_summary_card'])
+        card_text = Path(view['card_detail_file']).read_text(encoding='utf-8')
+        self.assertIn('**额度预警**', card_text)
+        self.assertIn('83.8%', card_text)
+
+        # --redact 掩码 online_quota_snapshot 与 plan 预警百分比
+        red_payload = harness._redact_public({'online_quota_snapshot': parsed, 'chat_brief': view['chat_brief']})
+        self.assertEqual(red_payload['online_quota_snapshot']['windows']['weekly_window']['used_pct'], '<USAGE>')
+        self.assertNotIn('83.8%', red_payload['chat_brief'])
+        self.assertIn('<USAGE>', red_payload['chat_brief'])
+
+        # 窗口恢复后 --resume-ticket 自动清除旧 quota_warning
+        cache_file.write_text(json.dumps(expired_snap), encoding='utf-8')
+        with patch.object(harness, '_args_backends', return_value=engines):
+            code_res, resumed = self.capture(
+                harness.cmd_plan,
+                self.args('plan', '--caller', 'codex', '--target', str(target),
+                          '--plan-dir', str(plans), '--resume-ticket', view['ticket_id']),
+            )
+        self.assertEqual(code_res, 0)
+        self.assertNotIn('quota_warning', resumed['streams'][0])
+        self.assertNotIn('额度紧张', resumed['chat_brief'])
+
+        # Gemini 100% 耗尽时：自动选路避让 agy 切换至 dsh；显式点名 agy 报 quota_exhausted
+        full_snap = json.loads(json.dumps(parsed))
+        full_snap['windows']['weekly_window']['used_pct'] = '100%'
+        full_snap['groups']['gemini']['windows']['weekly_window']['used_pct'] = '100%'
+        cache_file.write_text(json.dumps(full_snap), encoding='utf-8')
+        profile = json.loads(json.dumps(harness._fleet_profile()))
+        profile['roles']['review']['candidates'] = ['agy:@review', 'dsh:review']
+        with patch.object(harness, '_args_backends', return_value=engines), \
+             patch.object(harness, '_fleet_profile', return_value=profile):
+            code_sw, plan_sw = self.capture(
+                harness.cmd_plan,
+                self.args('plan', '--caller', 'codex', '--target', str(target), '--engine', 'role:review',
+                          '--timeout', '60', '--plan-dir', str(plans)),
+            )
+            self.assertEqual(code_sw, 0)
+            self.assertTrue(plan_sw['streams'][0]['engine'].startswith('dsh:'))
+            with self.assertRaises(harness.HarnessError) as caught:
+                harness.cmd_plan(
+                    self.args('plan', '--caller', 'codex', '--target', str(target), '--engine', 'agy:default',
+                              '--timeout', '60', '--plan-dir', str(plans))
+                )
+            self.assertEqual(caught.exception.status, 'quota_exhausted')
+
+        # 7) CLI 参数解析支持 --refresh-usage（probe / assess / plan）及 WSL interop 命令构造
+        self.assertTrue(self.args('probe', '--refresh-usage').refresh_usage)
+        self.assertTrue(self.args('assess', '--refresh-usage').refresh_usage)
+        self.assertTrue(self.args('plan', '--refresh-usage').refresh_usage)
+        self.assertFalse(self.args('plan').refresh_usage)
+        captured_cmd = []
+        def fake_interop(cmd, *_a, **_kw):
+            captured_cmd.append(list(cmd))
+            return cmd, None
+        interop_info = {'binary': 'C:\\agy.exe', 'windows_interop': True}
+        with patch.object(harness.shutil, 'which', return_value='/usr/bin/mock'), \
+             patch.object(harness, '_windows_env', return_value='C:\\Temp'), \
+             patch.object(harness, '_wsl_path', return_value=str(self.root)), \
+             patch.object(harness, '_interop_command', side_effect=fake_interop), \
+             patch.object(harness, 'run_process', return_value=ok_proc):
+            harness._run_agy_usage(interop_info)
+        self.assertEqual(captured_cmd, [['C:\\agy.exe', 'usage', '--json']])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

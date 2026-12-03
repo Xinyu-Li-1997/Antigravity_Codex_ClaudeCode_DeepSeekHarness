@@ -71,7 +71,7 @@
 可用性核查分为互不干扰的两阶段：
 
 1. **维护期联网评估（`fleet-evolve`）**：联网核查客户端与模型变化，消费 `--audit-upgrade` 产出的四端 `capability_matrix` 与 `evolution_signals`，经用户审定后更新 `subscription_matrix` 或本机 `fleet_profile.local.json`，并将刷新时间记入 `capability_ledger`。
-2. **派工前纯离线复查（`cae_harness.py plan`）**：仅核查本机可执行文件、凭据、本地回环路由、本地会话滚动窗口占用率、CC Switch 卡片计费类型与配额冷却记录；未暴露的服务端余额如实标为未知。
+2. **派工前纯离线复查（`cae_harness.py plan`）**：默认仅核查本机可执行文件、凭据、本地回环路由、Codex 滚动占用、有效期内 Antigravity 额度缓存（`cae_usage_cache.json`，超 `agy_usage_cache_ttl_sec` 回退未知）、CC Switch 卡片计费与冷却记录。需要更新 Antigravity 实时余量时，可在 `probe`、`assess` 或 `plan` 显式传 `--refresh-usage` 或 `--discover-models`，通过零 Token 的 `agy usage --json` 写回缓存。窗口达 `quota_warn_percent` 输出非阻断 `quota_warning` 提醒分流，达 `quota_block_percent` 则熔断避让。
 
 `fleet_profile.json` 的顶层配置结构如下（测试可用 `CAE_FLEET_PROFILE` 与 `CAE_FLEET_PROFILE_LOCAL` 隔离覆盖）：
 
@@ -85,7 +85,7 @@
 | `runtime_tunables.handoff_thresholds` | 四端 `default_mode`（默认 `advisory`）、压缩次数、轨迹体积、读图阈值与收尾预算 | 统一温和提醒策略，支持在有钩子端显式切至 `enforce` 或 `off` |
 | `runtime_tunables.loop_guards` | `hook_safety`（含 `event_wall_timeout_sec`，本机只紧不松）、`reply_repeat`、`status_guard`、`lifecycle_log` | 防止钩子超时或内存失控，分级隔离确定性门禁与启发式提醒 |
 | `runtime_tunables.headless_dispatch` | `persist_sessions_by_default`、`soft_timeout_ratio`、`wrapup_min_sec`、`followup_default_effort`、`default_gate_max_rounds`、分后端内联与并发上限 | 统一控制持久化会话、超时收口与抢救、续接降挡及快照过滤 |
-| `runtime_tunables.dispatch_confirmation` | 流数、文件数、Token、超时分界、`ticket_ttl_sec`、`quota_block_percent` | 控制外部无头轻重任务分界与票据有效期 |
+| `runtime_tunables.dispatch_confirmation` | 流数、文件数、Token、超时分界、`ticket_ttl_sec`、`agy_usage_cache_ttl_sec`、`quota_warn_percent`、`quota_block_percent` | 控制外部无头轻重任务分界、票据有效期、Antigravity 额度缓存时效及滚动窗口预警与熔断阈值 |
 
 ---
 

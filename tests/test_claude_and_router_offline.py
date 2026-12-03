@@ -14,6 +14,7 @@ import os
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -161,12 +162,20 @@ class OfflineSandbox(unittest.TestCase):
             cache_dir.mkdir(parents=True, exist_ok=True)
             temporary = tempfile.TemporaryDirectory(prefix="claude-offline-", dir=cache_dir)
 
+        def _remove_readonly(func, path, _exc_info) -> None:
+            try:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            except OSError:
+                pass
+            func(path)
+
         def _cleanup_tempdir() -> None:
+            rmtree_kw = {"onexc": _remove_readonly} if sys.version_info >= (3, 12) else {"onerror": _remove_readonly}
             try:
                 for attempt in range(5):
                     try:
                         if Path(temporary.name).exists():
-                            shutil.rmtree(temporary.name)
+                            shutil.rmtree(temporary.name, **rmtree_kw)
                         break
                     except OSError:
                         if attempt == 4:
@@ -5015,10 +5024,13 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
 
 
     def test_v1160_approved_holistic_policy_and_runtime_handoff_override(self):
-        # 1 & 2 & 6: fleet_profile.json explicit context_window across all 4 clients, 0.72 compact buffer, no dead quota_warn_percent
+        # 1 & 2 & 6: fleet_profile.json explicit context_window across all 4 clients, 0.72 compact buffer, wired quota_warn_percent & agy_usage_cache_ttl_sec
         live_pf = json.loads((REPO_ROOT / "template/user-guard/skills/cae-harness/fleet_profile.json").read_text(encoding="utf-8"))
         self.assertEqual(live_pf["client_catalog_rules"]["claude"]["auto_compact_window"], 754975)
-        self.assertNotIn("quota_warn_percent", live_pf["runtime_tunables"]["dispatch_confirmation"])
+        dc = live_pf["runtime_tunables"]["dispatch_confirmation"]
+        self.assertGreater(float(dc["quota_warn_percent"]), 0.0)
+        self.assertLess(float(dc["quota_warn_percent"]), float(dc["quota_block_percent"]))
+        self.assertGreater(int(dc["agy_usage_cache_ttl_sec"]), 0)
         sub_models = live_pf["subscription_matrix"]["models"]
         self.assertEqual({m["agent"] for m in sub_models.values()}, {"agy", "codex", "claude", "dsh"})
         for slug, meta in sub_models.items():

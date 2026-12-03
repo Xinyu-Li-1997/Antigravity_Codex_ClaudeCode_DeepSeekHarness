@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profile_id": "fleet-snapshot-v3",
-  "evaluated_at": "2026-12-02",
+  "evaluated_at": "2026-12-03",
   "evaluation_policy": {
     "bidirectional_strength_and_defect_audit": true,
     "all_roles_dynamic": true,
@@ -28,7 +28,7 @@
       "recommended_model_family": "carbon",
       "recommended_tier": "high",
       "strengths": "现阶段中文工程表达自然平实，无工具事实幻觉率与超长上下文召回表现更稳健，适合承担课题需求澄清、架构权衡、论文/技术文档重写与主会话统筹；Gemini 4 Carbon 提供 Low、Medium、High 三挡，实际活跃窗口与单分片安全预算统一由 subscription_matrix.models 与 input_budget_safety_ratio 派生，CLI 支持流式 JSON 与原生 --json-schema 结构化输出校验，直接使用客户端订阅的模型组滚动配额（5 小时窗口与 7 天周期额度），无需单独按量采购 API。同代 Gemini 4 Neon 保持启用，在外部编码代理（agy:@code，XHigh）与内部 Swarm 并行编码 worker（native_swarm，High）承担高速实现角色。",
-      "defects_and_mitigations": "Antigravity 各表面（App、IDE、插件以及 CLI 有头与无头模式）共享客户端内置活跃窗口与自动检查点压缩上限（低于底层原生 API 窗口）；App 与 IDE 不提供配置文件手改上限（支持以 /compact 提前手动压缩），CLI 支持通过 AGY_CLI_AUTO_COMPACT_OVERRIDE 在窗口上限内调整自动压缩触发阈值，且 agy models 命令不输出整数窗口字段；Carbon 输出吞吐与代理编码速度慢于同代 Neon。通过 R9 钩子按 runtime_tunables.compaction_recovery.per_client.antigravity 与 hooks/_lib/adaptive_policy.py（同步读取 camelCase modelName）动态缩放恢复预算并恢复历轮用户原话与实质子代理返回摘要，在 cae_harness.py 中按 subscription_matrix.models 的实享活跃窗口规划审查，将编码代理与并行编码 worker 按角色分流至 Neon，并继续以 R6 原文行号复核、check-grounding --strict 及 blocked_auto_tokens / agy_retiring_patterns 保证事实准确与跳过复合/待退役模型。"
+      "defects_and_mitigations": "Antigravity 各表面（App、IDE、插件以及 CLI 有头与无头模式）共享客户端内置活跃窗口与自动检查点压缩上限（低于底层原生 API 窗口）；App 与 IDE 不提供配置文件手改上限（支持以 /compact 提前手动压缩），CLI 支持通过 AGY_CLI_AUTO_COMPACT_OVERRIDE 在窗口上限内调整自动压缩触发阈值，且 agy models 命令不输出整数窗口字段；Carbon 输出吞吐与代理编码速度慢于同代 Neon；此外工具调用会触发后台安全预检管线，在超长会话、高频写改、多代理通信或复杂串联 Shell 命令下会放大周度滚动额度消耗。通过 R9 钩子按 runtime_tunables.compaction_recovery.per_client.antigravity 与 hooks/_lib/adaptive_policy.py（同步读取 camelCase modelName）动态缩放恢复预算并恢复历轮用户原话与实质子代理返回摘要，在 cae_harness.py 中按 subscription_matrix.models 的实享活跃窗口规划审查，经 agy usage --json 与 cae_usage_cache.json 监测 5 小时及周度滚动余量并在高占用时提前预警分流，将编码代理与并行编码 worker 按角色分流至 Neon 或 Codex，并继续以 R6 原文行号复核、check-grounding --strict 及 blocked_auto_tokens / agy_retiring_patterns 保证事实准确与跳过复合/待退役模型。"
     },
     "math": {
       "candidates": [
@@ -547,12 +547,14 @@
       "heavy_max_light_timeout_sec": 600,
       "ticket_ttl_sec": 86400,
       "codex_rollout_scan_files": 5,
+      "agy_usage_cache_ttl_sec": 14400,
+      "quota_warn_percent": 80.0,
       "quota_block_percent": 100.0
     }
   },
   "capability_ledger": {
-    "last_online_refresh_at": "2026-12-02",
-    "local_bench_verified_at": "2026-12-02",
+    "last_online_refresh_at": "2026-12-03",
+    "local_bench_verified_at": "2026-12-03",
     "online_refresh_module": "fleet-evolve",
     "dispatch_online_lookup": false
   },
@@ -561,7 +563,7 @@
     "mode_guide_doc": "docs/workflow-guide.md",
     "clients": {
       "antigravity": {
-        "tested_cli_version": "1.5.21",
+        "tested_cli_version": "1.5.22",
         "tested_desktop_version": "2.36.0",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "plugin_lifecycle_hooks",
@@ -602,7 +604,8 @@
           "--mode",
           "--sandbox",
           "--effort",
-          "plugin validate"
+          "plugin validate",
+          "usage"
         ],
         "deferred_or_excluded_capabilities": {
           "PostToolUse": "deferred_phase2",
@@ -614,7 +617,8 @@
           "--mode": "already_observed",
           "--sandbox": "already_observed",
           "--effort": "already_observed",
-          "plugin validate": "already_adapted"
+          "plugin validate": "already_adapted",
+          "usage": "already_adapted"
         }
       },
       "codex": {

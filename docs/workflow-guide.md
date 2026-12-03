@@ -319,6 +319,7 @@ python -B -X utf8 "$HARNESS" plan --resume-ticket "<票据标识>" --plan-dir "<
 | `thinking_only_empty_output`（单次收口后仍为空） | 任务范围过宽导致模型在思考阶段耗尽输出预算 | 缩小 `--files` 或切分行段，或用 `followup --effort medium` 聚焦单个问题追问 |
 | `scope_violation`（发生在 `verify_cmd` 之后） | 验收命令在白名单外生成了非构建类文件，或改动了受保护目录 | 检查验收脚本的输出路径，将临时产物导向系统临时目录或合规构建目录 |
 | `batch` 回执 `delivery_outcome` 为 `partial` 或 `failed` | 部分或全部无头流失败、超时、越界或前波次可写流阻断 | 查看 `<run_id>_reconcile.md` 与各流 `status`/`error`，修复单流后重开或续接 |
+| Antigravity 周额度消耗偏快或票据报 `quota_warning` | 超长会话缓存失效、高频 `/teamwork` 多代理通信、复杂串联命令触发后台工具安全预检 | 适时按 R9 切新会话、拆分短命令并把重度写改分流至 Codex；需要更新余量时运行 `cae_harness.py probe --refresh-usage` 或 `plan --refresh-usage` |
 | Codex 钩子未触发或 `--audit-upgrade` 报漂移 | 首次同步未确认 `/hooks` 信任，或 Windows 与 WSL2 仅同步了一侧 | 在 Codex 交互终端执行 `/hooks`，并在 Windows 与 WSL2 两侧分别核验 `install.py --audit-upgrade` |
 
 ### 4. 定量证据分级（`R3.6`）

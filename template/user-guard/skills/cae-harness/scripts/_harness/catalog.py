@@ -45,6 +45,7 @@ from .config import (
     _QUOTA_EVENT_NAME,
     _SESSION_QUOTA_BLOCKED,
     _agy_home,
+    _atomic_json,
     _catalog_max_age_seconds,
     _catalog_rules,
     _claude_home,
@@ -60,6 +61,7 @@ from .config import (
     _headless_tunables,
     _interop_command,
     _is_lightweight,
+    _is_link,
     _is_posix,
     _is_subscription_enabled,
     _load_claude_router_config,
@@ -1208,6 +1210,171 @@ def _refresh_agy_listing(info, batch, *, refresh_model_cache, record_quota=True)
     return info
 
 
+def _agy_usage_cache_path(info):
+    home = info.get('config_home') if isinstance(info, dict) else None
+    if not home:
+        return None
+    return Path(home) / 'antigravity-cli' / 'cache' / 'cae_usage_cache.json'
+
+
+def _run_agy_usage(info):
+    from . import engines as _engines
+    binary = info['binary']
+    command = [binary, 'usage', '--json']
+    query_timeout = _positive_int(_headless_tunables().get('catalog_query_timeout_sec')) or 30
+    if not info.get('windows_interop'):
+        return _engines.run_process(command, Path.cwd(), timeout_sec=query_timeout, check=False)
+    if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
+        raise HarnessError('WSL 跨端查询需要 powershell.exe 与 taskkill.exe 进行进程监督')
+    windows_temp = _wsl_path(Path(_windows_env('TEMP')), windows=False)
+    with _managed_temp_dir(prefix='cae-harness-', dir=windows_temp) as path:
+        command, pid_file = _interop_command(command, path, path, '', None)
+        return _engines.run_process(command, path, timeout_sec=query_timeout, native_pid_file=pid_file, check=False)
+
+
+def _parse_agy_usage(output, now=None):
+    raw = str(output or '').strip()
+    if not raw:
+        return {}
+    data = None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if line.startswith('{') and line.endswith('}'):
+                try:
+                    data = json.loads(line)
+                    break
+                except ValueError:
+                    continue
+    if not isinstance(data, dict):
+        return {}
+    command_obj = data.get('command')
+    payload = command_obj.get('data') if isinstance(command_obj, dict) else None
+    raw_groups = payload.get('groups') if isinstance(payload, dict) else None
+    if not isinstance(raw_groups, list):
+        return {}
+
+    groups = {}
+    for group in raw_groups:
+        if not isinstance(group, dict):
+            continue
+        raw_buckets = group.get('buckets')
+        if not isinstance(raw_buckets, list):
+            continue
+        gname = str(group.get('name') or '').strip()
+        glower = gname.lower()
+        bucket_ids = [str(b.get('id') or '').strip().lower() for b in raw_buckets if isinstance(b, dict)]
+        if 'gemini' in glower or any(bid.startswith('gemini-') for bid in bucket_ids):
+            gkey = 'gemini'
+        elif 'claude' in glower or 'gpt' in glower or any(bid.startswith('3p-') for bid in bucket_ids):
+            gkey = 'third_party'
+        else:
+            norm = re.sub(r'[^a-z0-9]+', '_', glower).strip('_')
+            gkey = norm or f'group_{len(groups) + 1}'
+
+        group_windows = {}
+        for bucket in raw_buckets:
+            if not isinstance(bucket, dict):
+                continue
+            win = str(bucket.get('window') or '').strip().lower()
+            bid = str(bucket.get('id') or '').strip().lower()
+            if win == '5h' or bid.endswith('-5h'):
+                label = '5h_window'
+            elif win in ('weekly', '7d') or bid.endswith('-weekly'):
+                label = 'weekly_window'
+            else:
+                label = win or bid
+            if not label:
+                continue
+            disabled = bool(bucket.get('disabled', False))
+            rem = bucket.get('remaining_fraction')
+            if isinstance(rem, bool) or not isinstance(rem, (int, float)) or not math.isfinite(float(rem)):
+                if not disabled:
+                    continue
+                used = 0.0
+            else:
+                rem_f = float(rem)
+                if not (0.0 <= rem_f <= 1.0):
+                    if not disabled:
+                        continue
+                    used = 0.0
+                else:
+                    used = round(max(0.0, min(100.0, (1.0 - rem_f) * 100.0)), 1)
+            resets_at = None
+            raw_reset = bucket.get('reset_time')
+            if isinstance(raw_reset, str) and raw_reset.strip():
+                try:
+                    dt = datetime.datetime.fromisoformat(raw_reset.strip().replace('Z', '+00:00'))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=datetime.timezone.utc)
+                    epoch = int(dt.timestamp())
+                    if epoch > 0:
+                        resets_at = epoch
+                except (ValueError, OverflowError, OSError):
+                    resets_at = None
+            group_windows[label] = {
+                'used_pct': f'{used:g}%',
+                'resets_at': resets_at,
+                'disabled': disabled,
+            }
+        if group_windows:
+            groups[gkey] = {'name': gname or gkey, 'windows': group_windows}
+
+    if not groups:
+        return {}
+    default_windows = groups['gemini']['windows'] if 'gemini' in groups else next(iter(groups.values()))['windows']
+    fetched_at = now or datetime.datetime.now(datetime.timezone.utc)
+    if fetched_at.tzinfo is None:
+        fetched_at = fetched_at.replace(tzinfo=datetime.timezone.utc)
+    return {
+        'source': 'agy_usage_cli',
+        'fetched_at': fetched_at.isoformat(),
+        'fetched_at_epoch': round(fetched_at.timestamp(), 3),
+        'windows': default_windows,
+        'groups': groups,
+    }
+
+
+def _refresh_agy_usage(info, *, write_cache=True):
+    if not isinstance(info, dict) or not info.get('binary'):
+        return None
+    if not info.get('execution_config_supported', True):
+        return None
+    current = info
+    tried_fallback = False
+    snapshot = None
+    while True:
+        try:
+            result = _run_agy_usage(current)
+        except (HarnessError, OSError):
+            return None
+        detail = ((result.stderr or '') + '\n' + (result.stdout or '')).strip()
+        if result.returncode == 0:
+            snapshot = _parse_agy_usage(result.stdout)
+            if snapshot:
+                break
+            return None
+        if not tried_fallback and _AGY_AUTH_REQUIRED.search(detail):
+            alternate = _fallback_agy_info(current)
+            if alternate:
+                current = alternate
+                tried_fallback = True
+                continue
+        return None
+    info['online_quota_snapshot'] = snapshot
+    if write_cache:
+        cache_file = _agy_usage_cache_path(current)
+        if cache_file is not None:
+            try:
+                if not _is_link(cache_file):
+                    _atomic_json(cache_file, snapshot)
+            except (OSError, HarnessError) as exc:
+                info['usage_cache_write_error'] = str(exc)
+    return snapshot
+
+
 def _split_url_trailing_punct(raw_url):
     trail = []
     s = raw_url
@@ -1557,7 +1724,7 @@ def _verify_dsh_llm_ready(info):
 
 
 def probe_backends(codex_input_budget=None, agy_input_budget=None, discover_models=False, *, refresh_model_cache=True,
-                   claude_input_budget=None, dsh_input_budget=None):
+                   refresh_usage=False, claude_input_budget=None, dsh_input_budget=None):
     """普通探测只读文件，程序发现和缓存均不代表认证或线上容量验证。"""
     now = datetime.datetime.now(datetime.timezone.utc)
     binary = _find_binary('codex')
@@ -1607,8 +1774,13 @@ def probe_backends(codex_input_budget=None, agy_input_budget=None, discover_mode
                                        record_quota=refresh_model_cache)
         except HarnessError as exc:
             agy['discovery_error'] = str(exc)
+        else:
+            if refresh_model_cache or refresh_usage:
+                _refresh_agy_usage(agy, write_cache=bool(refresh_model_cache or refresh_usage))
     elif discover_models:
         agy['discovery_error'] = 'agy_not_detected'
+    elif refresh_usage and agy.get('binary'):
+        _refresh_agy_usage(agy, write_cache=True)
     claude = _claude_info(_find_binary('claude'), claude_input_budget or _positive_int(os.environ.get('CAE_CLAUDE_INPUT_BUDGET')))
     dsh = _dsh_info(_find_binary('dsh'), dsh_input_budget or _positive_int(os.environ.get('CAE_DSH_INPUT_BUDGET')))
     result_map = {'codex': codex, 'agy': agy, 'claude': claude, 'dsh': dsh}

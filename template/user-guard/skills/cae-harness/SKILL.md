@@ -49,7 +49,7 @@ description: >
 
 ## 两道可用性检查与跨端确认单
 
-第一道门由上游 `fleet-evolve` 联网评估并经用户审定 `subscription_matrix`（`enabled: false` 全局跳过）；第二道门由 `plan` 纯离线复查本机程序、凭据、路由健康与可读额度（读取 `capability_ledger`，不联网刷新）。遇 `quota_exhausted` 立即停止重试并记录冷却；仅显式加 `--fallback-on-quota` 且工作区零改动时按配置回退。
+第一道门由上游 `fleet-evolve` 联网评估并经用户审定 `subscription_matrix`（`enabled: false` 全局跳过）。第二道门由 `plan` 纯离线复查本机程序、凭据、路由健康与可读额度，读取 `capability_ledger`、Codex 滚动记录及有效期内 `cae_usage_cache.json` 且不主动联网。需要刷新 Antigravity 实时余量时，在 `probe`、`assess` 或 `plan` 显式加 `--refresh-usage`。高占用窗口在 `quota_warning` 中提前提示分流，遇 `quota_exhausted` 立即停试并记录冷却，仅显式加 `--fallback-on-quota` 且工作区零改动时按配置回退。
 
 轻任务按 `runtime_tunables.dispatch_confirmation` 静默执行（单路只读带 `--files` 时按声明文件数计量）。外部无头重负载（`cae_harness_headless`）须先经 `plan` 落盘 `<ticket_id>.json` 与 `<ticket_id>_card.md`（原生通道按宿主能力校验：`native_swarm` 与 `native_workflow` 仅限 Antigravity，`native_subagent` 支持 AGY、Codex、Claude，DSH 不支持标准原生子代理通道）。明细文件含 4 列总览表与 14 项字段，披露生效隔离级别、架构边界及多路跨端同族模型独立性提醒。日常对话仅展示 3 句话 `chat_brief` 与明细链接（本地交互勿传 `--redact` 以保留可点击链接）。
 

@@ -372,6 +372,7 @@ def _args_backends(args, *, refresh_model_cache=None):
         refresh_model_cache = not getattr(args, 'dry_run', False)
     return probe_backends(args.codex_input_budget, args.agy_input_budget, getattr(args, 'discover_models', False),
                           refresh_model_cache=refresh_model_cache,
+                          refresh_usage=bool(getattr(args, 'refresh_usage', False)),
                           claude_input_budget=args.claude_input_budget, dsh_input_budget=args.dsh_input_budget)
 
 
@@ -1835,7 +1836,7 @@ def _redact_secret_leaves(value):
 
 _QUOTA_FIELD_KEY_RE = re.compile(r'(?i)(?:quota|usage|rate.?limit|window|billing|budget|used_pct|remaining_pct)')
 _QUOTA_CONTEXT_RE = re.compile(
-    r'(?i)(?:quota|usage|5h[_ -]?window|7d[_ -]?window|rolling|rate[_ -]?limit|\bused\b|\bremaining\b|'
+    r'(?i)(?:quota|usage|5h[_ -]?window|7d[_ -]?window|weekly[_ -]?window|rolling|rate[_ -]?limit|\bused\b|\bremaining\b|'
     r'reset|额度|配额|已用|剩余|余额|窗口|套餐|限额)'
 )
 _SCIENTIFIC_CONTENT_KEYS = frozenset({
@@ -2622,7 +2623,8 @@ def _resolve_plan_streams(args, streams, backends):
                 target, files, kind not in ('code', 'gate'), channel, False, profile, tokens, prefix=prefix,
             )
             log_dir = home / ('sessions' if prefix == 'codex' else 'projects' if prefix == 'claude' else 'antigravity' if prefix == 'agy' else 'sessions')
-            chosen = {**stream, 'stream_id': sid, 'target': str(target), 'kind': kind, 'caller': caller,
+            chosen = {**{k: v for k, v in stream.items() if k != 'quota_warning'},
+                      'stream_id': sid, 'target': str(target), 'kind': kind, 'caller': caller,
                       'requested_engine': requested, 'engine': engine, 'tier': tier, 'requested_model': requested_model,
                       'model_display': display, 'timeout': int(stream.get('timeout', args.timeout)),
                       'execution_profile': profile, 'file_count': count, 'estimated_tokens': tokens,
@@ -2760,7 +2762,8 @@ def _resolve_plan_streams(args, streams, backends):
                         suggested_shards=cap_assess['suggested_shards'],
                         allow_override_flag='--allow-over-budget',
                     )
-                chosen = {**stream, 'stream_id': sid, 'target': str(target), 'kind': kind,
+                chosen = {**{k: v for k, v in stream.items() if k != 'quota_warning'},
+                          'stream_id': sid, 'target': str(target), 'kind': kind,
                           'requested_engine': requested, 'requested_model': requested_model, 'engine': engine, 'tier': eff_profile_tier,
                           'timeout': int(stream.get('timeout') or args.timeout), 'execution_profile': profile,
                           'file_count': count, 'estimated_tokens': tokens,
@@ -2914,6 +2917,8 @@ def _render_plan(ticket):
         details += ['', '#### 流 ' + _clean_text(stream['stream_id']).replace('\n', ' ') + '（14 项完整参数明细）', '',
                     '| 序号 | 参数项 | 当前值 |', '| --- | --- | --- |']
         details.extend(row([index, name, value]) for index, (name, value) in enumerate(zip(columns, values), 1))
+        if stream.get('quota_warning'):
+            details += ['', '**额度预警**：', f'- {_clean_text(stream["quota_warning"])}']
         if stream.get('capacity_warnings'):
             details += ['', '**容量与内联预警**：']
             details.extend(f'- {_clean_text(warn)}' for warn in stream['capacity_warnings'])
@@ -2961,12 +2966,19 @@ def _render_plan(ticket):
         else '\n完整 14 项参数明细：尚未落盘（如需持久票据与明细链接请加 --save-ticket）'
     )
     same_family_block = (f'\n{same_family_warning}' if same_family_warning else '')
+    quota_warnings = list(dict.fromkeys(
+        _clean_text(s['quota_warning']).strip()
+        for s in ticket['streams']
+        if s.get('quota_warning')
+    ))
+    quota_warn_block = ('\n' + '\n'.join(f'⚠ {w}' for w in quota_warnings)) if quota_warnings else ''
     ticket['compact_summary_card'] = (
         '工作流背景：' + _clean_text(ticket['workflow_bg'])
         + '\n工作流目标：' + _clean_text(ticket['workflow_goal'])
         + '\n预计后果：' + _clean_text(ticket['workflow_impact'])
         + '\n\n' + overview_markdown
         + same_family_block
+        + quota_warn_block
         + '\n\n' + ledger_line
         + detail_ref
         + popup_footer
@@ -2984,6 +2996,8 @@ def _render_plan(ticket):
         if not s.get('currently_available')
     ]
     quota_brief = ('不可用：' + '，'.join(unavailable_notes)) if unavailable_notes else '额度均可用'
+    if quota_warnings:
+        quota_brief += '；⚠ ' + '；'.join(quota_warnings)
     warn_streams = [
         _clean_text(s['stream_id']).strip()
         for s in ticket['streams']
@@ -3246,6 +3260,7 @@ def cmd_plan(args):
                     streams = [dict(stream) for stream in ticket['streams']]
                     for stream in streams:
                         prefix, _ = _engine_parts(stream['engine'])
+                        stream.pop('quota_warning', None)
                         stream.update(inspect_backend_quota_and_availability(
                             prefix, backends[prefix], stream.get('model'),
                             redact_usage=getattr(args, 'redact', False),
@@ -4355,9 +4370,11 @@ def build_arg_parser():
     parser = argparse.ArgumentParser(description='Antigravity / Codex / Claude Code / DeepSeek Harness 对等任务与审计编排')
     sub = parser.add_subparsers(dest='subcommand', required=True)
     probe = sub.add_parser('probe', help='只读探测程序与配置，认证和执行能力分别验证')
-    probe.add_argument('--discover-models', action='store_true', help='显式执行 agy models 查询并刷新本地模型目录缓存')
+    probe.add_argument('--discover-models', action='store_true', help='显式执行 agy models 与 agy usage 查询并刷新本地目录及额度缓存')
+    probe.add_argument('--refresh-usage', action='store_true', help='显式执行 agy usage --json 刷新本地 Antigravity 额度缓存（零模型 Token 消耗）')
     assess = sub.add_parser('assess', help='只读评估程序、目录元数据和任务选路')
     assess.add_argument('--discover-models', action='store_true', help='显式执行 agy models 查询，结果仅用于本次评估')
+    assess.add_argument('--refresh-usage', action='store_true', help='显式执行 agy usage --json 刷新本地 Antigravity 额度缓存')
     grounding = sub.add_parser('check-grounding', help='文档与重写润色阶段的零黑名单确定性事实锚定核验')
     grounding.add_argument('--target', default='.', help='待核验的文档文件或目录路径')
     grounding.add_argument('--root', default='', help='锚点扫描根目录（省略时按工作区类型自动推断）')
@@ -4419,6 +4436,7 @@ def build_arg_parser():
     plan.add_argument('--workflow-goal', default='', help='工作流目标说明')
     plan.add_argument('--workflow-impact', default='', help='预计后果与影响范围说明')
     plan.add_argument('--save-ticket', action='store_true', help='即使未达重负载阈值也强制保存票据文件')
+    plan.add_argument('--refresh-usage', action='store_true', help='生成票据前显式执行 agy usage --json 刷新本地 Antigravity 额度缓存（默认纯离线读缓存）')
     plan.add_argument('--allow-over-budget', action='store_true', help='允许显式只读文件估算超过目标模型声明上下文窗口')
     plan.add_argument('--full-json', action='store_true', help='标准输出保留完整票据 JSON（含 14 项长表与 execution_profile）；默认仅输出精简视图')
     actions = plan.add_mutually_exclusive_group()

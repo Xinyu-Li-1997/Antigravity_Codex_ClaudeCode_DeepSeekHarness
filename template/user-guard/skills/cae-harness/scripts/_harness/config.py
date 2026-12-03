@@ -1105,6 +1105,82 @@ def _claude_card_quota(info, model_slug):
         return {}
 
 
+def _parse_used_percent(raw):
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.endswith('%'):
+            text = text[:-1].strip()
+        if not text:
+            return None
+        raw = text
+    try:
+        val = float(raw)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return val
+
+
+def _agy_usage_group_key(model_slug):
+    slug = str(model_slug or '').strip().lower()
+    if slug and re.search(r'(?:claude|sonnet|opus|haiku|\bgpt\b|\boss\b)', slug):
+        return 'third_party'
+    return 'gemini'
+
+
+def _read_agy_usage_snapshot(info, now=None):
+    if not isinstance(info, dict):
+        return None
+    snap = None
+    online = info.get('online_quota_snapshot')
+    if isinstance(online, dict) and online.get('source') == 'agy_usage_cli':
+        snap = online
+    else:
+        home = info.get('config_home')
+        if home:
+            home_path = Path(home)
+            cache_file = home_path / 'antigravity-cli' / 'cache' / 'cae_usage_cache.json'
+            try:
+                if (cache_file.is_file() and not _is_link(cache_file)
+                        and not any(_is_link(p) for p in cache_file.parents if home_path in p.parents)):
+                    data = _read_json(cache_file)
+                    if isinstance(data, dict) and data.get('source') == 'agy_usage_cli':
+                        snap = data
+            except OSError:
+                snap = None
+    if not isinstance(snap, dict):
+        return None
+    try:
+        ttl = float(_confirmation_tunables().get('agy_usage_cache_ttl_sec', 14400))
+    except (ValueError, TypeError):
+        ttl = 14400.0
+    if not math.isfinite(ttl) or ttl <= 0:
+        ttl = 14400.0
+    fetched_ts = None
+    raw_epoch = snap.get('fetched_at_epoch')
+    if not isinstance(raw_epoch, bool) and isinstance(raw_epoch, (int, float)) and math.isfinite(float(raw_epoch)):
+        fetched_ts = float(raw_epoch)
+    else:
+        raw_iso = snap.get('fetched_at')
+        if isinstance(raw_iso, str) and raw_iso.strip():
+            try:
+                dt = datetime.datetime.fromisoformat(raw_iso.strip().replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                fetched_ts = dt.timestamp()
+            except (ValueError, OverflowError, OSError):
+                fetched_ts = None
+    if fetched_ts is None:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    if (now_ts - fetched_ts) > ttl or (fetched_ts - now_ts) > 300:
+        return None
+    return snap
+
+
 def inspect_backend_quota_and_availability(prefix, info, model_slug=None, redact_usage=False, *, ignore_cooldown=False):
     matrix = _fleet_profile().get('subscription_matrix', {})
     scheme = (_subscription_model(model_slug, prefix).get('quota_scheme')
@@ -1112,8 +1188,16 @@ def inspect_backend_quota_and_availability(prefix, info, model_slug=None, redact
     enabled = _is_subscription_enabled(prefix, model_slug)
     reason = None if enabled else 'subscription_disabled'
     exceeded, reset, percentages = False, None, []
+    warn_items = []
     plan_type = None
     quantitative_known = False
+    conf_tunables = _confirmation_tunables()
+    block = float(conf_tunables.get('quota_block_percent', 100))
+    try:
+        warn_val = float(conf_tunables.get('quota_warn_percent', 80.0))
+        warn_threshold = warn_val if (math.isfinite(warn_val) and 0 < warn_val < block) else None
+    except (ValueError, TypeError):
+        warn_threshold = None
     if prefix == 'codex':
         for event in _recent_rollout_events(info):
             payload = event.get('payload') or event
@@ -1121,7 +1205,6 @@ def inspect_backend_quota_and_availability(prefix, info, model_slug=None, redact
             if not isinstance(rate, dict):
                 continue
             plan_type = rate.get('plan_type')
-            block = float(_confirmation_tunables().get('quota_block_percent', 100))
             any_expired_window = False
             any_active_window = False
             for name in ('primary', 'secondary'):
@@ -1153,11 +1236,57 @@ def inspect_backend_quota_and_availability(prefix, info, model_slug=None, redact
                 percentages.append(f'{label}:{used:g}%')
                 blocked = not expired and used >= block
                 exceeded |= blocked
+                if not expired and not blocked and warn_threshold is not None and used >= warn_threshold:
+                    warn_items.append((label, used))
             top_flag = bool(rate.get('rate_limit_reached_type') or rate.get('spend_control_reached'))
             if top_flag and (not any_expired_window and (any_active_window or not percentages)):
                 exceeded = True
             break
         quantitative_known = bool(percentages)
+    elif prefix == 'agy':
+        snap = _read_agy_usage_snapshot(info)
+        if isinstance(snap, dict):
+            gkey = _agy_usage_group_key(model_slug)
+            groups = snap.get('groups')
+            windows = {}
+            if isinstance(groups, dict) and isinstance(groups.get(gkey), dict) and isinstance(groups[gkey].get('windows'), dict):
+                windows = groups[gkey]['windows']
+            elif gkey == 'gemini' and isinstance(snap.get('windows'), dict):
+                windows = snap['windows']
+            ordered_labels = [k for k in ('5h_window', 'weekly_window') if k in windows]
+            ordered_labels.extend(k for k in windows if k not in ordered_labels)
+            now_ts = time.time()
+            for label in ordered_labels:
+                win_data = windows.get(label)
+                if not isinstance(win_data, dict) or bool(win_data.get('disabled')):
+                    continue
+                try:
+                    raw_resets = win_data.get('resets_at')
+                    if isinstance(raw_resets, bool) or raw_resets is None:
+                        resets = None
+                    else:
+                        resets = float(raw_resets)
+                        if not math.isfinite(resets) or resets <= 0:
+                            resets = None
+                        elif resets.is_integer():
+                            resets = int(resets)
+                except (ValueError, TypeError):
+                    resets = None
+                expired = resets is not None and now_ts >= resets
+                if not expired and resets is not None:
+                    reset = min(reset or resets, resets)
+                raw_used = win_data.get('used_pct') if 'used_pct' in win_data else win_data.get('used_percent')
+                used = _parse_used_percent(raw_used)
+                if used is None:
+                    continue
+                if expired:
+                    used = 0.0
+                percentages.append(f'{label}:{used:g}%')
+                blocked = not expired and used >= block
+                exceeded |= blocked
+                if not expired and not blocked and warn_threshold is not None and used >= warn_threshold:
+                    warn_items.append((label, used))
+            quantitative_known = bool(percentages)
     elif prefix == 'claude':
         card = _claude_card_quota(info, model_slug)
         scheme = card.get('quota_scheme') or scheme
@@ -1189,6 +1318,16 @@ def inspect_backend_quota_and_availability(prefix, info, model_slug=None, redact
     result = {'currently_available': reason is None, 'unavailable_reason': reason,
               'subscription_enabled': enabled, 'quota_scheme': scheme, 'quota_exceeded': bool(exceeded),
               'quota_summary': summary, 'resets_at': reset}
+    if warn_items and not exceeded:
+        if redact_usage:
+            result['quota_warning'] = f'{prefix} 订阅窗口占用接近上限，建议非必要重任务分流至其他可用后端'
+        else:
+            detail_parts = [
+                f'{lbl} 已用 {used_v:g}%（剩余 {max(0.0, round(100.0 - used_v, 1)):g}%）'
+                for lbl, used_v in warn_items
+            ]
+            hint = '建议非必要重任务优先分流至 Codex 或 DSH' if prefix == 'agy' else '建议非必要重任务优先分流至其他可用后端'
+            result['quota_warning'] = f'{prefix} 额度紧张：' + '，'.join(detail_parts) + '；' + hint
     if plan_type is not None and not redact_usage:
         result['plan_type'] = plan_type
     if cooldown:
