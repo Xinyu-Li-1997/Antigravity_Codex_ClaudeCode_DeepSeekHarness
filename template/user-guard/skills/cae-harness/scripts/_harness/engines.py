@@ -3615,13 +3615,16 @@ def _snapshot_ignore_dirs_for(scopes=(), *, include_build=False):
     return ignored
 
 
-def _changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None, check_git=False):
+def _changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None, check_git=False, out_after=None):
     before_uses_stat = any(
         isinstance(val, str) and val.startswith('stat:')
         for key, val in (before or {}).items()
         if key != '.' and not key.endswith('/')
     )
     after = snapshot_files(root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, fast_stat=before_uses_stat)
+    if out_after is not None:
+        out_after.clear()
+        out_after.update(after)
     if check_git:
         previous_git_state = getattr(before, 'git_state', None)
         if previous_git_state is False or previous_git_state != getattr(after, 'git_state', None):
@@ -3646,10 +3649,11 @@ def _changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_
             'scope_notice': '需使用独立任务目录，快照无法区分并发写入来源，检查不自动回滚。'}
 
 
-def _safe_changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None, check_git=False):
+def _safe_changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None, check_git=False, out_after=None):
     try:
         report = _changes_report(
-            before, root, scopes, readonly, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, check_git=check_git
+            before, root, scopes, readonly, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, check_git=check_git,
+            out_after=out_after,
         )
         report['scope_verified'] = True
         return report

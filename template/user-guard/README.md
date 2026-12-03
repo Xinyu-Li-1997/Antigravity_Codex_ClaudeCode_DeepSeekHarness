@@ -15,7 +15,7 @@
 | [skills/cae-axioms/](skills/cae-axioms/) | 仅在点名时加载的公理审查技能，包含四层条款级单向公理分册、双档硬公理状态机、零 Mathlib 纯核 Lean 4 校验与净室 `packet_replay` 协议（零常驻钩子） |
 | [skills/fleet-evolve/](skills/fleet-evolve/) | 仅留上游配置仓库使用的工具链评估、四端协议探针消费、提案审批与双平台同步规程（不向宿主目录分发） |
 
-共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)。安装器在镜像同步时同步将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/`、四端 `skills/cae-harness/scripts/_harness/uguard_core.py` 及启用本地路由时的 `~/.claude/router/uguard_core.py`。
+共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)。安装器在镜像同步时一并将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/`、四端 `skills/cae-harness/scripts/_harness/uguard_core.py`、四端 `skills/cae-axioms/scripts/_axiom_lib/uguard_core.py` 及启用本地路由时的 `~/.claude/router/uguard_core.py`。
 
 ## 本地静态校验
 

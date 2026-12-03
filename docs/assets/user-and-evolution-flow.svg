@@ -107,9 +107,9 @@
   <g>
     <rect x="766" y="324" width="624" height="142" rx="12" fill="#ffffff" stroke="#c5b6e3"/>
     <text x="786" y="354" class="heading">2. 四端四值能力探针与双轨信号（--audit-upgrade）</text>
-    <text x="786" y="382" class="body">只读采集 capability_matrix、插件清单校验与模式指南覆盖度（四值证据口径）。</text>
+    <text x="786" y="382" class="body">只读采集 capability_matrix、插件清单校验与模式指南覆盖度（四值能力证据）。</text>
     <text x="786" y="408" class="body">运维阻断进 recommended_actions（20 项），协议演进进 evolution_signals，互不混扰。</text>
-    <text x="786" y="434" class="body">core_sha256 全覆锁定核心代码与测试；日常派工仅离线读取，不联网查榜单。</text>
+    <text x="786" y="434" class="body">core_sha256 全量锁定核心代码与测试；日常派工仅离线读取，不联网查榜单。</text>
   </g>
 
   <!-- Branch after Step 2: audit exits cleanly on right; full/hygiene goes down to Step 3 -->
@@ -133,6 +133,6 @@
     <text x="786" y="722" class="heading">4. 双端同步、全仓验收与发版提醒</text>
     <text x="786" y="750" class="body">获批后同步本机；同时使用 Windows 与 WSL2 时须两侧分别同步并核验零漂移。</text>
     <text x="786" y="776" class="body">主会话客户端升级或切换时，经重启前后两步状态锁核验归位。</text>
-    <text x="786" y="802" class="body">全量回归与 check-grounding 过关；推后提醒确认标签、Release 与 DOI。</text>
+    <text x="786" y="802" class="body">全量回归与 check-grounding 过关；推送后提醒确认标签、Release 与 DOI。</text>
   </g>
 </svg>

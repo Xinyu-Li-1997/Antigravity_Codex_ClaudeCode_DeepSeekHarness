@@ -10,6 +10,8 @@
   - ④ 低维整数向量双向与联立反例：标量二次泛函严格单调递减与正性/线性守恒双向无蕴含且联合可满足（层 1.5 原型 I/II/IV.2）
 -/
 
+set_option autoImplicit false
+
 namespace CaeAxioms.ConvexDirectSum
 
 /-- 显式参数化非退化有序交换环规格（纯 Init 零 Mathlib 依赖，排除 0 < 0 与单点零环退化模型）。 -/
@@ -427,7 +429,8 @@ theorem scalar_functional_positivity_conservation_jointly_satisfiable :
       (0 < u0.1 ∧ 0 < u0.2) ∧
       (0 < u1.1 ∧ 0 < u1.2) ∧
       (u1.1 + u1.2 = u0.1 + u0.2) ∧
+      quadFunctional u1 < quadFunctional u0 ∧
       quadFunctional u1 ≤ quadFunctional u0 :=
-  ⟨(1, 1), (1, 1), by decide⟩
+  ⟨(3, 1), (2, 2), by decide⟩
 
 end CaeAxioms.ConvexDirectSum

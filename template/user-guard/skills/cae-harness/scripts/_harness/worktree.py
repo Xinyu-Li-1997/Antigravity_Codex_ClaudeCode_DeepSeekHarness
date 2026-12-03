@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""_harness.worktree - 可写无头流工作树隔离、工具缓存防污与原子回写协议（B10）。"""
+"""_harness.worktree - 可写无头流工作树隔离、工具缓存防污与原子回写协议。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -202,18 +203,60 @@ def _unlink_link_only(path: Path) -> None:
             path.rmdir()
 
 
+def _resolve_commit_lock_root(src_root: Path, git_info: Optional[Dict[str, Any]] = None) -> Path:
+    """统一解析工作树原子回写与宿主机快照共享的仓库锁根，避免热路径额外派生 git 进程。"""
+    resolved = Path(src_root).expanduser().resolve()
+    if isinstance(git_info, dict) and git_info.get('git_top') is not None:
+        return Path(git_info['git_top']).resolve()
+    for anc in (resolved, *resolved.parents):
+        if os.path.lexists(anc / '.git'):
+            return anc
+    return resolved
+
+
+_INPROC_COMMIT_LOCKS_GUARD = threading.Lock()
+_INPROC_COMMIT_LOCKS: Dict[str, threading.Lock] = {}
+
+
+@contextlib.contextmanager
+def worktree_commit_lock(
+    src_root: Path,
+    *,
+    git_info: Optional[Dict[str, Any]] = None,
+    lock_dir: Optional[Path] = None,
+    label: str = '隔离工作树原子回写',
+):
+    """串行化同一仓库根上的工作树原子回写与宿主机目录快照，防止并发流观测到瞬态 .tmp 换名文件或撕裂基线。"""
+    resolved = Path(src_root).expanduser().resolve()
+    fold = os.name == 'nt' or resolved.as_posix().startswith('/mnt/')
+    lock_root = _resolve_commit_lock_root(resolved, git_info=git_info)
+    lock_root_key = str(lock_root).casefold() if fold else str(lock_root)
+    repo_key = hashlib.sha256(lock_root_key.encode('utf-8')).hexdigest()[:16]
+    lock_base = Path(lock_dir) if lock_dir is not None else _default_worktree_lock_dir()
+    inproc_key = f'{lock_base.resolve()}:wt_commit_{repo_key}'
+    with _INPROC_COMMIT_LOCKS_GUARD:
+        tlock = _INPROC_COMMIT_LOCKS.setdefault(inproc_key, threading.Lock())
+    with tlock:
+        with _directory_file_lock(lock_base, f'wt_commit_{repo_key}', label=label):
+            yield
+
+
 def _overlay_workspace_state(
     src_root: Path,
     dst_root: Path,
     *,
     ignore_dirs: Optional[Iterable[str]] = None,
     ignore_patterns: Optional[List[str]] = None,
+    src_snap: Optional[Dict[str, Any]] = None,
+    dst_snap: Optional[Dict[str, Any]] = None,
 ) -> None:
     """将源工作区当前未提交改动（含未跟踪文件与删除）无链接地同步到隔离工作树。"""
     from . import engines as _engines
 
-    src_snap = _engines.snapshot_files(src_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
-    dst_snap = _engines.snapshot_files(dst_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+    if src_snap is None:
+        src_snap = _engines.snapshot_files(src_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+    if dst_snap is None:
+        dst_snap = _engines.snapshot_files(dst_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
     dst_resolved = dst_root.resolve()
 
     def _clear_dst_chain(rel_path: str, *, for_dir: bool) -> None:
@@ -277,11 +320,13 @@ def _copy_non_git_workspace(
     *,
     ignore_dirs: Optional[Iterable[str]] = None,
     ignore_patterns: Optional[List[str]] = None,
+    src_snap: Optional[Dict[str, Any]] = None,
 ) -> None:
     from . import engines as _engines
 
     dst_root.mkdir(parents=True, exist_ok=True)
-    src_snap = _engines.snapshot_files(src_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+    if src_snap is None:
+        src_snap = _engines.snapshot_files(src_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
     for key, val in sorted(src_snap.items()):
         if key.endswith('/'):
             (dst_root / key.rstrip('/')).mkdir(parents=True, exist_ok=True)
@@ -336,21 +381,27 @@ def create_isolated_worktree(
     ignore_patterns: Optional[List[str]] = None,
     scratch_parent: Optional[Path] = None,
     base_env: Optional[Dict[str, str]] = None,
+    lock_dir: Optional[Path] = None,
 ):
     """创建隔离工作树与独占工具缓存，退出时无论成功/失败/超时均彻底清理绝不留残。"""
     from . import engines as _engines
 
     src_root = Path(root).expanduser().resolve()
+    fold = os.name == 'nt' or src_root.as_posix().startswith('/mnt/')
     git_info = detect_git_worktree_info(src_root) if mode == 'git_worktree' else None
     effective_mode = 'git_worktree' if git_info is not None else 'temp_copy'
-    src_before_snap = _engines.snapshot_files(src_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
     parent_dir = str(scratch_parent) if scratch_parent is not None else None
-    git_lock_base = _default_worktree_lock_dir() if (effective_mode == 'git_worktree' and git_info is not None) else None
-    git_lock_key = (
-        f"wt_git_{hashlib.sha256(str(git_info['git_top'].resolve()).encode('utf-8')).hexdigest()[:16]}"
+    git_lock_base = (
+        (Path(lock_dir) if lock_dir is not None else _default_worktree_lock_dir())
         if (effective_mode == 'git_worktree' and git_info is not None)
         else None
     )
+    if effective_mode == 'git_worktree' and git_info is not None:
+        git_top_str = str(git_info['git_top'].resolve())
+        git_top_key = git_top_str.casefold() if fold else git_top_str
+        git_lock_key = f"wt_git_{hashlib.sha256(git_top_key.encode('utf-8')).hexdigest()[:16]}"
+    else:
+        git_lock_key = None
     with _managed_temp_dir(prefix='cae-harness-wt-', dir=parent_dir) as wt_base:
         scratch_root = wt_base / 'scratch'
         wt_top = wt_base / f'wt_{uuid.uuid4().hex[:12]}'
@@ -376,10 +427,21 @@ def create_isolated_worktree(
                 rel_sub = git_info['rel_subdir']
                 iso_root = (wt_top / rel_sub) if str(rel_sub) not in ('', '.') else wt_top
                 iso_root.mkdir(parents=True, exist_ok=True)
-                _overlay_workspace_state(src_root, iso_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+                # 私有隔离目录快照在锁外预采，缩短共享仓库提交锁持有时间
+                iso_pre_snap = _engines.snapshot_files(iso_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+                with worktree_commit_lock(src_root, git_info=git_info, lock_dir=lock_dir, label='工作区一致性快照'):
+                    src_before_snap = _engines.snapshot_files(src_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+                    _overlay_workspace_state(
+                        src_root, iso_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns,
+                        src_snap=src_before_snap, dst_snap=iso_pre_snap,
+                    )
             else:
                 iso_root = wt_top
-                _copy_non_git_workspace(src_root, iso_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+                with worktree_commit_lock(src_root, git_info=git_info, lock_dir=lock_dir, label='工作区一致性快照'):
+                    src_before_snap = _engines.snapshot_files(src_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
+                    _copy_non_git_workspace(
+                        src_root, iso_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, src_snap=src_before_snap,
+                    )
             iso_before_snap = _engines.snapshot_files(iso_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
             yield IsolatedWorktree(
                 src_root=src_root,
@@ -496,16 +558,6 @@ def commit_isolated_changes(
     src_root = wt.src_root.resolve()
     iso_root = wt.iso_root.resolve()
     fold = os.name == 'nt' or src_root.as_posix().startswith('/mnt/')
-    lock_root = src_root
-    if isinstance(wt.git_info, dict) and wt.git_info.get('git_top') is not None:
-        lock_root = Path(wt.git_info['git_top']).resolve()
-    else:
-        detected_git = detect_git_worktree_info(src_root)
-        if detected_git is not None and detected_git.get('git_top') is not None:
-            lock_root = Path(detected_git['git_top']).resolve()
-    lock_root_key = str(lock_root).casefold() if fold else str(lock_root)
-    repo_key = hashlib.sha256(lock_root_key.encode('utf-8')).hexdigest()[:16]
-    lock_base = Path(lock_dir) if lock_dir is not None else _default_worktree_lock_dir()
 
     def _validate_rel_inside_roots(raw_rel: str) -> Tuple[str, bool, Path, Path]:
         rel_norm = str(raw_rel).replace('\\', '/')
@@ -564,7 +616,7 @@ def commit_isolated_changes(
         if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
             raise HarnessError(f'拒绝覆写或替换硬链接目标路径: {display_rel}', 'worktree_commit_error')
 
-    with _directory_file_lock(lock_base, f'wt_commit_{repo_key}', label='隔离工作树原子回写'):
+    with worktree_commit_lock(src_root, git_info=wt.git_info, lock_dir=lock_dir, label='隔离工作树原子回写'):
         # 1. 全量前置校验：规范化路径去重（合并 d 与 d/）、路径边界、链接/硬链拒绝、大小写重命名与并发冲突检测
         parsed_by_rel: Dict[str, Tuple[str, str, Path, Path, bool]] = {}
         deleting_rels: set[str] = set()
@@ -834,6 +886,11 @@ def commit_isolated_changes(
                         link_check=_is_link,
                     )
                     committed.append(rel)
+            committed_unique = sorted(dict.fromkeys(committed))
+            committed_snapshots = {
+                cp: _snapshot_single_entry(src_root, cp.rstrip('/'))
+                for cp in committed_unique
+            }
         except (OSError, HarnessError) as exc:
             rb_errors = _rollback_touched()
             if isinstance(exc, HarnessError):
@@ -849,7 +906,8 @@ def commit_isolated_changes(
             ) from exc
         return {
             'committed': True,
-            'committed_files': sorted(dict.fromkeys(committed)),
+            'committed_files': committed_unique,
+            'committed_snapshots': committed_snapshots,
             'scope_report': report,
         }
 

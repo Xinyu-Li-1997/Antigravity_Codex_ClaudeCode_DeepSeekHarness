@@ -292,16 +292,20 @@ class TestV31ArchInvariantsOffline(unittest.TestCase):
             proc = subprocess.run(cli_args, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
             self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
-            # 核验关键 uguard_core.py 分发落位（含 DSH _harness 与 Claude router）
+            # 核验关键 uguard_core.py 分发落位（含四端 _harness、四端 _axiom_lib 与 Claude router）
             expected_core_targets = [
                 agy_dir / "hooks" / "_lib" / "uguard_core.py",
                 agy_dir / "skills" / "cae-harness" / "scripts" / "_harness" / "uguard_core.py",
+                agy_dir / "skills" / "cae-axioms" / "scripts" / "_axiom_lib" / "uguard_core.py",
                 codex_dir / "hooks" / "_lib" / "uguard_core.py",
                 codex_dir / "skills" / "cae-harness" / "scripts" / "_harness" / "uguard_core.py",
+                codex_dir / "skills" / "cae-axioms" / "scripts" / "_axiom_lib" / "uguard_core.py",
                 claude_dir / "hooks" / "_lib" / "uguard_core.py",
                 claude_dir / "skills" / "cae-harness" / "scripts" / "_harness" / "uguard_core.py",
+                claude_dir / "skills" / "cae-axioms" / "scripts" / "_axiom_lib" / "uguard_core.py",
                 claude_dir / "router" / "uguard_core.py",
                 dsh_dir / "skills" / "cae-harness" / "scripts" / "_harness" / "uguard_core.py",
+                dsh_dir / "skills" / "cae-axioms" / "scripts" / "_axiom_lib" / "uguard_core.py",
             ]
             src_core_bytes = (HOOKS_DIR / "_lib" / "uguard_core.py").read_bytes()
             for dst in expected_core_targets:
@@ -1849,13 +1853,13 @@ class TestV31HarnessB10B12Offline(unittest.TestCase):
         s2_invoke_done = threading.Event()
         s2_after_claim_done = threading.Event()
         s2_tid: list[int] = []
-        orig_single_snap = HARNESS_WORKTREE._snapshot_single_entry
+        orig_safe_changes = HARNESS._safe_changes_report
 
-        def synced_single_snap(*a, **kw):
-            snap = orig_single_snap(*a, **kw)
+        def synced_changes_report(*a, **kw):
+            rep = orig_safe_changes(*a, **kw)
             if s2_invoke_done.is_set() and s2_tid and threading.get_ident() == s2_tid[0]:
                 s2_after_claim_done.set()
-            return snap
+            return rep
 
         def run_claims(spec, target_dir, prompt, backends, schema, *rest, **kwargs):
             if "edit b" in prompt:
@@ -1863,14 +1867,14 @@ class TestV31HarnessB10B12Offline(unittest.TestCase):
                 (ws / "b.py").write_text("b = 20\n", encoding="utf-8")
                 s2_invoke_done.set()
                 return dict(_TASK_OK)
-            # S1 等 S2 完成其事后快照并经 _snapshot_single_entry 记录 _owned_claims 后，再越界覆写 b.py
+            # S1 等 S2 完成其事后快照（含同快照 _owned_claims 哈希提取）后，再越界覆写 b.py
             self.assertTrue(s2_after_claim_done.wait(5.0), "S2 _owned_claims 记录未按期完成")
             (ws / "a.py").write_text("a = 2\n", encoding="utf-8")
             (ws / "b.py").write_text("STOLEN_BY_S1\n", encoding="utf-8")
             return dict(_TASK_OK)
 
         with mock.patch.object(HARNESS, "_args_backends", return_value=be), \
-             mock.patch.object(HARNESS_WORKTREE, "_snapshot_single_entry", side_effect=synced_single_snap), \
+             mock.patch.object(HARNESS, "_safe_changes_report", side_effect=synced_changes_report), \
              mock.patch.object(HARNESS, "invoke_engine", side_effect=run_claims):
             rc_c, rep_c = self._capture(HARNESS.cmd_batch, self._args("batch", "--spec-file", str(spec_claims)))
         self.assertEqual(rc_c, 3, rep_c)
@@ -3464,13 +3468,13 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
         s1_done = threading.Event()
         s1_after_masked_snap = threading.Event()
         s1_tid: list[int] = []
-        orig_single_snap = HARNESS_WORKTREE._snapshot_single_entry
+        orig_safe_changes = HARNESS._safe_changes_report
 
-        def track_s1_single_snap(*a, **kw):
-            snap = orig_single_snap(*a, **kw)
+        def track_s1_changes_report(*a, **kw):
+            rep = orig_safe_changes(*a, **kw)
             if s1_done.is_set() and s1_tid and threading.get_ident() == s1_tid[0]:
                 s1_after_masked_snap.set()
-            return snap
+            return rep
 
         def run_diff_hash(spec, target_dir, prompt, backends, schema, *rest, **kwargs):
             diff_start_barrier.wait()
@@ -3480,13 +3484,13 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
                 (ws2 / "b.py").write_text("S1_TAMPERED_B\n", encoding="utf-8")
                 s1_done.set()
                 return dict(_TASK_OK)
-            # S2 等 S1 完成 _peer_masked 哈希快照后再合法写入自己的 b.py（新内容不同哈希，且 o_t1 > m_t1）
+            # S2 等 S1 完成 _safe_changes_report（含同快照 _peer_masked 哈希提取）后再合法写入自己的 b.py（新内容不同哈希，且 o_t1 > m_t1）
             self.assertTrue(s1_after_masked_snap.wait(5.0))
             (ws2 / "b.py").write_text("S2_LEGIT_B\n", encoding="utf-8")
             return dict(_TASK_OK)
 
         with mock.patch.object(HARNESS, "_args_backends", return_value=be), \
-             mock.patch.object(HARNESS_WORKTREE, "_snapshot_single_entry", side_effect=track_s1_single_snap), \
+             mock.patch.object(HARNESS, "_safe_changes_report", side_effect=track_s1_changes_report), \
              mock.patch.object(HARNESS, "invoke_engine", side_effect=run_diff_hash):
             rc2, rep2 = self._capture(HARNESS.cmd_batch, self._args("batch", "--spec-file", str(spec2)))
         self.assertEqual(rc2, 3, rep2)
@@ -3589,6 +3593,82 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
         for st_rep in rep_mix["streams"]:
             self.assertEqual(st_rep["status"], "ok", st_rep)
             self.assertEqual(st_rep.get("scope_violations"), [], st_rep)
+
+        # 5) 确定性竞态回归：worktree 流原子回写持有 .tmp 瞬态文件期间，同波次共享目录流快照必须经 worktree_commit_lock 串行化，绝不观测到 .tmp 文件
+        repo_race = self.root / "w4_tmp_race_repo"
+        self._init_git_repo(repo_race)
+        spec_race = self.root / "w4_spec_race.json"
+        spec_race.write_text(
+            json.dumps(
+                [
+                    {"stream_id": "R1", "target": str(repo_race), "kind": "code", "engine": "codex:default", "write_scope": ["a.py"], "subtask": "edit a", "wave": 1},
+                    {"stream_id": "R2", "target": str(repo_race), "kind": "code", "engine": "agy:default", "write_scope": ["b.py"], "subtask": "edit b", "wave": 1},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        race_lock = threading.Lock()
+        race_wt_assigned = [False]
+        mid_commit_ev = threading.Event()
+        real_atomic_write_bytes = HARNESS_WORKTREE._uguard.atomic_write_bytes
+
+        def race_should_use_wt(root_p, **kw):
+            with race_lock:
+                if not race_wt_assigned[0]:
+                    race_wt_assigned[0] = True
+                    return True, "git_worktree"
+            self.assertTrue(mid_commit_ev.wait(10.0), "等待 worktree 原子回写进入瞬态 .tmp 窗口超时")
+            return False, "shared_dir_test"
+
+        def slow_atomic_write_bytes(target_path, data, **kw):
+            tp = Path(target_path)
+            sim_tmp = tp.with_name(f".{tp.name}.tmp.999999.deadbeef")
+            sim_tmp.write_bytes(data)
+            try:
+                mid_commit_ev.set()
+                time.sleep(0.15)
+            finally:
+                sim_tmp.unlink(missing_ok=True)
+            return real_atomic_write_bytes(target_path, data, **kw)
+
+        def run_race(spec, target_dir, prompt, backends, schema, *rest, **kwargs):
+            t_res = Path(target_dir).resolve()
+            my_file = "a.py" if "edit a" in prompt else "b.py"
+            (t_res / my_file).write_text(f"# RACE_EDIT_{my_file}\n", encoding="utf-8")
+            return dict(_TASK_OK)
+
+        with mock.patch.object(HARNESS, "_args_backends", return_value=be), \
+             mock.patch.object(HARNESS_WORKTREE, "should_use_isolated_worktree", side_effect=race_should_use_wt), \
+             mock.patch.object(HARNESS_WORKTREE._uguard, "atomic_write_bytes", side_effect=slow_atomic_write_bytes), \
+             mock.patch.object(HARNESS, "invoke_engine", side_effect=run_race):
+            rc_race, rep_race = self._capture(HARNESS.cmd_batch, self._args("batch", "--spec-file", str(spec_race)))
+        self.assertEqual(rc_race, 0, f"worktree 原子回写瞬态 .tmp 窗口不得污染并发共享目录快照: {rep_race}")
+        for st_rep in rep_race["streams"]:
+            self.assertEqual(st_rep["status"], "ok", st_rep)
+            self.assertEqual(st_rep.get("scope_violations"), [], st_rep)
+
+        # (6) 写后 _snapshot_single_entry 抛出 PermissionError 时必须触发 _rollback_touched 完整还原宿主文件
+        ws_rb = self.root / "w4_rollback_post_snap"
+        ws_rb.mkdir()
+        (ws_rb / "a.py").write_text("ORIGINAL = 1\n", encoding="utf-8")
+        with HARNESS_WORKTREE.create_isolated_worktree(ws_rb, mode="temp_copy") as wt_rb:
+            (wt_rb.iso_root / "a.py").write_text("MODIFIED = 2\n", encoding="utf-8")
+            real_snap_entry = HARNESS_WORKTREE._snapshot_single_entry
+            snap_calls = {"n": 0}
+
+            def fail_post_write_snap(root_p, rel_p, **kw):
+                snap_calls["n"] += 1
+                # 第 1 次为冲突预检，写后快照在第 2 次触发
+                if snap_calls["n"] >= 2:
+                    raise PermissionError("injected post-write snapshot EACCES")
+                return real_snap_entry(root_p, rel_p, **kw)
+
+            with mock.patch.object(HARNESS_WORKTREE, "_snapshot_single_entry", side_effect=fail_post_write_snap):
+                with self.assertRaises(HARNESS.HarnessError) as ctx_rb:
+                    HARNESS_WORKTREE.commit_isolated_changes(wt_rb, ["a.py"])
+            self.assertEqual(ctx_rb.exception.status, "worktree_commit_error")
+            self.assertTrue(ctx_rb.exception.details.get("rollback_ok"), ctx_rb.exception.details)
+            self.assertEqual((ws_rb / "a.py").read_text(encoding="utf-8"), "ORIGINAL = 1\n")
 
     def test_w5_batch_gate_non_final_round_verify_violation_caught_and_build_artifacts_allowed(self) -> None:
         ws = self.root / "w5_gate_ws"

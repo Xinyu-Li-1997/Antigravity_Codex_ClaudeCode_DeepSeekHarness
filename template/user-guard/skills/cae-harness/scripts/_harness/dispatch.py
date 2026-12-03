@@ -3638,9 +3638,17 @@ def cmd_batch(args):
                     fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
                     stream_initial_keys = None
 
+                    def _host_snap_lock():
+                        return (
+                            worktree.worktree_commit_lock(root, label='工作区一致性快照')
+                            if wt is None
+                            else contextlib.nullcontext()
+                        )
+
                     for round_num in range(1, stream_max_rounds + 1):
                         round_start = time.monotonic()
-                        before = snapshot_files(exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
+                        with _host_snap_lock():
+                            before = snapshot_files(exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
                         if stream_initial_keys is None:
                             stream_initial_keys = {
                                 (k.casefold() if fold else k) for k in before
@@ -3696,9 +3704,12 @@ def cmd_batch(args):
                                     invocation['token_usage'] = dict(acc_usage)
                                 elif acc_usage is not None:
                                     invocation['token_usage'] = dict(acc_usage)
-                            scope = _safe_changes_report(
-                                before, exec_root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns
-                            )
+                            scope_after_snap = {}
+                            with _host_snap_lock():
+                                scope = _safe_changes_report(
+                                    before, exec_root, scopes, readonly, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                                    out_after=scope_after_snap,
+                                )
                             round_end = time.monotonic()
                             staged_declared = bool(readonly and invocation.get('staged_readonly_workspace'))
                             staged_scope = invocation.pop('staged_scope', None)
@@ -3722,9 +3733,12 @@ def cmd_batch(args):
                                     scope[field] = [p for p in scope[field] if not _scope_matches(p, cur_peers, fold)]
                             if peer_masked:
                                 for mp in peer_masked:
+                                    mp_val = scope_after_snap.get(mp)
+                                    if mp_val is None and mp.endswith('/'):
+                                        mp_val = scope_after_snap.get(mp.rstrip('/'))
                                     all_peer_masked_entries.append((
                                         mp,
-                                        worktree._snapshot_single_entry(exec_root, mp.rstrip('/')),
+                                        mp_val,
                                         round_start,
                                         round_end,
                                     ))
@@ -3754,9 +3768,12 @@ def cmd_batch(args):
                                 viol_set = set(scope.get('scope_violations') or ())
                                 for cp in scope['changed_files']:
                                     if cp not in viol_set and (not scopes or _scope_matches(cp, scopes, fold)):
+                                        cp_val = scope_after_snap.get(cp)
+                                        if cp_val is None and cp.endswith('/'):
+                                            cp_val = scope_after_snap.get(cp.rstrip('/'))
                                         owned_claim_entries.append((
                                             cp,
-                                            worktree._snapshot_single_entry(exec_root, cp.rstrip('/')),
+                                            cp_val,
                                             round_start,
                                             round_end,
                                         ))
@@ -3786,9 +3803,10 @@ def cmd_batch(args):
                             )
                         if not readonly and stream.get('verify_cmd'):
                             verify_env = _build_verify_env(verify_env_base)
-                            after_worker_snap = snapshot_files(
-                                exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
-                            )
+                            with _host_snap_lock():
+                                after_worker_snap = snapshot_files(
+                                    exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                                )
                             verify_start = time.monotonic()
                             verification = run_process(
                                 stream['verify_cmd'], exec_root, timeout_sec=stream['timeout'],
@@ -3807,10 +3825,13 @@ def cmd_batch(args):
                             }
                             # W5: 每一轮 verify_cmd 结束后均执行范围复核（防首轮失败写出越界文件在后续轮次被基准吸收）；
                             # 同时豁免标准构建与测试缓存目录产物（build/dist/target/.pytest_cache 等），不误杀常规构建验收。
-                            post_verify_scope = _safe_changes_report(
-                                after_worker_snap, exec_root, scopes, False,
-                                ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
-                            )
+                            verify_after_snap = {}
+                            with _host_snap_lock():
+                                post_verify_scope = _safe_changes_report(
+                                    after_worker_snap, exec_root, scopes, False,
+                                    ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
+                                    out_after=verify_after_snap,
+                                )
                             verify_end = time.monotonic()
                             v_peers = () if wt is not None else snapshot_peers()
                             v_peer_masked = [
@@ -3825,9 +3846,12 @@ def cmd_batch(args):
                                     ]
                             if v_peer_masked:
                                 for mp in v_peer_masked:
+                                    mp_val = verify_after_snap.get(mp)
+                                    if mp_val is None and mp.endswith('/'):
+                                        mp_val = verify_after_snap.get(mp.rstrip('/'))
                                     all_peer_masked_entries.append((
                                         mp,
-                                        worktree._snapshot_single_entry(exec_root, mp.rstrip('/')),
+                                        mp_val,
                                         verify_start,
                                         verify_end,
                                     ))
@@ -3897,12 +3921,18 @@ def cmd_batch(args):
                                 result['committed_files'] = committed_files
                                 result['changed_files'] = list(committed_files)
                                 # 混合波次中将成功原子回写到宿主仓的授权路径登记入 _owned_claims，避免同波次共享目录流误背 scope_violation
+                                commit_snaps = commit_res.get('committed_snapshots') or {}
                                 wt_claim_entries = []
                                 for cp in committed_files:
                                     if not scopes or _scope_matches(cp, scopes, fold):
+                                        cp_val = (
+                                            commit_snaps[cp]
+                                            if cp in commit_snaps
+                                            else worktree._snapshot_single_entry(root, cp.rstrip('/'))
+                                        )
                                         wt_claim_entries.append((
                                             cp,
-                                            worktree._snapshot_single_entry(root, cp.rstrip('/')),
+                                            cp_val,
                                             commit_t0,
                                             commit_t1,
                                         ))

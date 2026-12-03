@@ -4,12 +4,14 @@
   DissipationGeneric.lean
   层 2M（正测度理性力学与热力学公理底座 · 第三节不可逆耗散与双退化正交）零 Mathlib 纯核 Lean 4 骨架：
   - 非退化有序交换环规格 RingSpec（排除 0 ≤ -1 与单点零环退化序模型）
-  - ① 偶宇称反对称矩阵二次型恒为零（含非零矩阵作用而二次型为零的显式见证）
-  - ② 正测度相邻控制体有限差交换流非负熵产（含全局对称半正定算子条件与单向求值引理）
+  - ① 反对称矩阵零二次型（含非零矩阵作用而二次型为零的显式见证）与无分母对称部二次型恒等式 2(vᵀ L v) = vᵀ (L + Lᵀ) v
+  - ② 正测度相邻控制体有限差交换流非负熵产（含全局半正定二次型算子条件与单向求值引理）
   - ③a 给定动力学分解后的逐态配对引理 GenericSystem（dE/dt = 0 且 dS/dt >= 0）
   - ③b 算子级 GENERIC 双退化公设 GenericOperatorSystem（L ∇S = 0, M ∇E = 0 导出逐态守恒与熵增）
        并附三维双活跃非平凡构造见证（R_rev ≠ 0 ∧ D_irr ≠ 0 ∧ dE/dt = 0 ∧ dS/dt = 1 > 0）
 -/
+
+set_option autoImplicit false
 
 namespace CaeAxioms.DissipationGeneric
 
@@ -145,6 +147,12 @@ def matAdd2 (R : RingSpec) (A B : Mat2 R) : Mat2 R where
   m21 := R.add A.m21 B.m21
   m22 := R.add A.m22 B.m22
 
+def matTranspose2 (R : RingSpec) (A : Mat2 R) : Mat2 R where
+  m11 := A.m11
+  m12 := A.m21
+  m21 := A.m12
+  m22 := A.m22
+
 def quadForm2 (R : RingSpec) (A : Mat2 R) (v : Vec2 R) : R.Carrier :=
   inner2 R v (matVec2 R A v)
 
@@ -169,6 +177,35 @@ theorem antisym_nontrivial_witness :
   intro h
   have h1 : (1 : Int) = 0 := congrArg Vec2.x1 h
   exact (by decide : (1 : Int) ≠ 0) h1
+
+/-- ①c 机证定理（无分母对称部二次型恒等式）：对任意二维矩阵 L 与向量 v，2(vᵀ L v) = vᵀ (L + Lᵀ) v。 -/
+theorem quadForm2_double_eq_sym_part (R : RingSpec) (L : Mat2 R) (v : Vec2 R) :
+    R.add (quadForm2 R L v) (quadForm2 R L v) =
+    quadForm2 R (matAdd2 R L (matTranspose2 R L)) v := by
+  unfold quadForm2 inner2 matVec2 matAdd2 matTranspose2
+  dsimp only
+  rw [add_mul, add_mul, add_mul, add_mul]
+  rw [R.mul_add, R.mul_add, R.mul_add, R.mul_add, R.mul_add, R.mul_add, R.mul_add, R.mul_add]
+  have h12 : R.mul v.x1 (R.mul L.m21 v.x2) = R.mul v.x2 (R.mul L.m21 v.x1) := by
+    rw [← R.mul_assoc, R.mul_comm v.x1 L.m21, R.mul_assoc, R.mul_comm v.x1 v.x2, ← R.mul_assoc, R.mul_comm L.m21 v.x2, R.mul_assoc]
+  have h21 : R.mul v.x2 (R.mul L.m12 v.x1) = R.mul v.x1 (R.mul L.m12 v.x2) := by
+    rw [← R.mul_assoc, R.mul_comm v.x2 L.m12, R.mul_assoc, R.mul_comm v.x2 v.x1, ← R.mul_assoc, R.mul_comm L.m12 v.x1, R.mul_assoc]
+  rw [h12, h21]
+  let a1 := R.mul v.x1 (R.mul L.m11 v.x1)
+  let a2 := R.mul v.x1 (R.mul L.m12 v.x2)
+  let a3 := R.mul v.x2 (R.mul L.m21 v.x1)
+  let a4 := R.mul v.x2 (R.mul L.m22 v.x2)
+  change R.add (R.add (R.add a1 a2) (R.add a3 a4)) (R.add (R.add a1 a2) (R.add a3 a4)) =
+         R.add (R.add (R.add a1 a1) (R.add a2 a3)) (R.add (R.add a3 a2) (R.add a4 a4))
+  have hSwap (p q r s : R.Carrier) :
+      R.add (R.add p q) (R.add r s) = R.add (R.add p r) (R.add q s) := by
+    rw [R.add_assoc p, ← R.add_assoc q r s, R.add_comm q r, R.add_assoc r q s, ← R.add_assoc p r]
+  have hMid : R.add (R.add a2 a2) (R.add a3 a3) = R.add (R.add a2 a3) (R.add a3 a2) := by
+    rw [hSwap a2 a2 a3 a3, R.add_comm a2 a3]
+  rw [hSwap (R.add a1 a2) (R.add a3 a4) (R.add a1 a2) (R.add a3 a4)]
+  rw [hSwap a1 a2 a1 a2, hSwap a3 a4 a3 a4]
+  rw [R.add_assoc (R.add a1 a1), ← R.add_assoc (R.add a2 a2) (R.add a3 a3) (R.add a4 a4)]
+  rw [hMid, R.add_assoc (R.add a2 a3) (R.add a3 a2) (R.add a4 a4), ← R.add_assoc (R.add a1 a1)]
 
 /-- ②a 机证定理（单向求值引理）：加入零对角反对称部 L_skew 不改变指定 dw 上的二次型非负性。 -/
 theorem finite_diff_onsager_nonneg (R : RingSpec) (L_sym L_skew : Mat2 R) (dw : Vec2 R)
@@ -204,12 +241,11 @@ theorem finite_diff_onsager_nonneg (R : RingSpec) (L_sym L_skew : Mat2 R) (dw : 
   rw [hSplit, antisym_quadratic_zero R L_skew dw h11 h22 hSkew, add_zero]
   exact hPsd
 
-/-- ②b 机证定理（对称半正定有限差交换流，对应层 2M 三.2）：
-    当 L_sym 对称且全域半正定（∀ v, 0 ≤ vᵀ L_sym v）、L_skew 反对称时，
+/-- ②b 机证定理（半正定有限差交换流，对应层 2M 三.2）：
+    当 L_sym 满足全域二次型半正定（∀ v, 0 ≤ vᵀ L_sym v）、L_skew 反对称时，
     对任意相邻共轭强度量 w1, w2 及其有限差交换流 J = (L_sym + L_skew)(w2 - w1)，恒有 (w2 - w1)·J ≥ 0。 -/
 theorem finite_diff_onsager_symmetric_psd_nonneg (R : RingSpec)
     (L_sym L_skew : Mat2 R) (w1 w2 : Vec2 R)
-    (_hSym : L_sym.m12 = L_sym.m21)
     (hGlobalPsd : ∀ v : Vec2 R, R.le R.zero (quadForm2 R L_sym v))
     (h11 : L_skew.m11 = R.zero) (h22 : L_skew.m22 = R.zero)
     (hSkew : R.add L_skew.m12 L_skew.m21 = R.zero) :
@@ -233,7 +269,7 @@ structure GenericSystem (R : RingSpec) where
   irr_energy_zero : inner gradE D_irr = R.zero
   irr_entropy_nonneg : R.le R.zero (inner gradS D_irr)
 
-/-- 三维向量与内积（使可逆分支 R_rev 与耗散分支 D_irr 可同时非零且与 ∇E、∇S 正交）。 -/
+/-- 三维向量与内积（使可逆分支 R_rev 与耗散分支 D_irr 可同时非零：R_rev 与 ∇E、∇S 均正交，D_irr 与 ∇E 正交且满足 ⟨∇S, D_irr⟩ > 0）。 -/
 structure Vec3 (R : RingSpec) where
   x1 : R.Carrier
   x2 : R.Carrier

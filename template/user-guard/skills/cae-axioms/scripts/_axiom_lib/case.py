@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""_axiom_lib.case - 审查单读写、前驱链校验、双哈希精准失活、双正交轴分账与重构幂等事务。"""
+"""_axiom_lib.case - 审查单读写、前驱链校验、双哈希精准失活、双正交轴判定与重构幂等事务。"""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def _infer_failure_status_from_conflict_entry(entry: Dict[str, Any], profile: st
     if stage in PROFILE_ROOT_HALT_STAGES[profile]:
         return "ILL_FORMED_ROOT" if primary_kind == "ILL_FORMED" else "UNSAT_ROOT_CONFLICT"
     if stage == PROFILE_HOLD_STAGE[profile]:
-        return "UNSAT_CLOSURE_CONFLICT" if primary_kind in ("ILL_FORMED", "UNSAT") else "UNDERDETERMINED_OR_OVERREACH_HOLD"
+        return "UNSAT_CLOSURE_CONFLICT" if primary_kind in ("ILL_FORMED", "UNSAT") else "UNDETERMINED_OR_OVERREACH_HOLD"
     if stage in PROFILE_STAGES[profile]:
         return "VV_FAILED"
     return None
@@ -239,7 +239,7 @@ def _resolve_root_failure_origin(case_doc: Dict[str, Any]) -> str:
 
 
 def _describe_root_conflict_origin(case_doc: Dict[str, Any]) -> Tuple[str, str]:
-    """返回 (origin_code, 中文原命题失败类型描述)，在报告与复演盲包间保持四类来源精确一致。"""
+    """返回 (origin_code, 中文原命题失败类型描述)，在报告与净室复演包间保持四类来源精确一致。"""
     origin = _resolve_root_failure_origin(case_doc)
     if origin == _ROOT_NOT_CONFLICTED_ORIGIN:
         return origin, "未曾于本案冲突态失败（本次降格或重构源于非冲突推广后的下级父命题失败，详见 effective_claim_chain）"
@@ -400,6 +400,87 @@ def _verify_conflict_history_chain(case_doc: Dict[str, Any]) -> None:
         expected_prev = recorded_hash
 
 
+def _verify_replay_attempts_chain(case_doc: Dict[str, Any]) -> None:
+    """校验只追加 replay_attempts 账本哈希链防删除、清空或篡改，并强绑定已升格复演证书尾项。"""
+    attempts = case_doc.get("replay_attempts")
+    cert = case_doc.get("replay_certificate")
+    has_active_cert = isinstance(cert, dict) and cert.get("status") == "REPLAY_VERIFIED"
+    if attempts is None:
+        if has_active_cert:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", "审查单持有生效复演证书但 replay_attempts 缺失，疑似被删改")
+        return
+    if not isinstance(attempts, list):
+        raise GateError("REPLAY_ATTEMPTS_TAMPERED", "replay_attempts 必须为列表")
+    expected_prev = "GENESIS"
+    for idx, entry in enumerate(attempts, 1):
+        if not isinstance(entry, dict):
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条非对象")
+        seq = entry.get("attempt_seq")
+        if type(seq) is not int or seq != idx:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 序号非法或断裂：期望整数 {idx}，实际 {seq!r}")
+        entry_hash = entry.get("entry_hash")
+        if not isinstance(entry_hash, str) or not entry_hash:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条缺少有效 entry_hash")
+        if entry.get("prev_hash") != expected_prev:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条 prev_hash 断裂")
+        body = {k: v for k, v in entry.items() if k != "entry_hash"}
+        if canonical_json_sha256(body)[:24] != entry_hash:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条哈希校验失败")
+        expected_prev = entry_hash
+    if has_active_cert:
+        if not attempts:
+            raise GateError("REPLAY_ATTEMPTS_TAMPERED", "审查单持有生效复演证书但 replay_attempts 为空，疑似被清空")
+        tail = attempts[-1]
+        cert_seq = cert.get("attempt_seq")
+        cert_ehash = cert.get("attempt_entry_hash")
+        if type(cert_seq) is not int or cert_seq != tail.get("attempt_seq"):
+            raise GateError(
+                "REPLAY_ATTEMPTS_TAMPERED",
+                f"生效复演证书 attempt_seq({cert_seq!r}) 与 replay_attempts 尾项({tail.get('attempt_seq')!r}) 不匹配，疑似截断或篡改",
+            )
+        if not isinstance(cert_ehash, str) or not cert_ehash or cert_ehash != tail.get("entry_hash"):
+            raise GateError(
+                "REPLAY_ATTEMPTS_TAMPERED",
+                "生效复演证书 attempt_entry_hash 与 replay_attempts 尾项 entry_hash 不匹配，疑似篡改",
+            )
+        if cert.get("packet_sha256") != tail.get("packet_sha256") or tail.get("outcome") != "consistent":
+            raise GateError(
+                "REPLAY_ATTEMPTS_TAMPERED",
+                "生效复演证书与 replay_attempts 尾项包摘要或判决结果不一致",
+            )
+        if tail.get("mode") != "full_case":
+            raise GateError(
+                "REPLAY_ATTEMPTS_TAMPERED",
+                f"生效复演证书对应的 replay_attempts 尾项模式必须为 full_case，实际为 {tail.get('mode')!r}",
+            )
+        if bool(cert.get("packet_fitting_suspected")) != bool(tail.get("packet_fitting_suspected")):
+            raise GateError(
+                "REPLAY_ATTEMPTS_TAMPERED",
+                "生效复演证书 packet_fitting_suspected 与 replay_attempts 尾项封存标记不一致，疑似篡改降级保护",
+            )
+        if cert.get("artifacts_union_sha256") != tail.get("artifacts_union_sha256"):
+            raise GateError(
+                "REPLAY_ATTEMPTS_TAMPERED",
+                "生效复演证书 artifacts_union_sha256 与 replay_attempts 尾项不一致",
+            )
+        cert_rsid = cert.get("replayer_session_id")
+        if not isinstance(cert_rsid, str) or not cert_rsid.strip() or cert_rsid != tail.get("replayer_session_id"):
+            raise GateError(
+                "REPLAY_ATTEMPTS_TAMPERED",
+                "生效复演证书 replayer_session_id 缺失或与 replay_attempts 尾项不一致",
+            )
+        tail_ledger = tail.get("ledger_check")
+        if (
+            not isinstance(tail_ledger, dict)
+            or tail_ledger.get("ticket_verified") is not True
+            or tail_ledger.get("reconcile_verified") is not True
+        ):
+            raise GateError(
+                "REPLAY_ATTEMPTS_TAMPERED",
+                "生效复演证书对应的 replay_attempts 尾项缺少已核验的票据与机械对账账本记录",
+            )
+
+
 def _verify_case_schema_version(case_doc: Dict[str, Any]) -> None:
     ver = case_doc.get("schema_version")
     if type(ver) is not int or ver != SCHEMA_VERSION:
@@ -474,6 +555,8 @@ def _compute_stage_digest(
     witnesses: List[Dict[str, Any]],
     verdict: str,
     meta: Optional[Dict[str, Any]] = None,
+    structured_issues: Optional[List[Dict[str, Any]]] = None,
+    primary_issue_kind: Optional[str] = None,
 ) -> str:
     return canonical_json_sha256({
         "schema_version": SCHEMA_VERSION,
@@ -485,6 +568,8 @@ def _compute_stage_digest(
         "witnesses": witnesses,
         "verdict": verdict,
         "meta": meta or {},
+        "structured_issues": structured_issues or [],
+        "primary_issue_kind": primary_issue_kind,
     })
 
 
@@ -563,6 +648,7 @@ def reconcile_case_freshness(
     case_path: Optional[Path] = None,
     persist_on_invalidation: bool = False,
     stop_before_stage: Optional[str] = None,
+    lean_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """现场重算前提哈希、各关双哈希与第 N+1 关复演证书绑定；检测到漂移即执行精准失活（绝不解除已锁定冲突吸收态）。"""
     profile = _case_profile(case_doc)
@@ -584,8 +670,8 @@ def reconcile_case_freshness(
             "drifts": [{"type": "premise", "reason": claim_reason}],
         }
 
-    # B05 清零：已锁入 HALT_ROOT_CONFLICT / HALT_CLOSURE_CONFLICT / REBASED / DOWNGRADED_NEW_CLAIM 的历史冲突案卷，
-    # 磁盘源码变更仅提示快照已漂移，绝不解除吸收态锁定或重设 next_stage！
+    # 已锁入 HALT_ROOT_CONFLICT / HALT_CLOSURE_CONFLICT / HALT_VV_CONFLICT / REBASED / DOWNGRADED_NEW_CLAIM 的历史冲突案卷，
+    # 磁盘源码变更绝不解除吸收态锁定或重设 next_stage
     if is_locked_history:
         return {"fresh": True, "error_code": None, "invalidated_from_stage": None, "reason": "locked_history_preserved", "drifts": []}
 
@@ -605,7 +691,7 @@ def reconcile_case_freshness(
                 "reason": "stage_already_stale_invalidated",
                 "drifts": [{"type": "stage", "stage": st, "reason": "already_stale_invalidated"}],
             }
-        drifts = recompute_witness_drift(rec.get("witnesses") or [], project_root)
+        drifts = recompute_witness_drift(rec.get("witnesses") or [], project_root, lean_dir=lean_dir)
         if drifts:
             _invalidate_from_stage(case_doc, stages, idx, "STALE_WITNESS_HASH", {"stage": st, "drifts": drifts})
             if persist_on_invalidation and case_path is not None:
@@ -621,7 +707,7 @@ def reconcile_case_freshness(
     if stop_before_stage is not None:
         return {"fresh": True, "error_code": None, "invalidated_from_stage": None, "reason": "ok", "drifts": []}
 
-    # 第 N+1 关：检查已签发复演证书是否因 artifact 并集、有效命题或状态机/驱动代码变化而失活（O-B3 / B05）
+    # 第 N+1 关：检查已签发复演证书是否因 artifact 并集、有效命题、末关摘要或状态机/驱动代码变化而失活
     cert = case_doc.get("replay_certificate")
     if isinstance(cert, dict) and cert.get("status") == "REPLAY_VERIFIED":
         cur_code_shas = compute_gate_code_sha256()
@@ -635,10 +721,10 @@ def reconcile_case_freshness(
             cert_drifts.append("gate_sha256_mismatch")
         if cert.get("lean_driver_sha256") != cur_code_shas["lean_driver_sha256"]:
             cert_drifts.append("lean_driver_sha256_mismatch")
-        if cert.get("case_head_digest"):
-            cur_last_digest = str((records.get(stages[-1]) or {}).get("stage_digest") or "")
-            if cert.get("case_head_digest") != cur_last_digest:
-                cert_drifts.append("case_head_digest_mismatch")
+        cur_last_digest = str((records.get(stages[-1]) or {}).get("stage_digest") or "")
+        cert_head_digest = cert.get("case_head_digest")
+        if not isinstance(cert_head_digest, str) or not cert_head_digest or cert_head_digest != cur_last_digest:
+            cert_drifts.append("case_head_digest_mismatch")
         if cert_drifts:
             cert["status"] = "STALE_INVALIDATED"
             cert["stale_reason"] = "REPLAY_CERT_STALE"
@@ -646,7 +732,7 @@ def reconcile_case_freshness(
             cert["invalidated_at"] = _now_utc_iso()
             case_doc["verification_level"] = "STRUCTURE_ONLY"
             case_doc["t_assertion_level"] = "NO_T_ASSERTION"
-            # B05 清零：仅第 N+1 关证书失活而前 N 关均 CURRENT+pass 时，精准回落 STRUCTURE_PASSED 以便重导包复演
+            # 仅第 N+1 关证书失活而前 N 关均 CURRENT+pass 时，精准回落 STRUCTURE_PASSED 以便重导包复演
             all_n_pass = all(
                 isinstance(records.get(s), dict)
                 and records[s].get("verdict") == "pass"
@@ -670,7 +756,7 @@ def reconcile_case_freshness(
 
 
 def _reconstruct_expected_next_stage(case_doc: Dict[str, Any]) -> Tuple[Optional[str], str]:
-    """不盲信磁盘字段，从 stage_records 逐关现场重算 stage_digest 重建合法前驱链并返回 (expected_next, prev_digest)（B04 清零）。"""
+    """不盲信磁盘字段，从 stage_records 逐关现场重算 stage_digest 重建合法前驱链并返回 (expected_next, prev_digest)。"""
     profile = _case_profile(case_doc)
     stages = PROFILE_STAGES[profile]
     hold_stage = PROFILE_HOLD_STAGE[profile]
@@ -704,6 +790,8 @@ def _reconstruct_expected_next_stage(case_doc: Dict[str, Any]) -> Tuple[Optional
             witnesses=rec.get("witnesses") if isinstance(rec.get("witnesses"), list) else [],
             verdict=verdict,
             meta=rec.get("meta") if isinstance(rec.get("meta"), dict) else {},
+            structured_issues=rec.get("structured_issues") if isinstance(rec.get("structured_issues"), list) else [],
+            primary_issue_kind=rec.get("primary_issue_kind"),
         )
         if recorded_digest != recomputed:
             raise GateError("BROKEN_STAGE_CHAIN", f"关口 {st} 内容摘要校验失败（疑似磁盘篡改 payload/witnesses/meta）")
@@ -813,6 +901,7 @@ def cmd_advance(args: argparse.Namespace) -> int:
         case_doc = _read_json(case_path, label="审查单")
         _verify_case_schema_version(case_doc)
         _verify_conflict_history_chain(case_doc)
+        _verify_replay_attempts_chain(case_doc)
         profile = _case_profile(case_doc)
         stages = PROFILE_STAGES[profile]
         root_halt_stages = PROFILE_ROOT_HALT_STAGES[profile]
@@ -839,13 +928,15 @@ def cmd_advance(args: argparse.Namespace) -> int:
             raise GateError("CASE_TERMINATED", f"当前审查单已处于终态 {cur_state}，不能继续 advance")
 
         project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
-        # 现场双哈希重算与精准级联失活（O-B3 / O-B5 / B5）：仅核验严格前驱 0..stage-1，允许重提交当前已失活关口以恢复推进
+        lean_dir_opt = Path(args.lean_dir) if args.lean_dir else None
+        # 现场双哈希重算与精准级联失活：仅核验严格前驱 0..stage-1，允许重提交当前已失活关口以恢复推进
         fresh_rep = reconcile_case_freshness(
             case_doc,
             project_root,
             case_path=case_path,
             persist_on_invalidation=True,
             stop_before_stage=stage,
+            lean_dir=lean_dir_opt,
         )
         if not fresh_rep["fresh"]:
             raise GateError(
@@ -854,7 +945,7 @@ def cmd_advance(args: argparse.Namespace) -> int:
                 {"invalidated_from_stage": fresh_rep["invalidated_from_stage"], "drifts": fresh_rep["drifts"]},
             )
 
-        # 不盲信磁盘 next_stage，从前驱记录严格重建合法下一关（B5 清零）
+        # 不盲信磁盘 next_stage，从前驱记录严格重建合法下一关
         reconstructed_next, prev_digest = _reconstruct_expected_next_stage(case_doc)
         disk_next = case_doc.get("next_stage")
         if reconstructed_next is None:
@@ -872,7 +963,7 @@ def cmd_advance(args: argparse.Namespace) -> int:
 
         payload = _read_json(Path(args.payload), label="关口见证文件")
         lean_audit = audit_lean_suite(
-            Path(args.lean_dir) if args.lean_dir else None,
+            lean_dir_opt,
             run_lean=bool(args.run_lean),
             lean_cmd=args.lean_cmd or "",
             wsl_lean=bool(args.wsl_lean),
@@ -898,7 +989,26 @@ def cmd_advance(args: argparse.Namespace) -> int:
             lean_audit,
             allow_probe_exec=bool(args.allow_probe_exec),
         )
-        all_witnesses = stage_witnesses + item_witnesses
+        all_witnesses: List[Dict[str, Any]] = []
+        seen_probe_keys: set[str] = set()
+        for w in (*stage_witnesses, *item_witnesses):
+            if isinstance(w, dict) and w.get("type") == "probe_exec":
+                probe_id_key = canonical_json_sha256({
+                    "command": w.get("command"),
+                    "cwd": w.get("cwd"),
+                    "execute": w.get("execute"),
+                    "probe_role": w.get("probe_role"),
+                    "expected_exit_code": w.get("expected_exit_code"),
+                    "expected_output_substring": w.get("expected_output_substring"),
+                    "receipt_file": w.get("receipt_file"),
+                    "target_files": w.get("target_files"),
+                    "domain_spec": w.get("domain_spec"),
+                    "exhaustive_domain_size": w.get("exhaustive_domain_size"),
+                })
+                if probe_id_key in seen_probe_keys:
+                    continue
+                seen_probe_keys.add(probe_id_key)
+            all_witnesses.append(w)
         true_verified_count = sum(1 for w in all_witnesses if w.get("verified") is True)
         issues_text = [it["message"] for it in structured_issues]
         primary_kind = (
@@ -915,6 +1025,8 @@ def cmd_advance(args: argparse.Namespace) -> int:
             witnesses=all_witnesses,
             verdict=verdict,
             meta=eval_meta,
+            structured_issues=structured_issues,
+            primary_issue_kind=primary_kind,
         )
 
         record = {
@@ -964,7 +1076,7 @@ def cmd_advance(args: argparse.Namespace) -> int:
                 else:
                     case_doc["current_state"] = hold_state
                     case_doc["next_stage"] = hold_stage
-                    _set_claim_statuses(case_doc, "UNDERDETERMINED_OR_OVERREACH_HOLD")
+                    _set_claim_statuses(case_doc, "UNDETERMINED_OR_OVERREACH_HOLD")
             else:
                 case_doc["current_state"] = "HALT_VV_CONFLICT"
                 case_doc["next_stage"] = None
@@ -975,7 +1087,7 @@ def cmd_advance(args: argparse.Namespace) -> int:
                 case_doc["next_stage"] = stages[stage_idx + 1]
                 _set_claim_statuses(case_doc, "PENDING")
             else:
-                # 双正交轴：末关 advance 未经净室 packet_replay 封顶在 STRUCTURE_PASSED（O-B1 / B4）
+                # 双正交轴：末关 advance 未经净室 packet_replay 封顶在 STRUCTURE_PASSED
                 case_doc["verification_level"] = "STRUCTURE_ONLY"
                 case_doc["t_assertion_level"] = "NO_T_ASSERTION"
                 case_doc["current_state"] = "STRUCTURE_PASSED"
@@ -1098,7 +1210,7 @@ def _resume_pending_child_tx_if_matching(
     requested_new_claim: str,
     force: bool,
 ) -> Optional[Dict[str, Any]]:
-    """重构/降格双写中断后的完整幂等续交（B06 清零）：支持前半段中断与后半段（子单已写但母单未清 tx）续交，并核对请求命题一致。"""
+    """重构或降格双写中断后的完整幂等续交：支持前半段中断与后半段（子单已写但母单未清 tx）续交，并核对请求命题一致。"""
     tx = case_doc.get("pending_child_tx")
     if not isinstance(tx, dict) or tx.get("action") != action or not target_path_raw:
         return None
@@ -1257,6 +1369,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         case_doc = _read_json(case_path, label="审查单")
         _verify_case_schema_version(case_doc)
         _verify_conflict_history_chain(case_doc)
+        _verify_replay_attempts_chain(case_doc)
         profile = _case_profile(case_doc)
         hold_stage = PROFILE_HOLD_STAGE[profile]
         hold_state = PROFILE_HOLD_STATE[profile]
@@ -1265,7 +1378,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         if not rationale:
             raise GateError("INVALID_ARG", "resolve 必须提供非空 --rationale")
 
-        # 若上次双写子单前半段或后半段中断导致母单仍留 pending_child_tx，允许同事务幂等续交（B06）
+        # 若上次双写子单前半段或后半段中断导致母单仍留 pending_child_tx，允许同事务幂等续交
         if cur_state in {"REBASED", "DOWNGRADED_NEW_CLAIM"} and action in {"rebase_ontology", "downgrade_claim"}:
             target_arg = str(args.emit_rebased_case or "") if action == "rebase_ontology" else str(getattr(args, "emit_downgraded_case", "") or "")
             req_claim = str(args.new_ontology or "").strip() if action == "rebase_ontology" else str(args.new_claim or "").strip()
@@ -1284,13 +1397,35 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         if action == "declare_undetermined":
             if cur_state != hold_state:
                 raise GateError("INVALID_RESOLVE_STATE", f"declare_undetermined 仅允许在非吸收态 {hold_state} 调用，当前为 {cur_state}")
+            # 强制核验 0..hold_stage 整条前驱摘要链（含 structured_issues）完整性，防止篡改冲突记录伪装为未定
+            reconstructed_next, _ = _reconstruct_expected_next_stage(case_doc)
+            if reconstructed_next != hold_stage:
+                raise GateError(
+                    "BROKEN_STAGE_CHAIN",
+                    f"declare_undetermined 前驱摘要链不指向合法挂起关口 {hold_stage}（实际重构为 {reconstructed_next!r}）",
+                )
+            project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
+            lean_dir_opt = Path(args.lean_dir) if getattr(args, "lean_dir", "") else None
+            fresh_rep = reconcile_case_freshness(
+                case_doc,
+                project_root,
+                case_path=case_path,
+                persist_on_invalidation=True,
+                lean_dir=lean_dir_opt,
+            )
+            if not fresh_rep["fresh"]:
+                raise GateError(
+                    str(fresh_rep["error_code"]),
+                    f"declare_undetermined 前现场重算发现上游前提或锚定见证漂移（起始关口: {fresh_rep['invalidated_from_stage']}，原因: {fresh_rep['reason']}）",
+                    {"invalidated_from_stage": fresh_rep["invalidated_from_stage"], "drifts": fresh_rep["drifts"]},
+                )
             hold_rec = (case_doc.get("stage_records") or {}).get(hold_stage) or {}
             hold_issues = hold_rec.get("structured_issues") or []
             hold_codes = {str(it.get("code") or "") for it in hold_issues}
             if hold_codes != {"MISSING_CLOSURE_BASIS"} or any(it.get("kind") != "UNDETERMINED" for it in hold_issues):
                 raise GateError(
                     "INVALID_UNDETERMINED_EXIT",
-                    f"declare_undetermined 仅允许在 {hold_stage} 仅含纯欠封闭未定（MISSING_CLOSURE_BASIS）时调用；当前问题码 {sorted(hold_codes)} 含越权或未判定认知态 unclassified，严禁伪装为一.4 语义未定",
+                    f"declare_undetermined 仅允许在 {hold_stage} 仅含纯封闭依据缺失未定（MISSING_CLOSURE_BASIS）时调用；当前问题码 {sorted(hold_codes)} 含越权或未判定认知态 unclassified，严禁伪装为一.4 语义未定",
                 )
             entry = {
                 "resolved_at": _now_utc_iso(),
@@ -1403,12 +1538,15 @@ def cmd_resolve(args: argparse.Namespace) -> int:
 
 _FEEDBACK_SENSITIVE_PATTERNS = (
     ("宿主机用户路径", re.compile(r"(?i)[A-Z]:[/\\]Users[/\\][^/\\\s]+")),
+    ("WSL UNC 用户路径", re.compile(r"(?i)\\\\wsl(?:\.localhost|\$)\\[^\\\s]+\\(?:home|mnt\\[a-z]\\Users)\\[^\\\s]+")),
     ("POSIX用户路径", re.compile(r"(?i)/(?:Users|home)/[^/\s]+")),
     (
         "私网或回环IP",
         re.compile(
             r"(?i)(?:\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
-            r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
+            r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+            r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+            r"|169\.254\.\d{1,3}\.\d{1,3})\b"
             r"|(?<![0-9a-f:])(?:::1|(?:fc|fd)[0-9a-f]{2}:[0-9a-f:]+|fe80:[0-9a-f:]+)(?![0-9a-f:]))"
         ),
     ),
@@ -1423,12 +1561,13 @@ _PLACEHOLDER_COUNTEREXAMPLES = frozenset({"待补", "待填", "待定", "无", "
 
 
 def cmd_feedback(args: argparse.Namespace) -> int:
-    """登记反例/演进反哺条目（防泄漏且报错脱敏、防层 1 物理词倒灌、防评估集泄漏与层 1 逻辑反例准入守卫，B11 清零）。"""
+    """登记反例或演进反哺条目（防泄漏且报错脱敏、防封板层物理词倒灌、防评估集泄漏与封板层反例准入守卫）。"""
     case_path = _reject_links(Path(args.case), label="审查单路径")
     with case_file_lock(case_path):
         case_doc = _read_json(case_path, label="审查单")
         _verify_case_schema_version(case_doc)
         _verify_conflict_history_chain(case_doc)
+        _verify_replay_attempts_chain(case_doc)
         layer = str(args.target_layer or "").strip()
         summary = str(args.summary or "").strip()
         rationale = str(args.rationale or "").strip()
@@ -1442,12 +1581,12 @@ def cmd_feedback(args: argparse.Namespace) -> int:
             raise GateError("INVALID_FEEDBACK_SCHEMA", f"--target-layer 须属于 {sorted(FEEDBACK_LAYERS)}")
         if not summary or not rationale or not violated_axiom:
             raise GateError("INVALID_FEEDBACK_SCHEMA", "feedback 必须提供非空 --violated-axiom、--summary 与 --rationale")
-        if layer == "1":
+        if layer in {"1", "1.5"}:
             compact_ce = re.sub(r"\s+", "", logic_ce).lower()
             if not logic_ce or compact_ce in _PLACEHOLDER_COUNTEREXAMPLES or len(compact_ce) < 8:
                 raise GateError(
                     "INVALID_FEEDBACK_SCHEMA",
-                    "第一层处于封板冻结态（layer1-logic-epistemology.md#L3），--target-layer 1 必须提供实质非占位的 --logic-counterexample（有限反模型或 Lean 逻辑反例依据，长度不少于 8 字符）",
+                    f"封板层（layer {layer}）处于冻结态，--target-layer {layer} 必须提供实质非占位的 --logic-counterexample（有限反模型或 Lean 逻辑/数学反例依据，长度不少于 8 字符）",
                 )
 
         all_texts = [summary, rationale, violated_axiom, proposed_artifact, logic_ce, *preconditions, *contraindications]
@@ -1455,15 +1594,15 @@ def cmd_feedback(args: argparse.Namespace) -> int:
 
         for kind_label, pat in _FEEDBACK_SENSITIVE_PATTERNS:
             if pat.search(joined):
-                # B11 清零：错误消息仅报违规类别，绝不回显捕获的真实宿主机路径或私网 IP
+                # 错误消息仅报违规类别，绝不回显捕获的真实宿主机路径或私网 IP
                 raise GateError("FEEDBACK_SENSITIVE_PATH_LEAK", f"feedback 禁止写入敏感信息（已拦截类型：[已脱敏:{kind_label}]）")
 
-        if layer == "1":
+        if layer in {"1", "1.5"}:
             m_phy = _LAYER1_PHYSICS_POLLUTION_RE.search(joined)
             if m_phy:
                 raise GateError(
                     "LAYER_UPWARD_POLLUTION",
-                    f"禁止向第一层纯逻辑底座倒灌下层物理/流体专有术语: {m_phy.group(0)!r}",
+                    f"禁止向封板层（layer {layer}）倒灌下层经验物理或流体专有术语: {m_phy.group(0)!r}",
                 )
 
         eval_names: set[str] = set()
@@ -1475,9 +1614,10 @@ def cmd_feedback(args: argparse.Namespace) -> int:
                 for ds in meta.get(k) or []:
                     if isinstance(ds, str) and ds.strip():
                         eval_names.add(ds.strip())
+        joined_folded = joined.casefold()
         for ds in sorted(eval_names):
-            if ds in joined:
-                # B11 清零：不回显真实评估集标识
+            if ds.casefold() in joined_folded:
+                # 不回显真实评估集标识
                 raise GateError("FEEDBACK_EVAL_DATASET_LEAK", "feedback 禁止直接泄漏当前审查单的评估集标识（[已脱敏:评估集标识]）")
 
         item = {
@@ -1543,7 +1683,7 @@ def _render_report_markdown(case_doc: Dict[str, Any], lean_audit: Dict[str, Any]
         f"- **状态机当前态**：`{cur_state}`",
         f"- **根冲突锁定关口**：`{case_doc.get('root_conflict_stage') or '无'}`",
         f"- **首次冲突关口**：`{case_doc.get('first_conflict_stage') or '无'}`",
-        f"- **Lean 4 AST 反空真门禁**：`{'通过' if lean_audit.get('ast_gate_ok') else '未通过'}`（内核编译状态：`{lean_audit.get('lean_compiler', {}).get('status', 'not_requested')}`，版本：`{lean_audit.get('lean_compiler', {}).get('version') or '未运行'}`）",
+        f"- **Lean 4 门禁状态**：静态预检 `{'通过' if lean_audit.get('ast_gate_ok') else '未通过'}`｜真内核审计 `{lean_audit.get('lean_compiler', {}).get('status', 'not_requested')}`（版本：`{lean_audit.get('lean_compiler', {}).get('version') or '未运行'}`）",
         "",
         f"## 单向短路轨迹（profile=`{profile}`，目的 G 下根层优先调度）",
         "",
@@ -1595,13 +1735,21 @@ def _render_report_markdown(case_doc: Dict[str, Any], lean_audit: Dict[str, Any]
 
 def cmd_report(args: argparse.Namespace) -> int:
     case_path = _reject_links(Path(args.case), label="审查单路径")
+    lean_dir_opt = Path(args.lean_dir) if args.lean_dir else None
     with case_file_lock(case_path):
         case_doc = _read_json(case_path, label="审查单")
         _verify_case_schema_version(case_doc)
         _verify_conflict_history_chain(case_doc)
+        _verify_replay_attempts_chain(case_doc)
         profile = _case_profile(case_doc)
         project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
-        fresh_rep = reconcile_case_freshness(case_doc, project_root, case_path=case_path, persist_on_invalidation=True)
+        fresh_rep = reconcile_case_freshness(
+            case_doc,
+            project_root,
+            case_path=case_path,
+            persist_on_invalidation=True,
+            lean_dir=lean_dir_opt,
+        )
 
     if not fresh_rep["fresh"]:
         raise GateError(
@@ -1609,9 +1757,10 @@ def cmd_report(args: argparse.Namespace) -> int:
             f"生成报告前现场重算发现锚定文件或前提漂移（起始关口: {fresh_rep['invalidated_from_stage']}，原因: {fresh_rep['reason']}）",
             {"invalidated_from_stage": fresh_rep["invalidated_from_stage"], "drifts": fresh_rep["drifts"]},
         )
+    _reconstruct_expected_next_stage(case_doc)
 
     lean_audit = audit_lean_suite(
-        Path(args.lean_dir) if args.lean_dir else None,
+        lean_dir_opt,
         run_lean=bool(args.run_lean),
         lean_cmd=args.lean_cmd or "",
         wsl_lean=bool(args.wsl_lean),
@@ -1630,7 +1779,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     allow_probe_exec = bool(getattr(args, "allow_probe_exec", False))
 
     if require_verified or require_t_asserted:
-        # B04 清零：绝不轻信磁盘 current_state，强制重算整条前驱摘要链并核验双轴与复演证书完整性
+        # 绝不轻信磁盘 current_state，强制重算整条前驱摘要链并核验双轴与复演证书完整性
         stages = PROFILE_STAGES[profile]
         reconstructed_next, _ = _reconstruct_expected_next_stage(case_doc)
         records = case_doc.get("stage_records") or {}
@@ -1658,6 +1807,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         cert = case_doc.get("replay_certificate")
         cur_code_shas = compute_gate_code_sha256()
         cur_artifacts_hash = canonical_json_sha256(_collect_all_stage_artifact_hashes(case_doc))
+        cur_head_digest = str((records.get(stages[-1]) or {}).get("stage_digest") or "")
+        cert_head_digest = cert.get("case_head_digest") if isinstance(cert, dict) else None
         if (
             not isinstance(cert, dict)
             or cert.get("status") != "REPLAY_VERIFIED"
@@ -1665,7 +1816,9 @@ def cmd_report(args: argparse.Namespace) -> int:
             or cert.get("artifacts_union_sha256") != cur_artifacts_hash
             or cert.get("gate_sha256") != cur_code_shas["gate_sha256"]
             or cert.get("lean_driver_sha256") != cur_code_shas["lean_driver_sha256"]
-            or (cert.get("case_head_digest") and cert.get("case_head_digest") != str((records.get(stages[-1]) or {}).get("stage_digest") or ""))
+            or not isinstance(cert_head_digest, str)
+            or not cert_head_digest
+            or cert_head_digest != cur_head_digest
         ):
             raise GateError(
                 "CASE_NOT_VERIFIED",
@@ -1673,17 +1826,20 @@ def cmd_report(args: argparse.Namespace) -> int:
             )
         if require_t_asserted:
             last_meta = (records[stages[-1]].get("meta") or {})
+            attempts_list = case_doc.get("replay_attempts") or []
+            tail_attempt = attempts_list[-1] if attempts_list and isinstance(attempts_list[-1], dict) else {}
             if (
                 cur_state != "VERIFIED_T_ASSERTED"
                 or case_doc.get("t_assertion_level") != "T_ASSERTED"
                 or last_meta.get("allow_t_assertion") is not True
                 or cert.get("packet_fitting_suspected") is True
+                or tail_attempt.get("packet_fitting_suspected") is True
             ):
                 raise GateError(
                     "T_ASSERTION_NOT_GRANTED",
                     f"当前审查单未满足 VERIFIED_T_ASSERTED 全部条件（state={cur_state}, t_level={case_doc.get('t_assertion_level')!r}）",
                 )
-        # 若显式传 --allow-probe-exec，在终态哈希下现场重跑本地已锁定的 execute:true 探针（O-B2 / A13）
+        # 若显式传 --allow-probe-exec，在终态哈希下现场重跑本地已锁定的 execute:true 探针
         if allow_probe_exec:
             for st in stages:
                 rec = records.get(st) or {}

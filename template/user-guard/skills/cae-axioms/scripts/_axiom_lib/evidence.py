@@ -17,6 +17,7 @@ from .contract import (
     PROBE_ROLES,
     GateError,
     _NONINTERACTIVE_ENV,
+    _default_lean_dir,
     _reject_links,
     canonical_json_sha256,
     compute_bytes_hashes,
@@ -49,6 +50,100 @@ _PROBE_EXEC_KEYS = frozenset({
 })
 
 _EXIT_CODE_TEXT_RE = re.compile(r"""(?i)(?:["'])?\b(?:exit[_ ]?code|return[_ ]?code|returncode|rc)\b(?:["'])?\s*[:=]\s*(-?\d+)\b""")
+_WIN_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:|\\\\|//|\\)")
+
+
+def _normalize_rel_posix_path(raw: str) -> str:
+    """将跨平台相对路径统一归一化为 POSIX 分隔符，拒绝任何绝对、UNC 或盘符前缀。"""
+    s = str(raw or "").strip()
+    if not s or _WIN_ABS_PATH_RE.match(s) or s.startswith("/"):
+        return ""
+    return s.replace("\\", "/")
+
+
+def _encode_relocatable_lean_path(
+    raw_path_str: str,
+    project_root: Path,
+    lean_dir_str: str = "",
+) -> Tuple[str, str, str]:
+    """将 Lean 源码路径编码为跨 Windows/WSL2 可重定位的三元组 (stored_path, locator, rel_path)。"""
+    if not raw_path_str:
+        return "", "", ""
+    lp = Path(raw_path_str).resolve()
+    root_res = project_root.resolve()
+    if lp.is_relative_to(root_res):
+        rel = lp.relative_to(root_res).as_posix()
+        return rel, "project_rel", rel
+    builtin_dir = _default_lean_dir().resolve()
+    if lp.is_relative_to(builtin_dir):
+        rel = lp.relative_to(builtin_dir).as_posix()
+        return f"__builtin_lean__/{rel}", "builtin_lean", rel
+    if lean_dir_str:
+        try:
+            ldir_res = Path(lean_dir_str).resolve()
+            if lp.is_relative_to(ldir_res):
+                rel = lp.relative_to(ldir_res).as_posix()
+                return str(lp), "lean_dir_rel", rel
+        except OSError:
+            pass
+    return str(lp), "external_abs", lp.name
+
+
+def resolve_lean_source_path(
+    entry: Dict[str, Any],
+    project_root: Path,
+    *,
+    lean_dir: Optional[Path] = None,
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """按可重定位规则解析 Lean 见证源码路径，返回 (目标路径, 可选越界约束根目录)。"""
+    lpath = str(entry.get("lean_source_path") or "").strip()
+    locator = str(entry.get("lean_source_locator") or "").strip()
+    rel = str(entry.get("lean_source_rel_path") or "").strip()
+    if not lpath and not rel:
+        return None, None
+
+    root_res = _reject_links(project_root, label="课题根目录").resolve()
+    if locator == "builtin_lean" or lpath.startswith("__builtin_lean__/"):
+        raw_rel = rel or lpath.split("__builtin_lean__/", 1)[1]
+        rel_name = _normalize_rel_posix_path(raw_rel)
+        if not rel_name:
+            raise GateError("WITNESS_OUT_OF_SCOPE", f"内置 Lean 见证相对路径非法或试图越界: {raw_rel!r}")
+        if lean_dir is not None:
+            ldir_res = _reject_links(lean_dir, label="Lean 目录").resolve()
+            cand = ldir_res / rel_name
+            if os.path.lexists(cand):
+                return cand, ldir_res
+        bdir_res = _reject_links(_default_lean_dir(), label="内置 Lean 目录").resolve()
+        return bdir_res / rel_name, bdir_res
+
+    is_rel_path = bool(lpath) and not Path(lpath).is_absolute() and not _WIN_ABS_PATH_RE.match(lpath)
+    if locator == "project_rel" or (not locator and is_rel_path):
+        raw_rel = rel or lpath
+        rel_name = _normalize_rel_posix_path(raw_rel)
+        if not rel_name:
+            raise GateError("WITNESS_OUT_OF_SCOPE", f"项目内 Lean 见证相对路径非法或试图越界: {raw_rel!r}")
+        return root_res / rel_name, root_res
+
+    fallback_name = re.split(r"[/\\]", lpath)[-1] if lpath else ""
+    if locator == "lean_dir_rel":
+        raw_rel = rel or fallback_name
+        rel_name = _normalize_rel_posix_path(raw_rel)
+        if raw_rel and not rel_name:
+            raise GateError("WITNESS_OUT_OF_SCOPE", f"Lean 目录相对路径非法或试图越界: {raw_rel!r}")
+        if lean_dir is not None and rel_name:
+            ldir_res = _reject_links(lean_dir, label="Lean 目录").resolve()
+            return ldir_res / rel_name, ldir_res
+        return (Path(lpath) if lpath else None), None
+
+    cand_abs = Path(lpath) if lpath else None
+    if cand_abs is not None and os.path.lexists(cand_abs) and cand_abs.is_file():
+        return cand_abs, None
+    if lean_dir is not None:
+        ldir_res = _reject_links(lean_dir, label="Lean 目录").resolve()
+        rel_fallback = _normalize_rel_posix_path(rel or fallback_name)
+        if rel_fallback and os.path.lexists(ldir_res / rel_fallback):
+            return ldir_res / rel_fallback, ldir_res
+    return cand_abs, None
 
 
 def _extract_receipt_exit_codes(raw_text: str) -> List[int]:
@@ -242,18 +337,23 @@ def _verify_single_witness(
         src_paths_map = lean_audit.get("source_paths") or {}
         src_hashes_map = lean_audit.get("source_hashes") or {}
         src_hrecs_map = lean_audit.get("source_hash_records") or {}
-        src_path_str = src_paths_map.get(module, "")
+        lean_dir_str = str(lean_audit.get("lean_dir") or "")
+        raw_src_path = src_paths_map.get(module, "")
+        src_path_str, src_locator, src_rel_path = _encode_relocatable_lean_path(raw_src_path, project_root, lean_dir_str)
         src_sha = src_hashes_map.get(module, "")
         src_hash_rec = src_hrecs_map.get(module) or {}
         lean_local_imports: List[Dict[str, Any]] = []
         for dep_mod in (lean_audit.get("local_transitive_imports") or {}).get(module) or []:
-            dep_path = str(src_paths_map.get(dep_mod) or "")
+            raw_dep_path = str(src_paths_map.get(dep_mod) or "")
+            dep_path, dep_locator, dep_rel_path = _encode_relocatable_lean_path(raw_dep_path, project_root, lean_dir_str)
             dep_sha = str(src_hashes_map.get(dep_mod) or "")
             dep_hrec = src_hrecs_map.get(dep_mod) or {}
             if dep_path or dep_sha:
                 lean_local_imports.append({
                     "module": str(dep_mod),
                     "lean_source_path": dep_path,
+                    "lean_source_locator": dep_locator,
+                    "lean_source_rel_path": dep_rel_path,
                     "lean_source_sha256": dep_sha,
                     "lean_source_hash_record": dep_hrec,
                 })
@@ -268,6 +368,8 @@ def _verify_single_witness(
             "theorem": theorem,
             "kernel_full_name": kernel_thm_info["full_name"] if kernel_thm_info else None,
             "lean_source_path": src_path_str,
+            "lean_source_locator": src_locator,
+            "lean_source_rel_path": src_rel_path,
             "lean_source_sha256": src_sha,
             "lean_source_hash_record": src_hash_rec,
             "lean_local_imports": lean_local_imports,
@@ -288,14 +390,14 @@ def _verify_single_witness(
         execute_now = strict_bool(witness.get("execute"), f"{context_label}.execute", default=False)
         probe_role = strict_str(witness.get("probe_role"), f"{context_label}.probe_role", allowed=PROBE_ROLES, default="standard")
 
-        # 绑定探针目标脚本文件（按 O-B5 强制走 raw_sha256 失活监测）
+        # 绑定探针目标脚本文件（强制使用 raw_sha256 监测失活）
         bound_targets: List[Dict[str, Any]] = []
         if witness.get("target_files") is not None:
             for tf in strict_str_list(witness.get("target_files"), f"{context_label}.target_files", non_empty=True):
                 _, rel_tf, tf_hash, _ = _anchor_project_file(tf, project_root, label=f"{context_label} target_files", force_raw=True)
                 bound_targets.append({"file": rel_tf, **tf_hash})
 
-        # exhaustive_domain 充分证书必须绑定结构化有限可达域枚举文件与基数（O-B1 / 队列 B 一.5 绑定）
+        # exhaustive_domain 充分证书必须绑定结构化有限可达域枚举文件与基数（对应第一层一.5 论域约束）
         domain_spec_entry: Optional[Dict[str, Any]] = None
         exhaustive_size: Optional[int] = None
         if probe_role == "exhaustive_domain":
@@ -405,7 +507,7 @@ def _verify_single_witness(
                 "verified": True,
             }
 
-        # 离线回执模式（B4 清零）：单次读取字节并严校验全部退出码标记
+        # 离线回执模式：单次读取字节并严校验全部退出码标记
         receipt_raw = strict_str(witness.get("receipt_file"), f"{context_label}.receipt_file")
         exp_sub = strict_str(witness.get("expected_output_substring"), f"{context_label}.expected_output_substring")
         recorded_code = strict_int(witness.get("recorded_exit_code"), f"{context_label}.recorded_exit_code")
@@ -463,7 +565,7 @@ def _verify_witness_list(
     if not isinstance(raw_list, list) or not raw_list:
         raise GateError(
             "MISSING_OBJECTIVE_WITNESS",
-            f"防填表迎合门禁：{context_label} 必须提供非空见证列表（禁止仅传裸布尔值）",
+            f"无证声明拦截：{context_label} 必须提供非空客观见证列表（禁止仅传裸布尔值）",
         )
     return [
         _verify_single_witness(
@@ -477,8 +579,13 @@ def _verify_witness_list(
     ]
 
 
-def recompute_witness_drift(witnesses: List[Dict[str, Any]], project_root: Path) -> List[Dict[str, Any]]:
-    """现场重算单关全部见证引用文件的双哈希与祖先路径安全边界，返回所有漂移条目。"""
+def recompute_witness_drift(
+    witnesses: List[Dict[str, Any]],
+    project_root: Path,
+    *,
+    lean_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """现场重算单关全部见证引用文件的双哈希与祖先路径安全边界（支持 Lean 源码跨端重定位），返回所有漂移条目。"""
     drifts: List[Dict[str, Any]] = []
     root_res = _reject_links(project_root, label="课题根目录").resolve()
     for w in witnesses or []:
@@ -506,35 +613,43 @@ def recompute_witness_drift(witnesses: List[Dict[str, Any]], project_root: Path)
                 if not ok:
                     drifts.append({"type": "probe_domain_spec", "file": rel_dom, "reason": reason})
         elif wtype == "lean_theorem":
-            def _check_lean_src_drift(lpath: str, lsha: str, lrec: Any, *, drift_type: str, reason_prefix: str) -> None:
-                if not lpath or not (lsha or isinstance(lrec, dict)):
+            def _check_lean_src_drift(entry: Dict[str, Any], *, drift_type: str, reason_prefix: str) -> None:
+                lpath_display = str(entry.get("lean_source_path") or entry.get("lean_source_rel_path") or "")
+                lsha = str(entry.get("lean_source_sha256") or "")
+                lrec = entry.get("lean_source_hash_record")
+                if not lpath_display or not (lsha or isinstance(lrec, dict)):
                     return
-                lp = Path(lpath)
+                try:
+                    lp, scope_root = resolve_lean_source_path(entry, root_res, lean_dir=lean_dir)
+                except GateError:
+                    drifts.append({"type": drift_type, "file": lpath_display, "reason": f"{reason_prefix}unsafe_path"})
+                    return
+                if lp is None:
+                    drifts.append({"type": drift_type, "file": lpath_display, "reason": f"{reason_prefix}file_missing_or_link"})
+                    return
                 if isinstance(lrec, dict) and lrec.get("artifact_sha256"):
-                    ok, reason = hashes_match_disk(lrec, lp)
+                    ok, reason = hashes_match_disk(lrec, lp, project_root=scope_root)
                     if not ok:
-                        drifts.append({"type": drift_type, "file": lpath, "reason": f"{reason_prefix}{reason}"})
+                        drifts.append({"type": drift_type, "file": lpath_display, "reason": f"{reason_prefix}{reason}"})
                 else:
                     try:
                         checked_lp = _reject_links(lp, label="Lean 源码路径")
-                        if not checked_lp.is_file() or compute_file_hashes(checked_lp)["normalized_sha256"] != lsha:
-                            drifts.append({"type": drift_type, "file": lpath, "reason": f"{reason_prefix}sha256_mismatch"})
+                        if scope_root is not None and not checked_lp.resolve().is_relative_to(scope_root):
+                            drifts.append({"type": drift_type, "file": lpath_display, "reason": f"{reason_prefix}witness_out_of_scope"})
+                        elif not checked_lp.is_file() or compute_file_hashes(checked_lp)["normalized_sha256"] != lsha:
+                            drifts.append({"type": drift_type, "file": lpath_display, "reason": f"{reason_prefix}sha256_mismatch"})
                     except GateError:
-                        drifts.append({"type": drift_type, "file": lpath, "reason": f"{reason_prefix}unsafe_path"})
+                        drifts.append({"type": drift_type, "file": lpath_display, "reason": f"{reason_prefix}unsafe_path"})
 
             _check_lean_src_drift(
-                str(w.get("lean_source_path") or ""),
-                str(w.get("lean_source_sha256") or ""),
-                w.get("lean_source_hash_record"),
+                w,
                 drift_type=wtype,
                 reason_prefix="lean_source_",
             )
             for dep in w.get("lean_local_imports") or []:
                 if isinstance(dep, dict):
                     _check_lean_src_drift(
-                        str(dep.get("lean_source_path") or ""),
-                        str(dep.get("lean_source_sha256") or ""),
-                        dep.get("lean_source_hash_record"),
+                        dep,
                         drift_type="lean_local_import",
                         reason_prefix="lean_import_",
                     )
@@ -547,7 +662,7 @@ def recompute_witness_drift(witnesses: List[Dict[str, Any]], project_root: Path)
 
 
 def rerun_live_probe(witness: Dict[str, Any], project_root: Path) -> Dict[str, Any]:
-    """仅对本地案卷中已锁定的 execute:true 探针在终态重跑验签（严格字段解码，O-B2 / A13）。"""
+    """仅对本地案卷中已锁定的 execute:true 探针在终态重跑验签（严格字段解码）。"""
     if not isinstance(witness, dict) or witness.get("type") != "probe_exec" or witness.get("execute") is not True:
         raise GateError("INVALID_WITNESS", "仅支持重跑本地已锁定的 execute=true 探针")
     cmd = strict_str(witness.get("command"), "rerun_live_probe.command")

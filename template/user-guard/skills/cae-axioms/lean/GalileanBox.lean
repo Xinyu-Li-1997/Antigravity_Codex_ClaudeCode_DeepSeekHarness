@@ -2,16 +2,18 @@
 -- SPDX-License-Identifier: Apache-2.0
 /-
   GalileanBox.lean
-  层 2M（正测度理性力学与热力学公理底座 · 第一级无条件收支与对称公理）零 Mathlib 纯核 Lean 4 骨架：
+  层 2M（正测度理性力学与热力学公理底座 · 第一节无条件收支与对称群公理的一维代数骨架，零 Mathlib 纯核 Lean 4）：
   - 非退化有序交换环规格 RingSpec（排除 0 < 0、0 ≤ -1 与单点零环退化模型）
   - 正面建设性结构体 PositiveMeasureBox（带 V >= V_min > 0, M > 0 守卫、导出 V > 0 与 M ≠ 0，附 Nonempty 见证）
-  - ①a 横截内部共享面片成对反对称接触交换总和精确对消守恒
-  - ①b 重合于弯曲奇异张力界面的体相-面相合并区域收支对消守恒
-  - ② 一维总质量倍能量特化下伽利略变换 G_w 的单位元律、群复合律与线性表示律
-  - ③ 缩放内能不变量 I = M(2E) - Q² 严格不变，及附带质量可逆见证时的质心系存在唯一性与内能恢复
-  - ④ 不交两块子域清分母平行轴动能恒等式
+  - ①a 有限节点图成对反对称接触交换总和代数对消恒等式（零对角与 F(i,j)+F(j,i)=0；不形式化几何横截测度论）
+  - ①b 合并两体相与单界面收支项的代数对消恒等式（F12+F21+S_sigma=0；不形式化曲面曲率与线张力几何）
+  - ② 一维总质量倍能量特化下伽利略变换 G_w 的单位元律、群复合律与线性表示律（高维旋转与洛伦兹群未形式化）
+  - ③ 缩放内能不变量 I = M(2E) - Q² 严格不变，及显式质量逆元前提下的质心系存在唯一性与 M=1 非平凡逆元见证
+  - ④ 两份可加状态元组的清分母一维平行轴代数恒等式
   - ⑤ 由独立通量元组构造相对通量并显式调用 galileanBoost 推出零和扩散下共动通量消去平动机械功
 -/
+
+set_option autoImplicit false
 
 namespace CaeAxioms.GalileanBox
 
@@ -161,7 +163,7 @@ def sumList (R : RingSpec) : List R.Carrier → R.Carrier
   | [] => R.zero
   | x :: xs => R.add x (sumList R xs)
 
-theorem sumList_add (R : RingSpec) (xs : List α) (f g : α → R.Carrier) :
+theorem sumList_add {α : Type} (R : RingSpec) (xs : List α) (f g : α → R.Carrier) :
     R.add (sumList R (xs.map f)) (sumList R (xs.map g)) =
     sumList R (xs.map (fun x => R.add (f x) (g x))) := by
   induction xs with
@@ -175,7 +177,7 @@ theorem sumList_add (R : RingSpec) (xs : List α) (f g : α → R.Carrier) :
     rw [R.add_assoc (f a), ← R.add_assoc (sumList R (rest.map f)) (g a),
         R.add_comm (sumList R (rest.map f)) (g a), R.add_assoc (g a), ← R.add_assoc (f a)]
 
-theorem sumList_zero (R : RingSpec) (xs : List α) :
+theorem sumList_zero {α : Type} (R : RingSpec) (xs : List α) :
     sumList R (xs.map (fun _ => R.zero)) = R.zero := by
   induction xs with
   | nil => rfl
@@ -215,9 +217,9 @@ theorem antisym_contact_exchange_cancels (R : RingSpec) (nodes : List Nat)
         rw [hAnti x y, ihy]
     rw [hFun, sumList_zero]
 
-/-- ①b 机证定理（重合于奇异张力界面的合并控制体收支对消，对应层 2M 一.2）：
-    当两侧体相进入界面片 Σ 的完整相对通量 F12、F21 与界面储量及周界线张力总收支 S_sigma 满足
-    F12 + F21 + S_sigma = 0 时，合并区域总收支精确化归为两侧外边界通量 B1 + B2。 -/
+/-- ①b 机证定理（重合界面合并控制体代数收支对消，对应层 2M 一.2 的纯代数平衡缩减）：
+    当两侧体相进入界面片 Σ 的总相对通量项 F12、F21 与界面储量及周界总收支项 S_sigma 满足
+    F12 + F21 + S_sigma = 0 时，合并区域总收支在代数上精确化归为两侧外边界通量 B1 + B2（曲面曲率与线张力几何未形式化）。 -/
 theorem coincident_interface_merged_balance (R : RingSpec)
     (B1 B2 F12 F21 S_sigma : R.Carrier)
     (hJump : R.add (R.add F12 F21) S_sigma = R.zero) :
@@ -391,7 +393,7 @@ theorem galilean_group_composition (R : RingSpec) (w1 w2 : R.Carrier) (s : Galil
 def scaledInternalEnergy (R : RingSpec) (s : GalileanState R) : R.Carrier :=
   sub R (R.mul s.M s.E2) (R.mul s.Q s.Q)
 
-/-- ③a 机证定理（缩放内能伽利略不变性）：对任意正测度控制体，I(G_w(s)) = I(s)。 -/
+/-- ③a 机证定理（一维倍能量缩放内能伽利略不变性）：对任意正测度控制体状态，I(G_w(box.state)) = I(box.state)（注：此处依赖纯交换环代数恒等式，高维旋转与洛伦兹群未形式化）。 -/
 theorem internal_energy_galilean_invariant (R : RingSpec) (box : PositiveMeasureBox R) (w : R.Carrier) :
     scaledInternalEnergy R (galileanBoost R w box.state) = scaledInternalEnergy R box.state := by
   let M := box.state.M
@@ -445,7 +447,7 @@ theorem internal_energy_galilean_invariant (R : RingSpec) (box : PositiveMeasure
     _ = R.add a b := by rw [hCancel, add_zero]
 
 /-- ③b 机证定理（质心系存在唯一性与内能分离）：
-    在显式给出正质量逆元 M_inv（M * M_inv = 1，对应域上正质量可逆前提）时，
+    在显式给出质量乘法逆元 M_inv（M * M_inv = 1，在有序域上对所有 M > 0 成立，在整数环 intRing 上特化为 M = 1）时，
     u = Q * M_inv 是唯一使动量为零的质心速度，且质心系倍内能精确满足 M * E2_com = I(s)。 -/
 theorem galilean_com_frame_unique (R : RingSpec) (box : PositiveMeasureBox R)
     (M_inv : R.Carrier) (hInv : R.mul box.state.M M_inv = R.one) :
@@ -494,7 +496,27 @@ theorem positiveMeasureBox_com_witness :
     scaledInternalEnergy intRing s = 4 :=
   ⟨by decide, by decide, by decide⟩
 
-/-- ④ 机证定理（不交两块子域平行轴动能恒等式，清分母精确形式）：
+/-- ③d M=1 质心系逆元非平凡存在见证：在 intRing 上取 M=1, M_inv=1, Q=3, E2=13（非零动量），机证 galilean_com_frame_unique 全部前提联合可满足。 -/
+theorem galilean_com_frame_unit_mass_witness :
+    ∃ (box : PositiveMeasureBox intRing) (M_inv : intRing.Carrier),
+      intRing.mul box.state.M M_inv = intRing.one ∧
+      box.state.Q ≠ intRing.zero ∧
+      let u := intRing.mul box.state.Q M_inv
+      (galileanBoost intRing u box.state).Q = intRing.zero ∧
+      (∀ w : intRing.Carrier, (galileanBoost intRing w box.state).Q = intRing.zero → w = u) ∧
+      intRing.mul box.state.M (galileanBoost intRing u box.state).E2 = scaledInternalEnergy intRing box.state := by
+  let box : PositiveMeasureBox intRing := {
+    Vmin := 1
+    V := 2
+    state := { M := 1, Q := 3, E2 := 13 }
+    hVminPos := by decide
+    hVolLower := by decide
+    hMassPos := by decide
+  }
+  refine ⟨box, 1, by decide, by decide, ?_⟩
+  exact galilean_com_frame_unique intRing box 1 (by decide)
+
+/-- ④ 机证定理（两份可加状态元组的一维平行轴代数恒等式，清分母精确形式；子域不交可加性为建模前提）：
     M1 M2 I(s1 + s2) = M2 (M1 + M2) I(s1) + M1 (M1 + M2) I(s2) + (M2 Q1 - M1 Q2)^2。 -/
 theorem parallel_axis_internal_energy (R : RingSpec) (s1 s2 : GalileanState R) :
     R.mul (R.mul s1.M s2.M)

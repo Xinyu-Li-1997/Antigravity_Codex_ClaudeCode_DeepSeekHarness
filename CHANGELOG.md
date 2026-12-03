@@ -2,6 +2,28 @@
 
 本文件记录四客户端共用规则、会话钩子、后台验证工具与上游维护流程的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为准；常驻使用文档只说明机制和配置键，不重复维护版本号与性能日期。
 
+## [3.2.0] - 2026-12-03
+
+围绕按需公理审查系统（`cae-axioms`）的全面自审、五模型跨端交叉终检与文字润色脱敏，完成四层公理法典单向无环架构升级（`frozen (1, 1.5) → evolving (2M, 2)`）、纯核 Lean 4 全量 139 条定理与定义及结构黄金哈希锁、Python 硬状态机与净室复演防篡改闭环、`uguard_core.py` 四端统一镜像以及 `cae-harness` 并发工作树快照竞态修复（三端 `hooks.json` 保持字节零改动，继续保护 Codex `[hooks.state]` 信任哈希）：
+
+- **四层公理法典重构、数理边界补齐与文献核对（`template/user-guard/skills/cae-axioms/references/{layer1-logic-epistemology,layer1_5-math-computation,layer2m-rational-mechanics,layer2-domain-audit,layer-citations}.md`、`SKILL.md`）**：
+  - 确立 `frozen (1, 1.5) → evolving (2M, 2)` 条款级单向无环图（DAG），理顺 `2A·D1–D2` 对层 `2M` 的前置输入及 `2A` 连续介质按需挂载关系。将 `layer1` 统一为命名假设模式 `P1–P5` 与原结论锁定口径，将 `layer1_5` 统一为零非数学学科专名与 `依五.1 接口` 承接并补全鞍点显式反例。
+  - 修正 `layer2m` 单组分相变声速退化边界（显式纳入单组分三相平衡区 $c_e^2 = 0$ 等情形）、补全材料客观性张量变换 $\boldsymbol{\sigma}' = \mathbf{Q}\boldsymbol{\sigma}\mathbf{Q}^\top$ 与通量形式动量平衡方程，区分孤立体系与开放子域并统一凹包络、比化学势与无阻尼声波术语。
+  - 对照一手原始文献核准 `layer-citations.md` 出版信息（区分 Landau–Lifshitz 1975 与 1987 年 Pergamon Press 原版与后续重印、拆分 Onsager 1931 上下篇期刊卷页、核正 Goodhart 1975 会议与 1976 澳洲联储文集出版信息），全面润色五份参考分册与 `SKILL.md` 并补齐 `cae_harness.py plan` 与 `task` 完整净室命令示例。
+- **纯核 Lean 4 全量黄金哈希锁、零 TOCTOU 驱动暂存与反空真加固（`template/user-guard/skills/cae-axioms/lean/*.lean`、`_axiom_lib/{KernelAudit.lean,contract.py,lean_gate.py}`、`scripts/axiom_gate.py`）**：
+  - 将四份零 Mathlib 纯核骨架全部 139 条公开定理（`LogicCore` 44 条、`ConvexDirectSum` 35 条、`GalileanBox` 37 条、`DissipationGeneric` 23 条）及 44 项定义体、17 项结构或归纳类型全部纳入 Lean `4.36.x` 黄金哈希锁，防范保留定理签名却退化底层定义体（`GOLDEN_DEFINITION_MISMATCH`、`GOLDEN_INDUCTIVE_MISMATCH`）。
+  - `KernelAudit.lean` 对空 `header-batch` 与空 `audit-batch` fail-closed 返回退出码 `2`，核对源码头与 `.olean` 导入一致（`KERNEL_HEADER_IMPORT_MISMATCH`），拦截带索引归纳类型（`INDEXED_INDUCTIVE_UNVERIFIED`），扩展 `Not True` 与 `id True` 等字面空真检测，并改用精确投影与辅助递归器判定避免跳过公开下划线前缀用户定理。
+  - `lean_gate.py` 对通过 SHA-256 验签的驱动源码直接落盘至隔离临时目录（消除 Native 与 WSL2 验签后读取 TOCTOU 竞态），静态预检强制 `set_option autoImplicit false` 置于首个正式声明之前（`LATE_AUTO_IMPLICIT_OPTION`）。`contract.py` 将实际加载的 `uguard_core.py` 纳入 `compute_gate_code_sha256()`；`axiom_gate.py` 前置拦截含 `..` 的脚本路径。
+- **硬公理状态机、净室复演防篡改与 `uguard_core.py` 四端统一镜像（`_axiom_lib/{case,replay,evidence,rules}.py`、`install.py`）**：
+  - `case.py` 与 `replay.py` 将 `structured_issues` 与 `primary_issue_kind` 纳入 `stage_digest` 摘要链，并在 `declare_undetermined` 与 `report` 强制复验完整前驱链；尾链核验强绑定 `mode`、`packet_fitting_suspected`、`artifacts_union_sha256`、`replayer_session_id` 与票据对账状态。
+  - `export-packet --include-path` 拦截审查单本体、锁文件及含自评字段的 JSON（`PACKET_SELF_EVAL_LEAK_FORBIDDEN`）；`_verify_harness_ledger_crosscheck` 升级边界感知路径锚定正则，消除 `/tmp/pkt` 对 `/tmp/pkt_other` 的前缀碰撞并拒收失败对账表、`unknown_session` 占位票据及裸路径占位符；已持有效全单证书时拒绝未经升级的单关复演撤销降级；`_strip_dot_slash` 避免误删点文件前导点号。
+  - `evidence.py` 补齐跨平台反斜杠相对路径归一化与 UNC 或盘符越界拦截（`WITNESS_OUT_OF_SCOPE`）；`cmd_feedback` 增补 WSL UNC 用户路径、CGNAT 共享地址段、链路本地地址段与大小写不敏感评估集拦截；`install.py` 缺失单源 `uguard_core.py` 时显式报错，并统一镜像至四端 `_axiom_lib/uguard_core.py`。
+- **跨端并发工作树快照竞态修复、文档与架构图同步及回归扩充（`template/user-guard/skills/cae-harness/scripts/_harness/{worktree,engines,dispatch}.py`、`docs/`、`AGENTS.md`、`template/user-guard/{README.md,plugin.json}`、`CITATION.cff`、`tests/{test_axioms_offline,test_v31_arch_hardening_offline}.py`）**：
+  - 在 `worktree.py` 抽象仓库级 `worktree_commit_lock` 并在 `dispatch.py` 同步包裹共享目录宿主快照，消除隔离工作树原子回写瞬态 `.tmp` 文件污染并发共享目录流的竞态；将 `iso_pre_snap` 移出提交锁并在 `/mnt/` 挂载路径启用大小写折叠锁键；将写后 `committed_snapshots` 移入 `try` 块确保异常时触发完整逆序回滚；`dispatch.py` 直接从检测变更的同一次快照提取 `peer_masked` 与 `_owned_claims` 哈希以消除双读 TOCTOU。
+  - 同步更新 `docs/architecture-and-hooks.md`、`docs/workflow-guide.md`、`AGENTS.md`、`template/user-guard/README.md` 与两张 SVG 架构图，在 `tests/test_axioms_offline.py` 新增 `test_22_five_model_final_audit_hardening` 并在 `tests/test_v31_arch_hardening_offline.py` 补充并发 `.tmp` 竞态与写后快照异常回滚回归，同步更新 `3.2.0` 版本元数据。
+
+---
+
 ## [3.1.2] - 2026-12-02
 
 面向多客户端隔离执行稳定性、单入口 `Stop` 超时兜底与能力探针准确性的专项加固（三端 `hooks.json` 保持字节零改动，继续保护 Codex `[hooks.state]` 信任哈希）：

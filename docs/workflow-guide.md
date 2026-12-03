@@ -348,9 +348,9 @@ python -B -X utf8 "$HARNESS" plan --resume-ticket "<票据标识>" --plan-dir "<
 
 实际使用按三步推进：
 
-1. **按任务性质选择档位（`--profile`）**：通用软件架构、配置策略与跨模块边界审查选用 `--profile core`（四关链 `L0`–`L3`，不含物理与 CAE 字段）；偏微分方程离散、理性力学与仿真建模选用 `--profile cae`（五关链 `S0`–`S4`，叠加层 1.5、层 2M 与第二层 `2A`）。
-2. **离线推进结构审查，根冲突即刻截断**：将 `AXIOM_GATE` 指向本机已安装的 `skills/cae-axioms/scripts/axiom_gate.py`，依次执行 `init` 与 `advance`。根层关口确立不可满足冲突时锁入 `HALT_ROOT_CONFLICT`，仅允许经 `resolve` 派生新子单；离线到达 `STRUCTURE_PASSED` 不等同独立核验通过，严禁脱离 `verify-replay` 整单升格回执在文本报告中口头颁发 `VERIFIED_*` 标签。
-3. **净室复演终审与可选 Lean 4 纯核校验**：执行 `export-packet` 导出剥离主会话自评的盲包，经 `cae_harness.py plan --save-ticket` 登记绑定当前 `packet_sha256` 的 `clean_room` 票据并获批。再经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）持票运行 `cae_harness.py task --clean-room --target "<复演包目录>" --kind review --ticket "<票据标识>"`。最后执行 `verify-replay` 交叉验签票据、对账 `run_id` 与实跑探针（`--allow-probe-exec`）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时，可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 调用 WSL2 加 `--wsl-lean`）执行零 Mathlib 真内核重放核验。
+1. **按任务性质选择档位（`--profile`）**：通用软件架构、配置策略与跨模块边界审查选用 `--profile core`（四关链 `L0`–`L3`，不含物理与 CAE 字段，纯书面评议可显式启用非反身文本支）；偏微分方程离散、理性力学与仿真建模选用 `--profile cae`（五关链 `S0`–`S4`，叠加封板层 1.5 与演进层 2M、第二层 `2A`）。
+2. **离线推进结构审查，根冲突即刻截断**：将 `AXIOM_GATE` 指向本机已安装的 `skills/cae-axioms/scripts/axiom_gate.py`，依次执行 `init` 与 `advance`。根层关口确立不可满足冲突时锁入 `HALT_ROOT_CONFLICT`，仅允许经 `resolve` 派生新子单；离线到达 `STRUCTURE_PASSED` 不等同独立核验通过，严禁脱离 `verify-replay` 整单升格回执在纯文本报告中直接标注 `VERIFIED_*` 标签。
+3. **净室复演终审与可选 Lean 4 纯核校验**：先执行 `export-packet` 导出剥离主会话自评的纯净复演包。再经 `cae_harness.py plan --clean-room --target "<复演包目录>" --workflow-goal "净室复演 packet_sha256=<64位包哈希>" --save-ticket --session-id "<主会话ID>"` 建票，并经 `plan --approve-ticket` 获批。随后经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）持票运行 `cae_harness.py task --clean-room --target "<复演包目录>" --kind review --ticket "<票据标识>" --task "<盲审指令>" --output "<净室回执.json>"`。最后执行 `verify-replay` 交叉验签票据、机械对账 `run_id` 与当轮实跑探针（须传 `--allow-probe-exec` 重跑）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时，可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 下经 WSL2 校验须同时传 `--run-lean --wsl-lean`）执行零 Mathlib 真内核重放核验。
 
 ### 2. 按需学术写作与改稿（`cae-writing`）
 

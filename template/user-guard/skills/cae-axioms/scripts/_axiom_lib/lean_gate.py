@@ -17,6 +17,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .contract import (
     ALLOWED_LEAN_AXIOMS,
+    BUILTIN_GOLDEN_DEFN_HASHES,
+    BUILTIN_GOLDEN_IND_HASHES,
+    BUILTIN_GOLDEN_TYPE_HASHES,
     BUILTIN_META_LEAN_MODULES,
     FORBIDDEN_LEAN_IMPORTS,
     FORBIDDEN_LEAN_TOKENS,
@@ -240,7 +243,7 @@ def _match_strict_nonempty_type(type_expr: str, target_name: str) -> bool:
 def _find_strict_nonempty_witness(decl_blocks: List[str], target_name: str) -> Optional[str]:
     """要求存在零前提绑定器的 theorem/example，其整个返回类型严格为 Nonempty target_name / Nonempty (target_name ...)。"""
     header_re = re.compile(
-        r"^\s*(?:private\s+)?(?:theorem\s+([A-Za-z_][A-Za-z0-9_']*)|example)\s*:(.*)$",
+        r"^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?(?:theorem\s+([A-Za-z_][A-Za-z0-9_']*)|example)\s*:(.*)$",
         re.S,
     )
     for block in decl_blocks:
@@ -258,7 +261,7 @@ def _find_strict_nonempty_witness(decl_blocks: List[str], target_name: str) -> O
 
 
 def _parse_inductive_ctors(decl_blocks: List[str], ind_name: str) -> List[str]:
-    ind_re = re.compile(rf"^\s*(?:private\s+)?inductive\s+{re.escape(ind_name)}\b")
+    ind_re = re.compile(rf"^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?inductive\s+{re.escape(ind_name)}\b")
     for block in decl_blocks:
         if ind_re.match(block):
             ctors: List[str] = []
@@ -274,17 +277,24 @@ def _parse_inductive_ctors(decl_blocks: List[str], ind_name: str) -> List[str]:
     return []
 
 
-def _verify_kernel_driver() -> Path:
+def _verify_kernel_driver_bytes() -> Tuple[Path, bytes]:
     drv = _reject_links(_kernel_audit_driver_path(), label="Lean 真内核审计驱动")
     if not drv.is_file():
         raise GateError("LEAN_DRIVER_MISSING", f"缺少受控 Lean 真内核审计驱动: {drv}")
-    actual_sha = hashlib.sha256(drv.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    raw_bytes = drv.read_bytes()
+    norm_bytes = raw_bytes.replace(b"\r\n", b"\n")
+    actual_sha = hashlib.sha256(norm_bytes).hexdigest()
     if actual_sha != KERNEL_AUDIT_DRIVER_SHA256:
         raise GateError(
             "LEAN_DRIVER_TAMPERED",
             f"受控 Lean 真内核审计驱动 SHA-256 校验不匹配（预期 {KERNEL_AUDIT_DRIVER_SHA256[:16]}...，实际 {actual_sha[:16]}...）",
             {"expected_sha256": KERNEL_AUDIT_DRIVER_SHA256, "actual_sha256": actual_sha},
         )
+    return drv, norm_bytes
+
+
+def _verify_kernel_driver() -> Path:
+    drv, _ = _verify_kernel_driver_bytes()
     return drv
 
 
@@ -570,7 +580,8 @@ def _run_kernel_audit_from_spec(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Native 与 WSL2 共用的单源隔离内核审计执行器（在洁净临时目录执行 header-batch、拓扑现编 .olean 与 audit-batch）。"""
     lean_exe = str(cfg["lean_exe"])
     libdir = str(cfg["libdir"])
-    driver = str(cfg["driver"])
+    driver_arg = str(cfg.get("driver") or "")
+    driver_source = cfg.get("driver_source")
     allowed_import_modules = set(cfg.get("allowed_imports") or ("Init",))
     file_specs = list(cfg.get("files") or [])
 
@@ -605,6 +616,18 @@ def _run_kernel_audit_from_spec(cfg: Dict[str, Any]) -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="axiom-kernel-audit-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         env["LEAN_PATH"] = f"{tmp_dir}{os.pathsep}{libdir}"
+        if isinstance(driver_source, str) and driver_source:
+            # 将已通过 SHA-256 验签的驱动字节直接写入本次私有临时目录，消除验签与 Lean 读取间的 TOCTOU 竞态
+            staged_driver = tmp_path / "__KernelAuditDriver__.lean"
+            staged_driver.write_text(driver_source, encoding="utf-8", newline="\n")
+            if os.name == "posix":
+                try:
+                    os.chmod(staged_driver, 0o600)
+                except OSError:
+                    pass
+            driver = str(staged_driver)
+        else:
+            driver = driver_arg
         staged: List[Tuple[str, Path, str]] = []
         for item in file_specs:
             mod = str(item["module"])
@@ -767,6 +790,7 @@ def _run_kernel_audit_native(
     lean_exe: str,
     libdir: str,
     allowed_import_modules: Set[str],
+    driver_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """在洁净空临时目录 + 隔离 LEAN_PATH 中执行 AST 头部检查、现编 .olean 与真内核 KernelAudit 审计。"""
     _, pre_viols = _validate_local_lean_file_set(lean_files)
@@ -781,6 +805,7 @@ def _run_kernel_audit_native(
         "lean_exe": lean_exe,
         "libdir": libdir,
         "driver": str(driver_path),
+        "driver_source": driver_source,
         "allowed_imports": sorted(allowed_import_modules),
         "files": [{"module": p.stem, "name": p.name, "source": raw_sources[p.name]} for p in lean_files],
     })
@@ -794,6 +819,7 @@ def _run_kernel_audit_wsl(
     lean_exe: str,
     libdir: str,
     allowed_import_modules: Set[str],
+    driver_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """通过 WSL2 原生临时目录复用同源 _run_kernel_audit_from_spec 执行隔离编译与 KernelAudit 审计。"""
     _, pre_viols = _validate_local_lean_file_set(lean_files)
@@ -811,6 +837,7 @@ def _run_kernel_audit_wsl(
         "lean_exe": lean_exe,
         "libdir": libdir,
         "driver": _to_wsl_path(driver_path),
+        "driver_source": driver_source,
         "allowed_imports": sorted(allowed_import_modules),
         "files": [{"module": p.stem, "name": p.name, "source": raw_sources[p.name]} for p in lean_files],
     }
@@ -858,12 +885,19 @@ def _evaluate_kernel_audit_modules(
     kernel_theorems: Dict[str, Dict[str, Any]] = {}
     kernel_defns: Dict[str, List[str]] = {}
     ambiguous_short_names: Dict[str, List[str]] = {}
+    golden_target_mods = (
+        [m for m in expected_modules if m in BUILTIN_GOLDEN_TYPE_HASHES]
+        if is_default_dir
+        else (["LogicCore"] if "LogicCore" in expected_modules else [])
+    )
+    golden_cnt = sum(len(BUILTIN_GOLDEN_TYPE_HASHES[m]) for m in golden_target_mods)
     golden_summary: Dict[str, Any] = {
         "expected_version_prefix": GOLDEN_LEAN_VERSION_PREFIX,
         "detected_version": lean_version,
         "checked": False,
         "checked_count": 0,
-        "expected_count": len(LOGIC_CORE_GOLDEN_TYPE_HASHES),
+        "expected_count": golden_cnt if golden_cnt > 0 else len(LOGIC_CORE_GOLDEN_TYPE_HASHES),
+        "checked_modules": [],
         "status": "not_applicable",
     }
     compile_results = kernel_rep.get("compile_results") or {}
@@ -933,20 +967,19 @@ def _evaluate_kernel_audit_modules(
         })
 
     version_matches_golden = bool(lean_version and f"version {GOLDEN_LEAN_VERSION_PREFIX}" in lean_version)
-    golden_cnt = len(LOGIC_CORE_GOLDEN_TYPE_HASHES)
-    if "LogicCore" in expected_modules and is_default_dir:
+    if golden_target_mods and is_default_dir:
         if not lean_version:
             golden_summary["status"] = "version_unavailable"
             violations.append({
-                "file": "LogicCore.lean",
+                "file": f"{golden_target_mods[0]}.lean",
                 "line": 1,
                 "code": "LEAN_VERSION_UNAVAILABLE",
-                "detail": f"无法获取 Lean 编译器版本信息，拒绝跳过 LogicCore {golden_cnt} 条黄金类型签名校验",
+                "detail": f"无法获取 Lean 编译器版本信息，拒绝跳过内置骨架 {golden_cnt} 条黄金类型签名校验",
             })
         elif not version_matches_golden:
             golden_summary["status"] = "version_mismatch_skipped"
             violations.append({
-                "file": "LogicCore.lean",
+                "file": f"{golden_target_mods[0]}.lean",
                 "line": 1,
                 "code": "GOLDEN_BASELINE_VERSION_MISMATCH",
                 "detail": f"当前 Lean 版本 {lean_version!r} 与黄金基线版本前缀 {GOLDEN_LEAN_VERSION_PREFIX!r} 不匹配，拒绝静默跳过 {golden_cnt} 条黄金签名校验",
@@ -954,14 +987,14 @@ def _evaluate_kernel_audit_modules(
         else:
             golden_summary["checked"] = True
             golden_summary["status"] = "verified"
-    elif "LogicCore" in expected_modules:
+    elif golden_target_mods:
         if version_matches_golden:
             golden_summary["checked"] = True
             golden_summary["status"] = "verified"
         else:
             golden_summary["status"] = "custom_dir_version_mismatch_skipped"
             golden_summary["warning"] = (
-                f"自定义 --lean-dir 包含 LogicCore.lean，但当前 Lean 版本 {lean_version or 'unknown'!r} "
+                f"自定义 --lean-dir 包含 {golden_target_mods}，但当前 Lean 版本 {lean_version or 'unknown'!r} "
                 f"与黄金基线前缀 {GOLDEN_LEAN_VERSION_PREFIX!r} 不匹配，已跳过内置 {golden_cnt} 条黄金类型签名比对"
             )
 
@@ -971,7 +1004,7 @@ def _evaluate_kernel_audit_modules(
         cres = compile_results.get(mod_name, {})
         mod_ok = True
 
-        if not m.get("ok") or not m.get("replay_ok"):
+        if not m.get("replay_ok"):
             mod_ok = False
             violations.append({
                 "file": fname,
@@ -1026,6 +1059,15 @@ def _evaluate_kernel_audit_modules(
                 "detail": f"内核检出 unsafe 或 @[implemented_by] 常量: unsafe={m.get('unsafe_decls')}, implemented_by={m.get('implemented_by_decls')}",
             })
 
+        if m.get("imports_match") is False:
+            mod_ok = False
+            violations.append({
+                "file": fname,
+                "line": 1,
+                "code": "KERNEL_HEADER_IMPORT_MISMATCH",
+                "detail": f"源码头部导入 {m.get('header_imports')} 与 .olean 实际模块导入 {m.get('module_imports')} 不一致",
+            })
+
         if m.get("csimp_decls") or m.get("init_decls"):
             mod_ok = False
             violations.append({
@@ -1046,15 +1088,30 @@ def _evaluate_kernel_audit_modules(
                 "detail": f"Lean.collectAxioms 传递闭包检出非白名单公理: {disallowed}",
             })
 
-        # 内核级 _root_.Nonempty 见证与归纳类型构造子核验
+        # 内核级 _root_.Nonempty 见证与归纳类型构造子核验（覆盖公开与私有用户归纳类型）
         nonempty_by_target: Dict[str, str] = {}
         for item in m.get("nonempty_targets", []):
             if ":" in item:
                 tgt, thm = item.split(":", 1)
                 nonempty_by_target[tgt] = thm
+        found_objective_role = False
+        kernel_ind_hashes: Dict[str, str] = {}
         for ind in m.get("inductives", []):
             ind_full = str(ind.get("name") or "")
             ctors_full = list(ind.get("ctors") or [])
+            ctor_types = list(ind.get("ctor_types") or [])
+            ind_payload = (
+                str(ind.get("type_repr") or "") + "\0" + "\0".join(ctors_full) + "\0" + "\0".join(ctor_types)
+            ).encode("utf-8")
+            kernel_ind_hashes[ind_full] = hashlib.sha256(ind_payload).hexdigest()[:16]
+            if int(ind.get("num_indices") or 0) > 0:
+                mod_ok = False
+                violations.append({
+                    "file": fname,
+                    "line": 1,
+                    "code": "INDEXED_INDUCTIVE_UNVERIFIED",
+                    "detail": f"内核检出带索引参数的归纳类型 {ind_full}（num_indices={ind.get('num_indices')}），单点 Nonempty 见证无法覆盖全部索引纤维",
+                })
             if not ctors_full:
                 mod_ok = False
                 violations.append({
@@ -1069,9 +1126,10 @@ def _evaluate_kernel_audit_modules(
                     "file": fname,
                     "line": 1,
                     "code": "KERNEL_MISSING_NONEMPTY_WITNESS",
-                    "detail": f"内核未找到针对 {ind_full} 的零前提 _root_.Nonempty 构造性定理（已防御命名空间 Nonempty 阴影）",
+                    "detail": f"内核未找到针对 {ind_full} 的零前提 _root_.Nonempty 构造性定理（已防御命名空间 Nonempty 阴影与私有空结构）",
                 })
-            if mod_name == "LogicCore" and ind_full.endswith(".ObjectiveRole"):
+            if mod_name == "LogicCore" and not ind.get("is_private") and (ind_full == "ObjectiveRole" or ind_full.endswith(".ObjectiveRole")):
+                found_objective_role = True
                 short_ctors = {_camel_to_snake(c.split(".")[-1]) for c in ctors_full}
                 if short_ctors != set(OBJECTIVE_ROLES):
                     mod_ok = False
@@ -1081,8 +1139,16 @@ def _evaluate_kernel_audit_modules(
                         "code": "ROLE_DRIFT",
                         "detail": f"内核 LogicCore.ObjectiveRole 构造子 {sorted(short_ctors)} 与状态机 {sorted(OBJECTIVE_ROLES)} 不一致",
                     })
+        if mod_name == "LogicCore" and not found_objective_role:
+            mod_ok = False
+            violations.append({
+                "file": fname,
+                "line": 1,
+                "code": "ROLE_DRIFT",
+                "detail": "内核 LogicCore 缺少必需归纳类型 ObjectiveRole（无法核验与状态机 OBJECTIVE_ROLES 对齐）",
+            })
 
-        # Astra #5 清零：以 full_name 为主键建索引，短名冲突严禁静默覆盖并登记为歧义短名
+        # 以 full_name 为主键建索引，短名冲突严禁静默覆盖并登记为歧义短名
         mod_thms: Dict[str, Any] = {}
         short_to_fulls: Dict[str, List[str]] = {}
         for t in m.get("theorems", []):
@@ -1117,8 +1183,19 @@ def _evaluate_kernel_audit_modules(
         ambiguous_short_names[mod_name] = sorted(ambig_list)
         kernel_theorems[mod_name] = mod_thms
         kernel_defns[mod_name] = [str(d) for d in m.get("defn_names", [])]
+        kernel_defn_hashes: Dict[str, str] = {}
+        for d_item in m.get("defns", []):
+            if not isinstance(d_item, dict):
+                continue
+            d_name = str(d_item.get("name") or "")
+            d_payload = (str(d_item.get("type_repr") or "") + "\0" + str(d_item.get("value_repr") or "")).encode("utf-8")
+            kernel_defn_hashes[d_name] = hashlib.sha256(d_payload).hexdigest()[:16]
 
         if mod_name in REQUIRED_THEOREMS and (is_default_dir or mod_name == "LogicCore"):
+            mod_golden = BUILTIN_GOLDEN_TYPE_HASHES.get(mod_name) or {}
+            mod_golden_defns = BUILTIN_GOLDEN_DEFN_HASHES.get(mod_name) or {}
+            mod_golden_inds = BUILTIN_GOLDEN_IND_HASHES.get(mod_name) or {}
+            mod_golden_checked = False
             for req in REQUIRED_THEOREMS[mod_name]:
                 if req in ambig_list:
                     mod_ok = False
@@ -1132,6 +1209,8 @@ def _evaluate_kernel_audit_modules(
                 tinfo = mod_thms.get(req)
                 if not tinfo:
                     mod_ok = False
+                    if mod_name in golden_target_mods and version_matches_golden and req in mod_golden:
+                        golden_summary["status"] = "mismatch"
                     violations.append({
                         "file": fname,
                         "line": 1,
@@ -1139,9 +1218,10 @@ def _evaluate_kernel_audit_modules(
                         "detail": f"内核模块 {mod_name} 缺少必含 thmInfo 定理: {req}",
                     })
                     continue
-                if mod_name == "LogicCore" and version_matches_golden and req in LOGIC_CORE_GOLDEN_TYPE_HASHES:
+                if mod_name in golden_target_mods and version_matches_golden and req in mod_golden:
+                    mod_golden_checked = True
                     golden_summary["checked_count"] = int(golden_summary["checked_count"]) + 1
-                    expected_sig = LOGIC_CORE_GOLDEN_TYPE_HASHES[req]
+                    expected_sig = mod_golden[req]
                     if tinfo["type_sha256"] != expected_sig:
                         mod_ok = False
                         golden_summary["status"] = "mismatch"
@@ -1149,8 +1229,42 @@ def _evaluate_kernel_audit_modules(
                             "file": fname,
                             "line": 1,
                             "code": "GOLDEN_SIGNATURE_MISMATCH",
-                            "detail": f"内核定理 LogicCore.{req} ({tinfo['full_name']}) 类型签名哈希 {tinfo['type_sha256']} 与黄金基线 {expected_sig} 不符",
+                            "detail": f"内核定理 {mod_name}.{req} ({tinfo['full_name']}) 类型签名哈希 {tinfo['type_sha256']} 与黄金基线 {expected_sig} 不符",
                         })
+            if mod_name in golden_target_mods and version_matches_golden:
+                for d_full, exp_dhash in mod_golden_defns.items():
+                    act_dhash = kernel_defn_hashes.get(d_full)
+                    if act_dhash != exp_dhash:
+                        mod_ok = False
+                        golden_summary["status"] = "mismatch"
+                        violations.append({
+                            "file": fname,
+                            "line": 1,
+                            "code": "GOLDEN_DEFINITION_MISMATCH",
+                            "detail": f"内置骨架定义 {d_full} 的内核类型/定义体哈希 {act_dhash!r} 与黄金基线 {exp_dhash!r} 不符（防保留签名退化定义体）",
+                        })
+                for ind_full, exp_ihash in mod_golden_inds.items():
+                    act_ihash = kernel_ind_hashes.get(ind_full)
+                    if act_ihash != exp_ihash:
+                        mod_ok = False
+                        golden_summary["status"] = "mismatch"
+                        violations.append({
+                            "file": fname,
+                            "line": 1,
+                            "code": "GOLDEN_INDUCTIVE_MISMATCH",
+                            "detail": f"内置骨架结构/归纳类型 {ind_full} 的构造子签名哈希 {act_ihash!r} 与黄金基线 {exp_ihash!r} 不符",
+                        })
+            if mod_golden_checked and mod_name not in golden_summary["checked_modules"]:
+                golden_summary["checked_modules"].append(mod_name)
+
+        if not m.get("ok") and mod_ok:
+            mod_ok = False
+            violations.append({
+                "file": fname,
+                "line": 1,
+                "code": "KERNEL_AUDIT_MODULE_FAILED",
+                "detail": f"KernelAudit 驱动对模块 {mod_name} 返回 fail-closed 状态 ok=false: {m.get('error') or 'unspecified'}",
+            })
 
         pub_count = len(m.get("theorems", []))
         file_results.append({
@@ -1183,6 +1297,11 @@ def audit_lean_suite(
     allow_static_bypass_for_kernel_test: bool = False,
 ) -> Dict[str, Any]:
     """核验纯核 Lean 4 骨架：词法/AST 静态预检（失败即硬短路）+ 受控真内核 KernelAudit.lean 校验。"""
+    if wsl_lean and not run_lean:
+        raise GateError(
+            "INVALID_ARG",
+            "--wsl-lean 必须配合 --run-lean 使用，不能单独传入",
+        )
     if allow_static_bypass_for_kernel_test and not run_lean:
         raise GateError(
             "INVALID_STATIC_BYPASS",
@@ -1231,6 +1350,26 @@ def audit_lean_suite(
 
         if not allow_static_bypass_for_kernel_test:
             violations.extend(_check_set_option_lexical(cleaned, fpath.name))
+            m_auto = re.search(r"(?m)^\s*set_option\s+autoImplicit\s+false\s*$", cleaned)
+            m_first_decl = re.search(
+                r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+|noncomputable\s+)*"
+                r"(?:theorem|lemma|def|abbrev|structure|inductive|class|instance|axiom|opaque|example)\b",
+                cleaned,
+            )
+            if m_auto is not None and m_first_decl is not None and m_auto.start() > m_first_decl.start():
+                violations.append({
+                    "file": fpath.name,
+                    "line": cleaned.count("\n", 0, m_auto.start()) + 1,
+                    "code": "LATE_AUTO_IMPLICIT_OPTION",
+                    "detail": f"{fpath.name} 将 `set_option autoImplicit false` 置于首个声明之后，前序声明可能受隐式自动绑定污染",
+                })
+            elif is_default_dir and not m_auto:
+                violations.append({
+                    "file": fpath.name,
+                    "line": 1,
+                    "code": "MISSING_AUTO_IMPLICIT_FALSE",
+                    "detail": f"内置纯核 Lean 骨架 {fpath.name} 必须在首个声明之前显式声明独占行 `set_option autoImplicit false`",
+                })
             for m_imp in _LEAN_IMPORT_RE.finditer(cleaned):
                 target_mod = m_imp.group(1)
                 imp_lineno = cleaned.count("\n", 0, m_imp.start()) + 1
@@ -1287,10 +1426,10 @@ def audit_lean_suite(
                         "detail": f"禁止在模块内重定义阴影核心逻辑保留名 '{m_shadow.group(1)}'",
                     })
 
-        structs = re.findall(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+)?structure\s+([A-Za-z_][A-Za-z0-9_']*)\b", cleaned)
-        inductives = re.findall(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+)?inductive\s+([A-Za-z_][A-Za-z0-9_']*)\b", cleaned)
-        all_theorems = re.findall(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+)?theorem\s+([A-Za-z_][A-Za-z0-9_']*)\b", cleaned)
-        pub_theorems = re.findall(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*theorem\s+([A-Za-z_][A-Za-z0-9_']*)\b", cleaned)
+        structs = re.findall(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?(?:structure|class)\s+([A-Za-z_][A-Za-z0-9_']*)\b", cleaned)
+        inductives = re.findall(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?inductive\s+([A-Za-z_][A-Za-z0-9_']*)\b", cleaned)
+        all_theorems = re.findall(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?theorem\s+([A-Za-z_][A-Za-z0-9_']*)\b", cleaned)
+        pub_theorems = re.findall(r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:protected\s+)?theorem\s+([A-Za-z_][A-Za-z0-9_']*)\b", cleaned)
         structure_index[module] = structs
         inductive_index[module] = inductives
         theorem_index[module] = all_theorems
@@ -1309,7 +1448,7 @@ def audit_lean_suite(
                 seen_type_names.add(tname)
 
             decl_blocks = re.split(
-                r"(?m)(?=^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+)?(?:theorem|example|def|abbrev|structure|inductive|namespace|end)\b)",
+                r"(?m)(?=^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?(?:theorem|example|def|abbrev|structure|class|inductive|namespace|end)\b)",
                 cleaned,
             )
 
@@ -1359,7 +1498,7 @@ def audit_lean_suite(
                             f"与状态机 OBJECTIVE_ROLES {sorted(OBJECTIVE_ROLES)} 不一致"
                         ),
                     })
-            if module in REQUIRED_THEOREMS:
+            if module in REQUIRED_THEOREMS and (is_default_dir or module == "LogicCore"):
                 pub_set = set(pub_theorems)
                 for req in REQUIRED_THEOREMS[module]:
                     if req not in pub_set:
@@ -1418,22 +1557,29 @@ def audit_lean_suite(
     kernel_theorems: Dict[str, Dict[str, Any]] = {}
     kernel_defns: Dict[str, List[str]] = {}
     ambiguous_short_names: Dict[str, List[str]] = {}
+    default_expected_golden_cnt = (
+        sum(len(BUILTIN_GOLDEN_TYPE_HASHES.get(m, {})) for m in PROFILE_LEAN_MODULES[prof])
+        if is_default_dir
+        else len(LOGIC_CORE_GOLDEN_TYPE_HASHES)
+    )
     golden_summary: Dict[str, Any] = {
         "expected_version_prefix": GOLDEN_LEAN_VERSION_PREFIX,
         "detected_version": None,
         "checked": False,
         "checked_count": 0,
-        "expected_count": len(LOGIC_CORE_GOLDEN_TYPE_HASHES),
+        "expected_count": default_expected_golden_cnt,
+        "checked_modules": [],
         "status": "not_requested",
     }
 
     effective_local_deps: Dict[str, Set[str]] = {m: set(ds) for m, ds in static_local_deps.items()}
 
-    # B1 硬短路：静态预检一旦失败，严禁启动真实 Lean 编译器执行不可信源码
+    # 静态预检硬短路：一旦静态预检失败，严禁启动真实 Lean 编译器执行不可信源码
     if run_lean and not static_ok:
         compiler_info["status"] = "skipped_due_to_static_violations"
     elif run_lean:
-        driver_path = _verify_kernel_driver()
+        driver_path, verified_driver_bytes = _verify_kernel_driver_bytes()
+        verified_driver_source = verified_driver_bytes.decode("utf-8")
         if wsl_lean:
             try:
                 probe = subprocess.run(
@@ -1477,6 +1623,7 @@ def audit_lean_suite(
                         lean_exe=lean_exe,
                         libdir=libdir,
                         allowed_import_modules=allowed_imports,
+                        driver_source=verified_driver_source,
                     )
                 else:
                     krep = _run_kernel_audit_native(
@@ -1486,6 +1633,7 @@ def audit_lean_suite(
                         lean_exe=lean_exe,
                         libdir=libdir,
                         allowed_import_modules=allowed_imports,
+                        driver_source=verified_driver_source,
                     )
                 k_viols, file_results, kernel_theorems, kernel_defns, ambiguous_short_names, golden_summary = _evaluate_kernel_audit_modules(
                     krep,
@@ -1510,8 +1658,8 @@ def audit_lean_suite(
     local_direct_imports = {m: sorted(ds) for m, ds in sorted(effective_local_deps.items())}
     local_transitive_imports = _compute_transitive_local_imports(effective_local_deps)
 
-    ast_ok = len(violations) == 0
-    overall_ok = ast_ok and (not run_lean or compiler_info["status"] == "passed")
+    ast_ok = static_ok
+    overall_ok = (len(violations) == 0) and (not run_lean or compiler_info["status"] == "passed")
     builtin_meta_source_hashes: List[str] = []
     default_dir = _default_lean_dir()
     if default_dir.is_dir():

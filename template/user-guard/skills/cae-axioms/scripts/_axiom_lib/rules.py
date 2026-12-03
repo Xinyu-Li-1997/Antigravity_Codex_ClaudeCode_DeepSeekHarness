@@ -18,6 +18,7 @@ from .contract import (
     NON_FORMALIZED_ZONES,
     OBJECTIVE_ROLES,
     PARITY_TYPES,
+    PROFILE_EXIT_KINDS,
     PROFILE_NON_FORMALIZED_ZONES,
     QUANTIFIER_KINDS,
     REVIEW_EXIT_FIELD_VISIBILITY,
@@ -265,6 +266,12 @@ def _evaluate_declared_constraints_list(
             raise GateError("SCHEMA_TYPE_ERROR", f"declared_constraints[{idx}] 必须为对象")
         reject_unknown_fields(item, allowed_fields, f"declared_constraints[{idx}]")
         cname = strict_str(item.get("name"), f"declared_constraints[{idx}].name")
+        if cname in constraint_roles:
+            raise GateError(
+                "DUPLICATE_CONSTRAINT_NAME",
+                f"{stage_label}.declared_constraints 存在重复约束名称: {cname!r}",
+                {"stage": stage_label, "duplicate_name": cname},
+            )
         proto = ""
         iv1_mode: Optional[str] = None
         if allow_prototype:
@@ -559,24 +566,26 @@ def _evaluate_s3_closure_constraint(
             mname = strict_str(mech.get("name"), f"mechanisms[{idx}].name")
             parity = strict_str(mech.get("parity"), f"mechanisms[{idx}].parity", allowed=PARITY_TYPES)
             attached_diss = strict_bool(mech.get("attached_dissipation_inequality"), f"mechanisms[{idx}].attached_dissipation_inequality", default=False)
-            if parity == "even_reversible" and attached_diss:
+            if parity == "time_reversal_reversible" and attached_diss:
                 issues.append(_mk_issue(
                     "UNSAT",
                     "EVEN_PARITY_DISSIPATION",
-                    f"S3 宇称违规（层 2M 三.1）：偶宇称可逆机制 '{mname}' 熵产生恒为零，严禁挂载耗散不等式",
+                    f"S3 时间反演宇称违规（层 2M 三.1）：时间反演可逆机制 '{mname}' 熵产生恒为零，严禁挂载耗散不等式",
                 ))
 
     op_consistent_val: Optional[bool] = None
     if payload.get("operator_sign_consistent") is not None:
         op_consistent_val = strict_bool(payload.get("operator_sign_consistent"), "S3_CLOSURE_CONSTRAINT.operator_sign_consistent")
+    sign_conv: Optional[str] = None
     if payload.get("entropy_sign_convention") is not None:
         sign_conv = strict_str(payload.get("entropy_sign_convention"), "S3_CLOSURE_CONSTRAINT.entropy_sign_convention", allowed=ENTROPY_SIGN_CONVENTIONS)
-        if op_consistent_val is False:
-            issues.append(_mk_issue(
-                "UNSAT",
-                "ENTROPY_SIGN_INCONSISTENT",
-                f"S3 凹熵共轭符号矛盾（层 2M 三.2）：声明 {sign_conv} 但本构算子符号不一致",
-            ))
+    if op_consistent_val is False:
+        conv_note = f"（声明约定 {sign_conv}）" if sign_conv else "（未声明 entropy_sign_convention）"
+        issues.append(_mk_issue(
+            "UNSAT",
+            "ENTROPY_SIGN_INCONSISTENT",
+            f"S3 熵共轭算子符号矛盾（层 2M 三.2）：本构算子符号与熵势约定不一致{conv_note}",
+        ))
 
     q_issues, q_witnesses, q_count = _evaluate_quantifier_scopes(
         payload,
@@ -612,10 +621,20 @@ def _evaluate_review_exit_block(
         raise GateError("MISSING_REVIEW_EXIT", f"{stage_label} 必须提供 review_exit 字段核验退出代理循环条件（第一层四.4）")
     reject_unknown_fields(review_exit, REVIEW_EXIT_FIELD_VISIBILITY.keys(), f"{stage_label}.review_exit")
 
-    exit_kind = strict_str(review_exit.get("exit_kind"), f"{stage_label}.review_exit.exit_kind", allowed=EXIT_KINDS)
+    allowed_exit_kinds = PROFILE_EXIT_KINDS.get(profile, EXIT_KINDS)
+    exit_kind = strict_str(review_exit.get("exit_kind"), f"{stage_label}.review_exit.exit_kind", allowed=allowed_exit_kinds)
     target_exogenous = strict_bool(review_exit.get("target_exogenous"), f"{stage_label}.review_exit.target_exogenous")
-    shares_repr = strict_bool(review_exit.get("shares_representation_with_generator"), f"{stage_label}.review_exit.shares_representation_with_generator")
-    has_ext_exec = strict_bool(review_exit.get("has_external_executor"), f"{stage_label}.review_exit.has_external_executor")
+    is_non_reflexive_textual = exit_kind == "non_reflexive_textual"
+    shares_repr = strict_bool(
+        review_exit.get("shares_representation_with_generator"),
+        f"{stage_label}.review_exit.shares_representation_with_generator",
+        default=False if is_non_reflexive_textual else None,
+    )
+    has_ext_exec = strict_bool(
+        review_exit.get("has_external_executor"),
+        f"{stage_label}.review_exit.has_external_executor",
+        default=False if is_non_reflexive_textual else None,
+    )
 
     claimed_dom: List[str] = []
     if review_exit.get("claimed_domain") is not None:
@@ -628,7 +647,7 @@ def _evaluate_review_exit_block(
         if len(set(claimed_dom)) != len(claimed_dom):
             raise GateError("SCHEMA_VALUE_ERROR", f"{stage_label}.review_exit.claimed_domain 禁止包含重复元素")
 
-    # O-B7：强制外生性判定依据（拒裸布尔）
+    # 强制外生性判定依据（禁止仅声明裸布尔值）
     exog_basis = strict_str(review_exit.get("target_exogeneity_basis"), f"{stage_label}.review_exit.target_exogeneity_basis")
     if review_exit.get("target_exogeneity_witnesses") is not None:
         tw = _verify_witness_list(
@@ -658,13 +677,13 @@ def _evaluate_review_exit_block(
             "REFLEXIVE_SAME_REPR_LOOP",
             f"{stage_label} 反身互评违规（第一层四.2）：共享同一表征映射且无外部确定性执行器，无法退出代理失真循环",
         ))
-    elif shares_repr and has_ext_exec and not exec_w_raw:
+    elif has_ext_exec and not exec_w_raw:
         issues.append(_mk_issue(
             "VV_FAILED",
             "UNANCHORED_EXTERNAL_EXIT",
-            f"{stage_label} 共享表征且声明存在外部执行器（has_external_executor=true）时须提供 executor_witnesses 回执，禁止裸布尔绕过",
+            f"{stage_label} 声明存在外部执行器（has_external_executor=true）时须提供 executor_witnesses 回执，禁止裸布尔绕过",
         ))
-    elif not shares_repr and (not has_ext_exec or not exec_w_raw):
+    elif not is_non_reflexive_textual and not shares_repr and (not has_ext_exec or not exec_w_raw):
         issues.append(_mk_issue(
             "VV_FAILED",
             "UNANCHORED_EXTERNAL_EXIT",
@@ -697,7 +716,7 @@ def _evaluate_review_exit_block(
     actual_state_accepted_verified = False
     actual_state_in_reachable_recorded: Optional[bool] = None
     bridge_premises: List[str] = []
-    sufficient_cert_kind = "finite_probe_only"
+    sufficient_cert_kind: Optional[str] = None
     falsification_survived_only = False
     t_assertion_eligible = False
     scope_exclusions = strict_str_list(payload.get("scope_exclusions"), f"{stage_label}.scope_exclusions", allow_none=True)
@@ -728,8 +747,22 @@ def _evaluate_review_exit_block(
             if review_exit.get("sufficient_certificate_kind") is not None
             else None
         )
+        sufficient_cert_kind = declared_cert_kind
 
-        if in_reachable and state_accepted:
+        if not (in_reachable and state_accepted):
+            if not in_reachable:
+                issues.append(_mk_issue(
+                    "VV_FAILED",
+                    "ACTUAL_STATE_OUT_OF_REACHABLE_DOMAIN",
+                    f"{stage_label} exit_kind=sufficient_certificate 要求实际状态位于可达域内（actual_state_in_reachable_domain=true）",
+                ))
+            if not state_accepted:
+                issues.append(_mk_issue(
+                    "VV_FAILED",
+                    "ACTUAL_STATE_NOT_ACCEPTED",
+                    f"{stage_label} exit_kind=sufficient_certificate 要求实际状态已获证书放行（actual_state_accepted=true）",
+                ))
+        else:
             aw = _verify_witness_list(
                 review_exit.get("acceptance_witnesses"),
                 project_root,
@@ -741,8 +774,7 @@ def _evaluate_review_exit_block(
             all_aw_verified = all(w.get("verified") is True for w in aw)
             actual_state_accepted_verified = all_aw_verified and bool(aw)
 
-            # B07 + 队列 B 一.5 绑定：充分证书证明载体必须由 acceptance_witnesses（aw）本体承载，
-            # 且 exhaustive_domain 须实跑输出逐元素覆盖集并覆盖 claimed_domain
+            # 充分证书证明载体必须由 acceptance_witnesses 本体承载，且 exhaustive_domain 须实跑输出逐元素覆盖集并覆盖 claimed_domain
             exhaustive_probes = [
                 w for w in aw
                 if w.get("type") == "probe_exec"
@@ -770,7 +802,7 @@ def _evaluate_review_exit_block(
                         best_uncovered = diff
                 return best_uncovered or []
 
-            has_artifact_bound_lean = any(
+            all_artifact_bound_lean = bool(aw) and all(
                 w.get("type") == "lean_theorem"
                 and w.get("verified") is True
                 and w.get("verification_level") == "kernel_compiled"
@@ -778,26 +810,24 @@ def _evaluate_review_exit_block(
                 and bool(w.get("artifact_files"))
                 for w in aw
             )
-            has_builtin_meta_in_aw = any(
-                w.get("type") == "lean_theorem" and w.get("is_builtin_meta_module")
-                for w in aw
-            )
+            cert_validated = False
 
             if declared_cert_kind == "artifact_bound_lean":
-                if has_builtin_meta_in_aw or not has_artifact_bound_lean:
+                if not all_artifact_bound_lean:
                     issues.append(_mk_issue(
                         "VV_FAILED",
                         "UNBOUND_META_THEOREM",
-                        f"{stage_label} 申报 artifact_bound_lean 充分证书，acceptance_witnesses 必须全部为经真内核编译且绑定 artifact_files 文件哈希的项目专属 Lean 见证（严禁混入内置元定理骨架或仅写空口 artifact_binding 字符串）",
+                        f"{stage_label} 申报 artifact_bound_lean 充分证书，acceptance_witnesses 必须全部为经真内核编译且绑定 artifact_files 文件哈希的项目专属 Lean 见证（严禁混入内置元定理骨架、未编译见证或仅写无文件绑定的 artifact_binding 字符串）",
                     ))
                 else:
                     sufficient_cert_kind = "artifact_bound_lean"
+                    cert_validated = True
             elif declared_cert_kind == "exhaustive_domain":
                 if not has_exhaustive_probe:
                     issues.append(_mk_issue(
                         "VV_FAILED",
                         "MISSING_EXHAUSTIVE_DOMAIN_WITNESS",
-                        f"{stage_label} 申报 exhaustive_domain 充分证书，acceptance_witnesses 中缺少实跑通过且经逐元素覆盖校验的穷举探针（禁止从其他槽位借证）",
+                        f"{stage_label} 申报 exhaustive_domain 充分证书，acceptance_witnesses 中缺少实跑通过且经逐元素覆盖校验的穷举探针（禁止复用其他槽位见证）",
                     ))
                 elif not claimed_dom:
                     issues.append(_mk_issue(
@@ -815,12 +845,14 @@ def _evaluate_review_exit_block(
                         ))
                     else:
                         sufficient_cert_kind = "exhaustive_domain"
+                        cert_validated = True
             elif declared_cert_kind == "finite_probe_only":
                 sufficient_cert_kind = "finite_probe_only"
                 falsification_survived_only = True
             else:
-                if has_artifact_bound_lean and not has_builtin_meta_in_aw:
+                if all_artifact_bound_lean:
                     sufficient_cert_kind = "artifact_bound_lean"
+                    cert_validated = True
                 elif has_exhaustive_probe and claimed_dom:
                     uncovered = _uncovered_claimed_domain()
                     if uncovered:
@@ -831,18 +863,23 @@ def _evaluate_review_exit_block(
                         ))
                     else:
                         sufficient_cert_kind = "exhaustive_domain"
+                        cert_validated = True
                 else:
                     sufficient_cert_kind = "finite_probe_only"
                     falsification_survived_only = True
 
             if (
-                actual_state_accepted_verified
+                cert_validated
+                and actual_state_accepted_verified
                 and target_exogenous
                 and not scope_exclusions
                 and sufficient_cert_kind in ("exhaustive_domain", "artifact_bound_lean")
             ):
                 t_assertion_eligible = True
     else:
+        if is_non_reflexive_textual:
+            sufficient_cert_kind = None
+            t_assertion_eligible = False
         exit_basis_ref = strict_str(review_exit.get("exit_basis_ref"), f"{stage_label}.review_exit.exit_basis_ref", non_empty=False, default="")
         if not exit_basis_ref:
             issues.append(_mk_issue(
@@ -1015,7 +1052,7 @@ def _evaluate_l1_root_consistency(
             detail = strict_str(mod.get("detail"), f"modules[{idx}].detail", non_empty=False, default=mname) or mname
             issues.append(_mk_issue("UNSAT", "L1_INHERITED_UPSTREAM_FAILURE", f"L1 模块继承上游冲突或派生失效 ({mname}): {detail}"))
 
-    # B3 + 队列 B 一.9：验证 depends_on 引用存在性、DAG 无环性与不可满足状态单调传染
+    # 一.9 模块图校验：验证 depends_on 引用存在性、DAG 无环性与不可满足状态单调传染
     for mname, deps in dep_graph.items():
         for dep in deps:
             if dep not in seen_names:
@@ -1059,7 +1096,7 @@ def _evaluate_l1_root_consistency(
                     f"L1 违反一.9 上游派生失效定义：模块 '{mname}' 标为 inherited_failure，但根前提可满足且无任何上游祖先为 unsat_core",
                 ))
 
-    # ATK-3 + B08 清零：跨记录按 object_name 全局聚合边界属性对账并要求共享属性键全覆盖
+    # 跨记录按 object_name 全局聚合边界属性对账并要求共享属性键全覆盖
     boundary_contracts = payload.get("boundary_contracts")
     if boundary_contracts is not None:
         if not isinstance(boundary_contracts, list):
@@ -1310,12 +1347,12 @@ def _evaluate_l3_empirical_exit(
     issues.extend(exit_issues)
     extra_witnesses.extend(exit_witnesses)
 
-    # 队列 B 三.4 条件收紧（方案 B）：仅在外部实测通过且申报正向充分证书（冲击 VERIFIED_T_ASSERTED）时必填 positive_inference_audit
+    # 第一层三.4 条件核验：外部实测通过且申报正向充分证书（申请 VERIFIED_T_ASSERTED）时必填 positive_inference_audit
     if val_status == "passed" and exit_meta["t_assertion_eligible"] is True and not pos_present:
         issues.append(_mk_issue(
             "VV_FAILED",
             "MISSING_POSITIVE_INFERENCE_AUDIT",
-            "L3 违反三.4：外部实测通过且申报正向充分证书（冲击 VERIFIED_T_ASSERTED）时，必须提供完整的 positive_inference_audit（非空真、非闲置、非循环）",
+            "L3 违反三.4：外部实测通过且申报正向充分证书（申请 VERIFIED_T_ASSERTED）时，必须提供完整的 positive_inference_audit（非空真、非闲置、非循环）",
         ))
 
     if payload.get("verdict") == "conflict":
@@ -1400,7 +1437,7 @@ def _evaluate_s4_local_spectral_vv(
         issues.append(_mk_issue(
             "VV_FAILED",
             "MISSING_POSITIVE_INFERENCE_AUDIT",
-            "S4 违反三.4：独立确认通过且申报正向充分证书（冲击 VERIFIED_T_ASSERTED）时，必须提供完整的 positive_inference_audit（非空真、非闲置、非循环）",
+            "S4 违反三.4：独立确认通过且申报正向充分证书（申请 VERIFIED_T_ASSERTED）时，必须提供完整的 positive_inference_audit（非空真、非闲置、非循环）",
         ))
 
     if strict_bool(payload.get("is_surrogate_or_rom"), "S4_LOCAL_SPECTRAL_VV.is_surrogate_or_rom", default=False):

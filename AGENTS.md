@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 项目主体代码层 | `install.py`、`install.ps1`、`install.sh`、`template/user-guard/hooks/`（单入口 `uguard_hook.py` 与单向 `_lib/` 含唯一底层原语 `uguard_core.py`）、`template/_shared/agents_spec.json`、`cae_harness.py` 及真包 `_harness/`、`axiom_gate.py` 及 `_axiom_lib/` 与 `lean/`、`fleet_state.py`、`ccswitch_admin.py`、`router.py`、技能文档与 `tests/` | 受 Git、全量回归与跨平台 UTF-8 POSIX 字节序 `core_sha256` 校验锁约束；仅通过明确批准的工程开发修改，严禁由自更新模块静默自改写。 |
 | 项目自更新层 | `fleet_profile.json`、`fleet_profile.local.json`（不进 Git）、`fleet-evolve`、`install.py --audit-upgrade` | 在零写盘作用域下只读采集四端四值能力矩阵 `capability_matrix` 与双轨信号（`recommended_actions` 与 `evolution_signals`），数据变更须经用户审定。 |
-| 分发给其他 Agent 的配置层 | `~/.gemini/config/plugins/user-guard/`、`~/.codex/`、`~/.claude/`、`~/.dsh/` | 由 `install.py` 按声明式 `InstallPlan` 与先注后清提交序裁剪分发（同步镜像 `uguard_core.py` 至三端 `hooks/_lib/`、四端 `_harness/` 与可选 `~/.claude/router/`），保留自定义规则与本机覆盖并清理旧版 `fleet-evolve`。 |
+| 分发给其他 Agent 的配置层 | `~/.gemini/config/plugins/user-guard/`、`~/.codex/`、`~/.claude/`、`~/.dsh/` | 由 `install.py` 按声明式 `InstallPlan` 与先注后清提交序裁剪分发（同步镜像 `uguard_core.py` 至三端 `hooks/_lib/`、四端 `_harness/`、四端 `_axiom_lib/` 与可选 `~/.claude/router/`），保留自定义规则与本机覆盖并清理旧版 `fleet-evolve`。 |
 
 公开文档按受众分四级单点维护，由 `cae_harness.py check-grounding --target . --strict --doc-hygiene` 机械守卫受众边界、字节语义容量锚定、计数一致、句长与跨文档去重：
 
@@ -37,10 +37,10 @@
 
 | 客户端选项 | 同步产物与宿主协议适配 |
 | --- | --- |
-| `--app antigravity` | `~/.gemini/config/plugins/user-guard` 中的裁剪规则、3 项课题技能（含 `_harness/uguard_core.py`）、动态配置、只读代理与窄匹配单入口 4 类事件钩子；按选项配置 `zotero-mcp`。 |
+| `--app antigravity` | `~/.gemini/config/plugins/user-guard` 中的裁剪规则、3 项课题技能（含 `_harness/uguard_core.py` 与 `_axiom_lib/uguard_core.py`）、动态配置、只读代理与窄匹配单入口 4 类事件钩子；按选项配置 `zotero-mcp`。 |
 | `--app codex` | `~/.codex/AGENTS.md`、`agents/*.toml`、单入口 5 类事件钩子与 `_lib/`（策略落 `handoff/policy.json`，在 `advisory` 与 `enforce` 间切换保持 `hooks.json` 字节不变以保护 `[hooks.state]` 信任哈希；`PreToolUse` 覆盖 `Bash` 并按 fail-closed `deny` 配合系统沙箱）及 3 项课题技能；兼容 `default_permissions` 并按选项配置 `zotero-mcp`。 |
 | `--app claude` | `~/.claude/CLAUDE.md`、平台硬化只读代理（`disallowedTools` + `permissionMode: dontAsk` + `maxTurns`）、单入口 5 类事件钩子与 `_lib/` 及 3 项课题技能；按动态配置补缺 `effortLevel`。 |
-| `--app dsh` | `~/.dsh/AGENTS.md`（按 `@client` 裁剪剔除伪硬钩子与只读代理条款，写明 `native_file_sandbox` 与 `no_lifecycle_hooks`）与 3 项课题技能（含 `_harness/uguard_core.py`），不改动既有 `.credentials.yaml`。 |
+| `--app dsh` | `~/.dsh/AGENTS.md`（按 `@client` 裁剪剔除伪硬钩子与只读代理条款，写明 `native_file_sandbox` 与 `no_lifecycle_hooks`）与 3 项课题技能（含 `_harness/uguard_core.py` 与 `_axiom_lib/uguard_core.py`），不改动既有 `.credentials.yaml`。 |
 
 三端单入口调度器 `uguard_hook.py` 服务 Antigravity、Codex 与 Claude Code（DSH 当前为 `no_lifecycle_hooks`），启动早期即按事件经无循环依赖的 `_lib/process_guard.py` 安装自保护（写出正常 JSON 前执行原子 `disarm()`），每事件仅启 1 个短进程。入口串联四个事件脚本（`session_context_loader.py`、`status_guard.py`、`reply_repeat_guard.py`、`handoff_gate.py`）与 `user_words.py`。底层能力由单向 `_lib/` 支撑（含 `uguard_core.py`、`transcript_adapter.py`、`hook_io.py`、`process_guard.py`、`fs_safety.py`、`shell_lex.py` 与 `adaptive_policy.py`）：
 
@@ -49,7 +49,7 @@
 | 恢复与调用前 | `uguard_hook.py --event SessionStart/PreInvocation` 驱动 `session_context_loader.py` 与 `handoff_gate.py`：依托预写发布意图与单调代次保障原话归档原子恢复，拦截跨会话串话，支持轨迹换身份解冻与迭代有界旧档回建，超预算优先保留最新指令与已核实裁定并回补实质子代理摘要与未决票据；`PostCompact` 与 `SessionStart(compact)` 精确锚定防 Claude 自动压缩漏计或双计。 |
 | 新指令提交时 | `uguard_hook.py --event UserPromptSubmit`（Antigravity 在 `PreInvocation` 对账）评估交接阶段或宽限期（默认 `advisory`，手动 `/compact` 独立计数，Antigravity 活跃 `/goal` 不启发式强杀），在 Codex 与 Claude 同步执行轻量跨轮空白交付检查并与交接上下文去重合并。 |
 | 工具执行前 | `uguard_hook.py --event PreToolUse` 驱动 `status_guard.py` 与 `handoff_gate.py`：原生交接先走锁前零扫盘零刷盘快通道（校验祖先链无链接、策略与状态合法）；硬守卫 R4 边界、有预算记忆化 AST 扫描、`512 KiB` 分块流式 16 槽并发续租、只读子代理、外部票据与裸调 CLI；放行同端只读多路、显式原生斜杠编排与明确非交互 `git` 只读查询。 |
-| 回合结束时 | `uguard_hook.py --event Stop` 驱动 `handoff_gate.py` 与 `reply_repeat_guard.py`：保护 Codex `continue: false` 硬停机并合并双方 `systemMessage`；严格隔离确定性硬门禁与软语义提醒，合并 `stdout`/`stderr`/`tool_result` 全字段阻断测试失败谎报，硬核验空白交付追回、外部无头账单与 `reconcile_file` 链接，候选深拷贝落盘后再提交内存状态。 |
+| 回合结束时 | `uguard_hook.py --event Stop` 驱动 `handoff_gate.py` 与 `reply_repeat_guard.py`：保护 Codex `continue: false` 硬停机并合并双方 `systemMessage`；严格隔离确定性硬门禁与软语义提醒，合并 `stdout`、`stderr` 与 `tool_result` 全字段阻断测试失败谎报，硬核验空白交付追回、外部无头账单与 `reconcile_file` 链接，候选深拷贝落盘后再提交内存状态。 |
 
 Claude 默认随钩子同步 `~/.claude/hooks/ccswitch_admin.py`（`--no-claude-hooks` 跳过，`--with-cc-router` 另行分发 `~/.claude/router/` 含 `uguard_core.py`）；仅在获授权并传 `--disable-ccswitch-prompts` 或 `--purge-ccswitch-legacy` 时，先在线备份 `cc-switch.db` 再处理旧记录。
 

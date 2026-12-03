@@ -1821,23 +1821,34 @@ def _extra_mirror_files(template_dir: Path) -> Dict[Path, Path]:
     """返回须随镜像一同下发至独立运行目录的共享原语文件映射（目标相对路径 -> 单源文件路径）。"""
     extras: Dict[Path, Path] = {}
     plugin_core = template_dir / "hooks" / "_lib" / "uguard_core.py"
-    if (
-        plugin_core.is_file()
-        and (template_dir / "skills" / "cae-harness" / "scripts" / "_harness").is_dir()
-    ):
-        rel = Path("skills/cae-harness/scripts/_harness/uguard_core.py")
-        if not (template_dir / rel).is_file():
-            extras[rel] = plugin_core
+    if plugin_core.is_file():
+        if (template_dir / "skills" / "cae-harness" / "scripts" / "_harness").is_dir():
+            rel = Path("skills/cae-harness/scripts/_harness/uguard_core.py")
+            if not (template_dir / rel).is_file():
+                extras[rel] = plugin_core
+        if (template_dir / "skills" / "cae-axioms" / "scripts" / "_axiom_lib").is_dir():
+            rel = Path("skills/cae-axioms/scripts/_axiom_lib/uguard_core.py")
+            if not (template_dir / rel).is_file():
+                extras[rel] = plugin_core
     elif template_dir.name == "cae-harness" and (template_dir / "scripts" / "_harness").is_dir():
         sibling_core = template_dir.parent.parent / "hooks" / "_lib" / "uguard_core.py"
         rel = Path("scripts/_harness/uguard_core.py")
-        if sibling_core.is_file() and not (template_dir / rel).is_file():
+        if not (template_dir / rel).is_file():
+            if not sibling_core.is_file():
+                raise FileNotFoundError(f"缺少共享安全原语单源 hooks/_lib/uguard_core.py: {sibling_core}")
+            extras[rel] = sibling_core
+    elif template_dir.name == "cae-axioms" and (template_dir / "scripts" / "_axiom_lib").is_dir():
+        sibling_core = template_dir.parent.parent / "hooks" / "_lib" / "uguard_core.py"
+        rel = Path("scripts/_axiom_lib/uguard_core.py")
+        if not (template_dir / rel).is_file():
+            if not sibling_core.is_file():
+                raise FileNotFoundError(f"缺少共享安全原语单源 hooks/_lib/uguard_core.py: {sibling_core}")
             extras[rel] = sibling_core
     return extras
 
 
 def _template_mirror_entries(template_dir: Path) -> List[Tuple[Path, Path]]:
-    """统一镜像清单构造器：合并模板树文件与附加独立原语（如 _harness/uguard_core.py）。"""
+    """统一镜像清单构造器：合并模板树文件与附加独立原语（如 _harness/uguard_core.py 与 _axiom_lib/uguard_core.py）。"""
     entries: List[Tuple[Path, Path]] = [
         (item, item.relative_to(template_dir)) for item in _template_files(template_dir)
     ]
@@ -1860,7 +1871,7 @@ def _hook_lib_manifest(hooks_template_dir: Path) -> List[Tuple[Path, str]]:
 
 
 def _managed_skill_manifest(template_dir: Path, skill_names: Optional[List[str]] = None) -> List[Tuple[Path, str]]:
-    """统一返回受管课题技能清单（含独立目录原语如 _harness/uguard_core.py）。"""
+    """统一返回受管课题技能清单（含独立目录原语如 _harness/uguard_core.py 与 _axiom_lib/uguard_core.py）。"""
     names = _managed_skill_names(template_dir) if skill_names is None else skill_names
     result: List[Tuple[Path, str]] = []
     for sname in names:

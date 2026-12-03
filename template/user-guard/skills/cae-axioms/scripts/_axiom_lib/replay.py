@@ -27,12 +27,14 @@ from .case import (
     _set_claim_statuses,
     _verify_case_schema_version,
     _verify_conflict_history_chain,
+    _verify_replay_attempts_chain,
     reconcile_case_freshness,
 )
 from .contract import (
     ALL_STAGES,
     EXIT_KINDS,
     OBJECTIVE_ROLES,
+    PROFILE_EXIT_KINDS,
     PROFILE_STAGES,
     REPLAY_STAGE_VERDICTS,
     REVIEW_EXIT_FIELD_VISIBILITY,
@@ -55,7 +57,7 @@ from .contract import (
     strict_bool,
     strict_str,
 )
-from .evidence import rerun_live_probe
+from .evidence import rerun_live_probe, resolve_lean_source_path
 from .lean_gate import audit_lean_suite
 from .rules import _normalize_objective_role
 
@@ -78,7 +80,7 @@ _ARTIFACT_KIND_PRIORITY = {
     "extra_requested_context": 10,
 }
 
-# B09 防泄漏特征：过滤受跟踪公理案卷或关口载荷 JSON 的 diff 块，防止 Git diff 把已剥离的自评字段送回复演端
+# 防泄漏特征：过滤受跟踪公理案卷或关口载荷 JSON 的 diff 块，防止 Git diff 把已剥离的自评字段送回复演端
 _SENSITIVE_DIFF_MARKERS = (
     '"stage_records"',
     '"immutable_conflict_history"',
@@ -100,14 +102,14 @@ def _strip_blind_item(obj: Any, drop_keys: Set[str]) -> Any:
 
 
 def _build_blind_stage_view(stage: str, rec: Dict[str, Any]) -> Dict[str, Any]:
-    """按单源 STAGE_FIELD_SPECS 与 REVIEW_EXIT_FIELD_VISIBILITY 机械剥离全部 strip 字段与原始见证注记（O-B6 / S1 / S2）。"""
+    """按单源 STAGE_FIELD_SPECS 与 REVIEW_EXIT_FIELD_VISIBILITY 机械剥离全部 strip 字段与原始见证注记。"""
     spec = STAGE_FIELD_SPECS.get(stage) or {}
     raw_payload = rec.get("payload") or {}
     carried: Dict[str, Any] = {}
     for k, v in raw_payload.items():
         if spec.get(k) != "carry":
             continue
-        # S1 清零：原始 payload.witnesses 不直透盲包，所有见证统一走严格清洗后的 witness_refs 白名单
+        # 原始 payload.witnesses 不直透复演包，所有见证统一走严格清洗后的 witness_refs 白名单
         if k == "witnesses":
             continue
         if k == "review_exit" and isinstance(v, dict):
@@ -140,7 +142,7 @@ def _build_blind_stage_view(stage: str, rec: Dict[str, Any]) -> Dict[str, Any]:
                 {"supported_domain", "supported_conditions", "existential_witness_element", "note", "witnesses"},
             )
         elif k in ("internal_verification", "external_validation", "verification", "validation"):
-            # S2 清零：仅当原值确为非空字典时标记 declared_present=True
+            # 仅当原值确为非空字典时标记 declared_present=True
             carried[k] = {"declared_present": isinstance(v, dict) and bool(v)}
         elif k.endswith("_witnesses"):
             continue
@@ -215,7 +217,8 @@ def _expected_blind_assertions_template(stage: str, rec: Dict[str, Any]) -> Dict
                 "objective_roles": {cname: f"<{allowed_roles}>" for cname in sorted(roles.keys())},
             }
     if stage in ("L3_EMPIRICAL_EXIT", "S4_LOCAL_SPECTRAL_VV"):
-        allowed_exits = " | ".join(sorted(EXIT_KINDS))
+        stage_exits = PROFILE_EXIT_KINDS["core"] if stage == "L3_EMPIRICAL_EXIT" else PROFILE_EXIT_KINDS["cae"]
+        allowed_exits = " | ".join(sorted(stage_exits))
         allowed_certs = " | ".join(sorted(SUFFICIENT_CERTIFICATE_KINDS))
         # 所有候选退出与证书分支共享完全相同的固定字段集，不读取作者私有 exit_kind / sufficient_certificate_kind
         return {
@@ -233,7 +236,7 @@ def _verify_blind_assertions(
     records: Dict[str, Any],
     parsed_sv: Dict[str, Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """机械比对复演方独立给出的 blind_assertions 与案卷原始自评结论（Opus B1 清零）。"""
+    """机械比对复演方独立给出的 blind_assertions 与案卷原始自评结论。"""
     mismatches: List[Dict[str, Any]] = []
     for st in covered_stages:
         rec = records.get(st) or {}
@@ -269,9 +272,10 @@ def _verify_blind_assertions(
                     "author_value": orig_exog,
                     "replayer_value": rep_exog,
                 })
+            stage_allowed_exits = PROFILE_EXIT_KINDS["core"] if st == "L3_EMPIRICAL_EXIT" else PROFILE_EXIT_KINDS["cae"]
             rep_exit = ba.get("exit_kind")
             orig_exit = meta.get("exit_kind")
-            if not isinstance(rep_exit, str) or rep_exit not in EXIT_KINDS or rep_exit != orig_exit:
+            if not isinstance(rep_exit, str) or rep_exit not in stage_allowed_exits or rep_exit != orig_exit:
                 mismatches.append({
                     "stage": st,
                     "field": "exit_kind",
@@ -312,6 +316,14 @@ def _verify_blind_assertions(
     return mismatches
 
 
+def _strip_dot_slash(raw: str) -> str:
+    """安全剥离路径前缀 './'，绝不误删点文件或点目录（如 .case.json.lock）的前导点号。"""
+    norm = str(raw or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
 def _is_under_excluded_prefix(norm_rel: str, excluded_prefixes: Set[str]) -> bool:
     return any(norm_rel == pfx or norm_rel.startswith(pfx + "/") for pfx in excluded_prefixes)
 
@@ -324,11 +336,11 @@ def _collect_project_file_tree_hashes(
 ) -> List[Dict[str, Any]]:
     """机械派生受跟踪文件树路径->哈希清单（使用 git ls-files -z 防非 ASCII 路径跳过，并排除案卷自身与复演包目录防导包回写自毁）。"""
     root_res = _reject_links(project_root, label="课题根目录").resolve()
-    excluded = {str(p).replace("\\", "/").lstrip("./") for p in (excluded_rel_paths or set()) if p}
+    excluded = {_strip_dot_slash(p) for p in (excluded_rel_paths or set()) if p}
     excl_prefixes = {
-        str(p).replace("\\", "/").lstrip("./").rstrip("/")
+        _strip_dot_slash(p).rstrip("/")
         for p in (excluded_rel_prefixes or set())
-        if str(p).replace("\\", "/").lstrip("./").rstrip("/")
+        if _strip_dot_slash(p).rstrip("/")
     }
     rel_paths: List[str] = []
     used_git = False
@@ -369,7 +381,7 @@ def _collect_project_file_tree_hashes(
 
     entries: List[Dict[str, Any]] = []
     for rel in sorted(set(rel_paths)):
-        norm_rel = rel.replace("\\", "/").lstrip("./")
+        norm_rel = _strip_dot_slash(rel)
         if norm_rel in excluded or (excl_prefixes and _is_under_excluded_prefix(norm_rel, excl_prefixes)):
             continue
         fp = root_res / rel
@@ -393,14 +405,14 @@ def _capture_mechanical_git_diff(
     excluded_rel_paths: Optional[Set[str]] = None,
     excluded_rel_prefixes: Optional[Set[str]] = None,
 ) -> Optional[str]:
-    """机械捕获基线 diff，关闭 core.quotepath 防非 ASCII 路径逃逸，自动剥离案卷 JSON 与含公理自评载荷字段的 JSON diff 块（B09 防泄漏）。"""
+    """机械捕获基线 diff，关闭 core.quotepath 防非 ASCII 路径逃逸，自动剥离案卷 JSON 与含公理自评载荷字段的 JSON diff 块。"""
     if not base_head:
         return None
     excl = excluded_rel_paths or set()
     excl_prefixes = {
-        str(p).replace("\\", "/").lstrip("./").rstrip("/")
+        _strip_dot_slash(p).rstrip("/")
         for p in (excluded_rel_prefixes or set())
-        if str(p).replace("\\", "/").lstrip("./").rstrip("/")
+        if _strip_dot_slash(p).rstrip("/")
     }
     try:
         raw_diff = subprocess.check_output(
@@ -435,7 +447,7 @@ def _capture_mechanical_git_diff(
             first_line = blk.splitlines()[0]
             m_hdr = re.match(r"^diff --git a/(.+?) b/(.+)$", first_line)
             b_path = m_hdr.group(2).strip() if m_hdr else ""
-            norm_b = b_path.replace("\\", "/").lstrip("./")
+            norm_b = _strip_dot_slash(b_path)
             is_excluded_path = (norm_b in excl) or (bool(excl_prefixes) and _is_under_excluded_prefix(norm_b, excl_prefixes))
             is_sensitive_json = norm_b.lower().endswith(".json") and any(mk in blk for mk in _SENSITIVE_DIFF_MARKERS)
             if is_excluded_path or is_sensitive_json:
@@ -458,7 +470,7 @@ def _write_blob(blobs_dir: Path, raw_bytes: bytes) -> str:
 
 
 def _extract_replay_verdict_object(receipt: Dict[str, Any]) -> Dict[str, Any]:
-    """B01 清零：严格仅从 cae_harness 回执 result.content 解析逐关三值判决对象，禁止顶层 replay_verdict 偷换覆盖。"""
+    """严格仅从 cae_harness 回执 result.content 解析逐关三值判决对象，禁止顶层 replay_verdict 偷换覆盖。"""
     if "replay_verdict" in receipt:
         raise GateError("REPLAY_VERDICT_FORGED_TOPLEVEL", "拒绝顶层 replay_verdict 旁路字段，复演判决必须源自净室回执 result.content")
     res = receipt.get("result")
@@ -508,13 +520,15 @@ def _ticket_matches_packet(
     *,
     generator_session_id: str = "",
 ) -> bool:
-    """校验 APPROVED 票据内至少有一条流强绑定当前 packet_dir、clean_room 隔离、本次包精确 packet_sha256 及主会话 session_id。"""
+    """校验 APPROVED 票据内至少有一条流强绑定当前 packet_dir、clean_room 隔离、本次包精确 packet_sha256 及非空主会话 session_id。"""
     if tdoc.get("status") != "APPROVED":
         return False
     if not packet_sha:
         return False
     t_sid = str(tdoc.get("session_id") or "").strip()
-    if generator_session_id and t_sid and t_sid != generator_session_id:
+    if not t_sid or t_sid.lower() == "unknown_session":
+        return False
+    if generator_session_id and t_sid != generator_session_id:
         return False
     pkt_res = packet_dir.resolve()
     for stream in tdoc.get("streams") or []:
@@ -548,14 +562,15 @@ def _verify_harness_ledger_crosscheck(
     explicit_ticket_id: str = "",
     generator_session_id: str = "",
 ) -> Dict[str, Any]:
-    """按只读文件契约强制交叉核验 cae_harness 票据（强绑定 packet_dir + clean_room + packet_sha256 + session_id）与对账账本。"""
+    """按只读文件契约强制交叉核验 cae_harness 票据（强绑定 packet_dir + clean_room + packet_sha256 + 非空 session_id）与对账账本。"""
     plan_dir = _reject_links(harness_plan_dir, label="harness 状态目录").resolve()
     if not plan_dir.is_dir():
         raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"harness 状态目录不存在: {plan_dir}")
     checked: Dict[str, Any] = {"plan_dir": str(plan_dir), "ticket_verified": False, "reconcile_verified": False}
 
     # 1. 强绑定核验 APPROVED 票据（显式 --ticket-id / 回执 ticket_id / 在 plan_dir 内精确反查绑定该包 packet_sha256 与净室的 APPROVED 票据）
-    ticket_id = str(explicit_ticket_id or receipt.get("ticket_id") or (receipt.get("invocation") or {}).get("ticket_id") or "").strip()
+    inv_obj = receipt.get("invocation") if isinstance(receipt.get("invocation"), dict) else {}
+    ticket_id = str(explicit_ticket_id or receipt.get("ticket_id") or inv_obj.get("ticket_id") or "").strip()
     matched_tdoc: Optional[Dict[str, Any]] = None
     if ticket_id:
         _validate_safe_ledger_id(ticket_id, "ticket_id")
@@ -566,7 +581,7 @@ def _verify_harness_ledger_crosscheck(
         if not _ticket_matches_packet(tdoc, packet_dir, packet_sha, generator_session_id=generator_session_id):
             raise GateError(
                 "REPLAY_HARNESS_LEDGER_MISMATCH",
-                f"harness 票据 {ticket_id} 非 APPROVED 或未强绑定当前复演包目录、clean_room 隔离、主会话 session_id 与精确 packet_sha256",
+                f"harness 票据 {ticket_id} 非 APPROVED、缺少有效 session_id 或未强绑定当前复演包目录、clean_room 隔离与精确 packet_sha256",
             )
         matched_tdoc = tdoc
         checked["ticket_id"] = ticket_id
@@ -585,7 +600,7 @@ def _verify_harness_ledger_crosscheck(
         if not matched_rows:
             raise GateError(
                 "REPLAY_HARNESS_LEDGER_MISMATCH",
-                "未在 harness 状态目录找到同时满足 APPROVED、clean_room 且强绑定当前 packet_dir、主会话 session_id 与精确 packet_sha256 的派工票据",
+                "未在 harness 状态目录找到同时满足 APPROVED、clean_room 且强绑定当前 packet_dir、非空主会话 session_id 与精确 packet_sha256 的派工票据",
             )
         checked["ticket_id"], matched_tdoc = matched_rows[-1]
         checked["ticket_verified"] = True
@@ -595,7 +610,7 @@ def _verify_harness_ledger_crosscheck(
         if matched_tdoc.get("session_id"):
             checked["ticket_session_id"] = str(matched_tdoc.get("session_id"))
 
-    # 2. 强核验机械对账文件（禁止仅凭通用标题过关，必须匹配当前 run_id 且验证目标复演包或精确 packet_sha256）
+    # 2. 强核验机械对账文件（禁止仅凭短目录名或通用标题过关，必须匹配当前 run_id 且验证完整复演包路径或精确 packet_sha256）
     rec_info = receipt.get("reconciliation")
     if not isinstance(rec_info, dict) or not str(rec_info.get("run_id") or "").strip():
         raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", "净室回执缺少 reconciliation.run_id，无法完成机械对账交叉验签")
@@ -604,7 +619,8 @@ def _verify_harness_ledger_crosscheck(
     if not rec_md.is_file():
         raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"harness 对账账本缺少 {rec_md.name}")
     rec_text = rec_md.read_text(encoding="utf-8", errors="replace")
-    pkt_res_str = str(packet_dir.resolve())
+    pkt_res = packet_dir.resolve()
+    pkt_res_str = str(pkt_res)
     has_full_run_id = run_id in rec_text
     has_legacy_reconcile_hdr = (
         f"# 机械对账表（`{run_id[:12]}`" in rec_text
@@ -619,65 +635,62 @@ def _verify_harness_ledger_crosscheck(
             f"对账文件 {rec_md.name} 声明的 packet_sha256 与当前复演包({packet_sha})不匹配",
         )
     rec_text_norm = rec_text.replace("\\", "/")
-    pkt_norm = pkt_res_str.replace("\\", "/")
+    if re.search(r"失败流\s*[1-9]\d*\s*路", rec_text) or "scope_violation" in rec_text:
+        raise GateError(
+            "REPLAY_HARNESS_LEDGER_MISMATCH",
+            f"对账文件 {rec_md.name} 记载了失败流或范围越界，拒绝采信",
+        )
+    pkt_anchors: List[str] = [pkt_res_str.replace("\\", "/").rstrip("/")]
+    for tag, base_path in (("<HOME>", Path.home().resolve()), ("<TEMP>", Path(tempfile.gettempdir()).resolve())):
+        try:
+            if pkt_res.is_relative_to(base_path):
+                rel_p = pkt_res.relative_to(base_path).as_posix().strip("/")
+                if rel_p and rel_p != ".":
+                    pkt_anchors.append(f"{tag}/{rel_p}")
+        except OSError:
+            pass
+
+    def _anchor_matches_with_boundary(text: str, anchor: str) -> bool:
+        if not anchor or anchor in ("<HOME>", "<TEMP>", "/"):
+            return False
+        pat = re.compile(r"(?<![A-Za-z0-9_./\\-])" + re.escape(anchor) + r"(?=$|[\s`'\"）)\],;:])")
+        return bool(pat.search(text))
+
     has_pkt_anchor = (
         (packet_sha in declared_rec_shas)
-        or (pkt_norm in rec_text_norm)
-        or (packet_dir.name in rec_text_norm)
+        or (packet_sha in rec_text)
+        or any(_anchor_matches_with_boundary(rec_text_norm, anc) for anc in pkt_anchors)
     )
     if not has_pkt_anchor:
         raise GateError(
             "REPLAY_HARNESS_LEDGER_MISMATCH",
-            f"对账文件 {rec_md.name} 未绑定当前复演包目录或 packet_sha256，疑似复用无关任务的对账文件",
+            f"对账文件 {rec_md.name} 未强绑定当前复演包完整路径或 packet_sha256，疑似复用无关任务的对账文件",
         )
-    # 若回执带 target，校验其与当前复演包目录一致（兼容 cae_harness --output 默认脱敏的 <HOME>/<TEMP> 前缀）
-    rec_target = str(receipt.get("target") or (receipt.get("invocation") or {}).get("target_dir") or "").strip()
-    if rec_target:
-        def _expand_redacted_target(raw_t: str) -> Path:
-            norm_t = raw_t.replace("\\", "/")
-            for tag, base_path in (("<HOME>", Path.home()), ("<TEMP>", Path(tempfile.gettempdir()))):
-                if norm_t == tag:
-                    return base_path
-                if norm_t.startswith(tag + "/"):
-                    return base_path / norm_t[len(tag) + 1:]
-            return Path(raw_t).expanduser()
+    # 强制校验回执 target / invocation.target_dir 存在且与当前复演包目录一致（兼容 <HOME>/<TEMP> 脱敏前缀）
+    rec_target = str(receipt.get("target") or inv_obj.get("target_dir") or "").strip()
+    if not rec_target:
+        raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", "净室回执缺少 target 或 invocation.target_dir，无法核验复演目标目录绑定")
+    def _expand_redacted_target(raw_t: str) -> Path:
+        norm_t = raw_t.replace("\\", "/")
+        for tag, base_path in (("<HOME>", Path.home()), ("<TEMP>", Path(tempfile.gettempdir()))):
+            if norm_t == tag:
+                return base_path
+            if norm_t.startswith(tag + "/"):
+                return base_path / norm_t[len(tag) + 1:]
+        return Path(raw_t).expanduser()
 
-        try:
-            if _expand_redacted_target(rec_target).resolve() != packet_dir.resolve():
-                raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"净室回执 target({rec_target}) 与当前复演包目录({packet_dir})不匹配")
-        except OSError as exc:
-            raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"无法解析净室回执 target: {exc}") from exc
+    try:
+        if _expand_redacted_target(rec_target).resolve() != pkt_res:
+            raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"净室回执 target({rec_target}) 与当前复演包目录({packet_dir})不匹配")
+    except OSError as exc:
+        raise GateError("REPLAY_HARNESS_LEDGER_MISMATCH", f"无法解析净室回执 target: {exc}") from exc
     checked["run_id"] = run_id
     checked["reconcile_verified"] = True
     return checked
 
 
-def _verify_replay_attempts_chain(case_doc: Dict[str, Any]) -> None:
-    """校验只追加 replay_attempts 账本哈希链防删除或篡改（S3 清零）。"""
-    attempts = case_doc.get("replay_attempts")
-    if attempts is None:
-        return
-    if not isinstance(attempts, list):
-        raise GateError("REPLAY_ATTEMPTS_TAMPERED", "replay_attempts 必须为列表")
-    expected_prev = "GENESIS"
-    for idx, entry in enumerate(attempts, 1):
-        if not isinstance(entry, dict):
-            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条非对象")
-        if entry.get("attempt_seq") != idx:
-            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 序号断裂：期望 {idx}，实际 {entry.get('attempt_seq')!r}")
-        entry_hash = entry.get("entry_hash")
-        if not isinstance(entry_hash, str) or not entry_hash:
-            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条缺少有效 entry_hash")
-        if entry.get("prev_hash") != expected_prev:
-            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条 prev_hash 断裂")
-        body = {k: v for k, v in entry.items() if k != "entry_hash"}
-        if canonical_json_sha256(body)[:24] != entry_hash:
-            raise GateError("REPLAY_ATTEMPTS_TAMPERED", f"replay_attempts 第 {idx} 条哈希校验失败")
-        expected_prev = entry_hash
-
-
 def _safe_clear_existing_packet_dir(out_dir: Path, *, project_root: Path, case_path: Path) -> None:
-    """S4 清零：--force 清理旧复演包前多重校验目录纯净性，杜绝误删自带 manifest.json 的真实项目。"""
+    """--force 清理旧复演包前多重校验目录纯净性，杜绝误删自带 manifest.json 的真实项目。"""
     out_res = out_dir.resolve()
     proj_res = project_root.resolve()
     case_res = case_path.resolve()
@@ -708,7 +721,14 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         profile = _case_profile(case_doc)
         stages = PROFILE_STAGES[profile]
         project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
-        fresh_rep = reconcile_case_freshness(case_doc, project_root, case_path=case_path, persist_on_invalidation=True)
+        lean_dir_opt = Path(args.lean_dir) if getattr(args, "lean_dir", "") else None
+        fresh_rep = reconcile_case_freshness(
+            case_doc,
+            project_root,
+            case_path=case_path,
+            persist_on_invalidation=True,
+            lean_dir=lean_dir_opt,
+        )
         if not fresh_rep["fresh"]:
             raise GateError(
                 str(fresh_rep["error_code"]),
@@ -748,7 +768,7 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         blobs_dir = out_dir / "blobs"
         blobs_dir.mkdir(parents=True, exist_ok=True)
 
-        # S12 清零：按优先级合并同一文件的 kind，确保 probe_target 始终保留 raw 哈希模式
+        # 按优先级合并同一文件的 kind，确保 probe_target 始终保留 raw 哈希模式
         root_res = project_root.resolve()
         rel_files_to_pack: Dict[str, str] = {}
         external_lean_to_pack: Dict[str, Path] = {}
@@ -758,17 +778,24 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
             if prev is None or _ARTIFACT_KIND_PRIORITY.get(kind, 0) > _ARTIFACT_KIND_PRIORITY.get(prev, 0):
                 rel_files_to_pack[rpath] = kind
 
-        def _add_lean_source_file(lpath_raw: str, mod_name: str) -> None:
-            if not lpath_raw:
+        def _add_lean_source_file(entry: Dict[str, Any], mod_name: str) -> None:
+            resolved_lp, scope_root = resolve_lean_source_path(entry, root_res, lean_dir=lean_dir_opt)
+            if resolved_lp is None:
                 return
-            lp = _reject_links(Path(lpath_raw), label="Lean 源码包内制品").resolve()
+            lp = _reject_links(resolved_lp, label="Lean 源码包内制品").resolve()
+            if scope_root is not None and not lp.is_relative_to(scope_root):
+                raise GateError("WITNESS_OUT_OF_SCOPE", f"导包时 Lean 源码路径越出允许根目录: {entry.get('lean_source_path') or lp}")
             if not lp.is_file():
-                raise GateError("WITNESS_FILE_MISSING", f"导包时找不到 Lean 源码文件: {lpath_raw}")
+                raise GateError("WITNESS_FILE_MISSING", f"导包时找不到 Lean 源码文件: {entry.get('lean_source_path') or lp}")
             if lp.is_relative_to(root_res):
                 _add_pack_file(lp.relative_to(root_res).as_posix(), "lean_source")
             else:
                 safe_mod = re.sub(r"[^A-Za-z0-9_'-]", "_", str(mod_name or lp.stem))
-                external_lean_to_pack[f"__lean__/{safe_mod}.lean"] = lp
+                logical_key = f"__lean__/{safe_mod}.lean"
+                if logical_key in external_lean_to_pack and external_lean_to_pack[logical_key] != lp:
+                    short_h = hashlib.sha256(str(lp).encode("utf-8")).hexdigest()[:8]
+                    logical_key = f"__lean__/{safe_mod}_{short_h}.lean"
+                external_lean_to_pack[logical_key] = lp
 
         for st in covered_stages:
             rec = records[st]
@@ -786,19 +813,43 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
                     if isinstance(dom, dict) and dom.get("file"):
                         _add_pack_file(str(dom["file"]), "domain_spec")
                 elif wtype == "lean_theorem":
-                    _add_lean_source_file(str(w.get("lean_source_path") or ""), str(w.get("module") or ""))
+                    _add_lean_source_file(w, str(w.get("module") or ""))
                     for dep in w.get("lean_local_imports") or []:
                         if isinstance(dep, dict):
-                            _add_lean_source_file(str(dep.get("lean_source_path") or ""), str(dep.get("module") or ""))
+                            _add_lean_source_file(dep, str(dep.get("module") or ""))
                     for af in w.get("artifact_files") or []:
                         if af.get("file"):
                             _add_pack_file(str(af["file"]), "lean_artifact")
 
         extra_included_paths: List[str] = []
+        case_res = case_path.resolve()
+        case_lock_res = case_res.with_name(f".{case_res.name}.lock")
+        out_res = out_dir.resolve()
+        extra_self_eval_markers = (
+            *_SENSITIVE_DIFF_MARKERS,
+            "immutable_conflict_history",
+            "replay_certificate",
+            "effective_claim_chain",
+        )
         for extra_rel in (getattr(args, "include_path", None) or []):
             cand = _reject_links(root_res / extra_rel, label="include-path").resolve()
             if not cand.is_relative_to(root_res) or not cand.is_file():
                 raise GateError("WITNESS_FILE_MISSING", f"--include-path 文件不存在或越出项目根目录: {extra_rel}")
+            if cand == case_res or cand == case_lock_res or cand.is_relative_to(out_res):
+                raise GateError(
+                    "PACKET_SELF_EVAL_LEAK_FORBIDDEN",
+                    f"--include-path 禁止打包审查单本体、锁文件或复演包输出目录内文件以防泄漏自评结论: {extra_rel}",
+                )
+            if cand.suffix.lower() == ".json":
+                try:
+                    raw_txt = cand.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    raise GateError("WITNESS_FILE_MISSING", f"无法读取 --include-path 文件: {extra_rel}: {exc}") from exc
+                if any(mk in raw_txt for mk in extra_self_eval_markers):
+                    raise GateError(
+                        "PACKET_SELF_EVAL_LEAK_FORBIDDEN",
+                        f"--include-path 拒绝打包包含公理自评或审查单特征字段的 JSON 文件（防破坏净室盲审）: {extra_rel}",
+                    )
             rel_posix = cand.relative_to(root_res).as_posix()
             _add_pack_file(rel_posix, "extra_requested_context")
             extra_included_paths.append(rel_posix)
@@ -938,7 +989,7 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
                 "请仅基于本包内 manifest.json 与 blobs/<sha256> 独立逐关复演有效命题 effective_claim"
                 f"{lineage_instruction}"
                 "对 covered_stages 中每一关输出三值判决 consistent / inconsistent / insufficient_context"
-                "（缺上下文时在 requested_paths 中列出缺失文件路径，严禁脑补），并在 blind_assertions 中独立给出关键被剥离判断供机械比对。"
+                "（缺上下文时在 requested_paths 中列出缺失文件路径，严禁无据推断），并在 blind_assertions 中独立给出关键被剥离判断供机械比对。"
             ),
             "expected_replay_schema": {
                 "packet_sha256": "<manifest.packet_sha256>",
@@ -1023,7 +1074,7 @@ def _append_replay_attempt(case_doc: Dict[str, Any], entry_body: Dict[str, Any])
 
 
 def _recompute_case_stage_chain(case_doc: Dict[str, Any], stages: Tuple[str, ...]) -> None:
-    """在逐条核验升级 Lean 见证字段后重算全链 stage_digest，保证摘要链 100% 一致（B03 清零）。"""
+    """在逐条核验升级 Lean 见证字段后重算全链 stage_digest，保证摘要链 100% 一致。"""
     profile = _case_profile(case_doc)
     eff_claim_hash = str(case_doc.get("effective_claim_hash") or "")
     records = case_doc.get("stage_records") or {}
@@ -1042,12 +1093,14 @@ def _recompute_case_stage_chain(case_doc: Dict[str, Any], stages: Tuple[str, ...
             witnesses=rec.get("witnesses") if isinstance(rec.get("witnesses"), list) else [],
             verdict=str(rec.get("verdict") or "pass"),
             meta=rec.get("meta") if isinstance(rec.get("meta"), dict) else {},
+            structured_issues=rec.get("structured_issues") if isinstance(rec.get("structured_issues"), list) else [],
+            primary_issue_kind=rec.get("primary_issue_kind"),
         )
         prev_digest = rec["stage_digest"]
 
 
 def cmd_verify_replay(args: argparse.Namespace) -> int:
-    """验签净室复演回执（强制账本强绑定、盲推比对、防刷榜、逐条内核/实跑门槛与双轴终态升格）。"""
+    """验签净室复演回执（强制账本强绑定、盲推比对、防重复试探、逐条内核与实跑门槛及双轴终态升格）。"""
     case_path = _reject_links(Path(args.case), label="审查单路径")
     packet_dir = _reject_links(Path(args.packet), label="复演包目录").resolve()
     receipt_path = _reject_links(Path(args.receipt), label="净室复演回执").resolve()
@@ -1061,8 +1114,15 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
         profile = _case_profile(case_doc)
         stages = PROFILE_STAGES[profile]
         project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
+        lean_dir_opt = Path(args.lean_dir) if getattr(args, "lean_dir", "") else None
 
-        fresh_rep = reconcile_case_freshness(case_doc, project_root, case_path=case_path, persist_on_invalidation=True)
+        fresh_rep = reconcile_case_freshness(
+            case_doc,
+            project_root,
+            case_path=case_path,
+            persist_on_invalidation=True,
+            lean_dir=lean_dir_opt,
+        )
         if not fresh_rep["fresh"]:
             raise GateError(
                 str(fresh_rep["error_code"]),
@@ -1083,6 +1143,8 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
         blobs_dir = packet_dir / "blobs"
         for art in manifest.get("artifacts") or []:
             bsha = str(art.get("blob_sha256") or "")
+            if not re.fullmatch(r"[0-9a-f]{64}", bsha):
+                raise GateError("REPLAY_PACKET_INVALID", f"复演包声明了非法 blob_sha256 格式: {bsha!r}")
             bpath = _reject_links(blobs_dir / bsha, label="包内 blob")
             if not bpath.is_file():
                 raise GateError("REPLAY_PACKET_INVALID", f"复演包缺少声明的 blob: {bsha}")
@@ -1090,7 +1152,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             if actual_bsha != bsha:
                 raise GateError("REPLAY_PACKET_HASH_MISMATCH", f"复演包 blob 字节摘要不匹配: {art.get('rel_path')}")
 
-        # 2. B02 清零：核验包与当前审查单、last_exported_packet、当前代码版本及受跟踪文件树完全一致
+        # 2. 核验包与当前审查单、last_exported_packet、当前代码版本及受跟踪文件树完全一致
         cur_artifacts_union_sha = canonical_json_sha256(_collect_all_stage_artifact_hashes(case_doc))
         cur_code_shas = compute_gate_code_sha256()
         covered_stages = list(manifest.get("covered_stages") or [])
@@ -1117,7 +1179,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 "REPLAY_PACKET_HASH_MISMATCH",
                 "复演包与当前审查单的有效命题、锚定哈希、关口摘要或状态机/驱动代码版本不匹配",
             )
-        # 校验受跟踪文件树自导包后未发生未锚定依赖篡改（B02；排除案卷自身、提交锁与包内复演目录防导包回写自毁）
+        # 校验受跟踪文件树自导包后未发生未锚定依赖篡改（排除案卷自身、提交锁与包内复演目录防导包回写自毁）
         root_res_verify = project_root.resolve()
         verify_excl_case: Set[str] = set()
         verify_excl_prefixes: Set[str] = set()
@@ -1160,8 +1222,15 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             and covered_stages == list(stages)
             and case_doc.get("current_state") in ("STRUCTURE_PASSED", *VERIFIED_STATES)
         )
+        existing_cert = case_doc.get("replay_certificate")
+        has_active_cert = isinstance(existing_cert, dict) and existing_cert.get("status") == "REPLAY_VERIFIED"
+        if has_active_cert and not is_full_case_upgrade:
+            raise GateError(
+                "CASE_ALREADY_VERIFIED_STAGE_REPLAY_FORBIDDEN",
+                "审查单已处于整单 VERIFIED 终态，禁止以单关复演追加尝试、覆盖或撤销终态证书；如需重新核验或撤销请导出整单复演包并完成完整账本验签",
+            )
 
-        # 3. 核验外部净室回执与强制账本绑定（B01 / Opus B2）
+        # 3. 核验外部净室回执与强制账本绑定
         receipt = _read_json(receipt_path, label="净室复演回执")
         inv = receipt.get("invocation") if isinstance(receipt.get("invocation"), dict) else {}
         if receipt.get("timeout_salvage") or inv.get("timeout_salvage"):
@@ -1178,7 +1247,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
         replayer_sid = str(receipt.get("provider_session_id") or inv.get("provider_session_id") or "").strip()
         if not replayer_sid:
             raise GateError("SAME_CONTEXT_REPLAY_FORBIDDEN", "净室回执缺少独立 provider_session_id，拒绝自签")
-        # Opus B2 清零：严禁从回执自取 generator_session_id；整单升格强制传入 --generator-session-id
+        # 严禁从回执自取 generator_session_id；整单升格强制传入 --generator-session-id
         gen_sid = str(getattr(args, "generator_session_id", "") or "").strip()
         if is_full_case_upgrade and not gen_sid:
             raise GateError("SAME_CONTEXT_REPLAY_FORBIDDEN", "整单升格 VERIFIED 必须显式传入 --generator-session-id 以核验异源会话")
@@ -1207,7 +1276,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
         gen_family = str(getattr(args, "generator_model_family", "") or "").strip().lower()
         same_family_warn = bool(gen_family and gen_family in f"{replayer_engine} {replayer_model}".lower())
 
-        # 4. 解析逐关三值判决 + 强制校验 packet_sha256、非空 rationale 与盲推比对（Opus B1 / B01 / S11）
+        # 4. 解析逐关三值判决，强制校验 packet_sha256、非空 rationale 与盲推比对
         verdict_obj = _extract_replay_verdict_object(receipt)
         v_pkt_sha = str(verdict_obj.get("packet_sha256") or "").strip()
         if not v_pkt_sha or v_pkt_sha != claimed_pkt_sha:
@@ -1239,7 +1308,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             elif isinstance(raw_req_p, list) and all(isinstance(x, str) and x.strip() for x in raw_req_p):
                 req_p = [x.strip() for x in raw_req_p]
             else:
-                raise GateError("SCHEMA_TYPE_ERROR", f"stage_verdicts.{st}.requested_paths 必须为非空字符串数组")
+                raise GateError("SCHEMA_TYPE_ERROR", f"stage_verdicts.{st}.requested_paths 必须为字符串数组（各元素须为非空字符串）")
             rat = strict_str(item.get("rationale"), f"stage_verdicts.{st}.rationale")
             ba = item.get("blind_assertions")
             parsed_sv[st] = {
@@ -1262,7 +1331,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
         if not inconsistent_stages and not insufficient_stages:
             blind_mismatches = _verify_blind_assertions(covered_stages, records, parsed_sv)
 
-        # S3 / B10 清零：区分正当补包（前次 insufficient_context 且本次新增了 extra_included_paths）与反复刷榜
+        # 区分正当补包（前次 insufficient_context 且本次新增了 extra_included_paths）与同资产重复试探
         prior_attempts = case_doc.get("replay_attempts") or []
         cur_extra_paths = set(manifest.get("extra_included_paths") or [])
         fitting_prior_hits = 0
@@ -1275,7 +1344,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             elif prev_out == "insufficient_context":
                 prev_extras = set(prev.get("extra_included_paths") or [])
                 if not (cur_extra_paths - prev_extras):
-                    # 未补入任何新上下文却用同资产重复重演，记为刷榜嫌疑
+                    # 未补入任何新上下文却用同资产重复重演，记为疑似重复试探
                     fitting_prior_hits += 1
         packet_fitting_suspected = fitting_prior_hits > 0
 
@@ -1283,6 +1352,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             "inconsistent" if inconsistent_stages
             else ("insufficient_context" if insufficient_stages else ("blind_assertion_mismatch" if blind_mismatches else "consistent"))
         )
+        rec_block = receipt.get("reconciliation") if isinstance(receipt.get("reconciliation"), dict) else {}
         attempt_entry = _append_replay_attempt(case_doc, {
             "recorded_at": _now_utc_iso(),
             "mode": manifest.get("mode"),
@@ -1297,13 +1367,13 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             "packet_fitting_suspected": packet_fitting_suspected,
             "stage_verdicts": parsed_sv,
             "blind_assertion_mismatches": blind_mismatches,
-            "harness_run_id": (receipt.get("reconciliation") or {}).get("run_id"),
+            "harness_run_id": rec_block.get("run_id"),
             "ledger_check": ledger_check,
         })
         case_doc["updated_at"] = _now_utc_iso()
 
         if inconsistent_stages or blind_mismatches:
-            # B10 清零：若该案卷此前已升格 VERIFIED_*，一旦被合法净室复演否决，立即撤销旧证书并降回 STRUCTURE_PASSED！
+            # 若该案卷此前已升格 VERIFIED_*，一旦被合法净室复演否决，立即撤销旧证书并降回 STRUCTURE_PASSED
             _revoke_existing_verified_certificate(
                 case_doc,
                 revoked_status="REVOKED_BY_REPLAY_CONFLICT",
@@ -1322,20 +1392,45 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 {"mismatches": blind_mismatches, "attempt_seq": attempt_entry["attempt_seq"]},
             )
         if insufficient_stages:
+            if has_active_cert:
+                _revoke_existing_verified_certificate(
+                    case_doc,
+                    revoked_status="REVOKED_BY_REPLAY_INSUFFICIENT_CONTEXT",
+                    attempt_seq=attempt_entry["attempt_seq"],
+                )
             _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
             raise GateError(
                 "REPLAY_INSUFFICIENT_CONTEXT",
-                f"净室复演在关口 {insufficient_stages} 报告上下文不足，请按 requested_paths 经 --include-path 补包重演（严禁脑补放行）",
+                f"净室复演在关口 {insufficient_stages} 报告上下文不足，请按 requested_paths 经 --include-path 补包重演（严禁无据推断放行）",
                 {"insufficient_stages": insufficient_stages, "requested_paths": requested_paths, "attempt_seq": attempt_entry["attempt_seq"]},
             )
 
         # 5. 全覆盖关口均为 consistent 且盲推比对通过：在独立工作副本上完成全部 Lean 升级与探针重跑后再原子落盘（杜绝半升格 BROKEN_STAGE_CHAIN）
         rerun_probes: List[Dict[str, Any]] = []
         if is_full_case_upgrade:
+            def _persist_upgrade_rejection(
+                *,
+                failed_outcome: str,
+                revoke_status: Optional[str] = None,
+                skip_write_if_active_cert: bool = False,
+            ) -> None:
+                if skip_write_if_active_cert and has_active_cert:
+                    return
+                attempt_entry["outcome"] = failed_outcome
+                body_no_h = {k: v for k, v in attempt_entry.items() if k != "entry_hash"}
+                attempt_entry["entry_hash"] = canonical_json_sha256(body_no_h)[:24]
+                if revoke_status and has_active_cert:
+                    _revoke_existing_verified_certificate(
+                        case_doc,
+                        revoked_status=revoke_status,
+                        attempt_seq=attempt_entry["attempt_seq"],
+                    )
+                _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+
             pre_lean_head_digest = cur_head_digest
             work_doc = copy.deepcopy(case_doc)
             work_records = work_doc.get("stage_records") or {}
-            # 5a) B03 / Opus B3 清零：在工作副本上逐条精准核验每条 ast_only Lean 见证与传递本地导入，严禁半升格落盘
+            # 5a) 在工作副本上逐条精准核验每条 ast_only Lean 见证与传递本地导入，严禁半升格落盘
             lean_witnesses = [
                 (st, w) for st in stages
                 for w in (work_records[st].get("witnesses") or [])
@@ -1344,7 +1439,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             ast_only_leaks = [(st, w) for st, w in lean_witnesses if w.get("verification_level") != "kernel_compiled"]
             if ast_only_leaks:
                 if not getattr(args, "run_lean", False):
-                    _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+                    _persist_upgrade_rejection(failed_outcome="upgrade_gate_rejected", skip_write_if_active_cert=True)
                     raise GateError(
                         "UNVERIFIED_AST_ONLY_LEAN",
                         "审查单包含未经 --run-lean 真内核编译的 ast_only lean_theorem 见证，禁止升格 VERIFIED（请在 advance 或 verify-replay 启用 --run-lean）",
@@ -1357,7 +1452,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                     profile=profile,
                 )
                 if not lean_audit["ok"]:
-                    _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+                    _persist_upgrade_rejection(failed_outcome="lean_gate_failed", revoke_status="REVOKED_BY_LEAN_GATE_FAILURE")
                     raise GateError("LEAN_GATE_FAILED", "升格 VERIFIED 时现场 --run-lean 真内核校验未通过")
                 k_thms_by_mod = lean_audit.get("kernel_theorems") or {}
                 ambig_by_mod = lean_audit.get("ambiguous_short_names") or {}
@@ -1367,7 +1462,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                     mod = str(w.get("module") or "")
                     thm = str(w.get("theorem") or "")
                     if thm in (ambig_by_mod.get(mod) or []):
-                        _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+                        _persist_upgrade_rejection(failed_outcome="lean_gate_failed", revoke_status="REVOKED_BY_LEAN_GATE_FAILURE")
                         raise GateError("AMBIGUOUS_THEOREM_NAME", f"{st} 见证 {mod}.{thm} 存在短名歧义，禁止升格")
                     k_info = (k_thms_by_mod.get(mod) or {}).get(thm)
                     deps_ok = True
@@ -1382,7 +1477,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                             deps_ok = False
                             break
                     if not k_info or not deps_ok or (w.get("lean_source_sha256") and src_hashes_by_mod.get(mod) != w.get("lean_source_sha256")):
-                        _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+                        _persist_upgrade_rejection(failed_outcome="lean_gate_failed", revoke_status="REVOKED_BY_LEAN_GATE_FAILURE")
                         raise GateError(
                             "UNVERIFIED_AST_ONLY_LEAN",
                             f"{st} 的 Lean 见证 {mod}.{thm} 未在当前 --run-lean 审计套件中逐条命中或源码/传递导入哈希不匹配，禁止批量升格为 kernel_compiled",
@@ -1396,7 +1491,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 cur_artifacts_union_sha = canonical_json_sha256(_collect_all_stage_artifact_hashes(work_doc))
             post_lean_head_digest = str((work_records.get(last_st) or {}).get("stage_digest") or "")
 
-            # 5b) Opus B4 / B10 清零：禁止任何离线自报探针混入升格；含实跑探针强制当轮 --allow-probe-exec 重跑且先落盘尝试账本
+            # 5b) 禁止任何离线自报探针混入升格；含实跑探针强制当轮 --allow-probe-exec 重跑且先落盘尝试账本
             all_probes = [
                 w for st in stages
                 for w in (work_records[st].get("witnesses") or [])
@@ -1405,44 +1500,38 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
             offline_probes = [w for w in all_probes if not (w.get("live_verified") is True and w.get("execute") is True)]
             live_probes = [w for w in all_probes if w.get("live_verified") is True and w.get("execute") is True]
             if offline_probes:
-                _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+                _persist_upgrade_rejection(failed_outcome="upgrade_gate_rejected", revoke_status="REVOKED_BY_OFFLINE_PROBE")
                 raise GateError(
                     "OFFLINE_PROBE_CANNOT_GRANT_VERIFIED",
-                    f"审查单包含 {len(offline_probes)} 条离线自报 probe_exec（execute=false），严禁靠混入实跑探针洗白升格 VERIFIED（离线回执最高封顶 STRUCTURE_PASSED）",
+                    f"审查单包含 {len(offline_probes)} 条离线自报 probe_exec（execute=false），严禁借混入实跑探针不当升格 VERIFIED（离线回执最高封顶 STRUCTURE_PASSED）",
                 )
             kernel_leaks_ok = [w for _, w in lean_witnesses if w.get("verification_level") == "kernel_compiled" and w.get("verified") is True]
             if not live_probes and not kernel_leaks_ok:
-                _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+                _persist_upgrade_rejection(failed_outcome="upgrade_gate_rejected", revoke_status="REVOKED_BY_MISSING_LIVE_WITNESS")
                 raise GateError(
                     "MISSING_LIVE_OR_KERNEL_WITNESS",
                     "审查单既无实跑 probe_exec 探针又无经真内核编译的 lean_theorem 见证，缺少外部确定性执行验签，最高封顶 STRUCTURE_PASSED",
                 )
             if live_probes:
                 if not getattr(args, "allow_probe_exec", False):
-                    _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+                    _persist_upgrade_rejection(failed_outcome="upgrade_gate_rejected", skip_write_if_active_cert=True)
                     raise GateError(
                         "PROBE_RERUN_REQUIRED_FOR_VERIFIED",
                         "升格 VERIFIED 时必须显式传入 --allow-probe-exec 以在终态哈希下现场重跑本地已锁定实跑探针",
                     )
-                # B10 清零：重跑探针失败须在未突变原案卷上保留失败账本并撤销既有 VERIFIED 证书，严禁写入半升格副本
+                # 重跑探针失败须在未突变原案卷上保留失败账本并撤销既有 VERIFIED 证书，严禁写入半升格副本
                 try:
                     for pw in live_probes:
                         rerun_probes.append(rerun_live_probe(pw, project_root))
                 except GateError:
-                    attempt_entry["outcome"] = "probe_rerun_failed"
-                    body_no_h = {k: v for k, v in attempt_entry.items() if k != "entry_hash"}
-                    attempt_entry["entry_hash"] = canonical_json_sha256(body_no_h)[:24]
-                    _revoke_existing_verified_certificate(
-                        case_doc,
-                        revoked_status="REVOKED_BY_PROBE_RERUN_FAILURE",
-                        attempt_seq=attempt_entry["attempt_seq"],
-                    )
-                    _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+                    _persist_upgrade_rejection(failed_outcome="probe_rerun_failed", revoke_status="REVOKED_BY_PROBE_RERUN_FAILURE")
                     raise
 
             cert = {
                 "status": "REPLAY_VERIFIED",
                 "verified_at": _now_utc_iso(),
+                "attempt_seq": attempt_entry["attempt_seq"],
+                "attempt_entry_hash": attempt_entry["entry_hash"],
                 "packet_sha256": claimed_pkt_sha,
                 "manifest_case_head_digest": pre_lean_head_digest,
                 "case_head_digest": post_lean_head_digest,
@@ -1458,7 +1547,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 "replayer_model": replayer_model,
                 "same_model_family_warning": same_family_warn,
                 "packet_fitting_suspected": packet_fitting_suspected,
-                "harness_run_id": (receipt.get("reconciliation") or {}).get("run_id"),
+                "harness_run_id": rec_block.get("run_id"),
                 "ledger_check": ledger_check,
                 "rerun_live_probes_count": len(rerun_probes),
                 "stage_verdicts": parsed_sv,
@@ -1475,7 +1564,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 work_doc["t_assertion_level"] = "NO_T_ASSERTION"
                 work_doc["current_state"] = "VERIFIED_NO_T"
                 eff_status = "VERIFIED_NO_T_ASSERTION"
-            # Opus B5 清零：按显式谱系事件保护冲突派生子单的 original_claim_status，淘汰链长隐式推断
+            # 按显式谱系事件保护冲突派生子单的 original_claim_status，不以链长隐式推断
             _set_claim_statuses(work_doc, eff_status)
             case_doc = work_doc
         else:

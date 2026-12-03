@@ -6923,15 +6923,23 @@ else:
         ]), encoding='utf-8')
         sneaky_wrote = threading.Event()
         idle_entered = threading.Event()
+        idle_tids = set()
+        orig_task_prompt = harness._task_prompt
         orig_snap = harness.snapshot_files
 
-        def synced_snap(root_dir, *args, **kwargs):
-            if threading.current_thread().name.endswith('_1'):
+        def synced_task_prompt(*args, **kwargs):
+            prompt_text = orig_task_prompt(*args, **kwargs)
+            if 'Idle' in str(prompt_text):
+                idle_tids.add(threading.get_ident())
+                # 在进入 _host_snap_lock 前等待 Sneaky 完成写入，避免持锁互等与线程编号依赖
                 sneaky_wrote.wait(5)
-                snap = orig_snap(root_dir, *args, **kwargs)
+            return prompt_text
+
+        def synced_snap(root_dir, *args, **kwargs):
+            snap = orig_snap(root_dir, *args, **kwargs)
+            if threading.get_ident() in idle_tids and not idle_entered.is_set():
                 idle_entered.set()
-                return snap
-            return orig_snap(root_dir, *args, **kwargs)
+            return snap
 
         def run_sneaky(engine_spec, cwd, prompt, *args, **kwargs):
             if 'Sneaky' in prompt:
@@ -6943,6 +6951,7 @@ else:
 
         with (
             patch.object(harness, '_args_backends', return_value=backends()),
+            patch.object(harness, '_task_prompt', side_effect=synced_task_prompt),
             patch.object(harness, 'snapshot_files', side_effect=synced_snap),
             patch.object(harness, 'invoke_engine', side_effect=run_sneaky),
         ):

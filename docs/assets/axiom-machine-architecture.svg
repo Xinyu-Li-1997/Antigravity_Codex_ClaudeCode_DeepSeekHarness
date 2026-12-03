@@ -38,21 +38,20 @@
   <text x="32" y="42" class="title">按需公理审查与硬状态机架构（cae-axioms）</text>
   <text x="32" y="68" class="subtitle">点名启用（零常驻钩子）；条款级单向无环法典（DAG）、双档硬状态机、净室 packet_replay 与可选纯核 Lean 4 真内核校验。</text>
 
-  <!-- Top DAG Arcs above Row 1 (y=80..126) -->
+  <!-- Top DAG Arcs above Row 1 (y=80..126) — Strictly Acyclic Left-to-Right -->
   <path class="link-blue" d="M 192 126 L 192 94 L 896 94 L 896 124"/>
   <path class="link-blue" d="M 192 94 L 1248 94 L 1248 124"/>
-  <text x="540" y="88" class="tag-blue">条款级 DAG：第一层直通层 1.5、层 2M 与第二层（2B / 2C 跨档通用）</text>
-  <path class="link-dash" d="M 1140 126 L 1140 116 L 968 116 L 968 124"/>
-  <text x="1054" y="111" text-anchor="middle" class="small">2A·D1-D2 → 2M</text>
+  <text x="480" y="88" class="tag-blue">严格单向无环 DAG：frozen (第一层、层 1.5) → evolving (层 2M、第二层)</text>
+  <text x="884" y="114" text-anchor="end" class="small">前置输入：第一层 + 层 1.5 + 2A·D1–D2（D1–D3 不依赖 2M）</text>
 
   <!-- Row 1: Four-Layer Clause-Level Acyclic DAG (y=126..274) -->
   <g>
     <rect x="32" y="126" width="320" height="148" rx="14" fill="#eaf2ff" stroke="#8fb3e8" stroke-width="1.5"/>
     <text x="50" y="156" class="subhead">第一层：逻辑与认识论（frozen）</text>
     <text x="50" y="178" class="small">layer1-logic-epistemology.md</text>
-    <text x="50" y="204" class="body">多类经典逻辑与实质前提 P1–P5，</text>
-    <text x="50" y="228" class="body">外生反身边界，零学科特例；</text>
-    <text x="50" y="252" class="body">--profile core 仅依赖本层。</text>
+    <text x="50" y="204" class="body">多类经典逻辑与命名假设模式 P1–P5，</text>
+    <text x="50" y="228" class="body">条件推论有效性，零学科特例；</text>
+    <text x="50" y="252" class="body">--profile core 底座（按需辅 2B/2C）。</text>
   </g>
   <path class="link" d="M 352 200 L 382 200"/>
   <g>
@@ -65,19 +64,19 @@
   </g>
   <path class="link" d="M 704 200 L 734 200"/>
   <g>
-    <rect x="736" y="126" width="320" height="148" rx="14" fill="#f3efff" stroke="#b8a7dc" stroke-width="1.5"/>
+    <rect x="736" y="126" width="320" height="148" rx="14" fill="#fff8e9" stroke="#d7b265" stroke-width="1.5"/>
     <text x="754" y="156" class="subhead">层 2M：理性力学（evolving）</text>
     <text x="754" y="178" class="small">layer2m-rational-mechanics.md</text>
-    <text x="754" y="204" class="body">承接层 1/1.5 与 2A·D1-D2，</text>
+    <text x="754" y="204" class="body">承接层 1/1.5 与 2A·D1–D2，</text>
     <text x="754" y="228" class="body">正测度收支、惯性对称群与</text>
     <text x="754" y="252" class="body">凹熵耗散正交，零离散前提。</text>
   </g>
-  <path class="link" d="M 1056 200 L 1086 200"/>
+  <path class="link-dash" d="M 1056 200 L 1086 200"/>
   <g>
-    <rect x="1088" y="126" width="320" height="148" rx="14" fill="#ffffff" stroke="#b5c8e5" stroke-width="1.5"/>
-    <text x="1106" y="156" class="subhead">第二层：领域与反身（frozen）</text>
+    <rect x="1088" y="126" width="320" height="148" rx="14" fill="#fff8e9" stroke="#d7b265" stroke-width="1.5"/>
+    <text x="1106" y="156" class="subhead">第二层：领域与反身（evolving）</text>
     <text x="1106" y="178" class="small">layer2-domain-audit.md</text>
-    <text x="1106" y="204" class="body">2A 经验物理（D1-D3 不依赖 2M）；</text>
+    <text x="1106" y="204" class="body">2A 经验物理（连续介质按需挂 2M）；</text>
     <text x="1106" y="228" class="body">2B 书面评议与 2C 反身生态</text>
     <text x="1106" y="252" class="body">跨档通用；引用见溯源分册。</text>
   </g>
@@ -111,7 +110,7 @@
     <text x="572" y="426" class="small">· HALT_VV_CONFLICT（L3 / S4）</text>
     <text x="572" y="454" class="body">冲突即锁死，跨平台文件锁防并发，</text>
     <text x="572" y="476" class="body">文件漂移绝不解除锁定。</text>
-    <text x="572" y="506" class="subhead">合法出边（一.4 同一律回锁）</text>
+    <text x="572" y="506" class="subhead">合法出边（一.4 原结论锁定）</text>
     <text x="572" y="530" class="body">· rebase_ontology / downgrade_claim</text>
     <text x="572" y="556" class="small">母子单有序双锁，子单继承冲突历史。</text>
   </g>
@@ -124,8 +123,8 @@
     <text x="936" y="382" class="small">内嵌第一层判据并叠加层 1.5、层 2M 与第二层 2A（默认）</text>
     <text x="936" y="412" class="body">1. S0_TYPING：正测度定义域守卫与编码体制分流。</text>
     <text x="936" y="438" class="body">2. S1_ROOT_MEASURE：测度化归、奇异界面与非对易平均。</text>
-    <text x="936" y="464" class="body">3. S2_SYMMETRY_JUMP：惯性对称群与间断未知量计数。</text>
-    <text x="936" y="490" class="body">4. S3_CLOSURE_CONSTRAINT：四原型、宇称与凹熵核验。</text>
+    <text x="936" y="464" class="body">3. S2_SYMMETRY_JUMP：惯性对称群与间断代数不相容。</text>
+    <text x="936" y="490" class="body">4. S3_CLOSURE_CONSTRAINT：四原型、时间反演与凹熵核验。</text>
     <text x="936" y="516" class="body">5. S4_LOCAL_SPECTRAL_VV：局部适定、校核确认与总成本。</text>
     <text x="936" y="554" class="small">纯欠封闭在 HOLD_S3 开放 declare_undetermined。</text>
   </g>
@@ -133,7 +132,7 @@
   <!-- Clean Gutter 2 (y=584..648): Shared bus from BOTH core and cae -> packet_replay AND optional Lean 4 + left bypass -->
   <path class="link-plain" d="M 277 584 L 277 610 L 1163 610 L 1163 584"/>
   <path class="link" d="M 367 610 L 367 646"/>
-  <text x="380" y="633" class="tag">双档均经导出盲包净室复演升格 VERIFIED_*</text>
+  <text x="380" y="633" class="tag">双档均经导出复演包净室复演升格 VERIFIED_*</text>
   <path class="link-dash" d="M 960 610 L 960 646"/>
   <text x="974" y="633" class="tag">双档均可加选纯核 Lean 4 真内核校验</text>
   <!-- Left direct offline path to STRUCTURE_PASSED -->
@@ -144,9 +143,9 @@
   <g>
     <rect x="32" y="648" width="670" height="196" rx="14" fill="#fff8e9" stroke="#d7b265" stroke-width="1.5"/>
     <text x="54" y="678" class="heading">净室 packet_replay 复演门禁（升格 VERIFIED_* 必经）</text>
-    <text x="54" y="706" class="body">复用 cae_harness.py --clean-room（需 codex/claude/dsh；单装 AGY 止步结构通过）。</text>
+    <text x="54" y="706" class="body">复用 cae_harness.py --clean-room（需 codex/claude/dsh；单装 Antigravity 止步结构态）。</text>
     <text x="54" y="732" class="body">export-packet 剥离自评结论，打包源码与本地传递 Lean 依赖至 blobs/&lt;sha256&gt;。</text>
-    <text x="54" y="758" class="body">经 plan --save-ticket 获批并强绑定 packet_sha256 后对独立包目录执行盲审。</text>
+    <text x="54" y="758" class="body">经 plan --save-ticket --session-id 获批并绑定 packet_sha256 后对独立包目录盲审。</text>
     <text x="54" y="784" class="body">verify-replay 在副本上完成全部核验后再原子落盘，绝不自动执行包内命令；</text>
     <text x="54" y="810" class="body">升格须具实跑探针（--allow-probe-exec）或真内核编译 Lean 见证。</text>
   </g>
@@ -154,10 +153,10 @@
   <g>
     <rect x="738" y="648" width="670" height="196" rx="14" fill="#ffffff" stroke="#b5c8e5" stroke-width="1.5"/>
     <text x="760" y="678" class="heading">可选纯核 Lean 4 真内核校验（--run-lean / --wsl-lean）</text>
-    <text x="760" y="706" class="body">四份纯核骨架：LogicCore（44 条）、ConvexDirectSum、GalileanBox、DissipationGeneric；</text>
+    <text x="760" y="706" class="body">四份纯核骨架全关 autoImplicit，139 条定理及定义与结构均入黄金哈希锁；</text>
     <text x="760" y="732" class="body">按档位加载（零 Mathlib / 零 Lake）；内置目录默认锁 Lean 4.36.x。</text>
     <text x="760" y="758" class="body">静态预检拦截 sorry、axiom、unsafe、native_decide、@[init] 与保留名劫持后短路；</text>
-    <text x="760" y="784" class="body">Native 与 WSL2 共用同源驱动 KernelAudit.lean 现编 .olean 并执行真内核 replay，</text>
+    <text x="760" y="784" class="body">Native 与 WSL2 共用同源驱动 KernelAudit.lean（自身 fail-closed）现编重放，</text>
     <text x="760" y="810" class="body">全公开定理反空真，公理闭包严限 propext、Classical.choice 与 Quot.sound。</text>
   </g>
 
@@ -167,7 +166,7 @@
   <path class="link-dash" d="M 850 844 L 850 898"/>
   <text x="862" y="876" class="tag">真内核加签</text>
   <path class="link-dash" d="M 1185 900 L 1185 866 L 1424 866 L 1424 200 L 1410 200"/>
-  <text x="1194" y="886" class="small">脱敏反哺分级修订（仅反例驱动）</text>
+  <text x="1194" y="886" class="small">脱敏反哺（冻结层仅反例 / 演进层按需）</text>
 
   <!-- Row 4: Dual-Axis Terminal States (x=32..942) + Layer 3 Hard Isolation (x=962..1408) (y=900..1106) -->
   <g>
@@ -177,7 +176,7 @@
     <text x="54" y="990" class="body">· VERIFIED_NO_T：经净室复演并具实跑探针或真内核验签，不对目标下全称肯定。</text>
     <text x="54" y="1018" class="body">· VERIFIED_T_ASSERTED：外生目标叠加 exhaustive_domain 或 artifact_bound_lean</text>
     <text x="66" y="1042" class="body">充分证书，并逐条披露显式桥接前提；降格或重构子单永久标注原命题不可满足。</text>
-    <text x="54" y="1076" class="small">双哈希精准失活：第 k 关源码或传递 Lean 导入漂移仅失活 k 及下游，保留有效前缀。</text>
+    <text x="54" y="1076" class="small">双哈希精准失效：第 k 关源码或传递 Lean 导入漂移仅失效 k 及下游，保留有效前缀。</text>
   </g>
 
   <g>

@@ -6,15 +6,19 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import errno
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import re
 import stat
 import tempfile
+import threading
 import time
 import unicodedata
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -153,7 +157,7 @@ ROLE_IMPLIED_CLAIMS: Dict[str, frozenset[str]] = {
     "unclassified": frozenset(),
 }
 
-PARITY_TYPES = frozenset({"even_reversible", "odd_dissipative"})
+PARITY_TYPES = frozenset({"time_reversal_reversible", "time_reversal_dissipative"})
 
 ENTROPY_SIGN_CONVENTIONS = frozenset({"concave_s_plus_ds_dU", "convex_eta_minus_deta_dU"})
 
@@ -173,6 +177,11 @@ BUILTIN_META_LEAN_MODULES = frozenset({
 })
 
 EXIT_KINDS = frozenset({"nonperceivable_constraint", "sufficient_certificate", "evolution_decoupled"})
+CORE_EXIT_KINDS = EXIT_KINDS | frozenset({"non_reflexive_textual"})
+PROFILE_EXIT_KINDS: Dict[str, frozenset[str]] = {
+    "core": CORE_EXIT_KINDS,
+    "cae": EXIT_KINDS,
+}
 
 CORE_NON_FORMALIZED_ZONES = frozenset({
     "natural_language_extraction",
@@ -209,7 +218,7 @@ ISSUE_KIND_PRIORITY: Dict[str, int] = {
 # 二、Lean 4 纯核门禁与受控真内核驱动 SHA-256 锁定
 
 KERNEL_AUDIT_DRIVER_FILENAME = "KernelAudit.lean"
-KERNEL_AUDIT_DRIVER_SHA256 = "48feac222b05c309dbaab102253887d8d3314f8853c716ef0f620538cf6958a8"
+KERNEL_AUDIT_DRIVER_SHA256 = "4b14860bcb7007eed7424097225f6b6b675e115de936ffc3d58ac638faa38f94"
 GOLDEN_LEAN_VERSION_PREFIX = "4.36."
 
 FORBIDDEN_LEAN_TOKENS = (
@@ -257,104 +266,248 @@ FORBIDDEN_LEAN_IMPORTS = ("Mathlib", "Batteries", "Aesop", "Std")
 
 ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
+# Lean 4.36.x Windows 与 WSL2 双端实测锁定的四份内置骨架全部 139 条公开契约定理内核类型签名摘要（防空真签名掉包）
+BUILTIN_GOLDEN_TYPE_HASHES: Dict[str, Dict[str, str]] = {
+    "LogicCore": {
+        "domainGuarded_nonempty": "de67f6d09231b54f",
+        "domainGuarded_inhabited_eval": "5e079a6b3dd895bd",
+        "strawson_russell_bivalent_collapse": "80e71d068be21f24",
+        "semantic_trichotomy_exhaustive": "ca39d509951081ef",
+        "semantic_trichotomy_disjoint": "c145bcdcd8cd697e",
+        "identity_relock_theory_nonequiv": "9978b5621fc21e62",
+        "definition_relaxation_violates_original": "3a68aab2fbfd9ef9",
+        "forall_domain_antitone": "053526b4e947417f",
+        "forall_domain_overreach_counterexample": "34d379a45b8b5e6f",
+        "empty_domain_forall_not_entails_exists": "b2228a4bfdbcd2eb",
+        "exists_not_entails_forall_counterexample": "3cc9f686b17dcb32",
+        "admissibleConstraintProblem_nonempty": "d2d9b4b3029a0d7a",
+        "disjunctive_guard_not_entails_domain": "5ddfead3df6e62b8",
+        "branchSign_nonempty": "430c4e05d05b82e1",
+        "objectiveRole_nonempty": "52ad6270db9f1be3",
+        "entails_neg_iff_contrapositive": "5b20862e760bcf46",
+        "branch_pos_iff_cells": "18d177fba1a5bfd4",
+        "branch_neg_iff_cells": "4fe8d276a383d527",
+        "constraint_seven_way_exhaustive": "6e0da20f12411ed8",
+        "constraint_role_unique": "fe8826832995392a",
+        "validOccupancy_iff_seven_patterns": "308fa60a6cad3ade",
+        "exists_role_iff": "c109fafc8ae4cf74",
+        "exists_role_sufficientOnly": "6a5d2bd0852351ab",
+        "exists_role_necessaryOnly": "6f1e328f26c4c442",
+        "exists_role_vetoOnly": "342803ca5bbe6062",
+        "exists_role_complementaryVeto": "d4b7d95e6f2a1117",
+        "exists_role_independent": "6d2b10c746fdf256",
+        "exists_role_negSufficient": "6df39c4868b29dbc",
+        "admissiblePairProblem_nonempty": "7b056b851c085f89",
+        "pair_three_way_exhaustive": "06b3f41a448259c3",
+        "pair_three_way_disjoint": "59c15d87735012d5",
+        "unsat_monotone_superset": "204850ed00a6a5ae",
+        "monotonePremiseChain_nonempty": "086d8834cd98408e",
+        "chain_model_antitone": "f75807d7a5dda28e",
+        "earliest_root_conflict_unique": "03acc0ef83160a47",
+        "exists_earliest_root_conflict": "9739d14d6069f266",
+        "root_conflict_propagates_all_downstream": "b194d74b721aeef6",
+        "surviving_unsat_core_blocks_repair": "5a27dc3820987041",
+        "finite_module_repair_must_hit_core": "1eb57d092afd214a",
+        "finite_module_repair_drops_core_member": "633b559c5f1c1dd5",
+        "branch_symptom_erasure_counterexample": "7f3e746dcb10e533",
+        "diamond_joint_conflict_no_single_bad_node": "bdedf0ec5c1b91a5",
+        "noninjective_map_no_left_inverse_on_fiber": "8410782a034aee7c",
+        "same_repr_checker_cannot_separate_mixed_fiber": "b0bca3e61a34e6b0",
+    },
+    "ConvexDirectSum": {
+        "orderedCommRingSpec_nonempty": "1ebeeedb0be978c5",
+        "lt_irrefl": "28fb5512577ddb09",
+        "lt_ne": "aee3d064bbe5695c",
+        "zero_ne_one": "f5d8447c714c5721",
+        "add_zero": "0c1d7d2dc11c903b",
+        "neg_add": "cf0584d06dbf104d",
+        "add_mul": "226f7b0a1e80991b",
+        "mul_zero": "6422761c4ccf5040",
+        "neg_unique": "115f0a1ecab6e67d",
+        "mul_neg": "2ce0faec10291e0c",
+        "neg_mul": "27780314b1b7e784",
+        "neg_neg": "83739d5a90129475",
+        "neg_add_dist": "f8cbdf2116af07c7",
+        "add_cancel_left": "bf993e7ba4ed3983",
+        "sub_ne_zero_of_ne": "35c98930e4274edc",
+        "ne_of_sub_pos": "0c8db063ca56b887",
+        "directSumDecomp_nonempty": "83a5997e856257df",
+        "vzero_add": "6ae094fdb5b5a3ce",
+        "vneg_add": "7b169e90df8e3666",
+        "vneg_unique": "9bff610e199bffe8",
+        "proj0_zero": "38ed83f831700450",
+        "proj0_vneg": "92b5635d8288715e",
+        "directSum_decomp_exists": "fcf1661b3475d289",
+        "directSum_decomp_unique": "11d1b42869cfb0ee",
+        "convex_shrink_preserves_proj0": "f17e6560683d4834",
+        "weighted_convex_quadratic_gap": "e246079453ab7344",
+        "convex_quadratic_gap_strict_pos": "1f27950a73d2956e",
+        "convex_quadratic_gap_ne": "57fb18979c913ca7",
+        "intRingSpec_quadratic_gap_witness": "8c676a1e095417e8",
+        "double_limit_contradiction": "7adf490a6840d96f",
+        "double_limit_from_eventual_vanish": "1112c3716a4717f9",
+        "double_limit_premises_individually_satisfiable": "135d234628a9c5eb",
+        "scalar_functional_monotone_not_implies_positivity_or_conservation": "edcadc4763548079",
+        "conservation_and_positivity_not_implies_scalar_functional_monotone": "fedd07fc831079cd",
+        "scalar_functional_positivity_conservation_jointly_satisfiable": "6cc6daa3413a741c",
+    },
+    "GalileanBox": {
+        "ringSpec_nonempty": "c79636dbea2939c7",
+        "lt_irrefl": "a54d7f4bab7f92d5",
+        "lt_ne": "ddbe244450174393",
+        "zero_ne_one": "a71a150b288737db",
+        "add_zero": "1852ca8337c6f94e",
+        "neg_add": "7aa3700df1b9189a",
+        "not_le_neg_one": "d8e33faf597ea77c",
+        "add_mul": "2234a864f803abfd",
+        "mul_zero": "4e65e58850ab67c7",
+        "zero_mul": "e92e70a25c9f91ac",
+        "neg_unique": "a6d044e049da4454",
+        "mul_neg": "1e7ba010f994216f",
+        "neg_mul": "4c94a8dcf0ff5705",
+        "neg_neg": "8b524d46088dda26",
+        "neg_zero": "16d6178b01fd5f16",
+        "neg_add_dist": "78c3d4f17c993a0f",
+        "two_mul": "022e9a2869514656",
+        "sumList_add": "e8f26e9688f966bf",
+        "sumList_zero": "b707a0bce7a990ef",
+        "antisym_contact_exchange_cancels": "37cf91fb6c1da608",
+        "coincident_interface_merged_balance": "8f64a38685a89e13",
+        "galileanState_nonempty": "0928732ec977873c",
+        "positiveMeasureBox_nonempty": "1f50f741cc234d88",
+        "box_mass_ne_zero": "d9c8bc4bf4745067",
+        "box_vol_pos": "53ebc180863066e7",
+        "box_vol_ne_zero": "b43bb623a3ab7e1a",
+        "galilean_boost_zero": "7e90a09bca685c75",
+        "galilean_boost_linear_add": "fe3345cde873e8e1",
+        "galilean_boost_linear_smul": "5a4a0953977608f8",
+        "galilean_group_composition": "8a72f747ce2106ee",
+        "internal_energy_galilean_invariant": "1f8e807ee07b43e3",
+        "galilean_com_frame_unique": "846e899281dad2e4",
+        "positiveMeasureBox_com_witness": "ca1bf997c15cd772",
+        "galilean_com_frame_unit_mass_witness": "9df099487c9ead61",
+        "parallel_axis_internal_energy": "7f43beb9f9b49921",
+        "comoving_flux_cancels_translational_work": "c109d02917c45a40",
+        "comoving_flux_standard_bulk_purification": "58f6e769eee5c005",
+    },
+    "DissipationGeneric": {
+        "ringSpec_nonempty": "95835f4fd2dc4915",
+        "lt_irrefl": "fcff23500d81a7aa",
+        "lt_ne": "057ecc1d0fbd4c7a",
+        "zero_ne_one": "bf0cf10ac7691236",
+        "add_zero": "5c118991b15dacab",
+        "neg_add": "4ed5b62dafefa510",
+        "not_le_neg_one": "715f21f99822ed14",
+        "add_mul": "cb31e7e1f2cc3391",
+        "mul_zero": "a0058defbdf69c12",
+        "zero_mul": "708346cfad322661",
+        "vec2_nonempty": "78809b6b44c982da",
+        "mat2_nonempty": "acc166c630eb1d88",
+        "antisym_quadratic_zero": "b4f93525cd10defd",
+        "antisym_nontrivial_witness": "4b493393d0fd57ca",
+        "quadForm2_double_eq_sym_part": "35ab486381c0131c",
+        "finite_diff_onsager_nonneg": "c42e1ba4e47a1e40",
+        "finite_diff_onsager_symmetric_psd_nonneg": "8063867db746415d",
+        "vec3_nonempty": "b3f0f473e7205569",
+        "genericOperatorSystem_nonempty": "e84cd1fbce1d5ac2",
+        "genericSystem_nonempty": "87291ee074cba051",
+        "generic_double_degeneracy_laws": "da7ed599ef0c55a4",
+        "generic_operator_implies_double_degeneracy": "5f74d382d62cf53b",
+        "genericOperatorSystem_nontrivial_active_witness": "c38c630501d917a9",
+    },
+}
+
 REQUIRED_THEOREMS: Dict[str, Tuple[str, ...]] = {
-    "LogicCore": (
-        "domainGuarded_nonempty",
-        "domainGuarded_inhabited_eval",
-        "strawson_russell_bivalent_collapse",
-        "semantic_trichotomy_exhaustive",
-        "semantic_trichotomy_disjoint",
-        "identity_relock_theory_nonequiv",
-        "definition_relaxation_violates_original",
-        "forall_domain_antitone",
-        "forall_domain_overreach_counterexample",
-        "empty_domain_forall_not_entails_exists",
-        "exists_not_entails_forall_counterexample",
-        "admissibleConstraintProblem_nonempty",
-        "disjunctive_guard_not_entails_domain",
-        "branchSign_nonempty",
-        "objectiveRole_nonempty",
-        "entails_neg_iff_contrapositive",
-        "branch_pos_iff_cells",
-        "branch_neg_iff_cells",
-        "constraint_seven_way_exhaustive",
-        "constraint_role_unique",
-        "validOccupancy_iff_seven_patterns",
-        "exists_role_iff",
-        "exists_role_sufficientOnly",
-        "exists_role_necessaryOnly",
-        "exists_role_vetoOnly",
-        "exists_role_complementaryVeto",
-        "exists_role_independent",
-        "exists_role_negSufficient",
-        "admissiblePairProblem_nonempty",
-        "pair_three_way_exhaustive",
-        "pair_three_way_disjoint",
-        "unsat_monotone_superset",
-        "monotonePremiseChain_nonempty",
-        "chain_model_antitone",
-        "earliest_root_conflict_unique",
-        "exists_earliest_root_conflict",
-        "root_conflict_propagates_all_downstream",
-        "surviving_unsat_core_blocks_repair",
-        "finite_module_repair_must_hit_core",
-        "finite_module_repair_drops_core_member",
-        "branch_symptom_erasure_counterexample",
-        "diamond_joint_conflict_no_single_bad_node",
-        "noninjective_map_no_left_inverse_on_fiber",
-        "same_repr_checker_cannot_separate_mixed_fiber",
-    ),
+    mod: tuple(sigs.keys()) for mod, sigs in BUILTIN_GOLDEN_TYPE_HASHES.items()
 }
 
-# Lean 4.36.x 双端实测锁定的 LogicCore 44 条公开契约定理内核类型签名摘要（防空真签名掉包）
-LOGIC_CORE_GOLDEN_TYPE_HASHES: Dict[str, str] = {
-    "domainGuarded_nonempty": "de67f6d09231b54f",
-    "domainGuarded_inhabited_eval": "5e079a6b3dd895bd",
-    "strawson_russell_bivalent_collapse": "80e71d068be21f24",
-    "semantic_trichotomy_exhaustive": "ca39d509951081ef",
-    "semantic_trichotomy_disjoint": "c145bcdcd8cd697e",
-    "identity_relock_theory_nonequiv": "9978b5621fc21e62",
-    "definition_relaxation_violates_original": "3a68aab2fbfd9ef9",
-    "forall_domain_antitone": "053526b4e947417f",
-    "forall_domain_overreach_counterexample": "34d379a45b8b5e6f",
-    "empty_domain_forall_not_entails_exists": "b2228a4bfdbcd2eb",
-    "exists_not_entails_forall_counterexample": "3cc9f686b17dcb32",
-    "admissibleConstraintProblem_nonempty": "d2d9b4b3029a0d7a",
-    "disjunctive_guard_not_entails_domain": "5ddfead3df6e62b8",
-    "branchSign_nonempty": "430c4e05d05b82e1",
-    "objectiveRole_nonempty": "52ad6270db9f1be3",
-    "entails_neg_iff_contrapositive": "5b20862e760bcf46",
-    "branch_pos_iff_cells": "18d177fba1a5bfd4",
-    "branch_neg_iff_cells": "4fe8d276a383d527",
-    "constraint_seven_way_exhaustive": "6e0da20f12411ed8",
-    "constraint_role_unique": "fe8826832995392a",
-    "validOccupancy_iff_seven_patterns": "308fa60a6cad3ade",
-    "exists_role_iff": "c109fafc8ae4cf74",
-    "exists_role_sufficientOnly": "6a5d2bd0852351ab",
-    "exists_role_necessaryOnly": "6f1e328f26c4c442",
-    "exists_role_vetoOnly": "342803ca5bbe6062",
-    "exists_role_complementaryVeto": "d4b7d95e6f2a1117",
-    "exists_role_independent": "6d2b10c746fdf256",
-    "exists_role_negSufficient": "6df39c4868b29dbc",
-    "admissiblePairProblem_nonempty": "7b056b851c085f89",
-    "pair_three_way_exhaustive": "06b3f41a448259c3",
-    "pair_three_way_disjoint": "59c15d87735012d5",
-    "unsat_monotone_superset": "204850ed00a6a5ae",
-    "monotonePremiseChain_nonempty": "086d8834cd98408e",
-    "chain_model_antitone": "f75807d7a5dda28e",
-    "earliest_root_conflict_unique": "03acc0ef83160a47",
-    "exists_earliest_root_conflict": "9739d14d6069f266",
-    "root_conflict_propagates_all_downstream": "b194d74b721aeef6",
-    "surviving_unsat_core_blocks_repair": "5a27dc3820987041",
-    "finite_module_repair_must_hit_core": "1eb57d092afd214a",
-    "finite_module_repair_drops_core_member": "633b559c5f1c1dd5",
-    "branch_symptom_erasure_counterexample": "7f3e746dcb10e533",
-    "diamond_joint_conflict_no_single_bad_node": "bdedf0ec5c1b91a5",
-    "noninjective_map_no_left_inverse_on_fiber": "8410782a034aee7c",
-    "same_repr_checker_cannot_separate_mixed_fiber": "b0bca3e61a34e6b0",
+LOGIC_CORE_GOLDEN_TYPE_HASHES: Dict[str, str] = BUILTIN_GOLDEN_TYPE_HASHES["LogicCore"]
+
+# Lean 4.36.x 四份内置骨架全部 44 条用户定义（type + value）与 17 个归纳/结构体（type + ctors）黄金核验摘要（防保留定理签名但退化定义体）
+BUILTIN_GOLDEN_DEFN_HASHES: Dict[str, Dict[str, str]] = {
+    "LogicCore": {
+        "CaeAxioms.LogicCore.PairJuxtaposed": "48a48498a773f544",
+        "CaeAxioms.LogicCore.HasRole": "820a0292cc9bf6a5",
+        "CaeAxioms.LogicCore.IsEarliestRootConflict": "b1fb700ae6467774",
+        "CaeAxioms.LogicCore.SemanticallyUndetermined": "3ff3a339c5276d67",
+        "CaeAxioms.LogicCore.applyGuarded": "9250492ad39650cc",
+        "CaeAxioms.LogicCore.Extend": "683c928c329a6578",
+        "CaeAxioms.LogicCore.Entails": "43512db35803706f",
+        "CaeAxioms.LogicCore.Satisfiable": "936319b357600018",
+        "CaeAxioms.LogicCore.Theory": "27d1a77ba13920b6",
+        "CaeAxioms.LogicCore.Unsat": "8a1457b681986d45",
+        "CaeAxioms.LogicCore.BranchHolds": "6e7b7efaf395579b",
+        "CaeAxioms.LogicCore.roleSigns": "73df6900b701a100",
+        "CaeAxioms.LogicCore.ConjoinMods": "c54aec398567da03",
+        "CaeAxioms.LogicCore.WithProp": "e2ad8eabfa735afb",
+        "CaeAxioms.LogicCore.PairSubordinate": "01d0f0a9c7d2cb9c",
+        "CaeAxioms.LogicCore.PairMutuallyExclusive": "bafc2cd360daff5a",
+        "CaeAxioms.LogicCore.SemanticallyDetermined": "f7f618405c7b85e1",
+        "CaeAxioms.LogicCore.KeptTheory": "70696b240e3a704a",
+        "CaeAxioms.LogicCore.validOccupancy": "58b39336271617c6",
+    },
+    "ConvexDirectSum": {
+        "CaeAxioms.ConvexDirectSum.sub": "a50c15d6610484cf",
+        "CaeAxioms.ConvexDirectSum.intRingSpec": "3d9a3e7f303dd13c",
+        "CaeAxioms.ConvexDirectSum.quadFunctional": "9a888c9417493b6c",
+        "CaeAxioms.ConvexDirectSum.vsub": "004efd23647e6b4f",
+    },
+    "GalileanBox": {
+        "CaeAxioms.GalileanBox.two": "a1e52e6fba4aad0e",
+        "CaeAxioms.GalileanBox.stateAdd": "38e68202a76ca87d",
+        "CaeAxioms.GalileanBox.relativeFlux": "42148b1bbe955c97",
+        "CaeAxioms.GalileanBox.totalExchange": "4a72b89277212f81",
+        "CaeAxioms.GalileanBox.intRing": "9a947354b4d9ee82",
+        "CaeAxioms.GalileanBox.stateSmul": "2bc503e1833ccb16",
+        "CaeAxioms.GalileanBox.galileanBoost": "0f9daee635b7b8c5",
+        "CaeAxioms.GalileanBox.scaledInternalEnergy": "dd18cf1fad5060f5",
+        "CaeAxioms.GalileanBox.sub": "f21317c359231cbd",
+        "CaeAxioms.GalileanBox.sumList": "ccbd18aec256f221",
+    },
+    "DissipationGeneric": {
+        "CaeAxioms.DissipationGeneric.quadForm2": "fc5ced0f05d39b4d",
+        "CaeAxioms.DissipationGeneric.GenericOperatorSystem.toGenericSystem": "9edaee491550bf0e",
+        "CaeAxioms.DissipationGeneric.matTranspose2": "28719c044e6896d5",
+        "CaeAxioms.DissipationGeneric.matVec2": "0aea49f6dd3a5447",
+        "CaeAxioms.DissipationGeneric.matAdd2": "33d59fae3d7e4a68",
+        "CaeAxioms.DissipationGeneric.vecSub2": "1dce32f73231463e",
+        "CaeAxioms.DissipationGeneric.inner2": "c639629547c6e8ec",
+        "CaeAxioms.DissipationGeneric.inner3": "bfe50bda4f1567a2",
+        "CaeAxioms.DissipationGeneric.activeGenericOpInt": "e204b7fe9ebdbce9",
+        "CaeAxioms.DissipationGeneric.vec3Add": "4e813bf1844fadaf",
+        "CaeAxioms.DissipationGeneric.intRing": "ff38bbe4307b7c27",
+    },
 }
 
-# 三、单源关口字段表与净室盲包可见性（carry | strip）
+BUILTIN_GOLDEN_IND_HASHES: Dict[str, Dict[str, str]] = {
+    "LogicCore": {
+        "CaeAxioms.LogicCore.AdmissibleConstraintProblem": "96ff0dc0e1d7991a",
+        "CaeAxioms.LogicCore.BranchSign": "777c678321802d62",
+        "CaeAxioms.LogicCore.AdmissiblePairProblem": "cc550574b5b509d4",
+        "CaeAxioms.LogicCore.DomainGuarded": "29aa24ddfdf4863d",
+        "CaeAxioms.LogicCore.ObjectiveRole": "33183ad53a813658",
+        "CaeAxioms.LogicCore.MonotonePremiseChain": "c9dd8f802358831b",
+    },
+    "ConvexDirectSum": {
+        "CaeAxioms.ConvexDirectSum.OrderedCommRingSpec": "2b822f291a2806a1",
+        "CaeAxioms.ConvexDirectSum.DirectSumDecomp": "a4f5d0f77d619ebb",
+    },
+    "GalileanBox": {
+        "CaeAxioms.GalileanBox.GalileanState": "e003fdc1dfd1de49",
+        "CaeAxioms.GalileanBox.PositiveMeasureBox": "0327b33ad01fafa1",
+        "CaeAxioms.GalileanBox.RingSpec": "fb86a6540fff7bfa",
+    },
+    "DissipationGeneric": {
+        "CaeAxioms.DissipationGeneric.Vec2": "3d48838255f9d621",
+        "CaeAxioms.DissipationGeneric.Mat2": "66a5c647dffba9ed",
+        "CaeAxioms.DissipationGeneric.GenericOperatorSystem": "5612d97fc2ef9f35",
+        "CaeAxioms.DissipationGeneric.Vec3": "a6dedd0b64362ba2",
+        "CaeAxioms.DissipationGeneric.GenericSystem": "9acd16af018c3dc9",
+        "CaeAxioms.DissipationGeneric.RingSpec": "a24eae89e71e770d",
+    },
+}
+
+# 三、单源关口字段表与净室复演包可见性（carry | strip）
 
 _COMMON_STAGE_FIELDS: Dict[str, str] = {
     "witnesses": "carry",
@@ -475,10 +628,28 @@ RAW_HASH_SENSITIVE_NAMES = frozenset({
     ".editorconfig",
 })
 
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_APPEXECLINK = getattr(stat, "IO_REPARSE_TAG_APPEXECLINK", 0x8000001B)
+_IO_REPARSE_TAG_LX_SYMLINK = 0xA000001D
+
 _WIN_LINK_REPARSE_TAGS = frozenset({
-    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
-    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+    _IO_REPARSE_TAG_SYMLINK,
+    _IO_REPARSE_TAG_MOUNT_POINT,
+    _IO_REPARSE_TAG_APPEXECLINK,
+    _IO_REPARSE_TAG_LX_SYMLINK,
 })
+
+_WIN_SAFE_NONLINK_REPARSE_TAGS = frozenset({
+    0x80000013,  # IO_REPARSE_TAG_DEDUP
+    0x80000017,  # IO_REPARSE_TAG_WOF
+    *(0x9000001A | (i << 12) for i in range(16)),  # IO_REPARSE_TAG_CLOUD*
+})
+
+_UGUARD_CORE: Any = None
+_UGUARD_CORE_PATH: Optional[Path] = None
+_UGUARD_CORE_CHECKED = False
+_UGUARD_CORE_LOCK = threading.Lock()
 
 _NONINTERACTIVE_ENV = {
     "GIT_PAGER": "cat",
@@ -499,7 +670,7 @@ class GateError(Exception):
         self.details = details or {}
 
 
-# 四、单源严格类型解码原语（彻底清零 bool 冒充 int、字符串真值强转与未知键放行）
+# 四、单源严格类型解码原语（杜绝 bool 冒充 int、字符串真值强转与未知键放行）
 
 
 def reject_unknown_fields(obj: Dict[str, Any], allowed_keys: Iterable[str], field_path: str) -> None:
@@ -634,18 +805,104 @@ def _camel_to_snake(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
-def _is_link_or_reparse(path: Path) -> bool:
+def _bootstrap_is_link(path: Path) -> bool:
+    p = path if isinstance(path, Path) else Path(path)
     try:
-        st = path.lstat()
+        st = p.lstat()
     except OSError:
         return False
-    if stat.S_ISLNK(st.st_mode):
+    mode = getattr(st, "st_mode", None)
+    if isinstance(mode, int) and not isinstance(mode, bool) and stat.S_ISLNK(mode):
         return True
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
-        tag = getattr(st, "st_reparse_tag", 0)
-        return tag == 0 or tag in _WIN_LINK_REPARSE_TAGS
-    return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    if not (isinstance(attrs, int) and not isinstance(attrs, bool) and (attrs & reparse_flag)):
+        return False
+    tag = getattr(st, "st_reparse_tag", None)
+    if not isinstance(tag, int) or isinstance(tag, bool) or tag == 0:
+        return True
+    if tag in _WIN_LINK_REPARSE_TAGS:
+        return True
+    if tag in _WIN_SAFE_NONLINK_REPARSE_TAGS:
+        return False
+    return True
+
+
+def _has_unsafe_link_chain(path: Path) -> bool:
+    abs_p = Path(os.path.abspath(str(path)))
+    return any(_bootstrap_is_link(part) for part in (*reversed(abs_p.parents), abs_p))
+
+
+def _load_uguard_core() -> Any:
+    """按受控安装布局与可信仓内锚点加载全仓唯一共享原语 uguard_core.py（绝不无上界遍历父目录）。"""
+    global _UGUARD_CORE, _UGUARD_CORE_PATH, _UGUARD_CORE_CHECKED
+    if _UGUARD_CORE_CHECKED:
+        return _UGUARD_CORE
+    with _UGUARD_CORE_LOCK:
+        if _UGUARD_CORE_CHECKED:
+            return _UGUARD_CORE
+        here = Path(os.path.abspath(str(Path(__file__))))
+        candidates: List[Path] = [here.parent / "uguard_core.py"]
+        # 安装态插件目录布局 .../plugins/user-guard/skills/cae-axioms/scripts/_axiom_lib/contract.py
+        if (
+            len(here.parents) > 5
+            and here.parents[4].name == "user-guard"
+            and here.parents[5].name == "plugins"
+            and not _has_unsafe_link_chain(here.parents[4])
+        ):
+            candidates.append(here.parents[4] / "hooks" / "_lib" / "uguard_core.py")
+        # 仓内开发态布局 <repo>/template/user-guard/skills/cae-axioms/scripts/_axiom_lib/contract.py
+        if (
+            len(here.parents) > 6
+            and here.parents[4].name == "user-guard"
+            and here.parents[5].name == "template"
+        ):
+            repo_root = here.parents[6]
+            install_py = repo_root / "install.py"
+            plugin_json = repo_root / "template" / "user-guard" / "plugin.json"
+            if (
+                install_py.is_file()
+                and plugin_json.is_file()
+                and not _has_unsafe_link_chain(install_py)
+                and not _has_unsafe_link_chain(plugin_json)
+            ):
+                candidates.append(repo_root / "template" / "user-guard" / "hooks" / "_lib" / "uguard_core.py")
+        loaded: Any = None
+        loaded_path: Optional[Path] = None
+        seen: Set[str] = set()
+        for cand in candidates:
+            key = str(cand)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if not cand.is_file() or _has_unsafe_link_chain(cand):
+                    continue
+                spec = importlib.util.spec_from_file_location("_uguard_core_axioms", cand)
+                if spec is None or spec.loader is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                loaded = mod
+                loaded_path = cand.resolve()
+                break
+            except (OSError, ImportError, SyntaxError, ValueError, RuntimeError):
+                continue
+        _UGUARD_CORE = loaded
+        _UGUARD_CORE_PATH = loaded_path
+        _UGUARD_CORE_CHECKED = True
+        return loaded
+
+
+def get_uguard_core() -> Any:
+    return _load_uguard_core()
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    core = _load_uguard_core()
+    if core is not None:
+        return bool(core.is_reparse_or_link(path))
+    return _bootstrap_is_link(path)
 
 
 def _reject_links(path: Path, *, label: str = "路径") -> Path:
@@ -679,7 +936,7 @@ def compute_bytes_hashes(raw_bytes: bytes, path: Path, *, force_raw: bool = Fals
     if is_binary:
         norm_sha = raw_sha
     else:
-        # 严格只做 CRLF -> LF（O-B5，与 SKILL.md 及 compute_gate_code_sha256 口径唯一一致）
+        # 严格仅执行 CRLF -> LF 归一化，与 SKILL.md 及 compute_gate_code_sha256 口径一致
         norm_bytes = raw_bytes.replace(b"\r\n", b"\n")
         norm_sha = hashlib.sha256(norm_bytes).hexdigest()
 
@@ -744,23 +1001,56 @@ def hashes_match_disk(
 
 def _atomic_write_text(path: Path, text: str) -> Path:
     dest = _reject_links(path, label="写入目标")
+    core = _load_uguard_core()
+    if core is not None:
+        try:
+            core.atomic_write_text(
+                dest,
+                text,
+                mode=0o600,
+                newline="\n",
+                fsync=True,
+                reject_hardlink=True,
+                link_check=_is_link_or_reparse,
+            )
+            return dest
+        except OSError as exc:
+            if exc.errno == errno.EINVAL or "链接" in str(exc) or "重解析" in str(exc) or "硬链接" in str(exc):
+                raise GateError("SYMLINK_REJECTED", f"写入目标安全校验失败: {dest} ({exc})") from exc
+            raise
+    # 孤立测试环境等强度降级：保持祖先链接、拒绝硬链接与 Windows PermissionError 退避不变量
     dest.parent.mkdir(parents=True, exist_ok=True)
     _reject_links(dest, label="写入目标")
+    if os.path.lexists(dest):
+        st_ex = dest.lstat()
+        if not stat.S_ISREG(st_ex.st_mode) or st_ex.st_nlink > 1:
+            raise GateError("SYMLINK_REJECTED", f"写入目标禁止为非普通文件或硬链接: {dest}")
     data = text.encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=".axiom-gate-", suffix=".tmp", dir=str(dest.parent))
-    tmp_path = Path(tmp_name)
+    tmp_path = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp_path, open_flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
-        if os.path.lexists(dest) and _is_link_or_reparse(dest):
-            raise GateError("SYMLINK_REJECTED", f"写入目标在替换前变为链接: {dest}")
-        os.replace(tmp_path, dest)
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        for attempt in range(6):
+            _reject_links(dest, label="写入目标")
+            if os.path.lexists(dest):
+                st_cur = dest.lstat()
+                if not stat.S_ISREG(st_cur.st_mode) or st_cur.st_nlink > 1:
+                    raise GateError("SYMLINK_REJECTED", f"写入目标在替换前变为非普通文件或硬链接: {dest}")
+            try:
+                os.replace(tmp_path, dest)
+                break
+            except PermissionError:
+                if attempt >= 5:
+                    raise
+                time.sleep(0.01 * (2 ** attempt))
     finally:
         with contextlib.suppress(OSError):
-            if tmp_path.exists():
-                tmp_path.unlink()
+            tmp_path.unlink(missing_ok=True)
     return dest
 
 
@@ -833,18 +1123,38 @@ def _unlock_and_close_lock_fd(fd: int, locked: bool) -> None:
 
 @contextlib.contextmanager
 def case_file_lock(case_path: Path, *, timeout_sec: float = 10.0, stale_sec: float = 300.0):
-    """跨平台内核级单案提交锁（Windows msvcrt.locking / POSIX fcntl.flock，进程退出由内核自动释放，禁 os.kill 与无所有权删锁）。"""
+    """跨平台内核级单案提交锁（委托 uguard_core.advisory_file_lock，进程退出由内核自动释放）。"""
     del stale_sec
-    import errno as _errno
-
     checked = _reject_links(case_path, label="审查单路径")
+    lock_path = checked.parent / f".{checked.name}.lock"
+    core = _load_uguard_core()
+    if core is not None:
+        lock_cm = core.advisory_file_lock(
+            lock_path,
+            timeout_sec=timeout_sec,
+            error_message=f"获取审查单提交锁超时: {lock_path}",
+            link_check=_is_link_or_reparse,
+        )
+        try:
+            lock_cm.__enter__()
+        except TimeoutError as exc:
+            raise GateError("CASE_LOCK_TIMEOUT", f"获取审查单提交锁超时: {lock_path}") from exc
+        except OSError as exc:
+            if exc.errno == errno.EINVAL or "链接" in str(exc) or "重解析" in str(exc) or "普通文件" in str(exc):
+                raise GateError("SYMLINK_REJECTED", f"审查单提交锁安全校验失败: {lock_path} ({exc})") from exc
+            raise GateError("CASE_LOCK_FAILED", f"审查单提交锁加锁异常: {exc}") from exc
+        try:
+            yield lock_path
+        finally:
+            lock_cm.__exit__(None, None, None)
+        return
+
     checked.parent.mkdir(parents=True, exist_ok=True)
     _reject_links(checked.parent, label="审查单父目录")
-    lock_path = checked.parent / f".{checked.name}.lock"
     deadline = time.monotonic() + timeout_sec
     fd = -1
     locked = False
-    busy_errnos = (_errno.EACCES, _errno.EAGAIN, getattr(_errno, "EWOULDBLOCK", _errno.EAGAIN), _errno.EDEADLK)
+    busy_errnos = (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN), errno.EDEADLK)
 
     def _release() -> None:
         nonlocal fd, locked
@@ -863,7 +1173,7 @@ def case_file_lock(case_path: Path, *, timeout_sec: float = 10.0, stale_sec: flo
                     0o600,
                 )
             except OSError as exc:
-                retryable = exc.errno == _errno.ENOENT or (os.name == "nt" and exc.errno == _errno.EACCES)
+                retryable = exc.errno == errno.ENOENT or (os.name == "nt" and exc.errno == errno.EACCES)
                 if retryable and time.monotonic() < deadline:
                     time.sleep(0.01)
                     continue
@@ -966,6 +1276,13 @@ def compute_gate_code_sha256() -> Dict[str, str]:
             raise GateError("GATE_FILE_MISSING", f"状态机核心模块缺失，拒绝生成代码摘要: {rel_path.name}")
         norm = checked.read_bytes().replace(b"\r\n", b"\n")
         h_gate.update(rel_path.name.encode("utf-8") + b"\0" + hashlib.sha256(norm).digest())
+    _load_uguard_core()
+    if _UGUARD_CORE_PATH is not None:
+        checked_ug = _reject_links(_UGUARD_CORE_PATH, label="共享原语 uguard_core")
+        if not checked_ug.is_file():
+            raise GateError("GATE_FILE_MISSING", f"已加载共享原语缺失: {checked_ug}")
+        ug_norm = checked_ug.read_bytes().replace(b"\r\n", b"\n")
+        h_gate.update(b"uguard_core.py\0" + hashlib.sha256(ug_norm).digest())
     drv = _reject_links(_kernel_audit_driver_path(), label="Lean 审计驱动")
     if not drv.is_file():
         raise GateError("GATE_FILE_MISSING", f"受控 Lean 审计驱动缺失: {drv.name}")
