@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""tests/test_v32_hardening_offline.py - v3.2+ 硬化批次专项离线回归测试（Batch 1–4）。"""
+"""tests/test_v32_hardening_offline.py - v3.2+ 硬化批次专项离线回归测试（Batch 1–5）。"""
 
 from __future__ import annotations
 
@@ -2523,6 +2523,265 @@ class TestV32Batch4BlockedOffline(unittest.TestCase):
             with self.assertRaises(HARNESS.OutputParseError) as caught:
                 parse(json.dumps(invalid), schema)
             self.assertNotIsInstance(caught.exception, HARNESS_ENGINES._BlockedClaim)
+
+
+class TestV32Batch5HumanLocksOffline(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='v32-human-policy-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ws = self.root / 'work'
+        self.ws.mkdir()
+        self.path = self.root / 'administrator' / 'human_locks.json'
+        self.state = self.root / 'state'
+        self.core = HARNESS_DISPATCH._uguard.get_uguard_core()
+        self.real_path = self.core.human_locks_path
+        self.real_authority = self.core._check_policy_authority
+        for module in {self.core, status_guard._core}:
+            for name, value in [('human_locks_path', self.path), ('_check_policy_authority', None)]:
+                patch = mock.patch.object(module, name, return_value=value)
+                patch.start()
+                self.addCleanup(patch.stop)
+        env = mock.patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': '1',
+                                           'CAE_PLAN_STATE_DIR': str(self.state / 'dispatch_plans')})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def policy(self, **values):
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.write_text(json.dumps(values), encoding='utf-8')
+        return self.core.read_human_locks()
+
+    def test_absent_and_malformed_policy_have_distinct_outcomes(self):
+        self.assertIsNone(self.core.read_human_locks())
+        self.assertFalse(self.core.human_lock_observation(self.state, 'A', action='notify')['notify'])
+        self.assertFalse(self.state.exists())
+        self.policy(force_readonly=True)
+        for data in ('', '[]', '{"force_readonly":0}', '{"force_readonly":true,"force_readonly":false}',
+                     '{"max_rounds":true}', '{"max_rounds":0}', '{"disabled_backends":["unknown"]}',
+                     '{"disabled_writable_channels":"all"}', '{"typo":true}', ' ' * 65537):
+            with self.subTest(data=data[:32]):
+                self.path.write_text(data, encoding='utf-8')
+                with self.assertRaises(HARNESS.HarnessError) as caught:
+                    HARNESS_DISPATCH._enforce_human_locks('codex:model')
+                self.assertEqual(caught.exception.details['human_lock_reason'], 'invalid_policy')
+        self.policy()
+        with mock.patch.object(self.core, '_check_policy_authority', side_effect=PermissionError('denied')):
+            with self.assertRaises(HARNESS.HarnessError):
+                HARNESS_DISPATCH._enforce_human_locks('agy:model')
+        self.path.unlink()
+        self.path.mkdir()
+        with self.assertRaises(ValueError):
+            self.core.read_human_locks()
+
+    def test_effective_permissions_for_all_backends_and_channels(self):
+        p = self.policy(disabled_backends=['dsh'], disabled_writable_channels=['native_workflow', 'cae_harness_headless'],
+                        max_rounds=2)
+        for backend in ('agy', 'claude', 'codex', 'dsh'):
+            for channel in ('native_subagent', 'native_workflow', 'native_swarm', 'cae_harness_headless'):
+                with self.subTest(backend=backend, channel=channel):
+                    self.assertEqual(self.core.human_lock_denial(p, backend, channel, False),
+                                     'backend_disabled' if backend == 'dsh' else None)
+                    self.assertEqual(self.core.human_lock_denial(p, backend, channel, True),
+                                     'backend_disabled' if backend == 'dsh' else
+                                     'writable_channel_disabled' if channel in p['disabled_writable_channels'] else None)
+        self.assertEqual(self.core.human_lock_denial(p, 'codex', 'native_swarm', False, 3), 'round_limit')
+        with mock.patch.object(HARNESS_ENGINES, 'run_process') as process:
+            for resume in (None, {'provider_session_id': 'prior'}):
+                with self.assertRaises(HARNESS.HarnessError) as caught:
+                    HARNESS_ENGINES.invoke_engine('dsh:default', self.ws, 'task', {}, HARNESS.TASK_JSON_SCHEMA, resume=resume)
+                self.assertEqual(caught.exception.details['human_lock_reason'], 'backend_disabled')
+            process.assert_not_called()
+
+    def test_fixed_path_and_os_authority(self):
+        fixed = self.real_path()
+        with mock.patch.dict(os.environ, {key: str(self.root) for key in (
+            'HOME', 'USERPROFILE', 'ProgramData', 'XDG_CONFIG_HOME', 'CAE_PLAN_STATE_DIR',
+            'CAE_FLEET_PROFILE_LOCAL', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'DSH_HOME',
+        )}):
+            self.real_path.cache_clear()
+            self.assertEqual(self.real_path(), fixed)
+        self.policy(force_readonly=True)
+        with self.assertRaises((ValueError, OSError)):
+            self.real_authority(self.path)
+        other = self.path.with_name('second-link')
+        os.link(self.path, other)
+        with self.assertRaises(ValueError):
+            self.core.read_human_locks()
+
+    def test_persisted_ticket_and_quota_fallback_cannot_override_policy(self):
+        plans = self.state / 'dispatch_plans'
+        be = _make_backends()
+        for info in be.values():
+            info['config_home'] = str(self.root / 'client')
+        spec = self.root / 'gate.json'
+        spec.write_text(json.dumps([{'kind': 'gate', 'engine': 'codex:gpt-6.2-sol', 'target': str(self.ws),
+                                     'subtask': 'fix a.py', 'write_scope': ['a.py'], 'verify_cmd': 'verify',
+                                     'tier': 'high', 'max_rounds': 3}]), encoding='utf-8')
+        common = ('--caller', 'codex', '--plan-dir', str(plans), '--session-id', 'policy-fixture')
+
+        def call(fn, *argv):
+            buf = io.StringIO()
+            with mock.patch('sys.stdout', buf):
+                rc = fn(_parse_args(*argv, *common))
+            return rc, json.loads(buf.getvalue())
+
+        with mock.patch.object(HARNESS_DISPATCH, '_args_backends', return_value=be), \
+             mock.patch.object(HARNESS_ENGINES, 'run_process') as child:
+            rc, ticket = call(HARNESS_DISPATCH.cmd_plan, 'plan', '--spec-file', str(spec), '--save-ticket')
+            self.assertEqual(rc, 0)
+            rc, _ = call(HARNESS_DISPATCH.cmd_plan, 'plan', '--approve-ticket', ticket['ticket_id'])
+            self.assertEqual(rc, 0)
+            self.policy(disabled_writable_channels=['cae_harness_headless'])
+            rc, blocked = call(HARNESS_DISPATCH.cmd_batch, 'batch', '--ticket', ticket['ticket_id'])
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(blocked['streams'][0]['human_lock_reason'], 'writable_channel_disabled')
+            self.assertEqual(blocked['blocked_count'], 1)
+            self.policy(disabled_backends=['agy'])
+            with mock.patch.object(HARNESS_DISPATCH, '_prepare_execution',
+                                   side_effect=HARNESS.HarnessError('quota', 'quota_exhausted')) as prepare, \
+                 mock.patch.object(HARNESS_DISPATCH, '_local_fallback_engine', return_value='agy:default'):
+                rc, blocked = call(HARNESS_DISPATCH.cmd_gate, 'gate', '--worker', 'codex:gpt-6.2-sol',
+                                   '--task', 'fix a.py', '--target', str(self.ws), '--write-scope', 'a.py',
+                                   '--verify-cmd', 'verify', '--fallback-on-quota')
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(blocked['human_lock_reason'], 'backend_disabled')
+            self.assertEqual(prepare.call_count, 1)
+            child.assert_not_called()
+
+    def test_notify_once_sync_explicit_and_generation_change(self):
+        p = self.policy(force_readonly=True)
+        observe = self.core.human_lock_observation
+        self.assertTrue(observe(self.state, 'A')['sync_required'])
+        self.assertFalse(self.state.exists(), 'inspection must be read-only')
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(4) as pool:
+            notices = list(pool.map(lambda _: observe(self.state, 'A', action='notify'), range(4)))
+        self.assertEqual(sum(note['notify'] for note in notices), 1)
+        self.assertTrue(observe(self.state, 'A')['sync_required'])
+        self.assertTrue(observe(self.state, 'B', action='notify')['notify'])
+        synced = observe(self.state, 'A', action='sync', expected=p['generation'])
+        self.assertFalse(synced['sync_required'])
+        updated = self.policy(force_readonly=True, disabled_backends=['claude', 'dsh'])
+        self.assertNotEqual(p['generation'], updated['generation'])
+        with self.assertRaises(ValueError):
+            observe(self.state, 'A', action='sync', expected=p['generation'])
+        self.assertTrue(observe(self.state, 'A', action='notify')['notify'])
+        self.assertTrue(observe(self.state, 'A')['sync_required'])
+        self.path.unlink()
+        self.assertTrue(observe(self.state, 'A', action='notify')['notify'])
+        self.assertFalse(observe(self.state, 'A', action='notify')['notify'])
+        self.assertFalse(observe(self.state, 'A', action='sync', expected='absent')['sync_required'])
+
+    def test_gate_cap_and_change_between_worker_and_verifier(self):
+        self.policy(max_rounds=1)
+        worker = mock.Mock(return_value='done')
+        verifier = mock.Mock(return_value=(1, 'failed assertion'))
+        gate = HARNESS_DISPATCH.run_physics_gate_loop
+        result = gate(self.ws, 'fix', 'verify', worker, verifier, max_rounds=4, engine='codex:model')
+        self.assertEqual(result['rounds_used'], 1)
+        self.assertEqual(result['status'], 'verification_failed')
+        verifier.reset_mock()
+        def tighten(*_):
+            self.policy(force_readonly=True)
+            return 'done'
+        result = gate(self.ws, 'fix', 'verify', tighten, verifier, max_rounds=4, engine='codex:model')
+        self.assertEqual(result['status'], 'blocked')
+        self.assertFalse(result['verification_executed'])
+        self.assertEqual(result['history'][0]['human_lock_reason'], 'readonly_required')
+        verifier.assert_not_called()
+
+    def test_writeback_rechecks_after_acquiring_repository_lock(self):
+        import contextlib
+        self.policy(max_rounds=3)
+        source = self.ws / 'a.py'
+        source.write_text('old', encoding='utf-8')
+        with HARNESS_WORKTREE.create_isolated_worktree(self.ws, mode='temp_copy') as wt:
+            (wt.iso_root / 'a.py').write_text('new', encoding='utf-8')
+            real_lock = HARNESS_WORKTREE.worktree_commit_lock
+            @contextlib.contextmanager
+            def tighten_in_lock(*args, **kwargs):
+                with real_lock(*args, **kwargs):
+                    self.policy(disabled_backends=['codex'])
+                    yield
+            with mock.patch.object(HARNESS_WORKTREE, 'worktree_commit_lock', tighten_in_lock):
+                with self.assertRaises(HARNESS.HarnessError) as caught:
+                    HARNESS_WORKTREE.commit_isolated_changes(wt, ['a.py'], engine='codex:model')
+            self.assertEqual(caught.exception.details['human_lock_reason'], 'backend_disabled')
+            self.assertEqual(source.read_text(encoding='utf-8'), 'old')
+
+    def test_cli_inspection_and_sync_never_write_the_policy(self):
+        self.policy(disabled_backends=['agy'])
+        original = self.path.read_bytes()
+        common = ('human-locks', '--session-id', 'cli-fixture', '--plan-dir', str(self.state))
+        def query(*options):
+            out = io.StringIO()
+            with mock.patch('sys.stdout', out):
+                rc = HARNESS_DISPATCH.cmd_human_locks(_parse_args(*common, *options))
+            return rc, json.loads(out.getvalue())
+        rc, doc = query()
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc['path'], str(self.path))
+        self.assertFalse(doc['dsh_native_hooks'])
+        self.assertTrue(doc['sync_required'])
+        self.assertFalse(self.state.exists())
+        self.assertNotEqual(query('--sync-generation', 'outdated')[0], 0)
+        self.assertFalse(query('--sync-generation', doc['generation'])[1]['sync_required'])
+        with self.assertRaises(HARNESS.HarnessError) as caught:
+            HARNESS._atomic_json(self.path, {})
+        self.assertEqual(caught.exception.details['human_lock_reason'], 'protected_policy')
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_verified_gate_preserves_host_when_policy_changes_before_commit(self):
+        src = self.ws / 'a.py'
+        src.write_text('old', encoding='utf-8')
+        be = _make_backends()
+        def worker(spec, root, *args, **kwargs):
+            (Path(root) / 'a.py').write_text('new', encoding='utf-8')
+            kwargs['receipt']['invocation_started'] = True
+            return 'edited'
+        def verifier(cmd, cwd, **kwargs):
+            self.assertEqual((Path(cwd) / 'a.py').read_text(encoding='utf-8'), 'new')
+            self.policy(force_readonly=True)
+            return subprocess.CompletedProcess(cmd, 0, 'pass', '')
+        output = io.StringIO()
+        with mock.patch.object(HARNESS_DISPATCH, '_args_backends', return_value=be), \
+             mock.patch.object(HARNESS_DISPATCH, '_prepare_execution'), \
+             mock.patch.object(HARNESS_DISPATCH, 'invoke_edit_worker', side_effect=worker), \
+             mock.patch.object(HARNESS_DISPATCH, 'run_process', side_effect=verifier), \
+             mock.patch.object(HARNESS_WORKTREE, 'should_use_isolated_worktree', return_value=(True, 'temp_copy')), \
+             mock.patch('sys.stdout', output):
+            rc = HARNESS_DISPATCH.cmd_gate(_parse_args('gate', '--caller', 'codex', '--worker', 'codex:gpt-6.2-sol',
+                '--task', 'edit', '--tier', 'high', '--target', str(self.ws), '--write-scope', 'a.py',
+                '--verify-cmd', 'verify', '--max-rounds', '1', '--plan-dir', str(self.state / 'dispatch_plans')))
+        result = json.loads(output.getvalue())
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertFalse(result['isolated_worktree_committed'])
+        self.assertTrue(result['history'][0]['passed'])
+        self.assertFalse(result['history'][0]['succeeded'])
+        self.assertEqual(result['human_lock_reason'], 'readonly_required')
+        self.assertEqual(result['changed_files'], [])
+        self.assertEqual(result['uncommitted_worktree_changes'], ['a.py'])
+        self.assertEqual(src.read_text(encoding='utf-8'), 'old')
+
+    def test_hook_protects_policy_parent_and_enforces_readonly(self):
+        def check(client, tool, args):
+            payload = {'cwd': str(self.root), 'workspacePaths': [str(self.root)], 'session_id': 's1', 'conversationId': 's1'}
+            result = status_guard._pre_tool_use(payload, payload, client, tool, tool, args, self.state, self.root / 'logs')
+            return result.get('decision') or result.get('hookSpecificOutput', {}).get('permissionDecision', 'allow')
+        self.assertEqual(check('claude', 'Write', {'file_path': str(self.path)}), 'deny')
+        self.assertEqual(check('antigravity', 'write_file', {'Path': str(self.path)}), 'deny')
+        self.assertEqual(check('codex', 'Bash', {'command': f'rmdir "{self.path.parent}"'}), 'deny')
+        self.policy(force_readonly=True)
+        self.assertEqual(check('claude', 'Write', {'file_path': str(self.ws / 'out')}), 'deny')
+        self.assertEqual(check('codex', 'Bash', {'command': 'git status --short'}), 'allow')
+        self.assertEqual(check('codex', 'spawn_agent', {'agent_type': 'worker'}), 'deny')
+        self.assertEqual(check('antigravity', 'run_workflow', {}), 'deny')
+        self.assertEqual(check('claude', 'Bash', {'command': 'unknown-program'}), 'deny')
+        self.policy(disabled_writable_channels=['native_subagent'])
+        self.assertEqual(check('codex', 'followup_task', {}), 'deny')
+        self.assertEqual(check('claude', 'Read', {'file_path': str(self.ws / 'code.py')}), 'allow')
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ from __future__ import annotations
 import contextlib
 import copy
 import errno
+import functools
+import hashlib
 import json
 import math
 import os
@@ -78,6 +80,182 @@ PROTECTED_PROFILE_DICT_KEYS: Tuple[str, ...] = (
     "hook_safety",
     "event_wall_timeout_sec",
 )
+
+
+@functools.lru_cache(maxsize=1)
+def human_locks_path() -> Path:
+    """Host-wide policy owned by the administrator. No environment overrides."""
+    if os.name == 'nt':
+        import ctypes
+        base = ctypes.create_unicode_buffer(260)
+        # CSIDL_COMMON_APPDATA, same known folder for 32- and 64-bit callers.
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x23, None, 0, base) != 0 or not base.value:
+            raise OSError('无法定位 Windows 公共应用数据目录')
+        return Path(base.value) / 'cae-harness' / 'human_locks.json'
+    return Path('/etc/cae-harness/human_locks.json')
+
+
+def _check_policy_authority(path: Path) -> None:
+    """Check that this execution identity cannot rewrite or replace an active policy."""
+    if os.name != 'nt':
+        if os.geteuid() == 0:
+            raise ValueError('启用人工锁时须以非特权身份执行')
+        for part in (path, *path.parents):
+            st = part.lstat()
+            if st.st_uid != 0 or st.st_mode & 0o022 or os.access(part, os.W_OK, effective_ids=True):
+                raise ValueError('人工锁及上级目录须由管理员控制，执行身份不得写入')
+        return
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    open_handle = kernel.CreateFileW
+    open_handle.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_handle.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    for part in (path, *path.parents):
+        # Probe access to the existing object without altering content or ACLs.
+        # DELETE_CHILD applies to directories, not to the policy file.
+        rights = [0x40000, 0x80000, 0x10000]  # WRITE_DAC, WRITE_OWNER, DELETE
+        rights.extend([2, 4] if part == path else [0x40])
+        for access in rights:
+            handle = open_handle(str(part), access, 7, None, 3, 0x02200000, None)
+            if handle != ctypes.c_void_p(-1).value:
+                kernel.CloseHandle(handle)
+                raise ValueError('执行身份能够更改或替换人工锁，请检查管理员 ACL')
+            if ctypes.get_last_error() != 5:
+                raise OSError('无法验证人工锁 Windows 访问权限')
+
+
+def _unique_policy_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('人工锁字段重复')
+        result[key] = value
+    return result
+
+
+def _bounded_policy_bytes(path, anchor, limit):
+    if not stat.S_ISREG(anchor.st_mode) or anchor.st_nlink != 1 or is_reparse_or_link(path):
+        raise ValueError('人工锁或观察记录必须是无链接的普通文件')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+    with os.fdopen(os.open(path, flags), 'rb') as source:
+        opened = os.fstat(source.fileno())
+        if not os.path.samestat(opened, anchor) or opened.st_nlink != 1:
+            raise ValueError('读取前文件身份发生变化')
+        raw = source.read(limit + 1)
+        final = path.lstat()
+        if (len(raw) > limit or not os.path.samestat(final, opened) or final.st_nlink != 1
+                or final.st_size != len(raw) or final.st_mtime_ns != opened.st_mtime_ns):
+            raise ValueError('人工锁或观察记录超限或读取期间发生变化')
+        return raw
+
+
+def read_human_locks():
+    path = human_locks_path()
+    try:
+        parent = path.parent.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(parent.st_mode) or is_reparse_or_link(path.parent):
+        raise ValueError('人工锁目录不是受保护的普通目录')
+    if any(is_reparse_or_link(p) for p in path.parent.parents):
+        raise ValueError('人工锁目录经过链接')
+    try:
+        anchor = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(anchor.st_mode) or anchor.st_nlink != 1 or is_reparse_or_link(path):
+        raise ValueError('人工锁必须是无链接的普通文件')
+    _check_policy_authority(path)
+    raw = _bounded_policy_bytes(path, anchor, 65536)
+    if not os.path.samestat(path.parent.lstat(), parent):
+        raise ValueError('读取期间人工锁目录发生变化')
+    data = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_policy_fields)
+    fields = {'force_readonly', 'disabled_backends', 'disabled_writable_channels', 'max_rounds'}
+    if not isinstance(data, dict) or set(data) - fields:
+        raise ValueError('人工锁内容或字段无效')
+    readonly = data.get('force_readonly', False)
+    cap = data.get('max_rounds')
+    if type(readonly) is not bool or ('max_rounds' in data and (type(cap) is not int or cap < 1)):
+        raise ValueError('人工锁只读标志或轮次上限无效')
+    policy = {'force_readonly': readonly, 'max_rounds': cap}
+    for field, known in (
+        ('disabled_backends', ('agy', 'codex', 'claude', 'dsh')),
+        ('disabled_writable_channels', ('cae_harness_headless', 'native_subagent', 'native_workflow', 'native_swarm')),
+    ):
+        values = data.get(field, [])
+        if not isinstance(values, list) or any(type(v) is not str or v not in known for v in values):
+            raise ValueError(f'人工锁 {field} 含无效值')
+        policy[field] = sorted(set(values))
+    policy['generation'] = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+    return policy
+
+
+def human_lock_denial(policy, backend, channel, writable, round_number=1):
+    if policy:
+        if backend in policy['disabled_backends'] or (not backend and policy['disabled_backends']):
+            return 'backend_disabled'
+        if writable and policy['force_readonly']:
+            return 'readonly_required'
+        if writable and channel in policy['disabled_writable_channels']:
+            return 'writable_channel_disabled'
+        if policy['max_rounds'] is not None and round_number > policy['max_rounds']:
+            return 'round_limit'
+    return None
+
+
+def human_lock_observation(directory, session_id, *, action='view', expected=None):
+    """Record controller acknowledgement separately from enforcement and notification."""
+    key = hashlib.sha256(str(session_id or 'standalone').encode()).hexdigest()
+    folder = Path(directory) / 'human_lock_observations'
+    path = folder / (key + '.json')
+
+    def inspect(policy, write=False):
+        generation = policy['generation'] if policy else 'absent'
+        if is_reparse_or_link(path) or any(is_reparse_or_link(p) for p in folder.parents) or is_reparse_or_link(folder):
+            raise ValueError('人工锁观察记录路径经过链接')
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            state = {'notified_generation': 'absent', 'synced_generation': 'absent'}
+        else:
+            state = json.loads(_bounded_policy_bytes(path, st, 4096))
+            if not isinstance(state, dict):
+                raise ValueError('人工锁观察记录无效')
+        notify = state.get('notified_generation') != generation
+        if action == 'sync' and expected != generation:
+            raise ValueError('人工锁代次已经变化，请重新查看后同步')
+        if write and (notify or (action == 'sync' and state.get('synced_generation') != generation)):
+            state = {'notified_generation': generation,
+                     'synced_generation': generation if action == 'sync' else None if notify else state.get('synced_generation')}
+            atomic_write_json(path, state, reject_hardlink=True)
+        return {'generation': generation, 'policy': policy, 'notified_generation': state.get('notified_generation'),
+                'synced_generation': state.get('synced_generation'),
+                'sync_required': state.get('synced_generation') != generation or state.get('notified_generation') != generation,
+                'notify': write and action == 'notify' and notify}
+
+    policy = read_human_locks()
+    if policy is None and not os.path.lexists(path):
+        if action == 'sync' and expected != 'absent':
+            raise ValueError('人工锁代次已经变化')
+        return {'generation': 'absent', 'policy': None, 'notified_generation': 'absent', 'synced_generation': 'absent',
+                'sync_required': False, 'notify': False}
+    if action == 'view':
+        return inspect(policy)
+    if action == 'notify':
+        try:
+            current = inspect(policy)
+        except (ValueError, OSError):
+            # An observer may have atomically replaced the journal after lstat.
+            # Retry under its lock; persistent damage is still reported.
+            pass
+        else:
+            if current['notified_generation'] == current['generation']:
+                return current
+    with advisory_file_lock(folder / (key + '.lock'), write_token=False):
+        return inspect(read_human_locks(), write=True)
 
 
 def coerce_pos_int(raw: Any, fallback: int, minimum: int = 1) -> int:

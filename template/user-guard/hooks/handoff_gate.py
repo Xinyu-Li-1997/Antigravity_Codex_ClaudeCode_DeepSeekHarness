@@ -722,7 +722,7 @@ def _git_branch_is_readonly(subargs: List[str]) -> bool:
 _HARNESS_NON_DISPATCH_SUBCMDS = (
     "check-grounding", "assess", "probe", "plan",
     "reconcile", "read-plan", "cross-check",
-    "--help", "-h", "status", "trace", "wait",
+    "--help", "-h", "status", "trace", "wait", "human-locks",
 )
 
 
@@ -740,6 +740,7 @@ def _is_readonly_harness_subcommand(sub_tokens: List[str]) -> bool:
         "--cancel-ticket",
         "--discover-models",
         "--refresh-usage",
+        "--sync-generation",
     )
     for token in sub_tokens[1:]:
         flag = token.partition("=")[0]

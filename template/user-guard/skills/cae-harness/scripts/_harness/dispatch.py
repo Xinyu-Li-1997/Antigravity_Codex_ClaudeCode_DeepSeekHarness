@@ -30,7 +30,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import _facade, worktree
+from . import _facade, _uguard, worktree
 from .catalog import (
     _QuotaBatch,
     _agy_config,
@@ -99,12 +99,14 @@ from .config import (
     _find_windows_agy_in_wsl,
     _fleet_profile,
     _headless_tunables,
+    _enforce_human_locks,
     _is_link,
     _is_subscription_enabled,
     _literal_input_path,
     _local_command,
     _optional_text,
     _positive_int,
+    _protect_human_lock_destination,
     _read_json,
     _require_subscription,
     _resolve_role_engine,
@@ -381,7 +383,7 @@ def _protect_verification_inputs(command, directory, scopes):
 
 def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_fn=None, max_rounds=3,
                           caller='caller', timeout_sec=600, write_scope=None, *, verify_base_env=None,
-                          negative_scope_files=None, history=None):
+                          negative_scope_files=None, history=None, engine=None):
     if not str(verify_cmd).strip():
         raise HarnessError('--verify-cmd 不能为空白命令')
 
@@ -391,6 +393,9 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
         return result.returncode, (result.stdout + '\n' + result.stderr).strip()
 
     verifier = verify_fn or default_verify
+    policy = _enforce_human_locks(engine, writable=True)
+    if policy and policy['max_rounds'] is not None:
+        max_rounds = min(max_rounds, policy['max_rounds'])
     scopes = _scope_patterns(write_scope or [])
     _protect_verification_inputs(verify_cmd, target_dir, scopes)
     neg_scopes = _scope_patterns(negative_scope_files or [])
@@ -438,6 +443,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
         emit_event('gate_round_started', round=number, caller=caller)
         worker_ok = False
         try:
+            _enforce_human_locks(engine, writable=True, round_number=number)
             entry['worker_summary'] = worker_fn(prompt, number)
             worker_ok = True
         except HarnessError as exc:
@@ -472,6 +478,7 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             worker_ok = False
         if worker_ok:
             try:
+                _enforce_human_locks(engine, writable=True, round_number=number)
                 entry['verification_executed'] = True
                 code, output = verifier(verify_cmd, target_dir)
                 status = 'ok' if code == 0 else 'verification_failed'
@@ -744,6 +751,9 @@ def _target_metrics(requested_target, text, *, write_scope=None, cache=None, fil
 
 
 def _prepare_execution(backends, specs, batch, *, dry_run=False):
+    for spec in specs:
+        if spec:
+            _enforce_human_locks(spec)
     if dry_run:
         return
     # Check all selected sides before sending even a model-listing request.
@@ -899,6 +909,8 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
 
     def worker(prompt, number):
         nonlocal current
+        if number > getattr(args, '_ticket_round_limit', number):
+            raise HarnessError('当前轮次超出票据授权', 'ticket_invalid')
         previous = current
         escalation_blocked_reason = None
         if number == 2 and retry_on_failure:
@@ -912,7 +924,7 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
                     try:
                         _check_ticket_execution(
                             args, candidate, requested_target, kind, text,
-                            write_scope=scopes, verify_cmd=args.verify_cmd,
+                            write_scope=scopes, verify_cmd=args.verify_cmd, round_number=number,
                         )
                     except HarnessError as exc:
                         if exc.status != 'ticket_invalid':
@@ -934,9 +946,9 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
             extra_kw['extra_env'] = worker_extra_env
         if logical_target_dir is not None:
             extra_kw['logical_target_dir'] = logical_target_dir
-        obs_kw = {}
+        obs_kw = {'round_num': number}
         if observer is not None:
-            obs_kw.update(observer=observer, stream_id=stream_id, round_num=number)
+            obs_kw.update(observer=observer, stream_id=stream_id)
         if gate_stall is not None:
             obs_kw['stall_timeout_sec'] = gate_stall
         extra_kw.update(_filter_obs_kwargs('invoke_edit_worker', invoke_edit_worker, obs_kw))
@@ -968,8 +980,9 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
     with contextlib.ExitStack() as ref_cleanup:
         gate_references = {'cleanup': ref_cleanup} if ref_files and prefix == 'codex' else None
         result = run_physics_gate_loop(
-            root, f'任务目标 {requested_target}。\n' + text, args.verify_cmd, worker, max_rounds=args.max_rounds,
-            caller=caller, timeout_sec=args.timeout, write_scope=scopes, history=history, **gate_kw,
+            root, f'任务目标 {requested_target}。\n' + text, args.verify_cmd, worker,
+            max_rounds=min(args.max_rounds, getattr(args, '_ticket_round_limit', args.max_rounds)),
+            caller=caller, timeout_sec=args.timeout, write_scope=scopes, history=history, engine=engine, **gate_kw,
         )
     for entry, receipt in zip(result['history'], receipts):
         entry.update(receipt)
@@ -1021,6 +1034,7 @@ def _run_gate_with_fallback(args, root, requested_target, text, caller, engine, 
             return res
         meta['quota_fallback'] = _quota_fallback_record(engine, fallback, res)
         try:
+            _enforce_human_locks(fallback, writable=True)
             _prepare_execution(backends, (fallback,), batch)
             if not _workspace_unchanged(replay_before, exec_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns):
                 meta.pop('quota_fallback')
@@ -1065,6 +1079,7 @@ def _run_gate_with_fallback(args, root, requested_target, text, caller, engine, 
             try:
                 commit_res = worktree.commit_isolated_changes(
                     wt, scopes, allowed_paths=result.get('worker_changed_files') or [],
+                    engine=result['execution_profile']['spec'], round_number=result['rounds_used'],
                 )
             except HarnessError as exc:
                 result.update(
@@ -1074,6 +1089,8 @@ def _run_gate_with_fallback(args, root, requested_target, text, caller, engine, 
                     error=str(exc),
                     **exc.details,
                 )
+                if exc.details.get('human_lock_reason') and result.get('history'):
+                    result['history'][-1].update(status=exc.status, succeeded=False, **exc.details)
                 _mark_uncommitted_worktree_changes(result)
                 return result
             if commit_res.get('committed'):
@@ -1520,6 +1537,7 @@ def cmd_gate(args):
         if getattr(args, 'fallback_on_quota', False) and not args.dry_run else None
     )
     try:
+        policy = _enforce_human_locks(engine, writable=True)
         _prepare_execution(backends, (engine,), batch, dry_run=args.dry_run)
     except HarnessError as exc:
         fb_engine = _local_fallback_engine(caller, engine, backends, text, clean_room=False, isolation=getattr(args, 'isolation', '')) if (
@@ -1535,6 +1553,7 @@ def cmd_gate(args):
         fb_iso, _ = _effective_isolation(fb_prefix, getattr(args, 'isolation', ''))
         meta.update(engine=engine, worker_engine=engine, isolation=fb_iso)
         try:
+            policy = _enforce_human_locks(engine, writable=True)
             _prepare_execution(backends, (engine,), batch, dry_run=args.dry_run)
             if not _workspace_unchanged(fallback_before, root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns):
                 raise HarnessError('回退预检后工作区发生变化或无法核对，已停止执行')
@@ -1546,7 +1565,9 @@ def cmd_gate(args):
         prefix, _ = _engine_parts(engine)
         return _dispatch_print(args, {'status': 'ok', 'dry_run': True, **meta, **_profile_payload(profile),
                        'quota_cooldown': backends.get(prefix, {}).get('quota_cooldown'),
-                       'work_dir': str(root), 'verify_cmd': args.verify_cmd, 'write_scope': scopes, 'max_rounds': args.max_rounds})
+                       'work_dir': str(root), 'verify_cmd': args.verify_cmd, 'write_scope': scopes,
+                       'max_rounds': min(args.max_rounds, getattr(args, '_ticket_round_limit', args.max_rounds),
+                                         (policy or {}).get('max_rounds') or args.max_rounds)})
     _require_execution_profile(profile)
     base = _git_head(root)
     args._reconcile_target_root = root
@@ -1644,6 +1665,7 @@ def cmd_task(args):
         if getattr(args, 'fallback_on_quota', False) and not args.dry_run else None
     )
     try:
+        _enforce_human_locks(engine, writable=not readonly)
         _prepare_execution(backends, (engine,), batch, dry_run=args.dry_run)
     except HarnessError as exc:
         fb_engine = _local_fallback_engine(caller, engine, backends, text, clean_room=clean_room,
@@ -1661,6 +1683,7 @@ def cmd_task(args):
         fb_iso, _ = _effective_isolation(fb_prefix, raw_iso_arg, clean_room=clean_room)
         payload.update(engine=engine, isolation=fb_iso)
         try:
+            _enforce_human_locks(engine, writable=not readonly)
             _prepare_execution(backends, (engine,), batch, dry_run=args.dry_run)
             if not _workspace_unchanged(fallback_before, root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns):
                 raise HarnessError('回退预检后工作区发生变化或无法核对，已停止执行')
@@ -1780,6 +1803,7 @@ def cmd_task(args):
                 if not fb_engine or (clean_room and fb_engine.startswith('agy')):
                     raise
                 payload['quota_fallback'] = _quota_fallback_record(engine, fb_engine, exc.details)
+                _enforce_human_locks(fb_engine, writable=not readonly)
                 _prepare_execution(backends, (fb_engine,), batch, dry_run=False)
                 if not _workspace_unchanged(snap_before, exec_root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns):
                     payload.pop('quota_fallback')
@@ -1832,7 +1856,7 @@ def cmd_task(args):
                     status = 'scope_violation'
                 if status == 'ok' and scope.get('scope_verified') and not scope.get('scope_violations'):
                     try:
-                        commit_res = worktree.commit_isolated_changes(wt, scopes)
+                        commit_res = worktree.commit_isolated_changes(wt, scopes, engine=engine)
                     except HarnessError as exc:
                         status = exc.status
                         error = {'error': str(exc), **exc.details}
@@ -2014,6 +2038,7 @@ def resolve_dispatch_plan_dir(state_dir=None, caller=None):
             raw = (Path.home() / '.cae-harness' / 'state' / 'dispatch_plans').expanduser()
     if _path_has_unsafe_link(raw):
         raise HarnessError(f'拒绝使用符号链接作为票据状态目录: {raw}', 'ticket_invalid')
+    _protect_human_lock_destination(raw / 'human_lock_observations')
     return Path(os.path.abspath(raw))
 
 
@@ -2169,7 +2194,7 @@ def _choose_dispatch_engine(args, backends, caller, explicit, text):
         raise
 
 
-def _check_ticket_execution(args, profile, target, kind, text=None, *, write_scope=None, verify_cmd=None):
+def _check_ticket_execution(args, profile, target, kind, text=None, *, write_scope=None, verify_cmd=None, round_number=1):
     ticket = getattr(args, '_approved_ticket', None)
     if not ticket:
         return
@@ -2226,6 +2251,12 @@ def _check_ticket_execution(args, profile, target, kind, text=None, *, write_sco
                 f'验收命令与获批票据不一致（当前请求：{req_verify!r}；票据要求：{allowed_verify}）',
                 'ticket_invalid', requested_verify_cmd=req_verify, approved_verify_cmds=allowed_verify,
             )
+        limits = [_positive_int(s.get('max_rounds')) for s in matches if str(s.get('verify_cmd') or '').strip() == req_verify]
+        if limits and all(limits):
+            cap = max(limits)
+            if round_number > cap:
+                raise HarnessError('当前轮次超出票据授权', 'ticket_invalid')
+            args._ticket_round_limit = min(cap, getattr(args, '_ticket_round_limit', cap))
 
 
 def _filter_obs_kwargs(fn_name, fn_obj, extra_kw):
@@ -2287,8 +2318,42 @@ def _make_run_observer(args, subcommand, streams_meta=(), *, target_roots=()):
     return obs
 
 
+def _controller_lock_state(args, action):
+    core = _uguard.get_uguard_core()
+    if core is None or not hasattr(core, 'human_lock_observation'):
+        raise HarnessError('人工锁安全原语缺失，请核对安装', 'blocked')
+    directory = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', ''), caller=getattr(args, 'caller', None))
+    try:
+        return core.human_lock_observation(directory, _session_id(args), action=action,
+                                           expected=getattr(args, 'sync_generation', None))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise HarnessError(f'人工锁状态无法核验：{exc}', 'blocked', human_lock_reason='invalid_policy_or_observation') from exc
+
+
+def _notify_controller_locks(args):
+    state = _controller_lock_state(args, 'notify')
+    if state['notify']:
+        args._human_lock_notice = state
+        emit_event('human_locks_changed', generation=state['generation'], sync_required=True)
+
+
+def cmd_human_locks(args):
+    """Read the launching host policy. Synchronization only acknowledges the observed generation."""
+    metadata = {'scope': 'dispatch_host', 'dsh_native_hooks': False}
+    try:
+        core = _uguard.get_uguard_core()
+        if core is not None and hasattr(core, 'human_locks_path'):
+            metadata['path'] = str(core.human_locks_path())
+        state = _controller_lock_state(args, 'sync' if args.sync_generation is not None else 'view')
+    except HarnessError as exc:
+        return _print({'status': exc.status, 'error': str(exc), **metadata, **exc.details})
+    return _print({'status': 'ok', **metadata, **state})
+
+
 def _begin_dispatch(args):
     args._dispatch_started = time.monotonic()
+    args._human_lock_notice = None
+    args._human_lock_observation_error = None
     if not getattr(args, '_run_id', ''):
         args._run_id = uuid.uuid4().hex
     ticket_id = getattr(args, 'ticket', '')
@@ -2296,6 +2361,10 @@ def _begin_dispatch(args):
         ticket = _load_ticket(ticket_id, getattr(args, 'plan_dir', None), approved=True, caller=getattr(args, 'caller', None))
         _verify_ticket_session(ticket, args)
         args._approved_ticket = ticket
+    try:
+        _notify_controller_locks(args)
+    except HarnessError as exc:
+        args._human_lock_observation_error = str(exc)
 
 
 _SECRET_FIELD_KEY_RE = re.compile(
@@ -2652,6 +2721,16 @@ def _plan_dir_lock(plan_dir):
 
 
 def _dispatch_print(args, payload):
+    # Receipt delivery must survive policy damage after an already completed turn.
+    if getattr(args, '_dispatch_started', None) is not None:
+        try:
+            _notify_controller_locks(args)
+        except HarnessError as exc:
+            payload['human_lock_observation_error'] = str(exc)
+    if getattr(args, '_human_lock_notice', None):
+        payload['human_lock_notice'] = args._human_lock_notice
+    if getattr(args, '_human_lock_observation_error', None):
+        payload.setdefault('human_lock_observation_error', args._human_lock_observation_error)
     streams = _result_streams(payload)
     for stream in streams:
         stream.setdefault('succeeded', stream.get('status', payload.get('status')) == 'ok')
@@ -3408,6 +3487,9 @@ def _resolve_plan_streams(args, streams, backends):
             if last_over_window_exc is not None:
                 raise last_over_window_exc
             raise HarnessError('二次检查门未找到可用通道', last_error or 'failed', stream_id=sid)
+        policy = _enforce_human_locks(engine, writable=kind in ('code', 'gate'), channel=channel)
+        if policy and kind == 'gate' and policy['max_rounds'] is not None and _positive_int(chosen.get('max_rounds')):
+            chosen['max_rounds'] = min(_positive_int(chosen['max_rounds']), policy['max_rounds'])
         switched |= stream_switched and (not original.get('execution_profile')
                                         or engine != original.get('engine')
                                         or profile['model'] != original.get('model'))
@@ -4141,6 +4223,7 @@ def cmd_batch(args):
             target = Path(stream['target']).resolve()
             root = target if target.is_dir() else target.parent
             readonly = stream['kind'] not in ('code', 'gate')
+            policy = _enforce_human_locks(engine, writable=not readonly)
             allow_on_upstream_fail = bool(readonly and stream.get('run_on_upstream_failure', False))
             if not allow_on_upstream_fail and any(
                 root == fr or root in fr.parents or fr in root.parents for fr in failed_roots
@@ -4243,6 +4326,8 @@ def cmd_batch(args):
                 or stream_approved_rounds
                 or 1
             ) if is_gate_loop else 1
+            if policy and policy['max_rounds'] is not None:
+                stream_max_rounds = min(stream_max_rounds, policy['max_rounds'])
             interop = bool(backends.get(prefix, {}).get('windows_interop', False))
             use_iso_wt, wt_reason = worktree.should_use_isolated_worktree(
                 root, readonly=readonly, dry_run=args.dry_run, interop=interop,
@@ -4640,6 +4725,7 @@ def cmd_batch(args):
                                     summary=f'{stream["stream_id"]} verify_cmd round={round_num}',
                                 )
                                 try:
+                                    _enforce_human_locks(profile['spec'], writable=True, round_number=round_num)
                                     verification = _run_observed_verification(
                                         stream['verify_cmd'], exec_root, timeout=stream['timeout'], env=verify_env,
                                         observer=batch_obs, client=prefix, stream_id=stream['stream_id'],
@@ -4790,6 +4876,7 @@ def cmd_batch(args):
                             commit_t0 = time.monotonic()
                             commit_res = worktree.commit_isolated_changes(
                                 wt, scopes, allowed_paths=commit_paths,
+                                engine=profile['spec'], round_number=round_num,
                             )
                             commit_t1 = time.monotonic()
                             if commit_res.get('committed'):
@@ -5208,6 +5295,11 @@ def cmd_followup(args):
         payload['file_line_ranges'] = prev_line_ranges
     if followup_ref_files:
         payload['ref_files'] = list(followup_ref_files)
+    try:
+        _enforce_human_locks(engine, writable=not readonly)
+    except HarnessError as exc:
+        return _dispatch_print(args, {**payload, 'status': exc.status, 'error': str(exc), **exc.details,
+                                      'changed_files': [], 'scope_verified': True, 'invocation': invocation})
     if args.dry_run:
         return _dispatch_print(args, {**payload, 'status': 'ok', 'dry_run': True, 'followup_tier': followup_tier,
                                       'changed_files': [], 'scope_violations': [], 'scope_verified': True, 'invocation': invocation})
@@ -5297,6 +5389,16 @@ def build_arg_parser():
     default_timeout = int(hd.get('default_timeout_sec') or 600)
     parser = argparse.ArgumentParser(description='Antigravity / Codex / Claude Code / DeepSeek Harness 对等任务与审计编排')
     sub = parser.add_subparsers(dest='subcommand', required=True)
+    locks = sub.add_parser('human-locks', help='离线查看发起调度的宿主人工硬锁及当前会话同步状态',
+                           description='管理员在发起调度的宿主固定系统目录维护 human_locks.json。force_readonly 为布尔值；'
+                           'disabled_backends 为 agy、codex、claude、dsh 的列表；disabled_writable_channels 为 '
+                           'cae_harness_headless、native_subagent、native_workflow、native_swarm 的列表；'
+                           'max_rounds 为每次门禁最大工作轮数。策略及执行检查的程序应受操作系统权限保护。'
+                           'DSH 原生工具由文件沙箱和操作系统权限约束。')
+    locks.add_argument('--caller', default='auto')
+    locks.add_argument('--plan-dir', help='会话观察记录目录')
+    locks.add_argument('--session-id', default='')
+    locks.add_argument('--sync-generation', help='确认已重新读取指定代次，仅更新会话观察记录')
     probe = sub.add_parser('probe', help='只读探测程序与配置，认证和执行能力分别验证')
     probe.add_argument('--discover-models', action='store_true', help='显式执行 agy models 与 agy usage 查询并刷新本地目录及额度缓存')
     probe.add_argument('--refresh-usage', action='store_true', help='显式执行 agy usage --json 刷新本地 Antigravity 额度缓存（零模型 Token 消耗）')
@@ -5497,12 +5599,16 @@ def main():
     with QUOTA_LOCK:
         _SESSION_QUOTA_BLOCKED.clear()
     args = build_arg_parser().parse_args()
-    if os.environ.get('CAE_HARNESS_DEPTH') and args.subcommand not in ('probe', 'assess', 'check-grounding', 'reconcile', 'read-plan', 'cross-check', 'status', 'trace', 'wait'):
+    diagnostics = ('probe', 'assess', 'check-grounding', 'reconcile', 'read-plan', 'cross-check', 'status', 'trace', 'wait', 'human-locks')
+    if os.environ.get('CAE_HARNESS_DEPTH', '').strip() not in ('', '0') and (
+        args.subcommand not in diagnostics or getattr(args, 'sync_generation', None) is not None
+    ):
         sys.exit(_print({'status': 'failed', 'error': '子任务再次调用本编排器会形成递归派工，已拒绝'}))
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, _cancel_signal)
     try:
         handler = {
+            'human-locks': cmd_human_locks,
             'probe': cmd_probe,
             'assess': cmd_assess,
             'check-grounding': cmd_check_grounding,

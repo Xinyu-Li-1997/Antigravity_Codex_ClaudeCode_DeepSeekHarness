@@ -24,9 +24,11 @@ from .config import (
     HarnessError,
     _clean_git_env,
     _directory_file_lock,
+    _enforce_human_locks,
     _headless_tunables,
     _is_link,
     _managed_temp_dir,
+    _protect_human_lock_destination,
     _rmtree_retry,
 )
 
@@ -508,6 +510,8 @@ def commit_isolated_changes(
     *,
     lock_dir: Optional[Path] = None,
     allowed_paths: Optional[Iterable[str]] = None,
+    engine: Optional[str] = None,
+    round_number: int = 1,
 ) -> Dict[str, Any]:
     """核验隔离工作树未越界后，在仓库锁内执行冲突检测并原子回写授权变更路径。"""
     from . import engines as _engines
@@ -549,6 +553,7 @@ def commit_isolated_changes(
             }
         changed = candidate_paths
     if not changed:
+        _enforce_human_locks(engine, writable=True, round_number=round_number)
         return {
             'committed': True,
             'committed_files': [],
@@ -575,6 +580,7 @@ def commit_isolated_changes(
             raise HarnessError(f'隔离工作树变更路径非法或越界: {raw_rel}', 'scope_violation')
         iso_path = iso_root / rel
         dst_path = src_root / rel
+        _protect_human_lock_destination(dst_path)
         if not Path(os.path.abspath(str(dst_path))).is_relative_to(src_root):
             raise HarnessError(f'隔离工作树回写目标路径越界: {raw_rel}', 'scope_violation')
         if not Path(os.path.abspath(str(iso_path))).is_relative_to(iso_root):
@@ -852,6 +858,7 @@ def commit_isolated_changes(
 
         # 3. 原子回写授权变更路径：先按深度逆序删除待替换/待删除冲突路径，再按浅到深建目录，最后原子写文件
         committed: List[str] = []
+        _enforce_human_locks(engine, writable=True, round_number=round_number)
         try:
             for op, rel, data, mode in ordered_ops:
                 dst_path = src_root / rel

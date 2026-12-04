@@ -75,6 +75,7 @@ from .config import (
     _clean_git_env,
     _directory_file_lock,
     _engine_parts,
+    _enforce_human_locks,
     _headless_tunables,
     _interop_command,
     _is_link,
@@ -3242,6 +3243,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
     hd = _headless_tunables()
     prefix, _ = _engine_parts(spec)
     driver = get_driver(prefix)
+    _enforce_human_locks(spec, writable=not readonly, round_number=round_num)
     if resume:
         blocked, warning = _resume_blocker(resume)
         if blocked:
@@ -3462,7 +3464,6 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 if elapsed >= timeout_sec or proc_timeout <= 0:
                     raise HarnessError('前置暂存或处理已耗尽墙钟超时预算', 'timeout')
             process_failure = None
-            receipt['launch_attempted'] = True
             eff_stall = (
                 float(stall_timeout_sec)
                 if (stall_timeout_sec is not None and float(stall_timeout_sec) > 0)
@@ -3493,6 +3494,10 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             if observer is not None or eff_stall is not None:
                 from .observability import _progress_callback
                 obs_on_line = _progress_callback(prefix, observer=observer, stream_id=stream_id)
+            policy = _enforce_human_locks(spec, writable=not readonly, round_number=round_num)
+            if policy:
+                receipt['human_lock_generation'] = policy['generation']
+            receipt['launch_attempted'] = True
             try:
                 result = _call_run_process(
                     command, exec_dir, input_text, proc_timeout,

@@ -395,6 +395,28 @@ class OutputParseError(HarnessError):
         super().__init__(message, 'invalid_output', **details)
 
 
+def _human_policy():
+    core = _uguard.get_uguard_core()
+    try:
+        if core is None or not hasattr(core, 'read_human_locks'):
+            raise ValueError('人工锁安全原语缺失，请核对安装')
+        return core.read_human_locks()
+    except (OSError, ValueError, RecursionError) as exc:
+        raise HarnessError(f'人工锁无法核验：{exc}', 'blocked', human_lock_reason='invalid_policy',
+                           preflight_blocked=True) from exc
+
+
+def _enforce_human_locks(engine=None, *, writable=False, channel='cae_harness_headless', round_number=1):
+    policy = _human_policy()
+    if policy:
+        backend = _engine_parts(engine)[0] if engine else None
+        reason = _uguard.get_uguard_core().human_lock_denial(policy, backend, channel, writable, round_number)
+        if reason:
+            raise HarnessError(f'人工锁已阻断此操作（{reason}）', 'blocked', human_lock_reason=reason,
+                               human_lock_generation=policy['generation'], preflight_blocked=True)
+    return policy
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # ② 基础配置、跨平台路径与 WSL 互操作工具
 # ════════════════════════════════════════════════════════════════════════════
@@ -1546,8 +1568,19 @@ def _safe_state_id(value):
     return text
 
 
+def _protect_human_lock_destination(path):
+    core = _uguard.get_uguard_core()
+    if core is None or not hasattr(core, 'human_locks_path'):
+        raise HarnessError('缺少人工锁路径校验原语', 'blocked')
+    directory = core.human_locks_path().parent
+    target = Path(os.path.abspath(path))
+    if target.is_relative_to(directory) or directory.is_relative_to(target):
+        raise HarnessError('策略目录仅限管理员在代理之外维护', 'blocked', human_lock_reason='protected_policy')
+
+
 def _atomic_text(path, content):
     raw_path = Path(path).expanduser()
+    _protect_human_lock_destination(raw_path)
     try:
         _uguard.atomic_write_text(
             raw_path,
@@ -1571,6 +1604,7 @@ def _atomic_json(path, value):
 def _directory_file_lock(directory, lock_id, label='重负载完工记录'):
     directory = Path(directory).expanduser()
     lock_path = directory / ('.' + _safe_state_id(lock_id) + '.lock')
+    _protect_human_lock_destination(lock_path)
     try:
         with _uguard.advisory_file_lock(
             lock_path,

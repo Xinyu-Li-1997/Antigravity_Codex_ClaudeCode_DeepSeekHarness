@@ -1447,6 +1447,8 @@ def _resolve_nearest_existing(
 class _BoundaryRoots:
     allowed: List[str]
     protected_state: set[str]
+    human_policy_dir: str = ""
+    policy_only: bool = False
 
     def __iter__(self):
         return iter(self.allowed)
@@ -1584,13 +1586,28 @@ def _collect_boundary_context(
         if resolved is not None:
             protected_state.add(_normalize_cross_env_lexical(str(resolved)))
     project_display = ", ".join(raw_projects)
-    return project_norm_keys, _BoundaryRoots(allowed_norm_keys, protected_state - {""}), allowed_resolved_keys, project_display, base_cwd
+    policy_dir = _normalize_cross_env_lexical(str(_core.human_locks_path().parent), from_shell=False)
+    return project_norm_keys, _BoundaryRoots(allowed_norm_keys, protected_state - {""}, policy_dir), allowed_resolved_keys, project_display, base_cwd
 
 
 _decode_ansi_c_quotes = _shell_lex.decode_ansi_c_quotes
 
 
 _unquote_shell_word = _shell_lex.unquote_shell_word
+
+
+def _touches_policy(key, policy_dir):
+    return bool(key and policy_dir and (_is_under_norm_key(key, policy_dir) or _is_under_norm_key(policy_dir, key)))
+
+
+def _policy_target(target, base_cwd, policy_dir, *, from_shell=True):
+    key = _normalize_cross_env_lexical(target, base_cwd, from_shell=from_shell)
+    if _touches_policy(key, policy_dir):
+        return True
+    physical = _resolve_nearest_existing(target, base_cwd, from_shell=from_shell)
+    return physical is not None and _touches_policy(
+        _normalize_cross_env_lexical(str(physical), from_shell=False), policy_dir,
+    )
 
 
 def _is_write_target_allowed(
@@ -1610,6 +1627,8 @@ def _is_write_target_allowed(
     )
     if not cleaned or cleaned.lower() in _NULL_SINKS:
         return True
+    if isinstance(allowed_norm_keys, _BoundaryRoots) and allowed_norm_keys.policy_only:
+        return not _policy_target(cleaned, base_cwd, allowed_norm_keys.human_policy_dir, from_shell=from_shell)
     expanded_check = _expand_host_vars(cleaned, base_cwd=base_cwd, from_shell=from_shell)
     if _has_unexpanded_dynamic_var(
         expanded_check, is_cmd_or_win=(wsl_distribution is not None)
@@ -1621,6 +1640,8 @@ def _is_write_target_allowed(
     if not lex_key:
         return True
     roots = allowed_norm_keys if isinstance(allowed_norm_keys, _BoundaryRoots) else _BoundaryRoots(allowed_norm_keys, set())
+    if _touches_policy(lex_key, roots.human_policy_dir):
+        return False
     if any(_is_under_norm_key(lex_key, rk) for rk in roots.protected_state):
         return False
     if not any(_is_under_norm_key(lex_key, rk) for rk in roots.allowed):
@@ -1638,6 +1659,8 @@ def _is_write_target_allowed(
             return False
     if resolved_p is not None and allowed_resolved_keys:
         res_key = _normalize_cross_env_lexical(str(resolved_p))
+        if _touches_policy(res_key, roots.human_policy_dir):
+            return False
         if any(_is_under_norm_key(res_key, rk) for rk in roots.protected_state):
             return False
         if not any(_is_under_norm_key(res_key, ark) for ark in allowed_resolved_keys):
@@ -5207,18 +5230,18 @@ def _native_readonly_kind(raw_kind: Any) -> bool:
     return low.startswith("readonly-") or low in _NATIVE_READONLY_KINDS
 
 
-def _native_readonly(args):
+def _native_readonly(args, predicate=_native_readonly_kind):
     if isinstance(args, dict):
         subagents = args.get("Subagents") if "Subagents" in args else args.get("subagents")
         if isinstance(subagents, list) and subagents:
             return all(
                 isinstance(item, dict)
-                and _native_readonly_kind(
+                and predicate(
                     item.get("TypeName") or item.get("typeName") or item.get("agent_type") or item.get("subagent_type")
                 )
                 for item in subagents
             )
-    return _native_readonly_kind(
+    return predicate(
         args.get("TypeName") or args.get("typeName") or args.get("agent_type") or args.get("subagent_type")
     )
 
@@ -7078,7 +7101,96 @@ def _native_boundary_response(hit, display, summary, sid, logs_dir, client):
     return _claude_permission(decision, reason)
 
 
+def _trusted_human_lock_command(command, base_cwd):
+    # Delegate a single managed CLI invocation to the dispatch-time checks.
+    # Other shell clauses, substitutions or explicit output destinations
+    # cannot inherit this exception.
+    if not command or any(c in command for c in ';&|<>$\n\r`'):
+        return False
+    tokens = [handoff_gate._strip_token_quotes(t) for t in handoff_gate._safe_split_clause_tokens(command)]
+    if not tokens:
+        return False
+    if re.fullmatch(r'(?:python[0-9.]*|py)(?:\.exe)?', tokens[0], re.I):
+        tokens = tokens[1:]
+        if tokens[:1] == ['-B']:
+            tokens = tokens[1:]
+        if tokens[:2] == ['-X', 'utf8']:
+            tokens = tokens[2:]
+    if len(tokens) < 2 or Path(tokens[0]).name != 'cae_harness.py':
+        return False
+    script = Path(base_cwd or '.') / tokens[0]
+    if script.absolute() != HOOKS_DIR.parent / 'skills' / 'cae-harness' / 'scripts' / 'cae_harness.py':
+        return False
+    if tokens[1] not in ('human-locks', 'audit', 'task', 'gate', 'batch', 'followup', 'status', 'trace', 'wait'):
+        return False
+    # argparse also accepts unambiguous long-option prefixes.
+    return not any(t.startswith('--') and any(flag.startswith(t.partition('=')[0])
+                   for flag in ('--output', '--output-md', '--plan-dir'))
+                   for t in tokens[2:])
+
+
 def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir):
+    native = client != 'antigravity'
+    args = raw_input if isinstance(raw_input, dict) else {}
+    cwd = boundary_payload.get('cwd')
+    try:
+        policy = _core.read_human_locks()
+        invalid = False
+    except (OSError, ValueError, RecursionError):
+        policy, invalid = None, True
+    reason = None
+    if invalid or policy:
+        command = _pre_tool_command(tool_name, args, native=native)
+        backend = 'agy' if client == 'antigravity' else client
+        is_delegation = _native_dispatch(tool_name, args) or tool_name in (
+            'followup_task', 'create_thread', 'send_message_to_thread', 'send_message_to_agent', 'send_message',
+        )
+        channel = _native_channel(tool_name) if is_delegation else 'cae_harness_headless'
+        if is_delegation:
+            managed_readers = ('readonly-reader', 'readonly-collaborator', 'readonly-auditor')
+            writable = tool_name in ('run_workflow', 'swarm') or not _native_readonly(args, managed_readers.__contains__)
+            reason = 'invalid_policy' if invalid else _core.human_lock_denial(policy, backend, channel, writable)
+            if not reason and _is_headless_subtask():
+                reason = _core.human_lock_denial(policy, backend, 'cae_harness_headless', writable)
+        elif invalid or policy['force_readonly'] or (
+            _is_headless_subtask() and ('cae_harness_headless' in policy['disabled_writable_channels']
+                                        or backend in policy['disabled_backends'])
+        ):
+            if tool_name in (*_NATIVE_WRITE_TOOLS, *FILE_MUTATION_TOOLS, 'apply_patch') or (
+                tool_name.lower() == 'write_stdin' and command
+            ):
+                reason = 'invalid_policy' if invalid else 'readonly_required'
+            elif tool_name in _SHELL_TOOLS or command:
+                if not _trusted_human_lock_command(command, cwd) and (
+                    'cae_harness.py' in command.lower() or handoff_gate._classify_run_command(command) != 'readonly_inspect'
+                    or _detect_readonly_subagent_command_mutation(command, cwd)
+                ):
+                    reason = 'invalid_policy' if invalid else 'readonly_required'
+            elif tool_name not in (
+                'Read', 'Grep', 'Glob', 'read_file', 'view_file', 'view_image', 'open_image',
+                'list_dir', 'list_directory', 'command_status', 'swarm_wait', 'wait_agent', 'wait',
+                'write_stdin', 'list_agents',
+            ):
+                reason = 'unverified_readonly_tool'
+    if reason:
+        msg = f'【user-guard 人工硬锁】已拒绝受限操作（{reason}）'
+        result = _claude_permission('deny', msg) if native else {'decision': 'deny', 'reason': msg}
+    else:
+        result = _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir)
+    if not invalid and not _is_headless_subtask() and (
+        policy or (state_dir / 'dispatch_plans' / 'human_lock_observations').is_dir()
+    ):
+        sid = payload.get('session_id') if native else payload.get('conversationId')
+        try:
+            note = _core.human_lock_observation(state_dir / 'dispatch_plans', sid, action='notify')
+            if note['notify']:
+                result['systemMessage'] = f"人工锁已变更，请查看 human-locks 并同步代次 {note['generation']}。"
+        except (OSError, ValueError, RecursionError) as exc:
+            result['systemMessage'] = f'无法登记人工锁变更提醒：{exc}'
+    return result
+
+
+def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir):
     """统一执行静态核验、会话事务和宿主响应转换。"""
     _sync_status_tunables()
     native = client != "antigravity"
@@ -7109,6 +7221,17 @@ def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, ra
     hits, summary = _check_tool_boundary(
         tool_name, display_tool, args, raw_input, command, boundary_payload, context, native=native,
     )
+    if hits or not context[0]:
+        policy_dir = roots.human_policy_dir or _normalize_cross_env_lexical(str(_core.human_locks_path().parent))
+        if not context[0] or (command and not (client == 'codex' or _is_headless_subtask())):
+            focused = ([policy_dir], _BoundaryRoots([], set(), policy_dir, True), [], display, base_cwd)
+            policy_hits, _ = _check_tool_boundary(
+                tool_name, display_tool, args, raw_input, command, boundary_payload, focused, native=native,
+            )
+        else:
+            policy_hits = []
+        if any(_policy_target(target, base_cwd, policy_dir) for _, target, _ in hits + policy_hits):
+            return respond("deny", "【user-guard 人工硬锁】策略目录仅限管理员在代理之外维护")
     if any(hit[1] == "<BARE_HEADLESS_CLI>" for hit in hits):
         return respond("deny", _BARE_HEADLESS_REASON)
     if hits and (_is_headless_subtask() or client == "codex"):
