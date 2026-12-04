@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""tests/test_v32_hardening_offline.py - v3.2+ 硬化批次专项离线回归测试（Batch 1–3）。"""
+"""tests/test_v32_hardening_offline.py - v3.2+ 硬化批次专项离线回归测试（Batch 1–4）。"""
 
 from __future__ import annotations
 
@@ -1017,6 +1017,24 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
         )
         self.assertIsNone(ok_res)
         self.assertTrue(json.loads(ledger.read_text(encoding="utf-8"))[0]["reported_to_user"])
+
+    def test_b4_verified_block_is_an_unsuccessful_delivery_in_stop_bill(self):
+        sid = "blocked-bill"
+        row = {"stream_id": "S1", "status": "blocked", "succeeded": False,
+               "blockage": {"reason": "missing_premise"}, "token_usage": {"total_tokens": 12}}
+        entry = {"run_id": "fixture-b4", "receipt_file": "block-fixture.json", "all_succeeded": False, "reported_to_user": False,
+                 "subcommand": "batch", "token_usage_summary": {"total_tokens": 12}, "streams": [row]}
+        self.assertIn("已阻断 / blocked / missing_premise", reply_repeat_guard._render_heavy_bill([entry]))
+        for number, (words, accepted) in enumerate((("全部成功", False), ("没有被阻断", False), ("已阻断", True))):
+            self._write_ledger(sid, [entry])
+            reply = f"S1 {words}，Token 汇总 12，回执 block-fixture.json"
+            answer = reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, f"t-{number}", reply, "block")
+            self.assertEqual(answer is None, accepted)
+        entry["streams"].append({**row, "stream_id": "S2", "status": "timeout", "token_usage": {"total_tokens": 3}})
+        entry["token_usage_summary"]["total_tokens"] = 15
+        self._write_ledger(sid, [entry])
+        wrong = "S1 已阻断 Token 12，S2 已阻断 Token 3，Token 汇总 15，回执 block-fixture.json"
+        self.assertIsNotNone(reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, "mixed", wrong, "block"))
 
     def test_b1_7a_multi_stream_swap_and_wrong_stream_token_blocked_while_valid_formats_pass(self) -> None:
         sid = "tok-truth-multi"
@@ -2331,6 +2349,180 @@ class TestV32Batch3GateContinuationOffline(unittest.TestCase):
                                           receipt=resumed_receipt, resume=receipt, **params)
         self.assertEqual(receipt["token_usage"]["total_tokens"], 47)
         self.assertEqual(resumed_receipt["token_usage"]["total_tokens"], 18)
+
+
+class TestV32Batch4BlockedOffline(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='v32-blocked-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ws = self.root / 'work'
+        self.ws.mkdir()
+        (self.ws / 'work.py').write_text('original', encoding='utf-8')
+        self.be = _make_backends()
+        self.be['codex']['config_home'] = str(self.root / 'backend')
+        patch = mock.patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': '1',
+                                             'CAE_DISABLE_OBSERVABILITY': '1'})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _run(self, mode, text, claim, *, edit=None, scope_failure=False):
+        calls = []
+        def backend(argv, cwd, *_args, **_kwargs):
+            calls.append(argv)
+            self.assertIsInstance(argv, list, 'unexpected verifier')
+            if edit:
+                edit(Path(cwd))
+            packet = json.loads(Path(argv[argv.index('--output-schema') + 1]).read_text(encoding='utf-8'))
+            self.assertEqual(packet['properties']['result']['anyOf'][0], HARNESS.TASK_JSON_SCHEMA)
+            Path(argv[argv.index('-o') + 1]).write_text(json.dumps({'result': claim}), encoding='utf-8')
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'type': 'turn.completed',
+                                                                    'usage': {'input_tokens': 7, 'output_tokens': 3}}), '')
+
+        common = ('--plan-dir', str(self.root / 'plans'), '--caller', 'codex')
+        engine = 'codex:gpt-6.2-sol'
+        if mode == 'gate':
+            argv = ('gate', *common, '--task', text, '--target', str(self.ws), '--worker', engine,
+                    '--tier', 'auto', '--max-rounds', '3', '--verify-cmd', 'verify-fixture', '--write-scope', 'work.py')
+        elif mode == 'task':
+            argv = ('task', *common, '--task', text, '--target', str(self.ws), '--engine', engine,
+                    '--kind', 'code', '--write-scope', 'work.py')
+        else:
+            spec = self.root / 'spec.json'
+            spec.write_text(json.dumps([{'engine': engine, 'kind': 'gate', 'target': str(self.ws),
+                                         'subtask': text, 'write_scope': ['work.py'], 'max_rounds': 3,
+                                         'verify_cmd': 'verify-fixture', 'tier': 'high'}]), encoding='utf-8')
+            argv = ('batch', *common, '--spec-file', str(spec))
+        output = io.StringIO()
+        snapshot = HARNESS_DISPATCH.snapshot_files
+        changes = HARNESS_DISPATCH._safe_changes_report
+
+        def take_snapshot(*args, **kwargs):
+            if scope_failure and calls:
+                raise OSError('scope check unavailable')
+            return snapshot(*args, **kwargs)
+
+        def check_changes(*args, **kwargs):
+            result = changes(*args, **kwargs)
+            if scope_failure and calls:
+                result.update(scope_verified=False, scope_error='scope check unavailable')
+            return result
+
+        with mock.patch.object(HARNESS_DISPATCH, '_args_backends', return_value=self.be), \
+             mock.patch.object(HARNESS_DISPATCH, '_prepare_execution'), \
+             mock.patch.object(HARNESS_DISPATCH, 'snapshot_files', side_effect=take_snapshot), \
+             mock.patch.object(HARNESS_DISPATCH, '_safe_changes_report', side_effect=check_changes), \
+             mock.patch.object(HARNESS_WORKTREE, 'should_use_isolated_worktree', return_value=(True, 'temp_copy')), \
+             mock.patch.object(HARNESS_ENGINES, 'run_process', side_effect=backend), \
+             mock.patch.object(HARNESS_DISPATCH, 'run_process', side_effect=AssertionError('verification launched')) as verifier, \
+             mock.patch('sys.stdout', output):
+            rc = getattr(HARNESS_DISPATCH, 'cmd_' + mode)(_parse_args(*argv))
+        verifier.assert_not_called()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((self.ws / 'work.py').read_text(encoding='utf-8'), 'original')
+        report = json.loads(output.getvalue())
+        return report, report['streams'][0] if mode == 'batch' else report
+
+    def test_blocked_gate_batch_and_task_receipts(self):
+        for mode, reason, item in [('gate', 'missing_premise', 'grid.dat'),
+                                   ('batch', 'insufficient_write_scope', 'other.py'),
+                                   ('task', 'missing_premise', 'grid.dat')]:
+            with self.subTest(mode=mode):
+                claim = {'status': 'blocked', 'reason': reason, 'items': [item], 'evidence': 'required by the task'}
+                report, stream = self._run(mode, '必需输入: grid.dat\n必须修改: other.py', claim,
+                                           edit=lambda root: (root / 'work.py').write_text('partial', encoding='utf-8'))
+                self.assertEqual(stream['status'], 'blocked', stream)
+                self.assertFalse(stream['succeeded'])
+                self.assertTrue(stream['scope_verified'])
+                self.assertFalse(stream['isolated_worktree_committed'])
+                self.assertEqual(stream['blockage']['reason'], reason)
+                self.assertEqual(stream['blockage']['evidence'][0]['item'], item)
+                self.assertEqual(report['token_usage_summary']['total_tokens'], 10)
+                if mode == 'batch':
+                    self.assertEqual(report['status'], 'blocked')
+                    self.assertEqual((report['delivery_outcome'], report['failed_count'], report['blocked_count']),
+                                     ('failed', 1, 1))
+                if mode != 'task':
+                    self.assertEqual(stream['rounds_used'], 1)
+                    self.assertFalse(stream.get('verification_executed', False))
+                reconciliation = HARNESS_RECONCILE.build_reconciliation_report(self.ws, payload=report)
+                self.assertEqual(reconciliation['blocked_count'], 1)
+                self.assertEqual(reconciliation['delivery_outcome'], 'failed')
+                self.assertIn('已阻断', HARNESS_RECONCILE.render_reconciliation_markdown(reconciliation))
+
+    def test_missing_input_requires_original_absence_and_scope_check_has_priority(self):
+        task = '必需输入: grid.dat\n必需输入: work.py'
+        for mode in ('gate', 'batch', 'task'):
+            with self.subTest(mode=mode, issue='deleted input'):
+                _, stream = self._run(mode, task, {'status': 'blocked', 'reason': 'missing_premise',
+                                                   'items': ['work.py'], 'evidence': 'now absent'},
+                                      edit=lambda root: (root / 'work.py').unlink())
+                self.assertEqual(stream['status'], 'invalid_output', stream)
+            with self.subTest(mode=mode, issue='outside scope'):
+                _, stream = self._run(mode, task, {'status': 'blocked', 'reason': 'missing_premise',
+                                                   'items': ['grid.dat'], 'evidence': 'absent'},
+                                      edit=lambda root: (root / 'other.py').write_text('outside', encoding='utf-8'))
+                self.assertEqual(stream['status'], 'scope_violation', stream)
+                self.assertFalse((self.ws / 'other.py').exists())
+            with self.subTest(mode=mode, issue='unverified scope'):
+                _, stream = self._run(mode, task, {'status': 'blocked', 'reason': 'missing_premise',
+                                                   'items': ['grid.dat'], 'evidence': 'absent'}, scope_failure=True)
+                self.assertEqual(stream['status'], 'failed', stream)
+                self.assertNotIn('blockage', stream)
+
+    def test_mixed_batch_keeps_blocked_rows_unsuccessful(self):
+        receipt = {'status': 'partial', 'delivery_outcome': 'partial', 'failed_count': 1, 'succeeded_count': 1,
+                   'streams': [{'stream_id': 'S1', 'status': 'ok', 'succeeded': True},
+                               {'stream_id': 'S2', 'status': 'blocked', 'succeeded': False}]}
+        report = HARNESS_RECONCILE.build_reconciliation_report(self.ws, payload=receipt)
+        self.assertEqual((report['delivery_outcome'], report['blocked_count'], report['succeeded_count']),
+                         ('partial', 1, 1))
+        receipt.update(delivery_outcome='ok', failed_count=0, succeeded_count=2, all_failed=False)
+        receipt['streams'][1]['succeeded'] = True
+        report = HARNESS_RECONCILE.build_reconciliation_report(self.ws, payload=receipt)
+        self.assertEqual((report['delivery_outcome'], report['blocked_count'], report['succeeded_count']),
+                         ('partial', 1, 1))
+
+    def test_contract_is_bound_to_real_requirements_and_verified_state(self):
+        (self.ws / 'src').mkdir()
+        nested_grant = HARNESS_ENGINES._block_contract(
+            'required write: src\nrequired write: ../outside.py\nrequired write: ../work/work.py',
+            self.ws, ['src/file.py', 'work.py'], False,
+        )
+        self.assertEqual(nested_grant, {('insufficient_write_scope', '../outside.py'): 'required_write_outside_target'})
+        task = ('must edit work.py\nrequired input: a.dat\nrequired input: ../outside\n'
+                '必需环境变量: SOLVER_INPUT\nrequired write: src/new.py\n'
+                '```text\nrequired input: example.dat\n```\n> required input: quoted.dat')
+        contract = HARNESS_ENGINES._block_contract(task, self.ws, ['work.py'], False)
+        self.assertEqual(set(contract), {('insufficient_write_scope', 'src/new.py'),
+                                         ('missing_premise', 'a.dat'), ('missing_premise', 'env:SOLVER_INPUT')})
+        claim = {'status': 'blocked', 'reason': 'missing_premise', 'items': ['env:SOLVER_INPUT'], 'evidence': 'unset'}
+        proof = HARNESS_ENGINES._verify_blocked_claim(claim, contract, [self.ws], {}, False)
+        self.assertEqual(proof['evidence'][0]['fact'], 'required_environment_unset')
+        for env, interop in (({'SOLVER_INPUT': 'provided'}, False), ({}, True)):
+            with self.assertRaises(HARNESS.OutputParseError):
+                HARNESS_ENGINES._verify_blocked_claim(claim, contract, [self.ws], env, interop)
+        (self.ws / 'a.dat').touch()
+        for items in (['a.dat'], ['random.dat'], ['../outside'], ['work.py']):
+            with self.assertRaises(HARNESS.OutputParseError):
+                HARNESS_ENGINES._verify_blocked_claim({**claim, 'items': items}, contract, [self.ws], {}, False)
+
+    def test_protocol_preserves_old_success_and_rejects_invalid_claims(self):
+        schema = HARNESS.TASK_JSON_SCHEMA
+        claim = {'status': 'blocked', 'reason': 'missing_premise', 'items': ['a.dat'], 'evidence': 'absent'}
+        parse = HARNESS_ENGINES._extract_json_object
+        for body in (_TASK_OK, {'result': _TASK_OK}):
+            self.assertEqual(parse(json.dumps(body), schema), _TASK_OK)
+        for outer in (claim, {'result': claim}, {'type': 'result', 'structured_output': {'result': claim}},
+                      {'type': 'final', 'reason': {'kind': 'completed'}, 'text': json.dumps({'result': claim})}):
+            with self.assertRaises(HARNESS_ENGINES._BlockedClaim):
+                parse(json.dumps(outer), schema)
+        for invalid in ({**claim, 'reason': 'hard_problem'}, {**claim, 'evidence': ' '},
+                        {**claim, 'items': []}, {**claim, 'extra': True}, {**claim, **_TASK_OK}):
+            with self.assertRaises(HARNESS.OutputParseError) as caught:
+                parse(json.dumps(invalid), schema)
+            self.assertNotIsInstance(caught.exception, HARNESS_ENGINES._BlockedClaim)
 
 
 if __name__ == "__main__":

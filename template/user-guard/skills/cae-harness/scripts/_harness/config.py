@@ -128,6 +128,23 @@ TASK_JSON_SCHEMA = {
     'required': ['summary', 'content', 'evidence', 'unverified'], 'additionalProperties': False,
 }
 
+# A nested choice keeps the root object closed on strict structured-output
+# backends. Both the legacy success object and its four required keys survive.
+BLOCKED_JSON_SCHEMA = {
+    'type': 'object', 'additionalProperties': False,
+    'properties': {
+        'status': {'type': 'string', 'enum': ['blocked']},
+        'reason': {'type': 'string', 'enum': ['missing_premise', 'insufficient_write_scope']},
+        'items': {'type': 'array', 'items': {'type': 'string'}},
+        'evidence': {'type': 'string'},
+    },
+    'required': ['status', 'reason', 'items', 'evidence'],
+}
+TASK_OUTCOME_SCHEMA = {
+    'type': 'object', 'additionalProperties': False, 'required': ['result'],
+    'properties': {'result': {'anyOf': [TASK_JSON_SCHEMA, BLOCKED_JSON_SCHEMA]}},
+}
+
 
 _CANCELLED = threading.Event()
 

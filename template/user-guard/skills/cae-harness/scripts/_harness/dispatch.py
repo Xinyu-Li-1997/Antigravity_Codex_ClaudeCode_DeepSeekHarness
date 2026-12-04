@@ -117,6 +117,7 @@ from .config import (
     resolve_caller,
 )
 from .engines import (
+    _block_contract,
     _TARGET_METRICS_MAX_FILES,
     _audit_engines,
     _audit_estimate,
@@ -450,6 +451,10 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
         after_worker = checked_snapshot('post_worker', number)
         if after_worker is None:
             entry.update(scope_verified=False, scope_status='failed', **scope_failure)
+            if status == 'blocked':
+                entry['status'] = status = 'failed'
+                entry.pop('blockage', None)
+                entry['error'] = scope_failure['scope_error']
             history.append(entry)
             break
         round_changes = changed_files(before_worker, after_worker)
@@ -461,6 +466,9 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
         if round_violations:
             status = 'scope_violation'
             entry.update(status=status, scope_violations=round_violations)
+            if 'blockage' in entry:
+                entry.pop('blockage')
+                entry['error'] = '工作代理写入越界'
             worker_ok = False
         if worker_ok:
             try:
@@ -517,12 +525,16 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
                    if history and k in history[-1]} if status == 'quota_exhausted' else {}
     scope_error = {'error': scope_failure['scope_error'], **scope_failure} if scope_failure else {}
     if scope_failure and status not in ('quota_exhausted', 'cancelled', 'timeout', 'scope_violation'):
+        if history and history[-1].get('status') == 'blocked':
+            history[-1].update(status='failed', scope_verified=False, error=scope_failure['scope_error'])
+            history[-1].pop('blockage', None)
         status = 'failed'
     extra_verify_viols = (
         {'verification_scope_violations': sorted(verification_scope_violations)}
         if verification_scope_violations else {}
     )
     timeout_details = {}
+    blockage = history[-1].get('blockage') if status == 'blocked' and history else None
     if status == 'timeout' and history:
         timeout_details = {k: history[-1][k] for k in (
             'timeout_kind', 'timeout_sec', 'hard_timeout_sec', 'stall_timeout_sec', 'idle_sec',
@@ -535,7 +547,8 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             'scope_violations': sorted(violations), 'scope_check': 'unverified' if scope_failure else scope_check_label,
             'scope_verified': not scope_failure,
             'scope_notice': '需使用独立任务目录，快照无法区分并发写入来源。验收命令产物单独记录，非白名单越界写按 scope_violation 拦截。',
-             **extra_verify_viols, **extra_quota, **scope_error, **timeout_details}
+             **extra_verify_viols, **extra_quota, **scope_error, **timeout_details,
+             **({'blockage': blockage} if blockage else {})}
 
 
 def _args_backends(args, *, refresh_model_cache=None):
@@ -874,6 +887,7 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
                   negative_scope_files=None, observer=None, stream_id='S1'):
     receipts = []
     history = []
+    block_contract = _block_contract(text, logical_target_dir or root, scopes, False, negative_scope_files or ())
     current = profile
     prefix, _ = _engine_parts(engine)
     retry_on_failure = (args.tier == 'auto' and profile['tier'] not in ('max', 'ultra')
@@ -914,6 +928,8 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
             entry['escalation_blocked_reason'] = escalation_blocked_reason
         receipts.append(entry)
         extra_kw = {'ref_files': ref_files} if ref_files else {}
+        if block_contract:
+            extra_kw['block_contract'] = block_contract
         if worker_extra_env is not None:
             extra_kw['extra_env'] = worker_extra_env
         if logical_target_dir is not None:
@@ -1728,6 +1744,9 @@ def cmd_task(args):
         prompt = _task_prompt(args.kind, caller, exec_target, readonly, scopes, text, boundary)
         res_obj, err_obj, st_val, inv_obj = {}, {}, 'ok', {}
         call_extra_kw = dict(extra_ref_kw)
+        block_contract = _block_contract(text, logical_root or exec_root, scopes, readonly, negative)
+        if block_contract:
+            call_extra_kw['block_contract'] = block_contract
         if wt_env is not None:
             call_extra_kw['extra_env'] = wt_env
         if logical_root is not None:
@@ -1806,7 +1825,7 @@ def cmd_task(args):
                 payload['isolated_worktree'] = True
                 payload['isolated_worktree_mode'] = wt.mode
                 payload['quota_status'] = backends.get(prefix, {}).get('quota_status', payload['quota_status'])
-                if not scope.get('scope_verified', True) and status == 'ok':
+                if not scope.get('scope_verified', True) and status in ('ok', 'blocked'):
                     status = 'failed'
                     error.setdefault('error', scope.get('scope_error') or '工作区快照核对失败')
                 elif scope['scope_violations']:
@@ -1909,7 +1928,7 @@ def cmd_task(args):
                 scope['changed_files'] = []
                 scope['scope_check'] = 'external_concurrent_drift'
             payload['quota_status'] = backends.get(prefix, {}).get('quota_status', payload['quota_status'])
-            if not scope.get('scope_verified', True) and status == 'ok':
+            if not scope.get('scope_verified', True) and status in ('ok', 'blocked'):
                 status = 'failed'
                 error.setdefault('error', scope.get('scope_error') or '工作区快照核对失败')
             elif scope['scope_violations']:
@@ -1924,6 +1943,8 @@ def cmd_task(args):
             'S1', status,
             stalled=bool(invocation.get('stalled') or error.get('timeout_kind') == 'stall_no_progress'),
         )
+    if status != 'blocked' and error.pop('blockage', None) is not None:
+        error['error'] = scope.get('scope_error') or '工作区写入范围核验未通过'
     return _dispatch_print(args, {'status': status, **payload, 'invocation': invocation, 'result': result, **error, **scope})
 
 
@@ -2584,6 +2605,7 @@ def record_heavy_completion_for_stop_hook(args, payload):
                               ),
                               'engine': stream.get('engine') or payload.get('engine'),
                               'model': stream.get('model') or payload.get('model'),
+                              **({'blockage': stream['blockage']} if stream.get('status') == 'blocked' and stream.get('blockage') else {}),
                               'succeeded': stream.get('succeeded', stream.get('status') == 'ok'),
                               'status': stream.get('status') or ('ok' if stream.get('succeeded', payload.get('status') == 'ok') else 'failed'), 'elapsed_sec': stream.get('elapsed_sec'),
                               'token_usage': stream.get('token_usage') or stream.get('invocation', {}).get('token_usage')
@@ -4251,6 +4273,10 @@ def cmd_batch(args):
                     ) if wt is not None else target
                     verify_env_base = wt.tool_env if wt is not None else None
                     batch_invoke_extra = dict(extra_ref_kw)
+                    block_contract = _block_contract(stream.get('subtask', '') + '\n' + contract, root,
+                                                     scopes, readonly, negative)
+                    if block_contract:
+                        batch_invoke_extra['block_contract'] = block_contract
                     if wt is not None:
                         result['isolated_worktree'] = True
                         result['isolated_worktree_mode'] = wt.mode
@@ -4562,11 +4588,13 @@ def cmd_batch(args):
                                 'provider_session_id': round_inv_snapshot.get('provider_session_id') if isinstance(round_inv_snapshot, dict) else None,
                                 'token_usage': round_inv_snapshot.get('token_usage') if isinstance(round_inv_snapshot, dict) else None,
                                 'invocation': round_inv_snapshot,
-                                 'scope_verified': result.get('scope_verified'),
-                                 'scope_violations': list(result.get('scope_violations') or []),
+                                'scope_verified': result.get('scope_verified'),
+                                'scope_violations': list(result.get('scope_violations') or []),
                                 'worker_changed_files': list(round_worker_changed),
                             }
                             if round_exc is not None:
+                                if result['status'] == 'blocked' and getattr(round_exc, 'details', {}).get('blockage'):
+                                    round_meta['blockage'] = round_exc.details['blockage']
                                 if stream_max_rounds > 1 or stream.get('verify_cmd'):
                                     round_history.append({
                                         **round_meta,
@@ -4809,9 +4837,12 @@ def cmd_batch(args):
         except Exception as exc:
             status = getattr(exc, 'status', 'failed')
             details = getattr(exc, 'details', {})
-            if result['status'] != 'scope_violation':
+            if result['status'] != 'scope_violation' and not (status == 'blocked' and result.get('scope_verified') is False):
                 result['status'] = status
             result.update(error=str(exc), **details)
+            if status == 'blocked' and result['status'] != 'blocked':
+                result.pop('blockage', None)
+                result['error'] = result.get('scope_error') or '工作区写入范围核验未通过'
             if result.get('isolated_worktree') and result.get('isolated_worktree_committed') is not True:
                 rb_failed = (
                     details.get('rollback_ok') is False
@@ -4958,6 +4989,7 @@ def cmd_batch(args):
     total_headless_streams = len(results)
     succeeded_count = sum(1 for s in results if s.get('succeeded'))
     failed_count = total_headless_streams - succeeded_count
+    blocked_count = sum(s.get('status') == 'blocked' for s in results)
     all_failed = bool(total_headless_streams > 0 and succeeded_count == 0)
     if total_headless_streams > 0 and succeeded_count == total_headless_streams:
         delivery_outcome = 'ok'
@@ -4966,11 +4998,14 @@ def cmd_batch(args):
     else:
         delivery_outcome = 'partial'
     batch_final_status = 'ok' if all(s['succeeded'] for s in results) else 'partial'
+    if results and blocked_count == total_headless_streams:
+        batch_final_status = 'blocked'
     out_payload = {
         'status': batch_final_status,
         'delivery_outcome': delivery_outcome,
         'succeeded_count': succeeded_count,
         'failed_count': failed_count,
+        'blocked_count': blocked_count,
         'total_headless_streams': total_headless_streams,
         'all_failed': all_failed,
         'streams': results,
@@ -5145,9 +5180,10 @@ def cmd_followup(args):
         matched = [s for s in ticket['streams'] if _followup_stream_matches(s)]
         if not matched:
             raise HarnessError('续接目标、引擎、模型、隔离模式、参考文件、行段范围、读写范围或超时与获批票据不一致', 'ticket_invalid')
+    followup_text = _task_text(args)
     prompt = ('续接原会话，保持其工作目录和输入范围。' +
               ('仅作只读核对。' if readonly else f'允许写入范围 {scopes}。') +
-              '\n' + _task_text(args) + '\n按给定 JSON Schema 返回结果。')
+              '\n' + followup_text + '\n按给定 JSON Schema 返回结果。')
     prev_status = str(previous.get('status') or source.get('status') or '').strip().lower()
     was_timeout = prev_status == 'timeout' or bool(salvage)
     explicit_effort = str(getattr(args, 'effort', '') or getattr(args, 'tier', '') or '').strip().lower()
@@ -5187,6 +5223,9 @@ def cmd_followup(args):
     state = args.plan_dir or (str(_unredact_local_path(raw_session_plan_dir)) if raw_session_plan_dir else '')
     default_agent = 'readonly-auditor' if followup_kind == 'audit' else 'readonly-collaborator'
     extra_followup_kw = {}
+    block_contract = _block_contract(followup_text, root, scopes, readonly)
+    if block_contract and followup_schema == TASK_JSON_SCHEMA:
+        extra_followup_kw['block_contract'] = block_contract
     if prev_line_ranges:
         extra_followup_kw['file_line_ranges'] = prev_line_ranges
     if followup_ref_files:
@@ -5239,6 +5278,8 @@ def cmd_followup(args):
             scope.setdefault('scope_error', '已声明暂存只读工作区但缺少 staged_scope 核验报告')
         if scope['scope_violations'] or not scope['scope_verified']:
             payload['status'] = 'scope_violation' if scope['scope_violations'] else 'failed'
+            if payload.pop('blockage', None) is not None:
+                payload['error'] = scope.get('scope_error') or '工作区写入范围核验未通过'
         followup_final_status = payload.get('status', 'failed')
     finally:
         followup_obs.mark_stream_finished(
@@ -5399,8 +5440,8 @@ def build_arg_parser():
         )
     for command in (gate, task, followup):
         group = command.add_mutually_exclusive_group(required=True)
-        group.add_argument('--task')
-        group.add_argument('--task-file')
+        group.add_argument('--task', help='任务正文。可逐行声明“必需输入: 相对路径”“必须修改: 相对路径”或“必需环境变量: 名称”；含空格的路径加引号。')
+        group.add_argument('--task-file', help='从 UTF-8 文件读取相同格式的任务正文')
     for command in (gate, task):
         command.add_argument('--write-scope', action='append', default=[])
         command.add_argument('--max-rounds', type=_positive_arg, default=default_rounds)

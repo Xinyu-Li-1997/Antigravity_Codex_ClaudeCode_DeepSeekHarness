@@ -53,6 +53,7 @@ from .catalog import (
 )
 from .config import (
     AUDIT_JSON_SCHEMA,
+    BLOCKED_JSON_SCHEMA,
     HarnessError,
     IGNORED_DIRS,
     ISOLATION_CHOICES,
@@ -61,6 +62,7 @@ from .config import (
     SOURCE_EXTENSIONS,
     STAGED_PROMPT_SUFFIX,
     TASK_JSON_SCHEMA,
+    TASK_OUTCOME_SCHEMA,
     _AGENT_INSTRUCTION_FILENAMES,
     _CANCELLED,
     _CHILD_SCRUB_SESSION_ENV_VARS,
@@ -565,7 +567,103 @@ def _extract_errors_text(value):
     return '; '.join(parts)
 
 
-def _check_output_status(parsed):
+def _missing_input(root, item):
+    path = Path(root) / item
+    try:
+        if _has_unsafe_ancestor_or_link(path):
+            return False
+        path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _block_contract(task, root, scopes, readonly, negative=()):
+    """Bind evidence to explicit requirements before the first worker can edit."""
+    facts = {}
+    root = Path(root).resolve()
+    fold = os.name == 'nt' or root.as_posix().startswith('/mnt/')
+    fence = ''
+    for line in task.splitlines():
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})', line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = ''
+            continue
+        if fence:
+            continue
+        match = re.fullmatch(
+            r'(?:请)?(必需输入|(?:必须)?读取|(?:必须)?修改|修复|必需环境变量|required input|required write|'
+            r'required env|(?:must )?edit|(?:must )?read|fix|update)(?:\s*[:：]\s*|\s+|(?=[`"\']))(.+?)\s*', line, re.I,
+        )
+        if not match:
+            continue
+        role, item = match[1].lower(), match[2].removesuffix('。')
+        if not item:
+            continue
+        if item[0] in ('"', "'", '`') and item[-1] == item[0]:
+            if item.count(item[0]) != 2:
+                continue
+            item = item[1:-1]
+        elif any(c.isspace() for c in item):
+            continue
+        if role in ('required env', '必需环境变量'):
+            if re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', item):
+                facts['missing_premise', 'env:' + item] = 'required_environment_unset'
+            continue
+        if not item or any(c in item for c in '*?[]<>"|\x00') or len(item) > 512:
+            continue
+        spelling = item.replace('\\', '/')
+        drive, tail = ntpath.splitdrive(spelling)
+        if ':' in tail or spelling.endswith('/') or spelling.startswith('//') or (drive and os.name != 'nt'):
+            continue
+        if drive and not ntpath.isabs(spelling):
+            continue
+        path = Path(os.path.abspath(root / spelling))
+        write = role in ('必须修改', '修改', '修复', 'required write', 'must edit', 'edit', 'fix', 'update')
+        if not path.is_relative_to(root):
+            if write:
+                facts['insufficient_write_scope', item] = 'required_write_outside_target'
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == '.' or _has_unsafe_ancestor_or_link(path):
+            continue
+        if write:
+            # Naming a directory does not prove that a narrower grant for a
+            # file inside it prevents the requested edit.
+            if not path.is_dir() and (
+                readonly or (scopes and not _scope_matches(rel, scopes, fold)) or _scope_matches(rel, negative, fold)
+            ):
+                facts['insufficient_write_scope', item] = 'required_write_not_authorized'
+        elif _missing_input(root, rel):
+            facts['missing_premise', rel] = 'required_input_absent'
+    return facts
+
+
+def _verify_blocked_claim(claim, contract, roots, env, interop):
+    reason = claim['reason']
+    evidence = []
+    for item in claim['items']:
+        fact = (contract or {}).get((reason, item))
+        if fact == 'required_input_absent' and not all(_missing_input(root, item) for root in roots):
+            fact = None
+        if fact == 'required_environment_unset' and (interop or item[4:] in env):
+            fact = None
+        if not fact:
+            raise OutputParseError('阻断声明缺少可复核的任务要求或与实际状态不符', unverified_block_item=item)
+        evidence.append({'item': item, 'fact': fact})
+    return {'reason': reason, 'items': claim['items'], 'reported_evidence': claim['evidence'], 'evidence': evidence}
+
+
+class _BlockedClaim(OutputParseError):
+    """A protocol claim remains invalid until the caller's requirements prove it."""
+
+
+def _check_output_status(parsed, *, task_result=False):
     """只解释协议错误，不把工具读出的额度说明或中间工具调用异常当作后端终止错误。"""
     if parsed.get('event', parsed.get('type')) in ('tool_call', 'tool_result'):
         return
@@ -577,6 +675,20 @@ def _check_output_status(parsed):
     if finished_reason in ('interrupted', 'cancelled', 'canceled'):
         raise HarnessError('后端执行被中断', 'cancelled', finished_reason=finished_reason)
     status = str(parsed.get('status', '')).lower()
+    if status == 'blocked':
+        if not task_result:
+            raise OutputParseError('该协议位置不接受 blocked 回执', invalid_blockage=True)
+        try:
+            _validate_schema(parsed, BLOCKED_JSON_SCHEMA)
+        except OutputParseError as exc:
+            exc.details['invalid_blockage'] = True
+            raise
+        items = parsed['items']
+        if (not 1 <= len(items) <= 64 or len(set(items)) != len(items)
+                or any(not item.strip() or len(item) > 512 for item in items)
+                or not parsed['evidence'].strip() or len(parsed['evidence']) > 2000):
+            raise OutputParseError('阻断项或举证无效', invalid_blockage=True)
+        raise _BlockedClaim('任务阻断声明待复核', claim=parsed)
     if status == 'timeout':
         raise HarnessError('后端返回超时回执', 'timeout', backend_status=status)
     if status in ('cancelled', 'canceled', 'interrupted'):
@@ -1016,7 +1128,7 @@ def _extract_json_object(raw_text, schema=None, *, strict=False):
     for _ in range(8):
         if not isinstance(parsed, dict):
             raise OutputParseError('最终回执必须为对象')
-        _check_output_status(parsed)
+        _check_output_status(parsed, task_result=schema == TASK_JSON_SCHEMA)
         if all(key in parsed for key in schema['required']):
             _validate_schema(parsed, schema)
             if not parsed['summary'].strip():
@@ -1027,6 +1139,8 @@ def _extract_json_object(raw_text, schema=None, *, strict=False):
                 if finding['line_end'] < finding['line_start']:
                     raise OutputParseError('发现项的行号范围倒置')
             return parsed
+        if parsed.get('event', parsed.get('type')) in ('tool_call', 'tool_result'):
+            raise OutputParseError('中间工具事件不能充当最终回执')
         next_value = None
         for key in ('structured_output', 'result', 'response', 'output', 'text', 'content'):
             if key in parsed and isinstance(parsed[key], (dict, str)):
@@ -3084,7 +3198,7 @@ _TERMINAL_ERROR_SUBTYPES = frozenset({
 
 _TERMINAL_ERROR_STATUSES = frozenset({
     'failed', 'error', 'cancelled', 'canceled', 'interrupted', 'timeout',
-    'partial', 'incomplete', 'invalid',
+    'partial', 'incomplete', 'invalid', 'blocked',
 })
 
 
@@ -3122,7 +3236,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                   ephemeral=False, plan_dir=None, resume=None, write_scope=(), file_line_ranges=None, caller=None,
                   ref_files=None, extra_env=None, logical_target_dir=None, soft_timeout_wrapup=None,
                   observer=None, stream_id='S1', stall_timeout_sec=None, round_num=1,
-                  gate_resume=False, gate_references=None):
+                  gate_resume=False, gate_references=None, block_contract=None):
     wall_start = time.monotonic()
     wall_deadline = wall_start + timeout_sec
     hd = _headless_tunables()
@@ -3238,8 +3352,13 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             temp_path = cleanup.enter_context(_managed_temp_dir(fixed_path=fixed_temp))
         else:
             temp_path = cleanup.enter_context(_managed_temp_dir(prefix='cae-harness-', dir=temp_parent))
+        wire_schema = TASK_OUTCOME_SCHEMA if block_contract and schema == TASK_JSON_SCHEMA else schema
+        if wire_schema is TASK_OUTCOME_SCHEMA:
+            prompt += ('\n返回 result 对象。完成时填写正文、证据和未验证事项。'
+                       '只有明确必需的输入缺失或必改文件不在写范围时，才可返回 status=blocked、reason、'
+                       'items（逐项填写项目相对路径或 env:变量名）和 evidence（具体事实，不含环境变量值）。')
         schema_file = temp_path / 'schema.json'
-        schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding='utf-8')
+        schema_file.write_text(json.dumps(wire_schema, ensure_ascii=False), encoding='utf-8')
         output_file = temp_path / 'result.json'
         env = os.environ.copy()
         if isinstance(extra_env, dict):
@@ -3305,7 +3424,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             if wrapup:
                 receipt['wrapup_effort'] = turn_effort
             built = driver.build_turn_command(
-                binary=binary, info=info, model=model, profile=profile, schema=schema,
+                binary=binary, info=info, model=model, profile=profile, schema=wire_schema,
                 schema_file=schema_file, turn_output_file=turn_output_file, temp_path=temp_path,
                 exec_dir=exec_dir, home=home, translate=translate, readonly=readonly,
                 exec_prompt=exec_prompt, session_id=session_id, claude_id=claude_id,
@@ -3437,6 +3556,12 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             raw = raw_file or result.stdout
             try:
                 parsed = _extract_json_object(raw, schema)
+            except _BlockedClaim as exc:
+                blockage = _verify_blocked_claim(exc.details['claim'], block_contract,
+                                                (recorded_target_dir, target_dir), env, interop)
+                driver.extract_actual_model(events, receipt)
+                _mark_quota_success(prefix, info, batch)
+                raise HarnessError('任务必需条件已核实，当前流已阻断', 'blocked', blockage=blockage) from exc
             except HarnessError as exc:
                 if exc.status == 'quota_exhausted':
                     detail = str(exc.details.get('error') or raw)[-1000:]
@@ -3482,6 +3607,13 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                             _check_output_status(raw_obj)
                         except HarnessError:
                             return None
+                        try:
+                            _extract_json_object(raw, schema, strict=True)
+                        except _BlockedClaim:
+                            return None
+                        except HarnessError as exc:
+                            if exc.details.get('invalid_blockage'):
+                                return None
             candidates = []
             for e in reversed(events):
                 if not isinstance(e, dict):
@@ -3496,6 +3628,15 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 ):
                     return None
                 if ev_type in ('result', 'final') or kind in ('result', 'final'):
+                    try:
+                        _extract_json_object(json.dumps(e), schema, strict=True)
+                    except _BlockedClaim:
+                        return None
+                    except HarnessError as exc:
+                        if exc.details.get('invalid_blockage'):
+                            return None
+                    except (ValueError, RecursionError):
+                        pass
                     if e.get('type') == 'final' and not (
                         isinstance(e.get('reason'), dict)
                         and str(e['reason'].get('kind') or '').strip().lower() == 'completed'
@@ -3553,8 +3694,15 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             for candidate in itertools.chain(primary, candidates):
                 if not candidate:
                     continue
-                with contextlib.suppress(ValueError, HarnessError, RecursionError):
+                try:
                     return _extract_json_object(candidate, schema, strict=True)
+                except _BlockedClaim:
+                    return None
+                except HarnessError as exc:
+                    if exc.details.get('invalid_blockage'):
+                        return None
+                except (ValueError, RecursionError):
+                    continue
             return None
 
         try:

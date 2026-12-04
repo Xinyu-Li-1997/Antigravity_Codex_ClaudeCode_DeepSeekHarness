@@ -626,6 +626,14 @@ def _extract_payload_delivery_summary(payload, stream_rows, *, is_gate_history=F
         fail_cnt = raw_fail if (type(raw_fail) is int and raw_fail >= 0) else sum(1 for r in stream_rows if not r['succeeded'])
         total_cnt = raw_total if (type(raw_total) is int and raw_total >= 0) else (succ_cnt + fail_cnt)
         raw_outcome = str(payload.get('delivery_outcome') or '').strip().lower()
+        # A blocked row cannot be credited by a contradictory summary.
+        has_blocked = any(row['status'] == 'blocked' for row in stream_rows)
+        if has_blocked:
+            total_cnt = max(total_cnt, len(stream_rows))
+            fail_cnt = max(fail_cnt, sum(not row['succeeded'] for row in stream_rows))
+            total_cnt = max(total_cnt, fail_cnt)
+            succ_cnt = min(succ_cnt, total_cnt - fail_cnt)
+            raw_outcome = 'partial' if succ_cnt else 'failed'
         if raw_outcome not in ('ok', 'partial', 'failed'):
             if payload.get('all_failed') is True:
                 raw_outcome = 'failed'
@@ -642,6 +650,8 @@ def _extract_payload_delivery_summary(payload, stream_rows, *, is_gate_history=F
             if isinstance(payload.get('all_failed'), bool)
             else (raw_outcome == 'failed' or (succ_cnt == 0 and fail_cnt > 0))
         )
+        if has_blocked:
+            all_failed = raw_outcome == 'failed'
         return {
             'source': 'payload_deterministic_summary',
             'delivery_outcome': raw_outcome,
@@ -964,6 +974,8 @@ def build_reconciliation_report(
                 )
                 row_scope_verified = not _entry_host_unverified(st) and not (_entry_host_unverified(payload) if st is payload else False)
                 row_scope_viols = list(st.get('scope_violations') or ())
+            if row_status == 'blocked':
+                row_succeeded = False
             row_kind = str(st.get('kind') or t_stream.get('kind') or (payload.get('kind') if st is payload else '') or '').strip().lower()
             row_verify_cmd = str(
                 st.get('verify_cmd') or inv.get('verify_cmd') or t_stream.get('verify_cmd')
@@ -990,6 +1002,7 @@ def build_reconciliation_report(
                 'engine': row_engine,
                 'model': str(st.get('model') or payload.get('model') or ''),
                 'status': row_status,
+                **({'blockage': st['blockage']} if row_status == 'blocked' and st.get('blockage') else {}),
                 'succeeded': row_succeeded,
                 'planned_count': len(planned),
                 'delivered_count': len(set(planned) & set(delivered)) if planned else len(delivered),
@@ -1014,6 +1027,8 @@ def build_reconciliation_report(
     delivery_summary = _extract_payload_delivery_summary(
         payload, stream_rows, is_gate_history=is_gate_history, gate_final_ok=gate_final_ok,
     )
+    blocked_count = (int(payload.get('status') == 'blocked') if is_gate_history
+                     else sum(row['status'] == 'blocked' for row in stream_rows))
 
     # 4. 确定性结构逻辑关系图（AST 直接导入 + Markdown 显式相对链接 + 强反引号引用 vs 普通词法提及计数）
     relations = []
@@ -1200,6 +1215,8 @@ def build_reconciliation_report(
                     missing_gate_sids = sorted(set(bound_sids) - gate_valid_ids)
                 if missing_gate_sids:
                     st_label, detail = '缺凭据', f'单路 gate 回执缺少绑定流 {", ".join(missing_gate_sids)} 的测试验收凭据'
+                elif payload.get('status') == 'blocked' and payload.get('blockage'):
+                    st_label, detail = '已阻断', '门禁已核实阻断条件，最终轮未执行验收'
                 else:
                     executed_rows = [row for row in stream_rows if row['verification_executed']]
                     executed = bool(executed_rows) or bool(isinstance(payload, dict) and payload.get('verification_executed'))
@@ -1255,6 +1272,8 @@ def build_reconciliation_report(
                     if failed_exec_rows:
                         bad_ids = ', '.join(row['stream_id'] for row in failed_exec_rows)
                         st_label, detail = '已失败', f'流 {bad_ids} 受管验收未通过、触发越界或范围核验失败'
+                    elif skipped_rows and all(row.get('blockage') for row in skipped_rows):
+                        st_label, detail = '已阻断', '阻断流未执行验收：' + ', '.join(row['stream_id'] for row in skipped_rows)
                     elif skipped_rows:
                         skip_ids = ', '.join(row['stream_id'] for row in skipped_rows)
                         any_skip_failed = any(not row['succeeded'] for row in skipped_rows)
@@ -1265,7 +1284,9 @@ def build_reconciliation_report(
                         if any(row.get('isolated_worktree_committed') is False or row['status'] == 'worktree_commit_conflict' for row in scoped_rows):
                             detail += '（注意：存在隔离工作树测试通过但未交付宿主的流）'
         elif kind == 'final_audit':
-            if is_gate_history:
+            if blocked_count and delivery_summary and blocked_count == delivery_summary['failed_count']:
+                st_label, detail = '已阻断', f'有 {blocked_count} 路已阻断，终校未全部完成'
+            elif is_gate_history:
                 if gate_final_ok:
                     st_label, detail = '已满足', '门禁循环已收敛通过'
                 elif stream_rows or (isinstance(payload, dict) and (payload.get('status') != 'ok' or payload.get('isolated_worktree_committed') is False)):
@@ -1341,7 +1362,7 @@ def build_reconciliation_report(
                 'detail': f'存在 {fail_cnt} 路未成功流（不可宣称全部成功）',
             })
     for ob in obligation_results:
-        if ob['status'] in ('已失败', '缺凭据', '未改·待复核'):
+        if ob['status'] in ('已失败', '已阻断', '缺凭据', '未改·待复核'):
             derived_alerts.append({
                 'severity': 'red' if ob['status'] in ('已失败', '缺凭据') else 'yellow',
                 'kind': f"obligation:{ob['kind']}",
@@ -1437,6 +1458,8 @@ def build_reconciliation_report(
         else:
             summary_parts.append(f'失败流 {failed_streams_count} 路（成功 {succeeded_streams_count} 路）')
     summary_line = '；'.join(summary_parts)
+    if blocked_count:
+        summary_line += f'；未成功流中已阻断 {blocked_count} 路'
 
     packet_sha256 = None
     manifest_p = root_path / 'manifest.json'
@@ -1463,6 +1486,7 @@ def build_reconciliation_report(
         'all_failed': delivery_summary['all_failed'] if delivery_summary else False,
         'succeeded_count': delivery_summary['succeeded_count'] if delivery_summary else 0,
         'failed_count': delivery_summary['failed_count'] if delivery_summary else 0,
+        'blocked_count': blocked_count,
         'base_git_head': base_git_head,
         'current_git_head': current_git_head,
         'preexisting_dirty_unchanged': preexisting_dirty_unchanged,
@@ -1626,12 +1650,13 @@ def render_reconciliation_markdown(report):
         lines.append('| 流号 | 引擎 / 模型 | 终态 | 计划文件 | 可证实交付 | 引用缺口 | 验收命令 |')
         lines.append('| --- | --- | --- | ---: | ---: | ---: | --- |')
         for row in streams:
+            status_label = '已阻断（blocked）' if row['status'] == 'blocked' else row['status']
             v_str = (
                 f"exit={row['verify_exit_code']}" if row.get('verification_executed')
                 else '未执行'
             )
             lines.append(
-                f"| `{row['stream_id']}` | `{row['engine']}` / `{row['model'] or '未声明'}` | `{row['status']}` | "
+                f"| `{row['stream_id']}` | `{row['engine']}` / `{row['model'] or '未声明'}` | `{status_label}` | "
                 f"{row['planned_count']} | {row['delivered_count']} | {row['citation_gap_count']} | {v_str} |"
             )
         rc = report.get('readonly_coverage', {})
@@ -1751,6 +1776,7 @@ def cmd_reconcile(args):
         'all_failed': report['all_failed'],
         'succeeded_count': report['succeeded_count'],
         'failed_count': report['failed_count'],
+        'blocked_count': report['blocked_count'],
         'alerts': report['alerts'][:_RECONCILE_TOP_SCREEN_ITEMS],
         'pending_review_top': report['pending_review'][:_RECONCILE_TOP_SCREEN_ITEMS],
         'honesty_boundary': report['honesty_boundary'],

@@ -1831,7 +1831,11 @@ def _render_heavy_bill(entries):
     for entry in entries:
         for row in entry.get("streams", []):
             outcome = row.get("status") or ("成功" if row.get("succeeded") else "失败")
-            if "succeeded" in row:
+            if outcome == "blocked":
+                outcome = "已阻断 / blocked"
+                if isinstance(row.get("blockage"), dict) and row["blockage"].get("reason"):
+                    outcome += " / " + str(row["blockage"]["reason"])
+            elif "succeeded" in row:
                 outcome = ("成功" if row["succeeded"] else "失败") + " / " + str(outcome)
             lines.append("| " + " | ".join(str(v).replace("\r\n", "\n").replace("\r", " ").replace("\n", " ").replace("|", "\\|") for v in (
                 row.get("stream_id", "未提供流号"), str(row.get("channel") or "cae_harness_headless") + " " +
@@ -2346,6 +2350,11 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
     facts = re.sub(r"(?:无|零|没有)(?:任何)?(?:失败|超时)|\b(?:no|0) (?:fail(?:ed|ures?)|timeouts?)\b", "", reply, flags=re.I)
     failure = re.search(r"失败|超时|部分(?:完成|成功|通过)|\b(?:fail(?:ed|ures?)|time(?:d)?[ _-]?out|partial(?:ly)?|"
                         r"invalid_output|verification_failed|scope_violation)\b", facts, re.I)
+    unsuccessful = [row for entry in entries if not entry.get("native") for row in entry.get("streams", [])
+                    if row.get("succeeded") is False or row.get("status") not in (None, "", "ok")]
+    if unsuccessful and all(row.get("status") == "blocked" for row in unsuccessful):
+        block_report = re.sub(r"(?:未|没有|无|并非|未被)\s*(?:被)?阻断|\bnot\s+blocked\b", "", facts, flags=re.I)
+        failure = failure or re.search(r"(?:已|被)阻断|\bblocked\b", block_report, re.I)
     status = failure or re.search(r"成功|完成|通过|\b(?:succeeded|completed|passed|ok)\b", reply, re.I)
     tokens = _has_token_report(reply)
     token_truth_ok, token_truth_hint = _verify_heavy_token_truth(reply, entries) if tokens else (True, "")
