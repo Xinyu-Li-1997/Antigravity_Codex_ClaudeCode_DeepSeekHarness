@@ -1248,7 +1248,10 @@ assert sys.stdin.readline() == ''
         self.assertIn('StandardInput.BaseStream.Write', script)
         self.assertIn('finally', script)
         self.assertEqual((self.root / 'input.txt').read_text(encoding='utf-8'), '中文')
-        self.assertEqual(pid_file.name, 'native.pid')
+        self.assertRegex(pid_file.name, r'^native-[0-9a-f]{32}\.pid$')
+        self.assertLess(script.index('[CaeInteropJob]::Own('), script.index('[string]$PID'))
+        self.assertIn(harness._interop_job_name(pid_file), script)
+        self.assertLess(script.index('$p.WaitForExit()'), script.index(str(pid_file.with_suffix('.done').name)))
 
     def test_large_window_still_allows_existing_single_pass(self):
         (self.root / 'config.toml').write_text('model = "large"\nmodel_context_window = 872000\n', encoding='utf-8')
@@ -3339,9 +3342,12 @@ else:
         with patch.object(harness, '_wsl_path', side_effect=lambda p, windows=True: 'Z:\\tmp\\' + Path(p).name):
             interop_cmd, _ = harness._interop_command(['codex.exe', 'exec'], self.root, self.root, '输入')
         interop_ps = base64.b64decode(interop_cmd[-1]).decode('utf-16le')
-        self.assertIn("ProcessStartInfo('taskkill.exe'", interop_ps)
-        self.assertIn('ReadToEndAsync()', interop_ps)
-        self.assertIn('$kp.Kill()', interop_ps)
+        self.assertIn('AssignProcessToJobObject(job, GetCurrentProcess())', interop_ps)
+        self.assertIn('StandardOutput.BaseStream.CopyToAsync', interop_ps)
+        self.assertIn('StandardError.BaseStream.CopyToAsync', interop_ps)
+        self.assertIn('TerminateJobObject(job, 1)', interop_ps)
+        self.assertIn('if (info.Active == 0) return', interop_ps)
+        self.assertNotIn('/T /F /PID', interop_ps)
         self.assertNotIn('2>$null', interop_ps)
 
         doc_proj = self.root / 'doc-stage-proj'

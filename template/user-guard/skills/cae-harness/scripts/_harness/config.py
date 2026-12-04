@@ -1774,10 +1774,94 @@ def _stage_wsl_readonly_workspace(target_dir, stage_root, rel_files=None, *, exc
     return stage_dir
 
 
+_INTEROP_JOB_API = r"""Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class CaeInteropJob {
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicLimits {
+        public long ProcessTime, JobTime;
+        public uint Flags;
+        public UIntPtr MinWorkingSet, MaxWorkingSet;
+        public uint ProcessLimit;
+        public UIntPtr Affinity;
+        public uint Priority, Scheduling;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ExtendedLimits {
+        public BasicLimits Basic;
+        public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        public UIntPtr ProcessMemory, JobMemory, PeakProcess, PeakJob;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Accounting {
+        public long User, Kernel, PeriodUser, PeriodKernel;
+        public uint Faults, Total, Active, Terminated;
+    }
+    [DllImport("kernel32", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern IntPtr CreateJobObjectW(IntPtr security, string name);
+    [DllImport("kernel32", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern IntPtr OpenJobObjectW(uint rights, bool inherit, string name);
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool SetInformationJobObject(IntPtr job, int kind, ref ExtendedLimits info, int size);
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int kind, out Accounting info, int size, IntPtr length);
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
+
+    public static void Own(string name) {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, name);
+        int error = Marshal.GetLastWin32Error();
+        if (job == IntPtr.Zero) throw new Win32Exception(error);
+        try {
+            if (error == 183) throw new InvalidOperationException("Windows job name already exists");
+            ExtendedLimits limits = new ExtendedLimits();
+            limits.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if (!SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(limits))
+                || !AssignProcessToJobObject(job, GetCurrentProcess()))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            // The supervisor owns this non-inheritable handle until process exit.
+            // Its worker and descendants inherit membership from birth.
+        } catch { CloseHandle(job); throw; }
+    }
+    public static void Reap(string name) {
+        IntPtr job = OpenJobObjectW(0x000C, false, name); // QUERY | TERMINATE
+        if (job == IntPtr.Zero) {
+            int error = Marshal.GetLastWin32Error();
+            if (error == 2) return; // The registered job has already closed.
+            throw new Win32Exception(error);
+        }
+        try {
+            if (!TerminateJobObject(job, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            for (int i=0; i<100; i++) {
+                Accounting info;
+                if (!QueryInformationJobObject(job, 1, out info, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (info.Active == 0) return;
+                Thread.Sleep(20);
+            }
+            throw new TimeoutException("Windows job still has active processes");
+        } finally { CloseHandle(job); }
+    }
+}
+'@"""
+
+
+def _interop_job_name(pid_file):
+    if not re.fullmatch(r'native-[0-9a-f]{32}\.pid', pid_file.name):
+        raise ValueError('无法绑定本次 Windows 监督作业')
+    return 'Local\\cae-harness-' + pid_file.stem
+
+
 def _interop_command(command, work_dir, temp_dir, input_text, codex_home=None, extra_env: dict[str, str] | None = None):
-    """监督进程写入本次真实 Windows PID，供 WSL 定向清理进程树。"""
-    pid_file = temp_dir / 'native.pid'
-    pid_file.unlink(missing_ok=True)
+    """Publish readiness only after the supervisor owns a unique Windows job."""
+    pid_file = temp_dir / f'native-{uuid.uuid4().hex}.pid'
     if input_text is None:
         writer = [
             '  while ($null -ne ($line = [Console]::ReadLine())) {',
@@ -1806,8 +1890,11 @@ def _interop_command(command, work_dir, temp_dir, input_text, codex_home=None, e
         "$ErrorActionPreference='Stop'",
         "$ProgressPreference='SilentlyContinue'",
         '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
+        _INTEROP_JOB_API,
+        '[CaeInteropJob]::Own(' + _ps_literal(_interop_job_name(pid_file)) + ')',
         '[IO.File]::WriteAllText(' + _ps_literal(_wsl_path(pid_file.with_suffix('.pending'))) + ', [string]$PID)',
         '[IO.File]::Move(' + _ps_literal(_wsl_path(pid_file.with_suffix('.pending'))) + ', ' + _ps_literal(_wsl_path(pid_file)) + ')',
+        'if ([IO.File]::Exists(' + _ps_literal(_wsl_path(pid_file.with_suffix('.cancel'))) + ')) { exit 1 }',
         '$info = New-Object System.Diagnostics.ProcessStartInfo',
         '$info.FileName = ' + _ps_literal(executable),
         '$info.Arguments = ' + _ps_literal(args),
@@ -1818,27 +1905,17 @@ def _interop_command(command, work_dir, temp_dir, input_text, codex_home=None, e
         '$info.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)',
         *env_lines,
         '$p = New-Object System.Diagnostics.Process', '$p.StartInfo = $info',
-        '$started = $false', '$exitCode = 1', 'try {',
-        '[void]$p.Start()', '$started = $true',
+        '$exitCode = 1', 'try {',
+        '[void]$p.Start()',
         '$output = $p.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())',
         '$errors = $p.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())',
         'try {', *writer, '  $p.StandardInput.Close()', '} catch [System.IO.IOException] {}',
         '$p.WaitForExit()', '$output.Wait()', '$errors.Wait()',
         '$exitCode = $p.ExitCode', '} finally {',
-        'if ($started) {',
-        '  try {',
-        "    $tk = New-Object System.Diagnostics.ProcessStartInfo('taskkill.exe', ('/T /F /PID ' + $p.Id))",
-        '    $tk.UseShellExecute = $false; $tk.CreateNoWindow = $true',
-        '    $tk.RedirectStandardOutput = $true; $tk.RedirectStandardError = $true',
-        '    $kp = [System.Diagnostics.Process]::Start($tk)',
-        '    if ($null -ne $kp) {',
-        '      $tkOut = $kp.StandardOutput.ReadToEndAsync(); $tkErr = $kp.StandardError.ReadToEndAsync()',
-        "      if (-not $kp.WaitForExit(5000)) { try { $kp.Kill() } catch {}; [Console]::Error.WriteLine('[cae-harness] taskkill cleanup timed out for PID ' + $p.Id) }",
-        '      [void]$tkOut.Wait(1000); [void]$tkErr.Wait(1000); $kp.Dispose()',
-        '    }',
-        "  } catch { [Console]::Error.WriteLine('[cae-harness] taskkill cleanup failed: ' + $_.Exception.Message) }",
-        '}',
-        '$p.Dispose()', '}', 'exit $exitCode',
+        '$p.Dispose()', '}',
+        '[IO.File]::WriteAllText(' + _ps_literal(_wsl_path(pid_file.with_suffix('.pending'))) + ', [string]$exitCode)',
+        '[IO.File]::Move(' + _ps_literal(_wsl_path(pid_file.with_suffix('.pending'))) + ', ' + _ps_literal(_wsl_path(pid_file.with_suffix('.done'))) + ')',
+        'exit $exitCode',
     ])
     encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
     return ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], pid_file

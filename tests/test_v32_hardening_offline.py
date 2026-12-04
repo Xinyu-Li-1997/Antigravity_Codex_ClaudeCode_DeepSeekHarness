@@ -2784,5 +2784,41 @@ class TestV32Batch5HumanLocksOffline(unittest.TestCase):
         self.assertEqual(check('claude', 'Read', {'file_path': str(self.ws / 'code.py')}), 'allow')
 
 
+class TestInteropSupervisorCompletion(unittest.TestCase):
+    def test_early_wrapper_exit_requires_native_completion_and_reaps_its_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / ('native-' + '1' * 32 + '.pid')
+            marker.write_text('12345', encoding='ascii')
+            with mock.patch.object(HARNESS_ENGINES.subprocess, 'run',
+                                   return_value=subprocess.CompletedProcess([], 0, b'', b'')) as reap:
+                with self.assertRaises(HARNESS.HarnessError) as caught:
+                    HARNESS_ENGINES.run_process([sys.executable, '-B', '-c', 'pass'], root,
+                                                native_pid_file=marker, timeout_sec=5)
+            self.assertIs(caught.exception.details['native_completion_verified'], False)
+            self.assertNotIn('cleanup_errors', caught.exception.details)
+            native_calls = [call for call in reap.call_args_list if call.args[0][0] == 'powershell.exe']
+            self.assertEqual(len(native_calls), 1)
+            import base64
+            script = base64.b64decode(native_calls[0].args[0][-1]).decode('utf-16le')
+            self.assertIn("[CaeInteropJob]::Reap('Local\\cae-harness-" + marker.stem + "')", script)
+            self.assertNotIn('12345', script)
+            self.assertTrue(marker.with_suffix('.cancel').is_file())
+            marker.with_suffix('.done').write_text('3', encoding='ascii')
+            self.assertFalse(HARNESS_ENGINES._interop_completed(marker, 0))
+            self.assertTrue(HARNESS_ENGINES._interop_completed(marker, 3))
+
+    def test_invalid_job_identity_cannot_select_a_pid_for_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(HARNESS_ENGINES.subprocess, 'run') as native:
+            legacy = Path(directory) / 'native.pid'
+            legacy.write_text('12345', encoding='ascii')
+            proc = mock.Mock()
+            proc._cae_native_tree_terminated = False
+            proc.poll.return_value = 0
+            errors = HARNESS_ENGINES._reap_interop_job(proc, legacy)
+            self.assertTrue(errors)
+            native.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

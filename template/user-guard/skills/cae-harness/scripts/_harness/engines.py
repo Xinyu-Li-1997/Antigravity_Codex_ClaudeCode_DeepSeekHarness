@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import contextlib
 import datetime
@@ -63,6 +64,8 @@ from .config import (
     STAGED_PROMPT_SUFFIX,
     TASK_JSON_SCHEMA,
     TASK_OUTCOME_SCHEMA,
+    _INTEROP_JOB_API,
+    _interop_job_name,
     _AGENT_INSTRUCTION_FILENAMES,
     _CANCELLED,
     _CHILD_SCRUB_SESSION_ENV_VARS,
@@ -267,23 +270,47 @@ def _start_process(command, cwd=None, env=None, shell=False):
         raise
 
 
+def _interop_completed(pid_file, returncode):
+    if returncode is None:
+        return False
+    from .observability import _open_regular_no_link
+    try:
+        _interop_job_name(pid_file)
+        with os.fdopen(_open_regular_no_link(pid_file.with_suffix('.done'), os.O_RDONLY), 'rb') as marker:
+            return marker.read(32) == str(returncode).encode('ascii')
+    except (OSError, ValueError):
+        return False
+
+
+def _reap_interop_job(proc, pid_file):
+    if getattr(proc, '_cae_native_tree_terminated', False) or _interop_completed(pid_file, proc.poll()):
+        return []
+    try:
+        name = _interop_job_name(pid_file)
+        # The supervisor publishes readiness before starting the worker. A late
+        # supervisor sees cancellation even if cleanup raced its startup.
+        _atomic_text(pid_file.with_suffix('.cancel'), 'cancel')
+        deadline = time.monotonic() + 2
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not pid_file.is_file():
+            return ['Windows job registration not observed; native cleanup unverified']
+        script = "$ErrorActionPreference='Stop'\n" + _INTEROP_JOB_API + "\n[CaeInteropJob]::Reap('" + name + "')"
+        encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+        cleanup = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                                 capture_output=True, timeout=10)
+        if cleanup.returncode:
+            return ['Windows job termination or active-process check failed']
+        proc._cae_native_tree_terminated = True
+        return []
+    except (HarnessError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return ['Windows job cleanup unverified: ' + str(exc)]
+
+
 def _terminate_tree(proc, native_pid_file=None):
     errors = []
-    if native_pid_file and proc.poll() is None and not getattr(proc, '_cae_native_tree_terminated', False):
-        deadline = time.monotonic() + 2
-        while not native_pid_file.exists() and proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        try:
-            native_pid = int(native_pid_file.read_text(encoding='utf-8-sig').strip())
-            if native_pid <= 0:
-                raise ValueError('native PID invalid')
-            cleanup = subprocess.run(['taskkill.exe', '/T', '/F', '/PID', str(native_pid)], capture_output=True, timeout=10)
-            if cleanup.returncode:
-                errors.append('Windows process tree termination returned nonzero')
-            else:
-                proc._cae_native_tree_terminated = True
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            errors.append('Windows process tree cleanup unverified: ' + str(exc))
+    if native_pid_file:
+        errors.extend(_reap_interop_job(proc, native_pid_file))
     try:
         if getattr(proc, '_cae_job', None) is not None:
             proc._cae_job.terminate()
@@ -460,6 +487,8 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
             _CANCELLED.wait(min(wait_budget, 0.05))
         if _CANCELLED.is_set():
             raise HarnessError('任务已取消', 'cancelled')
+        if native_pid_file and proc.returncode == 0 and not _interop_completed(native_pid_file, proc.returncode):
+            raise HarnessError('WSL 包装进程已退出，Windows 监督进程未确认正常完成', native_completion_verified=False)
         emit_event('process_finished', pid=proc.pid, returncode=proc.returncode)
         if check and proc.returncode:
             raise HarnessError(f'子进程退出码 {proc.returncode}', returncode=proc.returncode)
@@ -1343,7 +1372,10 @@ def _query_codex_stdio(command, cwd, env, native_pid_file, timeout_sec, *, quota
             pass
         # 正常退出也回收后代，避免后代继承管道让读取线程永久等 EOF。
         stopped.set()
+        premature_exit = native_pid_file and proc.poll() == 0 and not _interop_completed(native_pid_file, 0)
         cleanup_errors = _reap_process(proc, native_pid_file)
+        if premature_exit:
+            cleanup_errors.append('Windows supervisor completion unverified')
         for reader in (stdout_reader, stderr_reader, stdin_writer):
             if reader.ident is not None:
                 reader.join(timeout=5)
@@ -1372,8 +1404,8 @@ def _query_codex_listing(info, timeout_sec=30):
     command = [binary, 'app-server', '--stdio']
     quota_snapshot = {}
     if info.get('windows_interop'):
-        if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
-            raise HarnessError('WSL 跨端查询需要 powershell.exe 与 taskkill.exe 进行进程监督')
+        if not shutil.which('powershell.exe'):
+            raise HarnessError('WSL 跨端查询需要 powershell.exe 进行进程监督')
         windows_temp = _wsl_path(Path(_windows_env('TEMP')), windows=False)
         with _managed_temp_dir(prefix='cae-harness-', dir=windows_temp) as cwd:
             command, pid_file = _interop_command(command, cwd, cwd, None, home)
@@ -3310,8 +3342,8 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
     needs_stage = clean_room or (interop and translate(target_dir).startswith('\\\\'))
     temp_parent = None
     if interop:
-        if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
-            raise HarnessError('WSL 跨端调用需要 powershell.exe 与 taskkill.exe 进行进程监督')
+        if not shutil.which('powershell.exe'):
+            raise HarnessError('WSL 跨端调用需要 powershell.exe 进行进程监督')
         windows_temp = _windows_env('TEMP')
         temp_parent = _wsl_path(Path(windows_temp), windows=False)
     with contextlib.ExitStack() as cleanup:
