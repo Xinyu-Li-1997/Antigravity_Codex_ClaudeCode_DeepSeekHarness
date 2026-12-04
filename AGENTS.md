@@ -4,9 +4,9 @@
 
 ## 内容归属与架构边界
 
-[全局规则模板](template/user-guard/rules/AGENTS.md) 是工程规则的唯一来源，安装时按 `@client` 条件块校验闭合后为四端裁剪分发。三项下发至宿主的课题技能分工明确：[cae-harness 技能](template/user-guard/skills/cae-harness/SKILL.md) 负责真包化跨端无头调度（`_harness/` 12 个子模块，零 `exec()`）、工作树隔离原子回写、跨工作区 `--ref-files` 暂存、确认票据与四项离线核验。[cae-writing 技能](template/user-guard/skills/cae-writing/SKILL.md) 提供按体裁的学术写作规范（零常驻钩子）。[cae-axioms 技能](template/user-guard/skills/cae-axioms/SKILL.md) 提供点名触发的四层单向公理分册、双档硬公理状态机、纯核 Lean 4 校验驱动与净室 `packet_replay` 协议（零常驻钩子）。上游专属维护技能 [fleet-evolve 技能](template/user-guard/skills/fleet-evolve/SKILL.md) 仅留本仓库使用，不向宿主机目录分发。
+[全局规则模板](template/user-guard/rules/AGENTS.md) 是工程规则的唯一来源，安装时按 `@client` 条件块校验闭合后为四端裁剪分发。三项下发至宿主的课题技能分工明确：[cae-harness 技能](template/user-guard/skills/cae-harness/SKILL.md) 负责真包化跨端无头调度（`_harness/` 13 个子模块，零 `exec()`）、工作树隔离原子回写、跨工作区 `--ref-files` 暂存、确认票据与四项离线核验。[cae-writing 技能](template/user-guard/skills/cae-writing/SKILL.md) 提供按体裁的学术写作规范（零常驻钩子）。[cae-axioms 技能](template/user-guard/skills/cae-axioms/SKILL.md) 提供点名触发的四层单向公理分册、双档硬公理状态机、纯核 Lean 4 校验驱动与净室 `packet_replay` 协议（零常驻钩子）。上游专属维护技能 [fleet-evolve 技能](template/user-guard/skills/fleet-evolve/SKILL.md) 仅留本仓库使用，不向宿主机目录分发。
 
-[fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json) 统一保存五个动态角色槽位（`orchestrator`、`math`、`code`、`review`、`fast`）、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`。本机私有选卡、停用项与个人覆盖写入不进 Git 的同级 `fleet_profile.local.json`（递归 `hook_safety` 上限含 `event_wall_timeout_sec` 只紧不松，镜像同步自动保留）。三端只读代理的共享语义统一收敛于 [agents_spec.json](template/_shared/agents_spec.json)。常驻文档仅引用角色与配置键，不写时期性模型名、静态日期或插件版本数字；版本以 `template/user-guard/plugin.json` 为准，演进记录见 Git 与 `CHANGELOG.md`。
+[fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json) 统一保存五个动态角色槽位（`orchestrator`、`math`、`code`、`review`、`fast`）、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`。本机私有选卡、停用项与个人覆盖写入不进 Git 的同级 `fleet_profile.local.json`（递归 `hook_safety` 上限含 `event_wall_timeout_sec` 只紧不松，镜像同步自动保留）。三端只读代理的共享语义统一收敛于 [agents_spec.json](template/_shared/agents_spec.json)。人工硬锁由管理员在调度宿主管理。同步安装和票据批准都不授予修改硬锁的权限。常驻文档仅引用角色与配置键，不写时期性模型名、静态日期或插件版本数字；版本以 `template/user-guard/plugin.json` 为准，演进记录见 Git 与 `CHANGELOG.md`。
 
 ### 仓库分层、公理边界与文档治理
 

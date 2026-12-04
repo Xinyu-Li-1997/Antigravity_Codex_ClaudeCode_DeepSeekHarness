@@ -10,7 +10,7 @@
 | [rules/AGENTS.md](rules/AGENTS.md) | 四客户端共用的全局工程规则唯一模板 `R0–R11`（含 `@client` 条件裁剪块），安装时保留用户自定义尾段与章内自建条目 |
 | [agents/](agents/) | Antigravity 只读代理模板（与 [agents_spec.json](../_shared/agents_spec.json) 同源），禁止修改文件或运行测试 |
 | [hooks/](hooks/) | 三端单入口调度器 `uguard_hook.py`（服务 Antigravity、Codex、Claude Code；DSH 为 `no_lifecycle_hooks`）、四个事件脚本、`user_words.py` 及单向零循环依赖的 `_lib/`（唯一底层原语单源 `uguard_core.py`、`transcript_adapter.py`、`hook_io.py`、`process_guard.py`、`fs_safety.py`、`shell_lex.py`、`adaptive_policy.py`） |
-| [skills/cae-harness/](skills/cae-harness/) | 真 Python 包化的跨端无头调度与离线核验技能（零 `exec()`，`_harness/` 12 个子模块含隔离工作树与跨工作区 `--ref-files` 暂存），内置动态配置 [fleet_profile.json](skills/cae-harness/fleet_profile.json)（叠加不进 Git 且同步保留的同级 `fleet_profile.local.json`） |
+| [skills/cae-harness/](skills/cae-harness/) | 真 Python 包化的跨端无头调度与离线核验技能（零 `exec()`，`_harness/` 13 个子模块含隔离工作树与跨工作区 `--ref-files` 暂存），内置动态配置 [fleet_profile.json](skills/cae-harness/fleet_profile.json)（叠加不进 Git 且同步保留的同级 `fleet_profile.local.json`） |
 | [skills/cae-writing/](skills/cae-writing/) | 按需加载的学术写作与改稿技能，按体裁提供论文、专著、报告与审稿回复指南（零常驻钩子） |
 | [skills/cae-axioms/](skills/cae-axioms/) | 仅在点名时加载的公理审查技能，包含四层条款级单向公理分册、双档硬公理状态机、零 Mathlib 纯核 Lean 4 校验与净室 `packet_replay` 协议（零常驻钩子） |
 | [skills/fleet-evolve/](skills/fleet-evolve/) | 仅留上游配置仓库使用的工具链评估、四端协议探针消费、提案审批与双平台同步规程（不向宿主目录分发） |

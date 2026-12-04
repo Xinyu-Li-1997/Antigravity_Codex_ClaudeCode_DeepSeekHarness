@@ -31,7 +31,7 @@
 | 指定另一客户端实现求解器或开展异构交叉审查 | `cae-harness` 外部无头 | 重负载展三句话摘要与票据卡，获批执行 | 离线核查路由与可读额度，完工输出机械对账表 |
 | 空上下文（`clean_room`）盲审文稿或技术方案 | `cae-harness` 外部无头 | 展摘要并登记票据（限 `codex`、`claude`、`dsh`） | 剥离规则与草稿以防锚定偏见，前后比对文件快照 |
 | 评估大仓库体积并分波次跨端审阅与查盲区 | `cae-harness` 外部无头 | `read-plan` 离线评估，批处理持票执行 | 控制单波次上下文体积，`cross-check` 输出覆盖矩阵 |
-| 限定白名单修改源码并在隔离工作树中运行单测 | `cae-harness` 外部无头 | `gate` 持票绑定写范围与验收命令 | 隔离工作树通过验收后原子回写，越界或失败零污染 |
+| 限定白名单修改源码并在隔离工作树中运行单测 | `cae-harness` 外部无头 | `gate` 持票绑定写范围与验收命令 | 隔离工作树通过验收后检查宿主回写结果，回滚异常按回执核实 |
 
 ---
 
@@ -197,7 +197,7 @@ python -B -X utf8 "$HARNESS" task `
 脚本对跨工作区参考文件执行以下保护流程：
 
 - **启动前强校验**：要求传入绝对路径、目标为常规文件且路径链无符号链接或重解析点；支持 `task`、`audit`、`gate`、`plan`、`batch` 与 `followup` 六个子命令。
-- **自动暂存与零污染清理**：执行前将声明的参考文件安全镜像至工作区 `.cae_ref_inputs/` 供无头子进程读取，同时将其逻辑路径、镜像路径与相对路径纳入 `citation_audit`（引用已声明参考文件不再误报 `missing_files`）；任务结束时仅清理本次新建的镜像文件与空目录，不误删已有目录内容，也不触发 `scope_violation`。
+- **自动暂存与零污染清理**：执行前按执行方式将参考文件镜像至暂存工作区的 `.cae_ref_inputs/` 或独占临时目录，供无头子进程读取，同时将其逻辑路径、镜像路径与相对路径纳入 `citation_audit`（引用已声明参考文件不再误报 `missing_files`）；任务结束时仅清理本次新建的镜像文件与空目录，不误删已有目录内容，也不触发 `scope_violation`。
 - **未声明外域路径诊断与显式置空**：若任务文本中提及工作区外路径却未通过 `--ref-files` 声明，前置诊断会在回执 `undeclared_ref_paths` 与 `preflight_diagnostics` 中如实告警。多流 `batch` 中，单条流显式写 `"ref_files": []` 会保留空列表，不会继承命令行全局 `--ref-files`。
 
 ### 2. 多波次规范与确定性 `delivery_outcome` 归约
@@ -215,7 +215,7 @@ python -B -X utf8 "$HARNESS" task `
 
 - **简洁确认与作废取消**：轻任务在阈值内静默执行；重负载将 4 列总览与 14 项明细写入 `<ticket_id>_card.md`，对话界面仅展示三句话摘要与明细链接。方向变更导致未决票据作废时，经用户授权并核实票据号与状态后，可执行 `plan --cancel-ticket` 取消（已批准票据须加 `--force`）。
 - **跨端双审显式分端**：两个 `role:review` 不保证落到不同厂商客户端，交叉盲审应显式指定不同客户端（或直接调用 `audit --left ... --right ...`）；跨端共享同族模型时 `plan` 会提示独立性风险。
-- **确定性批次归约（`delivery_outcome`）**：`batch` 回执在保持既有 `status` 与 CLI 退出码兼容的同时，输出确定性归约字段 `delivery_outcome`（取值为 `ok`、`partial` 或 `failed`）、`succeeded_count`、`failed_count`、`total_headless_streams` 与 `all_failed`。前序波次同目录可写流失败时，后续波次默认中止为 `upstream_wave_failed`（仅声明 `"run_on_upstream_failure": true` 的只读流放行）。
+- **批次结算**。从 `delivery_outcome` 读取全部成功、部分成功或全部未成功的结果。已阻断的流计入 `failed_count`，其中的阻断数另记在 `blocked_count`。所有流均已阻断时，批次 `status=blocked`，交付结果为 `failed`。同一目录前波次可写流失败时，后续波次默认中止，显式允许上游失败后运行的只读流除外。
 - **机械对账与真终态校验**：重负载完成后自动写入 `<run_id>_reconcile.md`（不污染业务仓库）。`reconcile` 优先消费批次 `delivery_outcome` 与计数，并对 `gate` 流严格核验顶层 `status`、`gate_passed`、`isolated_worktree_committed` 与 `scope_verified`，不会因历史轮次曾通过而掩盖终态失败或回写冲突。
 
 ---
@@ -246,7 +246,7 @@ python -B -X utf8 "$HARNESS" task `
 - `tests/test_flux_conservation.py` 第 1–95 行：复用自由流保持与周期网格离散守恒测试夹具。
 
 ## 3. 允许修改范围与禁止事项
-- 仅允许新建或修改 `src/flux/hllc.py`、`src/flux/__init__.py` 与 `tests/test_flux_conservation.py`。
+- 仅允许新建或修改 `src/flux/hllc.py` 和 `src/flux/__init__.py`。现有守恒测试作为只读验收依据。
 - 严禁放宽双精度容差（`rtol=1e-13, atol=1e-14`）或删改已有断言。
 
 ## 4. 定量验收判据
@@ -259,17 +259,17 @@ python -B -X utf8 "$HARNESS" task `
 ```powershell
 python -B -X utf8 "$HARNESS" gate `
   --caller auto --worker role:code --target "<项目根目录>" --task-file "task_hllc.md" `
-  --write-scope "src/flux/hllc.py,src/flux/__init__.py,tests/test_flux_conservation.py" `
+  --write-scope "src/flux/hllc.py" --write-scope "src/flux/__init__.py" `
   --verify-cmd "pytest -q tests/test_flux_conservation.py" `
   --ticket "<票据标识>" --session-id "<当前会话标识>" --plan-dir "<授权票据目录>" `
   --output "<验收回执路径>" --redact
 ```
 
-所有外部可写任务（`task --kind code`、`gate` 以及 `batch` 中的可写流）均在**隔离工作树**中运行并受原子回写保护：
+先核对回执中的 `isolated_worktree`。Git 仓默认可使用独立工作树，同波次并发写入同一非 Git 目录时可使用临时副本。关闭隔离、部分互操作路径或直接在非 Git 目录运行时，需要按实际工作目录核对改动。
 
-1. **隔离执行与缓存防污**：Git 仓库自动创建独立 `git_worktree`，非 Git 目录的同波次并发可写流自动升级为独立 `temp_copy` 副本，同时将工具与编译缓存环境变量重定向至隔离临时目录，防止脏产物污染原仓库。
-2. **轮次返修与验收后越界复核**：验收失败且未达 `default_gate_max_rounds`（或 `--max-rounds`）上限时，将真实报错回传子进程返修；每轮 `verify_cmd` 运行结束后补做快照复核，若验收命令本身修改了白名单与常见构建产物之外的文件，立即判为 `scope_violation`。
-3. **原子回写与失败零污染**：仅当白名单校验与验收命令全部通过后，脚本才在按仓库顶层统一的锁内执行冲突检测，并仅将授权改动原子回写至宿主工作树（回写中途异常自动按四阶段逆序回滚），回执记录 `isolated_worktree: true` 与 `isolated_worktree_committed: true`。一旦失败、超时、越界或宿主同文件并发修改触发 `worktree_commit_conflict`，隔离工作树直接丢弃，隔离区变更记入 `uncommitted_worktree_changes`，宿主 `changed_files` 为空，确保原工作树零污染。
+1. 验收命令点名的现有测试、配置与容差文件须放在本流写范围之外。缺少必要网格时，可在任务正文独立一行写 `必需输入: data/grid.dat`。代理报告阻断后，总控复核原始要求、磁盘状态和改动范围。证据成立时跳过验收和升挡。
+2. 验收确实返回失败且范围复核通过后，门禁才依据报错返修。在同一隔离工作树、同一执行变体且原会话可恢复的条件下，最多自动续接两次。升挡或启动前确认历史失效时新开会话。逐轮核对 `session_start`、验收退出码和本轮 Token，留意未报告用量的轮次。
+3. 验收通过后还要核对宿主交付。隔离流只有成功回写才会标为 `isolated_worktree_committed: true`。失败时先看 `uncommitted_worktree_changes`。若回滚也出错，应核查 `host_residual_changes` 或 `host_changes_unverified`，再判断宿主文件是否需要恢复。
 
 ### 3. 高风险求解器四步协同流程
 
@@ -295,7 +295,19 @@ flowchart TD
 
 ### 1. 持久化续接、纯思考空交付收口与超时抢救
 
-1. **默认持久化与无损续接**：外部无头会话默认持久化保存（传入 `--ephemeral` 可关闭）。复核疑点或从超时断点续查时运行 `followup`，脚本自动继承原回执的 `kind`、`file_line_ranges`、`planned_files`、`ref_files`、隔离级别与权限边界（`audit` 原回执同步恢复结构化 Schema 与审计角色）：
+后台运行期间可从票据状态目录查看进展。下例中的 `--run-id` 来自本次运行，`--stream` 使用票上的流号。
+
+```powershell
+python -B -X utf8 "$HARNESS" status --run-id "<运行标识>" --plan-dir "<授权票据目录>"
+python -B -X utf8 "$HARNESS" trace --run-id "<运行标识>" --stream S1 --offset 0 --limit 20 --plan-dir "<授权票据目录>"
+python -B -X utf8 "$HARNESS" wait --run-id "<运行标识>" --mode all --timeout 30 --plan-dir "<授权票据目录>"
+```
+
+下一页从上一页的 `next_offset` 读取。心跳表示观察器仍在更新，`last_progress_at` 表示最近一次实质进展。若等待返回 `observation_timeout`，任务可以继续运行。若返回 `stale`，先复核子进程和最终回执。
+
+遇到人工锁拒绝时，在发起调度的那一侧运行 `cae_harness.py human-locks`。核对生效限制后，用同一会话和状态目录执行 `human-locks --sync-generation <代次>` 登记已读。限制变更在下一次权限检查时生效。
+
+1. **从持久化回执续接**：外部无头会话默认持久化保存（传入 `--ephemeral` 可关闭）。复核疑点或从超时断点续查时运行 `followup`，脚本自动继承原回执的 `kind`、`file_line_ranges`、`planned_files`、`ref_files`、隔离级别与权限边界（`audit` 原回执同步恢复结构化 Schema 与审计角色）：
    ```powershell
    python -B -X utf8 "$HARNESS" followup --receipt "<回执路径>" --stream S1 --task "补充核对第 42 行边界条件符号" --output "<追问回执>" --redact
    ```

@@ -25,7 +25,7 @@
 
 ### 2. 真 Python 包化的 `cae_harness.py` 与 `_harness/` 子模块
 
-[cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 不再使用 `compile()` 或 `exec()` 文本拼接，而是作为真 Python 包门面：在进程级导入锁保护下，先对自身脚本、祖先目录、`_harness/`、引导文件与全部子模块执行符号链接和重解析点校验，再通过物理路径 `spec_from_file_location` 直接装包（杜绝 `sys.path` 首项伪造劫持），并按职责拆分为以下 12 个内部子模块：
+[cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 不再使用 `compile()` 或 `exec()` 文本拼接，而是作为真 Python 包门面：在进程级导入锁保护下，先对自身脚本、祖先目录、`_harness/`、引导文件与全部子模块执行符号链接和重解析点校验，再通过物理路径 `spec_from_file_location` 直接装包（杜绝 `sys.path` 首项伪造劫持），并按职责拆分为以下 13 个内部子模块：
 
 | 子模块（`_harness/`） | 核心职责 |
 | --- | --- |
@@ -33,14 +33,19 @@
 | `_uguard.py` | 轻量化原语加载器，优先读取同级 `uguard_core.py`，仓内回退至 `hooks/_lib/` 并保留等强度降级实现 |
 | `config.py` | 全局常量、回执 Schema、动态配置合并与跨平台路径及 WSL 互操作工具 |
 | `catalog.py` | 模型目录解析、P0 点名锁定、任务风险升挡、执行画像与额度冷却门禁 |
-| `drivers.py` | 四端无头 CLI 驱动适配与四级隔离命令构造（含 Codex 隔离目录 `[hooks.state]` 路径重映射与 Windows `unelevated` 沙箱、DSH 收口独立补丁路径） |
+| `drivers.py` | 构造四端原生 CLI 参数和隔离环境。Codex 续接复用首轮参考目录，DSH 向原生 CLI 传入暂存目录的 `--add-dir` 及已核实的会话 ID |
 | `worktree.py` | 可写流工作树隔离（`git_worktree` / `temp_copy`）、缓存环境隔离、仓库顶层统一加锁冲突检测与四阶段逆序回滚原子回写 |
+| `observability.py` | 将四端的进展事件放入有界队列，由单个写线程更新 `live` 快照和逐流 JSONL 轨迹，供 `status`、`trace`、`wait` 查询 |
 | `engines.py` | 进程树监督、JSON 流解析、跨工作区 `--ref-files` 镜像暂存（`.cae_ref_inputs/`）、纯思考空输出单次只读收口、软硬超时 Schema 抢救与引用核验 |
 | `upstream_audit.py` | 上游专属审计：SVG 像素几何检查（自动安全跳过无像素尺寸的响应式 SVG）与版本标签同步核验 |
 | `grounding.py` | 零黑名单词法事实锚定（含字节语义精确分数跨单位容量比对）与跨格式文档卫生检查 |
 | `reconcile.py` | 统一基线冻结、行段并集与客户端义务结算、消费批次 `delivery_outcome` 与严格 `gate` 终态判定并输出机械对账表 |
 | `read_plan.py` | 读前双维度尺寸评估、超大文件连续行段切分、`--emit-spec` 导出与跨端覆盖核对（`cross-check`） |
 | `dispatch.py` | `task`、`audit`、`gate`（含验收后快照越界复核）、`plan`、`batch`（含 `delivery_outcome` 归约与波次联动）、`followup` 与 CLI 主入口 |
+
+轨迹分页以字节为游标，每页上限为 64 KiB。队列达到容量时以 `dropped_events` 记录丢弃数，判断交付仍以最终回执和宿主改动为准。续接前，执行器核对工作目录、执行变体和已保存的会话历史。DSH 还核对历史文件头中的会话 ID 与工作目录，身份不符便停止续接。
+
+WSL 调用 Windows CLI 时，PowerShell 监督进程先加入本次运行独占的 Windows 作业对象，再启动工作进程。监督进程在工作进程退出、输出管道排空后发布完成凭据。需要强制回收时按作业对象终止并核查活动进程数，包装进程提前返回零而缺少完成凭据时，执行器报告失败。
 
 ### 3. 全仓顶层模块分工与双工作区隔离
 
@@ -49,7 +54,7 @@
 | [rules/AGENTS.md](../template/user-guard/rules/AGENTS.md) | 通用 + 上游 | `R0–R11` 全局规则唯一模板；含 `@client` 条件裁剪块并做静态闭合与作用域校验，安装时保留用户自定义尾段 |
 | [agents_spec.json](../template/_shared/agents_spec.json) | 上游契约源 | 三端只读代理（`readonly-reader`、`readonly-auditor`、`readonly-collaborator`）的统一语义源，由离线单测核验三端模板一致 |
 | [fleet_profile.json](../template/user-guard/skills/cae-harness/fleet_profile.json) | 通用 + 上游 | 公共动态配置源：维护 `roles`、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`，叠加不进 Git 的同级 `fleet_profile.local.json` |
-| [cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 与 `_harness/` | 通用 + 上游 | 真包化跨端无头调度与四项离线核验总控，见上表 12 个子模块分工 |
+| [cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 与 `_harness/` | 通用 + 上游 | 真包化跨端无头调度与四项离线核验总控，见上表 13 个子模块分工 |
 | [skills/cae-writing/](../template/user-guard/skills/cae-writing/SKILL.md) | 通用 | 按需学术写作与改稿规范：按体裁分册指导论文、专著、报告与审稿回复，严守保密边界，零常驻钩子 |
 | [skills/cae-axioms/](../template/user-guard/skills/cae-axioms/SKILL.md) | 通用 | 点名触发的四层单向公理分册、[文献溯源](../template/user-guard/skills/cae-axioms/references/layer-citations.md)、双档状态机（`axiom_gate.py` 与 `_axiom_lib/`）、零 Mathlib 纯核 Lean 4 驱动与净室 `packet_replay`，零常驻钩子 |
 | [uguard_hook.py](../template/user-guard/hooks/uguard_hook.py) | 通用 + 上游 | 三端统一单入口钩子调度器：启动早期按事件安装自保护，懒加载串联四个事件处理脚本，每事件仅启 1 个短进程，合并保留 `systemMessage` 与 `additionalContext` 并保护 Codex `Stop` `continue: false` 硬停机 |
@@ -90,6 +95,10 @@
 ---
 
 ## 三、全通道确认票据与三端单入口钩子机制
+
+人工硬锁由管理员在调度宿主配置。Windows 通过系统公共应用数据目录定位 `cae-harness/human_locks.json`，Linux 和 WSL2 使用 `/etc/cae-harness/human_locks.json`。四端启动、续接、额度回退和宿主回写都受这侧的策略限制。DSH 的原生工具依靠文件沙箱与操作系统权限。Windows 与 WSL2 分别维护各自的策略。
+
+共享原语校验策略文件和目录的权限、链接与文件身份。策略存在却无法核验时，受限操作被拒绝。有效内容的摘要标识策略代次，同一控制会话分别记录已提醒和已同步的代次。观察记录不授予执行权限。隔离工作树在仓库锁内写入宿主之前再次读取策略，因此验收通过和允许回写可以有不同结果。
 
 ![会话确认、压缩恢复与完成核验流程](assets/lifecycle-and-verification.svg)
 
