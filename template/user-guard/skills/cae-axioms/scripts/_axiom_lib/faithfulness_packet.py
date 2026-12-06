@@ -145,6 +145,7 @@ def verify_object_proof_step(
         if lf.stem in ALL_BUILTIN_LEAN_MODS or compute_bytes_hashes(raw_b, lf)["artifact_sha256"] in builtin_hashes or re.search(r"\b(?:namespace\s+CaeAxioms|ObjectSequentBinding_)", cleaned_l):
             raise GateError("BUILTIN_META_SPOOF_BLOCKED", f"检测到冒用内置命名空间或复制内置模块充当 object_proof: {rel_f!r}")
         laud = audit_project_lean_proof(lf, record=rec, theorem=thm, run_lean=run_lean, lean_cmd=lean_cmd, wsl_lean=wsl_lean)
+        rec["static_lean_ok"] = bool(laud.get("ok"))
         if not laud.get("compiled_lean_binding"):
             return {"gap_id": f"gap:{sid}:lean_proof", "step_id": sid, "kind": "UNVERIFIED_OBJECT_PROOF", "reason": "所指定理尚未通过受审相继式精确类型绑定与真实 Lean 内核核验", "context": st_ctx_raw, "formula": seq_formula(rec["in_exps"], rec["out_exp"])}, False
         rec["lean_binding"] = laud["lean_binding"]

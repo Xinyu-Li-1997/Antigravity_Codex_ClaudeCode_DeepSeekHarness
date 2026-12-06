@@ -478,7 +478,7 @@ _FORBIDDEN_LOCAL_MODULE_ROOTS = frozenset(FORBIDDEN_LEAN_IMPORTS) | _RESERVED_LE
 _FORBIDDEN_LOCAL_MODULE_ROOTS_FOLDED = frozenset(name.casefold() for name in _FORBIDDEN_LOCAL_MODULE_ROOTS)
 _LEAN_IMPORT_RE = re.compile(r"(?<![\w'.])\bimport\s+(?:all\s+)?([^\s;()\[\]{}]+)", re.UNICODE)
 _FORBIDDEN_LEAN_ATTR_RE = re.compile(
-    r"@\[[^\]]*\b(?:init|builtin_init|command_elab|term_elab|attr_elab|macro)\b"
+    r"(?:@|\battribute\s+)\[[^\]]*\b(?:init|builtin_init|command_elab|term_elab|attr_elab|macro|macro_elab|elab)\b"
 )
 
 

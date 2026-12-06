@@ -35,7 +35,7 @@ def _ill_formed(code: str, msg: str, gaps: Optional[List[Dict[str, Any]]] = None
 def _check_standard_rule(
     rule: str, rec: Dict[str, Any], up_steps: List[Dict[str, Any]],
     func_defs: Dict[str, Dict[str, Any]], step_open_cones: Dict[str, Set[str]],
-    step_records: Dict[str, Dict[str, Any]], counter: List[int],
+    step_records: Dict[str, Dict[str, Any]], counter: List[int], uncompiled_lean: Set[str] = frozenset(),
 ) -> Optional[str]:
     ctx, in_exps, in_dbs, out_exp, out_db = rec["ctx"], rec["in_exps"], rec["in_dbs"], rec["out_exp"], rec["out_db"]
     peq = check_prop_eq_rule(rule, in_dbs, out_db)
@@ -62,7 +62,7 @@ def _check_standard_rule(
             bv, bs, g_opt, body = out_exp[1:]
             up_rec = step_records[up_steps[0]["id"]]; up_ctx = up_rec["ctx"]; extra = set(up_ctx) - set(ctx)
             if len(extra) == 1 and ctx.items() <= up_ctx.items() and up_ctx[(uv := next(iter(extra)))] == bs:
-                bad_op = next((oid for oid in step_open_cones[up_steps[0]["id"]] if uv in step_records[oid]["free_vars"]), None)
+                bad_op = next((oid for oid in (step_open_cones[up_steps[0]["id"]] - uncompiled_lean) if uv in step_records[oid]["free_vars"]), None)
                 if bad_op is not None:
                     return f"forall_intro 违反特征变元条件：{uv!r} 在未消开放前提或断口 {bad_op!r} 中自由出现"
                 if up_rec["out_db"] == to_debruijn(subst_expr(["imp", g_opt, body] if g_opt is not None else body, {bv: ["var", uv]}, counter), up_ctx):
@@ -327,15 +327,15 @@ def evaluate_sequent_ir(
         if not builtin_audit.get("ok"):
             return _ill_formed("LEAN_SIGNATURE_GATE_FAILED", "内置纯核 Lean 4 标准签名库未通过门禁")
         builtin_hashes = set(builtin_audit.get("builtin_meta_source_hashes") or ()) | set((builtin_audit.get("source_hashes") or {}).values())
-        target_object_compiled = False
+        target_object_compiled, uncompiled_lean = False, set()
         unbridged_gaps, open_premises, step_open_cones, step_finite_cones = [], {}, {}, {}
         for sid in topo_steps:
             st, rec, st_ctx_raw = steps_by_id[sid], step_records[sid], steps_by_id[sid].get("context", [])
             cone = set().union(*(step_open_cones[d] for d in rec["deps"])) if rec["deps"] else set()
             f_cone = set().union(*(step_finite_cones[d] for d in rec["deps"])) if rec["deps"] else set()
             for fn, call_args, call_bstack in rec["fn_calls"]:
-                uid = func_defs[fn]["uniqueness_step_id"]; u_ctx = step_records[uid]["ctx"]
-                u_fvs = set().union(*(step_records[oid]["free_vars"] for oid in step_open_cones[uid])) if step_open_cones[uid] else set()
+                uid = func_defs[fn]["uniqueness_step_id"]; u_ctx, u_open = step_records[uid]["ctx"], step_open_cones[uid] - uncompiled_lean
+                u_fvs = set().union(*(step_records[oid]["free_vars"] for oid in u_open)) if u_open else set()
                 if not (u_fvs <= set(u_ctx.keys())):
                     raise GateError("MISSING_UNIQUENESS_PROOF", f"函数定义 {fn!r} 唯一性步骤依赖含额外自由变元的未消前提")
                 bvars = {bv for bv, _ in call_bstack}
@@ -343,8 +343,8 @@ def evaluate_sequent_ir(
                     unbridged_gaps.append({"gap_id": f"gap:{sid}:fn:{fn}", "step_id": sid, "kind": "PORT_MISMATCH", "reason": f"保守函数 {fn!r} 的唯一性前提含未全称闭合自由形参，禁止实例化至异名或受约束实参", "context": st_ctx_raw, "formula": rec["out_exp"]}); cone.add(sid)
             for idx, (up_id, (smap, port_err)) in enumerate(zip(rec["up_ids"], rec["port_insts"])):
                 up_rec, bridge_f = step_records[up_id], rec["in_exps"][idx]
-                if port_err is None and step_open_cones[up_id]:
-                    open_fvs = set().union(*(step_records[oid]["free_vars"] for oid in step_open_cones[up_id]))
+                if port_err is None and (step_open_cones[up_id] - uncompiled_lean):
+                    open_fvs = set().union(*(step_records[oid]["free_vars"] for oid in (step_open_cones[up_id] - uncompiled_lean)))
                     bad_v = next((v for v in up_rec["ctx"] if v in open_fvs and smap.get(v) != ["var", v]), None)
                     if bad_v is not None:
                         port_err = f"禁止对未消开放前提或断口中的自由变元 {bad_v!r} 做非恒等代换"
@@ -359,15 +359,17 @@ def evaluate_sequent_ir(
                 open_premises[sid] = {"step_id": sid, "context": st_ctx_raw, "ctx_map": rec["ctx"], "sequent_expr": rec["out_exp"], "sequent_db": rec["out_db"]}; cone.add(sid)
             elif st["source"] == "standard_sig":
                 rule = str(st.get("rule") or "")
-                err = _check_standard_rule(rule, rec, [steps_by_id[u] for u in rec["up_ids"]], func_defs, step_open_cones, step_records, counter) if rule in _STANDARD_RULES else f"未知标准规则 {rule!r}"
+                err = _check_standard_rule(rule, rec, [steps_by_id[u] for u in rec["up_ids"]], func_defs, step_open_cones, step_records, counter, uncompiled_lean) if rule in _STANDARD_RULES else f"未知标准规则 {rule!r}"
                 if err is not None:
                     unbridged_gaps.append({"gap_id": f"gap:{sid}:rule", "step_id": sid, "kind": "RULE_PORT_MISMATCH", "reason": err, "rule": rule, "context": st_ctx_raw, "formula": seq_formula(rec["in_exps"], rec["out_exp"]), "inputs": rec["in_exps"], "output": rec["out_exp"]}); cone.add(sid)
             elif st["source"] == "object_proof":
                 if isinstance(st.get("proof"), dict) and st["proof"].get("kind") == "finite_model":
                     f_cone.add(sid)
-                rec["unclosed_def_funcs"] = {fn for fn, df in func_defs.items() if step_open_cones.get(df["uniqueness_step_id"], True) or step_finite_cones.get(df["uniqueness_step_id"], False)}
+                rec["unclosed_def_funcs"] = {fn for fn, df in func_defs.items() if (df["uniqueness_step_id"] not in step_open_cones) or (step_open_cones[df["uniqueness_step_id"]] - uncompiled_lean) or step_finite_cones.get(df["uniqueness_step_id"], False)}
                 op_gap, compiled_ok = verify_object_proof_step(sid, st, rec, proj, builtin_hashes, allow_probe_exec=allow_probe_exec, run_lean=run_lean, lean_cmd=lean_cmd, wsl_lean=wsl_lean)
                 if op_gap is not None:
+                    if not run_lean and rec.get("static_lean_ok") and not (cone - uncompiled_lean) and not f_cone:
+                        uncompiled_lean.add(sid)
                     unbridged_gaps.append(op_gap); cone.add(sid)
                 if sid == target_id:
                     target_object_compiled = compiled_ok and op_gap is None

@@ -155,7 +155,7 @@ _KV_QUOTED_SECRET_RE = re.compile(
     r"""(?i)(?:["']?(ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY|DEEPSEEK_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|api_key|auth_token|access_token|refresh_token|client_secret|private_key)["']?)\s*[:=]\s*["']([^"'\s]{16,})["']"""
 )
 _KV_UNQUOTED_ENV_SECRET_RE = re.compile(
-    r"""(?:^|\bexport\s+)(ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY|DEEPSEEK_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY)=([^\s#"'`]{16,})"""
+    r"""(?i)(?:^|[\s;|&])(?:export\s+|env\s+|set\s+(?:"(?=[A-Za-z_]))?)?(ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY|DEEPSEEK_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY)=([^\s#"'`;|&]{16,})"?"""
 )
 _SAFE_SECRET_PLACEHOLDER_SUBSTRS = (
     "via-router", "placeholder", "example", "dummy", "redacted", "your_", "your-",
@@ -165,7 +165,12 @@ _SAFE_SECRET_PLACEHOLDER_SUBSTRS = (
 
 def _is_safe_secret_placeholder(val: str) -> bool:
     v = val.strip()
-    if not v or any(ch in v for ch in ("<", ">", "[", "]", "{", "}", "$", "%", "/", "\\", "*", "...")):
+    if (
+        not v
+        or any(ch in v for ch in ("<", ">", "[", "]", "{", "}", "$", "%", "\\", "*", "..."))
+        or v.startswith(("/", "./", "../", "~/"))
+        or "://" in v
+    ):
         return True
     low = v.lower()
     if any(tok in low for tok in _SAFE_SECRET_PLACEHOLDER_SUBSTRS):
@@ -265,8 +270,8 @@ def _is_same_or_subpath_casefold(candidate: Path, parent: Path) -> bool:
 
 
 def _validate_ntfs_entry_name(name: str) -> Optional[str]:
-    if name == "-":
-        return "禁止使用单连字符 '-' 作为文件名或目录名（避免命令行校验工具误判为标准输入）"
+    if name.startswith("-"):
+        return f"禁止使用连字符 '-' 开头的文件名或目录名（避免命令行校验工具误判为标准输入或选项参数）: {name!r}"
     if name.endswith((" ", ".")):
         return f"文件名或目录名含尾随空格或尾随句点（同步至 Windows NTFS 会被静默截断）: {name!r}"
     if _WIN_ILLEGAL_CHAR_RE.search(name):
@@ -325,10 +330,14 @@ def _scan_text_lines_for_leaks(
                     "pattern": tok_name,
                     "detail": f"第 {line_no} 行疑似包含明文密钥或令牌 ({tok_name})，已脱敏拦截",
                 })
-        found_kv = False
+        seen_kv_spans: List[Tuple[int, int]] = []
         for kv_re in (_KV_QUOTED_SECRET_RE, _KV_UNQUOTED_ENV_SECRET_RE):
             for m_kv in kv_re.finditer(line):
+                span = m_kv.span()
+                if any(not (span[1] <= s0 or span[0] >= s1) for s0, s1 in seen_kv_spans):
+                    continue
                 if not _is_safe_secret_placeholder(m_kv.group(2)):
+                    seen_kv_spans.append(span)
                     violations.append({
                         "rule": "PLAINTEXT_TOKEN_LEAK",
                         "rel_path": rel_path,
@@ -336,10 +345,6 @@ def _scan_text_lines_for_leaks(
                         "pattern": f"kv_secret:{m_kv.group(1)}",
                         "detail": f"第 {line_no} 行疑似包含明文键值凭据赋值 ({m_kv.group(1)})，已脱敏拦截",
                     })
-                    found_kv = True
-                    break
-            if found_kv:
-                break
 
 
 def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:

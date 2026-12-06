@@ -490,25 +490,36 @@ def create_isolated_worktree(
                     _cleanup_git_worktree()
 
 
-def _snapshot_single_entry(root: Path, rel: str, *, fast_stat: bool = False, include_fast_digest: bool = False) -> Optional[str]:
+def _snapshot_single_entry(
+    root: Path, rel: str, *, fast_stat: bool = False, include_fast_digest: bool = False, allow_unreadable: bool = False,
+) -> Optional[str]:
     """计算单个路径在当前磁盘上的状态指纹（与 engines.snapshot_files 口径一致），用于回写前并发冲突核验。"""
+    from . import engines as _engines
+
     p = root / rel
-    if not os.path.lexists(p):
+    try:
+        st = p.lstat()
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    if _is_link(p):
+    if _is_link(p, st=st):
         return 'symlink:' + os.readlink(p)
-    st = p.lstat()
     if stat.S_ISDIR(st.st_mode):
         return 'directory:' + str(stat.S_IMODE(st.st_mode))
     if not stat.S_ISREG(st.st_mode):
         return 'special'
     mode = stat.S_IMODE(st.st_mode)
     if fast_stat:
-        base = f'stat:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{mode}'
-        if include_fast_digest:
-            return f'{base}:{hashlib.sha256(p.read_bytes()).hexdigest()}'
-        return base
-    return f'{hashlib.sha256(p.read_bytes()).hexdigest()}:{mode}'
+        base = _engines._stat_file_fingerprint(st)
+        if not include_fast_digest:
+            return base
+    try:
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    except PermissionError as exc:
+        unreadable = _engines._unreadable_file_fingerprint(exc, st) if allow_unreadable else None
+        if unreadable is None:
+            raise
+        return unreadable
+    return f'{base}:{digest}' if fast_stat else f'{digest}:{mode}'
 
 
 def commit_isolated_changes(
@@ -530,22 +541,14 @@ def commit_isolated_changes(
         readonly=False,
         ignore_dirs=wt.ignore_dirs,
         ignore_patterns=wt.ignore_patterns,
+        allow_unreadable=True,
     )
+    refused = {'committed': False, 'committed_files': [], 'scope_report': report}
+    if not report.get('scope_verified') or (allowed_paths is None and report.get('scope_violations')):
+        return refused
     if allowed_paths is None:
-        if not report.get('scope_verified') or report.get('scope_violations'):
-            return {
-                'committed': False,
-                'committed_files': [],
-                'scope_report': report,
-            }
         changed = list(report.get('changed_files') or ())
     else:
-        if not report.get('scope_verified'):
-            return {
-                'committed': False,
-                'committed_files': [],
-                'scope_report': report,
-            }
         fold = os.name == 'nt' or wt.src_root.as_posix().startswith('/mnt/')
         file_only_scopes = {
             s for s in scopes
@@ -577,8 +580,7 @@ def commit_isolated_changes(
         ]
         if bad_paths:
             return {
-                'committed': False,
-                'committed_files': [],
+                **refused,
                 'scope_report': {
                     **report,
                     'scope_violations': sorted(set(report.get('scope_violations') or ()) | set(bad_paths)),
@@ -586,6 +588,8 @@ def commit_isolated_changes(
             }
         net_set = {(str(p).casefold() if fold else str(p)) for p in (report.get('changed_files') or ())}
         changed = [p for p in candidate_paths if (p.casefold() if fold else p) in net_set]
+    if report.get('unreadable_changed_files'):
+        return refused
     if not changed:
         _enforce_human_locks(engine, writable=True, round_number=round_number)
         return {
@@ -804,11 +808,18 @@ def commit_isolated_changes(
                                 raise HarnessError(f'拒绝通过符号链接目录回写: {dp.relative_to(src_root).as_posix()}', 'scope_violation')
                             _add_op('delete', dp.relative_to(src_root).as_posix(), None, 0)
                     _add_op('delete', rel, None, 0)
+                st = None
                 try:
                     st = iso_path.lstat()
                     mode = stat.S_IMODE(st.st_mode) or 0o600
                     payload_bytes = iso_path.read_bytes()
                 except OSError as exc:
+                    if (st is not None and stat.S_ISREG(st.st_mode)
+                            and _engines._unreadable_file_fingerprint(exc, st) is not None):
+                        report['unreadable_changed_files'] = [raw_rel]
+                        if not scopes:
+                            report['scope_violations'] = [raw_rel]
+                        return refused
                     raise HarnessError(f'读取隔离工作树文件失败 {raw_rel}: {exc}', 'worktree_commit_error') from exc
                 _add_op('write', rel, payload_bytes, mode)
             else:
@@ -1076,9 +1087,17 @@ def commit_isolated_changes(
                     os.chmod(src_root, orig_root_mode)
             committed_unique = sorted(dict.fromkeys(committed))
             committed_snapshots = {
-                cp: _snapshot_single_entry(src_root, cp.rstrip('/'))
+                cp: _snapshot_single_entry(src_root, cp.rstrip('/'), allow_unreadable=True)
                 for cp in committed_unique
             }
+            unreadable_committed = [
+                cp for cp, state in committed_snapshots.items() if _engines._is_unreadable_snapshot(state)
+            ]
+            if unreadable_committed:
+                raise HarnessError(
+                    '隔离工作树回写后无法读取宿主文件', 'worktree_commit_error',
+                    unreadable_changed_files=unreadable_committed,
+                )
         except (OSError, HarnessError) as exc:
             rb_errors = _rollback_touched()
             host_residual = None

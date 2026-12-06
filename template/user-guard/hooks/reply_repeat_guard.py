@@ -2346,6 +2346,68 @@ def _verify_heavy_token_truth(reply: str, entries: Sequence[Dict[str, Any]]) -> 
     return True, ""
 
 
+_HEAVY_BATCH_SUBJECT = (
+    r"(?:本批(?:次|任务)?|本[次轮](?:派工|派单|批次|任务|重负载(?:派工|批次|任务)?)|整批(?:任务|派工|派单)?"
+    r"|各路(?:(?:派单|派工|任务)?流|任务)?"
+    r"|(?:全部|全数|所有)\s*(?:的\s*)?(?:(?:派单|派工|任务)?流|任务|子代理(?:的?任务)?))"
+    r"(?:\s*(?:（[^）\n]{1,16}）|\([^)\n]{1,16}\)))?"
+)
+_HEAVY_SUCCESS_CLAIM = re.compile(
+    rf"(?P<batch>{_HEAVY_BATCH_SUBJECT}\s*(?:[:：]\s*)?(?:(?:全部|全数|均|都)\s*)?(?:已经?\s*)?(?:顺利)?"
+    r"(?:成功|完成|通过)(?!率|度|情况|数|\s*(?:了\s*)?[\d,零一二三四五六七八九十两]+\s*(?:路|个|项))"
+    r"|\b(?:(?:all|every)\s+(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?"
+    r"(?:streams?|tasks?|sub[ -]?agents?(?:\s+tasks?)?)"
+    r"|(?:whole|entire)\s+batch)\s+(?:(?:has|have)\s+(?:been\s+)?)?(?:succeeded|completed|passed)\b)"
+    r"|(?:全部|全数)\s*(?:(?:均|都)\s*)?(?:已经?\s*)?(?:顺利)?(?:成功|完成|通过)"
+    r"|\ball\s+(?:succeeded|completed|passed)\b",
+    re.I,
+)
+_HEAVY_LOCAL_SUBJECT = re.compile(
+    r"(?:组件|断言|单测|测试(?:用例)?|编译|语法(?:检查)?|静态(?:检查|分析))\s*(?:[:：]\s*)?(?:已经?\s*)?$"
+    r"|\b(?:components?|assertions?|tests?|test cases?|builds?|compilation|syntax checks?|static (?:checks?|analysis))"
+    r"(?:\s+have)?\s*$",
+    re.I,
+)
+_HEAVY_LEADING_CONJUNCTION = re.compile(
+    r"^\s*(?:以及|并且?|而且|且|并|及|连同|还有|\band\b|\bas\s+well\s+as\b)",
+    re.I,
+)
+_HEAVY_COORDINATED_BATCH_SUBJECT = re.compile(
+    rf"(?:{_HEAVY_BATCH_SUBJECT}|批次|派工|派单|任务|子代理|流)\s*(?:、|以及|和|与|及|连同)"
+    r"|\b(?:batch|streams?|tasks?|sub[ -]?agents?)\s+and\b",
+    re.I,
+)
+_HEAVY_NEGATED_SUCCESS = re.compile(
+    r"(?:未(?:能)?|没有|并未|并非|非|严禁|禁止|勿|切勿|不(?:能|可|应|要|得|是)?)\s*"
+    r"(?:(?:宣称|声称|写成|误报为?|报告为?|视作|当作|认为|算作|达成|达到|代表)\s*)?$|\bnot\s+$",
+    re.I,
+)
+_HEAVY_FALSE_SUCCESS_VALUE = re.compile(r"\s*[:=：]\s*(?:false\b|否\b|0\s*(?=$|\|))", re.I)
+
+
+def _claims_all_heavy_work_succeeded(reply: str, *, disclosed_failure: bool) -> bool:
+    # 先将 Markdown 链接 [标签](URL) 展开为纯标签，并切开标题行，再逐分句核对成功表述的主语。
+    cleaned_reply = re.sub(r"\[([^\]\n]+)\]\([^)\n]+\)", r"\1", reply)
+    cleaned_reply = re.sub(r"(?m)^(#{1,6}\s+[^\n]+)\n", r"\1。\n", cleaned_reply)
+    for clause in re.split(r"[。！？!?；;，]|\n{2,}|\n(?=\s*(?:[#|>*-]|\d+\.))|(?<!\d),|,(?!\d)|\.(?=\s|$)", cleaned_reply):
+        clause = clause.replace("*", "").replace("`", "")
+        subject_start = 0
+        for claim in _HEAVY_SUCCESS_CLAIM.finditer(clause):
+            subject = clause[subject_start:claim.start()]
+            subject_start = claim.end()
+            if _HEAVY_NEGATED_SUCCESS.search(subject) or _HEAVY_FALSE_SUCCESS_VALUE.match(clause, claim.end()):
+                continue
+            if (
+                claim["batch"]
+                or not disclosed_failure
+                or _HEAVY_LEADING_CONJUNCTION.search(subject)
+                or not _HEAVY_LOCAL_SUBJECT.search(subject)
+                or _HEAVY_COORDINATED_BATCH_SUBJECT.search(subject)
+            ):
+                return True
+    return False
+
+
 def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decision, *, reconcile_only: bool = False):
     if (
         os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0")
@@ -2366,7 +2428,15 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
         entries.append(native)
     if not entries:
         return None
-    facts = re.sub(r"(?:无|零|没有)(?:任何)?(?:失败|超时)|\b(?:no|0) (?:fail(?:ed|ures?)|timeouts?)\b", "", reply, flags=re.I)
+    unquoted_reply = "\n".join(user_words.markdown_unquoted_lines(reply))
+    facts = re.sub(
+        r"\]\([^)\n]+\)|(?:无|零|没有)(?:任何)?(?:失败|超时)"
+        r"|(?:失败|超时)(?:数|流数|路数|项)?\s*(?:为|是|[:=：])?\s*(?:0|零)\b"
+        r"|(?:0|零)\s*(?:路|个|项)?\s*(?:失败|超时)"
+        r"|\b(?:no|0) (?:fail(?:ed|ures?)|timeouts?)\b"
+        r"|\b(?:fail(?:ed|ures?)|timeouts?)\s*[:=]\s*0\b",
+        " ", unquoted_reply, flags=re.I,
+    )
     failure = re.search(r"失败|超时|部分(?:完成|成功|通过)|\b(?:fail(?:ed|ures?)|time(?:d)?[ _-]?out|partial(?:ly)?|"
                         r"invalid_output|verification_failed|scope_violation)\b", facts, re.I)
     unsuccessful = [row for entry in entries if not entry.get("native") for row in entry.get("streams", [])
@@ -2437,29 +2507,22 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
                 if rec_name and not has_token(rec_name):
                     bound = False
                     missing_reconcile = True
-    unquoted_reply = "\n".join(user_words.markdown_unquoted_lines(reply))
-    non_neg_claims = re.sub(
-        r"(?:未|没有|并未|并非|非|严禁|禁止|勿|切勿|不(?:能|可|应|要|得)?)\s*"
-        r"(?:宣称|声称|写成|误报为?|报告为?|视作|当作|认为|算作)?\s*(?:全部|全数)(?:成功|完成|通过)"
-        r"|(?:全部|全数)(?:成功|完成|通过)\s*[:：]\s*(?:false|否|0)\b"
-        r"|\bnot\s+all\s+(?:succeeded|completed|passed)\b"
-        r"|\ball_succeeded\s*[:=]\s*false\b",
-        "",
-        unquoted_reply,
-        flags=re.I,
-    )
     has_incomplete_entry = any(entry.get("all_succeeded") is False for entry in entries)
     has_failed_stream = any(
-        (not entry.get("native")) and (
-            any(
-                row.get("succeeded") is False or str(row.get("status") or "").lower() not in ("", "ok")
-                for row in (entry.get("streams") or [])
+        (
+            any(row.get("succeeded") is False for row in (entry.get("streams") or []))
+            if entry.get("native")
+            else (
+                any(
+                    row.get("succeeded") is False or str(row.get("status") or "").lower() not in ("", "ok")
+                    for row in (entry.get("streams") or [])
+                )
+                or (not entry.get("streams") and entry.get("all_succeeded") is False)
             )
-            or (not entry.get("streams") and entry.get("all_succeeded") is False)
         )
         for entry in entries
     )
-    claims_all_ok = bool(re.search(r"(?:全部|全数)(?:成功|完成|通过)|\ball\s+(?:succeeded|completed|passed)\b", non_neg_claims, re.I))
+    claims_all_ok = _claims_all_heavy_work_succeeded(unquoted_reply, disclosed_failure=bool(failure))
     contradicted = (has_incomplete_entry and claims_all_ok) or (has_failed_stream and not failure)
     if status and tokens and token_truth_ok and receipt and bound and not contradicted:
         verified_ids = [str(entry["run_id"]) for entry in entries if not entry.get("native") and entry.get("run_id")]

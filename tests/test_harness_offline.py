@@ -6833,7 +6833,7 @@ else:
         fixture = self.root / 'batch.json'
         base = {'target': str(root), 'engine': 'codex:default', 'kind': 'code'}
         fixture.write_text(json.dumps([
-            {**base, 'stream_id': 'blocked', 'wave': 2, 'write_scope': ['a.py'], 'subtask': 'Blocked'},
+            {**base, 'stream_id': 'blocked', 'wave': 2, 'write_scope': ['a.py'], 'strict_upstream_root': True, 'subtask': 'Blocked'},
             {**base, 'stream_id': 'a', 'write_scope': ['a.py'], 'files': ['a.py', 'b.py'],
              'negative_scope_files': ['reserved.py'], 'env_contract': '使用离线夹具', 'subtask': 'Alpha'},
             {**base, 'stream_id': 'b', 'write_scope': ['b.py'], 'subtask': 'Beta'},

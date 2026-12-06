@@ -10,6 +10,7 @@ import fnmatch
 from fractions import Fraction
 import json
 import os
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from . import _facade
 from .config import (
+    _AGENT_INSTRUCTION_FILENAMES,
     HarnessError,
     IGNORED_DIRS,
     _atomic_json,
@@ -46,6 +48,10 @@ _GROUNDING_GENERIC_ACRONYMS = frozenset({
     'LLM', 'IDE', 'SDK', 'MCP', 'SSE', 'RPC', 'IPC', 'ABI', 'ENV', 'CWD', 'TMP', 'DIR', 'WIN', 'MAC', 'APP',
     'PRO', 'MAX', 'MIN', 'AVG', 'TTL', 'LRU', 'RPM', 'TPM', 'QPS', 'TUN', 'NAT', 'LAN', 'WAN', 'VPN', 'RFC', 'ISO',
     'DOI', 'UTC', 'GMT', 'CSC', 'ASCII', 'OAUTH', 'JWT', 'PEM',
+})
+
+_GROUNDING_AGENT_TOOLCHAIN_ACRONYMS = frozenset({
+    'AGY', 'CODEX', 'DSH', 'CC', 'CLAUDE', 'GEMINI', 'WSL2', 'WORKTREE',
 })
 
 _GROUNDING_EXTERNAL_CLIS = frozenset({
@@ -80,7 +86,7 @@ _GROUNDING_REPO_SCRIPT_TOKENS = (
 _GROUNDING_ANCHOR_EXTS = frozenset({
     '.py', '.f90', '.f95', '.f03', '.f08', '.f', '.for', '.c', '.cpp', '.cc', '.cxx', '.cu', '.cuh',
     '.h', '.hpp', '.hh', '.jl', '.rs', '.go', '.ts', '.js', '.cmake', '.toml', '.yaml', '.yml', '.json',
-    '.sh', '.bash', '.ps1', '.cfg', '.ini', '.lean', '.bib',
+    '.sh', '.bash', '.ps1', '.cfg', '.ini', '.lean', '.bib', '.inc', '.control', '.mk', '.def',
 })
 
 
@@ -320,6 +326,7 @@ def _extract_latest_changelog_section(raw_text):
 _GROUNDING_EXTRA_EXCLUDED_DIRS = frozenset({
     '.runtime', '.superpowers', '.tmp.driveupload', '.tmp.drivedownload',
     '.integration-evidence', '_gemini_handoff', '归档', '历史探索',
+    '.lake', '.elan', '.mkl', '.tools', '.conda', '.pixi', '.spack-env',
 })
 _GROUNDING_EXCLUDED_PREFIXES = ('archive_', 'outdated_', '归档_')
 
@@ -334,13 +341,14 @@ def _grounding_excluded_dirs():
     return base | {d.lower() for d in _GROUNDING_EXTRA_EXCLUDED_DIRS}
 
 
-def _is_grounding_excluded_dir(name, dpath, target):
+def _is_grounding_excluded_dir(name, dpath, target, excluded_dirs=None):
     if name in IGNORED_DIRS or _is_link(dpath / name):
         return True
     if target is not None and target.is_relative_to(dpath / name):
         return False
     low = name.lower()
-    return low in _grounding_excluded_dirs() or low.startswith(_GROUNDING_EXCLUDED_PREFIXES)
+    active_excluded = excluded_dirs if excluded_dirs is not None else _grounding_excluded_dirs()
+    return low in active_excluded or low.startswith(_GROUNDING_EXCLUDED_PREFIXES)
 
 
 def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allowed_text='', *, target=None):
@@ -375,10 +383,11 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
         for fam in capacity_units:
             capacity_units[fam].update(extracted_caps[fam])
 
+    excluded_dirs = _grounding_excluded_dirs()
     add_text(' '.join(_GROUNDING_CLIENT_READONLY_TOOLS))
     for dirpath, dirs, files in os.walk(root_dir, followlinks=False):
         dpath = Path(dirpath)
-        dirs[:] = sorted(d for d in dirs if not _is_grounding_excluded_dir(d, dpath, target))
+        dirs[:] = sorted(d for d in dirs if not _is_grounding_excluded_dir(d, dpath, target, excluded_dirs))
         for fname in sorted(files):
             fpath = dpath / fname
             if _is_link(fpath) or not fpath.resolve().is_relative_to(root_dir):
@@ -402,7 +411,9 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
                 continue
             if rel in exclude_rels:
                 continue
-            if fpath.suffix.lower() in _GROUNDING_ANCHOR_EXTS or rel in ('NOTICE', 'CMakeLists.txt'):
+            if (fpath.suffix.lower() in _GROUNDING_ANCHOR_EXTS
+                    or rel in ('NOTICE', 'CMakeLists.txt')
+                    or fname in ('Makefile', 'makefile', 'GNUmakefile', 'configure')):
                 txt = anchor_text(fpath)
                 if txt:
                     add_text(txt)
@@ -702,6 +713,13 @@ def _iter_fenced_shell_clauses(rel_path, raw_text):
 def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_upstream_repo=True):
     findings = []
     seen = set()
+    allowed_acronyms = _GROUNDING_GENERIC_ACRONYMS
+    if not is_upstream_repo:
+        doc_name = Path(rel_path).name.upper()
+        if (doc_name in _AGENT_INSTRUCTION_FILENAMES
+                or doc_name == 'GEMINI.MD'
+                or rel_path.lower() == '.github/copilot-instructions.md'):
+            allowed_acronyms = allowed_acronyms | _GROUNDING_AGENT_TOOLCHAIN_ACRONYMS
     baseline_low = baseline_text.lower() if baseline_text else ''
     baseline_words = (
         set(re.findall(r'[a-z0-9]+(?:[._-][a-z0-9]+)*', baseline_low)) | set(re.findall(r'[a-z0-9]+', baseline_low))
@@ -780,7 +798,7 @@ def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_u
         # 2. 全大写领域缩写词（零领域黑名单：必须存在于锚点语料、仓库文件名或基础计算机协议集合中）
         prose_no_urls = re.sub(r'https?://\S+', ' ', no_anti_quote)
         for acro in re.findall(r'(?<![A-Za-z0-9_])([A-Z][A-Z0-9]{2,})(?![A-Za-z0-9_])', prose_no_urls):
-            if (acro in _GROUNDING_GENERIC_ACRONYMS
+            if (acro in allowed_acronyms
                     or re.fullmatch(r'(?:R\d{1,2}|L\d+|V\d+|\d+M|\d+K|\d+G)', acro)
                     or acro.lower() in anchor['repo_names']
                     or acro.lower() in anchor['words']
@@ -1511,6 +1529,47 @@ def _audit_docs_hygiene(
     return findings
 
 
+_GENERAL_METADATA_STEMS = frozenset({'license', 'notice', 'copying', 'contributors'})
+_GENERAL_METADATA_EXTS = frozenset({'.md', '.rst', '.txt'})
+
+
+def _is_general_project_metadata(name):
+    low = name.lower()
+    if low == 'news.md':
+        return True
+    if '.' not in low:
+        return low in _GENERAL_METADATA_STEMS
+    stem, _, ext = low.partition('.')
+    if '.' in ext:
+        return False
+    dot_ext = f'.{ext}'
+    return dot_ext in _GENERAL_METADATA_EXTS and (stem in _GENERAL_METADATA_STEMS or stem == 'changelog')
+
+
+def _git_changed_svg_paths(git_toplevel, verified_commit, git_env):
+    fold = os.name == 'nt' or git_toplevel.as_posix().startswith('/mnt/')
+    changed = set()
+    for args in (
+        ['diff', '--name-only', '-z', '--no-ext-diff', '--no-renames', '--diff-filter=AMT', verified_commit, '--'],
+        ['ls-files', '--others', '--exclude-standard', '-z', '--'],
+    ):
+        try:
+            proc = subprocess.run(
+                ['git', '--no-optional-locks', '-C', str(git_toplevel), *args],
+                env=git_env, capture_output=True, check=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HarnessError(f'无法读取相对 Git 基线 {verified_commit} 的 SVG 变更集: {exc}') from exc
+        for name in proc.stdout.split(b'\0'):
+            if not name.lower().endswith(b'.svg'):
+                continue
+            rel_svg = posixpath.normpath(os.fsdecode(name).replace('\\', '/')).lstrip('./')
+            if not rel_svg or rel_svg == '.' or _is_link(git_toplevel / rel_svg):
+                continue
+            changed.add(rel_svg.casefold() if fold else rel_svg)
+    return changed
+
+
 def audit_doc_grounding(
     target_path,
     root_dir=None,
@@ -1570,23 +1629,39 @@ def audit_doc_grounding(
     doc_files = []
     if target.is_file():
         rel = target.relative_to(root).as_posix() if target.is_relative_to(root) else target.name
-        doc_files.append((target, rel))
+        if is_upstream_repo or not _is_general_project_metadata(target.name):
+            doc_files.append((target, rel))
     else:
-        skip_rels = {'LICENSE', 'NOTICE'} if is_upstream_repo else {'CHANGELOG.md', 'LICENSE', 'NOTICE'}
+        svg_fold = bool(git_toplevel and (os.name == 'nt' or git_toplevel.as_posix().startswith('/mnt/')))
+        changed_svgs = (
+            _git_changed_svg_paths(git_toplevel, verified_commit, git_env)
+            if not is_upstream_repo and verified_commit and git_toplevel else set()
+        )
+        excluded_dirs = _grounding_excluded_dirs()
         for dirpath, dirs, files in os.walk(target, followlinks=False):
             dpath = Path(dirpath)
-            dirs[:] = sorted(d for d in dirs if not _is_grounding_excluded_dir(d, dpath, target))
+            dirs[:] = sorted(d for d in dirs if not _is_grounding_excluded_dir(d, dpath, target, excluded_dirs))
             for fname in sorted(files):
                 fpath = dpath / fname
                 if _is_link(fpath):
                     continue
                 resolved_f = fpath.resolve()
                 rel = resolved_f.relative_to(root).as_posix() if resolved_f.is_relative_to(root) else resolved_f.relative_to(target).as_posix()
+                ext_low = fpath.suffix.lower()
                 is_codex_toml = _is_codex_agent_toml_rel(rel)
-                if fpath.suffix.lower() not in ('.md', '.tex', '.svg', '.rst') and not is_codex_toml:
+                if ext_low not in ('.md', '.tex', '.svg', '.rst') and not is_codex_toml:
                     continue
-                if rel in skip_rels or rel.startswith('tests/') or rel == 'template/user-guard/assets/logo.svg':
+                if rel in {'LICENSE', 'NOTICE'} or rel.startswith('tests/') or rel == 'template/user-guard/assets/logo.svg':
                     continue
+                if not is_upstream_repo:
+                    if _is_general_project_metadata(fname):
+                        continue
+                    if ext_low == '.svg':
+                        if not (git_toplevel and resolved_f.is_relative_to(git_toplevel)):
+                            continue
+                        git_rel_svg = resolved_f.relative_to(git_toplevel).as_posix()
+                        if (git_rel_svg.casefold() if svg_fold else git_rel_svg) not in changed_svgs:
+                            continue
                 doc_files.append((fpath, rel))
     exclude_rels = {rel for _, rel in doc_files}
     anchor = None if hygiene_only else _build_grounding_anchor(

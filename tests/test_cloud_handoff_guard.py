@@ -238,6 +238,28 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
             self.assertIn("<<'EOF_LIST_", merge_cmd)
             self.assertIn("<<'EOF_FILES_", merge_cmd)
 
+    def test_rejects_multi_var_unquoted_secrets_and_leading_hyphen_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            batch = Path(tmp) / "20261206_multi_kv_dash"
+            batch.mkdir()
+            key_name = "OPENAI_" + "API_KEY"
+            gem_key = "GEMINI_" + "API_KEY"
+            secret_val = "Zx9Yw8Vu7Ts6Rq5Po4/Nm3Lk2=="
+            win_val = "Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2"
+            line_text = f'export SAFE_VAR=placeholder_value {key_name}={secret_val}\nset "{gem_key}={win_val}"\n'
+            (batch / "setup.sh").write_bytes(line_text.encode("utf-8"))
+            (batch / "-bad_flag.txt").write_bytes(b"flag-like filename\n")
+            rc, out, _ = _run_cli("preflight", "--batch-dir", str(batch))
+            self.assertEqual(rc, 2)
+            patterns = [v.get("pattern") for v in out["violations"]]
+            self.assertIn(f"kv_secret:{key_name}", patterns)
+            self.assertIn(f"kv_secret:{gem_key}", patterns)
+            rules = [v["rule"] for v in out["violations"]]
+            self.assertIn("PLAINTEXT_TOKEN_LEAK", rules)
+            self.assertIn("UNSAFE_OR_LINKED_PATH", rules)
+            self.assertNotIn(secret_val, json.dumps(out, ensure_ascii=False))
+            self.assertNotIn(win_val, json.dumps(out, ensure_ascii=False))
+
 
 class TestCloudHandoffGuardResumeCheck(unittest.TestCase):
     def test_resume_check_parses_task_axiom_case_and_excludes_packet_manifest(self) -> None:

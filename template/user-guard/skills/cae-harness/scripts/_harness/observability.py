@@ -39,7 +39,7 @@ from .engines import _load_stream_event, _stream_event_parts, _stream_output_cha
 LIVE_SCHEMA_VERSION = 1
 TRACE_PAGE_MAX_BYTES = 64 * 1024
 TRACE_LINE_MAX_BYTES = 8 * 1024
-TRACE_QUEUE_MAXSIZE = 512
+TRACE_QUEUE_MAXSIZE = 2048
 HEARTBEAT_INTERVAL_SEC = 2.0
 _SUMMARY_MAX_BYTES = 512
 _MIN_OBSERVER_LEASE_SEC = 30.0
@@ -391,6 +391,8 @@ class RunObserver:
 
         self._queue_limit = max(16, int(queue_maxsize))
         self._queue: deque[Tuple[str, Dict[str, Any], bool]] = deque()
+        self._flush_lock = threading.Lock()
+        self._trace_fds: Dict[str, int] = {}
         self._writer_thread: Optional[threading.Thread] = None
 
         if self.enabled and self.plan_dir is not None:
@@ -476,8 +478,8 @@ class RunObserver:
         if code and code not in self._warnings and len(self._warnings) < 32:
             self._warnings.append(code)
 
-    def _record_trace_drop_locked(self, stream_id: str) -> None:
-        self._stream_states[str(stream_id or 'S1')]['dropped_events'] += 1
+    def _record_trace_drop_locked(self, stream_id: str, count: int = 1) -> None:
+        self._stream_states[str(stream_id or 'S1')]['dropped_events'] += count
         self._add_warning_locked('dropped_trace_events')
 
     def _snapshot_payload_locked(self) -> Dict[str, Any]:
@@ -498,56 +500,83 @@ class RunObserver:
     def _flush_live_snapshot(self) -> bool:
         if self.live_file is None:
             return False
-        with self._lock:
-            if not self._atexit_registered:
-                self._atexit_registered = True
-                atexit.register(self._atexit_finalize)
-            payload = self._snapshot_payload_locked()
-        if payload['status'] == 'running':
-            # 写入心跳独立于模型事件。过期只说明观测记录已陈旧。
-            payload['observer_expires_epoch'] = time.time() + max(
-                _MIN_OBSERVER_LEASE_SEC, 3 * self.heartbeat_interval_sec,
-            )
-        try:
-            if os.path.lexists(self.live_file) and _is_link(self.live_file):
-                raise OSError(f'拒绝写入符号链接快照: {self.live_file}')
-            local_snapshot = _redact_obs_value(payload)
-            if 'receipt_file' in payload:
-                local_snapshot['receipt_file'] = payload['receipt_file']
-            _atomic_json(self.live_file, local_snapshot)
-        except (OSError, HarnessError):
+        with self._flush_lock:
             with self._lock:
-                self._io_degraded = True
-                self._add_warning_locked('live_write_failed')
-            return False
-        if payload.get('status') in TERMINAL_LIVE_STATUSES:
-            with self._lock:
-                self._terminal_persisted_on_disk = True
-        return True
+                if not self._atexit_registered:
+                    self._atexit_registered = True
+                    atexit.register(self._atexit_finalize)
+                payload = self._snapshot_payload_locked()
+                if self._terminal_persisted_on_disk and payload.get('status') not in TERMINAL_LIVE_STATUSES:
+                    return True
+            if payload['status'] == 'running':
+                # 写入心跳独立于模型事件。过期只说明观测记录已陈旧。
+                payload['observer_expires_epoch'] = time.time() + max(
+                    _MIN_OBSERVER_LEASE_SEC, 3 * self.heartbeat_interval_sec,
+                )
+            try:
+                if os.path.lexists(self.live_file) and _is_link(self.live_file):
+                    raise OSError(f'拒绝写入符号链接快照: {self.live_file}')
+                local_snapshot = _redact_obs_value(payload)
+                if 'receipt_file' in payload:
+                    local_snapshot['receipt_file'] = payload['receipt_file']
+                _atomic_json(self.live_file, local_snapshot)
+            except (OSError, HarnessError):
+                with self._lock:
+                    self._io_degraded = True
+                    self._add_warning_locked('live_write_failed')
+                return False
+            if payload.get('status') in TERMINAL_LIVE_STATUSES:
+                with self._lock:
+                    self._terminal_persisted_on_disk = True
+            return True
 
-    def _append_trace_event(self, stream_id: str, event: Dict[str, Any]) -> None:
-        tpath = self._trace_path_for(stream_id)
+    def _close_trace_fds(self) -> None:
+        for sid_key in list(self._trace_fds):
+            fd = self._trace_fds.pop(sid_key, None)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def _append_trace_events(self, stream_id: str, events: Sequence[Dict[str, Any]]) -> None:
+        if not events:
+            return
+        sid_key = str(stream_id or 'S1')
+        tpath = self._trace_path_for(sid_key)
         if tpath is None:
             return
         try:
-            safe_event = _redact_obs_value(event)
-            raw_bytes = _trace_json_bytes(safe_event) + b'\n'
-            if len(raw_bytes) > TRACE_LINE_MAX_BYTES:
-                raw_bytes = _trace_json_bytes(_compact_trace_event(safe_event, TRACE_LINE_MAX_BYTES)) + b'\n'
-            fd = _open_append_no_link(tpath)
+            batch = bytearray()
+            for event in events:
+                safe_event = _redact_obs_value(event)
+                raw = _trace_json_bytes(safe_event)
+                if len(raw) + 1 > TRACE_LINE_MAX_BYTES:
+                    raw = _trace_json_bytes(_compact_trace_event(safe_event, TRACE_LINE_MAX_BYTES))
+                batch.extend(raw)
+                batch.extend(b'\n')
+            fd = self._trace_fds.get(sid_key)
+            if fd is None:
+                fd = _open_append_no_link(tpath)
+                self._trace_fds[sid_key] = fd
             try:
                 offset = os.fstat(fd).st_size
-                written = os.write(fd, raw_bytes)
-                if written != len(raw_bytes):
+                written = os.write(fd, batch)
+                if written != len(batch):
                     if os.fstat(fd).st_size == offset + written:
                         os.ftruncate(fd, offset)
                     raise OSError('轨迹记录未完整写入')
-            finally:
-                os.close(fd)
+            except BaseException:
+                stale_fd = self._trace_fds.pop(sid_key, None)
+                if stale_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(stale_fd)
+                raise
         except OSError:
             with self._lock:
                 self._io_degraded = True
-                self._record_trace_drop_locked(stream_id)
+                self._record_trace_drop_locked(sid_key, len(events))
+
+    def _append_trace_event(self, stream_id: str, event: Dict[str, Any]) -> None:
+        self._append_trace_events(stream_id, (event,))
 
     def _enqueue(self, item: Tuple[str, Dict[str, Any], bool]) -> bool:
         # 生产者持有状态锁，生命周期事件（force=True）享有额外预留容量以免被普通日志洪峰挤丢。
@@ -571,22 +600,23 @@ class RunObserver:
                     if remaining <= 0:
                         break
                     self._events_ready.wait(min(remaining, threading.TIMEOUT_MAX))
-                if self._queue:
-                    item = self._queue.popleft()
-                elif self._finish_status is not None:
+                if not self._queue and self._finish_status is not None:
                     self._mark_finished_locked(self._finish_status)
                     break
-                else:
-                    item = None
+                pending, self._queue = self._queue, deque()
 
             force = False
-            if item is not None:
-                stream_id, event, force = item
-                self._append_trace_event(stream_id, event)
+            streams: Dict[str, List[Dict[str, Any]]] = {}
+            for stream_id, event, flush_now in pending:
+                streams.setdefault(stream_id, []).append(event)
+                force |= flush_now
+            for stream_id, events in streams.items():
+                self._append_trace_events(stream_id, events)
             if force or time.monotonic() >= next_flush:
                 self._flush_live_snapshot()
                 next_flush = time.monotonic() + self.heartbeat_interval_sec
 
+        self._close_trace_fds()
         if not self._flush_live_snapshot():
             # 活跃期按刷新间隔重试。收尾只补试一次。
             self._flush_live_snapshot()
@@ -831,6 +861,8 @@ class RunObserver:
         wt = self._writer_thread
         if wt is not None and wt.is_alive():
             wt.join(timeout=1.5)
+        if wt is None or not wt.is_alive():
+            self._close_trace_fds()
         with self._lock:
             if not self.enabled or self.live_file is None:
                 return
@@ -853,7 +885,10 @@ class RunObserver:
                     self._atexit_registered = True
                     atexit.register(self._atexit_finalize)
         elif self.enabled and not self._terminal_persisted_on_disk:
+            self._close_trace_fds()
             self._flush_live_snapshot()
+        else:
+            self._close_trace_fds()
 
     def __enter__(self) -> 'RunObserver':
         return self

@@ -39,7 +39,7 @@
 | `grounding.py` | 零黑名单词法事实核验（含字节语义精确分数跨单位容量比对）与跨格式文档卫生检查 |
 | `reconcile.py` | 统一基线冻结、行段并集与客户端义务结算、消费批次 `delivery_outcome` 与严格 `gate` 终态判定并输出变更核对表 |
 | `read_plan.py` | 读前双维度尺寸评估、超大文件连续行段切分、`--emit-spec` 导出与跨端覆盖核对（`cross-check`） |
-| `dispatch.py` | `task`、`audit`、`gate`（含验收后快照越界复核）、`plan`、`batch`（含 `delivery_outcome` 归约与波次联动）、`followup` 与 CLI 主入口 |
+| `dispatch.py` | `task`、`audit`、`gate`（含验收后快照越界复核、未回写补丁抢救与连续同因失败止损）、`plan`、`batch`（含 `delivery_outcome` 归约与波次联动）、`followup` 与 CLI 主入口 |
 
 轨迹分页以字节为游标，每页上限为 64 KiB。队列达到容量时以 `dropped_events` 记录丢弃数，判断交付仍以最终回执和宿主改动为准。续接前，执行器核对工作目录、执行变体和已保存的会话历史。DSH 还核对历史文件头中的会话 ID 与工作目录，身份不符便停止续接。
 
@@ -139,7 +139,7 @@ WSL 调用 Windows CLI 时，PowerShell 监督进程先加入本次运行独占�
 
 ### 2. 读前分片、跨端核对与变更核对
 
-- **`read-plan`**：同时按安全输入 Token 预算与带行号内联字节上限评估体积，超大文件按结构切分为带重叠的连续行段并保留 `file_line_ranges`，标记跨片边（`cross_shard_edges`）并输出保守波次清单与可选 `--emit-spec`。
+- **`read-plan`**：同时按安全输入 Token 预算、带行号内联字节上限与非内联工具分页读取预算（`exceeds_tool_read_budget`）评估体积，超大文件按结构切分为带重叠的连续行段并保留 `file_line_ranges`，标记跨片边（`cross_shard_edges`）并输出保守波次清单与可选 `--emit-spec`。
 - **`cross-check`**：基于计划分母输出覆盖矩阵、全端共同盲区（`shared_blind_spots`）、保留原文的严重度分歧（`severity_divergent`）及 `r6_source_check_list` 原文件行号清单。
 - **`reconcile`**：支持手工运行与重负载完工自动触发，落盘至 `<plan_dir>/reconcile/<run_id>_reconcile.md`（不污染业务仓）；优先消费批次 `delivery_outcome` 确定性归约字段，按行段区间并集与要求客户端结算审阅义务，并严格核验 `gate` 终态与宿主回写状态（未提交隔离改动不混入宿主 `changed_files`）。
 

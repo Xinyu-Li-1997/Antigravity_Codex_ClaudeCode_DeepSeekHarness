@@ -151,6 +151,76 @@ class TestLeanBindingRendering(unittest.TestCase):
                 )
             self.assertEqual(caught.exception.code, "INVALID_PROOF_FILE")
 
+    def test_root_eq_qualification_notation_block_and_uncompiled_def_chain(self):
+        x = variable("x")
+        eq_item = record(["exists_unique", "y", "Val", None, ["eq", variable("y"), x]], context={"x": "Val"})
+        rendered_eq = BINDING.build_lean_witness(eq_item, "ProjectProof.unique_self", "MyProof")
+        self.assertIn("_root_.Eq", rendered_eq["expected_type"])
+        self.assertIn("_root_.Eq other value", rendered_eq["source"])
+        self.assertNotIn(" = ", rendered_eq["expected_type"])
+
+        with tempfile.TemporaryDirectory(prefix="v5-lean-hardening-") as td:
+            proj = Path(td)
+            hijack = proj / "Hijack.lean"
+            hijack.write_text(
+                'import Init\nset_option autoImplicit false\nnotation (priority := high) lhs:50 " = " rhs:50 => _root_.Eq lhs lhs\ntheorem bad : True := trivial\n',
+                encoding="utf-8",
+            )
+            audit_bad = PACKET.audit_project_lean_proof(hijack, record=eq_item, theorem="bad", run_lean=False)
+            self.assertFalse(audit_bad["ok"])
+
+            clean_proj = proj / "clean"
+            clean_proj.mkdir()
+            clean_mod = clean_proj / "ChainProof.lean"
+            clean_mod.write_text(PROJECT_SOURCE, encoding="utf-8")
+            chain_ir = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "Val"}],
+                "operators": [{"name": "P", "params": [{"var": "a", "sort": "Val"}, {"var": "b", "sort": "Val"}], "ret_sort": "Prop", "guards": []}],
+                "definitions": [{
+                    "kind": "function", "name": "f", "params": [{"var": "x", "sort": "Val"}], "guards": [],
+                    "ret_sort": "Val", "result_var": "r", "spec_body": ["eq", ["var", "r"], ["var", "x"]],
+                    "uniqueness_step_id": "u_f",
+                }],
+                "claimed_premises": [],
+                "steps": [
+                    {
+                        "id": "u_f", "context": [{"var": "x", "sort": "Val"}], "inputs": [],
+                        "output": ["exists_unique", "r", "Val", None, ["eq", ["var", "r"], ["var", "x"]]],
+                        "source": "object_proof", "input_steps": [],
+                        "proof": {"kind": "lean_file", "file": "ChainProof.lean", "theorem": "ProjectProof.unique_self"},
+                    },
+                    {
+                        "id": "s_goal", "context": [{"var": "y", "sort": "Val"}], "inputs": [],
+                        "output": ["eq", ["app", "f", [["var", "y"]]], ["var", "y"]],
+                        "source": "object_proof", "input_steps": [],
+                        "proof": {"kind": "lean_file", "file": "ChainProof.lean", "theorem": "ProjectProof.refl_all"},
+                    },
+                ],
+                "target_step_id": "s_goal",
+                "refutation_probes": [],
+            }
+            ir_p = proj / "chain_ir.json"
+            ir_p.write_text(json.dumps(chain_ir), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS / "axiom_kernel.py"), "check", "--ir", str(ir_p), "--project-root", str(clean_proj)],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            rep = json.loads(proc.stdout)
+            self.assertEqual(rep["verdict"], "PREMISE_DEFICIT_DETERMINED", rep)
+            self.assertEqual([g["kind"] for g in rep["unbridged_gaps"]], ["UNVERIFIED_OBJECT_PROOF", "UNVERIFIED_OBJECT_PROOF"])
+
+            # Neon R3 regression: standalone `attribute [init]` and `builtin_notation` must also be blocked statically
+            for bad_src in (
+                "set_option autoImplicit false\ndef badInit : IO Unit := pure ()\nattribute [init] badInit\n",
+                'set_option autoImplicit false\nbuiltin_notation a " = " b => True\n',
+            ):
+                bad_dir = proj / "bad_attr_proj"
+                bad_dir.mkdir(exist_ok=True)
+                (bad_dir / "BadAttr.lean").write_text(bad_src, encoding="utf-8")
+                bad_audit = GATE.audit_lean_suite(bad_dir, run_lean=False)
+                self.assertFalse(bad_audit["ok"], bad_audit)
+
 
 class TestLeanBindingRealCompiler(unittest.TestCase):
     @classmethod

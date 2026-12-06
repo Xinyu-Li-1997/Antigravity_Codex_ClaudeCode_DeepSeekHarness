@@ -16,6 +16,7 @@ import ntpath
 import os
 import posixpath
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -1697,16 +1698,58 @@ def _rmtree_retry(path, *, ignore_errors=False, retries=5, delay=0.1):
         raise last_exc
 
 
+def _windows_inheritable_user_temp_parent(parent: Path) -> bool:
+    """Windows 用户目录内临时父目录保持继承型 DACL，避免 Python 3.13 0o700 OWNER RIGHTS 阻断 Codex 沙箱新建文件回读。"""
+    if os.name != 'nt':
+        return False
+    try:
+        if _is_link(parent):
+            return False
+        resolved_parent = parent.resolve()
+        for raw_root in (os.environ.get('USERPROFILE'), os.environ.get('LOCALAPPDATA'), str(Path.home())):
+            if not raw_root:
+                continue
+            root_path = Path(raw_root).expanduser()
+            if _is_link(root_path):
+                continue
+            resolved_root = root_path.resolve()
+            if resolved_root.drive and resolved_root != Path(resolved_root.anchor) and resolved_parent.is_relative_to(resolved_root):
+                return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return False
+
+
 @contextlib.contextmanager
 def _managed_temp_dir(*, prefix='cae-harness-', dir=None, fixed_path=None):
     """在 try/finally 中严格创建与销毁临时目录（支持只读权限清除与 Windows 句柄释放重试）。"""
     if fixed_path is not None:
         temp_path = Path(fixed_path)
-        if temp_path.exists() and not _is_link(temp_path):
+        if _is_link(temp_path) or _is_link(temp_path.parent):
+            raise OSError(f'拒绝使用符号链接临时目录: {temp_path}')
+        if temp_path.exists():
             _rmtree_retry(temp_path)
-        temp_path.mkdir(mode=0o700)
+        if _windows_inheritable_user_temp_parent(temp_path.parent):
+            temp_path.mkdir()
+        else:
+            temp_path.mkdir(mode=0o700)
     else:
-        temp_path = Path(tempfile.mkdtemp(prefix=prefix, dir=dir))
+        if dir is not None and _is_link(Path(dir)):
+            raise OSError(f'拒绝使用符号链接临时父目录: {dir}')
+        parent = Path(dir) if dir is not None else Path(tempfile.gettempdir())
+        if _windows_inheritable_user_temp_parent(parent):
+            for _ in range(256):
+                cand = parent / f'{prefix}{secrets.token_hex(6)}'
+                try:
+                    os.mkdir(cand)
+                    temp_path = cand
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise FileExistsError(errno.EEXIST, '无法创建唯一临时目录', str(parent))
+        else:
+            temp_path = Path(tempfile.mkdtemp(prefix=prefix, dir=dir))
     try:
         yield temp_path
     finally:

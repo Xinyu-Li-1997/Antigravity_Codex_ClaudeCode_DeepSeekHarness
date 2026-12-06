@@ -120,7 +120,7 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
             args = [render(arg, bindings) for arg in expression[2]]
             return "(" + " ".join([operator_names[expression[1]], *args]) + ")"
         if head == "eq":
-            return f"({render(expression[1], bindings)} = {render(expression[2], bindings)})"
+            return f"(_root_.Eq {render(expression[1], bindings)} {render(expression[2], bindings)})"
         if head == "not":
             return f"(_root_.Not {render(expression[1], bindings)})"
         if head in {"and", "or"}:
@@ -177,7 +177,7 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
         unique_definition = (
             "universe unique_universe\n"
             "def binding_exists_unique {domain : Sort unique_universe} (predicate : domain → Prop) : Prop :=\n"
-            "  _root_.Exists (fun value => _root_.And (predicate value) (∀ other, predicate other → other = value))\n"
+            "  _root_.Exists (fun value => _root_.And (predicate value) (∀ other, predicate other → (_root_.Eq other value)))\n"
         )
     source = (f"import {project_module}\nset_option autoImplicit false\n{universes}"
               f"namespace {module_name}\n{unique_definition}"

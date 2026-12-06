@@ -2,6 +2,24 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [4.0.2] - 2026-12-06
+
+针对云端静态公理边界、Windows Python 3.13 隔离沙箱临时目录权限、波次细粒度依赖与门禁补丁抢救、非内联只读分页预算、并发回执防误杀以及重负载部分成功账单核验的加固版本。
+
+- **带类型相继式静态边界、Lean 记号封堵与云盘交接预检加固（`sequent_lean_proof.py`、`contract.py`、`lean_gate.py`、`faithfulness_packet.py`、`sequent_kernel.py`、`cloud_handoff_guard.py`、`journal-en.md`）**：
+  - 在 `sequent_lean_proof.py` 生成的期望类型与唯一存在辅助定义中统一使用 `_root_.Eq` 完全限定名；在 `contract.py` 与 `lean_gate.py` 中封堵 `notation`、`builtin_notation`、`builtin_macro`、`builtin_macro_rules`、`builtin_elab`、`builtin_elab_rules`、`declare_syntax_cat`、`infix`、`infixl`、`infixr`、`prefix`、`postfix` 及独立 `attribute [init]` 属性绑定，防止云端静态模式下重定义等号或注入初始化钩子。
+  - 在 `faithfulness_packet.py` 与 `sequent_kernel.py` 离线模式（`run_lean=False`）下区分静态合规 `lean_file` 保守函数唯一性证明链与真实未消开放前提，保留 `UNVERIFIED_OBJECT_PROOF` 缺口而不误报下游实参端口代换冲突。
+  - 在 `cloud_handoff_guard.py` 中收紧键值凭据占位符判定（拦截含正斜杠的 Base64 明文令牌与 Windows `set` 引号赋值），并拦截连字符 `-` 开头的文件名或目录名；在 `journal-en.md` 中补齐本机 `--isolation clean_room` 与云端隔离子代理双路径盲读说明。
+- **波次细粒度依赖、门禁补丁抢救、只读分页预算与快照容错加固（`config.py`、`dispatch.py`、`read_plan.py`、`engines.py`、`worktree.py`、`observability.py`）**：
+  - 在 `config.py` 的 `_managed_temp_dir` 中针对 Windows 用户目录内非链接临时父目录使用继承型目录创建，解决 Python 3.13 默认 `0o700` `OWNER RIGHTS` 保护型访问控制列表阻断 Codex 提权沙箱新建文件回读的问题，同时对用户目录外共享路径保持 `0o700` 隔离。
+  - 在 `dispatch.py` 中重构多波次依赖判定：新增 `depends_on` 显式前序流依赖与 `strict_upstream_root` 选项，取代旧版整仓根目录一刀切阻断，默认仅阻断 `write_scope` 或显式 `files` 与前序失败可写流存在交集的后续流，并为跳过流保留已声明的 `model` 字段。
+  - 在 `dispatch.py`、`engines.py` 与 `worktree.py` 中新增 `_salvage_uncommitted_gate` 与按需 `allow_unreadable` 抢救快照：保持执行期与回写期不可读文件严格拒收不变，同时在门禁未提交退出时跳过写范围内不可读项（记入 `salvage_skipped_unreadable`）并将可读净改动保存为 `salvaged_patch_file`；支持返修轮依据验收输出引用的写范围外既有文件返回经核实的 `insufficient_write_scope` 阻断，在排除构建临时产物干扰后对连续两轮零新改动同因失败触发 `verify_stalled_identical_failure` 早停，并在 `plan` 阶段前置运行 `_protect_verification_inputs`。
+  - 在 `dispatch.py` 与 `read_plan.py` 中新增非内联只读分页读取预算核算（`estimated_tool_read_chunks`、`non_inline_bytes`、`exceeds_tool_read_budget`）与不超过 `256 KiB` 的分片建议；自动豁免落入目标目录内的 `--output` 及其原子临时文件，在只读范围复核中将新增且验明结构的并发 `cae-harness` 回执单列为 `external_harness_receipts`。
+  - 在 `engines.py` 中合并 `parsed_cmd` 与 Shell 只读命令路径提取并校验常规文件存在性，支持连接号行段与破折号词干防截断，过滤临时工作树与 `mktemp` 路径误报并移除同名外部参考文件基名宽放；在 `observability.py` 中将 `TRACE_QUEUE_MAXSIZE` 提升至 `2048`，按流复用已打开轨迹文件描述符批量写入并串行化终态 `live` 快照落盘，消除云盘同步硬链接触发的二次打开丢帧。
+- **部分成功重负载账单主语判定与通用科学计算仓校核降噪（`reply_repeat_guard.py`、`grounding.py`、`tests/test_v402_hardening_offline.py`）**：
+  - 在 `reply_repeat_guard.py` 中新增 `_claims_all_heavy_work_succeeded` 分句主语核验，在如实披露批次失败或部分完成的前提下放行组件单测与断言局部通过陈述，同时严格拦截并列主语、括号流数及无失败披露的整批成功误报。
+  - 在 `grounding.py` 中精确豁免通用课题仓标准许可证与发行说明文件，排除 `.lake`、`.elan`、`.mkl`、`.tools` 等工具链缓存目录，为通用仓代理指令文件补充四端工具链标准缩写锚点，纳入 `.inc`、`.control`、`.mk`、`.def`、`Makefile` 与 `configure` 源码锚点，并在通用仓默认仅对 `--base-ref` 变更集或显式目标执行 SVG 断连检查（上游配置仓保持全量严检不变）。
+
 ## [4.0.1] - 2026-12-06
 
 针对 Windows 8.3 短路径运行环境、带类型相继式与 Lean 证明绑定健全性、网页派工桥接并发隔离、云盘交接预检以及公开文档与架构图的补丁完善版本。

@@ -8,6 +8,7 @@ import base64
 import collections
 import contextlib
 import datetime
+import errno
 import fnmatch
 import hashlib
 import itertools
@@ -682,8 +683,15 @@ def _block_contract(task, root, scopes, readonly, negative=()):
 def _verify_blocked_claim(claim, contract, roots, env, interop):
     reason = claim['reason']
     evidence = []
+    fold = bool(roots) and (os.name == 'nt' or Path(roots[0]).as_posix().startswith('/mnt/'))
+    folded_contract = (
+        {(k_reason, str(k_item).replace('\\', '/').casefold()): val for (k_reason, k_item), val in (contract or {}).items()}
+        if fold and contract else {}
+    )
     for item in claim['items']:
         fact = (contract or {}).get((reason, item))
+        if fact is None and folded_contract and not str(item).startswith('env:'):
+            fact = folded_contract.get((reason, str(item).replace('\\', '/').casefold()))
         if fact == 'required_input_absent' and not all(_missing_input(root, item) for root in roots):
             fact = None
         if fact == 'required_environment_unset' and (interop or item[4:] in env):
@@ -2062,10 +2070,38 @@ def _is_resolved_within(candidate, base_dir):
         return False
 
 
+_SHELL_READ_BOUNDARY = r'''(?:^|[\s'";&|=(])'''
+_SHELL_READ_WORD = r'''(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'|;&()<>$]+)'''
 _SHELL_READ_POS_RE = re.compile(
-    r'''(?:^|[\s'";&|=(])(?:cat|nl\s+-ba|sed\s+-n\s+'[^']+'|Get-Content)\s+(?:-(?:LiteralPath|Path)\s+)?(?:"([^"]+)"|'([^']+)'|([^\s"'|;&)$]+))''',
+    _SHELL_READ_BOUNDARY
+    + r'''(?:(?:cat|Get-Content)[ \t]+|sed[ \t]+-n[ \t]+(?:"[^"\r\n]+"|'[^'\r\n]+')[ \t]*)'''
+    + rf'''(?:<[ \t]*|-(?:LiteralPath|Path)[ \t]+|--[ \t]+)?({_SHELL_READ_WORD})''',
     re.I,
 )
+_SHELL_READ_ARGS_RE = re.compile(
+    _SHELL_READ_BOUNDARY + rf'''(nl|head|tail|rg|grep)((?:[ \t]+{_SHELL_READ_WORD})+)''', re.I,
+)
+_SHELL_READ_WORD_RE = re.compile(_SHELL_READ_WORD)
+_SHELL_SEARCH_PATTERN_OPTIONS = frozenset({'-e', '-f', '--regexp', '--file'})
+_SHELL_SEARCH_VALUE_OPTIONS = _SHELL_SEARCH_PATTERN_OPTIONS | {
+    '-A', '-B', '-C', '-d', '-D', '-m', '--after-context', '--before-context', '--context',
+    '--directories', '--devices', '--max-count', '--color', '--exclude', '--include', '--exclude-dir',
+}
+_SHELL_READ_VALUE_OPTIONS = {
+    'nl': {
+        '-b', '-d', '-f', '-h', '-i', '-l', '-n', '-s', '-v', '-w',
+        '--body-numbering', '--section-delimiter', '--footer-numbering', '--header-numbering',
+        '--line-increment', '--join-blank-lines', '--number-format', '--number-separator',
+        '--starting-line-number', '--number-width',
+    },
+    'head': {'-n', '-c', '--lines', '--bytes'},
+    'tail': {'-n', '-c', '-s', '--lines', '--bytes', '--sleep-interval', '--pid'},
+    'grep': _SHELL_SEARCH_VALUE_OPTIONS,
+    'rg': _SHELL_SEARCH_VALUE_OPTIONS | {
+        '-g', '-j', '-r', '-t', '-T', '--glob', '--iglob', '--ignore-file', '--threads',
+        '--replace', '--type', '--type-not', '--max-depth',
+    },
+}
 _SHELL_READ_PS_NAMED_RE = re.compile(
     r'''(?:^|[\s'";&|=(])(?:Get-Content|gc|Select-String|sls|type)\b[^;|&()\r\n]*?\s-(?:LiteralPath|Path)\s+(?:"([^"]+)"|'([^']+)'|([^\s"'|;&)$]+))''',
     re.I,
@@ -2093,18 +2129,42 @@ def _unescape_js_literal(raw):
     return re.sub(r'\\(.)', lambda m: _JS_SIMPLE_ESCAPES.get(m.group(1), m.group(0)), raw)
 
 
+def _unquote_shell_read_word(word):
+    return word[1:-1] if word.startswith(('"', "'")) else word
+
+
 def _extract_shell_read_paths(command):
     if not isinstance(command, str) or not command:
         return []
     # 兼容 Windows Codex 经 powershell.exe -Command 单引号嵌套转义生成的 '"'path' 形式。
     normalized = command.replace("'\"'", "'")
-    paths = []
-    for pattern in (_SHELL_READ_POS_RE, _SHELL_READ_PS_NAMED_RE, _SHELL_READ_DOTNET_OR_PY_RE):
+    paths = [_unquote_shell_read_word(match[1]) for match in _SHELL_READ_POS_RE.finditer(normalized)]
+    for pattern in (_SHELL_READ_PS_NAMED_RE, _SHELL_READ_DOTNET_OR_PY_RE):
         for match in pattern.finditer(normalized):
-            cand = next((g for g in match.groups() if g), '')
-            if cand and not cand.startswith(('-', '$')) and '$' not in cand:
-                paths.append(cand)
-    return paths
+            paths.append(next((g for g in match.groups() if g), ''))
+    for match in _SHELL_READ_ARGS_RE.finditer(normalized):
+        tool = match[1].lower()
+        value_options = _SHELL_READ_VALUE_OPTIONS[tool]
+        searching = tool in ('rg', 'grep')
+        has_pattern = not searching
+        options = True
+        words = iter(_SHELL_READ_WORD_RE.findall(match[2]))
+        for raw in words:
+            if options and raw == '--':
+                options = False
+            elif options and raw.startswith('-') and raw != '-':
+                flag, sep, _ = raw.partition('=')
+                if flag in value_options:
+                    has_pattern |= searching and flag in _SHELL_SEARCH_PATTERN_OPTIONS
+                    if not sep:
+                        next(words, None)
+                elif searching and raw.startswith(('-e', '-f')):
+                    has_pattern = True
+            elif has_pattern:
+                paths.append(_unquote_shell_read_word(raw))
+            else:
+                has_pattern = True
+    return [p for p in paths if p and not p.startswith(('-', '$')) and '$' not in p]
 
 
 def _extract_js_exec_read_paths(script):
@@ -2473,6 +2533,9 @@ def _lookup_ref_file(raw_path, ref_lookup):
 
 def _session_trace(events, root, stage_dir, *, ref_files=None):
     reads, pending, totals = set(), {}, {}
+    current = Path(stage_dir or root)
+    with contextlib.suppress(OSError, RuntimeError):
+        current = current.resolve()
     ref_lookup = _build_ref_file_lookup(ref_files)
     assistant_msgs, reasoning_msgs = collections.deque(maxlen=3), collections.deque(maxlen=3)
     for event in events:
@@ -2531,15 +2594,15 @@ def _session_trace(events, root, stage_dir, *, ref_files=None):
                 paths = pending.pop(call, []) if not _output_block_has_error(block) else []
             if kind in ('command_execution', 'exec_command_end') and node.get('exit_code') == 0:
                 paths = [cmd.get('path') for cmd in (node.get('parsed_cmd') or ()) if isinstance(cmd, dict) and cmd.get('type') == 'read']
-                if not paths and isinstance(node.get('command'), str):
-                    paths = _extract_shell_read_paths(node['command'])
+                paths.extend(_extract_shell_read_paths(node.get('command')))
             for path in paths:
                 if isinstance(path, str):
-                    current = stage_dir or root
                     cleaned_path = _strip_redacted_or_concrete_staging_prefix(path, stage_dir)
                     rel = _normalize_rel_file(cleaned_path, current)
                     if not ntpath.isabs(rel) and '\0' not in rel and _is_resolved_within(current / rel, current):
-                        reads.add(rel)
+                        with contextlib.suppress(OSError):
+                            if (current / rel).is_file():
+                                reads.add(rel)
                     elif ref_lookup:
                         ref_hit = _lookup_ref_file(path, ref_lookup) or _lookup_ref_file(cleaned_path, ref_lookup)
                         if ref_hit is not None:
@@ -2552,9 +2615,9 @@ def _session_trace(events, root, stage_dir, *, ref_files=None):
 
 
 _CITATION_SPAN_RE = re.compile(
-    r'\x60([^\x60\r\n]+?)(?:#L|:)(\d+)(?:(?:-L?)(\d+))?\x60'
-    r'|\x60([^\x60\r\n]+?)\x60(?:#L|:)(\d+)(?:(?:-L?)(\d+))?'
-    r'|([^\s\x60<>()\[\]"\'：,，;；。、！？【】「」『』（）〔〕｜–—]+?)(?:#L|:)(\d+)(?:(?:-L?)(\d+))?'
+    r'\x60([^\x60\r\n]+?)(?:#L|:)(\d+)(?:(?:[-–]L?)(\d+))?\x60'
+    r'|\x60([^\x60\r\n]+?)\x60(?:#L|:)(\d+)(?:(?:[-–]L?)(\d+))?'
+    r'|([^\s\x60<>()\[\]"\'：,，;；。、！？【】「」『』（）〔〕｜–—]+?)(?:#L|:)(\d+)(?:(?:[-–]L?)(\d+))?'
 )
 
 _CITATION_NOISE_CHARS_RE = re.compile(r'[\s｜、，；：！？【】「」『』（）〔〕{}\*\?<>"]')
@@ -2619,6 +2682,9 @@ def _citation_audit(result, root, reads, inlined, stage_dir=None, *, ref_files=N
             g = match.groups()
             quoted = g[0] or g[3]
             bare = g[6]
+            pos = match.start()
+            if bare and pos >= 2 and clean_body[pos - 1] in '–—' and clean_body[pos - 2].isascii() and clean_body[pos - 2].isalnum():
+                continue
             start = g[1] or g[4] or g[7]
             end = g[2] or g[5] or g[8]
             candidate = _clean_ref_path((quoted or bare).strip().lstrip('[').rstrip('.,;:'))
@@ -2778,6 +2844,8 @@ _PROMPT_ABS_PATH_RE = re.compile(
     r'|(/(?:home|Users|mnt/[a-z]|tmp|var/tmp|root|opt)/[^\s`"\'<>|()\[\]{}：,，;；。、！？【】「」『』（）]{2,260})'
     r')'
 )
+_PROMPT_TEMP_COMPONENT_RE = re.compile(r'(?:[^/]*\.X{6,}|cae-harness-[^/]+|cae_(?:[^/]*_)?verify[^/]*)', re.I)
+_PROMPT_WINDOWS_TEMP_RE = re.compile(r'^(?:[a-z]:|/mnt/[a-z])/.*?/appdata/local/temp/|^[a-z]:/windows/temp/')
 
 
 def _has_unsafe_ancestor_or_link(path):
@@ -3099,18 +3167,29 @@ def _detect_undeclared_cross_workspace_paths(prompt, target_dir, ref_files=None,
     for item in (ref_files or ()):
         raw = str(item.get('logical_path') if isinstance(item, dict) else item).strip().replace('\\', '/')
         if raw:
-            declared.add(raw.casefold() if (os.name == 'nt' or interop) else raw)
-            declared.add(posixpath.basename(raw).casefold())
+            norm_decl = posixpath.normpath(raw)
+            declared.add(norm_decl.casefold() if (os.name == 'nt' or interop) else norm_decl)
     scrubbed = re.sub(r'https?://\S+|file://\S+', ' ', prompt)
+    temp_roots = ['/tmp/', '/var/tmp/']
+    for key in ('TEMP', 'TMP'):
+        temp = os.environ.get(key, '').replace('\\', '/')
+        if temp and ntpath.isabs(temp) and temp.rstrip('/'):
+            temp_roots.append(posixpath.normpath(temp).lower().rstrip('/') + '/')
     undeclared = []
     seen = set()
     has_wsl_home_in_interop = False
     for match in _PROMPT_ABS_PATH_RE.finditer(scrubbed):
         cand = (match.group(1) or match.group(2) or '').rstrip('.,;:!?')
-        if not cand or '<' in cand or '>' in cand:
+        if not cand or '<' in cand or '>' in cand or scrubbed[max(0, match.start() - 6):match.start()].lower() == '<temp>':
             continue
         norm = cand.replace('\\', '/')
         low = norm.lower()
+        checked = posixpath.normpath(low)
+        tail = next((checked[len(base):] for base in temp_roots if checked.startswith(base)), '')
+        if not tail and (win_temp := _PROMPT_WINDOWS_TEMP_RE.match(checked)):
+            tail = checked[win_temp.end():]
+        if tail and any(_PROMPT_TEMP_COMPONENT_RE.fullmatch(part) for part in tail.split('/')):
+            continue
         # 仅关注明显的跨工作区文档/草稿/外部文件绝对路径，避免误报普通路径片段
         looks_file_or_ext = bool(
             re.search(r'/(?:brain|scratch|appdata|\.gemini|\.codex|\.claude|\.dsh)/', low)
@@ -3118,8 +3197,9 @@ def _detect_undeclared_cross_workspace_paths(prompt, target_dir, ref_files=None,
         )
         if not looks_file_or_ext:
             continue
-        key = norm.casefold() if (os.name == 'nt' or interop) else norm
-        if key in declared or posixpath.basename(norm).casefold() in declared:
+        norm_cand = posixpath.normpath(norm)
+        key = norm_cand.casefold() if (os.name == 'nt' or interop) else norm_cand
+        if key in declared:
             continue
         if root is not None:
             try:
@@ -3926,7 +4006,10 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             raise
         finally:
             if stage_dir is not None and stage_before is not None:
-                receipt['staged_scope'] = _safe_changes_report(stage_before, stage_dir, [], readonly, ignore_patterns=stage_ignore_patterns)
+                receipt['staged_scope'] = _safe_changes_report(
+                    stage_before, stage_dir, [], readonly, ignore_patterns=stage_ignore_patterns,
+                    allow_external_receipts=False,
+                )
             paths = []
             def output_events():
                 for _, _, stream, raw in outputs:
@@ -4080,12 +4163,27 @@ def read_agentignore_patterns(root):
 _FAST_SNAPSHOT_FILE_THRESHOLD = 500
 _FAST_SNAPSHOT_BYTES_THRESHOLD = 32 * 1024 * 1024
 _FAST_SNAPSHOT_DIRTY_HASH_LIMIT = 2 * 1024 * 1024
+_HARNESS_RECEIPT_MAX_BYTES = 16 * 1024 * 1024
 
 
 class _FileSnapshot(dict):
     """文件指纹映射。Git 元数据独立于路径键，供零改动核验使用。"""
 
     git_state = None
+
+
+def _stat_file_fingerprint(st):
+    return f'stat:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{stat.S_IMODE(st.st_mode)}'
+
+
+def _unreadable_file_fingerprint(exc, st):
+    if isinstance(exc, PermissionError) and exc.errno in (errno.EACCES, errno.EPERM):
+        return f'unreadable:{exc.errno}:{st.st_size}:{st.st_mtime_ns}'
+    return None
+
+
+def _is_unreadable_snapshot(value):
+    return isinstance(value, str) and value.startswith('unreadable:')
 
 
 def _snapshot_git(root, *, include_dirty):
@@ -4133,7 +4231,7 @@ def _snapshot_git(root, *, include_dirty):
         return False, set()
 
 
-def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=None):
+def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=None, allow_unreadable=False):
     """对独立任务目录作事后核对，排除 Git 元数据，不撤销文件。大目录自动切换元数据快快照避免全盘哈希耗时。"""
     root = Path(root)
     ignored = set(ignore_dirs) if ignore_dirs is not None else _snapshot_ignored_dirs()
@@ -4201,7 +4299,7 @@ def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=No
     for rel, path, st in regular_files:
         mode = stat.S_IMODE(st.st_mode)
         if use_fast_stat:
-            result[rel] = f'stat:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{mode}'
+            result[rel] = _stat_file_fingerprint(st)
             key = rel.casefold() if os.name == 'nt' else rel
             if st.st_size > fast_dirty_limit or key not in dirty:
                 continue
@@ -4209,7 +4307,16 @@ def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=No
             with path.open('rb') as stream:
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         except OSError as exc:
-            raise HarnessError(f'无法核对文件 {rel}: {exc}', snapshot_path=rel) from exc
+            is_perm_unreadable = _unreadable_file_fingerprint(exc, st)
+            unreadable = is_perm_unreadable if allow_unreadable else None
+            if unreadable is None:
+                raise HarnessError(
+                    f'无法核对文件 {rel}: {exc}',
+                    snapshot_path=rel,
+                    unreadable_file=bool(is_perm_unreadable),
+                ) from exc
+            result[rel] = unreadable
+            continue
         result[rel] = f'{result[rel]}:{digest}' if use_fast_stat else f'{digest}:{mode}'
     return result
 
@@ -4348,13 +4455,67 @@ def _snapshot_ignore_dirs_for(scopes=(), *, include_build=False):
     return ignored
 
 
-def _changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None, check_git=False, out_after=None):
+def _is_external_harness_receipt(root, rel, state):
+    from .observability import _open_regular_no_link
+
+    if not isinstance(state, str) or state.startswith(('symlink:', 'unreadable:')):
+        return False
+    try:
+        if _literal_input_path(rel) != rel:
+            return False
+        with os.fdopen(_open_regular_no_link(root / rel, os.O_RDONLY), 'rb') as source:
+            opened = os.fstat(source.fileno())
+            if opened.st_size > _HARNESS_RECEIPT_MAX_BYTES:
+                return False
+            data = source.read(_HARNESS_RECEIPT_MAX_BYTES + 1)
+            current = os.fstat(source.fileno())
+        current_stat = _stat_file_fingerprint(current)
+        if len(data) != opened.st_size or current_stat != _stat_file_fingerprint(opened):
+            return False
+        # 只豁免事后快照所见的版本，防止把随后替换的回执用于解释先前文件。
+        if state != current_stat:
+            digest = hashlib.sha256(data).hexdigest()
+            fingerprint = (
+                f'{current_stat}:{digest}' if state.startswith('stat:')
+                else f'{digest}:{stat.S_IMODE(current.st_mode)}'
+            )
+            if state != fingerprint:
+                return False
+        document = json.loads(data.decode('utf-8-sig'))
+    except (HarnessError, OSError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(document, dict)
+        and isinstance(document.get('status'), str)
+        and (
+            isinstance(document.get('invocation'), dict)
+            or isinstance(document.get('sanitized_invocation'), dict)
+            or isinstance(document.get('streams'), list)
+            or isinstance(document.get('completed_units'), list)
+            or isinstance(document.get('history'), list)
+        )
+        and (
+            (isinstance(document.get('schema_version'), int) and not isinstance(document.get('schema_version'), bool))
+            or isinstance(document.get('delivery_outcome'), str)
+            or isinstance(document.get('token_usage'), dict)
+            or isinstance(document.get('token_usage_summary'), dict)
+        )
+    )
+
+
+def _changes_report(
+    before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None,
+    check_git=False, out_after=None, allow_external_receipts=True, allow_unreadable=False,
+):
     before_uses_stat = any(
         isinstance(val, str) and val.startswith('stat:')
         for key, val in (before or {}).items()
         if key != '.' and not key.endswith('/')
     )
-    after = snapshot_files(root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, fast_stat=before_uses_stat)
+    after = snapshot_files(
+        root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns,
+        fast_stat=before_uses_stat, allow_unreadable=allow_unreadable,
+    )
     if out_after is not None:
         out_after.clear()
         out_after.update(after)
@@ -4363,8 +4524,27 @@ def _changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_
         if previous_git_state is False or previous_git_state != getattr(after, 'git_state', None):
             raise HarnessError('工作区 Git HEAD 或索引发生变化或无法核对')
     changes = changed_files(before, after)
-    if readonly or not scopes:
-        violations = changes if readonly else []
+    unreadable_changes = [
+        path for path in changes
+        if _is_unreadable_snapshot(before.get(path)) or _is_unreadable_snapshot(after.get(path))
+    ]
+    external_receipts = []
+    if readonly:
+        if allow_external_receipts and changes:
+            root_path = Path(root)
+            fold = os.name == 'nt' or root_path.as_posix().startswith('/mnt/')
+            before_paths = {(key.casefold() if fold else key).rstrip('/') for key in before}
+            external_receipts = [
+                path for path in changes
+                if path.endswith('.json')
+                and (path.casefold() if fold else path) not in before_paths
+                and _is_external_harness_receipt(root_path, path, after.get(path))
+            ]
+        receipt_paths = set(external_receipts)
+        violations = [path for path in changes if path not in receipt_paths]
+    elif not scopes:
+        # 缺少显式写范围时，无法确认不可读变更已获授权。
+        violations = list(unreadable_changes)
     else:
         before_files = {
             (k.casefold() if os.name == 'nt' else k)
@@ -4378,26 +4558,40 @@ def _changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_
         }
         file_only_scopes = before_files - before_dirs
         violations = [path for path in changes if not _scope_matches(path, scopes, file_only_scopes=file_only_scopes)]
-    return {'changed_files': changes, 'scope_violations': violations, 'scope_check': 'post_execution_snapshot',
-            'scope_notice': '需使用独立任务目录，快照无法区分并发写入来源，检查不自动回滚。'}
+    report = {
+        'changed_files': changes,
+        'scope_violations': violations,
+        'scope_check': 'post_execution_snapshot',
+        'scope_notice': '需使用独立任务目录，快照无法区分并发写入来源，检查不自动回滚。',
+    }
+    if unreadable_changes:
+        report['unreadable_changed_files'] = unreadable_changes
+    if external_receipts:
+        report['external_harness_receipts'] = external_receipts
+    return report
 
 
-def _safe_changes_report(before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None, check_git=False, out_after=None):
+def _safe_changes_report(
+    before, root, scopes, readonly, *, ignore_dirs=None, ignore_patterns=None,
+    check_git=False, out_after=None, allow_external_receipts=True, allow_unreadable=False,
+):
     try:
         report = _changes_report(
             before, root, scopes, readonly, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, check_git=check_git,
-            out_after=out_after,
+            out_after=out_after, allow_external_receipts=allow_external_receipts, allow_unreadable=allow_unreadable,
         )
         report['scope_verified'] = True
         return report
     except (HarnessError, OSError) as exc:
+        details = getattr(exc, 'details', {}) or {}
         return {
             'changed_files': None,
             'scope_violations': [],
             'scope_check': 'unverified',
             'scope_verified': False,
             'scope_error': str(exc),
-            'scope_error_path': getattr(exc, 'details', {}).get('snapshot_path'),
+            'scope_error_path': details.get('snapshot_path'),
+            **({'scope_error_unreadable': True} if details.get('unreadable_file') else {}),
         }
 
 
@@ -4406,6 +4600,7 @@ def _workspace_unchanged(before, root, ignore_dirs=None, ignore_patterns=None):
         return False
     scope = _safe_changes_report(
         before, root, [], True, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, check_git=True,
+        allow_external_receipts=False,
     )
     return scope['scope_verified'] and not scope['changed_files']
 

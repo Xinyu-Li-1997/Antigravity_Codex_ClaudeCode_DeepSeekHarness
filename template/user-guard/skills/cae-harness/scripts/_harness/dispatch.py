@@ -9,6 +9,7 @@ import concurrent.futures
 import contextlib
 import copy
 import datetime
+import fnmatch
 import functools
 import hashlib
 import ipaddress
@@ -20,6 +21,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -106,6 +108,7 @@ from .config import (
     _is_subscription_enabled,
     _literal_input_path,
     _local_command,
+    _managed_temp_dir,
     _optional_text,
     _positive_int,
     _protect_human_lock_destination,
@@ -130,6 +133,7 @@ from .engines import (
     _check_readonly_inline_transport,
     _check_writable_transport,
     _effective_isolation,
+    _expand_globstar_variants,
     _inline_readonly_cap_bytes,
     _lookup_inline_line_range,
     _normalize_isolation,
@@ -167,13 +171,21 @@ from .grounding import (
 )
 from .observability import (
     RunObserver,
+    _open_regular_no_link,
     _path_has_unsafe_link,
     _progress_callback,
+    _safe_stream_segment,
     cmd_status,
     cmd_trace,
     cmd_wait,
 )
-from .read_plan import cmd_cross_check, cmd_read_plan
+from .read_plan import (
+    _suggest_plan_shards,
+    _tool_read_budget_limits,
+    _tool_read_capacity,
+    cmd_cross_check,
+    cmd_read_plan,
+)
 from .reconcile import (
     _normalize_obligations,
     _normalize_reconcile_paths,
@@ -283,6 +295,224 @@ def _mark_uncommitted_worktree_changes(record, iso_changes=None, *, rollback_fai
     record['changed_files'] = []
 
 
+_GATE_SALVAGE_PRECAPTURE_MAX_FILES = 128
+_GATE_SALVAGE_PRECAPTURE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _copy_gate_patch_file(source, dest):
+    fd = _open_regular_no_link(source, os.O_RDONLY)
+    with os.fdopen(fd, 'rb') as src:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open('xb') as dst:
+            shutil.copyfileobj(src, dst)
+        dest.chmod(stat.S_IMODE(os.fstat(src.fileno()).st_mode))
+
+
+def _gate_patch_relpath(path):
+    rel = _literal_input_path(path)
+    if rel != path:
+        raise OSError(f'无法按原文件名保存隔离工作树补丁: {path!r}')
+    return rel
+
+
+def _gate_patch_bytes(directory):
+    env = _clean_git_env()
+    env.pop('GIT_CONFIG_PARAMETERS', None)
+    env.update(GIT_CEILING_DIRECTORIES=str(directory.parent), GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='0', GIT_ATTR_NOSYSTEM='1')
+    command = [
+        'git', '-c', 'core.quotePath=true', '-c', 'core.attributesFile=patch-attributes',
+        'diff', '--no-index', '--no-prefix', '--binary', '--no-renames', '--no-color',
+        '--no-ext-diff', '--no-textconv', '--', 'a', 'b',
+    ]
+    for binary in (False, True):
+        if binary:
+            # 非 UTF-8 的旧编码文件用 Git 二进制差异保留原始字节。
+            (directory / 'patch-attributes').write_bytes(b'* -diff\n')
+        diff = subprocess.run(command, cwd=directory, env=env, capture_output=True, timeout=30)
+        if diff.returncode not in (0, 1) or diff.stderr:
+            raise OSError(f'生成隔离工作树补丁失败: {diff.stderr.decode("utf-8", errors="replace").strip()}')
+        try:
+            diff.stdout.decode('utf-8')
+        except UnicodeDecodeError:
+            if binary:
+                raise
+        else:
+            return diff.stdout
+
+
+def _write_gate_salvage(args, wt, scopes, record, stream_id, directory, capture_error,
+                        *, worker_changes, negative):
+    baseline = wt.iso_before_snap
+    after = {}
+    net = _safe_changes_report(
+        baseline, wt.iso_root, scopes, readonly=False, ignore_dirs=wt.ignore_dirs,
+        ignore_patterns=wt.ignore_patterns, out_after=after, allow_unreadable=True,
+    )
+    if net['scope_verified'] is not True:
+        raise OSError(net['scope_error'])
+    fold = os.name == 'nt' or wt.iso_root.as_posix().startswith('/mnt/')
+    initial_keys = {rel.casefold() if fold else rel for rel in baseline}
+    if negative and any(_scope_matches(rel, negative, fold) for rel in net['changed_files']):
+        raise OSError('隔离工作树补丁命中负向禁止范围')
+    non_build_violations = [
+        rel for rel in net['scope_violations']
+        if not _is_verify_build_artifact(rel, initial_keys=initial_keys, negative=negative, fold=fold)
+    ]
+    if non_build_violations:
+        raise OSError('隔离工作树在补丁保存前出现写范围外变动')
+    unverified_round = bool(
+        net.get('unreadable_changed_files') or record.get('scope_error_unreadable')
+    )
+    paths = [
+        rel for rel in net['changed_files']
+        if (not scopes or _scope_matches(rel, scopes, fold))
+        and (
+            rel in worker_changes
+            or ((not worker_changes or unverified_round) and not _is_verify_build_artifact(
+                rel, initial_keys=initial_keys, negative=negative, fold=fold,
+            ))
+        )
+    ]
+    if set(paths).intersection(net['scope_violations']):
+        raise OSError('隔离工作树在补丁保存前出现写范围外变动')
+    paths = [rel for rel in paths if rel != '.' and not rel.endswith('/')]
+    if not paths:
+        return
+    if capture_error is not None:
+        raise OSError(f'无法保存隔离基准: {capture_error}')
+
+    plan_dir = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', None), caller=getattr(args, 'caller', None))
+    run_id = _safe_state_id(args._run_id)
+    segment = _safe_stream_segment(stream_id)
+    if segment != stream_id:
+        digest = hashlib.sha256(stream_id.encode('utf-8')).hexdigest()[:16]
+        segment = f'{segment[:96]}-{digest}'
+    path = plan_dir / 'salvage' / f'{run_id}_{segment}.patch'
+    _protect_human_lock_destination(path)
+    if _path_has_unsafe_link(path):
+        raise OSError(f'拒绝通过符号链接保存隔离工作树补丁: {path}')
+
+    # 只比较起止有净改动且已经过范围核验的文件，避免打包现有宿主改动与验收产物。
+    for side in ('a', 'b'):
+        (directory / side).mkdir()
+    skipped_unreadable = []
+    for rel in paths:
+        file_rel = _gate_patch_relpath(rel)
+        base_state = baseline.get(rel)
+        after_state = after.get(rel)
+        if (
+            (isinstance(base_state, str) and base_state.startswith('unreadable:'))
+            or (isinstance(after_state, str) and after_state.startswith('unreadable:'))
+        ):
+            skipped_unreadable.append(rel)
+            continue
+        dst_a = directory / 'a' / file_rel
+        dst_b = directory / 'b' / file_rel
+        try:
+            if base_state is not None:
+                if base_state.startswith('symlink:'):
+                    raise OSError(f'隔离工作树补丁路径不可为符号链接: {rel}')
+                precaptured = directory / 'baseline' / file_rel
+                if precaptured.exists():
+                    _copy_gate_patch_file(precaptured, dst_a)
+                else:
+                    src_expected = wt.src_before_snap.get(rel)
+                    if src_expected is None:
+                        raise OSError(f'超大规模写范围未预拷文件缺少初始快照基线: {rel}')
+                    _copy_gate_patch_file(wt.src_root / file_rel, dst_a)
+                    src_fast = isinstance(src_expected, str) and src_expected.startswith('stat:')
+                    copied_snap = worktree._snapshot_single_entry(
+                        directory / 'a', rel, fast_stat=src_fast, include_fast_digest=(src_expected or '').count(':') >= 5,
+                    )
+                    if src_fast:
+                        # fast_stat 含 mtime/ctime，校验复制后的字节大小与内容摘要一致
+                        exp_parts = str(src_expected).split(':')
+                        cop_parts = str(copied_snap or '').split(':')
+                        if len(exp_parts) < 2 or len(cop_parts) < 2 or exp_parts[1] != cop_parts[1] or (
+                            len(exp_parts) >= 6 and len(cop_parts) >= 6 and exp_parts[5] != cop_parts[5]
+                        ):
+                            raise OSError(f'超大规模写范围未预拷文件在宿主侧已变化，无法构造精确补丁基线: {rel}')
+                    elif copied_snap != src_expected:
+                        raise OSError(f'超大规模写范围未预拷文件在宿主侧已变化，无法构造精确补丁基线: {rel}')
+            if after_state is not None:
+                if after_state.startswith('symlink:'):
+                    raise OSError(f'隔离工作树补丁路径不可为符号链接: {rel}')
+                _copy_gate_patch_file(wt.iso_root / file_rel, dst_b)
+        except PermissionError:
+            dst_a.unlink(missing_ok=True)
+            dst_b.unlink(missing_ok=True)
+            skipped_unreadable.append(rel)
+            continue
+    if skipped_unreadable:
+        record['salvage_skipped_unreadable'] = sorted(dict.fromkeys(skipped_unreadable))
+    patch = _gate_patch_bytes(directory)
+    if patch:
+        _uguard.atomic_write_bytes(path, patch, reject_hardlink=True, link_check=_is_link)
+        record['salvaged_patch_file'] = str(path)
+
+
+@contextlib.contextmanager
+def _salvage_uncommitted_gate(args, wt, scopes, record, stream_id='S1', *, worker_changes=None, negative=()):
+    if wt is None:
+        yield
+        return
+    directory = capture_error = exc = None
+    fold = os.name == 'nt' or wt.iso_root.as_posix().startswith('/mnt/')
+    with contextlib.ExitStack() as cleanup:
+        try:
+            directory = cleanup.enter_context(_managed_temp_dir(prefix='gate-patch-', dir=wt.scratch_root.parent))
+            copied_count = 0
+            copied_bytes = 0
+            for rel, state in wt.iso_before_snap.items():
+                if (
+                    rel == '.'
+                    or rel.endswith('/')
+                    or state.startswith(('symlink:', 'unreadable:'))
+                ):
+                    continue
+                if not scopes or _scope_matches(rel, scopes, fold):
+                    file_rel = _gate_patch_relpath(rel)
+                    src_file = wt.iso_root / file_rel
+                    st_size = src_file.lstat().st_size
+                    if (copied_count >= _GATE_SALVAGE_PRECAPTURE_MAX_FILES
+                            or copied_bytes + st_size > _GATE_SALVAGE_PRECAPTURE_MAX_BYTES):
+                        continue
+                    with contextlib.suppress(PermissionError):
+                        _copy_gate_patch_file(src_file, directory / 'baseline' / file_rel)
+                        copied_count += 1
+                        copied_bytes += st_size
+        except (HarnessError, OSError) as capture_exc:
+            capture_error = capture_exc
+        try:
+            yield
+        except BaseException as error:
+            exc = error
+            raise
+        finally:
+            details = getattr(exc, 'details', {}) or {}
+            scope_state = record.get('scope_verified')
+            salvageable_unreadable = (
+                record.get('scope_error_unreadable') is True
+                or details.get('scope_error_unreadable') is True
+                or details.get('unreadable_file') is True
+            )
+            if (record.get('isolated_worktree_committed') is not True
+                    and (scope_state is True or salvageable_unreadable or (scope_state is None and exc is not None))
+                    and not record.get('scope_violations')
+                    and getattr(exc, 'status', '') != 'scope_violation' and not details.get('scope_violations')
+                    and (details.get('scope_verified') is not False or salvageable_unreadable)):
+                try:
+                    _write_gate_salvage(
+                        args, wt, scopes, record, stream_id, directory, capture_error,
+                        worker_changes=(worker_changes if worker_changes is not None
+                                        else set(record.get('worker_changed_files') or ())),
+                        negative=negative,
+                    )
+                except (HarnessError, OSError, subprocess.SubprocessError, UnicodeError) as salvage_exc:
+                    record['salvage_error'] = str(salvage_exc)
+
+
 _VERIFY_INPUT_NAME = re.compile(
     r'^(?:test|verify|assertions?|conftest)(?:[_.-]|$)|(?:^|[_.-])(?:tests?|[ar]?tol|tolerances?|thresholds?)(?:[_.-]|$)',
     re.I,
@@ -383,9 +613,89 @@ def _protect_verification_inputs(command, directory, scopes):
         )
 
 
+def _same_gate_verification_failure(entry, previous):
+    if not previous or any(
+        row.get('status') != 'verification_failed' or row.get('verification_executed') is not True
+        or not isinstance(row.get('verify_output_tail'), str)
+        for row in (entry, previous)
+    ):
+        return False
+    code = entry.get('verify_exit_code')
+    if code is None or code != previous.get('verify_exit_code'):
+        return False
+    tails = [
+        row['verify_output_tail'].replace('\r\n', '\n').replace('\r', '\n').strip()[-1000:]
+        for row in (entry, previous)
+    ]
+    return tails[0] == tails[1]
+
+
+_GATE_OUT_OF_SCOPE_REPAIR_NOTICE = (
+    '\n若核实报错根因完全位于 write_scope 之外的既有基线文件，且无法在授权范围内消除，'
+    "请按阻断契约返回 result.status='blocked'，result.reason='insufficient_write_scope'（即 block_reason='insufficient_write_scope'），"
+    '在 result.items 列出根因文件的仓库相对 POSIX 路径，'
+    '并在 result.evidence 给出可复核的路径与报错依据。勿在授权文件内做无效试探修改。\n'
+)
+
+_VERIFY_CITED_PATH_RE = re.compile(r'[A-Za-z0-9_./\\-]+')
+_VERIFY_CITED_EXTS = (
+    '.py', '.f90', '.f', '.for', '.c', '.cpp', '.cc', '.h', '.hpp',
+    '.jl', '.rs', '.md', '.tex', '.rst', '.json', '.toml', '.yaml', '.yml', '.sh', '.ps1',
+)
+
+
+def _verifier_cited_out_of_scope_contract(verify_output, root, scopes, negative=()):
+    """提取上一轮验收输出提及且位于 write_scope 之外（或命中负向范围）的既有常规文件，供返修轮阻断复核。"""
+    if not verify_output or (not scopes and not negative):
+        return {}
+    root_path = Path(root).resolve()
+    fold = os.name == 'nt' or root_path.as_posix().startswith('/mnt/')
+    candidates = set()
+    for raw_tok in _VERIFY_CITED_PATH_RE.findall(str(verify_output)[-8000:]):
+        tok = raw_tok.strip('./\\')
+        if not tok or len(tok) > 512:
+            continue
+        if '/' in tok or '\\' in tok:
+            parts = [p for p in tok.replace('\\', '/').split('/') if p and p != '.']
+            if not parts or '..' in parts:
+                continue
+            max_tail = min(len(parts), 8)
+            for start in range(len(parts) - max_tail, len(parts)):
+                candidates.add('/'.join(parts[start:]))
+        elif '.' in tok:
+            base_parts = tok.split('.')
+            if len(base_parts) >= 2 and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', bp) for bp in base_parts):
+                for end in range(len(base_parts), 0, -1):
+                    candidates.add('/'.join(base_parts[:end]) + '.py')
+            if tok.lower().endswith(_VERIFY_CITED_EXTS):
+                candidates.add(tok)
+    facts = {}
+    for rel_cand in sorted(candidates):
+        actual_rel = (
+            worktree._find_actual_case_rel(root_path, rel_cand)
+            if fold
+            else (rel_cand if (root_path / rel_cand).exists() else None)
+        )
+        if not actual_rel or actual_rel == '.':
+            continue
+        full_path = root_path / actual_rel
+        try:
+            if _path_has_unsafe_link(full_path) or not full_path.is_file():
+                continue
+        except OSError:
+            continue
+        out_of_scope = bool(scopes and not _scope_matches(actual_rel, scopes, fold))
+        in_negative = bool(negative and _scope_matches(actual_rel, negative, fold))
+        if out_of_scope or in_negative:
+            facts['insufficient_write_scope', actual_rel] = 'verifier_cited_outside_write_scope'
+            if fold and rel_cand != actual_rel:
+                facts['insufficient_write_scope', rel_cand] = 'verifier_cited_outside_write_scope'
+    return facts
+
+
 def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_fn=None, max_rounds=3,
                           caller='caller', timeout_sec=600, write_scope=None, *, verify_base_env=None,
-                          negative_scope_files=None, history=None, engine=None):
+                          negative_scope_files=None, history=None, engine=None, ignore_patterns=None):
     if not str(verify_cmd).strip():
         raise HarnessError('--verify-cmd 不能为空白命令')
 
@@ -410,7 +720,8 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
     # Gate 必须记录验收生成的 build 产物，并检查工作代理是否越界修改它们。
     # 其余缓存目录沿用默认排除配置；显式授权的顶层目录重新纳入快照。
     ignored = _snapshot_ignore_dirs_for(scopes, include_build=True)
-    ignore_patterns = read_agentignore_patterns(target_dir)
+    if ignore_patterns is None:
+        ignore_patterns = read_agentignore_patterns(target_dir)
     worker_changes = set()
     verification_changes = set()
     violations = set()
@@ -429,9 +740,12 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             scope_failure.update(scope_error_phase=phase, scope_error=str(exc))
             if round_number is not None:
                 scope_failure['scope_error_round'] = round_number
-            path = getattr(exc, 'details', {}).get('snapshot_path') or getattr(exc, 'filename', None)
+            exc_details = getattr(exc, 'details', {}) or {}
+            path = exc_details.get('snapshot_path') or getattr(exc, 'filename', None)
             if path is not None:
                 scope_failure['scope_error_path'] = str(path)
+            if exc_details.get('unreadable_file'):
+                scope_failure['scope_error_unreadable'] = True
             return None
 
     initial = checked_snapshot('preflight')
@@ -445,7 +759,9 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
         prompt = (f"按授权任务修改当前目录，允许写入范围为 {scopes or '调用方授权的目标工作目录'}。"
                   f'严禁在目标工作目录外创建、修改或删除任何文件或目录（含严禁向目录外执行 git worktree add）。\n'
                   f'{task_desc}\n验收命令为 {verify_cmd}。不得通过放宽验收要求取得通过。'
-                  f'Git 提交与推送由当前总控负责。不要调用本编排器或改变其他会话。\n上一轮反馈:\n{last_error[-3500:]}')
+                  f'Git 提交与推送由当前总控负责。不要调用本编排器或改变其他会话。'
+                  + (_GATE_OUT_OF_SCOPE_REPAIR_NOTICE if number >= 2 else '\n')
+                  + f'上一轮反馈:\n{last_error[-3500:]}')
         entry = {'round': number, 'passed': False, 'verify_exit_code': None, 'verification_executed': False}
         emit_event('gate_round_started', round=number, caller=caller)
         worker_ok = False
@@ -538,8 +854,21 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
                     verification_scope_violations=sorted(verify_violations),
                     scope_violations=sorted(set(entry.get('scope_violations') or ()) | set(verify_violations)),
                 )
+        previous = history[-1] if history else None
         history.append(entry)
         if status != 'verification_failed' or not entry['verification_executed']:
+            break
+        prev_verify_substantive = [
+            p for p in ((previous or {}).get('verification_changed_files') or ())
+            if not _is_verify_build_artifact(p, initial_keys=initial_keys, negative=neg_scopes, fold=fold)
+        ]
+        if (
+            number >= 2
+            and not round_changes
+            and not prev_verify_substantive
+            and _same_gate_verification_failure(entry, previous)
+        ):
+            entry['verify_stalled_identical_failure'] = True
             break
     final = checked_snapshot('final') if not scope_failure else None
     raw_net_changes = changed_files(initial, final) if final is not None else None
@@ -580,6 +909,8 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
             'scope_verified': not scope_failure,
             'scope_notice': '需使用独立任务目录，快照无法区分并发写入来源。验收命令产物单独记录，非白名单越界写按 scope_violation 拦截。',
              **extra_verify_viols, **extra_quota, **scope_error, **timeout_details,
+             **({'verify_stalled_identical_failure': True}
+                if history and history[-1].get('verify_stalled_identical_failure') else {}),
              **({'blockage': blockage} if blockage else {})}
 
 
@@ -597,6 +928,33 @@ def _target(args):
     if not target.exists():
         raise HarnessError(f'目标不存在: {target}')
     return target, target if target.is_dir() else target.parent
+
+
+def _escape_glob_literal(path):
+    return re.sub(r'[*?\[]', lambda match: f'[{match[0]}]', path)
+
+
+def _output_snapshot_patterns(args, root):
+    raw_output = getattr(args, 'output', '')
+    if not raw_output:
+        return []
+    try:
+        output = Path(raw_output).expanduser()
+        resolved = output.resolve()
+        rel = resolved.relative_to(root)
+        if rel == Path('.') or resolved.is_dir() or _path_has_unsafe_link(output):
+            return []
+    except (OSError, RuntimeError, ValueError):
+        return []
+    args._output_inside_target = True
+    # 原子回执写入使用同目录、当前进程号与 UUID 组成的临时文件名。
+    temp = rel.with_name(f'.{rel.name}.tmp.{os.getpid()}.').as_posix()
+    return [_escape_glob_literal(rel.as_posix()), _escape_glob_literal(temp) + '[0-9a-f]' * 32]
+
+
+def _dispatch_snapshot_patterns(args, root):
+    patterns = [] if getattr(args, 'dry_run', False) else read_agentignore_patterns(root)
+    return patterns + _output_snapshot_patterns(args, root)
 
 
 def _input_envelope(args, target, stream=None):
@@ -923,7 +1281,7 @@ def _invoke_gate_round(worker, *args, previous, round_number, isolated, variant_
 
 def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, scopes, profile, kind, estimated_tokens, batch,
                   *, verify_base_env=None, ref_files=None, worker_extra_env=None, logical_target_dir=None,
-                  negative_scope_files=None, observer=None, stream_id='S1'):
+                  negative_scope_files=None, observer=None, stream_id='S1', ignore_patterns=None):
     receipts = []
     history = []
     block_contract = _block_contract(text, logical_target_dir or root, scopes, False, negative_scope_files or ())
@@ -969,8 +1327,21 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
             entry['escalation_blocked_reason'] = escalation_blocked_reason
         receipts.append(entry)
         extra_kw = {'ref_files': ref_files} if ref_files else {}
-        if block_contract:
-            extra_kw['block_contract'] = block_contract
+        round_contract = dict(block_contract or {})
+        if number >= 2 and prior_round:
+            prompt_fb_idx = prompt.rfind('上一轮反馈:\n')
+            prompt_fb = prompt[prompt_fb_idx + len('上一轮反馈:\n'):] if prompt_fb_idx >= 0 else ''
+            combined_verify = '\n'.join(filter(None, (
+                prompt_fb,
+                prior_round.get('verify_output_tail') or '',
+                prior_round.get('error') or '',
+            )))
+            round_contract.update(_verifier_cited_out_of_scope_contract(
+                combined_verify,
+                logical_target_dir or root, scopes, negative_scope_files or (),
+            ))
+        if round_contract:
+            extra_kw['block_contract'] = round_contract
         if worker_extra_env is not None:
             extra_kw['extra_env'] = worker_extra_env
         if logical_target_dir is not None:
@@ -990,7 +1361,7 @@ def _run_cli_gate(args, root, requested_target, text, caller, engine, backends, 
             caller=getattr(args, 'caller', None), write_scope=scopes, **extra_kw,
         )
 
-    gate_kw = {}
+    gate_kw = {'ignore_patterns': ignore_patterns} if ignore_patterns is not None else {}
     if verify_base_env is not None:
         gate_kw['verify_base_env'] = verify_base_env
     if negative_scope_files:
@@ -1053,7 +1424,7 @@ def _run_gate_with_fallback(args, root, requested_target, text, caller, engine, 
                             scopes, profile, kind, estimated_tokens, batch,
                             verify_base_env=verify_base_env, ref_files=ref_files,
                             worker_extra_env=verify_base_env, logical_target_dir=logical_root,
-                            negative_scope_files=negative_scope_files, **obs_gate_kw)
+                            negative_scope_files=negative_scope_files, ignore_patterns=ignore_patterns, **obs_gate_kw)
         if (res.get('status') != 'quota_exhausted' or not getattr(args, 'fallback_on_quota', False)
                 or getattr(args, '_approved_ticket', None) or 'quota_fallback' in meta
                 or not _gate_can_replay(res, replay_before, exec_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)):
@@ -1082,16 +1453,20 @@ def _run_gate_with_fallback(args, root, requested_target, text, caller, engine, 
                              scopes, selected, kind, estimated_tokens, batch,
                              verify_base_env=verify_base_env, ref_files=ref_files,
                              worker_extra_env=verify_base_env, logical_target_dir=logical_root,
-                             negative_scope_files=negative_scope_files, **obs_gate_kw)
+                             negative_scope_files=negative_scope_files, ignore_patterns=ignore_patterns, **obs_gate_kw)
 
     if not use_iso_wt:
         return _execute_in_dir(root, requested_target, before, None, None)
 
-    with worktree.create_isolated_worktree(
-        root, mode=wt_reason, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns,
-    ) as wt:
+    result = {}
+    with (
+        worktree.create_isolated_worktree(
+            root, mode=wt_reason, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns,
+        ) as wt,
+        _salvage_uncommitted_gate(args, wt, scopes, result, stream_id, negative=negative_scope_files or ()),
+    ):
         iso_target = (wt.iso_root / requested_target.relative_to(root)) if requested_target.is_file() else wt.iso_root
-        result = _execute_in_dir(wt.iso_root, iso_target, wt.iso_before_snap, wt.tool_env, root)
+        result.update(_execute_in_dir(wt.iso_root, iso_target, wt.iso_before_snap, wt.tool_env, root))
         for h_entry in result.get('history') or ():
             h_inv = h_entry.get('invocation') if isinstance(h_entry, dict) else None
             if isinstance(h_inv, dict):
@@ -1257,6 +1632,7 @@ def cmd_assess(args):
 def cmd_audit(args):
     _begin_dispatch(args)
     target, root = _target(args)
+    snap_patterns = _dispatch_snapshot_patterns(args, root)
     ref_files = _resolve_ref_files(args)
     caller = resolve_caller(args.caller)
     backends = _args_backends(args)
@@ -1311,7 +1687,6 @@ def cmd_audit(args):
     if getattr(args, '_selection_fallback', None):
         meta['quota_fallback'] = args._selection_fallback
     batch = _QuotaBatch(args.retry_quota)
-    snap_patterns = read_agentignore_patterns(root) if not args.dry_run else None
     fallback_before = snapshot_files(root, ignore_patterns=snap_patterns) if getattr(args, 'fallback_on_quota', False) and not args.dry_run else None
     try:
         _prepare_execution(backends, engines, batch, dry_run=args.dry_run)
@@ -1539,6 +1914,7 @@ def cmd_gate(args):
     if not str(args.verify_cmd).strip():
         raise HarnessError('--verify-cmd 不能为空白命令')
     requested_target, root = _target(args)
+    snap_patterns = _dispatch_snapshot_patterns(args, root)
     ref_files = _resolve_ref_files(args, target_dir=root)
     text = _task_text(args)
     backends = _args_backends(args)
@@ -1565,7 +1941,6 @@ def cmd_gate(args):
     if ref_files:
         meta['ref_files'] = list(ref_files)
     snap_ignored = _snapshot_ignore_dirs_for(scopes, include_build=True)
-    snap_patterns = read_agentignore_patterns(root) if not args.dry_run else None
     fallback_before = (
         snapshot_files(root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
         if getattr(args, 'fallback_on_quota', False) and not args.dry_run else None
@@ -1645,6 +2020,7 @@ def cmd_task(args):
     if args.kind == 'code' and args.verify_cmd is not None and not str(args.verify_cmd).strip():
         raise HarnessError('--verify-cmd 不能为空白命令')
     requested_target, root = _target(args)
+    snap_patterns = _dispatch_snapshot_patterns(args, root)
     text = _task_text(args)
     files, negative, contract = _input_envelope(args, requested_target)
     ref_files = _resolve_ref_files(args)
@@ -1693,7 +2069,6 @@ def cmd_task(args):
     if not readonly:
         payload['verification_executed'] = False
     snap_ignored = None if readonly else _snapshot_ignore_dirs_for(scopes, include_build=bool(args.verify_cmd))
-    snap_patterns = read_agentignore_patterns(root) if not args.dry_run else None
     fallback_before = (
         snapshot_files(root, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns)
         if getattr(args, 'fallback_on_quota', False) and not args.dry_run else None
@@ -2398,6 +2773,7 @@ def _begin_dispatch(args):
     args._dispatch_started = time.monotonic()
     args._human_lock_notice = None
     args._human_lock_observation_error = None
+    args._output_inside_target = False
     if not getattr(args, '_run_id', ''):
         args._run_id = uuid.uuid4().hex
     ticket_id = getattr(args, 'ticket', '')
@@ -2806,6 +3182,10 @@ def _dispatch_print(args, payload):
         payload['human_lock_notice'] = args._human_lock_notice
     if getattr(args, '_human_lock_observation_error', None):
         payload.setdefault('human_lock_observation_error', args._human_lock_observation_error)
+    if getattr(args, '_output_inside_target', False):
+        payload.setdefault('preflight_diagnostics', []).append(
+            '--output 位于目标目录内，本次工作区快照自动排除该回执文件及其原子写入临时文件。建议将 --output 置于目标仓外。'
+        )
     streams = _result_streams(payload)
     for stream in streams:
         stream.setdefault('succeeded', stream.get('status', payload.get('status')) == 'ok')
@@ -2843,6 +3223,53 @@ def _read_stream_spec(path):
     if not isinstance(value, list) or not value or any(not isinstance(item, dict) for item in value):
         raise HarnessError('--spec-file 必须包含非空工作流对象列表')
     return value
+
+
+def _validate_wave_dependencies(streams):
+    waves = {}
+    channels = {}
+    for index, stream in enumerate(streams, 1):
+        if not isinstance(stream, dict):
+            raise HarnessError('工作流条目必须为对象', 'spec_invalid')
+        sid = str(stream.get('stream_id') or f'S{index}')
+        wave = stream.get('wave', 1)
+        if sid in waves or type(wave) is not int:
+            raise HarnessError('工作流 stream_id 不可重复，wave 必须为整数', 'spec_invalid', stream_id=sid)
+        waves[sid] = wave
+        channels[sid] = str(stream.get('channel') or 'cae_harness_headless').strip() or 'cae_harness_headless'
+    for sid, stream in zip(waves, streams):
+        if type(stream.get('strict_upstream_root', False)) is not bool:
+            raise HarnessError('工作流 strict_upstream_root 必须为布尔值', 'spec_invalid', stream_id=sid)
+        if 'depends_on' not in stream:
+            continue
+        dependencies = stream['depends_on']
+        if not isinstance(dependencies, list) or any(not isinstance(dep, str) for dep in dependencies):
+            raise HarnessError('工作流 depends_on 必须为字符串列表', 'spec_invalid', stream_id=sid)
+        invalid = [dep for dep in dependencies if dep not in waves or waves[dep] >= waves[sid]]
+        if invalid:
+            raise HarnessError(
+                f'流 {sid} 的 depends_on 只能引用更小 wave 的有效流，无法引用 {", ".join(map(repr, invalid))}',
+                'spec_invalid', stream_id=sid,
+            )
+        if channels[sid] == 'cae_harness_headless':
+            non_headless = [dep for dep in dependencies if channels.get(dep) != 'cae_harness_headless']
+            if non_headless:
+                raise HarnessError(
+                    f'无头流 {sid} 的 depends_on 不可引用非无头通道流：{", ".join(map(repr, non_headless))}',
+                    'spec_invalid', stream_id=sid,
+                )
+
+
+def _stream_write_scopes(scopes):
+    # 工作流允许用显式的 "." 声明整目录，转换为既有的全匹配范围。
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    if isinstance(scopes, (list, tuple, set, frozenset)):
+        scopes = [
+            '**' if isinstance(part, str) and part.strip() == '.' else part
+            for scope in scopes for part in (scope.split(',') if isinstance(scope, str) else (scope,))
+        ]
+    return _scope_patterns(scopes)
 
 
 _PLAN_CHANNEL_LABELS = {
@@ -3000,39 +3427,6 @@ def _plan_explicit_file_records(target, files, *, file_line_ranges=None):
     return records
 
 
-def _suggest_plan_shards(file_records, target_tokens, *, input_budget=None, inline_cap_bytes=0):
-    if len(file_records) < 2:
-        return []
-    soft_tokens = max(1, min(target_tokens, input_budget or target_tokens))
-    shards, bucket, b_tokens, b_bytes = [], [], 0, 0
-    for rec in file_records:
-        would_exceed_tokens = bool(bucket) and (b_tokens + rec['tokens'] > soft_tokens)
-        would_exceed_inline = bool(bucket and inline_cap_bytes and (b_bytes + rec['bytes'] > inline_cap_bytes))
-        if would_exceed_tokens or would_exceed_inline:
-            shards.append({
-                'shard_id': len(shards) + 1,
-                'file_count': len(bucket),
-                'files': list(bucket),
-                'estimated_bytes': b_bytes,
-                'estimated_tokens': b_tokens,
-                'exceeds_single_file_budget': bool(input_budget and b_tokens > input_budget),
-            })
-            bucket, b_tokens, b_bytes = [], 0, 0
-        bucket.append(rec['rel_path'])
-        b_tokens += rec['tokens']
-        b_bytes += rec['bytes']
-    if bucket:
-        shards.append({
-            'shard_id': len(shards) + 1,
-            'file_count': len(bucket),
-            'files': list(bucket),
-            'estimated_bytes': b_bytes,
-            'estimated_tokens': b_tokens,
-            'exceeds_single_file_budget': bool(input_budget and b_tokens > input_budget),
-        })
-    return shards
-
-
 def _plan_writable_scope_metrics(target, write_scope, files):
     """用授权文件和现有源码清单估算可写流规模。"""
     root = target.parent if target.is_file() else target
@@ -3083,14 +3477,23 @@ def _plan_capacity_assessment(target, files, readonly, channel, inline_readonly,
     over_budget = bool(explicit_scope and readonly and input_budget and estimated_tokens > input_budget)
     exceeds_inline = bool(explicit_scope and readonly and channel == 'cae_harness_headless'
                           and inline_readonly and explicit_bytes > inline_cap_bytes)
+    budget_records = []
+    if readonly and channel == 'cae_harness_headless' and (not inline_readonly or exceeds_inline):
+        budget_records = records or collect_target_files(
+            target, verify_readable=False, respect_agentignore=True, max_files=_TARGET_METRICS_MAX_FILES,
+        )
+    tool_read = _tool_read_capacity(budget_records, hd, inline_readonly=inline_readonly, inline_cap_bytes=inline_cap_bytes)
+    exceeds_tool_read = tool_read['exceeds_tool_read_budget']
+    shard_records = budget_records if exceeds_tool_read else records
     shards = (
         _suggest_plan_shards(
-            records,
+            shard_records,
             shard_target,
             input_budget=input_budget,
             inline_cap_bytes=inline_cap_bytes if (channel == 'cae_harness_headless' and inline_readonly) else 0,
+            tool_read_limits=_tool_read_budget_limits(hd) if exceeds_tool_read else None,
         )
-        if (over_window or over_budget or exceeds_inline) and len(records) >= 2
+        if over_window or over_budget or exceeds_inline or exceeds_tool_read
         else []
     )
     warnings = []
@@ -3109,6 +3512,7 @@ def _plan_capacity_assessment(target, files, readonly, channel, inline_readonly,
             f'显式只读文件共 {explicit_bytes / 1024:.1f} KiB，超出内联上限 {inline_cap_bytes // 1024} KiB，'
             '超限文件将退回工具分页读取并显著拉长耗时'
         )
+    warnings.extend(tool_read.pop('capacity_warnings'))
     writable_granularity_warning = False
     w_files, w_total_bytes, w_max_bytes = (0, 0, 0)
     if not readonly:
@@ -3136,6 +3540,7 @@ def _plan_capacity_assessment(target, files, readonly, channel, inline_readonly,
         'writable_max_file_bytes': w_max_bytes,
         'explicit_bytes': explicit_bytes,
         'inline_cap_bytes': inline_cap_bytes,
+        **tool_read,
         'capacity_warnings': warnings,
         'suggested_shards': shards,
     }
@@ -3147,6 +3552,8 @@ _CLIENT_SUPPORTED_NATIVE_CHANNELS = {
     'claude': frozenset({'native_subagent'}),
     'dsh': frozenset(),
 }
+
+_TOOL_READ_CAPACITY_FIELDS = ('estimated_tool_read_chunks', 'non_inline_bytes', 'exceeds_tool_read_budget')
 
 
 def _infer_model_family(prefix, model_str=''):
@@ -3210,8 +3617,8 @@ def _plan_stream_details(args, stream, profile, prefix, channel):
 
 
 def _resolve_plan_streams(args, streams, backends):
+    _validate_wave_dependencies(streams)
     resolved, switched = [], False
-    ids = set()
     metrics_cache = {}
     explicit_stream_backends = set()
     if len(streams) > 1:
@@ -3230,9 +3637,8 @@ def _resolve_plan_streams(args, streams, backends):
                         explicit_stream_backends.add(eng_prefix)
     heterogeneous_explicit_streams = len(explicit_stream_backends) >= 2
     for index, original in enumerate(streams, 1):
-        if not isinstance(original, dict):
-            raise HarnessError('工作流条目必须为对象')
         stream = dict(original)
+        stream.pop('suggested_shards', None)
         override_engine = bool(stream.pop('_override_engine', False))
         override_tier = bool(stream.pop('_override_tier', False))
         orig_tier_before_override = stream.pop('_orig_tier', '')
@@ -3254,9 +3660,6 @@ def _resolve_plan_streams(args, streams, backends):
             if not isinstance(stream['isolation'], str) or (stream['isolation'] and stream['isolation'].strip().lower() not in ISOLATION_CHOICES):
                 raise HarnessError(f'工作流 isolation 无效: {stream["isolation"]!r}')
         sid = str(stream.get('stream_id') or f'S{index}')
-        if sid in ids:
-            raise HarnessError('工作流 stream_id 不可重复')
-        ids.add(sid)
         target = Path(stream.get('target') or args.target).expanduser().resolve()
         if not target.exists():
             raise HarnessError(f'工作流目标不存在: {target}')
@@ -3269,9 +3672,13 @@ def _resolve_plan_streams(args, streams, backends):
         ephemeral = stream.get('ephemeral', getattr(args, 'ephemeral', False))
         run_on_upstream_failure = stream.get('run_on_upstream_failure', False)
         allow_over_budget = stream.get('allow_over_budget', getattr(args, 'allow_over_budget', False))
-        if (type(wave) is not int or type(ephemeral) is not bool
-                or type(run_on_upstream_failure) is not bool or type(allow_over_budget) is not bool):
-            raise HarnessError('工作流 wave 必须为整数，ephemeral、run_on_upstream_failure 与 allow_over_budget 必须为布尔值')
+        if type(ephemeral) is not bool or type(run_on_upstream_failure) is not bool or type(allow_over_budget) is not bool:
+            raise HarnessError('工作流 ephemeral、run_on_upstream_failure 与 allow_over_budget 必须为布尔值')
+        if not is_persisted_stream:
+            stream.pop('files_explicit', None)
+        if kind not in ('code', 'gate') and target.is_file() and not stream.get('files', getattr(args, 'files', [])):
+            # 单文件目标会自动进入输入清单，但不等同于调用方显式声明了 files。
+            stream['files_explicit'] = False
         files, negative, contract = _input_envelope(args, target, stream)
         has_explicit_stream_refs = ('ref_files' in stream and stream['ref_files'] is not None)
         if has_explicit_stream_refs and not isinstance(stream['ref_files'], (list, tuple, str, Path)):
@@ -3295,6 +3702,16 @@ def _resolve_plan_streams(args, streams, backends):
         requested = stream.get('requested_engine', stream.get('engine')) or args.engine
         requested_model = stream.get('requested_model', stream.get('model', getattr(args, 'model', ''))) or ''
         stream_write_scope = stream.get('write_scope', getattr(args, 'write_scope', None))
+        if kind in ('code', 'gate'):
+            stream_write_scope = stream['write_scope'] = _stream_write_scopes(stream_write_scope)
+            verify_cmd = stream.get('verify_cmd', getattr(args, 'verify_cmd', ''))
+            if verify_cmd:
+                plan_root = target if target.is_dir() else target.parent
+                eff_scopes = stream_write_scope
+                if target.is_file() and not eff_scopes:
+                    eff_scopes = [target.relative_to(plan_root).as_posix()]
+                if eff_scopes:
+                    _protect_verification_inputs(verify_cmd, plan_root, eff_scopes)
         stream_line_ranges = stream.get('file_line_ranges') if isinstance(stream.get('file_line_ranges'), dict) else None
         effective_plan_line_ranges = stream_line_ranges if kind not in ('code', 'gate') else None
         count, tokens = _target_metrics(
@@ -3523,7 +3940,9 @@ def _resolve_plan_streams(args, streams, backends):
                         input_budget_tokens=cap_assess['input_budget_tokens'],
                         explicit_bytes=cap_assess['explicit_bytes'],
                         suggested_shards=cap_assess['suggested_shards'],
+                        capacity_warnings=cap_assess['capacity_warnings'],
                         allow_override_flag='--allow-over-budget',
+                        **{key: cap_assess[key] for key in _TOOL_READ_CAPACITY_FIELDS},
                     )
                 stream_stall_t = _positive_int(stream.get('stall_timeout') or getattr(args, 'stall_timeout', None))
                 chosen = {**{k: v for k, v in stream.items() if k != 'quota_warning'},
@@ -3541,6 +3960,7 @@ def _resolve_plan_streams(args, streams, backends):
                           'writable_granularity_warning': cap_assess['writable_granularity_warning'],
                           'explicit_bytes': cap_assess['explicit_bytes'],
                           'inline_cap_bytes': cap_assess['inline_cap_bytes'],
+                          **{key: cap_assess[key] for key in _TOOL_READ_CAPACITY_FIELDS},
                           'capacity_warnings': cap_assess['capacity_warnings'],
                           **({'suggested_shards': cap_assess['suggested_shards']} if cap_assess['suggested_shards'] else {}),
                           **quota}
@@ -3697,6 +4117,8 @@ def _render_plan(ticket):
             for sh in stream['suggested_shards']:
                 file_list = ', '.join(_clean_text(f) for f in sh.get('files', []))
                 single_flag = '（单文件超安全预算）' if sh.get('exceeds_single_file_budget') else ''
+                if sh.get('required_file_segments'):
+                    single_flag += f'（单文件须细分，至少 {sh["required_file_segments"]} 段）'
                 details.append(
                     f'- 分片 {sh["shard_id"]}（{sh["file_count"]} 文件，约 {sh["estimated_bytes"] / 1024:.1f} KiB / '
                     f'{sh["estimated_tokens"]} tokens{single_flag}）：{file_list}'
@@ -3775,6 +4197,11 @@ def _render_plan(ticket):
     ]
     if capacity_streams:
         quota_brief += '；⚠ ' + '、'.join(capacity_streams) + ' 超安全预算或内联上限，见明细'
+    paged_streams = [
+        _clean_text(s['stream_id']).strip() for s in ticket['streams'] if s.get('exceeds_tool_read_budget')
+    ]
+    if paged_streams:
+        quota_brief += '；⚠ ' + '、'.join(paged_streams) + ' 工具分页读取超预算，见明细'
     granularity_streams = [
         _clean_text(s['stream_id']).strip() for s in ticket['streams'] if s.get('writable_granularity_warning')
     ]
@@ -4028,9 +4455,10 @@ def cmd_plan(args):
                 has_engine_override = any(isinstance(ov, dict) and 'engine' in ov for ov in overrides.values())
                 try:
                     streams, switched = _resolve_plan_streams(args, candidate_streams, backends)
-                except HarnessError:
+                except HarnessError as exc:
                     ticket['streams'] = _clean_plan_streams(orig_streams)
-                    if not args.approve_ticket or has_engine_override:
+                    if (not args.approve_ticket or has_engine_override or exc.status == 'spec_invalid'
+                            or exc.details.get('verification_protected_paths')):
                         raise
                     streams = [dict(stream) for stream in ticket['streams']]
                     for stream in streams:
@@ -4196,6 +4624,131 @@ def cmd_plan(args):
     return 0
 
 
+def _declared_batch_model(stream):
+    prof = stream.get('execution_profile') or {}
+    model = stream.get('model') or prof.get('model')
+    if model:
+        return model
+    for raw_spec in (prof.get('spec'), stream.get('engine')):
+        if not raw_spec:
+            continue
+        prefix, cand = _engine_parts(raw_spec)
+        cand = cand.strip()
+        if cand and cand.casefold() != 'default' and not cand.startswith('@') and not _per_backend_role_target(prefix, cand):
+            return cand
+    return ''
+
+
+_SCOPE_GLOB_TOKEN = re.compile(r'\*+|\[!?+\]?+[^]]*\]|.', re.DOTALL)
+
+
+@functools.lru_cache(maxsize=512)
+def _scope_glob_tokens(pattern):
+    return tuple('*' if token.startswith('*') else token for token in _SCOPE_GLOB_TOKEN.findall(pattern))
+
+
+@functools.lru_cache(maxsize=2048)
+def _scope_glob_chars_overlap(left, right):
+    if left == '*':
+        left = '?'
+    if right == '*':
+        right = '?'
+    # fnmatch 字符类的匹配结果只会在类内显式字符或区间端点处变化。
+    points = {1}
+    for ch in left + right:
+        points.update((ord(ch), ord(ch) + 1))
+    return any(
+        fnmatch.fnmatchcase(chr(code), left) and fnmatch.fnmatchcase(chr(code), right)
+        for code in points if 0 < code <= 0x10ffff
+    )
+
+
+def _scope_globs_overlap(left, right):
+    """求两个 fnmatch 通配语言的交集，无需枚举文件，亦可覆盖目标尚未创建的情况。"""
+    if not any(ch in left for ch in '*?['):
+        return fnmatch.fnmatchcase(left, right)
+    if not any(ch in right for ch in '*?['):
+        return fnmatch.fnmatchcase(right, left)
+    a, b = _scope_glob_tokens(left), _scope_glob_tokens(right)
+    pending, seen = [(0, 0)], set()
+    while pending:
+        i, j = pending.pop()
+        if (i, j) in seen:
+            continue
+        seen.add((i, j))
+        if i == len(a) and j == len(b):
+            return True
+        a_token = a[i] if i < len(a) else None
+        b_token = b[j] if j < len(b) else None
+        if a_token == '*':
+            pending.append((i + 1, j))
+        if b_token == '*':
+            pending.append((i, j + 1))
+        if a_token and b_token and _scope_glob_chars_overlap(a_token, b_token):
+            pending.append((i + (a_token != '*'), j + (b_token != '*')))
+    return False
+
+
+def _wave_scope_globs(root, base, scopes, *, fold, literal=False):
+    relative = root.relative_to(base).as_posix()
+    prefix = '' if relative == '.' else _escape_glob_literal(relative.casefold() if fold else relative) + '/'
+    if not scopes or (not literal and '.' in scopes):
+        return (prefix + '*', prefix[:-1]) if prefix else ('*',)
+    patterns = set()
+    for scope in scopes:
+        pat = scope.casefold() if fold else scope
+        if literal:
+            patterns.add(_escape_glob_literal(pat))
+            continue
+        patterns.update(_expand_globstar_variants(pat))
+        if pat.endswith('/*'):
+            patterns.add(_escape_glob_literal(pat[:-2]))
+        if not any(ch in pat for ch in '*?[]'):
+            patterns.add(pat + '/*')
+    return tuple(prefix + pat for pat in patterns)
+
+
+def _check_batch_upstream(stream, root, scopes, readonly, succeeded_stream_ids, failed_writes):
+    dependencies = stream.get('depends_on')
+    if dependencies is not None:
+        blocked_ids = [dep for dep in dependencies if dep not in succeeded_stream_ids]
+        reason = '前序波次依赖流未成功'
+    elif readonly and stream.get('run_on_upstream_failure', False):
+        return
+    else:
+        files = stream.get('files') or ()
+        explicit_files = files if stream.get('files_explicit', bool(files)) else ()
+        if readonly:
+            files = explicit_files
+        strict = stream.get('strict_upstream_root', False) or (readonly and not files)
+        scope_or_files = files if readonly or not scopes else scopes
+        literal = bool(files and (readonly or not scopes))
+        blocked_ids = []
+        reason = '同一工作区前序波次的可写流失败'
+        for sid, other, other_scopes in failed_writes:
+            if root.is_relative_to(other):
+                base = other
+            elif other.is_relative_to(root):
+                base = root
+            else:
+                continue
+            fold = os.name == 'nt' or base.as_posix().startswith('/mnt/')
+            cur_globs = list(_wave_scope_globs(root, base, scope_or_files, fold=fold, literal=literal))
+            if not readonly and scopes and explicit_files:
+                cur_globs.extend(_wave_scope_globs(root, base, explicit_files, fold=fold, literal=True))
+            if strict or any(_scope_globs_overlap(left, right) for left, right in itertools.product(
+                cur_globs,
+                _wave_scope_globs(other, base, other_scopes, fold=fold),
+            )):
+                blocked_ids.append(sid)
+    if blocked_ids:
+        blocked_ids = list(dict.fromkeys(blocked_ids))
+        raise HarnessError(
+            f'{reason}：{", ".join(blocked_ids)}', 'upstream_wave_failed',
+            failed_upstream_stream_ids=blocked_ids,
+        )
+
+
 @_close_observer_on_error
 def cmd_batch(args):
     _begin_dispatch(args)
@@ -4203,6 +4756,7 @@ def cmd_batch(args):
     switched = False
     if getattr(args, '_approved_ticket', None):
         all_streams = args._approved_ticket['streams']
+        _validate_wave_dependencies(all_streams)
         args.user_prompt = args.user_prompt or args._approved_ticket.get('user_prompt', '')
     elif args.spec_file:
         all_streams, switched = _resolve_plan_streams(args, _read_stream_spec(args.spec_file), backends)
@@ -4274,7 +4828,8 @@ def cmd_batch(args):
                 active_ws.remove(token)
                 ws_cond.notify_all()
 
-    quota_batch, failed_roots = _QuotaBatch(args.retry_quota), set()
+    quota_batch = _QuotaBatch(args.retry_quota)
+    succeeded_stream_ids, failed_writes = set(), []
     batch_obs = _make_run_observer(
         args,
         'batch',
@@ -4282,7 +4837,7 @@ def cmd_batch(args):
             {
                 'stream_id': s['stream_id'],
                 'engine': s.get('engine', ''),
-                'model': s.get('model') or (s.get('execution_profile') or {}).get('model', ''),
+                'model': _declared_batch_model(s),
                 'kind': s.get('kind', ''),
                 'readonly': s.get('kind') not in ('code', 'gate'),
                 'timeout': s.get('timeout', args.timeout),
@@ -4299,20 +4854,19 @@ def cmd_batch(args):
         invocation = {}
         result = {'stream_id': stream['stream_id'], 'kind': stream['kind'], 'engine': engine,
                   'wave': stream.get('wave', 1), 'invocation': invocation, 'status': 'failed'}
+        if model := _declared_batch_model(stream):
+            result['model'] = model
         all_worker_changed = set()
         try:
             target = Path(stream['target']).resolve()
             root = target if target.is_dir() else target.parent
             readonly = stream['kind'] not in ('code', 'gate')
+            scopes = _stream_write_scopes(stream.get('write_scope', []))
+            if not readonly:
+                result['_wave_write_scope'] = (root, scopes)
+            output_patterns = _output_snapshot_patterns(args, root)
             policy = _enforce_human_locks(engine, writable=not readonly)
-            allow_on_upstream_fail = bool(readonly and stream.get('run_on_upstream_failure', False))
-            if not allow_on_upstream_fail and any(
-                root == fr or root in fr.parents or fr in root.parents for fr in failed_roots
-            ):
-                raise HarnessError(
-                    '同一工作区前序波次的可写任务失败（若只读流确需独立执行请显式声明 run_on_upstream_failure=true）',
-                    'upstream_wave_failed',
-                )
+            _check_batch_upstream(stream, root, scopes, readonly, succeeded_stream_ids, failed_writes)
             _check_writable_transport(root, backends[prefix], readonly)
             if stream['kind'] == 'gate' and not (stream.get('verify_cmd') or '').strip():
                 raise HarnessError('批处理 gate 任务必须声明非空 verify_cmd')
@@ -4372,13 +4926,13 @@ def cmd_batch(args):
                 or profile.get('cli_effort') != approved_prof.get('cli_effort')
             ):
                 raise HarnessError('实际模型与获批计划不一致，请重新确认票据', 'ticket_invalid')
-            result['model'] = profile['model']
+            if profile.get('model'):
+                result['model'] = profile['model']
             if not target.exists():
                 raise HarnessError(f'工作流目标不存在: {target}')
             stream_ref_files = _resolve_ref_files(args, stream)
             if stream_ref_files:
                 result['ref_files'] = list(stream_ref_files)
-            scopes = _scope_patterns(stream.get('write_scope', []))
             if not readonly and stream.get('verify_cmd'):
                 _protect_verification_inputs(stream['verify_cmd'], root, scopes)
             if args.dry_run:
@@ -4424,7 +4978,7 @@ def cmd_batch(args):
                 snap_ignored = None if readonly else _snapshot_ignore_dirs_for(
                     scopes, include_build=bool((stream.get('verify_cmd') or '').strip())
                 )
-                snap_patterns = read_agentignore_patterns(root)
+                snap_patterns = read_agentignore_patterns(root) + output_patterns
                 wt_cm = (
                     worktree.create_isolated_worktree(
                         root, mode=wt_reason, ignore_dirs=snap_ignored, ignore_patterns=snap_patterns,
@@ -4432,7 +4986,14 @@ def cmd_batch(args):
                     if use_iso_wt
                     else contextlib.nullcontext(None)
                 )
-                with wt_cm as wt, contextlib.ExitStack() as ref_cleanup:
+                with (
+                    wt_cm as wt,
+                    _salvage_uncommitted_gate(
+                        args, wt if is_gate_loop else None, scopes, result, stream['stream_id'],
+                        worker_changes=all_worker_changed, negative=negative,
+                    ),
+                    contextlib.ExitStack() as ref_cleanup,
+                ):
                     exec_root = wt.iso_root if wt is not None else root
                     exec_target = (
                         (wt.iso_root / target.relative_to(root)) if target.is_file() else wt.iso_root
@@ -4603,6 +5164,7 @@ def cmd_batch(args):
                                     base_batch_prompt
                                     + f"\n\n第 {round_num - 1} 轮验收命令（{stream['verify_cmd']}）未通过，请依据真实报错修复，严禁放宽容差或删改断言：\n"
                                     + last_verify_error[-3500:]
+                                    + _GATE_OUT_OF_SCOPE_REPAIR_NOTICE
                                 )
                             )
                             round_exc = None
@@ -4617,6 +5179,14 @@ def cmd_batch(args):
                                     **batch_invoke_extra,
                                     **_filter_obs_kwargs('invoke_engine', invoke_engine, round_obs_kw),
                                 }
+                                if round_num >= 2 and is_gate_loop and last_verify_error:
+                                    cited_contract = _verifier_cited_out_of_scope_contract(
+                                        last_verify_error, root, scopes, negative,
+                                    )
+                                    if cited_contract:
+                                        merged_contract = dict(batch_invoke_extra.get('block_contract') or {})
+                                        merged_contract.update(cited_contract)
+                                        round_invoke_extra['block_contract'] = merged_contract
                                 worker = invoke_engine
                                 if is_gate_loop:
                                     worker = functools.partial(
@@ -4893,6 +5463,10 @@ def cmd_batch(args):
                                     result['changed_files'] = None
                                     if post_verify_scope.get('scope_error'):
                                         result['scope_error'] = post_verify_scope['scope_error']
+                                    if post_verify_scope.get('scope_error_path'):
+                                        result['scope_error_path'] = post_verify_scope['scope_error_path']
+                                    if post_verify_scope.get('scope_error_unreadable'):
+                                        result['scope_error_unreadable'] = True
                                     round_entry['passed'] = False
                                     round_entry['scope_verified'] = False
                                     round_entry['status'] = 'failed'
@@ -4933,12 +5507,26 @@ def cmd_batch(args):
                                     result['status'] = v_status
                                     result.update(error=str(verify_exc), **v_det)
                                     break
+                                previous = round_history[-1] if round_history else None
                                 round_history.append(round_entry)
                                 if v_passed:
                                     result['status'] = 'ok'
                                     break
                                 result['status'] = 'verification_failed'
                                 last_verify_error = verify_full
+                                prev_verify_substantive = [
+                                    p for p in ((previous or {}).get('verification_changed_files') or ())
+                                    if not _is_verify_build_artifact(
+                                        p, initial_keys=stream_initial_keys, negative=negative, fold=fold,
+                                    )
+                                ]
+                                if (round_num >= 2 and is_gate_loop
+                                        and not round_worker_changed
+                                        and not prev_verify_substantive
+                                        and _same_gate_verification_failure(round_entry, previous)):
+                                    round_entry['verify_stalled_identical_failure'] = True
+                                    result['verify_stalled_identical_failure'] = True
+                                    break
                             else:
                                 break
                     finally:
@@ -5052,7 +5640,7 @@ def cmd_batch(args):
         if primary_root is not None:
             args._reconcile_target_root = primary_root
             args._reconcile_baseline = capture_reconcile_baseline(
-                primary_root, ignore_patterns=read_agentignore_patterns(primary_root),
+                primary_root, ignore_patterns=_dispatch_snapshot_patterns(args, primary_root),
                 capture_snapshot=False,
             )
     waves = {}
@@ -5151,9 +5739,11 @@ def cmd_batch(args):
                     results[index].pop('no_files_changed_notice', None)
                     results[index].update(status='scope_violation', succeeded=False)
                     batch_obs.mark_stream_finished(stream['stream_id'], 'scope_violation')
-            if not results[index]['succeeded'] and stream['kind'] in ('code', 'gate'):
-                target = Path(stream['target']).resolve()
-                failed_roots.add(target if target.is_dir() else target.parent)
+            writable_location = results[index].pop('_wave_write_scope', None)
+            if results[index]['succeeded']:
+                succeeded_stream_ids.add(stream['stream_id'])
+            elif writable_location is not None:
+                failed_writes.append((stream['stream_id'], *writable_location))
     total_headless_streams = len(results)
     succeeded_count = sum(1 for s in results if s.get('succeeded'))
     failed_count = total_headless_streams - succeeded_count
@@ -5178,6 +5768,8 @@ def cmd_batch(args):
         'all_failed': all_failed,
         'streams': results,
     }
+    if any(s.get('verify_stalled_identical_failure') for s in results):
+        out_payload['verify_stalled_identical_failure'] = True
     if native_streams:
         out_payload['skipped_native_streams'] = [
             {
@@ -5386,7 +5978,7 @@ def cmd_followup(args):
                                       'changed_files': [], 'scope_violations': [], 'scope_verified': True, 'invocation': invocation})
     backends = _args_backends(args, refresh_model_cache=False)
     ignored = None if readonly else _snapshot_ignore_dirs_for(scopes)
-    patterns = read_agentignore_patterns(root)
+    patterns = _dispatch_snapshot_patterns(args, root)
     before = snapshot_files(root, ignore_dirs=ignored, ignore_patterns=patterns)
     args._reconcile_target_root = root
     args._reconcile_baseline = capture_reconcile_baseline(

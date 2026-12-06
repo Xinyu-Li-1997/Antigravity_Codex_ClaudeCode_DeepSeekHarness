@@ -64,6 +64,8 @@ _READ_PLAN_FILE_HEADER_BYTES = 128
 _READ_PLAN_SECTION_OVERLAP_LINES = 20
 _READ_PLAN_DEFAULT_CONSERVATIVE_RATIO = 0.25
 _READ_PLAN_DEFAULT_CONCURRENCY = 2
+_TOOL_READ_CHUNK_BYTES = 45 * 1024
+_TOOL_READ_SHARD_BYTES = 256 * 1024
 _READ_PLAN_MD_HEADING_RE = re.compile(r'^(#{1,6})\s+(.+?)\s*$')
 _READ_PLAN_PY_BOUNDARY_RE = re.compile(r'^(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)')
 _READ_PLAN_CORE_FILENAME_HINTS = frozenset({
@@ -75,6 +77,93 @@ _READ_PLAN_CORE_FILENAME_HINTS = frozenset({
 def _estimate_inlined_file_bytes(raw_bytes, line_count):
     """估算带精确行号内联传输时的真实 UTF-8 字节数（正文 + 行号前缀 + 文件头）。"""
     return int(raw_bytes) + max(1, int(line_count)) * _READ_PLAN_LINE_OVERHEAD_BYTES + _READ_PLAN_FILE_HEADER_BYTES
+
+
+def _tool_read_budget_limits(hd):
+    return (
+        _positive_int(hd.get('readonly_warn_tool_read_chunks')) or 8,
+        (_positive_int(hd.get('readonly_warn_non_inline_kib')) or 256) * 1024,
+    )
+
+
+def _tool_read_file_chunks(size):
+    return max(1, (size + _TOOL_READ_CHUNK_BYTES - 1) // _TOOL_READ_CHUNK_BYTES)
+
+
+def _tool_read_capacity(records, hd, *, inline_readonly, inline_cap_bytes):
+    """估算未内联整份文件或显式行段需要的工具分页次数。"""
+    chunks = non_inline_bytes = 0
+    remaining_inline_bytes = inline_cap_bytes if inline_readonly else 0
+    for rec in records:
+        size = rec['bytes']
+        inline_size = rec.get('inlined_bytes', size)
+        if inline_readonly and inline_size <= remaining_inline_bytes:
+            remaining_inline_bytes -= inline_size
+            continue
+        chunks += _tool_read_file_chunks(size)
+        non_inline_bytes += size
+    chunk_limit, byte_limit = _tool_read_budget_limits(hd)
+    exceeds = chunks > chunk_limit or non_inline_bytes > byte_limit
+    warnings = []
+    if exceeds:
+        warnings.append(
+            f'非内联只读输入约 {non_inline_bytes / 1024:.1f} KiB，估计需 {chunks} 次工具分页读取，'
+            f'已超过 {chunk_limit} 块或 {byte_limit / 1024:.0f} KiB 预算，建议分片或内联读取。'
+        )
+    return {
+        'estimated_tool_read_chunks': chunks,
+        'non_inline_bytes': non_inline_bytes,
+        'exceeds_tool_read_budget': exceeds,
+        'capacity_warnings': warnings,
+    }
+
+
+def _suggest_plan_shards(file_records, target_tokens, *, input_budget=None, inline_cap_bytes=0, tool_read_limits=None):
+    if len(file_records) < 2:
+        return []
+    soft_tokens = max(1, min(target_tokens, input_budget or target_tokens))
+    chunk_limit, byte_limit = tool_read_limits or (0, 0)
+    if tool_read_limits:
+        byte_limit = min(byte_limit, _TOOL_READ_SHARD_BYTES, chunk_limit * _TOOL_READ_CHUNK_BYTES)
+    byte_limit = min((cap for cap in (inline_cap_bytes, byte_limit) if cap), default=0)
+    shards, bucket = [], []
+    bucket_tokens = bucket_bytes = bucket_chunks = 0
+
+    def append_shard():
+        shard = {
+            'shard_id': len(shards) + 1,
+            'file_count': len(bucket),
+            'files': list(bucket),
+            'estimated_bytes': bucket_bytes,
+            'estimated_tokens': bucket_tokens,
+            'exceeds_single_file_budget': bool(input_budget and bucket_tokens > input_budget),
+        }
+        if tool_read_limits and bucket_bytes > byte_limit:
+            # 这里只给出每段预算。单文件完整读取前仍须按实际行号或字节范围细分。
+            segment_bytes = min(byte_limit, soft_tokens * 3)
+            shard.update(
+                estimated_bytes=segment_bytes, estimated_tokens=estimate_tokens_from_bytes(segment_bytes),
+                file_total_bytes=bucket_bytes, required_file_segments=(bucket_bytes + segment_bytes - 1) // segment_bytes,
+            )
+        shards.append(shard)
+
+    for rec in file_records:
+        chunks = _tool_read_file_chunks(rec['bytes']) if chunk_limit else 0
+        if bucket and (
+            bucket_tokens + rec['tokens'] > soft_tokens
+            or (byte_limit and bucket_bytes + rec['bytes'] > byte_limit)
+            or (chunk_limit and bucket_chunks + chunks > chunk_limit)
+        ):
+            append_shard()
+            bucket = []
+            bucket_tokens = bucket_bytes = bucket_chunks = 0
+        bucket.append(rec['rel_path'])
+        bucket_tokens += rec['tokens']
+        bucket_bytes += rec['bytes']
+        bucket_chunks += chunks
+    if bucket:
+        append_shard()
+    return shards
 
 
 def _read_plan_collect_files(root_path, *, explicit_files=None, include_dirs=None, max_files=None):
@@ -509,6 +598,20 @@ def build_read_plan(
     shared_tokens = sum(r['tokens'] for r in shared_records)
 
     capacity_alerts = []
+    # 先评估完整清单交给最严格执行端时的未内联成本，再排定实际读取分片。
+    tool_read = _tool_read_capacity(all_records, hd, inline_readonly=True, inline_cap_bytes=min_inline_cap)
+    suggested_shards = []
+    if tool_read['exceeds_tool_read_budget']:
+        tool_read['capacity_warnings'][0] = '将完整清单作为单流时，' + tool_read['capacity_warnings'][0]
+        capacity_alerts.append({
+            'severity': 'yellow',
+            'kind': 'exceeds_tool_read_budget',
+            'detail': tool_read['capacity_warnings'][0],
+        })
+        suggested_shards = _suggest_plan_shards(
+            all_records, conservative_target, input_budget=min_input_budget,
+            inline_cap_bytes=min_inline_cap, tool_read_limits=_tool_read_budget_limits(hd),
+        )
     shared_mode = 'inlined_per_shard' if shared_records else 'none'
     avail_inlined_bytes = min_inline_cap - shared_inlined_bytes - 4096
     avail_tokens = conservative_target - shared_tokens - 2000
@@ -834,6 +937,8 @@ def build_read_plan(
         'excluded_archive_dirs': excluded_archives,
         'skipped_files': skipped[:100],
         'capacity_alerts': capacity_alerts,
+        **tool_read,
+        'suggested_shards': suggested_shards,
         'honesty_boundary': (
             '本阅读计划按每 3 字节约 1 token 与真实 UTF-8 行号内联字节双口径离线估算，'
             '不代表底层分词器精确计数；被默认排除的归档/历史目录已单列，如需排查历史否决依据请显式传 --include-dirs。'
@@ -1039,6 +1144,11 @@ def cmd_read_plan(args):
         'budget': report['budget'],
         'counts': report['counts'],
         'capacity_alerts': report['capacity_alerts'],
+        'estimated_tool_read_chunks': report['estimated_tool_read_chunks'],
+        'non_inline_bytes': report['non_inline_bytes'],
+        'exceeds_tool_read_budget': report['exceeds_tool_read_budget'],
+        'capacity_warnings': report['capacity_warnings'],
+        'suggested_shards': report['suggested_shards'],
         'excluded_archive_dirs': report['excluded_archive_dirs'],
         'honesty_boundary': report['honesty_boundary'],
     }
