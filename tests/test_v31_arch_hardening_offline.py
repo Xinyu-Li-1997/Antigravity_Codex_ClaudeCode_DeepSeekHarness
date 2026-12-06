@@ -3579,8 +3579,11 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
             deadline = time.monotonic() + 10.0
             peer_file = wt_committed_file[0]
             while time.monotonic() < deadline:
-                if (repo_mix / peer_file).read_text(encoding="utf-8") == f"# WT_COMMIT_{peer_file}\n":
-                    break
+                try:
+                    if (repo_mix / peer_file).read_text(encoding="utf-8") == f"# WT_COMMIT_{peer_file}\n":
+                        break
+                except PermissionError:
+                    pass
                 time.sleep(0.05)
             self.assertEqual((repo_mix / peer_file).read_text(encoding="utf-8"), f"# WT_COMMIT_{peer_file}\n")
             (repo_mix / my_file).write_text(f"# SHARED_EDIT_{my_file}\n", encoding="utf-8")

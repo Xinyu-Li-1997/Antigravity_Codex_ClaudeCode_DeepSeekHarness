@@ -296,8 +296,6 @@ def evaluate_sequent_ir(
                 step_fvs |= vars_in(rec["exp_schema_pat"]) - {rec["schema_var"]}
             if rec.get("exp_def_args"):
                 step_fvs |= set().union(*(vars_in(a) for a in rec["exp_def_args"]))
-            for smap, _ in rec["port_insts"]:
-                step_fvs |= set().union(*(vars_in(t) for t in smap.values())) if smap else set()
             rec.update({"used_funcs": used_f, "deps": deps, "up_ids": up_ids, "free_vars": step_fvs})
             step_records[sid] = rec
 
@@ -355,6 +353,7 @@ def evaluate_sequent_ir(
                     if to_debruijn(inst_up, rec["ctx"]) != rec["in_dbs"][idx]:
                         port_err = "上游输出与下游入参 α-规范形不全等"
                 if port_err is not None:
+                    rec["free_vars"] |= vars_in(bridge_f)
                     unbridged_gaps.append({"gap_id": f"gap:{sid}:port{idx}", "step_id": sid, "kind": "PORT_MISMATCH", "reason": port_err, "from_step": up_id, "context": st_ctx_raw, "formula": bridge_f, "expected_input": rec["in_exps"][idx], "upstream_output": up_rec["out_exp"]}); cone.add(sid)
             if st["source"] == "open_premise":
                 open_premises[sid] = {"step_id": sid, "context": st_ctx_raw, "ctx_map": rec["ctx"], "sequent_expr": rec["out_exp"], "sequent_db": rec["out_db"]}; cone.add(sid)
@@ -364,6 +363,7 @@ def evaluate_sequent_ir(
                 if err is not None:
                     unbridged_gaps.append({"gap_id": f"gap:{sid}:rule", "step_id": sid, "kind": "RULE_PORT_MISMATCH", "reason": err, "rule": rule, "context": st_ctx_raw, "formula": seq_formula(rec["in_exps"], rec["out_exp"]), "inputs": rec["in_exps"], "output": rec["out_exp"]}); cone.add(sid)
             elif st["source"] == "object_proof":
+                rec["unclosed_def_funcs"] = {fn for fn, df in func_defs.items() if step_open_cones.get(df["uniqueness_step_id"], True)}
                 op_gap, compiled_ok = verify_object_proof_step(sid, st, rec, proj, builtin_hashes, allow_probe_exec=allow_probe_exec, run_lean=run_lean, lean_cmd=lean_cmd, wsl_lean=wsl_lean)
                 if op_gap is not None:
                     unbridged_gaps.append(op_gap); cone.add(sid)

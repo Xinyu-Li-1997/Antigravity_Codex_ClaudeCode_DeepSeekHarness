@@ -18,6 +18,8 @@
 - **/.git
 
 # 2. 严禁同步本机凭据、私钥、令牌与私有覆盖配置（R4）
+- .git-credentials
+- **/.git-credentials
 - .env
 - .env.*
 - **/.env

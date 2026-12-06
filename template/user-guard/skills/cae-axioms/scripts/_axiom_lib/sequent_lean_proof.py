@@ -74,6 +74,7 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
     free_variables = sorted(set(context.keys()) | vars_in(formula))
     used_sorts.update(context[name] for name in free_variables)
     def_axioms: Dict[str, Any] = {}
+    unclosed_defs = set(record.get("unclosed_def_funcs") or ())
     processed_ops: set[str] = set()
     spec_counter = [0]
     while True:
@@ -85,6 +86,8 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
             signature = operators[name]
             if signature.get("expanded_guards"):
                 raise GateError("UNSUPPORTED_LEAN_BINDING", "偏算子的 Lean 证明绑定需要显式依赖类型，当前禁止按全函数绑定")
+            if name in unclosed_defs:
+                raise GateError("UNSUPPORTED_LEAN_BINDING", "依赖未闭合开放前提的保守函数禁止按全域规格绑定至 Lean 证明")
             used_sorts.update(signature["arg_sorts"])
             if signature["ret_sort"] != "Prop":
                 used_sorts.add(signature["ret_sort"])
@@ -122,7 +125,15 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
             return f"(Not {render(expression[1], bindings)})"
         if head in {"and", "or"}:
             connective = "And" if head == "and" else "Or"
-            values = [render(item, bindings) for item in expression[1:]]
+            flat_items = []
+            stack = list(reversed(expression[1:]))
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, list) and len(cur) >= 3 and cur[0] == head:
+                    stack.extend(reversed(cur[1:]))
+                else:
+                    flat_items.append(cur)
+            values = [render(item, bindings) for item in flat_items]
             result = values[-1]
             for value in reversed(values[:-1]):
                 result = f"({connective} {value} {result})"

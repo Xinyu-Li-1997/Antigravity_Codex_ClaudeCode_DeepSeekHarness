@@ -4,6 +4,7 @@
 
 from .contract import GateError
 from .finite_model import evaluate_finite_sequent
+from .sequent_ast import vars_in
 
 
 def target_claim_record(target_id, step_records, claimed_list):
@@ -35,7 +36,8 @@ def _open_cone_record(step_id, step_records, open_premises, step_open_cones):
     used = set(record["used_funcs"])
     for oid in cone_ops:
         op = open_premises[oid]
-        for name, sort in op["ctx_map"].items():
+        for name in sorted(vars_in(op["sequent_expr"])):
+            sort = op["ctx_map"][name]
             if context.setdefault(name, sort) != sort:
                 raise GateError("INCOMPATIBLE_WITNESS_CONTEXT", "上游开放前提与步骤包含同名异类的自由变元")
         inputs.append(op["sequent_expr"])
@@ -81,6 +83,18 @@ def summarize_result(target_id, step_records, topo_steps, refuted_direct, unbrid
         *[{"kind": "UNDECLARED_OPEN_PREMISE", "step_id": op["step_id"], "context": op["context"], "formula": op["sequent_expr"]} for sid, op in open_premises.items() if sid in target_cone and not any(op["sequent_db"] == c_db and c_items.issubset(set(op["ctx_map"].items())) for c_items, c_db in claimed_specs)],
         *[{"kind": "UNBRIDGED_GAP", **g} for g in active_gaps],
     ]
+    if (
+        target_id not in refuted_direct
+        and target_id not in contaminated
+        and model_digest is not None
+        and any(ev.get("countermodel_found") for ev in finite_evidence.values())
+    ):
+        claim = target_claim_record(target_id, step_records, claimed_list)
+        claim_check = evaluate_finite_sequent(target["finite_model"], claim, exhaustive=True)
+        if claim_check["countermodel_found"]:
+            refuted_direct[target_id] = {"step_id": target_id, "model_sha256": model_digest,
+                                         "scope": "declared_claim", "witness": claim_check["assignment"]}
+            contaminated.add(target_id)
     if target_id in refuted_direct:
         verdict = "REFUTED_BY_COUNTERMODEL"
     elif target_id in contaminated:

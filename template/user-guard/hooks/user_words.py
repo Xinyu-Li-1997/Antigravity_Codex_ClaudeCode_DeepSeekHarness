@@ -1046,6 +1046,14 @@ def sweep_stale_lock_files(state_root: Path, anchor_dir: Optional[Path] = None) 
             sub_dir = state_root / sub_name
             if sub_dir.is_dir() and not _is_reparse_or_link(sub_dir):
                 scan_dirs.append(sub_dir)
+        local_lock_root = _fs_safety.resolve_local_lock_root()
+        if (
+            local_lock_root is not None
+            and _fs_safety.is_cloud_sync_sensitive_lock_path(state_root)
+            and local_lock_root.is_dir()
+            and not _is_reparse_or_link(local_lock_root)
+        ):
+            scan_dirs.append(local_lock_root)
         removed = 0
         for folder in scan_dirs:
             with contextlib.suppress(OSError):

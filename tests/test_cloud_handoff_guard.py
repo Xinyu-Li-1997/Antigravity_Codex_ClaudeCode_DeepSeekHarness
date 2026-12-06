@@ -59,7 +59,18 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
             self.assertEqual([f["rel_path"] for f in out["files"]], ["NOTES.md", "src/flux.hpp"])
             self.assertEqual(out["files"][1]["sha256"], hashlib.sha256(code_bytes).hexdigest())
             self.assertEqual(out["host_merge_shell"], "WSL2 / Linux / Git Bash")
-            self.assertTrue(any("_gemini_handoff/20261203_flux_fix/." in cmd and "cp -af" in cmd for cmd in out["host_merge_commands"]))
+            self.assertTrue(
+                any(
+                    "set -euo pipefail" in cmd
+                    and "diff -u" in cmd
+                    and "sha256sum -c" in cmd
+                    and "&&" in cmd
+                    and "EOF_FILES" in cmd
+                    and "cp -af" not in cmd
+                    for cmd in out["host_merge_commands"]
+                ),
+                out["host_merge_commands"],
+            )
             actual_files = sorted(p.relative_to(batch).as_posix() for p in batch.rglob("*") if p.is_file())
             self.assertEqual(actual_files, ["NOTES.md", "src/flux.hpp"])
             self.assertTrue(manifest_out.is_file())
@@ -179,6 +190,38 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
             self.assertEqual(rules.count("PLAINTEXT_TOKEN_LEAK"), 2)
             raw_dump = json.dumps(out, ensure_ascii=False) + stderr
             self.assertNotIn(fake_tok, raw_dump)
+
+    def test_os_walk_onerror_blocks_preflight_and_rejects_partial_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch = root / "20261206_walk_err"
+            (batch / "secret_dir").mkdir(parents=True)
+            (batch / "ok.py").write_bytes(b"x = 1\n")
+            manifest_out = root / "manifest.json"
+
+            spec = importlib.util.spec_from_file_location("cloud_guard_walk_err_fixture", SCRIPT_PATH)
+            guard = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(guard)
+            args = guard.build_parser().parse_args([
+                "preflight", "--batch-dir", str(batch), "--manifest-out", str(manifest_out),
+            ])
+            seen_onerror = []
+
+            def _fake_walk(top, topdown=True, onerror=None, followlinks=False):
+                seen_onerror.append(onerror)
+                if onerror is not None:
+                    err = PermissionError(13, "Permission denied", str(batch / "secret_dir"))
+                    onerror(err)
+                yield (str(batch), [], ["ok.py"])
+
+            with mock.patch.object(guard.os, "walk", side_effect=_fake_walk):
+                rc, out = guard.run_preflight(args)
+            self.assertEqual(rc, 2)
+            self.assertFalse(out["ok"])
+            self.assertTrue(seen_onerror and callable(seen_onerror[0]))
+            self.assertTrue(any(v["rule"] == "UNSAFE_OR_LINKED_PATH" and "secret_dir" in v["rel_path"] for v in out["violations"]), out["violations"])
+            self.assertFalse(manifest_out.exists())
 
 
 class TestCloudHandoffGuardResumeCheck(unittest.TestCase):

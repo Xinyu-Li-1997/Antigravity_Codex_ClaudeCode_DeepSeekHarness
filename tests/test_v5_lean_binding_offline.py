@@ -92,6 +92,34 @@ class TestLeanBindingRendering(unittest.TestCase):
         rendered = BINDING.build_lean_witness(record(formula, context={"x": "Val"}), "ProjectProof.unique_self", "MyProof")
         self.assertLess(len(rendered["source"]), 4000)
 
+    def test_assoc_and_or_flattening_and_unclosed_conservative_func_rejected(self):
+        ops = {name: operator([]) for name in ("A", "B", "C")}
+        a, b, c = predicate("A"), predicate("B"), predicate("C")
+        for head in ("and", "or"):
+            left = record([head, [head, a, b], c], operators=ops)
+            right = record([head, a, [head, b, c]], operators=ops)
+            r_left = BINDING.build_lean_witness(left, "ProjectProof.identity", "MyProof")
+            r_right = BINDING.build_lean_witness(right, "ProjectProof.identity", "MyProof")
+            self.assertEqual(r_left["expected_type"], r_right["expected_type"])
+            self.assertEqual(r_left["expected_type_sha256"], r_right["expected_type_sha256"])
+
+        x = variable("x")
+        def_ops = {
+            "P": operator(["Val", "Val"], "Prop"),
+            "f": {
+                **operator(["Val"], "Val"),
+                "result_var": "r",
+                "expanded_spec": predicate("P", variable("arg_0"), variable("r")),
+            },
+        }
+        unclosed_item = {
+            **record(predicate("P", x, predicate("f", x)), context={"x": "Val"}, operators=def_ops),
+            "unclosed_def_funcs": {"f"},
+        }
+        with self.assertRaises(GATE.GateError) as caught:
+            BINDING.build_lean_witness(unclosed_item, "ProjectProof.def_spec_use", "MyProof")
+        self.assertEqual(caught.exception.code, "UNSUPPORTED_LEAN_BINDING")
+
     def test_context_witness_def_spec_and_lean_suffix_enforced(self):
         item_ctx = record(["exists", "y", "Val", None, ["eq", variable("y"), variable("y")]], context={"x": "Val"})
         rendered_ctx = BINDING.build_lean_witness(item_ctx, "ProjectProof.inhabited_refl", "MyProof")

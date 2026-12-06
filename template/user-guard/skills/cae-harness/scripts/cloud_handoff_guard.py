@@ -400,7 +400,20 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
                 })
 
     discovered_paths: List[Path] = []
-    for cur_root, dirnames, filenames in os.walk(batch_dir, topdown=True, followlinks=False):
+
+    def _on_walk_error(exc: OSError) -> None:
+        bad_name = getattr(exc, "filename", None) or "."
+        try:
+            rel_bad = Path(bad_name).resolve().relative_to(batch_dir).as_posix()
+        except (OSError, ValueError):
+            rel_bad = str(bad_name)
+        violations.append({
+            "rule": "UNSAFE_OR_LINKED_PATH",
+            "rel_path": rel_bad,
+            "detail": f"无法完整枚举批次子目录（拒绝签发不完整清单）: {exc}",
+        })
+
+    for cur_root, dirnames, filenames in os.walk(batch_dir, topdown=True, onerror=_on_walk_error, followlinks=False):
         cur_path = Path(cur_root)
         rel_dir = "." if cur_path == batch_dir else cur_path.relative_to(batch_dir).as_posix()
 
@@ -613,12 +626,17 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     ok = len(violations) == 0
     handoff_rel = f"_gemini_handoff/{batch_name}"
     quoted_handoff = shlex.quote(handoff_rel)
-    quoted_handoff_dot = shlex.quote(f"{handoff_rel}/.")
     checksum_block = "\n".join(sha256_lines)
+    rel_list_block = "\n".join(entry["rel_path"] for entry in file_entries)
     host_merge_commands = (
         [
-            f"(cd {quoted_handoff} && sha256sum -c <<'EOF'\n{checksum_block}\nEOF\n)",
-            f"cp -af {quoted_handoff_dot} ./",
+            (
+                f"(set -euo pipefail\n"
+                f"cd {quoted_handoff}\n"
+                f"diff -u <(find . -type f | sed 's|^\\./||' | LC_ALL=C sort) - <<'EOF_LIST'\n{rel_list_block}\nEOF_LIST\n"
+                f"sha256sum -c <<'EOF'\n{checksum_block}\nEOF\n"
+                f"while IFS= read -r rel; do d=$(dirname -- \"$rel\"); mkdir -p -- \"../../$d\" && cp -f -- \"$rel\" \"../../$rel\"; done <<'EOF_FILES'\n{rel_list_block}\nEOF_FILES\n)"
+            ),
             "git status --short && git diff  # 若含 ?? 新增未跟踪文件请一并逐文件审阅",
         ]
         if ok

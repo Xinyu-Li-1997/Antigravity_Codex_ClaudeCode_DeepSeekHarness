@@ -59,10 +59,12 @@ push-wsl() {
 
     # 使用 -rtv --modify-window=1 兼容 DrvFs 时间戳精度且不跟随外部软链；
     # 完整排除 .git/（防凭据外泄与产生残缺仓库）及 _gemini_handoff/（不加 --delete-excluded 保护云端写回批次）。
+    local rc=0
     rsync -rtv --no-links --delete --modify-window=1 "${dry_run_flag[@]}" \
         --exclude="_gemini_handoff/" \
         --exclude=".git/" \
         --exclude=".git" \
+        --exclude=".git-credentials" \
         --exclude=".env" \
         --exclude=".env.*" \
         --exclude="*.pem" \
@@ -82,6 +84,9 @@ push-wsl() {
         --exclude="fleet_profile.local.json" \
         --exclude=".sandbox-secrets/" \
         --exclude=".cae_ref_inputs/" \
+        --exclude=".tmp.driveupload/" \
+        --exclude=".tmp.drivedownload/" \
+        --exclude=".integration-evidence/" \
         --exclude="diag-lock-*/" \
         --exclude="build/" \
         --exclude="build-*/" \
@@ -111,22 +116,31 @@ push-wsl() {
         --exclude="*.json.lock" \
         --exclude="*.jsonl.lock" \
         --exclude=".*.lock" \
-        "$WSL_PROJ_ROOT/" "$WIN_DRIVE_SYNC_ROOT/proj/"
+        "$WSL_PROJ_ROOT/" "$WIN_DRIVE_SYNC_ROOT/proj/" || rc=$?
+
+    if (( rc != 0 )); then
+        echo "[push-wsl] 错误：rsync 传输失败（exit=$rc），未完成同步。" >&2
+        return "$rc"
+    fi
 
     if [[ ${#dry_run_flag[@]} -eq 0 && "$SYNC_DOTFILES" == "1" ]]; then
-        mkdir -p "$WIN_DRIVE_SYNC_ROOT/dotfiles"
+        mkdir -p "$WIN_DRIVE_SYNC_ROOT/dotfiles" || return 1
         for cfg in "$HOME/.gitconfig.public" "$HOME/.tmux.conf"; do
             if [[ -f "$cfg" && ! -L "$cfg" ]]; then
                 if grep -qiE '(ghp_|github_pat_|api_key|secret|token|password|extraheader|://[^/@]+:[^/@]+@)' "$cfg"; then
                     echo "[push-wsl] 警告：检测到 $cfg 含疑似凭据字段，已跳过。" >&2
                     continue
                 fi
-                cp -f "$cfg" "$WIN_DRIVE_SYNC_ROOT/dotfiles/"
+                cp -f "$cfg" "$WIN_DRIVE_SYNC_ROOT/dotfiles/" || return 1
             fi
         done
     fi
 
-    echo "[push-wsl] 同步完成：$WSL_PROJ_ROOT -> $WIN_DRIVE_SYNC_ROOT/proj"
+    if [[ ${#dry_run_flag[@]} -gt 0 ]]; then
+        echo "[push-wsl] 预演完成（未写入磁盘）：$WSL_PROJ_ROOT -> $WIN_DRIVE_SYNC_ROOT/proj"
+    else
+        echo "[push-wsl] 同步完成：$WSL_PROJ_ROOT -> $WIN_DRIVE_SYNC_ROOT/proj"
+    fi
 }
 
 pull-handoff() {
@@ -144,8 +158,10 @@ pull-handoff() {
         return 1
     fi
 
+    local rc=0
     rsync -rtvm --no-links --modify-window=1 "${dry_run_flag[@]}" \
         --exclude="*/.git/***" \
+        --exclude=".git-credentials" \
         --exclude="*.env" \
         --exclude="*.env.*" \
         --exclude="*.pem" \
@@ -155,12 +171,23 @@ pull-handoff() {
         --exclude="*credentials*.yaml" \
         --exclude="*credentials*.yml" \
         --exclude=".sandbox-secrets/***" \
+        --exclude=".tmp.driveupload/***" \
+        --exclude=".tmp.drivedownload/***" \
         --include="_gemini_handoff/***" \
         --include="*/" \
         --exclude="*" \
-        "$WIN_DRIVE_SYNC_ROOT/proj/" "$WSL_PROJ_ROOT/"
+        "$WIN_DRIVE_SYNC_ROOT/proj/" "$WSL_PROJ_ROOT/" || rc=$?
 
-    echo "[pull-handoff] 拉取完成。当前待核验的交接批次："
+    if (( rc != 0 )); then
+        echo "[pull-handoff] 错误：rsync 拉取失败（exit=$rc）。" >&2
+        return "$rc"
+    fi
+
+    if [[ ${#dry_run_flag[@]} -gt 0 ]]; then
+        echo "[pull-handoff] 预演完成（未写入磁盘）。当前已有待核验的交接批次："
+    else
+        echo "[pull-handoff] 拉取完成。当前待核验的交接批次："
+    fi
     list-handoff
 }
 

@@ -516,6 +516,8 @@ class Bridge:
             return self.public_job(job)
 
     def observation_dir(self, job: dict) -> Path:
+        if "requires_approval" not in job:
+            raise BridgeError("request has no planned observation directory")
         if job["requires_approval"]:
             return self.plan_dir
         return self.checked_path(self.plan_dir / "light" / safe_id(job["request_id"]))
@@ -541,18 +543,24 @@ class Bridge:
             job = self.load_job(request_id)
             if job["phase"] != "starting":
                 raise BridgeError("worker may only claim a starting request once")
-            execution_inputs = self.execution_inputs(job)
+            try:
+                execution_inputs = self.execution_inputs(job)
+                obs_dir = self.observation_dir(job)
+            except Exception as exc:
+                job.update(phase="failed", error=str(exc), completed_at=time.time())
+                self.save_job(job)
+                raise
             job.update(phase="running", worker_pid=os.getpid(), heartbeat_at=time.time())
             self.save_job(job)
         receipt_path = self.jobs_dir / f"{request_id}.receipt.json"
         log_path = self.jobs_dir / f"{request_id}.harness.log"
-        self.checked_path(receipt_path)
-        self.checked_path(log_path)
         try:
+            self.checked_path(receipt_path)
+            self.checked_path(log_path)
             with log_path.open("xb") as log:
                 process = subprocess.Popen(self.harness_command(
                     "batch", *execution_inputs, "--session-id", self.session_id,
-                    "--output", str(receipt_path), "--no-redact-output", plan_dir=self.observation_dir(job)),
+                    "--output", str(receipt_path), "--no-redact-output", plan_dir=obs_dir),
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=self.state_dir,
                     env=self.environment())
                 while process.poll() is None:
@@ -576,6 +584,8 @@ class Bridge:
     def run_id(self, job: dict) -> str | None:
         if job.get("run_id"):
             return job["run_id"]
+        if job.get("phase") == "planning" or "requires_approval" not in job:
+            return None
         live_dir = self.observation_dir(job) / "live"
         if not live_dir.exists():
             return None
@@ -609,7 +619,7 @@ class Bridge:
         job = self.load_job(request_id)
         result = self.public_job(job)
         rid = self.run_id(job)
-        if rid:
+        if rid and "requires_approval" in job:
             result["run_id"] = rid
             result["harness"] = self.call_harness("status", "--run-id", rid, plan_dir=self.observation_dir(job))
         if job.get("receipt_file"):
@@ -628,7 +638,7 @@ class Bridge:
             raise BridgeError("offset must be a nonnegative integer")
         job = self.load_job(request_id)
         rid = self.run_id(job)
-        if not rid:
+        if not rid or "requires_approval" not in job:
             return {"request_id": request_id, "status": "not_started", "events": []}
         return self.call_harness("trace", "--run-id", rid, "--offset", str(offset), "--limit", "50",
                                  plan_dir=self.observation_dir(job))
@@ -712,7 +722,7 @@ def serve(bridge: Bridge, source=None, destination=None) -> None:
                 try:
                     value = bridge.call_tool(params.get("name"), params.get("arguments", {}))
                     result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
-                except (BridgeError, OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+                except (BridgeError, KeyError, OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
                     result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             else:
                 raise BridgeError("unsupported JSON-RPC method")

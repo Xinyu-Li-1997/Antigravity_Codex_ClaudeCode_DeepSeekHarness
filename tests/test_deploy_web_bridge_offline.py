@@ -210,8 +210,9 @@ class TestWebBridgeDeployment(unittest.TestCase):
         self.proxy_package()
         plan = DEPLOY.build_plan(self.args, CORE)
         process = mock.Mock(pid=456)
-        process.poll.return_value = None
-        with mock.patch.object(DEPLOY.subprocess, "run"), \
+        process.poll.side_effect = [None, -9]
+        process.wait.side_effect = subprocess.TimeoutExpired("node", 5)
+        with mock.patch.object(DEPLOY.subprocess, "run") as run, \
                 mock.patch.object(DEPLOY.subprocess, "Popen", return_value=process), \
                 mock.patch.object(DEPLOY, "wait_until_ready", side_effect=DEPLOY.DeploymentError("health timeout")):
             with self.assertRaises(DEPLOY.DeploymentError):
@@ -220,6 +221,13 @@ class TestWebBridgeDeployment(unittest.TestCase):
         self.assertEqual(record["status"], "failed")
         self.assertEqual(record["pid"], 456)
         self.assertEqual(record["error"], "health timeout")
+        self.assertTrue(record["cleanup_attempted"])
+        self.assertEqual(record["exit_code"], -9)
+        if os.name == "nt":
+            self.assertEqual(run.call_args_list[-1].args[0], ["taskkill.exe", "/PID", "456", "/T", "/F"])
+        else:
+            process.terminate.assert_called_once()
+        process.kill.assert_called_once()
         self.assertNotIn("verified_at", record)
 
     def test_start_failure_replaces_stale_ready_state(self):

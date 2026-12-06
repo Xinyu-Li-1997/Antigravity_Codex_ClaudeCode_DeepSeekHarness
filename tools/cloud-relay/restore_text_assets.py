@@ -122,6 +122,10 @@ def restore_wrapped_files(
             dst = src.with_name(fn[: -len(outer_ext)])
             if _is_link_or_reparse(dst) or not dst.parent.resolve().is_relative_to(root_real):
                 raise ValueError(f"还原目标路径为符号链接或越界: {dst}")
+            if os.path.lexists(dst):
+                st_dst = os.lstat(dst)
+                if not stat.S_ISREG(st_dst.st_mode) or st_dst.st_nlink > 1:
+                    raise ValueError(f"拒绝覆盖非常规文件（如目录）或多硬链接目标: {dst}")
             rel_dst = dst.relative_to(root_real).as_posix()
             raw = src.read_bytes()
             actual_sha = hashlib.sha256(raw).hexdigest()

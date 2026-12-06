@@ -63,6 +63,9 @@ _WIN_SAFE_NONLINK_REPARSE_TAGS = frozenset({
     *(0x9000001A | (i << 12) for i in range(16)),  # IO_REPARSE_TAG_CLOUD*
 })
 
+_CLOUD_SYNC_MARKERS = (".tmp.driveupload", ".tmp.drivedownload")
+_WINDOWS_CLIENT_DOTDIRS = frozenset({".gemini", ".codex", ".claude", ".dsh"})
+
 HOOK_SAFETY_FLOORS: Tuple[Tuple[str, int], ...] = (
     ("wall_timeout_sec", 3),
     ("max_rss_mib", 256),
@@ -512,6 +515,62 @@ def atomic_write_json(
     )
 
 
+def resolve_local_lock_root() -> Optional[Path]:
+    """在 Windows 下返回不受云盘同步影响的本机锁目录（%LOCALAPPDATA%/user-guard/locks）；非 Windows 返回 None。"""
+    if os.name != "nt":
+        return None
+    raw_local = os.environ.get("LOCALAPPDATA", "").strip()
+    if not raw_local:
+        return None
+    cand = Path(raw_local)
+    if not cand.is_absolute():
+        return None
+    return cand / "user-guard" / "locks"
+
+
+def is_cloud_sync_sensitive_lock_path(path: Path) -> bool:
+    """判断 Windows 路径是否位于云盘同步目录树（含 .tmp.driveupload/.tmp.drivedownload）或四端用户配置目录下。"""
+    if os.name != "nt":
+        return False
+    path_abs = Path(os.path.abspath(str(path)))
+    norm_target = os.path.normcase(str(path_abs))
+    local_root = resolve_local_lock_root()
+    if local_root is not None:
+        norm_local = os.path.normcase(os.path.abspath(str(local_root)))
+        if norm_target == norm_local or norm_target.startswith(norm_local + os.sep):
+            return False
+    try:
+        home_abs = Path(os.path.abspath(str(Path.home())))
+        for dotdir in _WINDOWS_CLIENT_DOTDIRS:
+            root_cand = os.path.normcase(os.path.abspath(str(home_abs / dotdir)))
+            if norm_target == root_cand or norm_target.startswith(root_cand + os.sep):
+                return True
+    except OSError:
+        pass
+    for anc in (path_abs, *path_abs.parents):
+        try:
+            if anc.is_dir() and any((anc / marker).exists() for marker in _CLOUD_SYNC_MARKERS):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def resolve_effective_lock_path(lock_path: Path) -> Path:
+    """将 Windows 下云盘同步或客户端配置目录内的 .lock 锚点确定性映射到 %LOCALAPPDATA%/user-guard/locks/，其余路径原样返回。"""
+    path = lock_path if isinstance(lock_path, Path) else Path(lock_path)
+    if os.name != "nt":
+        return path
+    path_abs = Path(os.path.abspath(str(path)))
+    if not is_cloud_sync_sensitive_lock_path(path_abs):
+        return path
+    local_root = resolve_local_lock_root()
+    if local_root is None:
+        return path
+    digest = hashlib.sha256(os.path.normcase(str(path_abs)).encode("utf-8")).hexdigest()[:32]
+    return local_root / f".{digest}.lock"
+
+
 @contextlib.contextmanager
 def advisory_file_lock(
     lock_path: Path,
@@ -523,22 +582,38 @@ def advisory_file_lock(
     link_check: Optional[Callable[[Path], bool]] = None,
 ) -> Iterator[None]:
     """跨平台 msvcrt.locking / fcntl.flock 独占锁上下文管理器；含链接/硬链接校验、锁后锚点复核与安全解锁关闭。"""
-    path = lock_path if isinstance(lock_path, Path) else Path(lock_path)
+    req_path = lock_path if isinstance(lock_path, Path) else Path(lock_path)
     check_link = link_check or is_reparse_or_link
-    path_abs = Path(os.path.abspath(str(path)))
-    ancestors = _iter_ancestor_paths(path, path_abs)
+    req_abs = Path(os.path.abspath(str(req_path)))
+    req_ancestors = _iter_ancestor_paths(req_path, req_abs)
 
-    def _guard_lock_ancestors() -> None:
-        for anc in ancestors:
+    def _guard_ancestors(target_ancestors: Tuple[Path, ...]) -> None:
+        for anc in target_ancestors:
             if check_link(anc):
                 raise OSError(errno.EINVAL, "锁目录或其祖先目录不得为符号链接或重解析点", str(anc))
 
-    _guard_lock_ancestors()
-    leaf_created = not path.parent.exists()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if dir_mode is not None and leaf_created and os.name == "posix":
-        path.parent.chmod(dir_mode)
-    _guard_lock_ancestors()
+    _guard_ancestors(req_ancestors)
+    if check_link(req_path) or check_link(req_abs):
+        raise OSError(errno.EINVAL, "锁文件不得为符号链接或重解析点", str(req_path))
+    req_leaf_created = not req_path.parent.exists()
+    req_path.parent.mkdir(parents=True, exist_ok=True)
+    if dir_mode is not None and req_leaf_created and os.name == "posix":
+        req_path.parent.chmod(dir_mode)
+    _guard_ancestors(req_ancestors)
+
+    path = resolve_effective_lock_path(req_path)
+    path_abs = Path(os.path.abspath(str(path)))
+    ancestors = req_ancestors if path == req_path else _iter_ancestor_paths(path, path_abs)
+
+    def _guard_lock_ancestors() -> None:
+        _guard_ancestors(req_ancestors)
+        if ancestors is not req_ancestors:
+            _guard_ancestors(ancestors)
+
+    if path != req_path:
+        _guard_lock_ancestors()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _guard_lock_ancestors()
 
     t_val = float(timeout_sec)
     if not math.isfinite(t_val) or t_val < 0.0:

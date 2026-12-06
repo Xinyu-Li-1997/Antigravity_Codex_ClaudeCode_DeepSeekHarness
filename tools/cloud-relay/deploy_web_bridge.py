@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -288,9 +289,27 @@ def deploy(plan, core):
         core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
         identity = wait_until_ready(process, plan)
     except (DeploymentError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        cleanup_attempted = False
+        if process is not None and process.poll() is None:
+            cleanup_attempted = True
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill.exe", "/PID", str(process.pid), "/T", "/F"], check=False)
+                else:
+                    process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    with contextlib.suppress(OSError):
+                        process.kill()
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        process.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
         service.update(status="failed", error=str(exc),
                        pid=process.pid if process is not None else None,
-                       exit_code=process.poll() if process is not None else None)
+                       exit_code=process.poll() if process is not None else None,
+                       cleanup_attempted=cleanup_attempted)
         core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
         raise
     service.update(identity)

@@ -458,18 +458,28 @@ def _query_skills_state(con: sqlite3.Connection) -> Tuple[int, List[str], List[D
     return total, enabled_cols, enabled_skills
 
 
+def _is_loopback_host(host: Optional[str]) -> bool:
+    raw = str(host or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    if not raw:
+        return False
+    if raw.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
 def _format_loopback_host_port(host: Optional[str], port: int) -> str:
     raw = str(host or "127.0.0.1").strip()
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1].strip()
-    if raw.lower() not in ("127.0.0.1", "localhost", "::1"):
-        try:
-            ip_obj = ipaddress.ip_address(raw)
-        except ValueError as exc:
-            raise ValueError(f"router_host must be a loopback address: {host!r}") from exc
-        if not ip_obj.is_loopback:
-            raise ValueError(f"router_host must be a loopback address: {host!r}")
-        raw = str(ip_obj)
+    if not _is_loopback_host(raw):
+        raise ValueError(f"router_host must be a loopback address: {host!r}")
+    if raw.lower() != "localhost":
+        raw = str(ipaddress.ip_address(raw))
     return f"[{raw}]:{port}" if ":" in raw else f"{raw}:{port}"
 
 
@@ -1214,8 +1224,8 @@ def switch_card(
         except ValueError:
             endpoint, ep_scheme, ep_host, ep_port = None, "", "", None
         router_health_warning: Optional[str] = None
-        if endpoint and ep_scheme in ("http", "https") and ep_host in ("127.0.0.1", "localhost", "::1"):
-            host = "[::1]" if ep_host == "::1" else ep_host
+        if endpoint and ep_scheme in ("http", "https") and _is_loopback_host(ep_host):
+            host = f"[{ep_host}]" if ":" in ep_host else ep_host
             port = ep_port or (443 if ep_scheme == "https" else 80)
             health_url = f"{ep_scheme}://{host}:{port}/__router/health"
             try:

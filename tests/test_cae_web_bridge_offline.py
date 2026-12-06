@@ -522,6 +522,46 @@ class WebBridgeTests(unittest.TestCase):
         with self.assertRaises(BRIDGE.BridgeError):
             self.bridge.call_tool("execute_task", {"request_id": "../outside"})
 
+    def test_failed_plan_status_trace_and_worker_claim_failure_persist_failed(self):
+        # X1-B5: planning / failed plan before requires_approval never crashes task_status, task_trace, or serve()
+        with mock.patch.object(self.bridge, "call_harness", side_effect=BRIDGE.BridgeError("plan boom")):
+            with self.assertRaises(BRIDGE.BridgeError):
+                self.plan("plan-fail")
+        status_failed = self.bridge.task_status("plan-fail")
+        self.assertEqual(status_failed["phase"], "failed")
+        self.assertNotIn("requires_approval", status_failed)
+        trace_failed = self.bridge.task_trace("plan-fail")
+        self.assertEqual(trace_failed["status"], "not_started")
+
+        req_lines = (
+            b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
+            b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_status","arguments":{"request_id":"plan-fail"}}}\n'
+            b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_trace","arguments":{"request_id":"plan-fail"}}}\n'
+        )
+        out_buf = io.BytesIO()
+        BRIDGE.serve(self.bridge, io.BytesIO(req_lines), out_buf)
+        resps = [json.loads(line) for line in out_buf.getvalue().splitlines()]
+        self.assertEqual(len(resps), 3)
+        self.assertFalse(resps[1]["result"].get("isError"))
+        self.assertEqual(json.loads(resps[1]["result"]["content"][0]["text"])["phase"], "failed")
+        self.assertFalse(resps[2]["result"].get("isError"))
+        self.assertEqual(json.loads(resps[2]["result"]["content"][0]["text"])["status"], "not_started")
+
+        # X1-B6: worker claim failure transitions job from starting to failed instead of hanging in starting
+        self.approved("claim-fail")
+        job = self.bridge.load_job("claim-fail")
+        job.update(phase="starting", submitted_at=time.time())
+        self.bridge.save_job(job)
+        ticket_path = self.bridge.plan_dir / (job["ticket_id"] + ".json")
+        tampered = json.loads(ticket_path.read_text(encoding="utf-8"))
+        tampered["status"] = "EXPIRED"
+        ticket_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with self.assertRaises(BRIDGE.BridgeError):
+            self.bridge.worker("claim-fail")
+        after = self.bridge.load_job("claim-fail")
+        self.assertEqual(after["phase"], "failed")
+        self.assertIn("error", after)
+
 
 if __name__ == "__main__":
     unittest.main()

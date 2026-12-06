@@ -33,6 +33,9 @@ sanitize_surrogates = _core.sanitize_surrogates
 atomic_write_json = _core.atomic_write_json
 advisory_file_lock = _core.advisory_file_lock
 try_unlink_unheld_lock = _core.try_unlink_unheld_lock
+resolve_local_lock_root = _core.resolve_local_lock_root
+is_cloud_sync_sensitive_lock_path = _core.is_cloud_sync_sensitive_lock_path
+resolve_effective_lock_path = _core.resolve_effective_lock_path
 
 
 def valid_session_id(session_id: Any) -> bool:

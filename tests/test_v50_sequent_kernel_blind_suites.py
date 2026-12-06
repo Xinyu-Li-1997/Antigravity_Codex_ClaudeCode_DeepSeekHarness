@@ -1063,7 +1063,7 @@ class TestV50SequentKernelBlindSuites(unittest.TestCase):
                 "target_step_id": "s_goal",
                 "refutation_probes": [{
                     "target_step_id": "s_all",
-                    "assignment": {"x": 0},
+                    "assignment": {},
                     "finite_model": {
                         "domains": {"Val": [0]},
                         "operators": {
@@ -1080,6 +1080,137 @@ class TestV50SequentKernelBlindSuites(unittest.TestCase):
             self.assertEqual(rep_fi["verdict"], "GRAPH_TYPECHECKED_UNCOMPILED")
             self.assertEqual(rep_fi["refuted_steps"], [])
             self.assertEqual(rep_fi["unbridged_gaps"], [])
+
+    def test_wave4_codex_cross_verify_sequent_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            # X2-B1: conservative function with open-premise uniqueness is rejected for Lean object_proof
+            r_body = ["and", ["app", "P", [["var", "p"]]], ["eq", ["var", "r"], ["var", "p"]]]
+            ir_b1 = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "S"}],
+                "operators": [{"name": "P", "params": [{"var": "a", "sort": "S"}], "ret_sort": "Prop"}],
+                "definitions": [{
+                    "kind": "function", "name": "f", "params": [{"var": "p", "sort": "S"}], "guards": [],
+                    "ret_sort": "S", "result_var": "r", "spec_body": r_body, "uniqueness_step_id": "p_u",
+                }],
+                "claimed_premises": [{
+                    "context": [{"var": "x", "sort": "S"}],
+                    "formula": ["exists_unique", "r", "S", None, ["and", ["app", "P", [["var", "x"]]], ["eq", ["var", "r"], ["var", "x"]]]],
+                }],
+                "steps": [
+                    {
+                        "id": "p_u", "context": [{"var": "x", "sort": "S"}], "inputs": [], "source": "open_premise", "input_steps": [],
+                        "output": ["exists_unique", "r", "S", None, ["and", ["app", "P", [["var", "x"]]], ["eq", ["var", "r"], ["var", "x"]]]],
+                    },
+                    {
+                        "id": "s_goal", "context": [{"var": "x", "sort": "S"}], "inputs": [], "source": "object_proof", "input_steps": [],
+                        "output": ["and", ["eq", ["app", "f", [["var", "x"]]], ["app", "f", [["var", "x"]]]], ["forall", "y", "S", None, ["app", "P", [["var", "y"]]]]],
+                        "proof": {"kind": "lean_file", "file": "proofs/LocalUniq.lean", "theorem": "ProjectProof.bad"},
+                    },
+                ],
+                "target_step_id": "s_goal",
+            }
+            p_b1 = self._write_case(tmp / "b1", ir_b1, {"proofs/LocalUniq.lean": "set_option autoImplicit false\nnamespace ProjectProof\nend ProjectProof\n"})
+            rc_b1, rep_b1 = _run_cli("check", "--ir", str(p_b1), "--project-root", str(tmp / "b1/proj"))
+            self.assertEqual(rc_b1, 2)
+            self.assertEqual(rep_b1["verdict"], "ILL_FORMED_GRAPH")
+            self.assertEqual(rep_b1["error_code"], "UNSUPPORTED_LEAN_BINDING")
+
+            # X2-B2: unused context var z:T on upstream open_premise does not collide with z:S in witness context
+            q_f = ["app", "Q", []]
+            all_q = ["forall", "x", "S", None, q_f]
+            ir_b2 = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "T"}, {"name": "S"}],
+                "operators": [
+                    {"name": "Q", "params": [], "ret_sort": "Prop"},
+                    {"name": "c", "params": [], "ret_sort": "T"},
+                ],
+                "claimed_premises": [{"context": [], "formula": q_f}],
+                "steps": [
+                    {"id": "o", "context": [{"var": "z", "sort": "T"}], "inputs": [], "output": q_f, "source": "open_premise", "input_steps": []},
+                    {
+                        "id": "s_id", "context": [{"var": "z", "sort": "S"}, {"var": "x", "sort": "S"}],
+                        "inputs": [q_f], "output": q_f, "source": "standard_sig", "rule": "id",
+                        "input_steps": ["o"], "instantiations": [{"z": ["app", "c", []]}],
+                    },
+                    {"id": "m", "context": [{"var": "z", "sort": "S"}], "inputs": [], "output": all_q, "source": "standard_sig", "rule": "forall_intro", "input_steps": ["s_id"]},
+                    {"id": "g", "context": [{"var": "z", "sort": "S"}], "inputs": [all_q], "output": all_q, "source": "standard_sig", "rule": "id", "input_steps": ["m"]},
+                ],
+                "target_step_id": "g",
+                "refutation_probes": [{
+                    "target_step_id": "m",
+                    "assignment": {"z": 0},
+                    "finite_model": {
+                        "domains": {"T": [0], "S": [0]},
+                        "operators": {
+                            "Q": {"table": [{"args": [], "value": False}]},
+                            "c": {"table": [{"args": [], "value": 0}]},
+                        },
+                    },
+                }],
+            }
+            p_b2 = self._write_case(tmp / "b2", ir_b2)
+            rc_b2, rep_b2 = _run_cli("check", "--ir", str(p_b2), "--project-root", str(tmp / "b2/proj"))
+            self.assertEqual(rc_b2, 0, rep_b2)
+            self.assertEqual(rep_b2["verdict"], "GRAPH_TYPECHECKED_UNCOMPILED")
+            self.assertEqual(rep_b2["refuted_steps"], [])
+
+            # X2-B3: unused port substitution term x in passing port does not fabricate a forall_intro gap
+            r_f = ["app", "R", []]
+            all_r = ["forall", "x", "S", None, r_f]
+            ir_b3 = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "S"}],
+                "operators": [
+                    {"name": "Q", "params": [], "ret_sort": "Prop"},
+                    {"name": "R", "params": [], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [{"context": [], "formula": q_f}],
+                "steps": [
+                    {"id": "o", "context": [{"var": "z", "sort": "S"}], "inputs": [], "output": q_f, "source": "open_premise", "input_steps": []},
+                    {
+                        "id": "b", "context": [{"var": "x", "sort": "S"}],
+                        "inputs": [q_f], "output": r_f, "source": "standard_sig", "rule": "id",
+                        "input_steps": ["o"], "instantiations": [{"z": ["var", "x"]}],
+                    },
+                    {"id": "s_all", "context": [], "inputs": [], "output": all_r, "source": "standard_sig", "rule": "forall_intro", "input_steps": ["b"]},
+                ],
+                "target_step_id": "s_all",
+            }
+            p_b3 = self._write_case(tmp / "b3", ir_b3)
+            rc_b3, rep_b3 = _run_cli("check", "--ir", str(p_b3), "--project-root", str(tmp / "b3/proj"))
+            self.assertEqual(rc_b3, 2)
+            self.assertEqual(rep_b3["verdict"], "PREMISE_DEFICIT_DETERMINED")
+            self.assertEqual([g["step_id"] for g in rep_b3["unbridged_gaps"]], ["b"])
+            self.assertEqual(rep_b3["unbridged_gaps"][0]["kind"], "RULE_PORT_MISMATCH")
+
+            # X2-B4: exhaustive finite-model target counterexample overrides PREMISE_DEFICIT_DETERMINED
+            ir_b4 = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "S"}],
+                "operators": [
+                    {"name": "D", "params": [{"var": "x", "sort": "S"}], "ret_sort": "Prop"},
+                    {"name": "B", "params": [], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [],
+                "steps": [{
+                    "id": "t", "context": [], "inputs": [], "source": "object_proof", "input_steps": [],
+                    "proof": {"kind": "finite_model"},
+                    "output": ["and", ["forall", "x", "S", ["app", "D", [["var", "x"]]], ["app", "B", []]], ["app", "B", []]],
+                }],
+                "target_step_id": "t",
+            }
+            ir_b4["finite_model"] = _interpretation(ir_b4, {"S": [0]}, {"D": lambda x: False, "B": lambda: False})
+            p_b4 = self._write_case(tmp / "b4", ir_b4)
+            rc_b4, rep_b4 = _run_cli("check", "--ir", str(p_b4), "--project-root", str(tmp / "b4/proj"))
+            self.assertEqual(rc_b4, 2)
+            self.assertEqual(rep_b4["verdict"], "REFUTED_BY_COUNTERMODEL")
+            self.assertEqual([r["step_id"] for r in rep_b4["refuted_steps"]], ["t"])
+            self.assertTrue(rep_b4["finite_model_checks"]["t"]["countermodel_found"])
+            self.assertTrue(rep_b4["finite_model_checks"]["t"]["vacuous"])
 
 
 if __name__ == "__main__":

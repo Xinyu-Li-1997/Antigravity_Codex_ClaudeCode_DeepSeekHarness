@@ -959,5 +959,146 @@ class TestWave2HardeningRegressions(unittest.TestCase):
             self.assertNotIn(".integration-evidence/b.md", rep["checked_files"])
 
 
+class TestWave4CrossVerifyRegressions(unittest.TestCase):
+    def test_restore_text_assets_rejects_dir_conflict_before_partial_write(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wave4-restore-") as tmp:
+            root = Path(tmp)
+            a_bytes = b"-- A ok\n"
+            b_bytes = b"-- B ok\n"
+            (root / "A.lean.txt").write_bytes(a_bytes)
+            (root / "B.lean.txt").write_bytes(b_bytes)
+            (root / "B.lean").mkdir()
+            mf = root / "lean_sha256_manifest.json"
+            mf.write_text(json.dumps({
+                "A.lean": hashlib.sha256(a_bytes).hexdigest(),
+                "B.lean": hashlib.sha256(b_bytes).hexdigest(),
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                RESTORE_ASSETS.restore_wrapped_files(root, ".lean.txt", mf)
+            self.assertFalse((root / "A.lean").exists())
+
+    def test_ccswitch_admin_loopback_switch_card_and_sync_filters(self) -> None:
+        import sqlite3
+        from contextlib import closing
+        from unittest import mock
+
+        admin = _load_module("wave4_ccswitch_admin", REPO_ROOT / "template/claude/router/ccswitch_admin.py")
+        for ok_host in ("localhost", "127.0.0.1", "127.0.0.2", "::1", "[::1]"):
+            self.assertTrue(admin._is_loopback_host(ok_host), ok_host)
+        for bad_host in ("", "198.51.100.1", "api.example.com", "2001:db8::1"):
+            self.assertFalse(admin._is_loopback_host(bad_host), bad_host)
+
+        with tempfile.TemporaryDirectory(prefix="wave4-ccswitch-") as tmp:
+            root = Path(tmp)
+            db_path = root / "cc-switch.db"
+            settings_path = root / "settings.json"
+            settings_path.write_text("{}", encoding="utf-8")
+            card_cfg = json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.2:8240", "ANTHROPIC_AUTH_TOKEN": "via-router"}})
+            with closing(sqlite3.connect(db_path)) as con:
+                con.execute("CREATE TABLE providers (id TEXT PRIMARY KEY, app_type TEXT, name TEXT, settings_config TEXT, is_current INTEGER DEFAULT 0)")
+                con.execute("PRAGMA user_version=31")
+                con.execute("INSERT INTO providers VALUES ('p1', 'claude', 'LoopbackCard', ?, 0)", (card_cfg,))
+                con.commit()
+            seen_urls = []
+
+            class _FailOpener:
+                def open(self, url, timeout=2.0):
+                    seen_urls.append(url)
+                    raise OSError("connection refused")
+
+            with mock.patch.object(admin.urllib.request, "build_opener", return_value=_FailOpener()):
+                with self.assertRaises(RuntimeError):
+                    admin.switch_card(db_path, settings_path, "LoopbackCard", require_router_alive=True)
+            self.assertEqual(seen_urls, ["http://127.0.0.2:8240/__router/health"])
+
+        rclone_txt = (REPO_ROOT / "tools/cloud-relay/rclone_filter_rules.txt").read_text(encoding="utf-8")
+        wsl_sh_txt = (REPO_ROOT / "tools/cloud-relay/wsl_drive_sync.sh").read_text(encoding="utf-8")
+        self.assertIn("- .git-credentials", rclone_txt)
+        self.assertIn("- **/.git-credentials", rclone_txt)
+        self.assertIn('--exclude=".git-credentials"', wsl_sh_txt)
+        self.assertIn('--exclude=".tmp.driveupload/"', wsl_sh_txt)
+        self.assertIn("|| rc=$?", wsl_sh_txt)
+        self.assertIn('return "$rc"', wsl_sh_txt)
+        self.assertIn("预演完成（未写入磁盘）", wsl_sh_txt)
+
+    def test_windows_cloud_sync_lock_isolation_and_sweep(self) -> None:
+        import errno
+        import time
+        from unittest import mock
+
+        from _lib import uguard_core as core_mod
+
+        core_main = (REPO_ROOT / "template/user-guard/hooks/_lib/uguard_core.py").read_bytes()
+        core_axiom = (REPO_ROOT / "template/user-guard/skills/cae-axioms/scripts/_axiom_lib/uguard_core.py").read_bytes()
+        self.assertEqual(core_main, core_axiom)
+
+        with tempfile.TemporaryDirectory(prefix="wave4-lock-iso-") as tmp:
+            root = Path(tmp)
+            fake_local = root / "localappdata"
+            fake_home = root / "home"
+            synced_drive_root = root / "drive_synced"
+            (synced_drive_root / ".tmp.driveupload").mkdir(parents=True)
+            drive_state = synced_drive_root / "sub" / "state"
+            drive_state.mkdir(parents=True)
+            dot_state = fake_home / ".gemini" / "antigravity" / "plugin_data" / "user-guard" / "state"
+            dot_state.mkdir(parents=True)
+            plain_state = root / "plain_state"
+            plain_state.mkdir(parents=True)
+
+            if os.name == "nt":
+                with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_local)}), \
+                     mock.patch.object(Path, "home", return_value=fake_home):
+                    # 1) Non-synced path stays in-place
+                    plain_lock = plain_state / ".plain-sid.lock"
+                    self.assertEqual(core_mod.resolve_effective_lock_path(plain_lock), plain_lock)
+                    with core_mod.advisory_file_lock(plain_lock):
+                        self.assertTrue(plain_lock.is_file())
+
+                    # 2) .tmp.driveupload ancestor redirects lock into %LOCALAPPDATA%/user-guard/locks/
+                    drive_lock = drive_state / ".drive-sid.lock"
+                    eff_drive = core_mod.resolve_effective_lock_path(drive_lock)
+                    self.assertEqual(eff_drive.parent, fake_local / "user-guard" / "locks")
+                    # Even if an old leftover hardlinked lock sits in synced dir, redirected lock succeeds cleanly
+                    drive_lock.write_bytes(b"\x00")
+                    os.link(drive_lock, drive_state / ".drive-sid-hl.lock")
+                    with core_mod.advisory_file_lock(drive_lock):
+                        self.assertTrue(eff_drive.is_file())
+                        self.assertEqual(eff_drive.lstat().st_nlink, 1)
+
+                    # 3) ~/.gemini client config dir redirects lock into %LOCALAPPDATA%/user-guard/locks/
+                    dot_lock = dot_state / ".dot-sid.lock"
+                    eff_dot = core_mod.resolve_effective_lock_path(dot_lock)
+                    self.assertEqual(eff_dot.parent, fake_local / "user-guard" / "locks")
+                    with core_mod.advisory_file_lock(dot_lock):
+                        self.assertTrue(eff_dot.is_file())
+                        self.assertFalse(dot_lock.exists())
+
+                    # 4) Hardlink at redirected lock path STILL fails closed with EINVAL, and symlinked original ancestor STILL fails closed
+                    with self.assertRaises(OSError) as caught_sym:
+                        with core_mod.advisory_file_lock(dot_lock, link_check=lambda p: p == dot_state):
+                            pass
+                    self.assertEqual(caught_sym.exception.errno, errno.EINVAL)
+                    os.link(eff_dot, eff_dot.with_name("hl_redirected.lock"))
+                    with self.assertRaises(OSError) as caught_hl:
+                        with core_mod.advisory_file_lock(dot_lock):
+                            pass
+                    self.assertEqual(caught_hl.exception.errno, errno.EINVAL)
+                    eff_dot.with_name("hl_redirected.lock").unlink()
+
+                    # 5) sweep_stale_lock_files cleans aged redirected lock ONLY for cloud-sync-sensitive state_root
+                    stale_ts = time.time() - 10 * 86400
+                    os.utime(eff_drive, (stale_ts, stale_ts))
+                    plain_removed = user_words.sweep_stale_lock_files(plain_state)
+                    self.assertEqual(plain_removed, 0)
+                    self.assertTrue(eff_drive.exists(), "plain_state sweep must not touch %LOCALAPPDATA% locks")
+                    dot_removed = user_words.sweep_stale_lock_files(dot_state)
+                    self.assertGreaterEqual(dot_removed, 1)
+                    self.assertFalse(eff_drive.exists())
+            else:
+                self.assertIsNone(core_mod.resolve_local_lock_root())
+                drive_lock = drive_state / ".drive-sid.lock"
+                self.assertEqual(core_mod.resolve_effective_lock_path(drive_lock), drive_lock)
+
+
 if __name__ == "__main__":
     unittest.main()
