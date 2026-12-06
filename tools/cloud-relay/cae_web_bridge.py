@@ -241,8 +241,8 @@ class Bridge:
             raise BridgeError("job identity or request digest is invalid")
         return job
 
-    def lock(self, request_id: str):
-        return self.core.advisory_file_lock(self.jobs_dir / f"{safe_id(request_id)}.lock", timeout_sec=5)
+    def lock(self, request_id: str, *, timeout_sec: float = 5):
+        return self.core.advisory_file_lock(self.jobs_dir / f"{safe_id(request_id)}.lock", timeout_sec=timeout_sec)
 
     def harness_command(self, command: str, *arguments: str, plan_dir: Path | None = None) -> list[str]:
         self.checked_path(self.harness_path, file=True)
@@ -508,8 +508,22 @@ class Bridge:
                          "--config", str(self.config_path), "worker", request_id],
                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=self.state_dir,
                         env=self.environment(), creationflags=flags, start_new_session=os.name != "nt")
-                threading.Thread(target=process.wait, name=f"bridge-reap-{request_id}", daemon=True).start()
                 job["worker_pid"] = process.pid
+
+                def _reap_worker(proc=process, rid=request_id):
+                    rc = proc.wait()
+                    if rc != 0:
+                        try:
+                            with self.lock(rid, timeout_sec=10):
+                                cur = self.load_job(rid)
+                                if cur.get("phase") == "starting" and cur.get("worker_pid") == proc.pid:
+                                    cur.update(phase="failed", error=f"worker exited before running (exit={rc})",
+                                               completed_at=time.time())
+                                    self.save_job(cur)
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_reap_worker, name=f"bridge-reap-{request_id}", daemon=True).start()
             except Exception as exc:
                 job.update(phase="failed", error=f"worker launch failed: {exc}")
             self.save_job(job)
@@ -539,7 +553,7 @@ class Bridge:
         return ["--spec-file", str(spec_path), "--require-light", "--user-prompt=" + job["request"]["user_prompt"]]
 
     def worker(self, request_id: str) -> None:
-        with self.lock(request_id):
+        with self.lock(request_id, timeout_sec=15):
             job = self.load_job(request_id)
             if job["phase"] != "starting":
                 raise BridgeError("worker may only claim a starting request once")
@@ -592,7 +606,17 @@ class Bridge:
         self.checked_path(live_dir, directory=True)
         matches = []
         for path in live_dir.glob("*.json"):
-            value = self.read_json(path)
+            value = None
+            for _ in range(3):
+                try:
+                    value = self.read_json(path)
+                    break
+                except BridgeError:
+                    raise
+                except (OSError, ValueError):
+                    time.sleep(0.01)
+            if not isinstance(value, dict):
+                continue
             expected_ticket = job.get("ticket_id") if job["requires_approval"] else None
             if value.get("ticket_id") == expected_ticket and value.get("session_id") == self.session_id:
                 matches.append(value.get("run_id"))

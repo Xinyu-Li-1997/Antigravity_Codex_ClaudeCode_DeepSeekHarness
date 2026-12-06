@@ -20,6 +20,20 @@
 # 2. 严禁同步本机凭据、私钥、令牌与私有覆盖配置（R4）
 - .git-credentials
 - **/.git-credentials
+- .netrc
+- **/.netrc
+- .npmrc
+- **/.npmrc
+- .pypirc
+- **/.pypirc
+- id_rsa
+- **/id_rsa
+- id_ed25519
+- **/id_ed25519
+- id_ecdsa
+- **/id_ecdsa
+- id_dsa
+- **/id_dsa
 - .env
 - .env.*
 - **/.env

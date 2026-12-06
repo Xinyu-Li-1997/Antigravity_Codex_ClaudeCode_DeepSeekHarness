@@ -62,10 +62,11 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
             self.assertTrue(
                 any(
                     "set -euo pipefail" in cmd
-                    and "diff -u" in cmd
+                    and "actual_list=$(find" in cmd
+                    and "expected_list=$(cat" in cmd
                     and "sha256sum -c" in cmd
-                    and "&&" in cmd
-                    and "EOF_FILES" in cmd
+                    and "EOF_FILES_" in cmd
+                    and "test ! -L" in cmd
                     and "cp -af" not in cmd
                     for cmd in out["host_merge_commands"]
                 ),
@@ -222,6 +223,20 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
             self.assertTrue(seen_onerror and callable(seen_onerror[0]))
             self.assertTrue(any(v["rule"] == "UNSAFE_OR_LINKED_PATH" and "secret_dir" in v["rel_path"] for v in out["violations"]), out["violations"])
             self.assertFalse(manifest_out.exists())
+
+    def test_heredoc_delimiters_avoid_collision_with_eof_named_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            batch = Path(tmp) / "20261206_eof_names"
+            batch.mkdir()
+            (batch / "EOF").write_bytes(b"ok = 1\n")
+            (batch / "EOF_LIST").write_bytes(b"ok = 2\n")
+            rc, out, stderr = _run_cli("preflight", "--batch-dir", str(batch))
+            self.assertEqual(rc, 0, msg=f"{out} {stderr}")
+            merge_cmd = out["host_merge_commands"][0]
+            self.assertNotIn("<<'EOF'\n", merge_cmd)
+            self.assertNotIn("<<'EOF_LIST'\n", merge_cmd)
+            self.assertIn("<<'EOF_LIST_", merge_cmd)
+            self.assertIn("<<'EOF_FILES_", merge_cmd)
 
 
 class TestCloudHandoffGuardResumeCheck(unittest.TestCase):

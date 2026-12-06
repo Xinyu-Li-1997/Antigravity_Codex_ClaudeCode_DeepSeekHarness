@@ -65,6 +65,13 @@ push-wsl() {
         --exclude=".git/" \
         --exclude=".git" \
         --exclude=".git-credentials" \
+        --exclude=".netrc" \
+        --exclude=".npmrc" \
+        --exclude=".pypirc" \
+        --exclude="id_rsa" \
+        --exclude="id_ed25519" \
+        --exclude="id_ecdsa" \
+        --exclude="id_dsa" \
         --exclude=".env" \
         --exclude=".env.*" \
         --exclude="*.pem" \
@@ -162,6 +169,13 @@ pull-handoff() {
     rsync -rtvm --no-links --modify-window=1 "${dry_run_flag[@]}" \
         --exclude="*/.git/***" \
         --exclude=".git-credentials" \
+        --exclude=".netrc" \
+        --exclude=".npmrc" \
+        --exclude=".pypirc" \
+        --exclude="id_rsa" \
+        --exclude="id_ed25519" \
+        --exclude="id_ecdsa" \
+        --exclude="id_dsa" \
         --exclude="*.env" \
         --exclude="*.env.*" \
         --exclude="*.pem" \

@@ -515,34 +515,50 @@ def atomic_write_json(
     )
 
 
+def _normalize_windows_lock_key(path: Path) -> str:
+    """规范化 Windows 锁路径（剥离 \\\\?\\ 扩展前缀并折叠大小写），保证同物理路径产出恒定哈希。"""
+    raw = str(path)
+    if raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    return os.path.normcase(os.path.abspath(raw))
+
+
 def resolve_local_lock_root() -> Optional[Path]:
     """在 Windows 下返回不受云盘同步影响的本机锁目录（%LOCALAPPDATA%/user-guard/locks）；非 Windows 返回 None。"""
     if os.name != "nt":
         return None
     raw_local = os.environ.get("LOCALAPPDATA", "").strip()
-    if not raw_local:
-        return None
-    cand = Path(raw_local)
-    if not cand.is_absolute():
-        return None
-    return cand / "user-guard" / "locks"
+    if raw_local:
+        cand = Path(raw_local)
+        if not cand.is_absolute():
+            return None
+        return cand / "user-guard" / "locks"
+    try:
+        fallback = Path.home() / "AppData" / "Local"
+        if fallback.is_absolute() and fallback.is_dir():
+            return fallback / "user-guard" / "locks"
+    except OSError:
+        pass
+    return None
 
 
 def is_cloud_sync_sensitive_lock_path(path: Path) -> bool:
     """判断 Windows 路径是否位于云盘同步目录树（含 .tmp.driveupload/.tmp.drivedownload）或四端用户配置目录下。"""
     if os.name != "nt":
         return False
-    path_abs = Path(os.path.abspath(str(path)))
-    norm_target = os.path.normcase(str(path_abs))
+    norm_target = _normalize_windows_lock_key(path)
+    path_abs = Path(norm_target)
     local_root = resolve_local_lock_root()
     if local_root is not None:
-        norm_local = os.path.normcase(os.path.abspath(str(local_root)))
+        norm_local = _normalize_windows_lock_key(local_root)
         if norm_target == norm_local or norm_target.startswith(norm_local + os.sep):
             return False
     try:
         home_abs = Path(os.path.abspath(str(Path.home())))
         for dotdir in _WINDOWS_CLIENT_DOTDIRS:
-            root_cand = os.path.normcase(os.path.abspath(str(home_abs / dotdir)))
+            root_cand = _normalize_windows_lock_key(home_abs / dotdir)
             if norm_target == root_cand or norm_target.startswith(root_cand + os.sep):
                 return True
     except OSError:
@@ -561,13 +577,13 @@ def resolve_effective_lock_path(lock_path: Path) -> Path:
     path = lock_path if isinstance(lock_path, Path) else Path(lock_path)
     if os.name != "nt":
         return path
-    path_abs = Path(os.path.abspath(str(path)))
-    if not is_cloud_sync_sensitive_lock_path(path_abs):
+    norm_key = _normalize_windows_lock_key(path)
+    if not is_cloud_sync_sensitive_lock_path(Path(norm_key)):
         return path
     local_root = resolve_local_lock_root()
     if local_root is None:
-        return path
-    digest = hashlib.sha256(os.path.normcase(str(path_abs)).encode("utf-8")).hexdigest()[:32]
+        raise OSError(errno.EINVAL, "无法解析 Windows 本机非同步锁根目录 LOCALAPPDATA", str(path))
+    digest = hashlib.sha256(norm_key.encode("utf-8")).hexdigest()[:32]
     return local_root / f".{digest}.lock"
 
 

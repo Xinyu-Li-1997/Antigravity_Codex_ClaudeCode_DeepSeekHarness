@@ -1212,6 +1212,72 @@ class TestV50SequentKernelBlindSuites(unittest.TestCase):
             self.assertTrue(rep_b4["finite_model_checks"]["t"]["countermodel_found"])
             self.assertTrue(rep_b4["finite_model_checks"]["t"]["vacuous"])
 
+            # C2-3: unused variable x:A in claimed_premise does not collide with x:B in target witness context
+            p_closed = ["app", "P", []]
+            ir_c23 = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "A"}, {"name": "B"}],
+                "operators": [
+                    {"name": "P", "params": [], "ret_sort": "Prop"},
+                    {"name": "a", "params": [], "ret_sort": "A"},
+                ],
+                "claimed_premises": [{"context": [{"var": "x", "sort": "A"}], "formula": p_closed}],
+                "steps": [
+                    {"id": "op", "context": [{"var": "x", "sort": "A"}], "inputs": [], "output": p_closed, "source": "open_premise", "input_steps": []},
+                    {
+                        "id": "tgt", "context": [{"var": "x", "sort": "B"}], "inputs": [p_closed], "output": p_closed,
+                        "source": "standard_sig", "rule": "id", "input_steps": ["op"],
+                        "instantiations": [{"x": ["app", "a", []]}],
+                    },
+                ],
+                "target_step_id": "tgt",
+                "refutation_probes": [{
+                    "target_step_id": "tgt",
+                    "assignment": {"x": 0},
+                    "finite_model": {
+                        "domains": {"A": [0], "B": [0]},
+                        "operators": {
+                            "P": {"table": [{"args": [], "value": True}]},
+                            "a": {"table": [{"args": [], "value": 0}]},
+                        },
+                    },
+                }],
+            }
+            p_c23 = self._write_case(tmp / "c23", ir_c23)
+            rc_c23, rep_c23 = _run_cli("check", "--ir", str(p_c23), "--project-root", str(tmp / "c23/proj"))
+            self.assertEqual(rc_c23, 0, rep_c23)
+            self.assertEqual(rep_c23["verdict"], "GRAPH_TYPECHECKED_UNCOMPILED")
+
+            # C2-4: upstream refutation (contaminated) must not mask direct target countermodel in finite_model
+            ir_c24 = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "S"}],
+                "operators": [
+                    {"name": "W", "params": [], "ret_sort": "Prop"},
+                    {"name": "V", "params": [], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [],
+                "steps": [
+                    {"id": "up", "context": [], "inputs": [], "output": ["app", "W", []], "source": "open_premise", "input_steps": []},
+                    {"id": "s_bad", "context": [], "inputs": [], "output": ["app", "V", []], "source": "object_proof", "input_steps": [], "proof": {"kind": "finite_model"}},
+                    {
+                        "id": "tgt", "context": [], "inputs": [["app", "W", []], ["app", "V", []]],
+                        "output": ["and", ["app", "W", []], ["app", "V", []]],
+                        "source": "standard_sig", "rule": "and_intro", "input_steps": ["up", "s_bad"],
+                    },
+                ],
+                "target_step_id": "tgt",
+            }
+            shared_fm = _interpretation(ir_c24, {"S": [0]}, {"W": lambda: False, "V": lambda: False})
+            ir_c24["finite_model"] = shared_fm
+            ir_c24["refutation_probes"] = [{"target_step_id": "up", "assignment": {}, "finite_model": shared_fm}]
+            p_c24 = self._write_case(tmp / "c24", ir_c24)
+            rc_c24, rep_c24 = _run_cli("check", "--ir", str(p_c24), "--project-root", str(tmp / "c24/proj"))
+            self.assertEqual(rc_c24, 2)
+            self.assertEqual(rep_c24["verdict"], "REFUTED_BY_COUNTERMODEL")
+            self.assertIn("tgt", [r["step_id"] for r in rep_c24["refuted_steps"]])
+            self.assertIsNotNone(rep_c24["finite_target_check"])
+
 
 if __name__ == "__main__":
     unittest.main()

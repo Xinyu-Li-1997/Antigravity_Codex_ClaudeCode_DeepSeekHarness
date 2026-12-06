@@ -68,9 +68,9 @@ description: >
 
 代理与降阶模型的 S4 校验仍要求强经典基线、全周期成本、在线复杂度解耦和子空间覆盖证据。`online_complexity_decoupled`、`subspace_coverage_verified` 缺省或置空时不能通过对应关口，肯定声明须附对应客观见证。载体传播、本体模态一致性和组合账本的依赖关系继续接受既有校验。
 
-旧案卷的三档终态仍为 `STRUCTURE_PASSED`、`VERIFIED_NO_T` 和 `VERIFIED_T_ASSERTED`。达到 `PASSED_ALL_GATES` 须经 `verify-replay` 核对代码、工件、净室票据、零改动与逐关盲判。代码或见证漂移会使旧证书失活。`non_reflexive_textual` 书面评议保留原有证据等级。Lean 模块有循环导入时，门禁返回 `CYCLIC_LEAN_IMPORT`。
+状态机案卷的三档终态仍为 `STRUCTURE_PASSED`、`VERIFIED_NO_T` 和 `VERIFIED_T_ASSERTED`。达到 `PASSED_ALL_GATES` 须经 `verify-replay` 核对代码、工件、净室票据、零改动与逐关盲判。代码或见证漂移会使既有证书失活。`non_reflexive_textual` 书面评议保留原有证据等级。Lean 模块有循环导入时，门禁返回 `CYCLIC_LEAN_IMPORT`。
 
-旧入口中 `probe_exec` 的显式授权与限域验收继续属于其现役兼容流程。新核的有限模型计算使用声明数据，两者在入口和回执中分别标识。四份既有 Lean 骨架的黄金哈希锁、ROM 判据、`portfolio` 和 `packet_replay` 均保留。
+`axiom_gate.py` 中 `probe_exec` 的显式授权与限域验收继续属于现役兼容流程。新核的有限模型计算使用声明数据，两者在入口和回执中分别标识。四份既有 Lean 骨架的黄金哈希锁、ROM 判据、`portfolio` 和 `packet_replay` 均保留。
 
 ## 四、命令与证据记录
 
@@ -91,7 +91,7 @@ python -B -X utf8 "$AXIOM_GATE" portfolio-check --portfolio "<组合记录.json>
 
 ## 五、审查前提与反哺边界
 
-审查前的 Step 0 核对当前生效决议、适用域和被替代前提。比较方案时，分别列出共享根与各自增量。准许否决新支的条件是新支自身前提（共享根与新增量）推出矛盾；相容的新支也可被外部反例否决。若矛盾完全来自共享根，新旧两支同时失效。第 2E 层 D3 延续原三.5 的比较边界：简约性可以指导候选选择，不能替代验算。既往不可回收工时不增加论证权重。
+审查前的 Step 0 核对当前生效决议、适用域和被替代前提。比较方案时，分别列出共享根与各自增量。准许否决新支的条件是新支自身前提（共享根与新增量）推出矛盾；相容的新支也可被外部反例否决。若矛盾完全来自共享根，新旧两支同时失效。按第 2E 层 D3 比较边界，简约性可指导候选选择，但不能替代验算。既往不可回收工时不增加论证权重。
 
 输出前六问依次核对：是否以权威代替推导，是否混淆载体错误与推导失效，是否擅自补入桥接条件，是否对并列约束虚构等级，是否稀释已证错误，以及是否将局部症状消除当作根冲突解除。
 

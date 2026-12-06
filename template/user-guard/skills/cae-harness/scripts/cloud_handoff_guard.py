@@ -628,14 +628,28 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     quoted_handoff = shlex.quote(handoff_rel)
     checksum_block = "\n".join(sha256_lines)
     rel_list_block = "\n".join(entry["rel_path"] for entry in file_entries)
+    tag_seed = tree_hasher.hexdigest()[:12] if file_entries else "000000000000"
+    used_lines = set(rel_list_block.splitlines()) | set(checksum_block.splitlines())
+
+    def _safe_eof_tag(prefix: str) -> str:
+        cand = f"{prefix}_{tag_seed}"
+        while cand in used_lines:
+            cand += "_X"
+        return cand
+
+    eof_list = _safe_eof_tag("EOF_LIST")
+    eof_sha = _safe_eof_tag("EOF_SHA")
+    eof_files = _safe_eof_tag("EOF_FILES")
     host_merge_commands = (
         [
             (
                 f"(set -euo pipefail\n"
                 f"cd {quoted_handoff}\n"
-                f"diff -u <(find . -type f | sed 's|^\\./||' | LC_ALL=C sort) - <<'EOF_LIST'\n{rel_list_block}\nEOF_LIST\n"
-                f"sha256sum -c <<'EOF'\n{checksum_block}\nEOF\n"
-                f"while IFS= read -r rel; do d=$(dirname -- \"$rel\"); mkdir -p -- \"../../$d\" && cp -f -- \"$rel\" \"../../$rel\"; done <<'EOF_FILES'\n{rel_list_block}\nEOF_FILES\n)"
+                f"actual_list=$(find . -type f | sed 's|^\\./||' | LC_ALL=C sort)\n"
+                f"expected_list=$(cat <<'{eof_list}'\n{rel_list_block}\n{eof_list}\n)\n"
+                f"test \"$actual_list\" = \"$expected_list\"\n"
+                f"sha256sum -c <<'{eof_sha}'\n{checksum_block}\n{eof_sha}\n"
+                f"while IFS= read -r rel; do d=$(dirname -- \"$rel\"); test ! -L \"../../$rel\"; test ! -d \"../../$rel\"; mkdir -p -- \"../../$d\"; cp -f -- \"$rel\" \"../../$rel\"; done <<'{eof_files}'\n{rel_list_block}\n{eof_files}\n)"
             ),
             "git status --short && git diff  # 若含 ?? 新增未跟踪文件请一并逐文件审阅",
         ]

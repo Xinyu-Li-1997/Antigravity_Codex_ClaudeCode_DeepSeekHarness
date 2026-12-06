@@ -14,8 +14,11 @@ def target_claim_record(target_id, step_records, claimed_list):
     inputs = []
     used = set(record["used_funcs"])
     for premise in claimed_list:
+        used_vars = vars_in(premise["formula"])
         for variable in premise["context"]:
             name, sort = variable["var"], variable["sort"]
+            if name not in used_vars:
+                continue
             if context.setdefault(name, sort) != sort:
                 raise GateError("INCOMPATIBLE_WITNESS_CONTEXT", "宣称前提与目标包含同名异类的自由变元")
         inputs.append(premise["formula"])
@@ -85,7 +88,6 @@ def summarize_result(target_id, step_records, topo_steps, refuted_direct, unbrid
     ]
     if (
         target_id not in refuted_direct
-        and target_id not in contaminated
         and model_digest is not None
         and any(ev.get("countermodel_found") for ev in finite_evidence.values())
     ):

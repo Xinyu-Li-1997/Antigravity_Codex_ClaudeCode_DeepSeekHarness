@@ -44,10 +44,10 @@ description: >
 
 外部无头调用由脚本机械执行声明窗口补全、防分页环境注入、分后端只读内联、工作树隔离、自适应快照与脱敏：
 
-- **精确输入信封与跨工作区参考文件（`--ref-files` / `ref_files`）**：用 `--files <相对路径>`（流字段 `files`）声明工作区内必读文件，用 `--negative-scope-file`（`negative_scope_files`）声明禁止越界范围。需要读取 `--target` 之外的只读规范、论文或附录时，在 `task`、`audit`、`gate`、`plan`、`batch` 或 `followup` 中传入 `--ref-files <绝对路径>`（流字段 `ref_files`）。脚本启动前校验目标为常规文件且路径链无符号链接或重解析点，安全镜像至 `.cae_ref_inputs/` 供只读引用并接入 `citation_audit`，结束时仅删除本次新建镜像与空目录而不触发 `scope_violation`。提示词提及未声明外域路径时在 `undeclared_ref_paths` 与 `preflight_diagnostics` 告警；单条流显式写 `"ref_files": []` 不继承全局 `--ref-files`。超声明窗口默认报 `over_context_window` 并给出 `suggested_shards`（确需抽查加 `--allow-over-budget`）。
-- **隔离与交付**。先核对实际执行目录和 `isolated_worktree`。隔离流按写范围和验收结果决定是否在仓库锁内回写，冲突、超时和权限收紧均可能使 `isolated_worktree_committed` 为假。有回滚错误时保留宿主残留路径或未核实标记。通过验收的轮次与实际交付分别记账。
+- **精确输入信封与跨工作区参考文件（`--ref-files` / `ref_files`）**：用 `--files <相对路径>`（流字段 `files`）声明工作区内必读文件，用 `--negative-scope-file`（`negative_scope_files`）声明禁止越界范围。需要读取 `--target` 之外的只读规范、论文或附录时，在 `task`、`audit`、`gate`、`plan`、`batch` 或 `followup` 中传入 `--ref-files <绝对路径>`（流字段 `ref_files`）。脚本启动前校验目标为常规文件且路径链无符号链接或重解析点，安全镜像至 `.cae_ref_inputs/` 供只读引用并接入 `citation_audit`，结束时仅删除本次新建镜像与空目录而不触发 `scope_violation`。提示词提及未声明外域路径时在 `undeclared_ref_paths` 与 `preflight_diagnostics` 告警；单条流显式写 `"ref_files": []` 不继承全局 `--ref-files`。超声明窗口默认报 `over_context_window` 并给出 `suggested_shards`；确需抽查时显式传入 `--allow-over-budget`。
+- **隔离工作树与交付回写**：先核对实际执行目录和 `isolated_worktree`。隔离流按写范围和验收结果决定是否在仓库锁内回写，冲突、超时和权限收紧均可能使 `isolated_worktree_committed` 为假。有回滚错误时保留宿主残留路径或未核实标记。通过验收的轮次与实际交付分别记账。
 - **默认持久化与 `followup` 续接**：按 `persist_sessions_by_default` 默认持久化（`--ephemeral` 关闭）。未传 `--plan-dir` 时按调用端隔离落盘：Codex 落 `~/.codex/hooks/state/dispatch_plans`，Claude 落 `~/.claude/hooks/state/dispatch_plans`，DSH 落 `~/.dsh/state/dispatch_plans`，Antigravity 落插件数据目录。执行 `followup --receipt <回执.json> [--stream <流号>] [--effort <挡位>] --task "<追问>"` 时自动恢复原 `kind`（`audit` 恢复 `AUDIT_JSON_SCHEMA` 与审计角色）、`file_line_ranges`、`planned_files` 与 `ref_files`。续接超时回执未指定挡位时按 `followup_default_effort` 降挡；原回执标 `resumable: false` 时阻断并提示分片重开。
-- **收口与用量**。可恢复的持久化只读会话遇到纯思考空交付时，可在剩余预算内追加一次紧凑收口。回执区分 `thinking_only_wrapup`、`soft_timeout_wrapup` 和 `timeout_completed_output_salvaged`。若 Antigravity 报告后台回合仍在进行，保留超时状态并阻断同会话重入。可写门禁按首轮、返修轮分别记账，缺少可核实的增量用量时保留未知。
+- **超时收口与增量用量**：可恢复的持久化只读会话遇到纯思考空交付时，可在剩余预算内追加一次紧凑收口。回执区分 `thinking_only_wrapup`、`soft_timeout_wrapup` 和 `timeout_completed_output_salvaged`。若 Antigravity 报告后台回合仍在进行，保留超时状态并阻断同会话重入。可写门禁按首轮、返修轮分别记账，缺少可核实的增量用量时保留未知。
 
 ## 两道可用性检查与跨端确认单
 
@@ -57,7 +57,7 @@ description: >
 
 轻任务按 `runtime_tunables.dispatch_confirmation` 静默执行（单路只读带 `--files` 时按声明文件数计量）。外部无头重负载（`cae_harness_headless`）须先经 `plan` 落盘 `<ticket_id>.json` 与 `<ticket_id>_card.md`（原生通道按宿主能力校验：`native_swarm` 与 `native_workflow` 仅限 Antigravity，`native_subagent` 支持 AGY、Codex、Claude，DSH 不支持标准原生子代理通道）。明细文件含 4 列总览表与 14 项字段，披露生效隔离级别、架构边界及多路跨端同族模型独立性提醒。日常对话仅展示 3 句话 `chat_brief` 与明细链接（本地交互勿传 `--redact` 以保留可点击链接）。
 
-获批后以 `plan --approve-ticket` 登记，其中 `--override-json` 对外部无头仅可微调 `engine`、`tier` 或 `timeout`，对原生通道仅可微调 `tier` 或 `timeout`（禁止微调 `engine`）；规划阶段可选 `--obligations-file` 附带显式义务清单随票据落盘。路线变更导致票据确已失效时，经用户授权并核实票据号与当前终态后，可用 `plan --cancel-ticket <票据标识>` 取消为 `CANCELLED`（已批准须加 `--force`，强制冻结阶段拒绝此类变更）。执行绑定 `--ticket` 时还会校验 `--write-scope`（须为获批范围子集）与 `--verify-cmd` 一致性。`batch` 按整数 `wave` 升序运行 `cae_harness_headless` 多流：前波次同目录可写流失败默认阻断后续波次为 `upstream_wave_failed`（仅 `run_on_upstream_failure: true` 只读流放行），`kind=gate` 支持 `max_rounds` 多轮返修。批次回执区分运行状态与交付结果，输出确定性归约字段 `delivery_outcome`（`ok`/`partial`/`failed`）、`succeeded_count`、`failed_count`、`total_headless_streams`、`blocked_count` 与 `all_failed`。
+获批后以 `plan --approve-ticket` 登记，其中 `--override-json` 对外部无头仅可微调 `engine`、`tier` 或 `timeout`，对原生通道仅可微调 `tier` 或 `timeout`（禁止微调 `engine`）；规划阶段可选 `--obligations-file` 附带显式义务清单随票据落盘。路线变更导致票据确已失效时，经用户授权并核实票据号与当前终态后，可用 `plan --cancel-ticket <票据标识>` 取消为 `CANCELLED`（已批准须加 `--force`，强制冻结阶段拒绝此类变更）。执行绑定 `--ticket` 时还会校验 `--write-scope`（须为获批范围子集）与 `--verify-cmd` 一致性。`batch` 按整数 `wave` 升序运行 `cae_harness_headless` 多流：前波次同目录可写流失败默认阻断后续波次为 `upstream_wave_failed`（仅 `run_on_upstream_failure: true` 只读流放行），`kind=gate` 支持 `max_rounds` 多轮返修。批次回执区分运行状态与交付结果，输出确定性归约字段 `delivery_outcome`（取值为 `ok`、`partial` 或 `failed`）、`succeeded_count`、`failed_count`、`total_headless_streams`、`blocked_count` 与 `all_failed`。
 
 重负载完工硬触发生成变更核对表落盘至 `<plan_dir>/reconcile/<run_id>_reconcile.md`（不污染业务仓库），优先消费批次 `delivery_outcome` 并严验 `gate` 终态与宿主回写状态，回执仅附精简 `reconciliation` 摘要与 `chat_line` 链接。压缩恢复、交接门禁与完工回执核验由 `uguard_hook.py` 统一在三端守卫，对外部无头账单按 `run_id` 硬核验回执与 `reconcile_file` 链接；单流回复省略默认流号 `S1` 时须匹配具体模型名，仅在未记录具体模型名时可用任务状态词替代。DSH 侧依托原生文件沙箱与外部快照，主会话仍须逐路复核状态、Token 明细与汇总算术。
 
@@ -94,7 +94,7 @@ python -B -X utf8 "$HARNESS" reconcile --target "<项目根目录>" --base-ref H
 确认、批准、批处理、参考文件审查、续接追问、`gate` 隔离验收及独立取消失效票据示例：
 
 ```powershell
-# 1) 常规派工：规划 -> 批准 -> 批处理 -> 续接追问 -> 恢复查看 / gate 隔离验收
+# 1) 常规派工：规划 -> 批准 -> 批处理 -> 续接追问 -> 恢复查看与 gate 隔离验收
 python -B -X utf8 "$HARNESS" plan --spec-file "<工作流文件>" --tier high --session-id "<会话标识>" --workflow-bg "核心文档已重写" --workflow-goal "分波次核对实现" --workflow-impact "只读核查并生成回执"
 python -B -X utf8 "$HARNESS" plan --approve-ticket "<票据标识>" --session-id "<会话标识>"
 python -B -X utf8 "$HARNESS" batch --ticket "<票据标识>" --session-id "<会话标识>" --output "<回执路径>" --redact
@@ -103,7 +103,7 @@ python -B -X utf8 "$HARNESS" followup --receipt "<回执路径>" --stream S1 --t
 python -B -X utf8 "$HARNESS" plan --resume-ticket "<票据标识>"
 python -B -X utf8 "$HARNESS" gate --worker role:code --target "<项目根目录>" --write-scope "<相对路径>" --verify-cmd "<验收命令>" --task-file "<任务文件>" --ticket "<门禁票据标识>" --session-id "<会话标识>"
 
-# 2) 独立取消分支（仅用于确已作废的独立票据；取消后不可再用该票据执行 batch/gate）
+# 2) 独立取消分支（仅用于确已作废的独立票据；取消后不可再用该票据执行 batch 或 gate）
 python -B -X utf8 "$HARNESS" plan --cancel-ticket "<待决作废票据标识>" --session-id "<会话标识>"
 python -B -X utf8 "$HARNESS" plan --cancel-ticket "<已批准作废票据标识>" --session-id "<会话标识>" --force
 ```

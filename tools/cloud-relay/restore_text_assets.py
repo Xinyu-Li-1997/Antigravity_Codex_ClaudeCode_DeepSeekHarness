@@ -105,7 +105,10 @@ def restore_wrapped_files(
     staged_writes: List[tuple[Path, str, bytes]] = []
     hash_mismatches: List[Dict[str, str]] = []
 
-    for cur_root, dirnames, filenames in os.walk(root_real, topdown=True, followlinks=False):
+    def _on_walk_error(exc: OSError) -> None:
+        raise ValueError(f"无法完整枚举目录，拒绝执行不完整还原: {exc}") from exc
+
+    for cur_root, dirnames, filenames in os.walk(root_real, topdown=True, onerror=_on_walk_error, followlinks=False):
         cpath = Path(cur_root)
         for d in list(dirnames):
             if _is_link_or_reparse(cpath / d):

@@ -8,14 +8,14 @@
 
 - [cae-harness 技能](template/user-guard/skills/cae-harness/SKILL.md)：负责包化跨端无头调度（`_harness/` 子模块，零 `exec()`）、隔离工作树回写、`--ref-files` 暂存、四项离线核验与 `cloud_handoff_guard.py` 交接预检。
 - [cae-writing 技能](template/user-guard/skills/cae-writing/SKILL.md)：提供六体裁学术写作与改稿规范，不注册常驻钩子。
-- [cae-axioms 技能](template/user-guard/skills/cae-axioms/SKILL.md) 提供点名触发的带类型相继式核验、有限模型独立求值与项目 Lean 证明绑定，并保留现役双档状态机、ROM、组合账本及净室 `packet_replay` 验收。
+- [cae-axioms 技能](template/user-guard/skills/cae-axioms/SKILL.md)：提供点名触发的带类型相继式核验、有限模型独立求值与项目 Lean 证明绑定，并保留现役双档状态机、ROM、组合账本及净室 `packet_replay` 验收。
 - [fleet-evolve 技能](template/user-guard/skills/fleet-evolve/SKILL.md)：仅留本仓库与云端巡检使用，不向本机业务客户端目录分发（云端导出时另从 `template/cloud-gemini/` 派生顶层研究档案技能 `cfd-sciml-research-dossier`，共五项）。
 
 [fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json) 统一保存五个动态角色槽位（`orchestrator`、`math`、`code`、`review`、`fast`）、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`。本机私有选卡与停用覆盖写入不进 Git 的同级 `fleet_profile.local.json`（`hook_safety` 墙钟上限只紧不松，镜像同步自动保留）。只读代理共享语义收敛于 [agents_spec.json](template/_shared/agents_spec.json)。宿主人工硬锁由管理员在调度宿主维护，安装同步与票据批准均不授予修改硬锁的权限。常驻文档不硬编码时期性模型名、静态日期或插件版本数字；版本以 `template/user-guard/plugin.json` 为唯一真源，演进记录见 Git 与 `CHANGELOG.md`。
 
 ### 仓库分层、公理边界与文档分级
 
-本仓库按三层职责单向切分，遵循 `cae-axioms` 的反身隔离约束。新核分册按 `0 -> 1 -> (2M | 2E) -> 3` 组织，现役状态机继续使用既有案卷和复演契约。自更新层仅执行只读能力探针、配置数据提案与漂移检查，主体代码和私有档案变更须有明确授权。
+本仓库按三层职责单向切分，遵循 `cae-axioms` 的反身隔离约束。新核分册按 `0 -> 1 -> (2M | 2E) -> 3` 组织，现役状态机继续使用既有案卷和复演约定。自更新层仅执行只读能力探针、配置数据提案与漂移检查，主体代码和私有档案变更须有明确授权。
 
 | 层次 | 归属路径 | 维护与更新边界 |
 | --- | --- | --- |
@@ -62,6 +62,7 @@ python -B -X utf8 install.py --dry-run --yes
 
 ```powershell
 python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py check-grounding --target . --strict --doc-hygiene
+python -B -X utf8 template/user-guard/skills/cae-axioms/scripts/axiom_kernel.py check-lean
 python -B -X utf8 template/user-guard/skills/cae-axioms/scripts/axiom_gate.py check-lean --profile cae
 python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 ```

@@ -3484,7 +3484,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             layer2_md = (AXIOMS_DIR / "references" / "layer2e-epistemology-reflexive.md").read_text(encoding="utf-8")
             for needle in (
                 "Step 0",
-                "三.5",
+                "第 2E 层 D3",
                 "六问",
                 "verify-replay",
                 "PASSED_ALL_GATES",

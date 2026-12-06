@@ -209,7 +209,7 @@ python -B -X utf8 "$HARNESS" task `
 
 - **简洁确认与作废取消**：轻任务在阈值内静默执行；重负载将 4 列总览与 14 项明细写入 `<ticket_id>_card.md`，对话界面仅展示三句话摘要与明细链接。方向变更导致未决票据作废时，经用户授权并核实票据号与状态后，可执行 `plan --cancel-ticket` 取消（已批准票据须加 `--force`）。
 - **跨端双审显式分端**：两个 `role:review` 不保证落到不同厂商客户端，交叉盲审应显式指定不同客户端（或直接调用 `audit --left ... --right ...`）；跨端共享同族模型时 `plan` 会提示独立性风险。
-- **批次结算**。从 `delivery_outcome` 读取全部成功、部分成功或全部未成功的结果。已阻断的流计入 `failed_count`，其中的阻断数另记在 `blocked_count`。所有流均已阻断时，批次 `status=blocked`，交付结果为 `failed`。同一目录前波次可写流失败时，后续波次默认中止，显式允许上游失败后运行的只读流除外。
+- **批次结算与失败阻断**：从 `delivery_outcome` 读取全部成功、部分成功或全部未成功的结果；已阻断的流计入 `failed_count`，其中的阻断数另记在 `blocked_count`。所有流均已阻断时，批次 `status=blocked`，交付结果为 `failed`。同一目录前波次可写流失败时，后续波次默认中止，显式允许上游失败后运行的只读流除外。
 - **变更核对与真终态校验**：重负载完成后自动写入 `<run_id>_reconcile.md`（不污染业务仓库）。`reconcile` 优先消费批次 `delivery_outcome` 与计数，并对 `gate` 流严格核验顶层 `status`、`gate_passed`、`isolated_worktree_committed` 与 `scope_verified`，不会因历史轮次曾通过而掩盖终态失败或回写冲突。
 
 ## 五、求解器隔离编码与定量验收流程
@@ -285,7 +285,7 @@ flowchart TD
 
 ### 1. 持久化续接、纯思考空交付收口与超时抢救
 
-后台运行期间可从票据状态目录查看进展。下例中的 `--run-id` 来自本次运行，`--stream` 使用票上的流号。
+后台运行期间可从票据状态目录查看进展。下例中的 `--run-id` 来自本次运行，`--stream` 使用票据中的流标识（`stream_id`）。
 
 ```powershell
 python -B -X utf8 "$HARNESS" status --run-id "<运行标识>" --plan-dir "<授权票据目录>"
@@ -295,7 +295,7 @@ python -B -X utf8 "$HARNESS" wait --run-id "<运行标识>" --mode all --timeout
 
 下一页从上一页的 `next_offset` 读取。心跳表示观察器仍在更新，`last_progress_at` 表示最近一次实质进展。若等待返回 `observation_timeout`，任务可以继续运行。若返回 `stale`，先复核子进程和最终回执。
 
-遇到人工锁拒绝时，在发起调度的那一侧运行 `cae_harness.py human-locks`。核对生效限制后，用同一会话和状态目录执行 `human-locks --sync-generation <代次>` 登记已读。限制变更在下一次权限检查时生效。
+遇到人工锁拒绝时，在发起调度的那一侧运行 `python -B -X utf8 "$HARNESS" human-locks`。核对生效限制后，用同一会话和状态目录执行 `human-locks --sync-generation <代次>` 登记已读。限制变更在下一次权限检查时生效。
 
 1. **从持久化回执续接**：外部无头会话默认持久化保存（传入 `--ephemeral` 可关闭）。复核疑点或从超时断点续查时运行 `followup`，脚本自动继承原回执的 `kind`、`file_line_ranges`、`planned_files`、`ref_files`、隔离级别与权限边界（`audit` 原回执同步恢复结构化 Schema 与审计角色）：
    ```powershell
@@ -351,7 +351,7 @@ python -B -X utf8 "$HARNESS" plan --resume-ticket "<票据标识>" --plan-dir "<
 
 1. **按任务性质选择档位（`--profile`）**：通用软件架构、配置策略与跨模块边界审查选用 `--profile core`（四关链 `L0`–`L3`，不含物理与 CAE 字段，纯书面评议可显式启用非反身文本支）；偏微分方程离散、理性力学与仿真建模选用 `--profile cae`（五关链 `S0`–`S4`，保留现役 CAE 门禁的形式数学、理性力学与离散验收义务）。
 2. **离线推进结构审查，根冲突即刻截断**：将 `AXIOM_GATE` 指向本机已安装的 `skills/cae-axioms/scripts/axiom_gate.py`，依次执行 `init` 与 `advance`；需要验证带类型相继式推导图、前提赤字、有限模型解释或项目 Lean 证明绑定时，调用同目录的 `axiom_kernel.py check` 与 `export-faithfulness-packet`。根层关口确立不可满足冲突时锁入 `HALT_ROOT_CONFLICT`，仅允许经 `resolve` 派生新子单；离线到达 `STRUCTURE_PASSED` 不等同独立核验通过，严禁脱离 `verify-replay` 整单升格回执在纯文本报告中直接标注 `VERIFIED_*` 标签。
-3. **净室复演终审与可选 Lean 4 纯核校验**：先执行 `export-packet` 导出剥离主会话自评的纯净复演包。再经 `cae_harness.py plan --clean-room --target "<复演包目录>" --workflow-goal "净室复演 packet_sha256=<64位包哈希>" --save-ticket --session-id "<主会话ID>"` 建票，并经 `plan --approve-ticket` 获批。随后经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）持票运行 `cae_harness.py task --clean-room --target "<复演包目录>" --kind review --ticket "<票据标识>" --task "<盲审指令>" --output "<净室回执.json>"`。最后执行 `verify-replay` 交叉验签票据、变更核对 `run_id` 与当轮实跑探针（须传 `--allow-probe-exec` 重跑）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时，可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 下经 WSL2 校验须同时传 `--run-lean --wsl-lean`）执行零 Mathlib 真内核重放核验。
+3. **净室复演终审与可选 Lean 4 纯核校验**：现役 `axiom_gate.py` 案卷先执行 `export-packet` 导出剥离主会话自评的纯净复演包。再经 `cae_harness.py plan --clean-room --target "<复演包目录>" --workflow-goal "净室复演 packet_sha256=<64位包哈希>" --save-ticket --session-id "<主会话ID>"` 建票，并经 `plan --approve-ticket` 获批。随后经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）持票运行 `cae_harness.py task --clean-room --target "<复演包目录>" --kind review --ticket "<票据标识>" --task "<盲审指令>" --output "<净室回执.json>"`。最后执行 `verify-replay` 交叉验签票据、变更核对 `run_id` 与当轮实跑探针（须传 `--allow-probe-exec` 重跑）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时，可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 下经 WSL2 校验须同时传 `--run-lean --wsl-lean`）执行零 Mathlib 真内核重放核验。新核推导图不执行项目 Python 探针，本机直接运行 `axiom_kernel.py check --run-lean` 核验项目定理绑定以取得 `KERNEL_VERIFIED`。
 
 ### 2. 按需学术写作与改稿（`cae-writing`）
 

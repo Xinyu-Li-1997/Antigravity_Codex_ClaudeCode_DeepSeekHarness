@@ -26,7 +26,7 @@
 1. **共享原语与工程规则层**：全仓共用唯一底层安全原语，统一负责原子写盘、跨平台文件锁、孤立代理项清洗与链接校验；工程规则 `R0-R11` 按目标客户端条件裁剪分发，自动保留用户自定义尾段。
 2. **低开销单入口防护层**：本机 Antigravity、Codex 与 Claude Code 在每个生命周期事件仅启动单个受限短进程，常态走零锁只读快通道；DeepSeek Harness 依托原生文件沙箱与离线校验脚本保护目录边界；云端 Gemini 依托受控 Linux 容器与出站预检脚本隔离写操作。
 3. **跨端调度与离线核验层**：包化的 `cae-harness` 在本机负责跨客户端无头派工、跨工作区只读参考暂存与隔离工作树原子回写，同时向本机与云端沙箱共同提供读前分片评估（`read-plan`）、覆盖矩阵核对（`cross-check`）、变更核对（`reconcile`）、文档事实与卫生校验（`check-grounding`）及云盘交接预检（`cloud_handoff_guard.py`）。
-4. **按需专项技能与本机配置层**：学术写作规范 `cae-writing` 与四层公理状态机 `cae-axioms` 仅在点名时加载，零常驻钩子；角色映射与运行阈值存于 [fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json)，个人私有覆盖写入不进 Git 的同级 `fleet_profile.local.json`。
+4. **按需专项技能与本机配置层**：学术写作规范 `cae-writing` 与公理审查技能 `cae-axioms`（带类型相继式核验与兼容双档状态机）仅在点名时加载，零常驻钩子；角色映射与运行阈值存于 [fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json)，个人私有覆盖写入不进 Git 的同级 `fleet_profile.local.json`。
 
 ![四客户端协作总览：入口、子代理通道与后台校验](docs/assets/user-panorama-overview.svg)
 
@@ -38,7 +38,7 @@
 | **单入口安全钩子** | 本机三端自动运行 | 拦截项目外写删与裸调无头 CLI，压缩后恢复原话与未决票据，回合结束核验测试成败与跨端任务回执 | [架构与钩子说明](docs/architecture-and-hooks.md) |
 | **只读审查代理（`readonly-*`）** | 本机三端 + 云端原生子代理 | 同源定义的原文摘录、逐行审计与独立推导角色，严禁修改文件或执行构建测试 | [代理语义源](template/_shared/agents_spec.json) |
 | **跨端调度与离线核验（`cae-harness`）** | 本机全功能 / 云端离线核验 | 本机支持点名锁端、四级隔离与隔离工作树回写；本机与云端共享分片评估、变更核对与文档校验 | [日常工作流指南](docs/workflow-guide.md) · [技能规程](template/user-guard/skills/cae-harness/SKILL.md) |
-| **学术写作与公理状态机** | 本机四端 + 云端沙箱 | `cae-writing` 提供六体裁写作与盲读规范；`cae-axioms` 提供双档状态机（云端止步 `STRUCTURE_PASSED`，本机支持 Lean 4 真内核升格） | [写作规范](template/user-guard/skills/cae-writing/SKILL.md) · [公理状态机](template/user-guard/skills/cae-axioms/SKILL.md) |
+| **学术写作与公理核验** | 本机四端 + 云端沙箱 | `cae-writing` 提供六体裁写作与盲读规范；`cae-axioms` 提供带类型相继式核验、有限模型求值与双档状态机（本机支持 Lean 4 真内核校验与证明绑定） | [写作规范](template/user-guard/skills/cae-writing/SKILL.md) · [公理技能](template/user-guard/skills/cae-axioms/SKILL.md) |
 | **云盘双向接力与运维工具** | 本机与云端接力阶段 | 支持云端五技能单源导出（含 `cfd-sciml-research-dossier` 并保护私有 `layer3` 档案）、WSL2 增量同步、交接预检合入与精确卸载 | [云端接力指南](docs/cloud-gemini-relay.md) · [维护规程](template/user-guard/skills/fleet-evolve/SKILL.md) |
 
 ## 二、安装与快速上手
@@ -58,7 +58,7 @@
 2. **云端 Gemini 技能导出与云盘交接批次合入**（交接目录约定详见 [云端 Gemini 接力指南](docs/cloud-gemini-relay.md)）：
 
    ```powershell
-   python -B -X utf8 install.py --export-cloud-skills ./dist_cloud_skills          # 同源导出 5 项云端技能
+   python -B -X utf8 install.py --export-cloud-skills ../dist_cloud_skills         # 同源导出 5 项云端技能（目标须位于仓库外）
    python -B -X utf8 install.py --verify-handoff ./<云盘交接批次目录>              # 只读校验云端写回批次与分叉状态
    python -B -X utf8 install.py --apply-handoff ./<云盘交接批次目录>               # 校验通过且无冲突时原子合入工作区
    ```
@@ -75,7 +75,7 @@
 | **Codex** (`codex`) | `~/.codex` 单入口 5 钩子（策略存盘保护 `[hooks.state]` 哈希） | 首次或更新脚本后执行 `/hooks`；`PreToolUse` 对越界命令按 fail-closed 拦截并与系统沙箱互补；同端用 `spawn_agent` 与 `review` |
 | **Claude Code** (`claude`) | `~/.claude` 中 `settings.json` 单入口 5 钩子与硬化代理 | 同端使用 `Plan`、`Agent`、`--worktree`；支持官方直连或按需配套 CC Switch 只读巡检与本地回环路由 |
 | **DeepSeek Harness** (`dsh`) | `~/.dsh` 裁剪规则、三项技能与原生文件沙箱 | 适合单端快查、离线 `check-grounding` 校验或承担跨端 `fast`、`code`、`review` 与 `clean_room` 盲审 |
-| **Cloud Gemini**（云端接力） | 5 项导出技能 + Google Drive 同步目录 + Linux 沙箱 | 直读云盘源码运行离线 `cae_harness.py` 与 `axiom_gate.py`（止步 `STRUCTURE_PASSED`），经云盘交接目录原字节回传本机终验 |
+| **Cloud Gemini**（云端接力） | 5 项导出技能 + Google Drive 同步目录 + Linux 沙箱 | 直读云盘源码运行离线 `cae_harness.py`、`axiom_kernel.py` 与 `axiom_gate.py`（对象证明编译与复演升格留回本机），经云盘交接目录原字节回传本机终验 |
 
 ### 2. 典型研发场景
 
@@ -95,7 +95,7 @@
 | 阅读目标 | 对应文档 |
 | --- | --- |
 | **本机四端实战：通道选择、四端原生配合、参考暂存、隔离工作树与分级验收** | [日常工作流指南](docs/workflow-guide.md) |
-| **云端接力实战：Windows/WSL2 云盘同步、五技能同源导出、沙箱核验与云盘交接合入** | [云端 Gemini 接力指南](docs/cloud-gemini-relay.md) |
+| **网页接入与云端接力实战：Gemini 网页本机受控派工、Windows/WSL2 云盘同步、五技能导出与交接合入** | [Gemini 网页接入与云端接力指南](docs/cloud-gemini-relay.md) |
 | **架构与运维参考：唯一原语、包化模块、单入口钩子、安装体检与精确卸载** | [架构设计与钩子说明](docs/architecture-and-hooks.md) |
 | **按需技能规程：跨端调度、学术写作、公理状态机与上游维护** | [cae-harness](template/user-guard/skills/cae-harness/SKILL.md) · [cae-writing](template/user-guard/skills/cae-writing/SKILL.md) · [cae-axioms](template/user-guard/skills/cae-axioms/SKILL.md) · [fleet-evolve](template/user-guard/skills/fleet-evolve/SKILL.md) |
 | **插件索引、维护说明、更新日志、时间戳与开源合规** | [插件索引](template/user-guard/README.md) · [维护说明](AGENTS.md) · [更新日志](CHANGELOG.md) · [时间戳说明](.timestamps/README.md) · [LEGAL.md](LEGAL.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) |
@@ -108,7 +108,7 @@ Antigravity_Codex_ClaudeCode_DeepSeekHarness/
 ├── CONTRIBUTING.md, CODE_OF_CONDUCT.md # DCO 贡献流程与社区行为准则
 ├── install.py, install.ps1, install.sh # 四端同步、零写盘体检、精确卸载、云端导出与交接合入
 ├── docs/                               # 本机工作流指南、云端接力指南、架构参考与 6 张 SVG
-├── tools/cloud-relay/                  # WSL2 云盘增量同步脚本、rclone 过滤规则与文本后缀还原工具
+├── tools/cloud-relay/                  # 网页到本机 MCP 派工桥接、WSL2 云盘增量同步与文本后缀还原工具
 ├── template/
 │   ├── _shared/                        # 只读审查代理统一语义源
 │   ├── user-guard/                     # 共用规则、安全原语、单入口钩子、动态配置与四项技能真源

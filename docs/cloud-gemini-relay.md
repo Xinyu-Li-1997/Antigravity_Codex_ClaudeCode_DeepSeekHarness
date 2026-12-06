@@ -1,18 +1,18 @@
 # Gemini 网页接入与 Google Drive 云端接力指南
 
-本指南面向需要在 Gemini 网页讨论、本机执行和云端沙箱之间接续工作的工程师。在线任务通过 MCP SuperAssistant、现有 SSE 代理和 Python `stdio` 适配器进入本机 `cae_harness.py`。云端沙箱产生的文件通过 Google Drive 与 `_gemini_handoff` 批次交回本机。两条路径共用上游规则、确定性核验脚本和公理分册。
+本指南面向需要在 Gemini 网页讨论、本机执行和云端沙箱之间接续工作的工程师。在线任务通过 MCP SuperAssistant、本地 SSE 代理和 Python `stdio` 适配器进入本机 `cae_harness.py`。云端沙箱产生的文件通过 Google Drive 与 `_gemini_handoff` 批次交回本机。两条路径共用上游规则、确定性核验脚本和公理分册。
 
 ## 一、选择执行位置并核对版本
 
 | 工作方式 | 执行位置与入口 | 文件交付及验收 |
 | --- | --- | --- |
 | 本机客户端研发 | Antigravity、Codex、Claude Code 或 DeepSeek Harness 原生客户端 | 按本机工作流直接编辑或隔离回写，运行规定的测试与核验 |
-| Gemini 网页在线派工 | Edge 扩展经本机 SSE 代理调用 `tools/cloud-relay/cae_web_bridge.py`，再由 harness 调度已配置客户端 | 明确项目、输入文件和会话，复用现有轻重任务判据，返回任务状态及原始回执 |
+| Gemini 网页在线派工 | Edge 扩展经本地 SSE 代理调用 `tools/cloud-relay/cae_web_bridge.py`，再由 `cae-harness` 调度已配置客户端 | 明确项目、输入文件和会话，复用现有轻重任务判据，返回任务状态及原始回执 |
 | Gemini 云端沙箱接力 | Gemini 计算机沙箱、原生 `invoke_subagent` 与 Google Drive 工具 | 使用离线核验子集，输出带外置清单的交接批次，回本机核验合入 |
 
 接续已有项目时，先核对本地 Git 提交、云端批次的 `base_commit` 和清单。云盘文件已同步到 `_gemini_handoff` 后，还须完成合入才能成为本地现役源码。多个批次修改同一路径时，应以共同基准逐项核对增量与冲突。
 
-本机派工继承本机规则、人工锁和验收约束。云端沙箱使用导出的离线脚本与原生子代理。公理案卷在云端离线推进时最高到 `STRUCTURE_PASSED`，命题状态为 `STRUCTURE_ONLY_UNVERIFIED`。更高验证终态依赖本机真内核校验与净室复演回执，具体条件见公理技能。
+本机派工继承本机规则、人工锁和验收约束。云端沙箱使用导出的离线脚本与原生子代理。新核推导图在云端离线核验最高记为 `GRAPH_TYPECHECKED_UNCOMPILED`（有限模型独立求值记为 `VERIFIED_IN_FINITE_MODEL`），现役兼容案卷最高到 `STRUCTURE_PASSED`（命题状态为 `STRUCTURE_ONLY_UNVERIFIED`）；更高验证终态依赖本机真内核校验与净室复演回执，具体条件见公理技能。
 
 ## 二、部署网页到本机的连接
 
@@ -62,7 +62,7 @@ python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/
 
 上述检查覆盖桥接的直接读取入口，以及显式声明的 `files` 和 `write_scope`。`files` 定义派工输入清单，原生客户端的只读沙箱约束写入。子进程实际可读范围还取决于宿主权限和已启用的其他工具，部署验收应另行核对这些边界。
 
-部署助手将代理绑定到 `127.0.0.1:3006`，并要求唯一监听进程与新启动进程匹配、健康端点返回成功。在 Edge 的 MCP SuperAssistant 中选择 SSE，填入 `http://127.0.0.1:3006/sse`。刷新工具列表，确认 `cae_bridge` 组出现下面六项工具。新开 Gemini 对话时插入工具说明，再提交任务。[MCP SuperAssistant 使用说明](https://github.com/srbhptl39/MCP-SuperAssistant#usage)
+部署助手将代理绑定到 `127.0.0.1:3006`，并要求唯一监听进程与新启动进程匹配、健康端点返回成功。在 Edge 的 MCP SuperAssistant 中选择 SSE，填入 `http://127.0.0.1:3006/sse`。刷新工具列表，确认 `cae_bridge` 组出现下面六项工具。新开 Gemini 对话时先插入工具说明再提交任务，扩展配置步骤参见 [MCP SuperAssistant 使用说明](https://github.com/srbhptl39/MCP-SuperAssistant#usage)。
 
 | 工具 | 用途与主要参数 |
 | --- | --- |
@@ -70,8 +70,8 @@ python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/
 | `read_file_slice` | 以 `path`、`start_line`、`end_line` 读取指定 UTF-8 文本片段 |
 | `plan_task` | 以 `request_id`、`target`、`task`、`files` 创建计划，可附 `kind`、`engine`、`user_prompt` 和单次 `timeout` |
 | `execute_task` | 按 `request_id` 启动符合放行条件的任务 |
-| `task_status` | 按 `request_id` 查询任务阶段、harness 运行状态和最终回执 |
-| `task_trace` | 按 `request_id` 与字节游标 `offset` 读取 harness 执行轨迹 |
+| `task_status` | 按 `request_id` 查询任务阶段、`cae-harness` 运行状态和最终回执 |
+| `task_trace` | 按 `request_id` 与字节游标 `offset` 读取 `cae-harness` 执行轨迹 |
 
 ### 4. 核对服务、停止与再次启动
 
@@ -121,44 +121,44 @@ Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 3006
 }
 ```
 
-`plan_task` 返回 `ticket_id`、`plan_hash`、`chat_brief` 和计划明细路径，并依据现有 harness 判据标明是否需要批准。
+`plan_task` 返回 `ticket_id`、`plan_hash`、`chat_brief` 和计划明细路径，并依据现有 `cae-harness` 判据标明是否需要批准。
 
-- 只读任务且计划的 `is_heavy=false` 时，返回 `phase=ready` 和 `requires_approval=false`。随后可调用 `execute_task`，执行时由 harness 重检任务阈值。
+- 只读任务且计划的 `is_heavy=false` 时，返回 `phase=ready` 和 `requires_approval=false`。随后可调用 `execute_task`，执行时由 `cae-harness` 重检任务阈值。
 - 重负载任务与可写 `gate` 返回 `awaiting_approval`。用户核对目标、模型、输入文件、写范围及验收命令后，在本机对相同请求和摘要登记批准。
 
 ```powershell
-python -B -X utf8 D:/Source/agent-config/tools/cloud-relay/cae_web_bridge.py --config D:/Tools/cae-web-bridge/bridge-config.json approve review-demo --plan-hash <已核对的plan_hash>
+python -B -X utf8 tools/cloud-relay/cae_web_bridge.py --config D:/Tools/cae-web-bridge/bridge-config.json approve review-demo --plan-hash <已核对的plan_hash>
 ```
 
 MCP 的六项工具中没有批准入口。扩展的自动执行开关或卡片上的 Run 按钮触发工具调用，需要批准的任务仍受本机批准记录和票据一致性检查约束。
 
-批准过程中要按刷新内容判断后续步骤。若 harness 返回 `ticket_changed`，或模型、可用性、输入范围、验收命令等执行条件改变，桥接返回 `awaiting_approval`、新 `plan_hash` 和 `approval_refresh.changed_fields`，须核对新明细并明确确认。额度状态文字变化也属于需要复核的变化。
+批准过程中要按刷新内容判断后续步骤。若 `cae-harness` 返回 `ticket_changed`，或模型、可用性、输入范围、验收命令等执行条件改变，桥接返回 `awaiting_approval`、新 `plan_hash` 和 `approval_refresh.changed_fields`，须核对新明细并明确确认。额度状态文字变化也属于需要复核的变化。
 
 仅在底层票据已经 `APPROVED`，且完整执行流除模型目录读取时间、目录年龄和额度摘要的数值读数外均等价时，桥接才沿用原确认。此时记录 `user_confirmed_plan_hash` 与 `approval_observation_refresh`，执行仍绑定刷新后的完整票据摘要。
 
-`plan_task` 可选传入正整数秒数 `timeout`，该值进入单次计划并参与批准一致性核对。省略时沿用 harness 现行默认值。
+`plan_task` 可选传入正整数秒数 `timeout`，该值进入单次计划并参与批准一致性核对。省略时沿用 `cae-harness` 现行默认值。
 
-任务符合放行条件后，在网页调用 `execute_task` 并传入同一 `request_id`。适配器启动独立工作进程，使用原计划或批准票据运行 harness 的 `batch`。网页通过 `task_status` 查询进展，较长轨迹通过 `task_trace` 的字节游标续读。
+任务符合放行条件后，在网页调用 `execute_task` 并传入同一 `request_id`。适配器启动独立工作进程，使用原计划或批准票据运行 `cae-harness` 的 `batch`。网页通过 `task_status` 查询进展，较长轨迹通过 `task_trace` 的字节游标续读。
 
-可写任务使用 `kind: "gate"`，目标根目录须已获写授权并配置为 `writable: true`。请求还须声明 `write_scope` 和 `verification_profile`。后者引用本机命令表，实际写范围和验收命令纳入计划供用户核对。执行沿用 harness 的隔离工作区、验收和回写机制。
+可写任务使用 `kind: "gate"`，目标根目录须已获写授权并配置为 `writable: true`。请求还须声明 `write_scope` 和 `verification_profile`。后者引用本机命令表，实际写范围和验收命令纳入计划供用户核对。执行沿用 `cae-harness` 的隔离工作区、验收和回写机制。
 
 ### 重复请求与中断恢复
 
 同一会话中，`request_id` 绑定完整请求参数。相同编号和相同参数重复规划会返回已有记录，参数变化时应使用新编号。重复执行已启动或已结束任务会返回其当前状态。
 
-任务、批准摘要和回执保存在 `state_dir`。浏览器或 `stdio` 服务重连后，使用相同配置和 `session_id` 查询原编号。配置或会话归属变化时，旧任务查询会被拒绝。心跳过期时结果标记为 `heartbeat_stale`，须结合 harness 状态和本机日志确认进程情况，适配器不会自动重跑该任务。
+任务、批准摘要和回执保存在 `state_dir`。浏览器或 `stdio` 服务重连后，使用相同配置和 `session_id` 查询原编号。配置或会话归属变化时，旧任务查询会被拒绝。心跳过期时结果标记为 `heartbeat_stale`，须结合 `cae-harness` 状态和本机日志确认进程情况，适配器不会自动重跑该任务。
 
 ### 验收与回执核对
 
 部署验收应依次检查指定文件读取、本机只读任务、断线后查询、重复提交，以及获批的限定范围写入。每项均须保留真实返回结果。连接状态和工具列表只能证明连接及接口发现，任务交付还需核对执行回执。
 
-`task_status` 返回完整回执或带本地路径的摘要。核对 `exit_code`、各流结果、`delivery_outcome`、Token 明细和变更核对链接。可写任务还须核对隔离修改是否已回写，失败或部分交付按回执如实记录。本机派工的详细验收约定见工作流指南。[本机工作流](workflow-guide.md)
+`task_status` 返回完整回执或带本地路径的摘要。核对 `exit_code`、各流结果、`delivery_outcome`、Token 明细和变更核对链接。可写任务还须核对隔离修改是否已回写，失败或部分交付按回执如实记录。本机派工的详细验收约定见 [科学计算与工程研发工作流指南](workflow-guide.md)。
 
 ## 四、准备云盘同步与云端技能
 
 ### 1. Windows 与 WSL2 同步目录
 
-在桌面版 Google Drive 的偏好设置中添加项目文件夹，选择“与 Google 云端硬盘同步”。目录会出现在云端“计算机 > 我的计算机”下。若通过“我的云端硬盘”中的快捷方式访问，应先解析其 `targetFileId`，定位真实同步目录。
+在桌面版 Google Drive 的偏好设置中添加项目文件夹，选择“与 Google 云端硬盘同步”。目录会出现在云端“计算机 > 我的计算机”下。若通过“我的云端硬盘”中的快捷方式访问，应先解析其 `targetFileId`，定位真实同步目录（Windows 下云盘同步目录与客户端配置目录内的 `.lock` 锁文件已自动隔离至 `%LOCALAPPDATA%/user-guard/locks/`）。
 
 多个客户端正在写入的 SQLite WAL 数据库应避免多机并发同步。客户端配置目录的同步用途限于只读审计与备份。
 
@@ -186,14 +186,14 @@ python -B -X utf8 install.py --export-cloud-skills D:/AgentExports/cloud-skills 
 python -B -X utf8 install.py --export-cloud-skills D:/AgentExports/cloud-skills
 ```
 
-导出器将四份纯核 Lean 骨架及 `KernelAudit.lean` 原字节封装为 `.lean.txt`，生成 `lean_sha256_manifest.json`、`EXPORT_MANIFEST.json` 与恢复脚本。云端或本机可运行 `restore_lean_files.py`，也可使用 `restore_text_assets.py <目录> --suffix .lean.txt --manifest <清单>`。恢复过程校验哈希和路径，兼容受支持的云同步占位符，并原子还原 `.lean` 文件。
+导出器将四份带类型相继式标准签名库、四份既有纯核 Lean 骨架及 `KernelAudit.lean`（共九份）原字节封装为 `.lean.txt`，生成 `lean_sha256_manifest.json`、`EXPORT_MANIFEST.json` 与恢复脚本。云端或本机可运行 `restore_lean_files.py`，也可使用 `restore_text_assets.py <目录> --suffix .lean.txt --manifest <清单>`。恢复过程校验哈希和路径，兼容受支持的云同步占位符，并原子还原 `.lean` 文件。
 
 输出目录已有的私有第三层档案按大小写不敏感规则保留。重新导出会刷新公理分册及公开的 `layer3-harness-methodology.md`，保留已有的 `layer3-theory-and-benchmarks.md`、`layer3-career-and-assets.md` 等私有材料。
 
 ## 五、云端沙箱执行与批次写回
 
 1. 在云端加载文件处理、云盘读取和相应课题技能，使用 `drive:download_file_content` 获取源码原始字节。记录基准提交及目标范围，避免文本预览转换影响文件内容。
-2. 运行 `read-plan`、`check-grounding --strict --doc-hygiene`、`cross-check` 与 `reconcile`。按需还原 Lean 源码，执行 `axiom_gate.py check-lean --profile cae` 静态核验及状态机推进。
+2. 运行 `read-plan`、`check-grounding --strict --doc-hygiene`、`cross-check` 与 `reconcile`。按需还原 Lean 源码，执行 `axiom_kernel.py check-lean`、`axiom_kernel.py check` 或 `axiom_gate.py check-lean --profile cae` 静态核验及状态机推进。
 3. 关键案卷导出无自评 `export-packet`，交由原生 `invoke_subagent` 在独立上下文盲读。压缩恢复后先核对子代理终态，再用 `cloud_handoff_guard.py resume-check --workspace "$PWD"` 盘点任务和案卷。
 4. 获准写回云盘后，将交付文件按仓库相对路径放入批次目录。运行出站预检，将清单生成在批次目录外侧。
 

@@ -12,34 +12,34 @@ description: >
 
 先核对任务授权与写入范围，再用 `scripts/fleet_state.py status` 读取工作区身份和覆盖核心脚本、安装脚本、钩子、规则、技能、路由与测试套件的 `core_sha256` 状态锁。工作区或父目录同时包含 `install.py` 与 `template/user-guard/plugin.json` 时识别为 `workspace_mode: upstream_config_repo`；在通用目录未指定 `--repo` 调用时返回 `not_upstream_config_repo`（退出码 `2`）。限定文件的实现包只完成包内工作，不调用本编排器或写入全局状态。
 
-## 公理化元更新边界（反身性隔离与禁自改码）
+## 公理化元更新边界（反身隔离与禁止自改代码）
 
-按 `cae-axioms`（`--profile core` 第 2E 层的经验观测与反身约束）约束，本自更新模块永久遵守单向无环分工与“查提分离、禁自改码”硬约束：
+依据 `cae-axioms` 第 2E 层经验观测与反身隔离原则（对应状态机 `--profile core`），本自更新模块遵循单向无环分工，严格分离只读探针提案与主体代码修改：
 
 1. **允许常驻于自更新层的职责**：纯只读四端四值协议与模式能力探针（`install.py --audit-upgrade` 输出 `capability_matrix` 与双轨 `evolution_signals`）、元配置数据层提案（`fleet_profile.json` 公共基线与不进 Git 的 `fleet_profile.local.json` 本机覆盖）、只读工程改造工单与 `docs/workflow-guide.md` 模式指南漂移提醒。
-2. **硬禁自改写主体代码层**：自更新过程严禁未经明确工程立项与用户审定而静默修改 `install.py`、钩子脚本、`cae_harness.py`、代理规格、路由脚本、`fleet_state.py` 或公理校验核；核心代码演进须走独立开发、全量离线回归与用户批准。
-3. **证据等级封顶与反空真**：工具链生态属于反身系统（`reflexive_ecology`），任何基于 `--help` 文本匹配的信号仅记为 `detected_heuristic`，绝不冒充已实测验证（`supported_verified`）；自更新审计结论在公理语义下最高封顶 `VERIFIED_NO_T`。
+2. **禁止自改写主体代码层**：自更新过程严禁未经明确工程立项与用户审定而静默修改 `install.py`、钩子脚本、`cae_harness.py`、代理规格、路由脚本、`fleet_state.py` 或公理校验核；核心代码演进须走独立开发、全量离线回归与用户批准。
+3. **证据等级封顶与防虚报验证**：工具链生态属于反身系统（`reflexive_ecology`），任何基于 `--help` 文本匹配的信号仅记为 `detected_heuristic`，绝不冒充已实测验证（`supported_verified`）；自更新审计结论在公理语义下最高封顶 `VERIFIED_NO_T`。
 
 ## 维护模式与单一配置来源
 
 | 模式 | 要完成的工作 | 边界 |
 | --- | --- | --- |
-| `full`，全面更新 | 消费 Stage 0 四端能力矩阵与 `evolution_signals`，收集官方更新和本机记录，核对客户端协议、模型能力、模式指南同步与额度类型，提出角色与基线提案。 | 提交具体方案，由用户决定后才实施数据更新、工程改造或同步。 |
-| `hygiene`，全量优化 | 基于已审定配置修正代码、钩子及路由问题，优先将纠错下沉为单测与守卫并删薄已被守住的文字规则，完成事实核对、脱敏与回归。 | 不自动升级外部工具，不自行改变长期推荐或运行阈值。 |
-| `audit`，只读巡检 | 核对配置漂移、四端能力矩阵、20 项运维建议码与演进信号、供应商卡片、配额冷却和二进制接口（ABI）风险。 | 不安装、不升级、不刷新缓存、不改变状态，输出报告即结束。 |
+| `full`（全面更新） | 消费前置探针产出的四端能力矩阵与 `evolution_signals`，收集官方更新和本机记录，核对客户端协议、模型能力、模式指南同步与额度类型，提出角色与基线提案。 | 提交具体方案，由用户决定后才实施数据更新、工程改造或同步。 |
+| `hygiene`（全量优化） | 基于已审定配置修正代码、钩子及路由问题，优先将纠错下沉为单测与守卫并删薄已被守住的文字规则，完成事实核对、脱敏与回归。 | 不自动升级外部工具，不自行改变长期推荐或运行阈值。 |
+| `audit`（只读巡检） | 核对配置漂移、四端能力矩阵、20 项运维建议码与演进信号、供应商卡片、配额冷却和二进制接口（ABI）风险。 | 不安装、不升级、不刷新缓存、不改变状态，输出报告即结束。 |
 
 [fleet_profile.json](../cae-harness/fleet_profile.json) 是公共角色、基线与运行阈值的唯一配置来源，集中维护五个角色槽位、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`。本机私有卡片、个人启停与已测覆盖单独存放于不进 Git 的同级 `fleet_profile.local.json`（`hook_safety` 上限只紧不松，安装器同步时自动保留）。常驻文档不散布时期性模型名、静态日期和运行阈值。测试可用 `CAE_FLEET_PROFILE` 与 `CAE_FLEET_PROFILE_LOCAL` 指向隔离配置。
 
-## Stage 0 与第一道门：四端协议评估与启停决策
+## 前置探针与第一道门：四端协议评估与启停决策
 
 `full` 先消费 `install.py --audit-upgrade` 输出的 `capability_matrix`、`summary.evaluated_clients`、`summary.skipped_clients` 与双轨信号（运维阻断 `recommended_actions` 与演进提示 `evolution_signals`），再按四个独立维度逐项盘点并提审：
 
-1. **四端客户端协议与模式基线**：对照 `client_capability_baselines` 核查 Antigravity（含 `agy plugin validate --strict` 真校验）、Codex、Claude Code、DeepSeek Harness（区分 `native_file_sandbox` 与 `no_lifecycle_hooks` / `detected_heuristic`）与 CC Switch 的本地版本。同步核对新能力信号、`deferred_or_excluded_capabilities` 豁免项及 `docs/workflow-guide.md` 模式指南覆盖缺口。
+1. **四端客户端协议与模式基线**：对照 `client_capability_baselines` 核查 Antigravity（含 `agy plugin validate --strict` 真校验）、Codex、Claude Code、DeepSeek Harness（区分 `native_file_sandbox`、`no_lifecycle_hooks` 与 `detected_heuristic`）与 CC Switch 的本地版本。同步核对新能力信号、`deferred_or_excluded_capabilities` 豁免项及 `docs/workflow-guide.md` 模式指南覆盖缺口。
 2. **Windows 与 WSL2 双端**：依据 `cross_side_status` 与 `wsl_probe`，检测到对侧客户端或配置时分别核查与预览。
 3. **各客户端内生代理维度**：在 `native_agent_profiles` 与 `template/_shared/agents_spec.json` 中独立评估主会话默认模型与挡位、原生模式清单、内生子代理机制与平台只读硬化字段。
 4. **跨端协同维度（`cae-harness`）**：独立评估五个角色槽位、`subscription_matrix`、`runtime_tunables`、持久化无头会话及 `--isolation` 各端支持边界。
 
-评估结果交用户在审批节点决定启停，写入 `subscription_matrix` 或本机 `fleet_profile.local.json`，并按两条正交能力轴拆解角色归属：① **无确定性验证器场景下的审慎拒答校准**（未定论理论总控、论文定稿与正向立论）；② **有硬验证器约束下的代理验证执行与反例检出吞吐**（受 `--write-scope` 与 `--verify-cmd` 约束的实现流、并行编码流与反例挑刺流）。联网刷新与本机实测日期分别写入 `capability_ledger`。
+评估结果交用户在审批节点决定启停，写入 `subscription_matrix` 或本机 `fleet_profile.local.json`，并按两类正交场景划分角色归属：① **无确定性验证器时的审慎立论与拒答边界**（用于未定论理论总控、论文定稿与正向推导）；② **有确定性验证器约束时的隔离实现与反例排查吞吐**（用于受 `--write-scope` 与 `--verify-cmd` 约束的实现流、并行编码流与反例审查流）。联网刷新与本机实测日期分别写入 `capability_ledger`。
 
 第二道离线复查门禁、确认单票据、压缩恢复与完工回执核验由 `cae_harness.py` 及三端单入口钩子（配合 DSH 原生文件沙箱与外部快照）统一守卫，操作细则见 [cae-harness/SKILL.md](../cae-harness/SKILL.md)。
 

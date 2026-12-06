@@ -458,6 +458,11 @@ def _query_skills_state(con: sqlite3.Connection) -> Tuple[int, List[str], List[D
     return total, enabled_cols, enabled_skills
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _is_loopback_host(host: Optional[str]) -> bool:
     raw = str(host or "").strip()
     if raw.startswith("[") and raw.endswith("]"):
@@ -806,6 +811,7 @@ def inspect_status(
                     urllib.request.ProxyHandler({}),
                     urllib.request.HTTPHandler(),
                     urllib.request.HTTPSHandler(),
+                    _NoRedirectHandler(),
                 ).open
                 if urllib.request.urlopen is _STDLIB_URLOPEN
                 else urllib.request.urlopen
@@ -1230,7 +1236,8 @@ def switch_card(
             health_url = f"{ep_scheme}://{host}:{port}/__router/health"
             try:
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                                     urllib.request.HTTPHandler(), urllib.request.HTTPSHandler())
+                                                     urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
+                                                     _NoRedirectHandler())
                 with opener.open(health_url, timeout=2.0) as resp:
                     health = json.loads(resp.read(65536).decode("utf-8"))
                     alive = resp.status == 200 and isinstance(health, dict) and health.get("ok") is True

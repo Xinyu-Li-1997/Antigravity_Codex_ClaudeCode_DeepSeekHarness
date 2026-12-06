@@ -1012,10 +1012,21 @@ session_state_lock = _fs_safety.session_state_lock
 _try_unlink_unheld_lock = _fs_safety.try_unlink_unheld_lock
 
 
+_LOCAL_HASH_LOCK_RE = re.compile(r"^\.[0-9a-f]{32}\.lock$")
+
+
+def _has_link_in_dir_chain(folder: Path) -> bool:
+    folder_abs = Path(os.path.abspath(str(folder)))
+    for cand in (folder, folder_abs, *folder.parents, *folder_abs.parents):
+        if _is_reparse_or_link(cand):
+            return True
+    return False
+
+
 def sweep_stale_lock_files(state_root: Path, anchor_dir: Optional[Path] = None) -> int:
     """按受控周期低频清理超过保留天数的空闲 .lock 文件，不触碰任何原话归档与状态 JSON。"""
     try:
-        if not state_root.is_dir() or _is_reparse_or_link(state_root):
+        if not state_root.is_dir() or _has_link_in_dir_chain(state_root):
             return 0
         guard_cfg = get_runtime_tunables("loop_guards", anchor_dir)
         log_cfg = guard_cfg.get("lifecycle_log") if isinstance(guard_cfg.get("lifecycle_log"), dict) else {}
@@ -1041,26 +1052,32 @@ def sweep_stale_lock_files(state_root: Path, anchor_dir: Optional[Path] = None) 
         with contextlib.suppress(OSError):
             atomic_write_text(stamp, f"{int(now)}\n")
         cutoff = now - cleanup_days * 86400
-        scan_dirs = [state_root]
+        scan_dirs: List[Tuple[Path, bool]] = [(state_root, False)]
         for sub_name in ("handoff", "session-context", "user-words", "dispatch_plans", "heavy_completions"):
             sub_dir = state_root / sub_name
-            if sub_dir.is_dir() and not _is_reparse_or_link(sub_dir):
-                scan_dirs.append(sub_dir)
+            if sub_dir.is_dir() and not _has_link_in_dir_chain(sub_dir):
+                scan_dirs.append((sub_dir, False))
         local_lock_root = _fs_safety.resolve_local_lock_root()
         if (
             local_lock_root is not None
             and _fs_safety.is_cloud_sync_sensitive_lock_path(state_root)
             and local_lock_root.is_dir()
-            and not _is_reparse_or_link(local_lock_root)
+            and not _has_link_in_dir_chain(local_lock_root)
         ):
-            scan_dirs.append(local_lock_root)
+            scan_dirs.append((local_lock_root, True))
         removed = 0
-        for folder in scan_dirs:
+        for folder, strict_hash_only in scan_dirs:
+            if _has_link_in_dir_chain(folder):
+                continue
             with contextlib.suppress(OSError):
                 for entry in os.scandir(folder):
                     name = entry.name
-                    is_dot_lock = name.startswith(".") and name.endswith(".lock") and len(name) > 6
-                    is_legacy_lock = name.startswith("session-") and name.endswith(".json.lock")
+                    if strict_hash_only:
+                        is_dot_lock = bool(_LOCAL_HASH_LOCK_RE.fullmatch(name))
+                        is_legacy_lock = False
+                    else:
+                        is_dot_lock = name.startswith(".") and name.endswith(".lock") and len(name) > 6
+                        is_legacy_lock = name.startswith("session-") and name.endswith(".json.lock")
                     if not (is_dot_lock or is_legacy_lock):
                         continue
                     try:

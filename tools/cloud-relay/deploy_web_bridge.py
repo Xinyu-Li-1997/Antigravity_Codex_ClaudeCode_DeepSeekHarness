@@ -216,8 +216,13 @@ def configurations(plan, core):
     return config, proxy
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def wait_until_ready(process, plan, timeout=30):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -288,6 +293,10 @@ def deploy(plan, core):
         service["pid"] = process.pid
         core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
         identity = wait_until_ready(process, plan)
+        service.update(identity)
+        service.update(status="ready", verified_at=datetime.now(timezone.utc).isoformat(),
+                       stop_command=["taskkill.exe", "/PID", str(identity["pid"]), "/T", "/F"])
+        core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
     except (DeploymentError, OSError, ValueError, subprocess.SubprocessError) as exc:
         cleanup_attempted = False
         if process is not None and process.poll() is None:
@@ -310,12 +319,11 @@ def deploy(plan, core):
                        pid=process.pid if process is not None else None,
                        exit_code=process.poll() if process is not None else None,
                        cleanup_attempted=cleanup_attempted)
-        core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
+        service.pop("verified_at", None)
+        service.pop("stop_command", None)
+        with contextlib.suppress(OSError, ValueError):
+            core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
         raise
-    service.update(identity)
-    service.update(status="ready", verified_at=datetime.now(timezone.utc).isoformat(),
-                   stop_command=["taskkill.exe", "/PID", str(identity["pid"]), "/T", "/F"])
-    core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
     return service
 
 

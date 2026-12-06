@@ -977,6 +977,19 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
                 RESTORE_ASSETS.restore_wrapped_files(root, ".lean.txt", mf)
             self.assertFalse((root / "A.lean").exists())
 
+            # C2-10: os.walk onerror aborts restore without partial writes even when manifest is omitted
+            (root / "B.lean").rmdir()
+
+            def _walk_with_err(top, topdown=True, onerror=None, followlinks=False):
+                if onerror is not None:
+                    onerror(PermissionError(13, "denied", str(root / "unreadable")))
+                yield (str(root), [], ["A.lean.txt"])
+
+            with mock.patch.object(RESTORE_ASSETS.os, "walk", side_effect=_walk_with_err):
+                with self.assertRaises(ValueError):
+                    RESTORE_ASSETS.restore_wrapped_files(root, ".lean.txt", None)
+            self.assertFalse((root / "A.lean").exists())
+
     def test_ccswitch_admin_loopback_switch_card_and_sync_filters(self) -> None:
         import sqlite3
         from contextlib import closing
@@ -987,6 +1000,7 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
             self.assertTrue(admin._is_loopback_host(ok_host), ok_host)
         for bad_host in ("", "198.51.100.1", "api.example.com", "2001:db8::1"):
             self.assertFalse(admin._is_loopback_host(bad_host), bad_host)
+        self.assertIsNone(admin._NoRedirectHandler().redirect_request(None, None, 302, "Found", {}, "http://example.com"))
 
         with tempfile.TemporaryDirectory(prefix="wave4-ccswitch-") as tmp:
             root = Path(tmp)
@@ -1020,6 +1034,9 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
         self.assertIn("|| rc=$?", wsl_sh_txt)
         self.assertIn('return "$rc"', wsl_sh_txt)
         self.assertIn("预演完成（未写入磁盘）", wsl_sh_txt)
+        for cred in (".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519"):
+            self.assertIn(f"- {cred}", rclone_txt)
+            self.assertIn(f'--exclude="{cred}"', wsl_sh_txt)
 
     def test_windows_cloud_sync_lock_isolation_and_sweep(self) -> None:
         import errno
@@ -1085,15 +1102,32 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
                     self.assertEqual(caught_hl.exception.errno, errno.EINVAL)
                     eff_dot.with_name("hl_redirected.lock").unlink()
 
-                    # 5) sweep_stale_lock_files cleans aged redirected lock ONLY for cloud-sync-sensitive state_root
+                    # 5) C2-1 & C2-2: extended-length path normalizes identically, invalid LOCALAPPDATA fails closed,
+                    #    and sweep_stale_lock_files checks ancestor links and restricts local_lock_root to 32-hex locks
+                    ext_dot = Path("\\\\?\\" + str(dot_lock.resolve()))
+                    self.assertEqual(core_mod.resolve_effective_lock_path(ext_dot), eff_dot)
+                    with mock.patch.dict(os.environ, {"LOCALAPPDATA": "relative\\not_abs"}):
+                        with self.assertRaises(OSError) as caught_bad_la:
+                            core_mod.resolve_effective_lock_path(dot_lock)
+                        self.assertEqual(caught_bad_la.exception.errno, errno.EINVAL)
+
                     stale_ts = time.time() - 10 * 86400
                     os.utime(eff_drive, (stale_ts, stale_ts))
+                    non_hash_lock = (fake_local / "user-guard" / "locks" / ".custom-user.lock")
+                    non_hash_lock.write_bytes(b"\x00")
+                    os.utime(non_hash_lock, (stale_ts, stale_ts))
                     plain_removed = user_words.sweep_stale_lock_files(plain_state)
                     self.assertEqual(plain_removed, 0)
                     self.assertTrue(eff_drive.exists(), "plain_state sweep must not touch %LOCALAPPDATA% locks")
+                    # Ancestor link on fake_local/user-guard blocks sweeping local_lock_root
+                    with mock.patch.object(user_words, "_is_reparse_or_link", side_effect=lambda p: p == fake_local / "user-guard"):
+                        user_words.sweep_stale_lock_files(dot_state)
+                    self.assertTrue(eff_drive.exists(), "ancestor link must block local_lock_root sweep")
+                    (dot_state / ".lock_sweep.stamp").unlink(missing_ok=True)
                     dot_removed = user_words.sweep_stale_lock_files(dot_state)
                     self.assertGreaterEqual(dot_removed, 1)
                     self.assertFalse(eff_drive.exists())
+                    self.assertTrue(non_hash_lock.exists(), "non-32-hex lock in local_lock_root must not be swept")
             else:
                 self.assertIsNone(core_mod.resolve_local_lock_root())
                 drive_lock = drive_state / ".drive-sid.lock"

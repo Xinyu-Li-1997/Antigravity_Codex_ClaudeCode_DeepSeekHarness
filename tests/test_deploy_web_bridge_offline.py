@@ -285,6 +285,39 @@ class TestWebBridgeDeployment(unittest.TestCase):
                     self.assertRaises(DEPLOY.DeploymentError):
                 DEPLOY.wait_until_ready(process, plan)
 
+    def test_final_ready_write_failure_cleans_up_proxy_and_no_redirects(self):
+        self.assertIsNone(DEPLOY._NoRedirectHandler().redirect_request(None, None, 302, "Found", {}, "http://example.com"))
+        self.installed_files()
+        self.proxy_package()
+        plan = DEPLOY.build_plan(self.args, CORE)
+        process = mock.Mock(pid=789)
+        process.poll.side_effect = [None, 0]
+        identity = {"pid": 789, "name": "node", "started_at": self.start, "addresses": ["127.0.0.1"]}
+        real_write_json = CORE.atomic_write_json
+        calls = {"n": 0}
+
+        def _fail_final_ready_write(path, data, **kw):
+            if path.name == "service.json" and data.get("status") == "ready":
+                calls["n"] += 1
+                raise OSError("disk full")
+            return real_write_json(path, data, **kw)
+
+        with mock.patch.object(DEPLOY.subprocess, "run") as run, \
+                mock.patch.object(DEPLOY.subprocess, "Popen", return_value=process), \
+                mock.patch.object(DEPLOY, "wait_until_ready", return_value=identity), \
+                mock.patch.object(CORE, "atomic_write_json", side_effect=_fail_final_ready_write):
+            with self.assertRaises(OSError):
+                DEPLOY.deploy(plan, CORE)
+        self.assertEqual(calls["n"], 1)
+        if os.name == "nt":
+            self.assertEqual(run.call_args_list[-1].args[0], ["taskkill.exe", "/PID", "789", "/T", "/F"])
+        else:
+            process.terminate.assert_called_once()
+        record = json.loads((self.bridge_home / "service.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["status"], "failed")
+        self.assertTrue(record["cleanup_attempted"])
+        self.assertNotIn("verified_at", record)
+
 
 if __name__ == "__main__":
     unittest.main()
