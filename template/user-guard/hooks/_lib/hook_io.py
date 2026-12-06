@@ -48,7 +48,7 @@ def read_tool_hook_payload(limit: int = MAX_TOOL_PAYLOAD_BYTES) -> Dict[str, Any
     stream = getattr(sys.stdin, "buffer", sys.stdin)
     raw = stream.read(limit + 1) if not sys.stdin.isatty() else b""
     if isinstance(raw, str):
-        raw = raw.encode("utf-8")
+        raw = _core.sanitize_surrogates(raw).encode("utf-8")
     if len(raw) > limit:
         raise ValueError("钩子输入超过 8 MiB 上限")
     try:

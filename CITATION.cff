@@ -1,8 +1,9 @@
 cff-version: 1.2.0
-title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的四客户端配置与验证工具"
+title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的双环境多客户端配置与验证工具"
 message: "If you use this software or workflow specification in academic research or engineering projects, please cite it using the metadata below."
 type: software
-version: "3.3.0"
+version: "4.0.0"
+date-released: "2026-12-06"
 authors:
   - family-names: Li
     given-names: Xinyu
@@ -11,21 +12,21 @@ url: "https://doi.org/10.5281/zenodo.24293507"
 doi: 10.5281/zenodo.24293507
 license: Apache-2.0
 abstract: >-
-  Shared engineering rules (R0-R11) with client-specific conditional filtering,
-  a single-entry lifecycle hook dispatcher (uguard_hook.py) for Antigravity,
-  Codex, and Claude Code paired with native file sandboxing for DeepSeek
-  Harness, single-source hardened read-only review agents, and an offline
-  cross-client verification harness for scientific computing, CAE, CFD, FEA,
-  numerical PDE solvers, HPC, and high-reliability software engineering.
-  Same-host native orchestration runs without redundant ticket friction while
-  workspace write boundaries, compaction recovery, external headless dispatches,
-  pre-read sharding, cross-client coverage checks, mechanical reconciliation,
-  lexical grounding and document hygiene checks, on-demand academic writing
-  guides (cae-writing), and an on-demand four-layer acyclic axiom verification
-  machine (cae-axioms, with dual-profile Python state checks, optional
-  zero-Mathlib Lean 4 kernel replay, and clean-room packet replay) remain
-  deterministically enforced using only the Python 3.11+ standard library across
-  Windows, WSL2, and Linux.
+  Single-source dual-environment configuration and deterministic verification
+  toolkit for scientific computing, CAE, CFD, FEA, numerical PDE solvers, HPC,
+  and high-reliability software engineering. In Local Workstation Four-Client
+  Mode (Windows, WSL2, and Linux), it deploys conditionally filtered engineering
+  rules (R0-R11), a single-entry lifecycle hook dispatcher (uguard_hook.py) for
+  Antigravity, Codex, and Claude Code paired with native file sandboxing for
+  DeepSeek Harness, hardened read-only review agents, surgical uninstallation,
+  and a package-structured cross-client verification harness. In Cloud Gemini
+  and Google Drive Relay Mode, it exports five desensitized cloud skills while
+  preserving private layer3 research files, bridges WSL2 workspaces to synced
+  Drive folders, enforces deterministic preflight checks (cloud_handoff_guard.py)
+  on raw-byte handoff batches, and supports on-demand academic writing guides
+  (cae-writing) and a four-layer acyclic axiom state machine (cae-axioms, with
+  optional zero-Mathlib Lean 4 kernel checks) using only the Python 3.11+
+  standard library.
 keywords:
   - scientific-computing
   - computer-aided-engineering
@@ -34,6 +35,7 @@ keywords:
   - numerical-pde
   - coding-agents
   - verification-harness
+  - cloud-relay
   - deterministic-reconciliation
   - documentation-hygiene
   - formal-verification

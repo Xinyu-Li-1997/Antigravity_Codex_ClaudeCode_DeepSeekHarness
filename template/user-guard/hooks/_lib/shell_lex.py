@@ -247,7 +247,39 @@ def consume_leading_wrapper(
     return None
 
 
+def _tokenize_preserving_ansi_c(segment: str) -> Optional[List[str]]:
+    """在含 $'...' ANSI-C 引号时按真实词边界切分并解码词元，防止 shlex.split 误拆单引号。"""
+    if "$'" not in segment:
+        return None
+    out: List[str] = []
+    n = len(segment)
+    idx = 0
+    while idx < n:
+        while idx < n and segment[idx] in " \t\r\n":
+            idx += 1
+        if idx >= n:
+            break
+        if segment[idx] in ";|&<>()":
+            op_end = idx + 1
+            if op_end < n and segment[op_end] == segment[idx]:
+                op_end += 1
+            out.append(segment[idx:op_end])
+            idx = op_end
+            continue
+        w_res = _read_unquoted_shell_word(segment, idx)
+        if w_res is None:
+            return None
+        word, next_idx = w_res
+        if word:
+            out.append(word)
+        idx = next_idx
+    return out
+
+
 def safe_split_tokens(segment: str) -> List[str]:
+    ansi_tokens = _tokenize_preserving_ansi_c(segment)
+    if ansi_tokens is not None:
+        return ansi_tokens
     try:
         tokens = shlex.split(segment, posix=(os.name != "nt"))
     except ValueError:
@@ -503,8 +535,273 @@ def pos_inside_quotes(text: str, target_pos: int, *, backslash_escape: bool = Tr
     return in_single or in_ansi_single or in_double
 
 
+_HEREDOC_OP_RE = re.compile(
+    r"<<(-?)\s*(?:(['\"])([^'\"\r\n]+)\2|\\([A-Za-z_][A-Za-z0-9_.-]*)|([A-Za-z_][A-Za-z0-9_.-]*))(?=$|[\s;|&)#<>])"
+)
+_SHELL_HEREDOC_INTERPRETERS = frozenset({
+    "bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "csh", "tcsh",
+    "pwsh", "powershell", "cmd", "eval", "source",
+})
+_SCRIPT_HEREDOC_INTERPRETERS = frozenset({
+    "perl", "ruby", "node", "nodejs", "deno", "bun", "lua", "php",
+    "julia", "rscript", "osascript", "cscript", "wscript",
+    "python", "python3", "py", "awk", "gawk", "mawk", "nawk",
+    "tclsh", "expect", "sqlite3", "octave",
+})
+
+
+def _is_script_or_python_heredoc_head(head: str) -> bool:
+    return head in _SCRIPT_HEREDOC_INTERPRETERS or bool(re.fullmatch(r"python[0-9.]+", head))
+
+
+def _line_has_unquoted_pipe_after(line: str, start_pos: int) -> bool:
+    """检测 Heredoc 操作符同行后续是否存在未加引号的管道符 `|`（如 `cat << 'EOF' | bash`）。"""
+    in_s = in_as = in_d = False
+    i = start_pos
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_as:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_as = False
+            i += 1
+            continue
+        if in_s:
+            if ch == "'":
+                in_s = False
+            i += 1
+            continue
+        if in_d:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t\r\n;|&({"):
+            return False
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "'":
+            in_as = True
+            i += 2
+            continue
+        if ch == "'":
+            in_s = True
+            i += 1
+            continue
+        if ch == '"':
+            in_d = True
+            i += 1
+            continue
+        if ch == "|" and (i + 1 >= n or line[i + 1] != "|"):
+            return True
+        i += 1
+    return False
+
+
+def _clause_receiver_head_before(line: str, hd_pos: int) -> str:
+    """提取同一行 `<<` 之前当前子句经去引号与剥离前导包装器后的真实接收命令名（小写去 `.exe`）。"""
+    prefix = line[:hd_pos]
+    last_sep = -1
+    in_s = False
+    in_as = False
+    in_d = False
+    j = 0
+    plen = len(prefix)
+    while j < plen:
+        ch = prefix[j]
+        if in_as:
+            if ch == "\\" and j + 1 < plen:
+                j += 2
+                continue
+            if ch == "'":
+                in_as = False
+            j += 1
+            continue
+        if in_s:
+            if ch == "'":
+                in_s = False
+            j += 1
+            continue
+        if in_d:
+            if ch == "\\" and j + 1 < plen:
+                j += 2
+                continue
+            if ch == '"':
+                in_d = False
+            j += 1
+            continue
+        if ch == "$" and j + 1 < plen and prefix[j + 1] == "'":
+            in_as = True
+            j += 2
+            continue
+        if ch == "'":
+            in_s = True
+            j += 1
+            continue
+        if ch == '"':
+            in_d = True
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < plen:
+            j += 2
+            continue
+        if ch in ";&|({":
+            last_sep = j
+        j += 1
+    seg = prefix[last_sep + 1 :].strip()
+    if not seg:
+        return ""
+    tokens = safe_split_tokens(seg)
+    k = 0
+    while k < len(tokens):
+        w = unquote_shell_word(tokens[k])
+        wl = w.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            k += 1
+            continue
+        if wl in ("&", "call", "if", "then", "else", "elif", "while", "until", "do", "!"):
+            k += 1
+            continue
+        if wl == "env":
+            k += 1
+            while k < len(tokens) and (tokens[k].startswith("-") or "=" in tokens[k]):
+                fl = tokens[k]
+                k += 1
+                if fl == "--":
+                    break
+                if fl in WRAPPER_VALUE_FLAGS["env"] and k < len(tokens):
+                    k += 1
+            continue
+        wrapper = consume_leading_wrapper(
+            tokens, k, unquote=unquote_shell_word, allow_subsystem=True,
+            allow_wsl_only=False, allow_exec=True, allow_systemd_run=True,
+        )
+        if wrapper is not None:
+            if wrapper["lookup_only"]:
+                return ""
+            k = wrapper["next_idx"]
+            continue
+        return wl
+    return ""
+
+
+def _has_heredoc_closing_line(lines: List[str], start_idx: int, delim: str, allow_tabs: bool) -> bool:
+    for scan_i in range(start_idx, len(lines)):
+        stripped = lines[scan_i].rstrip("\r\n")
+        cand = stripped.lstrip("\t") if allow_tabs else stripped
+        if cand == delim:
+            return True
+    return False
+
+
+def _strip_quoted_heredoc_bodies(cmd_str: str) -> str:
+    """将闭合且无后续管道的数据接收 Heredoc 正文剥离；对注释、`$'`、续行空接收端、管道解释器及脚本标准输入严格 Fail-Closed 保留审计可见性。"""
+    if "<<" not in cmd_str or "\n" not in cmd_str:
+        return cmd_str
+    # 先合并引号外行尾反斜杠续行，阻断跨行空接收端绕过
+    cmd_joined = re.sub(r"(?<!\\)\\\r?\n", " ", cmd_str)
+    lines = cmd_joined.splitlines(keepends=True)
+    out_lines: List[str] = []
+    idx = 0
+    total = len(lines)
+    in_sq = False
+    in_ansi_sq = False
+    in_dq = False
+    while idx < total:
+        line = lines[idx]
+        out_lines.append(line)
+        idx += 1
+        pending_heredocs: List[Tuple[str, bool, str]] = []
+        pos = 0
+        ln_len = len(line)
+        while pos < ln_len:
+            c = line[pos]
+            if in_ansi_sq:
+                if c == "\\" and pos + 1 < ln_len:
+                    pos += 2
+                    continue
+                if c == "'":
+                    in_ansi_sq = False
+                pos += 1
+                continue
+            if in_sq:
+                if c == "'":
+                    in_sq = False
+                pos += 1
+                continue
+            if in_dq:
+                if c == "\\" and pos + 1 < ln_len:
+                    pos += 2
+                    continue
+                if c == '"':
+                    in_dq = False
+                pos += 1
+                continue
+            if c == "#" and (pos == 0 or line[pos - 1] in " \t\r\n;|&({"):
+                break
+            if c == "\\" and pos + 1 < ln_len:
+                pos += 2
+                continue
+            if c == "$" and pos + 1 < ln_len and line[pos + 1] == "'":
+                in_ansi_sq = True
+                pos += 2
+                continue
+            if c == "'":
+                in_sq = True
+                pos += 1
+                continue
+            if c == '"':
+                in_dq = True
+                pos += 1
+                continue
+            if line[pos : pos + 3] == "<<<":
+                pos += 3
+                continue
+            if line[pos : pos + 2] == "<<":
+                m_hd = _HEREDOC_OP_RE.match(line, pos)
+                if m_hd:
+                    q_delim = m_hd.group(3) or m_hd.group(4)
+                    allow_tabs = m_hd.group(1) == "-"
+                    if q_delim and _has_heredoc_closing_line(lines, idx, q_delim, allow_tabs):
+                        recv_head = _clause_receiver_head_before(line, pos)
+                        piped_after = _line_has_unquoted_pipe_after(line, m_hd.end())
+                        if piped_after or not recv_head or recv_head in _SHELL_HEREDOC_INTERPRETERS:
+                            mode = "shell_exec"
+                        elif _is_script_or_python_heredoc_head(recv_head):
+                            mode = "script_exec"
+                        else:
+                            mode = "strip"
+                        pending_heredocs.append((q_delim, allow_tabs, mode))
+                    pos = m_hd.end()
+                    continue
+            pos += 1
+        for delim, allow_tabs, mode in pending_heredocs:
+            emitted_script_marker = False
+            while idx < total:
+                body_line = lines[idx]
+                idx += 1
+                stripped = body_line.rstrip("\r\n")
+                cand = stripped.lstrip("\t") if allow_tabs else stripped
+                if cand == delim:
+                    break
+                if mode == "shell_exec":
+                    out_lines.append(body_line)
+                elif mode == "script_exec" and not emitted_script_marker:
+                    out_lines.append("__UGUARD_STDIN_SCRIPT_BODY__\n")
+                    emitted_script_marker = True
+    return "".join(out_lines)
+
+
 def split_shell_clauses(cmd_str: str, *, backslash_escape: bool = True) -> List[str]:
     """切分引号外的命令分组，保留命令替换和函数调用中的内嵌括号。"""
+    cmd_str = _strip_quoted_heredoc_bodies(cmd_str)
     clauses: List[str] = []
     buf: List[str] = []
     quote_ch: Optional[str] = None
@@ -770,7 +1067,8 @@ def strip_quoted_segments(clause: str, *, backslash_escape: bool = True) -> str:
 
 
 def extract_cmd_substitutions(clause: str, *, backslash_escape: bool = True) -> List[str]:
-    """提取非单引号区间的 $(...)、成对反引号及非引号区间的 <(...) / >(...) 进程替换表达式"""
+    """提取非单引号区间的 $(...)、${ cmd; }、成对反引号及非引号区间的 <(...) / >(...) 进程替换表达式"""
+    clause = _strip_quoted_heredoc_bodies(clause)
     subs: List[str] = []
     in_single = False
     in_ansi_single = False
@@ -811,8 +1109,88 @@ def extract_cmd_substitutions(clause: str, *, backslash_escape: bool = True) -> 
             i += 1
             continue
         if not in_single and not in_ansi_single:
+            # Bash 5.3+ / mksh 非派生命令替换: ${ cmd; } 或 ${|cmd;}
+            if ch == "$" and i + 2 < n and clause[i + 1] == "{" and clause[i + 2] in (" ", "\t", "\n", "|"):
+                b_depth = 1
+                j = i + 2
+                s_q = a_q = d_q = False
+                while j < n and b_depth > 0:
+                    c2 = clause[j]
+                    if backslash_escape and c2 == "\\" and not s_q and j + 1 < n:
+                        j += 2
+                        continue
+                    if not s_q and not a_q and not d_q and c2 == "$" and j + 1 < n and clause[j + 1] == "'":
+                        a_q = True
+                        j += 2
+                        continue
+                    if c2 == "'" and a_q:
+                        a_q = False
+                    elif c2 == "'" and not d_q:
+                        s_q = not s_q
+                    elif c2 == '"' and not s_q and not a_q:
+                        d_q = not d_q
+                    elif not s_q and not a_q and not d_q:
+                        if c2 == "#" and (j == i + 2 or clause[j - 1] in " \t\r\n;|&({"):
+                            nl2 = clause.find("\n", j)
+                            if nl2 == -1:
+                                j = n
+                                break
+                            j = nl2 + 1
+                            continue
+                        if c2 == "{":
+                            b_depth += 1
+                        elif c2 == "}":
+                            b_depth -= 1
+                    j += 1
+                if b_depth == 0:
+                    inner_nf = clause[i + 2 : j - 1].lstrip("|").strip()
+                    if inner_nf:
+                        subs.append(inner_nf)
+                    i = j
+                    continue
+            # POSIX XCU §2.6.3 算术展开消歧：仅当内层首个匹配的 ')' 后紧邻第二个 ')' 时才属于 $(( expr ))，
+            # 否则（如 $((echo a); rm -rf /outside)）必须回退按外层 $( ... ) 命令替换提取！
+            if ch == "$" and i + 2 < n and clause[i + 1 : i + 3] == "((":
+                inner_parens = 0
+                j = i + 3
+                s_q = a_q = d_q = False
+                is_true_arith = False
+                arith_end = -1
+                while j < n:
+                    c2 = clause[j]
+                    if backslash_escape and c2 == "\\" and not s_q and j + 1 < n:
+                        j += 2
+                        continue
+                    if not s_q and not a_q and not d_q and c2 == "$" and j + 1 < n and clause[j + 1] == "'":
+                        a_q = True
+                        j += 2
+                        continue
+                    if c2 == "'" and a_q:
+                        a_q = False
+                    elif c2 == "'" and not d_q:
+                        s_q = not s_q
+                    elif c2 == '"' and not s_q and not a_q:
+                        d_q = not d_q
+                    elif not s_q and not a_q and not d_q:
+                        if c2 == "(":
+                            inner_parens += 1
+                        elif c2 == ")":
+                            if inner_parens > 0:
+                                inner_parens -= 1
+                            else:
+                                if j + 1 < n and clause[j + 1] == ")":
+                                    is_true_arith = True
+                                    arith_end = j + 2
+                                break
+                    j += 1
+                if is_true_arith and arith_end > i + 3:
+                    arith_inner = clause[i + 3 : arith_end - 2]
+                    if "$(" in arith_inner or "`" in arith_inner or "${" in arith_inner:
+                        subs.extend(extract_cmd_substitutions(arith_inner, backslash_escape=backslash_escape))
+                    i = arith_end
+                    continue
             is_cmd_sub = ch == "$" and i + 1 < n and clause[i + 1] == "("
-            is_proc_sub = not in_double and ch in ("<", ">") and i + 1 < n and clause[i + 1] == "("
+            is_proc_sub = not in_double and ch in ("<", ">", "=") and i + 1 < n and clause[i + 1] == "("
             if is_cmd_sub or is_proc_sub:
                 depth = 1
                 j = i + 2
@@ -936,8 +1314,72 @@ def _read_unquoted_shell_word(text: str, start_idx: int) -> Optional[Tuple[str, 
     return unquote_shell_word(text[word_start:idx]), idx
 
 
+_POSITIONAL_PARAM_REF_RE = re.compile(r"\$(?:[0-9@*]|\{[0-9@*][^}]*\}|argv\b)", re.IGNORECASE)
+
+
+_POSIX_SHELL_NAMES = ("bash", "sh", "zsh", "dash", "ksh", "mksh", "ash")
+_ALL_SHELL_WRAPPER_NAMES = (*_POSIX_SHELL_NAMES, "pwsh", "powershell", "cmd", "wsl", "eval", "exec", "env", "command")
+_SAFE_UNQUOTED_WRAPPER_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:+=-]+$")
+
+
+def _normalize_leading_ansi_command(cmd: str) -> str:
+    """归一化前导壳命令与选项词中的拼接引号、反斜杠转义及 $'...'（防 'ba'sh / b\ash / bash $'-c' 绕过拆壳）。"""
+    if not any(ch in cmd for ch in ("'", '"', "\\")):
+        return cmd
+    out_parts: List[str] = []
+    idx = 0
+    n = len(cmd)
+    seen_shell = False
+    for _ in range(12):
+        ws_start = idx
+        while idx < n and cmd[idx] in " \t":
+            idx += 1
+        out_parts.append(cmd[ws_start:idx])
+        if idx >= n:
+            break
+        if cmd[idx] == "&" and idx + 1 < n and cmd[idx + 1] in " \t":
+            out_parts.append("&")
+            idx += 1
+            continue
+        w = _read_unquoted_shell_word(cmd, idx)
+        if w is None:
+            break
+        unq, end_idx = w
+        raw_seg = cmd[idx:end_idx]
+        idx = end_idx
+        if re.match(r"^[A-Za-z_]\w*=", unq):
+            out_parts.append(raw_seg)
+            continue
+        base_low = Path(unq.replace("\\", "/")).name.lower().removesuffix(".exe")
+        if not seen_shell:
+            if base_low in _ALL_SHELL_WRAPPER_NAMES and _SAFE_UNQUOTED_WRAPPER_TOKEN_RE.fullmatch(unq):
+                out_parts.append(unq)
+                if base_low in (*_POSIX_SHELL_NAMES, "pwsh", "powershell", "cmd"):
+                    seen_shell = True
+                continue
+            out_parts.append(raw_seg)
+            break
+        # 已定位壳解释器后，继续归一化其开关词（如 $'-c'、"-"c、'/c'），直至命中首个脚本参数即停止
+        if (unq.startswith(("-", "+")) or (base_low.startswith("/") and len(unq) <= 4)) and _SAFE_UNQUOTED_WRAPPER_TOKEN_RE.fullmatch(unq):
+            out_parts.append(unq)
+            low_fl = unq.lower()
+            if (
+                re.fullmatch(r"-[a-z]*c", low_fl)
+                or low_fl in ("/c", "/k", "-ec", "-enc")
+                or low_fl.startswith(("-c", "-enc"))
+            ):
+                out_parts.append(cmd[idx:])
+                return "".join(out_parts)
+            continue
+        out_parts.append(raw_seg)
+        break
+    out_parts.append(cmd[idx:])
+    return "".join(out_parts)
+
+
 def unwrap_shell_script(cmd: str) -> Optional[Tuple[str, str]]:
     """提取壳包装的内层脚本及外层同子句尾随部分（重定向或位置参数），返回 (inner_script, outer_tail)。"""
+    cmd = _normalize_leading_ansi_command(cmd)
     lead_prefix = (
         r"^\s*(?:&\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"
         r"(?:(?:eval|exec)\b(?:\s+(?:-[cl]|-a\s+\S+|--))*\s+)*"
@@ -1003,7 +1445,7 @@ def unwrap_shell_script(cmd: str) -> Optional[Tuple[str, str]]:
     m = re.match(
         lead_prefix
         + rf"""{_SHELL_BIN_PREFIX_RE}(?:"""
-        + rf"""(?P<sh_posix>bash|sh|zsh)\b["']?{_posix_sh_opts}\s+(?P<sw_posix>["']?-[A-Za-z]*c["']?)"""
+        + rf"""(?P<sh_posix>bash|sh|zsh|dash|ksh|mksh|ash)\b["']?{_posix_sh_opts}\s+(?P<sw_posix>["']?-[A-Za-z]*c["']?)"""
         + rf"""|(?P<sh_ps>pwsh(?:\.exe)?|powershell(?:\.exe)?)\b["']?{_ps_sh_opts}\s+(?P<sw_ps>["']?-(?:{_ps_cmd_sw})["']?)"""
         + rf"""|(?P<sh_cmd>cmd(?:\.exe)?)\b["']?{_cmd_sh_opts}\s+(?P<sw_cmd>["']?/[ck]["']?)"""
         + r""")\s+""",
@@ -1016,7 +1458,7 @@ def unwrap_shell_script(cmd: str) -> Optional[Tuple[str, str]]:
     sw_raw = m.group("sw_posix") or m.group("sw_ps") or m.group("sw_cmd") or ""
     sh_low = sh_raw.lower().removesuffix(".exe")
     sw_low = sw_raw.strip("\"'").lower()
-    if sh_low in ("bash", "sh", "zsh") and not re.fullmatch(r"-[a-z]*c", sw_low):
+    if sh_low in _POSIX_SHELL_NAMES and not re.fullmatch(r"-[a-z]*c", sw_low):
         return None
     if sh_low in ("pwsh", "powershell") and not (sw_low.startswith("-c") and "-command".startswith(sw_low)):
         return None
@@ -1069,13 +1511,29 @@ def unwrap_shell_script(cmd: str) -> Optional[Tuple[str, str]]:
     return "".join(inner_parts), tail
 
 
+def _combine_unwrapped_with_tail(inner: str, outer_tail: str) -> str:
+    """当外层携带重定向或位置参数（$0/$@/$1 走私）时将其拼入内层递归检查串。"""
+    tail = (outer_tail or "").strip()
+    if not tail:
+        return inner
+    if _POSITIONAL_PARAM_REF_RE.search(inner):
+        tail_tokens = safe_split_tokens(tail)
+        extra_clauses = [tail]
+        if len(tail_tokens) >= 2:
+            extra_clauses.append(" ".join(shlex.quote(t) for t in tail_tokens[1:]))
+        return inner + "\n" + "\n".join(extra_clauses)
+    return inner + " " + tail
+
+
 def peel_shell_command(
     clause: str, *, respect_pager: bool = False, stop_at_timeout: bool = False,
 ) -> Tuple[List[str], Optional[str]]:
     """剥离命令前缀，返回可检查的参数列表或需要递归检查的内层脚本。"""
     pair = unwrap_shell_script(clause)
-    if pair and pair[0] and pair[0] != INVALID_ENCODED_COMMAND:
-        return [], pair[0]
+    if pair and pair[0]:
+        if pair[0] == INVALID_ENCODED_COMMAND:
+            return [INVALID_ENCODED_COMMAND], None
+        return [], _combine_unwrapped_with_tail(pair[0], pair[1])
 
     tokens = safe_split_tokens(clause)
     index = 0
@@ -1092,21 +1550,33 @@ def peel_shell_command(
             continue
         if stop_at_timeout and head == "timeout":
             return [], None
-        if head in ("bash", "sh", "zsh", "pwsh", "powershell", "cmd"):
-            # 有外部包装器时，优先从原命令提取脚本，保留其中的引号和空白。
-            marker = re.search(r"\b(?:(?:ba|z)?sh|pwsh|powershell)(?:\.exe)?\s+(?:-[A-Za-z]*c|-command)\s+", clause, re.I)
+        if head == "eval":
+            rest_eval = tokens[index + 1 :]
+            if rest_eval and rest_eval[0] == "--":
+                rest_eval = rest_eval[1:]
+            return ([], " ".join(rest_eval)) if rest_eval else ([], None)
+        if head in (*_POSIX_SHELL_NAMES, "pwsh", "powershell", "cmd"):
+            shell_tokens = [unquote_shell_word(tokens[index])] + list(tokens[index + 1 :])
+            pair = unwrap_shell_script(" ".join(shlex.quote(t) for t in shell_tokens))
+            if pair and pair[0]:
+                if pair[0] == INVALID_ENCODED_COMMAND:
+                    return [INVALID_ENCODED_COMMAND], None
+                return [], _combine_unwrapped_with_tail(pair[0], pair[1])
+            marker = re.search(
+                r"\b(?:(?:ba|z|da|mk|k|a)?sh|pwsh|powershell)(?:\.exe)?\s+(?:-(?!ec\b)[A-Za-z]*c|-command)\s+",
+                clause,
+                re.I,
+            )
             if marker:
                 return [], unquote_shell_word(clause[marker.end():].strip())
-            shell_tokens = tokens[index:]
-            pair = unwrap_shell_script(" ".join(shlex.quote(t) for t in shell_tokens))
-            if pair and pair[0] and pair[0] != INVALID_ENCODED_COMMAND:
-                return [], pair[0]
             flags = ("/c", "/k") if head == "cmd" else ("-command",)
             for flag_index, flag in enumerate(shell_tokens[1:], 1):
                 low = flag.lower()
-                if low in flags or (head != "cmd" and re.fullmatch(r"-[a-z]*c", low)):
+                if low in ("-ec", "-enc") or low.startswith("-encoded"):
+                    return [INVALID_ENCODED_COMMAND], None
+                if low in flags or (head not in ("cmd", "pwsh", "powershell") and re.fullmatch(r"-[a-z]*c", low)):
                     return [], " ".join(shell_tokens[flag_index + 1:])
-            return [], None
+            return shell_tokens, None
         if head == "env":
             index += 1
             while index < len(tokens) and (tokens[index].startswith("-") or "=" in tokens[index]):
@@ -1131,6 +1601,36 @@ def peel_shell_command(
     return [], None
 
 
+_SAFE_GIT_CONFIG_EXACT = frozenset({
+    "core.quotepath", "core.abbrev", "core.autocrlf", "core.safecrlf", "core.filemode",
+    "core.precomposeunicode", "core.protectntfs", "core.trustctime",
+    "diff.algorithm", "diff.renames", "diff.mnemonicprefix", "diff.noprefix", "diff.submodule",
+    "diff.colorwords", "diff.compactionheuristic", "diff.indentheuristic", "diff.wsErrorHighlight".lower(),
+    "fetch.parallel", "gc.auto",
+})
+_SAFE_GIT_CONFIG_PREFIXES = ("color.", "log.", "i18n.", "status.", "advice.")
+
+
+_SAFE_NONEXEC_PAGER_VALUES = frozenset({"", "cat", "false", "off", "0", "none"})
+
+
+def _is_safe_readonly_git_config(raw_kv: str) -> bool:
+    """严格白名单校验 git -c <key>=<val>，阻断 textconv / gpg.program / core.editor 及任意外部 pager 命令。"""
+    text = str(raw_kv or "")
+    if "=" not in text:
+        return False
+    cfg_k, cfg_v = text.split("=", 1)
+    cfg_k = cfg_k.strip().lower()
+    cfg_v_clean = cfg_v.strip().strip("\"'").lower()
+    if not cfg_k:
+        return False
+    if cfg_k == "core.pager" or cfg_k.startswith("pager."):
+        return cfg_v_clean in _SAFE_NONEXEC_PAGER_VALUES
+    if cfg_k in _SAFE_GIT_CONFIG_EXACT:
+        return True
+    return cfg_k.startswith(_SAFE_GIT_CONFIG_PREFIXES)
+
+
 def parse_readonly_git_prefix(tokens: List[str]) -> Tuple[bool, Optional[str], List[str]]:
     """
     检查参数序列是否为纯只读 git 子命令前缀：
@@ -1153,23 +1653,20 @@ def parse_readonly_git_prefix(tokens: List[str]) -> Tuple[bool, Optional[str], L
             idx += 1
             continue
         if tok == "-C":
-            if idx + 1 >= len(tokens):
+            if idx + 1 >= len(tokens) or not tokens[idx + 1]:
                 return False, None, []
-            git_cwd = tokens[idx + 1]
+            git_cwd = os.path.join(git_cwd, tokens[idx + 1]) if git_cwd else tokens[idx + 1]
             idx += 2
             continue
         if tok.startswith("-C") and len(tok) > 2:
-            git_cwd = tok[2:]
+            git_cwd = os.path.join(git_cwd, tok[2:]) if git_cwd else tok[2:]
             idx += 1
             continue
         if tok in ("-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
             if idx + 1 >= len(tokens):
                 return False, None, []
             if tok == "-c":
-                cfg_k = tokens[idx + 1].split("=", 1)[0].strip().lower()
-                if cfg_k.startswith(("alias.", "core.fsmonitor", "core.sshcommand", "core.pager", "pager.")) and not cfg_k.startswith(("core.pager", "pager.")):
-                    return False, None, []
-                if any(cfg_k.startswith(p) for p in ("alias.", "core.fsmonitor", "core.sshcommand", "core.hooks", "diff.external")):
+                if not _is_safe_readonly_git_config(tokens[idx + 1]):
                     return False, None, []
             else:
                 return False, None, []
@@ -1177,8 +1674,7 @@ def parse_readonly_git_prefix(tokens: List[str]) -> Tuple[bool, Optional[str], L
             continue
         if low.startswith(("--git-dir=", "--work-tree=", "-c")):
             if low.startswith("-c") and len(tok) > 2:
-                cfg_k = tok[2:].split("=", 1)[0].strip().lower()
-                if any(cfg_k.startswith(p) for p in ("alias.", "core.fsmonitor", "core.sshcommand", "core.hooks", "diff.external")):
+                if not _is_safe_readonly_git_config(tok[2:]):
                     return False, None, []
                 idx += 1
                 continue
@@ -1191,11 +1687,18 @@ def parse_readonly_git_prefix(tokens: List[str]) -> Tuple[bool, Optional[str], L
     if subcmd not in READONLY_GIT_SUBCOMMANDS:
         return False, git_cwd, []
     rest = tokens[idx:]
+    if subcmd == "reflog":
+        first_pos = next((a.lower() for a in rest if a and not a.startswith("-")), "show")
+        if first_pos not in ("show", "exists") or any(
+            a.lower() in ("--updateref", "--rewrite", "--stale-fix", "--all") and first_pos != "show"
+            for a in rest
+        ):
+            return False, git_cwd, rest
     for arg in rest:
         al = arg.lower()
-        if al in ("-o", "--output") or al.startswith(("--output=", "-o/")):
+        if al == "--output" or al.startswith("--output=") or (subcmd not in ("ls-files", "grep") and (arg == "-o" or (arg.startswith("-o") and not arg.startswith("--")))):
             return False, git_cwd, rest
-        if subcmd == "diff" and al.startswith("--ext-diff"):
+        if al.startswith("--ext-diff") or al in ("--textconv", "--filters"):
             return False, git_cwd, rest
         if subcmd == "grep" and (
             (arg.startswith("-") and not arg.startswith("--") and "O" in arg[1:])

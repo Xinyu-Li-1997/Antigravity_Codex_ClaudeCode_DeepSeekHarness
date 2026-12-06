@@ -1619,6 +1619,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         for failure in (OSError("fixture executable unavailable"), subprocess.TimeoutExpired("cc-switch", 3)):
             with self.subTest(failure=type(failure).__name__):
                 isolated = []
+                processes = []
 
                 def probe(command, **kwargs):
                     root = Path(kwargs["env"]["HOME"])
@@ -1635,6 +1636,8 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
                         self._kwargs = kwargs
                         self.returncode = None
                         self._calls = 0
+                        self.killed = False
+                        processes.append(self)
 
                     def communicate(self, timeout=None):
                         self._calls += 1
@@ -1643,17 +1646,36 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
                         return "", ""
 
                     def kill(self):
-                        pass
+                        self.killed = True
 
                 with mock.patch.object(installer.tempfile, "tempdir", str(self.root)), \
                         mock.patch.object(installer.subprocess, "Popen", side_effect=_FailingPopen), \
-                        mock.patch.object(installer.os, "killpg", side_effect=lambda *_: None, create=True):
+                        mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess(
+                            ["taskkill"], 0, stdout=b"", stderr=b"")) as kill_tree, \
+                        mock.patch.object(installer.os, "killpg", create=True) as kill_group:
                     report = installer._audit_cli({"native_binary": "cc-switch", "native_installed": True})
                 self.assertIsNone(report["version"])
                 self.assertTrue(report["native_installed"])
                 self.assertEqual(len(isolated), 1)
                 self.assertFalse(isolated[0].exists())
                 self.assertEqual(dict(os.environ), before)
+                self.assertEqual(len(processes), 1)
+                if isinstance(failure, subprocess.TimeoutExpired):
+                    self.assertEqual(processes[0]._calls, 2)
+                    if os.name == "nt":
+                        kill_tree.assert_called_once_with(
+                            ["taskkill", "/F", "/T", "/PID", "31338"],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
+                        )
+                        self.assertTrue(processes[0].killed)
+                        kill_group.assert_not_called()
+                    else:
+                        kill_group.assert_called_once_with(31338, installer.signal.SIGKILL)
+                        kill_tree.assert_not_called()
+                else:
+                    kill_tree.assert_not_called()
+                    kill_group.assert_not_called()
+                    self.assertFalse(processes[0].killed)
 
     def test_subscription_candidates_separate_profile_enablement_and_availability(self):
         db = self.database()
@@ -2473,6 +2495,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         tmp_parent = self.root / "audit_tmp"
         tmp_parent.mkdir()
         captured_env = {}
+        processes = []
 
         class _HangingProc:
             def __init__(self, cmd, **kwargs):
@@ -2480,6 +2503,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
                 self.returncode = None
                 self.killed = False
                 self._calls = 0
+                processes.append(self)
                 captured_env.update(kwargs.get("env") or {})
                 # 模拟子进程在隔离目录内落盘文件
                 home_dir = Path(captured_env["HOME"])
@@ -2504,15 +2528,27 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
 
         with mock.patch.object(installer, "_read_desktop_app_version", return_value=None), \
                 mock.patch.object(installer.subprocess, "Popen", side_effect=_HangingProc), \
+                mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    ["taskkill"], 0, stdout=b"", stderr=b"")) as kill_tree, \
                 mock.patch.object(installer.tempfile, "mkdtemp", side_effect=_mkdtemp_in_sandbox), \
                 mock.patch.object(installer.os, "killpg", side_effect=lambda pid, sig: killed_groups.append((pid, sig)), create=True):
             rep = installer._audit_cli({"native_installed": True, "native_binary": "/usr/bin/cc-switch"})
 
         self.assertIsNone(rep["version"])
         self.assertEqual(list(tmp_parent.iterdir()), [])
+        self.assertEqual(len(processes), 1)
+        self.assertEqual(processes[0]._calls, 2)
         if os.name != "nt":
             self.assertEqual(len(killed_groups), 1)
             self.assertEqual(killed_groups[0][0], 424242)
+            kill_tree.assert_not_called()
+        else:
+            kill_tree.assert_called_once_with(
+                ["taskkill", "/F", "/T", "/PID", "424242"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
+            )
+            self.assertTrue(processes[0].killed)
+            self.assertEqual(killed_groups, [])
 
     def test_audit_cli_cc_switch_prefers_offline_metadata_without_spawning_gui(self):
         """cc-switch 存在离线包元数据时直接零进程返回版本，不拉起 Popen；dpkg 状态文件解析仅认已安装包。"""
@@ -2536,13 +2572,26 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
     @unittest.skipIf(os.name == "nt", "POSIX 进程组孤儿子进程清理回归仅在类 Unix 环境执行")
     def test_audit_cli_posix_real_orphan_child_killed_and_tempdir_removed(self):
         """POSIX 真实子进程回归：cc-switch 组长先退出但后代继续持有 stdout 管道并写隔离目录时，超时仍可杀清整组并删净临时目录。"""
-        tmp_parent = self.root / "posix_orphan_tmp"
+        exec_base = self.root
+        probe_sh = exec_base / "exec_probe.sh"
+        probe_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        probe_sh.chmod(0o755)
+        exec_cm = None
+        try:
+            subprocess.run([str(probe_sh)], check=True, capture_output=True, timeout=2)
+        except PermissionError:
+            # 当系统 /tmp 挂载为 noexec 时，回退至仓库父目录创建可执行临时目录开展真实进程组测试
+            exec_cm = tempfile.TemporaryDirectory(dir=str(REPO_ROOT.parent), prefix="ug-exec-probe-")
+            self.addCleanup(exec_cm.cleanup)
+            exec_base = Path(exec_cm.name)
+
+        tmp_parent = exec_base / "posix_orphan_tmp"
         tmp_parent.mkdir()
-        pid_file = self.root / "orphan_child.pid"
-        fake_bin = self.root / "cc-switch"
+        pid_file = exec_base / "orphan_child.pid"
+        fake_bin = exec_base / "cc-switch"
         fake_bin.write_text(
             "#!/bin/sh\n"
-            f'python3 -c "import os, time, pathlib; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); '
+            f'{sys.executable!r} -c "import os, time, pathlib; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); '
             'pathlib.Path(os.environ[\'HOME\'], \'lock\').write_text(\'x\'); time.sleep(30)" &\n'
             "exit 0\n",
             encoding="utf-8",
@@ -2561,7 +2610,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.assertEqual(list(tmp_parent.iterdir()), [])
         self.assertTrue(pid_file.is_file())
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        # 给内核极短回收窗口，随后确认孤儿子进程已不存在
+        # 给内核极短回收窗口，随后确认孤儿子进程已不存在或已处于僵尸态（容器最小 PID 1 未回收）
         import time as _time
         alive = True
         for _ in range(20):
@@ -2572,6 +2621,17 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
                 break
             except PermissionError:
                 break
+            proc_status = Path(f"/proc/{child_pid}/status")
+            if proc_status.is_file():
+                try:
+                    st_txt = proc_status.read_text(encoding="utf-8", errors="replace")
+                    import re as _re
+                    if _re.search(r"(?m)^State:\s+Z\b", st_txt):
+                        alive = False
+                        break
+                except OSError:
+                    alive = False
+                    break
             _time.sleep(0.05)
         self.assertFalse(alive, f"孤儿子进程 {child_pid} 仍存活")
 

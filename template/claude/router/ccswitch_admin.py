@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import re
+import ipaddress
 import shutil
 import sqlite3
 import stat
@@ -38,7 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 MIN_SUPPORTED_SCHEMA = 23
-TESTED_MAX_SCHEMA = 30
+TESTED_MAX_SCHEMA = 31
 
 KIMI_PLACEHOLDER = "PASTE_KIMI_API_KEY_HERE"
 DEEPSEEK_PLACEHOLDER = "PASTE_DEEPSEEK_API_KEY_HERE"
@@ -153,7 +154,12 @@ def _load_uguard_core() -> Any:
             if spec is None or spec.loader is None:
                 continue
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            _prev_bc = sys.dont_write_bytecode
+            sys.dont_write_bytecode = True
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                sys.dont_write_bytecode = _prev_bc
             return mod
         except (OSError, ImportError, SyntaxError, ValueError, RuntimeError):
             continue
@@ -368,8 +374,21 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             os.unlink(temporary)
 
 
+def _sanitize_surrogates_obj(val: Any) -> Any:
+    if isinstance(val, str):
+        return re.sub(r"[\ud800-\udfff]", "\ufffd", val)
+    if isinstance(val, dict):
+        return {_sanitize_surrogates_obj(k): _sanitize_surrogates_obj(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_surrogates_obj(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_sanitize_surrogates_obj(v) for v in val)
+    return val
+
+
 def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    atomic_write_bytes(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    clean = _sanitize_surrogates_obj(data)
+    atomic_write_bytes(path, (json.dumps(clean, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
 
 def backup_sqlite_database(db_path: Path, backup_path: Path) -> None:
@@ -379,6 +398,7 @@ def backup_sqlite_database(db_path: Path, backup_path: Path) -> None:
     os.close(fd)
     try:
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as source:
+            source.execute("PRAGMA query_only = ON")
             with closing(sqlite3.connect(str(backup_path), timeout=15)) as target:
                 source.backup(target)
     except BaseException:
@@ -438,12 +458,28 @@ def _query_skills_state(con: sqlite3.Connection) -> Tuple[int, List[str], List[D
     return total, enabled_cols, enabled_skills
 
 
+def _format_loopback_host_port(host: Optional[str], port: int) -> str:
+    raw = str(host or "127.0.0.1").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    if raw.lower() not in ("127.0.0.1", "localhost", "::1"):
+        try:
+            ip_obj = ipaddress.ip_address(raw)
+        except ValueError as exc:
+            raise ValueError(f"router_host must be a loopback address: {host!r}") from exc
+        if not ip_obj.is_loopback:
+            raise ValueError(f"router_host must be a loopback address: {host!r}")
+        raw = str(ip_obj)
+    return f"[{raw}]:{port}" if ":" in raw else f"{raw}:{port}"
+
+
 def _build_card_templates(
     port: int,
     kimi_model: Optional[str] = None,
     deepseek_model: Optional[str] = None,
     max_context: Optional[str] = None,
     compact_window: Optional[str] = None,
+    router_host: str = "127.0.0.1",
 ) -> Dict[str, Tuple[Any, Optional[str], str]]:
     defaults = _claude_profile_defaults()
     profile_doc = _load_fleet_profile_doc()
@@ -514,17 +550,19 @@ def _build_card_templates(
             "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": ds_base,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": ds_base,
             "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": ds_base,
-            "ANTHROPIC_MODEL": ds_main,
+            "ANTHROPIC_MODEL": ds_base,
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW": compact_window,
             "CLAUDE_CODE_MAX_CONTEXT_TOKENS": max_context,
             "CLAUDE_CODE_SUBAGENT_MODEL": ds_base,
             "ENABLE_TOOL_SEARCH": "true",
         }
 
+    router_host_port = _format_loopback_host_port(router_host, port)
+
     def router_env() -> Dict[str, str]:
         return {
             "ANTHROPIC_AUTH_TOKEN": "via-router",
-            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+            "ANTHROPIC_BASE_URL": f"http://{router_host_port}",
             "ANTHROPIC_DEFAULT_FABLE_MODEL": kimi_model,
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": kimi_model,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": kimi_model,
@@ -542,7 +580,7 @@ def _build_card_templates(
         router_card_name: (
             router_env,
             None,
-            f"Kimi ({kimi_model}) main + DeepSeek ({ds_base}) subagent via local router 127.0.0.1:{port}.",
+            f"Kimi ({kimi_model}) main + DeepSeek ({ds_base}) subagent via local router {router_host_port}.",
         ),
         "DeepSeek": (deepseek_env, DEEPSEEK_PLACEHOLDER, f"DeepSeek ({ds_main}) direct connection."),
     }
@@ -591,6 +629,7 @@ def inspect_status(
     db_path: Path,
     settings_path: Optional[Path] = None,
     router_port: Optional[int] = None,
+    router_host: str = "127.0.0.1",
 ) -> Dict[str, Any]:
     if router_port is not None and (
         isinstance(router_port, bool) or not isinstance(router_port, int) or not (1 <= router_port <= 65535)
@@ -619,6 +658,7 @@ def inspect_status(
     claude_current_count = 0
     if db_path.is_file():
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as con:
+            con.execute("PRAGMA query_only = ON")
             schema_ver, warnings = _check_schema(con)
             report["schema_version"] = schema_ver
             report["warnings"].extend(warnings)
@@ -748,7 +788,8 @@ def inspect_status(
                     report["warnings"].append("Claude settings.json env differs from current active CC Switch card.")
 
     if router_port is not None:
-        url = f"http://127.0.0.1:{router_port}/__router/health"
+        host_port = _format_loopback_host_port(router_host, router_port)
+        url = f"http://{host_port}/__router/health"
         try:
             open_fn = (
                 urllib.request.build_opener(
@@ -903,13 +944,23 @@ def derive_adaptive_card_defaults(
 ) -> Dict[str, Any]:
     """结合 fleet_profile.json 启用模型矩阵动态派生代理卡默认模型与上下文窗口。"""
     profile = fleet_profile if isinstance(fleet_profile, dict) else {}
-    here = Path(os.path.realpath(__file__))
-    hook_candidates = [here.parent, here.parent.parent / "hooks"]
-    if len(here.parents) > 2:
-        hook_candidates.append(here.parents[2] / "user-guard" / "hooks")
+    here_dir = Path(os.path.realpath(__file__)).parent
+    hook_candidates: List[Path] = []
+    if not _is_shared_temp_or_root(here_dir):
+        hook_candidates.append(here_dir)
+    if here_dir.name == "router" and not _is_shared_temp_or_root(here_dir.parent):
+        hook_candidates.append(here_dir.parent / "hooks")
+    if (
+        len(here_dir.parents) > 2
+        and here_dir.name == "router"
+        and here_dir.parent.name == "claude"
+        and here_dir.parents[1].name == "template"
+        and _is_trusted_repo_anchor(here_dir.parents[2])
+    ):
+        hook_candidates.append(here_dir.parents[2] / "template" / "user-guard" / "hooks")
     for hooks_dir in hook_candidates:
         policy_path = hooks_dir / "_lib" / "adaptive_policy.py"
-        if policy_path.is_file():
+        if not _bootstrap_has_link_in_chain(policy_path) and policy_path.is_file():
             try:
                 import types
                 mod = types.ModuleType("_ccswitch_adaptive_policy")
@@ -935,6 +986,7 @@ def prepare_cards(
     max_context: Optional[str] = None,
     compact_window: Optional[str] = None,
     dry_run: bool = False,
+    router_host: str = "127.0.0.1",
 ) -> Dict[str, Any]:
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError("port must be between 1 and 65535")
@@ -943,14 +995,16 @@ def prepare_cards(
     if not db_path.is_file():
         raise FileNotFoundError(f"Database not found: {db_path}")
 
-    cards_spec = _build_card_templates(port, kimi_model, deepseek_model, max_context, compact_window)
+    cards_spec = _build_card_templates(port, kimi_model, deepseek_model, max_context, compact_window, router_host=router_host)
     timestamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns()}"
     backup_path: Optional[Path] = Path(f"{db_path}.bak-before-cards-{timestamp}")
 
     mode_flag = "ro" if dry_run else "rw"
     con = sqlite3.connect(db_path.resolve().as_uri() + f"?mode={mode_flag}", uri=True, timeout=15)
     try:
-        if not dry_run:
+        if dry_run:
+            con.execute("PRAGMA query_only = ON")
+        else:
             con.execute("BEGIN IMMEDIATE")
         schema_ver, warnings = _check_schema(con)
         if not _table_exists(con, "providers"):
@@ -1129,6 +1183,8 @@ def switch_card(
     mode_flag = "ro" if dry_run else "rw"
     con = sqlite3.connect(db_path.resolve().as_uri() + f"?mode={mode_flag}", uri=True, timeout=15)
     try:
+        if dry_run:
+            con.execute("PRAGMA query_only = ON")
         # Probe local router health BEFORE acquiring SQLite BEGIN IMMEDIATE write lock.
         schema_ver, warnings = _check_schema(con)
         pre_rows = con.execute(
@@ -1326,7 +1382,9 @@ def disable_prompts(
     backup_path: Optional[Path] = None
     con = sqlite3.connect(db_path.resolve().as_uri() + f"?mode={mode_flag}", uri=True, timeout=15)
     try:
-        if not dry_run:
+        if dry_run:
+            con.execute("PRAGMA query_only = ON")
+        else:
             con.execute("BEGIN IMMEDIATE")
         schema_ver, warnings = _check_schema(con)
         if not _table_exists(con, "prompts"):
@@ -1420,7 +1478,9 @@ def retire_prompts_and_skills(
     backup_path: Optional[Path] = None
     con = sqlite3.connect(db_path.resolve().as_uri() + f"?mode={mode_flag}", uri=True, timeout=15)
     try:
-        if not dry_run:
+        if dry_run:
+            con.execute("PRAGMA query_only = ON")
+        else:
             con.execute("BEGIN IMMEDIATE")
         schema_ver, warnings = _check_schema(con)
         disabled_prompts: List[Dict[str, Any]] = []
@@ -1512,8 +1572,9 @@ def verify_alignment(
     db_path: Path,
     settings_path: Path,
     router_port: Optional[int] = None,
+    router_host: str = "127.0.0.1",
 ) -> Tuple[bool, Dict[str, Any]]:
-    status = inspect_status(db_path, settings_path, router_port=router_port)
+    status = inspect_status(db_path, settings_path, router_port=router_port, router_host=router_host)
     errors: List[str] = []
     if not status["db_exists"]:
         errors.append("cc-switch.db does not exist")
@@ -1532,7 +1593,7 @@ def verify_alignment(
     if status["settings_aligned"] is not True and status["db_exists"] and status["settings_exists"]:
         errors.append("Claude settings.json env does not match current CC Switch card")
     if router_port is not None and not (status.get("router_health") or {}).get("ok"):
-        errors.append(f"Local router on 127.0.0.1:{router_port} failed health check")
+        errors.append(f"Local router on {_format_loopback_host_port(router_host, router_port)} failed health check")
     status["ok"] = len(errors) == 0
     status["errors"] = errors
     return status["ok"], status
@@ -1552,9 +1613,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_status = sub.add_parser("status", parents=[common_opts], help="Inspect CC Switch DB, Claude settings, and prompt status")
     p_status.add_argument("--check-router-port", type=int, default=None)
+    p_status.add_argument("--router-host", default="127.0.0.1")
 
     p_prep = sub.add_parser("prepare-cards", parents=[common_opts], help="Create or update Kimi, DeepSeek, and hybrid router cards")
     p_prep.add_argument("--port", type=int, default=default_router_port())
+    p_prep.add_argument("--router-host", default="127.0.0.1")
     p_prep.add_argument("--kimi-model", default=None)
     p_prep.add_argument("--deepseek-model", default=None)
     p_prep.add_argument("--max-context", default=None)
@@ -1581,13 +1644,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_verify = sub.add_parser("verify", parents=[common_opts], help="Verify alignment and prompt/skill safety")
     p_verify.add_argument("--check-router-port", type=int, default=None)
+    p_verify.add_argument("--router-host", default="127.0.0.1")
 
     args = parser.parse_args(argv)
     db_path = Path(args.db).expanduser()
     settings_path = Path(args.settings).expanduser()
 
     if args.cmd == "status":
-        out = inspect_status(db_path, settings_path, router_port=args.check_router_port)
+        out = inspect_status(db_path, settings_path, router_port=args.check_router_port, router_host=args.router_host)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "prepare-cards":
@@ -1599,6 +1663,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_context=args.max_context,
             compact_window=args.compact_window,
             dry_run=args.dry_run,
+            router_host=args.router_host,
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
@@ -1616,7 +1681,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "verify":
-        ok, out = verify_alignment(db_path, settings_path, router_port=args.check_router_port)
+        ok, out = verify_alignment(db_path, settings_path, router_port=args.check_router_port, router_host=args.router_host)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if ok else 1
     return 2

@@ -31,8 +31,11 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 import time
+
+_REAL_SLEEP = time.sleep
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
@@ -311,6 +314,26 @@ def sorted_posix_paths(paths: Iterable[Path], root: Path) -> List[Path]:
     )
 
 
+def _lock_stat_diag(stage: str, st: Optional[os.stat_result], path: Path, check_link: Callable[[Path], bool]) -> str:
+    parts = [f"stage={stage}"]
+    if st is not None:
+        mode = getattr(st, "st_mode", None)
+        nlink = getattr(st, "st_nlink", None)
+        attrs = getattr(st, "st_file_attributes", None)
+        tag = getattr(st, "st_reparse_tag", None)
+        if isinstance(mode, int):
+            parts.append(f"mode={oct(mode)}")
+        if isinstance(nlink, int):
+            parts.append(f"nlink={nlink}")
+        if isinstance(attrs, int) and attrs:
+            parts.append(f"attrs=0x{attrs:x}")
+        if isinstance(tag, int) and tag:
+            parts.append(f"tag=0x{tag:x}")
+    if check_link(path):
+        parts.append("reparse_or_link=true")
+    return ", ".join(parts)
+
+
 def _unlock_and_close_fd(fd: int, locked: bool) -> None:
     if fd >= 0:
         if locked:
@@ -419,11 +442,21 @@ def atomic_write_bytes(
             except PermissionError:
                 if attempt >= 5:
                     raise
-                time.sleep(0.01 * (2 ** attempt))
+                _REAL_SLEEP(0.01 * (2 ** attempt))
     finally:
         if created:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
+
+
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def sanitize_surrogates(text: str) -> str:
+    """将孤立 UTF-16 代理码点替换为 U+FFFD，防止严格 UTF-8 编码抛出 UnicodeEncodeError。"""
+    if not isinstance(text, str) or not _LONE_SURROGATE_RE.search(text):
+        return text
+    return _LONE_SURROGATE_RE.sub("\ufffd", text)
 
 
 def atomic_write_text(
@@ -438,11 +471,12 @@ def atomic_write_text(
     link_check: Optional[Callable[[Path], bool]] = None,
 ) -> None:
     """以 UTF-8 编码和指定换行符原子写入文本文件。"""
+    safe_content = sanitize_surrogates(content)
     if newline not in ("\n", ""):
         sep = os.linesep if newline is None else newline
-        encoded = content.replace("\r\n", "\n").replace("\n", sep).encode("utf-8")
+        encoded = safe_content.replace("\r\n", "\n").replace("\n", sep).encode("utf-8")
     else:
-        encoded = content.encode("utf-8")
+        encoded = safe_content.encode("utf-8")
     atomic_write_bytes(
         target_path,
         encoded,
@@ -466,7 +500,7 @@ def atomic_write_json(
     link_check: Optional[Callable[[Path], bool]] = None,
 ) -> None:
     """以 UTF-8 与尾换行原子写入 JSON 文件。"""
-    payload = (json.dumps(data, ensure_ascii=False, indent=indent) + "\n").encode("utf-8")
+    payload = sanitize_surrogates(json.dumps(data, ensure_ascii=False, indent=indent) + "\n").encode("utf-8")
     atomic_write_bytes(
         target_path,
         payload,
@@ -506,7 +540,10 @@ def advisory_file_lock(
         path.parent.chmod(dir_mode)
     _guard_lock_ancestors()
 
-    deadline = time.monotonic() + float(timeout_sec)
+    t_val = float(timeout_sec)
+    if not math.isfinite(t_val) or t_val < 0.0:
+        t_val = 0.0
+    deadline = time.monotonic() + t_val
     token = uuid.uuid4().hex.encode("ascii")
     fd = -1
     locked = False
@@ -533,23 +570,23 @@ def advisory_file_lock(
             except OSError as exc:
                 retryable = exc.errno == errno.ENOENT or (os.name == "nt" and exc.errno == errno.EACCES)
                 if retryable and time.monotonic() < deadline:
-                    time.sleep(0.005)
+                    _REAL_SLEEP(0.005)
                     continue
                 raise
             opened = os.fstat(fd)
             if not stat.S_ISREG(opened.st_mode) or opened.st_nlink > 1:
-                raise OSError(errno.EINVAL, "锁文件必须为独立普通文件", str(path))
+                raise OSError(errno.EINVAL, f"锁文件必须为独立普通文件 ({_lock_stat_diag('opened', opened, path, check_link)})", str(path))
             try:
                 anchor = path.lstat()
             except FileNotFoundError:
                 anchor = None
             if anchor is not None and (not stat.S_ISREG(anchor.st_mode) or check_link(path) or anchor.st_nlink > 1):
-                raise OSError(errno.EINVAL, "锁文件必须为独立普通文件", str(path))
+                raise OSError(errno.EINVAL, f"锁文件必须为独立普通文件 ({_lock_stat_diag('anchor_pre', anchor, path, check_link)})", str(path))
             if anchor is None or opened.st_nlink != 1 or (anchor.st_dev, anchor.st_ino) != (opened.st_dev, opened.st_ino):
                 _unlock_and_close_current()
                 if time.monotonic() >= deadline:
                     raise TimeoutError(error_message)
-                time.sleep(0.005)
+                _REAL_SLEEP(0.005)
                 continue
 
             while True:
@@ -570,7 +607,7 @@ def advisory_file_lock(
                         raise
                     if time.monotonic() >= deadline:
                         raise TimeoutError(error_message) from exc
-                    time.sleep(0.005)
+                    _REAL_SLEEP(0.005)
 
             opened_after = os.fstat(fd)
             try:
@@ -583,7 +620,11 @@ def advisory_file_lock(
                 or opened_after.st_nlink > 1
                 or anchor_after.st_nlink > 1
             ):
-                raise OSError(errno.EINVAL, "锁文件必须为独立普通文件", str(path))
+                raise OSError(
+                    errno.EINVAL,
+                    f"锁文件必须为独立普通文件 ({_lock_stat_diag('anchor_post', anchor_after, path, check_link)}, opened_nlink={opened_after.st_nlink})",
+                    str(path),
+                )
             if (
                 anchor_after is None
                 or opened_after.st_nlink != 1
@@ -592,7 +633,7 @@ def advisory_file_lock(
                 _unlock_and_close_current()
                 if time.monotonic() >= deadline:
                     raise TimeoutError(error_message)
-                time.sleep(0.005)
+                _REAL_SLEEP(0.005)
                 continue
             break
 

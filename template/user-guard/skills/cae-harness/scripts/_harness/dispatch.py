@@ -27,6 +27,8 @@ import sys
 import tempfile
 import threading
 import time
+
+_REAL_SLEEP = time.sleep
 import uuid
 from pathlib import Path
 
@@ -398,6 +400,11 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
         max_rounds = min(max_rounds, policy['max_rounds'])
     scopes = _scope_patterns(write_scope or [])
     _protect_verification_inputs(verify_cmd, target_dir, scopes)
+    file_only_scopes = {
+        s for s in scopes
+        if '*' not in s and '?' not in s and '[' not in s and not s.endswith('/')
+        and os.path.lexists(Path(target_dir) / s) and (Path(target_dir) / s).is_file()
+    }
     neg_scopes = _scope_patterns(negative_scope_files or [])
     fold = os.name == 'nt' or Path(target_dir).expanduser().resolve().as_posix().startswith('/mnt/')
     # Gate 必须记录验收生成的 build 产物，并检查工作代理是否越界修改它们。
@@ -466,7 +473,16 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
         round_changes = changed_files(before_worker, after_worker)
         entry['scope_verified'] = True
         worker_changes.update(round_changes)
-        round_violations = [path for path in round_changes if scopes and not _scope_matches(path, scopes, fold)]
+        round_violations = [
+            path for path in round_changes
+            if scopes and (
+                not _scope_matches(path, scopes, fold)
+                or any(
+                    (path.casefold() if fold else path).startswith((fo.casefold() if fold else fo) + '/')
+                    for fo in file_only_scopes
+                )
+            )
+        ]
         violations.update(round_violations)
         entry['worker_changed_files'] = round_changes
         if round_violations:
@@ -526,7 +542,16 @@ def run_physics_gate_loop(target_dir, task_desc, verify_cmd, worker_fn, verify_f
         if status != 'verification_failed' or not entry['verification_executed']:
             break
     final = checked_snapshot('final') if not scope_failure else None
-    changes = changed_files(initial, final) if final is not None else None
+    raw_net_changes = changed_files(initial, final) if final is not None else None
+    if raw_net_changes is not None:
+        worker_keys = {(p.casefold() if fold else p) for p in worker_changes}
+        changes = [
+            p for p in raw_net_changes
+            if (p.casefold() if fold else p) in worker_keys
+            or not _is_verify_build_artifact(p, initial_keys=initial_keys, negative=neg_scopes, fold=fold)
+        ]
+    else:
+        changes = None
     extra_quota = {k: history[-1][k] for k in ('preflight_blocked', 'quota_backend', 'quota_execution_side', 'quota_cooldown',
                                              'quota_fuse_triggered', 'user_confirmation_required', 'user_choices')
                    if history and k in history[-1]} if status == 'quota_exhausted' else {}
@@ -647,6 +672,10 @@ def _task_text(args):
 
 def _git_head(root):
     try:
+        _r_res = Path(root).expanduser().resolve()
+        if not (_facade.is_mock_object(subprocess.run) or _facade.is_mock_object(subprocess.Popen)):
+            if not any(os.path.lexists(p / '.git') for p in (_r_res, *_r_res.parents)):
+                return None
         result = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'],
                                 env=_clean_git_env(), capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -1077,8 +1106,9 @@ def _run_gate_with_fallback(args, root, requested_target, text, caller, engine, 
             and not result.get('scope_violations')
         ):
             try:
+                net_allowed = result.get('changed_files') if result.get('changed_files') is not None else (result.get('worker_changed_files') or [])
                 commit_res = worktree.commit_isolated_changes(
-                    wt, scopes, allowed_paths=result.get('worker_changed_files') or [],
+                    wt, scopes, allowed_paths=net_allowed,
                     engine=result['execution_profile']['spec'], round_number=result['rounds_used'],
                 )
             except HarnessError as exc:
@@ -1473,7 +1503,11 @@ def cmd_audit(args):
     all_audit_files = sorted({f for u in (*completed, *errors) for f in (u.get('planned_files') or [])})
     dual_delivered = sorted(side_delivered['left'] & side_delivered['right'])
     single_side = sorted(side_delivered['left'] ^ side_delivered['right'])
-    shared_blind = sorted(set(all_audit_files) - (side_delivered['left'] | side_delivered['right'])) if has_delivery_telemetry else []
+    shared_blind = (
+        sorted(set(all_audit_files) - (side_delivered['left'] | side_delivered['right']))
+        if (has_delivery_telemetry or (not completed and bool(errors)))
+        else []
+    )
     divergent_cnt = sum(1 for item in merged['consensus_findings'] if item.get('severity_divergent'))
     cross_coverage = {
         'delivery_telemetry_present': has_delivery_telemetry,
@@ -2320,11 +2354,12 @@ def _make_run_observer(args, subcommand, streams_meta=(), *, target_roots=()):
 
 def _controller_lock_state(args, action):
     core = _uguard.get_uguard_core()
-    if core is None or not hasattr(core, 'human_lock_observation'):
+    obs_fn = getattr(core, 'human_lock_observation', None) if core is not None else getattr(_uguard, 'human_lock_observation', None)
+    if not callable(obs_fn):
         raise HarnessError('人工锁安全原语缺失，请核对安装', 'blocked')
     directory = resolve_dispatch_plan_dir(getattr(args, 'plan_dir', ''), caller=getattr(args, 'caller', None))
     try:
-        return core.human_lock_observation(directory, _session_id(args), action=action,
+        return obs_fn(directory, _session_id(args), action=action,
                                            expected=getattr(args, 'sync_generation', None))
     except (OSError, ValueError, RecursionError) as exc:
         raise HarnessError(f'人工锁状态无法核验：{exc}', 'blocked', human_lock_reason='invalid_policy_or_observation') from exc
@@ -2663,23 +2698,49 @@ def record_heavy_completion_for_stop_hook(args, payload):
         path = hc_dir / (_safe_state_id(session_id) + '.json')
         if os.path.lexists(path) and _is_link(path):
             raise HarnessError(f'拒绝通过符号链接写入重负载完工记录: {path}')
+        is_single_gate_history = (
+            isinstance(payload.get('history'), list)
+            and not isinstance(payload.get('streams'), list)
+            and 'completed_units' not in payload
+            and 'errors' not in payload
+        )
+        if is_single_gate_history:
+            gate_hist = [h for h in payload['history'] if isinstance(h, dict)]
+            last_h = gate_hist[-1] if gate_hist else {}
+            hc_streams = [{
+                'stream_id': str(payload.get('stream_id') or 'S1'),
+                'engine': payload.get('engine') or last_h.get('engine'),
+                'model': payload.get('model') or last_h.get('model'),
+                **({'blockage': payload['blockage']} if payload.get('status') == 'blocked' and payload.get('blockage') else {}),
+                'succeeded': payload.get('status') == 'ok',
+                'status': str(payload.get('status') or ('ok' if payload.get('gate_passed') else 'failed')),
+                'rounds_used': len(gate_hist),
+                'elapsed_sec': payload.get('elapsed_sec') or sum(
+                    float(h.get('elapsed_sec') or 0.0) for h in gate_hist if isinstance(h.get('elapsed_sec'), (int, float))
+                ) or None,
+                'token_usage': payload.get('token_usage_summary') or _usage_summary(gate_hist),
+            }]
+        else:
+            hc_streams = [{
+                'stream_id': (
+                    stream.get('stream_id')
+                    or (f"{stream['side']}-S{stream['shard_id']}" if stream.get('side') and stream.get('shard_id') is not None
+                        else f"S{stream['shard_id']}" if stream.get('shard_id') is not None
+                        else f'S{i}')
+                ),
+                'engine': stream.get('engine') or payload.get('engine'),
+                'model': stream.get('model') or payload.get('model'),
+                **({'blockage': stream['blockage']} if stream.get('status') == 'blocked' and stream.get('blockage') else {}),
+                'succeeded': stream.get('succeeded', stream.get('status') == 'ok'),
+                'status': stream.get('status') or ('ok' if stream.get('succeeded', payload.get('status') == 'ok') else 'failed'),
+                'elapsed_sec': stream.get('elapsed_sec'),
+                'token_usage': stream.get('token_usage') or stream.get('invocation', {}).get('token_usage')
+                               or extract_cli_token_usage('', ''),
+            } for i, stream in enumerate(_result_streams(payload), 1)]
         entry = {'run_id': run_id, 'ticket_id': getattr(args, 'ticket', '') or None,
                  'completed_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'subcommand': command,
                  'receipt_file': str(receipt_path), 'all_succeeded': payload.get('status') == 'ok',
-                 'streams': [{'stream_id': (
-                                  stream.get('stream_id')
-                                  or (f"{stream['side']}-S{stream['shard_id']}" if stream.get('side') and stream.get('shard_id') is not None
-                                      else f"S{stream['shard_id']}" if stream.get('shard_id') is not None
-                                      else f'S{i}')
-                              ),
-                              'engine': stream.get('engine') or payload.get('engine'),
-                              'model': stream.get('model') or payload.get('model'),
-                              **({'blockage': stream['blockage']} if stream.get('status') == 'blocked' and stream.get('blockage') else {}),
-                              'succeeded': stream.get('succeeded', stream.get('status') == 'ok'),
-                              'status': stream.get('status') or ('ok' if stream.get('succeeded', payload.get('status') == 'ok') else 'failed'), 'elapsed_sec': stream.get('elapsed_sec'),
-                              'token_usage': stream.get('token_usage') or stream.get('invocation', {}).get('token_usage')
-                                             or extract_cli_token_usage('', '')}
-                             for i, stream in enumerate(_result_streams(payload), 1)],
+                 'streams': hc_streams,
                  'token_usage_summary': payload['token_usage_summary'], 'reported_to_user': False}
         if reconcile_saved_md:
             entry['reconcile_file'] = reconcile_saved_md
@@ -2698,7 +2759,7 @@ def record_heavy_completion_for_stop_hook(args, payload):
                     except PermissionError:
                         if attempt >= 3:
                             raise
-                        time.sleep(0.01 * (2 ** attempt))
+                        _REAL_SLEEP(0.01 * (2 ** attempt))
                 try:
                     entries = json.loads(raw_hc) if raw_hc and raw_hc.strip() else []
                 except (ValueError, RecursionError) as exc:
@@ -4125,13 +4186,19 @@ def cmd_plan(args):
 def cmd_batch(args):
     _begin_dispatch(args)
     backends = _args_backends(args, refresh_model_cache=False)
+    switched = False
     if getattr(args, '_approved_ticket', None):
         all_streams = args._approved_ticket['streams']
         args.user_prompt = args.user_prompt or args._approved_ticket.get('user_prompt', '')
     elif args.spec_file:
-        all_streams, _ = _resolve_plan_streams(args, _read_stream_spec(args.spec_file), backends)
+        all_streams, switched = _resolve_plan_streams(args, _read_stream_spec(args.spec_file), backends)
     else:
         raise HarnessError('batch 需要 --spec-file 或已批准的 --ticket')
+    if getattr(args, 'require_light', False) and _is_heavy_streams(all_streams, switched):
+        raise HarnessError(
+            '执行前复核已超出轻任务范围，请重新生成计划并取得批准票据',
+            'blocked', requires_ticket=True,
+        )
     streams = [s for s in all_streams if s.get('channel', 'cae_harness_headless') == 'cae_harness_headless']
     native_streams = [s for s in all_streams if s.get('channel', 'cae_harness_headless') != 'cae_harness_headless']
     if not streams:
@@ -5387,9 +5454,9 @@ def build_arg_parser():
     default_shard = int(hd.get('default_shard_tokens') or 120_000)
     default_rounds = int(hd.get('default_gate_max_rounds') or 3)
     default_timeout = int(hd.get('default_timeout_sec') or 600)
-    parser = argparse.ArgumentParser(description='Antigravity / Codex / Claude Code / DeepSeek Harness 对等任务与审计编排')
+    parser = argparse.ArgumentParser(description='Antigravity / Codex / Claude Code / DeepSeek Harness 对等任务与审计编排', allow_abbrev=False)
     sub = parser.add_subparsers(dest='subcommand', required=True)
-    locks = sub.add_parser('human-locks', help='离线查看发起调度的宿主人工硬锁及当前会话同步状态',
+    locks = sub.add_parser('human-locks', allow_abbrev=False, help='离线查看发起调度的宿主人工硬锁及当前会话同步状态',
                            description='管理员在发起调度的宿主固定系统目录维护 human_locks.json。force_readonly 为布尔值；'
                            'disabled_backends 为 agy、codex、claude、dsh 的列表；disabled_writable_channels 为 '
                            'cae_harness_headless、native_subagent、native_workflow、native_swarm 的列表；'
@@ -5399,13 +5466,13 @@ def build_arg_parser():
     locks.add_argument('--plan-dir', help='会话观察记录目录')
     locks.add_argument('--session-id', default='')
     locks.add_argument('--sync-generation', help='确认已重新读取指定代次，仅更新会话观察记录')
-    probe = sub.add_parser('probe', help='只读探测程序与配置，认证和执行能力分别验证')
+    probe = sub.add_parser('probe', help='只读探测程序与配置，认证和执行能力分别验证', allow_abbrev=False)
     probe.add_argument('--discover-models', action='store_true', help='显式执行 agy models 与 agy usage 查询并刷新本地目录及额度缓存')
     probe.add_argument('--refresh-usage', action='store_true', help='显式执行 agy usage --json 刷新本地 Antigravity 额度缓存（零模型 Token 消耗）')
-    assess = sub.add_parser('assess', help='只读评估程序、目录元数据和任务选路')
+    assess = sub.add_parser('assess', help='只读评估程序、目录元数据和任务选路', allow_abbrev=False)
     assess.add_argument('--discover-models', action='store_true', help='显式执行 agy models 查询，结果仅用于本次评估')
     assess.add_argument('--refresh-usage', action='store_true', help='显式执行 agy usage --json 刷新本地 Antigravity 额度缓存')
-    grounding = sub.add_parser('check-grounding', help='文档与重写润色阶段的零黑名单确定性事实锚定核验')
+    grounding = sub.add_parser('check-grounding', help='文档与重写润色阶段的零黑名单确定性事实锚定核验', allow_abbrev=False)
     grounding.add_argument('--target', default='.', help='待核验的文档文件或目录路径')
     grounding.add_argument('--root', default='', help='锚点扫描根目录（省略时按工作区类型自动推断）')
     grounding.add_argument('--base-ref', default='', help='可选 Git 基线引用（如 HEAD），额外拦截改写期间新增的无依据领域短语')
@@ -5414,7 +5481,7 @@ def build_arg_parser():
     grounding.add_argument('--doc-hygiene', action='store_true', help='额外执行通用文档卫生检查：计数与结构一致、补丁长句与斜杠串、跨文档逐字复读及入口页清晰度')
     grounding.add_argument('--hygiene-only', action='store_true', help='仅执行通用文档卫生检查（图件链接、定理证明完整度、计数一致、补丁长句与跨文档复读），跳过源码词法锚定')
     grounding.add_argument('--output', default='', help='可选将核验结果 JSON 写入指定文件路径')
-    reconcile = sub.add_parser('reconcile', help='纯确定性离线机械对账表：核对实改与未更新代码/文档、强显式依赖与义务结算')
+    reconcile = sub.add_parser('reconcile', help='纯确定性离线机械对账表：核对实改与未更新代码/文档、强显式依赖与义务结算', allow_abbrev=False)
     reconcile.add_argument('--target', default='.', help='待对账的仓库或目录路径')
     reconcile.add_argument('--base-ref', default='', help='可选 Git 基线引用（如 HEAD 或提交哈希），用于独立点名核对工作区改动')
     reconcile.add_argument('--baseline-file', default='', help='由 --save-baseline 冻结的开工基线 JSON 路径')
@@ -5424,7 +5491,7 @@ def build_arg_parser():
     reconcile.add_argument('--obligations-file', default='', help='可选显式义务清单 JSON 文件路径（逐项核验 read/modify/review/test/final_audit）')
     reconcile.add_argument('--output-md', default='', help='显式指定机械对账 Markdown 输出路径（默认落盘至 plan-dir/reconcile/）')
     reconcile.add_argument('--plan-dir', default='', help='未传 --output-md 时用于存放机械对账表的状态目录路径')
-    read_plan = sub.add_parser('read-plan', help='读前尺寸评估与保守层级分片规划：双口径防爆窗、超大单文件行段切分与多端波次编排')
+    read_plan = sub.add_parser('read-plan', help='读前尺寸评估与保守层级分片规划：双口径防爆窗、超大单文件行段切分与多端波次编排', allow_abbrev=False)
     read_plan.add_argument('--target', default='.', help='待评估读取的目录或文件路径')
     read_plan.add_argument('--files', action='append', default=[], help='可选显式目标读取文件相对路径（可重复传入）')
     read_plan.add_argument('--shared-files', action='append', default=[], help='每片共享的核心裁定或接口规范文件相对路径（单独核扣内联与 Token 预算）')
@@ -5442,7 +5509,7 @@ def build_arg_parser():
     read_plan.add_argument('--output-md', default='', help='显式指定阅读计划 Markdown 输出路径（默认落盘至 plan-dir/read_plans/）')
     read_plan.add_argument('--plan-dir', default='', help='阅读计划落盘状态目录路径')
     read_plan.add_argument('--session-id', default='', help='可选绑定当前会话标识以在压缩恢复时保留轻量阅读计划指针')
-    cross_check = sub.add_parser('cross-check', help='跨端分片读取与独立汇总核对：覆盖矩阵、共同盲区、分歧保全与 R6 回源行号清单')
+    cross_check = sub.add_parser('cross-check', help='跨端分片读取与独立汇总核对：覆盖矩阵、共同盲区、分歧保全与 R6 回源行号清单', allow_abbrev=False)
     cross_check.add_argument('--target', default='.', help='目标仓库根目录路径')
     cross_check.add_argument('--receipt', action='append', default=[], required=True, help='待汇总核对的派单回执 JSON 路径（支持重复传入多份）')
     cross_check.add_argument('--read-plan', default='', help='可选由 read-plan 生成的计划 JSON 路径，提供分母与跨片依赖边')
@@ -5466,7 +5533,7 @@ def build_arg_parser():
     wait_cmd.add_argument('--timeout', type=float, default=30.0, help='观察等待最长秒数（默认 30 秒，超时返回 observation_timeout 且不杀任务）')
     wait_cmd.add_argument('--poll-interval', type=float, default=0.5, help='只读轮询间隔秒数（0.05–5.0 秒，兼容 WSL2 /mnt/*）')
     wait_cmd.add_argument('--plan-dir', default='', help='显式指定运行态与票据状态目录路径')
-    plan = sub.add_parser('plan', help='纯离线生成工作流确认票据与交接提示')
+    plan = sub.add_parser('plan', help='纯离线生成工作流确认票据与交接提示', allow_abbrev=False)
     plan.add_argument('--target', default='.')
     plan.add_argument('--kind', default='review', choices=['review', 'math', 'code', 'gate', 'direction', 'polish'])
     plan.add_argument('--engine', default='')
@@ -5493,8 +5560,9 @@ def build_arg_parser():
     actions.add_argument('--cancel-ticket', default='', help='按票据 ID 取消待决或已交接工作流（已批准需加 --force）')
     plan.add_argument('--override-json', default='', help='配合 --approve-ticket 按 stream_id 微调 engine、tier 或 timeout 的 JSON 对象')
     plan.add_argument('--force', action='store_true', help='强制允许对已批准票据执行交接或状态重置')
-    batch = sub.add_parser('batch', help='按后端限流执行独立工作流')
+    batch = sub.add_parser('batch', help='按后端限流执行独立工作流', allow_abbrev=False)
     batch.add_argument('--spec-file', default='', help='待执行的无头工作流列表 JSON 文件路径')
+    batch.add_argument('--require-light', action='store_true', help='执行前按现行阈值复核，仅允许轻量只读工作流')
     batch.add_argument('--target', default='.', help='默认目标目录或文件路径')
     batch.add_argument('--kind', default='review', choices=['review', 'math', 'code', 'gate', 'direction', 'polish'],
                        help='默认子任务类型（当工作流条目未单独声明 kind 时生效）')
@@ -5503,7 +5571,7 @@ def build_arg_parser():
                        help='纯净盲读模式（仅限 codex/cc/dsh 只读任务），等同 --isolation clean_room')
     batch.add_argument('--max-rounds', type=_positive_arg, default=None,
                        help='可选覆写 batch 中 gate 流的返修轮次上限（未声明时默认单轮）')
-    audit = sub.add_parser('audit', help='单路或双路文件审计')
+    audit = sub.add_parser('audit', help='单路或双路文件审计', allow_abbrev=False)
     audit.add_argument('--target', required=True)
     audit.add_argument('--focus', default='')
     audit.add_argument('--strategy', choices=['auto', 'single-pass', 'whole-1m', 'sharded'], default='auto')
@@ -5513,11 +5581,11 @@ def build_arg_parser():
     audit.add_argument('--shard-tokens', type=_positive_arg, default=default_shard)
     audit.add_argument('--clean-room', action='store_true',
                        help='纯净盲读模式（仅限 codex/cc/dsh 只读审计），等同 --isolation clean_room')
-    gate = sub.add_parser('gate', help='修改后运行明确验收命令')
+    gate = sub.add_parser('gate', help='修改后运行明确验收命令', allow_abbrev=False)
     gate.add_argument('--target', required=True)
     gate.add_argument('--worker', default='', help='执行引擎与模型规格（agy、codex、claude/cc、dsh；支持 role:*、<client>:<role>、精确 slug 或模糊别名）')
     gate.add_argument('--verify-cmd', required=True)
-    task = sub.add_parser('task', help='通用审查、方向、润色、数学和代码任务')
+    task = sub.add_parser('task', help='通用审查、方向、润色、数学和代码任务', allow_abbrev=False)
     task.add_argument('--target', required=True)
     task.add_argument('--kind', required=True, choices=['review', 'direction', 'polish', 'math', 'code'])
     task.add_argument('--engine', default='', help='后端与模型规格（agy、codex、claude/cc、dsh；支持 role:*、<client>:<role>、精确 slug 或模糊别名）')
@@ -5525,10 +5593,10 @@ def build_arg_parser():
     task.add_argument('--verify-cmd')
     task.add_argument('--clean-room', action='store_true',
                       help='纯净盲读模式（仅限 codex/cc/dsh 只读任务）：仅保留底层登录/API 凭据，剥离宿主机全局规则、钩子、全局技能及工作区自动加载的 AGENTS.md/CLAUDE.md')
-    followup = sub.add_parser('followup', help='按既有回执续接指定会话')
+    followup = sub.add_parser('followup', help='按既有回执续接指定会话', allow_abbrev=False)
     followup.add_argument('--receipt', required=True)
     followup.add_argument('--stream', default='')
-    followup.add_argument('--effort', choices=['low', 'medium', 'high', 'xhigh', 'max'], default='',
+    followup.add_argument('--effort', choices=list(EFFORT_LADDER), default='',
                           help='显式覆盖续接挡位（超时回执未指定时默认按配置降挡防再次超时）')
     followup.add_argument('--tier', choices=list(TIER_CHOICES), default='',
                           help='续接挡位策略别名（显式指定时优先生效）')

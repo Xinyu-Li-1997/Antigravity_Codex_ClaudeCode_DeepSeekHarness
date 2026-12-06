@@ -3,7 +3,7 @@ name: fleet-evolve
 description: >
   在上游配置仓库或明确授权的全局工具链任务中维护四客户端配置。
   全面更新评估外部能力与本机条件，全量优化加固现有实现，
-  通过具体提案、用户批准、事实锚定和分层验收完成变更。
+  通过具体提案、用户批准、事实核验和分层验收完成变更。
 ---
 
 # fleet-evolve 维护规程
@@ -14,7 +14,7 @@ description: >
 
 ## 公理化元更新边界（反身性隔离与禁自改码）
 
-按 `cae-axioms`（`--profile core` 第一层 `四.3–四.4` 与第二层 `2C.3` 反身生态隔离条款）约束，本自更新模块永久遵守单向无环分工与“查提分离、禁自改码”红线：
+按 `cae-axioms`（`--profile core` 第 2E 层的经验观测与反身约束）约束，本自更新模块永久遵守单向无环分工与“查提分离、禁自改码”硬约束：
 
 1. **允许常驻于自更新层的职责**：纯只读四端四值协议与模式能力探针（`install.py --audit-upgrade` 输出 `capability_matrix` 与双轨 `evolution_signals`）、元配置数据层提案（`fleet_profile.json` 公共基线与不进 Git 的 `fleet_profile.local.json` 本机覆盖）、只读工程改造工单与 `docs/workflow-guide.md` 模式指南漂移提醒。
 2. **硬禁自改写主体代码层**：自更新过程严禁未经明确工程立项与用户审定而静默修改 `install.py`、钩子脚本、`cae_harness.py`、代理规格、路由脚本、`fleet_state.py` 或公理校验核；核心代码演进须走独立开发、全量离线回归与用户批准。
@@ -39,7 +39,7 @@ description: >
 3. **各客户端内生代理维度**：在 `native_agent_profiles` 与 `template/_shared/agents_spec.json` 中独立评估主会话默认模型与挡位、原生模式清单、内生子代理机制与平台只读硬化字段。
 4. **跨端协同维度（`cae-harness`）**：独立评估五个角色槽位、`subscription_matrix`、`runtime_tunables`、持久化无头会话及 `--isolation` 各端支持边界。
 
-评估结果交用户在审批节点决定启停，写入 `subscription_matrix` 或本机 `fleet_profile.local.json`，并按两条正交能力轴拆解角色归属：① **无确定性验证器场景下的审慎拒答校准**（未闭环理论总控、论文定稿与正向立论）；② **有硬验证器约束下的代理闭环执行与挑刺吞吐**（受 `--write-scope` 与 `--verify-cmd` 约束的实现流、并行编码流与反例挑刺流）。联网刷新与本机实测日期分别写入 `capability_ledger`。
+评估结果交用户在审批节点决定启停，写入 `subscription_matrix` 或本机 `fleet_profile.local.json`，并按两条正交能力轴拆解角色归属：① **无确定性验证器场景下的审慎拒答校准**（未定论理论总控、论文定稿与正向立论）；② **有硬验证器约束下的代理验证执行与反例检出吞吐**（受 `--write-scope` 与 `--verify-cmd` 约束的实现流、并行编码流与反例挑刺流）。联网刷新与本机实测日期分别写入 `capability_ledger`。
 
 第二道离线复查门禁、确认单票据、压缩恢复与完工回执核验由 `cae_harness.py` 及三端单入口钩子（配合 DSH 原生文件沙箱与外部快照）统一守卫，操作细则见 [cae-harness/SKILL.md](../cae-harness/SKILL.md)。
 
@@ -52,7 +52,7 @@ description: >
 3. ABI 强耦合升级（含编译型科学计算包的系统级 Python 跨次版本、CUDA 跨大版本和 WSL 跨 LTS 发行版升级）。
 4. 执行 `git push` 或发布新 Git 标签与 GitHub Release。
 
-### 发版、标签与外部公共锚点闭环
+### 发版、标签与外部公共标识核验
 
 `fleet_state.py status`、`fleet_state.py clear` 与 `cae_harness.py check-grounding --target . --strict --doc-hygiene` 均只读校验 `template/user-guard/plugin.json`、`CHANGELOG.md` 与 `CITATION.cff` 版本一致，并输出本地 `release_sync` 标签滞后状态。版本推进时须先升版本号（严禁向已打标签的旧版本节继续追加提交，亦严禁移动或重打已发布标签）；获批完成 `git push` 后，若 `release_sync.needs_release_reminder` 为真，必须主动提醒用户确认新建对应 `V<version>` 标签、发布 GitHub Release，并核对 Zenodo Concept DOI、仓库网页徽章与 Wiki 同步。
 
@@ -88,7 +88,7 @@ python -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v
 
 ## 提案、同步与重启复核
 
-触及审批节点时用 `fleet_state.py propose` 登记方案，全局同步先运行 `install.py --dry-run --yes` 展示完整路径待用户决定；获批后执行 `approve` 及同步，并用 `install.py --audit-upgrade` 核查 `summary.all_aligned` 与 `summary.evolution_signals`。主会话客户端升级或切换需重启时，以 `record-pass1`、`verify-pass2` 及 `clear --verified --readback-done --session-id "<重启后会话标识>"`（无活跃重启认领锁时可省略 `--session-id`）通过事实锚定硬门禁后归位：
+触及审批节点时用 `fleet_state.py propose` 登记方案，全局同步先运行 `install.py --dry-run --yes` 展示完整路径待用户决定；获批后执行 `approve` 及同步，并用 `install.py --audit-upgrade` 核查 `summary.all_aligned` 与 `summary.evolution_signals`。主会话客户端升级或切换需重启时，以 `record-pass1`、`verify-pass2` 及 `clear --verified --readback-done --session-id "<重启后会话标识>"`（无活跃重启认领锁时可省略 `--session-id`）通过事实核验硬检查后归位：
 
 ```powershell
 python -B -X utf8 template/user-guard/skills/fleet-evolve/scripts/fleet_state.py --repo "<上游根目录>" status

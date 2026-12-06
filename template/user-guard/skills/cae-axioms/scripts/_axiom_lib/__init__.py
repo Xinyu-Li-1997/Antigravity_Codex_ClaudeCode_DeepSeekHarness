@@ -11,6 +11,13 @@ _SUBMODULES = (
     "rules",
     "case",
     "replay",
+    "portfolio",
+    "faithfulness_packet",
+    "sequent_ast",
+    "sequent_kernel",
+    "sequent_result",
+    "sequent_lean_proof",
+    "finite_model",
 )
 
 __all__ = ["_SUBMODULES"]

@@ -25,6 +25,8 @@ import sys
 import tempfile
 import threading
 import time
+
+_REAL_SLEEP = time.sleep
 import tomllib
 import uuid
 from pathlib import Path
@@ -292,7 +294,7 @@ def _reap_interop_job(proc, pid_file):
         _atomic_text(pid_file.with_suffix('.cancel'), 'cancel')
         deadline = time.monotonic() + 2
         while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+            _REAL_SLEEP(0.05)
         if not pid_file.is_file():
             return ['Windows job registration not observed; native cleanup unverified']
         script = "$ErrorActionPreference='Stop'\n" + _INTEROP_JOB_API + "\n[CaeInteropJob]::Reap('" + name + "')"
@@ -324,7 +326,7 @@ def _terminate_tree(proc, native_pid_file=None):
                 os.killpg(proc.pid, signal.SIGTERM)
                 grace_deadline = time.monotonic() + 1.5
                 while proc.poll() is None and time.monotonic() < grace_deadline:
-                    time.sleep(0.05)
+                    _REAL_SLEEP(0.05)
             os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
@@ -403,7 +405,7 @@ def _export_bounded_partial_streams(stdout_text, stderr_text, *, redact=False,
 
 
 def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=False, native_pid_file=None,
-                *, check=True, on_line=None, stall_timeout_sec=None):
+                *, check=True, on_line=None, stall_timeout_sec=None, on_pid=None):
     if _CANCELLED.is_set():
         raise HarnessError('任务已取消', 'cancelled', partial_stdout='', partial_stderr='')
     started_mono = time.monotonic()
@@ -449,6 +451,9 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
     threads.append(threading.Thread(target=write_input, daemon=True))
     try:
         emit_event('process_started', pid=proc.pid)
+        if callable(on_pid):
+            with contextlib.suppress(Exception):
+                on_pid(proc.pid)
         for thread in threads:
             thread.start()
         reaping = False
@@ -3236,14 +3241,14 @@ _TERMINAL_ERROR_STATUSES = frozenset({
 
 
 def _call_run_process(command, cwd, input_text=None, timeout_sec=600, *, env=None, shell=False,
-                      native_pid_file=None, check=True, on_line=None, stall_timeout_sec=None):
+                      native_pid_file=None, check=True, on_line=None, stall_timeout_sec=None, on_pid=None):
     """兼容旧单测对 run_process 的固定签名 mock，同时向真实 run_process 透传旁路事件与停滞看门狗参数。"""
     kwargs = {'env': env, 'native_pid_file': native_pid_file}
     if shell:
         kwargs['shell'] = shell
     if check is not True:
         kwargs['check'] = check
-    if on_line is not None or stall_timeout_sec is not None:
+    if on_line is not None or stall_timeout_sec is not None or on_pid is not None:
         import inspect
         target_fn = _facade.resolve('run_process', run_process)
         sig_target = target_fn
@@ -3260,6 +3265,8 @@ def _call_run_process(command, cwd, input_text=None, timeout_sec=600, *, env=Non
             kwargs['on_line'] = on_line
         if stall_timeout_sec is not None and (has_varkw or 'stall_timeout_sec' in params):
             kwargs['stall_timeout_sec'] = stall_timeout_sec
+        if on_pid is not None and (has_varkw or 'on_pid' in params):
+            kwargs['on_pid'] = on_pid
     return run_process(command, cwd, input_text, timeout_sec, **kwargs)
 
 
@@ -3536,6 +3543,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     env=env, native_pid_file=native_pid_file,
                     on_line=obs_on_line,
                     stall_timeout_sec=eff_stall,
+                    on_pid=(lambda pid: observer.set_stream_pid(stream_id, pid)) if (observer is not None and hasattr(observer, 'set_stream_pid')) else None,
                 )
             except HarnessError as exc:
                 process_failure = exc

@@ -75,6 +75,15 @@ def _is_appcontainer_or_interop_codex(info):
     return '/windowsapps/' in binary_norm or '/openai/codex/bin/' in binary_norm
 
 
+def _is_windows_sandbox_codex(info):
+    if _is_appcontainer_or_interop_codex(info):
+        return True
+    if not isinstance(info, dict):
+        return False
+    binary_norm = str(info.get('binary') or '').replace('\\', '/').lower()
+    return '/codex-package/' in binary_norm
+
+
 class BackendDriver:
     """四端 CLI 无头驱动基类：收敛隔离配置、环境变量、命令行参数、诊断与模型元数据提取。"""
 
@@ -294,7 +303,9 @@ class CodexDriver(BackendDriver):
         return non_del[0]
 
     def decorate_prompt(self, prompt, *, info, readonly, clean_room, resume):
-        if not (_is_appcontainer_or_interop_codex(info) and not clean_room and not resume):
+        if clean_room and '所需目标文件原文已附带精确行号内联在下方' in prompt:
+            return prompt
+        if not (_is_windows_sandbox_codex(info) and not resume):
             return prompt
         if readonly:
             return prompt + (
@@ -444,14 +455,12 @@ class ClaudeDriver(BackendDriver):
         clean_claude_settings = None
         if iso_mode in ('no_skills', 'hooks_only', 'clean_room'):
             src_home = Path(info['config_home']) if info.get('config_home') else None
-            iso_claude = None
-            if iso_mode == 'hooks_only' or (clean_room and persist):
-                iso_claude = temp_path / f'iso-{iso_mode}-claude-home'
-                iso_claude.mkdir()
-                effective_home = str(iso_claude)
-                creds_src = src_home / '.credentials.json' if src_home else None
-                if creds_src and creds_src.is_file() and not _is_link(creds_src):
-                    shutil.copy2(creds_src, iso_claude)
+            iso_claude = temp_path / ('clean-claude-home' if clean_room else f'iso-{iso_mode}-claude-home')
+            iso_claude.mkdir(parents=True, exist_ok=True)
+            effective_home = str(iso_claude)
+            creds_src = src_home / '.credentials.json' if src_home else None
+            if creds_src and creds_src.is_file() and not _is_link(creds_src):
+                shutil.copy2(creds_src, iso_claude / '.credentials.json')
             settings_path = src_home / 'settings.json' if src_home else None
             settings = _read_json(settings_path) if settings_path and settings_path.is_file() and not _is_link(settings_path) else {}
             settings = settings if isinstance(settings, dict) else {}
@@ -462,7 +471,7 @@ class ClaudeDriver(BackendDriver):
                 }
                 clean_claude_settings = temp_path / 'clean-claude-settings.json'
                 clean_claude_settings.write_text(json.dumps(env_only, ensure_ascii=False), encoding='utf-8')
-            elif iso_mode == 'hooks_only' and iso_claude is not None:
+            elif iso_mode in ('hooks_only', 'no_skills'):
                 hooks_cfg = {
                     k: settings[k] for k in ('env', 'hooks', 'effortLevel', 'permissions', 'apiKeyHelper', 'model')
                     if k in settings
@@ -470,6 +479,11 @@ class ClaudeDriver(BackendDriver):
                 (iso_claude / 'settings.json').write_text(json.dumps(hooks_cfg, ensure_ascii=False), encoding='utf-8')
                 if src_home:
                     _copy_tree_no_links(src_home / 'hooks', iso_claude / 'hooks')
+                    if iso_mode == 'no_skills':
+                        claude_md = src_home / 'CLAUDE.md'
+                        if claude_md.is_file() and not _is_link(claude_md):
+                            shutil.copy2(claude_md, iso_claude / 'CLAUDE.md')
+                        _copy_tree_no_links(src_home / 'agents', iso_claude / 'agents')
         if effective_home and not interop:
             env['CLAUDE_CONFIG_DIR'] = effective_home
         return {'effective_home': effective_home, 'clean_claude_settings': clean_claude_settings}
@@ -598,10 +612,10 @@ class DshDriver(BackendDriver):
         command = [binary, '--profile', 'headless', '--patch', translate(patch_file), '--json']
         if session_id:
             command.extend(['--session-id', session_id])
-        if ref_add_dir is not None:
-            command.extend(['--add-dir', translate(ref_add_dir)])
         if supports_perm_flags:
             command.extend(['--permission-mode', mode_str, '--approval-policy', 'never'])
+            if ref_add_dir is not None:
+                command.extend(['--add-dir', translate(ref_add_dir)])
         else:
             env['DSH_PERMISSION_MODE'] = mode_str
         command.append('-')

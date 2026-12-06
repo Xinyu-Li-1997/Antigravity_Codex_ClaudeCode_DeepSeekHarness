@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profile_id": "fleet-snapshot-v3",
-  "evaluated_at": "2026-12-03",
+  "evaluated_at": "2026-12-06",
   "evaluation_policy": {
     "bidirectional_strength_and_defect_audit": true,
     "all_roles_dynamic": true,
@@ -41,8 +41,8 @@
       "recommended_client": "codex",
       "recommended_model_family": "astra",
       "recommended_tier": "max",
-      "strengths": "现阶段主力 gpt-6.2-astra 擅长长链条偏微分方程离散推导、守恒与熵稳定条件证明、雅可比矩阵求导与边界条件相容性分析；声明最大窗口与安全输入预算按 subscription_matrix.models 与本地 models_cache 有效窗口比例计算，科学终端与长程推演表现较上代 gpt-6-astra 显著提升且成本更低，连续工具调用自动复用服务端前缀缓存，支持 ChatGPT 订阅配额（5 小时滚动窗口与周度上限）或按量 API。",
-      "defects_and_mitigations": "客户端缓存默认推理强度较低且默认窗口低于最大声明窗口，不显式传参无法用满窗口与推理深度；开启 ultra 委派挡位会自动派生多层子代理引发轮询超时。由 install.py 与 cae_harness.py 显式声明最大窗口与单模型非委派最高挡 max，并在只读任务前后比对工作区文件哈希快照。"
+      "strengths": "现阶段主力 gpt-6.2-astra 擅长长链条偏微分方程离散推导、积分收支守恒与凹熵耗散不等式证明、雅可比矩阵求导与边界条件相容性分析；声明最大窗口与安全输入预算按 subscription_matrix.models 与本地 models_cache 有效窗口比例计算，科学终端与长程推演表现较上代 gpt-6-astra 显著提升且成本更低，连续工具调用自动复用服务端前缀缓存，支持 ChatGPT 订阅配额（5 小时滚动窗口与周度上限）或按量 API。",
+      "defects_and_mitigations": "客户端缓存默认推理强度较低且默认窗口低于最大声明窗口，不显式传参无法用满窗口与推理深度；开启 ultra 委派挡位在无头派工中可能派生多层子代理引发轮询超时，且纯文本多轮追问下易发生受审目标命题静默漂移；Windows MSIX 桌面端沙箱对 CODEX_HOME 施加虚拟化写限制。由 install.py 与 cae_harness.py 显式声明最大窗口与单模型非委派最高挡 max（同时兼容桌面端手动设置 ultra），强制以 -B -X utf8 启动状态机并将审查案卷输出至当前工作区，在只读任务前后比对工作区文件哈希快照。"
     },
     "code": {
       "candidates": [
@@ -488,7 +488,14 @@
       "wrapup_max_sec": 150,
       "followup_default_effort": "medium",
       "grounding_max_anchor_file_mib": 2,
-      "grounding_excluded_dirs": [".micromamba", ".toolchain", "conda-meta", "archive", "archived", "outdated"],
+      "grounding_excluded_dirs": [
+        ".micromamba",
+        ".toolchain",
+        "conda-meta",
+        "archive",
+        "archived",
+        "outdated"
+      ],
       "input_budget_safety_ratio": 0.9,
       "unlisted_window_fallback_tokens": 120000,
       "default_shard_tokens": 120000,
@@ -553,8 +560,8 @@
     }
   },
   "capability_ledger": {
-    "last_online_refresh_at": "2026-12-03",
-    "local_bench_verified_at": "2026-12-03",
+    "last_online_refresh_at": "2026-12-06",
+    "local_bench_verified_at": "2026-12-06",
     "online_refresh_module": "fleet-evolve",
     "dispatch_online_lookup": false
   },
@@ -563,8 +570,8 @@
     "mode_guide_doc": "docs/workflow-guide.md",
     "clients": {
       "antigravity": {
-        "tested_cli_version": "1.5.22",
-        "tested_desktop_version": "2.36.0",
+        "tested_cli_version": "1.5.25",
+        "tested_desktop_version": "2.38.0",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "plugin_lifecycle_hooks",
         "adapted_hook_events": [
@@ -604,6 +611,7 @@
           "--mode",
           "--sandbox",
           "--effort",
+          "--remote-agent",
           "plugin validate",
           "usage"
         ],
@@ -617,12 +625,13 @@
           "--mode": "already_observed",
           "--sandbox": "already_observed",
           "--effort": "already_observed",
+          "--remote-agent": "already_observed",
           "plugin validate": "already_adapted",
           "usage": "already_adapted"
         }
       },
       "codex": {
-        "tested_cli_version": "0.172.0",
+        "tested_cli_version": "0.174.0",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "hooks_json_lifecycle",
         "adapted_hook_events": [
@@ -650,6 +659,7 @@
           "sandbox",
           "agents",
           "default_permissions",
+          "--cloud",
           "PostToolUse",
           "SubagentStop"
         ],
@@ -660,12 +670,13 @@
           "sandbox": "already_observed",
           "agents": "already_observed",
           "default_permissions": "already_adapted",
+          "--cloud": "already_observed",
           "PostToolUse": "deferred_phase2",
           "SubagentStop": "deferred_phase2"
         }
       },
       "claude": {
-        "tested_cli_version": "2.1.334",
+        "tested_cli_version": "2.1.337",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "settings_json_lifecycle",
         "adapted_hook_events": [
@@ -728,12 +739,14 @@
           "plugin",
           "--patch",
           "--dump-config",
+          "--dump-default-config",
           "--dump-config-schema"
         ],
         "deferred_or_excluded_capabilities": {
           "plugin": "already_observed",
           "--patch": "already_observed",
           "--dump-config": "already_observed",
+          "--dump-default-config": "already_observed",
           "--dump-config-schema": "already_observed"
         }
       }

@@ -29,6 +29,7 @@ is_reparse_or_link = _core.is_reparse_or_link
 _unlock_and_close_fd = _core._unlock_and_close_fd
 atomic_write_bytes = _core.atomic_write_bytes
 atomic_write_text = _core.atomic_write_text
+sanitize_surrogates = _core.sanitize_surrogates
 atomic_write_json = _core.atomic_write_json
 advisory_file_lock = _core.advisory_file_lock
 try_unlink_unheld_lock = _core.try_unlink_unheld_lock

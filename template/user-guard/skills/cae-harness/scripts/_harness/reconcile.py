@@ -74,6 +74,9 @@ _RECONCILE_TOP_SCREEN_ITEMS = 10
 def _reconcile_git_prefix(root):
     """返回 root 相对于所属 Git 仓库根目录的 POSIX 前缀（位于仓库根时为空字符串；非仓库返回 None）。"""
     try:
+        _r_res = Path(root).expanduser().resolve()
+        if not any(os.path.lexists(p / '.git') for p in (_r_res, *_r_res.parents)):
+            return None
         top_proc = subprocess.run(
             ['git', '--no-optional-locks', '-c', 'core.quotepath=false', '-C', str(root), 'rev-parse', '--show-toplevel'],
             env=_clean_git_env(), capture_output=True, text=True,
@@ -564,7 +567,13 @@ def _check_read_obligation(tgt, ob_line_range, required_clients, delivered_recor
         rc_low = rc_raw.lower()
         rc_norm = _normalize_client_token(rc_raw)
         if ':' in rc_low:
-            matched = [r for r in cand_records if str(r.get('engine') or '').strip().lower() == rc_low]
+            rc_pfx, rc_sfx = rc_low.split(':', 1)
+            norm_pfx = _normalize_client_token(rc_pfx)
+            matched = [
+                r for r in cand_records
+                if str(r.get('engine') or '').strip().lower() in (rc_low, f'{norm_pfx}:{rc_sfx}')
+                or (rc_sfx.startswith('@') and r.get('client') == norm_pfx)
+            ]
         else:
             matched = [r for r in cand_records if r.get('client') == rc_norm]
         if not matched:
@@ -1221,22 +1230,25 @@ def build_reconciliation_report(
                     executed_rows = [row for row in stream_rows if row['verification_executed']]
                     executed = bool(executed_rows) or bool(isinstance(payload, dict) and payload.get('verification_executed'))
                     top_scope_ok = not _entry_host_unverified(payload) and not (isinstance(payload, dict) and payload.get('scope_violations'))
+                    wt_uncommitted = isinstance(payload, dict) and payload.get('isolated_worktree_committed') is False
+                    last_gate_row = stream_rows[-1] if stream_rows else None
                     passed = bool(
                         executed
                         and top_scope_ok
+                        and not wt_uncommitted
                         and (
                             gate_final_ok
                             or (
-                                executed_rows
-                                and _row_test_passed(executed_rows[-1])
-                                and executed_rows[-1]['succeeded']
+                                last_gate_row is not None
+                                and _row_test_passed(last_gate_row)
+                                and last_gate_row['succeeded']
                             )
                         )
                     )
                     if passed:
                         st_label, detail = '已满足', '受管验收命令已运行且退出码为 0 且范围核验通过'
-                        if isinstance(payload, dict) and payload.get('isolated_worktree_committed') is False:
-                            detail += '（注意：隔离工作树未交付宿主）'
+                    elif executed and wt_uncommitted:
+                        st_label, detail = '缺凭据', '隔离工作树未成功提交回宿主工作区（isolated_worktree_committed=false）'
                     elif executed:
                         st_label, detail = '已失败', '受管验收命令退出码非零、触发验收越界或范围核验未通过'
                     else:
@@ -1314,12 +1326,14 @@ def build_reconciliation_report(
 
     # 派单自动派生核验项（越界写、测试失败、流失败、快照未核验）
     derived_alerts = []
-    if changes_status == 'partial_unverified':
+    if changes_status == 'partial_unverified' or (changes_status == 'unknown' and payload_scope_unverified):
+        residual_list = list(payload.get('host_residual_changes') or ()) if isinstance(payload, dict) else []
+        res_note = f"；疑似残留路径：{', '.join(residual_list[:8])}" if residual_list else ''
         derived_alerts.append({
             'severity': 'red',
             'kind': 'scope_unverified',
-            'target': 'batch_streams',
-            'detail': '批处理存在部分流工作区快照核验失败（scope_verified=false），实改清单不完整',
+            'target': 'worktree_rollback' if (isinstance(payload, dict) and payload.get('rollback_ok') is False) else 'batch_streams',
+            'detail': f'工作区快照或隔离回滚处于未核验状态（scope_verified=false），宿主实改清单不完整{res_note}',
         })
     if isinstance(payload, dict):
         violations = list(payload.get('scope_violations') or [])

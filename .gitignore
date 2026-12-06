@@ -3,10 +3,22 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Unit test / coverage reports
+# Unit test / static analysis / coverage reports
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
+
+# Lean 4 build & staging artifacts / cloud handoff inbox / lock probes
+*.olean
+*.ilean
+.cae_ref_inputs/
+_gemini_handoff/
+.tmp.driveupload/
+.tmp.drivedownload/
+.integration-evidence/
+diag-lock-*/
 
 # Runtime hook logs & state (if fallback local directories are generated)
 template/user-guard/hooks/state/

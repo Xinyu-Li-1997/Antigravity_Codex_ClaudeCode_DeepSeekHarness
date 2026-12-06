@@ -240,7 +240,7 @@ def _reconcile_agy_controls(transcript_path: Path, state: Dict[str, Any], steps:
     for index, (kind, content) in sorted(events.items()):
         if kind == "user":
             cleaned = user_words.clean_user_content(content)
-            text_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+            text_hash = hashlib.sha256(cleaned.encode("utf-8", errors="replace")).hexdigest()[:16]
             if index >= state["latestUserStepIndex"]:
                 preview = cleaned if len(cleaned) <= 4000 else cleaned[:2500] + "\n...\n" + cleaned[-1500:]
                 state.update(latestUserStepIndex=index, latestUserInputPreview=preview,
@@ -1419,7 +1419,7 @@ def _build_archive_coverage(
         occ = occ_counts.get((step_idx, kind), 0)
         occ_counts[(step_idx, kind)] = occ + 1
         body = "\n".join(str(w.get("content") or "").splitlines()).strip()
-        sha = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+        sha = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16]
         records.append(
             {
                 "id": f"{step_idx}:{kind}:{occ}",
@@ -1541,7 +1541,7 @@ def _records_from_archive_chain(
                 "id": f"{step_idx}:{kind}:{occ}",
                 "step": step_idx,
                 "kind": kind,
-                "sha": hashlib.sha256(body.encode("utf-8")).hexdigest()[:16],
+                "sha": hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16],
                 "complete": complete,
                 "verified": bool(body) and verified_tag,
             }
@@ -1581,7 +1581,7 @@ def _record_from_archive_segment(
         "id": f"{step_idx}:{kind}:{occ}",
         "step": step_idx,
         "kind": kind,
-        "sha": hashlib.sha256(body.encode("utf-8")).hexdigest()[:16],
+        "sha": hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16],
         "complete": complete,
         "verified": bool(body) and verified_tag,
     }
@@ -2567,7 +2567,7 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
                     archive_status = "已保存部分记录" if issues else "本次可见轨迹中的原话已归档"
                 else:
                     save_error = "归档文件未生成"
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
                 save_error = str(exc)
             if save_error:
                 transient_failure = True

@@ -10,12 +10,12 @@
 | [rules/AGENTS.md](rules/AGENTS.md) | 四客户端共用的全局工程规则唯一模板 `R0–R11`（含 `@client` 条件裁剪块），安装时保留用户自定义尾段与章内自建条目 |
 | [agents/](agents/) | Antigravity 只读代理模板（与 [agents_spec.json](../_shared/agents_spec.json) 同源），禁止修改文件或运行测试 |
 | [hooks/](hooks/) | 三端单入口调度器 `uguard_hook.py`（服务 Antigravity、Codex、Claude Code；DSH 为 `no_lifecycle_hooks`）、四个事件脚本、`user_words.py` 及单向零循环依赖的 `_lib/`（唯一底层原语单源 `uguard_core.py`、`transcript_adapter.py`、`hook_io.py`、`process_guard.py`、`fs_safety.py`、`shell_lex.py`、`adaptive_policy.py`） |
-| [skills/cae-harness/](skills/cae-harness/) | 真 Python 包化的跨端无头调度与离线核验技能（零 `exec()`，`_harness/` 13 个子模块含隔离工作树与跨工作区 `--ref-files` 暂存），内置动态配置 [fleet_profile.json](skills/cae-harness/fleet_profile.json)（叠加不进 Git 且同步保留的同级 `fleet_profile.local.json`） |
+| [skills/cae-harness/](skills/cae-harness/) | 真 Python 包化的跨端无头调度、旁路可观测性与离线核验技能（零 `exec()`，`_harness/` 各功能子模块含隔离工作树与跨工作区 `--ref-files` 暂存），内置动态配置 [fleet_profile.json](skills/cae-harness/fleet_profile.json)（叠加不进 Git 且同步保留的同级 `fleet_profile.local.json`） |
 | [skills/cae-writing/](skills/cae-writing/) | 按需加载的学术写作与改稿技能，按体裁提供论文、专著、报告与审稿回复指南（零常驻钩子） |
 | [skills/cae-axioms/](skills/cae-axioms/) | 仅在点名时加载的公理审查技能，包含四层条款级单向公理分册、双档硬公理状态机、零 Mathlib 纯核 Lean 4 校验与净室 `packet_replay` 协议（零常驻钩子） |
 | [skills/fleet-evolve/](skills/fleet-evolve/) | 仅留上游配置仓库使用的工具链评估、四端协议探针消费、提案审批与双平台同步规程（不向宿主目录分发） |
 
-共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)。安装器在镜像同步时一并将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/`、四端 `skills/cae-harness/scripts/_harness/uguard_core.py`、四端 `skills/cae-axioms/scripts/_axiom_lib/uguard_core.py` 及启用本地路由时的 `~/.claude/router/uguard_core.py`。
+共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)，云端 Gemini 五项技能同源覆盖层位于 [template/cloud-gemini](../cloud-gemini/)。安装器在镜像同步时一并将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/`、四端 `skills/cae-harness/scripts/_harness/uguard_core.py`、四端 `skills/cae-axioms/scripts/_axiom_lib/uguard_core.py` 及启用本地路由时的 `~/.claude/router/uguard_core.py`。
 
 ## 本地静态校验
 
@@ -32,7 +32,7 @@ python -B -X utf8 install.py --dry-run --yes
 ## 延伸阅读
 
 - 安装与入门总览：[仓库总说明](../../README.md)
-- 日常协作流程、参考文件暂存与隔离工作树：[日常工作流指南](../../docs/workflow-guide.md)
+- 本机协作流程与云端接力流程：[日常工作流指南](../../docs/workflow-guide.md) · [云端 Gemini 接力指南](../../docs/cloud-gemini-relay.md)
 - 底层原语、真包架构、单入口钩子、安装计划与精确卸载：[架构设计与钩子说明](../../docs/architecture-and-hooks.md)
-- 完整脚本参数与确认票据契约：[cae-harness 技能规程](skills/cae-harness/SKILL.md)
+- 完整脚本参数与确认单字段约定：[cae-harness 技能规程](skills/cae-harness/SKILL.md)
 - 按需学术写作与公理审查技能：[cae-writing 写作规范](skills/cae-writing/SKILL.md) · [cae-axioms 公理与状态机](skills/cae-axioms/SKILL.md)

@@ -27,7 +27,7 @@ description: >
 | 按回执增量追问 | `followup --receipt <文件>` | 续接原无头会话 `provider_session_id`，自动继承原 `kind`、`file_line_ranges`、`planned_files`、`ref_files` 与隔离边界。 |
 | 读前尺寸评估与分片 | `read-plan --target <目录>` | 离线按安全预算与内联字节双维度评估体积，切分超大文件连续行段并输出保守波次与可选 `--emit-spec`。 |
 | 跨端分片汇总核对 | `cross-check --receipt <回执>` | 离线核对计划分母覆盖矩阵、共同盲区、多端分歧、跨片边与 R6 待回源行号清单。 |
-| 确定性机械对账 | `reconcile --target <目录>` | 离线核对已改与未改文件、强显式依赖、行段并集与客户端义务结算，消费批次 `delivery_outcome` 并输出对账表。 |
+| 确定性变更核对 | `reconcile --target <目录>` | 离线核对已改与未改文件、强显式依赖、行段并集与客户端义务结算，消费批次 `delivery_outcome` 并输出变更核对表。 |
 | 省额度快检 | 按实际工作选择 `--kind` | 用 `--engine role:fast`；不存在 `--kind fast`。 |
 | 观察已启动的任务 | `status`、`trace`、`wait` | 各命令接受 `--run-id`。轨迹用 `--stream` 选流，`--offset` 接收前页字节游标。等待支持 `--mode any` 和 `--mode all`。 |
 | 核对当前宿主的人工硬锁 | `human-locks` | 默认仅查看。总控核对新策略后可传 `--sync-generation` 更新本会话观察记录。 |
@@ -35,10 +35,10 @@ description: >
 五个槽位的候选、声明窗口与推荐挡位读取 [fleet_profile.json](fleet_profile.json)（叠加不进 Git 且同步保留的同级 `fleet_profile.local.json`），默认跳过自动委派 `ultra`。常规协作按五条原则编排：
 
 1. **常规编码与异构验收**：成块编码与 `gate` 门禁走 `role:code`（Antigravity 内部 `native_swarm` 用 `swarm_worker_model_family`），审查与正向推导走跨端或审慎槽位；主会话用高吞吐编码系列统筹时，后台验收流自动切至低幻觉审慎系列。
-2. **重大方案防锚定双出**：面对重大架构、物理建模或软件结构抉择，优先用 `batch` 或 `--isolation clean_room` 仅传入用户原话与必要背景（不附主控草稿与倾向）独立盲出双方案，再由主会话逐条核验整合交用户决定。
+2. **重大方案无倾向独立双出**：面对重大架构、物理建模或软件结构抉择，优先用 `batch` 或 `--isolation clean_room` 仅传入用户原话与必要背景（不附主控草稿与倾向）独立盲出双方案，再由主会话逐条核验整合交用户决定。
 3. **无单测推导正反双流**：缺乏现成单元测试时，编排“审慎模型正向推导 + 高算力模型对照初稿排查反例与奇点边界”双流。单端自动异构双路 `audit` 当前适用于具备 `deep_families` 与 `code_families` 双系列的 `agy` 后端，其余单端双审需显式指定双模型或跨端组合。
 4. **审查分级、风险分层挡位与轮次收敛**：审查发现区分阻断级（`critical` 或 `high` 且写清触发或复现链路的实质缺陷）与建议级（`medium` 或 `low` 仅作参考，不借极端假想反复退回）；`role:review` 常规任务按配置挡位运行，命中物理守恒、离散算子、边界条件、并发死锁或权限越界等关键词时自动升至 `max` 挡；门禁按 `default_gate_max_rounds` 封顶，超限交用户裁定。
-5. **方向争议按需净室两步盲审**：仅在架构或路线存在实质分歧时按需启用，不挂入日常常驻流程。首步经兼容后端以 `--isolation clean_room` 仅传入用户原话、原始问题与外生约束盲推最小原语与反例；次步再回仓库核验现役契约、守恒基线与调用方，汇总转述保留审查但书与限定条件。
+5. **方向争议按需净室两步盲审**：仅在架构或路线存在实质分歧时按需启用，不挂入日常常驻流程。首步经兼容后端以 `--isolation clean_room` 仅传入用户原话、原始问题与外生约束盲推最小原语与反例；次步再回仓库核验现行接口约定、守恒基线与调用方，汇总转述保留审查但书与限定条件。
 
 ## 持久化会话、参考文件、隔离工作树与超时抢救
 
@@ -59,7 +59,7 @@ description: >
 
 获批后以 `plan --approve-ticket` 登记，其中 `--override-json` 对外部无头仅可微调 `engine`、`tier` 或 `timeout`，对原生通道仅可微调 `tier` 或 `timeout`（禁止微调 `engine`）；规划阶段可选 `--obligations-file` 附带显式义务清单随票据落盘。路线变更导致票据确已失效时，经用户授权并核实票据号与当前终态后，可用 `plan --cancel-ticket <票据标识>` 取消为 `CANCELLED`（已批准须加 `--force`，强制冻结阶段拒绝此类变更）。执行绑定 `--ticket` 时还会校验 `--write-scope`（须为获批范围子集）与 `--verify-cmd` 一致性。`batch` 按整数 `wave` 升序运行 `cae_harness_headless` 多流：前波次同目录可写流失败默认阻断后续波次为 `upstream_wave_failed`（仅 `run_on_upstream_failure: true` 只读流放行），`kind=gate` 支持 `max_rounds` 多轮返修。批次回执区分运行状态与交付结果，输出确定性归约字段 `delivery_outcome`（`ok`/`partial`/`failed`）、`succeeded_count`、`failed_count`、`total_headless_streams`、`blocked_count` 与 `all_failed`。
 
-重负载完工硬触发生成机械对账表落盘至 `<plan_dir>/reconcile/<run_id>_reconcile.md`（不污染业务仓库），优先消费批次 `delivery_outcome` 并严验 `gate` 终态与宿主回写状态，回执仅附精简 `reconciliation` 摘要与 `chat_line` 链接。压缩恢复、交接门禁与完工回执核验由 `uguard_hook.py` 统一在三端守卫，对外部无头账单按 `run_id` 硬核验回执与 `reconcile_file` 链接；单流回复省略默认流号 `S1` 时须匹配具体模型名，仅在未记录具体模型名时可用任务状态词替代。DSH 侧依托原生文件沙箱与外部快照，主会话仍须逐路复核状态、Token 明细与汇总算术。
+重负载完工硬触发生成变更核对表落盘至 `<plan_dir>/reconcile/<run_id>_reconcile.md`（不污染业务仓库），优先消费批次 `delivery_outcome` 并严验 `gate` 终态与宿主回写状态，回执仅附精简 `reconciliation` 摘要与 `chat_line` 链接。压缩恢复、交接门禁与完工回执核验由 `uguard_hook.py` 统一在三端守卫，对外部无头账单按 `run_id` 硬核验回执与 `reconcile_file` 链接；单流回复省略默认流号 `S1` 时须匹配具体模型名，仅在未记录具体模型名时可用任务状态词替代。DSH 侧依托原生文件沙箱与外部快照，主会话仍须逐路复核状态、Token 明细与汇总算术。
 
 ## 命令示例
 
@@ -119,4 +119,4 @@ python -B -X utf8 "$HARNESS" plan --cancel-ticket "<已批准作废票据标识>
 | `hooks_only` | 保留底层凭据与安全钩子，剥离全局规则与技能 | 仅 `codex`、`claude` 支持；`agy` 与 `dsh` 显式报错 |
 | `clean_room` | 等同 `--clean-room`：仅保留凭据，剥离全局规则、钩子、技能及项目自动说明 | 仅 `codex`、`claude`、`dsh` 支持且仅限只读；单装 `agy` 不支持此级别 |
 
-审查任务禁止改文件或跑构建测试，前后以文件快照核验零改动（声明只读暂存区时缺失 `staged_scope` 按 `scope_verified=false` 严格拒收）。`check-grounding --strict` 从源码和配置构建词法与字节容量锚点，自动采样大文件并跳过工具链与归档目录。主会话采纳后台建议前须亲自打开原文件核对精确行号；验收严禁放宽容差、守恒或收敛阶判据，严禁删改断言或将局部补测冒充全套通过。
+审查任务禁止改文件或跑构建测试，前后以文件快照核验零改动（声明只读暂存区时缺失 `staged_scope` 按 `scope_verified=false` 严格拒收）。`check-grounding --strict` 从源码和配置构建词法与字节容量基准，自动采样大文件并跳过工具链与归档目录。主会话采纳后台建议前须亲自打开原文件核对精确行号；验收严禁放宽容差、守恒或收敛阶判据，严禁删改断言或将局部补测冒充全套通过。

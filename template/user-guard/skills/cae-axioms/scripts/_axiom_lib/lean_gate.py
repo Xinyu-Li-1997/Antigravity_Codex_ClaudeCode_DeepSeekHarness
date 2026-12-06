@@ -48,7 +48,10 @@ def _strip_lean_comments_and_strings(source: str) -> str:
     n = len(source)
     block_depth = 0
     interp_stack: List[int] = []  # 栈顶 0 表示插值字面量段，>=1 表示 {...} 内嵌表达式花括号嵌套深度
+    just_closed_char_lit = False
     while idx < n:
+        prev_was_char_lit = just_closed_char_lit
+        just_closed_char_lit = False
         ch = source[idx]
         nxt = source[idx + 1] if idx + 1 < n else ""
         if block_depth > 0:
@@ -99,7 +102,7 @@ def _strip_lean_comments_and_strings(source: str) -> str:
         # Lean 4 原始字符串 r#*"..."#*（内部不解析反斜杠转义；未闭合则 fail-closed 保留后续代码）
         if ch == "r":
             prev_ch = source[idx - 1] if idx > 0 else ""
-            if not (prev_ch.isalnum() or prev_ch in ("_", "'")):
+            if prev_was_char_lit or not (prev_ch.isalnum() or prev_ch in ("_", "'")):
                 j = idx + 1
                 while j < n and source[j] == "#":
                     j += 1
@@ -116,10 +119,10 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                     out.append(" " * (j + 1 - idx))
                     idx = j + 1
                     continue
-        # Lean 4 插值字符串 <ident>!"..."（保留 {...} 内嵌代码，防止 s!"{by native_decide}" 绕过静态预检）
+        # Lean 4 插值字符串 <ident>!"..."（保留 {...} 内嵌代码，且排除紧邻闭合字符字面量 'a'!"{" 的前缀取反场景）
         if ch == "!" and nxt == '"':
             prev_ch = source[idx - 1] if idx > 0 else ""
-            if prev_ch.isalnum() or prev_ch in ("_", "'"):
+            if not prev_was_char_lit and (prev_ch.isalnum() or prev_ch in ("_", "'")):
                 interp_stack.append(0)
                 out.append("  ")
                 idx += 2
@@ -144,10 +147,10 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                 out.append(" ")
                 idx += 1
             continue
-        # Lean 4 字符字面量：区分标识符撇号后缀（前驱为字母/数字/_/'）与真实字符字面量 'c' / '\...'
+        # Lean 4 字符字面量：区分标识符撇号后缀与真实字符字面量（含紧邻闭合字符字面量后的 'a''"' 场景）
         if ch == "'":
             prev_ch = source[idx - 1] if idx > 0 else ""
-            if not (prev_ch.isalnum() or prev_ch in ("_", "'")):
+            if prev_was_char_lit or not (prev_ch.isalnum() or prev_ch in ("_", "'")):
                 j = idx + 1
                 if j < n and source[j] == "\\":
                     j += 1
@@ -162,6 +165,7 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                 if j < n and source[j] == "'":
                     out.append(" " * (j - idx + 1))
                     idx = j + 1
+                    just_closed_char_lit = True
                     continue
         if interp_stack:
             if ch == "{":
@@ -195,10 +199,62 @@ _NONEMPTY_FORBIDDEN_TOP_OPS = (
     ",",
 )
 
-_NONEMPTY_FORBIDDEN_TOP_WORDS = frozenset({"fun", "forall", "Sum", "Option", "List", "Or", "Not"})
+_NONEMPTY_FORBIDDEN_TOP_WORDS = frozenset({
+    "fun", "forall", "Sum", "Option", "List", "Or", "Not", "Empty", "PEmpty", "False", "Unit", "PUnit",
+})
+_NONEMPTY_VACUOUS_ARG_WORDS = frozenset({"Empty", "PEmpty", "False"})
+_VACUOUS_PROP_ARG_RE = re.compile(
+    r"(?:\bNot\s+True\b|¬\s*True\b|(?:->|→)\s*False\b"
+    r"|\b(?:true\s*=\s*false|false\s*=\s*true|True\s*=\s*False|False\s*=\s*True)\b"
+    r"|\b([A-Za-z0-9_']+)\s*(?:≠|!=)\s*\1\b)"
+)
 
 
-def _match_strict_nonempty_type(type_expr: str, target_name: str) -> bool:
+def _has_vacuous_prop_subexpr(arg_text: str) -> bool:
+    if _VACUOUS_PROP_ARG_RE.search(arg_text):
+        return True
+    for m_num_eq in re.finditer(r"(?<![A-Za-z0-9_'])(\d+)\s*=\s*(\d+)(?![A-Za-z0-9_'])", arg_text):
+        if int(m_num_eq.group(1)) != int(m_num_eq.group(2)):
+            return True
+    return False
+
+
+def _collect_vacuous_local_aliases(decl_blocks: List[str]) -> Set[str]:
+    """扫描同模块 abbrev/def 声明，传递识别指向 Empty/PEmpty/False 或矛盾命题（如 0 = 1、Not True）的局部别名。"""
+    alias_defs: Dict[str, str] = {}
+    decl_re = re.compile(
+        r"^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+|noncomputable\s+)*(?:abbrev|def)\s+([A-Za-z_][A-Za-z0-9_']*)\b(.*)$",
+        re.S,
+    )
+    for blk in decl_blocks:
+        if ":=" not in blk:
+            continue
+        m = decl_re.match(blk)
+        if not m:
+            continue
+        name = m.group(1)
+        rhs = blk.split(":=", 1)[1]
+        alias_defs[name] = rhs
+    vacuous: Set[str] = set(_NONEMPTY_VACUOUS_ARG_WORDS)
+    changed = True
+    while changed:
+        changed = False
+        for name, rhs in alias_defs.items():
+            if name in vacuous:
+                continue
+            rhs_words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_']*", rhs))
+            if (rhs_words & vacuous) or _has_vacuous_prop_subexpr(rhs):
+                vacuous.add(name)
+                changed = True
+    return vacuous - _NONEMPTY_VACUOUS_ARG_WORDS
+
+
+def _match_strict_nonempty_type(
+    type_expr: str,
+    target_name: str,
+    *,
+    vacuous_aliases: Optional[Set[str]] = None,
+) -> bool:
     """严格匹配无外层联结词且括号顶层无函数箭头/析取包装的 Nonempty S 或 Nonempty (S args...)。"""
     norm = re.sub(r"\s+", " ", type_expr).strip()
     if norm == f"Nonempty {target_name}":
@@ -237,10 +293,22 @@ def _match_strict_nonempty_type(type_expr: str, target_name: str) -> bool:
     top_words = re.findall(r"[A-Za-z_][A-Za-z0-9_']*", top_segment)
     if any(w in _NONEMPTY_FORBIDDEN_TOP_WORDS for w in top_words):
         return False
+    arg_tail = norm[after_name_idx:]
+    forbidden_arg_words = _NONEMPTY_VACUOUS_ARG_WORDS | (vacuous_aliases or set())
+    all_arg_words = re.findall(r"[A-Za-z_][A-Za-z0-9_']*", arg_tail)
+    if any(w in forbidden_arg_words for w in all_arg_words):
+        return False
+    if _has_vacuous_prop_subexpr(arg_tail):
+        return False
     return True
 
 
-def _find_strict_nonempty_witness(decl_blocks: List[str], target_name: str) -> Optional[str]:
+def _find_strict_nonempty_witness(
+    decl_blocks: List[str],
+    target_name: str,
+    *,
+    vacuous_aliases: Optional[Set[str]] = None,
+) -> Optional[str]:
     """要求存在零前提绑定器的 theorem/example，其整个返回类型严格为 Nonempty target_name / Nonempty (target_name ...)。"""
     header_re = re.compile(
         r"^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+)?(?:theorem\s+([A-Za-z_][A-Za-z0-9_']*)|example)\s*:(.*)$",
@@ -255,7 +323,7 @@ def _find_strict_nonempty_witness(decl_blocks: List[str], target_name: str) -> O
             continue
         thm_name = m.group(1) or "example"
         type_expr = m.group(2)
-        if _match_strict_nonempty_type(type_expr, target_name):
+        if _match_strict_nonempty_type(type_expr, target_name, vacuous_aliases=vacuous_aliases):
             return thm_name
     return None
 
@@ -1313,8 +1381,8 @@ def audit_lean_suite(
         raise GateError("LEAN_DIR_MISSING", f"Lean 目录不存在: {root}")
     is_default_dir = (lean_dir is None) or (root.resolve() == _default_lean_dir().resolve())
     all_lean_files = sorted(p for p in root.glob("*.lean") if _is_link_or_reparse(p) or p.is_file())
-    if is_default_dir and prof == "core":
-        allowed_mods = set(PROFILE_LEAN_MODULES["core"])
+    if is_default_dir and prof in PROFILE_LEAN_MODULES:
+        allowed_mods = set(PROFILE_LEAN_MODULES[prof])
         lean_files = [p for p in all_lean_files if p.stem in allowed_mods]
     else:
         lean_files = all_lean_files
@@ -1452,9 +1520,10 @@ def audit_lean_suite(
                 cleaned,
             )
 
+            vacuous_aliases = _collect_vacuous_local_aliases(decl_blocks)
             witness_hits: List[str] = []
             for sname in structs:
-                hit = _find_strict_nonempty_witness(decl_blocks, sname)
+                hit = _find_strict_nonempty_witness(decl_blocks, sname, vacuous_aliases=vacuous_aliases)
                 if hit:
                     witness_hits.append(f"{sname}:{hit}")
                 else:
@@ -1473,7 +1542,7 @@ def audit_lean_suite(
                         "code": "EMPTY_INDUCTIVE_TYPE",
                         "detail": f"归纳类型 {iname} 不含任何构造子，存在空类型退化风险",
                     })
-                hit = _find_strict_nonempty_witness(decl_blocks, iname)
+                hit = _find_strict_nonempty_witness(decl_blocks, iname, vacuous_aliases=vacuous_aliases)
                 if hit:
                     witness_hits.append(f"{iname}:{hit}")
                 else:

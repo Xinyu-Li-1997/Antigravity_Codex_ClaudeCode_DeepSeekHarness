@@ -997,6 +997,7 @@ def render_pending_workflow_block(ticket, for_handoff=False) -> str:
 
 
 atomic_write_text = _fs_safety.atomic_write_text
+sanitize_surrogates = _fs_safety.sanitize_surrogates
 
 
 def atomic_write_json(target_path: Path, data: Dict[str, Any]) -> None:
@@ -1407,7 +1408,7 @@ class _HarnessArchiveCollector:
             body = "模型：" + "、".join(models) + "\n" + body
         if receipt:
             body += "\n回执：" + str(receipt)
-        fingerprint = hashlib.sha256((meta["command"] + str(receipt) + body).encode("utf-8")).hexdigest()
+        fingerprint = hashlib.sha256(sanitize_surrogates(meta["command"] + str(receipt) + body).encode("utf-8")).hexdigest()
         if fingerprint in self.seen:
             return
         self.seen.add(fingerprint)
@@ -2900,7 +2901,7 @@ def extract_codex_session_words(
                         if item_type == "message" and item_obj.get("role") == "assistant":
                             asst_txt = _clean_assistant_reply_text(_codex_output_to_text(item_obj.get("content")))
                             if _is_substantive_assistant_reply(asst_txt, has_tools=False):
-                                asst_sig = (step_no, hashlib.sha256(asst_txt.encode("utf-8")).hexdigest()[:24])
+                                asst_sig = (step_no, hashlib.sha256(sanitize_surrogates(asst_txt).encode("utf-8")).hexdigest()[:24])
                                 if asst_sig not in seen_codex_assistant_keys:
                                     seen_codex_assistant_keys.add(asst_sig)
                                     raw_codex_assistant.append(
@@ -2955,7 +2956,7 @@ def extract_codex_session_words(
                                     main_segment_keys,
                                 )
                                 for sub_aid, sub_label, sub_log, sub_body in completed_items:
-                                    body_hash = hashlib.sha256(sub_body.encode("utf-8")).hexdigest()[:24]
+                                    body_hash = hashlib.sha256(sanitize_surrogates(sub_body).encode("utf-8")).hexdigest()[:24]
                                     dedup_key = (call_id, sub_aid, body_hash)
                                     if dedup_key in seen_subagent_keys:
                                         continue
@@ -3104,7 +3105,7 @@ def _validate_publication_manifest(
 
 def _write_publication_intent(intent_path: Path, manifest: Dict[str, Any]) -> None:
     """在写新正文前落盘预写发布意图（走底层 atomic_write_bytes，避免干扰清单写入原子性）。"""
-    payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    payload = sanitize_surrogates(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     _fs_safety.atomic_write_bytes(intent_path, payload, link_check=_is_reparse_or_link)
 
 
@@ -3197,13 +3198,13 @@ def _body_matches_words_prefix(
         rendered_no_sub = format_user_words_markdown(
             sid, prefix_words, None, subagent_returns=None, policy=policy
         )
-        if hashlib.sha256(rendered_no_sub.encode("utf-8")).hexdigest() == body_sha:
+        if hashlib.sha256(sanitize_surrogates(rendered_no_sub).encode("utf-8")).hexdigest() == body_sha:
             return True
         if subagent_returns:
             rendered_with_sub = format_user_words_markdown(
                 sid, prefix_words, None, subagent_returns=subagent_returns, policy=policy
             )
-            if hashlib.sha256(rendered_with_sub.encode("utf-8")).hexdigest() == body_sha:
+            if hashlib.sha256(sanitize_surrogates(rendered_with_sub).encode("utf-8")).hexdigest() == body_sha:
                 return True
         if stripped_body is not None and rendered_no_sub == stripped_body:
             return True
@@ -3420,9 +3421,9 @@ def _publish_verified_archive_locked(
         complete = False
         issues.append(missing_prefix_msg + "、".join(missing))
 
-    md_text = format_user_words_markdown(
+    md_text = sanitize_surrogates(format_user_words_markdown(
         sid, words, issues, subagent_returns=subagent_returns, policy=policy
-    )
+    ))
     md_sha = hashlib.sha256(md_text.encode("utf-8")).hexdigest()
     body_sha = previous.get("body_sha256")
     legacy_mismatch = bool(previous.get("legacy_hash_mismatch"))
@@ -3550,7 +3551,7 @@ def _publish_verified_archive_locked(
                 atomic_write_text(md_path, md_text)
             atomic_write_json(meta_path, manifest)
             _clear_publication_intent(intent_path)
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             complete = False
             issues.append(f"归档发布中断（{exc}）")
         saved = _read_codex_publication(md_path, meta_path, sid, archive_format)

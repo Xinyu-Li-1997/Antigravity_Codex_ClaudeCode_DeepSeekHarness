@@ -80,9 +80,9 @@ class TestCaeAxiomsOffline(unittest.TestCase):
         skill_text = (AXIOMS_DIR / "SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(skill_text.startswith("---\nname: cae-axioms"))
         for ref_name in (
-            "layer1-logic-epistemology.md",
-            "layer1_5-math-computation.md",
-            "layer2-domain-audit.md",
+            "layer0-sequent-kernel.md",
+            "layer1-math-computation.md",
+            "layer2e-epistemology-reflexive.md",
             "layer2m-rational-mechanics.md",
             "layer-citations.md",
         ):
@@ -3175,7 +3175,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             # 16g: 四份内置 Lean 骨架全数列入 BUILTIN_META_LEAN_MODULES，且复制至自定义 --lean-dir 仍识别为内置元模块
             self.assertEqual(
                 ax_contract.BUILTIN_META_LEAN_MODULES,
-                frozenset({"LogicCore", "ConvexDirectSum", "GalileanBox", "DissipationGeneric"}),
+                frozenset({"LogicCore", "ConvexDirectSum", "GalileanBox", "DissipationGeneric", "SequentCore", "MathSignatures", "MechanicsSignatures", "EpistemicSignatures"}),
             )
             custom_copy_dir = root / "copied_meta_lean"
             custom_copy_dir.mkdir()
@@ -3481,7 +3481,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
 
             # 17g: 软公理文档契约对齐（SKILL.md 与 layer2-domain-audit.md，方案 3A 单向拓扑与工具命令归位）
             skill_md = (AXIOMS_DIR / "SKILL.md").read_text(encoding="utf-8")
-            layer2_md = (AXIOMS_DIR / "references" / "layer2-domain-audit.md").read_text(encoding="utf-8")
+            layer2_md = (AXIOMS_DIR / "references" / "layer2e-epistemology-reflexive.md").read_text(encoding="utf-8")
             for needle in (
                 "Step 0",
                 "三.5",
@@ -3490,13 +3490,13 @@ class TestCaeAxiomsOffline(unittest.TestCase):
                 "PASSED_ALL_GATES",
                 "CYCLIC_LEAN_IMPORT",
                 "non_reflexive_textual",
-                "frozen (1, 1.5) → evolving (2M, 2)",
+                "frozen (0, 1) -> evolving (2M | 2E) -> project (3)",
             ):
                 self.assertIn(needle, skill_md, f"SKILL.md 缺少 {needle}")
             for needle in ("理性美感", "核验状态标签防伪边界", "独立外部净室复演", "严禁将旧支增量"):
-                self.assertIn(needle, layer2_md, f"layer2-domain-audit.md 缺少 {needle}")
-            self.assertNotIn("verify-replay", layer2_md, "layer2-domain-audit.md 不得包含工具命令")
-            self.assertNotIn("PASSED_ALL_GATES", layer2_md, "layer2-domain-audit.md 不得包含状态机标签命令细则")
+                self.assertIn(needle, layer2_md, f"layer2e-epistemology-reflexive.md 缺少 {needle}")
+            self.assertNotIn("verify-replay", layer2_md, "layer2e-epistemology-reflexive.md 不得包含工具命令")
+            self.assertNotIn("PASSED_ALL_GATES", layer2_md, "layer2e-epistemology-reflexive.md 不得包含状态机标签命令细则")
 
     def test_18_s2_post_fix_blockers_regression(self) -> None:
         """终审阻断项全覆盖回归：旧单续办孙单谱系恢复、子单三类终止冲突、非冲突链防误锁、盲包原判区分与探针失败撤旧证、Lean 三层等价（Init/禁名/点号/Unicode/SCC 桥节点/平局/WSL）与 Step 0 否决边界。"""
@@ -4047,7 +4047,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
 
             # 18e (S2 #5): Step 0 否决逻辑精准化契约校验
             skill_md = (AXIOMS_DIR / "SKILL.md").read_text(encoding="utf-8")
-            layer2_md = (AXIOMS_DIR / "references" / "layer2-domain-audit.md").read_text(encoding="utf-8")
+            layer2_md = (AXIOMS_DIR / "references" / "layer2e-epistemology-reflexive.md").read_text(encoding="utf-8")
             self.assertIn("准许否决新支的条件是新支自身前提（共享根与新增量）推出矛盾", skill_md)
             self.assertIn("新旧两支同时失效", skill_md)
             self.assertIn("严禁将旧支增量", layer2_md)
@@ -5526,7 +5526,7 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             )
             self.assertEqual(lp_bs, ext_ld.resolve() / "sub" / "Foo.lean")
             self.assertEqual(sr_bs, ext_ld.resolve())
-            for bad_rel in (r"\\wsl$\Ubuntu\etc\passwd", r"C:relative\bad.lean", "/etc/passwd"):
+            for bad_rel in ("\\\\" + r"wsl$\Ubuntu\etc\passwd", r"C:relative\bad.lean", "/etc/passwd"):
                 with self.assertRaises(ax_contract.GateError) as ctx_bad:
                     ax_evidence.resolve_lean_source_path(
                         {"lean_source_path": "", "lean_source_locator": "project_rel", "lean_source_rel_path": bad_rel},

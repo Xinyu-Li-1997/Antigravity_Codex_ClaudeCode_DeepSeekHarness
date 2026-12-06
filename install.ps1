@@ -86,7 +86,7 @@ function Quote-WindowsArg {
 # 常规交互模式直接继承控制台标准流（保留无换行提示即时输出并兼容 2>&1 零误判）；只读 JSON 模式重定向标准输出以支持管道捕获。
 $exePath = if ($python) { $python } else { $launcher }
 $fullArgs = @($launcherArgs) + @('-B', '-X', 'utf8', "$PSScriptRoot\install.py") + @($args)
-$captureJsonStdout = (@($args) -contains '--probe-apps') -or (@($args) -contains '--audit-upgrade')
+$captureJsonStdout = [bool](@($args) | Where-Object { $_ -in @('--probe-apps', '--audit-upgrade') -or $_ -like '--verify-handoff*' -or $_ -like '--apply-handoff*' -or $_ -like '--export-cloud-skills*' })
 $installerExitCode = 1
 $proc = [System.Diagnostics.Process]::new()
 try {

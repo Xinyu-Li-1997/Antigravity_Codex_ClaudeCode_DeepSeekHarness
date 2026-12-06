@@ -160,8 +160,10 @@ def _extract_entry_window(entry: Dict[str, Any], has_1m_suffix: bool, has_1m_id:
     if has_1m_suffix:
         for cw_key in ("context_window", "max_context_window", "max_context_tokens"):
             cw = entry.get(cw_key)
-            if _valid_window(cw) and int(cw) >= 1_000_000:
-                return int(cw)
+            if _valid_window(cw):
+                # 若目录明确登记物理上限不足 1M 且模型不具备 1M 变体标记，严禁因后缀虚标放大
+                if int(cw) >= 1_000_000 or not has_1m_id:
+                    return int(cw)
         return 1_000_000
     for cw_key in ("context_window", "max_context_window", "max_context_tokens"):
         cw = entry.get(cw_key)

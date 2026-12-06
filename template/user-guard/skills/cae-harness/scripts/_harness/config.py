@@ -24,6 +24,8 @@ import sys
 import tempfile
 import threading
 import time
+
+_REAL_SLEEP = time.sleep
 import tomllib
 import uuid
 from pathlib import Path
@@ -77,7 +79,7 @@ CATALOG_MAX_AGE_SECONDS = _DEFAULT_CATALOG_MAX_AGE_SECONDS
 
 HIGH_COMPLEXITY_CUES = (
     '守恒', 'conservation', '通量', '通量重构', '黎曼', 'riemann', '雅可比', 'jacobian',
-    '熵稳定', 'entropy stability', 'dgsem', 'weno', '高阶格式', '间断伽辽金', '有限元',
+    '保正', 'positivity-preserving', 'dgsem', 'weno', '高阶格式', '间断伽辽金', '有限元',
     '收敛阶', 'order of convergence', '制造解', '数值稳定性', '边界条件', '特征分解', '特征值',
     '数学公式', '公式推导', '控制方程', '偏微分方程', '本构', '线性化', '牛顿法', 'newton',
     '证明', 'prove', '定理', '引理', '推导', 'derive', '变分',
@@ -397,10 +399,11 @@ class OutputParseError(HarnessError):
 
 def _human_policy():
     core = _uguard.get_uguard_core()
+    reader = getattr(core, 'read_human_locks', None) if core is not None else getattr(_uguard, 'read_human_locks', None)
     try:
-        if core is None or not hasattr(core, 'read_human_locks'):
+        if not callable(reader):
             raise ValueError('人工锁安全原语缺失，请核对安装')
-        return core.read_human_locks()
+        return reader()
     except (OSError, ValueError, RecursionError) as exc:
         raise HarnessError(f'人工锁无法核验：{exc}', 'blocked', human_lock_reason='invalid_policy',
                            preflight_blocked=True) from exc
@@ -410,7 +413,9 @@ def _enforce_human_locks(engine=None, *, writable=False, channel='cae_harness_he
     policy = _human_policy()
     if policy:
         backend = _engine_parts(engine)[0] if engine else None
-        reason = _uguard.get_uguard_core().human_lock_denial(policy, backend, channel, writable, round_number)
+        core = _uguard.get_uguard_core()
+        denial_fn = getattr(core, 'human_lock_denial', None) if core is not None else getattr(_uguard, 'human_lock_denial', None)
+        reason = denial_fn(policy, backend, channel, writable, round_number) if callable(denial_fn) else 'invalid_policy'
         if reason:
             raise HarnessError(f'人工锁已阻断此操作（{reason}）', 'blocked', human_lock_reason=reason,
                                human_lock_generation=policy['generation'], preflight_blocked=True)
@@ -616,11 +621,11 @@ def _find_windows_codex_package_cli():
             for _, win_loc in sorted(locations, reverse=True):
                 try:
                     wsl_loc = Path(_wsl_path(win_loc, windows=False))
-                except HarnessError:
+                    cli = wsl_loc / 'app' / 'resources' / 'codex.exe'
+                    if cli.is_file():
+                        return cli
+                except (HarnessError, OSError):
                     continue
-                cli = wsl_loc / 'app' / 'resources' / 'codex.exe'
-                if cli.is_file():
-                    return cli
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         return None
@@ -644,9 +649,12 @@ def _find_windows_codex_package_cli():
                 if isinstance(loc, str) and loc.strip():
                     locations.append((_parse_codex_package_version(sub_name), loc.strip()))
         for _, location in sorted(locations, reverse=True):
-            cli = Path(location) / 'app' / 'resources' / 'codex.exe'
-            if cli.is_file():
-                return cli
+            try:
+                cli = Path(location) / 'app' / 'resources' / 'codex.exe'
+                if cli.is_file():
+                    return cli
+            except (OSError, ValueError):
+                continue
     except (ImportError, OSError, ValueError):
         pass
     return None
@@ -1570,9 +1578,10 @@ def _safe_state_id(value):
 
 def _protect_human_lock_destination(path):
     core = _uguard.get_uguard_core()
-    if core is None or not hasattr(core, 'human_locks_path'):
+    path_fn = getattr(core, 'human_locks_path', None) if core is not None else getattr(_uguard, 'human_locks_path', None)
+    if not callable(path_fn):
         raise HarnessError('缺少人工锁路径校验原语', 'blocked')
-    directory = core.human_locks_path().parent
+    directory = path_fn().parent
     target = Path(os.path.abspath(path))
     if target.is_relative_to(directory) or directory.is_relative_to(target):
         raise HarnessError('策略目录仅限管理员在代理之外维护', 'blocked', human_lock_reason='protected_policy')
@@ -1668,7 +1677,7 @@ def _rmtree_retry(path, *, ignore_errors=False, retries=5, delay=0.1):
         except OSError as exc:
             last_exc = exc
             if attempt + 1 < retries:
-                time.sleep(delay * (attempt + 1))
+                _REAL_SLEEP(delay * (attempt + 1))
     if os.path.lexists(target):
         with _PENDING_TEMP_LOCK:
             _PENDING_TEMP_DIRS.add(str(target))

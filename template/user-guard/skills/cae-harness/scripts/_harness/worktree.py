@@ -25,10 +25,10 @@ from .config import (
     _clean_git_env,
     _directory_file_lock,
     _enforce_human_locks,
+    _protect_human_lock_destination,
     _headless_tunables,
     _is_link,
     _managed_temp_dir,
-    _protect_human_lock_destination,
     _rmtree_retry,
 )
 
@@ -65,6 +65,10 @@ def _default_worktree_lock_dir() -> Path:
         with contextlib.suppress(OSError):
             os.chmod(cand, 0o700)
     return cand
+
+
+def _is_case_folding_target(root: Path) -> bool:
+    return os.name == 'nt' or root.as_posix().startswith('/mnt/')
 
 
 def _exact_case_exists(root: Path, rel: str) -> bool:
@@ -107,6 +111,9 @@ def detect_git_worktree_info(target_root: Path) -> Optional[Dict[str, Any]]:
     root = Path(target_root).expanduser().resolve()
     if not root.is_dir():
         return None
+    if not (_facade.is_mock_object(subprocess.run) or _facade.is_mock_object(subprocess.Popen)):
+        if not any(os.path.lexists(p / '.git') for p in (root, *root.parents)):
+            return None
     git_env = _clean_git_env()
     try:
         top_proc = subprocess.run(
@@ -389,7 +396,7 @@ def create_isolated_worktree(
     from . import engines as _engines
 
     src_root = Path(root).expanduser().resolve()
-    fold = os.name == 'nt' or src_root.as_posix().startswith('/mnt/')
+    fold = _is_case_folding_target(src_root)
     git_info = detect_git_worktree_info(src_root) if mode == 'git_worktree' else None
     effective_mode = 'git_worktree' if git_info is not None else 'temp_copy'
     parent_dir = str(scratch_parent) if scratch_parent is not None else None
@@ -540,8 +547,34 @@ def commit_isolated_changes(
                 'scope_report': report,
             }
         fold = os.name == 'nt' or wt.src_root.as_posix().startswith('/mnt/')
+        file_only_scopes = {
+            s for s in scopes
+            if '*' not in s and '?' not in s and '[' not in s and not s.endswith('/')
+            and os.path.lexists(wt.src_root / s) and (wt.src_root / s).is_file()
+        }
         candidate_paths = sorted(dict.fromkeys(str(p) for p in allowed_paths if p))
-        bad_paths = [p for p in candidate_paths if scopes and not _engines._scope_matches(p, scopes, fold)]
+        for _cp in candidate_paths:
+            _cp_norm = str(_cp).replace('\\', '/').rstrip('/')
+            if (
+                not _cp_norm
+                or _cp_norm in ('.', '..')
+                or '\0' in _cp_norm
+                or _cp_norm.startswith('/')
+                or ntpath.isabs(_cp_norm)
+                or ntpath.splitdrive(_cp_norm)[0]
+                or '..' in _cp_norm.split('/')
+            ):
+                raise HarnessError(f'隔离工作树变更路径非法或越界: {_cp}', 'scope_violation')
+        bad_paths = [
+            p for p in candidate_paths
+            if scopes and (
+                not _engines._scope_matches(p, scopes, fold)
+                or any(
+                    (p.casefold() if fold else p).startswith((fo.casefold() if fold else fo) + '/')
+                    for fo in file_only_scopes
+                )
+            )
+        ]
         if bad_paths:
             return {
                 'committed': False,
@@ -551,7 +584,8 @@ def commit_isolated_changes(
                     'scope_violations': sorted(set(report.get('scope_violations') or ()) | set(bad_paths)),
                 },
             }
-        changed = candidate_paths
+        net_set = {(str(p).casefold() if fold else str(p)) for p in (report.get('changed_files') or ())}
+        changed = [p for p in candidate_paths if (p.casefold() if fold else p) in net_set]
     if not changed:
         _enforce_human_locks(engine, writable=True, round_number=round_number)
         return {
@@ -562,7 +596,7 @@ def commit_isolated_changes(
 
     src_root = wt.src_root.resolve()
     iso_root = wt.iso_root.resolve()
-    fold = os.name == 'nt' or src_root.as_posix().startswith('/mnt/')
+    fold = _is_case_folding_target(src_root)
 
     def _validate_rel_inside_roots(raw_rel: str) -> Tuple[str, bool, Path, Path]:
         rel_norm = str(raw_rel).replace('\\', '/')
@@ -637,6 +671,42 @@ def commit_isolated_changes(
                 # 优先保留无尾斜杠规范展示键（例如 d 与 d/ 同现时以 d 为展示名）
                 parsed_by_rel[rel] = (raw_rel, rel, iso_path, dst_path, iso_exists)
         parsed_items = list(parsed_by_rel.values())
+        deleting_rels_early = {rel for _, rel, _, _, iso_ex in parsed_items if not iso_ex}
+        if fold:
+            live_by_cf: Dict[str, List[str]] = {}
+            dir_by_cf: Dict[str, set[str]] = {}
+            for snap_k in wt.src_before_snap:
+                base_k = snap_k.rstrip('/')
+                if base_k in deleting_rels_early or (base_k + '/') in deleting_rels_early:
+                    continue
+                if any(base_k.startswith(dr.rstrip('/') + '/') for dr in deleting_rels_early):
+                    continue
+                parts_k = Path(base_k).parts
+                dir_cnt = len(parts_k) if snap_k.endswith('/') else max(0, len(parts_k) - 1)
+                for d_i in range(1, dir_cnt + 1):
+                    dp_str = '/'.join(parts_k[:d_i])
+                    dir_by_cf.setdefault(dp_str.casefold(), set()).add(dp_str)
+            for _, rel, iso_p, _, iso_ex in parsed_items:
+                if iso_ex:
+                    live_by_cf.setdefault(rel.casefold(), []).append(rel)
+                    parts_r = Path(rel).parts
+                    dir_cnt_r = len(parts_r) if (not _is_link(iso_p) and iso_p.is_dir()) else max(0, len(parts_r) - 1)
+                    for d_i in range(1, dir_cnt_r + 1):
+                        dp_str = '/'.join(parts_r[:d_i])
+                        dir_by_cf.setdefault(dp_str.casefold(), set()).add(dp_str)
+            case_collisions = [rels for rels in live_by_cf.values() if len(rels) > 1]
+            dir_collisions = [sorted(dset) for dset in dir_by_cf.values() if len(dset) > 1]
+            if case_collisions or dir_collisions:
+                first_col = case_collisions[0] if case_collisions else dir_collisions[0]
+                all_col = sorted({
+                    *(r for grp in case_collisions for r in grp),
+                    *(d for grp in dir_collisions for d in grp),
+                })
+                raise HarnessError(
+                    f'隔离工作树存在大小写不敏感路径或父目录碰撞，拒绝向目标文件系统回写: {first_col}',
+                    'worktree_commit_conflict',
+                    conflicting_files=all_col,
+                )
         allowed_rel_set = (
             {(r.casefold() if fold else r) for r in parsed_by_rel}
             if allowed_paths is not None
@@ -712,17 +782,21 @@ def commit_isolated_changes(
                 _check_ancestor_file_to_dir(rel)
                 # 若原树目标路径为目录而在隔离树中已替换为文件，逐级预检并安排清空旧目录
                 if dst_exact and dst_path.is_dir():
+                    _ign_cache_dirs = frozenset({'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'})
                     for walk_root, walk_dirs, walk_files in os.walk(dst_path, topdown=False):
                         wr = Path(walk_root)
+                        rel_parts = wr.relative_to(src_root).parts
+                        in_ignored_cache = any(part in _ign_cache_dirs for part in rel_parts)
                         for fname in walk_files:
                             fp = wr / fname
                             frel = fp.relative_to(src_root).as_posix()
                             _check_hardlink(fp, frel)
-                            if allowed_rel_set is not None and (frel.casefold() if fold else frel) not in allowed_rel_set:
-                                conflicts.append(frel)
-                            f_base = wt.src_before_snap.get(frel)
-                            if f_base is None or _snap_for_baseline(frel, f_base) != f_base:
-                                conflicts.append(frel)
+                            if not in_ignored_cache and not fname.endswith(('.pyc', '.pyo')):
+                                if allowed_rel_set is not None and (frel.casefold() if fold else frel) not in allowed_rel_set:
+                                    conflicts.append(frel)
+                                f_base = wt.src_before_snap.get(frel)
+                                if f_base is None or _snap_for_baseline(frel, f_base) != f_base:
+                                    conflicts.append(frel)
                             _add_op('delete', frel, None, 0)
                         for dname in walk_dirs:
                             dp = wr / dname
@@ -800,13 +874,22 @@ def commit_isolated_changes(
 
         def _rollback_touched() -> List[str]:
             rb_errors: List[str] = []
-            # Phase R1: 移除原为 absent 或 dir 但已被写成普通文件的路径
+            # Phase R1: 移除原为 absent 或 dir 但已被写成普通文件的路径（兼容大小写折叠父目录）
             for rel_str in reversed(touched_rels):
                 orig_kind, p, _, _ = backup_map[rel_str]
                 if orig_kind in ('absent', 'dir'):
-                    if os.path.lexists(p) and not _is_link(p) and (not fold or _exact_case_exists(src_root, rel_str)) and p.is_file():
+                    cand_p = p
+                    if fold and os.path.lexists(p) and not _exact_case_exists(src_root, rel_str):
+                        act_r = _find_actual_case_rel(src_root, rel_str)
+                        cand_p = (src_root / act_r) if act_r else p
+                    if os.path.lexists(cand_p) and not _is_link(cand_p) and cand_p.is_file():
                         try:
-                            p.unlink()
+                            if os.name == 'posix' and cand_p.parent.is_dir() and not _is_link(cand_p.parent):
+                                with contextlib.suppress(OSError):
+                                    os.chmod(cand_p.parent, cand_p.parent.stat().st_mode | 0o700)
+                            with contextlib.suppress(OSError):
+                                os.chmod(cand_p, stat.S_IWUSR | stat.S_IRUSR)
+                            cand_p.unlink()
                         except OSError as rb_exc:
                             rb_errors.append(f'unlink {rel_str}: {rb_exc}')
             # Phase R2: 按深度逆序移除原为 absent 或 file 但已被建为目录的路径
@@ -818,32 +901,37 @@ def commit_isolated_changes(
                 _, p, _, _ = backup_map[rel_str]
                 if os.path.lexists(p) and not _is_link(p) and (not fold or _exact_case_exists(src_root, rel_str)) and p.is_dir():
                     try:
+                        if os.name == 'posix' and p.parent.is_dir() and not _is_link(p.parent):
+                            with contextlib.suppress(OSError):
+                                os.chmod(p.parent, p.parent.stat().st_mode | 0o700)
+                        with contextlib.suppress(OSError):
+                            os.chmod(p, 0o700)
                         p.rmdir()
                     except OSError as rb_exc:
                         rb_errors.append(f'rmdir {rel_str}: {rb_exc}')
-            # Phase R3: 按深度正序重建原为 dir 的目录
+            # Phase R3: 按深度正序重建原为 dir 的目录（暂赋可写权限 0o700，确保 R4 可恢复子文件）
             dirs_to_restore = [
                 rel_str for rel_str in touched_rels
                 if backup_map[rel_str][0] == 'dir'
             ]
             for rel_str in sorted(dirs_to_restore, key=lambda r: (r.count('/'), r)):
-                _, p, _, orig_mode = backup_map[rel_str]
+                _, p, _, _ = backup_map[rel_str]
                 if not (os.path.lexists(p) and (not fold or _exact_case_exists(src_root, rel_str))):
                     try:
                         p.mkdir(parents=True, exist_ok=True)
                     except OSError as rb_exc:
                         rb_errors.append(f'mkdir {rel_str}: {rb_exc}')
-                    else:
-                        if os.name == 'posix' and orig_mode:
-                            try:
-                                os.chmod(p, orig_mode)
-                            except OSError as rb_exc:
-                                rb_errors.append(f'chmod {rel_str}: {rb_exc}')
+                if os.name == 'posix' and os.path.lexists(p) and not _is_link(p) and p.is_dir():
+                    with contextlib.suppress(OSError):
+                        os.chmod(p, 0o700)
             # Phase R4: 恢复原为 file 的原文件字节与权限
             for rel_str in reversed(touched_rels):
                 orig_kind, p, orig_bytes, orig_mode = backup_map[rel_str]
                 if orig_kind == 'file' and orig_bytes is not None:
                     try:
+                        if os.name == 'posix' and p.parent.is_dir() and not _is_link(p.parent):
+                            with contextlib.suppress(OSError):
+                                os.chmod(p.parent, p.parent.stat().st_mode | 0o700)
                         _uguard.atomic_write_bytes(
                             p,
                             orig_bytes,
@@ -854,9 +942,63 @@ def commit_isolated_changes(
                         )
                     except OSError as rb_exc:
                         rb_errors.append(f'restore {rel_str}: {rb_exc}')
+            # Phase R5: 在所有子文件恢复完毕后，按深度逆序还原目录原始权限（如 0o555 只读目录）
+            if os.name == 'posix':
+                for rel_str in sorted(dirs_to_restore, key=lambda r: (-r.count('/'), r)):
+                    _, p, _, orig_mode = backup_map[rel_str]
+                    if orig_mode and os.path.lexists(p) and not _is_link(p) and p.is_dir():
+                        try:
+                            os.chmod(p, orig_mode)
+                        except OSError as rb_exc:
+                            rb_errors.append(f'chmod {rel_str}: {rb_exc}')
             return rb_errors
 
-        # 3. 原子回写授权变更路径：先按深度逆序删除待替换/待删除冲突路径，再按浅到深建目录，最后原子写文件
+        # 3. 原子回写授权变更路径：统一维护只读目录临时解锁账本，收尾逆序还原仍存活目录原始权限
+        unlocked_dirs: Dict[str, int] = {}
+        orig_root_mode: Optional[int] = None
+
+        def _unlock_existing_dir(dpath: Path) -> None:
+            nonlocal orig_root_mode
+            if os.name != 'posix' or not os.path.lexists(dpath) or _is_link(dpath) or not dpath.is_dir():
+                return
+            if dpath == src_root:
+                cur_m = stat.S_IMODE(dpath.stat().st_mode)
+                if (cur_m & 0o700) != 0o700:
+                    if orig_root_mode is None:
+                        orig_root_mode = cur_m
+                    with contextlib.suppress(OSError):
+                        os.chmod(dpath, cur_m | 0o700)
+                return
+            if not dpath.is_relative_to(src_root):
+                return
+            d_rel = dpath.relative_to(src_root).as_posix()
+            _capture_backup(d_rel)
+            _mark_touched(d_rel)
+            orig_m = backup_map[d_rel][3]
+            cur_m = stat.S_IMODE(dpath.stat().st_mode)
+            if (cur_m & 0o700) != 0o700:
+                unlocked_dirs.setdefault(d_rel, orig_m or cur_m)
+                with contextlib.suppress(OSError):
+                    os.chmod(dpath, cur_m | 0o700)
+
+        def _prune_empty_readonly_tree(root_dir: Path) -> None:
+            if not os.path.lexists(root_dir) or _is_link(root_dir) or not root_dir.is_dir():
+                return
+            for cur_dp, sub_dirs, _ in os.walk(root_dir, topdown=False):
+                cp = Path(cur_dp)
+                if cp == root_dir or _is_link(cp):
+                    continue
+                if cp.is_relative_to(src_root):
+                    cp_rel = cp.relative_to(src_root).as_posix()
+                    if (iso_root / cp_rel).exists():
+                        continue
+                    _capture_backup(cp_rel)
+                    _mark_touched(cp_rel)
+                    _unlock_existing_dir(cp.parent)
+                    _unlock_existing_dir(cp)
+                    with contextlib.suppress(OSError):
+                        cp.rmdir()
+
         committed: List[str] = []
         _enforce_human_locks(engine, writable=True, round_number=round_number)
         try:
@@ -867,15 +1009,38 @@ def commit_isolated_changes(
                 if op in ('mkdir', 'write'):
                     anc_parts = Path(rel).parts[:-1]
                     for depth in range(1, len(anc_parts) + 1):
-                        _mark_touched('/'.join(anc_parts[:depth]))
+                        anc_rel_d = '/'.join(anc_parts[:depth])
+                        _mark_touched(anc_rel_d)
+                        _unlock_existing_dir(src_root / anc_rel_d)
+                    _unlock_existing_dir(src_root)
                 _mark_touched(rel)
                 if op == 'delete':
                     if os.path.lexists(dst_path) and not _is_link(dst_path):
                         if not fold or _exact_case_exists(src_root, rel):
                             if dst_path.is_file():
+                                _unlock_existing_dir(dst_path.parent)
+                                with contextlib.suppress(OSError):
+                                    os.chmod(dst_path, stat.S_IWUSR | stat.S_IRUSR)
                                 dst_path.unlink()
                                 committed.append(rel)
+                                anc = dst_path.parent
+                                while anc != src_root and anc.is_relative_to(src_root):
+                                    anc_rel = anc.relative_to(src_root).as_posix()
+                                    if (iso_root / anc_rel).exists():
+                                        break
+                                    _capture_backup(anc_rel)
+                                    _mark_touched(anc_rel)
+                                    _unlock_existing_dir(anc.parent)
+                                    _unlock_existing_dir(anc)
+                                    try:
+                                        anc.rmdir()
+                                    except OSError:
+                                        break
+                                    anc = anc.parent
                             elif dst_path.is_dir():
+                                _prune_empty_readonly_tree(dst_path)
+                                _unlock_existing_dir(dst_path.parent)
+                                _unlock_existing_dir(dst_path)
                                 if rel in write_targets:
                                     dst_path.rmdir()
                                     committed.append(rel + '/')
@@ -884,9 +1049,15 @@ def commit_isolated_changes(
                                         dst_path.rmdir()
                                         committed.append(rel + '/')
                 elif op == 'mkdir':
+                    _unlock_existing_dir(dst_path.parent)
                     dst_path.mkdir(parents=True, exist_ok=True)
+                    if os.name == 'posix' and mode and (mode & 0o700) != 0o700:
+                        unlocked_dirs[rel] = mode
+                        with contextlib.suppress(OSError):
+                            os.chmod(dst_path, mode | 0o700)
                     committed.append(rel + '/')
                 elif op == 'write' and data is not None:
+                    _unlock_existing_dir(dst_path.parent)
                     _uguard.atomic_write_bytes(
                         dst_path,
                         data,
@@ -896,6 +1067,13 @@ def commit_isolated_changes(
                         link_check=_is_link,
                     )
                     committed.append(rel)
+            if os.name == 'posix':
+                for d_rel in sorted(unlocked_dirs.keys(), key=lambda r: (-r.count('/'), r)):
+                    d_target = src_root / d_rel
+                    if os.path.lexists(d_target) and not _is_link(d_target) and d_target.is_dir():
+                        os.chmod(d_target, unlocked_dirs[d_rel])
+                if orig_root_mode is not None and os.path.lexists(src_root) and not _is_link(src_root):
+                    os.chmod(src_root, orig_root_mode)
             committed_unique = sorted(dict.fromkeys(committed))
             committed_snapshots = {
                 cp: _snapshot_single_entry(src_root, cp.rstrip('/'))

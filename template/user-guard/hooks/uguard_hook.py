@@ -32,6 +32,7 @@ from _lib.hook_io import (  # noqa: E402
     timeout_fallback_stdout as _timeout_fallback_stdout,
 )
 from _lib.process_guard import install_hook_self_guard  # noqa: E402
+from _lib.uguard_core import sanitize_surrogates as _sanitize_surrogates  # noqa: E402
 import user_words  # noqa: E402
 
 
@@ -152,7 +153,7 @@ def _arm_decision_timeout_fallback(self_guard: Any, decision_resp: Dict[str, Any
     """已形成硬阻断或硬停机决定后，在次级核验前注册墙钟超时兜底 JSON，避免超时丢失既有裁定。"""
     if self_guard is not None and hasattr(self_guard, "set_timeout_stdout"):
         try:
-            encoded = (json.dumps(decision_resp, ensure_ascii=False) + "\n").encode("utf-8")
+            encoded = _sanitize_surrogates(json.dumps(decision_resp, ensure_ascii=False) + "\n").encode("utf-8")
         except (TypeError, ValueError):
             return
         self_guard.set_timeout_stdout(encoded)
@@ -287,7 +288,7 @@ def _emit_hook_response(response: Dict[str, Any], self_guard: Any = None) -> Non
     if self_guard is not None and hasattr(self_guard, "disarm"):
         if not self_guard.disarm():
             return
-    sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+    sys.stdout.write(_sanitize_surrogates(json.dumps(response, ensure_ascii=False) + "\n"))
     sys.stdout.flush()
 
 

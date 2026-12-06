@@ -351,12 +351,24 @@ def _collect_upstream_release_sync(root, git_env):
                 if et_p.returncode == 0 and et_p.stdout.strip():
                     sync['expected_tag_exists'] = True
                     sync['expected_tag_matches_head'] = (et_p.stdout.strip() == head_sha)
+            st_p = subprocess.run(
+                ['git', '-C', str(root), 'status', '--porcelain', '--untracked-files=normal'],
+                env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+            )
+            if st_p.returncode == 0:
+                dirty_lines = [ln.rstrip('\r\n') for ln in st_p.stdout.splitlines() if ln.strip()]
+                sync['worktree_clean'] = len(dirty_lines) == 0
+                sync['dirty_file_count'] = len(dirty_lines)
+                sync['dirty_files'] = dirty_lines[:64]
             if (
                 (expected_tag and not sync['expected_tag_matches_head'])
                 or (isinstance(sync['commits_since_latest_tag'], int) and sync['commits_since_latest_tag'] > 0)
+                or (sync.get('expected_tag_exists') and sync.get('worktree_clean') is False)
             ):
                 sync['needs_release_reminder'] = True
-                if expected_tag and sync['expected_tag_exists'] and not sync['expected_tag_matches_head']:
+                if expected_tag and sync['expected_tag_exists'] and (
+                    not sync['expected_tag_matches_head'] or sync.get('worktree_clean') is False
+                ):
                     sync['needs_version_bump'] = True
                     cnt = sync['commits_since_latest_tag']
                     lead_hint = f'领先 {cnt} 个提交' if isinstance(cnt, int) and cnt > 0 else '已偏离原提交'

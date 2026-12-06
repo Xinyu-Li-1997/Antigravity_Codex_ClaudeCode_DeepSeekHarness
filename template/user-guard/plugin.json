@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "3.3.0",
-  "description": "Engineering rules, session lifecycle hooks, read-only review subagents, headless verification scripts, on-demand academic writing guides, and a four-layer axiom verification machine with optional pure-core Lean 4 kernel checks across Antigravity, Codex, Claude Code, and DeepSeek Harness.",
+  "version": "4.0.0",
+  "description": "Dual-environment engineering rules, single-entry lifecycle hooks, hardened read-only review subagents, cross-client headless verification harness, on-demand academic writing guides, four-layer axiom state machine with optional pure-core Lean 4 kernel checks, and Cloud Gemini Google Drive relay tools across Antigravity, Codex, Claude Code, DeepSeek Harness, and Cloud Gemini.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
     "url": "https://github.com/Xinyu-Li-1997"
@@ -13,7 +13,7 @@
   "license": "Apache-2.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "只读体检本机四客户端配置漂移、Windows 与 WSL2 对齐状态及 ABI 风险",
+    "只读体检本机四客户端配置漂移、Windows 与 WSL2 双侧状态及 ABI 风险",
     "先运行 read-plan 规划分片审查，或按 cae-axioms 执行核心公理审查",
     "全仓运行 check-grounding --strict --doc-hygiene 核查文档事实与卫生"
   ],

@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager
+import errno
 import hashlib
 import json
+import os
 import re
 import subprocess
 import uuid
@@ -49,6 +51,8 @@ _HALT_FAILURE_STATUSES = frozenset({
     "ILL_FORMED_ROOT",
     "UNSAT_ROOT_CONFLICT",
     "UNSAT_CLOSURE_CONFLICT",
+    "OVERREACH_CLOSURE_HOLD",
+    "UNDETERMINED_CLOSURE_HOLD",
     "VV_FAILED",
 })
 
@@ -141,6 +145,17 @@ def _recover_current_halt_failure_status(case_doc: Dict[str, Any]) -> str:
         return "VV_FAILED"
     if cur_state == "HALT_CLOSURE_CONFLICT":
         return "UNSAT_CLOSURE_CONFLICT"
+    if cur_state in {"HOLD_S3", "HOLD_L2"}:
+        hold_rec = records.get(PROFILE_HOLD_STAGE[profile])
+        if isinstance(hold_rec, dict):
+            h_pkind = str(hold_rec.get("primary_issue_kind") or "").strip()
+            h_issues = hold_rec.get("structured_issues") or []
+            if h_pkind == "UNDETERMINED" and h_issues and all(
+                isinstance(it, dict) and str(it.get("kind") or "") == "UNDETERMINED"
+                for it in h_issues
+            ):
+                return "UNDETERMINED_CLOSURE_HOLD"
+        return "OVERREACH_CLOSURE_HOLD"
     if cur_state == "HALT_ROOT_CONFLICT":
         rc_stage = str(case_doc.get("root_conflict_stage") or "").strip()
         cand_stages = ([rc_stage] if rc_stage else []) + [
@@ -196,7 +211,7 @@ def _resolve_root_failure_origin(case_doc: Dict[str, Any]) -> str:
 
     if is_direct_root:
         cur_state = str(case_doc.get("current_state") or "")
-        if cur_state in {"HALT_ROOT_CONFLICT", "HALT_CLOSURE_CONFLICT", "HALT_VV_CONFLICT"}:
+        if cur_state in {"HALT_ROOT_CONFLICT", "HALT_CLOSURE_CONFLICT", "HALT_VV_CONFLICT", "HOLD_S3", "HOLD_L2"}:
             return _recover_current_halt_failure_status(case_doc)
         orig = str(case_doc.get("original_claim_status") or "").strip()
         if orig in _HALT_FAILURE_STATUSES:
@@ -205,6 +220,10 @@ def _resolve_root_failure_origin(case_doc: Dict[str, Any]) -> str:
             return "ILL_FORMED_ROOT"
         if orig.startswith("VV_FAILED"):
             return "VV_FAILED"
+        if orig.startswith("OVERREACH"):
+            return "OVERREACH_CLOSURE_HOLD"
+        if orig.startswith("UNDETERMINED"):
+            return "UNDETERMINED_CLOSURE_HOLD"
         if orig.startswith("UNSAT"):
             return "UNSAT_ROOT_CONFLICT"
         return ""
@@ -247,6 +266,10 @@ def _describe_root_conflict_origin(case_doc: Dict[str, Any]) -> Tuple[str, str]:
         return origin, "在原语义下不良构（ILL_FORMED）"
     if origin == "VV_FAILED":
         return origin, "在原语义下实证确认失败（VV_FAILED）"
+    if origin == "OVERREACH_CLOSURE_HOLD":
+        return origin, "在原语义下超出前提封闭边界越权（OVERREACH）"
+    if origin == "UNDETERMINED_CLOSURE_HOLD":
+        return origin, "在原语义下因封闭判据缺失语义未定（UNDETERMINED）"
     if origin in ("UNSAT_ROOT_CONFLICT", "UNSAT_CLOSURE_CONFLICT"):
         return origin, "在原语义下不可满足（UNSAT）"
     return origin, "在原语义下已于冲突态锁定（具体失败类别见谱系与冲突历史）"
@@ -292,14 +315,14 @@ def _capture_git_baseline(project_root: Path) -> Dict[str, Any]:
     """记录 init 时的基线 Git HEAD、树哈希及本地标签同步态（非 Git 目录优雅留空）。"""
     try:
         head = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
+            ["git", "--no-optional-locks", "rev-parse", "HEAD"],
             cwd=str(project_root),
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=5,
         ).strip()
         tree = subprocess.check_output(
-            ["git", "rev-parse", "HEAD^{tree}"],
+            ["git", "--no-optional-locks", "rev-parse", "HEAD^{tree}"],
             cwd=str(project_root),
             stderr=subprocess.DEVNULL,
             text=True,
@@ -310,7 +333,7 @@ def _capture_git_baseline(project_root: Path) -> Dict[str, Any]:
         commits_since_latest_tag: Optional[int] = None
         try:
             ht_out = subprocess.check_output(
-                ["git", "tag", "--points-at", "HEAD"],
+                ["git", "--no-optional-locks", "tag", "--points-at", "HEAD"],
                 cwd=str(project_root), stderr=subprocess.DEVNULL, text=True, timeout=5,
             )
             head_tags = [ln.strip() for ln in ht_out.splitlines() if ln.strip()]
@@ -318,13 +341,13 @@ def _capture_git_baseline(project_root: Path) -> Dict[str, Any]:
             pass
         try:
             lt_out = subprocess.check_output(
-                ["git", "describe", "--tags", "--abbrev=0"],
+                ["git", "--no-optional-locks", "describe", "--tags", "--abbrev=0"],
                 cwd=str(project_root), stderr=subprocess.DEVNULL, text=True, timeout=5,
             ).strip()
             if lt_out:
                 latest_tag = lt_out
                 cnt_out = subprocess.check_output(
-                    ["git", "rev-list", "--count", f"{latest_tag}..HEAD"],
+                    ["git", "--no-optional-locks", "rev-list", "--count", f"{latest_tag}..HEAD"],
                     cwd=str(project_root), stderr=subprocess.DEVNULL, text=True, timeout=5,
                 ).strip()
                 if cnt_out.isdigit():
@@ -503,10 +526,16 @@ def _assert_target_not_locked_case(path: Path, *, action_label: str) -> None:
             f"{action_label} 拒绝覆写无法解析为合法 JSON 的既有文件（防破坏或绕过历史回锁）: {path} ({exc.code})",
         ) from exc
     existing_state = str(existing.get("current_state") or "")
-    if bool(existing.get("immutable_conflict_history")) or existing_state in LOCKED_HISTORY_STATES:
+    if (
+        bool(existing.get("immutable_conflict_history"))
+        or bool(existing.get("replay_attempts"))
+        or bool(existing.get("packet_fitting_suspected"))
+        or existing_state in LOCKED_HISTORY_STATES
+        or existing_state in VERIFIED_STATES
+    ):
         raise GateError(
             "IMMUTABLE_HISTORY_LOCKED",
-            f"{action_label} 禁止覆写或清空已记录冲突历史/已锁定的审查单（state={existing_state}）: {path}",
+            f"{action_label} 禁止覆写或清空已记录冲突历史、复演轨迹或已锁定的审查单（state={existing_state}）: {path}",
         )
 
 
@@ -517,11 +546,23 @@ def _case_profile(case_doc: Dict[str, Any]) -> str:
     return prof
 
 
-def _resolve_case_project_root(case_doc: Dict[str, Any], override_root: str = "") -> Path:
-    raw = str(override_root or case_doc.get("project_root") or "").strip()
+def _resolve_case_project_root(
+    case_doc: Dict[str, Any], override_root: str = "", case_path: Optional[Path] = None
+) -> Path:
+    override_s = str(override_root or "").strip()
+    raw = str(override_s or case_doc.get("project_root") or "").strip()
     if not raw:
         raise GateError("PROJECT_ROOT_MISSING", "审查单缺少有效的 project_root")
-    resolved = _reject_links(Path(raw), label="课题根目录").resolve()
+    cand = Path(raw)
+    if not override_s and not cand.is_absolute() and case_path is not None:
+        case_dir = Path(os.path.abspath(str(case_path))).parent
+        if raw not in (".", "./"):
+            rel_from_case = Path(os.path.normpath(str(case_dir / cand)))
+            if rel_from_case.is_dir():
+                cand = rel_from_case
+        elif not (Path.cwd() / cand).is_dir() and (case_dir / cand).is_dir():
+            cand = case_dir / cand
+    resolved = _reject_links(cand, label="课题根目录").resolve()
     if not resolved.is_dir():
         raise GateError("PROJECT_ROOT_MISSING", f"课题根目录不存在: {resolved}")
     return resolved
@@ -641,6 +682,16 @@ def _invalidate_from_stage(
     case_doc["updated_at"] = _now_utc_iso()
 
 
+def _try_persist_invalidated_case(case_path: Optional[Path], case_doc: Dict[str, Any]) -> None:
+    if case_path is None:
+        return
+    try:
+        _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+    except OSError as exc:
+        if not (isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM, getattr(errno, "EROFS", 30))):
+            raise
+
+
 def reconcile_case_freshness(
     case_doc: Dict[str, Any],
     project_root: Path,
@@ -660,8 +711,8 @@ def reconcile_case_freshness(
     if not claim_ok:
         if not is_locked_history:
             _invalidate_from_stage(case_doc, stages, 0, "PREMISE_DRIFT_INVALIDATED", {"reason": claim_reason})
-            if persist_on_invalidation and case_path is not None:
-                _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+            if persist_on_invalidation:
+                _try_persist_invalidated_case(case_path, case_doc)
         return {
             "fresh": False,
             "error_code": "PREMISE_DRIFT_INVALIDATED",
@@ -694,8 +745,8 @@ def reconcile_case_freshness(
         drifts = recompute_witness_drift(rec.get("witnesses") or [], project_root, lean_dir=lean_dir)
         if drifts:
             _invalidate_from_stage(case_doc, stages, idx, "STALE_WITNESS_HASH", {"stage": st, "drifts": drifts})
-            if persist_on_invalidation and case_path is not None:
-                _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+            if persist_on_invalidation:
+                _try_persist_invalidated_case(case_path, case_doc)
             return {
                 "fresh": False,
                 "error_code": "STALE_WITNESS_HASH",
@@ -742,8 +793,8 @@ def reconcile_case_freshness(
             case_doc["current_state"] = "STRUCTURE_PASSED" if all_n_pass else "STALE_INVALIDATED"
             _set_claim_statuses(case_doc, "STRUCTURE_ONLY_UNVERIFIED" if all_n_pass else "STALE_INVALIDATED")
             case_doc["updated_at"] = _now_utc_iso()
-            if persist_on_invalidation and case_path is not None:
-                _atomic_write_text(case_path, json.dumps(case_doc, ensure_ascii=False, indent=2) + "\n")
+            if persist_on_invalidation:
+                _try_persist_invalidated_case(case_path, case_doc)
             return {
                 "fresh": False,
                 "error_code": "STALE_WITNESS_HASH",
@@ -924,10 +975,11 @@ def cmd_advance(args: argparse.Namespace) -> int:
                 f"状态机已于根层 {case_doc.get('root_conflict_stage')} 锁入吸收态 HALT_ROOT_CONFLICT，"
                 f"硬拒绝推进至 {stage}；仅允许通过 resolve 执行 rebase_ontology 或 downgrade_claim",
             )
-        if cur_state in TERMINAL_ADVANCE_BLOCK_STATES:
+        is_structure_passed_final_refresh = (cur_state == "STRUCTURE_PASSED" and stage == stages[-1])
+        if cur_state in TERMINAL_ADVANCE_BLOCK_STATES and not is_structure_passed_final_refresh:
             raise GateError("CASE_TERMINATED", f"当前审查单已处于终态 {cur_state}，不能继续 advance")
 
-        project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
+        project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""), case_path=case_path)
         lean_dir_opt = Path(args.lean_dir) if args.lean_dir else None
         # 现场双哈希重算与精准级联失活：仅核验严格前驱 0..stage-1，允许重提交当前已失活关口以恢复推进
         fresh_rep = reconcile_case_freshness(
@@ -945,21 +997,31 @@ def cmd_advance(args: argparse.Namespace) -> int:
                 {"invalidated_from_stage": fresh_rep["invalidated_from_stage"], "drifts": fresh_rep["drifts"]},
             )
 
-        # 不盲信磁盘 next_stage，从前驱记录严格重建合法下一关
-        reconstructed_next, prev_digest = _reconstruct_expected_next_stage(case_doc)
-        disk_next = case_doc.get("next_stage")
-        if reconstructed_next is None:
-            raise GateError("CASE_TERMINATED", f"前驱链已终结（当前态 {cur_state}），无法继续 advance")
-        if disk_next != reconstructed_next:
-            raise GateError(
-                "BROKEN_STAGE_CHAIN",
-                f"审查单磁盘 next_stage={disk_next!r} 与前驱记录重建结果 {reconstructed_next!r} 冲突，拒绝跳步推进",
-            )
-        if stage != reconstructed_next:
-            raise GateError(
-                "OUT_OF_ORDER_STAGE",
-                f"禁止跳步或逆序审查：当前唯一允许推进的关口为 {reconstructed_next}，拒绝 {stage}",
-            )
+        # 不盲信磁盘 next_stage，从前驱记录严格重建合法下一关（STRUCTURE_PASSED 仅允许重提交末关升级实证探针）
+        if is_structure_passed_final_refresh:
+            _reconstruct_expected_next_stage(case_doc)
+            trimmed_records = {k: v for k, v in (case_doc.get("stage_records") or {}).items() if k != stages[-1]}
+            reconstructed_next, prev_digest = _reconstruct_expected_next_stage({**case_doc, "stage_records": trimmed_records})
+            if case_doc.get("next_stage") is not None or reconstructed_next != stages[-1]:
+                raise GateError(
+                    "BROKEN_STAGE_CHAIN",
+                    f"STRUCTURE_PASSED 审查单前驱链异常（next_stage={case_doc.get('next_stage')!r}, reconstructed={reconstructed_next!r}）",
+                )
+        else:
+            reconstructed_next, prev_digest = _reconstruct_expected_next_stage(case_doc)
+            disk_next = case_doc.get("next_stage")
+            if reconstructed_next is None:
+                raise GateError("CASE_TERMINATED", f"前驱链已终结（当前态 {cur_state}），无法继续 advance")
+            if disk_next != reconstructed_next:
+                raise GateError(
+                    "BROKEN_STAGE_CHAIN",
+                    f"审查单磁盘 next_stage={disk_next!r} 与前驱记录重建结果 {reconstructed_next!r} 冲突，拒绝跳步推进",
+                )
+            if stage != reconstructed_next:
+                raise GateError(
+                    "OUT_OF_ORDER_STAGE",
+                    f"禁止跳步或逆序审查：当前唯一允许推进的关口为 {reconstructed_next}，拒绝 {stage}",
+                )
 
         payload = _read_json(Path(args.payload), label="关口见证文件")
         lean_audit = audit_lean_suite(
@@ -989,6 +1051,15 @@ def cmd_advance(args: argparse.Namespace) -> int:
             lean_audit,
             allow_probe_exec=bool(args.allow_probe_exec),
         )
+        if stage == "S2_SYMMETRY_JUMP":
+            s1_rec = (case_doc.get("stage_records") or {}).get("S1_ROOT_MEASURE") or {}
+            s1_mode = str((s1_rec.get("meta") or {}).get("ontology_mode") or "continuum_thermo")
+            s2_mode = str(eval_meta.get("ontology_mode") or "continuum_thermo")
+            if s2_mode != s1_mode:
+                raise GateError(
+                    "ONTOLOGY_MODE_MISMATCH",
+                    f"禁止跨关口切换本体模态：S1 为 {s1_mode!r} 而 S2 为 {s2_mode!r}",
+                )
         all_witnesses: List[Dict[str, Any]] = []
         seen_probe_keys: set[str] = set()
         for w in (*stage_witnesses, *item_witnesses):
@@ -1311,6 +1382,10 @@ def _commit_conflict_resolution_with_child(
         perm_status = f"ILL_FORMED_PERMANENT_{status_suffix}"
     elif prior_status == "VV_FAILED":
         perm_status = f"VV_FAILED_PERMANENT_{status_suffix}"
+    elif prior_status == "OVERREACH_CLOSURE_HOLD":
+        perm_status = f"OVERREACH_PERMANENT_{status_suffix}"
+    elif prior_status == "UNDETERMINED_CLOSURE_HOLD":
+        perm_status = f"UNDETERMINED_PERMANENT_{status_suffix}"
     else:
         perm_status = f"UNSAT_PERMANENT_{status_suffix}"
 
@@ -1323,6 +1398,7 @@ def _commit_conflict_resolution_with_child(
     }
     case_doc["resolutions"].append(entry)
     case_doc["current_state"] = target_state
+    case_doc["next_stage"] = None
     _set_claim_statuses(case_doc, perm_status)
     case_doc["updated_at"] = _now_utc_iso()
     if child_path is not None and child_doc is not None:
@@ -1404,7 +1480,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
                     "BROKEN_STAGE_CHAIN",
                     f"declare_undetermined 前驱摘要链不指向合法挂起关口 {hold_stage}（实际重构为 {reconstructed_next!r}）",
                 )
-            project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
+            project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""), case_path=case_path)
             lean_dir_opt = Path(args.lean_dir) if getattr(args, "lean_dir", "") else None
             fresh_rep = reconcile_case_freshness(
                 case_doc,
@@ -1448,11 +1524,18 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             }, ensure_ascii=False, indent=2))
             return 0
 
-        if cur_state not in {"HALT_ROOT_CONFLICT", "HALT_CLOSURE_CONFLICT", "HALT_VV_CONFLICT"}:
+        if cur_state not in {"HALT_ROOT_CONFLICT", "HALT_CLOSURE_CONFLICT", "HALT_VV_CONFLICT", hold_state}:
             raise GateError(
                 "INVALID_RESOLVE_STATE",
-                f"rebase_ontology/downgrade_claim 仅允许在 HALT_ROOT_CONFLICT、HALT_CLOSURE_CONFLICT 或 HALT_VV_CONFLICT 调用，当前为 {cur_state}",
+                f"rebase_ontology/downgrade_claim 仅允许在 HALT_ROOT_CONFLICT、HALT_CLOSURE_CONFLICT、HALT_VV_CONFLICT 或 {hold_state} 调用，当前为 {cur_state}",
             )
+        if cur_state == hold_state:
+            reconstructed_hold, _ = _reconstruct_expected_next_stage(case_doc)
+            if reconstructed_hold != hold_stage:
+                raise GateError(
+                    "BROKEN_STAGE_CHAIN",
+                    f"{hold_state} 前驱摘要链不指向合法挂起关口 {hold_stage}（实际重构为 {reconstructed_hold!r}）",
+                )
 
         existing_claims_norm = {
             _normalize_claim_text(str(case_doc.get("root_claim") or "")),
@@ -1733,23 +1816,68 @@ def _render_report_markdown(case_doc: Dict[str, Any], lean_audit: Dict[str, Any]
     return "\n".join(lines)
 
 
+def _is_readonly_case_lock_denial(exc: GateError) -> bool:
+    if exc.code != "CASE_LOCK_FAILED":
+        return False
+    cause = exc.__cause__
+    if isinstance(cause, PermissionError):
+        return True
+    if isinstance(cause, OSError) and cause.errno in (
+        errno.EACCES,
+        errno.EPERM,
+        getattr(errno, "EROFS", 30),
+    ):
+        return True
+    return False
+
+
+def _load_and_reconcile_for_report(
+    case_path: Path,
+    args: argparse.Namespace,
+    lean_dir_opt: Optional[Path],
+    *,
+    persist_on_invalidation: bool,
+) -> Tuple[Dict[str, Any], str, Path, Dict[str, Any]]:
+    case_doc = _read_json(case_path, label="审查单")
+    _verify_case_schema_version(case_doc)
+    _verify_conflict_history_chain(case_doc)
+    _verify_replay_attempts_chain(case_doc)
+    profile = _case_profile(case_doc)
+    project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""), case_path=case_path)
+    fresh_rep = reconcile_case_freshness(
+        case_doc,
+        project_root,
+        case_path=case_path,
+        persist_on_invalidation=persist_on_invalidation,
+        lean_dir=lean_dir_opt,
+    )
+    return case_doc, profile, project_root, fresh_rep
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     case_path = _reject_links(Path(args.case), label="审查单路径")
     lean_dir_opt = Path(args.lean_dir) if args.lean_dir else None
-    with case_file_lock(case_path):
-        case_doc = _read_json(case_path, label="审查单")
-        _verify_case_schema_version(case_doc)
-        _verify_conflict_history_chain(case_doc)
-        _verify_replay_attempts_chain(case_doc)
-        profile = _case_profile(case_doc)
-        project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
-        fresh_rep = reconcile_case_freshness(
-            case_doc,
-            project_root,
-            case_path=case_path,
-            persist_on_invalidation=True,
-            lean_dir=lean_dir_opt,
+    force_ro = (
+        bool(getattr(args, "readonly", False))
+        or os.environ.get("CAE_HARNESS_OS_SANDBOX", "").strip().lower() == "read-only"
+        or os.environ.get("CAE_HARNESS_READONLY", "").strip() in ("1", "true", "yes")
+    )
+    if force_ro:
+        case_doc, profile, project_root, fresh_rep = _load_and_reconcile_for_report(
+            case_path, args, lean_dir_opt, persist_on_invalidation=False
         )
+    else:
+        try:
+            with case_file_lock(case_path):
+                case_doc, profile, project_root, fresh_rep = _load_and_reconcile_for_report(
+                    case_path, args, lean_dir_opt, persist_on_invalidation=True
+                )
+        except GateError as exc:
+            if not _is_readonly_case_lock_denial(exc):
+                raise
+            case_doc, profile, project_root, fresh_rep = _load_and_reconcile_for_report(
+                case_path, args, lean_dir_opt, persist_on_invalidation=False
+            )
 
     if not fresh_rep["fresh"]:
         raise GateError(

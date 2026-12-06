@@ -58,8 +58,6 @@ python -B -X utf8 template/user-guard/skills/cae-axioms/scripts/axiom_gate.py ch
 
 维护者有权自主决定对任何 Issue 或 Pull Request 进行审查、要求修改、关闭或不予合并。除贡献者依 Apache License 2.0 第 5 条就其贡献作出的许可外，提交 Issue 或 Pull Request 不使维护者负有合并、继续开发、技术支持或任何担保义务。
 
----
-
 ## English Summary
 
 This English summary is provided for convenience only; in case of discrepancy, the Chinese text prevails, while the English text of [LICENSE](LICENSE) and [Developer Certificate of Origin 1.1](https://developercertificate.org/) governs their respective terms.

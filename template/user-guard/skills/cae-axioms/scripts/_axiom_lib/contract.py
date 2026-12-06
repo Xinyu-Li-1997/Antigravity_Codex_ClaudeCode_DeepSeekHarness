@@ -121,9 +121,17 @@ CORE_LEAN_MODULES: Tuple[str, ...] = (
     "DissipationGeneric",
 )
 
+SEQUENT_LEAN_MODULES: Tuple[str, ...] = (
+    "SequentCore",
+    "MathSignatures",
+    "MechanicsSignatures",
+    "EpistemicSignatures",
+)
+
 PROFILE_LEAN_MODULES: Dict[str, Tuple[str, ...]] = {
     "core": ("LogicCore",),
     "cae": CORE_LEAN_MODULES,
+    "sequent": SEQUENT_LEAN_MODULES,
 }
 
 # 一.8 保编号互斥七分原子角色（与 LogicCore.lean inductive ObjectiveRole 严格机械对齐）
@@ -163,6 +171,26 @@ ENTROPY_SIGN_CONVENTIONS = frozenset({"concave_s_plus_ds_dU", "convex_eta_minus_
 
 QUANTIFIER_KINDS = frozenset({"forall", "exists"})
 
+ONTOLOGY_MODES = frozenset({"continuum_thermo", "discrete_operator_or_rom"})
+
+CARRIER_PROPAGATION_STATES = frozenset({
+    "isolated_carrier_erratum",
+    "derivation_propagated",
+    "unverified",
+})
+
+PORTFOLIO_CLAIM_KINDS = frozenset({
+    "core_proposition",
+    "carrier_erratum",
+    "auxiliary_lemma",
+})
+
+PORTFOLIO_RELATION_KINDS = frozenset({
+    "depends_on",
+    "mutually_exclusive",
+    "juxtaposed",
+})
+
 IV1_MODES = frozenset({
     "universal_average_closure",
     "linear_projection_cross_image",
@@ -174,6 +202,10 @@ BUILTIN_META_LEAN_MODULES = frozenset({
     "ConvexDirectSum",
     "GalileanBox",
     "DissipationGeneric",
+    "SequentCore",
+    "MathSignatures",
+    "MechanicsSignatures",
+    "EpistemicSignatures",
 })
 
 EXIT_KINDS = frozenset({"nonperceivable_constraint", "sufficient_certificate", "evolution_decoupled"})
@@ -205,7 +237,7 @@ PROFILE_NON_FORMALIZED_ZONES: Dict[str, frozenset[str]] = {
 
 NON_FORMALIZED_ZONES = PROFILE_NON_FORMALIZED_ZONES["cae"]
 
-FEEDBACK_LAYERS = frozenset({"1", "1.5", "2", "2M", "state_machine", "lean"})
+FEEDBACK_LAYERS = frozenset({"0", "1", "1.5", "2", "2E", "2M", "state_machine", "lean"})
 
 ISSUE_KIND_PRIORITY: Dict[str, int] = {
     "ILL_FORMED": 5,
@@ -417,8 +449,71 @@ BUILTIN_GOLDEN_TYPE_HASHES: Dict[str, Dict[str, str]] = {
     },
 }
 
+SEQUENT_REQUIRED_THEOREMS: Dict[str, Tuple[str, ...]] = {
+    "SequentCore": (
+        "stepSourceTag_nonempty",
+        "guardedOperator_nonempty",
+        "uniqueSelectionSpec_nonempty",
+        "countermodelWitness_nonempty",
+        "sequent_id",
+        "sequent_comp",
+        "subst_sequent_transport",
+        "port_eq_transport",
+        "guarded_eval_witness",
+        "unique_selection_well_defined",
+        "countermodel_refutes_sequent",
+        "refutation_contagion_forward",
+        "taint_propagates_forward",
+        "premise_deficit_relock",
+        "forall_guard_contravariant",
+        "exists_guard_covariant",
+        "forall_guard_overreach_refuted",
+        "quantifier_swap_exists_forall_refuted",
+        "empty_refined_domain_no_exists",
+    ),
+    "MathSignatures": (
+        "coerciveBridgeSig_nonempty",
+        "inverseStabilitySig_nonempty",
+        "idempotentProjSig_nonempty",
+        "preorder_monotone_narrow_sublevel",
+        "coercive_bridge_sublevel_to_error",
+        "unbridged_contraction_not_entails_accuracy",
+        "inverse_stability_residual_to_error",
+        "zero_residual_without_injectivity_not_unique",
+        "pointwise_not_uniform_quantifier_order",
+        "idempotent_proj_preserves_base_component",
+        "curved_parabola_chord_midpoint_off_manifold",
+        "local_tangent_global_extrapolation_refuted",
+    ),
+    "MechanicsSignatures": (
+        "posMeasureCarrier_nonempty",
+        "reversibleAdiabaticSig_nonempty",
+        "onsagerExchangeSig_nonempty",
+        "posMeasureCarrier_vol_pos",
+        "posMeasureCarrier_blocks_zero_volume",
+        "extensive_antisym_flux_cancels",
+        "phase_change_blocks_zero_pressure_jump",
+        "phase_change_momentum_jump_witness",
+        "reversible_adiabatic_no_strict_dissipation",
+        "onsager_finite_diff_dissipation_nonneg",
+        "functional_contraction_decoupled_from_dissipation",
+    ),
+    "EpistemicSignatures": (
+        "lossyReprChannel_nonempty",
+        "holisticTestBundle_nonempty",
+        "factored_gate_indistinguishable_on_fiber",
+        "mixed_fiber_blocks_any_factored_gate",
+        "multi_agent_same_repr_conjunction_still_factored",
+        "multi_agent_loop_cannot_certify_mixed_fiber",
+        "duhem_quine_mismatch_refutes_conjunction_only",
+        "duhem_quine_mismatch_not_unique_to_hyp",
+        "sufficient_certificate_positive_assertion",
+    ),
+}
+
 REQUIRED_THEOREMS: Dict[str, Tuple[str, ...]] = {
-    mod: tuple(sigs.keys()) for mod, sigs in BUILTIN_GOLDEN_TYPE_HASHES.items()
+    **{mod: tuple(sigs.keys()) for mod, sigs in BUILTIN_GOLDEN_TYPE_HASHES.items()},
+    **SEQUENT_REQUIRED_THEOREMS,
 }
 
 LOGIC_CORE_GOLDEN_TYPE_HASHES: Dict[str, str] = BUILTIN_GOLDEN_TYPE_HASHES["LogicCore"]
@@ -523,6 +618,8 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, str]] = {
         **_COMMON_STAGE_FIELDS,
         "encoding_regime": "carry",
         "carrier_vs_proposition_checked": "strip",
+        "carrier_propagation": "strip",
+        "carrier_isolation_witnesses": "carry",
         "wellformed_guards": "carry",
         "definitions": "carry",
     },
@@ -556,14 +653,27 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, str]] = {
     "S0_TYPING": {
         **_COMMON_STAGE_FIELDS,
         "encoding_regime": "carry",
+        "carrier_vs_proposition_checked": "strip",
+        "carrier_propagation": "strip",
+        "carrier_isolation_witnesses": "carry",
         "domain_guards": "carry",
+        "definitions": "carry",
     },
     "S1_ROOT_MEASURE": {
         **_COMMON_STAGE_FIELDS,
+        "ontology_mode": "carry",
+        "carrier_propagation": "strip",
+        "carrier_isolation_witnesses": "carry",
         "measure_checks": "carry",
+        "root_premises_satisfiable": "strip",
+        "modules": "carry",
+        "boundary_contracts": "carry",
+        "alternative_branches_isolated": "strip",
+        "symptom_erasure_detected": "strip",
     },
     "S2_SYMMETRY_JUMP": {
         **_COMMON_STAGE_FIELDS,
+        "ontology_mode": "carry",
         "symmetry_group": "carry",
         "formulation_type": "carry",
         "mixed_symmetry_groups": "strip",
@@ -577,7 +687,10 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, str]] = {
         "closure_assumptions_explicit": "strip",
         "closure_witnesses": "carry",
         "declared_constraints": "carry",
+        "constraint_pairs": "carry",
+        "comparisons": "carry",
         "quantifier_scopes": "carry",
+        "pseudo_moderation_detected": "strip",
         "mechanisms": "carry",
         "entropy_sign_convention": "carry",
         "operator_sign_consistent": "strip",
@@ -594,8 +707,14 @@ STAGE_FIELD_SPECS: Dict[str, Dict[str, str]] = {
         "review_exit": "carry",
         "is_surrogate_or_rom": "carry",
         "strong_classical_baseline": "carry",
+        "strong_classical_baseline_witnesses": "carry",
         "offline_cost_included": "strip",
         "offline_cost_witnesses": "carry",
+        "online_complexity_decoupled": "strip",
+        "online_complexity_witnesses": "carry",
+        "subspace_coverage_verified": "strip",
+        "subspace_coverage_witnesses": "carry",
+        "lifecycle_breakeven_witnesses": "carry",
     },
 }
 
@@ -1270,6 +1389,7 @@ def compute_gate_code_sha256() -> Dict[str, str]:
         lib_dir / "rules.py",
         lib_dir / "case.py",
         lib_dir / "replay.py",
+        lib_dir / "portfolio.py",
     ):
         checked = _reject_links(rel_path, label="状态机源码")
         if not checked.is_file():

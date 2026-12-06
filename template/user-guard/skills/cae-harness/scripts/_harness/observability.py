@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import datetime
 import json
@@ -74,7 +75,11 @@ def _dispatch_attr(name: str) -> Any:
 
 
 def _safe_stream_segment(stream_id: str) -> str:
-    cleaned = re.sub(r'[^A-Za-z0-9_-]+', '_', str(stream_id or '').strip()).strip('_')
+    text = str(stream_id or '').strip().replace(':', '-colon-')
+    cleaned = re.sub(r'[^A-Za-z0-9_.-]+', '_', text)
+    while '..' in cleaned:
+        cleaned = cleaned.replace('..', '_')
+    cleaned = cleaned.strip('._')
     return (cleaned[:128] if cleaned else 'S1')
 
 
@@ -169,7 +174,8 @@ def normalize_stream_line(
         with contextlib.suppress(ValueError, RecursionError):
             parsed = _load_stream_event(stripped)
 
-    summary, raw_type, warning = stripped, None, None
+    bounded_raw = stripped if len(stripped) <= 16384 else (stripped[:12288] + ' ... ' + stripped[-2048:])
+    summary, raw_type, warning = bounded_raw, None, None
     event_type = 'heartbeat'
     if isinstance(parsed, dict):
         outer = str(parsed.get('type') or parsed.get('event') or '').strip().lower()
@@ -177,36 +183,52 @@ def normalize_stream_line(
         raw_type = outer or kind or None
         subtype = str(parsed.get('subtype') or node.get('subtype') or '').strip().lower()
         status = str(parsed.get('status') or node.get('status') or '').strip().lower()
-        summary = _extract_event_summary(node, stripped)
-        if (outer in _ERROR_TYPES or kind in _ERROR_TYPES or parsed.get('is_error') is True
+        summary = _extract_event_summary(node, bounded_raw)
+        assistant, reasoning, has_reasoning, has_tool = _stream_output_channels(kind, node, blocks)
+        is_tool_event = bool(
+            outer in _TOOL_RESULT_TYPES
+            or kind in _TOOL_RESULT_TYPES
+            or (outer in ('item.completed', 'item.updated') and kind in ('command_execution', 'mcp_tool_call', 'tool_result'))
+        )
+        if is_tool_event:
+            event_type = 'tool_result'
+        elif has_tool and outer not in _ERROR_TYPES and kind not in _ERROR_TYPES and not subtype.startswith('error'):
+            event_type = 'tool_call'
+        elif outer in _INIT_TYPES or kind in _INIT_TYPES or (outer == 'system' and subtype == 'init'):
+            event_type = 'session_init'
+        elif (outer in _ERROR_TYPES or kind in _ERROR_TYPES or parsed.get('is_error') is True
                 or node.get('is_error') is True or subtype.startswith('error')
-                or status in ('error', 'failed') or bool(parsed.get('error'))):
-            event_type, warning = 'error', subtype or status or 'stream_error'
+                or status in ('error', 'failed') or bool(parsed.get('error'))
+                or any(
+                    isinstance(rv, int) and not isinstance(rv, bool) and rv != 0
+                    for rv in (parsed.get('returncode'), parsed.get('exit_code'), node.get('returncode'), node.get('exit_code'))
+                )):
+            _rc_err = next(
+                (
+                    rv for rv in (parsed.get('returncode'), parsed.get('exit_code'), node.get('returncode'), node.get('exit_code'))
+                    if isinstance(rv, int) and not isinstance(rv, bool) and rv != 0
+                ),
+                None,
+            )
+            _rc_warn = (f'signal_{-_rc_err}' if _rc_err < 0 else f'nonzero_exit_{_rc_err}') if _rc_err is not None else ''
+            event_type, warning = 'error', _rc_warn or subtype or status or 'stream_error'
         elif outer in ('warning', 'diagnostic', 'notice') or kind in ('warning', 'diagnostic', 'notice'):
             warning = _diagnostic_warning(summary) or 'stream_warning'
             event_type = 'warning'
-        elif outer in _INIT_TYPES or kind in _INIT_TYPES:
-            event_type = 'session_init'
         elif outer in _USAGE_TYPES or kind in _USAGE_TYPES or isinstance(parsed.get('usage'), dict):
             event_type = 'turn_completed'
-        else:
-            assistant, reasoning, has_reasoning, has_tool = _stream_output_channels(kind, node, blocks)
-            if outer in _TOOL_RESULT_TYPES or kind in _TOOL_RESULT_TYPES:
-                event_type = 'tool_result'
-            elif has_tool:
-                event_type = 'tool_call'
-            elif has_reasoning:
-                event_type = 'reasoning'
-                if reasoning:
-                    summary = reasoning[0]
-            elif assistant:
-                event_type, summary = 'assistant', assistant[0]
-            elif is_verify and (outer or kind) not in ('keepalive', 'ping', 'heartbeat', 'status'):
-                event_type = 'verify_output'
-    elif stripped.startswith('AGY_ERROR:'):
+        elif has_reasoning:
+            event_type = 'reasoning'
+            if reasoning:
+                summary = reasoning[0]
+        elif assistant:
+            event_type, summary = 'assistant', assistant[0]
+        elif is_verify and (outer or kind) not in ('keepalive', 'ping', 'heartbeat', 'status'):
+            event_type = 'verify_output'
+    elif bounded_raw.startswith('AGY_ERROR:'):
         event_type, warning = 'error', 'agy_error'
     else:
-        warning = _diagnostic_warning(stripped)
+        warning = _diagnostic_warning(bounded_raw)
         if warning:
             event_type = 'warning'
         elif is_verify:
@@ -214,6 +236,9 @@ def normalize_stream_line(
         elif client == 'dsh' and stream_name == 'stdout':
             event_type = 'assistant'
 
+    pre_summary = summary.strip().replace('\r', ' ').replace('\n', ' ')
+    if len(pre_summary) > 4096:
+        pre_summary = pre_summary[:4096]
     event = _redact_obs_value({
         'ts': _utc_iso(epoch),
         'epoch': round(epoch, 6),
@@ -223,7 +248,7 @@ def normalize_stream_line(
         'raw_type': raw_type,
         'is_progress': event_type not in ('heartbeat', 'warning', 'error'),
         'warning_code': warning,
-        'summary': summary.strip().replace('\r', ' ').replace('\n', ' '),
+        'summary': pre_summary,
     })
     event['summary'] = _truncate_utf8(event['summary'], _SUMMARY_MAX_BYTES)
     for key in ('client', 'channel', 'raw_type', 'warning_code'):
@@ -334,6 +359,8 @@ class RunObserver:
         self._state_version = 1
         self._finish_status: Optional[str] = None
         self._io_degraded = False
+        self._terminal_persisted_on_disk = False
+        self._atexit_registered = False
         self._warnings: List[str] = []
         self._stream_states: Dict[str, Dict[str, Any]] = {}
         self._trace_files: Dict[str, str] = {}
@@ -375,6 +402,9 @@ class RunObserver:
                 else:
                     self.live_dir.mkdir(parents=True, exist_ok=True)
                     self.traces_dir.mkdir(parents=True, exist_ok=True)
+                    if not self._atexit_registered:
+                        self._atexit_registered = True
+                        atexit.register(self._atexit_finalize)
                     self._flush_live_snapshot()
                     self._writer_thread = threading.Thread(
                         target=self._writer_loop,
@@ -382,7 +412,7 @@ class RunObserver:
                         daemon=True,
                     )
                     self._writer_thread.start()
-            except OSError:
+            except (OSError, RuntimeError):
                 self._io_degraded = True
                 self.enabled = False
 
@@ -428,8 +458,12 @@ class RunObserver:
             self._stream_states[sid] = entry
         else:
             for k in ('engine', 'model', 'kind'):
-                if meta.get(k):
-                    entry[k] = str(meta[k])
+                val = meta.get(k)
+                if not val:
+                    continue
+                if k == 'kind' and entry.get('kind') and str(val) in ('readonly', 'writable') and entry['kind'] not in ('readonly', 'writable'):
+                    continue
+                entry[k] = str(val)
             if 'readonly' in meta:
                 entry['readonly'] = bool(meta['readonly'])
             if meta.get('stall_timeout_sec') is not None:
@@ -449,7 +483,7 @@ class RunObserver:
     def _snapshot_payload_locked(self) -> Dict[str, Any]:
         streams_copy = {sid: dict(st) for sid, st in self._stream_states.items()}
         total = len(streams_copy)
-        completed = sum(1 for st in streams_copy.values() if st.get('status') in TERMINAL_LIVE_STATUSES)
+        completed = sum(1 for st in streams_copy.values() if _terminal_status(st.get('status')))
         active = sum(1 for st in streams_copy.values() if st.get('status') == 'running')
         return {
             **self._live_meta,
@@ -465,6 +499,9 @@ class RunObserver:
         if self.live_file is None:
             return False
         with self._lock:
+            if not self._atexit_registered:
+                self._atexit_registered = True
+                atexit.register(self._atexit_finalize)
             payload = self._snapshot_payload_locked()
         if payload['status'] == 'running':
             # 写入心跳独立于模型事件。过期只说明观测记录已陈旧。
@@ -476,7 +513,6 @@ class RunObserver:
                 raise OSError(f'拒绝写入符号链接快照: {self.live_file}')
             local_snapshot = _redact_obs_value(payload)
             if 'receipt_file' in payload:
-                # 回执地址是本机状态引用。公开输出仍由 CLI 统一脱敏。
                 local_snapshot['receipt_file'] = payload['receipt_file']
             _atomic_json(self.live_file, local_snapshot)
         except (OSError, HarnessError):
@@ -484,6 +520,9 @@ class RunObserver:
                 self._io_degraded = True
                 self._add_warning_locked('live_write_failed')
             return False
+        if payload.get('status') in TERMINAL_LIVE_STATUSES:
+            with self._lock:
+                self._terminal_persisted_on_disk = True
         return True
 
     def _append_trace_event(self, stream_id: str, event: Dict[str, Any]) -> None:
@@ -511,8 +550,9 @@ class RunObserver:
                 self._record_trace_drop_locked(stream_id)
 
     def _enqueue(self, item: Tuple[str, Dict[str, Any], bool]) -> bool:
-        # 生产者持有状态锁，更新状态与入队之间不会插入收尾操作。
-        if len(self._queue) >= self._queue_limit:
+        # 生产者持有状态锁，生命周期事件（force=True）享有额外预留容量以免被普通日志洪峰挤丢。
+        cap = self._queue_limit + (64 if item[2] else 0)
+        if len(self._queue) >= cap:
             return False
         self._queue.append(item)
         self._events_ready.notify()
@@ -726,6 +766,30 @@ class RunObserver:
                 'summary': _redact_obs_value(summary or f'{stream_id} finished status={norm_status}'),
             }, force=True)
 
+    def set_stream_pid(self, stream_id: str, pid: Any) -> None:
+        if pid is None or isinstance(pid, bool):
+            return
+        parsed_pid: Optional[int] = None
+        if isinstance(pid, int):
+            parsed_pid = pid
+        else:
+            m_pid = re.search(r'\d+', str(pid))
+            if m_pid:
+                try:
+                    parsed_pid = int(m_pid.group(0))
+                except ValueError:
+                    parsed_pid = None
+        if parsed_pid is None or parsed_pid <= 0:
+            return
+        with self._lock:
+            if self._finish_status is not None:
+                return
+            sid = str(stream_id or 'S1')
+            entry = self._stream_states.get(sid)
+            if entry is not None:
+                entry['pid'] = parsed_pid
+                self._state_version += 1
+
     def _mark_finished_locked(self, status: str) -> None:
         now = time.time()
         now_iso = _utc_iso(now)
@@ -734,6 +798,11 @@ class RunObserver:
         self._live_meta['completed_at'] = now_iso
         self._live_meta['last_heartbeat_at'] = now_iso
         self._live_meta['last_heartbeat_epoch'] = round(now, 6)
+        for st in self._stream_states.values():
+            if st.get('status') in ('queued', 'running'):
+                st['status'] = status if status != 'ok' else 'completed'
+                st['phase'] = st['status']
+                st['completed_at'] = now_iso
         self._state_version += 1
 
     def finish(self, final_status: str = 'ok', *, receipt_file: Optional[str] = None) -> None:
@@ -758,15 +827,33 @@ class RunObserver:
                 'degraded': self._io_degraded,
             }
 
+    def _atexit_finalize(self) -> None:
+        wt = self._writer_thread
+        if wt is not None and wt.is_alive():
+            wt.join(timeout=1.5)
+        with self._lock:
+            if not self.enabled or self.live_file is None:
+                return
+            target_term = self._finish_status or 'failed'
+            need_emergency_flush = not self._terminal_persisted_on_disk
+            if need_emergency_flush and self._live_meta.get('status') not in TERMINAL_LIVE_STATUSES:
+                self._mark_finished_locked(target_term)
+        if need_emergency_flush:
+            self._flush_live_snapshot()
+
     def close(self) -> None:
         self.finish('failed')
         if self._writer_thread is not None:
             self._writer_thread.join(timeout=2.0)
             if self._writer_thread.is_alive():
-                # I/O 停顿时保持有界等待，仍由写线程独占终态发布。
                 with self._lock:
                     self._io_degraded = True
                     self._add_warning_locked('writer_close_timeout')
+                if not self._atexit_registered:
+                    self._atexit_registered = True
+                    atexit.register(self._atexit_finalize)
+        elif self.enabled and not self._terminal_persisted_on_disk:
+            self._flush_live_snapshot()
 
     def __enter__(self) -> 'RunObserver':
         return self
@@ -802,7 +889,7 @@ def _read_json_no_link(path: Path) -> Optional[Dict[str, Any]]:
 
 def _observation_stale(doc: Dict[str, Any], now: float) -> bool:
     expires = doc.get('observer_expires_epoch')
-    return not _terminal_status(doc.get('status')) and type(expires) in (int, float) and 0 < expires <= now
+    return not _terminal_status(doc.get('status')) and type(expires) in (int, float) and math.isfinite(expires) and 0 < expires <= now
 
 
 def _terminal_status(value: Any) -> bool:
@@ -811,13 +898,16 @@ def _terminal_status(value: Any) -> bool:
 
 def _local_receipt_path(value: str) -> Path:
     restore_path = _dispatch_attr('_unredact_local_path')
-    path = restore_path(value) if callable(restore_path) else Path(value)
-    text = path.as_posix()
-    if os.name == 'nt' and (mount := re.fullmatch(r'/mnt/([a-zA-Z])(/.*)', text)):
-        return Path(f'{mount[1]}:{mount[2]}')
-    if os.name != 'nt' and (drive := re.fullmatch(r'([a-zA-Z]):(/.*)', text.replace('\\', '/'))):
-        return Path(f'/mnt/{drive[1].lower()}{drive[2]}')
-    return path
+    raw = str(restore_path(value)) if callable(restore_path) else str(value)
+    if os.name != 'nt':
+        m = re.match(r'^([A-Za-z]):[\\/](.*)$', raw)
+        if m:
+            return Path(f'/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), "/")}')
+    else:
+        m = re.match(r'^/mnt/([a-zA-Z])/(.*)$', raw.replace('\\', '/'))
+        if m:
+            return Path(f'{m.group(1).upper()}:/{m.group(2)}')
+    return Path(raw)
 
 
 def read_live_run(plan_dir: Path, run_id: str, *, now_epoch: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -871,6 +961,11 @@ def list_live_runs(plan_dir: Path, *, limit: int = 20, now_epoch: Optional[float
         doc = _read_json_no_link(cand)
         if not isinstance(doc, dict) or not doc.get('run_id'):
             continue
+        rid_val = str(doc.get('run_id') or '')
+        if not _terminal_status(doc.get('status')) and rid_val:
+            live_enriched = read_live_run(plan_dir, rid_val, now_epoch=now)
+            if isinstance(live_enriched, dict):
+                doc = live_enriched
         hb_ep = doc.get('last_heartbeat_epoch')
         pr_ep = doc.get('last_progress_epoch')
         sort_key = hb_ep if isinstance(hb_ep, (int, float)) else doc.get('started_epoch')
@@ -919,13 +1014,25 @@ def read_trace_page(
     if _path_has_unsafe_link(traces_dir):
         raise HarnessError(f'拒绝读取符号链接轨迹目录: {traces_dir}')
 
+    live_doc = read_live_run(resolved_plan, safe_rid)
+    state_version = live_doc.get('state_version') if isinstance(live_doc, dict) else None
+    live_streams = live_doc.get('streams') if isinstance(live_doc, dict) and isinstance(live_doc.get('streams'), dict) else {}
+
     chosen_stream = str(stream_id or '').strip()
     if chosen_stream:
         trace_path = _trace_path_join(traces_dir, safe_rid, chosen_stream)
+    elif live_streams:
+        chosen_stream = sorted(live_streams.keys())[0]
+        trace_path = _trace_path_join(traces_dir, safe_rid, chosen_stream)
     else:
+        # 仅精确匹配不含额外下划线运行后缀的流轨迹，防止 r1 误命中 r1_2_S1.jsonl
+        other_rids = {
+            p.stem for p in ((resolved_plan / 'live').glob(f'{safe_rid}_*.json') if (resolved_plan / 'live').is_dir() else ())
+        }
         candidates = sorted(
             p for p in (traces_dir.glob(f'{safe_rid}_*.jsonl') if traces_dir.is_dir() else ())
             if p.is_file() and not _is_link(p)
+            and not any(p.stem.startswith(f'{other_rid}_') for other_rid in other_rids)
         )
         if not candidates:
             trace_path = traces_dir / f'{safe_rid}_S1.jsonl'
@@ -934,16 +1041,16 @@ def read_trace_page(
             trace_path = candidates[0]
             chosen_stream = trace_path.stem[len(safe_rid) + 1:]
 
-    live_doc = read_live_run(resolved_plan, safe_rid)
-    state_version = live_doc.get('state_version') if isinstance(live_doc, dict) else None
-
     try:
         fd = _open_regular_no_link(trace_path, os.O_RDONLY)
     except OSError:
+        st_entry = live_streams.get(chosen_stream) if isinstance(live_streams, dict) else None
+        is_queued = isinstance(st_entry, dict) and st_entry.get('status') in ('queued', 'running')
         return {
-            'status': 'not_found',
+            'status': 'ok' if is_queued else 'not_found',
             'run_id': safe_rid,
             'stream_id': chosen_stream,
+            'stream_status': st_entry.get('status') if isinstance(st_entry, dict) else None,
             'trace_file': str(trace_path),
             'offset': offset,
             'next_offset': offset,
@@ -1047,11 +1154,15 @@ def wait_for_run(
     wait_mode = str(mode or 'all').strip().lower()
     if wait_mode not in ('all', 'any'):
         raise HarnessError('--mode 仅支持 all 或 any')
+    from . import engines as _engines
     timeout = float(timeout_sec)
-    interval = float(poll_interval or 0.5)
+    interval = float(poll_interval if poll_interval is not None else 0.5)
     if not (math.isfinite(timeout) and math.isfinite(interval)):
         raise HarnessError('观察时限和间隔须为有限数')
-    timeout = max(0.0, timeout)
+    if timeout < 0:
+        raise HarnessError('--timeout 不能为负数')
+    if interval <= 0:
+        raise HarnessError('--poll-interval 必须大于 0')
     interval = max(0.05, min(5.0, interval))
     resolved_plan = Path(plan_dir).expanduser().absolute()
     started = time.monotonic()
@@ -1059,6 +1170,18 @@ def wait_for_run(
 
     latest = None
     while True:
+        if _engines._CANCELLED.is_set():
+            return {
+                'status': 'cancelled',
+                'run_id': safe_rid,
+                'mode': wait_mode,
+                'wait_outcome': 'cancelled',
+                'still_running': True if latest is None else (not _terminal_status(latest.get('status'))),
+                'timed_out': False,
+                'killed_any_process': False,
+                'elapsed_sec': round(time.monotonic() - started, 3),
+                'live': latest,
+            }
         snapshot = read_live_run(resolved_plan, safe_rid)
         if snapshot is not None:
             latest = snapshot
@@ -1098,7 +1221,18 @@ def wait_for_run(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(interval, remaining))
+        if _engines._CANCELLED.wait(min(interval, remaining)):
+            return {
+                'status': 'cancelled',
+                'run_id': safe_rid,
+                'mode': wait_mode,
+                'wait_outcome': 'cancelled',
+                'still_running': True if latest is None else (not _terminal_status(latest.get('status'))),
+                'timed_out': False,
+                'killed_any_process': False,
+                'elapsed_sec': round(time.monotonic() - started, 3),
+                'live': latest,
+            }
 
     if latest is None:
         return {
@@ -1107,7 +1241,7 @@ def wait_for_run(
             'mode': wait_mode,
             'wait_outcome': 'not_found',
             'still_running': False,
-            'timed_out': True,
+            'timed_out': timeout > 0,
             'killed_any_process': False,
             'elapsed_sec': round(time.monotonic() - started, 3),
             'live': None,
@@ -1117,7 +1251,7 @@ def wait_for_run(
         'run_id': safe_rid,
         'mode': wait_mode,
         'wait_outcome': 'observation_timeout',
-        'still_running': latest['still_running'],
+        'still_running': not _terminal_status(latest.get('status')),
         'timed_out': True,
         'killed_any_process': False,
         'elapsed_sec': round(time.monotonic() - started, 3),

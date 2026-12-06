@@ -197,7 +197,7 @@ READONLY_BINARIES = {
     "git",
 }
 
-GIT_READONLY_SUBCMDS = {"status", "diff", "log", "show", "rev-parse", "ls-files", "describe", "shortlog"}
+GIT_READONLY_SUBCMDS = {"status", "diff", "log", "show", "rev-parse", "ls-files", "describe", "shortlog", "grep", "blame"}
 GIT_LOCAL_COMMIT_SUBCMDS = {"add", "commit"}
 SHELL_WRAPPERS = {"bash", "sh", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "env"}
 SUBSYSTEM_WRAPPERS = {"wsl", "wsl.exe", "ssh", "ssh.exe", "docker", "docker.exe", "podman"}
@@ -526,18 +526,11 @@ _split_shell_clauses = _shell_lex.split_shell_clauses
 
 
 def _safe_split_clause_tokens(clause: str) -> List[str]:
-    try:
-        return shlex.split(clause, posix=(os.name != "nt"))
-    except ValueError:
-        return clause.split()
+    return _shell_lex.safe_split_tokens(clause)
 
 
 def _strip_token_quotes(tok: str) -> str:
-    s = tok.strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
-        inner = s[1:-1]
-        return inner.replace('\\"', '"') if s[0] == '"' else inner.replace("''", "'")
-    return s
+    return _shell_lex.unquote_shell_word(tok)
 
 
 _unquote_split_string_payload = _shell_lex.unquote_split_string_payload
@@ -556,6 +549,13 @@ def _unwrap_clause_or_shell(tokens: List[str]) -> Tuple[List[str], Optional[str]
         if head_raw == "&":
             idx += 1
             continue
+        if head_name == "eval":
+            idx += 1
+            if idx < n and _strip_token_quotes(tokens[idx]) == "--":
+                idx += 1
+            if idx >= n:
+                return [], ""
+            return [], " ".join(_strip_token_quotes(t) for t in tokens[idx:])
         if head_name == "env":
             idx += 1
             while idx < n and _strip_token_quotes(tokens[idx]).startswith("-"):
@@ -587,12 +587,12 @@ def _unwrap_clause_or_shell(tokens: List[str]) -> Tuple[List[str], Optional[str]
                 return [], None
             idx = wrapped["next_idx"]
             continue
-        if head_name in SHELL_WRAPPERS:
+        if head_name in SHELL_WRAPPERS or head_name in ("dash", "ksh", "mksh", "ash"):
             shell_idx = idx
             idx += 1
             is_cmd_shell = head_name in ("cmd", "cmd.exe")
             is_ps_shell = head_name in ("pwsh", "pwsh.exe", "powershell", "powershell.exe")
-            is_posix_shell = head_name in ("bash", "sh", "zsh")
+            is_posix_shell = head_name in ("bash", "sh", "zsh", "dash", "ksh", "mksh", "ash")
             while idx < n:
                 raw_flag = _strip_token_quotes(tokens[idx])
                 fl = raw_flag.lower()
@@ -649,10 +649,11 @@ def _unwrap_clause_or_shell(tokens: List[str]) -> Tuple[List[str], Optional[str]
                     idx += 1
                     if idx >= n:
                         return [], ""
+                    inner_sc = _strip_token_quotes(tokens[idx])
                     if n - idx == 1:
-                        return [], _strip_token_quotes(tokens[idx])
-                    rest = [_strip_token_quotes(tokens[idx])] + list(tokens[idx + 1 :])
-                    return [], " ".join(rest)
+                        return [], inner_sc
+                    outer_tail_sc = " ".join(tokens[idx + 1 :])
+                    return [], _shell_lex._combine_unwrapped_with_tail(inner_sc, outer_tail_sc)
                 if fl.startswith("-") or (is_posix_shell and raw_flag.startswith("+") and len(raw_flag) > 1) or (is_cmd_shell and fl.startswith("/")):
                     idx += 1
                     continue
@@ -667,7 +668,7 @@ def _git_subcommand(tokens: List[str]) -> Tuple[Optional[str], List[str]]:
     """跳过 git 全局选项（如 -C dir, --no-pager）提取真实子命令名"""
     i = 1
     n = len(tokens)
-    value_opts = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+    value_opts = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
     while i < n:
         tok = _strip_token_quotes(tokens[i])
         if tok in value_opts:
@@ -684,6 +685,79 @@ _strip_quoted_segments = _shell_lex.strip_quoted_segments
 
 
 _extract_cmd_substitutions = _shell_lex.extract_cmd_substitutions
+
+
+def _git_local_commit_prefix_and_args_safe(unquoted_git_toks: List[str], subargs: List[str]) -> bool:
+    """校验 freeze 态放行的 git add/commit 全局前缀，阻断 -c core.hooksPath / --exec-path / 越界 --git-dir。"""
+    idx = 1
+    n = len(unquoted_git_toks)
+    while idx < n:
+        tok = unquoted_git_toks[idx]
+        low = tok.lower()
+        if tok in ("-P", "--no-pager", "--no-optional-locks"):
+            idx += 1
+            continue
+        if tok == "-C":
+            if idx + 1 >= n:
+                return False
+            c_dir = unquoted_git_toks[idx + 1].strip()
+            if not c_dir or c_dir.startswith(("/", "\\", "~", "$", "%")) or re.match(r"^[A-Za-z]:", c_dir) or ".." in c_dir.replace("\\", "/").split("/"):
+                return False
+            idx += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            c_dir = tok[2:].strip()
+            if not c_dir or c_dir.startswith(("/", "\\", "~", "$", "%")) or re.match(r"^[A-Za-z]:", c_dir) or ".." in c_dir.replace("\\", "/").split("/"):
+                return False
+            idx += 1
+            continue
+        if tok == "-c" or (low.startswith("-c") and not low.startswith("--") and len(tok) > 2):
+            if tok == "-c":
+                if idx + 1 >= n:
+                    return False
+                kv = unquoted_git_toks[idx + 1]
+                idx += 2
+            else:
+                kv = tok[2:]
+                idx += 1
+            if "=" not in kv:
+                return False
+            k_part, v_part = kv.split("=", 1)
+            k_low = k_part.strip().lower()
+            v_low = v_part.strip().strip("\"'").lower()
+            if _shell_lex._is_safe_readonly_git_config(kv):
+                continue
+            if k_low in ("user.name", "user.email"):
+                continue
+            if k_low == "commit.gpgsign" and v_low in ("false", "true", "0", "1", "no", "yes"):
+                continue
+            return False
+        if tok.startswith("-"):
+            return False
+        break
+    for arg in subargs:
+        al = arg.lower()
+        if al == "--output" or al.startswith("--output=") or al.startswith("--ext-diff"):
+            return False
+    return True
+
+
+def _git_readonly_subargs_safe(subcmd: str, subargs: List[str]) -> bool:
+    for arg in subargs:
+        al = arg.lower()
+        if al == "--output" or al.startswith("--output="):
+            return False
+        if subcmd not in ("ls-files", "grep") and (arg == "-o" or (arg.startswith("-o") and not arg.startswith("--"))):
+            return False
+        if al.startswith("--ext-diff") or al in ("--textconv", "--filters"):
+            return False
+        if subcmd == "grep" and (
+            (arg.startswith("-") and not arg.startswith("--") and "O" in arg[1:])
+            or al == "--open-files-in-pager"
+            or al.startswith("--open-files-in-pager=")
+        ):
+            return False
+    return True
 
 
 def _git_branch_is_readonly(subargs: List[str]) -> bool:
@@ -839,15 +913,22 @@ def _classify_run_command(cmd_str: str, is_daemon: bool = False, _depth: int = 0
             return "blocked_always"
 
         if head == "git":
+            unquoted_git_toks = [_strip_token_quotes(t) for t in tokens]
             subcmd, subargs = _git_subcommand(tokens)
             if subcmd == "push":
                 return "blocked_always"
-            writes_output = any(arg == "--output" or arg.startswith("--output=") for arg in subargs)
-            if subcmd in GIT_READONLY_SUBCMDS and not has_redir and not writes_output:
+            if subcmd in GIT_READONLY_SUBCMDS and not has_redir and _shell_lex.parse_readonly_git_prefix(unquoted_git_toks)[0] and _git_readonly_subargs_safe(subcmd, subargs):
                 continue
-            if subcmd == "branch" and _git_branch_is_readonly(subargs) and not has_redir:
-                continue
-            if subcmd in GIT_LOCAL_COMMIT_SUBCMDS and not has_redir:
+            if subcmd == "branch" and not has_redir and _git_branch_is_readonly(subargs) and _git_readonly_subargs_safe(subcmd, subargs):
+                # 同步复用 parse_readonly_git_prefix 校验前导 -c / --exec-path 安全性
+                probe_toks = [("status" if _strip_token_quotes(t).lower() == "branch" else _strip_token_quotes(t)) for t in tokens]
+                if _shell_lex.parse_readonly_git_prefix(probe_toks)[0]:
+                    continue
+            if (
+                subcmd in GIT_LOCAL_COMMIT_SUBCMDS
+                and not has_redir
+                and _git_local_commit_prefix_and_args_safe(unquoted_git_toks, subargs)
+            ):
                 has_git_commit_or_add = True
                 continue
             has_mutating = True

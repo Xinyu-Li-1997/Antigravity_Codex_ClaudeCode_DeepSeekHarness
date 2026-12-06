@@ -185,7 +185,7 @@ _PS_HERESTRING_PY_RE = re.compile(
     re.IGNORECASE,
 )
 _SH_HEREDOC_PY_RE = re.compile(
-    r"\bpython[0-9.]*(?:\.exe)?\b[^\r\n]*<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?\r?\n([\s\S]*?)\r?\n\1(?=\r?\n|$)",
+    r"\b(?:python[0-9.]*|py)(?:\.exe)?\b[^\r\n#;|&`]*<<-?\s*(?:(['\"])([A-Za-z0-9_.-]+)\1|\\?([A-Za-z0-9_.-]+))\r?\n([\s\S]*?)\r?\n\t*(?:\2|\3)(?=\r?\n|$)",
     re.IGNORECASE,
 )
 _DOTNET_IO_MUTATE_RE = re.compile(
@@ -352,6 +352,10 @@ def is_evidence_file(file_path_str: str) -> bool:
 
     norm_slashes = cleaned.replace("\\", "/").lower()
     if "/.system_generated/tasks/" in norm_slashes or "/.system_generated/steps/" in norm_slashes:
+        return True
+    if ("/live/" in norm_slashes and norm_slashes.endswith(".json")) or (
+        "/traces/" in norm_slashes and norm_slashes.endswith(".jsonl")
+    ):
         return True
 
     p = Path(cleaned.replace("\\", "/"))
@@ -653,8 +657,16 @@ _HARNESS_TERMINAL_LIVE_STATUSES = frozenset({
 })
 
 
+def _is_obs_live_or_trace_path(path: Path) -> bool:
+    norm = str(path).replace("\\", "/").lower()
+    return ("/live/" in norm and norm.endswith(".json")) or ("/traces/" in norm and norm.endswith(".jsonl"))
+
+
 def _safe_obs_id_token(raw: str, default: str = "S1") -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw or "").strip()).strip("_")
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw or "").strip())
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip(".")
     return cleaned[:128] if cleaned else default
 
 
@@ -682,20 +694,35 @@ def _parse_harness_obs_commands(cmd_line: str) -> Tuple[List[Dict[str, str]], bo
         norm_types = ",".join(
             sorted({part.strip().lower() for item in raw_types for part in item.split(",") if part.strip()})
         )
+        raw_streams = _dispatch_multi_options(tail, "--stream")
+        norm_streams = ",".join(
+            sorted({_safe_obs_stream_segment(part.strip()) for item in raw_streams for part in item.split(",") if part.strip()})
+        )
         obs_cmds.append({
-            "subcmd": subcmd,
-            "run_id": (_dispatch_option(tail, "--run-id") or "").strip(),
-            "stream": (_dispatch_option(tail, "--stream") or "").strip(),
-            "offset": (_dispatch_option(tail, "--offset") or "0").strip(),
-            "limit": (_dispatch_option(tail, "--limit") or "").strip(),
+            "subcmd": _unquote_shell_word(subcmd).strip(),
+            "run_id": _unquote_shell_word(_dispatch_option(tail, "--run-id") or "").strip(),
+            "stream": _unquote_shell_word(_dispatch_option(tail, "--stream") or "").strip(),
+            "streams": norm_streams,
+            "offset": _unquote_shell_word(_dispatch_option(tail, "--offset") or "0").strip(),
+            "limit": _unquote_shell_word(_dispatch_option(tail, "--limit") or "").strip(),
             "types": norm_types,
-            "mode": (_dispatch_option(tail, "--mode") or "all").strip().lower(),
-            "timeout": (_dispatch_option(tail, "--timeout") or "30").strip(),
-            "poll_interval": (_dispatch_option(tail, "--poll-interval") or "0.5").strip(),
-            "plan_dir": (_dispatch_option(tail, "--plan-dir") or "").strip(),
-            "caller": (_dispatch_option(tail, "--caller") or "auto").strip().lower(),
+            "mode": _unquote_shell_word(_dispatch_option(tail, "--mode") or "all").strip().lower(),
+            "timeout": _unquote_shell_word(_dispatch_option(tail, "--timeout") or "30").strip(),
+            "poll_interval": _unquote_shell_word(_dispatch_option(tail, "--poll-interval") or "0.5").strip(),
+            "plan_dir": _unquote_shell_word(_dispatch_option(tail, "--plan-dir") or "").strip(),
+            "caller": _unquote_shell_word(_dispatch_option(tail, "--caller") or "auto").strip().lower(),
+            "output": _unquote_shell_word(_dispatch_option(tail, "--output") or "").strip(),
         })
     return obs_cmds, bool(obs_cmds and len(obs_cmds) == len(all_cmds))
+
+
+def _safe_obs_stream_segment(raw: str) -> str:
+    text = str(raw or "").strip().replace(":", "-colon-")
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", text)
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip("._")
+    return cleaned[:128] if cleaned else "S1"
 
 
 def _harness_obs_plan_dir(query: Dict[str, str], base_cwd: Optional[str], state_dir: Path,
@@ -731,50 +758,44 @@ def _read_harness_obs_snapshot(query: Dict[str, str], base_cwd: Optional[str], s
     if plan_dir is None:
         return None
 
+    plan_key = _canonical_path_key(plan_dir)
+    out_sig = f"|out={query.get('output') or ''}" if query.get("output") else ""
     subcmd = query["subcmd"]
     run_id = query["run_id"]
-    key = f"harness_obs:{os.path.normcase(str(plan_dir))}:{subcmd}"
     live_dir = plan_dir / "live"
     if os.path.lexists(live_dir) and is_reparse_or_link(live_dir):
         return None
 
     if subcmd == "status" and not run_id:
-        try:
-            limit = int(query["limit"] or 20)
-        except ValueError:
-            return None
-        if limit <= 0:
-            return None
         list_sig: List[List[Any]] = []
         if live_dir.is_dir():
-            for cand in sorted(live_dir.glob("*.json")):
+            valid_cands: List[Tuple[int, str, int]] = []
+            for cand in live_dir.glob("*.json"):
                 if is_reparse_or_link(cand) or not cand.is_file():
                     continue
                 try:
                     st = cand.stat()
-                    list_sig.append([cand.name, int(st.st_size), int(st.st_mtime_ns)])
+                    valid_cands.append((int(st.st_mtime_ns), cand.name, int(st.st_size)))
                 except OSError:
                     continue
+            valid_cands.sort(key=lambda item: (-item[0], item[1]))
+            list_sig = [[name, sz, mt] for mt, name, sz in valid_cands[:64]]
         return {
-            "key": f"{key}:__list__",
-            "snapshot": {
-                "run_id": "__list__", "cursor": f"lim={limit}",
-                "list_sig": hashlib.sha256(json.dumps(list_sig).encode("utf-8")).hexdigest(),
-            },
+            "key": f"harness_obs:{plan_key}:status:__list__{out_sig}",
+            "snapshot": {"run_id": "__list__", "cursor": f"lim={query['limit']}", "list_sig": list_sig},
             "allow_always": False,
             "run_id": "__list__",
             "state_version": None,
             "live_status": None,
         }
 
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id):
-        return None
-    safe_rid = run_id
+    safe_rid = _safe_obs_id_token(run_id, default="unknown")
     live_file = live_dir / f"{safe_rid}.json"
     state_version: Optional[int] = None
     live_status: Optional[str] = None
-    completed_streams = []
-    expired = False
+    obs_stale = False
+    any_stream_terminal = False
+    live_streams_doc: Dict[str, Any] = {}
     if live_file.is_file() and not is_reparse_or_link(live_file):
         try:
             doc = json.loads(live_file.read_text(encoding="utf-8-sig"))
@@ -785,48 +806,61 @@ def _read_harness_obs_snapshot(query: Dict[str, str], base_cwd: Optional[str], s
                 st_str = doc.get("status")
                 if isinstance(st_str, str) and st_str.strip():
                     live_status = st_str.strip()
-                streams = doc.get("streams")
-                if isinstance(streams, dict):
-                    completed_streams = sorted(sid for sid, stream in streams.items()
-                                               if isinstance(stream, dict)
-                                               and isinstance(stream.get("status"), str)
-                                               and stream["status"] in _HARNESS_TERMINAL_LIVE_STATUSES)
-                expires = doc.get("observer_expires_epoch")
-                expired = type(expires) in (int, float) and 0 < expires <= time.time()
+                exp_ep = doc.get("observer_expires_epoch")
+                if isinstance(exp_ep, (int, float)) and not isinstance(exp_ep, bool) and time.time() > float(exp_ep):
+                    obs_stale = True
+                if isinstance(doc.get("streams"), dict):
+                    live_streams_doc = doc["streams"]
+                    any_stream_terminal = any(
+                        isinstance(sd, dict) and str(sd.get("status") or "") in (_HARNESS_TERMINAL_LIVE_STATUSES | {"completed"})
+                        for sd in live_streams_doc.values()
+                    )
         except (OSError, ValueError, RecursionError):
             pass
 
     if subcmd == "trace":
-        try:
-            offset = int(query["offset"])
-            limit = int(query["limit"] or 100)
-        except ValueError:
-            return None
-        if offset < 0 or limit <= 0:
-            return None
         traces_dir = plan_dir / "traces"
         trace_size: Optional[int] = None
-        safe_stream = _safe_obs_id_token(query["stream"]) if query["stream"] else ""
+        req_stream = query["stream"]
+        safe_stream = _safe_obs_stream_segment(req_stream) if req_stream else ""
         if traces_dir.is_dir() and not is_reparse_or_link(traces_dir):
             tpath: Optional[Path] = None
             if safe_stream:
-                tpath = traces_dir / f"{safe_rid}_{safe_stream}.jsonl"
+                for cand_name in (f"{safe_rid}__{safe_stream}.jsonl", f"{safe_rid}_{safe_stream}.jsonl"):
+                    cp = traces_dir / cand_name
+                    if cp.is_file() and not is_reparse_or_link(cp):
+                        tpath = cp
+                        break
             else:
-                cands = sorted(
-                    p for p in traces_dir.glob(f"{safe_rid}_*.jsonl")
-                    if p.is_file() and not is_reparse_or_link(p)
-                )
-                if cands:
-                    tpath = cands[0]
-                    safe_stream = tpath.stem[len(safe_rid) + 1:]
+                if live_streams_doc:
+                    first_sid = sorted(live_streams_doc.keys())[0]
+                    seg = _safe_obs_stream_segment(first_sid)
+                    for cand_name in (f"{safe_rid}__{seg}.jsonl", f"{safe_rid}_{seg}.jsonl"):
+                        cp = traces_dir / cand_name
+                        if cp.is_file() and not is_reparse_or_link(cp):
+                            tpath = cp
+                            break
+                if tpath is None:
+                    cands = sorted(
+                        p for p in traces_dir.glob(f"{safe_rid}__*.jsonl")
+                        if p.is_file() and not is_reparse_or_link(p)
+                    )
+                    if not cands:
+                        cands = sorted(
+                            p for p in traces_dir.glob(f"{safe_rid}_*.jsonl")
+                            if p.is_file() and not is_reparse_or_link(p)
+                            and p.stem[len(safe_rid) + 1 :] in {_safe_obs_stream_segment(k) for k in (live_streams_doc or {"S1": 1})}
+                        )
+                    if cands:
+                        tpath = cands[0]
             if tpath is not None and tpath.is_file() and not is_reparse_or_link(tpath):
                 try:
                     trace_size = int(tpath.stat().st_size)
                 except OSError:
                     trace_size = None
-        cursor_sig = f"off={offset}|lim={min(limit, 1000)}|types={query['types']}"
+        cursor_sig = f"off={query['offset']}|lim={query['limit']}|types={query['types']}"
         return {
-            "key": f"{key}:{safe_rid}:{safe_stream or 'S1'}",
+            "key": f"harness_obs:{plan_key}:trace:{safe_rid}:{safe_stream}{out_sig}",
             "snapshot": {
                 "run_id": safe_rid,
                 "cursor": cursor_sig,
@@ -839,44 +873,62 @@ def _read_harness_obs_snapshot(query: Dict[str, str], base_cwd: Optional[str], s
             "live_status": live_status,
         }
 
-    receipt = plan_dir / "receipts" / f"{safe_rid}_receipt.json"
-    published = not is_reparse_or_link(receipt.parent) and receipt.is_file() and not is_reparse_or_link(receipt)
-    stale = expired and not published and live_status not in _HARNESS_TERMINAL_LIVE_STATUSES
+    receipt_fp = plan_dir / "receipts" / f"{safe_rid}_receipt.json"
+    published = not is_reparse_or_link(receipt_fp.parent) and receipt_fp.is_file() and not is_reparse_or_link(receipt_fp)
+    stale_eff = obs_stale and not published and live_status not in _HARNESS_TERMINAL_LIVE_STATUSES
     if subcmd == "wait":
         try:
-            timeout = float(query["timeout"])
-            interval = float(query["poll_interval"]) or 0.5
+            timeout_v = float(query.get("timeout") or "30")
+            interval_v = float(query.get("poll_interval") or "0.5") or 0.5
         except ValueError:
             return None
-        if not math.isfinite(timeout) or not math.isfinite(interval):
+        if not math.isfinite(timeout_v) or not math.isfinite(interval_v):
             return None
-        immediate = (not live_status or published or stale or live_status in _HARNESS_TERMINAL_LIVE_STATUSES
-                     or (query["mode"] == "any" and bool(completed_streams)))
+        req_stream_set = {s for s in (query.get("streams") or "").split(",") if s}
+        done_stream_pairs = sorted(
+            f"{_safe_obs_stream_segment(k)}:{sd.get('status')}"
+            for k, sd in (live_streams_doc or {}).items()
+            if isinstance(sd, dict)
+            and str(sd.get("status") or "") in (_HARNESS_TERMINAL_LIVE_STATUSES | {"completed"})
+            and (not req_stream_set or _safe_obs_stream_segment(k) in req_stream_set)
+        )
+        effective_any_done = bool(done_stream_pairs) if req_stream_set else any_stream_terminal
+        is_terminal = (
+            live_status is None
+            or published
+            or live_status in _HARNESS_TERMINAL_LIVE_STATUSES
+            or stale_eff
+            or (query["mode"] == "any" and effective_any_done)
+        )
+        wait_sv = (
+            ",".join(done_stream_pairs)
+            if (query["mode"] == "any" and effective_any_done and live_status not in _HARNESS_TERMINAL_LIVE_STATUSES and not stale_eff)
+            else state_version
+        )
+        stream_key_part = f":{query['streams']}" if query.get("streams") else ""
         return {
-            "key": f"{key}:{safe_rid}",
+            "key": f"harness_obs:{plan_key}:wait:{safe_rid}:{query['mode']}{stream_key_part}{out_sig}",
             "snapshot": {
                 "run_id": safe_rid,
-                "cursor": f"mode={query['mode']}",
-                "state_version": state_version,
+                "cursor": f"mode={query['mode']}|stale={stale_eff}|any_done={effective_any_done}",
+                "state_version": wait_sv,
                 "live_status": live_status,
-                "completed_streams": completed_streams,
-                "stale": stale,
                 "receipt_exists": published,
             },
-            "allow_always": not immediate and timeout >= max(0.05, min(5.0, interval)),
+            "allow_always": (not is_terminal) and timeout_v >= max(0.05, min(5.0, interval_v)),
             "run_id": safe_rid,
             "state_version": state_version,
-            "live_status": live_status,
+            "live_status": live_status or ("stale" if stale_eff else "not_found"),
         }
 
     return {
-        "key": f"{key}:{safe_rid}",
+        "key": f"harness_obs:{plan_key}:status:{safe_rid}{out_sig}",
         "snapshot": {
             "run_id": safe_rid,
             "cursor": "",
             "state_version": state_version,
             "live_status": live_status,
-            "stale": stale,
+            "stale": stale_eff,
             "receipt_exists": published,
         },
         "allow_always": False,
@@ -902,7 +954,7 @@ def _check_harness_obs_polling_locked(
     state_file = state_dir / f"{sid}_status_guard.json"
     state = _load_guard_state(state_file, sid, logs_dir, client=client)
     records = state.setdefault("records", {})
-    staged = {}
+    staged: Dict[str, Any] = {}
     for query in obs_cmds:
         obs_info = _read_harness_obs_snapshot(query, base_cwd, state_dir, client=client)
         if obs_info is None:
@@ -912,7 +964,6 @@ def _check_harness_obs_polling_locked(
         prev = staged.get(obs_key, records.get(obs_key))
         if not obs_info["allow_always"] and isinstance(prev, dict) and prev.get("snapshot") == snap:
             q_cnt = int(prev.get("queryCount", 1)) + 1
-            # 同一工具调用里尚未执行的查询不能写入已读记录。
             persisted = records.get(obs_key)
             if isinstance(persisted, dict) and persisted.get("snapshot") == snap:
                 persisted["queryCount"] = int(persisted.get("queryCount", 1)) + 1
@@ -928,8 +979,8 @@ def _check_harness_obs_polling_locked(
                 )
             elif subcmd == "wait":
                 reason = (
-                    f"【user-guard 防空转门禁阻断】运行 `{rid}` 的等待条件与状态版本（{sv}）未变。"
-                    "请查看现有状态或回执，仍在运行时可使用足够长的观察时限。"
+                    f"【user-guard 防空转门禁阻断】运行 `{rid}` 已处于终态（status={obs_info['live_status']}，state_version={sv}），"
+                    "禁止重复调用 `cae_harness.py wait` 空转；请直接读取最终回执或机械对账结果。"
                 )
             else:
                 reason = (
@@ -1006,8 +1057,8 @@ def _check_polling_locked(tool_name: str, args: Dict[str, Any], conversation_id:
         if (is_subsystem_cmd or is_posix_style_on_win) and not target_path.exists():
             return {"decision": "allow"}
 
-        # 豁免插件自身的状态与日志目录，绝不自我拦截
-        if _is_inside_dir(target_path, state_dir) or _is_inside_dir(target_path, logs_dir):
+        # 豁免插件自身的状态与日志目录（但保留 dispatch_plans/{live,traces} 防空转检测）
+        if (_is_inside_dir(target_path, state_dir) and not _is_obs_live_or_trace_path(target_path)) or _is_inside_dir(target_path, logs_dir):
             return {"decision": "allow"}
 
         fp = compute_file_fingerprint(target_path)
@@ -1590,17 +1641,11 @@ def _collect_boundary_context(
     return project_norm_keys, _BoundaryRoots(allowed_norm_keys, protected_state - {""}, policy_dir), allowed_resolved_keys, project_display, base_cwd
 
 
-_decode_ansi_c_quotes = _shell_lex.decode_ansi_c_quotes
-
-
-_unquote_shell_word = _shell_lex.unquote_shell_word
-
-
-def _touches_policy(key, policy_dir):
+def _touches_policy(key: str, policy_dir: str) -> bool:
     return bool(key and policy_dir and (_is_under_norm_key(key, policy_dir) or _is_under_norm_key(policy_dir, key)))
 
 
-def _policy_target(target, base_cwd, policy_dir, *, from_shell=True):
+def _policy_target(target: str, base_cwd: Optional[str], policy_dir: str, *, from_shell: bool = True) -> bool:
     key = _normalize_cross_env_lexical(target, base_cwd, from_shell=from_shell)
     if _touches_policy(key, policy_dir):
         return True
@@ -1608,6 +1653,12 @@ def _policy_target(target, base_cwd, policy_dir, *, from_shell=True):
     return physical is not None and _touches_policy(
         _normalize_cross_env_lexical(str(physical), from_shell=False), policy_dir,
     )
+
+
+_decode_ansi_c_quotes = _shell_lex.decode_ansi_c_quotes
+
+
+_unquote_shell_word = _shell_lex.unquote_shell_word
 
 
 def _is_write_target_allowed(
@@ -1686,7 +1737,7 @@ def _extract_and_mask_inline_python(command_line: str) -> Tuple[List[str], str]:
         return f"__INLINE_PY_{idx}__"
 
     masked = _PS_HERESTRING_PY_RE.sub(lambda m_ps: _alloc_marker(m_ps.group(2)), command_line)
-    masked = _SH_HEREDOC_PY_RE.sub(lambda m_hd: _alloc_marker(m_hd.group(2)), masked)
+    masked = _SH_HEREDOC_PY_RE.sub(lambda m_hd: _alloc_marker(m_hd.group(4)), masked)
 
     def _read_inline_py_word(text: str, start_idx: int, allow_concat: bool) -> Optional[Tuple[str, int]]:
         n = len(text)
@@ -1800,6 +1851,9 @@ _AST_MODULE_CALLS = {
     "codecs": {"open"},
     "tarfile": {"open", "TarFile"},
     "zipfile": {"ZipFile"},
+    "sqlite3": {"connect"},
+    "dbm": {"open"},
+    "shelve": {"open"},
     "logging": {"FileHandler"},
     "importlib": {"import_module"},
 }
@@ -2558,6 +2612,22 @@ def _eval_ast_path_candidates(node, bindings, budget: Optional[_AstBudget] = Non
                                 return dynamic
                     return frozenset(joined_vals) or dynamic
                 return dynamic
+        if name == "as_uri" and not node.args and isinstance(node.func, ast.Attribute):
+            bases = _eval_ast_path_candidates(node.func.value, bindings, budget=budget)
+            import urllib.parse as _urlparse
+            uris = set()
+            for base in bases:
+                if not isinstance(base, str):
+                    return dynamic
+                if re.match(r"^[A-Za-z]:[/\\]", base):
+                    norm_u = _urlparse.quote(base.replace("\\", "/"), safe="/:")
+                    uris.add(f"file:///{norm_u}")
+                elif base.startswith("/"):
+                    norm_u = _urlparse.quote(base, safe="/:")
+                    uris.add(f"file://{norm_u}")
+                else:
+                    return dynamic
+            return frozenset(uris) or dynamic
         if name in ("Path", "PurePath", "WindowsPath", "PosixPath", "expanduser", "abspath", "realpath", "resolve", "join", "joinpath", "str"):
             parts = [_eval_ast_path_candidates(arg, bindings, budget=budget) for arg in node.args]
             is_path_ctor = name in ("Path", "PurePath", "WindowsPath", "PosixPath")
@@ -3401,6 +3471,47 @@ def _scan_inline_python_code(
                                 hit = _accept_hit(f"Python 写入/修改文件 ({label} mode='{mode_s}')", _format_ast_candidates(tgt), snippet)
                                 if hit:
                                     return hit
+                    elif qualname == "sqlite3.connect":
+                        tgt = _ast_call_arg_candidates(node, 0, ("database",), bindings)
+                        uri_true = any(
+                            kw.arg == "uri" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                            for kw in node.keywords
+                        )
+                        filtered_db: set = set()
+                        for db_cand in tgt:
+                            if isinstance(db_cand, str):
+                                s_db = db_cand.strip()
+                                if s_db == ":memory:" or (uri_true and s_db.startswith("file::memory:")):
+                                    continue
+                                if uri_true and s_db.startswith("file:"):
+                                    path_part, _, q_part = s_db[5:].partition("?")
+                                    if re.search(r"(?:^|[?&])(?:mode=ro|immutable=1)(?:&|$)", q_part):
+                                        continue
+                                    import urllib.parse as _urlparse
+                                    dec_p = _urlparse.unquote(path_part)
+                                    filtered_db.add(dec_p or _AST_DYNAMIC)
+                                    continue
+                            filtered_db.add(db_cand)
+                        if filtered_db and _bad(frozenset(filtered_db)):
+                            hit = _accept_hit(
+                                "Python 连接/创建外部 SQLite 数据库 (sqlite3.connect)",
+                                _format_ast_candidates(frozenset(filtered_db)),
+                                snippet,
+                            )
+                            if hit:
+                                return hit
+                    elif qualname in ("dbm.open", "shelve.open"):
+                        flag_cands = _ast_call_arg_candidates(node, 1, ("flag",), bindings, default="c")
+                        if not (flag_cands and all(isinstance(fv, str) and fv == "r" for fv in flag_cands)):
+                            tgt = _ast_call_arg_candidates(node, 0, ("file", "filename"), bindings)
+                            if _bad(tgt):
+                                hit = _accept_hit(
+                                    f"Python 写入/创建键值数据库 ({qualname})",
+                                    _format_ast_candidates(tgt),
+                                    snippet,
+                                )
+                                if hit:
+                                    return hit
                     elif qualname in ("tarfile.open", "tarfile.TarFile"):
                         is_mut, mode_s = _tarfile_open_mode_is_mutating(node, 1, bindings)
                         if is_mut:
@@ -3924,17 +4035,44 @@ def _scan_workflow_python_code(
     return None
 
 
+def _has_link_between(child: Path, root: Path) -> bool:
+    cur = child
+    while True:
+        if os.path.lexists(cur) and is_reparse_or_link(cur):
+            return True
+        if cur == root or cur.parent == cur:
+            break
+        cur = cur.parent
+    return os.path.lexists(root) and is_reparse_or_link(root)
+
+
 def _is_trusted_readonly_skill_root(target_path: Path) -> bool:
-    gemini_home = Path.home() / ".gemini"
+    if is_reparse_or_link(target_path):
+        return False
+    home = Path.home()
+    gemini_home = home / ".gemini"
     skill_roots = (
+        HOOKS_DIR.parent / "skills",
+        gemini_home / "skills",
+        gemini_home / "extensions",
         gemini_home / "antigravity" / "builtin" / "skills",
         gemini_home / "antigravity" / "builtin" / "plugins",
         gemini_home / "antigravity" / "skills",
         gemini_home / "antigravity" / "plugins",
         gemini_home / "config" / "skills",
         gemini_home / "config" / "plugins",
+        home / ".codex" / "skills",
+        home / ".codex" / "plugins",
+        home / ".claude" / "skills",
+        home / ".claude" / "plugins",
+        home / ".dsh" / "skills",
+        home / ".dsh" / "plugins",
     )
-    return any(_is_inside_dir(target_path, root) for root in skill_roots if root.exists())
+    for root in skill_roots:
+        if root.exists() and not is_reparse_or_link(root) and _is_inside_dir(target_path, root):
+            if not _has_link_between(target_path, root):
+                return True
+    return False
 
 
 def _detect_workflow_external_mutation(
@@ -4126,11 +4264,56 @@ def _looks_like_explicit_or_escaped_path(tok: str) -> bool:
     s = tok.strip().strip("\"'")
     if not s or s == "__INLINE_PY__" or s.startswith("__INLINE_PY_"):
         return False
+    if ".." in s.replace("\\", "/").split("/"):
+        return True
     if re.match(r"^[A-Za-z]:", s) or s.startswith(("\\\\", "//", "~", "..", "$HOME", "${HOME}", "$env:", "%")):
         return True
     if s.startswith("/") and not re.fullmatch(r"/[A-Za-z0-9?]", s):
         return True
     return False
+
+
+def _split_dotnet_call_args(raw_args: str) -> List[str]:
+    parts: List[str] = []
+    cur: List[str] = []
+    q: Optional[str] = None
+    i = 0
+    n = len(raw_args)
+    while i < n:
+        ch = raw_args[i]
+        if q is not None:
+            if ch == "`" and q == '"' and i + 1 < n:
+                cur.append(raw_args[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                if q == "'" and i + 1 < n and raw_args[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                q = None
+                i += 1
+                continue
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            continue
+        if ch == ",":
+            val = "".join(cur).strip()
+            if val:
+                parts.append(val)
+            cur.clear()
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 _pos_inside_quotes = _shell_lex.pos_inside_quotes
@@ -4292,6 +4475,7 @@ def _detect_installer_boundary(
             "--app", "--target-dir", "--codex-home", "--codex-skills-dir", "--claude-home", "--dsh-home",
             "--ccswitch-db", "--zotero-cmd", "--codex-handoff-mode", "--codex-handoff-compactions",
             "--claude-handoff-mode", "--claude-handoff-compactions",
+            "--export-cloud-skills", "--verify-handoff", "--apply-handoff",
         }
         options = {flag: [] for flag in value_flags}
         switches = set()
@@ -4312,7 +4496,21 @@ def _detect_installer_boundary(
                 options[flag].append(value)
             else:
                 switches.add(flag.lower() if not equal else token.lower())
-        if switches & {"--dry-run", "-dryrun", "--probe-apps", "--audit-upgrade"}:
+        if switches & {"--dry-run", "-dryrun", "--probe-apps", "--audit-upgrade"} or options["--verify-handoff"]:
+            continue
+        if options["--export-cloud-skills"]:
+            for raw_ex in options["--export-cloud-skills"]:
+                exp_ex = _expand_host_vars(_unquote_shell_word(raw_ex), base_cwd=base_cwd)
+                if _has_unexpanded_dynamic_var(exp_ex, is_cmd_or_win=(wsl_distribution is not None)) or not _is_write_target_allowed(
+                    exp_ex, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+                ):
+                    return "导出云端技能至项目目录外 (install.py --export-cloud-skills)", raw_ex, _compact_snippet(clause)
+            continue
+        if options["--apply-handoff"]:
+            if not _is_write_target_allowed(
+                ".", base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+            ):
+                return "在项目目录外合入云端交接批次 (install.py --apply-handoff)", options["--apply-handoff"][-1], _compact_snippet(clause)
             continue
         target_dirs = options["--target-dir"]
         skills_dirs = options["--codex-skills-dir"]
@@ -4352,6 +4550,416 @@ def _detect_installer_boundary(
             "~/.gemini/config/plugins/user-guard, ~/.codex, ~/.claude, ~/.dsh",
             _compact_snippet(m_inst.group(0)),
         )
+    return None
+
+
+_HARNESS_CLI_WRITE_FLAGS = (
+    "--output", "--output-md", "--save-baseline", "--emit-spec",
+    "--save-ticket", "--out-dir", "--packet-dir", "--plan-dir",
+    "--emit-rebased-case", "--emit-downgraded-case", "--manifest-out",
+    "--sync-generation",
+)
+
+
+def _match_harness_write_flag(low_opt: str) -> Optional[str]:
+    if low_opt in _HARNESS_CLI_WRITE_FLAGS:
+        return low_opt
+    if low_opt.startswith("--") and len(low_opt) >= 5 and low_opt not in ("--no-redact-output",):
+        hits = [fl for fl in _HARNESS_CLI_WRITE_FLAGS if fl.startswith(low_opt)]
+        if hits:
+            return hits[0]
+    return None
+_GIT_EXEC_CONFIG_KEYS = (
+    "core.fsmonitor", "core.sshcommand", "core.hooks", "core.editor",
+    "core.pager", "diff.external", "gpg.program", "gpg.ssh.program",
+    "credential.helper", "uploadpack.", "receivepack.",
+)
+
+
+def _is_trusted_installed_guard_path(cand: str, base_cwd: Optional[str]) -> bool:
+    try:
+        raw_p = Path(cand).expanduser()
+        resolved = (raw_p if raw_p.is_absolute() else (Path(base_cwd or Path.cwd()) / raw_p)).resolve()
+        plugin_root = HOOKS_DIR.parent.resolve()
+        return _is_inside_dir(resolved, plugin_root)
+    except OSError:
+        return False
+
+
+def _is_protected_guard_state_file(cand: str, base_cwd: Optional[str]) -> bool:
+    """拦截通过 --output 等参数直接覆写 hooks/state 根级受保护状态文件（允许 dispatch_plans 子目录）。"""
+    try:
+        raw_p = Path(cand).expanduser()
+        resolved = (raw_p if raw_p.is_absolute() else (Path(base_cwd or Path.cwd()) / raw_p)).resolve()
+    except OSError:
+        return False
+    norm = resolved.as_posix().lower()
+    if "/dispatch_plans/" in norm or norm.endswith("/dispatch_plans"):
+        return False
+    base_name = resolved.name.lower()
+    if base_name in ("policy.json", "lifecycle.log") or base_name.endswith((
+        "_status_guard.json", "_handoff_gate.json", "_repeat_guard.json", ".pub_intent.json",
+    )):
+        return True
+    state_roots = [HOOKS_DIR / "state"]
+    env_st = os.environ.get("CAE_CALLER_STATE_DIR")
+    if env_st:
+        state_roots.append(Path(env_st))
+    for st_root in state_roots:
+        try:
+            st_res = st_root.resolve()
+            if _is_inside_dir(resolved, st_res) and not _is_inside_dir(resolved, st_res / "dispatch_plans"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _detect_managed_cli_output_mutation(
+    cmd_tokens: List[str],
+    effective_cwd: Optional[str],
+    allowed_norm_keys: Any,
+    allowed_resolved_keys: Any,
+    allow_os_temp: bool,
+    wsl_distribution: Optional[str],
+    msys_shell: bool,
+    clause: str,
+    *,
+    local_vars: Optional[Dict[str, str]] = None,
+    allow_dynamic_unresolved: bool = False,
+) -> Optional[Tuple[str, str, str]]:
+    names = [_dispatch_command_name(tok) for tok in cmd_tokens]
+    managed_script = next((n for n in ("cae_harness.py", "axiom_gate.py", "fleet_state.py", "cloud_handoff_guard.py") if n in names), None)
+    if managed_script is None:
+        return None
+    tail = cmd_tokens[names.index(managed_script) + 1 :]
+    i = 0
+    while i < len(tail):
+        tok = tail[i]
+        low = tok.lower()
+        flag_matched: Optional[str] = None
+        raw_val: Optional[str] = None
+        if "=" in low and low.startswith("--"):
+            opt_part, val_part = tok.split("=", 1)
+            matched = _match_harness_write_flag(opt_part.lower())
+            if matched:
+                flag_matched = matched
+                raw_val = val_part
+            i += 1
+        else:
+            matched = _match_harness_write_flag(low)
+            if matched and i + 1 < len(tail):
+                flag_matched = matched
+                raw_val = tail[i + 1]
+                i += 2
+            else:
+                i += 1
+        if flag_matched and raw_val:
+            unq = _substitute_shell_local_vars(_unquote_shell_word(raw_val), local_vars or {})
+            exp = _expand_host_vars(unq, base_cwd=effective_cwd)
+            if _has_unexpanded_dynamic_var(exp, is_cmd_or_win=(wsl_distribution is not None)):
+                if not allow_dynamic_unresolved:
+                    return f"{managed_script} 输出参数指向未解析动态路径 ({flag_matched})", raw_val, _compact_snippet(clause)
+                continue
+            if _is_protected_guard_state_file(exp, effective_cwd):
+                return f"覆写受保护门禁状态文件 ({managed_script} {flag_matched})", raw_val, _compact_snippet(clause)
+            if not _is_write_target_allowed(
+                exp, effective_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+            ):
+                return f"{managed_script} 写输出越界 ({flag_matched})", raw_val, _compact_snippet(clause)
+    return None
+
+
+def _detect_git_option_or_subcmd_mutation(
+    cmd_tokens: List[str],
+    effective_cwd: Optional[str],
+    allowed_norm_keys: Any,
+    allowed_resolved_keys: Any,
+    allow_os_temp: bool,
+    wsl_distribution: Optional[str],
+    msys_shell: bool,
+    clause: str,
+    *,
+    local_vars: Optional[Dict[str, str]] = None,
+) -> Optional[Tuple[str, str, str]]:
+    git_cwd = effective_cwd
+    git_wt_or_dir_cands: List[Tuple[str, str]] = []
+    i = 1
+    n = len(cmd_tokens)
+    subcmd = ""
+    while i < n:
+        tok = cmd_tokens[i]
+        low = tok.lower()
+        if low in ("--work-tree", "--git-dir") and i + 1 < n:
+            git_wt_or_dir_cands.append((low, cmd_tokens[i + 1]))
+            i += 2
+            continue
+        if low.startswith(("--work-tree=", "--git-dir=")):
+            opt_k, opt_v = tok.split("=", 1)
+            git_wt_or_dir_cands.append((opt_k.lower(), opt_v))
+            i += 1
+            continue
+        if tok == "-C" and i + 1 < n:
+            c_exp = _expand_host_vars(_unquote_shell_word(cmd_tokens[i + 1]), base_cwd=git_cwd)
+            git_cwd = _ast_resolve_cwd(c_exp, git_cwd) if not _has_unexpanded_dynamic_var(c_exp) else None
+            i += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            c_exp = _expand_host_vars(_unquote_shell_word(tok[2:]), base_cwd=git_cwd)
+            git_cwd = _ast_resolve_cwd(c_exp, git_cwd) if not _has_unexpanded_dynamic_var(c_exp) else None
+            i += 1
+            continue
+        if tok == "-c" and i + 1 < n:
+            kv = _unquote_shell_word(cmd_tokens[i + 1])
+            ck, _, cv = kv.partition("=")
+            ck = ck.strip().lower()
+            cv_clean = cv.strip().strip("\"'").lower()
+            is_safe_pager = (ck == "core.pager" or ck.startswith("pager.")) and cv_clean in ("", "cat", "false", "off", "0", "none")
+            if not is_safe_pager and (
+                ck.startswith(_GIT_EXEC_CONFIG_KEYS)
+                or ck.startswith(("alias.", "pager.", "filter.", "protocol."))
+                or (ck.startswith("diff.") and ck.endswith((".textconv", ".command")))
+            ):
+                return "Git 危险动态命令配置注入 (git -c)", kv, _compact_snippet(clause)
+            i += 2
+            continue
+        if low.startswith("-c") and len(tok) > 2 and "=" in tok:
+            kv = _unquote_shell_word(tok[2:])
+            ck, _, cv = kv.partition("=")
+            ck = ck.strip().lower()
+            cv_clean = cv.strip().strip("\"'").lower()
+            is_safe_pager = (ck == "core.pager" or ck.startswith("pager.")) and cv_clean in ("", "cat", "false", "off", "0", "none")
+            if not is_safe_pager and (
+                ck.startswith(_GIT_EXEC_CONFIG_KEYS)
+                or ck.startswith(("alias.", "pager.", "filter.", "protocol."))
+                or (ck.startswith("diff.") and ck.endswith((".textconv", ".command")))
+            ):
+                return "Git 危险动态命令配置注入 (git -c)", kv, _compact_snippet(clause)
+            i += 1
+            continue
+        if not tok.startswith("-"):
+            subcmd = low
+            i += 1
+            break
+        i += 1
+    rest = cmd_tokens[i:]
+    if git_wt_or_dir_cands and subcmd not in _shell_lex.READONLY_GIT_SUBCOMMANDS:
+        for opt_k, opt_v in git_wt_or_dir_cands:
+            subbed_wt = _substitute_shell_local_vars(_unquote_shell_word(opt_v), local_vars or {})
+            exp_wt = _expand_host_vars(subbed_wt, base_cwd=git_cwd)
+            if _has_unexpanded_dynamic_var(exp_wt, is_cmd_or_win=(wsl_distribution is not None)) or not _is_write_target_allowed(
+                exp_wt, git_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+            ):
+                return f"Git 跨工作区树或仓库变更 ({opt_k})", opt_v, _compact_snippet(clause)
+    if subcmd == "reflog":
+        act = next((a.lower() for a in rest if a and not a.startswith("-")), "show")
+        if act in ("expire", "delete"):
+            return f"清理或删除 Git 引用日志 (git reflog {act})", f"reflog {act}", _compact_snippet(clause)
+    j = 0
+    while j < len(rest):
+        arg = rest[j]
+        al = arg.lower()
+        out_cand: Optional[str] = None
+        allow_short_o = subcmd not in ("ls-files", "grep")
+        if (al == "--output" or (allow_short_o and al == "-o")) and j + 1 < len(rest):
+            out_cand = rest[j + 1]
+            j += 2
+        elif al.startswith("--output="):
+            out_cand = arg.split("=", 1)[1]
+            j += 1
+        elif allow_short_o and arg.startswith("-o") and not arg.startswith("--") and len(arg) > 2:
+            out_cand = arg[2:]
+            j += 1
+        else:
+            j += 1
+        if out_cand:
+            subbed_o = _substitute_shell_local_vars(_unquote_shell_word(out_cand), local_vars or {})
+            exp_o = _expand_host_vars(subbed_o, base_cwd=git_cwd)
+            if _has_unexpanded_dynamic_var(exp_o, is_cmd_or_win=(wsl_distribution is not None)) or not _is_write_target_allowed(
+                exp_o, git_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+            ):
+                return "Git 输出文件越界写入 (git --output/-o)", out_cand, _compact_snippet(clause)
+    return None
+
+
+_TRUSTED_SYSTEM_EXEC_PREFIXES = (
+    "/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/",
+    "/opt/homebrew/bin/", "/snap/bin/", "/nix/store/",
+)
+_SCRIPT_INTERPRETER_HEADS = (
+    "python", "python3", "python3.11", "python3.12", "python3.13", "py",
+    "perl", "ruby", "node", "lua", "julia", "php", "rscript", "cscript", "wscript",
+)
+
+
+def _is_trusted_system_binary_path(cand: str, base_cwd: Optional[str]) -> bool:
+    norm = str(cand or "").replace("\\", "/")
+    low = norm.lower()
+    if any(low.startswith(pfx) for pfx in _TRUSTED_SYSTEM_EXEC_PREFIXES):
+        return True
+    if re.match(r"^[a-z]:/(?:windows/system32|program files|program files \(x86\))/", low):
+        return True
+    try:
+        home_posix = Path.home().resolve().as_posix().rstrip("/")
+        raw_p = Path(cand).expanduser()
+        res_posix = (raw_p if raw_p.is_absolute() else (Path(base_cwd or Path.cwd()) / raw_p)).resolve().as_posix()
+        for rel_bin in ("/.elan/bin/", "/.cargo/bin/", "/.local/bin/", "/.pyenv/", "/miniconda", "/anaconda"):
+            if res_posix.startswith(home_posix + rel_bin):
+                return True
+    except OSError:
+        pass
+    if _is_trusted_installed_guard_path(cand, base_cwd):
+        return True
+    try:
+        raw_c = Path(cand).expanduser()
+        abs_c = raw_c if raw_c.is_absolute() else (Path(base_cwd or Path.cwd()) / raw_c)
+        if _is_trusted_readonly_skill_root(abs_c):
+            return True
+        repo_anc = HOOKS_DIR.parents[2] if len(HOOKS_DIR.parents) >= 3 else None
+        if (
+            repo_anc is not None
+            and (repo_anc / "template" / "user-guard" / "plugin.json").is_file()
+            and _is_inside_dir(abs_c, repo_anc)
+            and not _has_link_between(abs_c, repo_anc)
+        ):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _detect_external_shell_script_invocation(
+    head_low: str,
+    cmd_tokens: List[str],
+    effective_cwd: Optional[str],
+    allowed_norm_keys: Any,
+    allowed_resolved_keys: Any,
+    allow_os_temp: bool,
+    wsl_distribution: Optional[str],
+    msys_shell: bool,
+    clause: str,
+    *,
+    local_vars: Optional[Dict[str, str]] = None,
+    allow_dynamic_unresolved: bool = False,
+) -> Optional[Tuple[str, str, str]]:
+    _managed_entry_names = ("cae_harness.py", "axiom_gate.py", "fleet_state.py", "cloud_handoff_guard.py", "install.py", "install.ps1", "install.sh")
+    raw_head_unq = _substitute_shell_local_vars(_unquote_shell_word(cmd_tokens[0]), local_vars or {})
+    raw_head_base = Path(raw_head_unq.replace("\\", "/")).name.lower()
+    if raw_head_unq == "__UGUARD_STDIN_SCRIPT_BODY__":
+        return "通过标准输入 Heredoc 执行未受审非 Python 脚本", "<heredoc_script>", _compact_snippet(clause)
+    if ("/" in raw_head_unq or "\\" in raw_head_unq) and head_low not in ("cd", "chdir", "pushd") and raw_head_base not in _managed_entry_names:
+        exp_head = _expand_host_vars(raw_head_unq, base_cwd=effective_cwd)
+        if _has_unexpanded_dynamic_var(exp_head, is_cmd_or_win=(wsl_distribution is not None)):
+            if not allow_dynamic_unresolved:
+                return "直接执行未解析动态路径程序", cmd_tokens[0], _compact_snippet(clause)
+        elif not _is_trusted_system_binary_path(exp_head, effective_cwd) and not _is_write_target_allowed(
+            exp_head, effective_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+        ):
+            return f"直接执行工作区外脚本或可执行文件 ({cmd_tokens[0]})", cmd_tokens[0], _compact_snippet(clause)
+
+    is_py_or_interp = head_low in _SCRIPT_INTERPRETER_HEADS or bool(re.fullmatch(r"python3\.[0-9]+", head_low))
+    if not is_py_or_interp and head_low not in ("bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "pwsh", "powershell", "source", "."):
+        return None
+    i = 1
+    n = len(cmd_tokens)
+    script_arg: Optional[str] = None
+    while i < n:
+        tok = cmd_tokens[i]
+        low = tok.lower()
+        if is_py_or_interp:
+            if tok == "--":
+                if i + 1 < n:
+                    script_arg = cmd_tokens[i + 1]
+                break
+            if low in ("-c", "-m", "-e", "--eval", "--version", "-v", "-h", "--help"):
+                return None
+            if head_low in ("perl", "ruby", "node", "lua", "php") and (low.startswith(("-e", "-m")) and len(low) > 2):
+                return None
+            if low in ("-w", "-x") and head_low.startswith("python") and i + 1 < n:
+                # python -W ignore / -X utf8 take 1 option value
+                i += 2
+                continue
+            if tok in ("-W", "-X", "--check-hash-based-pycs") and i + 1 < n:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            script_arg = tok
+            break
+        elif head_low in ("pwsh", "powershell"):
+            if low in ("-file", "-f") and i + 1 < len(cmd_tokens):
+                script_arg = cmd_tokens[i + 1]
+                break
+            if low in ("-executionpolicy", "-ep", "-windowstyle", "-w", "-inputformat", "-outputformat", "-configurationname", "-workingdirectory") and i + 1 < n:
+                i += 2
+                continue
+            if low in ("-command", "-c", "-encodedcommand", "-enc", "-ec", "-version", "-v", "-help", "-h", "-?"):
+                return None
+            if tok.startswith("-"):
+                i += 1
+                continue
+            script_arg = tok
+            break
+        elif head_low in ("source", "."):
+            if tok == "--":
+                i += 1
+                continue
+            script_arg = tok
+            break
+        else:
+            if tok == "--":
+                if i + 1 < n:
+                    script_arg = cmd_tokens[i + 1]
+                break
+            if low in ("--rcfile", "--init-file") and i + 1 < n:
+                script_arg = cmd_tokens[i + 1]
+                break
+            if low.startswith(("--rcfile=", "--init-file=")):
+                script_arg = tok.split("=", 1)[1]
+                break
+            if low in ("--version", "--help", "-s") or re.fullmatch(r"-[a-z]*c", low):
+                return None
+            if tok in ("-o", "+o", "-O", "+O") and i + 1 < n:
+                i += 2
+                continue
+            if tok.startswith(("-", "+")):
+                i += 1
+                continue
+            script_arg = tok
+            break
+    if not script_arg:
+        return None
+    unq = _substitute_shell_local_vars(_unquote_shell_word(script_arg), local_vars or {})
+    if not unq or unq == "-":
+        return None
+    _cand_base_low = Path(unq.replace("\\", "/")).name.lower()
+    if _cand_base_low in _managed_entry_names:
+        # B1.4: 仅当目标不指向工作区与受信根之外真实存在的伪造同名文件（或已具备合法受管子命令/帮助标志）时委派给受管 CLI 校验器
+        _exp_m = _expand_host_vars(unq, base_cwd=effective_cwd)
+        _m_phys = _resolve_nearest_existing(_exp_m, effective_cwd)
+        _m_real_file = False
+        try:
+            _raw_mp = Path(_exp_m).expanduser()
+            _abs_mp = _raw_mp if _raw_mp.is_absolute() else (Path(effective_cwd or Path.cwd()) / _raw_mp)
+            _m_real_file = _abs_mp.is_file()
+        except OSError:
+            _m_real_file = False
+        if not _m_real_file or _is_trusted_system_binary_path(_exp_m, effective_cwd) or _is_write_target_allowed(
+            _exp_m, effective_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+        ) or _cand_base_low in ("install.py", "install.ps1", "install.sh"):
+            return None
+    exp = _expand_host_vars(unq, base_cwd=effective_cwd)
+    if _has_unexpanded_dynamic_var(exp, is_cmd_or_win=(wsl_distribution is not None)):
+        if allow_dynamic_unresolved:
+            return None
+        return f"执行未解析动态路径脚本 ({head_low})", script_arg, _compact_snippet(clause)
+    if _is_trusted_system_binary_path(exp, effective_cwd):
+        return None
+    if not _is_write_target_allowed(
+        exp, effective_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+    ):
+        return f"直接执行项目外脚本 ({head_low})", script_arg, _compact_snippet(clause)
     return None
 
 
@@ -4421,12 +5029,19 @@ def _detect_command_external_mutation(
         if inner_hit:
             return inner_hit
         if outer_tail:
-            tail_hit = _detect_command_external_mutation(
-                "true " + outer_tail, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp,
-                depth + 1, wsl_distribution, msys_shell=msys_shell, allow_dynamic_unresolved=allow_dynamic_unresolved,
-            )
-            if tail_hit:
-                return tail_hit
+            top_tail_probes = ["true " + outer_tail]
+            if re.search(r"\$(?:[0-9@*]|\{[0-9@*][^}]*\}|argv\b)", unwrapped, re.I):
+                top_tail_probes.append(outer_tail)
+                top_t_words = _safe_split_tokens(outer_tail)
+                if len(top_t_words) >= 2:
+                    top_tail_probes.append(" ".join(shlex.quote(w) for w in top_t_words[1:]))
+            for top_probe in top_tail_probes:
+                tail_hit = _detect_command_external_mutation(
+                    top_probe, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp,
+                    depth + 1, wsl_distribution, msys_shell=msys_shell, allow_dynamic_unresolved=allow_dynamic_unresolved,
+                )
+                if tail_hit:
+                    return tail_hit
         return None
     py_blocks, shell_masked = _extract_and_mask_inline_python(sanitized)
 
@@ -4456,20 +5071,7 @@ def _detect_command_external_mutation(
                 ):
                     return "创建项目外 Git 工作树 (git worktree add)", wt_path, _compact_snippet(m_wt.group(0))
 
-    # 2. 检查 PowerShell .NET [IO.File] / [IO.Directory] 写删方法
-    for m_net in _DOTNET_IO_MUTATE_RE.finditer(shell_masked):
-        cls_name, method_name, raw_args = m_net.group(1), m_net.group(2), m_net.group(3)
-        parts = [p.strip().strip("\"'") for p in raw_args.split(",") if p.strip()]
-        if not parts:
-            continue
-        check_list = [parts[1]] if method_name.lower().startswith("copy") and len(parts) >= 2 else parts[:1]
-        if method_name.lower().startswith("move") and len(parts) >= 2:
-            check_list = parts[:2]
-        for cand in check_list:
-            if _looks_like_explicit_or_escaped_path(cand) and not _is_write_target_allowed(
-                cand, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution
-            ):
-                return f".NET 文件写删操作 ([IO.{cls_name}]::{method_name})", cand, _compact_snippet(m_net.group(0))
+    # 2. PowerShell .NET [IO.File] / [IO.Directory] 写删方法统一在下文逐子句结合 effective_cwd 核验
 
     # 3. 跟踪目录切换与局部变量，逐子句检查重定向、内联脚本、安装器与写删命令。
     clause_cwd = base_cwd
@@ -4488,7 +5090,7 @@ def _detect_command_external_mutation(
             continue
         # 剥离前导控制流关键字（if/elif/while/until 条件子句中的命令同样会真实执行）
         clause = re.sub(r"^(?:(?:else|then|do|if|elif|while|until)\b\s*)+", "", clause, flags=re.IGNORECASE)
-        if "__INLINE_PY_" not in clause and not _SHELL_REDIRECT_RE.search(clause):
+        if "__INLINE_PY_" not in clause and not _SHELL_REDIRECT_RE.search(clause) and not _DOTNET_IO_MUTATE_RE.search(clause):
             if _try_record_shell_local_var(clause, clause_cwd, local_vars, wsl_distribution):
                 continue
         tokens = _safe_split_tokens(clause)
@@ -4574,6 +5176,32 @@ def _detect_command_external_mutation(
                 continue
             break
 
+        for m_net in _DOTNET_IO_MUTATE_RE.finditer(raw_clause):
+            if _pos_inside_quotes(raw_clause, m_net.start()):
+                continue
+            cls_name, method_name, raw_args = m_net.group(1), m_net.group(2), m_net.group(3)
+            parts = _split_dotnet_call_args(raw_args)
+            if not parts:
+                continue
+            m_low = method_name.lower()
+            if m_low.startswith("copy") and len(parts) >= 2:
+                check_list = [parts[1]]
+            elif m_low.startswith("move") and len(parts) >= 2:
+                check_list = parts[:2]
+            else:
+                check_list = parts[:1]
+            for cand in check_list:
+                subbed_net = _substitute_shell_local_vars(cand, local_vars)
+                exp_net = _expand_host_vars(subbed_net, base_cwd=effective_cwd)
+                if _has_unexpanded_dynamic_var(exp_net, is_cmd_or_win=True):
+                    if allow_dynamic_unresolved:
+                        continue
+                    return f".NET 文件写删操作 [未解析动态变量路径] ([IO.{cls_name}]::{method_name})", cand, _compact_snippet(m_net.group(0))
+                if not _is_write_target_allowed(
+                    exp_net, effective_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, msys_shell=msys_shell
+                ):
+                    return f".NET 文件写删操作 ([IO.{cls_name}]::{method_name})", cand, _compact_snippet(m_net.group(0))
+
         for m_py in _INLINE_PY_MARKER_RE.finditer(raw_clause):
             py_idx = int(m_py.group(1))
             if 0 <= py_idx < len(py_blocks):
@@ -4626,8 +5254,12 @@ def _detect_command_external_mutation(
             continue
 
         sub_pair = _unwrap_shell_script_with_tail(clause)
-        if sub_pair is None and idx > 0 and idx < n_tok:
-            sub_pair = _unwrap_shell_script_with_tail(" ".join(shlex.quote(tok) for tok in tokens[idx:]))
+        if sub_pair is None and idx >= 0 and idx < n_tok:
+            norm_sub_toks = [_unquote_shell_word(tokens[idx])] + [
+                _unquote_shell_word(t) if i_t == 0 else t
+                for i_t, t in enumerate(tokens[idx + 1 :])
+            ]
+            sub_pair = _unwrap_shell_script_with_tail(" ".join(shlex.quote(tok) for tok in norm_sub_toks))
         if sub_pair is not None:
             sub_unwrapped, sub_tail = sub_pair
             if sub_unwrapped == _INVALID_ENCODED_SENTINEL:
@@ -4640,13 +5272,20 @@ def _detect_command_external_mutation(
             if sub_hit:
                 return sub_hit
             if sub_tail:
-                tail_hit = _detect_command_external_mutation(
-                    "true " + sub_tail, effective_cwd, allowed_norm_keys, allowed_resolved_keys,
-                    allow_os_temp, depth + 1, wsl_distribution,
-                    allow_dynamic_unresolved=allow_dynamic_unresolved,
-                )
-                if tail_hit:
-                    return tail_hit
+                tail_probes = ["true " + sub_tail]
+                if re.search(r"\$(?:[0-9@*]|\{[0-9@*][^}]*\}|argv\b)", sub_unwrapped, re.I):
+                    tail_probes.append(sub_tail)
+                    t_words = _safe_split_tokens(sub_tail)
+                    if len(t_words) >= 2:
+                        tail_probes.append(" ".join(shlex.quote(w) for w in t_words[1:]))
+                for t_probe in tail_probes:
+                    tail_hit = _detect_command_external_mutation(
+                        t_probe, effective_cwd, allowed_norm_keys, allowed_resolved_keys,
+                        allow_os_temp, depth + 1, wsl_distribution,
+                        allow_dynamic_unresolved=allow_dynamic_unresolved,
+                    )
+                    if tail_hit:
+                        return tail_hit
             continue
 
         if lookup_only or idx >= n_tok:
@@ -4717,7 +5356,32 @@ def _detect_command_external_mutation(
                     )
                 ):
                     return "创建项目外 Git 工作树 (git worktree add)", wt_path, _compact_snippet(clause)
+            git_hit = _detect_git_option_or_subcmd_mutation(
+                cmd_tokens, effective_cwd, allowed_norm_keys, allowed_resolved_keys,
+                allow_os_temp, wsl_distribution, msys_shell, clause,
+                local_vars=local_vars,
+            )
+            if git_hit is not None:
+                return git_hit
             continue
+
+        harness_out_hit = _detect_managed_cli_output_mutation(
+            cmd_tokens, effective_cwd, allowed_norm_keys, allowed_resolved_keys,
+            allow_os_temp, wsl_distribution, msys_shell, clause,
+            local_vars=local_vars,
+            allow_dynamic_unresolved=allow_dynamic_unresolved,
+        )
+        if harness_out_hit is not None:
+            return harness_out_hit
+
+        shell_script_hit = _detect_external_shell_script_invocation(
+            head_low, cmd_tokens, effective_cwd, allowed_norm_keys, allowed_resolved_keys,
+            allow_os_temp, wsl_distribution, msys_shell, clause,
+            local_vars=local_vars,
+            allow_dynamic_unresolved=allow_dynamic_unresolved,
+        )
+        if shell_script_hit is not None:
+            return shell_script_hit
 
         if head_low in _RPC_EXEC_VERBS and _CONVERSATION_DELETE_RPC_RE.search(clause):
             return (
@@ -5098,6 +5762,11 @@ def _dispatch_commands(command: str, depth: int = 0, local_vars: Optional[Dict[s
             if inner_pair[1]:
                 for tail_sub in _extract_cmd_substitutions(inner_pair[1]):
                     yield from _dispatch_commands(tail_sub, depth + 1, env_vars)
+                if re.search(r"\$(?:[0-9@*]|\{[0-9@*][^}]*\}|argv\b)", inner_pair[0], re.I):
+                    yield from _dispatch_commands(inner_pair[1], depth + 1, env_vars)
+                    t_words_dc = _safe_split_tokens(inner_pair[1])
+                    if len(t_words_dc) >= 2:
+                        yield from _dispatch_commands(" ".join(shlex.quote(w) for w in t_words_dc[1:]), depth + 1, env_vars)
             continue
         for sub_expr in _extract_cmd_substitutions(clause):
             yield from _dispatch_commands(sub_expr, depth + 1, env_vars)
@@ -5181,7 +5850,7 @@ def _dispatch_commands(command: str, depth: int = 0, local_vars: Optional[Dict[s
                     yield from _dispatch_commands(" ".join(tokens[i:]), depth + 1, env_vars)
                 tokens = []
                 break
-            elif head in ("bash", "sh", "zsh", "pwsh", "powershell"):
+            elif head in ("bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "pwsh", "powershell"):
                 unw_sub = _unwrap_shell_script_with_tail(" ".join(shlex.quote(t) for t in tokens))
                 if unw_sub is not None:
                     if unw_sub[0] and unw_sub[0] != _INVALID_ENCODED_SENTINEL:
@@ -5189,6 +5858,11 @@ def _dispatch_commands(command: str, depth: int = 0, local_vars: Optional[Dict[s
                         if unw_sub[1]:
                             for tail_sub in _extract_cmd_substitutions(unw_sub[1]):
                                 yield from _dispatch_commands(tail_sub, depth + 1, env_vars)
+                            if re.search(r"\$(?:[0-9@*]|\{[0-9@*][^}]*\}|argv\b)", unw_sub[0], re.I):
+                                yield from _dispatch_commands(unw_sub[1], depth + 1, env_vars)
+                                t_words_sub = _safe_split_tokens(unw_sub[1])
+                                if len(t_words_sub) >= 2:
+                                    yield from _dispatch_commands(" ".join(shlex.quote(w) for w in t_words_sub[1:]), depth + 1, env_vars)
                     tokens = []
                     break
                 marker = next((i for i, token in enumerate(tokens[1:], 1) if token.lower() == "-command"
@@ -6882,7 +7556,9 @@ def _sed_has_mutating_flags_or_cmds(args: List[str]) -> bool:
     return False
 
 
-def _python_tokens_is_safe_inline_readonly(tokens: List[str]) -> bool:
+def _python_tokens_is_safe_inline_readonly(
+    tokens: List[str], heredoc_blocks: Optional[Dict[str, str]] = None
+) -> bool:
     args = tokens[1:]
     if not args:
         return False
@@ -6915,6 +7591,8 @@ def _python_tokens_is_safe_inline_readonly(tokens: List[str]) -> bool:
         return False
     if code_str is None:
         return False
+    if heredoc_blocks and code_str in heredoc_blocks:
+        code_str = heredoc_blocks[code_str]
     try:
         tree = ast.parse(code_str)
     except (SyntaxError, ValueError, RecursionError):
@@ -6944,15 +7622,124 @@ _READONLY_SUBAGENT_EXPLICIT_MUTATION_VERBS = (
     | _SHELL_LINK_VERBS
     | {"sed", "perl", "python", "python3", "py"}
     | {"apply_patch", "patch", "chmod", "chown", "chgrp", "truncate", "unlink", "shred", "dd", "install", "xargs"}
-    | {"pytest", "make", "cmake", "ninja", "ctest", "cargo", "npm", "npx", "pnpm", "yarn", "node", "awk", "gawk", "curl", "wget"}
+    | {"pytest", "make", "cmake", "ninja", "ctest", "cargo", "npm", "npx", "pnpm", "yarn", "node", "deno", "bun", "awk", "gawk", "mawk", "curl", "wget"}
+    | {"bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "pwsh", "powershell", "cmd", "ruby", "php", "lua", "julia", "tclsh", "expect", "sqlite3", "eval", "source"}
 )
+
+
+_TRUSTED_RO_TOOL_RULES: Dict[str, Tuple[frozenset, Tuple[str, ...]]] = {
+    "axiom_gate.py": (
+        frozenset({"check-lean", "report"}),
+        ("--output-md", "--allow-probe-exec", "--lean-cmd"),
+    ),
+    "cae_harness.py": (
+        frozenset({"read-plan", "check-grounding", "status", "trace", "wait", "human-locks"}),
+        ("--output", "-o", "--sync-generation"),
+    ),
+    "cloud_handoff_guard.py": (
+        frozenset({"resume-check"}),
+        ("--manifest-out",),
+    ),
+}
+
+
+def _python_tokens_is_safe_trusted_readonly_tool(tokens: List[str], base_cwd: Optional[str]) -> bool:
+    args = tokens[1:]
+    if not args:
+        return False
+    i = 0
+    n = len(args)
+    script_raw: Optional[str] = None
+    tool_args: List[str] = []
+    while i < n:
+        tok = args[i]
+        if tok in ("--", "-"):
+            return False
+        if tok in ("-W", "-X", "-Q", "--check-hash-based-pycs"):
+            if i + 1 >= n:
+                return False
+            i += 2
+            continue
+        if (
+            tok == "--safe-path"
+            or tok.startswith(("-W", "-X", "-Q", "--check-hash-based-pycs="))
+            or re.fullmatch(r"-[0-9][0-9.]*", tok)
+        ):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            if tok.startswith(("-c", "-m", "-i")) or not re.fullmatch(r"-[BbIdEsSuqvVxOPR]+", tok):
+                return False
+            i += 1
+            continue
+        script_raw = _unquote_shell_word(tok)
+        tool_args = [_unquote_shell_word(x) for x in args[i + 1 :]]
+        break
+    if not script_raw or not tool_args:
+        return False
+    try:
+        resolved_sp = resolve_target_path(script_raw, base_cwd, [])
+        if is_reparse_or_link(resolved_sp) or not resolved_sp.is_file():
+            return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not (_is_trusted_readonly_skill_root(resolved_sp) or _is_trusted_system_binary_path(str(resolved_sp), base_cwd)):
+        return False
+    rule = _TRUSTED_RO_TOOL_RULES.get(resolved_sp.name)
+    if rule is None:
+        return False
+    allowed_subcmds, forbidden_prefixes = rule
+    subcmd = tool_args[0].strip()
+    if subcmd not in allowed_subcmds:
+        return False
+    for arg in tool_args[1:]:
+        arg_low = arg.strip().lower()
+        opt_head = arg_low.partition("=")[0]
+        for bad in forbidden_prefixes:
+            bad_low = bad.lower()
+            if opt_head == bad_low:
+                return False
+            if opt_head.startswith("--") and len(opt_head) >= 3 and bad_low.startswith(opt_head):
+                return False
+            if bad_low == "-o" and arg_low.startswith("-o") and len(arg_low) > 2 and not arg_low.startswith("--"):
+                return False
+    return True
+
+
+_SAFE_RO_PY_HEREDOC_RE = re.compile(
+    r"(^|[;&|]\s*)"
+    r"((?:python[0-9.]*|py)(?:\.exe)?(?:\s+(?:-[BbIdEisSuqvVxOPR]+|--safe-path|-[WXQ]\s+\S+|-[WXQ]\S+|--check-hash-based-pycs(?:=\S+|\s+\S+)))*)"
+    r"(?:\s+-)?\s*<<(-?)\s*(?:'([A-Za-z0-9_.-]+)'|\\([A-Za-z0-9_.-]+)|([A-Za-z0-9_.-]+))([ \t]*[^\r\n]*)\r?\n([\s\S]*?)\r?\n\t*(?:\4|\5|\6)(?=\r?\n|$)",
+    re.MULTILINE,
+)
+
+
+def _rewrite_safe_readonly_py_heredocs(cmd_str: str) -> Tuple[str, Dict[str, str]]:
+    blocks: Dict[str, str] = {}
+
+    def _repl(m: re.Match[str]) -> str:
+        prefix, py_head, dash, sq_delim, esc_delim, bare_delim, tail, body = (
+            m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7), m.group(8)
+        )
+        if _SHELL_REDIRECT_RE.search(tail):
+            return m.group(0)
+        if bare_delim and ("$" in body or "`" in body):
+            return m.group(0)
+        if dash == "-":
+            body = "\n".join(line.lstrip("\t") for line in body.splitlines())
+        marker = f"__RO_PY_HD_{len(blocks)}__"
+        blocks[marker] = body
+        return f"{prefix}{py_head} -c {marker}{tail}"
+
+    return _SAFE_RO_PY_HEREDOC_RE.sub(_repl, cmd_str), blocks
 
 
 def _detect_readonly_subagent_command_mutation(cmd_str: str, base_cwd: Optional[str]) -> Optional[Tuple[str, str, str]]:
     hit = _detect_command_external_mutation(cmd_str, base_cwd, [], [], allow_os_temp=False)
     if hit:
         return hit
-    for tokens in _dispatch_commands(cmd_str):
+    dispatch_src, ro_hd_blocks = _rewrite_safe_readonly_py_heredocs(cmd_str) if "<<" in cmd_str else (cmd_str, {})
+    for tokens in _dispatch_commands(dispatch_src):
         if not tokens:
             continue
         head = Path(tokens[0].replace("\\", "/")).name.lower().removesuffix(".exe")
@@ -6967,7 +7754,10 @@ def _detect_readonly_subagent_command_mutation(cmd_str: str, base_cwd: Optional[
                     return "只读子代理禁止执行 perl 脚本或内联修改 (perl)", tokens[0], _compact_snippet(" ".join(tokens))
                 continue
             if is_py_bin:
-                if not _python_tokens_is_safe_inline_readonly(tokens):
+                if not (
+                    _python_tokens_is_safe_inline_readonly(tokens, ro_hd_blocks)
+                    or _python_tokens_is_safe_trusted_readonly_tool(tokens, base_cwd)
+                ):
                     return f"只读子代理禁止执行脚本、模块或动态 Python 命令 ({head})", tokens[0], _compact_snippet(" ".join(tokens))
                 continue
             return f"只读子代理禁止写删或修改命令 ({head})", tokens[0], _compact_snippet(" ".join(tokens))
@@ -6977,11 +7767,16 @@ def _detect_readonly_subagent_command_mutation(cmd_str: str, base_cwd: Optional[
         ):
             return "只读子代理禁止 find 删除或执行副作用", "find", _compact_snippet(" ".join(tokens))
         if head == "git":
+            unquoted_git_toks = [_unquote_shell_word(t) for t in tokens]
             subcmd, subargs = handoff_gate._git_subcommand(tokens)
-            writes_output = any(a == "--output" or a.startswith("--output=") for a in subargs)
-            is_ro = (
-                (subcmd in handoff_gate.GIT_READONLY_SUBCMDS and not writes_output)
-                or (subcmd == "branch" and handoff_gate._git_branch_is_readonly(subargs) and not writes_output)
+            ro_safe = handoff_gate._git_readonly_subargs_safe(subcmd, subargs)
+            prefix_ok = _shell_lex.parse_readonly_git_prefix(unquoted_git_toks)[0]
+            if not prefix_ok and subcmd == "branch":
+                probe_toks = [("status" if t.lower() == "branch" else t) for t in unquoted_git_toks]
+                prefix_ok = _shell_lex.parse_readonly_git_prefix(probe_toks)[0]
+            is_ro = prefix_ok and (
+                (subcmd in handoff_gate.GIT_READONLY_SUBCMDS and ro_safe)
+                or (subcmd == "branch" and handoff_gate._git_branch_is_readonly(subargs) and ro_safe)
             )
             if not is_ro:
                 label = f"git {subcmd}".strip() if subcmd else "git"
@@ -7031,7 +7826,7 @@ def _claude_check_polling(
         targets = [target] if is_evidence_file(str(target)) else []
     fingerprints = []
     for path in targets:
-        if _is_inside_dir(path, state_dir) or _is_inside_dir(path, logs_dir):
+        if (_is_inside_dir(path, state_dir) and not _is_obs_live_or_trace_path(path)) or _is_inside_dir(path, logs_dir):
             continue
         fp = compute_file_fingerprint(path)
         if fp:
@@ -7101,38 +7896,59 @@ def _native_boundary_response(hit, display, summary, sid, logs_dir, client):
     return _claude_permission(decision, reason)
 
 
-def _trusted_human_lock_command(command, base_cwd):
-    # Delegate a single managed CLI invocation to the dispatch-time checks.
-    # Other shell clauses, substitutions or explicit output destinations
-    # cannot inherit this exception.
-    if not command or any(c in command for c in ';&|<>$\n\r`'):
+def _trusted_human_lock_command(command: str, base_cwd: Optional[str], *, force_readonly: bool = False) -> bool:
+    if not command or any(c in command for c in ";&|<>$\n\r`"):
         return False
     tokens = [handoff_gate._strip_token_quotes(t) for t in handoff_gate._safe_split_clause_tokens(command)]
     if not tokens:
         return False
-    if re.fullmatch(r'(?:python[0-9.]*|py)(?:\.exe)?', tokens[0], re.I):
-        tokens = tokens[1:]
-        if tokens[:1] == ['-B']:
-            tokens = tokens[1:]
-        if tokens[:2] == ['-X', 'utf8']:
-            tokens = tokens[2:]
-    if len(tokens) < 2 or Path(tokens[0]).name != 'cae_harness.py':
+    if re.fullmatch(r"(?:python[0-9.]*|py)(?:\.exe)?", tokens[0], re.I):
+        if force_readonly and _python_tokens_is_safe_trusted_readonly_tool(tokens, base_cwd):
+            return True
+        idx = 1
+        while idx < len(tokens):
+            t = tokens[idx]
+            if t in ("-B", "-u", "-S", "-E", "-s", "-I"):
+                idx += 1
+            elif t in ("-X", "-W") and idx + 1 < len(tokens):
+                idx += 2
+            elif t.startswith(("-X", "-W")) and len(t) > 2:
+                idx += 1
+            else:
+                break
+        tokens = tokens[idx:]
+    if len(tokens) < 2 or Path(tokens[0].replace("\\", "/")).name != "cae_harness.py":
         return False
-    script = Path(base_cwd or '.') / tokens[0]
-    if script.absolute() != HOOKS_DIR.parent / 'skills' / 'cae-harness' / 'scripts' / 'cae_harness.py':
+    try:
+        raw_sc = Path(tokens[0]).expanduser()
+        script = (raw_sc if raw_sc.is_absolute() else (Path(base_cwd or ".") / raw_sc)).resolve()
+    except OSError:
         return False
-    if tokens[1] not in ('human-locks', 'audit', 'task', 'gate', 'batch', 'followup', 'status', 'trace', 'wait'):
+    default_installed = (HOOKS_DIR.parent / "skills" / "cae-harness" / "scripts" / "cae_harness.py").resolve()
+    if not (script == default_installed or _is_trusted_readonly_skill_root(script)):
         return False
-    # argparse also accepts unambiguous long-option prefixes.
-    return not any(t.startswith('--') and any(flag.startswith(t.partition('=')[0])
-                   for flag in ('--output', '--output-md', '--plan-dir'))
-                   for t in tokens[2:])
+    subcmd = tokens[1]
+    if force_readonly:
+        if subcmd not in ("human-locks", "status", "trace", "wait", "read-plan", "check-grounding"):
+            return False
+    elif subcmd not in ("human-locks", "audit", "task", "gate", "batch", "followup", "status", "trace", "wait", "read-plan", "check-grounding", "reconcile", "cross-check"):
+        return False
+    for t in tokens[2:]:
+        if t == "-o" or (t.startswith("-o") and not t.startswith("--")):
+            return False
+        opt_h = t.partition("=")[0].lower()
+        if opt_h.startswith("--") and len(opt_h) >= 3:
+            if force_readonly and "--sync-generation".startswith(opt_h):
+                return False
+            if any(flag.startswith(opt_h) for flag in _HARNESS_CLI_WRITE_FLAGS if flag != "--sync-generation"):
+                return False
+    return True
 
 
 def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir):
-    native = client != 'antigravity'
+    native = client != "antigravity"
     args = raw_input if isinstance(raw_input, dict) else {}
-    cwd = boundary_payload.get('cwd')
+    cwd = boundary_payload.get("cwd")
     try:
         policy = _core.read_human_locks()
         invalid = False
@@ -7141,52 +7957,53 @@ def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, ra
     reason = None
     if invalid or policy:
         command = _pre_tool_command(tool_name, args, native=native)
-        backend = 'agy' if client == 'antigravity' else client
+        backend = "agy" if client == "antigravity" else client
         is_delegation = _native_dispatch(tool_name, args) or tool_name in (
-            'followup_task', 'create_thread', 'send_message_to_thread', 'send_message_to_agent', 'send_message',
+            "followup_task", "create_thread", "send_message_to_thread", "send_message_to_agent", "send_message",
         )
-        channel = _native_channel(tool_name) if is_delegation else 'cae_harness_headless'
+        channel = _native_channel(tool_name) if is_delegation else "cae_harness_headless"
         if is_delegation:
-            managed_readers = ('readonly-reader', 'readonly-collaborator', 'readonly-auditor')
-            writable = tool_name in ('run_workflow', 'swarm') or not _native_readonly(args, managed_readers.__contains__)
-            reason = 'invalid_policy' if invalid else _core.human_lock_denial(policy, backend, channel, writable)
+            managed_readers = ("readonly-reader", "readonly-collaborator", "readonly-auditor")
+            writable = tool_name in ("run_workflow", "swarm") or not _native_readonly(args, managed_readers.__contains__)
+            reason = "invalid_policy" if invalid else _core.human_lock_denial(policy, backend, channel, writable)
             if not reason and _is_headless_subtask():
-                reason = _core.human_lock_denial(policy, backend, 'cae_harness_headless', writable)
-        elif invalid or policy['force_readonly'] or (
-            _is_headless_subtask() and ('cae_harness_headless' in policy['disabled_writable_channels']
-                                        or backend in policy['disabled_backends'])
+                reason = _core.human_lock_denial(policy, backend, "cae_harness_headless", writable)
+        elif invalid or policy["force_readonly"] or (
+            _is_headless_subtask() and ("cae_harness_headless" in policy["disabled_writable_channels"]
+                                        or backend in policy["disabled_backends"])
         ):
-            if tool_name in (*_NATIVE_WRITE_TOOLS, *FILE_MUTATION_TOOLS, 'apply_patch') or (
-                tool_name.lower() == 'write_stdin' and command
+            force_ro = bool(policy and policy["force_readonly"])
+            if tool_name in (*_NATIVE_WRITE_TOOLS, *FILE_MUTATION_TOOLS, "apply_patch") or (
+                tool_name.lower() == "write_stdin" and command
             ):
-                reason = 'invalid_policy' if invalid else 'readonly_required'
+                reason = "invalid_policy" if invalid else "readonly_required"
             elif tool_name in _SHELL_TOOLS or command:
-                if not _trusted_human_lock_command(command, cwd) and (
-                    'cae_harness.py' in command.lower() or handoff_gate._classify_run_command(command) != 'readonly_inspect'
+                if not _trusted_human_lock_command(command, cwd, force_readonly=force_ro) and (
+                    "cae_harness.py" in command.lower() or handoff_gate._classify_run_command(command) != "readonly_inspect"
                     or _detect_readonly_subagent_command_mutation(command, cwd)
                 ):
-                    reason = 'invalid_policy' if invalid else 'readonly_required'
+                    reason = "invalid_policy" if invalid else "readonly_required"
             elif tool_name not in (
-                'Read', 'Grep', 'Glob', 'read_file', 'view_file', 'view_image', 'open_image',
-                'list_dir', 'list_directory', 'command_status', 'swarm_wait', 'wait_agent', 'wait',
-                'write_stdin', 'list_agents',
+                "Read", "Grep", "Glob", "read_file", "view_file", "view_image", "open_image",
+                "list_dir", "list_directory", "command_status", "swarm_wait", "wait_agent", "wait",
+                "write_stdin", "list_agents",
             ):
-                reason = 'unverified_readonly_tool'
+                reason = "unverified_readonly_tool"
     if reason:
-        msg = f'【user-guard 人工硬锁】已拒绝受限操作（{reason}）'
-        result = _claude_permission('deny', msg) if native else {'decision': 'deny', 'reason': msg}
+        msg = f"【user-guard 人工硬锁】已拒绝受限操作（{reason}）"
+        result = _claude_permission("deny", msg) if native else {"decision": "deny", "reason": msg}
     else:
         result = _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir)
     if not invalid and not _is_headless_subtask() and (
-        policy or (state_dir / 'dispatch_plans' / 'human_lock_observations').is_dir()
+        policy or (state_dir / "dispatch_plans" / "human_lock_observations").is_dir()
     ):
-        sid = payload.get('session_id') if native else payload.get('conversationId')
+        sid = payload.get("session_id") if native else payload.get("conversationId")
         try:
-            note = _core.human_lock_observation(state_dir / 'dispatch_plans', sid, action='notify')
-            if note['notify']:
-                result['systemMessage'] = f"人工锁已变更，请查看 human-locks 并同步代次 {note['generation']}。"
+            note = _core.human_lock_observation(state_dir / "dispatch_plans", sid, action="notify")
+            if note["notify"]:
+                result["systemMessage"] = f"人工锁已变更，请查看 human-locks 并同步代次 {note['generation']}。"
         except (OSError, ValueError, RecursionError) as exc:
-            result['systemMessage'] = f'无法登记人工锁变更提醒：{exc}'
+            result["systemMessage"] = f"无法登记人工锁变更提醒：{exc}"
     return result
 
 
@@ -7223,7 +8040,7 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
     )
     if hits or not context[0]:
         policy_dir = roots.human_policy_dir or _normalize_cross_env_lexical(str(_core.human_locks_path().parent))
-        if not context[0] or (command and not (client == 'codex' or _is_headless_subtask())):
+        if not context[0] or (command and not (client == "codex" or _is_headless_subtask())):
             focused = ([policy_dir], _BoundaryRoots([], set(), policy_dir, True), [], display, base_cwd)
             policy_hits, _ = _check_tool_boundary(
                 tool_name, display_tool, args, raw_input, command, boundary_payload, focused, native=native,

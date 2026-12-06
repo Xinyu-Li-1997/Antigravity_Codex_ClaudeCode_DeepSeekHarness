@@ -5,14 +5,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -80,17 +83,67 @@ _ARTIFACT_KIND_PRIORITY = {
     "extra_requested_context": 10,
 }
 
-# 防泄漏特征：过滤受跟踪公理案卷或关口载荷 JSON 的 diff 块，防止 Git diff 把已剥离的自评字段送回复演端
+# 防泄漏特征：覆盖 JSON/YAML/Markdown/脚本及无后缀文本的自评键值与官方审查报告特征，防止破坏净室盲审
 _SENSITIVE_DIFF_MARKERS = (
     '"stage_records"',
     '"immutable_conflict_history"',
+    '"replay_certificate"',
+    '"effective_claim_chain"',
     '"actual_state_accepted"',
     '"objective_role"',
     '"root_premises_satisfiable"',
     '"decision_basis_explicit"',
     '"closure_assumptions_explicit"',
     '"sufficient_certificate_kind"',
+    '"wellformed_guards"',
+    '"positive_inference_audit"',
+    '"target_exogenous"',
+    '"exit_kind"',
+    '"carrier_vs_proposition_checked"',
+    '"carrier_propagation"',
+    '"symptom_erasure_detected"',
+    '"pseudo_moderation_detected"',
+    '"online_complexity_decoupled"',
+    '"subspace_coverage_verified"',
+    '"portfolio_schema_version"',
+    '"surviving_core_conflicts"',
+    '"isolated_carrier_errata"',
 )
+_UNQUOTED_SELF_EVAL_MARKERS = (
+    "# 硬公理状态机审查报告",
+    "单向短路轨迹（profile=",
+    "STRUCTURE_ONLY_UNVERIFIED",
+    "VERIFIED_NO_T_ASSERTION",
+    "immutable_conflict_history",
+    "sufficient_certificate_kind",
+    "positive_inference_audit",
+    "root_premises_satisfiable",
+    "closure_assumptions_explicit",
+    "decision_basis_explicit",
+    "blind_assertions",
+    "# 多命题公理组合审查汇总",
+    "surviving_core_conflicts",
+    "isolated_carrier_errata",
+)
+_UNQUOTED_SELF_EVAL_KV_RE = re.compile(
+    r"(?i)\b(?:objective_role|exit_kind|target_exogenous|actual_state_accepted|stage_records|replay_certificate|wellformed_guards|carrier_propagation|online_complexity_decoupled|subspace_coverage_verified|portfolio_schema_version)\s*[:=]"
+)
+
+
+def _contains_self_eval_leak_text(raw_text: str) -> bool:
+    if any(mk in raw_text for mk in _SENSITIVE_DIFF_MARKERS):
+        return True
+    if any(mk in raw_text for mk in _UNQUOTED_SELF_EVAL_MARKERS):
+        return True
+    if _UNQUOTED_SELF_EVAL_KV_RE.search(raw_text):
+        return True
+    return False
+
+
+def _contains_self_eval_leak_bytes(raw_bytes: bytes) -> bool:
+    if b"\x00" in raw_bytes[:8192]:
+        return False
+    return _contains_self_eval_leak_text(raw_bytes.decode("utf-8", errors="replace"))
 
 
 def _strip_blind_item(obj: Any, drop_keys: Set[str]) -> Any:
@@ -135,7 +188,7 @@ def _build_blind_stage_view(stage: str, rec: Dict[str, Any]) -> Dict[str, Any]:
         elif k == "comparisons" and isinstance(v, list):
             carried[k] = _strip_blind_item(v, {"objects_fixed", "relation_fixed", "constraints_fixed", "note"})
         elif k == "constraint_pairs" and isinstance(v, list):
-            carried[k] = _strip_blind_item(v, {"claimed_hierarchy", "explicit_preference_declared", "co_asserted", "note"})
+            carried[k] = _strip_blind_item(v, {"relation", "claimed_hierarchy", "explicit_preference_declared", "co_asserted", "note"})
         elif k == "quantifier_scopes" and isinstance(v, list):
             carried[k] = _strip_blind_item(
                 v,
@@ -210,12 +263,16 @@ def _expected_blind_assertions_template(stage: str, rec: Dict[str, Any]) -> Dict
     """生成分支无关的盲推比对契约模板（防按作者私有退出/证书分支增减字段泄密）。"""
     meta = rec.get("meta") or {}
     if stage in ("L2_CONSTRAINT_ROLE", "S3_CLOSURE_CONSTRAINT"):
+        tpl: Dict[str, Any] = {}
         roles = meta.get("constraint_roles") or {}
         if isinstance(roles, dict) and roles:
             allowed_roles = " | ".join(sorted(OBJECTIVE_ROLES))
-            return {
-                "objective_roles": {cname: f"<{allowed_roles}>" for cname in sorted(roles.keys())},
-            }
+            tpl["objective_roles"] = {cname: f"<{allowed_roles}>" for cname in sorted(roles.keys())}
+        prels = meta.get("pair_relations") or {}
+        if isinstance(prels, dict) and prels:
+            tpl["pair_relations"] = {pk: "<subordinate | mutually_exclusive | juxtaposed>" for pk in sorted(prels.keys())}
+        if tpl:
+            return tpl
     if stage in ("L3_EMPIRICAL_EXIT", "S4_LOCAL_SPECTRAL_VV"):
         stage_exits = PROFILE_EXIT_KINDS["core"] if stage == "L3_EMPIRICAL_EXIT" else PROFILE_EXIT_KINDS["cae"]
         allowed_exits = " | ".join(sorted(stage_exits))
@@ -247,18 +304,34 @@ def _verify_blind_assertions(
             if isinstance(orig_roles, dict) and orig_roles:
                 if not isinstance(ba, dict) or not isinstance(ba.get("objective_roles"), dict):
                     mismatches.append({"stage": st, "field": "objective_roles", "reason": "missing_blind_assertions"})
-                    continue
-                rep_roles = ba["objective_roles"]
-                for cname, orig_role in sorted(orig_roles.items()):
-                    raw_rep = rep_roles.get(cname)
-                    norm_rep = _normalize_objective_role(str(raw_rep or "").strip()) if isinstance(raw_rep, str) else None
-                    if norm_rep != orig_role:
-                        mismatches.append({
-                            "stage": st,
-                            "field": f"objective_roles.{cname}",
-                            "author_value": orig_role,
-                            "replayer_value": norm_rep or raw_rep,
-                        })
+                else:
+                    rep_roles = ba["objective_roles"]
+                    for cname, orig_role in sorted(orig_roles.items()):
+                        raw_rep = rep_roles.get(cname)
+                        norm_rep = _normalize_objective_role(str(raw_rep or "").strip()) if isinstance(raw_rep, str) else None
+                        if norm_rep != orig_role:
+                            mismatches.append({
+                                "stage": st,
+                                "field": f"objective_roles.{cname}",
+                                "author_value": orig_role,
+                                "replayer_value": norm_rep or raw_rep,
+                            })
+            orig_prels = meta.get("pair_relations") or {}
+            if isinstance(orig_prels, dict) and orig_prels:
+                if not isinstance(ba, dict) or not isinstance(ba.get("pair_relations"), dict):
+                    mismatches.append({"stage": st, "field": "pair_relations", "reason": "missing_blind_assertions"})
+                else:
+                    rep_prels = ba["pair_relations"]
+                    for pk, orig_rel in sorted(orig_prels.items()):
+                        raw_val = rep_prels.get(pk)
+                        raw_r = raw_val.strip() if isinstance(raw_val, str) else None
+                        if raw_r != orig_rel:
+                            mismatches.append({
+                                "stage": st,
+                                "field": f"pair_relations.{pk}",
+                                "author_value": orig_rel,
+                                "replayer_value": raw_r if raw_r is not None else raw_val,
+                            })
         elif st in ("L3_EMPIRICAL_EXIT", "S4_LOCAL_SPECTRAL_VV"):
             if not isinstance(ba, dict):
                 mismatches.append({"stage": st, "field": "review_exit", "reason": "missing_blind_assertions"})
@@ -346,7 +419,7 @@ def _collect_project_file_tree_hashes(
     used_git = False
     try:
         out_bytes = subprocess.check_output(
-            ["git", "ls-files", "-z"],
+            ["git", "--no-optional-locks", "ls-files", "-z"],
             cwd=str(root_res),
             stderr=subprocess.DEVNULL,
             timeout=10,
@@ -388,13 +461,16 @@ def _collect_project_file_tree_hashes(
         if not fp.is_file() or _is_link_or_reparse(fp):
             continue
         h = compute_file_hashes(fp)
-        entries.append({
+        entry_item: Dict[str, Any] = {
             "rel_path": rel,
-            "raw_sha256": h["raw_sha256"],
+            "artifact_sha256": h["artifact_sha256"],
             "normalized_sha256": h["normalized_sha256"],
             "hash_mode": h["hash_mode"],
-            "size_bytes": h["size_bytes"],
-        })
+        }
+        if h["hash_mode"] == "raw":
+            entry_item["raw_sha256"] = h["raw_sha256"]
+            entry_item["size_bytes"] = h["size_bytes"]
+        entries.append(entry_item)
     return entries
 
 
@@ -416,7 +492,7 @@ def _capture_mechanical_git_diff(
     }
     try:
         raw_diff = subprocess.check_output(
-            ["git", "-c", "core.quotepath=false", "diff", base_head],
+            ["git", "--no-optional-locks", "-c", "core.quotepath=false", "diff", base_head],
             cwd=str(project_root),
             stderr=subprocess.DEVNULL,
             text=True,
@@ -425,7 +501,7 @@ def _capture_mechanical_git_diff(
             timeout=10,
         )
         status_txt = subprocess.check_output(
-            ["git", "-c", "core.quotepath=false", "status", "--short"],
+            ["git", "--no-optional-locks", "-c", "core.quotepath=false", "status", "--short"],
             cwd=str(project_root),
             stderr=subprocess.DEVNULL,
             text=True,
@@ -445,12 +521,14 @@ def _capture_mechanical_git_diff(
             if not blk.strip():
                 continue
             first_line = blk.splitlines()[0]
-            m_hdr = re.match(r"^diff --git a/(.+?) b/(.+)$", first_line)
+            m_hdr = (
+                re.match(r'^diff --git "a/(.+?)" "b/(.+)"$', first_line)
+                or re.match(r"^diff --git a/(.+?) b/(.+)$", first_line)
+            )
             b_path = m_hdr.group(2).strip() if m_hdr else ""
             norm_b = _strip_dot_slash(b_path)
             is_excluded_path = (norm_b in excl) or (bool(excl_prefixes) and _is_under_excluded_prefix(norm_b, excl_prefixes))
-            is_sensitive_json = norm_b.lower().endswith(".json") and any(mk in blk for mk in _SENSITIVE_DIFF_MARKERS)
-            if is_excluded_path or is_sensitive_json:
+            if is_excluded_path or _contains_self_eval_leak_text(blk):
                 skipped_files.append(b_path or "<unknown>")
                 continue
             filtered_blocks.append(blk)
@@ -463,9 +541,26 @@ def _capture_mechanical_git_diff(
 
 def _write_blob(blobs_dir: Path, raw_bytes: bytes) -> str:
     sha = hashlib.sha256(raw_bytes).hexdigest()
-    target = blobs_dir / sha
-    if not target.exists():
-        target.write_bytes(raw_bytes)
+    target = _reject_links(blobs_dir / sha, label="复演包数据块")
+    if os.path.lexists(target):
+        st = target.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or target.read_bytes() != raw_bytes:
+            raise GateError("PACKET_CORRUPT_BLOB", f"复演包数据块异常或内容冲突: {target}")
+        return sha
+    tmp_path = target.with_name(f".{sha}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp_path, open_flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if os.path.lexists(tmp_path):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        raise
     return sha
 
 
@@ -640,6 +735,15 @@ def _verify_harness_ledger_crosscheck(
             "REPLAY_HARNESS_LEDGER_MISMATCH",
             f"对账文件 {rec_md.name} 记载了失败流或范围越界，拒绝采信",
         )
+    persisted_run_receipt = plan_dir / "receipts" / f"{run_id}_receipt.json"
+    if os.path.lexists(persisted_run_receipt):
+        _reject_links(persisted_run_receipt, label="harness 持久化运行回执")
+        run_rdoc = _read_json(persisted_run_receipt, label="harness 持久化运行回执")
+        if run_rdoc.get("status") not in ("ok", None) or run_rdoc.get("scope_violations"):
+            raise GateError(
+                "REPLAY_HARNESS_LEDGER_MISMATCH",
+                f"持久化运行回执 {persisted_run_receipt.name} 状态非 ok 或存在越界记录",
+            )
     pkt_anchors: List[str] = [pkt_res_str.replace("\\", "/").rstrip("/")]
     for tag, base_path in (("<HOME>", Path.home().resolve()), ("<TEMP>", Path(tempfile.gettempdir()).resolve())):
         try:
@@ -720,7 +824,7 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         _reconstruct_expected_next_stage(case_doc)
         profile = _case_profile(case_doc)
         stages = PROFILE_STAGES[profile]
-        project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
+        project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""), case_path=case_path)
         lean_dir_opt = Path(args.lean_dir) if getattr(args, "lean_dir", "") else None
         fresh_rep = reconcile_case_freshness(
             case_doc,
@@ -765,8 +869,6 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
                     raise GateError("PACKET_DIR_NOT_EMPTY", f"复演包输出目录非空（如需覆写旧复演包请加 --force）: {out_dir}")
                 _safe_clear_existing_packet_dir(out_dir, project_root=project_root, case_path=case_path)
 
-        blobs_dir = out_dir / "blobs"
-        blobs_dir.mkdir(parents=True, exist_ok=True)
 
         # 按优先级合并同一文件的 kind，确保 probe_target 始终保留 raw 哈希模式
         root_res = project_root.resolve()
@@ -825,12 +927,6 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         case_res = case_path.resolve()
         case_lock_res = case_res.with_name(f".{case_res.name}.lock")
         out_res = out_dir.resolve()
-        extra_self_eval_markers = (
-            *_SENSITIVE_DIFF_MARKERS,
-            "immutable_conflict_history",
-            "replay_certificate",
-            "effective_claim_chain",
-        )
         for extra_rel in (getattr(args, "include_path", None) or []):
             cand = _reject_links(root_res / extra_rel, label="include-path").resolve()
             if not cand.is_relative_to(root_res) or not cand.is_file():
@@ -840,28 +936,46 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
                     "PACKET_SELF_EVAL_LEAK_FORBIDDEN",
                     f"--include-path 禁止打包审查单本体、锁文件或复演包输出目录内文件以防泄漏自评结论: {extra_rel}",
                 )
-            if cand.suffix.lower() == ".json":
-                try:
-                    raw_txt = cand.read_text(encoding="utf-8", errors="replace")
-                except OSError as exc:
-                    raise GateError("WITNESS_FILE_MISSING", f"无法读取 --include-path 文件: {extra_rel}: {exc}") from exc
-                if any(mk in raw_txt for mk in extra_self_eval_markers):
-                    raise GateError(
-                        "PACKET_SELF_EVAL_LEAK_FORBIDDEN",
-                        f"--include-path 拒绝打包包含公理自评或审查单特征字段的 JSON 文件（防破坏净室盲审）: {extra_rel}",
-                    )
+            try:
+                cand_bytes = cand.read_bytes()
+            except OSError as exc:
+                raise GateError("WITNESS_FILE_MISSING", f"无法读取 --include-path 文件: {extra_rel}: {exc}") from exc
+            if _contains_self_eval_leak_bytes(cand_bytes):
+                raise GateError(
+                    "PACKET_SELF_EVAL_LEAK_FORBIDDEN",
+                    f"--include-path 拒绝打包包含公理自评、审查报告或关口载荷特征的文件（防破坏净室盲审）: {extra_rel}",
+                )
             rel_posix = cand.relative_to(root_res).as_posix()
             _add_pack_file(rel_posix, "extra_requested_context")
             extra_included_paths.append(rel_posix)
+
+        # 先对全部待打包工作区文件做存在性、越界与防自评泄漏预校验，再创建输出目录（保证报错时零空目录残留）
+        prechecked_bytes: Dict[str, Tuple[Path, bytes]] = {}
+        for rel_path, kind in sorted(rel_files_to_pack.items()):
+            fp = _reject_links(root_res / rel_path, label="包内制品").resolve()
+            if not fp.is_relative_to(root_res) or not fp.is_file():
+                raise GateError("WITNESS_FILE_MISSING", f"导包时找不到锚定文件: {rel_path}")
+            if fp == case_res or fp == case_lock_res or fp.is_relative_to(out_res):
+                raise GateError(
+                    "PACKET_SELF_EVAL_LEAK_FORBIDDEN",
+                    f"包内制品禁止引用审查单本体、锁文件或复演包目录内文件: {rel_path}",
+                )
+            raw_bytes = fp.read_bytes()
+            if kind in ("source_file", "extra_requested_context") and _contains_self_eval_leak_bytes(raw_bytes):
+                raise GateError(
+                    "PACKET_SELF_EVAL_LEAK_FORBIDDEN",
+                    f"包内制品 {rel_path}（{kind}）包含公理自评载荷或审查报告特征，禁止打入净室复演包",
+                )
+            prechecked_bytes[rel_path] = (fp, raw_bytes)
+
+        blobs_dir = out_dir / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
 
         artifacts: List[Dict[str, Any]] = []
         art_idx = 0
         for rel_path, kind in sorted(rel_files_to_pack.items()):
             art_idx += 1
-            fp = _reject_links(root_res / rel_path, label="包内制品").resolve()
-            if not fp.is_relative_to(root_res) or not fp.is_file():
-                raise GateError("WITNESS_FILE_MISSING", f"导包时找不到锚定文件: {rel_path}")
-            raw_bytes = fp.read_bytes()
+            fp, raw_bytes = prechecked_bytes[rel_path]
             blob_sha = _write_blob(blobs_dir, raw_bytes)
             h = compute_bytes_hashes(raw_bytes, fp, force_raw=(kind == "probe_target"))
             artifacts.append({
@@ -898,6 +1012,32 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
         if out_res.is_relative_to(root_res) and out_res != root_res:
             excluded_packet_dir_rel = out_res.relative_to(root_res).as_posix()
             excl_prefixes.add(excluded_packet_dir_rel)
+        excluded_sibling_paths: List[str] = []
+        sib_set: Set[str] = set()
+        port_arg = str(getattr(args, "portfolio", "") or "").strip()
+        if port_arg:
+            from .portfolio import collect_portfolio_sibling_rel_paths
+            for srel in collect_portfolio_sibling_rel_paths(Path(port_arg), project_root, case_path):
+                sib_set.add(srel)
+        for sib_raw in (getattr(args, "exclude_sibling_case", None) or []):
+            scand = Path(sib_raw)
+            if not scand.is_absolute():
+                scand = root_res / scand
+            sres = _reject_links(scand, label="exclude-sibling-case").resolve()
+            sib_doc = _read_json(sres, label="exclude-sibling-case 案卷验真")
+            _verify_case_schema_version(sib_doc)
+            _verify_conflict_history_chain(sib_doc)
+            if sres.is_relative_to(root_res) and sres != case_res:
+                srel = sres.relative_to(root_res).as_posix()
+                sib_set.add(srel)
+                sib_set.add((sres.parent / f".{sres.name}.lock").relative_to(root_res).as_posix())
+        if sib_set:
+            anchored_rels = set(rel_files_to_pack.keys())
+            overlap_sib = sorted(sib_set & anchored_rels)
+            if overlap_sib:
+                raise GateError("PACKET_SIBLING_CONFLICTS_WITH_WITNESS", f"兄弟案卷排除集与本案锚定见证文件重叠: {overlap_sib}")
+            excluded_sibling_paths = sorted(sib_set)
+            excl_case.update(excluded_sibling_paths)
         tree_entries = _collect_project_file_tree_hashes(
             project_root,
             excluded_rel_paths=excl_case,
@@ -981,6 +1121,7 @@ def cmd_export_packet(args: argparse.Namespace) -> int:
             "artifacts_union_sha256": artifacts_union_sha,
             "excluded_case_rel_path": excluded_case_rel,
             "excluded_packet_dir_rel_path": excluded_packet_dir_rel,
+            "excluded_sibling_paths": excluded_sibling_paths,
             "file_tree_blob_sha256": tree_blob_sha,
             "git_diff_blob_sha256": diff_blob_sha,
             "artifacts": artifacts,
@@ -1113,7 +1254,7 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
         _reconstruct_expected_next_stage(case_doc)
         profile = _case_profile(case_doc)
         stages = PROFILE_STAGES[profile]
-        project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""))
+        project_root = _resolve_case_project_root(case_doc, getattr(args, "project_root", ""), case_path=case_path)
         lean_dir_opt = Path(args.lean_dir) if getattr(args, "lean_dir", "") else None
 
         fresh_rep = reconcile_case_freshness(
@@ -1203,6 +1344,24 @@ def cmd_verify_replay(args: argparse.Namespace) -> int:
                 "REPLAY_PACKET_HASH_MISMATCH",
                 "复演包声明的 excluded_packet_dir_rel_path 与当前复演包路径不匹配",
             )
+        manifest_sibs = manifest.get("excluded_sibling_paths") or []
+        if manifest_sibs:
+            if not isinstance(manifest_sibs, list) or not all(isinstance(x, str) and x.strip() for x in manifest_sibs):
+                raise GateError("REPLAY_PACKET_INVALID", "复演包 excluded_sibling_paths 必须为非空字符串数组")
+            cur_art_rels = {str(a.get("rel_path") or "") for a in (manifest.get("artifacts") or []) if isinstance(a, dict)}
+            if set(manifest_sibs) & cur_art_rels:
+                raise GateError("REPLAY_PACKET_INVALID", "复演包 excluded_sibling_paths 不得排除本案锚定制品")
+            for srel in manifest_sibs:
+                if srel.endswith(".lock"):
+                    continue
+                s_disk = root_res_verify / srel
+                if s_disk.is_file():
+                    s_doc = _read_json(s_disk, label="verify-replay 兄弟排除项验真")
+                    is_valid_case = s_doc.get("schema_version") == SCHEMA_VERSION and "current_state" in s_doc
+                    is_valid_port = s_doc.get("portfolio_schema_version") == 1 and isinstance(s_doc.get("claims"), list)
+                    if not (is_valid_case or is_valid_port):
+                        raise GateError("REPLAY_PACKET_INVALID", f"excluded_sibling_paths 含非合法案卷/组合账本文件（防绕过文件树漂移）: {srel}")
+            verify_excl_case.update(manifest_sibs)
         cur_tree_entries = _collect_project_file_tree_hashes(
             project_root,
             excluded_rel_paths=verify_excl_case,

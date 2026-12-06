@@ -18,6 +18,7 @@ from .contract import (
     GateError,
     _NONINTERACTIVE_ENV,
     _default_lean_dir,
+    _is_link_or_reparse,
     _reject_links,
     canonical_json_sha256,
     compute_bytes_hashes,
@@ -146,23 +147,48 @@ def resolve_lean_source_path(
     return cand_abs, None
 
 
-def _extract_receipt_exit_codes(raw_text: str) -> List[int]:
-    """从离线探针回执提取显式退出码列表（JSON 回执复用严格解码拒绝重复键；无标记返回空列表）。"""
+def _collect_json_obj_exit_codes(obj: Dict[str, Any], codes: List[int]) -> None:
+    for k in ("exit_code", "returncode", "return_code", "rc"):
+        if k not in obj or obj[k] is None:
+            continue
+        val = obj[k]
+        if type(val) is int:
+            codes.append(val)
+        elif isinstance(val, str) and re.fullmatch(r"[+-]?\d+", val.strip()):
+            codes.append(int(val.strip()))
+        else:
+            raise GateError(
+                "PROBE_RECEIPT_EXIT_MISMATCH",
+                f"离线探针 JSON 回执退出码字段 {k}={val!r} 类型非法（必须为整数）",
+            )
+
+
+def _extract_receipt_exit_codes(raw_text: str, *, receipt_name: str = "") -> List[int]:
+    """从离线探针回执提取显式退出码列表（JSON / NDJSON / JSON 数组 fail-closed 严禁静默回退自由文本正则）。"""
     codes: List[int] = []
     stripped = raw_text.strip()
-    if stripped.startswith("{") and stripped.endswith("}"):
-        # 严格 JSON 解码：重复键（如 {"exit_code": 1, "exit_code": 0}）或非有限浮点立即报错拒收
-        try:
-            obj = loads_strict_json(stripped, label="离线探针 JSON 回执")
-        except GateError as exc:
-            if exc.code in ("SCHEMA_DUPLICATE_KEY", "SCHEMA_NONSTANDARD_NUMBER"):
-                raise
-            obj = None
-        if isinstance(obj, dict):
-            for k in ("exit_code", "returncode", "return_code", "rc"):
-                val = obj.get(k)
-                if type(val) is int:
-                    codes.append(val)
+    ext = Path(receipt_name).suffix.lower() if receipt_name else ""
+    nonempty_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    looks_ndjson = ext == ".jsonl" or (len(nonempty_lines) >= 2 and all(ln.startswith("{") for ln in nonempty_lines))
+
+    if stripped.startswith("["):
+        raise GateError(
+            "PROBE_RECEIPT_INVALID_JSON",
+            "离线探针 JSON 回执顶层必须为 JSON 对象或逐行 NDJSON 对象，禁止传入顶层数组",
+        )
+    if looks_ndjson:
+        for idx_ln, ln in enumerate(nonempty_lines, 1):
+            obj_ln = loads_strict_json(ln, label=f"离线探针 NDJSON 回执第 {idx_ln} 行")
+            if not isinstance(obj_ln, dict):
+                raise GateError("PROBE_RECEIPT_INVALID_JSON", f"离线探针 NDJSON 回执第 {idx_ln} 行必须为 JSON 对象")
+            _collect_json_obj_exit_codes(obj_ln, codes)
+        return codes
+    if ext == ".json" or stripped.startswith("{"):
+        obj = loads_strict_json(stripped, label="离线探针 JSON 回执")
+        if not isinstance(obj, dict):
+            raise GateError("PROBE_RECEIPT_INVALID_JSON", "离线探针 JSON 回执顶层必须为对象")
+        _collect_json_obj_exit_codes(obj, codes)
+        return codes
     for m_rc in _EXIT_CODE_TEXT_RE.finditer(raw_text):
         codes.append(int(m_rc.group(1)))
     return codes
@@ -390,12 +416,81 @@ def _verify_single_witness(
         execute_now = strict_bool(witness.get("execute"), f"{context_label}.execute", default=False)
         probe_role = strict_str(witness.get("probe_role"), f"{context_label}.probe_role", allowed=PROBE_ROLES, default="standard")
 
-        # 绑定探针目标脚本文件（强制使用 raw_sha256 监测失活）
+        # 绑定探针目标脚本文件（强制使用 raw_sha256 监测失活；实跑本地脚本时强制核验全部被调工作区脚本均已纳入 target_files）
         bound_targets: List[Dict[str, Any]] = []
         if witness.get("target_files") is not None:
             for tf in strict_str_list(witness.get("target_files"), f"{context_label}.target_files", non_empty=True):
                 _, rel_tf, tf_hash, _ = _anchor_project_file(tf, project_root, label=f"{context_label} target_files", force_raw=True)
                 bound_targets.append({"file": rel_tf, **tf_hash})
+        if execute_now:
+            import shlex as _shlex
+
+            _root_res = _reject_links(project_root, label="课题根目录").resolve()
+            _probe_cwd_raw = strict_str(witness.get("cwd"), f"{context_label}.cwd", non_empty=False) if witness.get("cwd") is not None else ""
+            _probe_base_dir = (_root_res / _probe_cwd_raw).resolve() if _probe_cwd_raw else _root_res
+            _bound_rel_set = {bt["file"] for bt in bound_targets}
+            _script_exts = (".py", ".sh", ".ps1", ".bat", ".cmd", ".jl", ".lua", ".r", ".pl", ".rb", ".js", ".mjs")
+            _inline_code_flags = {"-c", "-e", "/c", "-command", "-encodedcommand", "-enc", "-ec"}
+            _shell_heads = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "cmd", "cmd.exe", "pwsh", "pwsh.exe", "powershell", "powershell.exe"}
+
+            def _scan_unanchored_scripts(_raw_cmd: str, _depth: int = 0) -> None:
+                if _depth > 3 or not _raw_cmd.strip():
+                    return
+                try:
+                    _toks = _shlex.split(_raw_cmd, posix=(os.name != "nt"))
+                except ValueError:
+                    _toks = _raw_cmd.split()
+                if not _toks:
+                    return
+                _head_base = Path(_toks[0].replace("\\", "/")).name.lower()
+                # 若外层为 sh -c "python3 check.py"，递归扫描内层命令串防止借 -c 绕过脚本锚定检查
+                if _head_base in _shell_heads:
+                    for _idx_f, _ftok in enumerate(_toks[1:], 1):
+                        _flow = _ftok.lower()
+                        if (_flow in ("-c", "/c", "-command") or re.fullmatch(r"-[a-z]*c", _flow)) and _idx_f + 1 < len(_toks):
+                            _shell_body = _toks[_idx_f + 1]
+                            if os.name == "nt" and len(_shell_body) >= 2 and _shell_body[0] in ("'", '"') and _shell_body[-1] == _shell_body[0]:
+                                _shell_body = _shell_body[1:-1]
+                            _scan_unanchored_scripts(_shell_body, _depth + 1)
+                            return
+                _first_script_pos = next(
+                    (
+                        _pi for _pi, _pt in enumerate(_toks[1:], 1)
+                        if _pt.strip().strip('"').strip("'") and not _pt.strip().startswith("-")
+                        and _pt.strip().strip('"').strip("'").lower().endswith(_script_exts)
+                    ),
+                    len(_toks),
+                )
+                if any(t.lower() in _inline_code_flags for t in _toks[1:_first_script_pos]):
+                    return
+                if _head_base.startswith("python") and "-m" in _toks[1:_first_script_pos]:
+                    return
+                for _pos_i, _tok in enumerate(_toks):
+                    _clean_tok = _tok.strip().strip('"').strip("'")
+                    if not _clean_tok or _clean_tok.startswith("-"):
+                        continue
+                    _is_script_cand = (
+                        _clean_tok.lower().endswith(_script_exts)
+                        or (_pos_i == 0 and ("/" in _clean_tok or "\\" in _clean_tok))
+                    )
+                    if not _is_script_cand:
+                        continue
+                    for _base_d in ((_probe_base_dir, _root_res) if _probe_base_dir != _root_res else (_root_res,)):
+                        _cand_sc = Path(_clean_tok) if Path(_clean_tok).is_absolute() else (_base_d / _clean_tok)
+                        if (
+                            os.path.lexists(_cand_sc)
+                            and not _is_link_or_reparse(_cand_sc)
+                            and _cand_sc.resolve().is_relative_to(_root_res)
+                            and _cand_sc.is_file()
+                        ):
+                            _rel_sc = _cand_sc.resolve().relative_to(_root_res).as_posix()
+                            if _rel_sc not in _bound_rel_set:
+                                raise GateError(
+                                    "PROBE_TARGET_UNANCHORED",
+                                    f"{context_label}: 实跑探针命令执行工作区脚本 {_rel_sc!r} 时必须在 target_files 中显式绑定该脚本以监测哈希失活",
+                                )
+
+            _scan_unanchored_scripts(cmd)
 
         # exhaustive_domain 充分证书必须绑定结构化有限可达域枚举文件与基数（对应第一层一.5 论域约束）
         domain_spec_entry: Optional[Dict[str, Any]] = None
@@ -517,7 +612,7 @@ def _verify_single_witness(
         raw_text = rec_bytes.decode("utf-8-sig", errors="replace")
         if not raw_text.strip():
             raise GateError("WITNESS_EMPTY_RECEIPT", f"{context_label}: 探针回执文件为空: {receipt_raw}")
-        found_codes = _extract_receipt_exit_codes(raw_text)
+        found_codes = _extract_receipt_exit_codes(raw_text, receipt_name=rec_rel)
         if not found_codes:
             raise GateError(
                 "PROBE_RECEIPT_MISSING_EXIT_CODE",

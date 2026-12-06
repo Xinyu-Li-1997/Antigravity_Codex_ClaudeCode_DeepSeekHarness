@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ['3.11', '3.13']
+        python-version: ['3.11', '3.12', '3.13']
 
     steps:
       - name: Checkout repository
@@ -40,7 +40,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          for script in install.sh template/claude/router/*.sh; do
+          for script in install.sh template/claude/router/*.sh tools/cloud-relay/*.sh; do
             bash -n "$script"
           done
           bash ./install.sh --probe-apps | python3 -B -X utf8 -c 'import json, sys; p = json.load(sys.stdin); assert all(k in p for k in ("antigravity", "codex", "claude", "dsh", "cc_switch")), p'
@@ -133,8 +133,17 @@ jobs:
               )
               report = json.loads(audit.stdout)
               assert snapshot() == before_audit, "Upgrade audit changed sandbox files or directories"
-              pycache_leaks = [str(p.relative_to(repo)) for p in (repo / "template").rglob("__pycache__")]
+              pycache_leaks = [str(p.relative_to(repo)) for p in repo.rglob("__pycache__")]
               assert not pycache_leaks, f"Upgrade audit without -B wrote __pycache__: {pycache_leaks}"
+              inst_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "USER_GUARD_INSTALLED_DIR": str(base / "all_agy" / "plugins" / "user-guard")}
+              inst_smoke = subprocess.run(
+                  [*py, "-m", "unittest", "tests/test_guards_offline.py"],
+                  cwd=repo, env=inst_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+              )
+              if inst_smoke.returncode != 0:
+                  tail = " | ".join(line.strip() for line in (inst_smoke.stdout + "\n" + inst_smoke.stderr).splitlines() if line.strip())[-800:]
+                  emit_ci_error(f"Installed-dir hook smoke suite failed (exit {inst_smoke.returncode}): {tail}")
+                  raise SystemExit(inst_smoke.returncode)
               assert (report.get("errors") == [] if "errors" in report else True) and not report.get("read_errors"), report
               assert set(report["summary"]["recommended_actions"]) <= {"refresh_codex_model_catalog"}, report["summary"]
               assert set(report["summary"].get("evaluated_clients") or []) == {"antigravity", "codex", "claude", "dsh"}, report["summary"]
@@ -147,6 +156,25 @@ jobs:
                   assert isinstance(cap_matrix[name], dict) and cap_matrix[name], cap_matrix[name]
               assert report["claude"]["router"]["drift_files"] == [], report["claude"]["router"]
               assert report["claude"]["router"]["config_exists"] is True, report["claude"]["router"]
+
+              # Cloud skills single-source export, .lean.txt restoration, and surgical --uninstall verification
+              cloud_stage = base / "cloud_export"
+              subprocess.run([*py, "install.py", "--export-cloud-skills", str(cloud_stage)], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8")
+              subprocess.run([*py, str(cloud_stage / "cae-axioms" / "scripts" / "restore_lean_files.py")], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8")
+              subprocess.run([*py, str(cloud_stage / "cae-axioms" / "scripts" / "axiom_gate.py"), "check-lean", "--profile", "cae"], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8")
+
+              subprocess.run(
+                  [*py, "install.py", "--uninstall", "--app", "all",
+                   "--target-dir", str(base / "all_agy" / "plugins" / "user-guard"),
+                   "--codex-home", str(base / "all_codex"),
+                   "--claude-home", str(base / "all_claude"),
+                   "--dsh-home", str(base / "all_dsh"), "--with-cc-router"],
+                  cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8",
+              )
+              assert not (base / "all_agy" / "plugins" / "user-guard").exists()
+              assert not (base / "all_codex" / "skills" / "cae-harness").exists()
+              assert not (base / "all_claude" / "skills" / "cae-harness").exists()
+              assert not (base / "all_dsh" / "skills" / "cae-harness").exists()
 
           # Version, CITATION.cff, CHANGELOG.md, and Git tag parity check
           import re as _re

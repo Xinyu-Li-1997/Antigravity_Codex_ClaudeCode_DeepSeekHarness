@@ -4,8 +4,6 @@
 
 底层原语、真包架构与单入口钩子细节见 [架构设计与钩子说明](architecture-and-hooks.md#三全通道确认票据与三端单入口钩子机制)，完整脚本参数与确认单字段见 [cae-harness 技能规程](../template/user-guard/skills/cae-harness/SKILL.md#两道可用性检查与跨端确认单)。
 
----
-
 ## 一、总体流程与子代理通道选择
 
 ![四客户端协作总览：入口、子代理通道与后台校验](assets/user-panorama-overview.svg)
@@ -14,7 +12,7 @@
 
 1. **同步本机全局配置**：在配置仓库根目录先运行 `install.py --dry-run --yes` 预览写入清单，确认后执行正式同步。同时在 Windows 与 WSL2 开发时须在两侧分别同步；Codex 首次安装单入口钩子后，须在交互终端执行一次 `/hooks` 确认钩子信任。
 2. **在课题仓库直接研发**：无需向业务仓库复制任何模板文件。局部修改、交互规划与同端并发读取直接通过当前宿主原生能力完成。Antigravity、Codex 与 Claude Code 由后台单入口钩子守卫写边界并负责压缩恢复，DeepSeek Harness 依托原生文件沙箱与外部快照保护边界。
-3. **跨端审查与隔离验收经 `cae-harness` 发起**：外部跨端任务统一以无头子进程运行（不提供外部有头模式）。轻任务在阈值内静默放行；重负载由主会话生成三句话摘要与票据明细卡，获批后在隔离环境中执行并自动生成机械对账表。
+3. **跨端审查与隔离验收经 `cae-harness` 发起**：外部跨端任务统一以无头子进程运行（不提供外部有头模式）。轻任务在阈值内静默放行；重负载由主会话生成三句话摘要与票据明细卡，获批后在隔离环境中执行并自动生成变更核对表。
 4. **按需启用专项技能**：撰写学术论文、专著或科研报告时点名启用 `cae-writing`；开展前提冲突拆解、跨模块边界核查或连续介质公理审查时点名启用 `cae-axioms`。两项技能均无常驻钩子。
 
 ### 2. 子代理通道选择：宿主原生与 `cae-harness`
@@ -28,12 +26,10 @@
 | Antigravity 中显式运行 `/teamwork`、`/swarm`、`/boost` | 当前客户端原生 | 免外置票据，直接放行 | 全程执行 `R4` 项目外写边界检查 |
 | 三端同端并发启动 `readonly-*` 查阅源码并摘录行号 | 当前客户端只读 | 免外置票据，直接放行 | 禁止修改文件与运行测试，按宿主只读边界执行 |
 | AGY 或 Claude 常规对话中模型提议启动可写多代理 | 当前客户端原生 | 由宿主弹出原生 `ask` 确认 | 全程执行 `R4` 项目外写边界检查 |
-| 指定另一客户端实现求解器或开展异构交叉审查 | `cae-harness` 外部无头 | 重负载展三句话摘要与票据卡，获批执行 | 离线核查路由与可读额度，完工输出机械对账表 |
-| 空上下文（`clean_room`）盲审文稿或技术方案 | `cae-harness` 外部无头 | 展摘要并登记票据（限 `codex`、`claude`、`dsh`） | 剥离规则与草稿以防锚定偏见，前后比对文件快照 |
+| 指定另一客户端实现求解器或开展异构交叉审查 | `cae-harness` 外部无头 | 重负载展三句话摘要与票据卡，获批执行 | 离线核查路由与可读额度，完工输出变更核对表 |
+| 空上下文（`clean_room`）盲审文稿或技术方案 | `cae-harness` 外部无头 | 展摘要并登记票据（限 `codex`、`claude`、`dsh`） | 剥离规则与草稿以防先入偏见，前后比对文件快照 |
 | 评估大仓库体积并分波次跨端审阅与查盲区 | `cae-harness` 外部无头 | `read-plan` 离线评估，批处理持票执行 | 控制单波次上下文体积，`cross-check` 输出覆盖矩阵 |
 | 限定白名单修改源码并在隔离工作树中运行单测 | `cae-harness` 外部无头 | `gate` 持票绑定写范围与验收命令 | 隔离工作树通过验收后检查宿主回写结果，回滚异常按回执核实 |
-
----
 
 ## 二、四客户端原生模式配合指南
 
@@ -48,7 +44,7 @@
 | `/boost` | 复杂推理或重构需要深入分析与多视角校验 | 适合同端深推；需要异构模型交叉复核时，在关键节点追加跨端 `audit` |
 | `/swarm` | 拆分清晰、文件互不重叠的同端并行开发 | 并行编辑流在独立工作副本推进，可按编码与验收分工指定同端不同模型；合并前经主会话做依赖核对与回归测试 |
 | `run_workflow` | 用 Python 编排扇出、流水线或聚合脚本 | 只读聚合放行，脚本写操作全程按 `R4` 执行有硬预算约束的静态 AST 预审 |
-| `/goal` | 夜间或长时持续执行直至达标 | 默认 `advisory` 模式且 `/goal` 激活期间不被启发式压缩阈值强杀；支持中英文取消口令，仅宿主截断或用户喊停时才强制交接 |
+| `/goal` | 夜间或长时持续执行直至达标 | 默认 `advisory` 模式且 `/goal` 激活期间不被启发式压缩阈值强制中止；支持中英文取消口令，仅宿主截断或用户发出停止指令时才强制交接 |
 | `/compact` | 主动压缩上下文释放窗口 | 正常触发无损原话归档与双窗口助手回复归档，且单独计数，不计入自动压缩熔断 |
 | `/browser` | 网页交互与前端可视化排查 | 原生放行；进入收尾交接阶段仍放行 `browser_close` 清理页面 |
 | `/schedule` 与 `automation` | 定时巡检、延时提醒或后台周期任务 | 日常直接使用；收尾期放行查询与取消已有任务，仅拦截新建周期任务 |
@@ -70,8 +66,10 @@
 | --- | --- | --- |
 | `Agent`、`Task` 与 `claude --agents` | 委派只读审查或隔离实现子代理 | 分发的 `readonly-*.md` 通过 `disallowedTools`、`permissionMode: dontAsk` 与 `maxTurns` 实现平台级只读硬化 |
 | `claude --worktree` | 隔离 Git 工作树试错或并行实现 | 与 `R4` 写边界协同，严禁未经批准在项目外目录手工新建工作树 |
-| `claude --autocompact` 与 `--bg` | 长上下文自动压缩与后台会话执行 | 由单入口 `uguard_hook.py` 协同：`SessionStart` 恢复原话与未决票据，`PostCompact` 登记压缩计数并对预刷盘事件准确去重，手动 `/compact` 独立计数 |
+| `claude --autocompact`、`--bg` 与 `--bare` | 长上下文自动压缩、后台会话与净室无钩子执行 | 由单入口 `uguard_hook.py` 协同：`SessionStart` 恢复原话与未决票据，`PostCompact` 登记压缩计数并对预刷盘事件准确去重，手动 `/compact` 独立计数；`--bare` 用于 `cae-harness` 净室隔离调用 |
 | CC Switch 卡片与 `router.py` | 多供应商切换或主从分流 | 直连官方兼容接口可开箱即用；多卡切换使用配套 `ccswitch_admin.py`，本机私有选卡与停用项存入不进 Git 的 `fleet_profile.local.json` |
+
+当本机客户端配额进入冷却窗口，或希望结合 Google Drive 同步目录在云端 Linux 沙箱开展长文重写、公理状态机推进与多路隔离盲审时，详见 [云端 Gemini 接力指南](cloud-gemini-relay.md)。
 
 ### 4. DeepSeek Harness（`dsh`）原生模式配合
 
@@ -81,8 +79,6 @@
 | `dsh --dump-config` 与原生文件沙箱 | 查看当前配置并在文件沙箱内运行 | 当前为 `no_lifecycle_hooks`（内置 `native_file_sandbox`），高严谨度跨端任务由 `cae-harness` 的隔离工作区与前后文件快照保障 |
 
 > 本节与 `fleet_profile.json` 中的 `client_capability_baselines` 保持同步；当客户端发布新能力或主版本变化时，`install.py --audit-upgrade` 会在 `summary.evolution_signals` 中提示更新对应条目。
-
----
 
 ## 三、任务分流、显式点名与隔离级别
 
@@ -123,7 +119,7 @@ python -B -X utf8 "$HARNESS" assess --caller auto --redact
 | “以 `high` 挡运行”“用 `--isolation clean_room` 盲审文稿” | 锁定推理挡位或隔离级别 | 自动选路过滤不兼容后端；显式点名不兼容端直接拒绝，非 `fast` 专业角色降挡仍保留主力模型 |
 | “由 Codex 与 DSH 并行交叉审查此模块” | 识别并列语义，不误锁单端 | 保留各分支独立的客户端、模型与隔离配置；多端共享同族模型时在确认卡给出独立性提示 |
 | “推导弯曲网格 GCL 离散判据”“审查 `src/flux/` 边界相容性” | 按 `role:math`、`role:code`、`role:review` 或 `<client>:@<role>` 选路 | 跳过自动委派多层子代理的 `ultra`；审查命中守恒律、离散算子或权限越界关键词时自动升至 `max` 挡 |
-| “提取三篇文献的控制方程与对应源码行号” | 调用同端 `readonly-reader`、`readonly-collaborator` 或 `readonly-auditor` | 严禁改文件与跑测试，多路只读直接放行，不替代跨端独立审查 |
+| “提取三篇文献的控制方程与对应源码行号” | 调用同端 `readonly-reader`、`readonly-collaborator` 或 `readonly-auditor` | 严禁修改文件与运行测试，多路只读直接放行，不替代跨端独立审查 |
 
 ### 2. 四级正交隔离（`--isolation`）
 
@@ -143,17 +139,15 @@ python -B -X utf8 "$HARNESS" assess --caller auto --redact
 | 协作目标 | 对话表述示例 | 编排方式 |
 | --- | --- | --- |
 | **重大架构无草稿双方案** | “请两家客户端各自独立提出重构方案，不看当前草稿” | 经 `batch` 或 `clean_room` 仅传原始需求与约束，独立产出方案后再逐条对比整合 |
-| **方向争议两步净室盲审** | “先净室盲推最小方案与反例，再回仓库核验现役契约” | 仅在路线存在实质分歧时按需启用：首步空上下文推演原语与反例，次步回仓核对调用方，汇总保留审查但书 |
+| **方向争议两步净室盲审** | “先净室盲推最小方案与反例，再回仓库核验现行接口约定” | 仅在路线存在实质分歧时按需启用：首步空上下文推演原语与反例，次步回仓核对调用方，汇总保留审查但书 |
 | **方案权衡与开销估算** | “并行评估几种离散与存储结构，核算计算与内存开销” | 并行分析各候选方案的复杂度、内存上限与边界条件，由主会话归档结论 |
 | **关键命题正反双路推导** | “正向推导该命题，并由另一路构造反例与退化边界” | 一路审慎模型正向推导，另一路高强度模型针对初稿排查反例与奇点边界 |
 | **限定或排除特定客户端** | “排除 Codex，用其余可用端并行审查” | 自动跳过被排除客户端；单端自动异构双审仅适用于具备双系列的 `agy`，其余单端双审需显式指定双模型 |
 | **低成本表面格式初筛** | “低开销快速核查拼写、排版与链接格式” | 走 `role:fast` 轻量槽位与低消耗挡位，不替代核心数理与代码审查 |
 
----
-
 ## 四、大仓库分片阅读、参考文件暂存与批次归约
 
-面对大型求解器仓库或超长技术文档，直接全量读入容易频繁压缩或跳行漏读。建议按 **读前评估分片 → 审批执行批次 → 跨端核对与机械对账** 三步推进：
+面对大型求解器仓库或超长技术文档，直接全量读入容易频繁压缩或跳行漏读。建议按 **读前评估分片 → 审批执行批次 → 跨端核对与变更核对** 三步推进：
 
 ```powershell
 # 1. 离线读前评估与分片（保存阅读计划 JSON 并导出工作流规范）
@@ -176,7 +170,7 @@ python -B -X utf8 "$HARNESS" batch `
   --ticket "<票据标识>" --session-id "<当前会话标识>" --plan-dir "<授权票据目录>" `
   --user-prompt "<用户点名原话>" --output "<批次回执路径>" --redact
 
-# 4. 离线跨端覆盖核对并并轨至总机械对账表
+# 4. 离线跨端覆盖核对并并轨至总变更核对表
 python -B -X utf8 "$HARNESS" cross-check `
   --target "<项目根目录>" --receipt "<批次回执路径>" --read-plan "<阅读计划JSON>" --output "<跨端核对JSON>"
 python -B -X utf8 "$HARNESS" reconcile `
@@ -216,9 +210,7 @@ python -B -X utf8 "$HARNESS" task `
 - **简洁确认与作废取消**：轻任务在阈值内静默执行；重负载将 4 列总览与 14 项明细写入 `<ticket_id>_card.md`，对话界面仅展示三句话摘要与明细链接。方向变更导致未决票据作废时，经用户授权并核实票据号与状态后，可执行 `plan --cancel-ticket` 取消（已批准票据须加 `--force`）。
 - **跨端双审显式分端**：两个 `role:review` 不保证落到不同厂商客户端，交叉盲审应显式指定不同客户端（或直接调用 `audit --left ... --right ...`）；跨端共享同族模型时 `plan` 会提示独立性风险。
 - **批次结算**。从 `delivery_outcome` 读取全部成功、部分成功或全部未成功的结果。已阻断的流计入 `failed_count`，其中的阻断数另记在 `blocked_count`。所有流均已阻断时，批次 `status=blocked`，交付结果为 `failed`。同一目录前波次可写流失败时，后续波次默认中止，显式允许上游失败后运行的只读流除外。
-- **机械对账与真终态校验**：重负载完成后自动写入 `<run_id>_reconcile.md`（不污染业务仓库）。`reconcile` 优先消费批次 `delivery_outcome` 与计数，并对 `gate` 流严格核验顶层 `status`、`gate_passed`、`isolated_worktree_committed` 与 `scope_verified`，不会因历史轮次曾通过而掩盖终态失败或回写冲突。
-
----
+- **变更核对与真终态校验**：重负载完成后自动写入 `<run_id>_reconcile.md`（不污染业务仓库）。`reconcile` 优先消费批次 `delivery_outcome` 与计数，并对 `gate` 流严格核验顶层 `status`、`gate_passed`、`isolated_worktree_committed` 与 `scope_verified`，不会因历史轮次曾通过而掩盖终态失败或回写冲突。
 
 ## 五、求解器隔离编码与定量验收流程
 
@@ -289,8 +281,6 @@ flowchart TD
 - **严重度分级**：仅将具备明确触发条件或复现链路的实质缺陷标为阻断级（`critical` 或 `high`，如破坏守恒律、边界条件失配或越界写入）；风格与局部改进建议记为参考级（`medium` 或 `low`），不借无复现条件的假想反复退回。
 - **文档盲读与事实双检**：长篇论文、报告或规格文档（`.tex`、`.md`、`.rst`）可经兼容后端运行 `task --kind review --isolation clean_room` 排查表达断层，整篇重写后全仓运行 `check-grounding --target "<项目根目录>" --strict --doc-hygiene` 同步核验事实依据、本地图件引用、定理证明完整度与文档分层卫生。
 
----
-
 ## 六、超时续接、压缩恢复与日常排查
 
 ### 1. 持久化续接、纯思考空交付收口与超时抢救
@@ -341,13 +331,11 @@ python -B -X utf8 "$HARNESS" plan --resume-ticket "<票据标识>" --plan-dir "<
 | 证据等级 | 判定标准与回执特征 | 典型科学计算与工程判据 |
 | --- | --- | --- |
 | **`L1` 源码或配置落盘** | 源码、接口或配置已写入磁盘，尚未编译或未运行验收命令（`verification_executed: false`） | 静态结构与语法完整，待目标环境编译与测试 |
-| **`L2` 编译或离线单测** | 目标编译器编译无误，单模块输出与解析公式及离线契约一致（`gate_passed: true`） | 解析雅可比与有限差分或复步导数相对误差达标；退化边界与离线单测全过 |
+| **`L2` 编译或离线单测** | 目标编译器编译无误，单模块输出与解析公式及离线规范一致（`gate_passed: true`） | 解析雅可比与有限差分或复步导数相对误差达标；退化边界与离线单测全部通过 |
 | **`L3` 守恒与不变量实测** | 算子在封闭、周期域或弯曲网格下保持守恒律与状态不变量（`gate_passed: true`） | 自由流保持（GCL），全局质量、动量、总能离散守恒残差达双精度机器零量级（ $10^{-14} \sim 10^{-12}$ ）；并发锁与隔离回写零越界 |
 | **`L4` 收敛阶与基准达标** | 在光滑解或制造解（MMS）加密序列（ $h, h/2, h/4, \dots$ ）上达到设计阶数 $p$ ，或吻合标准算例 | 经验收敛阶 $\text{EOC} = \frac{\log(E_1 / E_2)}{\log(h_1 / h_2)}$ 稳定逼近设计阶数 $p$ ；Sod 与 Lax 激波管、顶盖驱动方腔等吻合文献基准 |
 
 高内存三维网格生成、大型 C++ 或 Fortran 并行编译与长时数值模拟，按 `R10` 置于 WSL2 等隔离环境运行。
-
----
 
 ## 七、按需专项技能配合
 
@@ -361,10 +349,10 @@ python -B -X utf8 "$HARNESS" plan --resume-ticket "<票据标识>" --plan-dir "<
 
 实际使用按三步推进：
 
-1. **按任务性质选择档位（`--profile`）**：通用软件架构、配置策略与跨模块边界审查选用 `--profile core`（四关链 `L0`–`L3`，不含物理与 CAE 字段，纯书面评议可显式启用非反身文本支）；偏微分方程离散、理性力学与仿真建模选用 `--profile cae`（五关链 `S0`–`S4`，叠加封板层 1.5 与演进层 2M、第二层 `2A`）。
-2. **离线推进结构审查，根冲突即刻截断**：将 `AXIOM_GATE` 指向本机已安装的 `skills/cae-axioms/scripts/axiom_gate.py`，依次执行 `init` 与 `advance`。根层关口确立不可满足冲突时锁入 `HALT_ROOT_CONFLICT`，仅允许经 `resolve` 派生新子单；离线到达 `STRUCTURE_PASSED` 不等同独立核验通过，严禁脱离 `verify-replay` 整单升格回执在纯文本报告中直接标注 `VERIFIED_*` 标签。
-3. **净室复演终审与可选 Lean 4 纯核校验**：先执行 `export-packet` 导出剥离主会话自评的纯净复演包。再经 `cae_harness.py plan --clean-room --target "<复演包目录>" --workflow-goal "净室复演 packet_sha256=<64位包哈希>" --save-ticket --session-id "<主会话ID>"` 建票，并经 `plan --approve-ticket` 获批。随后经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）持票运行 `cae_harness.py task --clean-room --target "<复演包目录>" --kind review --ticket "<票据标识>" --task "<盲审指令>" --output "<净室回执.json>"`。最后执行 `verify-replay` 交叉验签票据、机械对账 `run_id` 与当轮实跑探针（须传 `--allow-probe-exec` 重跑）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时，可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 下经 WSL2 校验须同时传 `--run-lean --wsl-lean`）执行零 Mathlib 真内核重放核验。
+1. **按任务性质选择档位（`--profile`）**：通用软件架构、配置策略与跨模块边界审查选用 `--profile core`（四关链 `L0`–`L3`，不含物理与 CAE 字段，纯书面评议可显式启用非反身文本支）；偏微分方程离散、理性力学与仿真建模选用 `--profile cae`（五关链 `S0`–`S4`，保留现役 CAE 门禁的形式数学、理性力学与离散验收义务）。
+2. **离线推进结构审查，根冲突即刻截断**：将 `AXIOM_GATE` 指向本机已安装的 `skills/cae-axioms/scripts/axiom_gate.py`，依次执行 `init` 与 `advance`；需要验证带类型相继式推导图、前提赤字、有限模型解释或项目 Lean 证明绑定时，调用同目录的 `axiom_kernel.py check` 与 `export-faithfulness-packet`。根层关口确立不可满足冲突时锁入 `HALT_ROOT_CONFLICT`，仅允许经 `resolve` 派生新子单；离线到达 `STRUCTURE_PASSED` 不等同独立核验通过，严禁脱离 `verify-replay` 整单升格回执在纯文本报告中直接标注 `VERIFIED_*` 标签。
+3. **净室复演终审与可选 Lean 4 纯核校验**：先执行 `export-packet` 导出剥离主会话自评的纯净复演包。再经 `cae_harness.py plan --clean-room --target "<复演包目录>" --workflow-goal "净室复演 packet_sha256=<64位包哈希>" --save-ticket --session-id "<主会话ID>"` 建票，并经 `plan --approve-ticket` 获批。随后经兼容后端（`codex`、`claude` 或 `dsh`；单装 Antigravity 最高止步 `STRUCTURE_PASSED`）持票运行 `cae_harness.py task --clean-room --target "<复演包目录>" --kind review --ticket "<票据标识>" --task "<盲审指令>" --output "<净室回执.json>"`。最后执行 `verify-replay` 交叉验签票据、变更核对 `run_id` 与当轮实跑探针（须传 `--allow-probe-exec` 重跑）或真内核编译 Lean 见证，方可升格 `VERIFIED_NO_T` 或 `VERIFIED_T_ASSERTED`。本机或 WSL2 安装 Lean `4.36.x` 时，可运行 `check-lean --profile core --run-lean` 或 `--profile cae --run-lean`（Windows 下经 WSL2 校验须同时传 `--run-lean --wsl-lean`）执行零 Mathlib 真内核重放核验。
 
 ### 2. 按需学术写作与改稿（`cae-writing`）
 
-撰写或大幅改写中文期刊论文、英文期刊论文、学术专著、科研报告及审稿回复时，可点名启用 [cae-writing](../template/user-guard/skills/cae-writing/SKILL.md)。写作遵循项目自有规范优先与单一主执笔连贯成稿原则；长篇文稿（超 20 KB）先在会话临时笔记区提炼已核实的公式与数值锚点，再按逻辑章节有界分块落盘，并将定稿、双语版本与净室盲读拆分为独立零压缩会话。终稿经兼容后端运行 `cae_harness.py task --isolation clean_room --kind review` 盲读查断层，并以 `check-grounding --target "<项目根目录>" --strict --doc-hygiene` 全仓校核；处于同行评议保密期的他人未发表稿件严禁输入在线模型。
+撰写或大幅改写中文期刊论文、英文期刊论文、学术专著、科研报告及审稿回复时，可点名启用 [cae-writing](../template/user-guard/skills/cae-writing/SKILL.md)。写作遵循项目自有规范优先与单一主执笔连贯成稿原则；长篇文稿（超 20 KB）先在会话临时笔记区提炼已核实的公式与数值基准表，再按逻辑章节有界分块落盘，并将定稿、双语版本与净室盲读拆分为独立零压缩会话。终稿经兼容后端运行 `cae_harness.py task --isolation clean_room --kind review` 盲读查断层，并以 `check-grounding --target "<项目根目录>" --strict --doc-hygiene` 全仓校核；处于同行评议保密期的他人未发表稿件严禁输入在线模型。

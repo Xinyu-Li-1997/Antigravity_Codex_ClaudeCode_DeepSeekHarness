@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .contract import (
+    CARRIER_PROPAGATION_STATES,
     COGNITIVE_ROLES,
+    ONTOLOGY_MODES,
     CONSTRAINT_PROTOTYPES,
     ENCODING_REGIMES,
     ENTROPY_SIGN_CONVENTIONS,
@@ -383,6 +385,356 @@ def _evaluate_positive_inference_audit(
     return issues, True, (p_sat and o_non_idle and dep_free)
 
 
+
+def _evaluate_carrier_propagation(
+    payload: Dict[str, Any],
+    project_root: Path,
+    lean_audit: Dict[str, Any],
+    *,
+    allow_probe_exec: bool,
+    stage_label: str,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]], Optional[str]]:
+    """第一层 一.1 与第二层 2B.1 符号载体错漏传播三态核验（isolated_carrier_erratum 不触发根冲突截断）。"""
+    raw_cp = payload.get("carrier_propagation")
+    if raw_cp is None:
+        if payload.get("carrier_isolation_witnesses") is not None:
+            raise GateError(
+                "SCHEMA_VALUE_ERROR",
+                f"{stage_label}.carrier_isolation_witnesses 仅允许在声明 carrier_propagation 时提供",
+            )
+        return [], [], None
+    cp = strict_str(raw_cp, f"{stage_label}.carrier_propagation", allowed=CARRIER_PROPAGATION_STATES)
+    issues: List[Dict[str, str]] = []
+    extra_witnesses: List[Dict[str, Any]] = []
+    if cp == "isolated_carrier_erratum":
+        cw = _verify_witness_list(
+            payload.get("carrier_isolation_witnesses"),
+            project_root,
+            lean_audit,
+            allow_probe_exec=allow_probe_exec,
+            context_label=f"{stage_label}.carrier_isolation_witnesses",
+        )
+        extra_witnesses.extend(cw)
+    elif cp == "derivation_propagated":
+        if payload.get("carrier_isolation_witnesses") is not None:
+            cw = _verify_witness_list(
+                payload.get("carrier_isolation_witnesses"),
+                project_root,
+                lean_audit,
+                allow_probe_exec=allow_probe_exec,
+                context_label=f"{stage_label}.carrier_isolation_witnesses",
+            )
+            extra_witnesses.extend(cw)
+        issues.append(_mk_issue(
+            "UNSAT",
+            "CARRIER_DERIVATION_PROPAGATED",
+            f"{stage_label} 载体错漏已污染核心推导或计算链（一.1 / 2B.1 derivation_propagated）",
+        ))
+    else:
+        raise GateError(
+            "UNVERIFIED_CARRIER_PROPAGATION",
+            f"{stage_label} 载体错漏传播状态尚处保守认知态 unverified（一.1 / 一.8 严禁未核验静默放行，亦不误判为 UNSAT 根冲突；请补齐隔离见证或确认为 derivation_propagated 后重提）",
+        )
+    return issues, extra_witnesses, cp
+
+
+def _evaluate_definitions_list(
+    definitions: Any,
+    project_root: Path,
+    lean_audit: Dict[str, Any],
+    *,
+    allow_probe_exec: bool,
+    stage_label: str,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]], int]:
+    """双档（L0 / S0）共用的一.3 显式保守定义与唯一摹状词存在唯一性校验器。"""
+    if definitions is None:
+        return [], [], 0
+    if not isinstance(definitions, list):
+        raise GateError("SCHEMA_TYPE_ERROR", f"{stage_label}.definitions 必须为列表")
+    issues: List[Dict[str, str]] = []
+    extra_witnesses: List[Dict[str, Any]] = []
+    for idx, item in enumerate(definitions, 1):
+        if not isinstance(item, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", f"definitions[{idx}] 必须为对象")
+        reject_unknown_fields(
+            item,
+            ("name", "kind", "novel_and_noncircular", "existence_uniqueness_verified", "witnesses", "note"),
+            f"definitions[{idx}]",
+        )
+        dname = strict_str(item.get("name"), f"definitions[{idx}].name")
+        dkind = strict_str(item.get("kind"), f"definitions[{idx}].kind", allowed={"predicate_explicit", "definite_description"})
+        novel = strict_bool(item.get("novel_and_noncircular"), f"definitions[{idx}].novel_and_noncircular")
+        dw = _verify_witness_list(
+            item.get("witnesses"),
+            project_root,
+            lean_audit,
+            allow_probe_exec=allow_probe_exec,
+            context_label=f"definitions[{idx}]({dname}).witnesses",
+        )
+        extra_witnesses.extend(dw)
+        if not novel:
+            issues.append(_mk_issue("ILL_FORMED", "NONCONSERVATIVE_DEFINITION", f"{stage_label} 违反一.3：定义 '{dname}' 不满足新颖性或非循环性"))
+        if dkind == "definite_description":
+            eu = strict_bool(item.get("existence_uniqueness_verified"), f"definitions[{idx}].existence_uniqueness_verified")
+            if not eu:
+                issues.append(_mk_issue("ILL_FORMED", "MISSING_EXISTENCE_UNIQUENESS", f"{stage_label} 违反一.3：摹状词/函数定义 '{dname}' 缺少存在唯一性证明（∃!）"))
+    return issues, extra_witnesses, len(definitions)
+
+
+def _evaluate_root_modules_and_contracts(
+    payload: Dict[str, Any],
+    project_root: Path,
+    lean_audit: Dict[str, Any],
+    *,
+    allow_probe_exec: bool,
+    stage_label: str,
+    require_modules: bool,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]], Dict[str, Any]]:
+    """双档（L1 / S1）共用的一.4 根前提、一.9 有限模块 DAG 环检/单调传染与跨层边界对账校验器。"""
+    issues: List[Dict[str, str]] = []
+    extra_witnesses: List[Dict[str, Any]] = []
+
+    root_sat_raw = payload.get("root_premises_satisfiable")
+    root_sat = strict_bool(root_sat_raw, f"{stage_label}.root_premises_satisfiable") if root_sat_raw is not None else True
+    if not root_sat:
+        issues.append(_mk_issue("UNSAT", "ROOT_PREMISES_UNSAT", payload.get("conflict_summary") or f"{stage_label} 根层前提集不可满足（一.4 / 一.9 根层截断）"))
+
+    modules = payload.get("modules")
+    if require_modules and (not isinstance(modules, list) or not modules):
+        raise GateError("MISSING_MODULES", f"{stage_label} 必须声明非空共断言有限模块列表 modules（一.9 DAG 极小核核验）")
+    if modules is not None and not isinstance(modules, list):
+        raise GateError("SCHEMA_TYPE_ERROR", f"{stage_label}.modules 必须为列表")
+
+    infected_by: Dict[str, Set[str]] = {}
+    mod_count = 0
+    if isinstance(modules, list) and modules:
+        mod_count = len(modules)
+        seen_names: Set[str] = set()
+        dep_graph: Dict[str, List[str]] = {}
+        mod_status_map: Dict[str, str] = {}
+        for idx, mod in enumerate(modules, 1):
+            if not isinstance(mod, dict):
+                raise GateError("SCHEMA_TYPE_ERROR", f"modules[{idx}] 必须为对象")
+            reject_unknown_fields(mod, ("name", "status", "depends_on", "witnesses", "detail", "note"), f"modules[{idx}]")
+            mname = strict_str(mod.get("name"), f"modules[{idx}].name")
+            mstatus = strict_str(mod.get("status"), f"modules[{idx}].status", allowed={"consistent", "unsat_core", "inherited_failure"})
+            if mname in seen_names:
+                raise GateError(f"{stage_label}_DUPLICATE_MODULE_NAME", f"{stage_label} 共断言模块名称重复: {mname!r}")
+            seen_names.add(mname)
+            mod_status_map[mname] = mstatus
+            deps = strict_str_list(mod.get("depends_on"), f"modules[{idx}].depends_on", allow_none=True)
+            dep_graph[mname] = deps
+
+            mw = _verify_witness_list(
+                mod.get("witnesses"),
+                project_root,
+                lean_audit,
+                allow_probe_exec=allow_probe_exec,
+                context_label=f"modules[{idx}]({mname}).witnesses",
+            )
+            extra_witnesses.extend(mw)
+            if mstatus == "unsat_core":
+                detail = strict_str(mod.get("detail"), f"modules[{idx}].detail", non_empty=False, default=mname) or mname
+                issues.append(_mk_issue("UNSAT", f"{stage_label}_MINIMAL_UNSAT_CORE", f"{stage_label} 共断言模块存在极小不可满足核 ({mname}): {detail}"))
+            elif mstatus == "inherited_failure":
+                detail = strict_str(mod.get("detail"), f"modules[{idx}].detail", non_empty=False, default=mname) or mname
+                issues.append(_mk_issue("UNSAT", f"{stage_label}_INHERITED_UPSTREAM_FAILURE", f"{stage_label} 模块继承上游冲突或派生失效 ({mname}): {detail}"))
+
+        for mname, deps in dep_graph.items():
+            for dep in deps:
+                if dep not in seen_names:
+                    raise GateError(f"{stage_label}_UNKNOWN_DEPENDENCY", f"{stage_label} 模块 {mname!r} 依赖未声明的模块 {dep!r}")
+        cycle = _detect_dependency_cycle(dep_graph)
+        if cycle is not None:
+            issues.append(_mk_issue(
+                "UNSAT",
+                f"{stage_label}_DEPENDENCY_CYCLE",
+                f"{stage_label} 违反一.9 有限依赖有向无环图（DAG）：检测到模块循环依赖 {' -> '.join(cycle)}",
+            ))
+        else:
+            dependents: Dict[str, List[str]] = {n: [] for n in seen_names}
+            for mname, deps in dep_graph.items():
+                for dep in deps:
+                    dependents[dep].append(mname)
+            unsat_roots = [n for n, st in mod_status_map.items() if st == "unsat_core"]
+            for root_mod in unsat_roots:
+                queue = list(dependents.get(root_mod, ()))
+                visited: Set[str] = set()
+                while queue:
+                    cur = queue.pop(0)
+                    if cur in visited:
+                        continue
+                    visited.add(cur)
+                    infected_by.setdefault(cur, set()).add(root_mod)
+                    queue.extend(dependents.get(cur, ()))
+            for mname in sorted(infected_by.keys()):
+                if mod_status_map.get(mname) == "consistent":
+                    issues.append(_mk_issue(
+                        "UNSAT",
+                        f"{stage_label}_MONOTONE_INFECTION_VIOLATION",
+                        f"{stage_label} 违反一.9 单调传染律：模块 '{mname}' 传递依赖于极小不可满足核 {sorted(infected_by[mname])}，严禁标为 consistent",
+                    ))
+            for mname, mstatus in sorted(mod_status_map.items()):
+                if mstatus == "inherited_failure" and (mname not in infected_by) and root_sat:
+                    issues.append(_mk_issue(
+                        "UNSAT",
+                        f"{stage_label}_ORPHAN_INHERITED_FAILURE",
+                        f"{stage_label} 违反一.9 上游派生失效定义：模块 '{mname}' 标为 inherited_failure，但根前提可满足且无任何上游祖先为 unsat_core",
+                    ))
+
+    boundary_contracts = payload.get("boundary_contracts")
+    if boundary_contracts is not None:
+        if not isinstance(boundary_contracts, list):
+            raise GateError("SCHEMA_TYPE_ERROR", f"{stage_label}.boundary_contracts 必须为列表")
+        global_obj_attrs: Dict[str, Dict[str, Tuple[Any, str]]] = {}
+        global_obj_comp_keys: Dict[str, List[Tuple[str, Set[str]]]] = {}
+        for bidx, bc in enumerate(boundary_contracts, 1):
+            if not isinstance(bc, dict):
+                raise GateError("SCHEMA_TYPE_ERROR", f"boundary_contracts[{bidx}] 必须为对象")
+            reject_unknown_fields(bc, ("object_name", "components", "note"), f"boundary_contracts[{bidx}]")
+            obj_name = strict_str(bc.get("object_name"), f"boundary_contracts[{bidx}].object_name")
+            comps = bc.get("components")
+            if not isinstance(comps, list) or len(comps) < 2:
+                raise GateError("SCHEMA_VALUE_ERROR", f"boundary_contracts[{bidx}].components 至少需包含 2 个待对账组件")
+            attr_seen = global_obj_attrs.setdefault(obj_name, {})
+            comp_keys_list = global_obj_comp_keys.setdefault(obj_name, [])
+            for cidx, comp in enumerate(comps, 1):
+                if not isinstance(comp, dict):
+                    raise GateError("SCHEMA_TYPE_ERROR", f"boundary_contracts[{bidx}].components[{cidx}] 必须为对象")
+                reject_unknown_fields(comp, ("component", "source_file", "attributes", "note"), f"boundary_contracts[{bidx}].components[{cidx}]")
+                comp_name = strict_str(comp.get("component"), f"boundary_contracts[{bidx}].components[{cidx}].component")
+                if comp.get("source_file") is not None:
+                    strict_str(comp.get("source_file"), f"boundary_contracts[{bidx}].components[{cidx}].source_file")
+                attrs = comp.get("attributes")
+                if not isinstance(attrs, dict) or not attrs:
+                    raise GateError("SCHEMA_TYPE_ERROR", f"boundary_contracts[{bidx}].components[{cidx}].attributes 必须为非空对象")
+                comp_keys_list.append((comp_name, set(attrs.keys())))
+                for ak, av in attrs.items():
+                    if not isinstance(av, (str, bool)):
+                        raise GateError("SCHEMA_TYPE_ERROR", f"boundary_contracts[{bidx}].components[{cidx}].attributes.{ak} 仅允许字符串或布尔值")
+                    if ak in attr_seen:
+                        prev_val, prev_comp = attr_seen[ak]
+                        if prev_val != av or type(prev_val) is not type(av):
+                            issues.append(_mk_issue(
+                                "UNSAT",
+                                "CROSS_LAYER_NORMALIZATION_MISMATCH",
+                                f"{stage_label} 跨层边界规范化冲突（对象 {obj_name} 属性 {ak}）：{prev_comp}={prev_val!r} 与 {comp_name}={av!r} 不一致",
+                            ))
+                    else:
+                        attr_seen[ak] = (av, comp_name)
+        for obj_name, comp_keys_list in global_obj_comp_keys.items():
+            union_keys: Set[str] = set()
+            for _, ks in comp_keys_list:
+                union_keys.update(ks)
+            for comp_name, ks in comp_keys_list:
+                missing_k = sorted(union_keys - ks)
+                if missing_k:
+                    issues.append(_mk_issue(
+                        "UNSAT",
+                        "CROSS_LAYER_BOUNDARY_KEY_MISSING",
+                        f"{stage_label} 跨层边界对账缺失（对象 {obj_name}）：组件 {comp_name} 遗漏共享边界属性键 {missing_k}（禁止互补空键绕过对账）",
+                    ))
+
+    if payload.get("alternative_branches_isolated") is not None:
+        if not strict_bool(payload.get("alternative_branches_isolated"), f"{stage_label}.alternative_branches_isolated"):
+            issues.append(_mk_issue("UNSAT", f"{stage_label}_ALT_BRANCH_CONFLATION", f"{stage_label} 违反一.9：将互斥备选分支与共断言模块混同联合断言"))
+    if payload.get("symptom_erasure_detected") is not None:
+        if strict_bool(payload.get("symptom_erasure_detected"), f"{stage_label}.symptom_erasure_detected"):
+            issues.append(_mk_issue("UNSAT", f"{stage_label}_SYMPTOM_ERASURE_FALLACY", f"{stage_label} 违反一.9 防消症伪相容：仅消除下游局部症状而未命中根层不可满足核"))
+
+    meta = {
+        "module_count": mod_count,
+        "root_premises_satisfiable": root_sat,
+        "inferred_inherited_failures": sorted(infected_by.keys()),
+    }
+    return issues, extra_witnesses, meta
+
+
+def _evaluate_constraint_pairs_and_comparisons(
+    payload: Dict[str, Any],
+    constraint_roles: Dict[str, str],
+    *,
+    stage_label: str,
+) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
+    """双档（L2 / S3）共用的一.6 反伪折中、一.7 比较三要素与一.8 约束间并列律校验器。"""
+    issues: List[Dict[str, str]] = []
+    pairs = payload.get("constraint_pairs")
+    if pairs is None:
+        pairs = []
+    if not isinstance(pairs, list):
+        raise GateError("SCHEMA_TYPE_ERROR", f"{stage_label}.constraint_pairs 必须为列表")
+    pair_relations: Dict[str, str] = {}
+    for idx, pair in enumerate(pairs, 1):
+        if not isinstance(pair, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", f"constraint_pairs[{idx}] 必须为对象")
+        reject_unknown_fields(
+            pair,
+            ("constraint_a", "constraint_b", "relation", "claimed_hierarchy", "explicit_preference_declared", "co_asserted", "note"),
+            f"constraint_pairs[{idx}]",
+        )
+        ca = strict_str(pair.get("constraint_a"), f"constraint_pairs[{idx}].constraint_a")
+        cb = strict_str(pair.get("constraint_b"), f"constraint_pairs[{idx}].constraint_b")
+        if ca == cb:
+            raise GateError("SCHEMA_VALUE_ERROR", f"constraint_pairs[{idx}] 禁止自环约束对: ({ca}, {cb})")
+        pkey = f"{ca}|{cb}"
+        if pkey in pair_relations:
+            raise GateError("DUPLICATE_CONSTRAINT_PAIR", f"{stage_label}.constraint_pairs 存在重复约束对: ({ca}, {cb})")
+        if ca not in constraint_roles or cb not in constraint_roles:
+            missing_refs = [x for x in (ca, cb) if x not in constraint_roles]
+            issues.append(_mk_issue(
+                "OVERREACH",
+                "UNDECLARED_PAIR_CONSTRAINT",
+                f"{stage_label} 约束对 ({ca}, {cb}) 引用了未在 declared_constraints 中声明的约束: {missing_refs}",
+            ))
+        rel = strict_str(pair.get("relation"), f"constraint_pairs[{idx}].relation", allowed={"subordinate", "mutually_exclusive", "juxtaposed"})
+        pair_relations[f"{ca}|{cb}"] = rel
+        claimed_h = strict_bool(pair.get("claimed_hierarchy"), f"constraint_pairs[{idx}].claimed_hierarchy", default=False)
+        pref_decl = strict_bool(pair.get("explicit_preference_declared"), f"constraint_pairs[{idx}].explicit_preference_declared", default=False)
+        co_asserted = strict_bool(pair.get("co_asserted"), f"constraint_pairs[{idx}].co_asserted", default=False)
+        if rel == "juxtaposed" and claimed_h and not pref_decl:
+            issues.append(_mk_issue(
+                "OVERREACH",
+                "JUXTAPOSED_FAKE_HIERARCHY",
+                f"{stage_label} 违反一.8 并列律：逻辑并列约束 ({ca}, {cb}) 无先天高低，未显式声明偏好序前严禁虚构先后层级",
+            ))
+        if rel == "mutually_exclusive" and co_asserted:
+            issues.append(_mk_issue(
+                "UNSAT",
+                "MUTUALLY_EXCLUSIVE_COASSERTED",
+                f"{stage_label} 违反一.8：互斥约束 ({ca}, {cb}) 被同时联合断言",
+            ))
+
+    comparisons = payload.get("comparisons")
+    if comparisons is None:
+        comparisons = []
+    if not isinstance(comparisons, list):
+        raise GateError("SCHEMA_TYPE_ERROR", f"{stage_label}.comparisons 必须为列表")
+    for idx, comp in enumerate(comparisons, 1):
+        if not isinstance(comp, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", f"comparisons[{idx}] 必须为对象")
+        reject_unknown_fields(comp, ("claim", "objects_fixed", "relation_fixed", "constraints_fixed", "note"), f"comparisons[{idx}]")
+        cclaim = strict_str(comp.get("claim"), f"comparisons[{idx}].claim")
+        obj_f = strict_bool(comp.get("objects_fixed"), f"comparisons[{idx}].objects_fixed", default=False)
+        rel_f = strict_bool(comp.get("relation_fixed"), f"comparisons[{idx}].relation_fixed", default=False)
+        con_f = strict_bool(comp.get("constraints_fixed"), f"comparisons[{idx}].constraints_fixed", default=False)
+        if not (obj_f and rel_f and con_f):
+            issues.append(_mk_issue(
+                "OVERREACH",
+                "INCOMPLETE_COMPARISON_SPEC",
+                f"{stage_label} 违反一.7 比较语义完备性：'{cclaim}' 未同时显式固定比较对象、比较关系与约束条件",
+            ))
+
+    if payload.get("pseudo_moderation_detected") is not None:
+        if strict_bool(payload.get("pseudo_moderation_detected"), f"{stage_label}.pseudo_moderation_detected"):
+            issues.append(_mk_issue(
+                "OVERREACH",
+                "PSEUDO_MODERATION_VIOLATION",
+                f"{stage_label} 违反一.6：逻辑状态已确立时存在无前提支撑的定性软化或伪折中",
+            ))
+
+    return issues, {"pair_count": len(pairs), "pair_relations": pair_relations, "comparison_count": len(comparisons)}
+
+
 def _evaluate_s0_typing(
     payload: Dict[str, Any],
     project_root: Path,
@@ -410,13 +762,30 @@ def _evaluate_s0_typing(
         lean_audit=lean_audit,
         allow_probe_exec=allow_probe_exec,
     )
+    if payload.get("carrier_vs_proposition_checked") is not None:
+        if not strict_bool(payload.get("carrier_vs_proposition_checked"), "S0_TYPING.carrier_vs_proposition_checked"):
+            issues.append(_mk_issue("ILL_FORMED", "CARRIER_PROPOSITION_CONFLATION", "S0 违反一.1：未将符号载体局部差错与命题语义及推演污染独立核验"))
+    cp_issues, cp_w, cp_state = _evaluate_carrier_propagation(
+        payload, project_root, lean_audit, allow_probe_exec=allow_probe_exec, stage_label="S0",
+    )
+    issues.extend(cp_issues)
+    extra_witnesses.extend(cp_w)
+    d_issues, d_w, d_count = _evaluate_definitions_list(
+        payload.get("definitions"), project_root, lean_audit, allow_probe_exec=allow_probe_exec, stage_label="S0",
+    )
+    issues.extend(d_issues)
+    extra_witnesses.extend(d_w)
     if payload.get("verdict") == "conflict":
         summary = payload.get("conflict_summary") or ""
         if default_regime == "base_sort_predicate":
             issues.append(_mk_issue("UNSAT", "S0_EXPLICIT_CONFLICT", summary or "S0_TYPING 基类谓词编码报告良构不可满足冲突"))
         else:
             issues.append(_mk_issue("ILL_FORMED", "S0_EXPLICIT_CONFLICT", summary or "S0_TYPING 显式报告定义域不良构"))
-    meta = {"encoding_regime": default_regime}
+    if cp_state == "isolated_carrier_erratum" and issues:
+        raise GateError("CONTRADICTORY_CARRIER_ISOLATION", "S0 存在实质冲突却同时声明 isolated_carrier_erratum，拒绝自相矛盾载荷")
+    meta: Dict[str, Any] = {"encoding_regime": default_regime, "definition_count": d_count}
+    if cp_state is not None:
+        meta["carrier_propagation"] = cp_state
     return ("conflict", issues, extra_witnesses, meta) if issues else ("pass", [], extra_witnesses, meta)
 
 
@@ -427,37 +796,67 @@ def _evaluate_s1_root_measure(
     *,
     allow_probe_exec: bool,
 ) -> Tuple[str, List[Dict[str, str]], List[Dict[str, Any]], Dict[str, Any]]:
-    del project_root, lean_audit, allow_probe_exec
     _validate_stage_top_fields("S1_ROOT_MEASURE", payload)
+    ontology_mode = strict_str(
+        payload.get("ontology_mode"),
+        "S1_ROOT_MEASURE.ontology_mode",
+        allowed=ONTOLOGY_MODES,
+        default="continuum_thermo",
+    )
     checks = payload.get("measure_checks")
     required_keys = (
         "shrink_limit_vs_positive_measure",
         "singular_measure_product",
         "nonlinear_average_commutativity",
     )
-    if not isinstance(checks, dict):
-        raise GateError("SCHEMA_TYPE_ERROR", "S1_ROOT_MEASURE 必须提供 measure_checks 对象")
-    reject_unknown_fields(checks, required_keys, "S1_ROOT_MEASURE.measure_checks")
     issues: List[Dict[str, str]] = []
-    for key in required_keys:
-        entry = checks.get(key)
-        if not isinstance(entry, dict):
-            raise GateError("MISSING_MEASURE_CHECK", f"S1_ROOT_MEASURE 缺少必填检查项: {key}")
-        reject_unknown_fields(entry, ("status", "reason", "detail", "note"), f"measure_checks.{key}")
-        status = strict_str(entry.get("status"), f"measure_checks.{key}.status", allowed={"pass", "conflict", "not_applicable"})
-        if entry.get("reason") is not None:
-            strict_str(entry.get("reason"), f"measure_checks.{key}.reason", non_empty=False)
-        if entry.get("detail") is not None:
-            strict_str(entry.get("detail"), f"measure_checks.{key}.detail", non_empty=False)
-        if status == "not_applicable":
-            if entry.get("reason") is None or not strict_str(entry.get("reason"), f"measure_checks.{key}.reason", non_empty=False):
-                raise GateError("MISSING_NA_REASON", f"measure_checks.{key} 标为 not_applicable 时必须填写非空 reason")
-        if status == "conflict":
-            detail = strict_str(entry.get("detail"), f"measure_checks.{key}.detail", non_empty=False, default=key) or key
-            issues.append(_mk_issue("UNSAT", f"S1_{key.upper()}", f"S1 根层测度-微分化归冲突 ({key}): {detail}"))
+    extra_witnesses: List[Dict[str, Any]] = []
+    if ontology_mode == "continuum_thermo":
+        if not isinstance(checks, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", "S1_ROOT_MEASURE（continuum_thermo 模态）必须提供 measure_checks 对象")
+    elif checks is None and not payload.get("modules"):
+        raise GateError(
+            "MISSING_S1_STRUCTURAL_BASIS",
+            "S1_ROOT_MEASURE（discrete_operator_or_rom 模态）至少须提供非空 modules 或 measure_checks 之一",
+        )
+    if checks is not None:
+        if not isinstance(checks, dict):
+            raise GateError("SCHEMA_TYPE_ERROR", "S1_ROOT_MEASURE.measure_checks 必须为对象")
+        reject_unknown_fields(checks, required_keys, "S1_ROOT_MEASURE.measure_checks")
+        for key in required_keys:
+            entry = checks.get(key)
+            if not isinstance(entry, dict):
+                raise GateError("MISSING_MEASURE_CHECK", f"S1_ROOT_MEASURE 缺少必填检查项: {key}")
+            reject_unknown_fields(entry, ("status", "reason", "detail", "note"), f"measure_checks.{key}")
+            status = strict_str(entry.get("status"), f"measure_checks.{key}.status", allowed={"pass", "conflict", "not_applicable"})
+            if entry.get("reason") is not None:
+                strict_str(entry.get("reason"), f"measure_checks.{key}.reason", non_empty=False)
+            if entry.get("detail") is not None:
+                strict_str(entry.get("detail"), f"measure_checks.{key}.detail", non_empty=False)
+            if status == "not_applicable":
+                if entry.get("reason") is None or not strict_str(entry.get("reason"), f"measure_checks.{key}.reason", non_empty=False):
+                    raise GateError("MISSING_NA_REASON", f"measure_checks.{key} 标为 not_applicable 时必须填写非空 reason")
+            if status == "conflict":
+                detail = strict_str(entry.get("detail"), f"measure_checks.{key}.detail", non_empty=False, default=key) or key
+                issues.append(_mk_issue("UNSAT", f"S1_{key.upper()}", f"S1 根层测度-微分化归冲突 ({key}): {detail}"))
+    cp_issues, cp_w, cp_state = _evaluate_carrier_propagation(
+        payload, project_root, lean_audit, allow_probe_exec=allow_probe_exec, stage_label="S1",
+    )
+    issues.extend(cp_issues)
+    extra_witnesses.extend(cp_w)
+    m_issues, m_w, m_meta = _evaluate_root_modules_and_contracts(
+        payload, project_root, lean_audit, allow_probe_exec=allow_probe_exec, stage_label="S1", require_modules=False,
+    )
+    issues.extend(m_issues)
+    extra_witnesses.extend(m_w)
     if payload.get("verdict") == "conflict":
         issues.append(_mk_issue("UNSAT", "S1_EXPLICIT_CONFLICT", payload.get("conflict_summary") or "S1_ROOT_MEASURE 显式报告根层不可满足冲突"))
-    return ("conflict", issues, [], {}) if issues else ("pass", [], [], {})
+    if cp_state == "isolated_carrier_erratum" and issues:
+        raise GateError("CONTRADICTORY_CARRIER_ISOLATION", "S1 存在实质冲突却同时声明 isolated_carrier_erratum，拒绝自相矛盾载荷")
+    meta: Dict[str, Any] = {"ontology_mode": ontology_mode, **m_meta}
+    if cp_state is not None:
+        meta["carrier_propagation"] = cp_state
+    return ("conflict", issues, extra_witnesses, meta) if issues else ("pass", [], extra_witnesses, meta)
 
 
 def _evaluate_s2_symmetry_jump(
@@ -469,10 +868,18 @@ def _evaluate_s2_symmetry_jump(
 ) -> Tuple[str, List[Dict[str, str]], List[Dict[str, Any]], Dict[str, Any]]:
     del project_root, lean_audit, allow_probe_exec
     _validate_stage_top_fields("S2_SYMMETRY_JUMP", payload)
+    ontology_mode = strict_str(
+        payload.get("ontology_mode"),
+        "S2_SYMMETRY_JUMP.ontology_mode",
+        allowed=ONTOLOGY_MODES,
+        default="continuum_thermo",
+    )
     allowed_groups = {"galilean", "lorentz_poincare", "none_pure_math"}
     allowed_forms = {"conservative_divergence", "nonconservative_product", "positive_measure_box", "pure_math_no_pde"}
-    strict_str(payload.get("symmetry_group"), "S2_SYMMETRY_JUMP.symmetry_group", allowed=allowed_groups)
-    strict_str(payload.get("formulation_type"), "S2_SYMMETRY_JUMP.formulation_type", allowed=allowed_forms)
+    sym_default = "none_pure_math" if ontology_mode == "discrete_operator_or_rom" else None
+    form_default = "pure_math_no_pde" if ontology_mode == "discrete_operator_or_rom" else None
+    strict_str(payload.get("symmetry_group"), "S2_SYMMETRY_JUMP.symmetry_group", allowed=allowed_groups, default=sym_default)
+    strict_str(payload.get("formulation_type"), "S2_SYMMETRY_JUMP.formulation_type", allowed=allowed_forms, default=form_default)
     issues: List[Dict[str, str]] = []
     if strict_bool(payload.get("mixed_symmetry_groups"), "S2_SYMMETRY_JUMP.mixed_symmetry_groups", default=False):
         issues.append(_mk_issue("UNSAT", "MIXED_SYMMETRY_GROUPS", "S2 对称群冲突：禁止同阶拼接服从不同惯性时空群的子方程（层 2M 一.3）"))
@@ -495,7 +902,7 @@ def _evaluate_s2_symmetry_jump(
         issues.append(_mk_issue("UNSAT", "OVERDETERMINED_JUMP_EXPLICIT", payload.get("conflict_summary") or "S2 报告非守恒路径与额外散度跳跃超定自相矛盾"))
     if payload.get("verdict") == "conflict":
         issues.append(_mk_issue("UNSAT", "S2_EXPLICIT_CONFLICT", payload.get("conflict_summary") or "S2_SYMMETRY_JUMP 显式报告对称或跳跃冲突"))
-    return ("conflict", issues, [], {}) if issues else ("pass", [], [], {})
+    return ("conflict", issues, [], {"ontology_mode": ontology_mode}) if issues else ("pass", [], [], {"ontology_mode": ontology_mode})
 
 
 def _evaluate_s3_closure_constraint(
@@ -587,6 +994,13 @@ def _evaluate_s3_closure_constraint(
             f"S3 熵共轭算子符号矛盾（层 2M 三.2）：本构算子符号与熵势约定不一致{conv_note}",
         ))
 
+    pc_issues, pc_meta = _evaluate_constraint_pairs_and_comparisons(
+        payload,
+        s3_constraint_roles,
+        stage_label="S3",
+    )
+    issues.extend(pc_issues)
+
     q_issues, q_witnesses, q_count = _evaluate_quantifier_scopes(
         payload,
         project_root,
@@ -599,7 +1013,12 @@ def _evaluate_s3_closure_constraint(
 
     if payload.get("verdict") == "conflict":
         issues.append(_mk_issue("UNSAT", "S3_EXPLICIT_CONFLICT", payload.get("conflict_summary") or "S3_CLOSURE_CONSTRAINT 显式报告闭合或约束冲突"))
-    s3_meta = {"constraint_count": len(constraints), "constraint_roles": s3_constraint_roles, "quantifier_scope_count": q_count}
+    s3_meta = {
+        "constraint_count": len(constraints),
+        "constraint_roles": s3_constraint_roles,
+        "quantifier_scope_count": q_count,
+        **pc_meta,
+    }
     return ("conflict", issues, extra_witnesses, s3_meta) if issues else ("pass", [], extra_witnesses, s3_meta)
 
 
@@ -945,6 +1364,11 @@ def _evaluate_l0_wellformed(
     if payload.get("carrier_vs_proposition_checked") is not None:
         if not strict_bool(payload.get("carrier_vs_proposition_checked"), "L0_WELLFORMED.carrier_vs_proposition_checked"):
             issues.append(_mk_issue("ILL_FORMED", "CARRIER_PROPOSITION_CONFLATION", "L0 违反一.1：未将符号载体局部差错与命题语义及推演污染独立核验"))
+    cp_issues, cp_w, cp_state = _evaluate_carrier_propagation(
+        payload, project_root, lean_audit, allow_probe_exec=allow_probe_exec, stage_label="L0",
+    )
+    issues.extend(cp_issues)
+    extra_witnesses.extend(cp_w)
 
     g_issues, g_witnesses = _evaluate_guards_list(
         guards,
@@ -997,7 +1421,11 @@ def _evaluate_l0_wellformed(
         else:
             issues.append(_mk_issue("ILL_FORMED", "L0_EXPLICIT_CONFLICT", summary or "L0_WELLFORMED 显式报告良构性或定义违约"))
 
-    meta = {"encoding_regime": default_regime, "definition_count": len(definitions)}
+    if cp_state == "isolated_carrier_erratum" and issues:
+        raise GateError("CONTRADICTORY_CARRIER_ISOLATION", "L0 存在实质冲突却同时声明 isolated_carrier_erratum，拒绝自相矛盾载荷")
+    meta: Dict[str, Any] = {"encoding_regime": default_regime, "definition_count": len(definitions)}
+    if cp_state is not None:
+        meta["carrier_propagation"] = cp_state
     return ("conflict", issues, extra_witnesses, meta) if issues else ("pass", [], extra_witnesses, meta)
 
 
@@ -1291,10 +1719,15 @@ def _evaluate_l2_constraint_role(
     if payload.get("verdict") == "conflict":
         issues.append(_mk_issue("UNSAT", "L2_EXPLICIT_CONFLICT", payload.get("conflict_summary") or "L2_CONSTRAINT_ROLE 显式报告约束冲突"))
 
+    pair_relations_l2 = {
+        f"{str(pr.get('constraint_a') or '').strip()}|{str(pr.get('constraint_b') or '').strip()}": str(pr.get("relation") or "").strip()
+        for pr in pairs if isinstance(pr, dict)
+    }
     meta = {
         "constraint_count": len(constraints),
         "constraint_roles": l2_constraint_roles,
         "pair_count": len(pairs),
+        "pair_relations": pair_relations_l2,
         "comparison_count": len(comparisons),
         "quantifier_scope_count": q_count,
     }
@@ -1442,9 +1875,18 @@ def _evaluate_s4_local_spectral_vv(
 
     if strict_bool(payload.get("is_surrogate_or_rom"), "S4_LOCAL_SPECTRAL_VV.is_surrogate_or_rom", default=False):
         if payload.get("strong_classical_baseline") is None or not strict_str(payload.get("strong_classical_baseline"), "strong_classical_baseline", non_empty=False):
-            issues.append(_mk_issue("VV_FAILED", "MISSING_STRONG_BASELINE", "S4 降阶/代理比较违规（2A.5）：须声明无需训练的最强经典求解器基线或限定比较宣称范围"))
+            issues.append(_mk_issue("VV_FAILED", "MISSING_STRONG_BASELINE", "S4 降阶/代理比较违规（2A.5.a）：须声明无需训练的最强经典求解器基线或限定比较宣称范围"))
+        if payload.get("strong_classical_baseline_witnesses") is not None:
+            sbw = _verify_witness_list(
+                payload.get("strong_classical_baseline_witnesses"),
+                project_root,
+                lean_audit,
+                allow_probe_exec=allow_probe_exec,
+                context_label="strong_classical_baseline_witnesses",
+            )
+            extra_witnesses.extend(sbw)
         if not strict_bool(payload.get("offline_cost_included"), "S4_LOCAL_SPECTRAL_VV.offline_cost_included", default=False):
-            issues.append(_mk_issue("VV_FAILED", "MISSING_OFFLINE_COST", "S4 降阶/代理比较违规（2A.5）：须将数据生成、训练与再训练全部离线与在线开销计入总成本"))
+            issues.append(_mk_issue("VV_FAILED", "MISSING_OFFLINE_COST", "S4 降阶/代理比较违规（2A.5.b）：须将数据生成、训练与再训练全部离线与在线开销计入总成本"))
         else:
             ow = _verify_witness_list(
                 payload.get("offline_cost_witnesses"),
@@ -1454,6 +1896,41 @@ def _evaluate_s4_local_spectral_vv(
                 context_label="offline_cost_witnesses",
             )
             extra_witnesses.extend(ow)
+        if payload.get("lifecycle_breakeven_witnesses") is not None:
+            lbw = _verify_witness_list(
+                payload.get("lifecycle_breakeven_witnesses"),
+                project_root,
+                lean_audit,
+                allow_probe_exec=allow_probe_exec,
+                context_label="lifecycle_breakeven_witnesses",
+            )
+            extra_witnesses.extend(lbw)
+        if not strict_bool(payload.get("online_complexity_decoupled"), "S4_LOCAL_SPECTRAL_VV.online_complexity_decoupled", default=False):
+            issues.append(_mk_issue("VV_FAILED", "ONLINE_COMPLEXITY_NOT_DECOUPLED", "S4 降阶/代理比较违规（2A.5.c）：在线非线性组装或源归约未脱离全阶离散规模"))
+        else:
+            ocw = _verify_witness_list(
+                payload.get("online_complexity_witnesses"),
+                project_root,
+                lean_audit,
+                allow_probe_exec=allow_probe_exec,
+                context_label="online_complexity_witnesses",
+            )
+            extra_witnesses.extend(ocw)
+        if not strict_bool(payload.get("subspace_coverage_verified"), "S4_LOCAL_SPECTRAL_VV.subspace_coverage_verified", default=False):
+            issues.append(_mk_issue("OVERREACH", "SUBSPACE_COVERAGE_UNBOUNDED", "S4 降阶/代理越权（2A.5.d）：离线采样张成子空间未覆盖宣称的目标物理分支或拓扑域"))
+        else:
+            scw = _verify_witness_list(
+                payload.get("subspace_coverage_witnesses"),
+                project_root,
+                lean_audit,
+                allow_probe_exec=allow_probe_exec,
+                context_label="subspace_coverage_witnesses",
+            )
+            extra_witnesses.extend(scw)
+    else:
+        for rom_key in ("online_complexity_decoupled", "online_complexity_witnesses", "subspace_coverage_verified", "subspace_coverage_witnesses", "lifecycle_breakeven_witnesses", "strong_classical_baseline_witnesses"):
+            if payload.get(rom_key) is not None:
+                raise GateError("SCHEMA_VALUE_ERROR", f"S4_LOCAL_SPECTRAL_VV.{rom_key} 仅允许在 is_surrogate_or_rom=true 时声明")
 
     if payload.get("verdict") == "conflict":
         issues.append(_mk_issue("VV_FAILED", "S4_EXPLICIT_CONFLICT", payload.get("conflict_summary") or "S4_LOCAL_SPECTRAL_VV 显式报告局部适定或 V&V 冲突"))

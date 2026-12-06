@@ -406,7 +406,15 @@ class TestEndToEndIntegration(unittest.TestCase):
                 cmd, cwd=REPO_ROOT, env=_without_git_env(), capture_output=True, timeout=15
             )
             if proc.returncode == 0:
-                return [item for item in proc.stdout.decode("utf-8").split("\0") if item]
+                paths = []
+                for item in filter(None, proc.stdout.decode("utf-8").split("\0")):
+                    try:
+                        (REPO_ROOT / item).lstat()
+                    except FileNotFoundError:
+                        # A tracked deletion stays in the index until it is staged.
+                        continue
+                    paths.append(item)
+                return paths
         ignored = {".git", ".pytest_cache", "__pycache__", ".venv", "venv"}
         pat = pattern.replace("\\", "/").removeprefix("./").rstrip("/") if pattern else None
         if pat in ("", "."):
@@ -653,7 +661,7 @@ class TestEndToEndIntegration(unittest.TestCase):
                 self.assertIn("引用外部或本地文献须注明出处", claude_agent_text)
 
     def test_02_repository_personal_path_hardware_and_credential_patterns(self) -> None:
-        """扫描仓库文本中与个人路径、具体硬件型号和常见凭据匹配的内容。"""
+        """扫描受版本管理及未忽略的新文件，保护全部待公开仓库内容。"""
         variant_roots = [Path.home()] + ([REPO_ROOT] if len(REPO_ROOT.parts) > 2 else [])
         home_variants = _path_spelling_variants(variant_roots)
         raw_user_name = getpass.getuser()
@@ -662,7 +670,8 @@ class TestEndToEndIntegration(unittest.TestCase):
         user_name = "" if raw_user_name.casefold() in code_tokens else raw_user_name
         hostname = "" if raw_hostname.casefold() in code_tokens else raw_hostname
         checked_count = 0
-        for path in REPO_ROOT.rglob("*"):
+        for rel_name in self._managed_repo_files():
+            path = REPO_ROOT / rel_name
             rel_parts = path.relative_to(REPO_ROOT).parts
             if not path.is_file() or any(p in rel_parts for p in (".git", "__pycache__", ".pytest_cache", ".venv", "venv")):
                 continue

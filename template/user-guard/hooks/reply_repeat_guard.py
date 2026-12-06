@@ -235,6 +235,25 @@ def _load_repeat_state(
     return {"version": 2, "conversationId": conversation_id, "turns": {}}
 
 
+def _load_or_reset_repeat_state(
+    state_file: Path,
+    conversation_id: str,
+    logs_dir: Optional[Path] = None,
+    client: str = "claude",
+) -> Dict[str, Any]:
+    """加载防复读状态；若旧文件版本不兼容或损坏，记录日志并备份为 .corrupt 后内存自愈重置为 v2 空状态，防止会话永久失守。"""
+    try:
+        return _load_repeat_state(state_file, conversation_id, logs_dir=logs_dir, client=client)
+    except (OSError, ValueError, RecursionError):
+        try:
+            if not state_file.is_symlink() and state_file.is_file():
+                bak = state_file.with_name(state_file.name + ".corrupt")
+                os.replace(state_file, bak)
+        except OSError:
+            pass
+        return {"version": 2, "conversationId": conversation_id, "turns": {}}
+
+
 def _save_repeat_state(state_file: Path, state: Dict[str, Any], conversation_id: str) -> None:
     state["version"] = 2
     state["conversationId"] = conversation_id
@@ -464,11 +483,11 @@ def _find_turn_key_before_offset(
                 continue
             if _is_explicit_user_step(st):
                 s_idx = _step_cursor_value(st, row_offset)
-                c_hash = hashlib.sha256(str(st.get("content", "")).encode("utf-8")).hexdigest()[:12]
+                c_hash = hashlib.sha256(str(st.get("content", "")).encode("utf-8", errors="replace")).hexdigest()[:12]
                 return f"turn_{s_idx}_{c_hash}"
             if allow_system_message and fallback_sys_key is None and _is_turn_boundary_step(st, allow_system_message=True):
                 s_idx = _step_cursor_value(st, row_offset)
-                c_hash = hashlib.sha256(str(st.get("content", "")).encode("utf-8")).hexdigest()[:12]
+                c_hash = hashlib.sha256(str(st.get("content", "")).encode("utf-8", errors="replace")).hexdigest()[:12]
                 fallback_sys_key = f"turn_{s_idx}_{c_hash}"
     except OSError:
         pass
@@ -526,7 +545,7 @@ def extract_current_turn_latest_reply(
         st = steps[i]
         if _is_turn_boundary_step(st, allow_system_message=allow_sys_boundary):
             s_idx = _step_cursor_value(st, int(st.get("row_offset", i)))
-            c_hash = hashlib.sha256(str(st.get("content", "")).encode("utf-8")).hexdigest()[:12]
+            c_hash = hashlib.sha256(str(st.get("content", "")).encode("utf-8", errors="replace")).hexdigest()[:12]
             turn_key = f"turn_{s_idx}_{c_hash}"
             turn_start_pos = i + 1
             turn_start_step = st.get("step_index")
@@ -840,7 +859,7 @@ def _check_delivery_locked(payload, path, reply, state_dir, logs_dir, sid, turn_
         return None
     anomaly, channels = finding
     state_file = state_dir / f"{sid}_repeat_guard.json"
-    state = _load_repeat_state(state_file, sid, logs_dir, client=client)
+    state = _load_or_reset_repeat_state(state_file, sid, logs_dir, client=client)
     blocked_turns = state.setdefault("deliveryGuardBlockedTurns", [])
     if turn_key in blocked_turns:
         return {"decision": "allow"} if client == "antigravity" else {}
@@ -1098,7 +1117,7 @@ def _empty_check_stat_key(stat: os.stat_result) -> Tuple[int, int, int, int]:
 
 
 def _empty_check_source(path: Path, stat: os.stat_result) -> List[Any]:
-    path_hash = hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()[:16]
+    path_hash = hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode("utf-8", errors="replace")).hexdigest()[:16]
     return [path_hash, stat.st_dev, stat.st_ino]
 
 
@@ -1112,7 +1131,7 @@ def refresh_pending_empty(
     prior_offsets = frozenset()
     try:
         state_file = state_dir / f"{sid}_repeat_guard.json"
-        state = _load_repeat_state(state_file, sid, logs_dir, client=client)
+        state = _load_or_reset_repeat_state(state_file, sid, logs_dir, client=client)
         previous = state.get("pendingEmptyCheckSteps", [])
         cursor = state.get("pendingEmptyCheckCursor")
         stat = path.stat()
@@ -1237,7 +1256,7 @@ def clear_pending_empty_checks(state_dir: Path, logs_dir: Path, sid: str, client
         if not user_words.valid_session_id(sid) or not state_file.is_file():
             return
         with user_words.session_state_lock(state_dir, sid):
-            state = _load_repeat_state(state_file, sid, logs_dir, client=client)
+            state = _load_or_reset_repeat_state(state_file, sid, logs_dir, client=client)
             if not state.get("pendingEmptyCheckSteps") and "pendingEmptyCheckCursor" not in state:
                 return
             if path is not None:
@@ -2342,7 +2361,7 @@ def _check_heavy_report_locked(payload, state_dir, sid, turn_key, reply, decisio
         state = {"turn": turn_key, "reported_native_ids": state.get("reported_native_ids", [])}
     if native:
         state["native_turn"] = native["turn_key"]
-    native_key = hashlib.sha256(json.dumps(native, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest() if native else ""
+    native_key = hashlib.sha256(json.dumps(native, sort_keys=True, ensure_ascii=False).encode("utf-8", errors="replace")).hexdigest() if native else ""
     if native and state.get("native_reported") != native_key:
         entries.append(native)
     if not entries:
@@ -4166,7 +4185,7 @@ def _run_deterministic_repeat_and_ticket_guards_locked(
         count = 1
 
     blocked_sigs: List[str] = record.setdefault("blockedSignatures", [])
-    sig = hashlib.sha256(curr_norm.encode("utf-8")).hexdigest()[:16]
+    sig = hashlib.sha256(curr_norm.encode("utf-8", errors="replace")).hexdigest()[:16]
     block = (
         count >= CONSECUTIVE_WAIT_LIMIT
         and not blocked_sigs
@@ -4259,7 +4278,7 @@ def _handle_stop_locked(payload: Dict[str, Any], state_dir: Path, logs_dir: Path
         return {"decision": "allow"}
 
     state_file = state_dir / f"{conversation_id}_repeat_guard.json"
-    state = _load_repeat_state(state_file, conversation_id)
+    state = _load_or_reset_repeat_state(state_file, conversation_id)
     turns = state.setdefault("turns", {})
     turn_rec = turns.setdefault(
         turn_key,
@@ -4399,7 +4418,7 @@ def _claude_turn_reply(payload: Dict[str, Any]) -> Tuple[str, Optional[int], str
                     q_text, _ = user_words.claude_user_content(cand_entry, question_ids=q_ids)
                     if q_text:
                         identity = str(cand_entry.get("uuid") or cand_entry.get("id") or cand_offset)
-                        turn_key = "turn_" + hashlib.sha256((identity + ":" + q_text).encode("utf-8")).hexdigest()[:24]
+                        turn_key = "turn_" + hashlib.sha256((identity + ":" + q_text).encode("utf-8", errors="replace")).hexdigest()[:24]
                         break
                 msg = entry.get("message")
                 content = msg.get("content") if isinstance(msg, dict) else None
@@ -4412,7 +4431,7 @@ def _claude_turn_reply(payload: Dict[str, Any]) -> Tuple[str, Optional[int], str
             text, kind = user_words.claude_user_content(entry)
             if text and kind in ("user_input", "queued_command"):
                 identity = str(entry.get("uuid") or entry.get("id") or offset)
-                turn_key = "turn_" + hashlib.sha256((identity + ":" + text).encode("utf-8")).hexdigest()[:24]
+                turn_key = "turn_" + hashlib.sha256((identity + ":" + text).encode("utf-8", errors="replace")).hexdigest()[:24]
                 break
             if text and kind == "ask_question_answer":
                 r_ids = user_words._claude_tool_result_ids(entry)
@@ -4609,7 +4628,7 @@ def handle_claude_stop_repeat_guard(payload: Dict[str, Any], state_dir: Optional
             if not reply:
                 return {}
             state_file = state_dir / f"{sid}_repeat_guard.json"
-            state = _load_repeat_state(state_file, sid, logs_dir, client=client)
+            state = _load_or_reset_repeat_state(state_file, sid, logs_dir, client=client)
             record = state["turns"].setdefault(turn_key, {
                 "consecutiveShortWaitCount": 0, "lastNormalizedReply": "", "lastStepIndex": None,
                 "blockedSignatures": [],

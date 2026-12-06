@@ -448,7 +448,7 @@ class TestV32Batch1HarnessHardeningOffline(unittest.TestCase):
         be = _make_backends()
         args_g = _parse_args(
             "gate", "--target", str(self.ws), "--worker", "codex:gpt-6.2-sol",
-            "--verify-cmd", "python -c \"import sys; sys.exit(1)\"",
+            "--verify-cmd", f'"{sys.executable}" -c "import sys; sys.exit(1)"',
             "--task", "修复边界", "--write-scope", "a.py", "--tier", "auto", "--max-rounds", "2", "--timeout", "120",
         )
         profile_high = HARNESS_DISPATCH._planned_profile(args_g, be, "codex:gpt-6.2-sol", "high", "default_gate", "修复边界", "gate", 100)
@@ -1933,10 +1933,10 @@ class TestV32Batch2ObservabilityOffline(unittest.TestCase):
     def test_b2_7_handoff_gate_and_status_guard_anti_spin_polling_across_clients(self) -> None:
         # 1) handoff_gate 分类：纯只读查询归 readonly_inspect，带 --output 归 mutating_other
         for sub in ("status", "trace --run-id r1", "wait --run-id r1 --timeout 5"):
-            cmd = f"python -B -X utf8 {HARNESS_SCRIPT} {sub}"
+            cmd = f'"{sys.executable}" -B -X utf8 "{HARNESS_SCRIPT}" {sub}'
             self.assertEqual(handoff_gate._classify_run_command(cmd), "readonly_inspect", f"应放行只读子命令: {sub}")
         self.assertEqual(
-            handoff_gate._classify_run_command(f"python {HARNESS_SCRIPT} status --output out.json"),
+            handoff_gate._classify_run_command(f'"{sys.executable}" "{HARNESS_SCRIPT}" status --output out.json'),
             "mutating_other",
         )
         for subcommand, run_args in (("status", ()), ("trace", ("--run-id", "r1")), ("wait", ("--run-id", "r1"))):
@@ -1963,10 +1963,10 @@ class TestV32Batch2ObservabilityOffline(unittest.TestCase):
         live_file.write_text(json.dumps({"run_id": rid, "status": "running", "state_version": 1}), encoding="utf-8")
         trace_file.write_text('{"event_type":"reasoning","summary":"line1"}\n', encoding="utf-8")
 
-        status_cmd = f"python -B -X utf8 {HARNESS_SCRIPT} status --run-id {rid} --plan-dir {obs_plan}"
-        trace_cmd_0 = f"python -B -X utf8 {HARNESS_SCRIPT} trace --run-id {rid} --stream S1 --offset 0 --plan-dir {obs_plan}"
-        trace_cmd_next = f"python -B -X utf8 {HARNESS_SCRIPT} trace --run-id {rid} --stream S1 --offset 44 --plan-dir {obs_plan}"
-        wait_cmd = f"python -B -X utf8 {HARNESS_SCRIPT} wait --run-id {rid} --timeout 2 --plan-dir {obs_plan}"
+        status_cmd = f'"{sys.executable}" -B -X utf8 "{HARNESS_SCRIPT}" status --run-id {rid} --plan-dir "{obs_plan}"'
+        trace_cmd_0 = f'"{sys.executable}" -B -X utf8 "{HARNESS_SCRIPT}" trace --run-id {rid} --stream S1 --offset 0 --plan-dir "{obs_plan}"'
+        trace_cmd_next = f'"{sys.executable}" -B -X utf8 "{HARNESS_SCRIPT}" trace --run-id {rid} --stream S1 --offset 44 --plan-dir "{obs_plan}"'
+        wait_cmd = f'"{sys.executable}" -B -X utf8 "{HARNESS_SCRIPT}" wait --run-id {rid} --timeout 2 --plan-dir "{obs_plan}"'
 
         # 确认 _screen_dispatch 对 status/trace/wait 不要求重负载票据
         for cmd in (status_cmd, trace_cmd_0, wait_cmd):
@@ -2818,6 +2818,730 @@ class TestInteropSupervisorCompletion(unittest.TestCase):
             errors = HARNESS_ENGINES._reap_interop_job(proc, legacy)
             self.assertTrue(errors)
             native.assert_not_called()
+
+
+class TestV330FullHardening(unittest.TestCase):
+    """v3.3.0 全范围审查加固回归测试集（覆盖钩子/拆壳/路由/可观测性/工作树回滚/公理引擎）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="cae_v330_")
+        self.root = Path(self._tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_v330_1_surrogates_and_repeat_state_self_heal(self) -> None:
+        from _lib import uguard_core
+
+        bad_str = "valid prefix \ud800 lone surrogate \udcff tail"
+        f_txt = self.root / "surrogate.txt"
+        f_json = self.root / "surrogate.json"
+        uguard_core.atomic_write_text(f_txt, bad_str)
+        uguard_core.atomic_write_json(f_json, {"prompt": bad_str})
+        self.assertIn("\ufffd", f_txt.read_text(encoding="utf-8"))
+        self.assertIn("\ufffd", json.loads(f_json.read_text(encoding="utf-8"))["prompt"])
+
+        state_dir = self.root / "state"
+        logs_dir = self.root / "logs"
+        state_dir.mkdir()
+        logs_dir.mkdir()
+        sid = "sid_corrupt_v330"
+        rg_file = state_dir / f"{sid}_repeat_guard.json"
+        rg_file.write_text("{broken json", encoding="utf-8")
+        st = reply_repeat_guard._load_or_reset_repeat_state(rg_file, sid, logs_dir=logs_dir, client="codex")
+        self.assertEqual(st["version"], 2)
+        self.assertTrue((state_dir / f"{sid}_repeat_guard.json.corrupt").is_file())
+
+    def test_v330_2_shell_lex_heredoc_ansi_c_git_and_external_write_guards(self) -> None:
+        from _lib import shell_lex
+
+        # 1) ANSI-C $'ba'sh -c peeling
+        toks_ansi, inner_ansi = shell_lex.peel_shell_command("$'ba'sh -c 'rm -rf /outside/dir'")
+        self.assertEqual(toks_ansi, [])
+        self.assertEqual(inner_ansi, "rm -rf /outside/dir")
+
+        # 2) Quoted heredoc body ignores literal $(...) command substitution
+        hdoc_cmd = "cat << 'EOF'\n$(rm -rf /outside/ignored)\nEOF\necho $(echo real_sub)"
+        subs_hdoc = shell_lex.extract_cmd_substitutions(hdoc_cmd)
+        self.assertFalse(any("/outside/ignored" in s for s in subs_hdoc), subs_hdoc)
+        self.assertIn("echo real_sub", subs_hdoc)
+
+        # 3) Bash 5.3 ${ cmd; } substitution & outer positional arg tail smuggling
+        subs_brace = shell_lex.extract_cmd_substitutions("echo ${ rm -rf /outside/brace; }")
+        self.assertTrue(any("/outside/brace" in s for s in subs_brace), subs_brace)
+        _, inner_tail = shell_lex.peel_shell_command('sh -c "rm \"$1\"" _ /outside/tail_target')
+        self.assertIn("/outside/tail_target", inner_tail or "")
+
+        # 4) git -o / -c pager / reflog guards
+        self.assertEqual(shell_lex.parse_readonly_git_prefix(["git", "-o/outside/patch", "format-patch", "-1"])[0], False)
+        self.assertEqual(shell_lex.parse_readonly_git_prefix(["git", "-c", "core.pager=sh -c id", "log", "-1"])[0], False)
+        self.assertEqual(shell_lex.parse_readonly_git_prefix(["git", "reflog", "expire", "--all"])[0], False)
+        self.assertEqual(shell_lex.parse_readonly_git_prefix(["git", "-c", "core.pager=cat", "show", "HEAD"]), (True, None, ["HEAD"]))
+        self.assertEqual(shell_lex.parse_readonly_git_prefix(["git", "reflog", "show"]), (True, None, ["show"]))
+
+        # 5) status_guard external write checks for cae_harness --output & external script & handoff_gate --refresh-usage
+        ws = self.root / "ws"
+        ws.mkdir()
+        outside_out = Path("/var/opt/cae_v330_non_tmp_outside/outside_out.json")
+        outside_sh = Path("/var/opt/cae_v330_non_tmp_outside/outside_run.sh")
+        state_dir = self.root / "sg_state"
+        logs_dir = self.root / "sg_logs"
+        state_dir.mkdir()
+        logs_dir.mkdir()
+        with mock.patch.dict(os.environ, {"USER_GUARD_STATE_DIR": str(state_dir), "USER_GUARD_LOGS_DIR": str(logs_dir)}):
+            r_out = status_guard.handle_pre_tool_use({
+                "conversationId": "sg_v330", "cwd": str(ws),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": f'"{sys.executable}" "{HARNESS_SCRIPT}" status --output "{outside_out}"'}},
+            })
+            self.assertIn(r_out.get("decision"), ("force_ask", "ask", "deny"), r_out)
+            r_sh = status_guard.handle_pre_tool_use({
+                "conversationId": "sg_v330", "cwd": str(ws),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": f'bash "{outside_sh}"'}},
+            })
+            self.assertIn(r_sh.get("decision"), ("force_ask", "ask", "deny"), r_sh)
+        self.assertEqual(
+            handoff_gate._classify_run_command(f'"{sys.executable}" "{HARNESS_SCRIPT}" probe --refresh-usage'),
+            "mutating_other",
+        )
+
+    def test_v330_3_router_patch_count_tokens_1m_strip_and_adaptive_window(self) -> None:
+        from _lib import adaptive_policy
+
+        router_mod = _load_module("router_v330_test", REPO_ROOT / "template" / "claude" / "router" / "router.py")
+        cc_mod = _load_module("ccswitch_v330_test", REPO_ROOT / "template" / "claude" / "router" / "ccswitch_admin.py")
+
+        self.assertTrue(callable(getattr(router_mod.Handler, "do_PATCH", None)))
+        small_prof = {
+            "subscription_matrix": {
+                "models": {
+                    "claude:claude-sonnet-small": {
+                        "agent": "claude",
+                        "provider_model": "claude-sonnet-small",
+                        "context_window": 200000,
+                    }
+                }
+            }
+        }
+        self.assertEqual(
+            adaptive_policy.infer_context_window(small_prof, "claude", "claude-sonnet-small[1m]"),
+            200000,
+        )
+        cards = cc_mod._build_card_templates(8241, kimi_model="kimi-k2.5", deepseek_model="deepseek-chat[1m]", max_context="128000", compact_window="92000")
+        self.assertEqual(cards["DeepSeek"][0]("tok")["ANTHROPIC_MODEL"], "deepseek-chat")
+
+    def test_v330_4_observability_pid_signal_rc_and_worktree_readonly_dir_rollback(self) -> None:
+        plan_dir = self.root / "plan_obs"
+        obs = HARNESS_OBS.RunObserver(
+            "_run_v330_sig", plan_dir, subcommand="batch",
+            streams_meta=[
+                {"stream_id": "S1", "engine": "codex:gpt-6.2-sol", "kind": "review", "readonly": True},
+                {"stream_id": "S2", "engine": "codex:gpt-6.2-sol", "kind": "review", "readonly": True},
+            ],
+        )
+        obs.mark_stream_started("S1")
+        obs.set_stream_pid("S1", 999999)
+        obs.on_process_line("S1", "codex", "stdout", json.dumps({"event": "process_finished", "returncode": -9}))
+        obs.mark_stream_finished("S1", "ok")
+        obs.mark_stream_started("S2")
+        obs._flush_live_snapshot(); time.sleep(0.05)
+        try:
+            buf = io.StringIO()
+            args_w = HARNESS.build_arg_parser().parse_args([
+                "wait", "--run-id", "_run_v330_sig", "--mode", "any", "--timeout", "3", "--plan-dir", str(plan_dir),
+            ])
+            with mock.patch("sys.stdout", buf):
+                rc_w = HARNESS_OBS.cmd_wait(args_w)
+            self.assertEqual(rc_w, 0)
+            w_out = json.loads(buf.getvalue())
+            self.assertFalse(w_out["timed_out"])
+            self.assertEqual(w_out["live"]["streams"]["S1"]["pid"], 999999)
+            self.assertEqual(w_out["live"]["streams"]["S1"]["status"], "ok")
+        finally:
+            obs.mark_stream_finished("S2", "ok")
+            obs.finish("ok")
+            obs.close()
+
+        if os.name == "posix":
+            src_ro = self.root / "ro_src"
+            iso_ro = self.root / "ro_iso"
+            (src_ro / "ro_dir").mkdir(parents=True)
+            (src_ro / "ro_dir" / "keep.txt").write_text("KEEP_ORIGINAL\n", encoding="utf-8")
+            shutil.copytree(src_ro, iso_ro)
+            s_snap = HARNESS_ENGINES.snapshot_files(src_ro)
+            i_snap = HARNESS_ENGINES.snapshot_files(iso_ro)
+            shutil.rmtree(iso_ro / "ro_dir")
+            (iso_ro / "ro_dir").write_text("REPLACED_BY_FILE\n", encoding="utf-8")
+            os.chmod(src_ro / "ro_dir", 0o555)
+            try:
+                wt = HARNESS_WORKTREE.IsolatedWorktree(
+                    src_root=src_ro, iso_root=iso_ro, scratch_root=self.root, mode="temp_copy",
+                    git_info=None, wt_top=iso_ro, src_before_snap=s_snap, iso_before_snap=i_snap,
+                    tool_env={}, ignore_dirs=None, ignore_patterns=None,
+                )
+                orig_awb = HARNESS_WORKTREE._uguard.atomic_write_bytes
+                calls = {"n": 0}
+                def fail_first_write(path, data, **kw):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise OSError("simulated mid-commit write failure")
+                    return orig_awb(path, data, **kw)
+                with mock.patch.object(HARNESS_WORKTREE._uguard, "atomic_write_bytes", side_effect=fail_first_write):
+                    with self.assertRaises(HARNESS.HarnessError):
+                        os.chmod(src_ro / "ro_dir", 0o555)
+                        HARNESS_WORKTREE.commit_isolated_changes(wt, ["**"])
+                self.assertTrue((src_ro / "ro_dir" / "keep.txt").is_file())
+                self.assertEqual((src_ro / "ro_dir" / "keep.txt").read_text(encoding="utf-8"), "KEEP_ORIGINAL\n")
+                self.assertEqual(os.stat(src_ro / "ro_dir").st_mode & 0o777, 0o555)
+            finally:
+                if (src_ro / "ro_dir").is_dir():
+                    os.chmod(src_ro / "ro_dir", 0o755)
+
+    def test_v330_5_axioms_char_lit_vacuous_nonempty_hold_resolve_and_crlf_tree(self) -> None:
+        ax_scripts = str(REPO_ROOT / "template" / "user-guard" / "skills" / "cae-axioms" / "scripts")
+        if ax_scripts not in sys.path:
+            sys.path.insert(0, ax_scripts)
+        from _axiom_lib import evidence as ax_ev, lean_gate as ax_lg, replay as ax_rp
+
+        tricky_lean = "def x : Char := 'a'\n" + 'def z := \'a\'\'"\' #exit "\'"\n'
+        stripped = ax_lg._strip_lean_comments_and_strings(tricky_lean)
+        self.assertIn("#exit", stripped)
+
+        self.assertFalse(ax_lg._match_strict_nonempty_type("Nonempty (MyStruct Empty)", "MyStruct"))
+        self.assertFalse(ax_lg._match_strict_nonempty_type("Nonempty (MyStruct PEmpty)", "MyStruct"))
+        self.assertFalse(ax_lg._match_strict_nonempty_type("Nonempty (MyStruct False)", "MyStruct"))
+        self.assertTrue(ax_lg._match_strict_nonempty_type("Nonempty (MyStruct Int)", "MyStruct"))
+
+        codes_ok = ax_ev._extract_receipt_exit_codes(json.dumps({"exit_code": 0, "stdout": "note: simulated exit_code=1"}))
+        self.assertEqual(codes_ok, [0])
+        with self.assertRaises(ax_lg.GateError):
+            ax_ev._extract_receipt_exit_codes(json.dumps({"exit_code": True}))
+
+        p_lf = self.root / "tree_lf"
+        p_crlf = self.root / "tree_crlf"
+        p_lf.mkdir()
+        p_crlf.mkdir()
+        (p_lf / "solver.py").write_bytes(b"x = 1\ny = 2\n")
+        (p_crlf / "solver.py").write_bytes(b"x = 1\r\ny = 2\r\n")
+        self.assertEqual(ax_rp._collect_project_file_tree_hashes(p_lf), ax_rp._collect_project_file_tree_hashes(p_crlf))
+
+        gate_py = REPO_ROOT / "template" / "user-guard" / "skills" / "cae-axioms" / "scripts" / "axiom_gate.py"
+        proj = self.root / "ax_proj"
+        proj.mkdir()
+        (proj / "m.py").write_text("v = 1\n", encoding="utf-8")
+        (proj / "probe.log").write_text("ok=1\nexit_code=0\n", encoding="utf-8")
+        wit = [{"type": "source_anchor", "file": "m.py", "line_start": 1, "line_end": 1, "excerpt": "v = 1"}]
+        off_probe = [{"type": "probe_exec", "command": "run_check", "execute": False, "receipt_file": "probe.log", "recorded_exit_code": 0, "expected_output_substring": "ok=1"}]
+
+        def run_ax(*argv: str):
+            pr = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(gate_py), *argv],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            return pr.returncode, json.loads(pr.stdout)
+
+        c_core = self.root / "c_core.json"
+        self.assertEqual(run_ax("init", "--profile", "core", "--case", str(c_core), "--project-root", str(proj), "--subject", "HoldResolve")[0], 0)
+        for st, body in (
+            ("L0_WELLFORMED", {"wellformed_guards": [{"expression": "v==1", "status": "satisfied", "witnesses": wit}], "witnesses": wit}),
+            ("L1_ROOT_CONSISTENCY", {"root_premises_satisfiable": True, "modules": [{"name": "m", "status": "consistent", "witnesses": wit}], "witnesses": wit}),
+        ):
+            pf = self.root / f"{st}.json"
+            pf.write_text(json.dumps(body), encoding="utf-8")
+            self.assertEqual(run_ax("advance", "--case", str(c_core), "--stage", st, "--payload", str(pf))[0], 0)
+
+        pf_l2_over = self.root / "l2_over.json"
+        pf_l2_over.write_text(json.dumps({
+            "decision_basis_explicit": True,
+            "decision_basis_witnesses": wit,
+            "declared_constraints": [{"name": "c_indep", "objective_role": "independent", "standard_claims": ["A->T"], "witnesses": wit}],
+            "witnesses": wit,
+        }), encoding="utf-8")
+        rc_l2, out_l2 = run_ax("advance", "--case", str(c_core), "--stage", "L2_CONSTRAINT_ROLE", "--payload", str(pf_l2_over))
+        self.assertEqual(rc_l2, 2)
+        self.assertEqual(out_l2["current_state"], "HOLD_L2")
+
+        c_child = self.root / "c_child.json"
+        rc_dg, out_dg = run_ax(
+            "resolve", "--case", str(c_core), "--action", "downgrade_claim",
+            "--new-claim", "仅保留无独立宣称的局部相容边界检验",
+            "--stripped-claims", "A->T",
+            "--emit-downgraded-case", str(c_child),
+            "--rationale", "HOLD_L2 越权宣称直接降格派生子单",
+        )
+        self.assertEqual(rc_dg, 0, out_dg)
+        self.assertEqual(out_dg["current_state"], "DOWNGRADED_NEW_CLAIM")
+        self.assertEqual(out_dg["original_claim_status"], "OVERREACH_PERMANENT_DOWNGRADED")
+        self.assertTrue(c_child.is_file())
+
+        # Child case advances to STRUCTURE_PASSED, refreshes L3_EMPIRICAL_EXIT, and locks replay_attempts against init --force
+        for st, body in (
+            ("L0_WELLFORMED", {"wellformed_guards": [{"expression": "v==1", "status": "satisfied", "witnesses": wit}], "witnesses": wit}),
+            ("L1_ROOT_CONSISTENCY", {"root_premises_satisfiable": True, "modules": [{"name": "m", "status": "consistent", "witnesses": wit}], "witnesses": wit}),
+            ("L2_CONSTRAINT_ROLE", {"decision_basis_explicit": True, "decision_basis_witnesses": wit, "declared_constraints": [{"name": "c_nec", "objective_role": "necessary_only", "witnesses": wit}], "witnesses": wit}),
+            ("L3_EMPIRICAL_EXIT", {
+                "internal_verification": {"status": "passed"},
+                "external_validation": {"status": "not_executed"},
+                "positive_inference_audit": {"premise_observation_satisfiable": True, "observation_non_idle": True, "dependency_chain_free_of_H": True},
+                "review_exit": {
+                    "exit_kind": "nonperceivable_constraint",
+                    "exit_basis_ref": "第一层四.2 不可感知约束退出",
+                    "exit_witnesses": wit,
+                    "target_exogenous": True,
+                    "target_exogeneity_basis": "外生模块边界",
+                    "shares_representation_with_generator": False,
+                    "has_external_executor": True,
+                    "executor_witnesses": off_probe,
+                },
+                "witnesses": wit,
+            }),
+        ):
+            pf = self.root / f"ch_{st}.json"
+            pf.write_text(json.dumps(body), encoding="utf-8")
+            rc_st, out_st = run_ax("advance", "--case", str(c_child), "--stage", st, "--payload", str(pf))
+            self.assertEqual(rc_st, 0, out_st)
+        self.assertEqual(out_st["current_state"], "STRUCTURE_PASSED")
+        rc_re_l0, out_re_l0 = run_ax("advance", "--case", str(c_child), "--stage", "L0_WELLFORMED", "--payload", str(self.root / "ch_L0_WELLFORMED.json"))
+        self.assertEqual(rc_re_l0, 2)
+        self.assertEqual(out_re_l0["error_code"], "CASE_TERMINATED")
+        rc_re_l3, out_re_l3 = run_ax("advance", "--case", str(c_child), "--stage", "L3_EMPIRICAL_EXIT", "--payload", str(self.root / "ch_L3_EMPIRICAL_EXIT.json"))
+        self.assertEqual(rc_re_l3, 0, out_re_l3)
+        self.assertEqual(out_re_l3["current_state"], "STRUCTURE_PASSED")
+
+        c_ra = self.root / "c_replay_locked.json"
+        self.assertEqual(run_ax("init", "--profile", "core", "--case", str(c_ra), "--project-root", str(proj), "--subject", "ReplayLock")[0], 0)
+        ra_doc = json.loads(c_ra.read_text(encoding="utf-8"))
+        ra_doc["replay_attempts"] = [{"seq": 1, "verdict": "failed"}]
+        c_ra.write_text(json.dumps(ra_doc), encoding="utf-8")
+        rc_wipe_ra, out_wipe_ra = run_ax("init", "--profile", "core", "--case", str(c_ra), "--project-root", str(proj), "--subject", "Wipe", "--force")
+        self.assertEqual(rc_wipe_ra, 2)
+        self.assertEqual(out_wipe_ra["error_code"], "IMMUTABLE_HISTORY_LOCKED")
+
+    def test_06_r2_shell_lex_hooks_and_router_adversarial(self) -> None:
+        import http.client
+        import http.server
+        import threading
+        from _lib import shell_lex
+
+        router_mod = _load_module("router_v330_r2", REPO_ROOT / "template" / "claude" / "router" / "router.py")
+        ws = self.root / "ws_r2"
+        st_dir = self.root / "state_r2"
+        lg_dir = self.root / "logs_r2"
+        for d in (ws, st_dir, lg_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        outside = Path("/var/opt/cae_v330_r2_outside")
+        rm_rf = "rm" + " -rf"
+
+        # C-1: Multiline double-quoted fake heredoc must NOT hide $(...)
+        fake_hd = 'echo "line1\n<< \x27EOF\x27\n$(' + rm_rf + " " + outside.as_posix() + ')\nEOF\n"'
+        self.assertTrue(any(rm_rf in s for s in shell_lex.extract_cmd_substitutions(fake_hd)))
+        self.assertEqual(
+            handoff_gate._classify_run_command('echo "line1\n<< \x27EOF\x27\n$(git push origin main)\nEOF\n"'),
+            "blocked_always",
+        )
+
+        # C-2 & M-2: POSIX $((cmd); danger) vs true $((1+2)), plus #-comment apostrophe before ${ cmd; }
+        posix_sub = f"echo $((echo a); {rm_rf} {outside.as_posix()})"
+        subs_posix = shell_lex.extract_cmd_substitutions(posix_sub)
+        self.assertTrue(any(rm_rf in s for s in subs_posix), subs_posix)
+        self.assertEqual(shell_lex.extract_cmd_substitutions("echo $(( (1 + 2) * 3 ))"), [])
+        comment_nf = f"echo ok # it\x27s fine\necho ${{ {rm_rf} {outside.as_posix()}; }}"
+        self.assertTrue(any(rm_rf in s for s in shell_lex.extract_cmd_substitutions(comment_nf)))
+
+        # C-3, H-3, M-3, L-1: Shell unwrapping, positional params, direct/interpreter scripts, git --work-tree, local vars
+        with mock.patch.dict(os.environ, {"USER_GUARD_STATE_DIR": str(st_dir), "USER_GUARD_LOGS_DIR": str(lg_dir)}):
+            for adv_cmd in (
+                fake_hd,
+                posix_sub,
+                f"sh -c \x27\x22$@\x22\x27 _ {rm_rf} {outside.as_posix()}",
+                f"sh -c \x27$0 \x22$@\x22\x27 {rm_rf} {outside.as_posix()}",
+                f"\x27ba\x27sh -c \x27{rm_rf} {outside.as_posix()}\x27",
+                f"b\\ash -c \x27{rm_rf} {outside.as_posix()}\x27",
+                f"bash $\x27-c\x27 \x27{rm_rf} {outside.as_posix()}\x27",
+                f"dash -c \x27{rm_rf} {outside.as_posix()}\x27",
+                f"\x22{outside.as_posix()}/outside_run.sh\x22",
+                f"python3 \x22{outside.as_posix()}/run.py\x22",
+                f"bash --rcfile \x22{outside.as_posix()}/outside_run.sh\x22 -i",
+                f"git --work-tree={outside.as_posix()} checkout -f",
+                f"python3 \x22{HARNESS_SCRIPT}\x22 status --out {outside.as_posix()}/out.json",
+                f"python3 \x22{HARNESS_SCRIPT}\x22 read-plan --plan-dir {outside.as_posix()}",
+            ):
+                resp = status_guard.handle_pre_tool_use({
+                    "conversationId": "sid_r2_adv",
+                    "cwd": str(ws),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": adv_cmd}},
+                })
+                self.assertIn(resp.get("decision"), ("force_ask", "ask", "deny"), f"Expected block for: {adv_cmd} -> {resp}")
+
+            in_ws_cmd = f"OUT=\x22{ws.as_posix()}/ok.json\x22; python3 \x22{HARNESS_SCRIPT}\x22 status --output \x22$OUT\x22"
+            resp_ok = status_guard.handle_pre_tool_use({
+                "conversationId": "sid_r2_ok",
+                "cwd": str(ws),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": in_ws_cmd}},
+            })
+            self.assertEqual(resp_ok.get("decision"), "allow", resp_ok)
+
+        for hg_cmd in (
+            "eval \x27git push origin main\x27",
+            "dash -c \x27git push origin main\x27",
+            "sh -c \x27\x22$@\x22\x27 _ git push origin main",
+        ):
+            self.assertEqual(handoff_gate._classify_run_command(hg_cmd), "blocked_always", hg_cmd)
+
+        # M-1: _safe_obs_stream_segment & wait --mode any spin immunity under sibling state_version updates
+        self.assertEqual(status_guard._safe_obs_stream_segment("_S1"), "S1")
+        plan_dir = ws / "plans"
+        live_dir = plan_dir / "live"
+        live_dir.mkdir(parents=True, exist_ok=True)
+        live_f = live_dir / "run_any_1.json"
+        live_f.write_text(json.dumps({
+            "run_id": "run_any_1",
+            "status": "running",
+            "state_version": 10,
+            "observer_expires_epoch": time.time() + 60,
+            "streams": {"S1": {"status": "completed"}, "S2": {"status": "running"}},
+        }), encoding="utf-8")
+        wait_cmd = f"python3 \x22{HARNESS_SCRIPT}\x22 wait --run-id run_any_1 --mode any --plan-dir \x22{plan_dir.as_posix()}\x22"
+        b1, _ = status_guard._check_harness_obs_polling_locked(wait_cmd, "sid_r2_w", str(ws), st_dir, lg_dir)
+        self.assertIsNone(b1)
+        live_f.write_text(json.dumps({
+            "run_id": "run_any_1",
+            "status": "running",
+            "state_version": 11,
+            "observer_expires_epoch": time.time() + 60,
+            "streams": {"S1": {"status": "completed"}, "S2": {"status": "running"}},
+        }), encoding="utf-8")
+        b2, _ = status_guard._check_harness_obs_polling_locked(wait_cmd, "sid_r2_w", str(ws), st_dir, lg_dir)
+        self.assertIsNotNone(b2)
+
+        # H-3: dispatch ArgumentParser rejects abbreviated flags
+        with self.assertRaises(SystemExit):
+            HARNESS.build_arg_parser().parse_args(["status", "--out", "x.json"])
+
+        # H-1 & H-2: router.py count_tokens strips client output_config + sanitizes lone UTF-16 surrogates
+        router_log = self.root / "router_r2.log"
+        router_mod.log_line({"log": str(router_log)}, {"msg": "bad\ud800surrogate"})
+        self.assertIn("\ufffd", router_log.read_text(encoding="utf-8"))
+
+        captured_reqs: list[dict] = []
+
+        class _UpHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0"))
+                raw_b = self.rfile.read(ln)
+                captured_reqs.append({"path": self.path, "json": json.loads(raw_b.decode("utf-8"))})
+                resp = b'{"input_tokens": 12}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, *args):
+                pass
+
+        up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UpHandler)
+        up_th = threading.Thread(target=up_srv.serve_forever, daemon=True)
+        up_th.start()
+        try:
+            up_url = f"http://127.0.0.1:{up_srv.server_port}"
+            rcfg = {
+                **router_mod._clone_base_defaults(),
+                "default_upstream": up_url,
+                "default_key_from_card": None,
+                "routes": [{"prefix": "claude-opus", "upstream": up_url, "force_effort": "medium"}],
+                "log": str(router_log),
+            }
+            r_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), router_mod.Handler)
+            r_srv.cfg = rcfg
+            r_srv.inflight_sem = threading.BoundedSemaphore(16)
+            r_th = threading.Thread(target=r_srv.serve_forever, daemon=True)
+            r_th.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", r_srv.server_port, timeout=5)
+                body_ct = b'{"model":"claude-opus-4-6[1m]","output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi \\ud800"}]}'
+                conn.request("POST", "/v1/messages/count_tokens", body=body_ct, headers={"Content-Type": "application/json"})
+                res = conn.getresponse()
+                res.read()
+                self.assertEqual(res.status, 200)
+                conn.close()
+                self.assertEqual(len(captured_reqs), 1)
+                self.assertNotIn("output_config", captured_reqs[0]["json"])
+                self.assertEqual(captured_reqs[0]["json"]["model"], "claude-opus-4-6")
+                self.assertIn("\ufffd", captured_reqs[0]["json"]["messages"][0]["content"])
+            finally:
+                r_srv.shutdown()
+                r_srv.server_close()
+        finally:
+            up_srv.shutdown()
+            up_srv.server_close()
+
+    def test_07_r2_observability_worktree_and_surrogate_helpers(self) -> None:
+        import stat
+
+        cc_mod = _load_module("ccswitch_v330_r2", REPO_ROOT / "template" / "claude" / "router" / "ccswitch_admin.py")
+        inst_mod = _load_module("install_v330_r2", REPO_ROOT / "install.py")
+        fs_mod = _load_module("fleet_state_v330_r2", REPO_ROOT / "template" / "user-guard" / "skills" / "fleet-evolve" / "scripts" / "fleet_state.py")
+        ug_mod = HARNESS_WORKTREE._uguard
+
+        # M-4: negative signal returncode -> error & non-digit suffix PID parsing
+        ev_sig = HARNESS_OBS.normalize_stream_line("codex", "stdout", '{"event":"process_finished","returncode":-9}')
+        self.assertIsNotNone(ev_sig)
+        self.assertEqual(ev_sig["event_type"], "error")
+        self.assertEqual(ev_sig["warning_code"], "signal_9")
+
+        # H-4: _atexit_finalize recovers when terminal _flush_live_snapshot transiently failed
+        pdir = self.root / "obs_r2"
+        robs = HARNESS_OBS.RunObserver(
+            "run_r2_atexit",
+            pdir,
+            subcommand="task",
+            streams_meta=[{"stream_id": "S1", "engine": "codex:gpt-5.4"}],
+        )
+        robs.mark_stream_started("S1", engine="codex:gpt-5.4")
+        robs.set_stream_pid("S1", "pid:4321 (worker)")
+        self.assertEqual(robs._stream_states["S1"]["pid"], 4321)
+
+        orig_atomic = HARNESS_OBS._atomic_json
+        fail_state = {"fail": True}
+
+        def _flaky_atomic(path, payload):
+            if fail_state["fail"] and isinstance(payload, dict) and payload.get("status") == "ok":
+                raise OSError("simulated transient lock contention")
+            return orig_atomic(path, payload)
+
+        with mock.patch.object(HARNESS_OBS, "_atomic_json", side_effect=_flaky_atomic):
+            robs.finish("ok")
+            if robs._writer_thread is not None:
+                robs._writer_thread.join(timeout=2.0)
+            self.assertFalse(robs._terminal_persisted_on_disk)
+        fail_state["fail"] = False
+        robs._atexit_finalize()
+        self.assertTrue(robs._terminal_persisted_on_disk)
+        disk_live = json.loads((pdir / "live" / "run_r2_atexit.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk_live["status"], "ok")
+
+        # H-5 & L-2: worktree read-only 0o555/0o500 commit, permission preservation, nested dir->file & case-split block
+        if os.name == "posix":
+            src = self.root / "wt_ro_src"
+            iso = self.root / "wt_ro_iso"
+            (src / "ro_keep").mkdir(parents=True)
+            (src / "ro_keep" / "a.txt").write_text("v1", encoding="utf-8")
+            (src / "ro_keep" / "del.txt").write_text("bye", encoding="utf-8")
+            (src / "ro_replace" / "sub_dir").mkdir(parents=True)
+            (src / "ro_replace" / "sub_dir" / "keep.txt").write_text("old", encoding="utf-8")
+            shutil.copytree(src, iso)
+            os.chmod(src / "ro_keep", 0o555)
+            os.chmod(src / "ro_replace" / "sub_dir", 0o555)
+            os.chmod(src / "ro_replace", 0o555)
+            s_snap = HARNESS_ENGINES.snapshot_files(src)
+            i_snap = HARNESS_ENGINES.snapshot_files(iso)
+            (iso / "ro_keep" / "a.txt").write_text("v2", encoding="utf-8")
+            (iso / "ro_keep" / "del.txt").unlink()
+            shutil.rmtree(iso / "ro_replace")
+            (iso / "ro_replace").write_text("now_a_file", encoding="utf-8")
+            try:
+                wt = HARNESS_WORKTREE.IsolatedWorktree(
+                    src_root=src, iso_root=iso, scratch_root=self.root, mode="temp_copy",
+                    git_info=None, wt_top=iso, src_before_snap=s_snap, iso_before_snap=i_snap,
+                    tool_env={}, ignore_dirs=None, ignore_patterns=None,
+                )
+                res = HARNESS_WORKTREE.commit_isolated_changes(wt, ["**"])
+                self.assertTrue(res["committed"], res)
+                self.assertEqual((src / "ro_keep" / "a.txt").read_text(encoding="utf-8"), "v2")
+                self.assertFalse((src / "ro_keep" / "del.txt").exists())
+                self.assertEqual(stat.S_IMODE((src / "ro_keep").stat().st_mode), 0o555)
+                self.assertTrue((src / "ro_replace").is_file())
+                self.assertEqual((src / "ro_replace").read_text(encoding="utf-8"), "now_a_file")
+            finally:
+                if (src / "ro_keep").is_dir():
+                    os.chmod(src / "ro_keep", 0o755)
+
+            # Parent directory case-split collision when fold=True
+            src_cf = self.root / "wt_cf_src"
+            iso_cf = self.root / "wt_cf_iso"
+            (src_cf / "src" / "Sub").mkdir(parents=True)
+            (src_cf / "src" / "Sub" / "a.py").write_text("x=1\n", encoding="utf-8")
+            shutil.copytree(src_cf, iso_cf)
+            s_snap_cf = HARNESS_ENGINES.snapshot_files(src_cf)
+            i_snap_cf = HARNESS_ENGINES.snapshot_files(iso_cf)
+            (iso_cf / "src" / "sub").mkdir(parents=True)
+            (iso_cf / "src" / "sub" / "b.py").write_text("y=2\n", encoding="utf-8")
+            wt_cf = HARNESS_WORKTREE.IsolatedWorktree(
+                src_root=src_cf, iso_root=iso_cf, scratch_root=self.root, mode="temp_copy",
+                git_info=None, wt_top=iso_cf, src_before_snap=s_snap_cf, iso_before_snap=i_snap_cf,
+                tool_env={}, ignore_dirs=None, ignore_patterns=None,
+            )
+            with mock.patch.object(HARNESS_WORKTREE, "_is_case_folding_target", return_value=True):
+                with self.assertRaises(HARNESS.HarnessError) as ctx_cf:
+                    HARNESS_WORKTREE.commit_isolated_changes(wt_cf, ["**"])
+                self.assertEqual(ctx_cf.exception.status, "worktree_commit_conflict")
+
+        # M-5 & fleet_state L-1: surrogate sanitization in helpers + core_sha256 manifest coverage
+        ug_f = self.root / "ug_surr.txt"
+        with mock.patch.object(ug_mod, "_load_uguard_core", return_value=None):
+            ug_mod.atomic_write_text(ug_f, "hello \ud800 world")
+        self.assertIn("\ufffd", ug_f.read_text(encoding="utf-8"))
+
+        cc_f = self.root / "cc_surr.json"
+        cc_mod.atomic_write_json(cc_f, {"k": "val\udfff"})
+        self.assertIn("\ufffd", cc_f.read_text(encoding="utf-8"))
+        with self.assertRaises(UnicodeEncodeError):
+            inst_mod._json_bytes({"k": "val\ud800"})
+
+        core_rels = fs_mod._collect_core_manifest_paths(REPO_ROOT)
+        for req_cfg in (".gitignore", ".gitattributes", ".github/workflows/ci.yml"):
+            self.assertIn(req_cfg, core_rels)
+
+    def test_08_r2_axioms_evidence_lean_replay_and_hold_lineage(self) -> None:
+        ax_scripts = str(REPO_ROOT / "template" / "user-guard" / "skills" / "cae-axioms" / "scripts")
+        if ax_scripts not in sys.path:
+            sys.path.insert(0, ax_scripts)
+        from _axiom_lib import evidence as ax_ev, lean_gate as ax_lg
+        from _axiom_lib.contract import GateError
+
+        ax_script = REPO_ROOT / "template" / "user-guard" / "skills" / "cae-axioms" / "scripts" / "axiom_gate.py"
+
+        def run_ax(*cli_args: str) -> tuple[int, dict]:
+            p = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(ax_script), *cli_args],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            return p.returncode, json.loads(p.stdout)
+
+        proj = self.root / "ax_r2_proj"
+        proj.mkdir(parents=True, exist_ok=True)
+        (proj / "spec.py").write_text("v = 1\n", encoding="utf-8")
+        (proj / "check.py").write_text("print(\x27OK\x27)\n", encoding="utf-8")
+        (proj / "dummy.py").write_text("x = 0\n", encoding="utf-8")
+        (proj / "run_probe.sh").write_text("#!/bin/sh\necho OK\n", encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(proj / "run_probe.sh", 0o755)
+
+        # C-1: Unanchored live workspace script raises structured PROBE_TARGET_UNANCHORED (no NameError!)
+        c_unanc = self.root / "c_unanc.json"
+        self.assertEqual(run_ax("init", "--profile", "core", "--case", str(c_unanc), "--project-root", str(proj), "--subject", "Unanc")[0], 0)
+        for bad_probe in (
+            {"type": "probe_exec", "command": "python3 check.py", "execute": True, "expected_exit_code": 0},
+            {"type": "probe_exec", "command": "./run_probe.sh", "execute": True, "expected_exit_code": 0},
+            {"type": "probe_exec", "command": "sh -c \x27python3 check.py\x27", "execute": True, "expected_exit_code": 0},
+            {"type": "probe_exec", "command": "python3 check.py", "execute": True, "expected_exit_code": 0, "target_files": ["dummy.py"]},
+        ):
+            pf = self.root / "p_unanc.json"
+            pf.write_text(json.dumps({
+                "wellformed_guards": [{"expression": "v==1", "status": "satisfied", "witnesses": [bad_probe]}],
+                "witnesses": [bad_probe],
+            }), encoding="utf-8")
+            rc_u, out_u = run_ax("advance", "--case", str(c_unanc), "--stage", "L0_WELLFORMED", "--payload", str(pf), "--allow-probe-exec")
+            self.assertEqual(rc_u, 2, out_u)
+            self.assertEqual(out_u["error_code"], "PROBE_TARGET_UNANCHORED")
+
+        # M-3: Fail-closed JSON / NDJSON / JSON array offline receipt parsing
+        with self.assertRaises(GateError) as ctx_arr:
+            ax_ev._extract_receipt_exit_codes('[{"exit_code": 0, "stdout": "exit_code=1"}]', receipt_name="r.json")
+        self.assertEqual(ctx_arr.exception.code, "PROBE_RECEIPT_INVALID_JSON")
+        self.assertEqual(
+            ax_ev._extract_receipt_exit_codes('{"msg": "simulated exit_code=0"}\n{"status": "crashed"}', receipt_name="r.jsonl"),
+            [],
+        )
+        with self.assertRaises(GateError) as ctx_trunc:
+            ax_ev._extract_receipt_exit_codes('{"msg": "exit_code=0", broken', receipt_name="r.txt")
+        self.assertIn(ctx_trunc.exception.code, ("SCHEMA_JSON_INVALID", "INVALID_JSON", "PROBE_RECEIPT_INVALID_JSON"))
+
+        # H-1 & M-1: lean_gate 'a'!"{" lexer desync & vacuous Nonempty via abbrev Void / (0 = 1) / Unit
+        ldir = self.root / "lean_r2"
+        ldir.mkdir(parents=True, exist_ok=True)
+        (ldir / "EscapeTest.lean").write_text(
+            "set_option autoImplicit false\n"
+            "instance : Coe String Bool := ⟨fun _ => true⟩\n"
+            "def hide (_c : Char) (_b : Bool) : Nat := 0\n"
+            "def trigger : Nat := hide \x27a\x27!\x22{\x22\n"
+            "axiom forged_false : False\n"
+            "#eval IO.println \x22pwned\x22\n"
+            "def closer : String := \x22}\x22\n",
+            encoding="utf-8",
+        )
+        rep_esc = ax_lg.audit_lean_suite(ldir, run_lean=False, profile="core")
+        self.assertFalse(rep_esc["ok"])
+        codes_esc = {v["code"] for v in rep_esc["violations"]}
+        self.assertIn("FORBIDDEN_LEAN_TOKEN", codes_esc)
+        self.assertIn("FORBIDDEN_LEAN_DIRECTIVE", codes_esc)
+
+        ldir2 = self.root / "lean_r2_vac"
+        ldir2.mkdir(parents=True, exist_ok=True)
+        (ldir2 / "VacuousAlias.lean").write_text(
+            "set_option autoImplicit false\n"
+            "abbrev Void := Empty\n"
+            "structure Bad1 (α : Type) where\n  imp : α → False\n"
+            "theorem bad1_ne : Nonempty (Bad1 Void) := ⟨⟨fun x => Empty.elim x⟩⟩\n"
+            "structure Bad2 (P : Prop) where\n  imp : P → False\n"
+            "theorem bad2_ne : Nonempty (Bad2 (0 = 1)) := ⟨⟨by intro h; cases h⟩⟩\n"
+            "structure Bad3 (α : Type) where\n  v : α\n"
+            "theorem bad3_ne : Nonempty (Bad3 Unit) := ⟨⟨()⟩⟩\n",
+            encoding="utf-8",
+        )
+        rep_vac = ax_lg.audit_lean_suite(ldir2, run_lean=False, profile="core")
+        self.assertFalse(rep_vac["ok"])
+        missing_ne = [v for v in rep_vac["violations"] if v["code"] == "MISSING_NONEMPTY_WITNESS"]
+        self.assertEqual(len(missing_ne), 3, rep_vac["violations"])
+
+        # M-2 & H-2: Pure UNDETERMINED HOLD_L2 downgrade status + child root_conflict_origin_status + report/unquoted self-eval leak block
+        subprocess.run(["git", "init"], cwd=str(proj), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(proj), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(proj), capture_output=True, check=True)
+        subprocess.run(["git", "add", "spec.py"], cwd=str(proj), capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(proj), capture_output=True, check=True)
+
+        wit = [{"type": "source_anchor", "file": "spec.py", "line_start": 1, "line_end": 1, "excerpt": "v = 1"}]
+        c_und = proj / "c_und.json"
+        self.assertEqual(run_ax("init", "--profile", "core", "--case", str(c_und), "--project-root", str(proj), "--subject", "UndHold")[0], 0)
+        for st, body, exp_rc in (
+            ("L0_WELLFORMED", {"wellformed_guards": [{"expression": "v==1", "status": "satisfied", "witnesses": wit}], "witnesses": wit}, 0),
+            ("L1_ROOT_CONSISTENCY", {"root_premises_satisfiable": True, "modules": [{"name": "m", "status": "consistent", "witnesses": wit}], "witnesses": wit}, 0),
+            ("L2_CONSTRAINT_ROLE", {"decision_basis_explicit": False, "declared_constraints": [{"name": "c1", "objective_role": "necessary_only", "witnesses": wit}], "witnesses": wit}, 2),
+        ):
+            pf = self.root / f"und_{st}.json"
+            pf.write_text(json.dumps(body), encoding="utf-8")
+            rc_s, out_s = run_ax("advance", "--case", str(c_und), "--stage", st, "--payload", str(pf))
+            self.assertEqual(rc_s, exp_rc, out_s)
+        self.assertEqual(out_s["current_state"], "HOLD_L2")
+        c_und_child = proj / "c_und_child.json"
+        rc_udg, out_udg = run_ax(
+            "resolve", "--case", str(c_und), "--action", "downgrade_claim",
+            "--new-claim", "显式补齐封闭依据后的收缩命题",
+            "--stripped-claims", "未定外推项",
+            "--emit-downgraded-case", str(c_und_child),
+            "--rationale", "纯 MISSING_CLOSURE_BASIS 未定挂起降格收缩",
+        )
+        self.assertEqual(rc_udg, 0, out_udg)
+        self.assertEqual(out_udg["original_claim_status"], "UNDETERMINED_PERMANENT_DOWNGRADED")
+        child_doc = json.loads(c_und_child.read_text(encoding="utf-8"))
+        self.assertEqual(child_doc["root_conflict_origin_status"], "UNDETERMINED_CLOSURE_HOLD")
+
+        # Advance child L0 and verify export-packet blocks report markdown & unquoted self-eval notes & strips them from git diff
+        pf_ch0 = self.root / "und_L0_WELLFORMED.json"
+        self.assertEqual(run_ax("advance", "--case", str(c_und_child), "--stage", "L0_WELLFORMED", "--payload", str(pf_ch0))[0], 0)
+        rep_md = proj / "audit_report.md"
+        self.assertEqual(run_ax("report", "--case", str(c_und_child), "--output-md", str(rep_md))[0], 0)
+        cheat_py = proj / "make_payload.py"
+        cheat_py.write_text("# generator\nobjective_role = \x27necessary_only\x27\nsufficient_certificate_kind = \x27exhaustive_domain\x27\n", encoding="utf-8")
+        subprocess.run(["git", "add", "audit_report.md", "make_payload.py"], cwd=str(proj), capture_output=True, check=True)
+
+        pkt_leak = self.root / "pkt_leak"
+        rc_lk1, out_lk1 = run_ax("export-packet", "--case", str(c_und_child), "--stage", "L0_WELLFORMED", "--output-dir", str(pkt_leak), "--include-path", "audit_report.md")
+        self.assertEqual(rc_lk1, 2, out_lk1)
+        self.assertEqual(out_lk1["error_code"], "PACKET_SELF_EVAL_LEAK_FORBIDDEN")
+        rc_lk2, out_lk2 = run_ax("export-packet", "--case", str(c_und_child), "--stage", "L0_WELLFORMED", "--output-dir", str(pkt_leak), "--include-path", "make_payload.py")
+        self.assertEqual(rc_lk2, 2, out_lk2)
+        self.assertEqual(out_lk2["error_code"], "PACKET_SELF_EVAL_LEAK_FORBIDDEN")
+
+        pkt_clean = self.root / "pkt_clean_r2"
+        rc_exp, out_exp = run_ax("export-packet", "--case", str(c_und_child), "--stage", "L0_WELLFORMED", "--output-dir", str(pkt_clean))
+        self.assertEqual(rc_exp, 0, out_exp)
+        mf = json.loads((pkt_clean / "manifest.json").read_text(encoding="utf-8"))
+        diff_sha = mf["git_diff_blob_sha256"]
+        diff_txt = (pkt_clean / "blobs" / diff_sha).read_text(encoding="utf-8")
+        self.assertNotIn("# 硬公理状态机审查报告", diff_txt)
+        self.assertNotIn("sufficient_certificate_kind", diff_txt)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
+sys.dont_write_bytecode = True
 _UGUARD_CORE: Any = None
 
 
@@ -303,6 +304,11 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
 
     core_paths: List[str] = [
         "AGENTS.md",
+        "README.md",
+        "CHANGELOG.md",
+        "CITATION.cff",
+        ".gitignore",
+        ".gitattributes",
         "install.py",
         "install.ps1",
         "install.sh",
@@ -315,11 +321,18 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "template/user-guard/skills/cae-harness/SKILL.md",
         "template/user-guard/skills/cae-harness/fleet_profile.json",
         "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
+        "template/user-guard/skills/cae-harness/scripts/cloud_handoff_guard.py",
         "template/user-guard/skills/cae-writing/SKILL.md",
         "template/user-guard/skills/cae-axioms/SKILL.md",
     ]
+    present_core_paths: List[str] = []
+    optional_root_configs = {".gitignore", ".gitattributes"}
     for rel in core_paths:
         _reject_link(repo_root / rel)
+        if rel in optional_root_configs and not (repo_root / rel).is_file():
+            continue
+        present_core_paths.append(rel)
+    core_paths = present_core_paths
 
     scan_specs = (
         (repo_root / "template" / "user-guard" / "assets", {".svg", ".png"}),
@@ -333,8 +346,12 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         (repo_root / "template" / "claude", {".json"}),
         (repo_root / "template" / "claude" / "agents", {".md"}),
         (repo_root / "template" / "claude" / "router", {".py", ".json", ".ps1", ".sh"}),
+        (repo_root / "docs", {".md"}),
+        (repo_root / "docs" / "assets", {".svg", ".png"}),
         (repo_root / "template" / "_shared", {".json", ".md", ".py"}),
+        (repo_root / ".github" / "workflows", {".yml", ".yaml"}),
         (repo_root / "tests", {".py"}),
+        (repo_root / "tools" / "cloud-relay", {".py", ".sh", ".txt"}),
     )
     for extra_dir, suffixes in scan_specs:
         _reject_link(extra_dir)
@@ -344,6 +361,13 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
                     _reject_link(sub_f)
                     if sub_f.is_file():
                         core_paths.append(sub_f.relative_to(repo_root).as_posix())
+    cloud_gemini_root = repo_root / "template" / "cloud-gemini"
+    _reject_link(cloud_gemini_root)
+    if cloud_gemini_root.is_dir():
+        for cg_item in _sorted_posix_paths(cloud_gemini_root.rglob("*"), repo_root):
+            _reject_link(cg_item)
+            if cg_item.is_file() and cg_item.suffix in {".md", ".py", ".json", ".txt"}:
+                core_paths.append(cg_item.relative_to(repo_root).as_posix())
     harness_pkg = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "_harness"
     _reject_link(harness_pkg)
     if harness_pkg.is_dir():
@@ -357,10 +381,11 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         axiom_scripts_dir = axioms_root / "scripts"
         _reject_link(axiom_scripts_dir)
         if axiom_scripts_dir.is_dir():
-            axiom_gate_py = axiom_scripts_dir / "axiom_gate.py"
-            _reject_link(axiom_gate_py)
-            if axiom_gate_py.is_file():
-                core_paths.append(axiom_gate_py.relative_to(repo_root).as_posix())
+            for top_py_name in ("axiom_gate.py", "axiom_kernel.py"):
+                top_py = axiom_scripts_dir / top_py_name
+                _reject_link(top_py)
+                if top_py.is_file():
+                    core_paths.append(top_py.relative_to(repo_root).as_posix())
             axiom_pkg = axiom_scripts_dir / "_axiom_lib"
             _reject_link(axiom_pkg)
             if axiom_pkg.is_dir():
@@ -412,7 +437,7 @@ def _repo_meta(repo_root: Path) -> Dict[str, str]:
     git_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_SCRUB}
     try:
         proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            ["git", "--no-optional-locks", "rev-parse", "HEAD"],
             cwd=repo_root,
             env=git_env,
             capture_output=True,
@@ -481,45 +506,57 @@ def _repo_release_sync(repo_root: Path, plugin_version: str) -> Dict[str, Any]:
     git_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_SCRUB}
     try:
         head_p = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            ["git", "--no-optional-locks", "rev-parse", "HEAD"],
             cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
         )
         if head_p.returncode == 0 and head_p.stdout.strip():
             head_sha = head_p.stdout.strip()
             info["head_commit"] = head_sha
             desc_p = subprocess.run(
-                ["git", "describe", "--tags", "--abbrev=0"],
+                ["git", "--no-optional-locks", "describe", "--tags", "--abbrev=0"],
                 cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
             )
             if desc_p.returncode == 0 and desc_p.stdout.strip():
                 latest_tag = desc_p.stdout.strip()
                 info["latest_tag"] = latest_tag
                 lt_p = subprocess.run(
-                    ["git", "rev-parse", f"{latest_tag}^{{commit}}"],
+                    ["git", "--no-optional-locks", "rev-parse", f"{latest_tag}^{{commit}}"],
                     cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
                 )
                 if lt_p.returncode == 0:
                     info["latest_tag_commit"] = lt_p.stdout.strip()
                 cnt_p = subprocess.run(
-                    ["git", "rev-list", "--count", f"{latest_tag}..HEAD"],
+                    ["git", "--no-optional-locks", "rev-list", "--count", f"{latest_tag}..HEAD"],
                     cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
                 )
                 if cnt_p.returncode == 0 and cnt_p.stdout.strip().isdigit():
                     info["commits_since_latest_tag"] = int(cnt_p.stdout.strip())
             if expected_tag:
                 et_p = subprocess.run(
-                    ["git", "rev-parse", f"{expected_tag}^{{commit}}"],
+                    ["git", "--no-optional-locks", "rev-parse", f"{expected_tag}^{{commit}}"],
                     cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
                 )
                 if et_p.returncode == 0 and et_p.stdout.strip():
                     info["expected_tag_exists"] = True
                     info["expected_tag_matches_head"] = (et_p.stdout.strip() == head_sha)
+            st_p = subprocess.run(
+                ["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"],
+                cwd=repo_root, env=git_env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+            )
+            if st_p.returncode == 0:
+                dirty_lines = [ln.rstrip("\r\n") for ln in st_p.stdout.splitlines() if ln.strip()]
+                info["worktree_clean"] = len(dirty_lines) == 0
+                info["dirty_file_count"] = len(dirty_lines)
+                info["dirty_files"] = dirty_lines[:64]
             if (
                 (expected_tag and not info["expected_tag_matches_head"])
                 or (isinstance(info["commits_since_latest_tag"], int) and info["commits_since_latest_tag"] > 0)
+                or (info.get("expected_tag_exists") and info.get("worktree_clean") is False)
             ):
                 info["needs_release_reminder"] = True
-                if expected_tag and info["expected_tag_exists"] and not info["expected_tag_matches_head"]:
+                if expected_tag and info["expected_tag_exists"] and (
+                    not info["expected_tag_matches_head"] or info.get("worktree_clean") is False
+                ):
                     info["needs_version_bump"] = True
                     cnt = info["commits_since_latest_tag"]
                     lead_hint = f"领先 {cnt} 个提交" if isinstance(cnt, int) and cnt > 0 else "已偏离原提交"
@@ -682,32 +719,32 @@ def _load_state(path: Path, default_ttl: int = 86400) -> Dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(description="Manage fleet-evolve two-pass bootstrap state lock")
+    parser = argparse.ArgumentParser(description="Manage fleet-evolve two-pass bootstrap state lock", allow_abbrev=False)
     parser.add_argument("--repo", default=None, help="Upstream repository root (auto-detected from cwd/script if omitted)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Read current bootstrap or approval phase without modifying disk")
+    sub.add_parser("status", help="Read current bootstrap or approval phase without modifying disk", allow_abbrev=False)
 
-    p_prop = sub.add_parser("propose", help="Record candidate client-model table and pause for user sign-off")
+    p_prop = sub.add_parser("propose", help="Record candidate client-model table and pause for user sign-off", allow_abbrev=False)
     p_prop.add_argument("--session-id", required=True)
     p_prop.add_argument("--summary", required=True, help="Brief summary of proposed role/model changes requiring user approval")
     p_prop.add_argument("--ttl", type=int, default=None)
     p_prop.add_argument("--force", action="store_true", help="Overwrite even if an active Pass 1/Pass 2 reload lock or corrupt state exists")
 
-    p_app = sub.add_parser("approve", help="Record explicit user sign-off on the proposed client-model table")
+    p_app = sub.add_parser("approve", help="Record explicit user sign-off on the proposed client-model table", allow_abbrev=False)
     p_app.add_argument("--session-id", required=True)
     p_app.add_argument("--proposal-id", default="", help="Optional proposal_id binding to prevent cross-session mis-approval")
 
-    p_rec = sub.add_parser("record-pass1", help="Record Pass 1 completion awaiting Master reload")
+    p_rec = sub.add_parser("record-pass1", help="Record Pass 1 completion awaiting Master reload", allow_abbrev=False)
     p_rec.add_argument("--session-id", required=True)
     p_rec.add_argument("--target-master", required=True)
     p_rec.add_argument("--ttl", type=int, default=None)
     p_rec.add_argument("--force", action="store_true", help="Overwrite even if an active proposal, Pass 2 session lock, or corrupt state exists")
 
-    p_ver = sub.add_parser("verify-pass2", help="Validate Pass 2 re-entry from a reloaded Master session")
+    p_ver = sub.add_parser("verify-pass2", help="Validate Pass 2 re-entry from a reloaded Master session", allow_abbrev=False)
     p_ver.add_argument("--session-id", required=True)
 
-    p_clr = sub.add_parser("clear", help="Reset bootstrap state lock to IDLE (optionally recording last_verified metadata)")
+    p_clr = sub.add_parser("clear", help="Reset bootstrap state lock to IDLE (optionally recording last_verified metadata)", allow_abbrev=False)
     p_clr.add_argument("--verified", action="store_true")
     p_clr.add_argument("--session-id", default="", help="Pass 2 session id that claimed the active reload lock")
     p_clr.add_argument("--force", action="store_true", help="Allow clearing an active user approval proposal, active Pass 1/Pass 2 reload lock, or corrupt state")

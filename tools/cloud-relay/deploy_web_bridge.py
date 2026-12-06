@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+# Copyright 2026 Xinyu Li (Xinyu-Li-1997)
+# SPDX-License-Identifier: Apache-2.0
+"""User-run Windows deployment of the local Gemini MCP bridge."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import importlib.util
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROXY_PACKAGE = "@srbhptl39/mcp-superassistant-proxy"
+PROXY_VERSION = "0.1.9"
+IS_WINDOWS = os.name == "nt"
+
+
+class DeploymentError(ValueError):
+    """An unsafe deployment request or an unmet deployment precondition."""
+
+
+def load_core():
+    path = REPO_ROOT / "template/user-guard/hooks/_lib/uguard_core.py"
+    for item in (*reversed(path.parents), path):
+        info = item.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+            raise DeploymentError(f"linked safety core path: {item}")
+    spec = importlib.util.spec_from_file_location("web_deploy_uguard_core", path)
+    if spec is None or spec.loader is None:
+        raise DeploymentError("cannot load the repository safety core")
+    core = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(core)
+    return core
+
+
+def checked_path(value, core, *, directory=False, file=False):
+    path = Path(value).expanduser()
+    if not path.is_absolute() or ".." in path.parts:
+        raise DeploymentError("paths must be absolute and cannot contain parent traversal")
+    if IS_WINDOWS and (str(path).startswith("\\\\") or ":" in str(path)[2:]):
+        raise DeploymentError("network paths and alternate data streams are not accepted")
+    for item in (*reversed(path.parents), path):
+        if core.is_reparse_or_link(item):
+            raise DeploymentError(f"linked or unsafe reparse path: {item}")
+    if path.resolve() != path:
+        raise DeploymentError(f"path must use its canonical spelling: {path}")
+    if directory and not path.is_dir():
+        raise DeploymentError(f"directory does not exist: {path}")
+    if file and (not path.is_file() or path.stat().st_nlink != 1):
+        raise DeploymentError(f"independent regular file required: {path}")
+    return path
+
+
+def overlaps(left, right):
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def utc_time(value):
+    if not isinstance(value, str):
+        raise DeploymentError("process start must be an ISO 8601 timestamp with an offset")
+    try:
+        instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError) as exc:
+        raise DeploymentError("process start must be an ISO 8601 timestamp with an offset") from exc
+    if instant.tzinfo is None:
+        raise DeploymentError("process start timestamp requires a timezone offset")
+    return instant.astimezone(timezone.utc)
+
+
+def powershell_json(script):
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        check=True, capture_output=True, encoding="utf-8", errors="strict",
+    )
+    return json.loads(result.stdout)
+
+
+def listeners():
+    return powershell_json(
+        "$ErrorActionPreference = 'Stop'; "
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        "$connections = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | "
+        "Where-Object { $_.LocalPort -eq 3006 }); "
+        "$rows = @(foreach ($procId in ($connections.OwningProcess | Sort-Object -Unique)) { "
+        "$process = Get-Process -Id $procId -ErrorAction Stop; "
+        "[PSCustomObject]@{ pid = $process.Id; name = $process.ProcessName; "
+        "started_at = $process.StartTime.ToUniversalTime().ToString('o'); "
+        "addresses = @($connections | Where-Object { $_.OwningProcess -eq $procId } | "
+        "Select-Object -ExpandProperty LocalAddress) } }); "
+        "ConvertTo-Json -InputObject $rows -Depth 4 -Compress"
+    )
+
+
+def check_old_listener(rows, expected_pid, expected_start):
+    if not isinstance(rows, list):
+        raise DeploymentError("invalid listener query response")
+    if not rows:
+        return None
+    if len(rows) != 1 or expected_pid is None or expected_start is None:
+        raise DeploymentError("port 3006 requires one explicitly identified existing node process")
+    row = rows[0]
+    if (row.get("pid") != expected_pid or str(row.get("name", "")).lower() != "node"
+            or utc_time(row.get("started_at")) != utc_time(expected_start)):
+        raise DeploymentError("port 3006 process identity differs from the approved PID/start time")
+    return row
+
+
+def wsl_path(path):
+    parsed = PureWindowsPath(str(path))
+    if len(parsed.drive) != 2 or parsed.drive[1] != ":":
+        raise DeploymentError("WSL synchronization requires a local Windows drive path")
+    return "/mnt/" + parsed.drive[0].lower() + "/" + "/".join(parsed.parts[1:])
+
+
+def build_plan(args, core):
+    bridge_home = checked_path(args.bridge_home, core)
+    if bridge_home.exists() and not bridge_home.is_dir():
+        raise DeploymentError("bridge-home must be a directory")
+    workspace = checked_path(args.workspace, core, directory=True)
+    repo = checked_path(REPO_ROOT, core, directory=True)
+    if workspace == Path(workspace.anchor) or bridge_home == Path(bridge_home.anchor):
+        raise DeploymentError("filesystem roots cannot be deployment or workspace roots")
+    if overlaps(bridge_home, workspace) or overlaps(bridge_home, repo):
+        raise DeploymentError("bridge control files must be outside the workspace and source repository")
+    user_home = Path.home()
+    if bridge_home == user_home or user_home.is_relative_to(bridge_home):
+        raise DeploymentError("bridge-home cannot contain the user home directory")
+    for client_home in (user_home / name for name in (".codex", ".claude", ".gemini", ".dsh")):
+        if overlaps(bridge_home, client_home):
+            raise DeploymentError("bridge-home cannot overlap a client configuration directory")
+    for name in ("bridge-config.json", "mcp-config.json", "service.json", "package.json", "package-lock.json"):
+        candidate = checked_path(bridge_home / name, core)
+        if candidate.exists():
+            checked_path(candidate, core, file=True)
+    for name in ("state", "logs", "node_modules"):
+        candidate = checked_path(bridge_home / name, core)
+        if candidate.exists() and not candidate.is_dir():
+            raise DeploymentError(f"directory required: {candidate}")
+    checked_path(bridge_home / "node_modules" / PROXY_PACKAGE, core)
+    if (args.expected_proxy_pid is None) != (args.expected_proxy_start is None):
+        raise DeploymentError("expected PID and process start must be supplied together")
+    if args.expected_proxy_pid is not None and args.expected_proxy_pid <= 0:
+        raise DeploymentError("expected PID must be positive")
+    if args.expected_proxy_start is not None:
+        utc_time(args.expected_proxy_start)
+    check_old_listener(listeners(), args.expected_proxy_pid, args.expected_proxy_start)
+    node = shutil.which("node.exe")
+    npm = shutil.which("npm.cmd")
+    if not node or not npm:
+        raise DeploymentError("installed node.exe and npm.cmd are required")
+    npm_cli = checked_path(Path(npm).parent / "node_modules/npm/bin/npm-cli.js", core, file=True)
+    commands = [[sys.executable, "-B", "-X", "utf8", str(repo / "install.py"),
+                 "--app", "all", "--yes", "--skip-test"]]
+    if args.wsl_distribution:
+        for client in ("codex", "claude", "antigravity"):
+            commands.append(["wsl.exe", "--distribution", args.wsl_distribution,
+                             "--cd", wsl_path(repo), "--", "python3", "-B", "-X", "utf8",
+                             "install.py", "--app", client, "--yes", "--skip-test"])
+    npm_command = [node, str(npm_cli), "install", "--prefix", str(bridge_home),
+                   "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund",
+                   f"{PROXY_PACKAGE}@{PROXY_VERSION}"]
+    return {"bridge_home": str(bridge_home), "workspace": str(workspace),
+            "writable_workspace": args.writable_workspace, "sync_commands": commands,
+            "npm_command": npm_command, "node": node,
+            "expected_proxy_pid": args.expected_proxy_pid, "expected_proxy_start": args.expected_proxy_start,
+            "control_files": [str(bridge_home / name) for name in
+                              ("bridge-config.json", "mcp-config.json", "service.json")],
+            "endpoint": "http://127.0.0.1:3006/sse", "health_url": "http://127.0.0.1:3006/health"}
+
+
+def configurations(plan, core):
+    bridge_home = Path(plan["bridge_home"])
+    config_path = checked_path(bridge_home / "bridge-config.json", core)
+    previous = {}
+    if config_path.exists():
+        checked_path(config_path, core, file=True)
+        previous = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(previous, dict):
+            raise DeploymentError("existing bridge configuration must be an object")
+    session_id = previous.get("session_id") or "gemini-web-" + uuid.uuid4().hex
+    if not isinstance(session_id, str) or not session_id.strip() or session_id == "unknown_session":
+        raise DeploymentError("existing bridge session ID is invalid")
+    codex_home = Path.home() / ".codex"
+    harness = codex_home / "skills/cae-harness/scripts/cae_harness.py"
+    safety_core = codex_home / "hooks/_lib/uguard_core.py"
+    checked_path(harness, core, file=True)
+    checked_path(safety_core, core, file=True)
+    python = sys.executable
+    grounding = subprocess.list2cmdline([python, "-B", "-X", "utf8", str(harness), "check-grounding",
+                                        "--target", ".", "--strict", "--doc-hygiene"])
+    regression = subprocess.list2cmdline([python, "-B", "-X", "utf8", "-m", "unittest",
+                                         "discover", "-s", "tests", "-p", "test_*.py"])
+    config = {"harness_path": str(harness), "core_path": str(safety_core),
+              "state_dir": str(bridge_home / "state"), "caller": "codex", "session_id": session_id,
+              "engine": "codex:default", "allowed_roots": [
+                  {"path": plan["workspace"], "writable": plan["writable_workspace"]}],
+              "verification_profiles": {"grounding": grounding, "repo_full":
+                  'set "GIT_CONFIG_COUNT=0" && set "GIT_CONFIG_GLOBAL=NUL" && '
+                  'set "GIT_CONFIG_NOSYSTEM=1" && ' + regression}}
+    proxy = {"mcpServers": {"cae_bridge": {"command": python,
+             "args": ["-B", "-X", "utf8", str(REPO_ROOT / "tools/cloud-relay/cae_web_bridge.py"),
+                      "--config", str(config_path), "serve"]}}}
+    return config, proxy
+
+
+def wait_until_ready(process, plan, timeout=30):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise DeploymentError("new proxy exited before becoming ready; inspect its logs")
+        rows = listeners()
+        if rows:
+            if len(rows) != 1 or rows[0].get("pid") != process.pid:
+                raise DeploymentError("port 3006 belongs to a different process after startup")
+            row = rows[0]
+            if row.get("name", "").lower() != "node" or set(row.get("addresses", [])) != {"127.0.0.1"}:
+                raise DeploymentError("new proxy must exclusively listen on 127.0.0.1:3006")
+            try:
+                with opener.open(plan["health_url"], timeout=1) as response:
+                    if response.status == 200:
+                        return row
+            except OSError:
+                pass
+        time.sleep(0.25)
+    raise DeploymentError("new proxy did not become healthy before timeout")
+
+
+def deploy(plan, core):
+    for command in plan["sync_commands"]:
+        print(subprocess.list2cmdline(command), flush=True)
+        subprocess.run(command, cwd=REPO_ROOT, check=True)
+    bridge_home = checked_path(plan["bridge_home"], core)
+    bridge_home.mkdir(parents=True, exist_ok=True)
+    subprocess.run(plan["npm_command"], cwd=bridge_home, check=True)
+    proxy_dir = bridge_home / "node_modules" / PROXY_PACKAGE
+    package_file = checked_path(proxy_dir / "package.json", core, file=True)
+    package = json.loads(package_file.read_text(encoding="utf-8"))
+    if package.get("name") != PROXY_PACKAGE or package.get("version") != PROXY_VERSION:
+        raise DeploymentError("installed proxy package identity does not match the pinned dependency")
+    proxy_entry = checked_path(proxy_dir / "dist/index.js", core, file=True)
+    config, proxy = configurations(plan, core)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
+    for name, value in (("bridge-config.json", config), ("mcp-config.json", proxy)):
+        path = checked_path(bridge_home / name, core)
+        if path.exists():
+            checked_path(path, core, file=True)
+            core.atomic_write_bytes(bridge_home / f"{name}.{stamp}.bak", path.read_bytes(), reject_hardlink=True)
+        core.atomic_write_json(path, value, reject_hardlink=True)
+    old = check_old_listener(listeners(), plan["expected_proxy_pid"], plan["expected_proxy_start"])
+    if old is not None:
+        subprocess.run(["taskkill.exe", "/PID", str(old["pid"]), "/T", "/F"], check=True)
+    if listeners():
+        raise DeploymentError("port 3006 is still occupied after stopping the identified old service")
+    logs = bridge_home / "logs"
+    stdout_path = logs / f"proxy-{stamp}.stdout.log"
+    stderr_path = logs / f"proxy-{stamp}.stderr.log"
+    command = [plan["node"], str(proxy_entry), "--config", str(bridge_home / "mcp-config.json"),
+               "--outputTransport", "sse", "--host", "127.0.0.1", "--port", "3006",
+               "--healthEndpoint", "/health"]
+    service = {"status": "starting", "pid": None, "command": command, "cwd": str(bridge_home),
+               "endpoint": plan["endpoint"], "health_url": plan["health_url"],
+               "stdout_log": str(stdout_path), "stderr_log": str(stderr_path),
+               "proxy_package": PROXY_PACKAGE, "proxy_version": PROXY_VERSION,
+               "session_id": config["session_id"]}
+    core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
+    process = None
+    try:
+        checked_path(logs, core)
+        logs.mkdir(exist_ok=True)
+        with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr:
+            process = subprocess.Popen(command, cwd=bridge_home, stdin=subprocess.DEVNULL,
+                                       stdout=stdout, stderr=stderr,
+                                       creationflags=0x08000000)  # CREATE_NO_WINDOW
+        service["pid"] = process.pid
+        core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
+        identity = wait_until_ready(process, plan)
+    except (DeploymentError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        service.update(status="failed", error=str(exc),
+                       pid=process.pid if process is not None else None,
+                       exit_code=process.poll() if process is not None else None)
+        core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
+        raise
+    service.update(identity)
+    service.update(status="ready", verified_at=datetime.now(timezone.utc).isoformat(),
+                   stop_command=["taskkill.exe", "/PID", str(identity["pid"]), "/T", "/F"])
+    core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
+    return service
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--bridge-home", required=True)
+    parser.add_argument("--workspace", required=True)
+    parser.add_argument("--wsl-distribution")
+    parser.add_argument("--writable-workspace", action="store_true")
+    parser.add_argument("--expected-proxy-pid", type=int)
+    parser.add_argument("--expected-proxy-start")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if not IS_WINDOWS:
+            raise DeploymentError("run this deployment entry point in a normal Windows terminal")
+        core = load_core()
+        plan = build_plan(args, core)
+        result = {"dry_run": True, "plan": plan} if args.dry_run else {"ok": True, "service": deploy(plan, core)}
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (DeploymentError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

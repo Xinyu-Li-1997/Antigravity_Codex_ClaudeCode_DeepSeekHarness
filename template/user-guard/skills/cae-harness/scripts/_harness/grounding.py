@@ -70,7 +70,7 @@ _GROUNDING_CLIENT_READONLY_TOOLS = (
 _GROUNDING_REPO_SCRIPT_TOKENS = (
     'install.py', 'install.ps1', 'install.sh',
     'cae_harness.py', '$harness', '${harness}', '%harness%', '_harness',
-    'axiom_gate.py', '$axiom_gate', '${axiom_gate}', '%axiom_gate%', '_axiom_lib',
+    'axiom_gate.py', 'axiom_kernel.py', '$axiom_gate', '${axiom_gate}', '%axiom_gate%', '$axiom_kernel', '${axiom_kernel}', '%axiom_kernel%', '_axiom_lib',
     'fleet_state.py', 'ccswitch_admin.py', 'router.py',
     'handoff_gate.py', 'status_guard.py', 'reply_repeat_guard.py',
     'user_words.py', 'session_context_loader.py', 'uguard_hook.py',
@@ -318,7 +318,8 @@ def _extract_latest_changelog_section(raw_text):
 
 
 _GROUNDING_EXTRA_EXCLUDED_DIRS = frozenset({
-    '.runtime', '.superpowers', '归档', '历史探索',
+    '.runtime', '.superpowers', '.tmp.driveupload', '.tmp.drivedownload',
+    '.integration-evidence', '_gemini_handoff', '归档', '历史探索',
 })
 _GROUNDING_EXCLUDED_PREFIXES = ('archive_', 'outdated_', '归档_')
 
@@ -1383,6 +1384,24 @@ def _audit_docs_hygiene(
 
             is_heading = stripped.startswith('#')
             is_table = stripped.startswith('|') or bool(_HYGIENE_TABLE_SEP_RE.match(stripped))
+
+            # 2a. 上游配置仓专属：核对文档中 _harness/ 子模块计数声明与磁盘实际非 __init__.py 模块数一致
+            if not is_heading:
+                m_submod = re.search(r'(?:`_harness/`\s*|见上表\s*)(\d+)\s*个(?:内部)?子模块', stripped)
+                if m_submod:
+                    harness_pkg_dir = (Path(root_dir) / 'template' / 'user-guard' / 'skills' / 'cae-harness' / 'scripts' / '_harness') if root_dir else None
+                    if harness_pkg_dir is not None and harness_pkg_dir.is_dir() and rel_path != 'CHANGELOG.md':
+                        actual_submods = sum(
+                            1 for p in harness_pkg_dir.glob('*.py')
+                            if p.is_file() and p.name not in ('__init__.py', 'uguard_core.py')
+                        )
+                        decl_submods = int(m_submod.group(1))
+                        if actual_submods >= 5 and decl_submods != actual_submods:
+                            record(
+                                rel_path, line_no, 'count_structure_mismatch',
+                                f'{m_submod.group(0)} ({decl_submods} != {actual_submods})',
+                                f'文档声明 _harness/ 含 {decl_submods} 个子模块，但源码目录实际为 {actual_submods} 个非 __init__.py 子模块',
+                            )
 
             # 2. 计数声明与紧邻表格/列表行数一致性
             if not is_heading and not is_table:

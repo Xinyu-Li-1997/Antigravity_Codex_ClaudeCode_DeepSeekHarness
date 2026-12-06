@@ -393,13 +393,13 @@ def load_config(path):
     _require_pos_number(cfg.get("windows_proxy_ttl_s"), "windows_proxy_ttl_s")
     if not isinstance(cfg.get("routes"), list) or any(not isinstance(r, dict) for r in cfg["routes"]):
         raise ValueError("routes must be a list of route objects")
-    _validate_upstream_url(
+    cfg["default_upstream"] = _validate_upstream_url(
         cfg.get("default_upstream"),
         "default_upstream",
         require_https_for_remote=bool(cfg.get("default_key_from_card")),
     )
     for idx, r in enumerate(cfg["routes"]):
-        _validate_upstream_url(
+        r["upstream"] = _validate_upstream_url(
             r.get("upstream"),
             f"routes[{idx}].upstream",
             require_https_for_remote=bool(r.get("key_from_card")),
@@ -607,6 +607,7 @@ def card_key(cfg, card_name):
         try:
             con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)
             try:
+                con.execute("PRAGMA query_only = ON")
                 rows = con.execute("select settings_config from providers where app_type='claude' and name=? limit 2",
                                    (card_name,)).fetchall()
             finally:
@@ -762,10 +763,25 @@ def _scrub_log_value(val):
     return val
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _sanitize_surrogates(val):
+    if isinstance(val, str):
+        return _SURROGATE_RE.sub("\ufffd", val) if _SURROGATE_RE.search(val) else val
+    if isinstance(val, dict):
+        return {_sanitize_surrogates(k): _sanitize_surrogates(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_surrogates(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_sanitize_surrogates(v) for v in val)
+    return val
+
+
 def log_line(cfg, rec):
     expanded = os.path.expanduser(cfg["log"])
     path = os.path.abspath(expanded)
-    line = json.dumps(_scrub_log_value(rec), ensure_ascii=False) + "\n"
+    line = json.dumps(_sanitize_surrogates(_scrub_log_value(rec)), ensure_ascii=False) + "\n"
     with _log_lock:
         try:
             if ".." in Path(expanded).parts:
@@ -975,8 +991,13 @@ class Handler(BaseHTTPRequestHandler):
         self._forward_locked(body)
 
     do_PUT = do_POST
+    do_PATCH = do_POST
 
     def do_DELETE(self):
+        hdrs = getattr(self, "headers", None)
+        if hdrs and (hdrs.get("Content-Length") or hdrs.get("Transfer-Encoding")):
+            self.do_POST()
+            return
         self.forward(b"")
 
     def forward(self, body):
@@ -1034,12 +1055,17 @@ class Handler(BaseHTTPRequestHandler):
                 break
         rec["route"] = route["prefix"] if route else "default"
         headers = _merge_request_headers(end_to_end_headers(self.headers.items()))
+        is_count_tokens = rec["path"].rstrip("/").endswith("/count_tokens")
         if isinstance(data, dict):
             oc = data.get("output_config") if isinstance(data.get("output_config"), dict) else {}
             rec["effort_in"] = oc.get("effort")
             rec["thinking"] = (data.get("thinking") or {}).get("type") if isinstance(data.get("thinking"), dict) else None
-            if route:
+            if model:
                 data["model"] = model.replace("[1m]", "").replace("[1M]", "")
+            if is_count_tokens:
+                data.pop("output_config", None)
+                oc = {}
+            elif route:
                 effort = oc.get("effort")
                 if route.get("force_effort") and (
                     "effort" not in oc
@@ -1056,7 +1082,11 @@ class Handler(BaseHTTPRequestHandler):
                     oc["effort"] = mapped_effort
                     data["output_config"] = oc
             rec["effort_out"] = oc.get("effort")
-            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            try:
+                body = json.dumps(_sanitize_surrogates(data), ensure_ascii=False).encode("utf-8")
+            except (TypeError, ValueError, UnicodeError):
+                self._safe_send_error(400, "unable to serialize JSON request body")
+                return
         key_card = route.get("key_from_card") if route else cfg.get("default_key_from_card")
         u = urlsplit(upstream)
         if key_card and u.scheme.lower() != "https" and not _is_loopback_host(u.hostname or ""):
@@ -1151,11 +1181,21 @@ class Handler(BaseHTTPRequestHandler):
                 total += len(chunk)
         except Exception as e:
             rec.update(status=rec.get("status") or 502, err=type(e).__name__, err_side=side)
-            if not sent:  # 响应头已发出时不能再补写错误页，直接关闭连接避免破坏 SSE 流
+            if not sent:  # 响应头已发出时不能再补写错误页；已发出时发送 TCP RST 避免 HTTP/1.0 客户端把截断流误判为正常 EOF
                 try:
                     self._safe_send_error(502, "router upstream error")
                 except Exception:
                     pass
+            else:
+                sock = getattr(self, "connection", None)
+                if isinstance(sock, socket.socket):
+                    try:
+                        import struct as _struct
+                        _linger_fmt = "HH" if os.name == "nt" else "ii"
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, _struct.pack(_linger_fmt, 1, 0))
+                        sock.close()
+                    except OSError:
+                        pass
         finally:
             if conn is not None:
                 conn.close()

@@ -6442,13 +6442,9 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
 
 class TestWave2ToolGate(unittest.TestCase):
     def setUp(self):
-        # Windows 下仓库可能位于云同步目录（如 Google Drive `.tmp.driveupload` 会对仓内新建锁文件施加瞬态硬链接
-        # 触发 nlink>1 安全拒绝）；使用本机标准临时目录作为物理容器，同时将 TEMP/TMP/TMPDIR 与 tempfile.tempdir
-        # 指向独立子目录 sys_tmp，确保 self.outside/self.home 仍严格位于临时目录豁免区之外。
-        if os.name == "nt":
-            temp = tempfile.TemporaryDirectory(prefix="wave2-tool-gate-")
-        else:
-            temp = tempfile.TemporaryDirectory(prefix="wave2-tool-gate-", dir=REPO_ROOT)
+        # Windows 与 WSL 仓库都可能位于云同步盘，锁文件的瞬态硬链接会触发 nlink>1 安全拒绝。
+        # 物理夹具使用系统临时目录，再把测试认可的临时目录限定为 sys_tmp，保持 outside/home 在豁免区之外。
+        temp = tempfile.TemporaryDirectory(prefix="wave2-tool-gate-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.sys_tmp = self.root / "sys_tmp"
@@ -6467,11 +6463,10 @@ class TestWave2ToolGate(unittest.TestCase):
             "USER_GUARD_STATE_DIR": str(self.state), "USER_GUARD_LOGS_DIR": str(self.logs),
             "USER_GUARD_ENFORCE_TICKET_GATE": "1",
         }
-        if os.name == "nt":
-            extra_env.update(TEMP=str(self.sys_tmp), TMP=str(self.sys_tmp), TMPDIR=str(self.sys_tmp))
-            tmp_patch = unittest.mock.patch.object(tempfile, "tempdir", str(self.sys_tmp))
-            tmp_patch.start()
-            self.addCleanup(tmp_patch.stop)
+        extra_env.update(TEMP=str(self.sys_tmp), TMP=str(self.sys_tmp), TMPDIR=str(self.sys_tmp))
+        tmp_patch = unittest.mock.patch.object(tempfile, "tempdir", str(self.sys_tmp))
+        tmp_patch.start()
+        self.addCleanup(tmp_patch.stop)
         env = unittest.mock.patch.dict(os.environ, _scrub_host_env(**extra_env), clear=True)
         env.start()
         self.addCleanup(env.stop)

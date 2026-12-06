@@ -41,44 +41,44 @@
   <!-- Top DAG Arcs above Row 1 (y=80..126) — Strictly Acyclic Left-to-Right -->
   <path class="link-blue" d="M 192 126 L 192 94 L 896 94 L 896 124"/>
   <path class="link-blue" d="M 192 94 L 1248 94 L 1248 124"/>
-  <text x="480" y="88" class="tag-blue">严格单向无环 DAG：frozen (第一层、层 1.5) → evolving (层 2M、第二层)</text>
-  <text x="884" y="114" text-anchor="end" class="small">前置输入：第一层 + 层 1.5 + 2A·D1–D2（D1–D3 不依赖 2M）</text>
+  <text x="480" y="88" class="tag-blue">正交单向无环 DAG：frozen (第 0 层、第 1 层) → evolving (第 2M 层 | 第 2E 层)</text>
+  <text x="884" y="114" text-anchor="end" class="small">前置输入：第 0 层 + 第 1 层连续数学签名（第 2E 层按需挂载）</text>
 
   <!-- Row 1: Four-Layer Clause-Level Acyclic DAG (y=126..274) -->
   <g>
     <rect x="32" y="126" width="320" height="148" rx="14" fill="#eaf2ff" stroke="#8fb3e8" stroke-width="1.5"/>
-    <text x="50" y="156" class="subhead">第一层：逻辑与认识论（frozen）</text>
-    <text x="50" y="178" class="small">layer1-logic-epistemology.md</text>
-    <text x="50" y="204" class="body">多类经典逻辑与命名假设模式 P1–P5，</text>
-    <text x="50" y="228" class="body">条件推论有效性，零学科特例；</text>
-    <text x="50" y="252" class="body">--profile core 底座（按需辅 2B/2C）。</text>
+    <text x="50" y="156" class="subhead">第 0 层：相继式元内核（frozen）</text>
+    <text x="50" y="178" class="small">layer0-sequent-kernel.md</text>
+    <text x="50" y="204" class="body">显式自由变元语境与精化定义域守卫，</text>
+    <text x="50" y="228" class="body">保守定义 ∃! 义务与端口全等复合，</text>
+    <text x="50" y="252" class="body">前提赤字守恒清算（零经验博弈假设）。</text>
   </g>
   <path class="link" d="M 352 200 L 382 200"/>
   <g>
     <rect x="384" y="126" width="320" height="148" rx="14" fill="#f3efff" stroke="#b8a7dc" stroke-width="1.5"/>
-    <text x="402" y="156" class="subhead">层 1.5：数学与计算（frozen）</text>
-    <text x="402" y="178" class="small">layer1_5-math-computation.md</text>
-    <text x="402" y="204" class="body">仅承接第一层逻辑条款，</text>
-    <text x="402" y="228" class="body">测度化归、弱解间断与四原型，</text>
-    <text x="402" y="252" class="body">零物理前提，向力学提供载体。</text>
+    <text x="402" y="156" class="subhead">第 1 层：数学与计算签名（frozen）</text>
+    <text x="402" y="178" class="small">layer1-math-computation.md</text>
+    <text x="402" y="204" class="body">仅承接第 0 层相继式内核，</text>
+    <text x="402" y="228" class="body">测度化归、一致极限与子水平集窄签名，</text>
+    <text x="402" y="252" class="body">零物理偷渡词，零人工原型抽屉。</text>
   </g>
   <path class="link" d="M 704 200 L 734 200"/>
   <g>
     <rect x="736" y="126" width="320" height="148" rx="14" fill="#fff8e9" stroke="#d7b265" stroke-width="1.5"/>
-    <text x="754" y="156" class="subhead">层 2M：理性力学（evolving）</text>
+    <text x="754" y="156" class="subhead">第 2M 层：理性力学签名（evolving）</text>
     <text x="754" y="178" class="small">layer2m-rational-mechanics.md</text>
-    <text x="754" y="204" class="body">承接层 1/1.5 与 2A·D1–D2，</text>
+    <text x="754" y="204" class="body">承接第 0/1 层连续数学签名，</text>
     <text x="754" y="228" class="body">正测度收支、惯性对称群与</text>
-    <text x="754" y="252" class="body">凹熵耗散正交，零离散前提。</text>
+    <text x="754" y="252" class="body">凹势与抛物耗散算子，剥离无黏熵跳跃。</text>
   </g>
   <path class="link-dash" d="M 1056 200 L 1086 200"/>
   <g>
     <rect x="1088" y="126" width="320" height="148" rx="14" fill="#fff8e9" stroke="#d7b265" stroke-width="1.5"/>
-    <text x="1106" y="156" class="subhead">第二层：领域与反身（evolving）</text>
-    <text x="1106" y="178" class="small">layer2-domain-audit.md</text>
-    <text x="1106" y="204" class="body">2A 经验物理（连续介质按需挂 2M）；</text>
-    <text x="1106" y="228" class="body">2B 书面评议与 2C 反身生态</text>
-    <text x="1106" y="252" class="body">跨档通用；引用见溯源分册。</text>
+    <text x="1106" y="156" class="subhead">第 2E 层：观测与反身（evolving）</text>
+    <text x="1106" y="178" class="small">layer2e-epistemology-reflexive.md</text>
+    <text x="1106" y="204" class="body">按需挂载 P1–P5 观测中介与确认归因；</text>
+    <text x="1106" y="228" class="body">多命题载体隔离、全成本强基线对比与</text>
+    <text x="1106" y="252" class="body">同源混合纤维不可分定理。</text>
   </g>
 
   <!-- Clean Gutter 1 (y=274..326): Zero-Crossing Routing from Layer 1 -> core (Left) and Layers 1.5/2M/2 -> cae (Right) -->

@@ -154,6 +154,7 @@ class TestV31ArchInvariantsOffline(unittest.TestCase):
             "catalog",
             "drivers",
             "worktree",
+            "observability",
             "engines",
             "upstream_audit",
             "grounding",
@@ -6143,22 +6144,22 @@ class TestV31CodexR5R6HarnessHardeningOffline(unittest.TestCase):
         em_svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40em" height="20em"><rect width="10" height="10"/></svg>'
         self.assertEqual(HARNESS_UPSTREAM_AUDIT.audit_svg_geometry("docs/em.svg", em_svg), [])
 
-    def test_ccswitch_schema30_baseline_and_schema31_alert(self) -> None:
-        """实库核验 CC Switch v4.0.46 schema 30 放行，超基线 schema 31 必触发 review_ccswitch_schema 告警。"""
+    def test_ccswitch_schema31_baseline_and_schema32_alert(self) -> None:
+        """实库核验 CC Switch v4.0.48 schema 31（含 enabled_qoder）放行，超基线 schema 32 必触发 review_ccswitch_schema 告警。"""
         import sqlite3
         from contextlib import closing
 
-        admin = _load_module("ccswitch_admin_v31_s30", REPO_ROOT / "template/claude/router/ccswitch_admin.py")
-        self.assertEqual(admin.TESTED_MAX_SCHEMA, 30)
+        admin = _load_module("ccswitch_admin_v31_s31", REPO_ROOT / "template/claude/router/ccswitch_admin.py")
+        self.assertEqual(admin.TESTED_MAX_SCHEMA, 31)
 
-        for ver, expect_alert in ((30, False), (31, True)):
+        for ver, expect_alert in ((31, False), (32, True)):
             sbx = self.root / f"ccswitch_s{ver}"
             db_path = sbx / ".cc-switch" / "cc-switch.db"
             db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(db_path)) as con:
                 con.execute("CREATE TABLE providers (id TEXT PRIMARY KEY, app_type TEXT, name TEXT, settings_config TEXT, is_current INTEGER DEFAULT 0)")
                 con.execute("CREATE TABLE prompts (id TEXT PRIMARY KEY, app_type TEXT, name TEXT, enabled INTEGER DEFAULT 0)")
-                con.execute("CREATE TABLE skills (id TEXT PRIMARY KEY, name TEXT, enabled_claude INTEGER DEFAULT 0, enabled_codex INTEGER DEFAULT 0)")
+                con.execute("CREATE TABLE skills (id TEXT PRIMARY KEY, name TEXT, enabled_claude INTEGER DEFAULT 0, enabled_codex INTEGER DEFAULT 0, enabled_qoder INTEGER DEFAULT 0)")
                 con.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)")
                 con.execute(f"PRAGMA user_version={ver}")
                 con.commit()

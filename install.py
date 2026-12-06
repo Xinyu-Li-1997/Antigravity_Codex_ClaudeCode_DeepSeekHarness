@@ -1021,6 +1021,7 @@ def _decode_wsl_reg_output(raw: bytes, reg_exe: str, reg_cwd: Optional[str]) -> 
             cp_proc = subprocess.run(
                 [reg_exe, "query", r"HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage", "/v", value_name],
                 cwd=reg_cwd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=5,
             )
@@ -1049,6 +1050,7 @@ def _find_wsl_windows_codex_package() -> Tuple[Optional[str], Optional[str]]:
         proc = subprocess.run(
             [reg_exe, "query", key_path, "/s", "/v", "PackageRootFolder"],
             cwd=reg_cwd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
         )
@@ -1072,6 +1074,7 @@ def _find_wsl_windows_codex_package() -> Tuple[Optional[str], Optional[str]]:
         for _, win_loc in sorted(locations, reverse=True):
             converted = subprocess.run(
                 [wslpath, "-u", win_loc],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1102,6 +1105,7 @@ def _probe_wsl_windows_profile_dir() -> Optional[Path]:
         profile = subprocess.run(
             [cmd_exe, "/d", "/u", "/c", "set", "USERPROFILE"],
             cwd=str(Path(cmd_exe).parent),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-16-le",
@@ -1118,6 +1122,7 @@ def _probe_wsl_windows_profile_dir() -> Optional[Path]:
             return None
         converted = subprocess.run(
             [wslpath, "-u", win_profile],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1134,7 +1139,7 @@ def _probe_wsl_windows_profile_dir() -> Optional[Path]:
 
 def _wsl_distro_list(wsl: str, *options: str) -> Optional[List[str]]:
     try:
-        result = subprocess.run([wsl, "--list", *options, "--quiet"], capture_output=True, timeout=5)
+        result = subprocess.run([wsl, "--list", *options, "--quiet"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
         if result.returncode != 0:
             return None
         # 不同版本的 wsl.exe 重定向输出可能是 UTF-16 或 UTF-8。
@@ -1199,6 +1204,7 @@ def _probe_windows_wsl() -> Dict[str, Any]:
         try:
             probe = subprocess.run(
                 [wsl, "--distribution", distro, "--exec", "/bin/sh", "-c", script],
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
             )
             if probe.returncode != 0:
@@ -1269,7 +1275,7 @@ def _probe_dsh_hook_capability(dsh_bin: Optional[str]) -> Dict[str, Any]:
         )
         proc = subprocess.run(
             cmd,
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3,
         )
         help_txt = proc.stdout or ""
         rc = getattr(proc, "returncode", 0)
@@ -1328,6 +1334,7 @@ def _probe_client_capabilities(
     *,
     is_sandbox_run: bool,
     active_clients: Dict[str, bool],
+    desktop_versions: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool]:
     """四客户端四值只读协议能力探针矩阵（仅探测与输出演进信号，不自动修改任何主体代码）。"""
     baselines_cfg = fleet_profile.get("client_capability_baselines")
@@ -1351,6 +1358,8 @@ def _probe_client_capabilities(
         binary = det.get("native_binary")
         cli_ver = cli_versions.get(client_name)
         tested_ver = base.get("tested_cli_version")
+        desktop_ver = (desktop_versions or {}).get(client_name)
+        tested_desktop_ver = base.get("tested_desktop_version")
         watch_signals = [str(s) for s in (base.get("probe_watch_signals") or ()) if isinstance(s, str) and s]
         deferred_map = base.get("deferred_or_excluded_capabilities") if isinstance(base.get("deferred_or_excluded_capabilities"), dict) else {}
         adapted_modes = [str(m) for m in (base.get("adapted_native_modes") or ()) if isinstance(m, str) and m]
@@ -1416,7 +1425,11 @@ def _probe_client_capabilities(
 
         ver_cur = _parse_semver_tuple(cli_ver)
         ver_base = _parse_semver_tuple(tested_ver)
-        major_bump = bool(ver_cur and ver_base and ver_cur[0] > ver_base[0])
+        dver_cur = _parse_semver_tuple(desktop_ver)
+        dver_base = _parse_semver_tuple(tested_desktop_ver)
+        cli_major_bump = bool(ver_cur and ver_base and ver_cur[0] > ver_base[0])
+        desktop_major_bump = bool(dver_cur and dver_base and dver_cur[0] > dver_base[0])
+        major_bump = cli_major_bump or desktop_major_bump
 
         missing_doc_modes: List[str] = []
         if mode_guide_text and adapted_modes:
@@ -1426,7 +1439,7 @@ def _probe_client_capabilities(
 
         if new_actionable_signals or major_bump:
             drift_state = "drift_needs_adapter"
-        elif tolerated_signals or (ver_cur and ver_base and ver_cur > ver_base):
+        elif tolerated_signals or (ver_cur and ver_base and ver_cur > ver_base) or (dver_cur and dver_base and dver_cur > dver_base):
             drift_state = "drift_tolerated"
         else:
             drift_state = "aligned"
@@ -1436,6 +1449,8 @@ def _probe_client_capabilities(
             "probe_status": probe_status,
             "cli_version": cli_ver,
             "tested_cli_version": tested_ver,
+            "desktop_version": desktop_ver,
+            "tested_desktop_version": tested_desktop_ver,
             "major_version_jump": major_bump,
             "hook_protocol": det.get("hook_protocol") if client_name == "dsh" else base.get("hook_protocol"),
             "drift_state": drift_state,
@@ -1689,6 +1704,7 @@ def _is_working_python_cmd(executable: str, launcher_args: List[str]) -> bool:
         proc = subprocess.run(
             [executable, *launcher_args, *HOOK_PYTHON_FLAGS,
              "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
         )
@@ -2127,8 +2143,10 @@ def mirror_sync_plugin(
         target_plugin_dir.mkdir(parents=True, exist_ok=True)
         for source, change in pending_updates:
             _atomic_write(change)
-            if change.original is None:
-                change.path.chmod(stat.S_IMODE(source.stat().st_mode))
+            src_mode = stat.S_IMODE(source.stat().st_mode)
+            if change.original is None or (source.suffix in {".sh", ".py"} and (src_mode & 0o111)):
+                with contextlib.suppress(OSError):
+                    change.path.chmod(src_mode)
 
     if not target_plugin_dir.exists():
         return
@@ -2319,7 +2337,7 @@ def _plan_agy_model(
     if agy_bin:
         try:
             proc = subprocess.run(
-                [agy_bin, "models"], capture_output=True, text=True, encoding="utf-8",
+                [agy_bin, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=6,
             )
             if proc.returncode == 0:
@@ -2489,7 +2507,7 @@ def _apply_codex_frontier_max(
     else:
         visible = [model for model in models if model.get("visibility") != "hide"] or models
         if cur_effort and not overwrite:
-            visible = [model for model in visible if cur_effort in _model_efforts(model)]
+            visible = [model for model in visible if cur_effort in _model_all_supported_efforts(model)]
         cx_rules = _load_fleet_profile(repo_root).get("client_catalog_rules", {}).get("codex", {})
         workhorse_families = [str(fam).lower() for fam in (cx_rules.get("workhorse_families") or ())]
         selected = next(
@@ -2537,6 +2555,14 @@ def _model_window(model: Dict[str, Any]) -> Optional[int]:
         if type(value) is int and value > 0:
             return value
     return None
+
+
+def _model_all_supported_efforts(model: Dict[str, Any]) -> List[str]:
+    levels = model.get("supported_reasoning_levels") or model.get("supported_efforts") or []
+    if not isinstance(levels, list):
+        return []
+    return [effort for level in levels for effort in [level.get("effort") if isinstance(level, dict) else level]
+            if effort in EFFORT_ORDER]
 
 
 def _model_efforts(model: Dict[str, Any]) -> List[str]:
@@ -3282,6 +3308,14 @@ def _sync_codex_hooks(
             scripts_updated.append(f"_lib/{lib_name}")
             if not dry_run:
                 _atomic_write(FileChange(dst_lib, original, src_bytes))
+        if dst_lib_dir.is_dir():
+            for existing_lib in sorted(dst_lib_dir.glob("*.py")):
+                if existing_lib.name not in HOOK_LIB_FILES:
+                    _validate_path(existing_lib, directory=False)
+                    if dry_run:
+                        print(f"[Dry-Run CLEAN] 将清理 Codex 废弃共享库文件 {existing_lib}")
+                    else:
+                        existing_lib.unlink()
 
     if scripts_updated:
         action = "将同步" if dry_run else "已同步"
@@ -3291,6 +3325,8 @@ def _sync_codex_hooks(
     # 安全提交序：1) 先写入新钩子与 _lib -> 2) 提交 hooks.json 注册表 -> 3) 注册表成功后落盘 policy.json -> 4) 清理缓存与废弃锁文件
     if plan.change is None:
         print("[*] Codex 钩子注册表已是最新状态，保留现有文件字节。")
+        if scripts_updated and not dry_run:
+            print("[!] 已更新 Codex 钩子脚本内容；若本机已启用 [hooks.state] 信任哈希，请在 Codex 终端执行 /hooks 复核。")
     elif dry_run:
         print(f"[Dry-Run] 将合并 Codex 钩子注册表 {hooks_path}（交接模式 {mode}，压缩次数阈值 {compact_limit}）")
     else:
@@ -3641,6 +3677,14 @@ def _sync_claude_hooks(
             original, content = _read_optional_bytes(target_lib), src_lib.read_bytes()
             if original != content:
                 _apply_file_change(FileChange(target_lib, original, content), dry_run)
+        if dst_lib_dir.is_dir():
+            for existing_lib in sorted(dst_lib_dir.glob("*.py")):
+                if existing_lib.name not in HOOK_LIB_FILES:
+                    _validate_path(existing_lib, directory=False)
+                    if dry_run:
+                        print(f"[Dry-Run CLEAN] 将清理 Claude 废弃共享库文件 {existing_lib}")
+                    else:
+                        existing_lib.unlink()
     # 阶段 2：先提交 settings.json 注册表，成功后再落盘 handoff/policy.json（避免注册表写入失败留下混合状态或断链）
     _apply_file_change(plan.change, dry_run)
     policy_change = _handoff_policy_file_change(hooks_dir / "state" / "handoff", plan.mode, plan.compact_limit)
@@ -3945,11 +3989,14 @@ _AUDIT_ZERO_DISK_WRITE: contextvars.ContextVar[bool] = contextvars.ContextVar("_
 
 @contextlib.contextmanager
 def _zero_disk_write_audit_scope() -> Iterator[None]:
-    """在 --audit-upgrade 体检期间开启严格零磁盘写入域，禁止为 CC-Switch 创建临时目录。"""
+    """在 --audit-upgrade 体检期间开启严格零磁盘写入域，禁止创建临时目录与字节码缓存。"""
     token = _AUDIT_ZERO_DISK_WRITE.set(True)
+    prev_bc = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         yield
     finally:
+        sys.dont_write_bytecode = prev_bc
         _AUDIT_ZERO_DISK_WRITE.reset(token)
 
 
@@ -3977,7 +4024,7 @@ def _audit_cli(info: Dict[str, Any]) -> Dict[str, Any]:
                 if os.name == "nt" and str(binary).lower().endswith((".cmd", ".bat"))
                 else [binary, "--version"]
             )
-            options = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3)
+            options = dict(stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3)
             if "cc-switch" in str(binary).lower():
                 isolated_home = tempfile.mkdtemp(prefix="cc-switch-audit-")
                 isolated_env = dict(os.environ)
@@ -4006,6 +4053,10 @@ def _audit_cli(info: Dict[str, Any]) -> Dict[str, Any]:
                             except OSError:
                                 proc_handle.kill()
                         else:
+                            subprocess.run(
+                                ["taskkill", "/F", "/T", "/PID", str(proc_handle.pid)],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
+                            )
                             proc_handle.kill()
                         try:
                             proc_handle.communicate(timeout=2)
@@ -4071,7 +4122,7 @@ def _audit_host_toolchain(*, is_sandbox_run: bool, detection: Dict[str, Any]) ->
     if git_bin:
         try:
             proc = subprocess.run(
-                [git_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2,
+                [git_bin, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2,
             )
             match = re.search(r"\b\d+(?:\.\d+){1,3}(?:\.[A-Za-z0-9_-]+)*\b", proc.stdout or "")
             if proc.returncode == 0 and match:
@@ -4360,6 +4411,22 @@ def _audit_codex_hook_trust(
             if _norm_state_path(raw_path) in expected_paths:
                 trusted_slots.add((ev_name.lower(), int(g_str), int(h_str)))
 
+    all_defined_slots: Set[Tuple[str, int, int]] = set()
+    hooks_inventory_valid = (not os.path.lexists(codex_hooks_path)) or isinstance(hooks_map, dict)
+    if codex_hooks_path.is_file() and isinstance(hooks_map, dict):
+        for event, groups in hooks_map.items():
+            if not isinstance(event, str) or not isinstance(groups, list):
+                continue
+            event_snake = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+            for g_idx, group in enumerate(groups):
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                    for h_idx in range(len(group["hooks"])):
+                        all_defined_slots.add((event_snake, g_idx, h_idx))
+    orphan_entries = sorted(
+        f"<codex>/hooks.json:{ev}:{g_idx}:{h_idx}"
+        for ev, g_idx, h_idx in trusted_slots
+        if hooks_inventory_valid and (ev, g_idx, h_idx) not in all_defined_slots
+    )
     missing_entries = [
         f"<codex>/hooks.json:{ev}:{g_idx}:{h_idx}"
         for ev, g_idx, h_idx in managed_slots
@@ -4383,6 +4450,7 @@ def _audit_codex_hook_trust(
         "managed_count": managed_count,
         "trusted_count": trusted_count,
         "missing_entries": missing_entries,
+        "orphan_entries": orphan_entries,
         "state_table_present": state_table_present,
     }
 
@@ -4625,6 +4693,14 @@ def _audit_codex_client(
         ctx.errors[str(config_path)] = type(exc).__name__
         config = {}
     cx.update({key: config.get(key) for key in ("model", "model_reasoning_effort", "model_context_window")})
+    desktop_cfg = config.get("desktop") if isinstance(config.get("desktop"), dict) else {}
+    import_types = desktop_cfg.get("external-agent-import-sync-item-types") if isinstance(desktop_cfg.get("external-agent-import-sync-item-types"), dict) else {}
+    hooks_import_val = import_types.get("HOOKS")
+    cx["desktop_import_sync_warning"] = (
+        "Codex Desktop 开启了外部代理钩子导入（external-agent-import-sync-enabled=true 且 HOOKS 非 false/original），可能混入其他客户端钩子"
+        if desktop_cfg.get("external-agent-import-sync-enabled") is True and hooks_import_val not in (False, "false", "original", None)
+        else None
+    )
     cx_models = ctx.read_json(codex_root / "models_cache.json", allow_hardlinks=True).get("models", [])
     cx_models = [item for item in cx_models if isinstance(item, dict) and isinstance(item.get("slug"), str)] if isinstance(cx_models, list) else []
 
@@ -4662,7 +4738,11 @@ def _audit_codex_client(
         if cx["declared_max_context_window"] is not None and cx["model_context_window"] != cx["declared_max_context_window"]:
             reasons.append("声明上下文窗口未对齐")
         best_effort = max(cx["supported_efforts"], key=EFFORT_ORDER.index, default=None)
-        if best_effort is None or cx["model_reasoning_effort"] != best_effort:
+        all_supported_efforts = _model_all_supported_efforts(latest or {})
+        allowed_top_efforts = {best_effort} if best_effort is not None else set()
+        if "ultra" in all_supported_efforts:
+            allowed_top_efforts.add("ultra")
+        if not allowed_top_efforts or cx["model_reasoning_effort"] not in allowed_top_efforts:
             reasons.append("思考强度未对齐目录中的最高单模型挡位")
     cx.update(
         model_aligned=not reasons,
@@ -4721,6 +4801,7 @@ def _audit_codex_client(
         codex_version=cx.get("version"), is_sandbox_run=ctx.is_sandbox_run,
         hooks_aligned=cx["hooks_aligned"],
     )
+    cx["orphan_hook_state_slots"] = list(cx["hooks_trust"].get("orphan_entries") or ())
     cx["package_isolation_warning"] = _audit_codex_package_isolation(cx.get("native_binary"), ctx.home)
     return cx, cx_models, latest
 
@@ -4886,9 +4967,13 @@ def _audit_ccswitch_and_router(
         else fallback_port
     )
     router_cfg_path = claude_root / "router/router.json"
+    listen_host = "127.0.0.1"
     if router_cfg_path.is_file():
         custom_router_cfg = ctx.read_json(router_cfg_path)
         if isinstance(custom_router_cfg, dict):
+            custom_listen = custom_router_cfg.get("listen")
+            if isinstance(custom_listen, str) and custom_listen.strip():
+                listen_host = custom_listen.strip()
             custom_port = custom_router_cfg.get("port")
             if isinstance(custom_port, int) and not isinstance(custom_port, bool) and 1 <= custom_port <= 65535:
                 port = custom_port
@@ -4906,12 +4991,12 @@ def _audit_ccswitch_and_router(
             admin = _load_ccswitch_admin(ctx.repo_root)
             cc_tested_max_schema = getattr(admin, "TESTED_MAX_SCHEMA", None)
             probe_port = port if (cl_active and settings_uses_router) else None
-            cc.update(admin.inspect_status(ccswitch_db, settings_path, router_port=probe_port))
+            cc.update(admin.inspect_status(ccswitch_db, settings_path, router_port=probe_port, router_host=listen_host))
             current_card = cc.get("current_claude_card")
             card_uses_router = _url_points_to_local_router((current_card or {}).get("base_url"), port) if isinstance(current_card, dict) else False
             uses_local_router = card_uses_router if isinstance(current_card, dict) else settings_uses_router
             if cl_active and uses_local_router and probe_port is None:
-                cc.update(admin.inspect_status(ccswitch_db, settings_path, router_port=port))
+                cc.update(admin.inspect_status(ccswitch_db, settings_path, router_port=port, router_host=listen_host))
             elif not uses_local_router:
                 cc.pop("router_health", None)
         except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
@@ -5295,6 +5380,12 @@ def audit_upgrade_status(
             repo_root,
             is_sandbox_run=is_sandbox_run,
             active_clients=active,
+            desktop_versions={
+                "antigravity": ag.get("desktop_version"),
+                "codex": cx.get("desktop_version"),
+                "claude": cl.get("desktop_version"),
+                "dsh": dsh.get("desktop_version"),
+            },
         )
         actions, active_errors = _collect_recommended_actions(
             ctx,
@@ -5780,14 +5871,17 @@ def build_install_plan(
             raise ValueError(f"反重力 Zotero 配置文件与 Codex 目标目录冲突: {mcp_path}")
         agy_zotero_change = _plan_user_zotero(agy_config_root, zotero_exe)
 
-    py_cmd = None
-    if target_plugin_dir is not None or (codex_root is not None and not args.no_codex_hooks) or (claude_root is not None and not args.no_claude_hooks):
-        py_cmd = detect_hook_python_command(antigravity=target_plugin_dir is not None)
+    agy_py_cmd = detect_hook_python_command(antigravity=True) if target_plugin_dir is not None else None
+    py_cmd = (
+        detect_hook_python_command(antigravity=False)
+        if ((codex_root is not None and not args.no_codex_hooks) or (claude_root is not None and not args.no_claude_hooks))
+        else agy_py_cmd
+    )
 
     install_notices: List[str] = []
     agy_plan: Optional[AntigravitySyncPlan] = None
     if target_plugin_dir is not None:
-        agy_hooks = _agy_hooks_bytes((template_dir / "hooks.json").read_bytes(), py_cmd or "")
+        agy_hooks = _agy_hooks_bytes((template_dir / "hooks.json").read_bytes(), agy_py_cmd or "")
         raw_agy_rules = _decode_utf8(
             template_dir / "rules" / "AGENTS.md",
             (template_dir / "rules" / "AGENTS.md").read_bytes(),
@@ -5894,6 +5988,854 @@ def build_install_plan(
     )
 
 
+# 九、双环境扩展：精确卸载 (--uninstall)、云端技能单源导出 (--export-cloud-skills) 与交接包核验合入 (--verify-handoff / --apply-handoff)
+
+CLOUD_GEMINI_SKILL_NAMES: Tuple[str, ...] = (
+    "cae-axioms",
+    "cae-harness",
+    "cae-writing",
+    "fleet-evolve",
+    "cfd-sciml-research-dossier",
+)
+
+
+def _has_managed_rules_signature(normalized_text: str) -> bool:
+    """确认规则文件确实包含受管 R0-R9 标准头段签名，防止误删恰巧含有同名章节标题的用户手写规则文件。"""
+    return bool(
+        re.search(r"(?m)^-\s+\*\*R0\.", normalized_text)
+        and re.search(r"(?m)^-\s+\*\*R5\.", normalized_text)
+    )
+
+
+def _uninstall_global_rules(rules_path: Path, label: str, dry_run: bool) -> bool:
+    """精确剥离受管 R0-R11 标准头段，完整还原用户自定义规则尾段（保留原文件 BOM 与换行符，非受管手写文件原样保留）。"""
+    _validate_path(rules_path, directory=False)
+    original = _read_optional_bytes(rules_path)
+    if original is None:
+        return False
+    raw_text = _decode_utf8(rules_path, original)
+    eol = "\r\n" if "\r\n" in raw_text else "\n"
+    existing = raw_text.replace("\r\n", "\n")
+    analysis = _inspect_rules_sections(existing)
+    if not (analysis.standard_env_seen and _has_managed_rules_signature(existing)):
+        print(f"[*] {label} 规则文件 {rules_path} 未包含受管标准头段，保持原样。")
+        return False
+    tail = existing[analysis.tail_start :].strip() if analysis.tail_start is not None else ""
+    if tail.startswith(_PRESERVED_CUSTOM_RULES_HEADING):
+        tail = tail[len(_PRESERVED_CUSTOM_RULES_HEADING) :].lstrip("\r\n").strip()
+    if not tail:
+        if dry_run:
+            print(f"[Dry-Run UNINSTALL] 将移除纯受管规则文件: {rules_path}")
+        else:
+            rules_path.unlink()
+            print(f"[-] 已移除纯受管规则文件: {rules_path}")
+        return True
+    restored = (tail + "\n").replace("\n", eol)
+    if dry_run:
+        print(f"[Dry-Run UNINSTALL] 将剥离 {rules_path} 受管头段并保留自定义规则尾段")
+    else:
+        content = (UTF8_BOM if original.startswith(UTF8_BOM) else b"") + restored.encode("utf-8")
+        _atomic_write(FileChange(rules_path, original, content))
+        print(f"[-] 已剥离 {label} 受管头段并完整还原自定义规则: {rules_path}")
+    return True
+
+
+def _remove_validated_dir_tree(target_dir: Path, label: str, dry_run: bool) -> bool:
+    if not os.path.lexists(target_dir):
+        return False
+    _validate_path(target_dir, directory=True)
+    _validate_tree_links(target_dir)
+    if dry_run:
+        print(f"[Dry-Run UNINSTALL] 将移除 {label}: {target_dir}")
+        return True
+    for walk_root, dir_names, file_names in os.walk(target_dir, topdown=False, followlinks=False):
+        w_root = Path(walk_root)
+        for fn in file_names:
+            with contextlib.suppress(OSError):
+                os.chmod(w_root / fn, stat.S_IWRITE | stat.S_IREAD)
+        for dn in dir_names:
+            with contextlib.suppress(OSError):
+                os.chmod(w_root / dn, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    with contextlib.suppress(OSError):
+        os.chmod(target_dir, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    shutil.rmtree(target_dir)
+    print(f"[-] 已移除 {label}: {target_dir}")
+    return True
+
+
+def _hook_cmd_references_managed_script(hook_obj: Dict[str, Any], hooks_dir: Path, managed_names: Set[str]) -> bool:
+    """即使宿主 Python 解释器路径已迁移（如旧虚拟环境），只要钩子命令明确执行 <client_root>/hooks/ 下的受管脚本即识别为受管钩子。"""
+    cmd = str(hook_obj.get("command") or "").strip()
+    if not cmd:
+        return False
+    norm_hooks_dir = str(hooks_dir.resolve()).replace("\\", "/").rstrip("/").lower()
+    norm_cmd = cmd.replace("\\", "/")
+    for sname in managed_names:
+        target_suffix = f"{norm_hooks_dir}/{sname}".lower()
+        if target_suffix in norm_cmd.lower():
+            return True
+    return False
+
+
+def _uninstall_codex_hooks_and_scripts(codex_root: Path, dry_run: bool) -> None:
+    hooks_path = codex_root / "hooks.json"
+    hooks_dir = codex_root / "hooks"
+    managed_script_set = set(_codex_hook_script_names()) | set(CLAUDE_RETIRED_SCRIPTS)
+    _validate_path(hooks_path, directory=False)
+    raw_hooks = _read_optional_bytes(hooks_path)
+    remaining_custom_cmds: List[str] = []
+    if raw_hooks is not None:
+        doc = _read_json_object(hooks_path, raw_hooks)
+        events = doc.get("hooks")
+        if isinstance(events, dict):
+            candidates = _hook_python_candidates()
+            changed = False
+            for event in list(events.keys()):
+                groups = events.get(event)
+                if not isinstance(groups, list):
+                    continue
+                new_groups = []
+                for grp in groups:
+                    if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
+                        new_groups.append(grp)
+                        continue
+                    kept = []
+                    for h in grp["hooks"]:
+                        m = _codex_managed_hook(h, codex_root, candidates) if isinstance(h, dict) else None
+                        is_managed = (
+                            (m is not None and m.kind != "custom")
+                            or (isinstance(h, dict) and _hook_cmd_references_managed_script(h, hooks_dir, managed_script_set))
+                        )
+                        if is_managed:
+                            changed = True
+                        else:
+                            kept.append(h)
+                            if isinstance(h, dict) and h.get("command"):
+                                remaining_custom_cmds.append(str(h["command"]))
+                    if kept:
+                        new_groups.append({**grp, "hooks": kept})
+                    elif not grp["hooks"]:
+                        new_groups.append(grp)
+                    else:
+                        changed = True
+                if new_groups:
+                    events[event] = new_groups
+                else:
+                    events.pop(event, None)
+                    changed = True
+            if changed:
+                if not events and set(doc.keys()) <= {"hooks"}:
+                    if dry_run:
+                        print(f"[Dry-Run UNINSTALL] 将移除已无自定义条目的 {hooks_path}")
+                    else:
+                        hooks_path.unlink()
+                        print(f"[-] 已移除空的 Codex 钩子注册表: {hooks_path}")
+                else:
+                    content = _preserve_text_format(_json_bytes(doc), raw_hooks)
+                    _apply_file_change(FileChange(hooks_path, raw_hooks, content), dry_run)
+                    if not dry_run:
+                        print(f"[-] 已从 {hooks_path} 移除受管钩子并保留用户自定义钩子")
+
+    if os.path.lexists(hooks_dir):
+        _validate_path(hooks_dir, directory=True)
+        joined_custom = "\n".join(remaining_custom_cmds)
+        still_uses_lib = False
+        for name in sorted(managed_script_set):
+            if name in joined_custom:
+                still_uses_lib = True
+                continue
+            fp = _validate_path(hooks_dir / name, directory=False)
+            if fp.is_file():
+                if dry_run:
+                    print(f"[Dry-Run UNINSTALL] 将移除 Codex 钩子脚本: {fp}")
+                else:
+                    fp.unlink()
+        if not still_uses_lib and "_lib" not in joined_custom:
+            _remove_validated_dir_tree(hooks_dir / "_lib", "Codex 钩子共享库 _lib", dry_run)
+        _remove_validated_dir_tree(hooks_dir / "__pycache__", "Codex 钩子缓存", dry_run)
+        policy_fp = hooks_dir / "state" / "handoff" / "policy.json"
+        if os.path.lexists(policy_fp):
+            _validate_path(policy_fp, directory=False)
+            if dry_run:
+                print(f"[Dry-Run UNINSTALL] 将移除 Codex 交接策略文件: {policy_fp}")
+            elif policy_fp.is_file():
+                policy_fp.unlink()
+        if not remaining_custom_cmds:
+            _remove_validated_dir_tree(hooks_dir / "state", "Codex 钩子运行态目录", dry_run)
+            _remove_validated_dir_tree(hooks_dir / "logs", "Codex 钩子日志目录", dry_run)
+
+
+def _uninstall_claude_router_managed_files(claude_root: Path, repo_root: Path, dry_run: bool) -> None:
+    """清理 Claude 本地路由器受管模板脚本；若 router.json 与示例模板完全相同则一并清理，若用户已修改配置则严格保留。"""
+    router_dir = claude_root / "router"
+    if not os.path.lexists(router_dir):
+        return
+    _validate_path(router_dir, directory=True)
+    tpl_router_dir = repo_root / "template" / "claude" / "router"
+    managed_router_files = sorted(
+        {p.name for p in tpl_router_dir.iterdir() if p.is_file() and p.name != "router.json"}
+        | {"uguard_core.py", "router.py", "ccswitch_admin.py", "claude-cc.sh", "claude-cc.ps1", "claude-cc.cmd", "router.example.json", "README.md"}
+    ) if tpl_router_dir.is_dir() else [
+        "uguard_core.py", "router.py", "ccswitch_admin.py", "claude-cc.sh", "claude-cc.ps1", "claude-cc.cmd", "router.example.json", "README.md"
+    ]
+    rjson = _validate_path(router_dir / "router.json", directory=False)
+    if rjson.is_file():
+        is_default_cfg = False
+        with contextlib.suppress(OSError, ValueError):
+            cur_doc = json.loads(rjson.read_text("utf-8"))
+            for ex_name in ("router.windows.json", "router.wsl.json", "router.example.json"):
+                ex_p = tpl_router_dir / ex_name
+                if ex_p.is_file() and cur_doc == json.loads(ex_p.read_text("utf-8")):
+                    is_default_cfg = True
+                    break
+        if is_default_cfg:
+            if dry_run:
+                print(f"[Dry-Run UNINSTALL] 将移除未修改的默认路由器配置: {rjson}")
+            else:
+                rjson.unlink()
+    for rname in managed_router_files:
+        rfp = _validate_path(router_dir / rname, directory=False)
+        if rfp.is_file():
+            if dry_run:
+                print(f"[Dry-Run UNINSTALL] 将移除 Claude 路由器受管文件: {rfp}")
+            else:
+                rfp.unlink()
+    _remove_validated_dir_tree(router_dir / "__pycache__", "Claude 路由器缓存", dry_run)
+    if not dry_run and router_dir.is_dir() and not any(router_dir.iterdir()):
+        router_dir.rmdir()
+        print(f"[-] 已移除空的 Claude 本地路由器目录: {router_dir}")
+
+
+def _uninstall_claude_hooks_and_scripts(claude_root: Path, repo_root: Path, *, with_cc_router: bool, dry_run: bool) -> None:
+    settings_path = claude_root / "settings.json"
+    hooks_dir = claude_root / "hooks"
+    managed_script_set = set(_claude_hook_script_names()) | set(CLAUDE_RETIRED_SCRIPTS) | {"ccswitch_admin.py"}
+    _validate_path(settings_path, directory=False)
+    raw_settings = _read_optional_bytes(settings_path)
+    remaining_custom_cmds: List[str] = []
+    if raw_settings is not None:
+        doc = _read_json_object(settings_path, raw_settings)
+        events = doc.get("hooks")
+        if isinstance(events, dict):
+            changed = False
+            for event in list(events.keys()):
+                groups = events.get(event)
+                if not isinstance(groups, list):
+                    continue
+                new_groups = []
+                for grp in groups:
+                    if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
+                        new_groups.append(grp)
+                        continue
+                    kept = []
+                    for h in grp["hooks"]:
+                        is_managed = isinstance(h, dict) and (
+                            _claude_managed_script(h, claude_root.resolve()) is not None
+                            or _hook_cmd_references_managed_script(h, hooks_dir, managed_script_set)
+                        )
+                        if is_managed:
+                            changed = True
+                        else:
+                            kept.append(h)
+                            if isinstance(h, dict) and h.get("command"):
+                                remaining_custom_cmds.append(str(h["command"]))
+                    if kept:
+                        new_groups.append({**grp, "hooks": kept})
+                    elif not grp["hooks"]:
+                        new_groups.append(grp)
+                    else:
+                        changed = True
+                if new_groups:
+                    events[event] = new_groups
+                else:
+                    events.pop(event, None)
+                    changed = True
+            if changed:
+                if not events:
+                    doc.pop("hooks", None)
+                content = _preserve_text_format(_json_bytes(doc), raw_settings)
+                _apply_file_change(FileChange(settings_path, raw_settings, content), dry_run)
+                if not dry_run:
+                    print(f"[-] 已从 {settings_path} 剥离受管钩子并完整保留用户其余设置")
+
+    if os.path.lexists(hooks_dir):
+        _validate_path(hooks_dir, directory=True)
+        joined_custom = "\n".join(remaining_custom_cmds)
+        still_uses_lib = False
+        for name in sorted(managed_script_set):
+            if name in joined_custom:
+                still_uses_lib = True
+                continue
+            fp = _validate_path(hooks_dir / name, directory=False)
+            if fp.is_file():
+                if dry_run:
+                    print(f"[Dry-Run UNINSTALL] 将移除 Claude 钩子脚本: {fp}")
+                else:
+                    fp.unlink()
+        if not still_uses_lib and "_lib" not in joined_custom:
+            _remove_validated_dir_tree(hooks_dir / "_lib", "Claude 钩子共享库 _lib", dry_run)
+        _remove_validated_dir_tree(hooks_dir / "__pycache__", "Claude 钩子缓存", dry_run)
+        policy_fp = hooks_dir / "state" / "handoff" / "policy.json"
+        if os.path.lexists(policy_fp):
+            _validate_path(policy_fp, directory=False)
+            if dry_run:
+                print(f"[Dry-Run UNINSTALL] 将移除 Claude 交接策略文件: {policy_fp}")
+            elif policy_fp.is_file():
+                policy_fp.unlink()
+        if not remaining_custom_cmds:
+            _remove_validated_dir_tree(hooks_dir / "state", "Claude 钩子运行态目录", dry_run)
+            _remove_validated_dir_tree(hooks_dir / "logs", "Claude 钩子日志目录", dry_run)
+    if with_cc_router or os.path.lexists(claude_root / "router" / "router.py"):
+        _uninstall_claude_router_managed_files(claude_root, repo_root, dry_run)
+
+
+def _assert_not_inside_repo(target: Path, repo_root: Path, flag_label: str) -> None:
+    resolved_target = target.resolve()
+    resolved_repo = repo_root.resolve()
+    if resolved_target == resolved_repo or resolved_repo in resolved_target.parents or resolved_target in resolved_repo.parents:
+        raise ValueError(f"{flag_label} 不能指向配置源码仓库或其祖先/子目录: {target}")
+
+
+def uninstall_managed_assets(
+    *,
+    repo_root: Path,
+    args: argparse.Namespace,
+    uninstall_ag: bool,
+    uninstall_cx: bool,
+    uninstall_cl: bool,
+    uninstall_dsh: bool,
+) -> Dict[str, Any]:
+    """对选中客户端执行精确卸载：强制校验目标路径边界与受管指纹，绝不触碰用户自定义配置、router.json、.system 技能、MCP 服务与 SQLite 数据库。"""
+    template_dir = repo_root / "template" / "user-guard"
+    managed_skills = sorted(set(_managed_skill_names(template_dir)) | set(UPSTREAM_ONLY_SKILLS))
+    managed_agent_stems = ("readonly-auditor", "readonly-collaborator", "readonly-reader")
+    dry_run = bool(args.dry_run)
+    removed_targets: List[str] = []
+
+    if uninstall_ag:
+        ag_dir = (
+            Path(args.target_dir).expanduser().absolute()
+            if args.target_dir
+            else (Path.home() / ".gemini" / "config" / "plugins" / "user-guard").absolute()
+        )
+        validate_install_target(ag_dir, repo_root)
+        if os.path.lexists(ag_dir):
+            _validate_path(ag_dir, directory=True)
+            pj_path = ag_dir / "plugin.json"
+            is_user_guard_dir = False
+            if pj_path.is_file() and not _is_link_or_junction(pj_path):
+                with contextlib.suppress(OSError, ValueError):
+                    parsed_pj = json.loads(pj_path.read_text(encoding="utf-8"))
+                    is_user_guard_dir = isinstance(parsed_pj, dict) and parsed_pj.get("name") == "user-guard"
+            if not is_user_guard_dir:
+                raise ValueError(f"拒绝卸载非 user-guard 插件目录（缺少有效 user-guard plugin.json 指纹）: {ag_dir}")
+            if _remove_validated_dir_tree(ag_dir, "反重力 user-guard 插件目录", dry_run):
+                removed_targets.append(str(ag_dir))
+
+    if uninstall_cx:
+        if args.codex_skills_dir:
+            cx_skills_root = Path(args.codex_skills_dir).expanduser().absolute()
+            validate_codex_home_target(cx_skills_root, repo_root, label="--codex-skills-dir")
+            for sk in managed_skills:
+                if _remove_validated_dir_tree(cx_skills_root / sk, f"Codex 托管技能 {sk}", dry_run):
+                    removed_targets.append(str(cx_skills_root / sk))
+        else:
+            cx_env = os.environ.get("CODEX_HOME", "").strip()
+            cx_root = (
+                Path(args.codex_home).expanduser().absolute()
+                if args.codex_home
+                else (Path(cx_env).expanduser().absolute() if cx_env else (Path.home() / ".codex").absolute())
+            )
+            validate_codex_home_target(cx_root, repo_root)
+            if os.path.lexists(cx_root):
+                _validate_path(cx_root, directory=True)
+                for sk in managed_skills:
+                    if _remove_validated_dir_tree(cx_root / "skills" / sk, f"Codex 托管技能 {sk}", dry_run):
+                        removed_targets.append(str(cx_root / "skills" / sk))
+                if not args.no_codex_agents and (cx_root / "agents").is_dir():
+                    _validate_path(cx_root / "agents", directory=True)
+                    for stem in managed_agent_stems:
+                        ag_f = _validate_path(cx_root / "agents" / f"{stem}.toml", directory=False)
+                        if ag_f.is_file():
+                            if not dry_run:
+                                ag_f.unlink()
+                            removed_targets.append(str(ag_f))
+                if not args.no_codex_hooks:
+                    _uninstall_codex_hooks_and_scripts(cx_root, dry_run=dry_run)
+                if not args.no_codex_rules:
+                    if _uninstall_global_rules(cx_root / "AGENTS.md", "Codex", dry_run=dry_run):
+                        removed_targets.append(str(cx_root / "AGENTS.md"))
+
+    if uninstall_cl:
+        cl_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        cl_root = (
+            Path(args.claude_home).expanduser().absolute()
+            if args.claude_home
+            else (Path(cl_env).expanduser().absolute() if cl_env else (Path.home() / ".claude").absolute())
+        )
+        validate_codex_home_target(cl_root, repo_root, label="--claude-home")
+        if os.path.lexists(cl_root):
+            _validate_path(cl_root, directory=True)
+            if not args.no_claude_skill:
+                for sk in managed_skills:
+                    if _remove_validated_dir_tree(cl_root / "skills" / sk, f"Claude 托管技能 {sk}", dry_run):
+                        removed_targets.append(str(cl_root / "skills" / sk))
+            if not args.no_claude_agents and (cl_root / "agents").is_dir():
+                _validate_path(cl_root / "agents", directory=True)
+                for stem in managed_agent_stems:
+                    ag_f = _validate_path(cl_root / "agents" / f"{stem}.md", directory=False)
+                    if ag_f.is_file():
+                        if not dry_run:
+                            ag_f.unlink()
+                        removed_targets.append(str(ag_f))
+            if not args.no_claude_hooks:
+                _uninstall_claude_hooks_and_scripts(cl_root, repo_root, with_cc_router=bool(args.with_cc_router), dry_run=dry_run)
+            if not args.no_claude_rules:
+                if _uninstall_global_rules(cl_root / "CLAUDE.md", "Claude", dry_run=dry_run):
+                    removed_targets.append(str(cl_root / "CLAUDE.md"))
+
+    if uninstall_dsh:
+        dsh_env = os.environ.get("DSH_HOME", "").strip()
+        dsh_root = (
+            Path(args.dsh_home).expanduser().absolute()
+            if args.dsh_home
+            else (Path(dsh_env).expanduser().absolute() if dsh_env else (Path.home() / ".dsh").absolute())
+        )
+        validate_codex_home_target(dsh_root, repo_root, label="--dsh-home")
+        if os.path.lexists(dsh_root):
+            _validate_path(dsh_root, directory=True)
+            if not args.no_dsh_skill:
+                for sk in managed_skills:
+                    if _remove_validated_dir_tree(dsh_root / "skills" / sk, f"DSH 托管技能 {sk}", dry_run):
+                        removed_targets.append(str(dsh_root / "skills" / sk))
+            if not args.no_dsh_rules:
+                if _uninstall_global_rules(dsh_root / "AGENTS.md", "DeepSeek Harness", dry_run=dry_run):
+                    removed_targets.append(str(dsh_root / "AGENTS.md"))
+
+    return {"status": "ok", "dry_run": dry_run, "touched": removed_targets}
+
+
+def export_cloud_skills(repo_root: Path, export_dir: Path, *, dry_run: bool = False) -> Dict[str, Any]:
+    """从 template/user-guard 与 template/cloud-gemini 同源导出五项 Gemini 云端技能（自动封装 .lean.txt 并保护私有 layer3-*.md）。"""
+    src_ug = _validate_path(repo_root / "template" / "user-guard", directory=True)
+    src_cg = _validate_path(repo_root / "template" / "cloud-gemini", directory=True)
+    if not src_cg.is_dir():
+        raise ValueError(f"找不到云端技能覆盖层目录: {src_cg}")
+    dst_root = Path(export_dir).expanduser().absolute()
+    _validate_path(dst_root, directory=True)
+    _assert_not_inside_repo(dst_root, repo_root, "--export-cloud-skills")
+    resolved_dst = dst_root.resolve()
+    home_res = Path.home().resolve()
+    if resolved_dst == home_res or resolved_dst in home_res.parents:
+        raise ValueError(f"--export-cloud-skills 输出目录不能直接指向用户主目录或其上级系统目录: {dst_root}")
+    for client_cfg in (home_res / ".gemini", home_res / ".codex", home_res / ".claude", home_res / ".dsh"):
+        cfg_res = client_cfg.resolve()
+        if resolved_dst == cfg_res or cfg_res in resolved_dst.parents or resolved_dst in cfg_res.parents:
+            raise ValueError(f"--export-cloud-skills 输出目录不能直接指向本机客户端配置目录或其上下级目录: {dst_root}")
+
+    plugin_ver = _read_json_object(src_ug / "plugin.json", (src_ug / "plugin.json").read_bytes()).get("version")
+    core_src = src_ug / "hooks" / "_lib" / "uguard_core.py"
+    core_bytes = _validate_path(core_src, directory=False, allow_hardlinks=True).read_bytes()
+
+    file_plan: Dict[str, bytes] = {}
+
+    def stage_file(skill: str, rel_inside: str, data: bytes) -> None:
+        norm = data.replace(b"\r\n", b"\n")
+        file_plan[f"{skill}/{rel_inside}"] = norm
+
+    # 1. cae-axioms
+    retired_axiom_refs = {"layer1-logic-epistemology.md", "layer1_5-math-computation.md", "layer2-domain-audit.md"}
+    ax_src = src_ug / "skills" / "cae-axioms"
+    for ref_f in sorted((ax_src / "references").glob("*.md")):
+        if ref_f.name not in retired_axiom_refs:
+            stage_file("cae-axioms", f"references/{ref_f.name}", ref_f.read_bytes())
+    stage_file("cae-axioms", "scripts/axiom_gate.py", (ax_src / "scripts" / "axiom_gate.py").read_bytes())
+    stage_file("cae-axioms", "scripts/axiom_kernel.py", (ax_src / "scripts" / "axiom_kernel.py").read_bytes())
+    stage_file(
+        "cae-axioms",
+        "scripts/restore_lean_files.py",
+        (src_cg / "cae-axioms" / "scripts" / "restore_lean_files.py").read_bytes(),
+    )
+    lean_manifest: Dict[str, str] = {}
+    for sub_f in sorted((ax_src / "scripts" / "_axiom_lib").iterdir()):
+        if sub_f.is_file() and sub_f.suffix == ".py":
+            stage_file("cae-axioms", f"scripts/_axiom_lib/{sub_f.name}", sub_f.read_bytes())
+        elif sub_f.is_file() and sub_f.suffix == ".lean":
+            raw_l = sub_f.read_bytes().replace(b"\r\n", b"\n")
+            stage_file("cae-axioms", f"scripts/_axiom_lib/{sub_f.name}.txt", raw_l)
+            lean_manifest[f"scripts/_axiom_lib/{sub_f.name}"] = hashlib.sha256(raw_l).hexdigest()
+    stage_file("cae-axioms", "scripts/_axiom_lib/uguard_core.py", core_bytes)
+    for lean_f in sorted((ax_src / "lean").glob("*.lean")):
+        raw_l = lean_f.read_bytes().replace(b"\r\n", b"\n")
+        stage_file("cae-axioms", f"lean/{lean_f.name}.txt", raw_l)
+        lean_manifest[f"lean/{lean_f.name}"] = hashlib.sha256(raw_l).hexdigest()
+    stage_file(
+        "cae-axioms",
+        "lean_sha256_manifest.json",
+        (json.dumps(lean_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+    stage_file("cae-axioms", "SKILL.md", (src_cg / "cae-axioms" / "SKILL.md").read_bytes())
+
+    # 2. cae-harness
+    ha_src = src_ug / "skills" / "cae-harness"
+    stage_file("cae-harness", "fleet_profile.json", (ha_src / "fleet_profile.json").read_bytes())
+    stage_file("cae-harness", "scripts/cae_harness.py", (ha_src / "scripts" / "cae_harness.py").read_bytes())
+    stage_file("cae-harness", "scripts/cloud_handoff_guard.py", (ha_src / "scripts" / "cloud_handoff_guard.py").read_bytes())
+    for sub_py in sorted((ha_src / "scripts" / "_harness").glob("*.py")):
+        stage_file("cae-harness", f"scripts/_harness/{sub_py.name}", sub_py.read_bytes())
+    stage_file("cae-harness", "scripts/_harness/uguard_core.py", core_bytes)
+    for ref_f in sorted((src_cg / "cae-harness" / "references").glob("*.md")):
+        stage_file("cae-harness", f"references/{ref_f.name}", ref_f.read_bytes())
+    stage_file("cae-harness", "SKILL.md", (src_cg / "cae-harness" / "SKILL.md").read_bytes())
+
+    # 3. cae-writing
+    wr_src = src_ug / "skills" / "cae-writing"
+    for ref_f in sorted((wr_src / "references").glob("*.md")):
+        stage_file("cae-writing", f"references/{ref_f.name}", ref_f.read_bytes())
+    stage_file("cae-writing", "SKILL.md", (src_cg / "cae-writing" / "SKILL.md").read_bytes())
+
+    # 4. fleet-evolve
+    fe_src = src_ug / "skills" / "fleet-evolve"
+    stage_file("fleet-evolve", "scripts/fleet_state.py", (fe_src / "scripts" / "fleet_state.py").read_bytes())
+    stage_file("fleet-evolve", "scripts/uguard_core.py", core_bytes)
+    stage_file("fleet-evolve", "SKILL.md", (src_cg / "fleet-evolve" / "SKILL.md").read_bytes())
+
+    # 5. cfd-sciml-research-dossier (sync Layers 0..2 + public Layer 3B, NEVER overwrite private layer3-*.md!)
+    for ref_f in sorted((ax_src / "references").glob("*.md")):
+        if ref_f.name not in retired_axiom_refs:
+            stage_file("cfd-sciml-research-dossier", f"references/{ref_f.name}", ref_f.read_bytes())
+    stage_file(
+        "cfd-sciml-research-dossier",
+        "references/layer3-harness-methodology.md",
+        (src_cg / "cfd-sciml-research-dossier" / "references" / "layer3-harness-methodology.md").read_bytes(),
+    )
+    stage_file(
+        "cfd-sciml-research-dossier",
+        "SKILL.md",
+        (src_cg / "cfd-sciml-research-dossier" / "SKILL.md").read_bytes(),
+    )
+
+    preserved_private: List[str] = []
+    dossier_ref_dst = dst_root / "cfd-sciml-research-dossier" / "references"
+    if not _is_link_or_junction(dossier_ref_dst) and dossier_ref_dst.is_dir():
+        for existing_ref in sorted(dossier_ref_dst.iterdir()):
+            if _is_link_or_junction(existing_ref):
+                raise ValueError(f"导出目录包含非法符号链接或重解析点: {existing_ref}")
+            fname_cf = existing_ref.name.casefold()
+            if existing_ref.is_file() and fname_cf.startswith("layer3-") and fname_cf.endswith(".md") and fname_cf != "layer3-harness-methodology.md":
+                _validate_path(existing_ref, directory=False)
+                preserved_private.append(existing_ref.relative_to(dst_root).as_posix())
+
+    manifest_entries = [
+        {"path": rel, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        for rel, raw in sorted(file_plan.items())
+    ]
+    export_manifest = {
+        "schema": "cloud_gemini_skills_export_v1",
+        "plugin_version": plugin_ver,
+        "skills": list(CLOUD_GEMINI_SKILL_NAMES),
+        "file_count": len(manifest_entries),
+        "preserved_private_layer3": preserved_private,
+        "files": manifest_entries,
+    }
+
+    if not dry_run:
+        dst_root.mkdir(parents=True, exist_ok=True)
+        for rel, raw in sorted(file_plan.items()):
+            out_fp = _validate_path(dst_root / rel, directory=False)
+            prev = _read_optional_bytes(out_fp)
+            if prev != raw:
+                _atomic_write(FileChange(out_fp, prev, raw))
+            if out_fp.suffix == ".py":
+                with contextlib.suppress(OSError):
+                    out_fp.chmod(0o755)
+        # Clean stale non-private files inside exported skill dirs (never touch preserved_private or .lean restored only when requested)
+        planned_keys_cf = {k.casefold() for k in file_plan} | {k.casefold() for k in preserved_private}
+        for sk in CLOUD_GEMINI_SKILL_NAMES:
+            sk_dir = dst_root / sk
+            if not sk_dir.is_dir():
+                continue
+            _validate_tree_links(sk_dir)
+            for item in sorted(sk_dir.rglob("*"), reverse=True):
+                rel_k = item.relative_to(dst_root).as_posix()
+                if item.is_file() and rel_k.casefold() not in planned_keys_cf:
+                    item.unlink()
+                elif item.is_dir() and not any(item.iterdir()):
+                    item.rmdir()
+        man_fp = _validate_path(dst_root / "EXPORT_MANIFEST.json", directory=False)
+        man_bytes = (json.dumps(export_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        _atomic_write(FileChange(man_fp, _read_optional_bytes(man_fp), man_bytes))
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "export_dir": str(dst_root),
+        "plugin_version": plugin_ver,
+        "skills": list(CLOUD_GEMINI_SKILL_NAMES),
+        "file_count": len(manifest_entries),
+        "preserved_private_layer3": preserved_private,
+    }
+
+
+def _load_cloud_handoff_guard(repo_root: Path) -> ModuleType:
+    source = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "cloud_handoff_guard.py"
+    _validate_path(source, directory=False, allow_hardlinks=True)
+    spec = importlib.util.spec_from_file_location("_installer_cloud_handoff_guard", source)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"无法加载 cloud_handoff_guard.py: {source}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    prev_bc = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev_bc
+    return mod
+
+
+def verify_handoff_batch(
+    repo_root: Path,
+    batch_dir: Path,
+    *,
+    installer_root: Optional[Path] = None,
+    require_manifest: bool = True,
+) -> Dict[str, Any]:
+    """核验云端 _gemini_handoff/<批次> 目录的字节合规性、外置清单哈希与 Git 基线分叉状态（Fail-Closed）。"""
+    script_repo = installer_root or Path(__file__).resolve().parent
+    target_repo = _validate_path(Path(repo_root).expanduser().absolute(), directory=True)
+    guard_mod = _load_cloud_handoff_guard(script_repo if (script_repo / "template").is_dir() else target_repo)
+    b_path = Path(batch_dir).expanduser().absolute()
+    _validate_path(b_path, directory=True)
+    _, preflight_rep = guard_mod.run_preflight(
+        argparse.Namespace(
+            batch_dir=str(b_path),
+            batch_name="",
+            allow_binary=False,
+            manifest_out="",
+            base_commit="",
+        )
+    )
+
+    manifest_candidates = [
+        b_path.parent / f"{b_path.name}_MANIFEST.json",
+        b_path.parent / "HANDOFF_MANIFEST.json",
+    ]
+    manifest_file = next((p for p in manifest_candidates if os.path.lexists(p)), None)
+    manifest_verified: bool = False
+    manifest_errors: List[str] = []
+    base_commit: Optional[str] = None
+
+    actual_map = {
+        str(row.get("rel_path") or row.get("path")): str(row["sha256"])
+        for row in (preflight_rep.get("files") or [])
+        if isinstance(row, dict) and (row.get("rel_path") or row.get("path")) and "sha256" in row
+    }
+    if not actual_map:
+        manifest_errors.append("交接批次目录为空，无可校验文件")
+    seen_folded_batch: Dict[str, str] = {}
+    for rel_chk in sorted(actual_map):
+        norm_segs = [s for s in rel_chk.replace("\\", "/").split("/") if s]
+        if any(seg.rstrip(". ").casefold() in {".git", "_gemini_handoff"} or "~" in seg for seg in norm_segs):
+            manifest_errors.append(f"交接批次严禁包含保留目录段或短文件名路径: {rel_chk}")
+        folded_key = "/".join(norm_segs).casefold()
+        if folded_key in seen_folded_batch and seen_folded_batch[folded_key] != rel_chk:
+            manifest_errors.append(f"交接批次内部存在大小写冲突路径: {seen_folded_batch[folded_key]} vs {rel_chk}")
+        else:
+            seen_folded_batch[folded_key] = rel_chk
+
+    if manifest_file is None:
+        if require_manifest:
+            manifest_errors.append(
+                f"未找到外置哈希清单 ({b_path.name}_MANIFEST.json 或 HANDOFF_MANIFEST.json)，拒绝无清单盲目合入"
+            )
+        else:
+            manifest_verified = bool(actual_map)
+    elif _is_link_or_junction(manifest_file):
+        manifest_errors.append(f"外置清单为符号链接: {manifest_file}")
+    else:
+        try:
+            mdoc = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if not isinstance(mdoc, dict):
+                raise ValueError("清单顶层必须为 JSON 对象")
+            recorded_batch_name = str(mdoc.get("batch_name") or "").strip()
+            if recorded_batch_name and recorded_batch_name != b_path.name:
+                manifest_errors.append(
+                    f"外置清单批次名 ({recorded_batch_name}) 与当前批次目录名 ({b_path.name}) 不匹配"
+                )
+            base_commit = str(mdoc.get("base_commit") or "").strip() or None
+            if base_commit and not re.fullmatch(r"[0-9a-fA-F]{7,40}", base_commit):
+                manifest_errors.append(f"外置清单 base_commit 非法: {base_commit!r}")
+            raw_files = mdoc.get("files")
+            expected_map: Dict[str, str] = {}
+            if isinstance(raw_files, list):
+                for row in raw_files:
+                    if isinstance(row, dict) and (row.get("rel_path") or row.get("path")) and row.get("sha256"):
+                        expected_map[str(row.get("rel_path") or row.get("path"))] = str(row["sha256"])
+            elif isinstance(raw_files, dict):
+                expected_map = {str(k): str(v) for k, v in raw_files.items() if str(k).strip() and str(v).strip()}
+            if not expected_map:
+                manifest_errors.append("外置清单 files 列表为空，拒绝空清单校验")
+            else:
+                for rel_p, exp_sha in sorted(expected_map.items()):
+                    act_sha = actual_map.get(rel_p)
+                    if act_sha != exp_sha:
+                        manifest_errors.append(f"哈希不匹配或缺失: {rel_p} (expected={exp_sha[:12]}, actual={str(act_sha)[:12]})")
+                extra_in_batch = sorted(set(actual_map) - set(expected_map))
+                if extra_in_batch:
+                    manifest_errors.append(f"批次内含未登记文件: {', '.join(extra_in_batch[:8])}")
+            manifest_verified = not manifest_errors
+        except (OSError, ValueError, TypeError) as exc:
+            manifest_verified = False
+            manifest_errors.append(f"清单解析失败: {exc}")
+
+    git_diverged_files: List[str] = []
+    git_dirty_overlaps: List[str] = []
+    git_check_errors: List[str] = []
+    batch_paths_folded = {p.casefold(): p for p in actual_map}
+    has_dot_git = os.path.lexists(target_repo / ".git")
+    git_bin = shutil.which("git")
+    if has_dot_git:
+        if not git_bin:
+            git_check_errors.append("目标仓库包含 .git 但本机 PATH 中未找到 git 可执行文件")
+        else:
+            try:
+                status_proc = subprocess.run(
+                    [git_bin, "-c", "core.quotepath=false", "-C", str(target_repo), "status", "--porcelain", "-uall"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                git_check_errors.append(f"git status 执行异常: {exc}")
+                status_proc = None
+            if status_proc is not None:
+                if status_proc.returncode != 0:
+                    git_check_errors.append(f"git status 返回非零退出码 ({status_proc.returncode}): {status_proc.stderr.strip()[:200]}")
+                else:
+                    for line in status_proc.stdout.splitlines():
+                        if len(line) > 3:
+                            raw_part = line[3:].strip()
+                            candidates_rel = [seg.strip().strip('"') for seg in raw_part.split(" -> ")] if " -> " in raw_part else [raw_part.strip('"')]
+                            for rel_d in candidates_rel:
+                                matched_b = batch_paths_folded.get(rel_d.replace("\\", "/").casefold())
+                                if matched_b is not None:
+                                    git_dirty_overlaps.append(matched_b)
+            try:
+                ls_proc = subprocess.run(
+                    [git_bin, "-c", "core.quotepath=false", "-C", str(target_repo), "ls-files"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                git_check_errors.append(f"git ls-files 执行异常: {exc}")
+                ls_proc = None
+            if ls_proc is not None:
+                if ls_proc.returncode != 0:
+                    git_check_errors.append(f"git ls-files 返回非零退出码 ({ls_proc.returncode}): {ls_proc.stderr.strip()[:200]}")
+                else:
+                    tracked_exact = {ln.strip().replace("\\", "/") for ln in ls_proc.stdout.splitlines() if ln.strip()}
+                    tracked_folded = {tp.casefold(): tp for tp in tracked_exact}
+                    for rel_b in sorted(actual_map):
+                        folded_b = rel_b.casefold()
+                        tracked_match = tracked_folded.get(folded_b)
+                        if tracked_match is not None and tracked_match != rel_b:
+                            git_dirty_overlaps.append(rel_b)
+                        elif tracked_match is None and os.path.lexists(target_repo / rel_b):
+                            git_dirty_overlaps.append(rel_b)
+            if base_commit and re.fullmatch(r"[0-9a-fA-F]{7,40}", base_commit):
+                try:
+                    diff_proc = subprocess.run(
+                        [git_bin, "-c", "core.quotepath=false", "-C", str(target_repo), "diff", "--name-only", f"{base_commit}..HEAD"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    git_check_errors.append(f"git diff 分叉检查异常: {exc}")
+                    diff_proc = None
+                if diff_proc is not None:
+                    if diff_proc.returncode != 0:
+                        git_check_errors.append(
+                            f"无法在本地仓库核验基准提交 {base_commit} (rc={diff_proc.returncode}): {diff_proc.stderr.strip()[:200]}"
+                        )
+                    else:
+                        for rel_c in diff_proc.stdout.splitlines():
+                            matched_c = batch_paths_folded.get(rel_c.strip().replace("\\", "/").casefold())
+                            if matched_c is not None:
+                                git_diverged_files.append(matched_c)
+
+    ok = bool(preflight_rep.get("ok")) and manifest_verified and not git_check_errors
+    return {
+        "ok": ok,
+        "repo_root": str(target_repo),
+        "batch_dir": str(b_path),
+        "file_count": preflight_rep.get("file_count", 0),
+        "preflight_ok": bool(preflight_rep.get("ok")),
+        "preflight_violations": preflight_rep.get("violations", []),
+        "manifest_file": str(manifest_file) if manifest_file is not None else None,
+        "manifest_verified": manifest_verified,
+        "manifest_errors": manifest_errors,
+        "base_commit": base_commit,
+        "git_check_errors": git_check_errors,
+        "git_diverged_overlaps": sorted(set(git_diverged_files)),
+        "git_dirty_overlaps": sorted(set(git_dirty_overlaps)),
+        "verified_files": dict(sorted(actual_map.items())),
+    }
+
+
+def apply_handoff_batch(
+    repo_root: Path,
+    batch_dir: Path,
+    *,
+    dry_run: bool = False,
+    installer_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """先执行 --verify-handoff 全量校验，通过后将交接批次原子写入仓库工作树（遇未提交重叠、Git 校验异常或基线分叉重叠一律阻断保护）。"""
+    target_repo = _validate_path(Path(repo_root).expanduser().absolute(), directory=True)
+    ver = verify_handoff_batch(target_repo, batch_dir, installer_root=installer_root, require_manifest=True)
+    if not ver["ok"]:
+        raise ValueError(
+            f"交接批次未通过安全预检、清单校验或 Git 状态检查: "
+            f"violations={len(ver['preflight_violations'])}, manifest_errors={ver['manifest_errors']}, git_errors={ver['git_check_errors']}"
+        )
+    if ver["git_dirty_overlaps"]:
+        raise ValueError(
+            f"仓库工作区在重叠路径存在未提交或未跟踪文件，拒绝直接覆盖（请先提交或清理）: {', '.join(ver['git_dirty_overlaps'][:10])}"
+        )
+    if ver["git_diverged_overlaps"]:
+        raise ValueError(
+            f"本地 HEAD 自交接基准提交 ({ver['base_commit']}) 以来已修改重叠文件，请人工逐文件比对合并: {', '.join(ver['git_diverged_overlaps'][:10])}"
+        )
+
+    b_path = Path(batch_dir).expanduser().absolute()
+    verified_map: Dict[str, str] = ver.get("verified_files") or {}
+    applied: List[str] = []
+    unchanged: List[str] = []
+    for rel, exp_sha in sorted(verified_map.items()):
+        src_f = _validate_path(b_path / rel, directory=False)
+        if not src_f.is_file():
+            raise ValueError(f"交接源文件在校验后缺失或非常规文件: {src_f}")
+        raw = src_f.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != exp_sha:
+            raise ValueError(f"交接源文件在校验后发生并发改动 (SHA-256 失配): {rel}")
+        dst_f = _validate_path(target_repo / rel, directory=False)
+        prev = _read_optional_bytes(dst_f)
+        if prev == raw:
+            unchanged.append(rel)
+            continue
+        applied.append(rel)
+        if not dry_run:
+            _atomic_write(FileChange(dst_f, prev, raw))
+            if dst_f.suffix in {".py", ".sh"} or raw.startswith(b"#!"):
+                with contextlib.suppress(OSError):
+                    dst_f.chmod(0o755)
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "repo_root": str(target_repo),
+        "batch_dir": str(b_path),
+        "applied_count": len(applied),
+        "unchanged_count": len(unchanged),
+        "applied_files": applied,
+    }
+
+
 def main() -> None:
     """先解析参数、完成各端预检，再按预演或正式安装路径执行。"""
     parser = argparse.ArgumentParser(description="Antigravity、Codex、Claude Code 与 DeepSeek Harness 统一配置安装脚本")
@@ -5905,6 +6847,11 @@ def main() -> None:
     )
     parser.add_argument("--probe-apps", action="store_true", help="只读探测四端客户端、CC Switch 与 Zotero，输出 JSON")
     parser.add_argument("--audit-upgrade", action="store_true", help="只读检查各端配置、CC Switch 卡片与本地模型列表同步状态，输出 JSON")
+    parser.add_argument("--uninstall", action="store_true", help="精确卸载选定客户端上的受管插件、钩子、只读子代理与标准规则头段（保留用户自定义配置与数据）")
+    parser.add_argument("--export-cloud-skills", default="", help="从单源模板导出五项 Gemini 云端技能包至指定目录（自动封装 .lean.txt 并保护私有 layer3 档案）")
+    parser.add_argument("--verify-handoff", default="", help="只读核验云端 _gemini_handoff/<批次> 目录的字节安全、外置清单哈希与 Git 基线分叉，输出 JSON")
+    parser.add_argument("--apply-handoff", default="", help="在通过 --verify-handoff 且无本地重叠分叉的前提下，将云端交接批次原子合入目标仓库")
+    parser.add_argument("--repo-root", default="", help="显式指定 --verify-handoff / --apply-handoff 的目标 Git 仓库根目录（缺省优先取当前工作目录所属仓库）")
     parser.add_argument("-y", "--yes", action="store_true", help="非交互自动确认（仅检测到单客户端时直接单独配置已安装的一端）")
     parser.add_argument("--target-dir", type=str, default="",
                         help="自定义反重力插件目录。配置 Zotero 时须采用 <配置目录>/plugins/user-guard 布局")
@@ -5973,6 +6920,43 @@ def main() -> None:
         print(json.dumps(detection, indent=2, ensure_ascii=False))
         return
 
+    def _resolve_handoff_target_repo() -> Path:
+        if args.repo_root:
+            return Path(args.repo_root).expanduser().absolute()
+        cwd_p = Path.cwd().resolve()
+        for anc in (cwd_p, *cwd_p.parents):
+            if os.path.lexists(anc / ".git"):
+                return anc
+        return repo_root
+
+    if args.verify_handoff:
+        try:
+            v_rep = verify_handoff_batch(_resolve_handoff_target_repo(), Path(args.verify_handoff), installer_root=repo_root)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(v_rep, indent=2, ensure_ascii=False))
+        if not v_rep["ok"]:
+            sys.exit(1)
+        return
+
+    if args.apply_handoff:
+        try:
+            a_rep = apply_handoff_batch(_resolve_handoff_target_repo(), Path(args.apply_handoff), dry_run=args.dry_run, installer_root=repo_root)
+        except (OSError, ValueError) as exc:
+            print(f"[!] 合入交接批次失败: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(a_rep, indent=2, ensure_ascii=False))
+        return
+
+    if args.export_cloud_skills:
+        try:
+            ex_rep = export_cloud_skills(repo_root, Path(args.export_cloud_skills), dry_run=args.dry_run)
+        except (OSError, ValueError) as exc:
+            print(f"[!] 导出云端技能失败: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(ex_rep, indent=2, ensure_ascii=False))
+        return
+
     if args.no_codex_skill and args.codex_skills_dir:
         parser.error("--no-codex-skill 与 --codex-skills-dir 不能同时指定")
     if args.codex_home and args.codex_skills_dir:
@@ -5998,6 +6982,51 @@ def main() -> None:
     if not template_dir.is_dir():
         print(f"[!] 错误：找不到四客户端模板目录 {template_dir}", file=sys.stderr)
         sys.exit(1)
+
+    if args.uninstall:
+        has_exp_ag = bool(args.target_dir)
+        has_exp_cx = bool(args.codex_home or args.codex_skills_dir)
+        has_exp_cl = bool(args.claude_home)
+        has_exp_dsh = bool(args.dsh_home)
+        any_exp = has_exp_ag or has_exp_cx or has_exp_cl or has_exp_dsh
+        if args.app == "antigravity":
+            u_ag, u_cx, u_cl, u_dsh = True, False, False, False
+        elif args.app == "codex":
+            u_ag, u_cx, u_cl, u_dsh = False, True, False, False
+        elif args.app == "claude":
+            u_ag, u_cx, u_cl, u_dsh = False, False, True, False
+        elif args.app == "dsh":
+            u_ag, u_cx, u_cl, u_dsh = False, False, False, True
+        elif args.app == "both":
+            u_ag, u_cx, u_cl, u_dsh = True, True, False, False
+        elif args.app == "all":
+            u_ag, u_cx, u_cl = True, True, True
+            u_dsh = has_exp_dsh if is_sandbox_run else True
+        else:
+            # --app auto 卸载按磁盘配置目录存在性判定，即使客户端二进制已先行卸载仍可干净移除残留配置
+            if any_exp:
+                u_ag, u_cx, u_cl, u_dsh = has_exp_ag, has_exp_cx, has_exp_cl, has_exp_dsh
+            else:
+                u_ag, u_cx, u_cl, u_dsh = True, True, True, True
+        if args.with_cc_router and not u_cl:
+            parser.error("--with-cc-router 需要选择 Claude 卸载")
+        try:
+            uninstall_managed_assets(
+                repo_root=repo_root,
+                args=args,
+                uninstall_ag=u_ag,
+                uninstall_cx=u_cx,
+                uninstall_cl=u_cl,
+                uninstall_dsh=u_dsh,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"[!] 卸载受管配置失败: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if args.dry_run:
+            print("\n[+] Dry-Run 卸载演练完成，未修改磁盘文件。")
+        else:
+            print("\n[+] 指定目标的受管配置已精确卸载，用户自定义配置与数据完整保留。")
+        return
 
     if not args.skip_test and not args.dry_run and not tests_dir.is_dir():
         print(f"[!] 错误：找不到测试套件目录 {tests_dir}", file=sys.stderr)
