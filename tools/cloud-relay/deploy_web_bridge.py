@@ -31,12 +31,30 @@ class DeploymentError(ValueError):
     """An unsafe deployment request or an unmet deployment precondition."""
 
 
+def _is_unsafe_reparse_stat(info: os.stat_result) -> bool:
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        return False
+    tag = getattr(info, "st_reparse_tag", None)
+    if not isinstance(tag, int) or isinstance(tag, bool) or tag == 0:
+        return True
+    if tag in (0x80000013, 0x80000017) or (0x9000001A <= tag <= 0x9000F01A and (tag & 0xFFFF0FFF) == 0x9000001A):
+        return False
+    return True
+
+
+def _strip_win_drive_prefix(raw: str) -> str:
+    if IS_WINDOWS and raw.startswith("\\\\?\\") and len(raw) >= 6 and raw[5] == ":":
+        return raw[4:]
+    return raw
+
+
 def load_core():
     path = REPO_ROOT / "template/user-guard/hooks/_lib/uguard_core.py"
     for item in (*reversed(path.parents), path):
         info = item.lstat()
-        if (stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        if _is_unsafe_reparse_stat(info):
             raise DeploymentError(f"linked safety core path: {item}")
     spec = importlib.util.spec_from_file_location("web_deploy_uguard_core", path)
     if spec is None or spec.loader is None:
@@ -47,21 +65,31 @@ def load_core():
 
 
 def checked_path(value, core, *, directory=False, file=False):
+    raw_text = str(value)
     path = Path(value).expanduser()
     if not path.is_absolute() or ".." in path.parts:
         raise DeploymentError("paths must be absolute and cannot contain parent traversal")
-    if IS_WINDOWS and (str(path).startswith("\\\\") or ":" in str(path)[2:]):
+    if IS_WINDOWS and (raw_text.startswith(("\\\\", "//")) or str(path).startswith("\\\\") or ":" in str(path)[2:]):
         raise DeploymentError("network paths and alternate data streams are not accepted")
     for item in (*reversed(path.parents), path):
         if core.is_reparse_or_link(item):
             raise DeploymentError(f"linked or unsafe reparse path: {item}")
-    if path.resolve() != path:
+    resolved_raw = path.resolve()
+    for item in (*reversed(resolved_raw.parents), resolved_raw):
+        if core.is_reparse_or_link(item):
+            raise DeploymentError(f"linked or unsafe reparse path: {item}")
+    resolved = Path(_strip_win_drive_prefix(str(resolved_raw)))
+    if IS_WINDOWS and hasattr(core, "_expand_windows_short_path"):
+        expected = Path(_strip_win_drive_prefix(core._expand_windows_short_path(str(path))))
+    else:
+        expected = path
+    if resolved != expected:
         raise DeploymentError(f"path must use its canonical spelling: {path}")
-    if directory and not path.is_dir():
-        raise DeploymentError(f"directory does not exist: {path}")
-    if file and (not path.is_file() or path.stat().st_nlink != 1):
-        raise DeploymentError(f"independent regular file required: {path}")
-    return path
+    if directory and not resolved.is_dir():
+        raise DeploymentError(f"directory does not exist: {resolved}")
+    if file and (not resolved.is_file() or resolved.stat().st_nlink != 1):
+        raise DeploymentError(f"independent regular file required: {resolved}")
+    return resolved
 
 
 def overlaps(left, right):
@@ -135,12 +163,18 @@ def build_plan(args, core):
         raise DeploymentError("filesystem roots cannot be deployment or workspace roots")
     if overlaps(bridge_home, workspace) or overlaps(bridge_home, repo):
         raise DeploymentError("bridge control files must be outside the workspace and source repository")
-    user_home = Path.home()
-    if bridge_home == user_home or user_home.is_relative_to(bridge_home):
-        raise DeploymentError("bridge-home cannot contain the user home directory")
-    for client_home in (user_home / name for name in (".codex", ".claude", ".gemini", ".dsh")):
-        if overlaps(bridge_home, client_home):
-            raise DeploymentError("bridge-home cannot overlap a client configuration directory")
+    raw_home = Path.home()
+    home_variants = {raw_home}
+    with contextlib.suppress(DeploymentError, OSError):
+        home_variants.add(checked_path(raw_home, core, directory=True))
+    with contextlib.suppress(OSError):
+        home_variants.add(raw_home.resolve())
+    for user_home in home_variants:
+        if bridge_home == user_home or user_home.is_relative_to(bridge_home):
+            raise DeploymentError("bridge-home cannot contain the user home directory")
+        for client_home in (user_home / name for name in (".codex", ".claude", ".gemini", ".dsh")):
+            if overlaps(bridge_home, client_home):
+                raise DeploymentError("bridge-home cannot overlap a client configuration directory")
     for name in ("bridge-config.json", "mcp-config.json", "service.json", "package.json", "package-lock.json"):
         candidate = checked_path(bridge_home / name, core)
         if candidate.exists():
@@ -193,11 +227,9 @@ def configurations(plan, core):
     session_id = previous.get("session_id") or "gemini-web-" + uuid.uuid4().hex
     if not isinstance(session_id, str) or not session_id.strip() or session_id == "unknown_session":
         raise DeploymentError("existing bridge session ID is invalid")
-    codex_home = Path.home() / ".codex"
-    harness = codex_home / "skills/cae-harness/scripts/cae_harness.py"
-    safety_core = codex_home / "hooks/_lib/uguard_core.py"
-    checked_path(harness, core, file=True)
-    checked_path(safety_core, core, file=True)
+    codex_home = checked_path(Path.home() / ".codex", core, directory=True)
+    harness = checked_path(codex_home / "skills/cae-harness/scripts/cae_harness.py", core, file=True)
+    safety_core = checked_path(codex_home / "hooks/_lib/uguard_core.py", core, file=True)
     python = sys.executable
     grounding = subprocess.list2cmdline([python, "-B", "-X", "utf8", str(harness), "check-grounding",
                                         "--target", ".", "--strict", "--doc-hygiene"])
@@ -259,12 +291,22 @@ def deploy(plan, core):
     proxy_entry = checked_path(proxy_dir / "dist/index.js", core, file=True)
     config, proxy = configurations(plan, core)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
-    for name, value in (("bridge-config.json", config), ("mcp-config.json", proxy)):
-        path = checked_path(bridge_home / name, core)
-        if path.exists():
-            checked_path(path, core, file=True)
-            core.atomic_write_bytes(bridge_home / f"{name}.{stamp}.bak", path.read_bytes(), reject_hardlink=True)
-        core.atomic_write_json(path, value, reject_hardlink=True)
+    backups: list[tuple[Path, Path]] = []
+    try:
+        for name, value in (("bridge-config.json", config), ("mcp-config.json", proxy)):
+            path = checked_path(bridge_home / name, core)
+            if path.exists():
+                checked_path(path, core, file=True)
+                bak_path = bridge_home / f"{name}.{stamp}.bak"
+                core.atomic_write_bytes(bak_path, path.read_bytes(), reject_hardlink=True)
+                backups.append((path, bak_path))
+            core.atomic_write_json(path, value, reject_hardlink=True)
+    except Exception:
+        for orig_path, bak_path in reversed(backups):
+            with contextlib.suppress(OSError, ValueError):
+                if bak_path.is_file():
+                    core.atomic_write_bytes(orig_path, bak_path.read_bytes(), reject_hardlink=True)
+        raise
     old = check_old_listener(listeners(), plan["expected_proxy_pid"], plan["expected_proxy_start"])
     if old is not None:
         subprocess.run(["taskkill.exe", "/PID", str(old["pid"]), "/T", "/F"], check=True)
@@ -315,10 +357,21 @@ def deploy(plan, core):
                         process.wait(timeout=2)
             except (OSError, subprocess.SubprocessError):
                 pass
+        restored_backups = False
+        if backups:
+            restored_all = True
+            for orig_path, bak_path in reversed(backups):
+                try:
+                    if bak_path.is_file():
+                        core.atomic_write_bytes(orig_path, bak_path.read_bytes(), reject_hardlink=True)
+                except (OSError, ValueError):
+                    restored_all = False
+            restored_backups = restored_all
         service.update(status="failed", error=str(exc),
                        pid=process.pid if process is not None else None,
                        exit_code=process.poll() if process is not None else None,
-                       cleanup_attempted=cleanup_attempted)
+                       cleanup_attempted=cleanup_attempted,
+                       restored_backups=restored_backups)
         service.pop("verified_at", None)
         service.pop("stop_command", None)
         with contextlib.suppress(OSError, ValueError):

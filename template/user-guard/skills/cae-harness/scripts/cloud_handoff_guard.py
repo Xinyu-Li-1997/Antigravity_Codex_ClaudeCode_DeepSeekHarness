@@ -102,18 +102,21 @@ def _load_uguard_primitives() -> Tuple[Callable[[Path], bool], Callable[[Iterabl
 is_reparse_or_link, sorted_posix_paths = _load_uguard_primitives()
 
 _BATCH_NAME_RE = re.compile(r"^\d{8}_[A-Za-z0-9_\-\u4e00-\u9fff]{1,64}$")
-_WIN_ILLEGAL_CHAR_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_WIN_ILLEGAL_CHAR_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WIN_RESERVED_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
     | {f"LPT{i}" for i in range(1, 10)}
     | {"COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3"}
 )
-_JUNK_DIR_NAMES = frozenset({
-    ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    "_gemini_handoff", ".cae_ref_inputs", ".sandbox-secrets", ".venv", "venv", "node_modules", ".lake",
-})
-_JUNK_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db", ".git"})
+_JUNK_DIR_NAMES = frozenset(
+    name.casefold()
+    for name in (
+        ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        "_gemini_handoff", ".cae_ref_inputs", ".sandbox-secrets", ".venv", "venv", "node_modules", ".lake",
+    )
+)
+_JUNK_FILE_NAMES = frozenset(name.casefold() for name in (".DS_Store", "Thumbs.db", ".git"))
 _JUNK_SUFFIXES = (".pyc", ".pyo", ".lock")
 _MAX_PREFLIGHT_FILE_BYTES = 64 * 1024 * 1024
 
@@ -243,7 +246,7 @@ def _has_dotdot_segment(raw: str) -> bool:
 
 
 def _check_ancestor_links(target: Path) -> Optional[str]:
-    cur = target if target.is_absolute() else (Path.cwd() / target)
+    cur = Path(os.path.abspath(os.path.expanduser(str(target))))
     parts = cur.parts
     if not parts:
         return None
@@ -262,10 +265,12 @@ def _is_same_or_subpath_casefold(candidate: Path, parent: Path) -> bool:
 
 
 def _validate_ntfs_entry_name(name: str) -> Optional[str]:
+    if name == "-":
+        return "禁止使用单连字符 '-' 作为文件名或目录名（避免命令行校验工具误判为标准输入）"
     if name.endswith((" ", ".")):
         return f"文件名或目录名含尾随空格或尾随句点（同步至 Windows NTFS 会被静默截断）: {name!r}"
     if _WIN_ILLEGAL_CHAR_RE.search(name):
-        return f"包含 Windows NTFS 非法字符或控制字符: {name!r}"
+        return f"包含 Windows NTFS 非法字符、路径分隔符或控制字符: {name!r}"
     stem = unicodedata.normalize("NFC", name).split(".", 1)[0].upper()
     if stem in _WIN_RESERVED_STEMS:
         return f"命中 Windows NTFS 保留设备名: {name!r}"
@@ -273,13 +278,14 @@ def _validate_ntfs_entry_name(name: str) -> Optional[str]:
 
 
 def _is_junk_filename(name: str) -> bool:
-    if name in _JUNK_FILE_NAMES:
+    folded = name.casefold()
+    if folded in _JUNK_FILE_NAMES:
         return True
-    if name.endswith(_JUNK_SUFFIXES):
+    if folded.endswith(_JUNK_SUFFIXES):
         return True
-    if name.startswith("diag-lock-"):
+    if folded.startswith("diag-lock-"):
         return True
-    if ".tmp." in name or name.endswith(".tmp"):
+    if ".tmp." in folded or folded.endswith(".tmp"):
         return True
     return False
 
@@ -319,16 +325,20 @@ def _scan_text_lines_for_leaks(
                     "pattern": tok_name,
                     "detail": f"第 {line_no} 行疑似包含明文密钥或令牌 ({tok_name})，已脱敏拦截",
                 })
+        found_kv = False
         for kv_re in (_KV_QUOTED_SECRET_RE, _KV_UNQUOTED_ENV_SECRET_RE):
-            m_kv = kv_re.search(line)
-            if m_kv and not _is_safe_secret_placeholder(m_kv.group(2)):
-                violations.append({
-                    "rule": "PLAINTEXT_TOKEN_LEAK",
-                    "rel_path": rel_path,
-                    "line": line_no,
-                    "pattern": f"kv_secret:{m_kv.group(1)}",
-                    "detail": f"第 {line_no} 行疑似包含明文键值凭据赋值 ({m_kv.group(1)})，已脱敏拦截",
-                })
+            for m_kv in kv_re.finditer(line):
+                if not _is_safe_secret_placeholder(m_kv.group(2)):
+                    violations.append({
+                        "rule": "PLAINTEXT_TOKEN_LEAK",
+                        "rel_path": rel_path,
+                        "line": line_no,
+                        "pattern": f"kv_secret:{m_kv.group(1)}",
+                        "detail": f"第 {line_no} 行疑似包含明文键值凭据赋值 ({m_kv.group(1)})，已脱敏拦截",
+                    })
+                    found_kv = True
+                    break
+            if found_kv:
                 break
 
 
@@ -352,7 +362,7 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         })
         return 2, {"ok": False, "subcommand": "preflight", "violations": violations}
 
-    batch_dir = Path(raw_batch).resolve()
+    batch_dir = Path(os.path.abspath(os.path.expanduser(raw_batch))).resolve()
     if not batch_dir.exists() or not batch_dir.is_dir():
         violations.append({
             "rule": "UNSAFE_OR_LINKED_PATH",
@@ -387,7 +397,7 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
                 "detail": "manifest_out 路径含 '..' 段或位于符号链接之下",
             })
         else:
-            manifest_out_path = Path(raw_manifest).resolve()
+            manifest_out_path = Path(os.path.abspath(os.path.expanduser(raw_manifest))).resolve()
             if (
                 manifest_out_path == batch_dir
                 or manifest_out_path.is_relative_to(batch_dir)
@@ -415,7 +425,24 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 
     for cur_root, dirnames, filenames in os.walk(batch_dir, topdown=True, onerror=_on_walk_error, followlinks=False):
         cur_path = Path(cur_root)
-        rel_dir = "." if cur_path == batch_dir else cur_path.relative_to(batch_dir).as_posix()
+        if cur_path == batch_dir:
+            rel_dir = "."
+        else:
+            try:
+                cur_resolved = cur_path.resolve()
+                if cur_resolved == batch_dir:
+                    cur_path = batch_dir
+                    rel_dir = "."
+                else:
+                    rel_dir = cur_resolved.relative_to(batch_dir).as_posix()
+                    cur_path = batch_dir / rel_dir
+            except (OSError, ValueError) as walk_exc:
+                violations.append({
+                    "rule": "UNSAFE_OR_LINKED_PATH",
+                    "rel_path": str(cur_path),
+                    "detail": f"遍历路径越出批次根目录或无法规范化: {walk_exc}",
+                })
+                continue
 
         seen_casefold: Dict[str, str] = {}
         for entry_name in list(dirnames) + list(filenames):
@@ -449,7 +476,7 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
                     "detail": "待回传目录树内禁止包含符号链接或重解析点子目录",
                 })
                 continue
-            if dname in _JUNK_DIR_NAMES or dname.startswith("diag-lock-"):
+            if dname.casefold() in _JUNK_DIR_NAMES or dname.casefold().startswith("diag-lock-"):
                 violations.append({
                     "rule": "EMPTY_OR_JUNK_ENTRY",
                     "rel_path": drel,
@@ -640,6 +667,7 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     eof_list = _safe_eof_tag("EOF_LIST")
     eof_sha = _safe_eof_tag("EOF_SHA")
     eof_files = _safe_eof_tag("EOF_FILES")
+    safe_checksum_block = "\n".join(f"{entry['sha256']}  ./{entry['rel_path']}" for entry in file_entries)
     host_merge_commands = (
         [
             (
@@ -648,10 +676,10 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
                 f"actual_list=$(find . -type f | sed 's|^\\./||' | LC_ALL=C sort)\n"
                 f"expected_list=$(cat <<'{eof_list}'\n{rel_list_block}\n{eof_list}\n)\n"
                 f"test \"$actual_list\" = \"$expected_list\"\n"
-                f"sha256sum -c <<'{eof_sha}'\n{checksum_block}\n{eof_sha}\n"
-                f"while IFS= read -r rel; do d=$(dirname -- \"$rel\"); test ! -L \"../../$rel\"; test ! -d \"../../$rel\"; mkdir -p -- \"../../$d\"; cp -f -- \"$rel\" \"../../$rel\"; done <<'{eof_files}'\n{rel_list_block}\n{eof_files}\n)"
+                f"sha256sum -c <<'{eof_sha}'\n{safe_checksum_block}\n{eof_sha}\n"
+                f"while IFS= read -r rel; do d=$(dirname -- \"$rel\"); cur=\"../..\"; IFS=/ read -ra _segs <<< \"$d\"; for _s in \"${{_segs[@]}}\"; do [ -z \"$_s\" ] || [ \"$_s\" = \".\" ] && continue; cur=\"$cur/$_s\"; test ! -L \"$cur\"; done; test ! -L \"../../$rel\"; test ! -d \"../../$rel\"; mkdir -p -- \"../../$d\"; cp -f -- \"$rel\" \"../../$rel\"; done <<'{eof_files}'\n{rel_list_block}\n{eof_files}\n)"
             ),
-            "git status --short && git diff  # 若含 ?? 新增未跟踪文件请一并逐文件审阅",
+            "git status --short && git diff  # 推荐优先使用上游 install.py --verify-handoff / --apply-handoff 校验合入",
         ]
         if ok
         else []
@@ -675,9 +703,10 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     }
 
     if ok and manifest_out_path is not None:
+        manifest_payload = {**result, "batch_dir": handoff_rel}
         manifest_out_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_out_path.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -885,8 +914,8 @@ def _scan_axiom_cases(workspace: Path, max_files: int, warnings: List[str]) -> L
 
 
 def _scan_downloads(workspace: Path, downloads_rel: str, max_files: int, warnings: List[str]) -> Dict[str, Any]:
-    if _has_dotdot_segment(downloads_rel):
-        warnings.append(f"downloads_dir 参数包含 '..' 段，已跳过: {downloads_rel}")
+    if _has_dotdot_segment(downloads_rel) or Path(downloads_rel).is_absolute() or ":" in downloads_rel:
+        warnings.append(f"downloads_dir 参数必须为工作区内不含 '..' 的相对路径，已跳过: {downloads_rel}")
         return {
             "exists": False,
             "dir_rel_path": downloads_rel,
@@ -895,8 +924,19 @@ def _scan_downloads(workspace: Path, downloads_rel: str, max_files: int, warning
             "truncated": False,
             "files": [],
         }
-    dl_path = workspace / downloads_rel
-    if not os.path.lexists(dl_path) or is_reparse_or_link(dl_path) or not dl_path.is_dir():
+    dl_raw = workspace / downloads_rel
+    if not os.path.lexists(dl_raw) or is_reparse_or_link(dl_raw) or not dl_raw.is_dir():
+        return {
+            "exists": False,
+            "dir_rel_path": downloads_rel.replace("\\", "/"),
+            "file_count": 0,
+            "total_bytes": 0,
+            "truncated": False,
+            "files": [],
+        }
+    dl_path = dl_raw.resolve()
+    if not dl_path.is_relative_to(workspace):
+        warnings.append(f"downloads_dir 解析后越出工作区，已跳过: {downloads_rel}")
         return {
             "exists": False,
             "dir_rel_path": downloads_rel.replace("\\", "/"),
@@ -914,7 +954,11 @@ def _scan_downloads(workspace: Path, downloads_rel: str, max_files: int, warning
         for fname in filenames:
             fpath = cur_p / fname
             if is_reparse_or_link(fpath):
-                warnings.append(f"downloads 内跳过符号链接: {fpath.relative_to(workspace).as_posix()}")
+                try:
+                    rel_skip = fpath.resolve().relative_to(workspace).as_posix()
+                except (OSError, ValueError):
+                    rel_skip = fpath.name
+                warnings.append(f"downloads 内跳过符号链接: {rel_skip}")
                 continue
             try:
                 st = os.lstat(fpath)
@@ -977,7 +1021,7 @@ def run_resume_check(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "subcommand": "resume-check",
             "error": f"workspace 路径非法、含 '..' 段或处于符号链接之下: {raw_ws!r}",
         }
-    ws = Path(raw_ws).resolve()
+    ws = Path(os.path.abspath(os.path.expanduser(raw_ws))).resolve()
     if not ws.exists() or not ws.is_dir():
         return 2, {
             "ok": False,

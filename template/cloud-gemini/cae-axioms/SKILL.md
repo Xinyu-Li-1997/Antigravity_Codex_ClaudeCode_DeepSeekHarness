@@ -23,7 +23,7 @@ description: >
 | `scripts/axiom_kernel.py` 与 `scripts/_axiom_lib/` | 新核入口、推导图处理和有限模型求值 |
 | `scripts/axiom_gate.py` | 现役案卷、ROM、`portfolio` 和 `packet_replay` 兼容流程 |
 
-导出包同时提供 `SequentCore`、`MathSignatures`、`MechanicsSignatures`、`EpistemicSignatures` 标准签名库及四份既有兼容骨架。Lean 源码以 `.lean.txt` 保存，由 `restore_lean_files.py` 核对清单后还原。
+导出包同时提供 `SequentCore`、`MathSignatures`、`MechanicsSignatures`、`EpistemicSignatures` 四份标准签名库、四份既有兼容骨架与 `KernelAudit.lean` 审计驱动（共九份）。Lean 源码以 `.lean.txt` 保存，由 `restore_lean_files.py` 核对清单后还原。
 
 ## 二、新核的执行和证据范围
 

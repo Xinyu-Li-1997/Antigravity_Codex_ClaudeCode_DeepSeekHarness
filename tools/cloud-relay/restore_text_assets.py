@@ -45,6 +45,7 @@ def _check_no_links_in_chain(path: Path) -> None:
 
 
 def _atomic_write_bytes_no_hardlink(dst: Path, data: bytes) -> None:
+    _check_no_links_in_chain(dst.parent)
     if os.path.lexists(dst):
         st = os.lstat(dst)
         if _is_link_or_reparse(dst) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
@@ -57,7 +58,16 @@ def _atomic_write_bytes_no_hardlink(dst: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, dst)
+        _check_no_links_in_chain(dst.parent)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, dst)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt >= 4:
+                    raise
+                import time
+                time.sleep(0.02 * (attempt + 1))
     except BaseException:
         if os.path.lexists(tmp_name):
             os.unlink(tmp_name)
@@ -100,7 +110,10 @@ def restore_wrapped_files(
                 raise ValueError(f"SHA-256 清单包含非法相对路径键: {k!r}")
             if len(vs) != 64 or any(c not in _HEX64_CHARS for c in vs):
                 raise ValueError(f"SHA-256 清单包含非法摘要值 ({ks}): {v!r}")
-            expected_hashes["/".join(segs)] = vs
+            norm_k = "/".join(segs)
+            if norm_k in expected_hashes:
+                raise ValueError(f"SHA-256 清单存在归一化后重复的相对路径键: {norm_k!r}")
+            expected_hashes[norm_k] = vs
 
     staged_writes: List[tuple[Path, str, bytes]] = []
     hash_mismatches: List[Dict[str, str]] = []
@@ -123,6 +136,8 @@ def restore_wrapped_files(
             if _is_link_or_reparse(src) or not stat.S_ISREG(st_src.st_mode) or not src.resolve().is_relative_to(root_real):
                 raise ValueError(f"封装源文件非法、为符号链接或越界: {src}")
             dst = src.with_name(fn[: -len(outer_ext)])
+            if dst.name.endswith(wrapped_suffix):
+                raise ValueError(f"还原目标文件名禁止继续命中封装后缀 {wrapped_suffix!r}: {dst}")
             if _is_link_or_reparse(dst) or not dst.parent.resolve().is_relative_to(root_real):
                 raise ValueError(f"还原目标路径为符号链接或越界: {dst}")
             if os.path.lexists(dst):
@@ -165,7 +180,11 @@ def main() -> int:
     parser.add_argument("--manifest", default="", help="必选或可选的期望 SHA-256 JSON 清单路径")
     args = parser.parse_args()
     mp = Path(args.manifest) if args.manifest else None
-    rep = restore_wrapped_files(Path(args.root_dir), args.suffix, mp)
+    try:
+        rep = restore_wrapped_files(Path(args.root_dir), args.suffix, mp)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
     print(json.dumps(rep, ensure_ascii=False, indent=2))
     return 0 if rep["ok"] else 1
 

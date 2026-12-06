@@ -61,11 +61,19 @@ def restore_skill_lean_files(skill_root: Path | None = None) -> dict[str, object
     raw_doc = json.loads(manifest_file.read_text(encoding="utf-8"))
     if not isinstance(raw_doc, dict) or not raw_doc:
         raise RuntimeError(f"lean_sha256_manifest.json 内容必须为非空 JSON 对象: {manifest_file}")
-    expected = {str(k): str(v) for k, v in raw_doc.items()}
+    expected: dict[str, str] = {}
+    for k, v in raw_doc.items():
+        ks = str(k).strip().replace("\\", "/")
+        if not ks or ks in expected:
+            raise RuntimeError(f"lean_sha256_manifest.json 含空键或重复键: {k!r}")
+        expected[ks] = str(v).strip().lower()
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise RuntimeError(f"无法完整枚举技能目录: {exc}") from exc
 
     staged: list[tuple[Path, str, bytes]] = []
     mismatches: list[dict[str, str]] = []
-    for cur_root, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for cur_root, dirnames, filenames in os.walk(root, topdown=True, onerror=_on_walk_error, followlinks=False):
         cpath = Path(cur_root)
         for d in dirnames:
             if _is_link_or_reparse(cpath / d):
@@ -93,6 +101,7 @@ def restore_skill_lean_files(skill_root: Path | None = None) -> dict[str, object
 
     if ok:
         for dst, _, raw in staged:
+            _check_chain(dst.parent)
             if os.path.lexists(dst):
                 st_dst = os.lstat(dst)
                 if not stat.S_ISREG(st_dst.st_mode) or st_dst.st_nlink > 1:
@@ -105,7 +114,16 @@ def restore_skill_lean_files(skill_root: Path | None = None) -> dict[str, object
                     fh.write(raw)
                     fh.flush()
                     os.fsync(fh.fileno())
-                os.replace(tmp_name, dst)
+                _check_chain(dst.parent)
+                for attempt in range(5):
+                    try:
+                        os.replace(tmp_name, dst)
+                        break
+                    except PermissionError:
+                        if os.name != "nt" or attempt >= 4:
+                            raise
+                        import time
+                        time.sleep(0.02 * (attempt + 1))
             except BaseException:
                 if os.path.lexists(tmp_name):
                     os.unlink(tmp_name)
@@ -123,7 +141,11 @@ def restore_skill_lean_files(skill_root: Path | None = None) -> dict[str, object
 
 
 def main() -> int:
-    report = restore_skill_lean_files()
+    try:
+        report = restore_skill_lean_files()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
     print(json.dumps(report, ensure_ascii=False))
     return 0 if report["ok"] else 1
 

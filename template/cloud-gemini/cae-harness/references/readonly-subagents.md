@@ -42,7 +42,7 @@
 
 ## `clean-room-reviewer`：云端净室无倾向盲审模板
 
-**适用场景**：在云端替代本机跨端 `--isolation clean_room`，用于重要文稿读者视角盲读、架构方案独立复核或 `cae-axioms` 复演包（`export-packet`）无倾向盲判。
+**适用场景**：在云端替代本机跨端 `--isolation clean_room`，用于重要文稿读者视角盲读、架构方案独立复核或 `cae-axioms` 翻译保真包（`export-faithfulness-packet`）与复演包（`export-packet`）无倾向盲判。
 
 **构造要求**：
 

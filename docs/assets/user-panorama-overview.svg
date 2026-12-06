@@ -140,7 +140,7 @@
     <rect x="758" y="586" width="632" height="88" rx="10" fill="#ffffff" stroke="#edd08f"/>
     <text x="776" y="610" class="subhead">离线核查、票据登记与机械对账</text>
     <text x="776" y="634" class="small">• plan 离线核查路由与额度并落票据卡；对话展三句话摘要与链接，获批登记后执行</text>
-    <text x="776" y="656" class="small">• 完工自动生成 reconcile 机械对账表；三端 Stop 钩子硬核验账单与回执链接</text>
+    <text x="776" y="656" class="small">• 完工自动生成 reconcile 变更核对表；三端 Stop 钩子硬核验账单与回执链接</text>
   </g>
 
   <!-- Upward Foundation Support Arrows: Layer 3 supports Layer 2 -->
@@ -207,9 +207,9 @@
     <rect x="502" y="1036" width="436" height="106" rx="12" fill="#ffffff" stroke="#c8b7e6"/>
     <rect x="820" y="1048" width="104" height="22" rx="11" fill="#ede9fe"/>
     <text x="872" y="1063" text-anchor="middle" class="pill-purple">下发至四端</text>
-    <text x="520" y="1064" class="card-title">cae-axioms · 公理审查状态机</text>
-    <text x="520" y="1092" class="small">四层无环法典与双档状态机（core / cae），</text>
-    <text x="520" y="1116" class="small">可选纯核 Lean 4 校验与净室 packet_replay。</text>
+    <text x="520" y="1064" class="card-title">cae-axioms · 公理审查与核验</text>
+    <text x="520" y="1092" class="small">带类型相继式核验与双档状态机（core / cae），</text>
+    <text x="520" y="1116" class="small">可选 Lean 4 证明绑定、真内核校验与净室复演。</text>
   </g>
 
   <g>

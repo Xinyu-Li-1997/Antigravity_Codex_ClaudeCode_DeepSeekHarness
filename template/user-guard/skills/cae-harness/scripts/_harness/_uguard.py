@@ -161,6 +161,24 @@ def is_reparse_or_link(path: Path) -> bool:
     return _bootstrap_is_link(path)
 
 
+def has_unsafe_hardlink(
+    path: Path,
+    nlink: Optional[int] = None,
+    *,
+    link_check: Optional[Callable[[Path], bool]] = None,
+) -> bool:
+    core = _load_uguard_core()
+    if core is not None and hasattr(core, "has_unsafe_hardlink"):
+        return bool(core.has_unsafe_hardlink(path, nlink, link_check=link_check))
+    p = path if isinstance(path, Path) else Path(path)
+    if nlink is None:
+        try:
+            nlink = p.lstat().st_nlink
+        except OSError:
+            return True
+    return not (isinstance(nlink, int) and not isinstance(nlink, bool) and nlink <= 1)
+
+
 def sorted_posix_paths(paths: Iterable[Path], root: Path) -> List[Path]:
     core = _load_uguard_core()
     if core is not None:

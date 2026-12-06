@@ -129,9 +129,9 @@ def _merge_pre_tool_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Dict[st
     sys2 = str(r2.get("systemMessage") or "")
     merged_sys = "\n\n".join(x for x in (sys1, sys2) if x)
     if d1 == "deny":
-        return r1
+        return {**r1, "systemMessage": merged_sys} if merged_sys else r1
     if d2 == "deny":
-        return r2
+        return {**r2, "systemMessage": merged_sys} if merged_sys else r2
     if d1 == "ask":
         merged = dict(r1)
         ctx2 = str(hso2.get("additionalContext") or "")

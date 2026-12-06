@@ -1581,9 +1581,21 @@ def _protect_human_lock_destination(path):
     path_fn = getattr(core, 'human_locks_path', None) if core is not None else getattr(_uguard, 'human_locks_path', None)
     if not callable(path_fn):
         raise HarnessError('缺少人工锁路径校验原语', 'blocked')
-    directory = path_fn().parent
-    target = Path(os.path.abspath(path))
-    if target.is_relative_to(directory) or directory.is_relative_to(target):
+    expand_fn = getattr(core, '_expand_windows_short_path', None) if core is not None else None
+    raw_dir = path_fn().parent
+    raw_target = Path(os.path.abspath(path))
+    dir_variants = {raw_dir}
+    target_variants = {raw_target}
+    with contextlib.suppress(OSError):
+        dir_variants.add(raw_dir.resolve())
+    with contextlib.suppress(OSError):
+        target_variants.add(raw_target.resolve())
+    if os.name == 'nt' and callable(expand_fn):
+        with contextlib.suppress(OSError):
+            dir_variants.add(Path(expand_fn(str(raw_dir))))
+        with contextlib.suppress(OSError):
+            target_variants.add(Path(expand_fn(str(raw_target))))
+    if any(t.is_relative_to(d) or d.is_relative_to(t) for d in dir_variants for t in target_variants):
         raise HarnessError('策略目录仅限管理员在代理之外维护', 'blocked', human_lock_reason='protected_policy')
 
 

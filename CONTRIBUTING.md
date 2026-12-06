@@ -43,7 +43,8 @@ python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 python3 -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py check-grounding --target . --strict --doc-hygiene
 python3 -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 
-# 若本机已安装 Lean 4，改动 cae-axioms 骨架或内核驱动时请补充真内核校验：
+# 若本机已安装 Lean 4，改动 cae-axioms 签名库、骨架或内核驱动时请补充真内核校验：
+python -B -X utf8 template/user-guard/skills/cae-axioms/scripts/axiom_kernel.py check-lean --run-lean
 python -B -X utf8 template/user-guard/skills/cae-axioms/scripts/axiom_gate.py check-lean --profile cae --run-lean
 ```
 
@@ -62,4 +63,4 @@ python -B -X utf8 template/user-guard/skills/cae-axioms/scripts/axiom_gate.py ch
 
 This English summary is provided for convenience only; in case of discrepancy, the Chinese text prevails, while the English text of [LICENSE](LICENSE) and [Developer Certificate of Origin 1.1](https://developercertificate.org/) governs their respective terms.
 
-Unless you explicitly state otherwise, all contributions intentionally submitted for inclusion in this repository are licensed under [Apache License 2.0](LICENSE) (Section 5) without additional terms, while you retain copyright in your contributions. Every commit must include a `Signed-off-by` line (`git commit -s`, preferably using your GitHub `noreply` address) certifying compliance with Developer Certificate of Origin 1.1. Contributors must ensure proper employer authorization where applicable, independent human review of AI-assisted changes, and absence of incompatible strong Copyleft code or sensitive credentials. New `.py`, `.sh`, `.ps1`, and `.lean` files require SPDX Apache-2.0 headers, and changes must stay within the Python 3.11+ standard library while passing `check-grounding --target . --strict --doc-hygiene` plus the full offline `unittest` suite on Windows (`python`) or WSL2/Linux (`python3`) (plus optional `axiom_gate.py check-lean --profile cae --run-lean` when Lean 4 is installed and `cae-axioms` is modified).
+Unless you explicitly state otherwise, all contributions intentionally submitted for inclusion in this repository are licensed under [Apache License 2.0](LICENSE) (Section 5) without additional terms, while you retain copyright in your contributions. Every commit must include a `Signed-off-by` line (`git commit -s`, preferably using your GitHub `noreply` address) certifying compliance with Developer Certificate of Origin 1.1. Contributors must ensure proper employer authorization where applicable, independent human review of AI-assisted changes, and absence of incompatible strong Copyleft code or sensitive credentials. New `.py`, `.sh`, `.ps1`, and `.lean` files require SPDX Apache-2.0 headers, and changes must stay within the Python 3.11+ standard library while passing `check-grounding --target . --strict --doc-hygiene` plus the full offline `unittest` suite on Windows or WSL2 and Linux, together with optional `axiom_kernel.py check-lean --run-lean` and `axiom_gate.py check-lean --profile cae --run-lean` when Lean 4 is installed and `cae-axioms` is modified.

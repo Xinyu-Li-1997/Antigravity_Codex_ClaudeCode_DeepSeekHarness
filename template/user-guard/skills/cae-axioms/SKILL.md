@@ -3,7 +3,7 @@ name: cae-axioms
 description: >
   面向形式逻辑、科学计算与理性力学建模的按需公理审查技能。
   提供带类型相继式核验、有限模型独立求值、项目 Lean 证明绑定与现役状态机兼容流程。
-  仅在用户明确点名调用时按单向依赖序位执行审查。
+  仅在用户明确点名调用时按分册依赖顺序执行审查。
 ---
 
 # 公理审查技能与带类型相继式核验
@@ -48,7 +48,7 @@ description: >
 
 新核从待证相继式生成期望类型，再以该类型接受指名定理。只有生成的绑定见证及项目证明实际通过 Lean 编译和现役真内核审计，才能消除对应证明义务。仅找到定理名称、编译标准签名库或接收项目自报的类型描述，均不构成该绑定证明。
 
-未执行 `--run-lean` 时，项目对象证明保持未验证。`GRAPH_TYPECHECKED_UNCOMPILED` 记录结构检查状态。只有实际对目标相继式的证明已确认，才能给出 `KERNEL_VERIFIED`，其范围仍受明确前提和语境约束。
+未执行 `--run-lean` 时，含项目 `object_proof` 的证明义务记入 `UNVERIFIED_OBJECT_PROOF`（总体结论为 `PREMISE_DEFICIT_DETERMINED`）；无待证赤字且无需对象证明编译的推导图记录为 `GRAPH_TYPECHECKED_UNCOMPILED`。只有针对目标相继式的对象证明经实际编译和真内核审计确认后，才能给出 `KERNEL_VERIFIED`，其范围仍受明确前提和语境约束。
 
 ### 4. 标准签名库与翻译保真
 
@@ -68,7 +68,7 @@ description: >
 
 代理与降阶模型的 S4 校验仍要求强经典基线、全周期成本、在线复杂度解耦和子空间覆盖证据。`online_complexity_decoupled`、`subspace_coverage_verified` 缺省或置空时不能通过对应关口，肯定声明须附对应客观见证。载体传播、本体模态一致性和组合账本的依赖关系继续接受既有校验。
 
-状态机案卷的三档终态仍为 `STRUCTURE_PASSED`、`VERIFIED_NO_T` 和 `VERIFIED_T_ASSERTED`。达到 `PASSED_ALL_GATES` 须经 `verify-replay` 核对代码、工件、净室票据、零改动与逐关盲判。代码或见证漂移会使既有证书失活。`non_reflexive_textual` 书面评议保留原有证据等级。Lean 模块有循环导入时，门禁返回 `CYCLIC_LEAN_IMPORT`。
+状态机案卷的三档对外终态仍为 `STRUCTURE_PASSED`、`VERIFIED_NO_T` 和 `VERIFIED_T_ASSERTED`。命题状态达到 `PASSED_ALL_GATES`（对应 `VERIFIED_*` 终态）须经 `verify-replay` 核对代码、工件、净室票据、零改动与逐关盲判。代码或见证漂移会使既有证书失活。`non_reflexive_textual` 书面评议保留原有证据等级。Lean 模块有循环导入时，门禁返回 `CYCLIC_LEAN_IMPORT`。
 
 `axiom_gate.py` 中 `probe_exec` 的显式授权与限域验收继续属于现役兼容流程。新核的有限模型计算使用声明数据，两者在入口和回执中分别标识。四份既有 Lean 骨架的黄金哈希锁、ROM 判据、`portfolio` 和 `packet_replay` 均保留。
 

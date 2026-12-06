@@ -1278,6 +1278,152 @@ class TestV50SequentKernelBlindSuites(unittest.TestCase):
             self.assertIn("tgt", [r["step_id"] for r in rep_c24["refuted_steps"]])
             self.assertIsNotNone(rep_c24["finite_target_check"])
 
+    def test_v401_kernel_binding_and_mixed_model_soundness(self) -> None:
+        import sys as _sys
+        _lib_dir = str(REPO_ROOT / "template/user-guard/skills/cae-axioms/scripts")
+        if _lib_dir not in _sys.path:
+            _sys.path.insert(0, _lib_dir)
+        from _axiom_lib import faithfulness_packet, sequent_lean_proof
+
+        # 1) Generated Lean object binding witness qualifies root connectives against namespace shadowing
+        witness_info = sequent_lean_proof.build_lean_witness(
+            {
+                "sorts": ["Val"],
+                "operators": {"P": {"arg_sorts": ["Val"], "ret_sort": "Prop", "expanded_guards": []}},
+                "ctx": {"x": "Val"},
+                "in_exps": [["app", "P", [["var", "x"]]]],
+                "out_exp": [
+                    "iff",
+                    ["and", ["not", ["app", "P", [["var", "x"]]]], ["or", ["app", "P", [["var", "x"]]], ["app", "P", [["var", "x"]]]]],
+                    ["exists", "y", "Val", None, ["app", "P", [["var", "y"]]]],
+                ],
+                "unclosed_def_funcs": set(),
+            },
+            "MyNs.thm",
+            "DemoMod",
+        )
+        for root_tok in ("_root_.Not", "_root_.And", "_root_.Or", "_root_.Iff", "_root_.Exists"):
+            self.assertIn(root_tok, witness_info["source"])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 2) Spoofing reserved ObjectSequentBinding_ identifier inside project .lean file is blocked statically
+            spoof_file = tmp / "SpoofBind.lean"
+            spoof_file.write_text(
+                "set_option autoImplicit false\nnamespace ObjectSequentBinding_fake\ndef x : Nat := 0\nend ObjectSequentBinding_fake\ntheorem thm1 : True := trivial\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(faithfulness_packet._check_project_lean_source(spoof_file))
+            clean_file = tmp / "CleanBind.lean"
+            clean_file.write_text("set_option autoImplicit false\ntheorem thm1 : True := trivial\n", encoding="utf-8")
+            self.assertTrue(faithfulness_packet._check_project_lean_source(clean_file))
+
+            # 3) forall_intro alpha-renaming (premise uses free var y in closed eq_refl, universal conclusion binds z)
+            ir_alpha = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "Val"}],
+                "operators": [],
+                "claimed_premises": [],
+                "steps": [
+                    {"id": "p", "context": [{"var": "y", "sort": "Val"}], "inputs": [], "output": ["eq", ["var", "y"], ["var", "y"]], "source": "standard_sig", "rule": "eq_refl", "input_steps": []},
+                    {
+                        "id": "all_z", "context": [], "inputs": [],
+                        "output": ["forall", "z", "Val", None, ["eq", ["var", "z"], ["var", "z"]]],
+                        "source": "standard_sig", "rule": "forall_intro", "input_steps": ["p"],
+                    },
+                ],
+                "target_step_id": "all_z",
+            }
+            p_al = self._write_case(tmp / "al", ir_alpha)
+            rc_al, rep_al = _run_cli("check", "--ir", str(p_al), "--project-root", str(tmp / "al/proj"))
+            self.assertEqual(rc_al, 0, rep_al)
+            self.assertEqual(rep_al["verdict"], "GRAPH_TYPECHECKED_UNCOMPILED")
+
+            # 4) B1 & B2: Conservative function depending on base operator retains base_ops in refutation probe,
+            #    and domain-guard violation in refutation probe returns structured ILL_FORMED_GRAPH
+            ir_b1 = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "Val"}],
+                "operators": [
+                    {"name": "Base", "params": [{"var": "x", "sort": "Val"}], "ret_sort": "Val", "guards": []},
+                    {"name": "Good", "params": [{"var": "x", "sort": "Val"}], "ret_sort": "Prop", "guards": []},
+                ],
+                "definitions": [{
+                    "kind": "function", "name": "Wrap", "params": [{"var": "x", "sort": "Val"}], "ret_sort": "Val",
+                    "guards": [], "result_var": "r",
+                    "spec_body": ["eq", ["var", "r"], ["app", "Base", [["var", "x"]]]],
+                    "uniqueness_step_id": "u_wrap",
+                }],
+                "claimed_premises": [],
+                "steps": [
+                    {
+                        "id": "u_wrap", "context": [{"var": "x", "sort": "Val"}], "inputs": [],
+                        "output": ["exists_unique", "r", "Val", None, ["eq", ["var", "r"], ["app", "Base", [["var", "x"]]]]],
+                        "source": "open_premise", "input_steps": [],
+                    },
+                    {
+                        "id": "tgt", "context": [{"var": "x", "sort": "Val"}], "inputs": [],
+                        "output": ["app", "Good", [["app", "Wrap", [["var", "x"]]]]],
+                        "source": "open_premise", "input_steps": [],
+                    },
+                ],
+                "target_step_id": "tgt",
+                "refutation_probes": [{
+                    "target_step_id": "tgt",
+                    "assignment": {"x": 0},
+                    "finite_model": {
+                        "domains": {"Val": [0]},
+                        "operators": {
+                            "Base": {"table": [{"args": [0], "value": 0}]},
+                            "Wrap": {"table": [{"args": [0], "value": 0}]},
+                            "Good": {"table": [{"args": [0], "value": False}]},
+                        },
+                    },
+                }],
+            }
+            p_b1 = self._write_case(tmp / "b1_probe", ir_b1)
+            rc_b1, rep_b1 = _run_cli("check", "--ir", str(p_b1), "--project-root", str(tmp / "b1_probe/proj"))
+            self.assertEqual(rc_b1, 2)
+            self.assertEqual(rep_b1["verdict"], "REFUTED_BY_COUNTERMODEL")
+
+            # B3: Conservative function whose uniqueness is proved ONLY in finite_model cannot back polymorphic Lean proof
+            ir_b3_mix = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "sorts": [{"name": "Val"}],
+                "operators": [{"name": "Good", "params": [{"var": "x", "sort": "Val"}], "ret_sort": "Prop", "guards": []}],
+                "definitions": [{
+                    "kind": "function", "name": "FinOnly", "params": [{"var": "x", "sort": "Val"}], "ret_sort": "Val",
+                    "guards": [], "result_var": "r", "spec_body": ["eq", ["var", "r"], ["var", "x"]],
+                    "uniqueness_step_id": "u_fin",
+                }],
+                "claimed_premises": [],
+                "steps": [
+                    {
+                        "id": "u_fin", "context": [{"var": "x", "sort": "Val"}], "inputs": [],
+                        "output": ["exists_unique", "r", "Val", None, ["eq", ["var", "r"], ["var", "x"]]],
+                        "source": "object_proof", "input_steps": [], "proof": {"kind": "finite_model"},
+                    },
+                    {
+                        "id": "s_lean", "context": [{"var": "x", "sort": "Val"}], "inputs": [],
+                        "output": ["app", "Good", [["app", "FinOnly", [["var", "x"]]]]],
+                        "source": "object_proof", "input_steps": [],
+                        "proof": {"kind": "lean_file", "file": "proofs/Mix.lean", "theorem": "mix_thm"},
+                    },
+                ],
+                "target_step_id": "s_lean",
+                "finite_model": {
+                    "domains": {"Val": [0]},
+                    "operators": {
+                        "FinOnly": {"table": [{"args": [0], "value": 0}]},
+                        "Good": {"table": [{"args": [0], "value": True}]},
+                    },
+                },
+            }
+            p_b3m = self._write_case(tmp / "b3_mix", ir_b3_mix, {"proofs/Mix.lean": "set_option autoImplicit false\ntheorem mix_thm : True := trivial\n"})
+            rc_b3m, rep_b3m = _run_cli("check", "--ir", str(p_b3m), "--project-root", str(tmp / "b3_mix/proj"))
+            self.assertEqual(rc_b3m, 2)
+            self.assertEqual(rep_b3m["error_code"], "UNSUPPORTED_LEAN_BINDING")
+
 
 if __name__ == "__main__":
     unittest.main()

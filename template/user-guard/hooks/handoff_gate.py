@@ -1061,7 +1061,10 @@ def _handoff_document_snapshot(path: Path, *, include_text: bool = False) -> Opt
 
 def _record_handoff_baseline(state: Dict[str, Any], path: Path, transcript: Optional[Path] = None) -> None:
     baselines = state.setdefault("handoffFileBaselines", {})
-    key = str(path.absolute())
+    raw_abs = str(path.absolute())
+    if os.name == "nt" and hasattr(user_words._uguard_core, "_expand_windows_short_path"):
+        raw_abs = user_words._uguard_core._expand_windows_short_path(raw_abs)
+    key = raw_abs
     if key not in baselines:
         snapshot = _handoff_document_snapshot(path, include_text=True)
         if snapshot is not None:
@@ -2511,7 +2514,10 @@ def _codex_handoff_patch_paths(command: str, cwd: str) -> List[Path]:
         return []
     try:
         cwd_expanded = Path(os.path.expanduser(cwd.strip()))
-        lex_base = Path(os.path.abspath(str(cwd_expanded)))
+        lex_raw = os.path.abspath(str(cwd_expanded))
+        if os.name == "nt" and hasattr(user_words._uguard_core, "_expand_windows_short_path"):
+            lex_raw = user_words._uguard_core._expand_windows_short_path(lex_raw)
+        lex_base = Path(lex_raw)
         base = cwd_expanded.resolve()
         targets: List[Path] = []
         for kind, raw in edits:
@@ -2519,7 +2525,10 @@ def _codex_handoff_patch_paths(command: str, cwd: str) -> List[Path]:
             if not cleaned:
                 return []
             cand = Path(cleaned)
-            path = Path(os.path.abspath(str(cand if cand.is_absolute() else lex_base / cand)))
+            cand_abs = os.path.abspath(str(cand if cand.is_absolute() else lex_base / cand))
+            if os.name == "nt" and hasattr(user_words._uguard_core, "_expand_windows_short_path"):
+                cand_abs = user_words._uguard_core._expand_windows_short_path(cand_abs)
+            path = Path(cand_abs)
             resolved = path.resolve()
             rel_dirs = [part.lower() for part in resolved.relative_to(base).parts[:-1]] if resolved.is_relative_to(base) else []
             if (not (path.is_relative_to(lex_base) or path.is_relative_to(base))
@@ -2975,7 +2984,10 @@ def _claude_handoff_targets(raw_paths: List[str], cwd: str) -> List[Path]:
         return []
     try:
         cwd_expanded = Path(os.path.expanduser(cwd.strip()))
-        lex_base = Path(os.path.abspath(str(cwd_expanded)))
+        lex_raw = os.path.abspath(str(cwd_expanded))
+        if os.name == "nt" and hasattr(user_words._uguard_core, "_expand_windows_short_path"):
+            lex_raw = user_words._uguard_core._expand_windows_short_path(lex_raw)
+        lex_base = Path(lex_raw)
         base = cwd_expanded.resolve()
         targets = []
         for raw in raw_paths:
@@ -2985,7 +2997,10 @@ def _claude_handoff_targets(raw_paths: List[str], cwd: str) -> List[Path]:
             if "$" in raw_s or "`" in raw_s or re.search(r"%[A-Za-z_][A-Za-z_0-9]*%", raw_s):
                 return []
             raw_path = _resolve_candidate_path(raw, cwd)
-            path = Path(os.path.abspath(str(raw_path)))
+            cand_abs = os.path.abspath(str(raw_path))
+            if os.name == "nt" and hasattr(user_words._uguard_core, "_expand_windows_short_path"):
+                cand_abs = user_words._uguard_core._expand_windows_short_path(cand_abs)
+            path = Path(cand_abs)
             resolved = path.resolve()
             rel_dirs = [part.lower() for part in resolved.relative_to(base).parts[:-1]] if resolved.is_relative_to(base) else []
             if (not (path.is_relative_to(lex_base) or path.is_relative_to(base))

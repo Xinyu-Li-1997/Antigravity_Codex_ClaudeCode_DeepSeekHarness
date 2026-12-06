@@ -76,7 +76,7 @@ def _check_project_lean_source(path: Path) -> bool:
     cleaned = _strip_lean_comments_and_strings(raw_text)
     if not re.search(r"(?m)^\s*set_option\s+autoImplicit\s+false\s*$", cleaned):
         return False
-    if re.search(r"\bnamespace\s+CaeAxioms\b", cleaned):
+    if re.search(r"\b(?:namespace\s+CaeAxioms|ObjectSequentBinding_)", cleaned):
         return False
     return True
 
@@ -131,8 +131,9 @@ def verify_object_proof_step(
         rel_f, thm = str(op_spec.get("file") or ""), checked_lean_name(op_spec.get("theorem"))
         if not rel_f or ".." in Path(rel_f).parts or Path(rel_f).is_absolute():
             raise GateError("INVALID_PROOF_FILE", f"非法证明文件路径: {rel_f!r}")
-        lf = _reject_links(proj / rel_f, label="项目 Lean 证明").resolve()
-        if not lf.is_relative_to(proj) or not lf.is_file() or lf.suffix != ".lean":
+        proj_res = _reject_links(proj, label="项目根目录").resolve()
+        lf = _reject_links(proj_res / rel_f, label="项目 Lean 证明").resolve()
+        if not lf.is_relative_to(proj_res) or not lf.is_file() or lf.suffix != ".lean":
             raise GateError("INVALID_PROOF_FILE", f"缺失、非 .lean 或越界证明文件: {rel_f!r}")
         if mod_name and mod_name != lf.stem:
             raise GateError("INVALID_LEAN_BINDING", "证明模块标识与文件名不一致")
@@ -141,7 +142,7 @@ def verify_object_proof_step(
             cleaned_l = _strip_lean_comments_and_strings(raw_b.decode("utf-8"))
         except UnicodeDecodeError as uexc:
             raise GateError("INVALID_UTF8", f"证明文件 {rel_f!r} 非有效 UTF-8: {uexc}") from uexc
-        if lf.stem in ALL_BUILTIN_LEAN_MODS or compute_bytes_hashes(raw_b, lf)["artifact_sha256"] in builtin_hashes or re.search(r"\bnamespace\s+CaeAxioms\b", cleaned_l):
+        if lf.stem in ALL_BUILTIN_LEAN_MODS or compute_bytes_hashes(raw_b, lf)["artifact_sha256"] in builtin_hashes or re.search(r"\b(?:namespace\s+CaeAxioms|ObjectSequentBinding_)", cleaned_l):
             raise GateError("BUILTIN_META_SPOOF_BLOCKED", f"检测到冒用内置命名空间或复制内置模块充当 object_proof: {rel_f!r}")
         laud = audit_project_lean_proof(lf, record=rec, theorem=thm, run_lean=run_lean, lean_cmd=lean_cmd, wsl_lean=wsl_lean)
         if not laud.get("compiled_lean_binding"):
@@ -186,7 +187,21 @@ def verify_refutation_probes(raw_probes: List[Any], steps_by_id: Dict[str, Any],
         if set(pr) != {"target_step_id", "finite_model", "assignment"} or not step_records or tsid not in step_records:
             raise GateError("INVALID_COUNTERMODEL", "反例须提供 finite_model、assignment 及相容的待核验相继式")
         rec = step_records[tsid]
-        result = evaluate_finite_sequent(pr["finite_model"], rec, assignment=pr["assignment"])
+        eval_rec = rec
+        if rec.get("finite_model") is None and isinstance(pr.get("finite_model"), dict) and isinstance(pr["finite_model"].get("operators"), dict):
+            base_ops = rec.get("base_ops") or rec["operators"]
+            active_ops = {k: v for k, v in rec["operators"].items() if k in base_ops or k in rec.get("used_funcs", ())}
+            if set(pr["finite_model"]["operators"]) == set(active_ops):
+                eval_rec = {**rec, "operators": active_ops}
+        try:
+            result = evaluate_finite_sequent(pr["finite_model"], eval_rec, assignment=pr["assignment"])
+        except GateError as gexc:
+            if gexc.code == "UNSATISFIED_FINITE_DOMAIN_GUARD":
+                if diagnostics is not None:
+                    diagnostics.append({"step_id": tsid, "kind": "COUNTERMODEL_DOMAIN_GUARD_UNSATISFIED",
+                                        "reason": gexc.message})
+                continue
+            raise
         if rec.get("finite_model") is not None:
             binding = validate_finite_model(rec["finite_model"], sorts=rec["sorts"], operators=rec["operators"])
             if binding["model_sha256"] != result["model_sha256"]:

@@ -714,7 +714,7 @@ def _run_kernel_audit_from_spec(cfg: Dict[str, Any]) -> Dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=90,
+            timeout=180,
         )
         header_out_lines = [ln for ln in header_proc.stdout.splitlines() if ln.strip()]
         if header_proc.returncode != 0 or not header_out_lines or not header_out_lines[-1].startswith("{"):

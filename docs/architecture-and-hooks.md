@@ -12,7 +12,7 @@
 
 全仓基础安全原语统一收敛于 [uguard_core.py](../template/user-guard/hooks/_lib/uguard_core.py)，消除各子系统重复实现导致的漂移风险：
 
-- **原语覆盖范围**：提供符号链接与 Windows 重解析点判定（精确区分链接、目录联接与云占位符等安全标签），以及拒绝硬链接与祖先链链接校验的原子写盘（文本写入前先归一化 `\r\n` 防止双重回车）。同时统一实现跨平台咨询文件锁（防目录逃逸与锁替换；Windows 下将云盘同步目录与四端用户配置目录内的 `.lock` 自动隔离映射至 `%LOCALAPPDATA%/user-guard/locks/`）。其余原语涵盖严格 LF（`0x0A`）分帧 JSONL 读取、`fleet_profile.local.json` 覆盖层合并与递归 `hook_safety` 只紧不松夹紧（含 `event_wall_timeout_sec`），以及跨平台一致的 UTF-8 POSIX 字节序路径排序。
+- **原语覆盖范围**：提供符号链接与 Windows 重解析点判定（精确区分链接、目录联接与云占位符等安全标签），以及拒绝外部硬链接与祖先链链接校验的原子写盘（文本写入前先归一化 `\r\n` 防止双重回车，Windows 下精确识别同一同步根目录的 `.tmp.driveupload` 与 `.tmp.drivedownload` 暂存硬链接并通过临时文件原子替换解耦）。同时统一实现跨平台咨询文件锁（防目录逃逸与锁替换；Windows 下在展开 8.3 短路径、保留 `Volume{GUID}` 卷标识并统一大小写后，将云盘同步目录与四端用户配置目录内的 `.lock` 自动隔离映射至 `%LOCALAPPDATA%/user-guard/locks/`）。其余原语涵盖严格 LF（`0x0A`）分帧 JSONL 读取、`fleet_profile.local.json` 覆盖层合并与递归 `hook_safety` 只紧不松夹紧（含 `event_wall_timeout_sec`），以及跨平台一致的 UTF-8 POSIX 字节序路径排序。
 - **跨端镜像分发约定**：`install.py` 通过单源清单构造器将 `uguard_core.py` 统一镜像至三端 `hooks/_lib/`、四端（含 DSH）`_harness/` 与 `_axiom_lib/`，以及启用路由时的 `~/.claude/router/`。上述镜像全部纳入 `--audit-upgrade` 漂移核查；各宿主加载器均取消无上界父目录遍历，仅校验受控安装布局与仓内非链接基准路径。
 - **`hooks/_lib/` 严格单向零循环依赖**：
   - `fs_safety.py`：精简为向后兼容转发门面，全部底层能力委托给同级 `uguard_core.py`。

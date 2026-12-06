@@ -1,6 +1,6 @@
 ---
 name: cfd-sciml-research-dossier
-description: 个人统一顶层认知、科研审查、确定性AI验证与研究档案总纲：按 frozen(0, 1) -> evolving(2M | 2E) -> project(3) 构建正交单向无环图。讨论偏微分方程、多相流与等离子体、高阶离散方法、学术审稿、工业CAE软件审查或双环境验证台架时使用。
+description: 个人统一顶层认知、科研审查、确定性 AI 验证与研究档案总纲：按 frozen (0, 1) -> evolving (2M | 2E) -> project (3) 构建正交单向无环图。讨论偏微分方程、多相流与等离子体、高阶离散方法、学术审稿、工业 CAE 软件审查或双环境验证台架时使用。
 ---
 # cfd-sciml-research-dossier
 

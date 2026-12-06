@@ -47,6 +47,16 @@
 - *credentials*.yml
 - auth.json
 - **/auth.json
+- .ssh/**
+- **/.ssh/**
+- .gnupg/**
+- **/.gnupg/**
+- .codex/auth.json
+- **/.codex/auth.json
+- .codex/*.sqlite*
+- **/.codex/*.sqlite*
+- .dsh/.credentials.yaml
+- **/.dsh/.credentials.yaml
 - .claude/settings.json
 - **/.claude/settings.json
 - .claude/settings*.bak*

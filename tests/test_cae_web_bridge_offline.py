@@ -140,8 +140,10 @@ class WebBridgeTests(unittest.TestCase):
         (self.project / "source.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
         self.stub = self.base / "harness.py"
         self.stub.write_text(HARNESS_STUB, encoding="utf-8")
+        self.core_copy = self.base / "uguard_core.py"
+        self.core_copy.write_bytes(CORE.read_bytes())
         self.config_path = self.base / "bridge.json"
-        self.config = {"harness_path": str(self.stub), "core_path": str(CORE),
+        self.config = {"harness_path": str(self.stub), "core_path": str(self.core_copy),
                        "state_dir": str(self.base / "state"), "caller": "codex",
                        "session_id": "offline-web-session", "engine": "codex:default",
                        "allowed_roots": [{"path": str(self.project), "writable": True}],
@@ -561,6 +563,31 @@ class WebBridgeTests(unittest.TestCase):
         after = self.bridge.load_job("claim-fail")
         self.assertEqual(after["phase"], "failed")
         self.assertIn("error", after)
+
+    def test_v401_per_request_session_isolation_and_core_path_write_block(self):
+        # 1) Planning another request must NOT supersede an earlier pending/approved ticket
+        light1 = self.plan("light-iso-1", task="light")
+        self.assertEqual(light1["phase"], "ready")
+        heavy_id = self.approved("heavy-iso-2")["ticket_id"]
+        light3 = self.plan("light-iso-3", task="light")
+        self.assertEqual(light3["phase"], "ready")
+        self.assertNotEqual(
+            self.bridge.load_job("light-iso-1")["harness_session_id"],
+            self.bridge.load_job("heavy-iso-2")["harness_session_id"],
+        )
+        heavy_ticket = json.loads((self.bridge.plan_dir / f"{heavy_id}.json").read_text(encoding="utf-8"))
+        self.assertEqual(heavy_ticket["status"], "APPROVED", "light request must not supersede approved heavy ticket")
+        self.bridge.execute_task("heavy-iso-2")
+        done_heavy = self.wait_done("heavy-iso-2")
+        self.assertEqual(done_heavy["phase"], "completed", done_heavy)
+
+        # 2) Writable allowed_roots overlapping core_path directory is rejected on startup
+        bad_cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        bad_cfg["allowed_roots"].append({"path": str(Path(bad_cfg["core_path"]).parent), "writable": True})
+        bad_cfg_path = self.base / "bad-core-overlap.json"
+        bad_cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with self.assertRaises(BRIDGE.BridgeError):
+            BRIDGE.Bridge(bad_cfg_path)
 
 
 if __name__ == "__main__":

@@ -1242,25 +1242,39 @@ def _has_unexpanded_dynamic_var(s: str, *, is_cmd_or_win: bool = False) -> bool:
 
 
 def _win_expand_short_path(win_path: str) -> str:
-    """在 Windows 下将已存在前缀中的 NTFS 8.3 短文件名还原为长文件名，不跟随软链接或目录联接。"""
-    if os.name != "nt" or _WIN_GET_LONG_PATH is None or "~" not in win_path:
+    """在 Windows 下将已存在前缀中的 NTFS 8.3 短文件名还原为长文件名（兼容超长路径与 Volume GUID）。"""
+    if os.name != "nt" or _WIN_GET_LONG_PATH is None or not win_path:
         return win_path
+    abs_raw = os.path.abspath(win_path) if not win_path.startswith("\\\\?\\") else win_path
+    if abs_raw.upper().startswith("\\\\?\\VOLUME{"):
+        return abs_raw
     try:
-        cur = Path(win_path)
+        cur = Path(abs_raw)
         tail: List[str] = []
         while True:
             cur_str = str(cur)
-            buf = ctypes.create_unicode_buffer(max(len(cur_str) + 256, 512))
-            length = _WIN_GET_LONG_PATH(cur_str, buf, len(buf))
+            if cur_str.startswith("\\\\?\\"):
+                query = cur_str
+            elif cur_str.startswith("\\\\"):
+                query = "\\\\?\\UNC\\" + cur_str[2:]
+            else:
+                query = "\\\\?\\" + cur_str
+            buf = ctypes.create_unicode_buffer(max(len(query) + 256, 512))
+            length = _WIN_GET_LONG_PATH(query, buf, len(buf))
             if length >= len(buf):
-                buf = ctypes.create_unicode_buffer(length)
-                length = _WIN_GET_LONG_PATH(cur_str, buf, length)
-            if length:
-                res = Path(buf.value)
+                buf = ctypes.create_unicode_buffer(length + 1)
+                length = _WIN_GET_LONG_PATH(query, buf, len(buf))
+            if 0 < length < len(buf):
+                val = buf.value
+                if val.startswith("\\\\?\\UNC\\"):
+                    val = "\\\\" + val[8:]
+                elif val.startswith("\\\\?\\") and len(val) >= 6 and val[5] == ":":
+                    val = val[4:]
+                res = Path(val)
                 for part in reversed(tail):
                     res = res / part
                 return str(res)
-            if cur.parent == cur:
+            if cur.parent == cur or not cur.name:
                 return win_path
             tail.append(cur.name)
             cur = cur.parent
@@ -4036,11 +4050,15 @@ def _scan_workflow_python_code(
 
 
 def _has_link_between(child: Path, root: Path) -> bool:
+    try:
+        root_resolved = root.resolve() if not (os.path.lexists(root) and is_reparse_or_link(root)) else root
+    except OSError:
+        root_resolved = root
     cur = child
     while True:
         if os.path.lexists(cur) and is_reparse_or_link(cur):
             return True
-        if cur == root or cur.parent == cur:
+        if cur == root or cur == root_resolved or cur.parent == cur:
             break
         cur = cur.parent
     return os.path.lexists(root) and is_reparse_or_link(root)
@@ -6747,15 +6765,20 @@ def _boundary_lease_scope_key(
         return None
     if any(_is_under_norm_key(norm_parent, pref) for pref in _PROTECTED_EXTERNAL_PREFIXES):
         return None
-    home_norm = _normalize_cross_env_lexical(str(Path.home()), from_shell=False)
-    if home_norm:
+    home_norms = {
+        hn for hn in (
+            _normalize_cross_env_lexical(str(Path.home()), from_shell=False),
+            _normalize_cross_env_lexical(str(Path.home().resolve()), from_shell=False),
+        )
+        if hn
+    }
+    for home_norm in home_norms:
         # 精准锁定 user-guard 插件与核心全局配置，对 sidecars/ 与其他自建插件目录开放同会话租约以支持 /automation 与 /plugin
         for cfg_sub in (".gemini/config/plugins/user-guard", ".codex", ".claude", ".dsh", ".ssh", ".gnupg"):
             if _is_under_norm_key(norm_parent, f"{home_norm.rstrip('/')}/{cfg_sub}"):
                 return None
-        cand_norm = _normalize_cross_env_lexical(str(cand), from_shell=False)
         for exact_cfg in (".gemini/config/config.json", ".gemini/config/user_config.json"):
-            if cand_norm == f"{home_norm.rstrip('/')}/{exact_cfg}":
+            if any(ck == f"{home_norm.rstrip('/')}/{exact_cfg}" for ck in candidate_keys):
                 return None
     return f"dir:{norm_parent}"
 

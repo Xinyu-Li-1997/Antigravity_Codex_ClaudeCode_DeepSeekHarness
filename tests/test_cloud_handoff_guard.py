@@ -129,7 +129,7 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
                 spec.loader.exec_module(guard)
                 args = guard.build_parser().parse_args(["preflight", "--batch-dir", str(batch)])
                 entries = ["trailing.", "bad:ads.txt", "caf\u00e9.py", "cafe\u0301.py"]
-                with mock.patch.object(guard.os, "walk", return_value=[(str(batch), [], entries)]):
+                with mock.patch.object(guard.os, "walk", return_value=[(str(batch.resolve()), [], entries)]):
                     rc, out = guard.run_preflight(args)
             else:
                 (batch / "trailing.").write_bytes(b"a = 1\n")
@@ -214,7 +214,7 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
                 if onerror is not None:
                     err = PermissionError(13, "Permission denied", str(batch / "secret_dir"))
                     onerror(err)
-                yield (str(batch), [], ["ok.py"])
+                yield (str(top), [], ["ok.py"])
 
             with mock.patch.object(guard.os, "walk", side_effect=_fake_walk):
                 rc, out = guard.run_preflight(args)

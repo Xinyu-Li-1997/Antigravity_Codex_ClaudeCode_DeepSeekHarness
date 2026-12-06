@@ -62,7 +62,7 @@ def _render_markdown_report(res: dict) -> str:
             lines.append(f"- 步骤 `{r['step_id']}` 的反例经有限模型独立求值确认。赋值为 `{json.dumps(r.get('witness'), ensure_ascii=False)}`。")
         lines.append("")
     if res.get("finite_model_sha256"):
-        lines.append(f"本次声明的有限模型 SHA-256 为 `{res['finite_model_sha256']}`。")
+        lines.append(f"本次声明的有限模型 SHA-256 为 `{res['finite_model_sha256']}`（`scope=declared_finite_model`）。")
     if res.get("deficit"):
         lines.append("## 二、前提赤字清单（Δ_deficit = Γ_actual \\ Γ_claimed）")
         for idx, d in enumerate(res["deficit"], 1):

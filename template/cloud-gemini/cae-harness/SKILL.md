@@ -1,6 +1,6 @@
 ---
 name: cae-harness
-description: 面向Gemini云端环境的科学计算工程规则（R0-R11）、原生子代理隔离编排、离线确定性核验与云盘交接预检规程。在云端开展求解器代码审查、大仓库分片阅读评估（read-plan）、跨子代理盲区核对（cross-check）、变更核对（reconcile）、文档词法事实校核（check-grounding）或将定稿代码经出站预检写回Google Drive同步目录（_gemini_handoff）时使用。
+description: 面向 Gemini 云端环境的科学计算工程规则（R0-R11）、原生子代理隔离编排、离线确定性核验与云盘交接预检规程。在云端开展求解器代码审查、大仓库分片阅读评估（read-plan）、跨子代理盲区核对（cross-check）、变更核对（reconcile）、文档词法事实校核（check-grounding）或将定稿代码经出站预检写回 Google Drive 同步目录（_gemini_handoff）时使用。
 ---
 # cae-harness
 

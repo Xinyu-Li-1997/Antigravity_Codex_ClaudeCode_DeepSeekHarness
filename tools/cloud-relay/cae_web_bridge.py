@@ -74,9 +74,91 @@ def plain_path(value: Any) -> Path:
     path = Path(text).expanduser()
     if not path.is_absolute() or ".." in path.parts:
         raise BridgeError("an absolute path without parent traversal is required")
-    if os.name == "nt" and (text.startswith("\\\\") or ":" in text[2:]):
+    if os.name == "nt" and (text.startswith(("\\\\", "//")) or ":" in text[2:]):
         raise BridgeError("network paths and alternate data streams are not allowed")
     return Path(os.path.abspath(path))
+
+
+def _is_unsafe_reparse_stat(info: os.stat_result) -> bool:
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        return False
+    tag = getattr(info, "st_reparse_tag", None)
+    if not isinstance(tag, int) or isinstance(tag, bool) or tag == 0:
+        return True
+    if tag in (0x80000013, 0x80000017) or (0x9000001A <= tag <= 0x9000F01A and (tag & 0xFFFF0FFF) == 0x9000001A):
+        return False
+    return True
+
+
+def _bootstrap_has_unsafe_hardlink(path: Path, nlink: int) -> bool:
+    if nlink <= 1:
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        target_abs = Path(os.path.abspath(str(path)))
+        drive = target_abs.drive
+        if not drive or len(drive) != 2 or drive[1] != ":":
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        find_first = k32.FindFirstFileNameW
+        find_first.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+        find_first.restype = wintypes.HANDLE
+        find_next = k32.FindNextFileNameW
+        find_next.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+        find_next.restype = wintypes.BOOL
+        find_close = k32.FindClose
+        find_close.argtypes = [wintypes.HANDLE]
+        find_close.restype = wintypes.BOOL
+        invalid = wintypes.HANDLE(-1).value
+        cap = max(len(str(target_abs)) + 256, 1024)
+        sz = wintypes.DWORD(cap)
+        buf = ctypes.create_unicode_buffer(cap)
+        ctypes.set_last_error(0)
+        h = find_first("\\\\?\\" + str(target_abs), 0, ctypes.byref(sz), buf)
+        if h == invalid or h is None:
+            return True
+        links = []
+        try:
+            links.append(buf.value)
+            while True:
+                sz = wintypes.DWORD(cap)
+                ctypes.set_last_error(0)
+                if find_next(h, ctypes.byref(sz), buf):
+                    links.append(buf.value)
+                    continue
+                if ctypes.get_last_error() == 38:
+                    break
+                return True
+        finally:
+            find_close(h)
+        if len(links) < 2:
+            return True
+        self_norm = os.path.normcase(str(target_abs.resolve()))
+        parents_norm = {os.path.normcase(str(par)) for par in Path(self_norm).parents}
+        self_cnt, sib_cnt = 0, 0
+        for rel in links:
+            if not rel or not rel.startswith("\\"):
+                return True
+            cand = Path(drive + rel).resolve()
+            if os.path.normcase(str(cand)) == self_norm:
+                self_cnt += 1
+                continue
+            sib_cnt += 1
+            if cand.parent.name.lower() not in {".tmp.driveupload", ".tmp.drivedownload"}:
+                return True
+            if os.path.normcase(str(cand.parent.parent)) not in parents_norm:
+                return True
+            if _is_unsafe_reparse_stat(cand.parent.lstat()) or _is_unsafe_reparse_stat(cand.lstat()):
+                return True
+        return not (self_cnt == 1 and sib_cnt >= 1)
+    except Exception:
+        return True
 
 
 def bootstrap_path(path: Path) -> None:
@@ -85,11 +167,9 @@ def bootstrap_path(path: Path) -> None:
         if not os.path.lexists(item):
             continue
         info = item.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            raise BridgeError(f"symbolic link in trusted path: {item}")
-        if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
-            raise BridgeError(f"reparse point in trusted path: {item}")
-    if not path.is_file() or path.stat().st_nlink != 1:
+        if _is_unsafe_reparse_stat(info):
+            raise BridgeError(f"symbolic link or unsafe reparse point in trusted path: {item}")
+    if not path.is_file() or _bootstrap_has_unsafe_hardlink(path, path.stat().st_nlink):
         raise BridgeError(f"trusted file must be an independent regular file: {path}")
 
 
@@ -111,15 +191,18 @@ class Bridge:
             raise BridgeError("cannot load the configured safety core")
         self.core = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.core)
+        self.core_path = self.checked_path(core_path, file=True)
         self.harness_path = self.checked_path(plain_path(config.get("harness_path")), file=True)
         self.state_dir = self.checked_path(plain_path(config.get("state_dir")))
         self.caller = config.get("caller")
         if self.caller not in {"codex", "antigravity", "claude", "dsh"}:
             raise BridgeError("caller must identify the local scheduling host")
         self.session_id = required_text(config.get("session_id"), "session_id", 128)
-        if self.session_id == "unknown_session":
-            raise BridgeError("a concrete session_id is required")
+        if self.session_id == "unknown_session" or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", self.session_id):
+            raise BridgeError("a concrete alphanumeric session_id is required")
         self.engine = required_text(config.get("engine", "codex:default"), "engine", 200)
+        if self.engine.split(":", 1)[0] not in {"codex", "agy", "antigravity", "claude", "cc", "dsh"}:
+            raise BridgeError("engine must declare an explicit backend prefix")
         self.roots = []
         entries = config.get("allowed_roots")
         if not isinstance(entries, list) or not entries:
@@ -151,30 +234,52 @@ class Bridge:
         self.checked_path(self.jobs_dir, directory=True)
         self.checked_path(self.plan_dir, directory=True)
 
+    def _strip_win_prefix(self, raw: str) -> str:
+        if os.name == "nt" and raw.startswith("\\\\?\\") and len(raw) >= 6 and raw[5] == ":":
+            return raw[4:]
+        return raw
+
+    def _canonical_plain_path(self, value: Any) -> Path:
+        raw = plain_path(value)
+        if os.name == "nt" and hasattr(self.core, "_expand_windows_short_path"):
+            return Path(self._strip_win_prefix(self.core._expand_windows_short_path(str(raw))))
+        return raw
+
     def checked_path(self, path: Path, *, file: bool = False, directory: bool = False) -> Path:
         for item in (*reversed(path.parents), path):
             if self.core.is_reparse_or_link(item):
                 raise BridgeError(f"link or unsafe reparse point in path: {item}")
-        resolved = path.resolve()
-        if resolved != path:
+        resolved_raw = path.resolve()
+        for item in (*reversed(resolved_raw.parents), resolved_raw):
+            if self.core.is_reparse_or_link(item):
+                raise BridgeError(f"link or unsafe reparse point in path: {item}")
+        resolved = Path(self._strip_win_prefix(str(resolved_raw)))
+        if os.name == "nt" and hasattr(self.core, "_expand_windows_short_path"):
+            expected = Path(self._strip_win_prefix(self.core._expand_windows_short_path(str(path))))
+        else:
+            expected = path
+        if resolved != expected:
             raise BridgeError(f"path resolution changed: {path}")
-        if file and (not path.is_file() or path.stat().st_nlink != 1):
-            raise BridgeError(f"independent regular file required: {path}")
-        if directory and not path.is_dir():
-            raise BridgeError(f"directory required: {path}")
-        return path
+        if file and (not resolved.is_file() or self.core.has_unsafe_hardlink(resolved, resolved.stat().st_nlink)):
+            raise BridgeError(f"independent regular file required: {resolved}")
+        if directory and not resolved.is_dir():
+            raise BridgeError(f"directory required: {resolved}")
+        return resolved
 
     def root(self, value: Any, *, writable: bool = False) -> Path:
-        target = self.checked_path(plain_path(value), directory=True)
+        raw_path = plain_path(value)
+        candidate = self._canonical_plain_path(value)
         for root, can_write in self.roots:
-            if target == root:
+            if candidate == root:
+                self.checked_path(raw_path, directory=True)
                 if writable and not can_write:
                     raise BridgeError("this root is configured read-only")
                 return root
         raise BridgeError("target must exactly match a configured root")
 
-    def scoped_path(self, value: Any, *, exists: bool = True) -> Path:
-        target = plain_path(value)
+    def scoped_path(self, value: Any, *, exists: bool = True, writable_target: bool = False) -> Path:
+        raw_path = plain_path(value)
+        target = self._canonical_plain_path(value)
         matching = [root for root, _ in self.roots if target.is_relative_to(root)]
         if not matching:
             raise BridgeError("path is outside allowed roots")
@@ -190,11 +295,11 @@ class Bridge:
                 or "credentials" in name or name.endswith((".pem", ".key", ".pfx", ".p12"))
                 or name.startswith("cc-switch.db")):
             raise BridgeError("credential and private configuration files are protected")
-        if target == self.harness_path or target == self.config_path:
+        if target == self.harness_path or target == self.config_path or (writable_target and target == self.core_path):
             raise BridgeError("bridge control files are protected")
-        return self.checked_path(target, file=exists or os.path.lexists(target))
+        return self.checked_path(raw_path, file=exists or os.path.lexists(raw_path))
 
-    def relative_files(self, values: Any, root: Path, *, exists: bool) -> list[str]:
+    def relative_files(self, values: Any, root: Path, *, exists: bool, writable_target: bool = False) -> list[str]:
         if not isinstance(values, list) or not values or len(values) > 100:
             raise BridgeError("files and write_scope must each contain 1–100 relative file paths")
         paths = []
@@ -205,7 +310,7 @@ class Bridge:
                 raise BridgeError("relative paths cannot contain traversal or a whole-root scope")
             if any(character in name for character in "*?[]:"):
                 raise BridgeError("only explicit relative file paths are accepted")
-            path = self.scoped_path(str(root / rel), exists=exists)
+            path = self.scoped_path(str(root / rel), exists=exists, writable_target=writable_target)
             if path.is_dir():
                 raise BridgeError("directory-wide input and write scopes are not supported")
             paths.append(path.relative_to(root).as_posix())
@@ -249,19 +354,30 @@ class Bridge:
         return [sys.executable, "-B", "-X", "utf8", str(self.harness_path), command,
                 "--caller", self.caller, "--plan-dir", str(plan_dir or self.plan_dir), *arguments]
 
-    def environment(self) -> dict[str, str]:
+    def harness_session_id(self, request_id: str, job: dict | None = None) -> str:
+        if isinstance(job, dict) and isinstance(job.get("harness_session_id"), str) and job["harness_session_id"]:
+            return job["harness_session_id"]
+        rid = safe_id(request_id)
+        combined = f"{self.session_id}--{rid}"
+        if len(combined) <= 128:
+            return combined
+        suffix = hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
+        return f"{self.session_id[:108]}--{suffix}"
+
+    def environment(self, harness_sid: str | None = None) -> dict[str, str]:
         environment = dict(os.environ)
         # The configured host and web session are always supplied explicitly.
         environment["CAE_HARNESS_CALLER"] = self.caller
-        environment["CAE_SESSION_ID"] = self.session_id
+        environment["CAE_SESSION_ID"] = harness_sid or self.session_id
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["GIT_PAGER"] = "cat"
         return environment
 
-    def call_harness(self, command: str, *arguments: str, plan_dir: Path | None = None) -> dict:
+    def call_harness(self, command: str, *arguments: str, plan_dir: Path | None = None,
+                     harness_sid: str | None = None) -> dict:
         result = subprocess.run(self.harness_command(command, *arguments, plan_dir=plan_dir), stdin=subprocess.DEVNULL,
                                 capture_output=True, encoding="utf-8", errors="replace", timeout=120,
-                                cwd=self.state_dir, env=self.environment())
+                                cwd=self.state_dir, env=self.environment(harness_sid))
         try:
             payload = json.loads(result.stdout)
         except ValueError as exc:
@@ -323,7 +439,7 @@ class Bridge:
         scopes = []
         verify_command = ""
         if kind == "gate":
-            scopes = self.relative_files(write_scope, root, exists=False)
+            scopes = self.relative_files(write_scope, root, exists=False, writable_target=True)
             if verification_profile not in self.verification_profiles:
                 raise BridgeError("gate requires a configured verification_profile")
             verify_command = self.verification_profiles[verification_profile]
@@ -341,9 +457,10 @@ class Bridge:
                 if existing["request_digest"] != digest(request):
                     raise BridgeError("request_id is already bound to different arguments")
                 return self.public_job(existing)
+            harness_sid = self.harness_session_id(request_id)
             job = {"request_id": request_id, "request": request, "request_digest": digest(request),
-                   "session_id": self.session_id, "config_digest": self.config_digest,
-                   "phase": "planning", "created_at": time.time()}
+                   "session_id": self.session_id, "harness_session_id": harness_sid,
+                   "config_digest": self.config_digest, "phase": "planning", "created_at": time.time()}
             self.save_job(job)
             spec_path = self.jobs_dir / f"{request_id}.spec.json"
             stream = {"stream_id": "S1", "channel": "cae_harness_headless", "kind": kind,
@@ -352,11 +469,12 @@ class Bridge:
                       "write_scope": scopes, "verify_cmd": verify_command, "isolation": "full"}
             if timeout is not None:
                 stream["timeout"] = timeout
-            self.core.atomic_write_json(spec_path, [stream], reject_hardlink=True)
             try:
+                self.core.atomic_write_json(spec_path, [stream], reject_hardlink=True)
                 plan = self.call_harness("plan", "--spec-file", str(spec_path), "--target", str(root),
-                                         "--session-id", self.session_id, "--user-prompt=" + original_prompt,
-                                         "--workflow-goal=" + body, "--save-ticket", "--full-json")
+                                         "--session-id", harness_sid, "--user-prompt=" + original_prompt,
+                                         "--workflow-goal=" + body, "--save-ticket", "--full-json",
+                                         harness_sid=harness_sid)
                 ticket_id = required_text(plan.get("ticket_id"), "ticket_id", 200)
                 if not re.fullmatch(r"[A-Za-z0-9_-]+", ticket_id):
                     raise BridgeError("harness returned an unsafe ticket ID")
@@ -377,7 +495,8 @@ class Bridge:
 
     def ticket(self, job: dict, *, approved: bool) -> dict:
         ticket = self.read_json(self.plan_dir / f"{job['ticket_id']}.json")
-        if ticket.get("session_id") != self.session_id or ticket.get("ticket_id") != job["ticket_id"]:
+        expected_sid = job.get("harness_session_id") or self.session_id
+        if ticket.get("session_id") not in {expected_sid, self.session_id} or ticket.get("ticket_id") != job["ticket_id"]:
             raise BridgeError("ticket session or identity mismatch")
         expires = ticket.get("expires_at")
         if type(expires) not in (int, float) or not math.isfinite(expires) or expires <= time.time():
@@ -407,7 +526,7 @@ class Bridge:
             raise BridgeError("ticket uses an unsupported channel or external reference")
         self.relative_files(stream["files"], Path(stream["target"]), exists=True)
         if request["kind"] == "gate":
-            self.relative_files(stream["write_scope"], Path(stream["target"]), exists=False)
+            self.relative_files(stream["write_scope"], Path(stream["target"]), exists=False, writable_target=True)
         return ticket
 
     def approve(self, request_id: str, plan_hash: str) -> dict:
@@ -418,9 +537,10 @@ class Bridge:
             ticket = self.ticket(job, approved=False)
             if plan_hash != job["plan_hash"] or ticket.get("plan_hash") != plan_hash:
                 raise BridgeError("the displayed plan hash no longer matches")
+            harness_sid = job.get("harness_session_id") or self.session_id
             try:
                 self.call_harness("plan", "--approve-ticket", job["ticket_id"],
-                                  "--session-id", self.session_id, "--full-json")
+                                  "--session-id", harness_sid, "--full-json", harness_sid=harness_sid)
             except HarnessFailure as exc:
                 if exc.payload.get("status") != "ticket_changed":
                     raise
@@ -516,8 +636,8 @@ class Bridge:
                         try:
                             with self.lock(rid, timeout_sec=10):
                                 cur = self.load_job(rid)
-                                if cur.get("phase") == "starting" and cur.get("worker_pid") == proc.pid:
-                                    cur.update(phase="failed", error=f"worker exited before running (exit={rc})",
+                                if cur.get("phase") in {"starting", "running"} and cur.get("worker_pid") == proc.pid:
+                                    cur.update(phase="failed", error=f"worker exited abnormally (exit={rc})",
                                                completed_at=time.time())
                                     self.save_job(cur)
                         except Exception:
@@ -539,7 +659,11 @@ class Bridge:
     def execution_inputs(self, job: dict) -> list[str]:
         ticket = self.ticket(job, approved=job["requires_approval"])
         expected = job.get("approved_ticket_digest") if job["requires_approval"] else job.get("planned_ticket_digest")
-        if digest(ticket) != expected:
+        checked_ticket = ticket
+        if not job["requires_approval"] and ticket.get("status") == "SUPERSEDED":
+            checked_ticket = {k: v for k, v in ticket.items() if k != "superseded_by"}
+            checked_ticket["status"] = "PENDING"
+        if digest(checked_ticket) != expected:
             raise BridgeError("ticket changed after its execution prerequisites were checked")
         if job["requires_approval"]:
             return ["--ticket", job["ticket_id"]]
@@ -568,15 +692,17 @@ class Bridge:
             self.save_job(job)
         receipt_path = self.jobs_dir / f"{request_id}.receipt.json"
         log_path = self.jobs_dir / f"{request_id}.harness.log"
+        harness_sid = job.get("harness_session_id") or self.session_id
+        process = None
         try:
             self.checked_path(receipt_path)
             self.checked_path(log_path)
             with log_path.open("xb") as log:
                 process = subprocess.Popen(self.harness_command(
-                    "batch", *execution_inputs, "--session-id", self.session_id,
+                    "batch", *execution_inputs, "--session-id", harness_sid,
                     "--output", str(receipt_path), "--no-redact-output", plan_dir=obs_dir),
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=self.state_dir,
-                    env=self.environment())
+                    env=self.environment(harness_sid))
                 while process.poll() is None:
                     job["heartbeat_at"] = time.time()
                     self.save_job(job)
@@ -592,6 +718,16 @@ class Bridge:
             else:
                 job["error"] = "harness produced no receipt; inspect the local harness log"
         except Exception as exc:
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=5)
+                except Exception:
+                    try:
+                        process.kill()
+                        process.wait(timeout=2)
+                    except Exception:
+                        pass
             job.update(phase="failed", error=str(exc), completed_at=time.time())
         self.save_job(job)
 
@@ -618,7 +754,8 @@ class Bridge:
             if not isinstance(value, dict):
                 continue
             expected_ticket = job.get("ticket_id") if job["requires_approval"] else None
-            if value.get("ticket_id") == expected_ticket and value.get("session_id") == self.session_id:
+            expected_sids = {self.session_id, job.get("harness_session_id") or self.session_id}
+            if value.get("ticket_id") == expected_ticket and value.get("session_id") in expected_sids:
                 matches.append(value.get("run_id"))
         if len(matches) > 1:
             raise BridgeError("multiple harness runs match this ticket")
@@ -664,8 +801,13 @@ class Bridge:
         rid = self.run_id(job)
         if not rid or "requires_approval" not in job:
             return {"request_id": request_id, "status": "not_started", "events": []}
-        return self.call_harness("trace", "--run-id", rid, "--offset", str(offset), "--limit", "50",
-                                 plan_dir=self.observation_dir(job))
+        try:
+            return self.call_harness("trace", "--run-id", rid, "--offset", str(offset), "--limit", "50",
+                                     plan_dir=self.observation_dir(job))
+        except HarnessFailure as exc:
+            if exc.payload.get("status") == "not_found":
+                return {"request_id": request_id, "run_id": rid, "status": "not_found", "offset": offset, "events": [], "eof": True}
+            raise
 
     def tools(self) -> list[dict]:
         text = {"type": "string"}

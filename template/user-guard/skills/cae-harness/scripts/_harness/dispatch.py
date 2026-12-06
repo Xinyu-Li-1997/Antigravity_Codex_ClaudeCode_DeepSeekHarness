@@ -2314,6 +2314,11 @@ def _filter_obs_kwargs(fn_name, fn_obj, extra_kw):
 
 
 def _observation_paths_inside_roots(plan_dir, target_roots):
+    candidates = [plan_dir]
+    with contextlib.suppress(OSError):
+        resolved_plan = Path(plan_dir).expanduser().resolve()
+        if resolved_plan not in candidates:
+            candidates.append(resolved_plan)
     for raw_root in (target_roots or ()):
         if not raw_root:
             continue
@@ -2321,7 +2326,11 @@ def _observation_paths_inside_roots(plan_dir, target_roots):
             r = Path(raw_root).expanduser().resolve()
             if r.is_file():
                 r = r.parent
-            if any((plan_dir / name).is_relative_to(r) for name in ('live', 'traces')):
+            if any(
+                cand == r or cand.is_relative_to(r) or (cand / name).is_relative_to(r)
+                for cand in candidates
+                for name in ('live', 'traces')
+            ):
                 return True
         except OSError:
             continue
@@ -2480,7 +2489,12 @@ def _redact_public(value, *, _key='', _in_result_payload=False):
         temp_resolved = str(Path(temp_raw).resolve())
     except OSError:
         temp_resolved = temp_raw
-    for path, replacement in ((str(Path.home()), '<HOME>'), (temp_raw, '<TEMP>'), (temp_resolved, '<TEMP>')):
+    home_raw = str(Path.home())
+    try:
+        home_resolved = str(Path.home().resolve())
+    except OSError:
+        home_resolved = home_raw
+    for path, replacement in ((home_raw, '<HOME>'), (home_resolved, '<HOME>'), (temp_raw, '<TEMP>'), (temp_resolved, '<TEMP>')):
         if len(path) > 3:
             for variant in dict.fromkeys((path, path.replace('\\', '/'), path.replace('\\', '\\\\'))):
                 text = re.sub(re.escape(variant), lambda _: replacement, text, flags=re.I)

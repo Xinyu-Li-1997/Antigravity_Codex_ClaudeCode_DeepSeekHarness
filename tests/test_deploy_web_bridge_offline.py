@@ -28,7 +28,7 @@ class TestWebBridgeDeployment(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="web-bridge-deploy-")
         self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        self.base = Path(temporary.name).resolve()
         self.repo = self.base / "repo"
         self.repo.mkdir()
         self.workspace = self.base / "workspace"
@@ -317,6 +317,53 @@ class TestWebBridgeDeployment(unittest.TestCase):
         self.assertEqual(record["status"], "failed")
         self.assertTrue(record["cleanup_attempted"])
         self.assertNotIn("verified_at", record)
+
+    def test_checked_path_accepts_windows_short_name_alias_and_returns_canonical(self):
+        long_dir = self.base / "runneradmin_long_segment"
+        long_dir.mkdir()
+        target_bridge = long_dir / "bridge"
+        short_alias = self.base / "RUNNER~1" / "bridge"
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            get_short = ctypes.windll.kernel32.GetShortPathNameW
+            get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+            get_short.restype = wintypes.DWORD
+            needed = get_short(str(long_dir), None, 0)
+            if needed > 0:
+                buf = ctypes.create_unicode_buffer(needed + 1)
+                if 0 < get_short(str(long_dir), buf, needed + 1) <= needed:
+                    real_short = Path(buf.value) / "bridge"
+                    self.assertEqual(DEPLOY.checked_path(str(real_short), CORE), target_bridge)
+        with mock.patch.object(DEPLOY, "IS_WINDOWS", True), \
+                mock.patch.object(CORE, "is_reparse_or_link", return_value=False), \
+                mock.patch.object(CORE, "_expand_windows_short_path", return_value=str(target_bridge)), \
+                mock.patch.object(DEPLOY.Path, "resolve", return_value=target_bridge):
+            self.assertEqual(DEPLOY.checked_path(str(short_alias), CORE), target_bridge)
+
+    def test_v401_config_backup_restored_on_write_failure(self):
+        self.installed_files()
+        self.proxy_package()
+        self.bridge_home.mkdir(parents=True, exist_ok=True)
+        orig_bridge = {"session_id": "keep-session-001", "sentinel": "orig-bridge"}
+        orig_mcp = {"mcpServers": {"sentinel": "orig-mcp"}}
+        (self.bridge_home / "bridge-config.json").write_text(json.dumps(orig_bridge), encoding="utf-8")
+        (self.bridge_home / "mcp-config.json").write_text(json.dumps(orig_mcp), encoding="utf-8")
+        plan = DEPLOY.build_plan(self.args, CORE)
+        real_write_json = CORE.atomic_write_json
+
+        def _fail_mcp_write(path, data, **kw):
+            if path.name == "mcp-config.json":
+                raise OSError("simulated mcp-config write failure")
+            return real_write_json(path, data, **kw)
+
+        with mock.patch.object(DEPLOY.subprocess, "run"), \
+                mock.patch.object(CORE, "atomic_write_json", side_effect=_fail_mcp_write):
+            with self.assertRaises(OSError):
+                DEPLOY.deploy(plan, CORE)
+        self.assertEqual(json.loads((self.bridge_home / "bridge-config.json").read_text(encoding="utf-8"))["sentinel"], "orig-bridge")
+        self.assertEqual(json.loads((self.bridge_home / "mcp-config.json").read_text(encoding="utf-8"))["mcpServers"]["sentinel"], "orig-mcp")
 
 
 if __name__ == "__main__":

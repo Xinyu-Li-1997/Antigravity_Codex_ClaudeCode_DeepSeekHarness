@@ -31,8 +31,8 @@ push-wsl() {
         echo "[push-wsl] 预演模式，不写入或删除磁盘文件。"
     fi
 
-    if [[ -L "$WSL_PROJ_ROOT" || -L "$WIN_DRIVE_SYNC_ROOT" ]]; then
-        echo "[push-wsl] 错误：源工作区或云盘镜像根目录存在符号链接，已拒绝执行。" >&2
+    if [[ -L "$WSL_PROJ_ROOT" || -L "$WIN_DRIVE_SYNC_ROOT" || -L "$WIN_DRIVE_SYNC_ROOT/proj" || -L "$WIN_DRIVE_SYNC_ROOT/dotfiles" ]]; then
+        echo "[push-wsl] 错误：源工作区或云盘镜像目录存在符号链接，已拒绝执行。" >&2
         return 1
     fi
 
@@ -82,6 +82,11 @@ push-wsl() {
         --exclude="*credentials*.yaml" \
         --exclude="*credentials*.yml" \
         --exclude="auth.json" \
+        --exclude=".ssh/" \
+        --exclude=".gnupg/" \
+        --exclude=".codex/auth.json" \
+        --exclude=".codex/*.sqlite*" \
+        --exclude=".dsh/.credentials.yaml" \
         --exclude=".claude/settings.json" \
         --exclude=".claude/settings*.bak*" \
         --exclude="*.bak-before-live-switch-*" \
@@ -114,6 +119,8 @@ push-wsl() {
         --exclude="*.a" \
         --exclude="*.so" \
         --exclude="*.dylib" \
+        --exclude="*.dll" \
+        --exclude="*.exe" \
         --exclude="*.olean" \
         --exclude="*.ilean" \
         --exclude="*.pyc" \
@@ -156,8 +163,8 @@ pull-handoff() {
         dry_run_flag=("--dry-run")
         echo "[pull-handoff] 预演模式，不写入磁盘文件。"
     fi
-    if [[ -L "$WSL_PROJ_ROOT" || -L "$WIN_DRIVE_SYNC_ROOT" ]]; then
-        echo "[pull-handoff] 错误：工作区或镜像根目录为符号链接，已拒绝执行。" >&2
+    if [[ -L "$WSL_PROJ_ROOT" || -L "$WIN_DRIVE_SYNC_ROOT" || -L "$WIN_DRIVE_SYNC_ROOT/proj" ]]; then
+        echo "[pull-handoff] 错误：工作区或镜像目录为符号链接，已拒绝执行。" >&2
         return 1
     fi
     if [[ ! -d "$WIN_DRIVE_SYNC_ROOT/proj" ]]; then
@@ -180,7 +187,14 @@ pull-handoff() {
         --exclude="*.env.*" \
         --exclude="*.pem" \
         --exclude="*.key" \
+        --exclude="*.pfx" \
+        --exclude="*.p12" \
         --exclude="auth.json" \
+        --exclude="cc-switch.db*" \
+        --exclude="*/.claude/settings.json" \
+        --exclude="*/*.local.json" \
+        --exclude=".ssh/***" \
+        --exclude=".gnupg/***" \
         --exclude="*credentials*.json" \
         --exclude="*credentials*.yaml" \
         --exclude="*credentials*.yml" \

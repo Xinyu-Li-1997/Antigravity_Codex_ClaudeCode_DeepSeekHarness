@@ -8,7 +8,7 @@
 
 本仓库面向 **CAE、计算流体力学**（**CFD**）、**有限元分析**（**FEA**）、**偏微分方程**（**PDE**）**数值求解器、高性能计算**（**HPC**）与高可靠系统软件工程，从单一上游模板源因地制宜构建两套协同工作模式：
 
-1. **本机工作站四端模式（Windows / WSL2 / Linux）**：为 **Google Antigravity**（`agy`）、**OpenAI Codex**（`codex`）、**Claude Code**（`claude`）与 **DeepSeek Harness**（`dsh`）提供统一的工程规则、低开销单入口安全钩子、只读审查代理与跨客户端无头验证工具链，只装任一端即可独立运行，多端并存时可按专长跨端盲审与隔离编码，且不改动各端官方内置技能与状态数据库。
+1. **本机工作站四端模式（Windows、WSL2 与 Linux）**：为 **Google Antigravity**（`agy`）、**OpenAI Codex**（`codex`）、**Claude Code**（`claude`）与 **DeepSeek Harness**（`dsh`）提供统一的工程规则、低开销单入口安全钩子、只读审查代理与跨客户端无头验证工具链。单装任一客户端即可独立运行，多端并存时可按专长跨端盲审与隔离编码，且不改动各端官方内置技能与状态数据库。
 2. **云端 Gemini 与 Google Drive 接力模式**：当本机配额冷却、异地办公或需开展长文稿重写与大规模公理审查时，从同一模板源导出适配云端 Linux 沙箱的五项自定义技能，直读云盘同步仓库源码、调用云端原生子代理隔离盲审，并经确定性字节预检将定稿无损写回云盘交接目录供本机 `git diff` 核验合入。
 
 全仓核心仅依赖 Python 3.11+ 标准库（可选在本机调用 Lean 4 编译器执行零 Mathlib 纯核形式化校验）。
@@ -60,7 +60,7 @@
    ```powershell
    python -B -X utf8 install.py --export-cloud-skills ../dist_cloud_skills         # 同源导出 5 项云端技能（目标须位于仓库外）
    python -B -X utf8 install.py --verify-handoff ./<云盘交接批次目录>              # 只读校验云端写回批次与分叉状态
-   python -B -X utf8 install.py --apply-handoff ./<云盘交接批次目录>               # 校验通过且无冲突时原子合入工作区
+   python -B -X utf8 install.py --apply-handoff ./<云盘交接批次目录>               # 校验通过且无冲突时逐文件原子写入工作区
    ```
 
 3. **按受管清单精确卸载**：执行 `python -B -X utf8 install.py --uninstall --dry-run` 预览后去掉 `--dry-run`，即可精确移除受管插件、钩子与标准规则头段，完整还原用户自定义规则尾段并保留自定义钩子、MCP 服务与内置技能。
@@ -83,7 +83,7 @@
 | --- | --- | --- |
 | **同端开发与原生多代理** | 在任一本机客户端直接编码或调用宿主原生子代理 | 免外置票据，后台钩子全程保护项目外写边界与回合交付完整性 |
 | **跨客户端点名审查与分片** | 指定客户端或挡位审阅求解器模块，或先运行 `read-plan` 分片 | 点名条件按最高优先级锁定，不可用时直接报错，完成后生成覆盖与分歧报告 |
-| **隔离工作树编码验收** | 通过 `cae-harness` `gate` 绑定写范围与明确测试命令 | 在隔离工作树内修改并运行验收命令，退出码为 `0` 后原子回写宿主仓库 |
+| **隔离工作树编码验收** | 通过 `cae-harness` `gate` 绑定写范围与明确测试命令 | 在隔离工作树内修改并运行验收命令，退出码为 `0` 且核验写范围与宿主回写权限后原子回写宿主仓库 |
 | **本机与云端配额接力** | 本机推进编码编译，云端沙箱承担长文改写、公理状态机与盲审 | 云端经 `cloud_handoff_guard.py preflight` 预检写回云盘交接目录，本机 `--verify-handoff` 后合入 |
 
 ![日常课题协作与配置仓库维护流程](docs/assets/user-and-evolution-flow.svg)
@@ -95,7 +95,7 @@
 | 阅读目标 | 对应文档 |
 | --- | --- |
 | **本机四端实战：通道选择、四端原生配合、参考暂存、隔离工作树与分级验收** | [日常工作流指南](docs/workflow-guide.md) |
-| **网页接入与云端接力实战：Gemini 网页本机受控派工、Windows/WSL2 云盘同步、五技能导出与交接合入** | [Gemini 网页接入与云端接力指南](docs/cloud-gemini-relay.md) |
+| **网页接入与云端接力实战：Gemini 网页本机受控派工、Windows 与 WSL2 云盘同步、五技能导出与交接合入** | [Gemini 网页接入与云端接力指南](docs/cloud-gemini-relay.md) |
 | **架构与运维参考：唯一原语、包化模块、单入口钩子、安装体检与精确卸载** | [架构设计与钩子说明](docs/architecture-and-hooks.md) |
 | **按需技能规程：跨端调度、学术写作、公理状态机与上游维护** | [cae-harness](template/user-guard/skills/cae-harness/SKILL.md) · [cae-writing](template/user-guard/skills/cae-writing/SKILL.md) · [cae-axioms](template/user-guard/skills/cae-axioms/SKILL.md) · [fleet-evolve](template/user-guard/skills/fleet-evolve/SKILL.md) |
 | **插件索引、维护说明、更新日志、时间戳与开源合规** | [插件索引](template/user-guard/README.md) · [维护说明](AGENTS.md) · [更新日志](CHANGELOG.md) · [时间戳说明](.timestamps/README.md) · [LEGAL.md](LEGAL.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) |

@@ -63,37 +63,42 @@ def build_witness_records(target_id, step_records, claimed_list, open_premises, 
 
 def summarize_result(target_id, step_records, topo_steps, refuted_direct, unbridged_gaps,
                      open_premises, claimed_specs, claimed_list, compiled, model_digest):
-    target_cone, stack = set(), [target_id]
+    claim = target_claim_record(target_id, step_records, claimed_list)
+    target_cone, stack = set(), [target_id, *[uid for p in claimed_list for uid in p.get("func_uids", ())]]
     while stack:
         sid = stack.pop()
         if sid not in target_cone:
             target_cone.add(sid)
             stack.extend(step_records[sid]["deps"])
+    finite_evidence = {sid: step_records[sid]["finite_model_verification"] for sid in sorted(target_cone)
+                       if "finite_model_verification" in step_records[sid]}
+    lean_evidence = {sid: step_records[sid]["lean_binding"] for sid in sorted(target_cone)
+                     if "lean_binding" in step_records[sid]}
+    for sid, ev in finite_evidence.items():
+        if sid != target_id and sid not in refuted_direct and ev.get("countermodel_found"):
+            refuted_direct[sid] = {"step_id": sid, "model_sha256": ev.get("model_sha256") or model_digest,
+                                   "scope": "declared_finite_model", "witness": ev.get("assignment")}
     contaminated = set(refuted_direct)
     for sid in topo_steps:
         if any(dep in contaminated for dep in step_records[sid]["deps"]):
             contaminated.add(sid)
     target = step_records[target_id]
-    compiled = compiled and all(any(f == claim and ctx <= set(target["ctx"].items())
-                                    for ctx, claim in claimed_specs) for f in target["in_dbs"])
-    finite_evidence = {sid: step_records[sid]["finite_model_verification"] for sid in sorted(target_cone)
-                       if "finite_model_verification" in step_records[sid]}
-    lean_evidence = {sid: step_records[sid]["lean_binding"] for sid in sorted(target_cone)
-                     if "lean_binding" in step_records[sid]}
+    compiled = compiled and all(any(f == c_db and ctx <= set(target["ctx"].items())
+                                    for ctx, c_db in claimed_specs) for f in target["in_dbs"])
     claim_check = None
     active_gaps = [g for g in unbridged_gaps if g["step_id"] in target_cone]
     deficit = [
         *[{"kind": "UNDECLARED_OPEN_PREMISE", "step_id": op["step_id"], "context": op["context"], "formula": op["sequent_expr"]} for sid, op in open_premises.items() if sid in target_cone and not any(op["sequent_db"] == c_db and c_items.issubset(set(op["ctx_map"].items())) for c_items, c_db in claimed_specs)],
         *[{"kind": "UNBRIDGED_GAP", **g} for g in active_gaps],
     ]
-    if (
-        target_id not in refuted_direct
-        and model_digest is not None
-        and any(ev.get("countermodel_found") for ev in finite_evidence.values())
-    ):
-        claim = target_claim_record(target_id, step_records, claimed_list)
-        claim_check = evaluate_finite_sequent(target["finite_model"], claim, exhaustive=True)
-        if claim_check["countermodel_found"]:
+    if target_id not in refuted_direct and model_digest is not None:
+        try:
+            claim_check = evaluate_finite_sequent(target["finite_model"], claim, exhaustive=True)
+        except GateError as gexc:
+            if gexc.code != "UNSATISFIED_FINITE_DOMAIN_GUARD":
+                raise
+            claim_check = None
+        if claim_check is not None and claim_check["countermodel_found"]:
             refuted_direct[target_id] = {"step_id": target_id, "model_sha256": model_digest,
                                          "scope": "declared_claim", "witness": claim_check["assignment"]}
             contaminated.add(target_id)
@@ -103,18 +108,13 @@ def summarize_result(target_id, step_records, topo_steps, refuted_direct, unbrid
         verdict = "REFUTED_DEPENDENCY"
     elif deficit:
         verdict = "PREMISE_DEFICIT_DETERMINED"
-    elif model_digest is not None and finite_evidence:
-        claim = target_claim_record(target_id, step_records, claimed_list)
-        claim_check = evaluate_finite_sequent(target["finite_model"], claim, exhaustive=True)
-        if claim_check["countermodel_found"]:
-            verdict = "REFUTED_BY_COUNTERMODEL"
-            refuted_direct[target_id] = {"step_id": target_id, "model_sha256": model_digest,
-                                         "scope": "declared_claim", "witness": claim_check["assignment"]}
-            contaminated.add(target_id)
-        elif claim_check["positive_verified"]:
+    elif model_digest is not None and claim_check is not None:
+        if not claim_check["positive_verified"]:
+            verdict = "VACUOUS_FINITE_CLAIM"
+        elif finite_evidence:
             verdict = "VERIFIED_IN_FINITE_MODEL"
         else:
-            verdict = "VACUOUS_FINITE_CLAIM"
+            verdict = "KERNEL_VERIFIED" if compiled else "GRAPH_TYPECHECKED_UNCOMPILED"
     else:
         verdict = "KERNEL_VERIFIED" if compiled else "GRAPH_TYPECHECKED_UNCOMPILED"
     public_claims = [{"context": p["context"], "formula": p["formula"]} for p in claimed_list]

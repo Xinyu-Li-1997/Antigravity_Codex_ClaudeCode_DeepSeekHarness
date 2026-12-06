@@ -23,19 +23,21 @@ Windows 部署入口为 `tools/cloud-relay/deploy_web_bridge.py`。它使用已�
 若 3006 端口已有服务，先查询监听进程，再记录其名称和带时区的 UTC 启动时间。
 
 ```powershell
-Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 3006 |
-    Select-Object LocalAddress, OwningProcess
-Get-Process -Id <旧PID> |
+$listener = Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 3006 | Select-Object -First 1
+$oldPid = $listener.OwningProcess
+Get-Process -Id $oldPid |
     Select-Object Id, ProcessName, @{Name='StartedAtUtc'; Expression={$_.StartTime.ToUniversalTime().ToString('o')}}
 ```
 
-将已核对的 PID 和启动时间同时传入 `--expected-proxy-pid`、`--expected-proxy-start`。部署助手要求占用端口的唯一进程为 `node`，并在停旧服务前再次核对身份。端口空闲时省略这两个参数。
+将已核对的 PID 和启动时间赋给 `$oldPid` 与 `$oldStartedAtUtc`，同时传入 `--expected-proxy-pid`、`--expected-proxy-start`。部署助手要求占用端口的唯一进程为 `node`，并在停旧服务前再次核对身份。端口空闲时省略这两个参数。
 
 ### 2. 先预演，再执行部署
 
 ```powershell
-python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/cae-web-bridge --workspace D:/Projects/demo --expected-proxy-pid <旧PID> --expected-proxy-start "<带时区的ISO8601启动时间>" --dry-run
-python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/cae-web-bridge --workspace D:/Projects/demo --expected-proxy-pid <旧PID> --expected-proxy-start "<带时区的ISO8601启动时间>"
+$oldPid = 12345
+$oldStartedAtUtc = '2026-12-06T00:00:00.0000000Z'
+python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/cae-web-bridge --workspace D:/Projects/demo --expected-proxy-pid $oldPid --expected-proxy-start $oldStartedAtUtc --dry-run
+python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/cae-web-bridge --workspace D:/Projects/demo --expected-proxy-pid $oldPid --expected-proxy-start $oldStartedAtUtc
 ```
 
 预演输出拟写路径、客户端同步命令、固定代理依赖和连接地址。正式执行会同步 Windows 四端配置，安装脚本使用 `--skip-test`，功能验收另行完成。需要同时同步 WSL2 时，在两条命令中增加 `--wsl-distribution <发行版名>`，助手会同步该发行版内的 Codex、Claude Code 和 Antigravity。
@@ -68,7 +70,7 @@ python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/
 | --- | --- |
 | `list_roots` | 查看项目根目录、读写标志和会话归属 |
 | `read_file_slice` | 以 `path`、`start_line`、`end_line` 读取指定 UTF-8 文本片段 |
-| `plan_task` | 以 `request_id`、`target`、`task`、`files` 创建计划，可附 `kind`、`engine`、`user_prompt` 和单次 `timeout` |
+| `plan_task` | 以 `request_id`、`target`、`task`、`files` 创建计划，可附 `kind`、`engine`、`user_prompt`、单次 `timeout`，以及可写 `gate` 所需的 `write_scope` 与 `verification_profile` |
 | `execute_task` | 按 `request_id` 启动符合放行条件的任务 |
 | `task_status` | 按 `request_id` 查询任务阶段、`cae-harness` 运行状态和最终回执 |
 | `task_trace` | 按 `request_id` 与字节游标 `offset` 读取 `cae-harness` 执行轨迹 |
@@ -127,7 +129,8 @@ Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 3006
 - 重负载任务与可写 `gate` 返回 `awaiting_approval`。用户核对目标、模型、输入文件、写范围及验收命令后，在本机对相同请求和摘要登记批准。
 
 ```powershell
-python -B -X utf8 tools/cloud-relay/cae_web_bridge.py --config D:/Tools/cae-web-bridge/bridge-config.json approve review-demo --plan-hash <已核对的plan_hash>
+$planHash = '粘贴 plan_task 返回并核对无误的 plan_hash'
+python -B -X utf8 tools/cloud-relay/cae_web_bridge.py --config D:/Tools/cae-web-bridge/bridge-config.json approve review-demo --plan-hash $planHash
 ```
 
 MCP 的六项工具中没有批准入口。扩展的自动执行开关或卡片上的 Run 按钮触发工具调用，需要批准的任务仍受本机批准记录和票据一致性检查约束。
@@ -194,7 +197,7 @@ python -B -X utf8 install.py --export-cloud-skills D:/AgentExports/cloud-skills
 
 1. 在云端加载文件处理、云盘读取和相应课题技能，使用 `drive:download_file_content` 获取源码原始字节。记录基准提交及目标范围，避免文本预览转换影响文件内容。
 2. 运行 `read-plan`、`check-grounding --strict --doc-hygiene`、`cross-check` 与 `reconcile`。按需还原 Lean 源码，执行 `axiom_kernel.py check-lean`、`axiom_kernel.py check` 或 `axiom_gate.py check-lean --profile cae` 静态核验及状态机推进。
-3. 关键案卷导出无自评 `export-packet`，交由原生 `invoke_subagent` 在独立上下文盲读。压缩恢复后先核对子代理终态，再用 `cloud_handoff_guard.py resume-check --workspace "$PWD"` 盘点任务和案卷。
+3. 新核推导图经 `axiom_kernel.py export-faithfulness-packet` 导出无自评保真包，现役状态机案卷经 `axiom_gate.py export-packet` 导出无自评复演包，交由原生 `invoke_subagent` 在独立上下文盲读。压缩恢复后先核对子代理终态，再用 `cloud_handoff_guard.py resume-check --workspace "$PWD"` 盘点任务和案卷。
 4. 获准写回云盘后，将交付文件按仓库相对路径放入批次目录。运行出站预检，将清单生成在批次目录外侧。
 
 ```bash
@@ -205,15 +208,17 @@ python3 -B -X utf8 skills/user/cae-harness/scripts/cloud_handoff_guard.py prefli
 
 ## 六、本机核验合入
 
-等待批次与清单同步到本机，WSL2 用户先运行 `pull-handoff`。在目标仓库根目录核验清单、Git 基准及本地重叠改动，解决冲突后预演合入。WSL2 与 Linux 将以下命令中的 `python` 换为 `python3`。
+等待批次与清单同步到本机，WSL2 用户先运行 `pull-handoff`。在目标仓库根目录调用上游配置仓的 `install.py`（或从上游配置仓显式传入 `--repo-root <目标仓库根目录>`）核验清单、Git 基准及本地重叠改动，解决冲突后预演合入。WSL2 与 Linux 将以下命令中的 `python` 换为 `python3`。
 
 ```powershell
-python -B -X utf8 install.py --verify-handoff _gemini_handoff/<YYYYMMDD_task_slug>
-python -B -X utf8 install.py --apply-handoff _gemini_handoff/<YYYYMMDD_task_slug> --dry-run
-python -B -X utf8 install.py --apply-handoff _gemini_handoff/<YYYYMMDD_task_slug>
+$repoScript = 'D:/Repos/Antigravity_Codex_ClaudeCode_DeepSeekHarness/install.py'
+$batchDir = '_gemini_handoff/20261206_demo_task'
+python -B -X utf8 $repoScript --verify-handoff $batchDir
+python -B -X utf8 $repoScript --apply-handoff $batchDir --dry-run
+python -B -X utf8 $repoScript --apply-handoff $batchDir
 git --no-pager status --short
 git --no-pager diff
 python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 ```
 
-合入器在写前再次检查源文件哈希，并拒绝与本地改动或受忽略私有文件冲突的覆盖。合入后运行全仓文档校核及更新涉及的本机专项验收。公理案卷的终态升格按现行技能完成真内核校验和独立复演。确认测试通过、差异已审阅并提交后，可按保留策略清理已合入批次及清单。
+合入器在写前逐文件再次检查源哈希，拒绝与本地改动或受忽略私有文件冲突的覆盖，并通过单文件原子替换写入目标路径（若中途因外部改动中断，请用 `git status` 与 `git diff` 核查已写入文件）。合入后运行全仓文档校核及更新涉及的本机专项验收。公理推导图的对象证明绑定与状态机案卷的终态升格按现行技能完成真内核校验和独立复演。确认测试通过、差异已审阅并提交后，可按保留策略清理已合入批次及清单。

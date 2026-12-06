@@ -22,7 +22,7 @@
 2. **留在本机工作站（Windows / WSL2 / Linux）执行的工作**：
    - 调用本机 `agy`、`codex`、`claude`、`dsh` 官方无头 CLI 开展跨模型家族盲审与隔离工作树编码验证（`gate --verify-cmd`）。
    - 调用本机 Lean 4 编译器核验标准签名库及项目证明。新核的项目定理须接受由目标相继式生成的期望类型，并实际编译和审计后才计入证明。标准库编译本身不产生目标的 `KERNEL_VERIFIED`。现役 `axiom_gate.py` 仍通过原有 `verify-replay` 流程完成案卷升格。
-   - 执行大规模 C++/Fortran/Julia/GPU 求解器编译、多档网格收敛阶实测与 `git push` 发布。
+   - 执行大规模 C++、Fortran、Julia 与 GPU 求解器编译、多档网格收敛阶实测与 `git push` 发布。
 
 ## 三、科学计算确定性验证五项检验步骤
 

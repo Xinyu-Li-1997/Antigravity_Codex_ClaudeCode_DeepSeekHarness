@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的双环境多客户端配置与验证工具"
 message: "If you use this software or workflow specification in academic research or engineering projects, please cite it using the metadata below."
 type: software
-version: "4.0.0"
+version: "4.0.1"
 date-released: "2026-12-06"
 authors:
   - family-names: Li
@@ -20,7 +20,7 @@ abstract: >-
   Antigravity, Codex, and Claude Code paired with native file sandboxing for
   DeepSeek Harness, hardened read-only review agents, surgical uninstallation,
   and a package-structured cross-client verification harness. In Cloud Gemini
-  and Google Drive Relay Mode, it exports five desensitized cloud skills while
+  and Google Drive Relay Mode, it exports five sanitized cloud skills while
   preserving private layer3 research files, bridges WSL2 workspaces to synced
   Drive folders, enforces deterministic preflight checks (cloud_handoff_guard.py)
   on raw-byte handoff batches, and supports controlled web-to-local MCP dispatch

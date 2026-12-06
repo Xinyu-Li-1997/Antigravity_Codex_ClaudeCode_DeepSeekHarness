@@ -308,6 +308,124 @@ def is_reparse_or_link(path: Path) -> bool:
     return True
 
 
+_CLOUD_STAGE_DIR_NAMES = frozenset({".tmp.driveupload", ".tmp.drivedownload"})
+
+
+def has_unsafe_hardlink(
+    path: Path,
+    nlink: Optional[int] = None,
+    *,
+    link_check: Optional[Callable[[Path], bool]] = None,
+) -> bool:
+    """判定普通文件是否存在非云盘同步暂存区的外部硬链接。"""
+    p = path if isinstance(path, Path) else Path(path)
+    if nlink is None:
+        try:
+            nlink = p.lstat().st_nlink
+        except OSError:
+            return True
+    if not isinstance(nlink, int) or isinstance(nlink, bool) or nlink <= 1:
+        return False
+    if os.name != "nt":
+        return True
+    check_fn = link_check or is_reparse_or_link
+    try:
+        raw_str = str(p)
+        if raw_str.upper().startswith("\\\\?\\VOLUME{"):
+            return True
+        if raw_str.startswith("\\\\?\\UNC\\") or (raw_str.startswith("\\\\") and not raw_str.startswith("\\\\?\\")):
+            return True
+        if raw_str.startswith("\\\\?\\") and len(raw_str) >= 6 and raw_str[5] == ":":
+            raw_str = raw_str[4:]
+        target_abs = Path(_expand_windows_short_path(os.path.abspath(raw_str)))
+        drive = target_abs.drive
+        if not drive or len(drive) != 2 or drive[1] != ":":
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        find_first = k32.FindFirstFileNameW
+        find_first.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+        find_first.restype = wintypes.HANDLE
+        find_next = k32.FindNextFileNameW
+        find_next.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+        find_next.restype = wintypes.BOOL
+        find_close = k32.FindClose
+        find_close.argtypes = [wintypes.HANDLE]
+        find_close.restype = wintypes.BOOL
+
+        invalid_handle = wintypes.HANDLE(-1).value
+        error_more_data = 234
+        error_handle_eof = 38
+
+        query = "\\\\?\\" + str(target_abs)
+        cap = max(len(query) + 256, 1024)
+        sz = wintypes.DWORD(cap)
+        buf = ctypes.create_unicode_buffer(cap)
+        ctypes.set_last_error(0)
+        handle = find_first(query, 0, ctypes.byref(sz), buf)
+        if handle == invalid_handle and ctypes.get_last_error() == error_more_data and sz.value > 0:
+            cap = int(sz.value) + 16
+            sz = wintypes.DWORD(cap)
+            buf = ctypes.create_unicode_buffer(cap)
+            ctypes.set_last_error(0)
+            handle = find_first(query, 0, ctypes.byref(sz), buf)
+        if handle == invalid_handle or handle is None:
+            return True
+        raw_links: List[str] = []
+        try:
+            raw_links.append(buf.value)
+            while True:
+                sz = wintypes.DWORD(cap)
+                ctypes.set_last_error(0)
+                if find_next(handle, ctypes.byref(sz), buf):
+                    raw_links.append(buf.value)
+                    continue
+                err = ctypes.get_last_error()
+                if err == error_more_data and sz.value > 0:
+                    cap = int(sz.value) + 16
+                    buf = ctypes.create_unicode_buffer(cap)
+                    sz = wintypes.DWORD(cap)
+                    ctypes.set_last_error(0)
+                    if find_next(handle, ctypes.byref(sz), buf):
+                        raw_links.append(buf.value)
+                        continue
+                    err = ctypes.get_last_error()
+                if err == error_handle_eof:
+                    break
+                return True
+        finally:
+            find_close(handle)
+
+        if len(raw_links) < 2:
+            return True
+        self_norm = os.path.normcase(str(target_abs))
+        target_parents_norm = {os.path.normcase(str(par)) for par in target_abs.parents}
+        matched_self = 0
+        sibling_count = 0
+        for rel_lnk in raw_links:
+            if not rel_lnk or not rel_lnk.startswith("\\"):
+                return True
+            cand = Path(_expand_windows_short_path(drive + rel_lnk))
+            cand_norm = os.path.normcase(str(cand))
+            if cand_norm == self_norm:
+                matched_self += 1
+                continue
+            sibling_count += 1
+            stage_dir = cand.parent
+            sync_root = stage_dir.parent
+            if stage_dir.name.lower() not in _CLOUD_STAGE_DIR_NAMES:
+                return True
+            if os.path.normcase(str(sync_root)) not in target_parents_norm:
+                return True
+            if check_fn(stage_dir) or check_fn(cand):
+                return True
+        return not (matched_self == 1 and sibling_count >= 1)
+    except Exception:
+        return True
+
+
 def sorted_posix_paths(paths: Iterable[Path], root: Path) -> List[Path]:
     """按相对 POSIX 路径的 UTF-8 字节序确定性排序，消除 WindowsPath 大小写不敏感与 PosixPath ASCII 排序差异。"""
     root_path = root if isinstance(root, Path) else Path(root)
@@ -396,7 +514,7 @@ def atomic_write_bytes(
             existing_st = target.lstat()
         except FileNotFoundError:
             return
-        if not stat.S_ISREG(existing_st.st_mode) or existing_st.st_nlink > 1:
+        if not stat.S_ISREG(existing_st.st_mode) or has_unsafe_hardlink(target, existing_st.st_nlink, link_check=check_link):
             raise OSError(errno.EINVAL, "拒绝覆写非普通文件或硬链接目标", str(target))
 
     _guard_target_and_ancestors()
@@ -515,14 +633,75 @@ def atomic_write_json(
     )
 
 
+def _expand_windows_short_path(raw: str) -> str:
+    """在 Windows 下经 GetLongPathNameW 展开已有祖先段的 8.3 短名称（链接检查由上层原语独立执行）；缺失尾段原样拼接。"""
+    if os.name != "nt":
+        return os.path.abspath(raw)
+    s = str(raw)
+    if s.upper().startswith("\\\\?\\VOLUME{"):
+        return s
+    if s.startswith("\\\\?\\UNC\\"):
+        s = "\\\\" + s[8:]
+    elif s.startswith("\\\\?\\") and len(s) >= 6 and s[5] == ":":
+        s = s[4:]
+    abs_raw = os.path.abspath(s)
+    if abs_raw.upper().startswith("\\\\?\\VOLUME{"):
+        return abs_raw
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        get_long = ctypes.windll.kernel32.GetLongPathNameW
+        get_long.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_long.restype = wintypes.DWORD
+    except (AttributeError, ImportError, OSError):
+        return abs_raw
+
+    cur = Path(abs_raw)
+    tail: List[str] = []
+    while True:
+        cur_str = str(cur)
+        if cur_str.startswith("\\\\?\\"):
+            query = cur_str
+        elif cur_str.startswith("\\\\"):
+            query = "\\\\?\\UNC\\" + cur_str[2:]
+        else:
+            query = "\\\\?\\" + cur_str
+        try:
+            needed = get_long(query, None, 0)
+            if needed > 0:
+                buf = ctypes.create_unicode_buffer(needed + 1)
+                written = get_long(query, buf, needed + 1)
+                if 0 < written <= needed:
+                    val = buf.value
+                    if val.startswith("\\\\?\\UNC\\"):
+                        val = "\\\\" + val[8:]
+                    elif val.startswith("\\\\?\\") and len(val) >= 6 and val[5] == ":":
+                        val = val[4:]
+                    expanded = Path(val)
+                    for seg in reversed(tail):
+                        expanded = expanded / seg
+                    return str(expanded)
+        except OSError:
+            pass
+        parent = cur.parent
+        if parent == cur or not cur.name:
+            break
+        tail.append(cur.name)
+        cur = parent
+    return abs_raw
+
+
 def _normalize_windows_lock_key(path: Path) -> str:
-    """规范化 Windows 锁路径（剥离 \\\\?\\ 扩展前缀并折叠大小写），保证同物理路径产出恒定哈希。"""
+    """规范化 Windows 锁路径（剥离盘符/UNC 的 \\\\?\\ 前缀、保留 Volume GUID、展开 8.3 短路径并折叠大小写）。"""
     raw = str(path)
+    if raw.upper().startswith("\\\\?\\VOLUME{"):
+        return os.path.normcase(raw)
     if raw.startswith("\\\\?\\UNC\\"):
         raw = "\\\\" + raw[8:]
-    elif raw.startswith("\\\\?\\"):
+    elif raw.startswith("\\\\?\\") and len(raw) >= 6 and raw[5] == ":":
         raw = raw[4:]
-    return os.path.normcase(os.path.abspath(raw))
+    return os.path.normcase(_expand_windows_short_path(raw))
 
 
 def resolve_local_lock_root() -> Optional[Path]:
@@ -532,12 +711,12 @@ def resolve_local_lock_root() -> Optional[Path]:
     raw_local = os.environ.get("LOCALAPPDATA", "").strip()
     if raw_local:
         cand = Path(raw_local)
-        if not cand.is_absolute():
-            return None
-        return cand / "user-guard" / "locks"
+        if cand.is_absolute():
+            return cand / "user-guard" / "locks"
+        return None
     try:
         fallback = Path.home() / "AppData" / "Local"
-        if fallback.is_absolute() and fallback.is_dir():
+        if fallback.is_absolute():
             return fallback / "user-guard" / "locks"
     except OSError:
         pass
@@ -750,10 +929,15 @@ def try_unlink_unheld_lock(
     link_check: Optional[Callable[[Path], bool]] = None,
 ) -> bool:
     """仅在确认无进程持有文件锁时删除陈旧 .lock 锚点，避免与活跃会话发生竞态。"""
-    path = lock_path if isinstance(lock_path, Path) else Path(lock_path)
+    raw_path = lock_path if isinstance(lock_path, Path) else Path(lock_path)
     check_link = link_check or is_reparse_or_link
-    if check_link(path):
+    try:
+        path = resolve_effective_lock_path(raw_path)
+    except OSError:
         return False
+    for anc in (*reversed(path.parents), path):
+        if os.path.lexists(anc) and check_link(anc):
+            return False
     fd = -1
     locked = False
     st = None

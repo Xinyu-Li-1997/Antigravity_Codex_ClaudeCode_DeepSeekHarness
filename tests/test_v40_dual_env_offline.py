@@ -1102,10 +1102,21 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
                     self.assertEqual(caught_hl.exception.errno, errno.EINVAL)
                     eff_dot.with_name("hl_redirected.lock").unlink()
 
-                    # 5) C2-1 & C2-2: extended-length path normalizes identically, invalid LOCALAPPDATA fails closed,
+                    # 5) C2-1 & C2-2: extended-length & 8.3 short path normalize identically, invalid LOCALAPPDATA fails closed,
                     #    and sweep_stale_lock_files checks ancestor links and restricts local_lock_root to 32-hex locks
                     ext_dot = Path("\\\\?\\" + str(dot_lock.resolve()))
                     self.assertEqual(core_mod.resolve_effective_lock_path(ext_dot), eff_dot)
+                    import ctypes
+                    from ctypes import wintypes
+                    get_short = ctypes.windll.kernel32.GetShortPathNameW
+                    get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+                    get_short.restype = wintypes.DWORD
+                    needed = get_short(str(dot_state), None, 0)
+                    if needed > 0:
+                        sbuf = ctypes.create_unicode_buffer(needed + 1)
+                        if 0 < get_short(str(dot_state), sbuf, needed + 1) <= needed:
+                            short_dot_lock = Path(sbuf.value) / dot_lock.name
+                            self.assertEqual(core_mod.resolve_effective_lock_path(short_dot_lock), eff_dot)
                     with mock.patch.dict(os.environ, {"LOCALAPPDATA": "relative\\not_abs"}):
                         with self.assertRaises(OSError) as caught_bad_la:
                             core_mod.resolve_effective_lock_path(dot_lock)
@@ -1128,6 +1139,42 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
                     self.assertGreaterEqual(dot_removed, 1)
                     self.assertFalse(eff_drive.exists())
                     self.assertTrue(non_hash_lock.exists(), "non-32-hex lock in local_lock_root must not be swept")
+
+                    # 6) V4.0.1: Volume{GUID} extended path preserved in lock key & unset LOCALAPPDATA works before AppData/Local exists
+                    guid_a = "-".join(("0" * 8, "1" * 4, "2" * 4, "3" * 4, "4" * 12))
+                    guid_b = "-".join(("9" * 8, "8" * 4, "7" * 4, "6" * 4, "5" * 12))
+                    vol_a = Path(f"\\\\?\\Volume{{{guid_a}}}\\state\\.sid.lock")
+                    vol_b = Path(f"\\\\?\\Volume{{{guid_b}}}\\state\\.sid.lock")
+                    self.assertNotEqual(core_mod._normalize_windows_lock_key(vol_a), core_mod._normalize_windows_lock_key(vol_b))
+                    self.assertTrue(core_mod._normalize_windows_lock_key(vol_a).startswith("\\\\?\\volume{"))
+                    fresh_home = root / "fresh_home_no_appdata"
+                    fresh_home.mkdir()
+                    env_without_la = {k: v for k, v in os.environ.items() if k.upper() != "LOCALAPPDATA"}
+                    with mock.patch.dict(os.environ, env_without_la, clear=True), \
+                            mock.patch.object(core_mod.Path, "home", return_value=fresh_home):
+                        self.assertEqual(core_mod.resolve_local_lock_root(), fresh_home / "AppData" / "Local" / "user-guard" / "locks")
+
+                    # 7) V4.0.1: Google Drive Desktop .tmp.driveupload staging hardlink allowed for atomic os.replace, arbitrary hardlink rejected
+                    sync_dir = root / "synced_cfg"
+                    stage_dir = sync_dir / ".tmp.driveupload"
+                    sub_dir = sync_dir / "config" / "plugins"
+                    stage_dir.mkdir(parents=True)
+                    sub_dir.mkdir(parents=True)
+                    managed_fp = sub_dir / "fs_safety.py"
+                    managed_fp.write_text("# v1\n", encoding="utf-8")
+                    staged_hl = stage_dir / "511794"
+                    os.link(managed_fp, staged_hl)
+                    self.assertFalse(core_mod.has_unsafe_hardlink(managed_fp))
+                    core_mod.atomic_write_text(managed_fp, "# v2\n", reject_hardlink=True)
+                    self.assertEqual(managed_fp.read_text(encoding="utf-8"), "# v2\n")
+                    self.assertEqual(staged_hl.read_text(encoding="utf-8"), "# v1\n")
+                    self.assertEqual(managed_fp.stat().st_nlink, 1)
+                    evil_hl = sub_dir / "outside_alias.py"
+                    os.link(managed_fp, evil_hl)
+                    self.assertTrue(core_mod.has_unsafe_hardlink(managed_fp))
+                    with self.assertRaises(OSError) as caught_evil_hl:
+                        core_mod.atomic_write_text(managed_fp, "# v3\n", reject_hardlink=True)
+                    self.assertEqual(caught_evil_hl.exception.errno, errno.EINVAL)
             else:
                 self.assertIsNone(core_mod.resolve_local_lock_root())
                 drive_lock = drive_state / ".drive-sid.lock"

@@ -398,7 +398,13 @@ def _validate_path(path: Path, *, directory: bool, allow_hardlinks: bool = False
         if not want_directory and not stat.S_ISREG(metadata.st_mode):
             raise ValueError(f"安装目标必须为普通文件: {ancestor}")
         if not want_directory and not allow_hardlinks and metadata.st_nlink > 1:
-            raise ValueError(f"安装目标存在硬链接，请指定独立文件: {ancestor}")
+            has_unsafe = (
+                _UGUARD_CORE.has_unsafe_hardlink(ancestor, metadata.st_nlink, link_check=_is_link_or_junction)
+                if _UGUARD_CORE is not None and hasattr(_UGUARD_CORE, "has_unsafe_hardlink")
+                else True
+            )
+            if has_unsafe:
+                raise ValueError(f"安装目标存在硬链接，请指定独立文件: {ancestor}")
     return path
 
 
@@ -5458,6 +5464,11 @@ def audit_upgrade_status(
             win_home = _probe_wsl_windows_profile_dir()
             if win_home is not None:
                 roots.append((win_home, "<home>"))
+        for r_path, r_label in list(roots):
+            with contextlib.suppress(OSError):
+                r_res = r_path.resolve()
+                if r_res != r_path:
+                    roots.append((r_res, r_label))
         return _audit_redact(report, roots, ctx.secrets)
 
 
@@ -6068,11 +6079,17 @@ def _hook_cmd_references_managed_script(hook_obj: Dict[str, Any], hooks_dir: Pat
     cmd = str(hook_obj.get("command") or "").strip()
     if not cmd:
         return False
-    norm_hooks_dir = str(hooks_dir.resolve()).replace("\\", "/").rstrip("/").lower()
-    norm_cmd = cmd.replace("\\", "/")
-    for sname in managed_names:
-        target_suffix = f"{norm_hooks_dir}/{sname}".lower()
-        if target_suffix in norm_cmd.lower():
+    tokens = _codex_hook_tokens({"command": cmd})
+    for tok in tokens[1:]:
+        if tok.startswith("-"):
+            continue
+        if tok.lower().endswith(".py"):
+            cand = Path(tok).expanduser()
+            return cand.name in managed_names and any(_same_nonlink_path(cand, hooks_dir / sname) for sname in managed_names if cand.name == sname)
+    for h_var in {hooks_dir, hooks_dir.resolve()}:
+        norm_hooks_dir = str(h_var).replace("\\", "/").rstrip("/").lower()
+        norm_cmd = cmd.replace("\\", "/").lower()
+        if any(f"{norm_hooks_dir}/{sname}".lower() in norm_cmd for sname in managed_names):
             return True
     return False
 
@@ -6428,7 +6445,12 @@ def export_cloud_skills(repo_root: Path, export_dir: Path, *, dry_run: bool = Fa
     home_res = Path.home().resolve()
     if resolved_dst == home_res or resolved_dst in home_res.parents:
         raise ValueError(f"--export-cloud-skills 输出目录不能直接指向用户主目录或其上级系统目录: {dst_root}")
-    for client_cfg in (home_res / ".gemini", home_res / ".codex", home_res / ".claude", home_res / ".dsh"):
+    protected_client_dirs = [home_res / ".gemini", home_res / ".codex", home_res / ".claude", home_res / ".dsh"]
+    for env_key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "DSH_HOME"):
+        env_val = (os.environ.get(env_key) or "").strip()
+        if env_val:
+            protected_client_dirs.append(Path(env_val).expanduser())
+    for client_cfg in protected_client_dirs:
         cfg_res = client_cfg.resolve()
         if resolved_dst == cfg_res or cfg_res in resolved_dst.parents or resolved_dst in cfg_res.parents:
             raise ValueError(f"--export-cloud-skills 输出目录不能直接指向本机客户端配置目录或其上下级目录: {dst_root}")
@@ -6559,6 +6581,8 @@ def export_cloud_skills(repo_root: Path, export_dir: Path, *, dry_run: bool = Fa
             for item in sorted(sk_dir.rglob("*"), reverse=True):
                 rel_k = item.relative_to(dst_root).as_posix()
                 if item.is_file() and rel_k.casefold() not in planned_keys_cf:
+                    with contextlib.suppress(OSError):
+                        os.chmod(item, stat.S_IWRITE | stat.S_IREAD)
                     item.unlink()
                 elif item.is_dir() and not any(item.iterdir()):
                     item.rmdir()
@@ -6671,9 +6695,16 @@ def verify_handoff_batch(
             if isinstance(raw_files, list):
                 for row in raw_files:
                     if isinstance(row, dict) and (row.get("rel_path") or row.get("path")) and row.get("sha256"):
-                        expected_map[str(row.get("rel_path") or row.get("path"))] = str(row["sha256"])
+                        rk = str(row.get("rel_path") or row.get("path"))
+                        if rk in expected_map:
+                            manifest_errors.append(f"外置清单存在重复路径条目: {rk}")
+                        expected_map[rk] = str(row["sha256"])
             elif isinstance(raw_files, dict):
                 expected_map = {str(k): str(v) for k, v in raw_files.items() if str(k).strip() and str(v).strip()}
+            rec_tree_sha = str(mdoc.get("batch_tree_sha256") or "").strip().lower()
+            act_tree_sha = str(preflight_rep.get("batch_tree_sha256") or "").strip().lower()
+            if rec_tree_sha and act_tree_sha and rec_tree_sha != act_tree_sha:
+                manifest_errors.append(f"批次树摘要 batch_tree_sha256 不匹配 (expected={rec_tree_sha[:12]}, actual={act_tree_sha[:12]})")
             if not expected_map:
                 manifest_errors.append("外置清单 files 列表为空，拒绝空清单校验")
             else:

@@ -122,9 +122,9 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
         if head == "eq":
             return f"({render(expression[1], bindings)} = {render(expression[2], bindings)})"
         if head == "not":
-            return f"(Not {render(expression[1], bindings)})"
+            return f"(_root_.Not {render(expression[1], bindings)})"
         if head in {"and", "or"}:
-            connective = "And" if head == "and" else "Or"
+            connective = "_root_.And" if head == "and" else "_root_.Or"
             flat_items = []
             stack = list(reversed(expression[1:]))
             while stack:
@@ -140,7 +140,7 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
             return result
         if head in {"imp", "iff"}:
             left, right = render(expression[1], bindings), render(expression[2], bindings)
-            return f"({left} → {right})" if head == "imp" else f"(Iff {left} {right})"
+            return f"({left} → {right})" if head == "imp" else f"(_root_.Iff {left} {right})"
         if head not in {"forall", "exists", "exists_unique"}:
             raise GateError("UNSUPPORTED_LEAN_BINDING", f"不支持的 Lean 绑定语法: {head}")
         variable, sort, guard, body = expression[1:]
@@ -149,12 +149,12 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
         predicate = render(body, local)
         if guard is not None:
             guard_text = render(guard, local)
-            predicate = f"({guard_text} → {predicate})" if head == "forall" else f"(And {guard_text} {predicate})"
+            predicate = f"({guard_text} → {predicate})" if head == "forall" else f"(_root_.And {guard_text} {predicate})"
         domain = sort_names[sort]
         if head == "forall":
             return f"(∀ ({bound} : {domain}), {predicate})"
         if head == "exists":
-            return f"(Exists (fun ({bound} : {domain}) => {predicate}))"
+            return f"(_root_.Exists (fun ({bound} : {domain}) => {predicate}))"
         return f"(binding_exists_unique (fun ({bound} : {domain}) => {predicate}))"
 
     binders = [f"({name} : Type universe_{index})" for index, name in enumerate(sort_names.values())]
@@ -177,7 +177,7 @@ def build_lean_witness(record: Dict[str, Any], theorem: str, project_module: str
         unique_definition = (
             "universe unique_universe\n"
             "def binding_exists_unique {domain : Sort unique_universe} (predicate : domain → Prop) : Prop :=\n"
-            "  Exists (fun value => And (predicate value) (∀ other, predicate other → other = value))\n"
+            "  _root_.Exists (fun value => _root_.And (predicate value) (∀ other, predicate other → other = value))\n"
         )
     source = (f"import {project_module}\nset_option autoImplicit false\n{universes}"
               f"namespace {module_name}\n{unique_definition}"

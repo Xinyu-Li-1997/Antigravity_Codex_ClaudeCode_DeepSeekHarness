@@ -2,6 +2,22 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [4.0.1] - 2026-12-06
+
+针对 Windows 8.3 短路径运行环境、带类型相继式与 Lean 证明绑定健全性、网页派工桥接并发隔离、云盘交接预检以及公开文档与架构图的补丁完善版本。
+
+- **Windows 8.3 短路径与跨卷文件锁全链路兼容（`uguard_core.py`、`status_guard.py`、`handoff_gate.py`、`_harness/{config,dispatch}.py`、`tools/cloud-relay/{cae_web_bridge,deploy_web_bridge}.py`、`cloud_handoff_guard.py`）**：
+  - 在 `uguard_core._expand_windows_short_path` 中统一使用 `\\?\` 与 `\\?\UNC\` 长路径前缀调用 `GetLongPathNameW`，兼容短路径未超限而展开后超过 `MAX_PATH` 的目录，并完整保留 `\\?\Volume{GUID}` 卷路径标识；在 `resolve_local_lock_root` 中兼容未设置 `LOCALAPPDATA` 且父目录尚未创建的环境，并在 `try_unlink_unheld_lock` 中解析隔离锁路径与祖先链接；新增 `has_unsafe_hardlink` 通过 `FindFirstFileNameW` 区分外部硬链接与 Google Drive 桌面端 `.tmp.driveupload`、`.tmp.drivedownload` 同源暂存硬链接，使安装同步、桥接引导与状态原子替换在实时云盘同步目录下零冲突运行。
+  - 修复 GitHub Actions 等 Windows 环境 `%TEMP%` 含 `RUNNER~1` 短路径别名时，`dispatch.py` 观测路径归属校验、`config.py` 宿主人工硬锁目录保护、`handoff_gate.py` 补丁基线比对、`status_guard.py` 边界续租键、`deploy_web_bridge.py` 主目录重叠检测及 `cae_web_bridge.py` 根目录白名单比较出现的长短路径不一致问题，同步全仓 `uguard_core.py` 镜像。
+- **带类型相继式核验、有限模型与 Lean 证明绑定健全性加固（`template/user-guard/skills/cae-axioms/scripts/_axiom_lib/{sequent_kernel,sequent_result,sequent_lean_proof,faithfulness_packet}.py`、`axiom_kernel.py`）**：
+  - 在生成的项目 Lean 证明绑定见证中对 `Not`、`And`、`Or`、`Iff`、`Exists` 使用 `_root_.` 完全限定名以防项目命名空间遮蔽，并在 `faithfulness_packet.py` 中拦截项目 `.lean` 源码伪造 `ObjectSequentBinding_` 保留绑定标识。
+  - 补齐 `forall_intro` 特征变元 α 重命名；追踪保守函数传递依赖的 `base_ops` 并在保真包独立反例探针中补齐 `u_f` 依赖的底层算子及缺失定义域守卫检测；拦截仅由有限模型验证存在唯一性（`∃!`）的保守函数混入多态 Lean `def_i` 全称前提；将中间步骤 `finite_evidence` 反例计入下游污染锥（`REFUTED_DEPENDENCY`），对顶层 `finite_model` 强制执行目标反例与空真优先复核，并在 Markdown 报告中输出 `scope=declared_finite_model`。
+- **网页派工桥接并发隔离与云盘交接安全加固（`tools/cloud-relay/{cae_web_bridge,deploy_web_bridge,wsl_drive_sync.sh,rclone_filter_rules.txt,restore_text_assets.py}`、`cloud_handoff_guard.py`、`restore_lean_files.py`、`install.py`）**：
+  - 在 `cae_web_bridge.py` 中为每个请求派生独立 `harness_session_id` 以消除并发轻任务与重任务票据 `SUPERSEDED` 互踩，禁止将可写根目录指向安全原语路径，修复 `running` 阶段工作进程异常退出的状态回收、心跳异常时的子进程清理与轨迹未生成时的平滑返回；在 `deploy_web_bridge.py` 中补充双配置写盘失败时的 `.bak` 自动回滚。
+  - 在 `cloud_handoff_guard.py` 中拦截以 `-` 开头的入口文件名、遍历同一行多处键值凭据、在生成合入命令前递归校验子目录符号链接并统一添加 `./` 前缀，并修正 `resume-check` 对相对路径与越界下载路径的防护；在 `wsl_drive_sync.sh` 与 `rclone_filter_rules.txt` 中对齐多目录过滤并校验目的盘只读挂载。
+- **架构 SVG、云端覆盖层与公开治理文档同步（`docs/assets/*.svg`、`template/cloud-gemini/`、`README.md`、`docs/`、`SECURITY.md`、`LEGAL.md`、`CONTRIBUTING.md`、`CITATION.cff`）**：
+  - 更新 `axiom-machine-architecture.svg`、`user-panorama-overview.svg` 与 `user-and-evolution-flow.svg` 至 `0 -> 1 -> (2M | 2E) -> 3` 分册架构与现行术语；同步云端 `fleet-evolve` 与 `cae-axioms` 的九份 `.lean.txt` 说明及 PowerShell 无占位符可直接复制命令示例。
+
 ## [4.0.0] - 2026-12-06
 
 面向本机工作站四端模式与云端 Gemini 接力模式的双环境单源大版本升级，统一以 `template/` 为上游真源。新增云端五项技能单源导出、云盘原字节交接预检合入和网页到本机的受控派工适配，并补齐四端按受管清单精确卸载及实机兼容修复。
