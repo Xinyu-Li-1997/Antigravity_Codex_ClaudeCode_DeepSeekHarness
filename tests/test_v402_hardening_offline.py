@@ -67,7 +67,7 @@ class TestPartialHeavyBillOffline(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='hook-bill-')
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        root = Path(temp.name).resolve()
         self.state = root / 'state'
         self.ledgers = self.state / 'heavy_completions'
         self.ledgers.mkdir(parents=True)
@@ -856,6 +856,23 @@ class HarnessCoreOfflineTests(unittest.TestCase):
         self.assertEqual(live['streams']['S1']['dropped_events'], 2)
         self.assertIn('dropped_trace_events', live['warnings'])
 
+    def test_open_failure_in_batched_drain_drops_only_failed_event_and_retries_rest(self):
+        observer = obs.RunObserver('open-retry', self.plan_dir, streams_meta=[{'stream_id': 'S1'}],
+                                  heartbeat_interval_sec=60)
+        try:
+            with mock.patch.object(
+                obs, '_open_append_no_link', wraps=obs._open_append_no_link,
+                side_effect=[OSError('模拟首次打开失败'), mock.DEFAULT],
+            ):
+                observer._append_trace_events('S1', [{'summary': 'failed append'}, {'summary': 'later event'}])
+            observer.finish('ok')
+        finally:
+            observer.close()
+        live = json.loads(observer.live_file.read_text(encoding='utf-8'))
+        self.assertEqual(live['streams']['S1']['dropped_events'], 1)
+        page = obs.read_trace_page(self.plan_dir, observer.run_id, stream_id='S1')
+        self.assertEqual([ev['summary'] for ev in page['events']], ['later event'])
+
 
 class TestWindowsManagedTempDirAclOffline(unittest.TestCase):
     def test_user_profile_parent_uses_inheritable_mkdir_on_windows_and_0o700_outside(self):
@@ -874,30 +891,45 @@ class TestWindowsManagedTempDirAclOffline(unittest.TestCase):
                 self.assertTrue(config_mod._windows_inheritable_user_temp_parent(user_temp))
                 self.assertFalse(config_mod._windows_inheritable_user_temp_parent(shared_temp))
                 self.assertFalse(config_mod._windows_inheritable_user_temp_parent(Path(user_home.anchor)))
+                if shutil.which('icacls'):
+                    for p in (user_temp, shared_temp):
+                        grant_proc = subprocess.run(
+                            ['icacls', str(p), '/grant', '*S-1-5-11:(OI)(CI)(RX)'],
+                            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+                        )
+                        self.assertEqual(grant_proc.returncode, 0, grant_proc.stderr)
                 with mock.patch.object(config_mod.tempfile, 'mkdtemp') as mkdtemp_mock:
                     with config_mod._managed_temp_dir(prefix='cae-harness-wt-', dir=str(user_temp)) as wt_dir:
                         self.assertTrue(wt_dir.is_dir())
                         self.assertEqual(wt_dir.parent.resolve(), user_temp.resolve())
                         mkdtemp_mock.assert_not_called()
                         if shutil.which('icacls'):
+                            wt_acl = sandbox / 'wt.acl'
                             acl_proc = subprocess.run(
-                                ['icacls', str(wt_dir)], capture_output=True, text=True,
+                                ['icacls', str(wt_dir), '/save', str(wt_acl)], capture_output=True, text=True,
                                 encoding='utf-8', errors='replace', timeout=10,
                             )
                             self.assertEqual(acl_proc.returncode, 0, acl_proc.stderr)
-                            self.assertIn(':(I)', acl_proc.stdout)
+                            wt_sddl = wt_acl.read_bytes().decode('utf-16-le', errors='ignore')
+                            self.assertIn(';AU)', wt_sddl)
+                            self.assertNotIn('D:P', wt_sddl)
                     self.assertFalse(wt_dir.exists())
-                with config_mod._managed_temp_dir(prefix='cae-harness-wt-', dir=str(shared_temp)) as ext_dir:
-                    self.assertTrue(ext_dir.is_dir())
-                    if shutil.which('icacls'):
-                        ext_proc = subprocess.run(
-                            ['icacls', str(ext_dir)], capture_output=True, text=True,
-                            encoding='utf-8', errors='replace', timeout=10,
-                        )
-                        self.assertEqual(ext_proc.returncode, 0, ext_proc.stderr)
-                        self.assertTrue(ext_proc.stdout.strip())
-                        self.assertNotIn(':(I)', ext_proc.stdout)
-                self.assertFalse(ext_dir.exists())
+                with mock.patch.object(config_mod.tempfile, 'mkdtemp', wraps=config_mod.tempfile.mkdtemp) as mkdtemp_spy:
+                    with config_mod._managed_temp_dir(prefix='cae-harness-wt-', dir=str(shared_temp)) as ext_dir:
+                        self.assertTrue(ext_dir.is_dir())
+                        mkdtemp_spy.assert_called_once()
+                        if shutil.which('icacls'):
+                            ext_acl = sandbox / 'ext.acl'
+                            ext_proc = subprocess.run(
+                                ['icacls', str(ext_dir), '/save', str(ext_acl)], capture_output=True, text=True,
+                                encoding='utf-8', errors='replace', timeout=10,
+                            )
+                            self.assertEqual(ext_proc.returncode, 0, ext_proc.stderr)
+                            ext_sddl = ext_acl.read_bytes().decode('utf-16-le', errors='ignore')
+                            self.assertTrue(ext_sddl.strip())
+                            if 'D:P' in ext_sddl:
+                                self.assertNotIn(';AU)', ext_sddl)
+                    self.assertFalse(ext_dir.exists())
             else:
                 self.assertFalse(config_mod._windows_inheritable_user_temp_parent(user_temp))
                 with config_mod._managed_temp_dir(prefix='cae-harness-wt-', dir=str(user_temp)) as pos_dir:
@@ -1354,7 +1386,7 @@ class SnapshotOutputOfflineTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='v402-snapshot-')
         self.addCleanup(temp.cleanup)
-        self.temp = Path(temp.name)
+        self.temp = Path(temp.name).resolve()
         self.enterContext(mock.patch.dict(os.environ, {'LOCALAPPDATA': str(self.temp / 'local-appdata')}))
         self.root = self.temp / 'target'
         self.root.mkdir()

@@ -54,7 +54,7 @@ description: >
 
 ### 发版、标签与外部公共标识核验
 
-`fleet_state.py status`、`fleet_state.py clear` 与 `cae_harness.py check-grounding --target . --strict --doc-hygiene` 均只读校验 `template/user-guard/plugin.json`、`CHANGELOG.md` 与 `CITATION.cff` 版本一致，并输出本地 `release_sync` 标签滞后状态。版本推进时须先升版本号（严禁向已打标签的旧版本节继续追加提交，亦严禁移动或重打已发布标签）；获批完成 `git push` 后，若 `release_sync.needs_release_reminder` 为真，必须主动提醒用户确认新建对应 `V<version>` 标签、发布 GitHub Release，并核对 Zenodo Concept DOI、仓库网页徽章与 Wiki 同步。
+`fleet_state.py status`、`fleet_state.py clear` 与 `cae_harness.py check-grounding --target . --strict --doc-hygiene` 均只读校验 `template/user-guard/plugin.json`、`CHANGELOG.md` 与 `CITATION.cff` 版本一致，并输出本地 `release_sync` 标签滞后状态。版本推进时须先升版本号（严禁向已打标签的旧版本节继续追加提交，亦严禁移动或重打已发布标签）；开启不可变 Release 的远端发版严格执行两阶段顺序：先仅推送 `main` 并等待远端跨平台 CI 矩阵全部通过（确认仓库首页提交状态与 CI 徽章全绿、右侧 `About` 简介与当前架构定位一致），再创建推送 `V<version>` 标签、发布 GitHub Release 并核对 Zenodo Concept DOI 与版本归档。
 
 ## 探测、实现与验证
 

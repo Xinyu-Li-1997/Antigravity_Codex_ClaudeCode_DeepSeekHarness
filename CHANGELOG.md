@@ -2,6 +2,13 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [4.0.3] - 2026-12-07
+
+针对跨平台持续集成环境中轨迹首次打开瞬态异常重试、Windows 8.3 短路径测试夹具与临时目录权限继承性核验，以及不可变 Release 两阶段发版门禁顺序的补丁完善版本。
+
+- **轨迹首次打开失败逐条隔离重试（`observability.py`）**：在 `_append_trace_events` 未建立持久文件描述符阶段，对 `_open_append_no_link` 瞬态 `OSError` 改为按单条事件计入丢弃并继续为同批后续事件重试打开，消除多线程合并出队时连带丢弃整批后续事件的竞态。
+- **跨平台 CI 测试夹具与发版门禁顺序校准（`tests/test_v402_hardening_offline.py`、`template/user-guard/skills/fleet-evolve/SKILL.md`）**：统一调用 `.resolve()` 规范化 `TemporaryDirectory` 在 Windows `8.3` 短路径环境下的临时根目录，并将临时目录权限测试改为基于 `icacls /save` 语言无关安全描述符校验显式组访问控制项继承与 `D:P` 保护标志；在 `fleet-evolve` 发版规程中明确先推 `main` 验证远端跨平台 CI 全绿及首页 `About` 元信息一致、再打标签发布不可变 Release 的两阶段硬顺序。
+
 ## [4.0.2] - 2026-12-06
 
 针对云端静态公理边界、Windows Python 3.13 隔离沙箱临时目录权限、波次细粒度依赖与门禁补丁抢救、非内联只读分页预算、并发回执防误杀以及重负载部分成功账单核验的加固版本。

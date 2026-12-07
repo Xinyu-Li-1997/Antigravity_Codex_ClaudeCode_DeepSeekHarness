@@ -544,6 +544,19 @@ class RunObserver:
         tpath = self._trace_path_for(sid_key)
         if tpath is None:
             return
+        idx = 0
+        total = len(events)
+        while idx < total and self._trace_fds.get(sid_key) is None:
+            try:
+                self._trace_fds[sid_key] = _open_append_no_link(tpath)
+            except OSError:
+                with self._lock:
+                    self._io_degraded = True
+                    self._record_trace_drop_locked(sid_key, 1)
+                idx += 1
+        if idx >= total:
+            return
+        events = events[idx:]
         try:
             batch = bytearray()
             for event in events:
@@ -553,10 +566,7 @@ class RunObserver:
                     raw = _trace_json_bytes(_compact_trace_event(safe_event, TRACE_LINE_MAX_BYTES))
                 batch.extend(raw)
                 batch.extend(b'\n')
-            fd = self._trace_fds.get(sid_key)
-            if fd is None:
-                fd = _open_append_no_link(tpath)
-                self._trace_fds[sid_key] = fd
+            fd = self._trace_fds[sid_key]
             try:
                 offset = os.fstat(fd).st_size
                 written = os.write(fd, batch)
