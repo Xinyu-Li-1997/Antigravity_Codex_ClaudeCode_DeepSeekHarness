@@ -105,6 +105,7 @@ CHUNK_SAMPLE_BYTES = 1 * 1024 * 1024    # 1 MB
 MAX_WORKFLOW_SCRIPT_BYTES = 1 * 1024 * 1024  # 1 MB
 TASK_NO_LOG_COOLDOWN_SEC = 30.0
 MAX_WRAPPER_DEPTH = 4
+ZERO_STREAM_STATUS_POLL_LIMIT = 4
 
 _STATUS_BUILTINS: Dict[str, Any] = {
     "LARGE_FILE_THRESHOLD": LARGE_FILE_THRESHOLD,
@@ -112,6 +113,7 @@ _STATUS_BUILTINS: Dict[str, Any] = {
     "MAX_WORKFLOW_SCRIPT_BYTES": MAX_WORKFLOW_SCRIPT_BYTES,
     "TASK_NO_LOG_COOLDOWN_SEC": TASK_NO_LOG_COOLDOWN_SEC,
     "MAX_WRAPPER_DEPTH": MAX_WRAPPER_DEPTH,
+    "ZERO_STREAM_STATUS_POLL_LIMIT": ZERO_STREAM_STATUS_POLL_LIMIT,
 }
 _ACTIVE_STATUS_BASELINE: Dict[str, Any] = dict(_STATUS_BUILTINS)
 _LAST_STATUS_PROFILE_TOKEN: Optional[Tuple[Any, ...]] = None
@@ -139,6 +141,7 @@ def _sync_status_tunables() -> None:
         "MAX_WORKFLOW_SCRIPT_BYTES": user_words._coerce_pos_int(cfg.get("max_workflow_script_mib"), 1, minimum=1) * 1024 * 1024,
         "TASK_NO_LOG_COOLDOWN_SEC": cd_val,
         "MAX_WRAPPER_DEPTH": user_words._coerce_pos_int(cfg.get("max_wrapper_depth"), 4, minimum=1),
+        "ZERO_STREAM_STATUS_POLL_LIMIT": user_words._coerce_pos_int(cfg.get("zero_stream_status_poll_limit"), 4, minimum=1),
     }
     mod_globals = globals()
     for name, new_val in resolved.items():
@@ -964,12 +967,26 @@ def _check_harness_obs_polling_locked(
         prev = staged.get(obs_key, records.get(obs_key))
         if not obs_info["allow_always"] and isinstance(prev, dict) and prev.get("snapshot") == snap:
             q_cnt = int(prev.get("queryCount", 1)) + 1
+            subcmd = query["subcmd"]
+            is_zero_stream_list = (
+                subcmd == "status"
+                and obs_info["run_id"] == "__list__"
+                and not snap.get("list_sig")
+            )
+            if is_zero_stream_list and q_cnt < ZERO_STREAM_STATUS_POLL_LIMIT:
+                staged[obs_key] = {
+                    "type": "harness_obs_query",
+                    "subcmd": subcmd,
+                    "snapshot": snap,
+                    "queryCount": q_cnt,
+                    "lastAllowedAt": get_current_iso_time(),
+                }
+                continue
             persisted = records.get(obs_key)
             if isinstance(persisted, dict) and persisted.get("snapshot") == snap:
-                persisted["queryCount"] = int(persisted.get("queryCount", 1)) + 1
+                persisted["queryCount"] = q_cnt
                 persisted["lastBlockedAt"] = get_current_iso_time()
                 _save_guard_state(state_file, state, sid)
-            subcmd = query["subcmd"]
             rid = obs_info["run_id"]
             sv = obs_info["state_version"]
             if subcmd == "trace":
@@ -1489,9 +1506,11 @@ def _host_path_string(
 def _resolve_nearest_existing(
     raw_str: str, base_dir: Optional[str], *, from_shell: bool = True, msys_shell: bool = False
 ) -> Optional[Path]:
-    """解析真实物理位置；相对路径与基准目录必须使用同一种宿主路径格式。"""
+    """解析真实物理位置；相对路径与基准目录必须使用同一种宿主路径格式（绝不触碰跨机远程 UNC 以防 Win32 SMB 阻塞或越界探针）。"""
+    if _extract_remote_unc_from_str(raw_str) is not None:
+        return None
     expanded = _host_path_string(raw_str, base_dir=base_dir, from_shell=from_shell, msys_shell=msys_shell)
-    if expanded is None:
+    if expanded is None or _extract_remote_unc_from_str(expanded) is not None:
         return None
     p = Path(expanded)
     if not p.is_absolute():
@@ -1837,359 +1856,27 @@ def _join_ast_path_parts(parts: List[str]) -> Optional[str]:
     return acc
 
 
-# 使用对象身份标记未知值，脚本中的同名字符串不能伪造安全状态。
-_AST_DYNAMIC = object()
-_AST_CWD = object()
-_AST_DEFINITION = object()
-_AST_BUDGET = object()
-_AST_MAX_CANDIDATES = 64
-_AST_OS_EXEC_SPAWN = {
-    "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
-    "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
-    "posix_spawn", "posix_spawnp",
-}
-_AST_MODULE_CALLS = {
-    "os": {"chdir", "getcwd", "open", "O_RDONLY", "remove", "unlink", "rmdir", "removedirs", "mkdir", "makedirs", "rename",
-           "replace", "renames", "truncate", "symlink", "link", "chmod", "lchmod", "chown", "lchown", "utime",
-           "system", "popen", *_AST_OS_EXEC_SPAWN},
-    "sys": {"executable"},
-    "shutil": {"rmtree", "move", "copy", "copy2", "copyfile", "copytree", "make_archive", "unpack_archive"},
-    "tempfile": {"gettempdir", "mkdtemp", "TemporaryDirectory", "mkstemp", "NamedTemporaryFile"},
-    "subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
-    "numpy": {"save", "savez", "savez_compressed", "savetxt"},
-    "builtins": {"open"},
-    "io": {"open", "FileIO"},
-    "gzip": {"open"},
-    "bz2": {"open"},
-    "lzma": {"open"},
-    "codecs": {"open"},
-    "tarfile": {"open", "TarFile"},
-    "zipfile": {"ZipFile"},
-    "sqlite3": {"connect"},
-    "dbm": {"open"},
-    "shelve": {"open"},
-    "logging": {"FileHandler"},
-    "importlib": {"import_module"},
-}
-_AST_READONLY_OPEN_RECEIVERS = frozenset({"Image", "webbrowser", "opener", "urlopener", "director"})
-_AST_TEMP_DIR_INDEX = {"mkdtemp": 2, "TemporaryDirectory": 2, "mkstemp": 2, "NamedTemporaryFile": 6}
-_AST_WRITE_CALL_ARGS = {
-    **{"os." + name: ((0, ("path",)),) for name in
-       ("remove", "unlink", "rmdir", "removedirs", "mkdir", "makedirs", "truncate",
-        "chmod", "lchmod", "chown", "lchown", "utime")},
-    **{"os." + name: ((0, ("src",)), (1, ("dst",))) for name in ("rename", "replace", "renames")},
-    **{"os." + name: ((1, ("dst",)),) for name in ("symlink", "link")},
-    "shutil.rmtree": ((0, ("path",)),),
-    "shutil.move": ((0, ("src",)), (1, ("dst",))),
-    **{"shutil." + name: ((1, ("dst",)),) for name in ("copy", "copy2", "copyfile", "copytree")},
-    "shutil.make_archive": ((0, ("base_name",)),),
-    "shutil.unpack_archive": ((1, ("extract_dir",)),),
-    "logging.FileHandler": ((0, ("filename",)),),
-}
-_AST_CHECKED_ATTRS = frozenset(
-    {
-        "open", "write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch",
-        "symlink_to", "hardlink_to", "chmod", "lchmod", "rename", "replace",
-        "extractall", "extract", "savefig", "to_csv", "to_parquet", "to_excel",
-        "to_feather", "to_pickle",
-        "update", "setdefault", "pop", "popitem", "clear",
-    }
-    | {name for names in _AST_MODULE_CALLS.values() for name in names}
+_LOCAL_UNC_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "wsl$", "wsl.localhost", ".", "?"})
+_REMOTE_UNC_TOKEN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_:/\\])(?:\\\\(?:\?\\UNC\\)?|//)(?![.?][\\/])([A-Za-z0-9_.-]+)[\\/][^\s"'`;|&<>()]*""",
+    re.IGNORECASE,
 )
-_AST_UNSAFE_BUILTIN_CALLS = frozenset({"open", "exec", "eval", "getattr", "__import__"})
-
-
-class _AstModule:
-    def __init__(self, name):
-        self.name = name
-
-
-class _AstCallable:
-    def __init__(self, qualname):
-        self.qualname = qualname
-
-
-class _AstClass:
-    def __init__(self, methods):
-        self.methods = methods
-
-
-class _AstBoundMethod:
-    def __init__(self, func, self_val):
-        self.func = func
-        self.self_val = self_val
-
-
-class _AstDict:
-    def __init__(self, fields=None, uncertain=False):
-        self.fields = fields or {}
-        self.uncertain = uncertain
-
-
-class _AstTempPath(str):
-    """仅由已识别的 tempfile 工厂产生，普通字符串无法伪造此类型。"""
-
-
-class _AstSafeSegment(str):
-    """不含路径分隔符、盘符或 '..' 的受控单段名称（如 range 整数或 Path.name）。"""
-
-
-class _AstSubtree(str):
-    """受控目录树内的枚举子项（如 Path(base).glob / rglob / iterdir）。"""
-
-
-def _is_safe_segment_literal(text: str) -> bool:
-    return bool(text) and text not in (".", "..") and not any(c in text for c in ("/", "\\", ":", "\x00", "$", "%")) and ".." not in text
-
-
-def _is_safe_rel_glob(pat: str) -> bool:
-    if not pat or pat.startswith(("/", "\\", "~")) or ":" in pat or "\x00" in pat or "$" in pat or "%" in pat:
-        return False
-    return all(seg != ".." for seg in pat.replace("\\", "/").split("/"))
-
-
-_AST_MAX_DICT_KEYS = 64
-_AST_MAX_MERGE_DEPTH = 6
-_AST_MAX_COPY_DEPTH = 16
-_AST_MAX_TUPLE_DEPTH = 8
-_AST_MAX_TUPLE_NODES = 1024
-_AST_MAX_STR_LEN = 4096
-_AST_MAX_VISITED_NODES = 16000
-_AST_MAX_SCAN_SEC = 2.5
-_AST_MAX_COPY_DICTS = 2048
-_AST_MAX_COPY_ENTRIES = 32768
-_AST_MAX_MERGE_STEPS = 8192
-_AST_MAX_PRODUCT_STEPS = 256
-
-
-class _AstBudgetExceeded(RuntimeError):
-    pass
-
-
-_AstScanBudgetExceeded = _AstBudgetExceeded
-
-
-class _AstBudget:
-    """AST 静态求值与分支拷贝/合并统一分配预算，防止深嵌套 _AstDict、字符串翻倍或笛卡尔积触发 MemoryError。"""
-
-    __slots__ = ("visited_nodes", "deadline", "copied_dicts", "copied_entries", "merge_steps", "product_steps")
-
-    def __init__(self, max_scan_sec: Optional[float] = None) -> None:
-        sec = _AST_MAX_SCAN_SEC if max_scan_sec is None else max_scan_sec
-        self.visited_nodes = 0
-        self.deadline = time.monotonic() + sec
-        self.copied_dicts = 0
-        self.copied_entries = 0
-        self.merge_steps = 0
-        self.product_steps = 0
-
-    def check_deadline(self) -> None:
-        if time.monotonic() > self.deadline:
-            raise _AstBudgetExceeded("AST wall-clock budget exceeded")
-
-    def step_node(self) -> None:
-        self.visited_nodes += 1
-        if self.visited_nodes > _AST_MAX_VISITED_NODES or (
-            (self.visited_nodes & 0xFF) == 0 and time.monotonic() > self.deadline
-        ):
-            raise _AstBudgetExceeded("AST visited nodes or wall-clock budget exceeded")
-
-    def charge_copy_dict(self) -> None:
-        self.copied_dicts += 1
-        if self.copied_dicts > _AST_MAX_COPY_DICTS:
-            raise _AstBudgetExceeded("AST copied dict budget exceeded")
-        if (self.copied_dicts & 0x3F) == 0:
-            self.check_deadline()
-
-    def charge_copy_entries(self, count: int = 1) -> None:
-        self.copied_entries += count
-        if self.copied_entries > _AST_MAX_COPY_ENTRIES:
-            raise _AstBudgetExceeded("AST copied binding entries budget exceeded")
-        if (self.copied_entries & 0xFF) == 0:
-            self.check_deadline()
-
-    def charge_merge_step(self, count: int = 1) -> None:
-        self.merge_steps += count
-        if self.merge_steps > _AST_MAX_MERGE_STEPS:
-            raise _AstBudgetExceeded("AST merge step budget exceeded")
-        if (self.merge_steps & 0x3F) == 0:
-            self.check_deadline()
-
-    def charge_product_step(self, count: int = 1) -> None:
-        self.product_steps += count
-        if self.product_steps > _AST_MAX_COPY_ENTRIES:
-            raise _AstBudgetExceeded("AST product step budget exceeded")
-        if (self.product_steps & 0x3F) == 0:
-            self.check_deadline()
-
-
-def _ast_tuple_depth(
-    value: Any,
-    limit: int = _AST_MAX_TUPLE_DEPTH,
-    budget: Optional[_AstBudget] = None,
-    _memo: Optional[Dict[int, int]] = None,
-) -> int:
-    """按对象 id 记忆化计算 tuple 嵌套深度，配合 deadline 与步数预算阻断指数 DAG 遍历。"""
-    if not isinstance(value, tuple):
-        return 0
-    if limit <= 0:
-        return 1
-    memo = _memo if _memo is not None else {}
-    steps = 0
-
-    def _depth(obj: tuple) -> int:
-        nonlocal steps
-        oid = id(obj)
-        cached = memo.get(oid)
-        if cached is not None:
-            return cached
-        steps += 1
-        if (steps & 0x3F) == 0 and budget is not None:
-            budget.check_deadline()
-        if steps > _AST_MAX_COPY_ENTRIES:
-            raise _AstBudgetExceeded("AST tuple depth inspection budget exceeded")
-        best = 0
-        for item in obj:
-            if isinstance(item, tuple):
-                d = _depth(item)
-                if d > best:
-                    best = d
-                    if best >= limit:
-                        res = limit + 1
-                        memo[oid] = res
-                        return res
-        res = best + 1
-        memo[oid] = res
-        return res
-
-    return _depth(value)
-
-
-def _ast_tuple_unfolded_nodes(
-    value: Any,
-    max_nodes: int = _AST_MAX_TUPLE_NODES,
-    budget: Optional[_AstBudget] = None,
-    _memo: Optional[Dict[int, int]] = None,
-) -> int:
-    """按对象 id 记忆化计算 tuple DAG 展开节点数（封顶 max_nodes+1），防止 CPython 未记忆化 tuplehash 卡死。"""
-    if not isinstance(value, tuple):
-        return 1
-    memo = _memo if _memo is not None else {}
-    steps = 0
-
-    def _count(obj: tuple) -> int:
-        nonlocal steps
-        oid = id(obj)
-        cached = memo.get(oid)
-        if cached is not None:
-            return cached
-        steps += 1
-        if (steps & 0x3F) == 0 and budget is not None:
-            budget.check_deadline()
-        if steps > _AST_MAX_COPY_ENTRIES:
-            raise _AstBudgetExceeded("AST tuple node count budget exceeded")
-        total = 1
-        for item in obj:
-            total += _count(item) if isinstance(item, tuple) else 1
-            if total > max_nodes:
-                res = max_nodes + 1
-                memo[oid] = res
-                return res
-        memo[oid] = total
-        return total
-
-    return _count(value)
-
-
-def _copy_ast_bindings(bindings, budget: Optional[_AstBudget] = None):
-    memo: Dict[int, Any] = {}
-    local_dicts = 0
-    local_entries = 0
-
-    def copy_value(value, depth: int = 0):
-        nonlocal local_dicts, local_entries
-        if isinstance(value, _AstDict):
-            if depth > _AST_MAX_COPY_DEPTH:
-                raise _AstBudgetExceeded("AST dict nesting depth exceeded during copy")
-            vid = id(value)
-            cached = memo.get(vid)
-            if cached is not None:
-                return cached
-            local_dicts += 1
-            if local_dicts > _AST_MAX_COPY_DICTS:
-                raise _AstBudgetExceeded("AST dict copy count exceeded")
-            if budget is not None:
-                budget.charge_copy_dict()
-            if value.uncertain:
-                cloned = _AstDict(uncertain=True)
-                memo[vid] = cloned
-                return cloned
-            if len(value.fields) > _AST_MAX_DICT_KEYS:
-                raise _AstBudgetExceeded("AST dict key count exceeded during copy")
-            cloned = _AstDict(uncertain=False)
-            memo[vid] = cloned
-            copied_fields = {}
-            for key, values in value.fields.items():
-                vals = _ast_values(values)
-                local_entries += 1 + len(vals)
-                if local_entries > _AST_MAX_COPY_ENTRIES:
-                    raise _AstBudgetExceeded("AST binding copy entries exceeded")
-                if budget is not None:
-                    budget.charge_copy_entries(1 + len(vals))
-                if len(vals) > _AST_MAX_CANDIDATES:
-                    copied_fields[key] = frozenset((_AST_DYNAMIC,))
-                else:
-                    copied_fields[key] = frozenset(copy_value(v, depth + 1) for v in vals)
-            cloned.fields = copied_fields
-            return cloned
-        if isinstance(value, tuple):
-            if depth > _AST_MAX_COPY_DEPTH:
-                raise _AstBudgetExceeded("AST tuple nesting depth exceeded during copy")
-            vid = id(value)
-            cached = memo.get(vid)
-            if cached is not None:
-                return cached
-            local_entries += 1 + len(value)
-            if local_entries > _AST_MAX_COPY_ENTRIES:
-                raise _AstBudgetExceeded("AST tuple copy entries exceeded")
-            if budget is not None:
-                budget.charge_copy_entries(1 + len(value))
-            cloned_tuple = tuple(copy_value(item, depth + 1) for item in value)
-            memo[vid] = cloned_tuple
-            return cloned_tuple
-        if isinstance(value, frozenset):
-            if depth > _AST_MAX_COPY_DEPTH:
-                raise _AstBudgetExceeded("AST frozenset nesting depth exceeded during copy")
-            vid = id(value)
-            cached = memo.get(vid)
-            if cached is not None:
-                return cached
-            local_entries += 1 + len(value)
-            if local_entries > _AST_MAX_COPY_ENTRIES:
-                raise _AstBudgetExceeded("AST frozenset copy entries exceeded")
-            if budget is not None:
-                budget.charge_copy_entries(1 + len(value))
-            cloned_fs = frozenset(copy_value(item, depth + 1) for item in value)
-            memo[vid] = cloned_fs
-            return cloned_fs
-        return value
-
-    copied_bindings = {}
-    for key, values in bindings.items():
-        if key is _AST_BUDGET:
-            copied_bindings[_AST_BUDGET] = values
-            continue
-        vals = _ast_values(values)
-        local_entries += 1 + len(vals)
-        if local_entries > _AST_MAX_COPY_ENTRIES:
-            raise _AstBudgetExceeded("AST top-level binding copy entries exceeded")
-        if budget is not None:
-            budget.charge_copy_entries(1 + len(vals))
-        if len(vals) > _AST_MAX_CANDIDATES:
-            copied_bindings[key] = frozenset((_AST_DYNAMIC,))
-        else:
-            copied_bindings[key] = frozenset(copy_value(value, 0) for value in vals)
-    return copied_bindings
+_READ_AND_SEARCH_TOOLS = frozenset({
+    *READ_FILE_TOOLS, "Read", "view_image", "open_image", "view_file_outline", "view_code_item",
+    "list_dir", "list_directory", "find_by_name", "grep_search", "search_files", "glob",
+    "Grep", "Glob", "read_resource", "list_resources",
+})
+_RECURSIVE_OR_DIR_SEARCH_TOOLS = frozenset({
+    "list_dir", "list_directory", "find_by_name", "grep_search", "search_files", "glob", "Grep", "Glob",
+})
+_SEARCH_PATH_KEYS = (
+    *FILE_PATH_KEYS, "SearchPath", "search_path", "DirectoryPath", "directory_path",
+    "SearchDirectory", "search_directory", "Directory", "directory", "Root", "root",
+    "Uri", "uri",
+)
+_SUBAGENT_DELEGATION_TOOLS = frozenset({
+    "invoke_subagent", "define_subagent", "swarm", "spawn_agent", "Agent", "Task",
+})
 
 
 def _ast_resolve_cwd(value, base):
@@ -2198,1682 +1885,42 @@ def _ast_resolve_cwd(value, base):
     return str(resolved) if resolved is not None else normalized
 
 
-def _ast_values(value):
-    return value if isinstance(value, frozenset) else frozenset((value,))
-
-
-def _ast_product(parts, combine, budget: Optional[_AstBudget] = None, max_str_len: int = _AST_MAX_STR_LEN):
-    if not parts or any(_AST_DYNAMIC in part for part in parts):
-        return frozenset((_AST_DYNAMIC,))
-    if any(len(part) == 0 for part in parts):
-        return frozenset()
-    est = 1
-    for part in parts:
-        est *= len(part)
-        if est > _AST_MAX_PRODUCT_STEPS:
-            if budget is not None:
-                budget.charge_product_step(_AST_MAX_PRODUCT_STEPS)
-            return frozenset((_AST_DYNAMIC,))
-    result = set()
-    steps = 0
-    for values in itertools.product(*parts):
-        steps += 1
-        if budget is not None:
-            budget.charge_product_step(1)
-        if steps > _AST_MAX_PRODUCT_STEPS:
-            return frozenset((_AST_DYNAMIC,))
-        if not all(isinstance(value, str) for value in values):
-            return frozenset((_AST_DYNAMIC,))
-        if sum(len(value) for value in values) > max_str_len:
-            return frozenset((_AST_DYNAMIC,))
-        combined = combine(values)
-        if not isinstance(combined, str) or len(combined) > max_str_len:
-            return frozenset((_AST_DYNAMIC,))
-        if any(isinstance(value, _AstTempPath) for value in values):
-            root = _normalize_cross_env_lexical(tempfile.gettempdir())
-            if _is_under_norm_key(_normalize_cross_env_lexical(combined), root):
-                combined = _AstTempPath(combined)
-        result.add(combined)
-        if len(result) >= _AST_MAX_CANDIDATES:
-            return frozenset((_AST_DYNAMIC,))
-    return frozenset(result)
-
-
-def _ast_call_qualnames(fn, bindings):
-    names = {value.qualname for value in _eval_ast_path_candidates(fn, bindings) if isinstance(value, _AstCallable)}
-    # 保留原有对直接模块调用的识别；显式绑定后只按该绑定判断。
-    if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id not in bindings:
-        module = "numpy" if fn.value.id == "np" else fn.value.id
-        if module in _AST_MODULE_CALLS:
-            names.add(module + "." + fn.attr)
-    return names
-
-
-def _ast_call_arg_candidates(node, index, keywords, bindings, default=_AST_DYNAMIC, allow_bound_kw_unpack=False):
-    """合并位置与关键字实参；默认对解包保守补入动态候选，仅对不含 dir_fd/opener 的受控 API 在实参已明确绑定时放行 **kwargs。"""
-    values = set()
-    has_prior_star = any(isinstance(arg, ast.Starred) for arg in node.args[:index + 1])
-    pos_bound = len(node.args) > index and not has_prior_star
-    if pos_bound:
-        values.update(_eval_ast_path_candidates(node.args[index], bindings))
-    kw_bound = False
-    for kw in node.keywords:
-        if kw.arg in keywords:
-            values.update(_eval_ast_path_candidates(kw.value, bindings))
-            if kw.arg == keywords[0]:
-                kw_bound = True
-    if not values:
-        values.update(_ast_values(default))
-    has_kw_unpack = any(kw.arg is None for kw in node.keywords)
-    if has_prior_star or (has_kw_unpack and not (allow_bound_kw_unpack and (pos_bound or kw_bound))):
-        values.add(_AST_DYNAMIC)
-    return frozenset(values)
-
-
-def _ast_has_unpacking(node):
-    return any(isinstance(arg, ast.Starred) for arg in node.args) or any(kw.arg is None for kw in node.keywords)
-
-
-def _ast_temp_path_candidates(node, name, bindings):
-    if _ast_has_unpacking(node):
-        return frozenset((_AST_DYNAMIC,))
-    if name == "gettempdir":
-        return frozenset((_AST_DYNAMIC,)) if node.args or node.keywords else frozenset((_AstTempPath(tempfile.gettempdir()),))
-    parents = _ast_call_arg_candidates(node, _AST_TEMP_DIR_INDEX[name], ("dir",), bindings, None)
-    return frozenset(_AstTempPath(tempfile.gettempdir()) if parent is None else parent for parent in parents)
-
-
-def _ast_lexical_parent(raw: str) -> Optional[str]:
-    """对不含 '..' 且非当前/宿主根占位的静态路径求词法父目录；其余情况返回 None 交由动态守卫拦截。"""
-    if not raw or any(ch in raw for ch in ("\x00", "$", "%")):
+def _extract_remote_unc_from_str(raw: str) -> Optional[str]:
+    """纯内存识别跨机网络共享 UNC 路径（不触发 Win32 SMB 阻塞探测，排除本机 WSL 与设备前缀）。"""
+    if not raw or ("\\" not in raw and "//" not in raw):
         return None
-    cleaned = raw.strip()
-    if not cleaned or cleaned in (".", "..", "~") or cleaned.rstrip("/\\") == "~":
+    s = raw.strip().strip("\"'")
+    low = s.lower()
+    if low.startswith(("http://", "https://", "ws://", "wss://", "ftp://", "sftp://", "ssh://", "git://", "conversation://")):
         return None
-    segs = [s for s in cleaned.replace("\\", "/").split("/") if s]
-    if not segs or all(s == "." for s in segs) or any(s == ".." for s in segs):
-        return None
-    if re.match(r"^[A-Za-z]:", cleaned) or cleaned.startswith("\\\\") or "\\" in cleaned:
-        parent = str(PureWindowsPath(cleaned).parent)
-    else:
-        parent = str(PurePosixPath(cleaned).parent)
-    if parent == cleaned and cleaned not in ("/", "\\") and not re.match(r"^[A-Za-z]:[/\\]?$", cleaned):
-        return None
-    return parent
-
-
-def _ast_path_name_or_stem(raw: str, attr: str) -> Any:
-    """精确求值 Path.name / Path.stem：保留 '..' 防止 Path('..').name 被替换为安全占位符导致 R4 越界绕过。"""
-    if isinstance(raw, _AstSafeSegment):
-        return _AstSafeSegment("__ast_safe_seg__")
-    if isinstance(raw, _AstSubtree):
-        base_norm = str(raw).strip().replace("\\", "/").rstrip("/")
-        if not base_norm or base_norm in (".", "..") or base_norm.endswith("/.."):
-            return _AST_DYNAMIC
-        return _AstSafeSegment("__ast_safe_seg__")
-    if not raw or any(ch in raw for ch in ("\x00", "$", "%")):
-        return _AST_DYNAMIC
-    if re.match(r"^[A-Za-z]:", raw) or raw.startswith("\\\\") or "\\" in raw:
-        pp = PureWindowsPath(raw)
-    else:
-        pp = PurePosixPath(raw)
-    val = pp.name if attr == "name" else pp.stem
-    if val == "..":
-        return ".."
-    if not val or val == "." or val.strip() == ".." or any(ch in val for ch in ("/", "\\", ":", "\x00", "$", "%")):
-        return _AST_DYNAMIC
-    return val
-
-
-def _eval_ast_path_candidates(node, bindings, budget: Optional[_AstBudget] = None):
-    """保留全部候选绑定；表达式存在但无法求值时显式返回未知值。"""
-    dynamic = frozenset((_AST_DYNAMIC,))
-    if budget is None and isinstance(bindings, dict):
-        maybe_budget = bindings.get(_AST_BUDGET)
-        if isinstance(maybe_budget, _AstBudget):
-            budget = maybe_budget
-    if budget is not None:
-        budget.step_node()
-    if isinstance(node, ast.Constant) and isinstance(node.value, (str, int, type(None))):
-        return frozenset((node.value,))
-    if isinstance(node, ast.Lambda):
-        return frozenset((node,))
-    if isinstance(node, ast.Name):
-        return _ast_values(bindings.get(node.id, _AST_DYNAMIC))
-    if isinstance(node, ast.Attribute):
-        if node.attr == "executable":
-            if isinstance(node.value, ast.Name) and node.value.id == "sys" and "sys" not in bindings:
-                return frozenset((sys.executable,))
-            owners = _eval_ast_path_candidates(node.value, bindings, budget=budget)
-            if any(isinstance(owner, _AstModule) and owner.name == "sys" for owner in owners):
-                return frozenset((sys.executable,))
-        if node.attr == "O_RDONLY":
-            if isinstance(node.value, ast.Name) and node.value.id == "os" and "os" not in bindings:
-                return frozenset((0,))
-            owners = _eval_ast_path_candidates(node.value, bindings, budget=budget)
-            if any(isinstance(owner, _AstModule) and owner.name == "os" for owner in owners):
-                return frozenset((0,))
-        owners = _eval_ast_path_candidates(node.value, bindings, budget=budget)
-        if node.attr in ("name", "stem") and owners and all(isinstance(o, str) for o in owners):
-            return frozenset(_ast_path_name_or_stem(o, node.attr) for o in owners)
-        if node.attr == "parent" and owners and all(
-            isinstance(o, str) and not isinstance(o, (_AstSubtree, _AstSafeSegment)) for o in owners
-        ):
-            parents = set()
-            for o in owners:
-                parent_str = _ast_lexical_parent(o)
-                if parent_str is None:
-                    parents.add(_AST_DYNAMIC)
-                elif isinstance(o, _AstTempPath):
-                    root = _normalize_cross_env_lexical(tempfile.gettempdir())
-                    if _is_under_norm_key(_normalize_cross_env_lexical(parent_str), root):
-                        parents.add(_AstTempPath(parent_str))
-                    else:
-                        parents.add(parent_str)
-                else:
-                    parents.add(parent_str)
-            return frozenset(parents) or dynamic
-        attr_vals = set()
-        for owner in owners:
-            if isinstance(owner, _AstModule):
-                attr_vals.add(_AstCallable(owner.name + "." + node.attr))
-            elif isinstance(owner, _AstClass) and node.attr in owner.methods:
-                for fn_cand in owner.methods[node.attr]:
-                    attr_vals.add(_AstBoundMethod(fn_cand, owner))
-        return frozenset(attr_vals) or dynamic
-    if isinstance(node, (ast.List, ast.Tuple)):
-        if len(node.elts) > _AST_MAX_TUPLE_NODES:
-            return dynamic
-        parts = [_eval_ast_path_candidates(elt, bindings, budget=budget) for elt in node.elts]
-        if any(_AST_DYNAMIC in part for part in parts):
-            return dynamic
-        if any(len(part) == 0 for part in parts):
-            return frozenset()
-        est = 1
-        for part in parts:
-            est *= len(part)
-            if est >= _AST_MAX_CANDIDATES or est > _AST_MAX_PRODUCT_STEPS:
-                if budget is not None:
-                    budget.charge_product_step(min(est, _AST_MAX_PRODUCT_STEPS))
-                return dynamic
-        values = set()
-        steps = 0
-        for items in itertools.product(*parts):
-            steps += 1
-            if budget is not None:
-                budget.charge_product_step(1)
-            if (
-                steps > _AST_MAX_PRODUCT_STEPS
-                or _ast_tuple_depth(items, budget=budget) > _AST_MAX_TUPLE_DEPTH
-                or _ast_tuple_unfolded_nodes(items, budget=budget) > _AST_MAX_TUPLE_NODES
-            ):
-                return dynamic
-            values.add(items)
-            if len(values) >= _AST_MAX_CANDIDATES:
-                return dynamic
-        return frozenset(values)
-    if isinstance(node, ast.NamedExpr):
-        return _eval_ast_path_candidates(node.value, bindings, budget=budget)
-    if isinstance(node, ast.JoinedStr):
-        parts = []
-        for part in node.values:
-            if isinstance(part, ast.FormattedValue):
-                if part.conversion not in (-1, 115):
-                    parts.append(dynamic)
-                    continue
-                fmt_spec: Optional[str] = ""
-                if part.format_spec is not None:
-                    if isinstance(part.format_spec, ast.JoinedStr) and all(
-                        isinstance(seg, ast.Constant) and isinstance(seg.value, str) for seg in part.format_spec.values
-                    ):
-                        fmt_spec = "".join(seg.value for seg in part.format_spec.values)
-                    else:
-                        fmt_spec = None
-                if fmt_spec is None or len(fmt_spec) > 32 or any(
-                    int(m.group(0)) > _AST_MAX_STR_LEN for m in re.finditer(r"\d+", fmt_spec)
-                ):
-                    parts.append(dynamic)
-                    continue
-                formatted = set()
-                for cand_val in _eval_ast_path_candidates(part.value, bindings, budget=budget):
-                    if isinstance(cand_val, _AstSafeSegment) and _is_safe_segment_literal(fmt_spec or "s"):
-                        formatted.add(_AstSafeSegment("__ast_safe_seg__"))
-                    elif isinstance(cand_val, (str, int)) and not isinstance(cand_val, bool):
-                        try:
-                            out_val = format(cand_val, fmt_spec) if fmt_spec else str(cand_val)
-                            if len(out_val) > _AST_MAX_STR_LEN:
-                                formatted.add(_AST_DYNAMIC)
-                            else:
-                                formatted.add(out_val)
-                        except (ValueError, TypeError):
-                            formatted.add(_AST_DYNAMIC)
-                    else:
-                        formatted.add(_AST_DYNAMIC)
-                parts.append(frozenset(formatted) or dynamic)
-            else:
-                parts.append(_eval_ast_path_candidates(part, bindings, budget=budget))
-        joined = _ast_product(parts, lambda values: "".join(values), budget=budget)
-        if any(isinstance(p_item, _AstSafeSegment) for part in parts for p_item in part):
-            upgraded = set()
-            for jv in joined:
-                if isinstance(jv, str) and _is_safe_segment_literal(jv):
-                    upgraded.add(_AstSafeSegment(jv))
-                else:
-                    upgraded.add(jv)
-            return frozenset(upgraded)
-        return joined
-    if isinstance(node, ast.IfExp):
-        return _merge_ast_value_sets(
-            (
-                _eval_ast_path_candidates(node.body, bindings, budget=budget),
-                _eval_ast_path_candidates(node.orelse, bindings, budget=budget),
-            ),
-            depth=0,
-            budget=budget,
-        )
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
-        left, right = (_eval_ast_path_candidates(expr, bindings, budget=budget) for expr in (node.left, node.right))
-        if isinstance(node.op, ast.Add):
-            return _ast_product([left, right], lambda values: "".join(values), budget=budget)
-        # 绝对右操作数覆盖左操作数；未知值始终传播。
-        return _ast_product([left, right], lambda values: _join_ast_path_parts(list(values)), budget=budget)
-    if isinstance(node, ast.Dict):
-        states = [_AstDict()]
-        for key, value in zip(node.keys, node.values):
-            values = _eval_ast_path_candidates(value, bindings, budget=budget)
-            if key is None:
-                prod_size = len(states) * len(values)
-                if prod_size > _AST_MAX_CANDIDATES:
-                    if budget is not None:
-                        budget.charge_product_step(min(prod_size, _AST_MAX_PRODUCT_STEPS))
-                    return dynamic
-                expanded = []
-                for state in states:
-                    for other in values:
-                        if budget is not None:
-                            budget.charge_product_step(1)
-                        if isinstance(other, _AstDict):
-                            if state.uncertain or other.uncertain:
-                                expanded.append(_AstDict(uncertain=True))
-                            else:
-                                merged_f = {**state.fields, **other.fields}
-                                if len(merged_f) > _AST_MAX_DICT_KEYS:
-                                    expanded.append(_AstDict(uncertain=True))
-                                else:
-                                    expanded.append(_AstDict(merged_f, False))
-                        else:
-                            expanded.append(_AstDict(uncertain=True))
-                        if len(expanded) > _AST_MAX_CANDIDATES:
-                            return dynamic
-                states = expanded
-            elif isinstance(key, ast.Constant) and isinstance(key.value, str):
-                for state in states:
-                    if state.uncertain or (key.value not in state.fields and len(state.fields) >= _AST_MAX_DICT_KEYS):
-                        state.uncertain = True
-                        state.fields.clear()
-                    else:
-                        state.fields[key.value] = values  # Python 重复键由后值覆盖。
-            else:
-                for state in states:
-                    state.uncertain = True
-                    state.fields.clear()
-            if len(states) > _AST_MAX_CANDIDATES:
-                return dynamic
-        return frozenset(states)
-    if isinstance(node, ast.Subscript):
-        keys = _eval_ast_path_candidates(node.slice, bindings, budget=budget)
-        result = set()
-        steps = 0
-        for value in _eval_ast_path_candidates(node.value, bindings, budget=budget):
-            for key in keys:
-                steps += 1
-                if budget is not None:
-                    budget.charge_product_step(1)
-                if steps > _AST_MAX_PRODUCT_STEPS:
-                    return dynamic
-                if isinstance(value, _AstDict) and not value.uncertain:
-                    result.update(value.fields.get(key, dynamic))
-                elif isinstance(value, tuple):
-                    if isinstance(key, int) and not isinstance(key, bool):
-                        result.add(value[key] if -len(value) <= key < len(value) else _AST_DYNAMIC)
-                    else:
-                        result.update(value or dynamic)
-                else:
-                    result.update(dynamic)
-                if len(result) > _AST_MAX_CANDIDATES:
-                    return dynamic
-        return frozenset(result) or dynamic
-    if isinstance(node, ast.Call):
-        fn_cands = _eval_ast_path_candidates(node.func, bindings, budget=budget)
-        cls_cands = frozenset(c for c in fn_cands if isinstance(c, _AstClass))
-        if cls_cands:
-            return cls_cands
-        qualnames = _ast_call_qualnames(node.func, bindings)
-        if (isinstance(node.func, ast.Name) and node.func.id == "__import__" and "__import__" not in bindings) or (
-            "importlib.import_module" in qualnames
-        ):
-            mod_cands = _ast_call_arg_candidates(node, 0, ("name",), bindings)
-            mods = set()
-            for mc in mod_cands:
-                if isinstance(mc, str):
-                    top_mod = mc.split(".", 1)[0]
-                    mods.add(_AstModule(top_mod) if top_mod in _AST_MODULE_CALLS else _AST_DYNAMIC)
-                else:
-                    mods.add(_AST_DYNAMIC)
-            return frozenset(mods) or dynamic
-        if isinstance(node.func, ast.Name) and node.func.id == "getattr" and "getattr" not in bindings and len(node.args) >= 2:
-            owners = _eval_ast_path_candidates(node.args[0], bindings, budget=budget)
-            attrs = _eval_ast_path_candidates(node.args[1], bindings, budget=budget)
-            resolved_attrs = set()
-            g_steps = 0
-            for owner in owners:
-                for attr in attrs:
-                    g_steps += 1
-                    if budget is not None:
-                        budget.charge_product_step(1)
-                    if g_steps > _AST_MAX_PRODUCT_STEPS or len(resolved_attrs) > _AST_MAX_CANDIDATES:
-                        return dynamic
-                    if isinstance(owner, _AstModule) and isinstance(attr, str):
-                        if owner.name == "sys" and attr == "executable":
-                            resolved_attrs.add(sys.executable)
-                        else:
-                            resolved_attrs.add(_AstCallable(owner.name + "." + attr))
-                    elif isinstance(owner, _AstClass) and isinstance(attr, str) and attr in owner.methods:
-                        for fn_cand in owner.methods[attr]:
-                            resolved_attrs.add(_AstBoundMethod(fn_cand, owner))
-                    else:
-                        resolved_attrs.add(_AST_DYNAMIC)
-            return frozenset(resolved_attrs) or dynamic
-        temp_names = qualnames & {"tempfile." + name for name in _AST_MODULE_CALLS["tempfile"]}
-        if temp_names:
-            return frozenset().union(*(_ast_temp_path_candidates(node, name.split(".")[1], bindings) for name in temp_names))
-        if "os.getcwd" in qualnames and not node.args and not node.keywords:
-            return frozenset((c or ".") if isinstance(c, str) else _AST_DYNAMIC for c in _ast_values(bindings.get(_AST_CWD, ".")))
-        name = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
-        if name == "home" and isinstance(node.func, ast.Attribute) and not node.args and not node.keywords:
-            return frozenset(("~",))
-        if name == "cwd" and isinstance(node.func, ast.Attribute) and not node.args and not node.keywords:
-            return frozenset((c or ".") if isinstance(c, str) else _AST_DYNAMIC for c in _ast_values(bindings.get(_AST_CWD, ".")))
-        if name in ("iterdir", "glob", "rglob") and isinstance(node.func, ast.Attribute) and not _ast_has_unpacking(node) and not node.keywords:
-            bases = _eval_ast_path_candidates(node.func.value, bindings, budget=budget)
-            if name == "iterdir" and not node.args:
-                return frozenset(_AstSubtree(b) if isinstance(b, str) and not isinstance(b, _AstSafeSegment) else _AST_DYNAMIC for b in bases)
-            if name in ("glob", "rglob") and len(node.args) == 1:
-                pats = _eval_ast_path_candidates(node.args[0], bindings, budget=budget)
-                if pats and all(isinstance(pt, str) and _is_safe_rel_glob(pt) for pt in pats):
-                    return frozenset(_AstSubtree(b) if isinstance(b, str) and not isinstance(b, _AstSafeSegment) else _AST_DYNAMIC for b in bases)
-        if name == "join" and isinstance(node.func, ast.Attribute):
-            seps = _eval_ast_path_candidates(node.func.value, bindings, budget=budget)
-            if seps and all(type(s) is str for s in seps):
-                if len(node.args) != 1 or node.keywords or _ast_has_unpacking(node):
-                    return dynamic
-                seqs = _eval_ast_path_candidates(node.args[0], bindings, budget=budget)
-                if seqs and all(isinstance(seq, tuple) and all(type(item) is str for item in seq) for seq in seqs):
-                    joined_vals = set()
-                    j_steps = 0
-                    for sep in seps:
-                        for seq in seqs:
-                            j_steps += 1
-                            if budget is not None:
-                                budget.charge_product_step(1)
-                            if j_steps > _AST_MAX_PRODUCT_STEPS:
-                                return dynamic
-                            est_len = sum(len(item) for item in seq) + len(sep) * max(0, len(seq) - 1)
-                            if est_len > _AST_MAX_STR_LEN:
-                                return dynamic
-                            joined_vals.add(sep.join(seq))
-                            if len(joined_vals) > _AST_MAX_CANDIDATES:
-                                return dynamic
-                    return frozenset(joined_vals) or dynamic
-                return dynamic
-        if name == "as_uri" and not node.args and isinstance(node.func, ast.Attribute):
-            bases = _eval_ast_path_candidates(node.func.value, bindings, budget=budget)
-            import urllib.parse as _urlparse
-            uris = set()
-            for base in bases:
-                if not isinstance(base, str):
-                    return dynamic
-                if re.match(r"^[A-Za-z]:[/\\]", base):
-                    norm_u = _urlparse.quote(base.replace("\\", "/"), safe="/:")
-                    uris.add(f"file:///{norm_u}")
-                elif base.startswith("/"):
-                    norm_u = _urlparse.quote(base, safe="/:")
-                    uris.add(f"file://{norm_u}")
-                else:
-                    return dynamic
-            return frozenset(uris) or dynamic
-        if name in ("Path", "PurePath", "WindowsPath", "PosixPath", "expanduser", "abspath", "realpath", "resolve", "join", "joinpath", "str"):
-            parts = [_eval_ast_path_candidates(arg, bindings, budget=budget) for arg in node.args]
-            is_path_ctor = name in ("Path", "PurePath", "WindowsPath", "PosixPath")
-            if name in ("joinpath", "expanduser", "resolve") or (not node.args and isinstance(node.func, ast.Attribute) and not is_path_ctor):
-                parts.insert(0, _eval_ast_path_candidates(node.func.value, bindings, budget=budget))
-            if not parts and is_path_ctor:
-                return frozenset((".",))
-            return _ast_product(parts, lambda values: _join_ast_path_parts(list(values)), budget=budget)
-    return dynamic
-
-
-def _eval_ast_path_expr(node: ast.AST, bindings: Dict[str, Any]) -> Optional[str]:
-    """保留原单路径查询接口；安全检查使用完整候选集合。"""
-    values = _eval_ast_path_candidates(node, bindings)
-    return next(iter(values)) if len(values) == 1 and all(isinstance(v, str) for v in values) else None
-
-
-def _format_ast_candidates(values):
-    return ", ".join(sorted(v if isinstance(v, str) else "<DYNAMIC_UNRESOLVED>" for v in _ast_values(values)))
-
-
-def _open_mode_is_mutating(call_node: ast.Call, mode_pos_idx: int, bindings=None) -> Tuple[bool, str]:
-    values = _ast_call_arg_candidates(call_node, mode_pos_idx, ("mode",), bindings or {}, "r")
-    if any(isinstance(arg, ast.Starred) for arg in call_node.args):
-        values |= frozenset((_AST_DYNAMIC,))
-    readonly = all(isinstance(v, str) and v and "r" in v and set(v) <= set("rbtU") for v in values)
-    return not readonly, _format_ast_candidates(values)
-
-
-def _tarfile_open_mode_is_mutating(call_node: ast.Call, mode_pos_idx: int, bindings=None) -> Tuple[bool, str]:
-    values = _ast_call_arg_candidates(call_node, mode_pos_idx, ("mode",), bindings or {}, "r")
-    if any(isinstance(arg, ast.Starred) for arg in call_node.args):
-        values |= frozenset((_AST_DYNAMIC,))
-    readonly = all(
-        isinstance(v, str) and v and (
-            v == "r"
-            or v.startswith(("r:", "r|"))
-        ) and not any(ch in v.split(":", 1)[0].split("|", 1)[0] for ch in ("w", "a", "x", "+"))
-        for v in values
-    )
-    return not readonly, _format_ast_candidates(values)
-
-
-def _bind_ast_target(target, value, bindings):
-    if isinstance(target, ast.Name):
-        bindings[target.id] = value
-    elif isinstance(target, ast.Starred):
-        _bind_ast_target(target.value, frozenset((_AST_DYNAMIC,)), bindings)
-    elif isinstance(target, (ast.Tuple, ast.List)):
-        # value 为解包后的逐项候选集合（list）或有限定长元组集合（frozenset/set），不匹配或含星号解包时清除全部旧绑定。
-        n_elts = len(target.elts)
-        has_starred = any(isinstance(elt, ast.Starred) for elt in target.elts)
-        if not has_starred and isinstance(value, list) and len(value) == n_elts:
-            items = value
-        elif (
-            not has_starred
-            and isinstance(value, (frozenset, set))
-            and value
-            and all(isinstance(tup, tuple) and len(tup) == n_elts for tup in value)
-        ):
-            items = [frozenset(tup[i] for tup in value) for i in range(n_elts)]
-        else:
-            items = [frozenset((_AST_DYNAMIC,))] * n_elts
-        for child, item in zip(target.elts, items):
-            _bind_ast_target(child, item, bindings)
-    elif isinstance(target, ast.Subscript):
-        keys = _eval_ast_path_candidates(target.slice, bindings)
-        for container in _eval_ast_path_candidates(target.value, bindings):
-            if isinstance(container, _AstDict):
-                if len(keys) == 1 and all(isinstance(key, str) for key in keys):
-                    k = next(iter(keys))
-                    if container.uncertain or (k not in container.fields and len(container.fields) >= _AST_MAX_DICT_KEYS):
-                        container.uncertain = True
-                        container.fields.clear()
-                    else:
-                        container.fields[k] = value
-                else:
-                    container.uncertain = True
-                    container.fields.clear()
-
-
-_AST_MERGE_IN_PROGRESS = object()
-
-
-def _merge_ast_value_sets(
-    value_sets,
-    depth: int = 0,
-    budget: Optional[_AstBudget] = None,
-    memo: Optional[Dict[Tuple[int, ...], Any]] = None,
-    _local_steps: Optional[List[int]] = None,
-):
-    """保守合并多分支候选值集合：按字典对象元组记忆化并施加硬步数预算，杜绝 DAG/跨分支 64^k 指数内存爆炸。"""
-    if _local_steps is None:
-        _local_steps = [0]
-    _local_steps[0] += 1
-    if _local_steps[0] > _AST_MAX_MERGE_STEPS:
-        raise _AstBudgetExceeded("AST value-set merge step budget exceeded")
-    if budget is not None:
-        budget.charge_merge_step(1)
-
-    dicts = []
-    seen_dict_ids = set()
-    scalars = set()
-    for vs in value_sets:
-        for item in _ast_values(vs):
-            if isinstance(item, _AstDict):
-                item_id = id(item)
-                if item_id not in seen_dict_ids:
-                    seen_dict_ids.add(item_id)
-                    dicts.append(item)
-            else:
-                scalars.add(item)
-                if len(scalars) > _AST_MAX_CANDIDATES:
-                    scalars = {_AST_DYNAMIC}
-                    break
-    if len(scalars) > _AST_MAX_CANDIDATES:
-        scalars = {_AST_DYNAMIC}
-    if dicts:
-        if depth >= _AST_MAX_MERGE_DEPTH:
-            scalars.add(_AST_DYNAMIC)
-        elif len(dicts) == 1:
-            scalars.add(dicts[0])
-        else:
-            dict_key = tuple(id(d) for d in dicts)
-            if memo is not None and dict_key in memo:
-                cached = memo[dict_key]
-                scalars.add(_AstDict(uncertain=True) if cached is _AST_MERGE_IN_PROGRESS else cached)
-            else:
-                uncertain = any(d.uncertain for d in dicts)
-                all_keys = set().union(*(d.fields.keys() for d in dicts)) if not uncertain else set()
-                if uncertain or len(all_keys) > _AST_MAX_DICT_KEYS:
-                    merged_dict = _AstDict(uncertain=True)
-                    if memo is not None:
-                        memo[dict_key] = merged_dict
-                    scalars.add(merged_dict)
-                else:
-                    if memo is not None:
-                        memo[dict_key] = _AST_MERGE_IN_PROGRESS
-                    merged_fields = {}
-                    dyn = frozenset((_AST_DYNAMIC,))
-                    for field_key in all_keys:
-                        merged_fields[field_key] = _merge_ast_value_sets(
-                            (d.fields.get(field_key, dyn) for d in dicts),
-                            depth=depth + 1,
-                            budget=budget,
-                            memo=memo,
-                            _local_steps=_local_steps,
-                        )
-                    merged_dict = _AstDict(merged_fields, uncertain=False)
-                    if memo is not None:
-                        memo[dict_key] = merged_dict
-                    scalars.add(merged_dict)
-    return frozenset(scalars)
-
-
-def _ast_loop_elem_candidates(iter_node: ast.AST, scope: Dict[Any, Any]) -> frozenset:
-    if (
-        isinstance(iter_node, ast.Call)
-        and isinstance(iter_node.func, ast.Name)
-        and iter_node.func.id == "range"
-        and "range" not in scope
-    ):
-        return frozenset((_AstSafeSegment("__ast_safe_seg__"),))
-    cands = _eval_ast_path_candidates(iter_node, scope)
-    if cands and all(isinstance(v, (_AstSubtree, _AstTempPath, _AstSafeSegment)) for v in cands):
-        return cands
-    if cands and all(isinstance(v, tuple) for v in cands):
-        elems = {item for tup in cands for item in tup}
-        if elems and len(elems) <= _AST_MAX_CANDIDATES:
-            return frozenset(elems)
-    return frozenset((_AST_DYNAMIC,))
-
-
-def _merge_ast_bindings(bindings, alternatives, budget: Optional[_AstBudget] = None):
-    dyn = frozenset((_AST_DYNAMIC,))
-    memo: Dict[Tuple[int, ...], Any] = {}
-    local_steps = [0]
-    all_keys = set().union(*(set(state) for state in alternatives)) if alternatives else set()
-    for key in all_keys:
-        if key is _AST_BUDGET:
-            continue
-        bindings[key] = _merge_ast_value_sets(
-            (state.get(key, dyn) for state in alternatives),
-            depth=0,
-            budget=budget,
-            memo=memo,
-            _local_steps=local_steps,
-        )
-
-
-def _collect_ast_tree_ctx(tree: ast.AST) -> Dict[str, Any]:
-    """单遍统计整棵 AST 的类方法名、符号绑定次数及安全外部导入，用于判定纯只读函数。"""
-    class_methods = set()
-    assign_counts: Dict[str, int] = {}
-    safe_ext_imports = set()
-    unsafe_imports = set()
-
-    def _bump(name: str) -> None:
-        if name:
-            assign_counts[name] = assign_counts.get(name, 0) + 1
-
-    for sub in ast.walk(tree):
-        if isinstance(sub, ast.ClassDef):
-            _bump(sub.name)
-            for stmt in sub.body:
-                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    class_methods.add(stmt.name)
-                elif isinstance(stmt, ast.Assign):
-                    for tgt in stmt.targets:
-                        if isinstance(tgt, ast.Name):
-                            class_methods.add(tgt.id)
-        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _bump(sub.name)
-        elif isinstance(sub, ast.Name) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-            _bump(sub.id)
-        elif isinstance(sub, ast.ExceptHandler) and sub.name:
-            _bump(sub.name)
-        elif isinstance(sub, ast.Import):
-            for alias in sub.names:
-                bound = alias.asname or alias.name.split(".", 1)[0]
-                _bump(bound)
-                if alias.name in _AST_MODULE_CALLS:
-                    unsafe_imports.add(bound)
-        elif isinstance(sub, ast.ImportFrom):
-            is_unsafe_mod = (sub.module in _AST_MODULE_CALLS) or any(a.name == "*" for a in sub.names)
-            for alias in sub.names:
-                if alias.name == "*":
-                    continue
-                bound = alias.asname or alias.name
-                _bump(bound)
-                if is_unsafe_mod:
-                    unsafe_imports.add(bound)
-                else:
-                    safe_ext_imports.add(bound)
-    return {
-        "class_methods": frozenset(class_methods),
-        "assign_counts": assign_counts,
-        "safe_ext_imports": frozenset(
-            n for n in safe_ext_imports if assign_counts.get(n, 0) == 1 and n not in unsafe_imports
-        ),
-    }
-
-
-def _iter_fn_shallow_nodes(fn_node: ast.AST):
-    """遍历函数自身语句及嵌套函数的装饰器/默认值，不重复深入已独立判定的嵌套函数体。"""
-    body_items = fn_node.body if isinstance(fn_node.body, list) else [fn_node.body]
-    stack = list(reversed(body_items))
-    while stack:
-        cur = stack.pop()
-        yield cur
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            for dec in getattr(cur, "decorator_list", ()):
-                stack.append(dec)
-            for val in list(cur.args.defaults) + [d for d in cur.args.kw_defaults if d is not None]:
-                stack.append(val)
-            continue
-        children = list(ast.iter_child_nodes(cur))
-        for child in reversed(children):
-            stack.append(child)
-
-
-def _is_ast_fn_pure_readonly(fn_node, local, tree_ctx, param_names) -> bool:
-    """判定函数体不含任何写/子进程/动态执行/可写回调或全局状态修改，可跳过调用点重复展开。"""
-    if getattr(fn_node, "_guard_globals", None):
-        return False
-    class_methods = tree_ctx["class_methods"]
-    assign_counts = tree_ctx["assign_counts"]
-    safe_ext_imports = tree_ctx["safe_ext_imports"]
-
-    for sub in _iter_fn_shallow_nodes(fn_node):
-        if isinstance(sub, ast.ImportFrom):
-            if sub.module in _AST_MODULE_CALLS or any(a.name == "*" for a in sub.names):
-                return False
-        elif isinstance(sub, ast.Import):
-            if any(a.name in _AST_MODULE_CALLS for a in sub.names):
-                return False
-        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            if not getattr(sub, "_guard_pure_readonly", False):
-                return False
-        elif isinstance(sub, ast.ClassDef):
-            return False
-        elif isinstance(sub, ast.Call):
-            func = sub.func
-            if isinstance(func, ast.Attribute):
-                if func.attr in _AST_CHECKED_ATTRS or func.attr in class_methods:
-                    return False
-            elif isinstance(func, ast.Name):
-                fid = func.id
-                if fid in _AST_UNSAFE_BUILTIN_CALLS or fid in param_names:
-                    return False
-                if fid in local:
-                    cands = _ast_values(local[fid])
-                    if not cands or assign_counts.get(fid, 0) > 1 or not all(
-                        isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
-                        and getattr(c, "_guard_pure_readonly", False)
-                        for c in cands
-                    ):
-                        return False
-                elif assign_counts.get(fid, 0) > 0 and fid not in safe_ext_imports:
-                    return False
-            else:
-                return False
-    return True
-
-
-def _ast_arg_blocks_pure_skip(val, _depth: int = 0, _memo: Optional[Dict[int, bool]] = None) -> bool:
-    if _depth > _AST_MAX_TUPLE_DEPTH:
-        return True
-    if isinstance(val, (_AstCallable, _AstClass, _AstBoundMethod, _AstDict)):
-        return True
-    if isinstance(val, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        return not getattr(val, "_guard_pure_readonly", False)
-    if isinstance(val, tuple):
-        memo = _memo if _memo is not None else {}
-        vid = id(val)
-        cached = memo.get(vid)
-        if cached is not None:
-            return cached
-        res = any(_ast_arg_blocks_pure_skip(item, _depth + 1, memo) for item in val)
-        memo[vid] = res
-        return res
-    return False
-
-
-def _iter_ast_calls_in_order(node, bindings, active=(), budget=None, tree_ctx=None, enclosing_params=frozenset()):
-    """按求值顺序遍历；分支保守合并，纯只读函数跳过调用点重复展开，其余函数按实参重新审查。"""
-    if budget is None:
-        existing_budget = bindings.get(_AST_BUDGET) if isinstance(bindings, dict) else None
-        budget = existing_budget if isinstance(existing_budget, _AstBudget) else _AstBudget()
-    if isinstance(bindings, dict) and bindings.get(_AST_BUDGET) is not budget:
-        bindings[_AST_BUDGET] = budget
-    if tree_ctx is None:
-        tree_ctx = _collect_ast_tree_ctx(node)
-    budget.step_node()
-    walk = lambda child, scope=bindings: _iter_ast_calls_in_order(
-        child, scope, active, budget, tree_ctx, enclosing_params
-    )
-    if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-        if node.value is not None:
-            yield from walk(node.value)
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        for target in targets:
-            if isinstance(target, (ast.List, ast.Tuple)) and isinstance(node.value, (ast.List, ast.Tuple)):
-                value = [_eval_ast_path_candidates(expr, bindings) for expr in node.value.elts]
-            else:
-                value = _eval_ast_path_candidates(node.value, bindings)
-            _bind_ast_target(target, value, bindings)
-        return
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        for decorator in getattr(node, "decorator_list", ()):
-            yield from walk(decorator)
-        params = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
-        defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
-        for value in defaults:
-            yield from walk(value)
-        raw_defaults = {
-            arg.arg: _eval_ast_path_candidates(value, bindings, budget=budget)
-            for arg, value in zip((list(node.args.posonlyargs) + list(node.args.args))[-len(node.args.defaults):], node.args.defaults)
-        }
-        raw_defaults.update({
-            arg.arg: _eval_ast_path_candidates(value, bindings, budget=budget)
-            for arg, value in zip(node.args.kwonlyargs, node.args.kw_defaults)
-            if value is not None
-        })
-        # 深拷贝默认参数绑定快照，防止函数定义扫描或死函数体反向污染外层 _AstDict / tuple 内 _AstDict
-        node._guard_defaults = _copy_ast_bindings(raw_defaults, budget=budget)
-        node._guard_globals = frozenset(
-            name for sub in ast.walk(node) if isinstance(sub, (ast.Global, ast.Nonlocal)) for name in sub.names
-        )
-        if not isinstance(node, ast.Lambda):
-            bindings[node.name] = frozenset((node,))
-        # 定义时检查已知危险路径；未知形参留待调用点叠加实参后核验。
-        node._guard_pure_readonly = False
-        local = _copy_ast_bindings(bindings, budget=budget)
-        local[_AST_DEFINITION] = frozenset((True,))
-        def_defaults = _copy_ast_bindings(node._guard_defaults, budget=budget)
-        for arg in params:
-            local[arg.arg] = def_defaults.get(arg.arg, frozenset((_AST_DYNAMIC,)))
-        own_params = {arg.arg for arg in params}
-        if node.args.vararg:
-            own_params.add(node.args.vararg.arg)
-        if node.args.kwarg:
-            own_params.add(node.args.kwarg.arg)
-        fn_param_scope = enclosing_params | own_params
-        for stmt in node.body if isinstance(node.body, list) else [node.body]:
-            yield from _iter_ast_calls_in_order(stmt, local, active + (node,), budget, tree_ctx, fn_param_scope)
-        node._guard_pure_readonly = _is_ast_fn_pure_readonly(node, local, tree_ctx, fn_param_scope)
-        return
-    if isinstance(node, ast.ClassDef):
-        for expr in list(node.decorator_list) + list(node.bases) + list(node.keywords):
-            yield from walk(expr)
-        local = _copy_ast_bindings(bindings, budget=budget)
-        for stmt in node.body:
-            yield from walk(stmt, local)
-        methods = {
-            k: frozenset(fn for fn in _ast_values(v) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
-            for k, v in local.items()
-            if isinstance(k, str) and (k not in bindings or local[k] != bindings[k])
-        }
-        methods = {k: v for k, v in methods.items() if v}
-        bindings[node.name] = frozenset((_AstClass(methods),))
-        return
-    if isinstance(node, ast.ExceptHandler):
-        if node.type is not None:
-            yield from walk(node.type)
-        if node.name:
-            bindings[node.name] = frozenset((_AST_DYNAMIC,))
-        for stmt in node.body:
-            yield from walk(stmt)
-        return
-    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-        local = _copy_ast_bindings(bindings, budget=budget)
-        for gen in node.generators:
-            yield from walk(gen.iter, local)
-            _bind_ast_target(gen.target, _ast_loop_elem_candidates(gen.iter, local), local)
-            for condition in gen.ifs:
-                yield from walk(condition, local)
-        for expr in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
-            yield from walk(expr, local)
-        return
-    if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.IfExp, ast.BoolOp, ast.Match, ast.Try, ast.TryStar)):
-        if isinstance(node, (ast.If, ast.While, ast.IfExp)):
-            yield from walk(node.test)
-        if isinstance(node, (ast.For, ast.AsyncFor)):
-            yield from walk(node.iter)
-        branches = []
-        if isinstance(node, ast.Match):
-            yield from walk(node.subject)
-            branches = [[case] for case in node.cases]
-        elif isinstance(node, ast.BoolOp):
-            branches = [[value] for value in node.values]
-        else:
-            for field in ("body", "orelse", "handlers"):
-                branch = getattr(node, field, [])
-                if not branch:
-                    continue
-                branches.append(branch if isinstance(branch, list) else [branch])
-        exhaustive_if = isinstance(node, (ast.If, ast.IfExp)) and bool(node.orelse)
-        alternatives = [] if exhaustive_if else [_copy_ast_bindings(bindings, budget=budget)]
-        loop_elems = _ast_loop_elem_candidates(node.iter, bindings) if isinstance(node, (ast.For, ast.AsyncFor)) else None
-        for branch in branches:
-            local = _copy_ast_bindings(bindings, budget=budget)
-            if loop_elems is not None:
-                _bind_ast_target(node.target, loop_elems, local)
-            if isinstance(node, ast.Match):
-                case = branch[0]
-                for pattern in ast.walk(case.pattern):
-                    # MatchAs / MatchStar 使用 name，MatchMapping 使用 rest。
-                    for field in ("name", "rest"):
-                        name = getattr(pattern, field, None)
-                        if name:
-                            local[name] = frozenset((_AST_DYNAMIC,))
-                if case.guard is not None:
-                    yield from walk(case.guard, local)
-                branch = case.body
-            for stmt in branch:
-                yield from walk(stmt, local)
-            alternatives.append(local)
-        _merge_ast_bindings(bindings, alternatives, budget=budget)
-        for stmt in getattr(node, "finalbody", []):
-            yield from walk(stmt)
-        return
-    if isinstance(node, (ast.With, ast.AsyncWith)):
-        for item in node.items:
-            yield from walk(item.context_expr)
-            if item.optional_vars is not None:
-                _bind_ast_target(item.optional_vars, _eval_ast_path_candidates(item.context_expr, bindings), bindings)
-        for stmt in node.body:
-            yield from walk(stmt)
-        return
-    if isinstance(node, ast.ImportFrom) and node.module in _AST_MODULE_CALLS:
-        for alias in node.names:
-            if alias.name == "*":
-                for m_name in _AST_MODULE_CALLS[node.module]:
-                    if node.module == "sys" and m_name == "executable":
-                        bindings[m_name] = frozenset((sys.executable,))
-                    else:
-                        bindings[m_name] = frozenset((_AstCallable(node.module + "." + m_name),))
-            elif alias.name in _AST_MODULE_CALLS[node.module]:
-                if node.module == "sys" and alias.name == "executable":
-                    bindings[alias.asname or alias.name] = frozenset((sys.executable,))
-                else:
-                    bindings[alias.asname or alias.name] = frozenset((_AstCallable(node.module + "." + alias.name),))
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            if alias.name in _AST_MODULE_CALLS:
-                bindings[alias.asname or alias.name] = frozenset((_AstModule(alias.name),))
-    if isinstance(node, (ast.AugAssign, ast.Delete)):
-        for child in ast.walk(node):
-            if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
-                bindings[child.id] = frozenset((_AST_DYNAMIC,))
-            elif isinstance(child, ast.Subscript) and isinstance(child.ctx, (ast.Store, ast.Del)):
-                for container in _eval_ast_path_candidates(child.value, bindings):
-                    if isinstance(container, _AstDict):
-                        container.uncertain = True
-    if isinstance(node, ast.Call):
-        # 参数中的海象赋值先于外层调用生效。
-        yield from walk(node.func)
-        for arg in node.args:
-            yield from walk(arg)
-        for kw in node.keywords:
-            yield from walk(kw.value)
-        if isinstance(node.func, ast.Attribute) and node.func.attr in ("update", "setdefault", "pop", "popitem", "clear"):
-            for container in _eval_ast_path_candidates(node.func.value, bindings):
-                if isinstance(container, _AstDict):
-                    container.uncertain = True
-        yield node, bindings
-        functions = _eval_ast_path_candidates(node.func, bindings)
-        for fn_item in functions:
-            bound_self = None
-            if isinstance(fn_item, _AstBoundMethod):
-                function = fn_item.func
-                bound_self = fn_item.self_val
-            elif isinstance(fn_item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                function = fn_item
-            else:
-                continue
-            if function in active or len(active) >= 12:
-                # 递归无法继续静态展开时，将后续绑定置脏，避免沿用安全值。
-                for key in list(bindings):
-                    if isinstance(key, str):
-                        bindings[key] = _ast_values(bindings[key]) | frozenset((_AST_DYNAMIC,))
-                continue
-            if (
-                getattr(function, "_guard_pure_readonly", False)
-                and bound_self is None
-                and not any(
-                    _ast_arg_blocks_pure_skip(v)
-                    for expr in list(node.args) + [kw.value for kw in node.keywords]
-                    for v in _eval_ast_path_candidates(expr, bindings)
-                )
-            ):
-                continue
-            local = _copy_ast_bindings(bindings, budget=budget)
-            local.pop(_AST_DEFINITION, None)
-            params = list(function.args.posonlyargs) + list(function.args.args)
-            call_defaults = _copy_ast_bindings(function._guard_defaults, budget=budget)
-            for arg in params + list(function.args.kwonlyargs):
-                local[arg.arg] = call_defaults.get(arg.arg, frozenset((_AST_DYNAMIC,)))
-            eff_args = ([ast.Constant(value=None)] if bound_self is not None else []) + list(node.args)
-            for idx_p, (param, value) in enumerate(zip(params, eff_args)):
-                if idx_p == 0 and bound_self is not None:
-                    local[param.arg] = frozenset((bound_self,))
-                else:
-                    local[param.arg] = _eval_ast_path_candidates(value, bindings)
-            for kw in node.keywords:
-                if kw.arg:
-                    local[kw.arg] = _eval_ast_path_candidates(kw.value, bindings)
-            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(kw.arg is None for kw in node.keywords):
-                for arg in params + list(function.args.kwonlyargs):
-                    local[arg.arg] = _ast_values(local[arg.arg]) | frozenset((_AST_DYNAMIC,))
-            for stmt in function.body if isinstance(function.body, list) else [function.body]:
-                yield from _iter_ast_calls_in_order(stmt, local, active + (function,), budget, tree_ctx, enclosing_params)
-            bindings[_AST_CWD] = local.get(_AST_CWD, bindings.get(_AST_CWD, frozenset(("",))))
-            for name in getattr(function, "_guard_globals", ()):
-                bindings[name] = local.get(name, frozenset((_AST_DYNAMIC,)))
-        for arg_expr in list(node.args) + [kw.value for kw in node.keywords]:
-            for esc in _eval_ast_path_candidates(arg_expr, bindings):
-                esc_fn = esc.func if isinstance(esc, _AstBoundMethod) else esc
-                if not isinstance(esc_fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                    continue
-                if not isinstance(esc, _AstBoundMethod) and getattr(esc_fn, "_guard_pure_readonly", False):
-                    continue
-                if esc_fn in active or len(active) >= 12:
-                    continue
-                esc_local = _copy_ast_bindings(bindings, budget=budget)
-                esc_local.pop(_AST_DEFINITION, None)
-                for arg in list(esc_fn.args.posonlyargs) + list(esc_fn.args.args) + list(esc_fn.args.kwonlyargs):
-                    esc_local[arg.arg] = frozenset((_AST_DYNAMIC,))
-                for stmt in esc_fn.body if isinstance(esc_fn.body, list) else [esc_fn.body]:
-                    yield from _iter_ast_calls_in_order(stmt, esc_local, active + (esc_fn,), budget, tree_ctx, enclosing_params)
-        return
-    for child in ast.iter_child_nodes(node):
-        yield from walk(child)
-
-
-def _subtree_has_escape_link(base_str: str, cwd: Optional[str], allowed_resolved_keys: List[str]) -> bool:
-    if not allowed_resolved_keys:
-        return False
-    rp = _resolve_nearest_existing(base_str, cwd, from_shell=False)
-    if rp is None or not rp.is_dir():
-        return False
-    inspected = 0
-    for root_s, dirs, files in os.walk(rp, followlinks=False):
-        r_path = Path(root_s)
-        for entry_name in (*dirs, *files):
-            inspected += 1
-            if inspected > 512:
-                return True
-            cand = r_path / entry_name
-            if is_reparse_or_link(cand):
-                try:
-                    target_key = _normalize_cross_env_lexical(str(cand.resolve()), from_shell=False)
-                except (OSError, RuntimeError, ValueError):
-                    return True
-                if not any(_is_under_norm_key(target_key, ark) for ark in allowed_resolved_keys):
-                    return True
-    return False
-
-
-def _ast_bad_target(values, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys,
-                    allow_os_temp, wsl_distribution=None):
-    cwds = _ast_values(bindings.get(_AST_CWD, base_cwd))
-    for value in _ast_values(values):
-        if not isinstance(value, str):
-            if _AST_DEFINITION not in bindings:
-                return True
-            continue
-        if isinstance(value, _AstTempPath):
-            root = tempfile.gettempdir()
-            normalized = [_normalize_cross_env_lexical(root, from_shell=False)]
-            rp = _resolve_nearest_existing(root, None, from_shell=False)
-            resolved = [_normalize_cross_env_lexical(str(rp), from_shell=False)] if rp is not None else normalized
-            if _is_write_target_allowed(value, base_cwd, normalized, resolved, from_shell=False):
-                continue
-        if isinstance(value, _AstSubtree):
-            if any(
-                not isinstance(cwd, (str, type(None)))
-                or not _is_write_target_allowed(
-                    value, cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, from_shell=False
-                )
-                or _subtree_has_escape_link(value, cwd, allowed_resolved_keys)
-                for cwd in cwds
-            ):
-                return True
-            continue
-        if any(not isinstance(cwd, (str, type(None))) or not _is_write_target_allowed(
-            value, cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, from_shell=False
-        ) for cwd in cwds):
-            return True
-    return False
-
-
-def _is_ast_readonly_subprocess_call(
-    node: ast.Call,
-    bindings: Dict[Any, Any],
-    cwds: frozenset,
-    allowed_norm_keys: List[str],
-    allowed_resolved_keys: List[str],
-    allow_os_temp: bool,
-    wsl_distribution: Optional[str],
-) -> bool:
-    if _ast_has_unpacking(node) or any(kw.arg in ("shell", "executable") for kw in node.keywords):
-        return False
-    cmd_expr: Optional[ast.AST] = node.args[0] if node.args else None
-    for kw in node.keywords:
-        if kw.arg in ("args", "command", "cmd"):
-            cmd_expr = kw.value
-    if not isinstance(cmd_expr, (ast.List, ast.Tuple)) or len(cmd_expr.elts) < 2:
-        return False
-    if any(isinstance(elt, ast.Starred) for elt in cmd_expr.elts):
-        return False
-    prefix_tokens: List[str] = []
-    dyn_tail_elts: List[ast.AST] = []
-    git_cwd_steps: List[frozenset] = []
-    git_head_ok = False
-    seen_subcmd = False
-    expect_c_val = False
-    expect_cfg_val = False
-    for idx, elt in enumerate(cmd_expr.elts):
-        vals = _eval_ast_path_candidates(elt, bindings)
-        if idx == 0:
-            if len(vals) != 1 or not all(isinstance(v, str) for v in vals):
-                return False
-            tok0 = next(iter(vals))
-            stem0 = tok0.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if stem0.endswith(".exe"):
-                stem0 = stem0[:-4]
-            if stem0 != "git":
-                return False
-            git_head_ok = True
-            prefix_tokens.append(tok0)
-            continue
-        if git_head_ok and not seen_subcmd and expect_c_val:
-            if (
-                vals
-                and _AST_DYNAMIC not in vals
-                and all(isinstance(v, str) and not isinstance(v, (_AstSubtree, _AstSafeSegment)) for v in vals)
-            ):
-                git_cwd_steps.append(vals)
-                prefix_tokens.append(next(iter(vals)) if len(vals) == 1 else "__ast_multi_git_cwd__")
-                expect_c_val = False
-                continue
-            return False
-        if len(vals) == 1 and all(isinstance(v, str) for v in vals):
-            tok = next(iter(vals))
-            prefix_tokens.append(tok)
-            if git_head_ok and not seen_subcmd:
-                if expect_cfg_val:
-                    expect_cfg_val = False
-                elif tok == "-C":
-                    expect_c_val = True
-                elif tok.startswith("-C") and len(tok) > 2:
-                    git_cwd_steps.append(frozenset((tok[2:],)))
-                elif tok in ("-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
-                    expect_cfg_val = True
-                elif not tok.startswith("-"):
-                    seen_subcmd = True
-        else:
-            dyn_tail_elts = cmd_expr.elts[idx:]
-            break
-    is_ro_git, git_cwd, _ = _shell_lex.parse_readonly_git_prefix(prefix_tokens)
-    if not is_ro_git:
-        return False
-    cur_cwds: frozenset = cwds
-    cwd_chain = git_cwd_steps if git_cwd_steps else ([frozenset((git_cwd,))] if git_cwd is not None else [])
-    for step_dirs in cwd_chain:
-        next_cwds = set()
-        for gdir in step_dirs:
-            for base_c in cur_cwds:
-                if not isinstance(base_c, (str, type(None))) or not _is_write_target_allowed(
-                    gdir, base_c, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution, from_shell=False
-                ):
-                    return False
-                next_cwds.add(_ast_resolve_cwd(gdir, base_c))
-                if len(next_cwds) > _AST_MAX_CANDIDATES:
-                    return False
-        cur_cwds = frozenset(next_cwds)
-    for elt in dyn_tail_elts:
-        vals = _eval_ast_path_candidates(elt, bindings)
-        if _AST_DYNAMIC not in vals and all(isinstance(v, str) for v in vals):
-            if any(
-                v.lower() in ("-o", "--output", "--open-files-in-pager")
-                or v.lower().startswith(("--output=", "-o/", "--ext-diff", "--open-files-in-pager="))
-                or (v.startswith("-") and not v.startswith("--") and "O" in v[1:])
-                for v in vals
-            ):
-                return False
-            continue
-        # 允许形如 f"HEAD:{rel}" 等明确非选项前缀的动态修订表达式，拒绝可能拼出 -o/--output 的未知前缀
-        if isinstance(elt, ast.JoinedStr) and elt.values and isinstance(elt.values[0], ast.Constant) and isinstance(elt.values[0].value, str):
-            lead = elt.values[0].value
-            if lead and not lead.startswith("-"):
-                continue
-        return False
-    return True
-
-
-def _track_ast_chdir(node, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys,
-                     allow_os_temp, snippet, wsl_distribution=None):
-    if "os.chdir" not in _ast_call_qualnames(node.func, bindings):
-        return None
-    values = _ast_call_arg_candidates(node, 0, ("path",), bindings)
-    if _ast_bad_target(values, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys,
-                       allow_os_temp, wsl_distribution):
-        return "Python 越界或动态切换工作目录 (os.chdir)", _format_ast_candidates(values), snippet
-    next_cwds = set()
-    for cur_c in _ast_values(bindings.get(_AST_CWD, base_cwd)):
-        for target_c in values:
-            if not isinstance(target_c, str):
-                next_cwds.add(_AST_DYNAMIC)
-            elif isinstance(cur_c, str):
-                next_cwds.add(_ast_resolve_cwd(target_c, cur_c))
-            elif cur_c is None and _is_anchored_path_str(target_c):
-                next_cwds.add(_ast_resolve_cwd(target_c, None))
-            else:
-                next_cwds.add(_AST_DYNAMIC)
-    bindings[_AST_CWD] = frozenset(next_cwds) or frozenset((_AST_DYNAMIC,))
-    return None
-
-
-def _scan_inline_python_code(
-    py_code: str,
-    base_cwd: Optional[str],
-    allowed_norm_keys: List[str],
-    allowed_resolved_keys: List[str],
-    allow_os_temp: bool,
-    depth: int = 0,
-    wsl_distribution: Optional[str] = None,
-    tree: Optional[ast.AST] = None,
-    allow_dynamic_unresolved: bool = False,
-) -> Optional[Tuple[str, str, str]]:
-    """使用 AST 精确识别内联 Python 脚本中真正发生写/删/改的外部路径（忽略一切只读 open 与数组 .copy()）"""
-    if py_code == _UNCLOSED_INLINE_PY_SENTINEL:
-        return "内联 Python 参数引号未闭合，无法静态确证安全", "<UNCLOSED_INLINE_PYTHON>", "python -c <unclosed>"
-    has_raw_nul = "\x00" in py_code
-    clean_code = py_code.split("\x00", 1)[0] if has_raw_nul else py_code
-    candidates = [py_code]
-    if has_raw_nul and clean_code not in candidates:
-        candidates.append(clean_code)
-    if '\\"' in clean_code or "\\'" in clean_code or "\\n" in clean_code:
-        candidates.append(clean_code.replace('\\"', '"').replace("\\'", "'").replace("\\n", "\n"))
-
-    used_src = clean_code
-    saw_recursion_error = False
-    if tree is None:
-        for cand_src in candidates:
-            try:
-                tree = ast.parse(cand_src)
-                used_src = cand_src
-                break
-            except RecursionError:
-                saw_recursion_error = True
-                break
-            except (SyntaxError, ValueError):
-                continue
-    if saw_recursion_error:
-        return "内联 Python 语法树嵌套深度超出静态审查上限", "<AST_RECURSION_LIMIT>", _compact_snippet(used_src)
-    if _CONVERSATION_DELETE_RPC_RE.search(used_src) and re.search(
-        r"\b(?:urlopen|Request|request|post|send|connect|http\.client|requests|httpx|aiohttp)\b", used_src
-    ):
-        return (
-            "调用本地会话删除接口 (ConversationService/DeleteConversation)",
-            "<CONVERSATION_DELETE_RPC>",
-            _compact_snippet(used_src),
-        )
-
-    bindings = {_AST_CWD: frozenset((base_cwd,)), "open": frozenset((_AstCallable("builtins.open"),))}
-
-    def _bad(target) -> bool:
-        return _ast_bad_target(target, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys,
-                               allow_os_temp, wsl_distribution)
-
-    def _accept_hit(act: str, tgt_str: str, snip: str) -> Optional[Tuple[str, str, str]]:
-        if allow_dynamic_unresolved and _is_dynamic_unresolved_hit(act, tgt_str):
+    if low.startswith("file://"):
+        rest = s[7:]
+        if rest.startswith("/") and not rest.startswith("//"):
+            if re.match(r"^/[A-Za-z]:", rest):
+                return None
             return None
-        return act, tgt_str, snip
-
-    if tree is not None:
-        try:
-            for node, bindings in _iter_ast_calls_in_order(tree, bindings):
-                snippet = _compact_snippet(ast.get_source_segment(used_src, node) or "python call")
-                fn = node.func
-                chdir_hit = _track_ast_chdir(node, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys,
-                                            allow_os_temp, snippet, wsl_distribution)
-                if chdir_hit:
-                    if allow_dynamic_unresolved and _is_dynamic_unresolved_hit(chdir_hit[0], chdir_hit[1]):
-                        bindings[_AST_CWD] = frozenset((_AST_DYNAMIC,))
-                    else:
-                        return chdir_hit
-
-                # 模块函数先于同名 Path 方法检查，模块与可调用标识不能作为路径字符串使用。
-                qualnames = _ast_call_qualnames(fn, bindings)
-                for qualname in qualnames:
-                    if qualname in ("builtins.open", "io.open", "io.FileIO", "gzip.open", "bz2.open", "lzma.open", "codecs.open", "zipfile.ZipFile"):
-                        is_mut, mode_s = _open_mode_is_mutating(node, 1, bindings)
-                        if is_mut:
-                            tgt = _ast_call_arg_candidates(node, 0, ("file", "filename", "name"), bindings)
-                            if _bad(tgt):
-                                label = "open" if qualname in ("builtins.open", "io.open") else qualname
-                                hit = _accept_hit(f"Python 写入/修改文件 ({label} mode='{mode_s}')", _format_ast_candidates(tgt), snippet)
-                                if hit:
-                                    return hit
-                    elif qualname == "sqlite3.connect":
-                        tgt = _ast_call_arg_candidates(node, 0, ("database",), bindings)
-                        uri_true = any(
-                            kw.arg == "uri" and isinstance(kw.value, ast.Constant) and kw.value.value is True
-                            for kw in node.keywords
-                        )
-                        filtered_db: set = set()
-                        for db_cand in tgt:
-                            if isinstance(db_cand, str):
-                                s_db = db_cand.strip()
-                                if s_db == ":memory:" or (uri_true and s_db.startswith("file::memory:")):
-                                    continue
-                                if uri_true and s_db.startswith("file:"):
-                                    path_part, _, q_part = s_db[5:].partition("?")
-                                    if re.search(r"(?:^|[?&])(?:mode=ro|immutable=1)(?:&|$)", q_part):
-                                        continue
-                                    import urllib.parse as _urlparse
-                                    dec_p = _urlparse.unquote(path_part)
-                                    filtered_db.add(dec_p or _AST_DYNAMIC)
-                                    continue
-                            filtered_db.add(db_cand)
-                        if filtered_db and _bad(frozenset(filtered_db)):
-                            hit = _accept_hit(
-                                "Python 连接/创建外部 SQLite 数据库 (sqlite3.connect)",
-                                _format_ast_candidates(frozenset(filtered_db)),
-                                snippet,
-                            )
-                            if hit:
-                                return hit
-                    elif qualname in ("dbm.open", "shelve.open"):
-                        flag_cands = _ast_call_arg_candidates(node, 1, ("flag",), bindings, default="c")
-                        if not (flag_cands and all(isinstance(fv, str) and fv == "r" for fv in flag_cands)):
-                            tgt = _ast_call_arg_candidates(node, 0, ("file", "filename"), bindings)
-                            if _bad(tgt):
-                                hit = _accept_hit(
-                                    f"Python 写入/创建键值数据库 ({qualname})",
-                                    _format_ast_candidates(tgt),
-                                    snippet,
-                                )
-                                if hit:
-                                    return hit
-                    elif qualname in ("tarfile.open", "tarfile.TarFile"):
-                        is_mut, mode_s = _tarfile_open_mode_is_mutating(node, 1, bindings)
-                        if is_mut:
-                            tgt = _ast_call_arg_candidates(node, 0, ("name",), bindings)
-                            if _bad(tgt):
-                                hit = _accept_hit(f"Python 写入/修改归档 ({qualname} mode='{mode_s}')", _format_ast_candidates(tgt), snippet)
-                                if hit:
-                                    return hit
-                    elif qualname == "os.open":
-                        flags = _ast_call_arg_candidates(node, 1, ("flags",), bindings)
-                        if not all(type(value) is int and value == 0 for value in flags):
-                            tgt = _ast_call_arg_candidates(node, 0, ("path",), bindings)
-                            if _bad(tgt):
-                                hit = _accept_hit("Python 系统文件写入 (os.open)", _format_ast_candidates(tgt), snippet)
-                                if hit:
-                                    return hit
-                    elif qualname in _AST_WRITE_CALL_ARGS:
-                        for index, keywords in _AST_WRITE_CALL_ARGS[qualname]:
-                            default = "." if qualname == "shutil.unpack_archive" else _AST_DYNAMIC
-                            tgt = _ast_call_arg_candidates(node, index, keywords, bindings, default)
-                            if _bad(tgt):
-                                hit = _accept_hit(f"Python 系统文件写删操作 ({qualname})", _format_ast_candidates(tgt), snippet)
-                                if hit:
-                                    return hit
-                    elif qualname.startswith("tempfile.") and qualname.split(".")[1] in _AST_TEMP_DIR_INDEX:
-                        tgt = _ast_temp_path_candidates(node, qualname.split(".")[1], bindings)
-                        if _bad(tgt):
-                            hit = _accept_hit(f"Python 创建临时目录或文件 ({qualname})", _format_ast_candidates(tgt), snippet)
-                            if hit:
-                                return hit
-                    elif qualname in {"numpy." + name for name in _AST_MODULE_CALLS["numpy"]}:
-                        tgt = _ast_call_arg_candidates(
-                            node, 0, ("file", "fname"), bindings,
-                            allow_bound_kw_unpack=(qualname in ("numpy.savez", "numpy.savez_compressed")),
-                        )
-                        if _bad(tgt):
-                            hit = _accept_hit(f"NumPy 数组落盘 ({qualname})", _format_ast_candidates(tgt), snippet)
-                            if hit:
-                                return hit
-                    elif qualname in {"os." + name for name in _AST_OS_EXEC_SPAWN}:
-                        if _AST_DEFINITION not in bindings:
-                            return f"Python 进程替换或派生执行 ({qualname})", "<EXEC_OR_SPAWN>", snippet
-                    elif qualname in ("os.system", "os.popen") or qualname in {
-                        "subprocess." + name for name in _AST_MODULE_CALLS["subprocess"]
-                    }:
-                        if depth >= MAX_WRAPPER_DEPTH:
-                            if _AST_DEFINITION in bindings:
-                                continue
-                            return "深层嵌套命令超出静态目录边界审查上限", "<NESTED_DEPTH_EXCEEDED>", snippet
-                        cwds = _ast_values(bindings.get(_AST_CWD, base_cwd))
-                        if qualname.startswith("subprocess.") and any(kw.arg == "cwd" for kw in node.keywords):
-                            raw_cwds = frozenset().union(*(
-                                _eval_ast_path_candidates(kw.value, bindings) for kw in node.keywords if kw.arg == "cwd"
-                            ))
-                            specified = raw_cwds - frozenset((None,))
-                            if _bad(specified):
-                                hit = _accept_hit("Python 子进程指定项目外或动态 Cwd", _format_ast_candidates(specified), snippet)
-                                if hit:
-                                    return hit
-                                cwds = frozenset((_AST_DYNAMIC,))
-                            else:
-                                resolved = (
-                                    _ast_product(
-                                        [cwds, specified],
-                                        lambda parts: _ast_resolve_cwd(parts[1], parts[0]),
-                                        budget=bindings.get(_AST_BUDGET) if isinstance(bindings.get(_AST_BUDGET), _AstBudget) else None,
-                                    )
-                                    if specified
-                                    else frozenset()
-                                )
-                                cwds = resolved | (cwds if None in raw_cwds else frozenset())
-                        commands = _ast_call_arg_candidates(node, 0, ("args", "command", "cmd"), bindings)
-                        for command in commands:
-                            direct_py_code: Optional[str] = None
-                            if isinstance(command, tuple) and all(isinstance(part, str) for part in command):
-                                if command:
-                                    exe_stem = Path(command[0].replace("\\", "/")).name.lower()
-                                    if exe_stem.endswith(".exe"):
-                                        exe_stem = exe_stem[:-4]
-                                    if exe_stem == "py" or exe_stem.startswith("python"):
-                                        idx_arg = 1
-                                        while idx_arg < len(command):
-                                            tok = command[idx_arg]
-                                            if tok == "--":
-                                                break
-                                            if tok in ("-W", "-X", "-Q", "--check-hash-based-pycs"):
-                                                idx_arg += 2
-                                                continue
-                                            if tok == "--safe-path" or tok.startswith(("-W", "-X", "-Q", "--check-hash-based-pycs=")):
-                                                idx_arg += 1
-                                                continue
-                                            m_inline_c = re.fullmatch(r"-[BbIdEisSuqvVxOPR]*c(.*)", tok, re.DOTALL)
-                                            if m_inline_c:
-                                                if m_inline_c.group(1):
-                                                    direct_py_code = m_inline_c.group(1)
-                                                elif idx_arg + 1 < len(command):
-                                                    direct_py_code = command[idx_arg + 1]
-                                                break
-                                            if not tok.startswith("-") or tok == "-":
-                                                break
-                                            idx_arg += 1
-                                command = " ".join(shlex.quote(part) for part in command)
-                            if not isinstance(command, str):
-                                if _AST_DEFINITION in bindings:
-                                    continue
-                                if qualname.startswith("subprocess.") and _is_ast_readonly_subprocess_call(
-                                    node, bindings, cwds, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, wsl_distribution
-                                ):
-                                    continue
-                                hit = _accept_hit("Python 子进程命令无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet)
-                                if hit:
-                                    return hit
-                                continue
-                            for cwd in cwds:
-                                eff_sub_cwd: Optional[str] = cwd if isinstance(cwd, str) else None
-                                if not isinstance(cwd, (str, type(None))):
-                                    if _AST_DEFINITION in bindings:
-                                        continue
-                                    hit = _accept_hit("Python 子进程工作目录无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet)
-                                    if hit:
-                                        return hit
-                                if direct_py_code is not None:
-                                    py_hit = _scan_inline_python_code(
-                                        direct_py_code, eff_sub_cwd, allowed_norm_keys, allowed_resolved_keys,
-                                        allow_os_temp, depth + 1, wsl_distribution,
-                                        allow_dynamic_unresolved=allow_dynamic_unresolved,
-                                    )
-                                    if py_hit:
-                                        return py_hit
-                                sub_hit = _detect_command_external_mutation(
-                                    command, eff_sub_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp,
-                                    depth + 1, wsl_distribution, allow_dynamic_unresolved=allow_dynamic_unresolved,
-                                )
-                                if sub_hit:
-                                    return sub_hit
-                if qualnames:
-                    continue
-
-                # 内置 open、exec/eval 与 Path 方法分别检查路径、模式和解包参数。
-                if isinstance(fn, ast.Name) and fn.id == "open":
-                    is_mut, mode_s = _open_mode_is_mutating(node, 1, bindings)
-                    if is_mut:
-                        tgt = _ast_call_arg_candidates(node, 0, ("file",), bindings)
-                        if _bad(tgt):
-                            hit = _accept_hit(f"Python 写入/修改文件 (open mode='{mode_s}')", _format_ast_candidates(tgt), snippet)
-                            if hit:
-                                return hit
-                elif isinstance(fn, ast.Name) and fn.id in ("exec", "eval") and fn.id not in bindings:
-                    if depth >= MAX_WRAPPER_DEPTH:
-                        if _AST_DEFINITION not in bindings:
-                            return "深层嵌套动态代码超出静态目录边界审查上限", "<NESTED_DEPTH_EXCEEDED>", snippet
-                    else:
-                        code_cands = _ast_call_arg_candidates(node, 0, ("object", "source", "expression"), bindings)
-                        cwds = _ast_values(bindings.get(_AST_CWD, base_cwd))
-                        for code_val in code_cands:
-                            if not isinstance(code_val, str):
-                                if _AST_DEFINITION not in bindings:
-                                    hit = _accept_hit(f"Python 动态代码执行无法静态确定边界 ({fn.id})", "<DYNAMIC_UNRESOLVED>", snippet)
-                                    if hit:
-                                        return hit
-                                continue
-                            for cwd in cwds:
-                                eff_dyn_cwd: Optional[str] = cwd if isinstance(cwd, str) else None
-                                if not isinstance(cwd, (str, type(None))):
-                                    if _AST_DEFINITION not in bindings:
-                                        hit = _accept_hit(f"Python 动态代码工作目录无法静态确定 ({fn.id})", "<DYNAMIC_UNRESOLVED>", snippet)
-                                        if hit:
-                                            return hit
-                                    else:
-                                        continue
-                                dyn_hit = _scan_inline_python_code(
-                                    code_val, eff_dyn_cwd, allowed_norm_keys, allowed_resolved_keys,
-                                    allow_os_temp, depth + 1, wsl_distribution,
-                                    allow_dynamic_unresolved=allow_dynamic_unresolved,
-                                )
-                                if dyn_hit:
-                                    return dyn_hit
-
-                elif isinstance(fn, ast.Attribute):
-                    attr = fn.attr
-
-                    # 2) Path(p).open(mode)
-                    if attr == "open":
-                        if isinstance(fn.value, ast.Name) and fn.value.id in _AST_READONLY_OPEN_RECEIVERS and fn.value.id not in bindings:
-                            continue
-                        first_arg_cands = _ast_call_arg_candidates(node, 0, ("url", "fullurl"), bindings, None)
-                        if first_arg_cands and all(isinstance(v, str) and v.lower().startswith(("http://", "https://")) for v in first_arg_cands):
-                            continue
-                        is_mut, mode_s = _open_mode_is_mutating(node, 0, bindings)
-                        if is_mut:
-                            tgt = _eval_ast_path_candidates(fn.value, bindings)
-                            if _bad(tgt):
-                                hit = _accept_hit(f"Python 写入/修改文件 (.open mode='{mode_s}')", _format_ast_candidates(tgt), snippet)
-                                if hit:
-                                    return hit
-
-                    # 3) Path(p).write_text / write_bytes / unlink / rmdir / mkdir / touch / chmod / lchmod
-                    elif attr in ("write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch", "symlink_to", "hardlink_to", "chmod", "lchmod"):
-                        tgt = _eval_ast_path_candidates(fn.value, bindings)
-                        if _bad(tgt):
-                            hit = _accept_hit(f"Python 文件写删操作 (.{attr})", _format_ast_candidates(tgt), snippet)
-                            if hit:
-                                return hit
-
-                    # 4) Path(p).rename(dst) / replace(dst)
-                    elif attr in ("rename", "replace"):
-                        if attr == "replace" and (
-                            (not any(isinstance(arg, ast.Starred) for arg in node.args) and len(node.args) >= 2)
-                            or any(kw.arg in ("old", "new", "count") for kw in node.keywords)
-                        ):
-                            continue
-                        target = _ast_call_arg_candidates(node, 0, ("target",), bindings)
-                        if _ast_has_unpacking(node):
-                            target |= frozenset((_AST_DYNAMIC,))
-                        for tgt in (_eval_ast_path_candidates(fn.value, bindings), target):
-                            if _bad(tgt):
-                                hit = _accept_hit(f"Python 移动/替换文件 (.{attr})", _format_ast_candidates(tgt), snippet)
-                                if hit:
-                                    return hit
-
-                    elif attr in ("extractall", "extract"):
-                        idx_ext = 0 if attr == "extractall" else 1
-                        tgt = _ast_call_arg_candidates(node, idx_ext, ("path",), bindings, ".")
-                        if _bad(tgt):
-                            hit = _accept_hit(f"Python 归档解压写入 (.{attr})", _format_ast_candidates(tgt), snippet)
-                            if hit:
-                                return hit
-
-                    elif attr in ("savefig", "to_csv", "to_parquet", "to_excel", "to_feather", "to_pickle"):
-                        keywords = ("fname",) if attr == "savefig" else (("excel_writer",) if attr == "to_excel" else ("path_or_buf", "path"))
-                        default = None if attr in ("to_csv", "to_parquet") else _AST_DYNAMIC
-                        tgt = _ast_call_arg_candidates(node, 0, keywords, bindings, default)
-                        if attr in ("to_csv", "to_parquet"):
-                            tgt -= frozenset((None,))
-                        if _bad(tgt):
-                            hit = _accept_hit(f"Python 数据/图表导出 (.{attr})", _format_ast_candidates(tgt), snippet)
-                            if hit:
-                                return hit
-        except RecursionError:
-            return "内联 Python 语法树嵌套深度超出静态审查上限", "<AST_RECURSION_LIMIT>", _compact_snippet(used_src)
-        except (_AstScanBudgetExceeded, MemoryError):
-            return "内联 Python 静态审查超出预算上限", "<AST_BUDGET_LIMIT>", _compact_snippet(used_src)
-        if has_raw_nul:
-            return "内联 Python 含空字节无法静态确证安全", "<NUL_BYTE>", _compact_snippet(py_code.replace("\x00", "\\x00"))
+        s = "//" + rest.lstrip("/\\")
+    if s.startswith(("\\\\?\\UNC\\", "\\\\?\\unc\\")):
+        s = "\\\\" + s[8:]
+    elif s.startswith(("\\\\?\\", "\\\\.\\")):
         return None
-
-    # AST 无法解析时（如混入未展开的 Shell 语法），仅使用严格“写函数-目标参数”配对正则兜底
-    for label, pat in _PY_FALLBACK_PAIRS:
-        for m in pat.finditer(used_src):
-            cand = m.group(1).strip("\"'")
-            if _bad(cand):
-                hit = _accept_hit(label, cand, _compact_snippet(m.group(0)))
-                if hit:
-                    return hit
-    if has_raw_nul:
-        return "内联 Python 含空字节无法静态确证安全", "<NUL_BYTE>", _compact_snippet(py_code.replace("\x00", "\\x00"))
+    if s.startswith("\\\\") or s.startswith("//"):
+        norm = s.replace("\\", "/")
+        parts = [p for p in norm.split("/") if p]
+        if parts and parts[0].lower() not in _LOCAL_UNC_HOSTS and not re.fullmatch(r"[A-Za-z]:", parts[0]):
+            return s
+    for m in _REMOTE_UNC_TOKEN_RE.finditer(raw):
+        host = (m.group(1) or "").lower()
+        if host and host not in _LOCAL_UNC_HOSTS:
+            return m.group(0)
     return None
-
-
-def _ast_dict_field(fields, keys, default=_AST_DYNAMIC):
-    values = [fields[key] for key in keys if key in fields]
-    return frozenset().union(*values) if values else _ast_values(default)
-
-
-def _ast_workflow_tool_arguments(node, bindings):
-    """仅展开静态确定的序列与字典；未知解包不能覆盖已知安全实参而获准。展开前先预检乘积规模与预算防 MemoryError。"""
-    budget = bindings.get(_AST_BUDGET) if isinstance(bindings, dict) else None
-    if not isinstance(budget, _AstBudget):
-        budget = None
-    positions: List[Tuple[Any, ...]] = [()]
-    for arg in node.args:
-        if isinstance(arg, ast.Starred):
-            expanded = _eval_ast_path_candidates(arg.value, bindings, budget=budget)
-            if any(not isinstance(value, tuple) for value in expanded):
-                return None
-            prod_count = len(positions) * len(expanded)
-            if prod_count > _AST_MAX_CANDIDATES:
-                if budget is not None:
-                    budget.charge_product_step(min(prod_count, _AST_MAX_COPY_ENTRIES + 1))
-                return None
-            total_items = 0
-            for value in expanded:
-                if len(value) > _AST_MAX_TUPLE_NODES:
-                    return None
-                total_items += len(value)
-            alloc_cost = len(positions) * total_items
-            if alloc_cost > _AST_MAX_COPY_ENTRIES:
-                if budget is not None:
-                    budget.charge_copy_entries(alloc_cost)
-                return None
-            if budget is not None:
-                budget.charge_product_step(max(1, prod_count))
-                if alloc_cost > 0:
-                    budget.charge_copy_entries(alloc_cost)
-            wrapped_expanded = [tuple(_ast_values(item) for item in value) for value in expanded]
-            next_positions: List[Tuple[Any, ...]] = []
-            for prev in positions:
-                for wval in wrapped_expanded:
-                    if len(prev) + len(wval) > _AST_MAX_TUPLE_NODES:
-                        return None
-                    next_positions.append(prev + wval)
-            positions = next_positions
-        else:
-            values = _eval_ast_path_candidates(arg, bindings, budget=budget)
-            if budget is not None:
-                budget.charge_product_step(max(1, len(positions)))
-            next_positions = []
-            for prev in positions:
-                if len(prev) + 1 > _AST_MAX_TUPLE_NODES:
-                    return None
-                next_positions.append(prev + (values,))
-            positions = next_positions
-        if len(positions) > _AST_MAX_CANDIDATES:
-            return None
-    fields = _eval_ast_path_candidates(ast.Dict(
-        keys=[ast.Constant(value=kw.arg) if kw.arg is not None else None for kw in node.keywords],
-        values=[kw.value for kw in node.keywords],
-    ), bindings, budget=budget)
-    if any(not isinstance(value, _AstDict) or value.uncertain for value in fields):
-        return None
-    if len(positions) * len(fields) > _AST_MAX_CANDIDATES:
-        if budget is not None:
-            budget.charge_product_step(min(len(positions) * len(fields), _AST_MAX_COPY_ENTRIES + 1))
-        return None
-    if budget is not None and positions and fields:
-        budget.charge_product_step(len(positions) * len(fields))
-    def _tool_args_from_call(args_tuple: Tuple[Any, ...], kw_dict: _AstDict) -> Any:
-        if len(args_tuple) > 1:
-            return args_tuple[1]
-        if any(k in kw_dict.fields for k in ("args", "Arguments", "arguments")):
-            return _ast_dict_field(kw_dict.fields, ("args", "Arguments", "arguments"))
-        rest = {k: v for k, v in kw_dict.fields.items() if k not in ("name", "tool_name", "ToolName")}
-        if rest:
-            return frozenset((_AstDict(rest),))
-        return frozenset((_AST_DYNAMIC,))
-
-    return [
-        (args[0] if args else _ast_dict_field(kw.fields, ("name", "tool_name", "ToolName")),
-         _tool_args_from_call(args, kw))
-        for args in positions for kw in fields
-    ]
 
 
 def _patch_boundary_hits(
     patch_str: str,
     label_name: str,
     base_cwd: Optional[str],
-    allowed: List[str],
+    allowed: List[str] | _BoundaryRoots,
     resolved: List[str],
     allow_temp: bool,
 ) -> List[Tuple[str, str, str]]:
@@ -3892,15 +1939,1510 @@ def _patch_boundary_hits(
     return hits
 
 
+_PY_PATH_WRITE_METHODS = frozenset({
+    "write_text", "write_bytes", "unlink", "rmdir", "mkdir", "touch",
+    "symlink_to", "hardlink_to", "chmod", "lchmod", "extractall", "savefig",
+    "to_csv", "to_parquet", "to_excel", "to_feather", "to_pickle",
+})
+_PY_INMEM_NONE_EXPORT_METHODS = frozenset({
+    "to_csv", "to_parquet", "to_excel", "to_feather", "to_pickle",
+})
+_PY_OS_SINGLE_WRITE_FUNCS = frozenset({
+    "remove", "unlink", "rmdir", "removedirs", "mkdir", "makedirs",
+    "truncate", "chmod", "lchmod", "chown", "lchown", "utime",
+})
+_PY_OS_DUAL_WRITE_FUNCS = frozenset({"rename", "replace", "renames"})
+_PY_OS_DST_WRITE_FUNCS = frozenset({"symlink", "link"})
+_PY_SHUTIL_DST_FUNCS = frozenset({"copy", "copy2", "copyfile", "copytree", "unpack_archive"})
+_PY_SUBPROCESS_FUNCS = frozenset({"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"})
+_PY_OPEN_MODE_VALID_RE = re.compile(r"^[rwbax+tU]{1,6}$")
+_PY_OPEN_WRITE_RE = re.compile(r"[wax+]")
+_PY_OPAQUE_MUTATION_HINT_RE = re.compile(
+    r"\b(?:open|write_text|write_bytes|unlink|rmdir|rmtree|remove|makedirs|mkdir|rename|replace|"
+    r"copy2?|copyfile|copytree|move|subprocess|Popen|system|popen|exec|eval|ctypes)\b"
+)
+_PY_DANGEROUS_CALLABLE_VALUES = frozenset({
+    "open", "builtins.open", "io.open", "io.FileIO", "gzip.open", "bz2.open", "lzma.open", "codecs.open",
+    "os.open", "os.remove", "os.unlink", "os.rmdir", "os.removedirs", "os.mkdir", "os.makedirs",
+    "os.rename", "os.replace", "os.renames", "os.symlink", "os.link", "os.chmod", "os.lchmod",
+    "os.chown", "os.lchown", "os.utime", "os.truncate", "os.system", "os.popen", "os.chdir",
+    "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copytree",
+    "shutil.make_archive", "shutil.unpack_archive",
+    "subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call",
+    "subprocess.check_output", "subprocess.getoutput", "subprocess.getstatusoutput",
+    "sqlite3.connect", "dbm.open", "shelve.open", "exec", "eval", "builtins.exec", "builtins.eval",
+})
+
+
+class _TempAnchoredStr(str):
+    """标记源自标准 tempfile 原语（默认系统临时目录）的静态路径字符串。"""
+
+
+class _RangeIntToken:
+    """标记源自内置 range(...) 循环的纯整数占位符（仅允许非字符型 f-string 数值格式化，不充当 os.open 标志位）。"""
+
+
+_RANGE_INT = _RangeIntToken()
+
+
+def _wrap_temp_str(val: Optional[str], *origins: Any) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, _TempAnchoredStr) or any(isinstance(o, _TempAnchoredStr) for o in origins):
+        return _TempAnchoredStr(val)
+    return val
+
+
+def _eval_simple_static_scalar(
+    node: Optional[ast.AST],
+    const_env: Dict[str, Any],
+    *,
+    aliases: Optional[Dict[str, str]] = None,
+    static_containers: Optional[Dict[str, ast.AST]] = None,
+    allow_os_temp: bool = True,
+    base_cwd: Optional[str] = None,
+    shadowed: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> Any:
+    if node is None or depth > 16:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, bool)) and not isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in shadowed:
+            return None
+        val = const_env.get(node.id)
+        if isinstance(val, (int, float, bool)) and not isinstance(val, str):
+            return val
+    return _eval_simple_static_str(
+        node, const_env, aliases=aliases, static_containers=static_containers,
+        allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed, depth=depth,
+    )
+
+
+def _eval_simple_static_str(
+    node: Optional[ast.AST],
+    const_env: Dict[str, Any],
+    *,
+    aliases: Optional[Dict[str, str]] = None,
+    static_containers: Optional[Dict[str, ast.AST]] = None,
+    allow_os_temp: bool = True,
+    base_cwd: Optional[str] = None,
+    shadowed: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> Optional[str]:
+    """线性复杂度常量路径字符串折叠（零笛卡尔积爆炸，支持字面量、顶层常量、Path 链式方法与标准临时目录）。"""
+    if node is None or depth > 16:
+        return None
+    alias_map = aliases or {}
+    containers = static_containers or {}
+    kw_pass = dict(
+        aliases=alias_map, static_containers=containers, allow_os_temp=allow_os_temp,
+        base_cwd=base_cwd, shadowed=shadowed, depth=depth + 1,
+    )
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in shadowed:
+            return None
+        val = const_env.get(node.id)
+        return val if isinstance(val, str) else None
+    if isinstance(node, ast.JoinedStr):
+        parts: List[str] = []
+        origins: List[Any] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            elif isinstance(val, ast.FormattedValue):
+                is_range_tok = (
+                    isinstance(val.value, ast.Name)
+                    and val.value.id not in shadowed
+                    and const_env.get(val.value.id) is _RANGE_INT
+                )
+                sub = 0 if is_range_tok else _eval_simple_static_scalar(val.value, const_env, **kw_pass)
+                if sub is None:
+                    return None
+                fmt_s = ""
+                if val.format_spec is not None:
+                    fs = _eval_simple_static_str(val.format_spec, const_env, **kw_pass)
+                    if fs is None:
+                        return None
+                    fmt_s = fs
+                if is_range_tok and fmt_s.strip().endswith("c"):
+                    return None
+                try:
+                    if val.conversion == 114:
+                        sub_conv: Any = repr(sub)
+                    elif val.conversion == 115:
+                        sub_conv = str(sub)
+                    elif val.conversion == 97:
+                        sub_conv = ascii(sub)
+                    else:
+                        sub_conv = sub
+                    parts.append(format(sub_conv, fmt_s) if fmt_s else str(sub_conv))
+                except (ValueError, TypeError):
+                    return None
+                origins.append(sub)
+            else:
+                return None
+        return _wrap_temp_str("".join(parts), *origins)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
+        left = _eval_simple_static_str(node.left, const_env, **kw_pass)
+        right = _eval_simple_static_str(node.right, const_env, **kw_pass)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return _wrap_temp_str(left + right, left, right)
+        joined = _join_ast_path_parts([left, right])
+        return _wrap_temp_str(joined, left) if not _is_anchored_path_str(right) else _wrap_temp_str(joined, right)
+    if isinstance(node, ast.Call):
+        if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+            return None
+        qname = _resolve_qualname_with_aliases(node.func, alias_map)
+        if qname in ("Path.home", "pathlib.Path.home") and not node.args and not node.keywords:
+            return str(Path.home())
+        if qname in ("Path.cwd", "pathlib.Path.cwd", "os.getcwd", "getcwd") and not node.args and not node.keywords:
+            return base_cwd or "."
+        if qname in (
+            "Path", "pathlib.Path", "PurePath", "pathlib.PurePath",
+            "PurePosixPath", "pathlib.PurePosixPath", "PureWindowsPath", "pathlib.PureWindowsPath",
+            "str", "os.fspath",
+        ):
+            if not node.args and not node.keywords:
+                return "."
+            if node.keywords:
+                return None
+            segs = []
+            for arg in node.args:
+                s = _eval_simple_static_str(arg, const_env, **kw_pass)
+                if s is None:
+                    return None
+                segs.append(s)
+            joined = _join_ast_path_parts(segs)
+            anchor_origin = segs[0]
+            for seg in segs[1:]:
+                if _is_anchored_path_str(seg):
+                    anchor_origin = seg
+            return _wrap_temp_str(joined, anchor_origin)
+        if qname in ("os.path.join", "posixpath.join", "ntpath.join") and node.args and not node.keywords:
+            segs = []
+            for arg in node.args:
+                s = _eval_simple_static_str(arg, const_env, **kw_pass)
+                if s is None:
+                    return None
+                segs.append(s)
+            joined = _join_ast_path_parts(segs)
+            anchor_origin = segs[0]
+            for seg in segs[1:]:
+                if _is_anchored_path_str(seg):
+                    anchor_origin = seg
+            return _wrap_temp_str(joined, anchor_origin)
+        if qname in ("os.path.expanduser", "expanduser") and len(node.args) == 1 and not node.keywords:
+            s = _eval_simple_static_str(node.args[0], const_env, **kw_pass)
+            return _wrap_temp_str(os.path.expanduser(s), s) if s is not None else None
+        if qname in ("os.path.abspath", "abspath", "os.path.realpath", "realpath") and len(node.args) == 1 and not node.keywords:
+            s = _eval_simple_static_str(node.args[0], const_env, **kw_pass)
+            if s is None:
+                return None
+            rp = _resolve_nearest_existing(s, base_cwd, from_shell=False)
+            res_s = str(rp) if rp is not None else _normalize_cross_env_lexical(s, base_cwd, from_shell=False)
+            return _wrap_temp_str(res_s, s)
+        if qname in (
+            "tempfile.mkdtemp", "mkdtemp",
+            "tempfile.TemporaryDirectory", "TemporaryDirectory",
+            "tempfile.gettempdir", "gettempdir",
+        ):
+            is_gettemp = qname.endswith("gettempdir")
+            if is_gettemp:
+                return _TempAnchoredStr(tempfile.gettempdir())
+            for kw in node.keywords:
+                if kw.arg == "dir" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
+                    return _eval_simple_static_str(kw.value, const_env, **kw_pass)
+            if len(node.args) >= 3 and not (isinstance(node.args[2], ast.Constant) and node.args[2].value is None):
+                return _eval_simple_static_str(node.args[2], const_env, **kw_pass)
+            return _TempAnchoredStr(tempfile.gettempdir())
+        if isinstance(node.func, ast.Attribute) and not node.keywords:
+            m_attr = node.func.attr
+            recv_s = _eval_simple_static_str(node.func.value, const_env, **kw_pass)
+            if recv_s is not None:
+                if m_attr == "joinpath":
+                    segs = [recv_s]
+                    anchor_origin: Any = recv_s
+                    for arg in node.args:
+                        s = _eval_simple_static_str(arg, const_env, **kw_pass)
+                        if s is None:
+                            return None
+                        segs.append(s)
+                        if _is_anchored_path_str(s):
+                            anchor_origin = s
+                    return _wrap_temp_str(_join_ast_path_parts(segs), anchor_origin)
+                if m_attr == "as_posix" and not node.args:
+                    return _wrap_temp_str(recv_s.replace("\\", "/"), recv_s)
+                if m_attr == "expanduser" and not node.args:
+                    return _wrap_temp_str(os.path.expanduser(recv_s), recv_s)
+                if m_attr in ("resolve", "absolute") and not node.args:
+                    rp = _resolve_nearest_existing(recv_s, base_cwd, from_shell=False)
+                    res_s = str(rp) if rp is not None else _normalize_cross_env_lexical(recv_s, base_cwd, from_shell=False)
+                    return _wrap_temp_str(res_s, recv_s)
+                if m_attr == "as_uri" and not node.args:
+                    posix_p = recv_s.replace("\\", "/")
+                    if not _is_anchored_path_str(posix_p):
+                        rp = _resolve_nearest_existing(recv_s, base_cwd, from_shell=False)
+                        posix_p = (str(rp) if rp is not None else _normalize_cross_env_lexical(recv_s, base_cwd, from_shell=False)).replace("\\", "/")
+                    return "file:///" + posix_p.lstrip("/")
+                if m_attr == "with_name" and len(node.args) == 1:
+                    new_n = _eval_simple_static_str(node.args[0], const_env, **kw_pass)
+                    if not new_n or "/" in new_n or "\\" in new_n or new_n in (".", ".."):
+                        return None
+                    par_s = _eval_simple_static_str(
+                        ast.Attribute(value=ast.Constant(value=str(recv_s)), attr="parent", ctx=ast.Load()),
+                        const_env, **kw_pass,
+                    )
+                    return _wrap_temp_str(_join_ast_path_parts([par_s, new_n]), recv_s) if par_s else None
+                if m_attr == "with_suffix" and len(node.args) == 1:
+                    suf = _eval_simple_static_str(node.args[0], const_env, **kw_pass)
+                    if suf is None or (suf and not suf.startswith(".")):
+                        return None
+                    return _wrap_temp_str(str(Path(recv_s).with_suffix(suf)), recv_s)
+                if m_attr == "join" and len(node.args) == 1:
+                    seq_n = node.args[0]
+                    if isinstance(seq_n, ast.Name) and seq_n.id not in shadowed:
+                        seq_n = containers.get(seq_n.id, seq_n)
+                    if isinstance(seq_n, (ast.List, ast.Tuple)) and len(seq_n.elts) <= 64:
+                        j_parts: List[str] = []
+                        for elt in seq_n.elts:
+                            es = _eval_simple_static_str(elt, const_env, **kw_pass)
+                            if es is None:
+                                return None
+                            j_parts.append(es)
+                        return _wrap_temp_str(recv_s.join(j_parts), recv_s, *j_parts)
+    if isinstance(node, ast.Attribute):
+        qattr = _resolve_qualname_with_aliases(node, alias_map)
+        if qattr == "sys.executable":
+            return "python3"
+        if node.attr == "parent":
+            base_s = _eval_simple_static_str(node.value, const_env, **kw_pass)
+            if base_s is not None:
+                trimmed = base_s.rstrip("/\\")
+                if not trimmed or trimmed in (".", "~"):
+                    return ".."
+                if trimmed == ".." or trimmed.endswith(("/..", "\\..")):
+                    return trimmed + "/.."
+                if re.fullmatch(r"[A-Za-z]:", trimmed):
+                    return _wrap_temp_str(trimmed + "/", base_s)
+                par = str(Path(trimmed).parent)
+                return _wrap_temp_str(par, base_s)
+        if node.attr in ("name", "stem"):
+            base_s = _eval_simple_static_str(node.value, const_env, **kw_pass)
+            if base_s is not None:
+                trimmed = base_s.rstrip("/\\")
+                raw_tail = trimmed.replace("\\", "/").rsplit("/", 1)[-1]
+                if raw_tail in ("", ".", ".."):
+                    return raw_tail
+                return Path(raw_tail).name if node.attr == "name" else Path(raw_tail).stem
+    return None
+
+
+def _eval_static_str_candidates(
+    node: Optional[ast.AST],
+    const_env: Dict[str, Any],
+    *,
+    aliases: Optional[Dict[str, str]] = None,
+    allow_os_temp: bool = True,
+    base_cwd: Optional[str] = None,
+    shadowed: frozenset[str] = frozenset(),
+) -> Optional[List[str]]:
+    if isinstance(node, ast.IfExp):
+        left = _eval_static_str_candidates(
+            node.body, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+        )
+        right = _eval_static_str_candidates(
+            node.orelse, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+        )
+        if not left or not right or len(left) + len(right) > 4:
+            return None
+        out = list(left)
+        for r in right:
+            if r not in out:
+                out.append(r)
+        return out
+    if isinstance(node, ast.Name):
+        if node.id in shadowed:
+            return None
+        val = const_env.get(node.id)
+        if isinstance(val, tuple) and val and all(isinstance(x, str) for x in val) and len(val) <= 4:
+            return list(val)
+    single = _eval_simple_static_str(
+        node, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+    )
+    return [single] if single is not None else None
+
+
+def _ast_call_qualname(func: ast.AST) -> str:
+    parts: List[str] = []
+    cur = func
+    depth = 0
+    while isinstance(cur, ast.Attribute) and depth < 6:
+        parts.append(cur.attr)
+        cur = cur.value
+        depth += 1
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    if (
+        isinstance(cur, ast.Call)
+        and len(cur.args) >= 1
+        and isinstance(cur.args[0], ast.Constant)
+        and isinstance(cur.args[0].value, str)
+    ):
+        imp_fn = _ast_call_qualname(cur.func)
+        if imp_fn in ("__import__", "builtins.__import__", "importlib.import_module", "import_module"):
+            parts.append(cur.args[0].value)
+            return ".".join(reversed(parts))
+    return parts[0] if len(parts) == 1 else ""
+
+
+def _collect_bound_names_in_target(target: ast.AST) -> List[str]:
+    names: List[str] = []
+    for n in ast.walk(target):
+        if isinstance(n, ast.Name):
+            names.append(n.id)
+    return names
+
+
+def _collect_top_level_const_env(
+    tree: ast.Module,
+    *,
+    allow_os_temp: bool,
+    base_cwd: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, str], Dict[str, ast.AST], bool]:
+    """线性扫描顶层单次常量赋值（字符串/数值/静态字典/序列）与模块别名；循环或分支重赋值即失效。"""
+    const_env: Dict[str, Any] = {}
+    aliases: Dict[str, str] = {}
+    static_containers: Dict[str, ast.AST] = {}
+    has_star_import = False
+    top_assign_ids: set[int] = set()
+    seen_names: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    has_star_import = True
+                else:
+                    aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def _bind_top_name(name: str, val_node: ast.AST) -> None:
+        if name in seen_names:
+            const_env[name] = None
+            aliases.pop(name, None)
+            static_containers.pop(name, None)
+            return
+        seen_names.add(name)
+        s_val = _eval_simple_static_scalar(
+            val_node, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd,
+        )
+        if s_val is not None:
+            const_env[name] = s_val
+            return
+        if isinstance(val_node, (ast.Attribute, ast.Name)) and _resolve_qualname_with_aliases(val_node, aliases) in (
+            "os.O_RDONLY", "O_RDONLY", "posix.O_RDONLY", "nt.O_RDONLY",
+        ):
+            const_env[name] = 0
+            return
+        if isinstance(val_node, (ast.Dict, ast.Tuple, ast.List)):
+            static_containers[name] = val_node
+        const_env[name] = None
+        ref_q = _resolve_qualname_with_aliases(val_node, aliases) if isinstance(val_node, (ast.Name, ast.Attribute)) else ""
+        if ref_q:
+            aliases[name] = ref_q
+
+    def _invalidate(nm: str) -> None:
+        seen_names.add(nm)
+        const_env[nm] = None
+        aliases.pop(nm, None)
+        static_containers.pop(nm, None)
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            top_assign_ids.add(id(stmt))
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name):
+                _bind_top_name(tgt.id, stmt.value)
+            elif isinstance(tgt, (ast.Tuple, ast.List)) and isinstance(stmt.value, (ast.Tuple, ast.List)) and len(tgt.elts) == len(stmt.value.elts):
+                for t_el, v_el in zip(tgt.elts, stmt.value.elts):
+                    if isinstance(t_el, ast.Name):
+                        _bind_top_name(t_el.id, v_el)
+                    else:
+                        for bn in _collect_bound_names_in_target(t_el):
+                            _invalidate(bn)
+            else:
+                for bn in _collect_bound_names_in_target(tgt):
+                    _invalidate(bn)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            top_assign_ids.add(id(stmt))
+            _bind_top_name(stmt.target.id, stmt.value)
+        elif isinstance(stmt, ast.With):
+            for item in stmt.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    _bind_top_name(item.optional_vars.id, item.context_expr)
+        elif (
+            isinstance(stmt, ast.If)
+            and len(stmt.body) == 1
+            and len(stmt.orelse) == 1
+            and isinstance(stmt.body[0], ast.Assign)
+            and isinstance(stmt.orelse[0], ast.Assign)
+            and len(stmt.body[0].targets) == 1
+            and len(stmt.orelse[0].targets) == 1
+            and isinstance(stmt.body[0].targets[0], ast.Name)
+            and isinstance(stmt.orelse[0].targets[0], ast.Name)
+            and stmt.body[0].targets[0].id == stmt.orelse[0].targets[0].id
+        ):
+            br_name = stmt.body[0].targets[0].id
+            s_a = _eval_simple_static_str(
+                stmt.body[0].value, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd
+            )
+            s_b = _eval_simple_static_str(
+                stmt.orelse[0].value, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd
+            )
+            if br_name not in seen_names and s_a is not None and s_b is not None:
+                seen_names.add(br_name)
+                top_assign_ids.add(id(stmt.body[0]))
+                top_assign_ids.add(id(stmt.orelse[0]))
+                const_env[br_name] = (s_a,) if s_a == s_b else (s_a, s_b)
+
+        elif (
+            isinstance(stmt, ast.For)
+            and isinstance(stmt.target, ast.Name)
+            and isinstance(stmt.iter, ast.Call)
+            and _resolve_qualname_with_aliases(stmt.iter.func, aliases) in ("range", "builtins.range")
+        ):
+            rng_var = stmt.target.id
+            if rng_var not in seen_names:
+                seen_names.add(rng_var)
+                const_env[rng_var] = _RANGE_INT
+
+    # 非顶层赋值、容器原地变异、for 循环、with/except/match 捕获对外层同名绑定失效
+    top_with_vars = {
+        id(item.optional_vars)
+        for stmt in tree.body if isinstance(stmt, ast.With)
+        for item in stmt.items if isinstance(item.optional_vars, ast.Name)
+    }
+    top_range_fors = {
+        id(stmt)
+        for stmt in tree.body
+        if isinstance(stmt, ast.For)
+        and isinstance(stmt.target, ast.Name)
+        and isinstance(stmt.iter, ast.Call)
+        and _resolve_qualname_with_aliases(stmt.iter.func, aliases) in ("range", "builtins.range")
+    }
+
+    _CONTAINER_MUT_METHODS = frozenset({
+        "update", "pop", "popitem", "clear", "setdefault",
+        "append", "extend", "insert", "remove", "reverse", "sort",
+    })
+
+    def _scan_outer_mutations(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # 仅检查函数装饰器/默认参数及推导式首项 iter 中的海象赋值，不把局部形参或推导式变量泄漏到外层
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    _scan_outer_mutations(dec)
+                for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None)):
+                    _scan_outer_mutations(d)
+            elif isinstance(node, ast.Lambda):
+                for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None)):
+                    _scan_outer_mutations(d)
+            else:
+                if node.generators:
+                    _scan_outer_mutations(node.generators[0].iter)
+            return
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _CONTAINER_MUT_METHODS:
+            if isinstance(node.func.value, ast.Name):
+                static_containers.pop(node.func.value.id, None)
+        if isinstance(node, ast.Delete):
+            for t in node.targets:
+                for bn in _collect_bound_names_in_target(t):
+                    _invalidate(bn)
+        if isinstance(node, ast.Assign) and id(node) not in top_assign_ids:
+            for t in node.targets:
+                for bn in _collect_bound_names_in_target(t):
+                    _invalidate(bn)
+        elif isinstance(node, ast.AnnAssign) and id(node) not in top_assign_ids:
+            for bn in _collect_bound_names_in_target(node.target):
+                _invalidate(bn)
+        elif isinstance(node, (ast.AugAssign, ast.NamedExpr)):
+            for bn in _collect_bound_names_in_target(node.target):
+                _invalidate(bn)
+        elif isinstance(node, (ast.For, ast.AsyncFor)) and id(node) not in top_range_fors:
+            for bn in _collect_bound_names_in_target(node.target):
+                _invalidate(bn)
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None and id(node.optional_vars) not in top_with_vars:
+            for bn in _collect_bound_names_in_target(node.optional_vars):
+                _invalidate(bn)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            _invalidate(node.name)
+        elif hasattr(ast, "MatchAs") and isinstance(node, ast.MatchAs) and node.name:
+            _invalidate(node.name)
+        elif hasattr(ast, "MatchStar") and isinstance(node, ast.MatchStar) and node.name:
+            _invalidate(node.name)
+        elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and node.rest:
+            _invalidate(node.rest)
+        for child in ast.iter_child_nodes(node):
+            _scan_outer_mutations(child)
+
+    _scan_outer_mutations(tree)
+    return const_env, aliases, static_containers, has_star_import
+
+
+def _iter_active_calls_with_shadow(tree: ast.Module) -> List[Tuple[ast.Call, frozenset[str], bool]]:
+    """按词法作用域收集可达调用节点：(call_node, shadowed_names, inside_branch_or_func)。跳过完全未被引用的顶层死函数体。"""
+    top_func_defs = {
+        stmt.name: stmt
+        for stmt in tree.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    referenced_outside_self: set[str] = set()
+    for stmt in tree.body:
+        own_name = stmt.name if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in stmt.decorator_list:
+                for n in ast.walk(dec):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                        referenced_outside_self.add(n.id)
+            for d in (*stmt.args.defaults, *(x for x in stmt.args.kw_defaults if x is not None)):
+                for n in ast.walk(d):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                        referenced_outside_self.add(n.id)
+            for sub in stmt.body:
+                for n in ast.walk(sub):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id != own_name:
+                        referenced_outside_self.add(n.id)
+        else:
+            for n in ast.walk(stmt):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                    referenced_outside_self.add(n.id)
+
+    calls: List[Tuple[ast.Call, frozenset[str], bool]] = []
+
+    def _func_local_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> set[str]:
+        loc: set[str] = set()
+        for arg_list in (fn_node.args.posonlyargs, fn_node.args.args, fn_node.args.kwonlyargs):
+            for a in arg_list:
+                loc.add(a.arg)
+        if fn_node.args.vararg:
+            loc.add(fn_node.args.vararg.arg)
+        if fn_node.args.kwarg:
+            loc.add(fn_node.args.kwarg.arg)
+        body_nodes = [fn_node.body] if isinstance(fn_node, ast.Lambda) else fn_node.body
+        for sub in body_nodes:
+            for n in ast.walk(sub):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    loc.add(n.id)
+                elif isinstance(n, ast.ExceptHandler) and n.name:
+                    loc.add(n.name)
+        return loc
+
+    def _visit(node: ast.AST, shadowed: frozenset[str], branched: bool, *, top_level_stmt: bool = False) -> None:
+        if isinstance(node, ast.Call):
+            calls.append((node, shadowed, branched))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                _visit(dec, shadowed, branched)
+            for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None)):
+                _visit(d, shadowed, branched)
+            if top_level_stmt and node.name in top_func_defs and node.name not in referenced_outside_self:
+                return
+            fn_shadow = shadowed | _func_local_names(node)
+            for sub in node.body:
+                _visit(sub, fn_shadow, True)
+            return
+        if isinstance(node, ast.Lambda):
+            for d in (*node.args.defaults, *(x for x in node.args.kw_defaults if x is not None)):
+                _visit(d, shadowed, branched)
+            _visit(node.body, shadowed | _func_local_names(node), True)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            cur_sh = shadowed
+            for gen in node.generators:
+                _visit(gen.iter, cur_sh, True)
+                cur_sh = cur_sh | frozenset(_collect_bound_names_in_target(gen.target))
+                for cond in gen.ifs:
+                    _visit(cond, cur_sh, True)
+            if isinstance(node, ast.DictComp):
+                _visit(node.key, cur_sh, True)
+                _visit(node.value, cur_sh, True)
+            else:
+                _visit(node.elt, cur_sh, True)
+            return
+        next_branched = branched or isinstance(
+            node, (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.ClassDef)
+        )
+        for child in ast.iter_child_nodes(node):
+            _visit(child, shadowed, next_branched)
+
+    for top_s in tree.body:
+        _visit(top_s, frozenset(), False, top_level_stmt=True)
+    return calls
+
+
+def _resolve_qualname_with_aliases(func: ast.AST, aliases: Dict[str, str], shadowed: frozenset[str] = frozenset()) -> str:
+    raw = _ast_call_qualname(func)
+    if not raw:
+        return ""
+    head, sep, tail = raw.partition(".")
+    if head in shadowed:
+        return ""
+    if head in aliases:
+        mapped = aliases[head]
+        return f"{mapped}.{tail}" if sep else mapped
+    return raw
+
+
+def _ast_arg_by_pos_or_kw(call: ast.Call, pos: int, kw_names: Tuple[str, ...]) -> Optional[ast.AST]:
+    if pos < len(call.args):
+        return call.args[pos]
+    for kw in call.keywords:
+        if kw.arg in kw_names:
+            return kw.value
+    return None
+
+
+def _is_obviously_string_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.JoinedStr):
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr in ("strip", "lstrip", "rstrip", "lower", "upper", "replace", "join", "format", "decode"):
+            return True
+    return False
+
+
+def _is_safe_readonly_git_argv(
+    elts: List[ast.AST],
+    const_env: Dict[str, Any],
+    aliases: Dict[str, str],
+    allow_os_temp: bool,
+    *,
+    base_cwd: Optional[str] = None,
+    shadowed: frozenset[str] = frozenset(),
+) -> bool:
+    """允许 subprocess(['git', '--no-pager', 'show', f'HEAD:{rel}']) 等只读 Git 查询含动态版本参数。"""
+    if len(elts) < 2:
+        return False
+    first = _eval_simple_static_str(
+        elts[0], const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+    )
+    if not first or Path(first.replace("\\", "/")).name.lower() not in ("git", "git.exe"):
+        return False
+    static_prefix: List[str] = []
+    for elt in elts[1:]:
+        sv = _eval_simple_static_str(
+            elt, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+        )
+        if sv is None:
+            break
+        static_prefix.append(sv)
+    subcmd = ""
+    i = 0
+    while i < len(static_prefix):
+        tok = static_prefix[i]
+        low = tok.lower()
+        if low in ("--work-tree", "--git-dir", "-c", "-C"):
+            return False
+        if low.startswith(("--work-tree=", "--git-dir=", "-c", "-C")):
+            return False
+        if not tok.startswith("-"):
+            subcmd = low
+            break
+        i += 1
+    if subcmd not in _shell_lex.READONLY_GIT_SUBCOMMANDS:
+        return False
+    if not _shell_lex.parse_readonly_git_prefix(["git", *static_prefix])[0]:
+        return False
+    saw_ddash = False
+    for elt in elts[1:]:
+        sv = _eval_simple_static_str(
+            elt, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+        )
+        if sv == "--":
+            saw_ddash = True
+            continue
+        if sv is None:
+            if not saw_ddash and isinstance(elt, ast.JoinedStr) and elt.values:
+                first_piece = elt.values[0]
+                if isinstance(first_piece, ast.Constant) and isinstance(first_piece.value, str) and first_piece.value.startswith("-"):
+                    return False
+                if not isinstance(first_piece, ast.Constant):
+                    return False
+            elif not saw_ddash:
+                return False
+            continue
+        if not saw_ddash:
+            if subcmd == "grep" and (
+                sv == "-O"
+                or sv.startswith("--open-files-in-pager")
+                or (sv.startswith("-") and not sv.startswith("--") and "O" in sv[1:])
+            ):
+                return False
+            if sv in ("-o", "--output") or sv.startswith(("--output=", "-o")):
+                if subcmd not in ("ls-files", "grep") or sv.startswith("--output"):
+                    return False
+    return True
+
+
+def _scan_inline_python_code(
+    py_code: str,
+    base_cwd: Optional[str],
+    allowed_norm_keys: List[str] | _BoundaryRoots,
+    allowed_resolved_keys: List[str],
+    allow_os_temp: bool,
+    depth: int = 0,
+    wsl_distribution: Optional[str] = None,
+    *,
+    tree: Optional[ast.AST] = None,
+    allow_dynamic_unresolved: bool = False,
+) -> Optional[Tuple[str, str, str]]:
+    """轻量确定性内联 Python 检查：放行纯只读单行脚本，精准阻断字面量越界/UNC/硬锁目录，对不透明动态写脚本请求确认。"""
+    if depth > MAX_WRAPPER_DEPTH:
+        return "内联 Python 子进程嵌套层数超限", "<NESTED_DEPTH_EXCEEDED>", _compact_snippet(py_code or "python -c")
+    if not py_code or not py_code.strip():
+        return None
+    if _UNCLOSED_INLINE_PY_SENTINEL in py_code:
+        clean = py_code.replace(_UNCLOSED_INLINE_PY_SENTINEL, "")
+        return "未闭合引号的内联 Python 命令", "<UNCLOSED_QUOTE>", _compact_snippet(clean or "python -c")
+
+    has_raw_nul = "\x00" in py_code
+    clean_code = (py_code.split("\x00", 1)[0] if has_raw_nul else py_code).lstrip()
+    roots = allowed_norm_keys if isinstance(allowed_norm_keys, _BoundaryRoots) else _BoundaryRoots(allowed_norm_keys, set())
+
+    candidates = [clean_code]
+    if '\\"' in clean_code or "\\'" in clean_code or "\\n" in clean_code:
+        cand_unesc = clean_code.replace('\\"', '"').replace("\\'", "'").replace("\\n", "\n")
+        if cand_unesc not in candidates:
+            candidates.append(cand_unesc)
+    if re.search(r"[A-Za-z]:\\", clean_code):
+        cand_win = re.sub(r"\\(?!['\"])", r"\\\\", clean_code)
+        if cand_win not in candidates:
+            candidates.append(cand_win)
+
+    used_src = clean_code
+    parsed = tree
+    saw_recursion_error = False
+    if parsed is None:
+        for cand_src in candidates:
+            if not cand_src:
+                continue
+            try:
+                parsed = ast.parse(cand_src)
+                used_src = cand_src
+                break
+            except RecursionError:
+                saw_recursion_error = True
+                break
+            except (SyntaxError, ValueError):
+                continue
+
+    if saw_recursion_error:
+        return "内联 Python 语法树嵌套深度超出静态审查上限", "<AST_RECURSION_LIMIT>", _compact_snippet(used_src)
+    if _CONVERSATION_DELETE_RPC_RE.search(used_src) and re.search(
+        r"\b(?:urlopen|Request|request|post|send|connect|http\.client|requests|httpx|aiohttp)\b", used_src
+    ):
+        return (
+            "调用本地会话删除接口 (ConversationService/DeleteConversation)",
+            "<CONVERSATION_DELETE_RPC>",
+            _compact_snippet(used_src),
+        )
+
+    if parsed is None:
+        matched_any_pair = False
+        for label, pat in _PY_FALLBACK_PAIRS:
+            for m in pat.finditer(used_src):
+                matched_any_pair = True
+                cand = m.group(1).strip("\"'")
+                if not _is_write_target_allowed(
+                    cand, base_cwd, allowed_norm_keys, allowed_resolved_keys,
+                    allow_os_temp, wsl_distribution, from_shell=False,
+                ):
+                    return label, cand, _compact_snippet(m.group(0))
+        if has_raw_nul:
+            return "内联 Python 含空字节无法静态确证安全", "<NUL_BYTE>", _compact_snippet(py_code.replace("\x00", "\\x00"))
+        if not matched_any_pair and not allow_dynamic_unresolved and _PY_OPAQUE_MUTATION_HINT_RE.search(used_src):
+            return "内联 Python 含未展开语法与潜在写操作", "<DYNAMIC_UNRESOLVED>", _compact_snippet(used_src)
+        return None
+
+    if not isinstance(parsed, ast.Module):
+        return None
+
+    const_env, aliases, static_containers, has_star_import = _collect_top_level_const_env(
+        parsed, allow_os_temp=allow_os_temp, base_cwd=base_cwd
+    )
+    if has_star_import and not allow_dynamic_unresolved:
+        return "内联 Python 含通配星号导入 (from ... import *) 无法静态核验", "<DYNAMIC_UNRESOLVED>", _compact_snippet(used_src)
+
+    # 1) 扫描全部字符串常量：拦截跨机 UNC 与人工硬锁策略目录触碰
+    for node in ast.walk(parsed):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
+            unc_hit = _extract_remote_unc_from_str(node.value)
+            if unc_hit:
+                return "内联 Python 访问跨机网络共享 (UNC)", unc_hit, _compact_snippet(node.value)
+            if roots.human_policy_dir and _policy_target(node.value, base_cwd, roots.human_policy_dir, from_shell=False):
+                return "内联 Python 触碰人工硬锁策略目录", node.value, _compact_snippet(node.value)
+
+    cur_cwds: List[Optional[str]] = [base_cwd]
+
+    def _is_target_ok_across_cwds(cand: str) -> bool:
+        if isinstance(cand, _TempAnchoredStr):
+            troot = tempfile.gettempdir()
+            tnorm = [_normalize_cross_env_lexical(troot, from_shell=False)]
+            trp = _resolve_nearest_existing(troot, None, from_shell=False)
+            tres = [_normalize_cross_env_lexical(str(trp), from_shell=False)] if trp is not None else tnorm
+            troots = _BoundaryRoots(tnorm, roots.protected_state, roots.human_policy_dir)
+            if all(
+                _is_write_target_allowed(str(cand), c, troots, tres, True, wsl_distribution, from_shell=False)
+                for c in cur_cwds
+            ):
+                return True
+        return all(
+            _is_write_target_allowed(
+                str(cand), c, allowed_norm_keys, allowed_resolved_keys,
+                allow_os_temp, wsl_distribution, from_shell=False,
+            )
+            for c in cur_cwds
+        )
+
+    def _check_write_expr(
+        label: str,
+        expr: Optional[ast.AST],
+        call_node: ast.Call,
+        shadowed: frozenset[str],
+        *,
+        allow_extra_kwargs: bool = False,
+        expected_pos: Optional[int] = None,
+        expected_kw: Tuple[str, ...] = (),
+    ) -> Optional[Tuple[str, str, str]]:
+        snippet = _compact_snippet(ast.get_source_segment(used_src, call_node) or label)
+        has_star = any(isinstance(a, ast.Starred) for a in call_node.args)
+        has_kwstar = any(k.arg is None for k in call_node.keywords)
+        bound_explicitly = (
+            (expected_pos is not None and expected_pos < len(call_node.args) and not any(isinstance(a, ast.Starred) for a in call_node.args[: expected_pos + 1]))
+            or any(k.arg in expected_kw for k in call_node.keywords if k.arg is not None)
+        )
+        if has_star or (has_kwstar and not (allow_extra_kwargs and bound_explicitly)):
+            if allow_dynamic_unresolved:
+                return None
+            return f"{label} [动态解包参数需确认]", "<DYNAMIC_UNRESOLVED>", snippet
+        cands = _eval_static_str_candidates(
+            expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+            base_cwd=cur_cwds[0], shadowed=shadowed,
+        )
+        if not cands:
+            if allow_dynamic_unresolved:
+                return None
+            return f"{label} [动态路径需确认]", "<DYNAMIC_UNRESOLVED>", snippet
+        for cand in cands:
+            if not _is_target_ok_across_cwds(cand):
+                return label, str(cand), snippet
+        return None
+
+    for node, shadowed, branched in _iter_active_calls_with_shadow(parsed):
+        qname = _resolve_qualname_with_aliases(node.func, aliases, shadowed=shadowed)
+        attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        snippet = _compact_snippet(ast.get_source_segment(used_src, node) or qname or attr or "python call")
+
+        # 检查是否将可写/执行函数本身作为回调实参传递（如 call_cb(open, '../escape.txt')）
+        for arg_val in [*node.args, *(kw.value for kw in node.keywords)]:
+            if isinstance(arg_val, (ast.Name, ast.Attribute)):
+                arg_q = _resolve_qualname_with_aliases(arg_val, aliases, shadowed=shadowed)
+                if arg_q in _PY_DANGEROUS_CALLABLE_VALUES and not allow_dynamic_unresolved:
+                    return f"内联 Python 将高权限原语作为回调传递 ({arg_q})", "<DYNAMIC_UNRESOLVED>", snippet
+
+        if qname in ("__import__", "builtins.__import__", "importlib.import_module", "import_module"):
+            mod_arg = _ast_arg_by_pos_or_kw(node, 0, ("name",))
+            mod_s = _eval_simple_static_str(
+                mod_arg, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                base_cwd=cur_cwds[0], shadowed=shadowed,
+            )
+            if mod_s is None and not allow_dynamic_unresolved:
+                return f"内联 Python 动态导入模块 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+
+        if qname in ("os.chdir", "posix.chdir", "nt.chdir", "chdir"):
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                if not allow_dynamic_unresolved:
+                    return "内联 Python 动态切换工作目录 (os.chdir)", "<DYNAMIC_UNRESOLVED>", snippet
+                continue
+            target_expr = _ast_arg_by_pos_or_kw(node, 0, ("path",))
+            cand_cwd = _eval_simple_static_str(
+                target_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                base_cwd=cur_cwds[0], shadowed=shadowed,
+            )
+            if cand_cwd is None:
+                if not allow_dynamic_unresolved:
+                    return "内联 Python 动态切换工作目录 (os.chdir)", "<DYNAMIC_UNRESOLVED>", snippet
+            else:
+                if not _is_target_ok_across_cwds(cand_cwd):
+                    return "Python 切换至项目外工作目录 (os.chdir)", str(cand_cwd), snippet
+                resolved_next = _ast_resolve_cwd(str(cand_cwd), cur_cwds[0])
+                if branched:
+                    if resolved_next not in cur_cwds:
+                        if len(cur_cwds) >= 4:
+                            if not allow_dynamic_unresolved:
+                                return "内联 Python 分支工作目录组合过多", "<DYNAMIC_UNRESOLVED>", snippet
+                        else:
+                            cur_cwds.append(resolved_next)
+                else:
+                    cur_cwds = [resolved_next]
+            continue
+
+        if qname in ("exec", "eval", "builtins.exec", "builtins.eval", "getattr", "builtins.getattr"):
+            if qname.endswith("getattr"):
+                attr_arg = _ast_arg_by_pos_or_kw(node, 1, ("name",))
+                attr_s = _eval_simple_static_str(
+                    attr_arg, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                    base_cwd=cur_cwds[0], shadowed=shadowed,
+                )
+                if attr_s is not None and attr_s not in (
+                    "open", "write", "write_text", "write_bytes", "unlink", "remove", "rmdir", "rmtree",
+                    "mkdir", "makedirs", "rename", "replace", "system", "popen", "run", "Popen", "call",
+                    "check_call", "check_output", "chdir", "connect", "chmod", "lchmod",
+                ):
+                    continue
+            if not allow_dynamic_unresolved:
+                return f"内联 Python 动态代码或反射执行 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+            continue
+
+        # tempfile 创建文件/目录时仅检查显式自定义 dir= 参数或未知解包参数
+        if qname in (
+            "tempfile.mkdtemp", "mkdtemp",
+            "tempfile.TemporaryDirectory", "TemporaryDirectory",
+            "tempfile.mkstemp", "mkstemp",
+            "tempfile.NamedTemporaryFile", "NamedTemporaryFile",
+        ):
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                if not allow_dynamic_unresolved:
+                    return f"Python 临时目录/文件创建参数无法静态核验 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+                continue
+            dir_pos = 6 if qname.endswith("NamedTemporaryFile") else 2
+            dir_expr = _ast_arg_by_pos_or_kw(node, dir_pos, ("dir",))
+            if dir_expr is not None and not (isinstance(dir_expr, ast.Constant) and dir_expr.value is None):
+                hit = _check_write_expr(f"Python 在指定目录创建临时项 ({qname})", dir_expr, node, shadowed)
+                if hit:
+                    return hit
+            continue
+
+        # sqlite3.connect / dbm.open / shelve.open
+        if qname in ("sqlite3.connect", "dbm.open", "shelve.open"):
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                if not allow_dynamic_unresolved:
+                    return f"Python 数据库打开参数无法静态核验 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+                continue
+            db_expr = _ast_arg_by_pos_or_kw(node, 0, ("database", "file", "filename"))
+            db_str = _eval_simple_static_str(
+                db_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                base_cwd=cur_cwds[0], shadowed=shadowed,
+            )
+            if db_str is None:
+                if not allow_dynamic_unresolved:
+                    return f"Python 数据库路径无法静态确定 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+                continue
+            if qname == "sqlite3.connect":
+                if db_str == ":memory:":
+                    continue
+                uri_expr = _ast_arg_by_pos_or_kw(node, 5, ("uri",))
+                uri_true = isinstance(uri_expr, ast.Constant) and uri_expr.value is True
+                if uri_true and db_str.startswith("file:"):
+                    if db_str.startswith("file::memory:") or "mode=memory" in db_str or "mode=ro" in db_str:
+                        continue
+                    uri_body = db_str[5:].split("?", 1)[0]
+                    if uri_body.startswith("///") and re.match(r"^///[A-Za-z]:", uri_body):
+                        uri_body = uri_body[3:]
+                    elif uri_body.startswith("//"):
+                        uri_body = "/" + uri_body.lstrip("/")
+                    if not _is_target_ok_across_cwds(uri_body):
+                        return f"Python 数据库越界连接 ({qname})", str(db_str), snippet
+                    continue
+            elif qname == "dbm.open":
+                flag_expr = _ast_arg_by_pos_or_kw(node, 1, ("flag",))
+                if flag_expr is not None:
+                    flag_s = _eval_simple_static_str(
+                        flag_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                        base_cwd=cur_cwds[0], shadowed=shadowed,
+                    )
+                    if flag_s == "r":
+                        continue
+            if not _is_target_ok_across_cwds(db_str):
+                return f"Python 数据库写入或创建 ({qname})", str(db_str), snippet
+            continue
+
+        # open / io.open / gzip.open / codecs.open / FileIO
+        if qname in ("open", "builtins.open", "io.open", "io.FileIO", "gzip.open", "bz2.open", "lzma.open", "codecs.open"):
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                if not allow_dynamic_unresolved:
+                    return f"Python 打开文件解包参数无法静态核验 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+                continue
+            mode_expr = _ast_arg_by_pos_or_kw(node, 1, ("mode",))
+            if mode_expr is None and qname != "io.FileIO":
+                continue
+            mode_str = _eval_simple_static_str(
+                mode_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                base_cwd=cur_cwds[0], shadowed=shadowed,
+            ) if mode_expr is not None else "r"
+            if mode_str is None:
+                if not allow_dynamic_unresolved:
+                    return f"Python 打开文件模式无法静态确定 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+                continue
+            if _PY_OPEN_WRITE_RE.search(mode_str):
+                hit = _check_write_expr(
+                    f"Python 写入/修改文件 ({qname})",
+                    _ast_arg_by_pos_or_kw(node, 0, ("file", "filename", "name")),
+                    node, shadowed,
+                )
+                if hit:
+                    return hit
+            continue
+
+        if qname in ("os.open", "posix.open", "nt.open"):
+            flag_expr = _ast_arg_by_pos_or_kw(node, 1, ("flags",))
+            flag_val = _eval_simple_static_scalar(
+                flag_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                base_cwd=cur_cwds[0], shadowed=shadowed,
+            )
+            is_ro_flag = (
+                (isinstance(flag_val, int) and not isinstance(flag_val, bool) and flag_val == 0)
+                or (
+                    isinstance(flag_expr, (ast.Attribute, ast.Name))
+                    and _resolve_qualname_with_aliases(flag_expr, aliases, shadowed=shadowed) in (
+                        "os.O_RDONLY", "O_RDONLY", "posix.O_RDONLY", "nt.O_RDONLY",
+                    )
+                )
+            )
+            if not is_ro_flag:
+                hit = _check_write_expr("Python 底层写入/创建文件 (os.open)", _ast_arg_by_pos_or_kw(node, 0, ("path",)), node, shadowed)
+                if hit:
+                    return hit
+            continue
+
+        # os.* / shutil.*（含 from os import system as launch 等函数级别名）
+        if qname.startswith(("os.", "posix.", "nt.")):
+            sub = qname.split(".", 1)[1]
+            if sub in _PY_OS_SINGLE_WRITE_FUNCS:
+                hit = _check_write_expr(f"Python 系统路径写删 (os.{sub})", _ast_arg_by_pos_or_kw(node, 0, ("path",)), node, shadowed)
+                if hit:
+                    return hit
+                continue
+            if sub in _PY_OS_DUAL_WRITE_FUNCS:
+                for idx_arg, kw_n in ((0, ("src",)), (1, ("dst",))):
+                    hit = _check_write_expr(f"Python 重命名或移动 (os.{sub})", _ast_arg_by_pos_or_kw(node, idx_arg, kw_n), node, shadowed)
+                    if hit:
+                        return hit
+                continue
+            if sub in _PY_OS_DST_WRITE_FUNCS:
+                hit = _check_write_expr(f"Python 创建链接 (os.{sub})", _ast_arg_by_pos_or_kw(node, 1, ("dst",)), node, shadowed)
+                if hit:
+                    return hit
+                continue
+            if sub in ("system", "popen") or sub.startswith(("exec", "spawn", "posix_spawn")):
+                if depth >= MAX_WRAPPER_DEPTH:
+                    return "内联 Python 子进程嵌套层数超限", "<NESTED_DEPTH_EXCEEDED>", snippet
+                if sub.startswith(("exec", "spawn", "posix_spawn")):
+                    if not allow_dynamic_unresolved:
+                        return f"内联 Python 底层进程映像替换或派生 (os.{sub})", "<DYNAMIC_UNRESOLVED>", snippet
+                    continue
+                cmd_expr = _ast_arg_by_pos_or_kw(node, 0, ("command", "cmd", "path", "file"))
+                cmd_str = _eval_simple_static_str(
+                    cmd_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                    base_cwd=cur_cwds[0], shadowed=shadowed,
+                )
+                if cmd_str is None:
+                    if not allow_dynamic_unresolved:
+                        return f"内联 Python 动态进程执行 (os.{sub})", "<DYNAMIC_UNRESOLVED>", snippet
+                else:
+                    if _dispatch_gate_enabled() and any(_is_bare_headless_cli(t) for t in _dispatch_commands(cmd_str)):
+                        return f"内联 Python 裸调无头客户端 (os.{sub})", "<BARE_HEADLESS_CLI>", snippet
+                    for c_cwd in cur_cwds:
+                        sub_hit = _detect_command_external_mutation(
+                            cmd_str, c_cwd, allowed_norm_keys, allowed_resolved_keys,
+                            allow_os_temp, depth + 1, wsl_distribution,
+                            allow_dynamic_unresolved=allow_dynamic_unresolved,
+                        )
+                        if sub_hit:
+                            return sub_hit
+                continue
+
+        if qname.startswith("shutil."):
+            sub = qname.split(".", 1)[1]
+            if sub == "rmtree":
+                hit = _check_write_expr("Python 递归删除目录 (shutil.rmtree)", _ast_arg_by_pos_or_kw(node, 0, ("path",)), node, shadowed)
+                if hit:
+                    return hit
+            elif sub == "move":
+                for idx_arg, kw_n in ((0, ("src",)), (1, ("dst",))):
+                    hit = _check_write_expr("Python 移动路径 (shutil.move)", _ast_arg_by_pos_or_kw(node, idx_arg, kw_n), node, shadowed)
+                    if hit:
+                        return hit
+            elif sub in _PY_SHUTIL_DST_FUNCS:
+                kw_n = ("extract_dir",) if sub == "unpack_archive" else ("dst",)
+                dst_arg = _ast_arg_by_pos_or_kw(node, 1, kw_n)
+                if sub == "unpack_archive" and (dst_arg is None or (isinstance(dst_arg, ast.Constant) and dst_arg.value is None)):
+                    dst_arg = ast.Constant(value=".")
+                hit = _check_write_expr(f"Python 复制或解包写入 (shutil.{sub})", dst_arg, node, shadowed)
+                if hit:
+                    return hit
+            elif sub == "make_archive":
+                hit = _check_write_expr("Python 创建归档文件 (shutil.make_archive)", _ast_arg_by_pos_or_kw(node, 0, ("base_name",)), node, shadowed)
+                if hit:
+                    return hit
+            continue
+
+        if qname in ("zipfile.ZipFile", "ZipFile", "tarfile.open", "tarfile.TarFile"):
+            mode_expr = _ast_arg_by_pos_or_kw(node, 1, ("mode",))
+            mode_str = _eval_simple_static_str(
+                mode_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                base_cwd=cur_cwds[0], shadowed=shadowed,
+            ) if mode_expr is not None else "r"
+            if mode_str is None:
+                if not allow_dynamic_unresolved:
+                    return f"Python 归档打开模式无法静态确定 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+            else:
+                mode_head = mode_str.strip()
+                is_archive_write = (
+                    bool(re.match(r"^[wax]", mode_head)) or "+" in mode_head
+                    if qname.startswith("tarfile.")
+                    else bool(_PY_OPEN_WRITE_RE.search(mode_head))
+                )
+                if is_archive_write:
+                    hit = _check_write_expr(f"Python 写入归档 ({qname})", _ast_arg_by_pos_or_kw(node, 0, ("file", "name")), node, shadowed)
+                    if hit:
+                        return hit
+            continue
+
+        if qname in ("numpy.save", "numpy.savez", "numpy.savez_compressed", "numpy.savetxt", "logging.FileHandler"):
+            is_savez = qname in ("numpy.savez", "numpy.savez_compressed")
+            hit = _check_write_expr(
+                f"Python 写入数据或日志文件 ({qname})",
+                _ast_arg_by_pos_or_kw(node, 0, ("file", "fname", "filename")),
+                node,
+                shadowed,
+                allow_extra_kwargs=is_savez,
+                expected_pos=0,
+                expected_kw=("file",),
+            )
+            if hit:
+                return hit
+            continue
+
+        if qname.startswith("subprocess.") and qname.split(".", 1)[1] in _PY_SUBPROCESS_FUNCS:
+            if depth >= MAX_WRAPPER_DEPTH:
+                return "内联 Python 子进程嵌套层数超限", "<NESTED_DEPTH_EXCEEDED>", snippet
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                if not allow_dynamic_unresolved:
+                    return f"内联 Python 子进程解包参数无法静态核验 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+                continue
+            cmd_expr = _ast_arg_by_pos_or_kw(node, 0, ("args", "cmd", "command"))
+            exec_kw = next((kw.value for kw in node.keywords if kw.arg == "executable"), None)
+            if exec_kw is not None and not (isinstance(exec_kw, ast.Constant) and exec_kw.value is None):
+                exec_s = _eval_simple_static_str(
+                    exec_kw, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                    base_cwd=cur_cwds[0], shadowed=shadowed,
+                )
+                if exec_s is None and not allow_dynamic_unresolved:
+                    return f"内联 Python 子进程 executable 无法静态确定 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+            sub_cwd_expr = next((kw.value for kw in node.keywords if kw.arg == "cwd"), None)
+            eff_sub_cwds: List[Optional[str]] = list(cur_cwds)
+            if sub_cwd_expr is not None and not (isinstance(sub_cwd_expr, ast.Constant) and sub_cwd_expr.value is None):
+                sc_list = _eval_static_str_candidates(
+                    sub_cwd_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                    base_cwd=cur_cwds[0], shadowed=shadowed,
+                )
+                if not sc_list:
+                    if not allow_dynamic_unresolved:
+                        return "内联 Python 子进程 cwd 无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                    continue
+                eff_sub_cwds = []
+                for base_c in cur_cwds:
+                    for sc in sc_list:
+                        if not _is_write_target_allowed(
+                            sc, base_c, allowed_norm_keys, allowed_resolved_keys,
+                            allow_os_temp, wsl_distribution, from_shell=False,
+                        ):
+                            return "内联 Python 子进程指定项目外工作目录 (cwd)", sc, snippet
+                        rc = _ast_resolve_cwd(sc, base_c)
+                        if rc not in eff_sub_cwds:
+                            eff_sub_cwds.append(rc)
+            cmd_text: Optional[str] = None
+            if isinstance(cmd_expr, (ast.List, ast.Tuple)):
+                if _is_safe_readonly_git_argv(
+                    cmd_expr.elts, const_env, aliases, allow_os_temp, base_cwd=cur_cwds[0], shadowed=shadowed
+                ):
+                    continue
+                parts_cmd: List[str] = []
+                ok_parts = True
+                for elt in cmd_expr.elts:
+                    sv = _eval_simple_static_str(
+                        elt, const_env, aliases=aliases, static_containers=static_containers,
+                        allow_os_temp=allow_os_temp, base_cwd=cur_cwds[0], shadowed=shadowed,
+                    )
+                    if sv is None:
+                        ok_parts = False
+                        break
+                    parts_cmd.append(shlex.quote(sv))
+                if ok_parts and parts_cmd:
+                    cmd_text = " ".join(parts_cmd)
+            else:
+                cmd_text = _eval_simple_static_str(
+                    cmd_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                    base_cwd=cur_cwds[0], shadowed=shadowed,
+                )
+            if cmd_text is None:
+                if not allow_dynamic_unresolved:
+                    return f"内联 Python 动态子进程调用 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
+            else:
+                if _dispatch_gate_enabled() and any(_is_bare_headless_cli(t) for t in _dispatch_commands(cmd_text)):
+                    return f"内联 Python 子进程裸调无头客户端 ({qname})", "<BARE_HEADLESS_CLI>", snippet
+                for eff_c in eff_sub_cwds:
+                    sub_hit = _detect_command_external_mutation(
+                        cmd_text, eff_c, allowed_norm_keys, allowed_resolved_keys,
+                        allow_os_temp, depth + 1, wsl_distribution,
+                        allow_dynamic_unresolved=allow_dynamic_unresolved,
+                    )
+                    if sub_hit:
+                        return sub_hit
+            continue
+
+        # Path 实例方法：.open(..., 'w') / .write_text / .write_bytes / .unlink / .mkdir / .chmod / .rename / .replace
+        if isinstance(node.func, ast.Attribute):
+            recv = node.func.value
+            is_known_non_fs_open_mod = (
+                isinstance(recv, ast.Name)
+                and recv.id not in shadowed
+                and aliases.get(recv.id) in ("PIL.Image", "Image", "webbrowser", "urllib", "urllib.request")
+            ) or qname in ("PIL.Image.open", "webbrowser.open", "urllib.request.urlopen")
+            if attr == "open" and not is_known_non_fs_open_mod:
+                if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                    if not allow_dynamic_unresolved:
+                        return "Python Path.open 解包参数无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
+                    continue
+                mode_expr = _ast_arg_by_pos_or_kw(node, 0, ("mode",))
+                if mode_expr is not None:
+                    mode_str = _eval_simple_static_str(
+                        mode_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                        base_cwd=cur_cwds[0], shadowed=shadowed,
+                    )
+                    if mode_str is None:
+                        if not allow_dynamic_unresolved:
+                            return "Python Path.open 模式无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                    elif _PY_OPEN_MODE_VALID_RE.fullmatch(mode_str) and _PY_OPEN_WRITE_RE.search(mode_str):
+                        hit = _check_write_expr("Python 写入/修改文件 (Path.open)", recv, node, shadowed)
+                        if hit:
+                            return hit
+                continue
+            if attr in _PY_PATH_WRITE_METHODS:
+                is_arg_target = attr in (
+                    "extractall", "savefig", "to_csv", "to_parquet", "to_excel", "to_feather", "to_pickle",
+                )
+                target_expr = _ast_arg_by_pos_or_kw(
+                    node, 0, ("path", "fname", "path_or_buf", "excel_writer", "buf")
+                ) if is_arg_target else recv
+                if (
+                    attr in _PY_INMEM_NONE_EXPORT_METHODS
+                    and not any(isinstance(a, ast.Starred) for a in node.args)
+                    and not any(k.arg is None for k in node.keywords)
+                    and (target_expr is None or (isinstance(target_expr, ast.Constant) and target_expr.value is None))
+                ):
+                    continue
+                if attr == "extractall" and target_expr is None:
+                    target_expr = ast.Constant(value=".")
+                hit = _check_write_expr(f"Python 文件写删 (.{attr})", target_expr, node, shadowed)
+                if hit:
+                    return hit
+                continue
+            is_path_rename_or_replace = (
+                attr in ("rename", "replace")
+                and not _is_obviously_string_expr(recv)
+                and (
+                    len(node.args) + len(node.keywords) <= 1
+                    or any(k.arg in ("target", None) for k in node.keywords)
+                    or any(isinstance(a, ast.Starred) for a in node.args)
+                )
+            )
+            if is_path_rename_or_replace:
+                dst_expr = _ast_arg_by_pos_or_kw(node, 0, ("target",))
+                for ep, lbl in ((recv, f"Python 移动或替换源路径 (.{attr})"), (dst_expr, f"Python 移动或替换目标路径 (.{attr})")):
+                    hit = _check_write_expr(lbl, ep, node, shadowed)
+                    if hit:
+                        return hit
+                continue
+
+    if has_raw_nul:
+        return "内联 Python 含空字节无法静态确证安全", "<NUL_BYTE>", _compact_snippet(py_code.replace("\x00", "\\x00"))
+    return None
+
+
+def _extract_static_dict(
+    node: Optional[ast.AST],
+    const_env: Dict[str, Any],
+    *,
+    static_containers: Optional[Dict[str, ast.AST]] = None,
+    aliases: Optional[Dict[str, str]] = None,
+    allow_os_temp: bool,
+    base_cwd: Optional[str] = None,
+    shadowed: frozenset[str] = frozenset(),
+    depth: int = 0,
+) -> Optional[Dict[str, Any]]:
+    if node is None or depth > 8:
+        return None
+    containers = static_containers or {}
+    if isinstance(node, ast.Name):
+        if node.id in shadowed or node.id not in containers:
+            return None
+        return _extract_static_dict(
+            containers[node.id], const_env, static_containers=containers,
+            aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd,
+            shadowed=shadowed, depth=depth + 1,
+        )
+    if not isinstance(node, ast.Dict):
+        return None
+    out: Dict[str, Any] = {}
+    # 若同一个字典字面量重复出现同名键且存在越界候选，保留列表以便全部校验不漏放
+    multi_str_keys: Dict[str, List[str]] = {}
+    for k, v in zip(node.keys, node.values):
+        if k is None:
+            sub_d = _extract_static_dict(
+                v, const_env, static_containers=containers,
+                aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd,
+                shadowed=shadowed, depth=depth + 1,
+            )
+            if sub_d is None:
+                return None
+            out.update(sub_d)
+            continue
+        ks = _eval_simple_static_str(
+            k, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+        )
+        if ks is None:
+            return None
+        if isinstance(v, ast.Constant) and (isinstance(v.value, (bool, int, float)) or v.value is None) and not isinstance(v.value, str):
+            val_parsed: Any = v.value
+        else:
+            vs = _eval_simple_static_str(
+                v, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+            )
+            if vs is not None:
+                val_parsed = vs
+            elif isinstance(v, ast.Dict) or (isinstance(v, ast.Name) and v.id not in shadowed and isinstance(containers.get(v.id), ast.Dict)):
+                sub_v = _extract_static_dict(
+                    v, const_env, static_containers=containers,
+                    aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd,
+                    shadowed=shadowed, depth=depth + 1,
+                )
+                val_parsed = sub_v if sub_v is not None else _UNCLOSED_INLINE_PY_SENTINEL
+            elif isinstance(v, (ast.List, ast.Tuple)):
+                items = []
+                for elt in v.elts:
+                    es = _eval_simple_static_str(
+                        elt, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+                    )
+                    if es is None:
+                        return None
+                    items.append(es)
+                val_parsed = items
+            else:
+                val_parsed = _UNCLOSED_INLINE_PY_SENTINEL
+        if ks in out and isinstance(out[ks], str) and isinstance(val_parsed, str):
+            multi_str_keys.setdefault(ks, [out[ks]]).append(val_parsed)
+        out[ks] = val_parsed
+    for mk, mvals in multi_str_keys.items():
+        # Python 字典后写的键生效：out[mk] 已是最后一项；保留最终生效语义
+        out[mk] = mvals[-1]
+    return out
+
+
+def _flatten_workflow_call_args(
+    call: ast.Call,
+    const_env: Dict[str, Any],
+    static_containers: Dict[str, ast.AST],
+    aliases: Dict[str, str],
+    allow_os_temp: bool,
+    base_cwd: Optional[str],
+    shadowed: frozenset[str],
+) -> Optional[Tuple[List[Any], Dict[str, Any]]]:
+    """展开字面量/顶层常量 *(...) 与 **{...}；若含未知动态解包则返回 None。"""
+    pos_vals: List[Any] = []
+    for a in call.args:
+        if isinstance(a, ast.Starred):
+            seq_node = a.value
+            if isinstance(seq_node, ast.Name) and seq_node.id not in shadowed:
+                seq_node = static_containers.get(seq_node.id, seq_node)
+            if not isinstance(seq_node, (ast.Tuple, ast.List)) or any(isinstance(e, ast.Starred) for e in seq_node.elts):
+                return None
+            pos_vals.extend(seq_node.elts)
+        else:
+            pos_vals.append(a)
+    kw_map: Dict[str, Any] = {}
+    for kw in call.keywords:
+        if kw.arg is None:
+            unpacked = _extract_static_dict(
+                kw.value, const_env, static_containers=static_containers,
+                aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed,
+            )
+            if unpacked is None:
+                return None
+            for uk, uv in unpacked.items():
+                kw_map[uk] = uv
+        else:
+            kw_map[kw.arg] = kw.value
+    return pos_vals, kw_map
+
+
+def _coerce_workflow_arg_str(
+    val: Any,
+    const_env: Dict[str, Any],
+    aliases: Dict[str, str],
+    allow_os_temp: bool,
+    base_cwd: Optional[str],
+    shadowed: frozenset[str],
+) -> Optional[str]:
+    if isinstance(val, str):
+        return None if val == _UNCLOSED_INLINE_PY_SENTINEL else val
+    if isinstance(val, ast.AST):
+        return _eval_simple_static_str(
+            val, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+        )
+    return None
+
+
+def _coerce_workflow_arg_dict(
+    val: Any,
+    const_env: Dict[str, Any],
+    static_containers: Dict[str, ast.AST],
+    aliases: Dict[str, str],
+    allow_os_temp: bool,
+    base_cwd: Optional[str],
+    shadowed: frozenset[str],
+) -> Optional[Dict[str, Any]]:
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, ast.AST):
+        return _extract_static_dict(
+            val, const_env, static_containers=static_containers,
+            aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed,
+        )
+    return None
+
+
 def _scan_workflow_python_code(
     py_code: str,
     base_cwd: Optional[str],
-    allowed_norm_keys: List[str],
+    allowed_norm_keys: List[str] | _BoundaryRoots,
     allowed_resolved_keys: List[str],
     allow_os_temp: bool,
     depth: int = 0,
 ) -> Optional[Tuple[str, str, str]]:
-    """审查 run_workflow 动态工作流脚本中的直接 Python 越界写入及 call_tool / agent 越界调用"""
+    """审查 run_workflow 动态工作流脚本中的直接 Python 越界写入及 call_tool / agent 越界调用。"""
     try:
         tree = ast.parse(py_code)
     except (SyntaxError, ValueError, RecursionError):
@@ -3910,144 +3452,176 @@ def _scan_workflow_python_code(
     )
     if direct_hit:
         return direct_hit
+    if not isinstance(tree, ast.Module):
+        return None
 
-    _WF_CALL_TOOL_TOKEN = "__wf_builtin_call_tool__"
-    _WF_AGENT_TOKEN = "__wf_builtin_agent__"
-    bindings = {
-        _AST_CWD: frozenset((base_cwd or "",)),
-        "call_tool": frozenset((_WF_CALL_TOOL_TOKEN,)),
-        "agent": frozenset((_WF_AGENT_TOKEN,)),
-    }
+    const_env, aliases, static_containers, wf_star = _collect_top_level_const_env(
+        tree, allow_os_temp=allow_os_temp, base_cwd=base_cwd
+    )
+    if wf_star:
+        return "动态工作流含通配星号导入无法静态核验", "<DYNAMIC_UNRESOLVED>", _compact_snippet(py_code)
 
-    def _bad(target) -> bool:
-        return _ast_bad_target(target, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp)
+    wf_cwds: List[Optional[str]] = [base_cwd]
+    for node, shadowed, branched in _iter_active_calls_with_shadow(tree):
+        qname_wf = _resolve_qualname_with_aliases(node.func, aliases, shadowed=shadowed)
+        if qname_wf in ("os.chdir", "posix.chdir", "nt.chdir", "chdir"):
+            t_expr = _ast_arg_by_pos_or_kw(node, 0, ("path",))
+            c_s = _eval_simple_static_str(
+                t_expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
+                base_cwd=wf_cwds[0], shadowed=shadowed,
+            )
+            if c_s is not None:
+                rc = _ast_resolve_cwd(str(c_s), wf_cwds[0])
+                if branched:
+                    if rc not in wf_cwds and len(wf_cwds) < 4:
+                        wf_cwds.append(rc)
+                else:
+                    wf_cwds = [rc]
+            continue
 
-    try:
-        for node, bindings in _iter_ast_calls_in_order(tree, bindings):
-            fn = node.func
-            fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if isinstance(fn, ast.Name) and fn.id in bindings:
-                bound_vals = bindings.get(fn.id, frozenset())
-                if _WF_CALL_TOOL_TOKEN in bound_vals:
-                    fn_name = "call_tool"
-                elif _WF_AGENT_TOKEN in bound_vals:
-                    fn_name = "agent"
-            snippet = _compact_snippet(ast.get_source_segment(py_code, node) or "workflow call")
-            chdir_hit = _track_ast_chdir(node, bindings, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, snippet)
-            if chdir_hit:
-                return chdir_hit
+        fn = node.func
+        fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        if isinstance(fn, ast.Name) and fn.id not in shadowed and fn.id in aliases:
+            fn_name = aliases[fn.id].rsplit(".", 1)[-1]
+        snippet = _compact_snippet(ast.get_source_segment(py_code, node) or "workflow call")
 
-            if fn_name == "call_tool":
-                tool_arguments = _ast_workflow_tool_arguments(node, bindings)
-                if tool_arguments is None:
-                    if _AST_DEFINITION in bindings:
-                        continue
-                    return "动态工作流 call_tool 解包参数无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
-                for raw_name, param_values in ((name, params) for names, params in tool_arguments for name in names):
-                    if not isinstance(raw_name, str):
-                        if _AST_DEFINITION in bindings:
-                            continue
-                        return "动态工作流 call_tool 工具名无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
-                    tname = handoff_gate.AGY_TOOL_ALIASES.get(raw_name, raw_name)
-                    if tname not in (*FILE_MUTATION_TOOLS, "apply_patch", "run_command", "run_workflow", "manage_task"):
-                        continue
-                    for params in param_values:
-                        if not isinstance(params, _AstDict) or params.uncertain:
-                            if _AST_DEFINITION in bindings:
-                                continue
-                            return f"动态工作流 call_tool({raw_name}) 参数无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
-                        fields = params.fields
-                        if tname in FILE_MUTATION_TOOLS:
-                            targets = _ast_dict_field(fields, FILE_PATH_KEYS)
-                            if _bad(targets):
-                                return f"动态工作流 call_tool({raw_name}) 修改项目外或动态路径", _format_ast_candidates(targets), snippet
-                            continue
-                        if tname == "apply_patch":
-                            patches = _ast_dict_field(fields, ("patch", "patch_text", "input", "command", "cmd"))
-                            for pval in patches:
-                                if not isinstance(pval, str):
-                                    if _AST_DEFINITION in bindings:
-                                        continue
-                                    return "动态工作流 call_tool(apply_patch) 补丁内容无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
-                                patch_hits = _patch_boundary_hits(
-                                    pval, f"call_tool({raw_name})", base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp
-                                )
-                                if patch_hits:
-                                    phit = patch_hits[0]
-                                    if len(patch_hits) > 1:
-                                        return "动态工作流补丁包含多个项目外目标", phit[1], phit[2]
-                                    return f"动态工作流 {phit[0]}", phit[1], phit[2]
-                            continue
-                        if tname == "manage_task":
-                            actions = _ast_dict_field(fields, ("Action", "action"))
-                            if any(not isinstance(action, str) for action in actions):
-                                return "动态工作流 manage_task 动作无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
-                            if not any(action.strip().lower() == "send_input" for action in actions):
-                                continue
-                        cwds = _ast_dict_field(fields, ("Cwd", "cwd"), bindings.get(_AST_CWD, base_cwd or ""))
-                        if _bad(cwds):
-                            return f"动态工作流 call_tool({raw_name}) 指定项目外或动态 Cwd", _format_ast_candidates(cwds), snippet
-                        resolved_cwds = _ast_product(
-                            [_ast_values(bindings.get(_AST_CWD, base_cwd or "")), cwds],
-                            lambda parts: _ast_resolve_cwd(parts[1], parts[0]),
-                            budget=bindings.get(_AST_BUDGET) if isinstance(bindings.get(_AST_BUDGET), _AstBudget) else None,
+        if fn_name == "call_tool":
+            flat = _flatten_workflow_call_args(
+                node, const_env, static_containers, aliases, allow_os_temp, wf_cwds[0], shadowed
+            )
+            if flat is None:
+                return "动态工作流 call_tool 解包参数无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
+            pos_vals, kw_map = flat
+            name_item = pos_vals[0] if len(pos_vals) >= 1 else next(
+                (kw_map[k] for k in ("name", "tool_name", "ToolName") if k in kw_map), None
+            )
+            raw_name = _coerce_workflow_arg_str(name_item, const_env, aliases, allow_os_temp, wf_cwds[0], shadowed)
+            if not raw_name:
+                return "动态工作流 call_tool 工具名无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+            tname = handoff_gate.AGY_TOOL_ALIASES.get(raw_name, raw_name)
+            args_item = pos_vals[1] if len(pos_vals) >= 2 else next(
+                (kw_map[k] for k in ("args", "Arguments", "arguments") if k in kw_map), None
+            )
+            if args_item is not None:
+                fields = _coerce_workflow_arg_dict(
+                    args_item, const_env, static_containers, aliases, allow_os_temp, wf_cwds[0], shadowed
+                )
+            else:
+                extra_keys = [k for k in kw_map if k not in ("name", "tool_name", "ToolName")]
+                fields = {}
+                for ek in extra_keys:
+                    ev = kw_map[ek]
+                    if isinstance(ev, (str, int, float, bool, list)) or ev is None:
+                        fields[ek] = ev
+                    elif isinstance(ev, ast.AST):
+                        sub_d = _extract_static_dict(
+                            ast.Dict(keys=[ast.Constant(value=ek)], values=[ev]),
+                            const_env, static_containers=static_containers,
+                            aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=wf_cwds[0], shadowed=shadowed,
                         )
-                        for cwd in resolved_cwds:
-                            if not isinstance(cwd, str):
-                                if _AST_DEFINITION in bindings:
-                                    continue
-                                return "动态工作流工作目录无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
-                            if tname in ("run_command", "manage_task"):
-                                keys = ("Input", "input") if tname == "manage_task" else ("CommandLine", "command_line", "command")
-                                commands = _ast_dict_field(fields, keys)
-                                for command in commands:
-                                    if not isinstance(command, str):
-                                        return f"动态工作流 {tname} 命令无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
-                                    if _dispatch_gate_enabled() and any(_is_bare_headless_cli(tokens) for tokens in _dispatch_commands(command)):
-                                        return f"动态工作流 {tname} 裸调无头客户端", "<BARE_HEADLESS_CLI>", snippet
-                                    hit = _detect_command_external_mutation(
-                                        command, cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth=depth + 1
-                                    )
-                                    if hit:
-                                        return f"动态工作流 call_tool({tname}): {hit[0]}", hit[1], hit[2]
-                            else:
-                                if depth >= 3:
-                                    return "动态工作流嵌套超出静态审查上限", "<DYNAMIC_UNRESOLVED>", snippet
-                                for keys, is_path in ((("Script", "script"), False), (("ScriptPath", "scriptPath", "script_path"), True)):
-                                    scripts = _ast_dict_field(fields, keys, "")
-                                    for script in scripts:
-                                        if not isinstance(script, str):
-                                            return "嵌套动态工作流脚本无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
-                                        hit = _detect_workflow_external_mutation(
-                                            {"Cwd": cwd, "ScriptPath" if is_path else "Script": script}, cwd, cwd, [],
-                                            allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth + 1,
-                                        ) if script else None
-                                        if hit:
-                                            return hit
-                                if not any(key in fields for key in ("Script", "script", "ScriptPath", "scriptPath", "script_path")):
-                                    return "嵌套动态工作流缺少可核验脚本", "<DYNAMIC_UNRESOLVED>", snippet
+                        if sub_d is None:
+                            fields = None
+                            break
+                        fields[ek] = sub_d[ek]
+                    else:
+                        fields[ek] = _UNCLOSED_INLINE_PY_SENTINEL
+            if tname not in (*FILE_MUTATION_TOOLS, "apply_patch", "run_command", "run_workflow", "manage_task"):
+                continue
+            if fields is None:
+                return f"动态工作流 call_tool({raw_name}) 参数无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
+            if tname in FILE_MUTATION_TOOLS:
+                tgt = next((fields[k] for k in FILE_PATH_KEYS if k in fields), None)
+                if not isinstance(tgt, str) or tgt == _UNCLOSED_INLINE_PY_SENTINEL:
+                    return f"动态工作流 call_tool({raw_name}) 路径无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                if any(
+                    not _is_write_target_allowed(tgt, wc, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, from_shell=False)
+                    for wc in wf_cwds
+                ):
+                    return f"动态工作流 call_tool({raw_name}) 修改项目外路径", tgt, snippet
+                continue
+            if tname == "apply_patch":
+                pval = next((fields[k] for k in ("patch", "patch_text", "input", "command", "cmd") if k in fields), None)
+                if not isinstance(pval, str) or pval == _UNCLOSED_INLINE_PY_SENTINEL:
+                    return "动态工作流 call_tool(apply_patch) 补丁内容无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
+                for wc in wf_cwds:
+                    patch_hits = _patch_boundary_hits(
+                        pval, f"call_tool({raw_name})", wc, allowed_norm_keys, allowed_resolved_keys, allow_os_temp
+                    )
+                    if patch_hits:
+                        phit = patch_hits[0]
+                        if len(patch_hits) > 1:
+                            return "动态工作流补丁包含多个项目外目标", phit[1], phit[2]
+                        return f"动态工作流 {phit[0]}", phit[1], phit[2]
+                continue
+            if tname == "manage_task":
+                act = next((fields[k] for k in ("Action", "action") if k in fields), None)
+                if not isinstance(act, str) or act == _UNCLOSED_INLINE_PY_SENTINEL:
+                    return "动态工作流 manage_task 动作无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                if act.strip().lower() != "send_input":
+                    continue
+            wf_cwd_raw = next((fields[k] for k in ("Cwd", "cwd") if k in fields), None)
+            eff_wf_cwds = [wc or "" for wc in wf_cwds]
+            if wf_cwd_raw is not None:
+                if not isinstance(wf_cwd_raw, str) or wf_cwd_raw == _UNCLOSED_INLINE_PY_SENTINEL:
+                    return f"动态工作流 call_tool({raw_name}) 指定动态 Cwd", "<DYNAMIC_UNRESOLVED>", snippet
+                eff_wf_cwds = []
+                for wc in wf_cwds:
+                    if not _is_write_target_allowed(wf_cwd_raw, wc, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, from_shell=False):
+                        return f"动态工作流 call_tool({raw_name}) 指定项目外 Cwd", wf_cwd_raw, snippet
+                    rc = _ast_resolve_cwd(wf_cwd_raw, wc or "")
+                    if rc not in eff_wf_cwds:
+                        eff_wf_cwds.append(rc)
+            if tname in ("run_command", "manage_task"):
+                keys = ("Input", "input") if tname == "manage_task" else ("CommandLine", "command_line", "command")
+                cmd_val = next((fields[k] for k in keys if k in fields), None)
+                if not isinstance(cmd_val, str) or cmd_val == _UNCLOSED_INLINE_PY_SENTINEL:
+                    return f"动态工作流 {tname} 命令无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                if _dispatch_gate_enabled() and any(_is_bare_headless_cli(tokens) for tokens in _dispatch_commands(cmd_val)):
+                    return f"动态工作流 {tname} 裸调无头客户端", "<BARE_HEADLESS_CLI>", snippet
+                for ewc in eff_wf_cwds:
+                    hit = _detect_command_external_mutation(
+                        cmd_val, ewc, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth=depth + 1
+                    )
+                    if hit:
+                        return f"动态工作流 call_tool({tname}): {hit[0]}", hit[1], hit[2]
+            elif tname == "run_workflow":
+                if depth >= 3:
+                    return "动态工作流嵌套超出静态审查上限", "<DYNAMIC_UNRESOLVED>", snippet
+                nested_script = next((fields[k] for k in ("Script", "script") if k in fields), None)
+                nested_sp = next((fields[k] for k in ("ScriptPath", "scriptPath", "script_path") if k in fields), None)
+                if nested_script is None and nested_sp is None:
+                    return "嵌套动态工作流缺少可核验脚本", "<DYNAMIC_UNRESOLVED>", snippet
+                for val_s, is_p in ((nested_script, False), (nested_sp, True)):
+                    if val_s is None:
+                        continue
+                    if not isinstance(val_s, str) or val_s == _UNCLOSED_INLINE_PY_SENTINEL:
+                        return "嵌套动态工作流脚本无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
+                    for ewc in eff_wf_cwds:
+                        hit = _detect_workflow_external_mutation(
+                            {"Cwd": ewc, "ScriptPath" if is_p else "Script": val_s},
+                            ewc, ewc, [], allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth + 1,
+                        )
+                        if hit:
+                            return hit
 
-            elif fn_name == "agent":
-                for kw in node.keywords:
-                    if kw.arg in ("cwd", "Cwd"):
-                        ag_cwd = _eval_ast_path_candidates(kw.value, bindings)
-                        if _bad(ag_cwd):
-                            return "动态工作流 agent() 指定项目外工作目录", _format_ast_candidates(ag_cwd), snippet
-                    elif kw.arg is None:
-                        for params in _eval_ast_path_candidates(kw.value, bindings):
-                            if not isinstance(params, _AstDict) or params.uncertain:
-                                if _AST_DEFINITION in bindings:
-                                    continue
-                                return "动态工作流 agent() 解包参数无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
-                            ag_cwd = _ast_dict_field(params.fields, ("cwd", "Cwd"), frozenset())
-                            if _bad(ag_cwd):
-                                return "动态工作流 agent() 指定项目外工作目录", _format_ast_candidates(ag_cwd), snippet
-    except RecursionError:
-        return "动态工作流语法树嵌套深度超出静态审查上限", "<AST_RECURSION_LIMIT>", _compact_snippet(py_code)
-    except (_AstScanBudgetExceeded, MemoryError):
-        return "动态工作流静态审查超出预算上限", "<AST_BUDGET_LIMIT>", _compact_snippet(py_code)
+        elif fn_name == "agent":
+            flat_ag = _flatten_workflow_call_args(
+                node, const_env, static_containers, aliases, allow_os_temp, wf_cwds[0], shadowed
+            )
+            if flat_ag is None:
+                return "动态工作流 agent() 解包参数无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
+            _, ag_kw_map = flat_ag
+            for k_ag, v_ag in ag_kw_map.items():
+                if k_ag in ("cwd", "Cwd"):
+                    ag_cwd = _coerce_workflow_arg_str(v_ag, const_env, aliases, allow_os_temp, wf_cwds[0], shadowed)
+                    if ag_cwd is None:
+                        return "动态工作流 agent() 指定动态工作目录", "<DYNAMIC_UNRESOLVED>", snippet
+                    if any(
+                        not _is_write_target_allowed(ag_cwd, wc, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, from_shell=False)
+                        for wc in wf_cwds
+                    ):
+                        return "动态工作流 agent() 指定项目外工作目录", ag_cwd, snippet
     return None
-
 
 def _has_link_between(child: Path, root: Path) -> bool:
     try:
@@ -4119,7 +3693,14 @@ def _detect_workflow_external_mutation(
     raw_script_path = str(args.get("ScriptPath") or args.get("scriptPath") or args.get("script_path") or "").strip()
     if raw_script_path:
         try:
+            raw_sp_obj = Path(_expand_host_vars(raw_script_path, base_cwd=base_cwd, from_shell=False))
+            if not raw_sp_obj.is_absolute() and base_cwd:
+                raw_sp_obj = Path(base_cwd) / raw_sp_obj
+            if os.path.lexists(raw_sp_obj) and is_reparse_or_link(raw_sp_obj):
+                return "拒绝通过符号链接或重解析点加载动态工作流脚本 (run_workflow ScriptPath)", raw_script_path, f"ScriptPath={raw_script_path}"
             resolved_sp = resolve_target_path(raw_script_path, base_cwd, workspace_paths)
+            if os.path.lexists(resolved_sp) and is_reparse_or_link(resolved_sp):
+                return "拒绝通过符号链接或重解析点加载动态工作流脚本 (run_workflow ScriptPath)", raw_script_path, f"ScriptPath={raw_script_path}"
             is_file = resolved_sp.is_file()
         except (OSError, ValueError, RuntimeError):
             return "无法定位动态工作流脚本 (run_workflow ScriptPath)", raw_script_path, f"ScriptPath={raw_script_path}"
@@ -4773,6 +4354,13 @@ def _detect_git_option_or_subcmd_mutation(
         act = next((a.lower() for a in rest if a and not a.startswith("-")), "show")
         if act in ("expire", "delete"):
             return f"清理或删除 Git 引用日志 (git reflog {act})", f"reflog {act}", _compact_snippet(clause)
+    if subcmd == "push":
+        if not any(a.lower() in ("-h", "--help", "-n", "--dry-run") for a in rest):
+            return "推送远端仓库分支或标签 (git push)", "<REMOTE_GIT_PUSH>", _compact_snippet(clause)
+    if subcmd == "tag":
+        ro_tag_flags = ("-l", "--list", "-v", "--verify", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged", "-h", "--help")
+        if rest and not any(a.lower() in ro_tag_flags or a.lower().startswith(("--list=", "--contains=", "--points-at=", "--merged=", "--no-merged=")) for a in rest):
+            return "创建、移动或删除 Git 标签 (git tag)", "<GIT_TAG_MUTATION>", _compact_snippet(clause)
     j = 0
     while j < len(rest):
         arg = rest[j]
@@ -5400,6 +4988,23 @@ def _detect_command_external_mutation(
         )
         if shell_script_hit is not None:
             return shell_script_hit
+
+        if head_low == "gh" and len(cmd_tokens) >= 3 and cmd_tokens[1].lower() == "release":
+            gh_act = cmd_tokens[2].lower()
+            if gh_act in ("create", "edit", "delete", "upload", "delete-asset") and not any(
+                t.lower() in ("-h", "--help") for t in cmd_tokens[3:]
+            ):
+                return f"发布或修改远端 GitHub Release (gh release {gh_act})", "<GH_RELEASE_MUTATION>", _compact_snippet(clause)
+
+        if head_low in ("julia", "node", "nodejs", "deno", "bun") and any(
+            t in ("-e", "--eval", "-p", "--print") for t in cmd_tokens[1:]
+        ):
+            if not allow_dynamic_unresolved and re.search(
+                r"\b(?:write|writeFile|writeFileSync|appendFile|appendFileSync|rm|rmSync|rmdir|unlink|unlinkSync|"
+                r"mv|cp|mkdir|mkpath|open|child_process|execSync|spawn|spawnSync)\s*\(",
+                clause,
+            ):
+                return f"内联动态脚本含潜在写操作或子进程调用 ({raw_head})", "<DYNAMIC_UNRESOLVED>", _compact_snippet(clause)
 
         if head_low in _RPC_EXEC_VERBS and _CONVERSATION_DELETE_RPC_RE.search(clause):
             return (
@@ -6475,6 +6080,12 @@ def _screen_dispatch(payload, tool_name, args, command):
                 tail = tokens[names.index("cae_harness.py") + 1:]
                 if _harness_tail_is_help(tail):
                     continue
+                if tail[:1] == ["ack-bill"]:
+                    return (
+                        "deny",
+                        "【user-guard 账单核销边界】带 Stop 门禁的会话禁止模型通过命令行自行调用 `cae_harness.py ack-bill` 绕过完工核对；"
+                        "请在回复正文中如实汇报该批次 `run_id` 与 `<run_id>_bill.md` 的四状态结果由门禁自动核销（`ack-bill` 仅限无钩子端或人工终端执行）。",
+                    ), []
                 task_like = tail[:1] in (["task"], ["followup"])
                 code_task = task_like and ("--kind=code" in tail or any(
                     tail[i:i+2] == ["--kind", "code"] for i in range(len(tail))))
@@ -6572,122 +6183,19 @@ def _screen_dispatch(payload, tool_name, args, command):
 
 
 def _check_dispatch_decision_locked(payload, tool_name, args, sid, state_dir, heavy_tickets) -> Optional[Tuple[str, str]]:
-    """核验依赖会话状态的票据和原生派工权限。"""
-    if not _dispatch_gate_enabled():
-        return None
-    tool_name = _native_tool_name(tool_name)
-    native = _native_dispatch(tool_name, args)
-    if not (native or heavy_tickets):
-        return None
-    if native:
-        # D1 架构解耦：只读原生子代理（含并发多路）、用户显式原生斜杠命令及已获授权的原生子代理会话直接放行；
-        # 仅在代理未经用户显式指令自主发起可写多代理/工作流/swarm 且无已批票据时返回原生 ask 请用户一键确认。
-        if _native_readonly(args) and tool_name not in ("run_workflow", "swarm"):
-            native = False
-        elif _is_explicit_native_command_turn(payload) or _is_native_child_subagent_session(payload):
-            native = False
-    if not (native or heavy_tickets):
+    """核验外部跨端无头 cae_harness 重负载票据（V5 起同端原生多代理与工作流全面免除外置流计数与票据门禁）。"""
+    if not _dispatch_gate_enabled() or not heavy_tickets:
         return None
     if not user_words.valid_session_id(sid):
-        if heavy_tickets:
-            return ("deny", _ticket_required_reason(sid, state_dir))
-        return ("ask", f"【user-guard 同端可写编排确认】当前未检测到用户显式原生命令，是否放行 `{tool_name}`？")
-    # 外部重任务只对无轨迹且未显式启用门禁的离线夹具豁免。
+        return ("deny", _ticket_required_reason(sid, state_dir))
     offline = not (_dispatch_transcript(payload) or os.environ.get("USER_GUARD_ENFORCE_TICKET_GATE") == "1")
-    if offline and not native:
+    if offline:
         return None
-    if native:
-        tickets = user_words.find_session_approved_tickets(sid, state_dir)
-        turn, calls = _native_turn_snapshot(payload)
-        file = state_dir / (sid + "_dispatch_guard.json")
-        state = user_words._read_state_json(file) or {}
-        if not isinstance(state, dict):
-            return ("ask", f"【user-guard 同端可写编排确认】当前未检测到用户显式原生命令，是否放行 `{tool_name}`？")
-        if state.get("turn") != turn:
-            state = {"turn": turn, "count": 0, "calls": [], "channel_counts": {}}
-        raw_cc = state.get("channel_counts")
-        if (
-            type(state.get("count")) is not int
-            or state["count"] < 0
-            or not isinstance(state.get("calls"), list)
-            or (raw_cc is not None and (
-                not isinstance(raw_cc, dict)
-                or any(not isinstance(k, str) or type(v) is not int or v < 0 for k, v in raw_cc.items())
-            ))
-        ):
-            return ("ask", f"【user-guard 同端可写编排确认】当前未检测到用户显式原生命令，是否放行 `{tool_name}`？")
-        tc_obj = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-        identity = str(
-            payload.get("tool_use_id")
-            or payload.get("call_id")
-            or tc_obj.get("id")
-            or tc_obj.get("call_id")
-            or tc_obj.get("toolCallId")
-            or ""
-        )
-        calls = [call for call in calls if not call.get("denied")]
-        if identity:
-            calls = [call for call in calls if call["call_id"] != identity]
-        weight = _native_call_stream_weight(tool_name, args)
-        duplicate = bool(identity and identity in state.get("calls", []))
-        channel = _native_channel(tool_name)
-        channel_counts = state.get("channel_counts", {})
-        settled_calls = [call for call in calls if not call.get("pending")]
-        pending_calls = [call for call in calls if call.get("pending")]
-        incoming_in_pending = any(call["name"] == tool_name and not call["call_id"] for call in pending_calls)
-        if incoming_in_pending:
-            settled_count = sum(_native_call_stream_weight(call["name"], call.get("args")) for call in settled_calls)
-            pending_count = sum(_native_call_stream_weight(call["name"], call.get("args")) for call in pending_calls)
-            settled_ch = sum(
-                _native_call_stream_weight(call["name"], call.get("args"))
-                for call in settled_calls
-                if _native_channel(call["name"]) == channel
-            )
-            pending_ch = sum(
-                _native_call_stream_weight(call["name"], call.get("args"))
-                for call in pending_calls
-                if _native_channel(call["name"]) == channel
-            )
-            prior = max(state["count"], settled_count)
-            admitted_count = prior if duplicate else prior + weight
-            projected_count = max(admitted_count, settled_count + pending_count)
-            channel_prior = max(channel_counts.get(channel, 0), settled_ch)
-            admitted_channel_count = channel_prior if duplicate else channel_prior + weight
-            projected_channel_count = max(admitted_channel_count, settled_ch + pending_ch)
-        else:
-            prior_transcript_count = sum(_native_call_stream_weight(call["name"], call.get("args")) for call in calls)
-            prior = max(state["count"], prior_transcript_count)
-            admitted_count = prior if duplicate else prior + weight
-            projected_count = admitted_count
-            channel_transcript_prior = sum(
-                _native_call_stream_weight(call["name"], call.get("args"))
-                for call in calls
-                if _native_channel(call["name"]) == channel
-            )
-            channel_prior = max(channel_counts.get(channel, 0), channel_transcript_prior)
-            admitted_channel_count = channel_prior if duplicate else channel_prior + weight
-            projected_channel_count = admitted_channel_count
-        capacity = max((sum(isinstance(row, dict) and row.get("channel") == channel
-                            for row in ticket.get("streams", [])) for ticket in tickets), default=0)
-        heavy = tool_name in ("run_workflow", "swarm") or not _native_readonly(args) or projected_count >= _heavy_min_streams()
-        if heavy and projected_channel_count > capacity:
-            return (
-                "ask",
-                f"【user-guard 同端可写编排确认】代理自主请求启动 `{tool_name}`（未检测到用户显式原生斜杠命令或有效票据）。"
-                "请确认是否放行本次同端执行（项目外文件写边界仍全程生效；跨客户端重负载请改用 `cae_harness.py plan`）。",
-            )
-        if not duplicate:
-            state["count"] = admitted_count
-            state.setdefault("channel_counts", {})[channel] = admitted_channel_count
-            if identity:
-                state.setdefault("calls", []).append(identity)
-            user_words.atomic_write_json(file, state)
     for ticket_id, extra_plan_dirs in heavy_tickets:
         if not ticket_id or not user_words.find_session_approved_tickets(
                 sid, state_dir, ticket_id=ticket_id, channel="cae_harness_headless", extra_plan_dirs=extra_plan_dirs):
             return ("deny", _ticket_required_reason(sid, state_dir, extra_plan_dirs=extra_plan_dirs))
     return None
-
 
 def _ticket_required_reason(sid, state_dir=None, extra_plan_dirs=()):
     harness_script = _resolve_cae_harness_script(HOOKS_DIR)
@@ -6723,16 +6231,16 @@ def _boundary_lease_scope_key(
     """仅对全局同步安装或已存在的非系统外部业务目录内的常规文件编辑生成同会话租约键；新建外部永久目录、删除/移动与系统路径永不自动续租。"""
     if "执行全局配置同步安装" in action_desc:
         return "installer_global_sync"
-    if not ext_target or ext_target.startswith("<"):
+    if not ext_target or ext_target.startswith("<") or _extract_remote_unc_from_str(ext_target) is not None:
         return None
     non_lease_keywords = (
         "删除", "移动", "重命名", "Delete File", "Move to", "worktree",
-        "未解析", "动态", "超出", "编码命令", "创建链接", "Shell ", "创建或写入文件/目录",
+        "未解析", "动态", "超出", "编码命令", "创建链接", "Shell ", "创建或写入文件/目录", "UNC",
     )
     if any(kw in action_desc for kw in non_lease_keywords):
         return None
     expanded = _host_path_string(ext_target, base_dir=base_cwd, from_shell=False)
-    if not expanded or _has_unexpanded_dynamic_var(expanded):
+    if not expanded or _has_unexpanded_dynamic_var(expanded) or _extract_remote_unc_from_str(expanded) is not None:
         return None
     cand = Path(expanded)
     if not cand.is_absolute():
@@ -7321,6 +6829,18 @@ def _check_tool_boundary(tool_name, display_tool, args, raw_input, command, boun
             base_cwd, boundary_payload.get("workspacePaths") or [], allowed, resolved, allow_temp,
         )
         return [hit] if hit else [], summary
+    elif tool_name in _SUBAGENT_DELEGATION_TOOLS:
+        for cwd_key in ("cwd", "Cwd", "working_directory", "workdir", "WorkingDirectory"):
+            sub_cwd = str(args.get(cwd_key) or "").strip()
+            if sub_cwd and not _is_write_target_allowed(sub_cwd, base_cwd, allowed, resolved, allow_temp, from_shell=False):
+                return [(f"在项目目录外指定子代理工作目录 ({tool_name} {cwd_key})", sub_cwd, f"{cwd_key}={sub_cwd}")], summary
+        ws_val = str(args.get("workspace") or args.get("Workspace") or "").strip()
+        if ws_val and ws_val.lower() not in ("inherit", "branch", "share", "") and (
+            "/" in ws_val or "\\" in ws_val or ":" in ws_val or ws_val.startswith((".", "~"))
+        ):
+            if not _is_write_target_allowed(ws_val, base_cwd, allowed, resolved, allow_temp, from_shell=False):
+                return [(f"在项目目录外指定子代理工作区路径 ({tool_name} Workspace)", ws_val, f"Workspace={ws_val}")], summary
+        return [], summary
     elif command:
         msys = native and os.name == "nt" and tool_name in ("Bash", "bash")
         hit = _detect_command_external_mutation(
@@ -8030,6 +7550,263 @@ def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, ra
     return result
 
 
+
+def _extract_tool_candidate_paths(tool_name: str, args: Dict[str, Any], raw_input: Any, command: str) -> List[str]:
+    cands: List[str] = []
+    for key in (*_SEARCH_PATH_KEYS, "Cwd", "cwd", "workdir", "working_directory", "WorkingDirectory", "ScriptPath", "scriptPath", "script_path"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            cands.append(val.strip())
+    for list_key in ("Paths", "paths", "SearchPaths", "search_paths"):
+        lval = args.get(list_key)
+        if isinstance(lval, list):
+            for item in lval:
+                if isinstance(item, str) and item.strip():
+                    cands.append(item.strip())
+    for pkey in ("patch", "patch_text", "input"):
+        pval = args.get(pkey)
+        if isinstance(pval, str) and "*** " in pval:
+            for _op, raw_p in _APPLY_PATCH_HEADER_RE.findall(pval):
+                if raw_p.strip():
+                    cands.append(raw_p.strip())
+    if isinstance(raw_input, str) and "*** " in raw_input:
+        for _op, raw_p in _APPLY_PATCH_HEADER_RE.findall(raw_input):
+            if raw_p.strip():
+                cands.append(raw_p.strip())
+    if tool_name in _RECURSIVE_OR_DIR_SEARCH_TOOLS and not cands:
+        cands.append(".")
+    return cands
+
+
+def _load_raw_deny_lists(state_dir: Path, sid: str) -> Tuple[Optional[List[str]], Optional[List[str]], Optional[str]]:
+    """读取全局与会话级读写禁区列表；格式非法时返回错误消息（fail-closed）。"""
+    lg = user_words.get_runtime_tunables("loop_guards", HOOKS_DIR)
+    cfg = lg.get("status_guard") if isinstance(lg.get("status_guard"), dict) else {}
+    raw_read = cfg.get("deny_read_paths", [])
+    raw_write = cfg.get("deny_write_paths", [])
+    if not isinstance(raw_read, list) or not isinstance(raw_write, list):
+        return None, None, "【user-guard 禁区配置错误】status_guard.deny_read_paths / deny_write_paths 必须为字符串列表（fail-closed 阻断）。"
+    read_list: List[str] = []
+    write_list: List[str] = []
+    for label, src_list, dst_list in (("deny_read_paths", raw_read, read_list), ("deny_write_paths", raw_write, write_list)):
+        for item in src_list:
+            if not isinstance(item, str) or not item.strip():
+                return None, None, f"【user-guard 禁区配置错误】{label} 含非字符串或空白条目（fail-closed 阻断）。"
+            dst_list.append(item.strip())
+    if user_words.valid_session_id(sid):
+        sess_fp = state_dir / f"{sid}_deny_paths.json"
+        if os.path.lexists(sess_fp):
+            if is_reparse_or_link(sess_fp):
+                return None, None, "【user-guard 禁区配置错误】会话禁区配置文件不得为符号链接（fail-closed 阻断）。"
+            doc = user_words._read_state_json(sess_fp)
+            if not isinstance(doc, dict):
+                return None, None, "【user-guard 禁区配置错误】会话禁区配置文件无法解析（fail-closed 阻断）。"
+            for label, key_name, dst_list in (
+                ("session.deny_read_paths", "deny_read_paths", read_list),
+                ("session.deny_write_paths", "deny_write_paths", write_list),
+            ):
+                s_items = doc.get(key_name, [])
+                if not isinstance(s_items, list):
+                    return None, None, f"【user-guard 禁区配置错误】{label} 必须为字符串列表（fail-closed 阻断）。"
+                for item in s_items:
+                    if not isinstance(item, str) or not item.strip():
+                        return None, None, f"【user-guard 禁区配置错误】{label} 含非字符串或空白条目（fail-closed 阻断）。"
+                    dst_list.append(item.strip())
+    return read_list, write_list, None
+
+
+def _compile_deny_entry(entry: str, base_cwd: Optional[str]) -> Tuple[List[str], Optional[re.Pattern[str]]]:
+    """将单条禁区路径或通配前缀（如 \\\\192.168.*）编译为跨平台规范前缀键与可选通配正则。"""
+    if "*" in entry or "?" in entry:
+        norm_pat = entry.replace("\\", "/").strip().lower()
+        if norm_pat.startswith("//?/unc/"):
+            norm_pat = "//" + norm_pat[8:]
+        regex_parts = ["^"]
+        for ch in norm_pat:
+            if ch == "*":
+                regex_parts.append(".*")
+            elif ch == "?":
+                regex_parts.append(".")
+            else:
+                regex_parts.append(re.escape(ch))
+        return [], re.compile("".join(regex_parts), re.IGNORECASE)
+    keys: List[str] = []
+    nk = _normalize_cross_env_lexical(entry, base_cwd, from_shell=False)
+    if nk:
+        keys.append(nk)
+    if _extract_remote_unc_from_str(entry) is None:
+        rp = _resolve_nearest_existing(entry, base_cwd, from_shell=False)
+        if rp is not None:
+            rk = _normalize_cross_env_lexical(str(rp), from_shell=False)
+            if rk and rk not in keys:
+                keys.append(rk)
+    return keys, None
+
+
+def _matches_compiled_deny(
+    raw_target: str,
+    base_cwd: Optional[str],
+    compiled_entries: List[Tuple[str, List[str], Optional[re.Pattern[str]]]],
+    *,
+    block_ancestor_scan: bool = False,
+) -> Optional[str]:
+    cleaned = _unquote_shell_word(raw_target.strip())
+    if not cleaned:
+        return None
+    slash_low = cleaned.replace("\\", "/").lower()
+    if slash_low.startswith("//?/unc/"):
+        slash_low = "//" + slash_low[8:]
+    t_keys: List[str] = []
+    nk = _normalize_cross_env_lexical(cleaned, base_cwd, from_shell=False)
+    if nk:
+        t_keys.append(nk)
+    if _extract_remote_unc_from_str(cleaned) is None:
+        rp = _resolve_nearest_existing(cleaned, base_cwd, from_shell=False)
+        if rp is not None:
+            rk = _normalize_cross_env_lexical(str(rp), from_shell=False)
+            if rk and rk not in t_keys:
+                t_keys.append(rk)
+    for raw_entry, d_keys, d_re in compiled_entries:
+        if d_re is not None:
+            if d_re.search(slash_low) or any(d_re.search(tk) for tk in t_keys):
+                return raw_entry
+            continue
+        for tk in t_keys:
+            for dk in d_keys:
+                if _is_under_norm_key(tk, dk):
+                    return raw_entry
+                if block_ancestor_scan and _is_under_norm_key(dk, tk):
+                    return raw_entry
+    return None
+
+
+def _check_unc_and_deny_paths(
+    tool_name: str,
+    args: Dict[str, Any],
+    raw_input: Any,
+    command: str,
+    context: Tuple[List[str], _BoundaryRoots, List[str], str, Optional[str]],
+    state_dir: Path,
+    sid: str,
+) -> Tuple[Optional[Tuple[str, str]], Optional[Tuple[str, str, str]]]:
+    """
+    前置高危禁区与跨机 UNC 闸门（先于空禁区快通道执行）：
+    返回 (hard_decision, confirmable_boundary_hit)。
+    """
+    projects, roots, _resolved, _display, base_cwd = context
+    cands = _extract_tool_candidate_paths(tool_name, args, raw_input, command)
+    script_text = str(args.get("Script") or args.get("script") or "") if tool_name == "run_workflow" else ""
+
+    # 1) 纯内存跨机网络共享 UNC 检测（永不因 deny_read_paths 为空而跳过！）
+    unc_hits: List[str] = []
+    for c in cands:
+        u = _extract_remote_unc_from_str(c)
+        if u:
+            unc_hits.append(u)
+    for blob in (command, script_text):
+        if blob:
+            u = _extract_remote_unc_from_str(blob)
+            if u:
+                unc_hits.append(u)
+
+    read_list, write_list, cfg_err = _load_raw_deny_lists(state_dir, sid)
+    if cfg_err:
+        return ("deny", cfg_err), None
+
+    # 2) 空禁区零磁盘快通道（跨机 UNC 已在上方纯内存拦截）
+    if not read_list and not write_list:
+        if unc_hits:
+            return None, (f"访问跨机网络共享路径 (UNC: {tool_name})", unc_hits[0], _compact_snippet(command or script_text or unc_hits[0]))
+        return None, None
+
+    compiled_read = [(e, *_compile_deny_entry(e, base_cwd)) for e in read_list]
+    compiled_write = [(e, *_compile_deny_entry(e, base_cwd)) for e in write_list]
+
+    # 3) fail-closed 自锁冲突校验：严禁静默剔除覆盖当前工作区或门禁状态目录的禁读规则
+    must_remain_readable = set(projects) | set(roots.protected_state)
+    for raw_entry, d_keys, d_re in compiled_read:
+        for prot_k in must_remain_readable:
+            if not prot_k:
+                continue
+            if (d_re is not None and d_re.search(prot_k)) or any(_is_under_norm_key(prot_k, dk) for dk in d_keys):
+                return (
+                    "deny",
+                    f"【user-guard 禁区配置自锁阻断】deny_read_paths 条目 `{raw_entry}` 覆盖了当前活跃工作区或门禁状态目录；"
+                    "系统禁止静默剔除用户禁区规则，已按 fail-closed 阻断，请将禁读条目收窄至具体外部禁区目录。",
+                ), None
+
+    # 若命中跨机 UNC 且同时落入显式禁读/禁写表，直接硬阻断（不可确认放行）
+    for u in unc_hits:
+        matched_r = _matches_compiled_deny(u, base_cwd, compiled_read) if compiled_read else None
+        matched_w = _matches_compiled_deny(u, base_cwd, compiled_write) if compiled_write else None
+        if matched_r or matched_w:
+            rule_hit = matched_r or matched_w
+            return ("deny", f"【user-guard 显式禁区硬阻断】跨机共享路径 `{u}` 命中禁区规则 `{rule_hit}`，严禁任何读写访问。"), None
+
+    is_recursive_search = tool_name in _RECURSIVE_OR_DIR_SEARCH_TOOLS
+    is_write_or_mutating_tool = tool_name in (*_NATIVE_WRITE_TOOLS, *FILE_MUTATION_TOOLS, "apply_patch", "run_workflow", *_SUBAGENT_DELEGATION_TOOLS)
+
+    for c in cands:
+        if compiled_read:
+            mr = _matches_compiled_deny(c, base_cwd, compiled_read, block_ancestor_scan=is_recursive_search)
+            if mr:
+                return (
+                    "deny",
+                    f"【user-guard 显式禁读硬阻断】工具 `{tool_name}` 访问或扫描路径 `{c}` 触及禁读区 `{mr}`（含祖先目录递归穿透拦截）。",
+                ), None
+        if compiled_write and is_write_or_mutating_tool:
+            mw = _matches_compiled_deny(c, base_cwd, compiled_write)
+            if mw:
+                return (
+                    "deny",
+                    f"【user-guard 显式禁写硬阻断】工具 `{tool_name}` 目标路径 `{c}` 命中禁写区 `{mw}`，严禁修改。",
+                ), None
+
+    # 扫描 Shell 命令与 run_workflow 内联脚本中的路径词元，防止通过 cat/rg/python -c 穿透禁读或禁写区
+    for blob_label, blob_text in (("命令行", command), ("工作流脚本", script_text)):
+        if not blob_text:
+            continue
+        try:
+            raw_words = shlex.split(blob_text, posix=False)
+        except ValueError:
+            raw_words = blob_text.split()
+        probe_tokens = list(raw_words)
+        for qm in re.finditer(r"""['"]([^'"\r\n]{2,})['"]""", blob_text):
+            probe_tokens.append(qm.group(1))
+        for tok in probe_tokens:
+            clean_tok = tok.strip().strip(";,()[]{}")
+            if clean_tok.startswith("-") and "=" in clean_tok:
+                clean_tok = clean_tok.split("=", 1)[1]
+            clean_tok = _unquote_shell_word(clean_tok)
+            if not clean_tok or clean_tok in ("/", "\\") or clean_tok.startswith("-"):
+                continue
+            looks_path = (
+                "/" in clean_tok or "\\" in clean_tok or ":" in clean_tok
+                or clean_tok.startswith((".", "~", "$", "%"))
+            )
+            if not looks_path:
+                continue
+            expanded_tok = _expand_host_vars(clean_tok, base_cwd=base_cwd)
+            if compiled_read:
+                mr = _matches_compiled_deny(expanded_tok, base_cwd, compiled_read, block_ancestor_scan=True)
+                if mr:
+                    return (
+                        "deny",
+                        f"【user-guard 显式禁读硬阻断】{blob_label}参数 `{clean_tok}` 触及禁读区 `{mr}`，已硬性阻断。",
+                    ), None
+            if compiled_write and handoff_gate._classify_run_command(command) != "readonly_inspect":
+                mw = _matches_compiled_deny(expanded_tok, base_cwd, compiled_write)
+                if mw:
+                    return (
+                        "deny",
+                        f"【user-guard 显式禁写硬阻断】{blob_label}参数 `{clean_tok}` 触及禁写区 `{mw}`，已硬性阻断。",
+                    ), None
+
+    if unc_hits:
+        return None, (f"访问跨机网络共享路径 (UNC: {tool_name})", unc_hits[0], _compact_snippet(command or script_text or unc_hits[0]))
+    return None, None
+
+
 def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir):
     """统一执行静态核验、会话事务和宿主响应转换。"""
     _sync_status_tunables()
@@ -8058,9 +7835,17 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
         if readonly:
             return readonly
 
+    deny_decision, unc_hit = _check_unc_and_deny_paths(
+        tool_name, args, raw_input, command, context, state_dir, sid,
+    )
+    if deny_decision is not None:
+        return respond(*deny_decision)
+
     hits, summary = _check_tool_boundary(
         tool_name, display_tool, args, raw_input, command, boundary_payload, context, native=native,
     )
+    if unc_hit is not None and not hits:
+        hits = [unc_hit]
     if hits or not context[0]:
         policy_dir = roots.human_policy_dir or _normalize_cross_env_lexical(str(_core.human_locks_path().parent))
         if not context[0] or (command and not (client == "codex" or _is_headless_subtask())):

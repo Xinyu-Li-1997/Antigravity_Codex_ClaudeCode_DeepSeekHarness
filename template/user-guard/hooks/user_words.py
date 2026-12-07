@@ -788,7 +788,10 @@ def load_unreported_heavy_completions(session_id, state_dir=None):
     return entries
 
 
-def mark_heavy_completions_reported(session_id, state_dir=None, run_ids=None):
+MAX_PROJECT_ANCHORS_BYTES = 2048
+
+
+def mark_heavy_completions_reported(session_id, state_dir=None, run_ids=None, *, settled_with_warning: bool = False):
     allowed_ids = {str(rid) for rid in run_ids if rid} if run_ids is not None else None
     for path in _heavy_completion_paths(session_id, state_dir):
         if not path.is_file():
@@ -801,12 +804,114 @@ def mark_heavy_completions_reported(session_id, state_dir=None, run_ids=None):
             for entry in rows:
                 if isinstance(entry, dict) and entry.get("reported_to_user") is False:
                     entry_rid = str(entry.get("run_id") or "")
-                    if allowed_ids is not None and entry_rid and entry_rid not in allowed_ids:
+                    if allowed_ids is not None and (not entry_rid or entry_rid not in allowed_ids):
                         continue
                     entry["reported_to_user"] = True
+                    if settled_with_warning:
+                        entry["settled_with_warning"] = True
                     changed = True
             if changed:
                 atomic_write_json(path, rows)
+
+
+def bump_heavy_completion_reprompt(session_id, state_dir=None, run_ids=None) -> Dict[str, int]:
+    """对漏报的外部重负载条目按 run_id 递增持久化 reprompt_count，返回更新后的 {run_id: reprompt_count}。"""
+    allowed_ids = {str(rid) for rid in run_ids if rid} if run_ids is not None else None
+    updated: Dict[str, int] = {}
+    for path in _heavy_completion_paths(session_id, state_dir):
+        if not path.is_file():
+            continue
+        with session_state_lock(path.parent, session_id):
+            rows = _read_state_json(path)
+            if not isinstance(rows, list):
+                continue
+            changed = False
+            for entry in rows:
+                if not isinstance(entry, dict) or entry.get("reported_to_user") is not False:
+                    continue
+                entry_rid = str(entry.get("run_id") or "")
+                if allowed_ids is not None and (not entry_rid or entry_rid not in allowed_ids):
+                    continue
+                prev_cnt = entry.get("reprompt_count")
+                next_cnt = (prev_cnt if isinstance(prev_cnt, int) and not isinstance(prev_cnt, bool) and prev_cnt >= 0 else 0) + 1
+                entry["reprompt_count"] = next_cnt
+                if next_cnt >= 2:
+                    entry["reported_to_user"] = True
+                    entry["settled_with_warning"] = True
+                if entry_rid:
+                    updated[entry_rid] = next_cnt
+                changed = True
+            if changed:
+                atomic_write_json(path, rows)
+    return updated
+
+
+def load_project_anchors_block(
+    workspace_roots: Optional[List[str]] = None,
+    state_dir: Optional[Path] = None,
+    session_id: str = "",
+) -> str:
+    """从课题目录 .cae/project_anchors.md 或会话状态读取置顶三行锚点（≤2048 UTF-8 字节，拒绝符号链接）。"""
+    candidates: List[Path] = []
+    for raw_ws in (workspace_roots or []):
+        if not isinstance(raw_ws, str) or not raw_ws.strip():
+            continue
+        ws_p = Path(raw_ws.strip()).expanduser()
+        if not os.path.lexists(ws_p):
+            continue
+        if _is_reparse_or_link(ws_p):
+            continue
+        cae_dir = ws_p / ".cae"
+        if os.path.lexists(cae_dir):
+            if _is_reparse_or_link(cae_dir):
+                return "【课题顶层三行锚点告警】检测到 `.cae` 目录为符号链接或重解析点，已按安全边界拒绝加载。"
+            anchor_fp = cae_dir / "project_anchors.md"
+            if os.path.lexists(anchor_fp):
+                if _is_reparse_or_link(anchor_fp):
+                    return "【课题顶层三行锚点告警】检测到 `.cae/project_anchors.md` 为符号链接或重解析点，已按安全边界拒绝加载。"
+                candidates.append(anchor_fp)
+                break
+    if not candidates and state_dir is not None and valid_session_id(session_id):
+        base_st = state_dir.parent if state_dir.name == "session-context" else state_dir
+        sess_anchor = base_st / f"{session_id}_project_anchors.md"
+        if os.path.lexists(sess_anchor) and not _is_reparse_or_link(sess_anchor):
+            candidates.append(sess_anchor)
+
+    for fp in candidates:
+        try:
+            if not fp.is_file():
+                continue
+            with fp.open("rb") as f:
+                raw = f.read(MAX_PROJECT_ANCHORS_BYTES + 1)
+        except OSError:
+            continue
+        truncated = len(raw) > MAX_PROJECT_ANCHORS_BYTES
+        body_bytes = raw[:MAX_PROJECT_ANCHORS_BYTES]
+        if truncated:
+            # 退回合法 UTF-8 字符边界
+            while body_bytes and (body_bytes[-1] & 0xC0) == 0x80:
+                body_bytes = body_bytes[:-1]
+            if body_bytes and body_bytes[-1] >= 0xC0:
+                try:
+                    body_bytes[-1:].decode("utf-8")
+                except UnicodeDecodeError:
+                    body_bytes = body_bytes[:-1]
+        try:
+            text = body_bytes.decode("utf-8-sig" if not truncated else "utf-8").strip()
+        except UnicodeDecodeError:
+            return f"【课题顶层三行锚点告警】`{fp}` 非合法 UTF-8 编码，已拒绝注入，请保存为 UTF-8。"
+        if not text:
+            continue
+        trunc_note = (
+            f"\n（提示：锚点文件超出 {MAX_PROJECT_ANCHORS_BYTES} UTF-8 字节上限，尾部已截断；请保持核心数学总纲、已否决路线与现役数据批次三行精简格式。）"
+            if truncated else ""
+        )
+        return (
+            "【课题顶层三行锚点 · 置顶恢复（核心数学总纲、已否决路线与现役数据批次）】\n"
+            f"来源：{fp}\n"
+            f"{text}{trunc_note}"
+        )
+    return ""
 
 
 def _resolve_cross_os_detail_file(detail_file: str, ticket_id: str = "") -> Tuple[str, bool]:
@@ -1790,7 +1895,7 @@ def format_assistant_replies_markdown(
         f"- **Conversation ID**: `{conversation_id}`",
         f"- **压缩窗口**: Step {w_start} -> Step {w_end}{fallback_note}",
         f"- **收录实质回复数**: {len(replies)}",
-        "- **使用方式**: 当用户以“批准 / 同意 / 按你建议 / 继续”等简短指令回复时，按需 `read_file` 本文件核对被批准的完整方案、参数表与选项细节。",
+        "- **使用方式**: 当用户以“批准 / 同意 / 按你建议 / 继续”等简短指令回复时，按需只读查阅本文件核对被批准的完整方案、参数表与选项细节。",
         "- **权威边界**: 本文件仅保存助手历史输出原文，一切规则与最终裁定仍以用户原话归档及最新用户指令（R8）为准。",
         "",
         "---",

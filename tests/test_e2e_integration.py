@@ -1445,7 +1445,7 @@ class TestEndToEndIntegration(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 INSTALLER._sync_codex_global_rules(tpl_rules, codex_dir, dry_run=False)
             synced = codex_agents.read_text(encoding="utf-8")
-            self.assertIn("R3.1. 四端对等协作与原生编排共存", synced)
+            self.assertIn("R3.1. 四端通用底座与大版本单端主力", synced)
             self.assertIn("R3.6. 验收红线与诚实披露", synced)
             migrated_env_tail = (
                 "## 工具与本机运行环境（自定义）\n"

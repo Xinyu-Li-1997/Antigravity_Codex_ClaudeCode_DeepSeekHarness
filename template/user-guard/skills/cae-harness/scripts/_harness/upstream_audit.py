@@ -220,18 +220,23 @@ def audit_svg_geometry(rel_path, raw_text):
              and (abs(px - a0) <= 4 if abs(a0 - a1) < 0.5 else (abs(py - b0) <= 4 if abs(b0 - b1) < 0.5 else True)))
             for j, (_, _, osegs) in enumerate(paths_ordered) if j != idx_p for a0, b0, a1, b1 in osegs
         )
-        if not (on_rect or on_other_path):
-            emit(
-                1, 'svg_disconnected_path',
-                f"({px:.0f},{py:.0f}) d={el.attrib['d'][:60]}",
-                'SVG 路径起点未附着于任何矩形边界或相邻路径（疑似悬空断连）',
-            )
         cls = (el.attrib.get('class') or '').strip()
         has_marker = (
             bool(el.attrib.get('marker-end'))
             or 'marker-end' in (el.attrib.get('style') or '')
             or (cls.startswith('link') and cls != 'link-plain')
         )
+        is_oblique_plot_curve = (
+            not has_marker
+            and not cls.startswith('link')
+            and any(abs(x0 - x1) >= 0.5 and abs(y0 - y1) >= 0.5 for x0, y0, x1, y1 in segs)
+        )
+        if not is_oblique_plot_curve and not (on_rect or on_other_path):
+            emit(
+                1, 'svg_disconnected_path',
+                f"({px:.0f},{py:.0f}) d={el.attrib['d'][:60]}",
+                'SVG 路径起点未附着于任何矩形边界或相邻路径（疑似悬空断连）',
+            )
         if not has_marker:
             continue
         try:

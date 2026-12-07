@@ -322,6 +322,8 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "template/user-guard/skills/cae-harness/fleet_profile.json",
         "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
         "template/user-guard/skills/cae-harness/scripts/cloud_handoff_guard.py",
+        "template/user-guard/skills/cae-harness/scripts/coverage_gate.py",
+        "template/user-guard/skills/cae-harness/scripts/release_gate.py",
         "template/user-guard/skills/cae-writing/SKILL.md",
         "template/user-guard/skills/cae-axioms/SKILL.md",
     ]

@@ -1,7 +1,9 @@
 {
   "schema_version": 1,
-  "profile_id": "fleet-snapshot-v3",
-  "evaluated_at": "2026-12-06",
+  "profile_id": "fleet-snapshot-v5",
+  "evaluated_at": "2026-12-07",
+  "epoch_primary_client": "antigravity",
+  "epoch_primary_policy": "底层纯标准库 CLI 验证器（cae-axioms、coverage_gate、release_gate、check-grounding、cloud_handoff_guard）面向四端与 CI 通用；交互总控、原生多代理编排与正式文稿执笔按大版本低频锚定单一主力端（当前大版本锚定 antigravity 并解绑原生多代理票据与账单拦截），其余三端（codex、claude、dsh）专职按需无头工兵、异构净室盲审与应急热备，仅在大版本升级经 fleet-evolve 评估与用户拍板后切换。",
   "evaluation_policy": {
     "bidirectional_strength_and_defect_audit": true,
     "all_roles_dynamic": true,
@@ -414,6 +416,7 @@
     "handoff_thresholds": {
       "antigravity": {
         "default_mode": "advisory",
+        "advisory_window_ratio": 0.8,
         "default_drain_invocations": 4,
         "default_drain_actions": 8,
         "advisory_cp_threshold": 3,
@@ -472,7 +475,10 @@
         "chunk_sample_mib": 1,
         "max_workflow_script_mib": 1,
         "max_wrapper_depth": 4,
-        "task_no_log_cooldown_sec": 30.0
+        "task_no_log_cooldown_sec": 30.0,
+        "zero_stream_status_poll_limit": 4,
+        "deny_read_paths": [],
+        "deny_write_paths": []
       },
       "lifecycle_log": {
         "max_log_mib": 2,
@@ -500,6 +506,7 @@
       "unlisted_window_fallback_tokens": 120000,
       "default_shard_tokens": 120000,
       "default_timeout_sec": 600,
+      "default_verify_timeout_sec": 300,
       "default_gate_max_rounds": 2,
       "quota_default_cooldown_sec": 3600,
       "quota_max_horizon_days": 45,

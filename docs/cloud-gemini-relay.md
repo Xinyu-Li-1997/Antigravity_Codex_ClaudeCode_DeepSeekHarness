@@ -189,14 +189,14 @@ python -B -X utf8 install.py --export-cloud-skills D:/AgentExports/cloud-skills 
 python -B -X utf8 install.py --export-cloud-skills D:/AgentExports/cloud-skills
 ```
 
-导出器将四份带类型相继式标准签名库、四份既有纯核 Lean 骨架及 `KernelAudit.lean`（共九份）原字节封装为 `.lean.txt`，生成 `lean_sha256_manifest.json`、`EXPORT_MANIFEST.json` 与恢复脚本。云端或本机可运行 `restore_lean_files.py`，也可使用 `restore_text_assets.py <目录> --suffix .lean.txt --manifest <清单>`。恢复过程校验哈希和路径，兼容受支持的云同步占位符，并原子还原 `.lean` 文件。
+导出器同时同步纯标准库离线验证器（含 `cae_harness.py`、`coverage_gate.py`、`release_gate.py` 与 `cloud_handoff_guard.py`），并将四份带类型相继式标准签名库、四份既有纯核 Lean 骨架及 `KernelAudit.lean`（共九份）原字节封装为 `.lean.txt`，生成 `lean_sha256_manifest.json`、`EXPORT_MANIFEST.json` 与恢复脚本。云端或本机可运行 `restore_lean_files.py`，也可使用 `restore_text_assets.py <目录> --suffix .lean.txt --manifest <清单>`。恢复过程校验哈希和路径，兼容受支持的云同步占位符，并原子还原 `.lean` 文件。
 
 输出目录已有的私有第三层档案按大小写不敏感规则保留。重新导出会刷新公理分册及公开的 `layer3-harness-methodology.md`，保留已有的 `layer3-theory-and-benchmarks.md`、`layer3-career-and-assets.md` 等私有材料。
 
 ## 五、云端沙箱执行与批次写回
 
 1. 在云端加载文件处理、云盘读取和相应课题技能，使用 `drive:download_file_content` 获取源码原始字节。记录基准提交及目标范围，避免文本预览转换影响文件内容。
-2. 运行 `read-plan`、`check-grounding --strict --doc-hygiene`、`cross-check` 与 `reconcile`。按需还原 Lean 源码，执行 `axiom_kernel.py check-lean`、`axiom_kernel.py check` 或 `axiom_gate.py check-lean --profile cae` 静态核验及状态机推进。
+2. 运行 `read-plan`、`check-grounding --strict --doc-hygiene`（论文或技术报告改稿另跑 `check-grounding --mode paper` 与 `coverage_gate.py check`）、`cross-check` 与 `reconcile`。长篇学术写作按 `cae-writing` 三工件物理隔离流程推进：先核清数理推导与交付矩阵并脱壳为完整前提事实卡，再在干净上下文整篇执笔。按需还原 Lean 源码，执行 `axiom_kernel.py check-lean`、`axiom_kernel.py check` 或 `axiom_gate.py check-lean --profile cae` 静态核验及状态机推进。
 3. 新核推导图经 `axiom_kernel.py export-faithfulness-packet` 导出无自评保真包，现役状态机案卷经 `axiom_gate.py export-packet` 导出无自评复演包，交由原生 `invoke_subagent` 在独立上下文盲读。压缩恢复后先核对子代理终态，再用 `cloud_handoff_guard.py resume-check --workspace "$PWD"` 盘点任务和案卷。
 4. 获准写回云盘后，将交付文件按仓库相对路径放入批次目录。运行出站预检，将清单生成在批次目录外侧。
 

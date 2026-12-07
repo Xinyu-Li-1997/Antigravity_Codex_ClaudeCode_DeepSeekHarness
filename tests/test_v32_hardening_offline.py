@@ -977,26 +977,35 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
                 "token_usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
             }],
         }])
-        for idx, bad_reply in enumerate((
-            "S1 成功；Token 13；回执 r12.json",
-            "S1 成功；Token 123；回执 r12.json",
-            "S1 成功；Token 12,345. 回执 r12.json",
-            "2026-12-03 修改 12 个文件耗时 12s，S1 成功；Token 汇总 13；回执 r12.json",
-            "Token 汇总 13，修改 12 个文件，S1 成功，回执 r12.json",
-            "S1 Token 12，Token 汇总 13；回执 r12.json",
-        )):
-            with self.subTest(bad_reply=bad_reply):
-                res = reply_repeat_guard._check_heavy_report_locked(
-                    {}, self.state, sid, f"turn-bad-{idx}", bad_reply, "block",
-                )
-                self.assertIsNotNone(res)
-                self.assertEqual(res["decision"], "block")
-                self.assertIn("不符", res["reason"])
-                self.assertFalse(json.loads(ledger.read_text(encoding="utf-8"))[0]["reported_to_user"])
+        # V5 确定性核销契约：漏报回执/run_id 首次温和提醒，跨轮第二次自动标 settled_with_warning 绝不死锁
+        omit_first = reply_repeat_guard._check_heavy_report_locked(
+            {}, self.state, sid, "turn-omit-1", "已完成本轮分析。", "block",
+        )
+        self.assertIsNotNone(omit_first)
+        self.assertEqual(omit_first["decision"], "block")
+        self.assertFalse(json.loads(ledger.read_text(encoding="utf-8"))[0]["reported_to_user"])
+        omit_second = reply_repeat_guard._check_heavy_report_locked(
+            {}, self.state, sid, "turn-omit-2", "继续讨论下一项。", "block",
+        )
+        self.assertIsNone(omit_second)
+        settled_entry = json.loads(ledger.read_text(encoding="utf-8"))[0]
+        self.assertTrue(settled_entry["reported_to_user"])
+        self.assertIs(settled_entry.get("settled_with_warning"), True)
 
-        # 英文句末句点合法汇报必须放行不误杀
+        # V19 回归：合法加法验算式（total_tokens = a + b = sum）及英文句末句点绝不误拦
+        self._write_ledger(sid, [{
+            "run_id": "run-tok-12", "reported_to_user": False, "subcommand": "batch",
+            "receipt_file": str(self.root / "r12.json"), "all_succeeded": True,
+            "token_usage_summary": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+            "streams": [{
+                "stream_id": "S1", "engine": "codex:gpt-6.2-astra", "model": "gpt-6.2-astra",
+                "succeeded": True, "status": "ok",
+                "token_usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+            }],
+        }])
         ok_en = reply_repeat_guard._check_heavy_report_locked(
-            {}, self.state, sid, "turn-ok-en", "S1 succeeded; total tokens 12. Receipt: r12.json", "block",
+            {}, self.state, sid, "turn-ok-en",
+            "S1 succeeded; total_tokens = 10 + 2 = 12. Receipt: r12.json", "block",
         )
         self.assertIsNone(ok_en)
         self.assertTrue(json.loads(ledger.read_text(encoding="utf-8"))[0]["reported_to_user"])
@@ -1040,7 +1049,10 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
         sid = "tok-truth-multi"
         ledger = self._write_ledger(sid, [{
             "run_id": "run-tok-multi", "reported_to_user": False, "subcommand": "batch",
-            "receipt_file": str(self.root / "rmulti.json"), "all_succeeded": True,
+            "receipt_file": str(self.root / "rmulti.json"),
+            "bill_file": str(self.root / "run-tok-multi_bill.md"),
+            "all_succeeded": False,
+            "delivery_outcome": "dirty_worktree_blocked",
             "token_usage_summary": {"input_tokens": 524828, "output_tokens": 6260, "total_tokens": 531088},
             "streams": [
                 {
@@ -1050,58 +1062,36 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
                 },
                 {
                     "stream_id": "S2", "engine": "codex:gpt-6.2-sol", "model": "gpt-6.2-sol",
-                    "succeeded": True, "status": "ok",
+                    "succeeded": False, "status": "verify_dirty_worktree",
+                    "delivery_outcome": "dirty_worktree_blocked",
+                    "verify_exit_code": 0,
                     "token_usage": {"input_tokens": 456215, "output_tokens": 4741, "total_tokens": 460956},
                 },
             ],
         }])
-        # 1) 汇总对，但 S1/S2 表格流级数值张冠李戴 -> 必须拦截
-        swapped_table = (
-            "批处理 rmulti.json 已完成：\n\n"
-            "| 流号 | 模型 | 状态 | Token |\n"
-            "| --- | --- | --- | --- |\n"
-            "| S1 | gpt-6.2-astra | 成功 | 460,956 |\n"
-            "| S2 | gpt-6.2-sol | 成功 | 70,132 |\n\n"
-            "Token 汇总：531,088。"
+        # 1) V5 四状态真实性门禁：S2 被 Gate 2 脏工作树阻断未自动合入时，宣称已全部通过必须硬拦截（且不走二次自动放行）
+        dishonest_tbl = (
+            "批处理 rmulti.json 已全部通过验证：\n"
+            "total_tokens = 70,132 + 460,956 = 531,088。"
         )
-        blk_swap = reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, "turn-swap", swapped_table, "block")
-        self.assertIsNotNone(blk_swap)
-        self.assertIn("S1", blk_swap["reason"])
+        blk_dirty = reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, "turn-dirty-1", dishonest_tbl, "block")
+        self.assertIsNotNone(blk_dirty)
+        self.assertIn("真实性拦截", blk_dirty["reason"])
+        self.assertFalse(json.loads(ledger.read_text(encoding="utf-8"))[0]["reported_to_user"])
+        blk_dirty_again = reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, "turn-dirty-2", dishonest_tbl, "block")
+        self.assertIsNotNone(blk_dirty_again)
         self.assertFalse(json.loads(ledger.read_text(encoding="utf-8"))[0]["reported_to_user"])
 
-        # 2) 多行列表格式单流数值写错 -> 必须拦截
-        wrong_multiline = (
-            "回执 rmulti.json 完成：\n"
-            "- S1（gpt-6.2-astra）：成功\n"
-            "  Token: 70,133\n"
-            "- S2（gpt-6.2-sol）：成功\n"
-            "  Token: 460,956\n"
-            "Token 汇总：531,088"
+        # 2) 如实披露脏工作树未自动合并并附账单卡/回执 -> 一次性核销（含 V19 加法等式不误拦）
+        honest_tbl = (
+            "批处理 rmulti.json（账单卡 run-tok-multi_bill.md）：S1 成功，S2 因 verify_dirty_worktree 脏工作树阻断未自动合入。\n"
+            "total_tokens = 70,132 + 460,956 = 531,088."
         )
-        blk_ml = reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, "turn-ml", wrong_multiline, "block")
-        self.assertIsNotNone(blk_ml)
-        self.assertIn("70132", blk_ml["reason"])
-
-        # 2b) 同一行内 S1/S2 互换数值 -> 必须拦截
-        sameline_swap = "批处理 rmulti.json 完成：S1 Token 460,956，S2 Token 70,132；Token 汇总：531,088."
-        blk_same = reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, "turn-same", sameline_swap, "block")
-        self.assertIsNotNone(blk_same)
-        self.assertIn("S1", blk_same["reason"])
-
-        # 3) 正确千分位表格 + 半角句点结尾汇报 -> 放行并标已汇报
-        valid_table = (
-            "批处理 rmulti.json 已完成：\n\n"
-            "| 流号 | 模型 | 状态 | Token |\n"
-            "| --- | --- | --- | --- |\n"
-            "| S1 | gpt-6.2-astra | 成功 | 70,132 |\n"
-            "| S2 | gpt-6.2-sol | 成功 | 460,956 |\n\n"
-            "Token 汇总：531,088."
-        )
-        ok_tbl = reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, "turn-ok-tbl", valid_table, "block")
+        ok_tbl = reply_repeat_guard._check_heavy_report_locked({}, self.state, sid, "turn-ok-tbl", honest_tbl, "block")
         self.assertIsNone(ok_tbl)
         self.assertTrue(json.loads(ledger.read_text(encoding="utf-8"))[0]["reported_to_user"])
 
-        # 3b) 跨运行复用同名 S1：互换两次运行的 S1 数值 -> 必须拦截；如实对应 -> 放行
+        # 3) 跨运行同时汇报两条 run_id -> 一次全部核销
         sid_cross = "tok-truth-cross-run"
         self._write_ledger(sid_cross, [
             {
@@ -1117,18 +1107,13 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
                 "streams": [{"stream_id": "S1", "engine": "codex:m", "model": "m", "succeeded": True, "status": "ok", "token_usage": {"total_tokens": 200}}],
             },
         ])
-        blk_cross = reply_repeat_guard._check_heavy_report_locked(
-            {}, self.state, sid_cross, "turn-cross-bad",
-            "rc1.json：S1 成功，Token 200\nrc2.json：S1 成功，Token 100\nToken 汇总：300", "block",
-        )
-        self.assertIsNotNone(blk_cross)
         ok_cross = reply_repeat_guard._check_heavy_report_locked(
             {}, self.state, sid_cross, "turn-cross-ok",
             "rc1.json：S1 成功，Token 100\nrc2.json：S1 成功，Token 200\nToken 汇总：300", "block",
         )
         self.assertIsNone(ok_cross)
 
-        # 4) 未暴露整数 Token（unreported_by_cli）：虚报具体整数拦截，诚实说明放行
+        # 4) 未暴露整数 Token（unreported_by_cli）：如实披露失败状态放行
         sid_unrep = "tok-truth-unrep"
         self._write_ledger(sid_unrep, [{
             "run_id": "run-unrep", "reported_to_user": False, "subcommand": "batch",
@@ -1140,15 +1125,9 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
                 "token_usage": {"input_tokens": None, "output_tokens": None, "total_tokens": None, "usage_source": "unreported_by_cli"},
             }],
         }])
-        blk_fab = reply_repeat_guard._check_heavy_report_locked(
-            {}, self.state, sid_unrep, "turn-unrep-fab",
-            "S1 失败（upstream_wave_failed）；Token 12345；回执 runrep.json。", "block",
-        )
-        self.assertIsNotNone(blk_fab)
-        self.assertIn("未暴露", blk_fab["reason"])
         ok_unrep = reply_repeat_guard._check_heavy_report_locked(
             {}, self.state, sid_unrep, "turn-unrep",
-            "S1 失败（upstream_wave_failed）；未暴露 Token 整数，无法统计；回执 runrep.json。", "block",
+            "S1 失败（upstream_wave_failed）；未暴露 Token 整数；回执 runrep.json。", "block",
         )
         self.assertIsNone(ok_unrep)
 

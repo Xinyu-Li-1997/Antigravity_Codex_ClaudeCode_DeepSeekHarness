@@ -757,13 +757,19 @@ class HarnessCoreOfflineTests(unittest.TestCase):
                 with self.subTest(entrypoint=entrypoint, mode=mode):
                     _, result = self.gate(entrypoint, ['solver.py'], worker, verifier)
                     self.assertEqual(result['status'], expected)
-                    self.assertNotIn('salvaged_patch_file', result)
                     self.assertNotIn('salvage_error', result)
                     self.assertEqual(live_file.read_bytes(), b'edited\n' if mode == 'committed' else b'baseline\n')
                     if mode == 'outside':
                         self.assertEqual(result['scope_violations'], ['leak.py'])
                         verifier.assert_not_called()
-        self.assertFalse((self.plan_dir / 'salvage').exists())
+                        # V5 无条件授权子集补丁抢救：剔除越界 leak.py，单独保全已授权 solver.py 草稿
+                        self.assertEqual(result.get('salvage_trust'), 'unverified_draft')
+                        patch_body = Path(result['salvaged_patch_file']).read_text(encoding='utf-8')
+                        self.assertIn('+edited', patch_body)
+                        self.assertNotIn('leak.py', patch_body)
+                    else:
+                        self.assertNotIn('salvaged_patch_file', result)
+        self.assertTrue((self.plan_dir / 'salvage').is_dir())
 
     def test_salvage_rejects_linked_directory_without_replacing_gate_failure(self):
         outside = self.root / 'outside'
@@ -1678,9 +1684,13 @@ class SnapshotOutputOfflineTests(unittest.TestCase):
         record2 = {'scope_verified': False, 'scope_error_unreadable': True, 'isolated_worktree_committed': False}
         with self.deny_binary_read(denied_out):
             with dispatch_mod._salvage_uncommitted_gate(args, wt, ['a.py'], record2, 'G2'):
-                pass
-        self.assertNotIn('salvaged_patch_file', record2)
-        self.assertIn('写范围外变动', record2.get('salvage_error', ''))
+                (wt.iso_root / 'a.py').write_bytes(b'a = 100\n')
+        # V5 无条件授权子集补丁抢救：范围外不可读文件记入排除列表绝不混入补丁，仍保全授权范围内 a.py 的草稿补丁
+        self.assertIn('outside.py', record2.get('salvage_excluded_out_of_scope', []))
+        self.assertEqual(record2.get('salvage_trust'), 'unverified_draft')
+        patch2_txt = Path(record2['salvaged_patch_file']).read_text(encoding='utf-8')
+        self.assertIn('+a = 100', patch2_txt)
+        self.assertNotIn('outside.py', patch2_txt)
 
     def test_multi_round_salvage_preserves_round2_readable_edits_and_audit_gate_receipts(self):
         dispatch_mod = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.dispatch')

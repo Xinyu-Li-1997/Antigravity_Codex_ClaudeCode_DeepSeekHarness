@@ -2,6 +2,23 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [5.0.0] - 2026-12-07
+
+围绕“四端通用纯标准库 CLI 验证底座 + 按大版本低频锚定单端主力”顶层架构开展的减法瘦身、核心写作技能提质与跨端门禁确定性升级大版本；全程保持 `cae-axioms` 公理内核、纯核 Lean 4 签名骨架与 139 条黄金哈希锁完整冻结零削弱。
+
+- **顶层主力锚定、双模围栏规则瘦身与课题三行锚点置顶恢复（`fleet_profile.json`、`install.py`、`template/user-guard/rules/AGENTS.md`、`session_context_loader.py`、`user_words.py`）**：
+  - 在 `fleet_profile.json` 新增 `epoch_primary_client`（当前锚定 `antigravity`），全面解绑主力交互端同端原生子代理与工作流的外置流计数、外置票据确认与原生完工账单拦截，其余三端专职承担按需无头工兵、异构 `--clean-room` 盲审与备用交互宿主。
+  - 将四端渲染后的常驻全局规则精简至高信噪比红线篇幅，并在 `install.py` 引入跳过代码围栏的 `<!-- user-guard:managed:start/end -->` 双模精确合并与 `--uninstall` 剥离（保留前置与后置自定义规则、UTF-8 BOM 及同级 `fleet_profile.local.json`，半边损坏围栏按 fail-closed 拒删）。
+  - 在 `user_words.py` 与 `session_context_loader.py` 支持从课题目录 `.cae/project_anchors.md`（上限 `2048` UTF-8 字节，拒绝符号链接）或会话状态加载核心数学总纲、已否决路线与现役数据批次三行锚点，在三端压缩恢复时置顶注入。
+- **确定性交付覆盖门禁、发版硬门禁与学术写作三工件隔离重构（`coverage_gate.py`、`release_gate.py`、`grounding.py`、`template/user-guard/skills/cae-writing/`、`template/cloud-gemini/`）**：
+  - 新增纯标准库 CLI `coverage_gate.py`，按 JSON 交付契约确定性校验算例轴 × 对照方法覆盖率、现役数据代次标签一致性（拦截跨代与已取消分支混引）以及图表文件非空与非纯白有效像素（支持 PNG 原生解压采样、PDF 流对象与 SVG 矢量图元校验）。
+  - 新增纯标准库 CLI `release_gate.py`，强校验干净工作树、本地与远端提交完全一致、四处版本真源（`plugin.json`、`CHANGELOG.md`、`CITATION.cff`、`update-cc-switch-wsl.sh`）一致、标签唯一性及远端跨平台 CI 全绿后方可放行发版打标；两款验证器同步纳入 `fleet_state.py` `core_sha256` 清单与 `--export-cloud-skills` 云端导出。
+  - 在 `check-grounding` 新增 `--mode paper` 论文体裁机械卫生扫描，自动拦截文稿正文残留的测试脚本名、票据账单路径、本机用户路径与脚手架审计标签；整篇重写 `cae-writing` 技能与六份体裁参考指南，建立“科学立意漏斗提纲 → 完整前提事实卡 → 干净上下文整篇执笔”三工件审写物理隔离流程。
+- **跨端门禁双围栏副产物分级、三帽超时与钩子确定性瘦身（`dispatch.py`、`status_guard.py`、`reply_repeat_guard.py`、`handoff_gate.py`、`template/user-guard/hooks.json`）**：
+  - 在 `dispatch.py` 拆分 Gate 2 编码后与验收后两道快照围栏，按 `C -> B -> A` 严格优先级区分越界篡改（`scope_violation`）、未追踪包管理锁文件污染（首轮告警清理，终轮若验收退出码为 `0` 则记 `verify_dirty_worktree` 与 `dirty_worktree_blocked` 阻断自动回写）及任意深度构建缓存目录（`.lake`、`build` 等自动忽略）；新增 `verify_timeout` 三帽独立计时、新建文件与包初始化规划预警，以及未回写门禁流的授权子集草稿补丁无条件抢救（标记 `unverified_draft`）。
+  - 解耦外部重负载账单持久化并输出独立 `<run_id>_bill.md`（显式记录 `agent_status`、`verify_status`、`scope_status`、`delivery_outcome` 四状态）与 `cae_harness.py ack-bill` 人工核销入口；在 `reply_repeat_guard.py` 退役脆弱自然语言主谓宾审判与自由文本 Token 算术正则，保留单测失败谎报（支持小型基准套件）与重负载失败谎报硬拦截，并对单纯漏报按 `run_id` 执行至多一次温和提醒（跨轮标记 `settled_with_warning` 永不死锁）。
+  - 在 `status_guard.py` 退役重型抽象语法求值器，收敛为线性确定性 AST 静态扫描（不透明动态内联写脚本在交互主会话请求确认、在无沙箱无头调用硬拒绝），并新增零 Win32 SMB 阻塞的纯内存跨机 UNC 拦截与 fail-closed 读写分离禁区（`deny_read_paths` 与 `deny_write_paths`，含祖先目录递归检索防穿透与工作区自锁校验）。
+
 ## [4.0.3] - 2026-12-07
 
 针对跨平台持续集成环境中轨迹首次打开瞬态异常重试、Windows 8.3 短路径测试夹具与临时目录权限继承性核验，以及不可变 Release 两阶段发版门禁顺序的补丁完善版本。

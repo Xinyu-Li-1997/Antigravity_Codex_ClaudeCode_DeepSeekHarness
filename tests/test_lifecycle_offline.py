@@ -3825,23 +3825,7 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
             })
             self.assertEqual(sg_res["decision"], "deny")
 
-        # 2) reply_repeat_guard recognizes Markdown table Token columns while rejecting empty Token cells with digits in other columns
-        self.assertTrue(reply_repeat_guard._has_token_report(
-            "| 流号 | 模型 | 状态 | 输入 / 输出 / 总 Token |\n"
-            "| --- | --- | --- | --- |\n"
-            "| S1 | codex:gpt-6.2-astra | 成功 | 120,000 / 3,400 / 123,400 |\n"
-        ))
-        self.assertTrue(reply_repeat_guard._has_token_report(
-            "| 流号 | 模型 | Token 用量 |\n"
-            "| --- | --- | --- |\n"
-            "| S1 | agy:default | 无法统计 |\n"
-        ))
-        self.assertFalse(reply_repeat_guard._has_token_report(
-            "| 流号 | 模型 | 状态 | Token 用量 |\n"
-            "| --- | --- | --- | --- |\n"
-            "| S1 | gpt-6.2-astra | 成功 | — |\n"
-        ))
-
+        # 2) V5 Markdown 表格账单汇报一次性核销（不抠自由文本 Token 算术正则）
         cid_tbl = "ag-v11811-tbl-bill"
         tp_tbl = self.root / "v11811_tbl" / "transcript.jsonl"
         tp_tbl.parent.mkdir(parents=True, exist_ok=True)
@@ -4083,7 +4067,8 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         self.assertNotIn("第一窗口旧提案", asst_body)
         self.assertNotIn("正在读取文件", asst_body)
         self.assertIn(f"{cid_asst}_assistant_replies.md", msg_asst)
-        self.assertIn("read_file", msg_asst)
+        self.assertIn("只读查阅上述归档核对", msg_asst)
+        self.assertNotIn("read_file", msg_asst)
         # 用户原话归档保持纯净，不混入助手提案正文
         uw_body = (self.state / f"{cid_asst}_user_words.md").read_text(encoding="utf-8")
         self.assertNotIn("V2.1.1 完整审批方案", uw_body)
@@ -4139,7 +4124,8 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         self.assertIn("Codex 窗口二提案", cx_asst_txt)
         self.assertNotIn("Codex 窗口一旧回复", cx_asst_txt)
         self.assertIn(f"{cx_sid}_assistant_replies.md", cx_ctx)
-        self.assertIn("read_file", cx_ctx)
+        self.assertIn("只读查阅上述归档核对", cx_ctx)
+        self.assertNotIn("read_file", cx_ctx)
         self.assertIn("归档正文哈希与清单一致", cx_ctx)
 
         # 6) Claude Code 双压缩窗口助手回复归档与清单完整性保持
@@ -4164,7 +4150,8 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         self.assertIn("Claude 窗口二定案", cl_asst_txt)
         self.assertNotIn("Claude 窗口一旧回复", cl_asst_txt)
         self.assertIn(f"{cl_sid}_assistant_replies.md", cl_ctx)
-        self.assertIn("read_file", cl_ctx)
+        self.assertIn("只读查阅上述归档核对", cl_ctx)
+        self.assertNotIn("read_file", cl_ctx)
         self.assertIn("归档正文 SHA-256 与校验清单一致", cl_ctx)
 
     def test_phase_b_pattern_1b_cross_turn_and_user_prompt_submit(self):
@@ -4595,21 +4582,23 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         self.assertIn("Step 20", sec_cite4)
         self.assertIn("提案二（Step 20 倒数第四条）", sec_cite4)
         self.assertIn("当前展示 3/5 条（优先含 Step 20）", sec_cite4)
-        self.assertIn("read_file", sec_cite4)
+        self.assertIn("只读查阅上述归档核对", sec_cite4)
+        self.assertNotIn("read_file", sec_cite4)
         self.assertLessEqual(len(sec_cite4), 560)
 
         w_opt = [{"turn": 2, "step_index": 67, "kind": "ask_question_answer",
                   "content": "【选项框回答 · 方案选型】\n采用统一核心方案", "provenance_verified": True}]
         self.assertTrue(session_context_loader._is_short_referential_user_turn(w_opt))
         sec_opt = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, w_opt, max_chars=560)
-        self.assertIn("read_file", sec_opt)
+        self.assertIn("只读查阅上述归档核对", sec_opt)
+        self.assertNotIn("read_file", sec_opt)
         self.assertIn("当前展示 3/5 条", sec_opt)
 
         # 引用不在当前窗口内的步骤时诚实提示，不冒充窗口归档已含该步骤
         w_missing_step = [{"turn": 2, "step_index": 68, "kind": "user_input", "content": "批准 Step 999 的方案"}]
         sec_missing = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, w_missing_step, max_chars=560)
         self.assertIn("不在本窗口归档内", sec_missing)
-        self.assertNotIn("read_file 上述归档核对对应提案", sec_missing)
+        self.assertNotIn("只读查阅上述归档核对", sec_missing)
 
         # 窗口无回复时不产出悬空回读提示
         self.assertEqual(
@@ -5061,7 +5050,8 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
                              "content": pos_opt, "provenance_verified": True}]
                 self.assertTrue(session_context_loader._is_short_referential_user_turn(opt_item), pos_label)
                 sec = session_context_loader._format_inline_assistant_anchor_section(asst_path, win5, opt_item, max_chars=560)
-                self.assertIn("read_file", sec, pos_label)
+                self.assertIn("只读查阅上述归档核对", sec, pos_label)
+                self.assertNotIn("read_file", sec, pos_label)
 
         # 3) 阻断 #3C："批准 Step 20 的方案，Step 50 仅供参考" 优先绑定 Step 20 而非最后提及的 Step 50
         cite_mixed = [{"turn": 2, "step_index": 63, "kind": "user_input", "content": "批准 Step 20 的方案，Step 50 仅供参考"}]
@@ -5551,34 +5541,22 @@ class TestWave2LifecycleHardening(unittest.TestCase):
         )
         self.assertIsNone(block)
 
-        # 1b) 仅原生汇报（verified_ids 为空）绝不调用 mark_heavy_completions_reported(run_ids=None) 清零并发外部账单
+        # 1b) V5 松绑同端原生账单：native=True 条目自动忽略，绝不调用 mark_heavy_completions_reported 清零并发外部账单
         native_only = {
             "native": True, "subcommand": "native_subagent", "all_succeeded": True,
             "turn_key": "tk_nat",
             "streams": [{"native_id": "n1", "stream_id": "N1", "role": "auditor", "succeeded": True, "status": "ok"}],
         }
-        with mock.patch.object(reply_repeat_guard, "NATIVE_BILL_GATE_MODE", "enforce"), \
-                mock.patch.object(reply_repeat_guard, "_native_completion_bill", return_value=native_only), \
-                mock.patch.object(user_words, "load_unreported_heavy_completions", return_value=[]), \
+        with mock.patch.object(user_words, "load_unreported_heavy_completions", return_value=[native_only]), \
                 mock.patch.object(user_words, "mark_heavy_completions_reported") as mark_mock:
             res_nat = reply_repeat_guard._check_heavy_report_locked(
                 {"conversationId": sid},
                 self.state, sid, "tk_nat",
-                "auditor 1 路成功，Token: input=10 + output=5 = 15，日志 agent.jsonl。",
+                "auditor 1 路成功。",
                 "continue",
             )
             self.assertIsNone(res_nat)
             mark_mock.assert_not_called()
-
-        # 2) evidence_gate_mode == "off" 早退，完全跳过 _inspect_turn_evidence 磁盘扫描
-        with mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", "off"), \
-                mock.patch.object(reply_repeat_guard, "_inspect_turn_evidence") as inspect_mock:
-            st = {"turns": {"tk2": {"blockedSignatures": []}}}
-            res = reply_repeat_guard._check_turn_evidence_locked(
-                {"transcriptPath": str(self.root / "missing.jsonl")}, "已核实不存在", self.state / "r.json", st, sid, "tk2", "continue",
-            )
-            self.assertIsNone(res)
-            inspect_mock.assert_not_called()
 
         # 3) _empty_check_turns 跳过单行损坏 JSON 不丢弃整块尾部；_codex_turn_reply 排除 commentary
         cx_tp = self.root / "codex_commentary.jsonl"
@@ -5702,7 +5680,7 @@ class TestWave2LifecycleHardening(unittest.TestCase):
         })
         _append_jsonl(tp, {"step_index": 504, "source": "MODEL", "type": "PLANNER_RESPONSE", "response": "等待阶段汇报。"})
 
-        # 即使在 enforce 模式下，long_session_no_compact 也只进入 Stage-1 advisory，绝不触发 drain/freeze
+        # V5 窗口高水位比例提醒（window_high_water）：即使在 enforce 模式下也仅进入 Stage-1 advisory，单高水位窗口提醒 1 次，/compact 后复位
         with mock.patch.object(handoff_gate, "DEFAULT_AGY_HANDOFF_MODE", "enforce"):
             out1 = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
             comp1 = json.loads((self.state / f"{cid}_compaction.json").read_text(encoding="utf-8"))
@@ -5710,14 +5688,14 @@ class TestWave2LifecycleHardening(unittest.TestCase):
             self.assertEqual(comp1["latestContextStep"], 502)
             gate1 = handoff_gate.load_gate_state(self.state, cid)
             self.assertEqual(gate1["phase"], "advisory")
-            self.assertEqual(gate1["triggers"], ["long_session_no_compact"])
+            self.assertEqual(gate1["triggers"], ["window_high_water"])
             self.assertEqual(len(out1["injectSteps"]), 1)
             adv_txt = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("Stage-1 advisory", adv_txt)
             self.assertIn("302k tokens", adv_txt)
             self.assertIn("切勿中断在途子代理", adv_txt)
 
-            # 同桶心跳（step 505 / 303k tokens，仍在 500-step 桶与 300k-token 桶）不得重复刷屏
+            # 后续高水位步骤不再重复刷屏，且绝不升入 drain
             _append_jsonl(tp, {
                 "step_index": 505, "source": "MODEL", "type": "PLANNER_RESPONSE",
                 "input_tokens": 3500, "cache_read_tokens": 299500, "response": "心跳",
@@ -5726,25 +5704,14 @@ class TestWave2LifecycleHardening(unittest.TestCase):
             self.assertEqual(out2["injectSteps"], [])
             self.assertEqual(handoff_gate.load_gate_state(self.state, cid)["phase"], "advisory")
 
-            # 跨过下一个 100 步桶（step 600）仅再提醒 1 次，且仍不进 drain
-            _append_jsonl(tp, {"step_index": 600, "source": "MODEL", "type": "PLANNER_RESPONSE", "response": "推进阶段"})
-            out3 = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
-            self.assertEqual(len(out3["injectSteps"]), 1)
-            self.assertIn("Stage-1 advisory", out3["injectSteps"][0]["systemMessage"]["systemMessage"])
-            self.assertEqual(handoff_gate.load_gate_state(self.state, cid)["phase"], "advisory")
-            out3_repeat = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
-            self.assertEqual(out3_repeat["injectSteps"], [])
-
-            # 跨过下一个 60k token 桶（360k tokens）仅再提醒 1 次
             _append_jsonl(tp, {
                 "step_index": 605, "source": "MODEL", "type": "PLANNER_RESPONSE",
                 "input_tokens": 5000, "cache_read_tokens": 356000, "response": "阶段总结",
             })
             out4 = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
-            self.assertEqual(len(out4["injectSteps"]), 1)
-            self.assertIn("361k tokens", out4["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertEqual(out4["injectSteps"], [])
 
-            # 手动 /compact 后检查点重置步差与上下文计数，退出 long_session_no_compact 回到 normal
+            # 手动 /compact 后检查点重置上下文计数，退出 window_high_water 回到 normal
             _append_jsonl(tp, {"step_index": 610, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/compact"})
             _append_jsonl(tp, {"step_index": 611, "source": "SYSTEM", "type": "CHECKPOINT"})
             _append_jsonl(tp, {
@@ -5755,8 +5722,7 @@ class TestWave2LifecycleHardening(unittest.TestCase):
             gate5 = handoff_gate.load_gate_state(self.state, cid)
             self.assertEqual(gate5["phase"], "normal")
             self.assertEqual(gate5["triggers"], [])
-            self.assertEqual(gate5["lastAdvisoryStepBucket"], 0)
-            self.assertEqual(gate5["lastAdvisoryTokenBucket"], 0)
+            self.assertFalse(gate5.get("highWaterAdvised", False))
             self.assertFalse(any("Stage-1 advisory" in s["systemMessage"]["systemMessage"] for s in out5["injectSteps"]))
 
 

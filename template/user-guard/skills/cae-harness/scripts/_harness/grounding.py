@@ -54,6 +54,29 @@ _GROUNDING_AGENT_TOOLCHAIN_ACRONYMS = frozenset({
     'AGY', 'CODEX', 'DSH', 'CC', 'CLAUDE', 'GEMINI', 'WSL2', 'WORKTREE',
 })
 
+_GROUNDING_PAPER_ACRONYMS = frozenset({
+    'PDE', 'ODE', 'DAE', 'BVP', 'IVP', 'IBVP', 'CFD', 'FEA', 'FEM', 'FVM', 'FDM',
+    'DG', 'DGSEM', 'SD', 'FR', 'CPR', 'WENO', 'ENO', 'CWENO', 'TENO', 'TVD', 'MUSCL',
+    'CFL', 'RK', 'SSP', 'BDF', 'DIRK', 'IMEX', 'HLL', 'HLLC', 'HLLD', 'ROE', 'AUSM', 'LLF',
+    'EOS', 'MHD', 'DNS', 'LES', 'RANS', 'URANS', 'NLP', 'KKT', 'SQP', 'IPM',
+    'MPI', 'OMP', 'SIMD', 'CUDA', 'ROCM', 'BLAS', 'LAPACK', 'FFT',
+    'GMRES', 'MINRES', 'BICGSTAB', 'PCG', 'AMG', 'FAS', 'ILU',
+    'SVD', 'POD', 'ROM', 'DMD', 'QOI', 'PINN', 'FNO',
+    'FP64', 'FP32', 'FP16', 'BF16', 'RMS', 'RMSE', 'MAE', 'LINF', 'DOF', 'DOFS',
+})
+
+_GROUNDING_PAPER_DATA_EXTS = frozenset({'.csv', '.tsv', '.dat'})
+
+_PAPER_PROCESS_LEAK_RE = re.compile(
+    r'(?:\b(?:verify_exit_code|scope_violation|isolated_worktree|reply_repeat_guard|status_guard|'
+    r'handoff_gate|cae_harness|uguard_hook|verify_dirty_worktree|unreported_by_cli)\b'
+    r'|\btest_[A-Za-z0-9_]+\.(?:py|jl)\b'
+    r'|\b(?:Gate\s+[0-4]|VERIFIED_NO_T|VERIFIED_T_ASSERTED|STRUCTURE_PASSED|HALT_ROOT_CONFLICT|KERNEL_VERIFIED)\b'
+    r'|(?:\b[0-9a-f]{8,32}_(?:bill|reconcile|card)\.md\b|\b(?:dispatch_plans|heavy_completions)/)'
+    r'|\bRan\s+\d+\s+tests\s+in\b'
+    r'|(?:[A-Za-z]:\\Users\\[^\\\s`"\')]+|/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/))'
+)
+
 _GROUNDING_EXTERNAL_CLIS = frozenset({
     'git', 'agy', 'codex', 'claude', 'cc', 'dsh', 'python', 'python3', 'py', 'wsl', 'powershell', 'pwsh',
     'bash', 'sh', 'cmd', 'curl', 'uv', 'pip', 'npm', 'npx', 'cargo', 'cmake', 'ctest', 'pytest', 'mpirun', 'mpiexec',
@@ -369,6 +392,24 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
                 return (head + b'\n' + stream.read(65536)).decode('utf-8-sig', errors='replace')
         return ''
 
+    def anchor_data_numbers_text(path):
+        """安全读取纯文本实验数据表（.csv/.tsv/.dat）以提取定量数值锚点，自动跳过二进制文件与运行回执。"""
+        low_name = path.name.lower()
+        if any(tok in low_name for tok in ('receipt', 'reconcile', 'trace', 'ticket')):
+            return ''
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            with path.open('rb') as stream:
+                size = stream.seek(0, 2)
+                if size <= 0 or size > cap:
+                    return ''
+                stream.seek(0)
+                sample = stream.read(min(size, 8192))
+                if b'\x00' in sample:
+                    return ''
+                stream.seek(0)
+                return stream.read(cap).decode('utf-8-sig')
+        return ''
+
     words, flags, cjk2, numbers, repo_names, dynamic_file_globs = (set() for _ in range(6))
     capacity_units = {'kib': set(), 'mib': set(), 'gib': set(), 'bytes': set()}
 
@@ -419,6 +460,10 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
                     add_text(txt)
                     for pat in re.findall(r'([A-Za-z0-9_.-]*\{[^}\r\n]{1,32}\}[A-Za-z0-9_.-]*\.[A-Za-z0-9]+)', txt):
                         dynamic_file_globs.add(re.sub(r'\{[^}]+\}', '*', pat).lower())
+            elif fpath.suffix.lower() in _GROUNDING_PAPER_DATA_EXTS:
+                dtxt = anchor_data_numbers_text(fpath)
+                if dtxt:
+                    numbers.update(_extract_anchor_numbers(dtxt))
     for extra_file in (allow_files or ()):
         ep = Path(extra_file).expanduser()
         if not ep.is_absolute():
@@ -710,10 +755,11 @@ def _iter_fenced_shell_clauses(rel_path, raw_text):
             block_lines.append((line_no, line))
 
 
-def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_upstream_repo=True):
+def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_upstream_repo=True, mode='software'):
     findings = []
     seen = set()
-    allowed_acronyms = _GROUNDING_GENERIC_ACRONYMS
+    is_paper = (mode == 'paper')
+    allowed_acronyms = _GROUNDING_GENERIC_ACRONYMS | (_GROUNDING_PAPER_ACRONYMS if is_paper else frozenset())
     if not is_upstream_repo:
         doc_name = Path(rel_path).name.upper()
         if (doc_name in _AGENT_INSTRUCTION_FILENAMES
@@ -856,7 +902,11 @@ def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_u
             )
             record(line_no, 'ungrounded_number', f'{raw_num} {unit}', num_reason)
 
-        # 4. 举例与括注并列枚举短语（例如/比如/涵盖/面向... 及全角括号枚举）：零黑名单检测无源码锚点的虚构领域词
+        # 4. 举例与括注并列枚举短语（仅 software 模式启用；paper 模式允许自然学术并列与润色改写）
+        if is_paper:
+            for leak_m in _PAPER_PROCESS_LEAK_RE.finditer(raw_line):
+                record(line_no, 'paper_process_telemetry_leak', leak_m.group(0), '学术文稿残留脚手架内部状态词、单测炫耀语或本机私有绝对路径')
+            continue
         clean_prose = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', no_anti_quote)
         enum_clauses = [
             ex_m.group(1)
@@ -1236,6 +1286,28 @@ def _hygiene_audit_theorem_shells(rel_path, doc_text, record):
                 proofs += 1
             if _HYGIENE_PROOF_DEFERRED_RE.search(line):
                 deferred = True
+        # 额外检测单条空壳定理或空证明块（仅含 \label/\index 或残留 TODO/sorry/admit）
+        joined_active = '\n'.join(f'<<L{ln}>>{txt}' for ln, txt in active_lines)
+        env_union = '|'.join(re.escape(e) for e in sorted(claim_envs | {'proof'}))
+        block_pat = re.compile(rf'<<L(\d+)>>[^\n]*?\\begin\{{({env_union})\*?\}}([\s\S]*?)\\end\{{\2\*?\}}')
+        for bm in block_pat.finditer(joined_active):
+            b_line = int(bm.group(1))
+            b_env = bm.group(2)
+            b_body = re.sub(r'<<L\d+>>', '\n', bm.group(3))
+            b_body = re.sub(r'^\s*\[[^\]]*\]', '', b_body)
+            b_body = re.sub(r'\\(?:label|index|qedhere)\s*\{[^}]*\}', ' ', b_body)
+            if not b_body.strip():
+                record(
+                    rel_path, b_line, 'empty_formal_environment',
+                    f'\\begin{{{b_env}}}...\\end{{{b_env}}}',
+                    f'LaTeX {b_env} 环境内部无任何实质数学正文',
+                )
+            elif re.search(r'\b(?:TODO|FIXME|sorry|admit)\b', b_body):
+                record(
+                    rel_path, b_line, 'unfinished_proof_placeholder',
+                    b_env,
+                    f'LaTeX {b_env} 环境内部残留未完成占位符 (TODO/sorry/admit)',
+                )
         if claims >= 2 and proofs == 0 and not deferred:
             record(
                 rel_path, first_claim_line or 1, 'unproved_theorem_shell',
@@ -1579,8 +1651,11 @@ def audit_doc_grounding(
     extra_allowed_text='',
     doc_hygiene=False,
     hygiene_only=False,
+    mode='auto',
 ):
-    """对目标文档或目录执行零黑名单确定性事实锚定核验（标识符、缩写、容量数字与举例词干）。"""
+    """对目标文档或目录执行零黑名单确定性事实锚定核验（支持 auto / software / paper 模式）。"""
+    if mode not in ('auto', 'software', 'paper'):
+        raise HarnessError(f'无效的 check-grounding 模式: {mode!r}（仅支持 auto, software, paper）')
     target = Path(target_path).expanduser().resolve()
     if not target.exists():
         raise HarnessError(f'目标路径不存在: {target}')
@@ -1677,8 +1752,25 @@ def audit_doc_grounding(
         if hygiene_only and not is_hygiene_doc:
             continue
         checked_files.append(rel)
-        raw_doc = _optional_text(fpath)
-        if effective_hygiene and (is_hygiene_doc or (not hygiene_only and ext_low == '.svg')):
+        file_mode = ('paper' if ext_low == '.tex' else 'software') if mode == 'auto' else mode
+        raw_doc = None
+        if is_hygiene_doc:
+            try:
+                raw_doc = fpath.read_bytes().decode('utf-8-sig')
+            except UnicodeDecodeError as uerr:
+                all_findings.append({
+                    'file': rel,
+                    'line': 1,
+                    'category': 'invalid_doc_encoding',
+                    'token': f'offset={uerr.start}',
+                    'reason': '目标文档包含非法非 UTF-8 字节，拒绝静默跳过核验',
+                })
+                continue
+            except OSError:
+                raw_doc = ''
+        else:
+            raw_doc = _optional_text(fpath)
+        if (effective_hygiene or file_mode == 'paper') and (is_hygiene_doc or (not hygiene_only and ext_low == '.svg')):
             hygiene_entries.append((rel, raw_doc))
             hygiene_paths[rel] = fpath
         if hygiene_only:
@@ -1705,7 +1797,7 @@ def audit_doc_grounding(
             raw_doc = _extract_latest_changelog_section(raw_doc)
             if baseline_txt:
                 baseline_txt = _extract_latest_changelog_section(baseline_txt)
-        all_findings.extend(_audit_single_doc_text(rel, raw_doc, anchor, baseline_txt, is_upstream_repo=is_upstream_repo))
+        all_findings.extend(_audit_single_doc_text(rel, raw_doc, anchor, baseline_txt, is_upstream_repo=is_upstream_repo, mode=file_mode))
     if hygiene_only and not checked_files:
         rel_target = target.relative_to(root).as_posix() if target.is_relative_to(root) else target.name
         all_findings.append({
@@ -1715,8 +1807,17 @@ def audit_doc_grounding(
             'token': target.suffix.lower() or target.name,
             'message': '--hygiene-only 仅检查 .md/.tex/.rst 文档，当前目标中未发现适用文档文件',
         })
-    if effective_hygiene and hygiene_entries:
-        all_findings.extend(_audit_docs_hygiene(hygiene_entries, root_dir=root, file_paths=hygiene_paths))
+    if (effective_hygiene or mode == 'paper' or any(r.lower().endswith('.tex') for r, _ in hygiene_entries)) and hygiene_entries:
+        if effective_hygiene:
+            all_findings.extend(_audit_docs_hygiene(hygiene_entries, root_dir=root, file_paths=hygiene_paths))
+        else:
+            # paper 模式下即使未显式传 --doc-hygiene，也默认执行图件存在性与空壳定理卫生核验
+            tex_or_paper_entries = [
+                (r, txt) for r, txt in hygiene_entries
+                if mode == 'paper' or r.lower().endswith('.tex')
+            ]
+            if tex_or_paper_entries:
+                all_findings.extend(_audit_docs_hygiene(tex_or_paper_entries, root_dir=root, file_paths=hygiene_paths))
     release_sync = None
     if is_upstream_repo and not hygiene_only and target.resolve() == root.resolve():
         ver_findings, release_sync = _collect_upstream_release_sync(root, git_env)
@@ -1724,6 +1825,7 @@ def audit_doc_grounding(
     by_category = collections.Counter(item['category'] for item in all_findings)
     report = {
         'ok': not all_findings,
+        'mode': mode,
         'root': str(root),
         'target': str(target),
         'base_ref': base_ref or None,
@@ -1748,6 +1850,7 @@ def cmd_check_grounding(args):
         allow_files=args.allow_from_file or (),
         doc_hygiene=bool(getattr(args, 'doc_hygiene', False)),
         hygiene_only=bool(getattr(args, 'hygiene_only', False)),
+        mode=str(getattr(args, 'mode', 'auto') or 'auto'),
     )
     status = 'verification_failed' if (args.strict and not report['ok']) else 'ok'
     payload = {'status': status, 'workspace_mode': detect_workspace_mode(args.root or args.target), **report}

@@ -938,11 +938,11 @@ def _format_inline_assistant_anchor_section(
     hint_line = ""
     if stance == "confirm":
         if cited_step is not None and cited_idx is not None:
-            hint_line = f"提示：最新已核实用户指令指向 Step {cited_step}，执行前请先 read_file 上述归档核对对应提案正文与参数细节。"
+            hint_line = f"提示：最新已核实用户指令指向 Step {cited_step}，执行前请先只读查阅上述归档核对对应提案正文与参数细节。"
         elif cited_step is not None and cited_idx is None:
             hint_line = f"提示：最新已核实用户指令指向 Step {cited_step}（不在本窗口归档内），执行前请核对原始轨迹或上述归档。"
         else:
-            hint_line = "提示：最新已核实用户指令为直接确认/指代，执行前请先 read_file 上述归档核对可核对的提案正文与参数细节。"
+            hint_line = "提示：最新已核实用户指令为直接确认/指代，执行前请先只读查阅上述归档核对可核对的提案正文与参数细节。"
 
     def _build_section(selected_indices: List[int], include_hint: bool) -> str:
         total_cnt = len(replies)
@@ -1124,10 +1124,18 @@ def build_compaction_system_message(
     assistant_window: Optional[Dict[str, Any]] = None,
     client: str = "",
     policy: Optional[Dict[str, Any]] = None,
+    project_anchors_block: str = "",
 ) -> str:
-    """构造带动态预算上限保护与归档文件指针的原话、最近子代理摘要及本窗口助手归档回溯消息"""
+    """构造带动态预算上限保护、课题顶层三行锚点置顶与归档文件指针的原话回溯消息"""
     cfg = policy if isinstance(policy, dict) else _resolve_loader_policy(client)
-    total_cap = int(cfg["inline_total_chars"])
+    raw_total_cap = int(cfg["inline_total_chars"])
+    anchor_prefix = ""
+    if project_anchors_block and project_anchors_block.strip():
+        max_anchor_chars = max(200, min(1400, raw_total_cap // 3))
+        closed_anchor = _close_unbalanced_fence(project_anchors_block.strip(), max_anchor_chars)
+        if len(closed_anchor) + 120 <= raw_total_cap:
+            anchor_prefix = closed_anchor + "\n\n"
+    total_cap = max(80, raw_total_cap - len(anchor_prefix))
     user_item_cap = int(cfg["inline_user_item_chars"])
     archive_str = str(saved_md_path) if saved_md_path else "未保存归档文件"
     total_turns = len(words)
@@ -1187,12 +1195,14 @@ def build_compaction_system_message(
     def _merge_preserving_subagents(words_part: str) -> str:
         if len(words_part) + len(trailing_section) <= total_cap:
             merged = words_part + trailing_section
-            return _close_unbalanced_fence(merged, total_cap) if _unclosed_markdown_fence(merged) else merged
+            body = _close_unbalanced_fence(merged, total_cap) if _unclosed_markdown_fence(merged) else merged
+            return anchor_prefix + body
         if trailing_section and words_total_budget >= 80:
             compressed_words = _close_unbalanced_fence(words_part, words_total_budget)
             merged = compressed_words + trailing_section
-            return _close_unbalanced_fence(merged, total_cap) if (len(merged) > total_cap or _unclosed_markdown_fence(merged)) else merged
-        return _close_unbalanced_fence(words_part + trailing_section, total_cap)
+            body = _close_unbalanced_fence(merged, total_cap) if (len(merged) > total_cap or _unclosed_markdown_fence(merged)) else merged
+            return anchor_prefix + body
+        return anchor_prefix + _close_unbalanced_fence(words_part + trailing_section, total_cap)
 
     if not words:
         return _merge_preserving_subagents(header_text)
@@ -2668,6 +2678,11 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
                     )
                 except OSError:
                     assistant_archive_path = None
+            raw_ws_list = (payload or {}).get("workspacePaths")
+            agy_ws_roots = [str(w) for w in raw_ws_list if w] if isinstance(raw_ws_list, list) else []
+            if not agy_ws_roots and isinstance(payload, dict) and payload.get("cwd"):
+                agy_ws_roots = [str(payload["cwd"])]
+            agy_anchors = user_words.load_project_anchors_block(agy_ws_roots, state_dir, conversation_id)
             injected_blocks.append(build_compaction_system_message(
                 words, saved_md_path, trigger_reason, archive_status=archive_status, issues=issues,
                 source_paths=[str(transcript_path), str(transcript_path.parent / "transcript_full.jsonl")],
@@ -2675,6 +2690,7 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
                 assistant_archive_path=assistant_archive_path,
                 assistant_window=assistant_window,
                 client="antigravity", policy=agy_policy,
+                project_anchors_block=agy_anchors,
             ))
             # 同一步骤若 handoff_gate 已随 mandateMessage 输出完整未决工作流交接块，
             # 跳过重复的 pending_tickets 恢复块（仍保留未汇报的 heavy_completions 完工账单）。
@@ -2856,6 +2872,7 @@ def handle_codex_session_start(
     codex_cap = int(codex_policy["inline_total_chars"])
     source_paths = result["segments"] or [item["path"] for item in saved.get("sources") or []]
     codex_asst_file = str(result.get("assistant_archive_file") or "").strip()
+    codex_anchors = user_words.load_project_anchors_block([cwd_str] if cwd_str else [], state_dir, session_id or "")
     full_context = build_compaction_system_message(
         words, Path(saved["file"]) if saved.get("available") else None, f"Codex {source}",
         header="\n".join(lines), issues=result.get("issues"), source_paths=source_paths,
@@ -2863,6 +2880,7 @@ def handle_codex_session_start(
         assistant_archive_path=Path(codex_asst_file) if codex_asst_file else None,
         assistant_window=result.get("assistant_window"),
         client="codex", policy=codex_policy,
+        project_anchors_block=codex_anchors,
     )
     if len(full_context) > codex_cap:
         suffix = "\n（内联内容已截断，请查阅原话档案。）"
@@ -2932,6 +2950,11 @@ def handle_claude_session_start(
     subagents_for_ctx = [] if session_mismatch else result.get("subagent_returns")
     claude_asst_file = "" if session_mismatch else str(result.get("assistant_archive_file") or "").strip()
     asst_win_for_ctx = None if session_mismatch else result.get("assistant_window")
+    claude_cwd = str(payload.get("cwd") or "").strip()
+    claude_sid = str(payload.get("session_id") or "").strip()
+    claude_anchors = "" if session_mismatch else user_words.load_project_anchors_block(
+        [claude_cwd] if claude_cwd else [], state_dir, claude_sid
+    )
     full_context = build_compaction_system_message(
         words_for_ctx, Path(saved["file"]) if saved.get("available") else None, f"Claude {source}",
         header="\n".join(lines), issues=result["issues"], source_paths=segments_for_ctx,
@@ -2939,6 +2962,7 @@ def handle_claude_session_start(
         assistant_archive_path=Path(claude_asst_file) if claude_asst_file else None,
         assistant_window=asst_win_for_ctx,
         client="claude", policy=claude_policy,
+        project_anchors_block=claude_anchors,
     )
     # 路径、来源和时间戳也可能很长，最终输出仍须遵守 SessionStart 字符预算。
     if len(full_context) > claude_cap:

@@ -52,7 +52,8 @@ IGNORED_DIRS = {'.git', '.hg', '.svn', '__pycache__', '.pytest_cache', 'node_mod
 
 
 EXIT_CODES = {'ok': 0, 'failed': 1, 'scope_violation': 1, 'verification_failed': 2,
-              'partial': 3, 'invalid_output': 4, 'quota_exhausted': 5, 'timeout': 124, 'cancelled': 130}
+              'verify_dirty_worktree': 2, 'partial': 3, 'invalid_output': 4,
+              'quota_exhausted': 5, 'timeout': 124, 'cancelled': 130}
 
 
 QUOTA_ERROR_RE = re.compile(
@@ -380,7 +381,7 @@ def _max_interop_stage_bytes():
 
 STAGED_PROMPT_SUFFIX = '\n[跨端只读工作区说明] 当前目录已按原相对路径只读镜像目标文件，请直接在当前目录下按相对路径读取。'
 _AGENT_INSTRUCTION_FILENAMES = frozenset({
-    'AGENTS.MD', 'AGENTS.OVERRIDE.MD', 'CLAUDE.MD', 'CLAUDE.LOCAL.MD',
+    'AGENTS.MD', 'AGENTS.OVERRIDE.MD', 'CLAUDE.MD', 'CLAUDE.LOCAL.MD', 'GEMINI.MD', 'GEMINI.LOCAL.MD',
 })
 _STAGED_NEUTRAL_PREFIX = '_cae_readonly_target_'
 _STAGED_NEUTRAL_SUFFIX = '.txt'

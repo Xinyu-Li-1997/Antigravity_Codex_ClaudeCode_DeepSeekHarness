@@ -2698,6 +2698,54 @@ def _migrate_local_env_collisions(text: str) -> str:
 
 
 _PRESERVED_CUSTOM_RULES_HEADING = "## 本机自定义规则（安装前保留）"
+_MANAGED_RULES_START_MARKER = "<!-- user-guard:managed:start -->"
+_MANAGED_RULES_END_MARKER = "<!-- user-guard:managed:end -->"
+
+
+def _scan_managed_rules_fence_markers(text: str) -> Tuple[List[int], List[int]]:
+    """在 CommonMark 代码围栏外逐行扫描 user-guard:managed 起止标记的字符偏移（end 为标记行末尾偏移）。"""
+    fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+    in_fence_char = ""
+    in_fence_len = 0
+    starts: List[int] = []
+    ends: List[int] = []
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        f_match = fence_re.match(line)
+        if f_match:
+            marker = f_match.group(1)
+            trailing = line[f_match.end():]
+            if not in_fence_char:
+                if not (marker[0] == "`" and "`" in trailing):
+                    in_fence_char, in_fence_len = marker[0], len(marker)
+                    pos += len(line)
+                    continue
+            elif marker[0] == in_fence_char and len(marker) >= in_fence_len and not trailing.strip():
+                in_fence_char, in_fence_len = "", 0
+                pos += len(line)
+                continue
+        if not in_fence_char:
+            stripped = line.lstrip("\ufeff").strip()
+            if stripped == _MANAGED_RULES_START_MARKER:
+                starts.append(pos)
+            elif stripped == _MANAGED_RULES_END_MARKER:
+                ends.append(pos + len(line))
+        pos += len(line)
+    return starts, ends
+
+
+def _find_managed_rules_fence_span(text: str, *, allow_truncated_header: bool = False) -> Optional[Tuple[int, int]]:
+    """校验并返回单个合法的 (start_offset, end_offset) 受管围栏区间；无围栏返回 None，半边或多重异常围栏抛出 ValueError。"""
+    starts, ends = _scan_managed_rules_fence_markers(text)
+    if not starts and not ends:
+        return None
+    if len(starts) == 1 and len(ends) == 1 and starts[0] < ends[0]:
+        return starts[0], ends[0]
+    if allow_truncated_header and len(starts) == 1 and not ends:
+        pre = text[: starts[0]].lstrip("\ufeff")
+        if not pre.strip() and _has_managed_rules_signature(text):
+            return None
+    raise ValueError("规则文件包含不成对或重复的 user-guard:managed 围栏标记，已拒绝改写以保护自定义内容。")
 
 
 class RulesSectionAnalysis(NamedTuple):
@@ -2828,7 +2876,9 @@ def _find_custom_rules_tail_start(text: str) -> Optional[int]:
 
 def _is_legacy_managed_rules_prefix(prefix_text: str) -> bool:
     """判断无标准 `## 工具与运行环境` 锚点时，自定义 `## 工具与...` 标题前的前文是否属于旧版受管模板。"""
-    stripped = prefix_text.strip()
+    stripped = prefix_text.lstrip("\ufeff").strip()
+    if stripped.startswith(_MANAGED_RULES_START_MARKER):
+        stripped = stripped[len(_MANAGED_RULES_START_MARKER) :].strip()
     if not stripped:
         return True
     if stripped == "# 旧规则":
@@ -2848,24 +2898,50 @@ def _wrap_preserved_custom_rules(existing: str, prefix: str, newline: str) -> st
 
 
 def _merge_global_rules(existing: str, template_text: str) -> str:
-    """将客户端裁剪后的模板与既有规则合并，无损保留自定义尾段（含章内追加条目）并迁移 R10/R11 冲突编号。"""
-    info = _inspect_rules_sections(existing)
-    newline = "\r\n" if "\r\n" in existing else "\n"
-    prefix = template_text.rstrip()
+    """将客户端裁剪后的模板与既有规则合并：优先按显式受管围栏无损保留前后自定义区，同时兼容旧版无围栏文件。"""
+    has_str_bom = existing.startswith("\ufeff")
+    body = existing[1:] if has_str_bom else existing
+    newline = "\r\n" if "\r\n" in body else "\n"
+    prefix = template_text.lstrip("\ufeff").rstrip()
+    span = _find_managed_rules_fence_span(body, allow_truncated_header=True)
+    if span is not None:
+        start_idx, end_idx = span
+        before_raw = body[:start_idx]
+        after_raw = body[end_idx:]
+        managed_block = prefix.replace("\n", newline)
+        parts: List[str] = []
+        if before_raw.strip():
+            parts.append(before_raw.rstrip("\r\n") + newline * 2)
+        parts.append(managed_block)
+        if after_raw.strip():
+            migrated_after = _migrate_local_env_collisions(after_raw.lstrip("\r\n"))
+            if not migrated_after.endswith("\n"):
+                migrated_after += newline
+            parts.append(newline * 2 + migrated_after)
+        else:
+            parts.append(newline)
+        merged_fenced = "".join(parts)
+        return ("\ufeff" if has_str_bom else "") + merged_fenced
+
+    info = _inspect_rules_sections(body)
     if info.tail_start is not None:
-        if not info.standard_env_seen and not _is_legacy_managed_rules_prefix(existing[:info.tail_start]):
+        if not info.standard_env_seen and not _is_legacy_managed_rules_prefix(body[:info.tail_start]):
             # 首次接管无标准 `## 工具与运行环境` 的用户规则文件、且含自定义 `## 工具与...` 标题时，完整保留标题前用户正文与该标题章节。
-            return _wrap_preserved_custom_rules(existing, prefix, newline)
-        custom_tail = _migrate_local_env_collisions(existing[info.tail_start:])
+            out = _wrap_preserved_custom_rules(body, prefix, newline)
+            return ("\ufeff" if has_str_bom else "") + out
+        custom_tail = _migrate_local_env_collisions(body[info.tail_start:])
         # 旧版安装器为尾段补一个末尾换行，继续兼容这一输出约定。
         if not custom_tail.endswith("\n"):
             custom_tail += newline
         sep = (newline * 2 if info.had_blank_before_tail else newline) if info.tail_kind == "inline" else (newline * 2)
-        return (prefix.replace("\n", newline) + sep if prefix else "") + custom_tail
-    if existing.strip() and not info.standard_env_seen and existing.replace("\r\n", "\n").rstrip() != prefix:
+        out = (prefix.replace("\n", newline) + sep if prefix else "") + custom_tail
+        return ("\ufeff" if has_str_bom else "") + out
+    if body.strip() and not info.standard_env_seen and body.replace("\r\n", "\n").rstrip() != prefix:
         # 首次覆盖非空且无受管锚点的既有用户规则文件时，完整保留为自定义尾段避免静默丢失。
-        return _wrap_preserved_custom_rules(existing, prefix, newline)
-    return (prefix + "\n").replace("\n", newline)
+        out = _wrap_preserved_custom_rules(body, prefix, newline)
+        return ("\ufeff" if has_str_bom else "") + out
+    out = (prefix + "\n").replace("\n", newline)
+    return ("\ufeff" if has_str_bom else "") + out
 
 
 def _sync_global_rules(
@@ -4088,7 +4164,16 @@ def _audit_cli(info: Dict[str, Any]) -> Dict[str, Any]:
 
 def _rules_core(raw: bytes) -> str:
     text = raw.decode("utf-8-sig").replace("\r\n", "\n")
-    return re.split(r"^##[ \t]+工具与[^\n]*", text, maxsplit=1, flags=re.MULTILINE)[0].rstrip()
+    with contextlib.suppress(ValueError):
+        span = _find_managed_rules_fence_span(text)
+        if span is not None:
+            text = text[span[0] : span[1]]
+    lines = [
+        ln for ln in text.splitlines()
+        if ln.strip() not in (_MANAGED_RULES_START_MARKER, _MANAGED_RULES_END_MARKER)
+    ]
+    cleaned = "\n".join(lines)
+    return re.split(r"^##[ \t]+工具与[^\n]*", cleaned, maxsplit=1, flags=re.MULTILINE)[0].rstrip()
 
 
 def _rules_equal(actual_raw: bytes, expected_raw: bytes, *, client: str = "") -> bool:
@@ -4096,6 +4181,16 @@ def _rules_equal(actual_raw: bytes, expected_raw: bytes, *, client: str = "") ->
     expected_text = expected_raw.decode("utf-8-sig").replace("\r\n", "\n")
     if client:
         expected_text = render_rules_for_client(expected_text, client)
+    try:
+        span = _find_managed_rules_fence_span(actual_text)
+    except ValueError:
+        return False
+    if span is not None:
+        start_idx, end_idx = span
+        return (
+            actual_text[start_idx:end_idx].rstrip() == expected_text.rstrip()
+            and _LOCAL_ENV_COLLISIONS.search(actual_text[end_idx:]) is None
+        )
     info = _inspect_rules_sections(actual_text)
     if info.tail_start is not None:
         return (
@@ -6019,7 +6114,7 @@ def _has_managed_rules_signature(normalized_text: str) -> bool:
 
 
 def _uninstall_global_rules(rules_path: Path, label: str, dry_run: bool) -> bool:
-    """精确剥离受管 R0-R11 标准头段，完整还原用户自定义规则尾段（保留原文件 BOM 与换行符，非受管手写文件原样保留）。"""
+    """精确剥离受管规则区（支持显式 user-guard:managed 围栏与旧版无围栏头段），完整还原前置与后置自定义内容。"""
     _validate_path(rules_path, directory=False)
     original = _read_optional_bytes(rules_path)
     if original is None:
@@ -6027,27 +6122,75 @@ def _uninstall_global_rules(rules_path: Path, label: str, dry_run: bool) -> bool
     raw_text = _decode_utf8(rules_path, original)
     eol = "\r\n" if "\r\n" in raw_text else "\n"
     existing = raw_text.replace("\r\n", "\n")
-    analysis = _inspect_rules_sections(existing)
-    if not (analysis.standard_env_seen and _has_managed_rules_signature(existing)):
-        print(f"[*] {label} 规则文件 {rules_path} 未包含受管标准头段，保持原样。")
-        return False
-    tail = existing[analysis.tail_start :].strip() if analysis.tail_start is not None else ""
-    if tail.startswith(_PRESERVED_CUSTOM_RULES_HEADING):
-        tail = tail[len(_PRESERVED_CUSTOM_RULES_HEADING) :].lstrip("\r\n").strip()
-    if not tail:
+    span = _find_managed_rules_fence_span(existing, allow_truncated_header=False)
+    if span is not None:
+        start_idx, end_idx = span
+        preamble = existing[:start_idx].strip()
+        tail = existing[end_idx:].strip()
+        if tail.startswith(_PRESERVED_CUSTOM_RULES_HEADING):
+            tail = tail[len(_PRESERVED_CUSTOM_RULES_HEADING) :].lstrip("\r\n").strip()
+        kept_blocks = [blk for blk in (preamble, tail) if blk]
+    else:
+        analysis = _inspect_rules_sections(existing)
+        if not (analysis.standard_env_seen and _has_managed_rules_signature(existing)):
+            print(f"[*] {label} 规则文件 {rules_path} 未包含受管标准头段，保持原样。")
+            return False
+        tail = existing[analysis.tail_start :].strip() if analysis.tail_start is not None else ""
+        if tail.startswith(_PRESERVED_CUSTOM_RULES_HEADING):
+            tail = tail[len(_PRESERVED_CUSTOM_RULES_HEADING) :].lstrip("\r\n").strip()
+        kept_blocks = [tail] if tail else []
+    if not kept_blocks:
         if dry_run:
             print(f"[Dry-Run UNINSTALL] 将移除纯受管规则文件: {rules_path}")
         else:
             rules_path.unlink()
             print(f"[-] 已移除纯受管规则文件: {rules_path}")
         return True
-    restored = (tail + "\n").replace("\n", eol)
+    restored = ("\n\n".join(kept_blocks) + "\n").replace("\n", eol)
     if dry_run:
-        print(f"[Dry-Run UNINSTALL] 将剥离 {rules_path} 受管头段并保留自定义规则尾段")
+        print(f"[Dry-Run UNINSTALL] 将剥离 {rules_path} 受管规则区并保留自定义规则")
     else:
         content = (UTF8_BOM if original.startswith(UTF8_BOM) else b"") + restored.encode("utf-8")
         _atomic_write(FileChange(rules_path, original, content))
-        print(f"[-] 已剥离 {label} 受管头段并完整还原自定义规则: {rules_path}")
+        print(f"[-] 已剥离 {label} 受管规则区并完整还原自定义规则: {rules_path}")
+    return True
+
+
+def _remove_dir_preserving_local_profile(
+    target_dir: Path, label: str, dry_run: bool, *, local_rel: str = "fleet_profile.local.json",
+) -> bool:
+    """移除托管目录树；若其中包含非符号链接的用户私有 fleet_profile.local.json 则仅保留该文件。"""
+    if not os.path.lexists(target_dir):
+        return False
+    _validate_path(target_dir, directory=True)
+    _validate_tree_links(target_dir)
+    local_fp = target_dir / local_rel
+    if not os.path.lexists(local_fp):
+        return _remove_validated_dir_tree(target_dir, label, dry_run)
+    _validate_path(local_fp, directory=False)
+    if not local_fp.is_file():
+        return _remove_validated_dir_tree(target_dir, label, dry_run)
+    if dry_run:
+        print(f"[Dry-Run UNINSTALL] 将移除 {label}（保留私有 {local_rel}）: {target_dir}")
+        return True
+    protected_ancestors = {local_fp.resolve(), *(p.resolve() for p in local_fp.parents)}
+    for walk_root, dir_names, file_names in os.walk(target_dir, topdown=False, followlinks=False):
+        w_root = Path(walk_root)
+        for fn in file_names:
+            fp = w_root / fn
+            if fp.resolve() == local_fp.resolve():
+                continue
+            with contextlib.suppress(OSError):
+                os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
+            fp.unlink(missing_ok=True)
+        for dn in dir_names:
+            dp = w_root / dn
+            if dp.resolve() in protected_ancestors:
+                continue
+            with contextlib.suppress(OSError):
+                os.chmod(dp, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            shutil.rmtree(dp, ignore_errors=True)
+    print(f"[-] 已移除 {label} 受管文件并保留私有 {local_fp}")
     return True
 
 
@@ -6346,7 +6489,10 @@ def uninstall_managed_assets(
                     is_user_guard_dir = isinstance(parsed_pj, dict) and parsed_pj.get("name") == "user-guard"
             if not is_user_guard_dir:
                 raise ValueError(f"拒绝卸载非 user-guard 插件目录（缺少有效 user-guard plugin.json 指纹）: {ag_dir}")
-            if _remove_validated_dir_tree(ag_dir, "反重力 user-guard 插件目录", dry_run):
+            if _remove_dir_preserving_local_profile(
+                ag_dir, "反重力 user-guard 插件目录", dry_run,
+                local_rel="skills/cae-harness/fleet_profile.local.json",
+            ):
                 removed_targets.append(str(ag_dir))
 
     if uninstall_cx:
@@ -6354,7 +6500,8 @@ def uninstall_managed_assets(
             cx_skills_root = Path(args.codex_skills_dir).expanduser().absolute()
             validate_codex_home_target(cx_skills_root, repo_root, label="--codex-skills-dir")
             for sk in managed_skills:
-                if _remove_validated_dir_tree(cx_skills_root / sk, f"Codex 托管技能 {sk}", dry_run):
+                remover = _remove_dir_preserving_local_profile if sk == "cae-harness" else _remove_validated_dir_tree
+                if remover(cx_skills_root / sk, f"Codex 托管技能 {sk}", dry_run):
                     removed_targets.append(str(cx_skills_root / sk))
         else:
             cx_env = os.environ.get("CODEX_HOME", "").strip()
@@ -6367,7 +6514,8 @@ def uninstall_managed_assets(
             if os.path.lexists(cx_root):
                 _validate_path(cx_root, directory=True)
                 for sk in managed_skills:
-                    if _remove_validated_dir_tree(cx_root / "skills" / sk, f"Codex 托管技能 {sk}", dry_run):
+                    remover = _remove_dir_preserving_local_profile if sk == "cae-harness" else _remove_validated_dir_tree
+                    if remover(cx_root / "skills" / sk, f"Codex 托管技能 {sk}", dry_run):
                         removed_targets.append(str(cx_root / "skills" / sk))
                 if not args.no_codex_agents and (cx_root / "agents").is_dir():
                     _validate_path(cx_root / "agents", directory=True)
@@ -6395,7 +6543,8 @@ def uninstall_managed_assets(
             _validate_path(cl_root, directory=True)
             if not args.no_claude_skill:
                 for sk in managed_skills:
-                    if _remove_validated_dir_tree(cl_root / "skills" / sk, f"Claude 托管技能 {sk}", dry_run):
+                    remover = _remove_dir_preserving_local_profile if sk == "cae-harness" else _remove_validated_dir_tree
+                    if remover(cl_root / "skills" / sk, f"Claude 托管技能 {sk}", dry_run):
                         removed_targets.append(str(cl_root / "skills" / sk))
             if not args.no_claude_agents and (cl_root / "agents").is_dir():
                 _validate_path(cl_root / "agents", directory=True)
@@ -6423,7 +6572,8 @@ def uninstall_managed_assets(
             _validate_path(dsh_root, directory=True)
             if not args.no_dsh_skill:
                 for sk in managed_skills:
-                    if _remove_validated_dir_tree(dsh_root / "skills" / sk, f"DSH 托管技能 {sk}", dry_run):
+                    remover = _remove_dir_preserving_local_profile if sk == "cae-harness" else _remove_validated_dir_tree
+                    if remover(dsh_root / "skills" / sk, f"DSH 托管技能 {sk}", dry_run):
                         removed_targets.append(str(dsh_root / "skills" / sk))
             if not args.no_dsh_rules:
                 if _uninstall_global_rules(dsh_root / "AGENTS.md", "DeepSeek Harness", dry_run=dry_run):
@@ -6501,8 +6651,8 @@ def export_cloud_skills(repo_root: Path, export_dir: Path, *, dry_run: bool = Fa
     # 2. cae-harness
     ha_src = src_ug / "skills" / "cae-harness"
     stage_file("cae-harness", "fleet_profile.json", (ha_src / "fleet_profile.json").read_bytes())
-    stage_file("cae-harness", "scripts/cae_harness.py", (ha_src / "scripts" / "cae_harness.py").read_bytes())
-    stage_file("cae-harness", "scripts/cloud_handoff_guard.py", (ha_src / "scripts" / "cloud_handoff_guard.py").read_bytes())
+    for top_py in sorted((ha_src / "scripts").glob("*.py")):
+        stage_file("cae-harness", f"scripts/{top_py.name}", top_py.read_bytes())
     for sub_py in sorted((ha_src / "scripts" / "_harness").glob("*.py")):
         stage_file("cae-harness", f"scripts/_harness/{sub_py.name}", sub_py.read_bytes())
     stage_file("cae-harness", "scripts/_harness/uguard_core.py", core_bytes)

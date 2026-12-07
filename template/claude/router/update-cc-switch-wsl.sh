@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
+# user-guard-release-anchor: V5.0.0
 # Upgrade CC Switch inside WSL using official GitHub release .deb with SHA-256 verification.
 # Third-party notice: downloads user-requested releases from the independent open-source project
 # farion1231/cc-switch; users are responsible for verifying upstream integrity and license terms.

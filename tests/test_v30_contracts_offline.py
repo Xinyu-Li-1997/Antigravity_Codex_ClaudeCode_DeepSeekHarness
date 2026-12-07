@@ -145,7 +145,12 @@ class TestV30ContractsOffline(unittest.TestCase):
             ("spawn_agent", {"agent_type": "self"}),
             ("Agent", {"subagent_type": "general-purpose"}),
         ):
-            self.assertEqual(self._pre(wr_tool, wr_args, tp_norm, sid="norm-1")["decision"], "ask", (wr_tool, wr_args))
+            self.assertEqual(self._pre(wr_tool, wr_args, tp_norm, sid="norm-1")["decision"], "allow", (wr_tool, wr_args))
+        # V5 R4 边界：同端原生子代理若显式指定项目外 cwd 仍必须触发 force_ask
+        self.assertEqual(
+            self._pre("invoke_subagent", {"TypeName": "self", "cwd": str(self.root / "outside_sub")}, tp_norm, sid="norm-1")["decision"],
+            "force_ask",
+        )
 
         # 即使在 /teamwork 会话下，外部无头重负载与现代裸调 CLI（含 agy -p/--print/--prompt/--input-format stream-json）仍严格 deny
         tp_tw = self.root / "tw_external.jsonl"
@@ -271,7 +276,7 @@ class TestV30ContractsOffline(unittest.TestCase):
         self.assertIn("systemMessage", res_adv)
         self.assertTrue(str(res_adv["systemMessage"]).strip())
 
-        # 3) /teamwork 过渡准备消息不误触发 _native_completion_bill
+        # 3) V5 松绑同端原生账单与软 NLP 门禁：/teamwork 过渡消息与单端写文档均不触发 Stop 误拦截
         tp_tw = self.root / "tw_prep.jsonl"
         _append_jsonl(tp_tw, {"type": "USER_INPUT", "step_index": 0, "content": "/teamwork 调研"})
         _append_jsonl(
@@ -293,47 +298,32 @@ class TestV30ContractsOffline(unittest.TestCase):
                 "content": "<SYSTEM_MESSAGE>\n[Message] sender=tw-agent-1 content=Your Teamwork run is being prepared. Before execution begins, we are putting together a short task interview.\n</SYSTEM_MESSAGE>",
             },
         )
-        self.assertIsNone(reply_repeat_guard._native_completion_bill({"transcriptPath": str(tp_tw)}))
+        _append_jsonl(tp_tw, {"type": "PLANNER_RESPONSE", "step_index": 4, "content": "已收到 Teamwork 准备消息，请确认访谈项。"})
+        self.assertEqual(
+            reply_repeat_guard.handle_stop_repeat_guard(
+                {"conversationId": "tw-prep-v5", "terminationReason": "model_stop", "transcriptPath": str(tp_tw)}
+            )["decision"],
+            "allow",
+        )
 
-        # 4) Gate C 在 enforce 模式下豁免 .agents/skills/SKILL.md，但对正式交付 docs/design_spec.md 仍严格拦截
         big_body = "# Skill Doc\n\n" + ("Detailed workflow instructions for engineering automation.\n" * 120)
-        with mock.patch.object(reply_repeat_guard, "EVIDENCE_GATE_MODE", "enforce"):
-            for exempt_path in (".agents/skills/demo/SKILL.md", "plugins/demo/skills/x/SKILL.md", "skills/custom/SKILL.md"):
-                tp_ex = self.root / f"gatec_{abs(hash(exempt_path))}.jsonl"
-                _append_jsonl(tp_ex, {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "写技能"})
-                _append_jsonl(
-                    tp_ex,
-                    {
-                        "step_index": 1,
-                        "type": "PLANNER_RESPONSE",
-                        "tool_calls": [{"name": "write_file", "args": {"Path": json.dumps(exempt_path), "Content": json.dumps(big_body)}}],
-                    },
-                )
-                _append_jsonl(tp_ex, {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Wrote file"})
-                _append_jsonl(tp_ex, {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "已完成全文定稿交付。"})
-                res_ex = reply_repeat_guard.handle_stop_repeat_guard(
-                    {"conversationId": f"ex-{abs(hash(exempt_path))}", "terminationReason": "model_stop", "transcriptPath": str(tp_ex)}
-                )
-                self.assertEqual(res_ex["decision"], "allow", exempt_path)
-
-            # 对正式交付 docs/design_spec.md 在 enforce 模式下仍必须严格拦截
-            tp_formal = self.root / "gatec_formal_spec.jsonl"
-            _append_jsonl(tp_formal, {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "重写正式文档"})
+        for doc_path in (".agents/skills/demo/SKILL.md", "docs/design_spec.md"):
+            tp_ex = self.root / f"gatec_{abs(hash(doc_path))}.jsonl"
+            _append_jsonl(tp_ex, {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "撰写文档"})
             _append_jsonl(
-                tp_formal,
+                tp_ex,
                 {
                     "step_index": 1,
                     "type": "PLANNER_RESPONSE",
-                    "tool_calls": [{"name": "write_file", "args": {"Path": json.dumps("docs/design_spec.md"), "Content": json.dumps(big_body)}}],
+                    "tool_calls": [{"name": "write_file", "args": {"Path": json.dumps(doc_path), "Content": json.dumps(big_body)}}],
                 },
             )
-            _append_jsonl(tp_formal, {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Wrote file"})
-            _append_jsonl(tp_formal, {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "已完成全文定稿交付。"})
-            res_formal = reply_repeat_guard.handle_stop_repeat_guard(
-                {"conversationId": "formal-spec-block", "terminationReason": "model_stop", "transcriptPath": str(tp_formal)}
+            _append_jsonl(tp_ex, {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Wrote file"})
+            _append_jsonl(tp_ex, {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "已完成全文初稿交付。"})
+            res_ex = reply_repeat_guard.handle_stop_repeat_guard(
+                {"conversationId": f"ex-{abs(hash(doc_path))}", "terminationReason": "model_stop", "transcriptPath": str(tp_ex)}
             )
-            self.assertEqual(res_formal["decision"], "continue", res_formal)
-            self.assertIn("design_spec.md", str(res_formal.get("reason") or ""))
+            self.assertEqual(res_ex["decision"], "allow", doc_path)
 
         # 5) 默认 advisory 模式下，外部无头 cae_harness 完工账单仍必须硬阻断缺项汇报
         sid_ext = "ext-bill-hard"

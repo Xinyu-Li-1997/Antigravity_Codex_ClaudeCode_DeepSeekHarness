@@ -62,11 +62,9 @@ ADVISORY_THRASH_AVG_INTERVAL = 90.0
 ADVISORY_MEDIA_STEPS = 60
 ADVISORY_IMAGE_CALLS = 35
 ADVISORY_IMAGE_BYTES = 50 * 1024 * 1024
-# 无自动压缩时的长会话步数与上下文 Token 温控提醒（仅进入 Stage-1 advisory，绝不触发 drain/freeze）
-ADVISORY_NO_COMPACT_STEPS = 200
-ADVISORY_NO_COMPACT_STEP_BUCKET = 100
-ADVISORY_CONTEXT_TOKENS = 180_000
-ADVISORY_CONTEXT_TOKEN_BUCKET = 60_000
+# 按模型实际活跃上下文窗口的高水位比例（默认 80%）触发 Stage-1 advisory，消除 180k 硬编码误提醒
+ADVISORY_WINDOW_RATIO = 0.80
+EFFECTIVE_CONTEXT_WINDOW = 200_000
 
 DRAIN_CP_THRESHOLD = 5
 DRAIN_THRASH_MIN_CP = 4
@@ -234,6 +232,8 @@ _HANDOFF_BUILTINS: Dict[str, Any] = {
     "ADVISORY_MEDIA_STEPS": ADVISORY_MEDIA_STEPS,
     "ADVISORY_IMAGE_CALLS": ADVISORY_IMAGE_CALLS,
     "ADVISORY_IMAGE_BYTES": ADVISORY_IMAGE_BYTES,
+    "ADVISORY_WINDOW_RATIO": ADVISORY_WINDOW_RATIO,
+    "EFFECTIVE_CONTEXT_WINDOW": EFFECTIVE_CONTEXT_WINDOW,
     "DRAIN_CP_THRESHOLD": DRAIN_CP_THRESHOLD,
     "DRAIN_THRASH_MIN_CP": DRAIN_THRASH_MIN_CP,
     "DRAIN_THRASH_AVG_INTERVAL": DRAIN_THRASH_AVG_INTERVAL,
@@ -322,6 +322,8 @@ def _sync_handoff_tunables(
         "ADVISORY_MEDIA_STEPS": user_words._coerce_pos_int(agy.get("advisory_media_steps"), _HANDOFF_BUILTINS["ADVISORY_MEDIA_STEPS"]),
         "ADVISORY_IMAGE_CALLS": user_words._coerce_pos_int(agy.get("advisory_image_calls"), _HANDOFF_BUILTINS["ADVISORY_IMAGE_CALLS"]),
         "ADVISORY_IMAGE_BYTES": user_words._coerce_pos_int(agy.get("advisory_image_mib"), 50) * 1024 * 1024,
+        "ADVISORY_WINDOW_RATIO": user_words._coerce_ratio(agy.get("advisory_window_ratio"), _HANDOFF_BUILTINS["ADVISORY_WINDOW_RATIO"], low=0.50, high=0.98),
+        "EFFECTIVE_CONTEXT_WINDOW": user_words._coerce_pos_int(agy.get("effective_context_window"), _HANDOFF_BUILTINS["EFFECTIVE_CONTEXT_WINDOW"]),
         "DRAIN_CP_THRESHOLD": user_words._coerce_pos_int(agy.get("drain_cp_threshold"), _HANDOFF_BUILTINS["DRAIN_CP_THRESHOLD"]),
         "DRAIN_THRASH_MIN_CP": user_words._coerce_pos_int(agy.get("drain_thrash_min_cp"), _HANDOFF_BUILTINS["DRAIN_THRASH_MIN_CP"]),
         "DRAIN_THRASH_AVG_INTERVAL": _pos_float(
@@ -1520,11 +1522,10 @@ def _evaluate_triggers(tel: Dict[str, Any], user_text: str) -> Tuple[List[str], 
         advisory_hits.append("media_warning")
     if img_bytes >= ADVISORY_IMAGE_BYTES:
         advisory_hits.append("image_bytes_warning")
-    if cp_count == 0 and (
-        no_compact_steps >= ADVISORY_NO_COMPACT_STEPS
-        or ctx_tokens >= ADVISORY_CONTEXT_TOKENS
-    ):
-        advisory_hits.append("long_session_no_compact")
+    eff_win = int(EFFECTIVE_CONTEXT_WINDOW or 0)
+    win_ratio = float(ADVISORY_WINDOW_RATIO or 0.0)
+    if eff_win > 0 and win_ratio > 0.0 and ctx_tokens >= int(eff_win * win_ratio):
+        advisory_hits.append("window_high_water")
 
     # Stage 2 (强收口硬门禁)
     user_report = tel.get("latestUserBannerReport")
@@ -1587,8 +1588,8 @@ def _build_advisory_message(tel: Dict[str, Any], triggers: List[str]) -> str:
     extras: List[str] = []
     if "media_warning" in triggers or "image_bytes_warning" in triggers:
         extras.append("检测到批量读图偏高，请改用已提取文本/脚本核对，避免无谓大图耗尽上下文")
-    if "long_session_no_compact" in triggers:
-        extras.append("未发生自动压缩但步数或上下文已偏高，切勿中断在途子代理，请在当前阶段边界整理交接并手动 `/compact` 或开新会话")
+    if "window_high_water" in triggers:
+        extras.append("当前上下文用量已达活跃模型窗口高水位，切勿中断在途子代理，建议在当前阶段边界整理交接并手动 `/compact` 或开新会话")
     extra = ("；" + "；".join(extras) + "。") if extras else ""
     return (
         f"【长会话提醒 · Stage-1 advisory】当前会话达到启发式收口预警阈值（{_format_telemetry_brief(tel)}）。"
@@ -1794,15 +1795,13 @@ def _refresh_phase_from_telemetry(
 
     if prev_phase == "advisory":
         if (
-            "long_session_no_compact" in (gate_state.get("triggers") or [])
-            and "long_session_no_compact" not in effective_advisory_hits
+            "window_high_water" in (gate_state.get("triggers") or [])
+            and "window_high_water" not in effective_advisory_hits
         ):
-            gate_state["triggers"] = [tr for tr in gate_state["triggers"] if tr != "long_session_no_compact"]
+            gate_state["triggers"] = [tr for tr in gate_state["triggers"] if tr != "window_high_water"]
             gate_state["lastAdvisoryTriggers"] = [
-                tr for tr in (gate_state.get("lastAdvisoryTriggers") or []) if tr != "long_session_no_compact"
+                tr for tr in (gate_state.get("lastAdvisoryTriggers") or []) if tr != "window_high_water"
             ]
-            gate_state["lastAdvisoryStepBucket"] = 0
-            gate_state["lastAdvisoryTokenBucket"] = 0
             changed = True
             if not gate_state["triggers"] and not effective_advisory_hits:
                 gate_state["phase"] = "normal"
@@ -1852,26 +1851,13 @@ def evaluate_pre_invocation_locked(
         img_milestone = int(tel["imageCallCount"]) // 25
         curr_triggers = list(gate_state.get("triggers") or [])
         prev_adv_triggers = set(gate_state.get("lastAdvisoryTriggers") or [])
-        step_bucket = 0
-        tok_bucket = 0
-        if cp_now == 0 and "long_session_no_compact" in curr_triggers:
-            no_compact_steps_now = int(tel.get("stepsSinceLastCompact", tel.get("latestStep", -1)) or -1)
-            ctx_tokens_now = int(tel.get("latestContextTokens", 0) or 0)
-            if no_compact_steps_now >= ADVISORY_NO_COMPACT_STEPS and ADVISORY_NO_COMPACT_STEP_BUCKET > 0:
-                step_bucket = no_compact_steps_now // ADVISORY_NO_COMPACT_STEP_BUCKET
-            if ctx_tokens_now >= ADVISORY_CONTEXT_TOKENS and ADVISORY_CONTEXT_TOKEN_BUCKET > 0:
-                tok_bucket = ctx_tokens_now // ADVISORY_CONTEXT_TOKEN_BUCKET
         if (
             cp_now > int(gate_state.get("lastAdvisoryCp", -1))
             or img_milestone > int(gate_state.get("lastAdvisoryImageMilestone", 0))
-            or step_bucket > int(gate_state.get("lastAdvisoryStepBucket", 0))
-            or tok_bucket > int(gate_state.get("lastAdvisoryTokenBucket", 0))
             or bool(set(curr_triggers) - prev_adv_triggers)
         ):
             gate_state["lastAdvisoryCp"] = cp_now
             gate_state["lastAdvisoryImageMilestone"] = img_milestone
-            gate_state["lastAdvisoryStepBucket"] = max(int(gate_state.get("lastAdvisoryStepBucket", 0)), step_bucket)
-            gate_state["lastAdvisoryTokenBucket"] = max(int(gate_state.get("lastAdvisoryTokenBucket", 0)), tok_bucket)
             gate_state["lastAdvisoryTriggers"] = curr_triggers
             advisory_notice = _build_advisory_message(tel, curr_triggers)
             changed = True
