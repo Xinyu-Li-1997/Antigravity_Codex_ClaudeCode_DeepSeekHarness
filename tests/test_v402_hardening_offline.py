@@ -475,7 +475,7 @@ class HarnessCoreOfflineTests(unittest.TestCase):
             self.stream('S7', wave=3, engine='agy:queued-model', target=str(other)),
         ]
         args = self.args('batch', '--spec-file', self.spec(streams), '--session-id', 'v402-session',
-                         '--output', str(self.receipt), '--no-redact-output')
+                         '--allow-nested-headless-agy', '--output', str(self.receipt), '--no-redact-output')
         self.quota.side_effect = [
             {'currently_available': True, 'quota_exceeded': False},
             {'currently_available': False, 'quota_exceeded': True, 'unavailable_reason': 'quota_exhausted'},
@@ -1084,8 +1084,8 @@ class TestWaveAndBudgetOffline(unittest.TestCase):
         self.make_file('src/flux1a.py')
         self.make_file('src/flux3.py')
         self.make_file('src/flux[12].py')
-        ok = ['other-character-class', 'other-extension', 'read-orthogonal', 'read-literal', 'read-opt-in']
-        blocked = ['write-overlap', 'nested-overlap', 'read-overlap', 'read-implicit', 'strict', 'strict-read']
+        ok = ['other-character-class', 'other-extension', 'read-orthogonal', 'read-literal', 'read-opt-in', 'read-implicit']
+        blocked = ['write-overlap', 'nested-overlap', 'read-overlap', 'read-implicit-overlap', 'read-dir-implicit', 'strict', 'strict-read']
         streams = [
             self.stream('failed', kind='code', write_scope=['src/**/flux[12]*.py']),
             self.stream('other-character-class', kind='code', wave=2, write_scope=['src/flux[34]?.py']),
@@ -1097,6 +1097,8 @@ class TestWaveAndBudgetOffline(unittest.TestCase):
             self.stream('nested-overlap', kind='code', wave=2, target=str(self.target / 'src'), write_scope=['flux1*.py']),
             self.stream('read-overlap', wave=2, files=['src/flux1a.py']),
             self.stream('read-implicit', wave=2, target=str(self.target / 'src' / 'flux3.py')),
+            self.stream('read-implicit-overlap', wave=2, target=str(self.target / 'src' / 'flux1a.py')),
+            self.stream('read-dir-implicit', wave=2, target=str(self.target / 'src')),
             self.stream('strict', kind='code', wave=2, write_scope=['docs'], strict_upstream_root=True),
             self.stream('strict-read', wave=2, files=['src/flux3.py'], strict_upstream_root=True),
         ]
@@ -1298,7 +1300,13 @@ class TestWaveAndBudgetOffline(unittest.TestCase):
             mock.patch.object(dispatch, '_headless_tunables', return_value=tunables),
             mock.patch.object(dispatch, '_inline_readonly_cap_bytes', return_value=128 * KIB),
         ):
-            _, plan = self.receipt(dispatch.cmd_plan, self.args('plan', '--spec-file', self.spec(specs)))
+            with self.assertRaises(HARNESS.HarnessError) as over_ctx:
+                dispatch.cmd_plan(self.args('plan', '--spec-file', self.spec(specs)))
+            self.assertEqual(over_ctx.exception.status, 'over_input_budget_requires_sharding')
+            _, plan = self.receipt(
+                dispatch.cmd_plan,
+                self.args('plan', '--spec-file', self.spec(specs), '--allow-over-budget'),
+            )
         stream = plan['streams'][0]
         self.assertIs(stream['exceeds_tool_read_budget'], True)
         self.assertEqual(stream['non_inline_bytes'], 288 * KIB)

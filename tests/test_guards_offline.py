@@ -517,20 +517,10 @@ class TestGuardsOffline(unittest.TestCase):
             link_created = True
         except OSError:
             if os.name == "nt":
-                env = os.environ.copy()
-                env["UG_LINK"] = str(escape_link)
-                env["UG_TARGET"] = str(outside)
                 p = _sp.run(
-                    [
-                        "powershell.exe",
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "New-Item -ItemType Junction -Path $env:UG_LINK -Target $env:UG_TARGET | Out-Null",
-                    ],
-                    env=env,
+                    ["cmd.exe", "/c", "mklink", "/J", str(escape_link), str(outside)],
                     capture_output=True,
-                    timeout=10,
+                    timeout=30,
                 )
                 link_created = p.returncode == 0
         if link_created:
@@ -1131,10 +1121,8 @@ class TestGuardsOffline(unittest.TestCase):
                 import subprocess
 
                 proc = subprocess.run(
-                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                     "New-Item -ItemType Junction -Path $env:UG_LINK -Target $env:UG_TARGET | Out-Null"],
-                    env={**os.environ, "UG_LINK": str(link), "UG_TARGET": str(other)},
-                    capture_output=True, timeout=10,
+                    ["cmd.exe", "/c", "mklink", "/J", str(link), str(other)],
+                    capture_output=True, timeout=30,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(write(link / "probe.txt"), "force_ask")
@@ -1834,10 +1822,8 @@ class TestGuardsOffline(unittest.TestCase):
             import subprocess
 
             proc = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                 "New-Item -ItemType Junction -Path $env:UG_JUNC -Target $env:UG_TGT | Out-Null"],
-                env={**os.environ, "UG_JUNC": str(escape_link), "UG_TGT": str(long_base)},
-                capture_output=True, timeout=10,
+                ["cmd.exe", "/c", "mklink", "/J", str(escape_link), str(long_base)],
+                capture_output=True, timeout=30,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 

@@ -1426,10 +1426,8 @@ class TestCodexHandoffAdapter(unittest.TestCase):
             if os.name != "nt":
                 raise
             proc = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                 "New-Item -ItemType Junction -Path $env:UG_LINK -Target $env:UG_TARGET | Out-Null"],
-                env={**os.environ, "UG_LINK": str(original), "UG_TARGET": str(outside)},
-                capture_output=True, timeout=10,
+                ["cmd.exe", "/c", "mklink", "/J", str(original), str(outside)],
+                capture_output=True, timeout=30,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
         rejected = self.call("Stop", mode="enforce", cwd=str(project), last_assistant_message="文件已写")

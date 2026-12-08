@@ -7,17 +7,17 @@
 [全局规则模板](template/user-guard/rules/AGENTS.md) 以显式 `<!-- user-guard:managed:start/end -->` 双模围栏包裹，经 `@client` 条件块闭合校验后按端裁剪分发以保持高信噪比精简篇幅。云端规则与子代理模板同源存放于 `template/cloud-gemini/`。四项核心技能职责如下：
 
 - [cae-axioms 技能](template/user-guard/skills/cae-axioms/SKILL.md)：核心冻结资产（`0 -> 1 -> (2M | 2E) -> 3` 单向分册、九份零 Mathlib 纯核 Lean 4 标准骨架与签名哈希锁、`axiom_kernel.py` 带类型相继式核验与有限模型独立求值、兼容 `axiom_gate.py` 双档状态机及 `packet_replay` 净室复演）。
-- [cae-harness 技能](template/user-guard/skills/cae-harness/SKILL.md)：第一层提供跨四端与 CI 通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`、`read-plan`、`cross-check`、`reconcile` 与 `cloud_handoff_guard.py`。第二层提供真包化 `_harness/` 跨端无头调度（支持双围栏副产物分级、三帽超时、草稿补丁抢救与独立 `<run_id>_bill.md` 账单）。
-- [cae-writing 技能](template/user-guard/skills/cae-writing/SKILL.md)：提供“科学立意漏斗提纲 → 完整前提事实卡 → 干净上下文整篇执笔”三工件审写物理隔离流程、六体裁正向结构参考以及净室盲读与回源事实双轨核验，不注册常驻钩子。
+- [cae-harness 技能](template/user-guard/skills/cae-harness/SKILL.md)：第一层提供跨四端通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`（含论文科学数值与定理守恒门禁）、`read-plan`（支持导出 `sharded` 与 `heterogeneous-boost` 容错工作流）、`cross-check`、`reconcile` 与 `cloud_handoff_guard.py`。第二层提供真包化 `_harness/` 弹性无头调度，涵盖失败关闭净室隔离、流式进展滑动续租、实时 `board/` 新鲜继任收口、超阈值自动微片化与检查点、双围栏副产物分级、子模块与冒烟预检、草稿补丁抢救、零漂移补跑及独立 `<run_id>_bill.md` 账单。
+- [cae-writing 技能](template/user-guard/skills/cae-writing/SKILL.md)：提供“科学立意漏斗提纲 → 完整前提事实卡 → 干净上下文整篇执笔”三工件审写物理隔离流程、六体裁正向结构参考，以及紧凑禁代写净室盲读与回源事实守恒双轨核验，不注册常驻钩子。
 - [fleet-evolve 技能](template/user-guard/skills/fleet-evolve/SKILL.md)：仅留本仓库与云端巡检使用，不向业务课题客户端分发（云端导出时另从 `template/cloud-gemini/` 派生第五项研究档案技能 `cfd-sciml-research-dossier`）。
 
-[fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json) 显式声明当期大版本主力交互端 `epoch_primary_client`（当前锚定 `antigravity`，全面解绑原生子代理与工作流外置票据及账单拦截，其余三端专职按需无头工兵、异构 `--clean-room` 盲审与应急备用）。该配置文件同时统一管理五个动态角色槽位（`orchestrator`、`math`、`code`、`review`、`fast`）、`native_agent_profiles`、`runtime_tunables`、`subscription_matrix` 与 `capability_ledger`。本机私有覆盖写入不进 Git 的同级 `fleet_profile.local.json`（安装、升级与 `--uninstall` 全流程自动保留）。只读代理语义收敛于 [agents_spec.json](template/_shared/agents_spec.json)。常驻文档不硬编码时期性模型名、静态日期或插件版本数字；版本以 `template/user-guard/plugin.json` 为唯一真源，演进历史记入 Git 与 `CHANGELOG.md`。
+[fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json) 显式声明当期大版本主力交互端 `epoch_primary_client`（当前锚定 `antigravity`，全面解绑原生子代理与工作流外置票据及账单拦截，并默认阻断同端嵌套拉起无头 `agy` CLI；其余三端专职按需无头工兵、异构 `--clean-room` 盲审与应急备用）。该配置文件同时统一管理五个动态角色槽位（`orchestrator`、`math`、`code`、`review`、`fast`）、`native_agent_profiles`、`runtime_tunables`、`subscription_matrix` 与 `capability_ledger`。本机私有覆盖写入不进 Git 的同级 `fleet_profile.local.json`（安装、升级与 `--uninstall` 全流程自动保留）。只读代理语义收敛于 [agents_spec.json](template/_shared/agents_spec.json)。常驻文档不硬编码时期性模型名、静态日期或插件版本数字；版本以 `template/user-guard/plugin.json` 为唯一真源，演进历史记入 Git 与 `CHANGELOG.md`。
 
 ### 仓库三层切分与公开文档四级维护
 
 | 层次 | 归属路径 | 维护与更新边界 |
 | --- | --- | --- |
-| 项目主体代码层 | `install.py`、`install.ps1`、`install.sh`、`template/user-guard/hooks/`（单入口 `uguard_hook.py`、精简三端薄钩子与单向 `_lib/uguard_core.py`）、`template/_shared/agents_spec.json`、`cae_harness.py`、`coverage_gate.py`、`release_gate.py`、`cloud_handoff_guard.py` 及 `_harness/`、`cae-axioms/` 全部脚本与 `lean/`、`fleet_state.py`、`ccswitch_admin.py`、`router.py`、`template/cloud-gemini/`、`tools/cloud-relay/`、文档与 `tests/` | 受 Git、全量离线回归与跨平台 UTF-8 POSIX 字节序 `core_sha256` 校验锁约束；仅经明确批准的工程开发修改，且 `cae-axioms` 数学与验证语义冻结零削弱。 |
+| 项目主体代码层 | `install.py`、`install.ps1`、`install.sh`、`template/user-guard/hooks/`（单入口 `uguard_hook.py`、精简三端薄钩子与单向 `_lib/uguard_core.py`）、`template/_shared/agents_spec.json`、`cae_harness.py`、`coverage_gate.py`、`release_gate.py`、`cloud_handoff_guard.py` 及 `_harness/`、`cae-axioms/` 全部脚本与 `lean/`、`fleet_state.py`、`ccswitch_admin.py`、`router.py`、`template/cloud-gemini/`、`tools/cloud-relay/`、文档与 `tests/` | 受 Git、全量离线回归、跨平台 UTF-8 POSIX 字节序 `core_sha256` 校验锁及 `fleet_state.py` 结案双核子进程硬验约束；仅经明确批准的工程开发修改，且 `cae-axioms` 数学与验证语义冻结零削弱。 |
 | 项目自更新层 | `fleet_profile.json`、`fleet_profile.local.json`（不进 Git）、`fleet-evolve`、`install.py --audit-upgrade` | 零写盘只读采集四端能力矩阵与演进信号，大版本主力切换与推荐矩阵调整须用户审定。 |
 | 分发给其他 Agent 的配置层 | 本机 `~/.gemini/config/plugins/user-guard/`、`~/.codex/`、`~/.claude/`、`~/.dsh/`，以及 `install.py --export-cloud-skills` 输出目录 | 声明式 `InstallPlan` 原子分发，`--uninstall` 精确剥离受管围栏并保留用户前后自定义规则与 `fleet_profile.local.json`；云端导出自动保护已有私有 `layer3-*.md`。 |
 
@@ -44,7 +44,7 @@
 | `--app dsh` | 同步 `~/.dsh/AGENTS.md`（写明 `native_file_sandbox` 与 `no_lifecycle_hooks`）与 3 项课题技能，不动 `.credentials.yaml`。 |
 | `--export-cloud-skills` | 从 `template/user-guard/` 与 `template/cloud-gemini/` 同源导出 5 项云端技能（含 `coverage_gate.py`、`release_gate.py`、`.lean.txt` 与 `restore_lean_files.py`），保护私有 `layer3-*.md`；配合 `--verify-handoff` 与 `--apply-handoff` 合入云端批次。 |
 
-单入口调度器 `uguard_hook.py` 串联精简确定性的三端薄钩子。`session_context_loader.py` 与 `user_words.py` 负责压缩恢复时置顶注入课题三行锚点与用户原话。`status_guard.py` 负责显式读写禁区（`deny_read_paths` 与 `deny_write_paths`）、跨机 UNC 拦截、受保护状态目录写锁、不透明内联脚本确认、外部重负载持票与 `git push` 或 `git tag` 确认。`reply_repeat_guard.py` 与 `handoff_gate.py` 分别负责空输出追回、测试失败防谎报、外部重负载按 `run_id` 单次不死锁核销及活跃窗口高水位温和提醒。
+单入口调度器 `uguard_hook.py` 串联精简确定性的三端薄钩子。`session_context_loader.py` 与 `user_words.py` 负责三端首轮（含无 `USER_INPUT` 子代理与 `/teamwork` 绑定目录回溯）幂等静默注入及压缩恢复置顶恢复课题三行锚点与用户原话。`status_guard.py` 负责显式读写禁区（`deny_read_paths` 与 `deny_write_paths`）、跨机 UNC 拦截、受保护状态目录写锁、可信 `/teamwork` 父子单子目录授权、外部目录租约精确隔离、不透明内联脚本确认、外部重负载持票与 `git push` 或 `git tag` 确认。`reply_repeat_guard.py` 与 `handoff_gate.py` 分别负责空输出追回、测试失败防谎报、外部重负载按 `run_id` 单次不死锁核销，以及保护活跃 `/goal`、`/swarm` 与 `/teamwork` 协调态的高水位温和提醒。
 
 ## 本机探针、上游回归与发版硬门禁
 

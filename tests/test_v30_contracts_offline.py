@@ -199,9 +199,10 @@ class TestV30ContractsOffline(unittest.TestCase):
         session_context_loader.handle_pre_invocation({"conversationId": "goal-en", "transcriptPath": str(tp_en)})
         self.assertFalse(handoff_gate.load_gate_state(self.state, "goal-en")["isGoalActive"])
 
-        # 3) drain 阶段放行 browser_close 与 /.system_generated/swarm/plan.json，同时仍阻断 browser_click 与新建 schedule
+        # 3) drain 阶段放行 browser_close 与 brain 公开交接文档，同时阻断 /.system_generated/swarm/plan.json、browser_click 与新建 schedule
         cid_dr = "drain-exc-01"
         brain_plan = self.root / "brain" / cid_dr / ".system_generated" / "swarm" / "plan.json"
+        brain_handoff = self.root / "brain" / cid_dr / "handoff_summary.md"
         brain_plan.parent.mkdir(parents=True, exist_ok=True)
         st = handoff_gate.load_gate_state(self.state, cid_dr)
         st["phase"] = "drain"
@@ -230,7 +231,8 @@ class TestV30ContractsOffline(unittest.TestCase):
             )["decision"],
             "deny",
         )
-        self.assertTrue(handoff_gate._is_handoff_target(str(brain_plan), cid_dr, str(self.project), [str(self.project)]))
+        self.assertFalse(handoff_gate._is_handoff_target(str(brain_plan), cid_dr, str(self.project), [str(self.project)]))
+        self.assertTrue(handoff_gate._is_handoff_target(str(brain_handoff), cid_dr, str(self.project), [str(self.project)]))
 
     def test_d3_single_entry_uguard_hook_and_stop_filters(self) -> None:
         """D3: 单入口 uguard_hook.py 合并响应与 policy.json 热切换；过滤 /teamwork 过渡消息；Gate C 豁免 skill/plugin 目录；外部账单保持硬拦。"""

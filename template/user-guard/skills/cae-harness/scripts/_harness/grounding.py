@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import bisect
 import collections
 import contextlib
+from decimal import Decimal, InvalidOperation
 import fnmatch
 from fractions import Fraction
 import json
@@ -16,6 +18,7 @@ import subprocess
 import tempfile
 import tomllib
 from pathlib import Path
+from typing import Any, Dict, List, Tuple
 
 from . import _facade
 from .config import (
@@ -1287,13 +1290,21 @@ def _hygiene_audit_theorem_shells(rel_path, doc_text, record):
             if _HYGIENE_PROOF_DEFERRED_RE.search(line):
                 deferred = True
         # 额外检测单条空壳定理或空证明块（仅含 \label/\index 或残留 TODO/sorry/admit）
-        joined_active = '\n'.join(f'<<L{ln}>>{txt}' for ln, txt in active_lines)
+        clean_active_lines = [txt for _, txt in active_lines]
+        active_line_nos = [ln for ln, _ in active_lines]
+        clean_joined = '\n'.join(clean_active_lines)
+        line_offsets = []
+        running_off = 0
+        for txt_ln in clean_active_lines:
+            line_offsets.append(running_off)
+            running_off += len(txt_ln) + 1
         env_union = '|'.join(re.escape(e) for e in sorted(claim_envs | {'proof'}))
-        block_pat = re.compile(rf'<<L(\d+)>>[^\n]*?\\begin\{{({env_union})\*?\}}([\s\S]*?)\\end\{{\2\*?\}}')
-        for bm in block_pat.finditer(joined_active):
-            b_line = int(bm.group(1))
-            b_env = bm.group(2)
-            b_body = re.sub(r'<<L\d+>>', '\n', bm.group(3))
+        block_pat = re.compile(rf'\\begin\{{({env_union})\*?\}}([\s\S]*?)\\end\{{\1\*?\}}')
+        for bm in block_pat.finditer(clean_joined):
+            off_idx = max(0, bisect.bisect_right(line_offsets, bm.start()) - 1)
+            b_line = active_line_nos[off_idx] if active_line_nos else 1
+            b_env = bm.group(1)
+            b_body = bm.group(2)
             b_body = re.sub(r'^\s*\[[^\]]*\]', '', b_body)
             b_body = re.sub(r'\\(?:label|index|qedhere)\s*\{[^}]*\}', ' ', b_body)
             if not b_body.strip():
@@ -1642,23 +1653,360 @@ def _git_changed_svg_paths(git_toplevel, verified_commit, git_env):
     return changed
 
 
+_CONSERVATION_DEFAULT_THEOREM_ENVS = frozenset({
+    'theorem', 'lemma', 'proposition', 'corollary', 'assumption',
+    'axiom', 'definition', 'conjecture', 'claim', 'hypothesis',
+})
+_NEWTHEOREM_DECL_RE = re.compile(r'\\newtheorem\*?\s*\{\s*([A-Za-z][A-Za-z0-9_*]*)\s*\}')
+_TEX_STRIP_CMD_RE = re.compile(
+    r'\\(?:label|ref|eqref|[Cc]ref|pageref|autoref|cite[A-Za-z*]*|includegraphics|usepackage|'
+    r'bibliographystyle|bibliography|hspace\*?|vspace\*?|setcounter|addtocounter|setlength|addtolength)\b'
+)
+_TEX_LAYOUT_LEN_RE = re.compile(
+    r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*(?:true\s*)?'
+    r'(?:pt|bp|mm|cm|in|dd|cc|sp|em|ex|mu|\\(?:textwidth|linewidth|columnwidth|paperwidth|paperheight|baselineskip))\b'
+)
+_TEX_TABULAR_REPEAT_RE = re.compile(r'\*\{\s*\d+\s*\}')
+_SCI_CONSERVATION_NUM_RE = re.compile(
+    r'(?<![A-Za-z0-9_\\])(?:'
+    r'(?P<t_m>[+-]?(?:\d+\.\d+|\d+|\.\d+))\s*(?:\\times|\\cdot)\s*10\s*\^\s*(?:\{\s*(?P<t_e1>[+-]?\d+)\s*\}|(?P<t_e2>[+-]?\d))'
+    r'|(?P<sci>[+-]?(?:\d+\.\d+|\d+|\.\d+)[eE][+-]?\d+)\b'
+    r'|(?P<num>[+-]?(?:\d+\.\d+|\.\d+|\d+))(?![A-Za-z0-9_])'
+    r')'
+)
+_TEX_MATH_SPAN_RE = re.compile(
+    r'(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\\)\$[^$]+?(?<!\\)\$|'
+    r'\\begin\{(?:equation|align|gather|multline|eqnarray)\*?\}[\s\S]*?\\end\{(?:equation|align|gather|multline|eqnarray)\*?\})'
+)
+
+
+def _strip_unescaped_tex_comment(line: str) -> str:
+    idx = 0
+    n = len(line)
+    while idx < n:
+        if line[idx] == '%':
+            bs_count = 0
+            k = idx - 1
+            while k >= 0 and line[k] == '\\':
+                bs_count += 1
+                k -= 1
+            if bs_count % 2 == 0:
+                return line[:idx]
+        idx += 1
+    return line
+
+
+def _blank_tex_command_args(text: str) -> str:
+    chars = list(text)
+    n = len(chars)
+    for m in _TEX_STRIP_CMD_RE.finditer(text):
+        pos = m.end()
+        # 跳过可选 [..] 与必选 {..} 参数（最多连续 2 组）
+        for _ in range(3):
+            while pos < n and chars[pos] in ' \t':
+                pos += 1
+            if pos >= n or chars[pos] not in '[{':
+                break
+            open_ch = chars[pos]
+            close_ch = ']' if open_ch == '[' else '}'
+            depth = 0
+            start_arg = pos
+            while pos < n:
+                ch = chars[pos]
+                if ch == '\\' and pos + 1 < n:
+                    pos += 2
+                    continue
+                if ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        pos += 1
+                        break
+                pos += 1
+            for b_i in range(start_arg, min(pos, n)):
+                if chars[b_i] != '\n':
+                    chars[b_i] = ' '
+    return ''.join(chars)
+
+
+def _unwrap_siunitx_num(text: str) -> str:
+    return re.sub(r'\\num\s*(?:\[[^\]]*\]\s*)?\{\s*([^{}]+?)\s*\}', r' \1 ', text)
+
+
+def _canonical_decimal_key(dec_val: Decimal) -> str:
+    if dec_val == 0:
+        return '0'
+    norm = dec_val.normalize()
+    return format(norm, 'f') if -6 <= norm.adjusted() <= 12 else format(norm, 'e')
+
+
+def _extract_tex_conservation_features(doc_text: str) -> Dict[str, Any]:
+    raw_lines = doc_text.splitlines()
+    uncommented = [_strip_unescaped_tex_comment(ln) for ln in raw_lines]
+    custom_envs = set(_CONSERVATION_DEFAULT_THEOREM_ENVS)
+    for ln in uncommented:
+        for nm in _NEWTHEOREM_DECL_RE.finditer(ln):
+            custom_envs.add(nm.group(1).rstrip('*'))
+    full_uncommented = '\n'.join(uncommented)
+    begin_doc = re.search(r'\\begin\s*\{\s*document\s*\}', full_uncommented)
+    end_doc = re.search(r'\\end\s*\{\s*document\s*\}', full_uncommented)
+    body_start = begin_doc.end() if begin_doc else 0
+    body_end = end_doc.start() if (end_doc and end_doc.start() >= body_start) else len(full_uncommented)
+
+    line_offsets = []
+    off = 0
+    for ln in uncommented:
+        line_offsets.append(off)
+        off += len(ln) + 1
+
+    def _line_at(char_offset: int) -> int:
+        if not line_offsets:
+            return 1
+        return max(1, bisect.bisect_right(line_offsets, char_offset))
+
+    raw_body = full_uncommented[body_start:body_end]
+    # 1) 提取定理类环境签名（在抹除 \label 之前先记录标签与数学公式签名）
+    env_union = '|'.join(re.escape(e) for e in sorted(custom_envs))
+    theorems = []
+    if env_union:
+        thm_pat = re.compile(rf'\\begin\s*\{{\s*({env_union})(\*?)\s*\}}([\s\S]*?)\\end\s*\{{\s*\1\2\s*\}}')
+        for tm in thm_pat.finditer(raw_body):
+            env_name = tm.group(1)
+            thm_line = _line_at(body_start + tm.start())
+            inner = tm.group(3)
+            lbl_m = re.search(r'\\label\s*\{\s*([^}]*)\s*\}', inner)
+            lbl = lbl_m.group(1).strip() if lbl_m else ''
+            cleaned_inner = _blank_tex_command_args(inner)
+            cleaned_inner = re.sub(r'^\s*\[[^\]]*\]', '', cleaned_inner)
+            math_spans = [re.sub(r'\s+', '', m.group(0)) for m in _TEX_MATH_SPAN_RE.finditer(cleaned_inner)]
+            prose_skeleton = re.sub(r'\s+', ' ', cleaned_inner).strip()
+            thm_nums = []
+            for nm in _SCI_CONSERVATION_NUM_RE.finditer(_unwrap_siunitx_num(cleaned_inner)):
+                dv = _match_to_decimal(nm)
+                if dv is not None:
+                    thm_nums.append(_canonical_decimal_key(dv))
+            sig_basis = '|'.join(math_spans) if math_spans else prose_skeleton
+            theorems.append({
+                'env': env_name,
+                'label': lbl,
+                'line': thm_line,
+                'math_signature': sig_basis,
+                'numbers': thm_nums,
+            })
+
+    # 2) 提取科学定量数值
+    sanitized = _blank_tex_command_args(raw_body)
+    sanitized = _TEX_LAYOUT_LEN_RE.sub(lambda m: ' ' * len(m.group(0)), sanitized)
+    sanitized = _TEX_TABULAR_REPEAT_RE.sub(lambda m: ' ' * len(m.group(0)), sanitized)
+    sanitized = _unwrap_siunitx_num(sanitized)
+    numbers = []
+    for nm in _SCI_CONSERVATION_NUM_RE.finditer(sanitized):
+        dec_val = _match_to_decimal(nm)
+        if dec_val is None:
+            continue
+        literal = nm.group(0).strip()
+        num_line = _line_at(body_start + nm.start())
+        numbers.append({
+            'key': _canonical_decimal_key(dec_val),
+            'decimal': dec_val,
+            'literal': literal,
+            'line': num_line,
+        })
+    return {'numbers': numbers, 'theorems': theorems}
+
+
+def _match_to_decimal(nm: re.Match) -> Decimal | None:
+    try:
+        if nm.group('t_m') is not None:
+            exp_s = nm.group('t_e1') if nm.group('t_e1') is not None else nm.group('t_e2')
+            return Decimal(f"{nm.group('t_m')}e{exp_s}")
+        if nm.group('sci') is not None:
+            return Decimal(nm.group('sci'))
+        if nm.group('num') is not None:
+            return Decimal(nm.group('num'))
+    except (InvalidOperation, ValueError):
+        return None
+    return None
+
+
+def _compare_tex_conservation(
+    rel_path: str,
+    before_text: str,
+    after_text: str,
+    *,
+    allow_diff_updates: bool = False,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    before_feat = _extract_tex_conservation_features(before_text)
+    after_feat = _extract_tex_conservation_features(after_text)
+    b_counts = collections.Counter(item['key'] for item in before_feat['numbers'])
+    a_counts = collections.Counter(item['key'] for item in after_feat['numbers'])
+
+    b_by_key: Dict[str, List[Dict[str, Any]]] = {}
+    for item in before_feat['numbers']:
+        b_by_key.setdefault(item['key'], []).append(item)
+    a_by_key: Dict[str, List[Dict[str, Any]]] = {}
+    for item in after_feat['numbers']:
+        a_by_key.setdefault(item['key'], []).append(item)
+
+    removed_nums: List[Dict[str, Any]] = []
+    for key, cnt in (b_counts - a_counts).items():
+        for item in b_by_key.get(key, ())[:cnt]:
+            removed_nums.append({'value': key, 'literal': item['literal'], 'before_line': item['line']})
+    added_nums: List[Dict[str, Any]] = []
+    for key, cnt in (a_counts - b_counts).items():
+        for item in a_by_key.get(key, ())[:cnt]:
+            added_nums.append({'value': key, 'literal': item['literal'], 'after_line': item['line']})
+
+    # 诊断符号翻转（+x -> -x）与指数/数量级篡改（mantissa 相同但 10^k 不同）
+    sign_flips = []
+    exponent_shifts = []
+    for rem in removed_nums:
+        rem_dec = Decimal(rem['value'])
+        for add in added_nums:
+            add_dec = Decimal(add['value'])
+            if rem_dec != 0 and add_dec == -rem_dec:
+                sign_flips.append({
+                    'before_literal': rem['literal'],
+                    'before_line': rem['before_line'],
+                    'after_literal': add['literal'],
+                    'after_line': add['after_line'],
+                })
+            elif rem_dec != 0 and add_dec != 0 and (rem_dec > 0) == (add_dec > 0):
+                ratio = abs(add_dec / rem_dec)
+                # 检查是否为 10^k (k != 0) 数量级漂移
+                for k_exp in (-6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6):
+                    if ratio == (Decimal(10) ** k_exp):
+                        exponent_shifts.append({
+                            'before_literal': rem['literal'],
+                            'before_line': rem['before_line'],
+                            'after_literal': add['literal'],
+                            'after_line': add['after_line'],
+                            'power_of_ten_shift': k_exp,
+                        })
+                        break
+
+    b_thms = before_feat['theorems']
+    a_thms = after_feat['theorems']
+    theorem_drifts: List[Dict[str, Any]] = []
+    if len(b_thms) != len(a_thms):
+        theorem_drifts.append({
+            'kind': 'theorem_count_changed',
+            'before_count': len(b_thms),
+            'after_count': len(a_thms),
+            'line': (a_thms[0]['line'] if a_thms else (b_thms[0]['line'] if b_thms else 1)),
+        })
+    for idx_t, (bt, at) in enumerate(zip(b_thms, a_thms), 1):
+        if bt['env'] != at['env'] or bt['math_signature'] != at['math_signature'] or bt['numbers'] != at['numbers']:
+            theorem_drifts.append({
+                'kind': 'theorem_premise_or_formula_changed',
+                'index': idx_t,
+                'env': at['env'],
+                'label': at['label'] or bt['label'],
+                'before_line': bt['line'],
+                'after_line': at['line'],
+            })
+
+    diff_summary = {
+        'file': rel_path,
+        'numbers_conserved': not removed_nums and not added_nums,
+        'theorems_conserved': not theorem_drifts,
+        'removed_numbers': removed_nums,
+        'added_numbers': added_nums,
+        'sign_flips': sign_flips,
+        'exponent_shifts': exponent_shifts,
+        'theorem_drifts': theorem_drifts,
+    }
+    findings: List[Dict[str, Any]] = []
+    if not allow_diff_updates:
+        for sf in sign_flips:
+            findings.append({
+                'file': rel_path,
+                'line': sf['after_line'],
+                'category': 'scientific_number_sign_flip',
+                'token': f"{sf['before_literal']} -> {sf['after_literal']}",
+                'reason': '改稿前后定量数值发生正负号翻转（如确系数据更新请传 --allow-diff-updates）',
+            })
+        for es in exponent_shifts:
+            findings.append({
+                'file': rel_path,
+                'line': es['after_line'],
+                'category': 'scientific_number_exponent_shift',
+                'token': f"{es['before_literal']} -> {es['after_literal']}",
+                'reason': f"改稿前后科学记数数量级发生 10^{es['power_of_ten_shift']} 偏移（如确系数据更新请传 --allow-diff-updates）",
+            })
+        if (removed_nums or added_nums) and not sign_flips and not exponent_shifts:
+            sample_tok = (
+                f"-{removed_nums[0]['literal']}" if removed_nums else f"+{added_nums[0]['literal']}"
+            )
+            sample_line = (
+                added_nums[0]['after_line'] if added_nums else removed_nums[0]['before_line']
+            )
+            findings.append({
+                'file': rel_path,
+                'line': sample_line,
+                'category': 'scientific_number_drift',
+                'token': sample_tok,
+                'reason': (
+                    f'改稿前后科学数值集合不守恒（删减 {len(removed_nums)} 处、新增 {len(added_nums)} 处；'
+                    '如确系主动更新算例数据请传 --allow-diff-updates）'
+                ),
+            })
+        elif (len(removed_nums) > len(sign_flips) + len(exponent_shifts)) or (
+            len(added_nums) > len(sign_flips) + len(exponent_shifts)
+        ):
+            sample_line = added_nums[0]['after_line'] if added_nums else removed_nums[0]['before_line']
+            findings.append({
+                'file': rel_path,
+                'line': sample_line,
+                'category': 'scientific_number_drift',
+                'token': f'-{len(removed_nums)}/+{len(added_nums)}',
+                'reason': '改稿前后存在额外的科学数值增删漂移（如确系主动更新算例数据请传 --allow-diff-updates）',
+            })
+        for td in theorem_drifts:
+            findings.append({
+                'file': rel_path,
+                'line': td.get('after_line') or td.get('line') or 1,
+                'category': 'theorem_conservation_drift',
+                'token': td.get('label') or td.get('env') or td['kind'],
+                'reason': f"改稿前后定理环境发生变更 ({td['kind']})；如确系主动修订定理请传 --allow-diff-updates",
+            })
+    return diff_summary, findings
+
+
 def audit_doc_grounding(
     target_path,
     root_dir=None,
     *,
     base_ref=None,
+    diff_ref=None,
+    before_file=None,
+    allow_diff_updates=False,
     allow_files=None,
     extra_allowed_text='',
     doc_hygiene=False,
     hygiene_only=False,
     mode='auto',
 ):
-    """对目标文档或目录执行零黑名单确定性事实锚定核验（支持 auto / software / paper 模式）。"""
+    """对目标文档或目录执行零黑名单确定性事实锚定核验（支持 auto / software / paper 模式及 --diff-ref / --before 守恒核验）。"""
     if mode not in ('auto', 'software', 'paper'):
         raise HarnessError(f'无效的 check-grounding 模式: {mode!r}（仅支持 auto, software, paper）')
+    if diff_ref and before_file:
+        raise HarnessError('--diff-ref 与 --before 互斥，请仅指定其中一种旧稿基线')
     target = Path(target_path).expanduser().resolve()
     if not target.exists():
         raise HarnessError(f'目标路径不存在: {target}')
+    resolved_before_file = None
+    if before_file:
+        if not target.is_file():
+            raise HarnessError('--before <旧稿路径> 仅支持单文件 --target 对比；目录级对比请使用 --diff-ref <git_ref>')
+        bf_cand = Path(before_file).expanduser()
+        for anc in (bf_cand, *bf_cand.parents):
+            if os.path.lexists(anc) and _is_link(anc):
+                raise HarnessError(f'--before 拒绝读取符号链接路径: {before_file}')
+        if not bf_cand.is_file():
+            raise HarnessError(f'--before 旧稿文件不存在或不可读: {before_file}')
+        resolved_before_file = bf_cand.resolve()
     if root_dir is not None:
         root = Path(root_dir).expanduser().resolve()
         if not root.exists() or not root.is_dir():
@@ -1677,11 +2025,15 @@ def audit_doc_grounding(
         resolved_allow_files.append(ep.resolve())
     git_toplevel = None
     verified_commit = None
+    verified_diff_commit = None
     git_env = _clean_git_env()
-    if base_ref:
-        ref_str = str(base_ref).strip()
+    for ref_val, is_diff_ref in ((base_ref, False), (diff_ref, True)):
+        if not ref_val:
+            continue
+        ref_str = str(ref_val).strip()
+        label_flag = '--diff-ref' if is_diff_ref else '--base-ref'
         if not ref_str or ref_str.startswith('-'):
-            raise HarnessError(f'无效的 Git 基线引用: {base_ref!r}')
+            raise HarnessError(f'无效的 Git 引用 ({label_flag}): {ref_val!r}')
         try:
             top_proc = subprocess.run(
                 ['git', '-C', str(root), 'rev-parse', '--show-toplevel'],
@@ -1692,13 +2044,16 @@ def audit_doc_grounding(
                 env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise HarnessError(f'无法核验 Git 基线引用 {ref_str!r}: {exc}') from exc
+            raise HarnessError(f'无法核验 Git 引用 {ref_str!r}: {exc}') from exc
         if top_proc.returncode != 0 or not top_proc.stdout.strip():
-            raise HarnessError(f'目标目录不在有效的 Git 仓库内，无法使用 --base-ref: {root}')
+            raise HarnessError(f'目标目录不在有效的 Git 仓库内，无法使用 {label_flag}: {root}')
         if ver_proc.returncode != 0 or not ver_proc.stdout.strip():
-            raise HarnessError(f'无效的 Git 基线引用: {ref_str}')
+            raise HarnessError(f'无效的 Git 引用 ({label_flag}): {ref_str}')
         git_toplevel = Path(top_proc.stdout.strip()).resolve()
-        verified_commit = ver_proc.stdout.strip()
+        if is_diff_ref:
+            verified_diff_commit = ver_proc.stdout.strip()
+        else:
+            verified_commit = ver_proc.stdout.strip()
     is_upstream_repo = detect_workspace_mode(root)['is_upstream_config_repo']
     effective_hygiene = bool(doc_hygiene or hygiene_only)
     doc_files = []
@@ -1746,6 +2101,7 @@ def audit_doc_grounding(
     checked_files = []
     hygiene_entries = []
     hygiene_paths = {}
+    conservation_diffs = []
     for fpath, rel in doc_files:
         ext_low = fpath.suffix.lower()
         is_hygiene_doc = ext_low in ('.md', '.tex', '.rst')
@@ -1770,6 +2126,33 @@ def audit_doc_grounding(
                 raw_doc = ''
         else:
             raw_doc = _optional_text(fpath)
+        if resolved_before_file is not None and (file_mode == 'paper' or ext_low == '.tex'):
+            try:
+                before_raw = resolved_before_file.read_bytes().decode('utf-8-sig')
+            except UnicodeDecodeError as b_uerr:
+                raise HarnessError(f'--before 旧稿包含非法非 UTF-8 字节: offset={b_uerr.start}') from b_uerr
+            c_diff, c_finds = _compare_tex_conservation(
+                rel, before_raw, raw_doc or '', allow_diff_updates=bool(allow_diff_updates),
+            )
+            conservation_diffs.append(c_diff)
+            all_findings.extend(c_finds)
+        elif verified_diff_commit and git_toplevel and (file_mode == 'paper' or ext_low == '.tex'):
+            resolved_doc = fpath.resolve()
+            if resolved_doc.is_relative_to(git_toplevel):
+                git_rel_d = resolved_doc.relative_to(git_toplevel).as_posix()
+                try:
+                    d_proc = subprocess.run(
+                        ['git', '-C', str(git_toplevel), 'show', f'{verified_diff_commit}:{git_rel_d}'],
+                        env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
+                    )
+                    if d_proc.returncode == 0:
+                        c_diff, c_finds = _compare_tex_conservation(
+                            rel, d_proc.stdout, raw_doc or '', allow_diff_updates=bool(allow_diff_updates),
+                        )
+                        conservation_diffs.append(c_diff)
+                        all_findings.extend(c_finds)
+                except (OSError, subprocess.SubprocessError):
+                    pass
         if (effective_hygiene or file_mode == 'paper') and (is_hygiene_doc or (not hygiene_only and ext_low == '.svg')):
             hygiene_entries.append((rel, raw_doc))
             hygiene_paths[rel] = fpath
@@ -1839,6 +2222,11 @@ def audit_doc_grounding(
     }
     if release_sync is not None:
         report['release_sync'] = release_sync
+    if diff_ref or before_file:
+        report['diff_ref'] = diff_ref or None
+        report['before_file'] = str(resolved_before_file) if resolved_before_file is not None else None
+        report['allow_diff_updates'] = bool(allow_diff_updates)
+        report['conservation_diff'] = conservation_diffs
     return report
 
 
@@ -1847,6 +2235,9 @@ def cmd_check_grounding(args):
         args.target,
         args.root or None,
         base_ref=args.base_ref or None,
+        diff_ref=getattr(args, 'diff_ref', '') or None,
+        before_file=getattr(args, 'before', '') or None,
+        allow_diff_updates=bool(getattr(args, 'allow_diff_updates', False)),
         allow_files=args.allow_from_file or (),
         doc_hygiene=bool(getattr(args, 'doc_hygiene', False)),
         hygiene_only=bool(getattr(args, 'hygiene_only', False)),

@@ -132,6 +132,10 @@ def _default_compaction_state(conversation_id: str) -> Dict[str, Any]:
         "latestUserBannerReport": False,
         "isGoalActive": False,
         "latestGoalStepIndex": -1,
+        "initialAnchorsInjected": False,
+        "hasNativeOrchestratorCommand": False,
+        "latestOrchestratorToolStep": -1,
+        "isNativeOrchestratorActive": False,
         "pendingControlSteps": {},
         "controlFullSignature": [],
         "controlFullCheckedAt": 0.0,
@@ -149,7 +153,10 @@ def _load_compaction_state(state_file: Path, conversation_id: str) -> Dict[str, 
             merged = dict(default)
             merged.update(data)
             if int(data.get("telemetryVersion", 1)) < default["telemetryVersion"]:
-                for key in default.keys() - {"lastInjectedCheckpointStep", "priorInjectedCheckpointStep", "lastArchivedCheckpointStep", "explicitResumeInjected"}:
+                for key in default.keys() - {
+                    "lastInjectedCheckpointStep", "priorInjectedCheckpointStep",
+                    "lastArchivedCheckpointStep", "explicitResumeInjected", "initialAnchorsInjected",
+                }:
                     merged[key] = default[key]
             for key in ("scannedTranscriptIdentity", "scannedTranscriptAnchor", "scannedTranscriptMtimeNs",
                         "priorInjectedCheckpointStep", "lastArchivedCheckpointStep", "archiveComplete", "archiveCoverage", "lastExplicitCompact"):
@@ -269,7 +276,9 @@ def _reset_compaction_state_preserving_archive(
     preserved_complete = bool(state.get("archiveComplete", False))
     preserved_coverage = state.get("archiveCoverage") if isinstance(state.get("archiveCoverage"), dict) else {}
     preserved_pending = state.get("pendingArchive") if isinstance(state.get("pendingArchive"), dict) else None
+    preserved_init_anchors = bool(state.get("initialAnchorsInjected", False))
     state.update(_default_compaction_state(state["conversationId"]))
+    state["initialAnchorsInjected"] = preserved_init_anchors
     state["lastInjectedCheckpointStep"] = last_injected_cp
     state["priorInjectedCheckpointStep"] = prior_injected_cp
     state["lastArchivedCheckpointStep"] = preserved_archived_cp
@@ -419,6 +428,8 @@ def _scan_transcript_incrementally(
     latest_step = max(int(state.get("latestStepIndex", -1)), latest_scanned_step)
     latest_ctx_tokens = max(0, int(state.get("latestContextTokens", 0)))
     latest_ctx_step = int(state.get("latestContextStep", -1))
+    has_orch_cmd = bool(state.get("hasNativeOrchestratorCommand", False))
+    latest_orch_tool_step = int(state.get("latestOrchestratorToolStep", -1))
 
     max_tracked_images = int(_resolve_loader_policy("antigravity")["max_tracked_images"])
 
@@ -493,8 +504,19 @@ def _scan_transcript_incrementally(
 
         if s_type == "USER_INPUT" or s_source == "USER_EXPLICIT":
             has_user = True
-            raw_u = user_words.clean_user_content(step.get("content") or step.get("text") or step.get("user_input"))
+            raw_cand = step.get("content") or step.get("text")
+            if not isinstance(raw_cand, str) or not raw_cand.strip():
+                ui_obj = step.get("user_input")
+                if isinstance(ui_obj, str):
+                    raw_cand = ui_obj
+                elif isinstance(ui_obj, dict) and isinstance(ui_obj.get("items"), list):
+                    raw_cand = "\n".join(
+                        str(it.get("text") or "") for it in ui_obj["items"] if isinstance(it, dict)
+                    )
+            raw_u = user_words.clean_user_content(raw_cand or "")
             pending_manual_compact = bool(MANUAL_COMPACT_RE.match(raw_u))
+            if re.match(r"^\s*(?:@\[[^\]]+\]\s*)*/(?:swarm|teamwork)(?:\s|$)", raw_u, re.I):
+                has_orch_cmd = True
 
         if s_type == "SYSTEM_MESSAGE" and s_source in ("SYSTEM", "SYSTEM_SDK"):
             text = str(step.get("content") or "").strip()
@@ -527,6 +549,8 @@ def _scan_transcript_incrementally(
                 if not isinstance(tc, dict):
                     continue
                 tc_name = str(tc.get("name") or tc.get("tool_name") or "").strip()
+                if tc_name in ("swarm", "post_message", "swarm_wait", "read_board", "invoke_subagent") and isinstance(step_idx, int):
+                    latest_orch_tool_step = max(latest_orch_tool_step, step_idx)
                 if tc_name not in ("read_file", "view_file"):
                     continue
                 tc_args = tc.get("args") or tc.get("arguments")
@@ -571,6 +595,15 @@ def _scan_transcript_incrementally(
     state["latestStepIndex"] = latest_step
     state["latestContextTokens"] = latest_ctx_tokens
     state["latestContextStep"] = latest_ctx_step
+    state["hasNativeOrchestratorCommand"] = has_orch_cmd
+    state["latestOrchestratorToolStep"] = latest_orch_tool_step
+    state["isNativeOrchestratorActive"] = bool(
+        has_orch_cmd
+        and (
+            latest_orch_tool_step < 0
+            or (latest_step >= 0 and (latest_step - latest_orch_tool_step) <= 40)
+        )
+    )
     _reconcile_agy_controls(transcript_path, state, parsed_steps)
     state["updatedAt"] = get_current_iso_time()
     return True
@@ -2372,8 +2405,16 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
     last_injected_cp = int(state.get("lastInjectedCheckpointStep", -1))
     has_user_input = bool(state.get("hasExplicitUserInput", False))
 
-    # 子代理会话（无显式人类 USER_INPUT）不执行主会话原话注入与长会话交接门禁
+    # 子代理会话（无显式人类 USER_INPUT）不执行主会话原话注入与长会话交接门禁，但首轮单次注入课题三行锚点
     if not has_user_input:
+        sub_injected_steps: List[Dict[str, Any]] = []
+        if not state.get("initialAnchorsInjected", False):
+            sub_ws = _extract_payload_workspace_roots(payload)
+            sub_anchors = user_words.load_project_anchors_block(sub_ws, state_dir, conversation_id)
+            if sub_anchors:
+                state["initialAnchorsInjected"] = True
+                state_changed = True
+                sub_injected_steps.append({"systemMessage": {"systemMessage": sub_anchors}})
         if state_changed:
             user_words.atomic_write_json(state_file, state)
         if event_name == "PreInvocation" and (state_dir / f"{conversation_id}_repeat_guard.json").is_file():
@@ -2386,7 +2427,7 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
                 )
             except ImportError:
                 pass
-        return {"injectSteps": []}
+        return {"injectSteps": sub_injected_steps}
 
     pending_tickets = user_words.find_session_pending_tickets(conversation_id, state_dir)
     # Antigravity 专属长会话“原子收口 + 交接停机”硬门禁评估（懒加载以保持 --client codex 零依赖隔离）
@@ -2683,6 +2724,9 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
             if not agy_ws_roots and isinstance(payload, dict) and payload.get("cwd"):
                 agy_ws_roots = [str(payload["cwd"])]
             agy_anchors = user_words.load_project_anchors_block(agy_ws_roots, state_dir, conversation_id)
+            if agy_anchors and not state.get("initialAnchorsInjected", False):
+                state["initialAnchorsInjected"] = True
+                state_changed = True
             injected_blocks.append(build_compaction_system_message(
                 words, saved_md_path, trigger_reason, archive_status=archive_status, issues=issues,
                 source_paths=[str(transcript_path), str(transcript_path.parent / "transcript_full.jsonl")],
@@ -2705,6 +2749,14 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
              "unverifiedAnswers": unverified_answers, "issues": issues,
              "sessionMismatch": agy_session_mismatch},
         )
+
+    if not trigger_reason and not state.get("initialAnchorsInjected", False):
+        init_ws = _extract_payload_workspace_roots(payload)
+        init_anchors = user_words.load_project_anchors_block(init_ws, state_dir, conversation_id)
+        if init_anchors:
+            state["initialAnchorsInjected"] = True
+            state_changed = True
+            injected_blocks.insert(0, init_anchors)
 
     if gate_res.get("advisoryNotice") and not gate_res.get("mandateMessage"):
         injected_blocks.append(str(gate_res["advisoryNotice"]))
@@ -2740,10 +2792,44 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
     }
 
 
+def _extract_payload_workspace_roots(payload: Optional[Dict[str, Any]]) -> List[str]:
+    if not isinstance(payload, dict):
+        return []
+    raw_ws = payload.get("workspacePaths")
+    roots = [str(w).strip() for w in raw_ws if w and str(w).strip()] if isinstance(raw_ws, list) else []
+    cwd_val = str(payload.get("cwd") or "").strip()
+    if cwd_val and cwd_val not in roots:
+        roots.append(cwd_val)
+    return roots
+
+
+def _try_inject_early_agy_anchors(conversation_id: str, payload: Dict[str, Any], state_dir: Path) -> Dict[str, Any]:
+    if not user_words.valid_session_id(conversation_id):
+        return {"injectSteps": []}
+    ws_roots = _extract_payload_workspace_roots(payload)
+    if not ws_roots:
+        return {"injectSteps": []}
+    try:
+        with user_words.session_state_lock(state_dir, conversation_id):
+            state_file = state_dir / f"{conversation_id}_compaction.json"
+            state = _load_compaction_state(state_file, conversation_id)
+            if state.get("initialAnchorsInjected", False):
+                return {"injectSteps": []}
+            anchors = user_words.load_project_anchors_block(ws_roots, state_dir, conversation_id)
+            if not anchors:
+                return {"injectSteps": []}
+            state["initialAnchorsInjected"] = True
+            state["updatedAt"] = get_current_iso_time()
+            user_words.atomic_write_json(state_file, state)
+            return {"injectSteps": [{"systemMessage": {"systemMessage": anchors}}]}
+    except (TimeoutError, OSError):
+        return {"injectSteps": []}
+
+
 def handle_context_check(payload: Dict[str, Any], event_name: str = "PreInvocation") -> Dict[str, Any]:
     """
     统一处理 SessionStart 与 PreInvocation 事件：
-    1. 日常无新增 CHECKPOINT：按增量字节游标直接返回 {"injectSteps": []}，避免全文件重复扫描与重复注入；
+    1. 日常无新增 CHECKPOINT：按增量字节游标直接返回 {"injectSteps": []}（首轮若存在 .cae/project_anchors.md 则幂等单次注入）；
     2. 捕获新增 CHECKPOINT（或显式 compact/resume 信号）：提取全量用户原话落盘并精确注入 1 次。
     """
     if os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0"):
@@ -2753,8 +2839,8 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "PreInvocati
     explicit_source = str(payload.get("source") or payload.get("eventSource") or "").strip().lower()
 
     if explicit_source in ("startup", "fresh", "new", "clear", "reset"):
+        state_dir, logs_dir = get_data_dirs()
         if event_name == "SessionStart":
-            state_dir, logs_dir = get_data_dirs()
             user_words.sweep_stale_lock_files(state_dir, HOOKS_DIR)
             if (
                 user_words.valid_session_id(conversation_id)
@@ -2772,15 +2858,28 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "PreInvocati
                     reply_repeat_guard.clear_pending_empty_checks(state_dir, logs_dir, conversation_id, "antigravity", reset_path)
                 except ImportError:
                     pass
-        log_event(event_name, conversation_id, f"Explicit {explicit_source} start. Skipping injection.")
-        return {"injectSteps": []}
+        if explicit_source in ("clear", "reset") and user_words.valid_session_id(conversation_id):
+            with contextlib.suppress(TimeoutError, OSError):
+                with user_words.session_state_lock(state_dir, conversation_id):
+                    sf_rst = state_dir / f"{conversation_id}_compaction.json"
+                    if sf_rst.is_file():
+                        st_rst = _load_compaction_state(sf_rst, conversation_id)
+                        st_rst["initialAnchorsInjected"] = False
+                        user_words.atomic_write_json(sf_rst, st_rst)
+        early_res = _try_inject_early_agy_anchors(conversation_id, payload, state_dir)
+        log_event(event_name, conversation_id, f"Explicit {explicit_source} start.")
+        return early_res
 
-    if not transcript_path_str or not user_words.valid_session_id(conversation_id):
+    if not user_words.valid_session_id(conversation_id):
         return {"injectSteps": []}
+    if not transcript_path_str:
+        state_dir, _ = get_data_dirs()
+        return _try_inject_early_agy_anchors(conversation_id, payload, state_dir)
 
     transcript_path = user_words.resolve_compact_transcript_path(Path(transcript_path_str).expanduser())
     if not transcript_path.exists() or not transcript_path.is_file():
-        return {"injectSteps": []}
+        state_dir, _ = get_data_dirs()
+        return _try_inject_early_agy_anchors(conversation_id, payload, state_dir)
 
     state_dir, logs_dir = get_data_dirs()
     if event_name == "SessionStart":
@@ -2804,6 +2903,55 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ⑥ Codex 与 Claude Code 恢复协议适配
+
+def _native_initial_anchor_marker(state_dir: Path, client: str, session_id: str) -> Path:
+    safe_c = "claude" if client == "claude" else "codex"
+    return state_dir / f"{safe_c}_{session_id}_initial_anchors.json"
+
+
+def mark_native_initial_anchors_injected(state_dir: Path, client: str, session_id: str) -> None:
+    if not user_words.valid_session_id(session_id):
+        return
+    base_st = state_dir.parent if state_dir.name == "session-context" else state_dir
+    marker = _native_initial_anchor_marker(state_dir, client, session_id)
+    with contextlib.suppress(OSError, TimeoutError):
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with user_words.session_state_lock(base_st, f"init_anchor_{client}_{session_id}"):
+            if not (os.path.lexists(marker) and user_words._is_reparse_or_link(marker)):
+                user_words.atomic_write_json(marker, {"injected": True, "ts": get_current_iso_time()})
+
+
+def consume_native_initial_anchors_once(
+    payload: Dict[str, Any], *, state_dir: Path, client: str,
+) -> str:
+    """Codex 与 Claude 首轮 UserPromptSubmit 幂等单次注入课题三行锚点（无需改 hooks.json，独立于 transcript_path 与 handoff_mode）。"""
+    if os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0"):
+        return ""
+    sid = str(payload.get("session_id") or payload.get("conversation_id") or "").strip()
+    if not user_words.valid_session_id(sid):
+        return ""
+    roots = _extract_payload_workspace_roots(payload)
+    if not roots:
+        return ""
+    base_st = state_dir.parent if state_dir.name == "session-context" else state_dir
+    marker = _native_initial_anchor_marker(state_dir, client, sid)
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with user_words.session_state_lock(base_st, f"init_anchor_{client}_{sid}"):
+            if os.path.lexists(marker):
+                if user_words._is_reparse_or_link(marker):
+                    return ""
+                prev = user_words._read_state_json(marker)
+                if isinstance(prev, dict) and prev.get("injected") is True:
+                    return ""
+            anchors = user_words.load_project_anchors_block(roots, state_dir, sid)
+            if not anchors:
+                return ""
+            user_words.atomic_write_json(marker, {"injected": True, "ts": get_current_iso_time()})
+            return anchors
+    except (OSError, TimeoutError):
+        return ""
+
 
 def handle_codex_session_start(
     payload: Dict[str, Any],
@@ -2873,6 +3021,8 @@ def handle_codex_session_start(
     source_paths = result["segments"] or [item["path"] for item in saved.get("sources") or []]
     codex_asst_file = str(result.get("assistant_archive_file") or "").strip()
     codex_anchors = user_words.load_project_anchors_block([cwd_str] if cwd_str else [], state_dir, session_id or "")
+    if codex_anchors and session_id:
+        mark_native_initial_anchors_injected(state_dir, "codex", session_id)
     full_context = build_compaction_system_message(
         words, Path(saved["file"]) if saved.get("available") else None, f"Codex {source}",
         header="\n".join(lines), issues=result.get("issues"), source_paths=source_paths,
@@ -2955,6 +3105,8 @@ def handle_claude_session_start(
     claude_anchors = "" if session_mismatch else user_words.load_project_anchors_block(
         [claude_cwd] if claude_cwd else [], state_dir, claude_sid
     )
+    if claude_anchors and claude_sid:
+        mark_native_initial_anchors_injected(state_dir, "claude", claude_sid)
     full_context = build_compaction_system_message(
         words_for_ctx, Path(saved["file"]) if saved.get("available") else None, f"Claude {source}",
         header="\n".join(lines), issues=result["issues"], source_paths=segments_for_ctx,

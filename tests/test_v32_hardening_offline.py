@@ -904,12 +904,23 @@ class TestV32Batch1HarnessHardeningOffline(unittest.TestCase):
         self.assertFalse(s_sliced[0]["exceeds_inline_cap"])
         self.assertLess(s_sliced[0]["explicit_bytes"], 10 * 1024)
 
-        # 不带 file_line_ranges（整文件 > 512 KiB）-> 正常报 exceeds_inline_cap
+        # 不带 file_line_ranges（整文件 > 512 KiB）-> 默认要求分片，显式 allow_over_budget 时报 exceeds_inline_cap
+        with self.assertRaises(HARNESS_DISPATCH.HarnessError) as over_ctx:
+            HARNESS_DISPATCH._resolve_plan_streams(
+                args,
+                [{
+                    "stream_id": "S1", "kind": "review", "engine": "codex:gpt-6.2-sol",
+                    "target": str(self.ws), "files": ["big.py"],
+                    "subtask": "整文件核查",
+                }],
+                be,
+            )
+        self.assertEqual(over_ctx.exception.status, "over_input_budget_requires_sharding")
         s_full, _ = HARNESS_DISPATCH._resolve_plan_streams(
             args,
             [{
                 "stream_id": "S1", "kind": "review", "engine": "codex:gpt-6.2-sol",
-                "target": str(self.ws), "files": ["big.py"],
+                "target": str(self.ws), "files": ["big.py"], "allow_over_budget": True,
                 "subtask": "整文件核查",
             }],
             be,
@@ -3127,6 +3138,9 @@ class TestV330FullHardening(unittest.TestCase):
         self.assertTrue(any(rm_rf in s for s in shell_lex.extract_cmd_substitutions(comment_nf)))
 
         # C-3, H-3, M-3, L-1: Shell unwrapping, positional params, direct/interpreter scripts, git --work-tree, local vars
+        # 可信只读工具按当前加载的 status_guard 所属插件技能根判定：安装态回归时钩子来自已安装插件目录，须使用同源技能脚本。
+        loaded_harness = Path(status_guard.HOOKS_DIR).parent / "skills" / "cae-harness" / "scripts" / "cae_harness.py"
+        trusted_harness = loaded_harness if loaded_harness.is_file() else HARNESS_SCRIPT
         with mock.patch.dict(os.environ, {"USER_GUARD_STATE_DIR": str(st_dir), "USER_GUARD_LOGS_DIR": str(lg_dir)}):
             for adv_cmd in (
                 fake_hd,
@@ -3141,8 +3155,8 @@ class TestV330FullHardening(unittest.TestCase):
                 f"python3 \x22{outside.as_posix()}/run.py\x22",
                 f"bash --rcfile \x22{outside.as_posix()}/outside_run.sh\x22 -i",
                 f"git --work-tree={outside.as_posix()} checkout -f",
-                f"python3 \x22{HARNESS_SCRIPT}\x22 status --out {outside.as_posix()}/out.json",
-                f"python3 \x22{HARNESS_SCRIPT}\x22 read-plan --plan-dir {outside.as_posix()}",
+                f"python3 \x22{trusted_harness}\x22 status --out {outside.as_posix()}/out.json",
+                f"python3 \x22{trusted_harness}\x22 read-plan --plan-dir {outside.as_posix()}",
             ):
                 resp = status_guard.handle_pre_tool_use({
                     "conversationId": "sid_r2_adv",
@@ -3151,7 +3165,7 @@ class TestV330FullHardening(unittest.TestCase):
                 })
                 self.assertIn(resp.get("decision"), ("force_ask", "ask", "deny"), f"Expected block for: {adv_cmd} -> {resp}")
 
-            in_ws_cmd = f"OUT=\x22{ws.as_posix()}/ok.json\x22; python3 \x22{HARNESS_SCRIPT}\x22 status --output \x22$OUT\x22"
+            in_ws_cmd = f"OUT=\x22{ws.as_posix()}/ok.json\x22; python3 \x22{trusted_harness}\x22 status --output \x22$OUT\x22"
             resp_ok = status_guard.handle_pre_tool_use({
                 "conversationId": "sid_r2_ok",
                 "cwd": str(ws),

@@ -1,6 +1,6 @@
 ---
 name: cae-harness
-description: 面向 Gemini 云端环境的科学计算工程规则（R0-R11）、纯标准库科研防伪验证器（coverage_gate、release_gate、check-grounding）、原生子代理隔离编排与 Google Drive 交接预检规程。
+description: 面向 Gemini 云端环境的科学计算工程规则（R0-R11）、纯标准库科研防伪验证器（coverage_gate、release_gate、check-grounding 含论文数值与定理守恒门禁）、原生子代理隔离编排与 Google Drive 交接预检规程。
 ---
 # cae-harness
 
@@ -9,8 +9,8 @@ description: 面向 Gemini 云端环境的科学计算工程规则（R0-R11）�
 ## 触发场景
 
 - 校验科研论文或课题仓库的算例轴 × 对照方法轴完整度、图表实质非空、跨格防复制与唯一现役批次血缘（`coverage_gate.py`）。
-- 对代码仓库、技术说明或 `.tex` 学术手稿执行分域事实锚定与文档卫生核验（`cae_harness.py check-grounding --mode auto|software|paper --strict --doc-hygiene`）。
-- 离线评估大型仓库上下文体积、切分大文件连续行段并规划并发读取波次（`read-plan`），或汇总核对多子代理盲区（`cross-check`、`reconcile`）。
+- 对代码仓库、技术说明或 `.tex` 学术手稿执行分域事实锚定、文档卫生与改稿前后科学数值及定理守恒核验（`cae_harness.py check-grounding --mode auto --strict --doc-hygiene`，改稿比对可配 `--before` 或 `--diff-ref`，主动换算例数据时显式传 `--allow-diff-updates`）。
+- 离线评估大型仓库上下文体积与分页读取预算、按函数或 `.tex` 章节边界切分大文件连续行段并规划并发读取波次（`read-plan`），或汇总核对多子代理盲区（`cross-check`、`reconcile`）。
 - 长会话自动压缩续接后盘点沙箱工作区与公理审查状态（`cloud_handoff_guard.py resume-check`）。
 - 将云端定稿源码或文稿经字节级预检（`cloud_handoff_guard.py preflight`）安全上传至 Google Drive 同步目录 `_gemini_handoff/<YYYYMMDD_任务简称>/`。
 
@@ -18,9 +18,9 @@ description: 面向 Gemini 云端环境的科学计算工程规则（R0-R11）�
 
 - `references/global-rules-gemini.md`：适配云端沙箱与云盘接力模式的精简高信噪比工程规则 `R0-R11`。
 - `references/readonly-subagents.md`：同源派生自 `agents_spec.json` 的只读摘录、逐行审计、独立推导与净室盲审 `invoke_subagent` 模板。
-- `scripts/coverage_gate.py`：算例覆盖矩阵、PNG/SVG/PDF/CSV/JSON 实质非空与现役数据代次血缘验证器。
+- `scripts/coverage_gate.py`：算例覆盖矩阵、PNG、SVG、PDF、CSV 与 JSON 实质非空及现役数据代次血缘验证器。
 - `scripts/release_gate.py`：版本四锚点一致性与远端跨平台 CI 全绿发版验证器（本机联网发版前必跑，云端可用于离线版本与标签预检）。
-- `scripts/cae_harness.py`、`scripts/_harness/` 与 `fleet_profile.json`：提供 `check-grounding`（支持 `--mode auto|software|paper`）、`read-plan`、`cross-check`、`reconcile` 四项纯离线子命令。
+- `scripts/cae_harness.py`、`scripts/_harness/` 与 `fleet_profile.json`：提供 `check-grounding`、`read-plan`、`cross-check` 与 `reconcile` 四项纯离线子命令。
 - `scripts/cloud_handoff_guard.py`：提供恢复盘点（`resume-check`）与出站字节级预检（`preflight`）。
 
 ## 执行步骤
@@ -34,8 +34,9 @@ SCRIPTS="skills/user/cae-harness/scripts"
 # 1. 算例矩阵完整度、图件防伪与现役批次血缘核验
 python3 -B -X utf8 "$SCRIPTS/coverage_gate.py" check --target "<沙箱项目根目录>" --spec "<规格JSON>" --require-lock --lock-file "<锁文件JSON>"
 
-# 2. 文档与论文分域事实核验（.tex 自动启用 paper 模式，.md/.rst 走 software 模式）
+# 2. 文档与论文分域事实核验及改稿数值定理守恒比对（.tex 自动启用 paper 模式）
 python3 -B -X utf8 "$SCRIPTS/cae_harness.py" check-grounding --target "<沙箱项目根目录>" --strict --doc-hygiene --mode auto
+python3 -B -X utf8 "$SCRIPTS/cae_harness.py" check-grounding --target "<改后手稿.tex>" --before "<改前旧稿.tex>" --strict --doc-hygiene
 
 # 3. 读前分片评估、跨路覆盖对账与压缩恢复盘点
 python3 -B -X utf8 "$SCRIPTS/cae_harness.py" read-plan --target "<沙箱项目根目录>" --cross-client-mode risk-tiered
@@ -54,5 +55,5 @@ python3 -B -X utf8 "$SCRIPTS/cloud_handoff_guard.py" preflight --batch-dir "<暂
 
 ## 注意事项
 
-- **云端不调用本地无头 CLI**：勿在云端沙箱执行 `probe`、`plan`、`task`、`audit`、`gate`、`batch`。
+- **云端不调用本地无头 CLI**：勿在云端沙箱执行 `probe`、`plan`、`task`、`audit`、`gate` 或 `batch`。
 - **严禁直接覆写原项目文件或传 `text_content`**：始终通过 `_gemini_handoff` 独立批次目录传输原始字节，避免双写冲突与格式损坏。

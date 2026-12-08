@@ -2,6 +2,28 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [5.1.0] - 2026-12-07
+
+围绕跨端弹性防超时与接力编排、防伪净室契约硬化、隔离工作树子模块与冒烟预检、三端首秒锚点静默注入、原生多代理钩子协同、论文紧凑盲审与改稿科学数值及定理守恒门禁开展的终局稳态合流版本；全程保持 `cae-axioms` 全部 32 份公理内核与纯核 Lean 4 资产物理冻结零改动，保持 `template/codex/hooks.json` 零字节改动。
+
+- **跨端三大弹性防超时与异构协同机制（`observability.py`、`engines.py`、`read_plan.py`、`dispatch.py`、`status_guard.py`）**：
+  - 在 `observability.py` 与 `engines.py` 建立实质工作进展驱动的流式滑动续租（`is_lease_progress` 严格排除 `session_init`、心跳与诊断告警，持续产出推理、正文或工具进展时自动向前滑动续租直至安全总顶帽并预留软催收窗口，连续无实质进展按 `stall_no_progress` 熔断）。
+  - 在 `RunObserver` 新增脱敏分层进度黑板 `<plan_dir>/board/<run_id>_<stream_id>.jsonl`；当只读流主回合与同会话软催收均未产出终态 JSON 且黑板已有实质证据时，先刷新会话真实已读清单，再在同一隔离沙箱内以独立预算启动零工具、零会话碰撞（`claude_id=None`、`persist=False`，兼容 `dsh` 无会话标识）的 `Fresh Successor Synthesis Turn` 汇总合法 Schema JSON（未读文件列入 `unread_files`，经 `_citation_audit` 校验并透明标注 `delivery_mode: "successor_relay"`）。
+  - 在 `plan` 与 `audit` 为超阈值只读目标默认启用按语法及 `.tex` 章节边界的自动行段微片化（配 `--auto-shard`、`--allow-monolith` 与 `--no-auto-shard`），并在 `batch` 落盘票据级逐片 SHA-256 检查点实现重跑零 Token 跳过；升级 `read-plan --emit-native-workflow` 支持 `--workflow-mode {sharded,heterogeneous-boost}` 与 `--external-receipt`，串联同端 `Neon` 初筛、外部工兵深究、确定性 `cross-check` 与 `Neon` 对抗复核，同步在 `status_guard.py` 支持 `run_workflow` `Args` 静态路径绑定与只读 `manage_task` 无 `Input` 放行。
+- **两维执行平面收敛、净室同次调用软催收解耦与同端无头嵌套拦截（`config.py`、`drivers.py`、`engines.py`、`dispatch.py`）**：
+  - 新增 `--plane`（`auto`、`native`、`headless`）、`--context-mode`（`shared`、`clean_room`）与 `--worktree`（`auto`、`isolated`、`in_place`、`none`）显式维度，对原生平面净室、无头 `agy` 净室、可写任务净室、冲突隔离参数及一切跨调用净室续接统一按 `clean_room_violation` 失败关闭拦截；加固三端驱动 `prepare_isolation` 在 `clean_room=True` 叠加任意 `iso_mode` 时零宿主机指令文件泄漏。
+  - 在 `engines.py` 显式解耦跨调用留存（`external_persist`）与同次调用内软催收（`in_call_wrapup_persist`）：`clean_room` 严禁写入 `headless_sessions/`、强制 `resumable: false` 且退出即销毁 `temp_path`，但在同一次调用内恢复真实 CLI 会话（排除 `local_ephemeral_audit_uuid` 本地假 ID，并在 `CodexDriver` 令 `resume` 与 `--ephemeral` 互斥）的 85% `low` 挡 `soft_timeout_wrapup`。
+  - 主会话位于 Antigravity 时默认阻断同端嵌套拉起无头 `agy` CLI（`same_client_headless_nested_blocked`），并在 `AgyDriver` 只读回合显式传递 `--mode plan`；按 `supports_streaming_stall_watchdog` 分级屏蔽非流式后端停滞误杀，解绑验收阶段独立 `--verify-stall-timeout` 并新增 `_check_verify_cmd_portability` 拦截硬编码宿主路径（`verify_cmd_hardcoded_host_path`）。
+- **隔离工作树 Git 子模块预检、零 Token 冒烟与批次防漂移断点补跑（`worktree.py`、`dispatch.py`）**：
+  - 在 `create_isolated_worktree` 检查子模块状态（拦截 `uninitialized_git_submodule` 与 `submodule_in_write_scope_unsupported`，范围外已检出子模块自动无链接只读镜像）；新增 `--smoke-cmd` 与 `--smoke-timeout` 零 Token 前置冒烟（失败抛 `preflight_smoke_failed`，成功清理时自动解锁 POSIX 与 WSL2 `0o555` 只读缓存父目录）。
+  - 收敛 `_check_batch_upstream` 为显式 `depends_on` 与重叠失败写域精确并集；新增 `batch --streams` 与 `batch --retry-failed <run_id>`，核验同会话已批票据、`plan_hash`、`git HEAD` 与成功流落盘摘要零漂移后仅补跑未成功流。
+- **课题锚点三端首秒幂等注入与 `/teamwork`、`/swarm` 钩子安全协同（`user_words.py`、`session_context_loader.py`、`uguard_hook.py`、`status_guard.py`、`handoff_gate.py`、`template/user-guard/rules/AGENTS.md`）**：
+  - 扩展 `load_project_anchors_block` 沿非链接父链寻根并支持 `/teamwork` 绑定回溯；实现 Antigravity 主会话与无 `USER_INPUT` 子代理首秒单次注入，以及 Codex 与 Claude 首轮 `UserPromptSubmit`（无需 `transcript_path`、独立于 `handoff_mode` 且零改动 `hooks.json`）单次注入，严守 `CAE_HARNESS_DEPTH` 净室零注入。
+  - 在 `status_guard.py` 修复外部目录 `Cwd` 取父目录引发的兄弟目录串租（并禁止对 `~/teamwork_projects` 顶层容器签发租约），新增基于主会话真实人类 `/teamwork` 轨迹的双源鉴权受保护 `active_teamwork_bindings.json` 单项目子目录绑定；在 `handoff_gate.py` 移除 `.system_generated/swarm/plan.json` 子串写放行，并新增 `isNativeOrchestratorActive` 保护活跃 `/swarm` 与 `/teamwork` 协调态不被启发式 `drain` 中断。
+- **论文 `.tex` 全链路紧凑禁代写 Schema、改稿科学数值与定理守恒门禁及结案双核硬验（`config.py`、`engines.py`、`dispatch.py`、`grounding.py`、`fleet_state.py`、`tests/test_v51_resilient_orchestration_offline.py`）**：
+  - 在 `_validate_schema` 补齐 `maxLength` 硬校验，新增保留 `findings` 根键的 `PAPER_COMPACT_*` Schema（审查 `.tex` 或传 `--compact-findings` 时默认启用并跨 `followup` 自动继承，兼容 `cross-check` 与无原生 `--json-schema` 的 `dsh`）。
+  - 在 `grounding.py` 基于行起始偏移表修复同行空证明环境漏检，新增 `check-grounding --diff-ref` 与 `--before`（配 `--allow-diff-updates`），通过 `Decimal` 精确归一化与平衡环境栈在 `--strict` 下硬阻断科学数值增删、正负号翻转、$10^k$ 指数偏移及定理环境变更；在 `fleet_state.py` 补齐根级开源治理文件 `core_sha256` 清单并在 `clear --verified --readback-done` 绑定 `check-grounding` 与 `cae-axioms` 静态门禁双核子进程自检。
+
 ## [5.0.0] - 2026-12-07
 
 围绕“四端通用纯标准库 CLI 验证底座 + 按大版本低频锚定单端主力”顶层架构开展的减法瘦身、核心写作技能提质与跨端门禁确定性升级大版本；全程保持 `cae-axioms` 公理内核、纯核 Lean 4 签名骨架与 139 条黄金哈希锁完整冻结零削弱。

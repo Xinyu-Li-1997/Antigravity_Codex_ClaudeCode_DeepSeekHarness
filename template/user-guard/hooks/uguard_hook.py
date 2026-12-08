@@ -224,7 +224,20 @@ def dispatch_hook_event(
 
     if ev == "UserPromptSubmit":
         handoff = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
-        if not payload.get("transcript_path") or handoff.get("continue") is False:
+        if handoff.get("continue") is False:
+            return handoff
+        if os.environ.get("CAE_HARNESS_DEPTH", "").strip() in ("", "0"):
+            try:
+                import session_context_loader  # noqa: E402
+
+                anchors_once = session_context_loader.consume_native_initial_anchors_once(
+                    payload, state_dir=session_ctx_dir, client=client,
+                )
+            except ImportError:
+                anchors_once = ""
+            if anchors_once:
+                handoff = _merge_prompt_context(handoff, anchors_once)
+        if not payload.get("transcript_path"):
             return handoff
         try:
             import reply_repeat_guard  # noqa: E402

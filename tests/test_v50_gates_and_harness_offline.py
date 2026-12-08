@@ -498,7 +498,7 @@ class GroundingPaperAndHarnessV50Tests(unittest.TestCase):
         }]), encoding='utf-8')
         plan_args = CAE_HARNESS.build_arg_parser().parse_args([
             'plan', '--caller', 'antigravity', '--plan-dir', str(self.plan_dir),
-            '--spec-file', str(spec_p), '--full-json',
+            '--spec-file', str(spec_p), '--full-json', '--allow-nested-headless-agy',
             '--workflow-bg', 'bg', '--workflow-goal', 'goal', '--workflow-impact', 'impact',
         ])
         rc, ticket = self._capture(DISPATCH.cmd_plan, plan_args)
@@ -621,6 +621,7 @@ class HooksV50SlimmingTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {
             'USER_GUARD_STATE_DIR': str(self.state),
             'USER_GUARD_LOGS_DIR': str(self.logs),
+            'CAE_HARNESS_DEPTH': '0',
         }, clear=False))
 
     def _pre_agy(self, name: str, args: dict, sid: str = 'v50-agy-sid') -> dict:

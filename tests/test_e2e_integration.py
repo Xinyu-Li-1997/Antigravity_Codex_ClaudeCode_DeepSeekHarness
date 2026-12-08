@@ -324,14 +324,9 @@ def _create_directory_link(link: Path, target: Path) -> None:
     except OSError:
         if os.name != "nt":
             raise
-        env = os.environ.copy()
-        env["USER_GUARD_TEST_LINK"] = str(link)
-        env["USER_GUARD_TEST_TARGET"] = str(target)
         result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction "
-             "-Path $env:USER_GUARD_TEST_LINK -Target $env:USER_GUARD_TEST_TARGET | Out-Null"],
-            env=env, capture_output=True, timeout=10,
+            ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, timeout=30,
         )
         if result.returncode != 0:
             raise OSError("当前系统无法建立测试目录链接或联接")

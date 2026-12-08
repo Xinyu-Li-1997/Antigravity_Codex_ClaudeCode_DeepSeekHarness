@@ -63,6 +63,9 @@ from .config import (
     ISOLATION_CHOICES,
     NAMED_TEXT_FILES,
     OutputParseError,
+    PAPER_COMPACT_AUDIT_SCHEMA,
+    PAPER_COMPACT_TASK_OUTCOME_SCHEMA,
+    PAPER_COMPACT_TASK_SCHEMA,
     SOURCE_EXTENSIONS,
     STAGED_PROMPT_SUFFIX,
     TASK_JSON_SCHEMA,
@@ -406,17 +409,41 @@ def _export_bounded_partial_streams(stdout_text, stderr_text, *, redact=False,
 
 
 def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=False, native_pid_file=None,
-                *, check=True, on_line=None, stall_timeout_sec=None, on_pid=None):
+                *, check=True, on_line=None, stall_timeout_sec=None, on_pid=None,
+                progress_lease_sec=None, max_wall_cap_sec=None, lease_stats=None):
     if _CANCELLED.is_set():
         raise HarnessError('任务已取消', 'cancelled', partial_stdout='', partial_stderr='')
     started_mono = time.monotonic()
     deadline = started_mono + timeout_sec
-    eff_stall = float(stall_timeout_sec) if (stall_timeout_sec is not None and float(stall_timeout_sec) > 0) else None
+    eff_stall = float(stall_timeout_sec) if (stall_timeout_sec is not None and not isinstance(stall_timeout_sec, bool) and float(stall_timeout_sec) > 0) else None
+    eff_lease = float(progress_lease_sec) if (progress_lease_sec is not None and not isinstance(progress_lease_sec, bool) and float(progress_lease_sec) > 0) else None
+    eff_max_cap = float(max_wall_cap_sec) if (max_wall_cap_sec is not None and not isinstance(max_wall_cap_sec, bool) and float(max_wall_cap_sec) > 0) else None
+    hard_cap_deadline = (
+        started_mono + max(float(timeout_sec), eff_max_cap)
+        if eff_max_cap is not None
+        else (started_mono + max(float(timeout_sec), 1800.0, float(timeout_sec) * 3.0) if eff_lease is not None else deadline)
+    )
     last_progress_mono = started_mono
+    lease_extensions = 0
     progress_lock = threading.Lock()
-    if eff_stall is not None and on_line is None:
+
+    def _slide_lease():
+        nonlocal deadline, last_progress_mono, lease_extensions
+        now_p = time.monotonic()
+        with progress_lock:
+            last_progress_mono = now_p
+            if eff_lease is not None:
+                cand = min(hard_cap_deadline, now_p + eff_lease)
+                if cand > deadline:
+                    deadline = cand
+                    lease_extensions += 1
+
+    if (eff_stall is not None or eff_lease is not None) and on_line is None:
         from .observability import _progress_callback
         on_line = _progress_callback('', is_verify=True)
+    has_dedicated_lease_hook = callable(getattr(on_line, '_bind_lease_callback', None))
+    if has_dedicated_lease_hook and eff_lease is not None:
+        on_line._bind_lease_callback(_slide_lease)
     proc = _start_process(command, cwd, {**(os.environ if env is None else env), **_NONINTERACTIVE_ENV}, shell)
     stdout, stderr, io_errors = [], [], []
     failure = None
@@ -431,9 +458,12 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
                         progressed = bool(on_line(stream_name, line))
                     except Exception:
                         progressed = False
-                    if progressed and eff_stall is not None:
-                        with progress_lock:
-                            last_progress_mono = time.monotonic()
+                    if progressed:
+                        if eff_lease is not None and not has_dedicated_lease_hook:
+                            _slide_lease()
+                        elif eff_stall is not None:
+                            with progress_lock:
+                                last_progress_mono = time.monotonic()
         except (OSError, ValueError) as exc:
             io_errors.append(str(exc))
 
@@ -462,11 +492,15 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
             if _CANCELLED.is_set():
                 raise HarnessError('任务已取消', 'cancelled')
             now_mono = time.monotonic()
-            remaining = deadline - now_mono
+            with progress_lock:
+                cur_deadline = deadline
+            remaining = cur_deadline - now_mono
             if remaining <= 0:
+                eff_hard_sec = round(cur_deadline - started_mono, 3)
                 raise HarnessError(
                     '子进程超时', 'timeout',
-                    timeout_sec=timeout_sec, hard_timeout_sec=timeout_sec, timeout_kind='hard_wall_timeout',
+                    timeout_sec=timeout_sec, hard_timeout_sec=eff_hard_sec, timeout_kind='hard_wall_timeout',
+                    lease_extensions_count=lease_extensions,
                 )
             wait_budget = remaining
             if eff_stall is not None:
@@ -478,10 +512,11 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
                         f'子进程连续 {int(idle_sec)}s 无实质进展，触发停滞看门狗超时',
                         'timeout',
                         timeout_sec=eff_stall,
-                        hard_timeout_sec=timeout_sec,
+                        hard_timeout_sec=round(cur_deadline - started_mono, 3),
                         stall_timeout_sec=eff_stall,
                         idle_sec=round(idle_sec, 3),
                         timeout_kind='stall_no_progress',
+                        lease_extensions_count=lease_extensions,
                     )
                 wait_budget = min(wait_budget, stall_remaining)
             if proc.returncode is not None and not reaping:
@@ -505,6 +540,12 @@ def run_process(command, cwd, input_text=None, timeout_sec=600, env=None, shell=
         failure = exc
         raise
     finally:
+        if isinstance(lease_stats, dict):
+            with progress_lock:
+                eff_dl_sec = round(deadline - started_mono, 3)
+                lease_stats['lease_extensions_count'] = lease_extensions
+                lease_stats['effective_deadline_sec'] = eff_dl_sec
+                lease_stats['extended_wall_sec'] = round(max(0.0, (deadline - started_mono) - float(timeout_sec)), 3)
         cleanup_errors = _reap_process(proc, native_pid_file)
         for thread in threads:
             if thread.ident is not None:
@@ -551,6 +592,8 @@ def _validate_schema(value, schema, location='result'):
         raise OutputParseError(f'{location} 取值不合法')
     if expected == 'integer' and value < schema.get('minimum', value):
         raise OutputParseError(f'{location} 超出下界')
+    if expected == 'string' and 'maxLength' in schema and len(value) > int(schema['maxLength']):
+        raise OutputParseError(f'{location} 长度 {len(value)} 超出上限 {schema["maxLength"]}')
     if expected == 'object':
         properties = schema.get('properties', {})
         if any(key not in value for key in schema.get('required', [])):
@@ -1171,7 +1214,7 @@ def _extract_json_object(raw_text, schema=None, *, strict=False):
     for _ in range(8):
         if not isinstance(parsed, dict):
             raise OutputParseError('最终回执必须为对象')
-        _check_output_status(parsed, task_result=schema == TASK_JSON_SCHEMA)
+        _check_output_status(parsed, task_result=schema in (TASK_JSON_SCHEMA, PAPER_COMPACT_TASK_SCHEMA))
         if all(key in parsed for key in schema['required']):
             _validate_schema(parsed, schema)
             if not parsed['summary'].strip():
@@ -1525,7 +1568,7 @@ _DSH_PERMISSION_CACHE = {}
 _DSH_PERMISSION_LOCK = threading.Lock()
 
 
-def _dsh_supports_cli_permission_flags(binary, env=None, *, interop=False):
+def _dsh_supports_cli_permission_flags(binary, env=None, *, interop=False, probe_cwd=None):
     try:
         stamp = Path(binary).stat().st_mtime_ns
     except OSError:
@@ -1539,7 +1582,8 @@ def _dsh_supports_cli_permission_flags(binary, env=None, *, interop=False):
             probe_cmd = [binary, '--profile', 'headless', '--help']
             if interop and _is_posix() and str(binary).lower().endswith(('.cmd', '.bat')):
                 probe_cmd = ['cmd.exe', '/c', _wsl_path(Path(binary)), '--profile', 'headless', '--help']
-            result = run_process(probe_cmd, Path.cwd(),
+            safe_cwd = Path(probe_cwd) if probe_cwd is not None else Path(tempfile.gettempdir())
+            result = run_process(probe_cmd, safe_cwd,
                                  timeout_sec=8.0 if interop else 5.0, env=env)
             output = (result.stdout or '') + (result.stderr or '')
             is_help = bool(re.search(r'(?im)(?:usage:|options:|--help|--profile)', output))
@@ -1897,7 +1941,7 @@ def _session_logs(prefix, home, sid, isolated):
                 return found
         return []
     subdir = {'codex': 'sessions', 'claude': 'projects', 'agy': 'antigravity-cli/brain'}[prefix]
-    patterns = {'codex': f'**/rollout-*{sid or ""}.jsonl', 'claude': f'**/{sid}.jsonl',
+    patterns = {'codex': f'**/rollout-*{sid or ""}.jsonl', 'claude': f'**/{sid or "*"}.jsonl',
                 'agy': f'{sid}/.system_generated/logs/transcript*.jsonl'}
     return candidates(subdir, patterns[prefix])
 
@@ -1928,9 +1972,15 @@ def _resume_log_exists(prefix, paths, sid, work_dir):
     return False
 
 
+_CLEAN_ROOM_RESUME_ERROR = 'clean_room 净室会话强制单次无状态隔离，严禁续接旧会话'
+
+
 def _resume_blocker(receipt):
     salvage = receipt.get('timeout_salvage')
     sources = (receipt, salvage) if isinstance(salvage, dict) else (receipt,)
+    for source in sources:
+        if source.get('clean_room') is True or source.get('isolation') == 'clean_room':
+            return 'clean_room_ephemeral', _CLEAN_ROOM_RESUME_ERROR
     for source in sources:
         if source.get('resume_blocked_reason') == 'agy_background_turn_in_progress':
             return 'agy_background_turn_in_progress', source.get('resume_warning')
@@ -1941,9 +1991,10 @@ def _resume_blocker(receipt):
 
 
 def _reject_resume(sid, reason, warning=None, *, cold_allowed=False):
+    status = 'clean_room_violation' if reason == 'clean_room_ephemeral' else 'session_not_resumable'
     raise HarnessError(
         warning or '原会话无法续接，请核对会话归档、隔离目录及回执',
-        'session_not_resumable', provider_session_id=sid, resume_blocked_reason=reason,
+        status, provider_session_id=sid, resume_blocked_reason=reason,
         resume_preflight_cold_allowed=cold_allowed,
     )
 
@@ -2802,9 +2853,11 @@ def _effective_isolation(prefix, raw_isolation='', *, clean_room=False):
 def _validate_isolation(prefix, mode, readonly):
     if mode == 'clean_room':
         if not readonly:
-            raise HarnessError('--clean-room 仅支持只读任务，写入任务必须保留安全钩子或原生文件沙箱')
+            raise HarnessError('--clean-room 仅支持只读任务，写入任务必须保留安全钩子或原生文件沙箱',
+                               'clean_room_violation')
         if prefix == 'agy':
-            raise HarnessError('agy 后端不支持剥离全局插件目录，--clean-room 请选用 codex、claude 或 dsh')
+            raise HarnessError('agy 后端不支持剥离全局插件目录，--clean-room 请选用 codex、claude 或 dsh',
+                               'clean_room_violation')
     elif mode == 'hooks_only':
         if prefix == 'agy':
             raise HarnessError('agy 后端不支持仅保留钩子并剥离全局规则/技能的 hooks_only 模式，请选用 codex 或 claude')
@@ -2923,10 +2976,12 @@ def validate_reference_files(ref_files, *, target_dir=None, unredact=False):
     return validated
 
 
-def _safe_ref_filename(name, idx, digest, used_names):
+def _safe_ref_filename(name, idx, digest, used_names, *, neutralize_instructions=False):
     cleaned = _WIN_FORBIDDEN_NAME_RE.sub('_', str(name or 'ref.txt')).strip(' .') or f'ref_{idx}.txt'
     if _WIN_RESERVED_NAME_RE.match(cleaned):
         cleaned = f'ref_{cleaned}'
+    if neutralize_instructions and cleaned.upper() in _AGENT_INSTRUCTION_FILENAMES:
+        cleaned = f'{idx:02d}_{digest[:8]}_reference.txt'
     key = cleaned.casefold()
     if key not in used_names:
         used_names.add(key)
@@ -2948,6 +3003,7 @@ def stage_reference_files(
     dirname=_REF_INPUTS_DIRNAME,
     external_mirror=False,
     translate=None,
+    neutralize_instructions=False,
 ):
     """校验并将跨工作区只读参考文件安全内联或镜像至独占临时/暂存只读目录（严禁污染真实业务仓）。"""
     records = validate_reference_files(ref_files, target_dir=target_dir)
@@ -3007,7 +3063,10 @@ def stage_reference_files(
         inlined_blocks = []
         used_inline_bytes = 0
         for idx, rec in enumerate(records, 1):
-            fname = _safe_ref_filename(rec['name'], idx, rec['sha256'], used_names)
+            fname = _safe_ref_filename(
+                rec['name'], idx, rec['sha256'], used_names,
+                neutralize_instructions=neutralize_instructions,
+            )
             mirror_rel = (
                 posixpath.join(dir_token, subdir, fname) if subdir
                 else posixpath.join(dir_token, fname)
@@ -3321,14 +3380,15 @@ _TERMINAL_ERROR_STATUSES = frozenset({
 
 
 def _call_run_process(command, cwd, input_text=None, timeout_sec=600, *, env=None, shell=False,
-                      native_pid_file=None, check=True, on_line=None, stall_timeout_sec=None, on_pid=None):
+                      native_pid_file=None, check=True, on_line=None, stall_timeout_sec=None, on_pid=None,
+                      progress_lease_sec=None, max_wall_cap_sec=None, lease_stats=None):
     """兼容旧单测对 run_process 的固定签名 mock，同时向真实 run_process 透传旁路事件与停滞看门狗参数。"""
     kwargs = {'env': env, 'native_pid_file': native_pid_file}
     if shell:
         kwargs['shell'] = shell
     if check is not True:
         kwargs['check'] = check
-    if on_line is not None or stall_timeout_sec is not None or on_pid is not None:
+    if any(x is not None for x in (on_line, stall_timeout_sec, on_pid, progress_lease_sec, max_wall_cap_sec, lease_stats)):
         import inspect
         target_fn = _facade.resolve('run_process', run_process)
         sig_target = target_fn
@@ -3341,12 +3401,16 @@ def _call_run_process(command, cwd, input_text=None, timeout_sec=600, *, env=Non
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         except (TypeError, ValueError):
             params, has_varkw = {}, True
-        if on_line is not None and (has_varkw or 'on_line' in params):
-            kwargs['on_line'] = on_line
-        if stall_timeout_sec is not None and (has_varkw or 'stall_timeout_sec' in params):
-            kwargs['stall_timeout_sec'] = stall_timeout_sec
-        if on_pid is not None and (has_varkw or 'on_pid' in params):
-            kwargs['on_pid'] = on_pid
+        for k_opt, v_opt in (
+            ('on_line', on_line),
+            ('stall_timeout_sec', stall_timeout_sec),
+            ('on_pid', on_pid),
+            ('progress_lease_sec', progress_lease_sec),
+            ('max_wall_cap_sec', max_wall_cap_sec),
+            ('lease_stats', lease_stats),
+        ):
+            if v_opt is not None and (has_varkw or k_opt in params):
+                kwargs[k_opt] = v_opt
     return run_process(command, cwd, input_text, timeout_sec, **kwargs)
 
 
@@ -3356,29 +3420,59 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                   ephemeral=False, plan_dir=None, resume=None, write_scope=(), file_line_ranges=None, caller=None,
                   ref_files=None, extra_env=None, logical_target_dir=None, soft_timeout_wrapup=None,
                   observer=None, stream_id='S1', stall_timeout_sec=None, round_num=1,
-                  gate_resume=False, gate_references=None, block_contract=None):
+                  gate_resume=False, gate_references=None, block_contract=None, max_wall_cap_sec=None):
     wall_start = time.monotonic()
     wall_deadline = wall_start + timeout_sec
-    hd = _headless_tunables()
     prefix, _ = _engine_parts(spec)
+    iso_mode, _ = _effective_isolation(prefix, isolation, clean_room=clean_room)
+    clean_room = iso_mode == 'clean_room'
+    if resume is not None:
+        resume_dict = resume if isinstance(resume, dict) else {}
+        if clean_room or _resume_blocker(resume_dict)[0] == 'clean_room_ephemeral':
+            raise HarnessError(_CLEAN_ROOM_RESUME_ERROR, 'clean_room_violation',
+                               provider_session_id=resume_dict.get('provider_session_id'))
+    hd = _headless_tunables()
     driver = get_driver(prefix)
     _enforce_human_locks(spec, writable=not readonly, round_number=round_num)
-    if resume:
+    if resume is not None:
+        if not isinstance(resume, dict) or not resume.get('provider_session_id'):
+            _reject_resume(None, 'missing_provider_session_id')
         blocked, warning = _resume_blocker(resume)
         if blocked:
             _reject_resume(resume.get('provider_session_id'), blocked, warning)
-    persist = bool(resume) or (not ephemeral and hd.get('persist_sessions_by_default', True))
+    external_persist = not clean_room and (bool(resume) or (not ephemeral and hd.get('persist_sessions_by_default', True)))
+    in_call_wrapup_persist = external_persist or (clean_room and readonly and prefix in ('codex', 'claude', 'dsh'))
     # agy --print-timeout 超时时后台回合仍在执行（with turn in progress），同会话 wrapup 必然跳过或阻塞；
     # 带 write_scope 的可写编码流在 85% 强杀切只读 wrapup 会直接腰斩编辑并可能引发 Windows 文件锁；
     # 因此上述场景均把完整 timeout_sec 交给主回合（底层无 write_scope 调用保留兼容默认值）。
     allow_soft = bool(soft_timeout_wrapup) if soft_timeout_wrapup is not None else (readonly or not write_scope)
-    soft = allow_soft and persist and timeout_sec >= 120 and prefix != 'agy'
+    soft = allow_soft and in_call_wrapup_persist and timeout_sec >= 120 and prefix != 'agy'
     primary_budget = (min(timeout_sec - hd.get('wrapup_min_sec', 30),
                           max(timeout_sec - hd.get('wrapup_max_sec', 150), int(timeout_sec * hd.get('soft_timeout_ratio', .85))))
                       if soft else timeout_sec)
+    wrapup_reserve_sec = max(0, timeout_sec - primary_budget) if soft else 0
+    streaming_elastic = bool(driver.supports_streaming_stall_watchdog and prefix in ('codex', 'claude'))
+    explicit_max_wall_cap = (
+        float(max_wall_cap_sec)
+        if (max_wall_cap_sec is not None and not isinstance(max_wall_cap_sec, bool) and float(max_wall_cap_sec) > 0)
+        else None
+    )
+    if streaming_elastic and timeout_sec >= 60:
+        raw_lease_cfg = _positive_int(hd.get('sliding_progress_lease_sec')) or 300
+        eff_progress_lease = float(min(timeout_sec, raw_lease_cfg))
+        default_cap_cfg = _positive_int(hd.get('sliding_max_wall_cap_sec')) or max(1800, int(timeout_sec) * 3)
+        outer_wall_cap = (
+            max(float(timeout_sec), explicit_max_wall_cap)
+            if explicit_max_wall_cap is not None
+            else float(max(timeout_sec, default_cap_cfg))
+        )
+        primary_max_cap = max(float(primary_budget), outer_wall_cap - wrapup_reserve_sec)
+    else:
+        eff_progress_lease = None
+        outer_wall_cap = max(float(timeout_sec), explicit_max_wall_cap) if explicit_max_wall_cap is not None else float(timeout_sec)
+        primary_max_cap = float(primary_budget)
+    successor_relay_budget_sec = max(45, min(120, int(_positive_int(hd.get('successor_relay_budget_sec')) or 90)))
     batch = batch or _QuotaBatch(retry_quota)
-    iso_mode, _ = _effective_isolation(prefix, isolation, clean_room=clean_room)
-    clean_room = iso_mode == 'clean_room'
     _validate_isolation(prefix, iso_mode, readonly)
     info = backends.get(prefix, {})
     if not info.get('available'):
@@ -3393,13 +3487,23 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
     effort = profile['cli_effort']
     recorded_target_dir = logical_target_dir if logical_target_dir is not None else target_dir
     receipt = {} if receipt is None else receipt
+    for _stale_key in (
+        'timeout_salvage', 'stall_timeout_sec', 'stall_watchdog_skipped', 'requested_stall_timeout_sec',
+        'clean_room_ephemeral_enforced', 'staged_scope', 'session_store_id', 'session_plan_dir',
+        'session_history_archived', 'wrapup_stalled', 'thinking_only_wrapup', 'soft_timeout_wrapup',
+        'citation_audit', 'provider_session_id_source', 'delivery_mode', 'successor_relay_used',
+        'board_file', 'board_entries_count', 'lease_extensions_count', 'extended_wall_sec',
+    ):
+        receipt.pop(_stale_key, None)
     receipt.update(requested_engine=profile['requested_engine'], execution_environment=_execution_environment(info),
                    model_requested_to_cli=model or None, actual_model=None, effective_effort=None,
                    declared_effort=profile['declared_effort'], launch_attempted=False, invocation_started=False,
                    provider_session_id=None, target_dir=str(recorded_target_dir), engine=profile['spec'], readonly=readonly,
                    write_scope=list(write_scope), files=stage_files, agent_type=agent, tier=profile['tier'],
-                    persist_session=persist, resumable=False, cli_effort=effort,
-                    cli_context_window_tokens=profile['capacity']['cli_context_window_tokens'])
+                   persist_session=external_persist, resumable=False, cli_effort=effort, clean_room=clean_room, isolation=iso_mode,
+                   cli_context_window_tokens=profile['capacity']['cli_context_window_tokens'])
+    if clean_room:
+        receipt['clean_room_ephemeral_enforced'] = True
     if logical_target_dir is not None:
         try:
             if Path(logical_target_dir).resolve() != Path(target_dir).resolve():
@@ -3436,7 +3540,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
     with contextlib.ExitStack() as cleanup:
         resume_id = _safe_state_id(resume['provider_session_id']) if resume else None
         store_id = _safe_state_id(resume['session_store_id']) if resume and resume.get('session_store_id') else uuid.uuid4().hex
-        resolved_plan = _dispatch_attr('resolve_dispatch_plan_dir')(plan_dir, caller=caller) if persist else None
+        resolved_plan = _dispatch_attr('resolve_dispatch_plan_dir')(plan_dir, caller=caller) if external_persist else None
         if gate_resume:
             expected = {
                 key: receipt[key] for key in ('engine', 'model_requested_to_cli', 'tier', 'cli_effort',
@@ -3464,17 +3568,22 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     _reject_resume(resume_id, 'reference_mirror_unavailable', cold_allowed=True)
                 if [r['sha256'] for r in mirrored] != [r['sha256'] for r in validated_refs]:
                     _reject_resume(resume_id, 'reference_mirror_changed', cold_allowed=True)
-        if persist:
+        if external_persist:
             receipt.update(session_store_id=store_id, session_plan_dir=str(resolved_plan))
-        if needs_stage and persist:
+        if needs_stage and external_persist:
             # 续接时先持会话锁再重建同一路径，满足会话对工作目录的校验并防并发冲突。
             cleanup.enter_context(_directory_file_lock(resolved_plan / 'headless_sessions', f'stage_{store_id}', '无头会话暂存'))
             fixed_temp = Path(temp_parent or tempfile.gettempdir()) / f'cae-harness-{store_id}'
             temp_path = cleanup.enter_context(_managed_temp_dir(fixed_path=fixed_temp))
         else:
             temp_path = cleanup.enter_context(_managed_temp_dir(prefix='cae-harness-', dir=temp_parent))
-        wire_schema = TASK_OUTCOME_SCHEMA if block_contract and schema == TASK_JSON_SCHEMA else schema
-        if wire_schema is TASK_OUTCOME_SCHEMA:
+        if block_contract and schema == TASK_JSON_SCHEMA:
+            wire_schema = TASK_OUTCOME_SCHEMA
+        elif block_contract and schema == PAPER_COMPACT_TASK_SCHEMA:
+            wire_schema = PAPER_COMPACT_TASK_OUTCOME_SCHEMA
+        else:
+            wire_schema = schema
+        if wire_schema in (TASK_OUTCOME_SCHEMA, PAPER_COMPACT_TASK_OUTCOME_SCHEMA):
             prompt += ('\n返回 result 对象。完成时填写正文、证据和未验证事项。'
                        '只有明确必需的输入缺失或必改文件不在写范围时，才可返回 status=blocked、reason、'
                        'items（逐项填写项目相对路径或 env:变量名）和 evidence（具体事实，不含环境变量值）。')
@@ -3491,18 +3600,29 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
         env['CAE_HARNESS_DEPTH'] = '1'
         iso_ctx = driver.prepare_isolation(
             info=info, temp_path=temp_path, iso_mode=iso_mode, clean_room=clean_room,
-            persist=persist, interop=interop, readonly=readonly, env=env,
+            persist=in_call_wrapup_persist, interop=interop, readonly=readonly, env=env,
         )
         effective_home = iso_ctx['effective_home']
         clean_claude_settings = iso_ctx['clean_claude_settings']
         exec_dir = target_dir
         stage_dir = stage_before = failure = parsed = ref_add_dir = ref_staged = None
-        inlined, outputs = [], []
-        home = str(temp_path) if (prefix == 'dsh' and not persist) else effective_home
+        inlined, outputs, board_entries = [], [], []
+        board_lock = threading.Lock()
+        primary_lease_stats = {}
+        last_primary_end_mono = wall_start
+
+        def _append_board_entry(item):
+            if not isinstance(item, dict) or not item.get('text'):
+                return
+            with board_lock:
+                if len(board_entries) < 128:
+                    board_entries.append(item)
+
+        home = str(temp_path) if (prefix == 'dsh' and not in_call_wrapup_persist) else effective_home
         home = Path(home) if home else None
         isolated = home is not None and home.is_relative_to(temp_path)
         archive = None
-        if isolated and persist:
+        if isolated and external_persist:
             archive = resolved_plan / 'headless_sessions' / prefix / store_id
             if any(os.path.lexists(p) and _is_link(p) for p in (archive, *archive.parents)):
                 raise HarnessError('会话归档路径不能经过链接')
@@ -3515,41 +3635,64 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             cleanup.enter_context(_directory_file_lock(
                 resolved_plan / 'headless_sessions' / prefix, store_id, '无头会话续接',
             ))
-        if persist:
+        if external_persist:
             receipt['session_history_archived'] = archive is not None
         if gate_resume and resume.get('session_history_archived') is not (archive is not None):
             _reject_resume(resume_id, 'session_archive_changed', cold_allowed=True)
-        claude_id = str(uuid.uuid4()) if prefix == 'claude' and persist else None
+        claude_id = str(uuid.uuid4()) if prefix == 'claude' and in_call_wrapup_persist else None
+        clean_fallback_id = None
         usage_before = None
         identity_rejected = False
+        provider_session_id = None
 
         def session_logs():
+            nonlocal provider_session_id, clean_fallback_id
             sid = resume_id or next((sid for _, _, events, _ in outputs for e in events if (sid := _provider_id(e))), None)
-            paths = _session_logs(prefix, home, sid or claude_id, isolated)
-            if not sid and len(paths) == 1 and paths[0].suffix == '.jsonl':
-                with paths[0].open(encoding='utf-8-sig', errors='replace') as stream:
-                    sid = _provider_id(next(_json_events([stream.readline()]), {})) or claude_id
-            if persist:
-                receipt['provider_session_id'] = sid
-            return paths
+            try:
+                paths = _session_logs(prefix, home, sid or claude_id, isolated)
+                if not sid and len(paths) == 1 and paths[0].suffix == '.jsonl':
+                    with paths[0].open(encoding='utf-8-sig', errors='replace') as stream:
+                        sid = _provider_id(next(_json_events([stream.readline()]), {})) or claude_id
+                if external_persist:
+                    provider_session_id = receipt['provider_session_id'] = sid
+                return paths
+            finally:
+                if clean_room:
+                    provider_session_id = sid
+                    if not sid and receipt.get('invocation_started'):
+                        if clean_fallback_id is None:
+                            clean_fallback_id = str(uuid.uuid4())
+                        receipt['provider_session_id'] = clean_fallback_id
+                        receipt['provider_session_id_source'] = 'local_ephemeral_audit_uuid'
+                    else:
+                        receipt['provider_session_id'] = sid
+                        if sid:
+                            receipt['provider_session_id_source'] = 'cli_reported'
 
-        def turn(readonly, exec_prompt, budget, session_id, wrapup=False):
-            nonlocal identity_rejected
-            if wrapup and prefix == 'dsh' and not _resume_log_exists(
+        def turn(readonly, exec_prompt, budget, session_id, wrapup=False, *, successor_relay=False):
+            nonlocal identity_rejected, last_primary_end_mono
+            if wrapup and session_id and not successor_relay and prefix == 'dsh' and not _resume_log_exists(
                 prefix, _session_logs(prefix, home, session_id, isolated), session_id, translate(exec_dir),
             ):
                 _reject_resume(session_id, 'session_history_missing_or_invalid')
             native_pid_file = None
-            turn_output_file = (temp_path / 'result_wrapup.json') if wrapup else output_file
+            turn_output_file = (
+                (temp_path / 'result_successor.json')
+                if successor_relay
+                else ((temp_path / 'result_wrapup.json') if wrapup else output_file)
+            )
             turn_effort = driver.wrapup_effort(info, model) if wrapup else effort
             if wrapup:
                 receipt['wrapup_effort'] = turn_effort
+            eff_turn_sid = None if successor_relay else session_id
+            eff_turn_claude_id = None if successor_relay else claude_id
+            eff_turn_persist = False if successor_relay else in_call_wrapup_persist
             built = driver.build_turn_command(
                 binary=binary, info=info, model=model, profile=profile, schema=wire_schema,
                 schema_file=schema_file, turn_output_file=turn_output_file, temp_path=temp_path,
                 exec_dir=exec_dir, home=home, translate=translate, readonly=readonly,
-                exec_prompt=exec_prompt, session_id=session_id, claude_id=claude_id,
-                persist=persist, iso_mode=iso_mode, clean_room=clean_room,
+                exec_prompt=exec_prompt, session_id=eff_turn_sid, claude_id=eff_turn_claude_id,
+                persist=eff_turn_persist, iso_mode=iso_mode, clean_room=clean_room,
                 clean_claude_settings=clean_claude_settings, agent=agent, stage_dir=stage_dir,
                 turn_effort=turn_effort, wrapup=wrapup, interop=interop, env=env,
                 wall_start=wall_start, timeout_sec=timeout_sec, hd=hd, ref_add_dir=ref_add_dir,
@@ -3560,7 +3703,6 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             agy_grace_used = built['agy_grace_used']
             if not receipt['launch_attempted']:
                 receipt.update(argv=list(command), work_dir=str(exec_dir), staged_readonly_workspace=stage_dir is not None,
-                               clean_room=clean_room, isolation=iso_mode,
                                os_readonly_enforced=_is_os_readonly_enforced(prefix, readonly, iso_mode, effective_home),
                                inline_readonly=bool(readonly and (inline_readonly is True or (inline_readonly is None and clean_room))),
                                command_transport='windows_interop' if interop else 'native')
@@ -3578,18 +3720,49 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 if elapsed >= timeout_sec:
                     raise HarnessError('前置暂存或处理已耗尽墙钟超时预算', 'timeout')
                 proc_timeout = agy_print_sec + agy_grace_used
+            elif successor_relay:
+                if explicit_max_wall_cap is not None:
+                    rem_cap = explicit_max_wall_cap - elapsed
+                    if rem_cap <= 0:
+                        raise HarnessError('前置暂存或处理已耗尽墙钟超时预算', 'timeout')
+                    proc_timeout = max(1, min(int(budget), int(rem_cap)))
+                else:
+                    proc_timeout = max(1, int(budget))
+            elif wrapup:
+                if primary_lease_stats.get('lease_extensions_count', 0) > 0:
+                    primary_elapsed = max(0.0, last_primary_end_mono - wall_start)
+                    eff_wrap_limit = max(float(timeout_sec), primary_elapsed + float(wrapup_reserve_sec))
+                    if explicit_max_wall_cap is not None:
+                        eff_wrap_limit = min(eff_wrap_limit, explicit_max_wall_cap)
+                    rem_wrap = eff_wrap_limit - elapsed
+                else:
+                    rem_wrap = timeout_sec - elapsed
+                if rem_wrap <= 0:
+                    raise HarnessError('前置暂存或处理已耗尽墙钟超时预算', 'timeout')
+                proc_timeout = max(1, min(int(budget), int(rem_wrap)))
             else:
-                proc_timeout = (timeout_sec if wrapup else budget) - (elapsed if soft else int(elapsed))
+                proc_timeout = budget - (elapsed if soft else int(elapsed))
                 if elapsed >= timeout_sec or proc_timeout <= 0:
                     raise HarnessError('前置暂存或处理已耗尽墙钟超时预算', 'timeout')
             process_failure = None
             eff_stall = (
-                float(stall_timeout_sec)
-                if (stall_timeout_sec is not None and float(stall_timeout_sec) > 0)
+                stall_timeout_sec
+                if (isinstance(stall_timeout_sec, (int, float)) and not isinstance(stall_timeout_sec, bool) and stall_timeout_sec > 0)
                 else None
             )
+            if eff_stall is not None and not driver.supports_streaming_stall_watchdog:
+                receipt.update(stall_watchdog_skipped='stall_watchdog_skipped_nonstreaming_backend',
+                               requested_stall_timeout_sec=eff_stall)
+                if not wrapup:
+                    receipt.setdefault('preflight_diagnostics', []).append(
+                        f'{prefix} 后端缺少可用于判断停滞的流式进展，已跳过停滞看门狗，保留墙钟超时。'
+                    )
+                eff_stall = None
             if eff_stall is not None:
                 receipt['stall_timeout_sec'] = eff_stall
+            run_stall_sec = eff_stall
+            if run_stall_sec is None and not wrapup and eff_progress_lease is not None and timeout_sec >= 300:
+                run_stall_sec = float(_positive_int(hd.get('default_streaming_stall_timeout_sec')) or 240)
             if observer is not None:
                 if not wrapup:
                     observer.mark_stream_started(
@@ -3603,27 +3776,43 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         hard_timeout_sec=timeout_sec,
                     )
                 else:
-                    observer.mark_stream_phase(stream_id, 'wrapup', round_num=round_num, summary=f'{stream_id} soft_timeout_wrapup')
+                    phase_name = 'successor_relay' if successor_relay else 'wrapup'
+                    observer.mark_stream_phase(
+                        stream_id, phase_name, round_num=round_num,
+                        summary=f'{stream_id} {phase_name}',
+                    )
                 obs_meta = observer.metadata()
                 if obs_meta.get('live_file'):
                     receipt['run_id'] = obs_meta['run_id']
                     if obs_meta['trace_files'].get(stream_id):
                         receipt['trace_file'] = obs_meta['trace_files'][stream_id]
+                    if obs_meta.get('board_files', {}).get(stream_id):
+                        receipt['board_file'] = obs_meta['board_files'][stream_id]
             obs_on_line = None
-            if observer is not None or eff_stall is not None:
+            if observer is not None or run_stall_sec is not None or eff_progress_lease is not None or readonly:
                 from .observability import _progress_callback
-                obs_on_line = _progress_callback(prefix, observer=observer, stream_id=stream_id)
+                obs_on_line = _progress_callback(
+                    prefix,
+                    observer=observer,
+                    stream_id=stream_id,
+                    board_sink=_append_board_entry if not wrapup else None,
+                )
             policy = _enforce_human_locks(spec, writable=not readonly, round_number=round_num)
             if policy:
                 receipt['human_lock_generation'] = policy['generation']
             receipt['launch_attempted'] = True
+            turn_lease = eff_progress_lease if not wrapup else None
+            turn_max_cap = max(float(proc_timeout), primary_max_cap - elapsed) if (turn_lease is not None) else None
             try:
                 result = _call_run_process(
                     command, exec_dir, input_text, proc_timeout,
                     env=env, native_pid_file=native_pid_file,
                     on_line=obs_on_line,
-                    stall_timeout_sec=eff_stall,
+                    stall_timeout_sec=run_stall_sec,
                     on_pid=(lambda pid: observer.set_stream_pid(stream_id, pid)) if (observer is not None and hasattr(observer, 'set_stream_pid')) else None,
+                    progress_lease_sec=turn_lease,
+                    max_wall_cap_sec=turn_max_cap,
+                    lease_stats=primary_lease_stats if not wrapup else None,
                 )
             except HarnessError as exc:
                 process_failure = exc
@@ -3638,6 +3827,12 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     raw_partial_err = exc.details.get('partial_stderr', '')
                 result = subprocess.CompletedProcess(command, exc.details.get('returncode'),
                                                      raw_partial_out, raw_partial_err)
+            finally:
+                if not wrapup:
+                    last_primary_end_mono = time.monotonic()
+                    if primary_lease_stats.get('lease_extensions_count', 0) > 0:
+                        receipt['lease_extensions_count'] = int(primary_lease_stats['lease_extensions_count'])
+                        receipt['extended_wall_sec'] = float(primary_lease_stats.get('effective_deadline_sec') or proc_timeout)
             receipt['invocation_started'] |= process_failure is None or bool(process_failure.details.get('process_started'))
             raw_file = _optional_text(turn_output_file)
             events = list(_json_events(result.stdout.splitlines()))
@@ -3830,6 +4025,32 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     continue
             return None
 
+        def output_events():
+            for _, _, stream, raw in outputs:
+                yield from stream
+                if raw.strip():
+                    yield {'type': 'agent_message', 'text': raw}
+
+        def collect_trace_snapshot():
+            active_refs = ref_staged.get('files') if isinstance(ref_staged, dict) else None
+            snap_paths = []
+            try:
+                snap_paths = session_logs()
+                with contextlib.ExitStack() as logs:
+                    evs = (
+                        e for path in snap_paths if path.suffix == '.jsonl' and not _is_link(path)
+                        for e in _json_events(logs.enter_context(path.open(encoding='utf-8-sig', errors='replace')))
+                    )
+                    s_reads, s_msgs, s_reason, s_tot = _session_trace(
+                        itertools.chain(evs, output_events()), target_dir, stage_dir, ref_files=active_refs,
+                    )
+            except OSError as log_exc:
+                receipt['session_log_error'] = str(log_exc)
+                s_reads, s_msgs, s_reason, s_tot = _session_trace(
+                    output_events(), target_dir, stage_dir, ref_files=active_refs,
+                )
+            return snap_paths, s_reads, s_msgs, s_reason, s_tot
+
         try:
             if needs_stage:
                 stage_dir = _stage_wsl_readonly_workspace(target_dir, temp_path, stage_files, exclude_agent_instructions=clean_room)
@@ -3857,7 +4078,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 usage_before = (_agy_usage_checkpoint(resume_paths) if prefix == 'agy'
                                 else _session_token_checkpoint(prefix, resume_paths))
             if validated_refs:
-                retain_refs = prefix == 'codex' and gate_references is not None and persist and stage_dir is None
+                retain_refs = prefix == 'codex' and gate_references is not None and external_persist and stage_dir is None
                 # 严禁在真实业务仓下创建 .cae_ref_inputs/：仅在暂存只读工作区或本次调用独占 temp_path 下镜像，零污染用户目录。
                 if stage_dir is not None:
                     ref_staged = stage_reference_files(
@@ -3870,6 +4091,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         dirname=_REF_INPUTS_DIRNAME,
                         external_mirror=False,
                         translate=translate,
+                        neutralize_instructions=clean_room,
                     )
                 else:
                     if retain_refs and gate_resume:
@@ -3890,6 +4112,7 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                             dirname='cae_ref_inputs',
                             external_mirror=True,
                             translate=translate,
+                            neutralize_instructions=clean_room,
                         )
                         if retain_refs:
                             gate_references['staged'] = ref_staged
@@ -3908,6 +4131,88 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 for entry in ref_staged['files']:
                     if entry.get('inlined') and entry.get('mirror_rel_path'):
                         inlined.append(entry['mirror_rel_path'])
+
+            def _effective_wrapup_remaining():
+                if primary_lease_stats.get('lease_extensions_count', 0) > 0:
+                    eff_wrap_deadline = max(wall_deadline, last_primary_end_mono + float(wrapup_reserve_sec))
+                    if explicit_max_wall_cap is not None:
+                        eff_wrap_deadline = min(eff_wrap_deadline, wall_start + explicit_max_wall_cap)
+                    return eff_wrap_deadline - time.monotonic()
+                return wall_deadline - time.monotonic()
+
+            def _try_fresh_successor_relay(primary_exc):
+                if (
+                    not readonly
+                    or prefix == 'agy'
+                    or _CANCELLED.is_set()
+                    or not receipt.get('invocation_started')
+                    or primary_exc.details.get('cleanup_errors')
+                ):
+                    return None
+                _, cur_reads, cur_msgs, _, _ = collect_trace_snapshot()
+                with board_lock:
+                    cur_board = list(board_entries)
+                substantive = [
+                    b for b in cur_board
+                    if b.get('evidence_tier') in ('assistant_finding', 'tool_verified') and str(b.get('text') or '').strip()
+                ]
+                if not any(b.get('evidence_tier') == 'assistant_finding' for b in substantive) and cur_msgs:
+                    for msg_txt in cur_msgs[-8:]:
+                        clean_msg = _redact_runtime_secret(str(msg_txt or '').strip())
+                        if clean_msg:
+                            substantive.append({
+                                'evidence_tier': 'assistant_finding',
+                                'event_type': 'assistant',
+                                'text': clean_msg[:4096],
+                            })
+                if not substantive:
+                    return None
+                verified_files = sorted(dict.fromkeys([*(inlined or ()), *(cur_reads or ())]))
+                planned_rel = list(stage_files or ())
+                unreached = [f for f in planned_rel if f not in set(verified_files)]
+                board_lines = []
+                total_board_bytes = 0
+                for idx_b, b_item in enumerate(substantive, 1):
+                    line_b = f"[{idx_b}] ({b_item.get('evidence_tier')}) {b_item.get('text')}"
+                    enc_len = len(line_b.encode('utf-8', errors='replace'))
+                    if total_board_bytes + enc_len > 24576:
+                        break
+                    board_lines.append(line_b)
+                    total_board_bytes += enc_len
+                if not board_lines:
+                    return None
+                orig_head = str(prompt or '').split('\n[内联只读文件', 1)[0][:4000]
+                relay_prompt = '\n'.join([
+                    '[新鲜继任接力收口模式 - 禁调用任何工具，仅基于以下已核实进度黑板汇总结构化 JSON]',
+                    '前序审查回合因耗时触顶未完成最终 JSON 封装。请严格仅依据下方进度黑板中已核实的发现与证据生成符合输出 Schema 的最终 JSON 对象：',
+                    f'1. 已核实可读/已内联文件清单（仅允许引用此清单内的文件路径）：{json.dumps(verified_files, ensure_ascii=False)}',
+                    f'2. 未读完或未覆盖的计划文件清单（若 Schema 含 unread_files 请逐一列入并填 reason="not_reached_before_relay"；若含 unverified 请列入）：{json.dumps(unreached, ensure_ascii=False)}',
+                    '3. 严禁凭空猜测未读文件内容，严禁调用任何工具或命令，直接输出合法 JSON。',
+                    '--- 原始任务摘要 ---',
+                    orig_head,
+                    '--- 已核实实时进度黑板 ---',
+                    *board_lines,
+                ])
+                try:
+                    relayed = turn(
+                        True, relay_prompt, successor_relay_budget_sec, None,
+                        wrapup=True, successor_relay=True,
+                    )
+                except HarnessError as relay_exc:
+                    if relay_exc.status in ('cancelled', 'quota_exhausted'):
+                        relay_exc.details['primary_status'] = primary_exc.status
+                        raise
+                    primary_exc.details['successor_relay_status'] = relay_exc.status
+                    if relay_exc.details.get('cleanup_errors'):
+                        primary_exc.details['cleanup_errors'] = relay_exc.details['cleanup_errors']
+                    return None
+                receipt['delivery_mode'] = 'successor_relay'
+                receipt['successor_relay_used'] = True
+                receipt['board_entries_count'] = len(board_lines)
+                _mark_quota_success(prefix, info, batch)
+                driver.extract_actual_model(outputs[-1][2], receipt)
+                return relayed
+
             prompt = driver.decorate_prompt(prompt, info=info, readonly=readonly, clean_room=clean_room, resume=resume)
             try:
                 parsed = turn(readonly, prompt, primary_budget, resume_id)
@@ -3934,103 +4239,119 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         _mark_quota_success(prefix, info, batch)
                         driver.extract_actual_model(outputs[-1][2], receipt)
                     else:
-                        if not soft or stalled:
+                        if soft and not stalled:
+                            with contextlib.suppress(OSError):
+                                session_logs()
+                            sid = receipt['provider_session_id']
+                            has_real_sid = bool(
+                                sid and receipt.get('provider_session_id_source') != 'local_ephemeral_audit_uuid'
+                            )
+                            remaining = _effective_wrapup_remaining()
+                            if has_real_sid and receipt['invocation_started'] and remaining >= 20 and not _CANCELLED.is_set():
+                                try:
+                                    parsed = turn(True, SOFT_TIMEOUT_WRAPUP_PROMPT, int(remaining), sid, wrapup=True)
+                                    receipt['soft_timeout_wrapup'] = True
+                                except HarnessError as wrapup:
+                                    if wrapup.status in ('cancelled', 'quota_exhausted'):
+                                        wrapup.details['primary_status'] = exc.status
+                                        raise
+                                    parsed = (
+                                        completed_output()
+                                        if wrapup.status == 'timeout'
+                                        and not wrapup.details.get('cleanup_errors')
+                                        and len(outputs) > 1
+                                        else None
+                                    )
+                                    if parsed is not None:
+                                        receipt['timeout_completed_output_salvaged'] = True
+                                        receipt['soft_timeout_wrapup'] = True
+                                        _mark_quota_success(prefix, info, batch)
+                                        driver.extract_actual_model(outputs[-1][2], receipt)
+                                    else:
+                                        exc.details['wrapup_status'] = wrapup.status
+                                        if wrapup.status == 'timeout' and 'timeout_sec' in wrapup.details:
+                                            exc.details['wrapup_timeout_sec'] = wrapup.details['timeout_sec']
+                                        if wrapup.details.get('cleanup_errors'):
+                                            exc.details['cleanup_errors'] = wrapup.details['cleanup_errors']
+                        if parsed is None and not stalled:
+                            parsed = _try_fresh_successor_relay(exc)
+                        if parsed is None:
                             raise
-                        with contextlib.suppress(OSError):
-                            session_logs()
-                        sid = receipt['provider_session_id']
-                        remaining = wall_deadline - time.monotonic()
-                        if not (sid and receipt['invocation_started'] and remaining >= 20 and not _CANCELLED.is_set()):
-                            raise
-                        try:
-                            parsed = turn(True, SOFT_TIMEOUT_WRAPUP_PROMPT, int(remaining), sid, wrapup=True)
-                        except HarnessError as wrapup:
-                            if wrapup.status in ('cancelled', 'quota_exhausted'):
-                                wrapup.details['primary_status'] = exc.status
-                                raise
-                            parsed = (completed_output() if wrapup.status == 'timeout'
-                                      and not wrapup.details.get('cleanup_errors') and len(outputs) > 1 else None)
-                            if parsed is None:
-                                exc.details['wrapup_status'] = wrapup.status
-                                if wrapup.status == 'timeout' and 'timeout_sec' in wrapup.details:
-                                    exc.details['wrapup_timeout_sec'] = wrapup.details['timeout_sec']
-                                if wrapup.details.get('cleanup_errors'):
-                                    exc.details['cleanup_errors'] = wrapup.details['cleanup_errors']
-                                raise exc from wrapup
-                            receipt['timeout_completed_output_salvaged'] = True
-                            _mark_quota_success(prefix, info, batch)
-                            driver.extract_actual_model(outputs[-1][2], receipt)
-                        receipt['soft_timeout_wrapup'] = True
                 elif (
                     readonly
                     and exc.status == 'invalid_output'
                     and exc.details.get('delivery_anomaly') == 'thinking_only_empty_output'
                     and not exc.details.get('cleanup_errors')
-                    and persist
                     and prefix != 'agy'
                     and not _CANCELLED.is_set()
                 ):
-                    # B11-2: 仅对只读任务的纯思考空输出在具备可续接会话与足够剩余时间时发起最多 1 次禁工具紧凑 wrapup。
-                    with contextlib.suppress(OSError):
-                        session_logs()
-                    sid = receipt['provider_session_id']
-                    remaining = wall_deadline - time.monotonic()
-                    if not (sid and receipt['invocation_started'] and remaining >= 20 and not _CANCELLED.is_set()):
+                    # B11-2: 仅对只读任务的纯思考空输出在具备可续接会话与足够剩余时间时发起最多 1 次禁工具紧凑 wrapup，失败可回退黑板继任收口。
+                    if in_call_wrapup_persist:
+                        with contextlib.suppress(OSError):
+                            session_logs()
+                        sid = receipt['provider_session_id']
+                        has_real_sid = bool(
+                            sid and receipt.get('provider_session_id_source') != 'local_ephemeral_audit_uuid'
+                        )
+                        remaining = _effective_wrapup_remaining()
+                        if has_real_sid and receipt['invocation_started'] and remaining >= 20 and not _CANCELLED.is_set():
+                            try:
+                                parsed = turn(True, THINKING_ONLY_WRAPUP_PROMPT, int(remaining), sid, wrapup=True)
+                                receipt['thinking_only_wrapup'] = True
+                            except HarnessError as wrapup:
+                                if wrapup.status in ('cancelled', 'quota_exhausted'):
+                                    wrapup.details['primary_status'] = exc.status
+                                    raise
+                                parsed = (
+                                    completed_output()
+                                    if wrapup.status == 'timeout'
+                                    and not wrapup.details.get('cleanup_errors')
+                                    and len(outputs) > 1
+                                    else None
+                                )
+                                if parsed is not None:
+                                    receipt['timeout_completed_output_salvaged'] = True
+                                    receipt['thinking_only_wrapup'] = True
+                                    _mark_quota_success(prefix, info, batch)
+                                    driver.extract_actual_model(outputs[-1][2], receipt)
+                                else:
+                                    exc.details['wrapup_status'] = wrapup.status
+                                    if wrapup.status == 'timeout' and 'timeout_sec' in wrapup.details:
+                                        exc.details['wrapup_timeout_sec'] = wrapup.details['timeout_sec']
+                                    if wrapup.details.get('cleanup_errors'):
+                                        exc.details['cleanup_errors'] = wrapup.details['cleanup_errors']
+                    if parsed is None:
+                        parsed = _try_fresh_successor_relay(exc)
+                    if parsed is None:
                         raise
-                    try:
-                        parsed = turn(True, THINKING_ONLY_WRAPUP_PROMPT, int(remaining), sid, wrapup=True)
-                    except HarnessError as wrapup:
-                        if wrapup.status in ('cancelled', 'quota_exhausted'):
-                            wrapup.details['primary_status'] = exc.status
-                            raise
-                        parsed = (completed_output() if wrapup.status == 'timeout'
-                                  and not wrapup.details.get('cleanup_errors') and len(outputs) > 1 else None)
-                        if parsed is None:
-                            exc.details['wrapup_status'] = wrapup.status
-                            if wrapup.status == 'timeout' and 'timeout_sec' in wrapup.details:
-                                exc.details['wrapup_timeout_sec'] = wrapup.details['timeout_sec']
-                            if wrapup.details.get('cleanup_errors'):
-                                exc.details['cleanup_errors'] = wrapup.details['cleanup_errors']
-                            raise exc from wrapup
-                        receipt['timeout_completed_output_salvaged'] = True
-                        _mark_quota_success(prefix, info, batch)
-                        driver.extract_actual_model(outputs[-1][2], receipt)
-                    receipt['thinking_only_wrapup'] = True
                 else:
                     raise
             if stage_dir is not None:
                 parsed = _rewrite_staged_paths(parsed, stage_dir)
+                if stage_before is not None:
+                    staged_rep = _safe_changes_report(
+                        stage_before, stage_dir, [], readonly, ignore_patterns=stage_ignore_patterns,
+                        allow_external_receipts=False,
+                    )
+                    receipt['staged_scope'] = staged_rep
+                    if readonly and (not staged_rep.get('scope_verified', True) or staged_rep.get('scope_violations')):
+                        raise HarnessError(
+                            '只读暂存工作区检测到越界改动或快照核验失败',
+                            'scope_violation' if staged_rep.get('scope_violations') else 'failed',
+                            staged_scope=staged_rep,
+                        )
             return parsed
         except HarnessError as exc:
             failure = exc
             raise
         finally:
-            if stage_dir is not None and stage_before is not None:
+            if stage_dir is not None and stage_before is not None and 'staged_scope' not in receipt:
                 receipt['staged_scope'] = _safe_changes_report(
                     stage_before, stage_dir, [], readonly, ignore_patterns=stage_ignore_patterns,
                     allow_external_receipts=False,
                 )
-            paths = []
-            def output_events():
-                for _, _, stream, raw in outputs:
-                    yield from stream
-                    if raw.strip():
-                        yield {'type': 'agent_message', 'text': raw}
-
             active_ref_entries = ref_staged.get('files') if isinstance(ref_staged, dict) else None
-            try:
-                paths = session_logs()
-                with contextlib.ExitStack() as logs:
-                    events = (e for path in paths if path.suffix == '.jsonl' and not _is_link(path)
-                              for e in _json_events(logs.enter_context(path.open(encoding='utf-8-sig', errors='replace'))))
-                    reads, messages, reasoning, totals = _session_trace(
-                        itertools.chain(events, output_events()), target_dir, stage_dir, ref_files=active_ref_entries,
-                    )
-            except OSError as exc:
-                receipt['session_log_error'] = str(exc)
-                reads, messages, reasoning, totals = _session_trace(
-                    output_events(), target_dir, stage_dir, ref_files=active_ref_entries,
-                )
+            paths, reads, messages, reasoning, totals = collect_trace_snapshot()
             if archive and paths and receipt['invocation_started'] and not identity_rejected and not receipt.get('session_log_error'):
                 try:
                     for path in paths:
@@ -4061,14 +4382,14 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
             partial = timed_out or (0 < reported < len(outputs))
             usage['usage_source'] = ('cli_partial_on_timeout' if partial else 'cli_reported') if reported else 'unreported_by_cli'
             receipt['token_usage'] = usage
-            sid = receipt['provider_session_id']
-            durable_session = bool(sid and not receipt.get('session_log_error')
+            sid = provider_session_id
+            durable_session = bool(external_persist and sid and not receipt.get('session_log_error')
                                    and _resume_log_exists(prefix, paths, sid, translate(exec_dir)))
             # Native Codex, AGY and Claude can resolve an explicit followup by
             # ID even when the local transcript has not arrived. Automatic
             # gate resumes still require a verified log at launch.
             can_lookup_native = not isolated and prefix != 'dsh'
-            receipt['resumable'] = bool(persist and sid and not identity_rejected and failure is None
+            receipt['resumable'] = bool(external_persist and sid and not identity_rejected and failure is None
                                         and (durable_session or can_lookup_native))
             partial_stderr = ''
             if failure is not None:
@@ -4089,18 +4410,26 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                     receipt['wrapup_stalled'] = True
                     failure.details['wrapup_stalled'] = True
                     failure.details['wrapup_status'] = 'skipped_background_turn_active'
-                can_resume = bool(not agy_background_turn and sid and not failure.details.get('cleanup_errors')
+                can_resume = bool(external_persist and not agy_background_turn and sid and not failure.details.get('cleanup_errors')
                                   and (durable_session or can_lookup_native))
-                salvage = dict(provider_session_id=sid, resumable=can_resume,
+                salvage = dict(provider_session_id=receipt['provider_session_id'], resumable=can_resume,
                                actual_files_read=reads, changed_files_on_disk=None,
                                last_messages=[_redact_runtime_secret(item) for item in messages],
                                reasoning_excerpt=[_redact_runtime_secret(item) for item in reasoning])
+                if clean_room:
+                    salvage['clean_room'] = True
+                    salvage['isolation'] = 'clean_room'
                 if agy_background_turn:
                     salvage['resume_blocked_reason'] = 'agy_background_turn_in_progress'
                     salvage['resume_warning'] = (
                         'agy 主回合触发 --print-timeout 时后台回合仍在执行且 CLI 未取消该回合，'
                         '同会话续接会继续阻塞。请缩减分片输入后新开会话。'
                     )
+                elif clean_room:
+                    salvage['resume_blocked_reason'] = 'clean_room_ephemeral'
+                    salvage['resume_warning'] = _CLEAN_ROOM_RESUME_ERROR
+                elif not external_persist:
+                    salvage['resume_blocked_reason'] = 'ephemeral_session'
                 receipt['timeout_salvage'] = failure.details['timeout_salvage'] = salvage
                 receipt['resumable'] = can_resume
             if readonly and parsed is not None:
@@ -4111,8 +4440,9 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
 
 
 def invoke_readonly_engine(spec, target_dir, prompt, backends, timeout_sec=600, stage_files=None, effort=None, retry_quota=False,
-                           *, profile=None, batch=None, receipt=None, inline_readonly=True, isolation='', clean_room=False, **session):
-    return invoke_engine(spec, target_dir, prompt, backends, AUDIT_JSON_SCHEMA, True, timeout_sec,
+                           *, profile=None, batch=None, receipt=None, inline_readonly=True, isolation='', clean_room=False,
+                           schema=AUDIT_JSON_SCHEMA, **session):
+    return invoke_engine(spec, target_dir, prompt, backends, schema, True, timeout_sec,
                          'readonly-auditor', stage_files, effort, retry_quota, profile=profile, batch=batch, receipt=receipt,
                          clean_room=clean_room, isolation=isolation, inline_readonly=inline_readonly, **session)
 

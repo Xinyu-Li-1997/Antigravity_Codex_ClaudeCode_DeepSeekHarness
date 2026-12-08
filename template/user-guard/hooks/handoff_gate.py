@@ -378,6 +378,7 @@ def default_gate_state(conversation_id: str) -> Dict[str, Any]:
         "imageReads": {},
         "imageReadCallCount": 0,
         "isGoalActive": False,
+        "isNativeOrchestratorActive": False,
         "overriddenTurnHash": "",
         "handoffRequestTurnHash": "",
         "overrideUntilCheckpoint": -1,
@@ -423,7 +424,8 @@ def load_gate_state(state_dir: Path, conversation_id: str) -> Dict[str, Any]:
                 or any(type(value) is not int or value < 0 for value in merged["imageReads"].values())
                 or merged["drainInvocationsRemaining"] < 0 or merged["drainActionsRemaining"] < 0
                 or merged["lastAdvisoryStepBucket"] < 0 or merged["lastAdvisoryTokenBucket"] < 0
-                or type(merged["isGoalActive"]) is not bool):
+                or type(merged["isGoalActive"]) is not bool
+                or type(merged["isNativeOrchestratorActive"]) is not bool):
             raise ValueError("门禁状态含无效预算或遥测记录")
         return merged
     except (TypeError, ValueError, OSError, RecursionError) as exc:
@@ -1012,10 +1014,8 @@ def _is_handoff_target(
     norm_low = norm.lower()
     name = target.name
 
-    # 允许 Antigravity 当前对话 brain Artifact 目录写交接文档（排除系统文件与媒体上传目录，但放行 swarm/plan.json 收尾展示）
+    # 允许 Antigravity 当前对话 brain Artifact 目录写交接文档（排除 .system_generated 系统内部路径与媒体上传目录）
     if conversation_id and f"/brain/{conversation_id.lower()}/" in norm_low:
-        if "/.system_generated/swarm/plan.json" in norm_low:
-            return True
         if "/.system_generated/" in norm_low or "/.user_uploaded/" in norm_low:
             return False
         if name.endswith("_user_words.md"):
@@ -1492,6 +1492,7 @@ def _merge_telemetry(
         "latestUserStepIndex": int(compaction_state.get("latestUserStepIndex", -1)),
         "hostBannerStep": int(compaction_state.get("hostBannerStep", -1)),
         "isGoalActive": bool(compaction_state.get("isGoalActive", False)),
+        "isNativeOrchestratorActive": bool(compaction_state.get("isNativeOrchestratorActive", False)),
     }
 
 
@@ -1678,6 +1679,9 @@ def _refresh_phase_from_telemetry(
     if bool(tel.get("isGoalActive")) != bool(gate_state.get("isGoalActive")):
         gate_state["isGoalActive"] = bool(tel.get("isGoalActive"))
         changed = True
+    if bool(tel.get("isNativeOrchestratorActive")) != bool(gate_state.get("isNativeOrchestratorActive")):
+        gate_state["isNativeOrchestratorActive"] = bool(tel.get("isNativeOrchestratorActive"))
+        changed = True
 
     # 1. 检查显式 R8 暂缓指令（绑定步骤号+内容哈希，防止同轮重复消费且允许后续轮次再次输入相同暂缓词）
     if control_token and gate_state.get("overriddenTurnHash") not in (control_token, control_hash) and intent == "override":
@@ -1757,7 +1761,11 @@ def _refresh_phase_from_telemetry(
     hard_stage2 = [tr for tr in stage2_hits if tr in _HARD_STAGE2_TRIGGERS]
     heuristic_stage2 = [tr for tr in stage2_hits if tr not in _HARD_STAGE2_TRIGGERS]
     agy_mode = str(DEFAULT_AGY_HANDOFF_MODE or "advisory").strip().lower()
-    allow_heuristic_drain = (agy_mode == "enforce") and not bool(tel.get("isGoalActive"))
+    allow_heuristic_drain = (
+        (agy_mode == "enforce")
+        and not bool(tel.get("isGoalActive"))
+        and not bool(tel.get("isNativeOrchestratorActive"))
+    )
     effective_drain_hits = list(dict.fromkeys(hard_stage2 + (heuristic_stage2 if allow_heuristic_drain else [])))
     effective_advisory_hits = list(dict.fromkeys(advisory_hits + ([] if allow_heuristic_drain else heuristic_stage2)))
 
@@ -1961,6 +1969,7 @@ def check_pre_tool_use_locked(payload: Dict[str, Any], state_dir: Path,
     tel = _merge_telemetry(compaction_state, gate_state, transcript_path=transcript_path)
     if not compaction_state:
         tel["isGoalActive"] = gate_state["isGoalActive"]
+        tel["isNativeOrchestratorActive"] = bool(gate_state.get("isNativeOrchestratorActive", False))
     changed = _refresh_phase_from_telemetry(
         gate_state,
         tel,

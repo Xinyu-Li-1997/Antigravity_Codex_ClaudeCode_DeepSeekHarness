@@ -4,15 +4,20 @@
 
 from __future__ import annotations
 
+import ast
 import datetime
+import hashlib
 import os
+import pprint
 import re
 import uuid
 from pathlib import Path
+from typing import Any, Dict
 
 from . import _facade
 from .catalog import probe_backends, resolve_execution_profile
 from .config import (
+    AUDIT_JSON_SCHEMA,
     HarnessError,
     IGNORED_DIRS,
     _atomic_json,
@@ -20,6 +25,7 @@ from .config import (
     _engine_parts,
     _headless_tunables,
     _is_link,
+    _literal_input_path,
     _peer_auto_ready,
     _positive_int,
     _read_json,
@@ -68,6 +74,7 @@ _TOOL_READ_CHUNK_BYTES = 45 * 1024
 _TOOL_READ_SHARD_BYTES = 256 * 1024
 _READ_PLAN_MD_HEADING_RE = re.compile(r'^(#{1,6})\s+(.+?)\s*$')
 _READ_PLAN_PY_BOUNDARY_RE = re.compile(r'^(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)')
+_READ_PLAN_TEX_HEADING_RE = re.compile(r'^\\(chapter|section|subsection)\*?(?:\[[^\]]*\])?\{((?:[^{}]|\{[^{}]*\}){1,80})\}')
 _READ_PLAN_CORE_FILENAME_HINTS = frozenset({
     'agents.md', 'claude.md', 'readme.md', 'constitution.md', 'spec.md', 'design.md',
     'fleet_profile.json', 'pyproject.toml', 'cargo.toml', 'cmakelists.txt',
@@ -288,6 +295,7 @@ def _split_oversized_file_ranges(root_path, rec, max_inlined_bytes, max_tokens, 
     line_byte_sizes = [len(ln.encode('utf-8')) for ln in raw_lines]
     is_md = Path(rel).suffix.lower() in ('.md', '.rst', '.txt')
     is_py = Path(rel).suffix.lower() == '.py'
+    is_tex = Path(rel).suffix.lower() == '.tex'
     boundaries = {}
     for idx, ln in enumerate(raw_lines):
         stripped = ln.strip()
@@ -299,6 +307,10 @@ def _split_oversized_file_ranges(root_path, rec, max_inlined_bytes, max_tokens, 
             m = _READ_PLAN_PY_BOUNDARY_RE.match(ln)
             if m:
                 boundaries[idx] = m.group(0)[:64]
+        elif is_tex:
+            m = _READ_PLAN_TEX_HEADING_RE.match(stripped)
+            if m:
+                boundaries[idx] = f'\\{m.group(1)}{{{m.group(2)[:56]}}}'
 
     eff_max_bytes = max(4096, int(max_inlined_bytes))
     eff_max_tokens = max(1000, int(max_tokens))
@@ -433,6 +445,105 @@ def _build_read_plan_dependency_order(root_path, records):
     return ordered_records, edges
 
 
+def micro_shard_readonly_files(
+    target_root: Path,
+    explicit_files: Optional[Sequence[str]] = None,
+    *,
+    max_shard_tokens: int = 45000,
+    max_shard_inlined_bytes: int = 140 * 1024,
+    max_single_file_lines: int = 2500,
+) -> List[Dict[str, Any]]:
+    """将超大只读目标或文件列表按结构边界与双口径预算拆解为带精确行段的原子微片。"""
+    root_path = Path(target_root).expanduser().resolve()
+    if root_path.is_file():
+        files_list = [root_path.name]
+        root_path = root_path.parent
+    else:
+        files_list = list(explicit_files) if explicit_files else None
+    if not root_path.is_dir():
+        return []
+    records, _, _, _ = _read_plan_collect_files(root_path, explicit_files=files_list)
+    if not records:
+        return []
+    eff_tok_cap = max(4000, int(max_shard_tokens))
+    eff_byte_cap = max(16384, int(max_shard_inlined_bytes))
+    eff_line_cap = max(200, int(max_single_file_lines))
+    total_tokens = sum(r['tokens'] for r in records)
+    total_inlined = sum(r['inlined_bytes'] for r in records)
+    any_oversized_single = any(
+        r['inlined_bytes'] > eff_byte_cap or r['tokens'] > eff_tok_cap or r['line_count'] > eff_line_cap
+        for r in records
+    )
+    if total_tokens <= eff_tok_cap and total_inlined <= eff_byte_cap and not any_oversized_single:
+        return []
+    ordered, _ = _build_read_plan_dependency_order(root_path, records)
+    units: List[Dict[str, Any]] = []
+    for rec in ordered:
+        if rec['inlined_bytes'] > eff_byte_cap or rec['tokens'] > eff_tok_cap or rec['line_count'] > eff_line_cap:
+            eff_split_bytes = eff_byte_cap
+            if rec['line_count'] > eff_line_cap and rec['inlined_bytes'] <= eff_byte_cap:
+                eff_split_bytes = max(16384, int(rec['inlined_bytes'] * (eff_line_cap / max(1, rec['line_count']))))
+            units.extend(_split_oversized_file_ranges(root_path, rec, eff_split_bytes, eff_tok_cap))
+        else:
+            units.append({
+                'kind': 'file',
+                'file': rec['rel_path'],
+                'line_start': 1,
+                'line_end': rec['line_count'],
+                'total_lines': rec['line_count'],
+                'heading': '',
+                'bytes': rec['bytes'],
+                'inlined_bytes': rec['inlined_bytes'],
+                'tokens': rec['tokens'],
+            })
+    if len(units) <= 1:
+        return []
+    shards: List[Dict[str, Any]] = []
+    cur_u: List[Dict[str, Any]] = []
+    cur_b = cur_t = 0
+    for u in units:
+        same_file_range = u['kind'] == 'file_range' and any(prev['file'] == u['file'] for prev in cur_u)
+        if cur_u and (
+            same_file_range
+            or cur_b + u['inlined_bytes'] > eff_byte_cap
+            or cur_t + u['tokens'] > eff_tok_cap
+        ):
+            shards.append(_pack_micro_shard_dict(len(shards) + 1, cur_u, cur_b, cur_t))
+            cur_u, cur_b, cur_t = [], 0, 0
+        cur_u.append(u)
+        cur_b += u['inlined_bytes']
+        cur_t += u['tokens']
+    if cur_u:
+        shards.append(_pack_micro_shard_dict(len(shards) + 1, cur_u, cur_b, cur_t))
+    return shards if len(shards) > 1 else []
+
+
+def _pack_micro_shard_dict(idx: int, units: Sequence[Dict[str, Any]], inlined_bytes: int, tokens: int) -> Dict[str, Any]:
+    files = list(dict.fromkeys(u['file'] for u in units))
+    file_line_ranges: Dict[str, List[int]] = {}
+    headings: List[str] = []
+    for u in units:
+        if u['kind'] == 'file_range':
+            fk = u['file']
+            ls, le = int(u['line_start']), int(u['line_end'])
+            if fk in file_line_ranges:
+                file_line_ranges[fk] = [min(file_line_ranges[fk][0], ls), max(file_line_ranges[fk][1], le)]
+            else:
+                file_line_ranges[fk] = [ls, le]
+            if u.get('heading'):
+                headings.append(f"{fk}:L{ls}-{le} ({u['heading']})")
+            else:
+                headings.append(f"{fk}:L{ls}-{le}")
+    return {
+        'shard_index': idx,
+        'files': files,
+        'file_line_ranges': file_line_ranges,
+        'inlined_bytes': inlined_bytes,
+        'estimated_tokens': tokens,
+        'headings': headings,
+    }
+
+
 def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode, *, clean_room=False, isolation=''):
     """离线解析读前评估的目标执行引擎与各自安全窗口、内联上限和单端并发上限。"""
     hd = _headless_tunables()
@@ -443,6 +554,8 @@ def _resolve_read_plan_engines(backends, caller, raw_engines, cross_client_mode,
     if eff_iso == 'hooks_only':
         candidate_order = ('codex', 'claude')
     elif is_clean_room:
+        candidate_order = ('codex', 'dsh', 'claude')
+    elif resolve_caller(caller) == 'antigravity':
         candidate_order = ('codex', 'dsh', 'claude')
     else:
         candidate_order = ('codex', 'dsh', 'agy', 'claude')
@@ -1052,6 +1165,420 @@ def render_read_plan_markdown(plan_report):
     return '\n'.join(lines).rstrip() + '\n'
 
 
+_NATIVE_REVIEW_WORKFLOW = '''
+_SAFE_NONLINK_REPARSE_TAGS = frozenset({
+    0x80000013,
+    0x80000017,
+    *(0x9000001A | (i << 12) for i in range(16)),
+})
+
+
+def _is_unsafe_link_stat(info):
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    attrs = getattr(info, 'st_file_attributes', 0)
+    if not (isinstance(attrs, int) and (attrs & reparse_flag)):
+        return False
+    tag = getattr(info, 'st_reparse_tag', 0)
+    if isinstance(tag, int) and tag in _SAFE_NONLINK_REPARSE_TAGS:
+        return False
+    return True
+
+
+def _reject_links(path, stop_at=None):
+    chain = [path]
+    for anc in path.parents:
+        chain.append(anc)
+        if stop_at is not None and anc == stop_at:
+            break
+    for part in reversed(chain):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if _is_unsafe_link_stat(info):
+            raise ValueError(f"路径含符号链接或重解析点：{part}")
+
+
+def _shard_spec_sig(item):
+    payload = {
+        'target_root': str(target_root),
+        'model': MODEL,
+        'type_name': TYPE_NAME,
+        'files': item['files'],
+        'line_ranges': item['line_ranges'],
+        'subtask': item['subtask'],
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def _current_hashes(files):
+    hashes = {}
+    for rel in files:
+        path = target_root / rel
+        _reject_links(path, stop_at=target_root)
+        if not path.is_file():
+            raise ValueError(f"审查输入不是常规文件：{rel}")
+        with path.open('rb') as stream:
+            hashes[rel] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return hashes
+
+
+def _load_checkpoint(path):
+    try:
+        _reject_links(path, stop_at=ckpt_anchor)
+        if path.is_file():
+            with path.open(encoding='utf-8') as stream:
+                record = json.load(stream)
+            if isinstance(record, dict):
+                return record
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _write_checkpoint(sid, encoded):
+    _reject_links(ckpt_dir, stop_at=ckpt_anchor)
+    target_ckpt = ckpt_dir / (re.sub(r'[^A-Za-z0-9_-]', '_', str(sid)) + '.json')
+    if os.path.lexists(target_ckpt):
+        _reject_links(target_ckpt, stop_at=ckpt_anchor)
+    nonce = uuid.uuid4().hex[:8]
+    fd = os.open(
+        ckpt_dir / ('.tmp_' + re.sub(r'[^A-Za-z0-9_-]', '_', f'{sid}_{os.getpid()}_{nonce}')),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
+    )
+    stream_opened = False
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream_opened = True
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _reject_links(ckpt_dir, stop_at=ckpt_anchor)
+        if os.path.lexists(target_ckpt):
+            _reject_links(target_ckpt, stop_at=ckpt_anchor)
+        for attempt in range(4):
+            try:
+                os.replace(
+                    ckpt_dir / ('.tmp_' + re.sub(r'[^A-Za-z0-9_-]', '_', f'{sid}_{os.getpid()}_{nonce}')),
+                    ckpt_dir / (re.sub(r'[^A-Za-z0-9_-]', '_', str(sid)) + '.json'),
+                )
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        if not stream_opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            _reject_links(ckpt_dir, stop_at=ckpt_anchor)
+            (ckpt_dir / ('.tmp_' + re.sub(r'[^A-Za-z0-9_-]', '_', f'{sid}_{os.getpid()}_{nonce}'))).unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+
+
+def _failed_record(item, exc):
+    return {'shard_id': item['shard_id'], 'status': 'failed', 'files': item['files'],
+            'error': f'{type(exc).__name__}: {exc}'}
+
+
+async def _run_shard(item):
+    sid = item['shard_id']
+    ckpt_file = ckpt_dir / (re.sub(r'[^A-Za-z0-9_-]', '_', str(sid)) + '.json')
+    try:
+        cur_hashes = _current_hashes(item['files'])
+        if item.get('line_ranges') and item.get('input_sha256') and cur_hashes != item['input_sha256']:
+            raise ValueError(f"分片 {sid} 源文件自 read-plan 规划后已发生变更，行段切分需重新运行 read-plan")
+        spec_sig = _shard_spec_sig(item)
+        cached = _load_checkpoint(ckpt_file)
+        if (
+            cached.get('status') == 'ok'
+            and cached.get('input_sha256') == cur_hashes
+            and cached.get('spec_sig') == spec_sig
+        ):
+            log(f"[{sid}] 命中有效检查点，零 Token 跳过")
+            return cached
+        prompt = '\\n'.join((
+            f"目标目录：{target_root}",
+            "仅审查列出的文件及指定行段。",
+            item['subtask'],
+            "文件：" + json.dumps(item['files'], ensure_ascii=False),
+            "行段：" + json.dumps(item['line_ranges'], ensure_ascii=False),
+        ))
+        res = await agent(prompt=prompt, schema=AUDIT_SCHEMA, role=f"Shard {sid}",
+                          type_name=TYPE_NAME, model=MODEL)
+        record = {'shard_id': sid, 'status': 'ok', 'files': item['files'],
+                  'input_sha256': cur_hashes, 'spec_sig': spec_sig, 'result': res}
+        encoded = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False)
+    except Exception as exc:
+        record = _failed_record(item, exc)
+        encoded = json.dumps(record, ensure_ascii=False, indent=2)
+    try:
+        _write_checkpoint(sid, encoded)
+    except Exception as exc:
+        if record['status'] == 'ok':
+            record = _failed_record(item, exc)
+    return record
+
+
+def _resolve_target_root():
+    tr = Path(TARGET_ROOT).expanduser()
+    if not tr.is_absolute():
+        tr = Path(next(iter(WORKSPACES), Path.cwd())) / tr
+    return tr.resolve()
+
+
+def _resolve_ckpt_anchor():
+    if CHECKPOINT_DIR or args.get('checkpoint_dir', ''):
+        return None
+    return Path(tempfile.gettempdir()).resolve()
+
+
+target_root = _resolve_target_root()
+# __DEFAULT_CKPT_DIR_SLOT__
+ckpt_dir = Path(args.get('checkpoint_dir', DEFAULT_CKPT_DIR)).expanduser().absolute()
+ckpt_anchor = _resolve_ckpt_anchor()
+_reject_links(ckpt_dir, stop_at=ckpt_anchor)
+ckpt_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+_reject_links(ckpt_dir, stop_at=ckpt_anchor)
+if hasattr(os, 'getuid') and ckpt_dir.lstat().st_uid != os.getuid():
+    raise ValueError(f"检查点目录属主不匹配：{ckpt_dir}")
+
+phase('Sharded Review')
+results = await parallel(SHARDS, _run_shard)
+phase('Aggregate')
+ok_results = [record for record in results if record.get('status') == 'ok']
+findings = []
+for record in ok_results:
+    result = record.get('result')
+    if isinstance(result, dict) and isinstance(result.get('findings'), list):
+        findings.extend(result['findings'])
+summary = {'plan_id': PLAN_ID, 'workflow_mode': WORKFLOW_MODE, 'ok_count': len(ok_results),
+           'failed_count': len(results) - len(ok_results), 'findings': findings}
+if WORKFLOW_MODE == 'heterogeneous-boost':
+    high_risk_shards = []
+    core_set = set(CORE_FILES or ())
+    for shard_def, rec in zip(SHARDS, results):
+        res_d = rec.get('result') if isinstance(rec.get('result'), dict) else {}
+        f_list = res_d.get('findings') if isinstance(res_d.get('findings'), list) else []
+        has_high = any(isinstance(f, dict) and f.get('severity') in ('critical', 'high') for f in f_list)
+        has_core = bool(core_set.intersection(shard_def['files']))
+        if rec.get('status') != 'ok' or has_high or has_core or bool(f_list):
+            high_risk_shards.append((shard_def, f_list))
+    if not high_risk_shards and SHARDS:
+        high_risk_shards.append((SHARDS[0], []))
+    ext_streams = []
+    for idx_ext, (s_def, f_list) in enumerate(high_risk_shards, 1):
+        flr = {}
+        for lr in (s_def.get('line_ranges') or ()):
+            if isinstance(lr, dict) and lr.get('file'):
+                fk = str(lr['file'])
+                ls, le = int(lr['line_start']), int(lr['line_end'])
+                if fk in flr:
+                    flr[fk] = [min(flr[fk][0], ls), max(flr[fk][1], le)]
+                else:
+                    flr[fk] = [ls, le]
+        hint_brief = '; '.join(
+            f"{f.get('file')}:L{f.get('line_start')} ({f.get('severity')})"
+            for f in f_list[:4] if isinstance(f, dict)
+        )
+        sub_txt = s_def['subtask']
+        if hint_brief:
+            sub_txt = f"{sub_txt} [Neon 初筛高危线索：{hint_brief}]"
+        st_entry = {
+            'stream_id': f"B{s_def['shard_id']}",
+            'kind': 'review',
+            'engine': BOOST_EXTERNAL_ENGINE,
+            'target': str(target_root),
+            'files': list(s_def['files']),
+            'clean_room': bool(CLEAN_ROOM),
+            'subtask': sub_txt,
+        }
+        if flr:
+            st_entry['file_line_ranges'] = flr
+        ext_streams.append(st_entry)
+    spec_file = ckpt_dir / 'boost_external_spec.json'
+    _write_checkpoint('boost_external_spec', json.dumps(ext_streams, ensure_ascii=False, indent=2))
+    summary['boost_external_spec_file'] = str(spec_file)
+    summary['high_risk_shard_count'] = len(ext_streams)
+    # __STATIC_CROSS_CHECK_SLOT__
+    if EXTERNAL_RECEIPT:
+        phase('Phase 3: Neon Adversarial Disagreement & Line Verification')
+        ext_findings = []
+        try:
+            ext_path = Path(EXTERNAL_RECEIPT)
+            if ext_path.is_file() and not ext_path.is_symlink():
+                ext_obj = json.loads(ext_path.read_text(encoding='utf-8'))
+                if isinstance(ext_obj, dict):
+                    for st_item in (ext_obj.get('streams') or ext_obj.get('completed_units') or ()):
+                        if not isinstance(st_item, dict):
+                            continue
+                        r_inner = st_item.get('result') if isinstance(st_item.get('result'), dict) else st_item
+                        if isinstance(r_inner.get('findings'), list):
+                            ext_findings.extend(f for f in r_inner['findings'] if isinstance(f, dict))
+                    if isinstance(ext_obj.get('result'), dict) and isinstance(ext_obj['result'].get('findings'), list):
+                        ext_findings.extend(f for f in ext_obj['result']['findings'] if isinstance(f, dict))
+        except (OSError, ValueError):
+            ext_findings = []
+        verify_candidates = [
+            f for f in [*ext_findings, *findings]
+            if isinstance(f, dict) and f.get('file') and f.get('severity') in ('critical', 'high', 'medium')
+        ][:12]
+
+        async def _verify_finding(idx_item):
+            v_idx, f_cand = idx_item
+            v_prompt = '\\n'.join((
+                f"目标目录：{target_root}",
+                "请作为独立只读对抗复核员，打开原文件精确行段核实以下候选缺陷是否真实成立（若不成立则在 findings 返回空数组并在 summary 说明伪阳性依据）：",
+                json.dumps(f_cand, ensure_ascii=False),
+            ))
+            try:
+                return await agent(
+                    prompt=v_prompt, schema=AUDIT_SCHEMA,
+                    role=f"Verify #{v_idx} {f_cand.get('file')}",
+                    type_name=TYPE_NAME, model=MODEL,
+                )
+            except Exception as v_exc:
+                return {'status': 'failed', 'error': f'{type(v_exc).__name__}: {v_exc}'}
+
+        if verify_candidates:
+            verified_batches = await parallel(list(enumerate(verify_candidates, 1)), _verify_finding)
+            summary['adversarial_verifications'] = verified_batches
+        summary['external_findings_count'] = len(ext_findings)
+        summary['r6_host_verification_required'] = True
+print(json.dumps(summary, ensure_ascii=False, indent=2))
+'''
+
+
+def render_fault_tolerant_workflow_script(
+    plan_report: Dict[str, Any],
+    *,
+    checkpoint_dir: str = '',
+    model: str = 'flash',
+    type_name: str = 'readonly-auditor',
+    workflow_mode: str = 'sharded',
+    external_receipt: str = '',
+    read_plan_json_path: str = '',
+    harness_script_path: str = '',
+) -> str:
+    """将阅读分片与规划时输入哈希写入可由 Antigravity 原生运行的独立脚本。"""
+    if workflow_mode not in ('sharded', 'heterogeneous-boost'):
+        raise HarnessError(f'不支持的工作流导出模式: {workflow_mode!r}')
+    plan_id = _safe_state_id(str(plan_report['plan_id']))
+    target = str(plan_report['target_root'])
+    root = Path(target).expanduser().resolve()
+    ext_receipt_resolved = ''
+    if external_receipt:
+        ext_p = Path(external_receipt).expanduser().absolute()
+        for anc in (*reversed(ext_p.parents), ext_p):
+            if os.path.lexists(anc) and _is_link(anc):
+                raise HarnessError(f'拒绝在原生工作流中绑定符号链接外部回执: {anc}')
+        ext_receipt_resolved = str(ext_p)
+    subtasks = {}
+    for stream in plan_report.get('spec_streams') or ():
+        subtasks.setdefault(stream.get('_read_plan_shard_id'), stream.get('subtask'))
+    shared_prefix = (
+        [_literal_input_path(rel) for rel in (plan_report.get('shared_files') or ())]
+        if (plan_report.get('budget') or {}).get('shared_mode') == 'inlined_per_shard'
+        else []
+    )
+
+    def _has_link_inside_root(file_path):
+        cur = file_path
+        chain = []
+        while True:
+            chain.append(cur)
+            if cur == root or cur.parent == cur:
+                break
+            cur = cur.parent
+        return any(_is_link(part) for part in reversed(chain))
+
+    shards = []
+    hashes = {}
+    seen = set()
+    for shard in plan_report.get('shards') or ():
+        sid = shard['shard_id']
+        slug = _safe_state_id(str(sid))
+        if slug != str(sid) or slug.casefold() in seen:
+            raise HarnessError(f'无效或重复的原生工作流分片标识: {sid!r}')
+        seen.add(slug.casefold())
+        files = list(dict.fromkeys([*shared_prefix, *(_literal_input_path(rel) for rel in shard['files'])]))
+        for rel in files:
+            if rel in hashes:
+                continue
+            path = root / rel
+            try:
+                if _has_link_inside_root(path) or not path.is_file():
+                    raise HarnessError(f'原生工作流输入必须为无链接的常规文件: {rel}')
+                with path.open('rb') as stream:
+                    hashes[rel] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            except OSError as exc:
+                raise HarnessError(f'无法计算原生工作流输入哈希 {rel}: {exc}') from exc
+        shards.append({
+            'shard_id': sid,
+            'files': files,
+            'line_ranges': shard.get('line_ranges') or [],
+            'subtask': shard.get('subtask') or subtasks.get(sid) or '逐条核对审查结论的文件路径与行号。',
+            'input_sha256': {rel: hashes[rel] for rel in files},
+        })
+
+    imports = 'import hashlib\nimport json\nimport os\nimport re\nimport stat\nimport tempfile\nimport time\nimport uuid\nfrom pathlib import Path\n\n'
+    boost_engine = 'codex:@review'
+    for ep in (plan_report.get('engines') or ()):
+        if isinstance(ep, dict) and ep.get('prefix') in ('codex', 'dsh', 'claude') and ep.get('engine'):
+            boost_engine = str(ep['engine'])
+            break
+    is_clean = bool((plan_report.get('isolation') or '') == 'clean_room' or plan_report.get('clean_room'))
+    constants = {
+        'PLAN_ID': plan_id, 'TARGET_ROOT': target, 'AUDIT_SCHEMA': AUDIT_JSON_SCHEMA, 'SHARDS': shards,
+        'CHECKPOINT_DIR': str(checkpoint_dir or ''), 'MODEL': model, 'TYPE_NAME': type_name,
+        'WORKFLOW_MODE': workflow_mode, 'CORE_FILES': list(plan_report.get('core_files') or ()),
+        'BOOST_EXTERNAL_ENGINE': boost_engine, 'CLEAN_ROOM': is_clean,
+        'EXTERNAL_RECEIPT': ext_receipt_resolved,
+    }
+    wf_body = _NATIVE_REVIEW_WORKFLOW
+    ckpt_slug = hashlib.sha256(
+        repr((str(root), [s['files'] for s in shards])).encode('utf-8')
+    ).hexdigest()[:16]
+    default_ckpt_line = (
+        'DEFAULT_CKPT_DIR = CHECKPOINT_DIR'
+        if checkpoint_dir
+        else f"DEFAULT_CKPT_DIR = str(Path(tempfile.gettempdir()).resolve() / 'cae_wf_ckpt_{ckpt_slug}')"
+    )
+    wf_body = wf_body.replace('# __DEFAULT_CKPT_DIR_SLOT__', default_ckpt_line)
+    if workflow_mode == 'heterogeneous-boost' and ext_receipt_resolved:
+        eff_harness = str(
+            Path(harness_script_path).expanduser().resolve()
+            if harness_script_path
+            else (Path(__file__).resolve().parents[1] / 'cae_harness.py')
+        )
+        rp_arg = f' --read-plan "{read_plan_json_path}"' if read_plan_json_path else ''
+        static_cc_cmd = (
+            f'python -B -X utf8 "{eff_harness}" cross-check '
+            f'--target "{target}"{rp_arg} --receipt "{ext_receipt_resolved}"'
+        )
+        cc_block = (
+            "    if callable(globals().get('call_tool')):\n"
+            "        phase('Phase 2: Deterministic Cross-Check')\n"
+            "        try:\n"
+            f"            cc_out = await call_tool('run_command', CommandLine={static_cc_cmd!r}, WaitMsBeforeAsync=10000, toolSummary='Run deterministic cross-check')\n"
+            "            summary['cross_check_stdout'] = str(cc_out)[:16384]\n"
+            "        except Exception as cc_exc:\n"
+            "            summary['cross_check_error'] = f'{type(cc_exc).__name__}: {cc_exc}'"
+        )
+        wf_body = wf_body.replace('    # __STATIC_CROSS_CHECK_SLOT__', cc_block)
+    script = imports + '\n'.join(f'{name} = {pprint.pformat(value, sort_dicts=False)}'
+                                  for name, value in constants.items()) + '\n' + wf_body
+    compile(script, '<cae-native-workflow>', 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT, dont_inherit=True)
+    return script
+
+
 def cmd_read_plan(args):
     """纯离线读前尺寸评估与保守层级分片规划入口：输出 3 句话简报并落盘完整清单与可选 spec.json。"""
     target, _root = _dispatch_attr('_target')(args)
@@ -1082,6 +1609,12 @@ def cmd_read_plan(args):
         raise HarnessError(f'拒绝通过符号链接目录写入阅读计划: {rp_dir}')
     md_path = Path(args.output_md).expanduser() if getattr(args, 'output_md', '') else (rp_dir / f'{plan_id}_read_plan.md')
     json_path = rp_dir / f'{plan_id}_read_plan.json'
+    emit_wf = getattr(args, 'emit_native_workflow', '')
+    wf_path = Path(emit_wf).expanduser().absolute() if emit_wf else None
+    if wf_path is not None:
+        for anc in (*reversed(wf_path.parents), wf_path):
+            if _is_link(anc):
+                raise HarnessError(f'拒绝通过符号链接写入原生工作流: {anc}')
     redact = bool(getattr(args, 'redact', False))
     redact_fn = _dispatch_attr('_redact_public') if redact else None
     for anc in (md_path.parent, md_path, json_path.parent, json_path):
@@ -1108,6 +1641,19 @@ def cmd_read_plan(args):
         _atomic_json(spec_out, redact_fn(clean_streams) if redact_fn is not None else clean_streams)
         emitted_spec = str(spec_out.resolve())
 
+    emitted_wf = ''
+    wf_mode = getattr(args, 'workflow_mode', 'sharded') or 'sharded'
+    if wf_path is not None:
+        script = render_fault_tolerant_workflow_script(
+            report,
+            model=getattr(args, 'workflow_model', 'flash') or 'flash',
+            workflow_mode=wf_mode,
+            external_receipt=getattr(args, 'external_receipt', '') or '',
+            read_plan_json_path=saved_json,
+        )
+        _atomic_text(wf_path, script)
+        emitted_wf = str(wf_path.resolve())
+
     sid = _dispatch_attr('_session_id')(args)
     if sid:
         ptr_path = rp_dir / f'session_{_safe_state_id(sid)}_latest.json'
@@ -1129,6 +1675,7 @@ def cmd_read_plan(args):
         f"- 完整分片、行段切分与波次清单：[{Path(saved_md).name}]({md_uri})\n"
         f"- 计划 JSON：`{Path(saved_json).name}`"
         + (f"；已导出可执行工作流配置：`{Path(emitted_spec).name}`" if emitted_spec else '')
+        + (f"；已导出 Antigravity 原生工作流：`{Path(emitted_wf).name}`" if emitted_wf else '')
         + '。'
     )
     out = {
@@ -1137,6 +1684,8 @@ def cmd_read_plan(args):
         'report_file': saved_md,
         'plan_json_file': saved_json,
         'emitted_spec_file': emitted_spec or None,
+        'emitted_native_workflow_file': emitted_wf or None,
+        'workflow_mode': wf_mode if emitted_wf else None,
         'chat_brief': chat_brief,
         'summary_line': report['summary_line'],
         'recommended_layers': report['recommended_layers'],

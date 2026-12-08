@@ -321,8 +321,22 @@ class Bridge:
 
     def read_json(self, path: Path) -> dict:
         self.checked_path(path, file=True)
-        # Reuse the core's bounded, identity-checked, no-follow reader.
-        raw = self.core._bounded_policy_bytes(path, path.lstat(), 8 * MAX_MESSAGE_BYTES)
+        # Reuse the core's bounded, identity-checked, no-follow reader; retry transient Windows atomic-replace contention.
+        raw = None
+        last_perm_err: OSError | None = None
+        for attempt in range(6):
+            try:
+                raw = self.core._bounded_policy_bytes(path, path.lstat(), 8 * MAX_MESSAGE_BYTES)
+            except PermissionError as exc:
+                last_perm_err = exc
+                raw = None
+            if raw is not None:
+                break
+            time.sleep(0.015 * (attempt + 1))
+        if raw is None:
+            if last_perm_err is not None:
+                raise last_perm_err
+            raise BridgeError(f"unable to read state document: {path}")
         self.checked_path(path, file=True)
         value = json.loads(raw.decode("utf-8"))
         if not isinstance(value, dict):

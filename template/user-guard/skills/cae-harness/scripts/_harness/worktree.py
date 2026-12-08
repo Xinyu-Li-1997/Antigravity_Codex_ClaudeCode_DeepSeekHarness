@@ -16,12 +16,13 @@ import subprocess
 import tempfile
 import threading
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import _facade, _uguard
 from .config import (
     HarnessError,
+    _NONINTERACTIVE_ENV,
     _clean_git_env,
     _directory_file_lock,
     _enforce_human_locks,
@@ -171,16 +172,30 @@ def should_use_isolated_worktree(
     interop: bool = False,
     invoke_overridden: Optional[bool] = None,
     run_process_overridden: Optional[bool] = None,
+    worktree_mode: str = 'auto',
 ) -> Tuple[bool, str]:
     """决定当前任务是否启用可写工作树隔离，并返回明确策略原因。"""
+    worktree_mode = str(worktree_mode or 'auto').strip().lower()
+    if worktree_mode not in ('auto', 'isolated', 'in_place', 'none'):
+        raise HarnessError(f'不支持的工作树模式: {worktree_mode!r}', 'plane_incompatible')
     if readonly:
+        if worktree_mode in ('isolated', 'in_place'):
+            raise HarnessError('只读任务不支持 isolated 或 in_place 可写工作树模式', 'plane_incompatible')
         return False, 'readonly_task'
+    if worktree_mode == 'none':
+        raise HarnessError('可写任务禁止 --worktree none', 'plane_incompatible')
     if dry_run:
         return False, 'dry_run'
+    if worktree_mode == 'in_place':
+        return False, 'explicit_in_place'
     raw_env = os.environ.get('CAE_HARNESS_WORKTREE_ISOLATION', '').strip().lower()
+    force = raw_env in ('1', 'true', 'on', 'yes', 'force', 'always')
+    if worktree_mode == 'isolated':
+        if interop and not force:
+            raise HarnessError('WSL 跨端 Windows 沙箱不支持强制 isolated 工作树直写', 'plane_incompatible')
+        return True, 'git_worktree' if detect_git_worktree_info(root) is not None else 'temp_copy'
     if raw_env in ('0', 'false', 'off', 'no', 'disabled'):
         return False, 'disabled_by_env'
-    force = raw_env in ('1', 'true', 'on', 'yes', 'force', 'always')
     if not force:
         hd = _headless_tunables()
         if hd.get('writable_worktree_isolation') is False:
@@ -258,6 +273,7 @@ def _overlay_workspace_state(
     ignore_patterns: Optional[List[str]] = None,
     src_snap: Optional[Dict[str, Any]] = None,
     dst_snap: Optional[Dict[str, Any]] = None,
+    exclude_subtrees: Iterable[str] = (),
 ) -> None:
     """将源工作区当前未提交改动（含未跟踪文件与删除）无链接地同步到隔离工作树。"""
     from . import engines as _engines
@@ -289,8 +305,17 @@ def _overlay_workspace_state(
             elif not for_dir and leaf.is_dir():
                 _rmtree_retry(leaf)
 
+    fold_overlay = _is_case_folding_target(src_root) or _is_case_folding_target(dst_root)
+    norm_excluded = tuple(
+        (s.rstrip('/').casefold() if fold_overlay else s.rstrip('/'))
+        for s in exclude_subtrees if str(s).strip('/')
+    )
     all_keys = sorted(set(src_snap) | set(dst_snap))
     for key in all_keys:
+        if norm_excluded:
+            key_cmp = key.rstrip('/').casefold() if fold_overlay else key.rstrip('/')
+            if any(key_cmp == sub or key_cmp.startswith(sub + '/') for sub in norm_excluded):
+                continue
         if key.endswith('/'):
             rel_dir = key.rstrip('/')
             if key in src_snap and key not in dst_snap:
@@ -350,6 +375,165 @@ def _copy_non_git_workspace(
         shutil.copy2(src_file, dst_file)
 
 
+_GITMODULES_PATH = re.compile(
+    r'^[ \t]*path[ \t]*=[ \t]*(?:"((?:[^"\\\r\n]|\\.)*)"|([^"\r\n#;]*?))[ \t]*(?:[#;].*)?$',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def inspect_and_prepare_submodules(
+    git_top: Path,
+    wt_top: Path,
+    *,
+    src_root: Optional[Path] = None,
+    scopes: Optional[Iterable[str]] = None,
+    fold: Optional[bool] = None,
+) -> List[str]:
+    """检查子模块的检出状态与写域，并为隔离树镜像未检出的只读依赖。"""
+    if fold is None:
+        fold = _is_case_folding_target(git_top) or _is_case_folding_target(wt_top)
+
+    def key(name):
+        return name.casefold() if fold else name
+
+    def linked(path, st):
+        return _is_link(path, st=st)
+
+    def checked_path(base, rel):
+        current = base
+        for part in ('', *rel.parts):
+            if part:
+                if fold:
+                    for entry in current.iterdir():
+                        if entry.name != part and key(entry.name) == key(part):
+                            raise HarnessError(f'Git 子模块路径存在大小写碰撞: {rel}', 'worktree_setup_failed')
+                current = current / part
+            try:
+                st = current.lstat()
+            except FileNotFoundError:
+                break
+            if linked(current, st):
+                raise HarnessError(f'Git 子模块路径含符号链接或重解析点: {current}', 'worktree_setup_failed')
+            if not stat.S_ISDIR(st.st_mode):
+                break
+        return base / rel
+
+    def contents(directory):
+        return (entry for entry in directory.iterdir() if key(entry.name) != '.git')
+
+    try:
+        checked_path(git_top, PurePosixPath('.'))
+        configured = []
+        modules_file = git_top / '.gitmodules'
+        if os.path.lexists(modules_file):
+            st = modules_file.lstat()
+            if linked(modules_file, st):
+                raise HarnessError('.gitmodules 不可为符号链接或重解析点', 'worktree_setup_failed')
+            if not stat.S_ISREG(st.st_mode):
+                raise HarnessError('.gitmodules 必须为常规文件', 'worktree_setup_failed')
+            cfg_res = subprocess.run(
+                ['git', '--no-optional-locks', 'config', '--file', str(modules_file),
+                 '--null', '--get-regexp', r'^submodule\..*\.path$'],
+                env=_clean_git_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+            )
+            if cfg_res.returncode not in (0, 1):
+                detail = os.fsdecode(cfg_res.stderr).strip()[-400:]
+                raise HarnessError(f'无法解析 .gitmodules 配置: {detail}', 'worktree_setup_failed')
+            for chunk in cfg_res.stdout.split(b'\0'):
+                if b'\n' in chunk:
+                    configured.append(os.fsdecode(chunk.partition(b'\n')[2]))
+
+        index = subprocess.run(
+            ['git', '--no-optional-locks', '-C', str(git_top), 'ls-files', '--stage', '-z'],
+            env=_clean_git_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+        )
+        if index.returncode != 0:
+            detail = os.fsdecode(index.stderr).strip()[-400:]
+            raise HarnessError(f'无法扫描 Git 子模块索引: {detail}', 'worktree_setup_failed')
+        gitlinks = (os.fsdecode(entry.partition(b'\t')[2]) for entry in index.stdout.split(b'\0')
+                    if entry.startswith(b'160000 '))
+        paths = set()
+        for raw in (*configured, *gitlinks):
+            rel = PurePosixPath(raw.replace('\\', '/'))
+            if (not rel.parts or rel.is_absolute() or ntpath.splitdrive(raw)[0] or '\0' in raw
+                    or any(part == '..' or key(part) == '.git' for part in rel.parts)
+                    or ((os.name == 'nt' or fold) and any(':' in part or part.endswith(('.', ' ')) for part in rel.parts))):
+                raise HarnessError(f'无效的 Git 子模块相对路径: {raw!r}', 'worktree_setup_failed')
+            paths.add(rel)
+        if not paths:
+            return []
+
+        from .dispatch import _escape_glob_literal, _scope_globs_overlap
+        from .engines import _expand_globstar_variants, _scope_matches, _scope_patterns
+
+        eff_src = (src_root or git_top).resolve()
+        src_parts = tuple(key(part) for part in eff_src.parts)
+        raw_scopes = [scopes] if isinstance(scopes, str) else list(scopes or ())
+        full_repo_scope = any(
+            isinstance(item, str) and item.strip().replace('\\', '/').rstrip('/') in ('.', '')
+            for item in raw_scopes if isinstance(item, str) and item.strip()
+        )
+        write_scopes = [] if full_repo_scope else _scope_patterns(raw_scopes)
+        scope_globs = {p for scope in write_scopes for p in _expand_globstar_variants(key(scope))}
+        mirror_jobs = []
+        seen = set()
+        for rel in sorted(paths):
+            sub_rel = rel.as_posix()
+            if key(sub_rel) in seen:
+                raise HarnessError(f'Git 子模块路径存在大小写碰撞: {sub_rel}', 'worktree_setup_failed')
+            seen.add(key(sub_rel))
+            host_sub = checked_path(git_top, rel)
+            if not host_sub.is_dir() or next(contents(host_sub), None) is None:
+                raise HarnessError(
+                    f'宿主仓库存在未检出的空 Git 子模块: {sub_rel}',
+                    'uninitialized_git_submodule', submodule=sub_rel,
+                )
+            host_parts = tuple(key(part) for part in host_sub.resolve().parts)
+            overlaps = src_parts[:len(host_parts)] == host_parts
+            if not overlaps and host_parts[:len(src_parts)] == src_parts:
+                rel_to_src = '/'.join(host_parts[len(src_parts):])
+                subtree = _escape_glob_literal(rel_to_src) + '/*'
+                overlaps = (not write_scopes or _scope_matches(rel_to_src, write_scopes, fold)
+                            or any(_scope_globs_overlap(subtree, scope) for scope in scope_globs))
+            if overlaps:
+                raise HarnessError(
+                    f'隔离工作树不支持将 Git 子模块纳入可写范围: {sub_rel}',
+                    'submodule_in_write_scope_unsupported', submodule=sub_rel,
+                )
+            wt_sub = checked_path(wt_top, rel)
+            if not wt_sub.exists() or (wt_sub.is_dir() and next(contents(wt_sub), None) is None):
+                mirror_jobs.append((sub_rel, host_sub, wt_sub))
+            elif not wt_sub.is_dir():
+                raise HarnessError(f'隔离工作树的 Git 子模块路径不是目录: {sub_rel}', 'worktree_setup_failed')
+
+        mirrored = []
+        for sub_rel, host_sub, wt_sub in mirror_jobs:
+            # 上一份镜像可能已创建与当前路径共用的父目录。
+            checked_path(wt_top, PurePosixPath(sub_rel))
+            pending = [(host_sub, wt_sub)]
+            while pending:
+                source, dest = pending.pop()
+                dest.mkdir(parents=True, exist_ok=True)
+                names = set()
+                for entry in contents(source):
+                    st = entry.lstat()
+                    if linked(entry, st):
+                        continue
+                    entry_key = key(entry.name)
+                    if entry_key in names:
+                        raise HarnessError(f'Git 子模块文件存在大小写碰撞: {entry}', 'worktree_setup_failed')
+                    names.add(entry_key)
+                    target = dest / entry.name
+                    if stat.S_ISDIR(st.st_mode):
+                        pending.append((entry, target))
+                    elif stat.S_ISREG(st.st_mode):
+                        shutil.copy2(entry, target, follow_symlinks=False)
+            mirrored.append(sub_rel)
+        return mirrored
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise HarnessError(f'无法检查或镜像 Git 子模块: {exc}', 'worktree_setup_failed') from exc
+
+
 class IsolatedWorktree:
     """隔离可写工作树上下文对象：持有隔离执行根、独立缓存环境与双基线快照。"""
 
@@ -367,6 +551,7 @@ class IsolatedWorktree:
         tool_env: Dict[str, str],
         ignore_dirs: Optional[Iterable[str]],
         ignore_patterns: Optional[List[str]],
+        mirrored_submodules: Optional[List[str]] = None,
     ):
         self.src_root = src_root
         self.iso_root = iso_root
@@ -379,6 +564,7 @@ class IsolatedWorktree:
         self.tool_env = tool_env
         self.ignore_dirs = ignore_dirs
         self.ignore_patterns = ignore_patterns
+        self.mirrored_submodules = list(mirrored_submodules or ())
 
 
 @contextlib.contextmanager
@@ -391,11 +577,14 @@ def create_isolated_worktree(
     scratch_parent: Optional[Path] = None,
     base_env: Optional[Dict[str, str]] = None,
     lock_dir: Optional[Path] = None,
+    scopes: Optional[Iterable[str]] = None,
 ):
     """创建隔离工作树与独占工具缓存，退出时无论成功/失败/超时均彻底清理绝不留残。"""
     from . import engines as _engines
 
     src_root = Path(root).expanduser().resolve()
+    if ignore_dirs is not None:
+        ignore_dirs = tuple(ignore_dirs)
     fold = _is_case_folding_target(src_root)
     git_info = detect_git_worktree_info(src_root) if mode == 'git_worktree' else None
     effective_mode = 'git_worktree' if git_info is not None else 'temp_copy'
@@ -416,6 +605,7 @@ def create_isolated_worktree(
         wt_top = wt_base / f'wt_{uuid.uuid4().hex[:12]}'
         tool_env = build_isolated_tool_env(base_env, scratch_root)
         git_attempted = False
+        mirrored_submodules = []
         try:
             if effective_mode == 'git_worktree' and git_info is not None:
                 git_env = _clean_git_env()
@@ -439,10 +629,23 @@ def create_isolated_worktree(
                 # 私有隔离目录快照在锁外预采，缩短共享仓库提交锁持有时间
                 iso_pre_snap = _engines.snapshot_files(iso_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
                 with worktree_commit_lock(src_root, git_info=git_info, lock_dir=lock_dir, label='工作区一致性快照'):
+                    mirrored_submodules = inspect_and_prepare_submodules(
+                        git_info['git_top'], wt_top, src_root=src_root, scopes=scopes, fold=fold,
+                    )
+                    mirrored_in_root = []
+                    rel_sub_parts = () if str(rel_sub) in ('', '.') else PurePosixPath(Path(rel_sub).as_posix()).parts
+                    rel_sub_cmp = tuple(p.casefold() if fold else p for p in rel_sub_parts)
+                    for sub_rel in mirrored_submodules:
+                        sub_parts = PurePosixPath(sub_rel).parts
+                        sub_cmp = tuple(p.casefold() if fold else p for p in sub_parts)
+                        if len(sub_parts) >= len(rel_sub_parts) and sub_cmp[:len(rel_sub_cmp)] == rel_sub_cmp:
+                            tail_rel = '/'.join(sub_parts[len(rel_sub_parts):])
+                            if tail_rel:
+                                mirrored_in_root.append(tail_rel)
                     src_before_snap = _engines.snapshot_files(src_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns)
                     _overlay_workspace_state(
                         src_root, iso_root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns,
-                        src_snap=src_before_snap, dst_snap=iso_pre_snap,
+                        src_snap=src_before_snap, dst_snap=iso_pre_snap, exclude_subtrees=mirrored_in_root,
                     )
             else:
                 iso_root = wt_top
@@ -464,6 +667,7 @@ def create_isolated_worktree(
                 tool_env=tool_env,
                 ignore_dirs=ignore_dirs,
                 ignore_patterns=ignore_patterns,
+                mirrored_submodules=mirrored_submodules,
             )
         finally:
             if git_attempted and git_info is not None:
@@ -488,6 +692,131 @@ def create_isolated_worktree(
                         _cleanup_git_worktree()
                 except (HarnessError, OSError):
                     _cleanup_git_worktree()
+
+
+_SMOKE_BUILD_DIRS = frozenset({
+    '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
+    'build', 'dist', 'target', '.lake', 'CMakeFiles', '.zig-cache',
+})
+_SMOKE_LOCKFILE_NAMES = frozenset({
+    'manifest.toml', 'cargo.lock', 'lake-manifest.json', 'poetry.lock', 'uv.lock',
+    'package-lock.json', 'pnpm-lock.yaml', 'gemfile.lock',
+})
+
+
+def run_worktree_smoke_check(
+    wt: IsolatedWorktree,
+    smoke_cmd: str,
+    *,
+    timeout_sec: int = 60,
+    negative_scope_files: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """执行零 Token 冒烟预检，仅清理命令新建的纯构建缓存与日志。"""
+    from . import engines as _engines
+
+    root = wt.iso_root
+    baseline = wt.iso_before_snap
+    fast_stat = any(state.startswith('stat:') for state in baseline.values() if isinstance(state, str))
+    fold = _is_case_folding_target(root)
+    build_dirs = {name.casefold() for name in _SMOKE_BUILD_DIRS} if fold else _SMOKE_BUILD_DIRS
+    negative = _engines._scope_patterns(negative_scope_files if isinstance(negative_scope_files, str)
+                                       else list(negative_scope_files or ()))
+
+    def output_tail(*streams):
+        return '\n'.join(s.decode('utf-8', errors='replace') if isinstance(s, bytes) else str(s)
+                         for s in streams if s).strip()[-2000:]
+
+    def verify_path(path):
+        check_chain = [root]
+        if path != root:
+            for part in path.relative_to(root).parts:
+                check_chain.append(check_chain[-1] / part)
+        if any(_is_link(anc) for anc in check_chain):
+            rel_s = '.' if path == root else path.relative_to(root).as_posix()
+            raise HarnessError(f'冒烟预检路径含符号链接或重解析点: {path}', snapshot_path=rel_s)
+
+    def sample(ignore_dirs, ignore_patterns):
+        try:
+            verify_path(root)
+            return _engines.snapshot_files(
+                root, ignore_dirs=ignore_dirs, ignore_patterns=ignore_patterns, fast_stat=fast_stat,
+            )
+        except (HarnessError, OSError) as exc:
+            rel = getattr(exc, 'details', {}).get('snapshot_path', '.')
+            raise HarnessError(f'无法核验冒烟预检工作树: {exc}', 'preflight_smoke_failed', dirty_files=[rel]) from exc
+
+    def reject_dirty(paths):
+        if paths:
+            paths = sorted(paths)
+            raise HarnessError(
+                f'隔离工作树预检冒烟生成不受允许的变更: {", ".join(paths[:8])}',
+                'preflight_smoke_failed', dirty_files=paths,
+            )
+
+    # 冒烟采样包括常规围栏忽略的缓存目录，才能区分旧文件与本次新增副产物。
+    before = sample({'.git'}, [])
+    smoke_env = {**wt.tool_env, **_NONINTERACTIVE_ENV}
+    try:
+        res = _engines.run_process(
+            smoke_cmd, wt.iso_root, timeout_sec=max(1, int(timeout_sec)), shell=True, env=smoke_env, check=False,
+        )
+    except (HarnessError, OSError, subprocess.TimeoutExpired) as exc:
+        if isinstance(exc, HarnessError) and exc.status == 'cancelled':
+            raise
+        details = getattr(exc, 'details', {})
+        rc = details.get('returncode', getattr(exc, 'returncode', None))
+        tail = output_tail(details.get('partial_stdout', getattr(exc, 'stdout', None)),
+                           details.get('partial_stderr', getattr(exc, 'stderr', None))) or output_tail(exc)
+        raise HarnessError(f'隔离工作树预检冒烟失败 (exit={rc}): {tail}', 'preflight_smoke_failed',
+                           returncode=rc, smoke_output_tail=tail) from exc
+    rc = res.returncode
+    tail = output_tail(res.stdout, res.stderr)
+    if rc != 0:
+        raise HarnessError(f'隔离工作树预检冒烟失败 (exit={rc}): {tail}', 'preflight_smoke_failed',
+                           returncode=rc, smoke_output_tail=tail)
+
+    after = sample({'.git'}, [])
+    dirty = {rel for rel, state in baseline.items() if after.get(rel) != state}
+    if getattr(before, 'git_state', None) != getattr(after, 'git_state', None):
+        dirty.add('.git')
+    added = after.keys() - before.keys()
+    for rel in added:
+        if _engines._scope_matches(rel, negative, fold) or after[rel].startswith('symlink:'):
+            dirty.add(rel)
+    for rel in _engines.changed_files(before, after):
+        if rel in before:
+            dirty.add(rel)
+            continue
+        parts = rel.rstrip('/').split('/')
+        name = parts[-1].casefold()
+        dirs = parts if rel.endswith('/') else parts[:-1]
+        is_cache = any((part.casefold() if fold else part) in build_dirs for part in dirs)
+        is_log = not rel.endswith('/') and (name.endswith('.log') or name == '.coverage')
+        if name in _SMOKE_LOCKFILE_NAMES or not (is_cache or is_log):
+            dirty.add(rel)
+    reject_dirty(dirty)
+
+    for rel in sorted(added, key=lambda p: (p.rstrip('/').count('/'), p), reverse=True):
+        path = root / rel.rstrip('/')
+        try:
+            verify_path(path)
+            if path.parent != root:
+                verify_path(path.parent)
+                with contextlib.suppress(OSError):
+                    os.chmod(path.parent, 0o700)
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o700 if rel.endswith('/') else 0o600)
+            if rel.endswith('/'):
+                path.rmdir()
+            else:
+                path.unlink()
+        except (HarnessError, OSError) as exc:
+            raise HarnessError(f'无法清理冒烟预检副产物 {rel}: {exc}', 'preflight_smoke_failed',
+                               dirty_files=[rel]) from exc
+    refreshed = sample(wt.ignore_dirs, wt.ignore_patterns)
+    reject_dirty(_engines.changed_files(baseline, refreshed))
+    wt.iso_before_snap = refreshed
+    return {'passed': True, 'returncode': 0, 'smoke_output_tail': tail}
 
 
 def _snapshot_single_entry(
@@ -586,8 +915,11 @@ def commit_isolated_changes(
                     'scope_violations': sorted(set(report.get('scope_violations') or ()) | set(bad_paths)),
                 },
             }
-        net_set = {(str(p).casefold() if fold else str(p)) for p in (report.get('changed_files') or ())}
-        changed = [p for p in candidate_paths if (p.casefold() if fold else p) in net_set]
+        allowed_keys = {(str(p).rstrip('/').casefold() if fold else str(p).rstrip('/')) for p in candidate_paths}
+        changed = [
+            str(p) for p in (report.get('changed_files') or ())
+            if (str(p).rstrip('/').casefold() if fold else str(p).rstrip('/')) in allowed_keys
+        ]
     if report.get('unreadable_changed_files'):
         return refused
     if not changed:

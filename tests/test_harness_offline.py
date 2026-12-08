@@ -1347,12 +1347,10 @@ assert sys.stdin.readline() == ''
         except OSError:
             if os.name != 'nt':
                 raise
-            env = os.environ.copy()
-            env['CAE_TEST_LINK'] = str(link)
-            env['CAE_TEST_TARGET'] = str(target)
-            result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
-                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:CAE_TEST_LINK -Target $env:CAE_TEST_TARGET | Out-Null"],
-                env=env, capture_output=True, timeout=10)
+            result = subprocess.run(
+                ['cmd.exe', '/c', 'mklink', '/J', str(link), str(target)],
+                capture_output=True, timeout=30,
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(harness.changed_files(before, harness.snapshot_files(self.root)), ['link'])
         (target / 'file.py').write_text('x=1', encoding='utf-8')
@@ -2132,7 +2130,8 @@ else:
         with patch.object(harness, '_args_backends', return_value=engines), patch.object(harness, 'invoke_engine', side_effect=fake_invoke):
             code, out = self.capture(harness.cmd_task, self.args(
                 'task', '--caller', 'antigravity', '--engine', 'codex:default', '--kind', 'math',
-                '--target', str(target), '--task', '推导数学公式', '--fallback-on-quota'))
+                '--target', str(target), '--task', '推导数学公式', '--fallback-on-quota',
+                '--allow-nested-headless-agy'))
         self.assertEqual(code, 0)
         self.assertEqual(out['status'], 'ok')
         self.assertEqual(out['engine'], 'agy:default')
@@ -2154,7 +2153,7 @@ else:
             g_code, g_out = self.capture(harness.cmd_gate, self.args(
                 'gate', '--caller', 'antigravity', '--worker', 'codex:default',
                 '--target', str(target), '--task', '更新公式实现', '--verify-cmd', f'"{sys.executable}" -c "import sys; sys.exit(0)"',
-                '--fallback-on-quota'))
+                '--fallback-on-quota', '--allow-nested-headless-agy'))
         self.assertEqual(g_code, 0)
         self.assertEqual(g_out['engine'], 'agy:default')
         self.assertTrue(g_out['quota_fallback']['preflight_blocked'])
@@ -2162,7 +2161,8 @@ else:
         with patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, 'invoke_readonly_engine', return_value={'summary': 'ok', 'findings': [], 'read_files': ['solver.py'], 'unread_files': []}):
             a_code, a_out = self.capture(harness.cmd_audit, self.args(
-                'audit', '--caller', 'antigravity', '--target', str(proj), '--fallback-on-quota'))
+                'audit', '--caller', 'antigravity', '--target', str(proj), '--fallback-on-quota',
+                '--allow-nested-headless-agy'))
         self.assertEqual(a_code, 0)
         self.assertEqual(a_out['plan']['left_engine'], 'agy:default')
         self.assertFalse(a_out['plan']['dual_blind'])
@@ -2449,7 +2449,7 @@ else:
             return {**AUDIT, 'summary': engine, 'findings': [common, single] if engine.startswith('codex:') else [common]}
 
         args = self.args('audit', '--target', str(self.root), '--caller', 'antigravity',
-                         '--left', 'codex:default', '--right', 'agy:default')
+                         '--left', 'codex:default', '--right', 'agy:default', '--allow-nested-headless-agy')
         denied = harness.HarnessError('事后文件不可读', snapshot_path='a.py')
         with patch.object(harness, '_args_backends', return_value=backends()), \
              patch.object(harness, 'invoke_readonly_engine', side_effect=audit), \
@@ -2497,7 +2497,8 @@ else:
                     raise harness.HarnessError('quota', 'quota_exhausted', quota_backend='codex', preflight_blocked=True)
                 (workspace / 'unexpected.py').write_text('changed during refresh', encoding='utf-8')
 
-            tokens = [subcommand, '--target', str(workspace), '--caller', 'antigravity', '--fallback-on-quota']
+            tokens = [subcommand, '--target', str(workspace), '--caller', 'antigravity',
+                      '--fallback-on-quota', '--allow-nested-headless-agy']
             if subcommand != 'audit':
                 tokens.extend(['--task', '修改代码', '--verify-cmd', 'verify'])
             if subcommand == 'task':
@@ -2651,7 +2652,7 @@ else:
                 if phase == 'dry_run':
                     tokens.append('--dry-run')
                 if phase == 'fallback_preflight':
-                    tokens.append('--fallback-on-quota')
+                    tokens.extend(['--fallback-on-quota', '--allow-nested-headless-agy'])
                 handler = harness.cmd_gate if subcommand == 'gate' else harness.cmd_task
                 failure = harness.HarnessError('preflight failed')
                 preparation = ([harness.HarnessError('quota', 'quota_exhausted', quota_backend='codex'), failure]
@@ -3746,11 +3747,22 @@ else:
         (home / 'config.toml').write_text('model = "fixture-code"\nmodel_context_window = 65536\n', encoding='utf-8')
         target = self.root / 'a.py'
         target.write_text('x=1\n', encoding='utf-8')
+        bad_spec = self.root / 'matrix_bad_cr.json'
+        bad_spec.write_text(json.dumps([
+            {'stream_id': 'N1', 'subtask': '核对原文', 'channel': 'native_subagent',
+             'agent_type': 'readonly-reader', 'model': 'inherit', 'target': str(target),
+             'clean_room': True, 'inline_readonly': True, 'receipt_location': 'native-log.jsonl'},
+        ]), encoding='utf-8')
+        with patch.object(harness, '_args_backends', return_value=engines):
+            with self.assertRaises(harness.HarnessError) as cr_err:
+                harness.cmd_plan(self.args('plan', '--caller', 'codex', '--spec-file', str(bad_spec),
+                                           '--target', str(target), '--plan-dir', str(self.root / 'plans')))
+            self.assertEqual(cr_err.exception.status, 'clean_room_violation')
         spec = self.root / 'matrix.json'
         spec.write_text(json.dumps([
             {'stream_id': 'N1', 'subtask': '核对原文', 'channel': 'native_subagent',
              'agent_type': 'readonly-reader', 'model': 'inherit', 'target': str(target),
-             'clean_room': True, 'inline_readonly': True, 'receipt_location': 'native-log.jsonl'},
+             'clean_room': False, 'inline_readonly': True, 'receipt_location': 'native-log.jsonl'},
             {'stream_id': 'H1', 'subtask': '独立审查', 'channel': 'cae_harness_headless',
              'engine': 'dsh:review', 'agent_type': 'readonly-auditor', 'target': str(target),
              'clean_room': True, 'receipt_location': 'headless-receipt.json'}]), encoding='utf-8')
@@ -3873,7 +3885,10 @@ else:
             (agy_home / 'config').mkdir(parents=True)
             (agy_home / 'config' / 'config.json').write_text(json.dumps({'userSettings': {'model': 'fixture-agy'}}), encoding='utf-8')
             for channel in ('native_subagent', 'native_workflow', 'native_swarm'):
-                stream = plan('antigravity', channel, '--clean-room')
+                with self.assertRaises(harness.HarnessError) as nat_cr:
+                    plan('antigravity', channel, '--clean-room')
+                self.assertEqual(nat_cr.exception.status, 'clean_room_violation')
+                stream = plan('antigravity', channel)
                 self.assertEqual(stream['model_display'], 'inherit (fixture-agy)')
                 self.assertEqual(stream['agent_type'], 'Explore')
                 self.assertFalse(stream['headless'])
@@ -4015,7 +4030,7 @@ else:
         with patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, '_headless_tunables', return_value=hd), patch.object(harness, 'invoke_engine', side_effect=invoke):
             code, result = self.capture(harness.cmd_batch, self.args('batch', '--caller', 'antigravity', '--spec-file', str(spec),
-                '--plan-dir', str(self.root / 'state' / 'plans')))
+                '--plan-dir', str(self.root / 'state' / 'plans'), '--allow-nested-headless-agy'))
         self.assertEqual(code, 3)
         self.assertEqual(calls.count('codex'), 1)
         self.assertEqual([s['status'] for s in result['streams']], ['quota_exhausted'] * 3 + ['timeout', 'ok'])
@@ -4783,7 +4798,7 @@ else:
              patch.object(harness, 'invoke_engine', side_effect=invoke_fallback):
             rc_ok, rep_ok = self.capture(harness.cmd_task, self.args(
                 'task', '--target', str(ws3), '--caller', 'antigravity', '--kind', 'code',
-                '--write-scope', 'dist*/*', '--fallback-on-quota', '--task', '更新 dist'))
+                '--write-scope', 'dist*/*', '--fallback-on-quota', '--allow-nested-headless-agy', '--task', '更新 dist'))
         self.assertEqual(rc_ok, 0)
         self.assertEqual(rep_ok['status'], 'ok')
         self.assertTrue(rep_ok['engine'].startswith('agy:'))
@@ -5461,9 +5476,14 @@ else:
         bare_quota_exc = harness.HarnessError('cooled', 'quota_exhausted')
         with patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, '_audit_engines', side_effect=bare_quota_exc):
-            rc_fb, rep_fb = self.capture(harness.cmd_audit, self.args(
+            rc_fb_het, rep_fb_het = self.capture(harness.cmd_audit, self.args(
                 'audit', '--single', '--fallback-on-quota', '--caller', 'antigravity',
                 '--target', str(t_file), '--dry-run'))
+            rc_fb, rep_fb = self.capture(harness.cmd_audit, self.args(
+                'audit', '--single', '--fallback-on-quota', '--caller', 'antigravity',
+                '--allow-nested-headless-agy', '--target', str(t_file), '--dry-run'))
+        self.assertEqual(rc_fb_het, 0, rep_fb_het)
+        self.assertEqual(rep_fb_het['plan']['left_engine'], 'claude:default')
         self.assertEqual(rc_fb, 0, rep_fb)
         self.assertEqual(rep_fb['plan']['left_engine'], 'agy:default')
 
@@ -7434,10 +7454,17 @@ else:
 
         # Auto-route role:review when primary 512K agy cannot fit skips to larger-window codex
         with patch.object(harness, '_args_backends', return_value=cap_engines):
+            with self.assertRaises(harness.HarnessError) as over_auto:
+                harness.cmd_plan(self.args(
+                    'plan', '--target', str(big_dir), '--kind', 'review', '--caller', 'antigravity',
+                    '--engine', 'role:review', '--session-id', 'sess-ow',
+                    '--plan-dir', str(plan_dir), *file_flags,
+                ))
+            self.assertEqual(over_auto.exception.status, 'over_input_budget_requires_sharding')
             rc_auto, plan_auto = self.capture(harness.cmd_plan, self.args(
                 'plan', '--target', str(big_dir), '--kind', 'review', '--caller', 'antigravity',
                 '--engine', 'role:review', '--session-id', 'sess-ow',
-                '--plan-dir', str(plan_dir), *file_flags,
+                '--plan-dir', str(plan_dir), '--allow-over-budget', *file_flags,
             ))
         self.assertEqual(rc_auto, 0)
         self.assertNotEqual(plan_auto['streams'][0]['client'], 'agy')
@@ -8770,6 +8797,7 @@ else:
             rc_p, plan_out = self.capture(harness.cmd_plan, self.args(
                 'plan', '--caller', 'antigravity', '--spec-file', str(spec),
                 '--plan-dir', str(self.root / 'wave2_plans'), '--full-json',
+                '--allow-nested-headless-agy',
             ))
         self.assertEqual(rc_p, 0)
         self.assertIn('cross_client_same_family_warning', plan_out)

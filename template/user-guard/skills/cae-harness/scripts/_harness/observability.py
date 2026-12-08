@@ -42,7 +42,13 @@ TRACE_LINE_MAX_BYTES = 8 * 1024
 TRACE_QUEUE_MAXSIZE = 2048
 HEARTBEAT_INTERVAL_SEC = 2.0
 _SUMMARY_MAX_BYTES = 512
+BOARD_ENTRY_MAX_BYTES = 4096
+BOARD_LINE_MAX_BYTES = 6 * 1024
+BOARD_MAX_ENTRIES_PER_STREAM = 128
 _MIN_OBSERVER_LEASE_SEC = 30.0
+_LEASE_PROGRESS_EVENT_TYPES = frozenset({
+    'reasoning', 'assistant', 'tool_call', 'tool_result', 'turn_completed', 'verify_output',
+})
 
 TERMINAL_LIVE_STATUSES = frozenset({
     'ok', 'partial', 'failed', 'timeout', 'cancelled', 'scope_violation',
@@ -85,6 +91,16 @@ def _safe_stream_segment(stream_id: str) -> str:
 
 def _trace_path_join(traces_dir: Path, run_id: str, stream_id: str) -> Path:
     return traces_dir / f'{run_id}_{_safe_stream_segment(stream_id)}.jsonl'
+
+
+def _board_tier_for_event(event_type: str) -> Optional[str]:
+    if event_type == 'assistant':
+        return 'assistant_finding'
+    if event_type in ('tool_call', 'tool_result', 'verify_output'):
+        return 'tool_verified'
+    if event_type == 'reasoning':
+        return 'reasoning_note'
+    return None
 
 
 def _utc_iso(epoch: Optional[float] = None) -> str:
@@ -239,6 +255,8 @@ def normalize_stream_line(
     pre_summary = summary.strip().replace('\r', ' ').replace('\n', ' ')
     if len(pre_summary) > 4096:
         pre_summary = pre_summary[:4096]
+    board_tier = _board_tier_for_event(event_type)
+    redacted_full_summary = _truncate_utf8(str(_redact_obs_value(pre_summary) or ''), BOARD_ENTRY_MAX_BYTES)
     event = _redact_obs_value({
         'ts': _utc_iso(epoch),
         'epoch': round(epoch, 6),
@@ -247,23 +265,61 @@ def normalize_stream_line(
         'event_type': event_type,
         'raw_type': raw_type,
         'is_progress': event_type not in ('heartbeat', 'warning', 'error'),
+        'is_lease_progress': event_type in _LEASE_PROGRESS_EVENT_TYPES,
         'warning_code': warning,
         'summary': pre_summary,
     })
     event['summary'] = _truncate_utf8(event['summary'], _SUMMARY_MAX_BYTES)
+    if board_tier and redacted_full_summary:
+        event['board_entry'] = {
+            'ts': event['ts'],
+            'epoch': event['epoch'],
+            'evidence_tier': board_tier,
+            'event_type': event_type,
+            'text': redacted_full_summary,
+        }
     for key in ('client', 'channel', 'raw_type', 'warning_code'):
         if event[key] is not None:
             event[key] = _truncate_utf8(event[key], 128)
     return event
 
 
-def _progress_callback(prefix: str, *, observer=None, stream_id: str = 'S1', is_verify: bool = False):
+def _progress_callback(
+    prefix: str,
+    *,
+    observer=None,
+    stream_id: str = 'S1',
+    is_verify: bool = False,
+    on_lease_progress: Optional[Callable[[], None]] = None,
+    board_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+):
+    lease_holder = [on_lease_progress]
+
     def on_line(stream_name, line):
         if observer is not None:
-            return observer.on_process_line(stream_id, prefix, stream_name, line, is_verify=is_verify)
-        event = normalize_stream_line(prefix, stream_name, line, is_verify=is_verify)
-        return event is not None and event['is_progress']
+            ev = observer.on_process_line(
+                stream_id, prefix, stream_name, line, is_verify=is_verify, return_event=True,
+            )
+            if not isinstance(ev, dict):
+                return bool(ev)
+        else:
+            ev = normalize_stream_line(prefix, stream_name, line, is_verify=is_verify)
+            if ev is None:
+                return False
+        lease_cb = lease_holder[0]
+        if ev.get('is_lease_progress') and callable(lease_cb):
+            with contextlib.suppress(Exception):
+                lease_cb()
+        b_entry = ev.get('board_entry')
+        if isinstance(b_entry, dict) and callable(board_sink):
+            with contextlib.suppress(Exception):
+                board_sink(dict(b_entry))
+        return bool(ev.get('is_progress'))
 
+    def _bind_lease(cb: Callable[[], None]) -> None:
+        lease_holder[0] = cb
+
+    on_line._bind_lease_callback = _bind_lease  # type: ignore[attr-defined]
     return on_line
 
 
@@ -334,6 +390,7 @@ class RunObserver:
         ticket_id: Optional[str] = None,
         session_id: Optional[str] = None,
         enabled: bool = True,
+        enable_board: Optional[bool] = None,
         heartbeat_interval_sec: Optional[float] = None,
         queue_maxsize: int = TRACE_QUEUE_MAXSIZE,
     ):
@@ -341,9 +398,11 @@ class RunObserver:
         self.run_id = _safe_state_id(run_id or 'run')
         self.subcommand = str(subcommand or 'task')
         self.enabled = bool(enabled and plan_dir is not None)
+        self.enable_board = bool(streams_meta) if enable_board is None else bool(enable_board)
         self.plan_dir = Path(plan_dir).expanduser().absolute() if self.enabled else None
         self.live_dir = (self.plan_dir / 'live') if self.plan_dir is not None else None
         self.traces_dir = (self.plan_dir / 'traces') if self.plan_dir is not None else None
+        self.board_dir = (self.plan_dir / 'board') if (self.plan_dir is not None and self.enable_board) else None
         self.live_file = (self.live_dir / f'{self.run_id}.json') if self.live_dir is not None else None
         raw_hb = heartbeat_interval_sec if heartbeat_interval_sec is not None else hd.get('heartbeat_interval_sec', HEARTBEAT_INTERVAL_SEC)
         try:
@@ -364,6 +423,8 @@ class RunObserver:
         self._warnings: List[str] = []
         self._stream_states: Dict[str, Dict[str, Any]] = {}
         self._trace_files: Dict[str, str] = {}
+        self._board_files: Dict[str, str] = {}
+        self._board_counts: Dict[str, int] = {}
 
         for idx, meta in enumerate(streams_meta or (), 1):
             if not isinstance(meta, dict):
@@ -393,17 +454,25 @@ class RunObserver:
         self._queue: deque[Tuple[str, Dict[str, Any], bool]] = deque()
         self._flush_lock = threading.Lock()
         self._trace_fds: Dict[str, int] = {}
+        self._board_fds: Dict[str, int] = {}
         self._writer_thread: Optional[threading.Thread] = None
 
         if self.enabled and self.plan_dir is not None:
             try:
                 assert self.live_dir is not None and self.traces_dir is not None
-                if _path_has_unsafe_link(self.plan_dir) or _path_has_unsafe_link(self.live_dir, self.plan_dir) or _path_has_unsafe_link(self.traces_dir, self.plan_dir):
+                if (
+                    _path_has_unsafe_link(self.plan_dir)
+                    or _path_has_unsafe_link(self.live_dir, self.plan_dir)
+                    or _path_has_unsafe_link(self.traces_dir, self.plan_dir)
+                    or (self.board_dir is not None and _path_has_unsafe_link(self.board_dir, self.plan_dir))
+                ):
                     self._io_degraded = True
                     self.enabled = False
                 else:
                     self.live_dir.mkdir(parents=True, exist_ok=True)
                     self.traces_dir.mkdir(parents=True, exist_ok=True)
+                    if self.board_dir is not None:
+                        self.board_dir.mkdir(parents=True, exist_ok=True)
                     if not self._atexit_registered:
                         self._atexit_registered = True
                         atexit.register(self._atexit_finalize)
@@ -423,12 +492,21 @@ class RunObserver:
             return None
         return _trace_path_join(self.traces_dir, self.run_id, stream_id or 'S1')
 
+    def _board_path_for(self, stream_id: str) -> Optional[Path]:
+        if self.board_dir is None:
+            return None
+        return _trace_path_join(self.board_dir, self.run_id, stream_id or 'S1')
+
     def _init_stream_entry_locked(self, stream_id: str, meta: Dict[str, Any], now: float, now_iso: str) -> Dict[str, Any]:
         sid = str(stream_id or 'S1')
         tpath = self._trace_path_for(sid)
         tpath_str = str(tpath) if tpath is not None else None
         if tpath_str:
             self._trace_files[sid] = tpath_str
+        bpath = self._board_path_for(sid)
+        bpath_str = str(bpath) if bpath is not None else None
+        if bpath_str:
+            self._board_files[sid] = bpath_str
         entry = self._stream_states.get(sid)
         if entry is None:
             entry = {
@@ -456,6 +534,7 @@ class RunObserver:
                 'stall_timeout_sec': meta.get('stall_timeout_sec'),
                 'hard_timeout_sec': meta.get('timeout') or meta.get('hard_timeout_sec'),
                 'trace_file': tpath_str,
+                'board_file': bpath_str,
             }
             self._stream_states[sid] = entry
         else:
@@ -531,11 +610,65 @@ class RunObserver:
             return True
 
     def _close_trace_fds(self) -> None:
-        for sid_key in list(self._trace_fds):
-            fd = self._trace_fds.pop(sid_key, None)
-            if fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+        for fd_map in (self._trace_fds, self._board_fds):
+            for sid_key in list(fd_map):
+                fd = fd_map.pop(sid_key, None)
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+    def _append_board_entries(self, stream_id: str, entries: Sequence[Dict[str, Any]]) -> None:
+        if not entries:
+            return
+        sid_key = str(stream_id or 'S1')
+        bpath = self._board_path_for(sid_key)
+        if bpath is None:
+            return
+        idx = 0
+        total = len(entries)
+        while idx < total and self._board_fds.get(sid_key) is None:
+            try:
+                self._board_fds[sid_key] = _open_append_no_link(bpath)
+            except OSError:
+                with self._lock:
+                    self._io_degraded = True
+                    self._add_warning_locked('board_write_failed')
+                idx += 1
+        if idx >= total:
+            return
+        entries = entries[idx:]
+        try:
+            batch = bytearray()
+            for item in entries:
+                safe_item = _redact_obs_value(item)
+                raw = _trace_json_bytes(safe_item)
+                if len(raw) + 1 > BOARD_LINE_MAX_BYTES:
+                    safe_item = {
+                        **safe_item,
+                        'truncated': True,
+                        'text': _truncate_utf8(str(safe_item.get('text') or ''), 1024),
+                    }
+                    raw = _trace_json_bytes(safe_item)
+                batch.extend(raw)
+                batch.extend(b'\n')
+            fd = self._board_fds[sid_key]
+            try:
+                offset = os.fstat(fd).st_size
+                written = os.write(fd, batch)
+                if written != len(batch):
+                    if os.fstat(fd).st_size == offset + written:
+                        os.ftruncate(fd, offset)
+                    raise OSError('进度黑板记录未完整写入')
+            except BaseException:
+                stale_fd = self._board_fds.pop(sid_key, None)
+                if stale_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(stale_fd)
+                raise
+        except OSError:
+            with self._lock:
+                self._io_degraded = True
+                self._add_warning_locked('board_write_failed')
 
     def _append_trace_events(self, stream_id: str, events: Sequence[Dict[str, Any]]) -> None:
         if not events:
@@ -603,30 +736,39 @@ class RunObserver:
 
     def _writer_loop(self) -> None:
         next_flush = time.monotonic() + self.heartbeat_interval_sec
-        while True:
-            with self._events_ready:
-                while not self._queue and self._finish_status is None:
-                    remaining = next_flush - time.monotonic()
-                    if remaining <= 0:
+        try:
+            while True:
+                with self._events_ready:
+                    while not self._queue and self._finish_status is None:
+                        remaining = next_flush - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._events_ready.wait(min(remaining, threading.TIMEOUT_MAX))
+                    if not self._queue and self._finish_status is not None:
+                        self._mark_finished_locked(self._finish_status)
                         break
-                    self._events_ready.wait(min(remaining, threading.TIMEOUT_MAX))
-                if not self._queue and self._finish_status is not None:
-                    self._mark_finished_locked(self._finish_status)
-                    break
-                pending, self._queue = self._queue, deque()
+                    pending, self._queue = self._queue, deque()
 
-            force = False
-            streams: Dict[str, List[Dict[str, Any]]] = {}
-            for stream_id, event, flush_now in pending:
-                streams.setdefault(stream_id, []).append(event)
-                force |= flush_now
-            for stream_id, events in streams.items():
-                self._append_trace_events(stream_id, events)
-            if force or time.monotonic() >= next_flush:
-                self._flush_live_snapshot()
-                next_flush = time.monotonic() + self.heartbeat_interval_sec
-
-        self._close_trace_fds()
+                force = False
+                streams: Dict[str, List[Dict[str, Any]]] = {}
+                boards: Dict[str, List[Dict[str, Any]]] = {}
+                for stream_id, event, flush_now in pending:
+                    event_copy = dict(event)
+                    b_entry = event_copy.pop('_board_persist', None)
+                    event_copy.pop('board_entry', None)
+                    streams.setdefault(stream_id, []).append(event_copy)
+                    if self.board_dir is not None and isinstance(b_entry, dict):
+                        boards.setdefault(stream_id, []).append(b_entry)
+                    force |= flush_now
+                for stream_id, events in streams.items():
+                    self._append_trace_events(stream_id, events)
+                for stream_id, b_items in boards.items():
+                    self._append_board_entries(stream_id, b_items)
+                if force or time.monotonic() >= next_flush:
+                    self._flush_live_snapshot()
+                    next_flush = time.monotonic() + self.heartbeat_interval_sec
+        finally:
+            self._close_trace_fds()
         if not self._flush_live_snapshot():
             # 活跃期按刷新间隔重试。收尾只补试一次。
             self._flush_live_snapshot()
@@ -730,18 +872,21 @@ class RunObserver:
         line: str,
         *,
         is_verify: bool = False,
-    ) -> bool:
-        """在 run_process 读线程中调用：非阻塞归类、更新双时间戳并投递旁路轨迹队列。返回是否实质进展。"""
+        return_event: bool = False,
+    ) -> Any:
+        """在 run_process 读线程中调用：非阻塞归类、更新双时间戳并投递旁路轨迹队列。默认返回是否实质进展。"""
         ev = normalize_stream_line(prefix, stream_name, line, is_verify=is_verify)
         if ev is None:
-            return False
+            return None if return_event else False
         now = ev['epoch']
         now_iso = ev['ts']
         is_prog = bool(ev['is_progress'])
         warn_code = ev.get('warning_code')
+        queued_ev = dict(ev)
+        b_entry = queued_ev.pop('board_entry', None)
         with self._lock:
             if self._finish_status is not None:
-                return is_prog
+                return ev if return_event else is_prog
             entry = self._init_stream_entry_locked(stream_id, {}, now, now_iso)
             if entry.get('status') == 'queued':
                 entry['status'] = 'running'
@@ -766,8 +911,14 @@ class RunObserver:
                 self._state_version += 1
             elif warn_code:
                 self._add_warning_locked(str(warn_code))
-            self._queue_trace_locked(stream_id, ev)
-        return is_prog
+            if isinstance(b_entry, dict):
+                sid_norm = str(stream_id or 'S1')
+                cur_cnt = int(self._board_counts.get(sid_norm) or 0)
+                if cur_cnt < BOARD_MAX_ENTRIES_PER_STREAM:
+                    self._board_counts[sid_norm] = cur_cnt + 1
+                    queued_ev['_board_persist'] = b_entry
+            self._queue_trace_locked(stream_id, queued_ev)
+        return ev if return_event else is_prog
 
     def mark_stream_finished(
         self,
@@ -863,6 +1014,7 @@ class RunObserver:
                 'run_id': self.run_id,
                 'live_file': str(self.live_file) if (self.enabled and self.live_file is not None) else None,
                 'trace_files': dict(self._trace_files) if self.enabled else {},
+                'board_files': dict(self._board_files) if self.enabled else {},
                 'state_version': self._state_version,
                 'degraded': self._io_degraded,
             }

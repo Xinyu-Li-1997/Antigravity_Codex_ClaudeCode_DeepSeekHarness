@@ -846,30 +846,210 @@ def bump_heavy_completion_reprompt(session_id, state_dir=None, run_ids=None) -> 
     return updated
 
 
+TEAMWORK_BINDING_TTL_SEC = 72 * 3600
+
+
+def _safe_teamwork_project_slug(workspace_path: Path) -> str:
+    raw = workspace_path.name.strip()
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw).strip(" ._")
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = "project"
+    return cleaned[:96]
+
+
+def _validate_single_teamwork_project_dir(cand_dir: Path) -> Optional[Path]:
+    """校验路径严格位于 ~/teamwork_projects/<单一具体项目子目录>（非顶层容器、无 ..、全链无符号链接）。"""
+    try:
+        home_dir = Path.home().expanduser()
+        if _is_reparse_or_link(home_dir):
+            return None
+        tw_root = home_dir / "teamwork_projects"
+        if os.path.lexists(tw_root) and _is_reparse_or_link(tw_root):
+            return None
+        tw_root_abs = tw_root.resolve() if tw_root.exists() else (home_dir.resolve() / "teamwork_projects")
+        cand_exp = cand_dir.expanduser()
+        if ".." in cand_exp.parts:
+            return None
+        cur = cand_exp
+        while True:
+            if os.path.lexists(cur) and _is_reparse_or_link(cur):
+                return None
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        cand_abs = cand_exp.resolve() if cand_exp.exists() else (cand_exp.parent.resolve() / cand_exp.name if cand_exp.parent.exists() else cand_exp.absolute())
+        rel = cand_abs.relative_to(tw_root_abs)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if len(rel.parts) != 1 or rel.parts[0] in ("", ".", ".."):
+        return None
+    return tw_root_abs / rel.parts[0]
+
+
+def resolve_active_teamwork_bindings(state_dir: Path) -> List[Dict[str, Any]]:
+    base_st = state_dir.parent if state_dir.name == "session-context" else state_dir
+    bind_fp = base_st / "active_teamwork_bindings.json"
+    if not os.path.lexists(bind_fp) or _is_reparse_or_link(bind_fp) or not bind_fp.is_file():
+        return []
+    try:
+        raw = json.loads(bind_fp.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    rows = raw.get("bindings") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return []
+    now = time.time()
+    active: List[Dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        exp = item.get("expires_at")
+        if not isinstance(exp, (int, float)) or float(exp) <= now:
+            continue
+        root_cid = str(item.get("root_conversation_id") or "").strip()
+        src_ws = str(item.get("source_workspace") or "").strip()
+        tw_dir_str = str(item.get("allowed_teamwork_dir") or "").strip()
+        if not (valid_session_id(root_cid) and src_ws and tw_dir_str):
+            continue
+        src_p = Path(src_ws).expanduser()
+        if not os.path.lexists(src_p) or _is_reparse_or_link(src_p):
+            continue
+        valid_tw = _validate_single_teamwork_project_dir(Path(tw_dir_str))
+        if valid_tw is None:
+            continue
+        active.append({
+            "root_conversation_id": root_cid,
+            "source_workspace": str(src_p.resolve()),
+            "allowed_teamwork_dir": str(valid_tw),
+            "expires_at": float(exp),
+        })
+    return active
+
+
+def register_teamwork_binding(
+    state_dir: Path,
+    root_conversation_id: str,
+    source_workspace: str,
+    allowed_teamwork_dir: Optional[str] = None,
+) -> Optional[str]:
+    if not valid_session_id(root_conversation_id) or not source_workspace or not str(source_workspace).strip():
+        return None
+    base_st = state_dir.parent if state_dir.name == "session-context" else state_dir
+    if os.path.lexists(base_st) and _is_reparse_or_link(base_st):
+        return None
+    src_p = Path(str(source_workspace).strip()).expanduser()
+    if not os.path.lexists(src_p) or _is_reparse_or_link(src_p) or not src_p.is_dir():
+        return None
+    src_resolved = src_p.resolve()
+    if allowed_teamwork_dir:
+        valid_tw = _validate_single_teamwork_project_dir(Path(allowed_teamwork_dir))
+    else:
+        default_cand = Path.home().expanduser() / "teamwork_projects" / _safe_teamwork_project_slug(src_resolved)
+        valid_tw = _validate_single_teamwork_project_dir(default_cand)
+    if valid_tw is None:
+        return None
+    bind_fp = base_st / "active_teamwork_bindings.json"
+    if os.path.lexists(bind_fp) and _is_reparse_or_link(bind_fp):
+        return None
+    now = time.time()
+    try:
+        base_st.mkdir(parents=True, exist_ok=True)
+        with session_state_lock(base_st, "teamwork_bindings"):
+            kept = [
+                b for b in resolve_active_teamwork_bindings(base_st)
+                if b["root_conversation_id"] != root_conversation_id
+            ]
+            # 若无显式覆盖且旧记录已存在同一主会话的合法单目录绑定，仅续期而不覆盖已确认子目录
+            existing_same = [
+                b for b in resolve_active_teamwork_bindings(base_st)
+                if b["root_conversation_id"] == root_conversation_id
+            ]
+            chosen_tw = str(valid_tw)
+            if not allowed_teamwork_dir and existing_same:
+                chosen_tw = existing_same[-1]["allowed_teamwork_dir"]
+            kept.append({
+                "root_conversation_id": root_conversation_id,
+                "source_workspace": str(src_resolved),
+                "allowed_teamwork_dir": chosen_tw,
+                "expires_at": round(now + TEAMWORK_BINDING_TTL_SEC, 3),
+            })
+            atomic_write_json(bind_fp, {"schema_version": 1, "bindings": kept[-32:]})
+            return chosen_tw
+    except (OSError, TimeoutError):
+        return None
+
+
+def _find_nonlink_project_anchor_file(start_path: Path) -> Tuple[Optional[Path], str]:
+    cur = start_path
+    for _ in range(16):
+        if not os.path.lexists(cur) or _is_reparse_or_link(cur):
+            return None, ""
+        cae_dir = cur / ".cae"
+        if os.path.lexists(cae_dir):
+            if _is_reparse_or_link(cae_dir):
+                return None, "【课题顶层三行锚点告警】检测到 `.cae` 目录为符号链接或重解析点，已按安全边界拒绝加载。"
+            anchor_fp = cae_dir / "project_anchors.md"
+            if os.path.lexists(anchor_fp):
+                if _is_reparse_or_link(anchor_fp):
+                    return None, "【课题顶层三行锚点告警】检测到 `.cae/project_anchors.md` 为符号链接或重解析点，已按安全边界拒绝加载。"
+                return anchor_fp, ""
+        git_marker = cur / ".git"
+        if os.path.lexists(git_marker):
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None, ""
+
+
 def load_project_anchors_block(
     workspace_roots: Optional[List[str]] = None,
     state_dir: Optional[Path] = None,
     session_id: str = "",
 ) -> str:
-    """从课题目录 .cae/project_anchors.md 或会话状态读取置顶三行锚点（≤2048 UTF-8 字节，拒绝符号链接）。"""
+    """从课题目录（含无符号链接父链与受保护 /teamwork 绑定回溯）读取 .cae/project_anchors.md（≤2048 UTF-8 字节）。"""
     candidates: List[Path] = []
+    valid_ws_paths: List[Path] = []
     for raw_ws in (workspace_roots or []):
         if not isinstance(raw_ws, str) or not raw_ws.strip():
             continue
         ws_p = Path(raw_ws.strip()).expanduser()
         if not os.path.lexists(ws_p):
+            # 允许尚未落盘创建的 ~/teamwork_projects/<子目录> 参与回溯匹配
+            valid_ws_paths.append(ws_p)
             continue
         if _is_reparse_or_link(ws_p):
             continue
-        cae_dir = ws_p / ".cae"
-        if os.path.lexists(cae_dir):
-            if _is_reparse_or_link(cae_dir):
-                return "【课题顶层三行锚点告警】检测到 `.cae` 目录为符号链接或重解析点，已按安全边界拒绝加载。"
-            anchor_fp = cae_dir / "project_anchors.md"
-            if os.path.lexists(anchor_fp):
-                if _is_reparse_or_link(anchor_fp):
-                    return "【课题顶层三行锚点告警】检测到 `.cae/project_anchors.md` 为符号链接或重解析点，已按安全边界拒绝加载。"
-                candidates.append(anchor_fp)
+        valid_ws_paths.append(ws_p)
+        search_start = ws_p if ws_p.is_dir() else ws_p.parent
+        found_fp, warn_msg = _find_nonlink_project_anchor_file(search_start)
+        if warn_msg:
+            return warn_msg
+        if found_fp is not None:
+            candidates.append(found_fp)
+            break
+    if not candidates and state_dir is not None and valid_ws_paths:
+        active_tw = resolve_active_teamwork_bindings(state_dir)
+        for ws_p in valid_ws_paths:
+            try:
+                ws_abs = ws_p.resolve() if ws_p.exists() else ws_p.absolute()
+            except OSError:
+                continue
+            ws_key = str(ws_abs).replace("\\", "/").rstrip("/")
+            if os.name == "nt":
+                ws_key = ws_key.casefold()
+            for bind in reversed(active_tw):
+                tw_key = str(Path(bind["allowed_teamwork_dir"])).replace("\\", "/").rstrip("/")
+                if os.name == "nt":
+                    tw_key = tw_key.casefold()
+                if ws_key == tw_key or ws_key.startswith(tw_key + "/"):
+                    src_fp, warn_msg = _find_nonlink_project_anchor_file(Path(bind["source_workspace"]))
+                    if warn_msg:
+                        return warn_msg
+                    if src_fp is not None:
+                        candidates.append(src_fp)
+                        break
+            if candidates:
                 break
     if not candidates and state_dir is not None and valid_session_id(session_id):
         base_st = state_dir.parent if state_dir.name == "session-context" else state_dir

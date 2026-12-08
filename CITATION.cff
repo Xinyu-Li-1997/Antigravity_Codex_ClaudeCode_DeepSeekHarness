@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的双环境多客户端配置与验证工具"
 message: "If you use this software or workflow specification in academic research or engineering projects, please cite it using the metadata below."
 type: software
-version: "5.0.0"
+version: "5.1.0"
 date-released: "2026-12-07"
 authors:
   - family-names: Li
@@ -16,13 +16,15 @@ abstract: >-
   toolkit for scientific computing, CAE, CFD, FEA, numerical PDE solvers, HPC,
   and high-reliability software engineering. Built on a four-client Python 3.11+
   standard-library CLI verification base with low-frequency epoch-primary client
-  alignment, it deploys dual-mode fenced engineering rules (R0-R11), deterministic
-  deliverable coverage and release gates (coverage_gate.py, release_gate.py), a
-  slimmed single-entry lifecycle hook dispatcher (uguard_hook.py) for Antigravity,
-  Codex, and Claude Code paired with native file sandboxing for DeepSeek Harness,
-  hardened read-only review agents, surgical uninstallation, and a package-structured
-  cross-client verification harness. In Cloud Gemini and Google Drive Relay Mode,
-  it exports five sanitized cloud skills while preserving private layer3 research
+  alignment and resilient multi-agent orchestration, it deploys dual-mode fenced
+  engineering rules (R0-R11), deterministic deliverable coverage and release gates
+  (coverage_gate.py, release_gate.py), fail-closed clean-room isolation, worktree
+  submodule mirroring and zero-token smoke preflight, fault-tolerant native workflow
+  emission, baseline-verified batch retry, a slimmed single-entry lifecycle hook
+  dispatcher (uguard_hook.py) for Antigravity, Codex, and Claude Code paired with
+  native file sandboxing for DeepSeek Harness, hardened read-only review agents,
+  and surgical uninstallation. In Cloud Gemini and Google Drive Relay Mode, it
+  exports five sanitized cloud skills while preserving private layer3 research
   files, bridges WSL2 workspaces to synced Drive folders, enforces deterministic
   preflight checks (cloud_handoff_guard.py) on raw-byte handoff batches, supports
   controlled web-to-local MCP dispatch (cae_web_bridge.py), provides a three-artifact

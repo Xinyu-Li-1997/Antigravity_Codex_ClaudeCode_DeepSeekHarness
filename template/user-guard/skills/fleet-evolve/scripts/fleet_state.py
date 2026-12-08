@@ -244,6 +244,49 @@ def _run_repo_grounding_gate(repo_root: Path) -> Dict[str, Any]:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _run_repo_axioms_static_gate(repo_root: Path) -> Dict[str, Any]:
+    """在独立隔离的子进程中只读核验 cae-axioms 静态黄金锁（check-lean），零污染当前进程 sys.modules 与 stdout。"""
+    try:
+        axioms_dir = repo_root / "template" / "user-guard" / "skills" / "cae-axioms"
+        scripts_dir = axioms_dir / "scripts"
+        kernel_py = scripts_dir / "axiom_kernel.py"
+        gate_py = scripts_dir / "axiom_gate.py"
+        for cand in (axioms_dir, scripts_dir, kernel_py, gate_py):
+            if _is_reparse_or_symlink(cand):
+                raise ValueError(f"Refusing symbolic link or reparse point in cae-axioms: {cand}")
+        if not kernel_py.is_file():
+            raise FileNotFoundError("axiom_kernel.py is missing")
+        if not gate_py.is_file():
+            raise FileNotFoundError("axiom_gate.py is missing")
+        clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_SCRUB}
+        checks = (
+            ("axiom_kernel_check_lean", [sys.executable, "-B", "-X", "utf8", str(kernel_py), "check-lean"]),
+            ("axiom_gate_check_lean", [sys.executable, "-B", "-X", "utf8", str(gate_py), "check-lean", "--profile", "cae"]),
+        )
+        for check_name, cmd in checks:
+            proc = subprocess.run(
+                cmd,
+                cwd=repo_root,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()[-1000:]
+                return {
+                    "ok": False,
+                    "failed_check": check_name,
+                    "returncode": proc.returncode,
+                    "error": detail or f"{check_name} exited with {proc.returncode}",
+                }
+        return {"ok": True}
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _check_json_nesting_depth(raw: str, max_depth: int = 64, *, label: str = "corrupt state JSON") -> None:
     depth = 0
     in_string = False
@@ -307,6 +350,10 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "README.md",
         "CHANGELOG.md",
         "CITATION.cff",
+        "LEGAL.md",
+        "SECURITY.md",
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
         ".gitignore",
         ".gitattributes",
         "install.py",
@@ -1042,6 +1089,21 @@ def main(argv: list[str] | None = None) -> int:
                         "findings": grounding.get("findings", []),
                     }, ensure_ascii=False, indent=2))
                     return 2
+                has_full_repo_skills = (
+                    os.path.lexists(repo_root / "template" / "user-guard" / "skills" / "cae-axioms")
+                    or os.path.lexists(repo_root / ".git")
+                )
+                if has_full_repo_skills:
+                    axioms_res = _run_repo_axioms_static_gate(repo_root)
+                    if axioms_res.get("ok") is not True:
+                        print(json.dumps({
+                            "ok": False,
+                            "readback_verified": False,
+                            "reason": "axioms_static_check_failed",
+                            "failed_check": axioms_res.get("failed_check"),
+                            "error": axioms_res.get("error"),
+                        }, ensure_ascii=False, indent=2))
+                        return 2
             if args.verified:
                 post_meta = _repo_meta(repo_root)
                 if args.readback_done and post_meta != meta:

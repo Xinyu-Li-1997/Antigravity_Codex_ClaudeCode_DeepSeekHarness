@@ -88,6 +88,7 @@ class BackendDriver:
     """四端 CLI 无头驱动基类：收敛隔离配置、环境变量、命令行参数、诊断与模型元数据提取。"""
 
     prefix: str = ''
+    supports_streaming_stall_watchdog: bool = False
 
     def prepare_isolation(
         self,
@@ -261,28 +262,30 @@ def _remap_codex_isolated_hooks_state(src_home: Path, iso_codex: Path, *, intero
 
 class CodexDriver(BackendDriver):
     prefix = 'codex'
+    supports_streaming_stall_watchdog: bool = True
 
     def prepare_isolation(self, *, info, temp_path, iso_mode, clean_room, persist, interop, readonly, env):
         env['CAE_HARNESS_OS_SANDBOX'] = 'read-only' if readonly else 'workspace-write'
         effective_home = info.get('config_home')
-        if iso_mode in ('no_skills', 'hooks_only', 'clean_room'):
+        if clean_room or iso_mode in ('no_skills', 'hooks_only', 'clean_room'):
+            is_clean = bool(clean_room or iso_mode == 'clean_room')
             src_home = Path(info['config_home']) if info.get('config_home') else None
-            iso_codex = temp_path / ('clean-codex-home' if clean_room else f'iso-{iso_mode}-codex-home')
+            iso_codex = temp_path / ('clean-codex-home' if is_clean else f'iso-{iso_mode}-codex-home')
             iso_codex.mkdir(parents=True, exist_ok=True)
             if src_home and src_home.is_dir():
                 copy_files = ('auth.json', 'models_cache.json')
-                if iso_mode == 'hooks_only':
+                if not is_clean and iso_mode == 'hooks_only':
                     copy_files = ('auth.json', 'models_cache.json', 'config.toml', 'hooks.json')
-                elif iso_mode == 'no_skills':
+                elif not is_clean and iso_mode == 'no_skills':
                     copy_files = ('auth.json', 'models_cache.json', 'config.toml', 'AGENTS.md', 'hooks.json')
                 for fname in copy_files:
                     fsrc = src_home / fname
                     if fsrc.is_file() and not _is_link(fsrc):
                         shutil.copy2(fsrc, iso_codex / fname)
-                if iso_mode in ('hooks_only', 'no_skills'):
+                if not is_clean and iso_mode in ('hooks_only', 'no_skills'):
                     _copy_tree_no_links(src_home / 'hooks', iso_codex / 'hooks')
                     _remap_codex_isolated_hooks_state(src_home, iso_codex, interop=interop)
-                if iso_mode == 'no_skills':
+                if not is_clean and iso_mode == 'no_skills':
                     _copy_tree_no_links(src_home / 'agents', iso_codex / 'agents')
             effective_home = str(iso_codex)
         if effective_home and not interop:
@@ -346,10 +349,10 @@ class CodexDriver(BackendDriver):
         context_window = profile['capacity']['cli_context_window_tokens']
         if context_window:
             command.extend(['-c', f'model_context_window={context_window}'])
-        if not persist:
-            command.append('--ephemeral')
         if session_id:
             command.extend(['resume', session_id])
+        elif not persist:
+            command.append('--ephemeral')
         command.append('-')
         return {'command': command, 'input_text': exec_prompt, 'agy_print_sec': None, 'agy_grace_used': 0}
 
@@ -382,7 +385,9 @@ class AgyDriver(BackendDriver):
         if turn_effort and profile.get('effort_option_supported') is not False and not _agy_slug_tier(model)[1]:
             command.extend(['--effort', turn_effort])
         if readonly:
-            command.extend(['--agent', agent])
+            if agent:
+                command.extend(['--agent', agent])
+            command.extend(['--mode', 'plan'])
             if not clean_room and stage_dir is None:
                 repo_anchor = _engines._enclosing_git_root(exec_dir)
                 if repo_anchor is not None:
@@ -448,14 +453,16 @@ class AgyDriver(BackendDriver):
 
 class ClaudeDriver(BackendDriver):
     prefix = 'claude'
+    supports_streaming_stall_watchdog: bool = True
 
     def prepare_isolation(self, *, info, temp_path, iso_mode, clean_room, persist, interop, readonly, env):
         env.pop('CAE_HARNESS_OS_SANDBOX', None)
         effective_home = info.get('config_home')
         clean_claude_settings = None
-        if iso_mode in ('no_skills', 'hooks_only', 'clean_room'):
+        if clean_room or iso_mode in ('no_skills', 'hooks_only', 'clean_room'):
+            is_clean = bool(clean_room or iso_mode == 'clean_room')
             src_home = Path(info['config_home']) if info.get('config_home') else None
-            iso_claude = temp_path / ('clean-claude-home' if clean_room else f'iso-{iso_mode}-claude-home')
+            iso_claude = temp_path / ('clean-claude-home' if is_clean else f'iso-{iso_mode}-claude-home')
             iso_claude.mkdir(parents=True, exist_ok=True)
             effective_home = str(iso_claude)
             creds_src = src_home / '.credentials.json' if src_home else None
@@ -464,7 +471,7 @@ class ClaudeDriver(BackendDriver):
             settings_path = src_home / 'settings.json' if src_home else None
             settings = _read_json(settings_path) if settings_path and settings_path.is_file() and not _is_link(settings_path) else {}
             settings = settings if isinstance(settings, dict) else {}
-            if clean_room:
+            if is_clean:
                 env_only = {
                     k: settings[k] for k, typ in (('env', dict), ('apiKeyHelper', str))
                     if isinstance(settings.get(k), typ) and settings[k]
@@ -508,10 +515,8 @@ class ClaudeDriver(BackendDriver):
             ['--resume', session_id] if session_id
             else ['--session-id', claude_id] if persist else ['--no-session-persistence']
         )
-        if clean_room:
+        if clean_room or iso_mode == 'clean_room':
             command.extend(['--bare', '--disable-slash-commands'])
-            if persist:
-                command.extend(['--system-prompt-snapshot', 'on'])
             if clean_claude_settings is not None:
                 command.extend(['--settings', translate(clean_claude_settings)])
         elif iso_mode in ('no_skills', 'hooks_only'):
@@ -551,12 +556,15 @@ class DshDriver(BackendDriver):
         env.pop('CAE_HARNESS_OS_SANDBOX', None)
         effective_home = info.get('config_home')
         src_home = Path(info.get('config_home') or Path.home() / '.dsh')
-        if iso_mode in ('no_skills', 'clean_room'):
-            iso_dsh = temp_path / ('clean-dsh-home' if clean_room else 'iso-no-skills-dsh-home')
+        if iso_mode == 'hooks_only':
+            raise HarnessError('dsh 无生命周期钩子，不支持 hooks_only 隔离模式')
+        if clean_room or iso_mode in ('no_skills', 'clean_room'):
+            is_clean = bool(clean_room or iso_mode == 'clean_room')
+            iso_dsh = temp_path / ('clean-dsh-home' if is_clean else 'iso-no-skills-dsh-home')
             iso_dsh.mkdir(parents=True, exist_ok=True)
             if src_home and (src_home / '.credentials.yaml').is_file() and not _is_link(src_home / '.credentials.yaml'):
                 shutil.copy2(src_home / '.credentials.yaml', iso_dsh / '.credentials.yaml')
-            if iso_mode == 'no_skills' and src_home and (src_home / 'AGENTS.md').is_file() and not _is_link(src_home / 'AGENTS.md'):
+            if not is_clean and iso_mode == 'no_skills' and src_home and (src_home / 'AGENTS.md').is_file() and not _is_link(src_home / 'AGENTS.md'):
                 shutil.copy2(src_home / 'AGENTS.md', iso_dsh / 'AGENTS.md')
             effective_home = str(iso_dsh)
         if not _usable_credential(env.get('DEEPSEEK_API_KEY')):
@@ -588,7 +596,9 @@ class DshDriver(BackendDriver):
     ):
         from . import engines as _engines
 
-        supports_perm_flags = _engines._dsh_supports_cli_permission_flags(binary, env, interop=interop)
+        supports_perm_flags = _engines._dsh_supports_cli_permission_flags(
+            binary, env, interop=interop, probe_cwd=temp_path,
+        )
         mode_str = 'read-only' if readonly else 'workspace-write'
         patch_file = temp_path / ('dsh-headless-wrapup.patch.yml' if wrapup else 'dsh-headless.patch.yml')
         provider = 'deepseek-official' if info.get('dsh_provider') == 'deepseek-official' else 'deepseek-account'

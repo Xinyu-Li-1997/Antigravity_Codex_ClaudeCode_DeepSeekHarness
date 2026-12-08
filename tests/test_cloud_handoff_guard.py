@@ -153,11 +153,8 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
                 target.mkdir()
                 (target / "secret.txt").write_bytes(b"secret\n")
                 proc = subprocess.run(
-                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                     "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction "
-                     "-Path $env:HANDOFF_TEST_LINK -Target $env:HANDOFF_TEST_TARGET | Out-Null"],
-                    env={**os.environ, "HANDOFF_TEST_LINK": str(batch / "link"), "HANDOFF_TEST_TARGET": str(target)},
-                    capture_output=True, timeout=10,
+                    ["cmd.exe", "/c", "mklink", "/J", str(batch / "link"), str(target)],
+                    capture_output=True, timeout=30,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
             else:

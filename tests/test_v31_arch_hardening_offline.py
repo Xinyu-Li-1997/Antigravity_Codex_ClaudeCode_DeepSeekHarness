@@ -1512,14 +1512,16 @@ class TestV31HarnessB10B12Offline(unittest.TestCase):
         HARNESS._SESSION_QUOTA_BLOCKED.clear()
         self._tmp = tempfile.TemporaryDirectory(prefix="v31-harness-")
         self.root = Path(self._tmp.name).resolve()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
-                "USER_GUARD_STATE_DIR": str(self.root / "state"),
-                "LOCALAPPDATA": str(self.root / "local-app-data"),
-            },
-            clear=False,
-        )
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("ANTIGRAVITY_", "AGY_", "CODEX_", "CLAUDE_", "DSH_", "CAE_"))
+            and k not in ("CLAUDECODE", "PLUGIN_DATA")
+        }
+        clean_env.update({
+            "USER_GUARD_STATE_DIR": str(self.root / "state"),
+            "LOCALAPPDATA": str(self.root / "local-app-data"),
+        })
+        self._env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
         self._home_patch = mock.patch.object(HARNESS.Path, "home", return_value=self.root)
@@ -3323,14 +3325,16 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
         HARNESS._SESSION_QUOTA_BLOCKED.clear()
         self._tmp = tempfile.TemporaryDirectory(prefix="v31-redteam-w-")
         self.root = Path(self._tmp.name).resolve()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
-                "USER_GUARD_STATE_DIR": str(self.root / "state"),
-                "LOCALAPPDATA": str(self.root / "local-app-data"),
-            },
-            clear=False,
-        )
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("ANTIGRAVITY_", "AGY_", "CODEX_", "CLAUDE_", "DSH_", "CAE_"))
+            and k not in ("CLAUDECODE", "PLUGIN_DATA")
+        }
+        clean_env.update({
+            "USER_GUARD_STATE_DIR": str(self.root / "state"),
+            "LOCALAPPDATA": str(self.root / "local-app-data"),
+        })
+        self._env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
         self._home_patch = mock.patch.object(HARNESS.Path, "home", return_value=self.root)

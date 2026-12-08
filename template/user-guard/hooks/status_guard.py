@@ -1566,6 +1566,45 @@ def _collect_boundary_context(
     if not raw_projects:
         return [], _BoundaryRoots([], set()), [], "", cwd_raw or None
 
+    conv_id = str(payload.get("conversationId") or "").strip()
+    is_child_subagent = _is_native_child_subagent_session(payload)
+    is_main_teamwork = (not is_child_subagent) and _has_verified_human_teamwork_command(payload)
+    if is_main_teamwork and user_words.valid_session_id(conv_id):
+        leased_tw_dir: Optional[str] = None
+        lease_fp = state_dir / f"{conv_id}_boundary_leases.json"
+        lease_st = user_words._read_state_json(lease_fp) if (lease_fp.is_file() and not is_reparse_or_link(lease_fp)) else None
+        if isinstance(lease_st, dict) and isinstance(lease_st.get("leases"), dict):
+            now_tw = time.time()
+            for l_key, l_exp in lease_st["leases"].items():
+                if not isinstance(l_exp, (int, float)) or float(l_exp) <= now_tw or not str(l_key).startswith("dir:"):
+                    continue
+                raw_l_dir = _host_path_string(str(l_key)[4:], from_shell=False)
+                if raw_l_dir:
+                    valid_leased = user_words._validate_single_teamwork_project_dir(Path(raw_l_dir))
+                    if valid_leased is not None:
+                        leased_tw_dir = str(valid_leased)
+                        break
+        bound_tw = user_words.register_teamwork_binding(
+            state_dir, conv_id, raw_projects[0], allowed_teamwork_dir=leased_tw_dir,
+        )
+        if bound_tw and bound_tw not in raw_projects:
+            raw_projects.append(bound_tw)
+    elif is_child_subagent:
+        active_tw = user_words.resolve_active_teamwork_bindings(state_dir)
+        if active_tw:
+            sub_norm_set = {k for k in (_normalize_cross_env_lexical(p) for p in raw_projects) if k}
+            for bind in reversed(active_tw):
+                src_nk = _normalize_cross_env_lexical(bind["source_workspace"])
+                tw_nk = _normalize_cross_env_lexical(bind["allowed_teamwork_dir"])
+                if any(
+                    (src_nk and (_is_under_norm_key(sk, src_nk) or sk == src_nk))
+                    or (tw_nk and (_is_under_norm_key(sk, tw_nk) or sk == tw_nk))
+                    for sk in sub_norm_set
+                ):
+                    if bind["allowed_teamwork_dir"] not in raw_projects:
+                        raw_projects.append(bind["allowed_teamwork_dir"])
+                    break
+
     tool_call = payload.get("toolCall")
     args = tool_call.get("args") if isinstance(tool_call, dict) else None
     raw_name = (tool_call.get("name") or tool_call.get("tool_name")) if isinstance(tool_call, dict) else ""
@@ -2098,7 +2137,12 @@ def _eval_simple_static_str(
     if isinstance(node, ast.Call):
         if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
             return None
-        qname = _resolve_qualname_with_aliases(node.func, alias_map)
+        qname = _resolve_qualname_with_aliases(node.func, alias_map, shadowed=shadowed)
+        if qname in ("re.sub", "sub") and len(node.args) == 3 and not node.keywords:
+            pat_s = _eval_simple_static_str(node.args[0], const_env, **kw_pass)
+            repl_s = _eval_simple_static_str(node.args[1], const_env, **kw_pass)
+            if pat_s in (r"[^A-Za-z0-9_-]", r"[^A-Za-z0-9_-]+") and repl_s in ("_", "-", ""):
+                return "_safe_id_"
         if qname in ("Path.home", "pathlib.Path.home") and not node.args and not node.keywords:
             return str(Path.home())
         if qname in ("Path.cwd", "pathlib.Path.cwd", "os.getcwd", "getcwd") and not node.args and not node.keywords:
@@ -2163,6 +2207,34 @@ def _eval_simple_static_str(
             return _TempAnchoredStr(tempfile.gettempdir())
         if isinstance(node.func, ast.Attribute) and not node.keywords:
             m_attr = node.func.attr
+            if (
+                m_attr == "get"
+                and 1 <= len(node.args) <= 2
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id not in shadowed
+                and isinstance(containers.get(node.func.value.id), ast.Dict)
+            ):
+                k_lookup = _eval_simple_static_str(node.args[0], const_env, **kw_pass)
+                if k_lookup is not None:
+                    d_ast = containers[node.func.value.id]
+                    found_v: Optional[ast.AST] = None
+                    unknown_k = False
+                    for dk, dv in zip(d_ast.keys, d_ast.values):
+                        if dk is None:
+                            unknown_k = True
+                            break
+                        dks = _eval_simple_static_str(dk, const_env, **kw_pass)
+                        if dks is None:
+                            unknown_k = True
+                            break
+                        if dks == k_lookup:
+                            found_v = dv
+                    if not unknown_k:
+                        if found_v is not None:
+                            return _eval_simple_static_str(found_v, const_env, **kw_pass)
+                        if len(node.args) == 2:
+                            return _eval_simple_static_str(node.args[1], const_env, **kw_pass)
+                        return None
             recv_s = _eval_simple_static_str(node.func.value, const_env, **kw_pass)
             if recv_s is not None:
                 if m_attr == "joinpath":
@@ -2248,16 +2320,19 @@ def _eval_static_str_candidates(
     const_env: Dict[str, Any],
     *,
     aliases: Optional[Dict[str, str]] = None,
+    static_containers: Optional[Dict[str, ast.AST]] = None,
     allow_os_temp: bool = True,
     base_cwd: Optional[str] = None,
     shadowed: frozenset[str] = frozenset(),
 ) -> Optional[List[str]]:
     if isinstance(node, ast.IfExp):
         left = _eval_static_str_candidates(
-            node.body, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+            node.body, const_env, aliases=aliases, static_containers=static_containers,
+            allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed,
         )
         right = _eval_static_str_candidates(
-            node.orelse, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+            node.orelse, const_env, aliases=aliases, static_containers=static_containers,
+            allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed,
         )
         if not left or not right or len(left) + len(right) > 4:
             return None
@@ -2273,7 +2348,8 @@ def _eval_static_str_candidates(
         if isinstance(val, tuple) and val and all(isinstance(x, str) for x in val) and len(val) <= 4:
             return list(val)
     single = _eval_simple_static_str(
-        node, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed
+        node, const_env, aliases=aliases, static_containers=static_containers,
+        allow_os_temp=allow_os_temp, base_cwd=base_cwd, shadowed=shadowed,
     )
     return [single] if single is not None else None
 
@@ -2315,11 +2391,12 @@ def _collect_top_level_const_env(
     *,
     allow_os_temp: bool,
     base_cwd: Optional[str] = None,
+    prebound_containers: Optional[Dict[str, ast.AST]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, str], Dict[str, ast.AST], bool]:
     """线性扫描顶层单次常量赋值（字符串/数值/静态字典/序列）与模块别名；循环或分支重赋值即失效。"""
     const_env: Dict[str, Any] = {}
     aliases: Dict[str, str] = {}
-    static_containers: Dict[str, ast.AST] = {}
+    static_containers: Dict[str, ast.AST] = dict(prebound_containers or {})
     has_star_import = False
     top_assign_ids: set[int] = set()
     seen_names: set[str] = set()
@@ -2343,7 +2420,8 @@ def _collect_top_level_const_env(
             return
         seen_names.add(name)
         s_val = _eval_simple_static_scalar(
-            val_node, const_env, aliases=aliases, allow_os_temp=allow_os_temp, base_cwd=base_cwd,
+            val_node, const_env, aliases=aliases, static_containers=static_containers,
+            allow_os_temp=allow_os_temp, base_cwd=base_cwd,
         )
         if s_val is not None:
             const_env[name] = s_val
@@ -2706,6 +2784,7 @@ def _scan_inline_python_code(
     *,
     tree: Optional[ast.AST] = None,
     allow_dynamic_unresolved: bool = False,
+    prebound_containers: Optional[Dict[str, ast.AST]] = None,
 ) -> Optional[Tuple[str, str, str]]:
     """轻量确定性内联 Python 检查：放行纯只读单行脚本，精准阻断字面量越界/UNC/硬锁目录，对不透明动态写脚本请求确认。"""
     if depth > MAX_WRAPPER_DEPTH:
@@ -2779,7 +2858,7 @@ def _scan_inline_python_code(
         return None
 
     const_env, aliases, static_containers, has_star_import = _collect_top_level_const_env(
-        parsed, allow_os_temp=allow_os_temp, base_cwd=base_cwd
+        parsed, allow_os_temp=allow_os_temp, base_cwd=base_cwd, prebound_containers=prebound_containers,
     )
     if has_star_import and not allow_dynamic_unresolved:
         return "内联 Python 含通配星号导入 (from ... import *) 无法静态核验", "<DYNAMIC_UNRESOLVED>", _compact_snippet(used_src)
@@ -2837,8 +2916,8 @@ def _scan_inline_python_code(
                 return None
             return f"{label} [动态解包参数需确认]", "<DYNAMIC_UNRESOLVED>", snippet
         cands = _eval_static_str_candidates(
-            expr, const_env, aliases=aliases, allow_os_temp=allow_os_temp,
-            base_cwd=cur_cwds[0], shadowed=shadowed,
+            expr, const_env, aliases=aliases, static_containers=static_containers,
+            allow_os_temp=allow_os_temp, base_cwd=cur_cwds[0], shadowed=shadowed,
         )
         if not cands:
             if allow_dynamic_unresolved:
@@ -3434,6 +3513,24 @@ def _coerce_workflow_arg_dict(
     return None
 
 
+def _workflow_args_to_ast_dict(workflow_args: Optional[Dict[str, Any]]) -> Optional[ast.Dict]:
+    if workflow_args is None:
+        return ast.Dict(keys=[], values=[])
+    if not isinstance(workflow_args, dict):
+        return None
+    keys: List[Optional[ast.expr]] = []
+    vals: List[ast.expr] = []
+    for k, v in workflow_args.items():
+        if not isinstance(k, str):
+            return None
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            keys.append(ast.Constant(value=k))
+            vals.append(ast.Constant(value=v))
+        else:
+            return None
+    return ast.Dict(keys=keys, values=vals)
+
+
 def _scan_workflow_python_code(
     py_code: str,
     base_cwd: Optional[str],
@@ -3441,14 +3538,19 @@ def _scan_workflow_python_code(
     allowed_resolved_keys: List[str],
     allow_os_temp: bool,
     depth: int = 0,
+    *,
+    workflow_args: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[str, str, str]]:
     """审查 run_workflow 动态工作流脚本中的直接 Python 越界写入及 call_tool / agent 越界调用。"""
     try:
         tree = ast.parse(py_code)
     except (SyntaxError, ValueError, RecursionError):
         return "动态工作流脚本语法错误，无法静态核验", "<INVALID_WORKFLOW>", _compact_snippet(py_code)
+    wf_args_ast = _workflow_args_to_ast_dict(workflow_args)
+    prebound = {"args": wf_args_ast} if wf_args_ast is not None else None
     direct_hit = _scan_inline_python_code(
-        py_code, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth, tree=tree,
+        py_code, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth,
+        tree=tree, prebound_containers=prebound,
     )
     if direct_hit:
         return direct_hit
@@ -3456,7 +3558,7 @@ def _scan_workflow_python_code(
         return None
 
     const_env, aliases, static_containers, wf_star = _collect_top_level_const_env(
-        tree, allow_os_temp=allow_os_temp, base_cwd=base_cwd
+        tree, allow_os_temp=allow_os_temp, base_cwd=base_cwd, prebound_containers=prebound,
     )
     if wf_star:
         return "动态工作流含通配星号导入无法静态核验", "<DYNAMIC_UNRESOLVED>", _compact_snippet(py_code)
@@ -3572,7 +3674,14 @@ def _scan_workflow_python_code(
                     if rc not in eff_wf_cwds:
                         eff_wf_cwds.append(rc)
             if tname in ("run_command", "manage_task"):
-                keys = ("Input", "input") if tname == "manage_task" else ("CommandLine", "command_line", "command")
+                if tname == "manage_task":
+                    act_val = str(next((fields[k] for k in ("Action", "action") if k in fields), "") or "").strip().lower()
+                    has_inp_key = any(k in fields for k in ("Input", "input"))
+                    if act_val != "send_input" and not has_inp_key:
+                        continue
+                    keys = ("Input", "input")
+                else:
+                    keys = ("CommandLine", "command_line", "command")
                 cmd_val = next((fields[k] for k in keys if k in fields), None)
                 if not isinstance(cmd_val, str) or cmd_val == _UNCLOSED_INLINE_PY_SENTINEL:
                     return f"动态工作流 {tname} 命令无法静态确定", "<DYNAMIC_UNRESOLVED>", snippet
@@ -3683,10 +3792,18 @@ def _detect_workflow_external_mutation(
         raw_wf_cwd, payload_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp
     ):
         return "在项目目录外指定动态工作流运行目录 (run_workflow Cwd)", raw_wf_cwd, f"Cwd={raw_wf_cwd}"
+    has_wf_args = "Args" in args or "args" in args
+    raw_wf_args = args.get("Args") if "Args" in args else args.get("args")
+    if has_wf_args and raw_wf_args is not None and not isinstance(raw_wf_args, dict):
+        return "动态工作流 Args 参数无法静态核验 (run_workflow Args)", "<DYNAMIC_UNRESOLVED>", "Args"
+    wf_args_dict: Optional[Dict[str, Any]] = raw_wf_args if isinstance(raw_wf_args, dict) else {}
 
     script_src = str(args.get("Script") or args.get("script") or "")
     if script_src.strip():
-        hit = _scan_workflow_python_code(script_src, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth)
+        hit = _scan_workflow_python_code(
+            script_src, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth,
+            workflow_args=wf_args_dict,
+        )
         if hit:
             return hit
 
@@ -3715,7 +3832,8 @@ def _detect_workflow_external_mutation(
                 if resolved_sp.stat().st_size <= MAX_WORKFLOW_SCRIPT_BYTES:
                     file_src = resolved_sp.read_text(encoding="utf-8-sig")
                     sp_hit = _scan_workflow_python_code(
-                        file_src, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth
+                        file_src, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp, depth,
+                        workflow_args=wf_args_dict,
                     )
                     if sp_hit:
                         return sp_hit
@@ -5577,6 +5695,57 @@ def _is_explicit_native_command_turn(payload: Dict[str, Any]) -> bool:
     return bool(latest_user and _NATIVE_EXPLICIT_SLASH_RE.match(latest_user.strip()))
 
 
+_VERIFIED_TEAMWORK_SLASH_RE = re.compile(r"^\s*(?:@\[[^\]]+\]\s*)*/teamwork(?:\s|$)", re.I)
+
+
+def _extract_agy_user_input_str(entry: Dict[str, Any]) -> str:
+    for key in ("content", "text"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    ui = entry.get("user_input")
+    if isinstance(ui, str) and ui.strip():
+        return ui
+    if isinstance(ui, dict) and isinstance(ui.get("items"), list):
+        parts = [
+            str(it.get("text") or "")
+            for it in ui["items"]
+            if isinstance(it, dict) and str(it.get("text") or "").strip()
+        ]
+        if parts:
+            return "\n".join(parts)
+    return ""
+
+
+def _has_verified_human_teamwork_command(payload: Dict[str, Any]) -> bool:
+    """严格双源鉴权：仅当当前并非派生子代理且磁盘真实 transcript.jsonl 中含人类 USER_INPUT /teamwork 指令时返回 True。"""
+    if payload.get("_client") in ("codex", "claude") or _is_native_child_subagent_session(payload):
+        return False
+    path = _dispatch_transcript(payload)
+    if path is None or not path.is_file() or is_reparse_or_link(path):
+        return False
+    try:
+        with path.open("rb") as source:
+            for line in source:
+                try:
+                    entry = json.loads(user_words.decode_jsonl_line(line))
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                typ = entry.get("type")
+                raw_ut = user_words.transcript_user_text(entry, path)
+                if not raw_ut and (typ == "USER_INPUT" or entry.get("source") == "USER_EXPLICIT"):
+                    raw_ut = _extract_agy_user_input_str(entry)
+                if raw_ut:
+                    cleaned = user_words.clean_user_content(raw_ut)
+                    if cleaned and _VERIFIED_TEAMWORK_SLASH_RE.match(cleaned.strip()):
+                        return True
+    except OSError:
+        return False
+    return False
+
+
 def _is_native_child_subagent_session(payload: Dict[str, Any]) -> bool:
     """识别 Antigravity 原生派生子代理会话（轨迹首步为 SYSTEM_MESSAGE 且全轨迹无显式 USER_INPUT），防止嵌套派工门禁级联。"""
     if payload.get("_client") in ("codex", "claude"):
@@ -6250,11 +6419,12 @@ def _boundary_lease_scope_key(
         if not base_exp:
             return None
         cand = Path(base_exp) / cand
-    parent_dir = cand.parent
     try:
-        if not parent_dir.is_dir() or is_reparse_or_link(parent_dir):
+        cand_is_existing_dir = os.path.lexists(cand) and not is_reparse_or_link(cand) and cand.is_dir()
+        scope_dir = cand if cand_is_existing_dir else cand.parent
+        if not scope_dir.is_dir() or is_reparse_or_link(scope_dir):
             return None
-        resolved_parent = parent_dir.resolve()
+        resolved_parent = scope_dir.resolve()
         candidate_keys = (
             _normalize_cross_env_lexical(str(cand), from_shell=False),
             _normalize_cross_env_lexical(str(cand.resolve()), from_shell=False),
@@ -6281,6 +6451,9 @@ def _boundary_lease_scope_key(
         if hn
     }
     for home_norm in home_norms:
+        # 禁止对 ~/teamwork_projects 顶层容器目录整体发租约，要求至少精确到单项目子目录防兄弟项目串租
+        if norm_parent == f"{home_norm.rstrip('/')}/teamwork_projects":
+            return None
         # 精准锁定 user-guard 插件与核心全局配置，对 sidecars/ 与其他自建插件目录开放同会话租约以支持 /automation 与 /plugin
         for cfg_sub in (".gemini/config/plugins/user-guard", ".codex", ".claude", ".dsh", ".ssh", ".gnupg"):
             if _is_under_norm_key(norm_parent, f"{home_norm.rstrip('/')}/{cfg_sub}"):

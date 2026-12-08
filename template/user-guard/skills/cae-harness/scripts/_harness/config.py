@@ -53,7 +53,11 @@ IGNORED_DIRS = {'.git', '.hg', '.svn', '__pycache__', '.pytest_cache', 'node_mod
 
 EXIT_CODES = {'ok': 0, 'failed': 1, 'scope_violation': 1, 'verification_failed': 2,
               'verify_dirty_worktree': 2, 'partial': 3, 'invalid_output': 4,
-              'quota_exhausted': 5, 'timeout': 124, 'cancelled': 130}
+              'quota_exhausted': 5, 'timeout': 124, 'cancelled': 130,
+              'clean_room_violation': 1, 'plane_incompatible': 1, 'same_client_headless_nested_blocked': 1,
+              'verify_cmd_hardcoded_host_path': 1, 'over_input_budget_requires_sharding': 1,
+              'uninitialized_git_submodule': 1, 'submodule_in_write_scope_unsupported': 1,
+              'preflight_smoke_failed': 2, 'retry_baseline_drifted': 1}
 
 
 QUOTA_ERROR_RE = re.compile(
@@ -73,6 +77,11 @@ TIER_CHOICES = ('auto', 'ultra', 'max', 'xhigh', 'high', 'medium', 'low')
 
 
 ISOLATION_CHOICES = ('full', 'no_skills', 'hooks_only', 'clean_room')
+
+
+PLANE_CHOICES = ('auto', 'native', 'headless')
+CONTEXT_MODE_CHOICES = ('shared', 'clean_room')
+WORKTREE_MODE_CHOICES = ('auto', 'isolated', 'in_place', 'none')
 
 
 _DEFAULT_CATALOG_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
@@ -148,6 +157,71 @@ TASK_OUTCOME_SCHEMA = {
     'type': 'object', 'additionalProperties': False, 'required': ['result'],
     'properties': {'result': {'anyOf': [TASK_JSON_SCHEMA, BLOCKED_JSON_SCHEMA]}},
 }
+
+PAPER_COMPACT_CATEGORY_ENUM = [
+    'equation_mismatch',
+    'premise_gap',
+    'conservation_or_order_claim',
+    'data_or_figure_mismatch',
+    'notation_inconsistency',
+    'citation_or_scope_overclaim',
+    'other_technical_defect',
+]
+
+PAPER_COMPACT_AUDIT_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'summary': {'type': 'string', 'maxLength': 240},
+        'read_files': {'type': 'array', 'items': {'type': 'string'}},
+        'unread_files': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'file': {'type': 'string'},
+                    'reason': {'type': 'string', 'maxLength': 160},
+                },
+                'required': ['file', 'reason'],
+                'additionalProperties': False,
+            },
+        },
+        'findings': {
+            'type': 'array',
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'file': {'type': 'string'},
+                    'line_start': {'type': 'integer', 'minimum': 1},
+                    'line_end': {'type': 'integer', 'minimum': 1},
+                    'severity': {'type': 'string', 'enum': ['critical', 'high', 'medium', 'low']},
+                    'category': {'type': 'string', 'enum': list(PAPER_COMPACT_CATEGORY_ENUM)},
+                    'description': {'type': 'string', 'maxLength': 160},
+                    'evidence': {'type': 'string', 'maxLength': 200},
+                },
+                'required': ['file', 'line_start', 'line_end', 'severity', 'category', 'description', 'evidence'],
+                'additionalProperties': False,
+            },
+        },
+    },
+    'required': ['summary', 'findings', 'read_files', 'unread_files'],
+    'additionalProperties': False,
+}
+
+PAPER_COMPACT_TASK_SCHEMA = PAPER_COMPACT_AUDIT_SCHEMA
+
+PAPER_COMPACT_TASK_OUTCOME_SCHEMA = {
+    'type': 'object',
+    'additionalProperties': False,
+    'required': ['result'],
+    'properties': {'result': {'anyOf': [PAPER_COMPACT_TASK_SCHEMA, BLOCKED_JSON_SCHEMA]}},
+}
+
+PAPER_COMPACT_PROMPT_DIRECTIVE = (
+    '\n[论文防文风污染紧凑回执契约] 本轮为严格结构化挑刺盲审：'
+    'summary 不得超过 240 字，每条 finding.description 不得超过 160 字（仅客观指出数学、物理、逻辑或数据断层），'
+    'finding.evidence 不得超过 200 字（仅摘录原文公式或精确行段证据），'
+    '严禁在任何字段输出润色改写段落或代写正文散文。'
+)
 
 
 _CANCELLED = threading.Event()
@@ -1542,6 +1616,12 @@ def choose_engine(backends, caller, explicit='', prompt_text='', user_prompt='',
                 ready = caller_backend
         name = ready or allowed[0]
         explicit = name + ':default'
+    if isolation and not _isolation_supports_backend(name, isolation):
+        iso_norm = str(isolation).strip().lower()
+        raise HarnessError(
+            f'隔离模式 {iso_norm} 不支持后端 {name}',
+            'clean_room_violation' if iso_norm == 'clean_room' else 'failed',
+        )
     _require_subscription(name, _engine_parts(explicit)[1])
     if not backends.get(name, {}).get('available'):
         raise HarnessError(f'未发现所选后端 {name}，请配置对应运行环境')
