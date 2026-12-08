@@ -6,7 +6,7 @@
 
 [全局规则模板](template/user-guard/rules/AGENTS.md) 以显式 `<!-- user-guard:managed:start/end -->` 双模围栏包裹，经 `@client` 条件块闭合校验后按端裁剪分发以保持高信噪比精简篇幅。云端规则与子代理模板同源存放于 `template/cloud-gemini/`。四项核心技能职责如下：
 
-- [cae-axioms 技能](template/user-guard/skills/cae-axioms/SKILL.md)：核心冻结资产（`0 -> 1 -> (2M | 2E) -> 3` 单向分册、九份零 Mathlib 纯核 Lean 4 标准骨架与签名哈希锁、`axiom_kernel.py` 带类型相继式核验与有限模型独立求值、兼容 `axiom_gate.py` 双档状态机及 `packet_replay` 净室复演）。
+- [cae-axioms 技能](template/user-guard/skills/cae-axioms/SKILL.md)：核心冻结资产（`0 -> 1 -> (2M | 2E) -> 3` 单向分册、Lean 4 的四份兼容骨架、四份相继式签名模块及一个审计驱动，均无需 Mathlib，并保留签名哈希锁、`axiom_kernel.py` 带类型相继式核验与有限模型独立求值、兼容 `axiom_gate.py` 双档状态机及 `packet_replay` 净室复演）。
 - [cae-harness 技能](template/user-guard/skills/cae-harness/SKILL.md)：第一层提供跨四端通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`（含论文科学数值与定理守恒门禁）、`read-plan`（支持导出 `sharded` 与 `heterogeneous-boost` 容错工作流）、`cross-check`、`reconcile` 与 `cloud_handoff_guard.py`。第二层提供真包化 `_harness/` 弹性无头调度，涵盖失败关闭净室隔离、流式进展滑动续租、实时 `board/` 新鲜继任收口、超阈值自动微片化与检查点、双围栏副产物分级、子模块与冒烟预检、草稿补丁抢救、零漂移补跑及独立 `<run_id>_bill.md` 账单。
 - [cae-writing 技能](template/user-guard/skills/cae-writing/SKILL.md)：提供“科学立意漏斗提纲 → 完整前提事实卡 → 干净上下文整篇执笔”三工件审写物理隔离流程、六体裁正向结构参考，以及紧凑禁代写净室盲读与回源事实守恒双轨核验，不注册常驻钩子。
 - [fleet-evolve 技能](template/user-guard/skills/fleet-evolve/SKILL.md)：仅留本仓库与云端巡检使用，不向业务课题客户端分发（云端导出时另从 `template/cloud-gemini/` 派生第五项研究档案技能 `cfd-sciml-research-dossier`）。

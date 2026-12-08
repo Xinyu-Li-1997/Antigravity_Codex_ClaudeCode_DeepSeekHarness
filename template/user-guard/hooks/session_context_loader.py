@@ -106,7 +106,7 @@ def _default_compaction_state(conversation_id: str) -> Dict[str, Any]:
         "lastInjectedCheckpointStep": -1,
         "priorInjectedCheckpointStep": -1,
         "lastArchivedCheckpointStep": -1,
-        "explicitResumeInjected": False,
+        "lastExplicitResume": [],
         "archiveComplete": False,
         "archiveCoverage": {},
         "lastExplicitCompact": [],
@@ -155,7 +155,7 @@ def _load_compaction_state(state_file: Path, conversation_id: str) -> Dict[str, 
             if int(data.get("telemetryVersion", 1)) < default["telemetryVersion"]:
                 for key in default.keys() - {
                     "lastInjectedCheckpointStep", "priorInjectedCheckpointStep",
-                    "lastArchivedCheckpointStep", "explicitResumeInjected", "initialAnchorsInjected",
+                    "lastArchivedCheckpointStep", "lastExplicitResume", "initialAnchorsInjected",
                 }:
                     merged[key] = default[key]
             for key in ("scannedTranscriptIdentity", "scannedTranscriptAnchor", "scannedTranscriptMtimeNs",
@@ -2457,7 +2457,7 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
         trigger_reason = f"CHECKPOINT step #{latest_cp}"
     elif explicit_source in ("compact", "compaction") and state.get("lastExplicitCompact") != signatures[0]:
         trigger_reason = f"explicit {explicit_source}"
-    elif explicit_source == "resume" and not state.get("explicitResumeInjected", False):
+    elif explicit_source == "resume" and state.get("lastExplicitResume") != signatures[0]:
         trigger_reason = "explicit resume"
     elif pending and _should_retry_pending_archive(pending, signatures, int(agy_policy["archive_retry_interval_sec"])):
         trigger_reason = "原话归档缺口复核"
@@ -2704,10 +2704,12 @@ def _handle_context_locked(conversation_id: str, event_name: str, explicit_sourc
             state["priorInjectedCheckpointStep"] = -1
         if archive_updated_or_current and not issues and not agy_session_mismatch and latest_cp > int(state.get("lastArchivedCheckpointStep", -1)):
             state["lastArchivedCheckpointStep"] = latest_cp
-        if explicit_source == "resume" and update_notice and not agy_session_mismatch:
-            state["explicitResumeInjected"] = True
-        if explicit_source in ("compact", "compaction") and archive_updated_or_current and not issues and not agy_session_mismatch:
-            state["lastExplicitCompact"] = signatures[0]
+        # 显式恢复按稳定轨迹快照去重。已披露的缺口仍由 pendingArchive 跟踪修复。
+        if update_notice and signatures_stable and not agy_session_mismatch:
+            if explicit_source == "resume":
+                state["lastExplicitResume"] = signatures[0]
+            elif explicit_source in ("compact", "compaction"):
+                state["lastExplicitCompact"] = signatures[0]
         state_changed = True
         if update_notice and not agy_session_mismatch:
             assistant_window = archive.get("assistant_window")

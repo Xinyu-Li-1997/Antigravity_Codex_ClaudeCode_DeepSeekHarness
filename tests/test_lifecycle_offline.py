@@ -243,6 +243,64 @@ class TestLifecycleCompactionEngine(unittest.TestCase):
         self.assertIn("出最终验收报告", msg2)
         self.assertIn("再跑一下收敛阶", msg2)
 
+    def test_explicit_recovery_refreshes_stale_snapshot_once_and_discloses_unverified_choices(self) -> None:
+        for source in ("resume", "compact"):
+            with self.subTest(source=source):
+                cid = f"recovery-{source}"
+                tp = self.tmp_root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                archive = self.plugin_data / "state" / f"{cid}_user_words.md"
+                payload = {"conversationId": cid, "transcriptPath": str(tp)}
+                explicit = {**payload, "source": source}
+
+                for step, body in enumerate(("沿现役数据批次核对。", "保留原始边界条件。", "先核对原始表。")):
+                    _append_jsonl(tp, {"type": "USER_INPUT", "step_index": step, "content": body})
+                _append_jsonl(tp, {"type": "USER_INPUT", "step_index": 3,
+                                   "content": "Comments on artifact URI: file:///example/plan.md\n\n"
+                                              "The user has approved this document.\n\n<USER_REQUEST>\n</USER_REQUEST>"})
+                _append_jsonl(tp, {"type": "PLANNER_RESPONSE", "step_index": 4,
+                                   "tool_calls": [{"name": "ask_question"}]})
+                _append_jsonl(tp, {"type": "GENERIC", "step_index": 5, "content": "A1: 未关联选项内容"})
+                self.assertEqual(session_context_loader.handle_session_start(
+                    {**payload, "source": "startup"})["injectSteps"], [])
+                self.assertFalse(archive.exists())
+                first = session_context_loader.handle_session_start(explicit)["injectSteps"]
+                self.assertEqual(len(first), 1)
+                first_text = first[0]["systemMessage"]["systemMessage"]
+                self.assertIn("The user has approved this document.", first_text)
+                self.assertIn("选项回答来源未核实", first_text)
+                self.assertNotIn("未关联选项内容", first_text)
+                old_snapshot = archive.read_bytes()
+                self.assertIn("**累计指令轮数**: 4", old_snapshot.decode("utf-8"))
+                self.assertEqual(session_context_loader.handle_pre_invocation(explicit)["injectSteps"], [])
+
+                _append_jsonl(tp, {"type": "USER_INPUT", "step_index": 6, "content": "以新边界条件为准。"})
+                _append_jsonl(tp, {"type": "USER_INPUT", "step_index": 7, "content": "沿新裁定继续验算。"})
+                self.assertEqual(session_context_loader.handle_pre_invocation(payload)["injectSteps"], [])
+                self.assertEqual(archive.read_bytes(), old_snapshot)
+                recovered = session_context_loader.handle_session_start(explicit)["injectSteps"]
+                self.assertEqual(len(recovered), 1)
+                context = recovered[0]["systemMessage"]["systemMessage"]
+                saved = archive.read_text(encoding="utf-8")
+                self.assertIn("**累计指令轮数**: 6", saved)
+                for body in (context, saved):
+                    for late_turn in ("以新边界条件为准。", "沿新裁定继续验算。"):
+                        self.assertEqual(body.count(late_turn), 1)
+                    self.assertIn("The user has approved this document.", body)
+                    self.assertIn("选项回答来源未核实", body)
+                    self.assertNotIn("未关联选项内容", body)
+                self.assertEqual(session_context_loader.handle_pre_invocation(explicit)["injectSteps"], [])
+
+                _append_jsonl(tp, {"type": "PLANNER_RESPONSE", "step_index": 8,
+                                   "tool_calls": [{"name": "ask_question", "id": "batch-choice",
+                                                   "args": {"questions": [{"question": "如何处理数据？"}]}}]})
+                _append_jsonl(tp, {"type": "GENERIC", "step_index": 9, "tool_call_id": "batch-choice",
+                                   "content": "A1: 保留原始数据"})
+                final = session_context_loader.handle_session_start(explicit)["injectSteps"]
+                self.assertEqual(len(final), 1)
+                for body in (final[0]["systemMessage"]["systemMessage"], archive.read_text(encoding="utf-8")):
+                    self.assertEqual(body.count("A1: 保留原始数据"), 1)
+                    self.assertNotIn("未关联选项内容", body)
+
     def test_03_nested_tags_truncated_full_lookup_and_ask_question(self) -> None:
         """验证嵌套 </USER_REQUEST> 不截断、O(N+M) 截断补全及 ask_question 选项回答提取"""
         log_dir = self.tmp_root / "logs_parse"

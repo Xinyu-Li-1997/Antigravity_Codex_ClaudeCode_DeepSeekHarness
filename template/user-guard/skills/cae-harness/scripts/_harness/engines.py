@@ -2832,6 +2832,23 @@ def _citation_audit(result, root, reads, inlined, stage_dir=None, *, ref_files=N
     return audit
 
 
+def _validate_relay_file_coverage(result, target_dir, verified_files, planned_files):
+    """核对继任审查的覆盖声明，只使用前序回合实际交给继任的证据。"""
+    root = Path(target_dir).absolute()
+
+    def file_key(path):
+        # 相对名与本机绝对名按路径比较，避免访问回执自行声明的目录。
+        return root / path.strip().replace('\\', '/')
+
+    verified = {file_key(p) for p in verified_files}
+    planned = {file_key(p) for p in planned_files}
+    read = {file_key(p) for p in result['read_files']}
+    unread = {file_key(item['file']) for item in result['unread_files']}
+    cited = {file_key(item['file']) for item in result['findings']}
+    if read - verified or planned - read - unread or read & unread or cited - read:
+        raise OutputParseError('继任回执的已读、未读或引用文件与前序读取证据不一致')
+
+
 def _normalize_isolation(raw_isolation='', *, clean_room=False):
     raw = str(raw_isolation or '').strip().lower()
     if raw and raw not in ISOLATION_CHOICES:
@@ -4198,6 +4215,10 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                         True, relay_prompt, successor_relay_budget_sec, None,
                         wrapup=True, successor_relay=True,
                     )
+                    if stage_dir is not None:
+                        relayed = _rewrite_staged_paths(relayed, stage_dir)
+                    if schema in (AUDIT_JSON_SCHEMA, PAPER_COMPACT_AUDIT_SCHEMA):
+                        _validate_relay_file_coverage(relayed, target_dir, verified_files, planned_rel)
                 except HarnessError as relay_exc:
                     if relay_exc.status in ('cancelled', 'quota_exhausted'):
                         relay_exc.details['primary_status'] = primary_exc.status
@@ -4327,7 +4348,8 @@ def invoke_engine(spec, target_dir, prompt, backends, schema, readonly=True, tim
                 else:
                     raise
             if stage_dir is not None:
-                parsed = _rewrite_staged_paths(parsed, stage_dir)
+                if not receipt.get('successor_relay_used'):
+                    parsed = _rewrite_staged_paths(parsed, stage_dir)
                 if stage_before is not None:
                     staged_rep = _safe_changes_report(
                         stage_before, stage_dir, [], readonly, ignore_patterns=stage_ignore_patterns,

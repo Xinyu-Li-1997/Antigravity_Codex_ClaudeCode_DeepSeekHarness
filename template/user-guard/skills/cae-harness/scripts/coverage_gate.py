@@ -600,7 +600,9 @@ def evaluate_coverage(
             except ValueError as exc:
                 add_violation("invalid_lineage_manifest", manifest_rel, f"血缘清单 JSON 解析失败: {exc}")
                 manifest_doc = {}
-            if isinstance(manifest_doc, dict):
+            if not isinstance(manifest_doc, dict):
+                add_violation("invalid_lineage_manifest", manifest_rel, "血缘清单根节点必须是 JSON 对象")
+            else:
                 recorded_batch = str(manifest_doc.get("batch_id") or "").strip()
                 if active_batch_id and recorded_batch != active_batch_id:
                     add_violation(

@@ -1103,6 +1103,111 @@ class ResilientTriadAndCleanRoomWrapupTests(_V51BaseTestCase):
             self.assertTrue(smoke_out['passed'])
             self.assertFalse((wt.iso_root / 'build' / 'ro_parent' / 'obj.bin').exists())
 
+    def test_codex_clean_room_successor_uses_verified_reads_after_wrapup_timeout(self):
+        workspace = self.root / 'codex-relay'
+        workspace.mkdir()
+        (workspace / 'solver.py').write_text('flux = 0.5\n', encoding='utf-8')
+        (workspace / 'mesh.py').write_text('cells = 16\n', encoding='utf-8')
+        task = '核对离散通量系数，列出尚未核实的文件。'
+        finding = 'solver.py:1 的通量系数为 0.5。'
+        thread_id = 'codex-primary-test-thread'
+        result = {
+            'summary': finding,
+            'findings': [{'file': 'solver.py', 'line_start': 1, 'line_end': 1, 'severity': 'low',
+                          'category': 'flux', 'description': finding, 'evidence': 'solver.py:1 flux = 0.5'}],
+            'read_files': ['solver.py'],
+            'unread_files': [{'file': 'mesh.py', 'reason': 'not_reached_before_relay'}],
+        }
+        outputs = []
+        homes = []
+
+        reported_result = result
+
+        def run_codex(command, cwd, input_text, timeout_sec, *, env, on_line, **kwargs):
+            home = Path(env['CODEX_HOME'])
+            output = Path(command[command.index('-o') + 1])
+            homes.append(home)
+            outputs.append(output)
+            self.assertEqual(command[command.index('-s') + 1], 'read-only')
+            self.assertEqual(json.loads(Path(command[command.index('--output-schema') + 1]).read_text(
+                encoding='utf-8')), CONFIG.AUDIT_JSON_SCHEMA)
+            if len(outputs) == 1:
+                self.assertNotIn('resume', command)
+                self.assertNotIn('--ephemeral', command)
+                self.assertIn(task, input_text)
+                started = json.dumps({'type': 'thread.started', 'thread_id': thread_id})
+                progress = json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': finding}})
+                on_line('stdout', started)
+                on_line('stdout', progress)
+                # 文件读取证据仅保存在 CLI 日志。一次读取成功，一次失败。
+                trace = home / 'sessions' / f'rollout-{thread_id}.jsonl'
+                trace.parent.mkdir(parents=True, exist_ok=True)
+                rows = [{'type': 'session_meta', 'payload': {'id': thread_id}}]
+                for name, code in [('solver.py', 0), ('mesh.py', 1)]:
+                    rows.append({'type': 'item.completed', 'item': {
+                        'type': 'command_execution', 'command': f'cat {name}', 'exit_code': code}})
+                trace.write_text('\n'.join(map(json.dumps, rows)) + '\n', encoding='utf-8')
+                raise CONFIG.HarnessError('主回合超时', 'timeout', process_started=True,
+                                          partial_stdout=f'{started}\n{progress}\n')
+            if len(outputs) == 2:
+                self.assertEqual(command[command.index('resume') + 1], thread_id)
+                self.assertNotIn('--ephemeral', command)
+                raise CONFIG.HarnessError('同会话催收超时', 'timeout', process_started=True)
+            self.assertEqual(len(outputs), 3)
+            self.assertIn('--ephemeral', command)
+            self.assertNotIn('resume', command)
+            self.assertNotIn(thread_id, command)
+            self.assertIn(task, input_text)
+            self.assertIn(finding, input_text)
+            # 继任回合在输出结果前已经拿到正确的两份清单。
+            file_lists = [json.loads(line.rsplit('：', 1)[1]) for line in input_text.splitlines()
+                          if line.startswith(('1. 已核实可读', '2. 未读完'))]
+            self.assertEqual(file_lists, [['solver.py'], ['mesh.py']])
+            output.write_text(json.dumps(reported_result), encoding='utf-8')
+            return subprocess.CompletedProcess(command, 0, '', '')
+
+        receipt = {}
+        self.enterContext(mock.patch.object(DISPATCH, '_prepare_execution', return_value=None))
+        self.enterContext(mock.patch.object(ENGINES, 'run_process', side_effect=run_codex))
+        backends = self.four_backends()
+
+        def invoke():
+            return ENGINES.invoke_engine(
+                'codex:gpt-6.2-astra', workspace, task, backends, CONFIG.AUDIT_JSON_SCHEMA,
+                readonly=True, timeout_sec=150, stage_files=['solver.py', 'mesh.py'], inline_readonly=False,
+                clean_room=True, plan_dir=str(self.plan_dir), receipt=receipt,
+            )
+        self.assertEqual(invoke(), result)
+        self.assertEqual(receipt['delivery_mode'], 'successor_relay')
+        audit = receipt['citation_audit']
+        self.assertEqual(audit['actual_files_read'], ['solver.py'])
+        for field in ('inlined_files', 'missing_files', 'out_of_range_lines', 'unopened_cited_files'):
+            self.assertEqual(audit[field], [], field)
+        self.assertFalse(receipt['resumable'])
+        self.assertFalse(receipt['persist_session'])
+        self.assertEqual(len(set(homes)), 1)
+        self.assertEqual(len(set(outputs)), 3)
+        self.assertFalse(homes[0].exists())
+        self.assertTrue(all(not output.parent.exists() for output in outputs))
+        self.assertFalse((self.plan_dir / 'headless_sessions').exists())
+
+        for bad_coverage in [
+            {'read_files': ['solver.py', 'mesh.py'], 'unread_files': []},
+            {'read_files': ['solver.py'], 'unread_files': []},
+            {'unread_files': [*result['unread_files'], {'file': 'solver.py', 'reason': 'unreviewed'}]},
+            {'findings': [{**result['findings'][0], 'file': 'mesh.py'}]},
+        ]:
+            with self.subTest(bad_coverage=bad_coverage):
+                outputs.clear()
+                homes.clear()
+                reported_result = {**result, **bad_coverage}
+                with self.assertRaises(CONFIG.HarnessError) as caught:
+                    invoke()
+                self.assertEqual(caught.exception.details.get('successor_relay_status'), 'invalid_output')
+                self.assertNotIn('delivery_mode', receipt)
+                self.assertFalse(receipt['resumable'])
+                self.assertFalse(homes[0].exists())
+
     def test_realtime_board_and_fresh_successor_relay_for_claude_and_dsh(self):
         ws = self.root / 'relay-ws'
         ws.mkdir()
@@ -1901,6 +2006,84 @@ class PaperCompactSchemaDiffConservationAndFleetDualCoreTests(_V51BaseTestCase):
         ))
         self.assertEqual(rc_allow, 0, rep_allow)
         self.assertFalse(rep_allow['conservation_diff'][0]['theorems_conserved'])
+
+    def test_theorem_prose_quantifiers_follow_binders_and_order(self):
+        repo = self.root / 'quantified-paper'
+        repo.mkdir()
+        previous, current = repo / 'previous.tex', repo / 'paper.tex'
+        template = (
+            '\\begin{document}\n\\begin{theorem}\\label{thm:flux}\n'
+            '%s\n\\end{theorem}\n'
+            '\\begin{proof}The result follows by substitution.\\end{proof}\n\\end{document}\n'
+        )
+        def compare(before_doc, after_doc, *flags):
+            previous.write_text(before_doc, encoding='utf-8')
+            current.write_text(after_doc, encoding='utf-8')
+            cli = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS_DIR / 'cae_harness.py'),
+                 'check-grounding', '--target', str(current), '--root', str(repo),
+                 '--before', str(previous), '--strict', '--mode', 'paper', *flags],
+                capture_output=True, text=True, encoding='utf-8', timeout=30,
+            )
+            report = json.loads(cli.stdout)
+            return cli.returncode, report['conservation_diff'][0], report['findings']
+
+        for before, after, conserved in [
+            ('For every $x$, $P(x)$ holds.', 'There exists $x$ such that $P(x)$ holds.', False),
+            ('For all $x$, $P(x)$ holds.', 'For some $x$, $P(x)$ holds.', False),
+            ('任意 $x$ 均满足 $P(x)$。', '至少有一个 $x$ 满足 $P(x)$。', False),
+            ('对每个 $x$，$P(x)$ 成立。', '存在 $x$ 使 $P(x)$ 成立。', False),
+            ('There exists $x$ such that $P(x)$.', 'There does not exist $x$ such that $P(x)$.', False),
+            ('存在 $x$ 使 $P(x)$ 成立。', '不存在 $x$ 使 $P(x)$ 成立。', False),
+            ('对任意 $x$，$P(x)$ 成立。', '几乎处处 $x$ 满足 $P(x)$。', False),
+            ('For every $x$, $P(x)$ holds.', 'For almost every $x$, $P(x)$ holds.', False),
+            ('For every $x$, $P(x)$ holds.', 'Not for every $x$ does $P(x)$ hold.', False),
+            ('并非对任意 $x$，$P(x)$ 成立。', '不是所有 $x$ 都满足 $P(x)$。', True),
+            ('There exists a unique $x$ satisfying $P(x)$.', 'There exists $x$ satisfying $P(x)$.', False),
+            ('For every x there exists y such that $P(x,y)$.',
+             'For every y there exists x such that $P(x,y)$.', False),
+            ('For every $x$ there exists $y$ such that $P(x,y)$.',
+             'There exists $x$ such that for every $y$, $P(x,y)$.', False),
+            ('For all $x$, fix $y$ so that $P(x,y)$.',
+             'Fix $x$; for all $y$, $P(x,y)$ holds.', False),
+            ('For every $x$ there exists $y$ such that $P(x,y)$.',
+             'For all $x$, at least one $y$ satisfies $P(x,y)$.', True),
+            ('对于每一个 $x$，存在一个 $y$ 使 $P(x,y)$ 成立。',
+             '对任意 $x$，至少存在一个 $y$ 满足 $P(x,y)$。', True),
+            ('For every x the flux is bounded.', 'For all x the flux is bounded.', True),
+            ('There exists $x$ satisfying $P(x)$.', 'Some $x$ satisfies $P(x)$.', True),
+            ('There exists a $v$ satisfying $P(v)$.', 'There is a $v$ satisfying $P(v)$.', True),
+            ('We collect all terms in $E$ and explain the estimate in some detail.',
+             'Collecting the terms in $E$ gives the stated estimate.', True),
+            ('If $q>0$, then $P(q)$.', 'Whenever $q>0$, $P(q)$ holds.', True),
+            ('For every $x$, diameter is 12 mm.', 'For all $x$, diameter is 1.2 cm.', True),
+            (r'For all $x$,\hskip 2mm $x=x$.', r'For all $x$,\hskip 3mm $x=x$.', True),
+            (r'For all $x$,\hskip 2mm $L=12\,\mathrm{mm}$.',
+             r'For all $x$,\hskip 3mm $L=13\,\mathrm{mm}$.', False),
+            (r'For all $x$,\hskip 2mm $y=x*{2}$.',
+             r'For all $x$,\hskip 3mm $y=x*{3}$.', False),
+            (r'For every $x$, $L=12\,\mathrm{mm}$.', r'For all $x$, $L=1.2\,\mathrm{cm}$.', True),
+            (r'For every $x$, $L=12\,\mathrm{mm}$.', r'For all $x$, $L=1.3\,\mathrm{cm}$.', False),
+            (r'For every $x$, $L=12\,\mathrm{mm}$.', r'For all $x$, $L>1.2\,\mathrm{cm}$.', False),
+            (r'For every $x$, $L=12\,\mathrm{mm}$.', r'For some $x$, $L=1.2\,\mathrm{cm}$.', False),
+        ]:
+            with self.subTest(before=before, after=after):
+                rc, diff, findings = compare(template % before, template % after)
+                self.assertEqual(rc, 0 if conserved else 2, findings)
+                self.assertEqual(diff['theorems_conserved'], conserved, diff)
+                if not conserved:
+                    self.assertIn('theorem_conservation_drift', [f['category'] for f in findings])
+
+        claim = template % 'For every $x$, $P(x)$ holds.'
+        rc, diff, findings = compare(claim, claim.replace('For every', 'For some'), '--allow-diff-updates')
+        self.assertEqual(rc, 0, findings)
+        self.assertFalse(diff['theorems_conserved'])
+        self.assertEqual(diff['theorem_drifts'][0]['kind'], 'theorem_quantifier_changed')
+        revised_proof = claim.replace('The result follows by substitution.', 'For every $x$, substitute $x$.')
+        self.assertNotEqual(claim, revised_proof)
+        rc, diff, findings = compare(claim, revised_proof)
+        self.assertEqual(rc, 0, findings)
+        self.assertTrue(diff['theorems_conserved'])
 
     def test_fleet_state_governance_manifest_and_dual_core_axioms_static_gate(self):
         # 1) 核心清单包含根级开源治理文件，且真实冻结 cae-axioms 静态门禁子进程自检通过

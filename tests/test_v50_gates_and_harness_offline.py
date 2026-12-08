@@ -12,6 +12,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -58,6 +59,26 @@ def _make_png_bytes(width: int = 8, height: int = 8, *, blank: bool = False) -> 
 class CoverageGateOfflineTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='cov-v50-'))).resolve()
+
+    def test_lineage_manifest_root_must_be_an_object(self):
+        spec = {
+            'active_batch_id': 'current',
+            'cases': ['sod'], 'methods': ['dgsem'],
+            'cell_artifacts': ['{case}_{method}.csv'],
+        }
+        (self.root / 'sod_dgsem.csv').write_text('x,rho\n0,1\n', encoding='utf-8')
+        spec_file = self.root / 'spec.json'
+        spec_file.write_text(json.dumps(spec), encoding='utf-8')
+        for invalid_manifest in ([], None, 'current', 0, False):
+            with self.subTest(invalid_manifest=invalid_manifest):
+                (self.root / 'batch_lineage.json').write_text(json.dumps(invalid_manifest), encoding='utf-8')
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    rc = COVERAGE_GATE.main(['check', '--target', str(self.root), '--spec', str(spec_file)])
+                self.assertEqual(rc, 1)
+                report = json.loads(output.getvalue())
+                self.assertFalse(report['ok'])
+                self.assertIn('invalid_lineage_manifest', {v['category'] for v in report['violations']})
 
     def test_spec_lock_anti_blank_svg_png_nan_dedup_and_lineage(self):
         # 构造原始上游数据与 2x2 单元格产物 + 按算例聚合对比图
@@ -155,6 +176,67 @@ class CoverageGateOfflineTests(unittest.TestCase):
         cats = [v['category'] for v in rep_bad['violations']]
         self.assertEqual(cats.count('corrupt_or_empty_artifact'), 3, rep_bad['violations'])
         self.assertIn('duplicate_artifact_hash', cats)
+
+
+class ScientificNumberConservationTests(unittest.TestCase):
+    def test_physical_sizes_and_extended_precision_survive_normalization(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='paper-values-')))
+        before = folder / 'before.tex'
+        paper = folder / 'paper.tex'
+        cases = [
+            ('12 mm', '13 mm', False),
+            ('12mm', '13mm', False),
+            ('1.2 cm', '1.3 cm', False),
+            ('12 mm', '12 cm', False),
+            ('12 mm', '12', False),
+            ('12mm', '1.2cm', True),
+            ('12 mm', '0.012 m', True),
+            ('12~mm', r'$1.2\,\mathrm{cm}$', True),
+            ('$v=12$ mm', '$v=1.2$ cm', True),
+            (r'\(v=12\) mm', r'\(v=1.2\) cm', True),
+            (r'12~$\mathrm{mm}$', '1.2 cm', True),
+            (r'$1.2\,\mathrm{cm}$', r'$1.2\,\mathrm{mm}$', False),
+            ('12 mm/s', '12 cm/s', False),
+            ('12 mm/s', '12 mm', False),
+            (r'$12\,\mathrm{mm/s}$', r'$12\,\mathrm{cm/s}$', False),
+            ('12 mm/s', r'$12\,\mathrm{mm}/\mathrm{s}$', True),
+            ('12 mm²', '12 cm²', False),
+            ('12 m s^{-1}', '12 cm s^{-1}', False),
+            ('$12 m$', '$12 q$', True),
+            ('12 $m$', '12 $q$', True),
+            ('First 12 mm, second 2 cm.', 'First 12 cm, second 2 mm.', False),
+            ('1 in.', '2.54 cm.', True),
+            ('There were 12 in the sample.', 'The sample had 12.', True),
+            ('0.00123456789012345678901234567890123 m', '1.23456789012345678901234567890123 mm', True),
+            ('0.00123456789012345678901234567890123 m', '1.23456789012345678901234567890124 mm', False),
+            ('1.23456789012345678901234567890123', '1.23456789012345678901234567890124', False),
+            ('1.2345678901234567890123456789012300', '1.23456789012345678901234567890123', True),
+            (r'\vspace{12mm} 2.5', r'\vspace{4mm} 2.50', True),
+            (r'\vspace*{12mm} 2.5', r'\vspace*{4mm} 2.50', True),
+            (r'\begin{tabular}{c} 2 \\[12mm] 3 \end{tabular}',
+             r'\begin{tabular}{c} 2 \\[3mm] 3 \end{tabular}', True),
+            (r'\begin{tabular}{p{2cm}c} 1 & 2 \\ \end{tabular}',
+             r'\begin{tabular}{p{3cm}c} 1 & 2 \\ \end{tabular}', True),
+            (r'\resizebox{2cm}{3cm}{width 10mm}', r'\resizebox{3cm}{4cm}{width 10mm}', True),
+            (r'\resizebox{2cm}{3cm}{width 10mm}', r'\resizebox{2cm}{3cm}{width 11mm}', False),
+            ('\\vspace\n{12mm} width 2', '\\vspace\n{14mm} width 2', True),
+            ('\\resizebox% layout\n% comment\n{12cm}\n{4mm}{width 10mm}',
+             '\\resizebox% layout\n% comment\n{14cm}\n{7mm}{width 10mm}', True),
+            ('\\vspace\n\n{12mm}', '\\vspace\n\n{13mm}', False),
+            ('\\vspace{2mm}\n{width 12mm}', '\\vspace{3mm}\n{width 13mm}', False),
+        ]
+        for old, new, conserved in cases:
+            with self.subTest(old=old, new=new):
+                before.write_text(old, encoding='utf-8')
+                paper.write_text(new, encoding='utf-8')
+                proc = subprocess.run(
+                    [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS_DIR / 'cae_harness.py'),
+                     'check-grounding', '--target', str(paper), '--root', str(folder),
+                     '--before', str(before), '--strict'], capture_output=True, text=True, encoding='utf-8',
+                )
+                report = json.loads(proc.stdout)
+                self.assertEqual(report['conservation_diff'][0]['numbers_conserved'], conserved, report)
+                self.assertEqual(proc.returncode, 0 if conserved else 2, report)
 
 
 class ReleaseGateOfflineTests(unittest.TestCase):

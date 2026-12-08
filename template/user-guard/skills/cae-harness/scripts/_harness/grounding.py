@@ -7,7 +7,7 @@ from __future__ import annotations
 import bisect
 import collections
 import contextlib
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, MAX_EMAX, MIN_EMIN, localcontext
 import fnmatch
 from fractions import Fraction
 import json
@@ -1660,24 +1660,86 @@ _CONSERVATION_DEFAULT_THEOREM_ENVS = frozenset({
 _NEWTHEOREM_DECL_RE = re.compile(r'\\newtheorem\*?\s*\{\s*([A-Za-z][A-Za-z0-9_*]*)\s*\}')
 _TEX_STRIP_CMD_RE = re.compile(
     r'\\(?:label|ref|eqref|[Cc]ref|pageref|autoref|cite[A-Za-z*]*|includegraphics|usepackage|'
-    r'bibliographystyle|bibliography|hspace\*?|vspace\*?|setcounter|addtocounter|setlength|addtolength)\b'
+    r'bibliographystyle|bibliography|hspace\*?|vspace\*?|'
+    r'(?P<two_args>rule|resizebox\*?|setcounter|addtocounter|setlength|addtolength))(?![A-Za-z@])'
+    r'|\\begin[ \t\n]*\{[ \t\n]*(?P<layout_env>tabular\*?|tabularx|minipage)[ \t\n]*\}'
 )
 _TEX_LAYOUT_LEN_RE = re.compile(
-    r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*(?:true\s*)?'
-    r'(?:pt|bp|mm|cm|in|dd|cc|sp|em|ex|mu|\\(?:textwidth|linewidth|columnwidth|paperwidth|paperheight|baselineskip))\b'
+    r'(?P<layout>\\\\\*?[ \t\n]*\[[ \t\n]*|\\(?:hskip|vskip|kern)[ \t\n]*|'
+    r'\\(?:textwidth|linewidth|columnwidth|paperwidth|paperheight|baselineskip)[ \t\n]*=?[ \t\n]*)?'
+    r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)[ \t\n]*(?P<true>true[ \t\n]*)?'
+    r'(?P<unit>pt|bp|mm|cm|in|dd|cc|sp|em|ex|mu|\\(?:textwidth|linewidth|columnwidth|paperwidth|paperheight|baselineskip))\b'
 )
 _TEX_TABULAR_REPEAT_RE = re.compile(r'\*\{\s*\d+\s*\}')
+_LENGTH_UNITS = r'(?:mm|cm|in|m)'
+_LENGTH_TO_MM = {'mm': Decimal('1'), 'cm': Decimal('10'), 'm': Decimal('1000'), 'in': Decimal('25.4')}
+_UNIT_GAP = r'(?:[ \t\n~]|\\[,;: ])*'
+_UNIT_POWER = r'(?:\^\{[+-]?\d+\}|\^[+-]?\d+|[⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+)'
+_UNIT_ATOM = r'(?:\\(?:mathrm|text)\{[A-Za-zµ]+\}|[A-Za-zµ]+)'
+_UNIT_COMPOUND_PART = (
+    rf'(?:{_UNIT_GAP}{_UNIT_POWER}|{_UNIT_GAP}(?:[/·⋅*]|\\cdot\b|\\times\b){_UNIT_GAP}{_UNIT_ATOM}'
+    rf'|(?:[ \t~]|\\[,;: ])+{_UNIT_ATOM}{_UNIT_POWER})'
+)
+_LENGTH_SUFFIX_RE = re.compile(
+    rf'(?P<spacing>{_UNIT_GAP})(?:(?P<delimiter>\$\$?|\\[()\[\]]){_UNIT_GAP})?'
+    rf'(?:\\(?:mathrm|text)\{{(?P<upright>{_LENGTH_UNITS})(?P<compound>{_UNIT_COMPOUND_PART}*)\}}'
+    rf'|(?P<plain>{_LENGTH_UNITS})(?![A-Za-z0-9_]))'
+)
+_COMPOUND_UNIT_RE = re.compile(rf'{_UNIT_COMPOUND_PART}+')
 _SCI_CONSERVATION_NUM_RE = re.compile(
     r'(?<![A-Za-z0-9_\\])(?:'
     r'(?P<t_m>[+-]?(?:\d+\.\d+|\d+|\.\d+))\s*(?:\\times|\\cdot)\s*10\s*\^\s*(?:\{\s*(?P<t_e1>[+-]?\d+)\s*\}|(?P<t_e2>[+-]?\d))'
-    r'|(?P<sci>[+-]?(?:\d+\.\d+|\d+|\.\d+)[eE][+-]?\d+)\b'
-    r'|(?P<num>[+-]?(?:\d+\.\d+|\.\d+|\d+))(?![A-Za-z0-9_])'
+    rf'|(?:(?P<sci>[+-]?(?:\d+\.\d+|\d+|\.\d+)[eE][+-]?\d+)|(?P<num>[+-]?(?:\d+\.\d+|\.\d+|\d+)))'
+    rf'(?:(?![A-Za-z0-9_])|(?={_LENGTH_UNITS}(?![A-Za-z0-9_])))'
     r')'
 )
 _TEX_MATH_SPAN_RE = re.compile(
     r'(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\\)\$[^$]+?(?<!\\)\$|'
     r'\\begin\{(?:equation|align|gather|multline|eqnarray)\*?\}[\s\S]*?\\end\{(?:equation|align|gather|multline|eqnarray)\*?\})'
 )
+
+# 仅识别定理正文中的显式量词短语；不从一般叙述推断隐含前提。
+_THEOREM_QUANTIFIER_RE = re.compile(
+    r'(?P<not_exists>\bthere\s+(?:does\s+not\s+exist|(?:is|are|exists?)\s+no)\b|不存在)'
+    r'|(?P<not_all>\bnot\s+(?:for\s+)?(?:all|every|each|any)\b|(?:并非|不是)(?:对(?:于)?)?(?:所有|任意|任何|每一?个))'
+    r'|(?P<almost_all>\b(?:for\s+)?almost\s+(?:all|every|everywhere)\b|几乎(?:处处|所有|每一?个))'
+    r'|(?P<unique>\bthere\s+(?:exists?|is)\s+(?:a\s+unique|exactly\s+one)\b|存在(?:且仅存在|唯一)(?:一个)?)'
+    r'|(?P<forall>\bfor\s+(?:every|all|each|any)\b|(?:对(?:于)?\s*)?(?:每一?个|任意(?:一个)?|任何(?:一个)?|任一|所有))'
+    r'|(?P<exists>\b(?:there\s+exists?(?:\s+(?:some|at\s+least\s+one))?|'
+    r'there\s+(?:is|are)\s+(?:at\s+least\s+one|some|an?)|for\s+some|(?:for\s+)?at\s+least\s+one)\b'
+    r'|(?:至少(?:存在|有)?一[个种条组项]?|存在(?:至少)?(?:一[个种条组项])?))'
+    r'|(?P<bare>(?<![A-Za-z\\])(?:every|all|each|any|some)\b)', re.I,
+)
+_THEOREM_BINDER_RE = re.compile(r'\s*([a-zA-Zα-ωΑ-Ω](?:_[a-zA-Z0-9]+)?)(?![a-zA-Z0-9_])')
+
+
+def _theorem_text_signature(inner):
+    # split 保留数学片段。其序号区分量词绑定在不同公式之前的情况。
+    parts = _TEX_MATH_SPAN_RE.split(inner)
+    math_spans = [re.sub(r'\s+', '', s) for s in parts[1::2]]
+    quantifiers = []
+    for i in range(0, len(parts), 2):
+        prose = parts[i]
+
+        def replace(m):
+            kind = m.lastgroup
+            bound = _THEOREM_BINDER_RE.match(prose, m.end())
+            name = bound[1] if bound else ''
+            if kind == 'exists' and name.lower() == 'a':
+                tail = prose[bound.end():].strip()
+                if (not tail and i + 1 < len(parts)) or re.match(r'(?!(?:in|such|for|with)\b)[a-zA-Z]{2}', tail):
+                    name = ''  # there exists a vector / a $v$ 中的 a 是冠词
+            if kind == 'bare':
+                adjacent_math = i + 1 < len(parts) and not prose[m.end():].strip()
+                if not name and not adjacent_math:
+                    return m[0]
+                kind = 'exists' if m[0].lower() == 'some' else 'forall'
+            quantifiers.append((kind, i // 2, name))
+            return f'[{kind}]'
+
+        parts[i] = _THEOREM_QUANTIFIER_RE.sub(replace, prose)
+    signature = '|'.join(math_spans) if math_spans else re.sub(r'\s+', ' ', parts[0]).strip()
+    return signature, quantifiers
 
 
 def _strip_unescaped_tex_comment(line: str) -> str:
@@ -1701,9 +1763,10 @@ def _blank_tex_command_args(text: str) -> str:
     n = len(chars)
     for m in _TEX_STRIP_CMD_RE.finditer(text):
         pos = m.end()
-        # 跳过可选 [..] 与必选 {..} 参数（最多连续 2 组）
-        for _ in range(3):
-            while pos < n and chars[pos] in ' \t':
+        # 仅跳过排版参数；resizebox 的第三个参数和表格首格是正文。
+        required = 2 if m['two_args'] or m['layout_env'] in ('tabular*', 'tabularx') else 1
+        for _ in range(5 if m['layout_env'] else 3):
+            while pos < n and chars[pos] in ' \t\n':
                 pos += 1
             if pos >= n or chars[pos] not in '[{':
                 break
@@ -1713,6 +1776,8 @@ def _blank_tex_command_args(text: str) -> str:
             start_arg = pos
             while pos < n:
                 ch = chars[pos]
+                if ch == '\f':
+                    break
                 if ch == '\\' and pos + 1 < n:
                     pos += 2
                     continue
@@ -1724,21 +1789,127 @@ def _blank_tex_command_args(text: str) -> str:
                         pos += 1
                         break
                 pos += 1
+            if depth:
+                break
             for b_i in range(start_arg, min(pos, n)):
                 if chars[b_i] != '\n':
                     chars[b_i] = ' '
+            if open_ch == '{':
+                required -= 1
+                if not required:
+                    break
     return ''.join(chars)
 
 
 def _unwrap_siunitx_num(text: str) -> str:
-    return re.sub(r'\\num\s*(?:\[[^\]]*\]\s*)?\{\s*([^{}]+?)\s*\}', r' \1 ', text)
+    def unwrap(match):
+        start = match.start(1) - match.start()
+        return ' ' * start + match[1] + ' ' * (match.end() - match.end(1))
+
+    return re.sub(r'\\num[ \t\n]*(?:\[[^\]]*\][ \t\n]*)?\{[ \t\n]*([^{}\f]+?)[ \t\n]*\}', unwrap, text)
 
 
 def _canonical_decimal_key(dec_val: Decimal) -> str:
     if dec_val == 0:
         return '0'
-    norm = dec_val.normalize()
-    return format(norm, 'f') if -6 <= norm.adjusted() <= 12 else format(norm, 'e')
+    # 无精度参数的格式化保留原始有效数字，normalize() 会按当前 Decimal 上下文舍入。
+    notation = 'f' if -6 <= dec_val.adjusted() <= 12 else 'e'
+    coefficient, separator, exponent = format(dec_val, notation).partition('e')
+    if '.' in coefficient:
+        coefficient = coefficient.rstrip('0').rstrip('.')
+    return coefficient + separator + exponent
+
+
+def _tex_conservation_text(text: str, *, theorem: bool = False) -> str:
+    """保留字符偏移，正文与定理共用显式排版参数的识别规则。"""
+    def mask_length(match):
+        if not match['layout'] and not match['true'] and (theorem or match['unit'] in _LENGTH_TO_MM):
+            return match[0]
+        return ' ' * len(match[0])
+
+    text = _TEX_LAYOUT_LEN_RE.sub(mask_length, _blank_tex_command_args(text))
+    if not theorem:
+        # 正文沿用表格列格式豁免；定理公式中的 *{2} 等乘法仍须保留。
+        text = _TEX_TABULAR_REPEAT_RE.sub(lambda m: ' ' * len(m[0]), text)
+    return _unwrap_siunitx_num(text)
+
+
+def _tex_measurement(text, nm, value, math_span):
+    suffix = _LENGTH_SUFFIX_RE.match(text, nm.end())
+    if not suffix:
+        return None
+    unit = suffix['plain'] or suffix['upright']
+    end = suffix.end()
+    external = _COMPOUND_UNIT_RE.match(text, end)
+    tail_units = (suffix['compound'] or '') + (external[0] if external else '')
+    if external:
+        end = external.end()
+
+    # 数值和单位可同处数学环境，也可仅其中之一在环境内。保留成对的定界符。
+    delimiter = suffix['delimiter'] or ''
+    opening, closing = '', ''
+    in_math = math_span is not None and math_span.start() <= nm.start() < math_span.end()
+    if delimiter:
+        if in_math:
+            if suffix.end('delimiter') != math_span.end():
+                return None
+            closing = delimiter
+        else:
+            expected = {'$': '$', '$$': '$$', r'\(': r'\)', r'\[': r'\]'}.get(delimiter)
+            if not expected or not text.startswith(expected, end):
+                return None
+            opening, closing = delimiter, expected
+            end += len(expected)
+    # 数学中的斜体 m 可为变量；散文中的 "12 in the sample" 是介词用法。
+    if suffix['plain'] == 'm' and not tail_units and (opening or (in_math and not delimiter and not suffix['spacing'].strip())):
+        return None
+    if suffix['plain'] == 'in' and (suffix['spacing'].isspace() or delimiter) and not opening and not tail_units:
+        tail = text[end:].lstrip(' \t\n')
+        if tail and tail[0] not in '.,;:!?)]}$\f':
+            return None
+    if tail_units:
+        # 复合单位只核对写出的单位序列，不换算一般量纲。
+        tail_units = re.sub(r'\\(?:mathrm|text)\{([A-Za-zµ]+)\}', r'\1', tail_units)
+        tail_units = re.sub(r'(?:[ \t\n~]|\\[,;: ])+', ' ', tail_units)
+        unit += re.sub(r'\s*([/^·⋅*])\s*', r'\1', tail_units)
+    else:
+        factor = _LENGTH_TO_MM[unit]
+        with localcontext() as ctx:
+            ctx.prec = len(value.as_tuple().digits) + len(factor.as_tuple().digits)
+            ctx.Emax, ctx.Emin = MAX_EMAX, MIN_EMIN
+            value *= factor
+        unit = 'mm'
+    rendered = f'{_canonical_decimal_key(value)} {opening}{unit}{closing}'
+    return end, value, unit, rendered
+
+
+def _tex_number_values(text: str):
+    math_spans = _TEX_MATH_SPAN_RE.finditer(text)
+    math_span = next(math_spans, None)
+    consumed = 0
+    for nm in _SCI_CONSERVATION_NUM_RE.finditer(text):
+        if nm.start() < consumed:
+            continue
+        value = _match_to_decimal(nm)
+        if value is None:
+            continue
+        while math_span is not None and math_span.end() <= nm.start():
+            math_span = next(math_spans, None)
+        end, value, unit, rendered = _tex_measurement(text, nm, value, math_span) or (nm.end(), value, '', None)
+        consumed = end
+        yield nm.start(), end, value, unit, rendered
+
+
+def _normalize_tex_lengths(text: str) -> str:
+    """将可辨认长度写作精确毫米，保留复合单位标记、其余正文与数学定界符。"""
+    parts = []
+    cursor = 0
+    for start, end, _, _, rendered in _tex_number_values(text):
+        if rendered is not None:
+            parts.extend((text[cursor:start], rendered))
+            cursor = end
+    parts.append(text[cursor:])
+    return ''.join(parts)
 
 
 def _extract_tex_conservation_features(doc_text: str) -> Dict[str, Any]:
@@ -1748,7 +1919,9 @@ def _extract_tex_conservation_features(doc_text: str) -> Dict[str, Any]:
     for ln in uncommented:
         for nm in _NEWTHEOREM_DECL_RE.finditer(ln):
             custom_envs.add(nm.group(1).rstrip('*'))
-    full_uncommented = '\n'.join(uncommented)
+    # 空白物理行划分段落，只有注释的行仍可出现在排版命令与实参之间。
+    full_uncommented = ''.join(line + ('\n' if raw.strip() else '\f')
+                               for line, raw in zip(uncommented, raw_lines))[:-1]
     begin_doc = re.search(r'\\begin\s*\{\s*document\s*\}', full_uncommented)
     end_doc = re.search(r'\\end\s*\{\s*document\s*\}', full_uncommented)
     body_start = begin_doc.end() if begin_doc else 0
@@ -1777,38 +1950,29 @@ def _extract_tex_conservation_features(doc_text: str) -> Dict[str, Any]:
             inner = tm.group(3)
             lbl_m = re.search(r'\\label\s*\{\s*([^}]*)\s*\}', inner)
             lbl = lbl_m.group(1).strip() if lbl_m else ''
-            cleaned_inner = _blank_tex_command_args(inner)
+            cleaned_inner = _tex_conservation_text(inner, theorem=True)
             cleaned_inner = re.sub(r'^\s*\[[^\]]*\]', '', cleaned_inner)
-            math_spans = [re.sub(r'\s+', '', m.group(0)) for m in _TEX_MATH_SPAN_RE.finditer(cleaned_inner)]
-            prose_skeleton = re.sub(r'\s+', ' ', cleaned_inner).strip()
-            thm_nums = []
-            for nm in _SCI_CONSERVATION_NUM_RE.finditer(_unwrap_siunitx_num(cleaned_inner)):
-                dv = _match_to_decimal(nm)
-                if dv is not None:
-                    thm_nums.append(_canonical_decimal_key(dv))
-            sig_basis = '|'.join(math_spans) if math_spans else prose_skeleton
+            sig_basis, quantifiers = _theorem_text_signature(_normalize_tex_lengths(cleaned_inner))
+            thm_nums = [(unit, _canonical_decimal_key(value))
+                        for _, _, value, unit, _ in _tex_number_values(cleaned_inner)]
             theorems.append({
                 'env': env_name,
                 'label': lbl,
                 'line': thm_line,
                 'math_signature': sig_basis,
+                'quantifiers': quantifiers,
                 'numbers': thm_nums,
             })
 
     # 2) 提取科学定量数值
-    sanitized = _blank_tex_command_args(raw_body)
-    sanitized = _TEX_LAYOUT_LEN_RE.sub(lambda m: ' ' * len(m.group(0)), sanitized)
-    sanitized = _TEX_TABULAR_REPEAT_RE.sub(lambda m: ' ' * len(m.group(0)), sanitized)
-    sanitized = _unwrap_siunitx_num(sanitized)
+    sanitized = _tex_conservation_text(raw_body)
     numbers = []
-    for nm in _SCI_CONSERVATION_NUM_RE.finditer(sanitized):
-        dec_val = _match_to_decimal(nm)
-        if dec_val is None:
-            continue
-        literal = nm.group(0).strip()
-        num_line = _line_at(body_start + nm.start())
+    for start, end, dec_val, unit, _ in _tex_number_values(sanitized):
+        literal = sanitized[start:end].strip()
+        num_line = _line_at(body_start + start)
         numbers.append({
             'key': _canonical_decimal_key(dec_val),
+            'unit': unit,
             'decimal': dec_val,
             'literal': literal,
             'line': num_line,
@@ -1839,24 +2003,22 @@ def _compare_tex_conservation(
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     before_feat = _extract_tex_conservation_features(before_text)
     after_feat = _extract_tex_conservation_features(after_text)
-    b_counts = collections.Counter(item['key'] for item in before_feat['numbers'])
-    a_counts = collections.Counter(item['key'] for item in after_feat['numbers'])
+    def difference(items, other, line_field):
+        available = collections.Counter((item['unit'], item['key']) for item in other)
+        changes = []
+        for item in items:
+            key = (item['unit'], item['key'])
+            if available[key]:
+                available[key] -= 1
+                continue
+            entry = {'value': item['key'], 'literal': item['literal'], line_field: item['line']}
+            if item['unit']:
+                entry['unit'] = item['unit']
+            changes.append(entry)
+        return changes
 
-    b_by_key: Dict[str, List[Dict[str, Any]]] = {}
-    for item in before_feat['numbers']:
-        b_by_key.setdefault(item['key'], []).append(item)
-    a_by_key: Dict[str, List[Dict[str, Any]]] = {}
-    for item in after_feat['numbers']:
-        a_by_key.setdefault(item['key'], []).append(item)
-
-    removed_nums: List[Dict[str, Any]] = []
-    for key, cnt in (b_counts - a_counts).items():
-        for item in b_by_key.get(key, ())[:cnt]:
-            removed_nums.append({'value': key, 'literal': item['literal'], 'before_line': item['line']})
-    added_nums: List[Dict[str, Any]] = []
-    for key, cnt in (a_counts - b_counts).items():
-        for item in a_by_key.get(key, ())[:cnt]:
-            added_nums.append({'value': key, 'literal': item['literal'], 'after_line': item['line']})
+    removed_nums = difference(before_feat['numbers'], after_feat['numbers'], 'before_line')
+    added_nums = difference(after_feat['numbers'], before_feat['numbers'], 'after_line')
 
     # 诊断符号翻转（+x -> -x）与指数/数量级篡改（mantissa 相同但 10^k 不同）
     sign_flips = []
@@ -1864,8 +2026,10 @@ def _compare_tex_conservation(
     for rem in removed_nums:
         rem_dec = Decimal(rem['value'])
         for add in added_nums:
+            if rem.get('unit') != add.get('unit'):
+                continue
             add_dec = Decimal(add['value'])
-            if rem_dec != 0 and add_dec == -rem_dec:
+            if rem_dec != 0 and add_dec == rem_dec.copy_negate():
                 sign_flips.append({
                     'before_literal': rem['literal'],
                     'before_line': rem['before_line'],
@@ -1873,10 +2037,10 @@ def _compare_tex_conservation(
                     'after_line': add['after_line'],
                 })
             elif rem_dec != 0 and add_dec != 0 and (rem_dec > 0) == (add_dec > 0):
-                ratio = abs(add_dec / rem_dec)
-                # 检查是否为 10^k (k != 0) 数量级漂移
-                for k_exp in (-6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6):
-                    if ratio == (Decimal(10) ** k_exp):
+                k_exp = add_dec.adjusted() - rem_dec.adjusted()
+                if 1 <= abs(k_exp) <= 6:
+                    sign, digits, exponent = rem_dec.as_tuple()
+                    if add_dec == Decimal((sign, digits, exponent + k_exp)):
                         exponent_shifts.append({
                             'before_literal': rem['literal'],
                             'before_line': rem['before_line'],
@@ -1884,7 +2048,6 @@ def _compare_tex_conservation(
                             'after_line': add['after_line'],
                             'power_of_ten_shift': k_exp,
                         })
-                        break
 
     b_thms = before_feat['theorems']
     a_thms = after_feat['theorems']
@@ -1897,15 +2060,20 @@ def _compare_tex_conservation(
             'line': (a_thms[0]['line'] if a_thms else (b_thms[0]['line'] if b_thms else 1)),
         })
     for idx_t, (bt, at) in enumerate(zip(b_thms, a_thms), 1):
-        if bt['env'] != at['env'] or bt['math_signature'] != at['math_signature'] or bt['numbers'] != at['numbers']:
-            theorem_drifts.append({
-                'kind': 'theorem_premise_or_formula_changed',
+        quantifier_drift = bt['quantifiers'] != at['quantifiers']
+        formula_drift = any(bt[key] != at[key] for key in ('env', 'math_signature', 'numbers'))
+        if quantifier_drift or formula_drift:
+            drift = {
+                'kind': 'theorem_premise_or_formula_changed' if formula_drift else 'theorem_quantifier_changed',
                 'index': idx_t,
                 'env': at['env'],
                 'label': at['label'] or bt['label'],
                 'before_line': bt['line'],
                 'after_line': at['line'],
-            })
+            }
+            if quantifier_drift:
+                drift.update(before_quantifiers=bt['quantifiers'], after_quantifiers=at['quantifiers'])
+            theorem_drifts.append(drift)
 
     diff_summary = {
         'file': rel_path,

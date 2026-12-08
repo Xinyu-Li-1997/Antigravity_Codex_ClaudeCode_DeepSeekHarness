@@ -12,7 +12,7 @@
 | [hooks/](hooks/) | 三端单入口调度器 `uguard_hook.py`（服务 Antigravity、Codex、Claude Code；DSH 为 `no_lifecycle_hooks`）、四个精简事件脚本、`user_words.py` 及单向零循环依赖的 `_lib/`（唯一底层原语单源 `uguard_core.py`、`transcript_adapter.py`、`hook_io.py`、`process_guard.py`、`fs_safety.py`、`shell_lex.py`、`adaptive_policy.py`） |
 | [skills/cae-harness/](skills/cae-harness/) | 两层验证与调度技能：第一层提供跨四端通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`、`read-plan`、`cross-check`、`reconcile` 与 `cloud_handoff_guard.py`；第二层提供真包化 `_harness/` 跨端无头调度（双围栏副产物分级、三帽超时、草稿补丁抢救与独立 `<run_id>_bill.md` 账单），内置动态配置 [fleet_profile.json](skills/cae-harness/fleet_profile.json)（含 `epoch_primary_client`，叠加不进 Git 的同级 `fleet_profile.local.json`） |
 | [skills/cae-writing/](skills/cae-writing/) | 按需加载的三工件隔离学术写作与改稿技能：围绕“科学立意漏斗提纲 → 完整前提事实卡 → 干净上下文整篇执笔”提供六体裁正向结构参考与净室盲读流程（零常驻钩子） |
-| [skills/cae-axioms/](skills/cae-axioms/) | 冻结保护的核心公理审查技能：按 `0 -> 1 -> (2M | 2E) -> 3` 单向分册提供带类型相继式核验、有限模型独立求值、九份零 Mathlib 纯核 Lean 4 标准签名与骨架校验，以及兼容双档状态机与净室 `packet_replay`（零常驻钩子） |
+| [skills/cae-axioms/](skills/cae-axioms/) | 冻结保护的核心公理审查技能：按 `0 -> 1 -> (2M | 2E) -> 3` 单向分册提供带类型相继式核验、有限模型独立求值、Lean 4 骨架及相继式签名校验，并由 `KernelAudit.lean` 执行内核审计，以及兼容双档状态机与净室 `packet_replay`（零常驻钩子） |
 | [skills/fleet-evolve/](skills/fleet-evolve/) | 仅留上游配置仓库使用的工具链评估、四端协议探针消费、提案审批、两阶段发版门禁与双平台同步规程（不向宿主目录分发） |
 
 共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)，云端 Gemini 五项技能同源覆盖层位于 [template/cloud-gemini](../cloud-gemini/)。安装器在镜像同步时一并将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/`、四端 `skills/cae-harness/scripts/_harness/uguard_core.py`、四端 `skills/cae-axioms/scripts/_axiom_lib/uguard_core.py` 及启用本地路由时的 `~/.claude/router/uguard_core.py`。

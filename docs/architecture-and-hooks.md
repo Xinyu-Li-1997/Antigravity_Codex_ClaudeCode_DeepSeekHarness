@@ -56,7 +56,7 @@
 | [fleet_profile.json](../template/user-guard/skills/cae-harness/fleet_profile.json) | 通用 + 上游 | 公共动态配置源：声明 `epoch_primary_client`、`roles`、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`，叠加不进 Git 的 `fleet_profile.local.json` |
 | [cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py)、`coverage_gate.py`、`release_gate.py` | 通用 + 上游 | 第一层四端通用 CLI 验证底座与第二层真包化跨端弹性无头调度总控 |
 | [skills/cae-writing/](../template/user-guard/skills/cae-writing/SKILL.md) | 通用 | 三工件物理隔离学术写作与改稿技能（立意漏斗提纲、完整前提事实卡、干净上下文整篇执笔），零常驻钩子 |
-| [skills/cae-axioms/](../template/user-guard/skills/cae-axioms/SKILL.md) | 通用 | 冻结保护的带类型相继式核验、有限解释独立求值、九份零 Mathlib 纯核 Lean 4 标准签名骨架与双档状态机，零常驻钩子 |
+| [skills/cae-axioms/](../template/user-guard/skills/cae-axioms/SKILL.md) | 通用 | 冻结保护的带类型相继式核验、有限解释独立求值、Lean 4 签名库、内核审计驱动与双档状态机，零常驻钩子 |
 | [uguard_hook.py](../template/user-guard/hooks/uguard_hook.py) | 通用 + 上游 | 三端统一单入口钩子调度器：按事件安装墙钟自保护，串联四个精简事件脚本（含 Codex 与 Claude 首轮 `UserPromptSubmit` 锚点注入）并保护 Codex `Stop` `continue: false` 硬停机 |
 | [user_words.py](../template/user-guard/hooks/user_words.py) 与 `hooks/_lib/` | 通用 + 上游 | 三端轨迹去噪、预写发布意图事务归档、沿非链接父链寻根及 `/teamwork` 绑定回溯加载 `.cae/project_anchors.md`、受保护 `active_teamwork_bindings.json` 登记与重负载账本读写 |
 | [session_context_loader.py](../template/user-guard/hooks/session_context_loader.py) | 通用 + 上游 | 首轮与恢复门禁：三端主会话及无 `USER_INPUT` 子代理首秒单次幂等注入课题三行锚点（`CAE_HARNESS_DEPTH` 净室严格零注入），常态轮次零注入，压缩后置顶恢复锚点、原话、子代理摘要与未决票据 |
@@ -128,7 +128,8 @@
 
 - **词法事实核验（`--strict`）**：扫描源码、配置、`.lean`、`.bib` 与 `NOTICE` 构建标识符、CLI 选项、精确字节容量与双字词干集合，覆盖 `.md`、`.tex`、`.rst` 与 `.svg`，拦截无依据参数、伪文件名与伪阈值。
 - **通用文档卫生（`--doc-hygiene`）与论文模式（`--mode paper`）**：常规检查断连图件（`broken_local_media_ref`）、无证明空壳定理（`unproved_theorem_shell`）与同行空形式化环境（`empty_formal_environment`，按行起始偏移表二分查找精确定位）。同时校验计数失步、超长句、连续斜杠串、跨 3 份及以上文档复读、T0 入口页字节预算与 SVG 排版几何。`--mode paper` 额外拦截正文残留的测试脚本名、票据账单路径、用户主目录与内部审计标签。
-- **改稿前后科学数值与定理环境守恒比对（`--diff-ref <git_ref>` 或 `--before <旧稿>`）**：先剥离未转义 `%` 注释、`\begin{document}` 前导言区、交叉引用与插图宏参数，以及 `pt`、`mm`、`\textwidth` 等版式长度。随后将 `\num{...}`、`1.23\times 10^{-4}`、`1.23e-4` 与带符号定量实数统一归一化为精确 `Decimal` 值，结合平衡括号环境栈扫描定理（含 `\newtheorem` 自定义环境）数学前提签名。未传 `--allow-diff-updates` 时，一旦检出科学数值增删、正负号翻转、$10^k$ 数量级偏移或定理环境变更即记入违例，并在 `--strict` 下返回非零退出码硬阻断。
+- **改稿前后科学数值与定理的比对**。用 `--diff-ref <git_ref>` 或 `--before <旧稿>` 指定基线。正文数值比较跳过 TeX 注释、导言区及排版参数。带符号小数和科学记数按精确十进制值比较，可识别的米、厘米、毫米和英寸统一换算为毫米。以这些单位起始的常见复合单位保留单位标记，不作一般量纲换算。
+- 定理核对比较环境、公式、数值和显式中英文量词。其余自然语言前提及自定义宏的含义须回查原文。检出差异时，`--strict` 返回非零退出码。主动更新实验数据可显式传 `--allow-diff-updates`。
 
 ### 2. 单分片安全输入预算公式（`_execution_budget`）
 
@@ -186,4 +187,4 @@ python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标�
 
 1. **正交单向无环公理分册**：严守 `frozen (0, 1) -> evolving (2M | 2E) -> project (3)` 拓扑（[layer0-sequent-kernel.md](../template/user-guard/skills/cae-axioms/references/layer0-sequent-kernel.md)、[layer1-math-computation.md](../template/user-guard/skills/cae-axioms/references/layer1-math-computation.md)、[layer2m-rational-mechanics.md](../template/user-guard/skills/cae-axioms/references/layer2m-rational-mechanics.md)、[layer2e-epistemology-reflexive.md](../template/user-guard/skills/cae-axioms/references/layer2e-epistemology-reflexive.md) 与 [layer-citations.md](../template/user-guard/skills/cae-axioms/references/layer-citations.md)）。
 2. **带类型相继式新核与兼容双档状态机**：[axiom_kernel.py](../template/user-guard/skills/cae-axioms/scripts/axiom_kernel.py) 执行静态类型检查、端口复合、受信有限模型独立求值（不执行项目 Python 脚本，输出 `VERIFIED_IN_FINITE_MODEL`、`REFUTED_BY_COUNTERMODEL` 或 `REFUTED_DEPENDENCY`）与项目 Lean 4 证明定理绑定（编译审计通过输出 `KERNEL_VERIFIED`）。[axiom_gate.py](../template/user-guard/skills/cae-axioms/scripts/axiom_gate.py) 完整保留 `core` 与 `cae` 双档案卷、双哈希精准失效、ROM 判据、`portfolio` 与净室 `packet_replay` 强绑定验签。
-3. **九份零 Mathlib 纯核 Lean 4 签名骨架与 139 条黄金哈希锁**：静态预检硬拦截 `sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`native_decide` 与自定义记号宏注入。真内核重放（`--run-lean` / `--wsl-lean`）锁定 Lean `4.36.x` 黄金版本前缀，在隔离临时目录与禁用初始化器环境中执行 `Kernel.Environment.replay`，核查 `collectAxioms` 闭包与全部 139 条公开定理、44 项定义体及 17 项结构归纳类型的黄金哈希锁。
+3. **Lean 4 标准模块与内核重放**。`lean/` 下有四份兼容骨架和四份相继式签名模块，均仅依赖 Lean 核心库。第九个文件 `KernelAudit.lean` 是审计驱动。静态预检检查 `sorry`、`sorryAx`、`admit`、`axiom`、`unsafe`、`native_decide` 及自定义记号。启用 `--run-lean` 时使用匹配 `4.36.x` 的 Lean 工具链，驱动在隔离目录中执行 `Kernel.Environment.replay` 并审计 `collectAxioms` 闭包。四份兼容骨架的黄金哈希锁分别覆盖 139 条公开定理的类型、44 项定义体和 17 项归纳类型。
