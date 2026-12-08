@@ -1593,6 +1593,7 @@ class AutoMicroShardingCheckpointAndHeterogeneousBoostTests(_V51BaseTestCase):
             rc_clean, _ = self.capture(READ_PLAN.cmd_read_plan, self.args(
                 'read-plan', '--caller', 'antigravity', '--target', str(repo),
                 '--plan-dir', str(self.plan_dir), '--clean-room',
+                '--engines', 'codex:@review',
                 '--workflow-mode', 'heterogeneous-boost',
                 '--emit-native-workflow', str(wf_clean),
             ))
