@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "5.1.0",
+  "version": "5.1.1",
   "description": "Four-client stdlib CLI verification base with epoch-primary Antigravity alignment and resilient multi-agent orchestration: dual-mode fenced engineering rules, deterministic coverage and release gates, fail-closed clean-room isolation and worktree submodule/smoke preflight, fault-tolerant native workflow emission, baseline-verified batch retry, three-artifact isolated academic writing workflow, slimmed single-entry lifecycle hooks, frozen typed sequent and pure-core Lean 4 axiom verification, and Cloud Gemini Google Drive relay tools.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
