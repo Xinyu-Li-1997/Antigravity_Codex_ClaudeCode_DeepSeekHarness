@@ -34,7 +34,7 @@ import sys
 import tempfile
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -200,6 +200,7 @@ _SHELL_REDIRECT_RE = re.compile(
     r"""(?:&>{1,2}|(?<![->=&])(?:\d+)?(?:>&(?![0-9-](?:\s|$|[;|&<>()])|[>&=(])|(?:>{1,2}\|?|<>)(?![>&=(])))\s*((?:\$\{[^}\r\n]*\}|\$'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|\\[\s;|&<>()"']|[^\s;|&<>()"'])+)""",
 )
 _APPLY_PATCH_HEADER_RE = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to):([^\r\n]*)", re.MULTILINE)
+_APPLY_PATCH_INPUT_KEYS = ("patch", "patch_text", "input", "command", "cmd")
 _PY_FALLBACK_PAIRS = (
     ("Python 写入文件 (open)", re.compile(
         r"""\bopen\s*\(\s*(['"][^'"]+['"])\s*,\s*['"][^'"]*[wax+][^'"]*['"]""")),
@@ -1533,6 +1534,7 @@ class _BoundaryRoots:
     protected_state: set[str]
     human_policy_dir: str = ""
     policy_only: bool = False
+    granted_targets: frozenset[Path] = frozenset()
 
     def __iter__(self):
         return iter(self.allowed)
@@ -1767,6 +1769,15 @@ def _is_write_target_allowed(
         return False
     if any(_is_under_norm_key(lex_key, rk) for rk in roots.protected_state):
         return False
+    if roots.granted_targets and wsl_distribution is None:
+        candidate = _grant_host_path(cleaned, base_cwd, from_shell=from_shell, msys_shell=msys_shell)
+        if candidate in roots.granted_targets:
+            physical = _resolve_nearest_existing(str(candidate), None, from_shell=False)
+            if physical is not None and not any(
+                _touches_policy(_normalize_cross_env_lexical(str(physical), from_shell=False), key)
+                for key in (*roots.protected_state, roots.human_policy_dir)
+            ):
+                return True
     if not any(_is_under_norm_key(lex_key, rk) for rk in roots.allowed):
         return (wsl_distribution is not None and allow_os_temp
                 and _is_wsl_standard_temp_path(cleaned, wsl_distribution))
@@ -1971,10 +1982,12 @@ def _patch_boundary_hits(
             _compact_snippet(patch_str) if patch_str.strip() else "<EMPTY_PATCH>",
         )]
     hits = []
-    for op, raw_p in edits:
+    for index, (op, raw_p) in enumerate(edits):
         cand_p = raw_p.strip()
         if not cand_p or not _is_write_target_allowed(cand_p, base_cwd, allowed, resolved, allow_temp, from_shell=False):
-            hits.append((f"{label_name} ({op})", cand_p or "<EMPTY_PATCH_PATH>", f"*** {op}: {cand_p}"))
+            moved_source = op == "Update File" and index + 1 < len(edits) and edits[index + 1][0] == "Move to"
+            action = "Move to (源文件)" if moved_source else op
+            hits.append((f"{label_name} ({action})", cand_p or "<EMPTY_PATCH_PATH>", f"*** {op}: {cand_p}"))
     return hits
 
 
@@ -3642,7 +3655,7 @@ def _scan_workflow_python_code(
                     return f"动态工作流 call_tool({raw_name}) 修改项目外路径", tgt, snippet
                 continue
             if tname == "apply_patch":
-                pval = next((fields[k] for k in ("patch", "patch_text", "input", "command", "cmd") if k in fields), None)
+                pval = next((fields[k] for k in _APPLY_PATCH_INPUT_KEYS if k in fields), None)
                 if not isinstance(pval, str) or pval == _UNCLOSED_INLINE_PY_SENTINEL:
                     return "动态工作流 call_tool(apply_patch) 补丁内容无法静态核验", "<DYNAMIC_UNRESOLVED>", snippet
                 for wc in wf_cwds:
@@ -4473,12 +4486,10 @@ def _detect_git_option_or_subcmd_mutation(
         if act in ("expire", "delete"):
             return f"清理或删除 Git 引用日志 (git reflog {act})", f"reflog {act}", _compact_snippet(clause)
     if subcmd == "push":
-        if not any(a.lower() in ("-h", "--help", "-n", "--dry-run") for a in rest):
+        if not _git_push_is_readonly(rest):
             return "推送远端仓库分支或标签 (git push)", "<REMOTE_GIT_PUSH>", _compact_snippet(clause)
-    if subcmd == "tag":
-        ro_tag_flags = ("-l", "--list", "-v", "--verify", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged", "-h", "--help")
-        if rest and not any(a.lower() in ro_tag_flags or a.lower().startswith(("--list=", "--contains=", "--points-at=", "--merged=", "--no-merged=")) for a in rest):
-            return "创建、移动或删除 Git 标签 (git tag)", "<GIT_TAG_MUTATION>", _compact_snippet(clause)
+    if subcmd == "tag" and not _git_tag_is_readonly(rest):
+        return "创建、移动或删除 Git 标签 (git tag)", "<GIT_TAG_MUTATION>", _compact_snippet(clause)
     j = 0
     while j < len(rest):
         arg = rest[j]
@@ -5109,9 +5120,7 @@ def _detect_command_external_mutation(
 
         if head_low == "gh" and len(cmd_tokens) >= 3 and cmd_tokens[1].lower() == "release":
             gh_act = cmd_tokens[2].lower()
-            if gh_act in ("create", "edit", "delete", "upload", "delete-asset") and not any(
-                t.lower() in ("-h", "--help") for t in cmd_tokens[3:]
-            ):
+            if gh_act in ("create", "edit", "delete", "upload", "delete-asset") and cmd_tokens[3:] not in (["-h"], ["--help"]):
                 return f"发布或修改远端 GitHub Release (gh release {gh_act})", "<GH_RELEASE_MUTATION>", _compact_snippet(clause)
 
         if head_low in ("julia", "node", "nodejs", "deno", "bun") and any(
@@ -6899,6 +6908,7 @@ def _build_boundary_violation_response(
     conversation_id: str,
     tool_summary: str = "",
     snippet: str = "",
+    *, logs_dir: Path,
 ) -> Dict[str, Any]:
     headless_subtask = _is_headless_subtask()
     decision = "deny" if headless_subtask else "force_ask"
@@ -6923,6 +6933,7 @@ def _build_boundary_violation_response(
         "PreToolUse:workspace_boundary",
         conversation_id,
         f"{decision.upper()} {action_desc} via {tool_name} -> {external_target} (workspace={project_display})",
+        logs_dir, client="antigravity",
     )
     return {"decision": decision, "reason": reason}
 
@@ -6994,7 +7005,7 @@ def _check_tool_boundary(tool_name, display_tool, args, raw_input, command, boun
         if not native or not (args.get("patch") or args.get("patch_text") or isinstance(raw_input, str)):
             return [], ""
     elif tool_name == "apply_patch":
-        patch_keys += ("input", "command", "cmd")
+        patch_keys = _APPLY_PATCH_INPUT_KEYS
     elif tool_name == "run_workflow":
         summary = str(args.get("Description") or args.get("description") or "").strip()
         hit = _detect_workflow_external_mutation(
@@ -7592,7 +7603,217 @@ def _native_readonly_violation(payload, tool_name, args, command, base_cwd, sid,
     return None
 
 
-def _native_boundary_response(hit, display, summary, sid, logs_dir, client):
+_RELEASE_BOUNDARY_HITS = {
+    "<REMOTE_GIT_PUSH>": {"push_branch", "push_tag"},
+    "<GIT_TAG_MUTATION>": {"tag_create"},
+    "<GH_RELEASE_MUTATION>": {"release_create"},
+}
+_SIMPLE_SHELL_WORD = re.compile(r'''[^ \t'";|&<>()]+|'[^']*'|"[^"]*"''')
+_DIRECT_SHELL_WRITES = {"set-content", "add-content", "out-file", "touch"}
+
+
+def _git_push_is_readonly(args: List[str]) -> bool:
+    dry_run = False
+    if args in (["-h"], ["--help"]):
+        return True
+    for raw in args:
+        token = _unquote_shell_word(raw)
+        if token == "--":
+            break
+        if token in {"-n", "--dry-run"}:
+            dry_run = True
+        elif token.startswith("-") and token not in {"-v", "-q", "-u", "--verbose", "--quiet", "--porcelain",
+                                                     "--set-upstream", "--no-follow-tags"}:
+            return False
+    return dry_run
+
+
+def _git_tag_is_readonly(args: List[str]) -> bool:
+    if args in (["-h"], ["--help"]):
+        return True
+    mode = False
+    positional = False
+    index = 0
+    selectors = {"--contains", "--no-contains", "--points-at", "--merged", "--no-merged"}
+    values = selectors | {"--sort", "--format"}
+    while index < len(args):
+        token = _unquote_shell_word(args[index])
+        name, equals, _ = token.partition("=")
+        if token == "--":
+            return mode or (not positional and index + 1 == len(args))
+        if token in {"-l", "-v", "--list", "--verify"} or name in selectors:
+            mode = True
+        elif name not in values and name not in {"--column", "--no-column", "-i", "--ignore-case"} and not re.fullmatch(r"-n[0-9]*", token):
+            if token.startswith("-"):
+                return False
+            positional = True
+        if name in values and not equals and index + 1 < len(args):
+            value = _unquote_shell_word(args[index + 1])
+            if name in selectors and value.startswith("-"):
+                pass  # 选择器可省略提交，下一项仍须作为选项检查。
+            elif value.startswith("--"):
+                return False
+            else:
+                index += 1
+        index += 1
+    return mode or not positional
+
+
+def _simple_shell_words(command: str) -> List[str]:
+    if not command or any(char in command for char in "\r\n\0$%^" + chr(96)):
+        return []
+    words = []
+    end = 0
+    for match in _SIMPLE_SHELL_WORD.finditer(command):
+        gap = command[end:match.start()]
+        if (words and not gap) or gap.strip():
+            return []
+        word = match[0]
+        if word[0] in "\"'":
+            word = word[1:-1]
+        words.append(word)
+        end = match.end()
+    return words if not command[end:].strip() else []
+
+
+def _parse_release_action(command: str, grants) -> Optional[Dict[str, Any]]:
+    if any(char in command for char in ";|&<>()") or re.search(r'''\\(?:['"\s\\]|$)''', command):
+        return None
+    words = _simple_shell_words(command)
+    version = re.compile(grants.VERSION_TAG)
+    ref_name = re.compile(grants.REF_NAME)
+    if words[:2] == ["git", "push"]:
+        args = [word for word in words[2:] if word not in {"--no-follow-tags", "--porcelain", "-v"}]
+        if len(args) != 2 or args[0] != "origin":
+            return None
+        source, colon, target = args[1].partition(":")
+        if not ref_name.fullmatch(source) or source.startswith("-"):
+            return None
+        if not colon and (version.fullmatch(source) or source.startswith("refs/tags/")):
+            tag = source.removeprefix("refs/tags/")
+            if not version.fullmatch(tag):
+                return None
+            kind, ref = "push_tag", f"refs/tags/{tag}"
+        elif colon and not target.startswith("refs/heads/"):
+            return None
+        else:
+            branch = (target if colon else source).removeprefix("refs/heads/")
+            if not ref_name.fullmatch(branch) or branch.startswith(("-", "refs/")) or branch == "HEAD":
+                return None
+            kind, ref = "push_branch", f"refs/heads/{branch}"
+        return {"kind": kind, "ref": ref, "source": source, "no_follow_tags": "--no-follow-tags" in words[2:]}
+    if words[:2] == ["git", "tag"]:
+        args = words[2:]
+        if args and args[0] in {"-a", "-s"}:
+            if len(args) not in (4, 5) or args[2] != "-m" or args[3].startswith("-"):
+                return None
+            args = [args[1], *args[4:]]
+        if args and version.fullmatch(args[0]) and args[1:] in ([], ["HEAD"]):
+            return {"kind": "tag_create", "ref": f"refs/tags/{args[0]}"}
+    if words[:3] == ["gh", "release", "create"] and len(words) >= 4 and version.fullmatch(words[3]):
+        options = iter(words[4:])
+        repo_arg = None
+        notes_file = None
+        for option in options:
+            if option in {"--repo", "--title", "--notes", "--notes-file"}:
+                value = next(options, None)
+                if value is None or value.startswith("-"):
+                    return None
+                if option == "--repo":
+                    if repo_arg is not None:
+                        return None
+                    repo_arg = value
+                if option == "--notes-file":
+                    if notes_file is not None:
+                        return None
+                    notes_file = value
+            elif option not in {"--latest", "--verify-tag"}:
+                return None
+        if repo_arg and "--verify-tag" in words[4:]:
+            return {"kind": "release_create", "ref": f"refs/tags/{words[3]}", "repo_arg": repo_arg,
+                    "notes_file": notes_file}
+    return None
+
+
+def _grant_host_path(target, base_cwd, *, from_shell, msys_shell=False):
+    if target.startswith("<") or _extract_remote_unc_from_str(target):
+        return None
+    host = _host_path_string(target, base_cwd, from_shell=from_shell, msys_shell=msys_shell)
+    if not host or _has_unexpanded_dynamic_var(host) or _extract_remote_unc_from_str(host):
+        return None
+    candidate = Path(host)
+    if not candidate.is_absolute() and base_cwd:
+        candidate = Path(base_cwd) / candidate
+    return candidate if candidate.is_absolute() else None
+
+
+def _codex_grant_coverage(hits, command, context, rescan, tool_name, state_dir, sid, trace):
+    """逐个核验命中。Shell 探测只返回首个命中，故每次只放入已核验的精确目标再继续扫描。"""
+    try:
+        from _lib import action_grants as grants
+    except ImportError:
+        return "module_missing", None, ()
+    _, roots, _, _, base_cwd = context
+    action = None
+    paths = set()
+    words = _simple_shell_words(command) if command else []
+    if command and tool_name in _SHELL_TOOLS:
+        action = _parse_release_action(command, grants)
+    path_tool = tool_name in (*_NATIVE_WRITE_TOOLS, "apply_patch")
+    shell_write = (
+        tool_name in _SHELL_TOOLS and words and words[0].lower() in _DIRECT_SHELL_WRITES
+        and not _outer_shell_operators(command)
+        and not any(char in command for char in ",*?[]{}")
+    )
+    if action is not None:
+        if len(hits) == 1 and action["kind"] in _RELEASE_BOUNDARY_HITS.get(hits[0][1], ()):
+            if base_cwd and _is_write_target_allowed(base_cwd, None, roots, context[2], False, from_shell=False):
+                from _lib.grant_git import git_scope
+
+                action["scope"] = git_scope(base_cwd)
+                if action["scope"] is None:
+                    return "scope_unavailable", None, ()
+                action["cwd"] = base_cwd
+                return grants.check_grants(state_dir, sid, time.time(), action=action, trace=trace), action, ()
+        return "ineligible", None, ()
+    home = _normalize_cross_env_lexical(str(Path.home()), from_shell=False).rstrip("/")
+    protected = (
+        *roots.protected_state, roots.human_policy_dir, *_PROTECTED_EXTERNAL_PREFIXES,
+        *(f"{home}/{name}" for name in (".codex", ".claude", ".dsh", ".gemini/config", ".ssh", ".gnupg")),
+    )
+    msys = os.name == "nt" and tool_name in ("Bash", "bash")
+    while hits:
+        if not (path_tool or shell_write):
+            return "ineligible", None, ()
+        for description, target, _ in hits:
+            if _is_dynamic_unresolved_hit(description, target) or any(
+                word in description for word in ("worktree", "创建链接", "删除", "移动", "重命名", "Delete File", "Move to")
+            ):
+                return "ineligible", None, ()
+            candidate = _grant_host_path(target, base_cwd, from_shell=bool(command), msys_shell=msys)
+            if candidate is None:
+                return "ineligible", None, ()
+            if candidate in paths:
+                if command:
+                    return "ineligible", None, ()
+                continue
+            physical = _resolve_nearest_existing(str(candidate), None, from_shell=False)
+            if physical is None or any(
+                _touches_policy(_normalize_cross_env_lexical(str(path), from_shell=False), key)
+                for path in (candidate, physical) for key in protected
+            ):
+                return "ineligible", None, ()
+            status = grants.check_grants(state_dir, sid, time.time(), paths=(candidate,), trace=trace)
+            if status != "granted":
+                return status, None, ()
+            paths.add(candidate)
+        if not command:
+            break
+        hits = rescan(replace(roots, granted_targets=frozenset(paths)))
+    return "granted", None, tuple(paths)
+
+
+def _native_boundary_response(hit, display, summary, sid, logs_dir, client, grant_status="ineligible"):
     action, target, snippet = hit
     # Codex PreToolUse 上游协议不支持 "ask"（会报钩子错并 fail-open 放行），因此 Codex 越界写采用 fail-closed "deny"
     decision = "deny" if (_is_headless_subtask() or client == "codex") else "ask"
@@ -7605,7 +7826,28 @@ def _native_boundary_response(hit, display, summary, sid, logs_dir, client):
     if _is_headless_subtask():
         reason += "无头子任务禁止越界写入。"
     elif client == "codex":
-        reason += "Codex PreToolUse 不支持交互 ask 弹窗，按 R4 以 deny 安全阻断；确需改动项目外路径请先由用户明确授权。"
+        if grant_status == "ineligible":
+            reason += "该类动作无法在会话内授权，须由用户按适用规则人工执行。"
+            if target == "<GH_RELEASE_MUTATION>":
+                reason += "创建已推送标签的 Release 可使用 gh release create <标签> --repo <所有者/仓库> --verify-tag。"
+        elif grant_status == "module_missing":
+            reason += "当前钩子安装缺少会话授权模块，须更新钩子分发后才能消费授权。"
+        elif grant_status == "scope_unavailable":
+            reason += "无法确定该工作目录的 Git 仓库、HEAD 或唯一的 origin 端点。"
+        elif grant_status == "out_of_order":
+            reason += "此版本须依次创建标签、推送标签、创建 Release。"
+        elif grant_status == "identity":
+            reason += "缺少对应授权的可信交互主会话记录。"
+        elif grant_status == "release_precondition":
+            reason += ("发布前提未通过，请核对目标引用、仓库和提交；打标须通过生产 release_gate，"
+                       "推标签须与远端 main 一致，创建 Release 须指定 --repo 和 --verify-tag。授权次数已保留。")
+        else:
+            reason += {
+                "missing": "缺少对应授权。",
+                "expired_or_used": "授权已过期或已使用。",
+                "unavailable": "无法核实或消费会话授权。",
+            }[grant_status]
+            reason += '请由用户直接输入标准授权句，例如“授权推送 main 分支”“授权发布 V5.1.1”“授权写入 D:\\某目录”。'
     else:
         reason += "按 R4，改动项目外业务文件或全局配置须先获得用户明确批准。"
     log_event("PreToolUse:workspace_boundary", sid, reason, logs_dir, client=client)
@@ -7661,7 +7903,8 @@ def _trusted_human_lock_command(command: str, base_cwd: Optional[str], *, force_
     return True
 
 
-def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir):
+def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir,
+                  *, before_grant_commit=None):
     native = client != "antigravity"
     args = raw_input if isinstance(raw_input, dict) else {}
     cwd = boundary_payload.get("cwd")
@@ -7709,7 +7952,10 @@ def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, ra
         msg = f"【user-guard 人工硬锁】已拒绝受限操作（{reason}）"
         result = _claude_permission("deny", msg) if native else {"decision": "deny", "reason": msg}
     else:
-        result = _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir)
+        result = _pre_tool_with_boundary(
+            payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir,
+            before_grant_commit=before_grant_commit,
+        )
     if not invalid and not _is_headless_subtask() and (
         policy or (state_dir / "dispatch_plans" / "human_lock_observations").is_dir()
     ):
@@ -7736,7 +7982,8 @@ def _extract_tool_candidate_paths(tool_name: str, args: Dict[str, Any], raw_inpu
             for item in lval:
                 if isinstance(item, str) and item.strip():
                     cands.append(item.strip())
-    for pkey in ("patch", "patch_text", "input"):
+    patch_keys = _APPLY_PATCH_INPUT_KEYS if tool_name == "apply_patch" else ("patch", "patch_text", "input")
+    for pkey in patch_keys:
         pval = args.get(pkey)
         if isinstance(pval, str) and "*** " in pval:
             for _op, raw_p in _APPLY_PATCH_HEADER_RE.findall(pval):
@@ -7980,7 +8227,8 @@ def _check_unc_and_deny_paths(
     return None, None
 
 
-def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir):
+def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, display_tool, raw_input, state_dir, logs_dir,
+                            *, before_grant_commit=None):
     """统一执行静态核验、会话事务和宿主响应转换。"""
     _sync_status_tunables()
     native = client != "antigravity"
@@ -7997,11 +8245,11 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
             return {"decision": decision, "reason": reason}
         return _claude_permission("deny" if client == "codex" and decision == "ask" else decision, reason)
 
-    def boundary_response(hit):
+    def boundary_response(hit, grant_status="ineligible"):
         if native:
-            return _native_boundary_response(hit, display, summary, sid, logs_dir, client)
+            return _native_boundary_response(hit, display, summary, sid, logs_dir, client, grant_status)
         return _build_boundary_violation_response(display_tool, hit[0], hit[1], display, sid,
-                                                  tool_summary=summary, snippet=hit[2])
+                                                  tool_summary=summary, snippet=hit[2], logs_dir=logs_dir)
 
     if native:
         readonly = _native_readonly_violation(payload, tool_name, args, command, base_cwd, sid, logs_dir, client)
@@ -8017,7 +8265,7 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
     hits, summary = _check_tool_boundary(
         tool_name, display_tool, args, raw_input, command, boundary_payload, context, native=native,
     )
-    if unc_hit is not None and not hits:
+    if unc_hit is not None and (client == "codex" or not hits):
         hits = [unc_hit]
     if hits or not context[0]:
         policy_dir = roots.human_policy_dir or _normalize_cross_env_lexical(str(_core.human_locks_path().parent))
@@ -8032,8 +8280,28 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
             return respond("deny", "【user-guard 人工硬锁】策略目录仅限管理员在代理之外维护")
     if any(hit[1] == "<BARE_HEADLESS_CLI>" for hit in hits):
         return respond("deny", _BARE_HEADLESS_REASON)
-    if hits and (_is_headless_subtask() or client == "codex"):
+    if hits and _is_headless_subtask():
         return boundary_response(hits[0])
+    codex_grants = bool(hits and client == "codex")
+    if codex_grants:
+        if unc_hit is not None or not user_words.valid_session_id(payload.get("session_id")):
+            return boundary_response(hits[0])
+        _, grant_trace, _, _ = user_words.codex_hook_session(payload, interactive_only=True)
+        if grant_trace is None:
+            return boundary_response(hits[0], "identity")
+
+        def rescan(granted_roots):
+            rescanned, _ = _check_tool_boundary(
+                tool_name, display_tool, args, raw_input, command, boundary_payload,
+                (context[0], granted_roots, *context[2:]), native=True,
+            )
+            return rescanned
+
+        grant_status, grant_action, grant_paths = _codex_grant_coverage(
+            hits, command, context, rescan, tool_name, state_dir, sid, grant_trace,
+        )
+        if grant_status != "granted":
+            return boundary_response(hits[0], grant_status)
     static_decision, heavy_tickets = _screen_dispatch(payload, tool_name, args, command)
     if static_decision:
         return respond(*static_decision)
@@ -8052,7 +8320,7 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
                 if handoff is not None:
                     return handoff
             call_id = _extract_payload_tool_call_id(payload) if hits else ""
-            for action, target, snippet in hits:
+            for action, target, snippet in (() if codex_grants else hits):
                 if not _reconcile_and_check_boundary_lease_locked(
                     sid, state_dir, trace, action, target, base_cwd, protected_state=roots.protected_state,
                     call_id=call_id, tool_name=tool_name,
@@ -8063,13 +8331,38 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
                 return respond(*decision)
             try:
                 if native:
-                    return _claude_check_polling(tool_name, args, sid, base_cwd, state_dir, logs_dir, client=client)
-                projects = payload.get("workspacePaths")
-                workspace_paths = projects if isinstance(projects, list) else []
-                return _check_polling_locked(tool_name, args, sid, base_cwd, workspace_paths, trace, state_dir, logs_dir)
+                    result = _claude_check_polling(tool_name, args, sid, base_cwd, state_dir, logs_dir, client=client)
+                else:
+                    projects = payload.get("workspacePaths")
+                    workspace_paths = projects if isinstance(projects, list) else []
+                    result = _check_polling_locked(tool_name, args, sid, base_cwd, workspace_paths, trace, state_dir, logs_dir)
             except (OSError, ValueError) as exc:
                 log_event("PreToolUse:poll_state_error", sid, f"轮询状态未更新（{exc}）", logs_dir, client=client)
-                return allow
+                result = allow
+        if not codex_grants:
+            return result
+        polling_decision = (result.get("hookSpecificOutput") or {}).get("permissionDecision")
+        if polling_decision in ("deny", "ask") or result.get("continue") is False:
+            return respond("deny", (result.get("hookSpecificOutput") or {}).get("permissionDecisionReason")
+                           or "当前调用未通过工具检查。")
+        if before_grant_commit is not None:
+            blocked = before_grant_commit()
+            if blocked is not None:
+                return blocked
+        from _lib.action_grants import check_grants
+
+        if grant_action is not None:
+            from _lib.grant_git import git_scope, release_precondition
+
+            scope = grant_action["scope"]
+            if not release_precondition(scope, grant_action) or git_scope(base_cwd) != scope:
+                return boundary_response(hits[0], "release_precondition")
+
+        grant_status = check_grants(
+            state_dir, sid, time.time(), action=grant_action, paths=grant_paths, trace=grant_trace, consume=True,
+            tool_id=_extract_payload_tool_call_id(payload),
+        )
+        return result if grant_status == "granted" else boundary_response(hits[0], grant_status)
     except Exception as exc:
         with contextlib.suppress(OSError, ValueError):
             log_event("PreToolUse:state_error", sid, f"工具门禁状态未更新（{exc}）", logs_dir, client=client)
@@ -8077,7 +8370,7 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
 
 
 def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path] = None,
-                               logs_dir: Optional[Path] = None) -> Dict[str, Any]:
+                               logs_dir: Optional[Path] = None, *, before_grant_commit=None) -> Dict[str, Any]:
     """适配 Claude 与 Codex 的 PreToolUse 请求。"""
     client = str(payload.get("_client") or "claude")
     home_name, env_key = (".codex", "CODEX_HOME") if client == "codex" else (".claude", "CLAUDE_CONFIG_DIR")
@@ -8093,7 +8386,10 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
         "transcriptPath": payload.get("transcript_path"),
         "toolCall": {"name": "run_command", "args": {"Cwd": args.get("workdir") or args.get("Cwd") or args.get("cwd")}},
     }
-    return _pre_tool_use(payload, boundary_payload, client, tool_name, tool_name, raw_input, state_dir, logs_dir)
+    return _pre_tool_use(
+        payload, boundary_payload, client, tool_name, tool_name, raw_input, state_dir, logs_dir,
+        before_grant_commit=before_grant_commit,
+    )
 
 
 def main() -> None:

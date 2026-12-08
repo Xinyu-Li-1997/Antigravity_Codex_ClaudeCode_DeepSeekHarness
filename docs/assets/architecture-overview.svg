@@ -104,7 +104,7 @@
     <text x="774" y="452" class="body">/boost、/plan、/grill-me、/browser、/goal）与多路只读及嵌套子代理；</text>
     <text x="774" y="478" class="body">未指示可写多路走宿主 ask，run_workflow 经 AST 预审 R4 边界。</text>
     <text x="760" y="514" class="body">• Codex（codex）：直接放行 spawn_agent 只读代理与 review / sandbox；</text>
-    <text x="774" y="540" class="body">PreToolUse 覆盖 Bash（越界按 fail-closed deny），并配合 OS 沙箱边界。</text>
+    <text x="774" y="540" class="body">PreToolUse 覆盖 Bash，未授权越界按 fail-closed deny 处理。</text>
     <text x="760" y="576" class="body">• Claude Code（claude）：直接放行 Plan、Agent、--worktree 与 --bg；</text>
     <text x="774" y="602" class="body">三份 readonly-*.md 通过 disallowedTools + dontAsk + maxTurns 平台硬化。</text>
     <text x="760" y="638" class="body">• DeepSeek Harness（dsh）：无标准子代理与生命周期钩子，</text>
@@ -124,6 +124,6 @@
     <text x="54" y="886" class="heading">底层防护：三端单入口钩子（uguard_hook.py）与 DSH 原生文件沙箱</text>
     <text x="54" y="916" class="body">• 三端钩子适配：AGY 窄匹配 4 事件；Codex / Claude 单进程 5 事件（策略落 policy.json，Codex hooks.json 字节零变动护信任哈希）。</text>
     <text x="54" y="942" class="body">• 压缩与交接边界：三端有钩子端默认 advisory；手动 /compact 独立计数不触熔断，AGY 活跃 /goal 不被启发式强杀；DSH 无生命周期钩子。</text>
-    <text x="54" y="968" class="body">• AGY/Claude 外部写续租绑定调用标识与目标，Codex 对 Bash 越界直拒（deny）；Stop 硬核验账单与测试成败，主会话按 R6 复核。</text>
+    <text x="54" y="968" class="body">• AGY/Claude 外部写续租绑定调用标识与目标，Codex 对未授权的 Bash 越界调用返回 deny；Stop 硬核验账单与测试成败，主会话按 R6 复核。</text>
   </g>
 </svg>

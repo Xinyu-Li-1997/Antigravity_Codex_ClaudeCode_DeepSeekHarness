@@ -2654,7 +2654,7 @@ def _canonical_path_key(p: Path) -> str:
 read_bounded_first_line = _fs_safety.read_bounded_first_line
 
 
-def read_codex_rollout_meta(rollout_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def read_codex_rollout_meta(rollout_path: Path, *, interactive_only: bool = False) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """仅读取 rollout 首行元数据，区分主会话与子代理会话"""
     try:
         first_line, too_long = read_bounded_first_line(rollout_path)
@@ -2688,7 +2688,9 @@ def read_codex_rollout_meta(rollout_path: Path) -> Tuple[Optional[Dict[str, Any]
             or (isinstance(agent_nickname, str) and bool(agent_nickname.strip()))
         ):
             source_kind = "subagent"
-        elif isinstance(source, str) and source.casefold() in CODEX_MAIN_SOURCES:
+        elif isinstance(source, str) and source.casefold() in (
+            {"cli", "vscode", "desktop"} if interactive_only else CODEX_MAIN_SOURCES
+        ):
             source_kind = "main"
         else:
             source_kind = "unknown"
@@ -2699,6 +2701,7 @@ def read_codex_rollout_meta(rollout_path: Path) -> Tuple[Optional[Dict[str, Any]
 
 def codex_hook_session(
     payload: Dict[str, Any],
+    *, interactive_only: bool = False,
 ) -> Tuple[str, Optional[Path], Optional[str], bool]:
     """供两个钩子共用，返回会话标识、轨迹、未核实原因与子会话跳过标记。"""
     sid = str(payload.get("session_id") or "").strip()
@@ -2713,7 +2716,13 @@ def codex_hook_session(
     if not raw_path:
         return sid, None, "未提供 transcript_path，无法核实主会话身份", False
     transcript = Path(raw_path).expanduser()
-    meta, error = read_codex_rollout_meta(transcript)
+    if interactive_only:
+        sessions = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+        if (not transcript.is_absolute() or not transcript.is_relative_to(sessions)
+                or ".." in transcript.parts or any(_is_reparse_or_link(p) for p in (transcript, *transcript.parents))
+                or not transcript.is_file() or transcript.stat().st_nlink != 1):
+            return sid, None, "授权需要宿主会话目录中的原始轨迹", False
+    meta, error = read_codex_rollout_meta(transcript, interactive_only=interactive_only)
     if meta and meta["source_kind"] == "subagent":
         return sid, None, None, True
     if not meta:

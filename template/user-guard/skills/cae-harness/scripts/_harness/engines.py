@@ -79,6 +79,7 @@ from .config import (
     _NONINTERACTIVE_ENV,
     _STAGED_NEUTRAL_PREFIX,
     _STAGED_NEUTRAL_SUFFIX,
+    _SYNC_STAGING_DIRS,
     _atomic_text,
     _catalog_rules,
     _clean_git_env,
@@ -4488,6 +4489,7 @@ def _snapshot_ignored_dirs():
                   ['.git', '.venv', 'venv', 'build', 'dist', 'runs', '__pycache__', 'node_modules',
                    '.cache', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'target', '.julia']))
     ignored.add(_REF_INPUTS_DIRNAME)
+    ignored.update(_SYNC_STAGING_DIRS)
     return ignored
 
 
@@ -4609,7 +4611,9 @@ def snapshot_files(root, ignore_dirs=None, ignore_patterns=None, *, fast_stat=No
     regular_files = []
     total_regular_bytes = 0
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=traversal_failed):
-        dirs[:] = sorted(d for d in dirs if d not in ignored and not excluded(Path(directory) / d))
+        current = Path(directory)
+        ignored_here = ignored if current == root else ignored - _SYNC_STAGING_DIRS
+        dirs[:] = sorted(d for d in dirs if d not in ignored_here and not excluded(current / d))
         for name in list(dirs):
             link = Path(directory) / name
             rel = link.relative_to(root).as_posix()

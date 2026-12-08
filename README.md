@@ -72,7 +72,7 @@
 | 运行端 | 配置形态与边界保护 | 当期大版本职责定位与配合方式 |
 | --- | --- | --- |
 | **Antigravity** (`agy`) | `~/.gemini/config/plugins/user-guard`（单入口 4 事件钩子，不动 `GEMINI.md`） | 当期主力交互总控与唯一整篇文稿执笔端；工作区内原生 `/plan`、`/grill-me`、`/teamwork`、`/swarm`、`run_workflow`、`/boost`、`/goal` 与子代理免外置票据直通，保留工作区与禁区写保护 |
-| **Codex** (`codex`) | `~/.codex` 单入口 5 事件钩子（策略存盘保护 `[hooks.state]` 哈希） | 可恢复重度无头编码工兵、数理对抗审查与 `--clean-room` 净室核验主力；单装亦可独立交互研发，越界命令按 fail-closed `deny` 与系统沙箱互补 |
+| **Codex** (`codex`) | `~/.codex` 单入口 5 事件钩子（策略存盘保护 `[hooks.state]` 哈希） | 可恢复重度无头编码工兵、数理对抗审查与 `--clean-room` 净室核验主力；单装亦可独立交互研发，未授权越界按 fail-closed `deny` 处理，并由系统沙箱守卫写入范围 |
 | **Claude Code** (`claude`) | `~/.claude` 单入口 5 事件钩子与平台硬化只读代理 | 异构净室盲读与架构对照辅助端；单装可使用 `Plan`、`Agent`、`--worktree`，支持直连或配套 CC Switch 只读巡检与本地回环路由 |
 | **DeepSeek Harness** (`dsh`) | `~/.dsh` 裁剪规则、三项课题技能与原生文件沙箱 | 轻量快速核查、离线验证脚本执行与跨端 `--clean-room` 盲审辅助端 |
 | **Cloud Gemini**（云端接力） | 5 项同源导出技能 + Google Drive 同步目录 + Linux 沙箱 | 直读云盘源码运行离线 `cae_harness.py`、`coverage_gate.py`、`axiom_kernel.py` 与 `axiom_gate.py`，经云盘交接目录原字节回传本机终验 |

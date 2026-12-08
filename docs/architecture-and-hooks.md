@@ -103,8 +103,12 @@
 1. **纯内存跨机 UNC 拦截与 fail-closed 读写分离禁区**：在空禁区快通道及一切磁盘 `stat` 与 `resolve` 之前，先纯内存识别跨机网络共享路径，杜绝 Win32 SMB 探测发包与挂死。随后依次校验 `deny_read_paths`（含父目录递归检索防穿透与工作区自锁拒绝）及 `deny_write_paths`。
 2. **主力端同端原生编排免票直通与可信 `/teamwork` 单目录绑定**：工作区内主力交互端（`antigravity`）及同端原生多代理工具全面免除外置流计数与票据确认。当主会话真实磁盘轨迹存在人类 `USER_INPUT` `/teamwork` 指令时，在受保护 `state_dir` 登记带 `72` 小时 TTL 与非链接校验的单一 `~/teamwork_projects/<具体项目子目录>` 写白名单，供主会话与 Phase 2 派生子代理共享并回溯原仓锚点（严拒提示词伪造与兄弟项目目录访问）。
 3. **硬拦截裸调无头 CLI 与模型自签 `ack-bill`**：拆壳拦截 `codex exec`、`claude -p`、`dsh --profile headless`、`agy task`、`agy -p` 等裸调命令，并在带钩子会话中硬拒绝模型通过命令行自调 `cae_harness.py ack-bill` 绕过完工核对。
-4. **硬核验外部重负载票据与高危发布操作**：外部重负载核验当前会话有效 `APPROVED` 票据的 `--plan-dir`、`--isolation`、`--write-scope` 子集与 `--verify-cmd` 一致性。`git push`、`git tag` 与 `gh release` 统一触发人工确认。
+4. **硬核验外部重负载票据与高危发布操作**：外部重负载核验当前会话有效 `APPROVED` 票据的 `--plan-dir`、`--isolation`、`--write-scope` 子集与 `--verify-cmd` 一致性。分支推送、标签变更与创建 Release 需要明确批准。Antigravity 和 Claude Code 由宿主确认，Codex 在交互主会话内核对操作授权。
 5. **线性确定性 AST、工作流 `Args` 校验与目录精确续租**：覆盖文件写删、`apply_patch`、`manage_task(send_input)`（只读 `list` 与 `status` 无 `Input` 直接放行）、`run_workflow` 脚本与 `Args` 静态路径绑定、`protected_state` 状态写锁及外部已存在目录精确到子目录自身的续租作用域。
+
+Codex 仅登记用户在本轮 `UserPromptSubmit` 提交的独立授权指令。工具执行前，钩子核对宿主会话轨迹中的用户来源、回合标识与原文摘要，再将 Git 操作与授权时的仓库、唯一 `origin` 端点、引用和提交哈希匹配。打标须通过生产 `release_gate.py check`。推送标签和创建 Release 分别复核远端主分支及标签状态。门禁全部通过后，钩子才在会话锁内扣减该动作的可用次数。无头任务、显式禁区及受保护目录继续按各自规则拒绝。
+
+会话轨迹与授权记录的完整性依赖操作系统隔离。若工具进程与宿主以同一用户运行且可任意改写两者，钩子本身无法证明这些记录未被篡改。
 
 ### 2. 三端单入口钩子热路径、账单不死锁核销与协议映射
 
@@ -118,7 +122,7 @@
 | 客户端 | 全局目录与宿主协议边界 |
 | --- | --- |
 | **Antigravity** (`agy`) | 同步至 `~/.gemini/config/plugins/user-guard`（不含 `fleet-evolve`）；4 类事件走 `uguard_hook.py`，主力端原生多代理免票直通，不动 `~/.gemini/GEMINI.md` |
-| **Codex** (`codex`) | 同步至 `~/.codex`；`hooks.json` 5 类事件每事件 1 个 `uguard_hook.py` 进程，策略仅落 `hooks/state/handoff/policy.json`（切换 `advisory` 与 `enforce` 不改写 `hooks.json` 字节，保护 `[hooks.state]` 信任哈希）；`PreToolUse` 覆盖 `Bash` 并按 fail-closed `deny` 拦截 |
+| **Codex** (`codex`) | 同步至 `~/.codex`；`hooks.json` 5 类事件每事件 1 个 `uguard_hook.py` 进程，策略仅落 `hooks/state/handoff/policy.json`（切换 `advisory` 与 `enforce` 不改写 `hooks.json` 字节，保护 `[hooks.state]` 信任哈希）；`PreToolUse` 覆盖 `Bash`，来源或授权范围无法核实时按 fail-closed 返回 `deny` |
 | **Claude Code** (`claude`) | 同步至 `~/.claude`；向 `settings.json` 合并 5 类单进程 `uguard_hook.py` 事件并同步 `ccswitch_admin.py`；只读代理通过 `disallowedTools`、`permissionMode: dontAsk` 与 `maxTurns` 平台硬化 |
 | **DeepSeek Harness** (`dsh`) | 以受管围栏同步裁剪版 `~/.dsh/AGENTS.md` 与三项课题技能，不动 `.credentials.yaml`；如实标明 `no_lifecycle_hooks` 与 `native_file_sandbox` |
 

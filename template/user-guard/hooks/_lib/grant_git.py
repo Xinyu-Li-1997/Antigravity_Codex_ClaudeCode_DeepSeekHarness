@@ -1,0 +1,196 @@
+# Copyright 2026 Xinyu Li (Xinyu-Li-1997)
+# SPDX-License-Identifier: Apache-2.0
+"""核对会话授权所指的 Git 仓库、对象和发布阶段。"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from .uguard_core import is_reparse_or_link
+
+
+_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_GITHUB = re.compile(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?", re.I)
+
+
+def _git(repo, *args, timeout=3):
+    proc = subprocess.run(
+        ["git", "--no-pager", "--no-optional-locks", "-C", str(repo), *args],
+        cwd=Path(__file__).resolve().parent, stdin=subprocess.DEVNULL,
+        capture_output=True, encoding="utf-8", errors="strict", timeout=timeout,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
+    )
+    return proc.returncode, proc.stdout.rstrip("\r\n"), proc.stderr
+
+
+def _origin_url(repo):
+    endpoints = []
+    for flags in (["--push", "--all"], ["--all"]):
+        rc, url, _ = _git(repo, "remote", "get-url", *flags, "origin")
+        if rc or not url or len(url.splitlines()) != 1:
+            return None
+        endpoints.append(url)
+    return endpoints[0] if endpoints[0] == endpoints[1] else None
+
+
+def git_scope(cwd):
+    """从宿主当前目录读取唯一的 origin 和 HEAD，账本只保留端点摘要。"""
+    if not isinstance(cwd, (str, Path)) or not Path(cwd).is_absolute() or str(cwd).startswith(("//", "\\\\")):
+        return None
+    if any(os.environ.get(key) for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                                           "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")):
+        return None
+    try:
+        rc, value, _ = _git(cwd, "rev-parse", "--show-toplevel", "--absolute-git-dir", "HEAD^{commit}")
+        if rc or len(value.splitlines()) != 3:
+            return None
+        root, git_dir, head = value.splitlines()
+        if not _SHA.fullmatch(head) or not all(Path(p).is_absolute() for p in (root, git_dir)):
+            return None
+        endpoint = _origin_url(root)
+        if endpoint is None:
+            return None
+        return {"repo": str(Path(root).resolve(strict=True)), "git_dir": str(Path(git_dir).resolve(strict=True)),
+                "origin": hashlib.sha256(endpoint.encode("utf-8")).hexdigest(), "head": head}
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _push_config_safe(repo, no_follow_tags):
+    # 命令只有一个 refspec，仍需排除可增加其他推送目标的仓库配置。
+    rc, lines, _ = _git(repo, "config", "--get-regexp",
+                        r"^(remote\.origin\.(mirror|push|receivepack|vcs)|push\.(followtags|recursesubmodules|pushoption)|submodule\.recurse)$")
+    if rc == 1 and not lines:
+        return True
+    if rc != 0:
+        return False
+    for line in lines.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "push.followtags" and no_follow_tags:
+            continue
+        if key in {"remote.origin.mirror", "push.followtags", "submodule.recurse", "push.recursesubmodules"}:
+            if value.lower() in {"false", "no", "off", "0"} or (key == "push.recursesubmodules" and value == "check"):
+                continue
+        return False
+    return True
+
+
+def _exact_source(repo, source, ref, head):
+    if source == "HEAD" or source == head:
+        return True
+    prefix = "refs/tags/" if ref.startswith("refs/tags/") else "refs/heads/"
+    expected = source if source.startswith("refs/") else prefix + source
+    rc, resolved, err = _git(repo, "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", source)
+    if rc or err.strip() or resolved != expected:
+        return False
+    rc, target, _ = _git(repo, "rev-parse", "--verify", "--end-of-options", resolved + "^{commit}")
+    return rc == 0 and target == head
+
+
+def _production_gate(scope, tag):
+    # 从当前安装的钩子定位配套技能，绝不在用户课题目录搜索同名脚本。
+    package = Path(__file__).resolve().parents[2]
+    script = package / "skills" / "cae-harness" / "scripts" / "release_gate.py"
+    if not script.is_file() or any(is_reparse_or_link(p) for p in (script, *script.parents)):
+        return False
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-X", "utf8", str(script), "check", "--repo", scope["repo"],
+         "--remote", "origin", "--branch", "main", "--tag", tag],
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=7,
+        cwd=package, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
+    )
+    if proc.returncode != 0:
+        return False
+    report = json.loads(proc.stdout)
+    return (isinstance(report, dict) and report.get("ok") is True
+            and report.get("production_release_ready") is True and report.get("fixture_mode") is False
+            and report.get("remote") == "origin" and report.get("branch") == "main" and report.get("tag") == tag
+            and report.get("repo") == scope["repo"]
+            and report.get("head_sha") == report.get("remote_branch_sha") == scope["head"])
+
+
+def _remote_tag_ready(scope, ref, *, published):
+    repo = scope["repo"]
+    rc, local_object, _ = _git(repo, "rev-parse", "--verify", "--end-of-options", ref)
+    if rc or not _SHA.fullmatch(local_object):
+        return False
+    rc, local_commit, _ = _git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+    if rc or local_commit != scope["head"]:
+        return False
+    rc, value, _ = _git(repo, "ls-remote", "origin", "refs/heads/main", "refs/tags/*", timeout=5)
+    if rc:
+        return False
+    refs = {}
+    for line in value.splitlines():
+        sha, sep, name = line.partition("\t")
+        if not sep or not _SHA.fullmatch(sha) or name in refs:
+            return False
+        refs[name] = sha
+    if refs.get("refs/heads/main") != scope["head"]:
+        return False
+    tags = [name for name in refs if name.casefold() == ref.casefold()]
+    if published:
+        return tags == [ref] and refs[ref] == local_object and refs.get(ref + "^{}", local_object) == local_commit
+    return not tags
+
+
+def _gh_destination(repo, requested):
+    url = _origin_url(repo)
+    match = _GITHUB.fullmatch(url or "")
+    if not match:
+        return False
+    slug = match[1].casefold()
+    requested = requested.casefold()
+    return requested == "github.com/" + slug or (
+        requested == slug and os.environ.get("GH_HOST", "github.com").casefold() == "github.com"
+    )
+
+
+def _committed_notes(scope, cwd, notes):
+    repo = Path(scope["repo"])
+    path = Path(cwd) / notes
+    if ".." in path.parts or not path.is_relative_to(repo) or not path.is_file():
+        return False
+    if any(is_reparse_or_link(p) for p in (path, *path.parents)) or path.stat().st_nlink != 1:
+        return False
+    name = path.relative_to(repo).as_posix()
+    rc, entry, _ = _git(repo, "ls-tree", "-z", scope["head"], "--", ":(literal)" + name)
+    metadata, _, filename = entry.partition("\t")
+    words = metadata.split()
+    if rc or filename != name + "\0" or len(words) != 3 or words[0] not in {"100644", "100755"} or words[1] != "blob":
+        return False
+    rc, blob, _ = _git(repo, "hash-object", "--no-filters", "--", name)
+    return rc == 0 and blob == words[2]
+
+
+def release_precondition(scope, action):
+    """已取得该仓库对应的授权后，复核一次当前发布阶段，不轮询 CI。"""
+    repo, head = scope["repo"], scope["head"]
+    kind, ref = action["kind"], action["ref"]
+    try:
+        if _git(repo, "check-ref-format", ref)[0] != 0:
+            return False
+        if kind in {"push_branch", "push_tag"}:
+            if not _push_config_safe(repo, action["no_follow_tags"]):
+                return False
+            if not _exact_source(repo, action["source"], ref, head):
+                return False
+        if kind == "push_branch":
+            return True
+        if not _GITHUB.fullmatch(_origin_url(repo) or ""):
+            return False
+        if kind == "tag_create":
+            return _production_gate(scope, ref.removeprefix("refs/tags/"))
+        if kind == "release_create":
+            if not _gh_destination(repo, action["repo_arg"]):
+                return False
+            if action.get("notes_file") and not _committed_notes(scope, action["cwd"], action["notes_file"]):
+                return False
+        return kind in {"push_tag", "release_create"} and _remote_tag_ready(scope, ref, published=kind == "release_create")
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+        return False

@@ -47,8 +47,9 @@ SOURCE_EXTENSIONS = {'.f90', '.f95', '.f03', '.f08', '.f', '.for', '.c', '.cpp',
 NAMED_TEXT_FILES = {'CMakeLists.txt', 'Makefile', 'makefile', 'GNUmakefile', 'Dockerfile', 'NOTICE', 'LICENSE', 'COPYING'}
 
 
+_SYNC_STAGING_DIRS = frozenset({'.tmp.driveupload', '.tmp.drivedownload'})
 IGNORED_DIRS = {'.git', '.hg', '.svn', '__pycache__', '.pytest_cache', 'node_modules', '.venv', 'venv',
-                'env', 'build', 'dist', 'target', '.idea', '.vscode', '.gemini', '.antigravity-ide'}
+                'env', 'build', 'dist', 'target', '.idea', '.vscode', '.gemini', '.antigravity-ide'} | _SYNC_STAGING_DIRS
 
 
 EXIT_CODES = {'ok': 0, 'failed': 1, 'scope_violation': 1, 'verification_failed': 2,

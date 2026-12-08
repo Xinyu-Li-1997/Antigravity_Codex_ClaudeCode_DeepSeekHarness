@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -227,6 +228,17 @@ def dispatch_hook_event(
         if handoff.get("continue") is False:
             return handoff
         if os.environ.get("CAE_HARNESS_DEPTH", "").strip() in ("", "0"):
+            if client == "codex":
+                try:
+                    from _lib.action_grants import parse_grants, record_prompt_grants
+
+                    grants = parse_grants(payload.get("prompt"))
+                    if grants:
+                        _, trace, _, _ = user_words.codex_hook_session(payload, interactive_only=True)
+                        if trace is not None:
+                            record_prompt_grants(state_dir, payload, grants, trace, time.time())
+                except (ImportError, OSError, ValueError, RuntimeError, OverflowError):
+                    handoff = {**handoff, "systemMessage": "会话授权状态未能更新，请核对本端安装和状态目录。"}
             try:
                 import session_context_loader  # noqa: E402
 
@@ -249,11 +261,29 @@ def dispatch_hook_event(
 
     if ev == "PreToolUse":
         import status_guard  # noqa: E402
-        r1 = status_guard.handle_claude_pre_tool_use({**payload, "_client": client}, state_dir, log_dir)
+
+        handoff_response = None
+
+        def before_grant_commit():
+            nonlocal handoff_response
+            handoff_response = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
+            specific = handoff_response.get("hookSpecificOutput") or {}
+            if specific.get("permissionDecision") == "deny":
+                return handoff_response
+            if specific.get("permissionDecision") == "ask" or handoff_response.get("continue") is False:
+                return pre_tool_failure(client, specific.get("permissionDecisionReason") or "当前调用受会话交接约束。")
+            return None
+
+        r1 = status_guard.handle_claude_pre_tool_use(
+            {**payload, "_client": client}, state_dir, log_dir,
+            before_grant_commit=before_grant_commit if client == "codex" else None,
+        )
         hso1 = r1.get("hookSpecificOutput") if isinstance(r1.get("hookSpecificOutput"), dict) else {}
-        if hso1.get("permissionDecision") == "deny":
+        if hso1.get("permissionDecision") == "deny" or r1.get("continue") is False:
             return r1
-        r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
+        r2 = handoff_response if handoff_response is not None else _run_native_handoff(
+            payload, ev, client, handoff_dir, handoff_mode, compact_limit,
+        )
         return _merge_pre_tool_responses(r1, r2)
 
     if ev == "Stop":

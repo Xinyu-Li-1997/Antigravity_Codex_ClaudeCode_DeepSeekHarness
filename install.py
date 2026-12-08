@@ -91,6 +91,7 @@ HOOK_LIB_FILES = (
     "transcript_adapter.py",
     "hook_io.py",
 )
+CODEX_HOOK_LIB_FILES = (*HOOK_LIB_FILES, "action_grants.py", "grant_git.py")
 CLAUDE_RETIRED_SCRIPTS = ("background_status.py", "read_delegation_guard.py", "receipts_stop.py")
 UPSTREAM_ONLY_SKILLS = frozenset({"fleet-evolve"})
 _CLIENT_RULE_BLOCK_RE = re.compile(r"<!--\s*@client:([A-Za-z,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
@@ -1882,12 +1883,12 @@ def _template_mirror_entries(template_dir: Path) -> List[Tuple[Path, Path]]:
     return entries
 
 
-def _hook_lib_manifest(hooks_template_dir: Path) -> List[Tuple[Path, str]]:
+def _hook_lib_manifest(hooks_template_dir: Path, names: Tuple[str, ...] = HOOK_LIB_FILES) -> List[Tuple[Path, str]]:
     """统一返回 hooks/_lib 共享库清单（按存在性保护并行扩展期）。"""
     src_lib_dir = hooks_template_dir / "_lib"
     return [
         (src_lib_dir / lib_name, f"hooks/_lib/{lib_name}")
-        for lib_name in HOOK_LIB_FILES
+        for lib_name in names
         if (src_lib_dir / lib_name).is_file()
     ]
 
@@ -1929,7 +1930,7 @@ def _client_asset_sources(client: str, repo_root: Path) -> List[Tuple[Path, str]
             (template / "rules/AGENTS.md", "AGENTS.md"),
             *((source, "agents/" + source.name) for source in sorted((repo_root / "template/codex/agents").glob("*.toml"))),
             *((template / "hooks" / name, "hooks/" + name) for name in _codex_hook_script_names()),
-            *_hook_lib_manifest(template / "hooks"),
+            *_hook_lib_manifest(template / "hooks", CODEX_HOOK_LIB_FILES),
             *skill_sources,
         ]
     if client == "claude":
@@ -3376,10 +3377,8 @@ def _sync_codex_hooks(
         dst_lib_dir = dst_hooks_dir / "_lib"
         if _is_link_or_junction(dst_lib_dir):
             raise ValueError(f"Codex 钩子共享库目录是链接，请先核对: {dst_lib_dir}")
-        for lib_name in HOOK_LIB_FILES:
+        for lib_name in CODEX_HOOK_LIB_FILES:
             src_lib = src_lib_dir / lib_name
-            if not src_lib.is_file():
-                continue
             dst_lib = dst_lib_dir / lib_name
             if _is_link_or_junction(dst_lib):
                 raise ValueError(f"Codex 钩子共享库文件是链接，请先核对: {dst_lib}")
@@ -3392,7 +3391,7 @@ def _sync_codex_hooks(
                 _atomic_write(FileChange(dst_lib, original, src_bytes))
         if dst_lib_dir.is_dir():
             for existing_lib in sorted(dst_lib_dir.glob("*.py")):
-                if existing_lib.name not in HOOK_LIB_FILES:
+                if existing_lib.name not in CODEX_HOOK_LIB_FILES:
                     _validate_path(existing_lib, directory=False)
                     if dry_run:
                         print(f"[Dry-Run CLEAN] 将清理 Codex 废弃共享库文件 {existing_lib}")
@@ -3461,10 +3460,9 @@ def _validate_codex_assets(
         src_lib_dir = codex_template_dir.parent / "user-guard" / "hooks" / "_lib"
         if os.path.lexists(src_lib_dir):
             _validate_path(src_lib_dir, directory=True)
-        for lib_name in HOOK_LIB_FILES:
+        for lib_name in CODEX_HOOK_LIB_FILES:
             src_lib = src_lib_dir / lib_name
-            if os.path.lexists(src_lib):
-                _decode_utf8(src_lib, _validate_path(src_lib, directory=False, allow_hardlinks=True).read_bytes())
+            _decode_utf8(src_lib, _validate_path(src_lib, directory=False, allow_hardlinks=True).read_bytes())
             _validate_path(hooks_dir / "_lib" / lib_name, directory=False)
         for rel in ("state", "state/handoff", "state/session-context", "state/user-words", "logs"):
             _validate_path(hooks_dir / rel, directory=True)
@@ -6323,6 +6321,8 @@ def _uninstall_codex_hooks_and_scripts(codex_root: Path, dry_run: bool) -> None:
         if not remaining_custom_cmds:
             _remove_validated_dir_tree(hooks_dir / "state", "Codex 钩子运行态目录", dry_run)
             _remove_validated_dir_tree(hooks_dir / "logs", "Codex 钩子日志目录", dry_run)
+        else:
+            _remove_validated_dir_tree(hooks_dir / "state" / "action_grants", "Codex 会话操作授权", dry_run)
 
 
 def _uninstall_claude_router_managed_files(claude_root: Path, repo_root: Path, dry_run: bool) -> None:

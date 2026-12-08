@@ -82,7 +82,7 @@
 
     <rect x="56" y="688" width="620" height="96" rx="10" fill="#ffffff" stroke="#86efac"/>
     <text x="74" y="712" class="subhead" style="fill:#166534">情形 A2 · 宿主确认或沙箱约束</text>
-    <text x="74" y="736" class="body">• AGY/Claude 未指示的可写多代理弹宿主 ask；Codex 越界按 fail-closed deny</text>
+    <text x="74" y="736" class="body">• AGY/Claude 未指示的可写多代理弹宿主 ask；Codex 未授权越界按 fail-closed deny</text>
     <text x="74" y="760" class="body">• DSH 无标准子代理与生命周期钩子，靠裁剪规则与原生文件沙箱约束</text>
   </g>
 

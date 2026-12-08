@@ -117,7 +117,7 @@
 
     <rect x="50" y="586" width="632" height="88" rx="10" fill="#ffffff" stroke="#a7e3c4"/>
     <text x="68" y="610" class="subhead">权限与职责边界</text>
-    <text x="68" y="634" class="small">• AGY / Claude 未指示的可写多代理交宿主 ask；Codex 越界按 fail-closed deny 拦截</text>
+    <text x="68" y="634" class="small">• AGY / Claude 未指示的可写多代理交宿主 ask；Codex 未授权越界按 fail-closed deny 拦截</text>
     <text x="68" y="656" class="small">• 全程守卫 R4 项目目录外写边界；同端只读不替代跨模型独立盲审</text>
   </g>
 
