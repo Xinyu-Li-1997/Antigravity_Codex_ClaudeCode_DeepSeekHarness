@@ -1002,6 +1002,8 @@ def build_read_plan(
         'target_root': str(root_path),
         'cross_client_mode': mode_norm,
         'focus': focus,
+        'isolation': eff_iso or None,
+        'clean_room': eff_iso == 'clean_room',
         'recommended_layers': recommended_layers,
         'single_session_safe': single_session_safe,
         'summary_line': summary_line,

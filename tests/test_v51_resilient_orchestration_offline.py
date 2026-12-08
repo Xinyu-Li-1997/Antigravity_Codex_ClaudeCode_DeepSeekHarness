@@ -1585,6 +1585,25 @@ class AutoMicroShardingCheckpointAndHeterogeneousBoostTests(_V51BaseTestCase):
         self.assertGreaterEqual(len(ext_streams), 1)
         self.assertGreaterEqual(len(p1_roles), 2)
 
+        # clean-room 导出：顶层隔离字段、CLEAN_ROOM 常量与外部深究流都必须携带净室语义
+        wf_clean = repo / '.cae' / 'boost_clean.py'
+        with mock.patch.object(READ_PLAN, 'probe_backends', return_value=engines), \
+             mock.patch.object(READ_PLAN, '_headless_tunables', return_value={'default_shard_tokens': 20000}), \
+             mock.patch.object(READ_PLAN, '__file__', str(trusted_harness.parent / '_harness' / 'read_plan.py')):
+            rc_clean, _ = self.capture(READ_PLAN.cmd_read_plan, self.args(
+                'read-plan', '--caller', 'antigravity', '--target', str(repo),
+                '--plan-dir', str(self.plan_dir), '--clean-room',
+                '--workflow-mode', 'heterogeneous-boost',
+                '--emit-native-workflow', str(wf_clean),
+            ))
+        self.assertEqual(rc_clean, 0)
+        clean_src = wf_clean.read_text(encoding='utf-8')
+        self.assertIn('CLEAN_ROOM = True', clean_src)
+        clean_res, _, _ = asyncio.run(_run_boost_script(clean_src, False))
+        clean_spec = json.loads(Path(clean_res['boost_external_spec_file']).read_text(encoding='utf-8'))
+        self.assertTrue(clean_spec)
+        self.assertTrue(all(stream.get('clean_room') is True for stream in clean_spec), clean_spec)
+
         p2_res, p2_roles, p2_tools = asyncio.run(_run_boost_script(p2_src, True))
         self.assertTrue(p2_res.get('r6_host_verification_required'))
         # Phase 1 全量命中检查点零重跑，仅运行 Phase 3 对抗复核代理！
