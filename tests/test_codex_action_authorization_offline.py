@@ -14,6 +14,12 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS = ROOT / "template" / "user-guard" / "hooks"
 sys.path.insert(0, str(HOOKS))
@@ -50,7 +56,7 @@ class CodexActionAuthorizationTests(unittest.TestCase):
         self.turn = str(uuid4())
         for directory in (self.project, self.outside, self.sibling, self.state, self.logs, self.policy):
             directory.mkdir()
-        self.enterContext(patch.dict(os.environ, {
+        self.enterContext(patch_environ({
             "CAE_HARNESS_DEPTH": "0", "LOCALAPPDATA": str(self.root), "CODEX_HOME": str(codex_home),
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_COUNT": "0",
         }))
@@ -214,7 +220,7 @@ class CodexActionAuthorizationTests(unittest.TestCase):
 
     def test_headless_protected_denied_and_policy_paths_remain_blocked(self):
         self.prompt(f"授权推送 main；授权写入 {self.root}")
-        with patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
             self.assert_denied(self.pre(self.push), "无头子任务")
             self.prompt("授权发布 V5.1.1")
         self.assert_denied(self.pre(self.release_commands[0]), "缺少对应授权")

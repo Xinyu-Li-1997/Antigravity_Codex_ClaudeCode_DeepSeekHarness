@@ -20,6 +20,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'template' / 'user-guard' / 'skills' / 'cae-harness' / 'scripts' / 'cae_harness.py'
 for installed_key in (
@@ -98,7 +104,7 @@ class HarnessTests(unittest.TestCase):
         }
         clean_env['USER_GUARD_STATE_DIR'] = str(self.root / 'state')
         clean_env['LOCALAPPDATA'] = str(self.root / 'local-app-data')
-        env_patch = patch.dict(os.environ, clean_env, clear=True)
+        env_patch = patch_environ(clean_env, clear=True)
         env_patch.start()
         self.addCleanup(env_patch.stop)
         home_patch = patch.object(harness.Path, 'home', return_value=self.root)
@@ -122,7 +128,7 @@ class HarnessTests(unittest.TestCase):
     def four_backends(self):
         engines = backends()
         with patch.object(harness, '_claude_home', return_value=(self.root / 'claude', False)), \
-             patch.object(harness, '_dsh_home', return_value=(self.root / 'dsh', False)), patch.dict(os.environ, {}, clear=True):
+             patch.object(harness, '_dsh_home', return_value=(self.root / 'dsh', False)), patch_environ({}, clear=True):
             engines['claude'] = harness._claude_info('claude.exe')
             engines['dsh'] = harness._dsh_info('dsh.cmd')
         engines['claude'].update(llm_configured=True, llm_source='settings_env', model='kimi-k3',
@@ -184,7 +190,7 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(harness.choose_engine(engines, caller, 'cc:kimi-k3'), 'claude:kimi-k3')
                 parsed = self.args('probe', '--caller', caller, '--claude-input-budget', '30000', '--dsh-input-budget', '40000')
                 self.assertEqual((parsed.claude_input_budget, parsed.dsh_input_budget), (30000, 40000))
-        with patch.dict(os.environ, {'CAE_HARNESS_CALLER': 'cc'}, clear=True):
+        with patch_environ({'CAE_HARNESS_CALLER': 'cc'}, clear=True):
             self.assertEqual(harness.resolve_caller('auto'), 'claude')
         self.assertEqual(harness.resolve_caller('agy'), 'antigravity')
         engines['agy']['available'] = engines['codex']['available'] = False
@@ -237,7 +243,7 @@ class HarnessTests(unittest.TestCase):
         (self.root / 'settings.json').write_text(json.dumps({'env': {'ANTHROPIC_AUTH_TOKEN': 'fixture-token',
             'ANTHROPIC_MODEL': 'kimi-k3'}}), encoding='utf-8')
         (self.root / '.env').write_text('DEEPSEEK_API_KEY="fixture-dsh-secret"\n', encoding='utf-8')
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness, '_find_binary', return_value='fixture'), \
+        with patch_environ({}, clear=True), patch.object(harness, '_find_binary', return_value='fixture'), \
              patch.object(harness, '_codex_home', return_value=(self.root, False)), \
              patch.object(harness, '_agy_home', return_value=(self.root, False)), \
              patch.object(harness, '_claude_home', return_value=(self.root, False)), \
@@ -265,7 +271,7 @@ class HarnessTests(unittest.TestCase):
         for doc, expected in cases:
             with self.subTest(source=expected, doc=doc):
                 settings.write_text(json.dumps(doc), encoding='utf-8')
-                with patch.dict(os.environ, {}, clear=True), patch.object(harness, '_claude_home', return_value=(self.root, False)):
+                with patch_environ({}, clear=True), patch.object(harness, '_claude_home', return_value=(self.root, False)):
                     info = harness._claude_info('claude.exe')
                 self.assertEqual(info['llm_source'], expected)
                 with patch.object(harness, 'run_process') as run:
@@ -277,7 +283,7 @@ class HarnessTests(unittest.TestCase):
                         harness._verify_claude_llm_ready(info)
                         run.assert_not_called()
         (self.root / '.credentials.json').write_text('{}', encoding='utf-8')
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness, '_claude_home', return_value=(self.root, False)):
+        with patch_environ({}, clear=True), patch.object(harness, '_claude_home', return_value=(self.root, False)):
             info = harness._claude_info('claude.exe')
         self.assertEqual(info['llm_source'], 'credentials_file')
         for payload, succeeds in (({'loggedIn': True}, True), ({'loggedIn': False}, False), ({'loggedIn': 'true'}, False), ([], False)):
@@ -299,7 +305,7 @@ class HarnessTests(unittest.TestCase):
         alternate = {**info, 'binary': 'claude.exe', 'windows_interop': True, 'config_home': str(self.root / 'windows')}
         results = [subprocess.CompletedProcess([], 0, '{"loggedIn":false}', ''),
                    subprocess.CompletedProcess([], 0, '{"loggedIn":true}', '')]
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness, '_is_posix', return_value=True), \
+        with patch_environ({}, clear=True), patch.object(harness, '_is_posix', return_value=True), \
              patch.object(harness, '_find_windows_claude_in_wsl', return_value='claude.exe'), \
              patch.object(harness, '_claude_info', return_value=alternate), \
              patch.object(harness, '_run_claude_auth', side_effect=results) as auth:
@@ -327,7 +333,7 @@ class HarnessTests(unittest.TestCase):
             'routes': [{'prefix': 'deepseek', 'key_from_card': 'DeepSeek'}]}), encoding='utf-8')
         (self.root / 'settings.json').write_text(json.dumps({'env': {'ANTHROPIC_AUTH_TOKEN': 'via-router',
             'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8240', 'ANTHROPIC_MODEL': 'kimi-k3'}}), encoding='utf-8')
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness, '_claude_home', return_value=(self.root, False)):
+        with patch_environ({}, clear=True), patch.object(harness, '_claude_home', return_value=(self.root, False)):
             info = harness._claude_info('claude.exe')
         self.assertEqual(info['llm_source'], 'local_router')
 
@@ -387,7 +393,7 @@ class HarnessTests(unittest.TestCase):
                     self.assertEqual(command[command.index('--tools') + 1], 'Read,Grep,Glob,Edit,Write,Bash')
                     self.assertEqual(command[command.index('--permission-mode') + 1], 'bypassPermissions')
                 return subprocess.CompletedProcess(command, 0, json.dumps(envelope), '[claude-code:unrecognized_model] fixture warning')
-            with self.subTest(readonly=readonly), patch.dict(os.environ, {'CAE_CLAUDE_HOME': engines['claude']['config_home']}), \
+            with self.subTest(readonly=readonly), patch_environ({'CAE_CLAUDE_HOME': engines['claude']['config_home']}), \
                  patch.object(harness, 'run_process', side_effect=run):
                 receipt = {}
                 result = harness.invoke_engine('cc:kimi-k3', self.root, '审查输入', engines, harness.TASK_JSON_SCHEMA,
@@ -411,7 +417,7 @@ class HarnessTests(unittest.TestCase):
         for env, dotenv, yaml, expected in cases:
             (self.root / '.env').write_text(dotenv, encoding='utf-8')
             (self.root / '.credentials.yaml').write_text(yaml, encoding='utf-8')
-            with self.subTest(source=expected, yaml=yaml), patch.dict(os.environ, env, clear=True), \
+            with self.subTest(source=expected, yaml=yaml), patch_environ(env, clear=True), \
                  patch.object(harness, '_dsh_home', return_value=(self.root, False)), \
                  patch.object(harness, 'run_process') as run:
                 info = harness._dsh_info('dsh.cmd')
@@ -524,16 +530,16 @@ class HarnessTests(unittest.TestCase):
         dsh = self.root / 'AppData/Local/Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd'
         dsh.parent.mkdir(parents=True)
         dsh.write_bytes(b'fixture')
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.root / 'AppData/Local')}, clear=True), \
+        with patch_environ({'LOCALAPPDATA': str(self.root / 'AppData/Local')}, clear=True), \
              patch.object(harness, '_is_posix', return_value=False), patch.object(harness.shutil, 'which', side_effect=lambda name: 'claude.cmd' if name == 'claude' else None):
             self.assertEqual(harness._find_claude(), str(native))
             self.assertEqual(harness._find_dsh(), str(dsh))
-        with patch.dict(os.environ, {'CAE_CLAUDE_HOME': str(self.root / 'override-cl'), 'CLAUDE_CONFIG_DIR': str(self.root / 'native-cl'),
+        with patch_environ({'CAE_CLAUDE_HOME': str(self.root / 'override-cl'), 'CLAUDE_CONFIG_DIR': str(self.root / 'native-cl'),
                                      'CAE_DSH_HOME': str(self.root / 'override-ds'), 'DSH_HOME': str(self.root / 'native-ds')}, clear=True), \
              patch.object(harness, '_is_posix', return_value=True):
             self.assertEqual(harness._claude_home('claude.exe'), (self.root / 'override-cl', True))
             self.assertEqual(harness._dsh_home('dsh.cmd'), (self.root / 'override-ds', True))
-        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': 'ignored-cl', 'DSH_HOME': 'ignored-ds'}, clear=True), \
+        with patch_environ({'CLAUDE_CONFIG_DIR': 'ignored-cl', 'DSH_HOME': 'ignored-ds'}, clear=True), \
              patch.object(harness, '_is_posix', return_value=True), patch.object(harness, '_windows_env', return_value='windows-home'), \
              patch.object(harness, '_wsl_path', return_value=str(self.root)), patch.object(harness.shutil, 'which', return_value='wslpath'):
             self.assertEqual(harness._claude_home('claude.exe'), (self.root / '.claude', True))
@@ -592,7 +598,7 @@ class HarnessTests(unittest.TestCase):
         for name in ('external:x', 'sdk:x'):
             with self.assertRaises(harness.HarnessError):
                 harness.choose_engine(engines, 'codex', name)
-        with patch.dict(os.environ, {}, clear=True):
+        with patch_environ({}, clear=True):
             self.assertEqual(harness.resolve_caller('auto'), 'caller')
         with self.assertRaises(harness.HarnessError):
             harness.choose_engine(engines, 'caller')
@@ -602,7 +608,7 @@ class HarnessTests(unittest.TestCase):
         (self.root / 'models_cache.json').write_text(json.dumps({'models': [{'slug': 'chosen', 'context_window': 500000,
             'max_context_window': 872000, 'effective_context_window_percent': 95}]}), encoding='utf-8')
         with patch.object(harness, '_find_binary', return_value='fake'), patch.object(harness, '_codex_home', return_value=(self.root, False)), \
-             patch.dict(os.environ, {'CAE_AGY_HOME': str(self.root)}, clear=True), patch.object(harness, 'run_process') as runner:
+             patch_environ({'CAE_AGY_HOME': str(self.root)}, clear=True), patch.object(harness, 'run_process') as runner:
             result = harness.probe_backends()
         runner.assert_not_called()
         self.assertEqual(set(result), {'codex', 'agy', 'claude', 'dsh'})
@@ -635,7 +641,7 @@ class HarnessTests(unittest.TestCase):
         (self.root / 'models_cache.json').write_text(json.dumps(cache), encoding='utf-8')
         with patch.object(harness, '_find_binary', return_value='fake'), \
              patch.object(harness, '_codex_home', return_value=(self.root, False)), \
-             patch.dict(os.environ, {'CAE_AGY_HOME': str(self.root)}, clear=True):
+             patch_environ({'CAE_AGY_HOME': str(self.root)}, clear=True):
             for slug, expected in (('user-choice', 200000), ('unknown-choice', None)):
                 (self.root / 'config.toml').write_text(f'model = "{slug}"\n', encoding='utf-8')
                 result = harness.probe_backends()['codex']
@@ -664,7 +670,7 @@ class HarnessTests(unittest.TestCase):
         }
         for path, contents in files.items():
             path.write_text(contents, encoding='utf-8')
-        with patch.dict(os.environ, {'CAE_CODEX_HOME': str(codex_root), 'CAE_AGY_HOME': str(agy_root)}, clear=True), \
+        with patch_environ({'CAE_CODEX_HOME': str(codex_root), 'CAE_AGY_HOME': str(agy_root)}, clear=True), \
              patch.object(harness, '_find_binary', side_effect=['native-codex', 'native-agy', None, None]), \
              patch.object(harness, 'run_process') as runner, patch.object(harness, 'invoke_engine') as invoke:
             code, report = self.capture(harness.cmd_assess, self.args('assess', '--caller', 'codex'))
@@ -808,7 +814,7 @@ assert sys.stdin.readline() == ''
         cache.parent.mkdir(parents=True)
         cache.write_text('{"models": [{"slug": "cached-high"}]}', encoding='utf-8')
         response = subprocess.CompletedProcess(['agy', 'models'], 0, 'vendor-core-xhigh\tVendor Core (XHigh)\n', '')
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness.Path, 'home', return_value=self.root), \
+        with patch_environ({}, clear=True), patch.object(harness.Path, 'home', return_value=self.root), \
              patch.object(harness, '_find_binary', side_effect=[None, 'agy', None, None]), \
              patch.object(harness, 'run_process', return_value=response) as runner:
             code, report = self.capture(harness.cmd_assess, self.args('assess', '--discover-models'))
@@ -844,9 +850,9 @@ assert sys.stdin.readline() == ''
                     harness.cmd_task(self.args('task', '--engine', name + ':default', '--kind', 'math',
                                                '--target', str(self.root), '--task', '检查结果'))
                 invoke.assert_not_called()
-        with patch.dict(os.environ, {'CAE_DEFAULT_TIER': 'ultra'}, clear=True):
+        with patch_environ({'CAE_DEFAULT_TIER': 'ultra'}, clear=True):
             self.assertEqual(harness.select_task_tier(text='不要使用 ultra，检查结果')[0], 'max')
-        with patch.dict(os.environ, {'CAE_DEFAULT_TIER': 'high'}, clear=True):
+        with patch_environ({'CAE_DEFAULT_TIER': 'high'}, clear=True):
             self.assertEqual(harness.select_task_tier(text='检查结果'), ('high', 'env_default_tier'))
 
     def test_explicit_model_has_own_budget_cap(self):
@@ -1003,7 +1009,7 @@ assert sys.stdin.readline() == ''
         fake_exe.write_bytes(b'MZ')
         def fake_which(cmd):
             return {'wslpath': '/usr/bin/wslpath', 'cmd.exe': '/mnt/c/Windows/System32/cmd.exe'}.get(cmd)
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness, '_is_posix', return_value=True), \
+        with patch_environ({}, clear=True), patch.object(harness, '_is_posix', return_value=True), \
              patch.object(harness.Path, 'home', return_value=self.root / 'linux-home'), \
              patch.object(harness.shutil, 'which', side_effect=fake_which), \
              patch.object(harness, '_windows_env', return_value='X:\\Users\\test\\AppData\\Local'), \
@@ -1014,7 +1020,7 @@ assert sys.stdin.readline() == ''
             self.assertTrue(interop)
             self.assertEqual(home, self.root / '.codex')
         sample_models = 'Fetching available models...\nagy-flagship-high\tFlagship Model (High)\nthirdparty-pro-high\tThirdParty Pro (High)\n'
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness.Path, 'home', return_value=self.root), \
+        with patch_environ({}, clear=True), patch.object(harness.Path, 'home', return_value=self.root), \
              patch.object(harness, '_find_binary', return_value='fake-agy'), \
              patch.object(harness, '_codex_home', return_value=(self.root, False)), \
              patch.object(harness, 'run_process', return_value=subprocess.CompletedProcess(['agy', 'models'], 0, sample_models, '')):
@@ -1635,10 +1641,10 @@ assert sys.stdin.readline() == ''
                        '只读核对文档对\u201c最高挡\u201d的描述',
                        '不要省 token，不降档，核对输出排版',
                        '只读核对文档对\u201c省额度\u201d和\u201c用低档\u201d的描述'):
-            with self.subTest(prompt=prompt), patch.dict(os.environ, {'CAE_DEFAULT_TIER': 'ultra'}, clear=True):
+            with self.subTest(prompt=prompt), patch_environ({'CAE_DEFAULT_TIER': 'ultra'}, clear=True):
                 self.assertEqual(harness.select_task_tier(text=prompt, file_count=80, estimated_tokens=900000),
                                  ('max', 'default_flagship_max'))
-            with self.subTest(prompt=prompt, env='high'), patch.dict(os.environ, {'CAE_DEFAULT_TIER': 'high'}, clear=True):
+            with self.subTest(prompt=prompt, env='high'), patch_environ({'CAE_DEFAULT_TIER': 'high'}, clear=True):
                 self.assertEqual(harness.select_task_tier(text=prompt, file_count=80, estimated_tokens=900000),
                                  ('high', 'env_default_tier'))
         self.assertEqual(harness.select_task_tier(text='Review a race condition in message dispatch'),
@@ -1786,7 +1792,7 @@ assert sys.stdin.readline() == ''
             stream = json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'structured_output': TASK}})
             return subprocess.CompletedProcess(command, 0, stream, '')
 
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness, '_is_posix', return_value=True), \
+        with patch_environ({}, clear=True), patch.object(harness, '_is_posix', return_value=True), \
              patch.object(harness.shutil, 'which', side_effect=fake_which), \
              patch.object(harness, '_find_windows_agy_in_wsl', return_value=str(win_agy)), \
              patch.object(harness, '_windows_env', return_value='C:\\Temp'), \
@@ -2426,7 +2432,7 @@ else:
         for discover in (False, True):
             response = subprocess.CompletedProcess(['agy', 'models'], 0, 'gemini-7-pro-high\tGemini Pro (High)\n', '')
             tokens = ['assess', '--caller', 'codex'] + (['--discover-models'] if discover else [])
-            with self.subTest(discover=discover), patch.dict(os.environ, {}, clear=True), \
+            with self.subTest(discover=discover), patch_environ({}, clear=True), \
                  patch.object(harness, '_find_binary', side_effect=lambda name: 'fixture-' + name), \
                  patch.object(harness, '_codex_home', return_value=(homes['codex'], False)), \
                  patch.object(harness, '_agy_home', return_value=(homes['agy'], False)), \
@@ -2758,11 +2764,11 @@ else:
                       'base_url': 'https://api.deepseek.com/anthropic'}
         fake_addr = [(harness.socket.AF_INET, harness.socket.SOCK_STREAM, 6, '', ('198.18.0.212', 0))]
         with patch.object(harness, '_is_posix', return_value=True), \
-             patch.dict(os.environ, {'WSL_DISTRO_NAME': 'Ubuntu-24.04'}, clear=True), \
+             patch_environ({'WSL_DISTRO_NAME': 'Ubuntu-24.04'}, clear=True), \
              patch.object(harness.socket, 'getaddrinfo', return_value=fake_addr):
             with self.assertRaisesRegex(harness.HarnessError, 'Fake-IP'):
                 harness._verify_claude_llm_ready(direct_wsl)
-            with patch.dict(os.environ, {'WSL_DISTRO_NAME': 'Ubuntu-24.04', 'HTTPS_PROXY': 'http://127.0.0.1:7897'}, clear=True):
+            with patch_environ({'WSL_DISTRO_NAME': 'Ubuntu-24.04', 'HTTPS_PROXY': 'http://127.0.0.1:7897'}, clear=True):
                 harness._verify_claude_llm_ready(direct_wsl)
 
     def test_decode_output_json_strips_leaked_deepseek_dsml_stop_tags(self):
@@ -2927,7 +2933,7 @@ else:
         engines['agy']['model'] = 'gemini-9-xenon-high'
         engines['claude']['model'] = 'kimi-k9-max[2m]'
 
-        with patch.dict(os.environ, {'CAE_FLEET_PROFILE': str(profile_path)}):
+        with patch_environ({'CAE_FLEET_PROFILE': str(profile_path)}):
             engines['dsh']['models'] = [dict(item, provider='deepseek_official')
                                         for item in synth_profile['client_catalog_rules']['dsh']['builtin_models']]
             engines['dsh']['model'] = synth_profile['client_catalog_rules']['dsh']['default_model']
@@ -3184,7 +3190,7 @@ else:
             ({'CLAUDECODE': '1'}, 'claude'),
             ({'DSH_SESSION_ID': 'sess-01'}, 'dsh'),
         ):
-            with patch.dict(os.environ, env_map, clear=True):
+            with patch_environ(env_map, clear=True):
                 self.assertEqual(harness.resolve_caller('auto'), expected_caller)
 
         engines = self.four_backends()
@@ -3334,7 +3340,7 @@ else:
              patch.object(harness.Path, 'home', return_value=fake_home), \
              patch.object(harness.shutil, 'which', return_value=str(old_bin)), \
              patch.object(harness, '_find_windows_codex_package_cli', return_value=msix_bin), \
-             patch.dict(os.environ, {'LOCALAPPDATA': str(fake_home / 'AppData' / 'Local')}, clear=True):
+             patch_environ({'LOCALAPPDATA': str(fake_home / 'AppData' / 'Local')}, clear=True):
             self.assertEqual(harness._find_binary('codex'), str(msix_bin))
 
         # 4) WSL 跨子系统互操作：_interop_command 不使用 2>$null 避免 PowerShell 5.1 NativeCommandError，异步排空输出并处理超时；
@@ -3367,7 +3373,7 @@ else:
              patch.object(harness.Path, 'home', return_value=empty_home), \
              patch.object(harness.shutil, 'which', return_value=str(alias_stub)), \
              patch.object(harness, '_find_windows_codex_package_cli', return_value=None), \
-             patch.dict(os.environ, {'LOCALAPPDATA': str(empty_home / 'AppData' / 'Local')}, clear=True):
+             patch_environ({'LOCALAPPDATA': str(empty_home / 'AppData' / 'Local')}, clear=True):
             self.assertIsNone(harness._find_binary('codex'))
 
         def wsl_which(cmd):
@@ -3382,7 +3388,7 @@ else:
              patch.object(harness.shutil, 'which', side_effect=wsl_which), \
              patch.object(harness, '_windows_env', side_effect=harness.HarnessError('no env')), \
              patch.object(harness, '_find_windows_codex_package_cli', return_value=None), \
-             patch.dict(os.environ, {}, clear=True):
+             patch_environ({}, clear=True):
             self.assertIsNone(harness._find_binary('codex'))
 
         # CP936 非 UTF-8 注册表中文路径（含在 UTF-8 中碰巧合法双字节的“目录” \xc4\xbf\xc2\xbc）通过 ACP 代码页无损解码并命中 MSIX CLI
@@ -3407,7 +3413,7 @@ else:
              patch.object(harness, '_windows_env', return_value='C:\\Users\\<user>\\AppData\\Local'), \
              patch.object(harness, '_wsl_path', side_effect=wsl_path_mock), \
              patch.object(harness.subprocess, 'run', side_effect=reg_run_mock), \
-             patch.dict(os.environ, {}, clear=True):
+             patch_environ({}, clear=True):
             self.assertEqual(harness._find_binary('codex'), str(msix_bin))
 
         # install.detect_installed_apps 在 WSL windows_home=None 且仅剩执行别名时不得将互操作标为可用
@@ -3424,7 +3430,7 @@ else:
              patch.object(inst_mod, '_first_executable', return_value=None), \
              patch.object(inst_mod.Path, 'home', return_value=self.root / 'wsl-linux-home'), \
              patch.object(inst_mod.shutil, 'which', side_effect=lambda c: str(wsl_only_alias) if c == 'codex.exe' else None), \
-             patch.dict(os.environ, {}, clear=True):
+             patch_environ({}, clear=True):
             detected = inst_mod.detect_installed_apps()
             self.assertFalse(detected['codex']['interop_available'])
             self.assertIsNone(detected['codex']['interop_evidence'][0]['binary'])
@@ -3497,7 +3503,7 @@ else:
             con.execute('INSERT INTO usage_daily_rollups VALUES (?, ?, ?)', ('p', datetime.date.today().isoformat(), 2))
         con.close()
         before = db.read_bytes()
-        with patch.dict(os.environ, {'CAE_CCSWITCH_DB': str(db)}):
+        with patch_environ({'CAE_CCSWITCH_DB': str(db)}):
             quota = harness.inspect_backend_quota_and_availability('claude', info)
             self.assertEqual(quota['quota_scheme'], 'token_plan')
             self.assertTrue(quota['quota_exceeded'])
@@ -3630,7 +3636,7 @@ else:
         home.mkdir()
         key = 'fixture_deepseek_key_0123456789'
         (home / '.env').write_text('DEEPSEEK_API_KEY=' + key, encoding='utf-8')
-        with patch.object(harness, '_dsh_home', return_value=(home, False)), patch.dict(os.environ, {}, clear=True):
+        with patch.object(harness, '_dsh_home', return_value=(home, False)), patch_environ({}, clear=True):
             info = harness._dsh_info('dsh')
         self.assertEqual(info['credential_source'], 'dotenv_api_key')
         self.assertNotIn(key, json.dumps(info))
@@ -3658,13 +3664,13 @@ else:
                     self.assertEqual('- id: ' + plugin + '\n' in patch_text, not supported)
                 return subprocess.CompletedProcess(command, 0, json.dumps(TASK), '')
             with patch.object(harness, '_dsh_supports_cli_permission_flags', return_value=supported), \
-                 patch.object(harness, 'run_process', side_effect=runner), patch.dict(os.environ, {}, clear=True):
+                 patch.object(harness, 'run_process', side_effect=runner), patch_environ({}, clear=True):
                 self.assertEqual(harness.invoke_engine('dsh:default', target, '读', engines,
                     harness.TASK_JSON_SCHEMA, clean_room=True), TASK)
         (home / '.credentials.yaml').write_text('deepseek-account-platform/main:\n  token: account_fixture_valid_0123456789\n', encoding='utf-8')
         (home / '.env').unlink()
         with patch.object(harness, '_dsh_home', return_value=(home, False)), \
-             patch.dict(os.environ, {'DEEPSEEK_API_KEY': 'stale_key_0123456789'}, clear=True):
+             patch_environ({'DEEPSEEK_API_KEY': 'stale_key_0123456789'}, clear=True):
             engines['dsh'] = harness._dsh_info('dsh')
         self.assertEqual(engines['dsh']['credential_source'], 'account')
         def account_runner(command, cwd, input_text, timeout_sec, env, **kwargs):
@@ -3675,10 +3681,10 @@ else:
             self.assertNotIn('disabled: true', text)
             return subprocess.CompletedProcess(command, 0, json.dumps(TASK), '')
         with patch.object(harness, 'run_process', side_effect=account_runner), \
-             patch.dict(os.environ, {'DEEPSEEK_API_KEY': 'stale_key_0123456789'}, clear=True):
+             patch_environ({'DEEPSEEK_API_KEY': 'stale_key_0123456789'}, clear=True):
             harness.invoke_engine('dsh:default', target, '读', engines, harness.TASK_JSON_SCHEMA, clean_room=True)
 
-    @patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': ''})
+    @patch_environ({'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': ''})
     def test_wp1_plan_lifecycle_batch_receipt_and_pending_accounts(self):
         engines = self.four_backends()
         target = self.root / 'target'
@@ -3867,8 +3873,8 @@ else:
         def plan(caller, channel='native_subagent', *extra):
             return self.capture(harness.cmd_plan, self.args('plan', '--caller', caller, '--channel', channel,
                 '--agent-type', 'Explore', '--target', str(target), '--timeout', '60', *extra))[1]['streams'][0]
-        with patch.object(harness, '_args_backends', return_value=engines), patch.dict(os.environ, {}, clear=True):
-            with patch.dict(os.environ, {'CLAUDE_CODE_SUBAGENT_MODEL': 'fixture-sub', 'ANTHROPIC_MODEL': 'fixture-parent'}):
+        with patch.object(harness, '_args_backends', return_value=engines), patch_environ({}, clear=True):
+            with patch_environ({'CLAUDE_CODE_SUBAGENT_MODEL': 'fixture-sub', 'ANTHROPIC_MODEL': 'fixture-parent'}):
                 stream = plan('cc')
                 self.assertEqual(stream['model_display'], 'inherit -> fixture-sub')
                 self.assertEqual(stream['model'], 'fixture-sub')
@@ -3879,7 +3885,7 @@ else:
                     plan('codex', 'native_swarm')
                 with self.assertRaisesRegex(harness.HarnessError, '不支持原生通道'):
                     plan('dsh', 'native_subagent')
-            with patch.dict(os.environ, {'ANTHROPIC_MODEL': 'fixture-parent'}):
+            with patch_environ({'ANTHROPIC_MODEL': 'fixture-parent'}):
                 self.assertEqual(plan('claude')['model_display'], 'inherit (fixture-parent)')
             agy_home = Path(engines['agy']['config_home'])
             (agy_home / 'config').mkdir(parents=True)
@@ -4008,7 +4014,7 @@ else:
         self.assertEqual(harness._extract_prompt_model_hint('用 `DeepSeek` Harness 模型'), '')
         self.assertEqual(harness._extract_prompt_model_hint('用 DeepSeek 模型'), 'DeepSeek')
 
-    @patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': ''})
+    @patch_environ({'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': ''})
     def test_wp1_batch_quota_fuse_queue_and_other_backend_timeout_isolation(self):
         engines = self.four_backends()
         target = self.root / 'target'
@@ -4083,7 +4089,7 @@ else:
         if os.name == 'nt':
             self.assertFalse(harness._process_options()['creationflags'] & 0x00000004)
 
-    @patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': ''})
+    @patch_environ({'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': ''})
     def test_wp1_heavy_receipt_disable_dryrun_redaction_and_atomic_output(self):
         args = self.args('batch', '--session-id', 'session1', '--plan-dir', str(self.root / 'state' / 'plans'))
         harness._begin_dispatch(args)
@@ -4357,10 +4363,10 @@ else:
                 con.execute('CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, is_current INTEGER, meta TEXT)')
                 con.execute('INSERT INTO providers VALUES (?, ?, ?, ?, ?)',
                             ('card', 'claude', 'Fixture', 1, json.dumps({'usage_script': {'templateType': scheme}})))
-        with patch.dict(os.environ, {}, clear=True):
+        with patch_environ({}, clear=True):
             quota = harness.inspect_backend_quota_and_availability('claude', info)
             self.assertIn('token_plan:no_local_cooldown (remaining_unknown)', quota['quota_summary'])
-            with patch.dict(os.environ, {'CAE_CCSWITCH_DB': str(other)}):
+            with patch_environ({'CAE_CCSWITCH_DB': str(other)}):
                 self.assertEqual(harness._claude_card_quota(info, '')['quota_scheme'], 'balance')
             with contextlib.closing(sqlite3.connect(db)) as con, con:
                 con.execute('UPDATE providers SET meta=?', (json.dumps({'limit_daily_usd': 5}),))
@@ -4377,9 +4383,9 @@ else:
         home = Path(engines['claude']['config_home'])
         home.mkdir(parents=True)
         (home / 'settings.json').write_text(json.dumps({'env': {'CLAUDE_CODE_SUBAGENT_MODEL': 'fixture-sub'}}), encoding='utf-8')
-        with patch.dict(os.environ, {}, clear=True):
+        with patch_environ({}, clear=True):
             self.assertEqual(harness._native_plan_model('claude', engines['claude'], 'inherit')[0], 'fixture-sub')
-            with patch.dict(os.environ, {'CLAUDE_CODE_SUBAGENT_MODEL': 'fixture-env'}):
+            with patch_environ({'CLAUDE_CODE_SUBAGENT_MODEL': 'fixture-env'}):
                 self.assertEqual(harness._native_plan_model('claude', engines['claude'], 'inherit')[0], 'fixture-env')
         home = Path(engines['codex']['config_home'])
         home.mkdir(parents=True)
@@ -4435,7 +4441,7 @@ else:
         common = ['--caller', 'antigravity', '--spec-file', str(spec), '--plan-dir', str(self.root / 'plans')]
         base = {'target': str(target), 'engine': 'codex:review', 'timeout': 60}
         with patch.object(harness, '_args_backends', return_value=engines), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             for command in ('', '   '):
                 spec.write_text(json.dumps([{**base, 'kind': 'gate', 'write_scope': ['a.py'], 'verify_cmd': command}]), encoding='utf-8')
                 with patch.object(harness, 'invoke_engine') as invoke, patch.object(harness, 'run_process') as verify:
@@ -4477,7 +4483,7 @@ else:
         with patch.object(harness, '_begin_dispatch', side_effect=lambda args: setattr(args, '_approved_ticket', ticket)), \
              patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, '_record_quota_exhausted') as record, \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             with patch.object(harness, 'invoke_engine') as invoke:
                 _, result = self.capture(harness.cmd_batch, self.args('batch', '--dry-run'))
                 self.assertEqual(result['streams'][0]['status'], 'quota_exhausted')
@@ -4524,7 +4530,7 @@ else:
         with patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, '_headless_tunables', return_value=hd), \
              patch.object(harness, 'invoke_engine', side_effect=invoke), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             _, result = self.capture(harness.cmd_batch, self.args('batch', '--caller', 'antigravity',
                 '--spec-file', str(spec), '--plan-dir', str(self.root / 'plans')))
         self.assertTrue(all(stream['succeeded'] for stream in result['streams']))
@@ -4565,7 +4571,7 @@ else:
 
         with patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, 'invoke_engine', side_effect=invoke_shared), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             rc, batch_out = self.capture(harness.cmd_batch, self.args(
                 'batch', '--caller', 'antigravity', '--spec-file', str(spec), '--plan-dir', str(self.root / 'plans')))
         self.assertEqual(rc, 0)
@@ -4596,10 +4602,10 @@ else:
             self.assertFalse(harness._scope_matches(forbidden, dir_scopes), forbidden)
         # 2) PLUGIN_DATA / USER_GUARD_STATE_DIR 与 resolve_dispatch_plan_dir 对齐
         custom_pd = self.root / 'custom-plugin-data'
-        with patch.dict(os.environ, {'PLUGIN_DATA': str(custom_pd)}, clear=True):
+        with patch_environ({'PLUGIN_DATA': str(custom_pd)}, clear=True):
             self.assertEqual(harness.resolve_dispatch_plan_dir(), (custom_pd / 'state' / 'dispatch_plans').resolve())
         custom_st = self.root / 'custom-state'
-        with patch.dict(os.environ, {'PLUGIN_DATA': str(custom_pd), 'USER_GUARD_STATE_DIR': str(custom_st)}, clear=True):
+        with patch_environ({'PLUGIN_DATA': str(custom_pd), 'USER_GUARD_STATE_DIR': str(custom_st)}, clear=True):
             self.assertEqual(harness.resolve_dispatch_plan_dir(), (custom_st / 'dispatch_plans').resolve())
         # 3) 局部覆盖 router.json 合并默认路由表且 _claude_card_quota 展开简称别名
         cl_home = self.root / 'partial-router-claude'
@@ -4735,7 +4741,7 @@ else:
             fake_bin = td_p / 'codex'
             fake_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
             fake_bin.chmod(0o755)
-            with unittest.mock.patch.dict(os.environ, {'CODEX_HOME': str(codex_home), 'CAE_CODEX_BINARY': str(fake_bin), 'CAE_PLAN_STATE_DIR': str(plan_dir)}),                  unittest.mock.patch.object(harness, 'invoke_engine', return_value={'summary': 'ok', 'content': 'done', 'evidence': [], 'unverified': []}):
+            with patch_environ({'CODEX_HOME': str(codex_home), 'CAE_CODEX_BINARY': str(fake_bin), 'CAE_PLAN_STATE_DIR': str(plan_dir)}),                  unittest.mock.patch.object(harness, 'invoke_engine', return_value={'summary': 'ok', 'content': 'done', 'evidence': [], 'unverified': []}):
                 code, out = self.capture(harness.cmd_batch, self.args('batch', '--spec-file', str(spec_file), '--caller', 'claude'))
             self.assertNotEqual(code, 0)
             self.assertEqual(out['streams'][0]['status'], 'verification_failed')
@@ -4853,7 +4859,7 @@ else:
         plans = self.root / 'f3-plans'
 
         with patch.object(harness, '_args_backends', return_value=engines), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             _, native_ticket = self.capture(harness.cmd_plan, self.args(
                 'plan', '--caller', 'codex', '--channel', 'native_subagent', '--target', str(target),
                 '--plan-dir', str(plans), '--save-ticket'))
@@ -5027,7 +5033,7 @@ else:
         with patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, '_headless_tunables', return_value=hd), \
              patch.object(harness, 'invoke_engine', side_effect=invoke_short_quota), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             _, res = self.capture(harness.cmd_batch, self.args('batch', '--caller', 'antigravity', '--spec-file', str(spec)))
         self.assertEqual([s['status'] for s in res['streams']], ['quota_exhausted', 'quota_exhausted'])
         self.assertTrue(res['streams'][1].get('queue_aborted'))
@@ -5045,7 +5051,7 @@ else:
         with patch.object(harness, '_begin_dispatch', side_effect=lambda a: setattr(a, '_approved_ticket', approved_f7)), \
              patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, 'invoke_engine') as never_inv, \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             _, res2 = self.capture(harness.cmd_batch, self.args('batch', '--caller', 'antigravity'))
         never_inv.assert_not_called()
         self.assertTrue(res2['streams'][0].get('preflight_blocked'))
@@ -5172,7 +5178,7 @@ else:
         }
         with patch.object(harness, '_begin_dispatch', side_effect=lambda a: setattr(a, '_approved_ticket', fake_ticket)), \
              patch.object(harness, '_args_backends', return_value=engines), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             rc_m, res_m = self.capture(harness.cmd_batch, self.args('batch'))
         self.assertNotEqual(rc_m, 0)
         self.assertEqual(res_m['streams'][0]['status'], 'failed')
@@ -5195,7 +5201,7 @@ else:
 
         with patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, 'invoke_engine', side_effect=touch_both), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             _, merge_out = self.capture(harness.cmd_batch, self.args('batch', '--caller', 'antigravity', '--spec-file', str(merge_spec)))
         s0 = merge_out['streams'][0]
         self.assertEqual(s0['status'], 'scope_violation')
@@ -5511,7 +5517,7 @@ else:
             'GIT_WORK_TREE': str(self.root / 'nonexistent-wt'),
             'GIT_INDEX_FILE': str(self.root / 'nonexistent-idx'),
         }
-        with patch.dict(os.environ, poison_git):
+        with patch_environ(poison_git):
             head = harness._git_head(repo_dir)
             self.assertIsNotNone(head)
             self.assertEqual(len(head), 40)
@@ -5945,7 +5951,7 @@ else:
         base_pf = json.loads((Path(harness.__file__).resolve().parent.parent / 'fleet_profile.json').read_text(encoding='utf-8'))
         base_pf['native_agent_profiles'] = {'codex': {'main_model': 'fixture-code', 'max_parallel_subagents': 3}}
         custom_pf.write_text(json.dumps(base_pf, ensure_ascii=False), encoding='utf-8')
-        with patch.dict(os.environ, {'CAE_FLEET_PROFILE': str(custom_pf)}), \
+        with patch_environ({'CAE_FLEET_PROFILE': str(custom_pf)}), \
              patch.object(harness, '_args_backends', return_value=engines):
             self.assertIn('native_agent_profiles', harness._fleet_profile_summary())
             _, ntk = self.capture(harness.cmd_plan, self.args(
@@ -6072,7 +6078,7 @@ else:
                 captured_calls.append({'spec': spec, 'prompt': prompt, 'kwargs': kwargs})
                 return dict(TASK)
             with patch.object(harness, 'invoke_engine', side_effect=fake_batch_invoke), \
-                 patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+                 patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
                 rc_mix, mix_res = self.capture(harness.cmd_batch, self.args(
                     'batch', '--caller', 'antigravity', '--plan-dir', str(plans),
                     '--session-id', 'v118-sess', '--ticket', tk_new['ticket_id'], '--retry-quota'))
@@ -6505,7 +6511,7 @@ else:
                 }
             return {'summary': 'ok', 'content': 'done', 'evidence': [], 'unverified': []}
 
-        with patch.dict(os.environ, {
+        with patch_environ({
             'CODEX_HOME': str(codex_home),
             'CAE_CODEX_BINARY': str(fake_bin),
             'CAE_PLAN_STATE_DIR': str(plan_dir),
@@ -7960,7 +7966,7 @@ else:
         self.assertEqual(out_plain['changes_status'], 'unknown')
         self.assertIn('未知', out_plain['summary_line'])
 
-    @patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': ''})
+    @patch_environ({'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': ''})
     def test_stage1_dispatch_completion_hard_triggers_reconcile_without_polluting_target(self):
         engines = self.four_backends()
         home = Path(engines['codex']['config_home'])
@@ -8733,7 +8739,7 @@ else:
              patch.object(harness.Path, 'home', return_value=fake_home), \
              patch.object(harness.shutil, 'which', return_value=str(desktop_bin)), \
              patch.object(harness, '_find_windows_codex_package_cli', return_value=msix_bin), \
-             patch.dict(os.environ, {'LOCALAPPDATA': str(fake_home / 'AppData' / 'Local')}, clear=True):
+             patch_environ({'LOCALAPPDATA': str(fake_home / 'AppData' / 'Local')}, clear=True):
             self.assertEqual(harness._find_binary('codex'), str(pkg_bin))
 
         pkg_bin.unlink()
@@ -8741,7 +8747,7 @@ else:
              patch.object(harness.Path, 'home', return_value=fake_home), \
              patch.object(harness.shutil, 'which', return_value=str(msix_bin)), \
              patch.object(harness, '_find_windows_codex_package_cli', return_value=msix_bin), \
-             patch.dict(os.environ, {'LOCALAPPDATA': str(fake_home / 'AppData' / 'Local')}, clear=True):
+             patch_environ({'LOCALAPPDATA': str(fake_home / 'AppData' / 'Local')}, clear=True):
             self.assertEqual(harness._find_binary('codex'), str(local_bin))
 
         posix_home = self.root / 'v212-posix-home'
@@ -8828,7 +8834,7 @@ else:
         with patch.object(harness, '_args_backends', return_value=engines), \
              patch.object(harness, 'invoke_engine', side_effect=fake_invoke), \
              patch.object(harness, 'run_process', side_effect=fake_verify), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             rc_b, b_out = self.capture(harness.cmd_batch, self.args(
                 'batch', '--caller', 'antigravity', '--spec-file', str(gate_spec),
                 '--plan-dir', str(self.root / 'wave2_plans'),
@@ -8843,7 +8849,7 @@ else:
 
         # 5) 未显式指定 plan_dir 与环境变量时，按 caller 路由至本端状态目录，不给非 AGY 用户生成 .gemini
         fake_home = self.root / 'caller_iso_home'
-        with patch.dict(os.environ, {}, clear=True), patch.object(harness.Path, 'home', return_value=fake_home):
+        with patch_environ({}, clear=True), patch.object(harness.Path, 'home', return_value=fake_home):
             cx_dir = harness.resolve_dispatch_plan_dir(caller='codex')
             cl_dir = harness.resolve_dispatch_plan_dir(caller='claude')
             dsh_dir = harness.resolve_dispatch_plan_dir(caller='dsh')
@@ -8959,7 +8965,7 @@ else:
         with patch.object(harness, '_args_backends', return_value=mixed_backends), \
              patch.object(harness, 'invoke_engine', side_effect=fake_invoke), \
              patch.object(harness, 'run_process', side_effect=fake_verify), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             rc_bg, bg_out = self.capture(harness.cmd_batch, self.args(
                 'batch', '--caller', 'antigravity', '--spec-file', str(gate_spec),
                 '--max-rounds', '2', '--plan-dir', str(self.root / 'gate_plans'),
@@ -8976,7 +8982,7 @@ else:
         self.assertEqual(harness._extract_prompt_backend_hint('优先发起 codex 旗舰模型做审查'), 'codex')
         self.assertEqual(harness._extract_prompt_backend_hint('派发 claude code 复核'), 'claude')
         neutral_home = self.root / 'neutral_home'
-        with patch.dict(os.environ, {}, clear=True), \
+        with patch_environ({}, clear=True), \
              patch.object(harness.Path, 'home', return_value=neutral_home), \
              patch.object(harness, '_infer_caller_from_script_path', return_value=''):
             neutral_dir = harness.resolve_dispatch_plan_dir(caller='auto')
@@ -9197,7 +9203,7 @@ else:
             'write_scope': ['other.py'], 'verify_cmd': 'echo ok', 'max_rounds': 2,
         }]), encoding='utf-8')
         with patch.object(harness, '_args_backends', return_value=engines), \
-             patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
+             patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '1'}):
             _, tk = self.capture(harness.cmd_plan, self.args(
                 'plan', '--caller', 'antigravity', '--spec-file', str(spec_b), '--plan-dir', str(plans), '--save-ticket'))
             harness.cmd_plan(self.args(

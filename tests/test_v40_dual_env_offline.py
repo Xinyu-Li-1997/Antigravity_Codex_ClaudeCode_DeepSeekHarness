@@ -18,6 +18,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOKS_DIR = REPO_ROOT / "template" / "user-guard" / "hooks"
 HARNESS_SCRIPTS_DIR = REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts"
@@ -1063,7 +1069,7 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
             plain_state.mkdir(parents=True)
 
             if os.name == "nt":
-                with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_local)}), \
+                with patch_environ({"LOCALAPPDATA": str(fake_local)}), \
                      mock.patch.object(Path, "home", return_value=fake_home):
                     # 1) Non-synced path stays in-place
                     plain_lock = plain_state / ".plain-sid.lock"
@@ -1117,7 +1123,7 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
                         if 0 < get_short(str(dot_state), sbuf, needed + 1) <= needed:
                             short_dot_lock = Path(sbuf.value) / dot_lock.name
                             self.assertEqual(core_mod.resolve_effective_lock_path(short_dot_lock), eff_dot)
-                    with mock.patch.dict(os.environ, {"LOCALAPPDATA": "relative\\not_abs"}):
+                    with patch_environ({"LOCALAPPDATA": "relative\\not_abs"}):
                         with self.assertRaises(OSError) as caught_bad_la:
                             core_mod.resolve_effective_lock_path(dot_lock)
                         self.assertEqual(caught_bad_la.exception.errno, errno.EINVAL)
@@ -1150,7 +1156,7 @@ class TestWave4CrossVerifyRegressions(unittest.TestCase):
                     fresh_home = root / "fresh_home_no_appdata"
                     fresh_home.mkdir()
                     env_without_la = {k: v for k, v in os.environ.items() if k.upper() != "LOCALAPPDATA"}
-                    with mock.patch.dict(os.environ, env_without_la, clear=True), \
+                    with patch_environ(env_without_la, clear=True), \
                             mock.patch.object(core_mod.Path, "home", return_value=fresh_home):
                         self.assertEqual(core_mod.resolve_local_lock_root(), fresh_home / "AppData" / "Local" / "user-guard" / "locks")
 

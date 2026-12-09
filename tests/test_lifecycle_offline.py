@@ -27,6 +27,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 def _resolve_hooks_dir(raw_env_val=None) -> Path:
     default_base = REPO_ROOT / "template" / "user-guard"
@@ -128,7 +134,7 @@ class TestLifecycleCompactionEngine(unittest.TestCase):
             USERPROFILE=str(self.fake_home),
             PLUGIN_DATA=str(self.plugin_data),
         )
-        self._env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        self._env_patch = patch_environ(clean_env, clear=True)
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
         self._home_patch = mock.patch.object(Path, "home", return_value=self.fake_home)
@@ -1314,7 +1320,7 @@ class TestCodexHandoffAdapter(unittest.TestCase):
             PLUGIN_DATA=str(self.root),
             USER_GUARD_LOGS_DIR=str(self.root / "logs"),
         )
-        environment = mock.patch.dict(os.environ, clean_env, clear=True)
+        environment = patch_environ(clean_env, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
         home_patch = mock.patch.object(Path, "home", return_value=self.fake_home)
@@ -1642,7 +1648,7 @@ class TestCodexHandoffAdapter(unittest.TestCase):
         tp = self.root / "agy-brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
         _append_jsonl(tp, {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>\n保留数值通量守恒\n</USER_REQUEST>"})
         _append_jsonl(tp, {"step_index": 12, "source": "SYSTEM", "type": "CHECKPOINT"})
-        with unittest.mock.patch.dict(os.environ, {"PLUGIN_DATA": str(plugin_data)}):
+        with patch_environ({"PLUGIN_DATA": str(plugin_data)}):
             out = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(tp)})
         self.assertEqual(len(out["injectSteps"]), 1)
         self.assertIn("保留数值通量守恒", out["injectSteps"][0]["systemMessage"]["systemMessage"])
@@ -2264,7 +2270,7 @@ class TestCodexHandoffAdapter(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(custom_profile)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(custom_profile)}):
             ag_pol = user_words.get_compaction_tunables("antigravity")
             cx_pol = user_words.get_compaction_tunables("codex")
             self.assertEqual(ag_pol["inline_total_chars"], 4800)
@@ -2348,7 +2354,7 @@ class TestCodexHandoffAdapter(unittest.TestCase):
         _append_jsonl(compact_tp, {"step_index": 7, "source": "SYSTEM", "type": "CHECKPOINT"})
 
         ag_state = self.root / "ag_plugin_data"
-        with mock.patch.dict(os.environ, {"PLUGIN_DATA": str(ag_state)}):
+        with patch_environ({"PLUGIN_DATA": str(ag_state)}):
             res = session_context_loader.handle_pre_invocation({"conversationId": cid, "transcriptPath": str(compact_tp)})
         injected = res["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("质量、动量与总能通量守恒残差均小于 1e-15", injected)
@@ -2404,7 +2410,7 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
             CLAUDE_CONFIG_DIR=str(self.root / "claude"),
             CAE_HARNESS_DEPTH="",
         )
-        environment = mock.patch.dict(os.environ, clean_env, clear=True)
+        environment = patch_environ(clean_env, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
         home_patch = mock.patch.object(Path, "home", return_value=self.fake_home)
@@ -2449,7 +2455,7 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         _, plugin = self.ticket(tid="plugin-ticket", directory=self.root / "plugin/state/dispatch_plans")
         _, local = self.ticket(tid="local-ticket")
         path, first = self.ticket(tid="override-ticket", directory=override)
-        with mock.patch.dict(os.environ, {"CAE_PLAN_STATE_DIR": str(override)}):
+        with patch_environ({"CAE_PLAN_STATE_DIR": str(override)}):
             dirs = user_words.candidate_dispatch_plan_dirs(self.state)
             self.assertEqual(dirs[:2], [override.resolve(), (self.state / "dispatch_plans").resolve()])
             self.assertEqual(user_words.find_session_pending_ticket(self.sid, self.state), first)
@@ -2462,7 +2468,7 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         # 移走本地票据后，插件目录仍受 USER_GUARD_STATE_DIR 隔离，不回读其他宿主。
         (self.state / "dispatch_plans/local-ticket.json").unlink()
         self.assertIsNone(user_words.find_session_pending_ticket(self.sid, self.state))
-        with mock.patch.dict(os.environ, {"USER_GUARD_STATE_DIR": ""}):
+        with patch_environ({"USER_GUARD_STATE_DIR": ""}):
             self.assertEqual(user_words.find_session_pending_ticket(self.sid, self.root / "unused"), plugin)
 
     def test_completion_bills_use_exact_harness_schema_and_explicit_acknowledgement(self):
@@ -2960,7 +2966,7 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
 
     def test_native_default_state_paths_and_invalid_session_never_lock(self):
         self.assertEqual(handoff_gate._default_native_state_dir("codex"), self.state / "handoff")
-        with mock.patch.dict(os.environ, {"USER_GUARD_STATE_DIR": ""}):
+        with patch_environ({"USER_GUARD_STATE_DIR": ""}):
             self.assertEqual(handoff_gate._default_native_state_dir("codex"), self.root / "codex/hooks/state/handoff")
             self.assertEqual(handoff_gate._default_native_state_dir("claude"), self.root / "claude/hooks/state/handoff")
         for client in ("codex", "claude"):
@@ -3455,10 +3461,10 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         )
 
         # 5) CAE_HARNESS_DEPTH="2" 跳过缺失轨迹，"0" 不跳过；全新首轮无状态会话缺失轨迹静默返回 {}
-        with mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "2"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "2"}):
             self.assertTrue(user_words.codex_hook_session({"session_id": "d2-sid", "transcript_path": ""})[3])
             self.assertTrue(user_words.claude_hook_session({"session_id": "d2-sid", "transcript_path": str(self.root / "missing.jsonl")})[3])
-        with mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "0"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "0"}):
             self.assertFalse(user_words.codex_hook_session({"session_id": "d0-sid", "transcript_path": ""})[3])
 
         fresh_state = self.root / "fresh_native_state"
@@ -3838,7 +3844,7 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
         _append_jsonl(agy_tp, {"step_index": 1, "source": "SYSTEM", "type": "CHECKPOINT"})
         _append_jsonl(agy_tp, {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "后台任务仍在运行，请稍候。"})
 
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
             _, _, _, cx_skip = user_words.codex_hook_session({"session_id": "cx-depth-1", "transcript_path": str(codex_tp)})
             _, _, _, cl_skip = user_words.claude_hook_session({"session_id": "cl-depth-1", "transcript_path": str(claude_tp)})
             self.assertTrue(cx_skip)
@@ -5172,7 +5178,7 @@ class TestHeavyWorkflowLifecycle(unittest.TestCase):
             },
         }), encoding="utf-8")
 
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(small_cap_profile)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(small_cap_profile)}):
             # 5a) Antigravity 完整入口
             ag_sid = "agy-e2e-ruling-ticket"
             ag_tp = self.root / "e2e_ag" / "transcript.jsonl"
@@ -5431,14 +5437,12 @@ class TestWave2LifecycleHardening(unittest.TestCase):
         self.logs = self.root / "logs"
         self.state.mkdir()
         self.logs.mkdir()
-        self.orig_env = dict(os.environ)
-        os.environ["USER_GUARD_STATE_DIR"] = str(self.state)
-        os.environ["USER_GUARD_LOGS_DIR"] = str(self.logs)
-        os.environ["PLUGIN_DATA"] = str(self.root / "plugin_data")
+        self.enterContext(patch_environ({
+            "USER_GUARD_STATE_DIR": str(self.state), "USER_GUARD_LOGS_DIR": str(self.logs),
+            "PLUGIN_DATA": str(self.root / "plugin_data"),
+        }))
 
     def tearDown(self) -> None:
-        os.environ.clear()
-        os.environ.update(self.orig_env)
         self._tmp.cleanup()
 
     def test_explicit_slash_handoff_in_advisory_and_explicit_advisory_pair_respected(self) -> None:

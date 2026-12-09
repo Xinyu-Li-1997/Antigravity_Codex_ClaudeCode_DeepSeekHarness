@@ -19,6 +19,12 @@ from pathlib import Path
 from unittest import mock
 
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 def _find_repo_or_stage_root() -> Path:
     here = Path(__file__).resolve()
     return here.parents[1]
@@ -218,7 +224,7 @@ class CodexSelfLockFixesTest(unittest.TestCase):
         # 1) Simulate OS read-only sandbox via CAE_HARNESS_OS_SANDBOX=read-only + 0o555 directory
         os.chmod(cases_dir, 0o555)
         try:
-            with mock.patch.dict(os.environ, {"CAE_HARNESS_OS_SANDBOX": "read-only"}):
+            with patch_environ({"CAE_HARNESS_OS_SANDBOX": "read-only"}):
                 out_ro = io.StringIO()
                 with redirect_stdout(out_ro):
                     rc_rep = gate_mod.main(["report", "--case", str(case_file)])
@@ -240,7 +246,7 @@ class CodexSelfLockFixesTest(unittest.TestCase):
                 if os.name == "nt" or os.geteuid() == 0
                 else nullcontext()
             )
-            with permission_fixture, mock.patch.dict(os.environ, {
+            with permission_fixture, patch_environ({
                 "CAE_HARNESS_OS_SANDBOX": "", "CAE_HARNESS_READONLY": "",
             }):
                 out_perm = io.StringIO()
@@ -256,7 +262,7 @@ class CodexSelfLockFixesTest(unittest.TestCase):
             tampered["effective_claim"] = "tampered claim"
             case_file.write_text(json.dumps(tampered, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.chmod(cases_dir, 0o555)
-            with mock.patch.dict(os.environ, {"CAE_HARNESS_OS_SANDBOX": "read-only"}):
+            with patch_environ({"CAE_HARNESS_OS_SANDBOX": "read-only"}):
                 err_out = io.StringIO()
                 with redirect_stdout(err_out):
                     rc_bad = gate_mod.main(["report", "--case", str(case_file)])

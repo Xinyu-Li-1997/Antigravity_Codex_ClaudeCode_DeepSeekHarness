@@ -23,6 +23,12 @@ from pathlib import Path
 from unittest import mock
 
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HOOKS_DIR = REPO_ROOT / 'template' / 'user-guard' / 'hooks'
 if str(HOOKS_DIR) not in sys.path:
@@ -43,7 +49,6 @@ observability = obs
 read_plan = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.read_plan')
 reconcile = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.reconcile')
 worktree = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.worktree')
-TESTS_DIR = Path(__file__).resolve().parent
 KIB = 1024
 TASK_RECEIPT = {'status': 'ok', 'invocation': {}, 'token_usage': {'total_tokens': 10}}
 TASK_BYTES = json.dumps(TASK_RECEIPT).encode('utf-8')
@@ -71,7 +76,7 @@ class TestPartialHeavyBillOffline(unittest.TestCase):
         self.state = root / 'state'
         self.ledgers = self.state / 'heavy_completions'
         self.ledgers.mkdir(parents=True)
-        self.enterContext(mock.patch.dict(os.environ, {
+        self.enterContext(patch_environ({
             'CAE_HARNESS_DEPTH': '0',
             'CAE_PLAN_STATE_DIR': str(self.state / 'dispatch_plans'),
             'USER_GUARD_DISABLE_TICKET_GATE': '0',
@@ -360,7 +365,7 @@ class HarnessCoreOfflineTests(unittest.TestCase):
         self.workspace.mkdir()
         self.plan_dir = self.root / 'state' / 'plans'
         self.receipt = self.root / 'receipt.json'
-        self.enterContext(mock.patch.dict(os.environ, {
+        self.enterContext(patch_environ({
             'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': '1', 'CAE_DISABLE_OBSERVABILITY': '1',
             'LOCALAPPDATA': str(self.root / 'local-appdata'),
         }))
@@ -480,7 +485,7 @@ class HarnessCoreOfflineTests(unittest.TestCase):
             {'currently_available': True, 'quota_exceeded': False},
             {'currently_available': False, 'quota_exceeded': True, 'unavailable_reason': 'quota_exhausted'},
         ]
-        with mock.patch.dict(os.environ, {'CAE_DISABLE_HEAVY_COMPLETIONS': '0'}), \
+        with patch_environ({'CAE_DISABLE_HEAVY_COMPLETIONS': '0'}), \
              mock.patch.object(dispatch, '_resolve_plan_streams', return_value=(streams, False)), \
              mock.patch.object(dispatch.worktree, 'should_use_isolated_worktree', return_value=(False, 'test')), \
              mock.patch.object(dispatch, 'invoke_engine', side_effect=HARNESS.HarnessError('worker failed')) as worker:
@@ -552,7 +557,7 @@ class HarnessCoreOfflineTests(unittest.TestCase):
             + r'/tmp/real-draft.md D:\papers\solver.md '
             + posix_home + '/demo/declared.md'
         )
-        with mock.patch.dict(os.environ, {'TEMP': r'D:\ScratchTemp'}):
+        with patch_environ({'TEMP': r'D:\ScratchTemp'}):
             found, hints = engines._detect_undeclared_cross_workspace_paths(
                 prompt, self.workspace, [posix_home + '/demo/declared.md'], interop=True,
             )
@@ -889,7 +894,7 @@ class TestWindowsManagedTempDirAclOffline(unittest.TestCase):
         user_temp.mkdir(parents=True)
         shared_temp.mkdir(parents=True)
 
-        with mock.patch.dict(os.environ, {
+        with patch_environ({
             'USERPROFILE': str(user_home),
             'LOCALAPPDATA': str(user_home / 'AppData' / 'Local'),
         }):
@@ -946,11 +951,11 @@ class TestWindowsManagedTempDirAclOffline(unittest.TestCase):
 
 class TestWaveAndBudgetOffline(unittest.TestCase):
     def setUp(self):
-        temp = self.enterContext(tempfile.TemporaryDirectory(prefix='.wave-budget-', dir=TESTS_DIR))
+        temp = self.enterContext(tempfile.TemporaryDirectory(prefix='wave-budget-'))
         self.scratch = Path(temp).resolve()
         self.target = self.scratch / 'project'
         self.target.mkdir()
-        self.enterContext(mock.patch.dict(os.environ, {
+        self.enterContext(patch_environ({
             'CAE_HARNESS_DEPTH': '',
             'CAE_DISABLE_HEAVY_COMPLETIONS': '1',
             'CAE_DISABLE_OBSERVABILITY': '1',
@@ -1401,7 +1406,7 @@ class SnapshotOutputOfflineTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix='v402-snapshot-')
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name).resolve()
-        self.enterContext(mock.patch.dict(os.environ, {'LOCALAPPDATA': str(self.temp / 'local-appdata')}))
+        self.enterContext(patch_environ({'LOCALAPPDATA': str(self.temp / 'local-appdata')}))
         self.root = self.temp / 'target'
         self.root.mkdir()
 

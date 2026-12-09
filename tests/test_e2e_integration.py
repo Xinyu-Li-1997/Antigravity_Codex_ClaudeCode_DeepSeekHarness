@@ -33,6 +33,12 @@ import urllib.parse
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_DIR = REPO_ROOT / "template" / "user-guard"
 def _resolve_active_plugin_dir(env: dict[str, str] | None = None) -> Path:
@@ -352,7 +358,7 @@ class TestEndToEndIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        env_patch = mock.patch.dict(os.environ, {"PYTHONDONTWRITEBYTECODE": "1"})
+        env_patch = patch_environ({"PYTHONDONTWRITEBYTECODE": "1"})
         env_patch.start()
         cls.addClassCleanup(env_patch.stop)
         if _system_temp_is_usable():
@@ -364,7 +370,7 @@ class TestEndToEndIntegration(unittest.TestCase):
         temp_patch = mock.patch.object(tempfile, "tempdir", str(fallback_base))
         temp_patch.start()
         cls.addClassCleanup(temp_patch.stop)
-        sandbox_env = mock.patch.dict(os.environ, {
+        sandbox_env = patch_environ({
             "TEMP": str(fallback_base), "TMP": str(fallback_base), "TMPDIR": str(fallback_base),
         })
         sandbox_env.start()
@@ -386,7 +392,7 @@ class TestEndToEndIntegration(unittest.TestCase):
             k: v for k, v in os.environ.items()
             if not _should_strip_host_env(k, v)
         }
-        self._env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        self._env_patch = patch_environ(clean_env, clear=True)
         self._env_patch.start()
 
     def tearDown(self) -> None:
@@ -410,7 +416,7 @@ class TestEndToEndIntegration(unittest.TestCase):
                         continue
                     paths.append(item)
                 return paths
-        ignored = {".git", ".pytest_cache", "__pycache__", ".venv", "venv"}
+        ignored = {".git", ".pytest_cache", ".integration-evidence", "__pycache__", ".venv", "venv"}
         pat = pattern.replace("\\", "/").removeprefix("./").rstrip("/") if pattern else None
         if pat in ("", "."):
             pat = None
@@ -1069,12 +1075,12 @@ class TestEndToEndIntegration(unittest.TestCase):
             custom = root / "configured-codex"
             custom.mkdir()
             with mock.patch.object(INSTALLER.Path, "home", return_value=user_root):
-                with mock.patch.dict(os.environ, {"CODEX_HOME": ""}):
+                with patch_environ({"CODEX_HOME": ""}):
                     self.assertIsNone(INSTALLER.codex_skill_target("", False, False))
                     (user_root / ".codex").mkdir()
                     self.assertEqual(INSTALLER.codex_skill_target("", False, False),
                                      user_root / ".codex" / "skills" / "cae-harness")
-                with mock.patch.dict(os.environ, {"CODEX_HOME": str(custom)}):
+                with patch_environ({"CODEX_HOME": str(custom)}):
                     self.assertEqual(INSTALLER.codex_skill_target("", False, False),
                                      custom / "skills" / "cae-harness")
                     self.assertIsNone(INSTALLER.codex_skill_target("", True, False))
@@ -1119,7 +1125,7 @@ class TestEndToEndIntegration(unittest.TestCase):
                 codex_root / "skills" / "cae-harness",
             ]
             with mock.patch.object(INSTALLER.Path, "home", return_value=user_root):
-                with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_root)}):
+                with patch_environ({"CODEX_HOME": str(codex_root)}):
                     for index, production in enumerate(production_targets):
                         production.mkdir(parents=True)
                         marker = production / "keep.txt"
@@ -2258,7 +2264,7 @@ class TestEndToEndIntegration(unittest.TestCase):
                     mock.patch.object(INSTALLER, "_is_wsl", return_value=False), \
                     mock.patch.object(INSTALLER, "_probe_windows_wsl", return_value=wsl), \
                     mock.patch.object(INSTALLER, "detect_zotero_mcp_executable", return_value=None), \
-                    mock.patch.dict(os.environ, {"CODEX_HOME": ""}):
+                    patch_environ({"CODEX_HOME": ""}):
                 result = INSTALLER.detect_installed_apps()
                 self.assertEqual(result["recommended_app_mode"], "none")
                 for name in ("antigravity", "codex"):
@@ -2316,7 +2322,7 @@ class TestEndToEndIntegration(unittest.TestCase):
                 (path / "keep").write_bytes(b"runtime sentinel")
             argv = ["install.py", "--app", "both", "--target-dir", str(plugin), "--codex-home", str(codex), "--no-zotero"]
             with mock.patch.object(sys, "argv", argv), \
-                    mock.patch.dict(os.environ, {"USER_GUARD_STATE_DIR": str(state), "USER_GUARD_LOGS_DIR": str(logs)}), \
+                    patch_environ({"USER_GUARD_STATE_DIR": str(state), "USER_GUARD_LOGS_DIR": str(logs)}), \
                     mock.patch.object(INSTALLER, "detect_hook_python_command", return_value="python -X utf8 -I -B"), \
                     mock.patch.object(INSTALLER.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -2393,10 +2399,7 @@ class TestEndToEndIntegration(unittest.TestCase):
             self.assertNotEqual(cm.exception.code, 0)
 
     def test_30_repository_python_sources_support_python311_syntax(self) -> None:
-        sources = sorted(
-            path for path in REPO_ROOT.rglob("*.py")
-            if not any(p in path.parts for p in (".git", "__pycache__", ".pytest_cache")) and path.is_file()
-        )
+        sources = [REPO_ROOT / rel for rel in self._managed_repo_files("*.py")]
         self.assertIn(REPO_ROOT / "install.py", sources)
         self.assertIn(TEMPLATE_DIR / "skills" / "cae-harness" / "scripts" / "cae_harness.py", sources)
         self.assertTrue(list((TEMPLATE_DIR / "hooks").glob("*.py")))
@@ -3233,10 +3236,7 @@ raise SystemExit(module.main(sys.argv[3:]))
         self.assertTrue(broken_bold_spans("专享**“全面更新”**闭环"))
         self.assertEqual(broken_bold_spans("本项目获**中国国家留学基金委**（**CSC**）资助，专享“**全面更新**”闭环"), [])
 
-        md_files = sorted(
-            p for p in REPO_ROOT.rglob("*.md")
-            if not any(part in p.relative_to(REPO_ROOT).parts for part in (".git", "__pycache__", ".pytest_cache"))
-        )
+        md_files = [REPO_ROOT / rel for rel in self._managed_repo_files("*.md")]
         self.assertGreaterEqual(len(md_files), 10)
         for md_path in md_files:
             rel = md_path.relative_to(REPO_ROOT).as_posix()
@@ -3253,7 +3253,7 @@ raise SystemExit(module.main(sys.argv[3:]))
             msix_cli.write_bytes(b"MZ-new")
             os.utime(old_cli, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
             os.utime(msix_cli, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
-            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_home / "AppData" / "Local")}, clear=False):
+            with patch_environ({"LOCALAPPDATA": str(fake_home / "AppData" / "Local")}, clear=False):
                 windows_os = mock.Mock(wraps=os)
                 windows_os.name = "nt"
                 windows_os.environ = os.environ
@@ -3274,10 +3274,10 @@ raise SystemExit(module.main(sys.argv[3:]))
             uw_spec = importlib.util.spec_from_file_location("uw_headless_test", TEMPLATE_DIR / "hooks" / "user_words.py")
             uw_mod = importlib.util.module_from_spec(uw_spec)
             uw_spec.loader.exec_module(uw_mod)
-            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(fake_home / ".claude")}, clear=True):
+            with patch_environ({"CLAUDE_CONFIG_DIR": str(fake_home / ".claude")}, clear=True):
                 self.assertFalse(uw_mod.claude_hook_session({"session_id": "sess-headless-01"})[3])
                 self.assertFalse(uw_mod.codex_hook_session({"session_id": "sess-headless-01"})[3])
-            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(fake_home / ".claude"), "CAE_HARNESS_DEPTH": "1"}, clear=True):
+            with patch_environ({"CLAUDE_CONFIG_DIR": str(fake_home / ".claude"), "CAE_HARNESS_DEPTH": "1"}, clear=True):
                 self.assertTrue(uw_mod.claude_hook_session({"session_id": "sess-headless-01"})[3])
                 self.assertTrue(uw_mod.codex_hook_session({"session_id": "sess-headless-01"})[3])
 
@@ -3350,7 +3350,7 @@ raise SystemExit(module.main(sys.argv[3:]))
         ):
             self.assertTrue(_should_strip_host_env(polluted_key, "polluted"), polluted_key)
 
-        with mock.patch.dict(os.environ, {
+        with patch_environ({
             "GIT_DIR": "/bad", "GIT_WORK_TREE": "/bad", "GIT_INDEX_FILE": "/bad",
             "GIT_COMMON_DIR": "/bad", "GIT_OBJECT_DIRECTORY": "/bad",
         }):

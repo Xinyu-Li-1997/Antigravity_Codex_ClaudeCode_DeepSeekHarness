@@ -25,6 +25,12 @@ from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOKS_DIR = REPO_ROOT / "template" / "user-guard" / "hooks"
 HARNESS_SCRIPTS_DIR = REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts"
@@ -566,9 +572,7 @@ class TestV31PreToolGuardsB3B5Offline(unittest.TestCase):
         self.logs = self.root / "logs"
         self.state.mkdir()
         self.logs.mkdir()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "PLUGIN_DATA": str(self.root / "plugin_data"),
                 "USER_GUARD_STATE_DIR": str(self.state),
                 "USER_GUARD_LOGS_DIR": str(self.logs),
@@ -877,9 +881,7 @@ class TestV31HandoffStopB6B8Offline(unittest.TestCase):
         self.state.mkdir()
         self.logs.mkdir()
         self.handoff.mkdir()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "PLUGIN_DATA": str(self.root / "plugin_data"),
                 "USER_GUARD_STATE_DIR": str(self.state),
                 "USER_GUARD_LOGS_DIR": str(self.logs),
@@ -956,7 +958,7 @@ class TestV31HandoffStopB6B8Offline(unittest.TestCase):
                         raise AssertionError("handoff fast path must not atomic_write_json")
                     return real_atomic_write(target_p, *a, **kw)
 
-                with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(prof_path), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path)}), \
+                with patch_environ({"CAE_FLEET_PROFILE": str(prof_path), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path)}), \
                      mock.patch.object(user_words, "session_state_lock", side_effect=_forbid_handoff_lock), \
                      mock.patch.object(handoff_gate, "_reconcile_claude_compactions", side_effect=AssertionError("fast path must not scan claude")), \
                      mock.patch.object(handoff_gate, "_reconcile_codex_compactions", side_effect=AssertionError("fast path must not scan codex")), \
@@ -988,7 +990,7 @@ class TestV31HandoffStopB6B8Offline(unittest.TestCase):
             "tool_name": "Bash",
             "tool_input": {"command": "echo hi > in_project_out.txt"},
         }
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(prof_path), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(prof_path), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path)}):
             # 2a) 经 uguard_hook
             resp_enf = uguard_hook.dispatch_hook_event(
                 "codex", "PreToolUse", enf_payload, state_dir_str=str(self.state), log_dir_str=str(self.logs)
@@ -1033,7 +1035,7 @@ class TestV31HandoffStopB6B8Offline(unittest.TestCase):
             "tool_name": "Bash",
             "tool_input": {"command": "echo hi > in_project_out.txt"},
         }
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(prof_path_s3), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path_s3)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(prof_path_s3), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path_s3)}):
             resp_s3 = uguard_hook.dispatch_hook_event(
                 "codex", "PreToolUse", s3_payload, state_dir_str=str(self.state), log_dir_str=str(self.logs)
             )
@@ -1059,7 +1061,7 @@ class TestV31HandoffStopB6B8Offline(unittest.TestCase):
             "tool_name": "Bash",
             "tool_input": {"command": "echo ok"},
         }
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(prof_path), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(prof_path), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path)}):
             fast_bad = handoff_gate._try_native_pre_tool_fast_path(
                 bad_payload, self.handoff, sid_bad, "advisory", 0, "codex", False, False
             )
@@ -1117,7 +1119,7 @@ class TestV31HandoffStopB6B8Offline(unittest.TestCase):
             link_cm.enter_context(mock.patch.object(uguard_core, "is_reparse_or_link", side_effect=fake_link))
             link_cm.enter_context(mock.patch.object(user_words, "_is_reparse_or_link", side_effect=fake_link))
 
-        with link_cm, mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(prof_path), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path)}):
+        with link_cm, patch_environ({"CAE_FLEET_PROFILE": str(prof_path), "CAE_FLEET_PROFILE_LOCAL": str(local_prof_path)}):
             fast_lnk = handoff_gate._try_native_pre_tool_fast_path(
                 lnk_payload, target_state_root / "handoff", sid_lnk, "advisory", 0, "codex", False, False
             )
@@ -1263,9 +1265,7 @@ class TestV31ArchiveRecoveryB9Offline(unittest.TestCase):
         self.logs = self.root / "logs"
         self.state.mkdir()
         self.logs.mkdir()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "PLUGIN_DATA": str(self.root / "plugin_data"),
                 "USER_GUARD_STATE_DIR": str(self.state),
                 "USER_GUARD_LOGS_DIR": str(self.logs),
@@ -1521,7 +1521,7 @@ class TestV31HarnessB10B12Offline(unittest.TestCase):
             "USER_GUARD_STATE_DIR": str(self.root / "state"),
             "LOCALAPPDATA": str(self.root / "local-app-data"),
         })
-        self._env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        self._env_patch = patch_environ(clean_env, clear=True)
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
         self._home_patch = mock.patch.object(HARNESS.Path, "home", return_value=self.root)
@@ -1567,7 +1567,7 @@ class TestV31HarnessB10B12Offline(unittest.TestCase):
         # 0) 真实自动激活（未设 CAE_HARNESS_WORKTREE_ISOLATION=force、且不 mock invoke_engine/run_process）
         #    同时验证 W3：Worker 子进程收到 wt.tool_env、回执 invocation['target_dir'] 保留原业务仓、且 cmd_followup 可成功续接
         env_clean = {k: v for k, v in os.environ.items() if k != "CAE_HARNESS_WORKTREE_ISOLATION"}
-        with mock.patch.dict(os.environ, env_clean, clear=True):
+        with patch_environ(env_clean, clear=True):
             auto_on, auto_reason = HARNESS_WORKTREE.should_use_isolated_worktree(repo, readonly=False)
             self.assertEqual((auto_on, auto_reason), (True, "git_worktree"))
 
@@ -1740,7 +1740,7 @@ class TestV31HarnessB10B12Offline(unittest.TestCase):
             (Path(target_dir) / "b.py").write_text("POLLUTED\n", encoding="utf-8")
             return dict(_TASK_OK)
 
-        with mock.patch.dict(os.environ, {"CAE_HARNESS_WORKTREE_ISOLATION": "force"}), \
+        with patch_environ({"CAE_HARNESS_WORKTREE_ISOLATION": "force"}), \
              mock.patch.object(HARNESS, "_args_backends", return_value=be), \
              mock.patch.object(HARNESS, "invoke_engine", side_effect=worker_fail):
             rc_fail, rep_fail = self._capture(
@@ -1760,7 +1760,7 @@ class TestV31HarnessB10B12Offline(unittest.TestCase):
             (repo / "a.py").write_text("x = EXTERNAL_EDIT\n", encoding="utf-8")
             return dict(_TASK_OK)
 
-        with mock.patch.dict(os.environ, {"CAE_HARNESS_WORKTREE_ISOLATION": "force"}), \
+        with patch_environ({"CAE_HARNESS_WORKTREE_ISOLATION": "force"}), \
              mock.patch.object(HARNESS, "_args_backends", return_value=be), \
              mock.patch.object(HARNESS, "invoke_engine", side_effect=worker_conflict):
             rc_conf, rep_conf = self._capture(
@@ -2480,9 +2480,7 @@ class TestV31RedTeamCoreAndHooksOffline(unittest.TestCase):
         self.logs = self.root / "logs"
         self.state.mkdir()
         self.logs.mkdir()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "PLUGIN_DATA": str(self.root / "plugin_data"),
                 "USER_GUARD_STATE_DIR": str(self.state),
                 "USER_GUARD_LOGS_DIR": str(self.logs),
@@ -3334,7 +3332,7 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
             "USER_GUARD_STATE_DIR": str(self.root / "state"),
             "LOCALAPPDATA": str(self.root / "local-app-data"),
         })
-        self._env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        self._env_patch = patch_environ(clean_env, clear=True)
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
         self._home_patch = mock.patch.object(HARNESS.Path, "home", return_value=self.root)
@@ -3930,9 +3928,7 @@ class TestV31CodexR1R3HardeningOffline(unittest.TestCase):
         self.logs = self.root / "logs"
         self.state.mkdir()
         self.logs.mkdir()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "PLUGIN_DATA": str(self.root / "plugin_data"),
                 "USER_GUARD_STATE_DIR": str(self.state),
                 "USER_GUARD_LOGS_DIR": str(self.logs),
@@ -4205,9 +4201,7 @@ class TestV31CodexR1R3HardeningOffline(unittest.TestCase):
             compact_limit=None,
         )
         with mock.patch.object(Path, "home", return_value=fake_home), \
-             mock.patch.dict(
-                 os.environ,
-                 {
+             patch_environ({
                      "HOME": str(fake_home),
                      "USERPROFILE": str(fake_home),
                      "CODEX_HOME": str(codex_root),
@@ -4845,9 +4839,7 @@ class TestV31CodexR4RecoveryHardeningOffline(unittest.TestCase):
         self.logs = self.root / "logs"
         self.state.mkdir()
         self.logs.mkdir()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "PLUGIN_DATA": str(self.root / "plugin_data"),
                 "USER_GUARD_STATE_DIR": str(self.state),
                 "USER_GUARD_LOGS_DIR": str(self.logs),
@@ -5290,9 +5282,7 @@ class TestV31CodexR5R6HarnessHardeningOffline(unittest.TestCase):
         HARNESS._SESSION_QUOTA_BLOCKED.clear()
         self._tmp = tempfile.TemporaryDirectory(prefix="v31-codex-r5r6-")
         self.root = Path(self._tmp.name).resolve()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "USER_GUARD_STATE_DIR": str(self.root / "state"),
                 "USER_GUARD_LOGS_DIR": str(self.root / "logs"),
                 "LOCALAPPDATA": str(self.root / "local-app-data"),

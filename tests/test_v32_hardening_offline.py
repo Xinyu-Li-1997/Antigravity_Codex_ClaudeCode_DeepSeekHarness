@@ -20,6 +20,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOKS_DIR = REPO_ROOT / "template" / "user-guard" / "hooks"
 HARNESS_SCRIPTS_DIR = REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts"
@@ -155,9 +161,7 @@ class TestV32Batch1HarnessHardeningOffline(unittest.TestCase):
         self.ws = self.root / "ws"
         self.ws.mkdir(parents=True)
         (self.ws / "a.py").write_text("x = 1\n", encoding="utf-8")
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "CAE_HARNESS_DEPTH": "",
                 "CAE_DISABLE_HEAVY_COMPLETIONS": "",
                 "PLUGIN_DATA": str(self.root / "plugin_data"),
@@ -958,9 +962,7 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.state = self.root / "state"
         self.state.mkdir(parents=True)
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {"CAE_HARNESS_DEPTH": "", "USER_GUARD_DISABLE_TICKET_GATE": ""},
+        self._env_patch = patch_environ({"CAE_HARNESS_DEPTH": "", "USER_GUARD_DISABLE_TICKET_GATE": ""},
             clear=False,
         )
         self._env_patch.start()
@@ -1159,9 +1161,7 @@ class TestV32Batch2ObservabilityOffline(unittest.TestCase):
         (self.ws / "a.py").write_text("x = 1\n", encoding="utf-8")
         self.plan_dir = self.root / "plans"
         self.plan_dir.mkdir(parents=True)
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "CAE_HARNESS_DEPTH": "",
                 "CAE_DISABLE_HEAVY_COMPLETIONS": "1",
                 "CAE_DISABLE_OBSERVABILITY": "",
@@ -1907,7 +1907,7 @@ class TestV32Batch2ObservabilityOffline(unittest.TestCase):
 
         old = head + " status --run-id old"
         new = head + " status --run-id new"
-        with mock.patch.dict(os.environ, {"CAE_PLAN_STATE_DIR": str(plan)}):
+        with patch_environ({"CAE_PLAN_STATE_DIR": str(plan)}):
             for client in ("antigravity", "claude", "codex"):
                 with self.subTest(client=client):
                     self.assertIsNone(decision(old, client))
@@ -2021,7 +2021,7 @@ class TestV32Batch3GateContinuationOffline(unittest.TestCase):
         self.backends = _make_backends()
         for name, info in self.backends.items():
             info["config_home"] = str(self.root / name)
-        env = mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "", "CAE_DISABLE_HEAVY_COMPLETIONS": "1",
+        env = patch_environ({"CAE_HARNESS_DEPTH": "", "CAE_DISABLE_HEAVY_COMPLETIONS": "1",
                                          "CAE_DISABLE_OBSERVABILITY": "1"})
         env.start()
         self.addCleanup(env.stop)
@@ -2351,7 +2351,7 @@ class TestV32Batch4BlockedOffline(unittest.TestCase):
         (self.ws / 'work.py').write_text('original', encoding='utf-8')
         self.be = _make_backends()
         self.be['codex']['config_home'] = str(self.root / 'backend')
-        patch = mock.patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': '1',
+        patch = patch_environ({'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': '1',
                                              'CAE_DISABLE_OBSERVABILITY': '1'})
         patch.start()
         self.addCleanup(patch.stop)
@@ -2532,7 +2532,7 @@ class TestV32Batch5HumanLocksOffline(unittest.TestCase):
                 patch = mock.patch.object(module, name, return_value=value)
                 patch.start()
                 self.addCleanup(patch.stop)
-        env = mock.patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': '1',
+        env = patch_environ({'CAE_HARNESS_DEPTH': '', 'CAE_DISABLE_HEAVY_COMPLETIONS': '1',
                                            'CAE_PLAN_STATE_DIR': str(self.state / 'dispatch_plans')})
         env.start()
         self.addCleanup(env.stop)
@@ -2585,7 +2585,7 @@ class TestV32Batch5HumanLocksOffline(unittest.TestCase):
 
     def test_fixed_path_and_os_authority(self):
         fixed = self.real_path()
-        with mock.patch.dict(os.environ, {key: str(self.root) for key in (
+        with patch_environ({key: str(self.root) for key in (
             'HOME', 'USERPROFILE', 'ProgramData', 'XDG_CONFIG_HOME', 'CAE_PLAN_STATE_DIR',
             'CAE_FLEET_PROFILE_LOCAL', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'DSH_HOME',
         )}):
@@ -2878,7 +2878,7 @@ class TestV330FullHardening(unittest.TestCase):
         logs_dir = self.root / "sg_logs"
         state_dir.mkdir()
         logs_dir.mkdir()
-        with mock.patch.dict(os.environ, {"USER_GUARD_STATE_DIR": str(state_dir), "USER_GUARD_LOGS_DIR": str(logs_dir)}):
+        with patch_environ({"USER_GUARD_STATE_DIR": str(state_dir), "USER_GUARD_LOGS_DIR": str(logs_dir)}):
             r_out = status_guard.handle_pre_tool_use({
                 "conversationId": "sg_v330", "cwd": str(ws),
                 "toolCall": {"name": "run_command", "args": {"CommandLine": f'"{sys.executable}" "{HARNESS_SCRIPT}" status --output "{outside_out}"'}},
@@ -3141,7 +3141,7 @@ class TestV330FullHardening(unittest.TestCase):
         # 可信只读工具按当前加载的 status_guard 所属插件技能根判定：安装态回归时钩子来自已安装插件目录，须使用同源技能脚本。
         loaded_harness = Path(status_guard.HOOKS_DIR).parent / "skills" / "cae-harness" / "scripts" / "cae_harness.py"
         trusted_harness = loaded_harness if loaded_harness.is_file() else HARNESS_SCRIPT
-        with mock.patch.dict(os.environ, {"USER_GUARD_STATE_DIR": str(st_dir), "USER_GUARD_LOGS_DIR": str(lg_dir)}):
+        with patch_environ({"USER_GUARD_STATE_DIR": str(st_dir), "USER_GUARD_LOGS_DIR": str(lg_dir)}):
             for adv_cmd in (
                 fake_hd,
                 posix_sub,

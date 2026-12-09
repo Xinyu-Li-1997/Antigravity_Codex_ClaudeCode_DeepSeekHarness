@@ -19,6 +19,12 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / 'template' / 'user-guard' / 'skills' / 'cae-harness' / 'scripts'
 
@@ -294,13 +300,13 @@ class ReleaseGateOfflineTests(unittest.TestCase):
         fixture.write_text(json.dumps({'check_runs': runs}), encoding='utf-8')
 
         # 未设置 RELEASE_GATE_ALLOW_FIXTURE=1 时严禁离线夹具绕过
-        with mock.patch.dict(os.environ, {'RELEASE_GATE_ALLOW_FIXTURE': ''}):
+        with patch_environ({'RELEASE_GATE_ALLOW_FIXTURE': ''}):
             rep_denied = RELEASE_GATE.evaluate_release_gate(self.repo, tag='V5.0.0', api_json_file=str(fixture))
         self.assertFalse(rep_denied['ok'])
         self.assertIn('fixture_forbidden_in_production', {v['category'] for v in rep_denied['violations']})
 
         # 开启测试夹具环境变量后 6 格矩阵重跑全绿通过，且显式标记 production_release_ready=False
-        with mock.patch.dict(os.environ, {'RELEASE_GATE_ALLOW_FIXTURE': '1'}):
+        with patch_environ({'RELEASE_GATE_ALLOW_FIXTURE': '1'}):
             rep_ok = RELEASE_GATE.evaluate_release_gate(self.repo, tag='V5.0.0', api_json_file=str(fixture))
         self.assertTrue(rep_ok['ok'], rep_ok)
         self.assertFalse(rep_ok['production_release_ready'])
@@ -308,7 +314,7 @@ class ReleaseGateOfflineTests(unittest.TestCase):
         # 缺少任一跨平台矩阵作业（如缺少 windows Python 3.13）即 fail-closed
         fixture_missing = self.tmp / 'checks_missing.json'
         fixture_missing.write_text(json.dumps({'check_runs': runs[:-1]}), encoding='utf-8')
-        with mock.patch.dict(os.environ, {'RELEASE_GATE_ALLOW_FIXTURE': '1'}):
+        with patch_environ({'RELEASE_GATE_ALLOW_FIXTURE': '1'}):
             rep_miss = RELEASE_GATE.evaluate_release_gate(self.repo, tag='V5.0.0', api_json_file=str(fixture_missing))
         self.assertFalse(rep_miss['ok'])
         self.assertIn('missing_required_ci_job', {v['category'] for v in rep_miss['violations']})
@@ -317,7 +323,7 @@ class ReleaseGateOfflineTests(unittest.TestCase):
         subprocess.run(['git', '-C', str(self.repo), 'tag', 'v5.0.0'], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(self.repo), 'push', 'origin', 'v5.0.0'], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(self.repo), 'tag', '-d', 'v5.0.0'], check=True, capture_output=True)
-        with mock.patch.dict(os.environ, {'RELEASE_GATE_ALLOW_FIXTURE': '1'}):
+        with patch_environ({'RELEASE_GATE_ALLOW_FIXTURE': '1'}):
             rep_dup = RELEASE_GATE.evaluate_release_gate(self.repo, tag='V5.0.0', api_json_file=str(fixture))
         self.assertFalse(rep_dup['ok'])
         self.assertIn('remote_tag_exists', {v['category'] for v in rep_dup['violations']})
@@ -329,7 +335,7 @@ class GroundingPaperAndHarnessV50Tests(unittest.TestCase):
         self.proj = self.root / 'project'
         self.proj.mkdir()
         self.plan_dir = self.root / 'state' / 'dispatch_plans'
-        self.enterContext(mock.patch.dict(os.environ, {
+        self.enterContext(patch_environ({
             'CAE_HARNESS_DEPTH': '',
             'CAE_DISABLE_HEAVY_COMPLETIONS': '0',
             'CAE_DISABLE_OBSERVABILITY': '1',
@@ -700,7 +706,7 @@ class HooksV50SlimmingTests(unittest.TestCase):
         self.status_guard = _sg
         self.loader = _scl
         self.user_words = _uw
-        self.enterContext(mock.patch.dict(os.environ, {
+        self.enterContext(patch_environ({
             'USER_GUARD_STATE_DIR': str(self.state),
             'USER_GUARD_LOGS_DIR': str(self.logs),
             'CAE_HARNESS_DEPTH': '0',

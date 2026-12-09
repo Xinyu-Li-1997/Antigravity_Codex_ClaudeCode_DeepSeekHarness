@@ -13,6 +13,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOKS_DIR = REPO_ROOT / "template" / "user-guard" / "hooks"
 if str(HOOKS_DIR) not in sys.path:
@@ -57,9 +63,7 @@ class TestV30ContractsOffline(unittest.TestCase):
         self.logs = self.root / "logs"
         self.state.mkdir()
         self.logs.mkdir()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {
+        self._env_patch = patch_environ({
                 "PLUGIN_DATA": str(self.root / "plugin_data"),
                 "USER_GUARD_ENFORCE_TICKET_GATE": "1",
             },
@@ -430,7 +434,7 @@ class TestV30ContractsOffline(unittest.TestCase):
         local_path = ov_dir / "fleet_profile.local.json"
         user_words.atomic_write_json(pf_path, base_pf)
         user_words.atomic_write_json(local_path, local_loosen)
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(pf_path), "CAE_FLEET_PROFILE_LOCAL": str(local_path)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(pf_path), "CAE_FLEET_PROFILE_LOCAL": str(local_path)}):
             merged_uw = user_words.load_fleet_profile()
             self.assertEqual(merged_uw["schema_version"], 1)
             self.assertEqual(merged_uw["runtime_tunables"]["hook_safety"]["wall_timeout_sec"], 12)
@@ -715,7 +719,7 @@ class TestV30ContractsOffline(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="v301-decenter-") as td:
             cx_state = Path(td) / ".codex" / "hooks" / "state"
             cx_state.mkdir(parents=True)
-            with mock.patch.dict(os.environ, {}, clear=True):
+            with patch_environ({}, clear=True):
                 self.assertEqual(user_words.detect_hook_client("auto", cx_state / "uguard_hook.py", cx_state), "codex")
                 cx_cands = user_words.candidate_dispatch_plan_dirs(cx_state)
             self.assertTrue(all(".gemini" not in p.parts for p in cx_cands), cx_cands)
@@ -846,7 +850,7 @@ class TestWave2InstallAndFleetStateHardening(unittest.TestCase):
             state_dir.mkdir()
             def run_fs(*cli_args):
                 buf = io.StringIO()
-                with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(state_dir)}), redirect_stdout(buf):
+                with patch_environ({"CAE_FLEET_STATE_DIR": str(state_dir)}), redirect_stdout(buf):
                     rc = FLEET_STATE.main(["--repo", str(REPO_ROOT), *cli_args])
                 return rc, json.loads(buf.getvalue())
 

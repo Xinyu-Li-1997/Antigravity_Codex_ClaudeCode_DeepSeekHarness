@@ -116,11 +116,58 @@ class WorkspaceBoundaryRegressions(unittest.TestCase):
             self.assertIsNone(hit)
 
     def test_filesystem_root_constant_is_not_a_policy_touch(self):
-        self.assertFalse(status_guard._touches_policy("/", "/mnt/c/programdata/cae-harness"))
-        self.assertFalse(status_guard._touches_policy("C:\\", "C:/ProgramData/cae-harness"))
+        # 真正的文件操作在规范化后仍保护策略目录的祖先。
+        self.assertTrue(status_guard._policy_target("/", None, "/mnt/c/programdata/cae-harness"))
+        self.assertTrue(status_guard._policy_target("C:\\", None, "/mnt/c/programdata/cae-harness"))
         self.assertTrue(status_guard._touches_policy(
             "/mnt/c/programdata", "/mnt/c/programdata/cae-harness",
         ))
+
+    def test_printing_drive_root_and_absolute_syntax_checker(self):
+        roots = status_guard._BoundaryRoots([], set(), "/mnt/c/project-policy")
+        for literal in ("C:/", "/mnt/c"):
+            with self.subTest(literal=literal):
+                self.assertIsNone(status_guard._scan_inline_python_code(
+                    f"print({literal!r})", str(ROOT), roots, [], False,
+                ))
+        self.assertTrue(status_guard._shell_prefix_is_syntax_check("/bin/bash -n "))
+        self.assertTrue(status_guard._shell_prefix_is_syntax_check("bash -n "))
+        self.assertFalse(status_guard._shell_prefix_is_syntax_check("bash "))
+
+    def test_only_nearest_checkout_is_inferred_and_native_roots_are_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            inner = outer / "inner"
+            (outer / ".git").mkdir()
+            (outer / "AGENTS.md").touch()
+            (inner / "src").mkdir(parents=True)
+            for linked in (False, True):
+                marker = inner / ".git"
+                if linked:
+                    marker.rmdir()
+                    marker.write_text("gitdir: ../.git/worktrees/inner\n", encoding="utf-8")
+                else:
+                    marker.mkdir()
+                for cwd in (inner, inner / "src"):
+                    projects, *_ = status_guard._collect_boundary_context(
+                        {"cwd": str(cwd)}, outer / "state", outer / "logs",
+                    )
+                    self.assertIn(status_guard._normalize_cross_env_lexical(str(inner)), projects)
+                    self.assertNotIn(status_guard._normalize_cross_env_lexical(str(outer)), projects)
+            payload = {"_client": "codex", "cwd": str(inner),
+                       "workspacePaths": [str(inner), str(outer / "docs")], "tool_name": "Read"}
+            with patch.object(status_guard, "_pre_tool_use", return_value={}) as dispatch:
+                status_guard.handle_claude_pre_tool_use(payload, outer / "state", outer / "logs")
+            self.assertEqual(dispatch.call_args.args[1]["workspacePaths"], payload["workspacePaths"])
+
+    def test_network_working_directory_rejected_before_context_resolution(self):
+        with patch.object(status_guard, "_collect_boundary_context", side_effect=AssertionError("filesystem probe")), \
+             patch.object(status_guard._core, "read_human_locks", side_effect=AssertionError("lock probe")):
+            result = status_guard.handle_claude_pre_tool_use(
+                {"_client": "codex", "cwd": "//network-fixture/share", "tool_name": "Read"},
+                Path("fixture-state"), Path("fixture-logs"),
+            )
+        self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_latex_unit_strings_are_not_reported_as_unc(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -132,7 +179,8 @@ class WorkspaceBoundaryRegressions(unittest.TestCase):
             )
             code = r"x = r'The diameter is \\qty{12}{\\milli\\metre}.'"
             self.assertIsNone(status_guard._scan_inline_python_code(code, base, roots, resolved, True))
-            self.assertIsNone(status_guard._extract_remote_unc_from_str(r"\\milli\\metre}."))
+            self.assertIsNone(status_guard._extract_remote_unc_from_str(r"\\milli\\metre}.", prose=True))
+            self.assertIsNotNone(status_guard._extract_remote_unc_from_str(r"\\milli\\metre}."))
             self.assertIsNotNone(status_guard._extract_remote_unc_from_str(r"\\server\share"))
             unc = status_guard._scan_inline_python_code(
                 "open('//server/share/note.txt', 'w')", base, roots, resolved, True,
@@ -166,6 +214,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 {"cwd": str(project)}, root / "state", root / "logs",
             )
             self.assertIsNone(status_guard._scan_inline_python_code(code, base, roots, resolved, True))
+            for fragment in ("a = choose_report_path()\na.write_text('sample')",
+                             "from extra_tools import *"):
+                with self.subTest(fragment=fragment):
+                    self.assertIsNotNone(status_guard._scan_inline_python_code(
+                        code + "\n" + fragment, base, roots, resolved, True,
+                    ))
             for label, variant in (
                 ("outside script", code.replace("'cae_harness.py'", "'../../evil.py'")),
                 ("wrapper keywords", code.replace(
@@ -209,6 +263,17 @@ foreach ($entry in $cleanupItems) {{ Remove-Item -LiteralPath $entry.FullName -R
             self.assertIsNone(status_guard._detect_command_external_mutation(
                 script, base, roots, resolved, True,
             ))
+            validation_only = script.replace("throw 'Unexpected nested reparse point'",
+                                             "Write-Output 'nested link'")
+            self.assertIsNotNone(status_guard._detect_command_external_mutation(
+                validation_only, base, roots, resolved, True,
+            ))
+            with patch.object(status_guard, "_load_raw_deny_lists", return_value=([], [str(audit / "one")], None)):
+                decision, _ = status_guard._check_unc_and_deny_paths(
+                    "shell", {"command": script}, {"command": script}, script, context, root, "fixture",
+                )
+            self.assertIsNotNone(decision)
+            self.assertEqual(decision[0], "deny")
             outside = root / "outside"
             outside.mkdir()
             self.assertIsNotNone(status_guard._detect_command_external_mutation(

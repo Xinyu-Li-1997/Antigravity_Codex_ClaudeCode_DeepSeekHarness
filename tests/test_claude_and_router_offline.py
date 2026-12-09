@@ -26,6 +26,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _INSTALLED_USER_GUARD_ENV_KEYS = frozenset({
@@ -100,10 +106,9 @@ def _load_module(name, path):
     return module
 
 
-with mock.patch.dict(
-    os.environ,
+with mock.patch.object(
+    os, "environ",
     {k: v for k, v in os.environ.items() if not _should_scrub_host_env(k, keep_installed_dirs=True)},
-    clear=True,
 ):
     import handoff_gate
     import reply_repeat_guard
@@ -208,7 +213,7 @@ class OfflineSandbox(unittest.TestCase):
             "USER_GUARD_LOGS_DIR": str(self.logs), "CAE_HARNESS_DEPTH": "0", "PYTHONDONTWRITEBYTECODE": "1",
             "TEMP": str(self.root), "TMP": str(self.root), "TMPDIR": str(self.root),
         })
-        patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        patch = patch_environ(clean_env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
         patch = mock.patch.object(tempfile, "tempdir", str(self.root))
@@ -479,7 +484,7 @@ class TestClaudeStatusGuard(OfflineSandbox):
     def test_external_mutation_asks_interactively_and_denies_all_headless_depths(self):
         outside = str(self.root / "business/result.txt")
         for depth, expected in (("", "ask"), ("0", "ask"), ("1", "deny"), ("2", "deny")):
-            with self.subTest(depth=depth), mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": depth}):
+            with self.subTest(depth=depth), patch_environ({"CAE_HARNESS_DEPTH": depth}):
                 self.assertEqual(self.guard("Write", file_path=outside)["hookSpecificOutput"]["permissionDecision"], expected)
 
     def test_inline_python_ast_worktree_and_installer_external_writes(self):
@@ -544,7 +549,7 @@ class TestClaudeStatusGuard(OfflineSandbox):
         proc = self.cli("status_guard.py", payload, "--state-dir", self.state, "--log-dir", self.logs, "--unused-flag")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"], "ask")
-        with mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
             proc = self.cli("status_guard.py", payload, "--state-dir", self.state, "--log-dir", self.logs)
         self.assertEqual(json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
         proc = self.cli("status_guard.py", self.tool("Edit", file_path="solver.py"), "--state-dir", self.state, "--log-dir", self.logs)
@@ -1173,7 +1178,7 @@ class TestCCSwitchAdmin(OfflineSandbox):
         rules = {"router_primary_model": "fixture-primary", "router_subagent_model": "fixture-subagent",
                  "max_context_tokens": 123456, "auto_compact_window": 120000, "router_card_name": "fixture"}
         user_words.atomic_write_json(profile, {"client_catalog_rules": {"claude": rules}})
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(profile)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(profile)}):
             cards = admin._build_card_templates(8240)
             env = cards["fixture"][0]()
             self.assertEqual(env["ANTHROPIC_MODEL"], "fixture-primary")
@@ -1398,7 +1403,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.plugin = self.root / "target/.gemini/config/plugins/user-guard"
         self.codex = self.root / "target/codex"
         self.default_codex = self.home / ".codex"
-        patch = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.default_codex),
+        patch = patch_environ({"CODEX_HOME": str(self.default_codex),
                                             "APPDATA": str(self.home / "AppData/Roaming"),
                                             "LOCALAPPDATA": str(self.home / "AppData/Local")})
         patch.start()
@@ -2063,7 +2068,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.assertIn('skills/cae-harness/scripts/cae_harness.py', report['codex']['drift_files'])
         self.assertIn('skills/cae-harness/scripts/cae_harness.py', report['claude']['drift_files'])
         nested_dsh = self.home / '.codex/skills/cae-harness/dsh-sub'
-        with mock.patch.dict(os.environ, {'DSH_HOME': str(nested_dsh)}), \
+        with patch_environ({'DSH_HOME': str(nested_dsh)}), \
              mock.patch.object(installer.Path, 'home', return_value=self.home):
             self.install('--app', 'codex', code=2)
 
@@ -3145,7 +3150,7 @@ class TestFleetStateWP3A(OfflineSandbox):
         user_words.atomic_write_json(self.repo / "template/user-guard/plugin.json", {"version": "fixture"})
         self.profile = self.repo / "template/user-guard/skills/cae-harness/fleet_profile.json"
         user_words.atomic_write_json(self.profile, {"runtime_tunables": {"headless_dispatch": {"fleet_state_ttl_sec": 321}}})
-        patch = mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(self.root / "fleet-state")})
+        patch = patch_environ({"CAE_FLEET_STATE_DIR": str(self.root / "fleet-state")})
         patch.start()
         self.addCleanup(patch.stop)
         self.state_file = fleet_state._validated_state_file(self.repo)
@@ -3345,7 +3350,7 @@ class TestFleetStateWP3A(OfflineSandbox):
         threading.Thread(target=ps.serve_forever, daemon=True).start()
         try:
             hp, pp = hs.server_address[1], ps.server_address[1]
-            with mock.patch.dict(os.environ, {"HTTP_PROXY": f"http://127.0.0.1:{pp}", "http_proxy": f"http://127.0.0.1:{pp}"}, clear=False):
+            with patch_environ({"HTTP_PROXY": f"http://127.0.0.1:{pp}", "http_proxy": f"http://127.0.0.1:{pp}"}, clear=False):
                 os.environ.pop("NO_PROXY", None); os.environ.pop("no_proxy", None)
                 st = admin.inspect_status(self.root / "none.db", None, router_port=hp)
                 self.assertTrue(st["router_health"]["ok"])
@@ -3475,7 +3480,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
 
         def run_state(*cli_args):
             buf = io.StringIO()
-            with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(state_dir)}), redirect_stdout(buf):
+            with patch_environ({"CAE_FLEET_STATE_DIR": str(state_dir)}), redirect_stdout(buf):
                 rc = fleet_state.main(["--repo", str(repo), *cli_args])
             return rc, json.loads(buf.getvalue())
 
@@ -3494,7 +3499,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         # R2-1: propose refuses to clobber unclaimed and claimed AWAITING_MASTER_RELOAD without --force
         rc, _ = run_state("record-pass1", "--session-id", "pass1_s", "--target-master", "codex")
         self.assertEqual(rc, 0)
-        with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(state_dir)}):
+        with patch_environ({"CAE_FLEET_STATE_DIR": str(state_dir)}):
             sf = fleet_state._validated_state_file(repo)
         unclaimed_bytes = sf.read_bytes()
         rc, out = run_state("propose", "--session-id", "rogue", "--summary", "attempt wipe")
@@ -3553,7 +3558,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
             "--app", "all", "--target-dir", plugin, "--codex-home", codex,
             "--claude-home", self.claude_home, "--dsh-home", dsh, "--with-cc-router",
         ]
-        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
+        with patch_environ({"CODEX_HOME": str(self.home / ".codex")}):
             run_install(*all_args)
             base_report = installer.audit_upgrade_status(
                 source, plugin, codex, self.claude_home,
@@ -3734,7 +3739,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
 
     def test_r5_claude_third_party_skill_symlink_preserved_and_handoff_off_leaves_no_empty_events(self):
         _, _, _, run_install = self._setup_installer_tree()
-        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
+        with patch_environ({"CODEX_HOME": str(self.home / ".codex")}):
             ext_skill = self.root / "external_superpowers"
             ext_skill.mkdir()
             (ext_skill / "SKILL.md").write_text("# external skill\n", encoding="utf-8")
@@ -4229,17 +4234,17 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
             symlink_ok = False
         clean_state_dir = self.root / "clean_f2_state"
         clean_state_dir.mkdir()
-        with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(clean_state_dir)}):
+        with patch_environ({"CAE_FLEET_STATE_DIR": str(clean_state_dir)}):
             expected_sf = fleet_state._validated_state_file(repo)
         if symlink_ok:
             for bad_state_dir in (sym_dir, sym_dir / "child_state"):
-                with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(bad_state_dir)}):
+                with patch_environ({"CAE_FLEET_STATE_DIR": str(bad_state_dir)}):
                     with self.assertRaisesRegex(ValueError, "symbolic link or reparse point"):
                         fleet_state._validated_state_file(repo)
 
             victim_file = self.root / "victim_state.json"
             victim_file.write_text("{}\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(clean_state_dir)}):
+            with patch_environ({"CAE_FLEET_STATE_DIR": str(clean_state_dir)}):
                 expected_sf.symlink_to(victim_file)
                 with self.assertRaisesRegex(ValueError, "symbolic link or reparse point"):
                     fleet_state._validated_state_file(repo)
@@ -4255,7 +4260,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
                 lock_path.unlink()
         else:
             reparse_stat = SimpleNamespace(st_mode=0o040755, st_file_attributes=0x400)
-            with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(real_dir)}), \
+            with patch_environ({"CAE_FLEET_STATE_DIR": str(real_dir)}), \
                     mock.patch.object(Path, "lstat", return_value=reparse_stat):
                 with self.assertRaisesRegex(ValueError, "symbolic link or reparse point"):
                     fleet_state._validated_state_file(repo)
@@ -4289,7 +4294,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
             "GIT_CEILING_DIRECTORIES": "/bad/ceiling",
             "GIT_PREFIX": "bad/prefix",
         }
-        with mock.patch.dict(os.environ, polluted_git_env), \
+        with patch_environ(polluted_git_env), \
                 mock.patch.object(fleet_state.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="deadbeef\n")) as git_mock:
             meta = fleet_state._repo_meta(repo)
         self.assertEqual(meta["repo_commit"], "deadbeef")
@@ -4300,7 +4305,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         # 4) clear guards unclaimed & claimed AWAITING_MASTER_RELOAD; propose/record-pass1/clear refuse corrupt state without --force
         def run_state(*cli_args):
             buf = io.StringIO()
-            with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(clean_state_dir)}), redirect_stdout(buf):
+            with patch_environ({"CAE_FLEET_STATE_DIR": str(clean_state_dir)}), redirect_stdout(buf):
                 rc = fleet_state.main(["--repo", str(repo), *cli_args])
             return rc, json.loads(buf.getvalue())
 
@@ -4760,7 +4765,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         native_path_cls = type(Path())
         with mock.patch.object(installer, "Path", native_path_cls), \
                 mock.patch.object(installer.os, "name", "posix"), \
-                mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_cfg_dir), "HOME": str(self.root / "empty_home"), "PATH": "/mnt/c/Tools:/usr/bin"}), \
+                patch_environ({"CODEX_HOME": str(codex_cfg_dir), "HOME": str(self.root / "empty_home"), "PATH": "/mnt/c/Tools:/usr/bin"}), \
                 mock.patch.object(native_path_cls, "home", return_value=self.root / "empty_home"):
             self.assertIsNone(installer.detect_zotero_mcp_executable(str(fake_win_exe)))
             self.assertIsNone(installer.detect_zotero_mcp_executable(str(fake_cmd)))
@@ -4771,7 +4776,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
 
         # 4) _resolve_hooks_dir fallback & host env scrubbing verification
         for bad_ug in ("", "   ", str(self.root / "missing_ug_dir"), str(outside_note)):
-            with mock.patch.dict(os.environ, {"USER_GUARD_INSTALLED_DIR": bad_ug}):
+            with patch_environ({"USER_GUARD_INSTALLED_DIR": bad_ug}):
                 self.assertEqual(_resolve_hooks_dir(REPO_ROOT), (REPO_ROOT / "template/user-guard/hooks").resolve())
         for scrubbed_key in (
             "PLUGIN_DATA", "USER_GUARD_STATE_DIR", "AGY_CONVERSATION_ID", "ANTIGRAVITY_TOKEN",
@@ -4941,7 +4946,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
             }
         }
         user_words.atomic_write_json(prof_path, adaptive_prof)
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(prof_path)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(prof_path)}):
             cards = ccswitch_admin_mod._build_card_templates(8241)
             router_env = cards["router-adaptive"][0]()
             self.assertEqual(router_env["ANTHROPIC_MODEL"], "kimi-k2.5")
@@ -4952,7 +4957,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         loader_mod = _load_module("scl_adaptive", REPO_ROOT / "template/user-guard/hooks/session_context_loader.py")
         m, e = loader_mod._extract_runtime_model_and_effort("claude", {"model": "deepseek-flash[1M]", "effort": "xhigh"})
         self.assertEqual((m, e), ("deepseek-flash[1M]", "xhigh"))
-        with mock.patch.dict(os.environ, {"ANTHROPIC_MODEL": "kimi-k2.5", "CODEX_MODEL": "gpt-6.1-sol"}, clear=False):
+        with patch_environ({"ANTHROPIC_MODEL": "kimi-k2.5", "CODEX_MODEL": "gpt-6.1-sol"}, clear=False):
             self.assertEqual(loader_mod._extract_runtime_model_and_effort("claude", {})[0], "kimi-k2.5")
             self.assertEqual(loader_mod._extract_runtime_model_and_effort("codex", {})[0], "gpt-6.1-sol")
         agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
@@ -5105,7 +5110,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
             cfg_copy.write_bytes((REPO_ROOT / "template/claude/router" / tpl_name).read_bytes())
             custom_pf = self.root / f"pf_{tpl_name}"
             user_words.atomic_write_json(custom_pf, {"schema_version": 1, "runtime_tunables": {"headless_dispatch": {"router": {"timeout_sec": 615}}}})
-            with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(custom_pf)}):
+            with patch_environ({"CAE_FLEET_PROFILE": str(custom_pf)}):
                 loaded_r = router.load_config(cfg_copy)
                 self.assertEqual(loaded_r["timeout_s"], 615)
 
@@ -5117,7 +5122,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
             "subscription_matrix": {"models": {"small-strict": {"agent": "claude", "context_window": 100000, "handoff_mode": "enforce", "compact_limit_override": 1}}},
         })
         self.boundaries(1)
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(dyn_pf)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(dyn_pf)}):
             proc_adv = self.cli(
                 "handoff_gate.py",
                 {**self.payload, "hook_event_name": "PostCompact", "model": "small-strict"},
@@ -5167,7 +5172,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
             },
         })
         self.boundaries(1)
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(dyn_pf)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(dyn_pf)}):
             os.environ.pop("ANTHROPIC_MODEL", None)
             os.environ.pop("CODEX_MODEL", None)
             p_compact = self.cli(
@@ -5473,7 +5478,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
 
         def run_fs(*a):
             buf = io.StringIO()
-            with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(sdir)}), redirect_stdout(buf):
+            with patch_environ({"CAE_FLEET_STATE_DIR": str(sdir)}), redirect_stdout(buf):
                 rc = fleet_state.main(["--repo", str(repo), *a])
             return rc, json.loads(buf.getvalue())
 
@@ -5595,7 +5600,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         # 2) _default_ttl_seconds 跳过深层嵌套损坏 profile 并安全回退 86400
         bad_prof = self.root / "deep_profile.json"
         bad_prof.write_text(deep, encoding="utf-8")
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(bad_prof)}):
+        with patch_environ({"CAE_FLEET_PROFILE": str(bad_prof)}):
             self.assertEqual(fs_mod._default_ttl_seconds(), 86400)
 
         # 3) _repo_meta 拦截深层嵌套 plugin.json
@@ -5772,14 +5777,14 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         def run_fs(*cli_args):
             import contextlib
             buf = io.StringIO()
-            with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(sdir)}), \
+            with patch_environ({"CAE_FLEET_STATE_DIR": str(sdir)}), \
                     contextlib.redirect_stdout(buf):
                 rc = fleet_state.main(["--repo", str(repo), *cli_args])
             return rc, json.loads(buf.getvalue())
 
         rc, _ = run_fs("propose", "--session-id", "other_sess", "--summary", "cross-side proposal")
         self.assertEqual(rc, 0)
-        with mock.patch.dict(os.environ, {"CAE_FLEET_STATE_DIR": str(sdir)}):
+        with patch_environ({"CAE_FLEET_STATE_DIR": str(sdir)}):
             sf = fleet_state._validated_state_file(repo)
         # 同侧活跃异会话提案仍被拦截
         rc_blk, out_blk = run_fs("propose", "--session-id", "curr_sess", "--summary", "blocked")
@@ -5924,7 +5929,7 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
              mock.patch.object(native_path_cls, "home", return_value=fake_home), \
              mock.patch.object(installer, "_find_windows_codex_package", return_value=(str(msix_exe), None)), \
              mock.patch.object(installer, "_probe_windows_wsl", return_value=None), \
-             mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_home / "AppData" / "Local")}, clear=False):
+             patch_environ({"LOCALAPPDATA": str(fake_home / "AppData" / "Local")}, clear=False):
             self.assertEqual(installer._native_cli("codex", fake_home), str(pkg_exe))
             det = installer.detect_installed_apps()
             self.assertEqual(native_path_cls(det["codex"]["native_binary"]).resolve(), pkg_exe.resolve())
@@ -6016,13 +6021,13 @@ class TestWave2RouterAndCCSwitchHardening(OfflineSandbox):
         local.write_text(json.dumps({
             "runtime_tunables": {"headless_dispatch": {"router": {"port": 8299, "wsl_port": 8299, "timeout_sec": 450}}},
         }), encoding="utf-8")
-        with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(base)}, clear=False):
+        with patch_environ({"CAE_FLEET_PROFILE": str(base)}, clear=False):
             rt = router._load_fleet_router_tunables()
         self.assertEqual(rt["port"], 8299)
         self.assertEqual(rt["timeout_sec"], 450)
 
         with mock.patch.object(router, "_is_reparse_or_symlink", side_effect=lambda p: Path(p) == local):
-            with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE": str(base)}, clear=False):
+            with patch_environ({"CAE_FLEET_PROFILE": str(base)}, clear=False):
                 rt_sym = router._load_fleet_router_tunables()
         self.assertEqual(rt_sym["port"], 8240)
         self.assertEqual(rt_sym["timeout_sec"], 300)

@@ -21,6 +21,12 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / 'template' / 'user-guard' / 'skills' / 'cae-harness' / 'scripts'
 
@@ -122,7 +128,7 @@ class _V51BaseTestCase(unittest.TestCase):
         CONFIG._SESSION_QUOTA_BLOCKED.clear()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='v51-test-'))).resolve()
         self.plan_dir = self.root / 'state' / 'dispatch_plans'
-        self.enterContext(mock.patch.dict(os.environ, _clean_test_env(self.root), clear=True))
+        self.enterContext(patch_environ(_clean_test_env(self.root), clear=True))
         self.enterContext(mock.patch.object(CONFIG.Path, 'home', return_value=self.root))
 
     def tearDown(self):
@@ -1631,7 +1637,7 @@ class HooksFirstSecondAnchorsAndTeamworkSwarmSynergyTests(_V51BaseTestCase):
             'PLUGIN_DATA': str(plugin_data),
             'USER_GUARD_DISABLE_TICKET_GATE': '1',
         }
-        with mock.patch.dict(os.environ, hook_env, clear=True):
+        with patch_environ(hook_env, clear=True):
             # 1) Antigravity 主会话 startup 首秒单次幂等注入 + 第二次零重复注入
             cid_main = str(uuid.UUID(int=101))
             p_start = {
@@ -1668,7 +1674,7 @@ class HooksFirstSecondAnchorsAndTeamworkSwarmSynergyTests(_V51BaseTestCase):
             self.assertEqual(r_sub2, {'injectSteps': []})
 
             # 3) CAE_HARNESS_DEPTH=1 净室/外部无头调用严守零注入
-            with mock.patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '1'}):
+            with patch_environ({'CAE_HARNESS_DEPTH': '1'}):
                 cid_cr = str(uuid.UUID(int=103))
                 self.assertEqual(
                     SESSION_CONTEXT_LOADER.handle_session_start({**p_start, 'conversationId': cid_cr}),
@@ -1738,7 +1744,7 @@ class HooksFirstSecondAnchorsAndTeamworkSwarmSynergyTests(_V51BaseTestCase):
             'PLUGIN_DATA': str(plugin_data),
             'USER_GUARD_DISABLE_TICKET_GATE': '1',
         }
-        with mock.patch.dict(os.environ, hook_env, clear=True):
+        with patch_environ(hook_env, clear=True):
             # 1) 父会话真实人类 USER_INPUT 敲击 /teamwork -> 自动登记单一 ~/teamwork_projects/navier_stokes_proj 绑定并放行
             parent_cid = str(uuid.UUID(int=104))
             parent_tr = self.root / 'brain' / parent_cid / '.system_generated' / 'logs' / 'transcript.jsonl'
@@ -1797,7 +1803,7 @@ class HooksFirstSecondAnchorsAndTeamworkSwarmSynergyTests(_V51BaseTestCase):
 
             # 3) 反例：无父会话人类 /teamwork 绑定时，伪造提示词含有 "/teamwork" 的子代理仍被严格拦截
             other_plugin_data = self.root / 'clean_plugin_data'
-            with mock.patch.dict(os.environ, {
+            with patch_environ({
                 'PLUGIN_DATA': str(other_plugin_data),
                 'USER_GUARD_STATE_DIR': str(other_plugin_data / 'state'),
             }):

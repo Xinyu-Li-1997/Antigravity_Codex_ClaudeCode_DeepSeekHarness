@@ -1550,20 +1550,19 @@ class _BoundaryRoots:
 
 
 def _boundary_git_root_ancestors(start: str) -> List[str]:
-    """从工作目录向上补充 Git 仓库根，修复子目录/嵌套检出的写边界误判。"""
+    """只推断包含当前工作目录的最近检出根，兼容 worktree 的 .git 文件。"""
+    if _extract_remote_unc_from_str(start):
+        return []
     try:
         path = Path(start)
     except (OSError, ValueError):
         return []
     if not path.is_absolute() or not path.is_dir():
         return []
-    ancestors = [candidate for candidate in path.parents if (candidate / ".git").exists()]
-    roots: List[str] = []
-    markers = ("AGENTS.md", ".cae/project_anchors.md", "install.py")
-    for index, candidate in enumerate(ancestors):
-        if index == 0 or any((candidate / marker).exists() for marker in markers):
-            roots.append(str(candidate))
-    return roots
+    for candidate in (path, *path.parents):
+        if (candidate / ".git").exists():
+            return [str(candidate)]
+    return []
 
 
 def _collect_boundary_context(
@@ -1739,12 +1738,12 @@ def _collect_boundary_context(
 def _touches_policy(key: str, policy_dir: str) -> bool:
     if not key or not policy_dir:
         return False
-    # 文件系统根或盘符在词法上是策略目录的祖先，但把源码里的分隔符字符串误判成
-    # 触碰策略目录会造成大量假阳性；真正删除根目录仍会被常规写边界拦截。
-    normalized = key.rstrip("/\\")
-    if not normalized or re.fullmatch(r"[A-Za-z]:", normalized):
-        return False
     return _is_under_norm_key(key, policy_dir) or _is_under_norm_key(policy_dir, key)
+
+
+def _root_string_literal(value: str) -> bool:
+    """源码中的独立分隔符和盘符根可作普通数据，具体文件操作另行核验。"""
+    return bool(re.fullmatch(r"[/\\]|[a-zA-Z]:[/\\]|/mnt/[a-zA-Z]/?", value))
 
 
 def _policy_target(target: str, base_cwd: Optional[str], policy_dir: str, *, from_shell: bool = True) -> bool:
@@ -1976,12 +1975,23 @@ def _looks_like_latex_text(value: str) -> bool:
     return bool(value and "{" in value and "}" in value and _LATEX_UNIT_COMMAND_RE.search(value))
 
 
-def _latex_unc_false_positive(token: str) -> bool:
-    """UNC 词法命中若包含 LaTeX 单位命令与花括号，则不是网络共享路径。"""
-    return bool(token and ("{" in token or "}" in token) and _LATEX_UNIT_COMMAND_RE.search(token))
+def _latex_unit_fragment(token: str) -> bool:
+    """文本中的单位串必须全部由已知宏及右花括号构成。"""
+    commands, end, count = token.rstrip("}.,:;"), 0, 0
+    if "}" not in token[len(commands):]:
+        return False
+    while end < len(commands):
+        if commands.startswith("\\\\", end):
+            end += 1
+        match = _LATEX_UNIT_COMMAND_RE.match(commands, end)
+        if not match:
+            return False
+        end = match.end()
+        count += 1
+    return count > 1
 
 
-def _extract_remote_unc_from_str(raw: str) -> Optional[str]:
+def _extract_remote_unc_from_str(raw: str, *, prose: bool = False) -> Optional[str]:
     """纯内存识别跨机网络共享 UNC 路径（不触发 Win32 SMB 阻塞探测，排除本机 WSL 与设备前缀）。"""
     if not raw or ("\\" not in raw and "//" not in raw):
         return None
@@ -2004,12 +2014,12 @@ def _extract_remote_unc_from_str(raw: str) -> Optional[str]:
         norm = s.replace("\\", "/")
         parts = [p for p in norm.split("/") if p]
         if parts and parts[0].lower() not in _LOCAL_UNC_HOSTS and not re.fullmatch(r"[A-Za-z]:", parts[0]):
-            if _latex_unc_false_positive(s):
+            if prose and _latex_unit_fragment(s):
                 return None
             return s
     for m in _REMOTE_UNC_TOKEN_RE.finditer(raw):
         host = (m.group(1) or "").lower()
-        if _latex_unc_false_positive(m.group(0)):
+        if prose and _latex_unit_fragment(m.group(0)):
             continue
         if host and host not in _LOCAL_UNC_HOSTS:
             return m.group(0)
@@ -2836,112 +2846,142 @@ def _is_safe_readonly_git_argv(
     return True
 
 
-def _inline_python_is_bounded_project_harness(tree: ast.AST, source: str) -> bool:
-    """识别项目自带的 cae_harness 内联测试壳：临时目录 + 固定入口 + 无关键字透传。
+_HARNESS_RUN = ast.dump(ast.parse(
+    "def run(cmd, **kw):\n"
+    "    return subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', **kw)"
+).body[0])
+_HARNESS_GATE_ARGV = ast.dump(ast.parse(
+    "[sys.executable, '-B', '-X', 'utf8', str(cli / script), *map(str, args)]", mode="eval",
+).body)
+_HARNESS_GIT_ARGV = ast.dump(ast.parse("['git', '-C', str(g), *args]", mode="eval").body)
 
-    只对“本地包装函数 → subprocess.run(参数)”、包装函数调用方不传任何关键字、
-    外层容器只接收字面量 cae_harness.py/coverage_gate.py、且包装器只运行
-    sys.executable 或 git 的脚本放行动态命令；其余动态子进程仍拦截。
-    """
-    required = (
-        "tempfile.TemporaryDirectory",
-        "sys.executable",
-        "cae_harness.py",
-        "coverage_gate.py",
-        "template/user-guard/skills/cae-harness/scripts",
-    )
-    if not all(token in source for token in required):
-        return False
-    subprocess_runs = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        qname = _ast_call_qualname(node.func)
-        if qname in ("os.system", "os.popen"):
-            return False
-        if qname == "subprocess.run":
-            subprocess_runs.append(node)
-    if len(subprocess_runs) != 1:
-        return False
-    run_call = subprocess_runs[0]
-    if not run_call.args or not isinstance(run_call.args[0], ast.Name):
-        return False
+
+def _verified_harness_run(
+    tree: ast.Module, const_env: dict, aliases: dict, base_cwd: Optional[str], allow_os_temp: bool,
+    target_allowed,
+) -> Optional[ast.Call]:
+    """仅为已逐一绑定到受控输入的直接调用返回 subprocess 节点，其他节点继续常规扫描。"""
+    defs = {stmt.name: stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef)}
+    run, gate = defs.get("run"), defs.get("gate")
+    if not run or not gate or not base_cwd or ast.dump(run) != _HARNESS_RUN:
+        return None
+
+    bindings = ("run", "gate", "git", "sys", "subprocess", "str", "map")
+    parent = {child: stmt for stmt in ast.walk(tree) for child in ast.iter_child_nodes(stmt)}
+    verified = run.body[0].value
+    if any(isinstance(node, ast.Call) and node is not verified
+           and _resolve_qualname_with_aliases(node.func, aliases).startswith("subprocess.")
+           for node in parent):
+        return None
     if any(
-        kw.arg == "shell"
-        and not (isinstance(kw.value, ast.Constant) and kw.value.value in (False, None))
-        for kw in run_call.keywords
+        (isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in bindings)
+        or (isinstance(node, ast.arg) and node.arg in bindings)
+        or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in bindings
+            and defs.get(node.name) is not node)
+        or (isinstance(node, (ast.Global, ast.Nonlocal)) and set(node.names).intersection((*bindings, "cli", "g")))
+        for node in parent
     ):
-        return False
-    param = run_call.args[0].id
-    wrappers = set()
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    if aliases.get("sys") != "sys" or aliases.get("subprocess") != "subprocess":
+        return None
+    if any(name in aliases for name in ("str", "map", "run", "gate", "git")):
+        return None
+    cli = const_env.get("cli")
+    expected_cli = posixpath.join(base_cwd.replace("\\", "/"), "template/user-guard/skills/cae-harness/scripts")
+    if not isinstance(cli, str) or _normalize_cross_env_lexical(cli) != _normalize_cross_env_lexical(expected_cli):
+        return None
+    if not target_allowed(cli):
+        return None
+
+    def plain_args(fn, names, vararg=None):
+        a = fn.args
+        return (not fn.decorator_list and not a.posonlyargs and not a.kwonlyargs and not a.defaults
+                and a.kwarg is None and [arg.arg for arg in a.args] == names
+                and (a.vararg.arg if a.vararg else None) == vararg)
+
+    if not plain_args(gate, ["script", "args"]):
+        return None
+    git = defs.get("git")
+    if git and not plain_args(git, [], "args"):
+        return None
+    constructors = {}
+    for fn, argv, locals_ in ((gate, _HARNESS_GATE_ARGV, {"script", "args", "cli"}),
+                              (git, _HARNESS_GIT_ARGV, {"args", "g"})):
+        if fn is None:
             continue
-        for inner in ast.walk(fn):
-            if (
-                isinstance(inner, ast.Call)
-                and _ast_call_qualname(inner.func) == "subprocess.run"
-                and inner.args
-                and isinstance(inner.args[0], ast.Name)
-                and inner.args[0].id == param
+        calls = []
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in locals_:
+                return None
+            if isinstance(node, ast.FunctionDef) and node is not fn:
+                return None
+            if isinstance(node, ast.Call) and _ast_call_qualname(node.func) == "run":
+                calls.append(node)
+        if (len(calls) != 1 or not isinstance(fn.body[0], (ast.Assign, ast.Return))
+                or fn.body[0].value is not calls[0] or calls[0].keywords or len(calls[0].args) != 1
+                or ast.dump(calls[0].args[0]) != argv):
+            return None
+        constructors[calls[0]] = fn
+    # 只识别直接调用，拒绝别名传递、额外包装器和不透明参数。
+    observed = False
+    for name, call in parent.items():
+        if not isinstance(name, ast.Name) or name.id not in ("run", "gate", "git"):
+            continue
+        if not isinstance(call, ast.Call) or call.func is not name or call.keywords:
+            return None
+        if name.id == "run":
+            if call not in constructors:
+                return None
+            continue
+        # 此处的实参只使用模块顶层或直接 with 块的已核验绑定。
+        statement = parent.get(call)
+        if not isinstance(statement, (ast.Expr, ast.Assign)):
+            return None
+        scope = parent.get(statement)
+        if scope is not tree and not (isinstance(scope, ast.With) and parent.get(scope) is tree):
+            return None
+        if name.id == "git":
+            if git is None or not isinstance(const_env.get("g"), _TempAnchoredStr) or not target_allowed(const_env["g"]):
+                return None
+            values = [arg.value for arg in call.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
+            if len(values) != len(call.args):
+                return None
+            while len(values) >= 2 and values[0] == "-c" and re.fullmatch(
+                r"(?:user\.(?:name|email)=[\w .@+-]+|commit\.gpgsign=false)", values[1], re.IGNORECASE,
             ):
-                wrappers.add(fn.name)
-                break
-    if not wrappers:
-        return False
-    gate_containers = set()
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                values = values[2:]
+            if values not in (["init", "-q"], ["add", "."]) and not (
+                len(values) == 3 and values[:2] == ["commit", "-qm"] and not values[2].startswith("-")
+            ):
+                return None
             continue
-        for inner in ast.walk(fn):
-            if not (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id in wrappers):
+        if (len(call.args) != 2 or not isinstance(call.args[0], ast.Constant)
+                or not isinstance(call.args[1], (ast.List, ast.Tuple))):
+            return None
+        entry = call.args[0].value
+        subcmd = {"cae_harness.py": "check-grounding", "coverage_gate.py": "check"}.get(entry)
+        args = call.args[1].elts
+        if not subcmd or not args or not isinstance(args[0], ast.Constant) or args[0].value != subcmd:
+            return None
+        it = iter(args[1:])
+        for flag in it:
+            if not isinstance(flag, ast.Constant) or not isinstance(flag.value, str):
+                return None
+            if flag.value in ("--strict", "--doc-hygiene", "--require-lock"):
                 continue
-            first_arg = inner.args[0] if inner.args else None
-            if isinstance(first_arg, (ast.List, ast.Tuple)) and first_arg.elts:
-                first = first_arg.elts[0]
-                if (
-                    isinstance(first, ast.Attribute)
-                    and isinstance(first.value, ast.Name)
-                    and first.value.id == "sys"
-                    and first.attr == "executable"
-                ):
-                    gate_containers.add(fn.name)
-                    break
-    if not gate_containers:
-        return False
-    wrapper_calls = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in wrappers:
-            wrapper_calls += 1
-            if node.keywords:
-                return False
-            if not node.args or not isinstance(node.args[0], (ast.List, ast.Tuple)) or not node.args[0].elts:
-                return False
-            first = node.args[0].elts[0]
-            is_python = (
-                isinstance(first, ast.Attribute)
-                and isinstance(first.value, ast.Name)
-                and first.value.id == "sys"
-                and first.attr == "executable"
-            )
-            is_git = isinstance(first, ast.Constant) and first.value == "git"
-            if not (is_python or is_git):
-                return False
-    if not wrapper_calls:
-        return False
-    container_calls = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in gate_containers:
-            container_calls += 1
-            if node.keywords or not node.args:
-                return False
-            script = node.args[0]
-            if not (
-                isinstance(script, ast.Constant)
-                and script.value in ("cae_harness.py", "coverage_gate.py")
-            ):
-                return False
-    return container_calls > 0
+            if flag.value == "--diff-ref":
+                ref = next(it, None)
+                if not isinstance(ref, ast.Constant) or ref.value != "HEAD":
+                    return None
+                continue
+            if flag.value not in ("--target", "--root", "--spec", "--before", "--lock-file"):
+                return None
+            val = _eval_simple_static_str(next(it, None), const_env, aliases=aliases,
+                                          allow_os_temp=allow_os_temp, base_cwd=base_cwd)
+            if val is None or not target_allowed(val) or _extract_remote_unc_from_str(val):
+                return None
+        observed = True
+    return verified if observed else None
 
 
 def _scan_inline_python_code(
@@ -3027,12 +3067,20 @@ def _scan_inline_python_code(
 
     if not isinstance(parsed, ast.Module):
         return None
-    bounded_project_harness = _inline_python_is_bounded_project_harness(parsed, used_src)
-    if bounded_project_harness:
-        allow_dynamic_unresolved = True
-
+    # TemporaryDirectory 的直线块可沿用现有常量与重复绑定检查，仅展开绑定视图。
+    binding_stmts = []
+    for stmt in parsed.body:
+        if isinstance(stmt, ast.With) and len(stmt.items) == 1:
+            item = stmt.items[0]
+            if (isinstance(item.optional_vars, ast.Name) and isinstance(item.context_expr, ast.Call)
+                    and _ast_call_qualname(item.context_expr.func) == "tempfile.TemporaryDirectory"):
+                binding_stmts.append(ast.Assign(targets=[item.optional_vars], value=item.context_expr))
+                binding_stmts.extend(stmt.body)
+                continue
+        binding_stmts.append(stmt)
     const_env, aliases, static_containers, has_star_import = _collect_top_level_const_env(
-        parsed, allow_os_temp=allow_os_temp, base_cwd=base_cwd, prebound_containers=prebound_containers,
+        ast.Module(body=binding_stmts, type_ignores=[]), allow_os_temp=allow_os_temp,
+        base_cwd=base_cwd, prebound_containers=prebound_containers,
     )
     if has_star_import and not allow_dynamic_unresolved:
         return "内联 Python 含通配星号导入 (from ... import *) 无法静态核验", "<DYNAMIC_UNRESOLVED>", _compact_snippet(used_src)
@@ -3040,11 +3088,13 @@ def _scan_inline_python_code(
     # 1) 扫描全部字符串常量：拦截跨机 UNC 与人工硬锁策略目录触碰
     for node in ast.walk(parsed):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
-            if not _looks_like_latex_text(node.value):
-                unc_hit = _extract_remote_unc_from_str(node.value)
-                if unc_hit:
-                    return "内联 Python 访问跨机网络共享 (UNC)", unc_hit, _compact_snippet(node.value)
-            if roots.human_policy_dir and _policy_target(node.value, base_cwd, roots.human_policy_dir, from_shell=False):
+            prose = _looks_like_latex_text(node.value) and not node.value.lstrip().startswith(("\\\\", "//"))
+            unc_hit = _extract_remote_unc_from_str(node.value, prose=prose)
+            if unc_hit:
+                return "内联 Python 访问跨机网络共享 (UNC)", unc_hit, _compact_snippet(node.value)
+            if roots.human_policy_dir and not _root_string_literal(node.value) and _policy_target(
+                node.value, base_cwd, roots.human_policy_dir, from_shell=False,
+            ):
                 return "内联 Python 触碰人工硬锁策略目录", node.value, _compact_snippet(node.value)
 
     cur_cwds: List[Optional[str]] = [base_cwd]
@@ -3103,6 +3153,7 @@ def _scan_inline_python_code(
                 return label, str(cand), snippet
         return None
 
+    verified_run = _verified_harness_run(parsed, const_env, aliases, base_cwd, allow_os_temp, _is_target_ok_across_cwds)
     for node, shadowed, branched in _iter_active_calls_with_shadow(parsed):
         qname = _resolve_qualname_with_aliases(node.func, aliases, shadowed=shadowed)
         attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
@@ -3390,10 +3441,12 @@ def _scan_inline_python_code(
             continue
 
         if qname.startswith("subprocess.") and qname.split(".", 1)[1] in _PY_SUBPROCESS_FUNCS:
+            if node is verified_run:
+                continue
             if depth >= MAX_WRAPPER_DEPTH:
                 return "内联 Python 子进程嵌套层数超限", "<NESTED_DEPTH_EXCEEDED>", snippet
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
-                if not allow_dynamic_unresolved and not bounded_project_harness:
+                if not allow_dynamic_unresolved:
                     return f"内联 Python 子进程解包参数无法静态核验 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
                 continue
             cmd_expr = _ast_arg_by_pos_or_kw(node, 0, ("args", "cmd", "command"))
@@ -3452,7 +3505,7 @@ def _scan_inline_python_code(
                     base_cwd=cur_cwds[0], shadowed=shadowed,
                 )
             if cmd_text is None:
-                if not allow_dynamic_unresolved and not bounded_project_harness:
+                if not allow_dynamic_unresolved:
                     return f"内联 Python 动态子进程调用 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
             else:
                 if _dispatch_gate_enabled() and any(_is_bare_headless_cli(t) for t in _dispatch_commands(cmd_text)):
@@ -4347,17 +4400,21 @@ def _try_record_shell_local_var(
 
 def _shell_prefix_is_syntax_check(prefix: str) -> bool:
     """识别 `bash -n install.sh` 一类的纯语法检查，不产生任何写盘或执行副作用。"""
-    tokens = _safe_split_tokens(prefix)
+    inner = _wsl_command_prefix(prefix)
+    tokens = _safe_split_tokens(inner[1] if inner else prefix)
     for index, token in enumerate(tokens):
-        name = _unquote_shell_word(token).strip().lower()
-        if not re.fullmatch(r"(?:bash|sh|dash|zsh|ksh)(?:\.exe)?", name):
+        if index:
+            return False
+        name = _unquote_shell_word(token).strip().replace("\\", "/").lower()
+        if not re.fullmatch(r"(?:(?:/usr)?/bin/)?(?:bash|sh|dash|zsh|ksh)(?:\.exe)?", name):
             continue
-        for arg in tokens[index + 1:]:
-            value = _unquote_shell_word(arg).strip()
-            if not value.startswith("-"):
-                break
-            if re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", value):
-                return True
+        args = [_unquote_shell_word(t).strip() for t in tokens[index + 1:]]
+        if args and re.search(r"(?:^|[\\/])install\.(?:sh|py|ps1)$", args[-1], re.I):
+            args.pop()
+        if args and args[-1] == "--":
+            args.pop()
+        return bool(args and all(re.fullmatch(r"-[nvx]+", arg) for arg in args)
+                    and any("n" in arg for arg in args))
     return False
 
 
@@ -4878,13 +4935,42 @@ def _detect_external_shell_script_invocation(
     return None
 
 
-_PS_CLEANUP_FORBIDDEN_RE = re.compile(
-    r"\b(?:Invoke-Expression|iex|Start-Process|Start-Job|Invoke-Command|Set-Content|Add-Content|"
-    r"Out-File|New-Item|Move-Item|Copy-Item|Rename-Item|Remove-ItemProperty|Set-Item|Clear-Content|"
-    r"Invoke-WebRequest|Invoke-RestMethod|iwr|irm|curl|wget|rm|del|erase|rd|rmdir)\b"
-    r"|(?:^|[\s;|])&(?=\s)",
-    re.IGNORECASE,
+_PS_CLEANUP_BODY = (
+    "$cleanupItems = foreach ($name in $cleanupNames) {",
+    "$resolvedItem = (Resolve-Path -LiteralPath (Join-Path $auditRoot $name) -ErrorAction Stop).Path",
+    "if (([IO.Path]::GetDirectoryName($resolvedItem) -ne $auditRoot) -or ([IO.Path]::GetFileName($resolvedItem) -ne $name)) { throw 'Unexpected cleanup target' }",
+    "$entry = Get-Item -LiteralPath $resolvedItem -Force -ErrorAction Stop",
+    "if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point' }",
+    "if ($entry.PSIsContainer -and (Get-ChildItem -LiteralPath $resolvedItem -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop | Select-Object -First 1)) { throw 'Unexpected nested reparse point' }",
+    "$entry",
+    "}",
+    "foreach ($entry in $cleanupItems) { Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction Stop }",
 )
+
+
+def _powershell_cleanup_targets(command_line: str) -> List[str]:
+    """识别固定清理程序的完整语句序列；只接受字面量根目录与直属子项清单。"""
+    if "Remove-Item" not in command_line:
+        return []
+    lines = [line.strip() for line in command_line.strip().split("\n") if line.strip()]
+    if len(lines) == len(_PS_CLEANUP_BODY) + 3 and re.fullmatch(r"'(?:''|[^'])*'", lines[-1]):
+        lines.pop()
+    if tuple(lines[2:]) != _PS_CLEANUP_BODY:
+        return []
+    root = re.fullmatch(r"\$auditRoot = \(Resolve-Path -LiteralPath '([^'\r\n*?]+)' -ErrorAction Stop\)\.Path", lines[0])
+    items = re.fullmatch(r"\$cleanupNames = @\(([^()]*)\)", lines[1])
+    if not root or not items:
+        return []
+    names = items[1].split(",")
+    if len(names) > 64:
+        return []
+    targets = []
+    for item in names:
+        match = re.fullmatch(r"""(['"])([A-Za-z0-9._-]+)\1""", item.strip())
+        if not match or match[2] in (".", "..") or match[2].endswith("."):
+            return []
+        targets.append(posixpath.join(root[1].replace("\\", "/"), match[2]))
+    return targets
 
 
 def _powershell_scoped_cleanup_allowed(
@@ -4896,101 +4982,17 @@ def _powershell_scoped_cleanup_allowed(
     wsl_distribution: Optional[str],
     msys_shell: bool,
 ) -> bool:
-    """放行经父目录/文件名校验、且只删除授权目录直属子项的 PowerShell 清理脚本。
-
-    这是对动态变量删除的窄口子：脚本必须先用字面量根目录 Resolve-Path，再用
-    Join-Path 只拼接白名单直属子项，校验父目录与文件名一致并无重解析点，最后
-    仅对 Get-Item 返回的同一变量执行 Remove-Item。命令中不允许出现其他写删命令。
-    """
-    if "Remove-Item" not in command_line or command_line.count("Remove-Item") != 1:
-        return False
-    text = command_line.replace("\r\n", "\n").strip()
-    if _PS_CLEANUP_FORBIDDEN_RE.search(text) or _DOTNET_IO_MUTATE_RE.search(text):
-        return False
-    root_m = re.search(
-        r"\$([A-Za-z_]\w*)\s*=\s*\(\s*Resolve-Path\s+-LiteralPath\s+'([^']+)'[^)]*\)\s*\.Path",
-        text, re.IGNORECASE,
-    )
-    names_m = re.search(r"\$([A-Za-z_]\w*)\s*=\s*@\(\s*([^)]*)\)", text, re.IGNORECASE)
-    items_m = re.search(
-        r"\$([A-Za-z_]\w*)\s*=\s*foreach\s*\(\s*\$([A-Za-z_]\w*)\s+in\s+\$([A-Za-z_]\w*)\s*\)",
-        text, re.IGNORECASE,
-    )
-    if not (root_m and names_m and items_m):
-        return False
-    if (
-        text[:root_m.start()].strip()
-        or text[root_m.end():names_m.start()].strip()
-        or text[names_m.end():items_m.start()].strip()
-    ):
-        return False
-    root_var, root_path = root_m.group(1), _unquote_shell_word(root_m.group(2).strip())
-    names_var = names_m.group(1)
-    items_var, item_var, loop_names_var = items_m.group(1), items_m.group(2), items_m.group(3)
-    if loop_names_var != names_var or item_var == root_var:
-        return False
-    name_tokens = [token.strip() for token in names_m.group(2).split(",") if token.strip()]
-    if not name_tokens or len(name_tokens) > 64:
-        return False
-    for token in name_tokens:
-        quoted = re.fullmatch(r"""(['"])([^'"]+)\1""", token)
-        if not quoted:
-            return False
-        name = quoted.group(2)
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
-            return False
-    resolved_m = re.search(
-        r"\$([A-Za-z_]\w*)\s*=\s*\(\s*Resolve-Path\s+-LiteralPath\s+\(\s*Join-Path\s+\$"
-        + re.escape(root_var) + r"\s+\$" + re.escape(item_var) + r"\s*\)[^)]*\)\s*\.Path",
-        text, re.IGNORECASE,
-    )
-    if not resolved_m:
-        return False
-    resolved_var = resolved_m.group(1)
-    if not re.search(
-        r"GetDirectoryName\(\s*\$" + re.escape(resolved_var) + r"\s*\)\s*-ne\s+\$" + re.escape(root_var),
-        text, re.IGNORECASE,
-    ):
-        return False
-    if not re.search(
-        r"GetFileName\(\s*\$" + re.escape(resolved_var) + r"\s*\)\s*-ne\s+\$" + re.escape(item_var),
-        text, re.IGNORECASE,
-    ):
-        return False
-    entry_m = re.search(
-        r"\$([A-Za-z_]\w*)\s*=\s*Get-Item\s+-LiteralPath\s+\$" + re.escape(resolved_var) + r"\b[^\n]*",
-        text, re.IGNORECASE,
-    )
-    if not entry_m:
-        return False
-    entry_var = entry_m.group(1)
-    if not re.search(
-        r"\$" + re.escape(entry_var) + r"\.Attributes\s*-band\s+\[IO\.FileAttributes\]::ReparsePoint",
-        text, re.IGNORECASE,
-    ):
-        return False
-    if "Get-ChildItem" not in text:
-        return False
-    trail_m = re.search(r"\$" + re.escape(entry_var) + r"\s*\n\s*\}", text)
-    if not trail_m:
-        return False
-    final_m = re.search(
-        r"foreach\s*\(\s*\$([A-Za-z_]\w*)\s+in\s+\$" + re.escape(items_var)
-        + r"\s*\)\s*\{\s*Remove-Item\s+-LiteralPath\s+\$([A-Za-z_]\w*)\.FullName\s+-Recurse\s+-Force\b[^}]*\}",
-        text, re.IGNORECASE,
-    )
-    if not final_m or final_m.group(1) != final_m.group(2):
-        return False
-    if text[trail_m.end():final_m.start()].strip():
-        return False
-    suffix = text[final_m.end():].strip()
-    if suffix and not re.fullmatch(r"'(?:''|[^'])*'", suffix, re.DOTALL):
-        return False
-    if _has_unexpanded_dynamic_var(root_path, is_cmd_or_win=(wsl_distribution is not None)):
-        return False
-    return _is_write_target_allowed(
-        root_path, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp,
-        wsl_distribution, msys_shell=msys_shell,
+    targets = _powershell_cleanup_targets(command_line)
+    if isinstance(allowed_norm_keys, _BoundaryRoots):
+        for target in targets:
+            key = _normalize_cross_env_lexical(target, base_cwd)
+            if any(_is_under_norm_key(state, key) for state in allowed_norm_keys.protected_state):
+                return False
+    return bool(targets) and all(
+        _is_write_target_allowed(
+            target, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp,
+            wsl_distribution, msys_shell=msys_shell,
+        ) for target in (posixpath.dirname(targets[0]), *targets)
     )
 
 
@@ -8215,6 +8217,13 @@ def _pre_tool_use(payload, boundary_payload, client, tool_name, display_tool, ra
     native = client != "antigravity"
     args = raw_input if isinstance(raw_input, dict) else {}
     cwd = boundary_payload.get("cwd")
+    directory_values = [cwd, args.get("workdir"), args.get("Cwd"), args.get("cwd")]
+    workspace_paths = boundary_payload.get("workspacePaths")
+    if isinstance(workspace_paths, list):
+        directory_values.extend(workspace_paths)
+    if any(isinstance(value, str) and _extract_remote_unc_from_str(value) for value in directory_values):
+        reason = "【user-guard】工作目录位于跨机网络共享，拒绝文件系统探测。"
+        return _claude_permission("deny", reason) if native else {"decision": "deny", "reason": reason}
     try:
         policy = _core.read_human_locks()
         invalid = False
@@ -8432,7 +8441,7 @@ def _check_unc_and_deny_paths(
             unc_hits.append(u)
     for blob in (command, script_text):
         if blob:
-            u = _extract_remote_unc_from_str(blob)
+            u = _extract_remote_unc_from_str(blob, prose=True)
             if u:
                 unc_hits.append(u)
 
@@ -8448,6 +8457,10 @@ def _check_unc_and_deny_paths(
 
     compiled_read = [(e, *_compile_deny_entry(e, base_cwd)) for e in read_list]
     compiled_write = [(e, *_compile_deny_entry(e, base_cwd)) for e in write_list]
+    for target in _powershell_cleanup_targets(command):
+        overlap = _matches_compiled_deny(target, base_cwd, compiled_read + compiled_write, block_ancestor_scan=True)
+        if overlap:
+            return ("deny", f"【user-guard 显式禁区硬阻断】清理目标与禁区规则 {overlap} 重叠"), None
 
     # 3) fail-closed 自锁冲突校验：严禁静默剔除覆盖当前工作区或门禁状态目录的禁读规则
     must_remain_readable = set(projects) | set(roots.protected_state)
@@ -8544,13 +8557,13 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
     trace = payload.get(trace_key)
     args = raw_input if isinstance(raw_input, dict) else {}
     command = _pre_tool_command(tool_name, args, native=native)
-    context = _collect_boundary_context(boundary_payload, state_dir, logs_dir)
-    _, roots, _, display, base_cwd = context
-
     def respond(decision, reason):
         if not native:
             return {"decision": decision, "reason": reason}
         return _claude_permission("deny" if client == "codex" and decision == "ask" else decision, reason)
+
+    context = _collect_boundary_context(boundary_payload, state_dir, logs_dir)
+    _, roots, _, display, base_cwd = context
 
     def boundary_response(hit, grant_status="ineligible"):
         if native:
@@ -8694,6 +8707,7 @@ def handle_claude_pre_tool_use(payload: Dict[str, Any], state_dir: Optional[Path
     boundary_payload = {
         "_client": client,
         "cwd": payload.get("cwd"),
+        "workspacePaths": payload.get("workspacePaths"),
         "transcriptPath": payload.get("transcript_path"),
         "toolCall": {"name": "run_command", "args": {"Cwd": args.get("workdir") or args.get("Cwd") or args.get("cwd")}},
     }

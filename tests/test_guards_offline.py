@@ -24,6 +24,12 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 def _resolve_hooks_dir(raw_env_val=None) -> Path:
     default_base = REPO_ROOT / "template" / "user-guard"
@@ -110,7 +116,7 @@ class TestGuardsOffline(unittest.TestCase):
             PLUGIN_DATA=str(self.plugin_data),
             USER_GUARD_DISABLE_TICKET_GATE="1",
         )
-        self.ticket_gate_env = unittest.mock.patch.dict(os.environ, clean_env, clear=True)
+        self.ticket_gate_env = patch_environ(clean_env, clear=True)
         self.ticket_gate_env.start()
         self._home_patch = unittest.mock.patch.object(Path, "home", return_value=self.fake_home)
         self._home_patch.start()
@@ -132,7 +138,7 @@ class TestGuardsOffline(unittest.TestCase):
             ('--app claude --claude-home inside/claude --dsh-home inside/dsh', 'deny'),
             ('--app dsh --dsh-home inside/dsh --claude-home inside/claude', 'deny'),
         )
-        with unittest.mock.patch.dict(os.environ, {'CAE_HARNESS_DEPTH': '1'}):
+        with patch_environ({'CAE_HARNESS_DEPTH': '1'}):
             for flags, expected in cases:
                 with self.subTest(flags=flags):
                     result = status_guard.handle_pre_tool_use({**base, 'toolCall': {'name': 'run_command',
@@ -1266,7 +1272,7 @@ class TestGuardsOffline(unittest.TestCase):
             call("run_workflow", {"Cwd": str(outside), "Script": "x = 1\n"})["decision"],
             "force_ask",
         )
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
             self.assertEqual(
                 call("run_workflow", {"Cwd": str(outside), "Script": "x = 1\n"})["decision"],
                 "deny",
@@ -1703,7 +1709,7 @@ class TestGuardsOffline(unittest.TestCase):
             self.assertEqual(command(cd + " sub; touch ../../outside/bad.txt"), "force_ask")
         fake_home = self.tmp_root / "home"
         with unittest.mock.patch.object(Path, "home", return_value=fake_home), \
-                unittest.mock.patch.dict(os.environ, {"USERPROFILE": str(fake_home)}):
+                patch_environ({"USERPROFILE": str(fake_home)}):
             for home in ("$HOME", "~", "%USERPROFILE%", "$env:USERPROFILE"):
                 self.assertEqual(command("cd " + home + " && touch bad.txt"), "force_ask", home)
         if os.name == "nt":
@@ -1883,7 +1889,7 @@ class TestGuardsOffline(unittest.TestCase):
         outside.mkdir()
 
         # 1) CAE_HARNESS_DEPTH=2 多层后台无头嵌套时，Antigravity 项目外写操作必须直接 deny 而非弹框
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "2"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "2"}):
             nested_res = status_guard.handle_pre_tool_use({
                 "conversationId": "depth-2-conv",
                 "cwd": str(project),
@@ -2087,7 +2093,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
             USER_GUARD_DISABLE_TICKET_GATE="0",
             CAE_HARNESS_DEPTH="",
         )
-        self.env = unittest.mock.patch.dict(os.environ, clean_env, clear=True)
+        self.env = patch_environ(clean_env, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
         self._home_patch = unittest.mock.patch.object(Path, "home", return_value=self.fake_home)
@@ -2179,14 +2185,14 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                         "echo cae_harness.py batch", "python cae_harness.py probe"):
             self.assertEqual(self.pre("run_command", {"CommandLine": command})["decision"], "allow", command)
         for key, value in (("CAE_HARNESS_DEPTH", "2"), ("USER_GUARD_DISABLE_TICKET_GATE", "1")):
-            with unittest.mock.patch.dict(os.environ, {key: value}):
+            with patch_environ({key: value}):
                 self.assertEqual(self.pre("run_command", {"CommandLine": "codex exec work"})["decision"], "allow")
 
     def test_native_ticket_count_turn_reset_and_ticket_validity(self):
         # V5 大版本单端主力：同端原生只读与可写编排在工作区内均直接放行（免外置票据），仅在跨目录 cwd 或越界脚本时触发 R4 force_ask
         no_trace = {"conversationId": "native-offline", "cwd": str(self.project),
                     "toolCall": {"name": "run_workflow", "args": {"Script": "print(1)"}}}
-        with unittest.mock.patch.dict(os.environ, {"USER_GUARD_ENFORCE_TICKET_GATE": "0"}):
+        with patch_environ({"USER_GUARD_ENFORCE_TICKET_GATE": "0"}):
             self.assertEqual(status_guard.handle_pre_tool_use(no_trace)["decision"], "allow")
         for tool, args in (("invoke_subagent", {"TypeName": "readonly-reader"}),
                            ("invoke_subagent", {"TypeName": "readonly-auditor"}),
@@ -2211,7 +2217,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
             self.assertEqual(self.pre("run_command", {"CommandLine": "python cae_harness.py " + flags})["decision"], "allow")
         payload = {"conversationId": "offline", "cwd": str(self.project),
                    "toolCall": {"name": "run_command", "args": {"CommandLine": "python cae_harness.py gate"}}}
-        with unittest.mock.patch.dict(os.environ, {"USER_GUARD_ENFORCE_TICKET_GATE": "0"}):
+        with patch_environ({"USER_GUARD_ENFORCE_TICKET_GATE": "0"}):
             self.assertEqual(status_guard.handle_pre_tool_use(payload)["decision"], "allow")
             payload["transcriptPath"] = str(self.trace)
             self.assertEqual(status_guard.handle_pre_tool_use(payload)["decision"], "deny")
@@ -2756,7 +2762,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                 f'nice -n 5 mv {outside} {outside}_2',
                 f'uv run rm -rf {outside}',
             ):
-                with self.subTest(cmd=cmd), unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+                with self.subTest(cmd=cmd), patch_environ({"CAE_HARNESS_DEPTH": "1"}):
                     resp = status_guard.handle_claude_pre_tool_use(
                         {"hook_event_name": "PreToolUse", "session_id": "wrap-b1", "cwd": str(ws),
                          "tool_name": "Bash", "tool_input": {"command": cmd}},
@@ -2887,7 +2893,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         out_posix = (outside / "target.txt").as_posix()
 
         def run_agy(cmd: str) -> str:
-            with unittest.mock.patch.dict(os.environ, {"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
+            with patch_environ({"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
                 return status_guard.handle_pre_tool_use({
                     "conversationId": "h2-conv",
                     "cwd": str(self.project),
@@ -2972,7 +2978,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
             self.assertEqual(self.pre("run_command", {"CommandLine": dispatch_bypass})["decision"], "deny", dispatch_bypass)
 
         def boundary_decide(cmd: str) -> str:
-            with unittest.mock.patch.dict(os.environ, {"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
+            with patch_environ({"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
                 return status_guard.handle_pre_tool_use({
                     "conversationId": "h4-conv",
                     "cwd": str(self.project),
@@ -3003,7 +3009,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         ):
             self.assertEqual(boundary_decide(redir_bad), "force_ask", redir_bad)
         for dyn_write_target in ("$OUT", "${STAGE_DIR}/a.txt", "%CUSTOM_OUT%/a.txt"):
-            with unittest.mock.patch.dict(os.environ, {"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
+            with patch_environ({"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
                 self.assertEqual(
                     status_guard.handle_pre_tool_use({
                         "conversationId": "h4-conv",
@@ -3122,7 +3128,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         out_posix = outside.as_posix()
 
         # 1) ANSI-C $'...' 转义单引号不得吞并后续 && 子句（R4 写边界 / 裸 CLI 派工 / 交接门禁三处同步拦截）
-        with unittest.mock.patch.dict(os.environ, {"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
+        with patch_environ({"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
             res_r4 = status_guard.handle_pre_tool_use({
                 "conversationId": "r2-ansi-r4",
                 "cwd": str(self.project),
@@ -3152,7 +3158,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         out_file = (outside / "pwn.txt").as_posix()
 
         def decide_cmd(cmd: str) -> str:
-            with unittest.mock.patch.dict(os.environ, {"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
+            with patch_environ({"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
                 return status_guard.handle_pre_tool_use({
                     "conversationId": "r2-py-conv",
                     "cwd": str(self.project),
@@ -3189,7 +3195,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         self.assertIsNotNone(
             status_guard._scan_inline_python_code(deep_expr, str(self.project), keys, keys, False)
         )
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
             proc = subprocess.run(
                 [sys.executable, "-B", str(HOOKS_DIR / "status_guard.py"), "--client", "claude",
                  "--state-dir", str(self.state), "--log-dir", str(self.logs)],
@@ -3243,7 +3249,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         out_file = (outside / "pwn.txt").as_posix()
 
         def decide_agy(cmd: str) -> str:
-            with unittest.mock.patch.dict(os.environ, {"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
+            with patch_environ({"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
                 return status_guard.handle_pre_tool_use({
                     "conversationId": "r2-sh-conv",
                     "cwd": str(self.project),
@@ -3331,7 +3337,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         in_posix = (self.project / "anchored_ok.txt").as_posix()
 
         def decide_agy(cmd: str) -> str:
-            with unittest.mock.patch.dict(os.environ, {"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
+            with patch_environ({"USER_GUARD_DISABLE_TICKET_GATE": "1"}):
                 return status_guard.handle_pre_tool_use({
                     "conversationId": "r2-cd-conv",
                     "cwd": str(self.project),
@@ -3415,7 +3421,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         os_tmp = self.root / "isolated_os_tmp"
         os_tmp.mkdir(exist_ok=True)
         with unittest.mock.patch.object(tempfile, "tempdir", str(os_tmp)), \
-                unittest.mock.patch.dict(os.environ, {"TMPDIR": str(os_tmp), "TEMP": str(os_tmp), "TMP": str(os_tmp)}):
+                patch_environ({"TMPDIR": str(os_tmp), "TEMP": str(os_tmp), "TMP": str(os_tmp)}):
             for env_ok in (
                 'echo hi > "$PWD/inside.txt"',
                 'touch "${PWD}/inside2.txt"',
@@ -3854,7 +3860,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
             .get("hookSpecificOutput", {}).get("permissionDecision"),
             "ask",
         )
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
             self.assertEqual(
                 status_guard.handle_claude_pre_tool_use(posix_payload, self.state, self.logs)
                 .get("hookSpecificOutput", {}).get("permissionDecision"),
@@ -4004,7 +4010,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
             if is_daemon:
                 args["IsDaemon"] = True
             env = {"CAE_HARNESS_DEPTH": "1"} if headless else {}
-            with unittest.mock.patch.dict(os.environ, env, clear=False):
+            with patch_environ(env, clear=False):
                 if not headless:
                     os.environ.pop("CAE_HARNESS_DEPTH", None)
                 return status_guard.handle_pre_tool_use({
@@ -4105,7 +4111,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         ps_cmd = '$HARNESS = "$HOME\\.gemini\\config\\plugins\\user-guard\\skills\\cae-harness\\scripts\\cae_harness.py"; python -B -X utf8 "$HARNESS" batch --help'
         parsed_cmds = list(status_guard._dispatch_commands(ps_cmd))
         self.assertTrue(any("cae_harness.py" in t for cmd in parsed_cmds for t in cmd))
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": ""}):
+        with patch_environ({"CAE_HARNESS_DEPTH": ""}):
             os.environ.pop("CAE_HARNESS_DEPTH", None)
             help_res = status_guard.handle_pre_tool_use({
                 "conversationId": "v204-help-ok",
@@ -4130,7 +4136,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         dyn_py = 'python -c "import sys, pathlib; pathlib.Path(sys.argv[1]).write_text(\'ok\')" inside.txt'
         outside_path = str((base_tmp / "outside_escape.txt").resolve())
         escaped_py = f'python -c "import pathlib; pathlib.Path({outside_path!r}).write_text(\'bad\')"'
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1", "CAE_HARNESS_OS_SANDBOX": "workspace-write"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1", "CAE_HARNESS_OS_SANDBOX": "workspace-write"}):
             res_dyn_ok = status_guard.handle_pre_tool_use({
                 "conversationId": "v204-sandbox-dyn",
                 "cwd": str(self.project),
@@ -4162,7 +4168,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
                 "tool_input": {"cmd": escaped_py},
             })
             self.assertEqual(cc_esc.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}, clear=False):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}, clear=False):
             os.environ.pop("CAE_HARNESS_OS_SANDBOX", None)
             res_nosandbox = status_guard.handle_pre_tool_use({
                 "conversationId": "v204-nosandbox-dyn",
@@ -4179,8 +4185,7 @@ class TestDispatchAndBillingGuards(unittest.TestCase):
         outside_posix = outside.as_posix()
 
         # 1) S1a-1: OS 沙箱动态豁免绝不短路后续越界命令或 Python 越界写
-        with unittest.mock.patch.dict(
-            os.environ, {"CAE_HARNESS_DEPTH": "1", "CAE_HARNESS_OS_SANDBOX": "workspace-write"}, clear=False
+        with patch_environ({"CAE_HARNESS_DEPTH": "1", "CAE_HARNESS_OS_SANDBOX": "workspace-write"}, clear=False
         ):
             res_shell_chain = status_guard.handle_pre_tool_use({
                 "conversationId": "v204-adv-chain",
@@ -5232,7 +5237,7 @@ class TestWave2ToolGate(unittest.TestCase):
         tmp_patch = unittest.mock.patch.object(tempfile, "tempdir", str(self.sys_tmp))
         tmp_patch.start()
         self.addCleanup(tmp_patch.stop)
-        env = unittest.mock.patch.dict(os.environ, _scrub_host_env(**extra_env), clear=True)
+        env = patch_environ(_scrub_host_env(**extra_env), clear=True)
         env.start()
         self.addCleanup(env.stop)
 
@@ -5340,7 +5345,7 @@ class TestWave2ToolGate(unittest.TestCase):
 
         neutral_file = str(self.root / "uguard_hook.py")
         for event in ("PreToolUse", "Stop"):
-            with self.subTest(event=event), unittest.mock.patch.dict(os.environ, _scrub_host_env(CAE_HARNESS_CALLER="codex"), clear=True):
+            with self.subTest(event=event), patch_environ(_scrub_host_env(CAE_HARNESS_CALLER="codex"), clear=True):
                 output, error = io.StringIO(), io.StringIO()
                 argv = ["uguard_hook.py", "--event", event]
                 with unittest.mock.patch.object(uguard_hook, "__file__", neutral_file):
@@ -5366,7 +5371,7 @@ class TestWave2ToolGate(unittest.TestCase):
                     self.assertEqual(decision, "deny")
                     self.assertIn("禁止直接调用", reason)
                     self.assertEqual(_state_lock_calls(lock), [])
-                    with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+                    with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
                         decision, reason = self.pre(client, shell, {command_key: "touch ../outside/data.txt"})
                         self.assertEqual(decision, "deny")
                         self.assertIn("../outside/data.txt", reason)
@@ -5386,7 +5391,7 @@ class TestWave2ToolGate(unittest.TestCase):
             ("cd ../outside && python install.py --app auto --dsh-home dsh --no-zotero", "deny"),
             ("cd ../outside && python install.py --app auto --dsh-home ../project/dsh --no-zotero", "allow"),
         )
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
             for command, expected in cases:
                 with self.subTest(command=command):
                     self.assertEqual(self.pre("antigravity", "run_command", {"CommandLine": command})[0], expected)
@@ -5420,11 +5425,11 @@ class TestWave2ToolGate(unittest.TestCase):
 
     def test_installer_purge_checks_ccswitch_skills_and_backups(self):
         base = "python install.py --app auto --dsh-home local/dsh --no-zotero"
-        with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):
+        with patch_environ({"CAE_HARNESS_DEPTH": "1"}):
             for directory in ("skills", "backups"):
                 with self.subTest(directory=directory):
                     protected = self.project / "ccswitch" / directory
-                    with unittest.mock.patch.dict(os.environ, {"CAE_PLAN_STATE_DIR": str(protected)}):
+                    with patch_environ({"CAE_PLAN_STATE_DIR": str(protected)}):
                         self.assertEqual(self.pre("antigravity", "run_command", {
                             "CommandLine": base + " --purge-ccswitch-legacy",
                         })[0], "allow")  # 沙箱缺省不操作宿主数据库。
