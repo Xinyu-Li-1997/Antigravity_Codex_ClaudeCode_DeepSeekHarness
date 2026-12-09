@@ -1,6 +1,6 @@
 ---
 name: peer-agy
-description: 对等工兵（Antigravity 驱动）。调用本机 Antigravity CLI 执行工作区读写、代码审查或公式推导
+description: 平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Antigravity 驱动）：调用本机 Antigravity CLI 执行工作区读写、代码审查或公式推导
 tools: Read, Edit, Write, Bash
 permissionMode: dontAsk
 maxTurns: 30

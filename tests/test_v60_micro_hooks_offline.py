@@ -47,13 +47,17 @@ if str(HOOKS_DIR) not in sys.path:
 
 
 def _load_hook_module(name: str):
-    file_path = HOOKS_DIR / f"{name}.py"
+    if name.startswith("_lib."):
+        file_path = HOOKS_DIR / "_lib" / f"{name[5:]}.py"
+    else:
+        file_path = HOOKS_DIR / f"{name}.py"
     if not file_path.is_file():
         raise unittest.SkipTest(f"钩子文件未找到: {file_path}")
     spec = importlib.util.spec_from_file_location(name, file_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"无法加载模块 spec: {file_path}")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -344,6 +348,102 @@ class TestV60CompactionThreeSourceRecall(unittest.TestCase):
                 res = self.mod.handle_context_check(payload, event_name="SessionStart")
                 self.assertIsNotNone(res)
 
+    def test_receipts_from_dot_agents_subagent_receipts_and_deduplication(self):
+        """核验优先从 .agents/subagent_receipts/ 读取回执并与旧目录无缝去重。"""
+        uw = _load_hook_module("user_words")
+        loader = self.mod
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            work_dir = Path(tmp_dir)
+
+            new_rdir = work_dir / ".agents" / "subagent_receipts"
+            new_rdir.mkdir(parents=True, exist_ok=True)
+            old_rdir = work_dir / "subagent_receipts"
+            old_rdir.mkdir(parents=True, exist_ok=True)
+
+            # 1. 新目录中的回执
+            r1 = {
+                "schema_version": 1,
+                "receipt_id": "rcpt_new_01",
+                "target": "antigravity",
+                "exit_code": 0,
+                "summary": "新目录工兵任务完成",
+            }
+            (new_rdir / "rcpt_new_01.json").write_text(json.dumps(r1), encoding="utf-8")
+
+            # 2. 旧目录中的遗留回执
+            r2 = {
+                "schema_version": 1,
+                "receipt_id": "rcpt_old_02",
+                "target": "codex",
+                "exit_code": 0,
+                "summary": "旧目录工兵任务完成",
+            }
+            (old_rdir / "rcpt_old_02.json").write_text(json.dumps(r2), encoding="utf-8")
+
+            # 3. 两边均有的同名文件（应去重）
+            (old_rdir / "rcpt_new_01.json").write_text(json.dumps(r1), encoding="utf-8")
+
+            # user_words.load_subagent_receipts_summary 检验
+            summary_txt = uw.load_subagent_receipts_summary(work_dir)
+            self.assertIn("新目录工兵任务完成", summary_txt)
+            self.assertIn("旧目录工兵任务完成", summary_txt)
+            # 确认无重复 rcpt_new_01
+            self.assertEqual(summary_txt.count("rcpt_new_01"), 1)
+
+            # session_context_loader._collect_subagent_receipt_summaries 检验
+            col_summaries = loader._collect_subagent_receipt_summaries(work_dir)
+            joined = "\n".join(col_summaries)
+            self.assertIn("新目录工兵任务完成", joined)
+            self.assertIn("旧目录工兵任务完成", joined)
+            self.assertEqual(joined.count("rcpt_new_01"), 1)
+
+    def test_codex_sqlite_and_incremental_prompt_recall(self):
+        """核验在无 JSONL transcript 时，通过 Codex SQLite 及 UserPromptSubmit 增量记录恢复三源记忆。"""
+        import sqlite3
+        ta = _load_hook_module("_lib.transcript_adapter")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            work_dir = Path(tmp_dir)
+            state_dir = work_dir / "state"
+            state_dir.mkdir()
+
+            # 1. 创建模拟 Codex SQLite (含 thread_items)
+            db_path = work_dir / "codex_history.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, "
+                "rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT, item_type TEXT)"
+            )
+            user_msg = {
+                "type": "userMessage",
+                "content": [{"type": "text", "text": "计算跨音速三维机翼气动升力线斜率"}]
+            }
+            conn.execute(
+                "INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("session_cx_99", "turn_1", "item_1", 1, 1000, json.dumps(user_msg), "userMessage")
+            )
+            conn.commit()
+            conn.close()
+
+            # 验证 transcript_adapter 直接提取
+            recs = ta.read_codex_sqlite_user_words(db_path, "session_cx_99")
+            self.assertEqual(len(recs), 1)
+            self.assertIn("跨音速三维机翼气动升力线斜率", recs[0]["content"])
+
+            # 2. 模拟 UserPromptSubmit 增量写入
+            ta.append_incremental_user_prompt(state_dir, "session_inc_88", "核查边界层网格 y+ 尺度")
+            inc_recs = ta.read_incremental_user_prompts(state_dir, "session_inc_88")
+            self.assertEqual(len(inc_recs), 1)
+            self.assertIn("y+ 尺度", inc_recs[0]["content"])
+
+            # 3. 验证三源压缩回看在仅有增量记录且无 transcript 时的恢复
+            ctx = self.mod.build_compaction_context(
+                work_dir,
+                {"session_id": "session_inc_88", "source": "compact", "stateDir": str(state_dir)}
+            )
+            self.assertIn("y+ 尺度", ctx)
+            self.assertLessEqual(len(ctx), 8000)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. reply_repeat_guard 与 Stop 门禁
@@ -357,18 +457,125 @@ class TestV60ReplyRepeatGuardAndStopHook(unittest.TestCase):
 
     def test_empty_response_blocks_stop(self):
         """核验助手仅有思考、无可见正文输出时，拦截 Stop 提示补充内容。"""
+        with tempfile.TemporaryDirectory() as tmp_state:
+            payload = {
+                "conversationId": "test-empty-resp-001",
+                "terminationReason": "model_stop",
+                "latestAssistantText": "",  # 空正文
+                "thought": "Thinking deeply about Navier-Stokes...",
+                "stateDir": str(tmp_state),
+            }
+            res = self.mod.handle_stop_repeat_guard(payload)
+            # 应拦截或返回 block
+            decision = res.get("decision")
+            self.assertIn(decision, ("block", "deny"))
+            msg = str(res.get("systemMessage") or res.get("reason") or "")
+            self.assertTrue("空" in msg or "思考" in msg or "正文" in msg or "内容" in msg)
+
+    def test_empty_response_stop_hook_active_allows(self):
+        """核验当 payload.stop_hook_active 为 True 时，直接放行避免无限递归。"""
         payload = {
-            "conversationId": "test-empty-resp-001",
+            "conversationId": "test-empty-active-001",
             "terminationReason": "model_stop",
-            "latestAssistantText": "",  # 空正文
-            "thought": "Thinking deeply about Navier-Stokes...",
+            "latestAssistantText": "",
+            "thought": "Thinking deeply...",
+            "stop_hook_active": True,
         }
         res = self.mod.handle_stop_repeat_guard(payload)
-        # 应拦截或返回 block
-        decision = res.get("decision")
-        self.assertIn(decision, ("block", "deny"))
-        msg = str(res.get("systemMessage") or res.get("reason") or "")
-        self.assertTrue("空" in msg or "思考" in msg or "正文" in msg or "内容" in msg)
+        self.assertEqual(res.get("decision"), "allow")
+
+    def test_empty_response_single_turn_anti_loop(self):
+        """核验空正文追回在同一回合中只拦截 1 次，再次触发时安全放行。"""
+        with tempfile.TemporaryDirectory() as tmp_state:
+            payload = {
+                "conversationId": "test-empty-anti-loop-001",
+                "turnId": "turn_empty_01",
+                "terminationReason": "model_stop",
+                "latestAssistantText": "",
+                "thought": "Thinking deeply...",
+                "stateDir": str(tmp_state),
+            }
+            res1 = self.mod.handle_stop_repeat_guard(payload)
+            self.assertEqual(res1.get("decision"), "block")
+
+            res2 = self.mod.handle_stop_repeat_guard(payload)
+            self.assertEqual(res2.get("decision"), "allow", "同一轮次第二次空正文触发必须放行防死循环！")
+
+    def test_handle_claude_stop_block_response_structure(self):
+        """核验 handle_claude_stop 拦截时返回标准 Claude/Codex 顶层 decision: block 协议字典。"""
+        with tempfile.TemporaryDirectory() as tmp_state, tempfile.TemporaryDirectory() as tmp_log:
+            state_p = Path(tmp_state)
+            log_p = Path(tmp_log)
+            payload = {
+                "conversationId": "test-claude-stop-block",
+                "turnId": "turn_cs_01",
+                "latestAssistantText": "",
+                "thought": "Thinking...",
+            }
+            res = self.mod.handle_claude_stop(payload, state_p, log_p)
+            self.assertEqual(res.get("decision"), "block")
+            reason = res.get("reason")
+            self.assertIsInstance(reason, str)
+            self.assertTrue(len(reason) > 0)
+            self.assertEqual(res.get("systemMessage"), reason)
+            hso = res.get("hookSpecificOutput")
+            self.assertIsInstance(hso, dict)
+            self.assertEqual(hso.get("permissionDecision"), "deny")
+            self.assertEqual(hso.get("permissionDecisionReason"), reason)
+
+            # 正常放行时返回空字典
+            safe_payload = {
+                "conversationId": "test-claude-stop-allow",
+                "latestAssistantText": "正常可见回复",
+                "thought": "",
+            }
+            res_safe = self.mod.handle_claude_stop(safe_payload, state_p, log_p)
+            self.assertEqual(res_safe, {})
+
+    def test_extract_transcript_content_blocks_nested_and_card_avoid_block(self):
+        """核验解析 Claude Code/Codex 真实嵌套 transcript 并提取提问卡避免误阻断。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            work_dir = Path(tmp_dir)
+            tp_file = work_dir / "transcript.jsonl"
+            # 写入嵌套 Claude Code 格式 JSONL：
+            # 轮次 1: user
+            # 轮次 2: assistant content 包含 thinking + tool_use(AskUserQuestion) + text
+            events = [
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": "请对网格划分给出方案选项"
+                    }
+                },
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "Let me ponder mesh discretization..."},
+                            {"type": "tool_use", "id": "tu_1", "name": "AskUserQuestion", "input": {"prompt": "选择网格方案"}},
+                            {"type": "text", "text": "分析完成。\n请确认以下选项：\n1. 结构网格\n2. 非结构网格"}
+                        ]
+                    }
+                }
+            ]
+            tp_file.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n", encoding="utf-8")
+
+            # 1. 验证 extract_transcript_content_blocks 抽取结果
+            text_str, has_thought, called_tools = self.mod.extract_transcript_content_blocks(tp_file)
+            self.assertIn("请确认以下选项", text_str)
+            self.assertTrue(has_thought)
+            self.assertIn("AskUserQuestion", called_tools)
+
+            # 2. 验证 handle_stop_repeat_guard 通过 transcriptPath 解析到 AskUserQuestion 后不触发漏弹卡误拦截
+            payload = {
+                "conversationId": "test-transcript-card-001",
+                "transcriptPath": str(tp_file),
+                "stateDir": str(work_dir),
+            }
+            res = self.mod.handle_stop_repeat_guard(payload)
+            self.assertEqual(res.get("decision"), "allow", "本轮已调用 AskUserQuestion 提问卡，绝不应误报漏弹卡！")
 
     def test_choice_elicitation_without_tool_blocks_stop(self):
         """核验尾段 300 字符内出现明确选择题决策特征但未调提问卡片工具时，拦截 Stop。"""
@@ -778,6 +985,85 @@ class TestV60MainSessionAuditHardening(unittest.TestCase):
             self.assertIn("R3.6", first.get("reason", ""))
             second = rg.handle_stop_repeat_guard(payload)
             self.assertEqual(second.get("decision"), "allow")
+
+    def test_antigravity_stop_protojson_strict_two_key_contract_and_grill_me_intro(self):
+        """核验 Antigravity Stop 严格输出 protojson 双键 {"decision": "continue", "reason": ...}，捕获冒号悬空漏弹卡并兼容 continuationActive。"""
+        uh = _load_hook_module("uguard_hook")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tp = base / "transcript.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/grill-me 按你建议计划做好"}),
+                    json.dumps({
+                        "step_index": 2,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "content": "下面按 /grill-me 逐题对齐设计分支（每次 1 题），先确认第一个决策点：",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            stop_payload = {
+                "conversationId": "conv-agy-proto-001",
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": False,
+                "lastUserInput": "/grill-me 按你建议计划做好",
+                "transcriptPath": str(tp),
+                "stateDir": str(base),
+            }
+            out1 = uh.dispatch_hook_event("antigravity", "Stop", stop_payload)
+            self.assertEqual(out1.get("decision"), "continue", f"Antigravity Stop 必须返回 continue 才能阻止停机: {out1}")
+            self.assertEqual(set(out1.keys()), {"decision", "reason"}, f"protojson 严禁输出 systemMessage 等额外键: {out1}")
+            self.assertIn("ask_question", out1["reason"])
+
+            # continuationActive=True 时必须立即放行且仅含 {"decision": "allow"}
+            out_cont = uh.dispatch_hook_event(
+                "antigravity",
+                "Stop",
+                {**stop_payload, "lastUserInput": "新的一轮输入", "continuationActive": True},
+            )
+            self.assertEqual(out_cont, {"decision": "allow"})
+
+            # USER_CANCELED / ERROR 等非正常终止绝不强行 continue
+            out_cancel = uh.dispatch_hook_event(
+                "antigravity",
+                "Stop",
+                {**stop_payload, "lastUserInput": "又一轮输入", "terminationReason": "USER_CANCELED"},
+            )
+            self.assertEqual(out_cancel, {"decision": "allow"})
+
+            # 当 transcript 中已存在 CORTEX_STEP_TYPE_ASK_QUESTION 时，绝不误拦
+            tp_ok = base / "transcript_with_card.jsonl"
+            tp_ok.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "/grill-me"}),
+                    json.dumps({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "现在正式弹出 /grill-me 第 1 题（共 4 题，逐题确认）："}),
+                    json.dumps({"step_index": 3, "type": "CORTEX_STEP_TYPE_ASK_QUESTION", "askQuestion": {"questions": []}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            out_ok = uh.dispatch_hook_event(
+                "antigravity",
+                "Stop",
+                {**stop_payload, "conversationId": "conv-agy-proto-002", "transcriptPath": str(tp_ok)},
+            )
+            self.assertEqual(out_ok, {"decision": "allow"})
+
+            # 普通单句礼貌结语不误拦
+            out_polite = uh.dispatch_hook_event(
+                "antigravity",
+                "Stop",
+                {
+                    "conversationId": "conv-agy-proto-003",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "lastUserInput": "检查完成",
+                    "latestAssistantText": "全部离线门禁均已通过。如需将当前工作区改动在本地分支归档提交，请告知。",
+                    "stateDir": str(base),
+                },
+            )
+            self.assertEqual(out_polite, {"decision": "allow"})
 
 
 if __name__ == '__main__':

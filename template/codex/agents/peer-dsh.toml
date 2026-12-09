@@ -1,5 +1,5 @@
 name = "peer-dsh"
-description = "对等工兵（DeepSeek Harness 驱动）。调用本机 DSH CLI 执行推理分析、数学建模或代码审查"
+description = "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（DeepSeek Harness 驱动）：调用本机 DSH CLI 执行推理分析、数学建模或代码审查"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 你是通过 peer_agent 调度的 DeepSeek Harness 跨端对等工兵子代理。

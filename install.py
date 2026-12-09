@@ -86,7 +86,6 @@ HOOK_LIB_FILES = (
     "__init__.py",
     "uguard_core.py",
     "fs_safety.py",
-    "shell_lex.py",
     "adaptive_policy.py",
     "process_guard.py",
     "transcript_adapter.py",
@@ -2937,10 +2936,18 @@ def _sync_codex_agents(codex_template_dir: Path, codex_root: Path, dry_run: bool
     if not src_agents_dir.is_dir():
         return
     dst_agents_dir = codex_root / "agents"
+    # 物理清理同端自调冗余卡片 peer-codex.toml
+    retired_same_client = dst_agents_dir / "peer-codex.toml"
+    if retired_same_client.is_file():
+        if not dry_run:
+            retired_same_client.unlink()
+            print(f"[-] 已清理 Codex 冗余自调卡片: {retired_same_client.name}")
+        else:
+            print(f"[Dry-Run] 将清理 Codex 冗余自调卡片: {retired_same_client.name}")
     updated_names: List[str] = []
     for src_toml in sorted(src_agents_dir.glob("*.toml")):
         dst_toml = dst_agents_dir / src_toml.name
-        src_bytes = src_toml.read_bytes()
+        src_bytes = src_toml.read_bytes().replace(b"\r\n", b"\n")
         original = _read_optional_bytes(dst_toml)
         if original == src_bytes:
             continue
@@ -3423,10 +3430,19 @@ def _validate_codex_assets(
 
 
 def _sync_claude_agents(claude_template_dir: Path, claude_root: Path, dry_run: bool = False) -> None:
+    dst_agents_dir = claude_root / "agents"
+    # 物理清理同端自调冗余卡片 peer-claude.md
+    retired_same_client = dst_agents_dir / "peer-claude.md"
+    if retired_same_client.is_file():
+        if not dry_run:
+            retired_same_client.unlink()
+            print(f"[-] 已清理 Claude 冗余自调卡片: {retired_same_client.name}")
+        else:
+            print(f"[Dry-Run] 将清理 Claude 冗余自调卡片: {retired_same_client.name}")
     for source in sorted((claude_template_dir / "agents").glob("*.md")):
         target = claude_root / "agents" / source.name
         original = _read_optional_bytes(target)
-        content = source.read_bytes()
+        content = source.read_bytes().replace(b"\r\n", b"\n")
         if original != content:
             _apply_file_change(FileChange(target, original, content), dry_run)
 

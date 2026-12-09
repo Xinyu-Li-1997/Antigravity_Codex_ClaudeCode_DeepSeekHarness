@@ -14,24 +14,21 @@ license: Apache-2.0
 abstract: >-
   Single-source dual-environment configuration and deterministic verification
   toolkit for scientific computing, CAE, CFD, FEA, numerical PDE solvers, HPC,
-  and high-reliability software engineering. Built on a four-client Python 3.11+
-  standard-library CLI verification base with low-frequency epoch-primary client
-  alignment and resilient multi-agent orchestration, it deploys dual-mode fenced
-  engineering rules (R0-R11), deterministic deliverable coverage and release gates
-  (coverage_gate.py, release_gate.py), fail-closed clean-room isolation, worktree
-  submodule mirroring and zero-token smoke preflight, fault-tolerant native workflow
-  emission, baseline-verified batch retry, a slimmed single-entry lifecycle hook
-  dispatcher (uguard_hook.py) for Antigravity, Codex, and Claude Code paired with
-  native file sandboxing for DeepSeek Harness, hardened read-only review agents,
-  and surgical uninstallation. In Cloud Gemini and Google Drive Relay Mode, it
-  exports five sanitized cloud skills while preserving private layer3 research
-  files, bridges WSL2 workspaces to synced Drive folders, enforces deterministic
-  preflight checks (cloud_handoff_guard.py) on raw-byte handoff batches, supports
-  controlled web-to-local MCP dispatch (cae_web_bridge.py), provides a three-artifact
-  isolated academic writing workflow (cae-writing), and preserves a frozen typed
-  sequent verification kernel with a compatible dual-profile axiom state machine
-  (cae-axioms, organized along the 0 -> 1 -> (2M | 2E) -> 3 DAG with optional
-  zero-Mathlib Lean 4 kernel checks).
+  and high-reliability software engineering. Structured on a four-client symmetric
+  first-class control design and a five-layer axiom-isomorphic unidirectional
+  architecture (L4 -> L3 -> L2 -> L1 -> L0) built strictly on the Python 3.11+
+  standard library, it deploys dual-mode fenced engineering rules (R0-R11),
+  deterministic deliverable coverage and release gates (coverage_gate.py,
+  release_gate.py), a symmetric cross-client peer agent driver (peer_agent.py)
+  preserving real host account credentials with four presets and atomic receipts,
+  a microkernel single-entry lifecycle hook dispatcher (uguard_hook.py) for
+  Antigravity, Codex, and Claude Code paired with native file sandboxing for
+  DeepSeek Harness, a dynamic-static cloud-drive denoising mirror (sync_mirror.py)
+  and static handoff directory convention, hardened read-only review agents,
+  surgical uninstallation, a three-artifact isolated academic writing workflow
+  (cae-writing), and a frozen typed sequent verification kernel with a compatible
+  dual-profile axiom state machine (cae-axioms, organized along the
+  0 -> 1 -> (2M | 2E) -> 3 DAG with optional zero-Mathlib Lean 4 kernel checks).
 keywords:
   - scientific-computing
   - computer-aided-engineering
@@ -40,7 +37,6 @@ keywords:
   - numerical-pde
   - coding-agents
   - verification-harness
-  - cloud-relay
   - deterministic-reconciliation
   - documentation-hygiene
   - formal-verification

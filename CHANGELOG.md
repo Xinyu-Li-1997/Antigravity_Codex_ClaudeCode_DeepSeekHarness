@@ -4,18 +4,17 @@
 
 ## [6.0.0] - 2026-12-09
 
-- **架构全面瘦身与去重型依赖**：
-  - 物理切除已退役的云端 Gemini 双轨桥接套件（`template/cloud-gemini/` 与 `tools/cloud-relay/`）及旧路由代理，转向对称对等工兵互调与 `handoff/` 静态云盘跨机接力。
-  - 切除旧重型调度、票据与账单引擎，精简 `cae_harness.py` CLI 入口。
-  - 实现约 450 行纯标准库跨端对称互调轻量驱动 `peer_agent.py`，支持四端真实账号（Antigravity、Codex、Claude Code、DeepSeek Harness）无虚假 HOME 隔离运行、标准输入 EOF 彻底解耦与原子回执写入。
-- **生命周期微内核钩子重构**：
-  - 核心钩子全部重构为微内核架构（单文件 <= 45 KB），大幅精简陈旧状态机代码，执行性能提升至毫秒级。
-  - 严格保留 R4 只读与写禁区、UNC 路径跨机拦截、破坏性命令拦截及未确认代码推送保护；Codex 原生子代理（无 USER_INPUT 轮次）全面免票直通。
-  - 实现紧凑三源压缩记忆回看装载器（历轮用户原话 + 课题锚点 + 最近子代理原子回执），单轮恢复上限严格约束在 8,000 字符内。
-  - `reply_repeat_guard.py` 支持助手末尾选项提问未弹卡拦截及长会话停机 `GOAL_CANCELLED` 注释标记核验。
-- **配置分发与治理加固**：
-  - `ccswitch_admin.py` 精简为直连 `~/.cc-switch/cc-switch.db` 本地 SQLite，安全同步卡片并保护真实 API 密钥。
-  - 全量单测套件完成换血，100% 保持核心公理与 Lean 4 相继式内核测试资产（619 tests, 0 failures, 0 errors）。
+- **四端对称一等主控与 L0~L4 五层公理同构架构定型**：
+  - 废除旧单端中心制与云端双轨重型套件（物理清退退役的云端桥接套件、重型票据账单调度引擎及未引用的孤儿模块），确立与 Lean 4 `cae-axioms`（`0 -> 1 -> (2M | 2E) -> 3`）同构的 `L4 -> L3 -> L2 -> L1 -> L0` 单向无环分层，并新增 Python `ast` 静态门禁单测（`test_v60_ast_layering_offline.py`）机械拦截跨层反向导入；`cae-axioms` 全部 32 份公理内核与纯核 Lean 4 资产保持 100% 冻结零改动。
+  - Antigravity、Codex、Claude Code、DeepSeek Harness 四端任一端作为主会话均为对称一等主控（$\Gamma_{\mathrm{共}} + \Delta_i$）；按客户端剔除同端自调冗余卡片，统一 LF 换行。
+- **L3 对称对等工兵 `peer_agent.py` 与四档明确唤起模式**：
+  - 实现纯标准库四端真实账号对称互调驱动 `peer_agent.py`，保持零伪造 HOME 登录态（Claude 严禁 `--bare`）、标准输入写毕即时关闭 EOF、跨平台进程树级联终止及 `.agents/subagent_receipts/*.json`（$\le 2\text{ KB}$）原子完工回执。
+  - 内建零硬编码时期模型名的动态口语模糊解析器 `resolve_fuzzy_model`（实时聚合 `fleet_profile(.local).json`、`~/.codex/models_cache.json`、`CC Switch` SQLite / Claude `settings.json`、Antigravity 缓存与 DSH 配置，默认规避 Codex `ultra`，回执落盘 `actual_model`）；新增 `--preset <review|clean|work|interactive>` 四档模式与 `UGUARD_PEER_DEPTH=1` 单层防套娃。
+- **L2 生命周期微内核钩子（`guards` / `memory` / `mirror`）与 L4 模型发现**：
+  - 保持外部单入口 `uguard_hook.py` 命令串字节恒定（保护 Codex `[hooks.state]` 信任哈希），核心钩子单文件均控制在 $\le 45\text{ KB}$ 以内，保留 R4 读写禁区、跨机 UNC 拦截（豁免转义字面量）、清盘与裸分页器阻断及 `git push`/`tag` 确认。
+  - `reply_repeat_guard.py` 深度解析三端真机嵌套 `transcript` 内容块与工具步骤，精准追回纯思考空正文、R3.6 失败谎报及末尾漏弹提问卡（Antigravity `Stop` 严格输出官方 `protojson` 双键 `{"decision": "continue", "reason": ...}` 并识别 `continuationActive`，Claude/Codex 输出标准顶层 `decision: block`）。
+  - `transcript_adapter.py` 与 `session_context_loader.py` 打通 Codex SQLite / `sessions/` rollout 与 `UserPromptSubmit` 增量记录，确保无直接 JSONL `transcript_path` 时仍能在 $\le 8,000$ 字符预算内完整恢复三源记忆。
+  - 新增纯标准库云盘动静分离提纯镜像器 `hooks/_lib/sync_mirror.py`（支持 `SessionEnd`/`Stop` 零开销旁路增量触发与 `cae_harness.py sync-mirror` 存量提纯：四端日志含 DSH `.jsonl.zstd` 去噪导出 `.md`、四端正式工件汇聚、课题资产副本与 100% 抹除密钥的 `CC Switch` 卡片快照），并新增 `cae_harness.py discover-models` 四端模型发现探针。
 
 ## [5.1.1] - 2026-12-08
 

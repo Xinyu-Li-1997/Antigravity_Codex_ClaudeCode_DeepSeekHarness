@@ -1,6 +1,6 @@
 ---
 name: peer-codex
-description: 对等工兵（Codex 驱动）。调用本机 Codex CLI 执行工作区读写、代码重构、单测构建或只读审查
+description: 平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Codex 驱动）：调用本机 Codex CLI 执行工作区读写、代码重构、单测构建或只读审查
 subagent: true
 mainAgent: true
 tools: [run_command, read_file, write_file, edit_file, send_message]

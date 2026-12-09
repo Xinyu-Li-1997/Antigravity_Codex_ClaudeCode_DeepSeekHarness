@@ -3,17 +3,17 @@
 
 ## 表达与技术依据
 
-- **R0. 单源职责与机械守卫**：目录与文档职责唯一，公开文档按受众分层维护，不跨文档复读细则。高频问题下沉为纯标准库验证器（`cae-axioms`、`coverage_gate.py`、`release_gate.py`、`check-grounding`）或单测。论文与报告动笔前先归档旧稿并锁定唯一现役数据批次，严禁混引暂停支线；修订规则或文档一律整篇重写。
+- **R0. 单源职责与机械守卫**：目录与文档职责唯一，公开文档按受众分层维护，不跨文档复读细则。高频问题下沉为纯标准库验证器（`cae-axioms`、`coverage_gate.py`、`release_gate.py`、`check-grounding`）或单测。论文与报告动笔前锁定唯一现役数据批次，严禁混引暂停支线；修订规则或文档整篇重写。
 - **R1. 中文交流与领域术语**：统一用简体中文及科学计算与 CAE 标准术语（CFD、FEA、PDE 数值离散与 HPC），禁用无关行业黑话。
-- **R2. 自然书面语与事实校核**：按工程师阅读习惯行文，杜绝生造词、连续斜杠串与研发流水账。正式文档（`.md`、`.tex`、`.rst`）须核对源码与公开脱敏，整仓运行 `cae_harness.py check-grounding --target . --strict --doc-hygiene`，按需经兼容后端 `--clean-room` 盲读；终校只修技术错漏。
+- **R2. 自然书面语与事实校核**：按工程师阅读习惯行文，杜绝生造词、连续斜杠串与研发流水账。正式文档须核对源码与公开脱敏，整仓运行 `cae_harness.py check-grounding --target . --strict --doc-hygiene`，按需经兼容后端 `--clean-room` 盲读；终校只修技术错漏。
 
 ## 任务执行与授权
 
 - **R3. 目标与逻辑先于行动**：行动前核对任务、最新拍板与磁盘现状；先完成已授权工作，再集中提请决策（讲清背景、依据、差异、风险与推荐）。按需适度实现，不加无用兼容层；逐行核查核心算子，后台任务限定文件与行段；运行算例前核对控制方程与边界相容性，新增算例轴先列差集获批。
-  - **R3.1. 四端通用底座与大版本单端主力**：底层纯标准库验证器跨四端与 CI 通用；交互总控、原生多代理与文稿执笔按 `fleet_profile.json` 的 `epoch_primary_client` 低频锚定当期主力端，其余端专职按需无头工兵、异构 `--clean-room` 盲审与应急热备。审查区分阻断级（具复现链路）与建议级。
+  - **R3.1. 四端对称一等主控与对等工兵编排**：底层纯标准库验证器跨四端与 CI 通用；四端任一为主会话均为对称一等主控（$\Gamma_{\mathrm{共}} + \Delta_i$），平时未提及异端时 100% 仅用本端原生子代理闭环；进入大规模规划或多代理开跑前的拍板节点，顺带用本端提问卡确认“纯本端原生闭环（默认推荐）或指定环节混编异端”。审查区分阻断级（具复现链路）与建议级。
     1. **点名优先**：用户指定的客户端、模型、挡位或隔离级别按 P0 锁定，不可用直接报错，禁静默降级；遇 `quota_exhausted` 立即停试。
-    2. **原生直通与跨端持票**：<!-- @client:antigravity -->本端原生子代理、`run_workflow`、`/teamwork`、`/swarm`、`/boost`、`/plan`、`/grill-me`、`/browser` 免外置票据与账单催缴，保留 R4 写守卫（`/teamwork` 优先绑定当前课题目录并将验证命令与防伪门禁织入里程碑验收判据）。<!-- @/client --><!-- @client:codex -->本端 `spawn_agent`、`review`、`sandbox` 直通。钩子配合 OS 沙箱，无授权对 `Bash` 越界直拒。主会话可单独输入“授权推送 main 分支”“授权发布 V1.2.3”“授权写入 <绝对目录>”。4 小时内每项发布动作限一次，目录可重复写入，可用“撤回授权”撤销。<!-- @/client --><!-- @client:claude -->本端硬化只读子代理、`Plan`、`Agent` 与 `--worktree` 直接放行，保留 R4 写守卫。<!-- @/client --><!-- @client:dsh -->本端无生命周期钩子（`no_lifecycle_hooks`），依托原生文件沙箱（`native_file_sandbox`）与离线验证器守卫边界。<!-- @/client -->跨端对等互调经轻量工兵 `peer_agent.py` 调度（支持真实账号、零虚假 HOME 隔离、标准输入 EOF 彻底解耦与原子回执写入）；未合入流自动抢救草稿补丁。
-    3. **维护审批与完工核验**：调整推荐矩阵或 `runtime_tunables`、写全局目录、跨版本 ABI 升级及 `git push` 或打标均须获批（打标前必过 `release_gate.py check` 核验远端 CI 全绿，禁移动已发标签）。工兵完工对照 `subagent_receipts/` 原子回执如实汇报退出码与执行结果。
+    2. **原生直通与跨端互调**：<!-- @client:antigravity -->本端原生子代理、`run_workflow`、`/teamwork`、`/swarm`、`/boost`、`/plan`、`/grill-me`、`/browser` 免外置票据直通，保留 R4 写守卫（`/teamwork` 绑定课题目录并将验证门禁织入验收判据）。<!-- @/client --><!-- @client:codex -->本端 `spawn_agent`、`review`、`sandbox` 直通；钩子配合 OS 沙箱直拒越界。发布或写全局须显式授权（4 小时单次有效，可撤回）。<!-- @/client --><!-- @client:claude -->本端硬化只读子代理、`Plan`、`Agent` 与 `--worktree` 直通，保留 R4 写守卫。<!-- @/client --><!-- @client:dsh -->本端无生命周期钩子（`no_lifecycle_hooks`），依托原生文件沙箱（`native_file_sandbox`）与离线验证器守卫边界。<!-- @/client -->跨端互调经 `peer_agent.py` 调度（支持口语模型匹配、`--preset <review|clean|work|interactive>`、`UGUARD_PEER_DEPTH=1` 与原子回执）。
+    3. **维护审批与完工核验**：调整推荐矩阵或 `runtime_tunables`、写全局目录、跨版本 ABI 升级及 `git push` 或打标均须获批（打标前必过 `release_gate.py check` 核验远端 CI 全绿，禁移动已发标签）。工兵完工对照 `.agents/subagent_receipts/` 原子回执如实汇报退出码与执行结果。
   - **R3.6. 验收红线与诚实披露**：严禁放宽 `rtol`、`atol`，弱化守恒残差或收敛阶判据，或删改断言通过测试（前提变更须用户确认并建新失败判据单测）。算例与图件须经 `coverage_gate.py` 核验无漏轴、无空图、无跨代混引；含失败项禁宣称全套通过；局部探测报错须补查全仓或标明范围。<!-- @client:hooks -->仅有内部思考无可见正文时须立即补发。<!-- @/client --><!-- @client:dsh -->每轮结束前自检可见正文与工具交付。<!-- @/client -->汇报区分源码已写好、离线单测已通过与实机算例已通过。
 - **R4. 授权、显式禁区与公开脱敏**：只改获批范围；严禁读写显式禁区（`deny_read_paths`、`deny_write_paths`）与未授权跨机 UNC，未经批准不改项目外或全局目录<!-- @client:codex -->、不建外部 `.codex-worktrees`<!-- @/client -->、不向仓外 `git worktree add`。本机排查留完整输出，公开内容 100% 脱敏（禁含用户名路径、内网 IP、硬件指纹与凭据）。
 - **R5. 防无声放大**：转述与重写保留原条件与证据强度，不夸大局部结论，不混同假设或守恒性质不同的机制。
@@ -23,10 +23,10 @@
 
 ## 压缩恢复与交接
 
-- **R9. 压缩交接对齐机制**：压缩恢复后先重读历轮原话、课题锚点与最近工兵回执（`subagent_receipts/`），简明说明进展后续接；窗口高水位或显式交接时整理已验证进展、Git 状态、待办与【新对话提示词】<!-- @client:antigravity -->（取消 `/goal` 时末行输出 `GOAL_CANCELLED` HTML 注释标记）<!-- @/client -->。
+- **R9. 压缩交接对齐机制**：压缩恢复后先重读历轮原话、课题锚点与最近工兵回执（`.agents/subagent_receipts/`），简明说明进展后续接；窗口高水位或显式交接时整理已验证进展、Git 状态、待办与【新对话提示词】<!-- @client:antigravity -->（取消 `/goal` 时末行输出 `GOAL_CANCELLED` HTML 注释标记）<!-- @/client -->。
 
 ## 工具与运行环境
 
 - **R10. 重型任务隔离**：高内存编译、密网格与长时模拟置于 WSL2 等隔离环境<!-- @client:hooks -->；`uguard_hook.py` 依托 `uguard_core.py` 受 `hook_safety` 墙钟与内存上限保护<!-- @/client -->。
-- **R11. 环境前提与上游分发**：网络、登录与密钥由用户准备<!-- @client:claude -->（兼容 `CC Switch` 与本地路由只读巡检）<!-- @/client -->；规则、技能与配置<!-- @client:hooks -->、钩子及只读子代理<!-- @/client -->由唯一上游仓经 `install.py` 分发（课题仓不复制模板，`fleet-evolve` 仅留上游仓维护）。
+- **R11. 环境前提与上游分发**：网络、登录与密钥由用户准备<!-- @client:claude -->（兼容 `CC Switch` 与本地路由只读巡检）<!-- @/client -->；规则、技能与配置<!-- @client:hooks -->、钩子及子代理<!-- @/client -->由唯一上游仓经 `install.py` 分发（课题仓不复制模板，`fleet-evolve` 仅留上游仓维护）。云盘同步排除私有目录（`.gemini/`、`.codex/`、`.claude/`、`.dsh/`、`.git/`），经 `cae_harness.py sync-mirror` 提取只读快照与精炼日志。
 <!-- user-guard:managed:end -->

@@ -7,9 +7,15 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .config import _optional_text
 
@@ -389,3 +395,350 @@ def _collect_upstream_release_sync(root, git_env):
     except (OSError, subprocess.SubprocessError):
         pass
     return version_findings, sync
+
+
+def discover_installed_models(
+    repo_root: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """只读轻量扫描四端本机模型表、CLI 版本与新特性信号，输出标准化发现结果。
+
+    数据来源（纯离线只读）：
+    - Codex: ~/.codex/models_cache.json、fleet_profile.json
+    - Antigravity: ~/.gemini/antigravity-cli/cache/cae_models_cache.json、fleet_profile.json
+    - Claude Code / CC Switch: ~/.cc-switch/cc-switch.db、~/.claude/settings.json、fleet_profile.json
+    - DeepSeek Harness: fleet_profile.json 内置模型定义、~/.dsh/
+    """
+    if repo_root is None:
+        cand = Path(__file__).resolve().parents[4]
+        if (cand / "template").is_dir() or (cand / "install.py").is_file():
+            resolved_root = cand
+        elif (Path.cwd() / "template").is_dir() or (Path.cwd() / "install.py").is_file():
+            resolved_root = Path.cwd()
+        else:
+            resolved_root = cand
+    else:
+        resolved_root = Path(repo_root).resolve()
+
+    if home is None:
+        resolved_home = Path.home()
+    else:
+        resolved_home = Path(home).resolve()
+
+    # 读取 fleet_profile.json（公共基线与模型目录规则）
+    fleet_profile: Dict[str, Any] = {}
+    fp_path = resolved_root / "template" / "user-guard" / "skills" / "cae-harness" / "fleet_profile.json"
+    if fp_path.is_file():
+        try:
+            with open(fp_path, "r", encoding="utf-8") as f:
+                fleet_profile = json.load(f)
+        except Exception:
+            fleet_profile = {}
+
+    def _probe_cli_version(cli_name: str) -> Optional[str]:
+        exe = shutil.which(cli_name)
+        if not exe:
+            return None
+        try:
+            p = subprocess.run(
+                [exe, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2,
+            )
+            if p.returncode == 0:
+                out = (p.stdout or "").strip()
+                if out:
+                    return out.splitlines()[0]
+        except Exception:
+            pass
+        return None
+
+    # 1. Antigravity 探测
+    gemini_root = resolved_home / ".gemini"
+    agy_installed = bool(
+        shutil.which("antigravity")
+        or shutil.which("agy")
+        or (gemini_root / "antigravity").is_dir()
+        or (gemini_root / "antigravity-cli").is_dir()
+        or (gemini_root / "config").is_dir()
+        or (os.name != "nt" and (resolved_home / ".config" / "Antigravity").is_dir())
+    )
+    agy_version = _probe_cli_version("agy") or _probe_cli_version("antigravity")
+    agy_models: List[Dict[str, Any]] = []
+    seen_agy: Set[str] = set()
+
+    agy_cache_paths = [
+        gemini_root / "antigravity-cli" / "cache" / "cae_models_cache.json",
+        gemini_root / "antigravity" / "cache" / "cae_models_cache.json",
+        gemini_root / "cache" / "cae_models_cache.json",
+    ]
+    for cpath in agy_cache_paths:
+        if cpath.is_file():
+            try:
+                with open(cpath, "r", encoding="utf-8") as f:
+                    cdata = json.load(f)
+                raw_models = cdata.get("models", [])
+                if isinstance(raw_models, list):
+                    for m in raw_models:
+                        if isinstance(m, dict) and m.get("slug") and m["slug"] not in seen_agy:
+                            seen_agy.add(m["slug"])
+                            agy_models.append({
+                                "slug": m["slug"],
+                                "display_name": m.get("display_name", m["slug"]),
+                            })
+            except Exception:
+                pass
+            if agy_models:
+                break
+
+    if not agy_models:
+        native_agy = fleet_profile.get("native_agent_profiles", {}).get("antigravity", {})
+        sub_models = fleet_profile.get("subscription_matrix", {}).get("models", {})
+        cand_slugs = []
+        for fam in [native_agy.get("main_model_family"), native_agy.get("fallback_model_family"), "carbon", "neon", "hydrogen"]:
+            if fam and f"gemini-4-{fam}-high" not in cand_slugs:
+                cand_slugs.append(f"gemini-4-{fam}-high")
+        for mslug, minfo in sub_models.items():
+            if isinstance(minfo, dict) and minfo.get("agent") == "agy" and mslug not in cand_slugs:
+                cand_slugs.append(mslug)
+        for s in cand_slugs:
+            if s not in seen_agy:
+                seen_agy.add(s)
+                agy_models.append({"slug": s, "display_name": s})
+
+    agy_signals: List[str] = []
+    if any("carbon" in m["slug"] for m in agy_models):
+        agy_signals.append("carbon_available")
+    if any("neon" in m["slug"] for m in agy_models):
+        agy_signals.append("neon_available")
+    if agy_installed:
+        agy_signals.append("plugin_lifecycle_hooks")
+
+    # 2. Codex 探测
+    codex_env = os.environ.get("CODEX_HOME", "").strip()
+    codex_root = Path(codex_env).expanduser() if codex_env else (resolved_home / ".codex")
+    cx_installed = bool(
+        shutil.which("codex")
+        or codex_root.is_dir()
+        or (resolved_home / ".local" / "share" / "codex-package").is_dir()
+    )
+    cx_version: Optional[str] = None
+    cx_models: List[Dict[str, Any]] = []
+    seen_cx: Set[str] = set()
+
+    cx_cache_path = codex_root / "models_cache.json"
+    if cx_cache_path.is_file():
+        try:
+            with open(cx_cache_path, "r", encoding="utf-8") as f:
+                cx_cdata = json.load(f)
+            cx_version = cx_cdata.get("client_version")
+            raw_cx_models = cx_cdata.get("models", [])
+            if isinstance(raw_cx_models, list):
+                for m in raw_cx_models:
+                    if isinstance(m, dict) and m.get("slug") and m["slug"] not in seen_cx:
+                        seen_cx.add(m["slug"])
+                        efforts = []
+                        if isinstance(m.get("supported_reasoning_levels"), list):
+                            for lvl in m["supported_reasoning_levels"]:
+                                if isinstance(lvl, dict) and lvl.get("effort"):
+                                    efforts.append(lvl["effort"])
+                                elif isinstance(lvl, str):
+                                    efforts.append(lvl)
+                        cx_models.append({
+                            "slug": m["slug"],
+                            "display_name": m.get("display_name", m["slug"]),
+                            "context_window": m.get("context_window"),
+                            "max_context_window": m.get("max_context_window"),
+                            "supported_efforts": efforts,
+                        })
+        except Exception:
+            pass
+
+    if not cx_version:
+        cx_version = _probe_cli_version("codex")
+
+    if not cx_models:
+        sub_models = fleet_profile.get("subscription_matrix", {}).get("models", {})
+        for mslug, minfo in sub_models.items():
+            if isinstance(minfo, dict) and minfo.get("agent") == "codex" and mslug not in seen_cx:
+                seen_cx.add(mslug)
+                cx_models.append({
+                    "slug": mslug,
+                    "display_name": mslug,
+                    "context_window": minfo.get("context_window"),
+                })
+
+    cx_signals: List[str] = []
+    if any("ultra" in m.get("supported_efforts", []) for m in cx_models):
+        cx_signals.append("ultra_delegation_present")
+    if (codex_root / "hooks.json").is_file():
+        cx_signals.append("hooks_json_active")
+
+    # 3. Claude Code / CC Switch 探测
+    claude_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    claude_root = Path(claude_env).expanduser() if claude_env else (resolved_home / ".claude")
+    cl_installed = bool(
+        shutil.which("claude")
+        or claude_root.is_dir()
+    )
+    cl_version = _probe_cli_version("claude")
+    cl_models: List[Dict[str, Any]] = []
+    seen_cl: Set[str] = set()
+    cl_signals: List[str] = []
+
+    cc_db = resolved_home / ".cc-switch" / "cc-switch.db"
+    if cc_db.is_file():
+        cl_signals.append("cc_switch_detected")
+        con = None
+        try:
+            try:
+                uri = f"file:{cc_db.resolve().as_posix()}?mode=ro"
+                con = sqlite3.connect(uri, uri=True, timeout=3)
+            except Exception:
+                con = sqlite3.connect(str(cc_db), timeout=3)
+            if con:
+                cur = con.cursor()
+                has_providers = cur.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='providers'"
+                ).fetchone()
+                if has_providers:
+                    rows = cur.execute(
+                        "SELECT name, settings_config FROM providers WHERE app_type IN ('claude', 'all')"
+                    ).fetchall()
+                    for card_name, raw_cfg in rows:
+                        if not raw_cfg:
+                            continue
+                        try:
+                            cfg = json.loads(raw_cfg)
+                            env = cfg.get("env", {}) if isinstance(cfg, dict) else {}
+                            for key in ("ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
+                                mval = env.get(key)
+                                if mval and isinstance(mval, str) and mval.strip() and mval not in seen_cl:
+                                    seen_cl.add(mval.strip())
+                                    cl_models.append({
+                                        "slug": mval.strip(),
+                                        "display_name": f"{card_name} ({mval.strip()})",
+                                        "card": card_name,
+                                    })
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        finally:
+            if con:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    cl_settings_path = claude_root / "settings.json"
+    if cl_settings_path.is_file():
+        try:
+            with open(cl_settings_path, "r", encoding="utf-8") as f:
+                cl_cfg = json.load(f)
+            cl_env = cl_cfg.get("env", {}) if isinstance(cl_cfg, dict) else {}
+            for key in ("ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
+                mval = cl_env.get(key)
+                if mval and isinstance(mval, str) and mval.strip() and mval not in seen_cl:
+                    seen_cl.add(mval.strip())
+                    cl_models.append({
+                        "slug": mval.strip(),
+                        "display_name": mval.strip(),
+                        "source": "settings.json",
+                    })
+        except Exception:
+            pass
+
+    cl_catalog = fleet_profile.get("client_catalog_rules", {}).get("claude", {})
+    sub_models = fleet_profile.get("subscription_matrix", {}).get("models", {})
+    for mkey in ("router_primary_model", "router_subagent_model"):
+        val = cl_catalog.get(mkey)
+        if val and isinstance(val, str) and val not in seen_cl:
+            seen_cl.add(val)
+            cl_models.append({"slug": val, "display_name": val})
+    for mslug, minfo in sub_models.items():
+        if isinstance(minfo, dict) and minfo.get("agent") == "claude" and mslug not in seen_cl:
+            seen_cl.add(mslug)
+            cl_models.append({
+                "slug": mslug,
+                "display_name": mslug,
+                "context_window": minfo.get("context_window"),
+            })
+
+    if (claude_root / "router" / "router.json").is_file():
+        cl_signals.append("router_configured")
+    if (claude_root / "hooks").is_dir():
+        cl_signals.append("lifecycle_hooks_active")
+
+    # 4. DeepSeek Harness (DSH) 探测
+    dsh_env = os.environ.get("DSH_HOME", "").strip()
+    dsh_root = Path(dsh_env).expanduser() if dsh_env else (resolved_home / ".dsh")
+    dsh_installed = bool(
+        shutil.which("dsh")
+        or dsh_root.is_dir()
+    )
+    dsh_version = _probe_cli_version("dsh")
+    dsh_models: List[Dict[str, Any]] = []
+    seen_dsh: Set[str] = set()
+
+    dsh_catalog = fleet_profile.get("client_catalog_rules", {}).get("dsh", {})
+    builtin_models = dsh_catalog.get("builtin_models", [])
+    if isinstance(builtin_models, list):
+        for m in builtin_models:
+            if isinstance(m, dict) and m.get("slug") and m["slug"] not in seen_dsh:
+                seen_dsh.add(m["slug"])
+                dsh_models.append({
+                    "slug": m["slug"],
+                    "display_name": m.get("display_name", m["slug"]),
+                    "context_window": m.get("context_window"),
+                    "supported_efforts": m.get("supported_efforts", []),
+                })
+
+    sub_models = fleet_profile.get("subscription_matrix", {}).get("models", {})
+    for mslug, minfo in sub_models.items():
+        if isinstance(minfo, dict) and minfo.get("agent") == "dsh" and mslug not in seen_dsh:
+            seen_dsh.add(mslug)
+            dsh_models.append({
+                "slug": mslug,
+                "display_name": mslug,
+                "context_window": minfo.get("context_window"),
+            })
+
+    dsh_signals = ["native_file_sandbox"]
+    if (dsh_root / ".credentials.yaml").is_file() or (dsh_root / ".env").is_file():
+        dsh_signals.append("credentials_present")
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "status": "ok",
+        "timestamp": now_iso,
+        "clients": {
+            "antigravity": {
+                "installed": agy_installed,
+                "version": agy_version,
+                "models": agy_models,
+                "signals": agy_signals,
+            },
+            "codex": {
+                "installed": cx_installed,
+                "version": cx_version,
+                "models": cx_models,
+                "signals": cx_signals,
+            },
+            "claude": {
+                "installed": cl_installed,
+                "version": cl_version,
+                "models": cl_models,
+                "signals": cl_signals,
+            },
+            "dsh": {
+                "installed": dsh_installed,
+                "version": dsh_version,
+                "models": dsh_models,
+                "signals": dsh_signals,
+            },
+        },
+    }

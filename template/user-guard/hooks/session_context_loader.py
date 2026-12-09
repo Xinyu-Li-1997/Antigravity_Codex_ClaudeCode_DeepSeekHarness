@@ -50,23 +50,25 @@ def _resolve_loader_policy(client: str = "") -> Dict[str, Any]:
 
 
 def _collect_subagent_receipt_summaries(work_dir: Path) -> List[str]:
-    """从 subagent_receipts/ 及 .agents/subagent_receipts/ 读取有效回执，损坏文件安全容错跳过。"""
-    candidate_Files: List[Path] = []
-    for rel in ("subagent_receipts", ".agents/subagent_receipts"):
+    """从 .agents/subagent_receipts/ 及 subagent_receipts/ 读取有效回执，损坏文件安全容错跳过。"""
+    candidate_files: List[Path] = []
+    seen_names: set[str] = set()
+    for rel in (".agents/subagent_receipts", "subagent_receipts"):
         rdir = work_dir / rel
         if rdir.is_dir():
             try:
-                candidate_Files.extend(
-                    f for f in rdir.iterdir() if f.is_file() and f.suffix.lower() == ".json"
-                )
+                for f in rdir.iterdir():
+                    if f.is_file() and f.suffix.lower() == ".json" and f.name not in seen_names:
+                        seen_names.add(f.name)
+                        candidate_files.append(f)
             except OSError:
                 continue
-    if not candidate_Files:
+    if not candidate_files:
         return []
 
     summaries: List[str] = []
     try:
-        json_files = sorted(candidate_Files, key=lambda p: p.stat().st_mtime, reverse=True)
+        json_files = sorted(candidate_files, key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return []
 
@@ -165,17 +167,42 @@ def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any], max_cha
     if transcript_path:
         p = Path(transcript_path)
         if p.is_file():
-            records = user_words.extract_user_words(p)
-
-    if not records:
-        # 尝试从状态目录已有 *_user_words.md 读取
-        sid = str(payload.get("session_id") or payload.get("conversationId") or "")
-        state_dir_str = str(payload.get("stateDir") or os.environ.get("USER_GUARD_STATE_DIR") or "")
-        if sid and state_dir_str:
-            uw_md = Path(state_dir_str) / f"{sid}_user_words.md"
-            if uw_md.is_file():
+            if p.suffix.lower() in (".sqlite", ".db"):
+                sid = str(payload.get("session_id") or payload.get("conversationId") or "")
                 try:
-                    content = uw_md.read_text(encoding="utf-8").strip()
+                    from _lib import transcript_adapter
+                    records = transcript_adapter.read_codex_sqlite_user_words(p, sid)
+                except Exception:
+                    records = []
+            else:
+                records = user_words.extract_user_words(p)
+
+    sid = str(payload.get("session_id") or payload.get("conversationId") or "")
+    state_dir_str = str(payload.get("stateDir") or os.environ.get("USER_GUARD_STATE_DIR") or os.environ.get("PLUGIN_DATA") or "")
+    state_dir = Path(state_dir_str) if state_dir_str else None
+
+    if not records and sid:
+        # 1. 尝试从 Codex SQLite 或 sessions/rollout 恢复
+        try:
+            from _lib import transcript_adapter
+            records = transcript_adapter.recover_codex_session_user_words(sid)
+        except Exception:
+            pass
+
+    if not records and sid and state_dir:
+        # 2. 尝试从 UserPromptSubmit 增量记录恢复
+        try:
+            from _lib import transcript_adapter
+            records = transcript_adapter.read_incremental_user_prompts(state_dir, sid)
+        except Exception:
+            pass
+
+    if not records and sid and state_dir:
+        # 3. 尝试从状态目录已有 *_user_words.md 读取
+        for cand_f in (state_dir / f"{sid}_user_words.md", state_dir / "user-words" / f"{sid}.md"):
+            if cand_f.is_file():
+                try:
+                    content = cand_f.read_text(encoding="utf-8").strip()
                     if content:
                         return content[:max_chars]
                 except OSError:
@@ -353,11 +380,21 @@ def consume_native_initial_anchors_once(
     state_dir: Optional[Path] = None,
     client: str = "",
 ) -> str:
-    """在 UserPromptSubmit 时仅注入一次课题锚点，避免后续多轮重复堆砌。"""
+    """在 UserPromptSubmit 时仅注入一次课题锚点，避免后续多轮重复堆砌，并增量记录用户提问。"""
     sid = str(payload.get("session_id") or payload.get("conversationId") or "")
+    st_dir = state_dir or (HOOKS_DIR / "state")
+
+    # 增量记录用户提问
+    prompt_str = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("user_prompt") or "")
+    if sid and prompt_str.strip():
+        try:
+            from _lib import transcript_adapter
+            transcript_adapter.append_incremental_user_prompt(st_dir, sid, prompt_str.strip())
+        except Exception:
+            pass
+
     if not sid:
         return ""
-    st_dir = state_dir or (HOOKS_DIR / "state")
     flag_file = st_dir / f"{sid}_anchors_injected.flag"
     if flag_file.is_file():
         return ""

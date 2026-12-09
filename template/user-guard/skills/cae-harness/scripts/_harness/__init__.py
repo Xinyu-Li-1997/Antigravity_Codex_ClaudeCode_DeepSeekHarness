@@ -5,7 +5,6 @@
 SUBMODULES = (
     'config',
     'catalog',
-    'drivers',
     'upstream_audit',
     'grounding',
 )

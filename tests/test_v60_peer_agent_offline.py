@@ -394,7 +394,7 @@ class TestV60PeerAgentAtomicReceiptGeneration(unittest.TestCase):
                 except SystemExit:
                     pass
 
-            receipt_dir = work_dir / 'subagent_receipts'
+            receipt_dir = work_dir / '.agents' / 'subagent_receipts'
             self.assertTrue(receipt_dir.is_dir(), f"回执目录未生成: {receipt_dir}")
 
             receipt_files = list(receipt_dir.glob('*.json'))
@@ -408,7 +408,7 @@ class TestV60PeerAgentAtomicReceiptGeneration(unittest.TestCase):
             with open(receipt_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
 
-            required_keys = ['schema_version', 'receipt_id', 'timestamp', 'target', 'exit_code', 'summary']
+            required_keys = ['schema_version', 'receipt_id', 'timestamp', 'target', 'actual_model', 'exit_code', 'summary']
             for k in required_keys:
                 self.assertIn(k, data, f"回执缺少必需字段: {k}")
 
@@ -550,6 +550,251 @@ class TestV60PeerAgentRealMachineProtocolHardening(unittest.TestCase):
         self.assertIn('-i', cmd)
         self.assertIsNone(kwargs.get('stdin'), "有头交互模式不应强制挂载 stdin=PIPE 并关闭")
         self.assertFalse(proc.stdin_closed)
+
+
+class TestV60PeerAgentFuzzyModelResolution(unittest.TestCase):
+    """测试纯动态四端真实模型表与 fleet_profile(.local).json 模糊匹配器（零硬编码时期模型名）。"""
+
+    def setUp(self):
+        self.mod = _load_peer_agent_module()
+
+    def test_zero_hardcoded_seasonal_model_slugs_in_peer_agent_source(self):
+        """核验 peer_agent.py 源码 100% 不含硬编码时期模型名，完全由配置与四端本地缓存驱动。"""
+        src = PEER_AGENT_PATH.read_text(encoding="utf-8")
+        # 剥离顶部模块与函数 docstring 后扫描可执行源码行
+        import ast
+        tree = ast.parse(src)
+        string_constants = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) < 64
+        ]
+        forbidden_literals = {
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "claude-3-7-sonnet",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "deepseek-v4-pro",
+            "k3.1-pro[1m]",
+        }
+        leaked = forbidden_literals.intersection(string_constants)
+        self.assertEqual(leaked, set(), f"peer_agent.py 残留硬编码时期模型字符串: {leaked}")
+
+    def test_colloquial_alias_mappings_from_profile_and_local_caches(self):
+        """核验基于 fleet_profile 与本机四端隔离缓存的口语简写解析（支持 CC Switch / settings.json 无缝切卡）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            # 1. Codex models_cache.json
+            cx_dir = fake_home / ".codex"
+            cx_dir.mkdir(parents=True)
+            (cx_dir / "models_cache.json").write_text(json.dumps({
+                "models": [
+                    {"slug": "gpt-6.2-sol", "supported_reasoning_levels": ["low", "high", "max", "ultra"]},
+                    {"slug": "gpt-6.2-astra", "supported_reasoning_levels": ["medium", "high", "max", "ultra"]},
+                    {"slug": "gpt-6.2-ultra", "supported_reasoning_levels": ["ultra"]},
+                ]
+            }), encoding="utf-8")
+
+            # 2. Claude CC Switch SQLite (包含 Kimi 卡片与恢复订阅后的官方 Sonnet 卡片)
+            cc_dir = fake_home / ".cc-switch"
+            cc_dir.mkdir(parents=True)
+            import sqlite3
+            con = sqlite3.connect(str(cc_dir / "cc-switch.db"))
+            con.execute("CREATE TABLE providers (name TEXT, app_type TEXT, settings_config TEXT, is_current INTEGER)")
+            con.execute(
+                "INSERT INTO providers VALUES (?, ?, ?, ?)",
+                ("Kimi", "claude", json.dumps({"env": {"ANTHROPIC_MODEL": "k3.1-pro[1m]"}}), 1),
+            )
+            con.execute(
+                "INSERT INTO providers VALUES (?, ?, ?, ?)",
+                ("OfficialClaude", "claude", json.dumps({"env": {"ANTHROPIC_MODEL": "claude-4-sonnet"}}), 0),
+            )
+            con.commit()
+            con.close()
+
+            with mock.patch.object(Path, "home", return_value=fake_home), \
+                 mock.patch.dict(os.environ, {
+                     "CODEX_HOME": str(cx_dir),
+                     "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                     "DSH_HOME": str(fake_home / ".dsh"),
+                 }, clear=False):
+                # astra / astra6.2 / sol -> 动态命中 codex 缓存
+                self.assertEqual(self.mod.resolve_fuzzy_model("codex", "astra"), ("gpt-6.2-astra", "max"))
+                self.assertEqual(self.mod.resolve_fuzzy_model("codex", "astra6.2"), ("gpt-6.2-astra", "max"))
+                self.assertEqual(self.mod.resolve_fuzzy_model("codex", "sol"), ("gpt-6.2-sol", "max"))
+
+                # Claude: k3 / kimi 命中当前 Kimi 卡，sonnet 命中 CC Switch 中的官方卡，最高命中 is_current 主力卡
+                self.assertEqual(self.mod.resolve_fuzzy_model("claude", "k3")[0], "k3.1-pro[1m]")
+                self.assertEqual(self.mod.resolve_fuzzy_model("claude", "sonnet")[0], "claude-4-sonnet")
+                self.assertEqual(self.mod.resolve_fuzzy_model("claude", "最高")[0], "k3.1-pro[1m]")
+
+                # 当用户切回官方 Claude 订阅（settings.json 变为 claude-4-sonnet）时，零改代码自动切换“最高”结果
+                cl_dir = fake_home / ".claude"
+                cl_dir.mkdir(parents=True)
+                (cl_dir / "settings.json").write_text(
+                    json.dumps({"env": {"ANTHROPIC_MODEL": "claude-4-sonnet"}}), encoding="utf-8"
+                )
+                self.assertEqual(self.mod.resolve_fuzzy_model("claude", "claude最高")[0], "claude-4-sonnet")
+
+                # Antigravity & DSH 动态解析
+                self.assertEqual(self.mod.resolve_fuzzy_model("agy", "carbon"), ("gemini-4-carbon", "high"))
+                self.assertEqual(self.mod.resolve_fuzzy_model("agy", "gemini-carbon"), ("gemini-4-carbon", "high"))
+                self.assertEqual(self.mod.resolve_fuzzy_model("dsh", "deepseek"), ("deepseek-v4-pro", "max"))
+                self.assertEqual(self.mod.resolve_fuzzy_model("dsh", "v4"), ("deepseek-v4-pro", "max"))
+
+    def test_highest_tier_resolution_excludes_codex_ultra_and_honors_local_override(self):
+        """测试 '最高', 'best', 'max' 解析各端最高非 ultra 挡位，且支持 fleet_profile.local.json 覆盖未来新模型。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            local_override = fake_home / "fleet_profile.local.json"
+            local_override.write_text(json.dumps({
+                "subscription_matrix": {
+                    "models": {
+                        "gpt-7.0-astra": {"agent": "codex", "enabled": True, "context_window": 1000000},
+                        "gpt-7.0-ultra": {"agent": "codex", "enabled": True, "context_window": 1000000},
+                    }
+                }
+            }), encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=fake_home), \
+                 mock.patch.dict(os.environ, {
+                     "CODEX_HOME": str(fake_home / ".codex"),
+                     "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                     "DSH_HOME": str(fake_home / ".dsh"),
+                     "CAE_FLEET_PROFILE_LOCAL": str(local_override),
+                 }, clear=False):
+                for query in ["最高", "best", "max", "codex最高"]:
+                    slug, effort = self.mod.resolve_fuzzy_model("codex", query)
+                    self.assertNotIn("ultra", slug.lower(), f"Codex 解析 '{query}' 时绝不能返回包含 ultra 的模型")
+                    self.assertEqual(slug, "gpt-7.0-astra")
+                    self.assertEqual(effort, "max")
+
+                self.assertEqual(self.mod.resolve_fuzzy_model("agy", "最高"), ("gemini-4-carbon", "high"))
+                self.assertEqual(self.mod.resolve_fuzzy_model("claude", "最高")[0], "k3.1-pro[1m]")
+                self.assertEqual(self.mod.resolve_fuzzy_model("dsh", "最高"), ("deepseek-v4-pro", "max"))
+
+    def test_explicit_ultra_preserved(self):
+        """仅当显式指定包含 ultra 时才允许保留 ultra。"""
+        slug, _ = self.mod.resolve_fuzzy_model("codex", "codex-ultra")
+        self.assertIn("ultra", slug)
+
+        slug, _ = self.mod.resolve_fuzzy_model("codex", "gpt-5-ultra")
+        self.assertIn("ultra", slug)
+
+    def test_unknown_model_safe_passthrough(self):
+        """未收录在别名表或本地缓存的模型安全透传，绝不抛出异常。"""
+        unknown_query = "claude-3-8-opus"
+        slug, effort = self.mod.resolve_fuzzy_model("claude", unknown_query)
+        self.assertEqual(slug, unknown_query)
+        self.assertEqual(effort, "")
+
+    def test_empty_query_passthrough(self):
+        """空输入返回 ('', '')。"""
+        self.assertEqual(self.mod.resolve_fuzzy_model("codex", ""), ("", ""))
+        self.assertEqual(self.mod.resolve_fuzzy_model("agy", "   "), ("", ""))
+
+
+class TestV60PeerAgentPresetHandling(unittest.TestCase):
+    """测试四档明确唤起模式 (--preset <review|clean|work|interactive>)。"""
+
+    def setUp(self):
+        self.mod = _load_peer_agent_module()
+
+    def test_apply_invocation_preset_defaults(self):
+        """验证四档预设的基础行为默认值。"""
+        # review: headless=True, readonly=True, skills=True
+        self.assertEqual(self.mod.apply_invocation_preset("review"), (True, True, True))
+        # clean: headless=True, readonly=True, skills=False
+        self.assertEqual(self.mod.apply_invocation_preset("clean"), (True, True, False))
+        # work: headless=True, readonly=False, skills=True
+        self.assertEqual(self.mod.apply_invocation_preset("work"), (True, False, True))
+        # interactive: headless=False, readonly=False, skills=True
+        self.assertEqual(self.mod.apply_invocation_preset("interactive"), (False, False, True))
+
+    def test_preset_explicit_switch_overrides(self):
+        """验证当传入非 None 显式开关时能够正确覆盖预设默认值。"""
+        # clean 模式下显式覆盖 writable (readonly=False)
+        self.assertEqual(
+            self.mod.apply_invocation_preset("clean", readonly=False),
+            (True, False, False),
+        )
+        # review 模式下显式覆盖 headed (headless=False)
+        self.assertEqual(
+            self.mod.apply_invocation_preset("review", headless=False),
+            (False, True, True),
+        )
+        # work 模式下显式覆盖 no-skills (skills=False)
+        self.assertEqual(
+            self.mod.apply_invocation_preset("work", skills=False),
+            (True, False, False),
+        )
+
+    def test_cli_preset_clean_disables_skills(self):
+        """CLI 传 --preset clean 时应关闭技能注入。"""
+        captured_popen = []
+
+        def _fake_popen(cmd, *args, **kwargs):
+            proc = MockProcess(cmd, **kwargs)
+            captured_popen.append((cmd, kwargs, proc))
+            return proc
+
+        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'agy', '--preset', 'clean', '--prompt', 'Pure review'])
+
+        cmd, _, _ = captured_popen[0]
+        self.assertIn('--disable-slash-commands', cmd)
+        self.assertIn('--sandbox', cmd)
+
+    def test_cli_preset_work_enables_writable(self):
+        """CLI 传 --preset work 时应启用写权限。"""
+        captured_popen = []
+
+        def _fake_popen(cmd, *args, **kwargs):
+            proc = MockProcess(cmd, **kwargs)
+            captured_popen.append((cmd, kwargs, proc))
+            return proc
+
+        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'codex', '--preset', 'work', '--prompt', 'Write implementation'])
+
+        cmd, _, _ = captured_popen[0]
+        self.assertIn('-s', cmd)
+        self.assertIn('workspace-write', cmd)
+
+
+class TestV60PeerAgentRecursionDepthBlocking(unittest.TestCase):
+    """测试单层防套娃隔离 (UGUARD_PEER_DEPTH)。"""
+
+    def setUp(self):
+        self.mod = _load_peer_agent_module()
+
+    def test_env_injection_depth_1(self):
+        """核验启动子进程时在环境中注入 UGUARD_PEER_DEPTH=1。"""
+        captured_popen = []
+
+        def _fake_popen(cmd, *args, **kwargs):
+            proc = MockProcess(cmd, **kwargs)
+            captured_popen.append((cmd, kwargs, proc))
+            return proc
+
+        with mock.patch('subprocess.Popen', side_effect=_fake_popen), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("UGUARD_PEER_DEPTH", None)
+            self.mod.main(['--target', 'agy', '--prompt', 'Test depth injection'])
+
+        _, kwargs, _ = captured_popen[0]
+        env = kwargs.get('env', {})
+        self.assertEqual(env.get('UGUARD_PEER_DEPTH'), '1')
+
+    def test_depth_blocking_when_already_nested(self):
+        """若父进程环境变量中已存在 UGUARD_PEER_DEPTH >= 1，立即阻断并退出返回码 2。"""
+        with mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "1"}):
+            ret, receipt = self.mod.run_peer_agent(
+                target="agy",
+                prompt="Nested invocation attempt",
+            )
+            self.assertEqual(ret, 2, "二次嵌套调用必须返回退出码 2")
+            self.assertEqual(receipt.get("exit_code"), 2)
+            self.assertIn("阻断跨端嵌套调用", receipt.get("summary", ""))
 
 
 if __name__ == '__main__':

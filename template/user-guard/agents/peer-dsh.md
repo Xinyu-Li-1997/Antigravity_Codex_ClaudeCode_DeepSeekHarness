@@ -1,6 +1,6 @@
 ---
 name: peer-dsh
-description: 对等工兵（DeepSeek Harness 驱动）。调用本机 DSH CLI 执行推理分析、数学建模或代码审查
+description: 平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（DeepSeek Harness 驱动）：调用本机 DSH CLI 执行推理分析、数学建模或代码审查
 subagent: true
 mainAgent: true
 tools: [run_command, read_file, write_file, edit_file, send_message]

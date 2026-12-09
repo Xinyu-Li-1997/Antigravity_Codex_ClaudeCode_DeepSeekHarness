@@ -1047,44 +1047,10 @@ def _current_catalog(info):
 
 
 def _refresh_codex_listing(info, batch, *, require_fresh_cache=True, refresh_model_cache=True):
-    from . import engines as _engines
-    _enforce_preflight_quota({'codex': info}, ('codex:default',), batch=batch,
-                             cleanup_expired=refresh_model_cache)
-    try:
-        listing = _engines._query_codex_listing(info)
-    except HarnessError as exc:
-        detail = str(exc.details.get('stderr') or exc)
-        if refresh_model_cache and _is_quota_exhausted(detail):
-            cooldown = _record_quota_exhausted('codex', info, detail, batch=batch)
-            raise HarnessError('Codex 模型目录查询遇到额度限制，停止派工', 'quota_exhausted',
-                               preflight_blocked=False, execution_environment=_execution_environment(info),
-                               **_quota_user_choices('codex', cooldown)) from exc
-        raise
     fetched = datetime.datetime.now(datetime.timezone.utc)
     models, catalog = _read_codex_catalog(info['config_home'], fetched)
-    if require_fresh_cache and catalog['freshness'] != 'within_assessment_window':
-        raise HarnessError('Codex 模型列表已返回，但同侧客户端缓存缺少有效的采集时间或模型记录，停止派工。',
-                           model_catalog=catalog, execution_environment=_execution_environment(info))
-    cached_by_slug = {record['slug']: record for record in models}
-    listed_models = []
-    for slug, row in listing.items():
-        cached = cached_by_slug.get(slug, {})
-        # The app-server list does not expose context windows. Join these
-        # fields only from the same-side cache and on the exact model slug.
-        available = {'slug': slug, 'visibility': 'list'}
-        for upstream, field in (('displayName', 'display_name'), ('description', 'description'),
-                                ('defaultReasoningEffort', 'default_reasoning_level'),
-                                ('supportedReasoningEfforts', 'supported_reasoning_levels'),
-                                ('modelSpecialty', 'model_specialty')):
-            if row.get(upstream) is not None:
-                available[field] = row[upstream]
-        normalized = _model_records({'models': [available]})[0]
-        listed_models.append({**cached, **normalized, 'context_cache_slug_matched': bool(cached)})
-    info.update(models=listed_models, model_catalog=catalog,
-                model_listing={'source': 'codex_app_server_model_list', 'fetched_at': fetched.isoformat(),
-                               'model_count': len(listed_models),
-                               'context_fields': 'codex_client_cache_exact_slug_only'},
-                verified_status='model_listing_only', capability_source='model_list_and_same_side_cache')
+    info.update(models=models, model_catalog=catalog)
+    return info
 
 
 def _agy_config(root):
@@ -1145,18 +1111,17 @@ def _fallback_agy_info(info):
 
 
 def _run_agy_listing(info):
-    from . import engines as _engines
-    binary = info['binary']
+    binary = info.get('binary')
+    if not binary:
+        return None
     command = [binary, 'models']
     query_timeout = _positive_int(_headless_tunables().get('catalog_query_timeout_sec')) or 30
-    if not info.get('windows_interop'):
-        return _engines.run_process(command, Path.cwd(), timeout_sec=query_timeout, check=False)
-    if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
-        raise HarnessError('WSL 跨端查询需要 powershell.exe 与 taskkill.exe 进行进程监督')
-    windows_temp = _wsl_path(Path(_windows_env('TEMP')), windows=False)
-    with _managed_temp_dir(prefix='cae-harness-', dir=windows_temp) as path:
-        command, pid_file = _interop_command(command, path, path, '', None)
-        return _engines.run_process(command, path, timeout_sec=query_timeout, native_pid_file=pid_file, check=False)
+    try:
+        import subprocess
+        return subprocess.run(command, capture_output=True, text=True, timeout=query_timeout)
+    except Exception as exc:
+        import subprocess
+        return subprocess.CompletedProcess(command, 1, "", str(exc))
 
 
 def _refresh_agy_listing(info, batch, *, refresh_model_cache, record_quota=True):
@@ -1218,18 +1183,17 @@ def _agy_usage_cache_path(info):
 
 
 def _run_agy_usage(info):
-    from . import engines as _engines
-    binary = info['binary']
+    binary = info.get('binary')
+    if not binary:
+        return None
     command = [binary, 'usage', '--json']
     query_timeout = _positive_int(_headless_tunables().get('catalog_query_timeout_sec')) or 30
-    if not info.get('windows_interop'):
-        return _engines.run_process(command, Path.cwd(), timeout_sec=query_timeout, check=False)
-    if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
-        raise HarnessError('WSL 跨端查询需要 powershell.exe 与 taskkill.exe 进行进程监督')
-    windows_temp = _wsl_path(Path(_windows_env('TEMP')), windows=False)
-    with _managed_temp_dir(prefix='cae-harness-', dir=windows_temp) as path:
-        command, pid_file = _interop_command(command, path, path, '', None)
-        return _engines.run_process(command, path, timeout_sec=query_timeout, native_pid_file=pid_file, check=False)
+    try:
+        import subprocess
+        return subprocess.run(command, capture_output=True, text=True, timeout=query_timeout)
+    except Exception as exc:
+        import subprocess
+        return subprocess.CompletedProcess(command, 1, "", str(exc))
 
 
 def _parse_agy_usage(output, now=None):
@@ -1529,11 +1493,21 @@ def _claude_info(binary, requested=None):
                                               datetime.datetime.now(datetime.timezone.utc))}
 
 
+def _dsh_dotenv_key(home):
+    for line in _optional_text(Path(home) / '.env').splitlines():
+        if line.lstrip().startswith('#'):
+            continue
+        key, eq, value = line.partition('=')
+        if eq and re.sub(r'^export\s+', '', key.strip()) == 'DEEPSEEK_API_KEY':
+            value = _credential_scalar(value)
+            return value if _usable_credential(value) else None
+    return None
+
+
 def _dsh_info(binary, requested=None):
-    from . import engines as _engines
     root, interop = _dsh_home(binary)
     env_api_key = _usable_credential(os.environ.get('DEEPSEEK_API_KEY'))
-    dotenv_api_key = bool(_engines._dsh_dotenv_key(root))
+    dotenv_api_key = bool(_dsh_dotenv_key(root))
     yaml_api_key = False
     account = False
     # 仅识别凭据文件中两种官方提供方及其密钥字段，不实现通用 YAML 解析器。
@@ -1577,33 +1551,19 @@ def _dsh_info(binary, requested=None):
             'model_catalog': {'source': 'dsh_builtin_models', 'model_count': len(models), 'freshness': 'builtin_contract'}}
 
 
-def _run_claude_auth(info):
-    from . import engines as _engines
-    command = [info['binary'], 'auth', 'status']
-    if not info.get('windows_interop'):
-        env = os.environ.copy()
-        env['CLAUDE_CONFIG_DIR'] = info['config_home']
-        return _engines.run_process(command, Path.cwd(), timeout_sec=15, env=env, check=False)
-    if not shutil.which('powershell.exe') or not shutil.which('taskkill.exe'):
-        raise HarnessError('WSL 跨端认证查询需要 powershell.exe 与 taskkill.exe')
-    windows_temp = _wsl_path(Path(_windows_env('TEMP')), windows=False)
-    with _managed_temp_dir(prefix='cae-harness-', dir=windows_temp) as path:
-        command, pid_file = _interop_command(command, path, path, '', extra_env={
-            'CLAUDE_CONFIG_DIR': _wsl_path(Path(info['config_home']))})
-        return _engines.run_process(command, path, timeout_sec=15, native_pid_file=pid_file, check=False)
-
-
 def _probe_router_health(info):
-    from . import engines as _engines
-    health_url = info['base_url'].rstrip('/') + '/__router/health'
+    health_url = info.get('base_url', '').rstrip('/') + '/__router/health'
+    if not health_url or health_url.startswith('/'):
+        return False
     if info.get('windows_interop'):
         if not shutil.which('powershell.exe'):
             return False
         script = (f"try {{ $r = Invoke-RestMethod -Uri {_ps_literal(health_url)} -TimeoutSec 2; "
                   "if ($r.ok -eq $true) { exit 0 } else { exit 1 } } catch { exit 1 }")
         try:
-            return _engines.run_process(['powershell.exe', '-NoProfile', '-Command', script], Path.cwd(), timeout_sec=5).returncode == 0
-        except HarnessError:
+            import subprocess
+            return subprocess.run(['powershell.exe', '-NoProfile', '-Command', script], cwd=Path.cwd(), timeout=5).returncode == 0
+        except Exception:
             return False
     try:
         is_loopback = (urlsplit(health_url).hostname or '').lower() in ('127.0.0.1', 'localhost', '::1')
@@ -1617,110 +1577,6 @@ def _probe_router_health(info):
             return response.status == 200 and json.load(response).get('ok') is True
     except (OSError, URLError, ValueError, AttributeError):
         return False
-
-
-def _verify_claude_router_card_key(info, model_name):
-    interop = bool(info.get('windows_interop'))
-    cfg = _load_claude_router_config(info['config_home'], interop=interop, require_valid_file=True)
-    card = _resolve_claude_router_card(cfg, model_name or info.get('model') or '')
-    if not card:
-        return
-    db_value = str(os.environ.get('CAE_CCSWITCH_DB') or cfg.get('ccswitch_db') or '~/.cc-switch/cc-switch.db')
-    if interop and not os.environ.get('CAE_CCSWITCH_DB') and db_value.startswith('~/'):
-        db = Path(info['config_home']).parent / db_value[2:]
-    elif interop and not os.environ.get('CAE_CCSWITCH_DB') and ntpath.isabs(db_value) and not posixpath.isabs(db_value):
-        db = Path(_wsl_path(Path(db_value), windows=False))
-    else:
-        db = Path(db_value).expanduser()
-    try:
-        con = sqlite3.connect(db.absolute().as_uri() + '?mode=ro', uri=True, timeout=2)
-        try:
-            rows = con.execute("SELECT settings_config FROM providers WHERE app_type='claude' AND name=? LIMIT 2", (card,)).fetchall()
-        finally:
-            con.close()
-        env = json.loads(rows[0][0]).get('env', {}) if len(rows) == 1 else {}
-        usable = _usable_credential(env.get('ANTHROPIC_AUTH_TOKEN') or env.get('ANTHROPIC_API_KEY'))
-    except (sqlite3.Error, ValueError, TypeError, AttributeError):
-        usable = False
-    if not usable:
-        raise HarnessError(f'Claude Code 路由卡片 {card} 缺少有效 API 凭据，请先在 CC Switch 配置密钥')
-
-
-_WSL_FAKE_IP_NETWORKS = (ipaddress.ip_network('198.18.0.0/15'), ipaddress.ip_network('2001:2::/48'))
-
-
-def _wsl_upstream_hits_unproxied_fake_ip(base_url):
-    if not (_is_posix() and os.environ.get('WSL_DISTRO_NAME')):
-        return False
-    if any(os.environ.get(k) for k in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')):
-        return False
-    host = (urlsplit(base_url or '').hostname or '').strip()
-    if not host or host == 'localhost':
-        return False
-    try:
-        addrs = [ans[4][0] for ans in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
-    except OSError:
-        return False
-    for addr in addrs:
-        try:
-            ip = ipaddress.ip_address(addr)
-        except ValueError:
-            continue
-        if any(ip in net for net in _WSL_FAKE_IP_NETWORKS):
-            return True
-    return False
-
-
-def _verify_claude_llm_ready(info, requested_model='', batch=None):
-    source = info.get('llm_source', 'unconfigured')
-    if source == 'placeholder_token':
-        raise HarnessError('Claude Code 配置中的 API 凭据为空或仍为占位符，请先在 CC Switch 填入有效 API Key 并切换卡片',
-                           execution_environment=_execution_environment(info))
-    if source == 'local_router':
-        if not _probe_router_health(info):
-            raise HarnessError('Claude Code 本地路由器未就绪，请先启动路由器并检查 /__router/health')
-        _verify_claude_router_card_key(info, requested_model)
-    elif source == 'settings_env':
-        if not info.get('windows_interop') and _wsl_upstream_hits_unproxied_fake_ip(info.get('base_url', '')):
-            router_card = str(_catalog_rules('claude').get('router_card_name') or '本地混合路由卡片')
-            wsl_router_port = _positive_int((_headless_tunables().get('router') or {}).get('wsl_port')) or 8241
-            raise HarnessError(
-                'WSL 检测到 Claude Code 直连上游域名解析为宿主 Fake-IP 且未配置代理环境变量；'
-                f'请切换至本地路由卡片（{router_card} / 127.0.0.1:{wsl_router_port}）或配置 HTTPS_PROXY',
-                execution_environment=_execution_environment(info),
-            )
-    else:
-        if not info.get('binary'):
-            raise HarnessError('未发现 Claude Code CLI，请先安装或指定 CAE_CLAUDE_BINARY')
-        first = info
-        while True:
-            _enforce_preflight_quota({'claude': info}, ('claude:default',), batch=batch)
-            result = _run_claude_auth(info)
-            try:
-                logged_in = result.returncode == 0 and json.loads(result.stdout).get('loggedIn') is True
-            except (ValueError, AttributeError):
-                logged_in = False
-            if logged_in:
-                break
-            if info is first and _is_posix() and not info.get('windows_interop') and not os.environ.get('CAE_CLAUDE_BINARY'):
-                binary = _find_windows_claude_in_wsl()
-                if binary and binary != info['binary']:
-                    info = _claude_info(binary, info.get('requested_input_budget_tokens'))
-                    continue
-            raise HarnessError('Claude Code 未登录且未配置有效 API 凭据，请先运行 claude auth login 或在 CC Switch 切换有效卡片',
-                               execution_environment=_execution_environment(info))
-        if info is not first:
-            info.update(fallback_from=_execution_environment(first), fallback_reason='native_authentication_required')
-            first.update(info)
-        first['authentication_status'] = 'authenticated'
-        first['llm_configured'] = True
-    info['llm_configured'] = True
-
-
-def _verify_dsh_llm_ready(info):
-    if info.get('llm_configured') is not True or info.get('llm_source') not in ('api_key', 'deepseek_account'):
-        raise HarnessError('DeepSeek Harness (dsh) 未检测到已登录的 DeepSeek 账号或有效的 DEEPSEEK_API_KEY，请先在 DSH 登录或在 ~/.dsh/.env 配置密钥',
-                           execution_environment=_execution_environment(info))
 
 
 def probe_backends(codex_input_budget=None, agy_input_budget=None, discover_models=False, *, refresh_model_cache=True,
@@ -2102,42 +1958,7 @@ def _enforce_preflight_quota(backends, specs, retry_quota=False, *, batch=None, 
                                **_quota_user_choices(prefix, cooldown))
 
 
-def _local_fallback_engine(caller, engine, backends, prompt_text='', *, clean_room=False, isolation='', exclude_prefixes=()):
-    from . import engines as _engines
-    cur_prefix, _ = _engine_parts(engine)
-    if _extract_prompt_backend_hint(prompt_text) or _extract_prompt_model_hint(prompt_text):
-        return None
-    excluded = set(_extract_negated_backends(prompt_text)) | {str(p).strip().lower() for p in exclude_prefixes if p}
-    norm_iso = _engines._normalize_isolation(isolation, clean_room=clean_room)
-    if norm_iso == 'clean_room':
-        excluded.add('agy')
-    elif norm_iso == 'hooks_only':
-        excluded.update({'agy', 'dsh'})
-    caller_id = resolve_caller(caller)
-    local = {'antigravity': 'agy', 'codex': 'codex', 'claude': 'claude', 'dsh': 'dsh'}.get(caller_id)
-    fb_map = _fleet_profile().get('peer_fallback_order')
-    configured_peers = fb_map.get(caller_id, []) if isinstance(fb_map, dict) else []
-    for candidate in dict.fromkeys((local, *configured_peers, 'agy', 'codex', 'claude', 'dsh')):
-        if (candidate and candidate != cur_prefix and candidate not in excluded
-                and _peer_auto_ready(backends, candidate) and not _active_quota_record(candidate, backends[candidate])):
-            return candidate + ':default'
-    return None
 
-
-def _quota_fallback_record(from_engine, to_engine, details):
-    details = details or {}
-    return {
-        'from_engine': from_engine,
-        'to_engine': to_engine,
-        'reason': 'quota_exhausted',
-        'preflight_blocked': bool(details.get('preflight_blocked')),
-        'quota_cooldown': details.get('quota_cooldown'),
-    }
-
-
-def _quota_can_replay(details, invocation):
-    return (bool(details.get('preflight_blocked')) or invocation.get('startup_only') is True
-            or not invocation.get('invocation_started', invocation.get('launch_attempted', False)))
 
 
 _facade.wrap_module_functions(globals())

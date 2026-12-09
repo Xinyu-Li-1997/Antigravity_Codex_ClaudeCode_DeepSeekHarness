@@ -1,9 +1,14 @@
 {
   "schema_version": 1,
-  "profile_id": "fleet-snapshot-v5",
-  "evaluated_at": "2026-12-07",
-  "epoch_primary_client": "antigravity",
-  "epoch_primary_policy": "底层纯标准库 CLI 验证器（cae-axioms、coverage_gate、release_gate、check-grounding、peer_agent）面向四端与 CI 通用；交互总控、原生多代理编排与正式文稿执笔按大版本低频锚定单一主力端（当前大版本锚定 antigravity 并解绑原生多代理票据与账单拦截），其余三端（codex、claude、dsh）专职按需无头工兵、异构净室盲审与应急热备，仅在大版本升级经 fleet-evolve 评估与用户拍板后切换。",
+  "profile_id": "fleet-snapshot-v6",
+  "evaluated_at": "2026-12-09",
+  "symmetric_master_clients": [
+    "antigravity",
+    "codex",
+    "claude",
+    "dsh"
+  ],
+  "symmetric_master_policy": "全仓采用四端对称一等主控与 L0~L4 五层公理同构单向架构：底层纯标准库 CLI 验证器（cae-axioms、coverage_gate、release_gate、check-grounding、peer_agent）跨四端与 CI 通用；Antigravity、Codex、Claude Code、DeepSeek Harness 四端任一打开作为主会话均为完整对称一等主控（共享根意图 + 各端原生最佳实施），平时默认本端原生子代理闭环，按需经 peer_agent.py 跨端对等调度并由 sync_mirror.py 完成云盘动静分离提纯。",
   "evaluation_policy": {
     "bidirectional_strength_and_defect_audit": true,
     "all_roles_dynamic": true,
@@ -342,6 +347,8 @@
     ]
   },
   "runtime_tunables": {
+    "cloud_sync_dir": "",
+    "machine_tag": "desktop",
     "compaction_recovery": {
       "calibration_note": "按各主会话客户端的上下文窗口上限与自动压缩触发频率动态设定内联恢复预算及子代理筛选策略：无条件保留最新一次返回，并在候选窗口内优先保留达到实质长度阈值的审查与推导结论，避免简短状态回执挤占关键行号证据。",
       "defaults": {

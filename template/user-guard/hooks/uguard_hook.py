@@ -37,6 +37,15 @@ from _lib.uguard_core import sanitize_surrogates as _sanitize_surrogates  # noqa
 import user_words  # noqa: E402
 
 
+def _trigger_sync_mirror_safe(event: str, payload: Dict[str, Any], cwd: Optional[Path] = None) -> None:
+    """薄调用 L2 sync_mirror 增量同步，未配置 cloud_sync_dir 0 开销静默返回，异常绝不影响主钩子。"""
+    try:
+        from _lib.sync_mirror import sync_mirror_incremental
+        sync_mirror_incremental(event, payload, cwd or Path.cwd())
+    except Exception:
+        pass
+
+
 def _default_native_dirs(client: str, state_dir_arg: str, log_dir_arg: str) -> Tuple[Path, Path]:
     if client == "claude":
         home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
@@ -182,8 +191,12 @@ def dispatch_hook_event(
             import status_guard  # noqa: E402
             return status_guard.handle_pre_tool_use(payload)
         if ev == "Stop":
+            _trigger_sync_mirror_safe(ev, payload)
             import reply_repeat_guard  # noqa: E402
-            return reply_repeat_guard.handle_stop_repeat_guard(payload)
+            return reply_repeat_guard.handle_antigravity_stop(payload)
+        if ev in ("SessionEnd", "session_end"):
+            _trigger_sync_mirror_safe(ev, payload)
+            return {}
         return {}
 
     state_dir, log_dir = _default_native_dirs(client, state_dir_str, log_dir_str)
@@ -278,7 +291,12 @@ def dispatch_hook_event(
         )
         return _merge_pre_tool_responses(r1, r2)
 
+    if ev in ("SessionEnd", "session_end"):
+        _trigger_sync_mirror_safe(ev, {**payload, "_client": client})
+        return {}
+
     if ev == "Stop":
+        _trigger_sync_mirror_safe(ev, {**payload, "_client": client})
         # 对齐 Antigravity 执行序：先核验交接门禁（若 enforce 阶段硬阻断直接返回），再跑回合账单/实证核验并保留合并 systemMessage
         r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
         import reply_repeat_guard  # noqa: E402
@@ -345,7 +363,7 @@ def _main_inner(self_guard: Any = None) -> None:
     parser.add_argument("--client", choices=("auto", "antigravity", "codex", "claude"), default="auto")
     parser.add_argument(
         "--event",
-        choices=("SessionStart", "PreInvocation", "PostCompact", "UserPromptSubmit", "PreToolUse", "Stop", ""),
+        choices=("SessionStart", "PreInvocation", "PostCompact", "UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd", ""),
         default="",
     )
     parser.add_argument("--state-dir", default="")
@@ -400,7 +418,7 @@ def _main_inner(self_guard: Any = None) -> None:
         else:
             if ev in ("SessionStart", "PreInvocation"):
                 response = {"injectSteps": []}
-            elif ev == "Stop":
+            elif ev in ("Stop", "SessionEnd"):
                 response = {"decision": "allow"}
             else:
                 response = {}

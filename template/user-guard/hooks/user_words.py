@@ -386,14 +386,30 @@ def load_subagent_receipts_summary(
     cwd: Optional[Path | str] = None,
     max_chars: int = 2000,
 ) -> str:
-    """读取工兵回执 (subagent_receipts/*.json)，容错解析损坏文件，格式化输出。"""
+    """读取工兵回执 (.agents/subagent_receipts/*.json 与旧 subagent_receipts/*.json)，容错解析损坏文件，格式化输出。"""
     work_dir = Path(cwd) if cwd else Path.cwd()
-    receipts_dir = work_dir / "subagent_receipts"
-    if not receipts_dir.is_dir():
+    candidate_files: List[Path] = []
+    seen_names: set[str] = set()
+
+    for rel in (".agents/subagent_receipts", "subagent_receipts"):
+        receipts_dir = work_dir / rel
+        if receipts_dir.is_dir():
+            try:
+                for rf in receipts_dir.glob("*.json"):
+                    if rf.is_file() and rf.name not in seen_names:
+                        seen_names.add(rf.name)
+                        candidate_files.append(rf)
+            except OSError:
+                continue
+
+    if not candidate_files:
         return "### 子代理执行摘要\n（暂无工兵执行回执）"
 
     summaries: List[str] = []
-    receipt_files = sorted(receipts_dir.glob("*.json"), key=lambda p: p.stat().st_mtime if p.is_file() else 0, reverse=True)
+    try:
+        receipt_files = sorted(candidate_files, key=lambda p: p.stat().st_mtime if p.is_file() else 0, reverse=True)
+    except OSError:
+        return "### 子代理执行摘要\n（暂无有效工兵回执）"
 
     for rf in receipt_files[:10]:
         try:
@@ -446,10 +462,21 @@ def save_user_words_markdown(target_path: Path, records: List[Dict[str, Any]]) -
         pass
 
 
+def extract_codex_sqlite_user_words(db_path: Path, session_id: str = "") -> List[Dict[str, Any]]:
+    """从 Codex 本地 SQLite 数据库提取用户原话。"""
+    try:
+        from _lib import transcript_adapter
+        return transcript_adapter.read_codex_sqlite_user_words(db_path, session_id)
+    except Exception:
+        return []
+
+
 def extract_user_words(transcript_path: Path) -> List[Dict[str, Any]]:
-    """从会话 transcript 文件提取用户轮次发言。"""
+    """从会话 transcript 文件提取用户轮次发言（支持 JSONL 与 Codex SQLite 数据库）。"""
     if not transcript_path.is_file():
         return []
+    if transcript_path.suffix.lower() in (".sqlite", ".db"):
+        return extract_codex_sqlite_user_words(transcript_path)
     records: List[Dict[str, Any]] = []
     try:
         with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:

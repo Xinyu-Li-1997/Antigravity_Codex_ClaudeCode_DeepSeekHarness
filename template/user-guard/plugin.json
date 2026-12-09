@@ -3,7 +3,7 @@
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
   "version": "6.0.0",
-  "description": "Four-client stdlib CLI verification base with epoch-primary Antigravity alignment and resilient multi-agent orchestration: dual-mode fenced engineering rules, deterministic coverage and release gates, symmetric peer_agent driver across real accounts, three-artifact isolated academic writing workflow, microkernel single-entry lifecycle hooks, and frozen typed sequent and pure-core Lean 4 axiom verification.",
+  "description": "Four-client symmetric first-class engineering and verification toolkit structured on a five-layer axiom-isomorphic unidirectional architecture (L0-L4): dual-mode fenced rules, deterministic coverage and release gates, symmetric peer_agent driver across real accounts, cloud-drive denoising mirror (sync_mirror), three-artifact isolated academic writing workflow, microkernel single-entry lifecycle hooks, and frozen typed sequent and pure-core Lean 4 axiom verification.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
     "url": "https://github.com/Xinyu-Li-1997"
@@ -13,8 +13,8 @@
   "license": "Apache-2.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "只读体检本机四客户端配置漂移、Windows 与 WSL2 双侧状态及 ABI 风险",
-    "先运行 peer-agent 规划对等工兵互调，或按 cae-axioms 执行核心公理审查",
+    "只读体检本机四客户端配置漂移、模型目录及 Windows 与 WSL2 双侧状态",
+    "运行 peer-agent 开展跨端只读审查，或按 cae-axioms 执行核心公理核验",
     "全仓运行 check-grounding --strict --doc-hygiene 核查文档事实与卫生"
   ],
   "keywords": [

@@ -918,3 +918,270 @@ def verify_agy_transcript_session(
     if can_cache:
         _cache_put(_AGY_SESSION_CACHE, cache_key, res)
     return res
+
+
+def read_codex_sqlite_user_words(
+    db_path: Path,
+    session_id: str = "",
+) -> List[Dict[str, Any]]:
+    """从 Codex 本地 SQLite 数据库（如 ~/.codex/codex.db 或 thread_history_1.sqlite）读取用户对话记录。
+
+    兼容 schema：
+    - thread_items 表 (thread_id, turn_id, item_json, item_type, created_at_ms)
+    - messages 表 (role, content, timestamp, session_id)
+    - user_prompts / prompts 表 (prompt, timestamp)
+    """
+    p = Path(db_path) if isinstance(db_path, (str, Path)) else None
+    if not p or not p.is_file():
+        return []
+
+    import sqlite3
+
+    records: List[Dict[str, Any]] = []
+    conn = None
+    try:
+        try:
+            conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True)
+        except Exception:
+            conn = sqlite3.connect(str(p))
+
+        cur = conn.cursor()
+
+        # 1. 尝试 thread_items 表 (Codex 架构)
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='thread_items'")
+        if cur.fetchone():
+            cur.execute("PRAGMA table_info(thread_items)")
+            col_names = [col[1] for col in cur.fetchall()]
+            has_thread_id = "thread_id" in col_names
+            order_clause = ""
+            if "rollout_ordinal" in col_names and "created_at_ms" in col_names:
+                order_clause = "ORDER BY rollout_ordinal ASC, created_at_ms ASC"
+            elif "created_at_ms" in col_names:
+                order_clause = "ORDER BY created_at_ms ASC"
+
+            query = f"SELECT item_json, item_type FROM thread_items {order_clause}"
+            params: Tuple[Any, ...] = ()
+            if session_id and has_thread_id:
+                query = f"SELECT item_json, item_type FROM thread_items WHERE thread_id = ? {order_clause}"
+                params = (session_id,)
+
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            if not rows and session_id and has_thread_id:
+                query = f"SELECT item_json, item_type FROM thread_items WHERE thread_id LIKE ? {order_clause}"
+                cur.execute(query, (f"%{session_id}%",))
+                rows = cur.fetchall()
+
+            for item_json_raw, item_type in rows:
+                itype = str(item_type or "").lower()
+                parsed_item = {}
+                if isinstance(item_json_raw, str) and item_json_raw.strip():
+                    try:
+                        parsed_item = json.loads(item_json_raw)
+                    except Exception:
+                        continue
+                elif isinstance(item_json_raw, dict):
+                    parsed_item = item_json_raw
+
+                p_type = str(parsed_item.get("type") or "").lower()
+                p_role = str(parsed_item.get("role") or "").lower()
+                is_user = (
+                    itype in ("usermessage", "user_message", "user")
+                    or p_type in ("usermessage", "user_message", "user_input")
+                    or p_role in ("user", "human")
+                )
+                if is_user:
+                    cnt = parsed_item.get("content") or parsed_item.get("text")
+                    cleaned = normalize_text_content(cnt)
+                    if cleaned:
+                        records.append({
+                            "role": "user",
+                            "content": cleaned,
+                            "timestamp": str(parsed_item.get("timestamp") or ""),
+                        })
+
+            if records:
+                return records
+
+        # 2. 尝试 messages 表 (通用 SQLite 会话表)
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='messages'")
+        if cur.fetchone():
+            cur.execute("PRAGMA table_info(messages)")
+            cols = {col[1] for col in cur.fetchall()}
+            role_col = "role" if "role" in cols else ("sender" if "sender" in cols else None)
+            content_col = "content" if "content" in cols else ("text" if "text" in cols else ("body" if "body" in cols else None))
+            if role_col and content_col:
+                if "session_id" in cols and session_id:
+                    cur.execute(f"SELECT {role_col}, {content_col} FROM messages WHERE session_id = ?", (session_id,))
+                else:
+                    cur.execute(f"SELECT {role_col}, {content_col} FROM messages")
+                for r_val, c_val in cur.fetchall():
+                    if str(r_val or "").lower() in ("user", "human"):
+                        cleaned = normalize_text_content(c_val)
+                        if cleaned:
+                            records.append({"role": "user", "content": cleaned, "timestamp": ""})
+                if records:
+                    return records
+
+        # 3. 尝试 user_prompts 表
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('user_prompts', 'prompts')")
+        row_t = cur.fetchone()
+        if row_t:
+            tname = row_t[0]
+            cur.execute(f"PRAGMA table_info({tname})")
+            cols = {col[1] for col in cur.fetchall()}
+            p_col = "prompt" if "prompt" in cols else ("content" if "content" in cols else "text")
+            cur.execute(f"SELECT {p_col} FROM {tname}")
+            for (p_val,) in cur.fetchall():
+                cleaned = normalize_text_content(p_val)
+                if cleaned:
+                    records.append({"role": "user", "content": cleaned, "timestamp": ""})
+            if records:
+                return records
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    return records
+
+
+def recover_codex_session_user_words(
+    session_id: str,
+    codex_home: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """在无直接 transcript_path 时，从 Codex 本地 SQLite 或 sessions/rollout 回溯用户原话。"""
+    sid = str(session_id or "").strip()
+    home = codex_home
+    if home is None:
+        env_home = os.environ.get("CODEX_HOME")
+        home = Path(env_home) if env_home else Path.home() / ".codex"
+    if not home.is_dir():
+        return []
+
+    # 1. 优先探测本地 SQLite 数据库
+    sqlite_candidates = [
+        home / "codex.db",
+        home / "thread_history_1.sqlite",
+        home / "state_5.sqlite",
+    ]
+    for db_path in sqlite_candidates:
+        if db_path.is_file():
+            records = read_codex_sqlite_user_words(db_path, sid)
+            if records:
+                return records
+
+    # 2. 检索 sessions 目录下的 rollout-*.jsonl 会话记录
+    sessions_dir = home / "sessions"
+    if sessions_dir.is_dir():
+        pattern = f"*{sid}*.jsonl" if sid else "*.jsonl"
+        try:
+            candidates = sorted(sessions_dir.rglob(pattern), key=lambda p: p.stat().st_mtime if p.is_file() else 0, reverse=True)
+            for cand in candidates[:5]:
+                records = []
+                try:
+                    with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            raw = line.strip()
+                            if not raw:
+                                continue
+                            try:
+                                item = json.loads(raw)
+                                if not isinstance(item, dict):
+                                    continue
+                                if item.get("type") == "response_item":
+                                    p = item.get("payload")
+                                    if isinstance(p, dict) and p.get("role") == "user":
+                                        c = normalize_text_content(p.get("content") or p.get("text"))
+                                        if c:
+                                            records.append({"role": "user", "content": c, "timestamp": item.get("timestamp") or ""})
+                                elif item.get("role") in ("user", "human") or item.get("type") in ("user", "human"):
+                                    c = normalize_text_content(item.get("content") or item.get("text") or item.get("message"))
+                                    if c:
+                                        records.append({"role": "user", "content": c, "timestamp": item.get("timestamp") or ""})
+                            except Exception:
+                                continue
+                except OSError:
+                    continue
+                if records:
+                    return records
+        except OSError:
+            pass
+
+    return []
+
+
+def append_incremental_user_prompt(
+    state_dir: Path,
+    session_id: str,
+    prompt: str,
+    timestamp: str = "",
+) -> None:
+    """增量持久化 UserPromptSubmit 提交的用户原话，供后续无 transcript 时快速回溯。"""
+    sid = str(session_id or "").strip()
+    p_text = str(prompt or "").strip()
+    if not sid or not p_text:
+        return
+    st_p = Path(state_dir) if isinstance(state_dir, (str, Path)) else None
+    if not st_p:
+        return
+    ts = timestamp or ""
+    if not ts:
+        import datetime
+        ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    record = {"role": "user", "content": p_text, "timestamp": ts}
+    try:
+        st_p.mkdir(parents=True, exist_ok=True)
+        target_f = st_p / f"{sid}_user_prompts.jsonl"
+        with open(target_f, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def read_incremental_user_prompts(
+    state_dir: Path,
+    session_id: str,
+) -> List[Dict[str, Any]]:
+    """读取 UserPromptSubmit 增量记录的用户原话。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return []
+    st_p = Path(state_dir) if isinstance(state_dir, (str, Path)) else None
+    if not st_p or not st_p.is_dir():
+        return []
+    target_files = [
+        st_p / f"{sid}_user_prompts.jsonl",
+        st_p / f"{sid}_prompts.jsonl",
+        st_p / "user-words" / f"{sid}.jsonl",
+    ]
+    records: List[Dict[str, Any]] = []
+    for tf in target_files:
+        if tf.is_file():
+            try:
+                with open(tf, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            item = json.loads(line)
+                            if isinstance(item, dict):
+                                c = normalize_text_content(item.get("content") or item.get("prompt") or item.get("text"))
+                                if c:
+                                    records.append({
+                                        "role": "user",
+                                        "content": c,
+                                        "timestamp": str(item.get("timestamp") or ""),
+                                    })
+                        except Exception:
+                            continue
+                if records:
+                    return records
+            except OSError:
+                continue
+    return records

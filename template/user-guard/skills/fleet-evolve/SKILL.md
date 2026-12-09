@@ -72,9 +72,16 @@ python -I -B -X utf8 "$gate" check --repo . --tag V<X.Y.Z> --stage tag_create
 ```powershell
 python -B -X utf8 install.py --probe-apps
 python -B -X utf8 install.py --audit-upgrade
-python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py probe --caller auto
-python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py assess --caller auto
+python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py discover-models
 ```
+
+### 标准元更新闭环工作流
+
+固化四步顶层元更新流程：
+1. **本地深度探测**：运行 `template/user-guard/skills/cae-harness/scripts/cae_harness.py discover-models` 与 `install.py --probe-apps`（只读扫描四端本机真实模型表、CLI 版本与新特性信号）；
+2. **联网事实核验**：由主控通过 `search_web` 核对四家官方 Release Notes、最新旗舰模型、新协议与新配置 schema（严禁依赖模型幻觉臆造参数）；
+3. **原生提问卡确认**：调用 1 次原生提问卡（`AskUserQuestion` / 交互审批节点）呈报检测结果与配置建议，等待用户决策确认；
+4. **单向编译落盘**：经确认后，单向编译并原子刷新 `fleet_profile(.local).json`、四端主配置文件、子代理卡片及钩子策略文件，杜绝静默改写或多余重跑。
 
 重要文档按需经兼容后端做 `clean_room` 盲读、主会话整篇精炼重写、源码事实与公开脱敏校核。文件采用 UTF-8 无 BOM 和 LF；两份 `AGENTS.md` 各自严格小于 `16,000 B`。公开文档禁含真实用户名、内网 IP、具体硬件型号、凭据、账号精确账单指纹或会话唯一标识。验收严禁放宽容差、守恒残差与收敛阶判据，严禁删改断言或将局部补测冒充全量回归通过：
 

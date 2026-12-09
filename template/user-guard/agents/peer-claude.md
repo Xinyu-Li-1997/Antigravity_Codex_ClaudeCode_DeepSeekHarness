@@ -1,6 +1,6 @@
 ---
 name: peer-claude
-description: 对等工兵（Claude Code 驱动）。调用本机 Claude CLI 执行复杂上下文审查、重构或多文件代码改写
+description: 平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Claude Code 驱动）：调用本机 Claude CLI 执行复杂上下文审查、重构或多文件代码改写
 subagent: true
 mainAgent: true
 tools: [run_command, read_file, write_file, edit_file, send_message]

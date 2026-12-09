@@ -98,7 +98,7 @@
       }
     },
     "peer-agy": {
-      "summary": "对等工兵（Antigravity 驱动）。调用本机 Antigravity CLI 执行工作区读写、代码审查或公式推导",
+      "summary": "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Antigravity 驱动）：调用本机 Antigravity CLI 执行工作区读写、代码审查或公式推导",
       "role_intro": "你是通过 peer_agent 调度的 Antigravity 跨端对等工兵子代理。",
       "core_invariants": [
         "调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target agy 与 --cwd。",
@@ -127,7 +127,7 @@
       }
     },
     "peer-codex": {
-      "summary": "对等工兵（Codex 驱动）。调用本机 Codex CLI 执行工作区读写、代码重构、单测构建或只读审查",
+      "summary": "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Codex 驱动）：调用本机 Codex CLI 执行工作区读写、代码重构、单测构建或只读审查",
       "role_intro": "你是通过 peer_agent 调度的 Codex 跨端对等工兵子代理。",
       "core_invariants": [
         "调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target codex 与 --cwd。",
@@ -156,7 +156,7 @@
       }
     },
     "peer-claude": {
-      "summary": "对等工兵（Claude Code 驱动）。调用本机 Claude CLI 执行复杂上下文审查、重构或多文件代码改写",
+      "summary": "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Claude Code 驱动）：调用本机 Claude CLI 执行复杂上下文审查、重构或多文件代码改写",
       "role_intro": "你是通过 peer_agent 调度的 Claude Code 跨端对等工兵子代理。",
       "core_invariants": [
         "调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target claude 与 --cwd。",
@@ -185,7 +185,7 @@
       }
     },
     "peer-dsh": {
-      "summary": "对等工兵（DeepSeek Harness 驱动）。调用本机 DSH CLI 执行推理分析、数学建模或代码审查",
+      "summary": "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（DeepSeek Harness 驱动）：调用本机 DSH CLI 执行推理分析、数学建模或代码审查",
       "role_intro": "你是通过 peer_agent 调度的 DeepSeek Harness 跨端对等工兵子代理。",
       "core_invariants": [
         "调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target dsh 与 --cwd。",
