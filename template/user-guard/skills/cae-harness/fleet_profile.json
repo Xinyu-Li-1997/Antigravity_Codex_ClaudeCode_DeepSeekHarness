@@ -574,8 +574,8 @@
     }
   },
   "capability_ledger": {
-    "last_online_refresh_at": "2026-12-06",
-    "local_bench_verified_at": "2026-12-06",
+    "last_online_refresh_at": "2026-12-09",
+    "local_bench_verified_at": "2026-12-09",
     "online_refresh_module": "fleet-evolve",
     "dispatch_online_lookup": false
   },
@@ -584,8 +584,8 @@
     "mode_guide_doc": "docs/workflow-guide.md",
     "clients": {
       "antigravity": {
-        "tested_cli_version": "1.5.25",
-        "tested_desktop_version": "2.38.0",
+        "tested_cli_version": "1.5.27",
+        "tested_desktop_version": "2.39.0",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "plugin_lifecycle_hooks",
         "adapted_hook_events": [
@@ -645,7 +645,8 @@
         }
       },
       "codex": {
-        "tested_cli_version": "0.174.0",
+        "tested_cli_version": "0.175.0",
+        "tested_desktop_version": "26.1201.41126",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "hooks_json_lifecycle",
         "adapted_hook_events": [
@@ -690,7 +691,7 @@
         }
       },
       "claude": {
-        "tested_cli_version": "2.1.337",
+        "tested_cli_version": "2.1.340",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "settings_json_lifecycle",
         "adapted_hook_events": [

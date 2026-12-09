@@ -190,8 +190,11 @@ class TestV60PeerAgentCommandLineAssembly(unittest.TestCase):
 
         self.assertIn('-s', cmd)
         self.assertIn('workspace-write', cmd)
-        # --no-skills 采用 -c 覆盖
+        # --no-skills 兼容 Codex 0.175.0+ (--enable skip_host_skill_discovery)，禁用已移除的 -c features.skills=false
         self.assertIn('-c', cmd)
+        self.assertIn('--enable', cmd)
+        self.assertIn('skip_host_skill_discovery', cmd)
+        self.assertNotIn('features.skills=false', cmd)
 
     def test_claude_headless_command_and_strict_no_bare(self):
         """核验 claude 无头参数：claude -p --output-format stream-json --verbose，严禁附加 --bare。"""

@@ -674,7 +674,7 @@ def build_command(
             if model:
                 cmd.extend(["-m", model])
             if not skills:
-                cmd.extend(["-c", "features.skills=false"])
+                cmd.extend(["--enable", "skip_host_skill_discovery"])
             if resume:
                 cmd.extend(["resume", resume])
             else:
