@@ -1883,11 +1883,118 @@ def _tex_measurement(text, nm, value, math_span):
     return end, value, unit, rendered
 
 
-def _tex_number_values(text: str):
+_SI_COMMAND = re.compile(r'\\(qty|SI|unit|si)(?![A-Za-z@])(?:\s*\[[^\]\f]*\])?[ \t\n]*')
+_SI_UNIT_SYMBOLS = {
+    'metre': 'm', 'meter': 'm', 'inch': 'in', 'second': 's', 'gram': 'g',
+    'kelvin': 'K', 'mole': 'mol', 'ampere': 'A', 'pascal': 'Pa', 'newton': 'N',
+    'joule': 'J', 'watt': 'W', 'hertz': 'Hz', 'volt': 'V', 'radian': 'rad',
+    'percent': '%',
+    'mm': 'mm', 'cm': 'cm', 'km': 'km',
+}
+_SI_PREFIXES = {'centi': 'c', 'deci': 'd', 'milli': 'm', 'micro': 'µ', 'nano': 'n',
+                'pico': 'p', 'kilo': 'k', 'mega': 'M', 'giga': 'G'}
+_SI_GAP = re.compile(_UNIT_GAP)
+
+
+def _tex_braced(text, offset):
+    if offset >= len(text) or text[offset] != '{':
+        return None
+    depth = 1
+    for pos in range(offset + 1, len(text)):
+        ch = text[pos]
+        if ch == '\f':
+            return None
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return text[offset + 1:pos], pos + 1
+    return None
+
+
+def _si_unit_symbol(expr):
+    if '\\' in expr:
+        parts = []
+        prefix, op = '', ''
+        for key, literal in re.findall(r'\\([A-Za-z]+)|([^\s])', expr):
+            if key in _SI_PREFIXES and not prefix:
+                prefix = _SI_PREFIXES[key]
+            elif key in _SI_UNIT_SYMBOLS:
+                parts.extend([op or ('*' if parts else ''), prefix + _SI_UNIT_SYMBOLS[key]])
+                prefix, op = '', ''
+            elif (key == 'per' or literal in ('.', '/', '*')) and parts and not (op or prefix):
+                op = '/' if key == 'per' or literal == '/' else '*'
+            elif key in ('squared', 'cubed') and parts and not (op or prefix):
+                parts.append('^2' if key == 'squared' else '^3')
+            else:
+                return None
+        if op or prefix or not parts:
+            return None
+        return ''.join(parts)
+    # Literal siunitx notation retains explicit products, divisions and powers.
+    literal = expr.strip().replace('μ', 'µ').replace('.', '*')
+    if not re.fullmatch(r'[A-Za-zµ%]+(?:\^[+-]?\d+)?(?:[*/][A-Za-zµ%]+(?:\^[+-]?\d+)?)*', literal):
+        return None
+    symbols = set(_SI_UNIT_SYMBOLS.values())
+    for atom in re.findall(r'[A-Za-zµ%]+', literal):
+        if atom not in symbols and not any(atom.startswith(p) and atom[len(p):] in symbols
+                                           for p in _SI_PREFIXES.values()):
+            return None
+    return literal
+
+
+def _si_value(value, unit):
+    if unit in _LENGTH_TO_MM:
+        factor = _LENGTH_TO_MM[unit]
+        with localcontext() as ctx:
+            ctx.prec = len(value.as_tuple().digits) + len(factor.as_tuple().digits)
+            ctx.Emax, ctx.Emin = MAX_EMAX, MIN_EMIN
+            return value * factor, 'mm'
+    return value, unit
+
+
+def _tex_number_values(text: str, *, unresolved=None):
+    quantities = []
+    units = {}
+    masked = list(text) if _SI_COMMAND.search(text) else None
+    if masked is not None:
+        for cmd in _SI_COMMAND.finditer(text):
+            arg = _tex_braced(text, cmd.end())
+            unit_arg = arg
+            number = None
+            is_quantity = cmd[1] in ('qty', 'SI')
+            if arg and is_quantity:
+                nm = _SCI_CONSERVATION_NUM_RE.fullmatch(arg[0].strip())
+                number = _match_to_decimal(nm) if nm else None
+                pos = arg[1]
+                while pos < len(text) and text[pos] in ' \t\n':
+                    pos += 1
+                unit_arg = _tex_braced(text, pos)
+            unit = _si_unit_symbol(unit_arg[0]) if unit_arg else None
+            if unit is None or (is_quantity and number is None):
+                if unresolved is not None:
+                    unresolved.append(cmd.start())
+                continue
+            end = unit_arg[1]
+            if is_quantity:
+                val, symbol = _si_value(number, unit)
+                quantities.append((cmd.start(), end, val, symbol, f'{_canonical_decimal_key(val)} {symbol}'))
+            else:
+                units[cmd.start()] = (end, unit)
+            masked[cmd.start():end] = ' ' * (end - cmd.start())
+    plain = ''.join(masked) if masked is not None else text
+    if quantities:
+        yield from sorted((*quantities, *_plain_tex_numbers(plain, text, units)), key=lambda item: item[0])
+    else:
+        yield from _plain_tex_numbers(plain, text, units)
+
+
+def _plain_tex_numbers(plain, text, units):
     math_spans = _TEX_MATH_SPAN_RE.finditer(text)
     math_span = next(math_spans, None)
     consumed = 0
-    for nm in _SCI_CONSERVATION_NUM_RE.finditer(text):
+    for nm in _SCI_CONSERVATION_NUM_RE.finditer(plain):
         if nm.start() < consumed:
             continue
         value = _match_to_decimal(nm)
@@ -1895,7 +2002,13 @@ def _tex_number_values(text: str):
             continue
         while math_span is not None and math_span.end() <= nm.start():
             math_span = next(math_spans, None)
-        end, value, unit, rendered = _tex_measurement(text, nm, value, math_span) or (nm.end(), value, '', None)
+        unit_pos = _SI_GAP.match(text, nm.end()).end() if units else -1
+        if unit_pos in units:
+            end, unit = units[unit_pos]
+            value, unit = _si_value(value, unit)
+            rendered = f'{_canonical_decimal_key(value)} {unit}'
+        else:
+            end, value, unit, rendered = _tex_measurement(text, nm, value, math_span) or (nm.end(), value, '', None)
         consumed = end
         yield nm.start(), end, value, unit, rendered
 
@@ -1910,6 +2023,55 @@ def _normalize_tex_lengths(text: str) -> str:
             cursor = end
     parts.append(text[cursor:])
     return ''.join(parts)
+
+
+def _quantity_binding_ranges(raw, sanitized):
+    ranges = []
+    for paragraph in re.finditer(r'[^\f]+', raw):
+        labels = re.findall(r'\\label\s*\{((?:obs|eq):[^{}\s]+)\}', paragraph[0])
+        if len(labels) == 1:
+            ranges.append((paragraph.start(), paragraph.end(), labels[0]))
+    for env in re.finditer(r'\\begin\{(equation\*?|align\*?|gather\*?|table\*?)\}(.*?)\\end\{\1\}', raw, re.S):
+        block_start = env.start(2)
+        for row in re.finditer(r'(.+?)(?:\\\\|$)', env[2], re.S) if env[1].startswith(('align', 'gather')) else (None,):
+            lo, hi = (block_start + row.start(1), block_start + row.end(1)) if row else env.span(2)
+            labels = re.findall(r'\\label\s*\{([^{}\s]+)\}', raw[lo:hi])
+            if len(labels) == 1:
+                ranges.append((lo, hi, labels[0]))
+    for table in re.finditer(r'\\begin\s*\{(tabular\*?|tabularx)\}(.*?)\\end\s*\{\1\}', raw, re.S):
+        start, end = table.span(2)
+        body = sanitized[start:end]
+        rows = list(re.finditer(r'(.+?)(?:\\\\(?:\[[^\]]*\])?|$)', body, re.S))
+        if len(rows) < 2:
+            continue
+        def cells(row):
+            return list(re.finditer(r'((?:\\&|[^&])*)(?:&|$)', row[1]))[:-1]
+        def heading(cell):
+            value = re.sub(r'\\(?:toprule|midrule|bottomrule|hline)\b', '', cell)
+            return ' '.join(value.strip().split())
+        columns = [heading(c[1]) for c in cells(rows[0])]
+        if not columns or len(set(columns)) != len(columns) or not any(
+                re.search(r'[^\W\d_]', col) for col in columns):
+            continue
+        table_key = 'table:' + '|'.join(sorted(columns))
+        for row in rows[1:]:
+            row_cells = cells(row)
+            if len(row_cells) != len(columns):
+                continue
+            row_name = heading(row_cells[0][1])
+            if not re.fullmatch(r'[^\W\d_][\w .-]*', row_name):
+                row_name = ''
+            for col, cell in zip(columns, row_cells):
+                offset = start + row.start(1)
+                ranges.append((offset + cell.start(1), offset + cell.end(1), f'{table_key}/{row_name}/{col}'))
+    return sorted(ranges)
+
+
+_NAMED_QUANTITY = re.compile(
+    r'(?:\b[Tt]he\s+(?P<subject>[A-Za-z][A-Za-z -]{0,65}?)\s+(?:is|was|equals)'
+    r'|(?P<symbol>(?:\\[A-Za-z]+|[A-Za-z][A-Za-z0-9]*)(?:_(?:\{(?:[^{}\n]|\{[^{}\n]*\})+\}|\w+))?)\s*='
+    r'|(?P<han>[\u3400-\u9fff]{2,24})(?:等于|为))\s*[$~]?\s*$'
+)
 
 
 def _extract_tex_conservation_features(doc_text: str) -> Dict[str, Any]:
@@ -1967,17 +2129,35 @@ def _extract_tex_conservation_features(doc_text: str) -> Dict[str, Any]:
     # 2) 提取科学定量数值
     sanitized = _tex_conservation_text(raw_body)
     numbers = []
-    for start, end, dec_val, unit, _ in _tex_number_values(sanitized):
+    ranges = _quantity_binding_ranges(raw_body, sanitized)
+    next_range = 0
+    active_ranges = []
+    unresolved = []
+    for start, end, dec_val, unit, _ in _tex_number_values(sanitized, unresolved=unresolved):
         literal = sanitized[start:end].strip()
         num_line = _line_at(body_start + start)
+        while next_range < len(ranges) and ranges[next_range][0] <= start:
+            active_ranges.append(ranges[next_range])
+            next_range += 1
+        active_ranges = [span for span in active_ranges if span[1] > start]
+        bindings = sorted({span[2] for span in active_ranges})
+        named = _NAMED_QUANTITY.search(sanitized[max(0, start - 100):start])
+        if named:
+            name = named[named.lastgroup].strip()
+            if named.lastgroup == 'symbol':
+                bindings.append(re.sub(r'_\{([A-Za-z0-9])\}$', r'_\1', name))
+            else:
+                bindings.append('prose:' + name.casefold())
         numbers.append({
             'key': _canonical_decimal_key(dec_val),
             'unit': unit,
             'decimal': dec_val,
             'literal': literal,
             'line': num_line,
+            'binding': tuple(bindings),
         })
-    return {'numbers': numbers, 'theorems': theorems}
+    return {'numbers': numbers, 'theorems': theorems,
+            'unresolved_units': [_line_at(body_start + pos) for pos in unresolved]}
 
 
 def _match_to_decimal(nm: re.Match) -> Decimal | None:
@@ -2003,15 +2183,26 @@ def _compare_tex_conservation(
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     before_feat = _extract_tex_conservation_features(before_text)
     after_feat = _extract_tex_conservation_features(after_text)
+    def subjects(features):
+        return {key for item in features['numbers'] for key in item['binding'] if key.startswith('prose:')}
+    old_names, new_names = subjects(before_feat), subjects(after_feat)
+    unpaired = old_names ^ new_names
+    # Sentence wording can change. Bind matching explicit prose subjects on both
+    # sides; labels, assignment identifiers and named columns always stay bound.
+    for features in (before_feat, after_feat):
+        for item in features['numbers']:
+            item['binding'] = tuple(key for key in item['binding'] if key not in unpaired)
     def difference(items, other, line_field):
-        available = collections.Counter((item['unit'], item['key']) for item in other)
+        available = collections.Counter((item['binding'], item['unit'], item['key']) for item in other)
         changes = []
         for item in items:
-            key = (item['unit'], item['key'])
+            key = (item['binding'], item['unit'], item['key'])
             if available[key]:
                 available[key] -= 1
                 continue
             entry = {'value': item['key'], 'literal': item['literal'], line_field: item['line']}
+            if item['binding']:
+                entry['binding'] = list(item['binding'])
             if item['unit']:
                 entry['unit'] = item['unit']
             changes.append(entry)
@@ -2026,7 +2217,7 @@ def _compare_tex_conservation(
     for rem in removed_nums:
         rem_dec = Decimal(rem['value'])
         for add in added_nums:
-            if rem.get('unit') != add.get('unit'):
+            if rem.get('unit') != add.get('unit') or rem.get('binding') != add.get('binding'):
                 continue
             add_dec = Decimal(add['value'])
             if rem_dec != 0 and add_dec == rem_dec.copy_negate():
@@ -2077,7 +2268,9 @@ def _compare_tex_conservation(
 
     diff_summary = {
         'file': rel_path,
-        'numbers_conserved': not removed_nums and not added_nums,
+        'numbers_conserved': not (removed_nums or added_nums or before_feat['unresolved_units'] or after_feat['unresolved_units']),
+        'quantity_binding_scope': 'explicit names, observation/equation labels and table headers; other prose: multiset',
+        'unpaired_prose_subjects': sorted(name.removeprefix('prose:') for name in unpaired),
         'theorems_conserved': not theorem_drifts,
         'removed_numbers': removed_nums,
         'added_numbers': added_nums,
@@ -2086,6 +2279,10 @@ def _compare_tex_conservation(
         'theorem_drifts': theorem_drifts,
     }
     findings: List[Dict[str, Any]] = []
+    for side, feat in [('before', before_feat), ('after', after_feat)]:
+        for line in feat['unresolved_units']:
+            findings.append({'file': rel_path, 'line': line, 'category': 'unverified_quantity_unit',
+                             'token': side, 'reason': '数量宏的数值或单位无法机械解释，须核对原文'})
     if not allow_diff_updates:
         for sf in sign_flips:
             findings.append({
@@ -2140,6 +2337,96 @@ def _compare_tex_conservation(
                 'reason': f"改稿前后定理环境发生变更 ({td['kind']})；如确系主动修订定理请传 --allow-diff-updates",
             })
     return diff_summary, findings
+
+
+def _git_paper_comparisons(top, commit, env, target, root, mode, current, allow_updates, upstream):
+    """Compare tracked baseline documents and current files, including unstaged moves."""
+    def git(*args):
+        try:
+            result = subprocess.run(['git', '--literal-pathspecs', '-C', str(top), *args],
+                                    env=env, capture_output=True, check=True, timeout=30)
+            if result.returncode:
+                raise ValueError(f'Git exit {result.returncode}')
+            return result.stdout
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise HarnessError(f'论文基准读取失败 ({args[0]}): {exc}') from exc
+
+    if not target.is_relative_to(top):
+        raise HarnessError('论文目标位于 Git 基准仓库之外')
+    scope = target.relative_to(top).as_posix()
+    old = {}
+    excluded = _grounding_excluded_dirs()
+    def display_name(name):
+        path = top / name
+        if path.is_relative_to(root):
+            return path.relative_to(root).as_posix()
+        return path.relative_to(target).as_posix() if target.is_dir() else path.name
+    for entry in git('ls-tree', '-rz', '--full-tree', commit, '--', scope).split(b'\0'):
+        if not entry:
+            continue
+        header, name = entry.split(b'\t', 1)
+        file_mode, kind, oid = header.split()
+        key = os.fsdecode(name)
+        path = top / key
+        if kind != b'blob' or file_mode not in (b'100644', b'100755'):
+            continue
+        if path.suffix.lower() != '.tex' and not (mode == 'paper' and path.suffix.lower() in ('.md', '.rst')):
+            continue
+        if target.is_dir():
+            rel_scope = path.relative_to(target)
+            if any(_is_grounding_excluded_dir(part, target.joinpath(*rel_scope.parts[:i]), target, excluded)
+                   for i, part in enumerate(rel_scope.parts[:-1])):
+                continue
+            if (path.is_relative_to(root) and path.relative_to(root).parts[:1] == ('tests',)
+                    or (not upstream and _is_general_project_metadata(path.name))):
+                continue
+        old[key] = oid.decode('ascii')
+    removed, added = set(old) - set(current), set(current) - set(old)
+    renamed = {}
+    if removed and added:
+        fields = iter(git('diff', '--name-status', '-z', '--find-renames', '--diff-filter=R', commit,
+                          '--', scope).split(b'\0'))
+        for status in fields:
+            if status.startswith(b'R'):
+                src, dst = os.fsdecode(next(fields)), os.fsdecode(next(fields))
+                if src in removed and dst in added:
+                    renamed[dst] = src
+                    removed.remove(src)
+                    added.remove(dst)
+
+    baseline = {}
+    def read_old(name):
+        if name not in baseline:
+            try:
+                baseline[name] = git('cat-file', 'blob', old[name]).decode('utf-8-sig')
+            except UnicodeDecodeError as exc:
+                raise HarnessError(f'论文基准 {name} 不是有效 UTF-8: {exc}') from exc
+        return baseline[name]
+
+    # Git does not report untracked destinations. Pair byte-equivalent text
+    # deterministically, accounting for the checkout's line-ending convention.
+    by_text = collections.defaultdict(list)
+    if removed and added:
+        for name in sorted(removed, reverse=True):
+            by_text[read_old(name).replace('\r\n', '\n')].append(name)
+        for name in sorted(added):
+            candidates = by_text.get(current[name][1].replace('\r\n', '\n'))
+            if candidates:
+                renamed[name] = candidates.pop()
+                removed.remove(renamed[name])
+    reports, findings = [], []
+    for name in sorted(set(current) | removed):
+        src = renamed.get(name, name)
+        rel, after = current.get(name, (display_name(name), ''))
+        before = read_old(src) if src in old else ''
+        report, issues = _compare_tex_conservation(rel, before, after, allow_diff_updates=allow_updates)
+        report['change'] = ('renamed' if src != name else 'deleted' if name in removed
+                            else 'added' if src not in old else 'compared')
+        if src != name:
+            report['baseline_file'] = display_name(src)
+        reports.append(report)
+        findings.extend(issues)
+    return reports, findings
 
 
 def audit_doc_grounding(
@@ -2270,6 +2557,7 @@ def audit_doc_grounding(
     hygiene_entries = []
     hygiene_paths = {}
     conservation_diffs = []
+    current_papers = {}
     for fpath, rel in doc_files:
         ext_low = fpath.suffix.lower()
         is_hygiene_doc = ext_low in ('.md', '.tex', '.rst')
@@ -2290,8 +2578,8 @@ def audit_doc_grounding(
                     'reason': '目标文档包含非法非 UTF-8 字节，拒绝静默跳过核验',
                 })
                 continue
-            except OSError:
-                raw_doc = ''
+            except OSError as exc:
+                raise HarnessError(f'无法读取当前文档 {rel}: {exc}') from exc
         else:
             raw_doc = _optional_text(fpath)
         if resolved_before_file is not None and (file_mode == 'paper' or ext_low == '.tex'):
@@ -2304,23 +2592,12 @@ def audit_doc_grounding(
             )
             conservation_diffs.append(c_diff)
             all_findings.extend(c_finds)
-        elif verified_diff_commit and git_toplevel and (file_mode == 'paper' or ext_low == '.tex'):
+        elif verified_diff_commit and git_toplevel and (ext_low == '.tex' or
+                                                       (file_mode == 'paper' and ext_low in ('.md', '.rst'))):
             resolved_doc = fpath.resolve()
-            if resolved_doc.is_relative_to(git_toplevel):
-                git_rel_d = resolved_doc.relative_to(git_toplevel).as_posix()
-                try:
-                    d_proc = subprocess.run(
-                        ['git', '-C', str(git_toplevel), 'show', f'{verified_diff_commit}:{git_rel_d}'],
-                        env=git_env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=10,
-                    )
-                    if d_proc.returncode == 0:
-                        c_diff, c_finds = _compare_tex_conservation(
-                            rel, d_proc.stdout, raw_doc or '', allow_diff_updates=bool(allow_diff_updates),
-                        )
-                        conservation_diffs.append(c_diff)
-                        all_findings.extend(c_finds)
-                except (OSError, subprocess.SubprocessError):
-                    pass
+            if not resolved_doc.is_relative_to(git_toplevel):
+                raise HarnessError(f'论文 {rel} 位于 Git 基准仓库之外')
+            current_papers[resolved_doc.relative_to(git_toplevel).as_posix()] = (rel, raw_doc or '')
         if (effective_hygiene or file_mode == 'paper') and (is_hygiene_doc or (not hygiene_only and ext_low == '.svg')):
             hygiene_entries.append((rel, raw_doc))
             hygiene_paths[rel] = fpath
@@ -2349,6 +2626,12 @@ def audit_doc_grounding(
             if baseline_txt:
                 baseline_txt = _extract_latest_changelog_section(baseline_txt)
         all_findings.extend(_audit_single_doc_text(rel, raw_doc, anchor, baseline_txt, is_upstream_repo=is_upstream_repo, mode=file_mode))
+    if verified_diff_commit and (target.is_dir() or current_papers):
+        conservation_diffs, diff_findings = _git_paper_comparisons(
+            git_toplevel, verified_diff_commit, git_env, target, root, mode, current_papers,
+            bool(allow_diff_updates), is_upstream_repo)
+        all_findings.extend(diff_findings)
+        checked_files.extend(row['file'] for row in conservation_diffs if row['change'] == 'deleted')
     if hygiene_only and not checked_files:
         rel_target = target.relative_to(root).as_posix() if target.is_relative_to(root) else target.name
         all_findings.append({
