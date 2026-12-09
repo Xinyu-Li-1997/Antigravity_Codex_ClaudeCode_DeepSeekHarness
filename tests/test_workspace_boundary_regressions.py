@@ -95,6 +95,149 @@ class WorkspaceBoundaryRegressions(unittest.TestCase):
             self.assertEqual(decision[0], "deny")
             self.assertIn("显式禁写", decision[1])
 
+    def test_git_root_ancestor_allows_redirect_from_subdirectory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            sub = project / "sub"
+            logs = project / "logs"
+            sub.mkdir(parents=True)
+            logs.mkdir()
+            (project / ".git").mkdir()
+            context = status_guard._collect_boundary_context(
+                {"cwd": str(sub)}, root / "state", root / "logs",
+            )
+            projects, roots, resolved, _, base = context
+            self.assertIn(status_guard._normalize_cross_env_lexical(str(project)), projects)
+            target = logs / "run.log"
+            hit = status_guard._detect_command_external_mutation(
+                f'echo hello > "{target}"', base, roots, resolved, True,
+            )
+            self.assertIsNone(hit)
+
+    def test_filesystem_root_constant_is_not_a_policy_touch(self):
+        self.assertFalse(status_guard._touches_policy("/", "/mnt/c/programdata/cae-harness"))
+        self.assertFalse(status_guard._touches_policy("C:\\", "C:/ProgramData/cae-harness"))
+        self.assertTrue(status_guard._touches_policy(
+            "/mnt/c/programdata", "/mnt/c/programdata/cae-harness",
+        ))
+
+    def test_latex_unit_strings_are_not_reported_as_unc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            _, roots, resolved, _, base = status_guard._collect_boundary_context(
+                {"cwd": str(project)}, root / "state", root / "logs",
+            )
+            code = r"x = r'The diameter is \\qty{12}{\\milli\\metre}.'"
+            self.assertIsNone(status_guard._scan_inline_python_code(code, base, roots, resolved, True))
+            self.assertIsNone(status_guard._extract_remote_unc_from_str(r"\\milli\\metre}."))
+            self.assertIsNotNone(status_guard._extract_remote_unc_from_str(r"\\server\share"))
+            unc = status_guard._scan_inline_python_code(
+                "open('//server/share/note.txt', 'w')", base, roots, resolved, True,
+            )
+            self.assertIsNotNone(unc)
+            self.assertIn("UNC", unc[0])
+
+    def test_bounded_inline_project_harness_allows_dynamic_subprocess_only(self):
+        code = """import tempfile, subprocess, sys
+from pathlib import Path
+base = Path.cwd()
+cli = base / 'template/user-guard/skills/cae-harness/scripts'
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', **kw)
+def gate(script, args):
+    p = run([sys.executable, '-B', '-X', 'utf8', str(cli / script), *map(str, args)])
+    return p
+with tempfile.TemporaryDirectory() as tmp:
+    t = Path(tmp).resolve()
+    a, b = t / 'draft.tex', t / 'paper.tex'
+    a.write_text('x')
+    b.write_text('y')
+    gate('cae_harness.py', ['check-grounding', '--root', t, '--target', b, '--before', a, '--strict'])
+    gate('coverage_gate.py', ['check', '--spec', t / 'spec.json', '--target', t])
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            _, roots, resolved, _, base = status_guard._collect_boundary_context(
+                {"cwd": str(project)}, root / "state", root / "logs",
+            )
+            self.assertIsNone(status_guard._scan_inline_python_code(code, base, roots, resolved, True))
+            for label, variant in (
+                ("outside script", code.replace("'cae_harness.py'", "'../../evil.py'")),
+                ("wrapper keywords", code.replace(
+                    "    p = run([sys.executable, '-B', '-X', 'utf8', str(cli / script), *map(str, args)])",
+                    "    p = run(shell=True, cmd=[sys.executable, '-B', '-X', 'utf8', str(cli / script), *map(str, args)])",
+                )),
+                ("extra subprocess", code + "\nsubprocess.run(['echo', 'x'])\n"),
+                ("literal outside write", code.replace(
+                    "    a.write_text('x')",
+                    "    Path('../outside.txt').write_text('x')",
+                )),
+            ):
+                with self.subTest(label=label):
+                    self.assertIsNotNone(
+                        status_guard._scan_inline_python_code(variant, base, roots, resolved, True),
+                    )
+
+    def test_powershell_scoped_cleanup_allows_validated_children_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            audit = project / ".integration-evidence" / "audit-x"
+            audit.mkdir(parents=True)
+            (audit / "one").mkdir()
+            (audit / "two").mkdir()
+            context = status_guard._collect_boundary_context(
+                {"cwd": str(project)}, root / "state", root / "logs",
+            )
+            _, roots, resolved, _, base = context
+            script = f"""$auditRoot = (Resolve-Path -LiteralPath '{audit.as_posix()}' -ErrorAction Stop).Path
+$cleanupNames = @('one','two')
+$cleanupItems = foreach ($name in $cleanupNames) {{
+  $resolvedItem = (Resolve-Path -LiteralPath (Join-Path $auditRoot $name) -ErrorAction Stop).Path
+  if (([IO.Path]::GetDirectoryName($resolvedItem) -ne $auditRoot) -or ([IO.Path]::GetFileName($resolvedItem) -ne $name)) {{ throw 'Unexpected cleanup target' }}
+  $entry = Get-Item -LiteralPath $resolvedItem -Force -ErrorAction Stop
+  if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw 'Unexpected reparse point' }}
+  if ($entry.PSIsContainer -and (Get-ChildItem -LiteralPath $resolvedItem -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop | Select-Object -First 1)) {{ throw 'Unexpected nested reparse point' }}
+  $entry
+}}
+foreach ($entry in $cleanupItems) {{ Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction Stop }}"""
+            self.assertIsNone(status_guard._detect_command_external_mutation(
+                script, base, roots, resolved, True,
+            ))
+            outside = root / "outside"
+            outside.mkdir()
+            self.assertIsNotNone(status_guard._detect_command_external_mutation(
+                script.replace(audit.as_posix(), outside.as_posix()), base, roots, resolved, True,
+            ))
+            missing_reparse_check = script.replace(
+                "  if ($entry.PSIsContainer -and (Get-ChildItem -LiteralPath $resolvedItem -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop | Select-Object -First 1)) { throw 'Unexpected nested reparse point' }\n",
+                "",
+            )
+            self.assertIsNotNone(status_guard._detect_command_external_mutation(
+                missing_reparse_check, base, roots, resolved, True,
+            ))
+            wrong_target = script.replace(
+                "foreach ($entry in $cleanupItems) { Remove-Item -LiteralPath $entry.FullName",
+                "foreach ($entry in $cleanupItems) { Remove-Item -LiteralPath $other.FullName",
+            )
+            self.assertIsNotNone(status_guard._detect_command_external_mutation(
+                wrong_target, base, roots, resolved, True,
+            ))
+            self.assertIsNotNone(status_guard._detect_command_external_mutation(
+                script + "; echo pwned", base, roots, resolved, True,
+            ))
+            self.assertIsNotNone(status_guard._detect_command_external_mutation(
+                script + ' "$(echo pwned)"', base, roots, resolved, True,
+            ))
+            self.assertIsNotNone(status_guard._detect_command_external_mutation(
+                "echo start; " + script, base, roots, resolved, True,
+            ))
+
 
 if __name__ == "__main__":
     unittest.main()

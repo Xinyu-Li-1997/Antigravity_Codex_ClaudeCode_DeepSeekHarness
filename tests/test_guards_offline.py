@@ -5391,6 +5391,33 @@ class TestWave2ToolGate(unittest.TestCase):
                 with self.subTest(command=command):
                     self.assertEqual(self.pre("antigravity", "run_command", {"CommandLine": command})[0], expected)
 
+    def test_native_shell_git_log_is_noninteractive_and_installer_syntax_check(self):
+        for client, tool in (("codex", "shell"), ("claude", "Bash")):
+            with self.subTest(client=client, tool=tool):
+                self.assertEqual(self.pre(client, tool, {"command": "git log -1 --stat"})[0], "allow")
+                self.assertEqual(self.pre(client, tool, {"command": "bash -n install.sh"})[0], "allow")
+        self.assertEqual(self.pre("codex", "shell", {"command": "git log -1 --stat", "tty": True})[0], "deny")
+
+    def test_in_project_uninstall_is_allowed_but_global_targets_stay_blocked(self):
+        inside = ("python install.py --uninstall --app all --target-dir inside/agy "
+                  "--codex-home inside/codex --claude-home inside/claude --dsh-home inside/dsh")
+        outside = (f"python install.py --uninstall --app all --target-dir {self.outside}/agy "
+                   f"--codex-home {self.outside}/codex --claude-home {self.outside}/claude "
+                   f"--dsh-home {self.outside}/dsh")
+        self.assertEqual(self.pre("codex", "shell", {"command": inside})[0], "allow")
+        self.assertEqual(self.pre("codex", "shell", {"command": outside})[0], "deny")
+
+    def test_nested_worktree_redirect_uses_repository_root(self):
+        (self.project / ".git").mkdir()
+        (self.project / "logs").mkdir()
+        sub = self.project / "sub"
+        sub.mkdir()
+        target = self.project / "logs" / "run.log"
+        decision, reason = self.pre(
+            "codex", "shell", {"command": f'echo hello > "{target}"'}, cwd=str(sub),
+        )
+        self.assertEqual(decision, "allow", reason)
+
     def test_installer_purge_checks_ccswitch_skills_and_backups(self):
         base = "python install.py --app auto --dsh-home local/dsh --no-zotero"
         with unittest.mock.patch.dict(os.environ, {"CAE_HARNESS_DEPTH": "1"}):

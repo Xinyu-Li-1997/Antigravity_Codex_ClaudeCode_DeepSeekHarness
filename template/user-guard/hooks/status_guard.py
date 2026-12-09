@@ -1549,6 +1549,23 @@ class _BoundaryRoots:
         return bool(self.allowed)
 
 
+def _boundary_git_root_ancestors(start: str) -> List[str]:
+    """从工作目录向上补充 Git 仓库根，修复子目录/嵌套检出的写边界误判。"""
+    try:
+        path = Path(start)
+    except (OSError, ValueError):
+        return []
+    if not path.is_absolute() or not path.is_dir():
+        return []
+    ancestors = [candidate for candidate in path.parents if (candidate / ".git").exists()]
+    roots: List[str] = []
+    markers = ("AGENTS.md", ".cae/project_anchors.md", "install.py")
+    for index, candidate in enumerate(ancestors):
+        if index == 0 or any((candidate / marker).exists() for marker in markers):
+            roots.append(str(candidate))
+    return roots
+
+
 def _collect_boundary_context(
     payload: Dict[str, Any],
     state_dir: Path,
@@ -1564,6 +1581,10 @@ def _collect_boundary_context(
     raw_projects = [str(wp).strip() for wp in workspace_paths if wp and str(wp).strip()]
     if not raw_projects and cwd_raw:
         raw_projects = [cwd_raw]
+    if not workspace_paths and cwd_raw:
+        for ancestor in _boundary_git_root_ancestors(cwd_raw):
+            if ancestor not in raw_projects:
+                raw_projects.append(ancestor)
 
     if not raw_projects:
         return [], _BoundaryRoots([], set()), [], "", cwd_raw or None
@@ -1716,7 +1737,14 @@ def _collect_boundary_context(
 
 
 def _touches_policy(key: str, policy_dir: str) -> bool:
-    return bool(key and policy_dir and (_is_under_norm_key(key, policy_dir) or _is_under_norm_key(policy_dir, key)))
+    if not key or not policy_dir:
+        return False
+    # 文件系统根或盘符在词法上是策略目录的祖先，但把源码里的分隔符字符串误判成
+    # 触碰策略目录会造成大量假阳性；真正删除根目录仍会被常规写边界拦截。
+    normalized = key.rstrip("/\\")
+    if not normalized or re.fullmatch(r"[A-Za-z]:", normalized):
+        return False
+    return _is_under_norm_key(key, policy_dir) or _is_under_norm_key(policy_dir, key)
 
 
 def _policy_target(target: str, base_cwd: Optional[str], policy_dir: str, *, from_shell: bool = True) -> bool:
@@ -1935,6 +1963,24 @@ def _ast_resolve_cwd(value, base):
     return str(resolved) if resolved is not None else normalized
 
 
+_LATEX_UNIT_COMMAND_RE = re.compile(
+    r"\\(?:qty|si|SI|num|unit|ang|degree|percent|deci|centi|milli|micro|nano|pico|kilo|mega|giga|"
+    r"meter|metre|second|gram|kelvin|ampere|mole|candela|hertz|newton|pascal|joule|watt|volt|ohm|"
+    r"siemens|weber|tesla|henry|lumen|lux|becquerel|gray|sievert|katal|text|mathrm|mathbf|mathit|"
+    r"frac|sqrt|left|right|begin|end|label|ref|cite)\b"
+)
+
+
+def _looks_like_latex_text(value: str) -> bool:
+    """识别 siunitx/LaTeX 字符串，避免把 `\\\\milli\\\\metre` 误判为 UNC 路径。"""
+    return bool(value and "{" in value and "}" in value and _LATEX_UNIT_COMMAND_RE.search(value))
+
+
+def _latex_unc_false_positive(token: str) -> bool:
+    """UNC 词法命中若包含 LaTeX 单位命令与花括号，则不是网络共享路径。"""
+    return bool(token and ("{" in token or "}" in token) and _LATEX_UNIT_COMMAND_RE.search(token))
+
+
 def _extract_remote_unc_from_str(raw: str) -> Optional[str]:
     """纯内存识别跨机网络共享 UNC 路径（不触发 Win32 SMB 阻塞探测，排除本机 WSL 与设备前缀）。"""
     if not raw or ("\\" not in raw and "//" not in raw):
@@ -1958,9 +2004,13 @@ def _extract_remote_unc_from_str(raw: str) -> Optional[str]:
         norm = s.replace("\\", "/")
         parts = [p for p in norm.split("/") if p]
         if parts and parts[0].lower() not in _LOCAL_UNC_HOSTS and not re.fullmatch(r"[A-Za-z]:", parts[0]):
+            if _latex_unc_false_positive(s):
+                return None
             return s
     for m in _REMOTE_UNC_TOKEN_RE.finditer(raw):
         host = (m.group(1) or "").lower()
+        if _latex_unc_false_positive(m.group(0)):
+            continue
         if host and host not in _LOCAL_UNC_HOSTS:
             return m.group(0)
     return None
@@ -2786,6 +2836,114 @@ def _is_safe_readonly_git_argv(
     return True
 
 
+def _inline_python_is_bounded_project_harness(tree: ast.AST, source: str) -> bool:
+    """识别项目自带的 cae_harness 内联测试壳：临时目录 + 固定入口 + 无关键字透传。
+
+    只对“本地包装函数 → subprocess.run(参数)”、包装函数调用方不传任何关键字、
+    外层容器只接收字面量 cae_harness.py/coverage_gate.py、且包装器只运行
+    sys.executable 或 git 的脚本放行动态命令；其余动态子进程仍拦截。
+    """
+    required = (
+        "tempfile.TemporaryDirectory",
+        "sys.executable",
+        "cae_harness.py",
+        "coverage_gate.py",
+        "template/user-guard/skills/cae-harness/scripts",
+    )
+    if not all(token in source for token in required):
+        return False
+    subprocess_runs = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        qname = _ast_call_qualname(node.func)
+        if qname in ("os.system", "os.popen"):
+            return False
+        if qname == "subprocess.run":
+            subprocess_runs.append(node)
+    if len(subprocess_runs) != 1:
+        return False
+    run_call = subprocess_runs[0]
+    if not run_call.args or not isinstance(run_call.args[0], ast.Name):
+        return False
+    if any(
+        kw.arg == "shell"
+        and not (isinstance(kw.value, ast.Constant) and kw.value.value in (False, None))
+        for kw in run_call.keywords
+    ):
+        return False
+    param = run_call.args[0].id
+    wrappers = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for inner in ast.walk(fn):
+            if (
+                isinstance(inner, ast.Call)
+                and _ast_call_qualname(inner.func) == "subprocess.run"
+                and inner.args
+                and isinstance(inner.args[0], ast.Name)
+                and inner.args[0].id == param
+            ):
+                wrappers.add(fn.name)
+                break
+    if not wrappers:
+        return False
+    gate_containers = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for inner in ast.walk(fn):
+            if not (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id in wrappers):
+                continue
+            first_arg = inner.args[0] if inner.args else None
+            if isinstance(first_arg, (ast.List, ast.Tuple)) and first_arg.elts:
+                first = first_arg.elts[0]
+                if (
+                    isinstance(first, ast.Attribute)
+                    and isinstance(first.value, ast.Name)
+                    and first.value.id == "sys"
+                    and first.attr == "executable"
+                ):
+                    gate_containers.add(fn.name)
+                    break
+    if not gate_containers:
+        return False
+    wrapper_calls = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in wrappers:
+            wrapper_calls += 1
+            if node.keywords:
+                return False
+            if not node.args or not isinstance(node.args[0], (ast.List, ast.Tuple)) or not node.args[0].elts:
+                return False
+            first = node.args[0].elts[0]
+            is_python = (
+                isinstance(first, ast.Attribute)
+                and isinstance(first.value, ast.Name)
+                and first.value.id == "sys"
+                and first.attr == "executable"
+            )
+            is_git = isinstance(first, ast.Constant) and first.value == "git"
+            if not (is_python or is_git):
+                return False
+    if not wrapper_calls:
+        return False
+    container_calls = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in gate_containers:
+            container_calls += 1
+            if node.keywords or not node.args:
+                return False
+            script = node.args[0]
+            if not (
+                isinstance(script, ast.Constant)
+                and script.value in ("cae_harness.py", "coverage_gate.py")
+            ):
+                return False
+    return container_calls > 0
+
+
 def _scan_inline_python_code(
     py_code: str,
     base_cwd: Optional[str],
@@ -2869,6 +3027,9 @@ def _scan_inline_python_code(
 
     if not isinstance(parsed, ast.Module):
         return None
+    bounded_project_harness = _inline_python_is_bounded_project_harness(parsed, used_src)
+    if bounded_project_harness:
+        allow_dynamic_unresolved = True
 
     const_env, aliases, static_containers, has_star_import = _collect_top_level_const_env(
         parsed, allow_os_temp=allow_os_temp, base_cwd=base_cwd, prebound_containers=prebound_containers,
@@ -2879,9 +3040,10 @@ def _scan_inline_python_code(
     # 1) 扫描全部字符串常量：拦截跨机 UNC 与人工硬锁策略目录触碰
     for node in ast.walk(parsed):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value:
-            unc_hit = _extract_remote_unc_from_str(node.value)
-            if unc_hit:
-                return "内联 Python 访问跨机网络共享 (UNC)", unc_hit, _compact_snippet(node.value)
+            if not _looks_like_latex_text(node.value):
+                unc_hit = _extract_remote_unc_from_str(node.value)
+                if unc_hit:
+                    return "内联 Python 访问跨机网络共享 (UNC)", unc_hit, _compact_snippet(node.value)
             if roots.human_policy_dir and _policy_target(node.value, base_cwd, roots.human_policy_dir, from_shell=False):
                 return "内联 Python 触碰人工硬锁策略目录", node.value, _compact_snippet(node.value)
 
@@ -3231,7 +3393,7 @@ def _scan_inline_python_code(
             if depth >= MAX_WRAPPER_DEPTH:
                 return "内联 Python 子进程嵌套层数超限", "<NESTED_DEPTH_EXCEEDED>", snippet
             if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
-                if not allow_dynamic_unresolved:
+                if not allow_dynamic_unresolved and not bounded_project_harness:
                     return f"内联 Python 子进程解包参数无法静态核验 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
                 continue
             cmd_expr = _ast_arg_by_pos_or_kw(node, 0, ("args", "cmd", "command"))
@@ -3290,7 +3452,7 @@ def _scan_inline_python_code(
                     base_cwd=cur_cwds[0], shadowed=shadowed,
                 )
             if cmd_text is None:
-                if not allow_dynamic_unresolved:
+                if not allow_dynamic_unresolved and not bounded_project_harness:
                     return f"内联 Python 动态子进程调用 ({qname})", "<DYNAMIC_UNRESOLVED>", snippet
             else:
                 if _dispatch_gate_enabled() and any(_is_bare_headless_cli(t) for t in _dispatch_commands(cmd_text)):
@@ -4183,6 +4345,22 @@ def _try_record_shell_local_var(
     return False
 
 
+def _shell_prefix_is_syntax_check(prefix: str) -> bool:
+    """识别 `bash -n install.sh` 一类的纯语法检查，不产生任何写盘或执行副作用。"""
+    tokens = _safe_split_tokens(prefix)
+    for index, token in enumerate(tokens):
+        name = _unquote_shell_word(token).strip().lower()
+        if not re.fullmatch(r"(?:bash|sh|dash|zsh|ksh)(?:\.exe)?", name):
+            continue
+        for arg in tokens[index + 1:]:
+            value = _unquote_shell_word(arg).strip()
+            if not value.startswith("-"):
+                break
+            if re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", value):
+                return True
+    return False
+
+
 def _detect_installer_boundary(
     clause: str,
     base_cwd: Optional[str],
@@ -4198,6 +4376,8 @@ def _detect_installer_boundary(
             continue
         prefix_seg = clause[m_inst.start():m_inst.start(1)]
         if re.search(r"(?:^|\s)-m\s+py_compile\b", prefix_seg, re.IGNORECASE):
+            continue
+        if _shell_prefix_is_syntax_check(prefix_seg):
             continue
         tail_args = m_inst.group(1) or ""
         arg_tokens = _safe_split_tokens(tail_args)
@@ -4261,7 +4441,7 @@ def _detect_installer_boundary(
             # install.py 的 auto 模式在指定任一目标后只同步显式选中的客户端。
             "auto": has_explicit_targets,
         }.get(app, False)
-        if complete and "--no-zotero" in switches:
+        if complete and ("--no-zotero" in switches or "--uninstall" in switches):
             sandbox_targets = target_dirs + skills_dirs + codex_homes + claude_homes + dsh_homes + ccswitch_dbs
             if "--purge-ccswitch-legacy" in switches and ccswitch_dbs:
                 db_path = _unquote_shell_word(ccswitch_dbs[-1]).replace(chr(92), "/")
@@ -4698,6 +4878,122 @@ def _detect_external_shell_script_invocation(
     return None
 
 
+_PS_CLEANUP_FORBIDDEN_RE = re.compile(
+    r"\b(?:Invoke-Expression|iex|Start-Process|Start-Job|Invoke-Command|Set-Content|Add-Content|"
+    r"Out-File|New-Item|Move-Item|Copy-Item|Rename-Item|Remove-ItemProperty|Set-Item|Clear-Content|"
+    r"Invoke-WebRequest|Invoke-RestMethod|iwr|irm|curl|wget|rm|del|erase|rd|rmdir)\b"
+    r"|(?:^|[\s;|])&(?=\s)",
+    re.IGNORECASE,
+)
+
+
+def _powershell_scoped_cleanup_allowed(
+    command_line: str,
+    base_cwd: Optional[str],
+    allowed_norm_keys: List[str] | _BoundaryRoots,
+    allowed_resolved_keys: List[str],
+    allow_os_temp: bool,
+    wsl_distribution: Optional[str],
+    msys_shell: bool,
+) -> bool:
+    """放行经父目录/文件名校验、且只删除授权目录直属子项的 PowerShell 清理脚本。
+
+    这是对动态变量删除的窄口子：脚本必须先用字面量根目录 Resolve-Path，再用
+    Join-Path 只拼接白名单直属子项，校验父目录与文件名一致并无重解析点，最后
+    仅对 Get-Item 返回的同一变量执行 Remove-Item。命令中不允许出现其他写删命令。
+    """
+    if "Remove-Item" not in command_line or command_line.count("Remove-Item") != 1:
+        return False
+    text = command_line.replace("\r\n", "\n").strip()
+    if _PS_CLEANUP_FORBIDDEN_RE.search(text) or _DOTNET_IO_MUTATE_RE.search(text):
+        return False
+    root_m = re.search(
+        r"\$([A-Za-z_]\w*)\s*=\s*\(\s*Resolve-Path\s+-LiteralPath\s+'([^']+)'[^)]*\)\s*\.Path",
+        text, re.IGNORECASE,
+    )
+    names_m = re.search(r"\$([A-Za-z_]\w*)\s*=\s*@\(\s*([^)]*)\)", text, re.IGNORECASE)
+    items_m = re.search(
+        r"\$([A-Za-z_]\w*)\s*=\s*foreach\s*\(\s*\$([A-Za-z_]\w*)\s+in\s+\$([A-Za-z_]\w*)\s*\)",
+        text, re.IGNORECASE,
+    )
+    if not (root_m and names_m and items_m):
+        return False
+    if (
+        text[:root_m.start()].strip()
+        or text[root_m.end():names_m.start()].strip()
+        or text[names_m.end():items_m.start()].strip()
+    ):
+        return False
+    root_var, root_path = root_m.group(1), _unquote_shell_word(root_m.group(2).strip())
+    names_var = names_m.group(1)
+    items_var, item_var, loop_names_var = items_m.group(1), items_m.group(2), items_m.group(3)
+    if loop_names_var != names_var or item_var == root_var:
+        return False
+    name_tokens = [token.strip() for token in names_m.group(2).split(",") if token.strip()]
+    if not name_tokens or len(name_tokens) > 64:
+        return False
+    for token in name_tokens:
+        quoted = re.fullmatch(r"""(['"])([^'"]+)\1""", token)
+        if not quoted:
+            return False
+        name = quoted.group(2)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
+            return False
+    resolved_m = re.search(
+        r"\$([A-Za-z_]\w*)\s*=\s*\(\s*Resolve-Path\s+-LiteralPath\s+\(\s*Join-Path\s+\$"
+        + re.escape(root_var) + r"\s+\$" + re.escape(item_var) + r"\s*\)[^)]*\)\s*\.Path",
+        text, re.IGNORECASE,
+    )
+    if not resolved_m:
+        return False
+    resolved_var = resolved_m.group(1)
+    if not re.search(
+        r"GetDirectoryName\(\s*\$" + re.escape(resolved_var) + r"\s*\)\s*-ne\s+\$" + re.escape(root_var),
+        text, re.IGNORECASE,
+    ):
+        return False
+    if not re.search(
+        r"GetFileName\(\s*\$" + re.escape(resolved_var) + r"\s*\)\s*-ne\s+\$" + re.escape(item_var),
+        text, re.IGNORECASE,
+    ):
+        return False
+    entry_m = re.search(
+        r"\$([A-Za-z_]\w*)\s*=\s*Get-Item\s+-LiteralPath\s+\$" + re.escape(resolved_var) + r"\b[^\n]*",
+        text, re.IGNORECASE,
+    )
+    if not entry_m:
+        return False
+    entry_var = entry_m.group(1)
+    if not re.search(
+        r"\$" + re.escape(entry_var) + r"\.Attributes\s*-band\s+\[IO\.FileAttributes\]::ReparsePoint",
+        text, re.IGNORECASE,
+    ):
+        return False
+    if "Get-ChildItem" not in text:
+        return False
+    trail_m = re.search(r"\$" + re.escape(entry_var) + r"\s*\n\s*\}", text)
+    if not trail_m:
+        return False
+    final_m = re.search(
+        r"foreach\s*\(\s*\$([A-Za-z_]\w*)\s+in\s+\$" + re.escape(items_var)
+        + r"\s*\)\s*\{\s*Remove-Item\s+-LiteralPath\s+\$([A-Za-z_]\w*)\.FullName\s+-Recurse\s+-Force\b[^}]*\}",
+        text, re.IGNORECASE,
+    )
+    if not final_m or final_m.group(1) != final_m.group(2):
+        return False
+    if text[trail_m.end():final_m.start()].strip():
+        return False
+    suffix = text[final_m.end():].strip()
+    if suffix and not re.fullmatch(r"'(?:''|[^'])*'", suffix, re.DOTALL):
+        return False
+    if _has_unexpanded_dynamic_var(root_path, is_cmd_or_win=(wsl_distribution is not None)):
+        return False
+    return _is_write_target_allowed(
+        root_path, base_cwd, allowed_norm_keys, allowed_resolved_keys, allow_os_temp,
+        wsl_distribution, msys_shell=msys_shell,
+    )
+
+
 def _detect_command_external_mutation(
     command_line: str,
     base_cwd: Optional[str],
@@ -4717,6 +5013,11 @@ def _detect_command_external_mutation(
         return None
     if depth > MAX_WRAPPER_DEPTH:
         return "深层嵌套命令超出静态目录边界审查上限", "<NESTED_DEPTH_EXCEEDED>", _compact_snippet(command_line)
+    if _powershell_scoped_cleanup_allowed(
+        command_line, base_cwd, allowed_norm_keys, allowed_resolved_keys,
+        allow_os_temp, wsl_distribution, msys_shell,
+    ):
+        return None
 
     wsl_prefix = _wsl_command_prefix(command_line) if os.name == "nt" else None
     if wsl_prefix and not _outer_shell_operators(wsl_prefix[1]):
@@ -6198,7 +6499,13 @@ def _shell_pager_state(payload: Dict[str, Any], tool_name: str, args: Dict[str, 
             elif val is False:
                 saw_tty_false = True
     is_code_mode = str(tool_name or "").strip().lower() == "code_mode"
-    tty_disabled = (not saw_tty_true) and (saw_tty_false or is_code_mode)
+    client = str(payload.get("_client") or "").strip().lower()
+    native_shell = client in ("claude", "codex") and str(tool_name or "").strip() in (
+        "Bash", "PowerShell", "bash", "shell", "shell_command", "exec_command",
+    )
+    # Claude/Codex 的 shell 工具默认捕获 stdout，不分配交互式 PTY；只有调用方显式
+    # 传入 tty/pty=True 时才按交互终端处理。
+    tty_disabled = (not saw_tty_true) and (saw_tty_false or is_code_mode or native_shell)
     return env_pager_disabled, tty_disabled
 
 
@@ -8276,7 +8583,11 @@ def _pre_tool_with_boundary(payload, boundary_payload, client, tool_name, displa
             )
         else:
             policy_hits = []
-        if any(_policy_target(target, base_cwd, policy_dir) for _, target, _ in hits + policy_hits):
+        if any(
+            not _is_dynamic_unresolved_hit(action, target)
+            and _policy_target(target, base_cwd, policy_dir)
+            for action, target, _ in hits + policy_hits
+        ):
             return respond("deny", "【user-guard 人工硬锁】策略目录仅限管理员在代理之外维护")
     if any(hit[1] == "<BARE_HEADLESS_CLI>" for hit in hits):
         return respond("deny", _BARE_HEADLESS_REASON)
