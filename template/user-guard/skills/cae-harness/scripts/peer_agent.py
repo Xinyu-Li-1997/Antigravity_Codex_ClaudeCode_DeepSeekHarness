@@ -19,6 +19,7 @@ import datetime
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -50,6 +51,37 @@ def canonical_target_name(target: str) -> str:
     if t in ("codex", "claude"):
         return t
     raise ValueError(f"不支持的目标代理端: {target} (有效值: agy, codex, claude, dsh)")
+
+
+def resolve_target_binary(canon: str) -> str:
+    """解析目标客户端真实可执行文件路径（兼容 PATH 未收录的标准用户级安装位置与 Windows .CMD/.EXE）。"""
+    found = shutil.which(canon)
+    if found:
+        return found
+    home = Path.home()
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    candidates_map: Dict[str, Sequence[Path]] = {
+        "agy": (
+            home / ".gemini" / "bin" / ("agy.exe" if os.name == "nt" else "agy"),
+            local_app / "Programs" / "antigravity" / "bin" / "agy.cmd",
+            local_app / "Programs" / "Antigravity" / "bin" / "agy.cmd",
+        ),
+        "codex": (
+            home / ".local" / "share" / "codex-package" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
+            home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
+        ),
+        "claude": (
+            home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
+        ),
+        "dsh": (
+            local_app / "Programs" / "DeepSeek Harness" / "resources" / "runtime" / "cli" / "bin" / "dsh.CMD",
+            home / ".local" / "bin" / ("dsh.cmd" if os.name == "nt" else "dsh"),
+        ),
+    }
+    for cand in candidates_map.get(canon, ()):
+        if cand.is_file():
+            return str(cand)
+    return canon
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -111,6 +143,14 @@ def build_command(
         cmd.append("agy")
         if headed:
             cmd.append("-i")
+            if model:
+                cmd.extend(["--model", model])
+            if effort:
+                cmd.extend(["--effort", effort])
+            if resume:
+                cmd.extend(["--resume", resume])
+            if prompt:
+                cmd.append(prompt)
         else:
             timeout_str = f"{int(timeout)}s" if timeout > 0 else "0s"
             cmd.extend([
@@ -127,6 +167,8 @@ def build_command(
                 cmd.extend(["--mode", "accept-edits"])
             if model:
                 cmd.extend(["--model", model])
+            if effort:
+                cmd.extend(["--effort", effort])
             if resume:
                 cmd.extend(["--resume", resume])
 
@@ -134,6 +176,12 @@ def build_command(
         cmd.append("codex")
         if headed:
             cmd.extend(["-C", str(cwd)])
+            if model:
+                cmd.extend(["-m", model])
+            if effort:
+                cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            if prompt:
+                cmd.append(prompt)
         else:
             cmd.extend(["exec", "--json"])
             cmd.extend(["-s", "read-only" if readonly else "workspace-write"])
@@ -303,55 +351,101 @@ def run_peer_agent(
 
     # 保留真实账号环境变量，严禁注入临时虚假 CODEX_HOME / CLAUDE_CONFIG_DIR / DSH_HOME
     safe_env = os.environ.copy()
+    exec_cmd = list(cmd)
+    if exec_cmd:
+        exec_cmd[0] = resolve_target_binary(canon_target)
+
+    temp_patch_file: Optional[str] = None
+    if canon_target == "dsh" and not headed:
+        if "--patch" in exec_cmd:
+            p_idx = exec_cmd.index("--patch")
+            if p_idx + 1 < len(exec_cmd):
+                raw_patch = exec_cmd[p_idx + 1]
+                if raw_patch.startswith("{"):
+                    try:
+                        p_obj = json.loads(raw_patch)
+                    except ValueError:
+                        p_obj = {}
+                    patch_overlay = [
+                        {
+                            "id": "agent-default-model",
+                            "name": "@deepseek-ai/dsh-agent-default-model",
+                            "config": p_obj,
+                        }
+                    ]
+                    p_fd, temp_patch_file = tempfile.mkstemp(prefix="dsh_peer_", suffix=".json")
+                    with os.fdopen(p_fd, "w", encoding="utf-8") as pf:
+                        json.dump(patch_overlay, pf, ensure_ascii=False)
+                    exec_cmd[p_idx + 1] = temp_patch_file
+        if exec_cmd[-1] != "-":
+            exec_cmd.append("-")
 
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(work_path),
-            env=safe_env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-
-        # 写入提示词并立即发送 EOF (stdin.close)
-        if proc.stdin:
+        if headed:
+            proc = subprocess.Popen(
+                exec_cmd,
+                cwd=str(work_path),
+                env=safe_env,
+            )
+            wait_timeout = timeout if timeout > 0 else None
             try:
-                if prompt:
-                    proc.stdin.write(prompt)
-                    proc.stdin.flush()
-            finally:
-                proc.stdin.close()
+                exit_code = proc.wait(timeout=wait_timeout)
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc.pid)
+                exit_code = 124
+        else:
+            proc = subprocess.Popen(
+                exec_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(work_path),
+                env=safe_env,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
 
-        # 读取标准输出与标准错误
-        def _read_stream(stream: io.TextIOBase, sink: List[str]) -> None:
+            # 写入提示词并立即发送 EOF (stdin.close)；agy stream-json 封装为单行 NDJSON
+            if proc.stdin:
+                try:
+                    if prompt:
+                        stdin_payload = (
+                            json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+                            if canon_target == "agy"
+                            else prompt
+                        )
+                        proc.stdin.write(stdin_payload)
+                        proc.stdin.flush()
+                finally:
+                    proc.stdin.close()
+
+            # 读取标准输出与标准错误
+            def _read_stream(stream: io.TextIOBase, sink: List[str]) -> None:
+                try:
+                    for line in iter(stream.readline, ""):
+                        sink.append(line)
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    with contextlib.suppress(Exception):
+                        stream.close()
+
+            t_out = threading.Thread(target=_read_stream, args=(proc.stdout, stdout_chunks), daemon=True)
+            t_err = threading.Thread(target=_read_stream, args=(proc.stderr, stderr_chunks), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            wait_timeout = timeout if timeout > 0 else None
             try:
-                for line in iter(stream.readline, ""):
-                    sink.append(line)
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
-            except (OSError, ValueError):
-                pass
-            finally:
-                with contextlib.suppress(Exception):
-                    stream.close()
-
-        t_out = threading.Thread(target=_read_stream, args=(proc.stdout, stdout_chunks), daemon=True)
-        t_err = threading.Thread(target=_read_stream, args=(proc.stderr, stderr_chunks), daemon=True)
-        t_out.start()
-        t_err.start()
-
-        wait_timeout = timeout if timeout > 0 else None
-        try:
-            exit_code = proc.wait(timeout=wait_timeout)
-        except subprocess.TimeoutExpired:
-            terminate_process_tree(proc.pid)
-            exit_code = 124
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
+                exit_code = proc.wait(timeout=wait_timeout)
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(proc.pid)
+                exit_code = 124
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
 
     except KeyboardInterrupt:
         if proc and proc.pid:
@@ -359,6 +453,9 @@ def run_peer_agent(
         exit_code = 130
         raise
     finally:
+        if temp_patch_file and os.path.exists(temp_patch_file):
+            with contextlib.suppress(OSError):
+                os.unlink(temp_patch_file)
         if old_sigint is not None:
             signal.signal(signal.SIGINT, old_sigint)
         if old_sigterm is not None:

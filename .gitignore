@@ -17,6 +17,7 @@ htmlcov/
 _gemini_handoff/
 # Subagent run receipts
 subagent_receipts/
+.agents/subagent_receipts/
 
 # Integration evidence & temporary drive sync artifacts
 .integration-evidence/

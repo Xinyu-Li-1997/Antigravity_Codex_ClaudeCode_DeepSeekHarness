@@ -202,15 +202,15 @@ def _load_deny_paths(state_dir: Optional[Path], session_id: str) -> Tuple[List[P
 
 
 def _check_self_lock(cwd_path: Path, state_dir: Optional[Path], deny_read: List[Path]) -> Optional[str]:
-    """自锁防护：检查 deny_read_paths 是否错误包含了当前工作区或状态目录。"""
+    """自锁防护：检查 deny_read_paths 是否错误将整个当前工作区或状态目录本身包含在内。"""
     try:
         c_res = cwd_path.resolve()
         for p in deny_read:
-            if p == c_res or p in c_res.parents or c_res in p.parents:
+            if p == c_res or p in c_res.parents:
                 return f"【user-guard】检测到自锁配置：deny_read_paths 包含了当前工作区 ({p})"
             if state_dir:
                 s_res = state_dir.resolve()
-                if p == s_res or p in s_res.parents or s_res in p.parents:
+                if p == s_res or p in s_res.parents:
                     return f"【user-guard】检测到自锁配置：deny_read_paths 包含了状态目录 ({p})"
     except OSError:
         pass
@@ -269,7 +269,9 @@ def evaluate_tool_invocation(
                     "reason": f"【user-guard】禁止访问显式只读禁区：{raw_p} (匹配 {dr})",
                 }
             # grep_search 等若以禁区的父目录作为 SearchPath 递归检索，一律硬拦截
-            if key_name in ("SearchPath", "search_path", "DirectoryPath", "directory") and dr in cand_res.parents or cand_res in dr.parents:
+            if key_name in ("SearchPath", "search_path", "DirectoryPath", "directory") and (
+                dr in cand_res.parents or cand_res in dr.parents
+            ):
                 return {
                     "decision": "deny",
                     "reason": f"【user-guard】禁止检索覆盖只读禁区的目录：{raw_p} (匹配 {dr})",

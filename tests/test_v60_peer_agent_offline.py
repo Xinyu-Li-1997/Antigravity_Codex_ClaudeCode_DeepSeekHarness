@@ -488,5 +488,69 @@ class TestV60PeerAgentProcessTreeTermination(unittest.TestCase):
             self.assertIn(args[1], (signal.SIGTERM, getattr(signal, 'SIGKILL', 9)))
 
 
+class TestV60PeerAgentRealMachineProtocolHardening(unittest.TestCase):
+    """测试主会话 R6 复核补齐的实机 CLI 协议细节（agy NDJSON + effort、dsh 临时补丁文件、有头模式不关 stdin）。"""
+
+    def setUp(self):
+        self.mod = _load_peer_agent_module()
+
+    def test_agy_ndjson_stdin_and_effort_flag(self):
+        """核验 agy 无头模式传入 --effort，且向 stream-json stdin 发送合法单行 NDJSON 事件。"""
+        captured_popen = []
+
+        def _fake_popen(cmd, *args, **kwargs):
+            proc = MockProcess(cmd, **kwargs)
+            captured_popen.append((cmd, kwargs, proc))
+            return proc
+
+        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'agy', '--effort', 'xhigh', '--prompt', 'Line 1\nLine 2'])
+
+        cmd, _, proc = captured_popen[0]
+        self.assertIn('--effort', cmd)
+        self.assertIn('xhigh', cmd)
+        written = ''.join(x.decode('utf-8') if isinstance(x, bytes) else x for x in proc.stdin_written)
+        parsed = json.loads(written.strip())
+        self.assertEqual(parsed.get('event'), 'user')
+        self.assertEqual(parsed.get('message', {}).get('content'), 'Line 1\nLine 2')
+
+    def test_dsh_patch_writes_temp_file_and_appends_stdin_dash(self):
+        """核验 dsh 传入 --model/--effort 时生成真实临时补丁文件路径（而非裸 JSON 串）并追加 '-' 且退出后清理。"""
+        captured_patch_paths = []
+        patch_existed_during_popen = []
+
+        def _fake_popen(cmd, *args, **kwargs):
+            if '--patch' in cmd:
+                idx = cmd.index('--patch')
+                p_val = cmd[idx + 1]
+                captured_patch_paths.append(p_val)
+                patch_existed_during_popen.append(os.path.isfile(p_val))
+            self.assertEqual(cmd[-1], '-', "dsh 无头模式末尾应附加 '-' 以从 stdin 读取任务")
+            return MockProcess(cmd, **kwargs)
+
+        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'dsh', '--model', 'deepseek-v4', '--effort', 'high', '--prompt', 'Check CFL'])
+
+        self.assertEqual(patch_existed_during_popen, [True], "Popen 启动时临时 --patch 文件必须真实存在")
+        self.assertFalse(os.path.exists(captured_patch_paths[0]), "执行结束后临时 --patch 文件必须清理干净")
+
+    def test_headed_mode_does_not_pipe_or_close_stdin(self):
+        """核验 --headed 有头交互模式不将 stdin 设为 PIPE 立即发 EOF 关死。"""
+        captured_popen = []
+
+        def _fake_popen(cmd, *args, **kwargs):
+            proc = MockProcess(cmd, **kwargs)
+            captured_popen.append((cmd, kwargs, proc))
+            return proc
+
+        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'agy', '--headed', '--prompt', 'Interactive check'])
+
+        cmd, kwargs, proc = captured_popen[0]
+        self.assertIn('-i', cmd)
+        self.assertIsNone(kwargs.get('stdin'), "有头交互模式不应强制挂载 stdin=PIPE 并关闭")
+        self.assertFalse(proc.stdin_closed)
+
+
 if __name__ == '__main__':
     unittest.main()

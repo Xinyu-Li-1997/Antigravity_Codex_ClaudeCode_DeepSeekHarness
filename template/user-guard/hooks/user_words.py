@@ -502,6 +502,83 @@ def extract_claude_user_words(transcript_path: Path) -> List[Dict[str, Any]]:
     return extract_user_words(transcript_path)
 
 
+def extract_main_dialogue_highlights(transcript_path: Path, max_items: int = 5) -> List[str]:
+    """从宿主会话 transcript 提取近期主对话（助手/主控）关键可见结论摘要。"""
+    if not transcript_path.is_file():
+        return []
+    highlights: List[str] = []
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    item = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                txt = ""
+                if item.get("type") in ("PLANNER_RESPONSE", "MODEL_RESPONSE") or item.get("source") == "MODEL":
+                    txt = clean_user_content(item.get("content") or item.get("text"))
+                elif item.get("type") == "response_item" and isinstance(item.get("payload"), dict):
+                    p = item["payload"]
+                    if p.get("role") == "assistant":
+                        txt = clean_user_content(p.get("content") or p.get("text"))
+                elif item.get("role") in ("assistant", "model") or item.get("type") in ("assistant", "model"):
+                    msg = item.get("message")
+                    body = msg.get("content") if isinstance(msg, dict) else (item.get("content") or item.get("text"))
+                    txt = clean_user_content(body)
+                if txt:
+                    outline = extract_assistant_reply_outline(txt, max_chars=120)
+                    if outline and (not highlights or highlights[-1] != outline):
+                        highlights.append(f"- {outline}")
+    except OSError:
+        return []
+    return highlights[-max_items:]
+
+
+def extract_native_subagent_highlights(transcript_path: Path, max_items: int = 5) -> List[str]:
+    """从宿主会话 transcript 提取同端原生子代理（invoke_subagent / Task / 子线程）近期返回摘要。"""
+    if not transcript_path.is_file():
+        return []
+    items_out: List[str] = []
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    item = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                raw_text = clean_user_content(
+                    item.get("content") or item.get("text") or item.get("output")
+                    or (item.get("payload", {}).get("output") if isinstance(item.get("payload"), dict) else "")
+                )
+                if not raw_text:
+                    continue
+                m = re.search(r"\[Message\][^\n]*sender=([A-Za-z0-9_-]+)[^\n]*content=(.+)", raw_text, re.DOTALL)
+                if m and m.group(1) != "system":
+                    sender_id = m.group(1)[:12]
+                    outline = extract_assistant_reply_outline(m.group(2), max_chars=140)
+                    if outline:
+                        items_out.append(f"- [native:{sender_id}] {outline}")
+                    continue
+                tname = str(item.get("tool_name") or item.get("name") or "")
+                if tname in ("Task", "Agent", "spawn_agent"):
+                    outline = extract_assistant_reply_outline(raw_text, max_chars=140)
+                    if outline:
+                        items_out.append(f"- [native:{tname}] {outline}")
+    except OSError:
+        return []
+    return items_out[-max_items:]
+
+
 def codex_hook_session(payload: Dict[str, Any], state_dir: Optional[Path] = None, log_dir: Optional[Path] = None) -> Any:
     """处理 Codex 会话钩子辅助函数。"""
     sid = str(payload.get("session_id") or "")

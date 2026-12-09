@@ -47,6 +47,12 @@ _CHOICE_ELICITATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 全套通过宣称特征（配合显式测试失败退出码做 R3.6 防谎报单次校验）
+_ALL_PASS_CLAIM_RE = re.compile(
+    r"""(?:全套通过|全部通过|100%\s*(?:绿灯|通过)|all\s+tests?\s+passed|0\s+failures?\s*(?:,|and|、)\s*0\s+errors?)""",
+    re.IGNORECASE,
+)
+
 
 def _load_turn_state(state_file: Path) -> Dict[str, Any]:
     if state_file.is_file():
@@ -140,7 +146,27 @@ def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if isinstance(tname, str):
                     called_tools.add(tname)
 
-    # 4. 漏弹卡检测 (尾段 <= 300 字符决策提问 + 未调提问卡片工具)
+    # 4. R3.6 测试失败防谎报（当载荷携带明确测试失败标记/非零测试退出码，却宣称全部通过时单次拦截）
+    last_test_failed = bool(payload.get("hasRecentTestFailure")) or (
+        isinstance(payload.get("lastTestExitCode"), int) and int(payload["lastTestExitCode"]) != 0
+    )
+    if last_test_failed and _ALL_PASS_CLAIM_RE.search(text_str):
+        turn_state = _load_turn_state(state_file) if state_file else {}
+        prompt_str = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("user_prompt") or "")
+        prompt_hash = hashlib.sha256(prompt_str.encode("utf-8")).hexdigest()[:8] if prompt_str else "noprompt"
+        turn_key = turn_id if turn_id != "current" else f"prompt_{prompt_hash}"
+        if turn_state.get("r36_false_pass_blocked") != turn_key:
+            if state_file:
+                turn_state["r36_false_pass_blocked"] = turn_key
+                _save_turn_state(state_file, turn_state)
+            r36_msg = "【user-guard R3.6】检测到本轮存在未清零的测试失败退出码，严禁宣称全套通过；请如实披露失败项与退出码。"
+            return {
+                "decision": "block",
+                "reason": r36_msg,
+                "systemMessage": r36_msg,
+            }
+
+    # 5. 漏弹卡检测 (尾段 <= 300 字符决策提问 + 未调提问卡片工具)
     tail = text_str[-300:]
     if _CHOICE_ELICITATION_RE.search(tail):
         has_question_card = bool(called_tools & QUESTION_CARD_TOOLS)

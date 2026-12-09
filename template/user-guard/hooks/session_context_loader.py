@@ -50,19 +50,23 @@ def _resolve_loader_policy(client: str = "") -> Dict[str, Any]:
 
 
 def _collect_subagent_receipt_summaries(work_dir: Path) -> List[str]:
-    """从 subagent_receipts/ 目录读取有效回执，损坏文件安全容错跳过。"""
-    receipts_dir = work_dir / "subagent_receipts"
-    if not receipts_dir.is_dir():
+    """从 subagent_receipts/ 及 .agents/subagent_receipts/ 读取有效回执，损坏文件安全容错跳过。"""
+    candidate_Files: List[Path] = []
+    for rel in ("subagent_receipts", ".agents/subagent_receipts"):
+        rdir = work_dir / rel
+        if rdir.is_dir():
+            try:
+                candidate_Files.extend(
+                    f for f in rdir.iterdir() if f.is_file() and f.suffix.lower() == ".json"
+                )
+            except OSError:
+                continue
+    if not candidate_Files:
         return []
 
     summaries: List[str] = []
-    # 扫描目录下所有 .json 文件
     try:
-        json_files = sorted(
-            [f for f in receipts_dir.iterdir() if f.is_file() and f.suffix.lower() == ".json"],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
+        json_files = sorted(candidate_Files, key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return []
 
@@ -112,8 +116,10 @@ def build_compaction_system_message(
 
 
 def build_compaction_context(work_dir: Path, payload: Dict[str, Any]) -> str:
-    """构建三源压缩记忆恢复置顶注入内容，总长 <= 8,000 字符。"""
+    """构建三源压缩记忆恢复置顶注入内容（用户对话 + 主对话/锚点 + 同端与跨端子代理），总长 <= 8,000 字符。"""
     sections: List[str] = []
+    tp_raw = payload.get("transcriptPath") or payload.get("transcript_path") or payload.get("transcript")
+    tp_path = Path(str(tp_raw)) if tp_raw else None
 
     # 1. 用户对话源 (~4,000 字符)
     user_words_section = _extract_user_words_section(work_dir, payload, max_chars=BUDGET_USER_WORDS)
@@ -121,14 +127,19 @@ def build_compaction_context(work_dir: Path, payload: Dict[str, Any]) -> str:
 
     # 2. 主对话源与课题锚点 (~1,500 字符)
     anchors_section = user_words.load_project_anchors_block(work_dir)
+    main_highlights = user_words.extract_main_dialogue_highlights(tp_path) if (tp_path and tp_path.is_file()) else []
+    if main_highlights:
+        anchors_section = anchors_section + "\n\n#### 主对话近期进展要点\n" + "\n".join(main_highlights)
     if len(anchors_section) > BUDGET_ANCHORS:
-        anchors_section = anchors_section[:BUDGET_ANCHORS - 20] + "\n... [课题锚点内容已折叠]"
+        anchors_section = anchors_section[:BUDGET_ANCHORS - 20] + "\n... [主对话与锚点已折叠]"
     sections.append(anchors_section)
 
-    # 3. 子代理源 (~2,000 字符)
+    # 3. 子代理源：跨端 peer_agent 原子回执 + 同端原生子代理返回 (~2,000 字符)
     receipt_summaries = _collect_subagent_receipt_summaries(work_dir)
-    if receipt_summaries:
-        receipt_body = "\n".join(receipt_summaries)
+    native_sub_summaries = user_words.extract_native_subagent_highlights(tp_path) if (tp_path and tp_path.is_file()) else []
+    merged_sub = receipt_summaries + [s for s in native_sub_summaries if s not in receipt_summaries]
+    if merged_sub:
+        receipt_body = "\n".join(merged_sub)
         if len(receipt_body) > BUDGET_RECEIPTS:
             receipt_body = receipt_body[:BUDGET_RECEIPTS - 20] + "\n... [部分回执已折叠]"
         receipts_section = f"### 子代理执行摘要\n{receipt_body}"

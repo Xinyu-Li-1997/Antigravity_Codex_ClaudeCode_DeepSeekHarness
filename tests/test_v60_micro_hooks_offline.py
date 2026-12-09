@@ -710,5 +710,75 @@ class TestV60UguardHookDispatch(unittest.TestCase):
                 self.assertIsInstance(res, dict)
 
 
+class TestV60MainSessionAuditHardening(unittest.TestCase):
+    """主会话 R6 复核补齐回归：工作区内子禁区防误报自锁、三源回看含主对话与原生子代理、R3.6 防谎报。"""
+
+    def test_workspace_subdir_deny_read_does_not_false_self_lock(self):
+        """核验将工作区内的敏感子目录设为 deny_read_paths 时不误触发自锁，且兄弟正常文件放行、父目录递归检索拦截。"""
+        sg = _load_hook_module("status_guard")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = base / "project"
+            secret_sub = ws / "secrets"
+            secret_sub.mkdir(parents=True)
+            (secret_sub / "token.txt").write_text("sec", encoding="utf-8")
+            normal_f = ws / "solver.py"
+            normal_f.write_text("x = 1\n", encoding="utf-8")
+            state_dir = base / "state"
+            state_dir.mkdir()
+            sid = "sub-deny-001"
+            (state_dir / f"{sid}_deny_paths.json").write_text(
+                json.dumps({"deny_read_paths": [str(secret_sub)]}), encoding="utf-8"
+            )
+
+            # 1. 读取工作区内其他正常兄弟文件必须放行（绝不能误报自锁或被 SearchPath or 分支误拦）
+            ok_res = sg.evaluate_tool_invocation("read_file", {"Path": str(normal_f)}, cwd=str(ws), session_id=sid, state_dir=state_dir)
+            self.assertEqual(ok_res.get("decision"), "allow", f"正常兄弟文件被误拦: {ok_res}")
+
+            # 2. 直接读取子禁区文件必须硬拦截
+            deny_res = sg.evaluate_tool_invocation("read_file", {"Path": str(secret_sub / "token.txt")}, cwd=str(ws), session_id=sid, state_dir=state_dir)
+            self.assertEqual(deny_res.get("decision"), "deny")
+
+            # 3. 对整个工作区根目录执行递归 SearchPath 检索（会覆盖子禁区）必须拦截
+            grep_res = sg.evaluate_tool_invocation("grep_search", {"SearchPath": str(ws)}, cwd=str(ws), session_id=sid, state_dir=state_dir)
+            self.assertEqual(grep_res.get("decision"), "deny")
+
+    def test_three_source_recall_includes_main_dialogue_and_native_subagent_from_transcript(self):
+        """核验压缩恢复时从 transcript 同时提取用户原话、主对话近期进展要点及同端原生子代理汇报。"""
+        loader = _load_hook_module("session_context_loader")
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            tp = ws / "transcript.jsonl"
+            events = [
+                {"type": "USER_INPUT", "content": "请检查通量守恒性"},
+                {"type": "PLANNER_RESPONSE", "content": "已完成有限体积界面通量核对，离散守恒残差达机器精度。"},
+                {"type": "USER_INPUT", "content": "[Message] sender=subagent99 content=子代理完成网格收敛阶复核，二阶精度达标。"},
+            ]
+            tp.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events), encoding="utf-8")
+            ctx = loader.build_compaction_context(ws, {"source": "compact", "transcriptPath": str(tp)})
+            self.assertIn("请检查通量守恒性", ctx)
+            self.assertIn("主对话近期进展要点", ctx)
+            self.assertIn("离散守恒残差达机器精度", ctx)
+            self.assertIn("native:subagent99", ctx)
+            self.assertLessEqual(len(ctx), 8000)
+
+    def test_r36_false_all_pass_claim_blocked_once(self):
+        """核验携带失败测试退出码却宣称全套通过时，Stop 钩子按 R3.6 单次阻断并防死循环。"""
+        rg = _load_hook_module("reply_repeat_guard")
+        with tempfile.TemporaryDirectory() as st_tmp:
+            payload = {
+                "conversationId": "conv-r36",
+                "turnId": "turn-01",
+                "stateDir": st_tmp,
+                "lastTestExitCode": 1,
+                "latestAssistantText": "单元测试已执行完毕，全套通过，可随时发版。",
+            }
+            first = rg.handle_stop_repeat_guard(payload)
+            self.assertEqual(first.get("decision"), "block")
+            self.assertIn("R3.6", first.get("reason", ""))
+            second = rg.handle_stop_repeat_guard(payload)
+            self.assertEqual(second.get("decision"), "allow")
+
+
 if __name__ == '__main__':
     unittest.main()

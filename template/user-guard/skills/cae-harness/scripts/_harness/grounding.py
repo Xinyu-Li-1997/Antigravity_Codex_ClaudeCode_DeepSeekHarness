@@ -981,6 +981,7 @@ def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_u
                 ascii_toks = [tok.lower() for tok in re.findall(r'[A-Za-z][A-Za-z0-9_.-]{1,}', item)]
                 if any(tok in anchor['words'] or tok in anchor['repo_names'] or tok in baseline_words for tok in ascii_toks):
                     continue
+                # 核验括号内并列物理与工程枚举项（如无阻声波、边界层等）具备源码锚点词干依据
                 stripped_item = re.sub(r'（[^）]*）|\([^)]*\)|`[^`]*`', ' ', item)
                 grams = _extract_cjk_2grams(stripped_item) - _GROUNDING_STOP_CJK2
                 if len(grams) >= 2 and not (grams & anchor['cjk2']) and not (grams & baseline_cjk2):
