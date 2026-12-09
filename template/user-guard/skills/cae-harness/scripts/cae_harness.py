@@ -36,6 +36,10 @@ try:
         audit_doc_grounding,
         cmd_check_grounding,
     )
+    from _harness.upstream_audit import (
+        _collect_upstream_release_sync,
+        audit_svg_geometry,
+    )
 except ImportError:
     # 兼容直接从相对路径加载
     pkg_init = _SCRIPTS_DIR / "_harness" / "__init__.py"
@@ -50,6 +54,9 @@ except ImportError:
         detect_workspace_mode = _cfg.detect_workspace_mode
         audit_doc_grounding = _grd.audit_doc_grounding
         cmd_check_grounding = _grd.cmd_check_grounding
+        import _harness.upstream_audit as _ua
+        _collect_upstream_release_sync = _ua._collect_upstream_release_sync
+        audit_svg_geometry = _ua.audit_svg_geometry
     else:
         raise
 
