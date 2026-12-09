@@ -156,7 +156,7 @@ def _command_digest(text: str) -> str:
 
 def record_prompt_grants(state_dir, payload, grants, trace, now) -> None:
     """登记当前宿主事件。工具调用时再从同一轨迹核对真人来源。"""
-    from .grant_git import git_scope
+    from .grant_git import git_scope, local_tag_object
 
     turn_id = payload.get("turn_id")
     if not isinstance(turn_id, str) or not _SESSION_ID.fullmatch(turn_id) or not math.isfinite(now):
@@ -168,6 +168,8 @@ def record_prompt_grants(state_dir, payload, grants, trace, now) -> None:
     # 宿主可能在 UserPromptSubmit 返回后才落盘本轮消息。
     offset = max(0, trace.stat().st_size - 512 * 1024)
     scope = git_scope(payload.get("cwd")) if any("ref" in grant for grant in grants) else None
+    tag_objects = {ref: local_tag_object(scope, ref) for ref in
+                   {g["ref"] for g in grants if g["kind"] in ("push_tag", "release_create")}}
     with _session_lock(state_dir, session_id):
         entries = _read_grants(path)
         if any(entry.get("turn_id") == turn_id for entry in entries):
@@ -181,6 +183,7 @@ def record_prompt_grants(state_dir, payload, grants, trace, now) -> None:
             entries.append({
                 **grant,
                 **({"scope": scope} if "ref" in grant else {}),
+                **({"bound_tag_object": tag_objects[grant["ref"]]} if tag_objects.get(grant.get("ref")) else {}),
                 "turn_id": turn_id,
                 "trace": str(trace),
                 "trace_offset": offset,
@@ -287,19 +290,40 @@ def check_grants(state_dir, session_id, now, *, action=None, paths=(), trace=Non
                 active = [e for e in matches if _active(e, now) and type(e.get("uses_left")) is int and e["uses_left"] == 1]
                 if not active:
                     return "expired_or_used"
-                verified = [e for e in active if _has_user_record(e, trace)]
+                verified = [e for e in active if (not action.get("grant_turn_id") or e["turn_id"] == action["grant_turn_id"])
+                            and _has_user_record(e, trace)
+                            and (not e.get("bound_tag_object") or e["bound_tag_object"] == action.get("local_tag_object"))]
                 if not verified:
                     return "unavailable"
+                verified = [max(verified, key=lambda entry: entry["issued_at"])]
                 predecessor = {"push_tag": "tag_create", "release_create": "push_tag"}.get(action["kind"])
                 if predecessor:
                     prior_turns = {other["turn_id"] for other in entries if other["kind"] == predecessor
                                    and other.get("ref") == action["ref"] and other.get("scope") == action["scope"]
                                    and other.get("uses_left") == 0}
-                    verified = [e for e in verified if e["turn_id"] in prior_turns]
-                    if not verified:
+                    ordered = [e for e in verified if e["turn_id"] in prior_turns]
+                    if ordered:
+                        verified = ordered
+                    else:
+                        bound = action.get("local_tag_object")
+                        verified = [e for e in verified if bound and e.get("bound_tag_object") == bound]
+                        if not verified:
+                            return "out_of_order"
+                        # 恢复仅使用新一轮真人授权和当时已经存在的同一对象。
+                        # 后续调用在锁外复核实时 Git 状态及该授权之后的生产 CI。
+                        action["resume_after"] = verified[0]["issued_at"]
+                    if any(other.get("consumed_tag_object") not in (None, action.get("local_tag_object"))
+                           for other in all_entries if other.get("ref") == action["ref"]
+                           and other.get("scope") == action["scope"]):
                         return "out_of_order"
+                action["grant_turn_id"] = verified[0]["turn_id"]
                 if consume:
+                    for previous in active:
+                        if previous is not verified[0] and previous["issued_at"] <= verified[0]["issued_at"]:
+                            previous["revoked"] = True
                     verified[0].update(uses_left=0, consumed_at=now, tool_use_id=tool_id)
+                    if action.get("local_tag_object"):
+                        verified[0]["consumed_tag_object"] = action["local_tag_object"]
                     _save_grants(path, all_entries)
             return "granted"
     except (OSError, RuntimeError, ValueError, OverflowError, KeyError, TypeError):

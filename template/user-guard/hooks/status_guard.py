@@ -8077,11 +8077,13 @@ def _codex_grant_coverage(hits, command, context, rescan, tool_name, state_dir, 
     if action is not None:
         if len(hits) == 1 and action["kind"] in _RELEASE_BOUNDARY_HITS.get(hits[0][1], ()):
             if base_cwd and _is_write_target_allowed(base_cwd, None, roots, context[2], False, from_shell=False):
-                from _lib.grant_git import git_scope
+                from _lib.grant_git import git_scope, local_tag_object
 
                 action["scope"] = git_scope(base_cwd)
                 if action["scope"] is None:
                     return "scope_unavailable", None, ()
+                if action["kind"] in ("push_tag", "release_create"):
+                    action["local_tag_object"] = local_tag_object(action["scope"], action["ref"])
                 action["cwd"] = base_cwd
                 return grants.check_grants(state_dir, sid, time.time(), action=action, trace=trace), action, ()
         return "ineligible", None, ()
@@ -8149,7 +8151,8 @@ def _native_boundary_response(hit, display, summary, sid, logs_dir, client, gran
             reason += "缺少对应授权的可信交互主会话记录。"
         elif grant_status == "release_precondition":
             reason += ("发布前提未通过，请核对目标引用、仓库和提交；打标须通过生产 release_gate，"
-                       "推标签须与远端 main 一致，创建 Release 须指定 --repo 和 --verify-tag。授权次数已保留。")
+                       "推标签须与远端 main 一致，创建 Release 须指定 --repo 和 --verify-tag。若网络耗时较长，"
+                       "用 python -I 调用已安装的 release_gate.py check --prepare-hook，传入仓库、标签和当前 --stage。授权次数已保留。")
         else:
             reason += {
                 "missing": "缺少对应授权。",

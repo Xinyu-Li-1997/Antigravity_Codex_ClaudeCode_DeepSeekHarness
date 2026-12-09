@@ -181,6 +181,27 @@ def default_router_port() -> int:
     return 8240 if os.name == "nt" else 8241
 
 
+def _card_endpoint(settings: Path, config: Optional[Path], host: Optional[str], port: Optional[int]):
+    """Resolve the installed router settings once, then apply explicit per-field overrides."""
+    path = config if config is not None else settings.parent / "router" / "router.json"
+    values = {}
+    if config is not None or path.exists():
+        if _bootstrap_has_link_in_chain(path):
+            raise ValueError("router configuration contains a symbolic link")
+        values = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(values, dict):
+            raise ValueError("router configuration must be an object")
+    host = host if host is not None else values.get("listen", "127.0.0.1")
+    port = port if port is not None else values.get("port")
+    if port is None:
+        port = default_router_port()
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("router port must be an integer between 1 and 65535")
+    if not isinstance(host, str) or not host.strip() or not _is_loopback_host(host):
+        raise ValueError("router listen must be a loopback address")
+    return host, port
+
+
 def _deep_merge_profile_local(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
     if _UGUARD_CORE is not None:
         return _UGUARD_CORE.merge_profile_overlay(base, overlay, clamp_safety=True)
@@ -1625,7 +1646,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(description="CC Switch & Claude Code card/prompt management CLI")
     parser.add_argument("--db", default="~/.cc-switch/cc-switch.db", help="Path to cc-switch.db")
-    parser.add_argument("--settings", default="~/.claude/settings.json", help="Path to Claude settings.json")
+    parser.add_argument("--settings", default=None, help="Path to Claude settings.json (defaults to the active Claude config directory)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_status = sub.add_parser("status", parents=[common_opts], help="Inspect CC Switch DB, Claude settings, and prompt status")
@@ -1633,8 +1654,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_status.add_argument("--router-host", default="127.0.0.1")
 
     p_prep = sub.add_parser("prepare-cards", parents=[common_opts], help="Create or update Kimi, DeepSeek, and hybrid router cards")
-    p_prep.add_argument("--port", type=int, default=default_router_port())
-    p_prep.add_argument("--router-host", default="127.0.0.1")
+    p_prep.add_argument("--port", type=int)
+    p_prep.add_argument("--router-host")
+    p_prep.add_argument("--router-config", type=Path, help="Use the same configuration file as router.py --config")
     p_prep.add_argument("--kimi-model", default=None)
     p_prep.add_argument("--deepseek-model", default=None)
     p_prep.add_argument("--max-context", default=None)
@@ -1665,22 +1687,24 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     db_path = Path(args.db).expanduser()
-    settings_path = Path(args.settings).expanduser()
+    claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser()
+    settings_path = Path(args.settings).expanduser() if args.settings else claude_home / "settings.json"
 
     if args.cmd == "status":
         out = inspect_status(db_path, settings_path, router_port=args.check_router_port, router_host=args.router_host)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "prepare-cards":
+        host, port = _card_endpoint(settings_path, args.router_config, args.router_host, args.port)
         out = prepare_cards(
             db_path,
-            port=args.port,
+            port=port,
             kimi_model=args.kimi_model,
             deepseek_model=args.deepseek_model,
             max_context=args.max_context,
             compact_window=args.compact_window,
             dry_run=args.dry_run,
-            router_host=args.router_host,
+            router_host=host,
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0

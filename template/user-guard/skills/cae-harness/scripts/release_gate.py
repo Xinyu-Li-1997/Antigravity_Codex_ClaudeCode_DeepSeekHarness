@@ -6,10 +6,10 @@
 打标签或发布 Release 前强制核验：
 1. 本地 Git 工作树干净且未处于 merge/rebase/cherry-pick 半态；
 2. plugin.json、CHANGELOG.md、CITATION.cff 与（上游仓存在时）路由器脚本四处版本号严格一致且匹配目标标签；
-3. 目标标签在本地与远端（大小写不敏感，剥离 ^{}）均尚未占用；
+3. 创建阶段检查标签未占用，推送和发布阶段核对既有本地与远端标签对象；
 4. 本地 HEAD 提交哈希与远端目标分支 refs/heads/<branch> 精确一致；
 5. 远端 GitHub Actions 在该精确 HEAD SHA 下所有必选跨平台矩阵作业已完成且全部 conclusion == "success"
-   （支持完整分页与按最新 run_attempt 聚合；断网、限流、存在在途或失败作业一律 fail-closed 返回非零）。
+   仅采用同一目标分支 push 工作流的最新运行，按该运行的尝试补齐重跑作业。读取不全或未全绿均返回非零。
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ DEFAULT_REQUIRED_MATRIX_JOBS: Tuple[str, ...] = (
     "Verify (windows-latest, Python 3.13)",
 )
 
-_GIT_HALF_STATE_MARKERS = ("MERGE_HEAD", "REBASE_HEAD", "REBASE-APPLY", "REBASE-MERGE", "CHERRY_PICK_HEAD", "BISECT_LOG")
+_GIT_HALF_STATE_MARKERS = ("MERGE_HEAD", "REBASE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD", "BISECT_LOG")
 
 
 def _is_link(path: Path) -> bool:
@@ -92,58 +92,117 @@ def _parse_next_link(link_header: str) -> Optional[str]:
     return None
 
 
-def fetch_github_check_runs(owner: str, repo_name: str, head_sha: str, *, timeout: int = 20) -> List[Dict[str, Any]]:
-    """分页拉取 GitHub 指定 commit SHA 的全部 check-runs；任何网络/HTTP 异常均抛出以触发 fail-closed。"""
+def _github_json(url: str, timeout: int):
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "user-guard-release-gate",
+               "X-GitHub-Api-Version": "2022-11-28"}
     token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "user-guard-release-gate/5.0",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    q_owner = urllib.parse.quote(owner, safe="")
-    q_repo = urllib.parse.quote(repo_name, safe="")
-    q_sha = urllib.parse.quote(head_sha, safe="")
-    url: Optional[str] = f"https://api.github.com/repos/{q_owner}/{q_repo}/commits/{q_sha}/check-runs?per_page=100"
-    all_runs: List[Dict[str, Any]] = []
-    pages = 0
-    while url and pages < 20:
-        pages += 1
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            doc = json.loads(body)
-            runs = doc.get("check_runs") if isinstance(doc, dict) else None
-            if not isinstance(runs, list):
-                raise ValueError("GitHub check-runs API 响应缺少 check_runs 列表")
-            all_runs.extend(r for r in runs if isinstance(r, dict))
-            url = _parse_next_link(resp.headers.get("Link") or "")
-    return all_runs
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+        return json.load(resp), _parse_next_link(resp.headers.get("Link") or "")
 
 
-def _aggregate_latest_check_runs(check_runs: Sequence[Dict[str, Any]], expected_sha: str) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
-    """按作业名聚合最新一次尝试（优先更高 run_attempt / 更新 id），并校验 head_sha 一致性。"""
-    latest: Dict[str, Tuple[Tuple[int, str, int], Dict[str, Any]]] = {}
-    sha_mismatches: List[str] = []
-    for run in check_runs:
-        name = str(run.get("name") or "").strip()
-        if not name:
+def _github_pages(url: str, key: str, *, timeout: int):
+    rows = []
+    endpoint = urllib.parse.urlsplit(url)
+    seen = set()
+    expected_count = None
+    while url:
+        page = urllib.parse.urlsplit(url)
+        if (url in seen or len(seen) >= 20 or page.scheme != "https" or page.netloc != "api.github.com"
+                or page.path != endpoint.path):
+            raise ValueError("GitHub API 分页不完整或端点改变")
+        seen.add(url)
+        doc, url = _github_json(url, timeout)
+        items = doc.get(key) if isinstance(doc, dict) else None
+        count = doc.get("total_count") if isinstance(doc, dict) else None
+        if not isinstance(items, list) or not all(isinstance(x, dict) for x in items) or type(count) is not int:
+            raise ValueError(f"无效的 GitHub {key} 分页数据")
+        if expected_count is not None and expected_count != count:
+            raise ValueError(f"读取 {key} 时记录数发生变化")
+        expected_count = count
+        rows.extend(items)
+    if len(rows) != expected_count:
+        raise ValueError(f"GitHub {key} 未读完所有记录")
+    return rows
+
+
+def _aggregate_latest_check_runs(check_runs, expected_sha):
+    """仅在同一工作流运行内按作业名取最新尝试，兼容旧离线夹具。"""
+    latest = {}
+    mismatches = []
+    run_id = max((int(row.get("run_id") or 0) for row in check_runs), default=0)
+    for row in check_runs:
+        if int(row.get("run_id") or 0) != run_id:
             continue
-        r_sha = str(run.get("head_sha") or "").strip().lower()
-        if r_sha and expected_sha and r_sha != expected_sha.lower():
-            sha_mismatches.append(f"{name}:{r_sha[:12]}")
+        name = str(row.get("name") or "").strip()
+        if not name or row.get("head_sha") != expected_sha:
+            mismatches.append(name or "<unnamed>")
             continue
-        details_url = str(run.get("details_url") or run.get("html_url") or "")
-        m_att = re.search(r"/attempts/(\d+)", details_url)
-        attempt = int(m_att.group(1)) if m_att else int(run.get("run_attempt") or 1)
-        started = str(run.get("started_at") or run.get("completed_at") or "")
-        rid = int(run.get("id") or 0)
-        rank = (attempt, started, rid)
-        prev = latest.get(name)
-        if prev is None or rank >= prev[0]:
-            latest[name] = (rank, run)
-    return {k: v[1] for k, v in latest.items()}, sha_mismatches
+        rank = (int(row.get("run_attempt") or 1), int(row.get("id") or 0))
+        if name not in latest or rank > latest[name][0]:
+            latest[name] = (rank, row)
+    return {name: item[1] for name, item in latest.items()}, mismatches
+
+
+class WorkflowGateError(ValueError):
+    def __init__(self, category: str, message: str):
+        super().__init__(message)
+        self.category = category
+
+
+def fetch_workflow_jobs(owner: str, repo_name: str, head_sha: str, branch: str, workflow: str, *, timeout: int = 20):
+    """核验指定仓库、工作流、分支和 SHA 的最新 push 运行，并读取该运行内的完整作业集。"""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow):
+        raise ValueError("workflow 必须是 .github/workflows 下的工作流文件名")
+    slug = f"{owner}/{repo_name}"
+    api = "https://api.github.com/repos/" + "/".join(urllib.parse.quote(x, safe="") for x in (owner, repo_name))
+    query = urllib.parse.urlencode({"branch": branch, "head_sha": head_sha, "event": "push", "per_page": 100})
+    url = f"{api}/actions/workflows/{workflow}/runs?{query}"
+    path = f".github/workflows/{workflow}"
+
+    def identity(row):
+        if (not isinstance(row, dict) or row.get("head_sha") != head_sha or row.get("head_branch") != branch
+                or row.get("event") != "push" or row.get("path") != path
+                or not isinstance(row.get("repository"), dict)
+                or str(row["repository"].get("full_name", "")).casefold() != slug.casefold()
+                or any(type(row.get(k)) is not int or row[k] < 1
+                       for k in ("id", "workflow_id", "run_number", "run_attempt"))):
+            raise ValueError("GitHub Actions 运行与仓库、工作流、分支或提交不一致")
+        return row["run_number"], row["id"], row["run_attempt"], row["workflow_id"]
+
+    def newest_run():
+        runs = _github_pages(url, "workflow_runs", timeout=timeout)
+        if not runs:
+            raise WorkflowGateError("no_ci_runs_found", "找不到该工作流在目标分支和 SHA 的 push 运行")
+        run = max(runs, key=identity)
+        if run.get("status") != "completed":
+            raise WorkflowGateError("ci_job_pending", f"工作流 {run['id']} 尚未完成，状态 {run.get('status')}")
+        if run.get("conclusion") != "success":
+            raise WorkflowGateError("ci_job_not_green", f"工作流 {run['id']} 已完成，结论 {run.get('conclusion')}")
+        return run
+
+    run = newest_run()
+    rid, attempt = run["id"], run["run_attempt"]
+    if attempt > 20:
+        raise ValueError("重跑次数超出完整历史读取上限")
+    latest = {}
+    for att in range(attempt, 0, -1):
+        jobs = _github_pages(f"{api}/actions/runs/{rid}/attempts/{att}/jobs?per_page=100", "jobs", timeout=timeout)
+        if not jobs and att == attempt:
+            raise ValueError("缺少最新尝试的作业记录")
+        names = set()
+        for row in jobs:
+            name = row.get("name")
+            if (row.get("run_id") != rid or row.get("head_sha") != head_sha
+                    or row.get("run_attempt", att) != att or not isinstance(name, str)
+                    or not name.strip() or name in names):
+                raise ValueError("作业不属于选定运行或同一尝试内作业名称不唯一")
+            names.add(name)
+            latest.setdefault(name, {**row, "run_attempt": att})
+    if identity(newest_run()) != identity(run):
+        raise ValueError("读取作业期间工作流运行发生变化")
+    return {"run_id": rid, "run_attempt": attempt, "workflow_id": run["workflow_id"], "path": path}, list(latest.values())
 
 
 def _check_upstream_version_anchors(repo: Path, expected_version: str) -> List[Dict[str, str]]:
@@ -205,6 +264,8 @@ def evaluate_release_gate(
     branch: str = "main",
     required_jobs: Optional[Sequence[str]] = None,
     api_json_file: str = "",
+    stage: str = "tag_create",
+    workflow: str = "ci.yml",
 ) -> Dict[str, Any]:
     """执行确定性发版门禁全项检查。"""
     violations: List[Dict[str, str]] = []
@@ -222,6 +283,8 @@ def evaluate_release_gate(
         raise ValueError(f"目标标签格式必须为 VX.Y.Z（当前: {clean_tag!r}）")
     expected_version = m_tag.group(1)
     is_upstream = (repo / "install.py").is_file() and (repo / "template" / "user-guard" / "plugin.json").is_file()
+    if stage not in ("tag_create", "push_tag", "release_create") or (is_upstream and workflow != "ci.yml"):
+        raise ValueError("发布阶段或上游可信 CI 工作流无效")
     if is_upstream and not clean_tag.startswith("V"):
         fail("tag_prefix_case", clean_tag, "本仓库历史发版标签统一使用大写前缀 'V'（如 V5.0.0）")
 
@@ -255,10 +318,23 @@ def evaluate_release_gate(
         head_sha = ""
 
     rc_ltags, ltags_out, _ = _run_git(repo, ["tag", "-l"])
-    if rc_ltags == 0 and ltags_out:
-        for existing_lt in ltags_out.splitlines():
-            if existing_lt.strip().casefold() == clean_tag.casefold():
-                fail("local_tag_exists", existing_lt.strip(), "目标标签在本地已存在（严禁移动或重打已发标签）")
+    local_tag_object = None
+    local_tags = [t for t in ltags_out.splitlines() if t.casefold() == clean_tag.casefold()]
+    if rc_ltags:
+        fail("local_tags_unavailable", clean_tag, "无法核对本地标签")
+    elif stage == "tag_create":
+        if local_tags:
+            fail("local_tag_exists", clean_tag, "目标标签在本地已存在（严禁移动或重打已发标签）")
+    elif local_tags != [clean_tag]:
+        fail("local_tag_mismatch", clean_tag, "缺少精确匹配的唯一标签")
+    else:
+        ref = "refs/tags/" + clean_tag
+        rc_obj, obj, _ = _run_git(repo, ["rev-parse", "--verify", ref])
+        rc_commit, commit, _ = _run_git(repo, ["rev-parse", "--verify", ref + "^{commit}"])
+        if rc_obj or rc_commit or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", obj) or commit != head_sha:
+            fail("local_tag_mismatch", clean_tag, "本地标签对象没有指向批准提交")
+        else:
+            local_tag_object = obj
 
     # 4. 远端分支精确对齐与远端标签查重
     fixture_mode = False
@@ -273,6 +349,7 @@ def evaluate_release_gate(
             fixture_mode = True
 
     remote_branch_sha = ""
+    remote_tag_object = None
     if not fixture_mode or os.environ.get("RELEASE_GATE_SKIP_REMOTE_GIT") != "1":
         try:
             rc_rem, rem_out, rem_err = _run_git(repo, ["ls-remote", "--refs", remote], timeout=25)
@@ -294,7 +371,11 @@ def evaluate_release_gate(
                     if rtag.endswith("^{}"):
                         rtag = rtag[:-3]
                     if rtag.casefold() == clean_tag.casefold():
-                        fail("remote_tag_exists", rtag, "目标标签在远端仓库已存在（严禁移动或覆盖远端标签）")
+                        if stage != "release_create" or rtag != clean_tag or remote_tag_object is not None:
+                            fail("remote_tag_exists", rtag, "远端已有标签或存在大小写冲突")
+                        remote_tag_object = sha_tok
+            if stage == "release_create" and (not remote_tag_object or remote_tag_object != local_tag_object):
+                fail("remote_tag_mismatch", clean_tag, "远端标签对象与本地不一致")
             if not remote_branch_sha:
                 fail("remote_branch_missing", f"{remote}/{branch}", f"远端未找到分支 refs/heads/{branch}")
             elif head_sha and remote_branch_sha != head_sha:
@@ -312,6 +393,7 @@ def evaluate_release_gate(
             req_set.append(ej)
 
     check_runs: List[Dict[str, Any]] = []
+    workflow_run: Dict[str, Any] = {}
     ci_checked = False
     if fixture_mode:
         fp = Path(api_json_file).expanduser()
@@ -332,9 +414,13 @@ def evaluate_release_gate(
             fail("unsupported_remote_url", rem_url or remote, "无法从远端 URL 解析 GitHub owner/repo 以核验在线 CI")
         else:
             try:
-                check_runs = fetch_github_check_runs(parsed_gh[0], parsed_gh[1], head_sha)
+                workflow_run, check_runs = fetch_workflow_jobs(parsed_gh[0], parsed_gh[1], head_sha, branch, workflow)
                 ci_checked = True
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            except WorkflowGateError as exc:
+                fail(exc.category, head_sha[:12], str(exc))
+            except ValueError as exc:
+                fail("ci_evidence_invalid", head_sha[:12], f"工作流或作业证据不完整: {exc}")
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 fail("ci_api_unavailable", head_sha[:12], f"在线查询 GitHub Actions check-runs 失败（离线或限流严格拒绝放行）: {exc}")
 
     job_summaries: Dict[str, Dict[str, Any]] = {}
@@ -363,6 +449,10 @@ def evaluate_release_gate(
         "fixture_mode": fixture_mode,
         "repo": str(repo),
         "tag": clean_tag,
+        "stage": stage,
+        "workflow": workflow_run,
+        "local_tag_object": local_tag_object,
+        "remote_tag_object": remote_tag_object,
         "expected_version": expected_version,
         "branch": branch,
         "remote": remote,
@@ -386,9 +476,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_chk.add_argument("--branch", default="main", help="主干发布分支名（默认 main）")
     p_chk.add_argument("--required-job", action="append", dest="required_jobs", default=[], help="附加必选 CI 作业名")
     p_chk.add_argument("--api-json-file", default="", help="仅限测试模式 (RELEASE_GATE_ALLOW_FIXTURE=1) 注入 check-runs JSON")
+    p_chk.add_argument("--workflow", default="ci.yml", help="目标 push 工作流文件名，上游固定 ci.yml")
+    p_chk.add_argument("--stage", choices=("tag_create", "push_tag", "release_create"), default="tag_create")
+    p_chk.add_argument("--prepare-hook", action="store_true", help="用已安装的 Codex 脚本生成短时生产回执（python -I）")
 
     args = parser.parse_args(argv)
     try:
+        if args.prepare_hook:
+            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").absolute()
+            expected = home / "skills/cae-harness/scripts/release_gate.py"
+            hook_lib = home / "hooks/_lib"
+            trusted_modules = [hook_lib / name for name in
+                               ("__init__.py", "grant_git.py", "action_grants.py", "uguard_core.py")]
+            if (not sys.flags.isolated or Path(__file__).absolute() != expected or args.api_json_file
+                    or args.remote != "origin" or args.branch != "main" or args.workflow != "ci.yml"
+                    or any(_is_link(p) for p in (expected, *expected.parents, hook_lib, hook_lib.parent))
+                    or any(_is_link(p) or not p.is_file() for p in trusted_modules)):
+                raise ValueError("--prepare-hook 仅支持已安装的 Codex 生产脚本，以 python -I 针对 origin/main/ci.yml 执行")
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, str(home / "hooks"))
+            from _lib import grant_git
+            scope = grant_git.git_scope(Path(args.repo).absolute())
+            if not scope:
+                raise ValueError("无法绑定仓库、HEAD 与唯一 origin")
         report = evaluate_release_gate(
             Path(args.repo).expanduser(),
             tag=args.tag,
@@ -396,8 +506,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             branch=args.branch,
             required_jobs=args.required_jobs,
             api_json_file=args.api_json_file,
+            workflow=args.workflow, stage=args.stage,
         )
-    except (OSError, ValueError) as exc:
+        if args.prepare_hook and report["ok"]:
+            if grant_git.git_scope(Path(args.repo).absolute()) != scope:
+                raise ValueError("预检期间仓库或远端已改变")
+            grant_git._save_preflight(scope, report)
+    except (OSError, ValueError, subprocess.SubprocessError, ImportError) as exc:
         sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
         return 2
 

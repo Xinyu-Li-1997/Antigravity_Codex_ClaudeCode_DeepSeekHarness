@@ -3251,7 +3251,8 @@ class TestFleetStateWP3A(OfflineSandbox):
         self.assertEqual(result["reason"], "grounding_check_failed")
         self.assertEqual(result["error"], "fixture grounding failure")
         self.assertEqual(self.state_file.read_bytes(), original)
-        with mock.patch.object(fleet_state, "_run_repo_grounding_gate", return_value={"ok": True}):
+        with mock.patch.object(fleet_state, "_run_repo_grounding_gate", return_value={"ok": True}), \
+             mock.patch.object(fleet_state, "_run_repo_axioms_static_gate", return_value={"ok": True}):
             code, result = self.run_state("clear", "--verified", "--readback-done", "--force")
         self.assertEqual(code, 0)
         self.assertTrue(result["readback_verified"])
@@ -5489,7 +5490,8 @@ class TestShard3RouterInstallerFixes(OfflineSandbox):
         rc_wrong, out_wrong = run_fs("clear", "--verified", "--session-id", "other")
         self.assertEqual(rc_wrong, 1)
         self.assertEqual(out_wrong["reason"], "active_pass2_claimed")
-        with mock.patch.object(fleet_state, "_run_repo_grounding_gate", return_value={"ok": True}):
+        with mock.patch.object(fleet_state, "_run_repo_grounding_gate", return_value={"ok": True}), \
+             mock.patch.object(fleet_state, "_run_repo_axioms_static_gate", return_value={"ok": True}):
             rc_ok, out_ok = run_fs("clear", "--verified", "--readback-done", "--session-id", "p2")
         self.assertEqual(rc_ok, 0)
         self.assertTrue(out_ok["readback_verified"])

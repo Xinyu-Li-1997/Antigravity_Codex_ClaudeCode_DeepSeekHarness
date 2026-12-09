@@ -4,11 +4,13 @@
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 from .uguard_core import is_reparse_or_link
 
@@ -92,32 +94,111 @@ def _exact_source(repo, source, ref, head):
     return rc == 0 and target == head
 
 
-def _production_gate(scope, tag):
+_RECEIPT_TTL = 120
+
+
+def local_tag_object(scope, ref):
+    if not scope or not ref.startswith("refs/tags/"):
+        return None
+    try:
+        rc, obj, _ = _git(scope["repo"], "rev-parse", "--verify", "--end-of-options", ref)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+    return obj if not rc and _SHA.fullmatch(obj) else None
+
+
+def _receipt_root():
+    return Path(__file__).resolve().parents[1] / "state" / "release-preflights"
+
+
+def _receipt_path(scope, tag, stage):
+    binding = json.dumps([scope, tag, stage], ensure_ascii=True, sort_keys=True).encode("ascii")
+    return _receipt_root() / (hashlib.sha256(binding).hexdigest() + ".json")
+
+
+def _valid_report(scope, report, tag, stage, obj):
+    if not isinstance(report, dict):
+        return False
+    workflow = report.get("workflow")
+    if (not isinstance(workflow, dict) or workflow.get("path") != ".github/workflows/ci.yml"
+            or not all(type(workflow.get(k)) is int and workflow[k] > 0
+                       for k in ("workflow_id", "run_id", "run_attempt"))):
+        return False
+    if stage == "tag_create":
+        if obj is not None:
+            return False
+    elif stage not in ("push_tag", "release_create") or not isinstance(obj, str) or not _SHA.fullmatch(obj):
+        return False
+    return (report.get("ok") is True and report.get("production_release_ready") is True
+            and report.get("fixture_mode") is False and report.get("stage") == stage
+            and report.get("local_tag_object") == obj
+            and report.get("remote_tag_object") == (obj if stage == "release_create" else None)
+            and report.get("remote") == "origin" and report.get("branch") == "main" and report.get("tag") == tag
+            and report.get("repo") == scope["repo"]
+            and report.get("head_sha") == report.get("remote_branch_sha") == scope["head"])
+
+
+def _save_preflight(scope, report, *, now=None):
+    from .action_grants import _save_grants
+    tag, stage = report["tag"], report["stage"]
+    if not _valid_report(scope, report, tag, stage, report.get("local_tag_object")):
+        raise ValueError("预检回执未通过生产身份、工作流或对象校验")
+    _save_grants(_receipt_path(scope, tag, stage), [
+        {"scope": scope, "created": time.time() if now is None else now, "report": report}
+    ])
+
+
+def _cached_preflight(scope, tag, stage, obj, *, now=None, not_before=0):
+    from .action_grants import _read_grants
+    try:
+        rows = _read_grants(_receipt_path(scope, tag, stage))
+        if len(rows) != 1 or rows[0].get("scope") != scope:
+            return False
+        formed = rows[0]["created"]
+        age = (time.time() if now is None else now) - formed
+        return (math.isfinite(formed) and not_before <= formed and 0 <= age < _RECEIPT_TTL
+                and _valid_report(scope, rows[0]["report"], tag, stage, obj))
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return False
+
+
+def _production_gate(scope, tag, stage="tag_create", obj=None, not_before=0):
     # 从当前安装的钩子定位配套技能，绝不在用户课题目录搜索同名脚本。
     package = Path(__file__).resolve().parents[2]
     script = package / "skills" / "cae-harness" / "scripts" / "release_gate.py"
     if not script.is_file() or any(is_reparse_or_link(p) for p in (script, *script.parents)):
         return False
+    if _cached_preflight(scope, tag, stage, obj, not_before=not_before):
+        repo = scope["repo"]
+        if (_git(repo, "symbolic-ref", "--short", "-q", "HEAD")[:2] != (0, "main")
+                or _git(repo, "status", "--porcelain=v1", "-uall")[:2] != (0, "")):
+            return False
+        if any((Path(scope["git_dir"]) / marker).exists() for marker in
+               ("MERGE_HEAD", "REBASE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD", "BISECT_LOG")):
+            return False
+        if stage == "tag_create":
+            if _git(repo, "tag", "-l", "--ignore-case", tag)[:2] != (0, ""):
+                return False
+            rc, refs, _ = _git(repo, "ls-remote", "--refs", "origin", "refs/heads/main", "refs/tags/*", timeout=5)
+            return rc == 0 and (scope["head"] + "\trefs/heads/main") in refs.splitlines() and not any(
+                line.partition("\t")[2].casefold() == ("refs/tags/" + tag).casefold() for line in refs.splitlines())
+        return True
     proc = subprocess.run(
         [sys.executable, "-I", "-B", "-X", "utf8", str(script), "check", "--repo", scope["repo"],
-         "--remote", "origin", "--branch", "main", "--tag", tag],
+         "--remote", "origin", "--branch", "main", "--tag", tag, "--stage", stage],
         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=7,
         cwd=package, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
     )
     if proc.returncode != 0:
         return False
     report = json.loads(proc.stdout)
-    return (isinstance(report, dict) and report.get("ok") is True
-            and report.get("production_release_ready") is True and report.get("fixture_mode") is False
-            and report.get("remote") == "origin" and report.get("branch") == "main" and report.get("tag") == tag
-            and report.get("repo") == scope["repo"]
-            and report.get("head_sha") == report.get("remote_branch_sha") == scope["head"])
+    return _valid_report(scope, report, tag, stage, obj)
 
 
-def _remote_tag_ready(scope, ref, *, published):
+def _remote_tag_ready(scope, ref, *, published, expected_object=None):
     repo = scope["repo"]
     rc, local_object, _ = _git(repo, "rev-parse", "--verify", "--end-of-options", ref)
-    if rc or not _SHA.fullmatch(local_object):
+    if rc or not _SHA.fullmatch(local_object) or (expected_object and local_object != expected_object):
         return False
     rc, local_commit, _ = _git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
     if rc or local_commit != scope["head"]:
@@ -186,11 +267,18 @@ def release_precondition(scope, action):
             return False
         if kind == "tag_create":
             return _production_gate(scope, ref.removeprefix("refs/tags/"))
+        obj = local_tag_object(scope, ref)
+        if action.get("local_tag_object") and action["local_tag_object"] != obj:
+            return False
+        if "resume_after" in action and not _production_gate(
+                scope, ref.removeprefix("refs/tags/"), kind, obj, action["resume_after"]):
+            return False
         if kind == "release_create":
             if not _gh_destination(repo, action["repo_arg"]):
                 return False
             if action.get("notes_file") and not _committed_notes(scope, action["cwd"], action["notes_file"]):
                 return False
-        return kind in {"push_tag", "release_create"} and _remote_tag_ready(scope, ref, published=kind == "release_create")
+        return kind in {"push_tag", "release_create"} and _remote_tag_ready(
+            scope, ref, published=kind == "release_create", expected_object=obj)
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
         return False

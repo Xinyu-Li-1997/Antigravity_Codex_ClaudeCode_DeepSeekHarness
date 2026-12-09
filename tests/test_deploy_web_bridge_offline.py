@@ -195,6 +195,60 @@ class TestWebBridgeDeployment(unittest.TestCase):
                 DEPLOY.deploy(plan, CORE)
         self.assertFalse(any(call.args[0][0] == "taskkill.exe" for call in run.call_args_list))
         popen.assert_not_called()
+        self.assertFalse((self.bridge_home / "bridge-config.json").exists())
+        self.assertFalse((self.bridge_home / "mcp-config.json").exists())
+
+    def test_partial_configuration_write_rolls_back_creation_and_previous_bytes(self):
+        self.installed_files()
+        self.proxy_package()
+        plan = DEPLOY.build_plan(self.args, CORE)
+        bridge = self.bridge_home / "bridge-config.json"
+        proxy = self.bridge_home / "mcp-config.json"
+        previous = b'{ "old_proxy": true }\r\n'
+        proxy.write_bytes(previous)
+        real = CORE.atomic_write_json
+
+        def fail_after_second_write(path, value, **kwargs):
+            real(path, value, **kwargs)
+            if path == proxy:
+                raise OSError("injected post-replace error")
+
+        with mock.patch.object(DEPLOY.subprocess, "run"), mock.patch.object(DEPLOY.subprocess, "Popen") as popen, \
+                mock.patch.object(CORE, "atomic_write_json", side_effect=fail_after_second_write):
+            with self.assertRaisesRegex(OSError, "injected"):
+                DEPLOY.deploy(plan, CORE)
+        self.assertFalse(bridge.exists())
+        self.assertEqual(proxy.read_bytes(), previous)
+        popen.assert_not_called()
+        state = json.loads((self.bridge_home / "service.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "failed")
+        self.assertTrue(state["restored_backups"])
+
+    def test_restore_failure_is_reported_and_recoverable_backup_survives(self):
+        self.installed_files()
+        self.proxy_package()
+        proxy = self.bridge_home / "mcp-config.json"
+        original = b'{"old": true}'
+        proxy.write_bytes(original)
+        plan = DEPLOY.build_plan(self.args, CORE)
+        real = CORE.atomic_write_bytes
+
+        def fail_restore(path, data, **kwargs):
+            if path == proxy and data == original:
+                raise PermissionError("restore unavailable")
+            return real(path, data, **kwargs)
+
+        with mock.patch.object(DEPLOY.subprocess, "run"), \
+                mock.patch.object(DEPLOY.subprocess, "Popen", side_effect=OSError("start unavailable")), \
+                mock.patch.object(CORE, "atomic_write_bytes", side_effect=fail_restore):
+            with self.assertRaisesRegex(OSError, "start unavailable"):
+                DEPLOY.deploy(plan, CORE)
+        state = json.loads((self.bridge_home / "service.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "failed")
+        self.assertFalse(state["restored_backups"])
+        self.assertTrue(any("mcp-config.json" in item for item in state["recovery_errors"]))
+        self.assertEqual(next(self.bridge_home.glob("mcp-config.json.*.bak")).read_bytes(), original)
+        self.assertFalse((self.bridge_home / "bridge-config.json").exists())
 
     def test_npm_failure_prevents_control_files_and_restart(self):
         plan = DEPLOY.build_plan(self.args, CORE)

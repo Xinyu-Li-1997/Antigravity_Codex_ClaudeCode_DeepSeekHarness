@@ -61,6 +61,8 @@ class ReleaseGrantBindingTests(unittest.TestCase):
     def test_production_gate_report_must_match_tag_branch_sha_and_repository(self):
         tag = "V1.2.3"
         report = {"ok": True, "production_release_ready": True, "fixture_mode": False,
+                  "stage": "tag_create", "local_tag_object": None, "remote_tag_object": None,
+                  "workflow": {"run_id": 123, "run_attempt": 1, "workflow_id": 456, "path": ".github/workflows/ci.yml"},
                   "branch": "main", "repo": str(self.repo), "remote": "origin", "tag": tag,
                   "remote_branch_sha": self.scope["head"], "head_sha": self.scope["head"]}
         def result(doc, rc=0):

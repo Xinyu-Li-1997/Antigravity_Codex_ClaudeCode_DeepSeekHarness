@@ -282,6 +282,11 @@ def deploy(plan, core):
         subprocess.run(command, cwd=REPO_ROOT, check=True)
     bridge_home = checked_path(plan["bridge_home"], core)
     bridge_home.mkdir(parents=True, exist_ok=True)
+    with core.advisory_file_lock(checked_path(bridge_home / "deploy.lock", core)):
+        return _replace_proxy(plan, core, bridge_home)
+
+
+def _replace_proxy(plan, core, bridge_home):
     subprocess.run(plan["npm_command"], cwd=bridge_home, check=True)
     proxy_dir = bridge_home / "node_modules" / PROXY_PACKAGE
     package_file = checked_path(proxy_dir / "package.json", core, file=True)
@@ -291,27 +296,6 @@ def deploy(plan, core):
     proxy_entry = checked_path(proxy_dir / "dist/index.js", core, file=True)
     config, proxy = configurations(plan, core)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
-    backups: list[tuple[Path, Path]] = []
-    try:
-        for name, value in (("bridge-config.json", config), ("mcp-config.json", proxy)):
-            path = checked_path(bridge_home / name, core)
-            if path.exists():
-                checked_path(path, core, file=True)
-                bak_path = bridge_home / f"{name}.{stamp}.bak"
-                core.atomic_write_bytes(bak_path, path.read_bytes(), reject_hardlink=True)
-                backups.append((path, bak_path))
-            core.atomic_write_json(path, value, reject_hardlink=True)
-    except Exception:
-        for orig_path, bak_path in reversed(backups):
-            with contextlib.suppress(OSError, ValueError):
-                if bak_path.is_file():
-                    core.atomic_write_bytes(orig_path, bak_path.read_bytes(), reject_hardlink=True)
-        raise
-    old = check_old_listener(listeners(), plan["expected_proxy_pid"], plan["expected_proxy_start"])
-    if old is not None:
-        subprocess.run(["taskkill.exe", "/PID", str(old["pid"]), "/T", "/F"], check=True)
-    if listeners():
-        raise DeploymentError("port 3006 is still occupied after stopping the identified old service")
     logs = bridge_home / "logs"
     stdout_path = logs / f"proxy-{stamp}.stdout.log"
     stderr_path = logs / f"proxy-{stamp}.stderr.log"
@@ -323,9 +307,36 @@ def deploy(plan, core):
                "stdout_log": str(stdout_path), "stderr_log": str(stderr_path),
                "proxy_package": PROXY_PACKAGE, "proxy_version": PROXY_VERSION,
                "session_id": config["session_id"]}
-    core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
     process = None
+    touched = []
+    stage = "prepare_configuration"
+    old_stopped = False
     try:
+        changes = []
+        for name, value in (("bridge-config.json", config), ("mcp-config.json", proxy)):
+            path = checked_path(bridge_home / name, core)
+            original = None
+            if path.exists():
+                original = checked_path(path, core, file=True).read_bytes()
+                core.atomic_write_bytes(bridge_home / f"{name}.{stamp}.bak", original, reject_hardlink=True)
+            changes.append((path, original, value))
+        stage = "check_old_listener"
+        old = check_old_listener(listeners(), plan["expected_proxy_pid"], plan["expected_proxy_start"])
+        if old is not None:
+            stage = "stop_old_listener"
+            subprocess.run(["taskkill.exe", "/PID", str(old["pid"]), "/T", "/F"], check=True)
+            old_stopped = True
+        if listeners():
+            raise DeploymentError("port 3006 is still occupied after stopping the identified old service")
+        stage = "replace_configuration"
+        for path, original, value in changes:
+            current = checked_path(path, core, file=True).read_bytes() if path.exists() else None
+            if current != original:
+                raise DeploymentError(f"configuration changed during deployment: {path.name}")
+            touched.append((path, original, value))
+            core.atomic_write_json(path, value, reject_hardlink=True)
+        stage = "start_proxy"
+        core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
         checked_path(logs, core)
         logs.mkdir(exist_ok=True)
         with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr:
@@ -334,6 +345,7 @@ def deploy(plan, core):
                                        creationflags=0x08000000)  # CREATE_NO_WINDOW
         service["pid"] = process.pid
         core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
+        stage = "verify_proxy"
         identity = wait_until_ready(process, plan)
         service.update(identity)
         service.update(status="ready", verified_at=datetime.now(timezone.utc).isoformat(),
@@ -357,25 +369,33 @@ def deploy(plan, core):
                         process.wait(timeout=2)
             except (OSError, subprocess.SubprocessError):
                 pass
-        restored_backups = False
-        if backups:
-            restored_all = True
-            for orig_path, bak_path in reversed(backups):
-                try:
-                    if bak_path.is_file():
-                        core.atomic_write_bytes(orig_path, bak_path.read_bytes(), reject_hardlink=True)
-                except (OSError, ValueError):
-                    restored_all = False
-            restored_backups = restored_all
+        recovery_errors = []
+        for path, original, value in reversed(touched):
+            try:
+                current = checked_path(path, core, file=True).read_bytes() if path.exists() else None
+                if current == original:
+                    continue
+                if current is not None and json.loads(current.decode("utf-8")) != value:
+                    raise DeploymentError("configuration was edited after replacement")
+                if original is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    core.atomic_write_bytes(path, original, reject_hardlink=True)
+            except (OSError, ValueError) as recovery_error:
+                recovery_errors.append(f"{path.name}: {recovery_error}")
         service.update(status="failed", error=str(exc),
                        pid=process.pid if process is not None else None,
                        exit_code=process.poll() if process is not None else None,
                        cleanup_attempted=cleanup_attempted,
-                       restored_backups=restored_backups)
+                       failure_stage=stage, old_service_stopped=old_stopped,
+                       restored_backups=not recovery_errors, recovery_errors=recovery_errors)
         service.pop("verified_at", None)
         service.pop("stop_command", None)
-        with contextlib.suppress(OSError, ValueError):
+        try:
             core.atomic_write_json(bridge_home / "service.json", service, reject_hardlink=True)
+        except (OSError, ValueError) as record_error:
+            raise DeploymentError(f"{exc}; could not record failed service state: {record_error}; "
+                                  f"configuration recovery errors: {recovery_errors}") from exc
         raise
     return service
 

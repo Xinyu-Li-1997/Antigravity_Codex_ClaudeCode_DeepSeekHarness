@@ -239,6 +239,9 @@ def _run_repo_grounding_gate(repo_root: Path) -> Dict[str, Any]:
             result = module.audit_doc_grounding(repo_root, repo_root)
         if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
             raise ValueError("grounding gate returned an invalid result")
+        if result["ok"] and (result.get("doc_hygiene") is not True or result.get("finding_count") != 0
+                             or type(result.get("checked_file_count")) is not int or result["checked_file_count"] < 1):
+            raise ValueError("grounding readback lacks verified documents or a hygiene result")
         return result
     except (OSError, ImportError, SyntaxError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -263,6 +266,7 @@ def _run_repo_axioms_static_gate(repo_root: Path) -> Dict[str, Any]:
             ("axiom_kernel_check_lean", [sys.executable, "-B", "-X", "utf8", str(kernel_py), "check-lean"]),
             ("axiom_gate_check_lean", [sys.executable, "-B", "-X", "utf8", str(gate_py), "check-lean", "--profile", "cae"]),
         )
+        passed = []
         for check_name, cmd in checks:
             proc = subprocess.run(
                 cmd,
@@ -282,7 +286,15 @@ def _run_repo_axioms_static_gate(repo_root: Path) -> Dict[str, Any]:
                     "returncode": proc.returncode,
                     "error": detail or f"{check_name} exited with {proc.returncode}",
                 }
-        return {"ok": True}
+            try:
+                receipt = json.loads(proc.stdout)
+            except ValueError:
+                receipt = None
+            if not isinstance(receipt, dict) or receipt.get("ok") is not True or receipt.get("ast_gate_ok") is not True:
+                return {"ok": False, "failed_check": check_name, "returncode": proc.returncode,
+                        "completed_checks": passed, "error": "missing or incomplete axiom check receipt"}
+            passed.append(check_name)
+        return {"ok": True, "completed_checks": passed}
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1089,21 +1101,14 @@ def main(argv: list[str] | None = None) -> int:
                         "findings": grounding.get("findings", []),
                     }, ensure_ascii=False, indent=2))
                     return 2
-                has_full_repo_skills = (
-                    os.path.lexists(repo_root / "template" / "user-guard" / "skills" / "cae-axioms")
-                    or os.path.lexists(repo_root / ".git")
-                )
-                if has_full_repo_skills:
-                    axioms_res = _run_repo_axioms_static_gate(repo_root)
-                    if axioms_res.get("ok") is not True:
-                        print(json.dumps({
-                            "ok": False,
-                            "readback_verified": False,
-                            "reason": "axioms_static_check_failed",
-                            "failed_check": axioms_res.get("failed_check"),
-                            "error": axioms_res.get("error"),
-                        }, ensure_ascii=False, indent=2))
-                        return 2
+                axioms_res = _run_repo_axioms_static_gate(repo_root)
+                if axioms_res.get("ok") is not True:
+                    print(json.dumps({
+                        "ok": False, "readback_verified": False, "reason": "axioms_static_check_failed",
+                        "completed_checks": ["grounding", *axioms_res.get("completed_checks", [])],
+                        "failed_check": axioms_res.get("failed_check"), "error": axioms_res.get("error"),
+                    }, ensure_ascii=False, indent=2))
+                    return 2
             if args.verified:
                 post_meta = _repo_meta(repo_root)
                 if args.readback_done and post_meta != meta:
@@ -1121,6 +1126,8 @@ def main(argv: list[str] | None = None) -> int:
                     "execution_side": _side(),
                     **post_meta,
                 }
+                if args.readback_done:
+                    payload["completed_checks"] = ["grounding", *axioms_res.get("completed_checks", [])]
                 _atomic_write_json(state_file, payload)
             else:
                 state_file.unlink(missing_ok=True)
