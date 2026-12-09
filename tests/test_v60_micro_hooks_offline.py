@@ -412,6 +412,119 @@ class TestV60ReplyRepeatGuardAndStopHook(unittest.TestCase):
             res2 = self.mod.handle_stop_repeat_guard(payload)
             self.assertEqual(res2.get("decision"), "allow", "同一轮次第二次触发 Stop 必须放行，防止死循环！")
 
+    def test_choice_elicitation_single_shot_anti_loop_regenerated_text(self):
+        """核验模型在同一轮次重新生成不同文本时，凭借 turnId 或 prompt_hash 仍能防死循环放行。"""
+        with tempfile.TemporaryDirectory() as tmp_state:
+            state_dir = Path(tmp_state)
+            payload1 = {
+                "conversationId": "test-anti-loop-regen",
+                "turnId": "current",
+                "prompt": "请帮我决定后续步骤",
+                "terminationReason": "model_stop",
+                "latestAssistantText": "请从以下选项中选择：\n1. 方案 A\n2. 方案 B",
+                "calledToolsInTurn": [],
+                "stateDir": str(state_dir),
+            }
+            # 第 1 次：拦截并提示
+            res1 = self.mod.handle_stop_repeat_guard(payload1)
+            self.assertEqual(res1.get("decision"), "block")
+
+            # 第 2 次：模型重新生成了不同字面的文本，但属同一 prompt 轮次
+            payload2 = {
+                "conversationId": "test-anti-loop-regen",
+                "turnId": "current",
+                "prompt": "请帮我决定后续步骤",
+                "terminationReason": "model_stop",
+                "latestAssistantText": "请确认以下选项：\n1. 方案 1\n2. 方案 2",
+                "calledToolsInTurn": [],
+                "stateDir": str(state_dir),
+            }
+            res2 = self.mod.handle_stop_repeat_guard(payload2)
+            self.assertEqual(res2.get("decision"), "allow", "模型重新生成不同文本时，同一 prompt 轮次仍应安全放行防止死循环！")
+
+    def test_state_dir_fallback_without_payload_statedir(self):
+        """核验 payload 缺少 stateDir 且环境变量未设置时，安全回退到默认数据目录并能正常写盘。"""
+        with tempfile.TemporaryDirectory() as tmp_state:
+            state_dir = Path(tmp_state)
+            with mock.patch.object(self.mod.user_words, "resolve_data_dirs", return_value=(state_dir, state_dir)):
+                payload = {
+                    "conversationId": "test-no-statedir-001",
+                    "turnId": "turn_nostatedir",
+                    "terminationReason": "model_stop",
+                    "latestAssistantText": "请确认以下选项：\n1. 方案 A\n2. 方案 B",
+                    "calledToolsInTurn": [],
+                }
+                res1 = self.mod.handle_stop_repeat_guard(payload)
+                self.assertEqual(res1.get("decision"), "block")
+                # 状态文件应写入 fallback state_dir
+                state_file = state_dir / "test-no-statedir-001_turn_state.json"
+                self.assertTrue(state_file.is_file())
+                # 再次调用，能从回退目录中读到状态并放行
+                res2 = self.mod.handle_stop_repeat_guard(payload)
+                self.assertEqual(res2.get("decision"), "allow")
+
+    def test_anti_loop_holds_when_assistant_text_changes(self):
+        """核验当同一回合中模型重试生成了不同措辞文本时，单次防死循环拦截仍然生效放行。"""
+        with tempfile.TemporaryDirectory() as tmp_state:
+            state_dir = Path(tmp_state)
+            conv_id = "test-anti-loop-text-change-001"
+            turn_id = "turn_retry_999"
+
+            # 第一次模型生成：措辞 A
+            payload1 = {
+                "conversationId": conv_id,
+                "turnId": turn_id,
+                "prompt": "请评估网格收敛性",
+                "terminationReason": "model_stop",
+                "latestAssistantText": "第一版回复分析完毕。\n请确认以下选项：\n1. 细化网格\n2. 保持粗网格",
+                "calledToolsInTurn": [],
+                "stateDir": str(state_dir),
+            }
+            res1 = self.mod.handle_stop_repeat_guard(payload1)
+            self.assertEqual(res1.get("decision"), "block")
+
+            # 第二次模型生成：措辞 B（文本完全变化，但属于同一 turn/prompt）
+            payload2 = {
+                "conversationId": conv_id,
+                "turnId": turn_id,
+                "prompt": "请评估网格收敛性",
+                "terminationReason": "model_stop",
+                "latestAssistantText": "经重新核算雅可比行列式，建议调整方案。\n请拍板选择：\n- 方案一\n- 方案二",
+                "calledToolsInTurn": [],
+                "stateDir": str(state_dir),
+            }
+            res2 = self.mod.handle_stop_repeat_guard(payload2)
+            self.assertEqual(res2.get("decision"), "allow", "同轮次即使助手文本变化，亦必须依据 turnId/prompt 触发防死循环放行！")
+
+    def test_state_persistence_without_state_dir_or_env_vars(self):
+        """核验当 payload 无 stateDir 且环境变量未设置时，回退至 resolve_data_dirs 并成功持久化状态。"""
+        with mock.patch.dict(os.environ, {}, clear=True):
+            # 确保环境变量剥离
+            os.environ.pop("PLUGIN_DATA", None)
+            os.environ.pop("USER_GUARD_STATE_DIR", None)
+
+            with tempfile.TemporaryDirectory() as tmp_user_data:
+                fake_data_dir = Path(tmp_user_data) / "fallback_state"
+                fake_data_dir.mkdir(parents=True, exist_ok=True)
+
+                with mock.patch.object(self.mod.user_words, "resolve_data_dirs", return_value=(fake_data_dir, fake_data_dir)):
+                    conv_id = "test-fallback-state-001"
+                    payload = {
+                        "conversationId": conv_id,
+                        "turnId": "turn_fallback_01",
+                        "terminationReason": "model_stop",
+                        "latestAssistantText": "分析完成。\n请选择：\n1. A\n2. B",
+                        "calledToolsInTurn": [],
+                    }
+                    res = self.mod.handle_stop_repeat_guard(payload)
+                    self.assertEqual(res.get("decision"), "block")
+
+                    # 验证回退状态文件已成功落盘
+                    expected_state_file = fake_data_dir / f"{conv_id}_turn_state.json"
+                    self.assertTrue(expected_state_file.is_file(), f"未在回退目录落盘状态文件: {expected_state_file}")
+                    state_data = json.loads(expected_state_file.read_text(encoding="utf-8"))
+                    self.assertIn("missing_card_nudge_shown", state_data)
+
     def test_choice_elicitation_not_triggered_by_mid_text(self):
         """核验提问关键词仅出现在正文中部、尾部 300 字符为正常阐述时，严禁误触发拦截。"""
         mid_text = "在早先的架构评审中，团队曾提出'请确认以下选项'的讨论分支。\n"
@@ -437,6 +550,49 @@ class TestV60ReplyRepeatGuardAndStopHook(unittest.TestCase):
         }
         res = self.mod.handle_stop_repeat_guard(payload)
         self.assertEqual(res.get("decision"), "allow")
+
+
+class TestV60HandoffGateMicrokernel(unittest.TestCase):
+    """测试 handoff_gate.py 微内核的原生交接处理与事件参数提取。"""
+
+    def setUp(self):
+        self.mod = _load_hook_module("handoff_gate")
+
+    def test_native_handoff_pre_tool_use_no_name_error(self):
+        """核验 PreToolUse 事件调用 _handle_native_handoff 时正确提取 ev，不发生 NameError。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            handoff_dir = Path(tmp_dir)
+            payload = {
+                "hook_event_name": "PreToolUse",
+                "session_id": "test_pre_tool_session",
+                "turn_count": 5,
+            }
+            res = self.mod._handle_native_handoff(
+                payload=payload,
+                handoff_dir=handoff_dir,
+                mode="advisory",
+                limit=15,
+                client="claude",
+            )
+            self.assertEqual(res, {})
+
+    def test_native_handoff_session_start_reminder(self):
+        """核验 SessionStart 事件调用时输出交接同步提醒。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            handoff_dir = Path(tmp_dir)
+            payload = {
+                "hookEventName": "SessionStart",
+                "session_id": "test_start_session",
+            }
+            res = self.mod._handle_native_handoff(
+                payload=payload,
+                handoff_dir=handoff_dir,
+                mode="advisory",
+                limit=15,
+                client="codex",
+            )
+            self.assertIn("systemMessage", res)
+            self.assertIn("Codex", res["systemMessage"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -471,6 +627,87 @@ class TestV60HookFileSizeConstraint(unittest.TestCase):
             oversized, [],
             f"以下核心钩子文件超出 45 KB 微内核体积预算：\n" + "\n".join(oversized)
         )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. 端到端 uguard_hook 调度与异常防回归
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestV60UguardHookDispatch(unittest.TestCase):
+    """测试 uguard_hook 单入口分发调度与 _run_native_handoff 零 NameError / 零未定义变量。"""
+
+    def setUp(self):
+        self.mod = _load_hook_module("uguard_hook")
+
+    def test_dispatch_hook_event_claude_and_codex_end_to_end(self):
+        """测试 claude 与 codex 在 PreToolUse / SessionStart / Stop 下的端到端分发无 NameError 异常。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base_p = Path(tmp_dir)
+            state_p = base_p / "hooks" / "state"
+            state_p.mkdir(parents=True, exist_ok=True)
+            log_p = base_p / "hooks" / "logs"
+            log_p.mkdir(parents=True, exist_ok=True)
+
+            clients = ["claude", "codex"]
+            events = ["PreToolUse", "SessionStart", "Stop"]
+
+            for client in clients:
+                for event in events:
+                    with self.subTest(client=client, event=event):
+                        payload: Dict[str, Any] = {
+                            "session_id": f"test-dispatch-{client}-{event}",
+                            "hook_event_name": event,
+                            "_client": client,
+                            "cwd": str(base_p),
+                        }
+                        if event == "PreToolUse":
+                            payload["tool_name"] = "Bash"
+                            payload["tool_input"] = {"command": "git --no-pager status"}
+                        elif event == "SessionStart":
+                            payload["source"] = "startup"
+                        elif event == "Stop":
+                            payload["latestAssistantText"] = "分析完毕，守恒残差收敛正常。"
+                            payload["calledToolsInTurn"] = []
+
+                        # 执行分派，绝不允许抛出 NameError 或未捕获异常
+                        try:
+                            res = self.mod.dispatch_hook_event(
+                                client=client,
+                                event=event,
+                                payload=payload,
+                                state_dir_str=str(state_p),
+                                log_dir_str=str(log_p),
+                            )
+                        except Exception as exc:
+                            self.fail(f"dispatch_hook_event({client}, {event}) 抛出异常: {type(exc).__name__}: {exc}")
+
+                        self.assertIsInstance(res, dict)
+
+    def test_run_native_handoff_no_name_error_for_ev(self):
+        """核验 _run_native_handoff 无论输入何种事件，内部均无 NameError(ev)。"""
+        with tempfile.TemporaryDirectory() as tmp_handoff:
+            handoff_dir = Path(tmp_handoff)
+
+            for ev_name in ["PreToolUse", "SessionStart", "Stop", "PostCompact"]:
+                payload = {
+                    "session_id": "test-handoff-ev-001",
+                    "hook_event_name": ev_name,
+                }
+                try:
+                    res = self.mod._run_native_handoff(
+                        payload,
+                        ev_name,
+                        "claude",
+                        handoff_dir,
+                        cli_mode="advisory",
+                        cli_limit=0,
+                    )
+                except NameError as ne:
+                    self.fail(f"_run_native_handoff 抛出 NameError: {ne}")
+                except Exception as exc:
+                    self.fail(f"_run_native_handoff 抛出未知异常: {type(exc).__name__}: {exc}")
+
+                self.assertIsInstance(res, dict)
 
 
 if __name__ == '__main__':

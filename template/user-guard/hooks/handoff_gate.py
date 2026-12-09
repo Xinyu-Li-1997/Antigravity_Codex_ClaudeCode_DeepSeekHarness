@@ -55,6 +55,7 @@ def _handle_native_handoff(
         return {}
 
     handoff_dir.mkdir(parents=True, exist_ok=True)
+    ev = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
     sid = str(payload.get("session_id") or payload.get("conversationId") or "session")
     if ev in ("SessionStart", "PostCompact"):
         hf = handoff_dir / f"{sid}.json"

@@ -72,8 +72,8 @@ def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
     conv_id = str(payload.get("conversationId") or payload.get("session_id") or "default")
     turn_id = str(payload.get("turnId") or payload.get("turn_id") or payload.get("step_index") or "current")
     state_dir_str = str(payload.get("stateDir") or os.environ.get("PLUGIN_DATA") or os.environ.get("USER_GUARD_STATE_DIR") or "")
-    state_dir = Path(state_dir_str) if state_dir_str else None
-    state_file = (state_dir / f"{conv_id}_turn_state.json") if state_dir else None
+    state_dir = Path(state_dir_str) if state_dir_str else user_words.resolve_data_dirs(HOOKS_DIR)[0]
+    state_file = state_dir / f"{conv_id}_turn_state.json"
 
     # 1. 提取助手可见正文与思考内容
     text = payload.get("latestAssistantText")
@@ -114,7 +114,7 @@ def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     # 2b. 长会话停机要求输出新对话提示词与 GOAL_CANCELLED
-    state_dir_val = state_dir or user_words.resolve_data_dirs(HOOKS_DIR)[0]
+    state_dir_val = state_dir
     gf = state_dir_val / f"{conv_id}_handoff_gate.json"
     if gf.is_file():
         try:
@@ -147,7 +147,9 @@ def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
         if not has_question_card:
             # 检查同一轮次是否已触发过漏弹卡拦截 (单次防死循环)
             turn_state = _load_turn_state(state_file) if state_file else {}
-            turn_key = f"{turn_id}:{hashlib.sha256(text_str.encode('utf-8')).hexdigest()[:8]}"
+            prompt_str = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("user_prompt") or "")
+            prompt_hash = hashlib.sha256(prompt_str.encode("utf-8")).hexdigest()[:8] if prompt_str else "noprompt"
+            turn_key = turn_id if turn_id != "current" else f"prompt_{prompt_hash}"
             if turn_state.get("missing_card_nudge_shown") == turn_key:
                 # 本轮已拦截过 1 次，安全放行防止死循环
                 return {"decision": "allow"}
