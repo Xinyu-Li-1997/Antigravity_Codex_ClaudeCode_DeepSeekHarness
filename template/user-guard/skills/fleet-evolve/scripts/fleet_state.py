@@ -380,7 +380,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "template/user-guard/skills/cae-harness/SKILL.md",
         "template/user-guard/skills/cae-harness/fleet_profile.json",
         "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
-        "template/user-guard/skills/cae-harness/scripts/cloud_handoff_guard.py",
+        "template/user-guard/skills/cae-harness/scripts/peer_agent.py",
         "template/user-guard/skills/cae-harness/scripts/coverage_gate.py",
         "template/user-guard/skills/cae-harness/scripts/release_gate.py",
         "template/user-guard/skills/cae-writing/SKILL.md",
@@ -404,15 +404,13 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         (repo_root / "template" / "user-guard" / "skills" / "cae-axioms" / "references", {".md"}),
         (repo_root / "template" / "codex", {".json"}),
         (repo_root / "template" / "codex" / "agents", {".toml"}),
-        (repo_root / "template" / "claude", {".json"}),
+        (repo_root / "template" / "claude", {".json", ".py"}),
         (repo_root / "template" / "claude" / "agents", {".md"}),
-        (repo_root / "template" / "claude" / "router", {".py", ".json", ".ps1", ".sh"}),
         (repo_root / "docs", {".md"}),
         (repo_root / "docs" / "assets", {".svg", ".png"}),
         (repo_root / "template" / "_shared", {".json", ".md", ".py"}),
         (repo_root / ".github" / "workflows", {".yml", ".yaml"}),
         (repo_root / "tests", {".py"}),
-        (repo_root / "tools" / "cloud-relay", {".py", ".sh", ".txt"}),
     )
     for extra_dir, suffixes in scan_specs:
         _reject_link(extra_dir)
@@ -422,13 +420,6 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
                     _reject_link(sub_f)
                     if sub_f.is_file():
                         core_paths.append(sub_f.relative_to(repo_root).as_posix())
-    cloud_gemini_root = repo_root / "template" / "cloud-gemini"
-    _reject_link(cloud_gemini_root)
-    if cloud_gemini_root.is_dir():
-        for cg_item in _sorted_posix_paths(cloud_gemini_root.rglob("*"), repo_root):
-            _reject_link(cg_item)
-            if cg_item.is_file() and cg_item.suffix in {".md", ".py", ".json", ".txt"}:
-                core_paths.append(cg_item.relative_to(repo_root).as_posix())
     harness_pkg = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "_harness"
     _reject_link(harness_pkg)
     if harness_pkg.is_dir():

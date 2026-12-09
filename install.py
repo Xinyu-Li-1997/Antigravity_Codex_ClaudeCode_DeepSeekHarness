@@ -92,7 +92,7 @@ HOOK_LIB_FILES = (
     "transcript_adapter.py",
     "hook_io.py",
 )
-CODEX_HOOK_LIB_FILES = (*HOOK_LIB_FILES, "action_grants.py", "grant_git.py")
+CODEX_HOOK_LIB_FILES = (*HOOK_LIB_FILES,)
 CLAUDE_RETIRED_SCRIPTS = ("background_status.py", "read_delegation_guard.py", "receipts_stop.py")
 UPSTREAM_ONLY_SKILLS = frozenset({"fleet-evolve"})
 _CLIENT_RULE_BLOCK_RE = re.compile(r"<!--\s*@client:([A-Za-z,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
@@ -1937,10 +1937,10 @@ def _client_asset_sources(client: str, repo_root: Path) -> List[Tuple[Path, str]
     if client == "claude":
         return [
             (template / "rules/AGENTS.md", "CLAUDE.md"),
-            *((source, "agents/" + source.name) for source in sorted((repo_root / "template/claude/agents").glob("readonly-*.md"))),
+            *((source, "agents/" + source.name) for source in sorted((repo_root / "template/claude/agents").glob("*.md"))),
             *((template / "hooks" / name, "hooks/" + name) for name in _claude_hook_script_names()),
             *_hook_lib_manifest(template / "hooks"),
-            (repo_root / "template/claude/router/ccswitch_admin.py", "hooks/ccswitch_admin.py"),
+            (repo_root / "template/claude/ccswitch_admin.py", "hooks/ccswitch_admin.py"),
             *skill_sources,
         ]
     if client == "dsh":
@@ -3423,7 +3423,7 @@ def _validate_codex_assets(
 
 
 def _sync_claude_agents(claude_template_dir: Path, claude_root: Path, dry_run: bool = False) -> None:
-    for source in sorted((claude_template_dir / "agents").glob("readonly-*.md")):
+    for source in sorted((claude_template_dir / "agents").glob("*.md")):
         target = claude_root / "agents" / source.name
         original = _read_optional_bytes(target)
         content = source.read_bytes()
@@ -3755,7 +3755,7 @@ def _sync_cc_router(template_dir: Path, claude_root: Path, dry_run: bool = False
 
 
 def _load_ccswitch_admin(repo_root: Path) -> ModuleType:
-    source = repo_root / "template" / "claude" / "router" / "ccswitch_admin.py"
+    source = repo_root / "template" / "claude" / "ccswitch_admin.py"
     _validate_path(source, directory=False, allow_hardlinks=True)
     module = ModuleType("installer_ccswitch_admin")
     module.__file__ = str(source)
@@ -3774,7 +3774,7 @@ def _validate_claude_assets(repo_root: Path, claude_root: Path, args: argparse.N
             raise ValueError(f"找不到 Claude 只读子代理模板目录 {source_agents}")
         _validate_path(claude_root / "agents", directory=True)
         sources.extend((source, claude_root / "agents" / source.name)
-                       for source in sorted(source_agents.glob("readonly-*.md")))
+                       for source in sorted(source_agents.glob("*.md")))
     if not args.no_claude_hooks:
         hooks_dir = _validate_path(claude_root / "hooks", directory=True)
         _validate_path(hooks_dir / "_lib", directory=True)
@@ -3789,7 +3789,7 @@ def _validate_claude_assets(repo_root: Path, claude_root: Path, args: argparse.N
         _validate_tree_links(hooks_dir / "__pycache__")
         _validate_tree_links(hooks_dir / "_lib" / "__pycache__")
         _validate_tree_links(hooks_dir / "state")
-        sources.append((repo_root / "template/claude/router/ccswitch_admin.py", hooks_dir / "ccswitch_admin.py"))
+        sources.append((repo_root / "template/claude/ccswitch_admin.py", hooks_dir / "ccswitch_admin.py"))
         sources.extend((repo_root / "template/user-guard/hooks" / name, hooks_dir / name)
                        for name in _claude_hook_script_names())
         src_lib_dir = repo_root / "template/user-guard/hooks/_lib"
@@ -3800,9 +3800,6 @@ def _validate_claude_assets(repo_root: Path, claude_root: Path, args: argparse.N
                 for lib_name in HOOK_LIB_FILES
                 if os.path.lexists(src_lib_dir / lib_name)
             )
-    if args.with_cc_router:
-        _validate_tree_links(claude_root / "router")
-        sources.extend(_cc_router_files(repo_root / "template/claude/router", claude_root))
     for source, target in sources:
         _decode_utf8(source, _validate_path(source, directory=False, allow_hardlinks=True).read_bytes())
         _read_optional_bytes(target)
@@ -4911,14 +4908,14 @@ def _audit_claude_client(
     if _read_handoff_policy_file(claude_root / "hooks/state/handoff") is None:
         cl["drift_files"].append("hooks/state/handoff/policy.json")
 
-    router_sources = _cc_router_template_sources(ctx.repo_root / "template/claude/router")
-    router_drift = ctx.check_drift(claude_root / "router", router_sources)
+    router_sources: List[Tuple[Path, str]] = []
+    router_drift: List[str] = []
     cl["router"] = {
-        "installed": (claude_root / "router/router.py").is_file(),
-        "drift_files": router_drift,
-        "config_exists": (claude_root / "router/router.json").is_file(),
+        "installed": False,
+        "drift_files": [],
+        "config_exists": False,
         "static_timeout_override": None,
-        "template_hashes": {relative: hashlib.sha256(source.read_bytes()).hexdigest() for source, relative in router_sources},
+        "template_hashes": {},
     }
     return cl, env, router_drift
 
@@ -5685,8 +5682,8 @@ class ClaudeSyncPlan:
     rules_change: Optional[FileChange]
     sync_agents: bool
     sync_hooks: bool
-    with_cc_router: bool
     settings_plan: CodexHooksPlan
+    with_cc_router: bool = False
 
 
 @dataclass
@@ -5759,13 +5756,11 @@ class ClientSyncAdapter:
             _sync_claude_hooks(plan.template_dir / "hooks", plan.claude_root, plan.settings_plan, dry_run)
             admin_target = plan.claude_root / "hooks/ccswitch_admin.py"
             admin_original = _read_optional_bytes(admin_target)
-            admin_content = (plan.claude_template_dir / "router/ccswitch_admin.py").read_bytes()
+            admin_content = (plan.claude_template_dir / "ccswitch_admin.py").read_bytes()
             if admin_original != admin_content:
                 _apply_file_change(FileChange(admin_target, admin_original, admin_content), dry_run)
         else:
             _apply_file_change(plan.settings_plan.change, dry_run)
-        if plan.with_cc_router:
-            _sync_cc_router(plan.claude_template_dir / "router", plan.claude_root, dry_run)
 
     @staticmethod
     def apply_dsh(plan: DshSyncPlan, *, dry_run: bool) -> None:
@@ -6012,7 +6007,6 @@ def build_install_plan(
                           if not args.no_claude_rules else None),
             sync_agents=not args.no_claude_agents,
             sync_hooks=not args.no_claude_hooks,
-            with_cc_router=bool(args.with_cc_router),
             settings_plan=claude_settings_plan,
         )
 
@@ -6051,7 +6045,7 @@ def build_install_plan(
     )
 
 
-# 九、双环境扩展：精确卸载 (--uninstall)、云端技能单源导出 (--export-cloud-skills) 与交接包核验合入 (--verify-handoff / --apply-handoff)
+# 九、双环境扩展：精确卸载 (--uninstall)
 
 CLOUD_GEMINI_SKILL_NAMES: Tuple[str, ...] = (
     "cae-axioms",
@@ -6345,7 +6339,7 @@ def _uninstall_claude_router_managed_files(claude_root: Path, repo_root: Path, d
         print(f"[-] 已移除空的 Claude 本地路由器目录: {router_dir}")
 
 
-def _uninstall_claude_hooks_and_scripts(claude_root: Path, repo_root: Path, *, with_cc_router: bool, dry_run: bool) -> None:
+def _uninstall_claude_hooks_and_scripts(claude_root: Path, repo_root: Path, *, dry_run: bool, with_cc_router: bool = False) -> None:
     settings_path = claude_root / "settings.json"
     hooks_dir = claude_root / "hooks"
     managed_script_set = set(_claude_hook_script_names()) | set(CLAUDE_RETIRED_SCRIPTS) | {"ccswitch_admin.py"}
@@ -6457,7 +6451,7 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
                         uninstall_ag: bool, uninstall_cx: bool, uninstall_cl: bool, uninstall_dsh: bool) -> Dict[str, Any]:
     template_dir = repo_root / "template" / "user-guard"
     managed_skills = sorted(set(_managed_skill_names(template_dir)) | set(UPSTREAM_ONLY_SKILLS))
-    managed_agent_stems = ("readonly-auditor", "readonly-collaborator", "readonly-reader")
+    managed_agent_stems = ("readonly-auditor", "readonly-collaborator", "readonly-reader", "peer-agy", "peer-codex", "peer-claude", "peer-dsh")
     removed_targets: List[str] = []
 
     if uninstall_ag:
@@ -6548,7 +6542,7 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
                             ag_f.unlink()
                         removed_targets.append(str(ag_f))
             if not args.no_claude_hooks:
-                _uninstall_claude_hooks_and_scripts(cl_root, repo_root, with_cc_router=bool(args.with_cc_router), dry_run=dry_run)
+                _uninstall_claude_hooks_and_scripts(cl_root, repo_root, dry_run=dry_run)
             if not args.no_claude_rules:
                 if _uninstall_global_rules(cl_root / "CLAUDE.md", "Claude", dry_run=dry_run):
                     removed_targets.append(str(cl_root / "CLAUDE.md"))
@@ -6578,450 +6572,6 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
     return {"status": "ok", "dry_run": dry_run, "touched": removed_targets}
 
 
-def export_cloud_skills(repo_root: Path, export_dir: Path, *, dry_run: bool = False) -> Dict[str, Any]:
-    """从 template/user-guard 与 template/cloud-gemini 同源导出五项 Gemini 云端技能（自动封装 .lean.txt 并保护私有 layer3-*.md）。"""
-    src_ug = _validate_path(repo_root / "template" / "user-guard", directory=True)
-    src_cg = _validate_path(repo_root / "template" / "cloud-gemini", directory=True)
-    if not src_cg.is_dir():
-        raise ValueError(f"找不到云端技能覆盖层目录: {src_cg}")
-    dst_root = Path(export_dir).expanduser().absolute()
-    _validate_path(dst_root, directory=True)
-    _assert_not_inside_repo(dst_root, repo_root, "--export-cloud-skills")
-    resolved_dst = dst_root.resolve()
-    home_res = Path.home().resolve()
-    if resolved_dst == home_res or resolved_dst in home_res.parents:
-        raise ValueError(f"--export-cloud-skills 输出目录不能直接指向用户主目录或其上级系统目录: {dst_root}")
-    protected_client_dirs = [home_res / ".gemini", home_res / ".codex", home_res / ".claude", home_res / ".dsh"]
-    for env_key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "DSH_HOME"):
-        env_val = (os.environ.get(env_key) or "").strip()
-        if env_val:
-            protected_client_dirs.append(Path(env_val).expanduser())
-    for client_cfg in protected_client_dirs:
-        cfg_res = client_cfg.resolve()
-        if resolved_dst == cfg_res or cfg_res in resolved_dst.parents or resolved_dst in cfg_res.parents:
-            raise ValueError(f"--export-cloud-skills 输出目录不能直接指向本机客户端配置目录或其上下级目录: {dst_root}")
-
-    plugin_ver = _read_json_object(src_ug / "plugin.json", (src_ug / "plugin.json").read_bytes()).get("version")
-    core_src = src_ug / "hooks" / "_lib" / "uguard_core.py"
-    core_bytes = _validate_path(core_src, directory=False, allow_hardlinks=True).read_bytes()
-
-    file_plan: Dict[str, bytes] = {}
-
-    def stage_file(skill: str, rel_inside: str, data: bytes) -> None:
-        norm = data.replace(b"\r\n", b"\n")
-        file_plan[f"{skill}/{rel_inside}"] = norm
-
-    # 1. cae-axioms
-    retired_axiom_refs = {"layer1-logic-epistemology.md", "layer1_5-math-computation.md", "layer2-domain-audit.md"}
-    ax_src = src_ug / "skills" / "cae-axioms"
-    for ref_f in sorted((ax_src / "references").glob("*.md")):
-        if ref_f.name not in retired_axiom_refs:
-            stage_file("cae-axioms", f"references/{ref_f.name}", ref_f.read_bytes())
-    stage_file("cae-axioms", "scripts/axiom_gate.py", (ax_src / "scripts" / "axiom_gate.py").read_bytes())
-    stage_file("cae-axioms", "scripts/axiom_kernel.py", (ax_src / "scripts" / "axiom_kernel.py").read_bytes())
-    stage_file(
-        "cae-axioms",
-        "scripts/restore_lean_files.py",
-        (src_cg / "cae-axioms" / "scripts" / "restore_lean_files.py").read_bytes(),
-    )
-    lean_manifest: Dict[str, str] = {}
-    for sub_f in sorted((ax_src / "scripts" / "_axiom_lib").iterdir()):
-        if sub_f.is_file() and sub_f.suffix == ".py":
-            stage_file("cae-axioms", f"scripts/_axiom_lib/{sub_f.name}", sub_f.read_bytes())
-        elif sub_f.is_file() and sub_f.suffix == ".lean":
-            raw_l = sub_f.read_bytes().replace(b"\r\n", b"\n")
-            stage_file("cae-axioms", f"scripts/_axiom_lib/{sub_f.name}.txt", raw_l)
-            lean_manifest[f"scripts/_axiom_lib/{sub_f.name}"] = hashlib.sha256(raw_l).hexdigest()
-    stage_file("cae-axioms", "scripts/_axiom_lib/uguard_core.py", core_bytes)
-    for lean_f in sorted((ax_src / "lean").glob("*.lean")):
-        raw_l = lean_f.read_bytes().replace(b"\r\n", b"\n")
-        stage_file("cae-axioms", f"lean/{lean_f.name}.txt", raw_l)
-        lean_manifest[f"lean/{lean_f.name}"] = hashlib.sha256(raw_l).hexdigest()
-    stage_file(
-        "cae-axioms",
-        "lean_sha256_manifest.json",
-        (json.dumps(lean_manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-    )
-    stage_file("cae-axioms", "SKILL.md", (src_cg / "cae-axioms" / "SKILL.md").read_bytes())
-
-    # 2. cae-harness
-    ha_src = src_ug / "skills" / "cae-harness"
-    stage_file("cae-harness", "fleet_profile.json", (ha_src / "fleet_profile.json").read_bytes())
-    for top_py in sorted((ha_src / "scripts").glob("*.py")):
-        stage_file("cae-harness", f"scripts/{top_py.name}", top_py.read_bytes())
-    for sub_py in sorted((ha_src / "scripts" / "_harness").glob("*.py")):
-        stage_file("cae-harness", f"scripts/_harness/{sub_py.name}", sub_py.read_bytes())
-    stage_file("cae-harness", "scripts/_harness/uguard_core.py", core_bytes)
-    for ref_f in sorted((src_cg / "cae-harness" / "references").glob("*.md")):
-        stage_file("cae-harness", f"references/{ref_f.name}", ref_f.read_bytes())
-    stage_file("cae-harness", "SKILL.md", (src_cg / "cae-harness" / "SKILL.md").read_bytes())
-
-    # 3. cae-writing
-    wr_src = src_ug / "skills" / "cae-writing"
-    for ref_f in sorted((wr_src / "references").glob("*.md")):
-        stage_file("cae-writing", f"references/{ref_f.name}", ref_f.read_bytes())
-    stage_file("cae-writing", "SKILL.md", (src_cg / "cae-writing" / "SKILL.md").read_bytes())
-
-    # 4. fleet-evolve
-    fe_src = src_ug / "skills" / "fleet-evolve"
-    stage_file("fleet-evolve", "scripts/fleet_state.py", (fe_src / "scripts" / "fleet_state.py").read_bytes())
-    stage_file("fleet-evolve", "scripts/uguard_core.py", core_bytes)
-    stage_file("fleet-evolve", "SKILL.md", (src_cg / "fleet-evolve" / "SKILL.md").read_bytes())
-
-    # 5. cfd-sciml-research-dossier (sync Layers 0..2 + public Layer 3B, NEVER overwrite private layer3-*.md!)
-    for ref_f in sorted((ax_src / "references").glob("*.md")):
-        if ref_f.name not in retired_axiom_refs:
-            stage_file("cfd-sciml-research-dossier", f"references/{ref_f.name}", ref_f.read_bytes())
-    stage_file(
-        "cfd-sciml-research-dossier",
-        "references/layer3-harness-methodology.md",
-        (src_cg / "cfd-sciml-research-dossier" / "references" / "layer3-harness-methodology.md").read_bytes(),
-    )
-    stage_file(
-        "cfd-sciml-research-dossier",
-        "SKILL.md",
-        (src_cg / "cfd-sciml-research-dossier" / "SKILL.md").read_bytes(),
-    )
-
-    preserved_private: List[str] = []
-    dossier_ref_dst = dst_root / "cfd-sciml-research-dossier" / "references"
-    if not _is_link_or_junction(dossier_ref_dst) and dossier_ref_dst.is_dir():
-        for existing_ref in sorted(dossier_ref_dst.iterdir()):
-            if _is_link_or_junction(existing_ref):
-                raise ValueError(f"导出目录包含非法符号链接或重解析点: {existing_ref}")
-            fname_cf = existing_ref.name.casefold()
-            if existing_ref.is_file() and fname_cf.startswith("layer3-") and fname_cf.endswith(".md") and fname_cf != "layer3-harness-methodology.md":
-                _validate_path(existing_ref, directory=False)
-                preserved_private.append(existing_ref.relative_to(dst_root).as_posix())
-
-    manifest_entries = [
-        {"path": rel, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-        for rel, raw in sorted(file_plan.items())
-    ]
-    export_manifest = {
-        "schema": "cloud_gemini_skills_export_v1",
-        "plugin_version": plugin_ver,
-        "skills": list(CLOUD_GEMINI_SKILL_NAMES),
-        "file_count": len(manifest_entries),
-        "preserved_private_layer3": preserved_private,
-        "files": manifest_entries,
-    }
-
-    if not dry_run:
-        dst_root.mkdir(parents=True, exist_ok=True)
-        for rel, raw in sorted(file_plan.items()):
-            out_fp = _validate_path(dst_root / rel, directory=False)
-            prev = _read_optional_bytes(out_fp)
-            if prev != raw:
-                _atomic_write(FileChange(out_fp, prev, raw))
-            if out_fp.suffix == ".py":
-                with contextlib.suppress(OSError):
-                    out_fp.chmod(0o755)
-        # Clean stale non-private files inside exported skill dirs (never touch preserved_private or .lean restored only when requested)
-        planned_keys_cf = {k.casefold() for k in file_plan} | {k.casefold() for k in preserved_private}
-        for sk in CLOUD_GEMINI_SKILL_NAMES:
-            sk_dir = dst_root / sk
-            if not sk_dir.is_dir():
-                continue
-            _validate_tree_links(sk_dir)
-            for item in sorted(sk_dir.rglob("*"), reverse=True):
-                rel_k = item.relative_to(dst_root).as_posix()
-                if item.is_file() and rel_k.casefold() not in planned_keys_cf:
-                    with contextlib.suppress(OSError):
-                        os.chmod(item, stat.S_IWRITE | stat.S_IREAD)
-                    item.unlink()
-                elif item.is_dir() and not any(item.iterdir()):
-                    item.rmdir()
-        man_fp = _validate_path(dst_root / "EXPORT_MANIFEST.json", directory=False)
-        man_bytes = (json.dumps(export_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        _atomic_write(FileChange(man_fp, _read_optional_bytes(man_fp), man_bytes))
-
-    return {
-        "ok": True,
-        "dry_run": dry_run,
-        "export_dir": str(dst_root),
-        "plugin_version": plugin_ver,
-        "skills": list(CLOUD_GEMINI_SKILL_NAMES),
-        "file_count": len(manifest_entries),
-        "preserved_private_layer3": preserved_private,
-    }
-
-
-def _load_cloud_handoff_guard(repo_root: Path) -> ModuleType:
-    source = repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "cloud_handoff_guard.py"
-    _validate_path(source, directory=False, allow_hardlinks=True)
-    spec = importlib.util.spec_from_file_location("_installer_cloud_handoff_guard", source)
-    if spec is None or spec.loader is None:
-        raise ValueError(f"无法加载 cloud_handoff_guard.py: {source}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    prev_bc = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.dont_write_bytecode = prev_bc
-    return mod
-
-
-def verify_handoff_batch(
-    repo_root: Path,
-    batch_dir: Path,
-    *,
-    installer_root: Optional[Path] = None,
-    require_manifest: bool = True,
-    expected_tree_sha256: str = "",
-) -> Dict[str, Any]:
-    """核验云端 _gemini_handoff/<批次> 目录的字节合规性、外置清单哈希与 Git 基线分叉状态（Fail-Closed）。"""
-    script_repo = installer_root or Path(__file__).resolve().parent
-    target_repo = _validate_path(Path(repo_root).expanduser().absolute(), directory=True)
-    guard_mod = _load_cloud_handoff_guard(script_repo if (script_repo / "template").is_dir() else target_repo)
-    b_path = Path(batch_dir).expanduser().absolute()
-    _validate_path(b_path, directory=True)
-    _, preflight_rep = guard_mod.run_preflight(
-        argparse.Namespace(
-            batch_dir=str(b_path),
-            batch_name="",
-            allow_binary=False,
-            manifest_out="",
-            base_commit="",
-        )
-    )
-
-    manifest_candidates = [
-        b_path.parent / f"{b_path.name}_MANIFEST.json",
-        b_path.parent / "HANDOFF_MANIFEST.json",
-    ]
-    manifest_file = next((p for p in manifest_candidates if os.path.lexists(p)), None)
-    manifest_verified: bool = False
-    manifest_errors: List[str] = []
-    if expected_tree_sha256 and expected_tree_sha256 != preflight_rep.get("batch_tree_sha256"):
-        manifest_errors.append("当前批次内容与出站回执锁定的树摘要不一致")
-    base_commit: Optional[str] = None
-
-    actual_map = {
-        str(row.get("rel_path") or row.get("path")): str(row["sha256"])
-        for row in (preflight_rep.get("files") or [])
-        if isinstance(row, dict) and (row.get("rel_path") or row.get("path")) and "sha256" in row
-    }
-    if not actual_map:
-        manifest_errors.append("交接批次目录为空，无可校验文件")
-    seen_folded_batch: Dict[str, str] = {}
-    for rel_chk in sorted(actual_map):
-        norm_segs = [s for s in rel_chk.replace("\\", "/").split("/") if s]
-        if any(seg.rstrip(". ").casefold() in {".git", "_gemini_handoff"} or "~" in seg for seg in norm_segs):
-            manifest_errors.append(f"交接批次严禁包含保留目录段或短文件名路径: {rel_chk}")
-        folded_key = "/".join(norm_segs).casefold()
-        if folded_key in seen_folded_batch and seen_folded_batch[folded_key] != rel_chk:
-            manifest_errors.append(f"交接批次内部存在大小写冲突路径: {seen_folded_batch[folded_key]} vs {rel_chk}")
-        else:
-            seen_folded_batch[folded_key] = rel_chk
-
-    if manifest_file is None:
-        if require_manifest:
-            manifest_errors.append(
-                f"未找到外置哈希清单 ({b_path.name}_MANIFEST.json 或 HANDOFF_MANIFEST.json)，拒绝无清单盲目合入"
-            )
-        else:
-            manifest_verified = bool(actual_map)
-    elif _is_link_or_junction(manifest_file):
-        manifest_errors.append(f"外置清单为符号链接: {manifest_file}")
-    else:
-        try:
-            mdoc = json.loads(manifest_file.read_text(encoding="utf-8"))
-            if not isinstance(mdoc, dict):
-                raise ValueError("清单顶层必须为 JSON 对象")
-            recorded_batch_name = str(mdoc.get("batch_name") or "").strip()
-            if recorded_batch_name and recorded_batch_name != b_path.name:
-                manifest_errors.append(
-                    f"外置清单批次名 ({recorded_batch_name}) 与当前批次目录名 ({b_path.name}) 不匹配"
-                )
-            base_commit = str(mdoc.get("base_commit") or "").strip() or None
-            if base_commit and not re.fullmatch(r"[0-9a-fA-F]{7,40}", base_commit):
-                manifest_errors.append(f"外置清单 base_commit 非法: {base_commit!r}")
-            raw_files = mdoc.get("files")
-            expected_map: Dict[str, str] = {}
-            if isinstance(raw_files, list):
-                for row in raw_files:
-                    if isinstance(row, dict) and (row.get("rel_path") or row.get("path")) and row.get("sha256"):
-                        rk = str(row.get("rel_path") or row.get("path"))
-                        if rk in expected_map:
-                            manifest_errors.append(f"外置清单存在重复路径条目: {rk}")
-                        expected_map[rk] = str(row["sha256"])
-            elif isinstance(raw_files, dict):
-                expected_map = {str(k): str(v) for k, v in raw_files.items() if str(k).strip() and str(v).strip()}
-            rec_tree_sha = str(mdoc.get("batch_tree_sha256") or "").strip().lower()
-            act_tree_sha = str(preflight_rep.get("batch_tree_sha256") or "").strip().lower()
-            if rec_tree_sha and act_tree_sha and rec_tree_sha != act_tree_sha:
-                manifest_errors.append(f"批次树摘要 batch_tree_sha256 不匹配 (expected={rec_tree_sha[:12]}, actual={act_tree_sha[:12]})")
-            if not expected_map:
-                manifest_errors.append("外置清单 files 列表为空，拒绝空清单校验")
-            else:
-                for rel_p, exp_sha in sorted(expected_map.items()):
-                    act_sha = actual_map.get(rel_p)
-                    if act_sha != exp_sha:
-                        manifest_errors.append(f"哈希不匹配或缺失: {rel_p} (expected={exp_sha[:12]}, actual={str(act_sha)[:12]})")
-                extra_in_batch = sorted(set(actual_map) - set(expected_map))
-                if extra_in_batch:
-                    manifest_errors.append(f"批次内含未登记文件: {', '.join(extra_in_batch[:8])}")
-            manifest_verified = not manifest_errors
-        except (OSError, ValueError, TypeError) as exc:
-            manifest_verified = False
-            manifest_errors.append(f"清单解析失败: {exc}")
-
-    git_diverged_files: List[str] = []
-    git_dirty_overlaps: List[str] = []
-    git_check_errors: List[str] = []
-    batch_paths_folded = {p.casefold(): p for p in actual_map}
-    has_dot_git = os.path.lexists(target_repo / ".git")
-    git_bin = shutil.which("git")
-    if has_dot_git:
-        if not git_bin:
-            git_check_errors.append("目标仓库包含 .git 但本机 PATH 中未找到 git 可执行文件")
-        else:
-            try:
-                status_proc = subprocess.run(
-                    [git_bin, "-c", "core.quotepath=false", "-C", str(target_repo), "status", "--porcelain", "-uall"],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                git_check_errors.append(f"git status 执行异常: {exc}")
-                status_proc = None
-            if status_proc is not None:
-                if status_proc.returncode != 0:
-                    git_check_errors.append(f"git status 返回非零退出码 ({status_proc.returncode}): {status_proc.stderr.strip()[:200]}")
-                else:
-                    for line in status_proc.stdout.splitlines():
-                        if len(line) > 3:
-                            raw_part = line[3:].strip()
-                            candidates_rel = [seg.strip().strip('"') for seg in raw_part.split(" -> ")] if " -> " in raw_part else [raw_part.strip('"')]
-                            for rel_d in candidates_rel:
-                                matched_b = batch_paths_folded.get(rel_d.replace("\\", "/").casefold())
-                                if matched_b is not None:
-                                    git_dirty_overlaps.append(matched_b)
-            try:
-                ls_proc = subprocess.run(
-                    [git_bin, "-c", "core.quotepath=false", "-C", str(target_repo), "ls-files"],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                git_check_errors.append(f"git ls-files 执行异常: {exc}")
-                ls_proc = None
-            if ls_proc is not None:
-                if ls_proc.returncode != 0:
-                    git_check_errors.append(f"git ls-files 返回非零退出码 ({ls_proc.returncode}): {ls_proc.stderr.strip()[:200]}")
-                else:
-                    tracked_exact = {ln.strip().replace("\\", "/") for ln in ls_proc.stdout.splitlines() if ln.strip()}
-                    tracked_folded = {tp.casefold(): tp for tp in tracked_exact}
-                    for rel_b in sorted(actual_map):
-                        folded_b = rel_b.casefold()
-                        tracked_match = tracked_folded.get(folded_b)
-                        if tracked_match is not None and tracked_match != rel_b:
-                            git_dirty_overlaps.append(rel_b)
-                        elif tracked_match is None and os.path.lexists(target_repo / rel_b):
-                            git_dirty_overlaps.append(rel_b)
-            if base_commit and re.fullmatch(r"[0-9a-fA-F]{7,40}", base_commit):
-                try:
-                    diff_proc = subprocess.run(
-                        [git_bin, "-c", "core.quotepath=false", "-C", str(target_repo), "diff", "--name-only", f"{base_commit}..HEAD"],
-                        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-                    )
-                except (OSError, subprocess.SubprocessError) as exc:
-                    git_check_errors.append(f"git diff 分叉检查异常: {exc}")
-                    diff_proc = None
-                if diff_proc is not None:
-                    if diff_proc.returncode != 0:
-                        git_check_errors.append(
-                            f"无法在本地仓库核验基准提交 {base_commit} (rc={diff_proc.returncode}): {diff_proc.stderr.strip()[:200]}"
-                        )
-                    else:
-                        for rel_c in diff_proc.stdout.splitlines():
-                            matched_c = batch_paths_folded.get(rel_c.strip().replace("\\", "/").casefold())
-                            if matched_c is not None:
-                                git_diverged_files.append(matched_c)
-
-    else:
-        if base_commit:
-            git_check_errors.append("目标目录缺少 .git，无法核验交接基准")
-        git_dirty_overlaps.extend(rel for rel in actual_map if os.path.lexists(target_repo / rel))
-    ok = bool(preflight_rep.get("ok")) and manifest_verified and not git_check_errors
-    return {
-        "ok": ok,
-        "repo_root": str(target_repo),
-        "batch_dir": str(b_path),
-        "file_count": preflight_rep.get("file_count", 0),
-        "preflight_ok": bool(preflight_rep.get("ok")),
-        "preflight_violations": preflight_rep.get("violations", []),
-        "manifest_file": str(manifest_file) if manifest_file is not None else None,
-        "manifest_verified": manifest_verified,
-        "manifest_errors": manifest_errors,
-        "base_commit": base_commit,
-        "git_check_errors": git_check_errors,
-        "git_diverged_overlaps": sorted(set(git_diverged_files)),
-        "git_dirty_overlaps": sorted(set(git_dirty_overlaps)),
-        "verified_files": dict(sorted(actual_map.items())),
-    }
-
-
-def apply_handoff_batch(
-    repo_root: Path,
-    batch_dir: Path,
-    *,
-    dry_run: bool = False,
-    installer_root: Optional[Path] = None,
-    expected_tree_sha256: str = "",
-) -> Dict[str, Any]:
-    """先执行 --verify-handoff 全量校验，通过后将交接批次原子写入仓库工作树（遇未提交重叠、Git 校验异常或基线分叉重叠一律阻断保护）。"""
-    target_repo = _validate_path(Path(repo_root).expanduser().absolute(), directory=True)
-    ver = verify_handoff_batch(target_repo, batch_dir, installer_root=installer_root, require_manifest=True,
-                               expected_tree_sha256=expected_tree_sha256)
-    if not ver["ok"]:
-        raise ValueError(
-            f"交接批次未通过安全预检、清单校验或 Git 状态检查: "
-            f"violations={len(ver['preflight_violations'])}, manifest_errors={ver['manifest_errors']}, git_errors={ver['git_check_errors']}"
-        )
-    if ver["git_dirty_overlaps"]:
-        raise ValueError(
-            f"仓库工作区在重叠路径存在未提交或未跟踪文件，拒绝直接覆盖（请先提交或清理）: {', '.join(ver['git_dirty_overlaps'][:10])}"
-        )
-    if ver["git_diverged_overlaps"]:
-        raise ValueError(
-            f"本地 HEAD 自交接基准提交 ({ver['base_commit']}) 以来已修改重叠文件，请人工逐文件比对合并: {', '.join(ver['git_diverged_overlaps'][:10])}"
-        )
-
-    b_path = Path(batch_dir).expanduser().absolute()
-    verified_map: Dict[str, str] = ver.get("verified_files") or {}
-    applied: List[str] = []
-    unchanged: List[str] = []
-    for rel, exp_sha in sorted(verified_map.items()):
-        src_f = _validate_path(b_path / rel, directory=False)
-        if not src_f.is_file():
-            raise ValueError(f"交接源文件在校验后缺失或非常规文件: {src_f}")
-        raw = src_f.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != exp_sha:
-            raise ValueError(f"交接源文件在校验后发生并发改动 (SHA-256 失配): {rel}")
-        dst_f = _validate_path(target_repo / rel, directory=False)
-        prev = _read_optional_bytes(dst_f)
-        if prev == raw:
-            unchanged.append(rel)
-            continue
-        applied.append(rel)
-        if not dry_run:
-            _atomic_write(FileChange(dst_f, prev, raw))
-            if dst_f.suffix in {".py", ".sh"} or raw.startswith(b"#!"):
-                with contextlib.suppress(OSError):
-                    dst_f.chmod(0o755)
-    return {
-        "ok": True,
-        "dry_run": dry_run,
-        "repo_root": str(target_repo),
-        "batch_dir": str(b_path),
-        "applied_count": len(applied),
-        "unchanged_count": len(unchanged),
-        "applied_files": applied,
-    }
-
-
 def main() -> None:
     """先解析参数、完成各端预检，再按预演或正式安装路径执行。"""
     parser = argparse.ArgumentParser(description="Antigravity、Codex、Claude Code 与 DeepSeek Harness 统一配置安装脚本")
@@ -7034,11 +6584,6 @@ def main() -> None:
     parser.add_argument("--probe-apps", action="store_true", help="只读探测四端客户端、CC Switch 与 Zotero，输出 JSON")
     parser.add_argument("--audit-upgrade", action="store_true", help="只读检查各端配置、CC Switch 卡片与本地模型列表同步状态，输出 JSON")
     parser.add_argument("--uninstall", action="store_true", help="精确卸载选定客户端上的受管插件、钩子、只读子代理与标准规则头段（保留用户自定义配置与数据）")
-    parser.add_argument("--export-cloud-skills", default="", help="从单源模板导出五项 Gemini 云端技能包至指定目录（自动封装 .lean.txt 并保护私有 layer3 档案）")
-    parser.add_argument("--verify-handoff", default="", help="只读核验云端 _gemini_handoff/<批次> 目录的字节安全、外置清单哈希与 Git 基线分叉，输出 JSON")
-    parser.add_argument("--apply-handoff", default="", help="在通过 --verify-handoff 且无本地重叠分叉的前提下，将云端交接批次原子合入目标仓库")
-    parser.add_argument("--repo-root", default="", help="显式指定 --verify-handoff / --apply-handoff 的目标 Git 仓库根目录（缺省优先取当前工作目录所属仓库）")
-    parser.add_argument("--handoff-tree-sha256", default="", help="核对出站回执锁定的交接批次树摘要")
     parser.add_argument("-y", "--yes", action="store_true", help="非交互自动确认（仅检测到单客户端时直接单独配置已安装的一端）")
     parser.add_argument("--target-dir", type=str, default="",
                         help="自定义反重力插件目录。配置 Zotero 时须采用 <配置目录>/plugins/user-guard 布局")
@@ -7054,7 +6599,6 @@ def main() -> None:
     parser.add_argument("--no-claude-hooks", action="store_true", help="跳过 Claude 钩子同步")
     parser.add_argument("--claude-handoff-mode", choices=("advisory", "enforce", "off"), help="首次默认 advisory，升级沿用已有策略")
     parser.add_argument("--claude-handoff-compactions", type=int, help="首次默认 0，升级沿用已有阈值")
-    parser.add_argument("--with-cc-router", action="store_true", help="同步 Claude 本地路由器并保留已有 router.json")
     parser.add_argument("--ccswitch-db", default="", help="自定义 CC Switch 数据库路径")
     parser.add_argument("--disable-ccswitch-prompts", action="store_true", help="在线备份并禁用 CC Switch 陈旧提示词与技能开关，支持预演")
     parser.add_argument("--purge-ccswitch-legacy", action="store_true", help="在线备份并归档清空 CC Switch 已退役的提示词、技能表及 ~/.cc-switch/skills 目录")
@@ -7095,7 +6639,7 @@ def main() -> None:
             Path(args.codex_home) if args.codex_home else None,
             Path(args.claude_home) if args.claude_home else None,
             Path(args.ccswitch_db) if args.ccswitch_db else None, is_sandbox_run=is_sandbox_run,
-            app_scope=args.app, expect_cc_router=args.with_cc_router,
+            app_scope=args.app, expect_cc_router=False,
             dsh_home=Path(args.dsh_home) if args.dsh_home else None,
         )
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -7107,45 +6651,6 @@ def main() -> None:
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(json.dumps(detection, indent=2, ensure_ascii=False))
-        return
-
-    def _resolve_handoff_target_repo() -> Path:
-        if args.repo_root:
-            return Path(args.repo_root).expanduser().absolute()
-        cwd_p = Path.cwd().resolve()
-        for anc in (cwd_p, *cwd_p.parents):
-            if os.path.lexists(anc / ".git"):
-                return anc
-        return repo_root
-
-    if args.verify_handoff:
-        try:
-            v_rep = verify_handoff_batch(_resolve_handoff_target_repo(), Path(args.verify_handoff), installer_root=repo_root,
-                                         expected_tree_sha256=args.handoff_tree_sha256)
-        except (OSError, ValueError) as exc:
-            parser.error(str(exc))
-        print(json.dumps(v_rep, indent=2, ensure_ascii=False))
-        if not v_rep["ok"]:
-            sys.exit(1)
-        return
-
-    if args.apply_handoff:
-        try:
-            a_rep = apply_handoff_batch(_resolve_handoff_target_repo(), Path(args.apply_handoff), dry_run=args.dry_run,
-                                        installer_root=repo_root, expected_tree_sha256=args.handoff_tree_sha256)
-        except (OSError, ValueError) as exc:
-            print(f"[!] 合入交接批次失败: {exc}", file=sys.stderr)
-            sys.exit(1)
-        print(json.dumps(a_rep, indent=2, ensure_ascii=False))
-        return
-
-    if args.export_cloud_skills:
-        try:
-            ex_rep = export_cloud_skills(repo_root, Path(args.export_cloud_skills), dry_run=args.dry_run)
-        except (OSError, ValueError) as exc:
-            print(f"[!] 导出云端技能失败: {exc}", file=sys.stderr)
-            sys.exit(1)
-        print(json.dumps(ex_rep, indent=2, ensure_ascii=False))
         return
 
     if args.no_codex_skill and args.codex_skills_dir:
@@ -7199,8 +6704,6 @@ def main() -> None:
                 u_ag, u_cx, u_cl, u_dsh = has_exp_ag, has_exp_cx, has_exp_cl, has_exp_dsh
             else:
                 u_ag, u_cx, u_cl, u_dsh = True, True, True, True
-        if args.with_cc_router and not u_cl:
-            parser.error("--with-cc-router 需要选择 Claude 卸载")
         try:
             uninstall_managed_assets(
                 repo_root=repo_root,
@@ -7264,9 +6767,6 @@ def main() -> None:
             args.app, has_explicit_ag=has_explicit_ag, has_explicit_cx=has_explicit_cx, has_explicit_cl=has_explicit_cl,
             detection=detection, interactive=is_interactive, auto_yes=args.yes, dry_run=args.dry_run,
         )
-
-    if args.with_cc_router and not install_cl:
-        parser.error("--with-cc-router 需要选择 Claude 安装")
 
     zotero_exe: Optional[str] = None
     if not args.no_zotero and (not is_sandbox_run or args.zotero_cmd):

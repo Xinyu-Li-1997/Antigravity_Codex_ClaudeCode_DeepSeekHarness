@@ -613,11 +613,6 @@ def _build_card_templates(
 
     return {
         "Kimi": (kimi_env, KIMI_PLACEHOLDER, f"Kimi ({kimi_model}) direct connection."),
-        router_card_name: (
-            router_env,
-            None,
-            f"Kimi ({kimi_model}) main + DeepSeek ({ds_base}) subagent via local router {router_host_port}.",
-        ),
         "DeepSeek": (deepseek_env, DEEPSEEK_PLACEHOLDER, f"DeepSeek ({ds_main}) direct connection."),
     }
 

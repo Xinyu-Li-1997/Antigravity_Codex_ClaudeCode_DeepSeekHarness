@@ -10,14 +10,14 @@ description: >
 
 本技能为**上游配置仓库专属维护规程**，仅留本仓库使用，不向四端普通项目宿主目录分发。通用课题项目的推导、求解器实现和文档修订使用 `cae-harness`，不能借此修改宿主机配置或长期模型推荐。
 
-先核对任务授权与写入范围，再用 `scripts/fleet_state.py status` 读取工作区身份和覆盖核心脚本、安装脚本、钩子、规则、技能、路由与测试套件的 `core_sha256` 状态锁。工作区或父目录同时包含 `install.py` 与 `template/user-guard/plugin.json` 时识别为 `workspace_mode: upstream_config_repo`；在通用目录未指定 `--repo` 调用时返回 `not_upstream_config_repo`（退出码 `2`）。限定文件的实现包只完成包内工作，不调用本编排器或写入全局状态。
+先核对任务授权与写入范围，再用 `scripts/fleet_state.py status` 读取工作区身份和覆盖核心脚本、安装脚本、钩子、规则、技能与测试套件的 `core_sha256` 状态锁。工作区或父目录同时包含 `install.py` 与 `template/user-guard/plugin.json` 时识别为 `workspace_mode: upstream_config_repo`；在通用目录未指定 `--repo` 调用时返回 `not_upstream_config_repo`（退出码 `2`）。限定文件的实现包只完成包内工作，不调用本编排器或写入全局状态。
 
 ## 公理化元更新边界（反身隔离与禁止自改代码）
 
 依据 `cae-axioms` 第 2E 层经验观测与反身隔离原则（对应状态机 `--profile core`），本自更新模块遵循单向无环分工，严格分离只读探针提案与主体代码修改：
 
 1. **允许常驻于自更新层的职责**：纯只读四端四值协议与模式能力探针（`install.py --audit-upgrade` 输出 `capability_matrix` 与双轨 `evolution_signals`）、元配置数据层提案（`fleet_profile.json` 公共基线与不进 Git 的 `fleet_profile.local.json` 本机覆盖）、只读工程改造工单与 `docs/workflow-guide.md` 模式指南漂移提醒。
-2. **禁止自改写主体代码层**：自更新过程严禁未经明确工程立项与用户审定而静默修改 `install.py`、钩子脚本、`cae_harness.py`、代理规格、路由脚本、`fleet_state.py` 或公理校验核；核心代码演进须走独立开发、全量离线回归与用户批准。
+2. **禁止自改写主体代码层**：自更新过程严禁未经明确工程立项与用户审定而静默修改 `install.py`、钩子脚本、`cae_harness.py`、代理规格、`fleet_state.py` 或公理校验核；核心代码演进须走独立开发、全量离线回归与用户批准。
 3. **证据等级封顶与防虚报验证**：工具链生态属于反身系统（`reflexive_ecology`），任何基于 `--help` 文本匹配的信号仅记为 `detected_heuristic`，绝不冒充已实测验证（`supported_verified`）；自更新审计结论在公理语义下最高封顶 `VERIFIED_NO_T`。
 
 ## 维护模式与单一配置来源
@@ -25,7 +25,7 @@ description: >
 | 模式 | 要完成的工作 | 边界 |
 | --- | --- | --- |
 | `full`（全面更新） | 消费前置探针产出的四端能力矩阵与 `evolution_signals`，收集官方更新和本机记录，核对客户端协议、模型能力、模式指南同步与额度类型，提出角色与基线提案。 | 提交具体方案，由用户决定后才实施数据更新、工程改造或同步。 |
-| `hygiene`（全量优化） | 基于已审定配置修正代码、钩子及路由问题，优先将纠错下沉为单测与守卫并删薄已被守住的文字规则，完成事实核对、脱敏与回归。 | 不自动升级外部工具，不自行改变长期推荐或运行阈值。 |
+| `hygiene`（全量优化） | 基于已审定配置修正代码及钩子问题，优先将纠错下沉为单测与守卫并删薄已被守住的文字规则，完成事实核对、脱敏与回归。 | 不自动升级外部工具，不自行改变长期推荐或运行阈值。 |
 | `audit`（只读巡检） | 核对配置漂移、四端能力矩阵、20 项运维建议码与演进信号、供应商卡片、配额冷却和二进制接口（ABI）风险。 | 不安装、不升级、不刷新缓存、不改变状态，输出报告即结束。 |
 
 [fleet_profile.json](../cae-harness/fleet_profile.json) 是公共角色、基线与运行阈值的唯一配置来源，集中维护五个角色槽位、`native_agent_profiles`、`runtime_tunables`、`client_capability_baselines`、`subscription_matrix` 与 `capability_ledger`。本机私有卡片、个人启停与已测覆盖单独存放于不进 Git 的同级 `fleet_profile.local.json`（`hook_safety` 上限只紧不松，安装器同步时自动保留）。常驻文档不散布时期性模型名、静态日期和运行阈值。测试可用 `CAE_FLEET_PROFILE` 与 `CAE_FLEET_PROFILE_LOCAL` 指向隔离配置。
@@ -41,7 +41,7 @@ description: >
 
 评估结果交用户在审批节点决定启停，写入 `subscription_matrix` 或本机 `fleet_profile.local.json`，并按两类正交场景划分角色归属：① **无确定性验证器时的审慎立论与拒答边界**（用于未定论理论总控、论文定稿与正向推导）；② **有确定性验证器约束时的隔离实现与反例排查吞吐**（用于受 `--write-scope` 与 `--verify-cmd` 约束的实现流、并行编码流与反例审查流）。联网刷新与本机实测日期分别写入 `capability_ledger`。
 
-第二道离线复查门禁、确认单票据、压缩恢复与完工回执核验由 `cae_harness.py` 及三端单入口钩子（配合 DSH 原生文件沙箱与外部快照）统一守卫，操作细则见 [cae-harness/SKILL.md](../cae-harness/SKILL.md)。
+第二道离线复查门禁、三源压缩恢复与三端单入口钩子（配合 DSH 原生文件沙箱与外部快照）统一守卫，操作细则见 [cae-harness/SKILL.md](../cae-harness/SKILL.md)。
 
 ## 四类必须经用户审批的节点
 
@@ -60,7 +60,7 @@ description: >
 
 ```powershell
 $gate = "$HOME/.codex/skills/cae-harness/scripts/release_gate.py"
-python -I -B -X utf8 "$gate" check --repo . --tag V<X.Y.Z> --stage tag_create --prepare-hook
+python -I -B -X utf8 "$gate" check --repo . --tag V<X.Y.Z> --stage tag_create
 ```
 
 预检须对同一 `origin/main` 的 `ci.yml` 与当前提交核对必选作业和分页。`--prepare-hook` 成功时在本端受保护状态区生成 120 秒有效的回执。若网络失败后重新授权，在新授权后按当前阶段重新预检；本地已有正确标签时可用 `push_tag`，创建 Release 前可用 `release_create`。钩子核对阶段、对象、工作流运行、时效和当前状态后处理一次性额度。预检成功不授予推送或发布权限。
