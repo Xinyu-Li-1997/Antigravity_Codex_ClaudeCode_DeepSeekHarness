@@ -4575,6 +4575,28 @@ class _AuditContext:
                 drift_list.append(f"skills/{retired_sk}")
 
 
+def _audit_codex_shared_skills(ctx: _AuditContext, managed_skill_names: List[str]) -> List[str]:
+    """只读核对共享发现目录中已注册的同名技能，报告相对 ~/.agents 的路径。"""
+    shared_root = ctx.home / ".agents"
+    drift: List[str] = []
+    for name in sorted(set(managed_skill_names) | UPSTREAM_ONLY_SKILLS):
+        destination = shared_root / "skills" / name
+        try:
+            manifest = _validate_path(destination / "SKILL.md", directory=False)
+            if not manifest.is_file():
+                continue
+            if name in UPSTREAM_ONLY_SKILLS:
+                drift.append(f"skills/{name}")
+                continue
+            _validate_tree_links(destination)
+        except (OSError, ValueError, RuntimeError) as exc:
+            ctx.errors[str(destination)] = type(exc).__name__
+            continue
+        drift.extend(ctx.check_drift(shared_root, _managed_skill_manifest(ctx.template, [name])))
+        ctx.extend_stale_mirror_drift(drift, ctx.template / "skills" / name, destination, shared_root)
+    return drift
+
+
 def _audit_antigravity_client(
     ctx: _AuditContext, target_plugin_dir: Path, repo_version: Any,
 ) -> Tuple[Dict[str, Any], Path, List[Dict[str, Any]]]:
@@ -4822,6 +4844,8 @@ def _audit_codex_client(
         cx["hooks_aligned"] = False
     if not cx["hooks_aligned"]:
         cx["drift_files"].append("hooks.json")
+    if _read_handoff_policy_file(codex_root / "hooks/state/handoff") is None:
+        cx["drift_files"].append("hooks/state/handoff/policy.json")
     cx["hooks_trust"] = _audit_codex_hook_trust(
         codex_root, codex_hooks_path, codex_doc, config,
         codex_version=cx.get("version"), is_sandbox_run=ctx.is_sandbox_run,
@@ -4884,6 +4908,8 @@ def _audit_claude_client(
     ctx.extend_skill_drift(cl["drift_files"], claude_root, managed_skill_names)
     if not cl["hooks_aligned"]:
         cl["drift_files"].append("settings.json")
+    if _read_handoff_policy_file(claude_root / "hooks/state/handoff") is None:
+        cl["drift_files"].append("hooks/state/handoff/policy.json")
 
     router_sources = _cc_router_template_sources(ctx.repo_root / "template/claude/router")
     router_drift = ctx.check_drift(claude_root / "router", router_sources)
@@ -5192,7 +5218,7 @@ def _collect_recommended_actions(
         if manifest_failed:
             actions.append("fix_antigravity_manifest")
     if active["codex"]:
-        if cx["drift_files"]:
+        if cx["drift_files"] or cx.get("shared_skill_drift"):
             actions.append("sync_codex")
         if cx["upgrade_recommended"]:
             actions.append("sync_codex_model_defaults" if codex_latest else "refresh_codex_model_catalog")
@@ -5377,6 +5403,9 @@ def audit_upgrade_status(
             dirs={"antigravity": target_plugin_dir, "codex": codex_root, "claude": claude_root, "dsh": dsh_root},
             is_sandbox_run=is_sandbox_run,
         )
+        if (active["codex"] and not is_sandbox_run and not explicit["codex"]
+                and not _same_nonlink_path(codex_root, home / ".agents")):
+            cx["shared_skill_drift"] = _audit_codex_shared_skills(ctx, managed_skill_names)
         inspect_cc_db = not is_sandbox_run or explicit["cc"]
         cc, port, uses_local_router, cc_tested_max_schema = _audit_ccswitch_and_router(
             ctx, cl, env, claude_root, ccswitch_db,
@@ -5475,6 +5504,12 @@ def audit_upgrade_status(
             ),
             "read_errors": active_errors,
         }
+        if cx.get("shared_skill_drift"):
+            shared_skills = sorted({path.split("/")[1] for path in cx["shared_skill_drift"]})
+            report["summary"]["action_details"] = {"sync_codex": (
+                f"共享技能目录 ~/.agents/skills 中发现冲突：{', '.join(shared_skills)}。"
+                "请先备份这些技能，再将旧副本移出技能发现目录。常规安装仅更新受管目录。"
+            )}
         roots = [
             (home, "~"), (target_plugin_dir, "<antigravity>"), (codex_root, "<codex>"),
             (claude_root, "<claude>"), (dsh_root, "<dsh>"), (ccswitch_db.parent, "<ccswitch>"),
@@ -7053,6 +7088,8 @@ def main() -> None:
     if args.dsh_home and args.app in {"codex", "antigravity", "claude", "both"}:
         parser.error(f"--app {args.app} 不能指定 --dsh-home")
     if args.audit_upgrade:
+        if args.codex_skills_dir:
+            parser.error("--audit-upgrade 需要完整的 Codex 主目录；单独的 --codex-skills-dir 请用 --app codex --dry-run --yes 预览该目录的差异")
         report = audit_upgrade_status(
             repo_root, Path(args.target_dir) if args.target_dir else None,
             Path(args.codex_home) if args.codex_home else None,

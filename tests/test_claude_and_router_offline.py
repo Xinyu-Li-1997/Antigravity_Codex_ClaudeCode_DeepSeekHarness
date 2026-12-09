@@ -2043,6 +2043,47 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.assertEqual(installer._rules_core((dsh / 'AGENTS.md').read_bytes()),
                          installer._rules_core(rendered_dsh))
 
+    def test_audit_reports_missing_and_invalid_handoff_policy_on_both_clients(self):
+        self.install(*self.all_args())
+        relative = "hooks/state/handoff/policy.json"
+        clients = {"codex": self.codex, "claude": self.claude_home}
+
+        def audit():
+            return installer.audit_upgrade_status(
+                REPO_ROOT, self.plugin, self.codex, self.claude_home, self.root / "missing.db",
+                detection={}, is_sandbox_run=True,
+            )
+
+        cases = (
+            (None, False),
+            ("{", False),
+            ('{"mode":"unknown","compact_limit":0}', False),
+            ('{"mode":"enforce","compact_limit":true}', False),
+            ('{"mode":"enforce","compact_limit":-1}', False),
+            ('{"mode":"enforce","compact_limit":8}', True),
+        )
+        for content, valid in cases:
+            with self.subTest(content=content):
+                for root in clients.values():
+                    path = root / relative
+                    if content is None:
+                        path.unlink()
+                    else:
+                        path.write_text(content, encoding="utf-8")
+                report = audit()
+                for name, root in clients.items():
+                    self.assertEqual(relative in report[name]["drift_files"], not valid)
+                    self.assertEqual("sync_" + name in report["summary"]["recommended_actions"], not valid)
+                    self.assertTrue(report[name]["hooks_aligned"])
+                    path = root / relative
+                    self.assertEqual(path.read_text(encoding="utf-8") if path.exists() else None, content)
+
+        self.install(*self.all_args(), "--codex-handoff-mode", "off", "--claude-handoff-mode", "off")
+        report = audit()
+        for name, root in clients.items():
+            self.assertEqual(json.loads((root / relative).read_text(encoding="utf-8"))["mode"], "off")
+            self.assertNotIn("sync_" + name, report["summary"]["recommended_actions"])
+
     def test_audit_reports_harness_drift_on_each_installed_peer(self):
         dsh = self.root / 'target/dsh'
         self.install(*self.all_args(), '--dsh-home', dsh)

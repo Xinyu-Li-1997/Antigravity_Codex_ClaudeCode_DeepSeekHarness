@@ -1935,7 +1935,8 @@ def _join_ast_path_parts(parts: List[str]) -> Optional[str]:
 
 _LOCAL_UNC_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "wsl$", "wsl.localhost", ".", "?"})
 _REMOTE_UNC_TOKEN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_:/\\])(?:\\\\(?:\?\\UNC\\)?|//)(?![.?][\\/])([A-Za-z0-9_.-]+)[\\/][^\s"'`;|&<>()]*""",
+    # 共享名首字符不得为路径分隔符：避免把转义字符串（如 b'\\r\\n'）误判为 \\<host>\ 形式的 UNC 路径。
+    r"""(?<![A-Za-z0-9_:/\\])(?:\\\\(?:\?\\UNC\\)?|//)(?![.?][\\/])([A-Za-z0-9_.-]+)[\\/](?![\\/])[^\s"'`;|&<>()\\/][^\s"'`;|&<>()]*""",
     re.IGNORECASE,
 )
 _READ_AND_SEARCH_TOOLS = frozenset({

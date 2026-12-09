@@ -756,6 +756,21 @@ class HooksV50SlimmingTests(unittest.TestCase):
         ):
             self.assertIsNone(self.status_guard._extract_remote_unc_from_str(local_ok), local_ok)
 
+    def test_unc_regex_ignores_escaped_string_literals(self):
+        # 转义字符串里的 \\r\\n / \\n 不是 UNC：真实共享名不得以路径分隔符开头
+        for false_positive in (
+            r"python -c \"print(b'\\r\\n')\"",
+            r"...replace(b\'\\r\\n\',b\'\\n\')...",
+        ):
+            self.assertIsNone(self.status_guard._extract_remote_unc_from_str(false_positive), false_positive)
+        for remote in (
+            r'\\server01\share\file.txt',
+            '//server01/share/file.txt',
+            r'\\?\UNC\server01\share\x.txt',
+            r'copy \\a\share\x C:\tmp',
+        ):
+            self.assertIsNotNone(self.status_guard._extract_remote_unc_from_str(remote), remote)
+
     def test_deny_read_and_write_paths_separation_ancestor_search_and_self_lock_guard(self):
         sid = 'v50-deny-zone'
         deny_cfg = self.state / f'{sid}_deny_paths.json'

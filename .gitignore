@@ -15,9 +15,12 @@ htmlcov/
 *.ilean
 .cae_ref_inputs/
 _gemini_handoff/
-.tmp.driveupload/
-.tmp.drivedownload/
+# Subagent run receipts
+subagent_receipts/
+
+# Integration evidence & temporary drive sync artifacts
 .integration-evidence/
+.tmp.drive*
 diag-lock-*/
 
 # Runtime hook logs & state (if fallback local directories are generated)
