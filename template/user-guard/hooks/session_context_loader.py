@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -264,7 +265,8 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
                                 checkpoints.append(step)
                                 latest_cp = max(latest_cp, step)
                             c_str = str(item.get("content") or "")
-                            if "conversation grew too large" in c_str.lower():
+                            src_up = str(item.get("source") or "").upper()
+                            if src_up.startswith("SYSTEM") and "this conversation grew too large" in c_str.lower():
                                 has_banner = True
                         except Exception:
                             continue
@@ -347,6 +349,31 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
     return handle_context_check(payload, event_name="PreInvocation")
 
 
+def _append_session_context_log(
+    log_path_str: str,
+    client: str,
+    payload: Dict[str, Any],
+    response: Dict[str, Any],
+) -> None:
+    if not log_path_str:
+        return
+    try:
+        lp = Path(log_path_str).expanduser()
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        hso = response.get("hookSpecificOutput") if isinstance(response.get("hookSpecificOutput"), dict) else {}
+        entry = {
+            "ts": int(time.time()),
+            "client": client,
+            "session_id": str(payload.get("session_id") or ""),
+            "source": str(payload.get("source") or ""),
+            "injected_chars": len(str(hso.get("additionalContext") or "")),
+        }
+        with open(lp, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def handle_codex_session_start(
     payload: Dict[str, Any],
     state_dir_str: str = "",
@@ -362,6 +389,7 @@ def handle_codex_session_start(
             uw_dir = d / "user-words"
             uw_dir.mkdir(parents=True, exist_ok=True)
             (uw_dir / f"{sid}.md").write_text(ctx, encoding="utf-8")
+    _append_session_context_log(log_path_str, "codex", payload, res)
     return res
 
 
@@ -372,6 +400,7 @@ def handle_claude_session_start(
 ) -> Dict[str, Any]:
     """Claude Code SessionStart 专注入库。"""
     res = handle_context_check({**payload, "stateDir": state_dir_str, "_client": "claude"}, event_name="SessionStart")
+    _append_session_context_log(log_path_str, "claude", payload, res)
     return res
 
 
