@@ -396,7 +396,10 @@ class TestSyncMirrorChallengeProbes(unittest.TestCase):
         """测试未配置 cloud_sync_dir 时 0 开销静默返回，退出码 0，无异常。"""
         with tempfile.TemporaryDirectory() as tmpdir:
             empty_root = Path(tmpdir)
-            with mock.patch.dict(os.environ, {"UGUARD_CLOUD_SYNC_DIR": ""}):
+            with mock.patch.dict(os.environ, {
+                "UGUARD_CLOUD_SYNC_DIR": "",
+                "CAE_FLEET_PROFILE_LOCAL": str(empty_root / "nonexistent_local.json"),
+            }):
                 # 1. Batch 入口
                 res_batch = self.mod.sync_mirror_batch(repo_root=empty_root)
                 self.assertEqual(res_batch.get("status"), "skipped")

@@ -53,12 +53,18 @@ class TestSyncMirrorConfigAndNoOp(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="test_sync_mirror_cfg_"))
         self._orig_env_dir = os.environ.get("UGUARD_CLOUD_SYNC_DIR")
         self._orig_env_tag = os.environ.get("UGUARD_MACHINE_TAG")
+        self._orig_local_prof = os.environ.get("CAE_FLEET_PROFILE_LOCAL")
+        os.environ["CAE_FLEET_PROFILE_LOCAL"] = str(self.tmp / "nonexistent_local.json")
         if "UGUARD_CLOUD_SYNC_DIR" in os.environ:
             del os.environ["UGUARD_CLOUD_SYNC_DIR"]
         if "UGUARD_MACHINE_TAG" in os.environ:
             del os.environ["UGUARD_MACHINE_TAG"]
 
     def tearDown(self) -> None:
+        if self._orig_local_prof is not None:
+            os.environ["CAE_FLEET_PROFILE_LOCAL"] = self._orig_local_prof
+        else:
+            os.environ.pop("CAE_FLEET_PROFILE_LOCAL", None)
         if self._orig_env_dir is not None:
             os.environ["UGUARD_CLOUD_SYNC_DIR"] = self._orig_env_dir
         elif "UGUARD_CLOUD_SYNC_DIR" in os.environ:
@@ -378,18 +384,22 @@ class TestIncrementalAndHookIntegration(unittest.TestCase):
             "transcript_path": str(session_file),
             "_client": "codex",
         }
-        res = sync_mirror_incremental(
-            "Stop",
-            payload,
-            self.tmp,
-            work_dir=self.tmp,
-        )
-        # 未配置时 skipped
-        self.assertEqual(res.get("status"), "skipped")
-
-        # 设置环境变量后触发
-        os.environ["UGUARD_CLOUD_SYNC_DIR"] = str(sync_dir)
+        orig_loc = os.environ.get("CAE_FLEET_PROFILE_LOCAL")
+        os.environ["CAE_FLEET_PROFILE_LOCAL"] = str(self.tmp / "nonexistent_local.json")
+        os.environ.pop("UGUARD_CLOUD_SYNC_DIR", None)
+        os.environ.pop("UGUARD_MACHINE_TAG", None)
         try:
+            res = sync_mirror_incremental(
+                "Stop",
+                payload,
+                self.tmp,
+                work_dir=self.tmp,
+            )
+            # 未配置时 skipped
+            self.assertEqual(res.get("status"), "skipped")
+
+            # 设置环境变量后触发
+            os.environ["UGUARD_CLOUD_SYNC_DIR"] = str(sync_dir)
             res2 = sync_mirror_incremental(
                 "Stop",
                 payload,
@@ -404,7 +414,11 @@ class TestIncrementalAndHookIntegration(unittest.TestCase):
             self.assertIn("增量任务输入", content)
             self.assertIn("增量任务输出完成", content)
         finally:
-            del os.environ["UGUARD_CLOUD_SYNC_DIR"]
+            os.environ.pop("UGUARD_CLOUD_SYNC_DIR", None)
+            if orig_loc is not None:
+                os.environ["CAE_FLEET_PROFILE_LOCAL"] = orig_loc
+            else:
+                os.environ.pop("CAE_FLEET_PROFILE_LOCAL", None)
 
     def test_uguard_hook_dispatch_with_sync_mirror(self) -> None:
         """测试 uguard_hook dispatch_hook_event 在 Stop / SessionEnd 时平滑调用。"""
@@ -438,6 +452,7 @@ class TestCLISubprocessAndBatch(unittest.TestCase):
         """测试 CLI 无参数调用时静默退出码 0。"""
         env = dict(os.environ)
         env.pop("UGUARD_CLOUD_SYNC_DIR", None)
+        env["CAE_FLEET_PROFILE_LOCAL"] = str(self.tmp / "nonexistent_local.json")
         res = subprocess.run(
             [sys.executable, "-B", "-X", "utf8", str(_HARNESS_SCRIPT), "sync-mirror", "--json"],
             stdout=subprocess.PIPE,
@@ -450,11 +465,18 @@ class TestCLISubprocessAndBatch(unittest.TestCase):
         self.assertEqual(data.get("status"), "skipped")
 
     def test_cli_subproc_with_dest_and_dry_run(self) -> None:
-        """测试 CLI 传入 --dest 与 --dry-run 正常运行且退出码 0。"""
+        """测试 CLI 传入 --dest 与 --dry-run 正常运行且退出码 0（沙箱隔离 HOME 避免扫真实宿主机海量历史）。"""
         dest_dir = self.tmp / "cli_cloud_mirror"
+        fake_home = self.tmp / "isolated_home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["USERPROFILE"] = str(fake_home)
+        env["HOME"] = str(fake_home)
+        env["CAE_FLEET_PROFILE_LOCAL"] = str(self.tmp / "nonexistent_local.json")
         res = subprocess.run(
             [
                 sys.executable, "-B", "-X", "utf8", str(_HARNESS_SCRIPT), "sync-mirror",
+                "--root", str(self.tmp),
                 "--dest", str(dest_dir),
                 "--machine-tag", "ci_runner",
                 "--dry-run",
@@ -463,12 +485,63 @@ class TestCLISubprocessAndBatch(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
         self.assertEqual(res.returncode, 0, f"CLI stderr: {res.stderr}")
         data = json.loads(res.stdout)
         self.assertEqual(data.get("status"), "ok")
         self.assertEqual(data.get("machine_tag"), "ci_runner")
         self.assertTrue(data.get("dry_run"))
+
+    def test_antigravity_brain_distinct_conv_ids_and_codex_rollout_denoising(self) -> None:
+        """核验 Antigravity brain/<conv_id>/.system_generated/logs/transcript.jsonl 不发生 transcript.md 撞名覆盖，且正确解析 Codex response_item。"""
+        fake_brain = self.tmp / ".gemini" / "antigravity" / "brain"
+        for cid, q_txt, a_txt in (
+            ("conv-alpha-001", "核查一维黎曼问题激波速度", "Rankine-Hugoniot 跳跃条件已核实。"),
+            ("conv-beta-002", "核查二维紧致差分色散误差", "傅里叶修正波数分析已完成。"),
+        ):
+            log_dir = fake_brain / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            (log_dir / "transcript.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"<USER_REQUEST>\n{q_txt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>noise</ADDITIONAL_METADATA>"}, ensure_ascii=False),
+                    json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": a_txt}, ensure_ascii=False),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (log_dir / "transcript_full.jsonl").write_text("{}", encoding="utf-8")
+
+        codex_sess = self.tmp / ".codex" / "sessions"
+        codex_sess.mkdir(parents=True)
+        (codex_sess / "rollout-2026-12-09-cx01.jsonl").write_text(
+            "\n".join([
+                json.dumps({"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": "<environment_context>skip</environment_context>"}]}}),
+                json.dumps({"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": "推导离散守恒律"}]}}),
+                json.dumps({"type": "response_item", "payload": {"role": "assistant", "content": [{"type": "output_text", "text": "有限体积通量对消成立。"}]}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        out_conv = self.tmp / "out_conversations"
+        exported = export_conversations_plate([fake_brain, codex_sess], out_conv, dry_run=False)
+        self.assertEqual(exported, 3)
+        self.assertTrue((out_conv / "antigravity_conv-alpha-001.md").is_file())
+        self.assertTrue((out_conv / "antigravity_conv-beta-002.md").is_file())
+        self.assertNotIn("ADDITIONAL_METADATA", (out_conv / "antigravity_conv-alpha-001.md").read_text(encoding="utf-8"))
+        cx_md = (out_conv / "codex_rollout-2026-12-09-cx01.md").read_text(encoding="utf-8")
+        self.assertIn("推导离散守恒律", cx_md)
+        self.assertNotIn("environment_context", cx_md)
+
+    def test_four_quadrant_win_wsl_isolation_and_cross_side_auto_adapt(self) -> None:
+        """核验 PC/Laptop × WIN/WSL 四象限配置隔离：共享同一份配置文件时 WIN 与 WSL 自动解析到各自独立目录与标签。"""
+        from _lib.sync_mirror import _adapt_cross_side_path_and_tag
+        d_wsl, t_wsl = _adapt_cross_side_path_and_tag(r"G:\我的云端硬盘\PC\WIN\AgentMirror", "pc-win", "wsl")
+        self.assertEqual(d_wsl, "/mnt/g/我的云端硬盘/PC/WSL/AgentMirror")
+        self.assertEqual(t_wsl, "pc-wsl")
+
+        d_win, t_win = _adapt_cross_side_path_and_tag("/mnt/g/我的云端硬盘/Laptop/WSL/AgentMirror", "laptop-wsl", "win")
+        self.assertEqual(d_win, r"G:\我的云端硬盘\Laptop\WIN\AgentMirror")
+        self.assertEqual(t_win, "laptop-win")
 
 
 if __name__ == "__main__":

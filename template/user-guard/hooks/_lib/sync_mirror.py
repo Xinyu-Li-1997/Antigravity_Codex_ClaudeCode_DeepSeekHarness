@@ -72,6 +72,10 @@ def _safe_write_json(path: Path, data: Any) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _find_fleet_profile_file(repo_root: Optional[Path] = None) -> Optional[Path]:
+    env_prof = os.environ.get("CAE_FLEET_PROFILE", "").strip()
+    if env_prof:
+        p_env = Path(env_prof).expanduser()
+        return p_env if p_env.is_file() else None
     candidates: List[Path] = []
     if repo_root:
         candidates.append(repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "fleet_profile.json")
@@ -86,12 +90,82 @@ def _find_fleet_profile_file(repo_root: Optional[Path] = None) -> Optional[Path]
     return None
 
 
+def _load_sync_profile_doc(profile_file: Path) -> Dict[str, Any]:
+    """加载 fleet_profile.json 并支持 CAE_FLEET_PROFILE_LOCAL 测试沙箱隔离覆盖。"""
+    if "CAE_FLEET_PROFILE_LOCAL" in os.environ:
+        base_doc: Dict[str, Any] = {}
+        try:
+            loaded = json.loads(profile_file.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                base_doc = loaded
+        except Exception:
+            base_doc = {}
+        loc_raw = os.environ.get("CAE_FLEET_PROFILE_LOCAL", "").strip()
+        if loc_raw and Path(loc_raw).is_file():
+            try:
+                loc_doc = json.loads(Path(loc_raw).read_text(encoding="utf-8-sig"))
+                if isinstance(loc_doc, dict) and hasattr(_core, "_deep_merge_dict"):
+                    base_doc = _core._deep_merge_dict(base_doc, loc_doc)
+                elif isinstance(loc_doc, dict):
+                    base_doc = {**base_doc, **loc_doc}
+            except Exception:
+                pass
+        return base_doc
+    if hasattr(_core, "load_profile_with_local"):
+        return _core.load_profile_with_local(profile_file)
+    try:
+        return json.loads(profile_file.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+
+
+def _detect_os_side() -> str:
+    """探测当前运行侧：'win' | 'wsl' | 'linux'。"""
+    if os.name == "nt":
+        return "win"
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return "wsl"
+    try:
+        pv = Path("/proc/version")
+        if pv.is_file() and "microsoft" in pv.read_text(encoding="utf-8", errors="ignore").lower():
+            return "wsl"
+    except OSError:
+        pass
+    return "linux"
+
+
+def _adapt_cross_side_path_and_tag(raw_dir: str, raw_tag: str, side: str) -> Tuple[str, str]:
+    """当双侧共享同一份工作区 fleet_profile.local.json 时，自动按当前运行侧隔离 WIN 与 WSL 目录和标签，杜绝串写。"""
+    d_out = raw_dir.strip()
+    t_out = raw_tag.strip()
+    if side == "wsl":
+        if re.search(r"[-_]win$", t_out, re.IGNORECASE):
+            t_out = re.sub(r"([-_])win$", r"\1wsl", t_out, flags=re.IGNORECASE)
+        m_drv = re.match(r"^([A-Za-z]):[\\/](.*)$", d_out)
+        if m_drv:
+            drv = m_drv.group(1).lower()
+            rest = m_drv.group(2).replace("\\", "/")
+            rest = re.sub(r"(^|/)WIN(/|$)", r"\1WSL\2", rest)
+            d_out = f"/mnt/{drv}/{rest}"
+    elif side == "win":
+        if re.search(r"[-_]wsl$", t_out, re.IGNORECASE):
+            t_out = re.sub(r"([-_])wsl$", r"\1win", t_out, flags=re.IGNORECASE)
+        m_mnt = re.match(r"^/mnt/([a-zA-Z])/(.*)$", d_out)
+        if m_mnt:
+            drv = m_mnt.group(1).upper()
+            rest = m_mnt.group(2).replace("/", "\\")
+            rest = re.sub(r"(^|\\)WSL(\\|$)", r"\1WIN\2", rest)
+            d_out = f"{drv}:\\{rest}"
+    return d_out, t_out
+
+
 def resolve_sync_config(
     repo_root: Optional[Path] = None,
     target_dir: Optional[Path] = None,
     machine_tag: Optional[str] = None,
 ) -> Tuple[Optional[Path], str]:
-    """解析云盘同步根目录与机器标签。未配置云盘目录时返回 (None, machine_tag)。"""
+    """解析云盘同步根目录与机器标签（支持 WIN/WSL 双侧独立字典与跨侧防串写转换）。"""
+    side = _detect_os_side()
     # 1. 优先使用显式参数
     eff_dest = target_dir
     eff_tag = machine_tag
@@ -111,25 +185,38 @@ def resolve_sync_config(
     if eff_dest is None or eff_tag is None:
         profile_file = _find_fleet_profile_file(repo_root)
         if profile_file and profile_file.is_file():
-            doc: Dict[str, Any] = {}
-            if hasattr(_core, "load_profile_with_local"):
-                doc = _core.load_profile_with_local(profile_file)
-            else:
-                try:
-                    doc = json.loads(profile_file.read_text(encoding="utf-8-sig"))
-                except Exception:
-                    doc = {}
+            doc = _load_sync_profile_doc(profile_file)
 
             tunables = doc.get("runtime_tunables") if isinstance(doc.get("runtime_tunables"), dict) else {}
-            if eff_dest is None:
-                d_val = tunables.get("cloud_sync_dir") or doc.get("cloud_sync_dir")
-                if isinstance(d_val, str) and d_val.strip():
-                    eff_dest = Path(d_val.strip()).expanduser()
+            by_side_dir = tunables.get("cloud_sync_dir_by_side") if isinstance(tunables.get("cloud_sync_dir_by_side"), dict) else {}
+            by_side_tag = tunables.get("machine_tag_by_side") if isinstance(tunables.get("machine_tag_by_side"), dict) else {}
 
+            raw_cfg_dir = ""
+            if eff_dest is None:
+                side_d = by_side_dir.get(side)
+                if isinstance(side_d, str) and side_d.strip():
+                    raw_cfg_dir = side_d.strip()
+                else:
+                    d_val = tunables.get("cloud_sync_dir") or doc.get("cloud_sync_dir")
+                    if isinstance(d_val, str) and d_val.strip():
+                        raw_cfg_dir = d_val.strip()
+
+            raw_cfg_tag = ""
             if eff_tag is None:
-                t_val = tunables.get("machine_tag") or doc.get("machine_tag")
-                if isinstance(t_val, str) and t_val.strip():
-                    eff_tag = t_val.strip()
+                side_t = by_side_tag.get(side)
+                if isinstance(side_t, str) and side_t.strip():
+                    raw_cfg_tag = side_t.strip()
+                else:
+                    t_val = tunables.get("machine_tag") or doc.get("machine_tag")
+                    if isinstance(t_val, str) and t_val.strip():
+                        raw_cfg_tag = t_val.strip()
+
+            if raw_cfg_dir or raw_cfg_tag:
+                adj_dir, adj_tag = _adapt_cross_side_path_and_tag(raw_cfg_dir, raw_cfg_tag, side)
+                if eff_dest is None and adj_dir:
+                    eff_dest = Path(adj_dir).expanduser()
+                if eff_tag is None and adj_tag:
+                    eff_tag = adj_tag
 
     final_tag = (eff_tag or "desktop").strip()
     final_dest = eff_dest if eff_dest and str(eff_dest).strip() else None
@@ -141,11 +228,32 @@ def resolve_sync_config(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _clean_text_noise(text: str) -> str:
-    """清理内部控制字符并保证换行统一。"""
+    """清理内部控制字符、剥离系统附加元数据包裹并保证换行统一。"""
     if not text:
         return ""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    m_req = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, re.DOTALL)
+    if m_req:
+        text = m_req.group(1)
+    else:
+        text = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>", "", text)
+        text = re.sub(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>", "", text)
     return text.strip()
+
+
+def _derive_session_id_from_path(fpath: Path) -> str:
+    """从四端会话日志路径提取唯一会话 ID（避免 Antigravity transcript.jsonl 与 DSH session.v4.jsonl.zstd 撞名）。"""
+    sid = fpath.stem
+    while sid.endswith((".jsonl", ".zstd", ".zst")):
+        sid = Path(sid).stem
+    if sid in ("transcript", "transcript_full") or sid.startswith("session.") or sid == "session":
+        parts = fpath.parts
+        for idx, part in enumerate(parts):
+            if part == ".system_generated" and idx >= 1:
+                return parts[idx - 1]
+        if fpath.parent.name not in ("", ".", "logs", "transcripts", "sessions"):
+            return fpath.parent.name
+    return sid
 
 
 def _truncate_middle(s: str, max_chars: int = 160) -> str:
@@ -189,10 +297,22 @@ def parse_and_denoise_transcript(path: Path, client: str = "auto") -> List[Dict[
             pass
 
         if not decompressed:
-            # 降级尝试 CLI: zstd -dc 或 tar --zstd
-            for cmd in (["zstd", "-dc", str(path)], ["tar", "--zstd", "-xOf", str(path)]):
+            # 降级尝试 Python 3.14+ 标准库 compression.zstd、zstd CLI 或本机 Node.js 22.15+/24+ 内置 zlib.zstdDecompressSync
+            try:
+                from compression import zstd as _py_zstd  # type: ignore
+                lines = _py_zstd.decompress(path.read_bytes()).decode("utf-8", errors="replace").splitlines()
+                decompressed = True
+            except (ImportError, Exception):
+                pass
+
+        if not decompressed:
+            node_js = "process.stdout.write(require('zlib').zstdDecompressSync(require('fs').readFileSync(process.argv[1])))"
+            for cmd in (
+                ["zstd", "-dc", str(path)],
+                ["node", "-e", node_js, str(path)],
+            ):
                 try:
-                    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
                     if res.returncode == 0 and res.stdout:
                         lines = res.stdout.decode("utf-8", errors="replace").splitlines()
                         decompressed = True
@@ -297,7 +417,95 @@ def parse_and_denoise_transcript(path: Path, client: str = "auto") -> List[Dict[
             elif isinstance(rec.get("content"), str):
                 content = str(rec.get("content"))
 
-        # 4. 单字段快捷匹配
+        # 4. 结构形式 D: Antigravity 真机 step 轨迹 (USER_INPUT / PLANNER_RESPONSE / GENERIC 提问卡回执) 与 Codex rollout (response_item / event_msg)
+        if not role:
+            rec_type = str(rec.get("type") or "").strip()
+            rec_type_up = rec_type.upper()
+            if rec_type_up in ("USER_INPUT", "CORTEX_STEP_TYPE_USER_INPUT") or isinstance(rec.get("userInput"), dict):
+                raw_u = rec.get("content") or rec.get("text") or ""
+                if not raw_u and isinstance(rec.get("userInput"), dict):
+                    ui = rec["userInput"]
+                    raw_u = ui.get("userResponse") or ui.get("query") or ui.get("text") or ""
+                raw_u_str = str(raw_u or "")
+                # 系统唤醒中的子代理完成回执记入当前轮工具摘要，不拆碎人类主轮次
+                m_sub = re.search(r"\[Message\][^\n]*sender=([A-Za-z0-9_-]+)[^\n]*content=(.+)", raw_u_str, re.DOTALL)
+                if m_sub and "<USER_REQUEST>" not in raw_u_str:
+                    current_tools.append(f"子代理回执({m_sub.group(1)[:12]}): {_truncate_middle(m_sub.group(2).strip(), 180)}")
+                    continue
+                if "<SYSTEM_MESSAGE>" in raw_u_str and "<USER_REQUEST>" not in raw_u_str:
+                    continue
+                role = "user"
+                content = raw_u_str
+            elif rec_type_up in ("PLANNER_RESPONSE", "MODEL_RESPONSE", "CORTEX_STEP_TYPE_PLANNER_RESPONSE") or isinstance(rec.get("plannerResponse"), dict):
+                role = "assistant"
+                pr = rec.get("plannerResponse") if isinstance(rec.get("plannerResponse"), dict) else {}
+                content = str(pr.get("response") or pr.get("text") or rec.get("content") or rec.get("text") or "")
+                tcs = pr.get("toolCalls") or rec.get("toolCalls")
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        if isinstance(tc, dict) and (tc.get("name") or tc.get("toolName")):
+                            current_tools.append(f"调用工具: {tc.get('name') or tc.get('toolName')}")
+            elif rec_type_up == "GENERIC" and isinstance(rec.get("content"), str) and "\nA1:" in rec["content"]:
+                m_ans = re.search(r"(A1:[\s\S]+)$", rec["content"])
+                if m_ans:
+                    ans_clean = re.sub(r"<SYSTEM_MESSAGE>[\s\S]*", "", m_ans.group(1)).strip()
+                    if ans_clean:
+                        role = "user"
+                        content = f"【提问卡选择】\n{ans_clean}"
+            elif rec_type == "response_item" and isinstance(rec.get("payload"), dict):
+                pl = rec["payload"]
+                p_role = str(pl.get("role") or "").lower()
+                if p_role in ("user", "assistant"):
+                    p_cnt = pl.get("content")
+                    if isinstance(p_cnt, str):
+                        role = p_role
+                        content = p_cnt
+                    elif isinstance(p_cnt, list):
+                        p_texts: List[str] = []
+                        for blk in p_cnt:
+                            if isinstance(blk, dict):
+                                bt = str(blk.get("type") or "").lower()
+                                if bt in ("input_text", "output_text", "text") and isinstance(blk.get("text"), str):
+                                    p_texts.append(blk["text"])
+                        joined_p = "\n".join(p_texts).strip()
+                        # 跳过 Codex 首帧系统环境注入块 (<environment_context> / # AGENTS.md)
+                        if p_role == "user" and (joined_p.startswith("<environment_context>") or joined_p.startswith("# AGENTS.md") or "<!-- user-guard:managed:start -->" in joined_p):
+                            continue
+                        role = p_role
+                        content = joined_p
+                elif str(pl.get("type") or "") in ("function_call", "custom_tool_call") and pl.get("name"):
+                    current_tools.append(f"调用工具: {pl.get('name')}")
+            elif rec_type in ("user/message", "assistant/message", "tool/call") and isinstance(rec.get("data"), dict):
+                d_obj = rec["data"]
+                if rec_type == "tool/call" and d_obj.get("name"):
+                    current_tools.append(f"调用工具: {d_obj.get('name')}")
+                    continue
+                if rec_type == "user/message":
+                    if str(d_obj.get("source") or "").lower() in ("system", "hook"):
+                        continue
+                    role = "user"
+                    u_c = d_obj.get("content")
+                else:
+                    role = "assistant"
+                    m_in = d_obj.get("message")
+                    u_c = m_in.get("content") if isinstance(m_in, dict) else (m_in if m_in is not None else d_obj.get("content"))
+                if isinstance(u_c, str):
+                    content = u_c
+                elif isinstance(u_c, list):
+                    d_texts: List[str] = []
+                    for blk in u_c:
+                        if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                            d_texts.append(blk["text"])
+                        elif isinstance(blk, str):
+                            d_texts.append(blk)
+                    content = "\n".join(d_texts)
+            elif rec_type == "event_msg" and isinstance(rec.get("payload"), dict):
+                pl = rec["payload"]
+                ev_t = str(pl.get("type") or "").lower()
+                if ev_t == "TokenCount".lower():
+                    continue
+
+        # 5. 单字段快捷匹配
         if not role:
             if "user_prompt" in rec:
                 role = "user"
@@ -389,9 +597,12 @@ def export_conversations_plate(
     source_dirs: List[Path],
     dest_dir: Path,
     dry_run: bool = False,
+    *,
+    force_full: bool = True,
 ) -> int:
     """提取四端对话日志并提纯输出至 mirrors/<machine_tag>/conversations/。"""
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
     exported_names: Set[str] = set()
 
@@ -409,6 +620,13 @@ def export_conversations_plate(
                         pattern_matches.append(Path(root) / f)
 
         for fpath in pattern_matches:
+            # 若同目录已有紧凑 transcript.jsonl，跳过重复的 transcript_full.jsonl
+            if fpath.name == "transcript_full.jsonl" and (fpath.parent / "transcript.jsonl").is_file():
+                continue
+            # 跳过纯内部钩子状态与增量小缓存文件
+            if fpath.name.endswith("_user_prompts.jsonl") or "hooks" in {p.lower() for p in fpath.parts}:
+                continue
+
             # 确定所属客户端
             fpath_str = str(fpath).lower()
             client = "generic"
@@ -421,20 +639,27 @@ def export_conversations_plate(
             elif "dsh" in fpath_str or "deepseek" in fpath_str:
                 client = "dsh"
 
-            sid = fpath.stem
-            if sid.endswith(".jsonl"):
-                sid = Path(sid).stem
+            sid = _derive_session_id_from_path(fpath)
             sid_safe = _sanitize_filename(sid)
             out_name = f"{client}_{sid_safe}.md"
             if out_name in exported_names:
                 continue
+
+            out_file = dest_dir / out_name
+            if not force_full and not dry_run and out_file.is_file():
+                try:
+                    if out_file.stat().st_mtime >= fpath.stat().st_mtime:
+                        exported_names.add(out_name)
+                        count += 1
+                        continue
+                except OSError:
+                    pass
 
             turns = parse_and_denoise_transcript(fpath, client=client)
             if not turns:
                 continue
 
             md_content = format_turns_to_markdown(turns, sid, client)
-            out_file = dest_dir / out_name
             if not dry_run:
                 _safe_write_text(out_file, md_content)
             exported_names.add(out_name)
@@ -481,10 +706,11 @@ def export_artifacts_plate(
     include_user_home: bool = False,
 ) -> int:
     """汇聚四端正式工件至 mirrors/<machine_tag>/artifacts/。"""
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
 
-    # 1. Antigravity 顶层 Artifacts
+    # 1. Antigravity 顶层 Artifacts（支持仓库内与 ~/.gemini/antigravity*/brain/<conv_id>/ 顶层正式工件，排除 scratch 与 .system_generated）
     agy_dest = dest_dir / "antigravity"
     agy_sources = []
     if repo_root:
@@ -498,11 +724,30 @@ def export_artifacts_plate(
     for src in agy_sources:
         if src.is_dir():
             for f in src.iterdir():
-                if f.is_file() and f.suffix in (".md", ".json", ".png", ".pdf", ".py", ".txt", ".csv"):
+                if f.is_file() and f.suffix in (".md", ".json", ".png", ".pdf", ".py", ".txt", ".csv", ".svg"):
                     if not dry_run:
                         agy_dest.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(f, agy_dest / f.name)
                     count += 1
+
+    if include_user_home or not repo_root:
+        for agy_product in ("antigravity", "antigravity-cli", "antigravity-ide"):
+            brain_root = Path.home() / ".gemini" / agy_product / "brain"
+            if not brain_root.is_dir():
+                continue
+            for conv_folder in brain_root.iterdir():
+                if not conv_folder.is_dir() or conv_folder.name.startswith("."):
+                    continue
+                for f in conv_folder.iterdir():
+                    if not f.is_file():
+                        continue
+                    if f.name.startswith(".") or f.name.endswith(".resolved") or ".metadata." in f.name:
+                        continue
+                    if f.suffix.lower() in (".md", ".png", ".pdf", ".svg", ".csv"):
+                        if not dry_run:
+                            agy_dest.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(f, agy_dest / f"{_sanitize_filename(conv_folder.name)}_{f.name}")
+                        count += 1
 
     # 2. Claude Code plans/*.md
     claude_dest = dest_dir / "claude"
@@ -573,7 +818,8 @@ def export_project_plate(
     dry_run: bool = False,
 ) -> int:
     """镜像课题根目录锚点、交接区与纯 Markdown 技能文档至 mirrors/<machine_tag>/project/。"""
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
     root = repo_root or Path.cwd()
 
@@ -658,7 +904,8 @@ def export_cc_switch_plate(
     dry_run: bool = False,
 ) -> int:
     """读取 cc-switch.db 并 100% 脱敏导出 JSON/MD 快照至 mirrors/<machine_tag>/cc_switch_sanitized/。"""
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        dest_dir.mkdir(parents=True, exist_ok=True)
 
     db_path: Optional[Path] = db_path_override
     if not db_path:
@@ -796,6 +1043,9 @@ def sync_mirror_batch(
             root / "transcripts",
         ])
     source_dirs.extend([
+        Path.home() / ".gemini" / "antigravity" / "brain",
+        Path.home() / ".gemini" / "antigravity-cli" / "brain",
+        Path.home() / ".gemini" / "antigravity-ide" / "brain",
         Path.home() / ".gemini" / "antigravity" / "conversations",
         Path.home() / ".gemini" / "conversations",
         Path.home() / ".claude" / "projects",
@@ -804,8 +1054,8 @@ def sync_mirror_batch(
         Path.home() / ".dsh" / "sessions",
     ])
 
-    # 1. 对话去噪
-    n_conv = export_conversations_plate(source_dirs, conv_dir, dry_run=dry_run)
+    # 1. 对话去噪（非 --full 模式按 mtime 增量跳过未变化历史会话，毫秒级完成）
+    n_conv = export_conversations_plate(source_dirs, conv_dir, dry_run=dry_run, force_full=full)
 
     # 2. 工件汇聚
     n_art = export_artifacts_plate(root, art_dir, dry_run=dry_run, include_user_home=full)
@@ -887,7 +1137,7 @@ def sync_mirror_incremental(
                 client = str(eff_payload.get("_client") or "generic")
                 turns = parse_and_denoise_transcript(t_path, client=client)
                 if turns:
-                    sid = eff_sid or t_path.stem
+                    sid = eff_sid or _derive_session_id_from_path(t_path)
                     sid_safe = _sanitize_filename(sid)
                     md_text = format_turns_to_markdown(turns, sid, client)
                     out_file = mirror_root / "conversations" / f"{client}_{sid_safe}.md"
