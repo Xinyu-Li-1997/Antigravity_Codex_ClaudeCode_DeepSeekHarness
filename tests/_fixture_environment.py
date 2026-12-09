@@ -4,6 +4,16 @@
 
 from contextlib import ContextDecorator
 import os
+import sys
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+    _set_native = ctypes.WinDLL("kernel32", use_last_error=True).SetEnvironmentVariableW
+    _set_native.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+    _set_native.restype = wintypes.BOOL
+else:
+    _set_native = None
 
 
 def _restore(values):
@@ -12,12 +22,11 @@ def _restore(values):
     for key, value in values.items():
         if os.environ.get(key) != value:
             os.environ[key] = value
-        if os.name == "nt" and value == "":
+        if _set_native is not None and value == "":
             # The Windows CRT interprets putenv(key, "") as removal. CreateProcess
             # must still inherit an explicitly empty entry, including Git config.
-            import ctypes
-            if not ctypes.windll.kernel32.SetEnvironmentVariableW(key, ""):
-                raise ctypes.WinError()
+            if not _set_native(key, ""):
+                raise ctypes.WinError(ctypes.get_last_error())
 
 
 class patch_environ(ContextDecorator):

@@ -1,12 +1,12 @@
 # 架构设计、共有生命周期钩子与运维参考
 
-本文面向配置仓库维护者、安全审计人员与排查门禁行为的工程师，集中说明“**四端通用纯标准库 CLI 验证底座 + 按大版本低频锚定单端主力**”两层解耦架构、唯一底层安全原语、真包化弹性调度内核、三端精简薄钩子、受管围栏声明式安装与精确卸载步骤。快速入门见 [仓库总说明](../README.md)，日常研发与“一主三专”实战流程见 [日常工作流指南](workflow-guide.md)。
+本说明面向维护者和审计人员。它沿模板分发、宿主钩子、工作流调度与验证回执四条调用链说明职责，并列出升级、发布恢复和卸载时要保持的状态。安装说明见[仓库入口](../README.md)，课题中的调用示例见[工作流指南](workflow-guide.md)。
 
 ![固定机制层、动态配置层与双通道派工架构](assets/architecture-overview.svg)
 
 ## 一、两层解耦总体架构、唯一原语单源与模块分工
 
-全仓核心仅依赖 Python 3.11+ 标准库。顶层架构将**跨 Agent 通用的纯标准库 CLI 验证底座**与**宿主薄钩子适配层**严格解耦。第一层验证器在 Antigravity、Codex、Claude Code、DeepSeek Harness、云端 Linux 沙箱与跨平台 CI 中完全一致运行。第二层薄钩子由单入口 `uguard_hook.py` 在有钩子三端按事件拉起短生命周期单进程，读写 JSON 后立即退出且不常驻内存。DeepSeek Harness 处于 `no_lifecycle_hooks`，由原生文件沙箱与 CLI 验证底座保障边界。唯一可选常驻进程为 Claude Code 本地回环路由 `router.py`（仅绑定 `127.0.0.1`、`::1` 或 `localhost`）。
+核心实现使用 Python 3.11+ 标准库。离线验证器与宿主薄钩子分别运行，Windows、WSL2 和 CI 可对同一提交独立验收。图件检查仅在操作者显式请求时使用本机已有的可选渲染库。Antigravity、Codex 和 Claude 按事件启动 `uguard_hook.py`，DeepSeek Harness 采用 `no_lifecycle_hooks` 和原生文件沙箱。Claude 本地模型路由绑定回环地址，网页桥接由独立部署的服务承载。
 
 ### 1. 唯一底层安全原语单源与 `_lib/` 单向分层
 
@@ -26,8 +26,8 @@
 [skills/cae-harness/scripts/](../template/user-guard/skills/cae-harness/scripts/) 同时承载独立纯标准库 CLI 验证器与零 `compile()`、零 `exec()` 的真包化调度器：
 
 - **独立纯标准库 CLI 验证器**：
-  - [coverage_gate.py](../template/user-guard/skills/cae-harness/scripts/coverage_gate.py)：读取 JSON 交付矩阵契约，确定性校验 `cases × methods` 覆盖率、`active_batch_id` 现役数据代次标签一致性（拒绝跨代与已取消支线混引）以及 PNG、PDF、SVG 图件非空与非纯白有效像素。
-  - [release_gate.py](../template/user-guard/skills/cae-harness/scripts/release_gate.py)：在打标发版前确定性核验干净工作树、`HEAD` 与远端目标分支提交哈希一致、四处版本真源（`plugin.json`、`CHANGELOG.md`、`CITATION.cff`、`update-cc-switch-wsl.sh`）一致、标签未占用及远端跨平台 CI 必需作业全绿。
+  - [coverage_gate.py](../template/user-guard/skills/cae-harness/scripts/coverage_gate.py) 展开并锁定算例与方法的必交项。可见内容、数值记录、跨格重复及现役批次血缘分别检查。图件证据不足写入待核计数，已验证计数仅纳入通过相应检查的产物。
+  - [release_gate.py](../template/user-guard/skills/cae-harness/scripts/release_gate.py) 绑定远端、分支、提交、目标标签及可信工作流运行。相同提交的不同运行不得互补缺格，未读完的分页、未完成的作业和未通过的必选组合都会阻断。
   - [cloud_handoff_guard.py](../template/user-guard/skills/cae-harness/scripts/cloud_handoff_guard.py)：负责云盘交接批次出站 UTF-8 无 BOM、LF 换行、NTFS 合法路径、二进制拦截与凭据脱敏预检（`preflight`）及压缩恢复盘点（`resume-check`）。
 - **真包化 [cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 与 13 个 `_harness/` 子模块**：在进程级导入锁下先完成祖先链与子模块非链接校验，再按物理路径装包：
 
@@ -45,7 +45,7 @@
 | `grounding.py` | 零黑名单词法事实核验、文档卫生检查、`--mode paper` 论文去脚手架与同行空证明偏移检测，以及 `--diff-ref`、`--before` 科学数值与定理环境守恒门禁 |
 | `reconcile.py` | 统一基线冻结、消费批次 `delivery_outcome`、核验 `gate` 真终态（含 `verify_dirty_worktree`）并输出对账表 |
 | `read_plan.py` | 读前双维度评估、按语法与 `.tex` 章节边界的行段切分（`micro_shard_readonly_files`）、`--emit-native-workflow`（`sharded` 与 `heterogeneous-boost` 模式）静态可核验脚本生成及跨端 `cross-check` |
-| `dispatch.py` | 两维平面与失败关闭净室矩阵、同端无头 `agy` 嵌套拦截、超阈值只读目标自动微片化与票据级 SHA-256 检查点续跑、`.tex` 全链路紧凑 Schema 继承、`batch --retry-failed` 防漂移补跑、双围栏副产物分级、草稿补丁抢救与独立 `<run_id>_bill.md` 主入口 |
+| `dispatch.py` | 负责平面与隔离选择、单次调用、分片批处理和恢复。只读复用核验源文件及 `ref_files` 摘要、行段和运行配置。可写工作树采用双围栏检查，按实际结果输出草稿补丁及 `<run_id>_bill.md` |
 
 ### 3. 全仓顶层模块分工与双工作区隔离
 
@@ -64,7 +64,7 @@
 | [reply_repeat_guard.py](../template/user-guard/hooks/reply_repeat_guard.py) | 通用 + 上游 | 精简回合结束门禁：专注空输出追回、单测失败防谎报、外部重负载四状态防谎报与按 `run_id` 至多一次温和提醒（`settled_with_warning` 永不死锁） |
 | [handoff_gate.py](../template/user-guard/hooks/handoff_gate.py) | 通用 + 上游 | 长会话分级交接门禁：默认 `advisory`，原生 `PreToolUse` 锁前零刷盘只读快通道，禁写 `.system_generated` 内部路径，保护活跃 `/goal`、`/swarm` 与 `/teamwork` 协调态（`isNativeOrchestratorActive`） |
 | [install.py](../install.py)、`install.ps1`、`install.sh` | 上游专属 | 声明式 `InstallPlan` 多端裁剪同步、受管围栏合并与 `--uninstall` 精确剥离（保留 `fleet_profile.local.json`）、零写盘 `--audit-upgrade` 及云端技能导出合入 |
-| [fleet_state.py](../template/user-guard/skills/fleet-evolve/scripts/fleet_state.py) | 上游专属 | 核验 `upstream_config_repo` 身份，维护覆盖根级治理文件的跨平台 UTF-8 POSIX 字节序 `core_sha256` 校验锁，并在 `clear --verified --readback-done` 执行 `check-grounding` 与 `cae-axioms` 静态黄金锁双核子进程硬验 |
+| [fleet_state.py](../template/user-guard/skills/fleet-evolve/scripts/fleet_state.py) | 上游专属 | 维护覆盖根级治理文件的 `core_sha256`，在 `clear --verified --readback-done` 中核对文档与两组公理静态门禁，记录已完成检查 |
 | [router.py](../template/claude/router/router.py)、[ccswitch_admin.py](../template/claude/router/ccswitch_admin.py) | 通用 + 上游 | 本地回环 `/v1/messages` 分流与带在线备份的 CC Switch 卡片管理 |
 
 `workspace_mode` 依据工作区或祖先目录是否同时包含 `install.py` 与 `template/user-guard/plugin.json`，自动区分 `upstream_config_repo`（上游配置仓）与 `general_project`（通用课题仓）。独立运行的 `fleet_state.py` 在通用目录未传 `--repo` 时返回 `not_upstream_config_repo`（退出码 `2`）。
@@ -98,15 +98,15 @@
 
 ### 1. 主力端原生编排解耦与确定性 `status_guard.py`
 
-`cae_harness.py plan` 仅针对外部跨端重负载落盘 `<ticket_id>.json` 与 `<ticket_id>_card.md`，生成 3 句话 `chat_brief`。执行期三端 `status_guard.py` 按严格顺序执行五项确定性检查：
+`cae_harness.py plan` 对外部重负载生成票据、确认卡和 3 句 `chat_brief`。宿主在执行工具前核对请求的性质、已授权根目录和票据。
 
-1. **纯内存跨机 UNC 拦截与 fail-closed 读写分离禁区**：在空禁区快通道及一切磁盘 `stat` 与 `resolve` 之前，先纯内存识别跨机网络共享路径，杜绝 Win32 SMB 探测发包与挂死。随后依次校验 `deny_read_paths`（含父目录递归检索防穿透与工作区自锁拒绝）及 `deny_write_paths`。
+1. **工作区、UNC 与显式禁区。** 原生适配器保留宿主提供的工作区。缺省时使用当前检出边界，普通子目录可回到本仓根，独立嵌套仓不会自动继承外层仓库。网络工作目录先做词法筛查，再检查本机文件。`deny_read_paths` 与 `deny_write_paths` 分别约束读取和写入。
 2. **主力端同端原生编排免票直通与可信 `/teamwork` 单目录绑定**：工作区内主力交互端（`antigravity`）及同端原生多代理工具全面免除外置流计数与票据确认。当主会话真实磁盘轨迹存在人类 `USER_INPUT` `/teamwork` 指令时，在受保护 `state_dir` 登记带 `72` 小时 TTL 与非链接校验的单一 `~/teamwork_projects/<具体项目子目录>` 写白名单，供主会话与 Phase 2 派生子代理共享并回溯原仓锚点（严拒提示词伪造与兄弟项目目录访问）。
 3. **硬拦截裸调无头 CLI 与模型自签 `ack-bill`**：拆壳拦截 `codex exec`、`claude -p`、`dsh --profile headless`、`agy task`、`agy -p` 等裸调命令，并在带钩子会话中硬拒绝模型通过命令行自调 `cae_harness.py ack-bill` 绕过完工核对。
 4. **硬核验外部重负载票据与高危发布操作**：外部重负载核验当前会话有效 `APPROVED` 票据的 `--plan-dir`、`--isolation`、`--write-scope` 子集与 `--verify-cmd` 一致性。分支推送、标签变更与创建 Release 需要明确批准。Antigravity 和 Claude Code 由宿主确认，Codex 在交互主会话内核对操作授权。
-5. **线性确定性 AST、工作流 `Args` 校验与目录精确续租**：覆盖文件写删、`apply_patch`、`manage_task(send_input)`（只读 `list` 与 `status` 无 `Input` 直接放行）、`run_workflow` 脚本与 `Args` 静态路径绑定、`protected_state` 状态写锁及外部已存在目录精确到子目录自身的续租作用域。
+5. **操作边界核验。** 静态检查对已核实的调用参数应用例外。识别内联 Python 测试包装器只影响相应子进程节点。PowerShell 清理须符合完整模板并逐个确认直属子项。同一脚本中的其他操作继续检查。`run_workflow` 校验 `Args`，只读 `manage_task` 与受保护状态目录分别按对应约束处理。
 
-Codex 仅登记用户在本轮 `UserPromptSubmit` 提交的独立授权指令。工具执行前，钩子核对宿主会话轨迹中的用户来源、回合标识与原文摘要，再将 Git 操作与授权时的仓库、唯一 `origin` 端点、引用和提交哈希匹配。打标须通过生产 `release_gate.py check`。推送标签和创建 Release 分别复核远端主分支及标签状态。门禁全部通过后，钩子才在会话锁内扣减该动作的可用次数。无头任务、显式禁区及受保护目录继续按各自规则拒绝。
+Codex 在 `UserPromptSubmit` 登记独立的用户授权，消费前复核用户来源、回合、授权内容、仓库、唯一 `origin`、引用和提交。一次发布动作仅消费一次。网络失败后，只有新授权及相符的标签对象、远端状态和生产 CI 证据才允许续接剩余步骤。耗时预检可在钩子外进行，钩子只消费短时、完整绑定的证明，操作方法见[fleet-evolve 发版规程](../template/user-guard/skills/fleet-evolve/SKILL.md#发版标签与外部公共标识核验)。
 
 会话轨迹与授权记录的完整性依赖操作系统隔离。若工具进程与宿主以同一用户运行且可任意改写两者，钩子本身无法证明这些记录未被篡改。
 
@@ -132,8 +132,8 @@ Codex 仅登记用户在本轮 `UserPromptSubmit` 提交的独立授权指令。
 
 - **词法事实核验（`--strict`）**：扫描源码、配置、`.lean`、`.bib` 与 `NOTICE` 构建标识符、CLI 选项、精确字节容量与双字词干集合，覆盖 `.md`、`.tex`、`.rst` 与 `.svg`，拦截无依据参数、伪文件名与伪阈值。
 - **通用文档卫生（`--doc-hygiene`）与论文模式（`--mode paper`）**：常规检查断连图件（`broken_local_media_ref`）、无证明空壳定理（`unproved_theorem_shell`）与同行空形式化环境（`empty_formal_environment`，按行起始偏移表二分查找精确定位）。同时校验计数失步、超长句、连续斜杠串、跨 3 份及以上文档复读、T0 入口页字节预算与 SVG 排版几何。`--mode paper` 额外拦截正文残留的测试脚本名、票据账单路径、用户主目录与内部审计标签。
-- **改稿前后科学数值与定理的比对**。用 `--diff-ref <git_ref>` 或 `--before <旧稿>` 指定基线。正文数值比较跳过 TeX 注释、导言区及排版参数。带符号小数和科学记数按精确十进制值比较，可识别的米、厘米、毫米和英寸统一换算为毫米。以这些单位起始的常见复合单位保留单位标记，不作一般量纲换算。
-- 定理核对比较环境、公式、数值和显式中英文量词。其余自然语言前提及自定义宏的含义须回查原文。检出差异时，`--strict` 返回非零退出码。主动更新实验数据可显式传 `--allow-diff-updates`。
+- **科学数值与量值归属。** `--before` 指定单稿，`--diff-ref` 以 Git 提交为基线。目录核验使用基准与当前 `.tex` 文件的并集，按新增、删除、改名和同名修改比对。常用长度宏和普通长度按精确十进制值换算，未知数量宏单位记录 `unverified_quantity_unit`。
+- **可机械证明的范围。** 数学赋值、`obs:` 或 `eq:` 标签、表头与稳定行名可以绑定数量。新旧稿同名的简明陈述也会配对；改写后未配对的陈述列入 `unpaired_prose_subjects`，其余正文比较数值多重集。定理门禁继续核对环境、公式、数值和显式量词。自然语言前提仍须回源。更新算例数据可显式传 `--allow-diff-updates` 并保留差异明细。
 
 ### 2. 单分片安全输入预算公式（`_execution_budget`）
 
@@ -149,13 +149,13 @@ $$
 
 ### 1. 双模围栏规则同步、`InstallPlan` 提交序与零写盘体检
 
-- **先注后清原子提交序**：`install.py` 先在内存完成路径边界校验、符号链接检查、规则围栏解析与 CC-Switch Schema 预检，构建不可变 `InstallPlan` 后再按 **写入脚本与 `_lib/` → 提交 `handoff/policy.json` 与宿主注册表 → 清理退役脚本与缓存** 的顺序落盘。
-- **CommonMark 感知双模围栏合并与幂等保留**：Antigravity 安装于独立插件目录，不改动 `~/.gemini/GEMINI.md`。Codex、Claude Code 与 DSH 顶层规则统一采用 `<!-- user-guard:managed:start -->` 与 `<!-- user-guard:managed:end -->` 显式围栏包裹受管正文（跳过代码围栏内的示例标记，保留 UTF-8 BOM 与行尾风格），无损保留围栏前后的用户自定义规则并将后置冲突编号迁为 `L1.`、`L2.`。安装、升级与 `--uninstall` 全流程自动保留用户私有 `fleet_profile.local.json`。
+- **分发前预检。** 对本次选中的全部客户端先完成规则解析、合并预演和目标检查，再写入第一项资产。规则围栏已知损坏会在预检阶段报错。落盘顺序按脚本与库、注册表与策略、退役项与缓存执行，外部文件系统错误记录实际未完成的步骤。
+- **受管范围与自定义内容。** Codex、Claude 和 DSH 依据 `<!-- user-guard:managed:start -->` 与 `<!-- user-guard:managed:end -->` 定位受管段，保留自定义段字节、BOM 和换行。仅识别到已知旧版受管签名才迁移历史头段；单个同名标题不足以认领手写正文。Codex 和 Claude 的未知 `hooks/_lib` 辅助模块保留。Antigravity 仅管理其专用插件。各端保留私有 `fleet_profile.local.json`。
 - **零写盘 `--audit-upgrade` 与双轨信号**：在严格零写盘作用域内输出双轨结果。运维阻断轨（`summary.recommended_actions`，共 20 项，决定 `summary.all_aligned`）涵盖 `sync_antigravity_plugin`、`sync_codex`、`sync_claude`、`sync_dsh`、`sync_codex_model_defaults`、`sync_claude_model_defaults` 与 `review_codex_hook_trust` 等检查项。演进信号轨（`summary.evolution_signals`）独立提示协议更新与能力演进，不影响日常 `all_aligned`。
 
 ### 2. 上游维护（`fleet-evolve`）与结案双核子进程硬验
 
-上游 `fleet-evolve` 严守 `cae-axioms` 第 2E 层经验观测与反身约束，硬禁静默改写主体代码层，审计结论封顶 `VERIFIED_NO_T`。`fleet_state.py` 对核心清单路径（含根级开源治理文件 `LEGAL.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md` 以及 `coverage_gate.py`、`release_gate.py`）统一按 **UTF-8 编码的 POSIX 相对路径字节序** 排序计算 `core_sha256`，确保 Windows 与 WSL2 双侧摘要逐字节一致。涉及重启更新时依次通过 `record-pass1`、`verify-pass2` 与 `clear --verified --readback-done` 归位，终审拒绝清除未过期活跃提案、活跃 `AWAITING_MASTER_RELOAD` Pass 2 重启锁及损坏状态文件。结案时在文件锁内以独立子进程强制串联执行 `check-grounding --target . --strict --doc-hygiene` 与只读 `axiom_kernel.py check-lean`、`axiom_gate.py check-lean --profile cae` 双核静态自检，任一未通过均以退出码 `2` 拒绝结案。
+`fleet-evolve` 按经验观察边界执行，上游只读结论封顶 `VERIFIED_NO_T`。`fleet_state.py` 将核心路径按 UTF-8 的 POSIX 相对路径字节序排列，计算含根级治理文件的 `core_sha256`。重启更新依次经过 `record-pass1`、`verify-pass2` 及 `clear --verified --readback-done`。先核对活跃 `AWAITING_MASTER_RELOAD` Pass 2 重启锁及损坏状态文件。结案时在文件锁内、当前进程中运行文档事实与卫生检查；成功后再为 `axiom_kernel.py check-lean` 和 `axiom_gate.py check-lean --profile cae` 各启动独立子进程。缺失任一公理资产或静态检查失败时返回非零，`readback_verified` 仅在要求的整组检查完成并核对仓库摘要后置真。
 
 ### 3. 全链路自动脱敏与本地回环路由
 
@@ -170,6 +170,8 @@ python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标�
 python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标卡片名称>" --require-router-alive
 ```
 
+`prepare-cards` 支持 `--router-config` 指向服务实际使用的监听文件。缺省时先查 `--settings` 所在目录下的 `router/router.json`，缺失时才采用 fleet 默认端口。`--port` 与 `--router-host` 可分别显式覆盖，IPv6 回环地址在生成卡片 URL 时带方括号。
+
 ### 4. 交接模式切换与受管围栏精确卸载
 
 - **切换或关闭 Codex 与 Claude Code 长会话交接门禁**：在 `advisory` 与 `enforce` 间切换仅更新 `hooks/state/handoff/policy.json`，保持 `hooks.json` 与 `settings.json` 字节不变。切至 `off` 时一并移除 `PostCompact` 与 `UserPromptSubmit` 托管事件，Codex 须重新执行 `/hooks` 确认信任：
@@ -177,7 +179,7 @@ python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标�
   python -B -X utf8 install.py --app codex --codex-handoff-mode off
   python -B -X utf8 install.py --app claude --claude-handoff-mode off
   ```
-- **一键精确卸载（`install.py --uninstall`）**：自动剥离受管插件、受管钩子条目、只读代理与 `<!-- user-guard:managed:start/end -->` 受管规则块，完整保留用户前置与后置自定义规则、同级 `fleet_profile.local.json`、自定义钩子、MCP 服务、`.codex/skills/.system` 内置技能与 SQLite 状态库：
+- **精确卸载。** `install.py --uninstall` 先对选中端完整预检，再移除可证明受管的资产。保留围栏外正文、未知钩子辅助模块、私有配置及自定义路由。空的受管路由目录可处理 Windows 只读属性；仍含用户文件的目录保留。
   ```powershell
   python -B -X utf8 install.py --uninstall --dry-run   # 预演待移除的受管路径
   python -B -X utf8 install.py --uninstall             # 执行受管资产精确卸载（可配 --app 指定单端）

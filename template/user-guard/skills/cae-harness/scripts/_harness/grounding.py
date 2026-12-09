@@ -192,6 +192,39 @@ _NON_BYTE_UNIT_CTX_RE = re.compile(
 
 _EXPLICIT_BYTE_KEY_RE = re.compile(r'(?:bytes?|octets?|kib|mib|gib|kb|mb|gb)', re.I)
 
+# Identifiable limits in upstream operator documentation have a single owner.
+# A capacity used by an unrelated subsystem is not evidence for these claims.
+_OWNED_CAPACITIES = {
+    'MAX_TOOL_PAYLOAD_BYTES': ('template/user-guard/hooks/_lib/hook_io.py',
+                               re.compile(r'钩子(?:输入|载荷)|\bhook\s+(?:input|payload)\b|\bPreToolUse\b.{0,16}(?:载荷|payload)', re.I)),
+    '_RASTER_LIMIT': ('template/user-guard/skills/cae-harness/scripts/coverage_gate.py',
+                      re.compile(r'(?:栅格|像素)(?:解码|渲染)?(?:内存|预算|上限)|渲染像素预算|\braster\s+(?:limit|budget)\b', re.I)),
+}
+
+
+def _declared_byte_product(text, name):
+    match = re.search(rf'(?m)^{re.escape(name)}\s*=\s*([^\n#]+)', text)
+    if match is None:
+        return None
+    expr = match[1].strip().replace('_', '')
+    shift = re.fullmatch(r'(\d+)\s*<<\s*(\d{1,2})', expr)
+    if shift:
+        return int(shift[1]) << int(shift[2])
+    if re.fullmatch(r'\d+(?:\s*\*\s*\d+)*', expr):
+        value = 1
+        for factor in expr.split('*'):
+            value *= int(factor)
+        return value
+    return None
+
+
+def _capacity_subject(clause):
+    matches = []
+    for name, (_, terms) in _OWNED_CAPACITIES.items():
+        for match in re.finditer(rf'{re.escape(name)}\b|(?:{terms.pattern})', clause, terms.flags):
+            matches.append((match.start(), name))
+    return max(matches)[1] if matches else None
+
 
 def _capacity_to_bytes(raw_val, family):
     scale = _CAP_UNIT_SCALES.get(family)
@@ -415,6 +448,7 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
 
     words, flags, cjk2, numbers, repo_names, dynamic_file_globs = (set() for _ in range(6))
     capacity_units = {'kib': set(), 'mib': set(), 'gib': set(), 'bytes': set()}
+    declared_capacity_bytes = {}
 
     def add_text(text):
         low = text.lower()
@@ -460,6 +494,9 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
                     or fname in ('Makefile', 'makefile', 'GNUmakefile', 'configure')):
                 txt = anchor_text(fpath)
                 if txt:
+                    for name, (owner, _) in _OWNED_CAPACITIES.items():
+                        if rel == owner:
+                            declared_capacity_bytes[name] = _declared_byte_product(txt, name)
                     add_text(txt)
                     for pat in re.findall(r'([A-Za-z0-9_.-]*\{[^}\r\n]{1,32}\}[A-Za-z0-9_.-]*\.[A-Za-z0-9]+)', txt):
                         dynamic_file_globs.add(re.sub(r'\{[^}]+\}', '*', pat).lower())
@@ -481,6 +518,7 @@ def _build_grounding_anchor(root_dir, exclude_rels, allow_files=None, extra_allo
         'cjk2': cjk2,
         'numbers': numbers,
         'capacity_units': capacity_units,
+        'declared_capacity_bytes': declared_capacity_bytes,
         'repo_names': repo_names,
         'dynamic_file_globs': dynamic_file_globs,
     }
@@ -885,6 +923,17 @@ def _audit_single_doc_text(rel_path, doc_text, anchor, baseline_text='', *, is_u
                 anchor_bytes_set = anchor_caps_map.get('bytes', set())
                 base_bytes_set = baseline_cap_units.get('bytes', set())
                 cand_bytes = _capacity_to_bytes(norm_num, cap_family)
+                if is_upstream_repo and 'declared_capacity_bytes' in anchor:
+                    before = re.split(r'[。；;，,|\n]', prose_no_urls[:num_m.start()])[-1]
+                    subject = _capacity_subject(before)
+                    if (subject is None and re.search(r'\bPreToolUse\b\W*$', before, re.I)
+                            and re.match(r'[^。；;，,|\d]{0,24}(?:载荷|payload)', prose_no_urls[num_m.end():], re.I)):
+                        subject = 'MAX_TOOL_PAYLOAD_BYTES'
+                    if subject:
+                        if cand_bytes != anchor['declared_capacity_bytes'].get(subject) or cand_bytes is None:
+                            record(line_no, 'ungrounded_number', f'{raw_num} {unit}',
+                                   f'该容量与对应源码常量 {subject} 的字节数不符或缺少可核验声明')
+                        continue
                 cap_matched = (
                     norm_num in unit_anchor_set
                     or norm_num in unit_base_set

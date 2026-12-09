@@ -15,6 +15,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestFixtureIsolation(unittest.TestCase):
+    def test_platform_simulation_does_not_change_native_environment_api(self):
+        if __package__:
+            from ._fixture_environment import patch_environ
+        else:
+            from _fixture_environment import patch_environ
+        other = 'nt' if os.name == 'posix' else 'posix'
+        with mock.patch.object(os, 'name', other), patch_environ({'TEST_NATIVE_EMPTY': ''}):
+            child = subprocess.run([sys.executable, '-c',
+                                    "import os; assert os.getenv('TEST_NATIVE_EMPTY') == ''"], capture_output=True)
+            self.assertEqual(child.returncode, 0, child.stderr)
+
     def test_nested_decorator_restores_environment_for_each_call(self):
         if __package__:
             from ._fixture_environment import patch_environ

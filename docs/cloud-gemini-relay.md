@@ -44,7 +44,7 @@ python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/
 
 默认项目为只读。若已获准在指定项目执行可写任务，再显式增加 `--writable-workspace`。正式部署涉及宿主配置同步、部署目录写入和旧代理替换，应按预演清单取得相应授权。
 
-代理依赖按部署脚本的固定版本安装到 `bridge-home/node_modules`，启动时直接使用该安装入口。助手备份已有的 `bridge-config.json` 和 `mcp-config.json` 后重建配置，沿用有效的 `session_id`。部署记录写入 `service.json`，含 PID、UTC 启动时间、实际命令、日志路径和健康检查结果。
+代理使用部署脚本固定的依赖和启动入口。部署过程在控制目录加锁，保存原有配置字节，再核对监听身份并替换服务。`service.json` 记录当前阶段和健康结果。失败时还原旧配置，清除本次新建的配置，保留恢复错误及旧服务是否已停止的信息。恢复配置完成后仍应核对实际监听与健康端点。
 
 ### 3. 查看生成配置并连接 Edge
 
@@ -60,7 +60,7 @@ python -B -X utf8 tools/cloud-relay/deploy_web_bridge.py --bridge-home D:/Tools/
 | `allowed_roots` | 部署助手按 `workspace` 生成一个根目录，`writable` 控制可写验收任务 |
 | `verification_profiles` | 部署助手生成 `grounding` 和 `repo_full`，分别对应全仓文档校核及离线回归 |
 
-`target` 必须精确匹配一个配置根目录。输入文件与写范围使用明确的相对文件路径。当前接口接受单文件列表，拒绝整目录和通配范围。直接读取受行数及字节数约束，客户端配置、Git 内部文件和凭据类文件有独立路径保护。
+`target` 须精确匹配一个已配置根目录。每次请求列出 1–100 个相对文件路径，可写任务另列写范围。直接读取受行数及字节数约束，目录通配、客户端配置、Git 内部文件及私有运行状态按入口规则拒绝。
 
 上述检查覆盖桥接的直接读取入口，以及显式声明的 `files` 和 `write_scope`。`files` 定义派工输入清单，原生客户端的只读沙箱约束写入。子进程实际可读范围还取决于宿主权限和已启用的其他工具，部署验收应另行核对这些边界。
 
@@ -110,7 +110,7 @@ Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 3006
 
 ## 三、创建计划、批准与取回结果
 
-先用 `list_roots` 确认目标，再用 `read_file_slice` 核对所需文件。只读任务的 `kind` 可取 `review`、`direction`、`math` 或 `polish`，默认值为 `review`。将用户原话传入 `user_prompt`，保留点名要求。当前桥接计划固定使用 `full` 隔离级别。下面展示一次只读请求的参数，`files` 中的文件须已存在。
+用 `list_roots` 确认项目，再用 `read_file_slice` 核对文件和行号。`kind` 默认为 `review`，也可取 `direction`、`math` 或 `polish` 等只读任务。`user_prompt` 保存用户原话，网页入口固定使用 `full` 隔离。大文件的 `review` 或 `math` 可由计划器派生为多个只读分片，核对请求编号与原任务后再批准。
 
 ```json
 {
@@ -123,7 +123,7 @@ Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 3006
 }
 ```
 
-`plan_task` 返回 `ticket_id`、`plan_hash`、`chat_brief` 和计划明细路径，并依据现有 `cae-harness` 判据标明是否需要批准。
+`plan_task` 返回 `ticket_id`、`plan_hash`、`chat_brief` 和明细路径。若产生分片，适配器核对父流、分片顺序、原任务、引擎、隔离级别、文件集合与连续行段。相邻行段允许重叠，所有请求文件均须覆盖，输入摘要变更后需新建计划。
 
 - 只读任务且计划的 `is_heavy=false` 时，返回 `phase=ready` 和 `requires_approval=false`。随后可调用 `execute_task`，执行时由 `cae-harness` 重检任务阈值。
 - 重负载任务与可写 `gate` 返回 `awaiting_approval`。用户核对目标、模型、输入文件、写范围及验收命令后，在本机对相同请求和摘要登记批准。
@@ -141,7 +141,7 @@ MCP 的六项工具中没有批准入口。扩展的自动执行开关或卡片�
 
 `plan_task` 可选传入正整数秒数 `timeout`，该值进入单次计划并参与批准一致性核对。省略时沿用 `cae-harness` 现行默认值。
 
-任务符合放行条件后，在网页调用 `execute_task` 并传入同一 `request_id`。适配器启动独立工作进程，使用原计划或批准票据运行 `cae-harness` 的 `batch`。网页通过 `task_status` 查询进展，较长轨迹通过 `task_trace` 的字节游标续读。
+在网页对同一 `request_id` 调用 `execute_task`。持票任务使用已批准票据，轻任务按创建阶段核实的规格运行并重检轻任务阈值。分片轻任务保留原分片身份及精确行段。`task_status` 查询进展，`task_trace` 支持按字节游标续读。
 
 可写任务使用 `kind: "gate"`，目标根目录须已获写授权并配置为 `writable: true`。请求还须声明 `write_scope` 和 `verification_profile`。后者引用本机命令表，实际写范围和验收命令纳入计划供用户核对。执行沿用 `cae-harness` 的隔离工作区、验收和回写机制。
 
@@ -155,7 +155,7 @@ MCP 的六项工具中没有批准入口。扩展的自动执行开关或卡片�
 
 部署验收应依次检查指定文件读取、本机只读任务、断线后查询、重复提交，以及获批的限定范围写入。每项均须保留真实返回结果。连接状态和工具列表只能证明连接及接口发现，任务交付还需核对执行回执。
 
-`task_status` 返回完整回执或带本地路径的摘要。核对 `exit_code`、各流结果、`delivery_outcome`、Token 明细和变更核对链接。可写任务还须核对隔离修改是否已回写，失败或部分交付按回执如实记录。本机派工的详细验收约定见 [科学计算与工程研发工作流指南](workflow-guide.md)。
+`task_status` 返回完整回执或带本地路径的摘要。多片任务按批准的流标识、引擎、文件及行段逐项核对，只读性和隔离设置也须一致。遗漏分片、重复交卷或行段变化均按失败记录，即使子进程退出码为零。可写任务另查隔离修改是否已回写。详细验收约定见[日常工作流指南](workflow-guide.md)。
 
 ## 四、准备云盘同步与云端技能
 
@@ -208,17 +208,18 @@ python3 -B -X utf8 skills/user/cae-harness/scripts/cloud_handoff_guard.py prefli
 
 ## 六、本机核验合入
 
-等待批次与清单同步到本机，WSL2 用户先运行 `pull-handoff`。在目标仓库根目录调用上游配置仓的 `install.py`（或从上游配置仓显式传入 `--repo-root <目标仓库根目录>`）核验清单、Git 基准及本地重叠改动，解决冲突后预演合入。WSL2 与 Linux 将以下命令中的 `python` 换为 `python3`。
+WSL2 用户先运行 `pull-handoff`，核对批次目录及其同级清单已经到达。出站回执的 `host_merge_commands` 使用宿主自己的上游安装器。POSIX 环境在目标课题仓根目录设置 `USER_GUARD_INSTALLER`，值为可信上游 `install.py` 的绝对路径，依次运行回执给出的核验、预演和合入命令。Windows PowerShell 可按下例传入同一出站树摘要。
 
 ```powershell
 $repoScript = 'D:/Repos/Antigravity_Codex_ClaudeCode_DeepSeekHarness/install.py'
 $batchDir = '_gemini_handoff/20261206_demo_task'
-python -B -X utf8 $repoScript --verify-handoff $batchDir
-python -B -X utf8 $repoScript --apply-handoff $batchDir --dry-run
-python -B -X utf8 $repoScript --apply-handoff $batchDir
+$treeSha = '<从出站回执核对的 batch_tree_sha256>'
+python -B -X utf8 $repoScript --repo-root . --handoff-tree-sha256 $treeSha --verify-handoff $batchDir
+python -B -X utf8 $repoScript --repo-root . --handoff-tree-sha256 $treeSha --apply-handoff $batchDir --dry-run
+python -B -X utf8 $repoScript --repo-root . --handoff-tree-sha256 $treeSha --apply-handoff $batchDir
 git --no-pager status --short
 git --no-pager diff
 python -B -X utf8 -m unittest discover -s tests -p "test_*.py"
 ```
 
-合入器在写前逐文件再次检查源哈希，拒绝与本地改动或受忽略私有文件冲突的覆盖，并通过单文件原子替换写入目标路径（若中途因外部改动中断，请用 `git status` 与 `git diff` 核查已写入文件）。合入后运行全仓文档校核及更新涉及的本机专项验收。公理推导图的对象证明绑定与状态机案卷的终态升格按现行技能完成真内核校验和独立复演。确认测试通过、差异已审阅并提交后，可按保留策略清理已合入批次及清单。
+正式合入入口同时核对批次树摘要、清单、源文件字节与 Git 状态。工作区有未提交的重叠文件或自基准以来分叉时，先人工解决冲突，再预演合入。每个目标文件采用原子替换；遇到外部文件系统错误时用 `git status` 和 `git diff` 核查已完成部分。通过适用的文档、代码与算例测试，审阅并提交后再按保留策略清理批次。

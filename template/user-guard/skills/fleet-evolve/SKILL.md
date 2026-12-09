@@ -54,7 +54,16 @@ description: >
 
 ### 发版、标签与外部公共标识核验
 
-`fleet_state.py status`、`fleet_state.py clear` 与 `cae_harness.py check-grounding --target . --strict --doc-hygiene` 均只读校验 `template/user-guard/plugin.json`、`CHANGELOG.md` 与 `CITATION.cff` 版本一致，并输出本地 `release_sync` 标签滞后状态。版本推进时须先升版本号（严禁向已打标签的旧版本节继续追加提交，亦严禁移动或重打已发布标签）；开启不可变 Release 的远端发版严格执行两阶段顺序：先仅推送 `main` 并等待远端跨平台 CI 矩阵全部通过（确认仓库首页提交状态与 CI 徽章全绿、右侧 `About` 简介与当前架构定位一致），再创建推送 `V<version>` 标签、发布 GitHub Release 并核对 Zenodo Concept DOI 与版本归档。
+`fleet_state.py status` 提供本地 `release_sync` 状态，版本以 `template/user-guard/plugin.json` 为准。已经发布的标签和版本节保留原样。只有获准发新版本时才推进版本锚点。公开发布分两阶段：先经批准推送 `main` 并核对远端跨平台 CI、徽章及仓库 `About`，然后按审批创建推送 `V<version>` 标签、发布 GitHub Release 并核对 Zenodo Concept DOI 与版本归档。
+
+在 Codex 钩子外准备短时生产预检时，使用已安装的脚本和隔离 Python。例如，建标前执行以下只做预检的命令：
+
+```powershell
+$gate = "$HOME/.codex/skills/cae-harness/scripts/release_gate.py"
+python -I -B -X utf8 "$gate" check --repo . --tag V<X.Y.Z> --stage tag_create --prepare-hook
+```
+
+预检须对同一 `origin/main` 的 `ci.yml` 与当前提交核对必选作业和分页。`--prepare-hook` 成功时在本端受保护状态区生成 120 秒有效的回执。若网络失败后重新授权，在新授权后按当前阶段重新预检；本地已有正确标签时可用 `push_tag`，创建 Release 前可用 `release_create`。钩子核对阶段、对象、工作流运行、时效和当前状态后处理一次性额度。预检成功不授予推送或发布权限。
 
 ## 探测、实现与验证
 
@@ -88,7 +97,7 @@ python -B -X utf8 -m unittest discover -s tests -p "test_*.py" -v
 
 ## 提案、同步与重启复核
 
-触及审批节点时用 `fleet_state.py propose` 登记方案，全局同步先运行 `install.py --dry-run --yes` 展示完整路径待用户决定；获批后执行 `approve` 及同步，并用 `install.py --audit-upgrade` 核查 `summary.all_aligned` 与 `summary.evolution_signals`。主会话客户端升级或切换需重启时，以 `record-pass1`、`verify-pass2` 及 `clear --verified --readback-done --session-id "<重启后会话标识>"`（无活跃重启认领锁时可省略 `--session-id`）通过事实核验硬检查后归位：
+触及审批节点时，用 `fleet_state.py propose` 登记方案。全局安装先执行 `install.py --dry-run --yes` 后再按获批范围同步，并用 `--audit-upgrade` 读取 `summary.all_aligned` 与 `summary.evolution_signals`。主会话重启后依次执行 `record-pass1`、`verify-pass2` 和 `clear --verified --readback-done`。最后一步先在进程内核对文档，再用两个独立子进程核验公理静态门禁；缺少资源或核验失败时回执给出已完成检查和失败原因，不确认冷读完成。
 
 ```powershell
 python -B -X utf8 template/user-guard/skills/fleet-evolve/scripts/fleet_state.py --repo "<上游根目录>" status

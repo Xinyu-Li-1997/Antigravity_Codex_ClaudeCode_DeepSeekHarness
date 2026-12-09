@@ -17,6 +17,25 @@ class PaperQuantities(unittest.TestCase):
     def compare(self, before, after):
         return grounding._compare_tex_conservation('paper.tex', before, after)
 
+    def test_distinct_capacity_subjects_cannot_borrow_each_others_constants(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = {
+                'template/user-guard/hooks/_lib/hook_io.py': 'MAX_TOOL_PAYLOAD_BYTES = 4 * 1024 * 1024',
+                'template/user-guard/skills/cae-harness/scripts/coverage_gate.py': '_RASTER_LIMIT = 32 * 1024 * 1024',
+            }
+            for name, code in paths.items():
+                p = root / name
+                p.parent.mkdir(parents=True)
+                p.write_text(code + '\n', encoding='utf-8')
+            anchor = grounding._build_grounding_anchor(root, set())
+            for text, correct in [('钩子输入上限为 4 MiB。', True), ('钩子输入上限为 32 MiB。', False),
+                                  ('栅格渲染预算为 32 MiB。', True), ('栅格渲染预算为 4 MiB。', False),
+                                  ('钩子输入上限为 4096 KiB。', True)]:
+                with self.subTest(text=text):
+                    hits = grounding._audit_single_doc_text('example.md', text, anchor, is_upstream_repo=True)
+                    self.assertEqual(not hits, correct, hits)
+
     def test_quantities_and_unit_macros(self):
         for old, new, ok in (
             (r'\qty{12}{\milli\metre}', r'\SI{1.2}{\centi\meter}', True),
