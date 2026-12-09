@@ -227,12 +227,12 @@ def _load_fleet_models(canon: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str,
 
     def _infer_effort(slug: str, lightweight: bool = False, supported: Sequence[str] = ()) -> str:
         s_toks = _slug_tokens(slug)
+        if lightweight or bool(s_toks & fast_tags):
+            return "low"
         if supported:
             best_sup = _best_non_ultra_effort(supported)
             if best_sup:
                 return best_sup
-        if lightweight or bool(s_toks & fast_tags):
-            return "low"
         if canon == "agy":
             if bool(s_toks & code_fams):
                 return str(native_prof.get("coding_agent_tier") or "xhigh")
@@ -705,18 +705,21 @@ def build_command(
     elif canon == "dsh":
         cmd.append("dsh")
         if headed:
-            cmd.append("tui")
+            cmd.append("web")
         else:
-            cmd.extend(["--profile", "headless", "--json"])
-            cmd.extend(["--permission-mode", "read-only" if readonly else "workspace-write"])
-            cmd.extend(["--approval-policy", "never"])
+            cmd.extend(["--profile", "headless"])
             if model or effort:
-                patch: Dict[str, Any] = {}
+                patch: Dict[str, Any] = {"provider": "deepseek-official"}
                 if model:
                     patch["model"] = model
                 if effort:
                     patch["reasoningEffort"] = effort
                 cmd.extend(["--patch", json.dumps(patch)])
+            cmd.append("--json")
+            cmd.extend(["--permission-mode", "read-only" if readonly else "workspace-write"])
+            cmd.extend(["--approval-policy", "never"])
+            if resume:
+                cmd.extend(["--session-id", resume])
 
     return cmd
 
@@ -906,7 +909,6 @@ def run_peer_agent(
                     patch_overlay = [
                         {
                             "id": "agent-default-model",
-                            "name": "@deepseek-ai/dsh-agent-default-model",
                             "config": p_obj,
                         }
                     ]
@@ -1012,11 +1014,18 @@ def run_peer_agent(
             if l.startswith("{") and l.endswith("}"):
                 try:
                     parsed = json.loads(l)
-                    if isinstance(parsed, dict) and "content" in parsed:
-                        summary = str(parsed["content"])[:300]
-                        break
-                    if isinstance(parsed, dict) and "summary" in parsed:
-                        summary = str(parsed["summary"])[:300]
+                    if isinstance(parsed, dict):
+                        for skey in ("result", "content", "summary", "text"):
+                            sval = parsed.get(skey)
+                            if isinstance(sval, str) and sval.strip():
+                                summary = sval.strip()[:300]
+                                break
+                        else:
+                            item_obj = parsed.get("item")
+                            if isinstance(item_obj, dict) and isinstance(item_obj.get("text"), str) and item_obj["text"].strip():
+                                summary = item_obj["text"].strip()[:300]
+                                break
+                            continue
                         break
                 except Exception:
                     continue
