@@ -29,23 +29,16 @@
   - [coverage_gate.py](../template/user-guard/skills/cae-harness/scripts/coverage_gate.py) 展开并锁定算例与方法的必交项。可见内容、数值记录、跨格重复及现役批次血缘分别检查。图件证据不足写入待核计数，已验证计数仅纳入通过相应检查的产物。
   - [release_gate.py](../template/user-guard/skills/cae-harness/scripts/release_gate.py) 绑定远端、分支、提交、目标标签及可信工作流运行。相同提交的不同运行不得互补缺格，未读完的分页、未完成的作业和未通过的必选组合都会阻断。
   - [peer_agent.py](../template/user-guard/skills/cae-harness/scripts/peer_agent.py)：负责四端纯轻量标准库无头工兵对等派发、保持零假 HOME 登录会话与原子写出执行回执。
-- **真包化 [cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 与 13 个 `_harness/` 子模块**：在进程级导入锁下先完成祖先链与子模块非链接校验，再按物理路径装包：
+- **微内核化 [cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 与 6 个 `_harness/` 子模块**：提供词法事实核验、科研门禁审计与四端调度支撑：
 
 | 子模块（`_harness/`） | 核心职责 |
 | --- | --- |
-| `_facade.py` | 线程安全运行时门面绑定与并发工作线程上下文透传 |
-| `_uguard.py` | 轻量化原语加载器，优先加载同级 `uguard_core.py`，仓内回退 `hooks/_lib/` 并保留等强度降级实现 |
-| `config.py` | 全局常量、两维平面与工作树枚举、确定性退出码表、标准回执与 `.tex` 限长禁代写 `PAPER_COMPACT_*` Schema、构建缓存忽略集与隔离兼容引擎选路 |
-| `catalog.py` | 模型目录解析、P0 点名锁定、任务风险升挡、执行画像与额度冷却门禁 |
-| `drivers.py` | 四端原生 CLI 参数构造（含 `agy` 只读 `--mode plan` 与 `codex` `resume`/`--ephemeral` 互斥）、`supports_streaming_stall_watchdog` 流式能力声明及零宿主指令泄漏净室隔离 |
-| `worktree.py` | 可写流工作树隔离（`git_worktree` 与 `temp_copy`）、只读 Git 子模块探测与无链接镜像、`--smoke-cmd` 零 Token 前置冒烟预检（含只读缓存父目录自动解锁）与四阶段逆序回滚原子回写 |
-| `observability.py` | 严格分离流式实质进展（`is_lease_progress`）与握手告警，通过单写线程维护 `live` 快照、逐流 `traces/` 及脱敏分层进度黑板 `board/` |
-| `engines.py` | 进程树监督、流式心跳滑动续租与停滞熔断、`_validate_schema` `maxLength` 硬校验、净室同次调用内 85% 软催收（排除本地假 UUID）与退出即焚解耦，以及独立预算零碰撞 `Fresh Successor Synthesis Turn`（`delivery_mode="successor_relay"`） |
+| `catalog.py` | 模型目录解析、P0 点名锁定与执行画像 |
+| `config.py` | 全局常量、确定性退出码表、构建缓存忽略集与平台路径适配 |
+| `drivers.py` | 四端原生 CLI 参数构造与环境变量隔离 |
+| `grounding.py` | 零黑名单词法事实核验、文档卫生检查，以及 `--diff-ref`、`--before` 科学数值与定理环境守恒门禁 |
 | `upstream_audit.py` | 上游专属审计：SVG 像素几何检查与版本标签同步核验 |
-| `grounding.py` | 零黑名单词法事实核验、文档卫生检查、`--mode paper` 论文去脚手架与同行空证明偏移检测，以及 `--diff-ref`、`--before` 科学数值与定理环境守恒门禁 |
-| `reconcile.py` | 统一基线冻结、消费批次 `delivery_outcome`、核验 `gate` 真终态（含 `verify_dirty_worktree`）并输出对账表 |
-| `read_plan.py` | 读前双维度评估、按语法与 `.tex` 章节边界的行段切分（`micro_shard_readonly_files`）、`--emit-native-workflow`（`sharded` 与 `heterogeneous-boost` 模式）静态可核验脚本生成及跨端 `cross-check` |
-| `dispatch.py` | 负责平面与隔离选择、单次调用、分片批处理和恢复。只读复用核验源文件及 `ref_files` 摘要、行段和运行配置。可写工作树采用双围栏检查，按实际结果输出草稿补丁及 `<run_id>_bill.md` |
+| `_uguard.py` | 轻量化原语加载器，优先加载同级 `uguard_core.py`，仓内回退 `hooks/_lib/` 并保留等强度降级实现 |
 
 ### 3. 全仓顶层模块分工与双工作区隔离
 
@@ -74,7 +67,7 @@
 可用性核查分为互不干扰的两阶段：
 
 1. **维护期联网评估（`fleet-evolve`）**：联网核查四端 CLI 与模型演进，消费 `--audit-upgrade` 产出的 `capability_matrix` 与 `evolution_signals`，大版本主力交互端（`epoch_primary_client`）切换与推荐矩阵调整均须经用户审定。
-2. **派工前纯离线复查（`cae_harness.py plan`）**：默认仅核查本机可执行文件、凭据、本地回环路由、Codex 滚动占用、有效期内 Antigravity 额度缓存（`cae_usage_cache.json`）、CC Switch 卡片计费与冷却记录。需要更新实时余量时显式传 `--refresh-usage` 或 `--discover-models`。
+2. **派工前纯离线复查**：默认仅核查本机可执行文件、凭据、滚动占用与冷却记录。需要更新模型余量时进行只读状态核验。
 
 `fleet_profile.json` 的顶层配置结构如下（测试可用 `CAE_FLEET_PROFILE` 与 `CAE_FLEET_PROFILE_LOCAL` 隔离覆盖）：
 
@@ -103,7 +96,7 @@
 1. **工作区、UNC 与显式禁区。** 原生适配器保留宿主提供的工作区。缺省时使用当前检出边界，普通子目录可回到本仓根，独立嵌套仓不会自动继承外层仓库。网络工作目录先做词法筛查，再检查本机文件。`deny_read_paths` 与 `deny_write_paths` 分别约束读取和写入。
 2. **主力端同端原生编排免票直通与可信 `/teamwork` 单目录绑定**：工作区内主力交互端（`antigravity`）及同端原生多代理工具全面免除外置流计数与票据确认。当主会话真实磁盘轨迹存在人类 `USER_INPUT` `/teamwork` 指令时，在受保护 `state_dir` 登记带 `72` 小时 TTL 与非链接校验的单一 `~/teamwork_projects/<具体项目子目录>` 写白名单，供主会话与 Phase 2 派生子代理共享并回溯原仓锚点（严拒提示词伪造与兄弟项目目录访问）。
 3. **硬拦截裸调无头 CLI 与模型自签 `ack-bill`**：拆壳拦截 `codex exec`、`claude -p`、`dsh --profile headless`、`agy task`、`agy -p` 等裸调命令，并在带钩子会话中硬拒绝模型通过命令行自调 `cae_harness.py ack-bill` 绕过完工核对。
-4. **硬核验外部重负载票据与高危发布操作**：外部重负载核验当前会话有效 `APPROVED` 票据的 `--plan-dir`、`--isolation`、`--write-scope` 子集与 `--verify-cmd` 一致性。分支推送、标签变更与创建 Release 需要明确批准。Antigravity 和 Claude Code 由宿主确认，Codex 在交互主会话内核对操作授权。
+4. **硬核验高危发布操作**：分支推送、标签变更与创建 Release 需要明确批准。Antigravity 和 Claude Code 由宿主确认，Codex 在交互主会话内核对操作授权。
 5. **操作边界核验。** 静态检查对已核实的调用参数应用例外。识别内联 Python 测试包装器只影响相应子进程节点。PowerShell 清理须符合完整模板并逐个确认直属子项。同一脚本中的其他操作继续检查。`run_workflow` 校验 `Args`，只读 `manage_task` 与受保护状态目录分别按对应约束处理。
 
 Codex 在 `UserPromptSubmit` 登记独立的用户授权，消费前复核用户来源、回合、授权内容、仓库、唯一 `origin`、引用和提交。一次发布动作仅消费一次。网络失败后，只有新授权及相符的标签对象、远端状态和生产 CI 证据才允许续接剩余步骤。耗时预检可在钩子外进行，钩子只消费短时、完整绑定的证明，操作方法见[fleet-evolve 发版规程](../template/user-guard/skills/fleet-evolve/SKILL.md#发版标签与外部公共标识核验)。
@@ -143,7 +136,7 @@ $$
 W_{\text{eff}} = \left\lfloor W_{\text{selected}} \times \frac{p_{\text{eff}}}{100} \right\rfloor, \quad C_{\text{plan}} = \min(W_{\text{eff}},\, W_{\text{compact}}), \quad B_{\text{input}} = \left\lfloor \alpha C_{\text{plan}} \right\rfloor
 $$
 
-`read-plan` 同时结合非内联工具分页读取块数预算（`exceeds_tool_read_budget`）输出有界分片建议，并供 `plan` 与 `audit` 对单流超阈值只读目标自动执行行段微片化或超预算失败关闭拦截。
+调度层结合工兵安全预算执行轻量派发，对只读分析与受限编辑任务进行规范化参数构造。
 
 ## 五、受管围栏声明式安装、上游维护、本地路由与精确卸载
 

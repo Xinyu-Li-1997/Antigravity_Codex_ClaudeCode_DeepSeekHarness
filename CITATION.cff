@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的双环境多客户端配置与验证工具"
 message: "If you use this software or workflow specification in academic research or engineering projects, please cite it using the metadata below."
 type: software
-version: "5.1.1"
-date-released: "2026-12-08"
+version: "6.0.0"
+date-released: "2026-12-09"
 authors:
   - family-names: Li
     given-names: Xinyu

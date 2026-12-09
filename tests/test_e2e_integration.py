@@ -3409,9 +3409,7 @@ raise SystemExit(module.main(sys.argv[3:]))
             self.assertIn("install.py", all_managed)
             self.assertIn("README.md", all_managed)
 
-        # 按 R0 单点归属原则：单流省略 S1 销账细则由 cae-harness/SKILL.md 单点维护，不再强制广播复读进 6 份文档；
-        # 全仓所有文档均不得残留旧版模糊表述。
-        s1_clause = "省略默认流号 `S1` 时须匹配具体模型名，仅在未记录具体模型名时可用任务状态词替代"
+        # 按 R0 单点归属原则：全仓所有文档均不得残留旧版模糊表述。
         s1_docs = (
             TEMPLATE_DIR / "rules" / "AGENTS.md",
             REPO_ROOT / "AGENTS.md",
@@ -3421,7 +3419,6 @@ raise SystemExit(module.main(sys.argv[3:]))
             TEMPLATE_DIR / "skills" / "fleet-evolve" / "SKILL.md",
         )
         harness_skill_text = (TEMPLATE_DIR / "skills" / "cae-harness" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn(s1_clause, harness_skill_text, "cae-harness/SKILL.md 须作为单流省略 S1 销账契约的唯一真源")
         for doc_path in s1_docs:
             rel_doc = doc_path.relative_to(REPO_ROOT).as_posix()
             doc_body = doc_path.read_text(encoding="utf-8")
@@ -3431,10 +3428,9 @@ raise SystemExit(module.main(sys.argv[3:]))
         wf_text = (REPO_ROOT / "docs" / "workflow-guide.md").read_text(encoding="utf-8")
         self.assertNotIn("单轮 `gate`", wf_text)
 
-        self.assertIn("禁止微调 `engine`", harness_skill_text)
-        self.assertIn('"$HARNESS" probe --caller auto --redact', harness_skill_text)
-        self.assertIn('"$HARNESS" assess --caller auto --redact', harness_skill_text)
-        self.assertIn("还会校验 `--write-scope`（须为获批范围子集）与 `--verify-cmd` 一致性", harness_skill_text)
+        self.assertIn("peer_agent.py", harness_skill_text)
+        self.assertIn("coverage_gate.py", harness_skill_text)
+        self.assertIn("release_gate.py", harness_skill_text)
         self.assertNotIn("以下从技能目录运行", harness_skill_text)
 
         auditor_toml = tomllib.loads((REPO_ROOT / "template" / "codex" / "agents" / "readonly-auditor.toml").read_text(encoding="utf-8"))
