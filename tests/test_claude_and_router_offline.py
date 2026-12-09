@@ -1460,13 +1460,15 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
 
     def test_custom_rule_collision_markdown_variants_and_rules_equal(self):
         template = self.source / "template/user-guard/rules/AGENTS.md"
+        legacy = "\n".join(line for line in template.read_text(encoding="utf-8").splitlines()
+                           if line not in (installer._MANAGED_RULES_START_MARKER, installer._MANAGED_RULES_END_MARKER))
         target = self.codex / "AGENTS.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         prefixes = ("", "- ", "* ", "+ ", "1. ", "**", "*", "- **", "### ", "  2. **")
         for prefix in prefixes:
             with self.subTest(prefix=prefix):
                 tail = "## 工具与本机\n" + prefix + "R10. 编译器\n" + prefix + "R11. 编辑器\n"
-                target.write_text(template.read_text(encoding="utf-8") + "\n" + tail, encoding="utf-8")
+                target.write_text(legacy + "\n\n" + tail, encoding="utf-8")
                 self.assertFalse(installer._rules_equal(target.read_bytes(), template.read_bytes()))
                 installer._sync_global_rules(template, target, "fixture", False)
                 text = target.read_text(encoding="utf-8")

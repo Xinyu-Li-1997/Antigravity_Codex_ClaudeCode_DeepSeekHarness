@@ -637,7 +637,10 @@ class InstallerAndRulesV50Tests(unittest.TestCase):
         self.assertTrue(self.installer._rules_equal(synced_raw, tpl_path.read_bytes(), client='codex'))
         synced_txt = synced_raw.decode('utf-8-sig')
         self.assertIn('课题专属顶层声明', synced_txt)
-        self.assertIn('L1. 自定义本地编译器', synced_txt)
+        self.assertTrue(synced_raw.endswith(tail.encode("utf-8")))
+        drifted = synced_raw.replace(b"**R0.", b"**Z0.", 1)
+        self.assertNotEqual(drifted, synced_raw)
+        self.assertFalse(self.installer._rules_equal(drifted, tpl_path.read_bytes(), client='codex'))
 
         # 半边损坏围栏在卸载时必须 fail-closed 抛错，绝不误删用户文字
         corrupt_file = self.root / 'CORRUPT_AGENTS.md'
@@ -653,7 +656,7 @@ class InstallerAndRulesV50Tests(unittest.TestCase):
         self.assertTrue(restored_raw.startswith(b'\xef\xbb\xbf'))
         restored_txt = restored_raw.decode('utf-8-sig')
         self.assertIn('课题专属顶层声明', restored_txt)
-        self.assertIn('L1. 自定义本地编译器', restored_txt)
+        self.assertTrue(restored_raw.endswith(tail.encode("utf-8")))
         self.assertNotIn('<!-- user-guard:managed:end -->', restored_txt)
 
         # 2) --uninstall 对存在 fleet_profile.local.json 的目录保留私有文件，不存在时整目录删除

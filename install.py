@@ -22,6 +22,7 @@ import copy
 from dataclasses import dataclass, field
 import datetime
 import hashlib
+import io
 import importlib.metadata
 import json
 import os
@@ -2875,101 +2876,59 @@ def _find_custom_rules_tail_start(text: str) -> Optional[int]:
     return _inspect_rules_sections(text).tail_start
 
 
-def _is_legacy_managed_rules_prefix(prefix_text: str) -> bool:
-    """判断无标准 `## 工具与运行环境` 锚点时，自定义 `## 工具与...` 标题前的前文是否属于旧版受管模板。"""
-    stripped = prefix_text.lstrip("\ufeff").strip()
-    if stripped.startswith(_MANAGED_RULES_START_MARKER):
-        stripped = stripped[len(_MANAGED_RULES_START_MARKER) :].strip()
-    if not stripped:
-        return True
-    if stripped == "# 旧规则":
-        return True
-    if re.match(r"^#[ \t]+用户规则（[^）\r\n]*）[ \t]*(?:\r?\n|$)", stripped):
-        return True
-    return False
+def _is_legacy_managed_rules_prefix(text: str) -> bool:
+    head = text.lstrip().removeprefix(_MANAGED_RULES_START_MARKER).lstrip()
+    return head.partition("\n")[0].rstrip() == "# 用户规则（全局生效）" and _has_managed_rules_signature(head)
 
 
-def _wrap_preserved_custom_rules(existing: str, prefix: str, newline: str) -> str:
-    preserved_raw = _migrate_local_env_collisions(existing.strip())
-    if re.match(rf"^##[ \t]+{re.escape(_PRESERVED_CUSTOM_RULES_HEADING[3:])}(?:\s|$)", preserved_raw):
-        custom_tail = preserved_raw + newline
-    else:
-        custom_tail = _PRESERVED_CUSTOM_RULES_HEADING + newline * 2 + preserved_raw + newline
-    return (prefix.replace("\n", newline) + newline * 2 if prefix else "") + custom_tail
+def _preserved_rules_header(newline: str) -> str:
+    return newline + _PRESERVED_CUSTOM_RULES_HEADING + newline * 2
 
 
 def _merge_global_rules(existing: str, template_text: str) -> str:
-    """将客户端裁剪后的模板与既有规则合并：优先按显式受管围栏无损保留前后自定义区，同时兼容旧版无围栏文件。"""
-    has_str_bom = existing.startswith("\ufeff")
-    body = existing[1:] if has_str_bom else existing
+    """保留自定义区原有字节，仅在确认旧受管头时执行历史尾段迁移。"""
+    bom = "\ufeff" if existing.startswith("\ufeff") else ""
+    body = existing.removeprefix("\ufeff")
     newline = "\r\n" if "\r\n" in body else "\n"
-    prefix = template_text.lstrip("\ufeff").rstrip()
+    managed = template_text.lstrip("\ufeff").rstrip().replace("\n", newline)
     span = _find_managed_rules_fence_span(body, allow_truncated_header=True)
     if span is not None:
-        start_idx, end_idx = span
-        before_raw = body[:start_idx]
-        after_raw = body[end_idx:]
-        managed_block = prefix.replace("\n", newline)
-        parts: List[str] = []
-        if before_raw.strip():
-            parts.append(before_raw.rstrip("\r\n") + newline * 2)
-        parts.append(managed_block)
-        if after_raw.strip():
-            migrated_after = _migrate_local_env_collisions(after_raw.lstrip("\r\n"))
-            if not migrated_after.endswith("\n"):
-                migrated_after += newline
-            parts.append(newline * 2 + migrated_after)
-        else:
-            parts.append(newline)
-        merged_fenced = "".join(parts)
-        return ("\ufeff" if has_str_bom else "") + merged_fenced
+        start, end = span
+        marker_line = body[start:end]
+        marker_eol = "\r\n" if marker_line.endswith("\r\n") else ("\n" if marker_line.endswith("\n") else "")
+        tail = body[end:]
+        return bom + body[:start] + managed + marker_eol + tail
 
     info = _inspect_rules_sections(body)
+    if body and not _is_legacy_managed_rules_prefix(body[:info.tail_start]) and body.rstrip() != managed:
+        return bom + managed + newline + _preserved_rules_header(newline) + body
     if info.tail_start is not None:
-        if not info.standard_env_seen and not _is_legacy_managed_rules_prefix(body[:info.tail_start]):
-            # 首次接管无标准 `## 工具与运行环境` 的用户规则文件、且含自定义 `## 工具与...` 标题时，完整保留标题前用户正文与该标题章节。
-            out = _wrap_preserved_custom_rules(body, prefix, newline)
-            return ("\ufeff" if has_str_bom else "") + out
-        custom_tail = _migrate_local_env_collisions(body[info.tail_start:])
-        # 旧版安装器为尾段补一个末尾换行，继续兼容这一输出约定。
-        if not custom_tail.endswith("\n"):
-            custom_tail += newline
-        sep = (newline * 2 if info.had_blank_before_tail else newline) if info.tail_kind == "inline" else (newline * 2)
-        out = (prefix.replace("\n", newline) + sep if prefix else "") + custom_tail
-        return ("\ufeff" if has_str_bom else "") + out
-    if body.strip() and not info.standard_env_seen and body.replace("\r\n", "\n").rstrip() != prefix:
-        # 首次覆盖非空且无受管锚点的既有用户规则文件时，完整保留为自定义尾段避免静默丢失。
-        out = _wrap_preserved_custom_rules(body, prefix, newline)
-        return ("\ufeff" if has_str_bom else "") + out
-    out = (prefix + "\n").replace("\n", newline)
-    return ("\ufeff" if has_str_bom else "") + out
+        tail = _migrate_local_env_collisions(body[info.tail_start:])
+        if not tail.endswith("\n"):
+            tail += newline
+        sep = newline if info.tail_kind == "inline" and not info.had_blank_before_tail else newline * 2
+        return bom + (managed + sep if managed else "") + tail
+    return bom + managed + newline
+
+
+def _plan_global_rules(template_path: Path, rules_path: Path, client: str) -> Optional[FileChange]:
+    _validate_path(template_path, directory=False, allow_hardlinks=True)
+    _validate_path(rules_path, directory=False)
+    raw = _decode_utf8(template_path, template_path.read_bytes()).replace("\r\n", "\n")
+    template_text = render_rules_for_client(raw, client) if client else raw
+    original = _read_optional_bytes(rules_path)
+    existing = _decode_utf8(rules_path, original or b"")
+    merged = _merge_global_rules(existing, template_text)
+    if existing == merged:
+        return None
+    bom = UTF8_BOM if (original or b"").startswith(UTF8_BOM) else b""
+    return FileChange(rules_path, original, bom + merged.encode("utf-8"))
 
 
 def _sync_global_rules(
     template_rules_path: Path, rules_path: Path, label: str, dry_run: bool, *, client: str = "",
 ) -> None:
-    """以按客户端裁剪后的完整模板更新规则，保留自定义尾段并迁移与标准规则冲突的编号。"""
-    if not template_rules_path.is_file():
-        return
-    raw_template = _decode_utf8(template_rules_path, template_rules_path.read_bytes()).replace("\r\n", "\n")
-    template_text = render_rules_for_client(raw_template, client) if client else raw_template
-
-    codex_agents = rules_path
-    original = _read_optional_bytes(codex_agents)
-    existing = _decode_utf8(codex_agents, original or b"")
-    merged = _merge_global_rules(existing, template_text)
-
-    if existing == merged:
-        print(f"[*] {label} 全局规则 {rules_path.name} 已是最新状态。")
-        return
-
-    if dry_run:
-        print(f"[Dry-Run] 将同步更新 {codex_agents} 全局规则")
-        return
-
-    content = (UTF8_BOM if (original or b"").startswith(UTF8_BOM) else b"") + merged.encode("utf-8")
-    _atomic_write(FileChange(codex_agents, original, content))
-    print(f"[+] 已同步更新 {label} 全局规则 {codex_agents}")
+    _apply_file_change(_plan_global_rules(template_rules_path, rules_path, client), dry_run)
 
 
 def _sync_codex_agents(codex_template_dir: Path, codex_root: Path, dry_run: bool = False) -> None:
@@ -3389,14 +3348,6 @@ def _sync_codex_hooks(
             scripts_updated.append(f"_lib/{lib_name}")
             if not dry_run:
                 _atomic_write(FileChange(dst_lib, original, src_bytes))
-        if dst_lib_dir.is_dir():
-            for existing_lib in sorted(dst_lib_dir.glob("*.py")):
-                if existing_lib.name not in CODEX_HOOK_LIB_FILES:
-                    _validate_path(existing_lib, directory=False)
-                    if dry_run:
-                        print(f"[Dry-Run CLEAN] 将清理 Codex 废弃共享库文件 {existing_lib}")
-                    else:
-                        existing_lib.unlink()
 
     if scripts_updated:
         action = "将同步" if dry_run else "已同步"
@@ -3434,11 +3385,6 @@ def _validate_codex_assets(
 ) -> None:
     """在双端任一目录写入前，检查目标路径及本次需要的全部 Codex 模板。"""
     _validate_path(codex_root / "config.toml", directory=False)
-    if not args.no_codex_rules:
-        source_rules = codex_template_dir.parent / "user-guard" / "rules" / "AGENTS.md"
-        _decode_utf8(source_rules, _validate_path(source_rules, directory=False, allow_hardlinks=True).read_bytes())
-        rules = _validate_path(codex_root / "AGENTS.md", directory=False)
-        _decode_utf8(rules, _read_optional_bytes(rules) or b"")
     if not args.no_codex_agents:
         source_agents = _validate_path(codex_template_dir / "agents", directory=True)
         if not source_agents.is_dir():
@@ -3474,10 +3420,6 @@ def _validate_codex_assets(
 
 
 # 六、Claude Code、路由器与 CC Switch 同步
-
-
-def _sync_claude_global_rules(template_rules_path: Path, claude_root: Path, dry_run: bool = False) -> None:
-    _sync_global_rules(template_rules_path, claude_root / "CLAUDE.md", "Claude Code", dry_run, client="claude")
 
 
 def _sync_claude_agents(claude_template_dir: Path, claude_root: Path, dry_run: bool = False) -> None:
@@ -3757,14 +3699,6 @@ def _sync_claude_hooks(
             original, content = _read_optional_bytes(target_lib), src_lib.read_bytes()
             if original != content:
                 _apply_file_change(FileChange(target_lib, original, content), dry_run)
-        if dst_lib_dir.is_dir():
-            for existing_lib in sorted(dst_lib_dir.glob("*.py")):
-                if existing_lib.name not in HOOK_LIB_FILES:
-                    _validate_path(existing_lib, directory=False)
-                    if dry_run:
-                        print(f"[Dry-Run CLEAN] 将清理 Claude 废弃共享库文件 {existing_lib}")
-                    else:
-                        existing_lib.unlink()
     # 阶段 2：先提交 settings.json 注册表，成功后再落盘 handoff/policy.json（避免注册表写入失败留下混合状态或断链）
     _apply_file_change(plan.change, dry_run)
     policy_change = _handoff_policy_file_change(hooks_dir / "state" / "handoff", plan.mode, plan.compact_limit)
@@ -3834,8 +3768,6 @@ def _validate_claude_assets(repo_root: Path, claude_root: Path, args: argparse.N
     _validate_path(claude_root, directory=True)
     _validate_path(claude_root / "settings.json", directory=False)
     sources = []
-    if not args.no_claude_rules:
-        sources.append((repo_root / "template/user-guard/rules/AGENTS.md", claude_root / "CLAUDE.md"))
     if not args.no_claude_agents:
         source_agents = _validate_path(repo_root / "template/claude/agents", directory=True)
         if not source_agents.is_dir():
@@ -3873,9 +3805,7 @@ def _validate_claude_assets(repo_root: Path, claude_root: Path, args: argparse.N
         sources.extend(_cc_router_files(repo_root / "template/claude/router", claude_root))
     for source, target in sources:
         _decode_utf8(source, _validate_path(source, directory=False, allow_hardlinks=True).read_bytes())
-        original = _read_optional_bytes(target)
-        if target.name == "CLAUDE.md":
-            _decode_utf8(target, original or b"")
+        _read_optional_bytes(target)
 
 
 # 七、零写入升级体检
@@ -4185,10 +4115,7 @@ def _rules_equal(actual_raw: bytes, expected_raw: bytes, *, client: str = "") ->
         return False
     if span is not None:
         start_idx, end_idx = span
-        return (
-            actual_text[start_idx:end_idx].rstrip() == expected_text.rstrip()
-            and _LOCAL_ENV_COLLISIONS.search(actual_text[end_idx:]) is None
-        )
+        return actual_text[start_idx:end_idx].rstrip() == expected_text.rstrip()
     info = _inspect_rules_sections(actual_text)
     if info.tail_start is not None:
         return (
@@ -5707,7 +5634,7 @@ class CodexSyncPlan:
     template_dir: Path
     full_sync: bool
     skill_dirs: List[Path]
-    sync_rules: bool
+    rules_change: Optional[FileChange]
     sync_agents: bool
     hooks_plan: Optional[CodexHooksPlan] = None
     config_change: Optional[FileChange] = None
@@ -5720,7 +5647,7 @@ class ClaudeSyncPlan:
     template_dir: Path
     skill_names: List[str]
     sync_skills: bool
-    sync_rules: bool
+    rules_change: Optional[FileChange]
     sync_agents: bool
     sync_hooks: bool
     with_cc_router: bool
@@ -5732,7 +5659,7 @@ class DshSyncPlan:
     dsh_root: Path
     template_dir: Path
     skill_names: List[str]
-    sync_rules: bool
+    rules_change: Optional[FileChange]
     sync_skills: bool
 
 
@@ -5777,8 +5704,7 @@ class ClientSyncAdapter:
         if plan.full_sync and plan.codex_root is not None:
             if not dry_run:
                 plan.codex_root.mkdir(parents=True, exist_ok=True)
-            if plan.sync_rules:
-                _sync_codex_global_rules(plan.template_dir / "rules" / "AGENTS.md", plan.codex_root, dry_run=dry_run)
+            _apply_file_change(plan.rules_change, dry_run)
             if plan.sync_agents:
                 _sync_codex_agents(plan.codex_template_dir, plan.codex_root, dry_run=dry_run)
             if plan.hooks_plan is not None:
@@ -5791,8 +5717,7 @@ class ClientSyncAdapter:
             for name in plan.skill_names:
                 mirror_sync_plugin(plan.template_dir / "skills" / name, plan.claude_root / "skills" / name, dry_run=dry_run)
             _clean_retired_upstream_skills(plan.claude_root / "skills", dry_run=dry_run)
-        if plan.sync_rules:
-            _sync_claude_global_rules(plan.template_dir / "rules/AGENTS.md", plan.claude_root, dry_run)
+        _apply_file_change(plan.rules_change, dry_run)
         if plan.sync_agents:
             _sync_claude_agents(plan.claude_template_dir, plan.claude_root, dry_run)
         if plan.sync_hooks:
@@ -5809,11 +5734,7 @@ class ClientSyncAdapter:
 
     @staticmethod
     def apply_dsh(plan: DshSyncPlan, *, dry_run: bool) -> None:
-        if plan.sync_rules:
-            _sync_global_rules(
-                plan.template_dir / "rules/AGENTS.md", plan.dsh_root / "AGENTS.md",
-                "DeepSeek Harness", dry_run, client="dsh",
-            )
+        _apply_file_change(plan.rules_change, dry_run)
         if plan.sync_skills:
             for name in plan.skill_names:
                 mirror_sync_plugin(plan.template_dir / "skills" / name, plan.dsh_root / "skills" / name, dry_run=dry_run)
@@ -5821,14 +5742,16 @@ class ClientSyncAdapter:
 
     @classmethod
     def execute(cls, plan: InstallPlan, *, dry_run: bool) -> None:
-        if plan.antigravity is not None:
-            cls.apply_antigravity(plan.antigravity, dry_run=dry_run)
-        if plan.codex is not None:
-            cls.apply_codex(plan.codex, dry_run=dry_run)
-        if plan.claude is not None:
-            cls.apply_claude(plan.claude, dry_run=dry_run)
-        if plan.dsh is not None:
-            cls.apply_dsh(plan.dsh, dry_run=dry_run)
+        for name, selected, apply in (
+            ("Antigravity", plan.antigravity, cls.apply_antigravity),
+            ("Codex", plan.codex, cls.apply_codex),
+            ("Claude", plan.claude, cls.apply_claude),
+            ("DSH", plan.dsh, cls.apply_dsh),
+        ):
+            if selected is not None:
+                print(f"[*] {name} 开始配置同步" if not dry_run else f"[*] {name} 开始预演")
+                apply(selected, dry_run=dry_run)
+                print(f"[*] {name} 配置同步完成" if not dry_run else f"[*] {name} 预演完成")
         if plan.retire_ccswitch and plan.ccswitch_admin is not None and plan.ccswitch_db is not None:
             result = plan.ccswitch_admin.retire_prompts_and_skills(
                 plan.ccswitch_db, purge=plan.purge_ccswitch_legacy, dry_run=dry_run,
@@ -5955,8 +5878,6 @@ def build_install_plan(
         dsh_root = validate_codex_home_target(dsh_root, repo_root, label="DSH")
         if any(_paths_overlap(dsh_root, other) for other in (default_plugin_root, default_codex_root, default_claude_root)):
             raise ValueError("DSH 目录不能与其他客户端配置目录相互包含")
-        if not args.no_dsh_rules:
-            _decode_utf8(dsh_root / "AGENTS.md", _read_optional_bytes(dsh_root / "AGENTS.md") or b"")
         if not args.no_dsh_skill:
             _validate_skill_targets([dsh_root / "skills" / name for name in skill_names])
 
@@ -6030,7 +5951,8 @@ def build_install_plan(
             template_dir=template_dir,
             full_sync=full_codex_sync,
             skill_dirs=codex_skill_dirs,
-            sync_rules=not args.no_codex_rules,
+            rules_change=(_plan_global_rules(template_dir / "rules/AGENTS.md", codex_root / "AGENTS.md", "codex")
+                          if codex_root is not None and not args.no_codex_rules else None),
             sync_agents=not args.no_codex_agents,
             hooks_plan=codex_hooks_plan,
             config_change=codex_config_change,
@@ -6051,7 +5973,8 @@ def build_install_plan(
             template_dir=template_dir,
             skill_names=skill_names,
             sync_skills=not args.no_claude_skill,
-            sync_rules=not args.no_claude_rules,
+            rules_change=(_plan_global_rules(template_dir / "rules/AGENTS.md", claude_root / "CLAUDE.md", "claude")
+                          if not args.no_claude_rules else None),
             sync_agents=not args.no_claude_agents,
             sync_hooks=not args.no_claude_hooks,
             with_cc_router=bool(args.with_cc_router),
@@ -6064,7 +5987,8 @@ def build_install_plan(
             dsh_root=dsh_root,
             template_dir=template_dir,
             skill_names=skill_names,
-            sync_rules=not args.no_dsh_rules,
+            rules_change=(_plan_global_rules(template_dir / "rules/AGENTS.md", dsh_root / "AGENTS.md", "dsh")
+                          if not args.no_dsh_rules else None),
             sync_skills=not args.no_dsh_skill,
         )
 
@@ -6106,8 +6030,9 @@ CLOUD_GEMINI_SKILL_NAMES: Tuple[str, ...] = (
 def _has_managed_rules_signature(normalized_text: str) -> bool:
     """确认规则文件确实包含受管 R0-R9 标准头段签名，防止误删恰巧含有同名章节标题的用户手写规则文件。"""
     return bool(
-        re.search(r"(?m)^-\s+\*\*R0\.", normalized_text)
-        and re.search(r"(?m)^-\s+\*\*R5\.", normalized_text)
+        re.search(r"(?m)^- \*\*R0\. (?:单源职责与机械守卫|内容归属、机械守卫与整篇重写|内容归属与整篇重写"
+                  r"|文件精简与整篇重写原则|文件最少与整篇重构原则|文件最少原则)\*\*", normalized_text)
+        and re.search(r"(?m)^- \*\*R5\. 防无声放大(?:审查)?\*\*", normalized_text)
     )
 
 
@@ -6118,33 +6043,28 @@ def _uninstall_global_rules(rules_path: Path, label: str, dry_run: bool) -> bool
     if original is None:
         return False
     raw_text = _decode_utf8(rules_path, original)
-    eol = "\r\n" if "\r\n" in raw_text else "\n"
-    existing = raw_text.replace("\r\n", "\n")
+    existing = raw_text
+    eol = "\r\n" if "\r\n" in existing else "\n"
     span = _find_managed_rules_fence_span(existing, allow_truncated_header=False)
     if span is not None:
         start_idx, end_idx = span
-        preamble = existing[:start_idx].strip()
-        tail = existing[end_idx:].strip()
-        if tail.startswith(_PRESERVED_CUSTOM_RULES_HEADING):
-            tail = tail[len(_PRESERVED_CUSTOM_RULES_HEADING) :].lstrip("\r\n").strip()
-        kept_blocks = [blk for blk in (preamble, tail) if blk]
+        restored = existing[:start_idx] + existing[end_idx:].removeprefix(_preserved_rules_header(eol))
     else:
         analysis = _inspect_rules_sections(existing)
-        if not (analysis.standard_env_seen and _has_managed_rules_signature(existing)):
+        if not (analysis.standard_env_seen and _is_legacy_managed_rules_prefix(existing[:analysis.tail_start])):
             print(f"[*] {label} 规则文件 {rules_path} 未包含受管标准头段，保持原样。")
             return False
         tail = existing[analysis.tail_start :].strip() if analysis.tail_start is not None else ""
         if tail.startswith(_PRESERVED_CUSTOM_RULES_HEADING):
             tail = tail[len(_PRESERVED_CUSTOM_RULES_HEADING) :].lstrip("\r\n").strip()
-        kept_blocks = [tail] if tail else []
-    if not kept_blocks:
+        restored = tail + eol if tail else ""
+    if not restored:
         if dry_run:
             print(f"[Dry-Run UNINSTALL] 将移除纯受管规则文件: {rules_path}")
         else:
             rules_path.unlink()
             print(f"[-] 已移除纯受管规则文件: {rules_path}")
         return True
-    restored = ("\n\n".join(kept_blocks) + "\n").replace("\n", eol)
     if dry_run:
         print(f"[Dry-Run UNINSTALL] 将剥离 {rules_path} 受管规则区并保留自定义规则")
     else:
@@ -6152,6 +6072,16 @@ def _uninstall_global_rules(rules_path: Path, label: str, dry_run: bool) -> bool
         _atomic_write(FileChange(rules_path, original, content))
         print(f"[-] 已剥离 {label} 受管规则区并完整还原自定义规则: {rules_path}")
     return True
+
+
+def _only_private_plugin_profile(root: Path) -> bool:
+    current = root
+    for name in ("skills", "cae-harness", "fleet_profile.local.json"):
+        if not current.is_dir() or list(current.iterdir()) != [current / name]:
+            return False
+        current = current / name
+        _validate_path(current, directory=name != "fleet_profile.local.json")
+    return current.is_file()
 
 
 def _remove_dir_preserving_local_profile(
@@ -6235,6 +6165,19 @@ def _hook_cmd_references_managed_script(hook_obj: Dict[str, Any], hooks_dir: Pat
     return False
 
 
+def _remove_owned_hook_libs(lib_dir: Path, names: Tuple[str, ...], dry_run: bool) -> None:
+    _validate_path(lib_dir, directory=True)
+    if not lib_dir.is_dir():
+        return
+    for name in names:
+        path = _validate_path(lib_dir / name, directory=False)
+        if path.is_file() and not dry_run:
+            path.unlink()
+    if not dry_run and not any(lib_dir.iterdir()):
+        lib_dir.chmod(lib_dir.stat().st_mode | stat.S_IWUSR)
+        lib_dir.rmdir()
+
+
 def _uninstall_codex_hooks_and_scripts(codex_root: Path, dry_run: bool) -> None:
     hooks_path = codex_root / "hooks.json"
     hooks_dir = codex_root / "hooks"
@@ -6309,7 +6252,7 @@ def _uninstall_codex_hooks_and_scripts(codex_root: Path, dry_run: bool) -> None:
                 else:
                     fp.unlink()
         if not still_uses_lib and "_lib" not in joined_custom:
-            _remove_validated_dir_tree(hooks_dir / "_lib", "Codex 钩子共享库 _lib", dry_run)
+            _remove_owned_hook_libs(hooks_dir / "_lib", CODEX_HOOK_LIB_FILES, dry_run)
         _remove_validated_dir_tree(hooks_dir / "__pycache__", "Codex 钩子缓存", dry_run)
         policy_fp = hooks_dir / "state" / "handoff" / "policy.json"
         if os.path.lexists(policy_fp):
@@ -6362,6 +6305,7 @@ def _uninstall_claude_router_managed_files(claude_root: Path, repo_root: Path, d
                 rfp.unlink()
     _remove_validated_dir_tree(router_dir / "__pycache__", "Claude 路由器缓存", dry_run)
     if not dry_run and router_dir.is_dir() and not any(router_dir.iterdir()):
+        router_dir.chmod(router_dir.stat().st_mode | stat.S_IWUSR)
         router_dir.rmdir()
         print(f"[-] 已移除空的 Claude 本地路由器目录: {router_dir}")
 
@@ -6433,7 +6377,7 @@ def _uninstall_claude_hooks_and_scripts(claude_root: Path, repo_root: Path, *, w
                 else:
                     fp.unlink()
         if not still_uses_lib and "_lib" not in joined_custom:
-            _remove_validated_dir_tree(hooks_dir / "_lib", "Claude 钩子共享库 _lib", dry_run)
+            _remove_owned_hook_libs(hooks_dir / "_lib", HOOK_LIB_FILES, dry_run)
         _remove_validated_dir_tree(hooks_dir / "__pycache__", "Claude 钩子缓存", dry_run)
         policy_fp = hooks_dir / "state" / "handoff" / "policy.json"
         if os.path.lexists(policy_fp):
@@ -6466,13 +6410,23 @@ def uninstall_managed_assets(
     uninstall_dsh: bool,
 ) -> Dict[str, Any]:
     """对选中客户端执行精确卸载：强制校验目标路径边界与受管指纹，绝不触碰用户自定义配置、router.json、.system 技能、MCP 服务与 SQLite 数据库。"""
+    selection = dict(uninstall_ag=uninstall_ag, uninstall_cx=uninstall_cx, uninstall_cl=uninstall_cl,
+                     uninstall_dsh=uninstall_dsh)
+    if not args.dry_run:
+        with contextlib.redirect_stdout(io.StringIO()):
+            _uninstall_selected(repo_root, args, dry_run=True, **selection)
+    return _uninstall_selected(repo_root, args, dry_run=args.dry_run, **selection)
+
+
+def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: bool,
+                        uninstall_ag: bool, uninstall_cx: bool, uninstall_cl: bool, uninstall_dsh: bool) -> Dict[str, Any]:
     template_dir = repo_root / "template" / "user-guard"
     managed_skills = sorted(set(_managed_skill_names(template_dir)) | set(UPSTREAM_ONLY_SKILLS))
     managed_agent_stems = ("readonly-auditor", "readonly-collaborator", "readonly-reader")
-    dry_run = bool(args.dry_run)
     removed_targets: List[str] = []
 
     if uninstall_ag:
+        print("[*] Antigravity 卸载预演" if dry_run else "[*] Antigravity 开始卸载")
         ag_dir = (
             Path(args.target_dir).expanduser().absolute()
             if args.target_dir
@@ -6487,15 +6441,17 @@ def uninstall_managed_assets(
                 with contextlib.suppress(OSError, ValueError):
                     parsed_pj = json.loads(pj_path.read_text(encoding="utf-8"))
                     is_user_guard_dir = isinstance(parsed_pj, dict) and parsed_pj.get("name") == "user-guard"
-            if not is_user_guard_dir:
+            if not is_user_guard_dir and not _only_private_plugin_profile(ag_dir):
                 raise ValueError(f"拒绝卸载非 user-guard 插件目录（缺少有效 user-guard plugin.json 指纹）: {ag_dir}")
-            if _remove_dir_preserving_local_profile(
+            if is_user_guard_dir and _remove_dir_preserving_local_profile(
                 ag_dir, "反重力 user-guard 插件目录", dry_run,
                 local_rel="skills/cae-harness/fleet_profile.local.json",
             ):
                 removed_targets.append(str(ag_dir))
+        print("[*] Antigravity 预演完成" if dry_run else "[*] Antigravity 卸载完成")
 
     if uninstall_cx:
+        print("[*] Codex 卸载预演" if dry_run else "[*] Codex 开始卸载")
         if args.codex_skills_dir:
             cx_skills_root = Path(args.codex_skills_dir).expanduser().absolute()
             validate_codex_home_target(cx_skills_root, repo_root, label="--codex-skills-dir")
@@ -6531,7 +6487,9 @@ def uninstall_managed_assets(
                     if _uninstall_global_rules(cx_root / "AGENTS.md", "Codex", dry_run=dry_run):
                         removed_targets.append(str(cx_root / "AGENTS.md"))
 
+        print("[*] Codex 预演完成" if dry_run else "[*] Codex 卸载完成")
     if uninstall_cl:
+        print("[*] Claude 卸载预演" if dry_run else "[*] Claude 开始卸载")
         cl_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
         cl_root = (
             Path(args.claude_home).expanduser().absolute()
@@ -6560,7 +6518,9 @@ def uninstall_managed_assets(
                 if _uninstall_global_rules(cl_root / "CLAUDE.md", "Claude", dry_run=dry_run):
                     removed_targets.append(str(cl_root / "CLAUDE.md"))
 
+        print("[*] Claude 预演完成" if dry_run else "[*] Claude 卸载完成")
     if uninstall_dsh:
+        print("[*] DSH 卸载预演" if dry_run else "[*] DSH 开始卸载")
         dsh_env = os.environ.get("DSH_HOME", "").strip()
         dsh_root = (
             Path(args.dsh_home).expanduser().absolute()
@@ -6578,6 +6538,7 @@ def uninstall_managed_assets(
             if not args.no_dsh_rules:
                 if _uninstall_global_rules(dsh_root / "AGENTS.md", "DeepSeek Harness", dry_run=dry_run):
                     removed_targets.append(str(dsh_root / "AGENTS.md"))
+        print("[*] DSH 预演完成" if dry_run else "[*] DSH 卸载完成")
 
     return {"status": "ok", "dry_run": dry_run, "touched": removed_targets}
 
@@ -6774,6 +6735,7 @@ def verify_handoff_batch(
     *,
     installer_root: Optional[Path] = None,
     require_manifest: bool = True,
+    expected_tree_sha256: str = "",
 ) -> Dict[str, Any]:
     """核验云端 _gemini_handoff/<批次> 目录的字节合规性、外置清单哈希与 Git 基线分叉状态（Fail-Closed）。"""
     script_repo = installer_root or Path(__file__).resolve().parent
@@ -6798,6 +6760,8 @@ def verify_handoff_batch(
     manifest_file = next((p for p in manifest_candidates if os.path.lexists(p)), None)
     manifest_verified: bool = False
     manifest_errors: List[str] = []
+    if expected_tree_sha256 and expected_tree_sha256 != preflight_rep.get("batch_tree_sha256"):
+        manifest_errors.append("当前批次内容与出站回执锁定的树摘要不一致")
     base_commit: Optional[str] = None
 
     actual_map = {
@@ -6941,6 +6905,10 @@ def verify_handoff_batch(
                             if matched_c is not None:
                                 git_diverged_files.append(matched_c)
 
+    else:
+        if base_commit:
+            git_check_errors.append("目标目录缺少 .git，无法核验交接基准")
+        git_dirty_overlaps.extend(rel for rel in actual_map if os.path.lexists(target_repo / rel))
     ok = bool(preflight_rep.get("ok")) and manifest_verified and not git_check_errors
     return {
         "ok": ok,
@@ -6966,10 +6934,12 @@ def apply_handoff_batch(
     *,
     dry_run: bool = False,
     installer_root: Optional[Path] = None,
+    expected_tree_sha256: str = "",
 ) -> Dict[str, Any]:
     """先执行 --verify-handoff 全量校验，通过后将交接批次原子写入仓库工作树（遇未提交重叠、Git 校验异常或基线分叉重叠一律阻断保护）。"""
     target_repo = _validate_path(Path(repo_root).expanduser().absolute(), directory=True)
-    ver = verify_handoff_batch(target_repo, batch_dir, installer_root=installer_root, require_manifest=True)
+    ver = verify_handoff_batch(target_repo, batch_dir, installer_root=installer_root, require_manifest=True,
+                               expected_tree_sha256=expected_tree_sha256)
     if not ver["ok"]:
         raise ValueError(
             f"交接批次未通过安全预检、清单校验或 Git 状态检查: "
@@ -7033,6 +7003,7 @@ def main() -> None:
     parser.add_argument("--verify-handoff", default="", help="只读核验云端 _gemini_handoff/<批次> 目录的字节安全、外置清单哈希与 Git 基线分叉，输出 JSON")
     parser.add_argument("--apply-handoff", default="", help="在通过 --verify-handoff 且无本地重叠分叉的前提下，将云端交接批次原子合入目标仓库")
     parser.add_argument("--repo-root", default="", help="显式指定 --verify-handoff / --apply-handoff 的目标 Git 仓库根目录（缺省优先取当前工作目录所属仓库）")
+    parser.add_argument("--handoff-tree-sha256", default="", help="核对出站回执锁定的交接批次树摘要")
     parser.add_argument("-y", "--yes", action="store_true", help="非交互自动确认（仅检测到单客户端时直接单独配置已安装的一端）")
     parser.add_argument("--target-dir", type=str, default="",
                         help="自定义反重力插件目录。配置 Zotero 时须采用 <配置目录>/plugins/user-guard 布局")
@@ -7112,7 +7083,8 @@ def main() -> None:
 
     if args.verify_handoff:
         try:
-            v_rep = verify_handoff_batch(_resolve_handoff_target_repo(), Path(args.verify_handoff), installer_root=repo_root)
+            v_rep = verify_handoff_batch(_resolve_handoff_target_repo(), Path(args.verify_handoff), installer_root=repo_root,
+                                         expected_tree_sha256=args.handoff_tree_sha256)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(json.dumps(v_rep, indent=2, ensure_ascii=False))
@@ -7122,7 +7094,8 @@ def main() -> None:
 
     if args.apply_handoff:
         try:
-            a_rep = apply_handoff_batch(_resolve_handoff_target_repo(), Path(args.apply_handoff), dry_run=args.dry_run, installer_root=repo_root)
+            a_rep = apply_handoff_batch(_resolve_handoff_target_repo(), Path(args.apply_handoff), dry_run=args.dry_run,
+                                        installer_root=repo_root, expected_tree_sha256=args.handoff_tree_sha256)
         except (OSError, ValueError) as exc:
             print(f"[!] 合入交接批次失败: {exc}", file=sys.stderr)
             sys.exit(1)

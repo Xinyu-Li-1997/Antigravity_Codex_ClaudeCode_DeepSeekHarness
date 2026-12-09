@@ -658,37 +658,13 @@ def run_preflight(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     ok = len(violations) == 0
     handoff_rel = f"_gemini_handoff/{batch_name}"
     quoted_handoff = shlex.quote(handoff_rel)
-    checksum_block = "\n".join(sha256_lines)
-    rel_list_block = "\n".join(entry["rel_path"] for entry in file_entries)
-    tag_seed = tree_hasher.hexdigest()[:12] if file_entries else "000000000000"
-    used_lines = set(rel_list_block.splitlines()) | set(checksum_block.splitlines())
-
-    def _safe_eof_tag(prefix: str) -> str:
-        cand = f"{prefix}_{tag_seed}"
-        while cand in used_lines:
-            cand += "_X"
-        return cand
-
-    eof_list = _safe_eof_tag("EOF_LIST")
-    eof_sha = _safe_eof_tag("EOF_SHA")
-    eof_files = _safe_eof_tag("EOF_FILES")
-    safe_checksum_block = "\n".join(f"{entry['sha256']}  ./{entry['rel_path']}" for entry in file_entries)
-    host_merge_commands = (
-        [
-            (
-                f"(set -euo pipefail\n"
-                f"cd {quoted_handoff}\n"
-                f"actual_list=$(find . -type f | sed 's|^\\./||' | LC_ALL=C sort)\n"
-                f"expected_list=$(cat <<'{eof_list}'\n{rel_list_block}\n{eof_list}\n)\n"
-                f"test \"$actual_list\" = \"$expected_list\"\n"
-                f"sha256sum -c <<'{eof_sha}'\n{safe_checksum_block}\n{eof_sha}\n"
-                f"while IFS= read -r rel; do d=$(dirname -- \"$rel\"); cur=\"../..\"; IFS=/ read -ra _segs <<< \"$d\"; for _s in \"${{_segs[@]}}\"; do [ -z \"$_s\" ] || [ \"$_s\" = \".\" ] && continue; cur=\"$cur/$_s\"; test ! -L \"$cur\"; done; test ! -L \"../../$rel\"; test ! -d \"../../$rel\"; mkdir -p -- \"../../$d\"; cp -f -- \"$rel\" \"../../$rel\"; done <<'{eof_files}'\n{rel_list_block}\n{eof_files}\n)"
-            ),
-            "git status --short && git diff  # 推荐优先使用上游 install.py --verify-handoff / --apply-handoff 校验合入",
-        ]
-        if ok
-        else []
-    )
+    installer = '"${USER_GUARD_INSTALLER:?set USER_GUARD_INSTALLER to the trusted upstream install.py}"'
+    prefix = f"python3 -B -X utf8 {installer} --repo-root . --handoff-tree-sha256 {tree_hasher.hexdigest()}"
+    host_merge_commands = [
+        f"{prefix} --verify-handoff {quoted_handoff}",
+        f"{prefix} --apply-handoff {quoted_handoff} --dry-run",
+        f"{prefix} --apply-handoff {quoted_handoff}",
+    ] if ok else []
 
     result: Dict[str, Any] = {
         "ok": ok,

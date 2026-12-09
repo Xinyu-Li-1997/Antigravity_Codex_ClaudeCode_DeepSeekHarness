@@ -467,7 +467,9 @@ class TestEndToEndIntegration(unittest.TestCase):
                 with self.subTest(newline=repr(newline)):
                     tail = newline.join(["## 本机特定约束", "R10. 本机构建。", "R11. 本机调试。",
                                          "## 附加约束", "完整保留后续内容。", ""])
-                    original = ("# 旧规则" + newline + "## 工具与运行环境  " + newline
+                    old_header = newline.join(("# 用户规则（全局生效）", "- **R0. 内容归属、机械守卫与整篇重写**。",
+                                               "- **R5. 防无声放大**。"))
+                    original = (old_header + newline + "## 工具与运行环境  " + newline
                                 + "R10. 旧标准规则。" + newline + tail).encode("utf-8")
                     target.write_bytes(original)
                     with contextlib.redirect_stdout(io.StringIO()):
@@ -1389,7 +1391,9 @@ class TestEndToEndIntegration(unittest.TestCase):
                     tail = newline.join(("## 工具与本机  ", "R10. 编译器。", "R11. 编辑器。",
                                          "- **R10. 构建说明。**", "- **R11. 调试说明。**",
                                          "R12. 其他编号不变。", "正文中的 R10. 与 R11. 不变。", ""))
-                    raw = ("# 旧规则" + newline * 2 + tail).encode("utf-8")
+                    old_header = newline.join(("# 用户规则（全局生效）", "- **R0. 内容归属、机械守卫与整篇重写**。",
+                                               "- **R5. 防无声放大**。"))
+                    raw = (old_header + newline * 2 + tail).encode("utf-8")
                     target.write_bytes(raw)
                     self.assertFalse(INSTALLER._rules_equal(raw, template.read_bytes()))
                     with contextlib.redirect_stdout(io.StringIO()):
@@ -1400,7 +1404,11 @@ class TestEndToEndIntegration(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), merged)
                     self.assertTrue(INSTALLER._rules_equal(merged, template.read_bytes()))
                     collision = (expected + "\n\n## 工具与本机\n- **R11. 撞号。**\n").encode("utf-8")
-                    self.assertFalse(INSTALLER._rules_equal(collision, template.read_bytes()))
+                    self.assertTrue(INSTALLER._rules_equal(collision, template.read_bytes()))
+                    self.assertEqual(INSTALLER._merge_global_rules(collision.decode(), expected).encode(), collision)
+                    drifted = collision.replace(b"**R0.", b"**Z0.", 1)
+                    self.assertNotEqual(drifted, collision)
+                    self.assertFalse(INSTALLER._rules_equal(drifted, template.read_bytes()))
                     before = target.stat().st_mtime_ns
                     with contextlib.redirect_stdout(io.StringIO()):
                         INSTALLER._sync_global_rules(template, target, "fixture", dry_run=False)
@@ -1435,7 +1443,8 @@ class TestEndToEndIntegration(unittest.TestCase):
                 "R10. 自定义子系统内存隔离上限配置说明。\n"
                 "R11. 自定义本地开发工作站环境与默认编辑器说明。"
             )
-            legacy_content = "# 用户规则（旧版）\n\n## 表达与背景\nR0. 旧版精简规则。\n\n" + custom_env_tail
+            legacy_content = ("# 用户规则（全局生效）\n\n- **R0. 内容归属、机械守卫与整篇重写**。\n"
+                              "- **R5. 防无声放大**。\n\n" + custom_env_tail)
             codex_agents.write_text(legacy_content, encoding="utf-8")
 
             tpl_rules = TEMPLATE_DIR / "rules" / "AGENTS.md"
@@ -2372,7 +2381,8 @@ class TestEndToEndIntegration(unittest.TestCase):
             codex_dir.mkdir()
             codex_agents = codex_dir / "AGENTS.md"
             codex_agents.write_text(
-                "# 用户规则（全局生效）\n- 旧规则\n\n## 工具与运行环境\n- **R10. 旧版环境说明**：旧内容\n",
+                "# 用户规则（全局生效）\n- **R0. 内容归属、机械守卫与整篇重写**。\n- **R5. 防无声放大**。\n"
+                "\n## 工具与运行环境\n- **R10. 旧版环境说明**：旧内容\n",
                 encoding="utf-8",
             )
             with contextlib.redirect_stdout(io.StringIO()):

@@ -364,13 +364,15 @@ class TestV31InstallerB1B2Offline(unittest.TestCase):
         tpl_path = REPO_ROOT / "template" / "user-guard" / "rules" / "AGENTS.md"
         tpl_bytes = tpl_path.read_bytes()
         rendered_codex = INSTALLER.render_rules_for_client(tpl_bytes.decode("utf-8"), "codex").rstrip()
+        legacy = "\n".join(line for line in rendered_codex.splitlines()
+                           if line not in (INSTALLER._MANAGED_RULES_START_MARKER, INSTALLER._MANAGED_RULES_END_MARKER))
 
         for case_name, sep in (("blank_line", "\n\n"), ("no_blank_line", "\n")):
             with self.subTest(case=case_name), tempfile.TemporaryDirectory(prefix="v31-b1-") as td:
                 target = Path(td) / "AGENTS.md"
                 # 用户直接在受管 `## 工具与运行环境` 末尾追加自定义条目（含冲突编号 R10./R11.）
                 custom_tail = "- R10. 本机专用求解器路径。\n- R11. 本机 GPU 队列说明。\n- 自定义项目备忘。\n"
-                target.write_text(rendered_codex + sep + custom_tail, encoding="utf-8")
+                target.write_text(legacy + sep + custom_tail, encoding="utf-8")
 
                 INSTALLER._sync_global_rules(tpl_path, target, "Codex", False, client="codex")
                 first = target.read_text(encoding="utf-8")
@@ -3979,7 +3981,7 @@ class TestV31CodexR1R3HardeningOffline(unittest.TestCase):
         self.assertIn("# 我的课题手记", first2)
         self.assertIn("重要标题前正文：网格收敛检验约定。", first2)
         self.assertIn("## 工具与编译链", first2)
-        self.assertIn("L1. 自定义工具条目。", first2)
+        self.assertIn(legacy_custom, first2)
         self.assertTrue(INSTALLER._rules_equal(target2.read_bytes(), tpl_bytes, client="codex"))
         INSTALLER._sync_global_rules(tpl_path, target2, "Codex", False, client="codex")
         self.assertEqual(target2.read_text(encoding="utf-8"), first2)

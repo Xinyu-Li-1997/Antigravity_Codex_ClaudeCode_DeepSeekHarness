@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -59,19 +60,11 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
             self.assertEqual([f["rel_path"] for f in out["files"]], ["NOTES.md", "src/flux.hpp"])
             self.assertEqual(out["files"][1]["sha256"], hashlib.sha256(code_bytes).hexdigest())
             self.assertEqual(out["host_merge_shell"], "WSL2 / Linux / Git Bash")
-            self.assertTrue(
-                any(
-                    "set -euo pipefail" in cmd
-                    and "actual_list=$(find" in cmd
-                    and "expected_list=$(cat" in cmd
-                    and "sha256sum -c" in cmd
-                    and "EOF_FILES_" in cmd
-                    and "test ! -L" in cmd
-                    and "cp -af" not in cmd
-                    for cmd in out["host_merge_commands"]
-                ),
-                out["host_merge_commands"],
-            )
+            self.assertEqual(len(out["host_merge_commands"]), 3)
+            for command in out["host_merge_commands"]:
+                self.assertIn(out["batch_tree_sha256"], shlex.split(command))
+                self.assertIn(f"_gemini_handoff/{batch.name}", shlex.split(command))
+                self.assertNotIn("cp ", command)
             actual_files = sorted(p.relative_to(batch).as_posix() for p in batch.rglob("*") if p.is_file())
             self.assertEqual(actual_files, ["NOTES.md", "src/flux.hpp"])
             self.assertTrue(manifest_out.is_file())
@@ -221,19 +214,65 @@ class TestCloudHandoffGuardPreflight(unittest.TestCase):
             self.assertTrue(any(v["rule"] == "UNSAFE_OR_LINKED_PATH" and "secret_dir" in v["rel_path"] for v in out["violations"]), out["violations"])
             self.assertFalse(manifest_out.exists())
 
-    def test_heredoc_delimiters_avoid_collision_with_eof_named_files(self) -> None:
+    def test_receipt_commands_use_guarded_installer_and_pin_reviewed_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            batch = Path(tmp) / "20261206_eof_names"
-            batch.mkdir()
+            repo = Path(tmp).resolve()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0")
+            git = ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                   "-c", "commit.gpgSign=false"]
+            def git_cmd(*args):
+                return subprocess.check_output([*git, *args], cwd=repo, env=env, text=True)
+            git_cmd("init", "-q")
+            dest = repo / "EOF"
+            dest.write_bytes(b"initial\n")
+            git_cmd("add", "EOF")
+            git_cmd("commit", "-qm", "baseline")
+            base = git_cmd("rev-parse", "HEAD").strip()
+            batch = repo / "_gemini_handoff/20261206_eof_names"
+            batch.mkdir(parents=True)
             (batch / "EOF").write_bytes(b"ok = 1\n")
             (batch / "EOF_LIST").write_bytes(b"ok = 2\n")
-            rc, out, stderr = _run_cli("preflight", "--batch-dir", str(batch))
+            manifest = batch.with_name(batch.name + "_MANIFEST.json")
+            def preflight():
+                return _run_cli("preflight", "--batch-dir", str(batch), "--base-commit", base, "--manifest-out", str(manifest))
+            rc, out, stderr = preflight()
             self.assertEqual(rc, 0, msg=f"{out} {stderr}")
-            merge_cmd = out["host_merge_commands"][0]
-            self.assertNotIn("<<'EOF'\n", merge_cmd)
-            self.assertNotIn("<<'EOF_LIST'\n", merge_cmd)
-            self.assertIn("<<'EOF_LIST_", merge_cmd)
-            self.assertIn("<<'EOF_FILES_", merge_cmd)
+            verify, preview, apply = [shlex.split(cmd) for cmd in out["host_merge_commands"]]
+            def invoke(tokens):
+                self.assertEqual(tokens[:4], ["python3", "-B", "-X", "utf8"])
+                self.assertIn("USER_GUARD_INSTALLER", tokens[4])
+                return subprocess.run([sys.executable, *tokens[1:4], str(_REPO_ROOT / "install.py"), *tokens[5:]],
+                                      cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8")
+            for cmd in (verify, preview):
+                proc = invoke(cmd)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(dest.read_bytes(), b"initial\n")
+            dest.write_bytes(b"local edits\n")
+            self.assertNotEqual(invoke(apply).returncode, 0)
+            self.assertEqual(dest.read_bytes(), b"local edits\n")
+            git_cmd("add", "EOF")
+            git_cmd("commit", "-qm", "local change")
+            self.assertNotEqual(invoke(apply).returncode, 0)
+            self.assertEqual(dest.read_bytes(), b"local edits\n")
+            base = git_cmd("rev-parse", "HEAD").strip()
+            _, out, _ = preflight()
+            apply = shlex.split(out["host_merge_commands"][-1])
+            saved = manifest.read_bytes()
+            manifest.unlink()
+            self.assertNotEqual(invoke(apply).returncode, 0)
+            manifest.write_bytes(saved)
+            (batch / "EOF").write_bytes(b"changed\n")
+            self.assertNotEqual(invoke(apply).returncode, 0)
+            self.assertEqual(preflight()[0], 0)
+            self.assertNotEqual(invoke(apply).returncode, 0, "old receipt must reject replacement batch and manifest")
+            self.assertEqual(dest.read_bytes(), b"local edits\n")
+            (batch / "EOF").write_bytes(b"ok = 1\n")
+            manifest.write_bytes(saved)
+            proc = invoke(apply)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(dest.read_bytes(), b"ok = 1\n")
+            self.assertEqual((repo / "EOF_LIST").read_bytes(), b"ok = 2\n")
 
     def test_rejects_multi_var_unquoted_secrets_and_leading_hyphen_names(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

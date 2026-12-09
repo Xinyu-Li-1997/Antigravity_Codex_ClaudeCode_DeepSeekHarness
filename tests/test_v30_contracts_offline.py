@@ -758,7 +758,7 @@ class TestWave2InstallAndFleetStateHardening(unittest.TestCase):
             first = target.read_text(encoding="utf-8")
             self.assertIn("## 本机自定义规则（安装前保留）", first)
             self.assertIn("请保留全部自定义说明", first)
-            self.assertIn("L1. 自定义工具。", first)
+            self.assertIn(user_orig, first)
             self.assertTrue(INSTALLER._rules_equal(target.read_bytes(), tpl.read_bytes(), client="claude"))
 
             # 重跑完全幂等，绝不重复套壳
