@@ -90,6 +90,7 @@ HOOK_LIB_FILES = (
     "process_guard.py",
     "transcript_adapter.py",
     "hook_io.py",
+    "sync_mirror.py",
 )
 CODEX_HOOK_LIB_FILES = (*HOOK_LIB_FILES,)
 CLAUDE_RETIRED_SCRIPTS = ("background_status.py", "read_delegation_guard.py", "receipts_stop.py")
