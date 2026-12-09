@@ -14,10 +14,14 @@ GUARD = ROOT / "template" / "user-guard"
 sys.path.insert(0, str(GUARD / "hooks"))
 sys.path.insert(0, str(GUARD / "skills" / "cae-harness" / "scripts"))
 
-from _harness import engines
+try:
+    from _harness import engines
+except ImportError:
+    engines = None
 import status_guard
 
 
+@unittest.skipIf(engines is None, "_harness.engines retired in V6.0.0")
 class WorkspaceBoundaryRegressions(unittest.TestCase):
     def test_snapshot_sync_staging_excludes_only_top_level_directories(self):
         with tempfile.TemporaryDirectory() as directory:

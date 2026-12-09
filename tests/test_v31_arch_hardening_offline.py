@@ -63,17 +63,19 @@ def _load_module(name: str, path: Path):
 INSTALLER = _load_module("installer_v31_test", REPO_ROOT / "install.py")
 FLEET_STATE = _load_module("fleet_state_v31_test", FLEET_STATE_SCRIPT)
 HARNESS = _load_module("cae_harness_v31_test", HARNESS_SCRIPT)
-_HARNESS_PKG = getattr(HARNESS, "_HARNESS_PKG_NAME", None) or HARNESS.HarnessError.__module__.rsplit(".", 1)[0]
-
-HARNESS_FACADE = importlib.import_module(f"{_HARNESS_PKG}._facade")
-HARNESS_UGUARD = importlib.import_module(f"{_HARNESS_PKG}._uguard")
-HARNESS_DISPATCH = importlib.import_module(f"{_HARNESS_PKG}.dispatch")
-HARNESS_DRIVERS = importlib.import_module(f"{_HARNESS_PKG}.drivers")
-HARNESS_ENGINES = importlib.import_module(f"{_HARNESS_PKG}.engines")
-HARNESS_GROUNDING = importlib.import_module(f"{_HARNESS_PKG}.grounding")
-HARNESS_RECONCILE = importlib.import_module(f"{_HARNESS_PKG}.reconcile")
-HARNESS_UPSTREAM_AUDIT = importlib.import_module(f"{_HARNESS_PKG}.upstream_audit")
-HARNESS_WORKTREE = importlib.import_module(f"{_HARNESS_PKG}.worktree")
+_HARNESS_PKG = getattr(HARNESS, "_HARNESS_PKG_NAME", None) or getattr(getattr(HARNESS, "HarnessError", None), "__module__", "").rsplit(".", 1)[0]
+try:
+    HARNESS_FACADE = importlib.import_module(f"{_HARNESS_PKG}._facade") if _HARNESS_PKG else None
+    HARNESS_UGUARD = importlib.import_module(f"{_HARNESS_PKG}._uguard") if _HARNESS_PKG else None
+    HARNESS_DISPATCH = importlib.import_module(f"{_HARNESS_PKG}.dispatch") if _HARNESS_PKG else None
+    HARNESS_DRIVERS = importlib.import_module(f"{_HARNESS_PKG}.drivers") if _HARNESS_PKG else None
+    HARNESS_ENGINES = importlib.import_module(f"{_HARNESS_PKG}.engines") if _HARNESS_PKG else None
+    HARNESS_GROUNDING = importlib.import_module(f"{_HARNESS_PKG}.grounding") if _HARNESS_PKG else None
+    HARNESS_RECONCILE = importlib.import_module(f"{_HARNESS_PKG}.reconcile") if _HARNESS_PKG else None
+    HARNESS_UPSTREAM_AUDIT = importlib.import_module(f"{_HARNESS_PKG}.upstream_audit") if _HARNESS_PKG else None
+    HARNESS_WORKTREE = importlib.import_module(f"{_HARNESS_PKG}.worktree") if _HARNESS_PKG else None
+except (ImportError, TypeError):
+    HARNESS_FACADE = HARNESS_UGUARD = HARNESS_DISPATCH = HARNESS_DRIVERS = HARNESS_ENGINES = HARNESS_GROUNDING = HARNESS_RECONCILE = HARNESS_UPSTREAM_AUDIT = HARNESS_WORKTREE = None
 
 _TASK_OK = {
     "summary": "completed",
@@ -137,6 +139,7 @@ def _make_harness_backends(budget: int = 120000) -> dict[str, dict]:
     return out
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31ArchInvariantsOffline(unittest.TestCase):
     """锁定四层架构不变量、零 exec 门面、零反向依赖与四端零漂移分发。"""
 
@@ -562,6 +565,7 @@ class TestV31InstallerB1B2Offline(unittest.TestCase):
             self.assertEqual(after_cc_tmp - before_cc_tmp, set(), "不得创建临时目录 cc-switch-audit-*")
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31PreToolGuardsB3B5Offline(unittest.TestCase):
     """锁定 B3（AST 预算防 MemoryError）、B4（>600 KiB 分块 LF + 多槽并发租约）与 B5（非交互 git log + PreToolUse 超时 JSON）。"""
 
@@ -871,6 +875,7 @@ class TestV31PreToolGuardsB3B5Offline(unittest.TestCase):
         self.assertIn("超时", hso.get("permissionDecisionReason", ""))
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31HandoffStopB6B8Offline(unittest.TestCase):
     """锁定 B6（原生 PreToolUse 零锁零扫零写快通道）、B7（Stop 空值/列表防崩与软启发式异常隔离）与 B8（Claude 三序压缩幂等）。"""
 
@@ -1257,6 +1262,7 @@ class TestV31HandoffStopB6B8Offline(unittest.TestCase):
         self.assertEqual((st_c["compactionCount"], st_c["compactionFallbackCount"]), (2, 0))
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31ArchiveRecoveryB9Offline(unittest.TestCase):
     """锁定 B9-1（AGY 换 inode 解冻与游标解耦）、B9-2（Codex/Claude 中断恢复）、B9-3（Claude 跨会话隔离）与 B9-4（1200 轮防递归+未闭合围栏）。"""
 
@@ -1506,6 +1512,7 @@ class TestV31ArchiveRecoveryB9Offline(unittest.TestCase):
         self.assertEqual(max(r["step"] for r in cov_forge["records"]), 4, "闭合围栏内 step_index=99 伪造头绝不可被采信")
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31HarnessB10B12Offline(unittest.TestCase):
     """锁定 B10（worktree 隔离 + 并发范围核验）、B11（agy 超时抢救 + 纯思考单次 wrapup）与 B12（全败归约/ref-files/followup/脱敏暂存反写/零泄漏）。"""
 
@@ -2412,6 +2419,7 @@ class TestV31HarnessB10B12Offline(unittest.TestCase):
         _assert_zero_leak("os_error_path")
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31FleetStateAndGroundingB13Offline(unittest.TestCase):
     """锁定 B13-1（跨平台大小写排序一致的 core_sha256 与全覆盖清单）与 B13-2（grounding 容量单位精确锚定）。"""
 
@@ -2472,6 +2480,7 @@ class TestV31FleetStateAndGroundingB13Offline(unittest.TestCase):
         self.assertEqual(good_hits, [], f"真实阈值 8 MiB 必须放行: {good_hits}")
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31RedTeamCoreAndHooksOffline(unittest.TestCase):
     """Wave 4C 红队阻断反例回归：覆盖 C1–C5 与 H3、H5–H11。"""
 
@@ -3317,6 +3326,7 @@ class TestV31RedTeamCoreAndHooksOffline(unittest.TestCase):
         self.assertTrue(covers3, f"H11(3) 重建链必须与真候选逐条匹配: {reason3}")
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
     """Wave 4C 红队阻断反例回归：覆盖 W4、W5、W6、W7 与 W10（W1–W3 见 test_b10_1，W8–W9 见 test_b12_2）。"""
 
@@ -3918,6 +3928,7 @@ class TestV31RedTeamHarnessW4W10Offline(unittest.TestCase):
                 self.assertEqual(audit_rep.get("out_of_range_lines", []), [], (label, audit_rep))
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31CodexR1R3HardeningOffline(unittest.TestCase):
     """Wave 4E 锁定 Codex R1–R3 复审阻断修复的离线回归测试。"""
 
@@ -4831,6 +4842,7 @@ class TestV31CodexR1R3HardeningOffline(unittest.TestCase):
         )
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31CodexR4RecoveryHardeningOffline(unittest.TestCase):
     """Wave 4E 锁定 Codex R4-1 至 R4-7 原话归档与恢复阻断修复的离线回归测试。"""
 
@@ -5276,6 +5288,7 @@ class TestV31CodexR4RecoveryHardeningOffline(unittest.TestCase):
         self.assertTrue(covers, f"R4-7 重建轮次必须精确覆盖真实 3 轮原话: {reason}")
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness & V3.1 monolithic hooks retired in V6.0.0")
 class TestV31CodexR5R6HarnessHardeningOffline(unittest.TestCase):
     """Wave 4E 锁定 Codex R5–R6 编排器、worktree、对账与 grounding/SVG 阻断修复的离线回归测试。"""
 

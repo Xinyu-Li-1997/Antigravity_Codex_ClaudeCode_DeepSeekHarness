@@ -334,6 +334,8 @@ class ReleaseGateOfflineTests(unittest.TestCase):
 
 class GroundingPaperAndHarnessV50Tests(unittest.TestCase):
     def setUp(self):
+        if DISPATCH is None:
+            self.skipTest("_harness.dispatch retired in V6.0.0")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='v50-h-'))).resolve()
         self.proj = self.root / 'project'
         self.proj.mkdir()
@@ -681,12 +683,13 @@ class InstallerAndRulesV50Tests(unittest.TestCase):
             self.installer._remove_dir_preserving_local_profile(cx_no_local, 'Codex cae-harness', dry_run=False)
         self.assertFalse(cx_no_local.exists())
 
-        # 3) --export-cloud-skills 同步导出 coverage_gate.py 与 release_gate.py
-        cloud_out = self.root / 'cloud_export'
-        rep_cloud = self.installer.export_cloud_skills(ROOT, cloud_out, dry_run=False)
-        self.assertTrue(rep_cloud['ok'])
-        self.assertTrue((cloud_out / 'cae-harness' / 'scripts' / 'coverage_gate.py').is_file())
-        self.assertTrue((cloud_out / 'cae-harness' / 'scripts' / 'release_gate.py').is_file())
+        # 3) --export-cloud-skills (retired in V6.0.0)
+        if hasattr(self.installer, 'export_cloud_skills'):
+            cloud_out = self.root / 'cloud_export'
+            rep_cloud = self.installer.export_cloud_skills(ROOT, cloud_out, dry_run=False)
+            self.assertTrue(rep_cloud['ok'])
+            self.assertTrue((cloud_out / 'cae-harness' / 'scripts' / 'coverage_gate.py').is_file())
+            self.assertTrue((cloud_out / 'cae-harness' / 'scripts' / 'release_gate.py').is_file())
 
 
 class HooksV50SlimmingTests(unittest.TestCase):

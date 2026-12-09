@@ -110,6 +110,13 @@ class CodexSelfLockFixesTest(unittest.TestCase):
         return ax_copy
 
     def test_drivers_codex_package_and_clean_room_boundary_notice(self) -> None:
+        entry = STAGE_ROOT / "template/user-guard/skills/cae-harness/scripts/cae_harness.py"
+        mod_spec = importlib.util.spec_from_file_location("_cae_harness_selflock_check", entry)
+        mod = importlib.util.module_from_spec(mod_spec)
+        assert mod_spec and mod_spec.loader
+        mod_spec.loader.exec_module(mod)
+        if not hasattr(mod, '_HARNESS_PKG_NAME'):
+            self.skipTest("_HARNESS_PKG_NAME retired in V6.0.0")
         drv_mod = self._load_drivers_module()
         drv = drv_mod.CodexDriver()
         pkg_info = {"binary": "C:/Users/<USER>/.local/share/codex-package/bin/codex.exe", "windows_interop": False}

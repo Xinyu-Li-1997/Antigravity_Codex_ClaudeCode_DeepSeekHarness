@@ -68,7 +68,10 @@ native_git('after fixture')
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_source_archive_excludes_evidence_and_concurrent_scratch(self):
-        import test_e2e_integration as e2e
+        try:
+            import test_e2e_integration as e2e
+        except ImportError:
+            from tests import test_e2e_integration as e2e
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

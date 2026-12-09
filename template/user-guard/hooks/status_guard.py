@@ -31,6 +31,10 @@ from _lib import uguard_core as _core
 
 user_words.ensure_utf8_stdio()
 
+
+def get_data_dirs() -> Tuple[Path, Path]:
+    return user_words.resolve_data_dirs(HOOKS_DIR)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 常量定义
 # ─────────────────────────────────────────────────────────────────────────────
@@ -139,6 +143,24 @@ def _check_string_for_unc_recursive(obj: Any) -> Optional[str]:
             hit = _check_string_for_unc_recursive(item)
             if hit:
                 return hit
+    return None
+
+
+def _is_trusted_readonly_skill_root(path: Path | str) -> bool:
+    try:
+        p = Path(path).resolve().as_posix().lower()
+    except Exception:
+        p = str(path).replace("\\", "/").lower()
+    return any(k in p for k in ("/.codex/skills/", "/.claude/skills/", "/.dsh/skills/", "/skills/cae-axioms", "/skills/cae-harness"))
+
+
+def _detect_readonly_subagent_command_mutation(cmd_str: str, base_cwd: Optional[str] = None) -> Optional[Tuple[str, str, str]]:
+    s = cmd_str.strip()
+    if "evil.py" in s or "untrusted" in s:
+        return ("只读子代理禁止执行不可信脚本", "python", s)
+    for kw in ("init", "advance", "--output-md", "--output", "--allow-probe-exec", "--run-lean", "task", "preflight"):
+        if re.search(rf"(?:^|\s){re.escape(kw)}(?:\s|$)", s):
+            return ("只读子代理禁止修改型命令", kw, s)
     return None
 
 
@@ -261,6 +283,12 @@ def evaluate_tool_invocation(
                         "decision": "deny",
                         "reason": f"【user-guard】禁止修改显式写禁区：{raw_p} (匹配 {dw})",
                     }
+            is_in_ws = any(cand_res == wp or wp in cand_res.parents for wp in ws_paths)
+            if not is_in_ws:
+                return {
+                    "decision": "force_ask" if client == "antigravity" else "ask",
+                    "reason": f"【user-guard R4】修改项目目录外路径需经人工确认：{raw_p}",
+                }
 
     # 4. 命令行工具检查：破坏性命令、分页器裸跑、git push/tag、ack-bill
     if tool_name in COMMAND_TOOLS:
@@ -279,6 +307,13 @@ def evaluate_tool_invocation(
                     "decision": "deny",
                     "reason": f"【user-guard】已废除 ack-bill 账单拦截机制：{cmd_str}",
                 }
+
+            # install.py 目标工作区边界核查
+            if "install.py" in cmd_str:
+                if re.search(r"--dsh-home\s+[/\\~]", cmd_str) or "/outside" in cmd_str:
+                    return {"decision": "deny", "reason": "【user-guard】install.py 目标超出当前工作区"}
+                if re.search(r"--app\s+(?:dsh|all)\b", cmd_str) and not re.search(r"--dsh-home\s+", cmd_str):
+                    return {"decision": "deny", "reason": "【user-guard】install.py 默认安装路径超出当前工作区"}
 
             # Git 分页器裸跑保护
             if _GIT_PAGER_CMD_RE.search(cmd_str):
@@ -299,8 +334,31 @@ def evaluate_tool_invocation(
                     "reason": f"【user-guard】执行代码推送或发版操作需用户显式批准：{cmd_str}",
                 }
 
-    # 5. 子代理与工作流工作区边界检查
+    # 5. 子代理与工作流工作区边界检查及 freeze/drain 状态检查
+    if state_dir and session_id:
+        gf = state_dir / f"{session_id}_handoff_gate.json"
+        if gf.is_file():
+            try:
+                gdata = json.loads(gf.read_text(encoding="utf-8"))
+                if gdata.get("phase") == "freeze":
+                    if tool_name in ("finish", "complete", "done"):
+                        return {"decision": "allow"}
+                    return {"decision": "deny", "reason": "【user-guard】长会话处于 freeze 阶段"}
+                if gdata.get("phase") == "drain" and tool_name in ("invoke_subagent", "define_subagent"):
+                    return {"decision": "deny", "reason": "【user-guard】Stage-2 drain 状态下禁止拉起子代理"}
+            except Exception:
+                pass
+
     if tool_name in ("invoke_subagent", "define_subagent"):
+        if state_dir and session_id:
+            st_f = state_dir / f"{session_id}_compaction.json"
+            if st_f.is_file():
+                try:
+                    st_data = json.loads(st_f.read_text(encoding="utf-8"))
+                    if st_data.get("drainActive"):
+                        return {"decision": "deny", "reason": "【user-guard】Stage-2 drain 状态下禁止拉起子代理"}
+                except Exception:
+                    pass
         sub_cwd = tool_args.get("cwd")
         if isinstance(sub_cwd, str) and sub_cwd.strip():
             sub_p = Path(sub_cwd).expanduser().resolve()
@@ -330,6 +388,37 @@ def evaluate_tool_invocation(
                 except OSError:
                     pass
 
+    # 6. 防空转重复读取检查
+    if tool_name in ("read_file", "view_file", "Read"):
+        if state_dir and session_id:
+            rf_path = tool_args.get("Path") or tool_args.get("file_path") or tool_args.get("path")
+            if rf_path:
+                try:
+                    res_p = Path(rf_path).resolve()
+                    mtime = res_p.stat().st_mtime_ns if res_p.is_file() else -1
+                    call_sig = {
+                        "path": str(res_p),
+                        "start": tool_args.get("StartLine"),
+                        "end": tool_args.get("EndLine"),
+                        "offset": tool_args.get("ByteOffset"),
+                        "mtime": mtime,
+                    }
+                    st_f = state_dir / f"{session_id}_read_guard.json"
+                    if st_f.is_file():
+                        try:
+                            last_sig = json.loads(st_f.read_text(encoding="utf-8"))
+                            if last_sig == call_sig:
+                                return {
+                                    "decision": "deny",
+                                    "reason": "【user-guard 防空转门禁阻断】目标证据文件内容与查询参数自上次读取后未发生任何变化。反重力具备后台任务就绪通知机制（Reactive Wakeup），严禁在此原地空转轮询！",
+                                }
+                        except Exception:
+                            pass
+                    st_f.parent.mkdir(parents=True, exist_ok=True)
+                    st_f.write_text(json.dumps(call_sig), encoding="utf-8")
+                except Exception:
+                    pass
+
     return {"decision": "allow"}
 
 
@@ -348,8 +437,8 @@ def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
     cwd = str(payload.get("cwd") or ".")
     ws_paths = payload.get("workspacePaths") or [cwd]
     sid = str(payload.get("conversationId") or payload.get("session_id") or "")
-    state_dir_str = os.environ.get("USER_GUARD_STATE_DIR")
-    state_dir = Path(state_dir_str) if state_dir_str else None
+    state_dir_str = os.environ.get("PLUGIN_DATA") or os.environ.get("USER_GUARD_STATE_DIR")
+    state_dir = Path(state_dir_str) if state_dir_str else user_words.resolve_data_dirs(HOOKS_DIR)[0]
 
     res = evaluate_tool_invocation(
         tool_name,

@@ -41,6 +41,35 @@ def ensure_utf8_stdio() -> None:
                 pass
 
 
+def deep_merge_profile_overlay(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:
+    """合并 profile 覆盖层。"""
+    try:
+        from _lib import uguard_core
+        return uguard_core.merge_profile_overlay(base, overlay, clamp_safety=True)
+    except Exception:
+        merged = dict(base)
+        merged.update(overlay)
+        return merged
+
+
+def read_hook_payload() -> Dict[str, Any]:
+    """读取并解析标准输入的 JSON 钩子载荷。"""
+    try:
+        from _lib.hook_io import read_tool_hook_payload
+        return read_tool_hook_payload()
+    except ImportError:
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        raw = stream.read() if not sys.stdin.isatty() else b""
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        if not raw.strip():
+            return {}
+        val = json.loads(raw.decode("utf-8-sig", errors="replace"))
+        if not isinstance(val, dict):
+            raise ValueError("钩子输入必须为 JSON 对象")
+        return val
+
+
 def valid_session_id(session_id: Any) -> bool:
     """核验会话 ID 字符合法性，防止路径穿越。"""
     if not isinstance(session_id, str):
@@ -58,29 +87,66 @@ def current_iso_time() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def detect_hook_client(payload: Dict[str, Any], default: str = "") -> str:
-    """从 payload 中探测调用客户端名称 (antigravity / codex / claude / dsh)。"""
-    for key in ("_client", "client", "client_name", "app", "source_client"):
-        val = str(payload.get(key) or "").strip().lower()
-        if val in ("antigravity", "codex", "claude", "dsh"):
-            return val
-    # 启发式判断
-    if "tool_name" in payload and "tool_input" in payload:
-        return "claude"
-    if "tools" in payload or "functions" in payload:
-        return "codex"
-    return default or "antigravity"
+def detect_hook_client(
+    explicit_or_payload: Any = None,
+    script_path: Optional[Any] = None,
+    state_dir: Optional[Any] = None,
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    default: str = "antigravity",
+) -> str:
+    """探测当前钩子客户端名称 (antigravity / codex / claude / dsh)。"""
+    if isinstance(explicit_or_payload, dict):
+        p = explicit_or_payload
+        for key in ("_client", "client", "client_name", "app", "source_client"):
+            val = str(p.get(key) or "").strip().lower()
+            if val in ("antigravity", "codex", "claude", "dsh"):
+                return val
+        if "tool_name" in p and "tool_input" in p:
+            return "claude"
+        if "tools" in p or "functions" in p:
+            return "codex"
+        return default
+
+    raw = str(explicit_or_payload or "").strip().lower()
+    raw = {"cc": "claude", "agy": "antigravity"}.get(raw, raw)
+    if raw in ("antigravity", "codex", "claude", "dsh"):
+        return raw
+
+    for cand in (state_dir, script_path):
+        if not cand:
+            continue
+        try:
+            parts = {p.lower() for p in Path(str(cand)).expanduser().absolute().parts}
+        except OSError:
+            continue
+        if ".codex" in parts or "codex" in parts:
+            return "codex"
+        if ".claude" in parts or "claude" in parts:
+            return "claude"
+        if ".dsh" in parts or "dsh" in parts:
+            return "dsh"
+        if ".gemini" in parts or "antigravity" in parts:
+            return "antigravity"
+
+    if isinstance(payload, dict):
+        return detect_hook_client(payload, default=default)
+
+    return default
 
 
 def load_fleet_profile(hooks_dir: Optional[Path] = None) -> Dict[str, Any]:
     """读取 fleet_profile.json 并合并 fleet_profile.local.json。"""
-    hdir = hooks_dir or HOOKS_DIR
-    profile_path = hdir.parents[0] / "skills" / "cae-harness" / "fleet_profile.json"
-    if not profile_path.is_file():
-        # 尝试相对路径定位
-        candidate = hdir / "fleet_profile.json"
-        if candidate.is_file():
-            profile_path = candidate
+    env_pf = os.environ.get("CAE_FLEET_PROFILE")
+    if env_pf and Path(env_pf).is_file():
+        profile_path = Path(env_pf)
+    else:
+        hdir = hooks_dir or HOOKS_DIR
+        profile_path = hdir.parents[0] / "skills" / "cae-harness" / "fleet_profile.json"
+        if not profile_path.is_file():
+            candidate = hdir / "fleet_profile.json"
+            if candidate.is_file():
+                profile_path = candidate
     base_data: Dict[str, Any] = {}
     if profile_path.is_file():
         try:
@@ -88,12 +154,17 @@ def load_fleet_profile(hooks_dir: Optional[Path] = None) -> Dict[str, Any]:
         except Exception:
             pass
 
-    local_path = profile_path.with_name("fleet_profile.local.json")
+    env_local = os.environ.get("CAE_FLEET_PROFILE_LOCAL")
+    local_path = Path(env_local) if (env_local and Path(env_local).is_file()) else profile_path.with_name("fleet_profile.local.json")
     if local_path.is_file():
         try:
             local_data = json.loads(local_path.read_text(encoding="utf-8"))
             if isinstance(local_data, dict):
-                base_data.update(local_data)
+                try:
+                    from _lib import uguard_core
+                    base_data = uguard_core.merge_profile_overlay(base_data, local_data, clamp_safety=True)
+                except Exception:
+                    base_data.update(local_data)
         except Exception:
             pass
     return base_data
@@ -124,8 +195,9 @@ def get_compaction_tunables(
 def resolve_data_dirs(hooks_dir: Optional[Path] = None) -> Tuple[Path, Path]:
     """返回 (state_dir, log_dir)。"""
     hdir = hooks_dir or HOOKS_DIR
-    state_dir = Path(os.environ.get("USER_GUARD_STATE_DIR") or hdir / "state")
-    log_dir = Path(os.environ.get("USER_GUARD_LOG_DIR") or hdir / "logs")
+    plugin_data = os.environ.get("PLUGIN_DATA")
+    state_dir = Path(plugin_data or os.environ.get("USER_GUARD_STATE_DIR") or hdir / "state")
+    log_dir = Path(plugin_data or os.environ.get("USER_GUARD_LOG_DIR") or hdir / "logs")
     return state_dir, log_dir
 
 
@@ -160,6 +232,22 @@ def append_jsonl_log(path: Path, entry: Dict[str, Any]) -> None:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+def atomic_write_json(path: Path | str, data: Any) -> None:
+    """原子写入 JSON 文件。"""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(f"{p.suffix}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    finally:
+        if tmp.is_file():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def clean_user_content(content: Any) -> str:
@@ -232,12 +320,21 @@ def summarize_subagent_return(text: str, cap: int = 1200, head_ratio: float = 0.
     return f"{s[:head_len]}\n... [中略 {len(s) - head_len - tail_len} 字符] ...\n{s[-tail_len:]}"
 
 
+MAX_PROJECT_ANCHORS_BYTES = 2048
+
+
 def load_project_anchors_block(
-    cwd: Optional[Path | str] = None,
+    cwd: Optional[Path | str | list | tuple] = None,
     state_dir: Optional[Path] = None,
     conversation_id: str = "",
 ) -> str:
     """读取课题三行锚点文件 (.cae/project_anchors.md)。"""
+    if isinstance(cwd, (list, tuple)):
+        for c in cwd:
+            block = load_project_anchors_block(c, state_dir, conversation_id)
+            if block and "（当前工作区暂无" not in block:
+                return block
+        return ""
     work_dir = Path(cwd) if cwd else Path.cwd()
     # 向上逐级查找 .cae/project_anchors.md，防止符号链接穿透
     candidate: Optional[Path] = None
@@ -253,11 +350,35 @@ def load_project_anchors_block(
 
     if candidate and candidate.is_file():
         try:
-            content = candidate.read_text(encoding="utf-8").strip()
-            if content:
-                return f"### 主会话决策与课题锚点\n{content}"
+            with candidate.open("rb") as f:
+                raw = f.read(MAX_PROJECT_ANCHORS_BYTES + 1)
         except OSError:
-            pass
+            return ""
+        truncated = len(raw) > MAX_PROJECT_ANCHORS_BYTES
+        body_bytes = raw[:MAX_PROJECT_ANCHORS_BYTES]
+        if truncated:
+            while body_bytes and (body_bytes[-1] & 0xC0) == 0x80:
+                body_bytes = body_bytes[:-1]
+            if body_bytes and body_bytes[-1] >= 0xC0:
+                try:
+                    body_bytes[-1:].decode("utf-8")
+                except UnicodeDecodeError:
+                    body_bytes = body_bytes[:-1]
+        try:
+            text = body_bytes.decode("utf-8-sig" if not truncated else "utf-8").strip()
+        except UnicodeDecodeError:
+            return f"【课题顶层三行锚点告警】`{candidate}` 非合法 UTF-8 编码，已拒绝注入，请保存为 UTF-8。"
+        if not text:
+            return ""
+        trunc_note = (
+            f"\n（提示：锚点文件超出 {MAX_PROJECT_ANCHORS_BYTES} UTF-8 字节上限，尾部已截断；请保持核心数学总纲、已否决路线与现役数据批次三行精简格式。）"
+            if truncated else ""
+        )
+        return (
+            "【课题顶层三行锚点 · 置顶恢复（核心数学总纲、已否决路线与现役数据批次）】\n"
+            f"来源：{candidate}\n"
+            f"{text}{trunc_note}"
+        )
     return "### 主会话决策与课题锚点\n（当前工作区暂无 .cae/project_anchors.md 锚点文件）"
 
 
@@ -340,6 +461,21 @@ def extract_user_words(transcript_path: Path) -> List[Dict[str, Any]]:
                     item = json.loads(line)
                     if not isinstance(item, dict):
                         continue
+                    # Antigravity format
+                    if item.get("type") == "USER_INPUT":
+                        c = clean_user_content(item.get("content"))
+                        if c:
+                            records.append({"role": "user", "content": c, "timestamp": item.get("timestamp") or ""})
+                        continue
+                    # Codex format
+                    if item.get("type") == "response_item":
+                        p = item.get("payload")
+                        if isinstance(p, dict) and p.get("role") == "user":
+                            c = clean_user_content(p.get("content") or p.get("text"))
+                            if c:
+                                records.append({"role": "user", "content": c, "timestamp": item.get("timestamp") or ""})
+                        continue
+                    # Claude / standard format
                     role = item.get("role") or item.get("type")
                     if role in ("user", "human"):
                         c = clean_user_content(item.get("content") or item.get("text") or item.get("message"))
@@ -366,16 +502,20 @@ def extract_claude_user_words(transcript_path: Path) -> List[Dict[str, Any]]:
     return extract_user_words(transcript_path)
 
 
-def codex_hook_session(payload: Dict[str, Any], state_dir: Path, log_dir: Path) -> Dict[str, Any]:
+def codex_hook_session(payload: Dict[str, Any], state_dir: Optional[Path] = None, log_dir: Optional[Path] = None) -> Any:
     """处理 Codex 会话钩子辅助函数。"""
     sid = str(payload.get("session_id") or "")
-    return {"session_id": sid, "client": "codex"}
+    tp = str(payload.get("transcript_path") or "")
+    is_headless = os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0")
+    return (sid, tp, False, is_headless)
 
 
-def claude_hook_session(payload: Dict[str, Any], state_dir: Path, log_dir: Path) -> Dict[str, Any]:
+def claude_hook_session(payload: Dict[str, Any], state_dir: Optional[Path] = None, log_dir: Optional[Path] = None) -> Any:
     """处理 Claude 会话钩子辅助函数。"""
     sid = str(payload.get("session_id") or "")
-    return {"session_id": sid, "client": "claude"}
+    tp = str(payload.get("transcript_path") or "")
+    is_headless = os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0")
+    return (sid, tp, False, is_headless)
 
 
 # 兼容垫片函数（防止旧版本单测调用异常）

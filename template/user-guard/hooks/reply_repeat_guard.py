@@ -18,7 +18,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 HOOKS_DIR = Path(__file__).resolve().parent
 if str(HOOKS_DIR) not in sys.path:
@@ -27,6 +27,10 @@ if str(HOOKS_DIR) not in sys.path:
 import user_words
 
 user_words.ensure_utf8_stdio()
+
+
+def get_data_dirs() -> Tuple[Path, Path]:
+    return user_words.resolve_data_dirs(HOOKS_DIR)
 
 # 提问卡片工具名全集
 QUESTION_CARD_TOOLS = frozenset({
@@ -67,7 +71,7 @@ def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
     """统一 Stop 门禁核验（支持 Antigravity / Claude / Codex 负载格式）。"""
     conv_id = str(payload.get("conversationId") or payload.get("session_id") or "default")
     turn_id = str(payload.get("turnId") or payload.get("turn_id") or payload.get("step_index") or "current")
-    state_dir_str = str(payload.get("stateDir") or os.environ.get("USER_GUARD_STATE_DIR") or "")
+    state_dir_str = str(payload.get("stateDir") or os.environ.get("PLUGIN_DATA") or os.environ.get("USER_GUARD_STATE_DIR") or "")
     state_dir = Path(state_dir_str) if state_dir_str else None
     state_file = (state_dir / f"{conv_id}_turn_state.json") if state_dir else None
 
@@ -77,17 +81,52 @@ def handle_stop_repeat_guard(payload: Dict[str, Any]) -> Dict[str, Any]:
         text = payload.get("response") or payload.get("text") or payload.get("content") or ""
     text_str = str(text or "").strip()
 
+    if not text_str:
+        tp_str = payload.get("transcriptPath") or payload.get("transcript_path")
+        if tp_str and Path(tp_str).is_file():
+            try:
+                with open(tp_str, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            it = json.loads(line)
+                            if isinstance(it, dict) and (it.get("source") == "MODEL" or it.get("type") in ("PLANNER_RESPONSE", "assistant", "model")):
+                                c = it.get("content") or it.get("text")
+                                if c:
+                                    text_str = str(c).strip()
+                        except Exception:
+                            continue
+            except OSError:
+                pass
+
     thought = payload.get("thought") or payload.get("reasoning_content") or ""
     has_thought = bool(str(thought or "").strip())
 
     # 2. 空正文追回 (纯思考无可见文本)
-    if not text_str:
+    if not text_str and has_thought:
         reason = "【user-guard】检测到回复为空或仅有思考过程，未输出任何可见正文；请立即补充可见正文回复。"
         return {
             "decision": "block",
             "reason": reason,
             "systemMessage": reason,
         }
+
+    # 2b. 长会话停机要求输出新对话提示词与 GOAL_CANCELLED
+    state_dir_val = state_dir or user_words.resolve_data_dirs(HOOKS_DIR)[0]
+    gf = state_dir_val / f"{conv_id}_handoff_gate.json"
+    if gf.is_file():
+        try:
+            gdata = json.loads(gf.read_text(encoding="utf-8"))
+            if gdata.get("phase") in ("freeze", "drain"):
+                if not re.search(r"<!--\s*GOAL_CANCELLED\s*-->", text_str, re.IGNORECASE) or "新对话提示词" not in text_str:
+                    return {
+                        "decision": "continue",
+                        "reason": "【user-guard】长会话停机前须输出【新对话提示词】及 <!-- GOAL_CANCELLED --> 注释标记。",
+                    }
+        except Exception:
+            pass
 
     # 3. 提取已调用工具列表
     called_tools: Set[str] = set()

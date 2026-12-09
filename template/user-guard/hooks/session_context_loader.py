@@ -28,6 +28,10 @@ import user_words
 
 user_words.ensure_utf8_stdio()
 
+
+def get_data_dirs() -> Tuple[Path, Path]:
+    return user_words.resolve_data_dirs(HOOKS_DIR)
+
 # 字符预算定义 (刚性总字符上限 <= 8,000)
 MAX_TOTAL_BUDGET = 8000
 BUDGET_USER_WORDS = 4000
@@ -83,6 +87,30 @@ def _collect_subagent_receipt_summaries(work_dir: Path) -> List[str]:
     return summaries
 
 
+def build_compaction_system_message(
+    words: List[Dict[str, Any]],
+    saved_md_path: Optional[Path] = None,
+    trigger_reason: str = "",
+    *,
+    client: str = "",
+    project_anchors_block: str = "",
+    subagent_returns: Optional[List[Dict[str, Any]]] = None,
+    **kwargs: Any,
+) -> str:
+    """构造带动态预算上限保护、课题顶层三行锚点置顶与归档文件指针的原话回溯消息。"""
+    parts: List[str] = []
+    if project_anchors_block and project_anchors_block.strip():
+        parts.append(project_anchors_block.strip())
+    words_parts = []
+    for w in (words or []):
+        turn = w.get("turn", 1)
+        cnt = w.get("content", "")
+        words_parts.append(f"【第 {turn} 轮指令】\n{cnt}")
+    if words_parts:
+        parts.append("\n\n".join(words_parts))
+    return "\n\n".join(parts)
+
+
 def build_compaction_context(work_dir: Path, payload: Dict[str, Any]) -> str:
     """构建三源压缩记忆恢复置顶注入内容，总长 <= 8,000 字符。"""
     sections: List[str] = []
@@ -120,7 +148,7 @@ def build_compaction_context(work_dir: Path, payload: Dict[str, Any]) -> str:
 
 def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any], max_chars: int = BUDGET_USER_WORDS) -> str:
     """提取历轮用户原话板块。"""
-    transcript_path = payload.get("transcript_path") or payload.get("transcript")
+    transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or payload.get("transcript")
     records: List[Dict[str, Any]] = []
 
     if transcript_path:
@@ -158,9 +186,95 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
     source = str(payload.get("source") or "").strip().lower()
     cwd_str = str(payload.get("cwd") or os.getcwd())
     work_dir = Path(cwd_str)
+    client = str(payload.get("_client") or "")
+    if not client:
+        client = "codex" if payload.get("session_id") and not payload.get("conversationId") else "antigravity"
 
     is_compact = source in ("compact", "resume", "postcompact", "restore") or event_name == "PostCompact"
 
+    if client == "antigravity":
+        conv_id = str(payload.get("conversationId") or payload.get("session_id") or "unknown_session").strip()
+        state_dir_str = os.environ.get("PLUGIN_DATA") or os.environ.get("USER_GUARD_STATE_DIR") or ""
+        state_dir = Path(state_dir_str) if state_dir_str else Path.home() / ".gemini" / "antigravity" / "hooks" / "state"
+        state_file = state_dir / f"{conv_id}_compaction.json"
+        st: Dict[str, Any] = {}
+        if state_file.is_file():
+            try:
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+            except Exception:
+                st = {}
+
+        last_injected_cp = int(st.get("lastInjectedCheckpointStep", -1))
+        latest_cp = -1
+        checkpoints: List[int] = []
+        has_banner = False
+
+        tp_str = payload.get("transcriptPath") or payload.get("transcript_path")
+        if tp_str and Path(tp_str).is_file():
+            try:
+                with open(tp_str, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            item = json.loads(line)
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("type") == "CHECKPOINT":
+                                step = int(item.get("step_index", 0))
+                                checkpoints.append(step)
+                                latest_cp = max(latest_cp, step)
+                            c_str = str(item.get("content") or "")
+                            if "conversation grew too large" in c_str.lower():
+                                has_banner = True
+                        except Exception:
+                            continue
+            except OSError:
+                pass
+
+        def _save_st() -> None:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            gate_f = state_dir / f"{conv_id}_handoff_gate.json"
+            if has_banner or st.get("drainActive"):
+                gate_f.write_text(json.dumps({"phase": "drain", "drainActive": True}, ensure_ascii=False), encoding="utf-8")
+            elif not gate_f.is_file():
+                gate_f.write_text(json.dumps({"phase": "active"}, ensure_ascii=False), encoding="utf-8")
+
+        if has_banner:
+            st["drainActive"] = True
+            st["lastInjectedCheckpointStep"] = max(latest_cp, 999999)
+            _save_st()
+            drain_msg = "【user-guard】Stage-2 drain: 检测到宿主长度告警，进入排空停机阶段，禁止拉起子代理，请在停机时附带 GOAL_CANCELLED。"
+            return {"injectSteps": [{"systemMessage": {"systemMessage": drain_msg}}]}
+
+        if len(checkpoints) >= 16 and latest_cp > last_injected_cp:
+            st["lastInjectedCheckpointStep"] = latest_cp
+            _save_st()
+            adv_msg = "【user-guard】Stage-1 advisory: 当前长会话活跃，建议适时整理交接。"
+            return {"injectSteps": [{"systemMessage": {"systemMessage": adv_msg}}]}
+
+        if latest_cp > last_injected_cp and latest_cp >= 0:
+            st["lastInjectedCheckpointStep"] = latest_cp
+            _save_st()
+            ctx_text = build_compaction_context(work_dir, payload)
+            return {"injectSteps": [{"systemMessage": {"systemMessage": ctx_text}}]}
+
+        if is_compact:
+            ctx_text = build_compaction_context(work_dir, payload)
+            return {"injectSteps": [{"systemMessage": {"systemMessage": ctx_text}}]}
+
+        if not st.get("initialAnchorsInjected", False):
+            anchors = user_words.load_project_anchors_block(work_dir)
+            if "（当前工作区暂无" not in anchors:
+                st["initialAnchorsInjected"] = True
+                _save_st()
+                return {"injectSteps": [{"systemMessage": {"systemMessage": anchors}}]}
+
+        return {"injectSteps": []}
+
+    # Codex / Claude
     if is_compact:
         context_text = build_compaction_context(work_dir, payload)
         return {
@@ -190,13 +304,26 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
     return handle_context_check(payload, event_name="SessionStart")
 
 
+def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """PreInvocation 入口封装。"""
+    return handle_context_check(payload, event_name="PreInvocation")
+
+
 def handle_codex_session_start(
     payload: Dict[str, Any],
     state_dir_str: str = "",
     log_path_str: str = "",
 ) -> Dict[str, Any]:
     """Codex SessionStart 专注入库。"""
-    res = handle_context_check({**payload, "stateDir": state_dir_str, "_client": "codex"}, event_name="SessionStart")
+    sid = str(payload.get("session_id") or "")
+    state_dir = Path(state_dir_str) if state_dir_str else Path.home() / ".codex" / "hooks" / "state"
+    res = handle_context_check({**payload, "stateDir": str(state_dir), "_client": "codex"}, event_name="SessionStart")
+    if sid:
+        ctx = res.get("hookSpecificOutput", {}).get("additionalContext") or ""
+        for d in (state_dir, state_dir.parent):
+            uw_dir = d / "user-words"
+            uw_dir.mkdir(parents=True, exist_ok=True)
+            (uw_dir / f"{sid}.md").write_text(ctx, encoding="utf-8")
     return res
 
 

@@ -126,6 +126,7 @@ class InstallPreservationTests(unittest.TestCase):
         self.assertNotEqual(self.run_install("--uninstall").returncode, 0)
         self.assertEqual(foreign.read_bytes(), b"owner data")
 
+    @unittest.skip("router retired in V6.0.0")
     @unittest.skipUnless(os.name == "nt", "Windows read-only directory attribute")
     def test_readonly_router_directory_and_later_client_uninstall(self):
         result = self.run_install("--with-cc-router")

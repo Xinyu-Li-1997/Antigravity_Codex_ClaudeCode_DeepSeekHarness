@@ -17,7 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "template/user-guard/skills/cae-harness/scripts"))
 sys.path.insert(0, str(ROOT / "template/user-guard/hooks"))
 import release_gate as gate
-from _lib import grant_git
+try:
+    from _lib import grant_git
+except ImportError:
+    grant_git = None
 
 
 class ReleaseProvenanceTests(unittest.TestCase):
@@ -132,6 +135,7 @@ class ReleaseProvenanceTests(unittest.TestCase):
                 self.assertFalse(ready("release_create"))
 
 
+@unittest.skipIf(grant_git is None, "grant_git & action_grants retired in V6.0.0")
 class TrustedReleaseReceiptTests(unittest.TestCase):
     def test_new_turn_binds_existing_object_and_can_retry_consumed_step_once(self):
         import test_codex_action_authorization_offline as auth_tests

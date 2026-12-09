@@ -15,7 +15,7 @@
 | [skills/cae-axioms/](skills/cae-axioms/) | 冻结保护的核心公理审查技能：按 `0 -> 1 -> (2M | 2E) -> 3` 单向分册提供带类型相继式核验、有限模型独立求值、Lean 4 骨架及相继式签名校验，并由 `KernelAudit.lean` 执行内核审计，以及兼容双档状态机与净室 `packet_replay`（零常驻钩子） |
 | [skills/fleet-evolve/](skills/fleet-evolve/) | 仅留上游配置仓库使用的工具链评估、四端协议探针消费、提案审批、两阶段发版门禁与双平台同步规程（不向宿主目录分发） |
 
-共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)，云端 Gemini 五项技能同源覆盖层位于 [template/cloud-gemini](../cloud-gemini/)。安装器在镜像同步时一并将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/`、四端 `skills/cae-harness/scripts/_harness/uguard_core.py`、四端 `skills/cae-axioms/scripts/_axiom_lib/uguard_core.py` 及启用本地路由时的 `~/.claude/router/uguard_core.py`。
+共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)。安装器在镜像同步时一并将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/` 及四端 `skills/cae-axioms/scripts/_axiom_lib/uguard_core.py`。
 
 ## 本地静态校验
 
@@ -32,7 +32,7 @@ python -B -X utf8 install.py --dry-run --yes
 ## 延伸阅读
 
 - 安装与入门总览：[仓库总说明](../../README.md)
-- 本机协作流程与云端接力流程：[日常工作流指南](../../docs/workflow-guide.md) · [云端 Gemini 接力指南](../../docs/cloud-gemini-relay.md)
+- 本机协作流程与工作流指南：[日常工作流指南](../../docs/workflow-guide.md)
 - 两层解耦底座、底层原语、精简薄钩子、受管围栏安装与精确卸载：[架构设计与钩子说明](../../docs/architecture-and-hooks.md)
 - 完整脚本参数、门禁契约与确认单字段约定：[cae-harness 技能规程](skills/cae-harness/SKILL.md)
 - 按需学术写作与公理审查技能：[cae-writing 写作规范](skills/cae-writing/SKILL.md) · [cae-axioms 公理审查与相继式核验](skills/cae-axioms/SKILL.md)

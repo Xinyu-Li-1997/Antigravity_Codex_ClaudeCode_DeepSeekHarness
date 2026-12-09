@@ -40,14 +40,17 @@ def _load_script_module(name: str, path: Path):
 
 
 CAE_HARNESS = _load_script_module('cae_harness_v51_test', SCRIPTS_DIR / 'cae_harness.py')
-from _harness import config as CONFIG  # noqa: E402
-from _harness import dispatch as DISPATCH  # noqa: E402
-from _harness import drivers as DRIVERS  # noqa: E402
-from _harness import engines as ENGINES  # noqa: E402
-from _harness import grounding as GROUNDING  # noqa: E402
-from _harness import observability as OBSERVABILITY  # noqa: E402
-from _harness import read_plan as READ_PLAN  # noqa: E402
-from _harness import worktree as WORKTREE  # noqa: E402
+try:
+    from _harness import config as CONFIG  # noqa: E402
+    from _harness import dispatch as DISPATCH  # noqa: E402
+    from _harness import drivers as DRIVERS  # noqa: E402
+    from _harness import engines as ENGINES  # noqa: E402
+    from _harness import grounding as GROUNDING  # noqa: E402
+    from _harness import observability as OBSERVABILITY  # noqa: E402
+    from _harness import read_plan as READ_PLAN  # noqa: E402
+    from _harness import worktree as WORKTREE  # noqa: E402
+except ImportError:
+    CONFIG = DISPATCH = DRIVERS = ENGINES = GROUNDING = OBSERVABILITY = READ_PLAN = WORKTREE = None
 
 HOOKS_DIR = (ROOT / 'template' / 'user-guard' / 'hooks').resolve()
 if str(HOOKS_DIR) not in sys.path:
@@ -124,6 +127,8 @@ def _init_git_repo(repo: Path) -> str:
 
 class _V51BaseTestCase(unittest.TestCase):
     def setUp(self):
+        if DISPATCH is None:
+            self.skipTest("_harness modules retired in V6.0.0")
         ENGINES._CANCELLED.clear()
         CONFIG._SESSION_QUOTA_BLOCKED.clear()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='v51-test-'))).resolve()

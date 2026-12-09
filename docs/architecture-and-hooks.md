@@ -28,7 +28,7 @@
 - **独立纯标准库 CLI 验证器**：
   - [coverage_gate.py](../template/user-guard/skills/cae-harness/scripts/coverage_gate.py) 展开并锁定算例与方法的必交项。可见内容、数值记录、跨格重复及现役批次血缘分别检查。图件证据不足写入待核计数，已验证计数仅纳入通过相应检查的产物。
   - [release_gate.py](../template/user-guard/skills/cae-harness/scripts/release_gate.py) 绑定远端、分支、提交、目标标签及可信工作流运行。相同提交的不同运行不得互补缺格，未读完的分页、未完成的作业和未通过的必选组合都会阻断。
-  - [cloud_handoff_guard.py](../template/user-guard/skills/cae-harness/scripts/cloud_handoff_guard.py)：负责云盘交接批次出站 UTF-8 无 BOM、LF 换行、NTFS 合法路径、二进制拦截与凭据脱敏预检（`preflight`）及压缩恢复盘点（`resume-check`）。
+  - [peer_agent.py](../template/user-guard/skills/cae-harness/scripts/peer_agent.py)：负责四端纯轻量标准库无头工兵对等派发、保持零假 HOME 登录会话与原子写出执行回执。
 - **真包化 [cae_harness.py](../template/user-guard/skills/cae-harness/scripts/cae_harness.py) 与 13 个 `_harness/` 子模块**：在进程级导入锁下先完成祖先链与子模块非链接校验，再按物理路径装包：
 
 | 子模块（`_harness/`） | 核心职责 |
@@ -65,7 +65,7 @@
 | [handoff_gate.py](../template/user-guard/hooks/handoff_gate.py) | 通用 + 上游 | 长会话分级交接门禁：默认 `advisory`，原生 `PreToolUse` 锁前零刷盘只读快通道，禁写 `.system_generated` 内部路径，保护活跃 `/goal`、`/swarm` 与 `/teamwork` 协调态（`isNativeOrchestratorActive`） |
 | [install.py](../install.py)、`install.ps1`、`install.sh` | 上游专属 | 声明式 `InstallPlan` 多端裁剪同步、受管围栏合并与 `--uninstall` 精确剥离（保留 `fleet_profile.local.json`）、零写盘 `--audit-upgrade` 及云端技能导出合入 |
 | [fleet_state.py](../template/user-guard/skills/fleet-evolve/scripts/fleet_state.py) | 上游专属 | 维护覆盖根级治理文件的 `core_sha256`，在 `clear --verified --readback-done` 中核对文档与两组公理静态门禁，记录已完成检查 |
-| [router.py](../template/claude/router/router.py)、[ccswitch_admin.py](../template/claude/router/ccswitch_admin.py) | 通用 + 上游 | 本地回环 `/v1/messages` 分流与带在线备份的 CC Switch 卡片管理 |
+| [ccswitch_admin.py](../template/claude/ccswitch_admin.py) | 通用 + 上游 | 带在线备份的 CC Switch 卡片管理 |
 
 `workspace_mode` 依据工作区或祖先目录是否同时包含 `install.py` 与 `template/user-guard/plugin.json`，自动区分 `upstream_config_repo`（上游配置仓）与 `general_project`（通用课题仓）。独立运行的 `fleet_state.py` 在通用目录未传 `--repo` 时返回 `not_upstream_config_repo`（退出码 `2`）。
 
@@ -157,20 +157,16 @@ $$
 
 `fleet-evolve` 按经验观察边界执行，上游只读结论封顶 `VERIFIED_NO_T`。`fleet_state.py` 将核心路径按 UTF-8 的 POSIX 相对路径字节序排列，计算含根级治理文件的 `core_sha256`。重启更新依次经过 `record-pass1`、`verify-pass2` 及 `clear --verified --readback-done`。先核对活跃 `AWAITING_MASTER_RELOAD` Pass 2 重启锁及损坏状态文件。结案时在文件锁内、当前进程中运行文档事实与卫生检查；成功后再为 `axiom_kernel.py check-lean` 和 `axiom_gate.py check-lean --profile cae` 各启动独立子进程。缺失任一公理资产或静态检查失败时返回非零，`readback_verified` 仅在要求的整组检查完成并核对仓库摘要后置真。
 
-### 3. 全链路自动脱敏与本地回环路由
+### 3. 全链路自动脱敏与 CC Switch 卡片管理
 
-`install.py --audit-upgrade` 与 `cae_harness.py` 自动擦除用户主目录名、私网 IPv4 与 IPv6 地址、API Key、带凭据 URL、令牌前缀与私钥。`router.py` 与 `user_words.py` 写日志前同样脱敏且不记录正文。
+`install.py --audit-upgrade` 与 `cae_harness.py` 自动擦除用户主目录名、私网 IPv4 与 IPv6 地址、API Key、带凭据 URL、令牌前缀与私钥。`ccswitch_admin.py` 与 `user_words.py` 写日志前同样脱敏且不记录正文。
 
-Claude Code 默认同步 `~/.claude/hooks/ccswitch_admin.py`，传 `--with-cc-router` 时另同步 `~/.claude/router/`（含 `uguard_core.py`）。常用命令如下（Windows 使用 `python -B -X utf8` 与反斜杠，WSL2 与 Linux 使用 `python3 -B -X utf8` 与 `/`；两侧均保留双引号内的 `$HOME`）：
+Claude Code 默认同步 `~/.claude/ccswitch_admin.py`（直连 SQLite 数据库 `~/.cc-switch/cc-switch.db`）。常用命令如下（Windows 使用 `python -B -X utf8` 与反斜杠，WSL2 与 Linux 使用 `python3 -B -X utf8` 与 `/`；两侧均保留双引号内的 `$HOME`）：
 
 ```powershell
-python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" status
-python -B -X utf8 "$HOME\.claude\router\router.py" --config "$HOME\.claude\router\router.json"
-python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标卡片名称>" --dry-run
-python -B -X utf8 "$HOME\.claude\hooks\ccswitch_admin.py" switch-card "<目标卡片名称>" --require-router-alive
+python -B -X utf8 "$HOME\.claude\ccswitch_admin.py" status
+python -B -X utf8 "$HOME\.claude\ccswitch_admin.py" switch-card "<目标卡片名称>" --dry-run
 ```
-
-`prepare-cards` 支持 `--router-config` 指向服务实际使用的监听文件。缺省时先查 `--settings` 所在目录下的 `router/router.json`，缺失时才采用 fleet 默认端口。`--port` 与 `--router-host` 可分别显式覆盖，IPv6 回环地址在生成卡片 URL 时带方括号。
 
 ### 4. 交接模式切换与受管围栏精确卸载
 

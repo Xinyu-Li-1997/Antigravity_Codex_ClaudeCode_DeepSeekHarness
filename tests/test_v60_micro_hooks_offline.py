@@ -142,7 +142,7 @@ class TestV60StatusGuardMicrokernel(unittest.TestCase):
     def test_unc_path_blocking_and_escape_tolerance(self):
         """核验 UNC 检测：真实跨机 UNC 硬拦截；\\r\\n、\\t 转义字面量豁免 (commit 8e3a1e5)。"""
         # 1. 真实远程 UNC 路径拦截 (Antigravity 下为 force_ask 阻断直接运行，非 AGY 为 deny)
-        real_unc_args = {"CommandLine": "copy \\\\192.168.1.100\\share\\data.bin ."}
+        real_unc_args = {"CommandLine": "copy \\\\remote-server\\share\\data.bin ."}
         res_real = self.mod.evaluate_tool_invocation("run_command", real_unc_args)
         self.assertIn(res_real.get("decision"), ("deny", "force_ask"))
         self.assertIn("UNC", res_real.get("reason", ""))

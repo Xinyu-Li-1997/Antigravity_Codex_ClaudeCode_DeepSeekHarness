@@ -221,7 +221,10 @@ def dispatch_hook_event(
         return _merge_session_start_responses(r1, r2)
 
     if ev == "PostCompact":
-        return _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
+        import session_context_loader  # noqa: E402
+        r1 = session_context_loader.handle_context_check({**payload, "source": "postcompact"}, event_name="PostCompact")
+        r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
+        return _merge_session_start_responses(r1, r2)
 
     if ev == "UserPromptSubmit":
         handoff = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)

@@ -41,14 +41,18 @@ SPEC = importlib.util.spec_from_file_location('cae_harness_v402_test', HARNESS_S
 HARNESS = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = HARNESS
 SPEC.loader.exec_module(HARNESS)
-config_mod = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.config')
-dispatch = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.dispatch')
-engines = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.engines')
-obs = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.observability')
-observability = obs
-read_plan = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.read_plan')
-reconcile = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.reconcile')
-worktree = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.worktree')
+HAS_HARNESS_PKG = hasattr(HARNESS, '_HARNESS_PKG_NAME')
+if HAS_HARNESS_PKG:
+    config_mod = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.config')
+    dispatch = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.dispatch')
+    engines = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.engines')
+    obs = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.observability')
+    observability = obs
+    read_plan = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.read_plan')
+    reconcile = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.reconcile')
+    worktree = importlib.import_module(f'{HARNESS._HARNESS_PKG_NAME}.worktree')
+else:
+    config_mod = dispatch = engines = obs = observability = read_plan = reconcile = worktree = None
 KIB = 1024
 TASK_RECEIPT = {'status': 'ok', 'invocation': {}, 'token_usage': {'total_tokens': 10}}
 TASK_BYTES = json.dumps(TASK_RECEIPT).encode('utf-8')
@@ -68,6 +72,7 @@ TRACKED_SVG = 'doc/求解器 layout.SVG'
 METADATA_TEXT = 'NONINFRINGEMENT, HOLDERS, DAMAGES.\n\n![附图](not-distributed.png)\n'
 
 
+@unittest.skipIf(not HAS_HARNESS_PKG, "_harness retired in V6.0.0")
 class TestPartialHeavyBillOffline(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='hook-bill-')
@@ -358,6 +363,7 @@ class TestGroundingCaeOffline(unittest.TestCase):
         ))
 
 
+@unittest.skipIf(not HAS_HARNESS_PKG, "_harness retired in V6.0.0")
 class HarnessCoreOfflineTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='v402-'))).resolve()
@@ -885,6 +891,7 @@ class HarnessCoreOfflineTests(unittest.TestCase):
         self.assertEqual([ev['summary'] for ev in page['events']], ['later event'])
 
 
+@unittest.skipIf(not HAS_HARNESS_PKG, "_harness retired in V6.0.0")
 class TestWindowsManagedTempDirAclOffline(unittest.TestCase):
     def test_user_profile_parent_uses_inheritable_mkdir_on_windows_and_0o700_outside(self):
         sandbox = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='win-acl-'))).resolve()
@@ -949,6 +956,7 @@ class TestWindowsManagedTempDirAclOffline(unittest.TestCase):
                 self.assertFalse(pos_dir.exists())
 
 
+@unittest.skipIf(not HAS_HARNESS_PKG, "_harness retired in V6.0.0")
 class TestWaveAndBudgetOffline(unittest.TestCase):
     def setUp(self):
         temp = self.enterContext(tempfile.TemporaryDirectory(prefix='wave-budget-'))
@@ -1401,6 +1409,7 @@ class TestWaveAndBudgetOffline(unittest.TestCase):
         self.assertTrue(outside.is_file())
 
 
+@unittest.skipIf(not HAS_HARNESS_PKG, "_harness retired in V6.0.0")
 class SnapshotOutputOfflineTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='v402-snapshot-')

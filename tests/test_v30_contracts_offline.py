@@ -53,6 +53,7 @@ def _append_jsonl(path: Path, row: dict) -> None:
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+@unittest.skipIf(not hasattr(handoff_gate, "load_gate_state"), "V3.0 hook internals retired in V6.0.0")
 class TestV30ContractsOffline(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="v30-contracts-")
@@ -565,7 +566,7 @@ class TestV30ContractsOffline(unittest.TestCase):
             "template/user-guard/skills/cae-harness/SKILL.md",
             "template/user-guard/skills/cae-harness/fleet_profile.json",
             "template/claude/agents/readonly-auditor.md",
-            "template/claude/router/router.py",
+            "template/claude/ccswitch_admin.py",
             "template/_shared/agents_spec.json",
             "install.ps1",
         ):
@@ -579,7 +580,7 @@ class TestV30ContractsOffline(unittest.TestCase):
             "template/claude/agents/readonly-auditor.md",
             "template/_shared/agents_spec.json",
             "template/user-guard/skills/fleet-evolve/scripts/fleet_state.py",
-            "template/claude/router/router.py",
+            "template/claude/ccswitch_admin.py",
             "install.ps1",
         ):
             target = mini_repo / mutate_rel
@@ -621,7 +622,7 @@ class TestV30ContractsOffline(unittest.TestCase):
             "runtime_tunables": {"hook_safety": {"wall_timeout_sec": 8, "max_rss_mib": 512}},
         }
         harness_mod = _load_module("cae_harness_v301", REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "cae_harness.py")
-        cc_admin = _load_module("ccswitch_admin_v301", REPO_ROOT / "template" / "claude" / "router" / "ccswitch_admin.py")
+        cc_admin = _load_module("ccswitch_admin_v301", REPO_ROOT / "template" / "claude" / "ccswitch_admin.py")
         for bad_ov in (
             {"runtime_tunables": {"hook_safety": None}},
             {"runtime_tunables": {"hook_safety": "off"}},
@@ -794,7 +795,7 @@ class TestWave2InstallAndFleetStateHardening(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "符号链接|目录联接"):
                     INSTALLER._load_adaptive_policy_readonly(root)
 
-            cc_p = root / "template/claude/router/ccswitch_admin.py"
+            cc_p = root / "template/claude/ccswitch_admin.py"
             cc_p.parent.mkdir(parents=True, exist_ok=True)
             cc_p.write_text("X = 1\n", encoding="utf-8")
             with mock.patch.object(INSTALLER, "_is_link_or_junction", side_effect=lambda p: Path(p) == cc_p):

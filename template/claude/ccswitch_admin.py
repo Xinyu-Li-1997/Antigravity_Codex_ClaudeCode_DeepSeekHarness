@@ -139,13 +139,12 @@ def _load_uguard_core() -> Any:
     if here_dir.name == "router" and not _is_shared_temp_or_root(here_dir.parent):
         candidates.append(here_dir.parent / "hooks" / "_lib" / "uguard_core.py")
     if (
-        len(here_dir.parents) > 2
-        and here_dir.name == "router"
-        and here_dir.parent.name == "claude"
-        and here_dir.parents[1].name == "template"
-        and _is_trusted_repo_anchor(here_dir.parents[2])
+        len(here_dir.parents) > 1
+        and here_dir.name == "claude"
+        and here_dir.parent.name == "template"
+        and _is_trusted_repo_anchor(here_dir.parents[1])
     ):
-        candidates.append(here_dir.parents[2] / "template" / "user-guard" / "hooks" / "_lib" / "uguard_core.py")
+        candidates.append(here_dir.parents[1] / "template" / "user-guard" / "hooks" / "_lib" / "uguard_core.py")
     for cand in candidates:
         try:
             if _bootstrap_has_link_in_chain(cand) or not cand.is_file():
@@ -277,6 +276,7 @@ def _load_fleet_profile_doc() -> Dict[str, Any]:
     dsh_root = Path(dsh_env).expanduser() if dsh_env else (home / ".dsh")
     candidates: List[Path] = [
         here.parent.parent / "skills" / "cae-harness" / "fleet_profile.json",
+        here.parent.parent / "user-guard" / "skills" / "cae-harness" / "fleet_profile.json",
     ]
     if len(here.parents) > 2:
         candidates.append(here.parents[2] / "user-guard" / "skills" / "cae-harness" / "fleet_profile.json")
@@ -611,10 +611,17 @@ def _build_card_templates(
             "ENABLE_TOOL_SEARCH": "true",
         }
 
-    return {
+    res = {
         "Kimi": (kimi_env, KIMI_PLACEHOLDER, f"Kimi ({kimi_model}) direct connection."),
         "DeepSeek": (deepseek_env, DEEPSEEK_PLACEHOLDER, f"DeepSeek ({ds_main}) direct connection."),
     }
+    if router_card_name:
+        res[router_card_name] = (
+            router_env,
+            None,
+            f"Kimi ({kimi_model}) main + DeepSeek ({ds_base}) subagent via local router {router_host_port}.",
+        )
+    return res
 
 
 def project_claude_settings(

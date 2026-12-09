@@ -52,13 +52,15 @@ def _load_module(name: str, path: Path):
 
 
 HARNESS = _load_module("cae_harness_v32_test", HARNESS_SCRIPT)
-_HARNESS_PKG = getattr(HARNESS, "_HARNESS_PKG_NAME", None) or HARNESS.HarnessError.__module__.rsplit(".", 1)[0]
-
-HARNESS_DISPATCH = importlib.import_module(f"{_HARNESS_PKG}.dispatch")
-HARNESS_ENGINES = importlib.import_module(f"{_HARNESS_PKG}.engines")
-HARNESS_OBS = importlib.import_module(f"{_HARNESS_PKG}.observability")
-HARNESS_RECONCILE = importlib.import_module(f"{_HARNESS_PKG}.reconcile")
-HARNESS_WORKTREE = importlib.import_module(f"{_HARNESS_PKG}.worktree")
+_HARNESS_PKG = getattr(HARNESS, "_HARNESS_PKG_NAME", None) or getattr(getattr(HARNESS, "HarnessError", None), "__module__", "").rsplit(".", 1)[0]
+try:
+    HARNESS_DISPATCH = importlib.import_module(f"{_HARNESS_PKG}.dispatch") if _HARNESS_PKG else None
+    HARNESS_ENGINES = importlib.import_module(f"{_HARNESS_PKG}.engines") if _HARNESS_PKG else None
+    HARNESS_OBS = importlib.import_module(f"{_HARNESS_PKG}.observability") if _HARNESS_PKG else None
+    HARNESS_RECONCILE = importlib.import_module(f"{_HARNESS_PKG}.reconcile") if _HARNESS_PKG else None
+    HARNESS_WORKTREE = importlib.import_module(f"{_HARNESS_PKG}.worktree") if _HARNESS_PKG else None
+except (ImportError, TypeError):
+    HARNESS_DISPATCH = HARNESS_ENGINES = HARNESS_OBS = HARNESS_RECONCILE = HARNESS_WORKTREE = None
 
 _TASK_OK = {
     "summary": "completed",
@@ -152,6 +154,7 @@ def _parse_args(*argv: str):
     return HARNESS.build_arg_parser().parse_args(list(argv))
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness retired in V6.0.0")
 class TestV32Batch1HarnessHardeningOffline(unittest.TestCase):
     """覆盖 Batch 1 项 1–6 与 7b/7c（Harness 内核、工作树回滚、机械对账、引文与规划容量）。"""
 
@@ -954,6 +957,7 @@ class TestV32Batch1HarnessHardeningOffline(unittest.TestCase):
         self.assertGreater(s_code[0]["explicit_bytes"], 512 * 1024)
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness retired in V6.0.0")
 class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
     """覆盖 Batch 1B（reply_repeat_guard.py 完工账单 Token 真值比对及 0fd56a3 退化检测零回归）。"""
 
@@ -1150,6 +1154,7 @@ class TestV32Batch1HookTokenTruthOffline(unittest.TestCase):
         self.assertGreaterEqual(int(degen.get("max_blank_nl", 0)), 60)
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness retired in V6.0.0")
 class TestV32Batch2ObservabilityOffline(unittest.TestCase):
     """覆盖 Batch 2（四端通用旁路 trace、双时间戳心跳、进展看门狗、离线 status/trace/wait、可写粒度提示与防空转钩子）。"""
 
@@ -2009,6 +2014,7 @@ class TestV32Batch2ObservabilityOffline(unittest.TestCase):
             self.assertEqual(c2.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", f"{cli_name} 重复无进展 status 应拦截")
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness retired in V6.0.0")
 class TestV32Batch3GateContinuationOffline(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="v32-b3-gate-")
@@ -2341,6 +2347,7 @@ class TestV32Batch3GateContinuationOffline(unittest.TestCase):
         self.assertEqual(resumed_receipt["token_usage"]["total_tokens"], 18)
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness retired in V6.0.0")
 class TestV32Batch4BlockedOffline(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='v32-blocked-')
@@ -2515,6 +2522,7 @@ class TestV32Batch4BlockedOffline(unittest.TestCase):
             self.assertNotIsInstance(caught.exception, HARNESS_ENGINES._BlockedClaim)
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness retired in V6.0.0")
 class TestV32Batch5HumanLocksOffline(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='v32-human-policy-')
@@ -2774,6 +2782,7 @@ class TestV32Batch5HumanLocksOffline(unittest.TestCase):
         self.assertEqual(check('claude', 'Read', {'file_path': str(self.ws / 'code.py')}), 'allow')
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness retired in V6.0.0")
 class TestInteropSupervisorCompletion(unittest.TestCase):
     def test_early_wrapper_exit_requires_native_completion_and_reaps_its_job(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2810,6 +2819,7 @@ class TestInteropSupervisorCompletion(unittest.TestCase):
             native.assert_not_called()
 
 
+@unittest.skipIf(HARNESS_DISPATCH is None, "_harness retired in V6.0.0")
 class TestV330FullHardening(unittest.TestCase):
     """v3.3.0 全范围审查加固回归测试集（覆盖钩子/拆壳/路由/可观测性/工作树回滚/公理引擎）。"""
 

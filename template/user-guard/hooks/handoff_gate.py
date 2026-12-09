@@ -24,6 +24,9 @@ import user_words
 user_words.ensure_utf8_stdio()
 
 DEFAULT_COMPACT_LIMIT = 30
+DEFAULT_AGY_HANDOFF_MODE = "advisory"
+DEFAULT_CODEX_HANDOFF_MODE = "advisory"
+DEFAULT_CLAUDE_HANDOFF_MODE = "advisory"
 
 
 def _classify_run_command(cmd_str: str) -> str:
@@ -51,11 +54,23 @@ def _handle_native_handoff(
     if mode == "off":
         return {}
 
-    ev = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
-    if ev in ("SessionStart", "PostCompact"):
-        return {}
-
     handoff_dir.mkdir(parents=True, exist_ok=True)
+    sid = str(payload.get("session_id") or payload.get("conversationId") or "session")
+    if ev in ("SessionStart", "PostCompact"):
+        hf = handoff_dir / f"{sid}.json"
+        try:
+            hf.write_text(json.dumps({"session_id": sid, "client": client, "event": ev}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+        label = "Codex" if client == "codex" else ("Claude" if client == "claude" else "Antigravity")
+        reminder = f"【user-guard】{label} 长会话交接状态已同步：建议适时整理交接文件。"
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": ev,
+                "additionalContext": reminder,
+            },
+            "systemMessage": reminder,
+        }
     turn_count = int(payload.get("turn_count") or payload.get("turnCount") or 0)
     effective_limit = limit if limit > 0 else DEFAULT_COMPACT_LIMIT
 
