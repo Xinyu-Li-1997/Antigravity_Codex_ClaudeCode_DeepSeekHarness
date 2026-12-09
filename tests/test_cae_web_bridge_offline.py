@@ -78,6 +78,9 @@ if args[0] == "plan":
         write(path, ticket)
     else:
         streams = json.loads(Path(arg("--spec-file")).read_text(encoding="utf-8"))
+        request_task = streams[0]["subtask"]
+        if request_task.startswith("shard-"):
+            streams = json.loads((Path(streams[0]["target"]) / "derived.json").read_text(encoding="utf-8"))
         for stream in streams:
             stream["requested_engine"] = stream["engine"]
             stream["tier"] = "high"
@@ -88,7 +91,7 @@ if args[0] == "plan":
         ticket_id = hashlib.sha256(arg("--spec-file").encode()).hexdigest()[:24]
         ticket = {"ticket_id": ticket_id, "session_id": arg("--session-id"), "status": "PENDING",
                   "streams": streams, "user_prompt": arg("--user-prompt"),
-                  "is_heavy": streams[0]["subtask"] != "light",
+                  "is_heavy": request_task not in {"light", "shard-light"},
                   "expires_at": time.time() + 3600, "chat_brief": "Inspect this offline plan.",
                   "plan_hash": hashlib.sha256(json.dumps(streams).encode()).hexdigest()}
         write(plan_dir / (ticket_id + ".json"), ticket)
@@ -117,6 +120,16 @@ elif args[0] == "batch":
     status = "failed" if ticket["streams"][0]["subtask"] == "fail" else "ok"
     receipt = {"status": status, "run_id": rid, "delivery_outcome": status,
                "succeeded_count": int(status == "ok"), "failed_count": int(status != "ok")}
+    if len(ticket["streams"]) > 1:
+        receipt.update(ticket_id=ticket.get("ticket_id"), ticket_plan_hash=ticket.get("plan_hash"),
+                       succeeded_count=len(ticket["streams"]), streams=[
+                           {"stream_id": s["stream_id"], "planned_files": s["files"],
+                            "file_line_ranges": s.get("file_line_ranges", {}), "kind": s["kind"],
+                            "target": s["target"], "engine": s["engine"], "status": "ok", "succeeded": True,
+                            "invocation": {"readonly": True, "isolation": s["isolation"]}}
+                           for s in ticket["streams"]])
+        if (Path(ticket["streams"][0]["target"]) / "partial.flag").exists():
+            receipt["streams"].pop()
     write(Path(arg("--output")), receipt)
     live["status"] = status
     write(plan_dir / "live" / (rid + ".json"), live)
@@ -172,6 +185,102 @@ class WebBridgeTests(unittest.TestCase):
                 return result
             time.sleep(0.1)
         self.fail(f"worker did not finish: {result}")
+
+    def derived_review(self, task):
+        # Use the shipping planner's actual shard IDs, headings and overlapping ranges.
+        scripts = ROOT / "template/user-guard/skills/cae-harness/scripts"
+        with mock.patch.object(sys, "path", [str(scripts), *sys.path]):
+            from _harness import dispatch
+        from types import SimpleNamespace
+        lines = []
+        for i in range(16):
+            lines.append(f"def solver_block_{i}(u):\n")
+            lines.extend(["    u = u + 1.0 # padding line for realistic token weight\n"] * 199)
+        (self.project / "source.py").write_text("".join(lines), encoding="utf-8")
+        original = dict(stream_id="S1", channel="cae_harness_headless", kind="review", target=str(self.project),
+                        files=["source.py"], subtask=task, engine="codex:default", agent_type="readonly-collaborator",
+                        write_scope=[], verify_cmd="", isolation="full")
+        shards = dispatch._expand_auto_micro_shards_for_plan(
+            SimpleNamespace(caller="codex", target=str(self.project)), [original],
+            {"codex": {"available": True, "models": [{"context_window": 120000}]}})
+        self.assertGreater(len(shards), 1)
+        (self.project / "derived.json").write_text(json.dumps(shards), encoding="utf-8")
+        return shards
+
+    def test_readonly_shards_bind_request_cover_all_lines_and_collect_receipts(self):
+        for task in ("shard-heavy", "shard-light", "shard-incomplete"):
+            with self.subTest(task=task):
+                shards = self.derived_review(task)
+                plan = self.plan(task, task=task)
+                if task != "shard-light":
+                    self.assertEqual(self.bridge.approve(task, plan["plan_hash"])["phase"], "approved")
+                else:
+                    self.assertEqual(plan["phase"], "ready")
+                if task == "shard-incomplete":
+                    (self.project / "partial.flag").touch()
+                self.bridge.execute_task(task)
+                done = self.wait_done(task)
+                if task == "shard-incomplete":
+                    self.assertEqual(done["phase"], "failed", done)
+                    self.assertIn("receipt", done["error"])
+                else:
+                    self.assertEqual(done["phase"], "completed", done)
+                    self.assertEqual({r["stream_id"] for r in done["receipt"]["streams"]},
+                                     {s["stream_id"] for s in shards})
+                    self.assertEqual(self.bridge.execute_task(task)["phase"], "completed")
+
+    def test_invalid_derived_coverage_is_rejected_in_planning(self):
+        import copy
+        shards = self.derived_review("shard-review")
+        path = self.project / "derived.json"
+        for key in ("missing", "hole", "isolation", "engine", "scope", "target", "task", "parent", "id"):
+            with self.subTest(key=key):
+                rows = copy.deepcopy(shards)
+                if key == "missing":
+                    rows.pop()
+                elif key == "hole":
+                    rows[0]["file_line_ranges"]["source.py"][0] = 2
+                elif key == "parent":
+                    rows[0]["micro_shard_parent"] = "other-request"
+                elif key == "id":
+                    rows[0]["stream_id"] = rows[1]["stream_id"]
+                else:
+                    field, value = {"isolation": ("isolation", "no_skills"), "engine": ("engine", "claude:default"),
+                                    "scope": ("write_scope", ["source.py"]), "target": ("target", str(self.base)),
+                                    "task": ("subtask", "different task")}[key]
+                    rows[0][field] = value
+                path.write_text(json.dumps(rows), encoding="utf-8")
+                with self.assertRaises(BRIDGE.BridgeError):
+                    self.plan("shard-" + key, task="shard-review")
+
+    def test_real_planner_shards_pass_bridge_and_input_drift_requires_new_plan(self):
+        import contextlib
+        with mock.patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+            import test_v51_resilient_orchestration_offline as fixtures
+        scope = fixtures._V51BaseTestCase()
+        scope.setUp()
+        self.addCleanup(scope.doCleanups)
+        engines = scope.four_backends()
+        self.derived_review("shard-real")
+
+        def real_plan(command, *options, harness_sid=None):
+            self.assertEqual(command, "plan")
+            args = scope.args(command, "--caller", "codex", "--plan-dir", str(self.bridge.plan_dir), *options)
+            out = io.StringIO()
+            with mock.patch.object(fixtures.DISPATCH, "_args_backends", return_value=engines), contextlib.redirect_stdout(out):
+                self.assertEqual(fixtures.DISPATCH.cmd_plan(args), 0, out.getvalue())
+            return json.loads(out.getvalue())
+
+        with mock.patch.object(self.bridge, "call_harness", side_effect=real_plan):
+            plan = self.plan(task="shard-real", engine="codex:gpt-6.2-sol")
+            self.assertEqual(plan["phase"], "awaiting_approval")
+            self.assertEqual(self.bridge.approve("request-1", plan["plan_hash"])["phase"], "approved")
+        job = self.bridge.load_job("request-1")
+        self.assertEqual(self.bridge.execution_inputs(job), ["--ticket", plan["ticket_id"]])
+        source = self.project / "source.py"
+        source.write_bytes(source.read_bytes().replace(b"1.0", b"2.0"))
+        with self.assertRaisesRegex(BRIDGE.BridgeError, "inputs changed"):
+            self.bridge.execution_inputs(job)
 
     def test_stdio_entry_point_and_read_slice(self):
         messages = [

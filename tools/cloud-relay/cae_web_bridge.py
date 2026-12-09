@@ -500,6 +500,10 @@ class Bridge:
                            planned_ticket_digest=digest(self.read_json(self.plan_dir / f"{ticket_id}.json")),
                            plan_hash=plan["plan_hash"], chat_brief=plan.get("chat_brief"),
                            card_detail_file=plan.get("card_detail_file"))
+                planned = self.ticket(job, approved=False)
+                if (digest(planned) != job["planned_ticket_digest"] or plan.get("streams") != planned.get("streams")
+                        or planned.get("plan_hash") != job["plan_hash"] or planned.get("is_heavy") != plan["is_heavy"]):
+                    raise BridgeError("stored ticket differs from harness plan")
             except Exception as exc:
                 job.update(phase="failed", error=str(exc))
                 self.save_job(job)
@@ -518,29 +522,84 @@ class Bridge:
         if approved and ticket.get("status") != "APPROVED":
             raise BridgeError("ticket has not been approved by the local administrator")
         streams = ticket.get("streams")
-        if not isinstance(streams, list) or len(streams) != 1:
-            raise BridgeError("bridge tickets must contain exactly one stream")
-        stream = streams[0]
+        if not isinstance(streams, list) or not streams or not all(isinstance(s, dict) for s in streams):
+            raise BridgeError("ticket has no valid streams")
         request = job["request"]
+        root = self.root(request["target"], writable=request["kind"] == "gate")
         if ticket.get("user_prompt") != request["user_prompt"]:
             raise BridgeError("ticket changed the original user prompt")
-        self.root(stream.get("target"), writable=request["kind"] == "gate")
-        expected = {"target": request["target"], "kind": request["kind"], "subtask": request["task"],
-                    "files": request["files"], "write_scope": request["write_scope"], "verify_cmd": request["verify_cmd"]}
+        split = len(streams) > 1
+        if split and (request["kind"] not in {"review", "math"} or ticket["session_id"] != expected_sid):
+            raise BridgeError("only this request's read-only review or math streams can be split")
+
+        expected = {"target": str(root), "kind": request["kind"], "write_scope": request["write_scope"],
+                    "verify_cmd": request["verify_cmd"], "isolation": "full", "channel": "cae_harness_headless",
+                    "agent_type": "self" if request["kind"] == "gate" else "readonly-collaborator"}
         if "timeout" in request:
             expected["timeout"] = request["timeout"]
-        for key, value in expected.items():
-            if stream.get(key) != value:
-                raise BridgeError(f"ticket changed the requested {key}")
-        if stream.get("requested_engine", stream.get("engine")) != request["engine"]:
-            raise BridgeError("ticket changed the requested engine")
-        if str(stream.get("engine", "")).split(":", 1)[0] != request["engine"].split(":", 1)[0]:
-            raise BridgeError("ticket selected a different backend")
-        if stream.get("channel") != "cae_harness_headless" or stream.get("ref_files"):
-            raise BridgeError("ticket uses an unsupported channel or external reference")
-        self.relative_files(stream["files"], Path(stream["target"]), exists=True)
+        coverage = {name: [] for name in request["files"]}
+        for index, stream in enumerate(streams, 1):
+            for key, value in expected.items():
+                if stream.get(key) != value:
+                    raise BridgeError(f"ticket changed the requested {key}")
+            if (stream.get("requested_engine", stream.get("engine")) != request["engine"]
+                    or str(stream.get("engine", "")).split(":", 1)[0] != request["engine"].split(":", 1)[0]):
+                raise BridgeError("ticket changed the requested engine")
+            if stream.get("ref_files") or stream.get("clean_room") or stream.get("plane", "headless") != "headless":
+                raise BridgeError("ticket changed isolation or references")
+            files = self.relative_files(stream.get("files"), root, exists=True)
+            ranges = stream.get("file_line_ranges", {})
+            if not split:
+                if (stream.get("stream_id") != "S1" or stream.get("subtask") != request["task"]
+                        or files != request["files"] or ranges or stream.get("micro_shard_parent")):
+                    raise BridgeError("ticket changed the requested files, ranges or task")
+                continue
+            if (stream.get("micro_shard_parent") != "S1" or type(stream.get("micro_shard_index")) is not int
+                    or stream["micro_shard_index"] != index or stream.get("stream_id") != f"S1_p{index}"):
+                raise BridgeError("invalid shard parent, sequence or stream ID")
+            subtask = stream.get("subtask")
+            if (not isinstance(subtask, str) or not subtask.startswith(f"[自动微片 {index}/{len(streams)}: ")
+                    or not subtask.endswith("] " + request["task"])):
+                raise BridgeError("ticket changed the requested shard task")
+            if (len(files) != len(stream["files"]) or not set(files) <= coverage.keys()
+                    or not isinstance(ranges, dict) or not ranges.keys() <= set(files)):
+                raise BridgeError("invalid shard file coverage")
+            for name in files:
+                if name in ranges:
+                    span = ranges[name]
+                    if (not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span)
+                            or not 1 <= span[0] <= span[1]):
+                        raise BridgeError("invalid shard line range")
+                    coverage[name].append(tuple(span))
+                else:
+                    coverage[name].append(None)
+
+        if split:
+            hashes = {}
+            for name, spans in coverage.items():
+                if not spans:
+                    raise BridgeError(f"shards omitted a requested file: {name}")
+                path = self.scoped_path(str(root / name), exists=True)
+                info = path.lstat()
+                raw = self.core._bounded_policy_bytes(path, info, info.st_size)
+                hashes[name] = hashlib.sha256(raw).hexdigest()
+                if spans == [None]:
+                    continue
+                if None in spans:
+                    raise BridgeError("cannot repeat a whole-file shard")
+                last_line = len(raw.decode("utf-8", errors="replace").splitlines())
+                covered = 0
+                for first, last in sorted(spans):
+                    if first > covered + 1 or last > last_line:
+                        raise BridgeError("shard line ranges contain a gap or exceed the input")
+                    covered = max(covered, last)
+                if covered != last_line:
+                    raise BridgeError("shards omit the end of a file")
+            if "shard_input_sha256" in job and job["shard_input_sha256"] != hashes:
+                raise BridgeError("sharded inputs changed; create a new plan")
+            job["shard_input_sha256"] = hashes
         if request["kind"] == "gate":
-            self.relative_files(stream["write_scope"], Path(stream["target"]), exists=False, writable_target=True)
+            self.relative_files(request["write_scope"], root, exists=False, writable_target=True)
         return ticket
 
     def approve(self, request_id: str, plan_hash: str) -> dict:
@@ -549,6 +608,8 @@ class Bridge:
             if job["phase"] != "awaiting_approval":
                 raise BridgeError("only a pending plan can be approved")
             ticket = self.ticket(job, approved=False)
+            if digest(ticket) != job.get("planned_ticket_digest"):
+                raise BridgeError("ticket changed before approval")
             if plan_hash != job["plan_hash"] or ticket.get("plan_hash") != plan_hash:
                 raise BridgeError("the displayed plan hash no longer matches")
             harness_sid = job.get("harness_session_id") or self.session_id
@@ -607,9 +668,12 @@ class Bridge:
         new_hash = refreshed.get("plan_hash")
         if not isinstance(new_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", new_hash):
             raise BridgeError("refreshed ticket has an invalid plan hash")
-        before, after = previous["streams"][0], refreshed["streams"][0]
-        changed = [f"streams[0].{key}" for key in sorted(before.keys() | after.keys())
-                   if before.get(key) != after.get(key)]
+        changed = []
+        if len(previous["streams"]) != len(refreshed["streams"]):
+            changed.append("streams")
+        for i, (before, after) in enumerate(zip(previous["streams"], refreshed["streams"])):
+            changed.extend(f"streams[{i}].{key}" for key in sorted(before.keys() | after.keys())
+                           if before.get(key) != after.get(key))
         changed.extend(key for key in ("is_heavy", "expires_at") if previous.get(key) != refreshed.get(key))
         job.update(phase="awaiting_approval", requires_approval=True, plan_hash=new_hash,
                    planned_ticket_digest=digest(refreshed), chat_brief=refreshed.get("chat_brief"),
@@ -679,6 +743,12 @@ class Bridge:
             checked_ticket["status"] = "PENDING"
         if digest(checked_ticket) != expected:
             raise BridgeError("ticket changed after its execution prerequisites were checked")
+        if len(ticket["streams"]) > 1:
+            job["shard_receipt_scope"] = {
+                s["stream_id"]: {"planned_files": sorted(s["files"]), "file_line_ranges": s.get("file_line_ranges", {}),
+                                 "kind": s["kind"], "engine": s["engine"], "target": s["target"]}
+                for s in ticket["streams"]
+            }
         if job["requires_approval"]:
             return ["--ticket", job["ticket_id"]]
         if ticket.get("is_heavy") is not False or job["request"]["kind"] == "gate":
@@ -688,7 +758,48 @@ class Bridge:
         spec = json.loads(self.core._bounded_policy_bytes(spec_path, spec_path.lstat(), MAX_MESSAGE_BYTES))
         if digest(spec) != job.get("spec_digest"):
             raise BridgeError("light-task specification changed")
+        if len(ticket["streams"]) > 1:
+            # Light batches resolve a spec again. Submit the exact checked
+            # partition rather than the original unsplit S1.
+            shards = [
+                {**spec[0], "stream_id": s["stream_id"], "micro_shard_index": s["micro_shard_index"],
+                 "micro_shard_parent": "S1", "subtask": s["subtask"], "files": s["files"],
+                 "engine": s["engine"], "file_line_ranges": s.get("file_line_ranges", {})}
+                for s in ticket["streams"]
+            ]
+            spec_path = self.checked_path(self.jobs_dir / f"{job['request_id']}.shards.json")
+            self.core.atomic_write_json(spec_path, shards, reject_hardlink=True)
         return ["--spec-file", str(spec_path), "--require-light", "--user-prompt=" + job["request"]["user_prompt"]]
+
+    @staticmethod
+    def validate_shard_receipt(job, receipt):
+        expected = job.get("shard_receipt_scope")
+        if not expected:
+            return
+        if job["requires_approval"] and (receipt.get("ticket_id") != job["ticket_id"]
+                                        or receipt.get("ticket_plan_hash") != job["plan_hash"]):
+            raise BridgeError("shard receipt belongs to a different ticket or confirmed plan")
+        rows = receipt.get("streams")
+        if not isinstance(rows, list) or len(rows) != len(expected):
+            raise BridgeError("shard receipt is missing planned streams")
+        seen = set()
+        for row in rows:
+            sid = row.get("stream_id") if isinstance(row, dict) else None
+            if not isinstance(sid, str) or sid not in expected or sid in seen:
+                raise BridgeError("shard receipt has an unknown or repeated stream")
+            seen.add(sid)
+            scope = expected[sid]
+            for key in ("kind", "engine", "target"):
+                if row.get(key) != scope[key]:
+                    raise BridgeError(f"shard receipt differs in {key}")
+            invocation = row.get("invocation")
+            if (row.get("succeeded") is not True or row.get("status") != "ok"
+                    or row.get("file_line_ranges", {}) != scope["file_line_ranges"]
+                    or not isinstance(row.get("planned_files"), list)
+                    or sorted(row["planned_files"]) != scope["planned_files"]
+                    or not isinstance(invocation, dict) or invocation.get("readonly") is not True
+                    or invocation.get("isolation") != "full"):
+                raise BridgeError("shard receipt is incomplete or differs from execution scope")
 
     def worker(self, request_id: str) -> None:
         with self.lock(request_id, timeout_sec=15):
@@ -729,6 +840,11 @@ class Bridge:
             if receipt is not None:
                 job["run_id"] = receipt.get("run_id")
                 job["delivery_outcome"] = receipt.get("delivery_outcome")
+                if success and job.get("shard_receipt_scope"):
+                    try:
+                        self.validate_shard_receipt(job, receipt)
+                    except BridgeError as exc:
+                        job.update(phase="failed", delivery_outcome="failed", error=str(exc))
             else:
                 job["error"] = "harness produced no receipt; inspect the local harness log"
         except Exception as exc:

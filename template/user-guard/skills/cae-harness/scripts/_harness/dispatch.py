@@ -1261,13 +1261,17 @@ def _validate_ref_files(raw_ref_files, *, target_dir=None, unredact=False):
     return [rec['logical_path'] for rec in validated]
 
 
-def _resolve_ref_files(args, stream=None, *, target_dir=None, unredact=False):
+def _resolve_ref_records(args, stream=None, *, target_dir=None, unredact=False):
     stream = stream or {}
     if 'ref_files' in stream and stream['ref_files'] is not None:
         raw = stream['ref_files']
     else:
         raw = getattr(args, 'ref_files', []) if args is not None else []
-    return _validate_ref_files(raw, target_dir=target_dir, unredact=unredact)
+    return validate_reference_files(raw, target_dir=target_dir, unredact=unredact) if raw else []
+
+
+def _resolve_ref_files(args, stream=None, *, target_dir=None, unredact=False):
+    return [r['logical_path'] for r in _resolve_ref_records(args, stream, target_dir=target_dir, unredact=unredact)]
 
 
 def _input_contract(files, negative, contract):
@@ -1960,25 +1964,38 @@ def _should_use_paper_compact_schema(
     return False
 
 
-def _compute_shard_checkpoint_key(root_path: Path, files, file_line_ranges, spec_meta: dict):
+def _readonly_input_digest(hashes, reference_records):
+    references = [(r['logical_path'], r['sha256']) for r in reference_records]
+    payload = json.dumps({'files': hashes, 'references': references}, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _readonly_source_hashes(root_path: Path, files):
     if not files:
         return None
     hashes = {}
     for rel in sorted(dict.fromkeys(str(f) for f in files)):
-        fp = (root_path / rel).resolve()
         try:
+            candidate = root_path / rel
+            if _path_has_unsafe_link(candidate):
+                return None
+            fp = candidate.resolve()
             fp.relative_to(root_path.resolve())
-        except ValueError:
-            return None
-        if not fp.is_file() or _is_link(fp):
-            return None
-        try:
+            if not fp.is_file():
+                return None
             with fp.open('rb') as fh:
                 hashes[rel] = hashlib.file_digest(fh, 'sha256').hexdigest()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             return None
+    return hashes
+
+
+def _compute_shard_checkpoint_key(root_path: Path, files, file_line_ranges, spec_meta: dict, *, reference_records=()):
+    hashes = _readonly_source_hashes(root_path, files)
+    if hashes is None:
+        return None
     canonical_spec = json.dumps(
-        {'files': sorted(hashes), 'line_ranges': file_line_ranges or {}, 'meta': spec_meta},
+        {'inputs': _readonly_input_digest(hashes, reference_records), 'line_ranges': file_line_ranges or {}, 'meta': spec_meta},
         ensure_ascii=False, sort_keys=True, separators=(',', ':'),
     )
     spec_sig = hashlib.sha256(canonical_spec.encode('utf-8')).hexdigest()
@@ -4729,6 +4746,8 @@ def _resolve_plan_streams(args, streams, backends):
         kind = stream.get('kind') or args.kind
         if kind not in ('review', 'math', 'code', 'gate', 'polish', 'direction'):
             raise HarnessError('工作流 kind 无效')
+        if 'result_schema' in stream and (kind != 'review' or stream['result_schema'] != 'structured_review'):
+            raise HarnessError('result_schema 仅支持 review 流的 structured_review 结构', 'spec_invalid', stream_id=sid)
         if _positive_int(stream.get('timeout', args.timeout)) is None:
             raise HarnessError('工作流 timeout 必须为正整数')
         for opt_to_field in ('verify_timeout', 'verify_stall_timeout', 'stream_wall_timeout', 'smoke_timeout'):
@@ -6089,6 +6108,13 @@ def _prepare_batch_retry(args, headless_streams, selected_ids):
                 known_writes.update(verified)
             else:
                 zero_change_writes.append((row, root, scopes))
+        elif row.get('succeeded') is True:
+            # 票据绑定行段与流约束，HEAD 本身不能证明未提交输入或仓外参考表未变。
+            refs = _resolve_ref_records(args, stream, target_dir=root)
+            hashes = _readonly_source_hashes(root, stream.get('files'))
+            if hashes is None or row.get('readonly_inputs_sha256') != _readonly_input_digest(hashes, refs):
+                raise HarnessError('已成功只读流缺少输入摘要或内容发生变化，需要重新审查',
+                                   'retry_baseline_drifted', drifted_stream_id=sid)
     for row, root, scopes in zero_change_writes:
         _check_retry_zero_change(row, root, scopes, known_writes)
 
@@ -6363,7 +6389,8 @@ def _cmd_batch_inner(args, retry_lock_stack):
                 result['model'] = profile['model']
             if not target.exists():
                 raise HarnessError(f'工作流目标不存在: {target}')
-            stream_ref_files = _resolve_ref_files(args, stream)
+            ref_records = _resolve_ref_records(args, stream, target_dir=root)
+            stream_ref_files = [rec['logical_path'] for rec in ref_records]
             if stream_ref_files:
                 result['ref_files'] = list(stream_ref_files)
             _validate_isolation(prefix, _effective_isolation(prefix, options['isolation'])[0], readonly)
@@ -6463,6 +6490,8 @@ def _cmd_batch_inner(args, retry_lock_stack):
                         args, target, files, readonly, stream['kind'], stream=stream,
                     )
                     batch_schema = PAPER_COMPACT_TASK_SCHEMA if use_compact_batch else TASK_JSON_SCHEMA
+                    if stream.get('result_schema') == 'structured_review':
+                        batch_schema = PAPER_COMPACT_AUDIT_SCHEMA if use_compact_batch else AUDIT_JSON_SCHEMA
                     if use_compact_batch:
                         result['compact_findings'] = True
                     base_batch_prompt = _task_prompt(
@@ -6471,6 +6500,8 @@ def _cmd_batch_inner(args, retry_lock_stack):
                     )
                     if use_compact_batch:
                         base_batch_prompt += PAPER_COMPACT_PROMPT_DIRECTIVE
+                    if stream.get('result_schema') == 'structured_review':
+                        base_batch_prompt += '\n按审查结构返回 findings、read_files 与 unread_files，每项发现附原文件、行号与证据。'
                     round_history = []
                     round_invocations = []
                     last_verify_error = ''
@@ -6629,8 +6660,11 @@ def _cmd_batch_inner(args, retry_lock_stack):
                                 'isolation': options['isolation'],
                                 'clean_room': bool(options['clean_room']),
                                 'compact_findings': bool(use_compact_batch),
-                                'subtask': str(stream.get('subtask') or ''),
+                                'task_prompt': base_batch_prompt,
+                                'agent_type': stream.get('agent_type') or 'readonly-collaborator',
+                                'schema': batch_schema,
                             },
+                            reference_records=ref_records,
                         )
                         if ckpt_key is not None:
                             ckpt_hashes, ckpt_sig = ckpt_key
@@ -6896,6 +6930,24 @@ def _cmd_batch_inner(args, retry_lock_stack):
                                     result['rounds_used'] = round_num
                                     result['round_history'] = list(round_history)
                                 break
+                            if readonly and ckpt_hashes is not None:
+                                citation = round_inv.get('citation_audit') or {}
+                                observed = set(citation.get('actual_files_read') or ()) | set(citation.get('inlined_files') or ())
+                                staged_refs = round_inv.get('ref_files') or []
+                                bound_names = set(ckpt_hashes) | {r['logical_path'] for r in ref_records}
+                                for rec in staged_refs:
+                                    bound_names.update(rec.get(k) for k in ('mirror_display', 'mirror_rel_path', 'mirror_path'))
+                                refs_match = not staged_refs or (
+                                    [(r.get('logical_path'), r.get('sha256')) for r in staged_refs]
+                                    == [(r['logical_path'], r['sha256']) for r in ref_records]
+                                )
+                                if (refs_match and not (observed - bound_names)
+                                        and _readonly_source_hashes(root, files) == ckpt_hashes):
+                                    result['readonly_inputs_sha256'] = _readonly_input_digest(ckpt_hashes, ref_records)
+                                else:
+                                    # 缺少读取时的字节凭据，下次须重新运行。
+                                    ckpt_file = None
+                                    result['readonly_reuse_unavailable'] = True
                             if (
                                 readonly
                                 and not result.get('checkpoint_resumed')

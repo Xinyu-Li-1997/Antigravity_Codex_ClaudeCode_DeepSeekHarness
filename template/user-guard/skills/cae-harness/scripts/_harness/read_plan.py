@@ -997,6 +997,7 @@ def build_read_plan(
 
     return {
         'schema_version': 1,
+        'document_type': 'read_plan',
         'plan_id': plan_id,
         'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         'target_root': str(root_path),
@@ -1396,12 +1397,15 @@ if WORKFLOW_MODE == 'heterogeneous-boost':
         st_entry = {
             'stream_id': f"B{s_def['shard_id']}",
             'kind': 'review',
+            'result_schema': 'structured_review',
             'engine': BOOST_EXTERNAL_ENGINE,
             'target': str(target_root),
             'files': list(s_def['files']),
             'clean_room': bool(CLEAN_ROOM),
             'subtask': sub_txt,
         }
+        if ISOLATION:
+            st_entry['isolation'] = ISOLATION
         if flr:
             st_entry['file_line_ranges'] = flr
         ext_streams.append(st_entry)
@@ -1413,21 +1417,50 @@ if WORKFLOW_MODE == 'heterogeneous-boost':
     if EXTERNAL_RECEIPT:
         phase('Phase 3: Neon Adversarial Disagreement & Line Verification')
         ext_findings = []
+        incomplete_streams = []
+        expected_specs = {s['stream_id']: s for s in ext_streams}
+        expected_streams = set(expected_specs)
+        seen_streams = set()
         try:
             ext_path = Path(EXTERNAL_RECEIPT)
-            if ext_path.is_file() and not ext_path.is_symlink():
-                ext_obj = json.loads(ext_path.read_text(encoding='utf-8'))
-                if isinstance(ext_obj, dict):
-                    for st_item in (ext_obj.get('streams') or ext_obj.get('completed_units') or ()):
-                        if not isinstance(st_item, dict):
-                            continue
-                        r_inner = st_item.get('result') if isinstance(st_item.get('result'), dict) else st_item
-                        if isinstance(r_inner.get('findings'), list):
-                            ext_findings.extend(f for f in r_inner['findings'] if isinstance(f, dict))
-                    if isinstance(ext_obj.get('result'), dict) and isinstance(ext_obj['result'].get('findings'), list):
-                        ext_findings.extend(f for f in ext_obj['result']['findings'] if isinstance(f, dict))
+            _reject_links(ext_path)
+            ext_obj = json.loads(ext_path.read_text(encoding='utf-8-sig'))
+            rows = (ext_obj.get('streams') or ext_obj.get('completed_units') or [ext_obj]) if isinstance(ext_obj, dict) else []
+            if not rows:
+                incomplete_streams.append('external_receipt')
+            for st_item in rows:
+                if not isinstance(st_item, dict):
+                    incomplete_streams.append('unknown_stream')
+                    continue
+                source = str(st_item.get('stream_id') or st_item.get('shard_id') or 'external_receipt')
+                if source in seen_streams or source not in expected_streams:
+                    incomplete_streams.append(source)
+                    continue
+                seen_streams.add(source)
+                result = st_item.get('result') if isinstance(st_item.get('result'), dict) else st_item
+                if (st_item.get('succeeded') is False or st_item.get('status', 'ok') != 'ok'
+                        or not isinstance(result.get('findings'), list)):
+                    incomplete_streams.append(source)
+                    continue
+                for finding in result['findings']:
+                    if not isinstance(finding, dict):
+                        incomplete_streams.append(source)
+                        continue
+                    rel = str(finding.get('file') or '').replace('\\\\', '/')
+                    spec = expected_specs[source]
+                    first, last = finding.get('line_start'), finding.get('line_end')
+                    bounds = (spec.get('file_line_ranges') or {}).get(rel)
+                    if (rel not in spec['files'] or type(first) is not int or type(last) is not int
+                            or not 1 <= first <= last or bounds and not bounds[0] <= first <= last <= bounds[1]):
+                        incomplete_streams.append(source)
+                        continue
+                    ext_findings.append(dict(finding, file=rel, source_stream_id=source,
+                                             source_engine=st_item.get('engine') or BOOST_EXTERNAL_ENGINE))
         except (OSError, ValueError):
-            ext_findings = []
+            incomplete_streams.append('external_receipt')
+        summary['unstructured_external_streams'] = sorted(set(incomplete_streams))
+        summary['missing_external_streams'] = sorted(expected_streams - seen_streams)
+        summary['external_audit_complete'] = not (incomplete_streams or summary['missing_external_streams'])
         verify_candidates = [
             f for f in [*ext_findings, *findings]
             if isinstance(f, dict) and f.get('file') and f.get('severity') in ('critical', 'high', 'medium')
@@ -1541,7 +1574,8 @@ def render_fault_tolerant_workflow_script(
         'PLAN_ID': plan_id, 'TARGET_ROOT': target, 'AUDIT_SCHEMA': AUDIT_JSON_SCHEMA, 'SHARDS': shards,
         'CHECKPOINT_DIR': str(checkpoint_dir or ''), 'MODEL': model, 'TYPE_NAME': type_name,
         'WORKFLOW_MODE': workflow_mode, 'CORE_FILES': list(plan_report.get('core_files') or ()),
-        'BOOST_EXTERNAL_ENGINE': boost_engine, 'CLEAN_ROOM': is_clean,
+        'BOOST_EXTERNAL_ENGINE': boost_engine, 'ISOLATION': plan_report.get('isolation') or ('clean_room' if is_clean else ''),
+        'CLEAN_ROOM': is_clean,
         'EXTERNAL_RECEIPT': ext_receipt_resolved,
     }
     wf_body = _NATIVE_REVIEW_WORKFLOW
@@ -1682,6 +1716,7 @@ def cmd_read_plan(args):
     )
     out = {
         'status': 'ok',
+        'document_type': 'read_plan_summary',
         'plan_id': plan_id,
         'report_file': saved_md,
         'plan_json_file': saved_json,
@@ -1870,6 +1905,13 @@ def build_cross_check_report(
     line_tolerance=None,
 ):
     """纯确定性跨端汇总核对：覆盖矩阵、共同盲区、多端同位并列/分歧、跨片接口核对与 R6 回源清单。"""
+    if read_plan is not None and (
+        not isinstance(read_plan, dict)
+        or read_plan.get('document_type', 'read_plan') != 'read_plan'
+        or not isinstance(read_plan.get('planned_files'), list)
+        or not isinstance(read_plan.get('shards'), list)
+    ):
+        raise HarnessError('cross-check 需要完整阅读计划 JSON，请使用 read-plan 回执的 plan_json_file', 'spec_invalid')
     root_path = Path(target_root).expanduser().resolve() if target_root else Path.cwd().resolve()
     if root_path.is_file():
         root_path = root_path.parent
@@ -1930,15 +1972,6 @@ def build_cross_check_report(
                 _add_file(rel)
                 planned_file_engines.setdefault(rel, set()).update(expected_engines)
 
-    for st in all_streams:
-        _add_eng(st['engine'])
-        for rel in st['planned_files']:
-            _add_file(rel)
-        for rel in st['delivered_files']:
-            _add_file(rel)
-        for fitem in st['findings']:
-            _add_file(fitem['file'])
-
     norm_obs = _normalize_obligations(obligations)
     if isinstance(read_plan, dict) and isinstance(read_plan.get('obligations'), list):
         seen_ob_ids = {item['id'] for item in norm_obs}
@@ -1949,6 +1982,20 @@ def build_cross_check_report(
     for ob in norm_obs:
         if ob['kind'] in ('read', 'review') and ob['target']:
             _add_file(ob['target'])
+
+    unplanned_files = set()
+    unplanned_engines = set()
+    planned_set = set(denominator_files)
+    for st in all_streams:
+        receipt_files = {*st['planned_files'], *st['delivered_files'], *(f['file'] for f in st['findings'])}
+        if read_plan is None:
+            _add_eng(st['engine'])
+            for rel in receipt_files:
+                _add_file(rel)
+        else:
+            unplanned_files.update(receipt_files - planned_set)
+            if st['engine'] not in expected_engines:
+                unplanned_engines.add(st['engine'])
 
     denominator_files = sorted(denominator_files)
 
@@ -2237,6 +2284,8 @@ def build_cross_check_report(
         'alerts': alerts,
         'streams': [{k: v for k, v in st.items() if k != 'findings'} for st in all_streams],
         'coverage_matrix': coverage_matrix,
+        'unplanned_receipt_files': sorted(unplanned_files),
+        'unplanned_receipt_engines': sorted(unplanned_engines),
         'shared_blind_spots': shared_blind_spots,
         'failed_or_timeout_cells': failed_or_timeout_cells,
         'missing_envelope_cells': missing_envelope_cells,
@@ -2379,6 +2428,8 @@ def cmd_cross_check(args):
     read_plan = None
     if getattr(args, 'read_plan', ''):
         read_plan = _read_json(Path(args.read_plan).expanduser())
+        if read_plan is None:
+            raise HarnessError('无法读取完整阅读计划 JSON，请使用 plan_json_file', 'spec_invalid')
     obligations = None
     if getattr(args, 'obligations_file', ''):
         raw_ob = _read_json(Path(args.obligations_file).expanduser())
