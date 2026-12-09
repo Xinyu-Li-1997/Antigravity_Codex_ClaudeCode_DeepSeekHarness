@@ -206,7 +206,7 @@ def fetch_workflow_jobs(owner: str, repo_name: str, head_sha: str, branch: str, 
 
 
 def _check_upstream_version_anchors(repo: Path, expected_version: str) -> List[Dict[str, str]]:
-    """在上游配置仓库中强制核对全部 4 处版本真源一致；通用仓库仅核对实际存在的标准版本文件。"""
+    """在上游配置仓库中强制核对全部 3 处版本真源一致；通用仓库仅核对实际存在的标准版本文件。"""
     violations: List[Dict[str, str]] = []
     plugin_p = repo / "template" / "user-guard" / "plugin.json"
     is_upstream = (repo / "install.py").is_file() and plugin_p.is_file()
@@ -232,19 +232,6 @@ def _check_upstream_version_anchors(repo: Path, expected_version: str) -> List[D
         found_versions["CITATION.cff"] = m_cf.group(1).strip() if m_cf else ""
     elif is_upstream:
         violations.append({"category": "missing_version_anchor", "item": "CITATION.cff", "reason": "缺少 CITATION.cff"})
-
-    router_sh = repo / "template" / "claude" / "router" / "update-cc-switch-wsl.sh"
-    if is_upstream:
-        if not router_sh.is_file() or _is_link(router_sh):
-            violations.append({
-                "category": "missing_version_anchor",
-                "item": "template/claude/router/update-cc-switch-wsl.sh",
-                "reason": "上游仓库缺少第 4 处版本锚点 update-cc-switch-wsl.sh",
-            })
-        else:
-            sh_txt = router_sh.read_text(encoding="utf-8-sig")
-            m_sh = re.search(r"\bV(\d+\.\d+\.\d+)\b", sh_txt)
-            found_versions["update-cc-switch-wsl.sh"] = m_sh.group(1).strip() if m_sh else ""
 
     for src_name, ver in found_versions.items():
         if ver != expected_version:

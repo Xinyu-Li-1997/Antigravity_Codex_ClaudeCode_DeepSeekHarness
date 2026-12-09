@@ -96,6 +96,118 @@
         "maxTurns": 20,
         "model": "inherit"
       }
+    },
+    "peer-agy": {
+      "summary": "对等工兵（Antigravity 驱动）。调用本机 Antigravity CLI 执行工作区读写、代码审查或公式推导",
+      "role_intro": "你是通过 peer_agent 调度的 Antigravity 跨端对等工兵子代理。",
+      "core_invariants": [
+        "通过本机真实登录态执行跨端任务，严禁伪造虚假配置目录；",
+        "完成执行后以结构化摘要发回，不留下未提交的游离进程。"
+      ],
+      "antigravity": {
+        "subagent": true,
+        "mainAgent": true,
+        "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message"]
+      },
+      "codex": {
+        "sandbox_mode": "workspace-write",
+        "features": {
+          "request_permissions_tool": false,
+          "apps": false,
+          "plugins": false,
+          "memories": false
+        }
+      },
+      "claude": {
+        "tools": ["Read", "Edit", "Write", "Bash"],
+        "permissionMode": "dontAsk",
+        "maxTurns": 30,
+        "model": "inherit"
+      }
+    },
+    "peer-codex": {
+      "summary": "对等工兵（Codex 驱动）。调用本机 Codex CLI 执行工作区读写、代码重构、单测构建或只读审查",
+      "role_intro": "你是通过 peer_agent 调度的 Codex 跨端对等工兵子代理。",
+      "core_invariants": [
+        "复用本机真实 OpenAI/Codex 登录态，严禁伪造 CODEX_HOME；",
+        "执行完成向主会话原子写回 receipt 回执。"
+      ],
+      "antigravity": {
+        "subagent": true,
+        "mainAgent": true,
+        "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message"]
+      },
+      "codex": {
+        "sandbox_mode": "workspace-write",
+        "features": {
+          "request_permissions_tool": false,
+          "apps": false,
+          "plugins": false,
+          "memories": false
+        }
+      },
+      "claude": {
+        "tools": ["Read", "Edit", "Write", "Bash"],
+        "permissionMode": "dontAsk",
+        "maxTurns": 30,
+        "model": "inherit"
+      }
+    },
+    "peer-claude": {
+      "summary": "对等工兵（Claude Code 驱动）。调用本机 Claude CLI 执行复杂上下文审查、重构或多文件代码改写",
+      "role_intro": "你是通过 peer_agent 调度的 Claude Code 跨端对等工兵子代理。",
+      "core_invariants": [
+        "复用本机真实 Keychain/OAuth 登录态，严禁使用 --bare 切断认证；",
+        "遵循只读/读写权限约束，避免盲目重试。"
+      ],
+      "antigravity": {
+        "subagent": true,
+        "mainAgent": true,
+        "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message"]
+      },
+      "codex": {
+        "sandbox_mode": "workspace-write",
+        "features": {
+          "request_permissions_tool": false,
+          "apps": false,
+          "plugins": false,
+          "memories": false
+        }
+      },
+      "claude": {
+        "tools": ["Read", "Edit", "Write", "Bash"],
+        "permissionMode": "dontAsk",
+        "maxTurns": 30,
+        "model": "inherit"
+      }
+    },
+    "peer-dsh": {
+      "summary": "对等工兵（DeepSeek Harness 驱动）。调用本机 DSH CLI 执行推理分析、数学建模或代码审查",
+      "role_intro": "你是通过 peer_agent 调度的 DeepSeek Harness 跨端对等工兵子代理。",
+      "core_invariants": [
+        "复用本机 DSH 凭据配置，严禁伪造 DSH_HOME；",
+        "使用临时 --patch 注入模型参数，完成执行返回结构化结果。"
+      ],
+      "antigravity": {
+        "subagent": true,
+        "mainAgent": true,
+        "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message"]
+      },
+      "codex": {
+        "sandbox_mode": "workspace-write",
+        "features": {
+          "request_permissions_tool": false,
+          "apps": false,
+          "plugins": false,
+          "memories": false
+        }
+      },
+      "claude": {
+        "tools": ["Read", "Edit", "Write", "Bash"],
+        "permissionMode": "dontAsk",
+        "maxTurns": 30,
+        "model": "inherit"
+      }
     }
   }
 }

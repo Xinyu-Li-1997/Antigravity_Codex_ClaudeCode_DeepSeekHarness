@@ -370,9 +370,13 @@ class TestV30ContractsOffline(unittest.TestCase):
             self.assertIn(meta["role_intro"], claude_text, agent_name)
             for t in meta["antigravity"]["tools"]:
                 self.assertIn(t, agy_text)
-            self.assertIn("disallowedTools: Write, Edit, MultiEdit, NotebookEdit, Bash", claude_text)
-            self.assertIn("permissionMode: dontAsk", claude_text)
-            self.assertIn("maxTurns: 20", claude_text)
+            if agent_name.startswith("readonly-"):
+                self.assertIn("disallowedTools: Write, Edit, MultiEdit, NotebookEdit, Bash", claude_text)
+                self.assertIn("permissionMode: dontAsk", claude_text)
+                self.assertIn("maxTurns: 20", claude_text)
+            else:
+                self.assertIn("permissionMode: dontAsk", claude_text)
+                self.assertIn("maxTurns: 30", claude_text)
 
         # 2) 按客户端条件渲染规则零泄漏
         raw_rules = (REPO_ROOT / "template" / "user-guard" / "rules" / "AGENTS.md").read_text(encoding="utf-8")

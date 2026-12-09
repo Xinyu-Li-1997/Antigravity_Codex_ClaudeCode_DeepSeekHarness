@@ -11,7 +11,6 @@ import re
 import subprocess
 import xml.etree.ElementTree as ET
 
-from . import _facade
 from .config import _optional_text
 
 
@@ -390,6 +389,3 @@ def _collect_upstream_release_sync(root, git_env):
     except (OSError, subprocess.SubprocessError):
         pass
     return version_findings, sync
-
-
-_facade.wrap_module_functions(globals())

@@ -20,9 +20,9 @@ import tomllib
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from . import _facade
 from .config import (
     _AGENT_INSTRUCTION_FILENAMES,
+    EXIT_CODES,
     HarnessError,
     IGNORED_DIRS,
     _atomic_json,
@@ -36,12 +36,9 @@ from .config import (
 from .upstream_audit import _collect_upstream_release_sync, audit_svg_geometry
 
 
-def _dispatch_attr(name):
-    override = _facade.resolve(name, None)
-    if override is not None:
-        return override
-    from . import dispatch as _dispatch
-    return getattr(_dispatch, name)
+def _print(payload):
+    print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+    return EXIT_CODES.get(payload.get('status', 'ok'), 1)
 
 
 _GROUNDING_GENERIC_ACRONYMS = frozenset({
@@ -2763,9 +2760,6 @@ def cmd_check_grounding(args):
             raise HarnessError(f'--output 路径不可覆盖待审计的目标文档: {dest}')
         payload['output_file'] = str(dest_resolved)
         _atomic_json(dest, payload)
-    return _dispatch_attr('_print')(payload)
-
-
-_facade.wrap_module_functions(globals())
+    return _print(payload)
 
 

@@ -32,7 +32,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import _facade, _uguard
+from . import _uguard
 
 # ════════════════════════════════════════════════════════════════════════════
 # ① 全局常量、异常与回执 JSON Schema
@@ -323,7 +323,7 @@ def _headless_tunables():
 
 
 def _catalog_max_age_seconds():
-    cur_max = _facade.resolve('CATALOG_MAX_AGE_SECONDS', CATALOG_MAX_AGE_SECONDS)
+    cur_max = CATALOG_MAX_AGE_SECONDS
     if cur_max != _DEFAULT_CATALOG_MAX_AGE_SECONDS:
         return cur_max
     days = _headless_tunables().get('catalog_max_age_days')
@@ -447,7 +447,7 @@ MAX_INTEROP_STAGE_BYTES = _DEFAULT_MAX_INTEROP_STAGE_BYTES
 
 
 def _max_interop_stage_bytes():
-    cur_max = _facade.resolve('MAX_INTEROP_STAGE_BYTES', MAX_INTEROP_STAGE_BYTES)
+    cur_max = MAX_INTEROP_STAGE_BYTES
     if cur_max != _DEFAULT_MAX_INTEROP_STAGE_BYTES:
         return cur_max
     mib = _positive_int(_headless_tunables().get('interop_stage_max_mib'))
@@ -2065,8 +2065,5 @@ def _interop_command(command, work_dir, temp_dir, input_text, codex_home=None, e
     ])
     encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
     return ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], pid_file
-
-
-_facade.wrap_module_functions(globals())
 
 
