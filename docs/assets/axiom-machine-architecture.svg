@@ -67,7 +67,7 @@
     <rect x="736" y="126" width="320" height="148" rx="14" fill="#fff8e9" stroke="#d7b265" stroke-width="1.5"/>
     <text x="754" y="156" class="subhead">第 2M 层：理性力学签名（evolving）</text>
     <text x="754" y="178" class="small">layer2m-rational-mechanics.md</text>
-    <text x="754" y="204" class="body">承接第 0/1 层连续数学签名，</text>
+    <text x="754" y="204" class="body">承接第 0 与第 1 层连续数学签名，</text>
     <text x="754" y="228" class="body">正测度收支、惯性对称群与</text>
     <text x="754" y="252" class="body">凹势与抛物耗散算子，剥离无黏熵跳跃。</text>
   </g>
@@ -142,11 +142,11 @@
   <!-- Row 3: Clean-Room packet_replay (Left) + Optional Lean 4 Kernel Audit (Right) (y=648..844) -->
   <g>
     <rect x="32" y="648" width="670" height="196" rx="14" fill="#fff8e9" stroke="#d7b265" stroke-width="1.5"/>
-    <text x="54" y="678" class="heading">净室 packet_replay 复演门禁（升格 VERIFIED_* 必经）</text>
-    <text x="54" y="706" class="body">复用 cae_harness.py --clean-room（需 codex/claude/dsh；单装 Antigravity 止步结构态）。</text>
-    <text x="54" y="732" class="body">export-packet / export-faithfulness-packet 剥离自评结论并打包依赖。</text>
-    <text x="54" y="758" class="body">经 plan --save-ticket --session-id 获批并绑定 packet_sha256 后对独立包目录盲审。</text>
-    <text x="54" y="784" class="body">verify-replay 在副本上完成全部核验后再原子落盘，绝不自动执行包内命令；</text>
+    <text x="54" y="678" class="heading">净室 packet_replay 复演校验（升格 VERIFIED_* 必经）</text>
+    <text x="54" y="706" class="body">经 peer_agent.py --preset clean 发起异构净室盲审（四端均可互调）。</text>
+    <text x="54" y="732" class="body">export-packet 与 export-faithfulness-packet 剥离自评结论并打包依赖。</text>
+    <text x="54" y="758" class="body">绑定 packet_sha256 哈希锁后对独立导出包目录执行零状态污染盲审。</text>
+    <text x="54" y="784" class="body">verify-replay 在副本上完成全部核验后再原子写入，绝不自动执行包内命令；</text>
     <text x="54" y="810" class="body">升格须具实跑探针（--allow-probe-exec）或真内核编译 Lean 见证。</text>
   </g>
 
@@ -166,7 +166,7 @@
   <path class="link-dash" d="M 850 844 L 850 898"/>
   <text x="862" y="876" class="tag">真内核加签</text>
   <path class="link-dash" d="M 1185 900 L 1185 866 L 1424 866 L 1424 200 L 1410 200"/>
-  <text x="1194" y="886" class="small">脱敏反哺（冻结层仅反例 / 演进层按需）</text>
+  <text x="1194" y="886" class="small">脱敏反哺（冻结层仅收反例，演进层按需修订）</text>
 
   <!-- Row 4: Dual-Axis Terminal States (x=32..942) + Layer 3 Hard Isolation (x=962..1408) (y=900..1106) -->
   <g>

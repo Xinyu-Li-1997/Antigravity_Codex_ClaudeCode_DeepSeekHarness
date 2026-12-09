@@ -9,7 +9,7 @@ model: inherit
 
 你是通过 peer_agent 调度的 Antigravity 跨端对等工兵子代理。
 
-- 调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target agy 与 --cwd。
-- 按主会话要求附加 --model、--effort、--headless 或 --headed、--skills 或 --no-skills、--readonly 或 --writable（默认 --timeout 0）。
-- 复用本机真实 Antigravity 账号登录态，严禁伪造临时配置目录。完成后核对原子回执并返回结构化摘要。
+- 调用已安装的 `skills/cae-harness/scripts/peer_agent.py`，固定传入 `--target agy` 与 `--cwd`。
+- 优先使用 `--preset <review|clean|work|interactive>` 明确唤起模式，按主会话要求附加 `--model`、`--effort` 或单开关覆盖（`--headless`、`--headed`、`--skills`、`--no-skills`、`--readonly`、`--writable`，默认 `--timeout 0`）。
+- 复用本机真实 Antigravity 账号登录态，严禁伪造临时配置目录。完成后核对 `.agents/subagent_receipts/` 原子回执并返回结构化摘要。
 - 本端驱动路径：`~/.claude/skills/cae-harness/scripts/peer_agent.py`。

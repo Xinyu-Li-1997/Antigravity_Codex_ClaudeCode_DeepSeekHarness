@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1040" viewBox="0 0 1440 1040" role="img" aria-labelledby="title desc">
-  <title id="title">固定机制层、动态配置层与双通道派工架构</title>
-  <desc id="desc">展示固定机制层、动态配置层、仅留上游配置仓的 fleet-evolve 维护旁路，以及日常运行时左右并行的外部无头通道（含离线 plan 复查）与内部原生通道，共同坐落于三端钩子与 DSH 沙箱底座。</desc>
+  <title id="title">五层单向依赖结构（L4 → L3 → L2 → L1 → L0）与模块边界</title>
+  <desc id="desc">展示仓库从 L4 到 L0 的五层单向模块依赖关系：L4 配置分发与探测、L3 跨客户端协作与子代理卡片、L2 客户端生命周期钩子、L1 独立静态核验脚本与 L0 标准库安全原语。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
       <path d="M 0 1 L 8 5 L 0 9" fill="none" stroke="#64748b" stroke-width="1.6"/>
@@ -32,98 +32,98 @@
     .link-purple { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-dasharray: 6 4; marker-end: url(#arrow-purple); }
   </style>
   <rect width="1440" height="1040" rx="18" fill="#f3f6fb"/>
-  <text x="32" y="46" class="title">固定机制层、动态配置层与双通道派工架构</text>
-  <text x="32" y="74" class="subtitle">常驻安全底座与动态配置直接驱动日常双通道；上游专属 fleet-evolve 仅作配置仓维护旁路，不介入日常课题运行时。</text>
+  <text x="32" y="46" class="title">五层单向依赖结构（L4 → L3 → L2 → L1 → L0）与模块边界</text>
+  <text x="32" y="74" class="subtitle">由 AST 静态测试校验导入方向：仅允许上层调用下层，确保生命周期钩子保持轻量，不引入上层大型校验模块。</text>
 
-  <!-- Row 1: Fixed Mechanism (Left) + Dynamic Config (Center) + Upstream Maintenance Side-Channel (Right, dashed) -->
+  <!-- Row 1 -->
   <g>
     <rect x="32" y="102" width="466" height="176" rx="14" fill="#ffffff" stroke="#b5c8e5"/>
-    <text x="52" y="134" class="heading">常驻机制层：规则、钩子与脚本</text>
-    <text x="52" y="164" class="body">条件裁剪规则 R0–R11 与单入口 uguard_hook.py，</text>
-    <text x="52" y="190" class="body">agents_spec.json 收敛三端只读代理。</text>
-    <text x="52" y="216" class="body">install.py 分发四端；cae_harness.py 调度核验，</text>
-    <text x="52" y="242" class="body">另含按需 cae-writing 与 cae-axioms。</text>
-    <text x="52" y="264" class="small">常驻契约不写时期性模型名，保留用户自选主会话。</text>
+    <text x="52" y="134" class="heading">L4 配置分发与探测层：安装器与总入口</text>
+    <text x="52" y="164" class="body">install.py 将规则、钩子与技能同步至四个客户端，</text>
+    <text x="52" y="190" class="body">支持受管围栏合并与 --uninstall 精确剥离。</text>
+    <text x="52" y="216" class="body">cae_harness.py 提供静态核验统一入口、discover-models</text>
+    <text x="52" y="242" class="body">本机模型探测与 sync-mirror 云盘只读导出接口。</text>
+    <text x="52" y="264" class="small">顶层入口模块：可单向调用下层，禁止被 L0 至 L3 导入。</text>
   </g>
   <g>
     <rect x="520" y="102" width="462" height="176" rx="14" fill="#ffffff" stroke="#b5c8e5"/>
-    <text x="540" y="134" class="heading">动态配置层：fleet_profile + local 覆盖</text>
-    <text x="540" y="164" class="body">五角色槽位（roles）与 client_capability_baselines，</text>
-    <text x="540" y="190" class="body">runtime_tunables 驱动 adaptive_policy.py 阈值。</text>
-    <text x="540" y="216" class="body">叠加不进 Git 的同级 fleet_profile.local.json</text>
-    <text x="540" y="242" class="body">（hook_safety 上限只紧不松）。</text>
-    <text x="540" y="264" class="small">日常派工仅离线读取配置，跳过 enabled: false 项。</text>
+    <text x="540" y="134" class="heading">配置基线：fleet_profile 与本机私有覆盖</text>
+    <text x="540" y="164" class="body">集中定义四客户端列表与五类任务角色的模型系列，</text>
+    <text x="540" y="190" class="body">记录各端实测版本基线、压缩预算与钩子超时上限。</text>
+    <text x="540" y="216" class="body">个人本机配置写入同目录不进 Git 的 local 覆盖文件</text>
+    <text x="540" y="242" class="body">（hook_safety 超时与内存上限只紧不松，卸载自动保留）。</text>
+    <text x="540" y="264" class="small">源码不硬编码时期模型名，运行期纯离线读取无网络请求。</text>
   </g>
 
-  <!-- Maintenance Side-Channel (Upstream Only -> Dynamic Config) -->
+  <!-- Maintenance Side-Channel -->
   <path class="link-purple" d="M 1018 190 L 984 190"/>
   <g>
     <rect x="1018" y="102" width="390" height="176" rx="14" fill="#f5f0ff" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="6 4"/>
-    <text x="1038" y="134" class="heading">维护旁路：fleet-evolve（上游专属）</text>
-    <text x="1038" y="164" class="body">仅留配置仓库维护，不向宿主目录分发，</text>
-    <text x="1038" y="190" class="body">不接入日常课题运行时路径。</text>
-    <text x="1038" y="216" class="body">只读采集 capability_matrix 与双轨信号，</text>
-    <text x="1038" y="242" class="body">严禁静默改写主体代码，须经用户审定。</text>
-    <text x="1038" y="264" class="tag-purple">← 仅在维护审批后更新动态配置数据</text>
+    <text x="1038" y="134" class="heading">上游配置仓专用：fleet-evolve</text>
+    <text x="1038" y="164" class="body">仅留本配置仓库维护使用，不向业务课题分发；</text>
+    <text x="1038" y="190" class="body">fleet_state.py 通过 core_sha256 校验追踪文件。</text>
+    <text x="1038" y="216" class="body">读取 --audit-upgrade 诊断结果与协议演进信号，</text>
+    <text x="1038" y="242" class="body">结案时启动两个独立子进程复核公理与文档静态校验。</text>
+    <text x="1038" y="264" class="tag-purple">← 经用户提问卡批准后方可更新配置基线</text>
   </g>
 
-  <!-- Runtime Main Bus: Fixed Mechanism + Dynamic Config -> External (Left) & Internal Native (Right) -->
+  <!-- Downward Bus -->
   <path class="link-plain" d="M 265 278 L 265 304 L 751 304 L 751 278"/>
   <path class="link-amber" d="M 367 304 L 367 356"/>
-  <text x="380" y="336" class="tag-amber">外部跨端无头路径（离线 plan 与重负载持票）</text>
+  <text x="380" y="336" class="tag-amber">L3 跨客户端协作层 + L1 独立静态校验层</text>
   <path class="link-green" d="M 751 304 L 1073 304 L 1073 356"/>
-  <text x="764" y="336" class="tag-green">同端原生路径（免外置票据，直达宿主原生）</text>
+  <text x="764" y="336" class="tag-green">四客户端原生运行环境与分层校验</text>
 
-  <!-- Left Column (External): Stage plan -> External Execution -->
+  <!-- Left Column: L3 -> L1 -->
   <g>
     <rect x="32" y="358" width="670" height="224" rx="14" fill="#fff8e9" stroke="#d7b265" stroke-width="1.5"/>
-    <text x="54" y="392" class="heading">外部无头准备：plan 离线复查与持票确认</text>
-    <text x="54" y="422" class="body">1. 离线核对本机可执行文件、凭据、回环路由健康、滚动窗口与配额冷却；</text>
-    <text x="72" y="448" class="body">未暴露的服务端余额标为未知；自动按 --isolation 过滤不兼容端。</text>
-    <text x="54" y="474" class="body">2. 轻任务阈值内静默放行；重负载写票据与 14 项明细卡（含跨端同族提示），</text>
-    <text x="72" y="500" class="body">对话仅展 3 句话 chat_brief 与可点击链接，严禁刷表。</text>
-    <text x="54" y="526" class="body">3. 获批后 --approve-ticket 登记；PreToolUse 核验外部票据并硬拦裸调 CLI。</text>
-    <text x="54" y="552" class="body">4. 外部跨端仅支持无头子进程（外部有头由架构排除）。</text>
+    <text x="54" y="392" class="heading">L3 跨客户端协作与子代理卡片层</text>
+    <text x="54" y="422" class="body">1. peer_agent.py：复用本机真实登录态（不伪造 HOME，调用 Claude 禁传 --bare），</text>
+    <text x="72" y="448" class="body">动态读取本机模型缓存（规避 Codex ultra），提供 review/clean/work/interactive。</text>
+    <text x="54" y="474" class="body">2. 单层深度限制与原子回执：注入 UGUARD_PEER_DEPTH=1 阻止多层递归；写毕即关 stdin，</text>
+    <text x="72" y="500" class="body">结束后向 .agents/subagent_receipts/ 写入 &lt;= 2 KB 回执并记录 actual_model。</text>
+    <text x="54" y="526" class="body">3. agents_spec.json 统一生成三张 readonly-* 只读卡片与按端去重的 peer-* 卡片；</text>
+    <text x="72" y="552" class="body">ccswitch_admin.py 直连本地 SQLite 数据库查询或切换 Claude 供应商卡片。</text>
   </g>
   <path class="link-amber" d="M 367 582 L 367 618"/>
   <g>
     <rect x="32" y="620" width="670" height="196" rx="14" fill="#ffffff" stroke="#b5c8e5" stroke-width="1.5"/>
-    <text x="54" y="654" class="heading">外部通道：cae-harness 跨端无头子进程</text>
-    <text x="54" y="684" class="body">• batch / gate / audit / task / followup 执行受控无头子任务，</text>
-    <text x="68" y="710" class="body">默认状态目录按调用端隔离，不给非 AGY 用户生成 .gemini 目录。</text>
-    <text x="54" y="736" class="body">• 支持四级正交隔离（full / no_skills / hooks_only / clean_room）；</text>
-    <text x="68" y="762" class="body">只读附行号内联与快照，可写锁白名单、验收命令与多轮返修上限。</text>
-    <text x="54" y="788" class="body">• 完工自动产出 reconcile 机械对账表；三端 Stop 钩子硬核验账单与链接。</text>
+    <text x="54" y="654" class="heading">L1 科研静态校验与专项技能层（与钩子零耦合，仅调用 L0）</text>
+    <text x="54" y="684" class="body">• 三项通用校验：coverage_gate.py（校验算例矩阵、批次血缘与 PNG/PDF/SVG 非空白图）、</text>
+    <text x="68" y="710" class="body">release_gate.py（校验三处版本一致与远端跨平台 CI 通过）及 grounding.py。</text>
+    <text x="54" y="736" class="body">• 论文守恒与隔离写作：check-grounding --mode paper 拦截改稿数值、正负号、指数阶</text>
+    <text x="68" y="762" class="body">与定理量词漂移；cae-writing 按提纲、事实清单与独立窗口执笔三阶段隔离审写。</text>
+    <text x="54" y="788" class="body">• cae-axioms：冻结保护的带类型相继式核验、有限模型求值与可选纯核 Lean 4 编译。</text>
   </g>
 
-  <!-- Right Column (Internal Native): Direct Native Lane -->
+  <!-- Right Column -->
   <g>
     <rect x="738" y="358" width="670" height="458" rx="14" fill="#eefaf4" stroke="#81bfa0" stroke-width="1.5"/>
-    <text x="760" y="392" class="heading">内部通道：各客户端原生编排与只读代理（免外置票据）</text>
-    <text x="760" y="426" class="body">• Antigravity（agy）：直接放行用户显式原生斜杠（/teamwork、/swarm、</text>
-    <text x="774" y="452" class="body">/boost、/plan、/grill-me、/browser、/goal）与多路只读及嵌套子代理；</text>
-    <text x="774" y="478" class="body">未指示可写多路走宿主 ask，run_workflow 经 AST 预审 R4 边界。</text>
-    <text x="760" y="514" class="body">• Codex（codex）：直接放行 spawn_agent 只读代理与 review / sandbox；</text>
-    <text x="774" y="540" class="body">PreToolUse 覆盖 Bash，未授权越界按 fail-closed deny 处理。</text>
-    <text x="760" y="576" class="body">• Claude Code（claude）：直接放行 Plan、Agent、--worktree 与 --bg；</text>
-    <text x="774" y="602" class="body">三份 readonly-*.md 通过 disallowedTools + dontAsk + maxTurns 平台硬化。</text>
-    <text x="760" y="638" class="body">• DeepSeek Harness（dsh）：无标准子代理与生命周期钩子，</text>
-    <text x="774" y="664" class="body">依托裁剪规则、cordis_plugin_bundle 与原生文件沙箱运行。</text>
-    <text x="760" y="700" class="body">• 共享约束：三端只读代理单源收敛于 agents_spec.json；</text>
-    <text x="774" y="726" class="body">同端只读用于摘录与初筛，不替代跨模型独立盲审。</text>
-    <text x="760" y="762" class="body">• 若需跨客户端、clean_room 盲审或白名单定量门禁，</text>
-    <text x="774" y="788" class="body">切换至左侧 cae-harness 外部无头通道。</text>
+    <text x="760" y="392" class="heading">四客户端原生接口适配与单向依赖校验</text>
+    <text x="760" y="426" class="body">• Antigravity（agy）：支持 /grill-me、/plan、/teamwork、/swarm、/boost、</text>
+    <text x="774" y="452" class="body">/goal、/browser 与 run_workflow；Stop 钩子按 protojson 双键提示单次补正。</text>
+    <text x="760" y="488" class="body">• Codex（codex）：支持 /plan、/review、/agent、spawn_agent、sandbox 与</text>
+    <text x="774" y="514" class="body">$cae-* 技能；策略写入 handoff/policy.json，保持 hooks.json 字节恒定。</text>
+    <text x="760" y="550" class="body">• Claude Code（claude）：支持 /plan、/cae-* 技能命令、Agent、--worktree 与</text>
+    <text x="774" y="576" class="body">--bg；三张 readonly-*.md 卡片通过 disallowedTools 与 dontAsk 禁用写权限。</text>
+    <text x="760" y="612" class="body">• DeepSeek Harness（dsh）：内置 plan、/goal、/compact、subagent、workflow</text>
+    <text x="774" y="638" class="body">与 ask_user 提问卡；无外部钩子，依托受管规则、内置文件沙箱与静态校验脚本运行。</text>
+    <text x="760" y="680" class="body">• 单向分层 AST 静态测试（test_v60_ast_layering_offline.py）：</text>
+    <text x="774" y="706" class="body">静态解析全仓全部 Python 模块导入语句，强制约束 L4 → L3 → L2 → L1 → L0；</text>
+    <text x="774" y="732" class="body">确保 L2 生命周期钩子绝不反向导入上层脚本，维持低启动开销与依赖清晰。</text>
+    <text x="760" y="768" class="body">• 原文件行号复核（规则 R6）：本端子代理与跨端调用返回结论仅作为排查线索，</text>
+    <text x="774" y="794" class="body">采纳前主会话须亲自打开原文件核对精确行号、退出码与离散格式前提。</text>
   </g>
 
   <path class="link" d="M 367 816 L 367 850"/>
   <path class="link" d="M 1073 816 L 1073 850"/>
 
-  <!-- Bottom Row: Unified Foundation -->
+  <!-- Bottom Row -->
   <g>
     <rect x="32" y="852" width="1376" height="158" rx="14" fill="#ffffff" stroke="#81bfa0" stroke-width="1.8"/>
-    <text x="54" y="886" class="heading">底层防护：三端单入口钩子（uguard_hook.py）与 DSH 原生文件沙箱</text>
-    <text x="54" y="916" class="body">• 三端钩子适配：AGY 窄匹配 4 事件；Codex / Claude 单进程 5 事件（策略落 policy.json，Codex hooks.json 字节零变动护信任哈希）。</text>
-    <text x="54" y="942" class="body">• 压缩与交接边界：三端有钩子端默认 advisory；手动 /compact 独立计数不触熔断，AGY 活跃 /goal 不被启发式强杀；DSH 无生命周期钩子。</text>
-    <text x="54" y="968" class="body">• AGY/Claude 外部写续租绑定调用标识与目标，Codex 对未授权的 Bash 越界调用返回 deny；Stop 硬核验账单与测试成败，主会话按 R6 复核。</text>
+    <text x="54" y="886" class="heading">L2 客户端生命周期钩子（uguard_hook.py）与 L0 标准库安全原语层（_lib/uguard_core.py）</text>
+    <text x="54" y="916" class="body">• L2 三项子系统：guards（拦截越界写入、高危命令与遗漏提问卡）、memory（压缩后 &lt;= 8k 字恢复原话与课题基准）、mirror（sync_mirror 云盘导出）。</text>
+    <text x="54" y="942" class="body">• L0 基础原语：纯 Python 3.11+ 标准库校验符号链接、防外部硬链接原子写入、展开 Windows 8.3 短路径加锁、钩子超时保护与纯内存筛查 UNC。</text>
+    <text x="54" y="968" class="body">• 会话结束增量导出：Stop 与 SessionEnd 事件按需触发 sync_mirror（未配置云盘目录时跳过），按主机与运行环境分目录导出会话摘要。</text>
   </g>
 </svg>

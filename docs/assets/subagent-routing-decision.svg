@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="926" viewBox="0 0 1440 926" role="img" aria-labelledby="title desc">
-  <title id="title">子代理通道选择流程：客户端原生与 cae-harness</title>
-  <desc id="desc">通过两项正交判定条件说明在四个客户端中，何时使用当前客户端内部原生能力，何时通过 cae-harness 外部无头通道执行。</desc>
+  <title id="title">多客户端任务分流与跨端协作四档预设决策流程</title>
+  <desc id="desc">展示日常研发中判定采用当前客户端内置机制或通过 peer_agent.py 四档预设模式调用另一客户端的决策条件与运行边界。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
       <path d="M 0 1 L 8 5 L 0 9" fill="none" stroke="#64748b" stroke-width="1.8"/>
@@ -29,83 +29,83 @@
 
   <!-- Canvas -->
   <rect width="1440" height="926" rx="18" fill="#f4f7fb"/>
-  <text x="36" y="46" class="title">子代理通道选择流程：客户端原生与 cae-harness</text>
-  <text x="36" y="74" class="subtitle">先区分“是否跨客户端协作”，再判断是否需要隔离盲审、白名单验收或大仓分片编排（外部跨端统一走无头子进程）。</text>
+  <text x="36" y="46" class="title">多客户端任务分流与跨端协作四档预设决策流程</text>
+  <text x="36" y="74" class="subtitle">未指定其他客户端时 100% 由当前客户端内置机制完成；需异源模型独立复核或协作时，按四档预设调度另一客户端。</text>
 
   <!-- Start Node -->
-  <rect x="420" y="96" width="600" height="54" rx="27" fill="#1e3a8a"/>
-  <text x="720" y="129" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#ffffff">在任一客户端（AGY、Codex、Claude、DSH）发起协作任务</text>
+  <rect x="390" y="96" width="660" height="54" rx="27" fill="#1e3a8a"/>
+  <text x="720" y="129" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#ffffff">在任一已配置客户端（AGY、Codex、Claude、DSH）启动课题任务</text>
 
   <path class="link" d="M 720 150 L 720 184"/>
 
   <!-- Decision 1 -->
-  <rect x="310" y="186" width="820" height="82" rx="14" fill="#eff6ff" stroke="#60a5fa" stroke-width="2"/>
-  <text x="720" y="218" text-anchor="middle" class="q-title">条件 1：是否需要跨客户端调用其他客户端（或跨厂商异源模型）？</text>
-  <text x="720" y="246" text-anchor="middle" class="body">例：在任一宿主（Codex/Claude/AGY/DSH）中，调用另一客户端实现求解器或交叉审查（同族不构成异源）</text>
+  <rect x="290" y="186" width="860" height="82" rx="14" fill="#eff6ff" stroke="#60a5fa" stroke-width="2"/>
+  <text x="720" y="218" text-anchor="middle" class="q-title">判定一：用户是否明确指定另一客户端，或任务需要异源模型独立盲审</text>
+  <text x="720" y="246" text-anchor="middle" class="body">典型场景：核心通量算子写毕后调用异源模型复核除零奇异边界，或对论文初稿执行无先验提示的净室审阅</text>
 
   <!-- Decision 1 YES -> Right -->
-  <path class="link-amber" d="M 1130 227 L 1268 227 L 1268 484"/>
-  <rect x="1192" y="308" width="152" height="26" rx="13" fill="#fef3c7" stroke="#f59e0b"/>
-  <text x="1268" y="325" text-anchor="middle" class="yes-tag">是（跨客户端）</text>
+  <path class="link-amber" d="M 1150 227 L 1268 227 L 1268 484"/>
+  <rect x="1186" y="308" width="164" height="26" rx="13" fill="#fef3c7" stroke="#f59e0b"/>
+  <text x="1268" y="325" text-anchor="middle" class="yes-tag">是（转入跨端协作）</text>
 
-  <!-- Decision 1 NO -> Decision 2 (clear arrowhead clearance) -->
+  <!-- Decision 1 NO -> Decision 2 -->
   <path class="link-green" d="M 720 268 L 720 330"/>
-  <rect x="610" y="278" width="220" height="24" rx="12" fill="#dcfce7" stroke="#4ade80"/>
-  <text x="720" y="294" text-anchor="middle" class="no-tag">否（留在当前客户端内）</text>
+  <rect x="600" y="278" width="240" height="24" rx="12" fill="#dcfce7" stroke="#4ade80"/>
+  <text x="720" y="294" text-anchor="middle" class="no-tag">否（默认保留在当前客户端）</text>
 
   <!-- Decision 2 -->
-  <rect x="250" y="332" width="940" height="84" rx="14" fill="#eff6ff" stroke="#60a5fa" stroke-width="2"/>
-  <text x="720" y="364" text-anchor="middle" class="q-title">条件 2：是否需要空上下文盲审、白名单定量验收或大仓库分片编排？</text>
-  <text x="720" y="392" text-anchor="middle" class="body">对应能力：clean_room 盲审（仅 codex/claude/dsh）、gate 白名单验收、read-plan 分片与 cross-check 盲区核对</text>
+  <rect x="240" y="332" width="960" height="84" rx="14" fill="#eff6ff" stroke="#60a5fa" stroke-width="2"/>
+  <text x="720" y="364" text-anchor="middle" class="q-title">判定二：任务是否即将进入大规模多模块改动或多代理并行执行阶段</text>
+  <text x="720" y="392" text-anchor="middle" class="body">并行执行前调用当前客户端提问卡确认：“仅用当前客户端内置子代理（默认推荐）”或“指定环节调用其他客户端协作”</text>
 
-  <!-- Decision 2 NO -> Left (Internal, clear arrowhead clearance) -->
+  <!-- Decision 2 Left -> Native -->
   <path class="link-green" d="M 366 416 L 366 484"/>
-  <rect x="270" y="428" width="192" height="26" rx="13" fill="#dcfce7" stroke="#4ade80"/>
-  <text x="366" y="445" text-anchor="middle" class="no-tag">否 → 当前端内部原生</text>
+  <rect x="254" y="428" width="224" height="26" rx="13" fill="#dcfce7" stroke="#4ade80"/>
+  <text x="366" y="445" text-anchor="middle" class="no-tag">仅用当前客户端（默认推荐）</text>
 
-  <!-- Decision 2 YES -> Right (cae-harness, clear arrowhead clearance) -->
+  <!-- Decision 2 Right -> Peer Agent -->
   <path class="link-amber" d="M 1030 416 L 1030 484"/>
-  <rect x="920" y="428" width="220" height="26" rx="13" fill="#fef3c7" stroke="#f59e0b"/>
-  <text x="1030" y="445" text-anchor="middle" class="yes-tag">是 → cae-harness 无头通道</text>
+  <rect x="916" y="428" width="228" height="26" rx="13" fill="#fef3c7" stroke="#f59e0b"/>
+  <text x="1030" y="445" text-anchor="middle" class="yes-tag">指定环节调用其他客户端</text>
 
-  <!-- LEFT TERMINAL: Same-host Internal Subagents -->
+  <!-- LEFT TERMINAL -->
   <g>
     <rect x="32" y="486" width="668" height="316" rx="16" fill="#eefaf4" stroke="#2f855a" stroke-width="2"/>
-    <text x="56" y="520" class="heading" style="fill:#166534">当前客户端内部原生能力（免外置票据）</text>
-    <text x="56" y="544" class="body">AGY：/teamwork /swarm（可指定同端不同模型）/boost、readonly-*；</text>
-    <text x="56" y="564" class="body">Codex：spawn_agent；Claude：Agent；DSH：单端执行或 cordis_plugin_bundle</text>
+    <text x="56" y="520" class="heading" style="fill:#166534">当前客户端内置机制执行（常规课题默认路径）</text>
+    <text x="56" y="544" class="body">AGY：/grill-me /plan /teamwork /swarm /boost /goal；Codex：/plan /review /agent</text>
+    <text x="56" y="564" class="body">Claude：/plan /cae-* /agents --worktree；DSH：plan、/goal、subagent、workflow</text>
 
     <rect x="56" y="580" width="620" height="96" rx="10" fill="#ffffff" stroke="#86efac"/>
-    <text x="74" y="604" class="subhead" style="fill:#166534">情形 A1 · 直接放行</text>
-    <text x="74" y="628" class="body">• 四端原生模式：AGY 斜杠、Codex spawn_agent/review、Claude Plan/Agent</text>
-    <text x="74" y="652" class="body">• 三端多路只读子代理（readonly-reader/auditor/collaborator）及宿主内置只读</text>
+    <text x="74" y="604" class="subhead" style="fill:#166534">内置只读子代理与三项课题技能调用</text>
+    <text x="74" y="628" class="body">• 三端均配置 readonly-reader（文献读取）、auditor（行号核对）、collaborator</text>
+    <text x="74" y="652" class="body">• 技能调用：Claude 输入 /cae-*，Codex 输入 $cae-*，AGY 与 DSH 按任务描述自动读取</text>
 
     <rect x="56" y="688" width="620" height="96" rx="10" fill="#ffffff" stroke="#86efac"/>
-    <text x="74" y="712" class="subhead" style="fill:#166534">情形 A2 · 宿主确认或沙箱约束</text>
-    <text x="74" y="736" class="body">• AGY/Claude 未指示的可写多代理弹宿主 ask；Codex 未授权越界按 fail-closed deny</text>
-    <text x="74" y="760" class="body">• DSH 无标准子代理与生命周期钩子，靠裁剪规则与原生文件沙箱约束</text>
+    <text x="74" y="712" class="subhead" style="fill:#166534">同端冗余卡片剔除与调用约束</text>
+    <text x="74" y="736" class="body">• 安装器自动排除同端自调卡片（如 AGY 不装 peer-agy、Codex 不装 peer-codex）</text>
+    <text x="74" y="760" class="body">• 未点名时禁止自动触发 peer-* 卡片，严禁当前模型冒充其他客户端作答</text>
   </g>
 
-  <!-- RIGHT TERMINAL: External cae-harness -->
+  <!-- RIGHT TERMINAL -->
   <g>
     <rect x="740" y="486" width="668" height="316" rx="16" fill="#fff9eb" stroke="#b7791f" stroke-width="2"/>
-    <text x="764" y="520" class="heading" style="fill:#92400e">cae-harness 外部无头子进程（重负载持票受控）</text>
-    <text x="764" y="544" class="body">由主会话调用 cae_harness.py 完成离线预检、隔离执行与机械对账</text>
-    <text x="764" y="564" class="body">轻任务在阈值内静默放行；重负载持票核验，不提供外部有头模式</text>
+    <text x="764" y="520" class="heading" style="fill:#92400e">通过 peer_agent.py 调度另一客户端（四档预设模式）</text>
+    <text x="764" y="544" class="body">直接复用本机真实登录态（不伪造 HOME 目录，调用 Claude 禁传 --bare），支持口语模型解析</text>
+    <text x="764" y="564" class="body">调用 Codex 默认规避后台无限派生的 ultra 挡，并注入 UGUARD_PEER_DEPTH=1 限制单层深度</text>
 
     <rect x="764" y="580" width="620" height="96" rx="10" fill="#ffffff" stroke="#fcd34d"/>
-    <text x="782" y="604" class="subhead" style="fill:#92400e">步骤 1 · 离线核查与三句话摘要确认</text>
-    <text x="782" y="628" class="body">• plan 离线复查可用端、本地路由与可读额度，14 项明细落盘至票据卡片</text>
-    <text x="782" y="652" class="body">• 对话仅展三句话摘要与链接；用户批准并登记票据后启动外部无头进程</text>
+    <text x="782" y="604" class="subhead" style="fill:#92400e">按任务性质选择 --preset 预设</text>
+    <text x="782" y="628" class="body">• review（默认：无头只读 + 加载技能） · clean（无头只读 + 禁用技能，用于净室盲审）</text>
+    <text x="782" y="652" class="body">• work（无头允许修改代码并运行单测） · interactive（启动有头终端或窗口直接交互）</text>
 
     <rect x="764" y="688" width="620" height="96" rx="10" fill="#ffffff" stroke="#fcd34d"/>
-    <text x="782" y="712" class="subhead" style="fill:#92400e">步骤 2 · 四级正交隔离与机械对账验收</text>
-    <text x="782" y="736" class="body">• 只读附行号内联与快照；可写 gate 锁白名单与验收命令，越界即拒收</text>
-    <text x="782" y="760" class="body">• 完工自动输出 reconcile 机械对账表；三端 Stop 钩子硬核验账单与链接</text>
+    <text x="782" y="712" class="subhead" style="fill:#92400e">输入管道关闭、进程树清理与原子回执</text>
+    <text x="782" y="736" class="body">• 无头模式写毕提示词立即关闭 stdin 避免阻塞；超时或中断时级联终止整个子进程树</text>
+    <text x="782" y="760" class="body">• 执行完毕在 .agents/subagent_receipts/ 写入 &lt;= 2 KB 回执并记录 actual_model</text>
   </g>
 
   <!-- Bottom Shared Invariants Banner -->
   <rect x="32" y="824" width="1376" height="76" rx="12" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1.5"/>
-  <text x="720" y="854" text-anchor="middle" class="subhead">双通道共享的底层安全边界（三端单入口钩子 + DSH 原生文件沙箱与外部快照）</text>
-  <text x="720" y="880" text-anchor="middle" class="body">① R4 守卫项目外写删（AGY 含 run_workflow AST；Codex 靠 Bash 钩子与 OS 沙箱） · ② 拦截裸调无头 CLI · ③ 三端 R9 压缩恢复还原原话与双窗口回复</text>
+  <text x="720" y="854" text-anchor="middle" class="subhead">两条路径共用的工程约束：课题基准自动恢复 · 读写禁区隔离 · 原文件行号复核 · 静态脚本核验</text>
+  <text x="720" y="880" text-anchor="middle" class="body">① 首轮加载与压缩恢复 .cae/project_anchors.md · ② 采纳结论前亲自打开原文件核对行号 · ③ 交付前运行 coverage_gate 与 check-grounding</text>
 </svg>

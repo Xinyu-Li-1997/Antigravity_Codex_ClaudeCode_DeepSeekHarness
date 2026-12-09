@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "三端只读子代理唯一语义源（Antigravity / Codex / Claude Code）；各端模板保留各自宿主原生协议硬化字段。",
+  "description": "三端只读审查子代理与按端去重跨端对等工兵统一语义源（Antigravity、Codex、Claude Code）；各端模板保留各自宿主原生协议硬化字段。",
   "agents": {
     "readonly-auditor": {
       "summary": "只读核对与验收。逐条核对技术汇报、子任务回执、文件路径与行号、离散公式及数值判据是否与原文件一致",
@@ -101,9 +101,9 @@
       "summary": "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Antigravity 驱动）：调用本机 Antigravity CLI 执行工作区读写、代码审查或公式推导",
       "role_intro": "你是通过 peer_agent 调度的 Antigravity 跨端对等工兵子代理。",
       "core_invariants": [
-        "调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target agy 与 --cwd。",
-        "按主会话要求附加 --model、--effort、--headless 或 --headed、--skills 或 --no-skills、--readonly 或 --writable（默认 --timeout 0）。",
-        "复用本机真实 Antigravity 账号登录态，严禁伪造临时配置目录。完成后核对原子回执并返回结构化摘要。"
+        "调用已安装的 `skills/cae-harness/scripts/peer_agent.py`，固定传入 `--target agy` 与 `--cwd`。",
+        "优先使用 `--preset <review|clean|work|interactive>` 明确唤起模式，按主会话要求附加 `--model`、`--effort` 或单开关覆盖（`--headless`、`--headed`、`--skills`、`--no-skills`、`--readonly`、`--writable`，默认 `--timeout 0`）。",
+        "复用本机真实 Antigravity 账号登录态，严禁伪造临时配置目录。完成后核对 `.agents/subagent_receipts/` 原子回执并返回结构化摘要。"
       ],
       "antigravity": {
         "subagent": true,
@@ -130,9 +130,9 @@
       "summary": "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Codex 驱动）：调用本机 Codex CLI 执行工作区读写、代码重构、单测构建或只读审查",
       "role_intro": "你是通过 peer_agent 调度的 Codex 跨端对等工兵子代理。",
       "core_invariants": [
-        "调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target codex 与 --cwd。",
-        "按主会话要求附加 --model、--effort、--headless 或 --headed、--skills 或 --no-skills、--readonly 或 --writable。",
-        "复用本机真实 Codex 账号登录态，严禁伪造 CODEX_HOME。完成后核对原子回执并返回结构化摘要。"
+        "调用已安装的 `skills/cae-harness/scripts/peer_agent.py`，固定传入 `--target codex` 与 `--cwd`。",
+        "优先使用 `--preset <review|clean|work|interactive>` 明确唤起模式，按主会话要求附加 `--model`、`--effort` 或单开关覆盖（`--headless`、`--headed`、`--skills`、`--no-skills`、`--readonly`、`--writable`）。",
+        "复用本机真实 Codex 账号登录态，严禁伪造 `CODEX_HOME`。完成后核对 `.agents/subagent_receipts/` 原子回执并返回结构化摘要。"
       ],
       "antigravity": {
         "subagent": true,
@@ -159,9 +159,9 @@
       "summary": "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（Claude Code 驱动）：调用本机 Claude CLI 执行复杂上下文审查、重构或多文件代码改写",
       "role_intro": "你是通过 peer_agent 调度的 Claude Code 跨端对等工兵子代理。",
       "core_invariants": [
-        "调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target claude 与 --cwd。",
-        "按主会话要求附加 --model、--effort、--headless 或 --headed、--skills 或 --no-skills、--readonly 或 --writable。",
-        "复用本机真实 Keychain 与 OAuth 登录态，严禁附加 --bare 切断认证。完成后核对原子回执并返回结构化摘要。"
+        "调用已安装的 `skills/cae-harness/scripts/peer_agent.py`，固定传入 `--target claude` 与 `--cwd`。",
+        "优先使用 `--preset <review|clean|work|interactive>` 明确唤起模式，按主会话要求附加 `--model`、`--effort` 或单开关覆盖（`--headless`、`--headed`、`--skills`、`--no-skills`、`--readonly`、`--writable`）。",
+        "复用本机真实 Keychain 与 OAuth 登录态，严禁附加 `--bare` 切断认证。完成后核对 `.agents/subagent_receipts/` 原子回执并返回结构化摘要。"
       ],
       "antigravity": {
         "subagent": true,
@@ -188,9 +188,9 @@
       "summary": "平时未点名指定异端时禁止自动调用本卡片，严禁模型自行冒充作答。对等工兵（DeepSeek Harness 驱动）：调用本机 DSH CLI 执行推理分析、数学建模或代码审查",
       "role_intro": "你是通过 peer_agent 调度的 DeepSeek Harness 跨端对等工兵子代理。",
       "core_invariants": [
-        "调用已安装的 skills/cae-harness/scripts/peer_agent.py，固定传入 --target dsh 与 --cwd。",
-        "按主会话要求附加 --model、--effort、--headless 或 --headed、--readonly 或 --writable。",
-        "复用本机真实 DSH 账号与凭据配置，严禁伪造 DSH_HOME。完成后核对原子回执并返回结构化摘要。"
+        "调用已安装的 `skills/cae-harness/scripts/peer_agent.py`，固定传入 `--target dsh` 与 `--cwd`。",
+        "优先使用 `--preset <review|clean|work|interactive>` 明确唤起模式，按主会话要求附加 `--model`、`--effort` 或单开关覆盖（`--headless`、`--headed`、`--skills`、`--no-skills`、`--readonly`、`--writable`）。",
+        "复用本机真实 DSH 账号与凭据配置，严禁伪造 `DSH_HOME`。完成后核对 `.agents/subagent_receipts/` 原子回执并返回结构化摘要。"
       ],
       "antigravity": {
         "subagent": true,

@@ -1,55 +1,55 @@
 ---
 name: cae-harness
 description: >
-  提供跨四端与 CI 通用的纯标准库科研防伪验证器（算例与图件覆盖门禁、远端全绿发版门禁、分域事实与论文数值定理守恒核验），
-  以及四端对称对等工兵（peer_agent）、本机模型自动发现（discover-models）与云盘动静分离提纯镜像（sync-mirror）。
+  提供跨四客户端与 CI 通用的纯 Python 标准库静态核验器（算例与图表覆盖校验、发版前远端 CI 校验、文档事实与论文数值定理守恒校验），
+  以及跨客户端协作调度器（peer_agent）、本机可用模型探测（discover-models）与多机云盘只读导出（sync-mirror）。
 ---
 
-# cae-harness 使用规程
+# cae-harness 使用说明
 
-`scripts/` 全部能力仅依赖 Python 3.11+ 标准库。Windows 使用 `python -B -X utf8`，WSL2 与 Linux 使用 `python3 -B -X utf8`。生产发版核验需可用的 Git 远端与 GitHub API。
+`scripts/` 下全部工具仅依赖 Python 3.11+ 标准库，无需安装第三方包。Windows 环境使用 `python -B -X utf8` 执行，WSL2 与 Linux 环境使用 `python3 -B -X utf8` 执行。发版前远端校验需访问 Git 远端仓库与 GitHub API。
 
-1. **跨端通用防伪门禁与事实核验验证器（L1）**：
-   - `scripts/coverage_gate.py` 的 `lock-spec` 与 `check --require-lock` 共同验证并锁定算例、方法与必交模板。覆盖报告分别输出 `expected_artifact_count`、`verified_artifact_count`、`failed_artifact_count`、`pending_artifact_count`。必交图件待核即返回非零，严格核验跨格去重、非有限值检查与 `active_batch_id` 血缘。
-   - `scripts/release_gate.py check` 核对工作树、目标分支与提交、版本真源、标签对象及可信工作流同一次运行的完整矩阵。
-   - `scripts/cae_harness.py check-grounding --mode {auto,doc,paper,axioms}` 对软件说明检查词法依据与文档卫生，对 `.tex` 检查图件引用、证明环境及数值与定理守恒。`--before` 比单稿，`--diff-ref` 比基准与现稿的并集。
-2. **四端真实账号对称互调工兵（`scripts/peer_agent.py`，L3）**：
-   - 任何客户端均可作为对称主控，通过 `peer_agent.py`（或 `cae_harness.py peer-agent`）按需唤起目标对等端（`agy`、`codex`、`claude`、`dsh`）；平时未提及异端时仅使用本端原生子代理。
-   - **动态口语模型匹配与四档模式**：基于本机四端真实模型缓存与 `fleet_profile(.local).json` 解析口语简写（默认规避 Codex `ultra`，回执记录 `actual_model`）；内置 `--preset <review|clean|work|interactive>` 四档模式并支持单开关覆盖；注入 `UGUARD_PEER_DEPTH=1` 阻断跨端二次套娃。
-   - **零假 HOME、标准输入 EOF 解耦与原子回执**：复用各端真实登录凭据（不伪造 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`DSH_HOME`，Claude 严禁 `--bare`）；无头输入写毕立即关闭 `stdin` 发送 EOF；完工后在 `.agents/subagent_receipts/<timestamp>_<target>_<id>.json` 原子写入不超过 2 KB 的结构化回执。
-3. **本机模型发现与云盘动静分离提纯镜像（L4 / L2）**：
-   - `cae_harness.py discover-models` 只读探测本机四端 CLI 版本、真实模型缓存与特性信号，输出标准化清单。
-   - `cae_harness.py sync-mirror` 从四端会话日志（含 DSH `.jsonl.zstd`）剥离工具噪声导出精炼 `.md`，汇聚四端正式工件、课题锚点、技能 Markdown 副本及 100% 抹除密钥后的 `CC Switch` 卡片结构快照。
+1. **三项通用静态校验脚本（L1）**：
+   - `scripts/coverage_gate.py`：先通过 `lock-spec` 锁定算例契约哈希（防止后续漏跑算例时删减分母），再运行 `check --require-lock` 核验各算例与对照方法的必交图表。输出报告分别统计 `expected_artifact_count`、`verified_artifact_count`、`failed_artifact_count` 与 `pending_artifact_count`，同时校验图像非纯白、不同算例未重复复用同一图像字节、汇总表不含 `NaN`/`Inf` 且全部产物均归属现役批次 `active_batch_id`。
+   - `scripts/release_gate.py check`：创建正式发布标签前，核对工作区无未提交改动、本地与远端主干提交一致、三处版本声明一致、标签唯一且远端 GitHub Actions 同一轮跨平台测试矩阵全部通过。
+   - `scripts/cae_harness.py check-grounding --mode {auto,doc,paper,axioms}`：针对软件技术文档核对命令行参数、文件路径、排版卫生与计数一致性；针对 `.tex` 论文检查图表引用、空壳证明环境，并配合 `--before` 或 `--diff-ref` 比对改稿前后科学数值、量纲换算、正负号、指数阶或定理量词是否发生非预期漂移。
+2. **跨客户端协作调度器（`scripts/peer_agent.py`，L3）**：
+   - 未点名其他客户端时仅使用当前客户端内置子代理；需调用异源模型开展独立审查或协作实现时，任一客户端均可通过 `peer_agent.py`（或 `cae_harness.py peer-agent`）调用本机另一已安装客户端（`agy`、`codex`、`claude`、`dsh`）。
+   - **口语模型简称解析与四档预设模式**：自动读取本机各客户端模型缓存与 `fleet_profile(.local).json` 解析口语模型描述（调用 Codex 默认规避后台无限派生的 `ultra` 挡位，并在回执中记录实际解析出的 `actual_model`）；提供 `--preset <review|clean|work|interactive>` 四档预设模式，并自动向子进程注入 `UGUARD_PEER_DEPTH=1` 限制为单层跨端调用。
+   - **复用本机登录态与原子回执写入**：直接复用本机真实登录态（不伪造临时 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`DSH_HOME`，调用 Claude 严禁传入 `--bare`）；无头模式将提示词写入 `stdin` 后立即关闭输入管道以防子进程阻塞；执行完毕后向课题目录 `.agents/subagent_receipts/<timestamp>_<target>_<id>.json` 原子写入不超过 2 KB 的 JSON 回执。
+3. **本机模型探测与多机云盘导出（L4 与 L2）**：
+   - `cae_harness.py discover-models`：只读输出本机四个客户端当前的 CLI 版本、可用模型清单与推理参数支持情况。
+   - `cae_harness.py sync-mirror`：将四客户端原始会话日志（含 DSH 的 `.jsonl.zstd` 压缩日志）剥离工具调用冗余信息后导出为紧凑 Markdown 文件，同时将正式设计方案与图表、课题基准声明、技能规范副本以及 100% 清除密钥后的 `CC Switch` 供应商卡片结构汇总至云盘同步目录。
 
-## 对等工兵参数与调用接口
+## 跨端协作参数与调用接口
 
-用户显式指定的客户端、模型、推理努力度按最高优先级执行，严禁静默降级。`peer_agent.py` 命令行参数如下：
+用户明确指定的客户端、模型与推理强度按最高优先级执行，目标不可用时直接报错退出，不静默降级。`peer_agent.py` 主要参数如下：
 
-| 参数 | 默认值 | 作用说明 |
+| 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--target` | 必填 | 目标对等端代号（`agy`、`codex`、`claude`、`dsh`） |
-| `--preset` | `review` | 四档预设：`review`（无头+只读+带技能）、`clean`（无头+只读+禁技能）、`work`（无头+可写+带技能）、`interactive`（有头交互） |
-| `--prompt` | 读 stdin | 任务提示词；未提供时从标准输入完整读取 |
-| `--model` | 缺省 | 指定模型标识或自然口语简写（动态匹配本机缓存与配置，未知新模型原样透传） |
-| `--effort` | 缺省 | 推理努力度挡位（`low`、`medium`、`high`、`xhigh`、`max`） |
-| `--headless` / `--headed` | 随预设 | 显式覆盖无头静默执行或唤起有头终端与桌面端 |
-| `--skills` / `--no-skills` | 随预设 | 显式覆盖携带或关闭领域技能注入 |
-| `--readonly` / `--writable` | 随预设 | 显式覆盖只读沙箱或允许工作区写入权限 |
-| `--resume` | 缺省 | 恢复既有会话上下文 ID |
-| `--cwd` | 当前目录 | 指定执行的工作区路径 |
-| `--timeout` | `0` | 硬超时秒数（默认 `0`：无死超时，等待回合自然结束） |
-| `--dry-run` | 关闭 | 仅装配打印命令行参数与解析后的 `actual_model`，不拉起子进程 |
+| `--target` | 必填 | 目标客户端代号（`agy`、`codex`、`claude`、`dsh`） |
+| `--preset` | `review` | 四档预设：`review`（无头只读+加载技能）、`clean`（无头只读+禁用技能净室盲读）、`work`（无头可写+加载技能）、`interactive`（启动有头交互终端或窗口） |
+| `--prompt` | 读 stdin | 任务指令文本；省略该参数时从标准输入读取全文 |
+| `--model` | 缺省 | 模型全名或口语简称（自动匹配本机可用模型，未知新模型名原样透传） |
+| `--effort` | 缺省 | 推理强度挡位（`low`、`medium`、`high`、`xhigh`、`max`） |
+| `--headless` / `--headed` | 随预设 | 显式覆盖无头后台运行或有头交互模式 |
+| `--skills` / `--no-skills` | 随预设 | 显式覆盖是否加载本地技能与斜杠命令 |
+| `--readonly` / `--writable` | 随预设 | 显式覆盖只读沙箱或允许修改当前工作区文件 |
+| `--resume` | 缺省 | 指定既有会话 ID 续接上下文 |
+| `--cwd` | 当前目录 | 指定任务执行的课题工作目录 |
+| `--timeout` | `0` | 硬超时秒数（默认 `0` 不设固定截断上限，等待单轮自然结束） |
+| `--dry-run` | 关闭 | 仅输出底层拼接命令行与解析出的 `actual_model`，不启动子进程 |
 
-各端原生 CLI 参数映射契约：
-- **Antigravity**（`agy`）：无头装配 `-p --input-format stream-json --output-format stream-json --print-timeout 0s`（单行 NDJSON 输入）。`--no-skills` 映射为 `--disable-slash-commands`。`--readonly` 映射为 `--mode plan --sandbox`，`--writable` 映射为 `--mode accept-edits`，有头模式装配 `-i`。
-- **Codex**（`codex`）：无头装配 `codex exec --json -s <read-only|workspace-write> -c approval_policy="never" --skip-git-repo-check -C <cwd>`。`--no-skills` 采用 `-c` 内存覆盖，支持 `--resume <id>`。
-- **Claude Code**（`claude`）：无头装配 `claude -p --output-format stream-json --verbose`，保留真实登录态且严禁 `--bare`。`--no-skills` 映射为 `--disable-slash-commands`。`--readonly` 映射为 `--permission-mode dontAsk --tools Read,Grep,Glob`，`--writable` 映射为 `--permission-mode acceptEdits`。
-- **DeepSeek Harness**（`dsh`）：无头装配 `dsh --profile headless --json --permission-mode <read-only|workspace-write> --approval-policy never`（带模型挡位时自动生成临时 `--patch` 覆盖文件并附加 `-` 读取标准输入）。
+各客户端底层 CLI 映射规则：
+- **Antigravity**（`agy`）：无头模式执行 `-p --input-format stream-json --output-format stream-json --print-timeout 0s`（单行 JSON 输入）；`--no-skills` 映射为 `--disable-slash-commands`；只读模式传 `--mode plan --sandbox`，可写模式传 `--mode accept-edits`，有头交互加 `-i`。
+- **Codex**（`codex`）：无头模式执行 `codex exec --json -s <read-only|workspace-write> -c approval_policy="never" --skip-git-repo-check -C <cwd>`；`--no-skills` 通过 `--enable skip_host_skill_discovery` 屏蔽宿主技能发现，支持 `--resume <id>`。
+- **Claude Code**（`claude`）：无头模式执行 `claude -p --output-format stream-json --verbose`，保留真实登录态且绝不添加 `--bare`。`--no-skills` 映射为 `--disable-slash-commands`；只读模式传 `--permission-mode dontAsk --tools Read,Grep,Glob`，可写模式传 `--permission-mode acceptEdits`。
+- **DeepSeek Harness**（`dsh`）：无头模式执行 `dsh --profile headless --json --permission-mode <read-only|workspace-write> --approval-policy never`（指定模型或推理强度时自动生成临时 `--patch` 文件并在末尾追加 `-` 读取标准输入；有头交互模式启动 `dsh web`）。
 
 ## 常用命令示例
 
 ```powershell
-# 1. 跨端通用防伪门禁（算例覆盖矩阵、事实与论文改稿数值定理守恒、远端 CI 全绿发版核验）
+# 1. 算例覆盖校验、文档与论文改稿数值守恒校验、发版前远端 CI 校验
 $SCRIPTS = "$HOME\.gemini\config\plugins\user-guard\skills\cae-harness\scripts"
 python -B -X utf8 "$SCRIPTS\coverage_gate.py" lock-spec --spec coverage_spec.json --output .cae/coverage.lock.json
 python -B -X utf8 "$SCRIPTS\coverage_gate.py" check --target . --spec coverage_spec.json --lock-file .cae/coverage.lock.json --require-lock
@@ -57,16 +57,16 @@ python -B -X utf8 "$SCRIPTS\cae_harness.py" check-grounding --target . --strict 
 python -B -X utf8 "$SCRIPTS\cae_harness.py" check-grounding --target paper.tex --diff-ref HEAD --strict --doc-hygiene
 python -B -X utf8 "$SCRIPTS\release_gate.py" check --repo . --tag V<X.Y.Z> --remote origin --branch main
 
-# 2. 对称对等工兵互调（四档预设与口语模型点名）
-python -B -X utf8 "$SCRIPTS\peer_agent.py" --target codex --preset review --model "最高" --prompt "审查数值离散格式守恒性"
-python -B -X utf8 "$SCRIPTS\peer_agent.py" --target claude --preset clean --prompt "净室盲读核验边界条件相容性"
-python -B -X utf8 "$SCRIPTS\peer_agent.py" --target dsh --preset review --prompt "推导局部熵产不等式"
+# 2. 跨客户端协作调用（四档预设与口语模型解析）
+python -B -X utf8 "$SCRIPTS\peer_agent.py" --target codex --preset review --model "最高" --prompt "核查有限体积数值通量的离散守恒性"
+python -B -X utf8 "$SCRIPTS\peer_agent.py" --target claude --preset clean --prompt "净室核查初边值条件与特征边界相容性"
+python -B -X utf8 "$SCRIPTS\peer_agent.py" --target dsh --preset review --prompt "验算局部熵不等式余项符号"
 
-# 3. 本机四端模型发现与云盘动静分离提纯镜像
+# 3. 探测本机四客户端可用模型与导出云盘只读快照
 python -B -X utf8 "$SCRIPTS\cae_harness.py" discover-models
 python -B -X utf8 "$SCRIPTS\cae_harness.py" sync-mirror --dry-run
 ```
 
-## 验收底线与防伪要求
+## 结果复核与汇报准则
 
-只读审查前后核验工作区零非预期改动；主会话采纳任何子代理或跨端结论前须亲自打开原文件核对精确行号（R6）；验收严禁放宽容差、守恒或收敛阶判据，严禁将超时或失败项谎报为通过。
+只读审查任务执行完毕后，工作区不得产生任何文件改动；采纳任何子代理或跨端回执结论前，主会话必须亲自打开原文件核对精确行号（规则 `R6`）；严禁放宽数值误差容差或删改断言通过测试，出现失败或超时须如实披露。

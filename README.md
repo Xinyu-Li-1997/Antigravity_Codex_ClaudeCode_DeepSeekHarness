@@ -1,4 +1,4 @@
-# 面向科学计算与工程研发的双环境多客户端配置与验证工具
+# 面向科学计算与工程研发的多客户端配置与验证工具
 
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24293507-blue.svg)](https://doi.org/10.5281/zenodo.24293507)
 [![CI](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/actions/workflows/ci.yml/badge.svg)](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/actions/workflows/ci.yml)
@@ -6,108 +6,101 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B_stdlib-3776AB.svg)](install.py)
 
-本仓库面向 **CAE、计算流体力学**（**CFD**）、**有限元分析**（**FEA**）、**偏微分方程**（**PDE**）**数值求解器、高性能计算**（**HPC**）与高可靠系统软件工程，采用“**四端对称一等主控 + 五层公理同构单向架构**”顶层设计，从单一上游模板源提供跨平台配置与确定性防伪验证体系：
+本仓库面向 **CAE、计算流体力学**（**CFD**）、**有限元分析**（**FEA**）、**偏微分方程**（**PDE**）**数值求解器、高性能计算**（**HPC**）与高可靠系统软件工程，仅依赖 Python 3.11+ 标准库（可选配合本地 Lean 4 编译器），从单一配置模板源提供两方面能力：
 
-1. **本机工作站四端对称一等主控（Windows、WSL2 与 Linux）**：为 **Google Antigravity**（`agy`）、**OpenAI Codex**（`codex`）、**Claude Code**（`claude`）与 **DeepSeek Harness**（`dsh`）分发精简高信噪比工程规则、单入口微内核安全钩子、按端去重的子代理卡片与纯标准库 CLI 验证器。四端任一端作为主会话均为完整对称一等主控，平时默认在本端原生子代理内闭环推进，按需经 `peer_agent.py` 复用真实登录账号跨端对等调度，不改动各端官方内置技能与状态数据库。
-2. **双机云盘动静分离提纯镜像与静态接力**：云盘同步排除四端私有动态目录与 `.git/`，通过 `cae_harness.py sync-mirror`（及钩子增量触发）将四端会话日志去噪提纯为 Markdown、汇聚正式交付工件、课题锚点与脱敏卡片快照，并配合 `handoff/` 静态交接目录实现安全的跨机研究接力。
-
-全仓核心仅依赖 Python 3.11+ 标准库，可选在本机或 WSL2 调用 Lean 4 编译器执行零 Mathlib 纯核形式化校验。
+1. **多客户端统一配置与自动化验证（Windows、WSL2 与 Linux）**：为 **Google Antigravity**（`agy`）、**OpenAI Codex**（`codex`）、**Claude Code**（`claude`）与 **DeepSeek Harness**（`dsh`）同步共用工程规范、单入口生命周期钩子、只读审查代理与命令行静态校验脚本。四个客户端地位对等，日常研发可在任一客户端中独立推进，也可按需通过 `peer_agent.py` 复用本机已认证账号调用另一客户端协助推导或交叉复核，不修改各客户端内置技能与状态数据库。
+2. **多机云盘状态隔离与会话摘要同步**：云盘客户端忽略四端庞大的私有缓存目录与 `.git/`，防止多机并发访问引发文件锁冲突或凭据外泄；通过 `cae_harness.py sync-mirror` 将四端会话记录简化为 Markdown 摘要，汇总关键交付文件、课题基准声明与隐去密钥后的供应商卡片快照，配合课题内 `handoff/` 目录支持跨主机连续工作。
 
 > **独立开源提示**：本项目为个人独立开源适配工具，与上述各厂商及第三方工具链无官方关联或背书，全部内容按现状提供；使用前请查阅 [LEGAL.md](LEGAL.md)。
 
-快速跳转：[顶层架构与核心能力](#一顶层架构与核心能力) · [安装与快速上手](#二安装与快速上手) · [日常使用与四端协同](#三日常使用与四端协同) · [文档导航与目录结构](#四文档导航与目录结构) · [资助致谢与开源许可](#五资助致谢english-overview-与开源许可)
+快速跳转：[安装与基本使用流程](#一安装与基本使用流程) · [多客户端配置与跨端协作](#二多客户端配置与跨端协作) · [核心模块与单向分层结构](#三核心模块与单向分层结构) · [文档导航与目录结构](#四文档导航与目录结构) · [资助致谢与开源许可](#五资助致谢english-overview-与开源许可)
 
-## 一、顶层架构与核心能力
+## 一、安装与基本使用流程
 
-### 1. 五层公理同构单向底座（`L0 ~ L4`）
+> **执行前提示**：安装、卸载或切换 Claude 供应商配置会更新用户主目录下的客户端配置文件，正式执行前请先使用预览选项核对目标路径并做好备份，详见 [LEGAL.md](LEGAL.md)。
 
-系统以 `template/` 为单一真源，建立同构于 `cae-axioms`（`0 -> 1 -> (2M | 2E) -> 3`）的 `L4 -> L3 -> L2 -> L1 -> L0` 单向无环架构：
-
-1. **L0 安全原语与 L1 确定性防伪门禁**：`cae-axioms` 提供带类型相继式核验、有限模型独立求值与纯核 Lean 4 校验。`check-grounding` 负责词法事实核验、文档卫生与 `--mode paper` 论文数值定理守恒检查。`coverage_gate.py` 与 `release_gate.py` 分别守卫算例图表交付矩阵与远端全绿发版门禁，在四端与 CI 中行为完全一致。
-2. **L2 单入口生命周期微内核（守卫、记忆与镜像）**：有钩子三端每事件仅启动单一 `uguard_hook.py` 进程，守护读写分离禁区、跨机网络共享纯内存拦截、清盘与未授权推送阻断、空正文追回及末尾漏弹提问卡自动补弹；长会话压缩后在 8,000 字符预算内置顶恢复历轮原话、`.cae/project_anchors.md` 课题三行锚点与子代理回执；会话结束时支持增量触发云盘动静提纯镜像。DeepSeek Harness 依托原生文件沙箱与离线验证脚本保护边界。
-3. **L3 跨端对称对等工兵与去重卡片**：`peer_agent.py` 支持动态读取本机四端真实模型缓存解析口语点名，提供 `--preset <review|clean|work|interactive>` 四档唤起模式、单层防套娃保护与 `.agents/subagent_receipts/` 原子回执。
-4. **L4 顶层元更新与三工件学术写作**：`install.py` 与 `discover-models` 统领四端状态探测与原子分发；`cae-writing` 采用“科学立意漏斗提纲 → 完整前提事实卡 → 干净上下文整篇执笔”物理隔离流程；五类动态角色槽位存于 [fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json)，私有覆盖写入不进 Git 的同级 `fleet_profile.local.json`。
-
-![四客户端协作总览：入口、子代理通道与后台校验](docs/assets/user-panorama-overview.svg)
-
-### 2. 核心能力清单
-
-| 能力模块 | 适用环境 | 主要用途与边界 | 深入阅读 |
-| --- | --- | --- | --- |
-| **精简工程规则（`R0-R11`）** | 本机四端对称生效 | 聚焦容差守恒阶锁定、原文行号复核、单源拍板与目录禁区，支持受管围栏无损合并与剥离 | [全局规则模板](template/user-guard/rules/AGENTS.md) |
-| **确定性交付与发版门禁** | 本机四端 + CI | `coverage_gate.py` 校验实验矩阵、现役代次与有效图表像素；`release_gate.py` 校验版本真源与远端 CI 全绿 | [技能规程](template/user-guard/skills/cae-harness/SKILL.md) |
-| **对称对等工兵（`peer_agent.py`）** | 本机四端通用 | 复用真实账号跨端互调，支持口语模型匹配、`review`/`clean`/`work`/`interactive` 四档模式与原子回执 | [日常工作流指南](docs/workflow-guide.md) |
-| **三工件学术写作与公理核验** | 本机四端 | `cae-writing` 物理隔离数理审计与论文执笔；`cae-axioms` 提供带类型相继式核验、有限模型求值与纯核 Lean 4 校验 | [写作规范](template/user-guard/skills/cae-writing/SKILL.md) · [公理技能](template/user-guard/skills/cae-axioms/SKILL.md) |
-| **微内核薄钩子与子代理卡片** | 本机三端自动运行 | 守护目录禁区、压缩后恢复三源记忆、拦截漏弹提问卡；同源分发 `readonly-*` 与按端去重的 `peer-*` 卡片 | [架构与钩子说明](docs/architecture-and-hooks.md) · [代理语义源](template/_shared/agents_spec.json) |
-| **云盘提纯镜像与运维发现** | 本机与双机协同 | `sync-mirror` 导出四端去噪会话、正式工件与脱敏卡片快照；`discover-models` 探测四端模型表 | [日常工作流指南](docs/workflow-guide.md) · [维护规程](template/user-guard/skills/fleet-evolve/SKILL.md) |
-
-## 二、安装与快速上手
-
-> **执行前提示**：安装、卸载或切换 Claude 供应商配置会更新用户配置目录或本地配置库，按现状提供且无担保；正式执行前请先预览并备份，详见 [LEGAL.md](LEGAL.md)。
-
-1. **本机工作站四端同步与体检**（Windows 使用 `python -B -X utf8`，WSL2 与 Linux 使用 `python3 -B -X utf8`）：
+1. **同步本机客户端配置**（Windows 使用 `python -B -X utf8`，WSL2 与 Linux 使用 `python3 -B -X utf8`）：
 
    ```powershell
-   python -B -X utf8 install.py --dry-run --yes   # 1. 只读预览拟写入路径（零磁盘改动）
-   python -B -X utf8 install.py                   # 2. 同步至本机已安装的客户端配置目录
-   python -B -X utf8 install.py --audit-upgrade   # 3. 零写盘检查四端配置漂移与双侧状态
+   python -B -X utf8 install.py --dry-run --yes   # 1. 只读预览拟更新的配置文件路径（不写入磁盘）
+   python -B -X utf8 install.py                   # 2. 同步配置至本机已安装的客户端目录
+   python -B -X utf8 install.py --audit-upgrade   # 3. 只读检查各客户端配置同步状态
    ```
 
-   脚本仅写入用户主目录下的客户端配置路径，不向业务课题仓库拷贝模板；同时在 Windows 与 WSL2 工作时请在两侧分别运行；Codex 首次安装钩子后，请在交互终端执行一次 `/hooks` 确认信任。
+   安装脚本仅更新用户主目录下的全局客户端配置，**无需向业务课题仓库复制模板文件**。同时在 Windows 与 WSL2 环境开发时，请在两侧分别执行一次；Codex 首次安装钩子后，需在交互终端执行一次 `/hooks` 确认信任。
 
-2. **双机云盘动静分离镜像与静态接力**（详见 [日常工作流指南](docs/workflow-guide.md)）：
+2. **课题目录日常使用三步流程**（完整流体求解器课题示例见 [使用指南](docs/workflow-guide.md#三二维可压缩流动求解器课题应用示例)）：
+   - **声明课题基准**：在业务课题根目录创建 `.cae/project_anchors.md`，用三行写明控制方程与精度指标、已排除的技术路线及当前有效数据批次号。新开会话首轮与长对话压缩恢复时会自动加载该声明。
+   - **启动客户端开展研发**：在任一客户端中使用原生交互命令推进工作（如 Antigravity 的 `/grill-me` 与 `/plan`、Codex 的 `/plan` 与 `$cae-*`、Claude 的 `/plan` 与 `/cae-*`、DSH 的 `plan` 与 `/goal`）；需引入异源模型做独立复核时，通过 `peer_agent.py --preset <review|clean|work|interactive>` 发起跨端调用。
+   - **运行静态校验脚本**：交付算例前运行 `coverage_gate.py` 校验实验矩阵与图件完整性；修订技术文档或 `.tex` 论文后运行 `cae_harness.py check-grounding` 核对术语依据、科学数值与定理条件一致性。
 
-   云盘客户端忽略列表需排除四端私有隐藏工作目录与 Git 版本库目录，配置云盘同步目录与机器标签后执行 `cae_harness.py sync-mirror`，即可提取去噪会话日志、正式工件与 `handoff/` 静态交接快照。
+3. **云盘摘要导出与受管配置卸载**：
+   - 在云盘客户端忽略列表中排除四端私有隐藏目录与版本库目录后，执行 `cae_harness.py sync-mirror` 即可向云盘目录导出精简会话记录与交付文件副本。
+   - 卸载时先运行 `python -B -X utf8 install.py --uninstall --dry-run` 预览，确认后去掉 `--dry-run` 即可精确移除受管插件、钩子与规则受管区段，完整保留用户自定义规则、`fleet_profile.local.json`、MCP 服务与客户端原有设置。
 
-3. **按受管围栏精确卸载**：执行 `python -B -X utf8 install.py --uninstall --dry-run` 预览后去掉 `--dry-run`，即可精确移除受管插件、钩子与受管规则围栏区，完整保留用户前后自定义规则、`fleet_profile.local.json`、自定义钩子、MCP 服务与内置技能。
+## 二、多客户端配置与跨端协作
 
-## 三、日常使用与四端协同
+![四客户端配置、跨端协助调用与底层校验概览](docs/assets/user-panorama-overview.svg)
 
-### 1. 四端对称一等主控与各自原生优势
+### 1. 四客户端适配形态与交互能力
 
-| 运行端 | 配置形态与边界保护 | 对称主控原生能力与跨端协同角色 |
+| 客户端 | 全局配置路径与接入边界 | 原生交互能力与跨端受调定位 |
 | --- | --- | --- |
-| **Antigravity** (`agy`) | `~/.gemini/config/plugins/user-guard`（单入口 4 事件钩子，不动 `GEMINI.md`） | 原生支持 `/plan`、`/grill-me`、`/teamwork`、`/swarm`、`run_workflow`、`/boost`、`/goal` 与子代理直通；亦可通过 `peer_agent.py --target agy` 接受其他端对等调用 |
-| **Codex** (`codex`) | `~/.codex` 单入口 5 事件钩子（策略存盘保护 `[hooks.state]` 哈希）与去重 `agents/*.toml` | 原生支持 `spawn_agent`、`review` 与 OS 级 `sandbox` 交互研发；跨端受调时默认锁定最高非 `ultra` 挡位承担深度数理推导、重构与净室审查 |
-| **Claude Code** (`claude`) | `~/.claude` 单入口 5 事件钩子、平台硬化只读代理与去重 `peer-*` 卡片 | 原生支持 `Plan`、`Agent` 与 `--worktree` 交互研发，配套 `ccswitch_admin.py` 直连本地卡片数据库；跨端受调时保留真实登录态执行长上下文审查与实现 |
-| **DeepSeek Harness** (`dsh`) | `~/.dsh` 受管围栏规则、三项课题技能与原生文件沙箱（`no_lifecycle_hooks`） | 原生支持 `plugin`、`patch` 与文件沙箱交互研发；跨端受调时承担快速代数推导、离线验证与独立复核 |
-| **云盘提纯与静态接力** | `sync-mirror` 云盘目录与 `handoff/` 交接区 | 自动去噪汇聚四端对话 Markdown、顶层工件、课题锚点与脱敏卡片结构，跨机安全接力 |
+| **Antigravity** (`agy`) | `~/.gemini/config/plugins/user-guard`（4 事件单入口钩子，不改动 `GEMINI.md`） | 原生提供 `/grill-me`、`/plan`、`/teamwork`、`/swarm`、`/boost`、`run_workflow` 与 `/goal`；亦可通过 `peer_agent.py --target agy` 响应跨端调用 |
+| **Codex** (`codex`) | `~/.codex`（5 事件钩子，交接策略独立存储以保持 `hooks.json` 信任哈希不变） | 原生支持 `/plan`、`/review`、`spawn_agent`、`$cae-*` 技能调用与系统级 `sandbox`；跨端受调时默认采用非 `ultra` 最高推理挡位，适用于离散推导与代码审查 |
+| **Claude Code** (`claude`) | `~/.claude`（5 事件钩子、只读权限约束代理与 `ccswitch_admin.py`） | 原生支持 `/plan`、`/cae-*` 技能斜杠命令、`Agent` 与 `--worktree`；跨端受调时复用本机认证状态，适用于跨多文件的长上下文审查与重构 |
+| **DeepSeek Harness** (`dsh`) | `~/.dsh`（受管规则区段、三项课题技能与原生文件沙箱，当前无外部钩子） | 原生提供 `plan` 模式、`/goal`、`/compact`、`subagent`、`workflow` 与 `ask_user` 交互组件；跨端受调时适用于代数验算与独立复核 |
+| **云盘同步与交接区** | `sync-mirror` 云盘导出目录与课题内 `handoff/` 目录 | 存放过滤工具调用日志后的会话摘要 Markdown、图表方案、课题基准声明与脱敏卡片配置，支持跨主机连续工作 |
 
-### 2. 典型研发场景
+### 2. 典型研发与验证场景
 
-| 典型场景 | 操作方式 | 执行与验证保障 |
+| 应用场景 | 执行方式 | 验证与安全机制 |
 | --- | --- | --- |
-| **任一端主控原生多代理闭环** | 在当前打开的主客户端直接推进规划、编码与本端原生子代理 | 免票据直通，大规模规划前由原生提问卡确认纯本端闭环或指定环节混编异端，微内核钩子全程守护禁区与弹卡完整性 |
-| **跨端对等盲审或专项协作** | 经 `peer_agent.py --preset <review\|clean\|work\|interactive>` 按需点名异端 | 动态解析本机真实模型表，单层防套娃隔离，完工自动写入 `.agents/subagent_receipts/` 原子回执 |
-| **论文三工件隔离成稿与覆盖核验** | 先跑公理与 `coverage_gate.py` 脱壳为事实卡，再在干净上下文整篇执笔 | `check-grounding --mode paper` 核验科学数值与定理环境守恒，支持 `--preset clean` 异构净室盲读查断层 |
-| **发版前两阶段确定性门禁** | 先推送至远端主干待跨平台 CI 跑完，再运行 `release_gate.py` | 机械核验版本真源一致、标签唯一且远端 CI 全绿后，方可创建不可变发布标签 |
+| **单客户端内常规开发与调试** | 直接使用当前客户端原生命令与自带子代理推进 | 免外部审批手续；大规模多模块改造前调用交互选择组件确认执行范围，生命周期钩子保护工作区目录边界 |
+| **跨客户端独立审查或专项协助** | 按需运行 `peer_agent.py --preset <review\|clean\|work\|interactive>` | 自动匹配本机缓存模型，限制单层跨端调用深度，执行结束后向 `.agents/subagent_receipts/` 原子写入 JSON 回执 |
+| **算例整理与学术论文撰写修订** | 先由 `coverage_gate.py` 校验数据与图件，再按 `cae-writing` 分三阶段独立成稿 | `check-grounding --mode paper` 校验改稿前后的科学数值、单位换算与定理量词一致性，防止润色引入数值偏差 |
+| **开源版本发布预检** | 推送代码至远端主干并待跨平台 CI 完成后运行 `release_gate.py` | 自动核对三处版本号一致、标签唯一且远端 Windows 与 Linux 测试矩阵全部通过后，方可创建正式版本标签 |
 
-![日常课题协作与配置仓库维护流程](docs/assets/user-and-evolution-flow.svg)
+![课题日常研发与配置仓库维护的工作区隔离流程](docs/assets/user-and-evolution-flow.svg)
 
-![按需公理审查与硬状态机架构](docs/assets/axiom-machine-architecture.svg)
+## 三、核心模块与单向分层结构
+
+全仓代码以 `template/` 为唯一源文件，自顶向下遵循 `L4 -> L3 -> L2 -> L1 -> L0` 五层单向依赖（由离线 AST 单元测试静态校验，确保底层生命周期钩子不反向导入上层复杂模块）：
+
+| 模块与代码层级 | 作用范围 | 主要职责 | 参考文档 |
+| --- | --- | --- | --- |
+| **共用工程规则（`R0-R11`）** | 四客户端通用 | 规定数值容差与收敛阶约束、子代理结论原文行号复核、目录读写访问限制与公开内容脱敏 | [全局规则模板](template/user-guard/rules/AGENTS.md) |
+| **L0 安全基础库与 L1 校验脚本** | 四客户端 + CI | `coverage_gate.py` 校验实验矩阵与图件；`check-grounding` 校验文档事实与论文数值一致性；`release_gate.py` 校验发布条件 | [校验与跨端规程](template/user-guard/skills/cae-harness/SKILL.md) |
+| **L2 单入口生命周期钩子** | 有钩子三端自动运行 | 单事件仅启动一个 `uguard_hook.py` 进程：执行目录访问控制、压缩后恢复关键上下文、会话结束时增量触发 `sync-mirror` | [架构与钩子说明](docs/architecture-and-hooks.md) |
+| **L3 跨客户端调用与子代理卡片** | 四客户端互调 | `peer_agent.py` 复用本机认证状态提供四档调用预设；同源生成 `readonly-*` 只读代理与按端去重的 `peer-*` 跨端卡片 | [使用指南](docs/workflow-guide.md) · [代理规格源](template/_shared/agents_spec.json) |
+| **L4 安装体检与专项领域技能** | 按需调用 | `install.py` 负责配置同步、体检与卸载；`cae-writing` 提供审写分离规范；`cae-axioms` 提供带类型相继式核验与纯核 Lean 4 校验 | [写作规范](template/user-guard/skills/cae-writing/SKILL.md) · [公理核验](template/user-guard/skills/cae-axioms/SKILL.md) |
+
+公共角色与运行参数集中维护于 [fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json)，本机私有配置可写入同目录不纳入版本控制的 `fleet_profile.local.json`（升级与卸载全程保留）。
+
+![形式化公理核验内核与状态机结构](docs/assets/axiom-machine-architecture.svg)
 
 ## 四、文档导航与目录结构
 
-| 阅读目标 | 对应文档 |
+| 查阅内容 | 对应文档 |
 | --- | --- |
-| **本机实战流程：四端对称协同、三行课题锚点、对等工兵四档预设、云盘提纯镜像、覆盖门禁与三工件写作** | [日常工作流指南](docs/workflow-guide.md) |
-| **架构与运维参考：五层公理同构底座、唯一安全原语、三端微内核钩子、受管围栏同步与精确卸载** | [架构设计与钩子说明](docs/architecture-and-hooks.md) |
-| **按需技能规程：防伪门禁与对等工兵、三工件学术写作、形式化公理内核与上游维护** | [cae-harness](template/user-guard/skills/cae-harness/SKILL.md) · [cae-writing](template/user-guard/skills/cae-writing/SKILL.md) · [cae-axioms](template/user-guard/skills/cae-axioms/SKILL.md) · [fleet-evolve](template/user-guard/skills/fleet-evolve/SKILL.md) |
-| **插件索引、维护说明、更新日志、时间戳与开源合规** | [插件索引](template/user-guard/README.md) · [维护说明](AGENTS.md) · [更新日志](CHANGELOG.md) · [时间戳说明](.timestamps/README.md) · [LEGAL.md](LEGAL.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) |
+| **日常研发指南：四客户端命令与技能调用对照表、二维流动求解器课题完整示例、跨端调用与云盘同步** | [科学计算与工程研发使用指南](docs/workflow-guide.md) |
+| **架构与运维参考：五层单向依赖边界、单入口生命周期钩子、受管围栏安装与卸载、CC Switch 卡片管理** | [架构设计、生命周期钩子与运维参考](docs/architecture-and-hooks.md) |
+| **专项技能说明：静态校验与跨端调用、审写分离学术与技术写作、形式化公理核验、配置仓库维护** | [cae-harness](template/user-guard/skills/cae-harness/SKILL.md) · [cae-writing](template/user-guard/skills/cae-writing/SKILL.md) · [cae-axioms](template/user-guard/skills/cae-axioms/SKILL.md) · [fleet-evolve](template/user-guard/skills/fleet-evolve/SKILL.md) |
+| **模板目录索引、维护约定、版本更新日志、时间戳记录与开源合规文件** | [模板索引](template/user-guard/README.md) · [维护说明](AGENTS.md) · [更新日志](CHANGELOG.md) · [时间戳说明](.timestamps/README.md) · [LEGAL.md](LEGAL.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) |
 
 ```text
 Antigravity_Codex_ClaudeCode_DeepSeekHarness/
-├── README.md, AGENTS.md, CHANGELOG.md  # 入口总览、五层同构维护说明与版本演进记录
-├── LICENSE, NOTICE, CITATION.cff       # Apache License 2.0、归属与学术引用元数据
-├── LEGAL.md, SECURITY.md               # 商标免责边界、合规说明与漏洞披露政策
-├── CONTRIBUTING.md, CODE_OF_CONDUCT.md # DCO 贡献流程与社区行为准则
-├── install.py, install.ps1, install.sh # 四端原子分发、零写盘升级体检与受管围栏精确卸载
-├── docs/                               # 日常工作流指南、五层架构与钩子参考及 6 张架构 SVG
+├── README.md, AGENTS.md, CHANGELOG.md  # 项目概览、仓库维护说明与版本演进记录
+├── LICENSE, NOTICE, CITATION.cff       # Apache License 2.0 许可证、归属声明与学术引用元数据
+├── LEGAL.md, SECURITY.md               # 商标免责边界、合规使用说明与安全漏洞私密报告政策
+├── CONTRIBUTING.md, CODE_OF_CONDUCT.md # 贡献者原创声明（DCO）流程与社区行为准则
+├── install.py, install.ps1, install.sh # 四客户端配置同步、零写盘体检与按围栏精确卸载脚本
+├── docs/                               # 日常使用指南、五层架构与钩子参考文档及 6 张架构流程图
 ├── template/
-│   ├── _shared/                        # 三端只读代理与按端去重对等工兵统一语义源
-│   ├── user-guard/                     # 共用规则、L0 原语、L2 微内核钩子、L1/L3/L4 脚本与四项技能真源
-│   └── codex/, claude/                 # Codex 与 Claude Code 宿主钩子、去重代理卡片与 CC Switch 管理工具
-└── tests/                              # AST 单向分层门禁、安装器、微内核钩子、对等工兵、镜像器与公理离线回归
+│   ├── _shared/                        # 只读审查代理与跨端协助卡片的统一规格定义源
+│   ├── user-guard/                     # 共用规则、底层安全函数、单入口钩子、校验脚本与四项技能
+│   └── codex/, claude/                 # Codex 与 Claude Code 钩子配置、代理卡片与 CC Switch 工具
+└── tests/                              # 单向分层校验、安装卸载、钩子、跨端调用、云盘导出与公理离线测试
 ```
 
 ## 五、资助致谢、English Overview 与开源许可
@@ -118,10 +111,10 @@ Antigravity_Codex_ClaudeCode_DeepSeekHarness/
 
 ### 2. English Overview
 
-`Antigravity_Codex_ClaudeCode_DeepSeekHarness` is a single-source, dual-environment configuration and deterministic verification toolkit for scientific computing (CAE, CFD, FEA, numerical PDE solvers, HPC) and high-reliability software engineering, built strictly on the Python 3.11+ standard library (with optional zero-Mathlib Lean 4 kernel checks):
+`Antigravity_Codex_ClaudeCode_DeepSeekHarness` is a single-source configuration and deterministic verification toolkit for scientific computing (CAE, CFD, FEA, numerical PDE solvers, HPC) and high-reliability software engineering, built strictly on the Python 3.11+ standard library (with optional zero-Mathlib Lean 4 kernel checks):
 
-1. **Four-Client Symmetric First-Class Control + Five-Layer Axiom-Isomorphic Architecture (Windows, WSL2, Linux)**: Structured along a strict `L4 -> L3 -> L2 -> L1 -> L0` unidirectional DAG isomorphic to `cae-axioms`. Across **Google Antigravity**, **OpenAI Codex**, **Claude Code**, and **DeepSeek Harness**, any client operates as a symmetric first-class master session with dual-mode fenced rules, deterministic coverage and release gates, microkernel single-entry lifecycle hooks, deduplicated subagent cards, and surgical `--uninstall` preserving local overrides.
-2. **Symmetric Peer Agent & Dynamic-Static Cloud-Drive Mirror**: Provides a pure-stdlib cross-client driver (`peer_agent.py`) with dynamic local model resolution, four invocation presets, single-hop recursion blocking, and atomic workspace receipts, paired with `sync-mirror` for denoised multi-client conversation, artifact, and redacted provider-card mirroring.
+1. **Unified Configuration & Verification Across Four Local Clients (Windows, WSL2, Linux)**: Deploys shared engineering rules, single-entry lifecycle hooks, read-only review agents, and standard-library verification scripts (`coverage_gate.py`, `release_gate.py`, `check-grounding`) across **Google Antigravity**, **OpenAI Codex**, **Claude Code**, and **DeepSeek Harness**. Any client operates independently for daily development, while `peer_agent.py` invokes another locally authenticated client on demand with four invocation presets (review, clean, work, interactive) and structured JSON receipts.
+2. **State-Isolated Cloud-Drive Sync & Clean Uninstallation**: Excludes private client cache directories and `.git/` from cloud-drive sync, while `sync-mirror` exports concise Markdown conversation logs, deliverables, project anchors, and redacted provider-card snapshots for multi-machine continuity. Supports `--dry-run` previews and surgical `--uninstall` preserving user customizations.
 
 Developed under China Scholarship Council (CSC) funding (No. `202506280162`, Approval No. `留金选[2025]37号`). Independent open-source project unaffiliated with any vendor, provided **"AS IS"** under [Apache License 2.0](LICENSE) (`Copyright 2026 Xinyu Li (Xinyu-Li-1997)`); see [NOTICE](NOTICE), [LEGAL.md](LEGAL.md), and [SECURITY.md](SECURITY.md).
 

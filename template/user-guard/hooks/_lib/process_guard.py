@@ -339,8 +339,3 @@ def install_hook_self_guard(
         if res_mod is not None and prev_rlimit is not None:
             return _SelfGuardCleanup(lambda: res_mod.setrlimit(res_mod.RLIMIT_AS, prev_rlimit))
     return _SelfGuardCleanup(lambda: None)
-
-
-def apply_noninteractive_env(env: dict) -> dict:
-    return {"GIT_PAGER": "cat", "PAGER": "cat", "LESS": "-FRX",
-            "GCM_INTERACTIVE": "never", "HWLOC_COMPONENTS": "-gl", **env}

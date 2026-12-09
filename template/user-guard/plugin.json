@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "6.0.0",
+  "version": "6.0.1",
   "description": "Four-client symmetric first-class engineering and verification toolkit structured on a five-layer axiom-isomorphic unidirectional architecture (L0-L4): dual-mode fenced rules, deterministic coverage and release gates, symmetric peer_agent driver across real accounts, cloud-drive denoising mirror (sync_mirror), three-artifact isolated academic writing workflow, microkernel single-entry lifecycle hooks, and frozen typed sequent and pure-core Lean 4 axiom verification.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",

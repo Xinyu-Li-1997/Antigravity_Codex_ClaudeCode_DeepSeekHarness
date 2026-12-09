@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profile_id": "fleet-snapshot-v6",
-  "evaluated_at": "2026-12-09",
+  "evaluated_at": "2026-12-10",
   "symmetric_master_clients": [
     "antigravity",
     "codex",
@@ -62,8 +62,8 @@
       "recommended_client": "codex",
       "recommended_model_family": "sol",
       "recommended_tier": "max",
-      "strengths": "现阶段主力 gpt-6.2-sol 适合核心数值求解器实现、跨模块重构以及配合验证命令（gate --verify-cmd）执行多轮闭环修复；声明最大窗口见 subscription_matrix.models，多文件补丁修改稳定且输出更精炼。跨端编码备选 agy:@code 通过 client_catalog_rules.agy.code_families 自动路由至 Gemini 4 Neon（XHigh），适合高吞吐代码实现与受验证命令约束的闭环修改。",
-      "defects_and_mitigations": "客户端缓存默认推理强度与默认窗口低于最大声明配置，且在 Windows 下无范围遍历大型目录时易因进程调用开销触发超时；脚本显式传入 max 挡位与最大窗口，派发任务须配合 --write-scope 与精确行号限定范围。"
+      "strengths": "现阶段主力 gpt-6.2-sol 适合核心数值求解器实现、跨模块重构以及在 peer_agent.py --preset work 受控写模式下配合单元测试执行闭环修复；声明最大窗口见 subscription_matrix.models，多文件补丁修改稳定且输出更精炼。跨端编码备选 agy:@code 通过 client_catalog_rules.agy.code_families 自动路由至 Gemini 4 Neon（XHigh），适合高吞吐代码实现与受验证命令约束的闭环修改。",
+      "defects_and_mitigations": "客户端缓存默认推理强度与默认窗口低于最大声明配置，且在 Windows 下无范围遍历大型目录时易因进程调用开销拖慢回合；脚本自动解析本机 models_cache 非 ultra 最高挡 max，派发任务建议限定具体模块文件与精确行号范围。"
     },
     "review": {
       "candidates": [
@@ -75,7 +75,7 @@
       "recommended_client": "codex",
       "recommended_model_family": "sol",
       "recommended_tier": "high",
-      "strengths": "现阶段独立代码与文档审查优先跨客户端调用 Codex gpt-6.2-sol、DeepSeek Harness 内置 DeepSeek-V4-Pro 及 Antigravity carbon 系列（各模型声明窗口集中维护于 subscription_matrix.models；agy:@review 与深度审查默认选低幻觉 carbon，neon 按显式点名或编码角色调用）；常规审查默认走 high 挡以兼顾吞吐与防过度挑刺，命中物理守恒、离散算子、边界条件、并发死锁或权限越界等高危关键词时由 select_task_tier 自动升至 max 挡深审；Claude Code 客户端保留完整的五类生命周期钩子、原生 --json-schema 结构化输出校验及本地 router.py 与 CC Switch 卡片通道，按 subscription_matrix 中已启用的卡片模型参与调度。",
+      "strengths": "现阶段独立代码与文档审查优先跨客户端调用 Codex gpt-6.2-sol、DeepSeek Harness 内置 DeepSeek-V4-Pro 及 Antigravity carbon 系列（各模型声明窗口集中维护于 subscription_matrix.models；深度审查默认选低幻觉 carbon，neon 按显式点名或编码角色调用）；通过 peer_agent.py --preset review（带技能）或 --preset clean（净室禁技能）执行独立复核；Claude Code 客户端保留完整的五类生命周期钩子及 ccswitch_admin.py 与 CC Switch 卡片通道，按 subscription_matrix 中已启用的卡片模型参与调度。",
       "defects_and_mitigations": "若 Claude Code 启用轻量模型卡片（如 deepseek-flash[1M]），由脚本硬性拦截其冒充非 fast 审查角色主力；严禁接入第三方 Responses API 协议转换反代，无头只读调用固定附加 --permission-mode dontAsk 以规避 auto 分类器限流报错。"
     },
     "fast": {
@@ -89,7 +89,7 @@
       "recommended_model_family": "deepseek-flash",
       "recommended_tier": "low",
       "strengths": "现阶段通过官方账号登录（deepseek-account）或 DEEPSEEK_API_KEY（~/.dsh/.credentials.yaml 或 .env）即可直连，内置 DeepSeek-V4-Pro 与 DeepSeek-V4.1-Flash 均在 client_catalog_rules.dsh.builtin_models 声明完整上下文窗口与 off/low/high/max 四挡；Antigravity 同代轻量系列 Gemini 4 Hydrogen 提供 Low、Medium、High 与 XHigh 四挡。既可单客户端独立使用，也可在显式省额度或其他客户端进入配额冷却时无损接替。",
-      "defects_and_mitigations": "DSH 命令行具备原生文件只读沙箱但暂未暴露标准生命周期钩子与原生 --json-schema 参数，长文本回执偶发包裹代码块围栏或附带底层 DSML 停止标记；由 cae_harness.py 注入单 JSON 对象输出约束并执行平衡对象解码与 DSML 尾部清洗。轻量挡仅用于显式省额度或快速表面检查，不静默替代高严谨度推导与核心审查。"
+      "defects_and_mitigations": "DSH 命令行具备原生文件沙箱与内置 subagent/workflow/plan/goal/compact/ask_user 插件，但暂未暴露标准外部生命周期钩子；无头调用由 peer_agent.py 动态生成临时 --patch 覆盖并在退出后清理。轻量挡仅用于显式省额度或快速表面检查，不静默替代高严谨度推导与核心审查。"
     }
   },
   "native_agent_profiles": {
@@ -194,16 +194,25 @@
       "main_tier": "max",
       "context_window": 1048576,
       "subagent_mechanisms": [
+        "subagent",
+        "subagent_fork",
+        "workflow",
         "cordis_plugin_bundle"
       ],
       "native_modes": [
+        "plan",
+        "goal",
+        "compact",
+        "subagent",
+        "workflow",
+        "ask_user",
         "plugin",
         "patch",
         "dump-config"
       ],
       "hook_protocol": "no_lifecycle_hooks",
       "sandbox_enforced": "native_file_sandbox",
-      "notes": "当前发行版 CLI 具备原生文件只读/工作区沙箱，但未暴露标准生命周期硬钩子（上游钩子协议包仍处于 experimental 阶段）；由按端裁剪的 AGENTS.md、原生文件沙箱与 cae_harness.py 外部快照及隔离目录共同兜底。"
+      "notes": "0.2.2+ 发行版已内置 /goal、/compact、plan 模式、subagent/subagent_fork、workflow、ask_user 提问卡、skills 目录发现与原生文件只读/工作区沙箱，但未暴露外部标准生命周期钩子；由按端裁剪的 AGENTS.md、原生文件沙箱与离线 CLI 验证器共同守护边界。"
     }
   },
   "excluded_or_retiring": {
@@ -495,11 +504,6 @@
       }
     },
     "headless_dispatch": {
-      "persist_sessions_by_default": true,
-      "soft_timeout_ratio": 0.85,
-      "wrapup_min_sec": 30,
-      "wrapup_max_sec": 150,
-      "followup_default_effort": "medium",
       "grounding_max_anchor_file_mib": 2,
       "grounding_excluded_dirs": [
         ".micromamba",
@@ -512,16 +516,10 @@
       "input_budget_safety_ratio": 0.9,
       "unlisted_window_fallback_tokens": 120000,
       "default_shard_tokens": 120000,
-      "default_timeout_sec": 600,
-      "default_verify_timeout_sec": 300,
-      "default_gate_max_rounds": 2,
       "quota_default_cooldown_sec": 3600,
       "quota_max_horizon_days": 45,
       "catalog_max_age_days": 7,
       "interop_stage_max_mib": 64,
-      "audit_max_workers": 4,
-      "consensus_line_tolerance": 8,
-      "agy_timeout_grace_sec": 15,
       "catalog_query_timeout_sec": 30,
       "fleet_state_ttl_sec": 86400,
       "polish_short_max_files": 3,
@@ -536,8 +534,6 @@
         "windows_proxy_ttl_sec": 5,
         "key_cache_ttl_sec": 60
       },
-      "inline_readonly_max_kib": 512,
-      "agy_inline_readonly_max_kib": 128,
       "snapshot_ignored_dirs": [
         ".git",
         ".venv",
@@ -553,20 +549,10 @@
         ".ruff_cache",
         "target",
         ".julia"
-      ],
-      "batch_max_workers_per_backend": {
-        "codex": 2,
-        "claude": 2,
-        "dsh": 2,
-        "agy": 2
-      }
+      ]
     },
     "dispatch_confirmation": {
       "heavy_min_streams": 2,
-      "heavy_max_light_files": 2,
-      "heavy_max_light_tokens": 24000,
-      "heavy_max_light_timeout_sec": 600,
-      "ticket_ttl_sec": 86400,
       "codex_rollout_scan_files": 5,
       "agy_usage_cache_ttl_sec": 14400,
       "quota_warn_percent": 80.0,
@@ -574,8 +560,8 @@
     }
   },
   "capability_ledger": {
-    "last_online_refresh_at": "2026-12-09",
-    "local_bench_verified_at": "2026-12-09",
+    "last_online_refresh_at": "2026-12-10",
+    "local_bench_verified_at": "2026-12-10",
     "online_refresh_module": "fleet-evolve",
     "dispatch_online_lookup": false
   },
@@ -739,9 +725,18 @@
         "adapted_hook_events": [],
         "subagent_format": "cordis_plugin_bundle",
         "adapted_subagent_mechanisms": [
+          "subagent",
+          "subagent_fork",
+          "workflow",
           "cordis_plugin_bundle"
         ],
         "adapted_native_modes": [
+          "plan",
+          "goal",
+          "compact",
+          "subagent",
+          "workflow",
+          "ask_user",
           "plugin",
           "patch",
           "dump-config"

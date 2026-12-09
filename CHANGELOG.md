@@ -2,6 +2,18 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [6.0.1] - 2026-12-10
+
+- **四客户端命令与技能适配、DSH `0.2.2` 内置模式同步及跨端卡片更新**：
+  - 实测同步 DeepSeek Harness `0.2.2+` 内置的 `/goal`、`/compact`、`plan` 模式、`subagent`、`subagent_fork`、`workflow`、`ask_user` 提问卡与 `skills/` 目录发现能力，更新 `fleet_profile.json`、`rules/AGENTS.md` 与客户端能力基线。
+  - 为 `template/_shared/agents_spec.json` 及三客户端 9 张按端去重的 `peer-*` 子代理卡片补充 `--preset <review|clean|work|interactive>` 四档预设参数与 `.agents/subagent_receipts/` 回执核对说明。
+- **技术文档双侧语体规范升级、6 幅架构 SVG 重绘与完整流体力学课题示例**：
+  - 更新 `cae-writing` 技能及语体基准指南，将适用范围扩展至科研工程软件文档与架构框图，明确双侧语体边界（同时禁用自造概念包装黑话与俚俗口语），并按科学计算软件技术手册语体统一修订全仓四级说明文档。
+  - 重绘 `docs/assets/*.svg` 全部 6 幅架构与流程矢量图，清理旧版退役术语，将 `subagent-routing-decision.svg` 重绘为跨客户端任务分流与四档预设示意图并接入 `docs/workflow-guide.md`。
+  - 在 `docs/workflow-guide.md` 新增四客户端斜杠命令与技能对照表，以及涵盖二维可压缩 Euler 有限体积求解器课题基准声明、四客户端交互命令、跨端审查、最小 `coverage_spec.json` 覆盖校验、论文三阶段成稿校验与云盘交接的连贯实战示例。
+- **测试隔离修复、`core_sha256` 清单补齐与零引用遗留代码清理**：
+  - 修复 `tests/test_v60_peer_agent_offline.py` 与 `tests/test_v60_challenge_probes_offline.py` 中 14 处未指定隔离临时工作目录的调用，新增仓库根目录零回执残留回归断言；将 `LICENSE`、`NOTICE` 与 `.github/` 模板文件全部纳入 `fleet_state.py` 的 `core_sha256` 校验清单；移除 `hooks/` 下 15 个零引用遗留函数与 `fleet_profile.json` 中 18 个未引用配置键。
+
 ## [6.0.0] - 2026-12-09
 
 - **四端对称一等主控与 L0~L4 五层公理同构架构定型**：

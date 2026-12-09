@@ -363,9 +363,12 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "CHANGELOG.md",
         "CITATION.cff",
         "LEGAL.md",
+        "LICENSE",
+        "NOTICE",
         "SECURITY.md",
         "CONTRIBUTING.md",
         "CODE_OF_CONDUCT.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
         ".gitignore",
         ".gitattributes",
         "install.py",
@@ -387,7 +390,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "template/user-guard/skills/cae-axioms/SKILL.md",
     ]
     present_core_paths: List[str] = []
-    optional_root_configs = {".gitignore", ".gitattributes"}
+    optional_root_configs = {".gitignore", ".gitattributes", "LICENSE", "NOTICE", ".github/PULL_REQUEST_TEMPLATE.md"}
     for rel in core_paths:
         _reject_link(repo_root / rel)
         if rel in optional_root_configs and not (repo_root / rel).is_file():
@@ -409,6 +412,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         (repo_root / "docs", {".md"}),
         (repo_root / "docs" / "assets", {".svg", ".png"}),
         (repo_root / "template" / "_shared", {".json", ".md", ".py"}),
+        (repo_root / ".github" / "ISSUE_TEMPLATE", {".md", ".yml", ".yaml"}),
         (repo_root / ".github" / "workflows", {".yml", ".yaml"}),
         (repo_root / "tests", {".py"}),
     )

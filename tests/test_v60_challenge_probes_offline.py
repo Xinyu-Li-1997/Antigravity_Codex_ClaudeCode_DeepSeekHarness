@@ -146,20 +146,22 @@ class TestPeerAgentChallengeProbes(unittest.TestCase):
             ("invalid_nan", False, "非数字串降级为 0 允许执行"),
             ("", False, "空字符串允许执行"),
         ]
-        for val, expect_blocked, desc in test_cases:
-            with mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": val}):
-                with mock.patch("subprocess.Popen") as mock_popen:
-                    exit_code, receipt = self.mod.run_peer_agent(
-                        target="agy",
-                        prompt="Test depth probe",
-                        dry_run=True,
-                    )
-                    if expect_blocked:
-                        self.assertEqual(exit_code, 2, f"{desc}: 退出码应为 2，实得 {exit_code}")
-                        self.assertIn("阻断", receipt.get("summary", ""), desc)
-                        mock_popen.assert_not_called()
-                    else:
-                        self.assertEqual(exit_code, 0, f"{desc}: 退出码应为 0，实得 {exit_code}")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for val, expect_blocked, desc in test_cases:
+                with mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": val}):
+                    with mock.patch("subprocess.Popen") as mock_popen:
+                        exit_code, receipt = self.mod.run_peer_agent(
+                            target="agy",
+                            prompt="Test depth probe",
+                            cwd=tmpdir,
+                            dry_run=True,
+                        )
+                        if expect_blocked:
+                            self.assertEqual(exit_code, 2, f"{desc}: 退出码应为 2，实得 {exit_code}")
+                            self.assertIn("阻断", receipt.get("summary", ""), desc)
+                            mock_popen.assert_not_called()
+                        else:
+                            self.assertEqual(exit_code, 0, f"{desc}: 退出码应为 0，实得 {exit_code}")
 
     def test_atomic_receipt_size_budget_truncation(self):
         """测试极大载荷 (超 2048 字节) 完工回执严格截断至 <= 2048 字节。"""

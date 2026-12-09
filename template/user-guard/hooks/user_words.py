@@ -268,27 +268,9 @@ def clean_user_content(content: Any) -> str:
     return text
 
 
-def markdown_unquoted_lines(text: str) -> List[str]:
-    """提取未被引用块包裹的 markdown 行。"""
-    lines = []
-    for line in text.splitlines():
-        s = line.strip()
-        if not s.startswith(">"):
-            lines.append(line)
-    return lines
-
-
 def has_goal_cancel_marker(text: str) -> bool:
     """检查是否包含 /goal 取消标记。"""
     return bool(_GOAL_CANCEL_RE.search(text))
-
-
-def agy_goal_command(text: str) -> Optional[bool]:
-    """解析 Antigravity /goal 指令。"""
-    s = text.strip()
-    if s.startswith("/goal") or s.startswith("/cancel-goal"):
-        return not has_goal_cancel_marker(text)
-    return None
 
 
 def collapse_historical_cards(text: str) -> str:
@@ -308,16 +290,6 @@ def extract_assistant_reply_outline(text: str, max_chars: int = 90) -> str:
     if not first_line:
         first_line = cleaned[:max_chars]
     return first_line[:max_chars].replace("\n", " ")
-
-
-def summarize_subagent_return(text: str, cap: int = 1200, head_ratio: float = 0.5) -> str:
-    """对子代理返回超长内容进行两端截断摘要。"""
-    s = text.strip()
-    if len(s) <= cap:
-        return s
-    head_len = int(cap * head_ratio)
-    tail_len = cap - head_len - 30
-    return f"{s[:head_len]}\n... [中略 {len(s) - head_len - tail_len} 字符] ...\n{s[-tail_len:]}"
 
 
 MAX_PROJECT_ANCHORS_BYTES = 2048
@@ -450,16 +422,6 @@ def format_user_words_markdown(records: List[Dict[str, Any]]) -> str:
         header = f"#### 轮次 {i}" + (f" ({ts})" if ts else "")
         blocks.append(f"{header}\n{text}")
     return "\n\n".join(blocks)
-
-
-def save_user_words_markdown(target_path: Path, records: List[Dict[str, Any]]) -> None:
-    """持久化保存历轮用户对话记录至 Markdown 文件。"""
-    try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        content = format_user_words_markdown(records)
-        target_path.write_text(content, encoding="utf-8")
-    except OSError:
-        pass
 
 
 def extract_codex_sqlite_user_words(db_path: Path, session_id: str = "") -> List[Dict[str, Any]]:
@@ -620,44 +582,6 @@ def claude_hook_session(payload: Dict[str, Any], state_dir: Optional[Path] = Non
     tp = str(payload.get("transcript_path") or "")
     is_headless = os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0")
     return (sid, tp, False, is_headless)
-
-
-# 兼容垫片函数（防止旧版本单测调用异常）
-def find_session_pending_tickets(session_id: str, state_dir: Path) -> List[Dict[str, Any]]:
-    return []
-
-
-def find_session_pending_ticket(session_id: str, state_dir: Path) -> Optional[Dict[str, Any]]:
-    return None
-
-
-def find_session_approved_tickets(session_id: str, state_dir: Path) -> List[Dict[str, Any]]:
-    return []
-
-
-def load_unreported_heavy_completions(session_id: str, state_dir: Path) -> List[Dict[str, Any]]:
-    return []
-
-
-def mark_heavy_completions_reported(session_id: str, state_dir: Path, reported: Sequence[Any]) -> None:
-    pass
-
-
-def render_pending_workflow_block(ticket: Optional[Dict[str, Any]]) -> str:
-    return ""
-
-
-def _read_state_json(ptr: Path) -> Dict[str, Any]:
-    if ptr.is_file():
-        try:
-            return json.loads(ptr.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {}
-
-
-def _load_truncated_contents_map(path: Path) -> Dict[str, Any]:
-    return {}
 
 
 def decode_jsonl_line(raw: str) -> str:

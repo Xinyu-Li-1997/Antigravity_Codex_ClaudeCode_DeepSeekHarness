@@ -129,14 +129,6 @@ _CLAUDE_SESSION_CACHE: "OrderedDict[Tuple[Any, ...], Tuple[bool, str]]" = Ordere
 _AGY_SESSION_CACHE: "OrderedDict[Tuple[Any, ...], SessionVerificationResult]" = OrderedDict()
 
 
-def clear_transcript_cache() -> None:
-    """清空进程内轨迹读取与会话核验缓存。"""
-    _TAIL_WINDOW_CACHE.clear()
-    _HEAD_TAIL_CACHE.clear()
-    _CLAUDE_SESSION_CACHE.clear()
-    _AGY_SESSION_CACHE.clear()
-
-
 def _cache_get(cache: "OrderedDict[Tuple[Any, ...], Any]", key: Tuple[Any, ...]) -> Any:
     if key in cache:
         cache.move_to_end(key)
@@ -179,10 +171,6 @@ def fstat_snapshot(fd: int) -> FileSnapshot:
 def stat_signature_list(path: Path) -> List[int]:
     snap = stat_snapshot(path)
     return snap.as_list() if snap is not None else []
-
-
-def snapshots_equal(a: Optional[FileSnapshot], b: Optional[FileSnapshot]) -> bool:
-    return a is not None and b is not None and a == b
 
 
 def normalize_text_content(

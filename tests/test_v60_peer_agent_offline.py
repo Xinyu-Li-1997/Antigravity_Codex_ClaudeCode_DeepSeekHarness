@@ -102,12 +102,17 @@ class TestV60PeerAgentCommandLineAssembly(unittest.TestCase):
         buf_out = io.StringIO()
         buf_err = io.StringIO()
 
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen), \
-             mock.patch('sys.stdin', buf_in), \
-             mock.patch('sys.stdout', buf_out), \
-             mock.patch('sys.stderr', buf_err):
+        with contextlib.ExitStack() as stack:
+            run_argv = list(argv)
+            if '--cwd' not in run_argv:
+                tmp_cwd = stack.enter_context(tempfile.TemporaryDirectory())
+                run_argv.extend(['--cwd', tmp_cwd])
+            stack.enter_context(mock.patch('subprocess.Popen', side_effect=_fake_popen))
+            stack.enter_context(mock.patch('sys.stdin', buf_in))
+            stack.enter_context(mock.patch('sys.stdout', buf_out))
+            stack.enter_context(mock.patch('sys.stderr', buf_err))
             try:
-                ret = self.mod.main(argv)
+                ret = self.mod.main(run_argv)
             except SystemExit as exc:
                 ret = exc.code
 
@@ -280,10 +285,10 @@ class TestV60PeerAgentLoginPreservation(unittest.TestCase):
             captured_popen.append((cmd, kwargs, proc))
             return proc
 
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
+        with tempfile.TemporaryDirectory() as tmp_cwd, mock.patch('subprocess.Popen', side_effect=_fake_popen):
             for target in ['agy', 'codex', 'claude', 'dsh']:
                 captured_popen.clear()
-                argv = ['--target', target, '--prompt', 'Health check probe']
+                argv = ['--target', target, '--prompt', 'Health check probe', '--cwd', tmp_cwd]
                 try:
                     self.mod.main(argv)
                 except SystemExit:
@@ -320,13 +325,13 @@ class TestV60PeerAgentStdinEofBehavior(unittest.TestCase):
             return proc
 
         prompt_content = "Verify divergence-free condition: div(u) = 0."
-        argv = ['--target', 'agy', '--prompt', prompt_content]
-
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
-            try:
-                self.mod.main(argv)
-            except SystemExit:
-                pass
+        with tempfile.TemporaryDirectory() as tmp_cwd:
+            argv = ['--target', 'agy', '--prompt', prompt_content, '--cwd', tmp_cwd]
+            with mock.patch('subprocess.Popen', side_effect=_fake_popen):
+                try:
+                    self.mod.main(argv)
+                except SystemExit:
+                    pass
 
         self.assertTrue(len(captured_popen) > 0)
         _, kwargs, proc = captured_popen[0]
@@ -349,14 +354,14 @@ class TestV60PeerAgentStdinEofBehavior(unittest.TestCase):
             return proc
 
         stdin_stream_content = "Pipeline prompt from standard input stream."
-        argv = ['--target', 'codex']
-
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen), \
-             mock.patch('sys.stdin', io.StringIO(stdin_stream_content)):
-            try:
-                self.mod.main(argv)
-            except SystemExit:
-                pass
+        with tempfile.TemporaryDirectory() as tmp_cwd:
+            argv = ['--target', 'codex', '--cwd', tmp_cwd]
+            with mock.patch('subprocess.Popen', side_effect=_fake_popen), \
+                 mock.patch('sys.stdin', io.StringIO(stdin_stream_content)):
+                try:
+                    self.mod.main(argv)
+                except SystemExit:
+                    pass
 
         self.assertTrue(len(captured_popen) > 0)
         _, kwargs, proc = captured_popen[0]
@@ -462,11 +467,12 @@ class TestV60PeerAgentProcessTreeTermination(unittest.TestCase):
                 proc.wait = mock.MagicMock(side_effect=KeyboardInterrupt)
                 return proc
 
-            with mock.patch('sys.platform', 'win32'), \
+            with tempfile.TemporaryDirectory() as tmp_cwd, \
+                 mock.patch('sys.platform', 'win32'), \
                  mock.patch('subprocess.Popen', side_effect=_fake_popen), \
                  mock.patch('subprocess.run', side_effect=_fake_run):
                 try:
-                    self.mod.main(['--target', 'agy', '--prompt', 'Interrupt test'])
+                    self.mod.main(['--target', 'agy', '--prompt', 'Interrupt test', '--cwd', tmp_cwd])
                 except (KeyboardInterrupt, SystemExit):
                     pass
 
@@ -506,8 +512,8 @@ class TestV60PeerAgentRealMachineProtocolHardening(unittest.TestCase):
             captured_popen.append((cmd, kwargs, proc))
             return proc
 
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
-            self.mod.main(['--target', 'agy', '--effort', 'xhigh', '--prompt', 'Line 1\nLine 2'])
+        with tempfile.TemporaryDirectory() as tmp_cwd, mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'agy', '--effort', 'xhigh', '--prompt', 'Line 1\nLine 2', '--cwd', tmp_cwd])
 
         cmd, _, proc = captured_popen[0]
         self.assertIn('--effort', cmd)
@@ -531,8 +537,8 @@ class TestV60PeerAgentRealMachineProtocolHardening(unittest.TestCase):
             self.assertEqual(cmd[-1], '-', "dsh 无头模式末尾应附加 '-' 以从 stdin 读取任务")
             return MockProcess(cmd, **kwargs)
 
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
-            self.mod.main(['--target', 'dsh', '--model', 'deepseek-v4', '--effort', 'high', '--prompt', 'Check CFL'])
+        with tempfile.TemporaryDirectory() as tmp_cwd, mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'dsh', '--model', 'deepseek-v4', '--effort', 'high', '--prompt', 'Check CFL', '--cwd', tmp_cwd])
 
         self.assertEqual(patch_existed_during_popen, [True], "Popen 启动时临时 --patch 文件必须真实存在")
         self.assertFalse(os.path.exists(captured_patch_paths[0]), "执行结束后临时 --patch 文件必须清理干净")
@@ -546,8 +552,8 @@ class TestV60PeerAgentRealMachineProtocolHardening(unittest.TestCase):
             captured_popen.append((cmd, kwargs, proc))
             return proc
 
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
-            self.mod.main(['--target', 'agy', '--headed', '--prompt', 'Interactive check'])
+        with tempfile.TemporaryDirectory() as tmp_cwd, mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'agy', '--headed', '--prompt', 'Interactive check', '--cwd', tmp_cwd])
 
         cmd, kwargs, proc = captured_popen[0]
         self.assertIn('-i', cmd)
@@ -740,8 +746,8 @@ class TestV60PeerAgentPresetHandling(unittest.TestCase):
             captured_popen.append((cmd, kwargs, proc))
             return proc
 
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
-            self.mod.main(['--target', 'agy', '--preset', 'clean', '--prompt', 'Pure review'])
+        with tempfile.TemporaryDirectory() as tmp_cwd, mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'agy', '--preset', 'clean', '--prompt', 'Pure review', '--cwd', tmp_cwd])
 
         cmd, _, _ = captured_popen[0]
         self.assertIn('--disable-slash-commands', cmd)
@@ -756,8 +762,8 @@ class TestV60PeerAgentPresetHandling(unittest.TestCase):
             captured_popen.append((cmd, kwargs, proc))
             return proc
 
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen):
-            self.mod.main(['--target', 'codex', '--preset', 'work', '--prompt', 'Write implementation'])
+        with tempfile.TemporaryDirectory() as tmp_cwd, mock.patch('subprocess.Popen', side_effect=_fake_popen):
+            self.mod.main(['--target', 'codex', '--preset', 'work', '--prompt', 'Write implementation', '--cwd', tmp_cwd])
 
         cmd, _, _ = captured_popen[0]
         self.assertIn('-s', cmd)
@@ -779,10 +785,11 @@ class TestV60PeerAgentRecursionDepthBlocking(unittest.TestCase):
             captured_popen.append((cmd, kwargs, proc))
             return proc
 
-        with mock.patch('subprocess.Popen', side_effect=_fake_popen), \
+        with tempfile.TemporaryDirectory() as tmp_cwd, \
+             mock.patch('subprocess.Popen', side_effect=_fake_popen), \
              mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("UGUARD_PEER_DEPTH", None)
-            self.mod.main(['--target', 'agy', '--prompt', 'Test depth injection'])
+            self.mod.main(['--target', 'agy', '--prompt', 'Test depth injection', '--cwd', tmp_cwd])
 
         _, kwargs, _ = captured_popen[0]
         env = kwargs.get('env', {})
@@ -790,14 +797,22 @@ class TestV60PeerAgentRecursionDepthBlocking(unittest.TestCase):
 
     def test_depth_blocking_when_already_nested(self):
         """若父进程环境变量中已存在 UGUARD_PEER_DEPTH >= 1，立即阻断并退出返回码 2。"""
-        with mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "1"}):
+        with tempfile.TemporaryDirectory() as tmp_cwd, mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "1"}):
             ret, receipt = self.mod.run_peer_agent(
                 target="agy",
                 prompt="Nested invocation attempt",
+                cwd=tmp_cwd,
             )
             self.assertEqual(ret, 2, "二次嵌套调用必须返回退出码 2")
             self.assertEqual(receipt.get("exit_code"), 2)
             self.assertIn("阻断跨端嵌套调用", receipt.get("summary", ""))
+
+    def test_zero_receipt_leak_to_repo_root(self):
+        """核验离线单测套件全程使用隔离临时目录，不向仓库根目录污染 subagent_receipts。"""
+        repo_root = Path(__file__).resolve().parent.parent
+        for rel in ("subagent_receipts", ".agents/subagent_receipts"):
+            leaked = repo_root / rel
+            self.assertFalse(leaked.exists(), f"仓库根目录不应存在单测泄漏的回执目录: {leaked}")
 
 
 if __name__ == '__main__':
