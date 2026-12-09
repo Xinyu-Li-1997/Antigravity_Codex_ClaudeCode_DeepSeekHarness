@@ -228,17 +228,6 @@ def dispatch_hook_event(
         if handoff.get("continue") is False:
             return handoff
         if os.environ.get("CAE_HARNESS_DEPTH", "").strip() in ("", "0"):
-            if client == "codex":
-                try:
-                    from _lib.action_grants import parse_grants, record_prompt_grants
-
-                    grants = parse_grants(payload.get("prompt"))
-                    if grants:
-                        _, trace, _, _ = user_words.codex_hook_session(payload, interactive_only=True)
-                        if trace is not None:
-                            record_prompt_grants(state_dir, payload, grants, trace, time.time())
-                except (ImportError, OSError, ValueError, RuntimeError, OverflowError):
-                    handoff = {**handoff, "systemMessage": "会话授权状态未能更新，请核对本端安装和状态目录。"}
             try:
                 import session_context_loader  # noqa: E402
 

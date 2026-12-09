@@ -40,7 +40,10 @@ def _load_script_module(name: str, path: Path):
 COVERAGE_GATE = _load_script_module('coverage_gate_v50_test', SCRIPTS_DIR / 'coverage_gate.py')
 RELEASE_GATE = _load_script_module('release_gate_v50_test', SCRIPTS_DIR / 'release_gate.py')
 CAE_HARNESS = _load_script_module('cae_harness_v50_test', SCRIPTS_DIR / 'cae_harness.py')
-from _harness import dispatch as DISPATCH  # noqa: E402
+try:
+    from _harness import dispatch as DISPATCH  # noqa: E402
+except ImportError:
+    DISPATCH = None
 
 
 def _make_png_bytes(width: int = 8, height: int = 8, *, blank: bool = False) -> bytes:

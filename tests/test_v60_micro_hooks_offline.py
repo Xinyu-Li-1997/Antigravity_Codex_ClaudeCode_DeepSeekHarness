@@ -1,0 +1,477 @@
+# Copyright 2026 Xinyu Li (Xinyu-Li-1997)
+# SPDX-License-Identifier: Apache-2.0
+"""V6.0.0 里程碑 3 离线验收测试：钩子微内核化、三源压缩回看与 Stop 漏弹卡拦截。
+
+100% 纯离线执行，零外部 API 计费请求，全面覆盖：
+1. status_guard.py：
+   - 显式读写禁区 (deny_read_paths / deny_write_paths) 硬拦截与自锁防护；
+   - 跨机 UNC 网络共享硬拦截与 \\r\\n、\\t 转义字面量豁免 (笔记本 commit 8e3a1e5)；
+   - 破坏性清盘/格式化命令 (rm -rf /, rmdir /s /q C:\\, Format-Volume) 硬阻断；
+   - 未确认的 git push / git tag 与裸跑交互式分页器 (缺少 --no-pager) 拦截；
+   - Codex 原生子线程 (无 USER_INPUT) 及 peer_agent.py 顺畅放行（零 ticket / 零账单）。
+2. 三源压缩回看 (session_context_loader.py / user_words.py)：
+   - SessionStart(compact/resume) 与 PostCompact 紧凑注入三大板块：
+     * 用户对话历史 (历轮原话)
+     * 主会话决策与课题锚点 (.cae/project_anchors.md)
+     * 子代理执行摘要 (subagent_receipts/*.json)
+   - 字符预算刚性约束 (总计 <= 8,000 字符)；
+   - 损坏 / 异常 JSON 回执的容错降级能力。
+3. reply_repeat_guard.py 与 Stop 门禁：
+   - 空正文追回 (纯思考无可见文本拦截)；
+   - 漏弹卡兜底：助手回复末尾 <= 300 字符包含选择题决策提问却未调用提问卡片工具时，拦截 Stop；
+   - 单次记忆防死循环：同一输入轮次最多拦截 1 次；
+   - 合法回复 (无决策索要或已调用提问卡片工具) 正常放行。
+4. 钩子文件尺寸约束：
+   - template/user-guard/hooks/ 下 5 大核心钩子文件均 <= 45 KB (46,080 字节)。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOKS_DIR = ROOT / 'template' / 'user-guard' / 'hooks'
+if str(HOOKS_DIR) not in sys.path:
+    sys.path.insert(0, str(HOOKS_DIR))
+
+
+def _load_hook_module(name: str):
+    file_path = HOOKS_DIR / f"{name}.py"
+    if not file_path.is_file():
+        raise unittest.SkipTest(f"钩子文件未找到: {file_path}")
+    spec = importlib.util.spec_from_file_location(name, file_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载模块 spec: {file_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. status_guard 微内核拦截验收
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestV60StatusGuardMicrokernel(unittest.TestCase):
+    """测试 status_guard.py 微内核的禁区保护、UNC 过滤、破坏性命令与放行契约。"""
+
+    def setUp(self):
+        self.mod = _load_hook_module("status_guard")
+
+    def test_deny_paths_blocking(self):
+        """核验 deny_read_paths 与 deny_write_paths 的硬拦截规则与纯读取放行逻辑。"""
+        with tempfile.TemporaryDirectory() as tmp_base:
+            base_dir = Path(tmp_base)
+            state_dir = base_dir / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            work_dir = base_dir / "workspace"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            session_id = "test-session-deny-001"
+
+            # 禁区目录置于工作区之外 (避免触发 self_lock)
+            secret_dir = base_dir / "confidential"
+            secret_dir.mkdir(parents=True, exist_ok=True)
+            secret_file = secret_dir / "api_key.pem"
+            secret_file.write_text("SECRET", encoding="utf-8")
+
+            config_dir = base_dir / "protected_cfg"
+            config_dir.mkdir(parents=True, exist_ok=True)
+            config_file = config_dir / "runtime.json"
+            config_file.write_text("{}", encoding="utf-8")
+
+            # 配置禁区
+            deny_cfg = {
+                "deny_read_paths": [str(secret_dir)],
+                "deny_write_paths": [str(config_dir)],
+            }
+            (state_dir / f"{session_id}_deny_paths.json").write_text(json.dumps(deny_cfg), encoding="utf-8")
+
+            # 1. 访问 deny_read_paths (读与写均应被拒)
+            read_secret_res = self.mod.evaluate_tool_invocation(
+                "read_file",
+                {"Path": str(secret_file)},
+                cwd=str(work_dir),
+                session_id=session_id,
+                state_dir=state_dir,
+            )
+            self.assertEqual(read_secret_res.get("decision"), "deny")
+            self.assertIn("只读禁区", read_secret_res.get("reason", ""))
+
+            # 2. 写入 deny_write_paths (写应被拒)
+            write_cfg_res = self.mod.evaluate_tool_invocation(
+                "write_file",
+                {"Path": str(config_file), "Content": "{}"},
+                cwd=str(work_dir),
+                session_id=session_id,
+                state_dir=state_dir,
+            )
+            self.assertEqual(write_cfg_res.get("decision"), "deny")
+            self.assertIn("写禁区", write_cfg_res.get("reason", ""))
+
+            # 3. 读取 deny_write_paths (纯读取放行)
+            read_cfg_res = self.mod.evaluate_tool_invocation(
+                "read_file",
+                {"Path": str(config_file)},
+                cwd=str(work_dir),
+                session_id=session_id,
+                state_dir=state_dir,
+            )
+            self.assertEqual(read_cfg_res.get("decision"), "allow")
+
+            # 4. 正常非禁区文件写入放行
+            normal_file = work_dir / "normal.txt"
+            normal_res = self.mod.evaluate_tool_invocation(
+                "write_file",
+                {"Path": str(normal_file), "Content": "ok"},
+                cwd=str(work_dir),
+                session_id=session_id,
+                state_dir=state_dir,
+            )
+            self.assertEqual(normal_res.get("decision"), "allow")
+
+    def test_unc_path_blocking_and_escape_tolerance(self):
+        """核验 UNC 检测：真实跨机 UNC 硬拦截；\\r\\n、\\t 转义字面量豁免 (commit 8e3a1e5)。"""
+        # 1. 真实远程 UNC 路径拦截 (Antigravity 下为 force_ask 阻断直接运行，非 AGY 为 deny)
+        real_unc_args = {"CommandLine": "copy \\\\192.168.1.100\\share\\data.bin ."}
+        res_real = self.mod.evaluate_tool_invocation("run_command", real_unc_args)
+        self.assertIn(res_real.get("decision"), ("deny", "force_ask"))
+        self.assertIn("UNC", res_real.get("reason", ""))
+
+        real_unc_posix = {"CommandLine": "dir //fileserver/data/file.txt"}
+        res_posix = self.mod.evaluate_tool_invocation("run_command", real_unc_posix)
+        self.assertIn(res_posix.get("decision"), ("deny", "force_ask"))
+
+        # 2. 转义字面量豁免（代码中的 b'\\r\\n\\\\host\\share' 不应被误判为 UNC）
+        escaped_literal_args = {
+            "CommandLine": 'python -c "content = b\'\\r\\n\\\\host\\share\'"'
+        }
+        res_escaped = self.mod.evaluate_tool_invocation("run_command", escaped_literal_args)
+        self.assertNotEqual(res_escaped.get("decision"), "deny", "转义字面量 \\r\\n\\\\ 不应误触发 UNC 拦截！")
+
+        # 3. 本地与 WSL 路径放行
+        local_unc_args = {"CommandLine": "dir \\\\localhost\\c$\\temp"}
+        self.assertEqual(self.mod.evaluate_tool_invocation("run_command", local_unc_args).get("decision"), "allow")
+
+        wsl_unc_args = {"CommandLine": "dir \\\\wsl.localhost\\Ubuntu\\home"}
+        self.assertEqual(self.mod.evaluate_tool_invocation("run_command", wsl_unc_args).get("decision"), "allow")
+
+    def test_catastrophic_commands_blocked(self):
+        """核验清盘、清格式化灾难性命令硬拦截。"""
+        dangerous_cmds = [
+            "rmdir /s /q C:\\",
+            "rd -s -q c:\\",
+            "Format-Volume -DriveLetter C",
+            "format c:",
+            "rm -rf /",
+            "rm -rf /*",
+            "drop database production",
+        ]
+        for cmd in dangerous_cmds:
+            with self.subTest(cmd=cmd):
+                res = self.mod.evaluate_tool_invocation("run_command", {"CommandLine": cmd})
+                self.assertEqual(res.get("decision"), "deny", f"命令未被拦截: {cmd}")
+                self.assertIn("清盘", res.get("reason", ""))
+
+        # 本地相对目录删除正常放行
+        safe_rm = self.mod.evaluate_tool_invocation("run_command", {"CommandLine": "rm -rf ./build"})
+        self.assertEqual(safe_rm.get("decision"), "allow")
+
+    def test_git_push_tag_and_bare_pager_blocked(self):
+        """核验 git push/tag 拦截需人机确认，以及伪终端裸跑缺少 --no-pager 拦截。"""
+        # git push / git tag -> force_ask
+        push_res = self.mod.evaluate_tool_invocation("run_command", {"CommandLine": "git push origin main"})
+        self.assertIn(push_res.get("decision"), ("force_ask", "ask"))
+
+        tag_res = self.mod.evaluate_tool_invocation("run_command", {"CommandLine": "git tag V6.0.0"})
+        self.assertIn(tag_res.get("decision"), ("force_ask", "ask"))
+
+        # git diff 缺少 --no-pager -> deny
+        diff_res = self.mod.evaluate_tool_invocation("run_command", {"CommandLine": "git diff HEAD~1"})
+        self.assertEqual(diff_res.get("decision"), "deny")
+        self.assertIn("--no-pager", diff_res.get("reason", ""))
+
+        # 带 --no-pager 放行
+        diff_safe = self.mod.evaluate_tool_invocation("run_command", {"CommandLine": "git --no-pager diff HEAD~1"})
+        self.assertEqual(diff_safe.get("decision"), "allow")
+
+        # 前置 GIT_PAGER=cat 放行
+        diff_pager_cat = self.mod.evaluate_tool_invocation("run_command", {"CommandLine": "GIT_PAGER=cat git diff"})
+        self.assertEqual(diff_pager_cat.get("decision"), "allow")
+
+    def test_codex_subthreads_and_peer_agent_bypass(self):
+        """核验 Codex 原生子线程 (无 USER_INPUT) 及 peer_agent 调用顺畅放行，无 ticket / bill 阻碍。"""
+        # 1. 废除的 ack-bill 命令拦截
+        ack_res = self.mod.evaluate_tool_invocation("run_command", {"CommandLine": "cae_harness ack-bill --ticket 123"})
+        self.assertEqual(ack_res.get("decision"), "deny")
+        self.assertIn("已废除", ack_res.get("reason", ""))
+
+        # 2. peer_agent.py 调用放行
+        peer_res = self.mod.evaluate_tool_invocation(
+            "run_command",
+            {"CommandLine": "python -B peer_agent.py --target codex --prompt 'test' --dry-run"},
+        )
+        self.assertEqual(peer_res.get("decision"), "allow")
+
+        # 3. Claude/Codex 挂载入口 handle_claude_pre_tool_use 行为
+        with tempfile.TemporaryDirectory() as tmp_state, tempfile.TemporaryDirectory() as tmp_logs:
+            payload = {
+                "_client": "codex",
+                "tool_name": "Bash",
+                "tool_input": {"command": "git --no-pager status"},
+            }
+            claude_res = self.mod.handle_claude_pre_tool_use(payload, Path(tmp_state), Path(tmp_logs))
+            hso = claude_res.get("hookSpecificOutput") or {}
+            self.assertEqual(hso.get("permissionDecision"), "allow")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2. 三源压缩回看 (session_context_loader)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestV60CompactionThreeSourceRecall(unittest.TestCase):
+    """测试压缩记忆恢复时的三源信息注入、8,000 字符预算及回执容错。"""
+
+    def setUp(self):
+        self.mod = _load_hook_module("session_context_loader")
+
+    def test_compaction_recall_headers_and_budget(self):
+        """核验压缩恢复事件注入三大标题板块且总字符数 <= 8,000。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            work_dir = Path(tmp_dir)
+
+            # 1. 创建课题三行锚点
+            cae_dir = work_dir / ".cae"
+            cae_dir.mkdir(parents=True, exist_ok=True)
+            anchor_file = cae_dir / "project_anchors.md"
+            anchor_file.write_text(
+                "## 核心数学总纲\nNavier-Stokes 有限体积守恒型离散。\n"
+                "## 已否决路线\n非守恒形式插值。\n"
+                "## 现役数据批次\nbatch_20261209_01\n",
+                encoding="utf-8"
+            )
+
+            # 2. 创建工兵回执
+            receipts_dir = work_dir / "subagent_receipts"
+            receipts_dir.mkdir(parents=True, exist_ok=True)
+            receipt_data = {
+                "schema_version": 1,
+                "receipt_id": "rcpt_20261209_073000_agy_01",
+                "timestamp": "2026-12-09T07:30:00Z",
+                "target": "antigravity",
+                "exit_code": 0,
+                "summary": "边界相容性审查完成，确认无漏轴。",
+            }
+            (receipts_dir / "20261209_073000_agy_01.json").write_text(
+                json.dumps(receipt_data, ensure_ascii=False), encoding="utf-8"
+            )
+
+            # 3. 构造 SessionStart 压缩触发事件
+            payload = {
+                "source": "compact",
+                "session_id": "session-compact-test",
+                "cwd": str(work_dir),
+            }
+
+            # 执行上下文提取
+            if hasattr(self.mod, "build_compaction_context"):
+                context_text = self.mod.build_compaction_context(work_dir, payload)
+            elif hasattr(self.mod, "handle_session_start"):
+                res = self.mod.handle_session_start(payload)
+                context_text = str((res.get("hookSpecificOutput") or {}).get("additionalContext") or res.get("systemMessage") or "")
+            else:
+                res = self.mod.handle_context_check(payload, event_name="SessionStart")
+                context_text = str((res.get("hookSpecificOutput") or {}).get("additionalContext") or res.get("systemMessage") or "")
+
+            self.assertTrue(len(context_text) > 0, "未生成压缩记忆注入内容")
+            # 刚性字符预算
+            self.assertLessEqual(len(context_text), 8000, f"压缩记忆恢复超出 8,000 字符上限: {len(context_text)}")
+
+            # 三源标题校验
+            self.assertTrue(
+                "用户对话历史" in context_text or "用户原话" in context_text,
+                "缺少用户对话历史板块"
+            )
+            self.assertTrue(
+                "主会话决策与课题锚点" in context_text or "project_anchors" in context_text,
+                "缺少主会话决策与课题锚点板块"
+            )
+            self.assertTrue(
+                "子代理执行摘要" in context_text or "subagent_receipts" in context_text or "边界相容性" in context_text,
+                "缺少子代理执行摘要板块"
+            )
+
+    def test_subagent_receipts_corrupted_json_fault_tolerance(self):
+        """核验 subagent_receipts/ 目录下存在损坏 JSON 或非 JSON 文件时安全容错，不抛出异常。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            work_dir = Path(tmp_dir)
+            receipts_dir = work_dir / "subagent_receipts"
+            receipts_dir.mkdir(parents=True, exist_ok=True)
+
+            # 写入一个损坏的 JSON
+            (receipts_dir / "broken.json").write_text("{invalid json content, missing quote", encoding="utf-8")
+            # 写入一个空文件
+            (receipts_dir / "empty.json").write_text("", encoding="utf-8")
+            # 写入一个非 JSON 文本
+            (receipts_dir / "notes.txt").write_text("random plain text", encoding="utf-8")
+            # 写入一个有效回执
+            valid_receipt = {
+                "schema_version": 1,
+                "receipt_id": "rcpt_valid_01",
+                "timestamp": "2026-12-09T07:35:00Z",
+                "target": "codex",
+                "exit_code": 0,
+                "summary": "有效工兵回执摘要内容",
+            }
+            (receipts_dir / "valid.json").write_text(json.dumps(valid_receipt, ensure_ascii=False), encoding="utf-8")
+
+            if hasattr(self.mod, "_collect_subagent_receipt_summaries"):
+                summaries = self.mod._collect_subagent_receipt_summaries(work_dir)
+                self.assertIsInstance(summaries, list)
+                joined = "\n".join(summaries)
+                self.assertIn("有效工兵回执摘要内容", joined)
+            else:
+                payload = {"source": "compact", "session_id": "session-fault-tol", "cwd": str(work_dir)}
+                res = self.mod.handle_context_check(payload, event_name="SessionStart")
+                self.assertIsNotNone(res)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3. reply_repeat_guard 与 Stop 门禁
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestV60ReplyRepeatGuardAndStopHook(unittest.TestCase):
+    """测试 Stop 门禁的纯空正文追回、漏弹卡拦截（末尾 <= 300 字符）与单次记忆防死循环。"""
+
+    def setUp(self):
+        self.mod = _load_hook_module("reply_repeat_guard")
+
+    def test_empty_response_blocks_stop(self):
+        """核验助手仅有思考、无可见正文输出时，拦截 Stop 提示补充内容。"""
+        payload = {
+            "conversationId": "test-empty-resp-001",
+            "terminationReason": "model_stop",
+            "latestAssistantText": "",  # 空正文
+            "thought": "Thinking deeply about Navier-Stokes...",
+        }
+        res = self.mod.handle_stop_repeat_guard(payload)
+        # 应拦截或返回 block
+        decision = res.get("decision")
+        self.assertIn(decision, ("block", "deny"))
+        msg = str(res.get("systemMessage") or res.get("reason") or "")
+        self.assertTrue("空" in msg or "思考" in msg or "正文" in msg or "内容" in msg)
+
+    def test_choice_elicitation_without_tool_blocks_stop(self):
+        """核验尾段 300 字符内出现明确选择题决策特征但未调提问卡片工具时，拦截 Stop。"""
+        with tempfile.TemporaryDirectory() as tmp_state:
+            state_dir = Path(tmp_state)
+            turn_state_file = state_dir / "turn_state.json"
+
+            trailing_text = "经过上述推导，当前存在两套边界离散方案。\n请确认以下选项：\n1. 采用二阶迎风格式\n2. 采用中心差分加人工粘性\n请拍板选择："
+            payload = {
+                "conversationId": "test-missing-card-001",
+                "terminationReason": "model_stop",
+                "latestAssistantText": "前面两千字的分析论述..." + trailing_text,
+                "calledToolsInTurn": ["run_command"],  # 未调用 ask_question / AskUserQuestion
+                "stateDir": str(state_dir),
+            }
+
+            res = self.mod.handle_stop_repeat_guard(payload)
+            self.assertEqual(res.get("decision"), "block")
+            msg = str(res.get("systemMessage") or res.get("reason") or "")
+            self.assertTrue("提问" in msg or "卡片" in msg or "ask_question" in msg or "选项" in msg)
+
+    def test_choice_elicitation_single_shot_anti_loop(self):
+        """核验漏弹卡拦截在同一回合最多触发 1 次，再次触发时必须放行以彻底防止死循环。"""
+        with tempfile.TemporaryDirectory() as tmp_state:
+            state_dir = Path(tmp_state)
+            trailing_text = "请确认以下选项：\n1. 方案 A\n2. 方案 B"
+            payload = {
+                "conversationId": "test-anti-loop-001",
+                "turnId": "turn_12345",
+                "terminationReason": "model_stop",
+                "latestAssistantText": trailing_text,
+                "calledToolsInTurn": [],
+                "stateDir": str(state_dir),
+            }
+
+            # 第 1 次：拦截并提示
+            res1 = self.mod.handle_stop_repeat_guard(payload)
+            self.assertEqual(res1.get("decision"), "block")
+
+            # 第 2 次（同一输入轮次或模型再次触发 Stop）：防死循环放行
+            res2 = self.mod.handle_stop_repeat_guard(payload)
+            self.assertEqual(res2.get("decision"), "allow", "同一轮次第二次触发 Stop 必须放行，防止死循环！")
+
+    def test_choice_elicitation_not_triggered_by_mid_text(self):
+        """核验提问关键词仅出现在正文中部、尾部 300 字符为正常阐述时，严禁误触发拦截。"""
+        mid_text = "在早先的架构评审中，团队曾提出'请确认以下选项'的讨论分支。\n"
+        tail_text = "最终经实机算例核算，守恒残差已收敛至 1.0e-7，全部离线单测通过，符合工程交付验收标准。"
+        full_text = mid_text + ("详细推导数据 " * 50) + tail_text
+
+        payload = {
+            "conversationId": "test-mid-text-001",
+            "terminationReason": "model_stop",
+            "latestAssistantText": full_text,
+            "calledToolsInTurn": [],
+        }
+        res = self.mod.handle_stop_repeat_guard(payload)
+        self.assertEqual(res.get("decision"), "allow", "提问词在正文中部时绝不应触发漏弹卡拦截！")
+
+    def test_legitimate_response_with_question_card_passes_stop(self):
+        """核验已正确调用提问卡片工具时，正常放行 Stop。"""
+        payload = {
+            "conversationId": "test-legit-001",
+            "terminationReason": "model_stop",
+            "latestAssistantText": "请确认以下选项：\n1. 方案 A\n2. 方案 B",
+            "calledToolsInTurn": ["ask_question"],  # 已调用提问工具
+        }
+        res = self.mod.handle_stop_repeat_guard(payload)
+        self.assertEqual(res.get("decision"), "allow")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4. 钩子微内核文件体积约束 (<= 45 KB)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestV60HookFileSizeConstraint(unittest.TestCase):
+    """测试 5 大核心钩子文件尺寸均 <= 45 KB (46,080 字节)。"""
+
+    MAX_HOOK_BYTES = 46080  # 45 KB
+
+    HOOK_FILES = [
+        "status_guard.py",
+        "session_context_loader.py",
+        "user_words.py",
+        "reply_repeat_guard.py",
+        "handoff_gate.py",
+    ]
+
+    def test_hook_files_under_45kb_limit(self):
+        """核验 5 个核心钩子文件体积全部严格限制在 45 KB 刚性预算以内。"""
+        oversized = []
+        for name in self.HOOK_FILES:
+            target = HOOKS_DIR / name
+            if not target.is_file():
+                continue
+            size = target.stat().st_size
+            if size > self.MAX_HOOK_BYTES:
+                oversized.append(f"{name} ({size} 字节 > {self.MAX_HOOK_BYTES} 字节)")
+
+        self.assertEqual(
+            oversized, [],
+            f"以下核心钩子文件超出 45 KB 微内核体积预算：\n" + "\n".join(oversized)
+        )
+
+
+if __name__ == '__main__':
+    unittest.main()
