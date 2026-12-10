@@ -3970,17 +3970,13 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             self.assertEqual(rep_tie["compile_order"], ["Z_Root", "A_Leaf", "B_Leaf"])
 
             # 若本机 WSL2 装有 Lean 4，同步实测 WSL 路径的拓扑平局编译、Init.lean 阻断与两环桥节点 SCC 精报
+            # 预检复用 lean_gate 的发行版选择规则与单次合并探测，避免冷启动下以过短超时静默跳过 WSL 实测
             wsl_has_lean = False
             if os.name == "nt" and shutil.which("wsl"):
-                try:
-                    wp = subprocess.run(
-                        ["wsl", "--", "python3", "-B", "-X", "utf8", "-c",
-                         "import pathlib, shutil; p=shutil.which('lean') or str(pathlib.Path.home()/'.elan'/'bin'/'lean'); print(p if pathlib.Path(p).is_file() else '')"],
-                        capture_output=True, text=True, timeout=10,
-                    )
-                    wsl_has_lean = wp.returncode == 0 and bool(wp.stdout.strip())
-                except (OSError, subprocess.SubprocessError):
-                    wsl_has_lean = False
+                wsl_distro, _ = ax_lean._select_wsl_distro()
+                if wsl_distro:
+                    wsl_probe = ax_lean._probe_wsl_lean_toolchain(wsl_distro)
+                    wsl_has_lean = bool(wsl_probe.get("libdir"))
             if wsl_has_lean:
                 rep_wsl_tie = ax_lean.audit_lean_suite(d_tie, run_lean=True, wsl_lean=True)
                 self.assertTrue(rep_wsl_tie["ok"], rep_wsl_tie)

@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time as _time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -393,55 +394,292 @@ def _to_wsl_path(win_path: Path) -> str:
     return resolved.as_posix()
 
 
-def _probe_lean_version_and_libdir(*, lean_exe: str, use_wsl: bool) -> Tuple[Optional[str], Optional[str]]:
-    env = {**os.environ, **_NONINTERACTIVE_ENV}
+def _probe_lean_version_and_libdir(
+    *,
+    lean_exe: str,
+    use_wsl: bool,
+    wsl_distro: Optional[str] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """返回 (版本, 标准库路径)；diagnostics 非空时写入失败分类、耗时与 stderr 尾部，供报告如实区分超时与工具链缺失。"""
+    if use_wsl:
+        probe = _probe_wsl_lean_toolchain(wsl_distro, lean_exe=lean_exe)
+    else:
+        probe = _probe_native_lean_toolchain(lean_exe)
+    if diagnostics is not None:
+        diagnostics.update(probe)
+    return probe.get("version"), probe.get("libdir")
+
+
+# 单次元数据探测（定位 lean、读取版本与标准库路径）的超时上限。WSL 实测冷启动约 10 秒、热启动约 4 秒，
+# 全量回归高负载下需留足余量；超时只影响诊断归类，任何失败均判定不通过，不改变核验语义。
+_WSL_LIST_TIMEOUT_SEC = 30
+_WSL_METADATA_PROBE_TIMEOUT_SEC = 60
+_WSL_INNER_LEAN_TIMEOUT_SEC = 25
+_NATIVE_LEAN_PROBE_TIMEOUT_SEC = 30
+_WSL_DISTRO_ENV = "CAE_AXIOMS_WSL_DISTRO"
+# 容器工具内置的 WSL 发行版不承载用户工具链，自动选择时一律跳过。
+_WSL_CONTAINER_DISTRO_PREFIXES = ("docker-desktop", "rancher-desktop", "podman")
+_STDERR_TAIL_CHARS = 600
+
+
+def _stderr_tail(text: Optional[str]) -> str:
+    return (text or "").strip()[-_STDERR_TAIL_CHARS:]
+
+
+def _decode_wsl_list_output(raw: bytes) -> str:
+    """wsl.exe --list 重定向输出可能是带或不带 BOM 的 UTF-16，也可能是 UTF-8。"""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if b"\0" in raw:
+        return raw.decode("utf-16-le", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+def _is_container_wsl_distro(name: str) -> bool:
+    lowered = name.strip().lower()
+    return any(lowered.startswith(prefix) for prefix in _WSL_CONTAINER_DISTRO_PREFIXES)
+
+
+def _parse_wsl_list_verbose(text: str) -> Tuple[Optional[str], List[str]]:
+    """解析 `wsl --list --verbose`：默认发行版以行首 `*` 标记，与界面语言无关；首行为表头。"""
+    default: Optional[str] = None
+    names: List[str] = []
+    lines = [ln.replace("\x00", "").strip().lstrip("\ufeff").strip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln]
+    for line in lines[1:]:
+        is_default = line.startswith("*")
+        tokens = line.lstrip("*").split()
+        if not tokens:
+            continue
+        name = tokens[0]
+        names.append(name)
+        if is_default and default is None:
+            default = name
+    return default, names
+
+
+def _select_wsl_distro() -> Tuple[Optional[str], Dict[str, Any]]:
+    """三级规则选择 WSL 发行版：环境变量严格指定 → 非容器默认发行版 → 首个非容器发行版。"""
+    requested = os.environ.get(_WSL_DISTRO_ENV, "").strip()
+    info: Dict[str, Any] = {
+        "requested": requested or None,
+        "default": None,
+        "installed": [],
+        "selected": None,
+        "selection": None,
+    }
+    wsl_exe = shutil.which("wsl") or shutil.which("wsl.exe")
+    if not wsl_exe:
+        info.update(failure="wsl_unavailable", detail="未找到 wsl 可执行文件")
+        return None, info
     try:
-        if use_wsl:
-            py_probe = (
-                "import pathlib, subprocess; "
-                f"exe={lean_exe!r}; "
-                "v=subprocess.check_output([exe,'--version'],text=True).splitlines()[0].strip(); "
-                "l=subprocess.check_output([exe,'--print-libdir'],text=True).strip(); "
-                "print(v); print(l)"
-            )
-            proc = subprocess.run(
-                ["wsl", "--", "python3", "-B", "-X", "utf8", "-c", py_probe],
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20,
-            )
-            if proc.returncode != 0:
-                return None, None
-            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-            if len(lines) >= 2:
-                return lines[0], lines[1]
-            return (lines[0] if lines else None), None
-        p_ver = subprocess.run(
-            [lean_exe, "--version"],
-            env=env,
+        proc = subprocess.run(
+            [wsl_exe, "--list", "--verbose"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_WSL_LIST_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        info.update(failure="probe_timeout", detail=f"wsl --list --verbose 超过 {_WSL_LIST_TIMEOUT_SEC} 秒未返回")
+        return None, info
+    except OSError as exc:
+        info.update(failure="wsl_unavailable", detail=str(exc))
+        return None, info
+    if proc.returncode != 0:
+        info.update(
+            failure="wsl_unavailable",
+            detail=f"wsl --list --verbose 退出码 {proc.returncode}",
+            stderr_tail=_stderr_tail(_decode_wsl_list_output(proc.stderr or b"")),
+        )
+        return None, info
+    default, names = _parse_wsl_list_verbose(_decode_wsl_list_output(proc.stdout or b""))
+    info["default"] = default
+    info["installed"] = names
+    if requested:
+        if requested in names:
+            info.update(selected=requested, selection="env")
+            return requested, info
+        info.update(failure="wsl_distro_not_found", detail=f"{_WSL_DISTRO_ENV}={requested} 未安装")
+        return None, info
+    if default and not _is_container_wsl_distro(default):
+        info.update(selected=default, selection="default")
+        return default, info
+    for name in names:
+        if not _is_container_wsl_distro(name):
+            info.update(selected=name, selection="first_non_container")
+            return name, info
+    info.update(failure="wsl_no_usable_distro", detail="仅检测到容器工具内置发行版或未安装任何发行版")
+    return None, info
+
+
+# 在 WSL 内一次完成 lean 定位、版本与标准库路径读取，避免重复跨越 WSL 边界；结果以单行 JSON 返回。
+_WSL_LEAN_PROBE_SCRIPT = (
+    "import json, pathlib, shutil, subprocess, sys\n"
+    "timeout = float(sys.argv[1]) if len(sys.argv) > 1 else 25.0\n"
+    "hint = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+    "exe = hint if hint and pathlib.Path(hint).is_file() else (shutil.which('lean') or str(pathlib.Path.home() / '.elan' / 'bin' / 'lean'))\n"
+    "out = {'lean_exe': exe if pathlib.Path(exe).is_file() else None}\n"
+    "if not out['lean_exe']:\n"
+    "    out['failure'] = 'lean_not_found'\n"
+    "else:\n"
+    "    try:\n"
+    "        v = subprocess.run([exe, '--version'], capture_output=True, text=True, timeout=timeout)\n"
+    "        l = subprocess.run([exe, '--print-libdir'], capture_output=True, text=True, timeout=timeout)\n"
+    "    except subprocess.TimeoutExpired as e:\n"
+    "        out['failure'] = 'probe_timeout'\n"
+    "        out['detail'] = 'WSL 内 lean 调用超过 %s 秒未返回' % timeout\n"
+    "    else:\n"
+    "        vtxt = (v.stdout or v.stderr or '').strip()\n"
+    "        out['version'] = vtxt.splitlines()[0].strip() if v.returncode == 0 and vtxt else None\n"
+    "        out['libdir'] = l.stdout.strip() if l.returncode == 0 and l.stdout.strip() else None\n"
+    "        if not out['libdir']:\n"
+    "            out['failure'] = 'lean_exec_failed'\n"
+    "            out['detail'] = 'lean --print-libdir 退出码 %s' % l.returncode\n"
+    "            out['stderr_tail'] = (l.stderr or '').strip()[-600:]\n"
+    "print(json.dumps(out, ensure_ascii=False))\n"
+)
+
+
+def _probe_wsl_lean_toolchain(wsl_distro: Optional[str], *, lean_exe: str = "") -> Dict[str, Any]:
+    """单次 WSL 调用完成 lean 定位与元数据探测，并按失败原因分类。"""
+    result: Dict[str, Any] = {
+        "transport": "wsl",
+        "wsl_distro": wsl_distro,
+        "lean_exe": None,
+        "version": None,
+        "libdir": None,
+        "failure": None,
+        "detail": None,
+        "stderr_tail": "",
+        "elapsed_sec": 0.0,
+    }
+    if not wsl_distro:
+        result.update(failure="wsl_no_usable_distro", detail="未选定可用的 WSL 发行版")
+        return result
+    cmd = [
+        "wsl", "-d", wsl_distro, "--exec", "python3", "-B", "-X", "utf8", "-c", _WSL_LEAN_PROBE_SCRIPT,
+        str(_WSL_INNER_LEAN_TIMEOUT_SEC),
+    ]
+    if lean_exe:
+        cmd.append(lean_exe)
+    started = _time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            env={**os.environ, **_NONINTERACTIVE_ENV},
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=15,
+            timeout=_WSL_METADATA_PROBE_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired as exc:
+        result.update(
+            failure="probe_timeout",
+            detail=f"WSL 发行版 {wsl_distro} 元数据探测超过 {_WSL_METADATA_PROBE_TIMEOUT_SEC} 秒未返回",
+            stderr_tail=_stderr_tail(exc.stderr if isinstance(exc.stderr, str) else None),
+        )
+        result["elapsed_sec"] = round(_time.monotonic() - started, 2)
+        return result
+    except OSError as exc:
+        result.update(failure="wsl_unavailable", detail=str(exc))
+        result["elapsed_sec"] = round(_time.monotonic() - started, 2)
+        return result
+    result["elapsed_sec"] = round(_time.monotonic() - started, 2)
+    result["stderr_tail"] = _stderr_tail(proc.stderr)
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    payload: Optional[Dict[str, Any]] = None
+    if lines and lines[-1].startswith("{"):
+        try:
+            loaded = json.loads(lines[-1])
+            payload = loaded if isinstance(loaded, dict) else None
+        except ValueError:
+            payload = None
+    if payload is None:
+        stderr_low = (proc.stderr or "").lower()
+        if proc.returncode == 127 or "python3: not found" in stderr_low or "no such file or directory" in stderr_low:
+            result.update(failure="wsl_python3_missing", detail=f"WSL 发行版 {wsl_distro} 内无法启动 python3（退出码 {proc.returncode}）")
+        else:
+            result.update(failure="wsl_transport_failed", detail=f"WSL 探测未返回结构化结果（退出码 {proc.returncode}）")
+        return result
+    for key in ("lean_exe", "version", "libdir", "failure", "detail"):
+        if payload.get(key):
+            result[key] = payload[key]
+    if payload.get("stderr_tail"):
+        result["stderr_tail"] = _stderr_tail(str(payload["stderr_tail"]))
+    if not result["failure"] and not result["libdir"]:
+        result.update(failure="lean_exec_failed", detail="未取得 Lean 标准库路径")
+    return result
+
+
+def _probe_native_lean_toolchain(lean_exe: str) -> Dict[str, Any]:
+    """本机路径读取 lean 版本与标准库路径，并按失败原因分类。"""
+    env = {**os.environ, **_NONINTERACTIVE_ENV}
+    result: Dict[str, Any] = {
+        "transport": "native",
+        "lean_exe": lean_exe,
+        "version": None,
+        "libdir": None,
+        "failure": None,
+        "detail": None,
+        "stderr_tail": "",
+        "elapsed_sec": 0.0,
+    }
+    started = _time.monotonic()
+    try:
+        p_ver = subprocess.run(
+            [lean_exe, "--version"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_NATIVE_LEAN_PROBE_TIMEOUT_SEC,
         )
         p_lib = subprocess.run(
             [lean_exe, "--print-libdir"],
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=15,
+            timeout=_NATIVE_LEAN_PROBE_TIMEOUT_SEC,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    ver = (p_ver.stdout.strip() or p_ver.stderr.strip()).splitlines()[0].strip() if p_ver.returncode == 0 and (p_ver.stdout.strip() or p_ver.stderr.strip()) else None
-    libdir = p_lib.stdout.strip() if p_lib.returncode == 0 and p_lib.stdout.strip() else None
-    return ver, libdir
+    except subprocess.TimeoutExpired:
+        result.update(failure="probe_timeout", detail=f"本机 lean 调用超过 {_NATIVE_LEAN_PROBE_TIMEOUT_SEC} 秒未返回")
+        result["elapsed_sec"] = round(_time.monotonic() - started, 2)
+        return result
+    except (OSError, subprocess.SubprocessError) as exc:
+        result.update(failure="lean_exec_failed", detail=str(exc))
+        result["elapsed_sec"] = round(_time.monotonic() - started, 2)
+        return result
+    result["elapsed_sec"] = round(_time.monotonic() - started, 2)
+    ver_text = (p_ver.stdout.strip() or p_ver.stderr.strip())
+    result["version"] = ver_text.splitlines()[0].strip() if p_ver.returncode == 0 and ver_text else None
+    result["libdir"] = p_lib.stdout.strip() if p_lib.returncode == 0 and p_lib.stdout.strip() else None
+    if not result["libdir"]:
+        result.update(
+            failure="lean_exec_failed",
+            detail=f"lean --print-libdir 退出码 {p_lib.returncode}",
+            stderr_tail=_stderr_tail(p_lib.stderr),
+        )
+    return result
+
+
+# 探测失败分类到报告违规码的映射；lean_not_found 维持既有 not_installed 状态且不追加违规。
+_LEAN_PROBE_FAILURE_CODES = {
+    "probe_timeout": ("LEAN_PROBE_TIMEOUT", "Lean 工具链探测超时（非工具链缺失，可在负载降低后复跑）"),
+    "wsl_unavailable": ("WSL_UNAVAILABLE", "WSL 不可用"),
+    "wsl_distro_not_found": ("WSL_DISTRO_NOT_FOUND", "指定的 WSL 发行版未安装"),
+    "wsl_no_usable_distro": ("WSL_NO_USABLE_DISTRO", "未找到可用的非容器 WSL 发行版"),
+    "wsl_python3_missing": ("WSL_PYTHON3_MISSING", "WSL 发行版内缺少 python3"),
+    "wsl_transport_failed": ("WSL_TRANSPORT_FAILED", "WSL 探测未返回结构化结果"),
+    "lean_exec_failed": ("LEAN_LIBDIR_UNAVAILABLE", "无法获取 Lean 标准库路径（lean --print-libdir）"),
+}
 
 
 def _check_set_option_lexical(cleaned: str, fname: str) -> List[Dict[str, Any]]:
@@ -888,6 +1126,7 @@ def _run_kernel_audit_wsl(
     libdir: str,
     allowed_import_modules: Set[str],
     driver_source: Optional[str] = None,
+    wsl_distro: Optional[str] = None,
 ) -> Dict[str, Any]:
     """通过 WSL2 原生临时目录复用同源 _run_kernel_audit_from_spec 执行隔离编译与 KernelAudit 审计。"""
     _, pre_viols = _validate_local_lean_file_set(lean_files)
@@ -915,9 +1154,10 @@ def _run_kernel_audit_wsl(
         "from _axiom_lib.lean_gate import _run_kernel_audit_from_spec; "
         "print(json.dumps(_run_kernel_audit_from_spec(cfg), ensure_ascii=False))"
     )
+    wsl_cmd = ["wsl", "-d", wsl_distro, "--exec"] if wsl_distro else ["wsl", "--"]
     try:
         proc = subprocess.run(
-            ["wsl", "--", "python3", "-B", "-X", "utf8", "-c", wsl_bootstrap],
+            [*wsl_cmd, "python3", "-B", "-X", "utf8", "-c", wsl_bootstrap],
             input=json.dumps(payload_in, ensure_ascii=False),
             env=env,
             capture_output=True,
@@ -1650,37 +1890,64 @@ def audit_lean_suite(
         driver_path, verified_driver_bytes = _verify_kernel_driver_bytes()
         verified_driver_source = verified_driver_bytes.decode("utf-8")
         if wsl_lean:
-            try:
-                probe = subprocess.run(
-                    [
-                        "wsl", "--", "python3", "-B", "-X", "utf8", "-c",
-                        "import pathlib, shutil; p=shutil.which('lean') or str(pathlib.Path.home()/'.elan'/'bin'/'lean'); print(p if pathlib.Path(p).is_file() else '')",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                )
-                lean_exe = probe.stdout.strip() if probe.returncode == 0 and probe.stdout.strip() else None
-            except (OSError, subprocess.SubprocessError):
-                lean_exe = None
+            wsl_distro, distro_info = _select_wsl_distro()
+            compiler_info["wsl_distro"] = wsl_distro
+            compiler_info["wsl_distro_selection"] = distro_info
+            if wsl_distro:
+                probe_diag = _probe_wsl_lean_toolchain(wsl_distro)
+            else:
+                probe_diag = {
+                    "transport": "wsl",
+                    "lean_exe": None,
+                    "version": None,
+                    "libdir": None,
+                    "failure": distro_info.get("failure") or "wsl_no_usable_distro",
+                    "detail": distro_info.get("detail"),
+                    "stderr_tail": distro_info.get("stderr_tail", ""),
+                    "elapsed_sec": 0.0,
+                }
+            lean_exe = probe_diag.get("lean_exe")
         else:
+            wsl_distro = None
+            probe_diag = {}
             lean_exe = _find_lean_executable(lean_cmd)
+            if not lean_exe:
+                probe_diag = {"transport": "native", "failure": "lean_not_found", "detail": "本机未找到 lean 可执行文件"}
 
-        if not lean_exe:
+        probe_failure = probe_diag.get("failure")
+        if not lean_exe and probe_failure in (None, "lean_not_found"):
             compiler_info["status"] = "not_installed"
+            compiler_info["probe"] = probe_diag
+        elif not lean_exe:
+            compiler_info["status"] = "failed"
+            compiler_info["probe"] = probe_diag
+            code, detail = _LEAN_PROBE_FAILURE_CODES.get(probe_failure, ("LEAN_PROBE_FAILED", "Lean 工具链探测失败"))
+            violations.append({
+                "file": "KernelAudit.lean",
+                "line": 1,
+                "code": code,
+                "detail": f"{detail}：{probe_diag.get('detail') or probe_failure}",
+            })
         else:
-            ver, libdir = _probe_lean_version_and_libdir(lean_exe=lean_exe, use_wsl=wsl_lean)
+            if wsl_lean:
+                ver, libdir = probe_diag.get("version"), probe_diag.get("libdir")
+            else:
+                ver, libdir = _probe_lean_version_and_libdir(lean_exe=lean_exe, use_wsl=False, diagnostics=probe_diag)
             compiler_info["executable"] = f"wsl:{lean_exe}" if wsl_lean else lean_exe
             compiler_info["version"] = ver
+            if probe_diag:
+                compiler_info["probe"] = probe_diag
             if not libdir:
                 compiler_info["status"] = "failed"
+                code, detail = _LEAN_PROBE_FAILURE_CODES.get(
+                    probe_diag.get("failure") or "lean_exec_failed",
+                    ("LEAN_LIBDIR_UNAVAILABLE", "无法获取 Lean 标准库路径（lean --print-libdir）"),
+                )
                 violations.append({
                     "file": "KernelAudit.lean",
                     "line": 1,
-                    "code": "LEAN_LIBDIR_UNAVAILABLE",
-                    "detail": "无法获取 Lean 标准库路径（lean --print-libdir）",
+                    "code": code,
+                    "detail": detail if code == "LEAN_LIBDIR_UNAVAILABLE" else f"{detail}：{probe_diag.get('detail') or ''}".rstrip("："),
                 })
             else:
                 compiler_info["executed"] = True
@@ -1693,6 +1960,7 @@ def audit_lean_suite(
                         libdir=libdir,
                         allowed_import_modules=allowed_imports,
                         driver_source=verified_driver_source,
+                        wsl_distro=wsl_distro,
                     )
                 else:
                     krep = _run_kernel_audit_native(

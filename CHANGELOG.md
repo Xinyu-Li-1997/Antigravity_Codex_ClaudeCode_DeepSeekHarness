@@ -2,6 +2,14 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [6.0.4] - 2026-12-10
+
+- **`cae-axioms` 经 WSL 调用 Lean 的传输层重构（不改变核验语义）**：
+  - 原实现每次 `--wsl-lean` 校验需三次串行跨越 WSL（定位 `lean`、读取版本与标准库路径、编译审计），前两次仅读取元数据却各自承担一次 WSL 与 `python3` 启动开销；实测 WSL 冷启动时元数据探测约 10 秒，全量回归高负载下会超过原 20 秒上限，导致 `test_18_s2_post_fix_blockers_regression` 偶发失败。现将定位与元数据读取合并为一次 WSL 调用，探测超时放宽至 60 秒（单次 `lean` 调用 25 秒）。
+  - 新增 WSL 发行版三级选择规则：环境变量 `CAE_AXIOMS_WSL_DISTRO` 严格指定（未安装即报错）、非容器默认发行版、首个非容器发行版（跳过 `docker-desktop`、`rancher-desktop`、`podman` 等容器工具内置发行版）；全部 WSL 调用显式传入 `-d <发行版>` 并改用 `--exec` 直接启动，实际使用的发行版写入报告。
+  - 探测失败按超时、WSL 不可用、指定发行版未安装、无可用发行版、缺少 `python3`、结构化结果缺失与 `lean` 执行失败分类，报告新增 `LEAN_PROBE_TIMEOUT`、`WSL_UNAVAILABLE`、`WSL_DISTRO_NOT_FOUND`、`WSL_NO_USABLE_DISTRO`、`WSL_PYTHON3_MISSING`、`WSL_TRANSPORT_FAILED` 违规码，并记录探测耗时与 stderr 尾部；此前超时会被误报为 `LEAN_LIBDIR_UNAVAILABLE` 或 `not_installed`。所有失败仍判定不通过。
+  - 新增 `tests/test_v604_wsl_lean_transport_offline.py`（13 项离线用例，以模拟子进程覆盖列表解析、发行版选择、单次调用契约与失败分类）；`test_18` 的 WSL 实测预检改用同一选择规则与合并探测，避免冷启动下以 10 秒超时静默跳过 WSL 实测。
+
 ## [6.0.3] - 2026-12-10
 
 - **GitHub 行内公式 `select` 子串渲染兼容修复**：

@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "6.0.3",
+  "version": "6.0.4",
   "description": "Single-source multi-client configuration and static verification toolkit for scientific computing (CAE, CFD, FEA, numerical PDE solvers, HPC), organized in a five-layer unidirectional hierarchy (L0-L4): fenced engineering rules, static coverage and release checks, cross-client peer_agent dispatch across authenticated local accounts, state-isolated cloud-drive export (sync_mirror), three-stage isolated technical writing guidelines, single-entry lifecycle hooks, and frozen typed-sequent and zero-Mathlib Lean 4 axiom verification.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
