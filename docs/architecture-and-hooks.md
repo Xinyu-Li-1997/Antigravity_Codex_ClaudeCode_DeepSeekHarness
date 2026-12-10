@@ -41,7 +41,7 @@ Antigravity、Codex、Claude Code 与 DeepSeek Harness 四个客户端均可独�
 | `client_catalog_rules` | `alias_map`、`family_priority`、`workhorse_families`、`fast_tags`、`blocked_auto_tokens` | 定义简称映射、模型系列优先级及自动匹配时需跳过的复合或待退役标识 |
 | `client_capability_baselines` | `tested_cli_version`、`adapted_hook_events`、`adapted_native_modes`、`probe_watch_signals` | 维护四客户端已验证版本与命令基线，供 `--audit-upgrade` 检查文档覆盖与新特性信号 |
 | `subscription_matrix` | 客户端启停开关、模型上下文窗口、`lightweight` 标记与配额类型 | 设为 `enabled: false` 即全局跳过；本机私有覆盖写入同级不进 Git 的 `fleet_profile.local.json` |
-| `runtime_tunables` | `cloud_sync_dir`、`machine_tag`、`compaction_recovery`、`handoff_thresholds`、`loop_guards` | 管理云盘导出目录、压缩恢复字符预算（$\le 8,000$ 字符）、长会话交接阈值、钩子超时上限与目录访问限制 |
+| `runtime_tunables` | `cloud_sync_dir`、`machine_tag`、`compaction_recovery`、`handoff_thresholds`、`loop_guards` | 管理云盘导出目录、压缩恢复字符预算（≤ 8,000 字符）、长会话交接阈值、钩子超时上限与目录访问限制 |
 
 ## 三、单入口生命周期钩子与客户端接入边界
 
@@ -71,11 +71,11 @@ Codex 主会话在 `UserPromptSubmit` 登记的发布授权会核对用户来源
 
 - **词法事实核验（`--strict`）**：扫描仓库源码、配置、`.lean`、`.bib` 与 `NOTICE` 构建标识符、命令行选项、容量数值与词干索引，检查 `.md`、`.tex`、`.rst` 与 `.svg`，拦截无源码依据的参数名、路径名与定量阈值。
 - **文档排版规范（`--doc-hygiene`）与论文模式（`--mode paper`）**：常规检查涵盖断连本地图件（`broken_local_media_ref`）、缺少证明过程的空定理环境（`unproved_theorem_shell`）、同行空形式化环境（`empty_formal_environment`）、引导句声明数量与紧邻列表或表格行数不符、过长补丁句、连续斜杠并列串、跨 3 份及以上文档重复段落、入口页字节上限与 SVG 几何越界碰撞。`--mode paper` 进一步拦截论文文稿中残留的测试脚本名、本机个人目录与内部检查标签。
-- **论文改稿数值与定理量词比对（`--before` 或 `--diff-ref`）**：对米、厘米、毫米、英寸等常用长度单位按精确十进制换算，绑定数学赋值、标签与表头归属，自动拦截改稿前后的科学数值增删、正负号翻转、$10^k$ 指数偏移与定理全称及存在量词变更；确因更新实验数据修改数值时，可显式传入 `--allow-diff-updates`。
+- **论文改稿数值与定理量词比对（`--before` 或 `--diff-ref`）**：对米、厘米、毫米、英寸等常用长度单位按精确十进制换算，绑定数学赋值、标签与表头归属，自动拦截改稿前后的科学数值增删、正负号翻转、指数阶偏移（如 $10^k$ ）与定理全称及存在量词变更；确因更新实验数据修改数值时，可显式传入 `--allow-diff-updates`。
 
 ### 2. 单次任务安全输入长度预算
 
-设 `input_budget_safety_ratio` 为安全系数 $\alpha$，$W_{\text{selected}}$ 为模型声明上下文窗口，$p_{\text{eff}}$ 为有效窗口百分比（缺省 `100`），$W_{\text{compact}}$ 为客户端自动压缩上限（无独立上限时取 $C_{\text{plan}} = W_{\text{eff}}$），单次任务安全输入上限按下式计算：
+设 `input_budget_safety_ratio` 为安全系数 $\alpha$ ， $W_{\text{selected}}$ 为模型声明上下文窗口， $p_{\text{eff}}$ 为有效窗口百分比（缺省 `100`）， $W_{\text{compact}}$ 为客户端自动压缩上限（无独立上限时取 $C_{\text{plan}} = W_{\text{eff}}$ ），单次任务安全输入上限按下式计算：
 
 $$
 W_{\text{eff}} = \left\lfloor W_{\text{selected}} \times \frac{p_{\text{eff}}}{100} \right\rfloor, \quad C_{\text{plan}} = \min(W_{\text{eff}},\, W_{\text{compact}}), \quad B_{\text{input}} = \left\lfloor \alpha C_{\text{plan}} \right\rfloor

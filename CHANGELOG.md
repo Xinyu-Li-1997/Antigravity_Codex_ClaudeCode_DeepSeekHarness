@@ -2,6 +2,13 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [6.0.2] - 2026-12-10
+
+- **GitHub 网页行内数学公式渲染兼容加固与回归单测**：
+  - 修复 `docs/architecture-and-hooks.md`、`AGENTS.md`、`docs/workflow-guide.md`、`CHANGELOG.md` 与 `cae-writing/references/` 下 `journal-en.md`、`journal-zh.md`、`prose-baseline.md` 中紧贴中文全角标点或斜体星号的行内数学公式边界，消除 GitHub `cmark-gfm` 网页渲染器下未解析的原始 `$` 字符，并在 `tests/test_v60_challenge_probes_offline.py` 新增离线回归单测拦截同类排版边界问题。
+- **学术引用与插件英文元数据统一（`CITATION.cff` 与 `plugin.json`）**：
+  - 按标准科学计算工程英文表述修订 `CITATION.cff` 与 `template/user-guard/plugin.json` 的描述摘要，并将 `CITATION.cff` 旧关键词 `deterministic-reconciliation` 更新为 `static-verification`，保持 GitHub 仓库主题词、`Cite this repository` 与 Zenodo 归档记录一致。
+
 ## [6.0.1] - 2026-12-10
 
 - **四客户端命令与技能适配、DSH `0.2.2` 内置模式同步及跨端卡片更新**：
@@ -18,9 +25,9 @@
 
 - **四端对称一等主控与 L0~L4 五层公理同构架构定型**：
   - 废除旧单端中心制与云端双轨重型套件（物理清退退役的云端桥接套件、重型票据账单调度引擎及未引用的孤儿模块），确立与 Lean 4 `cae-axioms`（`0 -> 1 -> (2M | 2E) -> 3`）同构的 `L4 -> L3 -> L2 -> L1 -> L0` 单向无环分层，并新增 Python `ast` 静态门禁单测（`test_v60_ast_layering_offline.py`）机械拦截跨层反向导入；`cae-axioms` 全部 32 份公理内核与纯核 Lean 4 资产保持 100% 冻结零改动。
-  - Antigravity、Codex、Claude Code、DeepSeek Harness 四端任一端作为主会话均为对称一等主控（$\Gamma_{\mathrm{共}} + \Delta_i$）；按客户端剔除同端自调冗余卡片，统一 LF 换行。
+  - Antigravity、Codex、Claude Code、DeepSeek Harness 四端任一端作为主会话均为对称一等主控（ $\Gamma_{\mathrm{共}} + \Delta_i$ ）；按客户端剔除同端自调冗余卡片，统一 LF 换行。
 - **L3 对称对等工兵 `peer_agent.py` 与四档明确唤起模式**：
-  - 实现纯标准库四端真实账号对称互调驱动 `peer_agent.py`，保持零伪造 HOME 登录态（Claude 严禁 `--bare`）、标准输入写毕即时关闭 EOF、跨平台进程树级联终止及 `.agents/subagent_receipts/*.json`（$\le 2\text{ KB}$）原子完工回执。
+  - 实现纯标准库四端真实账号对称互调驱动 `peer_agent.py`，保持零伪造 HOME 登录态（Claude 严禁 `--bare`）、标准输入写毕即时关闭 EOF、跨平台进程树级联终止及 `.agents/subagent_receipts/*.json`（≤ 2 KB）原子完工回执。
   - 内建零硬编码时期模型名的动态口语模糊解析器 `resolve_fuzzy_model`（实时聚合 `fleet_profile(.local).json`、`~/.codex/models_cache.json`、`CC Switch` SQLite / Claude `settings.json`、Antigravity 缓存与 DSH 配置，默认规避 Codex `ultra`，回执落盘 `actual_model`）；新增 `--preset <review|clean|work|interactive>` 四档模式与 `UGUARD_PEER_DEPTH=1` 单层防套娃。
 - **L2 生命周期微内核钩子（`guards` / `memory` / `mirror`）与 L4 模型发现**：
   - 保持外部单入口 `uguard_hook.py` 命令串字节恒定（保护 Codex `[hooks.state]` 信任哈希），核心钩子单文件均控制在 $\le 45\text{ KB}$ 以内，保留 R4 读写禁区、跨机 UNC 拦截（豁免转义字面量）、清盘与裸分页器阻断及 `git push`/`tag` 确认。
@@ -58,7 +65,7 @@
   - 在 `status_guard.py` 修复外部目录 `Cwd` 取父目录引发的兄弟目录串租（并禁止对 `~/teamwork_projects` 顶层容器签发租约），新增基于主会话真实人类 `/teamwork` 轨迹的双源鉴权受保护 `active_teamwork_bindings.json` 单项目子目录绑定；在 `handoff_gate.py` 移除 `.system_generated/swarm/plan.json` 子串写放行，并新增 `isNativeOrchestratorActive` 保护活跃 `/swarm` 与 `/teamwork` 协调态不被启发式 `drain` 中断。
 - **论文 `.tex` 全链路紧凑禁代写 Schema、改稿科学数值与定理守恒门禁及结案双核硬验（`config.py`、`engines.py`、`dispatch.py`、`grounding.py`、`fleet_state.py`、`tests/test_v51_resilient_orchestration_offline.py`）**：
   - 在 `_validate_schema` 补齐 `maxLength` 硬校验，新增保留 `findings` 根键的 `PAPER_COMPACT_*` Schema（审查 `.tex` 或传 `--compact-findings` 时默认启用并跨 `followup` 自动继承，兼容 `cross-check` 与无原生 `--json-schema` 的 `dsh`）。
-  - 在 `grounding.py` 基于行起始偏移表修复同行空证明环境漏检，新增 `check-grounding --diff-ref` 与 `--before`（配 `--allow-diff-updates`），通过 `Decimal` 精确归一化与平衡环境栈在 `--strict` 下硬阻断科学数值增删、正负号翻转、$10^k$ 指数偏移及定理环境变更；在 `fleet_state.py` 补齐根级开源治理文件 `core_sha256` 清单并在 `clear --verified --readback-done` 绑定 `check-grounding` 与 `cae-axioms` 静态门禁双核子进程自检。
+  - 在 `grounding.py` 基于行起始偏移表修复同行空证明环境漏检，新增 `check-grounding --diff-ref` 与 `--before`（配 `--allow-diff-updates`），通过 `Decimal` 精确归一化与平衡环境栈在 `--strict` 下硬阻断科学数值增删、正负号翻转、 $10^k$ 指数偏移及定理环境变更；在 `fleet_state.py` 补齐根级开源治理文件 `core_sha256` 清单并在 `clear --verified --readback-done` 绑定 `check-grounding` 与 `cae-axioms` 静态门禁双核子进程自检。
 
 ## [5.0.0] - 2026-12-07
 

@@ -28,7 +28,7 @@
 | **方案澄清与分步规划** | `/grill-me`（逐项确认设计分支）、`/plan` | `/plan` 交互规划模式 | `/plan`（或 `Plan` 模式） | `plan` 规划模式、`ask_user` 交互组件 |
 | **多代理协作与长时任务** | `/teamwork`、`/swarm`、`/boost`、`run_workflow`、`/goal` | `spawn_agent`、`/agent`、`/review`（及 `codex review`） | `Agent`、`/agents`、`/review`、`--worktree`、`--bg` | `/goal`、`subagent`、`subagent_fork`、`workflow` |
 | **三项领域技能调用** | 按任务描述自动按需加载 | 输入 `$cae-harness`、`$cae-writing`、`$cae-axioms` 或 `/skills` | 直接输入 `/cae-harness`、`/cae-writing`、`/cae-axioms` 斜杠命令 | 按任务描述由内置 `skills/` 自动加载 |
-| **上下文压缩与恢复** | `/compact`（钩子恢复 $\le 8,000$ 字符关键上下文） | `/compact`（钩子从本地记录恢复三项关键上下文） | `/compact` 或 `--autocompact`（钩子恢复关键上下文） | `/compact`（内置上下文压缩，建议配合基准声明文件） |
+| **上下文压缩与恢复** | `/compact`（钩子恢复 ≤ 8,000 字符关键上下文） | `/compact`（钩子从本地记录恢复三项关键上下文） | `/compact` 或 `--autocompact`（钩子恢复关键上下文） | `/compact`（内置上下文压缩，建议配合基准声明文件） |
 | **只读代理与跨端卡片** | `readonly-*` 与 `peer-{codex,claude,dsh}` | `readonly-*` 与 `peer-{agy,claude,dsh}` | `readonly-*` 与 `peer-{agy,codex,dsh}` | 内置 `subagent` 或命令行调用 `peer_agent.py` |
 | **钩子确认、扩展与诊断** | `/plugin`、`/browser`、`/schedule`、`automation`、`/learn` | `/hooks`（首次确认信任）、`sandbox`、`plugin`、`doctor` | `/hooks`、`/doctor`、`ccswitch_admin.py` 切换卡片 | `plugin`、`patch`、`dump-config`、`native_file_sandbox` |
 

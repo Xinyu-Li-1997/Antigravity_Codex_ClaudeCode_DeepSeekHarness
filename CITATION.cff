@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的双环境多客户端配置与验证工具"
 message: "If you use this software or workflow specification in academic research or engineering projects, please cite it using the metadata below."
 type: software
-version: "6.0.1"
+version: "6.0.2"
 date-released: "2026-12-10"
 authors:
   - family-names: Li
@@ -12,23 +12,25 @@ url: "https://doi.org/10.5281/zenodo.24293507"
 doi: 10.5281/zenodo.24293507
 license: Apache-2.0
 abstract: >-
-  Single-source dual-environment configuration and deterministic verification
-  toolkit for scientific computing, CAE, CFD, FEA, numerical PDE solvers, HPC,
-  and high-reliability software engineering. Structured on a four-client symmetric
-  first-class control design and a five-layer axiom-isomorphic unidirectional
-  architecture (L4 -> L3 -> L2 -> L1 -> L0) built strictly on the Python 3.11+
-  standard library, it deploys dual-mode fenced engineering rules (R0-R11),
-  deterministic deliverable coverage and release gates (coverage_gate.py,
-  release_gate.py), a symmetric cross-client peer agent driver (peer_agent.py)
-  preserving real host account credentials with four presets and atomic receipts,
-  a microkernel single-entry lifecycle hook dispatcher (uguard_hook.py) for
+  Single-source multi-client configuration and static verification toolkit for
+  scientific computing (CAE, CFD, FEA, numerical PDE solvers, HPC) and
+  high-reliability software engineering. Built strictly on the Python 3.11+
+  standard library across Windows, WSL2, and Linux, and organized in a
+  five-layer unidirectional module hierarchy (L4 -> L3 -> L2 -> L1 -> L0), it
+  deploys fenced engineering rules (R0-R11) preserving user customizations,
+  static deliverable coverage and pre-release verification scripts
+  (coverage_gate.py, release_gate.py, check-grounding), an on-demand
+  cross-client collaboration driver (peer_agent.py) reusing authenticated local
+  accounts with four presets (review, clean, work, interactive) and atomic JSON
+  receipts, a single-entry lifecycle hook dispatcher (uguard_hook.py) for
   Antigravity, Codex, and Claude Code paired with native file sandboxing for
-  DeepSeek Harness, a dynamic-static cloud-drive denoising mirror (sync_mirror.py)
-  and static handoff directory convention, hardened read-only review agents,
-  surgical uninstallation, a three-artifact isolated academic writing workflow
-  (cae-writing), and a frozen typed sequent verification kernel with a compatible
-  dual-profile axiom state machine (cae-axioms, organized along the
-  0 -> 1 -> (2M | 2E) -> 3 DAG with optional zero-Mathlib Lean 4 kernel checks).
+  DeepSeek Harness, a state-isolated cloud-drive read-only export utility
+  (sync_mirror.py) and static handoff convention, read-only review agents,
+  declarative uninstallation, a three-stage isolated academic and technical
+  writing specification (cae-writing), and a frozen typed-sequent verification
+  kernel with a dual-profile axiom state machine (cae-axioms, structured along
+  the 0 -> 1 -> (2M | 2E) -> 3 DAG with optional zero-Mathlib Lean 4 kernel
+  checks).
 keywords:
   - scientific-computing
   - computer-aided-engineering
@@ -37,7 +39,7 @@ keywords:
   - numerical-pde
   - coding-agents
   - verification-harness
-  - deterministic-reconciliation
+  - static-verification
   - documentation-hygiene
   - formal-verification
   - lean4
