@@ -2,6 +2,12 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [6.0.3] - 2026-12-10
+
+- **GitHub 行内公式 `select` 子串渲染兼容修复**：
+  - 将 `docs/architecture-and-hooks.md` 中行内 `$W_{\text{selected}}$` 与显示方程中的 `W_{\text{selected}}` 统一改为 `$W_{\text{declared}}$`（模型声明上下文窗口），规避 GitHub `cmark-gfm` 跳过含 `select` 子串的行内公式而显示原始 `$`。
+  - 扩展 `tests/test_v60_challenge_probes_offline.py` 的离线回归单测，新增对含 `select` 子串行内公式的拦截，并保留对全角标点与单星号斜体边界的扫描。
+
 ## [6.0.2] - 2026-12-10
 
 - **GitHub 网页行内数学公式渲染兼容加固与回归单测**：

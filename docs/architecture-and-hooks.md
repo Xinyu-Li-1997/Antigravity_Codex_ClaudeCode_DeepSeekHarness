@@ -75,10 +75,10 @@ Codex 主会话在 `UserPromptSubmit` 登记的发布授权会核对用户来源
 
 ### 2. 单次任务安全输入长度预算
 
-设 `input_budget_safety_ratio` 为安全系数 $\alpha$ ， $W_{\text{selected}}$ 为模型声明上下文窗口， $p_{\text{eff}}$ 为有效窗口百分比（缺省 `100`）， $W_{\text{compact}}$ 为客户端自动压缩上限（无独立上限时取 $C_{\text{plan}} = W_{\text{eff}}$ ），单次任务安全输入上限按下式计算：
+设 `input_budget_safety_ratio` 为安全系数 $\alpha$ ， $W_{\text{declared}}$ 为模型声明上下文窗口， $p_{\text{eff}}$ 为有效窗口百分比（缺省 `100`）， $W_{\text{compact}}$ 为客户端自动压缩上限（无独立上限时取 $C_{\text{plan}} = W_{\text{eff}}$ ），单次任务安全输入上限按下式计算：
 
 $$
-W_{\text{eff}} = \left\lfloor W_{\text{selected}} \times \frac{p_{\text{eff}}}{100} \right\rfloor, \quad C_{\text{plan}} = \min(W_{\text{eff}},\, W_{\text{compact}}), \quad B_{\text{input}} = \left\lfloor \alpha C_{\text{plan}} \right\rfloor
+W_{\text{eff}} = \left\lfloor W_{\text{declared}} \times \frac{p_{\text{eff}}}{100} \right\rfloor, \quad C_{\text{plan}} = \min(W_{\text{eff}},\, W_{\text{compact}}), \quad B_{\text{input}} = \left\lfloor \alpha C_{\text{plan}} \right\rfloor
 $$
 
 ## 五、受管围栏声明式安装、上游维护与精确卸载

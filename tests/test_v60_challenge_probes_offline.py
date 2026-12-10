@@ -518,13 +518,14 @@ class TestSyncMirrorChallengeProbes(unittest.TestCase):
                         self.assertIn("跳过无法解压的 zstd 文件", stderr_capture.getvalue())
 
     def test_gfm_inline_math_delimiters_safe_across_docs(self):
-        """确保非冻结 Markdown 文档中的行内数学公式不紧贴全角标点或落入单星号斜体，防止 GitHub cmark-gfm 漏渲染原始 $。"""
+        """确保非冻结 Markdown 文档中的行内数学公式不紧贴全角标点、落入单星号斜体或含 GitHub 渲染器拒绝的 select 子串，防止 cmark-gfm 漏渲染原始 $。"""
         import re as _re
 
         fullwidth_punct = "（）、，。：；“”‘’【】《》！？"
         left_touch_re = _re.compile(rf"[{fullwidth_punct}]\$[^$\n]+\$")
         right_touch_re = _re.compile(rf"\$[^$\n]+\$[{fullwidth_punct}]")
         italic_math_re = _re.compile(r"(?<!\*)\*[^*\n]*\$[^$\n]+\$[^*\n]*\*(?!\*)")
+        select_word_re = _re.compile(r"\$[^$\n]*select[^$\n]*\$", _re.IGNORECASE)
         fence_re = _re.compile(r"^\s*(`{3,}|~{3,})")
 
         def find_gfm_math_hazards(md_text: str):
@@ -539,15 +540,18 @@ class TestSyncMirrorChallengeProbes(unittest.TestCase):
                 no_code = _re.sub(r"`[^`]*`", "", raw_line)
                 if "$" not in no_code:
                     continue
-                if left_touch_re.search(no_code) or right_touch_re.search(no_code) or italic_math_re.search(no_code):
+                if (left_touch_re.search(no_code) or right_touch_re.search(no_code)
+                        or italic_math_re.search(no_code) or select_word_re.search(no_code)):
                     hazards.append((lineno, raw_line.strip()))
             return hazards
 
-        # 确认检测器对三类 GitHub cmark-gfm 真实漏渲染样例均敏感
+        # 确认检测器对四类 GitHub cmark-gfm 真实漏渲染样例均敏感
         self.assertTrue(find_gfm_math_hazards("预算（$\\le 8,000$ 字符）"))
         self.assertTrue(find_gfm_math_hazards("正负号翻转、$10^k$ 指数偏移"))
         self.assertTrue(find_gfm_math_hazards("*Integrating over element $K$ yields*"))
+        self.assertTrue(find_gfm_math_hazards("窗口上限 $W_{\\text{selected}}$ 取值"))
         self.assertEqual(find_gfm_math_hazards("安全系数 $\\alpha$ ，窗口 $W$ （如 $10^k$ ）"), [])
+        self.assertEqual(find_gfm_math_hazards("窗口上限 $W_{\\text{declared}}$ 取值"), [])
 
         repo_root = Path(__file__).resolve().parents[1]
         for md_path in sorted(repo_root.rglob("*.md")):
