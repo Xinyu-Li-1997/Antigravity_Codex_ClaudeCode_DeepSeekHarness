@@ -191,7 +191,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     cg.add_argument("--strict", action="store_true", help="严格门禁模式：有违规项则返回退出码 2")
     cg.add_argument("--doc-hygiene", action="store_true", help="执行文档规范与词法一致性检查")
     cg.add_argument("--hygiene-only", action="store_true", help="仅执行文档规范检查，跳过数值守恒")
-    cg.add_argument("--mode", default="auto", choices=["auto", "doc", "paper", "axioms"], help="核验领域模型模式")
+    cg.add_argument("--mode", default="auto", choices=["auto", "software", "doc", "paper", "axioms"], help="文稿模式，doc 为 software 的别名，公理请使用 axiom_gate.py")
     cg.add_argument("--output", default="", help="结构化结果输出 JSON 文件路径")
 
     # 2. coverage_gate 算例与图件覆盖门禁
@@ -256,6 +256,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(raw_args)
     if args.subcommand == "check-grounding":
+        if args.mode == "axioms":
+            parser.error("公理核验请使用 cae-axioms 的 axiom_gate.py 或 axiom_kernel.py")
+        if args.mode == "doc":
+            args.mode = "software"
         return cmd_check_grounding(args)
 
     if args.subcommand in ("discover-models", "discover_models"):

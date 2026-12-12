@@ -19,7 +19,7 @@ Antigravity、Codex、Claude Code、DeepSeek Harness 四个客户端共享同一
 - [cae-axioms 技能](template/user-guard/skills/cae-axioms/SKILL.md)：冻结保护的形式化核验资产（包含 `0 -> 1 -> (2M | 2E) -> 3` 单向分册、零 Mathlib 依赖的四份 Lean 4 兼容骨架、四份相继式签名模块与内核审计驱动 `KernelAudit.lean`、`axiom_kernel.py` 带类型相继式核验与有限模型求值，以及兼容双档状态机 `axiom_gate.py` 与 `packet_replay` 独立复演）。
 - [cae-harness 技能](template/user-guard/skills/cae-harness/SKILL.md)：提供跨四客户端与 CI 通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`（含 `.tex` 论文科学数值与定理量词守恒校验）、跨端调用脚本 `peer_agent.py`、本机模型探测 `discover-models` 与云盘只读导出 `sync-mirror`。
 - [cae-writing 技能](template/user-guard/skills/cae-writing/SKILL.md)：提供“核心科学问题提纲 → 完整前提与图表事实清单 → 独立上下文连贯执笔”三阶段隔离流程、学术与软件技术文档双侧语体规范，以及配合 `--preset clean` 净室盲读与 `check-grounding` 的成稿校验，不注册常驻钩子。
-- [fleet-evolve 技能](template/user-guard/skills/fleet-evolve/SKILL.md)：仅留本配置仓库开展客户端协议巡检与版本维护，不向业务课题宿主目录分发。
+- [fleet-evolve 技能](template/user-guard/skills/fleet-evolve/SKILL.md)：仅在上游仓库手动使用。每次手动要求全量扫描或全面更新时，先按技能规程执行 `install.py --full-scan`，核对四家载体、运行环境与未验证项。实施更新后按同一范围复扫。不得以单侧 `--audit-upgrade` 替代全量检查。
 
 [fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json) 集中定义五类任务角色（`orchestrator`、`math`、`code`、`review`、`fast`）、`native_agent_profiles`、`runtime_tunables`、`subscription_matrix` 与 `capability_ledger`。本机私有配置写入同目录不进 Git 的 `fleet_profile.local.json`（安装、升级与 `--uninstall` 全程自动保留）。子代理卡片描述统一由 [agents_spec.json](template/_shared/agents_spec.json) 维护。常驻文档不硬编码时期性模型名、静态日期或版本号数字；当前版本以 `template/user-guard/plugin.json` 为唯一真源，变更历史记入 `CHANGELOG.md`。
 
@@ -36,7 +36,7 @@ Antigravity、Codex、Claude Code、DeepSeek Harness 四个客户端共享同一
 | 组成部分 | 归属路径 | 修改与校验要求 |
 | --- | --- | --- |
 | 仓库主体代码与文档 | `install.py`、`install.ps1`、`install.sh`、`template/user-guard/hooks/`、`template/_shared/agents_spec.json`、`cae_harness.py`、`coverage_gate.py`、`release_gate.py`、`peer_agent.py`、`cae-axioms/` 全部脚本与 `lean/`、`fleet_state.py`、`ccswitch_admin.py`、说明文档与 `tests/` | 受 Git、全量离线单测、全追踪文件 `core_sha256` 校验锁及 `fleet_state.py` 双子进程复核保护；仅按明确批准的工程需求修改，且 `cae-axioms` 验证语义保持冻结。 |
-| 配置巡检与能力基线 | `fleet_profile.json`、`fleet_profile.local.json`（不进 Git）、`fleet-evolve`、`install.py --audit-upgrade` | 只读探测四客户端版本与可用模型，调整推荐配置或运行阈值前须经用户确认。 |
+| 配置巡检与能力基线 | `fleet_profile.json`、`fleet_profile.local.json`（不进 Git）、`fleet-evolve`、`install.py --full-scan`、`install.py --audit-upgrade` | 只读探测四客户端版本与可用模型，调整推荐配置或运行阈值前须经用户确认。 |
 | 客户端分发产物 | `~/.gemini/config/plugins/user-guard/`、`~/.codex/`、`~/.claude/`、`~/.dsh/` | 由 `install.py` 原子同步；`--uninstall` 仅剥离受管围栏与受管脚本，保留用户自定义规则与 `fleet_profile.local.json`。 |
 
 公开文档按目标读者分为四级单源维护，不跨文档重复抄录细则，由 `cae_harness.py check-grounding --target . --strict --doc-hygiene` 校验受众边界、字节预算与词法一致性：

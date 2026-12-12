@@ -92,6 +92,9 @@ def classify_layer(rel_path: str) -> int:
         "install.py",
         "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
         "template/user-guard/skills/fleet-evolve/scripts/fleet_state.py",
+        "template/user-guard/skills/fleet-evolve/scripts/fleet_scan.py",
+        "template/user-guard/skills/fleet-evolve/scripts/surface_inventory.py",
+        "template/user-guard/skills/fleet-evolve/scripts/surface_releases.py",
     ):
         return 4
 

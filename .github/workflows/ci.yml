@@ -142,6 +142,10 @@ jobs:
                   tail = " | ".join(line.strip() for line in (inst_smoke.stdout + "\n" + inst_smoke.stderr).splitlines() if line.strip())[-800:]
                   emit_ci_error(f"Installed-dir hook smoke suite failed (exit {inst_smoke.returncode}): {tail}")
                   raise SystemExit(inst_smoke.returncode)
+              inst_env.update(USER_GUARD_INSTALLED_CODEX_DIR=str(base / "all_codex"),
+                              USER_GUARD_INSTALLED_CLAUDE_DIR=str(base / "all_claude"))
+              subprocess.run([*py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_quiet_recovery.py"],
+                             cwd=repo, env=inst_env, check=True)
               assert (report.get("errors") == [] if "errors" in report else True) and not report.get("read_errors"), report
               assert set(report["summary"]["recommended_actions"]) <= {"refresh_codex_model_catalog"}, report["summary"]
               assert set(report["summary"].get("evaluated_clients") or []) == {"antigravity", "codex", "claude", "dsh"}, report["summary"]

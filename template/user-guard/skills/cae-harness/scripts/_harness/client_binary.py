@@ -54,7 +54,44 @@ def _search_dirs():
             yield Path(item)
 
 
-def _system_dirs(name: str, home: Path):
+def windows_codex_package() -> tuple[str | None, str | None]:
+    """通过注册表只读读取当前用户的 Codex 应用包位置，不启动外部进程且零磁盘写入。"""
+    try:
+        import winreg
+
+        key_path = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+        locations = []
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as root_key:
+            count = winreg.QueryInfoKey(root_key)[0]
+            for idx in range(count):
+                try:
+                    sub_name = winreg.EnumKey(root_key, idx)
+                except OSError:
+                    continue
+                identity = re.fullmatch(r"OpenAI\.Codex_(\d+(?:\.\d+){3})_[\w.-]+", sub_name, re.I)
+                if not identity:
+                    continue
+                try:
+                    with winreg.OpenKey(root_key, sub_name) as sub_key:
+                        loc, _ = winreg.QueryValueEx(sub_key, "PackageRootFolder")
+                except OSError:
+                    continue
+                if isinstance(loc, str) and _local(loc.strip()) and ".." not in Path(loc.strip()).parts:
+                    ver = tuple(int(part) for part in identity[1].split("."))
+                    locations.append((ver, loc.strip()))
+        for _, location in sorted(locations, reverse=True):
+            app = Path(location) / "app"
+            cli, desktop = app / "resources/codex.exe", app / "Codex.exe"
+            cli = str(cli) if cli.is_file() else None
+            desktop = str(desktop) if desktop.is_file() else None
+            if cli or desktop:
+                return cli, desktop
+    except (ImportError, OSError, ValueError):
+        pass
+    return None, None
+
+
+def _system_dirs(name: str, home: Path, *, include_msix=True):
     if not _WINDOWS:
         if name == "dsh":
             yield Path("/opt/DeepSeek Harness/resources/runtime/cli/bin")
@@ -77,6 +114,10 @@ def _system_dirs(name: str, home: Path):
                 yield from sorted(p.parent for p in root.glob("*/codex.exe"))
             except OSError:
                 pass
+        if include_msix and home == Path.home():
+            bundled, _ = windows_codex_package()
+            if bundled:
+                yield Path(bundled).parent
 
 
 def _dsh_override():
@@ -98,8 +139,12 @@ def _locations(name, home, candidates, override):
         if _WINDOWS:
             directories.append(("npm", home / "AppData/Roaming/npm"))
     directories.append(("local", home / ".local/bin"))
-    directories.extend(("system", d) for d in _system_dirs(name, home))
+    directories.extend(("system", d) for d in _system_dirs(name, home, include_msix=not candidates))
     for source, directory in directories:
+        if (_WINDOWS and name == "codex" and source == "system"
+                and directory.name.lower() == "resources" and directory.parent.name.lower() == "app"):
+            yield "msix", directory / "codex.exe"
+            continue
         for suffix in ((".exe", ".cmd", ".bat") if _WINDOWS else ("",)):
             yield source, directory / (name + suffix)
     for item in candidates:

@@ -83,10 +83,10 @@ def _run_native_handoff(
     import handoff_gate  # noqa: E402
 
     ev_payload = dict(payload)
-    if event and not ev_payload.get("hook_event_name"):
+    if event:
         ev_payload["hook_event_name"] = event
     try:
-        return handoff_gate._handle_native_handoff(
+        result = handoff_gate._handle_native_handoff(
             ev_payload,
             handoff_dir,
             eff_mode if eff_mode is not None else "advisory",
@@ -95,9 +95,13 @@ def _run_native_handoff(
             _mode_explicit=mode_explicit,
             _limit_explicit=limit_explicit,
         )
-    except Exception as exc:
+        # 交接模块的例行提示作为模型上下文保留。真实告警和阻断仍按客户端协议传递。
+        if (event == "SessionStart" and result.get("systemMessage")
+                and result["systemMessage"] == result.get("hookSpecificOutput", {}).get("additionalContext")):
+            result.pop("systemMessage")
+        return result
+    except Exception:
         label = "Claude" if client == "claude" else "Codex"
-        sys.stderr.write(f"{label} handoff hook: {exc}\n")
         if event == "PreToolUse":
             return pre_tool_failure(client, "【user-guard】无法核实会话交接状态，请重试该工具。")
         return {"systemMessage": f"{label} 长会话门禁本次处理失败，未更新保护状态；请检查钩子错误。"}
@@ -196,7 +200,7 @@ def dispatch_hook_event(
     if client == "antigravity":
         if ev in ("SessionStart", "PreInvocation"):
             import session_context_loader  # noqa: E402
-            return session_context_loader.handle_context_check(payload, event_name=ev)
+            return session_context_loader.handle_context_check({**payload, "_client": client}, event_name=ev)
         if ev == "PreToolUse":
             import status_guard  # noqa: E402
             return status_guard.handle_pre_tool_use(payload)
@@ -236,18 +240,23 @@ def dispatch_hook_event(
         )
         try:
             r1 = loader(payload, state_dir_str=str(session_ctx_dir), log_path_str=str(session_ctx_log))
-        except Exception as exc:
-            err_cap = int(session_context_loader._resolve_loader_policy(client)["inline_total_chars"])
-            err_text = f"恢复来源：{'Claude ' if client == 'claude' else 'Codex '}{payload.get('source', 'unknown')}\n提取状态：异常（{exc}）"
-            r1 = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": err_text[:err_cap]}}
+        except Exception:
+            r1 = {"systemMessage": "【user-guard】会话上下文恢复失败，请核对近期指令及课题基准。"}
         r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
         return _merge_session_start_responses(r1, r2)
 
     if ev == "PostCompact":
         import session_context_loader  # noqa: E402
-        r1 = session_context_loader.handle_context_check({**payload, "source": "postcompact"}, event_name="PostCompact")
-        r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
-        return _merge_session_start_responses(r1, r2)
+        handoff = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
+        if handoff:
+            return handoff
+        try:
+            return session_context_loader.handle_context_check(
+                {**payload, "source": "postcompact", "stateDir": str(session_ctx_dir), "_client": client},
+                event_name=ev,
+            )
+        except Exception:
+            return {"systemMessage": "【user-guard】压缩后检查失败，请核对近期指令。"}
 
     if ev == "UserPromptSubmit":
         if client == "codex":

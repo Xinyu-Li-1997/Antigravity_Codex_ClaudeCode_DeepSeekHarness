@@ -54,15 +54,17 @@ def _handle_native_handoff(
     if mode == "off":
         return {}
 
-    handoff_dir.mkdir(parents=True, exist_ok=True)
     ev = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
     sid = str(payload.get("session_id") or payload.get("conversationId") or "session")
     if ev in ("SessionStart", "PostCompact"):
-        hf = handoff_dir / f"{sid}.json"
-        try:
-            hf.write_text(json.dumps({"session_id": sid, "client": client, "event": ev}, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
+        from _lib import uguard_core
+        if not user_words.valid_session_id(sid) or sid.casefold() == "policy":
+            return {"systemMessage": "【user-guard】会话标识无效，未写入交接记录。"}
+        uguard_core.atomic_write_json(handoff_dir / f"{sid}.json",
+                                      {"session_id": sid, "client": client, "event": ev},
+                                      reject_hardlink=True)
+        if ev == "PostCompact":
+            return {}
         label = "Codex" if client == "codex" else ("Claude" if client == "claude" else "Antigravity")
         reminder = f"【user-guard】{label} 长会话交接状态已同步：建议适时整理交接文件。"
         return {

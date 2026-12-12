@@ -6,12 +6,15 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 import install
+sys.path.insert(0, str(ROOT / "template/user-guard/skills/cae-harness/scripts"))
+from _harness import client_binary
 
 
 class FleetSelectionTests(unittest.TestCase):
@@ -65,6 +68,73 @@ class FleetSelectionTests(unittest.TestCase):
         self.assertEqual(info["codex"]["native_binary"],fake["path"])
         self.assertNotIn("path",info["codex"]["cli_candidates"][0])
         self.assertEqual(install._audit_cli(info["codex"])["version"],"0.177.3")
+
+    def test_windows_verified_cli_keeps_registered_msix_and_standalone(self):
+        package = self.home / "WindowsApps/OpenAI.Codex_26.1000.1.0_x64__fixture/app"
+        bundled, desktop = package / "resources/codex.exe", package / "Codex.exe"
+        standalone = self.home / ".local/share/codex-package/bin/codex.exe"
+        versions = {bundled:"0.181.0"}
+        for exe in (bundled, desktop, standalone):
+            exe.parent.mkdir(exist_ok=True, parents=True)
+            exe.touch()
+        windows = SimpleNamespace(name="nt", environ={}, devnull=os.devnull)
+        with patch.object(install, "os", windows), patch.object(install, "_is_wsl", return_value=False), \
+                patch.object(install, "_windows_app_binaries", return_value=(None, None)), \
+                patch.object(install, "_native_cli", side_effect=lambda n,h: str(standalone)
+                             if n=="codex" and standalone in versions else None), \
+                patch.object(install, "_find_windows_codex_package", return_value=(str(bundled),str(desktop))) as find, \
+                patch.object(install, "detect_zotero_mcp_executable", return_value=None), \
+                patch.object(install, "_client_resolver", return_value=client_binary.resolve_client_binary), \
+                patch.object(Path, "home", return_value=self.home), \
+                patch.object(client_binary, "_WINDOWS", True), \
+                patch.object(client_binary, "_search_dirs", return_value=[]), \
+                patch.object(client_binary, "_system_dirs", return_value=[]), \
+                patch.object(client_binary, "_executable", side_effect=lambda n,p,*_:p if p in versions else None), \
+                patch.object(client_binary, "_probe", side_effect=lambda n,p,t:(versions[p],"ok")):
+            for version, expected in ((None,bundled),("0.180.0",bundled),("0.182.0",standalone)):
+                with self.subTest(standalone=version):
+                    if version:
+                        versions[standalone] = version
+                    info = install.detect_installed_apps(verify_cli=True, local_only=True)["codex"]
+                    self.assertEqual(info["native_desktop_binary"], str(desktop))
+                    self.assertEqual(info["native_binary"], str(expected))
+                    self.assertTrue(info["cli_selected"])
+                    self.assertEqual(info["cli_version"], versions[expected])
+                    self.assertCountEqual([row["version"] for row in info["cli_candidates"]], list(versions.values()))
+                    self.assertIn("msix_bundled", [row["distribution"] for row in info["cli_candidates"]])
+                    self.assertNotIn(str(self.home), str(info["cli_candidates"]))
+            self.assertEqual(find.call_count, 3)
+
+    def test_cross_side_and_untrusted_paths_are_not_cli_candidates(self):
+        info = {"codex":{"native_binary":"unverified", "interop_evidence":[{"binary":"other-side"}]}}
+        with patch.object(install, "_client_resolver") as resolver:
+            resolver.return_value.return_value = dict(path=None,version=None,candidates=[],status="not_found")
+            install._select_installed_cli(info)
+        self.assertFalse(resolver.return_value.call_args.kwargs.get("candidates"))
+        self.assertFalse(info["codex"]["cli_selected"])
+
+    def test_model_discovery_and_dispatch_share_msix_candidate(self):
+        from _harness.upstream_audit import _cli_evidence
+        from peer_agent import resolve_target_binary
+
+        app = self.home / "WindowsApps/OpenAI.Codex_26.1000.1.0_x64__fixture/app"
+        bundled = app / "resources/codex.exe"
+        bundled.parent.mkdir(parents=True)
+        bundled.touch()
+        desktop = app / "Codex.exe"
+        desktop.touch()
+        with patch.object(client_binary, "_WINDOWS", True), \
+                patch.object(Path, "home", return_value=self.home), \
+                patch.object(client_binary, "_search_dirs", return_value=[]), \
+                patch.object(client_binary, "_local", side_effect=lambda raw:Path(raw).is_relative_to(self.home)), \
+                patch.object(client_binary, "windows_codex_package", return_value=(str(bundled),str(desktop))), \
+                patch.object(client_binary, "_probe", return_value=("0.181.0","ok")) as probe:
+            report = _cli_evidence("codex", self.home, self.home / ".codex")
+            self.assertEqual(report["cli_source"],"msix")
+            self.assertEqual(report["cli_version"],"0.181.0")
+            self.assertEqual(resolve_target_binary("codex"),str(bundled))
+            self.assertEqual([c.args[1] for c in probe.call_args_list],[bundled,bundled])
+            self.assertNotIn("WindowsApps", json.dumps(report))
 
     def test_active_families(self):
         rules = self.profile["client_catalog_rules"]

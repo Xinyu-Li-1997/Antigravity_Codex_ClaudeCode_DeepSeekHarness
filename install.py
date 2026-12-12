@@ -980,41 +980,11 @@ def _newer_executable(candidate: str, current: str) -> bool:
 
 
 def _find_windows_codex_package() -> Tuple[Optional[str], Optional[str]]:
-    """通过注册表只读读取当前用户的 Codex 应用包位置，不启动外部进程且零磁盘写入。"""
+    """使用与本机模型发现和跨端调度相同的商店包登记来源。"""
     if not _is_windows():
         return None, None
-    try:
-        import winreg
-
-        key_path = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
-        locations: List[Tuple[Tuple[int, ...], str]] = []
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as root_key:
-            count = winreg.QueryInfoKey(root_key)[0]
-            for idx in range(count):
-                try:
-                    sub_name = winreg.EnumKey(root_key, idx)
-                except OSError:
-                    continue
-                if not sub_name.lower().startswith("openai.codex_"):
-                    continue
-                try:
-                    with winreg.OpenKey(root_key, sub_name) as sub_key:
-                        loc, _ = winreg.QueryValueEx(sub_key, "PackageRootFolder")
-                except OSError:
-                    continue
-                if isinstance(loc, str) and loc.strip():
-                    parts = sub_name.split("_")
-                    ver = tuple(int(part) for part in parts[1].split(".") if part.isdigit()) if len(parts) > 1 else ()
-                    locations.append((ver, loc.strip()))
-        for _, location in sorted(locations, reverse=True):
-            app = Path(location) / "app"
-            cli = _first_executable([app / "resources" / "codex.exe"], windows=True)
-            desktop = _first_executable([app / "Codex.exe"], windows=True)
-            if cli or desktop:
-                return cli, desktop
-    except (ImportError, OSError, ValueError):
-        pass
-    return None, None
+    module = _client_binary_module()
+    return module.windows_codex_package() if module else (None, None)
 
 
 def _decode_wsl_reg_output(raw: bytes, reg_exe: str, reg_cwd: Optional[str]) -> Optional[str]:
@@ -1349,7 +1319,7 @@ def _release_comparison(current, target):
     return "current" if actual == expected else ("update_available" if actual < expected else "newer_than_snapshot")
 
 
-def _client_resolver():
+def _client_binary_module():
     # 仅加载安装器所在上游模板，不从业务目录或第三方客户端导入。
     source = Path(__file__).resolve().parent / "template/user-guard/skills/cae-harness/scripts/_harness/client_binary.py"
     if not source.is_file():
@@ -1358,10 +1328,34 @@ def _client_resolver():
     module = ModuleType("_fleet_client_binary")
     module.__file__ = str(source)
     exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
-    return module.resolve_client_binary
+    return module
 
 
-def _select_installed_cli(detection):
+def _client_resolver():
+    module = _client_binary_module()
+    return module.resolve_client_binary if module else None
+
+
+def _cli_candidate_summary(name, item, selected_path):
+    """分辨同名程序来自哪个软件包，只在进程内使用绝对路径。"""
+    path = item.get("path")
+    normalized = str(path or "").replace("\\", "/").casefold()
+    channel = "other"
+    if name == "codex" and "/windowsapps/" in normalized and "/app/resources/" in normalized:
+        channel = "msix_bundled"
+    elif name == "codex" and "/openai/codex/bin/" in normalized:
+        channel = "desktop_managed"
+    elif name == "codex" and "/codex-package/bin/" in normalized:
+        channel = "standalone"
+    elif name == "dsh" and "/resources/runtime/cli/" in normalized:
+        channel = "desktop_bundled"
+    elif "/node_modules/" in normalized or "/npm/" in normalized or "/.npm-global/" in normalized:
+        channel = "npm"
+    return {**{k: item.get(k) for k in ("source", "version", "status")},
+            "distribution": channel, "selected": bool(path and path == selected_path)}
+
+
+def _select_installed_cli(detection, *, codex_msix=None):
     """保留目录和桌面端安装证据，另记录可执行的本侧 CLI 及其全部候选。"""
     resolve = _client_resolver()
     if not resolve:
@@ -1370,12 +1364,15 @@ def _select_installed_cli(detection):
         info = detection.get(key)
         if not info:
             continue
-        selected = resolve(name, home=Path.home())
+        if name == "codex" and codex_msix:
+            selected = resolve(name, home=Path.home(), candidates=(("msix", codex_msix),))
+        else:
+            selected = resolve(name, home=Path.home())
         info["native_binary"] = selected["path"]
         info["cli_selected"] = bool(selected["path"])
         info["cli_selection_status"] = selected["status"]
         info["cli_version"] = selected["version"]
-        info["cli_candidates"] = [{k: item.get(k) for k in ("source","version","status")}
+        info["cli_candidates"] = [_cli_candidate_summary(name, item, selected["path"])
                                   for item in selected["candidates"]]
         if selected["candidates"]:
             info.update(native_installed=True, native_status="executable_detected")
@@ -1568,7 +1565,7 @@ def _probe_client_capabilities(
     return matrix, evolution_signals, manifest_failed
 
 
-def detect_installed_apps(*, verify_cli: bool = False) -> Dict[str, Any]:
+def detect_installed_apps(*, verify_cli: bool = False, local_only: bool = False) -> Dict[str, Any]:
     """
     只读探测四端客户端与 CC Switch（区分本侧原生与跨子系统互操作）。
     """
@@ -1581,8 +1578,11 @@ def detect_installed_apps(*, verify_cli: bool = False) -> Dict[str, Any]:
     cc_db = home / ".cc-switch" / "cc-switch.db"
 
     wsl = _is_wsl()
-    windows_home = _probe_wsl_windows_profile_dir() if wsl else None
-    wsl_probe = _probe_windows_wsl() if os.name == "nt" else None
+    windows_home = _probe_wsl_windows_profile_dir() if wsl and not local_only else None
+    wsl_probe = _probe_windows_wsl() if os.name == "nt" and not local_only else None
+
+    # 单独保存本侧商店包。原生命令优先级与 WSL 互操作结果不替代该候选。
+    native_msix = _find_windows_codex_package() if os.name == "nt" else (None, None)
 
     def _prefer_codex_package_binaries(
         cur_cli: Optional[str],
@@ -1621,8 +1621,7 @@ def detect_installed_apps(*, verify_cli: bool = False) -> Dict[str, Any]:
             local_app = Path(os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local"))
             _, desktop = _windows_app_binaries(home, local_app, name)
             if name == "codex":
-                pkg_cli, pkg_desktop = _find_windows_codex_package()
-                cli, desktop = _prefer_codex_package_binaries(cli, desktop, pkg_cli, pkg_desktop, home)
+                cli, desktop = _prefer_codex_package_binaries(cli, desktop, *native_msix, home)
         elif name == "agy":
             cand_desk = _first_executable([
                 home / ".local/bin/antigravity",
@@ -1636,7 +1635,7 @@ def detect_installed_apps(*, verify_cli: bool = False) -> Dict[str, Any]:
 
         evidence = []
         interop_complete = not wsl
-        if wsl:
+        if wsl and not local_only:
             found = shutil.which(name)
             win_cli = shutil.which(f"{name}.exe") or (found if _is_mnt_windows_path(found) else None)
             if name == "codex" and win_cli and "/microsoft/windowsapps/" in Path(win_cli).as_posix().lower():
@@ -1684,7 +1683,8 @@ def detect_installed_apps(*, verify_cli: bool = False) -> Dict[str, Any]:
     cl["target_claude_home"] = str(claude_root)
     dsh["target_dsh_home"] = str(dsh_root)
     if verify_cli:
-        _select_installed_cli({"antigravity":ag, "codex":cx, "claude":cl, "dsh":dsh})
+        _select_installed_cli({"antigravity": ag, "codex": cx, "claude": cl, "dsh": dsh},
+                              codex_msix=native_msix[0])
     else:
         dsh.update(_probe_dsh_hook_capability(None))
     cc.update(db_path=str(cc_db), db_exists=cc_db.is_file())
@@ -5628,7 +5628,7 @@ def audit_upgrade_status(
             (claude_root, "<claude>"), (dsh_root, "<dsh>"), (ccswitch_db.parent, "<ccswitch>"),
             (repo_root, "<repo>"),
         ]
-        if detection.get("is_wsl") and not is_sandbox_run:
+        if detection.get("is_wsl") and not is_sandbox_run and not detection.get("local_only"):
             win_home = _probe_wsl_windows_profile_dir()
             if win_home is not None:
                 roots.append((win_home, "<home>"))
@@ -6690,15 +6690,46 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
     return {"status": "ok", "dry_run": dry_run, "touched": removed_targets}
 
 
+def _manual_scan(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """单独解析手动只读入口。任何安装选项和缩写都不能落入写入路径。"""
+    scan = argparse.ArgumentParser(description="四客户端全量巡检", allow_abbrev=False)
+    scan.add_argument("--full-scan", action="store_true", required=True)
+    scan.add_argument("--local-only", action="store_true")
+    scan.add_argument("--offline", action="store_true")
+    scan.parse_args()
+    root = Path(__file__).resolve().parent
+    folder = root / "template/user-guard/skills/fleet-evolve/scripts"
+    harness = root / "template/user-guard/skills/cae-harness/scripts"
+    for source in (folder / "fleet_scan.py", folder / "surface_inventory.py", folder / "surface_releases.py",
+                   harness / "_harness/upstream_audit.py"):
+        _validate_path(source, directory=False, allow_hardlinks=True)
+        if not source.is_file():
+            parser.error("--full-scan 需要完整的上游配置仓库")
+    with _zero_disk_write_audit_scope():
+        prior_path = sys.path[:]
+        sys.path[:0] = [str(folder), str(harness)]
+        try:
+            import fleet_scan
+            report = fleet_scan.scan(root, sys.modules[__name__], offline=args.offline, local_only=args.local_only)
+        finally:
+            sys.path[:] = prior_path
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if not report["summary"]["inventory_complete"]:
+        raise SystemExit(2)
+
+
 def main() -> None:
     """先解析参数、完成各端预检，再按预演或正式安装路径执行。"""
-    parser = argparse.ArgumentParser(description="Antigravity、Codex、Claude Code 与 DeepSeek Harness 统一配置安装脚本")
+    parser = argparse.ArgumentParser(description="Antigravity、Codex、Claude Code 与 DeepSeek Harness 统一配置安装脚本", allow_abbrev=False)
     parser.add_argument(
         "--app",
         choices=("auto", "all", "both", "antigravity", "codex", "claude", "dsh"),
         default="auto",
         help="auto 按已安装集合配置；both 仅反重力加 Codex；all 配置四端（按需接入 DSH）；也可单独指定客户端",
     )
+    parser.add_argument("--full-scan", action="store_true", help="手动只读扫描四家客户端各载体及运行中的对侧环境，查询公开发行源")
+    parser.add_argument("--offline", action="store_true", help="仅配合 --full-scan，跳过公开发行源查询")
+    parser.add_argument("--local-only", action="store_true", help="仅配合 --full-scan，只扫描当前环境")
     parser.add_argument("--probe-apps", action="store_true", help="只读探测四端客户端、CC Switch 与 Zotero，输出 JSON")
     parser.add_argument("--audit-upgrade", action="store_true", help="只读检查各端配置、CC Switch 卡片与本地模型列表同步状态，输出 JSON")
     parser.add_argument("--uninstall", action="store_true", help="精确卸载选定客户端上的受管插件、钩子、只读子代理与标准规则头段（保留用户自定义配置与数据）")
@@ -6737,6 +6768,8 @@ def main() -> None:
     model_options.add_argument("--sync-model-defaults", action="store_true", help="用本机模型目录覆盖已有默认模型与挡位")
     parser.add_argument("--no-sandbox-config", action="store_true", help="跳过 Codex 项目目录边界硬约束配置（workspace-write + on-request）")
     args = parser.parse_args()
+    if args.full_scan or args.offline or args.local_only:
+        return _manual_scan(parser, args)
 
     if args.codex_handoff_compactions is not None and args.codex_handoff_compactions < 0:
         parser.error("--codex-handoff-compactions 必须为非负整数")

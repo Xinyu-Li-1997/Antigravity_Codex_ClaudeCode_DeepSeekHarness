@@ -793,8 +793,9 @@
         },
         "latest_cli_version": "0.2.2-rc.5",
         "release_source": "https://registry.npmjs.org/@deepseek-ai/dsh/latest",
-        "tested_desktop_version": "0.2.2-rc.5",
-        "tested_scope": "windows_version_help"
+        "tested_desktop_version": "0.3.0-rc.1",
+        "tested_scope": "windows_desktop_bundled_cli_and_wsl_npm_version_help",
+        "desktop_release_source": "https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml"
       }
     }
   },

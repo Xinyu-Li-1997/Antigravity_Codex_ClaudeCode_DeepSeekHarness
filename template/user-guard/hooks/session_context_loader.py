@@ -3,7 +3,7 @@
 """session_context_loader.py - 三端统一会话上下文注入与三源压缩回看微内核 (user-guard)。
 
 职责：
-1. SessionStart(compact/resume) 与 PostCompact 事件触发时执行三源压缩记忆置顶回看：
+1. SessionStart(compact/resume) 注入三源恢复内容，PostCompact 不重复投递正文：
    - 用户对话源 (历轮用户原话，预算 ~4,000 字符)
    - 主对话源 (主会话决策与课题锚点 .cae/project_anchors.md，预算 ~1,500 字符)
    - 子代理源 (工兵回执 subagent_receipts/*.json 容错解析，预算 ~2,000 字符)
@@ -160,7 +160,8 @@ def build_compaction_context(work_dir: Path, payload: Dict[str, Any]) -> str:
     return full_context
 
 
-def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any], max_chars: int = BUDGET_USER_WORDS) -> str:
+def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any],
+                                max_chars: int = BUDGET_USER_WORDS, *, placeholder: bool = True) -> str:
     """提取历轮用户原话板块。"""
     transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or payload.get("transcript")
     records: List[Dict[str, Any]] = []
@@ -182,8 +183,10 @@ def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any], max_cha
     state_dir_str = str(payload.get("stateDir") or os.environ.get("USER_GUARD_STATE_DIR") or os.environ.get("PLUGIN_DATA") or "")
     state_dir = Path(state_dir_str) if state_dir_str else None
 
-    if not records and sid:
-        # 1. 尝试从 Codex SQLite 或 sessions/rollout 恢复
+    if not user_words.valid_session_id(sid):
+        sid = ""
+    if not records and sid and payload.get("_client", "codex") == "codex":
+        # 1. 仅允许 Codex 从本端 SQLite 或 sessions/rollout 恢复
         try:
             from _lib import transcript_adapter
             records = transcript_adapter.recover_codex_session_user_words(sid)
@@ -216,6 +219,8 @@ def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any], max_cha
             formatted = "### 用户对话历史\n... [较早轮次已折叠]\n" + formatted
         return formatted
 
+    if not placeholder:
+        return ""
     # 若未找到历史记录，输出规范占位
     return "### 用户对话历史\n（会话历轮原话已完成压缩，当前处于首轮恢复或暂无外置记录）"
 
@@ -235,6 +240,8 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
         conv_id = str(payload.get("conversationId") or payload.get("session_id") or "unknown_session").strip()
         state_dir_str = os.environ.get("PLUGIN_DATA") or os.environ.get("USER_GUARD_STATE_DIR") or ""
         state_dir = Path(state_dir_str) if state_dir_str else Path.home() / ".gemini" / "antigravity" / "hooks" / "state"
+        if not user_words.valid_session_id(conv_id):
+            return {"injectSteps": [{"systemMessage": {"systemMessage": "【user-guard】会话标识无效，未恢复交接记录。"}}]}
         state_file = state_dir / f"{conv_id}_compaction.json"
         st: Dict[str, Any] = {}
         if state_file.is_file():
@@ -274,13 +281,13 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
                 pass
 
         def _save_st() -> None:
-            state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            from _lib import uguard_core
+            uguard_core.atomic_write_json(state_file, st, reject_hardlink=True)
             gate_f = state_dir / f"{conv_id}_handoff_gate.json"
             if has_banner or st.get("drainActive"):
-                gate_f.write_text(json.dumps({"phase": "drain", "drainActive": True}, ensure_ascii=False), encoding="utf-8")
+                uguard_core.atomic_write_json(gate_f, {"phase": "drain", "drainActive": True}, reject_hardlink=True)
             elif not gate_f.is_file():
-                gate_f.write_text(json.dumps({"phase": "active"}, ensure_ascii=False), encoding="utf-8")
+                uguard_core.atomic_write_json(gate_f, {"phase": "active"}, reject_hardlink=True)
 
         if has_banner:
             st["drainActive"] = True
@@ -314,7 +321,14 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
 
         return {"injectSteps": []}
 
-    # Codex / Claude
+    # PostCompact 不支持 additionalContext。只在 Codex 没有可用原话时给出短告警。
+    # 不向警告字段（包括 stderr）复制转录、文件路径或异常文本。
+    if event_name == "PostCompact":
+        if client == "codex" and not _extract_user_words_section(work_dir, payload, placeholder=False):
+            return {"systemMessage": "【user-guard】Codex 长会话未找到可恢复的用户原话，请核对近期指令。"}
+        return {}
+
+    # Codex 和 Claude 的 SessionStart 通过模型上下文字段恢复，界面无需显示正文。
     if is_compact:
         context_text = build_compaction_context(work_dir, payload)
         return {
@@ -322,7 +336,6 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
                 "hookEventName": event_name,
                 "additionalContext": context_text,
             },
-            "systemMessage": context_text,
         }
 
     # 首次启动或正常轮次：轻量注入课题锚点
@@ -335,7 +348,6 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
             "hookEventName": event_name,
             "additionalContext": anchors,
         },
-        "systemMessage": anchors,
     }
 
 
@@ -386,14 +398,19 @@ def handle_codex_session_start(
     if user_words.valid_session_id(sid):
         from _lib import uguard_core
         ctx = res.get("hookSpecificOutput", {}).get("additionalContext") or ""
-        uguard_core.atomic_write_text(state_dir / "recovery-context" / f"{sid}.md", ctx, reject_hardlink=True)
-        transcript = payload.get("transcript_path")
-        if transcript and Path(transcript).is_file() and Path(transcript).suffix == ".jsonl":
-            records = user_words.extract_user_words(Path(transcript))
-            if records:
-                root = state_dir.parent if state_dir.name == "session-context" else state_dir
-                uguard_core.atomic_write_text(root / "user-words" / f"{sid}.md",
-                    user_words.format_user_words_markdown(records), reject_hardlink=True)
+        try:
+            if ctx:
+                uguard_core.atomic_write_text(state_dir / "recovery-context" / f"{sid}.md", ctx, reject_hardlink=True)
+            transcript = payload.get("transcript_path")
+            if transcript and Path(transcript).is_file() and Path(transcript).suffix == ".jsonl":
+                records = user_words.extract_user_words(Path(transcript))
+                if records:
+                    root = state_dir.parent if state_dir.name == "session-context" else state_dir
+                    uguard_core.atomic_write_text(root / "user-words" / f"{sid}.md",
+                        user_words.format_user_words_markdown(records), reject_hardlink=True)
+        except (OSError, ValueError):
+            res["systemMessage"] = "【user-guard】Codex 恢复记录保存失败，请检查状态目录。"
+
     _append_session_context_log(log_path_str, "codex", payload, res)
     return res
 
@@ -420,15 +437,15 @@ def consume_native_initial_anchors_once(
 
     # 增量记录用户提问
     prompt_str = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("user_prompt") or "")
-    if sid and prompt_str.strip():
+    if not user_words.valid_session_id(sid):
+        return ""
+    if prompt_str.strip():
         try:
             from _lib import transcript_adapter
             transcript_adapter.append_incremental_user_prompt(st_dir, sid, prompt_str.strip())
         except Exception:
             pass
 
-    if not sid:
-        return ""
     flag_file = st_dir / f"{sid}_anchors_injected.flag"
     if flag_file.is_file():
         return ""

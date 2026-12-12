@@ -798,6 +798,7 @@ def run_peer_agent(
     unsupported = ((launcher and (eff_readonly or not eff_skills or model or effort or resume or prompt
                                   or readonly is not None or skills is not None))
                    or (canon_target == "dsh" and not eff_skills)
+                   or (eff_headed and canon_target == "agy" and not eff_skills)
                    or (eff_headed and canon_target == "codex" and resume))
     if unsupported:
         message = "所选客户端无法落实本次模式或参数，请选择受支持的组合。"

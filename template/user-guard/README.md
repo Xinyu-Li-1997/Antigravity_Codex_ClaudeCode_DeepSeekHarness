@@ -15,7 +15,7 @@
 | [skills/cae-harness/](skills/cae-harness/) | 静态校验、跨客户端调用与云盘导出技能：提供跨四端与 CI 通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`、`discover-models`、`sync-mirror` 及跨端调用脚本 `peer_agent.py`、独立复演证据采集脚本 `packet_review.py`，配公共参数文件 [fleet_profile.json](skills/cae-harness/fleet_profile.json) |
 | [skills/cae-writing/](skills/cae-writing/) | 按需加载的学术与工程技术写作技能：提供“结构提纲 → 前提与数据事实单 → 独立上下文成稿”三阶段流程、双侧语体基准（[prose-baseline.md](skills/cae-writing/references/prose-baseline.md)）与六类学术及软件技术文体参考（不注册常驻钩子） |
 | [skills/cae-axioms/](skills/cae-axioms/) | 冻结保护的形式化公理核验技能：按 `0 -> 1 -> (2M | 2E) -> 3` 单向分册提供带类型相继式核验、有限模型独立求值、纯核 Lean 4 签名与证明校验（由 `KernelAudit.lean` 驱动），以及兼容双档状态机与 `packet_replay` 复演检查（不注册常驻钩子） |
-| [skills/fleet-evolve/](skills/fleet-evolve/) | 仅留本配置仓库维护使用的模型扫描、提案审批记录与发布预检规程（不向普通客户端目录分发） |
+| [skills/fleet-evolve/](skills/fleet-evolve/) | 上游仓库手动全量巡检的[操作规程](skills/fleet-evolve/SKILL.md)，涵盖四家客户端载体与发行通道、配置提案、重启复核和发布预检。扫描入口为 `install.py --full-scan`，仅随仓库源码提供 |
 
 共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)。安装脚本在同步时自动将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/` 及四端 `skills/cae-axioms/scripts/_axiom_lib/uguard_core.py`。
 
