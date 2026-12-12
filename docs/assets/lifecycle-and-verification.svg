@@ -117,7 +117,7 @@
     <text x="54" y="962" class="body">• Claude Code（5 事件）：合并至 settings.json 单进程执行，配合只读子代理写权限禁用与 ccswitch_admin.py 卡片管理工具。</text>
     <text x="54" y="988" class="body">• DeepSeek Harness：当前无外部生命周期钩子（no_lifecycle_hooks），依托内置 plan/goal/subagent、原生文件沙箱与静态校验脚本运行。</text>
     <text x="54" y="1014" class="body">• 宿主非阻塞保护（process_guard.py）：全部钩子受 hook_safety 墙钟超时与内存上限约束，超时自动返回安全默认结果退出，避免阻塞客户端。</text>
-    <text x="54" y="1040" class="body">• 多设备分目录导出（sync_mirror.py）：按主机标签与操作系统分目录存储，支持解压 DSH .jsonl.zstd 并 100% 清除供应商卡片密钥字段。</text>
+    <text x="54" y="1040" class="body">• 多设备分目录导出（sync_mirror.py）：按设备、操作系统与课题隔离文本，供应商卡片须显式选择，仅导出允许的字段。</text>
     <text x="54" y="1066" class="body">• 跨平台一致性：coverage_gate.py、release_gate.py、check-grounding（含 --mode paper）与 cae-axioms 在四客户端及 CI 中判定结果一致。</text>
   </g>
 </svg>

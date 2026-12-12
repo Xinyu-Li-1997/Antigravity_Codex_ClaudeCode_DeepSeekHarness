@@ -12,7 +12,7 @@
 | [rules/AGENTS.md](rules/AGENTS.md) | 四客户端共用的全局工程规则模板 `R0–R11`（以 `<!-- user-guard:managed:start/end -->` 界定受管区段并含 `@client` 条件裁剪标记），同步与卸载时保留围栏前后的用户自定义规则 |
 | [agents/](agents/) | Antigravity 子代理卡片模板（与 [agents_spec.json](../_shared/agents_spec.json) 同源）：含三张 `readonly-*` 只读审查代理与三张指向其余客户端的 `peer-*` 跨端协助卡片 |
 | [hooks/](hooks/) | 三客户端单入口调度脚本 `uguard_hook.py`（服务 Antigravity、Codex 与 Claude Code；DSH 当前为 `no_lifecycle_hooks`）、四份事件处理脚本、`user_words.py` 及底层共享库 `_lib/`（含基础安全模块 `uguard_core.py`、轨迹读取 `transcript_adapter.py`、云盘摘要导出 `sync_mirror.py` 等） |
-| [skills/cae-harness/](skills/cae-harness/) | 静态校验、跨客户端调用与云盘导出技能：提供跨四端与 CI 通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`、`discover-models`、`sync-mirror` 及跨端调用脚本 `peer_agent.py`，配公共参数文件 [fleet_profile.json](skills/cae-harness/fleet_profile.json) |
+| [skills/cae-harness/](skills/cae-harness/) | 静态校验、跨客户端调用与云盘导出技能：提供跨四端与 CI 通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`、`discover-models`、`sync-mirror` 及跨端调用脚本 `peer_agent.py`、独立复演证据采集脚本 `packet_review.py`，配公共参数文件 [fleet_profile.json](skills/cae-harness/fleet_profile.json) |
 | [skills/cae-writing/](skills/cae-writing/) | 按需加载的学术与工程技术写作技能：提供“结构提纲 → 前提与数据事实单 → 独立上下文成稿”三阶段流程、双侧语体基准（[prose-baseline.md](skills/cae-writing/references/prose-baseline.md)）与六类学术及软件技术文体参考（不注册常驻钩子） |
 | [skills/cae-axioms/](skills/cae-axioms/) | 冻结保护的形式化公理核验技能：按 `0 -> 1 -> (2M | 2E) -> 3` 单向分册提供带类型相继式核验、有限模型独立求值、纯核 Lean 4 签名与证明校验（由 `KernelAudit.lean` 驱动），以及兼容双档状态机与 `packet_replay` 复演检查（不注册常驻钩子） |
 | [skills/fleet-evolve/](skills/fleet-evolve/) | 仅留本配置仓库维护使用的模型扫描、提案审批记录与发布预检规程（不向普通客户端目录分发） |

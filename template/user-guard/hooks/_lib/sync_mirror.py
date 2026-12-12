@@ -1,22 +1,11 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""
-sync_mirror.py - L2 宿主微内核云盘动静分离提纯镜像器（仅依赖 Python 3.11+ 标准库与 L0）。
-
-职责边界：
-1. 动静分离：将四端原始高噪声日志（大量工具输出、中间调用、未压缩轨迹）提纯为去噪 Markdown 对话；
-2. 正式工件聚合：提取四端顶级工件（AGY Artifacts、CC Plans、Codex Rules、DSH 脱敏 Profiles）；
-3. 课题锚点与交接快照：拷贝 .cae/project_anchors.md、handoff/ 静态交接区及纯 Markdown 领域技能参考；
-4. CC Switch 供应商卡片 100% 脱敏导出 JSON/MD 快照；
-5. 轻量接入宿主 SessionEnd / Stop 增量调用；未配置 cloud_sync_dir 时 0 开销静默跳过；
-6. 严格单向下沉：仅依赖 Python 标准库与 L0 (uguard_core)，严禁导入 L1/L3/L4。
-"""
+"""按设备、环境和课题隔离的会话摘要、文本工件及可选供应商信息导出。"""
 
 from __future__ import annotations
 
 import contextlib
 import datetime
-import fnmatch
 import hashlib
 import json
 import os
@@ -25,7 +14,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -41,49 +29,101 @@ except ImportError:
     except ImportError:
         import uguard_core as _core
 
-atomic_write_text = getattr(_core, "atomic_write_text", None)
-atomic_write_json = getattr(_core, "atomic_write_json", None)
+_LIMIT = _core.CODEX_META_MAX_LINE_BYTES
+_PRIVATE = re.compile(r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[\w.-]{6,}|Bearer\s+[\w.+/=-]+")
+_FIELD = re.compile(r"""(?ix)(?<![\w.-])(?:["']?[\w.-]{0,128}(?:token|password|secret|credential|api[_-]?key|authorization|auth_header)["']?)\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|[^\n,;]+)""")
+_LOCATION = re.compile(r"(?i)(?:[a-z]:[\\/]+users[\\/]+|/(?:home|Users)/)[^\\/\s]+|(?<!\d)(?:10|127|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}\b|(?i:\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+)")
+_URL = re.compile(r"(?i)\b[a-z]+://[^\s<>]+")
+_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",re.S)
+
+
+def _redact(value: str) -> str:
+    value = _KEY.sub("[REDACTED]", value)
+    if "PRIVATE KEY-----" in value or "\x00" in value:
+        raise ValueError("无法安全导出文本")
+    value = _URL.sub(lambda m: "[REDACTED]" if any(c in m[0] for c in "@?#") else m[0], value)
+    for pattern in (_PRIVATE, _FIELD, _LOCATION):
+        value = pattern.sub("[REDACTED]", value)
+    return value
+
+
+def _checked(path: Path) -> Path:
+    path = path.absolute()
+    if (str(path).startswith(("//", "\\\\")) or ".." in path.parts
+            or any(_core.is_reparse_or_link(p) for p in (*reversed(path.parents), path))):
+        raise ValueError("跳过不安全的镜像路径")
+    return path
+
+
+def _source(path: Path) -> Path:
+    path = _checked(path)
+    st = path.stat()
+    if not path.is_file() or st.st_nlink != 1 or st.st_size > _LIMIT:
+        raise ValueError("导出来源须为大小受限的独立普通文件")
+    return path
+
+
+def _read_stream(stream):
+    raw = stream.read(_LIMIT + 1)
+    if len(raw) > _LIMIT:
+        raise ValueError("导出内容超出上限")
+    return raw.decode("utf-8-sig").replace("\r\n", "\n")
 
 
 def _safe_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if atomic_write_text is not None:
-        try:
-            atomic_write_text(path, content, encoding="utf-8")
-            return
-        except Exception:
-            pass
-    path.write_text(content, encoding="utf-8", errors="replace")
+    _core.atomic_write_text(_checked(path), _redact(content), reject_hardlink=True)
 
 
 def _safe_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if atomic_write_json is not None:
-        try:
-            atomic_write_json(path, data, indent=2, ensure_ascii=False)
-            return
-        except Exception:
-            pass
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _core.atomic_write_json(_checked(path), data, reject_hardlink=True)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 配置与路径解析
-# ─────────────────────────────────────────────────────────────────────────────
+def _copy_text(src: Path, dst: Path, dry_run: bool) -> int:
+    if src.suffix.lower() not in {".txt", ".md", ".csv", ".py", ".patch", ".diff", ".json", ".rules", ".svg", ".yml"}:
+        sys.stderr.write("跳过未经文本脱敏的工件。\n")
+        return 0
+    try:
+        with _source(src).open("rb") as stream:
+            text = _read_stream(stream)
+        if src.name.endswith(".patch.yml"):
+            safe = _sanitize_yaml_content(text)
+        elif src.suffix == ".json":
+            def scrub(obj):
+                if isinstance(obj, list):
+                    return [scrub(item) for item in obj]
+                if isinstance(obj, dict):
+                    return {_redact(k): "[REDACTED]" if _SECRET_KEY.search(k) else scrub(v) for k,v in obj.items()}
+                return _redact(obj) if isinstance(obj, str) else obj
+            value = scrub(json.loads(text))
+        else:
+            safe = _redact(text)
+    except (ValueError, OSError, RecursionError):
+        sys.stderr.write("已跳过无法安全读取或脱敏的文件。\n")
+        return 0
+    if not dry_run:
+        if src.suffix == ".json":
+            _safe_write_json(dst,value)
+        else:
+            _safe_write_text(dst, safe)
+    return 1
+
+
+def _mirror_root(dest: Path, tag: str, root: Path) -> Path:
+    if not re.fullmatch(r"[\w-]+", tag):
+        raise ValueError("设备标签只能包含字母、数字、下划线或连字符")
+    project = os.path.normcase(str(_checked(root).resolve(strict=True)))
+    key = hashlib.sha256(os.fsencode(project)).hexdigest()[:24]
+    return _checked(dest / "mirrors" / tag / _detect_os_side() / key)
+
 
 def _find_fleet_profile_file(repo_root: Optional[Path] = None) -> Optional[Path]:
     env_prof = os.environ.get("CAE_FLEET_PROFILE", "").strip()
     if env_prof:
         p_env = Path(env_prof).expanduser()
         return p_env if p_env.is_file() else None
-    candidates: List[Path] = []
-    if repo_root:
-        candidates.append(repo_root / "template" / "user-guard" / "skills" / "cae-harness" / "fleet_profile.json")
-        candidates.append(repo_root / "fleet_profile.json")
     here = Path(__file__).resolve()
-    # hooks/_lib/sync_mirror.py -> template/user-guard/hooks/_lib -> template/user-guard
-    candidates.append(here.parents[2] / "skills" / "cae-harness" / "fleet_profile.json")
-    candidates.append(Path.home() / ".gemini" / "config" / "plugins" / "user-guard" / "skills" / "cae-harness" / "fleet_profile.json")
+    candidates = [here.parents[2] / "fleet_profile.json"] if here.parent.name == "_harness" else [
+        here.parents[2] / "skills/cae-harness/fleet_profile.json"]
     for cand in candidates:
         if cand.is_file():
             return cand
@@ -244,6 +284,10 @@ def _clean_text_noise(text: str) -> str:
 def _derive_session_id_from_path(fpath: Path) -> str:
     """从四端会话日志路径提取唯一会话 ID（避免 Antigravity transcript.jsonl 与 DSH session.v4.jsonl.zstd 撞名）。"""
     sid = fpath.stem
+    if sid.startswith("rollout-"):
+        uuid = re.search(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",sid)
+        if uuid:
+            return uuid[0]
     while sid.endswith((".jsonl", ".zstd", ".zst")):
         sid = Path(sid).stem
     if sid in ("transcript", "transcript_full") or sid.startswith("session.") or sid == "session":
@@ -261,6 +305,42 @@ def _truncate_middle(s: str, max_chars: int = 160) -> str:
         return s
     half = (max_chars - 5) // 2
     return s[:half] + " ... " + s[-half:]
+
+
+def _compressed_lines(path):
+    """限制解压后读取量。可选后端缺失时使用本机解压器。"""
+    try:
+        from compression import zstd
+    except ImportError:
+        try:
+            import zstandard as zstd
+        except ImportError:
+            zstd = None
+    if zstd is not None:
+        with zstd.open(path, "rb") as stream:
+            return _read_stream(stream).splitlines()
+    if shutil.which("zstd"):
+        command = ["zstd", "-dc", "--", str(path)]
+    elif shutil.which("node"):
+        code = ("process.stdout.write(require('zlib').zstdDecompressSync("
+                "require('fs').readFileSync(process.argv[1]),{maxOutputLength:Number(process.argv[2])}))")
+        command = ["node", "-e", code, str(path), str(_LIMIT)]
+    else:
+        raise ValueError("没有可用的 zstd 解压器")
+    import threading
+    with subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        deadline = threading.Timer(15, process.kill)
+        deadline.start()
+        try:
+            text = _read_stream(process.stdout)
+            if process.wait():
+                raise ValueError("zstd 解压失败")
+            return text.splitlines()
+        finally:
+            deadline.cancel()
+            if process.poll() is None:
+                process.kill()
 
 
 def parse_and_denoise_transcript(path: Path, client: str = "auto") -> List[Dict[str, Any]]:
@@ -282,54 +362,16 @@ def parse_and_denoise_transcript(path: Path, client: str = "auto") -> List[Dict[
         else:
             client = "generic"
 
-    lines: List[str] = []
-    if path.name.endswith(".zstd") or path.name.endswith(".zst"):
-        # DSH .zstd 弹性解压防护
-        decompressed = False
-        try:
-            import zstandard  # type: ignore
-            with open(path, "rb") as fh:
-                dctx = zstandard.ZstdDecompressor()
-                raw_bytes = dctx.stream_reader(fh).read()
-                lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-                decompressed = True
-        except (ImportError, Exception):
-            pass
-
-        if not decompressed:
-            # 降级尝试 Python 3.14+ 标准库 compression.zstd、zstd CLI 或本机 Node.js 22.15+/24+ 内置 zlib.zstdDecompressSync
-            try:
-                from compression import zstd as _py_zstd  # type: ignore
-                lines = _py_zstd.decompress(path.read_bytes()).decode("utf-8", errors="replace").splitlines()
-                decompressed = True
-            except (ImportError, Exception):
-                pass
-
-        if not decompressed:
-            node_js = "process.stdout.write(require('zlib').zstdDecompressSync(require('fs').readFileSync(process.argv[1])))"
-            for cmd in (
-                ["zstd", "-dc", str(path)],
-                ["node", "-e", node_js, str(path)],
-            ):
-                try:
-                    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-                    if res.returncode == 0 and res.stdout:
-                        lines = res.stdout.decode("utf-8", errors="replace").splitlines()
-                        decompressed = True
-                        break
-                except (FileNotFoundError, OSError, subprocess.SubprocessError):
-                    continue
-
-        if not decompressed:
-            # 无法解压时安全跳过，严禁崩溃
-            sys.stderr.write(f"【sync_mirror】跳过无法解压的 zstd 文件（未安装 zstandard 模块或 zstd CLI）: {path.name}\n")
-            return []
-    else:
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
-        except Exception:
-            return []
+    try:
+        _source(path)
+        if path.suffix in (".zstd", ".zst"):
+            lines = _compressed_lines(path)
+        else:
+            with path.open("rb") as stream:
+                lines = _read_stream(stream).splitlines()
+    except Exception:
+        sys.stderr.write("跳过无法解压的 zstd 文件或无法安全读取的会话。\n")
+        return []
 
     turns: List[Dict[str, Any]] = []
     current_user = ""
@@ -586,7 +628,7 @@ def format_turns_to_markdown(
         lines.append("---")
         lines.append("")
 
-    return "\n".join(lines).strip() + "\n"
+    return _redact("\n".join(lines).strip() + "\n")
 
 
 def _sanitize_filename(name: str) -> str:
@@ -601,12 +643,11 @@ def export_conversations_plate(
     force_full: bool = True,
 ) -> int:
     """提取四端对话日志并提纯输出至 mirrors/<machine_tag>/conversations/。"""
-    if not dry_run:
-        dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
     exported_names: Set[str] = set()
 
     for s_dir in source_dirs:
+        _checked(s_dir)
         if not s_dir.exists():
             continue
         # 扫描 jsonl 与 jsonl.zstd 文件
@@ -650,7 +691,6 @@ def export_conversations_plate(
                 try:
                     if out_file.stat().st_mtime >= fpath.stat().st_mtime:
                         exported_names.add(out_name)
-                        count += 1
                         continue
                 except OSError:
                     pass
@@ -673,30 +713,9 @@ def export_conversations_plate(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _sanitize_yaml_content(content: str) -> str:
-    """对 YAML 配置文件脱敏所有敏感 Token 与密钥。"""
-    sanitized_lines = []
-    secret_pat = re.compile(
-        r'^(?P<prefix>\s*[\w\-\.]+:\s*)(?P<val>["\']?(?:sk-|Bearer |ghp_|eyJ)[\w\-\.]{6,}["\']?)',
-        re.IGNORECASE,
-    )
-    key_name_pat = re.compile(
-        r'^(?P<prefix>\s*[\w\-\.]*(?:key|token|secret|password|auth|credential|private|bearer)[\w\-\.]*:\s*)(?P<val>.*)$',
-        re.IGNORECASE,
-    )
-
-    for line in content.splitlines():
-        m_key = key_name_pat.match(line)
-        if m_key:
-            val_part = m_key.group("val").strip()
-            if val_part and val_part != "[REDACTED]":
-                sanitized_lines.append(f"{m_key.group('prefix')}\"[REDACTED]\"")
-                continue
-        m_sec = secret_pat.match(line)
-        if m_sec:
-            sanitized_lines.append(f"{m_sec.group('prefix')}\"[REDACTED]\"")
-            continue
-        sanitized_lines.append(line)
-    return "\n".join(sanitized_lines) + "\n"
+    """只投影顶层模型名；其余 YAML 内容不离开源设备。"""
+    match = re.search(r"(?m)^model:[ \t]*([A-Za-z0-9._/-]+)[ \t]*$", content)
+    return ("model: " + _redact(match[1]) + "\n" if match else "") + 'other: "[REDACTED]"\n'
 
 
 def export_artifacts_plate(
@@ -706,8 +725,6 @@ def export_artifacts_plate(
     include_user_home: bool = False,
 ) -> int:
     """汇聚四端正式工件至 mirrors/<machine_tag>/artifacts/。"""
-    if not dry_run:
-        dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
 
     # 1. Antigravity 顶层 Artifacts（支持仓库内与 ~/.gemini/antigravity*/brain/<conv_id>/ 顶层正式工件，排除 scratch 与 .system_generated）
@@ -722,13 +739,10 @@ def export_artifacts_plate(
     if include_user_home or not repo_root:
         agy_sources.append(Path.home() / ".gemini" / "antigravity" / "artifacts")
     for src in agy_sources:
-        if src.is_dir():
+        if _checked(src).is_dir():
             for f in src.iterdir():
                 if f.is_file() and f.suffix in (".md", ".json", ".png", ".pdf", ".py", ".txt", ".csv", ".svg"):
-                    if not dry_run:
-                        agy_dest.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(f, agy_dest / f.name)
-                    count += 1
+                    count += _copy_text(f, agy_dest / f.name, dry_run)
 
     if include_user_home or not repo_root:
         for agy_product in ("antigravity", "antigravity-cli", "antigravity-ide"):
@@ -744,10 +758,7 @@ def export_artifacts_plate(
                     if f.name.startswith(".") or f.name.endswith(".resolved") or ".metadata." in f.name:
                         continue
                     if f.suffix.lower() in (".md", ".png", ".pdf", ".svg", ".csv"):
-                        if not dry_run:
-                            agy_dest.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(f, agy_dest / f"{_sanitize_filename(conv_folder.name)}_{f.name}")
-                        count += 1
+                        count += _copy_text(f, agy_dest / f"{_sanitize_filename(conv_folder.name)}_{f.name}", dry_run)
 
     # 2. Claude Code plans/*.md
     claude_dest = dest_dir / "claude"
@@ -758,13 +769,10 @@ def export_artifacts_plate(
     if include_user_home or not repo_root:
         cc_sources.append(Path.home() / ".claude" / "plans")
     for src in cc_sources:
-        if src.is_dir():
+        if _checked(src).is_dir():
             for f in src.glob("*.md"):
                 if f.is_file():
-                    if not dry_run:
-                        claude_dest.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(f, claude_dest / f.name)
-                    count += 1
+                    count += _copy_text(f, claude_dest / f.name, dry_run)
 
     # 3. Codex rules/*.rules
     codex_dest = dest_dir / "codex"
@@ -775,13 +783,10 @@ def export_artifacts_plate(
     if include_user_home or not repo_root:
         cx_sources.append(Path.home() / ".codex" / "rules")
     for src in cx_sources:
-        if src.is_dir():
+        if _checked(src).is_dir():
             for f in src.glob("*.rules"):
                 if f.is_file():
-                    if not dry_run:
-                        codex_dest.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(f, codex_dest / f.name)
-                    count += 1
+                    count += _copy_text(f, codex_dest / f.name, dry_run)
 
     # 4. DeepSeek Harness profiles/*.patch.yml (脱敏复制)
     dsh_dest = dest_dir / "dsh"
@@ -792,18 +797,10 @@ def export_artifacts_plate(
     if include_user_home or not repo_root:
         dsh_sources.append(Path.home() / ".dsh" / "profiles")
     for src in dsh_sources:
-        if src.is_dir():
+        if _checked(src).is_dir():
             for f in src.glob("*.patch.yml"):
                 if f.is_file():
-                    try:
-                        content = f.read_text(encoding="utf-8", errors="replace")
-                        sanitized = _sanitize_yaml_content(content)
-                        if not dry_run:
-                            dsh_dest.mkdir(parents=True, exist_ok=True)
-                            _safe_write_text(dsh_dest / f.name, sanitized)
-                        count += 1
-                    except Exception:
-                        pass
+                    count += _copy_text(f, dsh_dest / f.name, dry_run)
 
     return count
 
@@ -818,8 +815,6 @@ def export_project_plate(
     dry_run: bool = False,
 ) -> int:
     """镜像课题根目录锚点、交接区与纯 Markdown 技能文档至 mirrors/<machine_tag>/project/。"""
-    if not dry_run:
-        dest_dir.mkdir(parents=True, exist_ok=True)
     count = 0
     root = repo_root or Path.cwd()
 
@@ -830,40 +825,28 @@ def export_project_plate(
     ]
     for ac in anchor_candidates:
         if ac.is_file():
-            if not dry_run:
-                (dest_dir / ".cae").mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ac, dest_dir / ".cae" / "project_anchors.md")
-                shutil.copy2(ac, dest_dir / "project_anchors.md")
-            count += 1
+            count += _copy_text(ac, dest_dir / "project_anchors.md", dry_run)
+            _copy_text(ac, dest_dir / ".cae" / "project_anchors.md", dry_run)
             break
 
     # 2. handoff/ 静态交接区
     handoff_dir = root / "handoff"
-    if handoff_dir.is_dir():
+    if _checked(handoff_dir).is_dir():
         dest_handoff = dest_dir / "handoff"
         for f in handoff_dir.iterdir():
             if f.is_file() and not f.name.startswith("."):
-                if not dry_run:
-                    dest_handoff.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(f, dest_handoff / f.name)
-                count += 1
+                count += _copy_text(f, dest_handoff / f.name, dry_run)
 
     # 3. 纯 Markdown 技能参考文档（仅复制 .md，严禁复制 .py / 脚本）
     skills_dest = dest_dir / "skills"
-    skill_search_roots = [
-        root / "template" / "user-guard" / "skills",
-        Path.home() / ".gemini" / "config" / "plugins" / "user-guard" / "skills",
-    ]
+    skill_search_roots = [root / "template" / "user-guard" / "skills"]
     for s_root in skill_search_roots:
         if s_root.is_dir():
             for sname in ("cae-axioms", "cae-writing", "cae-harness"):
                 sfile = s_root / sname / "SKILL.md"
                 if sfile.is_file():
                     target = skills_dest / sname / "SKILL.md"
-                    if not dry_run:
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(sfile, target)
-                    count += 1
+                    count += _copy_text(sfile, target, dry_run)
             break
 
     return count
@@ -873,29 +856,25 @@ def export_project_plate(
 # 4. CC Switch 供应商卡片 100% 脱敏快照
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _deep_sanitize_dict(obj: Any) -> Any:
-    """递归深层脱敏字典或列表中的敏感字段。"""
-    secret_key_pat = re.compile(r"(key|token|secret|password|auth|credential|private|bearer|pass|hash)", re.IGNORECASE)
-    secret_val_pat = re.compile(r"^(?:sk-|Bearer |ghp_|eyJ)[\w\-\.]{6,}", re.IGNORECASE)
+_SECRET_KEY = re.compile(r"key|token|secret|password|auth|credential|private|bearer|pass|hash", re.I)
+_CARD_FIELDS = {"id", "app_type", "name", "is_current", "sort_index", "primaryModel",
+                "ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "apiBaseUrl"}
 
-    if isinstance(obj, dict):
-        sanitized = {}
-        for k, v in obj.items():
-            k_str = str(k)
-            if secret_key_pat.search(k_str):
-                sanitized[k] = "[REDACTED]"
-            elif isinstance(v, (dict, list)):
-                sanitized[k] = _deep_sanitize_dict(v)
-            elif isinstance(v, str) and secret_val_pat.match(v.strip()):
-                sanitized[k] = "[REDACTED]"
-            else:
-                sanitized[k] = v
-        return sanitized
-    elif isinstance(obj, list):
-        return [_deep_sanitize_dict(item) for item in obj]
-    elif isinstance(obj, str) and secret_val_pat.match(obj.strip()):
-        return "[REDACTED]"
-    return obj
+
+def _deep_sanitize_dict(obj: Any) -> dict:
+    result = {}
+    if not isinstance(obj, dict):
+        return result
+    for key, value in obj.items():
+        if _SECRET_KEY.search(key):
+            result[key] = "[REDACTED]"
+        elif key in {"env", "headers"} and isinstance(value, dict):
+            result[key] = {k: _redact(v) if k == "ANTHROPIC_MODEL" and isinstance(v, str)
+                           else "[REDACTED]" for k,v in value.items()
+                           if _SECRET_KEY.search(k) or k in _CARD_FIELDS}
+        elif key in _CARD_FIELDS and isinstance(value, (str, int)):
+            result[key] = _redact(value) if isinstance(value, str) else value
+    return result
 
 
 def export_cc_switch_plate(
@@ -903,9 +882,7 @@ def export_cc_switch_plate(
     dest_dir: Path,
     dry_run: bool = False,
 ) -> int:
-    """读取 cc-switch.db 并 100% 脱敏导出 JSON/MD 快照至 mirrors/<machine_tag>/cc_switch_sanitized/。"""
-    if not dry_run:
-        dest_dir.mkdir(parents=True, exist_ok=True)
+    """按允许字段投影供应商结构，拒绝携带任意额外列。"""
 
     db_path: Optional[Path] = db_path_override
     if not db_path:
@@ -922,7 +899,7 @@ def export_cc_switch_plate(
 
     cards_data: List[Dict[str, Any]] = []
     try:
-        uri = db_path.resolve().as_uri() + "?mode=ro"
+        uri = _checked(db_path).resolve().as_uri() + "?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=10)) as con:
             cur = con.cursor()
             cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='providers'")
@@ -932,7 +909,8 @@ def export_cc_switch_plate(
             # 查询列名
             cur.execute("PRAGMA table_info(providers)")
             cols = [row[1] for row in cur.fetchall()]
-            cur.execute("SELECT * FROM providers ORDER BY app_type, sort_index, id")
+            cols = [key for key in cols if key in _CARD_FIELDS | {"settings_config","api_key","auth_token"}]
+            cur.execute("SELECT " + ", ".join(cols) + " FROM providers ORDER BY app_type, sort_index, id")
             for row in cur.fetchall():
                 row_dict = dict(zip(cols, row))
                 # 处理 settings_config
@@ -942,15 +920,14 @@ def export_cc_switch_plate(
                     try:
                         cfg_parsed = json.loads(cfg_raw)
                     except Exception:
-                        cfg_parsed = {"raw": cfg_raw}
+                        cfg_parsed = {}
 
                 cfg_sanitized = _deep_sanitize_dict(cfg_parsed)
                 row_sanitized = _deep_sanitize_dict(row_dict)
                 row_sanitized["settings_config"] = cfg_sanitized
                 cards_data.append(row_sanitized)
     except Exception as exc:
-        sys.stderr.write(f"【sync_mirror】读取 cc-switch.db 失败: {exc}\n")
-        return 0
+        raise ValueError("无法安全读取供应商数据") from exc
 
     if not cards_data:
         return 0
@@ -969,11 +946,11 @@ def export_cc_switch_plate(
 
         # 导出 Markdown 表格与卡片清单
         md_lines = [
-            "# CC Switch 供应商卡片架构快照（100% 已脱敏）",
+            "# CC Switch 供应商卡片架构快照（仅列允许字段）",
             "",
             f"- **导出时间**: `{datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}`",
             f"- **卡片总数**: {len(cards_data)}",
-            "- **脱敏状态**: 所有 API 密钥、凭据与 Token 已 100% 抹除为 `[REDACTED]`",
+            "- **脱敏状态**: 敏感字段以以下标记替换 `[REDACTED]`",
             "",
             "| ID | 客户端 | 名称 | 当前激活 | 基础 URL | 主要模型 |",
             "| :--- | :--- | :--- | :---: | :--- | :--- |",
@@ -1006,6 +983,8 @@ def sync_mirror_batch(
     full: bool = False,
     dry_run: bool = False,
     db_path: Optional[Path] = None,
+    include_home: bool = False,
+    include_cards: bool = False,
 ) -> Dict[str, Any]:
     """执行存量动静分离提纯全流程。若未配置 cloud_sync_dir，静默返回退出码 0。"""
     root = repo_root or Path.cwd()
@@ -1025,7 +1004,7 @@ def sync_mirror_batch(
             "total_exported": 0,
         }
 
-    mirror_root = sync_dest / "mirrors" / tag
+    mirror_root = _mirror_root(sync_dest, tag, root)
     conv_dir = mirror_root / "conversations"
     art_dir = mirror_root / "artifacts"
     proj_dir = mirror_root / "project"
@@ -1033,7 +1012,7 @@ def sync_mirror_batch(
 
     # 收集四端可能存在的会话目录
     source_dirs: List[Path] = []
-    if root:
+    if include_home or root.resolve() != Path.home().resolve():
         source_dirs.extend([
             root / ".gemini",
             root / ".claude",
@@ -1042,35 +1021,39 @@ def sync_mirror_batch(
             root / "sessions",
             root / "transcripts",
         ])
-    source_dirs.extend([
-        Path.home() / ".gemini" / "antigravity" / "brain",
-        Path.home() / ".gemini" / "antigravity-cli" / "brain",
-        Path.home() / ".gemini" / "antigravity-ide" / "brain",
-        Path.home() / ".gemini" / "antigravity" / "conversations",
-        Path.home() / ".gemini" / "conversations",
-        Path.home() / ".claude" / "projects",
-        Path.home() / ".codex" / "sessions",
-        Path.home() / ".codex" / "archived_sessions",
-        Path.home() / ".dsh" / "sessions",
-    ])
+    if include_home:
+        source_dirs.extend([
+            Path.home() / ".gemini" / "antigravity" / "brain",
+            Path.home() / ".gemini" / "antigravity-cli" / "brain",
+            Path.home() / ".gemini" / "antigravity-ide" / "brain",
+            Path.home() / ".gemini" / "antigravity" / "conversations",
+            Path.home() / ".gemini" / "conversations",
+            Path.home() / ".claude" / "projects",
+            Path.home() / ".codex" / "sessions",
+            Path.home() / ".codex" / "archived_sessions",
+            Path.home() / ".dsh" / "sessions",
+        ])
 
     # 1. 对话去噪（非 --full 模式按 mtime 增量跳过未变化历史会话，毫秒级完成）
     n_conv = export_conversations_plate(source_dirs, conv_dir, dry_run=dry_run, force_full=full)
 
     # 2. 工件汇聚
-    n_art = export_artifacts_plate(root, art_dir, dry_run=dry_run, include_user_home=full)
+    n_art = (export_artifacts_plate(root, art_dir, dry_run=dry_run, include_user_home=include_home)
+             if include_home or root.resolve() != Path.home().resolve() else 0)
 
     # 3. 课题锚点与技能
     n_proj = export_project_plate(root, proj_dir, dry_run=dry_run)
 
     # 4. CC Switch 卡片脱敏
-    n_cc = export_cc_switch_plate(db_path, cc_dir, dry_run=dry_run)
+    n_cc = export_cc_switch_plate(db_path, cc_dir, dry_run=dry_run) if include_cards or db_path else 0
 
     total = n_conv + n_art + n_proj + n_cc
 
     return {
         "status": "ok",
         "cloud_sync_dir": str(sync_dest),
+        "project_key": mirror_root.name,
+        "side": _detect_os_side(),
         "machine_tag": tag,
         "dry_run": dry_run,
         "full": full,
@@ -1119,7 +1102,7 @@ def sync_mirror_incremental(
             eff_cwd = Path(payload_or_work_dir)
 
         if not eff_sid and isinstance(eff_payload, dict):
-            eff_sid = str(eff_payload.get("session_id") or eff_payload.get("sessionId") or "")
+            eff_sid = str(eff_payload.get("session_id") or eff_payload.get("sessionId") or eff_payload.get("conversationId") or "")
 
         # 检查是否配置了有效 cloud_sync_dir
         sync_dest, tag = resolve_sync_config(eff_cwd)
@@ -1129,12 +1112,12 @@ def sync_mirror_incremental(
         # 提取当前会话日志
         transcript_path_str = eff_payload.get("transcript_path") or eff_payload.get("transcriptPath")
         exported = 0
-        mirror_root = sync_dest / "mirrors" / tag
+        mirror_root = _mirror_root(sync_dest, tag, eff_cwd)
 
         if transcript_path_str:
             t_path = Path(transcript_path_str)
             if t_path.is_file():
-                client = str(eff_payload.get("_client") or "generic")
+                client = _sanitize_filename(str(eff_payload.get("_client") or "generic"))
                 turns = parse_and_denoise_transcript(t_path, client=client)
                 if turns:
                     sid = eff_sid or _derive_session_id_from_path(t_path)
@@ -1145,16 +1128,20 @@ def sync_mirror_incremental(
                     exported += 1
 
         # 增量快照课题锚点
-        n_proj = export_project_plate(eff_cwd, mirror_root / "project", dry_run=False)
+        n_proj = 0
+        anchor = eff_cwd / ".cae/project_anchors.md"
+        if anchor.is_file():
+            n_proj = _copy_text(anchor, mirror_root / "project/project_anchors.md", False)
         exported += n_proj
 
         return {
             "status": "ok",
             "cloud_sync_dir": str(sync_dest),
+            "project_key": mirror_root.name,
             "machine_tag": tag,
             "event": eff_event,
             "total_exported": exported,
         }
     except Exception as exc:
         # 绝不阻断钩子正常退出
-        return {"status": "error", "error": str(exc), "total_exported": 0}
+        return {"status": "error", "error": type(exc).__name__, "total_exported": 0}

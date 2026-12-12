@@ -393,9 +393,9 @@ def load_subagent_receipts_summary(
                 continue
             rcpt_id = data.get("receipt_id") or rf.stem
             target = data.get("target") or "agent"
-            exit_code = data.get("exit_code", 0)
+            exit_code = data.get("exit_code")
             summary_txt = str(data.get("summary") or "").strip()
-            status_str = "成功" if exit_code == 0 else f"失败 (code {exit_code})"
+            status_str = "未知" if type(exit_code) is not int else ("成功" if exit_code == 0 else f"失败 (code {exit_code})")
             item = f"- [{target}] {rcpt_id} ({status_str}): {summary_txt}"
             summaries.append(item)
         except Exception:
@@ -572,7 +572,7 @@ def codex_hook_session(payload: Dict[str, Any], state_dir: Optional[Path] = None
     """处理 Codex 会话钩子辅助函数。"""
     sid = str(payload.get("session_id") or "")
     tp = str(payload.get("transcript_path") or "")
-    is_headless = os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0")
+    is_headless = any(os.getenv(k, "").strip() not in ("", "0") for k in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH"))
     return (sid, tp, False, is_headless)
 
 
@@ -580,7 +580,7 @@ def claude_hook_session(payload: Dict[str, Any], state_dir: Optional[Path] = Non
     """处理 Claude 会话钩子辅助函数。"""
     sid = str(payload.get("session_id") or "")
     tp = str(payload.get("transcript_path") or "")
-    is_headless = os.environ.get("CAE_HARNESS_DEPTH", "").strip() not in ("", "0")
+    is_headless = any(os.getenv(k, "").strip() not in ("", "0") for k in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH"))
     return (sid, tp, False, is_headless)
 
 

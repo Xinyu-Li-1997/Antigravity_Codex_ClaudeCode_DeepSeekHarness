@@ -84,9 +84,11 @@ _GIT_PAGER_CMD_RE = re.compile(
 )
 
 _GIT_RELEASE_CMD_RE = re.compile(
-    r"""\b(?:git\s+(?:push|tag)|gh\s+release\s+create)\b""",
+    r"""\b(?:git(?:\.exe)?["']?\s+(?:[^\n;&|]*?\s+)?(?:push|tag)(?=\s|$|[;&|])|"""
+    r"""gh(?:\.exe)?["']?\s+(?:[^\n;&|]*?\s+)?release\s+create\b)""",
     re.IGNORECASE,
 )
+
 
 _ACK_BILL_RE = re.compile(
     r"""\bcae_harness(?:\.py)?\s+ack-bill\b""",
@@ -254,6 +256,21 @@ def evaluate_tool_invocation(
 
     # 3. 提取路径参数并核查读写禁区
     target_paths = _collect_paths_from_args(tool_args)
+    if tool_name == "apply_patch":
+        patch = tool_args.get("patch") or tool_args.get("input") or tool_args.get("command")
+        if not isinstance(patch, str) or not patch.strip().startswith("*** Begin Patch"):
+            return {"decision":"deny","reason":"无法核验补丁目标"}
+        targets = []
+        for line in patch.splitlines():
+            if line.startswith(("*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:")):
+                name = line.partition(":")[2].strip()
+                if not name:
+                    return {"decision":"deny","reason":"缺少补丁目标"}
+                targets.append(("path", name))
+        if not targets or not patch.rstrip().endswith("*** End Patch"):
+            return {"decision":"deny","reason":"补丁结构不完整"}
+        target_paths.extend(targets)
+    outside = None
     for key_name, raw_p in target_paths:
         try:
             cand = Path(raw_p).expanduser()
@@ -287,10 +304,13 @@ def evaluate_tool_invocation(
                     }
             is_in_ws = any(cand_res == wp or wp in cand_res.parents for wp in ws_paths)
             if not is_in_ws:
-                return {
+                outside = {
                     "decision": "force_ask" if client == "antigravity" else "ask",
                     "reason": f"【user-guard R4】修改项目目录外路径需经人工确认：{raw_p}",
                 }
+
+    if outside:
+        return outside
 
     # 4. 命令行工具检查：破坏性命令、分页器裸跑、git push/tag、ack-bill
     if tool_name in COMMAND_TOOLS:
@@ -330,10 +350,12 @@ def evaluate_tool_invocation(
                     }
 
             # Git push / tag / release 需人机确认
-            if _GIT_RELEASE_CMD_RE.search(cmd_str):
+            if _GIT_RELEASE_CMD_RE.search(cmd_str) and not re.fullmatch(
+                    r"\s*git\s+tag\s+(?:-l|--list)(?:\s+[\w*./-]+)*\s*", cmd_str):
                 return {
                     "decision": "force_ask",
-                    "reason": f"【user-guard】执行代码推送或发版操作需用户显式批准：{cmd_str}",
+                    "grant_type": "release",
+                    "reason": "【user-guard】执行代码推送或发版操作需用户显式批准",
                 }
 
     # 5. 子代理与工作流工作区边界检查及 freeze/drain 状态检查
@@ -433,6 +455,8 @@ def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or payload.get("tool_name") or "")
     tool_args = tool_call.get("args") or payload.get("tool_input") or {}
+    if tool_name == "apply_patch" and isinstance(tool_args, str):
+        tool_args = {"patch":tool_args}
     if not isinstance(tool_args, dict):
         tool_args = {}
 
@@ -454,6 +478,118 @@ def handle_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
     return res
 
 
+def _release_action(cmd, cwd):
+    """只接受单次、单引用的显式操作。未识别形式仍须人工处理。"""
+    import shlex
+    from _lib import grant_git
+    from _lib.action_grants import VERSION_TAG
+    if re.search(r"[\r\n&|;<>$%!\x60\\]", cmd):
+        return None
+    args = shlex.split(cmd)
+    scope = grant_git.git_scope(cwd)
+    if not scope:
+        return None
+    action = {"scope":scope, "cwd":cwd}
+    if args[:2] == ["git", "push"]:
+        rest = args[2:]
+        no_follow = rest[:1] == ["--no-follow-tags"]
+        if no_follow:
+            rest = rest[1:]
+        if len(rest) != 2 or rest[0] != "origin":
+            return None
+        source, _, dest = rest[1].partition(":")
+        if not re.fullmatch(r"[\w./-]+",source) or source.startswith("-"):
+            return None
+        ref = dest or source
+        if not ref.startswith("refs/"):
+            ref = "refs/heads/" + ref
+        kind = "push_tag" if ref.startswith("refs/tags/") else "push_branch"
+        if kind == "push_tag" and source != ref:
+            return None
+        action.update(kind=kind, ref=ref, source=source, no_follow_tags=no_follow)
+    elif args[:2] == ["git", "tag"]:
+        rest = args[2:]
+        if rest[:1] in (["-a"], ["-s"]):
+            rest = rest[1:]
+        if not rest or not re.fullmatch(VERSION_TAG, rest[0]):
+            return None
+        tail = rest[1:]
+        if tail[:1] == ["-m"] and len(tail) >= 2:
+            tail = tail[2:]
+        if tail not in ([], ["HEAD"], [scope["head"]]):
+            return None
+        action.update(kind="tag_create", ref="refs/tags/" + rest[0])
+    elif args[:3] == ["gh","release","create"] and len(args)>4 and re.fullmatch(VERSION_TAG,args[3]):
+        action.update(kind="release_create", ref="refs/tags/"+args[3])
+        rest = args[4:]
+        seen = set()
+        while rest:
+            flag = rest.pop(0)
+            if flag in seen:
+                return None
+            seen.add(flag)
+            if flag == "--verify-tag":
+                continue
+            if flag not in ("--repo","--title","--notes","--notes-file") or not rest:
+                return None
+            value = rest.pop(0)
+            if value.startswith("-"):
+                return None
+            if flag == "--repo":
+                action["repo_arg"] = value
+            if flag == "--notes-file":
+                action["notes_file"] = value
+        if "--verify-tag" not in seen or "--repo" not in seen:
+            return None
+    else:
+        return None
+    if action["kind"] in ("push_tag","release_create"):
+        action["local_tag_object"] = grant_git.local_tag_object(scope,action["ref"])
+    return action
+
+
+def _authorize_codex(payload, state_dir, tool, args, cwd, before):
+    import time
+    from _lib import action_grants, grant_git
+    try:
+        trace = action_grants.trusted_trace(payload)
+        if not trace or any(os.getenv(k,"0") not in ("","0") for k in ("UGUARD_PEER_DEPTH","CAE_HARNESS_DEPTH")):
+            return "缺少可核对的用户授权"
+        action = None
+        paths = []
+        if tool in COMMAND_TOOLS:
+            cmd = args.get("cmd") or args.get("command") or args.get("CommandLine") or ""
+            work = Path(args.get("workdir") or args.get("cwd") or cwd)
+            work = (Path(cwd) / work).resolve()
+            if work != Path(cwd).resolve():
+                return "调用目录与授权目录不同"
+            action = _release_action(cmd, str(work))
+            if not action:
+                return "发布命令须明确指定单一目标"
+        elif tool in FILE_MUTATION_TOOLS and tool != "apply_patch":
+            for _, raw in _collect_paths_from_args(args):
+                path = Path(cwd) / Path(raw).expanduser()
+                if not path.resolve().is_relative_to(Path(cwd).resolve()):
+                    paths.append(path)
+        if not (action or paths):
+            return "无法确定授权范围"
+        options = dict(action=action, paths=paths, trace=trace, tool_id=payload.get("tool_use_id",""))
+        def check(consume):
+            return action_grants.check_grants(state_dir, payload.get("session_id"), time.time(),
+                                              consume=consume, **options)
+        result = check(False)
+        if result != "granted":
+            return "授权已过期或已使用" if result == "expired_or_used" else "缺少对应授权"
+        if before and before():
+            return "交接检查未通过"
+        if action and (not grant_git.release_precondition(action["scope"], action)
+                       or grant_git.git_scope(cwd) != action["scope"]):
+            return "发布预检失败或仓库状态已变化"
+        return "" if check(True) == "granted" else "授权已过期或已使用"
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return "无法核实本次操作授权"
+
+
 def handle_claude_pre_tool_use(
     payload: Dict[str, Any],
     state_dir: Path,
@@ -464,6 +600,8 @@ def handle_claude_pre_tool_use(
     client = str(payload.get("_client") or "claude")
     tool_name = str(payload.get("tool_name") or payload.get("name") or "")
     tool_args = payload.get("tool_input") or payload.get("input") or {}
+    if tool_name == "apply_patch" and isinstance(tool_args, str):
+        tool_args = {"patch":tool_args}
     if not isinstance(tool_args, dict):
         tool_args = {}
 
@@ -481,6 +619,13 @@ def handle_claude_pre_tool_use(
 
     dec = res.get("decision", "allow")
     reason = res.get("reason", "")
+
+    if client == "codex" and dec in ("ask", "force_ask") and (
+            tool_name in FILE_MUTATION_TOOLS or (tool_name in COMMAND_TOOLS and res.get("grant_type") == "release")):
+        reason = _authorize_codex(payload, state_dir, tool_name, tool_args, cwd, before_grant_commit)
+        if not reason:
+            return {}
+        dec = "deny"
 
     if dec == "deny":
         return {

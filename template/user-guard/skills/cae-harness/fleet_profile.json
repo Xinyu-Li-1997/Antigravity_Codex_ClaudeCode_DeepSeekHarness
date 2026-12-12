@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
   "profile_id": "fleet-snapshot-v6",
-  "evaluated_at": "2026-12-10",
+  "evaluated_at": "2026-12-12",
   "symmetric_master_clients": [
     "antigravity",
     "codex",
     "claude",
     "dsh"
   ],
-  "symmetric_master_policy": "全仓采用四端对称一等主控与 L0~L4 五层公理同构单向架构：底层纯标准库 CLI 验证器（cae-axioms、coverage_gate、release_gate、check-grounding、peer_agent）跨四端与 CI 通用；Antigravity、Codex、Claude Code、DeepSeek Harness 四端任一打开作为主会话均为完整对称一等主控（共享根意图 + 各端原生最佳实施），平时默认本端原生子代理闭环，按需经 peer_agent.py 跨端对等调度并由 sync_mirror.py 完成云盘动静分离提纯。",
+  "symmetric_master_policy": "四个客户端都可独立主持课题。默认使用本端原生能力。只有明确指定其他端时才跨端调用。可用性依据本机安装、模型目录、供应商设置和实际执行结果分别判断。",
   "evaluation_policy": {
     "bidirectional_strength_and_defect_audit": true,
     "all_roles_dynamic": true,
     "dynamic_tunables_enabled": true,
-    "dynamic_matrix_policy": "五个角色槽位（orchestrator、math、code、review、fast）与运行期定量参数（runtime_tunables）均随客户端协议、模型能力、上下文压缩特性与配额策略由 fleet-evolve 动态重算，不与单一客户端、固定模型或静态死数字永久绑定；当前快照仅反映现阶段实测结果。",
-    "defect_veto_priority": "同步核查各客户端与模型的优势与短板，并按两条正交能力轴拆解角色：一是无确定性验证器场景下的审慎拒答校准（无工具幻觉率与拒答率拆解，决定未闭环理论总控、论文定稿与正面独立立论归属），二是有硬验证器（编译、自动化单测、给定待审文本）约束下的代理闭环执行与反例挑刺吞吐（决定受控编码、并行实现与对抗挑刺归属）；严重短板（平台区域访问受限、高频会话配额上限、协议转换反代丢包、自动派生子代理死等、长对话压缩丢失早期约束）作为排除或参数隔离依据。",
+    "dynamic_matrix_policy": "主会话和跨端调用分别核对模型、推理强度、可见性和订阅限制。最新模型缺少本侧目录依据时明确报告，禁止用旧版本冒充。",
+    "defect_veto_priority": "存在权限、来源、验证或可用性问题时，保留对应限制。客户端版本和缓存条目不能证明任务质量或账号额度。",
     "user_approval_required_before_apply": true,
     "approval_checkpoints": [
       "生成或调整推荐的客户端 × 模型 × 推理强度矩阵及运行期定量参数（runtime_tunables）时须停下请用户审定",
@@ -32,10 +32,10 @@
         "dsh:@orchestrator"
       ],
       "recommended_client": "antigravity",
-      "recommended_model_family": "carbon",
+      "recommended_model_family": "neon",
       "recommended_tier": "high",
-      "strengths": "现阶段中文工程表达自然平实，无工具事实幻觉率与超长上下文召回表现更稳健，适合承担课题需求澄清、架构权衡、论文/技术文档重写与主会话统筹；Gemini 4 Carbon 提供 Low、Medium、High 三挡，实际活跃窗口与单分片安全预算统一由 subscription_matrix.models 与 input_budget_safety_ratio 派生，CLI 支持流式 JSON 与原生 --json-schema 结构化输出校验，直接使用客户端订阅的模型组滚动配额（5 小时窗口与 7 天周期额度），无需单独按量采购 API。同代 Gemini 4 Neon 保持启用，在外部编码代理（agy:@code，XHigh）与内部 Swarm 并行编码 worker（native_swarm，High）承担高速实现角色。",
-      "defects_and_mitigations": "Antigravity 各表面（App、IDE、插件以及 CLI 有头与无头模式）共享客户端内置活跃窗口与自动检查点压缩上限（低于底层原生 API 窗口）；App 与 IDE 不提供配置文件手改上限（支持以 /compact 提前手动压缩），CLI 支持通过 AGY_CLI_AUTO_COMPACT_OVERRIDE 在窗口上限内调整自动压缩触发阈值，且 agy models 命令不输出整数窗口字段；Carbon 输出吞吐与代理编码速度慢于同代 Neon；此外工具调用会触发后台安全预检管线，在超长会话、高频写改、多代理通信或复杂串联 Shell 命令下会放大周度滚动额度消耗。通过 R9 钩子按 runtime_tunables.compaction_recovery.per_client.antigravity 与 hooks/_lib/adaptive_policy.py（同步读取 camelCase modelName）动态缩放恢复预算并恢复历轮用户原话与实质子代理返回摘要，在 cae_harness.py 中按 subscription_matrix.models 的实享活跃窗口规划审查，经 agy usage --json 与 cae_usage_cache.json 监测 5 小时及周度滚动余量并在高占用时提前预警分流，将编码代理与并行编码 worker 按角色分流至 Neon 或 Codex，并继续以 R6 原文行号复核、check-grounding --strict 及 blocked_auto_tokens / agy_retiring_patterns 保证事实准确与跳过复合/待退役模型。"
+      "strengths": "负责规划、协调原生代理和整理课题证据。",
+      "defects_and_mitigations": "控制跨端调用范围。关键判断须复查原始数据、源码和验证记录。"
     },
     "math": {
       "candidates": [
@@ -48,8 +48,8 @@
       "recommended_client": "codex",
       "recommended_model_family": "astra",
       "recommended_tier": "max",
-      "strengths": "现阶段主力 gpt-6.2-astra 擅长长链条偏微分方程离散推导、积分收支守恒与凹熵耗散不等式证明、雅可比矩阵求导与边界条件相容性分析；声明最大窗口与安全输入预算按 subscription_matrix.models 与本地 models_cache 有效窗口比例计算，科学终端与长程推演表现较上代 gpt-6-astra 显著提升且成本更低，连续工具调用自动复用服务端前缀缓存，支持 ChatGPT 订阅配额（5 小时滚动窗口与周度上限）或按量 API。",
-      "defects_and_mitigations": "客户端缓存默认推理强度较低且默认窗口低于最大声明窗口，不显式传参无法用满窗口与推理深度；开启 ultra 委派挡位在无头派工中可能派生多层子代理引发轮询超时，且纯文本多轮追问下易发生受审目标命题静默漂移；Windows MSIX 桌面端沙箱对 CODEX_HOME 施加虚拟化写限制。由 install.py 与 cae_harness.py 显式声明最大窗口与单模型非委派最高挡 max（同时兼容桌面端手动设置 ultra），强制以 -B -X utf8 启动状态机并将审查案卷输出至当前工作区，在只读任务前后比对工作区文件哈希快照。"
+      "strengths": "用于离散格式推导、守恒与耗散分析、反例构造。",
+      "defects_and_mitigations": "先明确适用域、边界条件和前提，再分别核对推导及数值试验。"
     },
     "code": {
       "candidates": [
@@ -60,10 +60,10 @@
         "dsh:code"
       ],
       "recommended_client": "codex",
-      "recommended_model_family": "sol",
+      "recommended_model_family": "astra",
       "recommended_tier": "max",
-      "strengths": "现阶段主力 gpt-6.2-sol 适合核心数值求解器实现、跨模块重构以及在 peer_agent.py --preset work 受控写模式下配合单元测试执行闭环修复；声明最大窗口见 subscription_matrix.models，多文件补丁修改稳定且输出更精炼。跨端编码备选 agy:@code 通过 client_catalog_rules.agy.code_families 自动路由至 Gemini 4 Neon（XHigh），适合高吞吐代码实现与受验证命令约束的闭环修改。",
-      "defects_and_mitigations": "客户端缓存默认推理强度与默认窗口低于最大声明配置，且在 Windows 下无范围遍历大型目录时易因进程调用开销拖慢回合；脚本自动解析本机 models_cache 非 ultra 最高挡 max，派发任务建议限定具体模块文件与精确行号范围。"
+      "strengths": "用于跨模块代码实现和测试。",
+      "defects_and_mitigations": "涉及求解器时保留既有收敛阶、守恒和误差判据。"
     },
     "review": {
       "candidates": [
@@ -73,10 +73,10 @@
         "claude:review"
       ],
       "recommended_client": "codex",
-      "recommended_model_family": "sol",
+      "recommended_model_family": "astra",
       "recommended_tier": "high",
-      "strengths": "现阶段独立代码与文档审查优先跨客户端调用 Codex gpt-6.2-sol、DeepSeek Harness 内置 DeepSeek-V4-Pro 及 Antigravity carbon 系列（各模型声明窗口集中维护于 subscription_matrix.models；深度审查默认选低幻觉 carbon，neon 按显式点名或编码角色调用）；通过 peer_agent.py --preset review（带技能）或 --preset clean（净室禁技能）执行独立复核；Claude Code 客户端保留完整的五类生命周期钩子及 ccswitch_admin.py 与 CC Switch 卡片通道，按 subscription_matrix 中已启用的卡片模型参与调度。",
-      "defects_and_mitigations": "若 Claude Code 启用轻量模型卡片（如 deepseek-flash[1M]），由脚本硬性拦截其冒充非 fast 审查角色主力；严禁接入第三方 Responses API 协议转换反代，无头只读调用固定附加 --permission-mode dontAsk 以规避 auto 分类器限流报错。"
+      "strengths": "用于独立核对代码、论文和实验数据。",
+      "defects_and_mitigations": "报告须区分已复现缺陷、静态风险和未核实事项。跨端摘要不能替代独立复演证据。"
     },
     "fast": {
       "candidates": [
@@ -88,15 +88,15 @@
       "recommended_client": "dsh",
       "recommended_model_family": "deepseek-flash",
       "recommended_tier": "low",
-      "strengths": "现阶段通过官方账号登录（deepseek-account）或 DEEPSEEK_API_KEY（~/.dsh/.credentials.yaml 或 .env）即可直连，内置 DeepSeek-V4-Pro 与 DeepSeek-V4.1-Flash 均在 client_catalog_rules.dsh.builtin_models 声明完整上下文窗口与 off/low/high/max 四挡；Antigravity 同代轻量系列 Gemini 4 Hydrogen 提供 Low、Medium、High 与 XHigh 四挡。既可单客户端独立使用，也可在显式省额度或其他客户端进入配额冷却时无损接替。",
-      "defects_and_mitigations": "DSH 命令行具备原生文件沙箱与内置 subagent/workflow/plan/goal/compact/ask_user 插件，但暂未暴露标准外部生命周期钩子；无头调用由 peer_agent.py 动态生成临时 --patch 覆盖并在退出后清理。轻量挡仅用于显式省额度或快速表面检查，不静默替代高严谨度推导与核心审查。"
+      "strengths": "用于短任务、资料整理和初步核查。",
+      "defects_and_mitigations": "对数值结论和正式文稿另行核验。模型能力取决于服务端和账号实际可用性。"
     }
   },
   "native_agent_profiles": {
     "antigravity": {
-      "main_model_family": "carbon",
+      "main_model_family": "neon",
       "main_tier": "high",
-      "fallback_model_family": "neon",
+      "fallback_model_family": "carbon",
       "coding_agent_model_family": "neon",
       "coding_agent_tier": "xhigh",
       "swarm_worker_model_family": "neon",
@@ -138,10 +138,10 @@
         "readonly-reader"
       ],
       "hook_protocol": "plugin_lifecycle_hooks",
-      "notes": "主会话保留用户前端选择（未闭环理论与论文期推荐低幻觉 Carbon High，成熟工程维护期可选 Neon High）；用户显式调用的 /teamwork、/boost、/swarm、/plan 等原生编排与只读多路子代理直接放行并全程保留 R4 写边界守卫；native_swarm 承担 code/gate 并行实现时推荐 Neon High，review/math 验收流在主控非 Carbon 时推荐异构低幻觉 Carbon High。"
+      "notes": "优先采用当前目录中的 Neon。显式指定 Carbon 等模型时按原请求处理。未确认可用性时不擅自更换。"
     },
     "codex": {
-      "main_model": "gpt-6.2-sol",
+      "main_model": "gpt-6.3-astra",
       "main_tier": "max",
       "context_window": 872000,
       "subagent_mechanisms": [
@@ -161,7 +161,7 @@
         "readonly-reader"
       ],
       "hook_protocol": "hooks_json_lifecycle",
-      "notes": "默认跳过自动委派 ultra 挡位；若在 ~/.codex/agents/<agent>.toml 中显式设置 model，plan 原生解析优先读取该定义；单入口 uguard_hook.py 保持 hooks.json 命令串字节恒定以保护 [hooks.state] 信任哈希。"
+      "notes": "主会话可保留已选择的受支持挡位。跨端默认使用单模型挡位，ultra 和 persistent 仅按明确要求并核实支持后采用。"
     },
     "claude": {
       "main_model": "k3.1-pro[1m]",
@@ -186,11 +186,11 @@
         "readonly-reader"
       ],
       "hook_protocol": "settings_json_lifecycle",
-      "notes": "支持直连官方兼容接口或按需配合 CC Switch 与本地路由切卡；只读代理通过 disallowedTools 与 permissionMode: dontAsk 实现平台级只读硬化；本机私有选卡与个人停用项可在不进 Git 的 fleet_profile.local.json 覆盖。"
+      "notes": "沿用已有供应商设置和本地卡片映射。版本更新不切换供应商，不改动认证。"
     },
     "dsh": {
       "main_model": "deepseek-flash",
-      "headless_default_model": "deepseek-v4-pro",
+      "headless_default_model": "deepseek-flash",
       "main_tier": "max",
       "context_window": 1048576,
       "subagent_mechanisms": [
@@ -212,7 +212,7 @@
       ],
       "hook_protocol": "no_lifecycle_hooks",
       "sandbox_enforced": "native_file_sandbox",
-      "notes": "0.2.2+ 发行版已内置 /goal、/compact、plan 模式、subagent/subagent_fork、workflow、ask_user 提问卡、skills 目录发现与原生文件只读/工作区沙箱，但未暴露外部标准生命周期钩子；由按端裁剪的 AGENTS.md、原生文件沙箱与离线 CLI 验证器共同守护边界。"
+      "notes": "采用官方 Flash 模型的现役别名，原 Pro 仍可点名。原生沙箱及内置协作能力与生命周期钩子分别判断。"
     }
   },
   "excluded_or_retiring": {
@@ -233,8 +233,8 @@
   "client_catalog_rules": {
     "agy": {
       "family_priority": [
-        "carbon",
         "neon",
+        "carbon",
         "pro"
       ],
       "code_families": [
@@ -259,12 +259,13 @@
         "haiku",
         "gpt",
         "oss"
-      ]
+      ],
+      "prefer_latest": true
     },
     "codex": {
       "workhorse_families": [
-        "sol",
         "astra",
+        "sol",
         "terra"
       ],
       "deep_tags": [
@@ -276,7 +277,8 @@
         "fast",
         "flash",
         "luna"
-      ]
+      ],
+      "prefer_latest": true
     },
     "claude": {
       "default_fallback_alias": "deepseek",
@@ -296,10 +298,11 @@
         "k3": "k3.1-pro[1m]",
         "deepseek": "deepseek-flash",
         "ds": "deepseek-flash"
-      }
+      },
+      "prefer_latest": true
     },
     "dsh": {
-      "default_model": "deepseek-v4-pro",
+      "default_model": "deepseek-flash",
       "fast_model": "deepseek-flash",
       "builtin_models": [
         {
@@ -328,9 +331,11 @@
         }
       ],
       "alias_map": {
-        "deepseek": "deepseek-v4-pro",
-        "flash": "deepseek-flash"
-      }
+        "deepseek": "deepseek-flash",
+        "flash": "deepseek-flash",
+        "pro": "deepseek-v4-pro"
+      },
+      "prefer_latest": true
     }
   },
   "peer_fallback_order": {
@@ -560,18 +565,35 @@
     }
   },
   "capability_ledger": {
-    "last_online_refresh_at": "2026-12-10",
+    "last_online_refresh_at": "2026-12-12",
     "local_bench_verified_at": "2026-12-10",
     "online_refresh_module": "fleet-evolve",
-    "dispatch_online_lookup": false
+    "dispatch_online_lookup": false,
+    "local_inventory_at": "2026-12-12",
+    "verification_scope": "已核对发行摘要、本机模型目录及版本帮助。Antigravity、Codex 和 Claude Code 的目标版本在 Windows 与 WSL 临时目录检查。DSH 在 Windows 检查。未运行付费推理，未重测模型性能。",
+    "auxiliary_releases": {
+      "cc_switch": {
+        "version": "4.0.52",
+        "schema_version": 31,
+        "source": "https://github.com/farion1231/cc-switch/releases/tag/v4.0.52"
+      }
+    },
+    "reference_sources": {
+      "codex_models": "https://developers.openai.com/codex/models/",
+      "antigravity": "https://antigravity.google/docs/changelog/",
+      "claude": "https://code.claude.com/docs/en/changelog",
+      "kimi": "https://platform.kimi.com/docs/guide/agent-support",
+      "deepseek": "https://api-docs.deepseek.com/quick_start/pricing/"
+    },
+    "cli_protocol_checked_at": "2026-12-12"
   },
   "client_capability_baselines": {
     "schema_version": 1,
     "mode_guide_doc": "docs/workflow-guide.md",
     "clients": {
       "antigravity": {
-        "tested_cli_version": "1.5.27",
-        "tested_desktop_version": "2.39.0",
+        "tested_cli_version": "1.5.30",
+        "tested_desktop_version": "2.40.0",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "plugin_lifecycle_hooks",
         "adapted_hook_events": [
@@ -628,11 +650,15 @@
           "--remote-agent": "already_observed",
           "plugin validate": "already_adapted",
           "usage": "already_adapted"
-        }
+        },
+        "latest_cli_version": "1.5.30",
+        "release_source": "https://antigravity.google/cli/install.sh",
+        "latest_desktop_version": "2.40.0",
+        "tested_scope": "isolated_windows_wsl_version_help"
       },
       "codex": {
-        "tested_cli_version": "0.175.0",
-        "tested_desktop_version": "26.1201.41126",
+        "tested_cli_version": "0.177.3",
+        "tested_desktop_version": "26.1209.22210",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "hooks_json_lifecycle",
         "adapted_hook_events": [
@@ -674,10 +700,13 @@
           "--cloud": "already_observed",
           "PostToolUse": "deferred_phase2",
           "SubagentStop": "deferred_phase2"
-        }
+        },
+        "latest_cli_version": "0.177.3",
+        "release_source": "https://github.com/openai/codex/releases/tag/rust-v0.177.3",
+        "tested_scope": "isolated_windows_wsl_version_help"
       },
       "claude": {
-        "tested_cli_version": "2.1.340",
+        "tested_cli_version": "2.1.346",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "settings_json_lifecycle",
         "adapted_hook_events": [
@@ -715,7 +744,10 @@
           "--worktree": "already_observed",
           "plugin": "deferred_phase2",
           "PostToolUse": "deferred_phase2"
-        }
+        },
+        "latest_cli_version": "2.1.346",
+        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.346",
+        "tested_scope": "isolated_windows_wsl_version_help"
       },
       "dsh": {
         "tested_cli_version": "0.2.2-rc.5",
@@ -758,12 +790,16 @@
           "--dump-config": "already_observed",
           "--dump-default-config": "already_observed",
           "--dump-config-schema": "already_observed"
-        }
+        },
+        "latest_cli_version": "0.2.2-rc.5",
+        "release_source": "https://registry.npmjs.org/@deepseek-ai/dsh/latest",
+        "tested_desktop_version": "0.2.2-rc.5",
+        "tested_scope": "windows_version_help"
       }
     }
   },
   "subscription_matrix": {
-    "decided_at": "2026-11-23",
+    "decided_at": "2026-12-12",
     "agents": {
       "agy": {
         "enabled": true,
@@ -787,32 +823,49 @@
       }
     },
     "models": {
+      "gpt-6.3-astra": {
+        "agent": "codex",
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "context_window": 872000,
+        "catalog_default_context_window": 272000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra",
+          "persistent"
+        ],
+        "offline_perf_note": "已在本侧目录核对标识、窗口和挡位。执行前另核对目标环境的实际目录。"
+      },
       "gpt-6.2-sol": {
         "agent": "codex",
         "enabled": true,
         "quota_scheme": "rolling_window_5h_weekly",
-        "offline_perf_note": "新一代工程编码、多文件实现与独立审查主力，max 挡单模型稳定且输出精炼",
+        "offline_perf_note": "保留已登记型号，兼容用户明确指定和历史任务。",
         "context_window": 872000
       },
       "gpt-6.2-astra": {
         "agent": "codex",
         "enabled": true,
         "quota_scheme": "rolling_window_5h_weekly",
-        "offline_perf_note": "新一代长链数理推导与科学终端主力，max 挡推理深度与性价比均优于上代",
+        "offline_perf_note": "保留已登记型号，兼容用户明确指定和历史任务。",
         "context_window": 872000
       },
       "gpt-6.1-sol": {
         "agent": "codex",
         "enabled": true,
         "quota_scheme": "rolling_window_5h_weekly",
-        "offline_perf_note": "上代工程编码与审查主力，保留启用以兼容显式点名",
+        "offline_perf_note": "保留已登记型号，兼容用户明确指定和历史任务。",
         "context_window": 872000
       },
       "gpt-6-astra": {
         "agent": "codex",
         "enabled": true,
         "quota_scheme": "rolling_window_5h_weekly",
-        "offline_perf_note": "上代长链数理推导模型，保留启用以兼容显式点名",
+        "offline_perf_note": "保留已登记型号，兼容用户明确指定和历史任务。",
         "context_window": 872000
       },
       "k3.1-pro[1m]": {
@@ -827,7 +880,7 @@
         "agent": "dsh",
         "enabled": true,
         "quota_scheme": "api_balance",
-        "offline_perf_note": "数理推导与中文工程书面语校核扎实",
+        "offline_perf_note": "保留 Pro 型号，须明确指定或通过私有配置选择。",
         "context_window": 1048576
       },
       "deepseek-flash[1M]": {
@@ -844,14 +897,14 @@
         "enabled": true,
         "context_window": 512000,
         "quota_scheme": "rolling_window_5h_7d",
-        "offline_perf_note": "高吞吐编码代理与并行实现主力（外部 agy:@code 默认 XHigh、内部 native_swarm 编码 worker 默认 High），须配合测试或行号核验防止事实幻觉"
+        "offline_perf_note": "优先用于原生规划与工程实现。"
       },
       "gemini-4-carbon": {
         "agent": "agy",
         "enabled": true,
         "context_window": 512000,
         "quota_scheme": "rolling_window_5h_7d",
-        "offline_perf_note": "低幻觉主会话总控、深度推理与独立审查主力（agy:@orchestrator/@math/@review 默认 High），支持 Low/Medium/High 三挡"
+        "offline_perf_note": "保留为显式选择和独立复核候选。"
       },
       "gemini-4-hydrogen": {
         "agent": "agy",
@@ -867,7 +920,7 @@
         "context_window": 1048576,
         "quota_scheme": "api_balance",
         "lightweight": true,
-        "offline_perf_note": "DSH 内置轻量快速模型，用于显式省额度或表面格式初筛"
+        "offline_perf_note": "DeepSeek V4.1 Flash 的现役服务端别名，按本端实际配置使用。"
       }
     }
   }

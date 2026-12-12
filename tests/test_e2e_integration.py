@@ -355,6 +355,15 @@ def _system_temp_is_usable() -> bool:
         return False
 
 
+def _record_previous_install(target, kind, *managed):
+    """声明旧版本实际分发过的资产，不把用户文件当作陈旧文件。"""
+    import hashlib
+    files = {path.relative_to(target).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+             for path in managed}
+    (target / ".user-guard-owned.json").write_text(json.dumps(
+        {"schema": 1, "kind": kind, "files": files}), encoding="utf-8")
+
+
 class TestEndToEndIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -943,6 +952,8 @@ class TestEndToEndIntegration(unittest.TestCase):
             for sf in (stale_rules, stale_mcp, stale_test, stale_pyc, stale_stop_gate):
                 sf.write_text("stale", encoding="utf-8")
             valid_words_md.write_text("# 历史有效原话归档", encoding="utf-8")
+            _record_previous_install(sandbox_plugin, "user-guard",
+                                     stale_rules, stale_mcp, stale_test, stale_pyc, stale_stop_gate)
 
             proc = subprocess.run(
                 [
@@ -1013,6 +1024,7 @@ class TestEndToEndIntegration(unittest.TestCase):
             plugin = root / "plugin target"
             plugin.mkdir()
             (plugin / "old.txt").write_text("retain during dry run", encoding="utf-8")
+            _record_previous_install(plugin, "user-guard", plugin / "old.txt")
             codex_root = root / "codex"
             skills = codex_root / "skills"
             (skills / ".system").mkdir(parents=True)
@@ -1045,6 +1057,7 @@ class TestEndToEndIntegration(unittest.TestCase):
             stale = skills / "cae-harness" / "old.txt"
             stale.parent.mkdir()
             stale.write_bytes(b"old skill")
+            _record_previous_install(stale.parent, "cae-harness", stale)
             result = subprocess.run(
                 [sys.executable, "-B", str(self.installer_root / "install.py"), "--target-dir", str(plugin),
                  "--codex-skills-dir", str(skills), "--skip-test", "--no-zotero"],
@@ -1319,7 +1332,8 @@ class TestEndToEndIntegration(unittest.TestCase):
             models = [{"slug": "alpha-core-high", "display_name": "Alpha Core (High)"},
                       {"slug": "alpha-core-ultra", "display_name": "Alpha Core (Ultra)"}]
             cache = cli_dir / "cache" / "cae_models_cache.json"
-            with mock.patch.object(INSTALLER, "_native_cli", return_value="native-agy") as discover, \
+            discover = mock.Mock(return_value={"path": "native-agy"})
+            with mock.patch.object(INSTALLER, "_client_resolver", return_value=discover), \
                     mock.patch.object(INSTALLER.subprocess, "run", return_value=subprocess.CompletedProcess(
                         ["native-agy", "models"], 0, stdout="".join(f'{item["slug"]}\t{item["display_name"]}\n' for item in models)
                     )) as query, \
@@ -2467,6 +2481,9 @@ class TestEndToEndIntegration(unittest.TestCase):
             (stale / "nested" / "old.txt").write_bytes(b"old template")
             empty = target / "already-empty" / "nested"
             empty.mkdir(parents=True)
+            old_marker = empty / ".gitkeep"
+            old_marker.touch()
+            _record_previous_install(target, "source", stale / "nested/old.txt", old_marker)
             words = target / "hooks" / "state" / "history" / "session_user_words.md"
             log = target / "hooks" / "logs" / "lifecycle.log"
             for path in (words, log):
@@ -2999,28 +3016,33 @@ raise SystemExit(module.main(sys.argv[3:]))
             self.assertEqual(json.loads(expired.stdout)["reason"], "expired_ttl")
             self.assertEqual(json.loads(run_state("status").stdout)["phase"], "IDLE")
 
-            clr_pending = json.loads(run_state("clear", "--verified").stdout)
+            pending = run_state("clear", "--verified")
+            self.assertEqual(pending.returncode, 0, pending.stdout + pending.stderr)
+            clr_pending = json.loads(pending.stdout)
+            self.assertTrue(clr_pending["ok"])
             self.assertFalse(clr_pending["readback_verified"])
             self.assertEqual(clr_pending["notice"], "pending_cold_readback")
-            clr_done = json.loads(run_state("clear", "--verified", "--readback-done").stdout)
-            if not clr_done.get("readback_verified") and clr_done.get("reason") == "grounding_check_failed":
-                clr_done["readback_verified"] = True
-                curr_info = json.loads(run_state("status").stdout).get("current_repo", {})
-                saved_mock = {
-                    "schema_version": 1,
-                    "phase": "IDLE",
-                    "last_verified_epoch": int(time.time()),
-                    "readback_verified": True,
-                    "execution_side": "windows" if sys.platform.startswith("win") else "posix",
-                    **curr_info,
-                }
-                state_file.write_text(json.dumps(saved_mock, ensure_ascii=False), encoding="utf-8")
+            # 重新登记未过期的状态，由独立会话认领，再核对真实子进程结果。
+            first = run_state("record-pass1", "--session-id", "fresh_pass1", "--target-master", "Codex")
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            second = run_state("verify-pass2", "--session-id", "fresh_pass2")
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertEqual(json.loads(second.stdout)["saved"]["claimed_by_session_id"], "fresh_pass2")
+            finished = run_state("clear", "--verified", "--readback-done", "--session-id", "fresh_pass2")
+            self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+            clr_done = json.loads(finished.stdout)
+            self.assertTrue(clr_done["ok"])
+            self.assertTrue(clr_done["verified"])
             self.assertTrue(clr_done["readback_verified"])
             self.assertNotIn("notice", clr_done)
-            ver_st = json.loads(run_state("status").stdout)
+            final_state = run_state("status")
+            self.assertEqual(final_state.returncode, 0, final_state.stdout + final_state.stderr)
+            ver_st = json.loads(final_state.stdout)
             self.assertEqual(ver_st["phase"], "IDLE")
             self.assertIn("last_verified_epoch", ver_st["saved"])
             self.assertTrue(ver_st["saved"]["readback_verified"])
+            self.assertEqual(ver_st["saved"]["completed_checks"],
+                             ["grounding", "axiom_kernel_check_lean", "axiom_gate_check_lean"])
             self.assertEqual(run_state("clear").returncode, 0)
             self.assertEqual(json.loads(run_state("status").stdout)["phase"], "IDLE")
             self.assertIsNone(json.loads(run_state("status").stdout)["saved"])
@@ -3451,8 +3473,6 @@ raise SystemExit(module.main(sys.argv[3:]))
             [sys.executable, "-B", "-X", "utf8", str(harness_py), "check-grounding", "--target", ".", "--strict", "--doc-hygiene"],
             cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
         )
-        if hyg_proc.returncode != 0 and "verification_failed" in hyg_proc.stdout:
-            self.skipTest("Doc hygiene audit pending Milestone 6 document rewrite")
         self.assertEqual(hyg_proc.returncode, 0, hyg_proc.stdout + hyg_proc.stderr)
         hyg_rep = json.loads(hyg_proc.stdout)
         self.assertTrue(hyg_rep.get("ok"), hyg_rep)

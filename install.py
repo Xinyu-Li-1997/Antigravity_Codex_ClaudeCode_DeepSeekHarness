@@ -92,7 +92,7 @@ HOOK_LIB_FILES = (
     "hook_io.py",
     "sync_mirror.py",
 )
-CODEX_HOOK_LIB_FILES = (*HOOK_LIB_FILES,)
+CODEX_HOOK_LIB_FILES = (*HOOK_LIB_FILES, "action_grants.py", "grant_git.py")
 CLAUDE_RETIRED_SCRIPTS = ("background_status.py", "read_delegation_guard.py", "receipts_stop.py")
 UPSTREAM_ONLY_SKILLS = frozenset({"fleet-evolve"})
 _CLIENT_RULE_BLOCK_RE = re.compile(r"<!--\s*@client:([A-Za-z,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
@@ -1334,6 +1334,55 @@ def _read_agy_hooks_doc_text() -> Optional[str]:
     return None
 
 
+def _release_comparison(current, target):
+    """比较上游快照与实测 CLI，正式版高于同号预发行。"""
+    def key(value):
+        m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?(?:\+[\w.-]+)?",
+                         str(value or ""), re.IGNORECASE)
+        if not m:
+            return None
+        rank = {"alpha":0, "beta":1, "rc":2, "":3}[(m[4] or "").lower()]
+        return (int(m[1]), int(m[2]), int(m[3]), rank, int(m[5] or 0))
+    actual, expected = key(current), key(target)
+    if not actual or not expected:
+        return "unknown"
+    return "current" if actual == expected else ("update_available" if actual < expected else "newer_than_snapshot")
+
+
+def _client_resolver():
+    # 仅加载安装器所在上游模板，不从业务目录或第三方客户端导入。
+    source = Path(__file__).resolve().parent / "template/user-guard/skills/cae-harness/scripts/_harness/client_binary.py"
+    if not source.is_file():
+        return None
+    _validate_path(source, directory=False, allow_hardlinks=True)
+    module = ModuleType("_fleet_client_binary")
+    module.__file__ = str(source)
+    exec(compile(source.read_bytes(), str(source), "exec"), module.__dict__)
+    return module.resolve_client_binary
+
+
+def _select_installed_cli(detection):
+    """保留目录和桌面端安装证据，另记录可执行的本侧 CLI 及其全部候选。"""
+    resolve = _client_resolver()
+    if not resolve:
+        return
+    for key, name in (("antigravity","agy"), ("codex","codex"), ("claude","claude"), ("dsh","dsh")):
+        info = detection.get(key)
+        if not info:
+            continue
+        selected = resolve(name, home=Path.home())
+        info["native_binary"] = selected["path"]
+        info["cli_selected"] = bool(selected["path"])
+        info["cli_selection_status"] = selected["status"]
+        info["cli_version"] = selected["version"]
+        info["cli_candidates"] = [{k: item.get(k) for k in ("source","version","status")}
+                                  for item in selected["candidates"]]
+        if selected["candidates"]:
+            info.update(native_installed=True, native_status="executable_detected")
+        if key == "dsh":
+            info.update(_probe_dsh_hook_capability(selected["path"]))
+
+
 def _probe_client_capabilities(
     detection: Dict[str, Any],
     cli_versions: Dict[str, Any],
@@ -1445,8 +1494,11 @@ def _probe_client_capabilities(
                 if m_name.lower() not in mode_guide_text:
                     missing_doc_modes.append(m_name)
 
+        unresolved = det.get("cli_selection_status") in {"prerelease_only","unverified","not_found","partial"}
         if new_actionable_signals or major_bump:
             drift_state = "drift_needs_adapter"
+        elif unresolved:
+            drift_state = "unverified"
         elif tolerated_signals or (ver_cur and ver_base and ver_cur > ver_base) or (dver_cur and dver_base and dver_cur > dver_base):
             drift_state = "drift_tolerated"
         else:
@@ -1457,6 +1509,11 @@ def _probe_client_capabilities(
             "probe_status": probe_status,
             "cli_version": cli_ver,
             "tested_cli_version": tested_ver,
+            "latest_cli_version": base.get("latest_cli_version"),
+            "release_status": _release_comparison(cli_ver,base.get("latest_cli_version")),
+            "cli_selection_status": det.get("cli_selection_status", "not_probed"),
+            "cli_candidates": det.get("cli_candidates", []),
+            "execution_verified": False,
             "desktop_version": desktop_ver,
             "tested_desktop_version": tested_desktop_ver,
             "major_version_jump": major_bump,
@@ -1472,6 +1529,13 @@ def _probe_client_capabilities(
         matrix[client_name] = entry
 
         if active_clients.get(client_name, False):
+            if unresolved:
+                evolution_signals.append({"code":"check_client_binary", "client":client_name,
+                                          "status":det.get("cli_selection_status"), "requires_doc_update":False})
+            if entry["release_status"] == "update_available":
+                evolution_signals.append({"code":"update_client_cli", "client":client_name,
+                                          "current":cli_ver, "target":entry["latest_cli_version"],
+                                          "requires_doc_update":False})
             if client_name == "dsh" and det.get("hard_hooks_supported"):
                 evolution_signals.append({
                     "code": "evolve_dsh_hard_hooks",
@@ -1504,7 +1568,7 @@ def _probe_client_capabilities(
     return matrix, evolution_signals, manifest_failed
 
 
-def detect_installed_apps() -> Dict[str, Any]:
+def detect_installed_apps(*, verify_cli: bool = False) -> Dict[str, Any]:
     """
     只读探测四端客户端与 CC Switch（区分本侧原生与跨子系统互操作）。
     """
@@ -1619,7 +1683,10 @@ def detect_installed_apps() -> Dict[str, Any]:
     cx["target_codex_home"] = str(codex_root)
     cl["target_claude_home"] = str(claude_root)
     dsh["target_dsh_home"] = str(dsh_root)
-    dsh.update(_probe_dsh_hook_capability(dsh.get("native_binary")))
+    if verify_cli:
+        _select_installed_cli({"antigravity":ag, "codex":cx, "claude":cl, "dsh":dsh})
+    else:
+        dsh.update(_probe_dsh_hook_capability(None))
     cc.update(db_path=str(cc_db), db_exists=cc_db.is_file())
     ag_native, cx_native = ag["native_installed"], cx["native_installed"]
     cl_native = cl["native_installed"]
@@ -1825,7 +1892,7 @@ def detect_zotero_mcp_executable(explicit_cmd: str = "") -> Optional[str]:
 
 
 def should_ignore_template_item(path: Path) -> bool:
-    if path.name == "fleet_profile.local.json":
+    if any(part.casefold() in {"fleet_profile.local.json", ".user-guard-owned.json", ".user-guard-backup"} for part in path.parts):
         return True
     if len(path.parts) >= 2 and path.parts[0] == "hooks" and path.parts[1] in ("state", "logs"):
         return True
@@ -1861,6 +1928,9 @@ def _extra_mirror_files(template_dir: Path) -> Dict[Path, Path]:
             if not sibling_core.is_file():
                 raise FileNotFoundError(f"缺少共享安全原语单源 hooks/_lib/uguard_core.py: {sibling_core}")
             extras[rel] = sibling_core
+        mirror = sibling_core.with_name("sync_mirror.py")
+        if mirror.is_file():
+            extras[Path("scripts/_harness/sync_mirror.py")] = mirror
     elif template_dir.name == "cae-axioms" and (template_dir / "scripts" / "_axiom_lib").is_dir():
         sibling_core = template_dir.parent.parent / "hooks" / "_lib" / "uguard_core.py"
         rel = Path("scripts/_axiom_lib/uguard_core.py")
@@ -1994,78 +2064,142 @@ def _is_valid_hook_python_prefix(prefix: str) -> bool:
     return tokens[1:] == HOOK_PYTHON_FLAGS
 
 
-_PRESERVED_HOOK_RUNTIME_DIRS = frozenset({
-    Path("hooks/state"),
-    Path("hooks/logs"),
-    Path("hooks/state/handoff"),
-    Path("hooks/state/session-context"),
-    Path("hooks/state/user-words"),
-})
+_OWNED = ".user-guard-owned.json"
 
 
-def _is_preserved_mirror_dir(template_dir: Path, rel: Path) -> bool:
-    if (template_dir / rel).is_dir() and not should_ignore_template_item(rel):
-        return True
-    return (template_dir / "hooks").is_dir() and rel in _PRESERVED_HOOK_RUNTIME_DIRS
+def _ownership(root, kind):
+    path = root / _OWNED
+    raw = _read_optional_bytes(path)
+    if raw is None:
+        return None, {}
+    doc = _read_json_object(path, raw)
+    files = doc.get("files")
+    if doc.get("schema") != 1 or doc.get("kind") != kind or not isinstance(files, dict):
+        raise ValueError(f"受管清单格式或归属不匹配: {path}")
+    seen = set()
+    for name, digest in files.items():
+        rel = Path(name)
+        if (not rel.parts or rel.anchor or rel.as_posix() != name or "\\" in name or ":" in name
+                or any(part.casefold() in ("..", ".git", _OWNED, "fleet_profile.local.json", ".user-guard-backup")
+                       or part.endswith((" ", ".")) for part in rel.parts)
+                or name.casefold() in seen or not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest)):
+            raise ValueError(f"受管清单条目无效: {path}")
+        seen.add(name.casefold())
+        _validate_path(root / rel, directory=False)
+    return raw, files
 
 
-def _stale_mirror_files(
-    template_dir: Path,
-    target_dir: Path,
-    expected_rel_files: Optional[Set[Path]] = None,
-) -> List[Path]:
-    """按 mirror_sync_plugin 同源排除规则扫描 target_dir 中多出的陈旧文件、软链与空目录（排除运行态日志/状态/__pycache__）。"""
-    if not target_dir.exists() or _is_link_or_junction(target_dir) or not target_dir.is_dir():
+def _legacy_owner(root, kind):
+    """无历史清单时仅识别有独立入口和声明的旧版。"""
+    if kind == "user-guard":
+        meta = root / "plugin.json"
+        return (meta.is_file() and _read_json_object(meta, _read_optional_bytes(meta)).get("name") == kind
+                and (root / "hooks/uguard_hook.py").is_file() and (root / "hooks.json").is_file())
+    entry = {"cae-harness":"scripts/cae_harness.py", "cae-axioms":"scripts/axiom_gate.py",
+             "cae-writing":"references/prose-baseline.md", "fleet-evolve":"scripts/fleet_state.py"}.get(kind)
+    doc = root / "SKILL.md"
+    return bool(entry and (root / entry).is_file() and doc.is_file()
+                and doc.read_text(encoding="utf-8-sig").startswith(f"---\nname: {kind}\n"))
+
+
+def _retired_assets(kind):
+    if kind not in ("user-guard", "cae-harness"):
+        return {}
+    prefix = "skills/cae-harness/" if kind == "user-guard" else ""
+    # 只有与旧版发行字节完全一致时才清理退役脚本。
+    return {prefix + "scripts/_harness/catalog.py": "5265d907112314a6acf923b331c4cda4e60bc32dec02ebf730c46703adc58a59"}
+
+
+def _stale_mirror_files(template_dir, target_dir, expected_rel_files=None):
+    if not target_dir.is_dir():
         return []
-    if expected_rel_files is None:
-        expected_rel_files = {rel for _, rel in _template_mirror_entries(template_dir)}
-    stale_files: List[Path] = []
-    for parent, dirs, files in os.walk(target_dir, followlinks=False):
-        parent_path = Path(parent)
-        kept_dirs: List[str] = []
-        for dname in sorted(dirs):
-            dpath = parent_path / dname
-            if _is_link_or_junction(dpath):
-                stale_files.append(dpath)
-                continue
-            if dname == "__pycache__":
-                continue
-            kept_dirs.append(dname)
-        dirs[:] = kept_dirs
-        for fname in sorted(files):
-            existing = parent_path / fname
-            if _is_link_or_junction(existing):
-                stale_files.append(existing)
-                continue
-            rel = existing.relative_to(target_dir)
-            if "__pycache__" in rel.parts or fname == "fleet_profile.local.json":
-                continue
-            if len(rel.parts) >= 2 and rel.parts[0] == "hooks" and rel.parts[1] in ("state", "logs"):
-                if (
-                    fname == ".gitkeep"
-                    or fname.endswith("_stop_gate.json")
-                    or (fname.startswith("session-") and fname.endswith(".json.lock"))
-                ):
-                    stale_files.append(existing)
-                continue
-            if rel not in expected_rel_files:
-                stale_files.append(existing)
-    stale_empty_dirs: Set[Path] = set()
-    for parent, _, _ in os.walk(target_dir, topdown=False, followlinks=False):
-        directory = Path(parent)
-        if directory == target_dir or _is_link_or_junction(directory):
+    raw, owned = _ownership(target_dir, template_dir.name)
+    if raw is None and _legacy_owner(target_dir, template_dir.name):
+        owned = _retired_assets(template_dir.name)
+    expected = expected_rel_files if expected_rel_files is not None else {
+        rel for _, rel in _template_mirror_entries(template_dir)}
+    return [target_dir / name for name in owned if Path(name) not in expected and (target_dir / name).is_file()]
+
+
+class MirrorPlan(NamedTuple):
+    root: Path
+    writes: list
+    removals: list
+    stamp: FileChange
+
+
+def _plan_mirror(template_dir, target, hooks_bytes=None, rules_bytes=None):
+    _validate_mirror(template_dir, target)
+    raw, owned = _ownership(target, template_dir.name)
+    legacy = raw is None and _legacy_owner(target, template_dir.name)
+    if legacy:
+        owned.update(_retired_assets(template_dir.name))
+    if raw is None and not legacy and target.is_dir():
+        private = Path("skills/cae-harness/fleet_profile.local.json" if template_dir.name == "user-guard"
+                       else "fleet_profile.local.json")
+        if any(f.relative_to(target) != private and f.relative_to(target) not in private.parents
+               for f in target.rglob("*")):
+            raise ValueError(f"拒绝在归属不明的非空目录中安装: {target}")
+    files, writes = {}, []
+    for src, rel in _template_mirror_entries(template_dir):
+        dst = target / rel
+        before = _read_optional_bytes(dst)
+        after = (hooks_bytes if hooks_bytes is not None and rel == Path("hooks.json") else
+                 rules_bytes if rules_bytes is not None and rel == Path("rules/AGENTS.md") else src.read_bytes())
+        key = rel.as_posix()
+        files[key] = hashlib.sha256(after).hexdigest()
+        if before == after:
             continue
-        rel = directory.relative_to(target_dir)
-        if "__pycache__" in rel.parts or _is_preserved_mirror_dir(template_dir, rel):
+        if before is not None and owned.get(key) != hashlib.sha256(before).hexdigest():
+            if not legacy and key not in owned:
+                raise ValueError(f"保留未受管同名文件: {dst}")
+            backup = target / ".user-guard-backup" / hashlib.sha256(before).hexdigest() / rel
+            old_backup = _read_optional_bytes(backup)
+            if old_backup not in (None, before):
+                raise ValueError(f"已有未核实的旧版备份: {backup}")
+            if old_backup is None:
+                writes.append((src, FileChange(backup, None, before)))
+        writes.append((src, FileChange(dst, before, after)))
+    removals = [(target / key, digest) for key, digest in owned.items() if key not in files]
+    stamp = _json_bytes({"schema":1, "kind":template_dir.name, "files":files})
+    return MirrorPlan(target, writes, removals, FileChange(target / _OWNED, raw, stamp))
+
+
+def _remove_owned(root, removals, dry_run):
+    empty = set()
+    for path, expected in removals:
+        raw = _read_optional_bytes(path)
+        if raw is None:
             continue
-        try:
-            entries = list(directory.iterdir())
-        except OSError:
+        if hashlib.sha256(raw).hexdigest() != expected:
+            print(f"  [保留] 内容已变化: {path.relative_to(root)}")
             continue
-        if all(entry in stale_empty_dirs for entry in entries):
-            stale_empty_dirs.add(directory)
-            stale_files.append(directory)
-    return sorted(set(stale_files))
+        if dry_run:
+            print(f"  [Dry-Run CLEAN] 将清理过时文件: {path.relative_to(root)}")
+            continue
+        if _read_optional_bytes(path) != raw:
+            raise ValueError("删除前文件发生变化")
+        path.unlink()
+        empty.update(p for p in path.parents if p != root and p.is_relative_to(root))
+    for directory in sorted(empty, key=lambda p: -len(p.parts)):
+        if directory.is_dir() and not any(directory.iterdir()):
+            directory.rmdir()
+
+
+def _apply_mirror(plan, dry_run):
+    if _read_optional_bytes(plan.stamp.path) != plan.stamp.original:
+        raise ValueError("预检以来受管清单已变化")
+    for src, change in plan.writes:
+        if dry_run:
+            print(f"  [SYNC] {change.path.relative_to(plan.root)}")
+        else:
+            _atomic_write(change)
+            if change.original is None and src.suffix in {".py", ".sh"} and src.stat().st_mode & 0o111:
+                change.path.chmod(stat.S_IMODE(src.stat().st_mode))
+    _remove_owned(plan.root, plan.removals, dry_run)
+    if not dry_run:
+        _atomic_write(plan.stamp)
 
 
 def _validate_mirror(template_dir: Path, target_dir: Path) -> None:
@@ -2106,101 +2240,7 @@ def mirror_sync_plugin(
     将 template_dir 镜像同步至 target_plugin_dir，并精准清理陈旧废弃文件与 __pycache__。
     保留运行态历史归档（如 hooks/state/*_user_words.md 与 hooks/logs/lifecycle.log），但清除废弃 *_stop_gate.json。
     """
-    _validate_mirror(template_dir, target_plugin_dir)
-    entries = _template_mirror_entries(template_dir)
-    expected_rel_files = {rel for _, rel in entries}
-    pending_updates: List[Tuple[Path, FileChange]] = []
-    for src, rel in entries:
-        dst = target_plugin_dir / rel
-        original = _read_optional_bytes(dst)
-        if hooks_bytes is not None and rel == Path("hooks.json"):
-            content = hooks_bytes
-        elif rules_bytes is not None and rel == Path("rules/AGENTS.md"):
-            content = rules_bytes
-        else:
-            content = src.read_bytes()
-        if original != content:
-            pending_updates.append((src, FileChange(dst, original, content)))
-
-    stale_files: List[Path] = []
-    stale_dirs: List[Path] = []
-    if target_plugin_dir.exists():
-        stale_files = _stale_mirror_files(template_dir, target_plugin_dir, expected_rel_files)
-        for existing in sorted(target_plugin_dir.rglob("*")):
-            if existing.is_dir():
-                rel = existing.relative_to(target_plugin_dir)
-                if existing.name == "__pycache__" and not any(parent.name == "__pycache__" for parent in rel.parents):
-                    stale_dirs.append(existing)
-        for stale_file in stale_files:
-            if stale_file.is_dir() and not _is_link_or_junction(stale_file):
-                _validate_path(stale_file, directory=True)
-            else:
-                _validate_path(stale_file, directory=False)
-        for stale_dir in stale_dirs:
-            _validate_path(stale_dir, directory=True)
-            _validate_tree_links(stale_dir)
-
-    if dry_run:
-        if pending_updates:
-            print(f"[Dry-Run] 将同步 {len(pending_updates)} 个变更文件至: {target_plugin_dir}")
-            for source, change in pending_updates:
-                print(f"  [SYNC] {change.path.relative_to(target_plugin_dir)}")
-        else:
-            print(f"[*] 目录已是最新状态，无需写入: {target_plugin_dir}")
-    else:
-        target_plugin_dir.mkdir(parents=True, exist_ok=True)
-        for source, change in pending_updates:
-            _atomic_write(change)
-            src_mode = stat.S_IMODE(source.stat().st_mode)
-            if change.original is None or (source.suffix in {".sh", ".py"} and (src_mode & 0o111)):
-                with contextlib.suppress(OSError):
-                    change.path.chmod(src_mode)
-
-    if not target_plugin_dir.exists():
-        return
-
-    if not dry_run:
-        stale_files = _stale_mirror_files(template_dir, target_plugin_dir, expected_rel_files)
-        stale_dirs = []
-        for existing in sorted(target_plugin_dir.rglob("*")):
-            if existing.is_dir():
-                rel = existing.relative_to(target_plugin_dir)
-                if existing.name == "__pycache__" and not any(parent.name == "__pycache__" for parent in rel.parents):
-                    stale_dirs.append(existing)
-
-    for stale_file in stale_files:
-        rel = stale_file.relative_to(target_plugin_dir)
-        if stale_file.is_dir() and not _is_link_or_junction(stale_file):
-            if dry_run:
-                print(f"  [Dry-Run CLEAN] 将清理过时空目录: {rel}")
-            continue
-        if dry_run:
-            print(f"  [Dry-Run CLEAN] 将清理过时文件: {rel}")
-        else:
-            _validate_path(stale_file, directory=False)
-            stale_file.unlink(missing_ok=True)
-            print(f"  [-] 已清理过时残留文件: {rel}")
-
-    for stale_dir in stale_dirs:
-        rel = stale_dir.relative_to(target_plugin_dir)
-        if dry_run:
-            print(f"  [Dry-Run CLEAN] 将清理缓存目录: {rel}")
-        else:
-            _validate_path(stale_dir, directory=True)
-            _validate_tree_links(stale_dir)
-            shutil.rmtree(stale_dir)
-            print(f"  [-] 已清理字节码缓存目录: {rel}")
-
-    if not dry_run:
-        for parent, _, _ in os.walk(target_plugin_dir, topdown=False, followlinks=False):
-            directory = Path(parent)
-            rel = directory.relative_to(target_plugin_dir)
-            if directory == target_plugin_dir or _is_preserved_mirror_dir(template_dir, rel):
-                continue
-            _validate_path(directory, directory=True)
-            if not any(directory.iterdir()):
-                directory.rmdir()
-                print(f"  [-] 已清理过时空目录: {rel}")
+    _apply_mirror(_plan_mirror(template_dir, target_plugin_dir, hooks_bytes, rules_bytes), dry_run)
 
 
 def _clean_legacy_session_lock_files(state_root: Path, dry_run: bool = False) -> None:
@@ -2254,6 +2294,12 @@ def _agy_slug_tokens(slug: str) -> Set[str]:
     return set(re.split(r"[^a-z0-9]+", slug.lower()))
 
 
+def _auto_candidate(item):
+    return (item.get("visibility") != "hide" and item.get("enabled") is not False
+            and item.get("auto_select") is not False
+            and not any(item.get(key) for key in ("deprecated","reserved","retired")))
+
+
 def _filter_agy_catalog_models(
     models: List[Dict[str, Any]], agy_rules: Dict[str, Any],
 ) -> Tuple[List[Dict[str, Any]], Set[str]]:
@@ -2267,7 +2313,7 @@ def _filter_agy_catalog_models(
     }
     eligible = [
         item for item in models
-        if not item["slug"].lower().endswith("-ultra") and not (_agy_slug_tokens(item["slug"]) & blocked_tokens)
+        if _auto_candidate(item) and not item["slug"].lower().endswith(("-ultra","-persistent")) and not (_agy_slug_tokens(item["slug"]) & blocked_tokens)
     ]
     return eligible, light_tokens
 
@@ -2279,6 +2325,10 @@ def _select_agy_frontier_max_label(
     family_priority = [str(tok).lower() for tok in (agy_rules.get("family_priority") or ())]
     _tokens = _agy_slug_tokens
     eligible, light_tokens = _filter_agy_catalog_models(models, agy_rules)
+    if agy_rules.get("prefer_latest") and eligible:
+        primary = [item for item in eligible if not (_agy_slug_tokens(item["slug"]) & light_tokens)] or eligible
+        generation = max(_model_generation(item["slug"]) for item in primary)
+        eligible = [item for item in primary if _model_generation(item["slug"]) == generation]
     if not eligible:
         return None
     tiered: List[Tuple[str, str, str]] = []
@@ -2341,7 +2391,13 @@ def _plan_agy_model(
     cache_raw = _read_optional_bytes(cache_path, allow_hardlinks=True)
     models: List[Dict[str, str]] = []
     changes = []
-    agy_bin = None if dry_run else _native_cli("agy", gemini_root.parent)
+    agy_bin = None
+    if not dry_run:
+        resolver = _client_resolver()
+        if resolver:
+            agy_bin = resolver("agy", home=gemini_root.parent)["path"]
+        else:
+            agy_bin = _native_cli("agy", gemini_root.parent)
     if agy_bin:
         try:
             proc = subprocess.run(
@@ -2433,30 +2489,7 @@ def _clean_retired_upstream_skills(skills_root: Path, dry_run: bool = False) -> 
             continue
         _validate_path(retired_dir, directory=True)
         _validate_tree_links(retired_dir)
-        if dry_run:
-            print(f"  [Dry-Run CLEAN] 将清理旧版下发的上游专属技能目录: {retired_dir}")
-        else:
-            # Windows 下历史目录/文件可能带有只读属性（FILE_ATTRIBUTE_READONLY）；树内已验无符号链接，先解除只读位再清理
-            for walk_root, dir_names, file_names in os.walk(retired_dir, topdown=False, followlinks=False):
-                w_root = Path(walk_root)
-                for fn in file_names:
-                    fp = w_root / fn
-                    try:
-                        os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
-                    except OSError:
-                        pass
-                for dn in dir_names:
-                    dp = w_root / dn
-                    try:
-                        os.chmod(dp, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-                    except OSError:
-                        pass
-            try:
-                os.chmod(retired_dir, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-            except OSError:
-                pass
-            shutil.rmtree(retired_dir)
-            print(f"  [-] 已清理旧版下发的上游专属技能目录: {retired_dir}")
+        _remove_dir_preserving_local_profile(retired_dir, "上游技能", dry_run)
 
 
 def codex_skill_target(
@@ -2513,15 +2546,23 @@ def _apply_codex_frontier_max(
     if cur_model and not overwrite:
         selected = next((model for model in models if model["slug"] == cur_model), None)
     else:
-        visible = [model for model in models if model.get("visibility") != "hide"] or models
+        visible = [model for model in models if _auto_candidate(model)]
         if cur_effort and not overwrite:
             visible = [model for model in visible if cur_effort in _model_all_supported_efforts(model)]
-        cx_rules = _load_fleet_profile(repo_root).get("client_catalog_rules", {}).get("codex", {})
+        profile = _load_fleet_profile(repo_root)
+        cx_rules = profile.get("client_catalog_rules", {}).get("codex", {})
         workhorse_families = [str(fam).lower() for fam in (cx_rules.get("workhorse_families") or ())]
-        selected = next(
-            (candidate for fam in workhorse_families for candidate in [_latest_codex_model(visible, fam)] if candidate is not None),
-            None,
-        ) or min(
+        visible = [model for model in _model_policy(visible,profile) if _auto_candidate(model)]
+        selected = _preferred_codex(visible, workhorse_families, cx_rules.get("prefer_latest"))
+        if cx_rules.get("prefer_latest") and any(_model_generation(model["slug"]) for model in models):
+            if _codex_below_baseline(selected,profile):
+                msg = "本侧 Codex 模型目录尚未确认目标版本，请刷新目录后再同步模型。"
+                if overwrite:
+                    raise ValueError(msg)
+                if notices is not None:
+                    notices.append(msg)
+                return
+        selected = selected or min(
             visible,
             key=lambda model: model["priority"] if type(model.get("priority")) is int else 9999,
             default=None,
@@ -2553,8 +2594,31 @@ def _model_generation(slug: str) -> Tuple[int, ...]:
 
 def _latest_codex_model(models: List[Dict[str, Any]], family: str) -> Optional[Dict[str, Any]]:
     candidates = [item for item in models if re.fullmatch(rf"gpt-\d+(?:\.\d+)*-{family}", item["slug"], re.I)
-                  and item.get("visibility") != "hide"]
+                  and _auto_candidate(item)]
     return max(candidates, key=lambda item: _model_generation(item["slug"]), default=None)
+
+
+def _model_policy(models, profile):
+    subscriptions = (profile.get("subscription_matrix") or {}).get("models", {})
+    return [{**item, "auto_select":False} if not _auto_candidate(subscriptions.get(item["slug"], {}))
+            else item for item in models]
+
+
+def _preferred_codex(models, families, prefer_latest):
+    pool = [entry for family in families if (entry := _latest_codex_model(models, family))]
+    if not pool:
+        return None
+    return max(pool,key=lambda item:_model_generation(item["slug"])) if prefer_latest else pool[0]
+
+
+def _codex_below_baseline(selected, profile):
+    native = profile.get("native_agent_profiles") or {}
+    baseline = (native.get("codex") or {}).get("main_model") or ""
+    if not baseline or not _model_generation(baseline):
+        return False
+    candidate = (selected or {}).get("slug", "")
+    return (_model_generation(candidate) < _model_generation(baseline) or
+            (_model_generation(candidate) == _model_generation(baseline) and candidate != baseline))
 
 
 def _model_window(model: Dict[str, Any]) -> Optional[int]:
@@ -2570,7 +2634,7 @@ def _model_all_supported_efforts(model: Dict[str, Any]) -> List[str]:
     if not isinstance(levels, list):
         return []
     return [effort for level in levels for effort in [level.get("effort") if isinstance(level, dict) else level]
-            if effort in EFFORT_ORDER]
+            if effort in EFFORT_ORDER or effort == "persistent"]
 
 
 def _model_efforts(model: Dict[str, Any]) -> List[str]:
@@ -4030,6 +4094,10 @@ def _audit_cli(info: Dict[str, Any]) -> Dict[str, Any]:
     )}
     report["version"] = None
     report["desktop_version"] = _read_desktop_app_version(info.get("native_desktop_binary"))
+    if "cli_selection_status" in info:
+        report.update(version=info.get("cli_version"), cli_selection_status=info["cli_selection_status"],
+                      cli_candidates=info.get("cli_candidates", []))
+        return report
     binary = info.get("native_binary")
     if binary:
         if "cc-switch" in str(binary).lower():
@@ -4575,7 +4643,7 @@ class _AuditContext:
                 rel_posix = stale.relative_to(rel_root).as_posix()
                 if rel_posix not in drift_list:
                     drift_list.append(rel_posix)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.errors[str(dst_dir)] = type(exc).__name__
 
     def extend_skill_drift(self, drift_list: List[str], client_root: Path, managed_skill_names: List[str]) -> None:
@@ -4608,6 +4676,14 @@ def _audit_codex_shared_skills(ctx: _AuditContext, managed_skill_names: List[str
             continue
         drift.extend(ctx.check_drift(shared_root, _managed_skill_manifest(ctx.template, [name])))
         ctx.extend_stale_mirror_drift(drift, ctx.template / "skills" / name, destination, shared_root)
+        # 共享发现目录归用户维护。额外文件仅供人工复核，不加入镜像删除计划。
+        expected = {rel for _, rel in _template_mirror_entries(ctx.template / "skills" / name)}
+        for path in destination.rglob("*"):
+            rel = path.relative_to(destination)
+            if path.is_file() and not should_ignore_template_item(rel) and rel not in expected:
+                item = path.relative_to(shared_root).as_posix()
+                if item not in drift:
+                    drift.append(item)
     return drift
 
 
@@ -4681,6 +4757,9 @@ def _audit_antigravity_client(
     agy_priorities = [str(tok).lower() for tok in (agy_rules.get("family_priority") or ("pro",))]
     eligible_agy, agy_light_tokens = _filter_agy_catalog_models(ag_models, agy_rules)
     non_light_agy = [item for item in eligible_agy if not (_agy_slug_tokens(item["slug"]) & agy_light_tokens)] or eligible_agy
+    if agy_rules.get("prefer_latest") and non_light_agy:
+        generation = max(_model_generation(item["slug"]) for item in non_light_agy)
+        non_light_agy = [item for item in non_light_agy if _model_generation(item["slug"]) == generation]
     primary_agy_models: List[Dict[str, Any]] = []
     for fam_tok in agy_priorities:
         matched = [item for item in non_light_agy if fam_tok in _agy_slug_tokens(item["slug"])]
@@ -4694,8 +4773,10 @@ def _audit_antigravity_client(
         {item["slug"].rsplit("-", 1)[-1] for item in primary_agy_models if item["slug"].rsplit("-", 1)[-1] in EFFORT_ORDER},
         key=EFFORT_ORDER.index,
     )
-    ag["recommended_carbon_variants"] = ag["recommended_primary_variants"]
-    ag["carbon_supported_efforts"] = ag["primary_supported_efforts"]
+    ag["recommended_carbon_variants"] = [item["slug"] for item in non_light_agy
+                                         if "carbon" in _agy_slug_tokens(item["slug"])]
+    ag["carbon_supported_efforts"] = sorted({m.rsplit("-",1)[-1] for m in ag["recommended_carbon_variants"]
+                                             if m.rsplit("-",1)[-1] in EFFORT_ORDER}, key=EFFORT_ORDER.index)
     ag["retiring_models"] = [item["slug"] for item in ag_models if retiring_re and retiring_re.search(item["slug"])]
     ag["configured_model_retiring"] = bool(
         isinstance(ag["configured_model"], str)
@@ -4704,6 +4785,9 @@ def _audit_antigravity_client(
     )
     if ag["configured_model_retiring"] and ag["configured_model"] not in ag["retiring_models"]:
         ag["retiring_models"].append(ag["configured_model"])
+    ag["model_upgrade_available"] = bool(ag.get("configured_model") and primary_agy_models and not any(
+        _agy_catalog_matches_model(item["slug"], str(ag["configured_model"])) or
+        item.get("display_name") == ag["configured_model"] for item in primary_agy_models))
     ag["catalog_source"] = "local_cache"
     return ag, gemini_root, ag_models
 
@@ -4765,12 +4849,13 @@ def _audit_codex_client(
     )
     cx_models = ctx.read_json(codex_root / "models_cache.json", allow_hardlinks=True).get("models", [])
     cx_models = [item for item in cx_models if isinstance(item, dict) and isinstance(item.get("slug"), str)] if isinstance(cx_models, list) else []
+    cx_models = _model_policy(cx_models, ctx.fleet_profile)
 
     workhorse_fams = [str(fam).lower() for fam in (cx_rules.get("workhorse_families") or ())]
     deep_fams = [str(fam).lower() for fam in (cx_rules.get("deep_tags") or ())]
     tracked_fams = list(dict.fromkeys([*workhorse_fams, *deep_fams]))
     by_fam = {fam: _latest_codex_model(cx_models, fam) for fam in tracked_fams}
-    workhorse_latest = next((by_fam[fam] for fam in workhorse_fams if by_fam.get(fam) is not None), None)
+    workhorse_latest = _preferred_codex(cx_models, workhorse_fams, cx_rules.get("prefer_latest"))
     deep_latest = next((by_fam[fam] for fam in deep_fams if by_fam.get(fam) is not None), None)
     selected = workhorse_latest or deep_latest
     current = next((item for item in cx_models if item["slug"] == cx["model"]), None)
@@ -4781,7 +4866,12 @@ def _audit_codex_client(
 
     cx["latest_workhorse_slug"] = (workhorse_latest or {}).get("slug")
     cx["latest_deep_slug"] = (deep_latest or {}).get("slug")
-    cx["latest_sol_slug"], cx["latest_astra_slug"] = cx["latest_workhorse_slug"], cx["latest_deep_slug"]
+    cx["latest_sol_slug"] = (by_fam.get("sol") or {}).get("slug")
+    cx["latest_astra_slug"] = (by_fam.get("astra") or {}).get("slug")
+    if cx_rules.get("prefer_latest") and any(_model_generation(m["slug"]) for m in cx_models):
+        latest = None if _codex_below_baseline(selected,ctx.fleet_profile) else selected
+    cx["target_model"] = (ctx.fleet_profile.get("native_agent_profiles", {}).get("codex") or {}).get("main_model")
+    cx["target_ready"] = bool(latest)
     cx["declared_max_context_window"] = _model_window(latest or {})
     cx["supported_efforts"] = _model_efforts(latest or {})
     reasons: List[str] = []
@@ -4793,17 +4883,16 @@ def _audit_codex_client(
     )
     if latest is None:
         if not codex_interop_only:
-            reasons.append("本地模型目录缺少评估清单中的主力模型系列，需刷新客户端目录后复查")
+            reasons.append("本侧模型目录未确认推荐型号，需刷新客户端目录后复查")
     else:
         if current is None or current["slug"] != latest["slug"]:
-            reasons.append("当前默认模型与本地目录的最新同系列模型不一致")
+            reasons.append("当前默认模型与本侧已确认的推荐型号不一致")
         if cx["declared_max_context_window"] is not None and cx["model_context_window"] != cx["declared_max_context_window"]:
             reasons.append("声明上下文窗口未对齐")
         best_effort = max(cx["supported_efforts"], key=EFFORT_ORDER.index, default=None)
         all_supported_efforts = _model_all_supported_efforts(latest or {})
         allowed_top_efforts = {best_effort} if best_effort is not None else set()
-        if "ultra" in all_supported_efforts:
-            allowed_top_efforts.add("ultra")
+        allowed_top_efforts.update({"ultra","persistent"}.intersection(all_supported_efforts))
         if not allowed_top_efforts or cx["model_reasoning_effort"] not in allowed_top_efforts:
             reasons.append("思考强度未对齐目录中的最高单模型挡位")
     cx.update(
@@ -5227,7 +5316,7 @@ def _collect_recommended_actions(
     if active["antigravity"]:
         if ag["drift_files"] or ag["upgrade_recommended"]:
             actions.append("sync_antigravity_plugin")
-        if ag["configured_model_retiring"]:
+        if ag["configured_model_retiring"] or ag.get("model_upgrade_available"):
             actions.append("review_antigravity_models")
         if manifest_failed:
             actions.append("fix_antigravity_manifest")
@@ -5391,7 +5480,8 @@ def audit_upgrade_status(
         claude_root = Path(claude_root or os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser().absolute()
         dsh_root = Path(dsh_home or os.environ.get("DSH_HOME") or home / ".dsh").expanduser().absolute()
         ccswitch_db = Path(ccswitch_db or home / ".cc-switch/cc-switch.db").expanduser().absolute()
-        detection = detect_installed_apps() if detection is None else detection
+        if detection is None:
+            detection = detect_installed_apps(verify_cli=not is_sandbox_run)
         template = repo_root / "template/user-guard"
         fleet_profile = _load_fleet_profile(repo_root)
         ctx = _AuditContext(
@@ -5508,6 +5598,15 @@ def audit_upgrade_status(
             "capability_matrix": capability_matrix,
             "summary": {
                 "all_aligned": not actions,
+                "client_updates": [name for name, row in capability_matrix.items()
+                                   if row["active"] and row.get("release_status") == "update_available"],
+                "cc_switch_release": _release_comparison(cc.get("desktop_version") or cc.get("version"),
+                    fleet_profile.get("capability_ledger", {}).get("auxiliary_releases", {}).get("cc_switch", {}).get("version")),
+                "capabilities_unverified": [name for name, v in capability_matrix.items()
+                                            if v.get("probe_status") != "supported_verified"],
+                "codex_trust": (cx.get("hooks_trust") or {}).get("status"),
+                "codex_hash_verified": (cx.get("hooks_trust") or {}).get("hash_verified", False),
+                "cc_switch_legacy_detected": bool(cc.get("legacy_residue_present")),
                 "recommended_actions": actions,
                 "evolution_signals": evolution_signals,
                 "evaluated_clients": evaluated_clients,
@@ -5736,18 +5835,12 @@ class ClientSyncAdapter:
 
     @staticmethod
     def apply_antigravity(plan: AntigravitySyncPlan, *, dry_run: bool) -> None:
-        mirror_sync_plugin(
-            plan.template_dir, plan.target_plugin_dir, dry_run=dry_run,
-            hooks_bytes=plan.hooks_bytes, rules_bytes=plan.rules_bytes,
-        )
         _apply_file_change(plan.zotero_change, dry_run)
         for change in plan.model_changes:
             _apply_file_change(change, dry_run)
 
     @staticmethod
     def apply_codex(plan: CodexSyncPlan, *, dry_run: bool) -> None:
-        for skill_dst in plan.skill_dirs:
-            mirror_sync_plugin(plan.template_dir / "skills" / skill_dst.name, skill_dst, dry_run=dry_run)
         if plan.skill_dirs:
             _clean_retired_upstream_skills(plan.skill_dirs[0].parent, dry_run=dry_run)
         if plan.full_sync and plan.codex_root is not None:
@@ -5763,8 +5856,6 @@ class ClientSyncAdapter:
     @staticmethod
     def apply_claude(plan: ClaudeSyncPlan, *, dry_run: bool) -> None:
         if plan.sync_skills:
-            for name in plan.skill_names:
-                mirror_sync_plugin(plan.template_dir / "skills" / name, plan.claude_root / "skills" / name, dry_run=dry_run)
             _clean_retired_upstream_skills(plan.claude_root / "skills", dry_run=dry_run)
         _apply_file_change(plan.rules_change, dry_run)
         if plan.sync_agents:
@@ -5783,12 +5874,24 @@ class ClientSyncAdapter:
     def apply_dsh(plan: DshSyncPlan, *, dry_run: bool) -> None:
         _apply_file_change(plan.rules_change, dry_run)
         if plan.sync_skills:
-            for name in plan.skill_names:
-                mirror_sync_plugin(plan.template_dir / "skills" / name, plan.dsh_root / "skills" / name, dry_run=dry_run)
             _clean_retired_upstream_skills(plan.dsh_root / "skills", dry_run=dry_run)
 
     @classmethod
     def execute(cls, plan: InstallPlan, *, dry_run: bool) -> None:
+        mirrors = []
+        ag = plan.antigravity
+        if ag:
+            mirrors.append(_plan_mirror(ag.template_dir, ag.target_plugin_dir, ag.hooks_bytes, ag.rules_bytes))
+        if plan.codex:
+            for dst in plan.codex.skill_dirs:
+                mirrors.append(_plan_mirror(plan.codex.template_dir / "skills" / dst.name, dst))
+        for config, root in ((plan.claude, plan.claude.claude_root if plan.claude else None),
+                             (plan.dsh, plan.dsh.dsh_root if plan.dsh else None)):
+            if config and config.sync_skills:
+                for skill in config.skill_names:
+                    mirrors.append(_plan_mirror(config.template_dir / "skills" / skill, root / "skills" / skill))
+        for mirror in mirrors:
+            _apply_mirror(mirror, dry_run)
         for name, selected, apply in (
             ("Antigravity", plan.antigravity, cls.apply_antigravity),
             ("Codex", plan.codex, cls.apply_codex),
@@ -5883,6 +5986,7 @@ def build_install_plan(
                 if retired_dir.exists() and retired_dir.is_dir():
                     _validate_path(retired_dir, directory=True)
                     _validate_tree_links(retired_dir)
+                    _ownership(retired_dir, retired_name)
         return validated
 
     agy_config_root = None
@@ -6133,38 +6237,34 @@ def _only_private_plugin_profile(root: Path) -> bool:
 def _remove_dir_preserving_local_profile(
     target_dir: Path, label: str, dry_run: bool, *, local_rel: str = "fleet_profile.local.json",
 ) -> bool:
-    """移除托管目录树；若其中包含非符号链接的用户私有 fleet_profile.local.json 则仅保留该文件。"""
+    """只移除上次同步后没有变化的受管文件。"""
     if not os.path.lexists(target_dir):
         return False
     _validate_path(target_dir, directory=True)
     _validate_tree_links(target_dir)
-    local_fp = target_dir / local_rel
-    if not os.path.lexists(local_fp):
-        return _remove_validated_dir_tree(target_dir, label, dry_run)
-    _validate_path(local_fp, directory=False)
-    if not local_fp.is_file():
-        return _remove_validated_dir_tree(target_dir, label, dry_run)
-    if dry_run:
-        print(f"[Dry-Run UNINSTALL] 将移除 {label}（保留私有 {local_rel}）: {target_dir}")
-        return True
-    protected_ancestors = {local_fp.resolve(), *(p.resolve() for p in local_fp.parents)}
-    for walk_root, dir_names, file_names in os.walk(target_dir, topdown=False, followlinks=False):
-        w_root = Path(walk_root)
-        for fn in file_names:
-            fp = w_root / fn
-            if fp.resolve() == local_fp.resolve():
-                continue
-            with contextlib.suppress(OSError):
-                os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
-            fp.unlink(missing_ok=True)
-        for dn in dir_names:
-            dp = w_root / dn
-            if dp.resolve() in protected_ancestors:
-                continue
-            with contextlib.suppress(OSError):
-                os.chmod(dp, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-            shutil.rmtree(dp, ignore_errors=True)
-    print(f"[-] 已移除 {label} 受管文件并保留私有 {local_fp}")
+    kind = "user-guard" if "/" in local_rel else target_dir.name
+    raw, owned = _ownership(target_dir, kind)
+    if raw is None:
+        if not _legacy_owner(target_dir, kind):
+            return False
+        template = Path(__file__).resolve().parent / "template/user-guard"
+        if kind != "user-guard":
+            template = template / "skills" / kind
+        owned = {rel.as_posix():hashlib.sha256(src.read_bytes()).hexdigest()
+                 for src, rel in _template_mirror_entries(template)}
+    _remove_owned(target_dir, [(target_dir / k, v) for k,v in owned.items()], dry_run)
+    if not dry_run:
+        if raw is not None:
+            if _read_optional_bytes(target_dir / _OWNED) != raw:
+                raise ValueError("卸载期间清单发生变化")
+            (target_dir / _OWNED).unlink()
+        if not any(target_dir.iterdir()):
+            target_dir.rmdir()
+        elif any(item.is_file() and item.relative_to(target_dir) != Path(local_rel)
+                 for item in target_dir.rglob("*")):
+            # 残留备份和用户文件均不再受管，空清单仅标识可重入的安装目录。
+            _atomic_write(FileChange(target_dir / _OWNED, None,
+                                     _json_bytes({"schema":1, "kind":kind, "files":{}})))
     return True
 
 
@@ -6211,13 +6311,19 @@ def _hook_cmd_references_managed_script(hook_obj: Dict[str, Any], hooks_dir: Pat
     return False
 
 
+def _matches_distribution(path: Path, relative: str) -> bool:
+    source = Path(__file__).resolve().parent / "template" / relative
+    return (path.is_file() and source.is_file()
+            and _read_optional_bytes(path) == _read_optional_bytes(source, allow_hardlinks=True))
+
+
 def _remove_owned_hook_libs(lib_dir: Path, names: Tuple[str, ...], dry_run: bool) -> None:
     _validate_path(lib_dir, directory=True)
     if not lib_dir.is_dir():
         return
     for name in names:
         path = _validate_path(lib_dir / name, directory=False)
-        if path.is_file() and not dry_run:
+        if _matches_distribution(path, "user-guard/hooks/_lib/" + name) and not dry_run:
             path.unlink()
     if not dry_run and not any(lib_dir.iterdir()):
         lib_dir.chmod(lib_dir.stat().st_mode | stat.S_IWUSR)
@@ -6292,26 +6398,21 @@ def _uninstall_codex_hooks_and_scripts(codex_root: Path, dry_run: bool) -> None:
                 still_uses_lib = True
                 continue
             fp = _validate_path(hooks_dir / name, directory=False)
-            if fp.is_file():
+            source = "claude/ccswitch_admin.py" if name == "ccswitch_admin.py" else "user-guard/hooks/" + name
+            if _matches_distribution(fp, source):
                 if dry_run:
                     print(f"[Dry-Run UNINSTALL] 将移除 Codex 钩子脚本: {fp}")
                 else:
                     fp.unlink()
         if not still_uses_lib and "_lib" not in joined_custom:
             _remove_owned_hook_libs(hooks_dir / "_lib", CODEX_HOOK_LIB_FILES, dry_run)
-        _remove_validated_dir_tree(hooks_dir / "__pycache__", "Codex 钩子缓存", dry_run)
         policy_fp = hooks_dir / "state" / "handoff" / "policy.json"
-        if os.path.lexists(policy_fp):
+        if os.path.lexists(policy_fp) and _read_handoff_policy_file(policy_fp.parent) is not None:
             _validate_path(policy_fp, directory=False)
             if dry_run:
                 print(f"[Dry-Run UNINSTALL] 将移除 Codex 交接策略文件: {policy_fp}")
             elif policy_fp.is_file():
                 policy_fp.unlink()
-        if not remaining_custom_cmds:
-            _remove_validated_dir_tree(hooks_dir / "state", "Codex 钩子运行态目录", dry_run)
-            _remove_validated_dir_tree(hooks_dir / "logs", "Codex 钩子日志目录", dry_run)
-        else:
-            _remove_validated_dir_tree(hooks_dir / "state" / "action_grants", "Codex 会话操作授权", dry_run)
 
 
 def _uninstall_claude_router_managed_files(claude_root: Path, repo_root: Path, dry_run: bool) -> None:
@@ -6417,24 +6518,21 @@ def _uninstall_claude_hooks_and_scripts(claude_root: Path, repo_root: Path, *, d
                 still_uses_lib = True
                 continue
             fp = _validate_path(hooks_dir / name, directory=False)
-            if fp.is_file():
+            source = "claude/ccswitch_admin.py" if name == "ccswitch_admin.py" else "user-guard/hooks/" + name
+            if _matches_distribution(fp, source):
                 if dry_run:
                     print(f"[Dry-Run UNINSTALL] 将移除 Claude 钩子脚本: {fp}")
                 else:
                     fp.unlink()
         if not still_uses_lib and "_lib" not in joined_custom:
             _remove_owned_hook_libs(hooks_dir / "_lib", HOOK_LIB_FILES, dry_run)
-        _remove_validated_dir_tree(hooks_dir / "__pycache__", "Claude 钩子缓存", dry_run)
         policy_fp = hooks_dir / "state" / "handoff" / "policy.json"
-        if os.path.lexists(policy_fp):
+        if os.path.lexists(policy_fp) and _read_handoff_policy_file(policy_fp.parent) is not None:
             _validate_path(policy_fp, directory=False)
             if dry_run:
                 print(f"[Dry-Run UNINSTALL] 将移除 Claude 交接策略文件: {policy_fp}")
             elif policy_fp.is_file():
                 policy_fp.unlink()
-        if not remaining_custom_cmds:
-            _remove_validated_dir_tree(hooks_dir / "state", "Claude 钩子运行态目录", dry_run)
-            _remove_validated_dir_tree(hooks_dir / "logs", "Claude 钩子日志目录", dry_run)
     if with_cc_router or os.path.lexists(claude_root / "router" / "router.py"):
         _uninstall_claude_router_managed_files(claude_root, repo_root, dry_run)
 
@@ -6487,6 +6585,9 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
                 with contextlib.suppress(OSError, ValueError):
                     parsed_pj = json.loads(pj_path.read_text(encoding="utf-8"))
                     is_user_guard_dir = isinstance(parsed_pj, dict) and parsed_pj.get("name") == "user-guard"
+            if not is_user_guard_dir and (ag_dir / _OWNED).is_file():
+                _, owned = _ownership(ag_dir, "user-guard")
+                is_user_guard_dir = not owned
             if not is_user_guard_dir and not _only_private_plugin_profile(ag_dir):
                 raise ValueError(f"拒绝卸载非 user-guard 插件目录（缺少有效 user-guard plugin.json 指纹）: {ag_dir}")
             if is_user_guard_dir and _remove_dir_preserving_local_profile(
@@ -6502,7 +6603,7 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
             cx_skills_root = Path(args.codex_skills_dir).expanduser().absolute()
             validate_codex_home_target(cx_skills_root, repo_root, label="--codex-skills-dir")
             for sk in managed_skills:
-                remover = _remove_dir_preserving_local_profile if sk == "cae-harness" else _remove_validated_dir_tree
+                remover = _remove_dir_preserving_local_profile
                 if remover(cx_skills_root / sk, f"Codex 托管技能 {sk}", dry_run):
                     removed_targets.append(str(cx_skills_root / sk))
         else:
@@ -6515,15 +6616,15 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
             validate_codex_home_target(cx_root, repo_root)
             if os.path.lexists(cx_root):
                 _validate_path(cx_root, directory=True)
-                for sk in managed_skills:
-                    remover = _remove_dir_preserving_local_profile if sk == "cae-harness" else _remove_validated_dir_tree
+                for sk in ([] if args.no_codex_skill else managed_skills):
+                    remover = _remove_dir_preserving_local_profile
                     if remover(cx_root / "skills" / sk, f"Codex 托管技能 {sk}", dry_run):
                         removed_targets.append(str(cx_root / "skills" / sk))
                 if not args.no_codex_agents and (cx_root / "agents").is_dir():
                     _validate_path(cx_root / "agents", directory=True)
                     for stem in managed_agent_stems:
                         ag_f = _validate_path(cx_root / "agents" / f"{stem}.toml", directory=False)
-                        if ag_f.is_file():
+                        if _matches_distribution(ag_f, "codex/agents/" + ag_f.name):
                             if not dry_run:
                                 ag_f.unlink()
                             removed_targets.append(str(ag_f))
@@ -6547,14 +6648,14 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
             _validate_path(cl_root, directory=True)
             if not args.no_claude_skill:
                 for sk in managed_skills:
-                    remover = _remove_dir_preserving_local_profile if sk == "cae-harness" else _remove_validated_dir_tree
+                    remover = _remove_dir_preserving_local_profile
                     if remover(cl_root / "skills" / sk, f"Claude 托管技能 {sk}", dry_run):
                         removed_targets.append(str(cl_root / "skills" / sk))
             if not args.no_claude_agents and (cl_root / "agents").is_dir():
                 _validate_path(cl_root / "agents", directory=True)
                 for stem in managed_agent_stems:
                     ag_f = _validate_path(cl_root / "agents" / f"{stem}.md", directory=False)
-                    if ag_f.is_file():
+                    if _matches_distribution(ag_f, "claude/agents/" + ag_f.name):
                         if not dry_run:
                             ag_f.unlink()
                         removed_targets.append(str(ag_f))
@@ -6578,7 +6679,7 @@ def _uninstall_selected(repo_root: Path, args: argparse.Namespace, *, dry_run: b
             _validate_path(dsh_root, directory=True)
             if not args.no_dsh_skill:
                 for sk in managed_skills:
-                    remover = _remove_dir_preserving_local_profile if sk == "cae-harness" else _remove_validated_dir_tree
+                    remover = _remove_dir_preserving_local_profile
                     if remover(dsh_root / "skills" / sk, f"DSH 托管技能 {sk}", dry_run):
                         removed_targets.append(str(dsh_root / "skills" / sk))
             if not args.no_dsh_rules:
@@ -6664,7 +6765,7 @@ def main() -> None:
 
     if args.probe_apps:
         try:
-            detection = detect_installed_apps()
+            detection = detect_installed_apps(verify_cli=True)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(json.dumps(detection, indent=2, ensure_ascii=False))
@@ -6749,8 +6850,9 @@ def main() -> None:
     has_explicit_dsh = bool(args.dsh_home)
     has_legacy_dirs = has_explicit_ag or has_explicit_cx or has_explicit_cl
     try:
-        detection = detect_installed_apps() if (args.app == "auto" and not (has_legacy_dirs or has_explicit_dsh)
-                                               or args.app == "all" and not is_sandbox_run) else {}
+        need_detection = (args.app == "auto" and not (has_legacy_dirs or has_explicit_dsh)
+                          or args.app == "all" and not is_sandbox_run)
+        detection = detect_installed_apps(verify_cli=not is_sandbox_run) if need_detection else {}
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     is_interactive = bool(getattr(sys.stdin, "isatty", lambda: False)())

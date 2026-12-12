@@ -135,7 +135,7 @@ jobs:
               assert not pycache_leaks, f"Upgrade audit without -B wrote __pycache__: {pycache_leaks}"
               inst_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "USER_GUARD_INSTALLED_DIR": str(base / "all_agy" / "plugins" / "user-guard")}
               inst_smoke = subprocess.run(
-                  [*py, "-m", "unittest", "tests.test_v60_micro_hooks_offline"],
+                  [*py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_v60_micro_hooks_offline.py"],
                   cwd=repo, env=inst_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
               )
               if inst_smoke.returncode != 0:
@@ -183,7 +183,7 @@ jobs:
               assert tag_name.lstrip("Vv") == plugin_ver, f"Tag {tag_name!r} != plugin.json version {plugin_ver!r}"
 
           unittest_proc = subprocess.run(
-              [*py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+              [*py, "tests/run_regression.py"],
               cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace",
           )
           if unittest_proc.stdout:

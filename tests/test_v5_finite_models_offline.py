@@ -130,6 +130,33 @@ class FiniteModelTests(unittest.TestCase):
         gap, _ = self.proof(rec)
         self.assertEqual(gap["kind"], "FINITE_MODEL_VACUOUS")
 
+        # 空守卫下全称式空真，但其否定有真正的反例。
+        negative = {**rec, "out_exp": ["not", rec["out_exp"]]}
+        gap, _ = self.proof(negative)
+        self.assertEqual(gap["kind"], "FINITE_MODEL_COUNTEREXAMPLE")
+
+    def test_declared_assumption_and_target_countermodel_scopes(self):
+        """记录冻结核的诊断差异，前提取假不能推翻条件结论。"""
+        from _axiom_lib.sequent_kernel import evaluate_sequent_ir
+        p = ["app","P",[]]
+        model = {"domains":{"D":[0]}, "operators":{"P":{"table":[{"args":[],"value":False}]}}}
+        ir = {"schema":"typed_sequent_dag_ir_v1","sorts":[{"name":"D"}],
+              "operators":[{"name":"P","params":[],"ret_sort":"Prop"}],
+              "claimed_premises":[{"context":[],"formula":p}],
+              "steps":[{"id":"h","source":"open_premise","output":p},
+                       {"id":"t","source":"standard_sig","rule":"id","input_steps":["h"],
+                        "inputs":[p],"output":p}], "target_step_id":"t"}
+        for where in (None,"h","t"):
+            probes = [] if where is None else [{"target_step_id":where,"assignment":{},"finite_model":model}]
+            result = evaluate_sequent_ir(dict(ir,refutation_probes=probes), ROOT)
+            self.assertNotEqual(result["verdict"],"REFUTED_BY_COUNTERMODEL")
+            if where != "h":
+                self.assertEqual(result["verdict"],"GRAPH_TYPECHECKED_UNCOMPILED")
+            else:
+                # 仅锁定现有诊断，不把它作为前提已被证明或最终命题为假的判据。
+                self.assertEqual(result["verdict"],"REFUTED_DEPENDENCY")
+                self.assertEqual([r["step_id"] for r in result["refuted_steps"]], ["h"])
+
     def test_exists_unique_and_capture_scopes(self):
         self.model["operators"]["P"]["table"][1]["value"] = False
         for quantifier in ["exists", "exists_unique"]:

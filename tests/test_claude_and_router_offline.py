@@ -749,7 +749,6 @@ class TestClaudeHandoff(OfflineSandbox):
 
 
 @unittest.skipIf(router is None, "router.py retired in V6.0.0")
-@unittest.skipIf(router is None, "router.py retired in V6.0.0")
 class TestClaudeRouter(OfflineSandbox):
     def handler(self, data=None):
         handler = object.__new__(router.Handler)
@@ -1538,159 +1537,9 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.install(*args)
         self.assertEqual(gate.read_bytes(), (HOOKS_DIR / "handoff_gate.py").read_bytes())
 
-    def test_codex_audit_detects_missing_guard_registration_and_script(self):
-        args = ["--app", "codex", "--codex-home", self.codex]
-        self.install(*args)
-        registry = self.codex / "hooks.json"
-        original = registry.read_bytes()
-        for event, script_name in (("PreToolUse", "status_guard.py"), ("Stop", "reply_repeat_guard.py")):
-            with self.subTest(event=event):
-                doc = json.loads(original)
-                expected_doc = copy.deepcopy(doc)
-                for group in doc["hooks"][event]:
-                    group["hooks"] = [handler for handler in group["hooks"] if "uguard_hook.py" not in handler["command"]]
-                registry.write_bytes((json.dumps(doc) + "\n").encode("utf-8"))
-                before = self.snapshot()
-                report = json.loads(self.install(*args, "--audit-upgrade").stdout)
-                self.assertFalse(report["codex"]["hooks_aligned"])
-                self.assertIn("hooks.json", report["codex"]["drift_files"])
-                self.assertEqual(self.snapshot(), before)
-                self.install(*args)
-                self.assertEqual(json.loads(registry.read_bytes()), expected_doc)
-                script = self.codex / "hooks" / script_name
-                script.unlink()
-                before = self.snapshot()
-                report = json.loads(self.install(*args, "--audit-upgrade").stdout)
-                self.assertIn("hooks/" + script_name, report["codex"]["drift_files"])
-                self.assertEqual(self.snapshot(), before)
-                self.install(*args)
-                self.assertEqual(script.read_bytes(), (HOOKS_DIR / script_name).read_bytes())
-                report = json.loads(self.install(*args, "--audit-upgrade").stdout)
-                self.assertTrue(report["codex"]["hooks_aligned"])
-                self.assertEqual(report["codex"]["drift_files"], [])
 
-    def test_claude_admin_is_installed_without_router_and_audited(self):
-        args = ["--app", "claude", "--claude-home", self.claude_home]
-        self.install(*args, "--no-claude-hooks")
-        self.assertFalse((self.claude_home / "hooks").exists())
-        self.install(*args)
-        target = self.claude_home / "hooks/ccswitch_admin.py"
-        self.assertEqual(target.read_bytes(), (self.source / "template/claude/ccswitch_admin.py").read_bytes())
-        self.assertFalse((self.claude_home / "router").exists())
-        result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(target), "--help"],
-                                capture_output=True, text=True, encoding="utf-8", timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        report = json.loads(self.install(*args, "--audit-upgrade").stdout)
-        self.assertEqual(report["claude"]["drift_files"], [])
-        target.write_bytes(b"# drift\n")
-        report = json.loads(self.install(*args, "--audit-upgrade").stdout)
-        self.assertIn("hooks/ccswitch_admin.py", report["claude"]["drift_files"])
 
-    def test_audit_cli_isolates_only_ccswitch_configuration(self):
-        before = dict(os.environ)
-        isolated = []
 
-        def probe(command, **kwargs):
-            if "cc-switch" in command[-2]:
-                env = kwargs["env"]
-                paths = {env[key] for key in ("HOME", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")}
-                self.assertEqual(len(paths), 1)
-                root = Path(paths.pop())
-                self.assertTrue(root.is_dir())
-                self.assertNotEqual(root, self.home)
-                self.assertEqual(env["USERPROFILE"], before["USERPROFILE"])
-                (root / "cc-switch.db").write_bytes(b"isolated defaults")
-                isolated.append(root)
-            else:
-                self.assertNotIn("env", kwargs)
-                self.assertEqual(os.environ["USERPROFILE"], before["USERPROFILE"])
-            return subprocess.CompletedProcess(command, 0, "fixture 1.2.3\n", "")
-
-        class _ProbePopen:
-            def __init__(self, command, **kwargs):
-                self.pid = 31337
-                self._command = command
-                self._kwargs = kwargs
-                self.returncode = 0
-
-            def communicate(self, timeout=None):
-                res = probe(self._command, **self._kwargs)
-                self.returncode = res.returncode
-                return res.stdout, res.stderr
-
-            def kill(self):
-                pass
-
-        with mock.patch.object(installer.subprocess, "run", side_effect=probe), \
-                mock.patch.object(installer.subprocess, "Popen", side_effect=_ProbePopen):
-            for binary in ("cc-switch", "cc-switch.exe", "codex", "claude", "agy", "dsh"):
-                self.assertEqual(installer._audit_cli({"native_binary": binary})["version"], "1.2.3")
-        self.assertEqual(dict(os.environ), before)
-        self.assertEqual(len(isolated), 2)
-        self.assertTrue(all(not root.exists() for root in isolated))
-
-    def test_audit_cli_cleans_isolated_configuration_when_probe_fails(self):
-        before = dict(os.environ)
-        for failure in (OSError("fixture executable unavailable"), subprocess.TimeoutExpired("cc-switch", 3)):
-            with self.subTest(failure=type(failure).__name__):
-                isolated = []
-                processes = []
-
-                def probe(command, **kwargs):
-                    root = Path(kwargs["env"]["HOME"])
-                    self.assertTrue(root.is_dir())
-                    self.assertTrue(root.is_relative_to(self.root))
-                    (root / "cc-switch.db").write_bytes(b"fixture defaults")
-                    isolated.append(root)
-                    raise failure
-
-                class _FailingPopen:
-                    def __init__(self, command, **kwargs):
-                        self.pid = 31338
-                        self._command = command
-                        self._kwargs = kwargs
-                        self.returncode = None
-                        self._calls = 0
-                        self.killed = False
-                        processes.append(self)
-
-                    def communicate(self, timeout=None):
-                        self._calls += 1
-                        if self._calls == 1:
-                            return probe(self._command, **self._kwargs)
-                        return "", ""
-
-                    def kill(self):
-                        self.killed = True
-
-                with mock.patch.object(installer.tempfile, "tempdir", str(self.root)), \
-                        mock.patch.object(installer.subprocess, "Popen", side_effect=_FailingPopen), \
-                        mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess(
-                            ["taskkill"], 0, stdout=b"", stderr=b"")) as kill_tree, \
-                        mock.patch.object(installer.os, "killpg", create=True) as kill_group:
-                    report = installer._audit_cli({"native_binary": "cc-switch", "native_installed": True})
-                self.assertIsNone(report["version"])
-                self.assertTrue(report["native_installed"])
-                self.assertEqual(len(isolated), 1)
-                self.assertFalse(isolated[0].exists())
-                self.assertEqual(dict(os.environ), before)
-                self.assertEqual(len(processes), 1)
-                if isinstance(failure, subprocess.TimeoutExpired):
-                    self.assertEqual(processes[0]._calls, 2)
-                    if os.name == "nt":
-                        kill_tree.assert_called_once_with(
-                            ["taskkill", "/F", "/T", "/PID", "31338"],
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
-                        )
-                        self.assertTrue(processes[0].killed)
-                        kill_group.assert_not_called()
-                    else:
-                        kill_group.assert_called_once_with(31338, installer.signal.SIGKILL)
-                        kill_tree.assert_not_called()
-                else:
-                    kill_tree.assert_not_called()
-                    kill_group.assert_not_called()
-                    self.assertFalse(processes[0].killed)
 
     def test_subscription_candidates_separate_profile_enablement_and_availability(self):
         db = self.database()
@@ -1784,20 +1633,6 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
             installer._sync_cc_router(source, target_home)
             self.assertEqual(primary.read_bytes(), custom)
 
-    def test_new_claude_hooks_use_selected_interpreter_when_existing_prefix_is_invalid(self):
-        path = self.claude_home / "settings.json"
-        user_words.atomic_write_json(path, {"hooks": {"SessionStart": [{"matcher": "^(compact|resume)$", "hooks": [{
-            "type": "command", "command": sys.executable,
-            "args": ["-I", "-B", str(self.claude_home / "hooks/session_context_loader.py"), "--user-only"],
-        }]}]}})
-        prefix = "fixture-python -X utf8 -I -B"
-        with mock.patch.object(installer, "_is_working_python_cmd", return_value=False):
-            plan = installer._plan_claude_settings(path, REPO_ROOT / "template/claude/hooks.json", prefix)
-        doc = json.loads(plan.change.content)
-        for event in ("SessionStart", "PreToolUse", "Stop"):
-            handler = next(h for g in doc["hooks"][event] for h in g["hooks"] if "uguard_hook.py" in h["command"])
-            self.assertTrue(handler["command"].startswith(prefix + " "))
-            self.assertIn(f"--event {event}", handler["command"])
 
     def test_claude_upgrade_migrates_hooks_preserves_user_assets_and_is_idempotent(self):
         db = self.database()
@@ -1904,29 +1739,6 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.install(*args)
         self.assertEqual(self.snapshot(), before)
 
-    def test_app_modes_and_custom_directory_safety(self):
-        for args in (
-            ["--app", "all", "--claude-home", self.claude_home],
-            ["--app", "all", "--target-dir", self.plugin, "--claude-home", self.claude_home],
-            ["--app", "claude", "--target-dir", self.plugin],
-            ["--app", "claude", "--codex-home", self.codex],
-            ["--app", "both", "--claude-home", self.claude_home],
-            ["--app", "codex", "--claude-home", self.claude_home],
-            ["--app", "antigravity", "--claude-home", self.claude_home],
-            ["--app", "claude", "--claude-home", self.claude_home, "--claude-handoff-compactions", "-1"],
-        ):
-            with self.subTest(args=args):
-                self.install(*args, code=2)
-        self.assertFalse(self.default_codex.exists())
-        self.assertFalse(self.claude_home.exists())
-        self.install(*self.all_args())
-        for path in (self.plugin / "plugin.json", self.codex / "AGENTS.md", self.claude_home / "CLAUDE.md"):
-            self.assertTrue(path.is_file())
-        before = self.snapshot()
-        overlapping = self.all_args()
-        overlapping[overlapping.index("--claude-home") + 1] = self.codex / "nested"
-        self.install(*overlapping, code=2)
-        self.assertEqual(self.snapshot(), before)
 
     def test_sandbox_prompt_guard_and_model_hook_opt_outs(self):
         host_db = self.home / ".cc-switch/cc-switch.db"
@@ -1941,115 +1753,8 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.assertFalse(self.claude_home.exists())
         self.assertEqual(list(host_db.parent.iterdir()), [host_db])
 
-    def test_dsh_standalone_rules_tail_skill_sync_and_readonly_drift_audit(self):
-        dsh = self.root / 'target/dsh'
-        dsh.mkdir(parents=True)
-        tail = '## 工具与本机\n保留用户自定义工具。\n'
-        rules = dsh / 'AGENTS.md'
-        rules.write_text('旧规则\n\n' + tail, encoding='utf-8')
-        cordis = dsh / 'cordis.patch.yml'
-        cordis.write_text('# user config must survive\n', encoding='utf-8')
-        credentials = dsh / '.credentials.yaml'
-        credentials.write_text('deepseek-official:\n  DEEPSEEK_API_KEY: fixture-secret\n', encoding='utf-8')
-        dotenv = dsh / '.env'
-        dotenv.write_text('DEEPSEEK_API_KEY=fixture-dotenv-secret\n', encoding='utf-8')
-        protected = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (cordis, credentials, dotenv)}
-        args = ['--app', 'dsh', '--dsh-home', dsh]
-        before = self.snapshot()
-        self.install(*args, '--dry-run')
-        self.assertEqual(self.snapshot(), before)
-        self.install(*args)
-        self.assertTrue(rules.read_text(encoding='utf-8').endswith(tail))
-        script = dsh / 'skills/cae-harness/scripts/cae_harness.py'
-        self.assertEqual(script.read_bytes(), (REPO_ROOT / 'template/user-guard/skills/cae-harness/scripts/cae_harness.py').read_bytes())
-        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in protected}, protected)
-        self.assertFalse((dsh / 'settings.json').exists())
-        self.assertFalse((dsh / 'hooks').exists())
-        self.assertFalse(self.default_codex.exists())
-        self.assertFalse(self.claude_home.exists())
 
-        def audit():
-            return installer.audit_upgrade_status(REPO_ROOT, dsh_home=dsh, app_scope='dsh',
-                                                  detection={}, is_sandbox_run=True)
 
-        before = self.snapshot()
-        report = audit()
-        self.assertEqual(self.snapshot(), before)
-        self.assertEqual(report['dsh']['drift_files'], [])
-        self.assertTrue(report['dsh']['credentials_present'])
-        self.assertTrue(report['summary']['all_aligned'])
-        self.assertEqual(report['summary']['recommended_actions'], [])
-        serialized = json.dumps(report)
-        for value in ('fixture-secret', 'fixture-dotenv-secret', str(dsh)):
-            self.assertNotIn(value, serialized)
-        script.write_text('# drift\n', encoding='utf-8')
-        rules.write_text('drift\n\n' + tail, encoding='utf-8')
-        report = audit()
-        self.assertEqual(set(report['dsh']['drift_files']), {'AGENTS.md', 'skills/cae-harness/scripts/cae_harness.py'})
-        self.assertEqual(report['summary']['recommended_actions'], ['sync_dsh'])
-        self.install(*args)
-        self.assertTrue(audit()['summary']['all_aligned'])
-        before = self.snapshot()
-        self.install(*args)
-        self.assertEqual(self.snapshot(), before)
-        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in protected}, protected)
-
-    def test_dsh_opt_outs_invalid_combinations_and_four_directory_all_install(self):
-        dsh = self.root / 'target/dsh'
-        self.install('--app', 'dsh', '--dsh-home', dsh, '--no-dsh-rules', '--no-dsh-skill')
-        self.assertFalse(dsh.exists())
-        for mode in ('codex', 'antigravity', 'claude', 'both'):
-            with self.subTest(mode=mode):
-                before = self.snapshot()
-                self.install('--app', mode, '--dsh-home', dsh, code=2)
-                self.assertEqual(self.snapshot(), before)
-        for flag, target in (('--target-dir', self.plugin), ('--codex-home', self.codex), ('--claude-home', self.claude_home)):
-            with self.subTest(flag=flag):
-                self.install('--app', 'dsh', '--dsh-home', dsh, flag, target, code=2)
-        self.install(*self.all_args())
-        self.assertFalse((self.home / '.dsh').exists())
-        self.assertTrue((self.claude_home / 'skills/cae-harness/SKILL.md').is_file())
-        self.install(*self.all_args(), '--dsh-home', dsh)
-        self.assertTrue((dsh / 'AGENTS.md').is_file())
-        self.assertTrue((dsh / 'skills/cae-harness/SKILL.md').is_file())
-        self.assertFalse((dsh / 'cordis.patch.yml').exists())
-        self.assertFalse((dsh / '.credentials.yaml').exists())
-        before = self.snapshot()
-        self.install(*self.all_args(), '--dsh-home', self.codex / 'nested', code=2)
-        self.assertEqual(self.snapshot(), before)
-
-    def test_dsh_auto_planning_handles_standalone_explicit_and_detected_peers(self):
-        dsh = self.home / '.dsh'
-        detection = {name: {'native_installed': name == 'dsh', 'interop_available': False, 'interop_status': 'not_detected'}
-                     for name in ('antigravity', 'codex', 'claude', 'dsh')}
-
-        def run_main(tokens, detected):
-            with mock.patch.object(installer, '__file__', str(self.source / 'install.py')), \
-                 mock.patch.object(installer, 'detect_installed_apps', return_value=detected), \
-                 mock.patch.object(installer, 'detect_hook_python_command', return_value=f'"{sys.executable}" -X utf8 -I -B'), \
-                 mock.patch.object(installer, 'detect_zotero_mcp_executable', return_value=None), \
-                 mock.patch.object(sys, 'argv', ['install.py', *tokens, '--yes', '--skip-test', '--no-zotero']), \
-                 redirect_stdout(io.StringIO()):
-                installer.main()
-
-        run_main(['--app', 'auto'], detection)
-        self.assertTrue((dsh / 'AGENTS.md').is_file())
-        self.assertFalse(self.claude_home.exists())
-        self.assertFalse(self.default_codex.exists())
-        explicit = self.root / 'explicit-dsh'
-        run_main(['--app', 'auto', '--dsh-home', str(explicit)], {})
-        self.assertTrue((explicit / 'skills/cae-harness/SKILL.md').is_file())
-        detection['claude']['native_installed'] = True
-        run_main(['--app', 'auto'], detection)
-        self.assertTrue((self.claude_home / 'CLAUDE.md').is_file())
-        self.assertTrue((self.claude_home / 'skills/cae-harness/SKILL.md').is_file())
-        (dsh / 'AGENTS.md').write_text('stale\n', encoding='utf-8')
-        run_main(['--app', 'all'], detection)
-        rendered_dsh = installer.render_rules_for_client(
-            (REPO_ROOT / 'template/user-guard/rules/AGENTS.md').read_text(encoding='utf-8'), 'dsh'
-        ).encode('utf-8')
-        self.assertEqual(installer._rules_core((dsh / 'AGENTS.md').read_bytes()),
-                         installer._rules_core(rendered_dsh))
 
     def test_audit_reports_missing_and_invalid_handoff_policy_on_both_clients(self):
         self.install(*self.all_args())
@@ -2092,36 +1797,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
             self.assertEqual(json.loads((root / relative).read_text(encoding="utf-8"))["mode"], "off")
             self.assertNotIn("sync_" + name, report["summary"]["recommended_actions"])
 
-    def test_audit_reports_harness_drift_on_each_installed_peer(self):
-        dsh = self.root / 'target/dsh'
-        self.install(*self.all_args(), '--dsh-home', dsh)
-        paths = {'antigravity': self.plugin / 'skills/cae-harness/scripts/cae_harness.py',
-                 'codex': self.codex / 'skills/cae-harness/scripts/cae_harness.py',
-                 'claude': self.claude_home / 'skills/cae-harness/scripts/cae_harness.py',
-                 'dsh': dsh / 'skills/cae-harness/scripts/cae_harness.py'}
-        for path in paths.values():
-            path.write_text('# drift\n', encoding='utf-8')
-        report = installer.audit_upgrade_status(REPO_ROOT, self.plugin, self.codex, self.claude_home,
-                                               self.root / 'missing.db', detection={}, is_sandbox_run=True,
-                                               app_scope='all', dsh_home=dsh)
-        for name in paths:
-            self.assertIn('skills/cae-harness/scripts/cae_harness.py', report[name]['drift_files'])
-        self.assertIn('sync_dsh', report['summary']['recommended_actions'])
 
-    def test_symmetric_root_overlap_and_missing_skill_drift_detection(self):
-        dsh = self.root / 'target/dsh'
-        self.install(*self.all_args(), '--dsh-home', dsh)
-        shutil.rmtree(self.codex / 'skills/cae-harness')
-        shutil.rmtree(self.claude_home / 'skills/cae-harness')
-        report = installer.audit_upgrade_status(REPO_ROOT, self.plugin, self.codex, self.claude_home,
-                                               self.root / 'missing.db', detection={}, is_sandbox_run=True,
-                                               app_scope='all', dsh_home=dsh)
-        self.assertIn('skills/cae-harness/scripts/cae_harness.py', report['codex']['drift_files'])
-        self.assertIn('skills/cae-harness/scripts/cae_harness.py', report['claude']['drift_files'])
-        nested_dsh = self.home / '.codex/skills/cae-harness/dsh-sub'
-        with patch_environ({'DSH_HOME': str(nested_dsh)}), \
-             mock.patch.object(installer.Path, 'home', return_value=self.home):
-            self.install('--app', 'codex', code=2)
 
     def test_ccswitch_skills_retirement_purge_and_audit_alignment_edges(self):
         db = self.database()
@@ -2174,22 +1850,6 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.assertTrue(aligned['summary']['all_aligned'], aligned['summary'])
         self.assertFalse(aligned['cc_switch']['legacy_residue_present'])
 
-    def test_dsh_detection_and_protected_global_skill_roots(self):
-        with mock.patch.object(installer.Path, 'home', return_value=self.home), \
-             mock.patch.object(installer, '_native_cli', side_effect=lambda name, home: 'fixture-dsh' if name == 'dsh' else None), \
-             mock.patch.object(installer, '_windows_app_binaries', return_value=(None, None)), \
-             mock.patch.object(installer, '_find_windows_codex_package', return_value=(None, None)), \
-             mock.patch.object(installer, '_first_executable', return_value=None), \
-             mock.patch.object(installer, '_probe_windows_wsl', return_value={'apps': {}, 'status': 'checked'}), \
-             mock.patch.object(installer, '_is_wsl', return_value=False), \
-             mock.patch.object(installer, 'detect_zotero_mcp_executable', return_value=None):
-            report = installer.detect_installed_apps()
-            self.assertTrue(report['dsh']['native_installed'])
-            self.assertEqual(report['recommended_app_mode'], 'dsh')
-            self.assertTrue(report['single_app_only_on_host'])
-            for relative in ('.claude', '.claude/skills', '.dsh', '.dsh/skills'):
-                with self.subTest(relative=relative), self.assertRaises(ValueError):
-                    installer.validate_install_target(self.home / relative, self.source)
 
     def test_handoff_policy_persists_and_model_defaults_are_explicit(self):
         args = ["--app", "claude", "--claude-home", self.claude_home]
@@ -2335,90 +1995,9 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.assertEqual(probe["claude"]["target_claude_home"], str(self.claude_home))
         self.assertFalse(probe["cc_switch"]["native_installed"])
 
-    def test_malformed_claude_settings_abort_before_any_client_write(self):
-        self.plugin.mkdir(parents=True)
-        (self.plugin / "keep.txt").write_bytes(b"preserve before preflight\n")
-        self.claude_home.mkdir(parents=True)
-        path = self.claude_home / "settings.json"
-        for content in (b"{broken", b'{"hooks":[]}', b'{"hooks":{"Stop":[{"hooks":{}}]}}',
-                        b'{"env":[]}', b'{"hooks":{},"hooks":{}}'):
-            with self.subTest(content=content):
-                path.write_bytes(content)
-                before = self.snapshot()
-                self.install(*self.all_args(), code=2)
-                self.assertEqual(self.snapshot(), before)
 
-    def test_probe_reports_all_native_combinations_and_wsl_extensions(self):
-        available = set()
-        with mock.patch.object(installer.Path, "home", return_value=self.home), \
-                mock.patch.object(installer, "_native_cli", side_effect=lambda name, home: str(home / name) if name in available else None), \
-                mock.patch.object(installer, "_windows_app_binaries", return_value=(None, None)), \
-                mock.patch.object(installer, "_first_executable", return_value=None), \
-                mock.patch.object(installer, "_find_windows_codex_package", return_value=(None, None)), \
-                mock.patch.object(installer, "_probe_windows_wsl", return_value={"apps": {}, "status": "checked"}), \
-                mock.patch.object(installer, "_is_wsl", return_value=False), \
-                mock.patch.object(installer, "detect_zotero_mcp_executable", return_value=None):
-            for clients, mode in (((), "none"), (("claude",), "claude"), (("codex",), "codex"),
-                                   (("agy",), "antigravity"), (("agy", "codex"), "both"),
-                                   (("agy", "claude"), "all"), (("agy", "codex", "claude"), "all")):
-                available.clear()
-                available.update(clients)
-                self.assertEqual(installer.detect_installed_apps()["recommended_app_mode"], mode)
-        output = "agy\t/opt/bin/agy\ttrue\ncodex\t/opt/bin/codex\ttrue\nclaude\t/opt/bin/claude\ttrue\ndsh\t/opt/bin/dsh\ttrue\ncc-switch\t\ttrue\n"
-        with mock.patch.object(installer.shutil, "which", return_value="wsl.exe"), \
-                mock.patch.object(installer, "_wsl_distro_list", side_effect=[["running"], ["running"]]), \
-                mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)):
-            result = installer._probe_windows_wsl()
-        self.assertEqual(result["status"], "checked")
-        self.assertEqual(result["apps"]["claude"][0]["binary"], "/opt/bin/claude")
-        self.assertTrue(result["apps"]["cc-switch"][0]["config_dir_exists"])
 
-    def test_windows_package_probe_reads_registry_without_spawning_subprocess(self):
-        package_old = self.root / "codex-package-old"
-        package_new = self.root / "codex-package-new"
-        for pkg in (package_old, package_new):
-            (pkg / "app/resources").mkdir(parents=True)
-            (pkg / "app/resources/codex.exe").write_bytes(b"cli fixture\n")
-            (pkg / "app/Codex.exe").write_bytes(b"desktop fixture\n")
 
-        entries = [
-            ("OpenAI.CodexPrimaryRuntime.v26_26.9999.0.0_x64__abc", str(package_old)),
-            ("OpenAI.Codex_26.1100.1.0_x64__abc", str(package_old)),
-            ("OpenAI.Codex_26.1111.2228.0_x64__abc", str(package_new)),
-        ]
-
-        class FakeKey:
-            def __init__(self, sub=None):
-                self.sub = sub
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-        fake_winreg = SimpleNamespace(
-            HKEY_CURRENT_USER=1,
-            OpenKey=lambda root_or_key, path: FakeKey(None if root_or_key == 1 else path),
-            QueryInfoKey=lambda key: (len(entries), 0, 0),
-            EnumKey=lambda key, idx: entries[idx][0],
-            QueryValueEx=lambda key, name: (dict(entries)[key.sub], 1),
-        )
-        before = self.snapshot()
-        with mock.patch.object(installer, "_is_windows", return_value=True), \
-                mock.patch.dict(sys.modules, {"winreg": fake_winreg}), \
-                mock.patch.object(installer.subprocess, "run", side_effect=AssertionError("must not spawn subprocess")):
-            self.assertEqual(
-                installer._find_windows_codex_package(),
-                (str(package_new / "app/resources/codex.exe"), str(package_new / "app/Codex.exe")),
-            )
-        self.assertEqual(self.snapshot(), before)
-
-    @unittest.skipUnless(os.name == "nt", "Windows 应用包探测实测")
-    def test_windows_package_probe_does_not_write_powershell_cache(self):
-        before = self.snapshot()
-        installer._find_windows_codex_package()
-        self.assertEqual(self.snapshot(), before)
 
     def test_audit_reads_carbon_catalog_and_reports_unreadable_configs_without_writes(self):
         self.install(*self.all_args())
@@ -2546,84 +2125,7 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         self.assertEqual(rep_drifted["codex"]["hooks_trust"]["status"], "untrusted_or_partial")
         self.assertIn("review_codex_hook_trust", rep_drifted["summary"]["recommended_actions"])
 
-    def test_audit_cli_cc_switch_timeout_cleans_isolated_tempdir(self):
-        """cc-switch --version 探测超时时应终止进程（POSIX 下终止整组）并彻底清理 cc-switch-audit-* 临时目录。"""
-        tmp_parent = self.root / "audit_tmp"
-        tmp_parent.mkdir()
-        captured_env = {}
-        processes = []
 
-        class _HangingProc:
-            def __init__(self, cmd, **kwargs):
-                self.pid = 424242
-                self.returncode = None
-                self.killed = False
-                self._calls = 0
-                processes.append(self)
-                captured_env.update(kwargs.get("env") or {})
-                # 模拟子进程在隔离目录内落盘文件
-                home_dir = Path(captured_env["HOME"])
-                (home_dir / "nested").mkdir(parents=True, exist_ok=True)
-                (home_dir / "nested" / "lock").write_text("busy", encoding="utf-8")
-
-            def communicate(self, timeout=None):
-                self._calls += 1
-                if self._calls == 1:
-                    raise subprocess.TimeoutExpired(cmd="cc-switch --version", timeout=timeout)
-                return ("", "")
-
-            def kill(self):
-                self.killed = True
-
-        killed_groups = []
-        orig_mkdtemp = tempfile.mkdtemp
-
-        def _mkdtemp_in_sandbox(*args, **kwargs):
-            kwargs["dir"] = str(tmp_parent)
-            return orig_mkdtemp(*args, **kwargs)
-
-        with mock.patch.object(installer, "_read_desktop_app_version", return_value=None), \
-                mock.patch.object(installer.subprocess, "Popen", side_effect=_HangingProc), \
-                mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess(
-                    ["taskkill"], 0, stdout=b"", stderr=b"")) as kill_tree, \
-                mock.patch.object(installer.tempfile, "mkdtemp", side_effect=_mkdtemp_in_sandbox), \
-                mock.patch.object(installer.os, "killpg", side_effect=lambda pid, sig: killed_groups.append((pid, sig)), create=True):
-            rep = installer._audit_cli({"native_installed": True, "native_binary": "/usr/bin/cc-switch"})
-
-        self.assertIsNone(rep["version"])
-        self.assertEqual(list(tmp_parent.iterdir()), [])
-        self.assertEqual(len(processes), 1)
-        self.assertEqual(processes[0]._calls, 2)
-        if os.name != "nt":
-            self.assertEqual(len(killed_groups), 1)
-            self.assertEqual(killed_groups[0][0], 424242)
-            kill_tree.assert_not_called()
-        else:
-            kill_tree.assert_called_once_with(
-                ["taskkill", "/F", "/T", "/PID", "424242"],
-                stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
-            )
-            self.assertTrue(processes[0].killed)
-            self.assertEqual(killed_groups, [])
-
-    def test_audit_cli_cc_switch_prefers_offline_metadata_without_spawning_gui(self):
-        """cc-switch 存在离线包元数据时直接零进程返回版本，不拉起 Popen；dpkg 状态文件解析仅认已安装包。"""
-        status_file = self.root / "dpkg_status"
-        status_file.write_text(
-            "Package: cc-switch-old\nStatus: deinstall ok config-files\nVersion: 4.0.10\n\n"
-            "Package: cc-switch\nStatus: install ok installed\nVersion: 4.0.42\n\n",
-            encoding="utf-8",
-        )
-        with mock.patch.object(installer.os, "name", "posix"):
-            self.assertEqual(installer._read_dpkg_package_version("cc-switch", status_path=status_file), "4.0.42")
-            self.assertIsNone(installer._read_dpkg_package_version("cc-switch-old", status_path=status_file))
-            self.assertIsNone(installer._read_dpkg_package_version("missing-pkg", status_path=status_file))
-
-        with mock.patch.object(installer, "_read_desktop_app_version", return_value="4.0.42"), \
-                mock.patch.object(installer.subprocess, "Popen", side_effect=AssertionError("must not spawn cc-switch GUI")):
-            rep = installer._audit_cli({"native_installed": True, "native_binary": "/usr/bin/cc-switch"})
-        self.assertEqual(rep["version"], "4.0.42")
-        self.assertEqual(rep["desktop_version"], "4.0.42")
 
     @unittest.skipIf(os.name == "nt", "POSIX 进程组孤儿子进程清理回归仅在类 Unix 环境执行")
     def test_audit_cli_posix_real_orphan_child_killed_and_tempdir_removed(self):
@@ -3190,6 +2692,568 @@ class TestClaudeInstallerAndUpgradeAudit(OfflineSandbox):
         probe_http.assert_not_called()
         self.assertNotIn("start_cc_router", report["summary"]["recommended_actions"])
         self.assertTrue(report["summary"]["all_aligned"], report["summary"])
+
+
+class TestActiveClientInstall(OfflineSandbox):
+    def test_codex_audit_detects_missing_guard_registration_and_script(self):
+        args = ["--app", "codex", "--codex-home", self.codex]
+        self.install(*args)
+        registry = self.codex / "hooks.json"
+        original = registry.read_bytes()
+        for event, script_name in (("PreToolUse", "status_guard.py"), ("Stop", "reply_repeat_guard.py")):
+            with self.subTest(event=event):
+                doc = json.loads(original)
+                expected_doc = copy.deepcopy(doc)
+                for group in doc["hooks"][event]:
+                    group["hooks"] = [handler for handler in group["hooks"] if "uguard_hook.py" not in handler["command"]]
+                registry.write_bytes((json.dumps(doc) + "\n").encode("utf-8"))
+                before = self.snapshot()
+                report = json.loads(self.install(*args, "--audit-upgrade").stdout)
+                self.assertFalse(report["codex"]["hooks_aligned"])
+                self.assertIn("hooks.json", report["codex"]["drift_files"])
+                self.assertEqual(self.snapshot(), before)
+                self.install(*args)
+                self.assertEqual(json.loads(registry.read_bytes()), expected_doc)
+                script = self.codex / "hooks" / script_name
+                script.unlink()
+                before = self.snapshot()
+                report = json.loads(self.install(*args, "--audit-upgrade").stdout)
+                self.assertIn("hooks/" + script_name, report["codex"]["drift_files"])
+                self.assertEqual(self.snapshot(), before)
+                self.install(*args)
+                self.assertEqual(script.read_bytes(), (HOOKS_DIR / script_name).read_bytes())
+                report = json.loads(self.install(*args, "--audit-upgrade").stdout)
+                self.assertTrue(report["codex"]["hooks_aligned"])
+                self.assertEqual(report["codex"]["drift_files"], [])
+
+    def test_audit_cli_isolates_only_ccswitch_configuration(self):
+        before = dict(os.environ)
+        isolated = []
+
+        def probe(command, **kwargs):
+            if "cc-switch" in command[-2]:
+                env = kwargs["env"]
+                paths = {env[key] for key in ("HOME", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")}
+                self.assertEqual(len(paths), 1)
+                root = Path(paths.pop())
+                self.assertTrue(root.is_dir())
+                self.assertNotEqual(root, self.home)
+                self.assertEqual(env["USERPROFILE"], before["USERPROFILE"])
+                (root / "cc-switch.db").write_bytes(b"isolated defaults")
+                isolated.append(root)
+            else:
+                self.assertNotIn("env", kwargs)
+                self.assertEqual(os.environ["USERPROFILE"], before["USERPROFILE"])
+            return subprocess.CompletedProcess(command, 0, "fixture 1.2.3\n", "")
+
+        class _ProbePopen:
+            def __init__(self, command, **kwargs):
+                self.pid = 31337
+                self._command = command
+                self._kwargs = kwargs
+                self.returncode = 0
+
+            def communicate(self, timeout=None):
+                res = probe(self._command, **self._kwargs)
+                self.returncode = res.returncode
+                return res.stdout, res.stderr
+
+            def kill(self):
+                pass
+
+        with mock.patch.object(installer.subprocess, "run", side_effect=probe), \
+                mock.patch.object(installer.subprocess, "Popen", side_effect=_ProbePopen):
+            for binary in ("cc-switch", "cc-switch.exe", "codex", "claude", "agy", "dsh"):
+                self.assertEqual(installer._audit_cli({"native_binary": binary})["version"], "1.2.3")
+        self.assertEqual(dict(os.environ), before)
+        self.assertEqual(len(isolated), 2)
+        self.assertTrue(all(not root.exists() for root in isolated))
+
+    def test_audit_cli_cleans_isolated_configuration_when_probe_fails(self):
+        before = dict(os.environ)
+        for failure in (OSError("fixture executable unavailable"), subprocess.TimeoutExpired("cc-switch", 3)):
+            with self.subTest(failure=type(failure).__name__):
+                isolated = []
+                processes = []
+
+                def probe(command, **kwargs):
+                    root = Path(kwargs["env"]["HOME"])
+                    self.assertTrue(root.is_dir())
+                    self.assertTrue(root.is_relative_to(self.root))
+                    (root / "cc-switch.db").write_bytes(b"fixture defaults")
+                    isolated.append(root)
+                    raise failure
+
+                class _FailingPopen:
+                    def __init__(self, command, **kwargs):
+                        self.pid = 31338
+                        self._command = command
+                        self._kwargs = kwargs
+                        self.returncode = None
+                        self._calls = 0
+                        self.killed = False
+                        processes.append(self)
+
+                    def communicate(self, timeout=None):
+                        self._calls += 1
+                        if self._calls == 1:
+                            return probe(self._command, **self._kwargs)
+                        return "", ""
+
+                    def kill(self):
+                        self.killed = True
+
+                with mock.patch.object(installer.tempfile, "tempdir", str(self.root)), \
+                        mock.patch.object(installer.subprocess, "Popen", side_effect=_FailingPopen), \
+                        mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess(
+                            ["taskkill"], 0, stdout=b"", stderr=b"")) as kill_tree, \
+                        mock.patch.object(installer.os, "killpg", create=True) as kill_group:
+                    report = installer._audit_cli({"native_binary": "cc-switch", "native_installed": True})
+                self.assertIsNone(report["version"])
+                self.assertTrue(report["native_installed"])
+                self.assertEqual(len(isolated), 1)
+                self.assertFalse(isolated[0].exists())
+                self.assertEqual(dict(os.environ), before)
+                self.assertEqual(len(processes), 1)
+                if isinstance(failure, subprocess.TimeoutExpired):
+                    self.assertEqual(processes[0]._calls, 2)
+                    if os.name == "nt":
+                        kill_tree.assert_called_once_with(
+                            ["taskkill", "/F", "/T", "/PID", "31338"],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
+                        )
+                        self.assertTrue(processes[0].killed)
+                        kill_group.assert_not_called()
+                    else:
+                        kill_group.assert_called_once_with(31338, installer.signal.SIGKILL)
+                        kill_tree.assert_not_called()
+                else:
+                    kill_tree.assert_not_called()
+                    kill_group.assert_not_called()
+                    self.assertFalse(processes[0].killed)
+
+    def test_new_claude_hooks_use_selected_interpreter_when_existing_prefix_is_invalid(self):
+        path = self.claude_home / "settings.json"
+        user_words.atomic_write_json(path, {"hooks": {"SessionStart": [{"matcher": "^(compact|resume)$", "hooks": [{
+            "type": "command", "command": sys.executable,
+            "args": ["-I", "-B", str(self.claude_home / "hooks/session_context_loader.py"), "--user-only"],
+        }]}]}})
+        prefix = "fixture-python -X utf8 -I -B"
+        with mock.patch.object(installer, "_is_working_python_cmd", return_value=False):
+            plan = installer._plan_claude_settings(path, REPO_ROOT / "template/claude/hooks.json", prefix)
+        doc = json.loads(plan.change.content)
+        for event in ("SessionStart", "PreToolUse", "Stop"):
+            handler = next(h for g in doc["hooks"][event] for h in g["hooks"] if "uguard_hook.py" in h["command"])
+            self.assertTrue(handler["command"].startswith(prefix + " "))
+            self.assertIn(f"--event {event}", handler["command"])
+
+    def test_app_modes_and_custom_directory_safety(self):
+        for args in (
+            ["--app", "all", "--claude-home", self.claude_home],
+            ["--app", "all", "--target-dir", self.plugin, "--claude-home", self.claude_home],
+            ["--app", "claude", "--target-dir", self.plugin],
+            ["--app", "claude", "--codex-home", self.codex],
+            ["--app", "both", "--claude-home", self.claude_home],
+            ["--app", "codex", "--claude-home", self.claude_home],
+            ["--app", "antigravity", "--claude-home", self.claude_home],
+            ["--app", "claude", "--claude-home", self.claude_home, "--claude-handoff-compactions", "-1"],
+        ):
+            with self.subTest(args=args):
+                self.install(*args, code=2)
+        self.assertFalse(self.default_codex.exists())
+        self.assertFalse(self.claude_home.exists())
+        self.install(*self.all_args())
+        for path in (self.plugin / "plugin.json", self.codex / "AGENTS.md", self.claude_home / "CLAUDE.md"):
+            self.assertTrue(path.is_file())
+        before = self.snapshot()
+        overlapping = self.all_args()
+        overlapping[overlapping.index("--claude-home") + 1] = self.codex / "nested"
+        self.install(*overlapping, code=2)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_audit_reports_harness_drift_on_each_installed_peer(self):
+        dsh = self.root / 'target/dsh'
+        self.install(*self.all_args(), '--dsh-home', dsh)
+        paths = {'antigravity': self.plugin / 'skills/cae-harness/scripts/cae_harness.py',
+                 'codex': self.codex / 'skills/cae-harness/scripts/cae_harness.py',
+                 'claude': self.claude_home / 'skills/cae-harness/scripts/cae_harness.py',
+                 'dsh': dsh / 'skills/cae-harness/scripts/cae_harness.py'}
+        for path in paths.values():
+            path.write_text('# drift\n', encoding='utf-8')
+        report = installer.audit_upgrade_status(REPO_ROOT, self.plugin, self.codex, self.claude_home,
+                                               self.root / 'missing.db', detection={}, is_sandbox_run=True,
+                                               app_scope='all', dsh_home=dsh)
+        for name in paths:
+            self.assertIn('skills/cae-harness/scripts/cae_harness.py', report[name]['drift_files'])
+        self.assertIn('sync_dsh', report['summary']['recommended_actions'])
+
+    def test_symmetric_root_overlap_and_missing_skill_drift_detection(self):
+        dsh = self.root / 'target/dsh'
+        self.install(*self.all_args(), '--dsh-home', dsh)
+        shutil.rmtree(self.codex / 'skills/cae-harness')
+        shutil.rmtree(self.claude_home / 'skills/cae-harness')
+        report = installer.audit_upgrade_status(REPO_ROOT, self.plugin, self.codex, self.claude_home,
+                                               self.root / 'missing.db', detection={}, is_sandbox_run=True,
+                                               app_scope='all', dsh_home=dsh)
+        self.assertIn('skills/cae-harness/scripts/cae_harness.py', report['codex']['drift_files'])
+        self.assertIn('skills/cae-harness/scripts/cae_harness.py', report['claude']['drift_files'])
+        nested_dsh = self.home / '.codex/skills/cae-harness/dsh-sub'
+        with patch_environ({'DSH_HOME': str(nested_dsh)}), \
+             mock.patch.object(installer.Path, 'home', return_value=self.home):
+            self.install('--app', 'codex', code=2)
+
+    def test_audit_cli_cc_switch_timeout_cleans_isolated_tempdir(self):
+        """cc-switch --version 探测超时时应终止进程（POSIX 下终止整组）并彻底清理 cc-switch-audit-* 临时目录。"""
+        tmp_parent = self.root / "audit_tmp"
+        tmp_parent.mkdir()
+        captured_env = {}
+        processes = []
+
+        class _HangingProc:
+            def __init__(self, cmd, **kwargs):
+                self.pid = 424242
+                self.returncode = None
+                self.killed = False
+                self._calls = 0
+                processes.append(self)
+                captured_env.update(kwargs.get("env") or {})
+                # 模拟子进程在隔离目录内落盘文件
+                home_dir = Path(captured_env["HOME"])
+                (home_dir / "nested").mkdir(parents=True, exist_ok=True)
+                (home_dir / "nested" / "lock").write_text("busy", encoding="utf-8")
+
+            def communicate(self, timeout=None):
+                self._calls += 1
+                if self._calls == 1:
+                    raise subprocess.TimeoutExpired(cmd="cc-switch --version", timeout=timeout)
+                return ("", "")
+
+            def kill(self):
+                self.killed = True
+
+        killed_groups = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def _mkdtemp_in_sandbox(*args, **kwargs):
+            kwargs["dir"] = str(tmp_parent)
+            return orig_mkdtemp(*args, **kwargs)
+
+        with mock.patch.object(installer, "_read_desktop_app_version", return_value=None), \
+                mock.patch.object(installer.subprocess, "Popen", side_effect=_HangingProc), \
+                mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    ["taskkill"], 0, stdout=b"", stderr=b"")) as kill_tree, \
+                mock.patch.object(installer.tempfile, "mkdtemp", side_effect=_mkdtemp_in_sandbox), \
+                mock.patch.object(installer.os, "killpg", side_effect=lambda pid, sig: killed_groups.append((pid, sig)), create=True):
+            rep = installer._audit_cli({"native_installed": True, "native_binary": "/usr/bin/cc-switch"})
+
+        self.assertIsNone(rep["version"])
+        self.assertEqual(list(tmp_parent.iterdir()), [])
+        self.assertEqual(len(processes), 1)
+        self.assertEqual(processes[0]._calls, 2)
+        if os.name != "nt":
+            self.assertEqual(len(killed_groups), 1)
+            self.assertEqual(killed_groups[0][0], 424242)
+            kill_tree.assert_not_called()
+        else:
+            kill_tree.assert_called_once_with(
+                ["taskkill", "/F", "/T", "/PID", "424242"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
+            )
+            self.assertTrue(processes[0].killed)
+            self.assertEqual(killed_groups, [])
+
+    def setUp(self):
+        super().setUp()
+        # 独立源码与安装目标互为平级，满足安装器的源码目录重叠检查。
+        self.source = self.root / "source"
+        self.source.mkdir()
+        shutil.copy2(REPO_ROOT / "install.py", self.source / "install.py")
+        shutil.copytree(REPO_ROOT / "template", self.source / "template",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+        self.plugin = self.root / "target/.gemini/config/plugins/user-guard"
+        self.codex = self.root / "target/codex"
+        self.default_codex = self.home / ".codex"
+        patch = patch_environ({"CODEX_HOME": str(self.default_codex),
+                                            "APPDATA": str(self.home / "AppData/Roaming"),
+                                            "LOCALAPPDATA": str(self.home / "AppData/Local")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def install(self, *args, code=0):
+        result = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(self.source / "install.py"), *map(str, args),
+             "--no-zotero", "--skip-test"], cwd=self.source, capture_output=True,
+            text=True, encoding="utf-8", timeout=40,
+        )
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
+
+    def all_args(self):
+        return ["--app", "all", "--target-dir", self.plugin, "--codex-home", self.codex,
+                "--claude-home", self.claude_home]
+
+    def snapshot(self):
+        # 同时核对目录，防止只读探测留下没有缓存文件的空目录。
+        return {path.relative_to(self.root).as_posix():
+                (path.read_bytes() if path.is_file() else None, path.stat().st_mtime_ns)
+                for path in self.root.rglob("*")}
+
+    def prompts(self, db):
+        with closing(sqlite3.connect(db)) as con:
+            con.executemany("INSERT INTO prompts VALUES (?,?,?,?,?)", [
+                ("claude_old", "claude", "Old Claude", 1, "old claude rules"),
+                ("codex_old", "codex", "Old Codex", 2, "old codex rules"),
+            ])
+            con.commit()
+
+    def test_claude_admin_is_installed_without_router_and_audited(self):
+        args = ["--app", "claude", "--claude-home", self.claude_home]
+        self.install(*args, "--no-claude-hooks")
+        self.assertFalse((self.claude_home / "hooks").exists())
+        self.install(*args)
+        target = self.claude_home / "hooks/ccswitch_admin.py"
+        self.assertEqual(target.read_bytes(), (self.source / "template/claude/ccswitch_admin.py").read_bytes())
+        self.assertFalse((self.claude_home / "router").exists())
+        result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(target), "--help"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(self.install(*args, "--audit-upgrade").stdout)
+        self.assertEqual(report["claude"]["drift_files"], [])
+        target.write_bytes(b"# drift\n")
+        report = json.loads(self.install(*args, "--audit-upgrade").stdout)
+        self.assertIn("hooks/ccswitch_admin.py", report["claude"]["drift_files"])
+
+    def test_dsh_standalone_rules_tail_skill_sync_and_readonly_drift_audit(self):
+        dsh = self.root / 'target/dsh'
+        dsh.mkdir(parents=True)
+        tail = '## 工具与本机\n保留用户自定义工具。\n'
+        rules = dsh / 'AGENTS.md'
+        rules.write_text('旧规则\n\n' + tail, encoding='utf-8')
+        cordis = dsh / 'cordis.patch.yml'
+        cordis.write_text('# user config must survive\n', encoding='utf-8')
+        credentials = dsh / '.credentials.yaml'
+        credentials.write_text('deepseek-official:\n  DEEPSEEK_API_KEY: fixture-secret\n', encoding='utf-8')
+        dotenv = dsh / '.env'
+        dotenv.write_text('DEEPSEEK_API_KEY=fixture-dotenv-secret\n', encoding='utf-8')
+        protected = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (cordis, credentials, dotenv)}
+        args = ['--app', 'dsh', '--dsh-home', dsh]
+        before = self.snapshot()
+        self.install(*args, '--dry-run')
+        self.assertEqual(self.snapshot(), before)
+        self.install(*args)
+        self.assertTrue(rules.read_text(encoding='utf-8').endswith(tail))
+        script = dsh / 'skills/cae-harness/scripts/cae_harness.py'
+        self.assertEqual(script.read_bytes(), (REPO_ROOT / 'template/user-guard/skills/cae-harness/scripts/cae_harness.py').read_bytes())
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in protected}, protected)
+        self.assertFalse((dsh / 'settings.json').exists())
+        self.assertFalse((dsh / 'hooks').exists())
+        self.assertFalse(self.default_codex.exists())
+        self.assertFalse(self.claude_home.exists())
+
+        def audit():
+            return installer.audit_upgrade_status(REPO_ROOT, dsh_home=dsh, app_scope='dsh',
+                                                  detection={}, is_sandbox_run=True)
+
+        before = self.snapshot()
+        report = audit()
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(report['dsh']['drift_files'], [])
+        self.assertTrue(report['dsh']['credentials_present'])
+        self.assertTrue(report['summary']['all_aligned'])
+        self.assertEqual(report['summary']['recommended_actions'], [])
+        serialized = json.dumps(report)
+        for value in ('fixture-secret', 'fixture-dotenv-secret', str(dsh)):
+            self.assertNotIn(value, serialized)
+        script.write_text('# drift\n', encoding='utf-8')
+        rules.write_text('drift\n\n' + tail, encoding='utf-8')
+        report = audit()
+        self.assertEqual(set(report['dsh']['drift_files']), {'AGENTS.md', 'skills/cae-harness/scripts/cae_harness.py'})
+        self.assertEqual(report['summary']['recommended_actions'], ['sync_dsh'])
+        self.install(*args)
+        self.assertTrue(audit()['summary']['all_aligned'])
+        before = self.snapshot()
+        self.install(*args)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in protected}, protected)
+
+    def test_dsh_opt_outs_invalid_combinations_and_four_directory_all_install(self):
+        dsh = self.root / 'target/dsh'
+        self.install('--app', 'dsh', '--dsh-home', dsh, '--no-dsh-rules', '--no-dsh-skill')
+        self.assertFalse(dsh.exists())
+        for mode in ('codex', 'antigravity', 'claude', 'both'):
+            with self.subTest(mode=mode):
+                before = self.snapshot()
+                self.install('--app', mode, '--dsh-home', dsh, code=2)
+                self.assertEqual(self.snapshot(), before)
+        for flag, target in (('--target-dir', self.plugin), ('--codex-home', self.codex), ('--claude-home', self.claude_home)):
+            with self.subTest(flag=flag):
+                self.install('--app', 'dsh', '--dsh-home', dsh, flag, target, code=2)
+        self.install(*self.all_args())
+        self.assertFalse((self.home / '.dsh').exists())
+        self.assertTrue((self.claude_home / 'skills/cae-harness/SKILL.md').is_file())
+        self.install(*self.all_args(), '--dsh-home', dsh)
+        self.assertTrue((dsh / 'AGENTS.md').is_file())
+        self.assertTrue((dsh / 'skills/cae-harness/SKILL.md').is_file())
+        self.assertFalse((dsh / 'cordis.patch.yml').exists())
+        self.assertFalse((dsh / '.credentials.yaml').exists())
+        before = self.snapshot()
+        self.install(*self.all_args(), '--dsh-home', self.codex / 'nested', code=2)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_dsh_auto_planning_handles_standalone_explicit_and_detected_peers(self):
+        dsh = self.home / '.dsh'
+        detection = {name: {'native_installed': name == 'dsh', 'interop_available': False, 'interop_status': 'not_detected'}
+                     for name in ('antigravity', 'codex', 'claude', 'dsh')}
+
+        def run_main(tokens, detected):
+            with mock.patch.object(installer, '__file__', str(self.source / 'install.py')), \
+                 mock.patch.object(installer, 'detect_installed_apps', return_value=detected), \
+                 mock.patch.object(installer, 'detect_hook_python_command', return_value=f'"{sys.executable}" -X utf8 -I -B'), \
+                 mock.patch.object(installer, 'detect_zotero_mcp_executable', return_value=None), \
+                 mock.patch.object(sys, 'argv', ['install.py', *tokens, '--yes', '--skip-test', '--no-zotero']), \
+                 redirect_stdout(io.StringIO()):
+                installer.main()
+
+        run_main(['--app', 'auto'], detection)
+        self.assertTrue((dsh / 'AGENTS.md').is_file())
+        self.assertFalse(self.claude_home.exists())
+        self.assertFalse(self.default_codex.exists())
+        explicit = self.root / 'explicit-dsh'
+        run_main(['--app', 'auto', '--dsh-home', str(explicit)], {})
+        self.assertTrue((explicit / 'skills/cae-harness/SKILL.md').is_file())
+        detection['claude']['native_installed'] = True
+        run_main(['--app', 'auto'], detection)
+        self.assertTrue((self.claude_home / 'CLAUDE.md').is_file())
+        self.assertTrue((self.claude_home / 'skills/cae-harness/SKILL.md').is_file())
+        (dsh / 'AGENTS.md').write_text('stale\n', encoding='utf-8')
+        run_main(['--app', 'all'], detection)
+        rendered_dsh = installer.render_rules_for_client(
+            (REPO_ROOT / 'template/user-guard/rules/AGENTS.md').read_text(encoding='utf-8'), 'dsh'
+        ).encode('utf-8')
+        self.assertEqual(installer._rules_core((dsh / 'AGENTS.md').read_bytes()),
+                         installer._rules_core(rendered_dsh))
+
+    def test_dsh_detection_and_protected_global_skill_roots(self):
+        with mock.patch.object(installer.Path, 'home', return_value=self.home), \
+             mock.patch.object(installer, '_native_cli', side_effect=lambda name, home: 'fixture-dsh' if name == 'dsh' else None), \
+             mock.patch.object(installer, '_windows_app_binaries', return_value=(None, None)), \
+             mock.patch.object(installer, '_find_windows_codex_package', return_value=(None, None)), \
+             mock.patch.object(installer, '_first_executable', return_value=None), \
+             mock.patch.object(installer, '_probe_windows_wsl', return_value={'apps': {}, 'status': 'checked'}), \
+             mock.patch.object(installer, '_is_wsl', return_value=False), \
+             mock.patch.object(installer, 'detect_zotero_mcp_executable', return_value=None):
+            report = installer.detect_installed_apps()
+            self.assertTrue(report['dsh']['native_installed'])
+            self.assertEqual(report['recommended_app_mode'], 'dsh')
+            self.assertTrue(report['single_app_only_on_host'])
+            for relative in ('.claude', '.claude/skills', '.dsh', '.dsh/skills'):
+                with self.subTest(relative=relative), self.assertRaises(ValueError):
+                    installer.validate_install_target(self.home / relative, self.source)
+
+    def test_malformed_claude_settings_abort_before_any_client_write(self):
+        self.plugin.mkdir(parents=True)
+        (self.plugin / "keep.txt").write_bytes(b"preserve before preflight\n")
+        self.claude_home.mkdir(parents=True)
+        path = self.claude_home / "settings.json"
+        for content in (b"{broken", b'{"hooks":[]}', b'{"hooks":{"Stop":[{"hooks":{}}]}}',
+                        b'{"env":[]}', b'{"hooks":{},"hooks":{}}'):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                before = self.snapshot()
+                self.install(*self.all_args(), code=2)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_probe_reports_all_native_combinations_and_wsl_extensions(self):
+        available = set()
+        with mock.patch.object(installer.Path, "home", return_value=self.home), \
+                mock.patch.object(installer, "_native_cli", side_effect=lambda name, home: str(home / name) if name in available else None), \
+                mock.patch.object(installer, "_windows_app_binaries", return_value=(None, None)), \
+                mock.patch.object(installer, "_first_executable", return_value=None), \
+                mock.patch.object(installer, "_find_windows_codex_package", return_value=(None, None)), \
+                mock.patch.object(installer, "_probe_windows_wsl", return_value={"apps": {}, "status": "checked"}), \
+                mock.patch.object(installer, "_is_wsl", return_value=False), \
+                mock.patch.object(installer, "detect_zotero_mcp_executable", return_value=None):
+            for clients, mode in (((), "none"), (("claude",), "claude"), (("codex",), "codex"),
+                                   (("agy",), "antigravity"), (("agy", "codex"), "both"),
+                                   (("agy", "claude"), "all"), (("agy", "codex", "claude"), "all")):
+                available.clear()
+                available.update(clients)
+                self.assertEqual(installer.detect_installed_apps()["recommended_app_mode"], mode)
+        output = "agy\t/opt/bin/agy\ttrue\ncodex\t/opt/bin/codex\ttrue\nclaude\t/opt/bin/claude\ttrue\ndsh\t/opt/bin/dsh\ttrue\ncc-switch\t\ttrue\n"
+        with mock.patch.object(installer.shutil, "which", return_value="wsl.exe"), \
+                mock.patch.object(installer, "_wsl_distro_list", side_effect=[["running"], ["running"]]), \
+                mock.patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)):
+            result = installer._probe_windows_wsl()
+        self.assertEqual(result["status"], "checked")
+        self.assertEqual(result["apps"]["claude"][0]["binary"], "/opt/bin/claude")
+        self.assertTrue(result["apps"]["cc-switch"][0]["config_dir_exists"])
+
+    def test_windows_package_probe_reads_registry_without_spawning_subprocess(self):
+        package_old = self.root / "codex-package-old"
+        package_new = self.root / "codex-package-new"
+        for pkg in (package_old, package_new):
+            (pkg / "app/resources").mkdir(parents=True)
+            (pkg / "app/resources/codex.exe").write_bytes(b"cli fixture\n")
+            (pkg / "app/Codex.exe").write_bytes(b"desktop fixture\n")
+
+        entries = [
+            ("OpenAI.CodexPrimaryRuntime.v26_26.9999.0.0_x64__abc", str(package_old)),
+            ("OpenAI.Codex_26.1100.1.0_x64__abc", str(package_old)),
+            ("OpenAI.Codex_26.1111.2228.0_x64__abc", str(package_new)),
+        ]
+
+        class FakeKey:
+            def __init__(self, sub=None):
+                self.sub = sub
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        fake_winreg = SimpleNamespace(
+            HKEY_CURRENT_USER=1,
+            OpenKey=lambda root_or_key, path: FakeKey(None if root_or_key == 1 else path),
+            QueryInfoKey=lambda key: (len(entries), 0, 0),
+            EnumKey=lambda key, idx: entries[idx][0],
+            QueryValueEx=lambda key, name: (dict(entries)[key.sub], 1),
+        )
+        before = self.snapshot()
+        with mock.patch.object(installer, "_is_windows", return_value=True), \
+                mock.patch.dict(sys.modules, {"winreg": fake_winreg}), \
+                mock.patch.object(installer.subprocess, "run", side_effect=AssertionError("must not spawn subprocess")):
+            self.assertEqual(
+                installer._find_windows_codex_package(),
+                (str(package_new / "app/resources/codex.exe"), str(package_new / "app/Codex.exe")),
+            )
+        self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 应用包探测实测")
+    def test_windows_package_probe_does_not_write_powershell_cache(self):
+        before = self.snapshot()
+        installer._find_windows_codex_package()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_audit_cli_cc_switch_prefers_offline_metadata_without_spawning_gui(self):
+        """cc-switch 存在离线包元数据时直接零进程返回版本，不拉起 Popen；dpkg 状态文件解析仅认已安装包。"""
+        status_file = self.root / "dpkg_status"
+        status_file.write_text(
+            "Package: cc-switch-old\nStatus: deinstall ok config-files\nVersion: 4.0.10\n\n"
+            "Package: cc-switch\nStatus: install ok installed\nVersion: 4.0.42\n\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(installer.os, "name", "posix"):
+            self.assertEqual(installer._read_dpkg_package_version("cc-switch", status_path=status_file), "4.0.42")
+            self.assertIsNone(installer._read_dpkg_package_version("cc-switch-old", status_path=status_file))
+            self.assertIsNone(installer._read_dpkg_package_version("missing-pkg", status_path=status_file))
+
+        with mock.patch.object(installer, "_read_desktop_app_version", return_value="4.0.42"), \
+                mock.patch.object(installer.subprocess, "Popen", side_effect=AssertionError("must not spawn cc-switch GUI")):
+            rep = installer._audit_cli({"native_installed": True, "native_binary": "/usr/bin/cc-switch"})
+        self.assertEqual(rep["version"], "4.0.42")
+        self.assertEqual(rep["desktop_version"], "4.0.42")
+
 
 
 class TestFleetStateWP3A(OfflineSandbox):
@@ -6137,6 +6201,9 @@ class TestWave2RouterAndCCSwitchHardening(OfflineSandbox):
             key_mock.assert_not_called()
             conn_mock.assert_not_called()
 
+
+
+class TestCardTransactions(OfflineSandbox):
     def test_switch_card_guards_backup_failure_and_concurrent_settings_mutation(self):
         db = self.root / "cc_wave2.db"
         settings = self.claude_home / "settings.json"
@@ -6181,6 +6248,7 @@ class TestWave2RouterAndCCSwitchHardening(OfflineSandbox):
         with closing(sqlite3.connect(db)) as con:
             cur_name = con.execute("SELECT name FROM providers WHERE app_type='claude' AND is_current=1").fetchone()[0]
         self.assertEqual(cur_name, "Kimi")
+
 
 
 if __name__ == "__main__":

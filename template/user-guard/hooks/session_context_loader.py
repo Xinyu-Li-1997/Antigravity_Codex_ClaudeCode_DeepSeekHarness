@@ -83,9 +83,9 @@ def _collect_subagent_receipt_summaries(work_dir: Path) -> List[str]:
                 continue
             rcpt_id = data.get("receipt_id") or fpath.stem
             target = data.get("target") or "subagent"
-            code = data.get("exit_code", 0)
+            code = data.get("exit_code")
             summary = str(data.get("summary") or "").strip()
-            status = "成功" if code == 0 else f"异常(退出码 {code})"
+            status = "未知" if type(code) is not int else ("成功" if code == 0 else f"异常(退出码 {code})")
             summaries.append(f"- [{target}] {rcpt_id} ({status}): {summary}")
         except Exception:
             # 容错跳过损坏或无法解析的文件
@@ -151,7 +151,7 @@ def build_compaction_context(work_dir: Path, payload: Dict[str, Any]) -> str:
     sections.append(receipts_section)
 
     # 组合并确保总预算约束
-    header = "【user-guard 三源压缩记忆恢复】\n本轮处于压缩后会话恢复阶段，以下为经过验证的真实历史上下文："
+    header = "【user-guard 三源压缩记忆恢复】\n本轮处于压缩后会话恢复阶段，以下包含用户指令、课题资料和待核实的执行摘要："
     full_context = header + "\n\n" + "\n\n---\n\n".join(sections)
 
     if len(full_context) > MAX_TOTAL_BUDGET:
@@ -204,7 +204,7 @@ def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any], max_cha
             if cand_f.is_file():
                 try:
                     content = cand_f.read_text(encoding="utf-8").strip()
-                    if content:
+                    if content and not content.startswith("【user-guard 三源压缩记忆恢复】"):
                         return content[:max_chars]
                 except OSError:
                     pass
@@ -383,12 +383,17 @@ def handle_codex_session_start(
     sid = str(payload.get("session_id") or "")
     state_dir = Path(state_dir_str) if state_dir_str else Path.home() / ".codex" / "hooks" / "state"
     res = handle_context_check({**payload, "stateDir": str(state_dir), "_client": "codex"}, event_name="SessionStart")
-    if sid:
+    if user_words.valid_session_id(sid):
+        from _lib import uguard_core
         ctx = res.get("hookSpecificOutput", {}).get("additionalContext") or ""
-        for d in (state_dir, state_dir.parent):
-            uw_dir = d / "user-words"
-            uw_dir.mkdir(parents=True, exist_ok=True)
-            (uw_dir / f"{sid}.md").write_text(ctx, encoding="utf-8")
+        uguard_core.atomic_write_text(state_dir / "recovery-context" / f"{sid}.md", ctx, reject_hardlink=True)
+        transcript = payload.get("transcript_path")
+        if transcript and Path(transcript).is_file() and Path(transcript).suffix == ".jsonl":
+            records = user_words.extract_user_words(Path(transcript))
+            if records:
+                root = state_dir.parent if state_dir.name == "session-context" else state_dir
+                uguard_core.atomic_write_text(root / "user-words" / f"{sid}.md",
+                    user_words.format_user_words_markdown(records), reject_hardlink=True)
     _append_session_context_log(log_path_str, "codex", payload, res)
     return res
 

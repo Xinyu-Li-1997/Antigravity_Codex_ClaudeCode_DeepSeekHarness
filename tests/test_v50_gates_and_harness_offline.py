@@ -670,6 +670,11 @@ class InstallerAndRulesV50Tests(unittest.TestCase):
         (cx_with_local / 'fleet_profile.json').write_text('{}\n', encoding='utf-8')
         (cx_with_local / 'fleet_profile.local.json').write_text('{"private": true}\n', encoding='utf-8')
         (cx_with_local / 'scripts' / 'cae_harness.py').write_text('# managed\n', encoding='utf-8')
+        import hashlib
+        files = {f.relative_to(cx_with_local).as_posix():hashlib.sha256(f.read_bytes()).hexdigest()
+                 for f in cx_with_local.rglob("*") if f.is_file() and f.name != "fleet_profile.local.json"}
+        (cx_with_local / ".user-guard-owned.json").write_text(
+            json.dumps({"schema":1,"kind":"cae-harness","files":files}),encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             self.installer._remove_dir_preserving_local_profile(cx_with_local, 'Codex cae-harness', dry_run=False)
         self.assertTrue((cx_with_local / 'fleet_profile.local.json').is_file())
@@ -679,6 +684,11 @@ class InstallerAndRulesV50Tests(unittest.TestCase):
         cx_no_local = self.root / 'codex_no_local' / 'skills' / 'cae-harness'
         cx_no_local.mkdir(parents=True)
         (cx_no_local / 'fleet_profile.json').write_text('{}\n', encoding='utf-8')
+        import hashlib
+        files = {f.relative_to(cx_no_local).as_posix():hashlib.sha256(f.read_bytes()).hexdigest()
+                 for f in cx_no_local.rglob("*") if f.is_file() and f.name != "fleet_profile.local.json"}
+        (cx_no_local / ".user-guard-owned.json").write_text(
+            json.dumps({"schema":1,"kind":"cae-harness","files":files}),encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             self.installer._remove_dir_preserving_local_profile(cx_no_local, 'Codex cae-harness', dry_run=False)
         self.assertFalse(cx_no_local.exists())

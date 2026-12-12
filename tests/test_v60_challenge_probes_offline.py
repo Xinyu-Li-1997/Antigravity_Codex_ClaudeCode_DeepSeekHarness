@@ -40,6 +40,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+if __package__:
+    from .test_v60_peer_agent_offline import use_legacy_catalog
+else:
+    from test_v60_peer_agent_offline import use_legacy_catalog
+
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts"
 HOOKS_DIR = ROOT / "template" / "user-guard" / "hooks"
@@ -74,8 +85,9 @@ class TestPeerAgentChallengeProbes(unittest.TestCase):
         """测试大小写完全混乱的别名能否基于动态配置与本地缓存精准解析。"""
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp)
+            use_legacy_catalog(self, fake_home)
             with mock.patch.object(Path, "home", return_value=fake_home), \
-                 mock.patch.dict(os.environ, {
+                 patch_environ( {
                      "CODEX_HOME": str(fake_home / ".codex"),
                      "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
                      "DSH_HOME": str(fake_home / ".dsh"),
@@ -98,6 +110,10 @@ class TestPeerAgentChallengeProbes(unittest.TestCase):
 
     def test_fuzzy_matching_codex_ultra_safeguard(self):
         """测试 Codex 最高挡位解析坚决避开 ultra，但显式声明 ultra 时保留。"""
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        use_legacy_catalog(self, Path(home))
+        self.enterContext(mock.patch.object(Path, "home", return_value=Path(home)))
+        self.enterContext(patch_environ( {"CODEX_HOME": str(Path(home) / ".codex")}))
         # 最高挡位口语词
         for q in ("最高", "best", "max", "top", "highest", "codex最高", "codex-max", "codex:max"):
             slug, effort = self.mod.resolve_fuzzy_model("codex", q)
@@ -148,7 +164,7 @@ class TestPeerAgentChallengeProbes(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
             for val, expect_blocked, desc in test_cases:
-                with mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": val}):
+                with patch_environ( {"UGUARD_PEER_DEPTH": val}):
                     with mock.patch("subprocess.Popen") as mock_popen:
                         exit_code, receipt = self.mod.run_peer_agent(
                             target="agy",
@@ -398,7 +414,7 @@ class TestSyncMirrorChallengeProbes(unittest.TestCase):
         """测试未配置 cloud_sync_dir 时 0 开销静默返回，退出码 0，无异常。"""
         with tempfile.TemporaryDirectory() as tmpdir:
             empty_root = Path(tmpdir)
-            with mock.patch.dict(os.environ, {
+            with patch_environ( {
                 "UGUARD_CLOUD_SYNC_DIR": "",
                 "CAE_FLEET_PROFILE_LOCAL": str(empty_root / "nonexistent_local.json"),
             }):

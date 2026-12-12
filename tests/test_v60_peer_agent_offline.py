@@ -26,20 +26,245 @@ from pathlib import Path
 from unittest import mock
 
 
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
+
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / 'template' / 'user-guard' / 'skills' / 'cae-harness' / 'scripts'
 PEER_AGENT_PATH = SCRIPTS_DIR / 'peer_agent.py'
 
 
-def _load_peer_agent_module():
+def use_legacy_catalog(case, home: Path):
+    """固定历史画像，使原有别名与旧版候选断言独立于当前订阅。"""
+    catalog_file = home / "legacy-profile.json"
+    profile = {
+        "client_catalog_rules": {
+            "codex": {"deep_tags":["astra"], "workhorse_families":["sol", "astra"]},
+            "agy": {"family_priority":["carbon", "neon"], "code_families":["neon"]},
+            "claude": {"alias_map":{"kimi":"k3.1-pro[1m]", "k3":"k3.1-pro[1m]"}},
+            "dsh": {"alias_map":{"deepseek":"deepseek-v4-pro"}, "default_model":"deepseek-v4-pro"},
+        },
+        "native_agent_profiles": {"antigravity":{"main_model_family":"carbon", "main_tier":"high",
+                                                    "coding_agent_tier":"xhigh"}},
+        "subscription_matrix": {"models":{
+            "gpt-6.2-astra":{"agent":"codex"}, "gpt-6.2-sol":{"agent":"codex"},
+            "gemini-4-carbon":{"agent":"agy"}, "gemini-4-neon":{"agent":"agy"},
+            "k3.1-pro[1m]":{"agent":"claude"}, "deepseek-v4-pro":{"agent":"dsh"},
+        }},
+    }
+    catalog_file.write_text(json.dumps(profile),encoding="utf-8")
+    case.enterContext(patch_environ( {
+        "CAE_FLEET_PROFILE":str(catalog_file), "CAE_FLEET_PROFILE_LOCAL":str(home/"no-local"),
+        "CODEX_HOME":str(home/".codex"), "CLAUDE_CONFIG_DIR":str(home/".claude"),
+        "DSH_HOME":str(home/".dsh"),
+    }))
+
+
+def _load_peer_agent_module(*, mock_binary=True):
     if not PEER_AGENT_PATH.is_file():
-        raise unittest.SkipTest(f"peer_agent.py 尚未在目标路径落地: {PEER_AGENT_PATH}")
+        raise FileNotFoundError(f"peer_agent.py 尚未在目标路径落地: {PEER_AGENT_PATH}")
     spec = importlib.util.spec_from_file_location('peer_agent', PEER_AGENT_PATH)
     if spec is None or spec.loader is None:
         raise ImportError(f"无法为 {PEER_AGENT_PATH} 创建 module spec")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    if mock_binary:
+        mod.resolve_target_binary = lambda name: name
     return mod
+
+
+class ModelCatalogContracts(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load_peer_agent_module()
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(Path, "home", return_value=self.home))
+        self.enterContext(patch_environ({
+            "UGUARD_PEER_DEPTH":"0", "CODEX_HOME":str(self.home/".codex"),
+            "CLAUDE_CONFIG_DIR":str(self.home/".claude"), "DSH_HOME":str(self.home/".dsh"),
+        }))
+        self.profile = {
+            "client_catalog_rules":{
+                "agy":{"family_priority":["neon","carbon"], "code_families":["neon"],
+                       "blocked_auto_tokens":["orchestrator"]},
+                "codex":{"deep_tags":["astra"],"workhorse_families":["sol","astra"]},
+                "claude":{"alias_map":{"kimi":"old-pro"}},
+                "dsh":{"default_model":"new-flash","fast_model":"new-flash",
+                       "alias_map":{"deepseek":"new-flash"},
+                       "builtin_models":[{"slug":"new-flash","supported_efforts":["off","low","high","max"]}]},
+            },
+            "subscription_matrix":{"models":{
+                "gpt-6.3-astra":{"agent":"codex"}, "gpt-6.2-sol":{"agent":"codex"},
+                "gpt-7.1-astra":{"agent":"codex","enabled":False},
+                "old-pro":{"agent":"claude"}, "gemini-4-neon":{"agent":"agy"},
+            }},
+        }
+        self.enterContext(mock.patch.object(self.mod, "_load_merged_fleet_profile",return_value=self.profile))
+
+    def cache(self, relative, doc):
+        path = self.home/relative
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(doc if isinstance(doc,str) else json.dumps(doc),encoding="utf-8")
+
+    def preview(self, model, effort="", target="codex", expected=0):
+        with mock.patch("subprocess.Popen",side_effect=AssertionError("预演不应启动子进程")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            status, result = self.mod.run_peer_agent(target, "offline", model=model, effort=effort,
+                                                     cwd=str(self.home), dry_run=True)
+        self.assertEqual(status,expected,result)
+        return result
+
+    def test_latest_and_visible_cache_efforts(self):
+        self.cache(".codex/models_cache.json", {"models":[
+            {"slug":"gpt-6.2-sol","supported_reasoning_levels":["high", "max"]},
+            {"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":e} for e in ("max","ultra","persistent")]},
+            {"slug":"gpt-7.1-astra","supported_reasoning_levels":["high"]},
+            {"slug":"gpt-7.2-astra","visibility":"hide"},
+        ]})
+        self.cache(".codex/config.toml",'model="gpt-6.3-astra"\nmodel_reasoning_effort="persistent"\n')
+        for query in ("最新","latest","最高","astra", "ASTRA6.3"):
+            result=self.preview(query)
+            self.assertEqual(result["actual_model"],"gpt-6.3-astra")
+            self.assertEqual(result["model_source"],"catalog_cache")
+            self.assertIn('model_reasoning_effort="max"',result["cmd"])
+        self.assertEqual(self.preview("gpt-6.2-sol")["actual_model"],"gpt-6.2-sol")
+        for effort in ("persistent","ultra"):
+            self.assertIn(f'model_reasoning_effort="{effort}"', self.preview("astra",effort)["cmd"])
+        self.preview("astra","medium",expected=2)
+        self.preview("gpt-7.1-astra",expected=2)
+        self.preview("gpt-7.2-astra",expected=2)
+        self.assertEqual(self.preview("gpt-6.3-astra-future")["actual_model"],"gpt-6.3-astra-future")
+
+    def test_stale_cache_rejects_unconfirmed_version(self):
+        self.cache(".codex/models_cache.json",{"models":[
+            {"slug":"gpt-6.2-astra","supported_reasoning_levels":["high","ultra"]}]})
+        self.assertEqual(self.mod.resolve_fuzzy_model("codex","最高"),("gpt-6.2-astra","high"))
+        for query in ("gpt-6.3-astra","astra6.3","最新"):
+            result=self.preview(query,expected=2)
+            self.assertIn("6.3",result["error"])
+        self.assertIn('model_reasoning_effort="high"',self.preview("最高")["cmd"])
+        self.cache(".codex/models_cache.json",{"models":[{"slug":"gpt-6.3-sol"}]})
+        self.preview("latest",expected=2)
+
+    def test_delegation_levels_are_explicit_only(self):
+        delegated = {"effort":"max","description":"Automatic DELEGATION to subagents"}
+        limited = [delegated, "ultra", "persistent"]
+        self.cache(".codex/config.toml", 'model="gpt-6.3-astra"\n')
+        for levels in (["high", *limited], limited):
+            self.cache(".codex/models_cache.json", {"models":[{
+                "slug":"gpt-6.3-astra", "supported_reasoning_levels":levels,
+            }]})
+            for query in ("", "latest", "gpt-6.3-astra"):
+                with self.subTest(query=query, levels=levels):
+                    if "high" in levels:
+                        self.assertEqual(self.preview(query)["effort"], "high")
+                    else:
+                        self.preview(query, expected=2)
+                    for explicit in ("max", "ultra", "persistent"):
+                        self.assertEqual(self.preview(query, explicit)["effort"], explicit)
+
+    def test_latest_with_new_generation_and_reserved_models(self):
+        self.cache(".codex/models_cache.json",{"models":[
+            {"slug":"gpt-6.3-astra"},{"slug":"gpt-6.4-sol"},
+            {"slug":"gpt-7.0-reserve"},{"slug":"gpt-8.0-astra","deprecated":True}]})
+        self.assertEqual(self.preview("latest")["actual_model"],"gpt-6.4-sol")
+        self.assertEqual(self.preview("最高")["actual_model"],"gpt-6.3-astra")
+
+    def test_confirmed_mismatch_preserves_process_exit(self):
+        self.cache(".codex/models_cache.json",{"models":[{"slug":"gpt-6.3-astra"}]})
+        proc = MockProcess([])
+        proc.stdout = io.StringIO('{"type":"system","model":"gpt-6.2-sol"}\n' + '{"type":"progress"}\n'*80)
+        with mock.patch("subprocess.Popen",return_value=proc), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code,receipt = self.mod.run_peer_agent("codex","check",model="gpt-6.3-astra",cwd=str(self.home))
+        self.assertEqual(code,2)
+        self.assertEqual(receipt["process_exit_code"],0)
+        self.assertEqual(receipt["confirmed_model"],"gpt-6.2-sol")
+        self.assertFalse(receipt["model_match"])
+
+    def test_antigravity_grouped_efforts_and_dsh_policy(self):
+        self.cache(".gemini/antigravity-cli/cache/cae_models_cache.json",{"models":[
+            {"slug":"gemini-4-neon-medium"},{"slug":"gemini-4-neon-high"},
+            {"slug":"gemini-4-neon-xhigh"},{"slug":"gemini-pro-orchestrator-neon"}]})
+        rec=self.preview("最新",target="agy")
+        self.assertEqual(rec["actual_model"],"gemini-4-neon")
+        self.assertIn("xhigh",rec["cmd"])
+        self.assertEqual(self.mod.resolve_fuzzy_model("agy","gemini-4-neon-medium"),("gemini-4-neon","medium"))
+        self.preview("neon","max","agy",2)
+        self.preview("deepseek","xhigh","dsh",2)
+        rec=self.preview("deepseek","max","dsh")
+        self.assertEqual(rec["actual_model"],"new-flash")
+        self.assertEqual(rec["model_source"],"profile")
+        self.assertEqual(self.preview("最新",target="dsh")["actual_model"],"new-flash")
+
+    def test_claude_active_card_and_settings_override_profile(self):
+        import sqlite3
+        db=self.home/".cc-switch/cc-switch.db"
+        db.parent.mkdir()
+        with contextlib.closing(sqlite3.connect(db)) as con:
+            con.execute("CREATE TABLE providers (app_type TEXT,name TEXT,settings_config TEXT,is_current INTEGER)")
+            con.execute("INSERT INTO providers VALUES (?,?,?,?)",("claude","Kimi",json.dumps(
+                {"env":{"ANTHROPIC_MODEL":"new-pro"}}),1))
+            con.commit()
+        self.assertEqual(self.preview("kimi",target="claude")["actual_model"],"new-pro")
+        self.cache(".claude/settings.json",{"env":{"ANTHROPIC_MODEL":"card-choice",
+                                                  "ANTHROPIC_DEFAULT_SONNET_MODEL":"custom-sonnet"}})
+        result = self.preview("最高",target="claude")
+        self.assertEqual(result["actual_model"],"card-choice")
+        self.assertNotIn("--effort",result["cmd"])
+        self.assertEqual(result["effort_source"],"client_default")
+        self.assertIn("high",self.preview("最高","high","claude")["cmd"])
+        self.assertEqual(self.preview("sonnet",target="claude")["actual_model"],"custom-sonnet")
+
+    def test_prefer_latest_defaults_and_launcher_boundaries(self):
+        for rules in self.profile["client_catalog_rules"].values():
+            rules["prefer_latest"] = True
+        implicit = self.preview("")
+        self.assertEqual(implicit["actual_model"],"")
+        self.assertEqual(implicit["model_source"],"client_default_unverified")
+        self.assertEqual(implicit["effort"],"max")
+        self.preview("gpt-6.3-astra",expected=2)
+        self.cache(".codex/models_cache.json",{"models":[{"slug":"gpt-6.2-astra"}]})
+        self.preview("",expected=2)
+        self.cache(".codex/models_cache.json",{"models":[{"slug":"gpt-6.3-astra"}]})
+        self.assertEqual(self.preview("")["actual_model"],"gpt-6.3-astra")
+        self.cache(".claude/settings.json",{"env":{"ANTHROPIC_MODEL":"chosen-provider"}})
+        self.assertEqual(self.preview("",target="claude")["actual_model"],"chosen-provider")
+        for name,flag in (("claude","--desktop"),("dsh","web")):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                result, data = self.mod.run_peer_agent(
+                    name,"",preset="interactive",dry_run=True,cwd=str(self.home))
+                self.assertEqual(result,0,data)
+                self.assertEqual(data["cmd"],[name,flag])
+                self.assertEqual(data["actual_model"],"")
+                result, data = self.mod.run_peer_agent(
+                    name,"",model="latest",preset="interactive",dry_run=True,cwd=str(self.home))
+                self.assertEqual(result,2,data)
+                self.assertNotIn("cmd",data)
+
+    def test_binary_choice_is_shared_and_never_invoked_during_preview(self):
+        live = _load_peer_agent_module(mock_binary=False)
+        with mock.patch.object(sys,"path",[str(SCRIPTS_DIR),*sys.path]):
+            from _harness import client_binary
+            with mock.patch.object(client_binary,"resolve_client_binary",
+                                   return_value={"path":"candidate","status":"partial"}) as probe:
+                warning = io.StringIO()
+                with contextlib.redirect_stderr(warning):
+                    self.assertEqual(live.resolve_target_binary("codex"),"candidate")
+                self.assertNotIn("candidate",warning.getvalue())
+                self.assertIn("已核实",warning.getvalue())
+                probe.assert_called_once_with("codex")
+                probe.reset_mock()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc,_ = live.run_peer_agent("codex","preview",cwd=str(self.home),dry_run=True)
+                self.assertEqual(rc,0)
+                probe.assert_not_called()
+            with mock.patch.object(client_binary,"resolve_client_binary",
+                                   return_value={"path":None,"status":"unverified"}):
+                with self.assertRaises(FileNotFoundError):
+                    live.resolve_target_binary("codex")
 
 
 class MockProcess:
@@ -593,6 +818,7 @@ class TestV60PeerAgentFuzzyModelResolution(unittest.TestCase):
         """核验基于 fleet_profile 与本机四端隔离缓存的口语简写解析（支持 CC Switch / settings.json 无缝切卡）。"""
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp)
+            use_legacy_catalog(self, fake_home)
             # 1. Codex models_cache.json
             cx_dir = fake_home / ".codex"
             cx_dir.mkdir(parents=True)
@@ -622,7 +848,7 @@ class TestV60PeerAgentFuzzyModelResolution(unittest.TestCase):
             con.close()
 
             with mock.patch.object(Path, "home", return_value=fake_home), \
-                 mock.patch.dict(os.environ, {
+                 patch_environ( {
                      "CODEX_HOME": str(cx_dir),
                      "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
                      "DSH_HOME": str(fake_home / ".dsh"),
@@ -655,6 +881,7 @@ class TestV60PeerAgentFuzzyModelResolution(unittest.TestCase):
         """测试 '最高', 'best', 'max' 解析各端最高非 ultra 挡位，且支持 fleet_profile.local.json 覆盖未来新模型。"""
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp)
+            use_legacy_catalog(self, fake_home)
             local_override = fake_home / "fleet_profile.local.json"
             local_override.write_text(json.dumps({
                 "subscription_matrix": {
@@ -665,7 +892,7 @@ class TestV60PeerAgentFuzzyModelResolution(unittest.TestCase):
                 }
             }), encoding="utf-8")
             with mock.patch.object(Path, "home", return_value=fake_home), \
-                 mock.patch.dict(os.environ, {
+                 patch_environ( {
                      "CODEX_HOME": str(fake_home / ".codex"),
                      "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
                      "DSH_HOME": str(fake_home / ".dsh"),
@@ -787,7 +1014,7 @@ class TestV60PeerAgentRecursionDepthBlocking(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_cwd, \
              mock.patch('subprocess.Popen', side_effect=_fake_popen), \
-             mock.patch.dict(os.environ, {}, clear=False):
+             patch_environ( {}, clear=False):
             os.environ.pop("UGUARD_PEER_DEPTH", None)
             self.mod.main(['--target', 'agy', '--prompt', 'Test depth injection', '--cwd', tmp_cwd])
 
@@ -797,7 +1024,7 @@ class TestV60PeerAgentRecursionDepthBlocking(unittest.TestCase):
 
     def test_depth_blocking_when_already_nested(self):
         """若父进程环境变量中已存在 UGUARD_PEER_DEPTH >= 1，立即阻断并退出返回码 2。"""
-        with tempfile.TemporaryDirectory() as tmp_cwd, mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "1"}):
+        with tempfile.TemporaryDirectory() as tmp_cwd, patch_environ( {"UGUARD_PEER_DEPTH": "1"}):
             ret, receipt = self.mod.run_peer_agent(
                 target="agy",
                 prompt="Nested invocation attempt",

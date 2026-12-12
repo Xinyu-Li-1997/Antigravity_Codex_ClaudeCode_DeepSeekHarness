@@ -2265,6 +2265,53 @@ class TestCaeAxiomsOffline(unittest.TestCase):
             self.assertEqual(out_norun["error_code"], "PROBE_RERUN_REQUIRED_FOR_VERIFIED")
 
             # 13d: 合法净室回执 + 强绑定账本交叉验签 + 盲推比对 + 实跑重演 -> 升格 VERIFIED_NO_T
+            # 新票据与对账表必须由生产入口生成。仅替换外部客户端，独立子进程只读导出包。
+            from unittest.mock import patch
+            import packet_review
+            import argparse
+            live_ledger = root / "live_review"
+            params = dict(target=str(pkt_a), harness_plan_dir=str(live_ledger), engine="codex",
+                          generator_session_id="main-sess-1")
+            plan_args = argparse.Namespace(**params, command="plan", approve_sha256=None)
+            mock_selection = self.enterContext(patch.object(
+                packet_review.peer_agent, "_resolve_request",return_value=("fixture-model","high","catalog_cache")))
+            self.assertEqual(packet_review.run(plan_args)["status"], "pending")
+            self.assertFalse(live_ledger.exists())
+            plan_args.approve_sha256 = pkt_sha_a
+            ticket = packet_review.run(plan_args)
+            task_args = argparse.Namespace(**params, command="task", ticket_id=ticket["ticket_id"])
+            self.assertEqual(ticket["selection"]["model"], "fixture-model")
+            mock_selection.return_value = ("different-model","high","catalog_cache")
+            with self.assertRaisesRegex(ValueError, "审批票据"):
+                packet_review.run(task_args)
+            mock_selection.return_value = ("fixture-model","high","catalog_cache")
+            # 测试传输协议所用的固定外部评议样本，不向生产者传入案卷或手写回执。
+            stub = """
+import json, pathlib, hashlib
+manifest = json.loads(pathlib.Path("manifest.json").read_text(encoding="utf-8"))
+for art in manifest["artifacts"]:
+    sha = art["blob_sha256"]
+    assert hashlib.sha256((pathlib.Path("blobs") / sha).read_bytes()).hexdigest() == sha
+assert all("verdict" not in step["carried_facts"] for step in manifest["blind_stages"])
+votes = %r
+assert set(votes) == set(manifest["covered_stages"])
+out = json.dumps(dict(packet_sha256=manifest["packet_sha256"],stage_verdicts=votes))
+print(json.dumps(dict(type="thread.started",thread_id="independent-test-session",model="fixture-model")))
+print(json.dumps(dict(type="item.completed",item=dict(type="agent_message",text=out))))
+print(json.dumps(dict(type="turn.completed")))
+""" % all_ok_a
+            with patch.object(packet_review.peer_agent, "resolve_target_binary", return_value=sys.executable), \
+                 patch.object(packet_review.peer_agent, "build_command",
+                              return_value=[sys.executable, "-I", "-B", "-X", "utf8", "-c", stub]):
+                produced = packet_review.run(task_args)
+            with self.assertRaises(FileExistsError):
+                packet_review.run(task_args)
+            rc_auto, out_auto = _run_gate(
+                "verify-replay", "--case", str(case_finite), "--packet", str(pkt_a),
+                "--receipt", produced["receipt"], "--harness-plan-dir", str(live_ledger),
+                "--generator-session-id", "main-sess-1", "--allow-probe-exec")
+            self.assertEqual(rc_auto, 0, out_auto)
+            self.assertEqual(out_auto["current_state"], "VERIFIED_NO_T")
             rc_oka, out_oka = _run_gate(
                 "verify-replay", "--case", str(case_finite), "--packet", str(pkt_a), "--receipt", str(r_ok_a),
                 "--harness-plan-dir", str(plan_dir), "--generator-session-id", "main-sess-1", "--allow-probe-exec",

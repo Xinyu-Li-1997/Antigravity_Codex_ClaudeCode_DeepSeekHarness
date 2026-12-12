@@ -41,7 +41,8 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HOOKS_DIR = ROOT / 'template' / 'user-guard' / 'hooks'
+PLUGIN = Path(os.environ.get("USER_GUARD_INSTALLED_DIR") or ROOT / "template/user-guard").resolve()
+HOOKS_DIR = PLUGIN / "hooks"
 if str(HOOKS_DIR) not in sys.path:
     sys.path.insert(0, str(HOOKS_DIR))
 
@@ -52,13 +53,15 @@ def _load_hook_module(name: str):
     else:
         file_path = HOOKS_DIR / f"{name}.py"
     if not file_path.is_file():
-        raise unittest.SkipTest(f"钩子文件未找到: {file_path}")
+        raise FileNotFoundError(f"钩子文件未找到: {file_path}")
     spec = importlib.util.spec_from_file_location(name, file_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"无法加载模块 spec: {file_path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
+    if Path(mod.__file__).resolve() != file_path.resolve():
+        raise AssertionError(f"模块未从指定副本加载: {name}")
     return mod
 
 
@@ -824,8 +827,7 @@ class TestV60HookFileSizeConstraint(unittest.TestCase):
         oversized = []
         for name in self.HOOK_FILES:
             target = HOOKS_DIR / name
-            if not target.is_file():
-                continue
+            self.assertTrue(target.is_file(), name)
             size = target.stat().st_size
             if size > self.MAX_HOOK_BYTES:
                 oversized.append(f"{name} ({size} 字节 > {self.MAX_HOOK_BYTES} 字节)")

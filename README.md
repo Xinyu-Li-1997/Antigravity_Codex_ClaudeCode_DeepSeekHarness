@@ -9,7 +9,7 @@
 本仓库面向 **CAE、计算流体力学**（**CFD**）、**有限元分析**（**FEA**）、**偏微分方程**（**PDE**）**数值求解器、高性能计算**（**HPC**）与高可靠系统软件工程，仅依赖 Python 3.11+ 标准库（可选配合本地 Lean 4 编译器），从单一配置模板源提供两方面能力：
 
 1. **多客户端统一配置与自动化验证（Windows、WSL2 与 Linux）**：为 **Google Antigravity**（`agy`）、**OpenAI Codex**（`codex`）、**Claude Code**（`claude`）与 **DeepSeek Harness**（`dsh`）同步共用工程规范、单入口生命周期钩子、只读审查代理与命令行静态校验脚本。四个客户端地位对等，日常研发可在任一客户端中独立推进，也可按需通过 `peer_agent.py` 复用本机已认证账号调用另一客户端协助推导或交叉复核，不修改各客户端内置技能与状态数据库。
-2. **多机云盘状态隔离与会话摘要同步**：云盘客户端忽略四端庞大的私有缓存目录与 `.git/`，防止多机并发访问引发文件锁冲突或凭据外泄；通过 `cae_harness.py sync-mirror` 将四端会话记录简化为 Markdown 摘要，汇总关键交付文件、课题基准声明与隐去密钥后的供应商卡片快照，配合课题内 `handoff/` 目录支持跨主机连续工作。
+2. **多机云盘状态隔离与会话摘要同步**：云盘客户端忽略四端庞大的私有缓存目录与 `.git/`，防止多机并发访问引发文件锁冲突或凭据外泄；通过 `cae_harness.py sync-mirror` 按设备、运行环境和课题分开导出会话摘要、基准及交接文本，供应商卡片单独选择，配合课题内 `handoff/` 目录支持跨主机连续工作。
 
 > **独立开源提示**：本项目为个人独立开源适配工具，与上述各厂商及第三方工具链无官方关联或背书，全部内容按现状提供；使用前请查阅 [LEGAL.md](LEGAL.md)。
 
@@ -27,7 +27,7 @@
    python -B -X utf8 install.py --audit-upgrade   # 3. 只读检查各客户端配置同步状态
    ```
 
-   安装脚本仅更新用户主目录下的全局客户端配置，**无需向业务课题仓库复制模板文件**。同时在 Windows 与 WSL2 环境开发时，请在两侧分别执行一次；Codex 首次安装钩子后，需在交互终端执行一次 `/hooks` 确认信任。
+   安装脚本分发配置与技能，客户端程序由各自的发行渠道更新。**无需向业务课题仓库复制模板文件**。同时在 Windows 与 WSL2 环境开发时，请在两侧分别执行一次；Codex 首次安装钩子后，需在交互终端执行一次 `/hooks` 确认信任。
 
 2. **课题目录日常使用三步流程**（完整流体求解器课题示例见 [使用指南](docs/workflow-guide.md#三二维可压缩流动求解器课题应用示例)）：
    - **声明课题基准**：在业务课题根目录创建 `.cae/project_anchors.md`，用三行写明控制方程与精度指标、已排除的技术路线及当前有效数据批次号。新开会话首轮与长对话压缩恢复时会自动加载该声明。
@@ -40,6 +40,8 @@
 
 ## 二、多客户端配置与跨端协作
 
+选择模型前可运行 `cae_harness.py discover-models`，核对当前操作系统实际发现的命令行程序、模型目录与供应商配置。需要最新型号时先行预演，按[使用指南](docs/workflow-guide.md#四按需协作)核实目标。安装器默认保留已有模型偏好。
+
 ![四客户端配置、跨端协助调用与底层校验概览](docs/assets/user-panorama-overview.svg)
 
 ### 1. 四客户端适配形态与交互能力
@@ -47,17 +49,17 @@
 | 客户端 | 全局配置路径与接入边界 | 原生交互能力与跨端受调定位 |
 | --- | --- | --- |
 | **Antigravity** (`agy`) | `~/.gemini/config/plugins/user-guard`（4 事件单入口钩子，不改动 `GEMINI.md`） | 原生提供 `/grill-me`、`/plan`、`/teamwork`、`/swarm`、`/boost`、`run_workflow` 与 `/goal`；亦可通过 `peer_agent.py --target agy` 响应跨端调用 |
-| **Codex** (`codex`) | `~/.codex`（5 事件钩子，交接策略独立存储以保持 `hooks.json` 信任哈希不变） | 原生支持 `/plan`、`/review`、`spawn_agent`、`$cae-*` 技能调用与系统级 `sandbox`；跨端受调时默认采用非 `ultra` 最高推理挡位，适用于离散推导与代码审查 |
+| **Codex** (`codex`) | `~/.codex`（5 事件钩子，交接策略独立存储以保持 `hooks.json` 信任哈希不变） | 原生支持 `/plan`、`/review`、`spawn_agent`、`$cae-*` 技能调用与系统级 `sandbox`；按需指定模型与推理强度，适用于离散推导与代码审查 |
 | **Claude Code** (`claude`) | `~/.claude`（5 事件钩子、只读权限约束代理与 `ccswitch_admin.py`） | 原生支持 `/plan`、`/cae-*` 技能斜杠命令、`Agent` 与 `--worktree`；跨端受调时复用本机认证状态，适用于跨多文件的长上下文审查与重构 |
 | **DeepSeek Harness** (`dsh`) | `~/.dsh`（受管规则区段、三项课题技能与原生文件沙箱，当前无外部钩子） | 原生提供 `plan` 模式、`/goal`、`/compact`、`subagent`、`workflow` 与 `ask_user` 交互组件；跨端受调时适用于代数验算与独立复核 |
-| **云盘同步与交接区** | `sync-mirror` 云盘导出目录与课题内 `handoff/` 目录 | 存放过滤工具调用日志后的会话摘要 Markdown、图表方案、课题基准声明与脱敏卡片配置，支持跨主机连续工作 |
+| **云盘同步与交接区** | `sync-mirror` 云盘导出目录与课题内 `handoff/` 目录 | 存放会话摘要、课题基准声明和已核查的交接文本，支持跨主机连续工作 |
 
 ### 2. 典型研发与验证场景
 
 | 应用场景 | 执行方式 | 验证与安全机制 |
 | --- | --- | --- |
 | **单客户端内常规开发与调试** | 直接使用当前客户端原生命令与自带子代理推进 | 免外部审批手续；大规模多模块改造前调用交互选择组件确认执行范围，生命周期钩子保护工作区目录边界 |
-| **跨客户端独立审查或专项协助** | 按需运行 `peer_agent.py --preset <review\|clean\|work\|interactive>` | 自动匹配本机缓存模型，限制单层跨端调用深度，执行结束后向 `.agents/subagent_receipts/` 原子写入 JSON 回执 |
+| **跨客户端独立审查或专项协助** | 按需运行 `peer_agent.py --preset <review\|clean\|work\|interactive>` | 按本机能力检查参数组合，限制单层跨端调用深度，执行结束后向 `.agents/subagent_receipts/` 原子写入 JSON 回执 |
 | **算例整理与学术论文撰写修订** | 先由 `coverage_gate.py` 校验数据与图件，再按 `cae-writing` 分三阶段独立成稿 | `check-grounding --mode paper` 校验改稿前后的科学数值、单位换算与定理量词一致性，防止润色引入数值偏差 |
 | **开源版本发布预检** | 推送代码至远端主干并待跨平台 CI 完成后运行 `release_gate.py` | 自动核对三处版本号一致、标签唯一且远端 Windows 与 Linux 测试矩阵全部通过后，方可创建正式版本标签 |
 
@@ -73,7 +75,7 @@
 | **L0 安全基础库与 L1 校验脚本** | 四客户端 + CI | `coverage_gate.py` 校验实验矩阵与图件；`check-grounding` 校验文档事实与论文数值一致性；`release_gate.py` 校验发布条件 | [校验与跨端规程](template/user-guard/skills/cae-harness/SKILL.md) |
 | **L2 单入口生命周期钩子** | 有钩子三端自动运行 | 单事件仅启动一个 `uguard_hook.py` 进程：执行目录访问控制、压缩后恢复关键上下文、会话结束时增量触发 `sync-mirror` | [架构与钩子说明](docs/architecture-and-hooks.md) |
 | **L3 跨客户端调用与子代理卡片** | 四客户端互调 | `peer_agent.py` 复用本机认证状态提供四档调用预设；同源生成 `readonly-*` 只读代理与按端去重的 `peer-*` 跨端卡片 | [使用指南](docs/workflow-guide.md) · [代理规格源](template/_shared/agents_spec.json) |
-| **L4 安装体检与专项领域技能** | 按需调用 | `install.py` 负责配置同步、体检与卸载；`cae-writing` 提供审写分离规范；`cae-axioms` 提供带类型相继式核验与纯核 Lean 4 校验 | [写作规范](template/user-guard/skills/cae-writing/SKILL.md) · [公理核验](template/user-guard/skills/cae-axioms/SKILL.md) |
+| **L4 安装与巡检入口** | 按需调用 | `install.py` 负责配置同步、体检与卸载；`cae-writing` 提供审写分离规范；`cae-axioms` 提供带类型相继式核验与纯核 Lean 4 校验 | [写作规范](template/user-guard/skills/cae-writing/SKILL.md) · [公理核验](template/user-guard/skills/cae-axioms/SKILL.md) |
 
 公共角色与运行参数集中维护于 [fleet_profile.json](template/user-guard/skills/cae-harness/fleet_profile.json)，本机私有配置可写入同目录不纳入版本控制的 `fleet_profile.local.json`（升级与卸载全程保留）。
 

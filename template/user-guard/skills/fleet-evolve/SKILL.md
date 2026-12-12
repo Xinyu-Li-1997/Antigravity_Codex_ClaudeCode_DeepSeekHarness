@@ -60,10 +60,10 @@ description: >
 
 ```powershell
 $gate = "$HOME/.codex/skills/cae-harness/scripts/release_gate.py"
-python -I -B -X utf8 "$gate" check --repo . --tag V<X.Y.Z> --stage tag_create
+python -I -B -X utf8 "$gate" check --repo . --tag V<X.Y.Z> --stage tag_create --prepare-hook
 ```
 
-预检须对同一 `origin/main` 的 `ci.yml` 与当前提交核对全部必选矩阵作业。`--prepare-hook` 成功时在本端受保护状态目录生成 120 秒有效的单次预检回执；本地已有标签推送前使用 `push_tag`，创建 Release 前使用 `release_create`。预检通过本身不替代用户的推送或发版授权。
+每个阶段均从已安装脚本用隔离解释器执行生产预检。发布前核对 [历史记录](../../../../.timestamps/README.md)，存档表中的缺项不代表执行失败。预检须对同一 `origin/main` 的 `ci.yml` 与当前提交核对全部必选矩阵作业。`--prepare-hook` 成功时在本端受保护状态目录生成 120 秒有效的单次预检回执；本地已有标签推送前使用 `push_tag`，创建 Release 前使用 `release_create`。预检通过本身不替代用户的推送或发版授权。
 
 ## 探测、实现与回归校验
 

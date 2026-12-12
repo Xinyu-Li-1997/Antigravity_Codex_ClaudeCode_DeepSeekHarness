@@ -17,6 +17,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+if __package__:
+    from ._fixture_environment import patch_environ
+else:
+    from _fixture_environment import patch_environ
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _HARNESS_SCRIPT = _REPO_ROOT / "template" / "user-guard" / "skills" / "cae-harness" / "scripts" / "cae_harness.py"
@@ -24,18 +30,38 @@ _SCRIPTS_DIR = _HARNESS_SCRIPT.parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from _harness import client_binary
 from _harness.upstream_audit import discover_installed_models
 from cae_harness import cmd_discover_models
 
 
-class TestDiscoverInstalledModelsUnit(unittest.TestCase):
-    """验证 discover_installed_models 离线扫描与回退机制。"""
-
+class _IsolatedDiscovery(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="test_discover_models_"))
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="model-probe-"))).resolve()
+        self.enterContext(patch_environ({
+            "HOME": str(self.tmp), "USERPROFILE": str(self.tmp), "LOCALAPPDATA": str(self.tmp),
+            "APPDATA": str(self.tmp), "PATH": str(self.tmp / "empty-bin"),
+            "CODEX_HOME": "", "DSH_HOME": "", "CLAUDE_CONFIG_DIR": "",
+            "CAE_FLEET_PROFILE": "", "CAE_FLEET_PROFILE_LOCAL": str(self.tmp / "absent.json"),
+            "CAE_DSH_BINARY": "",
+        }))
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
+    def binaries(self, *, other_codex=None, **versions):
+        def probe(name, *, home=None, candidates=()):
+            if name not in versions:
+                return {"path": None, "version": None, "status": "not_found", "candidates": []}
+            item = {"path": str(home / "private-location" / name), "source": "user_bin",
+                    "version": versions[name], "status": "ok" if versions[name] else "unverified"}
+            items = [item]
+            if name == "codex" and other_codex:
+                items.append(dict(item, version=other_codex, source="path"))
+            return dict(item, path=item["path"] if versions[name] else None, candidates=items)
+        return self.enterContext(mock.patch.object(
+            client_binary, "resolve_client_binary", side_effect=probe))
+
+
+class TestDiscoverInstalledModelsUnit(_IsolatedDiscovery):
+    """验证 discover_installed_models 离线扫描与回退机制。"""
 
     def test_discover_real_workspace(self) -> None:
         """测试在当前工作区运行只读扫描，结构完整且类型合规。"""
@@ -125,6 +151,7 @@ class TestDiscoverInstalledModelsUnit(unittest.TestCase):
         dsh_dir.mkdir(parents=True, exist_ok=True)
         (dsh_dir / ".credentials.yaml").write_text("token: test", encoding="utf-8")
 
+        self.binaries(codex="0.199.0-test", claude="2.0.0", agy="1.0.0", dsh="0.1.0")
         res = discover_installed_models(repo_root=_REPO_ROOT, home=mock_home)
         self.assertEqual(res.get("status"), "ok")
         clients = res["clients"]
@@ -155,12 +182,136 @@ class TestDiscoverInstalledModelsUnit(unittest.TestCase):
         self.assertIn("claude-custom-sonnet-fast", cl_slugs)
         self.assertIn("claude-from-settings", cl_slugs)
         self.assertIn("cc_switch_detected", cl["signals"])
+        self.assertNotIn("MockCard", json.dumps(cl))
 
         # 校验 DSH
         dsh = clients["dsh"]
         self.assertTrue(dsh["installed"])
         self.assertIn("native_file_sandbox", dsh["signals"])
         self.assertIn("credentials_present", dsh["signals"])
+        self.assertNotIn("token: test", json.dumps(dsh))
+
+    def test_cli_and_catalog_versions_have_distinct_sources(self):
+        codex = self.tmp / ".codex"
+        codex.mkdir()
+        (codex / "models_cache.json").write_text(json.dumps({
+            "client_version": "0.120.0",
+            "models": [{"slug": "sample-cached", "supported_reasoning_levels": ["max"]}],
+        }), encoding="utf-8")
+        probe = self.binaries(codex="0.140.0", other_codex="0.101.0", agy="1.5.0")
+        clients = discover_installed_models(home=self.tmp)["clients"]
+        cx = clients["codex"]
+        self.assertEqual(cx["version"], "0.140.0")
+        self.assertEqual(cx["cli_version"], "0.140.0")
+        self.assertEqual(cx["cache_client_version"], "0.120.0")
+        self.assertTrue(cx["version_conflict"])
+        self.assertEqual({item["version"] for item in cx["cli_candidates"]}, {"0.101.0", "0.140.0"})
+        self.assertEqual(cx["models"][0]["evidence"], "local_catalog")
+        self.assertFalse(cx["execution_verified"])
+        self.assertNotIn("private-location", json.dumps(clients))
+        self.assertEqual(clients["antigravity"]["version"], "1.5.0")
+        probe.assert_any_call("agy", home=self.tmp)
+
+    def test_standard_cli_outside_path_and_prerelease_only(self):
+        for relative, name in ((".gemini/bin", "agy"), (".local/share/codex-package/bin", "codex")):
+            folder = self.tmp / relative
+            folder.mkdir(parents=True)
+            path = folder / (name + ".exe" if os.name == "nt" else name)
+            path.write_bytes(b"synthetic binary; never executed")
+            path.chmod(0o755)
+
+        def fake_version(name, path, timeout):
+            self.assertTrue(path.is_relative_to(self.tmp))
+            return ("1.5.0" if name == "agy" else "0.199.0-beta.1", "ok")
+
+        with mock.patch.object(client_binary, "_probe", side_effect=fake_version), \
+                mock.patch.object(client_binary, "_system_dirs", return_value=()):
+            clients = discover_installed_models(home=self.tmp)["clients"]
+        self.assertTrue(clients["antigravity"]["cli_selected"])
+        self.assertEqual(clients["antigravity"]["version"], "1.5.0")
+        self.assertTrue(clients["codex"]["installed"])
+        self.assertFalse(clients["codex"]["cli_selected"])
+        self.assertIsNone(clients["codex"]["version"])
+        self.assertEqual(clients["codex"]["cli_status"], "prerelease_only")
+
+    def test_config_only_and_failed_version_are_not_executions(self):
+        self.binaries(codex=None)
+        for name in (".dsh", ".claude", ".codex", ".gemini"):
+            (self.tmp / name).mkdir()
+        (self.tmp / ".codex/models_cache.json").write_text(
+            '{"client_version":"0.111.0", "models":[]}', encoding="utf-8")
+        clients = discover_installed_models(home=self.tmp)["clients"]
+        self.assertIsNone(clients["codex"]["version"])
+        self.assertEqual(clients["codex"]["cli_status"], "unverified")
+        for name in ("dsh", "claude", "antigravity"):
+            with self.subTest(name=name):
+                self.assertFalse(clients[name]["installed"])
+                self.assertTrue(clients[name]["configuration_present"])
+                self.assertFalse(clients[name]["execution_verified"])
+                self.assertFalse(any(s.endswith("_available") for s in clients[name]["signals"]))
+        self.assertNotIn("native_file_sandbox", clients["dsh"]["signals"])
+        self.assertTrue(clients["dsh"]["models"])
+        for model in clients["dsh"]["models"]:
+            self.assertEqual(model["evidence"], "profile_candidate")
+
+    def test_named_root_and_user_directories_are_isolated(self):
+        self.binaries()
+        foreign = self.tmp / "different-user"
+        foreign.mkdir()
+        (foreign / "models_cache.json").write_text('{"models":[{"slug":"foreign"}]}', encoding="utf-8")
+        with patch_environ({"CODEX_HOME": str(foreign)}):
+            report = discover_installed_models(repo_root=self.tmp, home=self.tmp)
+        self.assertNotIn("foreign", json.dumps(report))
+        self.assertEqual(report["clients"]["antigravity"]["models"], [])
+
+    def test_malformed_catalog_and_private_fields(self):
+        self.binaries()
+        cx = self.tmp / ".codex"
+        cx.mkdir()
+        (cx / "models_cache.json").write_text(json.dumps({
+            "client_version": "Bearer PRIVATE_SENTINEL", "models": [
+                {"slug": ["ignore"]}, {"slug": "https://example.invalid/?token=PRIVATE_SENTINEL"},
+                {"slug": "valid", "display_name": "Bearer PRIVATE_SENTINEL",
+                 "context_window": "PRIVATE_SENTINEL", "supported_reasoning_levels": [
+                     {"effort": "Bearer PRIVATE_SENTINEL"}, "max"]},
+            ]}), encoding="utf-8")
+        report = discover_installed_models(home=self.tmp)
+        self.assertNotIn("PRIVATE_SENTINEL", json.dumps(report))
+        model = report["clients"]["codex"]["models"][0]
+        self.assertEqual(model["slug"], "valid")
+        self.assertEqual(model["supported_efforts"], ["max"])
+        self.assertIsNone(report["clients"]["codex"]["cache_client_version"])
+
+    def test_failed_sqlite_probe_never_reopens_for_writing(self):
+        self.binaries()
+        db = self.tmp / ".cc-switch/cc-switch.db"
+        db.parent.mkdir()
+        db.write_bytes(b"synthetic database")
+        with mock.patch.object(sqlite3, "connect", side_effect=sqlite3.OperationalError("read failure")) as probe:
+            clients = discover_installed_models(home=self.tmp)["clients"]
+        probe.assert_called_once()
+        self.assertTrue(probe.call_args.kwargs["uri"])
+        self.assertIn("mode=ro", probe.call_args.args[0])
+        self.assertIn("cc_switch_unreadable", clients["claude"]["issues"])
+        self.assertEqual(db.read_bytes(), b"synthetic database")
+
+    def test_profile_override_respects_disabled_models(self):
+        self.binaries()
+        path = self.tmp / "fleet_profile.json"
+        profile = {
+            "schema_version": 1,
+            "client_catalog_rules": {"dsh": {"builtin_models": [{"slug": "disabled"}]}},
+            "subscription_matrix": {"models": {
+                "disabled": {"agent": "dsh", "enabled": False},
+                "selected": {"agent": "codex", "enabled": True},
+            }},
+        }
+        path.write_text(json.dumps(profile), encoding="utf-8")
+        with patch_environ({"CAE_FLEET_PROFILE": str(path)}):
+            clients = discover_installed_models(home=self.tmp)["clients"]
+        self.assertEqual(clients["dsh"]["models"], [])
+        self.assertEqual([m["slug"] for m in clients["codex"]["models"]], ["selected"])
+        self.assertEqual(clients["codex"]["models"][0]["source"], "subscription_matrix")
 
     def test_discover_empty_fallback_to_fleet_profile(self) -> None:
         """测试在完全无本地缓存的空环境下优雅回退至 fleet_profile.json 基线。"""
@@ -181,15 +332,30 @@ class TestDiscoverInstalledModelsUnit(unittest.TestCase):
         agy_slugs = [m["slug"] for m in clients["antigravity"]["models"]]
         self.assertTrue(any("carbon" in s for s in agy_slugs))
 
+    def test_profile_default_absent_from_cache_stays_a_candidate(self):
+        self.binaries(codex="0.140.0")
+        directory = self.tmp / ".codex"
+        directory.mkdir()
+        (directory / "models_cache.json").write_text(
+            '{"client_version":"0.140.0","models":[{"slug":"previous-cached"}]}', encoding="utf-8")
+        clients = discover_installed_models(repo_root=_REPO_ROOT, home=self.tmp)["clients"]
+        profile = json.loads((_SCRIPTS_DIR.parent / "fleet_profile.json").read_text(encoding="utf-8"))
+        for name, native in profile["native_agent_profiles"].items():
+            with self.subTest(name=name):
+                rows = clients[name]["models"]
+                if "main_model" in native:
+                    candidates = [row for row in rows if row["slug"] == native["main_model"]]
+                else:
+                    candidates = [row for row in rows if native["main_model_family"] in row["slug"]]
+                self.assertTrue(candidates)
+                self.assertTrue(all(row["evidence"] == "profile_candidate" for row in candidates))
+        observed = [row["slug"] for row in clients["codex"]["models"] if row["evidence"] == "local_catalog"]
+        self.assertEqual(observed, ["previous-cached"])
+        self.assertFalse(clients["codex"]["version_conflict"])
 
-class TestCmdDiscoverModels(unittest.TestCase):
+
+class TestCmdDiscoverModels(_IsolatedDiscovery):
     """验证 cmd_discover_models 命令行处理函数与格式化输出。"""
-
-    def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="test_cmd_discover_"))
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_cmd_json_flag(self) -> None:
         """测试 --json 输出标准 JSON 字符串。"""
@@ -214,6 +380,8 @@ class TestCmdDiscoverModels(unittest.TestCase):
         self.assertIn("4-Client Discovery", out)
         self.assertIn("antigravity", out)
         self.assertIn("codex", out)
+        self.assertIn("未调用模型", out)
+        self.assertIn("基线候选", out)
 
     def test_cmd_file_output(self) -> None:
         """测试 --output 参数正确落盘 JSON 文件。"""
@@ -228,8 +396,31 @@ class TestCmdDiscoverModels(unittest.TestCase):
         self.assertEqual(file_data.get("status"), "ok")
 
 
-class TestCliDiscoverModelsSubprocess(unittest.TestCase):
+class TestCliDiscoverModelsSubprocess(_IsolatedDiscovery):
     """验证真实子进程 CLI 调用 cae_harness.py discover-models。"""
+
+    def test_installed_skill_uses_its_own_profile_outside_repository(self):
+        installed = self.tmp / "client/skills/cae-harness"
+        shutil.copytree(_SCRIPTS_DIR, installed / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        profile = {"schema_version": 1, "subscription_matrix": {"models": {
+            "fixture-installed": {"agent": "codex", "enabled": True},
+        }}}
+        (installed / "fleet_profile.json").write_text(json.dumps(profile), encoding="utf-8")
+        project = self.tmp / "project"
+        project.mkdir()
+        (project / "install.py").touch()
+        foreign = project / "template/user-guard/skills/cae-harness/fleet_profile.json"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text(json.dumps(profile).replace("fixture-installed", "fixture-project"), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(installed / "scripts/cae_harness.py"),
+             "discover-models", "--json"],
+            cwd=project, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = json.loads(proc.stdout)["clients"]["codex"]["models"]
+        self.assertEqual([(m["slug"], m["evidence"]) for m in rows],
+                         [("fixture-installed", "profile_candidate")])
 
     def test_cli_discover_models_json(self) -> None:
         cmd = [

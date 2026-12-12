@@ -1947,6 +1947,18 @@ class PaperCompactSchemaDiffConservationAndFleetDualCoreTests(_V51BaseTestCase):
             self.assertEqual(rc_fu, 0, rep_fu)
             self.assertIs(seen_schemas[-1], CONFIG.PAPER_COMPACT_TASK_SCHEMA)
 
+
+
+class TestScientificDelivery(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch_environ(_clean_test_env(self.root), clear=True))
+
+    args = _V51BaseTestCase.args
+    capture = _V51BaseTestCase.capture
+
+    def test_proofs_signs_exponents_and_theorem_premises(self):
+        from _harness import grounding as GROUNDING
         # 3) grounding.py：同行空证明块 \begin{theorem}x\end{theorem}\begin{proof}\end{proof} 零漏检
         empty_proof_ws = self.root / 'empty-proof-ws'
         empty_proof_ws.mkdir()
@@ -2037,6 +2049,7 @@ class PaperCompactSchemaDiffConservationAndFleetDualCoreTests(_V51BaseTestCase):
         ))
         self.assertEqual(rc_allow, 0, rep_allow)
         self.assertFalse(rep_allow['conservation_diff'][0]['theorems_conserved'])
+
 
     def test_theorem_prose_quantifiers_follow_binders_and_order(self):
         repo = self.root / 'quantified-paper'

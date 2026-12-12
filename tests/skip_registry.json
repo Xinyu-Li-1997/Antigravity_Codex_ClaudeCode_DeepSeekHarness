@@ -1,0 +1,611 @@
+[
+  {
+    "category": "environment",
+    "reason": "POSIX Shell 路径转义",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_21_posix_codex_hook_special_path_round_trip"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "POSIX real process group",
+    "tests": [
+      "test_delivery_contracts.InstalledBehavior.test_posix_timeout_preserves_parent"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "Windows PATH 的应用执行别名",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_20_shadowed_windows_python_loader_uses_working_launcher"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "Windows read-only directory attribute",
+    "tests": [
+      "test_install_preservation.InstallPreservationTests.test_readonly_router_directory_and_later_client_uninstall"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "Windows 应用包探测实测",
+    "tests": [
+      "test_claude_and_router_offline.TestActiveClientInstall.test_windows_package_probe_does_not_write_powershell_cache"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "real Lean compiler is unavailable",
+    "tests": [
+      "setUpClass (test_v5_lean_binding_offline.TestLeanBindingRealCompiler)"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "当前卷未启用 NTFS 8.3 短文件名",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_42_windows_8dot3_short_path_codex_hook_upgrade"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "当前文件系统不支持硬链接",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_24_early_link_rejection_leaves_all_install_targets_untouched"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "当前系统没有创建目录链接或联接的权限",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_24_early_link_rejection_leaves_all_install_targets_untouched"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "当前系统没有创建符号链接的权限",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_09_rejects_source_overlap_and_linked_install_files",
+      "test_e2e_integration.TestEndToEndIntegration.test_10_rejects_ancestor_links_into_production_install_targets"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "本机未安装原生 Lean 4，跳过真实内核对抗样本实测",
+    "tests": [
+      "test_axioms_offline.TestCaeAxiomsOffline.test_07b_real_lean_kernel_blocks_six_malicious_bypass_payloads"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "本机未安装原生 Lean 4，跳过真实内核编译与公理白名单实测",
+    "tests": [
+      "test_axioms_offline.TestCaeAxiomsOffline.test_07_real_lean_kernel_and_axioms_when_installed"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "需要 POSIX Bash",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_27_shell_probe_stdout_is_json_and_old_python_does_not_block_fallback"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "需要 Windows PowerShell 5.1",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_34_windows_powershell_entrypoint_codex_dry_run",
+      "test_e2e_integration.TestEndToEndIntegration.test_35_windows_powershell_forwards_native_stderr_and_exit_code"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "需要显式可选 PDFium 与 Pillow 后端",
+    "tests": [
+      "test_coverage_content_regressions.CoverageContentTests.test_optional_rendering_records_original_and_rendered_bytes"
+    ]
+  },
+  {
+    "category": "environment",
+    "reason": "验证 Windows NTFS 8.3 短路径下 Codex 托管钩子升级不重复追加",
+    "tests": [
+      "test_e2e_integration.TestEndToEndIntegration.test_42_windows_8dot3_short_path_codex_hook_upgrade"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "V3.0 hook internals retired in V6.0.0",
+    "tests": [
+      "test_v30_contracts_offline.TestV30ContractsOffline.test_d1_native_orchestration_decoupling_and_headless_hard_deny",
+      "test_v30_contracts_offline.TestV30ContractsOffline.test_d2_advisory_default_manual_compact_goal_protection_and_drain_exceptions",
+      "test_v30_contracts_offline.TestV30ContractsOffline.test_d3_single_entry_uguard_hook_and_stop_filters",
+      "test_v30_contracts_offline.TestV30ContractsOffline.test_d4_d5_agent_spec_parity_client_rules_overlay_clamp_and_codex_permissions",
+      "test_v30_contracts_offline.TestV30ContractsOffline.test_d6_four_client_capability_probe_matrix_dual_track_and_core_sha256",
+      "test_v30_contracts_offline.TestV30ContractsOffline.test_v301_security_hooks_overlay_svg_geometry_and_version_parity"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "V5 Claude hooks replaced by V6 microhooks",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeArchive.test_archive_directory_matches_codex_rule_and_manifest_digest",
+      "test_claude_and_router_offline.TestClaudeArchive.test_bad_json_and_utf8_preserve_verified_archive",
+      "test_claude_and_router_offline.TestClaudeArchive.test_discovery_uses_latest_main_transcript_only",
+      "test_claude_and_router_offline.TestClaudeArchive.test_identity_validation_and_missing_transcript",
+      "test_claude_and_router_offline.TestClaudeArchive.test_missing_or_rewritten_source_preserves_verified_history",
+      "test_claude_and_router_offline.TestClaudeArchive.test_plain_text_blocks_timestamp_and_injected_noise",
+      "test_claude_and_router_offline.TestClaudeArchive.test_question_answers_from_entry_and_result_blocks",
+      "test_claude_and_router_offline.TestClaudeArchive.test_session_start_function_and_cli_return_native_json_and_log",
+      "test_claude_and_router_offline.TestClaudeArchive.test_slash_commands_are_preserved_with_arguments",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_agent_push_and_harness_dispatch_are_blocked",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_cli_postcompact_uses_standard_output_and_unknown_events_skip",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_event_before_boundary_is_merged_and_microcompact_counted",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_handoff_path_escape_code_suffix_and_mixed_shell_not_exempt",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_postcompact_protocol_and_duplicate_boundary_observations",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_readonly_local_git_and_handoff_document_are_exempt",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_user_override_grace_and_quoted_text_do_not_conflict"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "V5 monolithic Claude reply guard tests replaced by test_v60_micro_hooks_offline.py",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeReplyGuard.test_cli_uses_transcript_reply_and_active_stop_never_blocks",
+      "test_claude_and_router_offline.TestClaudeReplyGuard.test_new_user_turn_resets_single_block_budget",
+      "test_claude_and_router_offline.TestClaudeReplyGuard.test_stop_hook_active_and_invalid_session_do_no_state_work",
+      "test_claude_and_router_offline.TestClaudeReplyGuard.test_three_homogeneous_wait_replies_block_once_without_transcript",
+      "test_claude_and_router_offline.TestClaudeReplyGuard.test_transcript_message_idempotency_and_tool_result_filtering"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "V5 monolithic Claude status guard tests replaced by test_v60_micro_hooks_offline.py",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_cli_native_ask_deny_and_allowed_json",
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_inline_python_ast_worktree_and_installer_external_writes",
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_source_files_and_own_runtime_logs_do_not_poll_block"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "_HARNESS_PKG_NAME retired in V6.0.0",
+    "tests": [
+      "test_codex_selflock_guard_offline.CodexSelfLockFixesTest.test_drivers_codex_package_and_clean_room_boundary_notice"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "_harness & V3.1 monolithic hooks retired in V6.0.0",
+    "tests": [
+      "test_v31_arch_hardening_offline.TestV31ArchInvariantsOffline.test_arch_four_client_sync_with_uguard_core_and_zero_drift_audit",
+      "test_v31_arch_hardening_offline.TestV31ArchInvariantsOffline.test_arch_hook_layer_zero_reverse_imports",
+      "test_v31_arch_hardening_offline.TestV31ArchInvariantsOffline.test_arch_hooks_json_cleanup_and_codex_hooks_json_bytes_match_head",
+      "test_v31_arch_hardening_offline.TestV31ArchiveRecoveryB9Offline.test_b9_2_codex_and_claude_interrupted_two_step_publish_recovers_and_missing_record_blocks",
+      "test_v31_arch_hardening_offline.TestV31ArchiveRecoveryB9Offline.test_b9_3_claude_explicit_cross_session_transcript_blocked_from_archive_and_inline",
+      "test_v31_arch_hardening_offline.TestV31ArchiveRecoveryB9Offline.test_b9_4_agy_1200_turn_reconstruction_no_recursion_error_unclosed_fence_and_forged_header_guard",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r1_1_indented_list_after_r11_and_custom_tools_heading_preservation",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r1_2_unfolded_symlink_dotdot_ancestor_rejected",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r1_4_hook_safety_undeclared_events_clamped_and_low_base_not_raised",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r1_5_registry_written_before_policy_and_referenced_retired_claude_script_preserved",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r1_7_build_install_plan_rejects_stale_hardlink_in_skill_dir",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r2_1_uguard_hook_omitted_event_pretooluse_timeout_flushes_valid_deny_json",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r2_3_path_dotdot_name_preserves_dotdot_and_blocks_escape",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r2_7_git_c_core_pager_less_blocked_and_clause_env_no_leak_across_semicolon",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r3_2_partial_tail_exits_fast_path_for_slow_reconcile",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r3_3_claude_b8_interleaved_normal_lines_forward_reverse_and_no_id_manual_post_compact",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r3_5_transcript_tail_cache_invalidates_on_file_growth_in_same_stop",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r3_6_logging_oserror_does_not_swallow_block_or_skip_subsequent_hard_gates",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_stop_hard_decision_preserved_on_secondary_timeout_and_agy_parse_error_logged",
+      "test_v31_arch_hardening_offline.TestV31CodexR4RecoveryHardeningOffline.test_r4_1_segment_b_read_failure_blocks_incomplete_sources_publication",
+      "test_v31_arch_hardening_offline.TestV31CodexR4RecoveryHardeningOffline.test_r4_2_codex_v1_to_v2_intent_roll_forward_and_claude_partial_line_no_prefix_pollution",
+      "test_v31_arch_hardening_offline.TestV31CodexR4RecoveryHardeningOffline.test_r4_4_single_record_conflicting_session_id_aliases_rejected",
+      "test_v31_arch_hardening_offline.TestV31CodexR4RecoveryHardeningOffline.test_r4_5_agy_cross_session_blocks_injection_and_assistant_archive_and_tail_window_preserves_lf_first_line",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_agy_capability_probe_uses_hooks_md_and_manifest_validation",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_ccswitch_schema31_baseline_and_schema32_alert",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_codex_isolated_hooks_state_remap_and_windows_unelevated_sandbox",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r5_1_overlay_unlinks_stale_symlink_before_copy_no_escape_write",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r5_3_repo_top_unified_lock_and_allowed_paths_blocks_unauthorized_ancestor_file",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r5_6_cleanup_staged_refs_preserves_preexisting_files_and_native_readonly_ref_citation_zero_missing",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r5_7_fleet_state_ignores_unlisted_sibling_uguard_core",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r6_7_r6_8_grounding_capacity_semantics_and_responsive_svg_no_value_error",
+      "test_v31_arch_hardening_offline.TestV31FleetStateAndGroundingB13Offline.test_b13_1_fleet_state_core_sha256_case_order_invariant_and_covers_new_modules",
+      "test_v31_arch_hardening_offline.TestV31FleetStateAndGroundingB13Offline.test_b13_2_grounding_blocks_fake_128_mib_threshold_and_allows_8_mib",
+      "test_v31_arch_hardening_offline.TestV31HandoffStopB6B8Offline.test_b6_native_codex_and_claude_advisory_pre_tool_fast_path_zero_lock_scan_write",
+      "test_v31_arch_hardening_offline.TestV31HandoffStopB6B8Offline.test_b8_claude_compaction_three_arrival_orders_count_once_and_second_counts_two",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b10_1_real_git_worktree_atomic_commit_discard_on_failure_and_conflict_block",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b10_2_readonly_os_enforced_drift_exemption_batch_owned_claims_and_gate_post_verify_snapshot",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b11_1_agy_timeout_salvages_completed_terminal_receipt",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b11_2_thinking_only_empty_output_single_compact_wrapup_never_loops",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b12_2_ref_files_cross_workspace_staging_auto_cleanup_and_validation",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b12_3_followup_restores_audit_schema_and_file_line_ranges",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b12_4_citation_audit_reverses_redacted_staging_prefix_zero_false_gaps",
+      "test_v31_arch_hardening_offline.TestV31PreToolGuardsB3B5Offline.test_b5_uguard_hook_pre_tool_use_timeout_flushes_valid_deny_json",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_c1_parent_dir_poisoned_uguard_core_not_loaded_by_four_loaders",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_c2_sys_path_zero_forged_harness_package_cannot_hijack_cae_harness",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_c3_uguard_fallback_preserves_reject_hardlink_nested_safety_clamp_and_thread_safe_init",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_c4_event_wall_timeout_clamp_host_cap_and_single_json_timeout",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_h10_claude_over_128k_midstream_cross_session_and_symlink_rejected",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_h3_boundary_lease_rejects_missing_tool_monotonic_fail_and_matches_agy_alias",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_h5_stderr_unittest_failure_triggers_test_suite_hard_block",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_h6_save_repeat_state_oserror_does_not_leak_phantom_blocked_signature",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_h7_claude_compaction_four_boundary_cases",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_h9_codex_and_claude_pub_intent_two_crash_roll_forward_unlock",
+      "test_v31_arch_hardening_offline.TestV31RedTeamHarnessW4W10Offline.test_w10_staged_workspace_prefix_rewrite_handles_spaces_chinese_and_unc_wsl_paths",
+      "test_v31_arch_hardening_offline.TestV31RedTeamHarnessW4W10Offline.test_w4_shared_dir_claims_require_same_hash_no_unstarted_masking_and_mixed_wave_worktree_claims"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "_harness modules retired in V6.0.0",
+    "tests": [
+      "test_v51_resilient_orchestration_offline.BatchUpstreamPrecisionAndRetryFailedTests.test_batch_upstream_union_and_retry_failed_anti_drift_closed_loop",
+      "test_v51_resilient_orchestration_offline.HooksFirstSecondAnchorsAndTeamworkSwarmSynergyTests.test_first_second_idempotent_project_anchors_across_antigravity_codex_and_claude",
+      "test_v51_resilient_orchestration_offline.HooksFirstSecondAnchorsAndTeamworkSwarmSynergyTests.test_teamwork_protected_binding_anchor_inheritance_cwd_lease_and_swarm_handoff",
+      "test_v51_resilient_orchestration_offline.PaperCompactSchemaDiffConservationAndFleetDualCoreTests.test_paper_compact_schema_maxlength_followup_inheritance_and_tex_conservation_gate",
+      "test_v51_resilient_orchestration_offline.PlaneAndCleanRoomFailClosedTests.test_clean_room_ephemeral_audit_id_dsh_staging_and_receipt_reuse_hygiene",
+      "test_v51_resilient_orchestration_offline.PlaneAndCleanRoomFailClosedTests.test_clean_room_fail_closed_matrix_and_plane_worktree_validation",
+      "test_v51_resilient_orchestration_offline.ResilientTriadAndCleanRoomWrapupTests.test_clean_room_driver_isolation_intra_call_wrapup_and_readonly_parent_cache_unlock",
+      "test_v51_resilient_orchestration_offline.ResilientTriadAndCleanRoomWrapupTests.test_codex_clean_room_successor_uses_verified_reads_after_wrapup_timeout",
+      "test_v51_resilient_orchestration_offline.SameClientHeadlessAgyAndDriverFlagsTests.test_same_client_headless_agy_blocked_by_default_and_plan_mode_flags",
+      "test_v51_resilient_orchestration_offline.SubmoduleMirrorSmokePreflightAndNativeWorkflowTests.test_git_submodule_uninitialized_write_scope_mirror_and_zero_token_smoke",
+      "test_v51_resilient_orchestration_offline.WatchdogDecouplingPortabilityAndReadBudgetTests.test_verify_watchdog_decoupled_wall_timeout_enforced_portability_and_read_budget"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "_harness retired in V6.0.0",
+    "tests": [
+      "test_v32_hardening_offline.TestInteropSupervisorCompletion.test_invalid_job_identity_cannot_select_a_pid_for_cleanup",
+      "test_v32_hardening_offline.TestV32Batch1HarnessHardeningOffline.test_b1_1_explicit_output_written_before_heavy_completion_and_failure_blocks_notification",
+      "test_v32_hardening_offline.TestV32Batch1HarnessHardeningOffline.test_b1_2_partial_streams_bounded_export_preserves_full_raw_and_writable_no_soft_wrapup",
+      "test_v32_hardening_offline.TestV32Batch1HarnessHardeningOffline.test_b1_3_timeout_salvage_bare_single_line_json_and_terminal_error_precedence",
+      "test_v32_hardening_offline.TestV32Batch1HarnessHardeningOffline.test_b1_4_blocked_early_stop_ticket_recheck_and_batch_multi_round_hardening",
+      "test_v32_hardening_offline.TestV32Batch1HarnessHardeningOffline.test_b1_5_worktree_rollback_failed_preserves_unverified_host_state_and_reconcile_unknown",
+      "test_v32_hardening_offline.TestV32Batch1HarnessHardeningOffline.test_b1_7b_citation_audit_excludes_tortoise_shell_brackets",
+      "test_v32_hardening_offline.TestV32Batch1HookTokenTruthOffline.test_b1_7a_multi_stream_swap_and_wrong_stream_token_blocked_while_valid_formats_pass",
+      "test_v32_hardening_offline.TestV32Batch1HookTokenTruthOffline.test_b1_7a_summary_token_mismatch_and_decoy_numbers_blocked",
+      "test_v32_hardening_offline.TestV32Batch1HookTokenTruthOffline.test_b4_verified_block_is_an_unsuccessful_delivery_in_stop_bill",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_2_normalize_four_clients_soft_denying_and_redaction",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_3_run_observer_dual_timestamps_throttle_and_nonblocking_drop",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_5_offline_cli_status_trace_pagination_and_wait_never_kills",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_7_handoff_gate_and_status_guard_anti_spin_polling_across_clients",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_observation_guard_commits_only_allowed_compound_queries",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_observation_recovers_receipt_or_reports_stale_without_asserting_death",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_trace_compaction_enforces_byte_cap_for_all_fields",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_trace_rejects_same_inode_shared_with_another_path",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_active_agy_session_is_rejected_at_engine_entry",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_agy_resumed_usage_is_bounded_by_new_user_input",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_batch_same_session_and_needed_cold_fallback",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_dsh_add_dir_and_exact_persisted_session_required",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_explicit_files_and_discovery_paths_stay_outside_write_scope",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_round_policy_requires_completed_verification_scope_and_unchanged_profile",
+      "test_v32_hardening_offline.TestV32Batch4BlockedOffline.test_blocked_gate_batch_and_task_receipts",
+      "test_v32_hardening_offline.TestV32Batch4BlockedOffline.test_missing_input_requires_original_absence_and_scope_check_has_priority",
+      "test_v32_hardening_offline.TestV32Batch4BlockedOffline.test_mixed_batch_keeps_blocked_rows_unsuccessful",
+      "test_v32_hardening_offline.TestV32Batch4BlockedOffline.test_protocol_preserves_old_success_and_rejects_invalid_claims",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_absent_and_malformed_policy_have_distinct_outcomes",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_cli_inspection_and_sync_never_write_the_policy",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_fixed_path_and_os_authority",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_hook_protects_policy_parent_and_enforces_readonly",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_persisted_ticket_and_quota_fallback_cannot_override_policy",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_verified_gate_preserves_host_when_policy_changes_before_commit",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_writeback_rechecks_after_acquiring_repository_lock",
+      "test_v32_hardening_offline.TestV330FullHardening.test_08_r2_axioms_evidence_lean_replay_and_hold_lineage",
+      "test_v32_hardening_offline.TestV330FullHardening.test_v330_2_shell_lex_heredoc_ansi_c_git_and_external_write_guards",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_batch_gate_saves_edits_on_worker_and_verifier_timeout",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_batch_skips_keep_models_in_receipt_reconciliation_and_stop_record",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_plan_preflights_protected_test_files_for_cli_and_spec",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_writer_groups_large_burst_by_stream_and_preserves_event_order",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_commit_refuses_unreadable_changes_even_when_allowed_paths_omit_them",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_multi_round_salvage_preserves_round2_readable_edits_and_audit_gate_receipts",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_regular_file_denial_uses_same_fingerprint_in_both_snapshot_paths",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_unreadable_host_fingerprint_after_apply_preserves_rollback",
+      "test_v402_hardening_offline.TestPartialHeavyBillOffline.test_batch_success_claims_blocked_even_after_failure_disclosure",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_gate_and_batch_round2_verifier_backed_out_of_scope_blockage",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_implicit_wave_barrier_checks_paths_and_globs",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_plan_preserves_explicit_dependencies_and_batch_checks_approved_spec",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_tool_read_budget_counts_empty_files_and_handles_exact_chunk_boundary"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "_harness.dispatch retired in V6.0.0",
+    "tests": [
+      "test_v50_gates_and_harness_offline.GroundingPaperAndHarnessV50Tests.test_gate2_cba_classification_round2_cleanup_dirty_block_and_unconditional_salvage",
+      "test_v50_gates_and_harness_offline.GroundingPaperAndHarnessV50Tests.test_grounding_auto_per_file_paper_mode_binary_dat_and_svg_curve"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "_harness.engines retired in V6.0.0",
+    "tests": [
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_boundary_log_uses_dispatched_log_directory",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_filesystem_root_constant_is_not_a_policy_touch",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_powershell_scoped_cleanup_allows_validated_children_only"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "router.py and --with-cc-router retired in V6.0.0",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_audit_cli_posix_real_orphan_child_killed_and_tempdir_removed",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_audit_codex_hook_trust_and_agy_retiring_models",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_audit_reads_carbon_catalog_and_reports_unreadable_configs_without_writes",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_audit_reports_missing_and_invalid_handoff_policy_on_both_clients",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_ccswitch_skills_retirement_purge_and_audit_alignment_edges",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_claude_session_start_recovers_recent_agent_returns_and_sidechain_log_paths",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_claude_upgrade_migrates_hooks_preserves_user_assets_and_is_idempotent",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_codex_all_hook_scripts_run_and_off_removes_gate",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_fleet_evolve_four_peer_sync_glob_guard_and_card_name_redaction",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_handoff_policy_persists_and_model_defaults_are_explicit",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_legacy_custom_rules_migrate_and_audit_detects_missing_standard_section",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_planning_and_probe_preserve_legacy_contracts",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_sandbox_prompt_guard_and_model_hook_opt_outs",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_status_guard_installer_flags_and_claude_subagent_skips",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_subscription_candidates_separate_profile_enablement_and_availability",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_third_party_wrapper_hook_preserved_and_single_client_audit_aligned",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_unverified_body_preserved_and_compaction_override_edges",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_upgrade_audit_reports_drift_models_prompts_and_converges_after_sync"
+    ]
+  },
+  {
+    "category": "migration",
+    "reason": "router.py retired in V6.0.0",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeRouter.test_bad_model_length_missing_key_and_stream_failure",
+      "test_claude_and_router_offline.TestClaudeRouter.test_default_config_path_and_loading_are_isolated",
+      "test_claude_and_router_offline.TestClaudeRouter.test_fake_ip_dns_and_port_probe_never_contact_external_network",
+      "test_claude_and_router_offline.TestClaudeRouter.test_force_effort_preserves_low_tiers_and_defaults_to_max",
+      "test_claude_and_router_offline.TestClaudeRouter.test_post_slot_released_once_on_body_and_forward_paths",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_audit_upgrade_preserves_dsh_hook_protocol_and_cross_side_status",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_fleet_state_json_nesting_depth_precheck_across_loaders",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_probe_windows_wsl_uses_errors_replace_for_stderr",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r2_f1_codex_hook_cross_interpreter_legacy_flags_and_policy_migration",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r2_f2_fleet_state_symlinks_corrupt_json_git_scrub_and_reload_clear_guards",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r2_f4_ccswitch_admin_symlink_guards_minimal_columns_and_locked_db_hint",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r2_f5_f6_wsl_scripts_and_entrypoints_python_probing",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r2_f7_install_prefix_freethreaded_stale_mirror_zotero_and_env_scrub",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r2_fleet_state_propose_reload_lock_arg_guards_and_dynamic_ttl",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r3_audit_upgrade_agy_hook_prefix_and_four_client_stale_mirror_files",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r4_ccswitch_admin_symlink_guard_live_state_corrupt_cards_and_cli_json_error",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r5_claude_third_party_skill_symlink_preserved_and_handoff_off_leaves_no_empty_events",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r7_wsl_ccswitch_scripts_syntax_and_sandboxed_update_behaviors",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r8_install_ps1_encoding_console_guard_and_unauthorized_catch",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_v1160_adaptive_per_agent_and_model_meta_policy",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_v1160_approved_holistic_policy_and_runtime_handoff_override",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_v1160_hooks_lib_shared_modules_synced_and_audited",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_v1160_postcompact_model_persistence_and_installed_profile_resolution",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_v212_codex_package_discovery_isolation_schema29_and_sync_notice",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_windows_ccswitch_desktop_binary_detected_without_cli_spawn",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_wsl_linux_antigravity_desktop_probe_and_asar_version_audit"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "V5 Claude hooks replaced by V6 microhooks",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeArchive.test_bom_unicode_separator_and_nonobject_corruption",
+      "test_claude_and_router_offline.TestClaudeArchive.test_context_budget_keeps_initial_and_recent_instructions",
+      "test_claude_and_router_offline.TestClaudeArchive.test_loader_bad_stdin_exits_two_and_runtime_error_degrades",
+      "test_claude_and_router_offline.TestClaudeArchive.test_queued_human_input_deduplicates_only_consumed_copy",
+      "test_claude_and_router_offline.TestClaudeArchive.test_sidechain_meta_tool_output_and_local_echo_are_filtered",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_advisory_never_denies_and_off_has_no_side_effects",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_enforce_drain_freeze_and_mutating_tool_budget",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_stop_requests_correction_once_and_never_loops",
+      "test_claude_and_router_offline.TestClaudeHandoff.test_valid_reply_freezes_and_tool_delivery_is_idempotent"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "V5 monolithic Claude reply guard tests replaced by test_v60_micro_hooks_offline.py",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeReplyGuard.test_changing_steps_residuals_and_task_subjects_are_allowed",
+      "test_claude_and_router_offline.TestClaudeReplyGuard.test_long_replies_and_questions_are_allowed",
+      "test_claude_and_router_offline.TestClaudeReplyGuard.test_tail_scan_crosses_large_turn_and_ignores_meta_sidechain"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "V5 monolithic Claude status guard tests replaced by test_v60_micro_hooks_offline.py",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_bash_tail_and_powershell_log_queries_track_changes",
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_external_mutation_asks_interactively_and_denies_all_headless_depths",
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_grep_queries_include_all_parameters_and_directory_evidence",
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_only_claude_runtime_directories_are_exempt",
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_project_writes_edits_notebook_and_commands_are_allowed",
+      "test_claude_and_router_offline.TestClaudeStatusGuard.test_read_same_log_denied_but_pagination_and_appends_allowed"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "_harness & V3.1 monolithic hooks retired in V6.0.0",
+    "tests": [
+      "test_v31_arch_hardening_offline.TestV31ArchInvariantsOffline.test_arch_cae_harness_no_exec_compile_eval_and_submodules_independently_importable",
+      "test_v31_arch_hardening_offline.TestV31ArchiveRecoveryB9Offline.test_b9_1_agy_inode_swap_unfreezes_and_pending_archive_decoupled_from_injection_cursor",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r2_2_ast_starred_expansion_budget_intercepted_before_allocation",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r2_4_over_8mib_lf_line_skipped_without_hang_or_json_loads",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r2_6_multi_dir_same_basename_without_call_id_no_cross_dir_lease",
+      "test_v31_arch_hardening_offline.TestV31CodexR1R3HardeningOffline.test_r3_4_generic_empty_dict_content_falls_through_to_tool_result_stdout_failed",
+      "test_v31_arch_hardening_offline.TestV31CodexR4RecoveryHardeningOffline.test_r4_3_existing_md_transient_oserror_never_overwritten_as_first_write",
+      "test_v31_arch_hardening_offline.TestV31CodexR4RecoveryHardeningOffline.test_r4_6_file_truncation_no_infinite_loop_and_inode_swap_resets_retry_count",
+      "test_v31_arch_hardening_offline.TestV31CodexR4RecoveryHardeningOffline.test_r4_7_closed_fence_example_header_does_not_swallow_real_turns",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r5_2_commit_dir_to_file_dedup_and_four_phase_rollback_on_failure",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r5_5_completed_output_returns_none_immediately_on_terminal_error_result",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r6_1_standalone_cmd_gate_verify_out_of_scope_write_is_scope_violation",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r6_3_r6_4_uncommitted_worktree_zero_host_changes_and_reconcile_reports_failed",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r6_5_stream_explicit_empty_ref_files_not_overwritten_by_global_refs",
+      "test_v31_arch_hardening_offline.TestV31CodexR5R6HarnessHardeningOffline.test_r6_6_followup_line_range_ticket_binding_reconcile_obligations_and_missing_staged_scope",
+      "test_v31_arch_hardening_offline.TestV31HandoffStopB6B8Offline.test_b7_stop_none_content_list_stdout_and_isolated_soft_evidence_gate_error",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b12_1_batch_all_failed_delivery_outcome_and_reconcile_consumption",
+      "test_v31_arch_hardening_offline.TestV31HarnessB10B12Offline.test_b12_5_harness_invoke_leaves_zero_temp_cae_harness_leaks",
+      "test_v31_arch_hardening_offline.TestV31PreToolGuardsB3B5Offline.test_b3_ast_dict_copy_and_dag_merge_hit_budget_limit_without_memory_error",
+      "test_v31_arch_hardening_offline.TestV31PreToolGuardsB3B5Offline.test_b4_chunked_lf_scan_over_600kib_partial_tail_scan_cap_and_concurrent_pending_queue",
+      "test_v31_arch_hardening_offline.TestV31PreToolGuardsB3B5Offline.test_b5_noninteractive_tty_false_allows_bare_git_log_while_interactive_denies",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_c5_facade_wraps_patch_invokes_target_exactly_once",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_h11_agy_archive_unclosed_last_fence_appendix_quoted_header_and_forged_headers",
+      "test_v31_arch_hardening_offline.TestV31RedTeamCoreAndHooksOffline.test_h8_agy_inode_swap_zero_byte_partial_line_and_same_inode_retry",
+      "test_v31_arch_hardening_offline.TestV31RedTeamHarnessW4W10Offline.test_w5_batch_gate_non_final_round_verify_violation_caught_and_build_artifacts_allowed",
+      "test_v31_arch_hardening_offline.TestV31RedTeamHarnessW4W10Offline.test_w6_os_readonly_enforced_rejects_full_mode_and_cmd_task_still_scans_host_repo",
+      "test_v31_arch_hardening_offline.TestV31RedTeamHarnessW4W10Offline.test_w7_writable_thinking_only_never_runs_readonly_wrapup_and_completed_output_rejects_turn_failed"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "_harness modules retired in V6.0.0",
+    "tests": [
+      "test_v51_resilient_orchestration_offline.AutoMicroShardingCheckpointAndHeterogeneousBoostTests.test_auto_micro_sharding_per_shard_sha256_checkpoint_and_heterogeneous_boost_ast",
+      "test_v51_resilient_orchestration_offline.ResilientTriadAndCleanRoomWrapupTests.test_realtime_board_and_fresh_successor_relay_for_claude_and_dsh",
+      "test_v51_resilient_orchestration_offline.ResilientTriadAndCleanRoomWrapupTests.test_sliding_progress_lease_separation_and_stall_watchdog",
+      "test_v51_resilient_orchestration_offline.SubmoduleMirrorSmokePreflightAndNativeWorkflowTests.test_fault_tolerant_native_workflow_exception_isolation_and_sha256_checkpoint_resume",
+      "test_workflow_contract_regressions.WorkflowContracts.test_exported_external_review_uses_production_schema_and_keeps_source",
+      "test_workflow_contract_regressions.WorkflowContracts.test_reference_and_read_source_freshness_for_checkpoint_and_retry",
+      "test_workflow_contract_regressions.WorkflowContracts.test_summary_is_not_used_as_read_plan_denominator"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "_harness retired in V6.0.0",
+    "tests": [
+      "test_v32_hardening_offline.TestInteropSupervisorCompletion.test_early_wrapper_exit_requires_native_completion_and_reaps_its_job",
+      "test_v32_hardening_offline.TestV32Batch1HarnessHardeningOffline.test_b1_6_reconcile_single_gate_count_and_cross_stream_test_obligation_binding",
+      "test_v32_hardening_offline.TestV32Batch1HarnessHardeningOffline.test_b1_7c_plan_explicit_bytes_and_tokens_respect_file_line_ranges",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_1_observability_submodule_independently_importable_and_facade_exports",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_4_run_process_progress_watchdog_vs_hard_ceiling",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_6_end_to_end_batch_live_trace_and_plan_writable_granularity_warning",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_batch_preflight_error_closes_allocated_run",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_live_flushes_progress_after_quiet_interval",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_live_retries_without_waiting_for_another_event",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_progress_decodes_protocol_fields_before_diagnostic_text",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_slow_close_keeps_terminal_publication_on_writer",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_terminal_snapshot_follows_trace_drain",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_trace_append_failure_keeps_live_and_later_events",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_trace_cursor_keeps_partial_record_when_file_grows",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_verification_watchdog_ignores_retry_output",
+      "test_v32_hardening_offline.TestV32Batch2ObservabilityOffline.test_b2_watchdog_without_observer_has_the_same_progress_rule",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_claude_summary_and_dsh_step_reports_are_not_double_counted",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_gate_same_archive_two_warm_rounds_and_token_deltas",
+      "test_v32_hardening_offline.TestV32Batch3GateContinuationOffline.test_resumed_meter_reset_is_unknown_and_identity_mismatch_stops",
+      "test_v32_hardening_offline.TestV32Batch4BlockedOffline.test_contract_is_bound_to_real_requirements_and_verified_state",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_effective_permissions_for_all_backends_and_channels",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_gate_cap_and_change_between_worker_and_verifier",
+      "test_v32_hardening_offline.TestV32Batch5HumanLocksOffline.test_notify_once_sync_explicit_and_generation_change",
+      "test_v32_hardening_offline.TestV330FullHardening.test_06_r2_shell_lex_hooks_and_router_adversarial",
+      "test_v32_hardening_offline.TestV330FullHardening.test_07_r2_observability_worktree_and_surrogate_helpers",
+      "test_v32_hardening_offline.TestV330FullHardening.test_v330_1_surrogates_and_repeat_state_self_heal",
+      "test_v32_hardening_offline.TestV330FullHardening.test_v330_3_router_patch_count_tokens_1m_strip_and_adaptive_window",
+      "test_v32_hardening_offline.TestV330FullHardening.test_v330_4_observability_pid_signal_rc_and_worktree_readonly_dir_rollback",
+      "test_v32_hardening_offline.TestV330FullHardening.test_v330_5_axioms_char_lit_vacuous_nonempty_hold_resolve_and_crlf_tree",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_batch_gate_stops_on_same_failure_and_retains_patch",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_citation_does_not_treat_dash_suffixes_as_filenames",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_gate_continues_when_worker_or_failure_changes",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_gate_skips_patch_for_committed_unchanged_or_out_of_scope_runs",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_open_failure_in_batched_drain_drops_only_failed_event_and_retries_rest",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_salvage_falls_back_to_host_snapshot_when_scope_exceeds_precapture_cap",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_salvage_keeps_legacy_source_bytes_from_verified_scope",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_salvage_rejects_linked_directory_without_replacing_gate_failure",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_single_failed_gate_rescues_applicable_utf8_diff_against_dirty_baseline",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_single_gate_stops_after_two_identical_executed_failures",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_temporary_artifacts_are_skipped_but_external_refs_and_wsl_remain",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_trace_merges_bad_parsed_cmd_with_shell_reads_and_keeps_real_files",
+      "test_v402_hardening_offline.HarnessCoreOfflineTests.test_writer_rolls_back_short_batch_write_and_counts_all_dropped_events",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_commit_reports_denial_found_after_a_metadata_only_snapshot",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_gate_repair_window_alignment_and_headless_depends_on_native_rejected",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_hardlinked_receipt_is_not_exempt",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_metadata_and_non_permission_read_failures_remain_unverified",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_new_receipt_is_exempt_from_scope_but_not_strict_zero_change_check",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_only_new_matching_receipts_are_exempt_in_readonly_scope",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_receipt_replacing_the_snapshotted_content_is_not_exempt",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_receipt_size_limit_is_inclusive",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_salvage_rescues_readable_in_scope_patch_and_rejects_unreadable_out_of_scope",
+      "test_v402_hardening_offline.SnapshotOutputOfflineTests.test_unreadable_changes_keep_scope_results_and_readable_changes",
+      "test_v402_hardening_offline.TestPartialHeavyBillOffline.test_local_success_allowed_for_disclosed_partial_batch",
+      "test_v402_hardening_offline.TestPartialHeavyBillOffline.test_local_success_does_not_replace_failure_disclosure",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_dispatch_commands_exempt_only_output_and_its_atomic_temp",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_explicit_dependencies_use_prior_outcomes_across_roots",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_gate_and_batch_stop_on_identical_failure_despite_verify_build_artifacts",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_gate_does_not_stop_when_exit_code_or_tail_changes",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_implicit_wave_barrier_treats_dot_and_empty_write_scope_as_whole_root",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_output_outside_target_does_not_exempt_same_named_target_file",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_plan_and_batch_reject_invalid_wave_dependencies",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_plan_and_read_plan_surface_paging_budget_and_tunables",
+      "test_v402_hardening_offline.TestWaveAndBudgetOffline.test_tool_read_budget_measures_only_spill_and_caps_shard_size",
+      "test_v402_hardening_offline.TestWindowsManagedTempDirAclOffline.test_user_profile_parent_uses_inheritable_mkdir_on_windows_and_0o700_outside"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "_harness.dispatch retired in V6.0.0",
+    "tests": [
+      "test_v50_gates_and_harness_offline.GroundingPaperAndHarnessV50Tests.test_planner_counts_new_files_toolchains_pkg_test_and_agy_non_resumable_risk"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "_harness.engines retired in V6.0.0",
+    "tests": [
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_bounded_inline_project_harness_allows_dynamic_subprocess_only",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_git_queries_parse_all_options_and_positionals",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_git_root_ancestor_allows_redirect_from_subdirectory",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_latex_unit_strings_are_not_reported_as_unc",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_network_working_directory_rejected_before_context_resolution",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_only_nearest_checkout_is_inferred_and_native_roots_are_retained",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_patch_command_reports_outside_move_source",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_printing_drive_root_and_absolute_syntax_checker",
+      "test_workspace_boundary_regressions.WorkspaceBoundaryRegressions.test_snapshot_sync_staging_excludes_only_top_level_directories"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "router retired in V6.0.0",
+    "tests": [
+      "test_install_preservation.InstallPreservationTests.test_readonly_router_directory_and_later_client_uninstall"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "router.py and --with-cc-router retired in V6.0.0",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_audit_redacts_credentials_and_probes_router_only_when_selected",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_custom_rule_collision_markdown_variants_and_rules_equal",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_direct_card_selected_never_triggers_false_router_start_action",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_duplicate_cards_verify_alignment_and_loopback_http_router_relay",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_initial_router_port_uses_profile_and_preserves_existing_config",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_router_chmod_failure_preserves_synced_scripts",
+      "test_claude_and_router_offline.TestClaudeInstallerAndUpgradeAudit.test_runtime_redaction_hardening_router_case_fold_and_corrupt_settings"
+    ]
+  },
+  {
+    "category": "retired",
+    "reason": "router.py retired in V6.0.0",
+    "tests": [
+      "test_claude_and_router_offline.TestClaudeRouter.test_busy_router_rejects_before_any_body_read",
+      "test_claude_and_router_offline.TestClaudeRouter.test_card_key_readonly_uri_sixty_second_cache_and_expiry",
+      "test_claude_and_router_offline.TestClaudeRouter.test_card_key_rejects_placeholders_invalid_json_and_missing_cards",
+      "test_claude_and_router_offline.TestClaudeRouter.test_chunked_request_401_cache_invalidation_and_ascii_error_reason",
+      "test_claude_and_router_offline.TestClaudeRouter.test_deepseek_prefix_strips_context_suffix_and_forces_max",
+      "test_claude_and_router_offline.TestClaudeRouter.test_disabled_proxy_requires_loopback_fake_ip_and_live_port",
+      "test_claude_and_router_offline.TestClaudeRouter.test_end_to_end_headers_remove_connection_nominated_fields",
+      "test_claude_and_router_offline.TestClaudeRouter.test_health_endpoint_uses_no_upstream",
+      "test_claude_and_router_offline.TestClaudeRouter.test_invalid_proxy_endpoints_and_cached_errors",
+      "test_claude_and_router_offline.TestClaudeRouter.test_kimi_default_route_maps_effort_replaces_auth_and_relays_chunks",
+      "test_claude_and_router_offline.TestClaudeRouter.test_platform_router_port_comes_from_profile",
+      "test_claude_and_router_offline.TestClaudeRouter.test_proxy_bypass_local_wildcards_and_ipv6",
+      "test_claude_and_router_offline.TestClaudeRouter.test_proxy_registry_lookup_and_five_second_cache",
+      "test_claude_and_router_offline.TestClaudeRouter.test_proxy_tunnel_and_lookup_failure_direct_fallback",
+      "test_claude_and_router_offline.TestClaudeRouter.test_windows_manual_proxy_scheme_selection_and_pac",
+      "test_claude_and_router_offline.TestFleetStateWP3A.test_v1152_loopback_health_proxy_bypass_and_router_ctype_log_scrub",
+      "test_claude_and_router_offline.TestFleetStateWP3A.test_v1152_router_combines_repeated_beta_headers_case_insensitively",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_lifecycle_router_install_scrubbers_handoff_flags_and_fleet_state_side_guard",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r1_router_truncated_body_400_and_deep_json_recursion_guard",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r2_f3_router_http_smuggling_chunked_uri_incomplete_read_config_and_bind",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_r6_router_powershell_safe_cwd_case_insensitive_effort_and_nat_loopback_fallback",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_v1160_card_detail_file_folding_and_dsh_meta_trigger",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_v1171_fleet_pass2_clear_router_loopback_ssrf_ccswitch_and_installer_fixes",
+      "test_claude_and_router_offline.TestShard3RouterInstallerFixes.test_v1187_router_remote_https_enforcement_and_error_log_redaction",
+      "test_claude_and_router_offline.TestWave2RouterAndCCSwitchHardening.test_router_host_validation_supports_loopback_subnet_and_rejects_malformed",
+      "test_claude_and_router_offline.TestWave2RouterAndCCSwitchHardening.test_router_overlays_local_profile_and_rejects_symlink_override",
+      "test_claude_and_router_offline.TestWave2RouterAndCCSwitchHardening.test_router_rejects_compressed_and_malformed_json_without_default_key_fallback"
+    ]
+  }
+]

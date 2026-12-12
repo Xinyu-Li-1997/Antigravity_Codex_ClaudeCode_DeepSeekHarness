@@ -4,12 +4,12 @@
 
 ## 多客户端配置结构与五层单向依赖（L0 ~ L4）
 
-Antigravity、Codex、Claude Code、DeepSeek Harness 四个客户端共享同一套工程规则与静态校验器，研发人员可在任一客户端内独立推进课题，不绑定特定时期的模型名称或临时接口。全仓 Python 模块按 `L4 -> L3 -> L2 -> L1 -> L0` 建立单向无环依赖（对应 `cae-axioms` 中 `0 -> 1 -> (2M | 2E) -> 3` 的单向分层结构），由 AST 静态测试拦截下层反向导入上层模块：
+Antigravity、Codex、Claude Code、DeepSeek Harness 四个客户端共享同一套工程规则与静态校验器，研发人员可在任一客户端内独立推进课题，不绑定特定时期的模型名称或临时接口。L4 负责分发与巡检，L3 负责客户端适配。L1 与 L2 彼此独立，均以 L0 作为基础。数学分册与软件依赖分别维护，由 AST 静态测试拦截下层反向导入上层模块：
 
 | 代码层级 | 对应形式化分层 | 核心模块路径 | 模块职责与运行边界 | 导入约束（单向无环） |
 | :--- | :--- | :--- | :--- | :--- |
 | **L4: 配置分发与状态巡检层** | **2E 自更新隔离与最小构造** | `install.py`<br>`cae_harness.py`<br>`fleet_profile(.local).json`<br>`fleet-evolve/` | 四客户端配置安装与精确卸载、环境状态核查、本机可用模型探测（`discover-models`）与云盘导出命令行入口。 | 可单向调用 L0 至 L3。<br>禁止被 L0 至 L3 导入。 |
-| **L3: 跨端协作与子代理卡片层** | **2E 独立通道交叉复核** | `template/_shared/agents_spec.json`<br>`peer_agent.py`<br>`template/{user-guard,codex,claude}/agents/`<br>`ccswitch_admin.py` | 复用本机登录态调用另一客户端（`--preset <review\|clean\|work\|interactive>`）、动态解析口语模型简称、`UGUARD_PEER_DEPTH=1` 单层调用深度限制、`.agents/subagent_receipts/` 原子回执写入与按端去重卡片生成。 | 可单向调用 L0 至 L2 与标准库。<br>禁止导入 L4，禁止被 L0 至 L2 导入。 |
+| **L3: 跨端协作与子代理卡片层** | **2E 独立通道交叉复核** | `template/_shared/agents_spec.json`<br>`peer_agent.py`、`packet_review.py`<br>`template/{user-guard,codex,claude}/agents/`<br>`ccswitch_admin.py` | 复用本机登录态调用另一客户端（`--preset <review\|clean\|work\|interactive>`）、动态解析口语模型简称、`UGUARD_PEER_DEPTH=1` 单层调用深度限制、`.agents/subagent_receipts/` 原子回执写入与按端去重卡片生成。 | 可单向调用 L0 至 L2 与标准库。<br>禁止导入 L4，禁止被 L0 至 L2 导入。 |
 | **L2: 客户端生命周期钩子层** | **2E 抗有损压缩与目录隔离** | `template/user-guard/hooks/`<br>- `guards`: `status_guard`, `reply_repeat_guard`, `handoff_gate`<br>- `memory`: `session_context_loader`, `user_words`, `transcript_adapter`<br>- `mirror`: `_lib/sync_mirror.py` | 挂载至客户端生命周期事件。外部单入口 `uguard_hook.py` 命令串保持恒定（保护 Codex `trusted_hash`）；承担目录与命令边界检查（`guards`）、≤ 8k 字符压缩上下文恢复（`memory`）及云盘增量导出（`mirror`）。 | 仅调用 L0 与标准库。<br>禁止导入 L1、L3 或 L4。 |
 | **L1: 科研静态校验与专项技能层** | **1 与 2M 数学物理定义及证书核验** | `template/user-guard/skills/cae-axioms/`<br>`template/user-guard/skills/cae-writing/`<br>`scripts/coverage_gate.py`<br>`scripts/release_gate.py`<br>`scripts/_harness/grounding.py` | 冻结保护的形式化公理核验器、三阶段物理隔离写作规范，以及独立运行的算例覆盖校验、发版校验与文稿数值定理守恒校验。不挂载常驻钩子。 | 仅调用 L0 与标准库。<br>禁止导入 L2 至 L4。 |
 | **L0: 标准库安全原语层** | **第 0 层定义域边界检查** | `hooks/_lib/uguard_core.py`<br>`hooks/_lib/fs_safety.py`<br>`hooks/_lib/process_guard.py`<br>`hooks/_lib/hook_io.py` | 纯标准库底层函数：路径规范化、防符号链接与外部硬链接的原子写入、跨平台进程树终止、钩子墙钟超时保护、读写禁区与跨机 UNC 路径判定。不含上层业务逻辑。 | 仅依赖 Python 标准库。<br>禁止导入 L1 至 L4。 |
@@ -28,12 +28,8 @@ Antigravity、Codex、Claude Code、DeepSeek Harness 四个客户端共享同一
 通过网络云盘在多台设备间同步课题或配置目录时，须隔离动态私有缓存与静态交付产物：
 1. **排除客户端私有状态与版本控制目录**：云盘同步忽略列表须排除各客户端内部动态工作目录与 Git 仓库目录，避免多机并发文件锁冲突或本地凭据外泄：
    - 排除项：`.gemini/`、`.codex/`、`.claude/`、`.dsh/`、`.git/`、`node_modules/`、`__pycache__/`、`*.pyc`
-2. **通过 `cae_harness.py sync-mirror` 导出只读快照**至云盘目录：
-   - `conversations/`：四客户端原始会话日志剥离工具调用冗余信息后的精简 Markdown 记录；
-   - `artifacts/`：四客户端产出的设计方案、图表与阶段补丁；
-   - `anchors_and_handoff/`：课题基准声明（`.cae/project_anchors.md`）、`handoff/` 静态交接文件与技能规范副本；
-   - `cc_switch/`：清除全部令牌与 API 密钥后的 `CC Switch` 供应商卡片结构快照。
-3. **会话结束增量更新**：`uguard_hook.py` 在 `Stop` 或 `SessionEnd` 事件时按需触发增量导出（未配置云盘路径时直接跳过）。
+2. **按课题导出**。使用 `cae_harness.py sync-mirror` 将文本资料按设备、环境与课题目录摘要隔离。默认只处理课题范围。扩大到用户目录历史或供应商卡片前须明确选择范围。保密性由授权与内容复核共同保证。
+3. **会话结束增量更新**。已配置同步目标时，钩子按需处理当前会话与课题基准。完整交接流程与输出范围以使用指南为准。
 
 ## 维护边界与公开文档四级结构
 

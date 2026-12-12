@@ -17,10 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "template/user-guard/skills/cae-harness/scripts"))
 sys.path.insert(0, str(ROOT / "template/user-guard/hooks"))
 import release_gate as gate
-try:
-    from _lib import grant_git
-except ImportError:
-    grant_git = None
+from _lib import grant_git
 
 
 class ReleaseProvenanceTests(unittest.TestCase):
@@ -135,10 +132,12 @@ class ReleaseProvenanceTests(unittest.TestCase):
                 self.assertFalse(ready("release_create"))
 
 
-@unittest.skipIf(grant_git is None, "grant_git & action_grants retired in V6.0.0")
 class TrustedReleaseReceiptTests(unittest.TestCase):
     def test_new_turn_binds_existing_object_and_can_retry_consumed_step_once(self):
-        import test_codex_action_authorization_offline as auth_tests
+        if __package__:
+            from . import test_codex_action_authorization_offline as auth_tests
+        else:
+            import test_codex_action_authorization_offline as auth_tests
         c = auth_tests.CodexActionAuthorizationTests()
         try:
             c.setUp()
@@ -198,16 +197,37 @@ class TrustedReleaseReceiptTests(unittest.TestCase):
                                                                        path=".github/workflows/ci.yml"))
             lines = [scope["head"] + "\trefs/heads/main"]
             answers = {"symbolic-ref": "main", "status": "", "tag": ""}
+            checked = []
             def git(repo, *args, **kwargs):
+                checked.append(args[0])
                 return 0, "\n".join(lines) if args[0] == "ls-remote" else answers[args[0]], ""
+            def prepare():
+                checked.clear()
+                grant_git._save_preflight(scope, report, now=time.time())
+                self.assertTrue(grant_git._cached_preflight(scope, tag, "tag_create", None))
             with patch.object(grant_git, "_receipt_root", return_value=state), \
                  patch.object(grant_git, "_git", side_effect=git), \
                  patch.object(grant_git.subprocess, "run", side_effect=AssertionError("unexpected CI query")):
-                grant_git._save_preflight(scope, report, now=time.time())
+                prepare()
                 self.assertTrue(grant_git._production_gate(scope, tag))
+                self.assertFalse(grant_git._cached_preflight(scope, tag, "tag_create", None))
+                self.assertFalse(grant_git._production_gate(scope, tag))
                 lines.append("c" * 40 + "\trefs/tags/v1.2.3")
+                prepare()
                 self.assertFalse(grant_git._production_gate(scope, tag))
+                self.assertIn("ls-remote", checked)
                 lines.clear()
+                prepare()
                 self.assertFalse(grant_git._production_gate(scope, tag))
+                self.assertIn("ls-remote", checked)
+                lines.append(scope["head"] + "\trefs/heads/main")
                 answers["status"] = " M README.md"
+                prepare()
                 self.assertFalse(grant_git._production_gate(scope, tag))
+                self.assertIn("status", checked)
+                self.assertNotIn("ls-remote", checked)
+                answers.update({"status": "", "symbolic-ref": "other"})
+                prepare()
+                self.assertFalse(grant_git._production_gate(scope, tag))
+                self.assertIn("symbolic-ref", checked)
+                self.assertNotIn("ls-remote", checked)

@@ -14,13 +14,12 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import contextlib
 import datetime
-import io
 import json
 import os
 import re
-import shutil
 import signal
 import sqlite3
 import subprocess
@@ -56,34 +55,14 @@ def canonical_target_name(target: str) -> str:
 
 
 def resolve_target_binary(canon: str) -> str:
-    """解析目标客户端真实可执行文件路径（兼容 PATH 未收录的标准用户级安装位置与 Windows .CMD/.EXE）。"""
-    found = shutil.which(canon)
-    if found:
-        return found
-    home = Path.home()
-    local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
-    candidates_map: Dict[str, Sequence[Path]] = {
-        "agy": (
-            home / ".gemini" / "bin" / ("agy.exe" if os.name == "nt" else "agy"),
-            local_app / "Programs" / "antigravity" / "bin" / "agy.cmd",
-            local_app / "Programs" / "Antigravity" / "bin" / "agy.cmd",
-        ),
-        "codex": (
-            home / ".local" / "share" / "codex-package" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
-            home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
-        ),
-        "claude": (
-            home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
-        ),
-        "dsh": (
-            local_app / "Programs" / "DeepSeek Harness" / "resources" / "runtime" / "cli" / "bin" / "dsh.CMD",
-            home / ".local" / "bin" / ("dsh.cmd" if os.name == "nt" else "dsh"),
-        ),
-    }
-    for cand in candidates_map.get(canon, ()):
-        if cand.is_file():
-            return str(cand)
-    return canon
+    """与巡检和模型发现共用本机 CLI 选择规则。"""
+    from _harness.client_binary import resolve_client_binary
+    choice = resolve_client_binary(canon)
+    if not choice.get("path"):
+        raise FileNotFoundError(f"客户端 {canon} 未找到可用的本机版本 ({choice['status']})")
+    if choice["status"] == "partial":
+        print(f"{canon} 的部分候选版本无法核实，仅从已核实的版本中选择。", file=sys.stderr)
+    return choice["path"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -170,399 +149,341 @@ def _load_merged_fleet_profile() -> Dict[str, Any]:
 
 
 def _extract_version_tuple(slug: str) -> Tuple[int, ...]:
-    nums = [int(x) for x in re.findall(r"\d+", slug)]
-    return tuple(nums[:3]) if nums else (0,)
+    match = re.search(r"\d+(?:[.-]\d+)*", slug)
+    return tuple(map(int, re.split(r"[.-]", match[0]))) if match else (0,)
+
+
+def _read_catalog(path: Path) -> dict:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _levels(item: dict) -> list:
+    raw = item.get("supported_reasoning_levels") or item.get("supported_efforts")
+    return raw if isinstance(raw, list) else []
+
+
+def _effort_choices(entries: Sequence) -> Tuple[List[str], List[str]]:
+    """目录声明的全部挡位可显式选择，委派和持续工作档排除在自动选择之外。"""
+    supported = []
+    explicit_only = {"ultra", "persistent"}
+    for entry in entries:
+        name = entry.get("effort") if isinstance(entry, dict) else entry
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.strip().lower()
+        if name not in supported:
+            supported.append(name)
+        if isinstance(entry, dict) and "delegation" in str(entry.get("description", "")).lower():
+            explicit_only.add(name)
+    return supported, [name for name in supported if name not in explicit_only]
 
 
 def _best_non_ultra_effort(supported: Sequence[str], fallback: str = "") -> str:
-    rank = ["max", "xhigh", "high", "medium", "low"]
-    low_set = {str(e).strip().lower() for e in supported if str(e).strip() and "ultra" not in str(e).strip().lower()}
-    for r in rank:
-        if r in low_set:
-            return r
-    return fallback
+    """跨端自动选挡不得继承只适合显式请求的长时推理模式。"""
+    rank = ("max", "xhigh", "high", "medium", "low", "minimal", "off")
+    if supported:
+        return next((value for value in rank if value in supported), "")
+    return fallback if fallback in rank else ""
 
 
-def _load_fleet_models(canon: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], List[str], Dict[str, Any]]:
-    """动态聚合 fleet_profile(.local).json 与四端本机真实模型表，零硬编码时期模型名。
-
-    Returns:
-        (catalog_by_slug, alias_map, preferred_families, meta)
-    """
+def _load_fleet_models(canon: str) -> Tuple[dict, dict, List[str], dict]:
+    """汇集候选，始终将本地目录、配置声明和用户显式请求分开。"""
     profile = _load_merged_fleet_profile()
     home = Path.home()
-    catalog: Dict[str, Dict[str, Any]] = {}
-    alias_map: Dict[str, str] = {}
-    profile_key = "antigravity" if canon == "agy" else canon
-
-    cat_rules = profile.get("client_catalog_rules", {}).get(canon, {})
-    if not isinstance(cat_rules, dict):
-        cat_rules = {}
-    native_prof = profile.get("native_agent_profiles", {}).get(profile_key, {})
-    if not isinstance(native_prof, dict):
-        native_prof = {}
-
-    raw_aliases = cat_rules.get("alias_map", {})
-    if isinstance(raw_aliases, dict):
-        for ak, av in raw_aliases.items():
-            if isinstance(ak, str) and isinstance(av, str) and ak.strip() and av.strip():
-                alias_map[ak.strip().lower()] = av.strip()
-
-    fast_tags = {str(t).lower() for t in (cat_rules.get("fast_tags") or []) if isinstance(t, str)}
-    code_fams = {str(t).lower() for t in (cat_rules.get("code_families") or []) if isinstance(t, str)}
-    deep_fams = {
-        str(t).lower()
-        for t in ((cat_rules.get("deep_families") or []) + (cat_rules.get("deep_tags") or []))
-        if isinstance(t, str)
+    rules = profile.get("client_catalog_rules", {}).get(canon, {})
+    native = profile.get("native_agent_profiles", {}).get("antigravity" if canon == "agy" else canon, {})
+    matrix = profile.get("subscription_matrix", {})
+    family_order = [native.get("main_model_family"), *rules.get("family_priority", []),
+                    *rules.get("deep_tags", []), *rules.get("workhorse_families", [])]
+    families = list(dict.fromkeys(f.lower() for f in family_order if isinstance(f, str) and f))
+    aliases = {key.strip().casefold(): val.strip() for key, val in rules.get("alias_map", {}).items()
+               if isinstance(val, str) and val.strip()}
+    fast = set(rules.get("fast_tags", []))
+    retiring = [re.compile(pat, re.I) for pat in profile.get("excluded_or_retiring", {}).get(
+        "agy_retiring_patterns", [])] if canon == "agy" else []
+    catalog = {}
+    meta = {
+        "prefer_latest": rules.get("prefer_latest") is True,
+        "cache_present": False, "active": "", "blocked_auto": set(rules.get("blocked_auto_tokens", [])),
+        "disabled": set(), "declared": set(), "manual_only": set(),
+        "default_model": str(rules.get("default_model") or "").casefold(),
+        "agent_enabled": matrix.get("agents", {}).get(canon, {}).get("enabled", True) is not False,
     }
-    blocked_auto = {str(t).lower() for t in (cat_rules.get("blocked_auto_tokens") or []) if isinstance(t, str)}
-    retiring_res = [
-        re.compile(pat, re.IGNORECASE)
-        for pat in (profile.get("excluded_or_retiring", {}).get("agy_retiring_patterns") or [])
-        if isinstance(pat, str) and pat.strip()
-    ]
 
-    def _slug_tokens(text: str) -> Set[str]:
-        return {t for t in re.split(r"[^a-z0-9]+", text.lower()) if t}
-
-    def _infer_effort(slug: str, lightweight: bool = False, supported: Sequence[str] = ()) -> str:
-        s_toks = _slug_tokens(slug)
-        if lightweight or bool(s_toks & fast_tags):
-            return "low"
-        if supported:
-            best_sup = _best_non_ultra_effort(supported)
-            if best_sup:
-                return best_sup
-        if canon == "agy":
-            if bool(s_toks & code_fams):
-                return str(native_prof.get("coding_agent_tier") or "xhigh")
-            return str(native_prof.get("main_tier") or "high")
-        if canon in ("codex", "dsh"):
-            return "max"
-        return str(cat_rules.get("default_interactive_effort") or "")
-
-    def _register(
-        slug: str,
-        *,
-        display_name: str = "",
-        effort: str = "",
-        lightweight: bool = False,
-        is_active_primary: bool = False,
-        card_name: str = "",
-    ) -> None:
-        s = (slug or "").strip()
-        if not s:
+    def register(slug, source="profile", *, display="", levels=(), light=False, card="", active=False):
+        if not isinstance(slug, str) or not slug.strip():
             return
-        s_toks = _slug_tokens(s)
-        is_light = lightweight or bool(s_toks & fast_tags)
-        existing = catalog.get(s, {})
-        catalog[s] = {
-            "display_name": display_name or existing.get("display_name") or s,
-            "recommended_effort": effort or existing.get("recommended_effort") or _infer_effort(s, is_light),
-            "lightweight": bool(existing.get("lightweight", False) or is_light),
-            "is_active_primary": bool(existing.get("is_active_primary", False) or is_active_primary),
-            "card_name": card_name or existing.get("card_name", ""),
-        }
-        if card_name:
-            alias_map.setdefault(card_name.strip().lower(), s)
+        slug = slug.strip()
+        key = slug.casefold()
+        if any(rx.search(slug) for rx in retiring):
+            meta["disabled"].add(key)
+            return
+        if source == "profile":
+            meta["declared"].add(key)
+        tokens = set(re.findall("[a-z0-9]+", key))
+        item = catalog.setdefault(key, {"slug": slug, "source": source, "levels": [],
+                                        "light": False, "display": slug})
+        if source == "catalog_cache" or item["source"] != "catalog_cache":
+            item.update(slug=slug, source=source)
+            if display:
+                item["display"] = display
+            if levels:
+                item["levels"], item["automatic_levels"] = _effort_choices(levels)
+        item["light"] |= bool(light or tokens & fast)
+        if active:
+            meta["active"] = key
+        if card:
+            if source == "provider_card":
+                aliases[card.casefold()] = slug
+            else:
+                aliases.setdefault(card.casefold(), slug)
 
-    # 1. fleet_profile(.local).json 订阅矩阵与内置目录
-    if isinstance(cat_rules.get("builtin_models"), list):
-        for bm in cat_rules["builtin_models"]:
-            if isinstance(bm, dict) and bm.get("slug"):
-                sup = bm.get("supported_efforts") if isinstance(bm.get("supported_efforts"), list) else ()
-                s_bm = str(bm["slug"])
-                is_def = s_bm == str(cat_rules.get("default_model") or "")
-                _register(
-                    s_bm,
-                    display_name=str(bm.get("display_name") or s_bm),
-                    effort=_infer_effort(s_bm, s_bm == str(cat_rules.get("fast_model") or ""), sup),
-                    lightweight=(s_bm == str(cat_rules.get("fast_model") or "")),
-                    is_active_primary=is_def,
-                )
+    for model in rules.get("builtin_models", []):
+        if isinstance(model, dict):
+            register(model.get("slug"), display=model.get("display_name"), levels=_levels(model),
+                     light=model.get("slug") == rules.get("fast_model"))
+    for slug, model in matrix.get("models", {}).items():
+        if not isinstance(model, dict) or model.get("agent") != canon:
+            continue
+        if model.get("enabled") is False:
+            meta["disabled"].add(slug.casefold())
+            continue
+        if model.get("deprecated") or model.get("retired") or model.get("auto_select") is False:
+            meta["manual_only"].add(slug.casefold())
+        register(slug, levels=_levels(model), light=model.get("lightweight"), card=model.get("card"))
+    for key in ("default_model", "router_primary_model"):
+        if rules.get(key):
+            register(rules[key], active=True)
 
-    sub_models = profile.get("subscription_matrix", {}).get("models", {})
-    if isinstance(sub_models, dict):
-        for slug, mdata in sub_models.items():
-            if not isinstance(mdata, dict) or mdata.get("agent") != canon or mdata.get("enabled") is False:
-                continue
-            _register(
-                slug,
-                display_name=slug,
-                lightweight=bool(mdata.get("lightweight", False)),
-                card_name=str(mdata.get("card") or ""),
-            )
-
-    for rkey in ("default_model", "router_primary_model"):
-        rval = cat_rules.get(rkey)
-        if isinstance(rval, str) and rval.strip():
-            _register(rval.strip(), is_active_primary=(rkey == "default_model"))
-
-    # 2. 四端本机真实缓存只读叠加（本机实装模型覆盖静态配置）
     if canon == "codex":
-        codex_root = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
-        cache_path = codex_root / "models_cache.json"
-        if cache_path.is_file():
-            try:
-                cdata = json.loads(cache_path.read_text(encoding="utf-8"))
-                for item in cdata.get("models", []):
-                    if not isinstance(item, dict) or not item.get("slug"):
-                        continue
-                    sup_lvls: List[str] = []
-                    for lvl in (item.get("supported_reasoning_levels") or []):
-                        if isinstance(lvl, dict) and lvl.get("effort"):
-                            sup_lvls.append(str(lvl["effort"]))
-                        elif isinstance(lvl, str):
-                            sup_lvls.append(lvl)
-                    eff = _best_non_ultra_effort(sup_lvls, str(item.get("default_reasoning_level") or "max"))
-                    _register(
-                        str(item["slug"]),
-                        display_name=str(item.get("display_name") or item["slug"]),
-                        effort=eff,
-                    )
-            except Exception:
-                pass
-        cfg_toml = codex_root / "config.toml"
-        if cfg_toml.is_file():
-            try:
-                raw_toml = cfg_toml.read_text(encoding="utf-8", errors="replace")
-                m_mod = re.search(r'(?m)^\s*model\s*=\s*"([^"]+)"', raw_toml)
-                m_eff = re.search(r'(?m)^\s*model_reasoning_effort\s*=\s*"([^"]+)"', raw_toml)
-                if m_mod and "ultra" not in m_mod.group(1).lower():
-                    c_eff = m_eff.group(1).strip() if m_eff and "ultra" not in m_eff.group(1).lower() else "max"
-                    _register(m_mod.group(1).strip(), effort=c_eff, is_active_primary=True)
-            except Exception:
-                pass
+        directory = Path(os.getenv("CODEX_HOME") or home / ".codex").expanduser()
+        cache = directory / "models_cache.json"
+        meta["cache_present"] = cache.is_file()
+        for model in _read_catalog(cache).get("models", []) or []:
+            if not isinstance(model, dict) or not isinstance(model.get("slug"), str):
+                continue
+            if model.get("visibility") == "hide" or model.get("enabled") is False:
+                meta["disabled"].add(model["slug"].casefold())
+                continue
+            if model.get("deprecated") or model.get("retired") or model.get("reserved"):
+                meta["manual_only"].add(model["slug"].casefold())
+            register(model["slug"], "catalog_cache", display=model.get("display_name"), levels=_levels(model))
+        try:
+            import tomllib
+            with (directory / "config.toml").open("rb") as fp:
+                config = tomllib.load(fp)
+            register(config.get("model"), "client_config", active=True)
+        except (OSError, ValueError):
+            pass
 
     elif canon == "agy":
-        gemini_root = home / ".gemini"
-        for agy_cache in (
-            gemini_root / "antigravity" / "models_cache.json",
-            gemini_root / "models_cache.json",
-            gemini_root / "cae_usage_cache.json",
-        ):
-            if agy_cache.is_file():
-                try:
-                    adata = json.loads(agy_cache.read_text(encoding="utf-8"))
-                    items = adata.get("models", []) if isinstance(adata, dict) else []
-                    if isinstance(items, list):
-                        for it in items:
-                            s_it = it.get("slug") if isinstance(it, dict) else (it if isinstance(it, str) else "")
-                            if isinstance(s_it, str) and s_it.strip():
-                                if any(rx.search(s_it) for rx in retiring_res):
-                                    continue
-                                _register(s_it.strip())
-                except Exception:
-                    pass
+        root = home / ".gemini"
+        for path in (root / "antigravity-cli/cache/cae_models_cache.json",
+                     root / "antigravity/cache/cae_models_cache.json", root / "cache/cae_models_cache.json",
+                     root / "antigravity/models_cache.json", root / "models_cache.json",
+                     root / "cae_usage_cache.json"):
+            if not path.is_file():
+                continue
+            models = _read_catalog(path).get("models")
+            if not isinstance(models, list):
+                continue
+            meta["cache_present"] = True
+            grouped = {}
+            for model in models:
+                if isinstance(model, str):
+                    model = {"slug": model}
+                if not isinstance(model, dict) or not isinstance(model.get("slug"), str):
+                    continue
+                slug = model["slug"]
+                if model.get("visibility") == "hide" or model.get("enabled") is False:
+                    meta["disabled"].add(slug.casefold())
+                    continue
+                base, _, tier = slug.rpartition("-")
+                if base and tier in ("low", "medium", "high", "xhigh", "max", "off"):
+                    grouped.setdefault(base, []).append(tier)
+                else:
+                    grouped.setdefault(slug, []).extend(_levels(model))
+            for base, tiers in grouped.items():
+                register(base, "catalog_cache", levels=tiers)
+            break
 
     elif canon == "claude":
-        claude_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
-        cc_db = home / ".cc-switch" / "cc-switch.db"
-        if cc_db.is_file():
-            con = None
+        def claude_models(doc, source, active, card=""):
+            env = doc.get("env") or {}
+            if not isinstance(env, dict):
+                return
+            primary = env.get("ANTHROPIC_MODEL") or doc.get("model") or doc.get("primaryModel")
+            register(primary, source, card=card, active=active)
+            if active:
+                for name, slug in env.items():
+                    alias = re.fullmatch(r"ANTHROPIC_DEFAULT_(\w+)_MODEL", name)
+                    if alias and isinstance(slug, str) and slug.strip():
+                        aliases[alias[1].casefold()] = slug.strip()
+                        register(slug, source)
+
+        db = home / ".cc-switch/cc-switch.db"
+        if db.is_file():
             try:
-                try:
-                    con = sqlite3.connect(f"file:{cc_db.resolve().as_posix()}?mode=ro", uri=True, timeout=2)
-                except Exception:
-                    con = sqlite3.connect(str(cc_db), timeout=2)
-                cur = con.cursor()
-                if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='providers'").fetchone():
-                    cols = {row[1] for row in cur.execute("PRAGMA table_info(providers)").fetchall()}
-                    has_cur = "is_current" in cols
-                    sql = (
-                        "SELECT name, settings_config, is_current FROM providers WHERE app_type IN ('claude', 'all')"
-                        if has_cur
-                        else "SELECT name, settings_config, 0 FROM providers WHERE app_type IN ('claude', 'all')"
-                    )
-                    for cname, raw_cfg, is_cur in cur.execute(sql).fetchall():
-                        if not raw_cfg:
+                with contextlib.closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro",
+                                                       uri=True, timeout=2)) as con:
+                    cols = {c[1] for c in con.execute("PRAGMA table_info(providers)")}
+                    current = "is_current" if "is_current" in cols else "0"
+                    sql = f"SELECT name, settings_config, {current} FROM providers WHERE app_type IN ('claude','all')"
+                    for name, settings, selected in con.execute(sql):
+                        try:
+                            doc = json.loads(settings)
+                        except (TypeError, ValueError, RecursionError):
                             continue
-                        cfg = json.loads(raw_cfg)
-                        env_d = cfg.get("env", {}) if isinstance(cfg, dict) else {}
-                        m_pri = env_d.get("ANTHROPIC_MODEL")
-                        if isinstance(m_pri, str) and m_pri.strip():
-                            _register(
-                                m_pri.strip(),
-                                display_name=f"{cname} ({m_pri.strip()})",
-                                is_active_primary=bool(is_cur),
-                                card_name=str(cname or ""),
-                            )
-            except Exception:
+                        if isinstance(doc, dict):
+                            claude_models(doc, "provider_card", bool(selected), str(name or ""))
+            except (sqlite3.Error, OSError):
                 pass
-            finally:
-                if con:
-                    with contextlib.suppress(Exception):
-                        con.close()
-        cl_settings = claude_root / "settings.json"
-        if cl_settings.is_file():
-            try:
-                scfg = json.loads(cl_settings.read_text(encoding="utf-8"))
-                senv = scfg.get("env", {}) if isinstance(scfg, dict) else {}
-                sm = senv.get("ANTHROPIC_MODEL")
-                if isinstance(sm, str) and sm.strip():
-                    _register(sm.strip(), is_active_primary=True)
-            except Exception:
-                pass
+        directory = Path(os.getenv("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser()
+        claude_models(_read_catalog(directory / "settings.json"), "client_config", True)
 
     elif canon == "dsh":
-        dsh_root = Path(os.environ.get("DSH_HOME") or (home / ".dsh")).expanduser()
-        for dsh_cfg in (dsh_root / "config.json", dsh_root / ".env"):
-            if dsh_cfg.is_file():
-                try:
-                    txt = dsh_cfg.read_text(encoding="utf-8", errors="replace")
-                    m_dsh = re.search(r'(?m)^\s*DSH_MODEL\s*=\s*([^\s#"\']+)', txt)
-                    if m_dsh:
-                        _register(m_dsh.group(1).strip(), is_active_primary=True)
-                except Exception:
-                    pass
+        directory = Path(os.getenv("DSH_HOME") or home / ".dsh").expanduser()
+        settings = _read_catalog(directory / "config.json")
+        model = os.getenv("DSH_MODEL") or settings.get("model")
+        if model:
+            register(model, "client_config", active=True)
 
-    # 3. 角色推荐家族顺序（零硬编码模型全名，仅读配置中的家族词）
-    preferred_families: List[str] = []
-    for fam_src in (
-        list(deep_fams),
-        [native_prof.get("main_model_family")],
-        list(cat_rules.get("family_priority") or []),
-        list(cat_rules.get("workhorse_families") or []),
-    ):
-        for f_tok in fam_src:
-            if isinstance(f_tok, str) and f_tok.strip() and f_tok.strip().lower() not in preferred_families:
-                preferred_families.append(f_tok.strip().lower())
+    for key, item in catalog.items():
+        if canon == "claude":
+            # 兼容服务的模型名和计费卡片无法证明该模型支持 Claude 的推理挡位。
+            # 没有供应商声明时交由客户端处理，仅透传用户明确请求的挡位。
+            default = ""
+        elif canon == "dsh" and key == str(rules.get("default_model") or "").casefold():
+            default = native.get("main_tier") or "max"
+        elif item["light"]:
+            default = "low"
+        elif canon == "agy":
+            is_code = any(tag in key for tag in rules.get("code_families", []))
+            default = (native.get("coding_agent_tier") or "xhigh") if is_code else (native.get("main_tier") or "high")
+        else:
+            default = "max"
+        if item["levels"] and default not in item["automatic_levels"]:
+            default = _best_non_ultra_effort(item["automatic_levels"])
+        item["effort"] = _best_non_ultra_effort((), default)
+    return catalog, aliases, families, meta
 
-    for rname in ("math", "orchestrator", "code", "review"):
-        robj = profile.get("roles", {}).get(rname, {})
-        if isinstance(robj, dict):
-            rc = str(robj.get("recommended_client") or "")
-            rf = str(robj.get("recommended_model_family") or "").strip().lower()
-            if (rc == canon or (rc == "antigravity" and canon == "agy")) and rf and rf not in preferred_families:
-                preferred_families.append(rf)
 
-    meta = {
-        "blocked_auto": blocked_auto,
-        "retiring_res": retiring_res,
-    }
-    return catalog, alias_map, preferred_families, meta
+def _resolve_request(canon: str, query: str, effort: str = "", *, allow_default: bool = True,
+                     for_launch: bool = False) -> Tuple[str, str, str]:
+    """返回传给 CLI 的标识、挡位及其来源。未确认的候选不充作当前端目录。"""
+    raw = (query or "").strip()
+    norm = raw.casefold()
+    catalog, aliases, families, meta = _load_fleet_models(canon)
+    if not meta["agent_enabled"]:
+        raise ValueError("被请求的客户端已在订阅配置中停用")
+    if effort and not re.fullmatch(r"[a-zA-Z0-9_-]+", effort):
+        raise ValueError("无效的推理挡位")
+    active = meta["active"]
+    has_cache = meta["cache_present"]
+    if not raw:
+        prefer = allow_default and meta["prefer_latest"]
+        if prefer and (has_cache or (canon == "claude" and active and
+                                     catalog[active]["source"] in {"client_config", "provider_card"})):
+            norm = "latest"
+        else:
+            levels = catalog.get(active, {}).get("levels", [])
+            if effort and levels and effort not in levels:
+                raise ValueError(f"客户端默认模型未声明支持 {effort} 挡位")
+            if not effort and canon == "codex":
+                effort = catalog[active]["effort"] if levels else "max"
+                if not effort:
+                    raise ValueError("默认模型没有可自动选择的普通推理挡位")
+            return "", effort, "client_default_unverified"
+
+    stripped = re.sub(r"^(?:codex|agy|antigravity|claude|cc|dsh|deepseek)[-_:\s]*", "", norm)
+    latest = stripped in {"最新", "latest", "newest"}
+    highest = stripped in {"最高", "highest", "max", "best", "top"}
+    auto = latest or highest
+    disabled = meta["disabled"]
+    if norm in disabled:
+        raise ValueError(f"本端目录或配置已停用 {raw}")
+    if canon == "agy":
+        base, _, tier = norm.rpartition("-")
+        if base in catalog and tier in ("low", "medium", "high", "xhigh", "max", "off"):
+            if effort and tier != effort:
+                raise ValueError("模型名中的挡位与 --effort 不一致")
+            norm, effort = base, tier
+
+    def admitted(key):
+        if key in disabled or key in meta["manual_only"]:
+            return False
+        tokens = set(re.findall("[a-z0-9]+", key))
+        return not tokens.intersection(meta["blocked_auto"] | {
+            "ultra", "persistent", "retired", "deprecated", "reserve", "reserved"})
+
+    def score(key):
+        item = catalog[key]
+        preferred = canon in ("claude", "dsh") and key == (
+            meta["default_model"] if latest and canon == "dsh" else active)
+        family = next((len(families) - i for i, f in enumerate(families)
+                       if f in re.findall("[a-z0-9]+", key)), 0)
+        version = _extract_version_tuple(key)
+        priority = (version, family) if latest else (family, version)
+        return preferred, not item["light"], priority, -len(key)
+
+    if auto:
+        keys = [key for key in catalog if admitted(key)]
+        if has_cache and highest:
+            keys = [key for key in keys if catalog[key]["source"] == "catalog_cache"]
+        if canon == "claude":
+            keys = [key for key in keys if key == active or not active and catalog[key]["source"] == "profile"]
+        if not keys:
+            raise ValueError("未找到符合要求的模型候选")
+        key = max(keys, key=score)
+        if latest and has_cache and meta["declared"]:
+            declared = max(meta["declared"] - meta["manual_only"], key=score, default=None)
+            if declared in disabled and score(declared) > score(key):
+                raise ValueError(f"画像声明的最新模型 {declared} 在本端不可用")
+    else:
+        key = next((k for k, v in catalog.items() if norm == k or norm == v["display"].casefold()), "")
+        if not key:
+            key = aliases.get(norm, "").casefold()
+        if not key and not (re.search(r"\d", norm) and
+                            norm.startswith(("gpt-", "gemini-", "claude-", "deepseek-"))):
+            words = set(re.findall(r"[a-z]{2,}", stripped)) - {"model", "gpt", "gemini"}
+            numbers = _extract_version_tuple(stripped)
+            matches = [k for k in catalog if admitted(k)
+                       and (words or numbers != (0,))
+                       and words.issubset(set(re.findall(r"[a-z]{2,}", k)))
+                       and (numbers == (0,) or _extract_version_tuple(k) == numbers)]
+            if matches:
+                key = max(matches, key=score)
+    if key in disabled:
+        raise ValueError(f"本端目录或配置已停用 {key}")
+    if not key or key not in catalog:
+        # 新模型名及 CLI 原生别名只按原文提交，禁用子串降级。
+        return aliases.get(norm, raw), effort, "unverified_request"
+    item = catalog[key]
+    source = item["source"]
+    if has_cache and source != "catalog_cache":
+        raise ValueError(f"本端目录未确认 {item['slug']}，请核对模型缓存，不自动降级")
+    if for_launch and canon == "codex" and source != "catalog_cache":
+        raise ValueError(f"未找到可核实 {item['slug']} 的本端模型目录，请先刷新目录")
+    if for_launch and canon == "claude" and source == "provider_card" and key != active:
+        raise ValueError("请求的供应商卡片未激活，请核实当前 Claude 供应商")
+    if effort and item["levels"] and effort not in item["levels"]:
+        raise ValueError(f"{item['slug']} 的已知挡位不包含 {effort}")
+    effort = effort or item["effort"]
+    if not effort and item["levels"] and for_launch:
+        raise ValueError("本端目录没有可自动选择的普通推理挡位")
+    return item["slug"], effort, source
 
 
 def resolve_fuzzy_model(target: str, query: str) -> Tuple[str, str]:
-    """基于本机四端真实模型表与 fleet_profile(.local).json 动态解析口语简写（零硬编码时期模型名）。
-
-    Args:
-        target: 规范化目标代理端 ("agy" | "codex" | "claude" | "dsh")
-        query: 原始口语查询串
-
-    Returns:
-        (resolved_model_slug, recommended_effort)
-    """
-    raw_query = (query or "").strip()
-    if not raw_query:
-        return ("", "")
-
-    canon = canonical_target_name(target)
-    norm = raw_query.lower()
-    has_ultra = "ultra" in norm
-    catalog, alias_map, preferred_families, meta = _load_fleet_models(canon)
-    blocked_auto: Set[str] = meta["blocked_auto"]
-
-    def _eligible(slug: str, *, auto_pick: bool = False) -> bool:
-        s_low = slug.lower()
-        if canon == "codex" and "ultra" in s_low and not has_ultra:
-            return False
-        if auto_pick and any(bt in s_low for bt in blocked_auto):
-            return False
-        return True
-
-    def _pick_best_from(candidates: Sequence[str], *, prefer_active: bool = False) -> Optional[Tuple[str, str]]:
-        valid = [s for s in candidates if _eligible(s)]
-        if not valid:
-            return None
-
-        def _score(s: str) -> Tuple[int, int, int, int, Tuple[int, ...], int]:
-            info = catalog.get(s, {})
-            s_low = s.lower()
-            not_light = 0 if info.get("lightweight") else 1
-            active_hit = 1 if (prefer_active and info.get("is_active_primary") and not info.get("lightweight")) else 0
-            # 优先不带挡位后缀的基础家族 slug（避免把 -low/-medium 后缀当主模型 slug）
-            is_base_slug = 0 if re.search(r"-(?:low|medium|high|xhigh|max|off)$", s_low) else 1
-            fam_rank = 0
-            for idx, fam in enumerate(preferred_families):
-                if fam in s_low:
-                    fam_rank = len(preferred_families) - idx
-                    break
-            return (active_hit, not_light, fam_rank, is_base_slug, _extract_version_tuple(s_low), -len(s_low))
-
-        chosen = max(valid, key=_score)
-        return (chosen, str(catalog.get(chosen, {}).get("recommended_effort") or ""))
-
-    # 1. “最高 / best / max / <client>最高” 动态选出本端最高非 ultra 主力模型
-    stripped_client_norm = re.sub(r"^(?:codex|agy|antigravity|claude|cc|dsh|deepseek)[-_:\s]*", "", norm).strip()
-    is_highest_query = (
-        norm in {"最高", "best", "max", "top", "highest"}
-        or stripped_client_norm in {"最高", "best", "max", "top", "highest"}
-        or norm.endswith("最高")
-    )
-    if is_highest_query:
-        auto_pool = [s for s in catalog if _eligible(s, auto_pick=True)]
-        picked = _pick_best_from(auto_pool or list(catalog.keys()), prefer_active=(canon in ("claude", "dsh")))
-        if picked:
-            return picked
-        return ("", "")
-
-    # 2. 精确命中模型表或配置别名表（如 k3 / kimi / deepseek / CC Switch 卡片名）
-    for slug, info in catalog.items():
-        if (norm == slug.lower() or norm == str(info.get("display_name", "")).lower()) and _eligible(slug):
-            return (slug, str(info.get("recommended_effort") or ""))
-
-    if norm in alias_map:
-        mapped = alias_map[norm]
-        info = catalog.get(mapped, {})
-        return (mapped, str(info.get("recommended_effort") or ""))
-
-    # 3. 词元 + 版本号动态模糊匹配（例如 "AsTrA6.2" -> token "astra" + ver "6.2" -> 匹配 catalog 中含 astra 与 6.2 的真实 slug）
-    q_clean = stripped_client_norm or norm
-    q_ver_m = re.findall(r"\d+(?:\.\d+)*", q_clean)
-    q_alpha_tokens = [t for t in re.split(r"[^a-z]+", re.sub(r"\d+(?:\.\d+)*", " ", q_clean)) if len(t) >= 2]
-    generic_vendor_words = {"gpt", "gemini", "claude", "deepseek", "dsh", "agy", "codex", "pro", "model"}
-    specific_tokens = [t for t in q_alpha_tokens if t not in generic_vendor_words]
-
-    # 若查询词在清洗后命中 alias_map（例如 "k3.1" -> 前缀 "k3"）
-    for ak, av in alias_map.items():
-        if q_clean == ak or (len(ak) >= 2 and q_clean.startswith(ak) and av.lower().startswith(q_clean)):
-            info = catalog.get(av, {})
-            return (av, str(info.get("recommended_effort") or ""))
-
-    matched_candidates: List[str] = []
-    for slug in catalog:
-        if not _eligible(slug):
-            continue
-        s_low = slug.lower()
-        if specific_tokens:
-            if not all(tok in s_low for tok in specific_tokens):
-                continue
-            if q_ver_m and not all(v in s_low or v.replace(".", "-") in s_low for v in q_ver_m):
-                continue
-            matched_candidates.append(slug)
-        elif q_alpha_tokens or q_ver_m:
-            # 仅含厂商词或版本号（如 "deepseek", "v4"）时在当前端模型池内做子串匹配
-            tok_ok = all(tok in s_low or tok == canon for tok in q_alpha_tokens)
-            ver_ok = all(v in s_low or v.replace(".", "-") in s_low for v in q_ver_m)
-            if tok_ok and ver_ok and (q_alpha_tokens or q_ver_m):
-                matched_candidates.append(slug)
-
-    picked_fuzzy = _pick_best_from(matched_candidates, prefer_active=not bool(specific_tokens))
-    if picked_fuzzy:
-        return picked_fuzzy
-
-    # 4. 包含子串兜底匹配
-    substr_candidates = [
-        slug for slug in catalog
-        if _eligible(slug) and (norm in slug.lower() or slug.lower() in norm)
-    ]
-    picked_sub = _pick_best_from(substr_candidates)
-    if picked_sub:
-        return picked_sub
-
-    # 5. 未命中本地模型表与配置别名时原样安全透传给目标端 CLI（零阻断新发布模型或 CLI 原生别名如 sonnet/opus）
-    return (raw_query, "")
+    """兼容原有双值接口。显式型号优先，未收录的原生标识原样保留。"""
+    if not (query or "").strip():
+        return "", ""
+    slug, effort, _ = _resolve_request(canonical_target_name(target), query)
+    return slug, effort
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -586,12 +507,28 @@ def terminate_process_tree(pid: int) -> None:
     else:
         try:
             pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGTERM)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
         except (OSError, ProcessLookupError):
             try:
                 os.kill(pid, signal.SIGTERM)
             except (OSError, ProcessLookupError):
                 pass
+
+
+def _terminate_and_wait(proc):
+    """超时后等待回收，忽略正常终止信号的子树由独立进程组兜底。"""
+    terminate_process_tree(proc.pid)
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    if os.name == "posix" and proc.pid != os.getpgrp():
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
 
 
 def kill_process_tree(pid: int) -> None:
@@ -624,6 +561,9 @@ def build_command(
         cmd.append("agy")
         if headed:
             cmd.append("-i")
+            if not skills:
+                cmd.append("--disable-slash-commands")
+            cmd.extend(["--mode", "plan", "--sandbox"] if readonly else ["--mode", "accept-edits"])
             if model:
                 cmd.extend(["--model", model])
             if effort:
@@ -656,7 +596,9 @@ def build_command(
     elif canon == "codex":
         cmd.append("codex")
         if headed:
-            cmd.extend(["-C", str(cwd)])
+            cmd.extend(["-C", str(cwd), "-s", "read-only" if readonly else "workspace-write"])
+            if not skills:
+                cmd.extend(["--enable", "skip_host_skill_discovery"])
             if model:
                 cmd.extend(["-m", model])
             if effort:
@@ -758,6 +700,8 @@ def write_atomic_receipt(cwd: Path, receipt_data: Dict[str, Any]) -> Path:
             trimmed.pop("key_findings", None)
             raw_json = json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
 
+    if len(raw_json) > RECEIPT_MAX_BYTES:
+        raise ValueError("回执元数据超出字节限制")
     fd, tmp_file = tempfile.mkstemp(prefix=".rcpt_", suffix=".tmp", dir=str(receipt_dir))
     try:
         with os.fdopen(fd, "wb") as f:
@@ -776,6 +720,21 @@ def write_atomic_receipt(cwd: Path, receipt_data: Dict[str, Any]) -> Path:
 # ─────────────────────────────────────────────────────────────────────────────
 # 核心执行引擎 (流式读取、stdin EOF、级联终止)
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _confirmed_model(line: str) -> Optional[str]:
+    if '"model"' not in line:
+        return None
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(event, dict) and event.get("type") in (
+            "thread.started", "message_start", "system", "response.completed", "result"):
+        msg = event.get("message") or event.get("response") or event
+        if isinstance(msg, dict) and isinstance(msg.get("model"), str):
+            return msg["model"].strip() or None
+    return None
+
 
 def run_peer_agent(
     target: str,
@@ -813,7 +772,8 @@ def run_peer_agent(
             "timestamp": ts_now,
             "target": canon_target,
             "model": model,
-            "actual_model": model,
+            "actual_model": "",
+            "model_source": "not_started",
             "effort": effort,
             "readonly": readonly if readonly is not None else True,
             "exit_code": 2,
@@ -832,16 +792,29 @@ def run_peer_agent(
     )
     eff_headed = not eff_headless
 
-    # 口语简写与模糊模型匹配
-    actual_model = ""
-    cmd_model = model
-    if model:
-        resolved_slug, rec_effort = resolve_fuzzy_model(canon_target, model)
-        actual_model = resolved_slug
-        cmd_model = resolved_slug
-        if not effort and rec_effort:
-            effort = rec_effort
+    requested_effort = effort
+    # 交互启动器只支持打开窗口，不能传递用于验证的约束。
+    launcher = eff_headed and canon_target in {"dsh", "claude"}
+    unsupported = ((launcher and (eff_readonly or not eff_skills or model or effort or resume or prompt
+                                  or readonly is not None or skills is not None))
+                   or (canon_target == "dsh" and not eff_skills)
+                   or (eff_headed and canon_target == "codex" and resume))
+    if unsupported:
+        message = "所选客户端无法落实本次模式或参数，请选择受支持的组合。"
+        print(message, file=sys.stderr)
+        return 2, {"status": "unsupported", "target": canon_target, "error": message}
 
+    try:
+        cmd_model, effort, model_source = _resolve_request(
+            canon_target, model, effort, allow_default=not (launcher or resume), for_launch=True)
+        if not dry_run:
+            executable = resolve_target_binary(canon_target)
+    except (ValueError, OSError) as exc:
+        message = str(exc) if isinstance(exc, (ValueError, FileNotFoundError)) else "本端模型配置不可读"
+        print(message, file=sys.stderr)
+        return 2, {"status": "unavailable", "target": canon_target, "exit_code": 2, "error": message}
+
+    effort_source = "requested" if requested_effort else ("policy" if effort else "client_default")
     cmd = build_command(
         target,
         prompt,
@@ -864,10 +837,13 @@ def run_peer_agent(
             "cmd": cmd,
             "cwd": str(work_path),
             "model": model,
-            "actual_model": actual_model or model,
+            "actual_model": cmd_model,
+            "model_source": model_source,
+            "effort": effort,
+            "effort_source": effort_source,
             "preset": preset,
-            "readonly": eff_readonly,
-            "skills": eff_skills,
+            "readonly": None if launcher else eff_readonly,
+            "skills": None if launcher else eff_skills,
             "timeout": timeout,
         }
         print(json.dumps(dry_payload, ensure_ascii=False, indent=2))
@@ -875,8 +851,10 @@ def run_peer_agent(
 
     start_time = time.monotonic()
     proc: Optional[subprocess.Popen] = None
-    stdout_chunks: List[str] = []
-    stderr_chunks: List[str] = []
+    # 仅保存生成摘要需要的尾部。完整流仍交付给调用者。
+    stdout_chunks = deque(maxlen=64)
+    stderr_chunks = deque(maxlen=1)
+    confirmed_model = None
     exit_code = 1
     cancelled = threading.Event()
 
@@ -891,9 +869,10 @@ def run_peer_agent(
     # 保留真实账号环境变量，严禁注入临时虚假 CODEX_HOME / CLAUDE_CONFIG_DIR / DSH_HOME
     safe_env = os.environ.copy()
     safe_env["UGUARD_PEER_DEPTH"] = "1"
+    safe_env["CAE_HARNESS_DEPTH"] = "1"
     exec_cmd = list(cmd)
     if exec_cmd:
-        exec_cmd[0] = resolve_target_binary(canon_target)
+        exec_cmd[0] = executable
 
     temp_patch_file: Optional[str] = None
     if canon_target == "dsh" and not eff_headed:
@@ -925,12 +904,13 @@ def run_peer_agent(
                 exec_cmd,
                 cwd=str(work_path),
                 env=safe_env,
+                start_new_session=os.name == "posix",
             )
             wait_timeout = timeout if timeout > 0 else None
             try:
                 exit_code = proc.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
-                terminate_process_tree(proc.pid)
+                _terminate_and_wait(proc)
                 exit_code = 124
         else:
             proc = subprocess.Popen(
@@ -940,13 +920,16 @@ def run_peer_agent(
                 stderr=subprocess.PIPE,
                 cwd=str(work_path),
                 env=safe_env,
+                start_new_session=os.name == "posix",
                 text=True,
                 encoding="utf-8",
                 errors="replace",
             )
 
-            # 写入提示词并立即发送 EOF (stdin.close)；agy stream-json 封装为单行 NDJSON
-            if proc.stdin:
+            # 并发读写管道，避免提示词写入阻塞主线程的超时处理。
+            def _write_prompt():
+                if not proc.stdin:
+                    return
                 try:
                     if prompt:
                         stdin_payload = (
@@ -956,16 +939,23 @@ def run_peer_agent(
                         )
                         proc.stdin.write(stdin_payload)
                         proc.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    pass
                 finally:
-                    proc.stdin.close()
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
 
             # 读取标准输出与标准错误
-            def _read_stream(stream: io.TextIOBase, sink: List[str]) -> None:
+            def _read_stream(stream, sink) -> None:
+                nonlocal confirmed_model
                 try:
-                    for line in iter(stream.readline, ""):
+                    output = sys.stderr if sink is stderr_chunks else sys.stdout
+                    for line in iter(lambda: stream.readline(16384), ""):
+                        if sink is stdout_chunks:
+                            confirmed_model = _confirmed_model(line) or confirmed_model
                         sink.append(line)
-                        sys.stdout.write(line)
-                        sys.stdout.flush()
+                        output.write(line)
+                        output.flush()
                 except (OSError, ValueError):
                     pass
                 finally:
@@ -976,19 +966,25 @@ def run_peer_agent(
             t_err = threading.Thread(target=_read_stream, args=(proc.stderr, stderr_chunks), daemon=True)
             t_out.start()
             t_err.start()
+            t_in = threading.Thread(target=_write_prompt, daemon=True)
+            t_in.start()
 
             wait_timeout = timeout if timeout > 0 else None
             try:
                 exit_code = proc.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
-                terminate_process_tree(proc.pid)
+                _terminate_and_wait(proc)
                 exit_code = 124
+            t_in.join(timeout=2.0)
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
 
+    except OSError as exc:
+        print(f"客户端启动或通信失败: {type(exc).__name__}", file=sys.stderr)
+        exit_code = 1
     except KeyboardInterrupt:
         if proc and proc.pid:
-            terminate_process_tree(proc.pid)
+            _terminate_and_wait(proc)
         exit_code = 130
         raise
     finally:
@@ -1002,7 +998,13 @@ def run_peer_agent(
 
     duration_sec = round(time.monotonic() - start_time, 2)
     raw_out = "".join(stdout_chunks).strip()
-    raw_err = "".join(stderr_chunks).strip()
+    process_exit_code = exit_code
+    model_match = None
+    if confirmed_model and cmd_model and (model_source != "unverified_request" or re.search(r"\d", cmd_model)):
+        accepted = {cmd_model.casefold()}
+        if canon_target == "agy" and effort:
+            accepted.add(f"{cmd_model}-{effort}".casefold())
+        model_match = confirmed_model.casefold() in accepted
 
     # 提取结构化摘要
     summary = "执行完成。" if exit_code == 0 else f"子进程退出，返回码: {exit_code}"
@@ -1032,15 +1034,30 @@ def run_peer_agent(
         if summary == "执行完成。" and lines:
             summary = lines[-1][:300]
 
+    if model_match is False:
+        summary = "客户端确认的模型与提交的模型不一致。"
+        print(summary, file=sys.stderr)
+        exit_code = process_exit_code or 2
     receipt_doc: Dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "receipt_id": receipt_id,
         "timestamp": ts_now,
         "target": canon_target,
         "model": model,
-        "actual_model": actual_model or model,
+        "actual_model": cmd_model,
+        "model_source": model_source,
         "effort": effort,
-        "readonly": eff_readonly,
+        "effort_source": effort_source,
+        "preset": preset,
+        "requested": {"model": model, "effort": requested_effort, "preset": preset,
+                      "readonly": readonly, "skills": skills, "headless": headless},
+        "submitted": {"model": cmd_model or None, "effort": effort or None,
+                      "readonly": None if launcher else eff_readonly,
+                      "skills": None if launcher else eff_skills, "headed": eff_headed},
+        "confirmed_model": confirmed_model,
+        "model_match": model_match,
+        "process_exit_code": process_exit_code,
+        "readonly": None if launcher else eff_readonly,
         "exit_code": exit_code,
         "duration_sec": duration_sec,
         "summary": summary,
@@ -1050,7 +1067,8 @@ def run_peer_agent(
     try:
         write_atomic_receipt(work_path, receipt_doc)
     except Exception as exc:
-        sys.stderr.write(f"完工回执落盘告警: {exc}\n")
+        sys.stderr.write(f"完工回执写入失败: {type(exc).__name__}\n")
+        return exit_code or 1, receipt_doc
 
     return exit_code, receipt_doc
 
@@ -1079,12 +1097,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default="",
-        help="指定调用的模型标识或口语简写 (可选)",
+        help="完整模型名、配置别名、最新 (latest) 或本端最高可用 (best)",
     )
     parser.add_argument(
         "--effort",
         default="",
-        help="推理努力度挡位 (low|medium|high|xhigh|max 等)",
+        help="显式指定模型支持的推理挡位。长时推理模式仅由用户指定",
     )
     parser.add_argument(
         "--preset",
@@ -1124,7 +1142,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     prompt = args.prompt
-    if not prompt:
+    if not prompt and args.preset != "interactive":
         if not sys.stdin.isatty():
             try:
                 prompt = sys.stdin.read()

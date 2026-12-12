@@ -4,7 +4,7 @@
 
 SUBMODULES = (
     'config',
-    'catalog',
+    'client_binary',
     'upstream_audit',
     'grounding',
 )

@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "6.0.4",
-  "description": "Single-source multi-client configuration and static verification toolkit for scientific computing (CAE, CFD, FEA, numerical PDE solvers, HPC), organized in a five-layer unidirectional hierarchy (L0-L4): fenced engineering rules, static coverage and release checks, cross-client peer_agent dispatch across authenticated local accounts, state-isolated cloud-drive export (sync_mirror), three-stage isolated technical writing guidelines, single-entry lifecycle hooks, and frozen typed-sequent and zero-Mathlib Lean 4 axiom verification.",
+  "version": "6.1.0",
+  "description": "Cross-client engineering configuration and verification for scientific computing, CFD, FEA and high-performance computing (HPC). Includes version-aware CLI and model discovery, ownership-aware installation, lifecycle hooks, coverage and release checks, project-scoped exports, and independent replay for the typed-sequent and Lean verification tools.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
     "url": "https://github.com/Xinyu-Li-1997"
@@ -13,7 +13,7 @@
   "license": "Apache-2.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "只读体检本机四客户端配置漂移、模型目录及 Windows 与 WSL2 双侧状态",
+    "检查 Windows 与 WSL 的客户端版本、模型来源和已安装配置，列出未确认项",
     "运行 peer-agent 开展跨端只读审查，或按 cae-axioms 执行核心公理核验",
     "全仓运行 check-grounding --strict --doc-hygiene 核查文档事实与卫生"
   ],

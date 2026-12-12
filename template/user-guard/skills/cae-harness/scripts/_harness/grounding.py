@@ -100,7 +100,7 @@ _GROUNDING_REPO_SCRIPT_TOKENS = (
     'install.py', 'install.ps1', 'install.sh',
     'cae_harness.py', '$harness', '${harness}', '%harness%', '_harness',
     'axiom_gate.py', 'axiom_kernel.py', '$axiom_gate', '${axiom_gate}', '%axiom_gate%', '$axiom_kernel', '${axiom_kernel}', '%axiom_kernel%', '_axiom_lib',
-    'fleet_state.py', 'ccswitch_admin.py', 'router.py',
+    'fleet_state.py', 'ccswitch_admin.py', 'coverage_gate.py', 'release_gate.py', 'peer_agent.py',
     'handoff_gate.py', 'status_guard.py', 'reply_repeat_guard.py',
     'user_words.py', 'session_context_loader.py', 'uguard_hook.py',
     'update-cc-switch-wsl.sh', 'launch-cc-switch-wsl.sh',
@@ -1718,7 +1718,13 @@ _TEX_LAYOUT_LEN_RE = re.compile(
     r'(?P<unit>pt|bp|mm|cm|in|dd|cc|sp|em|ex|mu|\\(?:textwidth|linewidth|columnwidth|paperwidth|paperheight|baselineskip))\b'
 )
 _TEX_TABULAR_REPEAT_RE = re.compile(r'\*\{\s*\d+\s*\}')
-_LENGTH_UNITS = r'(?:mm|cm|in|m)'
+_SCALAR_UNITS = {
+    'Pa': ('Pa', '1'), 'kPa': ('Pa', '1000'), 'MPa': ('Pa', '1e6'), 'GPa': ('Pa', '1e9'),
+    'mPa': ('Pa', '.001'), 'J': ('J', '1'), 'kJ': ('J', '1000'), 'MJ': ('J', '1e6'),
+    'K': ('K', '1'), 'kg': ('kg', '1'), 'g': ('kg', '.001'), 'N': ('N', '1'),
+    'kN': ('N', '1000'), 's': ('s', '1'), 'ms': ('s', '.001'), 'W': ('W', '1'),
+}
+_SCALAR_UNIT_PATTERN = r'(?:' + '|'.join([*_SCALAR_UNITS, 'mm', 'cm', 'in', 'm']) + ')'
 _LENGTH_TO_MM = {'mm': Decimal('1'), 'cm': Decimal('10'), 'm': Decimal('1000'), 'in': Decimal('25.4')}
 _UNIT_GAP = r'(?:[ \t\n~]|\\[,;: ])*'
 _UNIT_POWER = r'(?:\^\{[+-]?\d+\}|\^[+-]?\d+|[⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+)'
@@ -1727,17 +1733,17 @@ _UNIT_COMPOUND_PART = (
     rf'(?:{_UNIT_GAP}{_UNIT_POWER}|{_UNIT_GAP}(?:[/·⋅*]|\\cdot\b|\\times\b){_UNIT_GAP}{_UNIT_ATOM}'
     rf'|(?:[ \t~]|\\[,;: ])+{_UNIT_ATOM}{_UNIT_POWER})'
 )
-_LENGTH_SUFFIX_RE = re.compile(
+_SCALAR_SUFFIX_RE = re.compile(
     rf'(?P<spacing>{_UNIT_GAP})(?:(?P<delimiter>\$\$?|\\[()\[\]]){_UNIT_GAP})?'
-    rf'(?:\\(?:mathrm|text)\{{(?P<upright>{_LENGTH_UNITS})(?P<compound>{_UNIT_COMPOUND_PART}*)\}}'
-    rf'|(?P<plain>{_LENGTH_UNITS})(?![A-Za-z0-9_]))'
+    rf'(?:\\(?:mathrm|text)\{{(?P<upright>{_SCALAR_UNIT_PATTERN})(?P<compound>{_UNIT_COMPOUND_PART}*)\}}'
+    rf'|(?P<plain>{_SCALAR_UNIT_PATTERN})(?![A-Za-z0-9_]))'
 )
 _COMPOUND_UNIT_RE = re.compile(rf'{_UNIT_COMPOUND_PART}+')
 _SCI_CONSERVATION_NUM_RE = re.compile(
     r'(?<![A-Za-z0-9_\\])(?:'
     r'(?P<t_m>[+-]?(?:\d+\.\d+|\d+|\.\d+))\s*(?:\\times|\\cdot)\s*10\s*\^\s*(?:\{\s*(?P<t_e1>[+-]?\d+)\s*\}|(?P<t_e2>[+-]?\d))'
     rf'|(?:(?P<sci>[+-]?(?:\d+\.\d+|\d+|\.\d+)[eE][+-]?\d+)|(?P<num>[+-]?(?:\d+\.\d+|\.\d+|\d+)))'
-    rf'(?:(?![A-Za-z0-9_])|(?={_LENGTH_UNITS}(?![A-Za-z0-9_])))'
+    rf'(?:(?![A-Za-z0-9_])|(?={_SCALAR_UNIT_PATTERN}(?![A-Za-z0-9_])))'
     r')'
 )
 _TEX_MATH_SPAN_RE = re.compile(
@@ -1882,7 +1888,7 @@ def _tex_conservation_text(text: str, *, theorem: bool = False) -> str:
 
 
 def _tex_measurement(text, nm, value, math_span):
-    suffix = _LENGTH_SUFFIX_RE.match(text, nm.end())
+    suffix = _SCALAR_SUFFIX_RE.match(text, nm.end())
     if not suffix:
         return None
     unit = suffix['plain'] or suffix['upright']
@@ -1908,24 +1914,24 @@ def _tex_measurement(text, nm, value, math_span):
             opening, closing = delimiter, expected
             end += len(expected)
     # 数学中的斜体 m 可为变量；散文中的 "12 in the sample" 是介词用法。
-    if suffix['plain'] == 'm' and not tail_units and (opening or (in_math and not delimiter and not suffix['spacing'].strip())):
+    if suffix['plain'] in {'m','s','N','J','W','K','g'} and not tail_units and (opening or (in_math and not delimiter and not suffix['spacing'].strip())):
         return None
     if suffix['plain'] == 'in' and (suffix['spacing'].isspace() or delimiter) and not opening and not tail_units:
         tail = text[end:].lstrip(' \t\n')
         if tail and tail[0] not in '.,;:!?)]}$\f':
             return None
+    if unit.endswith('Pa') and not tail_units:
+        viscosity = re.match(r'(?:[ \t~·⋅*]|\\[,; ]|\\cdot\b)+(?:s\b|\\(?:mathrm|text)\{s\})', text[end:])
+        if viscosity:
+            end += viscosity.end()
+            tail_units = '*s'
     if tail_units:
         # 复合单位只核对写出的单位序列，不换算一般量纲。
         tail_units = re.sub(r'\\(?:mathrm|text)\{([A-Za-zµ]+)\}', r'\1', tail_units)
         tail_units = re.sub(r'(?:[ \t\n~]|\\[,;: ])+', ' ', tail_units)
         unit += re.sub(r'\s*([/^·⋅*])\s*', r'\1', tail_units)
     else:
-        factor = _LENGTH_TO_MM[unit]
-        with localcontext() as ctx:
-            ctx.prec = len(value.as_tuple().digits) + len(factor.as_tuple().digits)
-            ctx.Emax, ctx.Emin = MAX_EMAX, MIN_EMIN
-            value *= factor
-        unit = 'mm'
+        value, unit = _si_value(value, unit)
     rendered = f'{_canonical_decimal_key(value)} {opening}{unit}{closing}'
     return end, value, unit, rendered
 
@@ -1992,13 +1998,26 @@ def _si_unit_symbol(expr):
 
 
 def _si_value(value, unit):
-    if unit in _LENGTH_TO_MM:
-        factor = _LENGTH_TO_MM[unit]
+    if unit in _LENGTH_TO_MM or unit in _SCALAR_UNITS:
+        if unit in _SCALAR_UNITS:
+            symbol, factor = _SCALAR_UNITS[unit]
+            factor = Decimal(factor)
+        else:
+            symbol, factor = 'mm', _LENGTH_TO_MM[unit]
         with localcontext() as ctx:
             ctx.prec = len(value.as_tuple().digits) + len(factor.as_tuple().digits)
             ctx.Emax, ctx.Emin = MAX_EMAX, MIN_EMIN
-            return value * factor, 'mm'
+            return value * factor, symbol
     return value, unit
+
+
+def _unary_sign(text,start,value):
+    sign = re.search(r'(?:^|[=(:,\[$<>])\s*([+\-−])(?:[ \t\n~]|\\[,; ])*$',text[max(0,start-64):start])
+    if sign:
+        start -= sign.end() - sign.start(1)
+        if sign[1] != '+':
+            value = value.copy_negate()
+    return start,value
 
 
 def _tex_number_values(text: str, *, unresolved=None):
@@ -2026,18 +2045,19 @@ def _tex_number_values(text: str, *, unresolved=None):
             end = unit_arg[1]
             if is_quantity:
                 val, symbol = _si_value(number, unit)
-                quantities.append((cmd.start(), end, val, symbol, f'{_canonical_decimal_key(val)} {symbol}'))
+                start, val = _unary_sign(text,cmd.start(),val)
+                quantities.append((start, end, val, symbol, f'{_canonical_decimal_key(val)} {symbol}'))
             else:
                 units[cmd.start()] = (end, unit)
             masked[cmd.start():end] = ' ' * (end - cmd.start())
     plain = ''.join(masked) if masked is not None else text
     if quantities:
-        yield from sorted((*quantities, *_plain_tex_numbers(plain, text, units)), key=lambda item: item[0])
+        yield from sorted((*quantities, *_plain_tex_numbers(plain, text, units, unresolved)), key=lambda item: item[0])
     else:
-        yield from _plain_tex_numbers(plain, text, units)
+        yield from _plain_tex_numbers(plain, text, units, unresolved)
 
 
-def _plain_tex_numbers(plain, text, units):
+def _plain_tex_numbers(plain, text, units, unresolved):
     math_spans = _TEX_MATH_SPAN_RE.finditer(text)
     math_span = next(math_spans, None)
     consumed = 0
@@ -2049,6 +2069,10 @@ def _plain_tex_numbers(plain, text, units):
             continue
         while math_span is not None and math_span.end() <= nm.start():
             math_span = next(math_spans, None)
+        start = nm.start()
+        # 保留原文偏移，识别数学赋值中的一元号，不把二元减法并入右操作数。
+        if not nm[0].startswith(('+','-')):
+            start, value = _unary_sign(plain,start,value)
         unit_pos = _SI_GAP.match(text, nm.end()).end() if units else -1
         if unit_pos in units:
             end, unit = units[unit_pos]
@@ -2057,7 +2081,10 @@ def _plain_tex_numbers(plain, text, units):
         else:
             end, value, unit, rendered = _tex_measurement(text, nm, value, math_span) or (nm.end(), value, '', None)
         consumed = end
-        yield nm.start(), end, value, unit, rendered
+        if not unit and unresolved is not None and re.match(
+                _UNIT_GAP + r'\\mathrm\{[A-Za-zµ][A-Za-zµ /.*^0-9{}-]*\}', text[nm.end():]):
+            unresolved.append(nm.end())
+        yield start, end, value, unit, rendered
 
 
 def _normalize_tex_lengths(text: str) -> str:

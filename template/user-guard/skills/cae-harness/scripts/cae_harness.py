@@ -64,73 +64,58 @@ except ImportError:
 
 
 def cmd_discover_models(args: argparse.Namespace) -> int:
-    """轻量只读扫描四端本机模型表、CLI 版本与新特性信号，输出标准 JSON 报告。"""
+    """列出命令行程序、模型目录和配置候选，保留各自的证据来源。"""
     repo_root = getattr(args, "root", None) or None
     data = discover_installed_models(repo_root=Path(repo_root) if repo_root else None)
     out_file = getattr(args, "output", "")
     if out_file:
-        p = Path(out_file)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_json(Path(out_file), data)
     if getattr(args, "json", False):
         print(json.dumps(data, indent=2, ensure_ascii=False))
     else:
         print("=== 四端模型与客户端自动发现结果 (4-Client Discovery) ===")
-        print(f"状态: {data.get('status')} | 时间: {data.get('timestamp')}")
+        print(f"探测时间 {data['timestamp']}。未调用模型，账号权限与可用额度未经验证。")
         clients = data.get("clients", {})
         for cname, cinfo in clients.items():
-            inst = cinfo.get("installed", False)
-            ver = cinfo.get("version") or "未知"
-            models = cinfo.get("models", [])
-            model_slugs = [m.get("slug") if isinstance(m, dict) else str(m) for m in models]
-            slug_preview = ", ".join(model_slugs[:5])
-            if len(model_slugs) > 5:
-                slug_preview += f" ... (+{len(model_slugs) - 5} 更多)"
-            print(f"- {cname:12s}: 安装={inst!s:5s} | 版本={ver:12s} | 模型数={len(models):2d} ({slug_preview})")
+            executable = cinfo["cli_version"] or ("版本未核实" if cinfo["installed"] else "未发现")
+            print(f"- {cname}  CLI {executable}（{cinfo['cli_status']}），"
+                  f"缓存生成版本 {cinfo['cache_client_version'] or '未知'}")
+            if cinfo["version_conflict"]:
+                choices = [f"{item['source']} {item['version'] or '未知'}"
+                           for item in cinfo["cli_candidates"]]
+                print("  检出多个版本，程序候选为 " + "、".join(choices))
+            for evidence, label in (("local_catalog", "本机目录"), ("client_config", "客户端配置"),
+                                    ("provider_config", "供应商配置"), ("profile_candidate", "基线候选")):
+                models = [m["slug"] for m in cinfo["models"] if m["evidence"] == evidence]
+                if models:
+                    print(f"  {label}（{len(models)} 项） " + "、".join(models))
+            if cinfo["issues"]:
+                print("  需复核 " + "、".join(cinfo["issues"]))
+        if data["issues"]:
+            print("配置需复核 " + "、".join(data["issues"]))
     return 0
 
 
 def _load_sync_mirror() -> Any:
-    """按单向依赖规范加载 L2 sync_mirror 模块。"""
-    try:
-        from _lib import sync_mirror
-        return sync_mirror
-    except ImportError:
-        pass
-    here = Path(__file__).resolve()
-    candidates = [
-        here.parents[3] / "hooks",
-        here.parents[2] / "hooks",
-        here.parents[4] / "template" / "user-guard" / "hooks" if len(here.parents) > 4 else here.parent,
-        Path.home() / ".gemini" / "config" / "plugins" / "user-guard" / "hooks",
-        Path.home() / ".claude" / "hooks",
-        Path.home() / ".codex" / "hooks",
-    ]
-    for cand in candidates:
-        target = cand / "_lib" / "sync_mirror.py"
-        if target.is_file():
-            if str(cand) not in sys.path:
-                sys.path.insert(0, str(cand))
-            try:
-                import importlib.util
-                spec = importlib.util.spec_from_file_location("_lib.sync_mirror", target)
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    return mod
-            except Exception:
-                pass
-    raise ImportError("无法加载 L2 sync_mirror 模块")
+    """只使用本技能安装副本或同一插件的实现。"""
+    if (_SCRIPTS_DIR / "_harness/sync_mirror.py").is_file():
+        from _harness import sync_mirror
+    else:
+        hooks = _SCRIPTS_DIR.parents[2] / "hooks"
+        if not (hooks / "_lib/sync_mirror.py").is_file():
+            raise ImportError("缺少本端同步模块，请重新安装 cae-harness")
+        sys.path.insert(0, str(hooks))
+        try:
+            from _lib import sync_mirror
+            if Path(sync_mirror.__file__).resolve() != (hooks / "_lib/sync_mirror.py").resolve():
+                raise ImportError("镜像实现来源与插件不符")
+        finally:
+            sys.path.pop(0)
+    return sync_mirror
 
 
 def cmd_sync_mirror(args: argparse.Namespace) -> int:
-    """由 L4 CLI 入口单向调用 L2 _lib/sync_mirror.py 执行镜像提纯任务。"""
-    try:
-        from _lib.sync_mirror import run_sync_mirror
-    except ImportError:
-        sm = _load_sync_mirror()
-        run_sync_mirror = getattr(sm, "run_sync_mirror", sm.sync_mirror_batch)
-
+    run_sync_mirror = _load_sync_mirror().run_sync_mirror
     dest_val = getattr(args, "dest", "")
     target_dir = Path(dest_val).expanduser() if dest_val else None
     tag_val = getattr(args, "machine_tag", "") or None
@@ -144,6 +129,8 @@ def cmd_sync_mirror(args: argparse.Namespace) -> int:
         target_dir=target_dir,
         machine_tag=tag_val,
         full=full,
+        include_home=getattr(args, "include_home", False),
+        include_cards=getattr(args, "include_cards", False),
         dry_run=dry_run,
     )
 
@@ -231,11 +218,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sm = subparsers.add_parser(sm_cmd, help="全四端云盘动静分离提纯镜像器")
         sm.add_argument("--dest", "--target-dir", dest="dest", default="", help="云盘同步目标根目录 (默认由配置或环境变量读取)")
         sm.add_argument("--machine-tag", default="", help="机器标签 (默认读取配置或环境变量，缺省 desktop)")
+        sm.add_argument("--include-home", action="store_true", help="显式包含宿主历史与工件")
+        sm.add_argument("--include-cards", action="store_true", help="附加供应商卡片允许字段")
         sm.add_argument("--full", action="store_true", help="全量导出模式 (默认增量模式)")
         sm.add_argument("--dry-run", action="store_true", help="空跑探测模式 (不实际写盘)")
         sm.add_argument("--root", default="", help="课题仓库根目录路径 (默认自动探测)")
         sm.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
 
+    for name in ("plan", "task"):
+        subparsers.add_parser(name, help="独立复演包审批与只读复演")
     return parser
 
 
@@ -248,6 +239,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     sub = raw_args[0]
     remainder = raw_args[1:]
+    if sub in ("plan","task"):
+        import packet_review
+        return packet_review.main(raw_args)
 
     if sub in ("coverage_gate", "coverage-gate"):
         return _delegate_script("coverage_gate.py", remainder)
@@ -257,21 +251,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if sub in ("peer_agent", "peer-agent"):
         return _delegate_script("peer_agent.py", remainder)
-
-    if sub in ("discover-models", "discover_models"):
-        parser = build_arg_parser()
-        args = parser.parse_args(raw_args)
-        return cmd_discover_models(args)
-
-    if sub in ("sync-mirror", "sync_mirror"):
-        parser = build_arg_parser()
-        args = parser.parse_args(raw_args)
-        return cmd_sync_mirror(args)
-
-    if sub == "check-grounding":
-        parser = build_arg_parser()
-        args = parser.parse_args(raw_args)
-        return cmd_check_grounding(args)
 
     # 默认兜底使用 build_arg_parser
     parser = build_arg_parser()
@@ -283,7 +262,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_discover_models(args)
 
     if args.subcommand in ("sync-mirror", "sync_mirror"):
-        return cmd_sync_mirror(args)
+        try:
+            return cmd_sync_mirror(args)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            print(json.dumps({"ok": False, "status": "error", "error":type(exc).__name__}))
+            return 2
 
     parser.print_help()
     return 1

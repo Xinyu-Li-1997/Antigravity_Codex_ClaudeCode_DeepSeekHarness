@@ -89,6 +89,7 @@ def canonical_spec_sha256(spec_doc: Dict[str, Any]) -> str:
     core_keys = (
         "schema_version",
         "active_batch_id",
+        "lineage_manifest",
         "cases",
         "methods",
         "cell_artifacts",
@@ -621,6 +622,15 @@ def _coverage_requirements(spec):
             reject("empty_axis" if not result else "duplicate_axis", key, "算例轴与方法轴必须非空且名称唯一")
         return result
 
+    for key in ("allow_nonfinite", "require_upstream_lineage"):
+        if key in spec and type(spec[key]) is not bool:
+            reject("invalid_spec", key, "必须为 JSON 布尔值")
+    for key in ("active_batch_id", "lineage_manifest"):
+        if key in spec and (not isinstance(spec[key], str) or (key == "lineage_manifest" and not spec[key].strip())):
+            reject("invalid_spec", key, "必须为非空字符串")
+    for key in ("allow_identical_groups", "archived_blacklist_hashes", "archived_path_globs"):
+        if key in spec:
+            labels(key)
     cases, methods = labels("cases", True), labels("methods", True)
     contracts = spec.get("data_contracts", {})
     if not isinstance(contracts, dict):
@@ -679,6 +689,95 @@ def _coverage_requirements(spec):
     return cases, methods, items, by_path, errors
 
 
+def _check_lineage_graph(root, verified, records, batch, recorded, required, archived, blacklist, report):
+    """从已验证的必交文件沿输入边遍历，错误传播至其下游必交文件。"""
+    from graphlib import TopologicalSorter, CycleError
+    from collections import defaultdict
+
+    pending = list(verified)
+    digests = dict(verified)
+    paths = set()
+    invalid = set()
+    parents = defaultdict(set)
+    identities = {}
+
+    def reject(category, name, reason, source=""):
+        report(category, name + (" <- " + source if source else ""), reason)
+        invalid.add(name)
+
+    for name in verified:
+        stat_result = (root / name).stat()
+        identity = (stat_result.st_dev, stat_result.st_ino)
+        other = identities.setdefault(identity, name)
+        if other != name:
+            reject("template_path_collision", name, "多个必交项指向同一物理文件", other)
+            invalid.add(other)
+
+    while pending:
+        name = pending.pop()
+        if name in paths:
+            continue
+        paths.add(name)
+        rec = records.get(name)
+        if not isinstance(rec, dict):
+            reject("untracked_artifact_lineage", name, "产物未登记在批次清单中")
+            continue
+        if batch and rec.get("batch_id", recorded) != batch:
+            reject("mixed_generation_data", name, "产物批次不符")
+        if str(rec.get("sha256","")).lower() != digests[name]:
+            reject("lineage_hash_mismatch", name, "产物摘要与清单不一致")
+        if not required:
+            continue
+        inputs = rec.get("upstream_inputs")
+        if not isinstance(inputs,list) or not inputs:
+            reject("missing_upstream_inputs", name, "缺少输入记录")
+            continue
+        for row in inputs:
+            if (not isinstance(row,dict) or not isinstance(row.get("path"),str)
+                    or not row["path"].strip() or not isinstance(row.get("sha256"),str)
+                    or not re.fullmatch(r"[a-fA-F0-9]{64}",row["sha256"])):
+                reject("invalid_upstream_input", name, "输入须提供路径和 SHA-256")
+                continue
+            rel = row["path"].strip()
+            if archived(rel):
+                reject("archived_upstream_input", name, "上游路径属于归档批次", rel)
+                continue
+            file, err = _resolve_under_target(root,rel)
+            if err or file is None or not file.is_file():
+                reject("missing_upstream_file", name, err or "上游文件不存在", rel)
+                continue
+            canonical = file.resolve().relative_to(root).as_posix()
+            if archived(canonical):
+                reject("archived_upstream_realpath", name, "上游实际路径属于归档批次", rel)
+                continue
+            st = file.stat()
+            canonical = identities.get((st.st_dev,st.st_ino),canonical)
+            if canonical not in digests:
+                digests[canonical] = _file_sha256(file)
+            if digests[canonical] in blacklist:
+                reject("archived_upstream_hash", name, "上游摘要已归档", rel)
+            elif row["sha256"].lower() != digests[canonical]:
+                reject("upstream_hash_drift", name, "上游摘要与磁盘不一致", rel)
+            if canonical in records or canonical in verified:
+                parents[name].add(canonical)
+                pending.append(canonical)
+
+    graph = TopologicalSorter({name:parents[name] for name in paths})
+    try:
+        graph.prepare()
+    except CycleError as exc:
+        reject("lineage_cycle",exc.args[1][0],"上游存在循环或自引用")
+    resolved = set()
+    while graph.is_active():
+        ready = graph.get_ready()
+        for name in ready:
+            if parents[name] & invalid:
+                invalid.add(name)
+        resolved.update(ready)
+        graph.done(*ready)
+    return invalid | (paths - resolved)
+
+
 def evaluate_coverage(
     target_dir: Path,
     spec_doc: Dict[str, Any],
@@ -724,7 +823,10 @@ def evaluate_coverage(
     cases, methods, expected_items, contracts, spec_errors = _coverage_requirements(spec_doc)
     violations.extend(spec_errors)
 
-    allow_nonfinite = bool(spec_doc.get("allow_nonfinite", False))
+    if spec_errors:
+        # 输入格式错误时停止展开，避免把错误类型当成真值或可迭代对象。
+        spec_doc = {}
+    allow_nonfinite = spec_doc.get("allow_nonfinite") is True
     allow_identical: Set[str] = {str(x).strip() for x in (spec_doc.get("allow_identical_groups") or []) if str(x).strip()}
     blacklist_hashes: Set[str] = {
         str(h).strip().lower() for h in (spec_doc.get("archived_blacklist_hashes") or []) if str(h).strip()
@@ -841,54 +943,14 @@ def evaluate_coverage(
                 if not isinstance(art_records, dict):
                     add_violation("missing_artifact_lineage", manifest_rel, "血缘清单缺少 artifacts 映射表")
                 else:
-                    for norm_rel, actual_digest in verified_artifacts.items():
-                        rec = art_records.get(norm_rel)
-                        if not isinstance(rec, dict):
-                            add_violation("untracked_artifact_lineage", norm_rel, "必交产物未登记在现役批次血缘清单中")
-                            continue
-                        if str(rec.get("batch_id") or recorded_batch).strip() != active_batch_id and active_batch_id:
-                            add_violation("mixed_generation_data", norm_rel, "产物登记的 batch_id 非当前唯一现役批次（新旧混引）")
-                        rec_sha = str(rec.get("sha256") or "").strip().lower()
-                        if rec_sha != actual_digest:
-                            add_violation(
-                                "lineage_hash_mismatch",
-                                norm_rel,
-                                f"磁盘产物哈希 ({actual_digest[:16]}...) 与现役血缘清单记录 ({rec_sha[:16]}...) 不一致",
-                            )
-                        upstreams = rec.get("upstream_inputs")
-                        if require_lineage:
-                            if not isinstance(upstreams, list) or not upstreams:
-                                add_violation("missing_upstream_inputs", norm_rel, "血缘记录缺少非空 upstream_inputs 原始数据溯源")
-                            else:
-                                for up_entry in upstreams:
-                                    up_rel = str(up_entry.get("path") if isinstance(up_entry, dict) else up_entry).strip()
-                                    up_expected_sha = (
-                                        str(up_entry.get("sha256") or "").strip().lower()
-                                        if isinstance(up_entry, dict)
-                                        else ""
-                                    )
-                                    if _matches_archived_glob(up_rel):
-                                        add_violation("archived_upstream_input", f"{norm_rel} <- {up_rel}", "上游数据源路径命中暂停/归档支线")
-                                        continue
-                                    up_cand, up_err = _resolve_under_target(root, up_rel)
-                                    if up_err or up_cand is None or not up_cand.is_file():
-                                        add_violation("missing_upstream_file", f"{norm_rel} <- {up_rel}", up_err or "上游数据源文件不存在")
-                                        continue
-                                    if _matches_archived_glob(up_cand.resolve().relative_to(root).as_posix()):
-                                        add_violation("archived_upstream_realpath", f"{norm_rel} <- {up_rel}", "上游数据源真实路径命中归档支线")
-                                        continue
-                                    up_digest = _file_sha256(up_cand)
-                                    if up_digest in blacklist_hashes:
-                                        add_violation("archived_upstream_hash", f"{norm_rel} <- {up_rel}", "上游数据源哈希命中历史作废黑名单")
-                                    elif up_expected_sha and up_digest != up_expected_sha:
-                                        add_violation("upstream_hash_drift", f"{norm_rel} <- {up_rel}", "上游数据源磁盘哈希与血缘记录不一致")
+                    failed_content_paths.update(_check_lineage_graph(
+                        root, verified_artifacts, art_records, active_batch_id, recorded_batch,
+                        require_lineage, _matches_archived_glob, blacklist_hashes, add_violation))
 
-    for violation in violations[lineage_start:]:
-        if violation["category"] in {"missing_lineage_manifest", "invalid_lineage_manifest",
-                                      "batch_id_mismatch", "missing_artifact_lineage"}:
-            failed_content_paths.update(verified_artifacts)
-        else:
-            failed_content_paths.add(violation["item"].split(" <- ", 1)[0])
+    if any(v["category"] in {"missing_lineage_manifest","invalid_lineage_manifest",
+                             "batch_id_mismatch","missing_artifact_lineage"}
+           for v in violations[lineage_start:]):
+        failed_content_paths.update(verified_artifacts)
     passed = len(verified_artifacts.keys() - failed_content_paths)
     pending = len(set(pending_artifacts) - failed_content_paths)
     return {

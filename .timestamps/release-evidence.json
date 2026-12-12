@@ -1,0 +1,620 @@
+{
+  "repository": "Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
+  "workflow": ".github/workflows/ci.yml",
+  "through": "V6.0.4",
+  "missing_evidence": null,
+  "versions": [
+    {
+      "tag": "V1.0.0",
+      "commit": "248936ffaec04e86b3adbdf3cdaeb58218a9a58d",
+      "plugin_version": "1.15.1",
+      "release_id": 447653598,
+      "main": {
+        "run_id": 43858091183,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.17.6",
+      "commit": "898446881b27e1496d990e029126706fde1dd65c",
+      "plugin_version": "1.17.6",
+      "release_id": 452149076,
+      "main": {
+        "run_id": 44649930889,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.3",
+      "commit": "0b2c5e0f0cbd04efd88c5fd3c13f8b96e2126f51",
+      "plugin_version": "1.18.3",
+      "release_id": 453792277,
+      "main": {
+        "run_id": 44914697415,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.4",
+      "commit": "e7ccfdd7bf6cb7cfc067c16914261bc2d969b460",
+      "plugin_version": "1.18.4",
+      "release_id": 453844707,
+      "main": {
+        "run_id": 44923564552,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.5",
+      "commit": "6f8cc2ff7e787d45cae4942ef083b306fec226e4",
+      "plugin_version": "1.18.5",
+      "release_id": 454010498,
+      "main": {
+        "run_id": 44953815802,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.6",
+      "commit": "263aa9ce1f67380267e4681cdd12fe43b9017c0b",
+      "plugin_version": "1.18.6",
+      "release_id": 454058735,
+      "main": {
+        "run_id": 44961697261,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.7",
+      "commit": "8d7b0ab35a0ef8a3e9cec9daa7c5b10b55af643b",
+      "plugin_version": "1.18.7",
+      "release_id": 454127672,
+      "main": {
+        "run_id": 44973112308,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.8",
+      "commit": "b9f4be681fd8389353b8160d8654874d6242cd3b",
+      "plugin_version": "1.18.8",
+      "release_id": 454322392,
+      "main": {
+        "run_id": 45004045901,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.9",
+      "commit": "d5d79c0e0e0006b35bbc2be37715a7ea1881cdab",
+      "plugin_version": "1.18.9",
+      "release_id": null,
+      "main": {
+        "run_id": 45083771981,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.10",
+      "commit": "21548837be176f1b9a9e7b1d9d5aff14b791bb1e",
+      "plugin_version": "1.18.10",
+      "release_id": 454886094,
+      "main": {
+        "run_id": 45093126011,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.11",
+      "commit": "a525d3ac8648a46a6cdd47ce95322e80e609f464",
+      "plugin_version": "1.18.11",
+      "release_id": 456223132,
+      "main": {
+        "run_id": 45310136713,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.12",
+      "commit": "d9330448e824177ed2d9ac0a12cf73a0e90a4583",
+      "plugin_version": "1.18.12",
+      "release_id": 456445520,
+      "main": {
+        "run_id": 45350693916,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V1.18.13",
+      "commit": "6c3658fa5de21c44df6cb546e72cbb91c7c0785c",
+      "plugin_version": "1.18.13",
+      "release_id": 457648070,
+      "main": {
+        "run_id": 45545942968,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.0.0",
+      "commit": "2e6b600c32b1fa2a7176881b45b094554a6a43ad",
+      "plugin_version": "2.0.0",
+      "release_id": 457739636,
+      "main": {
+        "run_id": 45562121089,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.0.1",
+      "commit": "b9b532d0aa4ae2490c068d728689d838de686a54",
+      "plugin_version": "2.0.1",
+      "release_id": 457773702,
+      "main": {
+        "run_id": 45567651814,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.0.2",
+      "commit": "a6c0c7365bfa3867ce4a799beb00b5f7f70d64c4",
+      "plugin_version": "2.0.2",
+      "release_id": 458670013,
+      "main": {
+        "run_id": 45702913791,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.0.3",
+      "commit": "6248155c434d39798c44534239a24745757dd439",
+      "plugin_version": "2.0.3",
+      "release_id": 458763796,
+      "main": {
+        "run_id": 45720746208,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.0.5",
+      "commit": "d55777c686ae544cf00bc457571f1320f426ba49",
+      "plugin_version": "2.0.5",
+      "release_id": 459005829,
+      "main": {
+        "run_id": 45760648467,
+        "attempt": 2,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.0.6",
+      "commit": "1b17a3464ed11b3fb895db1dda581c848c2bc3d6",
+      "plugin_version": "2.0.6",
+      "release_id": 459123147,
+      "main": {
+        "run_id": 45781770707,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.1.0",
+      "commit": "6d80aa70ad5a7d77857d263db546a8d8b18b5749",
+      "plugin_version": "2.1.0",
+      "release_id": 461388958,
+      "main": {
+        "run_id": 46122234214,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.1.1",
+      "commit": "286bbc23ae50c3cedb0edc85cc8d11e90ac26e40",
+      "plugin_version": "2.1.1",
+      "release_id": 461440101,
+      "main": {
+        "run_id": 46129933015,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V2.1.2",
+      "commit": "a7c0e3f0cf16ab2e83c1c30bfa36163fcb3100ce",
+      "plugin_version": "2.1.2",
+      "release_id": 461504694,
+      "main": {
+        "run_id": 46139298290,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V3.0.0",
+      "commit": "719806cd0deee5380c1ccf716b93ebe5e4bbf2b9",
+      "plugin_version": "3.0.0",
+      "release_id": 461603618,
+      "main": {
+        "run_id": 46151432811,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": null
+    },
+    {
+      "tag": "V3.0.1",
+      "commit": "85f95574f9a88719c99efc6e29e971ea0d792849",
+      "plugin_version": "3.0.1",
+      "release_id": 462009505,
+      "main": {
+        "run_id": 46214352895,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "tag_run": {
+        "run_id": 46214359590,
+        "attempt": 1,
+        "conclusion": "failure"
+      }
+    },
+    {
+      "tag": "V3.0.2",
+      "commit": "8705cc9e08b88bb90417e5dae8e070b67305c367",
+      "plugin_version": "3.0.2",
+      "release_id": null,
+      "main": {
+        "run_id": 46427217426,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "tag_run": {
+        "run_id": 46427229637,
+        "attempt": 1,
+        "conclusion": "failure"
+      }
+    },
+    {
+      "tag": "V3.0.3",
+      "commit": "a8bfea64532eaca80ebd759d1e5d72b909ca2836",
+      "plugin_version": "3.0.3",
+      "release_id": 463463707,
+      "main": {
+        "run_id": 46432514725,
+        "attempt": 2,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 46432524450,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V3.0.4",
+      "commit": "ac5de7d3c47bf0bc205e4ecb2f60b23a6955a17d",
+      "plugin_version": "3.0.4",
+      "release_id": 464245440,
+      "main": {
+        "run_id": 46566972747,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 46566981359,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V3.0.5",
+      "commit": "00f01843a9ec6bb6912fd33dad9f004b18a0ac70",
+      "plugin_version": "3.0.5",
+      "release_id": 465070288,
+      "main": {
+        "run_id": 46692412015,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 46692424863,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V3.1.0",
+      "commit": "49fec709c8fba5f30fbdf71d46a8a8920f56a757",
+      "plugin_version": "3.1.0",
+      "release_id": null,
+      "main": {
+        "run_id": 46800432394,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "tag_run": {
+        "run_id": 46800440725,
+        "attempt": 1,
+        "conclusion": "failure"
+      }
+    },
+    {
+      "tag": "V3.1.1",
+      "commit": "f9c30655f6e7e4c4c28373e0a74227adbb789b48",
+      "plugin_version": "3.1.1",
+      "release_id": 465794757,
+      "main": {
+        "run_id": 46804583763,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 46804592317,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V3.1.2",
+      "commit": "0cf607dfc441b50a841d7050700a74755bb188c0",
+      "plugin_version": "3.1.2",
+      "release_id": 466177522,
+      "main": {
+        "run_id": 46866993224,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 46866993216,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V3.2.0",
+      "commit": "eefdb50f78c7c0de511b55a74228773dd22b4926",
+      "plugin_version": "3.2.0",
+      "release_id": 467099427,
+      "main": {
+        "run_id": 47006455312,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 47006464769,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V4.0.0",
+      "commit": "1c560e3ebbf358635dff7021cfaf1628093d05e2",
+      "plugin_version": "4.0.0",
+      "release_id": 470888826,
+      "main": {
+        "run_id": 47606040732,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "tag_run": {
+        "run_id": 47606047305,
+        "attempt": 1,
+        "conclusion": "failure"
+      }
+    },
+    {
+      "tag": "V4.0.1",
+      "commit": "4025bb6d705131dba7870a371c73520bf0794af4",
+      "plugin_version": "4.0.1",
+      "release_id": 470971802,
+      "main": {
+        "run_id": 47619012740,
+        "attempt": 2,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 47619019576,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V4.0.2",
+      "commit": "951cb078c5b277ba9e2f68b7d8f1995b4ed1b08d",
+      "plugin_version": "4.0.2",
+      "release_id": 471328061,
+      "main": {
+        "run_id": 47670438679,
+        "attempt": 1,
+        "conclusion": "failure"
+      },
+      "tag_run": {
+        "run_id": 47670446151,
+        "attempt": 1,
+        "conclusion": "failure"
+      }
+    },
+    {
+      "tag": "V4.0.3",
+      "commit": "6cf5220d0b529694166ca5389bcb4a24f3755b26",
+      "plugin_version": "4.0.3",
+      "release_id": 471677796,
+      "main": {
+        "run_id": 47723513080,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 47725462770,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V5.0.0",
+      "commit": "fba396fdee2fe40cfe80ddeeb7d3d65a608fcd8f",
+      "plugin_version": "5.0.0",
+      "release_id": 472109309,
+      "main": {
+        "run_id": 47790732102,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 47794949334,
+        "attempt": 2,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V5.1.0",
+      "commit": "1174ec71169e6799ad6785cbce7d44fc34a69b58",
+      "plugin_version": "5.1.0",
+      "release_id": 473236320,
+      "main": {
+        "run_id": 47983964745,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 47986617019,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V5.1.1",
+      "commit": "2a1497a28ff61681e3e5fcd32eb306fe9894ccce",
+      "plugin_version": "5.1.1",
+      "release_id": 474231956,
+      "main": {
+        "run_id": 48137868144,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 48143032850,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V6.0.0",
+      "commit": "f65ca3a496c6320f648ed0ecb5bc07fac1e43bd7",
+      "plugin_version": "6.0.0",
+      "release_id": null,
+      "main": {
+        "run_id": 48355271074,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 48357033212,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V6.0.1",
+      "commit": "ec9db8f0766989f72b7b382f7765bfda72999224",
+      "plugin_version": "6.0.1",
+      "release_id": 475668846,
+      "main": {
+        "run_id": 48376855735,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 48378692185,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V6.0.2",
+      "commit": "e6a22b65e3c2e458779d11d6c6168f3846a89320",
+      "plugin_version": "6.0.2",
+      "release_id": 476170778,
+      "main": {
+        "run_id": 48470320993,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 48471422309,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V6.0.3",
+      "commit": "dd4a520a1d4d9f8271b4af83b8fc30673657fa14",
+      "plugin_version": "6.0.3",
+      "release_id": 476199347,
+      "main": {
+        "run_id": 48473658061,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 48476119238,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V6.0.4",
+      "commit": "c471cb01a226bb471a5b0c846c795a577be2d132",
+      "plugin_version": "6.0.4",
+      "release_id": 476793845,
+      "main": {
+        "run_id": 48556034538,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 48567447140,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    }
+  ]
+}

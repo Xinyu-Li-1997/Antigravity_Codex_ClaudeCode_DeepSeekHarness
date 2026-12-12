@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1040" viewBox="0 0 1440 1040" role="img" aria-labelledby="title desc">
-  <title id="title">五层单向依赖结构（L4 → L3 → L2 → L1 → L0）与模块边界</title>
+  <title id="title">五层单向依赖结构与模块边界</title>
   <desc id="desc">展示仓库从 L4 到 L0 的五层单向模块依赖关系：L4 配置分发与探测、L3 跨客户端协作与子代理卡片、L2 客户端生命周期钩子、L1 独立静态核验脚本与 L0 标准库安全原语。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
@@ -32,7 +32,7 @@
     .link-purple { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-dasharray: 6 4; marker-end: url(#arrow-purple); }
   </style>
   <rect width="1440" height="1040" rx="18" fill="#f3f6fb"/>
-  <text x="32" y="46" class="title">五层单向依赖结构（L4 → L3 → L2 → L1 → L0）与模块边界</text>
+  <text x="32" y="46" class="title">五层单向依赖结构与模块边界</text>
   <text x="32" y="74" class="subtitle">由 AST 静态测试校验导入方向：仅允许上层调用下层，确保生命周期钩子保持轻量，不引入上层大型校验模块。</text>
 
   <!-- Row 1 -->
@@ -109,8 +109,8 @@
     <text x="760" y="612" class="body">• DeepSeek Harness（dsh）：内置 plan、/goal、/compact、subagent、workflow</text>
     <text x="774" y="638" class="body">与 ask_user 提问卡；无外部钩子，依托受管规则、内置文件沙箱与静态校验脚本运行。</text>
     <text x="760" y="680" class="body">• 单向分层 AST 静态测试（test_v60_ast_layering_offline.py）：</text>
-    <text x="774" y="706" class="body">静态解析全仓全部 Python 模块导入语句，强制约束 L4 → L3 → L2 → L1 → L0；</text>
-    <text x="774" y="732" class="body">确保 L2 生命周期钩子绝不反向导入上层脚本，维持低启动开销与依赖清晰。</text>
+    <text x="774" y="706" class="body">解析 Python 模块导入，核对 L1 与 L2 互不依赖。</text>
+    <text x="774" y="732" class="body">L1 科研校验和 L2 生命周期钩子共用 L0 安全原语。</text>
     <text x="760" y="768" class="body">• 原文件行号复核（规则 R6）：本端子代理与跨端调用返回结论仅作为排查线索，</text>
     <text x="774" y="794" class="body">采纳前主会话须亲自打开原文件核对精确行号、退出码与离散格式前提。</text>
   </g>

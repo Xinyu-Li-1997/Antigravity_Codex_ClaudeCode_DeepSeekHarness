@@ -30,6 +30,7 @@ if str(_HARNESS_SCRIPT.parent) not in sys.path:
 
 from _lib.sync_mirror import (
     _deep_sanitize_dict,
+    _detect_os_side,
     _sanitize_yaml_content,
     export_artifacts_plate,
     export_cc_switch_plate,
@@ -222,7 +223,8 @@ class TestCCSwitchSecretStripping(unittest.TestCase):
         raw_password = "Super" + "SecretPassword999!"
         raw_bearer = "Bearer " + "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummy_secret_jwt_token"
 
-        with sqlite3.connect(str(self.db_path)) as con:
+        from contextlib import closing
+        with closing(sqlite3.connect(str(self.db_path))) as con:
             con.execute("""
                 CREATE TABLE providers (
                     id TEXT PRIMARY KEY,
@@ -408,7 +410,11 @@ class TestIncrementalAndHookIntegration(unittest.TestCase):
             self.assertEqual(res2.get("status"), "ok")
             self.assertGreaterEqual(res2.get("total_exported"), 1)
             # 检查输出
-            conv_md = sync_dir / "mirrors" / "desktop" / "conversations" / "codex_inc_sess_101.md"
+            import hashlib
+            key = hashlib.sha256(os.fsencode(os.path.normcase(str(self.tmp.resolve())))).hexdigest()[:24]
+            base = sync_dir / "mirrors" / "desktop"
+            self.assertFalse((base / "conversations").exists())
+            conv_md = base / _detect_os_side() / key / "conversations" / "codex_inc_sess_101.md"
             self.assertTrue(conv_md.is_file())
             content = conv_md.read_text(encoding="utf-8")
             self.assertIn("增量任务输入", content)

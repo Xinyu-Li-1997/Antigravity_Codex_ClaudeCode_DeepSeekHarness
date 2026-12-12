@@ -384,6 +384,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "template/user-guard/skills/cae-harness/fleet_profile.json",
         "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
         "template/user-guard/skills/cae-harness/scripts/peer_agent.py",
+        "template/user-guard/skills/cae-harness/scripts/packet_review.py",
         "template/user-guard/skills/cae-harness/scripts/coverage_gate.py",
         "template/user-guard/skills/cae-harness/scripts/release_gate.py",
         "template/user-guard/skills/cae-writing/SKILL.md",
@@ -414,7 +415,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         (repo_root / "template" / "_shared", {".json", ".md", ".py"}),
         (repo_root / ".github" / "ISSUE_TEMPLATE", {".md", ".yml", ".yaml"}),
         (repo_root / ".github" / "workflows", {".yml", ".yaml"}),
-        (repo_root / "tests", {".py"}),
+        (repo_root / "tests", {".py", ".json"}),
     )
     for extra_dir, suffixes in scan_specs:
         _reject_link(extra_dir)
@@ -457,7 +458,14 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
                 _reject_link(lean_f)
                 if lean_f.is_file():
                     core_paths.append(lean_f.relative_to(repo_root).as_posix())
-    return list(dict.fromkeys(core_paths))
+    archive = repo_root / ".timestamps"
+    _reject_link(archive)
+    if archive.is_dir():
+        for item in archive.rglob("*"):
+            _reject_link(item)
+            if item.is_file():
+                core_paths.append(item.relative_to(repo_root).as_posix())
+    return sorted(set(core_paths), key=lambda key: key.encode("utf-8"))
 
 
 def _repo_meta(repo_root: Path) -> Dict[str, str]:

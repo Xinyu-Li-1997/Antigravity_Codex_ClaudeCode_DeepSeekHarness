@@ -3,9 +3,9 @@
 """
 test_v60_ast_layering_offline.py - Python AST 单向无环依赖分层门禁 (L0~L4)。
 
-严格依据 SPEC.md 第 1 章与第 5.1 节形式化公理同构架构定义：
+按仓库规则划分生产模块：
   L0: 纯标准库安全原语底座 (hooks/_lib/{uguard_core,fs_safety,process_guard,hook_io,__init__})
-  L1: 科研领域技能与确定性防伪门禁层 (cae-axioms, coverage_gate, release_gate, grounding, upstream_audit, config, catalog)
+  L1: 科研领域技能与确定性防伪门禁层 (cae-axioms, coverage_gate, release_gate, grounding, upstream_audit, config)
   L2: 宿主生命周期微内核层 (hooks/{uguard_hook,status_guard,reply_repeat_guard,handoff_gate,session_context_loader,user_words}, _lib/{transcript_adapter,adaptive_policy,sync_mirror})
   L3: 跨端编排与子代理层 (peer_agent.py, ccswitch_admin.py)
   L4: 顶层元更新统领层 (install.py, cae_harness.py, fleet_state.py)
@@ -44,13 +44,15 @@ OPTIONAL_VENDOR_PACKAGES = {"PIL", "pypdfium2", "zstandard"}
 
 
 def classify_layer(rel_path: str) -> int:
-    """按 SPEC.md 将仓库 Python 源码文件严格映射至 L0 ~ L4。"""
+    """按 AGENTS.md 将仓库 Python 源码文件严格映射至 L0 ~ L4。"""
     normalized = rel_path.replace("\\", "/")
 
     # L0: 纯标准库安全原语底座
     if normalized in (
         "template/user-guard/hooks/_lib/uguard_core.py",
         "template/user-guard/hooks/_lib/fs_safety.py",
+        "template/user-guard/hooks/_lib/grant_git.py",
+        "template/user-guard/hooks/_lib/action_grants.py",
         "template/user-guard/hooks/_lib/process_guard.py",
         "template/user-guard/hooks/_lib/hook_io.py",
         "template/user-guard/hooks/_lib/__init__.py",
@@ -68,7 +70,7 @@ def classify_layer(rel_path: str) -> int:
         "template/user-guard/skills/cae-harness/scripts/_harness/grounding.py",
         "template/user-guard/skills/cae-harness/scripts/_harness/upstream_audit.py",
         "template/user-guard/skills/cae-harness/scripts/_harness/config.py",
-        "template/user-guard/skills/cae-harness/scripts/_harness/catalog.py",
+        "template/user-guard/skills/cae-harness/scripts/_harness/client_binary.py",
         "template/user-guard/skills/cae-harness/scripts/_harness/__init__.py",
     ):
         return 1
@@ -81,6 +83,7 @@ def classify_layer(rel_path: str) -> int:
     if normalized in (
         "template/user-guard/skills/cae-harness/scripts/peer_agent.py",
         "template/claude/ccswitch_admin.py",
+        "template/user-guard/skills/cae-harness/scripts/packet_review.py",
     ):
         return 3
 
@@ -126,11 +129,9 @@ class AstLayeringOfflineTests(unittest.TestCase):
 
     def _resolve_target_layer(self, current_file: str, mod_name: str, level: int) -> Tuple[int, str]:
         """解析导入语句对应的目标层级。返回 (-1, 'stdlib') 表示外部/标准库。"""
-        if not mod_name and level == 1:
-            return self.file_layers[current_file], "package_relative"
 
         top = mod_name.split(".")[0]
-        if top in STDLIB_MODULES or top in OPTIONAL_VENDOR_PACKAGES:
+        if not level and (top in STDLIB_MODULES or top in OPTIONAL_VENDOR_PACKAGES):
             return -1, "stdlib"
 
         curr_dir = Path(current_file).parent
@@ -147,15 +148,15 @@ class AstLayeringOfflineTests(unittest.TestCase):
             if target_init in self.file_layers:
                 return self.file_layers[target_init], target_init
 
+            raise AssertionError(f"{current_file}: 无法解析相对导入 {mod_name}")
+
         # 2. hooks 下的 _lib 导入 (e.g. from _lib.process_guard import ...)
         if top == "_lib":
             sub = mod_name.split(".")[1] if "." in mod_name else "__init__"
             p = f"template/user-guard/hooks/_lib/{sub}.py"
             if p in self.file_layers:
                 return self.file_layers[p], p
-            p_init = "template/user-guard/hooks/_lib/__init__.py"
-            if p_init in self.file_layers:
-                return self.file_layers[p_init], p_init
+            raise AssertionError(f"{current_file}: 缺少 {mod_name}")
 
         # 3. hooks 同级模块名 (e.g. import user_words, import status_guard)
         p_hook = f"template/user-guard/hooks/{top}.py"
@@ -176,6 +177,9 @@ class AstLayeringOfflineTests(unittest.TestCase):
             if p in self.file_layers:
                 return self.file_layers[p], p
 
+        if top in ("_harness","_axiom_lib"):
+            raise AssertionError(f"{current_file}: 缺少 {mod_name}")
+
         # 6. 同目录兄弟模块 (e.g. import axiom_gate from axiom_kernel)
         p_samedir = (curr_dir / f"{top}.py").as_posix()
         if p_samedir in self.file_layers:
@@ -183,8 +187,14 @@ class AstLayeringOfflineTests(unittest.TestCase):
 
         return -1, "external"
 
+    def test_missing_local_imports_are_not_external(self):
+        source = "template/user-guard/skills/cae-harness/scripts/_harness/config.py"
+        for name, level in (("_facade",1), ("engines",1), ("_harness.dispatch",0), ("_lib.unknown",0)):
+            with self.subTest(name=name), self.assertRaises(AssertionError):
+                self._resolve_target_layer(source, name, level)
+
     def test_single_direction_ast_layering_and_no_cycles(self):
-        """严格核验五层公理同构架构 AST 单向依赖 (L4 -> L3 -> L2 -> L1 -> L0) 与 0 违规。"""
+        """严格核验五层公理同构架构 AST 单向依赖 (L4 -> L3 -> (L2 | L1) -> L0) 与 0 违规。"""
         violations: List[str] = []
         dep_graph: Dict[str, Set[str]] = {f: set() for f in self.file_layers}
 
@@ -202,12 +212,26 @@ class AstLayeringOfflineTests(unittest.TestCase):
                         dep_graph[rel].add(tgt_id)
                         self._check_violation(rel, src_layer, tgt_layer, alias.name, violations)
                 elif isinstance(node, ast.ImportFrom):
-                    tgt_layer, tgt_id = self._resolve_target_layer(rel, node.module or "", node.level)
-                    if tgt_layer == -1:
-                        continue
-                    dep_graph[rel].add(tgt_id)
-                    mod_str = ("." * node.level) + (node.module or "")
-                    self._check_violation(rel, src_layer, tgt_layer, mod_str, violations)
+                    names = ([a.name for a in node.names] if not node.module else
+                             [node.module + "." + a.name for a in node.names]
+                             if node.module in {"_lib", "_axiom_lib", "_harness"} else [node.module])
+                    for mod in names:
+                        if mod == "_harness.sync_mirror":
+                            # 安装期附送同一份 L2 实现。
+                            mod = "_lib.sync_mirror"
+                        tgt_layer, tgt_id = self._resolve_target_layer(rel, mod, node.level)
+                        if tgt_layer != -1:
+                            dep_graph[rel].add(tgt_id)
+                            self._check_violation(rel, src_layer, tgt_layer, mod, violations)
+                elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+                    if ast.unparse(node.func) in ("__import__", "import_module", "importlib.import_module"):
+                        name = node.args[0].value
+                        if isinstance(name, str):
+                            mod = name.lstrip(".")
+                            level, target = self._resolve_target_layer(rel, mod, len(name) - len(mod))
+                            if level != -1:
+                                dep_graph[rel].add(target)
+                                self._check_violation(rel, src_layer, level, mod, violations)
 
         self.assertEqual(violations, [], f"发现 AST 架构层级导入违背项:\n" + "\n".join(violations))
 

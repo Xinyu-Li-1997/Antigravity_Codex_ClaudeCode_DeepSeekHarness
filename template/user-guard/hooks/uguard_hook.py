@@ -37,11 +37,19 @@ from _lib.uguard_core import sanitize_surrogates as _sanitize_surrogates  # noqa
 import user_words  # noqa: E402
 
 
+def _peer_context():
+    return any(os.getenv(key, "").strip() not in ("", "0") for key in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH"))
+
+
 def _trigger_sync_mirror_safe(event: str, payload: Dict[str, Any], cwd: Optional[Path] = None) -> None:
     """薄调用 L2 sync_mirror 增量同步，未配置 cloud_sync_dir 0 开销静默返回，异常绝不影响主钩子。"""
     try:
         from _lib.sync_mirror import sync_mirror_incremental
-        sync_mirror_incremental(event, payload, cwd or Path.cwd())
+        if _peer_context():
+            return
+        result = sync_mirror_incremental(event, payload, cwd or Path(payload.get("cwd") or Path.cwd()))
+        if result.get("status") == "error":
+            sys.stderr.write("镜像导出未完成，请检查本地配置。\n")
     except Exception:
         pass
 
@@ -183,6 +191,8 @@ def dispatch_hook_event(
     """统一分派三端四阶段钩子事件（进程内懒加载执行，零额外子进程开销）。"""
     ev = event or str(payload.get("hookEventName") or payload.get("hook_event_name") or payload.get("eventName") or "")
 
+    if _peer_context() and ev in ("SessionStart", "PreInvocation", "PostCompact", "UserPromptSubmit"):
+        return {}
     if client == "antigravity":
         if ev in ("SessionStart", "PreInvocation"):
             import session_context_loader  # noqa: E402
@@ -191,11 +201,11 @@ def dispatch_hook_event(
             import status_guard  # noqa: E402
             return status_guard.handle_pre_tool_use(payload)
         if ev == "Stop":
-            _trigger_sync_mirror_safe(ev, payload)
+            _trigger_sync_mirror_safe(ev, {**payload, "_client":client})
             import reply_repeat_guard  # noqa: E402
             return reply_repeat_guard.handle_antigravity_stop(payload)
         if ev in ("SessionEnd", "session_end"):
-            _trigger_sync_mirror_safe(ev, payload)
+            _trigger_sync_mirror_safe(ev, {**payload, "_client":client})
             return {}
         return {}
 
@@ -240,10 +250,20 @@ def dispatch_hook_event(
         return _merge_session_start_responses(r1, r2)
 
     if ev == "UserPromptSubmit":
+        if client == "codex":
+            import time
+            from _lib import action_grants, grant_git
+            grants = action_grants.parse_grants(payload.get("prompt", ""))
+            if grants:
+                trace = action_grants.trusted_trace(payload)
+                if trace or all(g["kind"] == "revoke_all" for g in grants):
+                    action_grants.record_prompt_grants(
+                        state_dir, payload, grants, trace, time.time(),
+                        git_scope=grant_git.git_scope, local_tag_object=grant_git.local_tag_object)
         handoff = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
         if handoff.get("continue") is False:
             return handoff
-        if os.environ.get("CAE_HARNESS_DEPTH", "").strip() in ("", "0"):
+        if not _peer_context():
             try:
                 import session_context_loader  # noqa: E402
 
