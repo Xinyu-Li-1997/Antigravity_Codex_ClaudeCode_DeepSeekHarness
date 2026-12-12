@@ -1,41 +1,42 @@
-# 安全政策与漏洞披露（Security Policy）
+# 安全政策与漏洞报告
 
-本文件说明本仓库的安全覆盖范围、私密漏洞报告渠道与合理响应边界。完整法律声明与合规使用边界见 [LEGAL.md](LEGAL.md)。
+项目维护者优先处理主分支和最新稳定版的安全问题。早期版本原则上不单独提供补丁。报告旧版本的问题时，请注明其在现行版本中的复现情况，无法确认时注明尚未核实。
 
-## 一、支持范围
+## 一、受理范围
 
-本仓库原则上仅针对 `main` 分支及最新发布的稳定版本提供安全修复维护。历史旧版本与未合并分支原则上不单独回溯补丁。
+| 问题类型 | 受理方式 |
+| --- | --- |
+| 安装、升级或卸载误改个人文件，目录保护失效，授权超出批准范围 | 通过本仓库私密报告 |
+| 钩子、模型探测、供应商配置、跨端调用、会话恢复或云盘导出泄露数据 | 通过本仓库私密报告 |
+| 检查器、证明编译、独立复演或发布流程出现未授权执行、越界访问、证据替换或验签失效 | 通过本仓库私密报告 |
+| 数值结果、推导判定或文档有误，未涉及安全风险 | 使用公开缺陷模板，提供可公开的合成示例和适用条件 |
+| 客户端、外部服务、编译器或第三方库自身的漏洞 | 向相应供应商或项目报告。本仓库的调用或配置若另有缺陷，可同时私密告知维护者 |
 
-| 类别 | 是否在本仓库安全范围内 | 说明 |
-| --- | --- | --- |
-| 本仓库脚本、安装器与钩子 | 是 | 覆盖 `install.py`、`install.ps1`、`install.sh`、`cae_harness.py`、`peer_agent.py`、`coverage_gate.py`、`release_gate.py`、`axiom_kernel.py`、`axiom_gate.py` 及 `_axiom_lib/`、内置 Lean 签名库与 `KernelAudit.lean`、`fleet_state.py`、三端微内核生命周期钩子调度器 `uguard_hook.py`、4 个事件处理脚本、`user_words.py` 及 `hooks/_lib/`、`ccswitch_admin.py` 与辅助 Shell 脚本 |
-| 文档脱敏、静默执行与状态机守卫 | 是 | 覆盖路径边界校验、符号链接防御、凭据脱敏规则、`axiom_gate.py` 探针显式授权（`--allow-probe-exec`）与复演包零自动执行边界及 CI 回归测试 |
-| 第三方官方客户端、编译器与服务 | 否 | Antigravity、Codex、Claude Code、DeepSeek Harness（DSH）、CC Switch、Zotero、`zotero-mcp`、Lean 4 / `elan` 及上游模型接口的安全问题请直接向对应厂商或项目方报告 |
-| 用户自建代理与外部环境 | 否 | 用户本机操作系统、外部网络代理及自行填写的密钥保管由用户自行负责 |
+商标、署名、许可和私人信息移除请求应按[法律说明](LEGAL.md)第六节处理。
 
-## 二、私密漏洞报告渠道
+## 二、私密报告与应急处置
 
-为防止未修复细节被滥用，请**不要**在公开 Issue、Pull Request 或公开评论区直接披露尚未修复的安全漏洞细节或可利用载荷。
+**请使用 [GitHub 私密漏洞报告](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/security/advisories/new)。** 可从仓库的 Security 页面选择 Report a vulnerability。不要在公开 Issue、拉取请求、提交说明或评论中披露未修复的利用细节。如果通道暂时不可用，请只公开提示维护者检查报告入口。
 
-请优先通过 GitHub 仓库的 **Security** 标签页中的 **Report a vulnerability**（GitHub Private Vulnerability Reporting）提交私密安全报告。该功能由 GitHub 平台托管，相关数据的存储与访问边界受 GitHub 平台隐私与安全条款约束。报告中建议附带以下四项信息：
+若已发生泄露，请立即停止相关同步或调用，通过服务方撤销或轮换受影响的凭据，并检查共享目录、历史记录与接收范围。限制原始记录的访问权限。删除当前文件无法撤回他人已经获得的副本。
 
-1. 受影响的文件路径、函数或命令行参数。
-2. 最小可复现步骤与运行环境（如 Windows、WSL2 或 Linux 及 Python 版本）。
-3. 潜在安全影响评估（如越界写入、符号链接穿越、本地凭据泄露或命令注入）。
-4. 若已有修复思路，可一并附上补丁建议。
+请在授权的隔离环境中使用合成材料复现。报告应包括以下信息。
 
-**脱敏提醒**：提交安全报告时请彻底清除真实 API Key、访问令牌、真实用户名路径、内网 IP 与未公开课题数据。
+1. 受影响的标签或提交、运行环境、组件及必要的配置条件。
+2. 最小复现步骤、预期限制和实际行为，注明相关文件和行号。
+3. 影响范围、已采取的措施以及仍不确定的事项。
+4. 如有修复建议，请提供脱敏后的说明和验证结果。
 
-## 三、合规测试边界与响应预期
+即使经私密通道，也请移除密钥、真实会话、个人标识、内部地址、主机信息及未公开的研究数据。避免附上完整配置、数据库、仓库镜像和未经处理的截图。不得在他人的设备或服务上进行未获授权的测试。
 
-- **禁止越界测试**：请遵守《网络产品安全漏洞管理规定》及适用网络安全法规，仅在您拥有合法权限的本地隔离沙箱环境中复现本仓库脚本问题；不应针对任何第三方模型接口、厂商服务器或他人主机实施未经授权的扫描、压力测试或越权探测。
-- **响应预期与无赏金说明**：本项目为个人维护的非商业开源仓库，未设立任何漏洞赏金计划，不提供资金报酬。维护者将在合理时间内尽力核实并修复确认属实的安全缺陷，但不承诺商业级固定响应时限或服务等级担保。
-- **协调披露**：经核实并完成补丁发布后，维护者将通过 GitHub Security Advisories 或 [CHANGELOG.md](CHANGELOG.md) 公开说明修复内容。
+## 三、修复与披露
 
----
+维护者将核实影响版本与复现条件，评估临时缓解措施并协调修复。确认修复后，将通过 GitHub 安全公告或[更新日志](CHANGELOG.md)说明影响、修复版本和必要的用户操作。公开材料不包含报告人的私人信息或未脱敏的复现数据。
 
-## English Summary
+本项目由个人维护，不设漏洞赏金，也不承诺固定响应期限。请在修复和披露安排明确前限制技术细节的传播。
 
-This English summary is provided for convenience only; in case of discrepancy, the Chinese text prevails.
+## English summary
 
-Please report suspected security vulnerabilities in this repository privately through GitHub **Private Vulnerability Reporting** under the **Security** tab (hosted under GitHub's platform policies) rather than opening a public issue. Only code, hooks, and verification scripts maintained in this repository (`main` branch and latest release, including `cae_harness.py`, `peer_agent.py`, `axiom_kernel.py`, `axiom_gate.py`, `_axiom_lib/`, and `KernelAudit.lean`) are in scope; vulnerabilities in third-party clients, CC Switch, Zotero, `zotero-mcp`, Lean 4 / `elan`, or upstream model providers must be reported directly to their respective vendors. Remove all real API keys, tokens, personal paths, and confidential project data before submitting a report, and keep all testing strictly inside your own local sandbox. This personal open-source project offers no bug bounty and no commercial response-time warranty; confirmed fixes are disclosed via GitHub Security Advisories or [CHANGELOG.md](CHANGELOG.md).
+Security support focuses on the default branch and the latest stable release. Report vulnerabilities in this project's tools, integrations, exports and verification procedures through [GitHub Private Vulnerability Reporting](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/security/advisories/new). Contact vendors about defects in their own software or services.
+
+If data has been exposed, stop the affected transfer and revoke or rotate compromised credentials. Share a minimal reproduction using synthetic data. Omit secrets and identifying information even in private reports. Coordinate disclosure with the maintainer. The project offers no bounty or guaranteed response time.

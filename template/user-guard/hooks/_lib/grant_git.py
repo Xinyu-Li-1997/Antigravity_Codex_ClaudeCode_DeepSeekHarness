@@ -129,6 +129,22 @@ def _valid_report(scope, report, tag, stage, obj):
             return False
     elif stage not in ("push_tag", "release_create") or not isinstance(obj, str) or not _SHA.fullmatch(obj):
         return False
+    repo = Path(scope["repo"])
+    if (repo / "install.py").is_file() and (repo / "template/user-guard/plugin.json").is_file():
+        signatures = report.get("signature")
+        if (not isinstance(signatures, dict) or signatures.get("commit") is not True
+                or report.get("privacy_checked") is not True or workflow.get("head_branch") != "main"
+                or (stage != "tag_create" and signatures.get("tag") is not True)):
+            return False
+        if stage == "release_create":
+            tagged = report.get("tag_workflow")
+            if (not isinstance(tagged, dict) or tagged.get("path") != workflow["path"]
+                    or tagged.get("head_branch") != tag
+                    or tagged.get("workflow_id") != workflow["workflow_id"]
+                    or tagged.get("run_id") == workflow["run_id"]
+                    or not all(type(tagged.get(k)) is int and tagged[k] > 0
+                               for k in ("workflow_id", "run_id", "run_attempt"))):
+                return False
     return (report.get("ok") is True and report.get("production_release_ready") is True
             and report.get("fixture_mode") is False and report.get("stage") == stage
             and report.get("local_tag_object") == obj

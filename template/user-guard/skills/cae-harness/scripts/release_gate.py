@@ -5,19 +5,21 @@
 
 打标签或发布 Release 前强制核验：
 1. 本地 Git 工作树干净且未处于 merge/rebase/cherry-pick 半态；
-2. 上游仓 plugin.json、CHANGELOG.md 和 CITATION.cff 三处版本一致且匹配目标标签。
-3. 创建阶段检查标签未占用，推送和发布阶段核对既有本地与远端标签对象；
+2. 上游正式发版核对三处版本、两处日期、公开内容和外部信任文件认可的 SSH 签名。
+3. 创建阶段检查标签未占用，推送和发布阶段核对既有本地与远端标签对象及其直接目标；
 4. 本地 HEAD 提交哈希与远端目标分支 refs/heads/<branch> 精确一致；
 5. 远端 GitHub Actions 在该精确 HEAD SHA 下所有必选跨平台矩阵作业已完成且全部 conclusion == "success"
-   仅采用同一目标分支 push 工作流的最新运行，按该运行的尝试补齐重跑作业。读取不全或未全绿均返回非零。
+   正式创建上游 Release 时另查标签 push 工作流。每次只在同一运行内补齐重跑作业。
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import json
 import os
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -55,7 +57,7 @@ def _clean_git_env() -> Dict[str, str]:
     env = dict(os.environ)
     for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
         env.pop(k, None)
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
     return env
 
 
@@ -95,10 +97,13 @@ def _parse_next_link(link_header: str) -> Optional[str]:
 def _github_json(url: str, timeout: int):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "user-guard-release-gate",
                "X-GitHub-Api-Version": "2022-11-28"}
+    req = urllib.request.Request(url, headers=headers)
     token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
     if token:
-        headers["Authorization"] = f"Bearer {token}"
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if hasattr(resp, "geturl") and resp.geturl() != url:
+            raise ValueError("GitHub API 响应地址已改变")
         return json.load(resp), _parse_next_link(resp.headers.get("Link") or "")
 
 
@@ -173,13 +178,19 @@ def fetch_workflow_jobs(owner: str, repo_name: str, head_sha: str, branch: str, 
 
     def newest_run():
         runs = _github_pages(url, "workflow_runs", timeout=timeout)
+        if not runs and re.fullmatch(r"[Vv]\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", branch):
+            # 有些端点的 branch 查询仅检索分支。按 SHA 查询后仍须逐项核对准确标签。
+            params = urllib.parse.urlencode({"head_sha": head_sha, "event": "push", "per_page": 100})
+            all_runs = _github_pages(f"{api}/actions/workflows/{workflow}/runs?{params}",
+                                     "workflow_runs", timeout=timeout)
+            runs = [row for row in all_runs if row.get("head_branch") == branch]
         if not runs:
             raise WorkflowGateError("no_ci_runs_found", "找不到该工作流在目标分支和 SHA 的 push 运行")
         run = max(runs, key=identity)
         if run.get("status") != "completed":
-            raise WorkflowGateError("ci_job_pending", f"工作流 {run['id']} 尚未完成，状态 {run.get('status')}")
+            raise WorkflowGateError("ci_job_pending", f"工作流 {run['id']} 尚未完成")
         if run.get("conclusion") != "success":
-            raise WorkflowGateError("ci_job_not_green", f"工作流 {run['id']} 已完成，结论 {run.get('conclusion')}")
+            raise WorkflowGateError("ci_job_not_green", f"工作流 {run['id']} 未通过")
         return run
 
     run = newest_run()
@@ -202,43 +213,137 @@ def fetch_workflow_jobs(owner: str, repo_name: str, head_sha: str, branch: str, 
             latest.setdefault(name, {**row, "run_attempt": att})
     if identity(newest_run()) != identity(run):
         raise ValueError("读取作业期间工作流运行发生变化")
-    return {"run_id": rid, "run_attempt": attempt, "workflow_id": run["workflow_id"], "path": path}, list(latest.values())
+    return {"run_id": rid, "run_attempt": attempt, "workflow_id": run["workflow_id"],
+            "path": path, "head_branch": branch}, list(latest.values())
 
 
-def _check_upstream_version_anchors(repo: Path, expected_version: str) -> List[Dict[str, str]]:
+def verify_release_signatures(repo: Path, head_sha: str, tag: str, tag_object: Optional[str] = None):
+    """验证提交与附注标签。只认独立维护的 SSH 信任文件，不采纳仓库内签名者设置。"""
+    def error(category, item, reason):
+        return [{"category": category, "item": item, "reason": reason}]
+
+    raw = os.environ.get("UGUARD_RELEASE_SIGNERS")
+    if not raw:
+        rc, raw, _ = _run_git(repo, ["config", "--global", "--no-includes", "--path", "--get",
+                                     "gpg.ssh.allowedSignersFile"])
+        if rc or not raw:
+            return error("signers_missing", "allowedSigners", "未设置独立的发布签名信任文件")
+    try:
+        path = Path(raw)
+        if (not path.is_absolute() or raw.startswith(("//", "\\\\")) or ".." in path.parts
+                or any(_is_link(p) for p in (path, *path.parents))
+                or path.resolve(strict=True).is_relative_to(repo.resolve())
+                or not path.is_file() or path.stat().st_nlink != 1):
+            return error("signers_unsafe", "allowedSigners", "信任文件须为仓库外的独立本地文件")
+    except (RuntimeError, OSError, ValueError):
+        return error("signers_unsafe", "allowedSigners", "无法读取独立的发布签名信任文件")
+
+    # 不能从待核仓库接收替代验签程序或较低的信任等级。
+    verify = ["-c", "gpg.ssh.program=ssh-keygen", "-c", "gpg.minTrustLevel=fully",
+              "-c", "gpg.ssh.allowedSignersFile=" + str(path)]
+    targets = [("commit", head_sha)]
+    if tag_object is not None:
+        targets.append(("tag", tag_object))
+    for kind, obj in targets:
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", obj):
+            return error(kind + "_invalid", kind, "Git 对象标识不合法")
+        rc, actual, _ = _run_git(repo, ["cat-file", "-t", obj])
+        if rc or actual != kind:
+            return error("tag_not_annotated" if kind == "tag" else "commit_invalid", kind, "Git 对象类型不符")
+        rc, raw_object, _ = _run_git(repo, ["cat-file", kind, obj])
+        if rc:
+            return error(kind + "_invalid", kind, "无法读取待验签的 Git 对象")
+        header, _, body = raw_object.partition("\n\n")
+        if kind == "tag":
+            if header.splitlines()[:3] != ["object " + head_sha, "type commit", "tag " + tag]:
+                return error("tag_binding", kind, "附注标签的内部名称或直接目标与批准版本不符")
+            signed = (re.findall(r"(?m)^-----BEGIN (.+?)-----$", body) == ["SSH SIGNATURE"]
+                      and body.endswith("-----END SSH SIGNATURE-----"))
+        else:
+            signed = re.findall(r"(?m)^gpgsig (.*)$", header) == ["-----BEGIN SSH SIGNATURE-----"]
+        if not signed:
+            return error(kind + "_unsigned", kind, "缺少唯一的 SSH 签名")
+        rc, _, err = _run_git(repo, [*verify, "verify-" + kind, obj])
+        if rc:
+            if "No principal matched" in err:
+                return error(kind + "_untrusted", kind, "签名者未获发布信任")
+            return error(kind + "_invalid", kind, "无法验证 SSH 签名")
+    return []
+
+
+def _audit_release(repo, head, tag, stage):
+    """隔离模式下只加载发布入口同目录的受管检查器，禁止按当前工作目录搜索。"""
+    path = Path(__file__).absolute().with_name("release_privacy.py")
+    if any(_is_link(p) for p in (path, *path.parents)) or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("发布脱敏模块缺失或路径不安全")
+    return runpy.run_path(str(path))["audit_release"](repo, head, tag, stage)
+
+
+def _check_upstream_version_anchors(repo: Path, expected_version: str, *, formal=False,
+                                    head_sha="") -> List[Dict[str, str]]:
     """在上游配置仓库中强制核对全部 3 处版本真源一致；通用仓库仅核对实际存在的标准版本文件。"""
     violations: List[Dict[str, str]] = []
     plugin_p = repo / "template" / "user-guard" / "plugin.json"
     is_upstream = (repo / "install.py").is_file() and plugin_p.is_file()
 
+    def read_anchor(path):
+        local = path.read_text(encoding="utf-8-sig")
+        if formal and head_sha:
+            # 即使 Git 索引设置了 assume-unchanged，也须核对实际发布的提交。
+            rel = path.relative_to(repo).as_posix()
+            rc, committed, _ = _run_git(repo, ["cat-file", "blob", head_sha + ":" + rel])
+            if rc or committed.lstrip("\ufeff") != local.strip():
+                violations.append({"category": "version_file_mismatch", "item": rel,
+                                   "reason": "版本文件与发布提交不一致"})
+        return local
+
     found_versions: Dict[str, str] = {}
+    changelog = citation = ""
     if plugin_p.is_file():
         if _is_link(plugin_p):
             violations.append({"category": "unsafe_version_file", "item": "template/user-guard/plugin.json", "reason": "版本文件为符号链接"})
         else:
-            p_doc = json.loads(plugin_p.read_text(encoding="utf-8-sig"))
+            p_doc = json.loads(read_anchor(plugin_p))
+            if not isinstance(p_doc, dict):
+                raise ValueError("无效的插件版本元数据")
             found_versions["plugin.json"] = str(p_doc.get("version") or "").strip()
 
     cl_p = repo / "CHANGELOG.md"
     if cl_p.is_file() and not _is_link(cl_p):
-        m_cl = re.search(r"(?m)^## \[([^\]]+)\]", cl_p.read_text(encoding="utf-8-sig"))
+        changelog = read_anchor(cl_p)
+        m_cl = re.search(r"(?m)^## \[([^\]]+)\]", changelog)
         found_versions["CHANGELOG.md"] = m_cl.group(1).strip() if m_cl else ""
     elif is_upstream:
         violations.append({"category": "missing_version_anchor", "item": "CHANGELOG.md", "reason": "缺少 CHANGELOG.md"})
 
     cff_p = repo / "CITATION.cff"
     if cff_p.is_file() and not _is_link(cff_p):
-        m_cf = re.search(r'(?m)^version\s*:\s*["\']?([^"\'\r\n#]+)["\']?', cff_p.read_text(encoding="utf-8-sig"))
+        citation = read_anchor(cff_p)
+        m_cf = re.search(r'(?m)^version\s*:\s*["\']?([^"\'\r\n#]+)["\']?', citation)
         found_versions["CITATION.cff"] = m_cf.group(1).strip() if m_cf else ""
     elif is_upstream:
         violations.append({"category": "missing_version_anchor", "item": "CITATION.cff", "reason": "缺少 CITATION.cff"})
+
+    if formal and is_upstream:
+        if len(re.findall(r"(?m)^version[ \t]*:", citation)) != 1:
+            violations.append({"category": "ambiguous_version", "item": "CITATION.cff",
+                               "reason": "引用元数据必须有且仅有一个顶层版本号"})
+        dates = re.findall(r"(?m)^date-released[ \t]*:[ \t]*(.*)$", citation)
+        headings = re.findall(r"(?m)^## \[" + re.escape(expected_version) + r"\](.*)$", changelog)
+        d = re.fullmatch(r"""(["']?)(\d{4}-\d{2}-\d{2})\1""", dates[0].strip()) if len(dates) == 1 else None
+        try:
+            if not d or date.fromisoformat(d[2]).isoformat() != d[2] or headings != [" - " + d[2]]:
+                raise ValueError
+        except ValueError:
+            violations.append({"category": "release_date_mismatch", "item": "date-released",
+                               "reason": "正式发布日期缺失、重复、无效或与更新日志不一致"})
 
     for src_name, ver in found_versions.items():
         if ver != expected_version:
             violations.append({
                 "category": "version_mismatch",
                 "item": src_name,
-                "reason": f"{src_name} 版本号 ({ver!r}) 与目标发版版本 ({expected_version!r}) 不一致",
+                "reason": f"{src_name} 版本号与目标发版版本不一致",
             })
     return violations
 
@@ -272,6 +377,12 @@ def evaluate_release_gate(
     is_upstream = (repo / "install.py").is_file() and (repo / "template" / "user-guard" / "plugin.json").is_file()
     if stage not in ("tag_create", "push_tag", "release_create") or (is_upstream and workflow != "ci.yml"):
         raise ValueError("发布阶段或上游可信 CI 工作流无效")
+    fixture_mode = bool(api_json_file and os.environ.get("RELEASE_GATE_ALLOW_FIXTURE") == "1")
+    formal = is_upstream and not fixture_mode
+    if api_json_file and not fixture_mode:
+        fail("fixture_forbidden_in_production", "--api-json-file", "正式发版严禁使用离线夹具放行")
+    if formal and (remote != "origin" or branch != "main"):
+        raise ValueError("上游正式发布仅支持 origin/main")
     if is_upstream and not clean_tag.startswith("V"):
         fail("tag_prefix_case", clean_tag, "本仓库历史发版标签统一使用大写前缀 'V'（如 V5.0.0）")
 
@@ -284,26 +395,24 @@ def evaluate_release_gate(
         if (git_dir_p / marker).exists():
             fail("git_in_progress_state", marker, f"仓库处于未完成的 {marker} 半态，禁止发版")
 
-    rc_st, st_out, st_err = _run_git(repo, ["status", "--porcelain=v1", "-uall"])
+    rc_st, st_out, _ = _run_git(repo, ["status", "--porcelain=v1", "-uall"])
     if rc_st != 0:
-        fail("git_status_error", "git status", st_err or "无法读取 Git 状态")
+        fail("git_status_error", "git status", "无法读取 Git 状态")
     elif st_out:
-        dirty_preview = ", ".join(line.strip() for line in st_out.splitlines()[:5])
-        fail("dirty_worktree", dirty_preview, "本地工作树存在未提交或未跟踪改动，发版前必须完全干净")
+        fail("dirty_worktree", "git status", "本地工作树存在未提交或未跟踪改动，发版前必须完全干净")
 
     rc_br, cur_branch, _ = _run_git(repo, ["symbolic-ref", "--short", "-q", "HEAD"])
     if rc_br != 0 or cur_branch != branch:
-        fail("wrong_branch", cur_branch or "DETACHED_HEAD", f"当前分支必须为 {branch!r}（实测: {cur_branch or 'DETACHED_HEAD'!r}）")
+        fail("wrong_branch", "HEAD", "当前分支与指定发布分支不一致")
 
-    # 2. 版本真源一致性核对
-    violations.extend(_check_upstream_version_anchors(repo, expected_version))
-
-    # 3. 本地 HEAD 与本地标签查重（大小写不敏感）
+    # 2. 本地 HEAD 与版本真源一致性核对
     rc_head, head_sha, _ = _run_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])
     if rc_head != 0 or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         fail("invalid_head", "HEAD", "无法解析本地 HEAD 40 位提交哈希")
         head_sha = ""
+    violations.extend(_check_upstream_version_anchors(repo, expected_version, formal=formal, head_sha=head_sha))
 
+    # 3. 本地标签查重（大小写不敏感）、验签和脱敏
     rc_ltags, ltags_out, _ = _run_git(repo, ["tag", "-l"])
     local_tag_object = None
     local_tags = [t for t in ltags_out.splitlines() if t.casefold() == clean_tag.casefold()]
@@ -323,27 +432,33 @@ def evaluate_release_gate(
         else:
             local_tag_object = obj
 
-    # 4. 远端分支精确对齐与远端标签查重
-    fixture_mode = False
-    if api_json_file:
-        if os.environ.get("RELEASE_GATE_ALLOW_FIXTURE") != "1":
-            fail(
-                "fixture_forbidden_in_production",
-                "--api-json-file",
-                "正式发版严禁使用离线夹具放行（仅离线单测显式设置 RELEASE_GATE_ALLOW_FIXTURE=1 时允许）",
-            )
-        else:
-            fixture_mode = True
+    signature = {}
+    privacy_checked = False
+    if formal and head_sha and not violations:
+        signed_errors = verify_release_signatures(repo, head_sha, clean_tag, local_tag_object)
+        violations.extend(signed_errors)
+        if not signed_errors:
+            signature = {"commit": True, "tag": True if local_tag_object else None}
+        try:
+            findings = _audit_release(repo, head_sha, clean_tag, stage)
+            if not isinstance(findings, list):
+                raise ValueError
+            violations.extend(findings)
+            privacy_checked = not findings
+        except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError, subprocess.SubprocessError):
+            fail("privacy_check_failed", "release_privacy.py", "无法完成正式发布的脱敏检查")
 
+    # 4. 本地上游检查未通过时不向任何远端发送请求。
+    network_ready = not formal or not violations
     remote_branch_sha = ""
     remote_tag_object = None
-    if not fixture_mode or os.environ.get("RELEASE_GATE_SKIP_REMOTE_GIT") != "1":
+    if network_ready and (not fixture_mode or os.environ.get("RELEASE_GATE_SKIP_REMOTE_GIT") != "1"):
         try:
-            rc_rem, rem_out, rem_err = _run_git(repo, ["ls-remote", "--refs", remote], timeout=25)
+            rc_rem, rem_out, _ = _run_git(repo, ["ls-remote", "--refs", remote], timeout=25)
         except subprocess.TimeoutExpired:
-            rc_rem, rem_out, rem_err = 1, "", "git ls-remote 连接远端超时"
+            rc_rem, rem_out = 1, ""
         if rc_rem != 0:
-            fail("remote_unreachable", remote, f"无法连接远端 {remote!r} 核验分支与标签: {rem_err}")
+            fail("remote_unreachable", "git ls-remote", "无法连接远端核验分支与标签")
         else:
             target_ref = f"refs/heads/{branch}"
             for line in rem_out.splitlines():
@@ -353,6 +468,8 @@ def evaluate_release_gate(
                 sha_tok, ref_tok = parts[0].strip(), parts[1].strip()
                 if ref_tok == target_ref:
                     remote_branch_sha = sha_tok
+                if formal and ref_tok == "refs/heads/" + clean_tag:
+                    fail("ambiguous_release_ref", clean_tag, "存在同名远端分支，无法独立确认标签工作流")
                 if ref_tok.startswith("refs/tags/"):
                     rtag = ref_tok[len("refs/tags/") :]
                     if rtag.endswith("^{}"):
@@ -379,56 +496,65 @@ def evaluate_release_gate(
         if ej and ej not in req_set:
             req_set.append(ej)
 
-    check_runs: List[Dict[str, Any]] = []
-    workflow_run: Dict[str, Any] = {}
-    ci_checked = False
+    def inspect_jobs(check_runs, ref):
+        summary = {}
+        if not check_runs:
+            fail("no_ci_runs_found", ref, "指定提交与引用没有 CI 作业")
+            return summary
+        latest_map, sha_mismatches = _aggregate_latest_check_runs(check_runs, head_sha)
+        if sha_mismatches:
+            fail("ci_sha_mismatch", ref, "作业提交与本地 HEAD 不匹配或作业名称缺失")
+        for jname, jrun in sorted(latest_map.items()):
+            st = str(jrun.get("status") or "").lower()
+            concl = str(jrun.get("conclusion") or "").lower()
+            summary[jname] = {"status": st, "conclusion": concl or None}
+            if st != "completed":
+                fail("ci_job_pending", ref, "远端 CI 作业尚未完成")
+            elif concl != "success":
+                fail("ci_job_not_green", ref, "远端 CI 作业未通过")
+        for req_job in req_set:
+            if req_job not in latest_map:
+                fail("missing_required_ci_job", ref, "缺少必选跨平台矩阵 CI 作业记录")
+        return summary
+
+    workflows: Dict[str, Dict[str, Any]] = {}
+    job_summaries: Dict[str, Dict[str, Any]] = {}
     if fixture_mode:
         fp = Path(api_json_file).expanduser()
         if _is_link(fp) or not fp.is_file():
-            fail("invalid_fixture_file", api_json_file, "测试夹具文件不存在或为符号链接")
+            fail("invalid_fixture_file", "--api-json-file", "测试夹具文件不存在或为符号链接")
         else:
             fdoc = json.loads(fp.read_text(encoding="utf-8-sig"))
             raw_list = fdoc.get("check_runs") if isinstance(fdoc, dict) else fdoc
             if isinstance(raw_list, list):
-                check_runs = [r for r in raw_list if isinstance(r, dict)]
-                ci_checked = True
+                job_summaries[branch] = inspect_jobs([r for r in raw_list if isinstance(r, dict)], branch)
             else:
-                fail("invalid_fixture_payload", api_json_file, "夹具缺少 check_runs 列表")
-    elif head_sha:
+                fail("invalid_fixture_payload", "--api-json-file", "夹具缺少 check_runs 列表")
+    elif head_sha and network_ready:
         rc_url, rem_url, _ = _run_git(repo, ["remote", "get-url", remote])
         parsed_gh = parse_github_owner_repo(rem_url) if rc_url == 0 else None
         if not parsed_gh:
-            fail("unsupported_remote_url", rem_url or remote, "无法从远端 URL 解析 GitHub owner/repo 以核验在线 CI")
+            fail("unsupported_remote_url", "git remote", "无法从远端 URL 解析 GitHub owner/repo 以核验在线 CI")
         else:
-            try:
-                workflow_run, check_runs = fetch_workflow_jobs(parsed_gh[0], parsed_gh[1], head_sha, branch, workflow)
-                ci_checked = True
-            except WorkflowGateError as exc:
-                fail(exc.category, head_sha[:12], str(exc))
-            except ValueError as exc:
-                fail("ci_evidence_invalid", head_sha[:12], f"工作流或作业证据不完整: {exc}")
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                fail("ci_api_unavailable", head_sha[:12], f"在线查询 GitHub Actions check-runs 失败（离线或限流严格拒绝放行）: {exc}")
-
-    job_summaries: Dict[str, Dict[str, Any]] = {}
-    if ci_checked and head_sha:
-        if not check_runs:
-            fail("no_ci_runs_found", head_sha[:12], "远端尚未针对当前 HEAD 提交产生任何 CI check-run")
-        else:
-            latest_map, sha_mismatches = _aggregate_latest_check_runs(check_runs, head_sha)
-            if sha_mismatches:
-                fail("ci_sha_mismatch", ", ".join(sha_mismatches[:4]), "返回的 check-run head_sha 与本地 HEAD 不匹配")
-            for jname, jrun in sorted(latest_map.items()):
-                st = str(jrun.get("status") or "").lower()
-                concl = str(jrun.get("conclusion") or "").lower()
-                job_summaries[jname] = {"status": st, "conclusion": concl or None}
-                if st != "completed":
-                    fail("ci_job_pending", jname, f"远端 CI 作业尚未完成 (status={st!r})")
-                elif concl != "success":
-                    fail("ci_job_not_green", jname, f"远端 CI 作业未通过 (conclusion={concl!r})")
-            for req_job in req_set:
-                if req_job not in latest_map:
-                    fail("missing_required_ci_job", req_job, "缺少必选跨平台矩阵 CI 作业记录")
+            refs = [branch, clean_tag] if formal and stage == "release_create" else [branch]
+            for target in refs:
+                try:
+                    run, jobs = fetch_workflow_jobs(*parsed_gh, head_sha, target, workflow)
+                    if formal and (run.get("head_branch") != target or any(row.get("run_id") != run["run_id"] for row in jobs)):
+                        raise ValueError
+                    workflows[target] = run
+                    job_summaries[target] = inspect_jobs(jobs, target)
+                except WorkflowGateError as exc:
+                    fail(exc.category, target, str(exc))
+                except (KeyError, ValueError, TypeError):
+                    fail("ci_evidence_invalid", target, "工作流或作业证据不完整")
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    fail("ci_api_unavailable", target, "无法查询 GitHub Actions，离线或限流时停止发布")
+            if len(workflows) == 2:
+                main_run, tag_run = workflows[branch], workflows[clean_tag]
+                if (main_run["run_id"] == tag_run["run_id"]
+                        or main_run["workflow_id"] != tag_run["workflow_id"]):
+                    fail("ci_evidence_invalid", clean_tag, "主干与标签需要同一工作流的两次独立运行")
 
     return {
         "ok": len(violations) == 0,
@@ -437,7 +563,10 @@ def evaluate_release_gate(
         "repo": str(repo),
         "tag": clean_tag,
         "stage": stage,
-        "workflow": workflow_run,
+        "signature": signature,
+        "privacy_checked": privacy_checked,
+        "workflow": workflows.get(branch, {}),
+        "tag_workflow": workflows.get(clean_tag, {}),
         "local_tag_object": local_tag_object,
         "remote_tag_object": remote_tag_object,
         "expected_version": expected_version,
@@ -446,7 +575,8 @@ def evaluate_release_gate(
         "head_sha": head_sha or None,
         "remote_branch_sha": remote_branch_sha or None,
         "required_jobs": req_set,
-        "observed_jobs": job_summaries,
+        "observed_jobs": job_summaries.get(branch, {}),
+        "tag_observed_jobs": job_summaries.get(clean_tag, {}),
         "violation_count": len(violations),
         "violations": violations,
     }
@@ -513,10 +643,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if grant_git.git_scope(Path(args.repo).absolute()) != scope:
                 raise ValueError("预检期间仓库或远端已改变")
             grant_git._save_preflight(scope, report)
-    except (OSError, ValueError, subprocess.SubprocessError, ImportError) as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+    except (OSError, ValueError, subprocess.SubprocessError, ImportError, RuntimeError) as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": type(exc).__name__}, ensure_ascii=False) + "\n")
         return 2
 
+    # 绝对目录只用于本机回执绑定，不随命令行报告导出。
+    report["repo"] = "."
     sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return 0 if report["ok"] else 1
 

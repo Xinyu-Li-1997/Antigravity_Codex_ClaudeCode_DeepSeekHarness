@@ -1,20 +1,24 @@
-## 变更说明（Summary）
+## 变更与验证
 
-- 变更目的与背景：
-- 涉及的主要文件：
+请说明原问题、复现条件、预期行为和实际影响。涉及数值计算时，请注明方程、边界条件和判据适用范围。请勿在公开页面提交未修复的安全漏洞细节。
 
-## 本地验证（Verification）
+| 检查项 | 运行环境、结果与未验证范围 |
+| --- | --- |
+| 缺陷复现及新增测试 | |
+| 文档静态检查 | |
+| 离线回归、执行数与跳过原因 | |
+| 适用的安装、工程算例或证明核验 | |
 
-Windows 请使用 `python`，WSL2 与 Linux 请将命令中的 `python` 替换为 `python3`：
+## 来源与授权
 
-- [ ] 已运行 `python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py check-grounding --target . --strict --doc-hygiene` 且零告警通过
-- [ ] 已运行 `python -B -X utf8 -m unittest discover -s tests -p "test_*.py"` 且全量通过
-- [ ] 未引入 Python 3.11+ 标准库以外的运行时依赖，未放宽既有测试容差或删改断言
-- [ ] 新增脚本已附带 `SPDX-License-Identifier: Apache-2.0` 标识；若变更涉及行为或第三方归属，已同步更新对应文档、测试与声明
+请列明引用的代码、图件和数据及其公开来源、版本、许可与改动。如使用了人工智能辅助，请说明工作范围及人工复核方式。未涉及的项目可填“不适用”。
 
-## 权属、合规与脱敏确认（Legal & Compliance Checklist）
+- [ ] 已按[贡献指南](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/CONTRIBUTING.md)核对提交权利及必要的机构授权，确认有权按 [Apache License 2.0](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LICENSE) 提交。
+- [ ] 本次请求引入的每笔新增提交均由作者本人按 [Developer Certificate of Origin 1.1](https://developercertificate.org/) 签署，`Signed-off-by` 与作者姓名及 GitHub 隐私邮箱相符。
+- [ ] 已核对新增源码的版权和 `SPDX-License-Identifier: Apache-2.0` 标识，保留第三方归属说明并更新相关授权记录。
 
-- [ ] 我已阅读 [CONTRIBUTING.md](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/CONTRIBUTING.md) 与 [LEGAL.md](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md)，确认本提交按 [Apache License 2.0](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LICENSE) 第 5 条授权
-- [ ] 所有提交记录均已通过 `git commit -s` 附带 `Signed-off-by` 声明，符合 [Developer Certificate of Origin 1.1](https://developercertificate.org/)
-- [ ] 据本人所知，本次变更不包含他人闭源源码、商业秘密、未授权第三方代码、保密科研数据或与 Apache License 2.0 不兼容的强 Copyleft 许可证代码
-- [ ] 本次变更不包含真实 API Key、访问令牌、真实用户名路径、内网 IP、硬件型号或个人隐私信息
+## 隐私与技术要求
+
+- [ ] 文件名、提交记录、正文、附件和图件元数据已脱敏，无凭据、私人邮箱、身份编号、主机信息或保密材料。
+- [ ] 核心运行环境未增加 Python 标准库以外的必需依赖。可选工具的用途及权限已说明。
+- [ ] 已说明未执行的验证，未放宽数值容差、守恒与收敛判据或通过删改断言掩盖失败。

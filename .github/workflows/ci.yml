@@ -36,6 +36,24 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Audit publication assets and commit metadata
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PREVIOUS: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          evidence=template/user-guard/skills/fleet-evolve/scripts/release_evidence.py
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python -I -B -X utf8 "$evidence" audit --repo . --base "$PR_BASE" --ref "$PR_HEAD" --require-dco
+          elif [[ "$GITHUB_REF_TYPE" == branch && "$PREVIOUS" =~ ^[0-9a-f]{40}$ && ! "$PREVIOUS" =~ ^0+$ ]]; then
+            python -I -B -X utf8 "$evidence" audit --repo . --base "$PREVIOUS" --ref "$GITHUB_SHA"
+          else
+            python -I -B -X utf8 "$evidence" audit --repo . --ref HEAD
+          fi
+
       - name: Check shell script syntax and entrypoint on Linux
         if: runner.os == 'Linux'
         shell: bash

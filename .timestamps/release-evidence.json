@@ -1,7 +1,7 @@
 {
   "repository": "Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
   "workflow": ".github/workflows/ci.yml",
-  "through": "V6.1.1",
+  "through": "V6.1.2",
   "missing_evidence": null,
   "versions": [
     {
@@ -14,7 +14,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "248936ffaec04e86b3adbdf3cdaeb58218a9a58d",
+      "tree": "1edc7c98dea1078c36969357aea3e4629a084f11",
+      "immutable": false,
+      "published_at": "2026-11-16T21:43:28Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24293508",
+        "size": 656229,
+        "sha256": "3a641f079bec69836f09437d06c9aca370cbb7a478bd78a7f1e6c5c5d567fb63",
+        "file_count": 53,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.17.6",
@@ -26,7 +42,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "898446881b27e1496d990e029126706fde1dd65c",
+      "tree": "1f3eff2ad008395e5452d912fac3b8f42999f844",
+      "immutable": false,
+      "published_at": "2026-11-20T01:16:44Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24366926",
+        "size": 879983,
+        "sha256": "f2b9b32611e0c9d1f9247430b861296aeda04da514132c2219f2c7d20490d4b3",
+        "file_count": 63,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.3",
@@ -38,7 +70,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "0b2c5e0f0cbd04efd88c5fd3c13f8b96e2126f51",
+      "tree": "fd552d7e4f886ab5501db92682611bf7b2f2e577",
+      "immutable": false,
+      "published_at": "2026-11-21T15:39:54Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24421911",
+        "size": 923494,
+        "sha256": "253da8aea7efdaf0ea8814fcdc67d820e436e2b1d438e2140bfcbc7f89888c07",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.4",
@@ -50,7 +98,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "e7ccfdd7bf6cb7cfc067c16914261bc2d969b460",
+      "tree": "e521a5690ec68fbcd986c03949fd6719cefa76d3",
+      "immutable": false,
+      "published_at": "2026-11-21T17:05:57Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24423526",
+        "size": 924110,
+        "sha256": "0895ebe6120f2b18e47efb6f181f99d432f43643f4d789c3b3b73e7cf3c6751b",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.5",
@@ -62,7 +126,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "6f8cc2ff7e787d45cae4942ef083b306fec226e4",
+      "tree": "323e28cf34c8696069dd964938774ac5c4f62295",
+      "immutable": false,
+      "published_at": "2026-11-21T21:59:19Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24429567",
+        "size": 924305,
+        "sha256": "5af3d954eed9476d83a7b32a8fab168c72a89db1e17e5c639dadbcaf05f11910",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.6",
@@ -74,7 +154,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "263aa9ce1f67380267e4681cdd12fe43b9017c0b",
+      "tree": "a5168c32d39c601038b36ae35cf476a066bcb472",
+      "immutable": false,
+      "published_at": "2026-11-21T23:29:56Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24430397",
+        "size": 925829,
+        "sha256": "c862b5b47ca1151c2f664f8a152be072c3e9fa7c0b3ccdc4c6a1ddd8936c3099",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.7",
@@ -86,7 +182,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "8d7b0ab35a0ef8a3e9cec9daa7c5b10b55af643b",
+      "tree": "2c8e9e807839220a0598faaec5de7928886e3f60",
+      "immutable": false,
+      "published_at": "2026-11-22T01:56:22Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24431750",
+        "size": 924768,
+        "sha256": "264bfc4c319594d126a09a57950f536571b6493c34a4b9d3956c40ad70e69f8d",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.8",
@@ -98,7 +210,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "b9f4be681fd8389353b8160d8654874d6242cd3b",
+      "tree": "3684308960242f3ef717597ac746d40e416be752",
+      "immutable": false,
+      "published_at": "2026-11-22T09:04:16Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24437485",
+        "size": 930299,
+        "sha256": "83a0561349d7195db41cb3a3a9afdd323e7a935e908fd92ae0403b04ea1b2564",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.9",
@@ -110,7 +238,14 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "d5d79c0e0e0006b35bbc2be37715a7ea1881cdab",
+      "tree": "d06416a0c5c3a6705bec5ebe85de5476229237e5",
+      "immutable": null,
+      "published_at": null,
+      "archive": null,
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.10",
@@ -122,7 +257,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "69950a84892693d0e8fc7b081f94005019925635",
+      "tree": "408cf679f3b075c3e535c2c96f50268afb32fe80",
+      "immutable": false,
+      "published_at": "2026-11-23T01:22:58Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24452050",
+        "size": 940381,
+        "sha256": "63ff8c877458d50bb5cc9a74a98a07e04256b0639c4c1634bd853dcdca4271c4",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": false
     },
     {
       "tag": "V1.18.11",
@@ -134,7 +285,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "2aeac01299200a6ce032fc8f1b2744a2dda3bf41",
+      "tree": "95d9f05e4e53f0259a7a7129d1a6297712ba345d",
+      "immutable": false,
+      "published_at": "2026-11-24T02:09:49Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24487929",
+        "size": 951341,
+        "sha256": "47774c881ba8cb4ff8a699c98120b262b8e6c52c93dc820064b5315c3f903863",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": false
     },
     {
       "tag": "V1.18.12",
@@ -146,7 +313,14 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "d9330448e824177ed2d9ac0a12cf73a0e90a4583",
+      "tree": "da0a234a3d2b63d30012d44100f88a04c1456a5b",
+      "immutable": false,
+      "published_at": "2026-11-24T07:48:55Z",
+      "archive": null,
+      "github_commit_verified": false,
+      "github_tag_verified": null
     },
     {
       "tag": "V1.18.13",
@@ -158,7 +332,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "2b54aba38b95f6b9b3446913aea3b7568f864c6d",
+      "tree": "b78f298dfd4c6d260b1abeaaacca43c544ce398f",
+      "immutable": false,
+      "published_at": "2026-11-25T04:20:30Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24521446",
+        "size": 991966,
+        "sha256": "b664d503447085b9a28959a31f0e37beb2d8ba9a7dae218027e0dbca4a426a11",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": false
     },
     {
       "tag": "V2.0.0",
@@ -170,7 +360,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "1a36ef4a4f77740dbe4f2d274a62e2d8599d4461",
+      "tree": "2de7c45d18b8517297acda738a65b010dbc62078",
+      "immutable": false,
+      "published_at": "2026-11-25T06:40:06Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24523504",
+        "size": 990546,
+        "sha256": "49517783c808b999d735dffcf5b525953a344974994dae5a1f7d605afeb482c3",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": false
     },
     {
       "tag": "V2.0.1",
@@ -182,7 +388,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "db7d2ae19d3a210a3adbaf85f1adc3f938638af5",
+      "tree": "07e6e47006060f329081823f12a9ea9332e63be5",
+      "immutable": false,
+      "published_at": "2026-11-25T07:23:22Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24524461",
+        "size": 991863,
+        "sha256": "8bb59a4d17551ebb39c2c39e1cd20754ab34178bc96d9930a63fc5c3e6ea7a7c",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": false
     },
     {
       "tag": "V2.0.2",
@@ -194,7 +416,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "9ff372fb573f79cd9600c99985d0ad75ea92c7be",
+      "tree": "9c2d7aa4bdffc8537ce59c2e4d28dd32064a7029",
+      "immutable": false,
+      "published_at": "2026-11-25T21:28:55Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24543870",
+        "size": 1013457,
+        "sha256": "5934087c7993eba6207721d687b9b36531c06a7106de5b176007caad5a5d99ea",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": false
     },
     {
       "tag": "V2.0.3",
@@ -206,7 +444,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "c8e48d6120e1680fb7dbdf1c1ee610954deb6a3a",
+      "tree": "0f8d5ff09a067564ad384fe24ffd7cd3b491fc5f",
+      "immutable": false,
+      "published_at": "2026-11-25T23:31:50Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24545344",
+        "size": 1020584,
+        "sha256": "aad39bf17e34bc7d556241b115af5580c66d8f69f5202157b2d85d4504d377f0",
+        "file_count": 64,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": false
     },
     {
       "tag": "V2.0.5",
@@ -218,7 +472,23 @@
         "attempt": 2,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "c352352bb0c9bea4a4cbce3f1ca7da50f4e71581",
+      "tree": "f0e7bb8e9ec744b961bc3fc0118070956baea3d6",
+      "immutable": false,
+      "published_at": "2026-11-26T05:40:32Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24550352",
+        "size": 1067940,
+        "sha256": "fd6319a34a6c95be9e9254d8d6c45ac102231bc5e3ba142a4ea73cfe9c6ef716",
+        "file_count": 79,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": false,
+      "github_tag_verified": false
     },
     {
       "tag": "V2.0.6",
@@ -230,7 +500,14 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "e882318d026866f1eb4b070366e2600debac47fd",
+      "tree": "130a14c434c11b6d19ef40662feaaad706e7ba2f",
+      "immutable": true,
+      "published_at": "2026-11-26T08:18:14Z",
+      "archive": null,
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V2.1.0",
@@ -242,7 +519,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "52e743fcb68797d27d382df1b0caf4ea4363dc45",
+      "tree": "dc48c9e10706e49aab477f3ed51f0407d14956ab",
+      "immutable": true,
+      "published_at": "2026-11-28T07:43:59Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24622105",
+        "size": 1316872,
+        "sha256": "7421590fc6da70b1c95a95ca7bd761766f1695e8995345458f48a669af068042",
+        "file_count": 108,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V2.1.1",
@@ -254,7 +547,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "08f6d78b6ea2f089c283929024fa6eb1cf8b79ec",
+      "tree": "3797db66ce5d4b8c441b1f935c048d15a445f4d5",
+      "immutable": true,
+      "published_at": "2026-11-28T09:24:31Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24623898",
+        "size": 1329932,
+        "sha256": "f01f8561837df136efd48a7b86af6d6e0e3c67415a98dfe56c29a348760f6acb",
+        "file_count": 108,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V2.1.2",
@@ -266,7 +575,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "cb07792a85b716cd5bb11b63069caf0968f3b161",
+      "tree": "3aff42281bf976ad0d562fbd4a53102fbcd84522",
+      "immutable": true,
+      "published_at": "2026-11-28T11:21:15Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24626127",
+        "size": 1334874,
+        "sha256": "736bf9566d4eee8fb952521e9781ec1f7f72c3fd510a7a929ef25e59358dd01c",
+        "file_count": 108,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.0.0",
@@ -278,7 +603,23 @@
         "attempt": 1,
         "conclusion": "success"
       },
-      "tag_run": null
+      "tag_run": null,
+      "tag_object": "99f2727964420215821729afa16365b8ce7454af",
+      "tree": "26ab802e2ca960d998c6a21726de6e389e570673",
+      "immutable": true,
+      "published_at": "2026-11-28T14:08:08Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24629401",
+        "size": 1368660,
+        "sha256": "5a8a34868640cffab51450bd79bff35412815f4f00d17c3c87d16e110aae60f0",
+        "file_count": 111,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.0.1",
@@ -294,7 +635,23 @@
         "run_id": 46214359590,
         "attempt": 1,
         "conclusion": "failure"
-      }
+      },
+      "tag_object": "1549bc4818a4bde4b3204be28da5ac5850eb0c87",
+      "tree": "211e607b5c79aef4816f2d1f90f2eca8a1f5a7d2",
+      "immutable": true,
+      "published_at": "2026-11-29T02:10:49Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24640609",
+        "size": 1437968,
+        "sha256": "22b8e716e452867f776c3efe731ff63c0caec2eaf1231e881b67ea1c9ce26b10",
+        "file_count": 113,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.0.2",
@@ -310,7 +667,14 @@
         "run_id": 46427229637,
         "attempt": 1,
         "conclusion": "failure"
-      }
+      },
+      "tag_object": "5aafe8c57bfb8fc3ee2a8fce125fe08d1e2c2d35",
+      "tree": "634e982af370e7eb9849058f5f2b12184596fb1a",
+      "immutable": null,
+      "published_at": null,
+      "archive": null,
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.0.3",
@@ -326,7 +690,23 @@
         "run_id": 46432524450,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "b977c03d08842074af1601eb083ae13edf728276",
+      "tree": "9f187ed3c0d42f1b207a3585bc1bdf1faea43f5b",
+      "immutable": true,
+      "published_at": "2026-11-30T14:10:49Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24686624",
+        "size": 1463003,
+        "sha256": "a2e6c08e55522de925e1f8749c9f81deb8014a6c32e6cb900996086f479df50a",
+        "file_count": 113,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.0.4",
@@ -342,7 +722,23 @@
         "run_id": 46566981359,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "03456ce3c74b928de5e161d48e5c7c7c606a5299",
+      "tree": "61d2555f1127f5e3ac474856d433fb8eff492d0b",
+      "immutable": true,
+      "published_at": "2026-12-01T03:34:28Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24705173",
+        "size": 1536088,
+        "sha256": "4b3b80fafa2e5e620d08037f3a5be0d81d37ad71769c6a9b18f8694fd0892753",
+        "file_count": 113,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.0.5",
@@ -358,7 +754,23 @@
         "run_id": 46692424863,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "05b63d14797caba62eb313ae41b142e86f93f7c4",
+      "tree": "9cf555e32b78c3153502204b3bc7bf4b2d8a301a",
+      "immutable": true,
+      "published_at": "2026-12-01T16:38:28Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24724610",
+        "size": 1567027,
+        "sha256": "85a084762d05b8709490b78ee628a3430530d16848f3df5f76bd095120d82996",
+        "file_count": 113,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.1.0",
@@ -374,7 +786,14 @@
         "run_id": 46800440725,
         "attempt": 1,
         "conclusion": "failure"
-      }
+      },
+      "tag_object": "cbb861599c8f311707345fed52c658f354c32727",
+      "tree": "edf75eebee5d717f9a2ef8c0ce97cd7449fde4c9",
+      "immutable": null,
+      "published_at": null,
+      "archive": null,
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.1.1",
@@ -390,7 +809,23 @@
         "run_id": 46804592317,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "c4cea4e9334805e8dfc77d3302c67094c9581791",
+      "tree": "0e9c5e2d5407cae42c21250aa106ae21c771909b",
+      "immutable": true,
+      "published_at": "2026-12-02T03:58:23Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24737374",
+        "size": 1754912,
+        "sha256": "a715a23eed20f021f426337159a9a8389e42f91ada0323cafc263e5958e6ab75",
+        "file_count": 122,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.1.2",
@@ -406,7 +841,23 @@
         "run_id": 46866993216,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "311bc0040daadd2951df5106d66b575a2e6f399c",
+      "tree": "b5d4436c0ccd46492f97915b8065f6acb73921e0",
+      "immutable": true,
+      "published_at": "2026-12-02T11:03:14Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24747025",
+        "size": 1760559,
+        "sha256": "cebdf5ec628faefdcf8b2cad1d1f34bc9c8ff226969f33387821ad3aac67347d",
+        "file_count": 122,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V3.2.0",
@@ -422,7 +873,23 @@
         "run_id": 47006464769,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "898d7deaf03422848cc119ea9903ffc6b431a93d",
+      "tree": "3023ede8b1baf510471923ff5b6926f7c00c8157",
+      "immutable": true,
+      "published_at": "2026-12-03T00:53:03Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24765505",
+        "size": 1801501,
+        "sha256": "3b4ce0380ff62eeba52f1ff1ee64d1fc32ba7e88bd4d788426491e0a217ee3c0",
+        "file_count": 122,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V4.0.0",
@@ -438,7 +905,23 @@
         "run_id": 47606047305,
         "attempt": 1,
         "conclusion": "failure"
-      }
+      },
+      "tag_object": "1270b7e033a3312f5fe4451796fde6d68b62d8c3",
+      "tree": "2c3d2d857f4e274937a8bdc40bb831dc0b3f59ef",
+      "immutable": true,
+      "published_at": "2026-12-06T04:10:02Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24885240",
+        "size": 2091429,
+        "sha256": "2b2f049ebaa6b5b8ee34592dfca7f9a3c7403aa0b5814db2550cd63fe332be88",
+        "file_count": 162,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V4.0.1",
@@ -454,7 +937,23 @@
         "run_id": 47619019576,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "1a4b73ce00894496be64a88d9006367933a4a675",
+      "tree": "ef5fe68dd610f9619e589e666f22c24c6d08845d",
+      "immutable": true,
+      "published_at": "2026-12-06T06:57:14Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24887778",
+        "size": 2105338,
+        "sha256": "73256fba032c88630ba634706ee9f728e9e690a33467e912fa1fffb4d77a8992",
+        "file_count": 162,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V4.0.2",
@@ -470,7 +969,23 @@
         "run_id": 47670446151,
         "attempt": 1,
         "conclusion": "failure"
-      }
+      },
+      "tag_object": "50cf8eb9b0dbcfbe7aca6f175b13ce8d056940cc",
+      "tree": "a3f12e1075f07b5391eb80339e1ef9cb80dd6644",
+      "immutable": true,
+      "published_at": "2026-12-06T16:05:13Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24897027",
+        "size": 2146511,
+        "sha256": "3df20f9583cabf2f73520e2374536391dda800df521c560066fa23850bdc14f3",
+        "file_count": 163,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V4.0.3",
@@ -486,7 +1001,23 @@
         "run_id": 47725462770,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "19391dd7c0469105be86b52ffd94f478209da291",
+      "tree": "2a2384f62d70bd91d860b5ed0744b10aa31d93e9",
+      "immutable": true,
+      "published_at": "2026-12-07T00:55:06Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24911033",
+        "size": 2147915,
+        "sha256": "f6ebc8a2d9245459a4edea18b6fdb48121519a50f7f471c2408244a1c2605a9f",
+        "file_count": 163,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V5.0.0",
@@ -502,7 +1033,23 @@
         "run_id": 47794949334,
         "attempt": 2,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "18bbf3930a1dfeca700bb1baf7cb1771737d15e0",
+      "tree": "f0f0978d060344f1161e57f1195c70340256e00a",
+      "immutable": true,
+      "published_at": "2026-12-07T10:12:23Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24926746",
+        "size": 2135765,
+        "sha256": "496b81c7e03e555fca5783a017ba62cb055e5869c99f37c175a5dd6454af4bcf",
+        "file_count": 166,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V5.1.0",
@@ -518,7 +1065,23 @@
         "run_id": 47986617019,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "2e79954c59fbffc45c14d9afe47a60ec19bffc0d",
+      "tree": "d844e30b913241e1c43222187c5ab233000c4664",
+      "immutable": true,
+      "published_at": "2026-12-08T04:28:33Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24963459",
+        "size": 2212280,
+        "sha256": "f97a3a242dd241c00e5827452264de17f3d194d899fbd37abdc24c76e412f8c0",
+        "file_count": 167,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V5.1.1",
@@ -534,7 +1097,23 @@
         "run_id": 48143032850,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "ceccb5c2f5444473331c23837cd4e6331fc1326c",
+      "tree": "36fcdcb5cb3533fd2d7b65321436e6a241fc9d2f",
+      "immutable": true,
+      "published_at": "2026-12-08T19:31:33Z",
+      "archive": {
+        "doi": "10.5281/zenodo.24985200",
+        "size": 2248810,
+        "sha256": "bf40da4478bcf08a5edc63df2fc4ae55761dbafbdb7b872cbfa21f2c684ae67e",
+        "file_count": 173,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V6.0.0",
@@ -550,7 +1129,14 @@
         "run_id": 48357033212,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "f69ded3095cb12847b7a17c63f78c126be908db9",
+      "tree": "568abae76b561629110d02b3be2b580c22352feb",
+      "immutable": null,
+      "published_at": null,
+      "archive": null,
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V6.0.1",
@@ -566,7 +1152,23 @@
         "run_id": 48378692185,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "228836f67e20627c4c23d132b96c32ea914be69c",
+      "tree": "cf2fd61260ff2241095809b3fa9980dd2e90126a",
+      "immutable": true,
+      "published_at": "2026-12-09T18:53:35Z",
+      "archive": {
+        "doi": "10.5281/zenodo.25021703",
+        "size": 1370125,
+        "sha256": "67efc82cfd02a243087eef4c7c6e467e197dc15f6cfd455cc38f8f0da3588cc0",
+        "file_count": 157,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V6.0.2",
@@ -582,7 +1184,23 @@
         "run_id": 48471422309,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "e1ad1e5b6fb1442a7c9571e17885ffe37a7f8477",
+      "tree": "ba3d80208c9a13575f9f1848d934144e210af7c5",
+      "immutable": true,
+      "published_at": "2026-12-10T04:25:20Z",
+      "archive": {
+        "doi": "10.5281/zenodo.25032727",
+        "size": 1371469,
+        "sha256": "bb186aeb658dd368fff05e43cae4485bbf8b6a21bcb925e4d36da3aa6b900ff9",
+        "file_count": 157,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V6.0.3",
@@ -598,7 +1216,23 @@
         "run_id": 48476119238,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "64b94596d970735f82409567000dc0b2804c1548",
+      "tree": "09eee8dedca1654ae6465428466c73b7b2de9ffb",
+      "immutable": true,
+      "published_at": "2026-12-10T05:07:13Z",
+      "archive": {
+        "doi": "10.5281/zenodo.25033824",
+        "size": 1371752,
+        "sha256": "f0928d97eefe49332b4e04bf663af082f98f6e887a83536fad6d4cc61c18f5a0",
+        "file_count": 157,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V6.0.4",
@@ -614,7 +1248,23 @@
         "run_id": 48567447140,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "5d8fcb91acf0bc2b681dac0d296978de582f2d2d",
+      "tree": "82981ec7a3bd0f88db092f0afb10c7af5a1cb951",
+      "immutable": true,
+      "published_at": "2026-12-10T14:26:15Z",
+      "archive": {
+        "doi": "10.5281/zenodo.25056382",
+        "size": 1380142,
+        "sha256": "d13d3d76273570cc3e74ff44282c09e70876e423f458d73c7f2f9df027eeb50b",
+        "file_count": 158,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V6.1.0",
@@ -630,7 +1280,23 @@
         "run_id": 48957374625,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "bd1125aa5e3b8c256522c207e50d21f0a25d8802",
+      "tree": "1013b384f3759e415a76fa27e46f9972c7ff8838",
+      "immutable": true,
+      "published_at": "2026-12-12T09:32:29Z",
+      "archive": {
+        "doi": "10.5281/zenodo.25118916",
+        "size": 1391281,
+        "sha256": "cb4c48eedb4b2887b399bd6287f1555c99202ae4dacce134b14bd71e2b34e937",
+        "file_count": 168,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     },
     {
       "tag": "V6.1.1",
@@ -646,7 +1312,55 @@
         "run_id": 48976874674,
         "attempt": 1,
         "conclusion": "success"
-      }
+      },
+      "tag_object": "18fea20179c9955b898a42bd22c05f9d5c1941c7",
+      "tree": "98458705453aa33f4ba1df815549c40696676708",
+      "immutable": true,
+      "published_at": "2026-12-12T13:06:24Z",
+      "archive": {
+        "doi": "10.5281/zenodo.25125045",
+        "size": 1453058,
+        "sha256": "9a13e8b2b97e78a70de8374fbb4d139dc1642d194198fc6022c06271d58fdb59",
+        "file_count": 175,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
+    },
+    {
+      "tag": "V6.1.2",
+      "commit": "2fe649cbcbbdd06b798eb0fc2346ca3ad7878307",
+      "plugin_version": "6.1.2",
+      "release_id": 479623352,
+      "main": {
+        "run_id": 48994143487,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 48995435070,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_object": "95781efd75836c07e9d20a77d5b13ac9347c5846",
+      "tree": "bc8a7bfd31fb84dbc0f6218246364283de24858f",
+      "immutable": true,
+      "published_at": "2026-12-12T16:17:19Z",
+      "archive": {
+        "doi": "10.5281/zenodo.25130105",
+        "size": 1490141,
+        "sha256": "c9da54aae9fab6958ef84629810a4673a3b942818fefa6692214933ac55a1f40",
+        "file_count": 180,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "github_commit_verified": true,
+      "github_tag_verified": true
     }
   ]
 }

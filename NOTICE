@@ -1,7 +1,7 @@
 Antigravity_Codex_ClaudeCode_DeepSeekHarness
 Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 
-This product includes the multi-engine agent orchestration architecture,
-deterministic verification harness (cae-harness), on-demand axiom verification
-machine (cae-axioms), and cross-model gatekeeping specifications originally
-developed by Xinyu Li (https://github.com/Xinyu-Li-1997).
+Xinyu Li (https://github.com/Xinyu-Li-1997) developed the original
+engineering rules and client integrations, the verification tools
+(cae-harness), the formal reasoning and proof checks (cae-axioms),
+and the scientific writing guidance (cae-writing) in this project.

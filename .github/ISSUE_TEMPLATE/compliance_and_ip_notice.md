@@ -1,33 +1,22 @@
 ---
-name: 知识产权与合规异议通知（IP / Trademark / Compliance Notice）
-about: 如认为本仓库涉及商标、著作权、专利、隐私或合规问题，请使用本模板通知维护者核查处理
-title: "[Compliance/IP Notice]"
+name: 署名、知识产权与合规异议
+about: 提交可公开核实的署名勘误、商标用语或合规异议
+title: "[合规异议] "
 labels: ["compliance"]
 ---
 
-请先查阅 [LEGAL.md](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md) 第六节。作者尊重各方合法权益，收到明确且依据充分的通知后将在合理时间内核查处理。
+**本页内容将公开。** 请先查阅[法律说明](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md)第六节。正式版权、商标及私人信息移除请求请使用 [GitHub 对应渠道](https://docs.github.com/en/site-policy/content-removal-policies/submitting-content-removal-requests)。安全漏洞请[私密报告](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/security/advisories/new)。
 
-**公开页面提醒**：本模板提交后将公开显示，**切勿在此填写身份证件号、私人住址、手机号、保密协议原件或非公开权属证书**。如您的正式版权、商标或下架请求包含不便公开的个人身份或权属证明，请直接通过 [GitHub 官方内容移除流程](https://docs.github.com/en/site-policy/content-removal-policies/submitting-content-removal-requests) 提交（仓库 Security 页面仅用于受理软件安全漏洞）。
+## 涉及的材料
 
-## 1. 通知方信息（仅填可公开项）
+请注明版本、仓库相对路径和行号或章节。若涉及私人信息，避免复述原文或提供可直接显示其内容的截图和链接。
 
-- 通知方称谓或机构名称：
-- 可公开的联络方式或 GitHub 账号：
+## 公开依据
 
-## 2. 涉及的具体位置
+请说明问题类型、与该材料的关系和可核对的公开依据。请勿上传身份证明、权属证书、合同、私人通信、未发表资料或其他保密原件。
 
-- 仓库文件路径与精确行号或链接：
+## 预期处理方式
 
-## 3. 权属依据与具体说明
+请说明需要更正的署名、澄清的用语或其他具体诉求。维护者可通过本页回复，不必另留私人联系方式。
 
-- 涉及的权利类型：请注明属于商标、版权、专利、隐私或其他合法权益
-- 脱敏后的事实依据或公开权利编号：
-
-## 4. 处理诉求
-
-- 期望的澄清、修正、补充说明或移除方式：
-
-## 5. 通知人声明
-
-- [ ] 本人确认上述信息真实、准确，本人为相关权利人或经其合法授权的代理人。
-- [ ] 本人知悉，维护者为善意沟通所作调整不构成侵权或责任自认；因不实或恶意通知给他人造成损失的，应依法承担相应责任。
+- [ ] 据本人所知，以上说明符合事实，所提供的材料可以公开，正文和附件已脱敏。

@@ -265,13 +265,15 @@ $Tag = Read-Host '已确认的新标签'
 python -B -X utf8 $Harness release-gate check --repo $Project --tag $Tag --stage tag_create
 ```
 
-上游仓库使用大写 `V` 前缀，核对工作树、当前分支、版本声明、远端主干和精确提交的最新推送工作流。所有必选矩阵作业须成功，重复使用 `--required-job` 只能增加要求。`--api-json-file` 仅用于离线测试，夹具不能产生生产放行凭据。
+上游仓库使用大写 `V` 前缀。正式检查核对工作树、分支、提交中的版本与发布日期、公开资料和 SSH 签名。上游维护者先按[维护规程](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/template/user-guard/skills/fleet-evolve/SKILL.md)配置仓库外的发布签名者信任文件。未配置信任、签名无效、签名者未获信任或敏感信息未处理时，不生成生产回执。
+
+核验远端主干与精确提交的最新推送工作流。所有必选矩阵作业须成功，重复使用 `--required-job` 只能增加要求。`--api-json-file` 仅用于离线测试，夹具不能产生生产放行凭据。
 
 | `--stage` | 标签条件 |
 | --- | --- |
 | `tag_create`，默认 | 本地与远端均无同名或大小写冲突的标签 |
-| `push_tag` | 本地唯一标签指向批准提交，远端尚无对应标签 |
-| `release_create` | 本地和远端的精确标签对象相同 |
+| `push_tag` | 本地唯一的受信任签名附注标签，其内部名称与直接目标均符合提案，远端尚无对应标签 |
+| `release_create` | 本地和远端的精确标签对象相同，另查标签推送的独立工作流，核对全部必选作业 |
 
 各项操作须获明确授权。Codex 发布钩子要求每阶段从已安装的 Codex 技能目录用隔离解释器单独准备回执。
 

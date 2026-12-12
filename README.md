@@ -178,7 +178,7 @@ python -B -X utf8 install.py --app codex --uninstall
 | 课题研究人员使用四端、复核算例和交接资料 | [科学计算与工程研发使用指南](docs/workflow-guide.md) |
 | 维护者检查安装行为、目录保护和信任记录 | [架构与运维参考](docs/architecture-and-hooks.md) · [模板索引](template/user-guard/README.md) |
 | 查询核验命令、写作规范和证明要求 | [cae-harness](template/user-guard/skills/cae-harness/SKILL.md) · [cae-writing](template/user-guard/skills/cae-writing/SKILL.md) · [cae-axioms](template/user-guard/skills/cae-axioms/SKILL.md) |
-| 上游维护、版本更新和归档核对 | [fleet-evolve](template/user-guard/skills/fleet-evolve/SKILL.md) · [维护约定](AGENTS.md) · [更新日志](CHANGELOG.md) · [时间戳与版本证据](.timestamps/README.md) |
+| 上游维护、版本更新和归档核对 | [fleet-evolve](template/user-guard/skills/fleet-evolve/SKILL.md) · [科研项目知识产权自查](docs/research-ip-checklist.md) · [维护约定](AGENTS.md) · [更新日志](CHANGELOG.md) · [时间戳与版本证据](.timestamps/README.md) |
 
 ```text
 .
@@ -198,7 +198,7 @@ python -B -X utf8 install.py --app codex --uninstall
 
 ### 1. 资助致谢
 
-作者在国家留学基金管理委员会（China Scholarship Council, CSC）资助的留学期间完成本项目（学号 `202506280162`，批准文号 `留金选[2025]37号`）。截至本版本，未获得其他专项经费资助。
+作者在国家留学基金管理委员会（China Scholarship Council, CSC）资助的留学期间开展本项目的研发（学号 `202506280162`，批准文号 `留金选[2025]37号`）。截至本版本，项目未获得其他专项经费资助。作者感谢国家留学基金对留学期间学习与研究的支持。
 
 ### 2. English Overview
 
@@ -206,7 +206,7 @@ This repository provides shared engineering conventions and verification tools f
 
 For a numerical solver, the workflow connects the assumptions in a derivation to the implementation, test cases, figures and manuscript. The formal checker identifies missing premises, evaluates finite models and can use Lean 4 to check a project theorem against the intended statement. Separate checks trace computational results to their inputs and flag changes in numerical claims during editing. Physical validation requires independent observations.
 
-See the [workflow guide](docs/workflow-guide.md) for an example in compressible flow and the [maintenance guide](docs/architecture-and-hooks.md) for installation and upgrades. The author developed this project while supported by the China Scholarship Council. This independent project is unaffiliated with the vendors and is provided "AS IS" under the [Apache License 2.0](LICENSE).
+See the [workflow guide](docs/workflow-guide.md) for an example in compressible flow and the [maintenance guide](docs/architecture-and-hooks.md) for installation and upgrades. The author gratefully acknowledges support from the China Scholarship Council during the study period in which this project was developed. This independent project is unaffiliated with the vendors and is provided "AS IS" under the [Apache License 2.0](LICENSE).
 
 ### 3. 开源许可、商标声明与免责边界
 

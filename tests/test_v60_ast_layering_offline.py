@@ -67,6 +67,7 @@ def classify_layer(rel_path: str) -> int:
     if normalized in (
         "template/user-guard/skills/cae-harness/scripts/coverage_gate.py",
         "template/user-guard/skills/cae-harness/scripts/release_gate.py",
+        "template/user-guard/skills/cae-harness/scripts/release_privacy.py",
         "template/user-guard/skills/cae-harness/scripts/_harness/grounding.py",
         "template/user-guard/skills/cae-harness/scripts/_harness/upstream_audit.py",
         "template/user-guard/skills/cae-harness/scripts/_harness/config.py",
@@ -92,6 +93,9 @@ def classify_layer(rel_path: str) -> int:
         "install.py",
         "template/user-guard/skills/cae-harness/scripts/cae_harness.py",
         "template/user-guard/skills/fleet-evolve/scripts/fleet_state.py",
+        "template/user-guard/skills/fleet-evolve/scripts/release_audit.py",
+        "template/user-guard/skills/fleet-evolve/scripts/release_evidence.py",
+        "template/user-guard/skills/fleet-evolve/scripts/archive_tsa.py",
         "template/user-guard/skills/fleet-evolve/scripts/fleet_scan.py",
         "template/user-guard/skills/fleet-evolve/scripts/surface_inventory.py",
         "template/user-guard/skills/fleet-evolve/scripts/surface_releases.py",

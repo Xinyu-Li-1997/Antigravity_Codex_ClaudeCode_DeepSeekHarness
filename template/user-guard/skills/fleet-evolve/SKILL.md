@@ -146,3 +146,55 @@ $Status.saved.completed_checks
 ```
 
 核实 `IDLE`、读回标记和实际完成的检查项。不得伪造会话或以强制清锁代替复核。发布时按[发布预检](../cae-harness/SKILL.md#核验软件发布条件)分别核实远端主干、精确提交、全部必选作业、标签及 Release。不得移动已发标签。另核对[历史版本证据](../../../../.timestamps/README.md)和 Zenodo 归档。最后分列仓库修改、测试、实际部署、已验证项与待确认项。
+
+## 五、公开前检查与发布后取证
+
+### 公开资料和提交来源
+
+在配置仓库根目录执行。仅有源码压缩包时，无法检查 Git 提交或标签签名。Git 操作前先核实当前分支、暂存文件和审批范围。
+
+```powershell
+$Tool = 'template/user-guard/skills/fleet-evolve/scripts/release_evidence.py'
+python -I -B -X utf8 $Tool audit --repo .
+python -I -B -X utf8 $Tool audit --repo . --ref HEAD
+```
+
+默认检查暂存区和当前提交身份。`--ref HEAD` 检查已经提交的文件及提交说明。提交、打标或发布前，可重复使用 `--message-file` 指定待用的 UTF-8 说明文件，`-` 表示标准输入。维护者应复核将要提交和对外展示的完整文字，另查图片、附件及敏感内容的上下文。检查失败时先处理问题，再重新暂存并核对。
+
+持续集成以 `--base` 和 `--ref` 接收起止提交的完整哈希。拉取请求另加 `--require-dco`，逐笔核对新增提交作者与来源声明，排除平台临时生成的合并提交。来源声明与密码学签名分别核验。归属范围见[资产许可清单](../../../../asset-licenses.json)，贡献要求见[贡献指南](../../../../CONTRIBUTING.md)。
+
+### 独立的签名信任依据
+
+正式发布使用已授权的 SSH 签名密钥。通过独立可信渠道核对维护者公钥指纹，将允许的签名者记录保存在仓库外的本机文件中。采用 OpenSSH 的 allowed signers 格式，每行填写维护者标识、密钥类型和公钥。不得写入私钥，也不能直接使用待签版本提供的公钥作为信任依据。
+
+为当前进程设置 `UGUARD_RELEASE_SIGNERS`，值为该文件的绝对路径。未设置时读取 Git 全局配置 `gpg.ssh.allowedSignersFile`。不接受仓内路径、符号链接或多重硬链接。正式预检按[发布命令参考](../cae-harness/SKILL.md#核验软件发布条件)执行，核实提交、签名附注标签及两次工作流。GitHub 显示的验签状态另行检查。
+
+### 核实正式发布和存档
+
+以下命令只用于本配置仓库。按需使用具有只读权限的 `GH_TOKEN` 查询 GitHub。请使用固定版本 DOI 对应的数字记录号，切勿用项目 DOI 代替。
+
+```powershell
+$Tag = Read-Host '已发布标签'
+$Record = Read-Host 'Zenodo 固定版本记录号'
+$Out = Read-Host '仓库外的本地证据目录'
+python -I -B -X utf8 $Tool verify --repo . --tag $Tag --record $Record
+python -I -B -X utf8 $Tool collect --repo . --tag $Tag --record $Record --output $Out
+```
+
+`verify` 只读核对签名、不可变发布、主干和标签工作流、两个 DOI 及归档的文件清单与内容。`collect` 通过同样检查后保存以标签和记录号命名的 JSON 及原始 ZIP。同一目标可重复核对，遇到内容冲突则保留原件并停止。退出码 `0` 表示所请求的检查通过，`1` 表示未通过，`2` 表示参数或检查条件有误，`3` 表示尚未取得所需记录。归档可在正式发布后稍晚出现。未核验的时间戳单列为 `not_checked`。
+
+### RFC 3161 时间戳
+
+在安装 OpenSSL 的环境中运行。以下以 WSL 中的 Bash 为例，输入本机可读的已核验 ZIP 文件路径及同一证据目录下尚不存在的凭证子目录。保留同名 JSON。仅在已有相应授权时执行 `request`。
+
+```bash
+TSA=template/user-guard/skills/fleet-evolve/scripts/archive_tsa.py
+read -r -p '已核验的压缩包路径 ' archive
+read -r -p '新凭证目录 ' stamp
+python3 -I -B -X utf8 "$TSA" request --archive "$archive" --timestamp-dir "$stamp"
+python3 -I -B -X utf8 "$TSA" verify --archive "$archive" --timestamp-dir "$stamp"
+```
+
+`request` 通过 HTTPS 向 FreeTSA 发送由压缩包 SHA-256 摘要和随机数生成的时间戳请求，不发送压缩包、所在目录或 Git 凭据。请求失败时不得将归档记为已获时间戳。`verify` 可在本机离线复核。保存请求、响应、验证报告以及[受信任的根证书](../../../../.timestamps/README.md)，定期复查证书状态和算法适用性。旧证书不得被新证书直接覆盖。
+
+再次运行 `verify` 或 `collect` 时传入 `--timestamp-dir` 和已验证的凭证目录，归档检查将同时核对时间戳。凭证仅对应实际签发时点。保存私人备份和选择其他存档平台前，按[科研项目自查表](../../../../docs/research-ip-checklist.md)复核完整历史中的个人信息。未经独立确认，不向其他平台主动提交完整仓库。

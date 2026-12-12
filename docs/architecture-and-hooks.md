@@ -314,4 +314,4 @@ python -B -X utf8 tests/run_regression.py
 1. 推送获准的主干提交后，检查 `origin/main` 对应精确提交的 `ci.yml` 推送工作流。确认 Windows 与 Linux 的必选 Python 作业全部成功，不得拼接不同运行的成功项。
 2. 用[发布校验器](../template/user-guard/skills/cae-harness/scripts/release_gate.py)在对应步骤前分别核验 `tag_create`、`push_tag` 和 `release_create`。创建前确认本地和远端均无同名标签，推送前核对本地对象，发布前核对远端对象。使用 Codex 时，按[命令参考](../template/user-guard/skills/cae-harness/SKILL.md#核验软件发布条件)用已安装脚本生成各阶段的单次生产预检回执。
 3. 命令中断或预检过期时，先读取当前提交、远端引用和 Release 状态。按已有对象选择下一步，重新核实相应授权并预检。禁止移动或重建已经发布的标签。
-4. 分别检查标签工作流、GitHub Release、仓库说明与 Zenodo 归档。主干预检不覆盖这些后续结果。历史记录见[时间戳与版本证据](../.timestamps/README.md)。
+4. 上游正式发布前，`release_create` 同时核验主干和标签的独立工作流。发布后按[维护规程](../template/user-guard/skills/fleet-evolve/SKILL.md)核验不可变发布、公开页面、Zenodo 归档和时间戳。历史记录见[时间戳与版本证据](../.timestamps/README.md)。

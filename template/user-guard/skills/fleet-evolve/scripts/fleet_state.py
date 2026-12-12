@@ -363,6 +363,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "CHANGELOG.md",
         "CITATION.cff",
         "LEGAL.md",
+        "asset-licenses.json",
         "LICENSE",
         "NOTICE",
         "SECURITY.md",
@@ -387,6 +388,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         "template/user-guard/skills/cae-harness/scripts/packet_review.py",
         "template/user-guard/skills/cae-harness/scripts/coverage_gate.py",
         "template/user-guard/skills/cae-harness/scripts/release_gate.py",
+        "template/user-guard/skills/cae-harness/scripts/release_privacy.py",
         "template/user-guard/skills/cae-writing/SKILL.md",
         "template/user-guard/skills/cae-axioms/SKILL.md",
     ]
