@@ -9,7 +9,9 @@ description: >
 
 从本机已安装的技能目录调用 [cae_harness.py](scripts/cae_harness.py)。运行前核实任务和写入范围。
 
-## 找到入口并选择任务
+<a id="找到入口并选择任务"></a>
+
+## 命令入口与任务选择
 
 在 `cae-harness` 目录打开 PowerShell，设置后文共用的路径。
 
@@ -36,7 +38,9 @@ Windows 使用 `python -B -X utf8`，Linux 和 WSL 使用 `python3 -B -X utf8`�
 
 独立脚本接收子命令后的参数。核对 `$LASTEXITCODE` 与报告。
 
-## 核对本机客户端与模型
+<a id="核对本机客户端与模型"></a>
+
+## 本机客户端与模型检查
 
 ```powershell
 python -B -X utf8 $Harness discover-models --json
@@ -199,7 +203,7 @@ $Run | ConvertTo-Json
 
 `task` 再次核对票据、摘要、目标、主会话及选型，每张票据只允许一次尝试。独立会话在临时副本中读取 `manifest.json` 和声明的数据块。核对原包与副本的前后变化。快照一致仅能证明未检出净变化，仍需核实外部工具权限。
 
-账本保留票据、对账文件和完整回执。`$Run.receipt` 指向完整回执，`result.content` 保存独立审读原文。每一关须给出理由和 `consistent`、`inconsistent` 或 `insufficient_context` 之一，缺少材料时还须列出 `requested_paths`。独立会话标识必须与案卷生成者不同。
+复演目录保留审批票据、核对记录和完整回执。`$Run.receipt` 指向完整回执，`result.content` 保存独立审读原文。每一关须给出理由和 `consistent`、`inconsistent` 或 `insufficient_context` 之一，缺少材料时还须列出 `requested_paths`。独立会话标识必须与案卷生成者不同。
 
 ### 验签与结果解释
 
@@ -214,6 +218,8 @@ if (-not $Result.upgraded_case_terminal) { throw '尚未取得整单终态' }
 $Report = @('report', '--case', $CaseFile, '--readonly', '--require-verified')
 Invoke-CaeReviewJson $Gate ($Report + $Evidence)
 ```
+
+新回执中的 `scope_evidence` 记录只读请求和两个文件树的前后摘要。`packet` 对应原包，`stage` 对应隔离副本。校验器要求两处的前后快照一致。复算时，将 `snapshot` 按键排序并序列化为 UTF-8 JSON，保留 Unicode 字符，去掉分隔符旁的空格，不附加末尾换行。计算这些字节的 SHA-256，与四个摘要逐一核对。`intermediate_writes_observed` 和 `out_of_scope_reads_observed` 为 `null` 表示未监测，不能用前后快照判定执行期间的全部访问。旧回执按原格式核验。
 
 按案卷要求与实际授权设置 `$Evidence`。只有准许重跑已锁定的本地探针时，才加入 `--allow-probe-exec`。需要 Lean 编译时加入 `--run-lean`，Windows 经 WSL 调用时同时加入 `--wsl-lean`。普通跨端摘要不能作为复演回执。
 
@@ -236,6 +242,21 @@ python -B -X utf8 $Harness @Mirror --dry-run
 结果位于目标的 `mirrors` 目录，依设备、运行环境和课题路径摘要分开。目录迁移会改变摘要。`--json` 输出结构化报告，非交互输出也使用 JSON。未配置目标时返回 `skipped` 和退出码 `0`。核对各类数量、警告和实际文件，不能仅凭零退出码认定交接已完成。
 
 ## 核验软件发布条件
+
+### 确认授权范围
+
+生成提案和检查发布条件是两个独立操作。使用受管 Codex 钩子的主会话可在提交固定后，在配置仓库或已安装的 Codex 技能中执行以下只读命令。`$Scripts` 与 `$Project` 按本页第一节设置。
+
+```powershell
+$Tag = Read-Host '待发布的三段数字版本标签，使用大写 V 前缀'
+python -I -B -X utf8 "$Scripts/release_gate.py" propose --repo $Project --tag $Tag
+```
+
+1. 维护者先核对唯一的 GitHub `origin`、完整提交和标签。将生成的纯文本作为主会话完整最终答复原样展示，不加引文、代码围栏或其他说明。命令本身不签发授权。
+2. 仅当上述提案已被当前会话登记，用户下一轮单独答复“同步并发布”或“同意提案”加空格和对应编号时，才进入权限复核。这里的同步仅指把该提交推送至 `origin/main`。其他三项为创建标签、推送标签和发布同名 GitHub Release。每项一次，提案发出四小时后失效。单独回复“撤回授权”可撤销。
+3. 仅有“可以”、夹带其他指令、来源不明、提案被修改、仓库或提交已变时，均不据此放行。短答不覆盖安装、全局写入、其他分支或直接 API 调用。缺少提案原文或必要事件时，可使用完整的“授权推送 main 分支”或“授权发布”加空格和精确标签。审批与预检都不能替代另一项。
+
+### 逐阶段预检
 
 `release-gate check` 只做发布前检查。`--tag` 必填，`--repo` 默认当前目录，`--remote`、`--branch` 和 `--workflow` 默认分别为 `origin`、`main` 和 `ci.yml`。下例假定 `$Project` 是待发布仓库根目录。
 

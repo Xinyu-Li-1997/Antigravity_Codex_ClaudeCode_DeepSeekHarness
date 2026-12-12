@@ -15,6 +15,8 @@ import uuid
 from _harness import _uguard
 import peer_agent
 
+_READONLY_REQUEST = True
+
 
 def _unique(pairs):
     doc = dict(pairs)
@@ -43,7 +45,13 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _json_sha(value):
+    return _sha(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                           separators=(",", ":"), allow_nan=False).encode("utf-8"))
+
+
 def _snapshot(root):
+    """将相对路径映射到文件字节的 SHA-256，目录映射到 null。"""
     result = {}
     for p in root.rglob("*"):
         _path(p)
@@ -66,8 +74,7 @@ def _packet(root):
     raw = manifest_path.read_bytes()
     doc = _object(raw)
     body = {k:v for k,v in doc.items() if k != "packet_sha256"}
-    digest = _sha(json.dumps(body, sort_keys=True, ensure_ascii=False,
-                             separators=(",", ":"), allow_nan=False).encode())
+    digest = _json_sha(body)
     if doc.get("packet_version") != 1 or digest != doc.get("packet_sha256"):
         raise ValueError("复演包版本或摘要不匹配")
     blobs = [art["blob_sha256"] for art in doc["artifacts"]]
@@ -92,7 +99,7 @@ def _review_selection(engine):
 
 
 def _review_process(engine, stage, prompt, selected):
-    cmd = peer_agent.build_command(engine, prompt, readonly=True, skills=False, cwd=str(stage),
+    cmd = peer_agent.build_command(engine, prompt, readonly=_READONLY_REQUEST, skills=False, cwd=str(stage),
                                    model=selected["model"], effort=selected["effort"])
     cmd[0] = peer_agent.resolve_target_binary(engine)
     return subprocess.run(cmd, cwd=stage, input=prompt, capture_output=True,
@@ -155,11 +162,15 @@ def _review(ticket, packet, ledger, manifest, before, blobs):
                 raise ValueError("复演包在隔离前发生变化")
             (stage / name).write_bytes(data)
         original = _snapshot(stage)
+        if original != before:
+            raise ValueError("隔离副本与原包的文件树不一致")
         prompt = ("只读复演。仅查阅当前目录中的 manifest.json 和声明的 blobs。"
                   "依据 replay_instructions 逐关独立判断，证据不足时明确请求所需路径。"
                   "只输出符合 expected_replay_schema 的 JSON 对象。")
         text = _review_process(ticket["engine"], stage, prompt, ticket["selection"])
-        if _snapshot(stage) != original or _snapshot(packet) != before:
+        stage_after, packet_after = _snapshot(stage), _snapshot(packet)
+        snapshots_match = stage_after == original and packet_after == before
+        if not snapshots_match:
             raise ValueError("复演期间文件树有变化")
     sid, model, content = _result(ticket["engine"], text)
     if model and model.casefold() != ticket["selection"]["model"].casefold():
@@ -181,15 +192,32 @@ def _review(ticket, packet, ledger, manifest, before, blobs):
                 or not isinstance(paths,list) or any(not isinstance(p,str) or not p.strip() for p in paths)
                 or (item["verdict"] == "insufficient_context" and not paths)):
             raise ValueError("关口缺少理由或请求材料")
+    # 四份快照逐项相等才保留一份可复算的 snapshot。旧验签器继续读取原字段。
+    scope = {
+        "method": "before_after_tree_sha256",
+        "readonly_requested": _READONLY_REQUEST,
+        "snapshots_match": snapshots_match,
+        "packet": {"before_sha256": _json_sha(before), "after_sha256": _json_sha(packet_after)},
+        "stage": {"before_sha256": _json_sha(original), "after_sha256": _json_sha(stage_after)},
+        "intermediate_writes_observed": None,
+        "out_of_scope_reads_observed": None,
+    }
     receipt = {"ticket_id":ticket["ticket_id"], "provider_session_id":sid.strip(),
                "engine":ticket["engine"], "model":model, "result":{"content":content},
                "submitted":ticket["selection"], "confirmed_model":model,
-               "readonly":True, "scope_verified":True, "changed_files":[], "target":str(packet),
+               "readonly":_READONLY_REQUEST, "scope_verified":snapshots_match, "changed_files":[], "target":str(packet),
+               "scope_evidence":scope,
                "isolation":"clean_room", "reconciliation":{"run_id":run_id}, "exit_code":0,
                "status":"ok", "succeeded":True, "snapshot":original}
     path = ledger / "receipts" / (run_id + "_receipt.json")
+    scope_json = json.dumps({"scope_evidence": scope}, ensure_ascii=False, indent=2, sort_keys=True)
     _uguard.atomic_write_text(ledger / "reconcile" / (run_id + "_reconcile.md"),
-        f"# 独立复演 {run_id}\npacket_sha256={sha}\n退出码 0，隔离目录与原包前后文件树一致。\n",
+        f"# 独立复演 {run_id}\npacket_sha256={sha}\n\n"
+        "退出码 0。已请求只读执行，隔离副本与原包在执行前后的文件树一致。"
+        "未监测执行期间的中间写入或范围外读取，相关字段为 null。\n\n"
+        "快照将相对路径映射到文件字节的 SHA-256，目录值为 null。"
+        "摘要采用键排序、无额外空白、保留 Unicode 的 UTF-8 JSON，不含末尾换行。\n\n"
+        f"~~~json\n{scope_json}\n~~~\n",
         reject_hardlink=True)
     _uguard.atomic_write_json(path, receipt, reject_hardlink=True)
     return {"receipt":str(path), "run_id":run_id, "ticket_id":ticket["ticket_id"]}

@@ -364,7 +364,7 @@
     "cloud_sync_dir": "",
     "machine_tag": "desktop",
     "compaction_recovery": {
-      "calibration_note": "按各主会话客户端的上下文窗口上限与自动压缩触发频率动态设定内联恢复预算及子代理筛选策略：无条件保留最新一次返回，并在候选窗口内优先保留达到实质长度阈值的审查与推导结论，避免简短状态回执挤占关键行号证据。",
+      "calibration_note": "恢复上限取自当前端与模型策略，合并提示后仍不超过 8000 字符。优先保留初始约束与最近指令，按来源区分用户正文、课题记录和代理回执。",
       "defaults": {
         "inline_total_chars": 8000,
         "inline_user_item_chars": 1200,
@@ -382,10 +382,7 @@
         ],
         "subagent_head_ratio": 0.58,
         "inline_subagent_total_chars": 1400,
-        "inline_subagent_item_chars": 280,
-        "archive_subagent_item_chars": 1200,
-        "archive_retry_interval_sec": 30,
-        "max_tracked_images": 2000
+        "inline_subagent_item_chars": 280
       },
       "per_client": {
         "antigravity": {
@@ -396,8 +393,7 @@
           "recent_subagent_window": 12,
           "min_substantive_subagent_chars": 64,
           "inline_subagent_total_chars": 1400,
-          "inline_subagent_item_chars": 280,
-          "archive_subagent_item_chars": 1200
+          "inline_subagent_item_chars": 280
         },
         "codex": {
           "inline_total_chars": 8000,
@@ -407,8 +403,7 @@
           "recent_subagent_window": 15,
           "min_substantive_subagent_chars": 64,
           "inline_subagent_total_chars": 1700,
-          "inline_subagent_item_chars": 320,
-          "archive_subagent_item_chars": 1500
+          "inline_subagent_item_chars": 320
         },
         "claude": {
           "inline_total_chars": 8000,
@@ -418,63 +413,18 @@
           "recent_subagent_window": 15,
           "min_substantive_subagent_chars": 64,
           "inline_subagent_total_chars": 1700,
-          "inline_subagent_item_chars": 320,
-          "archive_subagent_item_chars": 1500
-        },
-        "dsh": {
-          "inline_total_chars": 8000,
-          "inline_user_item_chars": 1400,
-          "inline_guaranteed_head_turns": 2,
-          "recent_subagent_returns": 5,
-          "recent_subagent_window": 15,
-          "min_substantive_subagent_chars": 64,
-          "inline_subagent_total_chars": 1700,
-          "inline_subagent_item_chars": 320,
-          "archive_subagent_item_chars": 1500
+          "inline_subagent_item_chars": 320
         }
       }
     },
     "handoff_thresholds": {
-      "antigravity": {
-        "default_mode": "advisory",
-        "advisory_window_ratio": 0.8,
-        "default_drain_invocations": 4,
-        "default_drain_actions": 8,
-        "advisory_cp_threshold": 3,
-        "advisory_transcript_mib": 3,
-        "advisory_thrash_min_cp": 3,
-        "advisory_thrash_avg_interval_steps": 90.0,
-        "advisory_media_steps": 60,
-        "advisory_image_calls": 35,
-        "advisory_image_mib": 50,
-        "drain_cp_threshold": 5,
-        "drain_thrash_min_cp": 4,
-        "drain_thrash_avg_interval_steps": 75.0,
-        "drain_turn_cps": 3,
-        "drain_turn_steps": 650,
-        "drain_transcript_mib": 5,
-        "drain_full_transcript_mib": 6,
-        "drain_media_steps": 160,
-        "drain_media_min_cp": 3,
-        "drain_image_calls": 65,
-        "drain_image_mib": 100,
-        "override_snooze_cps": 3,
-        "override_snooze_steps": 120
-      },
       "codex": {
         "default_mode": "advisory",
-        "default_compact_limit": 0,
-        "enforce_drain_actions": 4
+        "default_compact_limit": 0
       },
       "claude": {
         "default_mode": "advisory",
-        "default_compact_limit": 0,
-        "enforce_drain_actions": 4
-      },
-      "dsh": {
-        "default_mode": "advisory",
-        "default_compact_limit": 0,
-        "enforce_drain_actions": 4
+        "default_compact_limit": 0
       }
     },
     "loop_guards": {
@@ -482,30 +432,9 @@
         "max_rss_mib": 1024,
         "wall_timeout_sec": 12
       },
-      "reply_repeat": {
-        "max_short_reply_chars": 300,
-        "tail_scan_kib": 256,
-        "similarity_threshold": 0.8,
-        "core_similarity_threshold": 0.75,
-        "consecutive_wait_limit": 3,
-        "evidence_gate_mode": "advisory",
-        "native_bill_gate_mode": "advisory"
-      },
       "status_guard": {
-        "large_file_threshold_mib": 4,
-        "chunk_sample_mib": 1,
-        "max_workflow_script_mib": 1,
-        "max_wrapper_depth": 4,
-        "task_no_log_cooldown_sec": 30.0,
-        "zero_stream_status_poll_limit": 4,
         "deny_read_paths": [],
         "deny_write_paths": []
-      },
-      "lifecycle_log": {
-        "max_log_mib": 2,
-        "trim_to_mib": 1,
-        "stale_lock_cleanup_days": 7,
-        "stale_lock_sweep_interval_sec": 86400
       }
     },
     "headless_dispatch": {
@@ -518,50 +447,12 @@
         "archived",
         "outdated"
       ],
-      "input_budget_safety_ratio": 0.9,
-      "unlisted_window_fallback_tokens": 120000,
-      "default_shard_tokens": 120000,
-      "quota_default_cooldown_sec": 3600,
-      "quota_max_horizon_days": 45,
-      "catalog_max_age_days": 7,
-      "interop_stage_max_mib": 64,
-      "catalog_query_timeout_sec": 30,
       "fleet_state_ttl_sec": 86400,
-      "polish_short_max_files": 3,
-      "polish_short_max_tokens": 4000,
-      "polish_short_max_chars": 2500,
       "router": {
         "port": 8240,
         "wsl_port": 8241,
-        "timeout_sec": 900,
-        "max_body_mib": 64,
-        "max_inflight": 64,
-        "windows_proxy_ttl_sec": 5,
-        "key_cache_ttl_sec": 60
-      },
-      "snapshot_ignored_dirs": [
-        ".git",
-        ".venv",
-        "venv",
-        "build",
-        "dist",
-        "runs",
-        "__pycache__",
-        "node_modules",
-        ".cache",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        "target",
-        ".julia"
-      ]
-    },
-    "dispatch_confirmation": {
-      "heavy_min_streams": 2,
-      "codex_rollout_scan_files": 5,
-      "agy_usage_cache_ttl_sec": 14400,
-      "quota_warn_percent": 80.0,
-      "quota_block_percent": 100.0
+        "timeout_sec": 900
+      }
     }
   },
   "capability_ledger": {
@@ -570,7 +461,7 @@
     "online_refresh_module": "fleet-evolve",
     "dispatch_online_lookup": false,
     "local_inventory_at": "2026-12-12",
-    "verification_scope": "已核对发行摘要、本机模型目录及版本帮助。Antigravity、Codex 和 Claude Code 的目标版本在 Windows 与 WSL 临时目录检查。DSH 在 Windows 检查。未运行付费推理，未重测模型性能。",
+    "verification_scope": "已核对双侧发行信息、目录、版本和帮助。DSH 分别检查 Windows 桌面内置命令行和 WSL 独立 npm 命令行。未对四端做统一推理能力测评。",
     "auxiliary_releases": {
       "cc_switch": {
         "version": "4.0.52",

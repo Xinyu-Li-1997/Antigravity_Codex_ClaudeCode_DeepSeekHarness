@@ -390,11 +390,11 @@ def resolve_adaptive_compaction_policy(
             ("inline_user_item_chars", 400),
             ("inline_subagent_total_chars", 400),
             ("inline_subagent_item_chars", 160),
-            ("archive_subagent_item_chars", 400),
         ):
             cur_val = base_defaults.get(key)
             if isinstance(cur_val, (int, float)) and not isinstance(cur_val, bool):
-                base_defaults[key] = max(floor_val, int(round(cur_val * combined_scale)))
+                # 用户声明的字符数为上限。较大的模型窗口或自适应下限不能放大该额度。
+                base_defaults[key] = min(cur_val, max(floor_val, int(round(cur_val * combined_scale))))
 
     base_defaults["effective_context_window"] = cw
     base_defaults["adaptive_scale"] = round(combined_scale, 3)

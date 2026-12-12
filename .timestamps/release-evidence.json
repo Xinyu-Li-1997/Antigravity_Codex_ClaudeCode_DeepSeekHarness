@@ -1,7 +1,7 @@
 {
   "repository": "Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
   "workflow": ".github/workflows/ci.yml",
-  "through": "V6.1.0",
+  "through": "V6.1.1",
   "missing_evidence": null,
   "versions": [
     {
@@ -628,6 +628,22 @@
       },
       "tag_run": {
         "run_id": 48957374625,
+        "attempt": 1,
+        "conclusion": "success"
+      }
+    },
+    {
+      "tag": "V6.1.1",
+      "commit": "bad16424a7466909fd5eca338f73ab3deb06e3c5",
+      "plugin_version": "6.1.1",
+      "release_id": 479481645,
+      "main": {
+        "run_id": 48975957121,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 48976874674,
         "attempt": 1,
         "conclusion": "success"
       }

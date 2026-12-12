@@ -908,6 +908,132 @@ def verify_agy_transcript_session(
     return res
 
 
+_INJECTED_TEXT = re.compile(
+    r"<(ide_opened_file|ide_selection|ide_diagnostics|system-reminder|task-notification|"
+    r"local-command-(?:stdout|stderr|caveat)|environment_context|codex_internal_context|"
+    r"subagent_notification|turn_aborted)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+_SLASH_FIELD = re.compile(r"<command-(name|args|message)>(.*?)</command-\1>", re.I | re.S)
+_USER_ROLES = {"user", "human", "user_input", "usermessage", "user_message"}
+
+
+def _clean_human_text(text: str) -> str:
+    """只去掉宿主包装和独占消息的回显，保留正文中被引用的标签。"""
+    text = text.strip()
+    if text.startswith("# AGENTS.md instructions for ") and "<INSTRUCTIONS>" in text:
+        return ""
+    if re.match(r"^\[Message\][^\n]*sender=[^\n]*content=", text):
+        return ""
+    if "<" in text:
+        # 标签块之间若夹有正文，只允许剥离首尾连续的注入块。
+        spans = [m.span() for m in _INJECTED_TEXT.finditer(text)]
+        left, right = 0, len(text)
+        for start, end in spans:
+            if text[left:start].strip():
+                break
+            left = end
+        for start, end in reversed(spans):
+            if text[end:right].strip():
+                break
+            right = start
+        text = text[left:right].strip()
+        if text.startswith("<command-") and not _SLASH_FIELD.sub("", text).strip():
+            fields = {k.lower(): v.strip() for k, v in _SLASH_FIELD.findall(text)}
+            text = (fields.get("name", "") + " " + fields.get("args", "")).strip()
+    return text
+
+
+def _human_content(raw: Any) -> str:
+    """仅接受可见的用户文本块。嵌套工具结果中的 text 不属于用户原话。"""
+    parts = []
+    for block in normalize_content_blocks(raw, wrap_strings=True):
+        if (block.get("type") not in (None, "text", "input_text")
+                or block.get("role", "user") not in ("user", "human")
+                or block.get("isSidechain") or block.get("isMeta")):
+            continue
+        value = block.get("text", block.get("content"))
+        if isinstance(value, str):
+            cleaned = _clean_human_text(value)
+            if cleaned:
+                parts.append(cleaned)
+    return "\n".join(parts)
+
+
+def human_record_text(item: Dict[str, Any]) -> str:
+    """JSONL、SQLite 和增量记录共用同一来源规则。"""
+    if item.get("isSidechain") or item.get("isMeta") or item.get("isCompactSummary"):
+        return ""
+    kind = item.get("type")
+    if kind in ("response_item", "event_msg"):
+        body = item.get("payload")
+        if not isinstance(body, dict):
+            return ""
+        if kind == "event_msg" and body.get("type") != "user_message":
+            return ""
+        return human_record_text(body) if body.get("type") not in ("response_item", "event_msg") else ""
+    if kind == "USER_INPUT" and item.get("source") not in (None, "USER_EXPLICIT"):
+        return ""
+    if str(item.get("role") or kind or "").lower() not in _USER_ROLES:
+        return ""
+    if kind and str(kind).lower() not in _USER_ROLES | {"message"}:
+        return ""
+    meta = item.get("internal_chat_message_metadata_passthrough")
+    if isinstance(meta, dict) and "content_item_metadata" in meta:
+        origins = meta["content_item_metadata"]
+        raw = item.get("content")
+        if not isinstance(raw, list) or not isinstance(origins, list) or len(raw) != len(origins):
+            return ""
+        return _human_content([
+            block for block, origin in zip(raw, origins)
+            if isinstance(origin, dict) and isinstance(origin.get("provenance"), dict)
+            and origin["provenance"].get("type") == "user"
+        ])
+    body = item.get("message")
+    if isinstance(body, dict):
+        if body.get("role", "user") not in ("user", "human") or body.get("isSidechain") or body.get("isMeta"):
+            return ""
+        return _human_content(body.get("content", body.get("text")))
+    return _human_content(item.get("content", item.get("text", item.get("prompt", body))))
+
+
+def matches_transcript_session(item: Dict[str, Any], session_id: str) -> bool:
+    """会话头冲突时丢弃整份转录。逐条声明其他会话的记录仅跳过该行。"""
+    if not session_id:
+        return True
+    body = item.get("payload")
+    if item.get("type") == "session_meta" and isinstance(body,dict) and body.get("id") not in (None, session_id):
+        raise ValueError("会话头与当前标识不同")
+    return all(sid == session_id for sid in extract_agy_record_session_ids(item))
+
+
+def read_transcript_user_words(path: Path, session_id: str = "") -> List[Dict[str, Any]]:
+    """按显式会话标识筛选。Codex 的 event_msg 仅用于缺失 response_item 时的恢复。"""
+    records, event_messages = [], []
+    has_provenance = False
+    try:
+        with path.open("r",encoding="utf-8-sig",errors="replace") as f:
+            for line in f:
+                try:
+                    item = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                if not matches_transcript_session(item, session_id):
+                    continue
+                body = item.get("payload")
+                if item.get("type") == "response_item" and isinstance(body,dict) and body.get("role") == "user":
+                    meta = body.get("internal_chat_message_metadata_passthrough")
+                    if isinstance(meta,dict) and "content_item_metadata" in meta:
+                        has_provenance = True
+                text = human_record_text(item)
+                if text:
+                    target = event_messages if item.get("type") == "event_msg" else records
+                    target.append({"role":"user","content":text,"timestamp":item.get("timestamp") or ""})
+    except (OSError, ValueError):
+        return []
+    return records if records or has_provenance else event_messages
+
+
 def read_codex_sqlite_user_words(
     db_path: Path,
     session_id: str = "",
@@ -928,10 +1054,7 @@ def read_codex_sqlite_user_words(
     records: List[Dict[str, Any]] = []
     conn = None
     try:
-        try:
-            conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True)
-        except Exception:
-            conn = sqlite3.connect(str(p))
+        conn = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)
 
         cur = conn.cursor()
 
@@ -953,12 +1076,7 @@ def read_codex_sqlite_user_words(
                 query = f"SELECT item_json, item_type FROM thread_items WHERE thread_id = ? {order_clause}"
                 params = (session_id,)
 
-            cur.execute(query, params)
-            rows = cur.fetchall()
-            if not rows and session_id and has_thread_id:
-                query = f"SELECT item_json, item_type FROM thread_items WHERE thread_id LIKE ? {order_clause}"
-                cur.execute(query, (f"%{session_id}%",))
-                rows = cur.fetchall()
+            rows = cur.execute(query, params) if not session_id or has_thread_id else ()
 
             for item_json_raw, item_type in rows:
                 itype = str(item_type or "").lower()
@@ -971,6 +1089,8 @@ def read_codex_sqlite_user_words(
                 elif isinstance(item_json_raw, dict):
                     parsed_item = item_json_raw
 
+                if not isinstance(parsed_item,dict):
+                    continue
                 p_type = str(parsed_item.get("type") or "").lower()
                 p_role = str(parsed_item.get("role") or "").lower()
                 is_user = (
@@ -979,8 +1099,7 @@ def read_codex_sqlite_user_words(
                     or p_role in ("user", "human")
                 )
                 if is_user:
-                    cnt = parsed_item.get("content") or parsed_item.get("text")
-                    cleaned = normalize_text_content(cnt)
+                    cleaned = human_record_text({"role":"user", **parsed_item})
                     if cleaned:
                         records.append({
                             "role": "user",
@@ -998,14 +1117,14 @@ def read_codex_sqlite_user_words(
             cols = {col[1] for col in cur.fetchall()}
             role_col = "role" if "role" in cols else ("sender" if "sender" in cols else None)
             content_col = "content" if "content" in cols else ("text" if "text" in cols else ("body" if "body" in cols else None))
-            if role_col and content_col:
+            if role_col and content_col and (not session_id or "session_id" in cols):
                 if "session_id" in cols and session_id:
                     cur.execute(f"SELECT {role_col}, {content_col} FROM messages WHERE session_id = ?", (session_id,))
                 else:
                     cur.execute(f"SELECT {role_col}, {content_col} FROM messages")
                 for r_val, c_val in cur.fetchall():
                     if str(r_val or "").lower() in ("user", "human"):
-                        cleaned = normalize_text_content(c_val)
+                        cleaned = _human_content(c_val)
                         if cleaned:
                             records.append({"role": "user", "content": cleaned, "timestamp": ""})
                 if records:
@@ -1019,9 +1138,15 @@ def read_codex_sqlite_user_words(
             cur.execute(f"PRAGMA table_info({tname})")
             cols = {col[1] for col in cur.fetchall()}
             p_col = "prompt" if "prompt" in cols else ("content" if "content" in cols else "text")
-            cur.execute(f"SELECT {p_col} FROM {tname}")
+            scope = next((k for k in ("thread_id","session_id") if k in cols), None)
+            if session_id and not scope:
+                return []
+            if session_id:
+                cur.execute(f"SELECT {p_col} FROM {tname} WHERE {scope} = ?",(session_id,))
+            else:
+                cur.execute(f"SELECT {p_col} FROM {tname}")
             for (p_val,) in cur.fetchall():
-                cleaned = normalize_text_content(p_val)
+                cleaned = _human_content(p_val)
                 if cleaned:
                     records.append({"role": "user", "content": cleaned, "timestamp": ""})
             if records:
@@ -1044,6 +1169,8 @@ def recover_codex_session_user_words(
 ) -> List[Dict[str, Any]]:
     """在无直接 transcript_path 时，从 Codex 本地 SQLite 或 sessions/rollout 回溯用户原话。"""
     sid = str(session_id or "").strip()
+    if not re.fullmatch(r"[\w.-]{1,128}",sid) or ".." in sid:
+        return []
     home = codex_home
     if home is None:
         env_home = os.environ.get("CODEX_HOME")
@@ -1066,35 +1193,13 @@ def recover_codex_session_user_words(
     # 2. 检索 sessions 目录下的 rollout-*.jsonl 会话记录
     sessions_dir = home / "sessions"
     if sessions_dir.is_dir():
-        pattern = f"*{sid}*.jsonl" if sid else "*.jsonl"
+        pattern = f"*-{sid}.jsonl"
         try:
             candidates = sorted(sessions_dir.rglob(pattern), key=lambda p: p.stat().st_mtime if p.is_file() else 0, reverse=True)
             for cand in candidates[:5]:
-                records = []
-                try:
-                    with open(cand, "r", encoding="utf-8", errors="replace") as f:
-                        for line in f:
-                            raw = line.strip()
-                            if not raw:
-                                continue
-                            try:
-                                item = json.loads(raw)
-                                if not isinstance(item, dict):
-                                    continue
-                                if item.get("type") == "response_item":
-                                    p = item.get("payload")
-                                    if isinstance(p, dict) and p.get("role") == "user":
-                                        c = normalize_text_content(p.get("content") or p.get("text"))
-                                        if c:
-                                            records.append({"role": "user", "content": c, "timestamp": item.get("timestamp") or ""})
-                                elif item.get("role") in ("user", "human") or item.get("type") in ("user", "human"):
-                                    c = normalize_text_content(item.get("content") or item.get("text") or item.get("message"))
-                                    if c:
-                                        records.append({"role": "user", "content": c, "timestamp": item.get("timestamp") or ""})
-                            except Exception:
-                                continue
-                except OSError:
+                if is_reparse_or_link(cand):
                     continue
+                records = read_transcript_user_words(cand, sid)
                 if records:
                     return records
         except OSError:
@@ -1159,7 +1264,9 @@ def read_incremental_user_prompts(
                         try:
                             item = json.loads(line)
                             if isinstance(item, dict):
-                                c = normalize_text_content(item.get("content") or item.get("prompt") or item.get("text"))
+                                if any(other != sid for other in extract_agy_record_session_ids(item)):
+                                    continue
+                                c = human_record_text({"role":"user", **item})
                                 if c:
                                     records.append({
                                         "role": "user",

@@ -271,7 +271,7 @@ def release_precondition(scope, action):
         if not _GITHUB.fullmatch(_origin_url(repo) or ""):
             return False
         if kind == "tag_create":
-            return _production_gate(scope, ref.removeprefix("refs/tags/"))
+            return _production_gate(scope, ref.removeprefix("refs/tags/"), not_before=action.get("resume_after", 0))
         obj = local_tag_object(scope, ref)
         if action.get("local_tag_object") and action["local_tag_object"] != obj:
             return False

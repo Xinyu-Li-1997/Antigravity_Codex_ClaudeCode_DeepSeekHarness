@@ -233,7 +233,11 @@ class FiniteModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="finite-model-") as directory:
             root = Path(directory); project = root / "project"; project.mkdir()
             ir = {"schema": "typed_sequent_dag_ir_v1", "finite_model": self.model,
-                  "sorts": [{"name": "Val"}], "operators": [], "steps": [], "source_files": [],
+                  "sorts": [{"name": "Val"}], "source_files": [],
+                  "operators": [{"name": "P", "params": [{"var": "x", "sort": "Val"}], "ret_sort": "Prop"}],
+                  "steps": [{"id": "goal", "source": "object_proof", "output": self.rec["out_exp"],
+                             "proof": {"kind": "finite_model"}}],
+                  "target_step_id": "goal",
                   "refutation_probes": [{"target_step_id": "goal", "finite_model": self.model, "assignment": {}}]}
             source = root / "ir.json"; source.write_text(json.dumps(ir), encoding="utf-8")
             export_faithfulness_packet(source, project, root / "packet")

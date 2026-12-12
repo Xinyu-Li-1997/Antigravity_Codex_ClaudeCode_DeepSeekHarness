@@ -3258,7 +3258,8 @@ def _plan_codex_hooks(
                 managed = _codex_managed_hook(handler, codex_root, candidates)
                 classifications[id(handler)] = managed
                 if managed and managed.kind == "custom":
-                    print(f"[!] {hooks_path} 的 {event} 包含自定义脚本命令，保留原 handler。", file=sys.stderr)
+                    label = "<codex>/hooks.json" if _AUDIT_ZERO_DISK_WRITE.get() else hooks_path
+                    print(f"[!] {label} 的 {event} 包含自定义脚本命令，保留原 handler。", file=sys.stderr)
                 if managed and managed.policy is not None:
                     policies.add(managed.policy)
     cx_model, cx_effort, cx_window = "", "", None
@@ -4437,12 +4438,15 @@ def _build_adaptive_meta_summary(
         hg = adaptive_policy.resolve_adaptive_handoff_policy(
             fleet_profile, client=cname, model_name=model_val, effort=effort_val, explicit_window=win_val,
         )
+        budget = cr.get("inline_total_chars")
+        budget = min(8000, budget) if type(budget) is int and budget > 0 else 8000
         out[cname] = {
             "active_model": model_val or None,
             "effective_context_window": hg.get("effective_context_window"),
-            "adaptive_inline_total_chars": cr.get("inline_total_chars"),
-            "adaptive_handoff_mode": hg.get("default_mode"),
-            "adaptive_compact_limit": hg.get("default_compact_limit"),
+            "recovery_mode": "native_only" if cname == "dsh" else "managed_hook",
+            "adaptive_inline_total_chars": None if cname == "dsh" else budget,
+            "adaptive_handoff_mode": hg.get("default_mode") if cname in ("codex", "claude") else None,
+            "adaptive_compact_limit": hg.get("default_compact_limit") if cname in ("codex", "claude") else None,
         }
     return out
 

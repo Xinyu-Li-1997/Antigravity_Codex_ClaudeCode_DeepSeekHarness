@@ -43,6 +43,18 @@ export_faithfulness_packet = _seq_kernel.export_faithfulness_packet
 load_strict_json = _seq_kernel.load_strict_json
 
 
+def _countermodel_scope(ir: dict, result: dict) -> dict:
+    """只对已由内核确认的反例标示作用范围，不改变 verdict 或证明义务。"""
+    target = result["target_step_id"]
+    premises = {step["id"] for step in ir["steps"] if step.get("source") == "open_premise"}
+    other = {row["step_id"] for row in result["refuted_steps"]} - {target}
+    return {
+        "target_countermodel_found": result["verdict"] == "REFUTED_BY_COUNTERMODEL",
+        "open_premise_steps": sorted(other & premises),
+        "intermediate_steps": sorted(other - premises),
+    }
+
+
 def _render_markdown_report(res: dict) -> str:
     lines = [
         "# 带类型相继式拼装与前提赤字清算报告",
@@ -57,7 +69,16 @@ def _render_markdown_report(res: dict) -> str:
     if res.get("error"):
         lines.extend(["## 零、静态结构阻断原因", f"- `{res.get('error_code', '')}`：{res['error']}", ""])
     if res.get("refuted_steps"):
-        lines.append("## 一、反例证伪记录")
+        lines.append("## 一、反例与适用范围")
+        scope = res.get("countermodel_scope", {})
+        if scope.get("target_countermodel_found"):
+            lines.append("目标反模型已确认。该解释与赋值满足声明前提并使目标结论为假。")
+        if scope.get("open_premise_steps"):
+            steps = "、".join(scope["open_premise_steps"])
+            lines.append(f"开放前提步骤 {steps} 在所给解释与赋值下失效。不能据此前提反例否定条件推导。")
+        if scope.get("intermediate_steps"):
+            steps = "、".join(scope["intermediate_steps"])
+            lines.append(f"中间步骤 {steps} 存在反例，须另行核对目标。")
         for r in res["refuted_steps"]:
             lines.append(f"- 步骤 `{r['step_id']}` 的反例经有限模型独立求值确认。赋值为 `{json.dumps(r.get('witness'), ensure_ascii=False)}`。")
         lines.append("")
@@ -124,10 +145,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 allow_probe_exec=args.allow_probe_exec, run_lean=args.run_lean,
                 lean_cmd=args.lean_cmd, wsl_lean=args.wsl_lean,
             )
+            if res.get("refuted_steps"):
+                res = {**res, "countermodel_scope": _countermodel_scope(ir_doc, res)}
             if args.output_md:
                 md_p = _contract._reject_links(Path(args.output_md), label="Markdown 报告")
-                md_p.parent.mkdir(parents=True, exist_ok=True)
-                md_p.write_text(_render_markdown_report(res), encoding="utf-8", newline="\n")
+                if md_p == ir_path:
+                    raise GateError("OUTPUT_OVERLAPS_INPUT", "Markdown 报告不能覆盖输入 IR 文件")
+                _contract._atomic_write_text(md_p, _render_markdown_report(res))
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("ok") else 2
         if args.cmd == "export-faithfulness-packet":

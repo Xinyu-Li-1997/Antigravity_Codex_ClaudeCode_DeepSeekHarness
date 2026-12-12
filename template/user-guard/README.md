@@ -1,27 +1,33 @@
 # user-guard 共用配置模板与插件目录索引
 
-本目录既是 Antigravity 直接加载的原生插件包，也是四个客户端（Antigravity、Codex、Claude Code、DeepSeek Harness）共用工程规则、底层安全基础库、单入口生命周期钩子、子代理卡片模板与纯标准库静态校验脚本的唯一上游源。
+`template/user-guard/` 保存四个客户端共用的工程规则、技能和钩子实现。Antigravity 按原生插件目录加载安装副本。Codex、Claude Code 和 DeepSeek Harness（DSH）则从各自的用户目录读取安装器分发的文件。课题仓库只保存本课题的代码、数据和基准声明，无须复制本目录。
 
-仓库根目录的 [install.py](../../install.py) 按各客户端目录结构裁剪并同步上述配置，同时支持通过 `--uninstall` 按受管围栏精确卸载（上游维护专用的 `fleet-evolve` 技能仅留本仓库使用，不下发至普通客户端目录；本机私有配置文件 `fleet_profile.local.json` 在安装、升级与卸载过程中均自动保留）。日常业务课题直接使用已安装至用户主目录的配置，无需向业务仓库复制本模板目录。当前插件版本以 [plugin.json](plugin.json) 为唯一真源，演进记录见 [更新日志](../../CHANGELOG.md)。
+本页用于从安装内容查找对应的上游文件。插件版本以 [plugin.json](plugin.json) 为准。维护公共配置时，在[上游仓库](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness)修改模板并重新分发。个人设置写入本端 `skills/cae-harness/fleet_profile.local.json`，不提交到公共仓库。
 
 ## 目录职责划分
 
-| 路径 | 职责说明 |
+| 维护对象 | 模板文件及用途 |
 | --- | --- |
-| [plugin.json](plugin.json)、[hooks.json](hooks.json)、[assets/logo.svg](assets/logo.svg) | 插件元数据清单、Antigravity 四类生命周期事件的单入口钩子配置与插件图标 |
-| [rules/AGENTS.md](rules/AGENTS.md) | 四客户端共用的全局工程规则模板 `R0–R11`（以 `<!-- user-guard:managed:start/end -->` 界定受管区段并含 `@client` 条件裁剪标记），同步与卸载时保留围栏前后的用户自定义规则 |
-| [agents/](agents/) | Antigravity 子代理卡片模板（与 [agents_spec.json](../_shared/agents_spec.json) 同源）：含三张 `readonly-*` 只读审查代理与三张指向其余客户端的 `peer-*` 跨端协助卡片 |
-| [hooks/](hooks/) | 三客户端单入口调度脚本 `uguard_hook.py`（服务 Antigravity、Codex 与 Claude Code；DSH 当前为 `no_lifecycle_hooks`）、四份事件处理脚本、`user_words.py` 及底层共享库 `_lib/`（含基础安全模块 `uguard_core.py`、轨迹读取 `transcript_adapter.py`、云盘摘要导出 `sync_mirror.py` 等） |
-| [skills/cae-harness/](skills/cae-harness/) | 静态校验、跨客户端调用与云盘导出技能：提供跨四端与 CI 通用的 `coverage_gate.py`、`release_gate.py`、`check-grounding`、`discover-models`、`sync-mirror` 及跨端调用脚本 `peer_agent.py`、独立复演证据采集脚本 `packet_review.py`，配公共参数文件 [fleet_profile.json](skills/cae-harness/fleet_profile.json) |
-| [skills/cae-writing/](skills/cae-writing/) | 按需加载的学术与工程技术写作技能：提供“结构提纲 → 前提与数据事实单 → 独立上下文成稿”三阶段流程、双侧语体基准（[prose-baseline.md](skills/cae-writing/references/prose-baseline.md)）与六类学术及软件技术文体参考（不注册常驻钩子） |
-| [skills/cae-axioms/](skills/cae-axioms/) | 冻结保护的形式化公理核验技能：按 `0 -> 1 -> (2M | 2E) -> 3` 单向分册提供带类型相继式核验、有限模型独立求值、纯核 Lean 4 签名与证明校验（由 `KernelAudit.lean` 驱动），以及兼容双档状态机与 `packet_replay` 复演检查（不注册常驻钩子） |
-| [skills/fleet-evolve/](skills/fleet-evolve/) | 上游仓库手动全量巡检的[操作规程](skills/fleet-evolve/SKILL.md)，涵盖四家客户端载体与发行通道、配置提案、重启复核和发布预检。扫描入口为 `install.py --full-scan`，仅随仓库源码提供 |
+| 插件声明 | [plugin.json](plugin.json) 声明插件身份和版本，[hooks.json](hooks.json) 注册 Antigravity 的生命周期事件，[assets/logo.svg](assets/logo.svg) 为插件图标 |
+| 工程规则 | [rules/AGENTS.md](rules/AGENTS.md) 是四端共用规则的来源。安装器按 `@client` 条件生成适用内容，合并用户规则时保留受管区段外的正文 |
+| 代理定义 | [agents/](agents/) 保存 Antigravity 的只读代理与跨端协作卡片。Codex 和 Claude Code 的定义位于上游各自的模板目录。DSH 使用原生子代理 |
+| 会话和工具检查 | [hooks/uguard_hook.py](hooks/uguard_hook.py) 是三个注册钩子的客户端共用的事件入口。会话加载、交接提醒、工具权限与答复检查由同目录的处理程序分别执行 |
+| 共用模块 | [hooks/_lib/](hooks/_lib/) 包含路径与进程保护、会话记录解析、运行参数解析及云盘导出实现。不同模块按实际用途分层 |
+| 课题工具 | [cae-harness](skills/cae-harness/SKILL.md) 提供算例与文稿校验、模型发现、跨端调用、独立复演、交接资料导出和发布检查。[fleet_profile.json](skills/cae-harness/fleet_profile.json) 记录公共配置 |
+| 学术与技术写作 | [cae-writing](skills/cae-writing/SKILL.md) 按提纲、前提与图表事实、独立成稿组织写作。[语体参考](skills/cae-writing/references/prose-baseline.md) 适用于技术文档和框图 |
+| 形式化核验 | [cae-axioms](skills/cae-axioms/SKILL.md) 包含 [数学分册](skills/cae-axioms/references/)、[Lean 签名与审计程序](skills/cae-axioms/lean/)、[相继式核验入口](skills/cae-axioms/scripts/axiom_kernel.py)和[案卷状态机](skills/cae-axioms/scripts/axiom_gate.py) |
 
-共享代理规格位于 [template/_shared](../_shared/)，Codex 与 Claude Code 的宿主适配模板分别位于 [template/codex](../codex/) 与 [template/claude](../claude/)。安装脚本在同步时自动将 `hooks/_lib/uguard_core.py` 分发至三端 `hooks/_lib/` 及四端 `skills/cae-axioms/scripts/_axiom_lib/uguard_core.py`。
+## 模板与安装副本
+
+`install.py` 根据所选客户端确定分发内容。上游的 `template/_shared/agents_spec.json` 统一维护代理职责。`template/codex/` 和 `template/claude/` 提供相应的注册模板及代理定义。每个使用卡片的客户端只分发指向其他端的跨端卡片。
+
+独立安装技能时，安装器按需将 [uguard_core.py](hooks/_lib/uguard_core.py) 放入随技能分发的库目录，并为 `cae-harness` 提供同源的 [sync_mirror.py](hooks/_lib/sync_mirror.py)。因此，DSH 单端安装也可以手动导出交接资料，无须在其他客户端目录查找钩子。
+
+上游的 `skills/fleet-evolve/` 保存手动巡检及配置维护工具。普通客户端不安装这项技能。插件副本中只有三项课题技能属于正常情况。运行状态、日志、私有覆盖和备份也不属于公共模板的分发内容。
 
 ## 本地静态校验命令
 
-在仓库根目录执行以下命令（首条命令需本机已安装 `agy` CLI；Python 命令在 Windows 下使用 `python -B -X utf8`，在 WSL2 与 Linux 下改用 `python3 -B -X utf8`）：
+以下命令从含 `install.py` 的上游仓库根目录运行。第一条命令需要已安装的 `agy`。Windows 使用 `python -B -X utf8`，WSL 和 Linux 使用 `python3 -B -X utf8`。
 
 ```powershell
 agy plugin validate --strict template/user-guard
@@ -29,12 +35,8 @@ python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py 
 python -B -X utf8 install.py --dry-run --yes
 ```
 
-`--dry-run` 仅输出拟写入的目标路径而不修改磁盘；正式同步至宿主机全局目录前须先经用户确认。
+依次核对插件声明、文档依据和拟写入的目标。预演不写入客户端配置。正式同步前须确认目录归属和写入授权。同步后用 `install.py --audit-upgrade` 检查本端副本，再通过客户端检查实际注册和权限。
 
 ## 延伸阅读
 
-- 安装与基本使用说明：[仓库首页说明](../../README.md)
-- 四客户端命令对照与完整课题示例：[科学计算与工程研发使用指南](../../docs/workflow-guide.md)
-- 五层单向依赖结构、单入口钩子与精确卸载：[架构设计、生命周期钩子与运维参考](../../docs/architecture-and-hooks.md)
-- 静态校验脚本与跨端调用参数约定：[cae-harness 技能说明](skills/cae-harness/SKILL.md)
-- 学术及技术写作与形式化公理核验：[cae-writing 写作规范](skills/cae-writing/SKILL.md) · [cae-axioms 公理核验说明](skills/cae-axioms/SKILL.md)
+在上游仓库的[使用指南](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/docs/workflow-guide.md)查阅课题示例，在[架构与运维参考](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/docs/architecture-and-hooks.md)查阅五层依赖、参数、升级及回退方法。全面更新按[维护规程](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/template/user-guard/skills/fleet-evolve/SKILL.md)执行。在线文档对应主干，核查历史安装时应选择与安装副本相同的标签。

@@ -5,7 +5,7 @@
 
 打标签或发布 Release 前强制核验：
 1. 本地 Git 工作树干净且未处于 merge/rebase/cherry-pick 半态；
-2. plugin.json、CHANGELOG.md、CITATION.cff 与（上游仓存在时）路由器脚本四处版本号严格一致且匹配目标标签；
+2. 上游仓 plugin.json、CHANGELOG.md 和 CITATION.cff 三处版本一致且匹配目标标签。
 3. 创建阶段检查标签未占用，推送和发布阶段核对既有本地与远端标签对象；
 4. 本地 HEAD 提交哈希与远端目标分支 refs/heads/<branch> 精确一致；
 5. 远端 GitHub Actions 在该精确 HEAD SHA 下所有必选跨平台矩阵作业已完成且全部 conclusion == "success"
@@ -456,6 +456,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="远端跨平台 CI 全绿与不可变标签发版硬门禁")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
+    proposal = sub.add_parser("propose", help="打印供 Codex 主会话原样展示的操作提案，仅读取当前仓库")
+    proposal.add_argument("--repo", default=".", help="Git 仓库根目录")
+    proposal.add_argument("--tag", required=True, help="本次发布的精确标签")
+
     p_chk = sub.add_parser("check", help="打标发版前核验本地干净、版本一致、远端对齐与全矩阵 CI 绿灯")
     p_chk.add_argument("--repo", default=".", help="Git 仓库根目录")
     p_chk.add_argument("--tag", required=True, help="拟创建的目标发版标签（如 V5.0.0）")
@@ -469,6 +473,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if args.subcommand == "propose":
+            hook_dir = Path(__file__).resolve().parents[3] / "hooks"
+            if (not sys.flags.isolated or any(_is_link(p) for p in (hook_dir, *hook_dir.parents, hook_dir / "_lib"))
+                    or any(_is_link(p) or not p.is_file() for p in
+                           (hook_dir / "_lib" / n for n in ("__init__.py","action_grants.py","grant_git.py","uguard_core.py")))):
+                raise ValueError("请用 python -I 从完整源码或已安装的 Codex 技能直接运行 release_gate.py propose")
+            sys.path.insert(0,str(hook_dir))
+            from _lib import action_grants, grant_git
+            print(action_grants.release_proposal(Path(args.repo),args.tag,git=grant_git))
+            return 0
         if args.prepare_hook:
             home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").absolute()
             expected = home / "skills/cae-harness/scripts/release_gate.py"

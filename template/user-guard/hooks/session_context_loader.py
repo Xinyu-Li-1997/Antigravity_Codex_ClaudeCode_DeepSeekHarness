@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -40,17 +41,66 @@ BUDGET_ANCHORS = 1500
 BUDGET_RECEIPTS = 2000
 
 
-def _resolve_loader_policy(client: str = "") -> Dict[str, Any]:
-    """返回当前会话加载器的字符配额策略。"""
-    return {
-        "inline_total_chars": MAX_TOTAL_BUDGET,
-        "user_words_chars": BUDGET_USER_WORDS,
-        "anchors_chars": BUDGET_ANCHORS,
-        "receipts_chars": BUDGET_RECEIPTS,
-    }
+def _resolve_loader_policy(client: str = "", payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    data = payload or {}
+    model = data.get("model") or data.get("model_name") or data.get("modelName") or ""
+    effort = data.get("effort") or data.get("reasoning_effort") or data.get("reasoningEffort") or ""
+    window = data.get("context_window") or data.get("contextWindow")
+    return user_words.get_compaction_tunables(
+        client, HOOKS_DIR,
+        model_name=model if isinstance(model, str) else "",
+        effort=effort if isinstance(effort, str) else "",
+        explicit_window=window if type(window) is int and window > 0 else None,
+    )
 
 
-def _collect_subagent_receipt_summaries(work_dir: Path) -> List[str]:
+def _clip(text: str, limit: int, ratio: float = 0.5) -> str:
+    """保留首尾和明确的省略标记，避免把不相邻的原话拼为连续句子。"""
+    if len(text) <= limit:
+        return text
+    marker = " …[中段已折叠]… "
+    if limit <= len(marker) + 1:
+        return text[:max(0, limit - 1)] + ("…" if limit > 0 else "")
+    room = limit - len(marker)
+    head = max(1, min(room - 1, int(room * ratio)))
+    return text[:head] + marker + text[-(room - head):]
+
+
+def _format_user_window(records: List[Dict[str, Any]], policy: Dict[str, Any], limit: int) -> str:
+    """先给最初若干轮和最新一轮各留空间，再从末尾补齐其余可容纳的轮次。"""
+    title = "### 用户对话历史\n"
+    gap = "\n…[中间轮次已折叠]…\n"
+    n = len(records)
+    room = limit - len(title) - len(gap)
+    per_item = policy["inline_user_item_chars"]
+    head_count = min(n - 1, policy["inline_guaranteed_head_turns"])
+    # 极端紧缩配置下优先保留最新一轮，不让标题或外部时间戳耗尽整段预算。
+    head_count = min(head_count, max(0, room // (len(f"#### 轮次 {n}\n\n") + 1) - 1))
+    reserved = list(range(head_count)) + [n - 1]
+    quota = max(1, room // len(reserved))
+
+    def render(i: int, chars: int) -> str:
+        header = f"\n#### 轮次 {i+1}\n"
+        content = str(records[i].get("content") or records[i].get("text") or "")
+        return header + _clip(content, min(per_item, max(0, chars - len(header))))
+
+    selected = {i:render(i,quota) for i in reserved}
+    remaining = room - sum(map(len,selected.values()))
+    start = n - 1
+    while start > head_count and remaining > 0:
+        block = render(start - 1, remaining)
+        if len(block) > remaining or block.endswith("\n"):
+            break
+        start -= 1
+        selected[start] = block
+        remaining -= len(block)
+    result = title + "".join(selected[i] for i in range(head_count))
+    if start > head_count:
+        result += gap
+    return (result + "".join(selected[i] for i in range(start,n)))[:limit]
+
+
+def _collect_subagent_receipt_summaries(work_dir: Path, window: int = 12) -> List[str]:
     """从 .agents/subagent_receipts/ 及 subagent_receipts/ 读取有效回执，损坏文件安全容错跳过。"""
     candidate_files: List[Path] = []
     seen_names: set[str] = set()
@@ -73,7 +123,7 @@ def _collect_subagent_receipt_summaries(work_dir: Path) -> List[str]:
     except OSError:
         return []
 
-    for fpath in json_files[:12]:
+    for fpath in json_files[:window]:
         try:
             content = fpath.read_text(encoding="utf-8").strip()
             if not content:
@@ -92,6 +142,34 @@ def _collect_subagent_receipt_summaries(work_dir: Path) -> List[str]:
             continue
 
     return summaries
+
+
+def _subagent_context(work_dir: Path, tp_path: Optional[Path], policy: Dict[str, Any], limit: int, session_id: str) -> str:
+    title = "### 子代理执行摘要\n"
+    count = policy["recent_subagent_returns"]
+    window = max(count, policy["recent_subagent_window"])
+    if not count:
+        return (title + "（按配置关闭回执注入）")[:limit]
+    external = _collect_subagent_receipt_summaries(work_dir, window)
+    native = user_words.extract_native_subagent_highlights(tp_path, max_items=window, session_id=session_id) if tp_path else []
+    # 两种来源缺少统一时钟，分别保留各自的最近项，再按证据长度与角色优先级筛选。
+    native = [item for item in reversed(native) if item not in external]
+    recent = external[:1] + native[:1]
+    others = external[1:] + native[1:]
+    keywords = policy["priority_subagent_keywords"]
+    min_length = policy["min_substantive_subagent_chars"]
+
+    def priority(item: str) -> tuple:
+        label, _, body = item.partition(": ")
+        return (len(body) >= min_length, any(key in label.lower() for key in keywords))
+
+    candidates = (recent + sorted(others, key=priority, reverse=True))[:count]
+    if not candidates:
+        return (title + "（暂无工兵执行回执）")[:limit]
+    room = max(0, min(policy["inline_subagent_total_chars"], limit - len(title)))
+    item_limit = min(policy["inline_subagent_item_chars"], max(0, (room+1)//len(candidates)-1))
+    body = "\n".join(_clip(s, item_limit, policy["subagent_head_ratio"]) for s in candidates)
+    return (title + body[:room])[:limit]
 
 
 def build_compaction_system_message(
@@ -115,76 +193,54 @@ def build_compaction_system_message(
         words_parts.append(f"【第 {turn} 轮指令】\n{cnt}")
     if words_parts:
         parts.append("\n\n".join(words_parts))
-    return "\n\n".join(parts)
+    return _clip("\n\n".join(parts), _resolve_loader_policy(client)["inline_total_chars"])
 
 
-def build_compaction_context(work_dir: Path, payload: Dict[str, Any]) -> str:
+def build_compaction_context(work_dir: Path, payload: Dict[str, Any], *,
+                             policy: Optional[Dict[str, Any]] = None) -> str:
     """构建三源压缩记忆恢复置顶注入内容（用户对话 + 主对话/锚点 + 同端与跨端子代理），总长 <= 8,000 字符。"""
-    sections: List[str] = []
+    client = payload.get("_client") or ("codex" if payload.get("session_id") and not payload.get("conversationId") else "antigravity")
+    payload = {**payload, "_client":client}
+    policy = policy or _resolve_loader_policy(client, payload)
+    total = min(MAX_TOTAL_BUDGET, policy["inline_total_chars"])
     tp_raw = payload.get("transcriptPath") or payload.get("transcript_path") or payload.get("transcript")
     tp_path = Path(str(tp_raw)) if tp_raw else None
-
-    # 1. 用户对话源 (~4,000 字符)
-    user_words_section = _extract_user_words_section(work_dir, payload, max_chars=BUDGET_USER_WORDS)
-    sections.append(user_words_section)
-
-    # 2. 主对话源与课题锚点 (~1,500 字符)
-    anchors_section = user_words.load_project_anchors_block(work_dir)
-    main_highlights = user_words.extract_main_dialogue_highlights(tp_path) if (tp_path and tp_path.is_file()) else []
-    if main_highlights:
-        anchors_section = anchors_section + "\n\n#### 主对话近期进展要点\n" + "\n".join(main_highlights)
-    if len(anchors_section) > BUDGET_ANCHORS:
-        anchors_section = anchors_section[:BUDGET_ANCHORS - 20] + "\n... [主对话与锚点已折叠]"
-    sections.append(anchors_section)
-
-    # 3. 子代理源：跨端 peer_agent 原子回执 + 同端原生子代理返回 (~2,000 字符)
-    receipt_summaries = _collect_subagent_receipt_summaries(work_dir)
-    native_sub_summaries = user_words.extract_native_subagent_highlights(tp_path) if (tp_path and tp_path.is_file()) else []
-    merged_sub = receipt_summaries + [s for s in native_sub_summaries if s not in receipt_summaries]
-    if merged_sub:
-        receipt_body = "\n".join(merged_sub)
-        if len(receipt_body) > BUDGET_RECEIPTS:
-            receipt_body = receipt_body[:BUDGET_RECEIPTS - 20] + "\n... [部分回执已折叠]"
-        receipts_section = f"### 子代理执行摘要\n{receipt_body}"
-    else:
-        receipts_section = user_words.load_subagent_receipts_summary(work_dir, max_chars=BUDGET_RECEIPTS)
-    sections.append(receipts_section)
-
-    # 组合并确保总预算约束
-    header = "【user-guard 三源压缩记忆恢复】\n本轮处于压缩后会话恢复阶段，以下包含用户指令、课题资料和待核实的执行摘要："
-    full_context = header + "\n\n" + "\n\n---\n\n".join(sections)
-
-    if len(full_context) > MAX_TOTAL_BUDGET:
-        full_context = full_context[:MAX_TOTAL_BUDGET - 30] + "\n\n... [超长上下文截断]"
-
-    return full_context
+    if tp_path and (not tp_path.is_file() or tp_path.suffix.lower() in (".sqlite", ".db") or tp_path.is_symlink()):
+        tp_path = None
+    header = "【user-guard 三源压缩记忆恢复】\n本轮处于压缩后会话恢复阶段，以下包含用户指令、课题资料和待核实的执行摘要：\n\n"
+    separator = "\n\n---\n\n"
+    # 为本段标题和分隔符留空间。预算缩小时同步缩减三种来源，避免整段截掉末尾证据。
+    available = max(0, total - len(header) - 2 * len(separator))
+    scale = min(1.0, available / (BUDGET_USER_WORDS + BUDGET_ANCHORS + BUDGET_RECEIPTS))
+    users = _extract_user_words_section(work_dir, payload, max_chars=int(scale*BUDGET_USER_WORDS), policy=policy)
+    anchors = user_words.load_project_anchors_block(work_dir)
+    sid = str(payload.get("session_id") or payload.get("conversationId") or "")
+    highlights = user_words.extract_main_dialogue_highlights(tp_path, session_id=sid) if tp_path else []
+    if highlights:
+        anchors += "\n\n#### 主对话近期进展要点\n" + "\n".join(highlights)
+    anchors = _clip(anchors, int(scale*BUDGET_ANCHORS))
+    agents = _subagent_context(work_dir, tp_path, policy, int(scale*BUDGET_RECEIPTS), sid)
+    return (header + separator.join((users, anchors, agents)))[:total]
 
 
 def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any],
-                                max_chars: int = BUDGET_USER_WORDS, *, placeholder: bool = True) -> str:
+                                max_chars: int = BUDGET_USER_WORDS, *, placeholder: bool = True,
+                                policy: Optional[Dict[str, Any]] = None) -> str:
     """提取历轮用户原话板块。"""
     transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or payload.get("transcript")
     records: List[Dict[str, Any]] = []
 
-    if transcript_path:
-        p = Path(transcript_path)
-        if p.is_file():
-            if p.suffix.lower() in (".sqlite", ".db"):
-                sid = str(payload.get("session_id") or payload.get("conversationId") or "")
-                try:
-                    from _lib import transcript_adapter
-                    records = transcript_adapter.read_codex_sqlite_user_words(p, sid)
-                except Exception:
-                    records = []
-            else:
-                records = user_words.extract_user_words(p)
-
     sid = str(payload.get("session_id") or payload.get("conversationId") or "")
+    if not user_words.valid_session_id(sid):
+        sid = ""
     state_dir_str = str(payload.get("stateDir") or os.environ.get("USER_GUARD_STATE_DIR") or os.environ.get("PLUGIN_DATA") or "")
     state_dir = Path(state_dir_str) if state_dir_str else None
 
-    if not user_words.valid_session_id(sid):
-        sid = ""
+    if transcript_path:
+        p = Path(transcript_path)
+        if p.suffix.lower() not in (".sqlite", ".db") or (sid and payload.get("_client", "codex") == "codex"):
+            records = user_words.extract_user_words(p, sid)
+
     if not records and sid and payload.get("_client", "codex") == "codex":
         # 1. 仅允许 Codex 从本端 SQLite 或 sessions/rollout 恢复
         try:
@@ -203,29 +259,37 @@ def _extract_user_words_section(work_dir: Path, payload: Dict[str, Any],
 
     if not records and sid and state_dir:
         # 3. 尝试从状态目录已有 *_user_words.md 读取
-        for cand_f in (state_dir / f"{sid}_user_words.md", state_dir / "user-words" / f"{sid}.md"):
-            if cand_f.is_file():
+        archives = [state_dir / f"{sid}_user_words.md", state_dir / "user-words" / f"{sid}.md"]
+        if payload.get("_client") == "codex" and state_dir.name == "session-context":
+            archives.append(state_dir.parent / "user-words" / f"{sid}.md")
+        for cand_f in archives:
+            if cand_f.is_file() and not cand_f.is_symlink() and not cand_f.parent.is_symlink():
                 try:
                     content = cand_f.read_text(encoding="utf-8").strip()
-                    if content and not content.startswith("【user-guard 三源压缩记忆恢复】"):
-                        return content[:max_chars]
-                except OSError:
-                    pass
+                except (OSError, UnicodeError):
+                    continue
+                if not content or content.startswith("【user-guard 三源压缩记忆恢复】"):
+                    continue
+                # 只解析本脚本的归档格式，旧纯文本也保留首尾。
+                if content.startswith("### 用户对话历史\n"):
+                    parts = re.split(r"(?m)^#### 轮次 [0-9]+(?: \([^\n]*\))?\n", content)
+                    records = [{"content":text.strip()} for text in parts[1:] if text.strip()]
+                if records:
+                    break
+                return _clip(content, max_chars)
 
     if records:
-        formatted = user_words.format_user_words_markdown(records)
-        if len(formatted) > max_chars:
-            formatted = formatted[-max_chars:]
-            formatted = "### 用户对话历史\n... [较早轮次已折叠]\n" + formatted
-        return formatted
+        cfg = policy or _resolve_loader_policy(payload.get("_client", ""), payload)
+        return _format_user_window(records, cfg, max_chars)
 
     if not placeholder:
         return ""
     # 若未找到历史记录，输出规范占位
-    return "### 用户对话历史\n（会话历轮原话已完成压缩，当前处于首轮恢复或暂无外置记录）"
+    return "### 用户对话历史\n（会话历轮原话已完成压缩，当前处于首轮恢复或暂无外置记录）"[:max_chars]
 
 
-def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStart") -> Dict[str, Any]:
+def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStart", *,
+                         policy: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """统一生命周期上下文注入处理器 (支持 Antigravity / Claude / Codex)。"""
     source = str(payload.get("source") or "").strip().lower()
     cwd_str = str(payload.get("cwd") or os.getcwd())
@@ -236,6 +300,7 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
 
     is_compact = source in ("compact", "resume", "postcompact", "restore") or event_name == "PostCompact"
 
+    payload = {**payload, "_client":client}
     if client == "antigravity":
         conv_id = str(payload.get("conversationId") or payload.get("session_id") or "unknown_session").strip()
         state_dir_str = os.environ.get("PLUGIN_DATA") or os.environ.get("USER_GUARD_STATE_DIR") or ""
@@ -305,11 +370,11 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
         if latest_cp > last_injected_cp and latest_cp >= 0:
             st["lastInjectedCheckpointStep"] = latest_cp
             _save_st()
-            ctx_text = build_compaction_context(work_dir, payload)
+            ctx_text = build_compaction_context(work_dir, payload, policy=policy)
             return {"injectSteps": [{"systemMessage": {"systemMessage": ctx_text}}]}
 
         if is_compact:
-            ctx_text = build_compaction_context(work_dir, payload)
+            ctx_text = build_compaction_context(work_dir, payload, policy=policy)
             return {"injectSteps": [{"systemMessage": {"systemMessage": ctx_text}}]}
 
         if not st.get("initialAnchorsInjected", False):
@@ -317,7 +382,8 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
             if "（当前工作区暂无" not in anchors:
                 st["initialAnchorsInjected"] = True
                 _save_st()
-                return {"injectSteps": [{"systemMessage": {"systemMessage": anchors}}]}
+                limit = (policy or _resolve_loader_policy(client,payload))["inline_total_chars"]
+                return {"injectSteps": [{"systemMessage": {"systemMessage": _clip(anchors, limit)}}]}
 
         return {"injectSteps": []}
 
@@ -330,7 +396,7 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
 
     # Codex 和 Claude 的 SessionStart 通过模型上下文字段恢复，界面无需显示正文。
     if is_compact:
-        context_text = build_compaction_context(work_dir, payload)
+        context_text = build_compaction_context(work_dir, payload, policy=policy)
         return {
             "hookSpecificOutput": {
                 "hookEventName": event_name,
@@ -346,7 +412,7 @@ def handle_context_check(payload: Dict[str, Any], event_name: str = "SessionStar
     return {
         "hookSpecificOutput": {
             "hookEventName": event_name,
-            "additionalContext": anchors,
+            "additionalContext": _clip(anchors, (policy or _resolve_loader_policy(client,payload))["inline_total_chars"]),
         },
     }
 
@@ -390,11 +456,14 @@ def handle_codex_session_start(
     payload: Dict[str, Any],
     state_dir_str: str = "",
     log_path_str: str = "",
+    *,
+    policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Codex SessionStart 专注入库。"""
     sid = str(payload.get("session_id") or "")
     state_dir = Path(state_dir_str) if state_dir_str else Path.home() / ".codex" / "hooks" / "state"
-    res = handle_context_check({**payload, "stateDir": str(state_dir), "_client": "codex"}, event_name="SessionStart")
+    res = handle_context_check({**payload, "stateDir": str(state_dir), "_client": "codex"},
+                               event_name="SessionStart", policy=policy)
     if user_words.valid_session_id(sid):
         from _lib import uguard_core
         ctx = res.get("hookSpecificOutput", {}).get("additionalContext") or ""
@@ -403,7 +472,7 @@ def handle_codex_session_start(
                 uguard_core.atomic_write_text(state_dir / "recovery-context" / f"{sid}.md", ctx, reject_hardlink=True)
             transcript = payload.get("transcript_path")
             if transcript and Path(transcript).is_file() and Path(transcript).suffix == ".jsonl":
-                records = user_words.extract_user_words(Path(transcript))
+                records = user_words.extract_user_words(Path(transcript), sid)
                 if records:
                     root = state_dir.parent if state_dir.name == "session-context" else state_dir
                     uguard_core.atomic_write_text(root / "user-words" / f"{sid}.md",
@@ -419,9 +488,12 @@ def handle_claude_session_start(
     payload: Dict[str, Any],
     state_dir_str: str = "",
     log_path_str: str = "",
+    *,
+    policy: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Claude Code SessionStart 专注入库。"""
-    res = handle_context_check({**payload, "stateDir": state_dir_str, "_client": "claude"}, event_name="SessionStart")
+    res = handle_context_check({**payload, "stateDir": state_dir_str, "_client": "claude"},
+                               event_name="SessionStart", policy=policy)
     _append_session_context_log(log_path_str, "claude", payload, res)
     return res
 
@@ -436,13 +508,19 @@ def consume_native_initial_anchors_once(
     st_dir = state_dir or (HOOKS_DIR / "state")
 
     # 增量记录用户提问
-    prompt_str = str(payload.get("prompt") or payload.get("userPrompt") or payload.get("user_prompt") or "")
     if not user_words.valid_session_id(sid):
         return ""
-    if prompt_str.strip():
+    raw = payload.get("prompt") or payload.get("userPrompt") or payload.get("user_prompt")
+    if raw:
         try:
             from _lib import transcript_adapter
-            transcript_adapter.append_incremental_user_prompt(st_dir, sid, prompt_str.strip())
+            prompt = transcript_adapter.human_record_text({
+                "content": raw, "role": payload.get("role", "user"),
+                "isSidechain": payload.get("isSidechain"), "isMeta": payload.get("isMeta"),
+                "isCompactSummary": payload.get("isCompactSummary"),
+            })
+            if prompt:
+                transcript_adapter.append_incremental_user_prompt(st_dir, sid, prompt)
         except Exception:
             pass
 

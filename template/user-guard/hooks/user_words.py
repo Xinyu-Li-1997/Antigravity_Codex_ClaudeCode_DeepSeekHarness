@@ -182,14 +182,37 @@ def get_compaction_tunables(
     hooks_dir: Optional[Path] = None,
     model_name: str = "",
     effort: str = "",
+    explicit_window: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """获取压缩字符预算，硬性限制在 <= 8,000 字符。"""
-    return {
-        "inline_total_chars": 8000,
-        "user_words_chars": 4000,
-        "anchors_chars": 1500,
-        "receipts_chars": 2000,
+    """与安装预演使用同一按端策略，限制异常覆盖值和放大后的总预算。"""
+    from _lib import adaptive_policy
+
+    defaults = {
+        "inline_total_chars": 8000, "inline_user_item_chars": 1200,
+        "inline_guaranteed_head_turns": 2 if client in ("codex","claude") else 1,
+        "recent_subagent_returns": 4, "recent_subagent_window": 12,
+        "min_substantive_subagent_chars": 64,
+        "inline_subagent_total_chars": 1400, "inline_subagent_item_chars": 280,
     }
+    profile = load_fleet_profile(hooks_dir)
+    try:
+        raw = adaptive_policy.resolve_adaptive_compaction_policy(
+            profile if isinstance(profile, dict) else {}, client=client, model_name=model_name,
+            effort=effort, explicit_window=explicit_window, defaults=defaults)
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        raw = defaults
+    settings = {}
+    for key, fallback in defaults.items():
+        val = raw.get(key)
+        minimum = 0 if key in ("recent_subagent_returns","recent_subagent_window") else 1
+        settings[key] = min(val, 8000) if type(val) is int and val >= minimum else fallback
+    ratio = raw.get("subagent_head_ratio")
+    settings["subagent_head_ratio"] = ratio if type(ratio) in (float,int) and 0 < ratio < 1 else 0.58
+    keys = raw.get("priority_subagent_keywords")
+    settings["priority_subagent_keywords"] = [
+        k.strip().lower() for k in keys if isinstance(k,str) and k.strip()
+    ] if isinstance(keys,list) else []
+    return settings
 
 
 def resolve_data_dirs(hooks_dir: Optional[Path] = None) -> Tuple[Path, Path]:
@@ -251,21 +274,14 @@ def atomic_write_json(path: Path | str, data: Any) -> None:
 
 
 def clean_user_content(content: Any) -> str:
-    """清洗用户输入文本，去除包装噪声。"""
-    if content is None:
-        return ""
-    if isinstance(content, list):
-        parts = []
-        for p in content:
-            if isinstance(p, str):
-                parts.append(p)
-            elif isinstance(p, dict):
-                text = p.get("text") or p.get("content") or ""
-                if text:
-                    parts.append(str(text))
-        content = "\n".join(parts)
-    text = str(content).strip()
-    return text
+    """提取主对话与代理摘要的可见文本。工具内部数据不得转成字符串混入摘要。"""
+    from _lib import transcript_adapter
+    blocks = transcript_adapter.normalize_content_blocks(content, wrap_strings=True)
+    return "\n".join(
+        text.strip() for block in blocks
+        if block.get("type") in (None, "input_text", "text", "output_text")
+        and isinstance(text := block.get("text") or block.get("content"), str) and text.strip()
+    )
 
 
 def has_goal_cancel_marker(text: str) -> bool:
@@ -433,52 +449,14 @@ def extract_codex_sqlite_user_words(db_path: Path, session_id: str = "") -> List
         return []
 
 
-def extract_user_words(transcript_path: Path) -> List[Dict[str, Any]]:
-    """从会话 transcript 文件提取用户轮次发言（支持 JSONL 与 Codex SQLite 数据库）。"""
-    if not transcript_path.is_file():
+def extract_user_words(transcript_path: Path, session_id: str = "") -> List[Dict[str, Any]]:
+    """在转录和归档路径使用相同的可见用户文本、会话归属判据。"""
+    from _lib import transcript_adapter
+    if not transcript_path.is_file() or transcript_adapter.is_reparse_or_link(transcript_path):
         return []
     if transcript_path.suffix.lower() in (".sqlite", ".db"):
-        return extract_codex_sqlite_user_words(transcript_path)
-    records: List[Dict[str, Any]] = []
-    try:
-        with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    if not isinstance(item, dict):
-                        continue
-                    # Antigravity format
-                    if item.get("type") == "USER_INPUT":
-                        c = clean_user_content(item.get("content"))
-                        if c:
-                            records.append({"role": "user", "content": c, "timestamp": item.get("timestamp") or ""})
-                        continue
-                    # Codex format
-                    if item.get("type") == "response_item":
-                        p = item.get("payload")
-                        if isinstance(p, dict) and p.get("role") == "user":
-                            c = clean_user_content(p.get("content") or p.get("text"))
-                            if c:
-                                records.append({"role": "user", "content": c, "timestamp": item.get("timestamp") or ""})
-                        continue
-                    # Claude / standard format
-                    role = item.get("role") or item.get("type")
-                    if role in ("user", "human"):
-                        c = clean_user_content(item.get("content") or item.get("text") or item.get("message"))
-                        if c:
-                            records.append({
-                                "role": "user",
-                                "content": c,
-                                "timestamp": item.get("timestamp") or "",
-                            })
-                except json.JSONDecodeError:
-                    continue
-    except OSError:
-        pass
-    return records
+        return extract_codex_sqlite_user_words(transcript_path, session_id)
+    return transcript_adapter.read_transcript_user_words(transcript_path, session_id)
 
 
 def extract_codex_session_words(rollout_path: Path) -> List[Dict[str, Any]]:
@@ -491,13 +469,14 @@ def extract_claude_user_words(transcript_path: Path) -> List[Dict[str, Any]]:
     return extract_user_words(transcript_path)
 
 
-def extract_main_dialogue_highlights(transcript_path: Path, max_items: int = 5) -> List[str]:
+def extract_main_dialogue_highlights(transcript_path: Path, max_items: int = 5, *, session_id: str = "") -> List[str]:
     """从宿主会话 transcript 提取近期主对话（助手/主控）关键可见结论摘要。"""
-    if not transcript_path.is_file():
+    from _lib import transcript_adapter
+    if not transcript_path.is_file() or transcript_adapter.is_reparse_or_link(transcript_path):
         return []
     highlights: List[str] = []
     try:
-        with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+        with open(transcript_path, "r", encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 raw = line.strip()
                 if not raw:
@@ -506,7 +485,7 @@ def extract_main_dialogue_highlights(transcript_path: Path, max_items: int = 5) 
                     item = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or not transcript_adapter.matches_transcript_session(item, session_id) or item.get("isSidechain") or item.get("isMeta"):
                     continue
                 txt = ""
                 if item.get("type") in ("PLANNER_RESPONSE", "MODEL_RESPONSE") or item.get("source") == "MODEL":
@@ -521,20 +500,21 @@ def extract_main_dialogue_highlights(transcript_path: Path, max_items: int = 5) 
                     txt = clean_user_content(body)
                 if txt:
                     outline = extract_assistant_reply_outline(txt, max_chars=120)
-                    if outline and (not highlights or highlights[-1] != outline):
+                    if outline and (not highlights or highlights[-1] != f"- {outline}"):
                         highlights.append(f"- {outline}")
-    except OSError:
+    except (OSError,ValueError):
         return []
     return highlights[-max_items:]
 
 
-def extract_native_subagent_highlights(transcript_path: Path, max_items: int = 5) -> List[str]:
+def extract_native_subagent_highlights(transcript_path: Path, max_items: int = 5, *, session_id: str = "") -> List[str]:
     """从宿主会话 transcript 提取同端原生子代理（invoke_subagent / Task / 子线程）近期返回摘要。"""
-    if not transcript_path.is_file():
+    from _lib import transcript_adapter
+    if not transcript_path.is_file() or transcript_adapter.is_reparse_or_link(transcript_path):
         return []
     items_out: List[str] = []
     try:
-        with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+        with open(transcript_path, "r", encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 raw = line.strip()
                 if not raw:
@@ -543,7 +523,7 @@ def extract_native_subagent_highlights(transcript_path: Path, max_items: int = 5
                     item = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or not transcript_adapter.matches_transcript_session(item, session_id):
                     continue
                 raw_text = clean_user_content(
                     item.get("content") or item.get("text") or item.get("output")
@@ -563,7 +543,7 @@ def extract_native_subagent_highlights(transcript_path: Path, max_items: int = 5
                     outline = extract_assistant_reply_outline(raw_text, max_chars=140)
                     if outline:
                         items_out.append(f"- [native:{tname}] {outline}")
-    except OSError:
+    except (OSError,ValueError):
         return []
     return items_out[-max_items:]
 

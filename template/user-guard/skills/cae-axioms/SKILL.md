@@ -40,6 +40,8 @@ description: >
 
 目标反例必须在同一解释与赋值下满足原声明前提，并使目标结论为假。中间步骤有反例时记录 `REFUTED_DEPENDENCY`，说明现有推导依赖失效，不能据此断言最终命题本身为假。独立节点保持各自证据状态。
 
+当存在已确认的反例时，命令行报告在 `countermodel_scope` 中列出开放前提与其他中间步骤，并用 `target_countermodel_found` 标明是否找到了目标反模型。例如，给定声明前提 `P`，即使某次赋值使 `P` 为假，也不能由此反驳 `P ⊢ P`。该赋值未满足前提。依赖诊断照常保留，未找到目标反模型不能单独确立目标为真。
+
 单一有限解释中的成立结果不能验证未限制论域的全称结论。`VERIFIED_IN_FINITE_MODEL` 限于声明的完整有限解释，报告附 `scope=declared_finite_model` 和 `model_sha256`。项目脚本自报成功、未找到反例或枚举部分取值，均不扩大该范围。
 
 ### 3. 项目 Lean 证明绑定
@@ -60,7 +62,9 @@ description: >
 | [MechanicsSignatures.lean](lean/MechanicsSignatures.lean) | 正测度收支、交换对消、相变界面与显式耗散签名 |
 | [EpistemicSignatures.lean](lean/EpistemicSignatures.lean) | 表征纤维、归因边界和条件化证书签名 |
 
-`export-faithfulness-packet` 导出供独立审查使用的原文与推导图材料。净室审查核对遗漏条件、量词范围扩大和擅自补充假设等翻译问题。该审查与本机公式求值、Lean 编译分别记录证据，不能相互代替。
+`export-faithfulness-packet` 导出供独立审查使用的原文与推导图材料。导出要求步骤标识唯一、目标指向已有步骤、声明的原文均可读取。清单最后写出。缺少有效清单的目录不可用于审读。导包成功仅表示材料已生成，须另用 `check` 核验推导。`--output-md` 指向独立的报告路径，不得与输入推导图重合或使用硬链接。
+
+净室审查核对遗漏条件、量词范围扩大和擅自补充假设等翻译问题。该审查与本机公式求值、Lean 编译分别记录证据，不能相互代替。
 
 ## 三、现役状态机与复演兼容
 

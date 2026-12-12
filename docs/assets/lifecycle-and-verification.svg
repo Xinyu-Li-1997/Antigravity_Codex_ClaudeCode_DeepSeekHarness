@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1110" viewBox="0 0 1440 1110" role="img" aria-labelledby="title desc">
-  <title id="title">会话生命周期保护、压缩上下文恢复、云盘导出与静态核验流程</title>
-  <desc id="desc">左侧展示单次研发会话从启动到交付核验的四个保护环节；右侧区分常规压缩后返回原会话续接与窗口达到上限或跨设备交接的处理流程。</desc>
+  <title id="title">会话生命周期、课题交接与交付核验</title>
+  <desc id="desc">左侧为课题基准核对、协作安排、工具使用和成果检查。右侧说明会话压缩后如何恢复上下文，以及如何整理材料并在新会话或其他设备继续工作。下方列出客户端事件与授权边界。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
       <path d="M 0 1 L 8 5 L 0 9" fill="none" stroke="#64748b" stroke-width="1.6"/>
@@ -15,109 +15,102 @@
   <style>
     text { font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; fill: #23354d; }
     .title { font-size: 26px; font-weight: 700; }
-    .subtitle { font-size: 15px; fill: #52657b; }
+    .subtitle { font-size: 17px; fill: #52657b; }
     .heading { font-size: 19px; font-weight: 700; }
-    .body { font-size: 14.5px; fill: #334155; }
-    .tag-green { font-size: 12.5px; font-weight: 700; fill: #15803d; }
-    .tag-amber { font-size: 12.5px; font-weight: 700; fill: #b45309; }
+    .body { font-size: 16.5px; fill: #334155; }
+    .tag-green { font-size: 14px; font-weight: 700; fill: #15803d; }
+    .tag-amber { font-size: 14px; font-weight: 700; fill: #b45309; }
     .link { fill: none; stroke: #64748b; stroke-width: 2; marker-end: url(#arrow); }
     .link-green { fill: none; stroke: #15803d; stroke-width: 2.2; marker-end: url(#arrow-green); }
     .link-amber { fill: none; stroke: #b45309; stroke-width: 2; stroke-dasharray: 6 4; marker-end: url(#arrow-amber); }
   </style>
   <rect width="1440" height="1110" rx="18" fill="#f3f6fb"/>
-  <text x="32" y="46" class="title">会话生命周期保护、压缩上下文恢复、云盘导出与静态核验流程</text>
-  <text x="32" y="74" class="subtitle">左侧为常规会话从启动到交付核验的四个环节；右侧区分“上下文压缩后返回原会话继续执行”与“窗口超限或跨机交接”两条支路。</text>
+  <text x="32" y="46" class="title">会话生命周期、课题交接与交付核验</text>
+  <text x="32" y="74" class="subtitle">左侧为常规课题工作流程。右侧为压缩后的会话恢复与跨设备交接，两者均须以课题原始资料为依据。</text>
 
-  <!-- Left Main Flow Arrows -->
+  <!-- 常规研发流程 -->
   <path class="link" d="M 442 268 L 442 296"/>
   <path class="link" d="M 442 430 L 442 458"/>
   <path class="link" d="M 442 622 L 442 652"/>
-  <path class="link" d="M 442 806 L 442 848"/>
-
-  <!-- Compaction Trigger & Return Flow -->
-  <path class="link" d="M 862 184 L 916 184"/>
-  <text x="868" y="176" style="font-size:12px;fill:#475569">压缩</text>
-  <path class="link-green" d="M 918 324 L 888 324 L 888 536 L 864 536"/>
-  <text x="876" y="438" text-anchor="middle" class="tag-green" transform="rotate(-90 876 438)">恢复上下文后返回原会话续接</text>
-
-  <!-- Hard-Trigger / Explicit Handoff Branch -->
+  <path class="link-green" d="M 918 184 L 864 184"/>
+  <text x="890" y="171" text-anchor="middle" class="tag-green">恢复</text>
   <path class="link-amber" d="M 1164 358 L 1164 402"/>
-  <text x="1174" y="385" class="tag-amber">仅系统超限截断、enforce 策略或显式交接</text>
+  <text x="1178" y="385" class="tag-amber">需要移交课题时</text>
   <path class="link" d="M 1164 624 L 1164 652"/>
-  <path class="link" d="M 1164 806 L 1164 848"/>
+  <path class="link-green" d="M 918 722 L 890 722 L 890 244 L 864 244"/>
+  <text x="881" y="483" text-anchor="middle" class="tag-green" transform="rotate(-90 881 483)">新会话从核对课题基准开始</text>
 
-  <!-- Left Column Boxes -->
   <g>
     <rect x="32" y="102" width="830" height="166" rx="14" fill="#ffffff" stroke="#b5c8e5"/>
-    <text x="54" y="134" class="heading">1. 会话启动首轮：单次加载课题基准声明</text>
-    <text x="54" y="164" class="body">检索课题目录下的 .cae/project_anchors.md（&lt;= 2048 字节），新会话仅在首轮加载一次。</text>
-    <text x="54" y="190" class="body">注入控制方程指标、已否决路线与现役数据批次号（--preset clean 净室模式下禁止注入）。</text>
-    <text x="54" y="216" class="body">用户提交消息时增量记录原话文本，确保宿主未直接传入日志路径时仍支持压缩后恢复。</text>
-    <text x="54" y="242" class="body">未指定其他客户端时，全程使用当前客户端内置命令与只读子代理推进任务。</text>
+    <text x="54" y="134" class="heading">1. 课题基准与当前任务</text>
+    <text x="54" y="164" class="body">在课题根目录打开客户端，核对 .cae/project_anchors.md 和工作区变化。</text>
+    <text x="54" y="190" class="body">确认控制方程、初边值条件、已否决路线、验收指标和唯一现役数据批次。</text>
+    <text x="54" y="216" class="body">主会话区分用户明确要求、助手的阶段性结论和子代理回执，逐项回查原文。</text>
+    <text x="54" y="242" class="body">缺少必要资料时先说明缺项。涉及写入、模型切换或发布的操作须核对授权范围。</text>
   </g>
   <g>
     <rect x="32" y="298" width="830" height="132" rx="14" fill="#fff8e9" stroke="#d7b265"/>
-    <text x="54" y="330" class="heading">2. 方案规划与跨端协作：提问卡确认与点名锁定</text>
-    <text x="54" y="360" class="body">进入多模块修改或多代理并行执行前，调用提问卡确认仅用本端内置子代理或指定环节跨端协作。</text>
-    <text x="54" y="386" class="body">用户指定的客户端、模型与推理强度不可用时直接报错，严禁静默降级；配额耗尽立即停试。</text>
-    <text x="54" y="412" class="body">跨端协作经 peer_agent.py --preset &lt;review|clean|work|interactive&gt; 复用本机登录态。</text>
+    <text x="54" y="330" class="heading">2. 任务规划与客户端选择</text>
+    <text x="54" y="360" class="body">默认使用本端原生功能。涉及多个模块或并行分工时，先向用户确认协作方式。</text>
+    <text x="54" y="386" class="body">用户指定其他端时，先用 peer_agent.py --dry-run 核对模型、推理强度、技能和权限。</text>
+    <text x="54" y="412" class="body">指定条件无法满足时说明原因，不自行更换模型。收到配额耗尽提示时停止重试。</text>
   </g>
   <g>
     <rect x="32" y="460" width="830" height="162" rx="14" fill="#ffffff" stroke="#b5c8e5"/>
-    <text x="54" y="492" class="heading">3. 工具调用前（PreToolUse）：目录边界与高危命令检查</text>
-    <text x="54" y="522" class="body">status_guard.py 拦截禁读目录（deny_read_paths）与只读冻结实验数据目录写入。</text>
-    <text x="54" y="548" class="body">在内存层拦截未授权的跨机 UNC 共享路径（自动豁免代码字符串中的转义反斜杠字面量）。</text>
-    <text x="54" y="574" class="body">拦截破坏性清盘命令、非交互终端未附 --no-pager 的阻塞式 Git 命令及未批推送打标。</text>
-    <text x="54" y="600" class="body">/teamwork 写入范围绑定至当前课题子目录；DSH 由客户端内置文件沙箱约束读写边界。</text>
+    <text x="54" y="492" class="heading">3. 指令提交与工具调用</text>
+    <text x="54" y="522" class="body">新指令提交时：handoff_gate.py 按 Codex 或 Claude Code 的交接策略决定是否提醒用户。</text>
+    <text x="54" y="548" class="body">工具执行前：status_guard.py 检查文件工具的显式路径、受限命令与操作权限。</text>
+    <text x="54" y="574" class="body">本机配置与会话指定的禁区同时生效。禁读路径也禁止修改，禁写路径允许纯读取。</text>
+    <text x="54" y="600" class="body">钩子只检查能识别的调用与参数。进程的实际访问权限仍由宿主和系统沙箱约束。</text>
   </g>
   <g>
     <rect x="32" y="654" width="830" height="152" rx="14" fill="#eefaf4" stroke="#81bfa0"/>
-    <text x="54" y="686" class="heading">4. 单轮结束与交付前：输出完整性检查、行号复核与静态校验</text>
-    <text x="54" y="716" class="body">reply_repeat_guard.py 提示模型单次补正“纯思考无可见正文、单测失败误报通过、遗漏提问卡”。</text>
-    <text x="54" y="742" class="body">主会话对照 .agents/subagent_receipts/ 回执亲自打开原文件核对精确行号（规则 R6）。</text>
-    <text x="54" y="768" class="body">算例交付运行 coverage_gate.py，文档与论文运行 check-grounding，发版运行 release_gate.py。</text>
+    <text x="54" y="686" class="heading">4. 回合结束与成果交付</text>
+    <text x="54" y="716" class="body">Stop 事件检查回复是否缺少可见正文。涉及跨端调用时，另行核对回执、退出码与源文件。</text>
+    <text x="54" y="742" class="body">交付算例时用 coverage_gate.py 核对产物与数据来源，改稿时用 check-grounding 检查变化。</text>
+    <text x="54" y="768" class="body">按需调用 cae-axioms 审查推导和证明。提交报告时区分结构检查、数值校核和物理确认。</text>
   </g>
 
-  <!-- Right Column Boxes -->
+  <!-- 会话恢复及跨设备交接 -->
   <g>
     <rect x="918" y="102" width="490" height="256" rx="14" fill="#f3efff" stroke="#b8a7dc"/>
-    <text x="940" y="134" class="heading">上下文压缩触发：恢复 &lt;= 8,000 字核心记录</text>
-    <text x="940" y="164" class="body">执行 /compact 或自动压缩后按三源预算提取：</text>
-    <text x="940" y="190" class="body">1. 历轮用户请求（约 4,000 字）：未压缩用户原话；</text>
-    <text x="940" y="216" class="body">2. 课题基准与进展（约 1,500 字）：三行声明与摘要；</text>
-    <text x="940" y="242" class="body">3. 近期子代理结果（约 2,000 字）：原子执行回执。</text>
-    <text x="940" y="268" class="body">支持从 JSONL、Codex SQLite 与 sessions/ 解析；</text>
-    <text x="940" y="294" class="body">用户主动执行 /compact 不触发强制停机收尾；</text>
-    <text x="940" y="320" class="body">默认仅作状态提示，恢复记录后返回原会话继续执行。</text>
+    <text x="940" y="134" class="heading">压缩后的上下文恢复</text>
+    <text x="940" y="164" class="body">受管钩子按客户端与模型确定可恢复的字符数，</text>
+    <text x="940" y="190" class="body">总量不超过 8,000 字符。三类资料分别处理。</text>
+    <text x="940" y="216" class="body">1. 用户正文优先保留起始约束和最近指令。</text>
+    <text x="940" y="242" class="body">2. 对照课题基准，提取主会话近期进展。</text>
+    <text x="940" y="268" class="body">3. 代理摘要按来源、时间和内容选取。</text>
+    <text x="940" y="294" class="body">工具返回和系统元消息不计为用户指令。</text>
+    <text x="940" y="320" class="body">内容有省略或来源不明时，须回查原始记录。</text>
   </g>
   <g>
     <rect x="918" y="404" width="490" height="220" rx="14" fill="#f3efff" stroke="#b8a7dc"/>
-    <text x="940" y="436" class="heading">窗口超限或跨会话交接：交接提示与云盘快照</text>
-    <text x="940" y="466" class="body">仅当宿主报告系统级超长截断、用户显式要求交接</text>
-    <text x="940" y="492" class="body">或策略设为 enforce 时进入收尾（运行中的 /swarm</text>
-    <text x="940" y="518" class="body">与 /teamwork 并行任务免受启发式中断）。</text>
-    <text x="940" y="544" class="body">结束前校验是否已输出完整的【新对话提示词】。</text>
-    <text x="940" y="570" class="body">会话结束事件按需触发 sync_mirror 增量导出，</text>
-    <text x="940" y="596" class="body">将会话摘要、图表产物与脱敏卡片同步至云盘目录。</text>
+    <text x="940" y="436" class="heading">交接文件与云盘导出</text>
+    <text x="940" y="466" class="body">在 handoff/ 记录已核实结果、证据位置与待办事项。</text>
+    <text x="940" y="492" class="body">配置了同步目标后，钩子可按需增量导出</text>
+    <text x="940" y="518" class="body">当前会话摘要与课题基准。</text>
+    <text x="940" y="544" class="body">手动交接先用 sync-mirror --dry-run 预览范围。</text>
+    <text x="940" y="570" class="body">默认只处理当前课题。跨课题历史与供应商卡片</text>
+    <text x="940" y="596" class="body">须另行选择，并在导出前核对授权范围。</text>
   </g>
   <g>
     <rect x="918" y="654" width="490" height="152" rx="14" fill="#f3efff" stroke="#b8a7dc"/>
-    <text x="940" y="686" class="heading">新建会话或跨设备续接课题</text>
-    <text x="940" y="716" class="body">云盘忽略列表排除四端私有缓存与 .git/，避免锁冲突。</text>
-    <text x="940" y="742" class="body">查阅云盘 AgentMirror 中的会话摘要与课题基准声明。</text>
-    <text x="940" y="768" class="body">核对课题 handoff/ 目录下的待审补丁后继续推进任务。</text>
+    <text x="940" y="686" class="heading">新会话与跨设备续接</text>
+    <text x="940" y="716" class="body">云盘同步排除客户端私有目录、.git/ 和运行缓存。</text>
+    <text x="940" y="742" class="body">从 mirrors/ 选择对应设备、运行环境和课题的资料。</text>
+    <text x="940" y="768" class="body">核对现役批次、交接文件与本机源码后再继续工作。</text>
   </g>
 
-  <!-- Bottom Bar -->
+  <!-- 事件协议与操作边界 -->
   <g>
     <rect x="32" y="850" width="1376" height="232" rx="14" fill="#ffffff" stroke="#b5c8e5"/>
-    <text x="54" y="882" class="heading">单入口钩子 uguard_hook.py 在各客户端的事件挂载与运行安全机制</text>
-    <text x="54" y="910" class="body">• Antigravity（4 事件）：SessionStart、PreInvocation、PreToolUse、Stop（Stop 按官方 protojson 双键输出单次补正指令）。</text>
-    <text x="54" y="936" class="body">• Codex（5 事件）：SessionStart、PostCompact、UserPromptSubmit、PreToolUse、Stop（策略存 handoff/policy.json，保持 hooks.json 稳定）。</text>
-    <text x="54" y="962" class="body">• Claude Code（5 事件）：合并至 settings.json 单进程执行，配合只读子代理写权限禁用与 ccswitch_admin.py 卡片管理工具。</text>
-    <text x="54" y="988" class="body">• DeepSeek Harness：当前无外部生命周期钩子（no_lifecycle_hooks），依托内置 plan/goal/subagent、原生文件沙箱与静态校验脚本运行。</text>
-    <text x="54" y="1014" class="body">• 宿主非阻塞保护（process_guard.py）：全部钩子受 hook_safety 墙钟超时与内存上限约束，超时自动返回安全默认结果退出，避免阻塞客户端。</text>
-    <text x="54" y="1040" class="body">• 多设备分目录导出（sync_mirror.py）：按设备、操作系统与课题隔离文本，供应商卡片须显式选择，仅导出允许的字段。</text>
-    <text x="54" y="1066" class="body">• 跨平台一致性：coverage_gate.py、release_gate.py、check-grounding（含 --mode paper）与 cae-axioms 在四客户端及 CI 中判定结果一致。</text>
+    <text x="54" y="882" class="heading">客户端事件与授权边界</text>
+    <text x="54" y="910" class="body">Antigravity 由插件注册 SessionStart、PreInvocation、PreToolUse 和 Stop，在会话启动或模型调用前按需通过 injectSteps 恢复内容。</text>
+    <text x="54" y="936" class="body">Codex 与 Claude Code 默认注册 SessionStart、PostCompact、UserPromptSubmit、PreToolUse 和 Stop。</text>
+    <text x="54" y="962" class="body">两端在 SessionStart 通过 additionalContext 传递恢复正文。正常压缩后的 PostCompact 不显示历史全文。</text>
+    <text x="54" y="988" class="body">上述三端共用 uguard_hook.py。跨端子进程不自动加载主会话恢复内容。DeepSeek Harness 使用原生文件沙箱和内置会话机制。</text>
+    <text x="54" y="1014" class="body">Codex 主会话的发布短答仅对紧邻的已登记提案有效。执行前须复核原文、操作、仓库与提交，各项授权限用一次。</text>
+    <text x="54" y="1040" class="body">提案中的同步仅指推送至 origin/main，不涵盖本机安装、目录写入或直接 API 调用。标签与正式发布仍须按阶段运行 release_gate.py。</text>
+    <text x="54" y="1066" class="body">交接提醒与操作授权分别处理。将交接模式设为 off 时，安装器移除 PostCompact 与 UserPromptSubmit，Codex 无法通过后者登记授权。</text>
   </g>
 </svg>

@@ -181,26 +181,35 @@ def _collect_paths_from_args(args: Dict[str, Any]) -> List[Tuple[str, str]]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _load_deny_paths(state_dir: Optional[Path], session_id: str) -> Tuple[List[Path], List[Path], Optional[str]]:
-    """读取指定会话的读写禁区配置，若 JSON 损坏则返回错误信息以 fail-closed。"""
-    if not state_dir or not session_id:
-        return [], [], None
-    cfg_path = state_dir / f"{session_id}_deny_paths.json"
-    if not cfg_path.is_file():
-        return [], [], None
+    """合并本机受管禁区与会话禁区。空的会话清单不能撤销本机约束。"""
     try:
-        text = cfg_path.read_text(encoding="utf-8")
-        data = json.loads(text)
-    except Exception as exc:
+        guards = user_words.get_runtime_tunables(HOOKS_DIR).get("loop_guards", {})
+        sources = [guards.get("status_guard", {})]
+        if state_dir and session_id:
+            if not user_words.valid_session_id(session_id):
+                return [], [], "会话标识不合法，无法核对禁区"
+            cfg = state_dir / f"{session_id}_deny_paths.json"
+            if _core.is_reparse_or_link(cfg):
+                return [], [], "拒绝链接形式的禁区配置"
+            if cfg.is_file():
+                sources.append(json.loads(cfg.read_text(encoding="utf-8")))
+        paths = {"deny_read_paths": [], "deny_write_paths": []}
+        for source in sources:
+            if not isinstance(source, dict):
+                return [], [], "禁区配置根结构必须为字典"
+            for name, bucket in paths.items():
+                raw = source.get(name, [])
+                if not isinstance(raw, list):
+                    return [], [], "禁区配置必须使用路径数组"
+                for item in raw:
+                    if not isinstance(item,str) or not item.strip() or item.replace("\\", "/").startswith("//"):
+                        return [], [], "禁区配置需要本机有效路径"
+                    candidate = Path(item).expanduser().resolve()
+                    if candidate not in bucket:
+                        bucket.append(candidate)
+        return paths["deny_read_paths"], paths["deny_write_paths"], None
+    except (ValueError, OSError, AttributeError, RuntimeError, TypeError) as exc:
         return [], [], f"禁区配置文件损坏 ({type(exc).__name__})，按安全原则阻断"
-
-    if not isinstance(data, dict):
-        return [], [], "禁区配置根结构必须为字典"
-
-    raw_read = data.get("deny_read_paths") or []
-    raw_write = data.get("deny_write_paths") or []
-    deny_read = [Path(p).expanduser().resolve() for p in raw_read if isinstance(p, str) and p.strip()]
-    deny_write = [Path(p).expanduser().resolve() for p in raw_write if isinstance(p, str) and p.strip()]
-    return deny_read, deny_write, None
 
 
 def _check_self_lock(cwd_path: Path, state_dir: Optional[Path], deny_read: List[Path]) -> Optional[str]:

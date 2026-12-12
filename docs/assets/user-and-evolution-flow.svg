@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-labelledby="title desc">
-  <title id="title">通用课题研发与上游配置仓库维护的双轨隔离流程</title>
-  <desc id="desc">左侧展示日常科研与工程课题目录（general_project）的标准研发与核验流程，右侧展示上游配置仓库（upstream_config_repo）的只读巡检、审批与发版流程。</desc>
+  <title id="title">课题研发与上游配置维护流程</title>
+  <desc id="desc">左侧依次说明课题基准、协作、科研核验和资料交接。右侧单列上游配置维护的手动巡检、变更审批、验证与发布步骤。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
       <path d="M 0 1 L 8 5 L 0 9" fill="none" stroke="#64748b" stroke-width="1.6"/>
@@ -11,31 +11,31 @@
   </defs>
   <style>
     text { font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; fill: #1e293b; }
-    .title { font-size: 26px; font-weight: 700; }
-    .subtitle { font-size: 15.5px; fill: #475569; }
+    .title { font-size: 28px; font-weight: 700; }
+    .subtitle { font-size: 17px; fill: #475569; }
     .lane { font-size: 20px; font-weight: 700; }
-    .lane-sub { font-size: 13.5px; fill: #475569; }
-    .heading { font-size: 17.5px; font-weight: 700; }
-    .body { font-size: 13.5px; fill: #334155; }
-    .badge { font-size: 12.5px; font-weight: 700; fill: #334155; }
-    .badge-green { font-size: 12.5px; font-weight: 700; fill: #15803d; }
+    .lane-sub { font-size: 16px; fill: #475569; }
+    .heading { font-size: 19px; font-weight: 700; }
+    .body { font-size: 16px; fill: #334155; }
+    .badge { font-size: 14px; font-weight: 700; fill: #334155; }
+    .badge-green { font-size: 14px; font-weight: 700; fill: #15803d; }
     .link { fill: none; stroke: #64748b; stroke-width: 2; marker-end: url(#arrow); }
     .link-green { fill: none; stroke: #15803d; stroke-width: 2; stroke-dasharray: 6 4; marker-end: url(#arrow-green); }
   </style>
   <rect width="1440" height="900" rx="18" fill="#f4f7fb"/>
-  <text x="36" y="46" class="title">通用课题研发与上游配置仓库维护的双轨隔离流程</text>
-  <text x="36" y="74" class="subtitle">运行 install.py 部署至用户目录后，工具按目录特征自动区分普通业务课题与上游配置仓库，业务课题不混入配置维护命令。</text>
+  <text x="36" y="46" class="title">课题研发与上游配置维护流程</text>
+  <text x="36" y="74" class="subtitle">课题目录保存方程、程序和计算结果。上游仓库维护共用规则与核验工具，由 install.py 将选定的配置安装到用户目录。</text>
 
   <!-- Left Lane Container -->
   <rect x="28" y="98" width="668" height="772" rx="16" fill="#eaf2ff" stroke="#adc6eb" stroke-width="1.5"/>
-  <text x="52" y="132" class="lane">日常科研与工程课题（general_project）</text>
-  <text x="52" y="156" class="lane-sub">直接在任意课题仓库启动客户端，无需向课题目录复制上游配置模板</text>
+  <text x="52" y="132" class="lane">课题目录（general_project）</text>
+  <text x="52" y="158" class="lane-sub">在课题根目录启动任一已配置的客户端，直接使用已安装的技能。</text>
 
   <g>
     <rect x="50" y="176" width="624" height="100" rx="12" fill="#ffffff" stroke="#b8cde8"/>
-    <text x="70" y="206" class="heading">1. 声明课题基准并启动任一客户端规划实现</text>
-    <text x="70" y="232" class="body">创建 .cae/project_anchors.md 记录控制方程指标、已否决路线与现役数据批次。</text>
-    <text x="70" y="256" class="body">在 AGY、Codex、Claude 或 DSH 中使用内置命令制定方案并编写求解器代码。</text>
+    <text x="70" y="206" class="heading">1. 课题基准与验收条件</text>
+    <text x="70" y="232" class="body">在 .cae/project_anchors.md 记录控制方程、已否决路线和现役数据批次。</text>
+    <text x="70" y="256" class="body">先核对初边值条件，再确定离散格式和误差指标，锁定算例与图件规格。</text>
   </g>
 
   <path class="link" d="M 200 276 L 200 306"/>
@@ -43,20 +43,20 @@
 
   <g>
     <rect x="50" y="308" width="302" height="170" rx="12" fill="#eefaf4" stroke="#82bfa0"/>
-    <text x="68" y="338" class="heading">2A. 本端内置子代理</text>
-    <text x="68" y="366" class="body">未指定其他客户端时，</text>
-    <text x="68" y="390" class="body">仅调用本端内置子代理与</text>
-    <text x="68" y="414" class="body">readonly-* 只读代理；</text>
-    <text x="68" y="440" class="body">多模块并行前经提问卡确认。</text>
+    <text x="68" y="338" class="heading">2A. 本端执行</text>
+    <text x="68" y="366" class="body">主会话组织实现与测试。</text>
+    <text x="68" y="390" class="body">按需使用本端子代理。</text>
+    <text x="68" y="414" class="body">多模块规划或并行分工前，</text>
+    <text x="68" y="440" class="body">先请用户确认协作方式。</text>
   </g>
 
   <g>
     <rect x="372" y="308" width="302" height="170" rx="12" fill="#fff8e8" stroke="#dbb464"/>
-    <text x="390" y="338" class="heading">2B. 按需跨端协作复核</text>
-    <text x="390" y="366" class="body">经 peer_agent.py 四档预设</text>
-    <text x="390" y="390" class="body">动态解析本机可用模型；</text>
-    <text x="390" y="414" class="body">指定目标不可用直接报错，</text>
-    <text x="390" y="440" class="body">结束后写入 .agents/ 回执。</text>
+    <text x="390" y="338" class="heading">2B. 跨端复核</text>
+    <text x="390" y="366" class="body">经用户指定后，</text>
+    <text x="390" y="390" class="body">用 peer_agent.py 调用另一端。</text>
+    <text x="390" y="414" class="body">核对实际参数和执行回执，</text>
+    <text x="390" y="440" class="body">再查阅对应的原文或代码。</text>
   </g>
 
   <path class="link" d="M 200 478 L 200 508"/>
@@ -64,20 +64,20 @@
 
   <g>
     <rect x="50" y="510" width="624" height="150" rx="12" fill="#ffffff" stroke="#b8cde8"/>
-    <text x="70" y="540" class="heading">3. 上下文压缩恢复与多机云盘只读同步</text>
-    <text x="70" y="568" class="body">执行 /compact 压缩后，钩子在 8,000 字预算内恢复历轮原话、课题基准与回执。</text>
-    <text x="70" y="594" class="body">云盘忽略列表排除四端私有目录与 .git/，由 sync-mirror 导出会话摘要与图表。</text>
-    <text x="70" y="620" class="body">未提交的阶段补丁存入课题 handoff/ 目录，支持台式机与移动工作站跨机续接。</text>
+    <text x="70" y="540" class="heading">3. 数值验算、推导核验与文稿撰写</text>
+    <text x="70" y="568" class="body">核算守恒残差与收敛阶。用 coverage_gate.py 核对图件及数据来源。</text>
+    <text x="70" y="596" class="body">按需用 cae-axioms 检查推导前提、有限模型反例或项目证明。</text>
+    <text x="70" y="624" class="body">用 cae-writing 组织文稿。改稿后用 check-grounding 核对数值和量词。</text>
   </g>
 
   <path class="link" d="M 362 660 L 362 690"/>
 
   <g>
     <rect x="50" y="692" width="624" height="156" rx="12" fill="#eefaf4" stroke="#82bfa0"/>
-    <text x="70" y="722" class="heading">4. 算例覆盖核验、文稿撰写与公理审查</text>
-    <text x="70" y="750" class="body">运行 coverage_gate.py 校验算例与对照方法无漏图、无空白图且无跨批次混引。</text>
-    <text x="70" y="776" class="body">按 cae-writing 三阶段流程撰稿，用 check-grounding 校验改稿数值与定理守恒。</text>
-    <text x="70" y="802" class="body">涉及严格前提核验时调用 cae-axioms，执行相继式核验、有限模型求值或 Lean 4 校验。</text>
+    <text x="70" y="722" class="heading">4. 会话恢复与多设备交接</text>
+    <text x="70" y="751" class="body">三端钩子按客户端和模型调整恢复篇幅。DSH 使用原生上下文管理机制。</text>
+    <text x="70" y="779" class="body">更新 handoff/ 后，先用 sync-mirror --dry-run 预览本课题的文本资料。</text>
+    <text x="70" y="808" class="body">按设备、环境和课题分开导出。用户目录历史和供应商卡片需另行选择。</text>
   </g>
 
   <!-- Center Divider -->
@@ -90,49 +90,49 @@
 
   <!-- Right Lane Container -->
   <rect x="744" y="98" width="668" height="772" rx="16" fill="#f4effc" stroke="#bdaae0" stroke-width="1.5"/>
-  <text x="768" y="132" class="lane">上游配置仓库维护（upstream_config_repo）</text>
-  <text x="768" y="156" class="lane-sub">fleet-evolve 仅留本仓库使用，禁止未经批准自动改写核心脚本代码</text>
+  <text x="768" y="132" class="lane">上游配置仓库（upstream_config_repo）</text>
+  <text x="768" y="158" class="lane-sub">维护者手动调用 fleet-evolve。该技能不随课题技能安装。</text>
 
   <g>
     <rect x="766" y="176" width="624" height="118" rx="12" fill="#ffffff" stroke="#c5b6e3"/>
-    <text x="786" y="206" class="heading">1. 按维护目标选择三种规程模式（fleet-evolve）</text>
-    <text x="786" y="232" class="body">• full（协议更新）：探测本机四端可用模型与官方发行说明，生成配置更新提案。</text>
-    <text x="786" y="256" class="body">• hygiene（代码加固）：将高频缺陷转化为离线单测与静态校验，统一修订技术文档。</text>
-    <text x="786" y="280" class="body">• audit（只读巡检）：仅执行下方只读状态探测与漂移检查，输出报告后直接结束。</text>
+    <text x="786" y="206" class="heading">1. 维护任务与检查范围</text>
+    <text x="786" y="232" class="body">• full　全面核对软件、模型和配置，列出可更新项及尚待核实的项目。</text>
+    <text x="786" y="256" class="body">• hygiene　依据已批准的规格修复缺陷，补充测试并核对文档。</text>
+    <text x="786" y="280" class="body">• audit　限于用户指定的检查范围，提供只读报告。</text>
   </g>
 
   <path class="link" d="M 1078 294 L 1078 322"/>
-  <text x="1092" y="313" class="badge">三种模式均以零写盘只读探测为前置步骤</text>
+  <text x="1092" y="313" class="badge">按任务范围核对现状</text>
 
   <g>
     <rect x="766" y="324" width="624" height="142" rx="12" fill="#ffffff" stroke="#c5b6e3"/>
-    <text x="786" y="354" class="heading">2. 只读探测模型清单与配置对齐状态</text>
-    <text x="786" y="382" class="body">运行 discover-models 与 install.py --audit-upgrade 核查版本、清单与指南覆盖。</text>
-    <text x="786" y="408" class="body">待同步项归入 recommended_actions，新特性信号归入 evolution_signals 分轨输出。</text>
-    <text x="786" y="434" class="body">通过 core_sha256 校验全仓追踪文件完整性；查阅官方文档核实参数，禁止臆造配置。</text>
+    <text x="786" y="354" class="heading">2. 客户端版本、模型与配置检查</text>
+    <text x="786" y="382" class="body">全面更新先运行 install.py --full-scan，核查各端程序、扩展与远程组件。</text>
+    <text x="786" y="408" class="body">在各运行环境用 discover-models 核对模型来源。</text>
+    <text x="786" y="434" class="body">用 install.py --audit-upgrade 检查配置差异和未验证能力。</text>
   </g>
 
   <!-- Branch after Step 2 -->
   <path class="link" d="M 960 466 L 960 508"/>
-  <text x="780" y="493" class="badge">需更新配置或修改代码时</text>
+  <text x="780" y="493" class="badge">有变更需求时</text>
   <path class="link-green" d="M 1184 466 L 1184 494 L 1388 494"/>
-  <text x="1198" y="485" class="badge-green">audit 模式输出只读报告即结束</text>
+  <text x="1198" y="485" class="badge-green">只读巡检至此结束</text>
 
   <g>
     <rect x="766" y="510" width="624" height="150" rx="12" fill="#fff8e8" stroke="#dbb464"/>
-    <text x="786" y="540" class="heading">3. 四类关键变更须经提问卡提请用户批准</text>
-    <text x="786" y="568" class="body">① 调整客户端与模型推荐表、runtime_tunables 运行阈值或客户端启停状态；</text>
-    <text x="786" y="594" class="body">② 写入宿主机全局配置目录（须先执行 --dry-run 预览）或切换默认主客户端；</text>
-    <text x="786" y="620" class="body">③ Python、CUDA、WSL 跨次版本升级；④ git push 远端推送与发布标签创建。</text>
+    <text x="786" y="540" class="heading">3. 变更方案与授权范围</text>
+    <text x="786" y="568" class="body">列出模型推荐、运行参数及编译环境升级的影响和回退方法。</text>
+    <text x="786" y="596" class="body">写入全局目录前先用 --dry-run 预演。切换主客户端须经用户批准。</text>
+    <text x="786" y="624" class="body">分别确认全局同步、推送主干、创建和推送标签及正式发布的权限。</text>
   </g>
 
   <path class="link" d="M 1078 660 L 1078 690"/>
 
   <g>
     <rect x="766" y="692" width="624" height="156" rx="12" fill="#eefaf4" stroke="#82bfa0"/>
-    <text x="786" y="722" class="heading">4. 双环境同步、全量回归测试与正式发版</text>
-    <text x="786" y="750" class="body">获批后同步 Windows 与 WSL2 全局目录并确认 all_aligned: true，刷新状态校验锁。</text>
-    <text x="786" y="776" class="body">通过 AST 分层测试、check-grounding、Lean 4 公理校验与全量离线单元测试。</text>
-    <text x="786" y="802" class="body">推送 main 待远端跨平台 CI 全部通过，经 release_gate.py 校验后创建标签与发行版。</text>
+    <text x="786" y="722" class="heading">4. 回归测试、更新复核与发布</text>
+    <text x="786" y="751" class="body">核对文档、模块依赖和 Lean 证明，运行离线测试并检查安装副本。</text>
+    <text x="786" y="779" class="body">在获准的环境同步后按原范围复查。需要重启时，由新会话核对部署。</text>
+    <text x="786" y="808" class="body">推送主干后核对同一提交的跨平台 CI，各发布阶段分别执行 release_gate.py。</text>
   </g>
 </svg>

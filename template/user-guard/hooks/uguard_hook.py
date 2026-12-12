@@ -107,7 +107,7 @@ def _run_native_handoff(
         return {"systemMessage": f"{label} 长会话门禁本次处理失败，未更新保护状态；请检查钩子错误。"}
 
 
-def _merge_session_start_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Dict[str, Any]:
+def _merge_session_start_responses(r1: Dict[str, Any], r2: Dict[str, Any], *, budget: Optional[int] = None) -> Dict[str, Any]:
     hso1 = r1.get("hookSpecificOutput") if isinstance(r1.get("hookSpecificOutput"), dict) else {}
     hso2 = r2.get("hookSpecificOutput") if isinstance(r2.get("hookSpecificOutput"), dict) else {}
     ctx1 = str(hso1.get("additionalContext") or "")
@@ -119,12 +119,16 @@ def _merge_session_start_responses(r1: Dict[str, Any], r2: Dict[str, Any]) -> Di
         merged = dict(r1)
         merged_hso = dict(hso1)
         merged_hso["hookEventName"] = merged_hso.get("hookEventName") or "SessionStart"
-        merged_hso["additionalContext"] = ctx1 + "\n\n---\n\n" + ctx2
+        combined = ctx1 + "\n\n---\n\n" + ctx2
+        # 低预算优先保留实际恢复内容，不为例行交接提示截掉最新用户要求或回执。
+        merged_hso["additionalContext"] = combined if budget is None or len(combined) <= budget else ctx1[:budget]
         merged["hookSpecificOutput"] = merged_hso
         if merged_sys:
             merged["systemMessage"] = merged_sys
         return merged
     base = dict(r1 if ctx1 else (r2 if ctx2 else (r1 or r2 or {})))
+    if budget is not None and (ctx1 or ctx2):
+        base["hookSpecificOutput"] = {**base["hookSpecificOutput"], "additionalContext": (ctx1 or ctx2)[:budget]}
     if merged_sys:
         base["systemMessage"] = merged_sys
     return base
@@ -238,12 +242,15 @@ def dispatch_hook_event(
             if client == "claude"
             else session_context_loader.handle_codex_session_start
         )
+        budget = None
         try:
-            r1 = loader(payload, state_dir_str=str(session_ctx_dir), log_path_str=str(session_ctx_log))
+            policy = session_context_loader._resolve_loader_policy(client, payload)
+            budget = policy["inline_total_chars"]
+            r1 = loader(payload, state_dir_str=str(session_ctx_dir), log_path_str=str(session_ctx_log), policy=policy)
         except Exception:
             r1 = {"systemMessage": "【user-guard】会话上下文恢复失败，请核对近期指令及课题基准。"}
         r2 = _run_native_handoff(payload, ev, client, handoff_dir, handoff_mode, compact_limit)
-        return _merge_session_start_responses(r1, r2)
+        return _merge_session_start_responses(r1, r2, budget=budget)
 
     if ev == "PostCompact":
         import session_context_loader  # noqa: E402
@@ -260,12 +267,11 @@ def dispatch_hook_event(
 
     if ev == "UserPromptSubmit":
         if client == "codex":
-            import time
             from _lib import action_grants, grant_git
             grants = action_grants.parse_grants(payload.get("prompt", ""))
-            if grants:
+            if payload.get("session_id") and isinstance(payload.get("prompt"), str):
                 trace = action_grants.trusted_trace(payload)
-                if trace or all(g["kind"] == "revoke_all" for g in grants):
+                if trace or not grants or all(g["kind"] == "revoke_all" for g in grants):
                     action_grants.record_prompt_grants(
                         state_dir, payload, grants, trace, time.time(),
                         git_scope=grant_git.git_scope, local_tag_object=grant_git.local_tag_object)
@@ -360,6 +366,15 @@ def dispatch_hook_event(
             merged.update(r2)
         if merged_msg:
             merged["systemMessage"] = merged_msg
+        if (client == "codex" and not _peer_context() and merged.get("decision") != "continue"
+                and str(payload.get("last_assistant_message") or "").strip().startswith("发布提案 ")):
+            from _lib import action_grants, grant_git
+            try:
+                recorded = action_grants.register_release_proposal(state_dir, payload, time.time(), git=grant_git)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                recorded = False
+            if recorded is False:
+                merged.setdefault("systemMessage", "发布提案未登记，请使用明确的完整授权语句。")
         return merged
 
     return {}

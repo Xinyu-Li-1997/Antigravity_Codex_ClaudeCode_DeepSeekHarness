@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import secrets
 
 from . import uguard_core as _core
 
@@ -17,6 +18,7 @@ VERSION_TAG = r"[Vv][0-9]+(?:\.[0-9]+){1,3}"
 REF_NAME = r"[A-Za-z0-9._/-]+"
 _TTL = 4 * 60 * 60
 _MAX_STATE_BYTES = 1024 * 1024
+_OFFER_WINDOW = 8 * 1024 * 1024
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _NEGATIVE = re.compile(r"不|别|禁止|勿|\b(?:don['’]t|do\s+not|not\s+yet|no)\b", re.I)
 _AUTHORIZATION = re.compile(r"(?:(?:我(?:明确)?|I\s+)\s*)?(?:授权|批准|允许|同意|authorize\b|approve\b)\s*(?:你\s*)?", re.I)
@@ -153,11 +155,192 @@ def _command_digest(text: str) -> str:
     return _prompt_digest(text.replace("\r\n", "\n").strip())
 
 
+# Stop 只登记已展示的提案。四项权限分别在消费时验证真实答复及原始提案。
+_STABLE_TAG = r"V[0-9]+\.[0-9]+\.[0-9]+"
+_OFFER = re.compile(
+    rf"发布提案 (?P<id>[0-9a-f]{{16}})\n"
+    rf"仓库 github\.com/(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\n"
+    rf"提交 (?P<head>[a-f0-9]{{40}}(?:[a-f0-9]{{24}})?)\n"
+    rf"推送 origin/main，创建并推送标签 (?P<tag>{_STABLE_TAG})，发布同名 GitHub Release。\n"
+    r"仅限以上四项，各一次，提案发出后四小时内有效，不含本机安装或目录写入。\n"
+    r"同意请单独回复“同步并发布”或“同意提案 (?P=id)”。"
+)
+
+
+def release_proposal(repo, tag, *, git):
+    """仅生成可见提案，不写授权状态。"""
+    scope = git.git_scope(Path(repo).absolute())
+    if not scope or not re.fullmatch(_STABLE_TAG, tag):
+        raise ValueError("提案需要有效 Git 仓库和大写 V 开头的三段数字版本标签")
+    origin = git._origin_url(scope["repo"])
+    match = git._GITHUB.fullmatch(origin or "")
+    if not match or _prompt_digest(origin) != scope["origin"]:
+        raise ValueError("提案要求唯一的 GitHub origin")
+    nonce = secrets.token_hex(8)
+    return (f"发布提案 {nonce}\n仓库 github.com/{match[1]}\n提交 {scope['head']}\n"
+            f"推送 origin/main，创建并推送标签 {tag}，发布同名 GitHub Release。\n"
+            "仅限以上四项，各一次，提案发出后四小时内有效，不含本机安装或目录写入。\n"
+            f"同意请单独回复“同步并发布”或“同意提案 {nonce}”。")
+
+
+def _one_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("轨迹含重复字段")
+    return obj
+
+
+def _trace_rows(trace, offset, *, offer=False):
+    with trace.open("rb") as source:
+        source.seek(offset)
+        data = source.read(2 * 1024 * 1024 + (_OFFER_WINDOW if offer else 0))
+    for line in data.split(b"\n")[1 if offset else 0:]:
+        if not line.strip():
+            continue
+        row = json.loads(line, object_pairs_hook=_one_object)
+        if not isinstance(row, dict):
+            raise ValueError("无效轨迹行")
+        yield row
+
+
+def _assistant_text(row):
+    msg = row.get("payload")
+    if (row.get("type") != "response_item" or not isinstance(msg, dict)
+            or msg.get("type") != "message" or msg.get("role") != "assistant"
+            or msg.get("phase") != "final_answer"
+            or any(src.get(key) for src in (row,msg) for key in ("isMeta","isSidechain","isCompactSummary"))):
+        return None
+    parts = msg.get("content")
+    if (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+            and parts[0].get("type") == "output_text" and isinstance(parts[0].get("text"), str)):
+        return parts[0]["text"].replace("\r\n", "\n").strip()
+    return None
+
+
+def _human_text(row, turn):
+    msg = row.get("payload")
+    if (row.get("type") != "response_item" or not isinstance(msg, dict)
+            or msg.get("role") != "user" or msg.get("type") != "message"
+            or any(src.get(key) for src in (row,msg) for key in ("isMeta","isSidechain","isCompactSummary"))):
+        return None
+    meta = msg.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(meta, dict) or meta.get("turn_id") != turn:
+        return None
+    blocks, origins = msg.get("content"), meta.get("content_item_metadata")
+    if (isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict)
+            and blocks[0].get("type") in ("input_text", "text") and isinstance(blocks[0].get("text"), str)
+            and isinstance(origins, list) and len(origins) == 1 and isinstance(origins[0], dict)
+            and isinstance(origins[0].get("provenance"), dict)
+            and origins[0]["provenance"].get("type") == "user"):
+        return blocks[0]["text"]
+    return None
+
+
+def _answers(text, nonce):
+    return (isinstance(text, str) and
+            text.strip() in {"同步并发布", "同步并发布。", "同意提案 " + nonce, "同意提案 " + nonce + "。"})
+
+
+def _proposal_record(offer, trace, answer=None):
+    """要求同一提案、紧邻真人回复。未记录当前答复时只可待核对，不能放行。"""
+    if (not trace or offer.get("trace") != str(trace) or type(offer.get("trace_offset")) is not int
+            or offer["trace_offset"] < 0):
+        return False
+    found = False
+    turn = None
+    for row in _trace_rows(trace, offer["trace_offset"], offer=True):
+        kind, msg = row.get("type"), row.get("payload")
+        if kind == "turn_context" and isinstance(msg, dict):
+            turn = msg.get("turn_id")
+            if found and (not answer or turn != answer.get("turn_id")):
+                return False
+        if kind == "compacted" and found:
+            return False
+        if kind != "response_item":
+            continue
+        if found:
+            if not answer:
+                return False
+            text = _human_text(row, answer["turn_id"])
+            return (_answers(text, offer["proposal_id"]) and _command_digest(text) == answer["command_sha256"]
+                    and offer["turn_id"] != answer["turn_id"] and offer["scope"] == answer["scope"]
+                    and offer["issued_at"] == answer["issued_at"]
+                    and {"kind": answer["kind"], "ref": answer["ref"]} in _proposal_actions(offer))
+        visible = _assistant_text(row)
+        if not visible or _prompt_digest(visible) != offer["proposal_sha256"]:
+            continue
+        match = _OFFER.fullmatch(visible)
+        meta = msg.get("internal_chat_message_metadata_passthrough")
+        reported = meta.get("turn_id") if isinstance(meta, dict) else None
+        if (not match or (turn or reported) != offer["turn_id"] or reported and reported != offer["turn_id"]
+                or match["id"] != offer["proposal_id"] or match["tag"] != offer["tag"]
+                or match["head"] != offer["scope"]["head"] or match["slug"] != offer["slug"]):
+            return False
+        found = True
+    return found and answer is None
+
+
+def _proposal_actions(offer):
+    return parse_grants("授权推送 main，打标并发布 " + offer["tag"])
+
+
+def register_release_proposal(state_dir, payload, now, *, git):
+    """仅在顶层 Codex Stop 主会话确认展示后登记一次，不扫描过去对话生成权限。"""
+    text, turn = payload.get("last_assistant_message"), payload.get("turn_id")
+    if (not isinstance(text, str) or len(text) > 2048 or payload.get("stop_hook_active")
+            or any(payload.get(k) for k in ("isMeta", "isSidechain", "isCompactSummary", "agent_id"))
+            or not isinstance(turn, str) or not _SESSION_ID.fullmatch(turn)):
+        return False
+    text = text.replace("\r\n", "\n").strip()
+    m = _OFFER.fullmatch(text)
+    if not m:
+        return False
+    trace = trusted_trace(payload)
+    scope = git.git_scope(payload.get("cwd"))
+    if not trace or not scope or m["head"] != scope["head"]:
+        return False
+    origin = git._origin_url(scope["repo"])
+    remote = git._GITHUB.fullmatch(origin or "")
+    if not remote or remote[1] != m["slug"] or _prompt_digest(origin) != scope["origin"]:
+        return False
+    sid = payload["session_id"]
+    state = Path(state_dir).absolute()
+    path = _state_path(state, sid)
+    offer = dict(kind="release_proposal", turn_id=turn, proposal_id=m["id"], slug=m["slug"], tag=m["tag"],
+                 scope=scope, trace=str(trace), trace_offset=max(0, trace.stat().st_size - _OFFER_WINDOW),
+                 issued_at=now, expires_at=now+_TTL, proposal_sha256=_prompt_digest(text), uses_left=0)
+    if not _proposal_record(offer, trace):
+        return False
+    with _session_lock(state, sid):
+        entries = _read_grants(path)
+        for previous in entries:
+            if previous.get("kind") == "release_proposal":
+                if previous.get("proposal_id") == m["id"] or previous.get("turn_id") == turn:
+                    return (not previous.get("revoked") and previous.get("turn_id") == turn
+                            and previous.get("proposal_sha256") == offer["proposal_sha256"])
+                previous["revoked"] = True
+        _save_grants(path, [*entries, offer])
+    return True
+
+
+def _consume_proposal(entries, prompt, trace, scope, turn_id, now):
+    pending = [e for e in entries if e.get("kind") == "release_proposal" and not e.get("revoked")]
+    for e in pending:
+        e["revoked"] = True
+    if len(pending) == 1:
+        offer = pending[0]
+        if (trace and offer["trace"] == str(trace) and offer["scope"] == scope and offer["turn_id"] != turn_id
+                and _active(offer, now) and _answers(prompt, offer["proposal_id"])):
+            return {k:v for k,v in offer.items() if k != "revoked"}
+    return None
+
+
 def record_prompt_grants(state_dir, payload, grants, trace, now, *, git_scope, local_tag_object) -> None:
     """登记当前宿主事件。工具调用时再从同一轨迹核对真人来源。"""
 
     turn_id = payload.get("turn_id")
-    if not isinstance(turn_id, str) or not _SESSION_ID.fullmatch(turn_id) or not math.isfinite(now):
+    if (not isinstance(turn_id, str) or not _SESSION_ID.fullmatch(turn_id) or not math.isfinite(now)
+            or any(payload.get(k) for k in ("isMeta", "isSidechain", "isCompactSummary", "agent_id"))):
         return
     session_id = payload["session_id"]
     prompt = payload["prompt"]
@@ -165,13 +348,24 @@ def record_prompt_grants(state_dir, payload, grants, trace, now, *, git_scope, l
     path = _state_path(state_dir, session_id)
     # 宿主可能在 UserPromptSubmit 返回后才落盘本轮消息。
     offset = max(0, trace.stat().st_size - 512 * 1024) if trace else 0
-    scope = git_scope(payload.get("cwd")) if any("ref" in grant for grant in grants) else None
-    tag_objects = {ref: local_tag_object(scope, ref) for ref in
-                   {g["ref"] for g in grants if g["kind"] in ("push_tag", "release_create")}}
+    # 普通轮次只在已有本会话记录时检查是否要关闭待批提案，不启动额外 Git 探测。
+    if not grants and not path.is_file():
+        return
+    short = isinstance(prompt, str) and re.fullmatch(r"(?:同步并发布|同意提案 [0-9a-f]{16})。?", prompt.strip())
+    scope = git_scope(payload.get("cwd")) if short or any("ref" in grant for grant in grants) else None
     with _session_lock(state_dir, session_id):
         entries = _read_grants(path)
         if any(entry.get("turn_id") == turn_id for entry in entries):
             return
+        pending = any(e.get("kind") == "release_proposal" and not e.get("revoked") for e in entries)
+        if not grants and not pending:
+            return
+        offer = _consume_proposal(entries, prompt, trace, scope, turn_id, now)
+        if offer:
+            grants = _proposal_actions(offer)
+        issued = offer["issued_at"] if offer else now
+        tag_objects = {ref: local_tag_object(scope, ref) for ref in
+                       {g["ref"] for g in grants if scope and g["kind"] in ("push_tag", "release_create")}}
         for grant in grants:
             if "ref" in grant and not scope:
                 continue
@@ -180,13 +374,14 @@ def record_prompt_grants(state_dir, payload, grants, trace, now, *, git_scope, l
                     entry["revoked"] = True
             entries.append({
                 **grant,
+                **({"proposal":offer, "answered_at":now} if offer else {}),
                 **({"scope": scope} if "ref" in grant else {}),
                 **({"bound_tag_object": tag_objects[grant["ref"]]} if tag_objects.get(grant.get("ref")) else {}),
                 "turn_id": turn_id,
                 "trace": str(trace),
                 "trace_offset": offset,
-                "issued_at": now,
-                "expires_at": now + _TTL,
+                "issued_at": issued,
+                "expires_at": issued + _TTL,
                 "prompt_sha256": _prompt_digest(prompt),
                 "command_sha256": _command_digest(prompt),
                 "uses_left": 1,
@@ -203,35 +398,11 @@ def _has_user_record(entry: dict, trace: Path | None) -> bool:
     offset = entry.get("trace_offset")
     if not isinstance(turn_id, str) or not _SESSION_ID.fullmatch(turn_id) or type(offset) is not int or offset < 0:
         return False
-    with trace.open("rb") as source:
-        source.seek(offset)
-        window = source.read(2 * 1024 * 1024)
-    marker = turn_id.encode("ascii")
-    for line in window.split(b"\n")[1 if offset else 0:]:
-        if marker not in line or b'"response_item"' not in line or len(line) > 128 * 1024:
-            continue
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(row, dict) or row.get("type") != "response_item":
-            continue
-        message = row.get("payload")
-        if not isinstance(message, dict) or message.get("type") != "message" or message.get("role") != "user":
-            continue
-        meta = message.get("internal_chat_message_metadata_passthrough")
-        if not isinstance(meta, dict) or meta.get("turn_id") != turn_id:
-            continue
-        blocks = message.get("content")
-        origins = meta.get("content_item_metadata")
-        if (not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict)
-                or blocks[0].get("type") not in ("input_text", "text") or not isinstance(blocks[0].get("text"), str)
-                or not isinstance(origins, list) or len(origins) != 1 or not isinstance(origins[0], dict)
-                or not isinstance(origins[0].get("provenance"), dict)
-                or origins[0]["provenance"].get("type") != "user"):
-            continue
-        text = blocks[0]["text"]
-        if _command_digest(text) == entry.get("command_sha256"):
+    if "proposal" in entry:
+        return isinstance(entry["proposal"], dict) and _proposal_record(entry["proposal"], trace, entry)
+    for row in _trace_rows(trace, offset):
+        text = _human_text(row, turn_id)
+        if text is not None and _command_digest(text) == entry.get("command_sha256"):
             return any(all(entry.get(key) == field for key, field in grant.items()) for grant in parse_grants(text))
     return False
 
@@ -244,6 +415,8 @@ def _active(entry: dict, now: float) -> bool:
         and math.isfinite(issued)
         and expires == issued + _TTL
         and issued <= now < expires
+        and ("proposal" not in entry or (
+            type(entry.get("answered_at")) in (int, float) and issued <= entry["answered_at"] <= now))
     )
 
 
@@ -316,11 +489,13 @@ def check_grants(state_dir, session_id, now, *, action=None, paths=(), trace=Non
                             return "out_of_order"
                         # 恢复仅使用新一轮真人授权和当时已经存在的同一对象。
                         # 后续调用在锁外复核实时 Git 状态及该授权之后的生产 CI。
-                        action["resume_after"] = verified[0]["issued_at"]
+                        action["resume_after"] = verified[0].get("answered_at", verified[0]["issued_at"])
                     if any(other.get("consumed_tag_object") not in (None, action.get("local_tag_object"))
                            for other in all_entries if other.get("ref") == action["ref"]
                            and other.get("scope") == action["scope"]):
                         return "out_of_order"
+                if "proposal" in verified[0]:
+                    action["resume_after"] = verified[0]["answered_at"]
                 action["grant_turn_id"] = verified[0]["turn_id"]
                 if consume:
                     for previous in active:

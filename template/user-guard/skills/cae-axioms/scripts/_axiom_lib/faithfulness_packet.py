@@ -16,6 +16,7 @@ from .contract import (
     BUILTIN_META_LEAN_MODULES,
     PROFILE_LEAN_MODULES,
     GateError,
+    _atomic_write_text,
     _default_lean_dir,
     _is_link_or_reparse,
     _reject_links,
@@ -218,6 +219,40 @@ def verify_refutation_probes(raw_probes: List[Any], steps_by_id: Dict[str, Any],
     return refuted
 
 
+def _packet_target(ir: Dict[str, Any]) -> str:
+    """只核对盲审对象的结构与身份。推导、反例和对象证明由 check 单独核验。"""
+    for key in ("sorts", "operators", "definitions", "claimed_premises", "steps"):
+        items = ir.get(key, [])
+        if not isinstance(items, list):
+            raise GateError("INVALID_SCHEMA", f"顶层字段 {key!r} 必须为数组")
+        if key != "steps" and not all(isinstance(item, dict) for item in items):
+            raise GateError("INVALID_SCHEMA", f"顶层字段 {key!r} 含非对象条目")
+    steps = ir.get("steps", [])
+    if not steps:
+        raise GateError("EMPTY_STEPS", "推导图至少需要一个步骤节点")
+    ids = set()
+    for step in steps:
+        if not isinstance(step, dict):
+            raise GateError("INVALID_STEP", "步骤节点必须为对象")
+        sid = chk_id(step.get("id"), "步骤 ID")
+        if sid in ids:
+            raise GateError("INVALID_STEP", f"步骤 {sid!r} ID 重复")
+        ids.add(sid)
+    target = chk_id(ir.get("target_step_id"), "目标步骤 ID")
+    if target not in ids:
+        raise GateError("MISSING_TARGET_STEP", f"目标步骤 {target!r} 不存在")
+    return target
+
+
+def _packet_json(document: Dict[str, Any]) -> Tuple[str, str]:
+    """公用视图和清单均以即将写出的 UTF-8 字节计算摘要。"""
+    try:
+        text = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        return text, hashlib.sha256(text.encode("utf-8")).hexdigest()
+    except (ValueError, RecursionError) as exc:
+        raise GateError("INVALID_JSON", "保真包内容无法写成有效的 UTF-8 JSON") from exc
+
+
 def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Path) -> Dict[str, Any]:
     ir_file = _reject_links(ir_path, label="IR 文件")
     proj = _reject_links(project_root, label="项目根目录").resolve()
@@ -229,22 +264,19 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
     ir = load_strict_json(ir_file.read_bytes(), label="IR 文件")
     if ir.get("schema") != "typed_sequent_dag_ir_v1":
         raise GateError("INVALID_SCHEMA", "IR 文件 schema 必须为 typed_sequent_dag_ir_v1")
+    target = _packet_target(ir)
     src_files = ir.get("source_files", [])
     if not isinstance(src_files, list):
         raise GateError("INVALID_SOURCE_FILE", "source_files 必须为数组")
-    blobs_dir = out_root / "source_blobs"
-    blobs_dir.mkdir(parents=True, exist_ok=True)
-    blob_entries: List[Dict[str, Any]] = []
+    # 先核对全部来源路径，避免后续条目缺失时已将部分课题原文写入包目录。
+    sources = []
     for rel in src_files:
-        if not isinstance(rel, str) or not rel or ".." in Path(rel).parts or Path(rel).is_absolute():
+        if not isinstance(rel, str) or not rel or "\0" in rel or ".." in Path(rel).parts or Path(rel).anchor:
             raise GateError("INVALID_SOURCE_FILE", f"非法原文相对路径: {rel!r}")
         src_p = _reject_links(proj / rel, label="原文文件").resolve()
         if not src_p.is_relative_to(proj) or not src_p.is_file():
             raise GateError("INVALID_SOURCE_FILE", f"原文文件越界或不存在: {rel!r}")
-        raw = src_p.read_bytes()
-        sha = hashlib.sha256(raw).hexdigest()
-        (blobs_dir / sha).write_bytes(raw)
-        blob_entries.append({"path": rel, "bytes": len(raw), "sha256": sha})
+        sources.append((rel, src_p))
     kept_op_keys = ("name", "params", "ret_sort", "guards")
     kept_def_keys = ("kind", "name", "params", "guards", "body", "ret_sort", "result_var", "spec_body", "uniqueness_step_id")
     kept_step_keys = (
@@ -253,12 +285,12 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
     )
     public_ir = {
         "schema": "typed_sequent_dag_ir_v1",
-        "sorts": [{"name": s.get("name")} for s in ir.get("sorts", []) if isinstance(s, dict)],
-        "operators": [{k: v for k, v in op.items() if k in kept_op_keys} for op in ir.get("operators", []) if isinstance(op, dict)],
-        "definitions": [{k: v for k, v in d.items() if k in kept_def_keys} for d in ir.get("definitions", []) if isinstance(d, dict)],
-        "claimed_premises": [{"context": cp.get("context", []), "formula": cp.get("formula")} for cp in ir.get("claimed_premises", []) if isinstance(cp, dict)],
-        "target_step_id": ir.get("target_step_id"),
-        "steps": [{k: v for k, v in st.items() if k in kept_step_keys} for st in ir.get("steps", []) if isinstance(st, dict)],
+        "sorts": [{"name": s.get("name")} for s in ir.get("sorts", [])],
+        "operators": [{k: v for k, v in op.items() if k in kept_op_keys} for op in ir.get("operators", [])],
+        "definitions": [{k: v for k, v in d.items() if k in kept_def_keys} for d in ir.get("definitions", [])],
+        "claimed_premises": [{"context": cp.get("context", []), "formula": cp.get("formula")} for cp in ir.get("claimed_premises", [])],
+        "target_step_id": target,
+        "steps": [{k: v for k, v in st.items() if k in kept_step_keys} for st in ir["steps"]],
     }
     if "finite_model" in ir:
         public_ir["finite_model"] = ir["finite_model"]
@@ -276,23 +308,28 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
         ],
         "allowed_verdicts": ["faithful", "strawman_inflated", "beautified_patched", "insufficient_source"],
     }
-    ir_b = (json.dumps(public_ir, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    ck_b = (json.dumps(checklist, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    (out_root / "ir_public_view.json").write_bytes(ir_b)
-    (out_root / "faithfulness_checklist.json").write_bytes(ck_b)
-    mf_b = (
-        json.dumps(
-            {
-                "schema": "sequent_faithfulness_packet_v1",
-                "ir_public_sha256": hashlib.sha256(ir_b).hexdigest(),
-                "checklist_sha256": hashlib.sha256(ck_b).hexdigest(),
-                "source_blobs": blob_entries,
-            },
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n"
-    ).encode("utf-8")
-    (out_root / "manifest.json").write_bytes(mf_b)
-    return {"ok": True, "packet_dir": str(out_root), "packet_sha256": hashlib.sha256(mf_b).hexdigest(), "source_blob_count": len(blob_entries)}
+    ir_text, ir_sha = _packet_json(public_ir)
+    checklist_text, checklist_sha = _packet_json(checklist)
+    blobs_dir = _reject_links(out_root / "source_blobs", label="保真包原文目录")
+    blobs_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    blob_entries: List[Dict[str, Any]] = []
+    written = set()
+    for rel, src_p in sources:
+        raw = _reject_links(src_p, label="原文文件").read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        if sha not in written:
+            with _reject_links(blobs_dir / sha, label="原文数据块").open("xb") as blob:
+                blob.write(raw)
+            written.add(sha)
+        blob_entries.append({"path": rel, "bytes": len(raw), "sha256": sha})
+    _atomic_write_text(out_root / "ir_public_view.json", ir_text)
+    _atomic_write_text(out_root / "faithfulness_checklist.json", checklist_text)
+    manifest, packet_sha = _packet_json({
+        "schema": "sequent_faithfulness_packet_v1",
+        "ir_public_sha256": ir_sha,
+        "checklist_sha256": checklist_sha,
+        "source_blobs": blob_entries,
+    })
+    # 仅在全部数据块和公开视图可用后发布清单。
+    _atomic_write_text(out_root / "manifest.json", manifest)
+    return {"ok": True, "packet_dir": str(out_root), "packet_sha256": packet_sha, "source_blob_count": len(blob_entries)}
