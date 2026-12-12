@@ -21,6 +21,7 @@ _HOME = re.compile(r"(?:[A-Za-z]:|/mnt/[a-z])?[/\\]{1,2}(?:home|users)[/\\]{1,2}
 _PLACEHOLDERS = set("... user username yourname example alice bob charlie public default test mock fixture guest sample runner developer".split())
 _EMAIL = re.compile(r"[\w.+-]{1,100}@([a-z0-9.-]+\.[a-z]{2,})\b", re.I | re.ASCII)
 _DOMAINS = {"example.com", "example.org", "example.net", "example.invalid", "users.noreply.github.com", "noreply.github.com"}
+PUBLIC_BOT_EMAILS = frozenset("noreply" + "@" + host for host in ("github.com", "anthropic.com"))
 _PRIVATE = re.compile(
     r"(?i)(?:^|/)(?:\.env(?:\..*)?|fleet_profile\.local\.json|\.credentials\.ya?ml|\.ssh|"
     r"\.(?:codex|claude|gemini|dsh)|\.cae|\.agents|cc-switch\.db|id_(?:rsa|ed25519)|"
@@ -54,7 +55,7 @@ def violation(category, item):
 
 def _categories(text):
     found = {kind for kind, pattern in _PATTERNS.items() if pattern.search(text)}
-    if any(m[1].lower() not in _DOMAINS and m[0].lower() != "noreply" + "@github.com"
+    if any(m[1].lower() not in _DOMAINS and m[0].lower() not in PUBLIC_BOT_EMAILS
            for m in _EMAIL.finditer(text)):
         found.add("email")
     if any(m[1].lower() not in _PLACEHOLDERS for m in _HOME.finditer(text)):
@@ -119,9 +120,28 @@ def scan_text(location: str, text: str) -> list[dict]:
     return issues
 
 
+def private_identity(raw: bytes) -> bool:
+    """署名可含单段本地域名，不能只依赖检测普通文本的邮箱模式。"""
+    match = re.fullmatch(rb".* <([^<>]*)> -?\d+ [+-]\d{4}", raw)
+    if not match:
+        raise ValueError("invalid Git identity")
+    addr = match[1].decode("utf-8", "replace").lower()
+    if addr in PUBLIC_BOT_EMAILS:
+        return False
+    email = _EMAIL.fullmatch(addr)
+    return not email or email[1] not in _DOMAINS
+
+
 def git(repo, *args, raw=None):
     args = ["git", "--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args]
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # 仅查询拟用署名时保留 Git 的显式身份覆盖，绝不继承目录、索引和命令配置。
+    if args[-2:] in (["var", "GIT_AUTHOR_IDENT"], ["var", "GIT_COMMITTER_IDENT"]):
+        for who in ("AUTHOR", "COMMITTER"):
+            for key in ("NAME", "EMAIL"):
+                var = f"GIT_{who}_{key}"
+                if var in os.environ:
+                    env[var] = os.environ[var]
     return subprocess.run(args, input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           env=env, timeout=45, check=True).stdout
 
@@ -171,9 +191,13 @@ def scan_metadata(repo, sha, tag=False):
     kind = "tag" if tag else "commit"
     body = git(repo, "cat-file", kind, sha).decode()
     header, message = body.split("\n\n", 1)
-    location = kind + "/" + sha[:12]
+    location = kind
     # 仅排除签名本体。commit 的 gpgsig 各续行都有缩进。
     header = re.sub(r"(?m)^gpgsig(?:-sha256)? [^\n]*(?:\n [^\n]*)*", "", header)
+    for field in header.splitlines():
+        key, _, identity = field.partition(" ")
+        if key in {"author", "committer", "tagger"} and private_identity(identity.encode("utf-8")):
+            return [violation("email", location)]
     return scan_text(location, header + "\n\n" + message)
 
 

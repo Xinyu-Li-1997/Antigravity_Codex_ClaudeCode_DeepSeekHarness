@@ -388,7 +388,7 @@ class TestEndToEndIntegration(unittest.TestCase):
         sandbox = tempfile.TemporaryDirectory(prefix="e2e-source-", dir=fallback_base)
         cls.addClassCleanup(sandbox.cleanup)
         cls.installer_root = Path(sandbox.name)
-        for name in ("install.py", "install.ps1", "install.sh"):
+        for name in ("install.py", "install.ps1", "install.sh", "LICENSE", "NOTICE"):
             shutil.copy2(REPO_ROOT / name, cls.installer_root / name)
         shutil.copytree(REPO_ROOT / "template", cls.installer_root / "template",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
@@ -1017,6 +1017,8 @@ class TestEndToEndIntegration(unittest.TestCase):
             source.mkdir()
             shutil.copy2(REPO_ROOT / "install.py", source / "install.py")
             shutil.copy2(REPO_ROOT / "CHANGELOG.md", source / "CHANGELOG.md")
+            for doc in ("LICENSE", "NOTICE"):
+                shutil.copy2(REPO_ROOT / doc, source / doc)
             shutil.copytree(TEMPLATE_DIR, source / "template" / "user-guard")
             source_cache = source / "__pycache__" / "existing.pyc"
             source_cache.parent.mkdir()

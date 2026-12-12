@@ -1,10 +1,10 @@
-# 分层公开经典文献溯源与第三方边界声明
+# 公理分册的参考文献与成果来源
 
-> **元层非前提声明（遵循第 0 层 `一.6` 与第 `2E` 层 `R2`）**：本文件仅作**概念溯源、标准术语定位与独立查证参考**，不充当任何推导边的演绎前提。公理审查中的端口全等性、前提赤字与反模型证伪一律由第 0 层确定性相继式内核、纯核 Lean 4 证明与独立反例探针裁决，不诉诸人名、专著或机构背书。
+本索引供查证术语、数学方法及文献来源使用，不充当任何推导边的演绎前提。引用文献时应区分原文命题、所需假设、形式化表达以及本项目另行完成的推导。推导能否成立，须按对应分册的规则与实际提交的证据核验。
 
-## 一、`0 -> 1 -> (2M | 2E)` 公理分册的公开经典文献依据
+## 一、公理分册的公开文献
 
-下表按单向有向无环图（DAG）顺序，列出各层核心定义与算子签名对应的公开经典教材与奠基文献（仅作学术溯源与术语定位）：
+各表按分册列出概念、条款位置和公开参考资料。文献提供查证线索。具体结论应回到原文，核实其适用范围与本次推导是否一致。
 
 ### 1. 第 0 层：纯形式依赖相继式元内核（`layer0-sequent-kernel.md`，`frozen`）
 
@@ -38,10 +38,10 @@
 | 多命题评议与非形式谬误剥离（二.1–二.2） | I. M. Copi, C. Cohen & V. Rodych, *Introduction to Logic* (15th ed., Routledge, 2019) |
 | 能动反身性、评价代理偏离与偏好学习失真分类（三.1–三.2，`P4–P5` 与 `R1–R3` 背景） | C. A. E. Goodhart, "Problems of Monetary Management: The U.K. Experience" (*Papers in Monetary Economics*, 1976); D. T. Campbell, "Assessing the Impact of Planned Social Change", *Evaluation and Program Planning*, 1979; R. K. Merton, *The Sociology of Science* (University of Chicago Press, 1973); P. F. Christiano et al., "Deep Reinforcement Learning from Human Preferences", *Advances in Neural Information Processing Systems*, 2017; D. Manheim & S. Garrabrant, "Categorizing Variants of Goodhart's Law", arXiv:1803.04585 (2018) |
 
-## 二、原创来源与第三方组件边界声明
+## 二、原创内容、学术引用与第三方材料
 
-1. **维护者原创来源声明与本版分发范围**：本技能随仓库分发的公理分册（`references/`）、零词条相继式内核（`scripts/axiom_kernel.py` 与 `scripts/_axiom_lib/`）及兼容门禁（`scripts/axiom_gate.py`）均由作者独立编写。受控驱动（`KernelAudit.lean`）与纯核 Lean 4 标准签名库（`lean/*.lean`）同依 Apache License 2.0 发布，未内嵌任何第三方仓库源码或证明库。
-2. **外部证明工具链与第三层独立仓库隔离**：
-   - **Lean 4 与 `elan` 工具链**：由 Lean 社区与 Lean Focused Research Organization 独立维护（Apache License 2.0 / `MIT OR Apache-2.0`）。本仓库仅在用户自行安装并显式传入 `--run-lean`（Windows 经 WSL2 另加 `--wsl-lean`）时调用本机 `lean` 可执行文件，不分发也不内嵌 Lean 编译器或 Mathlib 库。
-   - **第三层外部证明或数值工具仓库**：用户在具体科研或工程课题中可自行按需调用任何独立开源形式化证明工具、数值反例程序或第三方代码仓库作为第三层外部核验手段；本配置仓库不合并、不捆绑也不转授任何第三方项目。
-3. **跨模块外部组件边界**：本仓库其余模块所适配或可选调用的外部独立项目（包括 CC Switch、Zotero、`zotero-mcp`、FreeTSA 公开根证书以及 Antigravity、Codex、Claude Code 与 DeepSeek Harness 四家官方客户端）的商标与第三方组件边界，统一见仓库根目录 `LEGAL.md` 第一节与第五节。若任何作者或权利人认为引用或表述存在疏漏，请依根目录 `LEGAL.md` 第六节程序联系维护者核实调整。
+作者对本项目原创内容、人工智能辅助范围和适用期间的说明见[作者声明](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md#作者声明)。本技能中由作者创作的分册文字、核验程序、Lean 签名库与内核审计驱动按 Apache License 2.0 发布。安装后的技能根目录随附 `LICENSE` 和 `NOTICE`。文献所载的既有理论、定理、算法和第三方作品各有其来源。
+
+引用本技能开展的研究时，应区分前人的理论、本项目的形式化表达以及具体研究者新建的模型、证明或反例。核验器报告可以说明所做的检查及其结果，无法单独认定成果归属或学术首创。用于学位申请时，应依[实践成果与署名规范](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md#学位申请中的实践成果与署名规范)说明所用版本和个人实际完成的工作。
+
+Lean 编译器、`elan` 及 Mathlib 均不随本技能分发。需要编译时使用本机另行安装的工具链。课题自行提供的证明、数据与外部程序适用各自的授权条件。涉及其他组件或权利异议时，参阅[法律说明](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md)第五、六节。

@@ -170,8 +170,12 @@ def _zenodo(tag, record):
     _require(len(data) == file["size"] and method in ("md5", "sha256") and
              hashlib.new(method, data, usedforsecurity=False).hexdigest() == digest,
              "zenodo_checksum_mismatch")
+    deposit = doc.get("swh")
+    _require(deposit is None or isinstance(deposit, dict), "swh_mismatch")
+    swhid = deposit.get("swhid") if deposit is not None else None
+    _require(swhid is None or isinstance(swhid, str), "swh_mismatch")
     return dict(record_id=int(record), doi=doi, conceptdoi=CONCEPT, size=len(data),
-                checksum=file["checksum"], sha256=_sha(data)), data
+                checksum=file["checksum"], sha256=_sha(data)), data, swhid
 
 
 def _allows_crlf(path, blobs):
@@ -198,6 +202,15 @@ def _archive(data, tag_object, blobs):
         _require(len(entries) <= len(blobs) + len(dirs) and
                  sum(row.file_size for row in entries) <= MAX_TREE, "unsupported_zip_size")
         for row in entries:
+            # ZIP 的本地头和中央目录各自含有 extra 字段。仅接受 Git 使用的
+            # 扩展修改时间，避免未知的归档工具写入账户或其他私人元数据。
+            head = data[row.header_offset:row.header_offset + 30]
+            _require(len(head) == 30 and head[:4] == b"PK\x03\x04", "unsafe_zip_entry")
+            start = row.header_offset + 30 + int.from_bytes(head[26:28], "little")
+            extra_size = int.from_bytes(head[28:30], "little")
+            _require(extra_size == len(row.extra) and data[start:start + extra_size] == row.extra
+                     and (not row.extra or (len(row.extra) == 9 and row.extra[:5] == b"UT\x05\x00\x01")),
+                     "privacy_check_failed")
             if row.comment:
                 _require(not scan_file("entry.comment", row.comment), "privacy_check_failed")
             name = row.filename.removesuffix("/")
@@ -226,16 +239,22 @@ def _archive(data, tag_object, blobs):
                 zip_manifest_sha256=_sha(_json_bytes(zip_hashes)), crlf=crlf)
 
 
-def _timestamp(data, directory):
+def _timestamp(data, directory, tsa="freetsa"):
     from archive_tsa import verify_timestamp
     try:
-        result = verify_timestamp(data, directory)
+        result = (verify_timestamp(data, directory) if tsa == "freetsa"
+                  else verify_timestamp(data, directory, tsa=tsa))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         raise EvidenceError("timestamp_failed") from exc
     _require(result["ok"] is True and result["status"] == "verified" and result["sha256"] == _sha(data),
              "timestamp_failed")
     stamp = dict(status="verified", sha256=result["sha256"])
-    for key in ("request_sha256", "response_sha256", "ca_sha256"):
+    required = ("request_sha256", "response_sha256", "ca_sha256")
+    if tsa == "sectigo":
+        required += ("signer_sha256",)
+        _require(result.get("tsa") == tsa and all(k in result for k in required), "timestamp_failed")
+        stamp["tsa"] = tsa
+    for key in required:
         if key in result:
             _require(re.fullmatch("[0-9a-f]{64}", result[key]), "timestamp_failed")
             stamp[key] = result[key]
@@ -248,11 +267,21 @@ def verify(repo, tag, record):
     _require(not scan_text("identifier", tag + "\n" + record), "privacy_check_failed")
     tag_object, commit, tree = _objects(repo, tag)
     github = _github(tag, tag_object, commit, tree)
-    zenodo, data = _zenodo(tag, record)
+    zenodo, data, swhid = _zenodo(tag, record)
     archive = _archive(data, tag_object, dict(snapshot(repo, tree)))
     report = dict(repository=PROJECT, tag=tag, tag_object=tag_object, commit=commit, tree=tree,
                   signatures_verified=True, **github, zenodo=zenodo, archive=archive)
-    return report, data
+    # 只在原始 ZIP 与 Git 一致后查询已有存档。未公布标识时不向 SWH 发请求。
+    if swhid is None:
+        deposit = {"status": "pending"}
+    else:
+        from software_heritage import verify_deposit
+        deposit = verify_deposit(swhid, data, conceptdoi=CONCEPT, tag_object=tag_object)
+        _require(deposit.get("status") in ("verified", "pending", "unavailable"), "swh_mismatch")
+        if deposit["status"] == "verified":
+            _require(deposit["swhid"] == swhid and deposit["verified_files"] == archive["files"],
+                     "swh_mismatch")
+    return report, data, deposit
 
 
 def _local(value):
@@ -263,7 +292,7 @@ def _local(value):
     return path.resolve()
 
 
-def _store(folder, repo, report, data, stamp):
+def _store(folder, repo, report, data, stamp, deposit):
     """已验证的同一制品重复取证时复用相同字节，不覆盖旧档或经链接写入。"""
     _require(not folder.is_relative_to(repo) and not folder.is_relative_to(HERE.parents[4]),
              "output_inside_repository")
@@ -271,8 +300,13 @@ def _store(folder, repo, report, data, stamp):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     stem = report["tag"] + "-" + str(report["zenodo"]["record_id"])
     files = {".zip": data, ".json": _json_bytes(report)}
+    # 历史报告的字节保持稳定，延迟收录时仅增加一份独立凭证。
+    if deposit["status"] == "verified":
+        files[".swh.json"] = _json_bytes(dict(**deposit, tag=report["tag"], commit=report["commit"],
+                                              doi=report["zenodo"]["doi"], archive_sha256=_sha(data)))
     if stamp["status"] == "verified":
-        files[".timestamp.json"] = _json_bytes(stamp)
+        suffix = ".sectigo.timestamp.json" if stamp.get("tsa") == "sectigo" else ".timestamp.json"
+        files[suffix] = _json_bytes(stamp)
     pending = {}
     for suffix, payload in files.items():
         path = folder / (stem + suffix)
@@ -303,27 +337,41 @@ class _Parser(argparse.ArgumentParser):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["history"]:
+        from history_privacy import main as history
+        return history(args[1:])
     if args[:1] == ["audit"]:
         from release_audit import main as audit
         return audit(args[1:])
     parser = _Parser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("audit", help="核对公开资产与来源声明")
+    commands.add_parser("history", help="只读检查 Git 历史邮箱及单版传播范围")
     for cmd in ("verify", "collect"):
         sub = commands.add_parser(cmd, allow_abbrev=False)
         sub.add_argument("--repo", default=".")
         sub.add_argument("--tag", required=True)
         sub.add_argument("--record", required=True, help="Zenodo 版本记录编号")
         sub.add_argument("--timestamp-dir", help="可选的 RFC 3161 凭证目录")
+        sub.add_argument("--tsa", choices=("freetsa", "sectigo"), help="核验指定签发机构，默认 freetsa")
+        sub.add_argument("--require-swh", action="store_true", help="尚未收录或暂不可核时返回 3")
         if cmd == "collect":
             sub.add_argument("--output", required=True, help="仓库之外的本地证据目录")
     try:
         ns = parser.parse_args(args)
+        _require(ns.tsa is None or ns.timestamp_dir, "invalid_arguments")
         root = _local(ns.repo)
-        report, data = verify(root, ns.tag, ns.record)
-        stamp = _timestamp(data, _local(ns.timestamp_dir)) if ns.timestamp_dir else {"status": "not_checked"}
-        storage = _store(_local(ns.output), root, report, data, stamp) if ns.command == "collect" else "read_only"
-        print(json.dumps(dict(ok=True, **report, timestamp=stamp, storage=storage), ensure_ascii=False))
+        report, data, deposit = verify(root, ns.tag, ns.record)
+        if ns.require_swh and deposit["status"] != "verified":
+            print(json.dumps(dict(ok=False, category="swh_" + deposit["status"],
+                                  software_heritage=deposit)))
+            return 3
+        stamp = (_timestamp(data, _local(ns.timestamp_dir), ns.tsa or "freetsa")
+                 if ns.timestamp_dir else {"status": "not_checked"})
+        storage = (_store(_local(ns.output), root, report, data, stamp, deposit)
+                   if ns.command == "collect" else "read_only")
+        print(json.dumps(dict(ok=True, **report, timestamp=stamp, software_heritage=deposit,
+                              storage=storage), ensure_ascii=False))
         return 0
     except EvidenceError as exc:
         category = str(exc)

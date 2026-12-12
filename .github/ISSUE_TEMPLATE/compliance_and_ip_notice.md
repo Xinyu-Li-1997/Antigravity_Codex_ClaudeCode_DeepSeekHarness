@@ -7,6 +7,8 @@ labels: ["compliance"]
 
 **本页内容将公开。** 请先查阅[法律说明](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md)第六节。正式版权、商标及私人信息移除请求请使用 [GitHub 对应渠道](https://docs.github.com/en/site-policy/content-removal-policies/submitting-content-removal-requests)。安全漏洞请[私密报告](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/security/advisories/new)。
 
+涉及学位申请、实践成果认定或学术不端的事项，请通过有关学位授予单位、研究机构或出版方的正式渠道处理。请勿在此提交个人学籍、论文评阅或答辩材料。
+
 ## 涉及的材料
 
 请注明版本、仓库相对路径和行号或章节。若涉及私人信息，避免复述原文或提供可直接显示其内容的截图和链接。

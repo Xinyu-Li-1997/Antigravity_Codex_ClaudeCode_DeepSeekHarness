@@ -163,6 +163,28 @@ python -I -B -X utf8 $Tool audit --repo . --ref HEAD
 
 持续集成以 `--base` 和 `--ref` 接收起止提交的完整哈希。拉取请求另加 `--require-dco`，逐笔核对新增提交作者与来源声明，排除平台临时生成的合并提交。来源声明与密码学签名分别核验。归属范围见[资产许可清单](../../../../asset-licenses.json)，贡献要求见[贡献指南](../../../../CONTRIBUTING.md)。
 
+### 历史邮箱与源码快照
+
+公开新的完整仓库镜像、迁移平台或申请收录开发历史前，先使用完整本地仓库检查。以下命令沿用上节的 `$Tool`，仅在本机读取 Git 对象，不提交存档请求。
+
+```powershell
+python -I -B -X utf8 $Tool history --repo .
+$HistoryStatus = $LASTEXITCODE
+$Tag = Read-Host '待核对的精确版本标签'
+python -I -B -X utf8 $Tool history --repo . --snapshot $Tag
+$SnapshotStatus = $LASTEXITCODE
+```
+
+| 场景 | 检查范围与处置 |
+| --- | --- |
+| 完整历史 | 默认 `--scope all` 核对本地全部引用可达的作者、提交者、标签、消息、引用名、目录项及文件对象，包含备份引用。仅当 `complete` 与 `full_history_ok` 均为真时，才通过所查范围内的历史邮箱检查。否则停止新增完整历史传播 |
+| 当前开发线 | `--scope main` 检查当前 HEAD 及其可达标签，使用前先核实当前分支。该结果不能用于批准整仓传播 |
+| 单版交付 | `--snapshot` 接受完整提交标识或精确版本标签。退出码按指定文件树判定，另行保留 `history_ok` 与 `full_history_ok`。核对 `snapshot_ok` 后，还要检查实际分发的压缩包、元数据与说明 |
+
+退出码 `0` 表示所选范围未发现需处理的邮箱，`1` 表示检出风险，`2` 表示检查未完成。脚本只报告计数和类别。文件对象按内容去重，数量可能少于版本文件数。该检查覆盖本地可达对象，不能反映其他人的克隆、远端隐藏引用或已经发布的全部副本。
+
+全历史命中而单版文件树通过时，可以单独审查经核验的源码压缩包。避免公开包含祖先对象的 Git 仓库和备份包。推送已有分支前，另用 `audit --base` 与 `--ref` 检查实际新增提交，包括在最终版本中已删除的内容。对于历史隐私异议，先私下核对受影响的范围和原有签名，避免在公开报告中提供可反查地址的线索。
+
 ### 独立的签名信任依据
 
 正式发布使用已授权的 SSH 签名密钥。通过独立可信渠道核对维护者公钥指纹，将允许的签名者记录保存在仓库外的本机文件中。采用 OpenSSH 的 allowed signers 格式，每行填写维护者标识、密钥类型和公钥。不得写入私钥，也不能直接使用待签版本提供的公钥作为信任依据。
@@ -183,18 +205,60 @@ python -I -B -X utf8 $Tool collect --repo . --tag $Tag --record $Record --output
 
 `verify` 只读核对签名、不可变发布、主干和标签工作流、两个 DOI 及归档的文件清单与内容。`collect` 通过同样检查后保存以标签和记录号命名的 JSON 及原始 ZIP。同一目标可重复核对，遇到内容冲突则保留原件并停止。退出码 `0` 表示所请求的检查通过，`1` 表示未通过，`2` 表示参数或检查条件有误，`3` 表示尚未取得所需记录。归档可在正式发布后稍晚出现。未核验的时间戳单列为 `not_checked`。
 
+### Software Heritage 源码核验
+
+`verify` 和 `collect` 从 Zenodo 固定版本记录读取 `swh.swhid`。有标识时，先从已核实的 ZIP 计算目录和文件对象，再只读核对 Software Heritage 快照、发布对象、目录结构、路径、文件大小和摘要。查询不发送 GitHub 令牌，不提交存档请求，也不上传仓库历史。
+
+| `software_heritage.status` | 含义与处理 |
+| --- | --- |
+| `verified` | 该版本的存档目录与 ZIP 内容一致。`collect` 在原目录另存 `.swh.json`，保留原报告与压缩包 |
+| `pending` | 尚无标识或所指对象未返回。等待收录后再次核验 |
+| `unavailable` | 服务暂时无法访问，不能据此判断收录情况。服务方给出等待秒数时，按 `retry_after_seconds` 提示稍后核对 |
+| `mismatch` | 标识、来源或内容不匹配，返回 `swh_mismatch`，停止写入 |
+
+默认允许在尚未收录或服务暂不可用时先保存已核实的 GitHub 与 Zenodo 证据。这时退出码 `0` 仅表示基础核验通过。要求同时取得 Software Heritage 证据时，请执行以下命令。
+
+```powershell
+python -I -B -X utf8 $Tool collect --repo . --tag $Tag --record $Record --output $Out --require-swh
+```
+
+严格模式遇到 `pending` 或 `unavailable` 时退出码为 `3`，本次不写入文件。校验不符时两种模式均返回 `1`。重试使用原记录号及输出目录。只有已经核实的凭证才可记入版本清单。工作流在发布后重跑时，较晚的结果不能代替发布当时的记录，请保留首份取证包。
+
+### 私人备份与恢复演练
+
+按[私人离线备份与恢复](../../../../docs/research-ip-checklist.md#五私人离线备份与恢复)限定材料范围。需要保留本地独有提交及引用时，可在受控环境使用 `git bundle create` 的 `--all` 选项，并核对包内引用清单。另存验签所需公钥、已经核实的版本制品和存档凭证。不要收集签名私钥、客户端配置或会话。还未提交的工作区文件不属于 Git 归档。
+
+在隔离目录验证解密结果、Git 引用与可达对象、提交和标签签名及制品摘要。另用错误口令和损坏副本检查拒绝行为。仅做演练时使用临时介质和一次性随机口令，结束后只保留脱敏结果。需要应对整机遗失时，将密文和可独立恢复的凭据分开保存在获准的离机位置，再用另一环境试恢复。仅存在本机的演练结果不能证明具备异地恢复能力。
+
 ### RFC 3161 时间戳
 
-在安装 OpenSSL 的环境中运行。以下以 WSL 中的 Bash 为例，输入本机可读的已核验 ZIP 文件路径及同一证据目录下尚不存在的凭证子目录。保留同名 JSON。仅在已有相应授权时执行 `request`。
+在装有 OpenSSL 3 的环境中执行。`request` 仅在获准后使用，向明确选定的服务发送本机生成的 SHA-256 摘要请求和随机数。压缩包、目录及 Git 凭据不随请求发送。`verify` 只读本地文件。
+
+| `--tsa` | 请求地址与校验依据 |
+| --- | --- |
+| `freetsa`（默认） | `https://freetsa.org/tsr`，使用[固定摘要的 FreeTSA 根证书](../../../../.timestamps/README.md) |
+| `sectigo` | `https://timestamp.sectigo.com/rfc3161`，分别核对 USERTrust RSA Certification Authority 根证书与实际签名者 Sectigo Public Time Stamping Signer R37 的 DER 指纹 |
+
+下例在 WSL 或 Linux 的 Bash 中执行。选择已完成 `collect` 的 ZIP，保留同名 JSON。申请新时间戳时，输出目录应位于仓库外，父目录已存在，目标尚不存在。已有凭证时直接执行最后一条验签命令，输入已有凭证目录和实际签发机构。
 
 ```bash
 TSA=template/user-guard/skills/fleet-evolve/scripts/archive_tsa.py
 read -r -p '已核验的压缩包路径 ' archive
-read -r -p '新凭证目录 ' stamp
-python3 -I -B -X utf8 "$TSA" request --archive "$archive" --timestamp-dir "$stamp"
-python3 -I -B -X utf8 "$TSA" verify --archive "$archive" --timestamp-dir "$stamp"
+read -r -p '时间戳目录 ' stamp
+read -r -p '签发机构 freetsa 或 sectigo ' provider
+python3 -I -B -X utf8 "$TSA" request --archive "$archive" --timestamp-dir "$stamp" --tsa "$provider"
+python3 -I -B -X utf8 "$TSA" verify --archive "$archive" --timestamp-dir "$stamp" --tsa "$provider"
 ```
 
-`request` 通过 HTTPS 向 FreeTSA 发送由压缩包 SHA-256 摘要和随机数生成的时间戳请求，不发送压缩包、所在目录或 Git 凭据。请求失败时不得将归档记为已获时间戳。`verify` 可在本机离线复核。保存请求、响应、验证报告以及[受信任的根证书](../../../../.timestamps/README.md)，定期复查证书状态和算法适用性。旧证书不得被新证书直接覆盖。
+请求失败时停止，不自动向另一机构发送摘要。验签分别核对完整请求与响应、摘要算法、随机数、归档原始字节和证书链。选择 Sectigo 时，脚本还从已验签的 CMS 中提取唯一签名证书并核对指纹。凭证目录中的 `USERTrust_RSA_Certification_Authority.pem` 须为符合固定指纹的单张根证书。只有此文件缺失时，才从本机信任库中查找同一证书。若系统也缺少该证书，可将两份凭证复制到独立目录，再从可信渠道取得并核对根证书。不得因验证失败而直接信任响应附带的证书。
 
-再次运行 `verify` 或 `collect` 时传入 `--timestamp-dir` 和已验证的凭证目录，归档检查将同时核对时间戳。凭证仅对应实际签发时点。保存私人备份和选择其他存档平台前，按[科研项目自查表](../../../../docs/research-ip-checklist.md)复核完整历史中的个人信息。未经独立确认，不向其他平台主动提交完整仓库。
+同一机构的首次取证和重复取证使用相同的参数。以下 PowerShell 命令沿用上一节的变量，同时核对发布、归档和现有时间戳。
+
+```powershell
+$Stamp = Read-Host '已有时间戳凭证目录'
+$Provider = Read-Host '实际签发机构 freetsa 或 sectigo'
+python -I -B -X utf8 $Tool verify --repo . --tag $Tag --record $Record --timestamp-dir $Stamp --tsa $Provider
+python -I -B -X utf8 $Tool collect --repo . --tag $Tag --record $Record --timestamp-dir $Stamp --tsa $Provider --output $Out
+```
+
+保留原始 ZIP、取证报告、时间戳请求与响应和验签所需证书。FreeTSA 沿用 `.timestamp.json`，Sectigo 使用 `.sectigo.timestamp.json`。时间戳验证报告与原始凭证分别保存。证书轮换须独立核实新旧证书的适用范围，不覆盖旧凭证。按[科研项目自查表](../../../../docs/research-ip-checklist.md)进行私人备份和恢复验证。

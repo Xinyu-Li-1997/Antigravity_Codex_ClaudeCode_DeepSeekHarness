@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cae-harness/scripts"))
-from release_privacy import git, scan_file, scan_metadata, scan_text, snapshot, violation
+from release_privacy import git, private_identity, scan_file, scan_metadata, scan_text, snapshot, violation
 
 
 def dco(author: str, message: str) -> bool:
@@ -42,7 +42,7 @@ def asset_errors(policy, name, data):
     return [] if valid else [violation("asset_license", name)]
 
 
-def history_errors(ledger):
+def history_errors(ledger, files=None):
     def positive(v):
         return type(v) is int and v > 0
 
@@ -54,6 +54,9 @@ def history_errors(ledger):
         # 固定首次核齐的历史证据，后续发布只追加。任何勘误须单独评审。
         baseline = json.dumps(rows[:47], sort_keys=True, separators=(",", ":")).encode()
         if hashlib.sha256(baseline).hexdigest() != "c63b3adf2f36d524785039e493e14a0792ef7a3ef39813bddd5f10bf83ef6ef2":
+            return invalid()
+        latest = json.dumps(rows[:48], sort_keys=True, separators=(",", ":")).encode()
+        if hashlib.sha256(latest).hexdigest() != "ea1183c926764a9f277fd3a097b7a648ca9e8d95c509b5b68ad87f42e7913f83":
             return invalid()
         if (ledger["through"] != rows[-1]["tag"] or len({r["tag"] for r in rows}) != len(rows)
                 or ledger["workflow"] != ".github/workflows/ci.yml"
@@ -78,6 +81,31 @@ def history_errors(ledger):
                                       and positive(a["size"]) and positive(a["file_count"])
                                       and not (a["added"] or a["missing"] or a["changed"])):
                 return invalid()
+            if "software_heritage" in row:
+                swh = row["software_heritage"]
+                path = ledger["repository"].replace("/", "-") + "-" + row["tag_object"][:7]
+                pattern = (r"swh:1:dir:[a-f0-9]{40};origin=https://doi\.org/10\.5281/zenodo\.24293507;"
+                           r"visit=swh:1:snp:[a-f0-9]{40};anchor=swh:1:rel:[a-f0-9]{40};path=" + re.escape(path))
+                if (not a or not row["release_id"] or not re.fullmatch(pattern, swh["swhid"])
+                        or swh["source"] != "zenodo" or swh["compared_to"] != "archive"
+                        or not positive(swh["verified_files"]) or swh["verified_files"] != a["file_count"]
+                        or swh["checks"] != ["path", "size", "sha1_git", "sha256"]):
+                    return invalid()
+            stamp = row.get("timestamp")
+            if stamp is not None:
+                if (not a or not row["release_id"] or stamp["tsa"] not in {"freetsa", "sectigo"}
+                        or stamp["archive_sha256"] != a["sha256"]
+                        or datetime.datetime.strptime(stamp["issued_at"], "%Y-%m-%dT%H:%M:%SZ")
+                        < datetime.datetime.strptime(row["published_at"], "%Y-%m-%dT%H:%M:%SZ")):
+                    return invalid()
+                for name in ("request.tsq", "response.tsr"):
+                    digest = stamp[name.split(".")[0] + "_sha256"]
+                    if not re.fullmatch("[a-f0-9]{64}", digest):
+                        return invalid()
+                    if files is not None:
+                        raw = files[f".timestamps/{row['tag']}/{name}"]
+                        if hashlib.sha256(raw).hexdigest() != digest:
+                            return invalid()
     except (KeyError, ValueError, TypeError, IndexError):
         return invalid()
     return []
@@ -98,7 +126,7 @@ def audit_files(files):
     for name, data in files.items():
         problems = scan_file(name, data)
         issues.extend(problems or asset_errors(policy, name, data))
-    issues.extend(history_errors(json.loads(files[".timestamps/release-evidence.json"])))
+    issues.extend(history_errors(json.loads(files[".timestamps/release-evidence.json"]), files))
     if ".zenodo.json" in files or not all(b"10.5281/zenodo.24293507" in files[n]
                                          for n in ("README.md", "CITATION.cff")):
         issues.append(violation("citation_metadata", "CITATION.cff"))
@@ -122,7 +150,7 @@ def audit_range(repo, base, head, *, require_dco):
         if require_dco:
             author, msg = git(repo, "show", "-s", "--format=%an <%ae>%x00%B", sha).decode().split("\0", 1)
             if not dco(author, msg):
-                issues.append(violation("missing_author_signoff", "commit/" + sha[:12]))
+                issues.append(violation("missing_author_signoff", "commit"))
     return issues
 
 
@@ -151,7 +179,11 @@ def main(argv=None):
             issues += scan_metadata(repo, ref)
         else:
             for ident in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
-                issues += scan_text(ident, git(repo, "var", ident).decode())
+                raw = git(repo, "var", ident).rstrip(b"\n")
+                if private_identity(raw):
+                    issues.append(violation("email", ident))
+                else:
+                    issues += scan_text(ident, raw.decode())
         for i, item in enumerate(args.message_file):
             text = sys.stdin.read() if item == "-" else Path(item).read_text(encoding="utf-8-sig")
             issues += scan_text(f"message/{i}", text)

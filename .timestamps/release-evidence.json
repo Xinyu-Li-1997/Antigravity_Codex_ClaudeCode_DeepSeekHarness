@@ -1,7 +1,7 @@
 {
   "repository": "Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
   "workflow": ".github/workflows/ci.yml",
-  "through": "V6.1.2",
+  "through": "V6.1.3",
   "missing_evidence": null,
   "versions": [
     {
@@ -1361,6 +1361,57 @@
       },
       "github_commit_verified": true,
       "github_tag_verified": true
+    },
+    {
+      "tag": "V6.1.3",
+      "commit": "b32eb320814bfcf98086f7cea33f0f2345cdf098",
+      "tag_object": "d2c8125568f0261cc8a22a4fc37cdf87e80c4f6d",
+      "tree": "8ca1e7827860187eef744bd07791cd6178630e82",
+      "release_id": 479686769,
+      "immutable": true,
+      "published_at": "2026-12-12T17:39:53Z",
+      "plugin_version": "6.1.3",
+      "github_tag_verified": true,
+      "github_commit_verified": true,
+      "main": {
+        "run_id": 49002751938,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 49003859686,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "archive": {
+        "doi": "10.5281/zenodo.25132555",
+        "size": 1533918,
+        "sha256": "812354ada439be8d8528e866946c3a053c8a678ee8b462855529df0c617909f1",
+        "file_count": 189,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "timestamp": {
+        "tsa": "sectigo",
+        "issued_at": "2026-12-12T17:43:33Z",
+        "archive_sha256": "812354ada439be8d8528e866946c3a053c8a678ee8b462855529df0c617909f1",
+        "request_sha256": "91c993d3df15a64d4ec14c1dd234c741c82e061aa1fbd8e3233dfcaedfc0c43c",
+        "response_sha256": "04d2c7e74980210b83ab4faebb2267f390d575e914c1fc59451ec9853a72a667"
+      },
+      "software_heritage": {
+        "swhid": "swh:1:dir:f7b9ce0c6920e5db65b7212aba143531824c327f;origin=https://doi.org/10.5281/zenodo.24293507;visit=swh:1:snp:7504439ad2a77990dd8cea0db9cc4e6d933b0e03;anchor=swh:1:rel:523f2eabb7189ae42e99ea5f547040f0698463fe;path=Xinyu-Li-1997-Antigravity_Codex_ClaudeCode_DeepSeekHarness-d2c8125",
+        "source": "zenodo",
+        "compared_to": "archive",
+        "verified_files": 189,
+        "checks": [
+          "path",
+          "size",
+          "sha1_git",
+          "sha256"
+        ]
+      }
     }
   ]
 }

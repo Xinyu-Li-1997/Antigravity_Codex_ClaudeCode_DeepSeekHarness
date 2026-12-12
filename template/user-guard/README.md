@@ -23,6 +23,8 @@
 
 独立安装技能时，安装器按需将 [uguard_core.py](hooks/_lib/uguard_core.py) 放入随技能分发的库目录，并为 `cae-harness` 提供同源的 [sync_mirror.py](hooks/_lib/sync_mirror.py)。因此，DSH 单端安装也可以手动导出交接资料，无须在其他客户端目录查找钩子。
 
+安装后的插件根目录和每项课题技能的根目录均随附 `LICENSE` 与 `NOTICE`，原文来自同一版本的配置仓库。若要重新分发，请另行核对[许可范围与第三方归属](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md)，勿直接打包包含个人资料的客户端目录。
+
 上游的 `skills/fleet-evolve/` 保存手动巡检及配置维护工具。普通客户端不安装这项技能。插件副本中只有三项课题技能属于正常情况。运行状态、日志、私有覆盖和备份也不属于公共模板的分发内容。
 
 ## 本地静态校验命令

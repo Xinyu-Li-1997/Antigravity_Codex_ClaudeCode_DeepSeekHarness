@@ -198,7 +198,9 @@ python -B -X utf8 install.py --app codex --uninstall
 
 ### 1. 资助致谢
 
-作者在国家留学基金管理委员会（China Scholarship Council, CSC）资助的留学期间开展本项目的研发（学号 `202506280162`，批准文号 `留金选[2025]37号`）。截至本版本，项目未获得其他专项经费资助。作者感谢国家留学基金对留学期间学习与研究的支持。
+本人感谢国家留学基金管理委员会（China Scholarship Council, CSC）对本人海外留学期间生活费的资助（学号 `202506280162`，批准文号 `留金选[2025]37号`）。该资助仅用于个人生活费用，与本项目的研发、经费及成果归属无关。
+
+[作者声明](LEGAL.md#作者声明)载明 Xinyu Li 独立完成本项目的事实及适用期间。将本项目用于论文或实践成果时，请参阅[学位申请中的实践成果与署名规范](LEGAL.md#学位申请中的实践成果与署名规范)。
 
 ### 2. English Overview
 
@@ -206,11 +208,11 @@ This repository provides shared engineering conventions and verification tools f
 
 For a numerical solver, the workflow connects the assumptions in a derivation to the implementation, test cases, figures and manuscript. The formal checker identifies missing premises, evaluates finite models and can use Lean 4 to check a project theorem against the intended statement. Separate checks trace computational results to their inputs and flag changes in numerical claims during editing. Physical validation requires independent observations.
 
-See the [workflow guide](docs/workflow-guide.md) for an example in compressible flow and the [maintenance guide](docs/architecture-and-hooks.md) for installation and upgrades. The author gratefully acknowledges support from the China Scholarship Council during the study period in which this project was developed. This independent project is unaffiliated with the vendors and is provided "AS IS" under the [Apache License 2.0](LICENSE).
+See the [workflow guide](docs/workflow-guide.md) for an example in compressible flow and the [maintenance guide](docs/architecture-and-hooks.md) for installation and upgrades. I thank the China Scholarship Council for supporting my living expenses while studying abroad. This support covered personal living expenses only and was unrelated to the development, funding or ownership of this project. See the [author’s declaration](LEGAL.md#english-summary). This independent project is unaffiliated with the vendors and is provided "AS IS" under the [Apache License 2.0](LICENSE).
 
 ### 3. 开源许可、商标声明与免责边界
 
-Copyright 2026 Xinyu Li (Xinyu-Li-1997)。引用本项目时请参阅 [CITATION.cff](CITATION.cff)。再分发时请遵守 [Apache License 2.0](LICENSE) 并按第 4(d) 条保留 [NOTICE](NOTICE) 归属声明。
+Copyright 2026 Xinyu Li (Xinyu-Li-1997)。引用本项目时请参阅 [CITATION.cff](CITATION.cff)。再分发时请遵守 [Apache License 2.0](LICENSE) 并按第 4(d) 条保留 [NOTICE](NOTICE) 中适用的归属声明。
 
 本项目与各厂商无官方关联，相关商标归各自权利人所有。软件按现状提供。使用者负责管理账号、数据备份与操作授权。安全关键决策须经独立核验及法定审定。
 

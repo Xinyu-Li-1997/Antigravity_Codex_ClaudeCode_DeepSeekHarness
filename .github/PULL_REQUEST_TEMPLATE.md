@@ -11,7 +11,7 @@
 
 ## 来源与授权
 
-请列明引用的代码、图件和数据及其公开来源、版本、许可与改动。如使用了人工智能辅助，请说明工作范围及人工复核方式。未涉及的项目可填“不适用”。
+请列明引用的代码、图件和数据及其公开来源、版本、许可与改动。涉及学位论文、实践成果或合作研究时，请区分已有成果、本人新增工作及他人贡献，仅填写可公开的内容。如使用了人工智能辅助，请说明工作范围及人工复核方式。未涉及的项目可填“不适用”。
 
 - [ ] 已按[贡献指南](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/CONTRIBUTING.md)核对提交权利及必要的机构授权，确认有权按 [Apache License 2.0](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LICENSE) 提交。
 - [ ] 本次请求引入的每笔新增提交均由作者本人按 [Developer Certificate of Origin 1.1](https://developercertificate.org/) 签署，`Signed-off-by` 与作者姓名及 GitHub 隐私邮箱相符。

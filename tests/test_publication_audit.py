@@ -49,6 +49,33 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse(privacy.scan_text("notes", "paper@example.com"))
         self.assertTrue(privacy.scan_text("fleet_profile.local.json", "{}"))
 
+    def test_known_platform_identities_are_exact_and_do_not_grant_dco(self):
+        for domain in ("github.com", "anthropic.com"):
+            mail = "noreply" + "@" + domain
+            raw = f"Bot <{mail}> 1 +0000"
+            self.assertFalse(privacy.private_identity(raw.encode()))
+            self.assertFalse(privacy.scan_text("identity", raw))
+            self.assertTrue(privacy.scan_text("identity", "other" + mail))
+            self.assertFalse(audit.dco(f"Bot <{mail}>", f"note\n\nSigned-off-by: Bot <{mail}>"))
+
+    def test_swh_history_must_match_the_recorded_snapshot(self):
+        ledger = json.loads((ROOT/".timestamps/release-evidence.json").read_bytes())
+        row = ledger["versions"][47]
+        record = row.pop("software_heritage")
+        self.assertTrue(audit.history_errors(ledger))
+        row["software_heritage"] = record
+        self.assertFalse(audit.history_errors(ledger))
+        future = json.loads(json.dumps(row))
+        future["tag"], future["plugin_version"] = "V99.0.0", "99.0.0"
+        ledger["versions"].append(future)
+        ledger["through"] = future["tag"]
+        self.assertFalse(audit.history_errors(ledger))
+        for changes in ({"verified_files": 0}, {"checks": ["path"]}, {"source": "other"},
+                        {"swhid": record["swhid"].replace("doi.org", "example.com")},
+                        {"swhid": record["swhid"][:-7] + "0000000"}):
+            future["software_heritage"] = {**record, **changes}
+            self.assertTrue(audit.history_errors(ledger))
+
     def test_dco_requires_author_trailer(self):
         mail = "author" + "@users.noreply." + "github.com"
         signer = f"Author <{mail}>"
@@ -78,6 +105,33 @@ class PublicationTests(unittest.TestCase):
         ledger["versions"][0]["tag_run"] = {}
         self.assertTrue(audit.history_errors(ledger))
 
+    def test_archived_timestamp_binds_the_original_artifact(self):
+        ledger = json.loads((ROOT/".timestamps/release-evidence.json").read_bytes())
+        release = next(r for r in ledger["versions"] if r["tag"] == "V6.1.3")
+        record = release["timestamp"]
+        self.assertEqual(record["tsa"], "sectigo")
+        self.assertEqual(record["archive_sha256"], release["archive"]["sha256"])
+        self.assertEqual(release["archive"]["doi"], "10.5281/zenodo.25132555")
+        policy = json.loads((ROOT/"asset-licenses.json").read_bytes())
+        for name in ("request.tsq", "response.tsr"):
+            rel = ".timestamps/" + release["tag"] + "/" + name
+            data = (ROOT/rel).read_bytes()
+            self.assertFalse(audit.asset_errors(policy, rel, data))
+            self.assertTrue(audit.asset_errors(policy, rel, data + b"corrupt"))
+            self.assertEqual(hashlib.sha256(data).hexdigest(), record[name.split(".")[0]+"_sha256"])
+        self.assertTrue(audit.history_errors(ledger, {}))
+        record_files = {rel: (ROOT / rel).read_bytes() for rel in policy["excluded_from_project_license"]}
+        self.assertFalse(audit.history_errors(ledger, record_files))
+        record_files[".timestamps/V6.1.3/request.tsq"] += b"corrupt"
+        self.assertTrue(audit.history_errors(ledger, record_files))
+        for field, value in (("tsa", "other"), ("issued_at", "2000-01-01T00:00:00Z"),
+                             ("archive_sha256", "1"*64), ("request_sha256", "")):
+            with self.subTest(field=field):
+                bad = json.loads(json.dumps(ledger))
+                r = next(r for r in bad["versions"] if r["tag"] == "V6.1.3")
+                r["timestamp"][field] = value
+                self.assertTrue(audit.history_errors(bad))
+
     def test_timestamps_fail_closed(self):
         import archive_tsa as tsa
         from unittest.mock import patch
@@ -97,7 +151,11 @@ class PublicationTests(unittest.TestCase):
             archive.with_suffix(".json").write_text(json.dumps(meta))
 
             def openssl(operation, *args):
+                if operation in ("-query", "-reply") and args[0] == "-in" and len(args) == 2:
+                    return Path(args[1]).read_bytes()
                 if operation == "-query":
+                    if args[0] == "-in":
+                        return b"Hash Algorithm: sha256\nNonce: 0xAF\n"
                     self.assertEqual(args[1], meta["zenodo"]["sha256"])
                     return b"query"
                 if operation == "-verify" and args[0] == "-digest":
@@ -158,6 +216,44 @@ class PublicationTests(unittest.TestCase):
             run("commit", "-s", "-m", "replace")
             issues = audit.audit_range(root, tip, run("rev-parse", "HEAD"), require_dco=True)
             self.assertIn("email", [r["category"] for r in issues])
+
+    def test_local_identity_and_metadata_reports_are_private(self):
+        import os
+        from unittest.mock import patch
+        from contextlib import redirect_stdout
+        if __package__:
+            from ._fixture_environment import patch_environ
+        else:
+            from _fixture_environment import patch_environ
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            def run(*args):
+                return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.DEVNULL).decode().strip()
+            anonymous = "author" + "@users.noreply." + "github.com"
+            env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_AUTHOR_NAME": "Author", "GIT_COMMITTER_NAME": "Author",
+                   "GIT_AUTHOR_EMAIL": anonymous, "GIT_COMMITTER_EMAIL": anonymous}
+            with patch_environ(env):
+                run("init", "-b", "main")
+                run("config", "user.name", "Author")
+                run("config", "user.email", anonymous)
+                run("commit", "--allow-empty", "-m", "first")
+                base = run("rev-parse", "HEAD")
+                private = "unlisted" + "@" + "local"
+                with patch_environ({"GIT_AUTHOR_EMAIL": private}), patch.object(
+                        audit, "audit_files", return_value=[]):
+                    stdout = io.StringIO()
+                    with redirect_stdout(stdout):
+                        self.assertEqual(1, audit.main(["--repo", str(root)]))
+                    self.assertNotIn(private, stdout.getvalue())
+                    self.assertIn("email", stdout.getvalue())
+                    run("commit", "--allow-empty", "-m", "second")
+                head = run("rev-parse", "HEAD")
+                findings = audit.audit_range(root, base, head, require_dco=False)
+                self.assertIn("email", [r["category"] for r in findings])
+                self.assertNotIn(private, json.dumps(findings))
+                self.assertNotIn(head[:7], json.dumps(findings))
 
     def test_existing_assets_match_manifest(self):
         import runpy

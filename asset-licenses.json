@@ -28,6 +28,14 @@
     ".timestamps/V1.0.0/freetsa-cacert.pem": {
       "kind": "FreeTSA-public-certificate",
       "sha256": "2151b61137ffa86bf664691ba67e7da0b19f98c758e3d228d5d8ebf27e044438"
+    },
+    ".timestamps/V6.1.3/request.tsq": {
+      "kind": "historical-evidence",
+      "sha256": "91c993d3df15a64d4ec14c1dd234c741c82e061aa1fbd8e3233dfcaedfc0c43c"
+    },
+    ".timestamps/V6.1.3/response.tsr": {
+      "kind": "historical-evidence",
+      "sha256": "04d2c7e74980210b83ab4faebb2267f390d575e914c1fc59451ec9853a72a667"
     }
   },
   "project_files": [
@@ -56,6 +64,11 @@
     "docs/assets/subagent-routing-decision.svg",
     "docs/assets/user-and-evolution-flow.svg",
     "docs/assets/user-panorama-overview.svg",
+    "docs/ip-templates/background-ip.md",
+    "docs/ip-templates/collaboration.md",
+    "docs/ip-templates/development-record.md",
+    "docs/ip-templates/improvements.md",
+    "docs/ip-templates/publication-rights.md",
     "docs/research-ip-checklist.md",
     "docs/workflow-guide.md",
     "template/_shared/agents_spec.json",

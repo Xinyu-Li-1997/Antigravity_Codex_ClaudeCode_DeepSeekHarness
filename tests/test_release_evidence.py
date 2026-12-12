@@ -117,6 +117,46 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.cli(collect=True, expected=1)["category"], "evidence_conflict")
         self.assertEqual(before, {p: p.read_bytes() for p in self.dest.iterdir()})
 
+    def test_swh_is_separate_evidence_and_can_arrive_later(self):
+        base = self.cli(collect=True)
+        self.assertEqual(base["software_heritage"], {"status": "pending"})
+        old = {p: p.read_bytes() for p in self.dest.iterdir()}
+        self.assertEqual(self.cli("--require-swh", expected=3)["category"], "swh_pending")
+        self.doc["swh"] = {"swhid": "swh:1:dir:" + "3"*40}
+        verified = dict(status="verified", swhid=self.doc["swh"]["swhid"], source="zenodo",
+                        compared_to="archive", verified_files=len(self.blobs),
+                        checks=["path", "size", "sha1_git", "sha256"])
+        with patch("software_heritage.verify_deposit", return_value=verified) as check:
+            report = self.cli("--require-swh", collect=True)
+            check.assert_called_once_with(verified["swhid"], self.data, conceptdoi=evidence.CONCEPT,
+                                          tag_object=self.obj)
+            self.assertEqual(report["software_heritage"], verified)
+            self.assertEqual(report["storage"], "saved")
+            self.assertEqual(self.cli(collect=True)["storage"], "unchanged")
+            receipt = self.dest / "V1.2.3-1234.swh.json"
+            saved = json.loads(receipt.read_bytes())
+            self.assertEqual(saved["archive_sha256"], evidence._sha(self.data))
+            self.assertEqual(saved["swhid"], verified["swhid"])
+            self.assertEqual(old, {p: p.read_bytes() for p in old})
+            receipt.write_bytes(b"changed")
+            self.assertEqual(self.cli(collect=True, expected=1)["category"], "evidence_conflict")
+            self.assertEqual(receipt.read_bytes(), b"changed")
+
+    def test_swh_outage_is_explicit_and_mismatch_blocks_writes(self):
+        self.doc["swh"] = {"swhid": "swh:1:dir:" + "3"*40}
+        with patch("software_heritage.verify_deposit", return_value={"status": "unavailable"}) as check:
+            self.assertEqual(self.cli()["software_heritage"], {"status": "unavailable"})
+            self.assertEqual(self.cli("--require-swh", collect=True, expected=3)["category"], "swh_unavailable")
+            check.return_value = {"status": "unavailable", "retry_after_seconds": 240}
+            limited = self.cli("--require-swh", collect=True, expected=3)
+            self.assertEqual(limited["software_heritage"], check.return_value)
+            check.return_value = {"status": "mismatch"}
+            self.assertEqual(self.cli(collect=True, expected=1)["category"], "swh_mismatch")
+        for bad in ([], "invalid", {"swhid": 1}):
+            self.doc["swh"] = bad
+            self.assertEqual(self.cli(collect=True, expected=1)["category"], "swh_mismatch")
+        self.assertFalse(self.dest.exists())
+
     def test_bad_tag_release_signature_or_ci_cannot_create_files(self):
         run, jobs = self.runs[self.tag]
         for target, changes in (
@@ -184,6 +224,46 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(len(list(self.dest.iterdir())), 3)
         verify.return_value["response_sha256"] = "c"*64
         self.assertEqual(self.cli(*args, collect=True, expected=1)["category"], "evidence_conflict")
+
+    def test_select_tsa_explicitly_and_keep_receipts_separate(self):
+        self.cli("--tsa", "sectigo", expected=2)
+        self.cli("--tsa", "other", "--timestamp-dir", str(self.tmp), expected=2)
+        evidence._document.assert_not_called()
+        args = ["--timestamp-dir", str(self.tmp)]
+        verify = self.tsa.verify_timestamp
+        original = dict(ok=True, status="verified", sha256=evidence._sha(self.data),
+                        ca_sha256="a"*64, request_sha256="b"*64, response_sha256="c"*64)
+        verify.return_value = dict(original)
+        self.cli(*args, collect=True)
+        first, = self.dest.glob("*.timestamp.json")
+        initial = first.read_bytes()
+        both = [*args, "--tsa", "sectigo"]
+        self.assertEqual(self.cli(*both, collect=True, expected=1)["category"], "timestamp_failed")
+        verify.return_value = dict(original, tsa="sectigo", signer_sha256="d"*64)
+        result = self.cli(*both, collect=True)
+        verify.assert_called_with(self.data, self.tmp, tsa="sectigo")
+        self.assertEqual(result["timestamp"]["tsa"], "sectigo")
+        self.assertEqual(result["timestamp"]["signer_sha256"], "d"*64)
+        self.assertEqual(self.cli(*both, collect=True)["storage"], "unchanged")
+        self.assertEqual(len(list(self.dest.glob("*.timestamp.json"))), 2)
+        self.assertTrue((self.dest/"V1.2.3-1234.sectigo.timestamp.json").is_file())
+        self.assertEqual(first.read_bytes(), initial)
+        verify.return_value["tsa"] = "freetsa"
+        self.cli(*both, expected=1)
+        verify.return_value = dict(original, tsa="sectigo", signer_sha256="invalid")
+        self.cli(*both, expected=1)
+
+    def test_zip_extra_fields_must_not_leak_an_address(self):
+        import struct
+        root = evidence.PROJECT.replace("/", "-") + "-" + self.obj[:7] + "/"
+        raw = ("hidden" + "@" + "private.invalid").encode()
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as source:
+            row = zipfile.ZipInfo(root + "manual.md")
+            row.extra = struct.pack("<HH", 0x5555, len(raw)) + raw
+            source.writestr(row, b"public")
+        with self.assertRaisesRegex(evidence.EvidenceError, "privacy_check_failed"):
+            evidence._archive(out.getvalue(), self.obj, {"manual.md": b"public"})
 
     def test_privacy_checks_notes_and_zip_without_disclosing_findings(self):
         sensitive = "hidden" + "@" + "private.invalid"

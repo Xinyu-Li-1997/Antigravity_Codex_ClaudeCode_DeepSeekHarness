@@ -1908,9 +1908,42 @@ def _template_files(template_dir: Path) -> List[Path]:
     ]
 
 
+_DISTRIBUTION_NOTICES = ("LICENSE", "NOTICE")
+
+
+def _distribution_notices(template_dir: Path) -> Dict[Path, Path]:
+    """插件与可独立使用的技能均随附仓库根目录中的许可和归属原文。"""
+    skill = template_dir.parent.name == "skills"
+    plugin = template_dir.parent.parent if skill else template_dir
+    if plugin.parts[-2:] != ("template", "user-guard") or template_dir.name in UPSTREAM_ONLY_SKILLS:
+        return {}
+    repo = plugin.parent.parent
+    sources = [repo / name for name in _DISTRIBUTION_NOTICES]
+    # 不含仓库治理资产的独立精简模板仍可使用通用镜像器。
+    if not any(os.path.lexists(p) for p in (
+        *sources, repo / "install.py", repo / "asset-licenses.json", plugin / "plugin.json",
+    )):
+        return {}
+    roots = [Path()]
+    if not skill:
+        roots.extend(Path("skills") / name for name in _managed_skill_names(plugin)
+                     if (plugin / "skills" / name).is_dir())
+    result = {}
+    for src in sources:
+        _validate_path(src, directory=False, allow_hardlinks=True)
+        if not src.is_file() or not src.stat().st_size:
+            raise ValueError(f"缺少许可或归属声明原文: {src.name}")
+        for root in roots:
+            rel = root / src.name
+            if os.path.lexists(template_dir / rel):
+                raise ValueError(f"模板重复提供了仓库根目录的许可或归属声明: {rel}")
+            result[rel] = src
+    return result
+
+
 def _extra_mirror_files(template_dir: Path) -> Dict[Path, Path]:
-    """返回须随镜像一同下发至独立运行目录的共享原语文件映射（目标相对路径 -> 单源文件路径）。"""
-    extras: Dict[Path, Path] = {}
+    """返回分发附加文件映射（目标相对路径 -> 单源文件路径）。"""
+    extras = _distribution_notices(template_dir)
     plugin_core = template_dir / "hooks" / "_lib" / "uguard_core.py"
     if plugin_core.is_file():
         if (template_dir / "skills" / "cae-harness" / "scripts" / "_harness").is_dir():
@@ -1942,7 +1975,7 @@ def _extra_mirror_files(template_dir: Path) -> Dict[Path, Path]:
 
 
 def _template_mirror_entries(template_dir: Path) -> List[Tuple[Path, Path]]:
-    """统一镜像清单构造器：合并模板树文件与附加独立原语（如 _harness/uguard_core.py 与 _axiom_lib/uguard_core.py）。"""
+    """合并模板树、许可与归属声明及独立副本运行所需的共享原语。"""
     entries: List[Tuple[Path, Path]] = [
         (item, item.relative_to(template_dir)) for item in _template_files(template_dir)
     ]
@@ -2141,13 +2174,23 @@ def _plan_mirror(template_dir, target, hooks_bytes=None, rules_bytes=None):
         if any(f.relative_to(target) != private and f.relative_to(target) not in private.parents
                for f in target.rglob("*")):
             raise ValueError(f"拒绝在归属不明的非空目录中安装: {target}")
+    entries = _template_mirror_entries(template_dir)
+    if (any(key in owned for key in _DISTRIBUTION_NOTICES)
+            and not set(_DISTRIBUTION_NOTICES).issubset(rel.as_posix() for _, rel in entries)):
+        raise ValueError("升级源缺少上次已分发的许可或归属声明")
     files, writes = {}, []
-    for src, rel in _template_mirror_entries(template_dir):
+    for src, rel in entries:
         dst = target / rel
         before = _read_optional_bytes(dst)
         after = (hooks_bytes if hooks_bytes is not None and rel == Path("hooks.json") else
                  rules_bytes if rules_bytes is not None and rel == Path("rules/AGENTS.md") else src.read_bytes())
         key = rel.as_posix()
+        if (rel.name in _DISTRIBUTION_NOTICES and before is not None
+                and owned.get(key) != hashlib.sha256(before).hexdigest()):
+            # 旧版入口无法证明同名法律文件的归属。同内容也不得纳入下次卸载清单。
+            if before != after:
+                raise ValueError(f"保留用户自备或修改过的许可或归属声明，请先核对: {dst}")
+            continue
         files[key] = hashlib.sha256(after).hexdigest()
         if before == after:
             continue
@@ -6255,7 +6298,8 @@ def _remove_dir_preserving_local_profile(
         if kind != "user-guard":
             template = template / "skills" / kind
         owned = {rel.as_posix():hashlib.sha256(src.read_bytes()).hexdigest()
-                 for src, rel in _template_mirror_entries(template)}
+                 for src, rel in _template_mirror_entries(template)
+                 if rel.name not in _DISTRIBUTION_NOTICES}
     _remove_owned(target_dir, [(target_dir / k, v) for k,v in owned.items()], dry_run)
     if not dry_run:
         if raw is not None:

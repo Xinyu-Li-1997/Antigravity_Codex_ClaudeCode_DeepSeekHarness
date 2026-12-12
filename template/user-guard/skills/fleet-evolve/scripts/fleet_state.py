@@ -414,6 +414,7 @@ def _collect_core_manifest_paths(repo_root: Path) -> List[str]:
         (repo_root / "template" / "claude" / "agents", {".md"}),
         (repo_root / "template/user-guard/skills/fleet-evolve/scripts", {".py"}),
         (repo_root / "docs", {".md"}),
+        (repo_root / "docs" / "ip-templates", {".md"}),
         (repo_root / "docs" / "assets", {".svg", ".png"}),
         (repo_root / "template" / "_shared", {".json", ".md", ".py"}),
         (repo_root / ".github" / "ISSUE_TEMPLATE", {".md", ".yml", ".yaml"}),

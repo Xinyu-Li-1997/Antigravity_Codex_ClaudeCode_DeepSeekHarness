@@ -2967,7 +2967,8 @@ class TestActiveClientInstall(OfflineSandbox):
         # 独立源码与安装目标互为平级，满足安装器的源码目录重叠检查。
         self.source = self.root / "source"
         self.source.mkdir()
-        shutil.copy2(REPO_ROOT / "install.py", self.source / "install.py")
+        for name in ("install.py", "LICENSE", "NOTICE"):
+            shutil.copy2(REPO_ROOT / name, self.source / name)
         shutil.copytree(REPO_ROOT / "template", self.source / "template",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
         self.plugin = self.root / "target/.gemini/config/plugins/user-guard"
