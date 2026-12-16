@@ -13,11 +13,13 @@ concept_cids:
   - h_329d62578d60
   - h_a00a0af33e3a
   - h_c4e01dfa8e3f
+  - h_8065ca426096
   - h_3f15c948611b
   - h_70e08e69d85d
   - h_d41dfbfda2a6
   - h_7dbd2ac17902
   - h_35adf4d3a941
+  - h_3307b2d82628
   - h_6f920ef8e7c7
 case_ids:
   - CAE-L0-0009
@@ -31,18 +33,25 @@ case_ids:
   - CAE-L2E-0007
   - CAE-L2E-0008
   - CAE-L2E-0009
+  - CAE-L2E-0010
+  - CAE-L2E-0011
 lean_theorems:
   - CaeAxioms.Core.forall_domain_overreach_counterexample
   - CaeAxioms.Core.factorsThrough_indexed_forall
   - CaeAxioms.Core.many_to_one_indistinguishable
   - CaeAxioms.Core.subspace_approx_not_below_best_bound
   - CaeAxioms.Core.same_repr_multi_checker_nonseparable
+  - CaeAxioms.Core.injective_channel_restores_factors_through
+  - CaeAxioms.Core.readonly_schedule_trajectory_invariance
+  - CaeAxioms.Core.feedback_perturbation_breaks_schedule_invariance_witness
   - CaeAxioms.Core.holistic_mismatch_negates_conjunction
   - CaeAxioms.Core.single_factor_ablation_isolates_fault
   - CaeAxioms.Core.validation_sample_not_in_calibration
   - CaeAxioms.Core.symmetric_baseline_preserves_qualification
   - CaeAxioms.Core.amortized_lifecycle_cost_bounds
   - CaeAxioms.Core.amortized_n_query_cost_bounds
+  - CaeAxioms.Core.leakage_free_amortized_qualification
+  - CaeAxioms.Core.readonly_heldout_amortized_qualification
   - CaeAxioms.Core.carrier_erratum_not_refutes_target
   - CaeAxioms.Core.unbridged_decrease_not_error_bound
   - CaeAxioms.Witnesses.scalar_sum_obs_collapses_component_fiber
@@ -54,43 +63,104 @@ verification_status: "KERNEL_VERIFIED"
 
 # 专题七：商映射同像不可区分、多因子受控消融、强基线覆盖与多查询摊销
 
-第 2E 层（`L2E`）与连续介质物理建模分支 `L2H` 严格正交隔离，直接从第 0 层（`L0`）的商映射拉回分解与合取逆否律、以及第 1 层（`L1`）的有限非负求和支配律与子空间正交补下界出发，建立一套适用于任意科学计算与工程软件验证确认（V&V）的观测辨识、实验归因与公平成本评估体系。
+本专题汇编第 2E 层（`L2E`）四组领域中立的观测辨识、实验归因与计算成本评估机制。本分支与 `L2H` 物理假设严格正交隔离，直接依赖 `L0` 商映射拉回与合取逆否律、以及 `L1` 非负求和支配律与子空间正交补下界。上位 `L2E` 规则定义见 `template/skills/cae-axioms/references/layer2e-observation-and-comparison.md`。
 
-## 从 `L0` 商映射纤维坍缩到多检验器合取不可分
+## 一、商映射拉回分解与同源有损表征多检验器不可分
 
-任何把高维多组分状态 $x \in X$ 压缩为低维观测摘要 $r = f(x) \in R$ 的观测或摘要通道，本质上都是一个商映射。如果目标判定规则 $P : X \to \mathrm{Prop}$ 仅依赖于摘要输出，即存在像空间谓词 $h : R \to \mathrm{Prop}$ 满足 $P(x) \iff h(f(x))$（`FactorsThrough`），那么：
+### 1. 形式签名与前提域
 
-1. **纤维不可区分律**（`CaeAxioms.Core.many_to_one_indistinguishable`，`CAE-L0-0010`）：只要存在两个不同状态 $a, b \in X$ 落入同一摘要像点（$f(a) = f(b)$），且目标性质 $T$ 在 $a$ 处为真、在 $b$ 处为假，则**不存在任何经由 $f$ 分解的判定规则**能够与 $T$ 等价。
-2. **多检验器合取封闭律**（`CaeAxioms.Core.factorsThrough_indexed_forall`，`CAE-L0-0009`）：即便引入任意指标族 $I$ 上的众多检验器 $\{Q_i\}_{i \in I}$，只要每一个检验器都只读取同一有损摘要 $f(x)$，它们的全体合取 $\forall i \in I,\ Q_i(x)$ 依然严格经由同一个 $f$ 拉回分解。
+- 高维状态空间 $X$、低维摘要空间 $R$、有损商映射 $f : X \to R$。
+- 谓词拉回分解 `FactorsThrough f P`：$\exists h : R \to \mathrm{Prop},\ \forall x \in X,\ P(x) \iff h(f(x))$。
+- 指标族多检验器 $\{Q_i\}_{i \in I}$，其中每个 $Q_i$ 均满足 `FactorsThrough f Q_i`。
 
-将两条 `L0` 纯集合定理组合，便在 `L2E` 直接推出**同源有损表征多检验器不可分定理**（`CaeAxioms.Core.same_repr_multi_checker_nonseparable`，`CAE-L2E-0002`）：无论增加多少个互审代理、无论它们在摘要空间上达成多高的一致率，只要全部检验器共享同一个多对一有损摘要通道，它们在纤维冲突点 $(a, b)$ 上就永远无法辨识目标真伪。
+### 2. 定理与纵向推导关系
 
-在 `CaseWitnesses.lean` 中，`CaeAxioms.Witnesses.scalar_sum_obs_collapses_component_fiber` 以领域中立的二元组加总通道 `additiveObsChannel` 给出了极简见证（`CAE-L2E-0001`）：观测映射为 $f(x_1, x_2) = x_1 + x_2$，目标性质为 $T(x_1, x_2) \equiv (x_1 = 0)$。两个组分截然相反的状态 $x_{\mathrm{pos}} = (0, 1)$ 与 $x_{\mathrm{neg}} = (1, 0)$ 具有完全相同的加总像值 $0 + 1 = 1 + 0 = 1$，因此任何只比对单标量总和的验收标准都必然发生纤维坍缩。恢复可辨识性的唯一路径是超越单一有损加总，直接引入分项联合观测量、原始源码回查或独立内核重放。
+- **多检验器合取拉回封闭**（`CaeAxioms.Core.factorsThrough_indexed_forall`，`CAE-L0-0009`）：若 $\forall i \in I,\ \mathrm{FactorsThrough}(f, Q_i)$，则全称合取 $\forall i \in I,\ Q_i(x)$ 仍严格满足 `FactorsThrough f`。
+- **纤维冲突不可区分**（`CaeAxioms.Core.many_to_one_indistinguishable`，`CAE-L0-0010`）：若存在 $a, b \in X$ 使 $f(a) = f(b)$ 且 $T(a) \wedge \neg T(b)$，则不存在任何满足 `FactorsThrough f P` 的规则 $P$ 与 $T$ 等价。
+- **同源表征多检验器不可分、单射通道恢复与只读观测零回灌**（`CaeAxioms.Core.same_repr_multi_checker_nonseparable`，`CAE-L2E-0002`；`CaeAxioms.Core.injective_channel_restores_factors_through`；`CaeAxioms.Core.readonly_schedule_trajectory_invariance`、`CaeAxioms.Core.feedback_perturbation_breaks_schedule_invariance_witness`，`CAE-L2E-0011`）：组合前两条 `L0` 定理立得，共享同一有损摘要 $f$ 的任意数量检验器在冲突点 $(a, b)$ 上无法辨识 $T$；反之，当通道映射 $f$ 为单射时，`injective_channel_restores_factors_through` 零选择公理地构造给出任意目标谓词 $T$ 经由 $f$ 的因式分解。进一步对只读观测旁路 `ReadOnlyObservationChannel`，零状态写回保证任意诊断输出时刻表下的终态严格等于同等步数纯演化；反之若将诊断或重映输出写回演化状态，同等步数下不同诊断频次表必然产生轨迹分叉（$2 \neq 0$）。
 
-## 多辅助通道失配与单因子受控消融归因
+### 3. 构造性反模型与佯谬坐标分解表
 
-在复杂仿真与数据驱动验证流程中，预测输出 $p(u, a)$ 同时依赖核心上位假设 $u$ 与整组辅助通道 $\{A_i\}_{i \in I}$（网格、边界实现、预处理参数、初值配置等）。`HolisticAblationBundle` 刻画了复合有效蕴涵观测相容的整体关系：
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L0-0009` | `positive` | 索引族检验器合取拉回封闭 | `CaeAxioms.Core.factorsThrough_indexed_forall` |
+| `CAE-L0-0010` | `positive` | 商映射同像纤维不可区分 | `CaeAxioms.Core.many_to_one_indistinguishable` |
+| `CAE-L2E-0001` | `counterexample` | `target_claim`（标量加总观测纤维坍缩） | `CaeAxioms.Witnesses.scalar_sum_obs_collapses_component_fiber`：取加总通道 $f(x_1, x_2) = x_1 + x_2$、目标 $T(x_1, x_2) \equiv (x_1 = 0)$；$x_{\mathrm{pos}} = (0, 1)$ 与 $x_{\mathrm{neg}} = (1, 0)$ 同像 $f = 1$ 而目标真值相反 |
+| `CAE-L2E-0002` | `positive` | 共享有损表征多代理不可分 | `CaeAxioms.Core.same_repr_multi_checker_nonseparable` |
+
+### 4. 核验判据
+
+- 独立复核通道必须脱离原摘要映射 $f$（例如调用 `export-packet` 交付原文与正式 IR 供净室重译，或回查原始源码与多分量联合观测）；禁止以同源摘要下的多代理一致率替代独立核验。
+
+## 二、多辅助通道观测失配与单因子受控消融
+
+### 1. 形式签名与前提域
+
+- `HolisticAblationBundle`：核心上位假设 $U(u)$ 与辅助通道族 $\{A_i(a)\}_{i \in I}$ 共同蕴涵观测相容性：
 
 $$U(u) \wedge \bigl(\forall i \in I,\ A_i(a)\bigr) \Longrightarrow \mathrm{compatible}\bigl(p(u, a),\, o\bigr)$$
 
-当实测结果出现观测失配（$\neg\,\mathrm{compatible}(p(u, a), o)$）时，由 `L0` 合取逆否律仅能推出合取前提整体不成立（`CaeAxioms.Core.holistic_mismatch_negates_conjunction`），绝不能在多个辅助因子同时变动的情形下把偏差唯一归因于其中某一项。`CaeAxioms.Witnesses.confounded_two_factor_change_blocks_unique_attribution` 以双布尔因子合取预测 $\mathrm{predict}(f_1, f_2) = f_1 \wedge f_2$ 与观测目标 $\mathrm{obs} = \mathrm{true}$ 给出清晰反例（`CAE-L2E-0004`）：仅关闭因子一（`false, true`）与仅关闭因子二（`true, false`）产生完全相同的失配输出 `false`，单凭总失配完全无法区分故障来源。
+### 2. 定理与纵向推导关系
 
-相反，只要通过严格实验设计锁定核心假设成立 $U(u)$，并经独立检验确认除第 $k$ 通道外其余全部辅助通道保持有效（$\forall i \neq k,\ A_i(a)$），观测失配才由 `CaeAxioms.Core.single_factor_ablation_isolates_fault` 严格单因子归因于第 $k$ 通道失效（$\neg A_k(a)$，`CAE-L2E-0003`）。
+- **整体失配仅否定合取前提**（`CaeAxioms.Core.holistic_mismatch_negates_conjunction`）：由 $\neg\,\mathrm{compatible}(p(u, a), o)$ 仅推出 $\neg(U(u) \wedge \forall i,\, A_i(a))$。
+- **单因子受控消融隔离故障**（`CaeAxioms.Core.single_factor_ablation_isolates_fault`，`CAE-L2E-0003`）：仅当显式锁定 $U(u)$ 且经独立确认 $\forall i \neq k,\ A_i(a)$ 时，观测失配严格导出 $\neg A_k(a)$。
 
-## 标定确认分离、比较参照基线佯谬与载体勘误
+### 3. 构造性反模型与佯谬坐标分解表
 
-公平的实验确认还必须守住三条边界：
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L2E-0003` | `positive` | 锁定其余辅助通道实现唯一归因 | `CaeAxioms.Core.single_factor_ablation_isolates_fault`、`CaeAxioms.Core.holistic_mismatch_negates_conjunction` |
+| `CAE-L2E-0004` | `counterexample` | `target_claim`（双因子混杂无法唯一归因） | `CaeAxioms.Witnesses.confounded_two_factor_change_blocks_unique_attribution`：合取预测 $\mathrm{predict}(f_1, f_2) = f_1 \wedge f_2$、目标 `true`；状态 $(\mathrm{false}, \mathrm{true})$ 与 $(\mathrm{true}, \mathrm{false})$ 输出相同失配 `false`，无法区分故障因子 |
 
-1. **标定集与确认集严格不相交**：`CalibrationValidationSeparation` 要求非空标定集与非空确认集满足 `Disjoint`，使任何落入独立确认集的样本必然不在标定集内（`CaeAxioms.Core.validation_sample_not_in_calibration`），并与 `L0` 超域外推反例 `CaeAxioms.Core.forall_domain_overreach_counterexample` 联动，阻断归一化统计泄漏与受限标定工况的域外过度推广（`CAE-L2E-0005`）。
-2. **显式锁定比较参照基线以消解代理方法表观佯谬**：同一代理求解方法在论文评审中常同时遭遇两条看似矛盾的评价——“精度优于强形式残差代理”与“误差永远无法低于同网格精确变分求解器”（`CAE-L2E-0006`）。联合 `L1` 正交补误差下界（`CaeAxioms.Core.subspace_approx_not_below_best_bound`、`CaeAxioms.Witnesses.span_sampling_trapped_in_subspace_orthogonal_complement`）与 `L2E` 强基线达标覆盖准则（`CaeAxioms.Core.symmetric_baseline_preserves_qualification`），沿消解轴 `baseline_reference` 拆开即可看清：前者相对弱对照成立，后者相对离散空间精确极小元成立，两者锁定不同基线参照系，毫无逻辑冲突。
-3. **表格分母与量纲混写归入载体勘误**：评测汇总表中出现样本分母不一致或有量纲与无量纲记号混写时，须依据 `CaeAxioms.Core.carrier_erratum_not_refutes_target` 先作为 `carrier_erratum` 完成换算勘误，再在统一量纲与统计基准下重新评估算法优劣（`CAE-L2E-0009`）。
+### 4. 核验判据
 
-## 强基线覆盖与多查询全周期摊销核算
+- 同时改动两个及以上配置、网格或算法参数时，观测偏差仅可记为合取失配，禁止直接归因于其中单一因子。
 
-计算效率声明中最常见的偏差，是将新方法与未经预条件或稠密求逆的弱基线对比，或在统计总耗时时遗漏样本生成、离线训练、失败试探与独立验证等非负前期开销（`CAE-L2E-0007`，并叠加 `CaeAxioms.Core.unbridged_decrease_not_error_bound` 阻断仅凭损失下降宣称误差达标）。
+## 三、标定确认分离、比较参照基线与表格载体勘误
 
-`CaeAxioms.Witnesses.weak_baseline_inflates_apparent_speedup_and_breakeven` 用整式参数清晰展示了弱基线虚增与有限查询规模未达摊销平衡的耦合效应：设离线制备开销为 $100$、新方法单次在线查询开销为 $1$、弱基线单次开销为 $12$、高效强基线单次开销为 $2$。在小批量查询规模 $N_{\mathrm{small}} = 10$ 下：
-- 相对弱基线，总开销 $100 + 10 \times 1 = 110 \le 120 = 10 \times 12$，看似已经实现加速；
-- 相对高效强基线，强基线总开销仅为 $10 \times 2 = 20 < 110$，新方法远未收回离线成本；直至查询规模达到 $N_{\mathrm{large}} = 100$，才有 $100 + 100 \times 1 = 200 \le 200 = 100 \times 2$ 实现摊销平衡。
+### 1. 形式签名与前提域
 
-正面充分判据由 `AmortizedLifecycleCostSpec` 给出（`CAE-L2E-0008`）：在全部查询任务列表均落入强基线达标集合（`queries_in_base`）且离线制备成本列表每一分项与单次在线开销均非负的前提下，只要全周期总开销（离线列表总和加上批量在线查询总和）不超过强基线批量总开销，`CaeAxioms.Core.amortized_lifecycle_cost_bounds` 与 $N$ 次查询摊销定理 `CaeAxioms.Core.amortized_n_query_cost_bounds` 借助 `L1` 有限非负求和支配律严格导出：全部查询均在新方法下达标，且离线总开销、离线列表中的每一项子开销以及批量在线总开销均分别受强基线总开销控制。
+- `CalibrationValidationSeparation`：非空标定集 $D_{\mathrm{cal}}$ 与非空确认集 $D_{\mathrm{val}}$ 满足 `Disjoint`。
+- `SymmetricBaselineSpec`：候选方法达标集合覆盖强基线达标集合。
+
+### 2. 定理与纵向推导关系
+
+- **独立确认样本严格不入标定集**（`CaeAxioms.Core.validation_sample_not_in_calibration`，`CAE-L2E-0005`）：$x \in D_{\mathrm{val}} \Longrightarrow x \notin D_{\mathrm{cal}}$；叠加 `L0` `CaeAxioms.Core.forall_domain_overreach_counterexample` 阻断域外无证据推广。
+- **对称强基线达标覆盖保持**（`CaeAxioms.Core.symmetric_baseline_preserves_qualification`）：强基线达标工况全部归入候选方法达标集。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L2E-0005` | `positive` | 标定集与确认集严格不相交 | `CaeAxioms.Core.validation_sample_not_in_calibration`、`CaeAxioms.Core.forall_domain_overreach_counterexample` |
+| `CAE-L2E-0006` | `paradox` | `baseline_reference`（比较参照基线切换） | 联合 `L1` `CaeAxioms.Core.subspace_approx_not_below_best_bound`、`CaeAxioms.Witnesses.span_sampling_trapped_in_subspace_orthogonal_complement` 与 `CaeAxioms.Core.symmetric_baseline_preserves_qualification`：优于弱代理对照与不可低于同网格精确变分极小元对应不同基线参照，无逻辑冲突 |
+| `CAE-L2E-0009` | `carrier_erratum` | 表格分母与量纲记号混写 | 依据 `CaeAxioms.Core.carrier_erratum_not_refutes_target` 先执行量纲与统计分母勘误，再独立评判算法优劣 |
+
+### 4. 核验判据
+
+- 归一化统计量、超参数与网格调优必须完全限定在 $D_{\mathrm{cal}}$ 内；任何精度排名必须显式列出对照基线的离散空间与求解精度。
+
+## 四、强基线覆盖与多查询全周期摊销成本核算
+
+### 1. 形式签名与前提域
+
+- `AmortizedLifecycleCostSpec`：查询任务列表全部落入强基线达标集合（`queries_in_base`），离线制备开销列表各项非负（$0 \le c_{\mathrm{off},i}$），单次在线开销非负（$0 \le c_{\mathrm{on}}$），批量总成本满足：
+
+$$\sum_{i} c_{\mathrm{off},i} + N \cdot c_{\mathrm{on}} \le C_{\mathrm{base}}(N)$$
+
+### 2. 定理与纵向推导关系
+
+- **全周期、$N$ 次查询摊销界与终端只读无泄漏综合达标**（`CaeAxioms.Core.amortized_lifecycle_cost_bounds`、`CaeAxioms.Core.amortized_n_query_cost_bounds`，`CAE-L2E-0008`；`CaeAxioms.Core.leakage_free_amortized_qualification`，`CAE-L2E-0010`；`CaeAxioms.Core.readonly_heldout_amortized_qualification`，`CAE-L2E-0011`）：借助 `L1` 有限非负列表求和支配律，当总成本受强基线批量总开销控制时，离线总开销、离线列表每一分项以及批量在线总开销均分别不超过 $C_{\mathrm{base}}(N)$，且全部查询在候选方法下达标；在 `L2E.4` 联立标定确认严格分离并要求查询全部落入留出确认集 $D_{\mathrm{val}}$ 且观测旁路保持只读零回灌后，同步确立轨迹无污染、零标定泄漏与全周期摊销达标综合判据。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L2E-0007` | `counterexample` | `target_claim`（弱基线虚增加速比与未达平衡规模） | `CaeAxioms.Witnesses.weak_baseline_inflates_apparent_speedup_and_breakeven`：设离线成本 $100$、单次在线成本 $1$、弱基线单次成本 $12$、强基线单次成本 $2$；在 $N_{\mathrm{small}} = 10$ 时 $100 + 10 = 110 \le 120$（相对弱基线似已加速），但强基线仅需 $20 < 110$，直至 $N_{\mathrm{large}} = 100$ 才实现 $200 \le 200$ 摊销平衡；另叠加 `CaeAxioms.Core.unbridged_decrease_not_error_bound` 阻断以损失下降宣称误差达标 |
+| `CAE-L2E-0008` | `positive` | 强基线覆盖与非负全周期分项控制 | `CaeAxioms.Core.amortized_lifecycle_cost_bounds`、`CaeAxioms.Core.amortized_n_query_cost_bounds` |
+| `CAE-L2E-0010` | `positive` | 无泄漏留出确认与强基线全周期摊销综合达标 | `CaeAxioms.Core.leakage_free_amortized_qualification`：联立 `CalibrationValidationSeparation` 与 `AmortizedLifecycleCostSpec` 一次证得零标定泄漏、强基线覆盖及离线与在线总成本受控（词条 `h_3307b2d82628`） |
+| `CAE-L2E-0011` | `positive` | 只读零回灌轨迹不变与反馈写回分叉对比 | `CaeAxioms.Core.readonly_schedule_trajectory_invariance`、`CaeAxioms.Core.feedback_perturbation_breaks_schedule_invariance_witness` 与 `CaeAxioms.Core.readonly_heldout_amortized_qualification`（词条 `h_8065ca426096`） |
+
+### 4. 核验判据
+
+- 效率对比须同时满足三项硬条件：（1）对照基线为同精度等级的强基线；（2）样本生成、训练、试探与验证等非负离线分项全额计入列表；（3）显式报告实际查询次数 $N$ 与摊销平衡阈值 $N^*$。

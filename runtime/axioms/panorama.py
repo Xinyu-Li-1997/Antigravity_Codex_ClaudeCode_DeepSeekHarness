@@ -1752,15 +1752,14 @@ def render_panorama_svg(
     kernel_lines = [
         _t(
             f"三模块定理: 核心 {s['core_theorem_count']} + 导出 {s['generated_theorem_count']} + "
-            f"见证 {s['witness_theorem_count']} = {s['total_theorem_count']}",
+            f"见证 {s['witness_theorem_count']} = {s['total_theorem_count']} ｜ Nonempty {s['total_structure_count']}/{s['total_structure_count']}",
             564,
-            12,
+            11.5,
         ),
         _t(
-            f"结构体 Nonempty: {s['total_structure_count']}/{s['total_structure_count']} ｜ "
-            f"零死字段 · 零冗余前提 · 封闭切分 {s['segmented_def_count']}",
+            "相继式演算核: check-ir (α全等/前提赤字/有限反模型) · export-packet",
             564,
-            12,
+            11.5,
         ),
         _t(
             "允许公理: " + ", ".join(s["allowed_lean_axioms"]) + " ｜ 自定义公理 = 0",
@@ -1887,7 +1886,7 @@ def render_panorama_svg(
 <path d="M 764 303 L 778 303 L 778 249 L 790 249" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
 
 <rect x="24" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="408" class="h2">{_t("Lean 4.36.0 KernelAudit 内核重放校验", 564, 14)}</text>
+<text x="42" y="408" class="h2">{_t("Lean 4.36.0 内核重放与带类型相继式演算核", 564, 14)}</text>
 {_render_lines(42, 434, 24, kernel_lines)}
 
 <rect x="612" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>

@@ -17,82 +17,7 @@ universe u v w
 namespace CaeAxioms.Core
 
 -- =====================================================================
--- 内部算术辅助定理（仅用于有限可满足性见证与无穷指标反例，不对上位层泄漏）
--- =====================================================================
-
-private theorem nat_succ_not_le_self : ∀ (n : Nat), ¬ (Nat.succ n ≤ n)
-  | 0, h => Nat.not_lt_zero 0 h
-  | Nat.succ k, h => nat_succ_not_le_self k (Nat.le_of_succ_le_succ h)
-
-private theorem int_lt_not_le (a : Int) (b : Int) (h : a < b) : ¬ (b ≤ a) :=
-  fun hba => Int.lt_irrefl a (Int.lt_of_lt_of_le h hba)
-
-private theorem int_le_antisymm_aux (a : Int) (b : Int) (h1 : a ≤ b) (h2 : b ≤ a) : a = b :=
-  Int.le_antisymm h1 h2
-
-private theorem int_add_le_add_left_aux (a : Int) (b : Int) (c : Int) (h : a ≤ b) :
-    c + a ≤ c + b :=
-  Int.add_le_add_left h c
-
-private theorem int_add_le_add_right_aux (a : Int) (b : Int) (c : Int) (h : a ≤ b) :
-    a + c ≤ b + c :=
-  Int.add_le_add_right h c
-
-private theorem int_mul_zero_left_aux (x : Int) : (0 : Int) * x = 0 :=
-  Int.zero_mul x
-
-private theorem int_no_zero_divisors_aux (x : Int) (y : Int) (h : x * y = 0) :
-    x = 0 ∨ y = 0 :=
-  Int.mul_eq_zero.mp h
-
-private theorem int_prod_add_zero (v : Int × Int) :
-    (v.1 + 0, v.2 + 0) = v :=
-  match v with
-  | (v1, v2) =>
-    Eq.trans
-      (congrArg (fun a => (a, v2 + 0)) (Int.add_zero v1))
-      (congrArg (fun b => (v1, b)) (Int.add_zero v2))
-
-private theorem int_prod_proj_add (u : Int × Int) (w : Int × Int) :
-    (u.1 + w.1, (0 : Int)) = (u.1 + w.1, (0 : Int) + (0 : Int)) :=
-  congrArg (fun b => (u.1 + w.1, b)) (Eq.symm (Int.add_zero 0))
-
-private theorem int_prod_proj_smul (c : Int) (v : Int × Int) :
-    (c * v.1, (0 : Int)) = (c * v.1, c * (0 : Int)) :=
-  congrArg (fun b => (c * v.1, b)) (Eq.symm (Int.mul_zero c))
-
-private theorem int_eos_exists_witness (x : Int) (_ : (0 : Int) < x) :
-    ∃ (y : Int), y = x :=
-  ⟨x, rfl⟩
-
-private theorem int_eos_unique_witness
-    (x : Int) (y1 : Int) (y2 : Int) (_ : (0 : Int) < x) (h1 : y1 = x) (h2 : y2 = x) :
-    y1 = y2 :=
-  Eq.trans h1 (Eq.symm h2)
-
-private theorem int_one_nonneg (x : Int) (_ : (0 : Int) < x) : (0 : Int) ≤ 1 := by
-  decide
-
-private theorem int_mul_one_le_mono (a : Int) (b : Int) (h : a ≤ b) : a ≤ b :=
-  h
-
-private theorem int_nonneg_sq (x : Int) : (0 : Int) ≤ x * x :=
-  match Int.le_total 0 x with
-  | Or.inl hPos => Int.mul_nonneg hPos hPos
-  | Or.inr hNeg =>
-    let hNegPos : (0 : Int) ≤ -x := Int.neg_nonneg_of_nonpos hNeg
-    Eq.mp (congrArg (fun t => (0 : Int) ≤ t) (Int.neg_mul_neg x x))
-      (Int.mul_nonneg hNegPos hNegPos)
-
-private theorem int_sub_self (x : Int) : x + -x = 0 :=
-  Int.add_right_neg x
-
-private theorem int_abs_le_refl (x : Int) : (0 : Int) ≤ (x + -x) * (x + -x) := by
-  rw [Int.add_right_neg]
-  decide
-
--- =====================================================================
--- L0：形式逻辑、集合映射、商映射拉回与条件目标角色（零算术载体）
+-- L0：形式逻辑、集合映射、商映射拉回与条件目标角色（L0.1 -> L0.2 -> L0.3，零算术载体）
 -- =====================================================================
 
 /-- L0：模型类上的理论。 -/
@@ -287,6 +212,18 @@ theorem subordinate_failure_not_refutes_upper_witness :
     ⟨⟨false, rfl⟩,
      ⟨fun ⟨_, hU, hS⟩ => (by decide : true ≠ false) (Eq.trans (Eq.symm hU) hS),
       fun hUnsat => hUnsat ⟨true, rfl⟩⟩⟩⟩⟩
+
+/-- L0 有限反例：由母理论附加下位假设推出派生结论后，仅凭母理论与派生结论成立不蕴涵该下位假设成立（阻断以约化派生方程残差归零循环反证约化前提；类型签名全多态零具体载体）。 -/
+theorem subordinate_consequence_not_establishes_hypothesis_witness :
+    ∃ (M : Type) (U : M → Prop) (H : M → Prop) (E : M → Prop),
+      Entails M (WithProp M U H) E ∧
+      Satisfiable M (WithProp M U (fun m => E m ∧ ¬ H m)) :=
+  ⟨Bool,
+   fun b => b = true ∨ b = false,
+   fun b => b = true,
+   fun b => b = true ∨ b = false,
+   ⟨fun _ h => h.1,
+    ⟨false, ⟨Or.inr rfl, ⟨Or.inr rfl, by decide⟩⟩⟩⟩⟩
 
 /-- L0 定义：谓词经由商映射原像拉回分解。 -/
 abbrev FactorsThrough (X : Type u) (R : Type v) (proj : X → R) (pred : X → Prop) : Prop :=
@@ -483,11 +420,81 @@ theorem carrier_erratum_not_refutes_target
      | ⟨m, hErr, hT⟩ => hNeg m hErr hT⟩
 
 -- =====================================================================
--- L1：多态代数、子空间、凸性、测度跳跃、离散逼近、流形与近似算术载体
+-- L1：计算数学与离散算子层（L1.1–L1.2 纯代数与算术零几何早绑 -> L1.3 无物理区域配对与流形回缩 -> L1.4 度量逆稳定与一致收敛）
 -- =====================================================================
 
-/-- L1 抽象空间区域载体：仅表示一般点集子域，不预设正体积等物理建模假设。 -/
-abbrev AbstractRegion (Pt : Type u) : Type u := Pt → Prop
+-- 内部算术辅助定理（严格置于 L0 之后，仅用于 L1 及以下有限可满足性见证与无穷指标反例）
+
+private theorem nat_succ_not_le_self : ∀ (n : Nat), ¬ (Nat.succ n ≤ n)
+  | 0, h => Nat.not_lt_zero 0 h
+  | Nat.succ k, h => nat_succ_not_le_self k (Nat.le_of_succ_le_succ h)
+
+private theorem int_lt_not_le (a : Int) (b : Int) (h : a < b) : ¬ (b ≤ a) :=
+  fun hba => Int.lt_irrefl a (Int.lt_of_lt_of_le h hba)
+
+private theorem int_le_antisymm_aux (a : Int) (b : Int) (h1 : a ≤ b) (h2 : b ≤ a) : a = b :=
+  Int.le_antisymm h1 h2
+
+private theorem int_add_le_add_left_aux (a : Int) (b : Int) (c : Int) (h : a ≤ b) :
+    c + a ≤ c + b :=
+  Int.add_le_add_left h c
+
+private theorem int_add_le_add_right_aux (a : Int) (b : Int) (c : Int) (h : a ≤ b) :
+    a + c ≤ b + c :=
+  Int.add_le_add_right h c
+
+private theorem int_mul_zero_left_aux (x : Int) : (0 : Int) * x = 0 :=
+  Int.zero_mul x
+
+private theorem int_no_zero_divisors_aux (x : Int) (y : Int) (h : x * y = 0) :
+    x = 0 ∨ y = 0 :=
+  Int.mul_eq_zero.mp h
+
+private theorem int_prod_add_zero (v : Int × Int) :
+    (v.1 + 0, v.2 + 0) = v :=
+  match v with
+  | (v1, v2) =>
+    Eq.trans
+      (congrArg (fun a => (a, v2 + 0)) (Int.add_zero v1))
+      (congrArg (fun b => (v1, b)) (Int.add_zero v2))
+
+private theorem int_prod_proj_add (u : Int × Int) (w : Int × Int) :
+    (u.1 + w.1, (0 : Int)) = (u.1 + w.1, (0 : Int) + (0 : Int)) :=
+  congrArg (fun b => (u.1 + w.1, b)) (Eq.symm (Int.add_zero 0))
+
+private theorem int_prod_proj_smul (c : Int) (v : Int × Int) :
+    (c * v.1, (0 : Int)) = (c * v.1, c * (0 : Int)) :=
+  congrArg (fun b => (c * v.1, b)) (Eq.symm (Int.mul_zero c))
+
+private theorem int_eos_exists_witness (x : Int) (_ : (0 : Int) < x) :
+    ∃ (y : Int), y = x :=
+  ⟨x, rfl⟩
+
+private theorem int_eos_unique_witness
+    (x : Int) (y1 : Int) (y2 : Int) (_ : (0 : Int) < x) (h1 : y1 = x) (h2 : y2 = x) :
+    y1 = y2 :=
+  Eq.trans h1 (Eq.symm h2)
+
+private theorem int_one_nonneg (x : Int) (_ : (0 : Int) < x) : (0 : Int) ≤ 1 := by
+  decide
+
+private theorem int_mul_one_le_mono (a : Int) (b : Int) (h : a ≤ b) : a ≤ b :=
+  h
+
+private theorem int_nonneg_sq (x : Int) : (0 : Int) ≤ x * x :=
+  match Int.le_total 0 x with
+  | Or.inl hPos => Int.mul_nonneg hPos hPos
+  | Or.inr hNeg =>
+    let hNegPos : (0 : Int) ≤ -x := Int.neg_nonneg_of_nonpos hNeg
+    Eq.mp (congrArg (fun t => (0 : Int) ≤ t) (Int.neg_mul_neg x x))
+      (Int.mul_nonneg hNegPos hNegPos)
+
+private theorem int_sub_self (x : Int) : x + -x = 0 :=
+  Int.add_right_neg x
+
+private theorem int_abs_le_refl (x : Int) : (0 : Int) ≤ (x + -x) * (x + -x) := by
+  rw [Int.add_right_neg]
+  decide
 
 /-- L1 多态载体：带零元、反对称偏序与单调加法的有序值域。 -/
 structure OrderedValueDomain (V : Type u) where
@@ -531,14 +538,6 @@ abbrev intOrderedValueDomain : OrderedValueDomain Int := {
 /-- L1 非空见证：OrderedValueDomain 结构存在整数有序值域实例。 -/
 theorem orderedValueDomain_nonempty : Nonempty (OrderedValueDomain Int) :=
   ⟨intOrderedValueDomain⟩
-
-/-- L1 多态度量公理。 -/
-abbrev IsMetric
-    (α : Type u) (V : Type v) (O : OrderedValueDomain V) (d : α → α → V) : Prop :=
-  (∀ (x : α) (y : α), O.le O.zero (d x y)) ∧
-  (∀ (x : α) (y : α), d x y = O.zero ↔ x = y) ∧
-  (∀ (x : α) (y : α), d x y = d y x) ∧
-  (∀ (x : α) (y : α) (z : α), O.le (d x z) (O.add (d x y) (d y z)))
 
 /-- L1 多态载体：可交换可消去加法群。 -/
 structure AdditiveCancelGroup (G : Type u) where
@@ -709,7 +708,8 @@ private theorem ring_right_distrib
       (Eq.trans (congrArg (fun t => D.add t (D.mul c b)) (D.mul_comm c a))
         (congrArg (fun t => D.add (D.mul a c) t) (D.mul_comm c b))))
 
-private def domainToGroup (R : Type u) (D : IntegralDomain R) : AdditiveCancelGroup R := {
+/-- L1 遗忘态射：交换整环规范投影至其底层可消去交换加法群。 -/
+def integralDomainToGroup (R : Type u) (D : IntegralDomain R) : AdditiveCancelGroup R := {
   zero := D.zero
   add := D.add
   neg := D.neg
@@ -719,6 +719,35 @@ private def domainToGroup (R : Type u) (D : IntegralDomain R) : AdditiveCancelGr
   zero_add := D.zero_add
   add_neg := D.add_neg
 }
+
+/-- L1 多态载体：统一交换整环与有序值域零元及加法的有序整环结构。 -/
+structure OrderedIntegralDomain (R : Type u) where
+  domain : IntegralDomain R
+  ord : OrderedValueDomain R
+  zero_eq : ord.zero = domain.zero
+  add_eq : ∀ (a : R) (b : R), ord.add a b = domain.add a b
+
+/-- L1 具体载体实例：整数有序整环（仅用于非空可满足性见证）。 -/
+abbrev intOrderedIntegralDomain : OrderedIntegralDomain Int := {
+  domain := intIntegralDomain
+  ord := intOrderedValueDomain
+  zero_eq := rfl
+  add_eq := fun _ _ => rfl
+}
+
+/-- L1 非空见证：OrderedIntegralDomain 结构存在整数有序整环实例。 -/
+theorem orderedIntegralDomain_nonempty : Nonempty (OrderedIntegralDomain Int) :=
+  ⟨intOrderedIntegralDomain⟩
+
+/-- L1 纯代数定理：有序整环中严格大于零元的元素在整环意义下非零。 -/
+theorem ordered_integral_domain_pos_ne_zero
+    (R : Type u) (OD : OrderedIntegralDomain R) (x : R)
+    (hPos : OD.ord.lt OD.ord.zero x) :
+    x ≠ OD.domain.zero :=
+  fun hZero =>
+    OD.ord.lt_not_le OD.ord.zero OD.ord.zero
+      (Eq.mp (congrArg (fun t => OD.ord.lt OD.ord.zero t) (Eq.trans hZero (Eq.symm OD.zero_eq))) hPos)
+      (OD.ord.le_refl OD.ord.zero)
 
 /-- L1 纯代数计算：有序值域上的有限列表求和。 -/
 def sumList (V : Type u) (O : OrderedValueDomain V) : List V → V
@@ -819,11 +848,7 @@ theorem repeatAdd_nonneg
       (Eq.mp (congrArg (fun t => O.le O.zero t) (Eq.symm (O.add_zero x))) hx)
       (O.add_le_add_left O.zero (repeatAdd V O k x) x hRest)
 
-/-- L1 纯数学条件：给定抽象点集区域与算子，场映射在区域内逐点落入零核。 -/
-abbrev ZeroOnRegion
-    (Pt : Type u) (Val : Type v) (V : Type w) (O : OrderedValueDomain V)
-    (inRegion : AbstractRegion Pt) (op : (Pt → Val) → Pt → V) (field : Pt → Val) : Prop :=
-  ∀ (x : Pt), inRegion x → op field x = O.zero
+-- L1.2：纯代数线性子空间、幂等投影直和、残差正交、连通凸组合、非交换算子分裂与近似非结合算术代数（零点集区域与零度量早绑）
 
 /-- L1 多态结构：线性空间与线性子空间。 -/
 structure LinearSubspaceSpec (S : Type v) (V : Type u) where
@@ -892,6 +917,69 @@ theorem idempotent_proj_fixes_image_with_kernel_perturbation
       (Eq.trans
         (congrArg (fun z => P.add (P.proj u) z) hw)
         (P.add_zero (P.proj u))))
+
+/-- L1 定理：保零的幂等线性投影的不动点像集规范构成线性子空间。 -/
+theorem idempotent_proj_induces_linear_subspace
+    (S : Type v) (V : Type u) (P : IdempotentLinearProj S V)
+    (hZero : P.proj P.zero = P.zero) :
+    ∃ (L : LinearSubspaceSpec S V), ∀ (v : V), L.inSub v ↔ P.proj v = v :=
+  ⟨{
+    zero := P.zero
+    add := P.add
+    smul := P.smul
+    inSub := fun v => P.proj v = v
+    zero_mem := hZero
+    add_mem := fun u w hu hw =>
+      Eq.trans (P.proj_add u w)
+        (Eq.trans (congrArg (fun t => P.add t (P.proj w)) hu)
+          (congrArg (fun t => P.add u t) hw))
+    smul_mem := fun c u hu =>
+      Eq.trans (P.proj_smul c u) (congrArg (fun t => P.smul c t) hu)
+  }, fun _ => ⟨fun h => h, fun h => h⟩⟩
+
+private theorem group_add_proj_zero
+    (G : Type u) (A : AdditiveCancelGroup G) (proj : G → G)
+    (hAdd : ∀ (u : G) (w : G), proj (A.add u w) = A.add (proj u) (proj w)) :
+    proj A.zero = A.zero :=
+  let hDup : proj A.zero = A.add (proj A.zero) (proj A.zero) :=
+    Eq.trans (congrArg proj (Eq.symm (A.add_zero A.zero))) (hAdd A.zero A.zero)
+  Eq.trans
+    (Eq.symm (A.add_zero (proj A.zero)))
+    (Eq.trans
+      (congrArg (fun t => A.add (proj A.zero) t) (Eq.symm (A.add_neg (proj A.zero))))
+      (Eq.trans
+        (Eq.symm (A.add_assoc (proj A.zero) (proj A.zero) (A.neg (proj A.zero))))
+        (Eq.trans
+          (congrArg (fun t => A.add t (A.neg (proj A.zero))) (Eq.symm hDup))
+          (A.add_neg (proj A.zero)))))
+
+private theorem group_add_proj_neg
+    (G : Type u) (A : AdditiveCancelGroup G) (proj : G → G)
+    (hAdd : ∀ (u : G) (w : G), proj (A.add u w) = A.add (proj u) (proj w))
+    (x : G) :
+    proj (A.neg x) = A.neg (proj x) :=
+  group_neg_unique G A (proj x) (proj (A.neg x))
+    (Eq.trans (Eq.symm (hAdd x (A.neg x)))
+      (Eq.trans (congrArg proj (A.add_neg x)) (group_add_proj_zero G A proj hAdd)))
+
+/-- L1 定理：交换加法群上任意可加幂等投影将每个状态直和分解为像分量与核分量，且像空间与核空间仅交于零元。 -/
+theorem idempotent_proj_group_direct_sum
+    (G : Type u) (A : AdditiveCancelGroup G) (proj : G → G)
+    (hIdem : ∀ (v : G), proj (proj v) = proj v)
+    (hAdd : ∀ (u : G) (w : G), proj (A.add u w) = A.add (proj u) (proj w))
+    (u : G) :
+    A.add (proj u) (A.add u (A.neg (proj u))) = u ∧
+    proj (A.add u (A.neg (proj u))) = A.zero ∧
+    (∀ (z : G), proj z = z → proj z = A.zero → z = A.zero) :=
+  ⟨Eq.trans (A.add_comm (proj u) (A.add u (A.neg (proj u))))
+     (Eq.trans (A.add_assoc u (A.neg (proj u)) (proj u))
+       (Eq.trans (congrArg (fun t => A.add u t) (group_neg_add_self G A (proj u)))
+         (A.add_zero u))),
+   ⟨Eq.trans (hAdd u (A.neg (proj u)))
+      (Eq.trans (congrArg (fun t => A.add (proj u) t) (group_add_proj_neg G A proj hAdd (proj u)))
+        (Eq.trans (congrArg (fun t => A.add (proj u) (A.neg t)) (hIdem u))
+          (A.add_neg (proj u)))),
+    fun z hFix hKer => Eq.trans (Eq.symm hFix) hKer⟩⟩
 
 /-- L1 多态母结构：检验子空间上的加性残差配对与正交核骨架。 -/
 structure SubspaceResidualPairing (V : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
@@ -991,6 +1079,185 @@ theorem connected_convex_jensen_bound
     (hx : C.inDom x) (hy : C.inDom y) :
     C.inDom (C.mix x y) ∧ O.le (C.phi (C.mix x y)) (C.avgPhi x y) :=
   ⟨C.dom_convex x y hx hy, C.jensen x y hx hy⟩
+
+/-- L1 定理：连通凸域上的二元凸组合可迭代推广至四点二阶组合，同时保持入域并受二阶加权均值控制。 -/
+theorem connected_convex_four_point_jensen
+    (X : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (C : ConnectedConvexSpec X V O)
+    (x1 : X) (x2 : X) (x3 : X) (x4 : X)
+    (h1 : C.inDom x1) (h2 : C.inDom x2) (h3 : C.inDom x3) (h4 : C.inDom x4) :
+    C.inDom (C.mix (C.mix x1 x2) (C.mix x3 x4)) ∧
+    O.le (C.phi (C.mix (C.mix x1 x2) (C.mix x3 x4))) (C.avgPhi (C.mix x1 x2) (C.mix x3 x4)) :=
+  connected_convex_jensen_bound X V O C (C.mix x1 x2) (C.mix x3 x4)
+    (C.dom_convex x1 x2 h1 h2) (C.dom_convex x3 x4 h3 h4)
+
+/-- L1 多态结构：有限维逼近子空间的最佳逼近误差下界。 -/
+structure SubspaceApproxLowerBoundSpec (X : Type u) (V : Type v) (O : OrderedValueDomain V) where
+  inSub : X → Prop
+  distToTarget : X → V
+  bestErr : V
+  lower_bound : ∀ (u : X), inSub u → O.le bestErr (distToTarget u)
+
+/-- L1 非空见证：SubspaceApproxLowerBoundSpec 结构存在有限可满足实例。 -/
+theorem subspaceApproxLowerBoundSpec_nonempty :
+    Nonempty (SubspaceApproxLowerBoundSpec Int Int intOrderedValueDomain) :=
+  ⟨{
+    inSub := fun _ => (0 : Int) = 0
+    distToTarget := fun x => x * x
+    bestErr := 0
+    lower_bound := fun x _ => int_nonneg_sq x
+  }⟩
+
+/-- L1 定理：任何落入逼近子空间内的解，其相对目标之距均不可能严格小于该子空间最佳逼近下界。 -/
+theorem subspace_approx_not_below_best_bound
+    (X : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (B : SubspaceApproxLowerBoundSpec X V O) (u : X) (hIn : B.inSub u) :
+    ¬ O.lt (B.distToTarget u) B.bestErr :=
+  fun hLt => O.lt_not_le (B.distToTarget u) B.bestErr hLt (B.lower_bound u hIn)
+
+/-- L1 定理：当总误差可分解为非负子空间切向分量与非负正交补下界之和时，构造性导出子空间最佳逼近误差下界结构。 -/
+theorem orthog_decomp_induces_approx_lower_bound
+    (X : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (inSub : X → Prop) (distToTarget : X → V)
+    (tangentialErr : X → V) (orthogFloor : V)
+    (hFloorNonneg : O.le O.zero orthogFloor)
+    (hTanNonneg : ∀ (u : X), inSub u → O.le O.zero (tangentialErr u))
+    (hDecomp : ∀ (u : X), inSub u → O.le (O.add (tangentialErr u) orthogFloor) (distToTarget u))
+    (u : X) (hIn : inSub u) :
+    ∃ (B : SubspaceApproxLowerBoundSpec X V O),
+      B.bestErr = orthogFloor ∧ ¬ O.lt (distToTarget u) B.bestErr :=
+  let B : SubspaceApproxLowerBoundSpec X V O := {
+    inSub := inSub
+    distToTarget := distToTarget
+    bestErr := orthogFloor
+    lower_bound := fun x hx =>
+      (nonneg_sum_dominates_parts V O (tangentialErr x) orthogFloor (distToTarget x)
+        (hTanNonneg x hx) hFloorNonneg (hDecomp x hx)).2
+  }
+  ⟨B, ⟨rfl, subspace_approx_not_below_best_bound X V O B u hIn⟩⟩
+
+/-- L1 多态母结构：两算子复合次序非交换性与群值交换子偏差骨架。 -/
+structure OperatorCommutatorSpec (X : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
+  opA : X → X
+  opB : X → X
+  stateDiff : X → X → G
+  commutator : X → G
+  comm_def : ∀ (u : X), commutator u = stateDiff (opB (opA u)) (opA (opB u))
+  diff_zero_iff : ∀ (x : X) (y : X), stateDiff x y = A.zero ↔ x = y
+
+/-- L1 非空见证：OperatorCommutatorSpec 结构存在非交换线性算子实例。 -/
+theorem operatorCommutatorSpec_nonempty :
+    Nonempty (OperatorCommutatorSpec Int Int intAdditiveCancelGroup) :=
+  ⟨{
+    opA := fun x => x + 1
+    opB := fun x => x + x
+    stateDiff := fun x y => x + -y
+    commutator := fun u => (u + 1 + (u + 1)) + -((u + u) + 1)
+    comm_def := fun _ => rfl
+    diff_zero_iff := fun x y =>
+      ⟨fun h => by dsimp [intAdditiveCancelGroup] at h; omega,
+       fun h => by subst h; exact Int.add_right_neg x⟩
+  }⟩
+
+/-- L1 母定理：当两算子在状态 u 处的复合交换子非零时，复合次序 B ∘ A 与 A ∘ B 在该点严格不等。 -/
+theorem nonzero_commutator_breaks_operator_exchange
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (C : OperatorCommutatorSpec X G A) (u : X)
+    (hComm : C.commutator u ≠ A.zero) :
+    C.opB (C.opA u) ≠ C.opA (C.opB u) :=
+  fun hEq =>
+    hComm (Eq.trans (C.comm_def u) ((C.diff_zero_iff (C.opB (C.opA u)) (C.opA (C.opB u))).mpr hEq))
+
+/-- L1 多态结构：算子步后分裂引起不动点偏移与步长耦合骨架（派生自算子复合交换子母结构）。 -/
+structure PostStepSplittingSpec (X : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
+  comm : OperatorCommutatorSpec X G A
+  uStar : X
+  step_fixed : comm.opA uStar = uStar
+
+/-- L1 非空见证：PostStepSplittingSpec 结构存在有限可满足实例。 -/
+theorem postStepSplittingSpec_nonempty :
+    Nonempty (PostStepSplittingSpec Int Int intAdditiveCancelGroup) :=
+  ⟨{
+    comm := {
+      opA := fun x => x
+      opB := fun x => x
+      stateDiff := fun x y => x + -y
+      commutator := fun u => u + -u
+      comm_def := fun _ => rfl
+      diff_zero_iff := fun x y =>
+      ⟨fun h => by dsimp [intAdditiveCancelGroup] at h; omega,
+       fun h => by subst h; exact Int.add_right_neg x⟩
+    }
+    uStar := 0
+    step_fixed := rfl
+  }⟩
+
+/-- L1 定理：若步后分裂算子 B 在原步进算子 A 的不动点处具有非零偏移，则原不动点被移出复合分裂算子 B ∘ A 的不动点集。 -/
+theorem post_step_splitting_ejects_fixed_point
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (S : PostStepSplittingSpec X G A)
+    (hNonZero : S.comm.stateDiff (S.comm.opB S.uStar) S.uStar ≠ A.zero) :
+    S.comm.opB (S.comm.opA S.uStar) ≠ S.uStar :=
+  fun hFix =>
+    let hFilt : S.comm.opB S.uStar = S.uStar :=
+      Eq.trans (congrArg S.comm.opB (Eq.symm S.step_fixed)) hFix
+    hNonZero ((S.comm.diff_zero_iff (S.comm.opB S.uStar) S.uStar).mpr hFilt)
+
+/-- L1 定理：若步进算子 A 与步后算子 B 在原不动点 uStar 处交换子非零，则滤波后状态 B(uStar) 亦不再为 A 的不动点。 -/
+theorem post_step_commutator_breaks_step_invariance
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (S : PostStepSplittingSpec X G A)
+    (hComm : S.comm.commutator S.uStar ≠ A.zero) :
+    S.comm.opA (S.comm.opB S.uStar) ≠ S.comm.opB S.uStar :=
+  fun hInv =>
+    let hExch : S.comm.opB (S.comm.opA S.uStar) = S.comm.opA (S.comm.opB S.uStar) :=
+      Eq.trans (congrArg S.comm.opB S.step_fixed) (Eq.symm hInv)
+    nonzero_commutator_breaks_operator_exchange X G A S.comm S.uStar hComm hExch
+
+/-- L1 多态结构：近似非结合加法载体及其结合余项。 -/
+structure ApproxNonAssocAddSpec (F : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
+  oplus : F → F → F
+  assocGap : F → F → F → G
+  assoc_iff_zero_gap : ∀ (a : F) (b : F) (c : F), oplus (oplus a b) c = oplus a (oplus b c) ↔ assocGap a b c = A.zero
+
+/-- L1 非空见证：ApproxNonAssocAddSpec 结构存在有限可满足实例。 -/
+theorem approxNonAssocAddSpec_nonempty :
+    Nonempty (ApproxNonAssocAddSpec Int Int intAdditiveCancelGroup) :=
+  ⟨{
+    oplus := fun a b => a + b
+    assocGap := fun _ _ _ => 0
+    assoc_iff_zero_gap := fun a b c => ⟨fun _ => rfl, fun _ => Int.add_assoc a b c⟩
+  }⟩
+
+/-- L1 定理：在近似算术载体上，当结合余项非零时，三元加法结合律失效。 -/
+theorem approx_add_nonzero_gap_breaks_assoc
+    (F : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (S : ApproxNonAssocAddSpec F G A) (a : F) (b : F) (c : F)
+    (hGap : S.assocGap a b c ≠ A.zero) :
+    S.oplus (S.oplus a b) c ≠ S.oplus a (S.oplus b c) :=
+  fun hEq => hGap ((S.assoc_iff_zero_gap a b c).mp hEq)
+
+-- L1.3：无物理时钟与无力学量的抽象点集区域配对、算子零核求和、采样振荡界与弯曲约束流形多步回缩
+
+/-- L1 抽象空间区域载体：仅表示一般点集子域，不预设正体积等物理建模假设。 -/
+abbrev AbstractRegion (Pt : Type u) : Type u := Pt → Prop
+
+/-- L1 纯数学条件：给定抽象点集区域与算子，场映射在区域内逐点落入零核。 -/
+abbrev ZeroOnRegion
+    (Pt : Type u) (Val : Type v) (V : Type w) (O : OrderedValueDomain V)
+    (inRegion : AbstractRegion Pt) (op : (Pt → Val) → Pt → V) (field : Pt → Val) : Prop :=
+  ∀ (x : Pt), inRegion x → op field x = O.zero
+
+/-- L1 定理：若算子在抽象区域上满足零核条件，则该区域内任意有限采样点列表的算子累加和恒等于零元（纯算子零核引理，零物理与学科绑定）。 -/
+theorem zero_on_region_list_sum_zero
+    (Pt : Type u) (Val : Type v) (V : Type w) (O : OrderedValueDomain V)
+    (inReg : AbstractRegion Pt) (op : (Pt → Val) → Pt → V) (field : Pt → Val)
+    (hZero : ZeroOnRegion Pt Val V O inReg op field)
+    (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → inReg p) :
+    sumList V O (List.map (op field) pts) = O.zero :=
+  sumList_all_zero V O (List.map (op field) pts) (fun y hy =>
+    match mem_list_map_inv Pt V (op field) y pts hy with
+    | ⟨p, hpMem, hfp⟩ => Eq.trans (Eq.symm hfp) (hZero p (hPts p hpMem)))
 
 /-- L1 多态结构：有限采样点集非负与全域振荡下界分离骨架。 -/
 structure SampledPositivitySpec (Pt : Type u) (V : Type v) (O : OrderedValueDomain V) where
@@ -1136,6 +1403,131 @@ theorem piecewise_pairing_equals_outer_iff_zero_jump
              (congrArg (fun t => A.add (A.neg (piecewiseOuterBdry Pt G A P)) t) hOuterEq)
              (group_neg_add_self G A (piecewiseOuterBdry Pt G A P))))),
    piecewise_pairing_equals_outer_when_zero_jump Pt G A P⟩
+
+/-- L1 多态结构：弯曲约束子流形上切向线性步的二阶曲率偏离与法向补偿回缩骨架。 -/
+structure ManifoldRetractionSpec (X : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
+  constraint : X → G
+  tangentStep : X → X → X
+  dConstraint : X → X → G
+  curvRemainder : X → X → G
+  retract : X → X → X
+  taylor_tangent_step :
+    ∀ (u : X) (d : X),
+      constraint (tangentStep u d) = A.add (A.add (constraint u) (dConstraint u d)) (curvRemainder u d)
+  retract_normal_correction :
+    ∀ (u : X) (d : X),
+      constraint (retract u d) = A.add (constraint (tangentStep u d)) (A.neg (curvRemainder u d))
+
+private theorem int_parabola_taylor (x : Int) (y : Int) (d : Int) :
+    (y + 2 * x * d) + -((x + d) * (x + d)) = ((y + -(x * x)) + 0) + -(d * d) := by
+  have h1 : d * x = x * d := Int.mul_comm d x
+  have h2 : x * d + x * d = 2 * x * d := by
+    calc x * d + x * d = (1 + 1) * (x * d) := by rw [Int.add_mul, Int.one_mul]
+      _ = 2 * (x * d) := rfl
+      _ = 2 * x * d := Eq.symm (Int.mul_assoc 2 x d)
+  have hsq : (x + d) * (x + d) = x * x + 2 * x * d + d * d := by
+    rw [Int.add_mul, Int.mul_add, Int.mul_add, h1]
+    omega
+  rw [hsq]
+  omega
+
+/-- L1 非空见证：ManifoldRetractionSpec 结构存在弯曲抛物线水平集 y - x^2 = 0 上的精确实例。 -/
+theorem manifoldRetractionSpec_nonempty :
+    Nonempty (ManifoldRetractionSpec (Int × Int) Int intAdditiveCancelGroup) :=
+  ⟨{
+    constraint := fun u => u.2 + -(u.1 * u.1)
+    tangentStep := fun u d => (u.1 + d.1, u.2 + 2 * u.1 * d.1)
+    dConstraint := fun _ _ => 0
+    curvRemainder := fun _ d => -(d.1 * d.1)
+    retract := fun u d => (u.1 + d.1, u.2 + 2 * u.1 * d.1 + d.1 * d.1)
+    taylor_tangent_step := fun u d => int_parabola_taylor u.1 u.2 d.1
+    retract_normal_correction := fun u d => by dsimp [intAdditiveCancelGroup]; omega
+  }⟩
+
+private theorem manifold_tangent_eval_on_kernel
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (M : ManifoldRetractionSpec X G A) (u : X) (d : X)
+    (hOn : M.constraint u = A.zero) (hTan : M.dConstraint u d = A.zero) :
+    M.constraint (M.tangentStep u d) = M.curvRemainder u d :=
+  Eq.trans (M.taylor_tangent_step u d)
+    (Eq.trans
+      (congrArg (fun t => A.add t (M.curvRemainder u d))
+        (Eq.trans (congrArg (fun z => A.add z (M.dConstraint u d)) hOn)
+          (Eq.trans (A.zero_add (M.dConstraint u d)) hTan)))
+      (A.zero_add (M.curvRemainder u d)))
+
+/-- L1 定理：在弯曲约束流形上，即使从零集出发且沿切空间零核方向更新，非零二阶曲率余项仍必然迫使线性切向步脱离流形。 -/
+theorem tangent_step_drifts_off_curved_manifold
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (M : ManifoldRetractionSpec X G A) (u : X) (d : X)
+    (hOn : M.constraint u = A.zero)
+    (hTan : M.dConstraint u d = A.zero)
+    (hCurv : M.curvRemainder u d ≠ A.zero) :
+    M.constraint (M.tangentStep u d) ≠ A.zero :=
+  fun hStillOn =>
+    hCurv (Eq.trans (Eq.symm (manifold_tangent_eval_on_kernel X G A M u d hOn hTan)) hStillOn)
+
+/-- L1 定理：对切向零核步施加抵消二阶曲率余项的法向回缩后，新状态经代数消去精确留于约束零集。 -/
+theorem manifold_retraction_stays_on_manifold
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (M : ManifoldRetractionSpec X G A) (u : X) (d : X)
+    (hOn : M.constraint u = A.zero)
+    (hTan : M.dConstraint u d = A.zero) :
+    M.constraint (M.retract u d) = A.zero :=
+  Eq.trans (M.retract_normal_correction u d)
+    (Eq.trans
+      (congrArg (fun t => A.add t (A.neg (M.curvRemainder u d)))
+        (manifold_tangent_eval_on_kernel X G A M u d hOn hTan))
+      (A.add_neg (M.curvRemainder u d)))
+
+/-- L1 计算：在约束子流形上沿有限步方向列表连续执行法向补偿回缩轨迹。 -/
+def runRetractedSteps
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (M : ManifoldRetractionSpec X G A) : X → List X → X
+  | u, [] => u
+  | u, d :: rest => runRetractedSteps X G A M (M.retract u d) rest
+
+/-- L1 定义：有限步方向列表在回缩轨迹每一步均落入当前点的切空间零核。 -/
+def RetractedStepsTangent
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (M : ManifoldRetractionSpec X G A) : X → List X → Prop
+  | _, [] => True
+  | u, d :: rest =>
+    M.dConstraint u d = A.zero ∧ RetractedStepsTangent X G A M (M.retract u d) rest
+
+/-- L1 定理：从约束零集出发，沿任意有限切空间零核步序列连续执行法向补偿回缩后，终点状态仍精确保持在弯曲约束子流形上。 -/
+theorem manifold_retraction_multistep_invariance
+    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
+    (M : ManifoldRetractionSpec X G A) :
+    ∀ (dirs : List X) (u0 : X),
+      M.constraint u0 = A.zero →
+      RetractedStepsTangent X G A M u0 dirs →
+      M.constraint (runRetractedSteps X G A M u0 dirs) = A.zero
+  | [], _, hOn, _ => hOn
+  | d :: rest, u0, hOn, hTan =>
+    manifold_retraction_multistep_invariance X G A M rest (M.retract u0 d)
+      (manifold_retraction_stays_on_manifold X G A M u0 d hOn hTan.1)
+      hTan.2
+
+/-- L1 有限反例（无除法整式表示）：弯曲抛物线流形 y = x^2 上两点的弦中点脱离流形。 -/
+theorem curved_parabola_chord_off_manifold_counterexample :
+    ∃ (x1 y1 x2 y2 xm ym : Int),
+      y1 = x1 * x1 ∧
+      y2 = x2 * x2 ∧
+      xm + xm = x1 + x2 ∧
+      ym + ym = y1 + y2 ∧
+      ym ≠ xm * xm :=
+  ⟨-1, 1, 1, 1, 0, 1, ⟨by decide, ⟨by decide, ⟨by decide, ⟨by decide, by decide⟩⟩⟩⟩⟩
+
+-- L1.4：多态度量、强制子水平集桥接、逆稳定、舍入摄动误差上界与指标族一致收敛
+
+/-- L1 多态度量公理。 -/
+abbrev IsMetric
+    (α : Type u) (V : Type v) (O : OrderedValueDomain V) (d : α → α → V) : Prop :=
+  (∀ (x : α) (y : α), O.le O.zero (d x y)) ∧
+  (∀ (x : α) (y : α), d x y = O.zero ↔ x = y) ∧
+  (∀ (x : α) (y : α), d x y = d y x) ∧
+  (∀ (x : α) (y : α) (z : α), O.le (d x z) (O.add (d x y) (d y z)))
 
 /-- L1：多态泛函单步不增仅推出新状态仍属于初值子水平集。 -/
 abbrev SublevelStep
@@ -1295,6 +1687,37 @@ theorem uniform_mesh_family_error_bound
   O.le_trans (U.err k) (U.unifGain (U.res k)) (U.unifGain (U.resBound k))
     (U.unif_stab k) (U.gain_mono (U.res k) (U.resBound k) (U.res_le_bound k))
 
+/-- L1 定理：当指标化离散逆稳定族的逐网增益受统一单调保零函数支配时，构造性导出一致收敛规格并给出全域一致误差上界。 -/
+theorem uniform_inverse_family_error_bound
+    (Idx : Type w) (α : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (family : Idx → InverseStability α V O)
+    (sol : Idx → α) (resBound : Idx → V) (unifGain : V → V)
+    (hGainZero : unifGain O.zero = O.zero)
+    (hUnifMono : ∀ (a : V) (b : V), O.le a b → O.le (unifGain a) (unifGain b))
+    (hDom : ∀ (k : Idx), (family k).dom (sol k))
+    (hRes : ∀ (k : Idx), O.le ((family k).resNorm (sol k)) (resBound k))
+    (hGainDom : ∀ (k : Idx) (r : V), O.le ((family k).gain r) (unifGain r))
+    (k : Idx) :
+    ∃ (U : UniformMeshConvergenceSpec Idx V O),
+      U.err k = (family k).dist (sol k) (family k).uRef ∧
+      O.le (U.err k) (U.unifGain (resBound k)) :=
+  let U : UniformMeshConvergenceSpec Idx V O := {
+    err := fun j => (family j).dist (sol j) (family j).uRef
+    res := fun j => (family j).resNorm (sol j)
+    resBound := resBound
+    unifGain := unifGain
+    gain_zero := hGainZero
+    gain_mono := hUnifMono
+    res_le_bound := hRes
+    unif_stab := fun j =>
+      O.le_trans ((family j).dist (sol j) (family j).uRef)
+        ((family j).gain ((family j).resNorm (sol j)))
+        (unifGain ((family j).resNorm (sol j)))
+        ((family j).err_le_gain_res (sol j) (hDom j))
+        (hGainDom j ((family j).resNorm (sol j)))
+  }
+  ⟨U, ⟨rfl, uniform_mesh_family_error_bound Idx V O U k⟩⟩
+
 /-- L1 无穷域构造性反例：无穷论域上的逐点收敛量词次序不蕴含一致收敛量词次序。 -/
 theorem pointwise_not_uniform_quantifier_order :
     ∃ (Close : Nat → Nat → Prop),
@@ -1324,220 +1747,26 @@ theorem per_mesh_bound_not_uniform_mesh_convergence :
        ⟨fun M => ⟨M, fun k hMk => Nat.lt_succ_of_le (Eq.mp (congrArg (fun t => t ≤ k) (Eq.symm (Nat.mul_one M))) hMk)⟩,
         fun ⟨K, hConv⟩ => nat_succ_not_le_self 1 (hConv K (Nat.le_refl K))⟩⟩⟩⟩⟩⟩
 
-/-- L1 多态母结构：两算子复合次序非交换性与群值交换子偏差骨架。 -/
-structure OperatorCommutatorSpec (X : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
-  opA : X → X
-  opB : X → X
-  stateDiff : X → X → G
-  commutator : X → G
-  comm_def : ∀ (u : X), commutator u = stateDiff (opB (opA u)) (opA (opB u))
-  diff_zero_iff : ∀ (x : X) (y : X), stateDiff x y = A.zero ↔ x = y
-
-/-- L1 非空见证：OperatorCommutatorSpec 结构存在非交换线性算子实例。 -/
-theorem operatorCommutatorSpec_nonempty :
-    Nonempty (OperatorCommutatorSpec Int Int intAdditiveCancelGroup) :=
-  ⟨{
-    opA := fun x => x + 1
-    opB := fun x => x + x
-    stateDiff := fun x y => x + -y
-    commutator := fun u => (u + 1 + (u + 1)) + -((u + u) + 1)
-    comm_def := fun _ => rfl
-    diff_zero_iff := fun x y =>
-      ⟨fun h => by dsimp [intAdditiveCancelGroup] at h; omega,
-       fun h => by subst h; exact Int.add_right_neg x⟩
-  }⟩
-
-/-- L1 母定理：当两算子在状态 u 处的复合交换子非零时，复合次序 B ∘ A 与 A ∘ B 在该点严格不等。 -/
-theorem nonzero_commutator_breaks_operator_exchange
-    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
-    (C : OperatorCommutatorSpec X G A) (u : X)
-    (hComm : C.commutator u ≠ A.zero) :
-    C.opB (C.opA u) ≠ C.opA (C.opB u) :=
-  fun hEq =>
-    hComm (Eq.trans (C.comm_def u) ((C.diff_zero_iff (C.opB (C.opA u)) (C.opA (C.opB u))).mpr hEq))
-
-/-- L1 多态结构：算子步后分裂引起不动点偏移与步长耦合骨架（派生自算子复合交换子母结构）。 -/
-structure PostStepSplittingSpec (X : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
-  comm : OperatorCommutatorSpec X G A
-  uStar : X
-  step_fixed : comm.opA uStar = uStar
-
-/-- L1 非空见证：PostStepSplittingSpec 结构存在有限可满足实例。 -/
-theorem postStepSplittingSpec_nonempty :
-    Nonempty (PostStepSplittingSpec Int Int intAdditiveCancelGroup) :=
-  ⟨{
-    comm := {
-      opA := fun x => x
-      opB := fun x => x
-      stateDiff := fun x y => x + -y
-      commutator := fun u => u + -u
-      comm_def := fun _ => rfl
-      diff_zero_iff := fun x y =>
-      ⟨fun h => by dsimp [intAdditiveCancelGroup] at h; omega,
-       fun h => by subst h; exact Int.add_right_neg x⟩
-    }
-    uStar := 0
-    step_fixed := rfl
-  }⟩
-
-/-- L1 定理：若步后分裂算子 B 在原步进算子 A 的不动点处具有非零偏移，则原不动点被移出复合分裂算子 B ∘ A 的不动点集。 -/
-theorem post_step_splitting_ejects_fixed_point
-    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
-    (S : PostStepSplittingSpec X G A)
-    (hNonZero : S.comm.stateDiff (S.comm.opB S.uStar) S.uStar ≠ A.zero) :
-    S.comm.opB (S.comm.opA S.uStar) ≠ S.uStar :=
-  fun hFix =>
-    let hFilt : S.comm.opB S.uStar = S.uStar :=
-      Eq.trans (congrArg S.comm.opB (Eq.symm S.step_fixed)) hFix
-    hNonZero ((S.comm.diff_zero_iff (S.comm.opB S.uStar) S.uStar).mpr hFilt)
-
-/-- L1 定理：若步进算子 A 与步后算子 B 在原不动点 uStar 处交换子非零，则滤波后状态 B(uStar) 亦不再为 A 的不动点。 -/
-theorem post_step_commutator_breaks_step_invariance
-    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
-    (S : PostStepSplittingSpec X G A)
-    (hComm : S.comm.commutator S.uStar ≠ A.zero) :
-    S.comm.opA (S.comm.opB S.uStar) ≠ S.comm.opB S.uStar :=
-  fun hInv =>
-    let hExch : S.comm.opB (S.comm.opA S.uStar) = S.comm.opA (S.comm.opB S.uStar) :=
-      Eq.trans (congrArg S.comm.opB S.step_fixed) (Eq.symm hInv)
-    nonzero_commutator_breaks_operator_exchange X G A S.comm S.uStar hComm hExch
-
-/-- L1 多态结构：有限维逼近子空间的最佳逼近误差下界。 -/
-structure SubspaceApproxLowerBoundSpec (X : Type u) (V : Type v) (O : OrderedValueDomain V) where
-  inSub : X → Prop
-  distToTarget : X → V
-  bestErr : V
-  lower_bound : ∀ (u : X), inSub u → O.le bestErr (distToTarget u)
-
-/-- L1 非空见证：SubspaceApproxLowerBoundSpec 结构存在有限可满足实例。 -/
-theorem subspaceApproxLowerBoundSpec_nonempty :
-    Nonempty (SubspaceApproxLowerBoundSpec Int Int intOrderedValueDomain) :=
-  ⟨{
-    inSub := fun _ => (0 : Int) = 0
-    distToTarget := fun x => x * x
-    bestErr := 0
-    lower_bound := fun x _ => int_nonneg_sq x
-  }⟩
-
-/-- L1 定理：任何落入逼近子空间内的解，其相对目标之距均不可能严格小于该子空间最佳逼近下界。 -/
-theorem subspace_approx_not_below_best_bound
-    (X : Type u) (V : Type v) (O : OrderedValueDomain V)
-    (B : SubspaceApproxLowerBoundSpec X V O) (u : X) (hIn : B.inSub u) :
-    ¬ O.lt (B.distToTarget u) B.bestErr :=
-  fun hLt => O.lt_not_le (B.distToTarget u) B.bestErr hLt (B.lower_bound u hIn)
-
-/-- L1 多态结构：弯曲约束子流形上切向线性步的二阶曲率偏离与法向补偿回缩骨架。 -/
-structure ManifoldRetractionSpec (X : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
-  constraint : X → G
-  tangentStep : X → X → X
-  dConstraint : X → X → G
-  curvRemainder : X → X → G
-  retract : X → X → X
-  taylor_tangent_step :
-    ∀ (u : X) (d : X),
-      constraint (tangentStep u d) = A.add (A.add (constraint u) (dConstraint u d)) (curvRemainder u d)
-  retract_normal_correction :
-    ∀ (u : X) (d : X),
-      constraint (retract u d) = A.add (constraint (tangentStep u d)) (A.neg (curvRemainder u d))
-
-private theorem int_parabola_taylor (x : Int) (y : Int) (d : Int) :
-    (y + 2 * x * d) + -((x + d) * (x + d)) = ((y + -(x * x)) + 0) + -(d * d) := by
-  have h1 : d * x = x * d := Int.mul_comm d x
-  have h2 : x * d + x * d = 2 * x * d := by
-    calc x * d + x * d = (1 + 1) * (x * d) := by rw [Int.add_mul, Int.one_mul]
-      _ = 2 * (x * d) := rfl
-      _ = 2 * x * d := Eq.symm (Int.mul_assoc 2 x d)
-  have hsq : (x + d) * (x + d) = x * x + 2 * x * d + d * d := by
-    rw [Int.add_mul, Int.mul_add, Int.mul_add, h1]
-    omega
-  rw [hsq]
-  omega
-
-/-- L1 非空见证：ManifoldRetractionSpec 结构存在弯曲抛物线水平集 y - x^2 = 0 上的精确实例。 -/
-theorem manifoldRetractionSpec_nonempty :
-    Nonempty (ManifoldRetractionSpec (Int × Int) Int intAdditiveCancelGroup) :=
-  ⟨{
-    constraint := fun u => u.2 + -(u.1 * u.1)
-    tangentStep := fun u d => (u.1 + d.1, u.2 + 2 * u.1 * d.1)
-    dConstraint := fun _ _ => 0
-    curvRemainder := fun _ d => -(d.1 * d.1)
-    retract := fun u d => (u.1 + d.1, u.2 + 2 * u.1 * d.1 + d.1 * d.1)
-    taylor_tangent_step := fun u d => int_parabola_taylor u.1 u.2 d.1
-    retract_normal_correction := fun u d => by dsimp [intAdditiveCancelGroup]; omega
-  }⟩
-
-private theorem manifold_tangent_eval_on_kernel
-    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
-    (M : ManifoldRetractionSpec X G A) (u : X) (d : X)
-    (hOn : M.constraint u = A.zero) (hTan : M.dConstraint u d = A.zero) :
-    M.constraint (M.tangentStep u d) = M.curvRemainder u d :=
-  Eq.trans (M.taylor_tangent_step u d)
-    (Eq.trans
-      (congrArg (fun t => A.add t (M.curvRemainder u d))
-        (Eq.trans (congrArg (fun z => A.add z (M.dConstraint u d)) hOn)
-          (Eq.trans (A.zero_add (M.dConstraint u d)) hTan)))
-      (A.zero_add (M.curvRemainder u d)))
-
-/-- L1 定理：在弯曲约束流形上，即使从零集出发且沿切空间零核方向更新，非零二阶曲率余项仍必然迫使线性切向步脱离流形。 -/
-theorem tangent_step_drifts_off_curved_manifold
-    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
-    (M : ManifoldRetractionSpec X G A) (u : X) (d : X)
-    (hOn : M.constraint u = A.zero)
-    (hTan : M.dConstraint u d = A.zero)
-    (hCurv : M.curvRemainder u d ≠ A.zero) :
-    M.constraint (M.tangentStep u d) ≠ A.zero :=
-  fun hStillOn =>
-    hCurv (Eq.trans (Eq.symm (manifold_tangent_eval_on_kernel X G A M u d hOn hTan)) hStillOn)
-
-/-- L1 定理：对切向零核步施加抵消二阶曲率余项的法向回缩后，新状态经代数消去精确留于约束零集。 -/
-theorem manifold_retraction_stays_on_manifold
-    (X : Type u) (G : Type v) (A : AdditiveCancelGroup G)
-    (M : ManifoldRetractionSpec X G A) (u : X) (d : X)
-    (hOn : M.constraint u = A.zero)
-    (hTan : M.dConstraint u d = A.zero) :
-    M.constraint (M.retract u d) = A.zero :=
-  Eq.trans (M.retract_normal_correction u d)
-    (Eq.trans
-      (congrArg (fun t => A.add t (A.neg (M.curvRemainder u d)))
-        (manifold_tangent_eval_on_kernel X G A M u d hOn hTan))
-      (A.add_neg (M.curvRemainder u d)))
-
-/-- L1 有限反例（无除法整式表示）：弯曲抛物线流形 y = x^2 上两点的弦中点脱离流形。 -/
-theorem curved_parabola_chord_off_manifold_counterexample :
-    ∃ (x1 y1 x2 y2 xm ym : Int),
-      y1 = x1 * x1 ∧
-      y2 = x2 * x2 ∧
-      xm + xm = x1 + x2 ∧
-      ym + ym = y1 + y2 ∧
-      ym ≠ xm * xm :=
-  ⟨-1, 1, 1, 1, 0, 1, ⟨by decide, ⟨by decide, ⟨by decide, ⟨by decide, by decide⟩⟩⟩⟩⟩
-
-/-- L1 多态结构：近似非结合加法载体及其结合余项。 -/
-structure ApproxNonAssocAddSpec (F : Type u) (G : Type v) (A : AdditiveCancelGroup G) where
-  oplus : F → F → F
-  assocGap : F → F → F → G
-  assoc_iff_zero_gap : ∀ (a : F) (b : F) (c : F), oplus (oplus a b) c = oplus a (oplus b c) ↔ assocGap a b c = A.zero
-
-/-- L1 非空见证：ApproxNonAssocAddSpec 结构存在有限可满足实例。 -/
-theorem approxNonAssocAddSpec_nonempty :
-    Nonempty (ApproxNonAssocAddSpec Int Int intAdditiveCancelGroup) :=
-  ⟨{
-    oplus := fun a b => a + b
-    assocGap := fun _ _ _ => 0
-    assoc_iff_zero_gap := fun a b c => ⟨fun _ => rfl, fun _ => Int.add_assoc a b c⟩
-  }⟩
-
-/-- L1 定理：在近似算术载体上，当结合余项非零时，三元加法结合律失效。 -/
-theorem approx_add_nonzero_gap_breaks_assoc
-    (F : Type u) (G : Type v) (A : AdditiveCancelGroup G)
-    (S : ApproxNonAssocAddSpec F G A) (a : F) (b : F) (c : F)
-    (hGap : S.assocGap a b c ≠ A.zero) :
-    S.oplus (S.oplus a b) c ≠ S.oplus a (S.oplus b c) :=
-  fun hEq => hGap ((S.assoc_iff_zero_gap a b c).mp hEq)
+/-- L1 定理：在非结合近似算术载体与离散逆稳定共同作用下，非零结合余项破坏结合律，且带舍入松弛的残差界仍导出受控误差上界。 -/
+theorem inexact_arithmetic_perturbed_error_bound
+    (F : Type w) (G : Type w) (AG : AdditiveCancelGroup G)
+    (α : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (S : ApproxNonAssocAddSpec F G AG)
+    (Stab : InverseStability α V O)
+    (a : F) (b : F) (c : F) (u : α) (obsRes : V) (roundSlack : V)
+    (hGap : S.assocGap a b c ≠ AG.zero)
+    (hDom : Stab.dom u)
+    (hPerturb : O.le (Stab.resNorm u) (O.add obsRes roundSlack)) :
+    S.oplus (S.oplus a b) c ≠ S.oplus a (S.oplus b c) ∧
+    O.le (Stab.dist u Stab.uRef) (Stab.gain (O.add obsRes roundSlack)) :=
+  ⟨approx_add_nonzero_gap_breaks_assoc F G AG S a b c hGap,
+   discrete_error_upper_bound α V O Stab u (O.add obsRes roundSlack) hDom hPerturb⟩
 
 -- =====================================================================
--- L2H：连续介质力学与多物理场可选建模假设及条件结论（与 L2E 互不引用）
+-- L2H：理性连续介质建模假设分支（L2H.1 无本构开放端口收支与标架对称 -> L2H.2 单场本构可逆/耗散端口插入闭合 -> L2H.3 末端多尺度与受限定条件约化叶节点；与 L2E 互不引用）
 -- =====================================================================
+
+-- L2H.1：无本构开放端口控制体广延量收支、奇异面跳跃与惯性标架解耦（严禁早绑状态本构、熵、耗散、多相或工况约化）
 
 /-- L2H 可选建模假设载体：正体积有限控制区域（真实绑定抽象点集与非空点见证，零孤立死字段）。 -/
 structure PositiveVolumeRegion (Pt : Type u) (V : Type v) (O : OrderedValueDomain V) where
@@ -1634,6 +1863,88 @@ theorem adjacent_control_volume_flux_cancels
         (antisymmetric_pair_sum_cancels G A (H.extOf H.reg1.inRegion) (H.extOf H.reg2.inRegion) H.ifaceFlux)
         (Eq.symm H.additive)))
 
+/-- L2H 定理：两不交正体积控制体在公共奇异面携带任意双侧通量 f1、f2 时，两控制体代表点相异且体积非零，合并净平衡等于并域广延量当且仅当界面通量跳跃 f1 + f2 为零元。 -/
+theorem partitioned_jump_flux_defect_identity
+    (Pt : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (G : Type w) (A : AdditiveCancelGroup G)
+    (reg1 : PositiveVolumeRegion Pt V O)
+    (reg2 : PositiveVolumeRegion Pt V O)
+    (hDisj : Disjoint Pt reg1.inRegion reg2.inRegion)
+    (extOf : AbstractRegion Pt → G) (f1 : G) (f2 : G)
+    (hAdd : extOf (DisjointUnion Pt reg1.inRegion reg2.inRegion) = A.add (extOf reg1.inRegion) (extOf reg2.inRegion)) :
+    reg1.samplePt ≠ reg2.samplePt ∧
+    reg1.volOf reg1.inRegion ≠ O.zero ∧
+    reg2.volOf reg2.inRegion ≠ O.zero ∧
+    (A.add (A.add (extOf reg1.inRegion) f1) (A.add (extOf reg2.inRegion) f2) =
+      extOf (DisjointUnion Pt reg1.inRegion reg2.inRegion) ↔ A.add f1 f2 = A.zero) :=
+  let e1 := extOf reg1.inRegion
+  let e2 := extOf reg2.inRegion
+  let hRearr : A.add (A.add e1 f1) (A.add e2 f2) = A.add (A.add e1 e2) (A.add f1 f2) :=
+    Eq.trans (group_four_rearrange G A e1 f1 e2 f2)
+      (Eq.trans
+        (congrArg (fun t => A.add t (A.add e1 f2)) (A.add_comm e2 f1))
+        (group_four_rearrange G A f1 e2 e1 f2))
+  ⟨fun hEq => hDisj reg1.samplePt reg1.sample_in (Eq.mp (congrArg reg2.inRegion (Eq.symm hEq)) reg2.sample_in),
+   ⟨positiveVolumeRegion_vol_ne_zero Pt V O reg1,
+    ⟨positiveVolumeRegion_vol_ne_zero Pt V O reg2,
+     ⟨fun hBal =>
+        let hEqSum : A.add (A.add e1 e2) (A.add f1 f2) = A.add e1 e2 :=
+          Eq.trans (Eq.symm hRearr) (Eq.trans hBal hAdd)
+        Eq.trans
+          (Eq.symm (A.zero_add (A.add f1 f2)))
+          (Eq.trans
+            (congrArg (fun t => A.add t (A.add f1 f2)) (Eq.symm (group_neg_add_self G A (A.add e1 e2))))
+            (Eq.trans
+              (A.add_assoc (A.neg (A.add e1 e2)) (A.add e1 e2) (A.add f1 f2))
+              (Eq.trans
+                (congrArg (fun t => A.add (A.neg (A.add e1 e2)) t) hEqSum)
+                (group_neg_add_self G A (A.add e1 e2))))),
+      fun hJump =>
+        Eq.trans hRearr
+          (Eq.trans (congrArg (fun t => A.add (A.add e1 e2) t) hJump)
+            (Eq.trans (A.add_zero (A.add e1 e2)) (Eq.symm hAdd)))⟩⟩⟩⟩
+
+/-- L2H 开放端口装配态射：将任意本构状态下的单值界面通量算子插入不交正体积控制体开放通量端口，生成满足广延量收支平衡的实例。 -/
+def plugOpenFluxPort
+    (Pt : Type u) (State : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (G : Type w) (A : AdditiveCancelGroup G)
+    (reg1 : PositiveVolumeRegion Pt V O) (reg2 : PositiveVolumeRegion Pt V O)
+    (hDisj : Disjoint Pt reg1.inRegion reg2.inRegion)
+    (extOf : AbstractRegion Pt → G)
+    (hAdd : extOf (DisjointUnion Pt reg1.inRegion reg2.inRegion) =
+      A.add (extOf reg1.inRegion) (extOf reg2.inRegion))
+    (fluxPort : State → G) (u : State) :
+    PartitionedAdditiveBalanceHyp Pt V O G A :=
+  {
+    reg1 := reg1
+    reg2 := reg2
+    disjoint_regs := hDisj
+    extOf := extOf
+    ifaceFlux := fluxPort u
+    bal1 := A.add (extOf reg1.inRegion) (fluxPort u)
+    bal2 := A.add (extOf reg2.inRegion) (A.neg (fluxPort u))
+    additive := hAdd
+    bal1_def := rfl
+    bal2_def := rfl
+  }
+
+/-- L2H 定理：任意下游本构通量算子插入 L2H.1 开放通量端口后，自动继承相邻控制体界面通量精确对消与并域广延量守恒。 -/
+theorem open_port_flux_insertion_conserves
+    (Pt : Type u) (State : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (G : Type w) (A : AdditiveCancelGroup G)
+    (reg1 : PositiveVolumeRegion Pt V O) (reg2 : PositiveVolumeRegion Pt V O)
+    (hDisj : Disjoint Pt reg1.inRegion reg2.inRegion)
+    (extOf : AbstractRegion Pt → G)
+    (hAdd : extOf (DisjointUnion Pt reg1.inRegion reg2.inRegion) =
+      A.add (extOf reg1.inRegion) (extOf reg2.inRegion))
+    (fluxPort : State → G) (u : State) :
+    A.add
+      (plugOpenFluxPort Pt State V O G A reg1 reg2 hDisj extOf hAdd fluxPort u).bal1
+      (plugOpenFluxPort Pt State V O G A reg1 reg2 hDisj extOf hAdd fluxPort u).bal2 =
+      extOf (DisjointUnion Pt reg1.inRegion reg2.inRegion) :=
+  adjacent_control_volume_flux_cancels Pt V O G A
+    (plugOpenFluxPort Pt State V O G A reg1 reg2 hDisj extOf hAdd fluxPort u)
+
 /-- L2H 辅助函数：多态交换整环上的缩放内能 I(M, Q, twoE) = M * twoE - Q * Q。 -/
 abbrev scaledInternalEnergy (R : Type u) (D : IntegralDomain R) (mass : R) (mom : R) (twoE : R) : R :=
   D.add (D.mul mass twoE) (D.neg (D.mul mom mom))
@@ -1674,7 +1985,7 @@ private theorem domain_galilean_expand
       (D.add q (D.mul m v))
       (D.add (D.add e2 (D.mul (D.add q q) v)) (D.mul m (D.mul v v)))
     = scaledInternalEnergy R D m q e2 := by
-  let A := domainToGroup R D
+  let A := integralDomainToGroup R D
   let t1 := D.mul m e2
   let t2 := D.mul m (D.mul (D.add q q) v)
   let t3 := D.mul m (D.mul m (D.mul v v))
@@ -1810,46 +2121,9 @@ theorem sourceless_nonzero_flux_pressure_jump
         | Or.inr hJ0 => hFlux hJ0
       | Or.inr hDiff0 => hDensityDiff hDiff0⟩⟩
 
-/-- L2H 可选建模假设载体：不可压缩流动区域无散简化假设（直接耦合控制区域点集与 L1 算子零核）。 -/
-structure IncompressibleFlowHyp
-    (Pt : Type u) (Vel : Type v) (V : Type w) (O : OrderedValueDomain V) where
-  region : PositiveVolumeRegion Pt V O
-  divOp : (Pt → Vel) → Pt → V
-  vel : Pt → Vel
-  div_free : ZeroOnRegion Pt Vel V O region.inRegion divOp vel
+-- L2H.2：单场本构端口闭合（可测状态本构单值分解、可逆零耗散宇称、半正定耗散输运与凸数学熵开放端口插入）
 
-/-- L2H 非空见证：IncompressibleFlowHyp 结构存在有限可满足实例。 -/
-theorem incompressibleFlowHyp_nonempty :
-    Nonempty (IncompressibleFlowHyp Int Int Int intOrderedValueDomain) :=
-  ⟨{
-    region := {
-      inRegion := fun x => (0 : Int) < x
-      samplePt := 1
-      sample_in := by decide
-      volOf := fun _ => 2
-      vmin := 1
-      vmin_pos := by decide
-      vol_ge_vmin := by decide
-    }
-    divOp := fun _ _ => 0
-    vel := fun x => x
-    div_free := fun _ _ => rfl
-  }⟩
-
-/-- L2H 定理：在不可压缩区域无散假设下，控制区域体积非零且区域内任意有限采样点列表的离散散度累加和恒为零元。 -/
-theorem incompressible_flow_region_sum_zero
-    (Pt : Type u) (Vel : Type v) (V : Type w) (O : OrderedValueDomain V)
-    (H : IncompressibleFlowHyp Pt Vel V O)
-    (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → H.region.inRegion p) :
-    H.region.volOf H.region.inRegion ≠ O.zero ∧
-    sumList V O (List.map (H.divOp H.vel) pts) = O.zero :=
-  ⟨positiveVolumeRegion_vol_ne_zero Pt V O H.region,
-   sumList_all_zero V O (List.map (H.divOp H.vel) pts) (fun y hy =>
-     match mem_list_map_inv Pt V (H.divOp H.vel) y pts hy with
-     | ⟨p, hpMem, hfp⟩ =>
-       Eq.trans (Eq.symm hfp) (H.div_free p (hPts p hpMem)))⟩
-
-/-- L2H 可选建模假设载体：可测状态方程单值闭合假设（与输运解耦，直接绑定控制区域）。 -/
+/-- L2H 可选建模假设载体：单场可测状态本构单值闭合假设（同时覆盖固体应力—应变本构、流体物态方程与电磁介电本构，与耗散输运解耦并绑定控制区域）。 -/
 structure MeasurableEosClosureHyp
     (Pt : Type u) (X : Type u) (Z : Type u) (Y : Type u)
     (V : Type v) (O : OrderedValueDomain V) where
@@ -1881,7 +2155,7 @@ theorem measurableEosClosureHyp_nonempty :
     eos_unique := int_eos_unique_witness
   }⟩
 
-/-- L2H 定理：在可测状态方程单值闭合假设下，区域内任意两点只要可测状态相同，即存在唯一共享物态输出同时闭合两点（本构映射经由可测状态唯一分解）。 -/
+/-- L2H 定理：在可测状态本构单值闭合假设下，区域内任意两点只要可测状态相同，即存在唯一共享物态输出同时闭合两点（本构映射经由可测状态唯一分解）。 -/
 theorem measurable_eos_factors_through_obs_state
     (Pt : Type u) (X : Type u) (Z : Type u) (Y : Type u)
     (V : Type v) (O : OrderedValueDomain V)
@@ -1898,6 +2172,26 @@ theorem measurable_eos_factors_through_obs_state
     let hy2 : H.eosRel (H.obsState (H.stateField p2)) y :=
       Eq.mp (congrArg (fun z => H.eosRel z y) hSameObs) hy1
     ⟨y, ⟨hy1, ⟨hy2, fun y' hy2' => H.eos_unique p2 y' y hp2 hy2' hy2⟩⟩⟩
+
+/-- L2H 定理：在可测状态本构单值闭合假设下，物态性质谓词经由可测状态映射满足 L0 商映射拉回分解，且在控制区域内存在满足等价于全称满足。 -/
+theorem measurable_eos_induces_factors_through
+    (Pt : Type u) (X : Type u) (Z : Type u) (Y : Type u)
+    (V : Type v) (O : OrderedValueDomain V)
+    (H : MeasurableEosClosureHyp Pt X Z Y V O)
+    (prop : Y → Prop) :
+    FactorsThrough Pt Z (fun p => H.obsState (H.stateField p))
+      (fun p => ∃ (y : Y), H.eosRel (H.obsState (H.stateField p)) y ∧ prop y) ∧
+    (∀ (p : Pt), H.region.inRegion p →
+      ((∃ (y : Y), H.eosRel (H.obsState (H.stateField p)) y ∧ prop y) ↔
+       (∀ (y : Y), H.eosRel (H.obsState (H.stateField p)) y → prop y))) :=
+  ⟨⟨fun z => ∃ (y : Y), H.eosRel z y ∧ prop y, fun _ => ⟨fun h => h, fun h => h⟩⟩,
+   fun p hp =>
+     ⟨fun ⟨y, hyRel, hyProp⟩ y' hy'Rel =>
+        Eq.mp (congrArg prop (H.eos_unique p y y' hp hyRel hy'Rel)) hyProp,
+      fun hAll =>
+        match H.eos_exists p hp with
+        | ⟨y, hyRel⟩ => ⟨y, ⟨hyRel, hAll y hyRel⟩⟩⟩⟩
+
 
 /-- L2H 可选建模假设载体：半正定耗散输运算子符号假设（兼容各向同性/张量黏性、热传导与电阻率）。 -/
 structure SemidefiniteTransportHyp
@@ -1952,6 +2246,15 @@ theorem semidefinite_transport_integrated_nonneg
         (Eq.mp (congrArg (fun t => O.le (H.dissRate q) t) hSumZero) (hDom q hq))
         (H.diss_nonneg q (hPts q hq))⟩⟩
 
+/-- L2H 定理：在可逆零耗散分支（区域内局部耗散率恒为零元）下，半正定输运假设退化为任意有限节点列表积分耗散精确等于零元（覆盖无黏可逆流动与超弹性可逆固体）。 -/
+theorem reversible_transport_zero_integrated_dissipation
+    (Pt : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (H : SemidefiniteTransportHyp Pt V O)
+    (hRev : ∀ (p : Pt), H.region.inRegion p → H.dissRate p = O.zero)
+    (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → H.region.inRegion p) :
+    sumList V O (List.map H.dissRate pts) = O.zero :=
+  zero_on_region_list_sum_zero Pt Pt V O H.region.inRegion (fun _ p => H.dissRate p) (fun p => p) hRev pts hPts
+
 /-- L2H 可选建模假设载体：正面可测凸数学熵对与耗散不等式假设。 -/
 structure ConvexEntropyDissipationHyp
     (X : Type u) (V : Type v) (O : OrderedValueDomain V) where
@@ -1995,6 +2298,46 @@ theorem convex_entropy_step_dissipates
     O.le (H.convexEntropy.phi (H.convexEntropy.mix H.u0 H.u1)) (H.convexEntropy.avgPhi H.u0 H.u1) :=
   ⟨⟨H.u0_adm, ⟨H.u1_adm, H.step_dissip⟩⟩,
    H.convexEntropy.jensen H.u0 H.u1 H.u0_adm H.u1_adm⟩
+
+/-- L2H 开放端口本构闭合定理：将单场本构通量算子 fluxLaw 在演化态 hEnt.u1 处无损插入 L2H.1 开放控制体通量端口，并联立半正定耗散输运、凸数学熵单步耗散与共享定义域及熵泛函的 L1 强制转换桥接，由同一演化态同步导出并域广延量精确守恒、有限节点总耗散非负支配、初值熵子水平集保持及末态解误差强制上界。 -/
+theorem coupled_balance_transport_entropy_error_bound
+    (Pt : Type u) (X : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (G : Type w) (A : AdditiveCancelGroup G)
+    (reg1 : PositiveVolumeRegion Pt V O) (reg2 : PositiveVolumeRegion Pt V O)
+    (hDisj : Disjoint Pt reg1.inRegion reg2.inRegion)
+    (extOf : AbstractRegion Pt → G)
+    (hAdd : extOf (DisjointUnion Pt reg1.inRegion reg2.inRegion) =
+      A.add (extOf reg1.inRegion) (extOf reg2.inRegion))
+    (fluxLaw : X → G)
+    (hTrans : SemidefiniteTransportHyp Pt V O)
+    (hEnt : ConvexEntropyDissipationHyp X V O)
+    (hBridge : CoerciveBridge X V O)
+    (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → hTrans.region.inRegion p)
+    (hDomEq : hBridge.dom = hEnt.convexEntropy.inDom)
+    (hPhiEq : hBridge.phi = hEnt.convexEntropy.phi) :
+    A.add
+      (plugOpenFluxPort Pt X V O G A reg1 reg2 hDisj extOf hAdd fluxLaw hEnt.u1).bal1
+      (plugOpenFluxPort Pt X V O G A reg1 reg2 hDisj extOf hAdd fluxLaw hEnt.u1).bal2 =
+      extOf (DisjointUnion Pt reg1.inRegion reg2.inRegion) ∧
+    O.le O.zero (sumList V O (List.map hTrans.dissRate pts)) ∧
+    (∀ (q : Pt), List.Mem q pts → O.le (hTrans.dissRate q) (sumList V O (List.map hTrans.dissRate pts))) ∧
+    SublevelStep X V O hEnt.convexEntropy.inDom hEnt.convexEntropy.phi hEnt.u1 hEnt.u0 ∧
+    O.le (hBridge.err hEnt.u1) (hBridge.gap (hEnt.convexEntropy.phi hEnt.u0)) :=
+  let hTransRes := semidefinite_transport_integrated_nonneg Pt V O hTrans pts hPts
+  let hEntRes := convex_entropy_step_dissipates X V O hEnt
+  let hStepBridge : SublevelStep X V O hBridge.dom hBridge.phi hEnt.u1 hEnt.u0 :=
+    ⟨Eq.mp (congrArg (fun d => d hEnt.u0) (Eq.symm hDomEq)) hEntRes.1.1,
+     ⟨Eq.mp (congrArg (fun d => d hEnt.u1) (Eq.symm hDomEq)) hEntRes.1.2.1,
+      Eq.mp (congrArg (fun f => O.le (f hEnt.u1) (f hEnt.u0)) (Eq.symm hPhiEq)) hEntRes.1.2.2⟩⟩
+  let hErrBridge : O.le (hBridge.err hEnt.u1) (hBridge.gap (hBridge.phi hEnt.u0)) :=
+    coercive_sublevel_to_error_bound X V O hBridge hEnt.u0 hEnt.u1 hStepBridge
+  ⟨open_port_flux_insertion_conserves Pt X V O G A reg1 reg2 hDisj extOf hAdd fluxLaw hEnt.u1,
+   ⟨hTransRes.1,
+    ⟨hTransRes.2.1,
+     ⟨hEntRes.1,
+      Eq.mp (congrArg (fun f => O.le (hBridge.err hEnt.u1) (hBridge.gap (f hEnt.u0))) hPhiEq) hErrBridge⟩⟩⟩⟩
+
+-- L2H.3：末端多尺度代表体元窗口与受限定工况约化叶节点（严禁倒灌 L2H.1 与 L2H.2 上游通用基础）
 
 /-- L2H 可选建模假设载体：正测度代表体元（REV）平均场三尺度分离假设（微观尺度 < REV 下界 ≤ 控制体体积 ≤ 宏观尺度）。 -/
 structure PositiveMeasureRevHyp
@@ -2053,8 +2396,86 @@ theorem positive_rev_excludes_subscale_volume
             (O.lt_of_lt_of_le O.zero H.vRev (H.region.volOf H.region.inRegion) hRevPos H.above_rev))
           (O.le_refl O.zero)⟩⟩⟩⟩
 
+/-- L2H 可选建模假设载体：末端受限定工况约化叶节点假设（母平衡系统在区域约束残差归零前提下单向导出约化控制方程，统一覆盖等容无散、平面应变、准静态电磁等特定工况简化，严禁倒灌至上游通用收支与本构层）。 -/
+structure GuardedRegimeReductionHyp
+    (Sys : Type u) (Pt : Type v) (Val : Type v) (V : Type w) (O : OrderedValueDomain V) where
+  region : PositiveVolumeRegion Pt V O
+  parentBalance : Sys → Prop
+  regimeGuard : Sys → Prop
+  reducedEq : Sys → Prop
+  guardOp : (Pt → Val) → Pt → V
+  stateField : Sys → Pt → Val
+  guard_zero_on_region :
+    ∀ (s : Sys), regimeGuard s → ZeroOnRegion Pt Val V O region.inRegion guardOp (stateField s)
+  sound_under_guard :
+    ∀ (s : Sys), parentBalance s → regimeGuard s → reducedEq s
+
+/-- L2H 非空见证：GuardedRegimeReductionHyp 结构存在有限可满足实例。 -/
+theorem guardedRegimeReductionHyp_nonempty :
+    Nonempty (GuardedRegimeReductionHyp Bool Int Int Int intOrderedValueDomain) :=
+  ⟨{
+    region := {
+      inRegion := fun x => (0 : Int) < x
+      samplePt := 1
+      sample_in := by decide
+      volOf := fun _ => 2
+      vmin := 1
+      vmin_pos := by decide
+      vol_ge_vmin := by decide
+    }
+    parentBalance := fun b => b = true ∨ b = false
+    regimeGuard := fun b => b = true
+    reducedEq := fun b => b = true ∨ b = false
+    guardOp := fun f p => f p
+    stateField := fun b _ => if b then 0 else 1
+    guard_zero_on_region := fun s hs _ _ => by cases hs; rfl
+    sound_under_guard := fun _ hP _ => hP
+  }⟩
+
+/-- L2H 定理：当母平衡与约化限定条件同时成立时，受限定工况约化单向导出约化控制方程成立、控制体体积非零，且区域内任意有限采样点列表的约化约束残差累加和恒为零元。 -/
+theorem guarded_regime_reduction_forward
+    (Sys : Type u) (Pt : Type v) (Val : Type v) (V : Type w) (O : OrderedValueDomain V)
+    (H : GuardedRegimeReductionHyp Sys Pt Val V O)
+    (s : Sys) (hParent : H.parentBalance s) (hGuard : H.regimeGuard s)
+    (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → H.region.inRegion p) :
+    H.reducedEq s ∧
+    H.region.volOf H.region.inRegion ≠ O.zero ∧
+    sumList V O (List.map (H.guardOp (H.stateField s)) pts) = O.zero :=
+  ⟨H.sound_under_guard s hParent hGuard,
+   ⟨positiveVolumeRegion_vol_ne_zero Pt V O H.region,
+    zero_on_region_list_sum_zero Pt Val V O H.region.inRegion H.guardOp (H.stateField s)
+      (H.guard_zero_on_region s hGuard) pts hPts⟩⟩
+
+/-- L2H 有限反例：受限定约化子模型的派生方程成立不反推真实母系统满足约化限定条件（阻断以约化方程残差归零循环反证约化假设成立）。 -/
+theorem reduced_equation_not_proves_regime_guard_witness :
+    ∃ (H : GuardedRegimeReductionHyp Bool Int Int Int intOrderedValueDomain) (s : Bool),
+      H.parentBalance s ∧
+      H.reducedEq s ∧
+      ¬ H.regimeGuard s ∧
+      H.guardOp (H.stateField s) H.region.samplePt ≠ intOrderedValueDomain.zero :=
+  ⟨{
+    region := {
+      inRegion := fun x => (0 : Int) < x
+      samplePt := 1
+      sample_in := by decide
+      volOf := fun _ => 2
+      vmin := 1
+      vmin_pos := by decide
+      vol_ge_vmin := by decide
+    }
+    parentBalance := fun b => b = true ∨ b = false
+    regimeGuard := fun b => b = true
+    reducedEq := fun b => b = true ∨ b = false
+    guardOp := fun f p => f p
+    stateField := fun b _ => if b then 0 else 1
+    guard_zero_on_region := fun s hs _ _ => by cases hs; rfl
+    sound_under_guard := fun _ hP _ => hP
+  },
+   false,
+   ⟨Or.inr rfl, ⟨Or.inr rfl, ⟨by decide, by decide⟩⟩⟩⟩
+
 -- =====================================================================
--- L2E：观测辨识、受控消融归因、验证分离与全周期对称摊销比较（与 L2H 互不引用）
+-- L2E：无物理只读观测辨识、受控消融归因、验证分离与全周期摊销评测旁路（L2E.1 -> L2E.2 -> L2E.3 -> L2E.4；与 L2H 互不引用）
 -- =====================================================================
 
 /-- L2E 推论：多个检验器共享同一有损观测表征时，其全称合取仍经该映射分解且无法区分同像异质样本。 -/
@@ -2065,6 +2486,68 @@ theorem same_repr_multi_checker_nonseparable
     ¬ (∀ (x : X), (∀ (i : Idx), checkers i x) ↔ C.target x) :=
   many_to_one_indistinguishable X R C (fun x => ∀ (i : Idx), checkers i x)
     (factorsThrough_indexed_forall Idx X R C.proj checkers hEach)
+
+/-- L2E 定理：若观测通道映射满足单射性，则任意目标谓词均可经由该观测通道拉回分解（恢复可辨识性）。 -/
+theorem injective_channel_restores_factors_through
+    (X : Type u) (R : Type v) (proj : X → R) (target : X → Prop)
+    (hInj : Injective X R proj) :
+    FactorsThrough X R proj target :=
+  ⟨fun r => ∃ (y : X), proj y = r ∧ target y,
+   fun x =>
+     ⟨fun hx => ⟨x, ⟨rfl, hx⟩⟩,
+      fun ⟨y, hyEq, hyT⟩ => Eq.mp (congrArg target (hInj y x hyEq)) hyT⟩⟩
+
+/-- L2E 结构：零状态写回的只读观测旁路（单步演化与诊断读出严格解耦，观测频次不改写本体演化轨迹）。 -/
+structure ReadOnlyObservationChannel (State : Type u) (Obs : Type v) where
+  evolve : State → State
+  observe : State → Obs
+  stepWithDiag : Bool → State → State × Option Obs
+  zero_feedback :
+    ∀ (emit : Bool) (s : State),
+      (stepWithDiag emit s).1 = evolve s ∧
+      (emit = true → (stepWithDiag emit s).2 = some (observe (evolve s)))
+
+/-- L2E 非空见证：ReadOnlyObservationChannel 结构存在有限可满足实例。 -/
+theorem readOnlyObservationChannel_nonempty :
+    Nonempty (ReadOnlyObservationChannel Int Int) :=
+  ⟨{
+    evolve := fun s => s + 1
+    observe := fun s => s
+    stepWithDiag := fun emit s => (s + 1, if emit then some (s + 1) else none)
+    zero_feedback := fun emit s =>
+      ⟨rfl, fun hEmit => by cases hEmit; rfl⟩
+  }⟩
+
+/-- L2E 辅助函数：纯本体演化算子执行 n 步迭代。 -/
+def iterateEvolution (State : Type u) (evolve : State → State) : Nat → State → State
+  | 0, s => s
+  | Nat.succ k, s => iterateEvolution State evolve k (evolve s)
+
+/-- L2E 辅助函数：按给定诊断发射布尔表 sched 执行只读观测旁路步进。 -/
+def runDiagnosticSchedule
+    (State : Type u) (Obs : Type v) (Ch : ReadOnlyObservationChannel State Obs) :
+    List Bool → State → State
+  | [], s => s
+  | emit :: rest, s => runDiagnosticSchedule State Obs Ch rest (Ch.stepWithDiag emit s).1
+
+/-- L2E 定理：只读零回灌观测旁路在任意诊断输出时刻表下，终态严格等于同等步数的无诊断本体演化（轨迹与诊断频次完全无关）。 -/
+theorem readonly_schedule_trajectory_invariance
+    (State : Type u) (Obs : Type v) (Ch : ReadOnlyObservationChannel State Obs) :
+    ∀ (sched : List Bool) (s0 : State),
+      runDiagnosticSchedule State Obs Ch sched s0 =
+        iterateEvolution State Ch.evolve sched.length s0
+  | [], _ => rfl
+  | emit :: rest, s0 =>
+    Eq.trans
+      (congrArg (fun st => runDiagnosticSchedule State Obs Ch rest st) (Ch.zero_feedback emit s0).1)
+      (readonly_schedule_trajectory_invariance State Obs Ch rest (Ch.evolve s0))
+
+/-- L2E 有限反例：当诊断或重映反馈向状态演化写回非零扰动时，同等步数的不同诊断频次表产生严格分叉的终态轨迹。 -/
+theorem feedback_perturbation_breaks_schedule_invariance_witness :
+    ∃ (stepWithFeedback : Bool → Int → Int) (s0 : Int),
+      List.foldl (fun st emit => stepWithFeedback emit st) s0 [true, true] ≠
+      List.foldl (fun st emit => stepWithFeedback emit st) s0 [false, false] :=
+  ⟨fun emit s => if emit then s + 1 else s, 0, by decide⟩
 
 /-- L2E 结构：复合假设与多辅助通道观测失配及单因子受控消融包。 -/
 structure HolisticAblationBundle (U : Type u) (A : Type v) (Idx : Type w) (Obs : Type u) where
@@ -2274,5 +2757,37 @@ theorem amortized_n_query_cost_bounds
   ⟨hParts.1,
    ⟨hParts.2,
     nonneg_list_sum_dominates_member V O (repeatAdd V O n cBase) offlineCosts hOff hParts.1⟩⟩
+
+/-- L2E 顶层综合定理：当全部查询任务严格位于独立确认集内且满足强基线覆盖与非负全周期成本上界时，同步保证零标定泄漏、全部查询在新方法下达标，且离线总和、离线各分项与在线批量总开销均不高于强基线总成本。 -/
+theorem leakage_free_amortized_qualification
+    (Task : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (Sep : CalibrationValidationSeparation Task)
+    (C : AmortizedLifecycleCostSpec Task V O)
+    (hHeldOut : ∀ (q : Task), List.Mem q C.queries → Sep.valSet q) :
+    (∀ (q : Task), List.Mem q C.queries → ¬ Sep.calSet q ∧ C.baseline.qualNew q) ∧
+    O.le (sumList V O C.offlineCosts) (sumList V O (List.map C.baseCost C.queries)) ∧
+    O.le (sumList V O (List.map C.onlineCost C.queries)) (sumList V O (List.map C.baseCost C.queries)) ∧
+    (∀ (c : V), List.Mem c C.offlineCosts → O.le c (sumList V O (List.map C.baseCost C.queries))) :=
+  let hCost := amortized_lifecycle_cost_bounds Task V O C
+  ⟨fun q hq => ⟨validation_sample_not_in_calibration Task Sep q (hHeldOut q hq), hCost.1 q hq⟩,
+   ⟨hCost.2.1, ⟨hCost.2.2.1, hCost.2.2.2⟩⟩⟩
+
+/-- L2E 终端综合定理：联立只读零回灌观测轨迹不变性、留出确认零标定泄漏与强基线全周期摊销成本上界，确立 L2E 向 L3 终端单向汇合的无污染评测判据。 -/
+theorem readonly_heldout_amortized_qualification
+    (State : Type u) (Obs : Type v) (Task : Type u) (V : Type v) (O : OrderedValueDomain V)
+    (Ch : ReadOnlyObservationChannel State Obs)
+    (sched : List Bool) (s0 : State)
+    (Sep : CalibrationValidationSeparation Task)
+    (C : AmortizedLifecycleCostSpec Task V O)
+    (hHeldOut : ∀ (q : Task), List.Mem q C.queries → Sep.valSet q) :
+    runDiagnosticSchedule State Obs Ch sched s0 =
+      iterateEvolution State Ch.evolve sched.length s0 ∧
+    (∀ (q : Task), List.Mem q C.queries → ¬ Sep.calSet q ∧ C.baseline.qualNew q) ∧
+    O.le (sumList V O C.offlineCosts) (sumList V O (List.map C.baseCost C.queries)) ∧
+    O.le (sumList V O (List.map C.onlineCost C.queries)) (sumList V O (List.map C.baseCost C.queries)) ∧
+    (∀ (c : V), List.Mem c C.offlineCosts → O.le c (sumList V O (List.map C.baseCost C.queries))) :=
+  let hQual := leakage_free_amortized_qualification Task V O Sep C hHeldOut
+  ⟨readonly_schedule_trajectory_invariance State Obs Ch sched s0,
+   ⟨hQual.1, ⟨hQual.2.1, ⟨hQual.2.2.1, hQual.2.2.2⟩⟩⟩⟩
 
 end CaeAxioms.Core

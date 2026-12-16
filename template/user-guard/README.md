@@ -13,7 +13,7 @@
 | `skills/cae-interop/` | 四端探测、纯只读 CC Switch 识别、零上下文离线 HTML 选型卡（`--card`）与跨端执行 |
 | `skills/cae-history/` | 独立轻量私人历史归档、虚拟挂载盘安全覆写、离线只读诊断、本机 FTS5 检索、只读 `since` 增量盘点与定时补扫（使用 Python 3.14 内置 `compression.zstd`） |
 | `skills/cae-writing/` | 科学计算与工程软件三阶段写作规范及体裁参考手册 |
-| `skills/cae-axioms/` | 受控术语词表、分层逻辑案例库（`cases/cases.jsonl`）、文稿前提与课题活档案核验，以及 Lean 4.36.0 内核重放技能 |
+| `skills/cae-axioms/` | 带类型相继式推导图与声明式有限反模型核验（`check-ir`、`export-packet`）、受控术语词表、五元八分册案例库（`cases/cases.jsonl`）、四层形式规格手册、文稿前提与课题活档案审计及 Lean 4.36.0 内核重放技能 |
 
 ## 说明
 

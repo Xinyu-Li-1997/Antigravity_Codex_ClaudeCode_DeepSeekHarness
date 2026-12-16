@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import io
 import json
 import os
 import sqlite3
@@ -497,7 +499,7 @@ class TestL2Interop(unittest.TestCase):
 
     def test_stateless_no_resume_and_four_client_session_isolation(self) -> None:
         # 1. --resume 与 resume 参数已彻底移除，不留会话持久化绕过后门
-        with self.assertRaises(SystemExit):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             peer_agent._build_parser().parse_args(["--target", "codex", "--resume", "sess-1"])
         self.assertNotIn("resume", inspect.signature(peer_agent.build_command).parameters)
         self.assertNotIn("resume", inspect.signature(peer_agent.run_peer).parameters)

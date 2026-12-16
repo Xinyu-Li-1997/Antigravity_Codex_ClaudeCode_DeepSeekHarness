@@ -17,8 +17,9 @@ abstract: >-
   background invocation, and a standalone private cloud history archiver across
   Antigravity, Codex, Claude Code, and DeepSeek Harness. All runtime utilities
   rely exclusively on the Python 3.14 standard library on Windows and Linux,
-  preserving user customizations while isolating a polymorphic Schema v2 axiom
-  and mechanism-case verifier backed by Lean 4.36.0 kernel replay.
+  preserving user customizations while isolating an open-port polymorphic
+  Schema v2 axiom verifier and typed sequent DAG engine backed by Lean 4.36.0
+  kernel replay.
 keywords:
   - scientific-computing
   - computer-aided-engineering

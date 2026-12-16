@@ -2,8 +2,9 @@
 name: cae-axioms
 description: >
   面向形式逻辑、计算数学、连续介质力学建模与双层课题活档案治理的按需受控术语与公理核验技能。
-  提供五级语法词类与声明式多态词表、单向依赖图检查、五元八分册机制案例库、科研文稿前提假设与反例作用域核对、
-  课题 `.cae/project_anchors.md` 四节单源指针审计（`audit-anchors`），以及零外部依赖的 Lean 4.36.0 三模块及外部目标内核重放审计。
+  提供带类型相继式推导图前提赤字与声明式有限反模型演算核（`check-ir` 与 `export-packet`）、五级语法词类与声明式多态词表、
+  单向依赖图检查、五元八分册机制案例库、科研文稿前提假设与反例作用域核对、课题 `.cae/project_anchors.md` 四节单源指针审计（`audit-anchors`），
+  以及零外部依赖的 Lean 4.36.0 三模块及外部目标内核重放审计。
   在用户要求形式化核验、核心推导审查或点名重整课题活档案时按需调用。
 ---
 
@@ -16,10 +17,10 @@ description: >
 1. **上下位严格单向防污染**：
    - `L0` 形式逻辑与集合映射层的概念定义与公开定理类型签名完全不引入具体算术或布尔载体（`Int`、`Nat`、`Bool` 禁入；仅结构体 `Nonempty` 与存在性见证证明体内部可用 `Bool` 实例化，仍严禁 `Int`、`Nat`），独立承载商映射拉回分解、七分条件角色与载体勘误独立性；`L1`、`L2H`、`L2E` 上位概念与定理统一建立在显式多态承载结构（`OrderedValueDomain`、`AdditiveCancelGroup`、`IntegralDomain` 等）之上，`整数`（`L1.Int`）置于 `L1` 末尾且不作为任何上位或同层概念的依赖项，仅用于离散计数、可满足性见证与有限反例构造。
    - 上游公共层（`lexicon/concepts.jsonl`、`cases/packs/` 编译生成的 `cases/cases.jsonl` 及 `docs/axiom-column/`）严禁混入具体课题文件路径、Git 提交哈希与实验批次号；下游课题层（`.cae/project_anchors.md`）不得把局部代码限制或特设坐标选图反向写入上位建模假设。
-2. **严格区分纯数学定理与可选建模假设**：除形式逻辑（`L0`）与通用计算数学定理（`L1`）外，凡涉及有限控制区域不交剖分可加性、伽利略平行轴变换、运动奇异面动量跳跃、不可压缩简化、状态方程闭合、半正定耗散输运、凸数学熵耗散与正测度代表体元尺度分离的条件，一律登记为可选建模假设（`H`），不得在缺乏全局一致误差证明的情况下写作由上游方程直接推出。
+2. **严格区分纯数学定理与可选建模假设**：除形式逻辑（`L0`）与通用计算数学定理（`L1`，其中 `L1.1–L1.2` 纯代数层零区域与零度量早绑，`L1.3–L1.4` 仅引入无物理抽象区域、流形回缩与一致收敛）外，凡涉及正体积有限控制区域不交剖分可加收支与开放通量端口、伽利略平行轴变换、运动奇异面动量跳跃、可测状态本构单值闭合、可逆零耗散与半正定耗散输运、凸数学熵耗散、正测度代表体元尺度分离以及末端受限定连续介质约化子模型（如等容无散或准静态约化）的条件，一律按 `L2H.1 -> L2H.2 -> L2H.3` 演绎生长序登记为可选建模假设（`H`）；观测与评测分支统一按 `L2E.1 -> L2E.2 -> L2E.3 -> L2E.4` 从只读零回灌观测通道单向推演至多查询摊销覆盖，不得在缺乏全局一致误差证明的情况下写作由上游方程直接推出。
 3. **五级语法词类约束、声明式签名与单向无环定义**：受控词表按 `L0 -> L1 -> (L2H 或 L2E) -> L3` 单向偏序组织，同层引用须满足严格序号偏序，禁止循环定义与自指；词条结构摘要 `cid`（`h_<12hex>`）由层级、词类、概念类别、规范化参数、前提条件、待定项、定义词元及声明式 `lean_sig` 共同计算。所有派生定义句均须令全部声明参数与约束变元真实受绑。
-4. **单源 Lean 4.36.0 三模块内核核验与外部课题审计**：词表声明式 `lean_sig` 单源确定性导出为 `lean/GeneratedLexicon.lean`，与 `lean/CoreSignatures.lean`、`lean/CaseWitnesses.lean` 及可选外部课题模块（`--target <Mod>=<File.lean>`）一并交由固定版本 Lean 4.36.0 编译器及 `lean/KernelAudit.lean` 执行内核重放。核验要求导入白名单受控、零自定义全局公理、零隐式或类型类参数、结构体零孤立死字段、公开定理零未使用前提参数、全部归纳结构体配齐公开零前提 `Nonempty` 见证，并双向核对词表依赖与内核 `decl_used_constants` 一致。
-5. **诚实定位与标准公理披露**：本技能定位为前提显式化、上下位防污染、表观佯谬消解与反例边界核验库，用于拦截概念偷换、条件遗漏与跨层倒灌，不替代具体偏微分方程的分析适定性证明或独立物理实验确认；Lean 4.36.0 内核重放允许内置标准经典公理 `propext`、`Classical.choice` 与 `Quot.sound`，严禁任何自定义公理。
+4. **带类型相继式推导图演算与单源 Lean 4.36.0 内核重放**：内置 `scripts/sequent_engine.py` 支持对 `typed_sequent_dag_ir_v1` 推导图执行端口 α-全等拼装、22 条标准逻辑与等式规则检查、保守函数 `exists_unique` 存在唯一性检查、词表概念引用与层域越界校验（`concept_cids`）、前提赤字（$\Delta_{\mathrm{deficit}} = \Gamma_{\mathrm{actual}} \setminus \Gamma_{\mathrm{claimed}}$）与降格相继式生成、声明式有限模型求值（严格限定于 `declared_finite_model` 作用域）及净室翻译保真包导出（`export-packet`）。词表声明式 `lean_sig` 单源确定性导出为 `lean/GeneratedLexicon.lean`，与 `lean/CoreSignatures.lean`、`lean/CaseWitnesses.lean`、相继式对象级证明绑定（`builtin_lean_theorem` 内置定理直绑与 `lean_file` 外部定理文件，均执行层级越界静态与内核常量双重审计）及可选外部课题模块（`--target <Mod>=<File.lean>`）一并交由固定版本 Lean 4.36.0 编译器及 `lean/KernelAudit.lean` 执行内核重放，要求导入白名单受控、零自定义全局公理、零隐式或类型类参数、结构体零孤立死字段、公开定理零未使用前提参数、全部归纳结构体配齐公开零前提 `Nonempty` 见证，并按 14 级演绎子层双向核对词表依赖与内核 `decl_used_constants` 一致。
+5. **诚实定位与标准公理披露**：本技能定位为前提显式化、上下位防污染、分步推导赤字清算、表观佯谬消解与反例边界核验库，用于拦截概念偷换、条件遗漏与跨层倒灌，不替代具体偏微分方程的分析适定性证明或独立物理实验确认；有限模型求值结果严格标记 `scope = declared_finite_model`，严禁向无限论域无声外推；Lean 4.36.0 内核重放允许内置标准经典公理 `propext`、`Classical.choice` 与 `Quot.sound`，严禁任何自定义公理。
 
 ## 概念类别与五元案例分类
 
@@ -75,6 +76,11 @@ Schema v2 机制案例库按**五元互斥形态（`kind`）**组织为八个跨
 
 # 8. 按需导出含本机 cases.local.jsonl 的离线交互式全貌 HTML
 {{AXIOMS_CMD}} export-panorama --include-local --output .cae/axiom-panorama.html
+
+# 9. 带类型相继式推导图核验、前提赤字清算、声明式有限反模型求值与净室翻译保真包导出
+{{AXIOMS_CMD}} check-ir --self-test
+{{AXIOMS_CMD}} check-ir --ir derivation.ir.json --project-root . --run-lean --output-md report.md
+{{AXIOMS_CMD}} export-packet --ir derivation.ir.json --project-root . --output-dir .cae/faithfulness-packet
 ```
 
 ## 反稻草人与防越权保真核查清单
@@ -84,7 +90,7 @@ Schema v2 机制案例库按**五元互斥形态（`kind`）**组织为八个跨
 1. **原文目标结论锁定**：先逐字摘录作者实际声称的目标命题与适用前提，核对所构造的反例否定的是目标命题本身（`target_claim`），还是仅否定辅助中间引理（`intermediate_lemma`），或是提醒开放自由变元不可擅自闭合（`open_premise_guard`）。禁止以中间引理反例或开放变元见证充当目标命题证伪。
 2. **载体勘误与逻辑谬误隔离**：排版笔误、公式复制错行、题注误贴或局部记号混写登记为 `carrier_erratum`（`target_truth_impact: "independent"`），仅要求勘误订正，不据此断言核心定理或实验主结论为假。
 3. **平均场与逐点陈述区分**：对体积平均、弱形式或统计平均陈述，须验证其真实论域（如正测度代表体元与分布导数），严禁按逐点强解标准制造稻草人反例。
-4. **诚实验证等级标注**：`KERNEL_VERIFIED` 仅可授予经固定版本 Lean 4.36.0 `KernelAudit.lean` 编译并内核重放通过的定理；凡未经编译内核重放的推演或草稿，须按实标注 `GRAPH_TYPECHECKED_UNCOMPILED`、`AST_ONLY` 或 `PROSE_ANALYSIS`，严禁宣称已完成机器证明。
+4. **诚实验证等级标注**：`KERNEL_VERIFIED` 仅可授予经固定版本 Lean 4.36.0 `KernelAudit.lean` 编译并内核重放通过的定理；声明式有限模型求值结果须标注 `VERIFIED_IN_FINITE_MODEL` 且限定作用域 `declared_finite_model`；凡未经编译内核重放的推演或草稿，须按实标注 `GRAPH_TYPECHECKED_UNCOMPILED`、`AST_ONLY` 或 `PROSE_ANALYSIS`，严禁宣称已完成一般论域机器证明。
 
 ## 双层活档案定期点名重整规程
 
@@ -133,7 +139,7 @@ Schema v2 机制案例库按**五元互斥形态（`kind`）**组织为八个跨
 
 | 分册文件 | 适用范围 |
 | --- | --- |
-| [layer0-logic-and-grammar.md](references/layer0-logic-and-grammar.md) | 形式逻辑、集合与商映射拉回分解、七分条件角色、上下位合取反驳界、载体勘误独立性与五级词类 |
-| [layer1-math-and-computation.md](references/layer1-math-and-computation.md) | 多态代数与抽象区域、凸域与采样正性、投影守恒与算子分裂、一致逆稳定、弯曲流形回缩与近似非结合加法 |
-| [layer2h-optional-hypotheses.md](references/layer2h-optional-hypotheses.md) | 无伽利略依赖控制体平衡、伽利略平行轴、带源项端口运动奇异面跳跃、解耦本构与输运、凸熵耗散与正测度代表体元 |
-| [layer2e-observation-and-comparison.md](references/layer2e-observation-and-comparison.md) | 同源有损表征多检验器不可分、多辅助通道单因子消融、标定确认分离、同度量强基线覆盖与多查询摊销总成本 |
+| [layer0-logic-and-grammar.md](references/layer0-logic-and-grammar.md) | 形式逻辑与相继式规则、定义域限定前提、前提赤字与共享根不可满足核、七分条件角色判定矩阵、商映射拉回、载体勘误与五级词类 |
+| [layer1-math-and-computation.md](references/layer1-math-and-computation.md) | 多态有序值域与代数载体、三条母线签名、凸域与采样正性、常数模态守恒、算子分裂、一致逆稳定、弯曲流形回缩与非结合舍入载体 |
+| [layer2h-optional-hypotheses.md](references/layer2h-optional-hypotheses.md) | 开放端口三级可选建模假设（`L2H.1` 无本构收支与奇异面跳跃、`L2H.2` 可测态本构与可逆/耗散输运及开放端口误差界、`L2H.3` 代表体元与末端受限定约化子模型） |
+| [layer2e-observation-and-comparison.md](references/layer2e-observation-and-comparison.md) | 只读零回灌观测通道、同源有损表征不可分、独立通道与翻译忠实边界、多辅助通道单因子消融、标定确认分离、强基线覆盖与多查询摊销成本 |

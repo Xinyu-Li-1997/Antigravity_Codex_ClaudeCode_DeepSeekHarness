@@ -126,6 +126,7 @@ jobs:
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-lean", "--check"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-cases", "--check"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-column"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "check-ir", "--self-test"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-panorama", "--check"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "audit-lean", "--run-lean"], cwd=repo, check=True)
 

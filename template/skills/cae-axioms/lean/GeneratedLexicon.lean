@@ -223,6 +223,11 @@ theorem thm_h_c1b6a50a71a3 (F : Type) (G : Type) (A : CaeAxioms.Core.AdditiveCan
     S.oplus (S.oplus a b) c ≠ S.oplus a (S.oplus b c) :=
   CaeAxioms.Core.approx_add_nonzero_gap_breaks_assoc F G A S a b c hGap
 
+/-- [L1/T 定理] 约束子流形多步回缩轨迹保持定理 (h_5f6fc7e2512a)；传递依赖假设：无（纯逻辑或纯数学定理） -/
+theorem thm_h_5f6fc7e2512a (X : Type) (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G) (M : CaeAxioms.Core.ManifoldRetractionSpec X G A) (dirs : List X) (u0 : X) (hOn : M.constraint u0 = A.zero) (hTan : CaeAxioms.Core.RetractedStepsTangent X G A M u0 dirs) :
+    M.constraint (CaeAxioms.Core.runRetractedSteps X G A M u0 dirs) = A.zero :=
+  CaeAxioms.Core.manifold_retraction_multistep_invariance X G A M dirs u0 hOn hTan
+
 /-- [L1/P] 整数 (h_9cac4fb6306d) -/
 abbrev Concept_h_9cac4fb6306d : Type := Int
 
@@ -249,19 +254,19 @@ theorem hyp_h_07980f436d3d_nonempty :
   match CaeAxioms.Core.partitionedAdditiveBalanceHyp_nonempty with
   | ⟨b⟩ => ⟨{ balance := b }⟩
 
-/-- [L2E/D] 复合假设与多辅助通道观测失配模型 (h_3f15c948611b) -/
-abbrev Concept_h_3f15c948611b (U : Type) (A : Type) (Idx : Type) (Obs : Type) : Type :=
-  CaeAxioms.Core.HolisticAblationBundle U A Idx Obs
+/-- [L2E/T 定理] 只读观测通道零回灌轨迹不变定理 (h_8065ca426096)；传递依赖假设：无（纯逻辑或纯数学定理） -/
+theorem thm_h_8065ca426096 (State : Type) (Obs : Type) (Ch : CaeAxioms.Core.ReadOnlyObservationChannel State Obs) (sched : List Bool) (s0 : State) :
+    CaeAxioms.Core.runDiagnosticSchedule State Obs Ch sched s0 = CaeAxioms.Core.iterateEvolution State Ch.evolve sched.length s0 :=
+  CaeAxioms.Core.readonly_schedule_trajectory_invariance State Obs Ch sched s0
 
 /-- [L2H/T 定理] 相邻控制体界面通量抵消 (h_d69de56b2f30)；传递依赖假设：不交剖分控制体广延量可加平衡假设、正体积有限控制区域假设 -/
 theorem thm_h_d69de56b2f30 (Pt : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G) (hBal : Hyp_h_07980f436d3d Pt V O G A) :
     A.add hBal.balance.bal1 hBal.balance.bal2 = hBal.balance.extOf (CaeAxioms.Core.DisjointUnion Pt hBal.balance.reg1.inRegion hBal.balance.reg2.inRegion) :=
   CaeAxioms.Core.adjacent_control_volume_flux_cancels Pt V O G A hBal.balance
 
-/-- [L2E/T 定理] 单因子受控消融归因定理 (h_70e08e69d85d)；传递依赖假设：无（纯逻辑或纯数学定理） -/
-theorem thm_h_70e08e69d85d (U : Type) (A : Type) (Idx : Type) (Obs : Type) (B : CaeAxioms.Core.HolisticAblationBundle U A Idx Obs) (u : U) (a : A) (k : Idx) (hHyp : B.hypValid u) (hOthers : ∀ (i : Idx), i ≠ k → B.auxValid i a) (hMismatch : ¬ B.compatible (B.predict u a) B.observed) :
-    ¬ B.auxValid k a :=
-  CaeAxioms.Core.single_factor_ablation_isolates_fault U A Idx Obs B u a k hHyp hOthers hMismatch
+/-- [L2E/D] 复合假设与多辅助通道观测失配模型 (h_3f15c948611b) -/
+abbrev Concept_h_3f15c948611b (U : Type) (A : Type) (Idx : Type) (Obs : Type) : Type :=
+  CaeAxioms.Core.HolisticAblationBundle U A Idx Obs
 
 /-- [L2H/H 可选建模假设] 正质量伽利略平行轴变换假设 (h_96009a1d9ecf)；待定项：界面应力与热流本构关系 -/
 structure Hyp_h_96009a1d9ecf (R : Type) (D : CaeAxioms.Core.IntegralDomain R) (O : CaeAxioms.Core.OrderedValueDomain R) where
@@ -272,16 +277,18 @@ theorem hyp_h_96009a1d9ecf_nonempty :
   match CaeAxioms.Core.galileanParallelAxisHyp_nonempty with
   | ⟨g⟩ => ⟨{ boost := g }⟩
 
-/-- [L2E/D] 标定集与确认集严格分离准则 (h_d41dfbfda2a6) -/
-abbrev Concept_h_d41dfbfda2a6 (S : Type) : Type := CaeAxioms.Core.CalibrationValidationSeparation S
+/-- [L2E/T 定理] 单因子受控消融归因定理 (h_70e08e69d85d)；传递依赖假设：无（纯逻辑或纯数学定理） -/
+theorem thm_h_70e08e69d85d (U : Type) (A : Type) (Idx : Type) (Obs : Type) (B : CaeAxioms.Core.HolisticAblationBundle U A Idx Obs) (u : U) (a : A) (k : Idx) (hHyp : B.hypValid u) (hOthers : ∀ (i : Idx), i ≠ k → B.auxValid i a) (hMismatch : ¬ B.compatible (B.predict u a) B.observed) :
+    ¬ B.auxValid k a :=
+  CaeAxioms.Core.single_factor_ablation_isolates_fault U A Idx Obs B u a k hHyp hOthers hMismatch
 
 /-- [L2H/T 定理] 伽利略变换缩放内能不变定理 (h_2bbee9200a75)；传递依赖假设：正质量伽利略平行轴变换假设 -/
 theorem thm_h_2bbee9200a75 (R : Type) (D : CaeAxioms.Core.IntegralDomain R) (O : CaeAxioms.Core.OrderedValueDomain R) (hGal : Hyp_h_96009a1d9ecf R D O) :
     hGal.boost.mass ≠ D.zero ∧ CaeAxioms.Core.scaledInternalEnergy R D hGal.boost.mass hGal.boost.momBoosted hGal.boost.twoEBoosted = CaeAxioms.Core.scaledInternalEnergy R D hGal.boost.mass hGal.boost.mom hGal.boost.twoE :=
   CaeAxioms.Core.galilean_scaled_internal_energy_invariant R D O hGal.boost
 
-/-- [L2E/D] 同度量标准强基线覆盖准则 (h_7dbd2ac17902) -/
-abbrev Concept_h_7dbd2ac17902 (Task : Type) : Type := CaeAxioms.Core.SymmetricBaselineSpec Task
+/-- [L2E/D] 标定集与确认集严格分离准则 (h_d41dfbfda2a6) -/
+abbrev Concept_h_d41dfbfda2a6 (S : Type) : Type := CaeAxioms.Core.CalibrationValidationSeparation S
 
 /-- [L2H/H 可选建模假设] 运动奇异面法向动量跳跃母假设 (h_0dee03c145ea)；待定项：界面毛细应力与黏性法向应力源项闭合、界面质量迁移速率表达式 -/
 structure Hyp_h_0dee03c145ea (R : Type) (D : CaeAxioms.Core.IntegralDomain R) (O : CaeAxioms.Core.OrderedValueDomain R) where
@@ -292,26 +299,20 @@ theorem hyp_h_0dee03c145ea_nonempty :
   match CaeAxioms.Core.movingSurfaceJumpHyp_nonempty with
   | ⟨j⟩ => ⟨{ jump := j }⟩
 
-/-- [L2E/T 定理] 多查询全周期摊销成本比较定理 (h_35adf4d3a941)；传递依赖假设：无（纯逻辑或纯数学定理） -/
-theorem thm_h_35adf4d3a941 (Task : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (C : CaeAxioms.Core.AmortizedLifecycleCostSpec Task V O) :
-    (∀ (q : Task), List.Mem q C.queries → C.baseline.qualNew q) ∧ O.le (CaeAxioms.Core.sumList V O C.offlineCosts) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ O.le (CaeAxioms.Core.sumList V O (List.map C.onlineCost C.queries)) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ (∀ (c : V), List.Mem c C.offlineCosts → O.le c (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries))) :=
-  CaeAxioms.Core.amortized_lifecycle_cost_bounds Task V O C
+/-- [L2E/D] 同度量标准强基线覆盖准则 (h_7dbd2ac17902) -/
+abbrev Concept_h_7dbd2ac17902 (Task : Type) : Type := CaeAxioms.Core.SymmetricBaselineSpec Task
 
 /-- [L2H/T 定理] 无界面源非零质量通量压力跳跃定理 (h_2e387e4fe5ca)；传递依赖假设：运动奇异面法向动量跳跃母假设 -/
 theorem thm_h_2e387e4fe5ca (R : Type) (D : CaeAxioms.Core.IntegralDomain R) (O : CaeAxioms.Core.OrderedValueDomain R) (hJump : Hyp_h_0dee03c145ea R D O) (hNoSource : hJump.jump.surfaceSource = D.zero) (hFlux : hJump.jump.j ≠ D.zero) (hDensityDiff : D.add hJump.jump.rho1 (D.neg hJump.jump.rho2) ≠ D.zero) :
     hJump.jump.rho1 ≠ D.zero ∧ hJump.jump.rho2 ≠ D.zero ∧ hJump.jump.dp ≠ D.zero :=
   CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump R D O hJump.jump hNoSource hFlux hDensityDiff
 
-/-- [L2H/H 可选建模假设] 不可压缩流动区域无散假设 (h_cdbec4c9adcd)；待定项：压力边界闭合条件 -/
-structure Hyp_h_cdbec4c9adcd (Pt : Type) (Vel : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where
-  flow : CaeAxioms.Core.IncompressibleFlowHyp Pt Vel V O
+/-- [L2E/T 定理] 多查询全周期摊销成本比较定理 (h_35adf4d3a941)；传递依赖假设：无（纯逻辑或纯数学定理） -/
+theorem thm_h_35adf4d3a941 (Task : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (C : CaeAxioms.Core.AmortizedLifecycleCostSpec Task V O) :
+    (∀ (q : Task), List.Mem q C.queries → C.baseline.qualNew q) ∧ O.le (CaeAxioms.Core.sumList V O C.offlineCosts) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ O.le (CaeAxioms.Core.sumList V O (List.map C.onlineCost C.queries)) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ (∀ (c : V), List.Mem c C.offlineCosts → O.le c (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries))) :=
+  CaeAxioms.Core.amortized_lifecycle_cost_bounds Task V O C
 
-theorem hyp_h_cdbec4c9adcd_nonempty :
-    Nonempty (Hyp_h_cdbec4c9adcd Int Int Int CaeAxioms.Core.intOrderedValueDomain) :=
-  match CaeAxioms.Core.incompressibleFlowHyp_nonempty with
-  | ⟨f⟩ => ⟨{ flow := f }⟩
-
-/-- [L2H/H 可选建模假设] 可测状态方程单值闭合假设 (h_4eea26b1f7d4)；待定项：具体物态方程函数形式与有效温压区间 -/
+/-- [L2H/H 可选建模假设] 可测状态本构单值闭合假设 (h_4eea26b1f7d4)；待定项：具体物态方程函数形式与有效温压区间 -/
 structure Hyp_h_4eea26b1f7d4 (Pt : Type) (X : Type) (Z : Type) (Y : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where
   eos : CaeAxioms.Core.MeasurableEosClosureHyp Pt X Z Y V O
 
@@ -319,6 +320,11 @@ theorem hyp_h_4eea26b1f7d4_nonempty :
     Nonempty (Hyp_h_4eea26b1f7d4 Int Int Int Int Int CaeAxioms.Core.intOrderedValueDomain) :=
   match CaeAxioms.Core.measurableEosClosureHyp_nonempty with
   | ⟨e⟩ => ⟨{ eos := e }⟩
+
+/-- [L2E/T 定理] 无泄漏强基线全周期摊销达标定理 (h_3307b2d82628)；传递依赖假设：无（纯逻辑或纯数学定理） -/
+theorem thm_h_3307b2d82628 (Task : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (Sep : CaeAxioms.Core.CalibrationValidationSeparation Task) (C : CaeAxioms.Core.AmortizedLifecycleCostSpec Task V O) (hHeldOut : ∀ (q : Task), List.Mem q C.queries → Sep.valSet q) :
+    (∀ (q : Task), List.Mem q C.queries → ¬ Sep.calSet q ∧ C.baseline.qualNew q) ∧ O.le (CaeAxioms.Core.sumList V O C.offlineCosts) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ O.le (CaeAxioms.Core.sumList V O (List.map C.onlineCost C.queries)) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ (∀ (c : V), List.Mem c C.offlineCosts → O.le c (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries))) :=
+  CaeAxioms.Core.leakage_free_amortized_qualification Task V O Sep C hHeldOut
 
 /-- [L2H/H 可选建模假设] 半正定耗散输运符号假设 (h_db522ce4d434)；待定项：黏性张量、导热系数或磁扩散率具体函数形式 -/
 structure Hyp_h_db522ce4d434 (Pt : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where
@@ -338,6 +344,11 @@ theorem hyp_h_0164f547b236_nonempty :
   match CaeAxioms.Core.convexEntropyDissipationHyp_nonempty with
   | ⟨e⟩ => ⟨{ entropy := e }⟩
 
+/-- [L2H/T 定理] 开放端口本构插入与强制桥接误差界定理 (h_6253787d63eb)；传递依赖假设：凸数学熵对单步耗散假设、不交剖分控制体广延量可加平衡假设、正体积有限控制区域假设、半正定耗散输运符号假设 -/
+theorem thm_h_6253787d63eb (Pt : Type) (X : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G) (hReg1 : Hyp_h_ca81afc2b2a4 Pt V O) (hReg2 : Hyp_h_ca81afc2b2a4 Pt V O) (hDisj : CaeAxioms.Core.Disjoint Pt hReg1.region.inRegion hReg2.region.inRegion) (extOf : CaeAxioms.Core.AbstractRegion Pt → G) (hAdd : extOf (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion) = A.add (extOf hReg1.region.inRegion) (extOf hReg2.region.inRegion)) (fluxLaw : X → G) (hTrans : Hyp_h_db522ce4d434 Pt V O) (hEnt : Hyp_h_0164f547b236 X V O) (hBridge : CaeAxioms.Core.CoerciveBridge X V O) (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → hTrans.transport.region.inRegion p) (hDomEq : hBridge.dom = hEnt.entropy.convexEntropy.inDom) (hPhiEq : hBridge.phi = hEnt.entropy.convexEntropy.phi) :
+    A.add (CaeAxioms.Core.plugOpenFluxPort Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hEnt.entropy.u1).bal1 (CaeAxioms.Core.plugOpenFluxPort Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hEnt.entropy.u1).bal2 = extOf (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion) ∧ O.le O.zero (CaeAxioms.Core.sumList V O (List.map hTrans.transport.dissRate pts)) ∧ (∀ (q : Pt), List.Mem q pts → O.le (hTrans.transport.dissRate q) (CaeAxioms.Core.sumList V O (List.map hTrans.transport.dissRate pts))) ∧ CaeAxioms.Core.SublevelStep X V O hEnt.entropy.convexEntropy.inDom hEnt.entropy.convexEntropy.phi hEnt.entropy.u1 hEnt.entropy.u0 ∧ O.le (hBridge.err hEnt.entropy.u1) (hBridge.gap (hEnt.entropy.convexEntropy.phi hEnt.entropy.u0)) :=
+  CaeAxioms.Core.coupled_balance_transport_entropy_error_bound Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hTrans.transport hEnt.entropy hBridge pts hPts hDomEq hPhiEq
+
 /-- [L2H/H 可选建模假设] 正测度代表体元尺度分离假设 (h_54e3924d2129)；待定项：代表体元最小正测度下界标定值与相间界面面积闭合 -/
 structure Hyp_h_54e3924d2129 (Pt : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where
   rev : CaeAxioms.Core.PositiveMeasureRevHyp Pt V O
@@ -346,6 +357,15 @@ theorem hyp_h_54e3924d2129_nonempty :
     Nonempty (Hyp_h_54e3924d2129 Int Int CaeAxioms.Core.intOrderedValueDomain) :=
   match CaeAxioms.Core.positiveMeasureRevHyp_nonempty with
   | ⟨r⟩ => ⟨{ rev := r }⟩
+
+/-- [L2H/H 可选建模假设] 受限定连续介质约化子模型假设 (h_cf39d4e6c415)；待定项：具体运动学或本构约化限定阈值、母系统未约化全方程独立误差界 -/
+structure Hyp_h_cf39d4e6c415 (Sys : Type) (Pt : Type) (Val : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where
+  reduction : CaeAxioms.Core.GuardedRegimeReductionHyp Sys Pt Val V O
+
+theorem hyp_h_cf39d4e6c415_nonempty :
+    Nonempty (Hyp_h_cf39d4e6c415 Bool Int Int Int CaeAxioms.Core.intOrderedValueDomain) :=
+  match CaeAxioms.Core.guardedRegimeReductionHyp_nonempty with
+  | ⟨r⟩ => ⟨{ reduction := r }⟩
 
 -- [X 禁用含混词] 热力学熵 (h_46e3af4221b2): 脱离准静态平衡路径时缺乏态函数存在唯一性证明；连续介质建模应直接声明可测状态变量的状态方程闭合、耗散输运符号或凸数学熵对耗散假设
 -- [X 禁用含混词] 热力学第一性原理 (h_b535c92da582): 无法自行闭合连续介质控制方程，不能替代显式本构与边界假设

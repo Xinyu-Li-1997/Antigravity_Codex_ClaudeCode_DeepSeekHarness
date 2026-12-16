@@ -22,6 +22,7 @@ concept_cids:
   - h_ad41d51bca74
   - h_aac439b2e87c
   - h_c1b6a50a71a3
+  - h_5f6fc7e2512a
 case_ids:
   - CAE-L1-0017
   - CAE-L1-0018
@@ -33,6 +34,7 @@ case_ids:
   - CAE-L1-0024
   - CAE-L1-0025
   - CAE-L1-0026
+  - CAE-L1-0027
 lean_theorems:
   - CaeAxioms.Core.exists_forall_implies_forall_exists
   - CaeAxioms.Core.sublevel_step_intro
@@ -42,12 +44,16 @@ lean_theorems:
   - CaeAxioms.Core.zero_residual_nonunique_counterexample
   - CaeAxioms.Core.pointwise_not_uniform_quantifier_order
   - CaeAxioms.Core.uniform_mesh_family_error_bound
+  - CaeAxioms.Core.uniform_inverse_family_error_bound
   - CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence
+  - CaeAxioms.Core.orthog_decomp_induces_approx_lower_bound
   - CaeAxioms.Core.subspace_approx_not_below_best_bound
   - CaeAxioms.Core.tangent_step_drifts_off_curved_manifold
   - CaeAxioms.Core.manifold_retraction_stays_on_manifold
+  - CaeAxioms.Core.manifold_retraction_multistep_invariance
   - CaeAxioms.Core.curved_parabola_chord_off_manifold_counterexample
   - CaeAxioms.Core.approx_add_nonzero_gap_breaks_assoc
+  - CaeAxioms.Core.inexact_arithmetic_perturbed_error_bound
   - CaeAxioms.Witnesses.span_sampling_trapped_in_subspace_orthogonal_complement
   - CaeAxioms.Witnesses.nonsmooth_limiter_newton_two_cycle_witness
   - CaeAxioms.Witnesses.nonassoc_rounding_breaks_reflection_symmetry
@@ -56,45 +62,102 @@ verification_status: "KERNEL_VERIFIED"
 
 # 专题五：量词次序与网格族一致稳定、弯曲流形曲率回缩及非结合舍入破缺
 
-从单步稳定、单网格误差控制走向网格加密族一致收敛、弯曲非线性约束流形演化与有限精度浮点运行，数值分析的每一步跨越都伴随隐藏前提的急剧增强。本专题沿着**母线 A**（`L0` 量词次序不可逆向 `L1` 逼近理论的纵向投射），首先剖析泛函下降、单网稳定与网格族一致收敛之间的四道逻辑断层，随后转入有限维逼近子空间下界、弯曲约束流形的二阶曲率偏离与法向回缩保持、非光滑牛顿迭代极限环，以及精确算术与近似舍入载体的结合律破缺。
+本专题汇编 `L0` 母线 A 向 `L1` 逼近与稳定理论的纵向投射，以及有限维逼近子空间下界、弯曲约束流形回缩、非光滑牛顿迭代与非结合近似算术载体四组机制。上位多态载体定义见 `template/skills/cae-axioms/references/layer1-math-and-computation.md`。
 
-## 从子水平集到网格族一致收敛：四道不可省略的逻辑桥梁
+## 一、子水平集桥接、固定网格逆稳定与网格族一致收敛（母线 A `L1` 投射）
 
-1. **泛函单步不增只锁定子水平集，不自动控制误差**：若迭代状态满足 $\phi(u_1) \le \phi(u_0)$（`SublevelStep`，`CaeAxioms.Core.sublevel_step_intro`，`CAE-L1-0017`），在缺乏目标泛函与误差度量之间的单调强制转换界（`CoerciveBridge`）时，哪怕目标泛函严格下降，新状态到真实参考解的偏差仍可远超给定容差。`CaeAxioms.Core.unbridged_decrease_not_error_bound` 以 $\phi(x) = x^2$、误差度量 $e(x) = (x - 2)^2$、步进 $2 \to 0$ 与容差 $\varepsilon = 1$ 直接证伪无桥接推断：泛函由 $4$ 骤降至 $0$，误差却高达 $4 > 1$（`CAE-L1-0019`）。只有显式补齐单调强制转换界 $e(u) \le g(\phi(u))$，才由 `CaeAxioms.Core.coercive_sublevel_to_error_bound` 获得误差上界 $e(u_1) \le g(\phi(u_0))$（`CAE-L1-0018`）。
-2. **残差归零不保证解唯一，固定网格误差控制依赖逆有界性**：二次映射 $R(x) = x(x - 1)$ 在 $0$ 与 $1$ 两处同时为零，表明缺乏单射性时零残差不蕴涵解唯一（`CaeAxioms.Core.zero_residual_nonunique_counterexample`，`CAE-L1-0021`）。在固定网格尺度上，若满足多态度量公理 `IsMetric` 的离散算子逆有界性 `InverseStability`（$d(u, u_{\mathrm{ref}}) \le g(\|r(u)\|)$，且 $g$ 单调保零）与局部截断残差界 $\|r(u)\| \le b$ 同时成立，才推出固定尺度误差界 $d(u, u_{\mathrm{ref}}) \le g(b)$（`CaeAxioms.Core.discrete_error_upper_bound`，`CAE-L1-0020`）。
-3. **母线 A 澄清逐点或逐网稳定不能推出一致收敛**：`L0` 异类量词单向律 `CaeAxioms.Core.exists_forall_implies_forall_exists` 在自然数无穷域上首先表现为逐点收敛与一致收敛的严格分离（`CaeAxioms.Core.pointwise_not_uniform_quantifier_order`，`CAE-L1-0022`）：对关系 $\mathrm{Close}(x, n) \equiv (x \le n)$，每个位置 $x$ 只需取 $N = x$ 即可满足全部 $n \ge N$，却不存在任何统一常数 $N$ 同时覆盖 $x = N + 1$。
-4. **网格族一致逆稳定与发散增益无穷族反例**：将上述量词次序投射至网格加密族 $k \in \mathbb{N}$，`UniformMeshConvergenceSpec` 要求存在**独立于网格指标 $k$ 的单一单调保零增益函数** `unifGain`，方能由 `CaeAxioms.Core.uniform_mesh_family_error_bound` 推出全域一致误差界 $e_k \le g_{\mathrm{unif}}(b_k)$。反之，若仅在每个固定网格上各自成立逆稳定界 $e_k \le C_k r_k$，即使局部截断残差 $r_k = \frac{1}{k+1} \to 0$，只要稳定性增益因子随加密线性发散 $C_k = k + 1$，误差便恒定停留在 $e_k = 1$ 而绝不趋零（`CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence`，`CAE-L1-0023`）。
+### 1. 形式签名与前提域
 
-## 有限维逼近子空间的正交补误差下界
+- `SublevelStep`：$\phi(u_1) \le \phi(u_0)$；`CoerciveBridge`：存在单调转换函数 $g$ 使 $\forall u,\ e(u) \le g(\phi(u))$。
+- `InverseStability`：在满足多态度量公理 `IsMetric` 的空间上，$d(u, u_{\mathrm{ref}}) \le g(\|r(u)\|)$（$g$ 单调保零），叠加局部截断残差界 $\|r(u)\| \le b$。
+- `UniformMeshConvergenceSpec`：存在独立于网格指标 $k \in \mathbb{N}$ 的单一单调保零增益函数 $g_{\mathrm{unif}}$，满足 $\forall k,\ e_k \le g_{\mathrm{unif}}(r_k)$ 与 $r_k \le b_k$。
 
-在降阶建模、有限元或神经网络代理逼近中，无论系数优化达到何种精度，只要候选解受限于既定线性子空间 $V_h$，其相对目标状态的误差便不可能严格低于目标在子空间正交补方向上的固有最佳逼近界（`CaeAxioms.Core.subspace_approx_not_below_best_bound`，`CAE-L1-0024`）。
+### 2. 定理与纵向推导关系
 
-`CaeAxioms.Witnesses.span_sampling_trapped_in_subspace_orthogonal_complement` 在三维整格上直接给出全局下界证明：设快照张成子空间为 $xy$ 平面 $\{(c_1, c_2, 0)\}$，目标状态为 $(0, 0, 3)$，则对任意系数 $(c_1, c_2) \in \mathbb{Z}^2$，平方距离恒满足
+- **子水平集与强制桥接分离**（`CaeAxioms.Core.sublevel_step_intro`，`CAE-L1-0017`；`CaeAxioms.Core.coercive_sublevel_to_error_bound`，`CAE-L1-0018`）：仅由 $\phi(u_1) \le \phi(u_0)$ 只得子水平集驻留；补齐 `CoerciveBridge` 后推出 $e(u_1) \le g(\phi(u_0))$。
+- **固定尺度离散误差上界**（`CaeAxioms.Core.discrete_error_upper_bound`，`CAE-L1-0020`）：由 `InverseStability` 与 $\|r(u)\| \le b$ 导出 $d(u, u_{\mathrm{ref}}) \le g(b)$。
+- **母线 A 量词次序投射与指标化逆稳定族桥接**（`CaeAxioms.Core.exists_forall_implies_forall_exists` $\to$ `CaeAxioms.Core.uniform_mesh_family_error_bound`、`CaeAxioms.Core.uniform_inverse_family_error_bound`）：网格族一致收敛要求 $\exists g_{\mathrm{unif}}\,\forall k$，严格强于逐网格逆有界 $\forall k\,\exists C_k$；当逐网格 `InverseStability` 族共享同一与指标无关的增益函数时，直接导出一致网格族误差上界。
 
-$$c_1^2 + c_2^2 + (0 - 3)^2 \ge 9$$
+### 3. 构造性反模型与佯谬坐标分解表
 
-这一纯 `L1` 正交补下界直接支撑了专题七中的比较参照基线佯谬消解：改进优化器只能逼近该子空间内的最佳投影，绝无法突破由离散基函数本身锁定的固有正交补下界。
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L1-0017` | `positive` | 泛函单步不增锁定子水平集 | `CaeAxioms.Core.sublevel_step_intro` |
+| `CAE-L1-0018` | `positive` | 补齐强制桥接导出误差上界 | `CaeAxioms.Core.coercive_sublevel_to_error_bound` |
+| `CAE-L1-0019` | `counterexample` | `target_claim`（无强制桥接下降不控误差） | `CaeAxioms.Core.unbridged_decrease_not_error_bound`：$\phi(x) = x^2$、$e(x) = (x - 2)^2$、步进 $2 \to 0$、容差 $\varepsilon = 1$；泛函由 $4$ 降至 $0$，误差升至 $4 > 1$ |
+| `CAE-L1-0020` | `positive` | 固定尺度逆稳定与残差界闭合 | `CaeAxioms.Core.discrete_error_upper_bound` |
+| `CAE-L1-0021` | `counterexample` | `target_claim`（零残差不蕴涵解唯一） | `CaeAxioms.Core.zero_residual_nonunique_counterexample`：$R(x) = x(x - 1)$ 在 $x = 0$ 与 $x = 1$ 两处均为零 |
+| `CAE-L1-0022` | `counterexample` | `target_claim`（逐点逼近不蕴涵一致收敛） | `CaeAxioms.Core.pointwise_not_uniform_quantifier_order`：关系 $\mathrm{Close}(x, n) \equiv (x \le n)$ 在 $\mathbb{N}$ 上满足 $\forall x\,\exists N\,\forall n \ge N,\ x \le n$，但对任意固定 $N$ 在 $x = N + 1$ 处失败 |
+| `CAE-L1-0023` | `counterexample` | `target_claim`（逐网逆有界增益发散不收敛） | `CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence`：逐网残差 $r_k = \frac{1}{k+1} \to 0$，增益因子 $C_k = k + 1$ 随 $k$ 发散，误差恒为 $e_k = 1$ 不趋零 |
 
-## 弯曲约束流形上的切向曲率偏离与法向回缩机制
+### 4. 核验判据
 
-平坦线性子空间中沿零空间方向的线性步永远停留在子空间上；一旦约束集合是弯曲非线性流形 $\mathcal{M} = \{u \in X \mid C(u) = 0\}$，线性切向更新便立即失效（`CAE-L1-0025`）。
+- 仅证得目标函数下降或训练损失下降时，缺少 `CoerciveBridge` 不得宣称解误差满足容差。
+- 网格加密收敛证明必须给出与网格指标 $k$ 无关的一致稳定增益 $g_{\mathrm{unif}}$；逐网格逆有界不得替代一致稳定性。
 
-`CoreSignatures.lean` 中的 `ManifoldRetractionSpec` 摒弃将“回缩保流形”内置为前提字段的做法，转而从切向步的二阶曲率展开与法向补偿两个底层生成公理出发：
+## 二、有限维逼近子空间正交补误差下界
+
+### 1. 形式签名与前提域
+
+- 有限维线性逼近子空间 $V_h \subseteq V$，候选解 $u_h \in V_h$，目标状态 $u \in V$ 及其相对 $V_h$ 的固有最佳逼近下界 $d_{\min}(u, V_h)$。
+
+### 2. 定理与纵向推导关系
+
+- **正交能量分解诱导子空间逼近下界**（`CaeAxioms.Core.orthog_decomp_induces_approx_lower_bound`、`CaeAxioms.Core.subspace_approx_not_below_best_bound`，`CAE-L1-0024`）：由 `L1.1` 非负求和支配律与正交能量分解 $E(u - u_h) = E(u_{\parallel} - u_h) + E(u_{\perp})$ 直接构造子空间逼近下界，确立任意 $u_h \in V_h$ 满足 $d(u, u_h) \ge d_{\min}(u, V_h)$。本下界在 `L2E` 中支撑代理方法比较参照基线消解（专题七）。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L1-0024` | `positive` | 有限维子空间正交补误差下界 | `CaeAxioms.Core.subspace_approx_not_below_best_bound` 与 `CaeAxioms.Witnesses.span_sampling_trapped_in_subspace_orthogonal_complement`：快照张成 $xy$ 平面 $\{(c_1, c_2, 0)\}$，目标 $(0, 0, 3)$，对任意 $(c_1, c_2) \in \mathbb{Z}^2$ 满足 $c_1^2 + c_2^2 + (0 - 3)^2 \ge 9$ |
+
+### 4. 核验判据
+
+- 降阶模型或离散空间系数优化的误差下界评估须先核定目标在逼近子空间正交补上的固有投影残余；优化器改进仅作用于子空间内部。
+
+## 三、弯曲约束流形二阶曲率偏离、法向回缩与非光滑牛顿极限环
+
+### 1. 形式签名与前提域
+
+- `ManifoldRetractionSpec X G`：流形 $\mathcal{M} = \{u \in X \mid C(u) = 0\}$，可消去交换加法群 $(G, +, 0, -)$，配备两条底层生成公理（不将回缩保流形预设为输入字段）：
 
 $$C\bigl(\mathrm{tangentStep}(u, d)\bigr) = C(u) + DC(u)[d] + \kappa(u, d)$$
 
 $$C\bigl(\mathrm{retract}(u, d)\bigr) = C\bigl(\mathrm{tangentStep}(u, d)\bigr) - \kappa(u, d)$$
 
-由这两条生成公理与可消去交换加法群代数，Lean 4.36.0 内核同步证明了一对互补的非平凡定理：
-- **切向步偏离定理**（`CaeAxioms.Core.tangent_step_drifts_off_curved_manifold`）：即使起点严格落在流形上（$C(u) = 0$）且更新方向严格位于切空间零核中（$DC(u)[d] = 0$），只要二阶曲率余项非零（$\kappa(u, d) \neq 0$），便必然有 $C(\mathrm{tangentStep}(u, d)) = \kappa(u, d) \neq 0$，线性切向步无一例外会脱离弯曲流形；
-- **法向回缩保持定理**（`CaeAxioms.Core.manifold_retraction_stays_on_manifold`）：在相同前提 $C(u) = 0$ 与 $DC(u)[d] = 0$ 下，经法向补偿回缩后曲率余项 $\kappa(u, d)$ 与 $-\kappa(u, d)$ 经群逆元律精确抵消，严格导出 $C(\mathrm{retract}(u, d)) = 0$。
+### 2. 定理与纵向推导关系
 
-该结构的非空实例直接取自抛物线水平集 $C(x, y) = y - x^2 = 0$：切向步 $(x + \delta,\, y + 2x\delta)$ 留下二阶曲率余项 $-\delta^2$，精确抛物回缩 $(x + \delta,\, y + 2x\delta + \delta^2)$ 恰好将其抵消；与之呼应，`CaeAxioms.Core.curved_parabola_chord_off_manifold_counterexample` 亦给出弦中点脱离见证：抛物线上两点 $(-1, 1)$ 与 $(1, 1)$ 的弦中点 $(0, 1)$ 满足 $1 \neq 0^2$。
+- **切向步偏离弯曲流形**（`CaeAxioms.Core.tangent_step_drifts_off_curved_manifold`）：当 $C(u) = 0$、$DC(u)[d] = 0$ 且 $\kappa(u, d) \neq 0$ 时，导出 $C(\mathrm{tangentStep}(u, d)) = \kappa(u, d) \neq 0$。
+- **法向补偿回缩单步与多步轨迹保持**（`CaeAxioms.Core.manifold_retraction_stays_on_manifold`、`CaeAxioms.Core.manifold_retraction_multistep_invariance`，`CAE-L1-0027`）：在相同前提下，由群逆元律消去 $\kappa(u, d) - \kappa(u, d) = 0$，导出单步 $C(\mathrm{retract}(u, d)) = 0$；对任意有限切向步序列 `dirs` 执行递归回缩轨迹 `runRetractedSteps`，列表归纳严格导出终态仍精确驻留流形 $C(u_n) = 0$。
 
-此外，在涉及非线性约束与斜率限制器的隐式求解中，光滑性同样不可省略。`CaeAxioms.Witnesses.nonsmooth_limiter_newton_two_cycle_witness` 以分段符号跳变映射 $N(x) = -1\ (x \ge 0)$、$N(x) = 1\ (x < 0)$ 见证：非光滑斜率跳变可使无阻尼牛顿更新在 $1 \mapsto -1 \mapsto 1$ 之间陷入二周期极限环而永不收敛。
+### 3. 构造性反模型与佯谬坐标分解表
 
-## 精确算术与近似舍入载体的结合律破缺
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L1-0025` | `counterexample` | `target_claim`（弯曲流形弦中点与切向偏离、非光滑牛顿二周期） | `CaeAxioms.Core.curved_parabola_chord_off_manifold_counterexample`：抛物线 $C(x, y) = y - x^2 = 0$ 上两点 $(-1, 1)$、$(1, 1)$ 的弦中点 $(0, 1)$ 满足 $1 \neq 0^2$；切向步 $(x + \delta, y + 2x\delta)$ 遗留曲率余项 $-\delta^2$，精确回缩 $(x + \delta, y + 2x\delta + \delta^2)$ 抵消该项；另由 `CaeAxioms.Witnesses.nonsmooth_limiter_newton_two_cycle_witness` 构造分段映射 $N(x) = -1\ (x \ge 0)$、$1\ (x < 0)$ 产生 $1 \mapsto -1 \mapsto 1$ 二周期极限环 |
+| `CAE-L1-0027` | `positive` | 约束子流形多步回缩轨迹保持 | `CaeAxioms.Core.manifold_retraction_multistep_invariance`：从 $C(u_0) = 0$ 出发沿满足切空间条件的步列 `dirs` 递归执行 `runRetractedSteps`，任意步数后保持 $C(u_n) = 0$（词条 `h_5f6fc7e2512a`） |
 
-实数或整数加法满足结合律 $(a + b) + c = a + (b + c)$，但在有限字长浮点或饱和截断算术载体上，只要三元运算存在非零结合间隙 `assocGap`，结合律即告失效（`CaeAxioms.Core.approx_add_nonzero_gap_breaks_assoc`，`CAE-L1-0026`）。
+### 4. 核验判据
 
-`CaeAxioms.Witnesses.nonassoc_rounding_breaks_reflection_symmetry` 采用界限为 $[-4, 4]$ 的饱和截断加法 $\oplus$ 构造极简整式见证：精确整数下 $((3 + 3) + (-3)) = (3 + (3 + (-3))) = 3$ 严格相等；而截断载体下 $(3 \oplus 3) \oplus (-3) = 4 \oplus (-3) = 1$，改换括号次序后 $3 \oplus (3 \oplus (-3)) = 3 \oplus 0 = 3 \neq 1$。沿消解轴 `carrier_exact_vs_float` 区分精确数学载体与含舍入截断的近似计算载体，即可理解为何在精确公式层面严格对称的离散格式，在并行归约重排或低精度累加下仍会出现非零对称性破缺。
+- 在非零曲率约束流形上沿切空间零核更新时，必须显式提供曲率补偿回缩映射 `retract` 并验证 $C(\mathrm{retract}(u, d)) = 0$。
+- 含非光滑斜率限制器的无阻尼牛顿迭代须核验雅可比光滑性或全局化阻尼条件，不得假定局部二次收敛自动成立。
+
+## 四、非结合有限精度算术载体破缺
+
+### 1. 形式签名与前提域
+
+- `ApproxArithmeticCarrier A`：配备近似加法 $\oplus : A \times A \to A$ 与三元结合间隙 $\mathrm{assocGap}(a, b, c) := \mathrm{diff}((a \oplus b) \oplus c,\, a \oplus (b \oplus c))$，独立于精确数学加法群。
+
+### 2. 定理与纵向推导关系
+
+- **非零结合间隙破缺与舍入扰动逆稳定上界**（`CaeAxioms.Core.approx_add_nonzero_gap_breaks_assoc`、`CaeAxioms.Core.inexact_arithmetic_perturbed_error_bound`）：$\mathrm{assocGap}(a, b, c) \neq 0 \Longrightarrow (a \oplus b) \oplus c \neq a \oplus (b \oplus c)$；当非结合舍入扰动上界 $b_{\mathrm{round}}$ 与精确截断残差上界 $b_{\mathrm{exact}}$ 共同受控时，由 `InverseStability` 导出扰动误差界 $d(u, u_{\mathrm{ref}}) \le g(b_{\mathrm{exact}} + b_{\mathrm{round}})$。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L1-0026` | `paradox` | `carrier_exact_vs_float`（精确算术与有限舍入截断载体） | `CaeAxioms.Witnesses.nonassoc_rounding_breaks_reflection_symmetry`：在 $[-4, 4]$ 饱和截断加法 $\oplus$ 上，精确整数 $((3 + 3) + (-3)) = (3 + (3 + (-3))) = 3$，而截断算术 $(3 \oplus 3) \oplus (-3) = 4 \oplus (-3) = 1 \neq 3 = 3 \oplus (3 \oplus (-3))$ |
+
+### 4. 核验判据
+
+- 涉及并行归约重排、反射对称性保持或守恒残差数值零判据时，必须在载体层区分精确算术恒等式与有限精度舍入实现，不得将精确结合律无条件迁移至浮点累加。

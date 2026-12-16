@@ -97,7 +97,7 @@ last_reorganized_at: 2026-12-15T18:00:00Z
 ![受控术语公理机器与双层活档案单向结构](assets/axiom-machine-panorama.svg)
 
 - **论文与技术文档写作**：启用 `cae-writing` 技能，遵循“科学问题提纲 → 完整前提与图表事实清单 → 独立上下文连贯成稿”三阶段流程，按体裁加载 `references/` 中的专业参考手册，成稿后回查源码与实验数据。
-- **核心推导前提核验与专题专栏**：在需要严格区分纯数学定理与可选建模假设的学术论文或核心推导章节中，按需调用 `cae-axioms` 执行 `verify`、`verify-cases`、`export-lean --check`、`export-cases --check`、`slice`（支持 `--kind`、`--pack`、`--axis`、`--limit` 多维筛选）、`audit-doc`、`audit-anchors`、`verify-column` 与 `audit-lean --run-lean`（支持通过 `--target <Mod>=<File.lean>` 审计外部课题 Lean 模块）。其中 `verify-cases` 联合核验由八大机制分册单源编译的公共案例库 `cases/cases.jsonl` 与可选本地 `cases/cases.local.jsonl`。系统性的跨学科机制辨析与 Lean 4.36.0 构造性见证对照请参阅[公理机器专栏总序](axiom-column/00-index-and-methodology.md)；已安装技能的完整命令见各端 `cae-axioms/SKILL.md`。
+- **核心推导前提核验与专题汇编**：在需要严格区分纯数学定理与可选建模假设的学术论文或核心推导章节中，按需调用 `cae-axioms` 执行 `check-ir`（带类型相继式推导图端口 α-全等拼装、前提赤字清算、降格相继式生成、声明式有限反模型求值及对象级 Lean 4.36.0 绑定审计）、`export-packet`（净室翻译保真包导出）、`verify`、`verify-cases`、`export-lean --check`、`export-cases --check`、`slice`（支持 `--kind`、`--pack`、`--axis`、`--limit` 多维筛选）、`audit-doc`、`audit-anchors`、`verify-column` 与 `audit-lean --run-lean`（支持通过 `--target <Mod>=<File.lean>` 审计外部课题 Lean 模块）。其中 `verify-cases` 联合核验由八大机制分册单源编译的公共案例库 `cases/cases.jsonl` 与可选本地 `cases/cases.local.jsonl`。系统性的形式化机制与构造性反模型坐标分解请参阅[公理机器规格汇编总序](axiom-column/00-index-and-methodology.md)；已安装技能的完整命令见各端 `cae-axioms/SKILL.md`。
 - **跨设备历史归档**：按[私人历史库指南](private-history.md)独立接入 `cae-history`，在各设备分别同步与本机检索；离线只读诊断细则见[私人历史库指南第三节](private-history.md#三日常同步全量回填关键词检索与定时补扫)，只读时间窗口增量盘点细则见[第四节](private-history.md#四只读时间窗口增量盘点since)。
 
 ### 双层活档案按需点名重整流程

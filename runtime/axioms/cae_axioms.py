@@ -25,11 +25,12 @@ if (REPO_ROOT / "runtime" / "l0_core" / "core.py").is_file() and str(REPO_ROOT) 
 
 try:
     from runtime.l0_core import core
-    from runtime.axioms import lexicon_engine, panorama
+    from runtime.axioms import lexicon_engine, panorama, sequent_engine
 except ImportError:
     import core  # type: ignore[no-redef]
     import lexicon_engine  # type: ignore[no-redef]
     import panorama  # type: ignore[no-redef]
+    import sequent_engine  # type: ignore[no-redef]
 
 core.ensure_utf8_stdio()
 
@@ -530,6 +531,21 @@ def main(argv: list[str] | None = None) -> int:
         help="可选外部课题 Lean 模块（格式 ModName=path/to/File.lean），可重复指定",
     )
 
+    p_ir = sub.add_parser("check-ir", help="核验带类型相继式推导图 IR（端口 α-全等、前提赤字清算、降格相继式与声明有限模型求值）")
+    p_ir.add_argument("--ir", default="", help="待审 typed_sequent_dag_ir_v1 JSON 文件路径")
+    p_ir.add_argument("--project-root", default=".", help="课题项目根目录（用于解析相对 Lean 证明文件路径）")
+    p_ir.add_argument("--lexicon-dir", default=str(root / "lexicon"))
+    p_ir.add_argument("--lean-dir", default=str(root / "lean"))
+    p_ir.add_argument("--run-lean", action="store_true", help="启用固定版本 Lean 4.36.0 与 KernelAudit.lean 核验对象级证明绑定")
+    p_ir.add_argument("--lean-cmd", default="", help="可选显式指定 lean 4.36.0 可执行文件路径")
+    p_ir.add_argument("--output-md", default="", help="可选将清算报告原子写入指定 Markdown 文件（禁止覆盖输入 IR）")
+    p_ir.add_argument("--self-test", action="store_true", help="运行 5 组内置确定性相继式演算与保真包自测")
+
+    p_pkt = sub.add_parser("export-packet", help="导出剥离内核判定与反例结果的净室翻译保真核对包")
+    p_pkt.add_argument("--ir", required=True, help="待审 typed_sequent_dag_ir_v1 JSON 文件路径")
+    p_pkt.add_argument("--project-root", default=".", help="课题项目根目录（用于安全读取 source_files）")
+    p_pkt.add_argument("--output-dir", required=True, help="保真包输出目录（须为全新或空目录且不与项目根目录重叠）")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "verify":
@@ -817,6 +833,83 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
+
+    if args.cmd == "check-ir":
+        if args.self_test:
+            res = sequent_engine.run_sequent_self_test(
+                lexicon_dir=Path(args.lexicon_dir),
+                lean_dir=Path(args.lean_dir),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        raw_ir_arg = str(args.ir or "").strip()
+        if not raw_ir_arg:
+            print(
+                json.dumps(
+                    {"ok": False, "error_code": "MISSING_IR_ARG", "error": "未指定 --self-test 时必须提供 --ir 路径"},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 2
+        try:
+            ir_path = Path(raw_ir_arg)
+            if not core.is_safe_local_path(ir_path):
+                raise sequent_engine.SequentError("UNSAFE_PATH", f"IR 文件包含符号链接或非法路径: {ir_path}")
+            if not ir_path.is_file():
+                raise sequent_engine.SequentError("MISSING_IR_FILE", f"IR 文件不存在: {ir_path}")
+            ir_doc = sequent_engine.load_strict_json(ir_path.read_bytes(), label="IR 文件")
+            lean_dir_p = Path(args.lean_dir)
+            lex_dir_p = Path(args.lexicon_dir)
+
+            def _lean_cb(*, run_lean: bool = False, extra_targets: list[tuple[str, Path]] | None = None) -> dict[str, Any]:
+                return run_lean_kernel_audit(
+                    lean_dir_p,
+                    lex_dir_p,
+                    run_lean=run_lean,
+                    lean_cmd=args.lean_cmd,
+                    extra_targets=extra_targets,
+                )
+
+            res = sequent_engine.evaluate_sequent_ir(
+                ir_doc,
+                Path(args.project_root),
+                run_lean=bool(args.run_lean),
+                lean_dir=lean_dir_p,
+                lexicon_dir=lex_dir_p,
+                lean_runner=_lean_cb,
+            )
+            if args.output_md:
+                md_p = Path(args.output_md)
+                if not core.is_safe_local_path(md_p):
+                    raise sequent_engine.SequentError("UNSAFE_PATH", f"Markdown 报告路径非法: {md_p}")
+                if md_p.resolve() == ir_path.resolve():
+                    raise sequent_engine.SequentError("OUTPUT_OVERLAPS_INPUT", "Markdown 报告不能覆盖输入 IR 文件")
+                core.atomic_write_text(md_p, sequent_engine.render_markdown_report(res), reject_hardlink=True)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        except sequent_engine.SequentError as exc:
+            print(json.dumps({"ok": False, "error_code": exc.code, "error": exc.message}, ensure_ascii=False, indent=2))
+            return 1
+        except OSError as exc:
+            print(json.dumps({"ok": False, "error_code": "IO_ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
+            return 1
+
+    if args.cmd == "export-packet":
+        try:
+            pkt = sequent_engine.export_faithfulness_packet(
+                Path(args.ir),
+                Path(args.project_root),
+                Path(args.output_dir),
+            )
+            print(json.dumps(pkt, ensure_ascii=False, indent=2))
+            return 0
+        except sequent_engine.SequentError as exc:
+            print(json.dumps({"ok": False, "error_code": exc.code, "error": exc.message}, ensure_ascii=False, indent=2))
+            return 1
+        except OSError as exc:
+            print(json.dumps({"ok": False, "error_code": "IO_ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
+            return 1
 
     return 2
 

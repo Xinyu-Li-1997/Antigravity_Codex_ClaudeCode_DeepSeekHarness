@@ -557,6 +557,7 @@ def run_peer(
     stderr_lines: list[str] = []
     proc_code = 1
     timed_out = False
+    stopped_early = False
     agy_conv_id = ""
 
     proc: subprocess.Popen[str] | None = None
@@ -638,18 +639,20 @@ def run_peer(
                     stderr_lines.append(line)
                 # 实时检查结构化错误事件（stdout）与诊断行（stderr），命中配额/凭据失败立即干净停机
                 if _detect_stop_error(line, from_stderr=(src == "stderr")):
+                    stopped_early = True
                     _kill_and_reap(proc)
                     proc_code = proc.returncode if proc.returncode not in (None, 0) else 2
                     break
-        if not timed_out and proc.poll() is None:
-            try:
-                proc_code = proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _kill_and_reap(proc)
-                proc_code = 124
-        elif not timed_out and proc.returncode is not None and proc_code == 0:
-            proc_code = proc.returncode
+        if not timed_out and not stopped_early:
+            if proc.poll() is None:
+                try:
+                    proc_code = proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    _kill_and_reap(proc)
+                    proc_code = 124
+            else:
+                proc_code = proc.returncode if proc.returncode is not None else 1
     except KeyboardInterrupt:
         if proc is not None:
             _kill_and_reap(proc)

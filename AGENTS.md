@@ -12,7 +12,7 @@
 | **L1 连续性钩子** | `runtime/l1_continuity/`：`uguard_hook.py`、`transcript.py`、`recovery.py`、`handoff.py`。无 `PreToolUse` 与自然语言启发式拦截正则，仅做原话记录、压缩静默恢复、确定性未完成回复续接（含 Antigravity 末尾悬空冒号、`<GRILL_ME>` 轮次未调用 `ask_question` 及句尾悬空选项引出的单次去重续接）与进程隔离的历史归档触发 | 仅依赖 L0 与标准库，严禁导入 `history`、`axioms`、L2 或 L3 |
 | **独立云盘历史** | `runtime/history/`（分发为 `cae-history`）：面向个人云盘的轻量历史归档、本地 FTS5 全文检索、严格只读时间窗口增量盘点（`since`）、Python 3.14 `compression.zstd` 解压、虚拟盘安全原子覆写、只读离线原因诊断（`offline_reason`）与定时补扫 | 仅依赖 L0 与标准库，与 L1 彼此独立 |
 | **L2 跨端协作** | `runtime/l2_interop/`（分发为 `cae-interop`）：`catalog.py`（纯只读 CC Switch 识别）、`select_card.py`（零上下文离线 HTML 选型卡，标准输出 `<200` 字节）、`peer_agent.py`（跨端调用、回执写入与进程树超时回收） | 可调用 L0 与标准库，严禁导入 `axioms` 或 L3 |
-| **受控术语公理核验** | `runtime/axioms/`、`template/skills/cae-axioms/`（分发为 `cae-axioms`）与 `docs/axiom-column/`：五级语法词类与声明式多态词表、Schema v2 五元八分册机制案例库（`cases/packs/` 单源编译为 `cases/cases.jsonl`，联检可选 `cases.local.jsonl`）、无环偏序与上游防污染检查、文稿前提与反例作用域核对（`audit-doc`）、课题四节活档案核验（`audit-anchors`）、专栏外键与脱敏核验（`verify-column`），以及三内置模块（`CoreSignatures`、`GeneratedLexicon`、`CaseWitnesses`）与外部 `--target` 的 Lean 4.36.0 `KernelAudit` 内核重放 | 仅依赖 L0 与标准库，与 L1、L2、history 彼此隔离 |
+| **受控术语公理核验** | `runtime/axioms/`、`template/skills/cae-axioms/`（分发为 `cae-axioms`）与 `docs/axiom-column/`：带类型相继式推导图与前提赤字演算核（`sequent_engine.py`，`check-ir` 含 `concept_cids` 与内置/外部 Lean 层级绑定校验及 `export-packet`）、五级语法词类与十四级防早绑开放端口演绎多态词表、Schema v2 五元八分册机制案例库（`cases/packs/` 单源编译为 `cases/cases.jsonl`，联检可选 `cases.local.jsonl`）、无环偏序与上游防污染检查、文稿前提与反例作用域核对（`audit-doc`）、课题四节活档案核验（`audit-anchors`）、专栏外键与脱敏核验（`verify-column`），以及三内置模块（`CoreSignatures`、`GeneratedLexicon`、`CaseWitnesses`）与外部 `--target` 的 Lean 4.36.0 `KernelAudit` 内核重放 | 仅依赖 L0 与标准库，与 L1、L2、history 彼此隔离 |
 | **L3 装配分发、版本核查与单向总控** | `runtime/l3_meta/`（`probe.py`、`render.py`、`deploy.py`、`evolve.py`、`charter_check.py`）、根目录 `CHARTER.md` 与统一入口脚本 `install.py`、`install.ps1`、`install.sh`：动态生成代理卡片、四端原子部署、双侧环境与版本核查及八项单向总控核验 | 可调用 L0 至 L2，仅以文件分发或独立子进程方式对接 `axioms` |
 
 ## 四客户端分发内容与保护约定
@@ -39,6 +39,7 @@ python -B -X utf8 runtime/axioms/cae_axioms.py verify-cases
 python -B -X utf8 runtime/axioms/cae_axioms.py export-lean --check
 python -B -X utf8 runtime/axioms/cae_axioms.py export-cases --check
 python -B -X utf8 runtime/axioms/cae_axioms.py verify-column
+python -B -X utf8 runtime/axioms/cae_axioms.py check-ir --self-test
 python -B -X utf8 runtime/axioms/cae_axioms.py export-panorama --check
 python -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
 python -B -X utf8 -m unittest discover -s tests -v

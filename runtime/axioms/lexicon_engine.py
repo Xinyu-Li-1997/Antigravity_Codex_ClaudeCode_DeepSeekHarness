@@ -96,7 +96,7 @@ _LEAN_L0_CARRIER_RE = re.compile(r"\b(?:Int|Nat|Bool)\b")
 _LEAN_INT_CARRIER_RE = re.compile(r"\bInt\b")
 _LEAN_HYP_REF_RE = re.compile(r"\bHyp_(h_[0-9a-f]{12})\b")
 
-# CoreSignatures.lean 中全部公开定理的层级登记表（98 条，防止低层案例越级绑定高层定理）
+# CoreSignatures.lean 中全部公开定理的层级登记表（121 条，防止低层案例越级绑定高层定理）
 CORE_THEOREM_LAYERS: dict[str, str] = {
     # L0
     "CaeAxioms.Core.semantic_trichotomy_exhaustive": "L0",
@@ -111,6 +111,7 @@ CORE_THEOREM_LAYERS: dict[str, str] = {
     "CaeAxioms.Core.subordinate_conjunction_refutation_scope": "L0",
     "CaeAxioms.Core.subordinate_realization_failure_preserves_upper": "L0",
     "CaeAxioms.Core.subordinate_failure_not_refutes_upper_witness": "L0",
+    "CaeAxioms.Core.subordinate_consequence_not_establishes_hypothesis_witness": "L0",
     "CaeAxioms.Core.factorsThrough_indexed_forall": "L0",
     "CaeAxioms.Core.manyToOneChannel_nonempty": "L0",
     "CaeAxioms.Core.many_to_one_indistinguishable": "L0",
@@ -125,19 +126,25 @@ CORE_THEOREM_LAYERS: dict[str, str] = {
     "CaeAxioms.Core.antisym_contact_exchange_cancels": "L1",
     "CaeAxioms.Core.integralDomain_nonempty": "L1",
     "CaeAxioms.Core.integral_domain_mul_nonzero": "L1",
+    "CaeAxioms.Core.orderedIntegralDomain_nonempty": "L1",
+    "CaeAxioms.Core.ordered_integral_domain_pos_ne_zero": "L1",
     "CaeAxioms.Core.sumList_nonneg": "L1",
     "CaeAxioms.Core.nonneg_sum_dominates_parts": "L1",
     "CaeAxioms.Core.nonneg_list_sum_dominates_member": "L1",
+    "CaeAxioms.Core.zero_on_region_list_sum_zero": "L1",
     "CaeAxioms.Core.linearSubspaceSpec_nonempty": "L1",
     "CaeAxioms.Core.idempotentLinearProj_nonempty": "L1",
     "CaeAxioms.Core.idempotent_proj_preserves_component": "L1",
     "CaeAxioms.Core.idempotent_proj_fixes_image_with_kernel_perturbation": "L1",
+    "CaeAxioms.Core.idempotent_proj_induces_linear_subspace": "L1",
+    "CaeAxioms.Core.idempotent_proj_group_direct_sum": "L1",
     "CaeAxioms.Core.subspaceResidualPairing_nonempty": "L1",
     "CaeAxioms.Core.subspace_orthog_sum_zero": "L1",
     "CaeAxioms.Core.constantModeConservationSpec_nonempty": "L1",
     "CaeAxioms.Core.constant_mode_yields_conservation": "L1",
     "CaeAxioms.Core.connectedConvexSpec_nonempty": "L1",
     "CaeAxioms.Core.connected_convex_jensen_bound": "L1",
+    "CaeAxioms.Core.connected_convex_four_point_jensen": "L1",
     "CaeAxioms.Core.sampledPositivitySpec_nonempty": "L1",
     "CaeAxioms.Core.sampled_positivity_with_oscillation_bound": "L1",
     "CaeAxioms.Core.piecewiseJumpPairingSpec_nonempty": "L1",
@@ -153,6 +160,7 @@ CORE_THEOREM_LAYERS: dict[str, str] = {
     "CaeAxioms.Core.zero_residual_nonunique_counterexample": "L1",
     "CaeAxioms.Core.uniformMeshConvergenceSpec_nonempty": "L1",
     "CaeAxioms.Core.uniform_mesh_family_error_bound": "L1",
+    "CaeAxioms.Core.uniform_inverse_family_error_bound": "L1",
     "CaeAxioms.Core.pointwise_not_uniform_quantifier_order": "L1",
     "CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence": "L1",
     "CaeAxioms.Core.operatorCommutatorSpec_nonempty": "L1",
@@ -162,34 +170,47 @@ CORE_THEOREM_LAYERS: dict[str, str] = {
     "CaeAxioms.Core.post_step_commutator_breaks_step_invariance": "L1",
     "CaeAxioms.Core.subspaceApproxLowerBoundSpec_nonempty": "L1",
     "CaeAxioms.Core.subspace_approx_not_below_best_bound": "L1",
+    "CaeAxioms.Core.orthog_decomp_induces_approx_lower_bound": "L1",
     "CaeAxioms.Core.manifoldRetractionSpec_nonempty": "L1",
     "CaeAxioms.Core.tangent_step_drifts_off_curved_manifold": "L1",
     "CaeAxioms.Core.manifold_retraction_stays_on_manifold": "L1",
+    "CaeAxioms.Core.manifold_retraction_multistep_invariance": "L1",
     "CaeAxioms.Core.curved_parabola_chord_off_manifold_counterexample": "L1",
     "CaeAxioms.Core.approxNonAssocAddSpec_nonempty": "L1",
     "CaeAxioms.Core.approx_add_nonzero_gap_breaks_assoc": "L1",
+    "CaeAxioms.Core.inexact_arithmetic_perturbed_error_bound": "L1",
     "CaeAxioms.Core.repeatAdd_nonneg": "L1",
     # L2H
     "CaeAxioms.Core.positiveVolumeRegion_nonempty": "L2H",
     "CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero": "L2H",
     "CaeAxioms.Core.partitionedAdditiveBalanceHyp_nonempty": "L2H",
     "CaeAxioms.Core.adjacent_control_volume_flux_cancels": "L2H",
+    "CaeAxioms.Core.partitioned_jump_flux_defect_identity": "L2H",
+    "CaeAxioms.Core.open_port_flux_insertion_conserves": "L2H",
     "CaeAxioms.Core.galileanParallelAxisHyp_nonempty": "L2H",
     "CaeAxioms.Core.galilean_scaled_internal_energy_invariant": "L2H",
     "CaeAxioms.Core.movingSurfaceJumpHyp_nonempty": "L2H",
     "CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump": "L2H",
-    "CaeAxioms.Core.incompressibleFlowHyp_nonempty": "L2H",
-    "CaeAxioms.Core.incompressible_flow_region_sum_zero": "L2H",
     "CaeAxioms.Core.measurableEosClosureHyp_nonempty": "L2H",
     "CaeAxioms.Core.measurable_eos_factors_through_obs_state": "L2H",
+    "CaeAxioms.Core.measurable_eos_induces_factors_through": "L2H",
     "CaeAxioms.Core.semidefiniteTransportHyp_nonempty": "L2H",
     "CaeAxioms.Core.semidefinite_transport_integrated_nonneg": "L2H",
+    "CaeAxioms.Core.reversible_transport_zero_integrated_dissipation": "L2H",
     "CaeAxioms.Core.convexEntropyDissipationHyp_nonempty": "L2H",
     "CaeAxioms.Core.convex_entropy_step_dissipates": "L2H",
+    "CaeAxioms.Core.coupled_balance_transport_entropy_error_bound": "L2H",
     "CaeAxioms.Core.positiveMeasureRevHyp_nonempty": "L2H",
     "CaeAxioms.Core.positive_rev_excludes_subscale_volume": "L2H",
+    "CaeAxioms.Core.guardedRegimeReductionHyp_nonempty": "L2H",
+    "CaeAxioms.Core.guarded_regime_reduction_forward": "L2H",
+    "CaeAxioms.Core.reduced_equation_not_proves_regime_guard_witness": "L2H",
     # L2E
     "CaeAxioms.Core.same_repr_multi_checker_nonseparable": "L2E",
+    "CaeAxioms.Core.injective_channel_restores_factors_through": "L2E",
+    "CaeAxioms.Core.readOnlyObservationChannel_nonempty": "L2E",
+    "CaeAxioms.Core.readonly_schedule_trajectory_invariance": "L2E",
+    "CaeAxioms.Core.feedback_perturbation_breaks_schedule_invariance_witness": "L2E",
     "CaeAxioms.Core.holisticAblationBundle_nonempty": "L2E",
     "CaeAxioms.Core.holistic_mismatch_negates_conjunction": "L2E",
     "CaeAxioms.Core.single_factor_ablation_isolates_fault": "L2E",
@@ -200,6 +221,243 @@ CORE_THEOREM_LAYERS: dict[str, str] = {
     "CaeAxioms.Core.amortizedLifecycleCostSpec_nonempty": "L2E",
     "CaeAxioms.Core.amortized_lifecycle_cost_bounds": "L2E",
     "CaeAxioms.Core.amortized_n_query_cost_bounds": "L2E",
+    "CaeAxioms.Core.leakage_free_amortized_qualification": "L2E",
+    "CaeAxioms.Core.readonly_heldout_amortized_qualification": "L2E",
+}
+
+# 十四子层防早绑与开放端口内核演绎偏序表（L0.1..L0.3 < L1.1..L1.4 < (L2H.1..L2H.3 || L2E.1..L2E.4)）
+CORE_SUBLAYER_ORDER: dict[str, tuple[str, int]] = {
+    "L0.1": ("L0", 1),
+    "L0.2": ("L0", 2),
+    "L0.3": ("L0", 3),
+    "L1.1": ("L1", 1),
+    "L1.2": ("L1", 2),
+    "L1.3": ("L1", 3),
+    "L1.4": ("L1", 4),
+    "L2H.1": ("L2H", 1),
+    "L2H.2": ("L2H", 2),
+    "L2H.3": ("L2H", 3),
+    "L2E.1": ("L2E", 1),
+    "L2E.2": ("L2E", 2),
+    "L2E.3": ("L2E", 3),
+    "L2E.4": ("L2E", 4),
+}
+
+# CoreSignatures.lean 全部公开声明的子层归属登记表（内核 decl_used_constants 强制零早绑与开放端口单向偏序）
+CORE_DECL_SUBLAYERS: dict[str, str] = {
+    # L0.1：集合、映射与一阶量词基
+    "CaeAxioms.Core.Theory": "L0.1",
+    "CaeAxioms.Core.Predicate": "L0.1",
+    "CaeAxioms.Core.BinaryRel": "L0.1",
+    "CaeAxioms.Core.IsMapping": "L0.1",
+    "CaeAxioms.Core.Subset": "L0.1",
+    "CaeAxioms.Core.Disjoint": "L0.1",
+    "CaeAxioms.Core.DisjointUnion": "L0.1",
+    "CaeAxioms.Core.Injective": "L0.1",
+    "CaeAxioms.Core.Entails": "L0.1",
+    "CaeAxioms.Core.Satisfiable": "L0.1",
+    "CaeAxioms.Core.Unsat": "L0.1",
+    "CaeAxioms.Core.WithProp": "L0.1",
+    "CaeAxioms.Core.forall_domain_antitone": "L0.1",
+    "CaeAxioms.Core.forall_domain_overreach_counterexample": "L0.1",
+    "CaeAxioms.Core.empty_domain_forall_not_entails_exists": "L0.1",
+    "CaeAxioms.Core.exists_forall_implies_forall_exists": "L0.1",
+    "CaeAxioms.Core.forall_exists_not_implies_exists_forall_witness": "L0.1",
+    # L0.2：语义三态、合取反驳界、肯定后件阻断与商映射拉回
+    "CaeAxioms.Core.SemanticallyDetermined": "L0.2",
+    "CaeAxioms.Core.SemanticallyUndetermined": "L0.2",
+    "CaeAxioms.Core.semantic_trichotomy_exhaustive": "L0.2",
+    "CaeAxioms.Core.semantic_trichotomy_disjoint": "L0.2",
+    "CaeAxioms.Core.open_variable_undetermined_witness": "L0.2",
+    "CaeAxioms.Core.conjunction_contrapositive": "L0.2",
+    "CaeAxioms.Core.subordinate_conjunction_refutation_scope": "L0.2",
+    "CaeAxioms.Core.subordinate_realization_failure_preserves_upper": "L0.2",
+    "CaeAxioms.Core.subordinate_failure_not_refutes_upper_witness": "L0.2",
+    "CaeAxioms.Core.subordinate_consequence_not_establishes_hypothesis_witness": "L0.2",
+    "CaeAxioms.Core.FactorsThrough": "L0.2",
+    "CaeAxioms.Core.factorsThrough_indexed_forall": "L0.2",
+    "CaeAxioms.Core.ManyToOneChannel": "L0.2",
+    "CaeAxioms.Core.manyToOneChannel_nonempty": "L0.2",
+    "CaeAxioms.Core.many_to_one_indistinguishable": "L0.2",
+    # L0.3：七分条件角色与载体勘误隔离
+    "CaeAxioms.Core.RoleEquiv": "L0.3",
+    "CaeAxioms.Core.RoleSufficientOnly": "L0.3",
+    "CaeAxioms.Core.RoleNecessaryOnly": "L0.3",
+    "CaeAxioms.Core.RoleVetoOnly": "L0.3",
+    "CaeAxioms.Core.RoleComplementaryVeto": "L0.3",
+    "CaeAxioms.Core.RoleNegEstablishes": "L0.3",
+    "CaeAxioms.Core.RoleIndependent": "L0.3",
+    "CaeAxioms.Core.ObjectiveRoleSpec": "L0.3",
+    "CaeAxioms.Core.objectiveRoleSpec_nonempty": "L0.3",
+    "CaeAxioms.Core.objective_role_exhaustive_and_independent_exclusive": "L0.3",
+    "CaeAxioms.Core.CarrierErratumSpec": "L0.3",
+    "CaeAxioms.Core.carrierErratumSpec_nonempty": "L0.3",
+    "CaeAxioms.Core.carrier_erratum_not_refutes_target": "L0.3",
+    # L1.1：纯代数序锥、可消群、有序整环与有限求和基（零点集区域与零度量早绑）
+    "CaeAxioms.Core.OrderedValueDomain": "L1.1",
+    "CaeAxioms.Core.intOrderedValueDomain": "L1.1",
+    "CaeAxioms.Core.orderedValueDomain_nonempty": "L1.1",
+    "CaeAxioms.Core.AdditiveCancelGroup": "L1.1",
+    "CaeAxioms.Core.intAdditiveCancelGroup": "L1.1",
+    "CaeAxioms.Core.additiveCancelGroup_nonempty": "L1.1",
+    "CaeAxioms.Core.antisymmetric_pair_sum_cancels": "L1.1",
+    "CaeAxioms.Core.sumContactPairs": "L1.1",
+    "CaeAxioms.Core.antisym_contact_exchange_cancels": "L1.1",
+    "CaeAxioms.Core.IntegralDomain": "L1.1",
+    "CaeAxioms.Core.intIntegralDomain": "L1.1",
+    "CaeAxioms.Core.integralDomain_nonempty": "L1.1",
+    "CaeAxioms.Core.integral_domain_mul_nonzero": "L1.1",
+    "CaeAxioms.Core.integralDomainToGroup": "L1.1",
+    "CaeAxioms.Core.OrderedIntegralDomain": "L1.1",
+    "CaeAxioms.Core.intOrderedIntegralDomain": "L1.1",
+    "CaeAxioms.Core.orderedIntegralDomain_nonempty": "L1.1",
+    "CaeAxioms.Core.ordered_integral_domain_pos_ne_zero": "L1.1",
+    "CaeAxioms.Core.sumList": "L1.1",
+    "CaeAxioms.Core.sumList_nonneg": "L1.1",
+    "CaeAxioms.Core.nonneg_sum_dominates_parts": "L1.1",
+    "CaeAxioms.Core.nonneg_list_sum_dominates_member": "L1.1",
+    "CaeAxioms.Core.repeatAdd": "L1.1",
+    "CaeAxioms.Core.repeatAdd_nonneg": "L1.1",
+    # L1.2：纯代数线性子空间、幂等投影直和、残差正交、连通凸组合、算子分裂与近似非结合算术代数（零点集区域与零度量早绑）
+    "CaeAxioms.Core.LinearSubspaceSpec": "L1.2",
+    "CaeAxioms.Core.linearSubspaceSpec_nonempty": "L1.2",
+    "CaeAxioms.Core.IdempotentLinearProj": "L1.2",
+    "CaeAxioms.Core.idempotentLinearProj_nonempty": "L1.2",
+    "CaeAxioms.Core.idempotent_proj_preserves_component": "L1.2",
+    "CaeAxioms.Core.idempotent_proj_fixes_image_with_kernel_perturbation": "L1.2",
+    "CaeAxioms.Core.idempotent_proj_induces_linear_subspace": "L1.2",
+    "CaeAxioms.Core.idempotent_proj_group_direct_sum": "L1.2",
+    "CaeAxioms.Core.SubspaceResidualPairing": "L1.2",
+    "CaeAxioms.Core.subspaceResidualPairing_nonempty": "L1.2",
+    "CaeAxioms.Core.subspace_orthog_sum_zero": "L1.2",
+    "CaeAxioms.Core.ConstantModeConservationSpec": "L1.2",
+    "CaeAxioms.Core.constantModeConservationSpec_nonempty": "L1.2",
+    "CaeAxioms.Core.constant_mode_yields_conservation": "L1.2",
+    "CaeAxioms.Core.ConnectedConvexSpec": "L1.2",
+    "CaeAxioms.Core.connectedConvexSpec_nonempty": "L1.2",
+    "CaeAxioms.Core.connected_convex_jensen_bound": "L1.2",
+    "CaeAxioms.Core.connected_convex_four_point_jensen": "L1.2",
+    "CaeAxioms.Core.SubspaceApproxLowerBoundSpec": "L1.2",
+    "CaeAxioms.Core.subspaceApproxLowerBoundSpec_nonempty": "L1.2",
+    "CaeAxioms.Core.subspace_approx_not_below_best_bound": "L1.2",
+    "CaeAxioms.Core.orthog_decomp_induces_approx_lower_bound": "L1.2",
+    "CaeAxioms.Core.OperatorCommutatorSpec": "L1.2",
+    "CaeAxioms.Core.operatorCommutatorSpec_nonempty": "L1.2",
+    "CaeAxioms.Core.nonzero_commutator_breaks_operator_exchange": "L1.2",
+    "CaeAxioms.Core.PostStepSplittingSpec": "L1.2",
+    "CaeAxioms.Core.postStepSplittingSpec_nonempty": "L1.2",
+    "CaeAxioms.Core.post_step_splitting_ejects_fixed_point": "L1.2",
+    "CaeAxioms.Core.post_step_commutator_breaks_step_invariance": "L1.2",
+    "CaeAxioms.Core.ApproxNonAssocAddSpec": "L1.2",
+    "CaeAxioms.Core.approxNonAssocAddSpec_nonempty": "L1.2",
+    "CaeAxioms.Core.approx_add_nonzero_gap_breaks_assoc": "L1.2",
+    # L1.3：无物理时钟与无力学量的抽象点集区域配对、算子零核求和、采样振荡界与弯曲流形多步回缩
+    "CaeAxioms.Core.AbstractRegion": "L1.3",
+    "CaeAxioms.Core.ZeroOnRegion": "L1.3",
+    "CaeAxioms.Core.zero_on_region_list_sum_zero": "L1.3",
+    "CaeAxioms.Core.SampledPositivitySpec": "L1.3",
+    "CaeAxioms.Core.sampledPositivitySpec_nonempty": "L1.3",
+    "CaeAxioms.Core.sampled_positivity_with_oscillation_bound": "L1.3",
+    "CaeAxioms.Core.PiecewiseJumpPairingSpec": "L1.3",
+    "CaeAxioms.Core.piecewiseOuterBdry": "L1.3",
+    "CaeAxioms.Core.piecewiseInnerJump": "L1.3",
+    "CaeAxioms.Core.piecewiseJumpPairingSpec_nonempty": "L1.3",
+    "CaeAxioms.Core.piecewise_telescoping_jump_identity": "L1.3",
+    "CaeAxioms.Core.piecewise_pairing_equals_outer_when_zero_jump": "L1.3",
+    "CaeAxioms.Core.piecewise_pairing_equals_outer_iff_zero_jump": "L1.3",
+    "CaeAxioms.Core.ManifoldRetractionSpec": "L1.3",
+    "CaeAxioms.Core.manifoldRetractionSpec_nonempty": "L1.3",
+    "CaeAxioms.Core.tangent_step_drifts_off_curved_manifold": "L1.3",
+    "CaeAxioms.Core.manifold_retraction_stays_on_manifold": "L1.3",
+    "CaeAxioms.Core.runRetractedSteps": "L1.3",
+    "CaeAxioms.Core.RetractedStepsTangent": "L1.3",
+    "CaeAxioms.Core.manifold_retraction_multistep_invariance": "L1.3",
+    "CaeAxioms.Core.curved_parabola_chord_off_manifold_counterexample": "L1.3",
+    # L1.4：多态度量、强制子水平集桥接、逆稳定、舍入摄动误差上界与指标族一致收敛
+    "CaeAxioms.Core.IsMetric": "L1.4",
+    "CaeAxioms.Core.SublevelStep": "L1.4",
+    "CaeAxioms.Core.sublevel_step_intro": "L1.4",
+    "CaeAxioms.Core.CoerciveBridge": "L1.4",
+    "CaeAxioms.Core.coerciveBridge_nonempty": "L1.4",
+    "CaeAxioms.Core.coercive_sublevel_to_error_bound": "L1.4",
+    "CaeAxioms.Core.unbridged_decrease_not_error_bound": "L1.4",
+    "CaeAxioms.Core.InverseStability": "L1.4",
+    "CaeAxioms.Core.inverseStability_nonempty": "L1.4",
+    "CaeAxioms.Core.discrete_error_upper_bound": "L1.4",
+    "CaeAxioms.Core.zero_residual_nonunique_counterexample": "L1.4",
+    "CaeAxioms.Core.UniformMeshConvergenceSpec": "L1.4",
+    "CaeAxioms.Core.uniformMeshConvergenceSpec_nonempty": "L1.4",
+    "CaeAxioms.Core.uniform_mesh_family_error_bound": "L1.4",
+    "CaeAxioms.Core.uniform_inverse_family_error_bound": "L1.4",
+    "CaeAxioms.Core.pointwise_not_uniform_quantifier_order": "L1.4",
+    "CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence": "L1.4",
+    "CaeAxioms.Core.inexact_arithmetic_perturbed_error_bound": "L1.4",
+    # L2H.1：无本构开放端口控制体广延量收支、奇异面跳跃与惯性标架解耦（零本构/熵/多相/约化早绑）
+    "CaeAxioms.Core.PositiveVolumeRegion": "L2H.1",
+    "CaeAxioms.Core.positiveVolumeRegion_nonempty": "L2H.1",
+    "CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero": "L2H.1",
+    "CaeAxioms.Core.PartitionedAdditiveBalanceHyp": "L2H.1",
+    "CaeAxioms.Core.partitionedAdditiveBalanceHyp_nonempty": "L2H.1",
+    "CaeAxioms.Core.adjacent_control_volume_flux_cancels": "L2H.1",
+    "CaeAxioms.Core.partitioned_jump_flux_defect_identity": "L2H.1",
+    "CaeAxioms.Core.plugOpenFluxPort": "L2H.1",
+    "CaeAxioms.Core.open_port_flux_insertion_conserves": "L2H.1",
+    "CaeAxioms.Core.scaledInternalEnergy": "L2H.1",
+    "CaeAxioms.Core.GalileanParallelAxisHyp": "L2H.1",
+    "CaeAxioms.Core.galileanParallelAxisHyp_nonempty": "L2H.1",
+    "CaeAxioms.Core.galilean_scaled_internal_energy_invariant": "L2H.1",
+    "CaeAxioms.Core.MovingSurfaceJumpHyp": "L2H.1",
+    "CaeAxioms.Core.movingSurfaceJumpHyp_nonempty": "L2H.1",
+    "CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump": "L2H.1",
+    # L2H.2：单场本构端口闭合（可测状态本构单值分解、可逆零耗散宇称、半正定耗散输运与凸数学熵开放端口插入）
+    "CaeAxioms.Core.MeasurableEosClosureHyp": "L2H.2",
+    "CaeAxioms.Core.measurableEosClosureHyp_nonempty": "L2H.2",
+    "CaeAxioms.Core.measurable_eos_factors_through_obs_state": "L2H.2",
+    "CaeAxioms.Core.measurable_eos_induces_factors_through": "L2H.2",
+    "CaeAxioms.Core.SemidefiniteTransportHyp": "L2H.2",
+    "CaeAxioms.Core.semidefiniteTransportHyp_nonempty": "L2H.2",
+    "CaeAxioms.Core.semidefinite_transport_integrated_nonneg": "L2H.2",
+    "CaeAxioms.Core.reversible_transport_zero_integrated_dissipation": "L2H.2",
+    "CaeAxioms.Core.ConvexEntropyDissipationHyp": "L2H.2",
+    "CaeAxioms.Core.convexEntropyDissipationHyp_nonempty": "L2H.2",
+    "CaeAxioms.Core.convex_entropy_step_dissipates": "L2H.2",
+    "CaeAxioms.Core.coupled_balance_transport_entropy_error_bound": "L2H.2",
+    # L2H.3：末端多尺度代表体元窗口与受限定工况约化叶节点（严禁倒灌 L2H.1 与 L2H.2）
+    "CaeAxioms.Core.PositiveMeasureRevHyp": "L2H.3",
+    "CaeAxioms.Core.positiveMeasureRevHyp_nonempty": "L2H.3",
+    "CaeAxioms.Core.positive_rev_excludes_subscale_volume": "L2H.3",
+    "CaeAxioms.Core.GuardedRegimeReductionHyp": "L2H.3",
+    "CaeAxioms.Core.guardedRegimeReductionHyp_nonempty": "L2H.3",
+    "CaeAxioms.Core.guarded_regime_reduction_forward": "L2H.3",
+    "CaeAxioms.Core.reduced_equation_not_proves_regime_guard_witness": "L2H.3",
+    # L2E.1：只读零回灌观测旁路、商映射辨识基与单射恢复
+    "CaeAxioms.Core.same_repr_multi_checker_nonseparable": "L2E.1",
+    "CaeAxioms.Core.injective_channel_restores_factors_through": "L2E.1",
+    "CaeAxioms.Core.ReadOnlyObservationChannel": "L2E.1",
+    "CaeAxioms.Core.readOnlyObservationChannel_nonempty": "L2E.1",
+    "CaeAxioms.Core.iterateEvolution": "L2E.1",
+    "CaeAxioms.Core.runDiagnosticSchedule": "L2E.1",
+    "CaeAxioms.Core.readonly_schedule_trajectory_invariance": "L2E.1",
+    "CaeAxioms.Core.feedback_perturbation_breaks_schedule_invariance_witness": "L2E.1",
+    # L2E.2：多辅助通道失配与单因子受控消融归因
+    "CaeAxioms.Core.HolisticAblationBundle": "L2E.2",
+    "CaeAxioms.Core.holisticAblationBundle_nonempty": "L2E.2",
+    "CaeAxioms.Core.holistic_mismatch_negates_conjunction": "L2E.2",
+    "CaeAxioms.Core.single_factor_ablation_isolates_fault": "L2E.2",
+    # L2E.3：标定确认严格分离、同度量强基线覆盖与多查询全周期摊销成本
+    "CaeAxioms.Core.CalibrationValidationSeparation": "L2E.3",
+    "CaeAxioms.Core.calibrationValidationSeparation_nonempty": "L2E.3",
+    "CaeAxioms.Core.validation_sample_not_in_calibration": "L2E.3",
+    "CaeAxioms.Core.SymmetricBaselineSpec": "L2E.3",
+    "CaeAxioms.Core.symmetricBaselineSpec_nonempty": "L2E.3",
+    "CaeAxioms.Core.symmetric_baseline_preserves_qualification": "L2E.3",
+    "CaeAxioms.Core.AmortizedLifecycleCostSpec": "L2E.3",
+    "CaeAxioms.Core.amortizedLifecycleCostSpec_nonempty": "L2E.3",
+    "CaeAxioms.Core.amortized_lifecycle_cost_bounds": "L2E.3",
+    "CaeAxioms.Core.amortized_n_query_cost_bounds": "L2E.3",
+    # L2E.4：终端只读无回灌 + 无泄漏留出确认 + 强基线全周期摊销综合判据
+    "CaeAxioms.Core.leakage_free_amortized_qualification": "L2E.4",
+    "CaeAxioms.Core.readonly_heldout_amortized_qualification": "L2E.4",
 }
 
 _CONCRETE_BINDING_TOKEN_RE = re.compile(r"(?:^|_)(?:int|nat|bool|concrete)(?:$|_)", re.I)
@@ -1352,8 +1610,25 @@ def verify_lean_dependency_alignment(
     errors: list[dict[str, Any]] = []
     checked = 0
 
-    # 1. 核验 CoreSignatures.lean 内核声明间的单向层级偏序与 L2H/L2E 分支隔离
+    # 1. 核验 CoreSignatures.lean 内核声明间的单向层级与十四子层偏序及 L2H/L2E 分支隔离
     if core_mod is not None and isinstance(core_mod.get("decl_used_constants"), dict) and core_decl_layers:
+        for d_name, d_lay in core_decl_layers.items():
+            sub = CORE_DECL_SUBLAYERS.get(d_name)
+            if sub is None:
+                errors.append({
+                    "code": "UNREGISTERED_CORE_SUBLAYER",
+                    "decl": d_name,
+                    "decl_layer": d_lay,
+                })
+            else:
+                sub_info = CORE_SUBLAYER_ORDER.get(sub)
+                if sub_info is None or sub_info[0] != d_lay:
+                    errors.append({
+                        "code": "INVALID_CORE_SUBLAYER_MAPPING",
+                        "decl": d_name,
+                        "decl_layer": d_lay,
+                        "sublayer": sub,
+                    })
         core_used_map: dict[str, list[str]] = core_mod["decl_used_constants"]
         for cdecl, cused in core_used_map.items():
             d_top = _core_top_symbol(str(cdecl))
@@ -1362,6 +1637,8 @@ def verify_lean_dependency_alignment(
             d_layer = core_decl_layers[d_top]
             if d_layer not in order_map:
                 continue
+            d_sub = CORE_DECL_SUBLAYERS.get(d_top)
+            d_sub_info = CORE_SUBLAYER_ORDER.get(d_sub) if d_sub else None
             for u in cused or []:
                 u_top = _core_top_symbol(str(u))
                 if not u_top or u_top == d_top or u_top not in core_decl_layers:
@@ -1377,6 +1654,21 @@ def verify_lean_dependency_alignment(
                         "used_core": u_top,
                         "used_layer": u_layer,
                     })
+                elif d_sub_info is not None:
+                    u_sub = CORE_DECL_SUBLAYERS.get(u_top)
+                    u_sub_info = CORE_SUBLAYER_ORDER.get(u_sub) if u_sub else None
+                    if (
+                        u_sub_info is not None
+                        and u_sub_info[0] == d_sub_info[0]
+                        and u_sub_info[1] > d_sub_info[1]
+                    ):
+                        errors.append({
+                            "code": "CORE_SUBLAYER_DEPENDENCY_VIOLATION",
+                            "decl": cdecl,
+                            "decl_sublayer": d_sub,
+                            "used_core": u_top,
+                            "used_sublayer": u_sub,
+                        })
 
     # 2. 核验 GeneratedLexicon 与词表 concepts.jsonl 的双向 core_refs 与假设依赖对齐
     for node in state["nodes"]:

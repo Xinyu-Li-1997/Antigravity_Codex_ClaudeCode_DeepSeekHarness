@@ -25,6 +25,7 @@ case_ids:
   - CAE-L1-0007
 lean_theorems:
   - CaeAxioms.Core.connected_convex_jensen_bound
+  - CaeAxioms.Core.connected_convex_four_point_jensen
   - CaeAxioms.Core.sampled_positivity_with_oscillation_bound
   - CaeAxioms.Core.sumList_nonneg
   - CaeAxioms.Core.nonneg_sum_dominates_parts
@@ -38,46 +39,91 @@ verification_status: "KERNEL_VERIFIED"
 
 # 专题三：连通凸域 Jensen 偏差、求积节点采样正性与单元内点振荡下冲
 
-高阶数值格式的保正性、保界性与不变域保持，是计算流体力学与偏微分方程离散化中最易滋生隐含跳步的领域之一。从“局部二阶导数非负推出平均状态泛函不增”，到“所有求积节点密度压强严格为正推出单元内部处处为正”，再到“对称正定质量矩阵做行和集中必然保留正定性”，这三类广为流传的直觉判断背后隐藏着同一个几何与序结构盲区：**在离散点集或局部分支上成立的有序不等式，若缺失连通凸域闭合性或连续域振荡余项控制，绝不会自动延拓至连线中点与开内部点**。
+本专题汇编第 1 层（`L1`）有序值域上的四组凸性、正性与求和支配机制。上位多态结构定义见 `template/skills/cae-axioms/references/layer1-math-and-computation.md`。
 
-## 连通凸域前提与跨分支 Jensen 失效机制
+## 一、连通凸域闭合性与跨分支 Jensen 失效
 
-在多态有序值域 `OrderedValueDomain V` 上，凸组合泛函不等式需要定义域 $D$、组合映射 $\mathrm{mix}$、目标泛函 $\phi$ 与加权均值 $\mathrm{avg}$ 同时满足四项约束（`ConnectedConvexSpec`）：定义域对组合封闭（$x, y \in D \implies \mathrm{mix}(x, y) \in D$）、对角归一化（$\mathrm{mix}(x, x) = x$ 且 $\mathrm{avg}(x, x) = \phi(x)$）以及域内组合上界 $\phi(\mathrm{mix}(x, y)) \le \mathrm{avg}(x, y)$。只有四项齐备，`CaeAxioms.Core.connected_convex_jensen_bound` 才保证任意两入域点的凸组合同时留于域内且受均值控制（`CAE-L1-0001`）。
+### 1. 形式签名与前提域
 
-一旦忽略定义域的全局连通凸性，仅检查样本各自所在局部区间满足二阶非负性，Jensen 方向便可能彻底反转。`CaeAxioms.Witnesses.disconnected_piecewise_convex_violates_jensen` 用分段整式函数给出了无除法精确见证（`CAE-L1-0002`）：
+- 多态有序值域 `OrderedValueDomain V` 上定义 `ConnectedConvexSpec X V`：
+  1. 定义域组合闭合：$x \in D \wedge y \in D \implies \mathrm{mix}(x, y) \in D$；
+  2. 对角归一化：$\mathrm{mix}(x, x) = x$ 且 $\mathrm{avg}(x, x) = \phi(x)$；
+  3. 域内组合上界：$x, y \in D \implies \phi(\mathrm{mix}(x, y)) \le \mathrm{avg}(x, y)$。
 
-$$\phi(x) = \begin{cases} (x + 2)^2, & x \le -1 \\ (x - 2)^2, & x \ge 1 \\ 5, & -1 < x < 1 \end{cases}$$
+### 2. 定理与纵向推导关系
 
-在左分支 $(-\infty, -1]$ 上，$2\phi(-2) = 0 \le \phi(-3) + \phi(-1) = 2$；在右分支 $[1, +\infty)$ 上，$2\phi(2) = 0 \le \phi(1) + \phi(3) = 2$，两段分支各自严格凸。然而跨分支选取 $x_1 = -2$ 与 $x_2 = 2$，中点 $x_m = 0$ 落入断开间隙，给出 $\phi(-2) + \phi(2) = 0 < 10 = 2\phi(0)$，严格违背凸组合上界。沿消解轴 `connected_convex_domain` 拆解可知，“局部分支皆凸”与“跨分支组合上界失效”并无矛盾，冲突完全源于遗漏了定义域全局连通凸性前提。
+- **连通凸域二点与二阶四点 Jensen 上界**（`CaeAxioms.Core.connected_convex_jensen_bound`、`CaeAxioms.Core.connected_convex_four_point_jensen`，`CAE-L1-0001`）：三项约束齐备时，任意两入域点的组合同留于 $D$ 且满足 $\phi(\mathrm{mix}(x, y)) \le \mathrm{avg}(x, y)$；进一步在保序加权均值单调条件下，四点二阶嵌套凸组合仍落入 $D$ 且满足 $\phi(\mathrm{mix}(\mathrm{mix}(a, b), \mathrm{mix}(c, d))) \le \mathrm{avg}(\mathrm{avg}(a, b), \mathrm{avg}(c, d))$。本定理向下支撑 `L2H` 凸数学熵对单步耗散（专题六）。
 
-## 从有限采样非负到连续内点：振荡余项界与高阶多项式下冲
+### 3. 构造性反模型与佯谬坐标分解表
 
-在节点型高阶间断伽辽金法或谱元法中，代码往往只在 Gauss-Lobatto 求积节点集合 $S \subset K$ 上执行保正限制器或检查物理量符号，并顺理成章地认为整个单元内部均已保正。
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L1-0001` | `positive` | 全局连通凸域闭合 | `CaeAxioms.Core.connected_convex_jensen_bound` |
+| `CAE-L1-0002` | `paradox` | `connected_convex_domain`（定义域全局连通凸性） | `CaeAxioms.Witnesses.disconnected_piecewise_convex_violates_jensen`：整式分段函数 $\phi(x) = (x+2)^2\ (x \le -1)$、$(x-2)^2\ (x \ge 1)$、$5\ (-1 < x < 1)$；两分支各自满足中点凸性 $2\phi(-2) = 0 \le \phi(-3)+\phi(-1) = 2$ 与 $2\phi(2) = 0 \le \phi(1)+\phi(3) = 2$，但跨分支中点 $x_m = 0$ 落入断开间隙，给出 $\phi(-2) + \phi(2) = 0 < 10 = 2\phi(0)$ |
 
-形式化结构 `SampledPositivitySpec` 精确刻画了有限采样点集非负能够推导出的最强无越界结论（`CaeAxioms.Core.sampled_positivity_with_oscillation_bound`，`CAE-L1-0003`）：若 $S \subseteq K$、对一切 $s \in S$ 有 $0 \le f(s)$，且对任意内点 $x \in K$ 存在采样点 $s \in S$ 满足振荡控制 $f(s) \le f(x) + r$，则仅能推出 $0 \le f(x) + r$——也就是说，**有限节点非负至多把开内部点的负下冲幅度限制在振荡余项 $r$ 以内，除非能另行证明连续多项式满足凸包性质或显式控制 $r$，否则不能推出逐点 $0 \le f(x)$**。
+### 4. 核验判据
 
-若跳过振荡余项控制，高阶多项式在节点与内点之间完全可以呈现截然相反的符号（`CAE-L1-0004`、`CAE-L1-0006`）。`CaeAxioms.Witnesses.lobatto_nodes_positive_interior_negative_witness` 构造了分母 $280$ 整式缩放后的四次多项式：
+- 调用 Jensen 不等式前须在定义域前提中显式登记组合闭合条件 $x, y \in D \implies \mathrm{mix}(x, y) \in D$；仅具备局部分支二阶非负性时，跨分支组合一律禁止应用 Jensen 上界。
 
-$$P(t) = 48 t^4 - 171 t^2 + 112$$
+## 二、有限节点采样非负与单元内点振荡下冲
 
-在三个对称求积节点 $t \in \{-2, 0, 2\}$ 上，取值分别为 $P(-2) = 196 > 0$、$P(0) = 112 > 0$ 与 $P(2) = 196 > 0$，节点全正；但在两个开内部点 $t = \pm 1$ 上，$P(-1) = P(1) = -11 < 0$，出现严格负值下冲。将“求积节点采样集非负”与“连续多项式在开区间上逐点非负”沿消解轴 `sampling_vs_continuum` 区分开后，即可明确解释高阶格式为何在节点保正后仍会在内点出现非物理负压或开方失败。
+### 1. 形式签名与前提域
 
-## 一致正定矩阵行和集中的负对角元反例
+- `SampledPositivitySpec Pt V`：采样节点集 $S \subseteq K$、节点非负条件 $\forall s \in S,\ 0 \le f(s)$，以及连续域相对采样集的振荡余项界 $\forall x \in K,\ \exists s \in S,\ f(s) \le f(x) + r$。
 
-类似的离散陷阱也出现在高阶有限元的质量集中化处理中。对对称正定一致质量矩阵 $M$，工程师常将每行非对角元素累加到主对角线上以换取显式时间推进的对角求逆，却默认集中后的对角矩阵依然正定。
+### 2. 定理与纵向推导关系
 
-`CaeAxioms.Witnesses.lumped_row_sum_negative_diagonal_witness` 构造了 $3 \times 3$ 对称矩阵
+- **带振荡余项的采样正性界**（`CaeAxioms.Core.sampled_positivity_with_oscillation_bound`，`CAE-L1-0003`）：仅由节点非负与振荡控制推出 $\forall x \in K,\ 0 \le f(x) + r$；缺失 $r = 0$ 或凸包性质时，不蕴涵逐点 $0 \le f(x)$。
 
-$$M = \begin{pmatrix} 5 & -6 & 0 \\ -6 & 19 & -6 \\ 0 & -6 & 5 \end{pmatrix}$$
+### 3. 构造性反模型与佯谬坐标分解表
 
-通过显式平方和分解
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L1-0003` | `positive` | 显式保留振荡余项 $r$ | `CaeAxioms.Core.sampled_positivity_with_oscillation_bound` |
+| `CAE-L1-0004` | `counterexample` | `target_claim`（高阶多项式节点正但内点负） | `CaeAxioms.Witnesses.lobatto_nodes_positive_interior_negative_witness`：四次整式 $P(t) = 48t^4 - 171t^2 + 112$，在节点 $t \in \{-2, 0, 2\}$ 处取 $P(-2) = 196 > 0$、$P(0) = 112 > 0$、$P(2) = 196 > 0$，但在开内点 $t = \pm 1$ 处取 $P(\pm 1) = -11 < 0$ |
+| `CAE-L1-0006` | `paradox` | `sampling_vs_continuum`（离散求积节点集与连续开内部） | 沿消解轴区分“节点采样集 $S$ 全正”与“连续多项式在 $K$ 处处非负”，无逻辑矛盾 |
 
-$$x^T M x = (2x - 3y)^2 + (2z - 3y)^2 + (x^2 + y^2 + z^2)$$
+### 4. 核验判据
 
-在 Lean 4.36.0 内核中对所有非零整数向量 $(x, y, z) \neq (0, 0, 0)$ 严格证明了 $x^T M x > 0$（严格满足对称正定性）。然而计算该矩阵的第一行和与第三行和，立刻得到 $5 + (-6) + 0 = -1 < 0$ 与 $0 + (-6) + 5 = -1 < 0$（`CAE-L1-0005`）。行和集中等价于用全 $1$ 向量对每行做配对，只要矩阵存在绝对值超过主对角元的负非对角项（常见于高阶拉格朗日基或非单纯形单元），对称正定性本身并不足以阻止集中后出现负质量元。
+- 仅在 Gauss-Lobatto 或有限求积节点上验证正性时，声明结论必须限定为采样集非负或附带振荡下冲界 $0 \le f(x) + r$，严禁外推为连续单元处处保正。
 
-## 有限非负求和的支配律与下游复用
+## 三、对称正定质量矩阵行和集中负对角元
 
-本专题的最后一块多态基座是 `OrderedValueDomain V` 上的有限非负列表求和支配律：`CaeAxioms.Core.sumList_nonneg`、`CaeAxioms.Core.nonneg_sum_dominates_parts`、`CaeAxioms.Core.nonneg_list_sum_dominates_member` 以及重复累加非负引理 `CaeAxioms.Core.repeatAdd_nonneg`（`CAE-L1-0007`）。它们表明：只要列表中每一分项均非负，总和便同时支配其中任意单项；再结合有序值域偏序反对称性（`le_antisymm`），即得总和归零当且仅当列表内每一分项皆为零元。
+### 1. 形式签名与前提域
 
-这条极简有序代数引理在下游两翼均发挥核心作用：在 `L2H` 分支（专题六），它把逐点半正定耗散输运假设提升为有限节点积分总耗散的非负支配定理；在 `L2E` 分支（专题七），它支撑起“全部离线制备列表项与在线查询开销总和受强基线总成本控制时，各项隐藏开销均不得超限”的严格全周期成本核算。
+- 实或整数对称矩阵 $M \in \mathbb{Z}^{3 \times 3}$ 满足严格正定性 $\forall x \neq 0,\ x^T M x > 0$；行和集中对角元定义为 $d_i := \sum_j M_{ij}$。
+
+### 2. 定理与纵向推导关系
+
+- 对称正定性仅保证二次型在非零向量上取正值，不蕴涵 $M$-矩阵性质或非负行和；存在负非对角项时行和集中可破坏对角正定性。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L1-0005` | `counterexample` | `target_claim`（正定矩阵行和集中失正） | `CaeAxioms.Witnesses.lumped_row_sum_negative_diagonal_witness`：取 $M = \begin{pmatrix} 5 & -6 & 0 \\ -6 & 19 & -6 \\ 0 & -6 & 5 \end{pmatrix}$，由平方和分解 $x^T M x = (2x - 3y)^2 + (2z - 3y)^2 + (x^2 + y^2 + z^2) > 0\ (x \neq 0)$ 证得严格正定，但第 1 行与第 3 行行和均为 $5 - 6 = -1 < 0$ |
+
+### 4. 核验判据
+
+- 显式时间推进采用行和质量集中时，必须独立核验基函数积分非负性或对角行和严格为正，不得仅以一致质量矩阵对称正定作为充分前提。
+
+## 四、有限非负列表求和支配律
+
+### 1. 形式签名与前提域
+
+- `OrderedValueDomain V` 上有限列表 `xs : List V`，满足逐项非负 $\forall a \in \mathrm{xs},\ 0 \le a$；重复累加算子 `repeatAdd n a`。
+
+### 2. 定理与纵向推导关系
+
+- **非负求和与单项支配**（`CaeAxioms.Core.sumList_nonneg`、`CaeAxioms.Core.nonneg_sum_dominates_parts`、`CaeAxioms.Core.nonneg_list_sum_dominates_member`、`CaeAxioms.Core.repeatAdd_nonneg`，`CAE-L1-0007`）：逐项非负列表的总和非负，且总和支配列表内任意单项（$a \in \mathrm{xs} \implies a \le \mathrm{sumList}(\mathrm{xs})$）；结合偏序反对称性，总和为零当且仅当列表内每一分项均为零。
+- 向下双支复用：在 `L2H` 中支撑有限节点总耗散非负支配（专题六），在 `L2E` 中支撑多查询离线与在线成本全周期界定（专题七）。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L1-0007` | `positive` | 有限非负求和支配律 | `CaeAxioms.Core.sumList_nonneg`、`CaeAxioms.Core.nonneg_sum_dominates_parts`、`CaeAxioms.Core.nonneg_list_sum_dominates_member`、`CaeAxioms.Core.repeatAdd_nonneg` |
+
+### 4. 核验判据
+
+- 仅当列表内每一分项显式具备非负前提 $0 \le a_i$ 时，允许从总和上界 $\sum a_i \le B$ 推出各分项上界 $a_i \le B$ 或从 $\sum a_i = 0$ 推出逐项归零。

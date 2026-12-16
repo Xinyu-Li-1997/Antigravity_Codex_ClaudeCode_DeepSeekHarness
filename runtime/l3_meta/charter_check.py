@@ -860,6 +860,8 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
         (cli, "audit-anchors", ("--file", "--repo-root"), "cae_axioms.py"),
         (cli, "export-cases", ("--packs-dir", "--output", "--check"), "cae_axioms.py"),
         (cli, "verify-column", ("--column-dir", "--denylist"), "cae_axioms.py"),
+        (cli, "check-ir", ("--ir", "--project-root", "--run-lean", "--self-test"), "cae_axioms.py"),
+        (cli, "export-packet", ("--ir", "--project-root", "--output-dir"), "cae_axioms.py"),
         (cli, "export-panorama", ("--output", "--check"), "cae_axioms.py"),
         (hist_cli, "since", ("--after", "--until", "--cwd", "--with-user-turns"), "cae_history.py"),
     ):
@@ -901,6 +903,7 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
         ["export-lean", "--check"],
         ["export-cases", "--check"],
         ["verify-column"],
+        ["check-ir", "--self-test"],
         ["export-panorama", "--check"],
     ):
         proc, perr = _run_checked_subprocess([sys.executable, "-B", "-X", "utf8", str(cli), *args], repo, 30)
@@ -908,6 +911,13 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
             issues.append(f"cae_axioms.py {' '.join(args)} 异常: {perr}")
         elif proc.returncode != 0:
             issues.append(f"cae_axioms.py {' '.join(args)} 失败 (rc={proc.returncode}): {(proc.stdout + proc.stderr).strip()[:200]}")
+        elif args == ["check-ir", "--self-test"]:
+            try:
+                ir_self = json.loads(proc.stdout)
+                if not isinstance(ir_self, dict) or ir_self.get("ok") is not True or ir_self.get("cases_passed", 0) < 5:
+                    issues.append(f"cae_axioms.py check-ir --self-test 结果异常: {str(ir_self)[:200]}")
+            except ValueError as exc:
+                issues.append(f"cae_axioms.py check-ir --self-test 输出非合法 JSON: {exc}")
         elif args == ["verify"]:
             try:
                 vdata = json.loads(proc.stdout)

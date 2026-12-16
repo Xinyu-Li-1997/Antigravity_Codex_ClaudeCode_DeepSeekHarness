@@ -58,13 +58,13 @@
 <rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
 <text x="42" y="52" class="title">受控术语公理机器与双层活档案单向结构（Lean 4.36.0）</text>
 <rect x="752" y="30" width="408" height="32" rx="8" fill="var(--blue-bg)"/>
-<text x="956" y="51" text-anchor="middle" class="kpi">75 概念 · 154 定理 · 43 结构体 · 62 案例</text>
+<text x="956" y="51" text-anchor="middle" class="kpi">79 概念 · 181 定理 · 45 结构体 · 66 案例</text>
 
 <rect x="24" y="92" width="210" height="270" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
 <rect x="24" y="92" width="210" height="36" rx="10" fill="var(--blue-bg)"/>
 <text x="40" y="115" class="h2">L0 形式逻辑层</text>
 <text x="40" y="152" class="body">受控概念: 22 项</text>
-<text x="40" y="182" class="body">核心定理: 19 条</text>
+<text x="40" y="182" class="body">核心定理: 20 条</text>
 <text x="40" y="212" class="body">机制案例: 15 条</text>
 <text x="40" y="242" class="body">商映射 · 条件角色 · 勘误</text>
 <text x="40" y="272" class="body">受控词类: G1-G5 · 零载体</text>
@@ -72,9 +72,9 @@
 <rect x="262" y="92" width="228" height="270" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
 <rect x="262" y="92" width="228" height="36" rx="10" fill="var(--blue-bg)"/>
 <text x="278" y="115" class="h2">L1 多态数学层</text>
-<text x="278" y="152" class="body">受控概念: 31 项</text>
-<text x="278" y="180" class="body">核心定理: 50 条</text>
-<text x="278" y="208" class="body">机制案例: 26 条</text>
+<text x="278" y="152" class="body">受控概念: 32 项</text>
+<text x="278" y="180" class="body">核心定理: 60 条</text>
+<text x="278" y="208" class="body">机制案例: 27 条</text>
 <text x="278" y="236" class="body">凸域 · 投影 · 分裂 · 流形</text>
 <text x="278" y="264" class="body">一致稳定 · 近似非结合</text>
 <text x="278" y="292" class="body">L1.Int 被依赖 = 0</text>
@@ -82,7 +82,7 @@
 <rect x="518" y="92" width="246" height="122" rx="10" fill="var(--card)" stroke="var(--amber)" stroke-width="1.5"/>
 <rect x="518" y="92" width="246" height="34" rx="10" fill="var(--amber-bg)"/>
 <text x="534" y="114" class="h2">L2H 连续介质可选假设</text>
-<text x="534" y="148" class="body">概念 12 · 核心定理 18 · 案例 12</text>
+<text x="534" y="148" class="body">概念 13 · 核心定理 24 · 案例 13</text>
 <text x="534" y="172" class="body">H 类可选假设: 9 项（均含待定项）</text>
 <text x="534" y="196" class="body">控制体 · 跳跃 · 闭合 · REV</text>
 
@@ -92,7 +92,7 @@
 <rect x="518" y="244" width="246" height="118" rx="10" fill="var(--card)" stroke="var(--purple)" stroke-width="1.5"/>
 <rect x="518" y="244" width="246" height="34" rx="10" fill="var(--purple-bg)"/>
 <text x="534" y="266" class="h2">L2E 观测与全周期成本</text>
-<text x="534" y="298" class="body">概念 6 · 核心定理 11 · 案例 9</text>
+<text x="534" y="298" class="body">概念 8 · 核心定理 17 · 案例 11</text>
 <text x="534" y="322" class="body">同源不可分 · 单因子消融</text>
 <text x="534" y="346" class="body">强基线覆盖 · N 次摊销成本</text>
 
@@ -120,9 +120,9 @@
 <path d="M 764 303 L 778 303 L 778 249 L 790 249" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
 
 <rect x="24" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="408" class="h2">Lean 4.36.0 KernelAudit 内核重放校验</text>
-<text x="42" y="434" class="body">三模块定理: 核心 98 + 导出 37 + 见证 19 = 154</text>
-<text x="42" y="458" class="body">结构体 Nonempty: 43/43 ｜ 零死字段 · 零冗余前提 · 封闭切分 57</text>
+<text x="42" y="408" class="h2">Lean 4.36.0 内核重放与带类型相继式演算核</text>
+<text x="42" y="434" class="body">三模块定理: 核心 121 + 导出 41 + 见证 19 = 181 ｜ Nonempty 45/45</text>
+<text x="42" y="458" class="body">相继式演算核: check-ir (α全等/前提赤字/有限反模型) · export-packet</text>
 <text x="42" y="482" class="body">允许公理: propext, Classical.choice, Quot.sound ｜ 自定义公理 = 0</text>
 
 <rect x="612" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>

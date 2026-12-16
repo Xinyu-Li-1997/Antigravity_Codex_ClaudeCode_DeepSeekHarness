@@ -16,11 +16,12 @@ concept_cids:
   - h_2bbee9200a75
   - h_0dee03c145ea
   - h_2e387e4fe5ca
-  - h_cdbec4c9adcd
   - h_4eea26b1f7d4
   - h_db522ce4d434
   - h_0164f547b236
+  - h_6253787d63eb
   - h_54e3924d2129
+  - h_cf39d4e6c415
 case_ids:
   - CAE-L2H-0001
   - CAE-L2H-0002
@@ -34,20 +35,28 @@ case_ids:
   - CAE-L2H-0010
   - CAE-L2H-0011
   - CAE-L2H-0012
+  - CAE-L2H-0013
 lean_theorems:
   - CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero
   - CaeAxioms.Core.adjacent_control_volume_flux_cancels
+  - CaeAxioms.Core.partitioned_jump_flux_defect_identity
+  - CaeAxioms.Core.open_port_flux_insertion_conserves
   - CaeAxioms.Core.galilean_scaled_internal_energy_invariant
   - CaeAxioms.Core.movingSurfaceJumpHyp_nonempty
   - CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump
-  - CaeAxioms.Core.incompressible_flow_region_sum_zero
   - CaeAxioms.Core.measurable_eos_factors_through_obs_state
+  - CaeAxioms.Core.measurable_eos_induces_factors_through
   - CaeAxioms.Core.semidefinite_transport_integrated_nonneg
+  - CaeAxioms.Core.reversible_transport_zero_integrated_dissipation
   - CaeAxioms.Core.convex_entropy_step_dissipates
+  - CaeAxioms.Core.coupled_balance_transport_entropy_error_bound
   - CaeAxioms.Core.positive_rev_excludes_subscale_volume
+  - CaeAxioms.Core.guarded_regime_reduction_forward
+  - CaeAxioms.Core.reduced_equation_not_proves_regime_guard_witness
   - CaeAxioms.Core.antisymmetric_pair_sum_cancels
   - CaeAxioms.Core.open_variable_undetermined_witness
   - CaeAxioms.Core.subordinate_conjunction_refutation_scope
+  - CaeAxioms.Core.subordinate_consequence_not_establishes_hypothesis_witness
   - CaeAxioms.Witnesses.saddle_pressure_residual_zero_not_divergence_free
   - CaeAxioms.Witnesses.relaxation_limit_order_sound_speed_inequality
   - CaeAxioms.Witnesses.rev_positive_measure_blocks_pointwise_zero_volume_limit
@@ -56,47 +65,112 @@ verification_status: "KERNEL_VERIFIED"
 
 # 专题六：无伽利略依赖控制体平衡、运动奇异面跳跃与多相三类声速极限
 
-进入第 2H 层（`L2H`），公理机器在纯逻辑与纯代数基座之上，进一步登记连续介质力学与多物理场建模中的**可选建模假设（`H` 类）**。本层最核心的治理原则有两条：其一，任何连续介质假设都必须以 `H` 类载体显式声明并携带未指定待定项（`unspecified`），绝不能伪装成无前提数学定理；其二，各条物理假设之间必须保持正交解耦，防止某一具体力学分支的假设（如伽利略惯性平移或牛顿流体单标量黏性）反向侵蚀更通用的控制体平衡与本构框架。
+本专题汇编第 2H 层（`L2H`）连续介质与多物理场可选建模假设（`H` 类）的形式签名、纵向推导与构造性反模型。全部 `H` 类结构均保留显式待定项，且与 `L2E` 严格正交隔离。上位 `L2H` 假设分层与禁入规则见 `template/skills/cae-axioms/references/layer2h-optional-hypotheses.md`。
 
-## 控制体通量平衡与伽利略不变性的彻底解耦
+## 一、控制体广延量平衡与伽利略不变性解耦
 
-在 `L1` 中，抽象点集区域 `AbstractRegion Pt` 仅刻画一般子集，允许空集与零测度域；要开展有限控制体平衡核算，须在 `L2H` 显式引入正体积有限控制区域假设 `PositiveVolumeRegion`，由正体积下界 $0 < v_{\min} \le V(K)$ 推出控制体体积严格非零（`CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero`，`CAE-L2H-0001`）。
+### 1. 形式签名与前提域
 
-在此之上，相邻控制体公共界面的单值反对称通量抵消（`CaeAxioms.Core.adjacent_control_volume_flux_cancels`，`CAE-L2H-0002`）只需两项前提：一是 `L2H` 不交剖分控制体广延量可加平衡假设 `PartitionedAdditiveBalanceHyp`，二是 `L1` 纯群论反对称对偶抵消恒等式 `CaeAxioms.Core.antisymmetric_pair_sum_cancels`。它**零依赖**伽利略平移假设，因此普遍适用于非惯性系、热传导、电磁场与辐射输运等广泛广延量守恒律。把控制体通量抵消说成无假设纯数学真理，或者强行绑定伽利略变换而向无关方程泄露惯性力学待定项，均构成前提污染谬误（`CAE-L2H-0003`，配合 `CaeAxioms.Core.open_variable_undetermined_witness` 标记未定通量项）。
+- `PositiveVolumeRegion`：有限控制体体积满足正下界 $0 < v_{\min} \le V(K)$，剥离自允许空集与零测度域的 `L1` `AbstractRegion Pt`。
+- `PartitionedAdditiveBalanceHyp`：不交剖分控制体上的广延量可加平衡与单值反对称内界面通量假设，**零依赖**伽利略平移假设。
+- `GalileanParallelAxisHyp`：独立登记于 `L1` 交换整环之上，正质量 $M > 0$，平移变换 $Q' = Q + Mv$、$2E' = 2E + 2Qv + Mv^2$。
 
-只有当问题真正涉及惯性系动量与总能变换时，才单独引入基于 `L1` 交换整环的正质量伽利略平行轴变换假设 `GalileanParallelAxisHyp`（$Q' = Q + Mv$，$2E' = 2E + 2Qv + Mv^2$）。借助整环无分母展开，`CaeAxioms.Core.galilean_scaled_internal_energy_invariant` 严格证明质量 $M \neq 0$ 且缩放内能不变量
+### 2. 定理与纵向推导关系
 
-$$I = M(2E) - Q^2$$
+- **控制体正体积非零**（`CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero`，`CAE-L2H-0001`）：由 $0 < v_{\min} \le V(K)$ 推出 $V(K) \neq 0$。
+- **无伽利略依赖的相邻控制体通量抵消、开放端口插入与非零界面缺陷分解**（`CaeAxioms.Core.adjacent_control_volume_flux_cancels`、`CaeAxioms.Core.open_port_flux_insertion_conserves`、`CaeAxioms.Core.partitioned_jump_flux_defect_identity`，`CAE-L2H-0002`）：由 `PartitionedAdditiveBalanceHyp` 与 `L1` `CaeAxioms.Core.antisymmetric_pair_sum_cancels` 直接导出，适用于热传导、电磁场、辐射输运与非惯性系平衡；下游任意本构通量算子经 `plugOpenFluxPort` 插入开放通量端口后自动继承并域广延量守恒；存在非零界面通量偏差时，`partitioned_jump_flux_defect_identity` 将总体余额显式分解为外边界净平衡与内界面缺陷之和。
+- **无分母伽利略缩放内能不变量**（`CaeAxioms.Core.galilean_scaled_internal_energy_invariant`，`CAE-L2H-0004`）：由 `GalileanParallelAxisHyp` 经整环无分母展开推出 $M \neq 0$ 且缩放内能 $I = M(2E) - Q^2$ 在任意常速平移 $v$ 下精确不变。
 
-在任意常速度平移 $v$ 下精确保持不变（`CAE-L2H-0004`），既避免隐式除法带来的分母退化，又彻底替代了把伽利略不变性简化为“两速度差不变”的旧式表述。
+### 3. 构造性反模型与佯谬坐标分解表
 
-## 运动奇异面法向动量跳跃：显式源项端口与零迁移极限兼容
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L2H-0001` | `positive` | 有限控制体体积正下界 | `CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero` |
+| `CAE-L2H-0002` | `positive` | 零伽利略依赖控制体通量抵消 | `CaeAxioms.Core.adjacent_control_volume_flux_cancels`、`CaeAxioms.Core.antisymmetric_pair_sum_cancels` |
+| `CAE-L2H-0003` | `fallacy` | 前提污染与隐式未定项 | 将控制体通量抵消表述为无假设纯数学定理，或向非力学广延量方程强行绑定伽利略假设；由 `CaeAxioms.Core.open_variable_undetermined_witness` 标记未定通量待定态 |
+| `CAE-L2H-0004` | `positive` | 整环无分母缩放内能不变量 | `CaeAxioms.Core.galilean_scaled_internal_energy_invariant`（$I = M(2E) - Q^2$） |
 
-对相变界面或运动激波面，旧式做法常将“跨面质量通量 $j \neq 0$”内置进假设结构体本身，导致该模型在逻辑上与无相变接触界面（$j = 0$）自相矛盾。重构后的母假设 `MovingSurfaceJumpHyp` 建立在 `L1` 交换整环之上，显式保留界面毛细与黏性法向应力源项端口 `surfaceSource`，写出无分母整式动量跳跃方程：
+### 4. 核验判据
 
-$$(\Delta p + s_{\sigma})\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$$
+- 凡推导控制体内部通量抵消的相继式，必须在 `H` 假设中登记 `PartitionedAdditiveBalanceHyp`，且禁止要求 `GalileanParallelAxisHyp`。
 
-其中 $j = 0,\ \Delta p = 0,\ s_{\sigma} = 0$ 构成合法的无相变退化特例（`CaeAxioms.Core.movingSurfaceJumpHyp_nonempty`，`CAE-L2H-0005`）。唯有当外部工况同时满足“界面应力源项为零（$s_{\sigma} = 0$）、跨面质量通量非零（$j \neq 0$）且两相密度不等（$\rho_1 \neq \rho_2$）”三项显式条件时，由整环无零因子律才严格推出 $\rho_1 \neq 0,\ \rho_2 \neq 0$ 且法向压力跳跃必非零（$\Delta p \neq 0$，`CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump`，`CAE-L2H-0006`）。
+## 二、运动奇异面法向动量跳跃
 
-## 区域无散、本构商分解、耗散积分与凸数学熵对
+### 1. 形式签名与前提域
 
-针对连续介质中常见的四类闭合与简化假设，重构后的 `CoreSignatures.lean` 全面剔除了单点代入式的退化包装，赋予每条假设实质的多步推演结论：
+- `MovingSurfaceJumpHyp`：建立在 `L1` 交换整环上，显式保留界面毛细与黏性法向应力源项端口 `surfaceSource`（$s_\sigma$），不将 $j \neq 0$ 硬编码进结构体：
 
-1. **不可压缩区域无散与防循环论证**：在 `IncompressibleFlowHyp` 下，`CaeAxioms.Core.incompressible_flow_region_sum_zero` 通过列表归纳证明：控制区域体积非零，且对区域内**任意有限采样点列表**，离散散度累加和恒等于零元。必须警惕的是，在假定无散的子体系内导出压力泊松方程后，反过来以压力方程残差收敛证明真实流动无散属于典型循环论证（`CAE-L2H-0007`，并叠加专题四二维鞍点算子反例 `CaeAxioms.Witnesses.saddle_pressure_residual_zero_not_divergence_free`）。
-2. **解耦的本构闭合与耗散输运符号**：将可测状态方程单值闭合（`MeasurableEosClosureHyp`）与半正定耗散输运符号（`SemidefiniteTransportHyp`）彻底解耦，以兼容无黏流动、各向异性张量黏性与电磁磁扩散（`CAE-L2H-0008`）。
-   - `CaeAxioms.Core.measurable_eos_factors_through_obs_state` 证明：区域内任意两点 $p_1, p_2$ 只要可测状态相同（$\mathrm{obs}(s(p_1)) = \mathrm{obs}(s(p_2))$），闭合输出存在，且两点对应的物态输出严格相等（本构响应经由可测状态单值分解，排除同可测态下的隐蔽多值滞回）；
-   - `CaeAxioms.Core.semidefinite_transport_integrated_nonneg` 联合 `L1` `sumList_nonneg` 与 `nonneg_list_sum_dominates_member` 证明：区域内任意有限节点列表的总耗散累加和非负且支配每一节点的局部耗散，因此总耗散归零必迫使列表内每点局部耗散同时归零。
-3. **正面凸数学熵对替代含混热力学熵**：在隔离层 `X` 禁用缺乏态函数存在唯一性证明的含混“热力学熵”之后，`L2H` 正面引入基于 `L1` `ConnectedConvexSpec` 的凸数学熵对单步耗散假设 `ConvexEntropyDissipationHyp`，由 `CaeAxioms.Core.convex_entropy_step_dissipates` 严格推出新状态停留在初值熵子水平集内且两点凸组合熵受加权均值控制（`CAE-L2H-0009`）。
+$$(\Delta p + s_\sigma)\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$$
 
-## 代表体元三尺度分离与多相可压缩流的三类声速极限
+### 2. 定理与纵向推导关系
 
-多相与多孔介质平均场建模中，最容易引发靶标错位反驳与多声速表观矛盾的根源在于隐含的尺度假设与极限次序。
+- **零迁移相变极限兼容非空性**（`CaeAxioms.Core.movingSurfaceJumpHyp_nonempty`，`CAE-L2H-0005`）：$j = 0,\ \Delta p = 0,\ s_\sigma = 0$ 为合法见证，无相变接触界面与该母假设完全兼容。
+- **无源非零通量异密度压力跳跃**（`CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump`，`CAE-L2H-0006`）：当且仅当显式附加 $s_\sigma = 0$、$j \neq 0$、$\rho_1 \neq \rho_2$（且 $\rho_1, \rho_2$ 均为正密度）时，由整环无零因子律导出 $\rho_1 \neq 0,\ \rho_2 \neq 0$ 且 $\Delta p \neq 0$。
 
-首先，`PositiveMeasureRevHyp` 显式写明三尺度偏序 $0 < v_{\mathrm{micro}} < v_{\mathrm{REV}} \le V(K) \le v_{\mathrm{macro}}$，由 `CaeAxioms.Core.positive_rev_excludes_subscale_volume` 与 `CaeAxioms.Witnesses.rev_positive_measure_blocks_pointwise_zero_volume_limit` 严格排除将体平均控制体缩至小于 $v_{\mathrm{REV}}$ 的体积趋零点态极限（`CAE-L2H-0010`）。如果审阅者无视多流体模型已显式声明的代表体元体平均前提，仍按逐点纯相前提曲解其本体资格，则落入靶标错归谬误（`CAE-L2H-0011`，结合 `L0` `CaeAxioms.Core.subordinate_conjunction_refutation_scope` 界定反驳范围）。
+### 3. 构造性反模型与佯谬坐标分解表
 
-其次，母线 A（双极限换序不可交换）在多相可压缩流动中直接投影为声速定义的经典表观佯谬（`CAE-L2H-0012`）。面对同一热力学状态下的两相混合物，文献中至少出现三类物理前提截然不同的特征波速，必须严格区分而不得将 Wood 声速笼统混写为一般零弛豫极限：
-- **全平衡声速 $c_e$**：力学压力平衡与相间热质迁移弛豫速率同时趋于无穷大（$r_p \to \infty,\ r_T \to \infty$），扰动沿完整相平衡曲面传播，有效刚度最低；
-- **Wood 声速 $c_W$**：力学压力平衡已建立（$r_p \to \infty$），而相间相变热质迁移弛豫冻结（$r_T = 0$，各相质量分数不随扰动迁移），有效刚度严格不低于全平衡极限，满足 $c_e \le c_W$；
-- **纯相冻结声速 $c_f$**：连同力学压力与体积弛豫一并冻结（$r_p = 0,\ r_T = 0$），各相独立按纯相声速传播，进一步区别于力平衡下的 Wood 声速 $c_W$。
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L2H-0005` | `positive` | 兼容 $j = 0$ 接触间断的母假设非空见证 | `CaeAxioms.Core.movingSurfaceJumpHyp_nonempty` |
+| `CAE-L2H-0006` | `positive` | 无源非零通量导出非零法向压跳 | `CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump` |
 
-在 `CaseWitnesses.lean` 中，`CaeAxioms.Witnesses.relaxation_limit_order_sound_speed_inequality` 构造双参刚度函数 $K(m, n) = 9$（若 $m \le n$）或 $4$（若 $m > n$），形式化证明了固定弛豫指标 $m$ 令高频指标 $n \to \infty$ 恒稳于高刚度 $9$、而固定频率指标 $n$ 令快弛豫指标 $m \to \infty$ 恒稳于低刚度 $4$ 且 $4 < 9$。沿消解轴 `limit_exchange` 锁定波动频率与各弛豫通道的极限次序后，同一混合物存在多个严格不等声速的表面冲突便彻底消解。
+### 4. 核验判据
+
+- 推出 $\Delta p \neq 0$ 必须逐项核对 $s_\sigma = 0$、$j \neq 0$ 与 $\rho_1 \neq \rho_2$ 三条显式条件；存在毛细张力或界面黏性源项时禁止省略 $s_\sigma$。
+
+## 三、单场本构端口闭合、可逆零耗散分支与凸数学熵开放端口插入（`L2H.2`）
+
+### 1. 形式签名与前提域
+
+- `MeasurableEosClosureHyp`：可测状态映射 `obs` 下的单值本构闭合（同时覆盖固体应力—应变本构、流体物态方程与电磁介电本构），与输运黏性完全解耦。
+- `SemidefiniteTransportHyp`：逐点耗散率非负，独立于状态本构，同时覆盖可逆零耗散分支与不可逆耗散分支。
+- `ConvexEntropyDissipationHyp`：基于 `L1` `ConnectedConvexSpec` 的凸数学熵对单步耗散假设，正面替代隔离层 `X` 中禁用的含混“热力学熵”。
+
+### 2. 定理与纵向推导关系
+
+- **本构响应经可测态单值分解与商拉回桥接**（`CaeAxioms.Core.measurable_eos_factors_through_obs_state`、`CaeAxioms.Core.measurable_eos_induces_factors_through`）：若 $\mathrm{obs}(s(p_1)) = \mathrm{obs}(s(p_2))$，则闭合输出存在且两点输出严格相等，且闭合像谓词满足 `L0` `FactorsThrough` 因式分解性质，排除同可测态隐蔽多值滞回。
+- **有限节点总耗散非负支配与可逆零耗散分支**（`CaeAxioms.Core.semidefinite_transport_integrated_nonneg`，`CAE-L2H-0008`；`CaeAxioms.Core.reversible_transport_zero_integrated_dissipation`）：不可逆分支联合 `L1` 有限非负求和支配律证得总耗散非负且支配每点局部耗散（总耗散归零蕴涵每点局部耗散归零）；可逆零耗散分支在局部耗散率恒为零元时经 `L1.3` `zero_on_region_list_sum_zero` 直接推出积分耗散恒为零元（覆盖无黏可逆流动与超弹性可逆固体）。
+- **凸数学熵对单步耗散与开放端口本构插入误差界**（`CaeAxioms.Core.convex_entropy_step_dissipates`，`CAE-L2H-0009`；`CaeAxioms.Core.coupled_balance_transport_entropy_error_bound`，`CAE-L2H-0013`）：新状态停留在初值熵子水平集内且两点凸组合受加权均值控制；将演化末态本构通量 `fluxLaw u1` 插入 `L2H.1` `plugOpenFluxPort` 开放通量端口并联合 `L1` `CoerciveBridge` 强制转换后，由同一演化态同步导出并域广延量守恒、总耗散非负支配、熵子水平集保持与末态状态误差上界 $e(u_1) \le g(\phi(u_0))$。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L2H-0008` | `positive` | 状态本构与耗散输运正交解耦 | `CaeAxioms.Core.measurable_eos_factors_through_obs_state`、`CaeAxioms.Core.semidefinite_transport_integrated_nonneg` |
+| `CAE-L2H-0009` | `positive` | 凸数学熵对替代含混热力学熵 | `CaeAxioms.Core.convex_entropy_step_dissipates`（可逆与不可逆分支由 `CaeAxioms.Core.reversible_transport_zero_integrated_dissipation` 显式区分） |
+| `CAE-L2H-0013` | `positive` | 开放端口本构插入与强制桥接误差界 | `CaeAxioms.Core.coupled_balance_transport_entropy_error_bound`：将演化态本构通量插入 `plugOpenFluxPort` 开放端口并联立非负输运耗散、凸数学熵与 `CoerciveBridge` 导出耦合误差上界（词条 `h_6253787d63eb`） |
+
+### 4. 核验判据
+
+- 禁止将 `MeasurableEosClosureHyp` 与 `SemidefiniteTransportHyp` 捆绑为单一前提，且不得以熵单步不增直接推出解误差界（需另附 `L1` `CoerciveBridge`）。
+
+## 四、末端多尺度代表体元、受限定工况约化与多相三类声速极限（`L2H.3` 叶节点）
+
+### 1. 形式签名与前提域
+
+- `PositiveMeasureRevHyp`：显式声明三尺度严格偏序 $0 < v_{\mathrm{micro}} < v_{\mathrm{REV}} \le V(K) \le v_{\mathrm{macro}}$。
+- `GuardedRegimeReductionHyp`（词条 `h_cf39d4e6c415`）：末端受限定工况约化叶节点假设（母平衡系统在显式区域约束零核限定条件 `regimeGuard` 下单向导出约化控制方程 `reducedEq`，统一覆盖等容无散、平面应变与准静态简化，严禁倒灌至 `L2H.1` 或 `L2H.2`）。
+- 两相可压缩混合物双弛豫通道参数：力学压力弛豫速率 $r_p$、相间热质迁移弛豫速率 $r_T$ 与波动频率 $\omega$。三类特征波速按极限次序严格分立：
+  1. **全平衡声速 $c_e$**：$r_p \to \infty,\ r_T \to \infty$（相平衡曲面传播）；
+  2. **Wood 声速 $c_W$**：$r_p \to \infty,\ r_T = 0$（力平衡且相间热质迁移冻结，满足 $c_e \le c_W$）；
+  3. **纯相冻结声速 $c_f$**：$r_p = 0,\ r_T = 0$（压力与热质迁移一并冻结）。
+
+### 2. 定理与纵向推导关系
+
+- **代表体元正测度排除次尺度零体积极限**（`CaeAxioms.Core.positive_rev_excludes_subscale_volume`，`CAE-L2H-0010`）：对满足 $V(K) < v_{\mathrm{REV}}$ 的任意次尺度体积，与 `PositiveMeasureRevHyp` 不可同时满足。
+- **受限定工况约化单向导出与反循环论证阻断**（`CaeAxioms.Core.guarded_regime_reduction_forward`、`CaeAxioms.Core.reduced_equation_not_proves_regime_guard_witness`、`CaeAxioms.Core.subordinate_consequence_not_establishes_hypothesis_witness`，`CAE-L2H-0007`）：当母平衡与约化限定条件同时成立时，单向推出约化方程成立、体积非零且区域有限点列约化残差累加和为零元；但仅凭约化派生方程残差归零绝不反推真实母系统满足约化限定条件。
+- **母线 A 双参极限换序不等**（`CAE-L2H-0012`）：$\lim_{n \to \infty}\lim_{m \to \infty} K(m, n) \neq \lim_{m \to \infty}\lim_{n \to \infty} K(m, n)$，源自 `L0` 异类量词不可逆律在双弛豫通道中的投射。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-L2H-0007` | `fallacy` | `inference_leap`（约化派生方程循环论证） | 由受限定约化子模型派生方程（如等容无散假设派生的压力泊松方程）残差收敛反向循环论证母系统满足约化前提；由 `CaeAxioms.Core.subordinate_consequence_not_establishes_hypothesis_witness`、`CaeAxioms.Core.guarded_regime_reduction_forward`、`CaeAxioms.Core.reduced_equation_not_proves_regime_guard_witness` 与 `CaeAxioms.Witnesses.saddle_pressure_residual_zero_not_divergence_free` 联合阻断 |
+| `CAE-L2H-0010` | `counterexample` | `target_claim`（体平均控制体取零体积极限） | `CaeAxioms.Core.positive_rev_excludes_subscale_volume`、`CaeAxioms.Witnesses.rev_positive_measure_blocks_pointwise_zero_volume_limit`：正下界 $v_{\mathrm{REV}} > 0$ 严格阻断 $V(K) \to 0$ 点态极限 |
+| `CAE-L2H-0011` | `fallacy` | `misattributed_target`（靶标错归） | 忽略多流体模型显式声明的 `PositiveMeasureRevHyp` 体平均前提，按逐点纯相前提反驳其本体资格；由 `CaeAxioms.Core.subordinate_conjunction_refutation_scope` 界定反驳范围 |
+| `CAE-L2H-0012` | `paradox` | `limit_exchange`（双参极限换序） | `CaeAxioms.Witnesses.relaxation_limit_order_sound_speed_inequality`：定义 $K(m, n) = 9$（$m \le n$）或 $4$（$m > n$）；固定 $m$ 令 $n \to \infty$ 恒稳于 $9$，固定 $n$ 令 $m \to \infty$ 恒稳于 $4$，且 $4 < 9$，严格区分 $c_e$、$c_W$ 与 $c_f$ |
+
+### 4. 核验判据
+
+- 任何引用多相混合声速的推导必须显式注明 $(r_p, r_T, \omega)$ 极限次序，严禁将 Wood 声速 $c_W$ 混写为一般零弛豫或全平衡极限。
+- 涉及体平均多相方程的误差与收敛评判须核对 $V(K) \ge v_{\mathrm{REV}}$ 作用域边界。

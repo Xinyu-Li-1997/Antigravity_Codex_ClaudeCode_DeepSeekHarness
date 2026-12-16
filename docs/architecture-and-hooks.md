@@ -18,7 +18,7 @@
    - `uguard_hook.py`：三端共用单进程入口；仅在 `Stop` 正常结束且本地历史配置已启用时，以短时独立子进程方式触发 `cae_history.py on-stop`，异常时静默放行。
 3. `runtime/history/`：仅依赖 L0 与标准库，与 L1 彼此独立。使用 Python 3.14 内置 `compression.zstd` 处理 DSH 归档，以本机 SQLite FTS5 提供关键词检索，并提供严格只读的 `cae_history.py since` 时间窗口增量盘点（实现细则见[私人历史库指南](private-history.md#四只读时间窗口增量盘点since)）。云盘写入支持在 Google Drive 虚拟挂载盘（`st_nlink == 0` 且文件节点号非零）下安全覆写已有归档与同步清单，同时继续拒绝符号链接与硬链接；云盘离线时 `status` 与 `sync` 返回纯只读 `offline_reason` 诊断（识别 WSL DrvFS 未挂载为 `wsl_drvfs_unmounted`，后台不越权挂载）。模块同时管理 Windows 计划任务与 Linux `systemd --user` 定时器，`schedule status` 支持同机解释器软链与跨客户端同源 `cae_history.py` 副本的等价判定。
 4. `runtime/l2_interop/`：可依赖 L0，严禁导入 `runtime.axioms` 或 L3。提供四端命令行与模型探测、纯只读 CC Switch 临时副本查询（不写库）、零上下文离线 HTML 选型卡与带超时进程树回收的 `peer_agent.py`。
-5. `runtime/axioms/`：仅依赖 L0 与标准库，与 L1、L2 和 `history` 彼此隔离。负责五级语法词类词表的结构摘要核验、多态无下位算术载体污染校验、`L0–L2E` 分层逻辑案例库（含可选 `cases.local.jsonl` 联合核验与上游防污染检查）、单向无环偏序检查、科研文稿前提核对（`audit-doc`）、课题 `.cae/project_anchors.md` 四节结构与单源指针核验（`audit-anchors`），以及单源导出并调度 Lean 4.36.0 `KernelAudit.lean` 内核重放。
+5. `runtime/axioms/`：仅依赖 L0 与标准库，与 L1、L2 和 `history` 彼此隔离。由 `sequent_engine.py`（带类型相继式推导图端口 α-全等拼装、前提赤字清算、声明式有限反模型求值与净室翻译保真包导出，`check-ir` 与 `export-packet`）、`lexicon_engine.py`（五级语法词类结构摘要核验、多态无载体污染校验、`L0–L2E` 五元八分册案例库编译与联合核验、文稿前提核对 `audit-doc`、课题四节活档案核验 `audit-anchors` 及专栏外键与脱敏核验 `verify-column`）、`panorama.py`（科研域离线全貌导出）与 `cae_axioms.py`（统一入口与 Lean 4.36.0 `KernelAudit.lean` 内核重放调度）组成。
 6. `runtime/l3_meta/` 与根目录 `install.py`：可依赖 L0 至 L2，仅以文件分发或独立子进程方式对接 `axioms`。负责环境探测、条件规则渲染、动态代理卡片生成、原子部署、旧资产备份清理、只读一致性检查（`--audit-upgrade`）、双侧环境与版本核查（`evolve.py`，入口 `--full-scan`），以及八项单向总控核验（`charter_check.py`，入口 `--verify-charter`，涵盖 `template/skills/` 精确四技能目录核查与 `.timestamps/` 断链及脱敏扫描）。
 
 ## 二、客户端钩子事件约定（无 `PreToolUse`）

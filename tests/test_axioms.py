@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from runtime.axioms import cae_axioms, lexicon_engine, panorama
+from runtime.axioms import cae_axioms, lexicon_engine, panorama, sequent_engine
 
 SKILL_ROOT = REPO_ROOT / "template" / "skills" / "cae-axioms"
 LEXICON_DIR = SKILL_ROOT / "lexicon"
@@ -72,8 +72,8 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         state = lexicon_engine.verify_lexicon(LEXICON_DIR)
         self.assertTrue(state["ok"], state["errors"])
         self.assertEqual(state["errors"], [])
-        self.assertEqual(state["concept_count"], 75)
-        self.assertEqual(state["active_count"], 71)
+        self.assertEqual(state["concept_count"], 79)
+        self.assertEqual(state["active_count"], 75)
         self.assertEqual(state["rejected_count"], 4)
         self.assertIn("守恒", state["polysemy_terms"])
         self.assertIn("稳定", state["polysemy_terms"])
@@ -535,7 +535,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertEqual(by_code["MISSING_REQUIRED_PREPOSITION_SLOT"][0]["prep"], "IN_REGION")
             self.assertEqual(
                 {v["hypothesis_name"] for v in by_code.get("UNDECLARED_HYPOTHESIS", [])},
-                {"正体积有限控制区域假设", "不可压缩流动区域无散假设"},
+                {"正体积有限控制区域假设", "受限定连续介质约化子模型假设"},
             )
             self.assertEqual(len(by_code.get("ILLEGAL_HYPOTHESIS_DERIVATION", [])), 1)
             self.assertEqual({v["term"] for v in by_code.get("REJECTED_CONCEPT_X", [])}, {"热力学熵"})
@@ -633,14 +633,14 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         state = lexicon_engine.verify_lexicon(LEXICON_DIR)
         cid_of = {n["name_zh"]: n["cid"] for n in state["nodes"]}
 
-        # 基线计数测试显式隔离本地池（Schema v2 五元八分册共 62 条，零警告）
+        # 基线计数测试显式隔离本地池（Schema v2 五元八分册共 66 条，零警告）
         res = lexicon_engine.verify_cases(LEXICON_DIR, CASES_PATH, lean_dir=LEAN_DIR, include_local=False)
         self.assertTrue(res["ok"], res["errors"])
-        self.assertEqual(res["case_count"], 62)
-        self.assertEqual(res["by_layer"], {"L0": 15, "L1": 26, "L2H": 12, "L2E": 9})
+        self.assertEqual(res["case_count"], 66)
+        self.assertEqual(res["by_layer"], {"L0": 15, "L1": 27, "L2H": 13, "L2E": 11})
         self.assertEqual(
             res["by_kind"],
-            {"positive": 22, "counterexample": 16, "fallacy": 11, "paradox": 9, "carrier_erratum": 4},
+            {"positive": 26, "counterexample": 16, "fallacy": 11, "paradox": 9, "carrier_erratum": 4},
         )
         self.assertEqual(len(res["by_pack"]), 8)
         self.assertEqual(len(res["by_axis"]), 9)
@@ -1171,11 +1171,25 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         self.assertEqual(live_res["audit_returncode"], 0)
         self.assertIn("4.36.0", live_res["lean_version"])
         mods_by_name = {m["module"]: m for m in live_res["kernel_report"]["modules"]}
-        self.assertEqual(mods_by_name["CoreSignatures"]["theorem_count"], 98)
-        self.assertEqual(mods_by_name["GeneratedLexicon"]["theorem_count"], 37)
+        self.assertEqual(mods_by_name["CoreSignatures"]["theorem_count"], 121)
+        self.assertEqual(mods_by_name["GeneratedLexicon"]["theorem_count"], 41)
         self.assertEqual(mods_by_name["CaseWitnesses"]["theorem_count"], 19)
         self.assertTrue(live_res["dependency_alignment"]["ok"], live_res["dependency_alignment"])
-        self.assertEqual(live_res["dependency_alignment"]["checked_declarations"], 71)
+        self.assertEqual(live_res["dependency_alignment"]["checked_declarations"], 75)
+        # 十四级防早绑演绎子层负向回归：L1.1 纯代数声明引用 L1.3 区域结构或 L2H.1 引用 L2H.3 叶节点须被拦截
+        mutated_report = json.loads(json.dumps(live_res["kernel_report"]))
+        for m in mutated_report["modules"]:
+            if m.get("module") == "CoreSignatures":
+                m["decl_used_constants"]["CaeAxioms.Core.OrderedValueDomain"] = list(
+                    m["decl_used_constants"].get("CaeAxioms.Core.OrderedValueDomain", [])
+                ) + ["CaeAxioms.Core.AbstractRegion"]
+                m["decl_used_constants"]["CaeAxioms.Core.open_port_flux_insertion_conserves"] = list(
+                    m["decl_used_constants"].get("CaeAxioms.Core.open_port_flux_insertion_conserves", [])
+                ) + ["CaeAxioms.Core.GuardedRegimeReductionHyp"]
+        sub_align = lexicon_engine.verify_lean_dependency_alignment(LEXICON_DIR, mutated_report, LEAN_DIR)
+        self.assertFalse(sub_align["ok"])
+        sub_codes = [str(e.get("code")) for e in sub_align["errors"]]
+        self.assertGreaterEqual(sub_codes.count("CORE_SUBLAYER_DEPENDENCY_VIOLATION"), 2, sub_align)
         # CoreSignatures 全部公开定理 100% 登记于 CORE_THEOREM_LAYERS
         self.assertEqual(
             set(mods_by_name["CoreSignatures"]["theorem_names"]),
@@ -1397,7 +1411,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertEqual(rc_dead_triv, 2, out_dead_triv)
             self.assertTrue(any("dead" in d for d in out_dead_triv["dead_struct_fields"]), out_dead_triv)
 
-            # 9) --target 拒绝覆盖审计器 KernelAudit（大小写不敏感）并验证合法外部模块审计闭环
+            # 9) --target 拒绝覆盖审计器 KernelAudit（大小写不敏感）并验证合法外部模块完整审计
             for reserved_mod in ("KernelAudit", "kernelaudit", "coresignatures"):
                 bad_ext = cae_axioms.run_lean_kernel_audit(
                     LEAN_DIR,
@@ -1466,17 +1480,17 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
     def test_export_panorama_single_source_and_drift_detection(self) -> None:
         payload = panorama.build_panorama_payload(LEXICON_DIR, CASES_PATH, LEAN_DIR, include_local=False)
         s = payload["summary"]
-        self.assertEqual(s["concept_count"], 75)
-        self.assertEqual(s["active_count"], 71)
+        self.assertEqual(s["concept_count"], 79)
+        self.assertEqual(s["active_count"], 75)
         self.assertEqual(s["rejected_count"], 4)
-        self.assertEqual(s["total_theorem_count"], 154)
-        self.assertEqual(s["core_theorem_count"], 98)
-        self.assertEqual(s["generated_theorem_count"], 37)
+        self.assertEqual(s["total_theorem_count"], 181)
+        self.assertEqual(s["core_theorem_count"], 121)
+        self.assertEqual(s["generated_theorem_count"], 41)
         self.assertEqual(s["witness_theorem_count"], 19)
-        self.assertEqual(s["total_structure_count"], 43)
-        self.assertEqual(s["core_structure_count"], 34)
+        self.assertEqual(s["total_structure_count"], 45)
+        self.assertEqual(s["core_structure_count"], 36)
         self.assertEqual(s["generated_structure_count"], 9)
-        self.assertEqual(s["case_count"], 62)
+        self.assertEqual(s["case_count"], 66)
         self.assertEqual(s["int_dependent_count"], 0)
         # 修复后的字段读取确保别名、消歧说明与禁用原因非空渲染
         self.assertGreaterEqual(sum(1 for c in payload["concepts"] if c["aliases"]), 60)
@@ -1628,8 +1642,8 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             rendered_svg = panorama.render_panorama_svg(LEXICON_DIR, CASES_PATH, LEAN_DIR, include_local=False)
             svg_root = _ET.fromstring(rendered_svg)
             self.assertIn(svg_root.tag, ("svg", "{http://www.w3.org/2000/svg}svg"))
-            self.assertIn("75 概念", rendered_svg)
-            self.assertIn("154 定理", rendered_svg)
+            self.assertIn("79 概念", rendered_svg)
+            self.assertIn("181 定理", rendered_svg)
             self.assertNotRegex(rendered_svg, r"<text\b[^>]*>[ \t]+\S")
 
             out_svg = tdir / "panorama.svg"
@@ -1789,6 +1803,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             for src in (
                 REPO_ROOT / "runtime" / "l0_core" / "core.py",
                 REPO_ROOT / "runtime" / "axioms" / "lexicon_engine.py",
+                REPO_ROOT / "runtime" / "axioms" / "sequent_engine.py",
                 REPO_ROOT / "runtime" / "axioms" / "panorama.py",
                 REPO_ROOT / "runtime" / "axioms" / "cae_axioms.py",
             ):
@@ -1866,6 +1881,633 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertEqual(p_lean_err.returncode, 1, p_lean_err.stdout + p_lean_err.stderr)
             self.assertEqual(p_lean_err.stderr.strip(), "")
             self.assertFalse(json.loads(p_lean_err.stdout)["ok"])
+
+            # 4. 已分发脚本在仓库外空目录执行 check-ir --self-test 应完整通过 7 项自测
+            p_ir_self = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", sim_cli, "check-ir", "--self-test"],
+                cwd=empty_cwd, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_ir_self.returncode, 0, p_ir_self.stdout + p_ir_self.stderr)
+            ir_self_data = json.loads(p_ir_self.stdout)
+            self.assertTrue(ir_self_data["ok"], ir_self_data)
+            self.assertEqual(ir_self_data["cases_passed"], 7)
+
+
+class TestSequentEngineAndPacket(unittest.TestCase):
+    """覆盖带类型相继式演算核、定义域限定前提、保守定义、词表桥接、声明有限模型、Lean 4.36.0 对象绑定与保真包导出。"""
+
+    def _base_mp_ir(self) -> dict[str, object]:
+        return {
+            "schema": "typed_sequent_dag_ir_v1",
+            "layer_scope": ["L0"],
+            "sorts": [{"name": "Elem"}],
+            "operators": [
+                {"name": "P", "params": [{"var": "x", "sort": "Elem"}], "ret_sort": "Prop"},
+                {"name": "Q", "params": [{"var": "x", "sort": "Elem"}], "ret_sort": "Prop"},
+            ],
+            "claimed_premises": [
+                {"context": [{"var": "x", "sort": "Elem"}], "formula": ["app", "P", [["var", "x"]]]},
+                {
+                    "context": [{"var": "x", "sort": "Elem"}],
+                    "formula": ["imp", ["app", "P", [["var", "x"]]], ["app", "Q", [["var", "x"]]]],
+                },
+            ],
+            "steps": [
+                {"id": "p1", "context": [{"var": "x", "sort": "Elem"}], "inputs": [], "output": ["app", "P", [["var", "x"]]], "source": "open_premise"},
+                {"id": "p2", "context": [{"var": "x", "sort": "Elem"}], "inputs": [], "output": ["imp", ["app", "P", [["var", "x"]]], ["app", "Q", [["var", "x"]]]], "source": "open_premise"},
+                {
+                    "id": "s_mp",
+                    "context": [{"var": "x", "sort": "Elem"}],
+                    "inputs": [
+                        ["app", "P", [["var", "x"]]],
+                        ["imp", ["app", "P", [["var", "x"]]], ["app", "Q", [["var", "x"]]]],
+                    ],
+                    "output": ["app", "Q", [["var", "x"]]],
+                    "source": "standard_sig",
+                    "rule": "modus_ponens",
+                    "input_steps": ["p1", "p2"],
+                },
+            ],
+            "target_step_id": "s_mp",
+        }
+
+    def test_strict_json_rejects_bom_duplicate_keys_and_nonfinite(self) -> None:
+        with self.assertRaises(sequent_engine.SequentError) as cm_bom:
+            sequent_engine.load_strict_json(b"\xef\xbb\xbf{}")
+        self.assertEqual(cm_bom.exception.code, "BOM_REJECTED")
+
+        with self.assertRaises(sequent_engine.SequentError) as cm_dup:
+            sequent_engine.load_strict_json(b'{"a": 1, "a": 2}')
+        self.assertEqual(cm_dup.exception.code, "DUPLICATE_JSON_KEY")
+
+        for tok in (b'{"a": NaN}', b'{"a": Infinity}', b'{"a": -Infinity}', b'{"a": 1e999}', b'{"a": -1e999}'):
+            with self.assertRaises(sequent_engine.SequentError) as cm_nf:
+                sequent_engine.load_strict_json(tok)
+            self.assertEqual(cm_nf.exception.code, "NON_FINITE_NUMBER")
+
+    def test_domain_conditions_alias_duplicate_and_missing_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-seq-dc-") as tmp:
+            proj = Path(tmp).resolve()
+            # 1) 旧键 guards 缺失前提 -> MISSING_DOMAIN_CONDITION
+            ir_legacy = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L1"],
+                "sorts": [{"name": "Num"}],
+                "operators": [
+                    {"name": "NonZero", "params": [{"var": "b", "sort": "Num"}], "ret_sort": "Prop"},
+                    {"name": "Inv", "params": [{"var": "b", "sort": "Num"}], "ret_sort": "Num", "guards": [["app", "NonZero", [["var", "b"]]]]},
+                ],
+                "claimed_premises": [],
+                "steps": [
+                    {
+                        "id": "s_refl",
+                        "context": [{"var": "b", "sort": "Num"}],
+                        "inputs": [],
+                        "output": ["eq", ["app", "Inv", [["var", "b"]]], ["app", "Inv", [["var", "b"]]]],
+                        "source": "standard_sig",
+                        "rule": "eq_refl",
+                        "input_steps": [],
+                    },
+                ],
+                "target_step_id": "s_refl",
+            }
+            r_miss = sequent_engine.evaluate_sequent_ir(ir_legacy, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_miss["error_code"], "MISSING_DOMAIN_CONDITION")
+
+            # 改由前提携带 NonZero(b) -> 兼容 guards 键并合法通过
+            ir_ok_guards = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L1"],
+                "sorts": [{"name": "Num"}],
+                "operators": [
+                    {"name": "NonZero", "params": [{"var": "b", "sort": "Num"}], "ret_sort": "Prop"},
+                    {"name": "Inv", "params": [{"var": "b", "sort": "Num"}], "ret_sort": "Num", "guards": [["app", "NonZero", [["var", "b"]]]]},
+                    {"name": "Positive", "params": [{"var": "x", "sort": "Num"}], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [
+                    {"context": [{"var": "b", "sort": "Num"}], "formula": ["and", ["app", "NonZero", [["var", "b"]]], ["app", "Positive", [["app", "Inv", [["var", "b"]]]]]]},
+                ],
+                "steps": [
+                    {
+                        "id": "p_and",
+                        "context": [{"var": "b", "sort": "Num"}],
+                        "inputs": [],
+                        "output": ["and", ["app", "NonZero", [["var", "b"]]], ["app", "Positive", [["app", "Inv", [["var", "b"]]]]]],
+                        "source": "open_premise",
+                    },
+                    {
+                        "id": "s_pos",
+                        "context": [{"var": "b", "sort": "Num"}],
+                        "inputs": [["and", ["app", "NonZero", [["var", "b"]]], ["app", "Positive", [["app", "Inv", [["var", "b"]]]]]]],
+                        "output": ["app", "Positive", [["app", "Inv", [["var", "b"]]]]],
+                        "source": "standard_sig",
+                        "rule": "and_elim_right",
+                        "input_steps": ["p_and"],
+                    },
+                ],
+                "target_step_id": "s_pos",
+            }
+            r_ok = sequent_engine.evaluate_sequent_ir(ir_ok_guards, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertTrue(r_ok["ok"], r_ok)
+
+            # 2) 同对象同时声明 domain_conditions 与 guards 必须拒绝
+            ir_dup = json.loads(json.dumps(ir_ok_guards))
+            ir_dup["operators"][1]["domain_conditions"] = [["app", "NonZero", [["var", "b"]]]]
+            r_dup = sequent_engine.evaluate_sequent_ir(ir_dup, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_dup["error_code"], "DUPLICATE_DOMAIN_CONDITION_KEY")
+
+    def test_conservative_defs_rules_port_mismatch_and_concept_cids(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-seq-rules-") as tmp:
+            proj = Path(tmp).resolve()
+            # 1) 循环保守谓词定义被阻断
+            ir_cyc = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "Elem"}],
+                "operators": [],
+                "definitions": [
+                    {"kind": "predicate", "name": "D1", "params": [{"var": "x", "sort": "Elem"}], "body": ["app", "D2", [["var", "x"]]]},
+                    {"kind": "predicate", "name": "D2", "params": [{"var": "x", "sort": "Elem"}], "body": ["app", "D1", [["var", "x"]]]},
+                ],
+                "claimed_premises": [],
+                "steps": [
+                    {"id": "p", "context": [{"var": "x", "sort": "Elem"}], "inputs": [], "output": ["app", "D1", [["var", "x"]]], "source": "open_premise"},
+                ],
+                "target_step_id": "p",
+            }
+            r_cyc = sequent_engine.evaluate_sequent_ir(ir_cyc, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_cyc["error_code"], "CYCLIC_CONSERVATIVE_DEF")
+
+            # 2) 保守函数缺少 exists_unique 唯一性步骤 -> MISSING_UNIQUENESS_PROOF
+            ir_fn = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "Elem"}],
+                "operators": [{"name": "R", "params": [{"var": "x", "sort": "Elem"}, {"var": "y", "sort": "Elem"}], "ret_sort": "Prop"}],
+                "definitions": [
+                    {
+                        "kind": "function",
+                        "name": "Pick",
+                        "params": [{"var": "x", "sort": "Elem"}],
+                        "ret_sort": "Elem",
+                        "result_var": "y",
+                        "spec_body": ["app", "R", [["var", "x"], ["var", "y"]]],
+                        "uniqueness_step_id": "u_bad",
+                    }
+                ],
+                "claimed_premises": [],
+                "steps": [
+                    {"id": "u_bad", "context": [{"var": "x", "sort": "Elem"}], "inputs": [], "output": ["app", "R", [["var", "x"], ["var", "x"]]], "source": "open_premise"},
+                    {
+                        "id": "s_spec",
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [],
+                        "output": ["app", "R", [["var", "x"], ["app", "Pick", [["var", "x"]]]]],
+                        "source": "standard_sig",
+                        "rule": "def_spec_intro",
+                        "def_name": "Pick",
+                        "def_args": [["var", "x"]],
+                        "input_steps": ["u_bad"],
+                    },
+                ],
+                "target_step_id": "s_spec",
+            }
+            r_fn = sequent_engine.evaluate_sequent_ir(ir_fn, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_fn["error_code"], "MISSING_UNIQUENESS_PROOF")
+
+            # 3) forall_intro 特征变量非新鲜被拒；端口失配被拒
+            ir_eig = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "Elem"}],
+                "operators": [{"name": "P", "params": [{"var": "x", "sort": "Elem"}], "ret_sort": "Prop"}],
+                "claimed_premises": [{"context": [{"var": "x", "sort": "Elem"}], "formula": ["app", "P", [["var", "x"]]]}],
+                "steps": [
+                    {"id": "p", "context": [{"var": "x", "sort": "Elem"}], "inputs": [], "output": ["app", "P", [["var", "x"]]], "source": "open_premise"},
+                    {
+                        "id": "s_all",
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [["app", "P", [["var", "x"]]]],
+                        "output": ["forall", "x", "Elem", None, ["app", "P", [["var", "x"]]]],
+                        "source": "standard_sig",
+                        "rule": "forall_intro",
+                        "input_steps": ["p"],
+                    },
+                ],
+                "target_step_id": "s_all",
+            }
+            r_eig = sequent_engine.evaluate_sequent_ir(ir_eig, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertFalse(r_eig["ok"])
+            self.assertEqual(r_eig["verdict"], "ILL_FORMED_GRAPH")
+
+            ir_port = self._base_mp_ir()
+            ir_port["steps"][2]["input_steps"] = ["p1"]  # type: ignore[index]
+            r_port = sequent_engine.evaluate_sequent_ir(ir_port, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_port["error_code"], "PORT_ARITY_MISMATCH")
+
+            # 4) concept_cids 未知 CID、X 禁用词、跨层越界
+            r_unk = sequent_engine.evaluate_sequent_ir({**self._base_mp_ir(), "concept_cids": ["h_000000000000"]}, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_unk["error_code"], "UNKNOWN_CONCEPT_CID")
+
+            r_x = sequent_engine.evaluate_sequent_ir({**self._base_mp_ir(), "concept_cids": ["h_46e3af4221b2"]}, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_x["error_code"], "BANNED_CONCEPT_IN_SEQUENT")
+
+            r_hi = sequent_engine.evaluate_sequent_ir({**self._base_mp_ir(), "layer_scope": ["L1"], "concept_cids": ["h_cf39d4e6c415"]}, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_hi["error_code"], "CONCEPT_EXCEEDS_LAYER_SCOPE")
+
+            # 5) 省略 layer_scope 时混用 L2H 与 L2E concept_cids 仍须拦截 DISJOINT_LAYER_MIX；显式 L3 放行
+            ir_mix_no_scope = {k: v for k, v in self._base_mp_ir().items() if k != "layer_scope"}
+            r_mix = sequent_engine.evaluate_sequent_ir(
+                {**ir_mix_no_scope, "concept_cids": ["h_ca81afc2b2a4", "h_8065ca426096"]},
+                proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR,
+            )
+            self.assertEqual(r_mix["error_code"], "DISJOINT_LAYER_MIX")
+            r_mix_l3 = sequent_engine.evaluate_sequent_ir(
+                {**ir_mix_no_scope, "layer_scope": ["L3"], "concept_cids": ["h_ca81afc2b2a4", "h_8065ca426096"]},
+                proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR,
+            )
+            self.assertTrue(r_mix_l3["ok"], r_mix_l3)
+
+            # 6) 非字符串 source/rule（如 []）不得抛未捕获 TypeError，须返回 INVALID_STEP
+            ir_bad_src = {**self._base_mp_ir(), "steps": [{"id": "t", "context": [], "inputs": [], "output": ["app", "P", [["var", "x"]]], "source": []}], "target_step_id": "t"}
+            r_bad_src = sequent_engine.evaluate_sequent_ir(ir_bad_src, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_bad_src["verdict"], "ILL_FORMED_GRAPH")
+            self.assertEqual(r_bad_src["error_code"], "INVALID_STEP")
+            ir_bad_rule = {**self._base_mp_ir(), "steps": [{"id": "t", "context": [], "inputs": [], "output": ["app", "P", [["var", "x"]]], "source": "standard_sig", "rule": []}], "target_step_id": "t"}
+            r_bad_rule = sequent_engine.evaluate_sequent_ir(ir_bad_rule, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_bad_rule["verdict"], "ILL_FORMED_GRAPH")
+            self.assertEqual(r_bad_rule["error_code"], "INVALID_STEP")
+
+            # 7) 未编译 object_proof 的自由变元不可被 forall_intro 越权泛化为 ∀x P(x)
+            ir_uncomp_gen = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "Elem"}],
+                "operators": [{"name": "P", "params": [{"var": "x", "sort": "Elem"}], "ret_sort": "Prop"}],
+                "claimed_premises": [],
+                "steps": [
+                    {
+                        "id": "p_uncomp",
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [],
+                        "output": ["app", "P", [["var", "x"]]],
+                        "source": "object_proof",
+                        "input_steps": [],
+                        "proof": {"kind": "builtin_lean_theorem", "theorem": "CaeAxioms.Core.forall_domain_antitone"},
+                    },
+                    {
+                        "id": "t_gen",
+                        "context": [],
+                        "inputs": [],
+                        "output": ["forall", "x", "Elem", None, ["app", "P", [["var", "x"]]]],
+                        "source": "standard_sig",
+                        "rule": "forall_intro",
+                        "input_steps": ["p_uncomp"],
+                    },
+                ],
+                "target_step_id": "t_gen",
+            }
+            r_ug = sequent_engine.evaluate_sequent_ir(ir_uncomp_gen, proj, run_lean=False, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_ug["verdict"], "PREMISE_DEFICIT_DETERMINED")
+            self.assertTrue(
+                any(g.get("step_id") == "t_gen" and g.get("kind") == "RULE_PORT_MISMATCH" for g in r_ug["unbridged_gaps"]),
+                r_ug,
+            )
+
+    def test_finite_model_scopes_vacuous_verified_and_untrusted_script(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-seq-fm-") as tmp:
+            proj = Path(tmp).resolve()
+            # 1) REFUTED_DEPENDENCY（中间步骤被反例证伪）与 open_premise_guard 隔离
+            ir_dep = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "B"}],
+                "operators": [
+                    {"name": "A", "params": [{"var": "x", "sort": "B"}], "ret_sort": "Prop"},
+                    {"name": "M", "params": [{"var": "x", "sort": "B"}], "ret_sort": "Prop"},
+                    {"name": "C", "params": [{"var": "x", "sort": "B"}], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [{"context": [{"var": "x", "sort": "B"}], "formula": ["app", "A", [["var", "x"]]]}],
+                "steps": [
+                    {"id": "p_a", "context": [{"var": "x", "sort": "B"}], "inputs": [], "output": ["app", "A", [["var", "x"]]], "source": "open_premise"},
+                    {"id": "s_mid", "context": [{"var": "x", "sort": "B"}], "inputs": [["app", "A", [["var", "x"]]]], "output": ["app", "M", [["var", "x"]]], "source": "standard_sig", "rule": "id", "input_steps": ["p_a"]},
+                    {"id": "s_tgt", "context": [{"var": "x", "sort": "B"}], "inputs": [["app", "M", [["var", "x"]]]], "output": ["app", "C", [["var", "x"]]], "source": "standard_sig", "rule": "id", "input_steps": ["s_mid"]},
+                ],
+                "target_step_id": "s_tgt",
+                "refutation_probes": [
+                    {
+                        "target_step_id": "s_mid",
+                        "finite_model": {
+                            "domains": {"B": [0]},
+                            "operators": {
+                                "A": {"table": [{"args": [0], "value": True}]},
+                                "M": {"table": [{"args": [0], "value": False}]},
+                                "C": {"table": [{"args": [0], "value": True}]},
+                            },
+                        },
+                        "assignment": {"x": 0},
+                    }
+                ],
+            }
+            r_dep = sequent_engine.evaluate_sequent_ir(ir_dep, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_dep["verdict"], "REFUTED_DEPENDENCY")
+            self.assertIn("s_mid", r_dep["countermodel_scope"]["intermediate_steps"])
+            self.assertFalse(r_dep["countermodel_scope"]["target_countermodel_found"])
+
+            # 2) open_premise_guard：针对 open_premise 的反模型仅界定前提边界，绝不反驳合法条件推导 P(x) ⊢ P(x)
+            ir_op = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "B"}],
+                "operators": [{"name": "A", "params": [{"var": "x", "sort": "B"}], "ret_sort": "Prop"}],
+                "claimed_premises": [{"context": [{"var": "x", "sort": "B"}], "formula": ["app", "A", [["var", "x"]]]}],
+                "steps": [
+                    {"id": "p_a", "context": [{"var": "x", "sort": "B"}], "inputs": [], "output": ["app", "A", [["var", "x"]]], "source": "open_premise"},
+                    {"id": "s_id_ok", "context": [{"var": "x", "sort": "B"}], "inputs": [["app", "A", [["var", "x"]]]], "output": ["app", "A", [["var", "x"]]], "source": "standard_sig", "rule": "id", "input_steps": ["p_a"]},
+                ],
+                "target_step_id": "s_id_ok",
+                "refutation_probes": [
+                    {
+                        "target_step_id": "p_a",
+                        "finite_model": {
+                            "domains": {"B": [0, 1]},
+                            "operators": {
+                                "A": {"table": [{"args": [0], "value": False}, {"args": [1], "value": True}]},
+                            },
+                        },
+                        "assignment": {"x": 0},
+                    }
+                ],
+            }
+            r_op = sequent_engine.evaluate_sequent_ir(ir_op, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertTrue(r_op["ok"], r_op)
+            self.assertEqual(r_op["verdict"], "GRAPH_TYPECHECKED_UNCOMPILED")
+            self.assertIn("p_a", r_op["countermodel_scope"]["open_premise_steps"])
+            self.assertEqual(r_op["affected_downstream_steps"], [])
+
+            # 3) VACUOUS_FINITE_CLAIM vs VERIFIED_IN_FINITE_MODEL（严格标注 scope=declared_finite_model）
+            ir_vac = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "B"}],
+                "operators": [
+                    {"name": "A", "params": [{"var": "x", "sort": "B"}], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [{"context": [{"var": "x", "sort": "B"}], "formula": ["app", "A", [["var", "x"]]]}],
+                "steps": [
+                    {"id": "p_a", "context": [{"var": "x", "sort": "B"}], "inputs": [], "output": ["app", "A", [["var", "x"]]], "source": "open_premise"},
+                    {"id": "s_id", "context": [{"var": "x", "sort": "B"}], "inputs": [["app", "A", [["var", "x"]]]], "output": ["app", "A", [["var", "x"]]], "source": "standard_sig", "rule": "id", "input_steps": ["p_a"]},
+                ],
+                "target_step_id": "s_id",
+                "finite_model": {
+                    "domains": {"B": [0]},
+                    "operators": {
+                        "A": {"table": [{"args": [0], "value": False}]},
+                    },
+                },
+            }
+            r_vac = sequent_engine.evaluate_sequent_ir(ir_vac, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_vac["verdict"], "VACUOUS_FINITE_CLAIM")
+
+            ir_fm_base = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "B"}],
+                "operators": [
+                    {"name": "A", "params": [{"var": "x", "sort": "B"}], "ret_sort": "Prop"},
+                    {"name": "C", "params": [{"var": "x", "sort": "B"}], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [{"context": [{"var": "x", "sort": "B"}], "formula": ["app", "A", [["var", "x"]]]}],
+                "steps": [
+                    {"id": "p_a", "context": [{"var": "x", "sort": "B"}], "inputs": [], "output": ["app", "A", [["var", "x"]]], "source": "open_premise"},
+                    {
+                        "id": "s_ac",
+                        "context": [{"var": "x", "sort": "B"}],
+                        "inputs": [["app", "A", [["var", "x"]]]],
+                        "output": ["app", "C", [["var", "x"]]],
+                        "source": "object_proof",
+                        "input_steps": ["p_a"],
+                        "proof": {"kind": "finite_model"},
+                    },
+                ],
+                "target_step_id": "s_ac",
+            }
+            ir_ver = {
+                **ir_fm_base,
+                "finite_model": {
+                    "domains": {"B": [0, 1]},
+                    "operators": {
+                        "A": {"table": [{"args": [0], "value": True}, {"args": [1], "value": False}]},
+                        "C": {"table": [{"args": [0], "value": True}, {"args": [1], "value": True}]},
+                    },
+                },
+            }
+            r_ver = sequent_engine.evaluate_sequent_ir(ir_ver, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertTrue(r_ver["ok"], r_ver)
+            self.assertEqual(r_ver["verdict"], "VERIFIED_IN_FINITE_MODEL")
+            self.assertEqual(r_ver["finite_model_checks"]["s_ac"]["scope"], "declared_finite_model")
+
+            # 4) 外部脚本探针不执行且记为 UNTRUSTED_SCRIPT_PROOF 断口
+            ir_script = json.loads(json.dumps(ir_fm_base))
+            ir_script["steps"][1]["proof"] = {"kind": "finite_exhaustive_probe", "script": "bad.py"}
+            r_script = sequent_engine.evaluate_sequent_ir(ir_script, proj, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR)
+            self.assertEqual(r_script["verdict"], "PREMISE_DEFICIT_DETERMINED")
+            self.assertTrue(any(g["kind"] == "UNTRUSTED_SCRIPT_PROOF" for g in r_script["unbridged_gaps"]))
+
+    def test_real_lean_builtin_and_file_proof_bindings_and_layer_scope(self) -> None:
+        lean_exe = cae_axioms.find_lean_executable()
+        self.assertIsNotNone(lean_exe, "测试环境必须安装固定版本 Lean 4.36.0 编译器")
+
+        def _lean_runner(*, run_lean: bool = False, extra_targets: list[tuple[str, Path]] | None = None) -> dict[str, object]:
+            return cae_axioms.run_lean_kernel_audit(
+                LEAN_DIR, LEXICON_DIR, run_lean=run_lean, lean_cmd=lean_exe or "",
+                extra_targets=extra_targets,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="test-seq-lean-") as tmp:
+            proj = Path(tmp).resolve()
+            # 1) builtin_lean_theorem：真实 Lean 4.36.0 内核重放 forall_domain_antitone -> KERNEL_VERIFIED
+            f_sub = ["forall", "x", "Alpha", None, ["imp", ["app", "A", [["var", "x"]]], ["app", "B", [["var", "x"]]]]]
+            f_all_b = ["forall", "x", "Alpha", None, ["imp", ["app", "B", [["var", "x"]]], ["app", "P", [["var", "x"]]]]]
+            f_all_a = ["forall", "x", "Alpha", None, ["imp", ["app", "A", [["var", "x"]]], ["app", "P", [["var", "x"]]]]]
+            ir_builtin = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "Alpha"}],
+                "operators": [
+                    {"name": "A", "params": [{"var": "x", "sort": "Alpha"}], "ret_sort": "Prop"},
+                    {"name": "B", "params": [{"var": "x", "sort": "Alpha"}], "ret_sort": "Prop"},
+                    {"name": "P", "params": [{"var": "x", "sort": "Alpha"}], "ret_sort": "Prop"},
+                ],
+                "claimed_premises": [
+                    {"context": [], "formula": f_sub},
+                    {"context": [], "formula": f_all_b},
+                ],
+                "steps": [
+                    {"id": "p_sub", "context": [], "inputs": [], "output": f_sub, "source": "open_premise"},
+                    {"id": "p_b", "context": [], "inputs": [], "output": f_all_b, "source": "open_premise"},
+                    {
+                        "id": "t_anti",
+                        "context": [],
+                        "inputs": [f_sub, f_all_b],
+                        "output": f_all_a,
+                        "source": "object_proof",
+                        "input_steps": ["p_sub", "p_b"],
+                        "proof": {"kind": "builtin_lean_theorem", "theorem": "CaeAxioms.Core.forall_domain_antitone"},
+                    },
+                ],
+                "target_step_id": "t_anti",
+            }
+            r_bi = sequent_engine.evaluate_sequent_ir(
+                ir_builtin, proj, run_lean=True, lean_runner=_lean_runner, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR,
+            )
+            self.assertTrue(r_bi["ok"], r_bi)
+            self.assertEqual(r_bi["verdict"], "KERNEL_VERIFIED")
+            self.assertEqual(r_bi["lean_object_bindings"]["t_anti"]["builtin_theorem_layer"], "L0")
+
+            # 2) lean_file：带 exists_unique 的宇宙多态显式圆括号定理 -> KERNEL_VERIFIED
+            proof_ok = proj / "UserProofOk.lean"
+            proof_ok.write_text(
+                "\n".join([
+                    "set_option autoImplicit false",
+                    "theorem user_unique_id.{u} (Elem : Type u) (x : Elem) :",
+                    "    ∃ (y : Elem), y = x ∧ ∀ (y' : Elem), y' = x → y' = y := by",
+                    "  refine ⟨x, rfl, ?_⟩",
+                    "  intro y' hy'",
+                    "  exact hy'",
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            ir_eu = {
+                "schema": "typed_sequent_dag_ir_v1",
+                "layer_scope": ["L0"],
+                "sorts": [{"name": "Elem"}],
+                "operators": [],
+                "claimed_premises": [],
+                "steps": [
+                    {
+                        "id": "s_eu",
+                        "context": [{"var": "x", "sort": "Elem"}],
+                        "inputs": [],
+                        "output": ["exists_unique", "y", "Elem", None, ["eq", ["var", "y"], ["var", "x"]]],
+                        "source": "object_proof",
+                        "input_steps": [],
+                        "proof": {"kind": "lean_file", "file": "UserProofOk.lean", "theorem": "user_unique_id"},
+                    }
+                ],
+                "target_step_id": "s_eu",
+            }
+            r_eu = sequent_engine.evaluate_sequent_ir(
+                ir_eu, proj, run_lean=True, lean_runner=_lean_runner, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR,
+            )
+            self.assertTrue(r_eu["ok"], r_eu)
+            self.assertEqual(r_eu["verdict"], "KERNEL_VERIFIED")
+
+            # 3) lean_file 通过 open CaeAxioms.Core 偷引 L2H 定理 -> 内核常量校验拦截 PROOF_EXCEEDS_LAYER_SCOPE
+            proof_sneak = proj / "SneakLayer.lean"
+            proof_sneak.write_text(
+                "\n".join([
+                    "import CoreSignatures",
+                    "set_option autoImplicit false",
+                    "open CaeAxioms.Core",
+                    "theorem sneak_l0.{u} (Elem : Type u) (x : Elem) :",
+                    "    ∃ (y : Elem), y = x ∧ ∀ (y' : Elem), y' = x → y' = y := by",
+                    "  have _h := semidefiniteTransportHyp_nonempty",
+                    "  refine ⟨x, rfl, ?_⟩",
+                    "  intro y' hy'",
+                    "  exact hy'",
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            ir_sneak = json.loads(json.dumps(ir_eu))
+            ir_sneak["steps"][0]["proof"] = {"kind": "lean_file", "file": "SneakLayer.lean", "theorem": "sneak_l0"}
+            r_sneak = sequent_engine.evaluate_sequent_ir(
+                ir_sneak, proj, run_lean=True, lean_runner=_lean_runner, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR,
+            )
+            self.assertEqual(r_sneak["error_code"], "PROOF_EXCEEDS_LAYER_SCOPE")
+
+            # 4) lean_file 类型失配 -> UNVERIFIED_OBJECT_PROOF；伪冒内置模块名 -> BUILTIN_MODULE_SUBSTITUTION_BLOCKED
+            proof_bad_type = proj / "WrongType.lean"
+            proof_bad_type.write_text("set_option autoImplicit false\ntheorem wrong_thm (P : Prop) (h : P) : P := h\n", encoding="utf-8")
+            ir_wt = json.loads(json.dumps(ir_eu))
+            ir_wt["steps"][0]["proof"] = {"kind": "lean_file", "file": "WrongType.lean", "theorem": "wrong_thm"}
+            r_wt = sequent_engine.evaluate_sequent_ir(
+                ir_wt, proj, run_lean=True, lean_runner=_lean_runner, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR,
+            )
+            self.assertEqual(r_wt["verdict"], "PREMISE_DEFICIT_DETERMINED")
+            self.assertTrue(any(g["kind"] == "UNVERIFIED_OBJECT_PROOF" for g in r_wt["unbridged_gaps"]))
+
+            fake_core = proj / "CoreSignatures.lean"
+            fake_core.write_text("set_option autoImplicit false\ntheorem t (P : Prop) (h : P) : P := h\n", encoding="utf-8")
+            ir_sub = json.loads(json.dumps(ir_eu))
+            ir_sub["steps"][0]["proof"] = {"kind": "lean_file", "file": "CoreSignatures.lean", "theorem": "t"}
+            r_sub = sequent_engine.evaluate_sequent_ir(
+                ir_sub, proj, run_lean=False, lean_dir=LEAN_DIR, lexicon_dir=LEXICON_DIR,
+            )
+            self.assertEqual(r_sub["error_code"], "BUILTIN_MODULE_SUBSTITUTION_BLOCKED")
+
+    def test_cli_check_ir_output_md_and_export_packet_guards(self) -> None:
+        cli_path = str(REPO_ROOT / "runtime" / "axioms" / "cae_axioms.py")
+        with tempfile.TemporaryDirectory(prefix="test-seq-cli-") as tmp:
+            root = Path(tmp).resolve()
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "paper.md").write_text("若 P(x) 且 P(x) -> Q(x)，则 Q(x)。\n", encoding="utf-8")
+            ir_data = {**self._base_mp_ir(), "source_files": ["paper.md"]}
+            ir_file = root / "claim.ir.json"
+            ir_file.write_text(json.dumps(ir_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # 1) check-ir --output-md 禁止覆盖输入 IR
+            p_ov = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", cli_path, "check-ir", "--ir", str(ir_file), "--project-root", str(proj), "--output-md", str(ir_file)],
+                cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_ov.returncode, 1, p_ov.stdout + p_ov.stderr)
+            self.assertEqual(json.loads(p_ov.stdout)["error_code"], "OUTPUT_OVERLAPS_INPUT")
+
+            # 2) check-ir --output-md 正常生成报告
+            out_md = root / "report.md"
+            p_ok = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", cli_path, "check-ir", "--ir", str(ir_file), "--project-root", str(proj), "--output-md", str(out_md)],
+                cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            self.assertTrue(out_md.is_file())
+            self.assertIn("GRAPH_TYPECHECKED_UNCOMPILED", out_md.read_text(encoding="utf-8"))
+
+            # 3) export-packet 拒绝落入项目目录内与非空目标目录
+            p_in_proj = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", cli_path, "export-packet", "--ir", str(ir_file), "--project-root", str(proj), "--output-dir", str(proj / "pkt")],
+                cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_in_proj.returncode, 1, p_in_proj.stdout + p_in_proj.stderr)
+            self.assertEqual(json.loads(p_in_proj.stdout)["error_code"], "PACKET_OVERLAPS_PROJECT")
+
+            non_empty = root / "non_empty"
+            non_empty.mkdir()
+            (non_empty / "junk.txt").write_text("x", encoding="utf-8")
+            p_ne = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", cli_path, "export-packet", "--ir", str(ir_file), "--project-root", str(proj), "--output-dir", str(non_empty)],
+                cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_ne.returncode, 1, p_ne.stdout + p_ne.stderr)
+            self.assertEqual(json.loads(p_ne.stdout)["error_code"], "NON_EMPTY_PACKET_DIR")
+
+            # 4) 合法净室导出：剥离内核结论并校验 manifest SHA-256
+            pkt_dir = root / "clean_pkt"
+            p_pkt = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", cli_path, "export-packet", "--ir", str(ir_file), "--project-root", str(proj), "--output-dir", str(pkt_dir)],
+                cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_pkt.returncode, 0, p_pkt.stdout + p_pkt.stderr)
+            pkt_res = json.loads(p_pkt.stdout)
+            self.assertTrue(pkt_res["ok"], pkt_res)
+            manifest = json.loads((pkt_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema"], "sequent_faithfulness_packet_v1")
+            self.assertEqual(len(manifest["source_blobs"]), 1)
+            self.assertNotIn("verdict", (pkt_dir / "ir_public_view.json").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
