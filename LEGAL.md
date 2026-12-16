@@ -8,9 +8,9 @@
 
 **声明人　Xinyu Li（Xinyu-Li-1997）**
 
-**适用期间　自本项目立项之日起至[首次作者声明所记载的确认日](CHANGELOG.md#首次作者声明)止。**
+**适用期间　自本项目立项之日起持续有效，直至本人发布新的补充、修订或替代声明之日止（首次发布记录见[更新日志](CHANGELOG.md#首次作者声明)）。**
 
-本人独立发起、设计、开发并维护本项目，是本项目原创内容的唯一自然人创作者。本项目系本人独立完成的非职务成果，全部研发资源由本人自行取得，全部研发费用由本人承担。
+本人独立发起、设计、开发并维护本项目。在本人发布新的声明变更上述事实前，本人为本仓库由本人提交的全部原创内容的唯一自然人创作者；相关内容系本人独立完成的非职务成果，全部研发资源由本人自行取得，全部研发费用由本人承担。
 
 本项目不属于任何岗位职责、培养要求或科研考核任务，也不是履行此类任务可预见或自然产生的成果。本人未受他人委托开发本软件，未使用任何单位为本项目拨付的经费或配备的设备、算力及软件许可，未由任何单位报销研发费用，也未使用任何单位的非公开资料。
 
@@ -18,7 +18,7 @@
 
 本人接受的国家留学基金管理委员会资助仅用于海外留学期间的个人生活费用。该资助与本项目的研发、经费及成果归属无关。致谢及相关编号见[首页](README.md#1-资助致谢)。
 
-以上为本人就所列期间作出的声明。以后新增的贡献、合作及研发条件变化，按实际发生时间和相应成果另行记录。
+本声明自项目立项起持续适用于本人向本仓库提交的原创内容，直至本人发布后续声明予以更新或替代为止，期间不设适用空白期。日后如合入第三方贡献、开展合作开发或发生研发条件变化，本人将发布新的声明载明变更事实与起算节点；第三方贡献者的权利义务按许可证第五条及[贡献指南](CONTRIBUTING.md)分别界定。
 
 ### 项目名称与第三方标识
 
@@ -126,9 +126,9 @@
 
 ## English summary
 
-I, Xinyu Li (Xinyu-Li-1997), independently initiated, designed, developed and maintained this project. From its inception through the [recorded confirmation date](CHANGELOG.md#首次作者声明), I was the sole human creator of its original content. I developed the project in a personal capacity, outside any duties of employment, training or commissioned research. I independently obtained all resources used for development and personally bore all development costs. I used AI tools for assistance and retained responsibility for design decisions, selection and review. Support from the China Scholarship Council covered my personal living expenses abroad only. It was unrelated to the development, funding or ownership of this project.
+I, Xinyu Li (Xinyu-Li-1997), independently initiated, designed, developed and maintained this project. From the project's inception and continuing in effect unless and until I publish a subsequent supplemental, amended or superseding declaration in this repository (initial record in the [changelog](CHANGELOG.md#首次作者声明)), I am the sole human creator of the original content contributed by me to this project. I develop the project in a personal capacity, outside any duties of employment, training or commissioned research, independently obtaining all development resources and personally bearing all development costs. I use AI tools for assistance while retaining responsibility for problem formulation, design decisions, content selection and review. Support from the China Scholarship Council covers my personal living expenses abroad only and is unrelated to the development, funding or ownership of this project.
 
-This declaration concerns the original work created during the stated period. Third parties retain their existing rights. The project is not affiliated with or endorsed by the vendors it supports. The [Apache License 2.0](LICENSE) governs the material released under it. Using the tools does not transfer rights in independent work to the maintainer or require users to publish that work. Redistribution of licensed material remains subject to the license.
+This declaration remains continuously effective without gap for my original contributions until superseded or amended by a subsequent declaration, and will be updated if third-party contributions are merged, collaboration begins or development conditions change. Third parties retain their existing rights. The project is not affiliated with or endorsed by the vendors it supports. The [Apache License 2.0](LICENSE) governs the material released under it. Using the tools does not transfer rights in independent work to the maintainer or require users to publish that work. Redistribution of licensed material remains subject to the license.
 
 Academic credit must reflect actual contributions. Anyone relying on this work in a thesis or a professional practice submission should identify the version used, distinguish existing work from their own contributions, and disclose assistance as required. Authorship, supervision, funding and degree assessment serve different purposes. The degree-awarding institution determines whether the submission meets its requirements.
 

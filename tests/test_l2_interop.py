@@ -347,6 +347,20 @@ class TestL2Interop(unittest.TestCase):
             self.assertEqual(code_r, 2)
             self.assertEqual(res_r["error"], "nested_peer_blocked")
 
+            # 5. 无客户端二进制时：真实执行返回 binary_not_found，只读 --dry-run 返回 dry_run=True 且 cli_installed=False
+            missing_bin = {"client": "codex", "installed": False, "path": None, "version": "", "candidates": []}
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(catalog, "resolve_client_binary", return_value=missing_bin),
+            ):
+                code_miss, res_miss = peer_agent.run_peer(target="codex", cwd=work_dir, prompt="检查", dry_run=False)
+                self.assertEqual(code_miss, 2)
+                self.assertEqual(res_miss["error"], "binary_not_found")
+                code_dry, res_dry = peer_agent.run_peer(target="codex", cwd=work_dir, prompt="", dry_run=True)
+                self.assertEqual(code_dry, 0)
+                self.assertTrue(res_dry["dry_run"])
+                self.assertFalse(res_dry["cli_installed"])
+
     def test_candidate_binary_discovery_and_semver_selection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-l2-bin-") as tmp:
             fake_home = Path(tmp).resolve()

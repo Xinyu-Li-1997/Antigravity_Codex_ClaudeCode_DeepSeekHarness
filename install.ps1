@@ -93,8 +93,8 @@ if (-not $exePath) {
 }
 
 if (-not $exePath) {
-    Write-Error ("[!] 错误：未找到可执行的 Python 3.14+。请运行 `uv python install 3.14` 或安装官方 Python 3.14。\r\n" +
-        "[!] Error: Python 3.14+ not found. Run `uv python install 3.14` or install Python 3.14.") -ErrorAction Continue
+    Write-Error ('[!] 错误：未找到可执行的 Python 3.14+。请运行 uv python install 3.14 或安装官方 Python 3.14。' + [Environment]::NewLine +
+        '[!] Error: Python 3.14+ not found. Run uv python install 3.14 or install Python 3.14.') -ErrorAction Continue
     exit 1
 }
 

@@ -335,15 +335,21 @@ def run_peer(
     if depth >= 1 and not dry_run:
         return 2, {"ok": False, "error": "nested_peer_blocked", "reason": "跨端调用限单层，禁止嵌套递归"}
 
+    cli_installed = True
     if binary_override:
         exe = binary_override
         cli_ver = ""
     else:
         binfo = catalog.resolve_client_binary(canon)
         if not binfo["installed"] or not binfo["path"]:
-            return 2, {"ok": False, "error": "binary_not_found", "reason": f"未发现本机 {canon} 可执行文件"}
-        exe = binfo["path"]
-        cli_ver = binfo["version"]
+            if not dry_run:
+                return 2, {"ok": False, "error": "binary_not_found", "reason": f"未发现本机 {canon} 可执行文件"}
+            cli_installed = False
+            exe = canon
+            cli_ver = ""
+        else:
+            exe = binfo["path"]
+            cli_ver = binfo["version"]
 
     resolved_model, resolved_effort, model_source = catalog.resolve_model_and_effort(canon, model, effort)
     effective_dsh_auth = catalog.resolve_dsh_auth_mode(dsh_auth) if canon == "dsh" else dsh_auth
@@ -369,6 +375,7 @@ def run_peer(
             "ok": True,
             "dry_run": True,
             "target": canon,
+            "cli_installed": cli_installed,
             "cli_version": cli_ver,
             "preset": preset,
             "headless": eff_headless,
