@@ -197,7 +197,7 @@ def _format_user_window(records: list[dict[str, str]], limit: int, head_turns: i
 
 def resolve_user_words(payload: dict[str, Any], *, client: str, state_dir: Path) -> list[dict[str, str]]:
     """按优先级收集本会话用户原话：转录文件 → 本地增量记录 → Codex 只读 SQLite 快照，并补齐尚未刷入转录的当轮原话。"""
-    sid = str(payload.get("session_id") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
+    sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
     tp_raw = payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript")
     records: list[dict[str, str]] = []
     if isinstance(tp_raw, str) and tp_raw.strip():
@@ -301,17 +301,23 @@ def _cursor_snapshot(act: dict[str, Any]) -> dict[str, Any]:
         "checklist_seen_in_turn": bool(act.get("checklist_seen_in_turn", False)),
         "checklist_in_progress": bool(act.get("checklist_in_progress", False)),
         "checklist_completed_seq": int(act.get("checklist_completed_seq", -1)),
+        "plan_mode_requested": bool(act.get("plan_mode_requested", False)),
+        "turn_has_write_or_exit": bool(act.get("turn_has_write_or_exit", False)),
+        "turn_is_readonly_plan": bool(act.get("turn_is_readonly_plan", False)),
         "last_user_text": str(act.get("last_user_text") or ""),
     }
 
 
-def _save_phase_anchor_state(state_dir: Path, sid: str, state: dict[str, Any]) -> None:
+def save_phase_anchor_state(state_dir: Path, sid: str, state: dict[str, Any]) -> None:
     if not sid:
         return
     try:
         core.atomic_write_json(_phase_anchor_file(state_dir, sid), state, reject_hardlink=True, dir_mode=0o700)
     except (OSError, ValueError):
         pass
+
+
+_save_phase_anchor_state = save_phase_anchor_state
 
 
 def build_phase_reconcile_context(
@@ -342,7 +348,7 @@ def handle_prompt_submit(payload: dict[str, Any], *, client: str, state_dir: Pat
     """记录用户输入；Antigravity 仅在压缩恢复、清单全部完成或规划审查时单次注入，Codex 与 Claude 仅首轮注入课题基准。"""
     if transcript.is_subagent_payload(payload):
         return _agy_inject("") if client == "antigravity" else {}
-    sid = str(payload.get("session_id") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
+    sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
     prompt = transcript.submitted_user_text(payload)
     if sid and prompt:
         append_user_prompt(state_dir, sid, prompt)
@@ -366,7 +372,7 @@ def handle_prompt_submit(payload: dict[str, Any], *, client: str, state_dir: Pat
     prev_turn = int(prev_cursor.get("user_turn_count", 0)) if prev_cursor else 0
     truncated = False
 
-    if tp_path is not None and tp_path.is_file():
+    if tp_path is not None and tp_path.is_file() and core.is_safe_local_path(tp_path):
         act = transcript.inspect_turn_activity(tp_path, sid, prev_cursor=prev_cursor)
         if prev_offset > 0 and act["file_size"] < prev_offset:
             truncated = True
@@ -482,7 +488,7 @@ def handle_session_start(payload: dict[str, Any], *, client: str, state_dir: Pat
     if not ctx:
         return _agy_inject("") if client == "antigravity" else {}
 
-    sid = str(payload.get("session_id") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
+    sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
     if client == "codex" and is_recovery and transcript.valid_session_id(sid):
         try:
             core.atomic_write_text(state_dir / "recovery-context" / f"{sid}.md", ctx, reject_hardlink=True, dir_mode=0o700)

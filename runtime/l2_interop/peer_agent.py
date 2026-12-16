@@ -7,7 +7,10 @@
 1. --card 生成零上下文离线临时 HTML 选型卡，stdout 严格小于 200 字节；
 2. 单层防递归（UGUARD_PEER_DEPTH=1），启动前预检可执行文件、工作目录与凭据就绪态；
 3. 子进程原始 stream-json 写入独立日志，不向调用方 stdout 输出原始流，最终答复完整保存不截断；
-4. 超时或中断时跨平台级联回收进程树；遇配额耗尽或凭据缺失立即终止子进程。
+4. 超时或中断时跨平台级联回收进程树；遇配额耗尽或凭据缺失立即终止子进程；
+5. 四端无头后台调用坚持单次无状态原子隔离（无 --resume 续接后门，codex 固定 --ephemeral，
+   claude 固定 --no-session-persistence，dsh 经临时 --patch 重定向会话与溢出目录并自动销毁，
+   agy 按流式 conversation_id 精确清理单次临时会话），不污染客户端对话列表与 cae-history。
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -58,6 +62,7 @@ _STOP_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("insufficient_balance", re.compile(r"\b(?:insufficient_balance|balance_insufficient|payment required)\b", re.I)),
     ("missing_credential", re.compile(r"\b(?:missing_credential|authentication_error|invalid_api_key|not logged in)\b", re.I)),
 )
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 
 def apply_preset(
@@ -100,7 +105,13 @@ def _kill_and_reap(proc: subprocess.Popen[str]) -> None:
             proc.wait(timeout=2.0)
 
 
-def build_dsh_patch_overlay(*, model: str = "", effort: str = "", dsh_auth: str = "native") -> list[dict[str, Any]]:
+def build_dsh_patch_overlay(
+    *,
+    model: str = "",
+    effort: str = "",
+    dsh_auth: str = "native",
+    ephemeral_root: str | Path = "",
+) -> list[dict[str, Any]]:
     """构造供 DSH `0.2.2+ / 0.3.0+` `--patch <file.json>` 使用的覆盖层数组。"""
     overlay: list[dict[str, Any]] = []
     patch_cfg: dict[str, Any] = {}
@@ -118,6 +129,11 @@ def build_dsh_patch_overlay(*, model: str = "", effort: str = "", dsh_auth: str 
         if ("reasoningEffort" in patch_cfg or "provider" in patch_cfg) and not model:
             raise ValueError("DSH 指定推理挡位或认证覆盖时必须同时指定 --model")
         overlay.append({"id": "agent-default-model", "config": patch_cfg})
+    root_text = str(ephemeral_root).strip()
+    if root_text:
+        base_root = Path(root_text)
+        overlay.append({"id": "session-persistence-jsonl", "config": {"root": str(base_root / "sessions")}})
+        overlay.append({"id": "spill-local", "config": {"root": str(base_root / "spills")}})
     return overlay
 
 
@@ -131,11 +147,11 @@ def build_command(
     headed: bool = False,
     skills: bool = True,
     readonly: bool = True,
-    resume: str = "",
     cwd: str = ".",
     timeout: float = 0,
     dsh_auth: str = "native",
     dsh_patch_path: str = "",
+    dsh_ephemeral_root: str = "",
 ) -> list[str]:
     canon = catalog.canonical_target(target)
     exe = binary or canon
@@ -143,7 +159,7 @@ def build_command(
 
     if canon == "agy":
         if not headed:
-            cmd.extend(["-p", "", "--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", f"{int(timeout)}s" if timeout > 0 else "0s"])
+            cmd.extend(["--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", f"{int(timeout)}s" if timeout > 0 else "0s"])
             if not skills:
                 cmd.append("--disable-slash-commands")
         cmd.extend(["--mode", "plan", "--sandbox"] if readonly else ["--mode", "accept-edits"])
@@ -151,8 +167,6 @@ def build_command(
             cmd.extend(["--model", model])
         if effort:
             cmd.extend(["--effort", effort])
-        if resume:
-            cmd.extend(["--resume", resume])
         if headed and prompt:
             cmd.extend(["-i=" + prompt] if prompt.startswith("-") else ["-i", prompt])
 
@@ -175,10 +189,7 @@ def build_command(
                 cmd.extend(["-m", model])
             if not skills:
                 cmd.extend(["--enable", "skip_host_skill_discovery"])
-            if resume:
-                cmd.extend(["resume", resume])
-            else:
-                cmd.append("--ephemeral")
+            cmd.append("--ephemeral")
 
     elif canon == "claude":
         if headed:
@@ -195,10 +206,7 @@ def build_command(
                 cmd.extend(["--model", model])
             if effort:
                 cmd.extend(["--effort", effort])
-            if resume:
-                cmd.extend(["--resume", resume])
-            else:
-                cmd.append("--no-session-persistence")
+            cmd.append("--no-session-persistence")
 
     elif canon == "dsh":
         if not skills:
@@ -207,12 +215,15 @@ def build_command(
             cmd.append("web")
         else:
             cmd.extend(["--profile", "headless"])
-            overlay = build_dsh_patch_overlay(model=model, effort=effort, dsh_auth=dsh_auth)
+            overlay = build_dsh_patch_overlay(
+                model=model,
+                effort=effort,
+                dsh_auth=dsh_auth,
+                ephemeral_root=dsh_ephemeral_root or "<temp_dsh_ephemeral_dir>",
+            )
             if overlay:
                 cmd.extend(["--patch", dsh_patch_path or "<temp_dsh_overlay.json>"])
             cmd.extend(["--json", "--permission-mode", "read-only" if readonly else "workspace-write", "--approval-policy", "never"])
-            if resume:
-                cmd.extend(["--session-id", resume])
             cmd.append("-")
 
     return cmd
@@ -220,28 +231,122 @@ def build_command(
 
 def _prepare_stdin_payload(canon: str, prompt: str) -> str:
     if canon == "agy":
-        return json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False) + "\n"
+        return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
     return prompt
 
 
-def _extract_stream_info(canon: str, raw_lines: list[str]) -> dict[str, Any]:
+def _match_stop_error_text(text: str) -> str:
+    if not text:
+        return ""
+    for code, pat in _STOP_ERROR_PATTERNS:
+        if pat.search(text):
+            return code
+    return ""
+
+
+def _detect_stop_error(line: str, *, from_stderr: bool = False) -> str:
+    """仅从标准错误诊断行或结构化协议错误事件中识别停机错误码，严禁误匹配普通 stdout、tool_result 正文或正常答复。"""
+    s = (line or "").strip()
+    if not s:
+        return ""
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return _match_stop_error_text(s) if from_stderr else ""
+    if not isinstance(obj, dict):
+        return ""
+    kind = str(obj.get("type") or "").strip().lower()
+    ev = str(obj.get("event") or "").strip().lower()
+    sub = str(obj.get("subtype") or "").strip().lower()
+    # 工具返回与普通用户消息即使携带 is_error=true 也属于工具执行结果，绝非 API 配额/凭据停机错误
+    if kind in ("tool_result", "user") or obj.get("tool_use_id") is not None:
+        return ""
+    err_val = obj.get("error")
+    if err_val:
+        err_txt = err_val if isinstance(err_val, str) else json.dumps(err_val, ensure_ascii=False)
+        code = _match_stop_error_text(err_txt)
+        if code:
+            return code
+    is_err_event = (
+        kind in ("error", "fatal", "turn.failed", "stream_error", "api_error")
+        or ev in ("error", "failed")
+        or (kind == "result" and (obj.get("is_error") is True or sub == "error"))
+    )
+    if is_err_event:
+        candidates: list[str] = []
+        for k in ("code", "error_code", "type", "message", "result", "detail", "reason", "text"):
+            v = obj.get(k)
+            if isinstance(v, str) and v:
+                candidates.append(v)
+            elif isinstance(v, dict):
+                candidates.append(json.dumps(v, ensure_ascii=False))
+        return _match_stop_error_text("\n".join(candidates))
+    if ev == "result" and isinstance(obj.get("result"), dict):
+        res_obj = obj["result"]
+        if str(res_obj.get("status") or "").strip().upper() == "ERROR":
+            return _match_stop_error_text(json.dumps(res_obj, ensure_ascii=False))
+    if kind == "item.completed" and isinstance(obj.get("item"), dict):
+        item = obj["item"]
+        if str(item.get("type") or "").lower() == "error":
+            return _match_stop_error_text(json.dumps(item, ensure_ascii=False))
+    if kind == "event_msg" and isinstance(obj.get("payload"), dict):
+        pay = obj["payload"]
+        if str(pay.get("type") or "").lower() in ("error", "turn_aborted", "stream_error"):
+            return _match_stop_error_text(json.dumps(pay, ensure_ascii=False))
+    return ""
+
+
+def _extract_agy_conversation_id(line: str) -> str:
+    """从 agy stream-json 行提取合法 UUID 格式的 conversation_id，用于结束后精确清理本次无头临时会话。"""
+    s = (line or "").strip()
+    if not s:
+        return ""
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    candidates: list[Any] = [obj.get("conversation_id")]
+    for subkey in ("init", "step_update", "result"):
+        sub = obj.get(subkey)
+        if isinstance(sub, dict):
+            candidates.append(sub.get("conversation_id"))
+    for cand in candidates:
+        if isinstance(cand, str):
+            val = cand.strip()
+            if _UUID_RE.match(val):
+                return val
+    return ""
+
+
+def _extract_stream_info(
+    canon: str,
+    raw_lines: list[str],
+    *,
+    stderr_lines: list[str] | None = None,
+) -> dict[str, Any]:
     """解析四端 stream-json 日志，提取最终可见答复、确认型号与终态错误码。"""
     confirmed_model = ""
     answers: list[str] = []
     error_code = ""
     plain_lines: list[str] = []
 
-    for line in raw_lines:
+    tagged: list[tuple[bool, str]] = [(False, ln) for ln in raw_lines]
+    if stderr_lines:
+        tagged.extend((True, ln) for ln in stderr_lines)
+
+    for is_stderr, line in tagged:
         s = line.strip()
         if not s:
             continue
-        for code, pat in _STOP_ERROR_PATTERNS:
-            if pat.search(s) and not error_code:
-                error_code = code
+        if not error_code:
+            error_code = _detect_stop_error(s, from_stderr=is_stderr)
         try:
             obj = json.loads(s)
         except ValueError:
-            plain_lines.append(s)
+            if not is_stderr:
+                plain_lines.append(s)
             continue
         if not isinstance(obj, dict):
             continue
@@ -318,7 +423,6 @@ def run_peer(
     headless: bool | None = None,
     readonly: bool | None = None,
     skills: bool | None = None,
-    resume: str = "",
     timeout: float = 0,
     dsh_auth: str = "auto",
     dry_run: bool = False,
@@ -353,7 +457,16 @@ def run_peer(
 
     resolved_model, resolved_effort, model_source = catalog.resolve_model_and_effort(canon, model, effort)
     effective_dsh_auth = catalog.resolve_dsh_auth_mode(dsh_auth) if canon == "dsh" else dsh_auth
-    dsh_overlay = build_dsh_patch_overlay(model=resolved_model, effort=resolved_effort, dsh_auth=effective_dsh_auth) if (canon == "dsh" and eff_headless) else []
+    dsh_overlay = (
+        build_dsh_patch_overlay(
+            model=resolved_model,
+            effort=resolved_effort,
+            dsh_auth=effective_dsh_auth,
+            ephemeral_root="<temp_dsh_ephemeral_dir>",
+        )
+        if (canon == "dsh" and eff_headless)
+        else []
+    )
     cmd = build_command(
         canon,
         prompt if not eff_headless else "",
@@ -363,7 +476,6 @@ def run_peer(
         headed=not eff_headless,
         skills=eff_skills,
         readonly=eff_readonly,
-        resume=resume,
         cwd=str(work_dir),
         timeout=timeout,
         dsh_auth=effective_dsh_auth,
@@ -403,11 +515,19 @@ def run_peer(
     if not prompt.strip():
         return 2, {"ok": False, "error": "empty_prompt", "reason": "后台跨端调用必须提供非空指令"}
 
-    tmp_patch_file: Path | None = None
-    if canon == "dsh" and dsh_overlay:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".dsh-patch.json", delete=False) as tf:
-            json.dump(dsh_overlay, tf, ensure_ascii=False)
-            tmp_patch_file = Path(tf.name)
+    tmp_dsh_dir: Path | None = None
+    if canon == "dsh":
+        tmp_dsh_dir = Path(tempfile.mkdtemp(prefix="dsh-peer-ephemeral-"))
+        (tmp_dsh_dir / "sessions").mkdir(parents=True, exist_ok=True)
+        (tmp_dsh_dir / "spills").mkdir(parents=True, exist_ok=True)
+        dsh_overlay = build_dsh_patch_overlay(
+            model=resolved_model,
+            effort=resolved_effort,
+            dsh_auth=effective_dsh_auth,
+            ephemeral_root=tmp_dsh_dir,
+        )
+        tmp_patch_file = tmp_dsh_dir / "overlay.dsh-patch.json"
+        core.atomic_write_json(tmp_patch_file, dsh_overlay, reject_hardlink=True)
         cmd = build_command(
             canon,
             "",
@@ -417,11 +537,11 @@ def run_peer(
             headed=False,
             skills=eff_skills,
             readonly=eff_readonly,
-            resume=resume,
             cwd=str(work_dir),
             timeout=timeout,
             dsh_auth=effective_dsh_auth,
             dsh_patch_path=str(tmp_patch_file),
+            dsh_ephemeral_root=str(tmp_dsh_dir),
         )
 
     rid = uuid.uuid4().hex[:8]
@@ -437,48 +557,62 @@ def run_peer(
     stderr_lines: list[str] = []
     proc_code = 1
     timed_out = False
+    agy_conv_id = ""
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=work_dir,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=(os.name != "nt"),
-    )
-
-    def _drain_stderr() -> None:
-        assert proc.stderr is not None
-        for ln in proc.stderr:
-            stderr_lines.append(ln)
-
-    out_queue: queue.Queue[str | None] = queue.Queue()
-
-    def _drain_stdout() -> None:
-        assert proc.stdout is not None
-        try:
-            for ln in proc.stdout:
-                out_queue.put(ln)
-        finally:
-            out_queue.put(None)
-
-    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-    out_thread = threading.Thread(target=_drain_stdout, daemon=True)
-    err_thread.start()
-    out_thread.start()
-
+    proc: subprocess.Popen[str] | None = None
+    err_thread: threading.Thread | None = None
+    out_thread: threading.Thread | None = None
+    in_thread: threading.Thread | None = None
     try:
-        assert proc.stdin is not None
-        proc.stdin.write(_prepare_stdin_payload(canon, prompt))
-        proc.stdin.close()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=work_dir,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=(os.name != "nt"),
+        )
+
+        ev_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+        def _drain_stderr() -> None:
+            assert proc is not None and proc.stderr is not None
+            try:
+                for ln in proc.stderr:
+                    ev_queue.put(("stderr", ln))
+            finally:
+                ev_queue.put(("stderr", None))
+
+        def _drain_stdout() -> None:
+            assert proc is not None and proc.stdout is not None
+            try:
+                for ln in proc.stdout:
+                    ev_queue.put(("stdout", ln))
+            finally:
+                ev_queue.put(("stdout", None))
+
+        def _feed_stdin() -> None:
+            assert proc is not None and proc.stdin is not None
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+                proc.stdin.write(_prepare_stdin_payload(canon, prompt))
+                proc.stdin.close()
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        out_thread = threading.Thread(target=_drain_stdout, daemon=True)
+        in_thread = threading.Thread(target=_feed_stdin, daemon=True)
+        err_thread.start()
+        out_thread.start()
+        in_thread.start()
 
         deadline = (start_t + timeout) if timeout > 0 else None
+        stdout_done = False
+        stderr_done = False
         with stream_path.open("w", encoding="utf-8", newline="\n") as log_fp:
-            while True:
+            while not (stdout_done and stderr_done):
                 if deadline is not None and time.monotonic() >= deadline:
                     timed_out = True
                     _kill_and_reap(proc)
@@ -486,37 +620,69 @@ def run_peer(
                     break
                 wait_slice = 0.05 if deadline is None else min(0.05, max(0.005, deadline - time.monotonic()))
                 try:
-                    line = out_queue.get(timeout=wait_slice)
+                    src, line = ev_queue.get(timeout=wait_slice)
                 except queue.Empty:
                     continue
                 if line is None:
-                    proc_code = proc.wait(timeout=5.0)
-                    break
-                log_fp.write(line)
-                raw_lines.append(line)
-                # 遇明确配额耗尽或凭据缺失立即干净终止，避免无意义等待
-                if any(pat.search(line) for _, pat in _STOP_ERROR_PATTERNS):
+                    if src == "stdout":
+                        stdout_done = True
+                    else:
+                        stderr_done = True
+                    continue
+                if src == "stdout":
+                    log_fp.write(line)
+                    raw_lines.append(line)
+                    if canon == "agy" and not agy_conv_id:
+                        agy_conv_id = _extract_agy_conversation_id(line)
+                else:
+                    stderr_lines.append(line)
+                # 实时检查结构化错误事件（stdout）与诊断行（stderr），命中配额/凭据失败立即干净停机
+                if _detect_stop_error(line, from_stderr=(src == "stderr")):
                     _kill_and_reap(proc)
                     proc_code = proc.returncode if proc.returncode not in (None, 0) else 2
                     break
         if not timed_out and proc.poll() is None:
-            proc_code = proc.wait(timeout=5.0)
+            try:
+                proc_code = proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_and_reap(proc)
+                proc_code = 124
+        elif not timed_out and proc.returncode is not None and proc_code == 0:
+            proc_code = proc.returncode
     except KeyboardInterrupt:
-        _kill_and_reap(proc)
+        if proc is not None:
+            _kill_and_reap(proc)
         proc_code = 130
     finally:
-        out_thread.join(timeout=1.0)
-        err_thread.join(timeout=1.0)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
-        if tmp_patch_file is not None:
-            with contextlib.suppress(OSError):
-                tmp_patch_file.unlink(missing_ok=True)
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+        if in_thread is not None:
+            in_thread.join(timeout=0.5)
+        if out_thread is not None:
+            out_thread.join(timeout=1.0)
+        if err_thread is not None:
+            err_thread.join(timeout=1.0)
+        if tmp_dsh_dir is not None:
+            shutil.rmtree(tmp_dsh_dir, ignore_errors=True)
+        if canon == "agy" and eff_headless and agy_conv_id:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [exe, "conversations", "clean", "--yes", agy_conv_id],
+                    cwd=work_dir,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10.0,
+                    check=False,
+                )
 
     duration = round(time.monotonic() - start_t, 2)
-    parsed = _extract_stream_info(canon, raw_lines + stderr_lines)
+    parsed = _extract_stream_info(canon, raw_lines, stderr_lines=stderr_lines)
     final_text = parsed["final_text"]
     error_code = "timeout" if timed_out else parsed["error_code"]
     exit_code = 124 if timed_out else (2 if error_code in ("quota_exhausted", "insufficient_balance", "missing_credential") else proc_code)
@@ -554,7 +720,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="")
     p.add_argument("--effort", default="")
     p.add_argument("--prompt", default=None)
-    p.add_argument("--resume", default="")
     p.add_argument("--timeout", type=float, default=0)
     p.add_argument("--dsh-auth", default="auto", choices=("auto", "native", "saved", "account"))
     p.add_argument("--dry-run", action="store_true")
@@ -604,7 +769,6 @@ def main(argv: list[str] | None = None) -> int:
             headless=args.headless,
             readonly=args.readonly,
             skills=args.skills,
-            resume=args.resume,
             timeout=args.timeout,
             dsh_auth=args.dsh_auth,
             dry_run=args.dry_run,

@@ -36,6 +36,14 @@
     ".timestamps/V6.1.3/response.tsr": {
       "kind": "historical-evidence",
       "sha256": "04d2c7e74980210b83ab4faebb2267f390d575e914c1fc59451ec9853a72a667"
+    },
+    ".timestamps/V6.2.0/request.tsq": {
+      "kind": "historical-evidence",
+      "sha256": "b886ba4d5e07cedf5b5c01745405d4496bccb93a97b5ff2636312db9db4e9eb3"
+    },
+    ".timestamps/V6.2.0/response.tsr": {
+      "kind": "historical-evidence",
+      "sha256": "51ad9cdc6a3cf5dd84de4fd59aae2a37d930325a3055fac6a6968496b9a5a5fc"
     }
   },
   "project_files": [
@@ -60,6 +68,14 @@
     "docs/assets/axiom-machine-panorama.svg",
     "docs/assets/runtime-architecture-panorama.html",
     "docs/assets/runtime-architecture-panorama.svg",
+    "docs/axiom-column/00-index-and-methodology.md",
+    "docs/axiom-column/01-quantifiers-roles-and-hierarchy.md",
+    "docs/axiom-column/02-subspace-conservation-and-galerkin.md",
+    "docs/axiom-column/03-convexity-jensen-and-positivity.md",
+    "docs/axiom-column/04-splitting-fixed-points-and-saddle.md",
+    "docs/axiom-column/05-manifolds-convergence-and-float.md",
+    "docs/axiom-column/06-continuum-jump-closure-and-scale.md",
+    "docs/axiom-column/07-lossy-representations-ablation-and-fair-cost.md",
     "docs/ip-templates/background-ip.md",
     "docs/ip-templates/collaboration.md",
     "docs/ip-templates/development-record.md",
@@ -75,6 +91,14 @@
     "template/_shared/agents_spec.json",
     "template/rules/global_rules.tmpl",
     "template/skills/cae-axioms/cases/cases.jsonl",
+    "template/skills/cae-axioms/cases/packs/L0/01_quantifiers_and_roles.jsonl",
+    "template/skills/cae-axioms/cases/packs/L0/02_quotient_and_errata.jsonl",
+    "template/skills/cae-axioms/cases/packs/L1/03_convexity_and_positivity.jsonl",
+    "template/skills/cae-axioms/cases/packs/L1/04_subspace_and_splitting.jsonl",
+    "template/skills/cae-axioms/cases/packs/L1/05_manifold_and_convergence.jsonl",
+    "template/skills/cae-axioms/cases/packs/L2E/08_vv_and_lifecycle_cost.jsonl",
+    "template/skills/cae-axioms/cases/packs/L2H/06_balance_and_jump.jsonl",
+    "template/skills/cae-axioms/cases/packs/L2H/07_closure_and_scale.jsonl",
     "template/skills/cae-axioms/lexicon/concepts.jsonl",
     "template/skills/cae-axioms/lexicon/grammar_core.json",
     "template/skills/cae-axioms/references/layer0-logic-and-grammar.md",

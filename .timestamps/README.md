@@ -78,4 +78,4 @@ openssl ts -verify -data "$archive" -in ".timestamps/$tag/response.tsr" -CAfile 
 
 - **Concept DOI** `10.5281/zenodo.24293507`：代表整个项目，始终解析到最新版本。根目录 `README.md` 的徽章使用它，发布新版本后无需修改徽章。
 - **Version DOI** `10.5281/zenodo.24293508`：V1.0.0 的固定存档标识；首版凭证只适用于该固定归档。其余版本须分别查询版本 DOI。
-- 后续发布时，在 GitHub 正式发布后检查 Zenodo 的实际归档状态、版本 DOI 和文件内容。触发归档不等于已收录。已发表的标签不要移动或重打。
+- 后续发布时，在 GitHub 正式发布后检查 Zenodo 的实际归档状态、版本 DOI 和文件内容。触发归档不等于已收录。已发表的标签不要移动或重新创建。

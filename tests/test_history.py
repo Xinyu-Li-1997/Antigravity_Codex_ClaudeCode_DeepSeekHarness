@@ -1380,6 +1380,63 @@ class TestHistoryModule(unittest.TestCase):
                 self.assertEqual(online_sync["status"], "ok")
                 self.assertNotIn("offline_reason", online_sync)
 
+    def test_zstd_decompression_bomb_secret_redaction_and_since_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-hist-orth-") as tmp:
+            base = Path(tmp).resolve()
+            # 1. zstd 单行超长解压炸弹立即中止并登记 oversize_session
+            bomb_zst = base / "bomb.jsonl.zst"
+            bomb_zst.write_bytes(zstd.compress((b"A" * 20000) + b"\n"))
+            with (
+                mock.patch.object(history_store, "MAX_DOCUMENT", 4096),
+                mock.patch.object(core, "CODEX_META_MAX_LINE_BYTES", 1024),
+            ):
+                issues: list[str] = []
+                rows_bomb = list(cae_history.decompress_zstd_lines(bomb_zst, issues))
+                self.assertEqual(rows_bomb, [])
+                self.assertIn("oversize_session", issues)
+
+            # 2. 扩展脱敏正则拦截 AWS AKIA、Google AIza、Slack xoxb 与 base64/URL token 字符集
+            sample = (
+                "aws=AKIA0123456789ABCDEF "
+                "gcp=AIzaSyA1234567890abcdefghijklmnopqrstuv "
+                "gcp_dash=AIzaSyA1234567890abcdefghijklmnopqrstu- "
+                "slack=xoxb-123456789012-123456789012-abcdef123456 "
+                "api_key: abc+def/ghi=123~xyz"
+            )
+            masked = history_store.redact(sample)
+            self.assertNotIn("AKIA0123456789ABCDEF", masked)
+            self.assertNotIn("AIzaSyA1234567890abcdefghijklmnopqrstuv", masked)
+            self.assertNotIn("AIzaSyA1234567890abcdefghijklmnopqrstu-", masked)
+            self.assertNotIn("xoxb-123456789012", masked)
+            self.assertNotIn("abc+def/ghi=123~xyz", masked)
+
+            # 3. since 半开区间 [after, until) 精确时间戳边界校验
+            state_dir = base / "state_bounds"
+            proj_dir = base / "proj_bounds"
+            proj_id = "bnd-" + history_store.digest("alias", "bnd")
+            body = (
+                f"# codex 会话 b1\n\n项目 `{proj_id}`　设备 `box`　环境 `win`\n\n"
+                "## 2026-12-14T00:00:00Z　用户\n\n精确下界轮次。\n\n"
+                "## 2026-12-15T00:00:00Z　用户\n\n精确上界轮次不应落入半开区间。\n"
+            )
+            rows = [(f"项目/{proj_id}/box/win/codex/2026-12/b1.md", proj_id, "box", "codex", "2026-12-14T00:00:00Z", 0, "sb1", "box-win", body)]
+            self._seed_since_state(state_dir, {str(proj_dir): "bnd"}, rows, with_meta=True)
+            with mock.patch.dict(os.environ, {"UGUARD_HISTORY_STATE_DIR": str(state_dir)}, clear=False):
+                rc, res = self._run_cli([
+                    "since", "--after", "2026-12-14T00:00:00Z", "--until", "2026-12-15T00:00:00Z",
+                    "--project", "bnd", "--with-user-turns",
+                ])
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res["count"], 1)
+                excerpts = [t["excerpt"] for t in res["items"][0]["user_turns"]]
+                self.assertEqual(excerpts, ["精确下界轮次。"])
+
+            # 4. 存在 -wal 伴生文件时 _open_readonly 严格拒绝打开
+            wal_file = state_dir / "index.sqlite3-wal"
+            wal_file.write_bytes(b"fake-wal")
+            with self.assertRaises(sqlite3.DatabaseError):
+                history_store._open_readonly(state_dir / "index.sqlite3")
+
 
 if __name__ == "__main__":
     unittest.main()

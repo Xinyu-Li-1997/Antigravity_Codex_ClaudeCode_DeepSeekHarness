@@ -74,19 +74,23 @@ def _find_attached_doc(raw_lines: list[str], doc_by_end_line: dict[int, str], de
     return ""
 
 
-def _classify_theorem_role(short_name: str, doc: str) -> str:
+def _classify_theorem_role(short_name: str, doc: str, module_name: str = "") -> str:
     if short_name.endswith("_nonempty"):
         return "nonempty"
+    if module_name == "CaseWitnesses":
+        return "counterexample"
+    if re.search(r"(?:^|[\s\]])(?:纯代数|构造性)?(?:定理|推论)[：:]", doc):
+        return "theorem"
     low = short_name.lower()
     if (
-        "counterexample" in low
+        "反例" in doc
+        or "见证" in doc
+        or "counterexample" in low
         or low.endswith("_witness")
-        or "not_" in low
-        or "overreach" in low
         or "unbridged" in low
         or "nonunique" in low
-        or "mismatch" in low
-        or "反例" in doc
+        or "pointwise_not_uniform" in low
+        or "per_mesh_bound_not_uniform" in low
     ):
         return "counterexample"
     return "theorem"
@@ -97,7 +101,7 @@ def _extract_lean_inventory(
     by_cid: dict[str, dict[str, Any]],
     cases: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """从 CoreSignatures.lean 与 GeneratedLexicon.lean 单源提取全部公开结构体与公开定理。"""
+    """从 CoreSignatures.lean、GeneratedLexicon.lean 与 CaseWitnesses.lean 单源提取全部公开结构体与公开定理。"""
     case_refs_by_thm: dict[str, list[str]] = {}
     for row in cases:
         cid_case = str(row.get("case_id") or "")
@@ -106,12 +110,14 @@ def _extract_lean_inventory(
             if tname:
                 case_refs_by_thm.setdefault(tname, []).append(cid_case)
 
+    extracted_layers = lexicon_engine.extract_lean_theorem_layers(lean_dir)
     raw_structs: list[dict[str, Any]] = []
     theorems: list[dict[str, Any]] = []
 
     for fname, module_name in (
         ("CoreSignatures.lean", "CoreSignatures"),
         ("GeneratedLexicon.lean", "GeneratedLexicon"),
+        ("CaseWitnesses.lean", "CaseWitnesses"),
     ):
         fpath = lean_dir / fname
         if not fpath.is_file():
@@ -182,11 +188,11 @@ def _extract_lean_inventory(
                     continue
                 short_name = m_decl.group(3)
                 qname = f"{prefix}.{short_name}" if prefix else short_name
-                layer = lexicon_engine._resolve_theorem_layer(qname, by_cid)
+                layer = lexicon_engine._resolve_theorem_layer(qname, by_cid, extracted_layers)
                 if layer is None:
                     raise ValueError(f"公开定理未登记所属层级: {qname}")
                 doc = _find_attached_doc(raw_lines, doc_by_end_line, lineno)
-                role = _classify_theorem_role(short_name, doc)
+                role = _classify_theorem_role(short_name, doc, module_name)
                 theorems.append({
                     "module": module_name,
                     "file": f"lean/{fname}",
@@ -258,7 +264,7 @@ def build_panorama_payload(
     if not case_state["ok"]:
         raise ValueError(f"案例库核验未通过，禁止导出全貌视图: {case_state['errors'][:3]}")
 
-    for req_name in ("CoreSignatures.lean", "GeneratedLexicon.lean", "KernelAudit.lean"):
+    for req_name in ("CoreSignatures.lean", "GeneratedLexicon.lean", "CaseWitnesses.lean", "KernelAudit.lean"):
         if not (lean_dir / req_name).is_file():
             raise ValueError(f"缺少必要 Lean 文件: {req_name}")
 
@@ -283,11 +289,14 @@ def build_panorama_payload(
         concept_cids = [str(c) for c in (row.get("concept_cids") or [])]
         for ccid in concept_cids:
             case_refs_by_cid.setdefault(ccid, []).append(case_id)
-        cases_out.append({
+        item_case: dict[str, Any] = {
             "case_id": case_id,
+            "schema": int(row.get("schema") or 1),
             "source": source_tag,
             "layer": str(row.get("layer") or ""),
             "kind": str(row.get("kind") or ""),
+            "mechanism_pack": str(row.get("mechanism_pack") or ""),
+            "verification_status": str(row.get("verification_status") or ""),
             "title": str(row.get("title") or ""),
             "claim": str(row.get("claim") or ""),
             "concept_cids": concept_cids,
@@ -296,7 +305,18 @@ def build_panorama_payload(
             "repair": str(row.get("repair") or ""),
             "depends_on_cases": [str(d) for d in (row.get("depends_on_cases") or [])],
             "provenance": str(row.get("provenance") or ""),
-        })
+        }
+        if row.get("countermodel_scope"):
+            item_case["countermodel_scope"] = str(row["countermodel_scope"])
+        if row.get("failure_locus"):
+            item_case["failure_locus"] = str(row["failure_locus"])
+        if isinstance(row.get("paradox_anatomy"), dict):
+            item_case["paradox_anatomy"] = {str(k): str(v) for k, v in row["paradox_anatomy"].items()}
+        if row.get("erratum_kind"):
+            item_case["erratum_kind"] = str(row["erratum_kind"])
+        if row.get("target_truth_impact"):
+            item_case["target_truth_impact"] = str(row["target_truth_impact"])
+        cases_out.append(item_case)
 
     structures, theorems = _extract_lean_inventory(lean_dir, by_cid, cases_out)
 
@@ -337,6 +357,11 @@ def build_panorama_payload(
                 "prep": str(p.get("prep") or ""),
             })
 
+        raw_aliases = n.get("aliases") if n.get("aliases") is not None else n.get("aliases_zh")
+        aliases_list = [str(a) for a in (raw_aliases or []) if str(a).strip()]
+        disambig_val = str(n.get("disambiguation") or n.get("disambig_zh") or "")
+        reject_val = str(n.get("rejection_reason") or n.get("reject_reason") or "")
+
         cl = closure.get(cid, {})
         concepts_out.append({
             "cid": cid,
@@ -347,13 +372,16 @@ def build_panorama_payload(
             "seed_key": seed_key,
             "lean_binding": str(n.get("lean_binding") or ""),
             "name_zh": str(n.get("name_zh") or ""),
-            "aliases_zh": [str(a) for a in (n.get("aliases_zh") or [])],
-            "disambig_zh": str(n.get("disambig_zh") or ""),
+            "aliases": aliases_list,
+            "aliases_zh": aliases_list,
+            "disambiguation": disambig_val,
+            "disambig_zh": disambig_val,
             "params": params_out,
             "def_zh": str(n.get("def_zh") or ""),
             "conditions": [str(c) for c in (n.get("conditions") or [])],
             "unspecified": [str(u) for u in (n.get("unspecified") or [])],
-            "reject_reason": str(n.get("reject_reason") or ""),
+            "rejection_reason": reject_val,
+            "reject_reason": reject_val,
             "upstream_cids": list(cl.get("upstream_cids", [])),
             "dependent_cids": sorted(dict.fromkeys(dependents_map.get(cid, []))),
             "inherited_hypotheses": list(cl.get("inherited_hypotheses", [])),
@@ -369,16 +397,20 @@ def build_panorama_payload(
 
     core_thms = [t for t in theorems if t["module"] == "CoreSignatures"]
     gen_thms = [t for t in theorems if t["module"] == "GeneratedLexicon"]
+    wit_thms = [t for t in theorems if t["module"] == "CaseWitnesses"]
     core_structs = [s for s in structures if s["module"] == "CoreSignatures"]
     gen_structs = [s for s in structures if s["module"] == "GeneratedLexicon"]
 
     theorems_by_layer: dict[str, int] = {}
     core_theorems_by_layer: dict[str, int] = {}
+    witness_theorems_by_layer: dict[str, int] = {}
     for t in theorems:
         ly = t["layer"]
         theorems_by_layer[ly] = theorems_by_layer.get(ly, 0) + 1
         if t["module"] == "CoreSignatures":
             core_theorems_by_layer[ly] = core_theorems_by_layer.get(ly, 0) + 1
+        elif t["module"] == "CaseWitnesses":
+            witness_theorems_by_layer[ly] = witness_theorems_by_layer.get(ly, 0) + 1
 
     grammar_out = {
         "schema": str(grammar.get("schema") or ""),
@@ -411,8 +443,10 @@ def build_panorama_payload(
         "total_theorem_count": len(theorems),
         "core_theorem_count": len(core_thms),
         "generated_theorem_count": len(gen_thms),
+        "witness_theorem_count": len(wit_thms),
         "theorems_by_layer": theorems_by_layer,
         "core_theorems_by_layer": core_theorems_by_layer,
+        "witness_theorems_by_layer": witness_theorems_by_layer,
         "total_structure_count": len(structures),
         "core_structure_count": len(core_structs),
         "generated_structure_count": len(gen_structs),
@@ -421,18 +455,21 @@ def build_panorama_payload(
         "local_case_count": int(case_state["local_case_count"]),
         "cases_by_layer": dict(case_state["by_layer"]),
         "cases_by_kind": dict(case_state["by_kind"]),
+        "cases_by_pack": dict(case_state.get("by_pack") or {}),
+        "cases_by_axis": dict(case_state.get("by_axis") or {}),
         "int_dependent_count": int_dependent_count,
         "allowed_lean_axioms": list(_ALLOWED_LEAN_AXIOMS),
         "include_local": bool(include_local),
     }
 
     return {
-        "schema": "cae_axiom_panorama_v1",
+        "schema": "cae_axiom_panorama_v2",
         "sources": [
             "lexicon/grammar_core.json",
             "lexicon/concepts.jsonl",
             "lean/CoreSignatures.lean",
             "lean/GeneratedLexicon.lean",
+            "lean/CaseWitnesses.lean",
             "cases/cases.jsonl",
         ],
         "summary": summary,
@@ -467,6 +504,7 @@ def render_panorama_html(
     t_total = s["total_theorem_count"]
     t_core = s["core_theorem_count"]
     t_gen = s["generated_theorem_count"]
+    t_wit = s["witness_theorem_count"]
     st_total = s["total_structure_count"]
     st_core = s["core_structure_count"]
     st_gen = s["generated_structure_count"]
@@ -474,6 +512,8 @@ def render_panorama_html(
     cs_pos = s["cases_by_kind"].get("positive", 0)
     cs_ce = s["cases_by_kind"].get("counterexample", 0)
     cs_fal = s["cases_by_kind"].get("fallacy", 0)
+    cs_par = s["cases_by_kind"].get("paradox", 0)
+    cs_err = s["cases_by_kind"].get("carrier_erratum", 0)
     seg_cnt = s["segmented_def_count"]
     gc_cnt = s["gclass_count"]
     int_dep = s["int_dependent_count"]
@@ -822,7 +862,7 @@ def render_panorama_html(
       <div class="kpi">
         <div class="kpi-label">Lean 4.36.0 公开定理</div>
         <div class="kpi-val">{t_total}</div>
-        <div class="kpi-sub">核心 {t_core} · 导出 {t_gen}</div>
+        <div class="kpi-sub">核心 {t_core} · 导出 {t_gen} · 见证 {t_wit}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">多态结构体与非空见证</div>
@@ -830,9 +870,9 @@ def render_panorama_html(
         <div class="kpi-sub">核心 {st_core} · 假设 {st_gen}</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">分层正反案例库</div>
+        <div class="kpi-label">五类机制案例库</div>
         <div class="kpi-val">{cs_total}</div>
-        <div class="kpi-sub">正例 {cs_pos} · 反例 {cs_ce} · 谬误 {cs_fal}</div>
+        <div class="kpi-sub">正 {cs_pos} · 反 {cs_ce} · 谬 {cs_fal} · 佯 {cs_par} · 勘 {cs_err}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">五级词类与封闭切分</div>
@@ -851,7 +891,7 @@ def render_panorama_html(
     <button type="button" class="tab-btn active" data-tab="arch">一、五层架构与确定性边界</button>
     <button type="button" class="tab-btn" data-tab="concepts">二、受控词表与依赖闭包（{c_total}）</button>
     <button type="button" class="tab-btn" data-tab="lean">三、Lean 4.36.0 定理与结构（{t_total}）</button>
-    <button type="button" class="tab-btn" data-tab="cases">四、分层正反案例库（{cs_total}）</button>
+    <button type="button" class="tab-btn" data-tab="cases">四、五类机制案例库（{cs_total}）</button>
     <button type="button" class="tab-btn" data-tab="archive">五、双层活档案点名重整</button>
   </nav>
 
@@ -889,13 +929,62 @@ def render_panorama_html(
     positive: "正例",
     counterexample: "反例",
     fallacy: "谬误",
+    paradox: "表观佯谬",
+    carrier_erratum: "载体勘误",
   }}[kind] || kind);
 
   const kindPillClass = (kind) => ({{
     positive: "pill-ok",
     counterexample: "pill-warn",
     fallacy: "pill-danger",
+    paradox: "pill-accent",
+    carrier_erratum: "pill-primary",
   }}[kind] || "");
+
+  const scopeLabel = (scope) => ({{
+    target_claim: "目标命题反例",
+    intermediate_lemma: "中间引理反例",
+    open_premise_guard: "开放前提边界见证",
+  }}[scope] || scope);
+
+  const locusLabel = (locus) => ({{
+    premise_gap: "前提缺失",
+    inference_leap: "推演跳步",
+    domain_overreach: "论域越界外推",
+    target_misattribution: "目标误归因",
+    claim_drift: "受审命题漂移",
+    confounded_factors: "多因子混杂",
+  }}[locus] || locus);
+
+  const erratumLabel = (ekind) => ({{
+    symbol_typo: "符号误植",
+    caption_mismatch: "题注误贴",
+    unit_or_denominator_slip: "量纲或分母混写",
+    transcription_slip: "引语抄录偏差",
+  }}[ekind] || ekind);
+
+  const packLabel = (pack) => ({{
+    quantifiers_and_roles: "L0 · 量词与条件角色",
+    quotient_and_errata: "L0 · 商映射与载体勘误",
+    convexity_and_positivity: "L1 · 凸域与采样正性",
+    subspace_and_splitting: "L1 · 投影守恒与算子分裂",
+    manifold_and_convergence: "L1 · 流形收敛与浮点算术",
+    balance_and_jump: "L2H · 控制体平衡与界面跳跃",
+    closure_and_scale: "L2H · 本构闭合与多尺度极限",
+    vv_and_lifecycle_cost: "L2E · 观测消融与摊销成本",
+  }}[pack] || pack);
+
+  const axisLabel = (axis) => ({{
+    target_predicate: "目标谓词界定差异",
+    connected_convex_domain: "连通凸域前提差异",
+    sampling_vs_continuum: "有限采样与连续域差异",
+    test_space_constant_mode: "检验空间常数模态差异",
+    equation_vs_trajectory: "瞬时方程与演化轨迹差异",
+    quantifier_order: "量词次序差异",
+    carrier_exact_vs_float: "精确代数与有限精度载体差异",
+    limit_exchange: "双极限次序不可交换",
+    baseline_reference: "比较基准参照系差异",
+  }}[axis] || axis);
 
   const roleLabel = (role) => ({{
     theorem: "核心或导出定理",
@@ -947,6 +1036,7 @@ def render_panorama_html(
     highlightTheorem: "",
     caseLayer: "ALL",
     caseKind: "ALL",
+    casePack: "ALL",
     caseQuery: "",
     highlightCase: "",
   }};
@@ -976,6 +1066,7 @@ def render_panorama_html(
     if (!caseById.has(caseId)) return;
     state.caseLayer = "ALL";
     state.caseKind = "ALL";
+    state.casePack = "ALL";
     state.caseQuery = caseId;
     state.highlightCase = caseId;
     renderCases();
@@ -993,27 +1084,27 @@ def render_panorama_html(
     const layerCards = [
       {{
         key: "L0",
-        title: "形式逻辑与上下位边界",
+        title: "形式逻辑与集合映射层",
         meta: `${{lc.L0 || 0}} 概念 · ${{lt.L0 || 0}} 核心定理 · ${{lcase.L0 || 0}} 案例`,
-        desc: "全显式多态类型承载，零具体算术载体引用。覆盖集合、元素、命题、映射、蕴涵、语义三分待定状态、全称论域反变性与下位附加约束合取反驳界。",
+        desc: "全显式多态类型承载，零具体算术载体引用。覆盖集合、包含与不相交、单射与商映射拉回分解、蕴涵、语义三分、量词论域反变、合取逆否、七分条件角色与载体勘误独立性。",
       }},
       {{
         key: "L1",
-        title: "多态纯数学与有限计算",
+        title: "通用计算数学层",
         meta: `${{lc.L1 || 0}} 概念 · ${{lt.L1 || 0}} 核心定理 · ${{lcase.L1 || 0}} 案例`,
-        desc: "以 OrderedValueDomain、AdditiveCancelGroup 与抽象区域 AbstractRegion 为载体，区分泛函单步不增、强制转换界、逆有界误差上界、逐网格界与网格族一致收敛及幂等线性投影。L1.Int 仅用于计数与有限见证，被依赖数为 0。",
+        desc: "以有序值域、可消去加法群、交换整环与抽象点集区域为载体，涵盖反对称对消、幂等投影、常数检验模态、连通凸域 Jensen、采样振荡、分片跳跃、子水平强制、网格族一致稳定、步后分裂、子空间下界、弯曲流形回缩与近似非结合加法。L1.Int 仅用于计数与有限见证，被依赖数为 0。",
       }},
       {{
         key: "L2H",
         title: "连续介质可选建模假设（与 L2E 并行）",
         meta: `${{lc.L2H || 0}} 概念 · ${{lt.L2H || 0}} 核心定理 · ${{lcase.L2H || 0}} 案例`,
-        desc: "与 L2E 互不引用。正体积广延量可加、正质量伽利略平移、不可压缩简化、可测状态方程与输运符号、相变界面法向动量平衡均登记为 H 类假设并显式列出待定项，不写作无条件数学定理。",
+        desc: "与 L2E 互不引用。不交剖分广延量可加与控制体界面通量平衡（零伽利略依赖）、正质量伽利略平行轴变换、带显式界面源项端口的运动奇异面跳跃、无散简化、解耦状态方程与半正定输运、凸数学熵耗散与正测度代表体元尺度分离均登记为 H 类假设并列明待定项。",
       }},
       {{
         key: "L2E",
-        title: "观测推断与全周期成本（与 L2H 并行）",
+        title: "观测辨识、确认与对称评估（与 L2H 并行）",
         meta: `${{lc.L2E || 0}} 概念 · ${{lt.L2E || 0}} 核心定理 · ${{lcase.L2E || 0}} 案例`,
-        desc: "覆盖多对一映射不可区分性、多代理同源有损表征合取不可分性、标定与确认数据分离、复合假设观测失配归因非唯一性以及含离线制备与结构发现的全周期总计算成本比较。",
+        desc: "基于 L0 商映射母定理推演同源有损表征多检验器不可分性，并建立多辅助通道单因子受控消融归因、标定与确认数据分离、同度量标准强基线覆盖准则以及多查询全周期摊销计算成本比较定理。",
       }},
     ];
 
@@ -1066,7 +1157,7 @@ def render_panorama_html(
             <tbody>
               <tr>
                 <th>内部核验期</th>
-                <td><code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-panorama --check</code>、<code>audit-anchors</code>、<code>audit-lean --run-lean</code> 均为确定性程序计算与内核重放，零模型参与。</td>
+                <td><code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code>、<code>export-panorama --check</code>、<code>audit-anchors</code>、<code>audit-lean --run-lean</code> 均为确定性程序计算与内核重放，零模型参与。</td>
               </tr>
               <tr>
                 <th>边界一：启动与转述</th>
@@ -1086,14 +1177,14 @@ def render_panorama_html(
 
         <div class="card stack-sm">
           <h2>Lean 4.36.0 内核重放核查项（KernelAudit.lean）</h2>
-          <p class="muted">编译 <code>CoreSignatures.lean</code> 与单源导出的 <code>GeneratedLexicon.lean</code> 后，以 <code>trustLevel = 0</code>、<code>loadExts = false</code> 执行 <code>Kernel.Environment.replay</code>，并逐项核查：</p>
+          <p class="muted">编译 <code>CoreSignatures.lean</code>、单源导出的 <code>GeneratedLexicon.lean</code> 与构造性见证库 <code>CaseWitnesses.lean</code>（并支持 <code>--target</code> 审计外部课题文件），以 <code>trustLevel = 0</code>、<code>loadExts = false</code> 执行 <code>Kernel.Environment.replay</code>，并逐项核查：</p>
           <table class="kv-table">
             <tbody>
-              <tr><th>固定版本与白名单</th><td>精确匹配 Lean <code>4.36.0</code>；仅允许导入 <code>Init</code>（以及导出模块的 <code>CoreSignatures</code>）。</td></tr>
+              <tr><th>固定版本与白名单</th><td>精确匹配 Lean <code>4.36.0</code>；内置三模块按单向导入链受控，外部目标模块仅允许导入内置核心与 <code>Init</code>。</td></tr>
               <tr><th>允许标准公理集</th><td>${{(s.allowed_lean_axioms || []).map((a) => `<code>${{esc(a)}}</code>`).join(" ")}}（严禁任何自定义 <code>axiom</code>）。</td></tr>
-              <tr><th>九项零容忍声明</th><td><code>axiom</code>、<code>opaque</code>、<code>unsafe</code>、<code>implemented_by</code>、<code>extern</code>、<code>csimp</code>、<code>init</code>、隐式或类型类绑定参数、空洞定理数组全部为空。</td></tr>
-              <tr><th>可满足性见证</th><td>全部 <strong>${{s.total_structure_count}}</strong> 个公开结构体均经内核确认附带公开零前提 <code>Nonempty</code> 定理。</td></tr>
-              <tr><th>机械同步锁</th><td><code>install.py --verify-charter</code> 与双平台持续集成同步核查 <code>export-lean --check</code> 与 <code>export-panorama --check</code>。</td></tr>
+              <tr><th>十一项零容忍声明</th><td><code>axiom</code>、<code>opaque</code>、<code>unsafe</code>、<code>implemented_by</code>、<code>extern</code>、<code>csimp</code>、<code>init</code>、隐式或类型类绑定参数、空洞定理、结构体孤立死字段与冗余未使用前提数组全部为空。</td></tr>
+              <tr><th>可满足性与依赖同步</th><td>全部 <strong>${{s.total_structure_count}}</strong> 个公开结构体附带公开零前提 <code>Nonempty</code> 定理，且词表 <code>lean_sig</code> 与内核 <code>decl_used_constants</code> 双向一致。</td></tr>
+              <tr><th>机械同步锁</th><td><code>install.py --verify-charter</code> 同步核查 <code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code> 与 <code>export-panorama --check</code>。</td></tr>
             </tbody>
           </table>
         </div>
@@ -1334,6 +1425,7 @@ def render_panorama_html(
             <option value="ALL">全部模块</option>
             <option value="CoreSignatures" ${{state.leanModule === "CoreSignatures" ? "selected" : ""}}>CoreSignatures</option>
             <option value="GeneratedLexicon" ${{state.leanModule === "GeneratedLexicon" ? "selected" : ""}}>GeneratedLexicon</option>
+            <option value="CaseWitnesses" ${{state.leanModule === "CaseWitnesses" ? "selected" : ""}}>CaseWitnesses</option>
           </select>
           <select id="leanLayer">
             <option value="ALL">全部层级</option>
@@ -1367,16 +1459,20 @@ def render_panorama_html(
     panel.querySelectorAll("[data-jump-case]").forEach((btn) => btn.addEventListener("click", () => jumpToCase(btn.dataset.jumpCase)));
   }}
 
-  // 标签页四：分层正反案例库
+  // 标签页四：五类机制案例库
   function renderCases() {{
     const panel = document.getElementById("panel-cases");
     const q = state.caseQuery.trim().toLowerCase();
     const filtered = DATA.cases.filter((c) => {{
       if (state.caseLayer !== "ALL" && c.layer !== state.caseLayer) return false;
       if (state.caseKind !== "ALL" && c.kind !== state.caseKind) return false;
+      if (state.casePack !== "ALL" && c.mechanism_pack !== state.casePack) return false;
       if (q) {{
+        const pa = c.paradox_anatomy || {{}};
         const hay = [
-          c.case_id, c.layer, c.kind, c.title, c.claim, c.repair, c.provenance,
+          c.case_id, c.layer, c.kind, c.mechanism_pack, c.title, c.claim, c.repair, c.provenance,
+          c.countermodel_scope || "", c.failure_locus || "", c.erratum_kind || "",
+          pa.thesis_a || "", pa.thesis_b || "", pa.resolution_axis || "", pa.resolution || "",
           ...(c.missing_premises || []), ...(c.concept_cids || []), ...(c.lean_theorems || []),
         ].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1384,7 +1480,22 @@ def render_panorama_html(
       return true;
     }});
 
-    const cardsHtml = filtered.length ? filtered.map((c) => `
+    const packOptions = Object.keys(DATA.summary.cases_by_pack || {{}});
+
+    const cardsHtml = filtered.length ? filtered.map((c) => {{
+      const pa = c.paradox_anatomy || null;
+      const paradoxHtml = pa ? `
+        <div class="subcard stack-sm" style="background:var(--surface);border-style:dashed;">
+          <div class="row-between">
+            <strong>表观佯谬双命题解剖</strong>
+            <span class="pill pill-accent">消解轴：${{esc(axisLabel(pa.resolution_axis))}}</span>
+          </div>
+          <p class="muted"><strong>命题甲：</strong>${{esc(pa.thesis_a)}}（有效域：${{esc(pa.thesis_a_valid_under)}}）</p>
+          <p class="muted"><strong>命题乙：</strong>${{esc(pa.thesis_b)}}（有效域：${{esc(pa.thesis_b_valid_under)}}）</p>
+          <p class="muted"><strong>消解结论：</strong>${{esc(pa.resolution)}}</p>
+        </div>
+      ` : "";
+      return `
       <article class="subcard stack-sm ${{c.case_id === state.highlightCase ? "highlight-card" : ""}}">
         <div class="row-between">
           <div>
@@ -1394,10 +1505,15 @@ def render_panorama_html(
           <div style="display:flex;gap:5px;flex-wrap:wrap;">
             <span class="pill ${{layerPillClass(c.layer)}}">${{esc(c.layer)}}</span>
             <span class="pill ${{kindPillClass(c.kind)}}">${{esc(kindLabel(c.kind))}}</span>
+            ${{c.mechanism_pack ? `<span class="pill">${{esc(packLabel(c.mechanism_pack))}}</span>` : ""}}
+            ${{c.countermodel_scope ? `<span class="pill pill-warn">${{esc(scopeLabel(c.countermodel_scope))}}</span>` : ""}}
+            ${{c.failure_locus ? `<span class="pill pill-danger">${{esc(locusLabel(c.failure_locus))}}</span>` : ""}}
+            ${{c.erratum_kind ? `<span class="pill pill-primary">${{esc(erratumLabel(c.erratum_kind))}} · 目标真值独立</span>` : ""}}
             ${{c.source === "local" ? `<span class="pill pill-warn">本地扩展</span>` : ""}}
           </div>
         </div>
         <p>${{esc(c.claim)}}</p>
+        ${{paradoxHtml}}
         ${{(c.missing_premises || []).length ? `<p class="muted"><strong>缺失前提：</strong>${{esc(c.missing_premises.join("；"))}}</p>` : ""}}
         ${{c.repair ? `<p class="muted"><strong>修正方式：</strong>${{esc(c.repair)}}</p>` : ""}}
         <div class="chip-list">
@@ -1411,25 +1527,32 @@ def render_panorama_html(
         </div>
         ${{c.provenance ? `<div class="muted">来源：${{esc(c.provenance)}}</div>` : ""}}
       </article>
-    `).join("") : `<div class="empty">当前筛选条件下无匹配案例。</div>`;
+      `;
+    }}).join("") : `<div class="empty">当前筛选条件下无匹配案例。</div>`;
 
     panel.innerHTML = `
       <div class="card stack-sm">
         <div class="row-between">
-          <h2>分层正反案例库（${{DATA.cases.length}} 条）</h2>
+          <h2>五类机制案例库（${{DATA.cases.length}} 条）</h2>
           <span class="muted">匹配 <strong>${{filtered.length}}</strong> / ${{DATA.cases.length}}</span>
         </div>
         <div class="filters">
-          <input type="search" id="caseSearch" placeholder="检索案例编号、标题、命题陈述、缺失前提或绑定定理..." value="${{esc(state.caseQuery)}}">
+          <input type="search" id="caseSearch" placeholder="检索案例编号、标题、命题陈述、消解轴、缺失前提或绑定定理..." value="${{esc(state.caseQuery)}}">
           <select id="caseLayer">
             <option value="ALL">全部层级</option>
             ${{["L0", "L1", "L2H", "L2E", "L3"].map((ly) => `<option value="${{ly}}" ${{state.caseLayer === ly ? "selected" : ""}}>${{ly}}</option>`).join("")}}
           </select>
           <select id="caseKind">
-            <option value="ALL">全部类型</option>
+            <option value="ALL">全部形态（五类）</option>
             <option value="positive" ${{state.caseKind === "positive" ? "selected" : ""}}>正例（positive）</option>
             <option value="counterexample" ${{state.caseKind === "counterexample" ? "selected" : ""}}>反例（counterexample）</option>
             <option value="fallacy" ${{state.caseKind === "fallacy" ? "selected" : ""}}>谬误（fallacy）</option>
+            <option value="paradox" ${{state.caseKind === "paradox" ? "selected" : ""}}>表观佯谬（paradox）</option>
+            <option value="carrier_erratum" ${{state.caseKind === "carrier_erratum" ? "selected" : ""}}>载体勘误（carrier_erratum）</option>
+          </select>
+          <select id="casePack">
+            <option value="ALL">全部机制分册（${{packOptions.length}}）</option>
+            ${{packOptions.map((pk) => `<option value="${{esc(pk)}}" ${{state.casePack === pk ? "selected" : ""}}>${{esc(packLabel(pk))}}</option>`).join("")}}
           </select>
         </div>
         <div class="stack-sm">${{cardsHtml}}</div>
@@ -1448,6 +1571,7 @@ def render_panorama_html(
     }});
     document.getElementById("caseLayer").addEventListener("change", (e) => {{ state.caseLayer = e.target.value; state.highlightCase = ""; renderCases(); }});
     document.getElementById("caseKind").addEventListener("change", (e) => {{ state.caseKind = e.target.value; state.highlightCase = ""; renderCases(); }});
+    document.getElementById("casePack").addEventListener("change", (e) => {{ state.casePack = e.target.value; state.highlightCase = ""; renderCases(); }});
     panel.querySelectorAll("[data-jump-cid]").forEach((btn) => btn.addEventListener("click", () => jumpToConcept(btn.dataset.jumpCid)));
     panel.querySelectorAll("[data-jump-thm]").forEach((btn) => btn.addEventListener("click", () => jumpToTheorem(btn.dataset.jumpThm)));
     panel.querySelectorAll("[data-jump-case]").forEach((btn) => btn.addEventListener("click", () => jumpToCase(btn.dataset.jumpCase)));
@@ -1492,7 +1616,7 @@ def render_panorama_html(
       </div>
 
       <div class="card stack-sm">
-        <h2>五步按需点名重整流程与防丢失三项铁律</h2>
+        <h2>五步按需点名重整流程与防丢失三项约束</h2>
         <div class="grid-3">
           <div class="subcard stack-sm">
             <h3>步骤 1–2：只读增量盘点与分层分流</h3>
@@ -1500,10 +1624,10 @@ def render_panorama_html(
           </div>
           <div class="subcard stack-sm">
             <h3>步骤 3–4：整篇重写与确定性核验</h3>
-            <p class="muted">生成整篇草案 <code>.cae/project_anchors.draft.md</code>（严禁在尾部堆叠补丁标题），按改动范围依次执行 <code>audit-anchors</code>、<code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-panorama --check</code> 与 <code>audit-lean --run-lean</code>。</p>
+            <p class="muted">生成整篇草案 <code>.cae/project_anchors.draft.md</code>（严禁在尾部堆叠补丁标题），按改动范围依次执行 <code>audit-anchors</code>、<code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code>、<code>export-panorama --check</code> 与 <code>audit-lean --run-lean</code>。</p>
           </div>
           <div class="subcard stack-sm">
-            <h3>步骤 5：防丢失三项铁律与人工审批</h3>
+            <h3>步骤 5：防丢失三项约束与人工审批</h3>
             <p class="muted">（1）仅当 <code>sync</code> 与 <code>status</code> 均为 <code>ok</code> 且全量清单满足 <code>truncated: false</code> 时方可推进 <code>last_reorganized_at</code>；（2）强上下文指代发言须按 <code>paths</code> 回读完整归档原文；（3）附旧版有效条目去向对照（保留、替代或撤销），经人工确认后原子替换。</p>
           </div>
         </div>
@@ -1511,12 +1635,18 @@ def render_panorama_html(
 
       <div class="card stack-sm">
         <h2>公理机器确定性核验与单源导出命令速查</h2>
-        <pre><code># 词表、案例库与单源资产核验
+        <pre><code># 词表、五类机制案例分册、专栏与三模块 Lean 4.36.0 核验
 python -B -X utf8 runtime/axioms/cae_axioms.py verify
 python -B -X utf8 runtime/axioms/cae_axioms.py verify-cases
 python -B -X utf8 runtime/axioms/cae_axioms.py export-lean --check
+python -B -X utf8 runtime/axioms/cae_axioms.py export-cases --check
+python -B -X utf8 runtime/axioms/cae_axioms.py verify-column
 python -B -X utf8 runtime/axioms/cae_axioms.py export-panorama --check
 python -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
+
+# 按形态、机制分册或消解轴抽取案例，以及外部课题 Lean 模块内核审计
+python -B -X utf8 runtime/axioms/cae_axioms.py slice --kind paradox --limit 10
+python -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean --target ProjectCheck=path/to/ProjectCheck.lean
 
 # 课题文稿与四节活档案核验
 python -B -X utf8 runtime/axioms/cae_axioms.py audit-doc --doc draft.md --lexlock draft.lexlock.json --render-table
@@ -1584,27 +1714,27 @@ def render_panorama_svg(
     l0_lines = [
         _t(f"受控概念: {lc.get('L0', 0)} 项", 210, 12),
         _t(f"核心定理: {lt.get('L0', 0)} 条", 210, 12),
-        _t(f"分层案例: {lcase.get('L0', 0)} 条", 210, 12),
-        _t("载体纯洁: 零算术载体", 210, 12),
-        _t(f"受控词类: G1-G{s['gclass_count']} ({s['gclass_count']} 级)", 210, 12),
+        _t(f"机制案例: {lcase.get('L0', 0)} 条", 210, 12),
+        _t("商映射 · 条件角色 · 勘误", 210, 12),
+        _t(f"受控词类: G1-G{s['gclass_count']} · 零载体", 210, 12),
     ]
     l1_lines = [
         _t(f"受控概念: {lc.get('L1', 0)} 项", 228, 12),
         _t(f"核心定理: {lt.get('L1', 0)} 条", 228, 12),
-        _t(f"分层案例: {lcase.get('L1', 0)} 条", 228, 12),
-        _t("OrderedValueDomain", 228, 12),
-        _t("AdditiveCancelGroup", 228, 12),
+        _t(f"机制案例: {lcase.get('L1', 0)} 条", 228, 12),
+        _t("凸域 · 投影 · 分裂 · 流形", 228, 12),
+        _t("一致稳定 · 近似非结合", 228, 12),
         _t(f"L1.Int 被依赖 = {s['int_dependent_count']}", 228, 12),
     ]
     l2h_lines = [
         _t(f"概念 {lc.get('L2H', 0)} · 核心定理 {lt.get('L2H', 0)} · 案例 {lcase.get('L2H', 0)}", 246, 12),
         _t(f"H 类可选假设: {l2h_h} 项（均含待定项）", 246, 12),
-        _t("广延量可加 · 伽利略 · 相变跳跃", 246, 12),
+        _t("控制体 · 跳跃 · 闭合 · REV", 246, 12),
     ]
     l2e_lines = [
         _t(f"概念 {lc.get('L2E', 0)} · 核心定理 {lt.get('L2E', 0)} · 案例 {lcase.get('L2E', 0)}", 246, 12),
-        _t("多对一不可分 · 同源多代理合取", 246, 12),
-        _t("复合假设归因 · 全周期总成本", 246, 12),
+        _t("同源不可分 · 单因子消融", 246, 12),
+        _t("强基线覆盖 · N 次摊销成本", 246, 12),
     ]
     l3_lines = [
         _t(".cae/project_anchors", 190, 12),
@@ -1621,14 +1751,14 @@ def render_panorama_svg(
     ]
     kernel_lines = [
         _t(
-            f"公开定理: 核心 {s['core_theorem_count']} + 导出 {s['generated_theorem_count']} = "
-            f"{s['total_theorem_count']} ｜ 派生封闭切分: {s['segmented_def_count']}/{s['segmented_def_count']}",
+            f"三模块定理: 核心 {s['core_theorem_count']} + 导出 {s['generated_theorem_count']} + "
+            f"见证 {s['witness_theorem_count']} = {s['total_theorem_count']}",
             564,
             12,
         ),
         _t(
-            f"多态结构体 Nonempty 见证: 核心 {s['core_structure_count']} + 假设 {s['generated_structure_count']} = "
-            f"{s['total_structure_count']}/{s['total_structure_count']}",
+            f"结构体 Nonempty: {s['total_structure_count']}/{s['total_structure_count']} ｜ "
+            f"零死字段 · 零冗余前提 · 封闭切分 {s['segmented_def_count']}",
             564,
             12,
         ),

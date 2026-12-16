@@ -78,6 +78,7 @@ def _render_html(fleet: dict[str, Any]) -> str:
                   <option value="xhigh">xhigh</option>
                   <option value="max">max</option>
                   <option value="ultra">ultra</option>
+                  <option value="persistent">persistent</option>
                 </select>
               </label>
               <label>执行模式：

@@ -50,7 +50,7 @@ description: >
 1. **严格只读与离线可用**：`since` 先核验本机 `index.sqlite3` 为无 `-wal`、`-shm`、`-journal` 旁文件且非 WAL 文件头的完整快照，再以 SQLite 不可变只读模式（`mode=ro&immutable=1`）查询。命令不创建 `history.lock`，不隐式触发 `sync` 或 `reindex`，遇 WAL 或损坏索引返回 `index_unreadable`（退出码 `1`）。
 2. **时间窗口与跨日聚合**：`--after`（必填）与 `--until`（可选）均解析为 UTC 时刻，支持 `YYYY-MM-DD` 与带时区的 ISO-8601 时间戳；`--until` 为纯日期时包含该整日，为时间戳时按半开区间 `[after, until)` 比较。查询先将跨日分卷按逻辑会话聚合（保留全部 `paths` 与总轮次），再统一筛选与限流。
 3. **课题目录与项目解析**：`--cwd` 采用纯词法归一化，自动跨匹配 Windows 盘符路径（`D:\...`）与 WSL 挂载路径（`/mnt/d/...`），按最长匹配对照 `config.json` 的 `projects` 映射。未命中任何项目时返回 `status: "no_match"` 与 `reason: "cwd_unmatched"`；若 `--cwd` 与 `--project` 冲突，或传入空筛选参数，以退出码 `2` 报错。
-4. **元扫描与有界用户发言摘录**：第一遍扫描仅读取 `doc_meta` 元数据表；启用 `--with-user-turns` 后，第二遍按需回读选中会话的相关分卷，返回受单轮上限、每会话最多 6 轮与总字符预算约束的摘要，并附 `truncated` 与 `omitted_turns` 标记。
+4. **元扫描与有界用户发言摘录**：第一遍扫描优先读取 `doc_meta` 元数据表（遇旧版无 `doc_meta` 索引时自动以只读方式回退解析正文，零写入）；启用 `--with-user-turns` 后，第二遍按需回读选中会话的相关分卷，返回受单轮上限、每会话最多 6 轮与总字符预算约束的摘要，并附 `truncated` 与 `omitted_turns` 标记。
 5. **退出码约定与前置补扫**：
    - 退出码 `0` 对应 `ok`、`no_match`、`skipped`、`disabled`、`offline` 与 `partial`。推进课题重整时间基准前，须同时确认 `sync` 与 `status` 均为 `status: "ok"`，`since` 返回 `ok` 或 `reason: "no_match"`（排除 `cwd_unmatched`、`skipped` 及索引错误），且 `truncated: false`。
    - 退出码 `1` 对应 `index_missing`、`index_busy` 与 `index_unreadable`。退出码 `2` 对应非法或倒置日期、`--limit` 超出 `1..200`、显式空筛选参数，以及 `--cwd` 与 `--project` 冲突。

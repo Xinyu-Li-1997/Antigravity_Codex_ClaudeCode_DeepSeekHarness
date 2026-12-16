@@ -758,6 +758,341 @@ class TestL1Continuity(unittest.TestCase):
                     {"decision": "allow"},
                 )
 
+    def test_readonly_plan_turn_skips_phase_reconcile_and_dangling_plan_exit_nudges_once(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-plan-fix-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            tp_plan = root / "plan_turn.jsonl"
+            rows = [
+                json.dumps({
+                    "type": "cortex_step_type_user_input",
+                    "userInput": {"items": [{"text": "<USER_REQUEST>/plan 请先只读调查并给出重构方案</USER_REQUEST><ADDITIONAL_METADATA><PLAN>on</PLAN></ADDITIONAL_METADATA>"}]},
+                }),
+                json.dumps({"type": "USER_INPUT", "content": "补充检查分册模块设计并输出计划"}),
+            ]
+            for i in range(22):
+                rows.append(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": f"f{i}.py"}}]}))
+            rows.append(json.dumps({"type": "PLANNER_RESPONSE", "response": "已完成全量调查，完整实施方案如下所述。"}))
+            tp_plan.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            act = transcript.inspect_turn_activity(tp_plan, "conv-plan-1")
+            self.assertTrue(act["turn_is_readonly_plan"])
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                # 只读 /plan 回合即使超 20 步也不应被 phase_reconcile 强行续接折叠计划
+                self.assertIsNone(
+                    handoff.check_stop_incomplete_reply(
+                        {
+                            "conversationId": "conv-plan-1",
+                            "cwd": str(root),
+                            "transcriptPath": str(tp_plan),
+                            "latestAssistantText": "已完成全量调查，完整实施方案如下所述。",
+                        },
+                        client="antigravity",
+                        state_dir=state_dir,
+                    )
+                )
+
+                # 句尾悬空 exit_plan_mode 引出且未发工具调用时，应单次触发提醒并去重
+                tp_exit = root / "dangling_exit.jsonl"
+                tp_exit.write_text(
+                    "\n".join([
+                        json.dumps({"type": "cortex_step_type_user_input", "userInput": {"items": [{"text": "照着计划开始执行"}]}}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "response": "现立即通过 exit_plan_mode 移交完整执行规范启动实施。"}),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                first = handoff.check_stop_incomplete_reply(
+                    {
+                        "conversationId": "conv-exit-1",
+                        "transcriptPath": str(tp_exit),
+                        "latestAssistantText": "现立即通过 exit_plan_mode 移交完整执行规范启动实施。",
+                    },
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+                self.assertEqual(first, handoff.PLAN_EXIT_REMINDER)
+                second = handoff.check_stop_incomplete_reply(
+                    {
+                        "conversationId": "conv-exit-1",
+                        "transcriptPath": str(tp_exit),
+                        "latestAssistantText": "现立即通过 exit_plan_mode 移交完整执行规范启动实施。",
+                    },
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+                self.assertIsNone(second)
+
+    def test_ephemeral_plan_file_writes_and_claude_plan_mode_preserve_readonly_state(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-ephemeral-plan-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            # 1. Antigravity 规划回合写入侧边栏临时计划文件 implementation_plan.md 不应提前清零只读规划态
+            tp_agy = root / "agy_plan_artifact.jsonl"
+            agy_rows = [
+                json.dumps({
+                    "type": "cortex_step_type_user_input",
+                    "userInput": {"items": [{"text": "<USER_REQUEST>/plan 先编制完整重构计划</USER_REQUEST>"}]},
+                }),
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{
+                        "name": "write_file",
+                        "args": {"Path": "C:/Users/demo/.gemini/antigravity/brain/conv-1/implementation_plan.md", "Content": "# 计划"},
+                    }],
+                }),
+            ]
+            tp_agy.write_text("\n".join(agy_rows) + "\n", encoding="utf-8")
+            act_agy = transcript.inspect_turn_activity(tp_agy, "conv-agy-ephem")
+            self.assertTrue(act_agy["plan_mode_requested"])
+            self.assertFalse(act_agy["turn_has_write_or_exit"])
+            self.assertTrue(act_agy["turn_is_readonly_plan"])
+
+            # 写入真实工作区文件后，立即退出只读规划态
+            with tp_agy.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "write_file", "args": {"Path": "d:/proj/solver.py", "Content": "pass"}}],
+                }) + "\n")
+            act_agy_after = transcript.inspect_turn_activity(tp_agy, "conv-agy-ephem")
+            self.assertFalse(act_agy_after["turn_is_readonly_plan"])
+            self.assertTrue(act_agy_after["turn_has_write_or_exit"])
+
+            # 2. Claude Code permissionMode == "plan" 且写入 ~/.claude/plans/*.md 保持只读态，ExitPlanMode 后恢复
+            tp_cc = root / "claude_plan.jsonl"
+            cc_rows = [
+                json.dumps({"type": "user", "permissionMode": "plan", "message": {"role": "user", "content": "请先给出架构重构方案"}}),
+                json.dumps({
+                    "type": "assistant",
+                    "permissionMode": "plan",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{
+                            "type": "tool_use",
+                            "name": "Write",
+                            "input": {"file_path": "/home/demo/.claude/plans/refactor-plan.md", "content": "# 方案"},
+                        }],
+                    },
+                }),
+            ]
+            tp_cc.write_text("\n".join(cc_rows) + "\n", encoding="utf-8")
+            act_cc = transcript.inspect_turn_activity(tp_cc, "conv-cc-plan")
+            self.assertTrue(act_cc["turn_is_readonly_plan"])
+            with tp_cc.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "name": "ExitPlanMode", "input": {}}],
+                    },
+                }) + "\n")
+            act_cc_exit = transcript.inspect_turn_activity(tp_cc, "conv-cc-plan")
+            self.assertFalse(act_cc_exit["turn_is_readonly_plan"])
+            self.assertTrue(act_cc_exit["turn_has_write_or_exit"])
+
+            # 3. 长句（>120 字含多个分句）尾悬空调用 exit_plan_mode 仍能被 400 字窗口准确捕获
+            tp_long_exit = root / "long_exit.jsonl"
+            long_reply = (
+                "接下来立即调用 `exit_plan_mode` 移交完整重构方案，"
+                "方案涵盖波次零规划钩子临时文件豁免、核心签名非平凡推导重构、词表纵向母线合流、"
+                "自然数学汉语重写、参考手册单源精简、八篇纵深专栏改写以及多端分级验收与十二项确定性核查。"
+            )
+            tp_long_exit.write_text(
+                "\n".join([
+                    json.dumps({"type": "cortex_step_type_user_input", "userInput": {"items": [{"text": "确认计划后开始执行"}]}}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": long_reply}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                rem = handoff.check_stop_incomplete_reply(
+                    {
+                        "conversationId": "conv-long-exit",
+                        "transcriptPath": str(tp_long_exit),
+                        "latestAssistantText": long_reply,
+                    },
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+                self.assertEqual(rem, handoff.PLAN_EXIT_REMINDER)
+
+                # 4. Codex 净室审查边界回归：
+                # (a) brain/ 下 explanation.md 不应被误判为临时计划文件
+                self.assertFalse(
+                    transcript._is_ephemeral_plan_file_target({"Path": "/home/demo/.gemini/antigravity/brain/u/explanation.md"})
+                )
+                self.assertTrue(
+                    transcript._is_ephemeral_plan_file_target({"Path": ".claude/plans/refactor.md"})
+                )
+                # (b) Claude permissionMode 显式切回 default 后立即退出只读规划态
+                tp_cc_def = root / "claude_back_default.jsonl"
+                tp_cc_def.write_text(
+                    "\n".join([
+                        json.dumps({"type": "user", "permissionMode": "plan", "message": {"role": "user", "content": "先给方案"}}),
+                        json.dumps({"type": "user", "permissionMode": "default", "message": {"role": "user", "content": "开始写代码"}}),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertFalse(transcript.inspect_turn_activity(tp_cc_def, "conv-cc-def")["turn_is_readonly_plan"])
+                # (c) 单数 toolCall 已发出 exit_plan_mode 时不应再误报悬空引出
+                tp_single_tc = root / "single_tc.jsonl"
+                tp_single_tc.write_text(
+                    "\n".join([
+                        json.dumps({"type": "USER_INPUT", "content": "开始执行"}),
+                        json.dumps({
+                            "type": "PLANNER_RESPONSE",
+                            "response": "现立即调用 exit_plan_mode 移交计划。",
+                            "toolCall": {"name": "exit_plan_mode", "args": {"plan": "done"}},
+                        }),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertIsNone(
+                    handoff.check_stop_incomplete_reply(
+                        {
+                            "conversationId": "conv-single-tc",
+                            "transcriptPath": str(tp_single_tc),
+                            "latestAssistantText": "现立即调用 exit_plan_mode 移交计划。",
+                        },
+                        client="antigravity",
+                        state_dir=state_dir,
+                    )
+                )
+                # (d) 否定语境、已完成陈述或跨句号已取消声明不得误触发 PLAN_EXIT_REMINDER
+                for benign in (
+                    "现在不要调用 exit_plan_mode。",
+                    "现在不能调用 exit_plan_mode。",
+                    "现在已调用 exit_plan_mode。",
+                    "现在调用 exit_plan_mode。已取消。",
+                ):
+                    self.assertIsNone(
+                        handoff.check_stop_incomplete_reply(
+                            {"conversationId": f"conv-benign-{hash(benign)}", "latestAssistantText": benign},
+                            client="antigravity",
+                            state_dir=state_dir,
+                        )
+                    )
+
+    def test_stage2_orthogonal_tool_calls_boundaries_and_subagent_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-orth-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+
+            # 1. default_api:update_steps、单数 plannerResponse.toolCall 与 cortex_step_type_tool_call 清单核对
+            variants = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "default_api:update_steps", "args": {"steps": [{"title": "A", "status": "done"}]}}],
+                },
+                {
+                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                    "plannerResponse": {"toolCall": {"name": "update_steps", "args": {"steps": [{"title": "A", "status": "done"}]}}},
+                },
+                {
+                    "type": "cortex_step_type_tool_call",
+                    "name": "default_api:update_steps",
+                    "args": {"steps": [{"title": "A", "status": "done"}]},
+                },
+            ]
+            for idx, step_row in enumerate(variants):
+                tp = root / f"chk_{idx}.jsonl"
+                tp.write_text(
+                    "\n".join([
+                        json.dumps({"type": "USER_INPUT", "content": "执行核对"}),
+                        json.dumps(step_row),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                act = transcript.inspect_turn_activity(tp, f"conv-chk-{idx}")
+                self.assertTrue(act["checklist_seen_in_turn"], f"variant {idx} failed")
+                self.assertFalse(act["checklist_in_progress"], f"variant {idx} failed")
+                self.assertGreater(act["checklist_completed_seq"], 0, f"variant {idx} failed")
+
+            # 2. default_api:ask_question 识别与“不要结束访谈”否定保护
+            tp_gm = root / "gm_neg.jsonl"
+            tp_gm.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>不要结束访谈，继续提问</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME></ADDITIONAL_METADATA>",
+                    }),
+                    json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "default_api:ask_question"}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            has_gm, called_aq, _ = transcript.inspect_agy_question_obligation(tp_gm)
+            self.assertTrue(has_gm)
+            self.assertTrue(called_aq)
+
+            # 3. 临时计划文件路径拒绝 .. 越级遍历
+            self.assertFalse(transcript._is_ephemeral_plan_file_target({"Path": ".claude/plans/../solver.py"}))
+            self.assertFalse(transcript._is_ephemeral_plan_file_target({"Path": "brain/u/../../src/implementation_plan.md"}))
+
+            # 4. condense_user_instruction 遵循自定义 quote_threshold 折叠中文与英文长引文
+            condensed = transcript.condense_user_instruction("前文：“" + ("甲" * 60) + "”", quote_threshold=40)
+            self.assertIn("已折叠", condensed)
+
+            # 5. inspect_last_assistant_turn 精确 262144 字节窗口边界不丢弃首行且识别 Codex agent_reasoning
+            tp_tail = root / "tail_exact.jsonl"
+            prefix_line = (json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "P" * 400}}) + "\n").encode("utf-8")
+            reason_line = (json.dumps({"type": "event_msg", "payload": {"type": "agent_reasoning", "text": "内部推导"}}) + "\n").encode("utf-8")
+            filler_template = json.dumps({"type": "event_msg", "payload": {"type": "noop", "pad": ""}}) + "\n"
+            pad_len = 262144 - len(reason_line) - len(filler_template.encode("utf-8"))
+            filler_line = (json.dumps({"type": "event_msg", "payload": {"type": "noop", "pad": "Z" * pad_len}}) + "\n").encode("utf-8")
+            self.assertEqual(len(reason_line) + len(filler_line), 262144)
+            tp_tail.write_bytes(prefix_line + reason_line + filler_line)
+            vis_tail, has_thought, has_tc, was_intr = transcript.inspect_last_assistant_turn(tp_tail)
+            self.assertEqual(vis_tail, "")
+            self.assertTrue(has_thought)
+            self.assertFalse(has_tc)
+            self.assertFalse(was_intr)
+
+            # 6. inspect_turn_activity 跨过带换行超长行后仍继续扫描后续工具调用
+            tp_big = root / "big_line.jsonl"
+            tp_big.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "开始"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "Y" * 200}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_file", "args": {"Path": "src/a.py"}}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            orig_iter = transcript.core.iter_jsonl_lf_lines
+            with mock.patch.object(
+                transcript.core,
+                "iter_jsonl_lf_lines",
+                side_effect=lambda fp, start_offset=0, max_line_bytes=120: orig_iter(fp, start_offset=start_offset, max_line_bytes=120),
+            ):
+                act_big = transcript.inspect_turn_activity(tp_big, "conv-big")
+            self.assertTrue(act_big["turn_has_write_or_exit"])
+
+            # 7. 原生子代理 Stop 与 PostCompact 跳过历史归档子进程触发与压缩恢复注入
+            with (
+                mock.patch.object(uguard_hook, "_history_config_enabled", return_value=True),
+                mock.patch.object(uguard_hook, "_find_history_cli", return_value=root / "fake_hist.py"),
+                mock.patch.object(uguard_hook.subprocess, "run") as mock_sub_run,
+            ):
+                sub_stop = uguard_hook.dispatch(
+                    "claude",
+                    "Stop",
+                    {"session_id": "sub-1", "agent_id": "child-agent", "last_assistant_message": ""},
+                    state_dir,
+                )
+                self.assertEqual(sub_stop, {})
+                mock_sub_run.assert_not_called()
+            sub_pc = uguard_hook.dispatch(
+                "claude",
+                "PostCompact",
+                {"session_id": "sub-1", "agent_id": "child-agent"},
+                state_dir,
+            )
+            self.assertEqual(sub_pc, {})
+
+            # 8. _claim_single_stop_nudge 写入 OSError 时返回 False（防无限循环）
+            with mock.patch.object(handoff.core, "atomic_write_json", side_effect=OSError("disk full")):
+                self.assertFalse(handoff._claim_single_stop_nudge(state_dir, "antigravity", "s-err", "tag", "fp"))
+
 
 if __name__ == "__main__":
     unittest.main()

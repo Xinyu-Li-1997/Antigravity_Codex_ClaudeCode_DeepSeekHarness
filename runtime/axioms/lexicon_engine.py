@@ -20,7 +20,56 @@ except ImportError:
 VALID_LAYERS = frozenset({"L0", "L1", "L2H", "L2E", "L3", "X"})
 VALID_GCLASSES = frozenset({"G1", "G2", "G3", "G4", "G5"})
 VALID_CATEGORIES = frozenset({"P", "D", "T", "H", "X"})
-VALID_CASE_KINDS = frozenset({"positive", "counterexample", "fallacy"})
+VALID_CASE_KINDS = frozenset({"positive", "counterexample", "fallacy", "paradox", "carrier_erratum"})
+VALID_COUNTERMODEL_SCOPES = frozenset({"target_claim", "intermediate_lemma", "open_premise_guard"})
+VALID_FAILURE_LOCI = frozenset({
+    "premise_gap",
+    "inference_leap",
+    "domain_overreach",
+    "target_misattribution",
+    "claim_drift",
+    "confounded_factors",
+})
+VALID_RESOLUTION_AXES = frozenset({
+    "quantifier_order",
+    "limit_exchange",
+    "equation_vs_trajectory",
+    "sampling_vs_continuum",
+    "connected_convex_domain",
+    "test_space_constant_mode",
+    "carrier_exact_vs_float",
+    "target_predicate",
+    "baseline_reference",
+})
+VALID_ERRATUM_KINDS = frozenset({
+    "symbol_typo",
+    "caption_mismatch",
+    "unit_or_denominator_slip",
+    "transcription_slip",
+})
+VALID_MECHANISM_PACKS = frozenset({
+    "quantifiers_and_roles",
+    "quotient_and_errata",
+    "convexity_and_positivity",
+    "subspace_and_splitting",
+    "manifold_and_convergence",
+    "balance_and_jump",
+    "closure_and_scale",
+    "vv_and_lifecycle_cost",
+})
+VALID_VERIFICATION_STATUSES = frozenset({
+    "KERNEL_VERIFIED",
+    "GRAPH_TYPECHECKED_UNCOMPILED",
+    "AST_ONLY",
+    "PROSE_ANALYSIS",
+})
+VALID_LEAN_SIG_KINDS = frozenset({"abbrev", "structure", "theorem"})
+CATEGORY_LEAN_SIG_KIND: dict[str, str] = {
+    "P": "abbrev",
+    "D": "abbrev",
+    "H": "structure",
+    "T": "theorem",
+}
 CATEGORY_ALLOWED_LAYERS: dict[str, frozenset[str]] = {
     "P": frozenset({"L0", "L1"}),
     "D": frozenset({"L0", "L1", "L2H", "L2E", "L3"}),
@@ -40,105 +89,61 @@ _LEAN_DECL_RE = re.compile(
 _LEAN_NS_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)(?=\s|$)")
 _LEAN_SEC_RE = re.compile(r"^\s*section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
 _LEAN_END_RE = re.compile(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$")
+_LEAN_DOC_LAYER_RE = re.compile(r"/--\s*(?:\[)?(L0|L1|L2H|L2E|L3)(?:\]|\s|：|:)")
+_LEAN_IDENT_SIMPLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*$|^[α-ωΑ-Ω][A-Za-z0-9_']*$")
+_LEAN_FORBIDDEN_IMPLICIT_RE = re.compile(r"(?:^|[\s(])(?:\{|⦃|\[[^,\]]*:)")
+_LEAN_L0_CARRIER_RE = re.compile(r"\b(?:Int|Nat|Bool)\b")
+_LEAN_INT_CARRIER_RE = re.compile(r"\bInt\b")
+_LEAN_HYP_REF_RE = re.compile(r"\bHyp_(h_[0-9a-f]{12})\b")
 
-# 显式按概念名称、层级、类别、种子键、参数名、参数类型与结构摘要 CID 锁定的 Lean 绑定注册表（禁止空绑定、未知绑定、同类语义互换、参数类型变更与受控结论篡改）
-LEAN_BINDING_SPECS: dict[str, dict[str, Any]] = {
-    # L0 (10)
-    "poly_set": {"name_zh": "集合", "layer": "L0", "cat": "P", "seed_key": "L0.Set", "params": (), "param_types": (), "expected_cid": "h_791b66a85564"},
-    "poly_elem": {"name_zh": "元素", "layer": "L0", "cat": "P", "seed_key": "L0.Element", "params": (), "param_types": (), "expected_cid": "h_8bf6bdf1480d"},
-    "poly_prop": {"name_zh": "命题", "layer": "L0", "cat": "P", "seed_key": "L0.Prop", "params": (), "param_types": (), "expected_cid": "h_2f5a7805af21"},
-    "poly_mem": {"name_zh": "属于", "layer": "L0", "cat": "P", "seed_key": "L0.Mem", "params": ("x", "S"), "param_types": ("元素", "集合"), "expected_cid": "h_58eb1e83aad5"},
-    "poly_eq": {"name_zh": "相等", "layer": "L0", "cat": "P", "seed_key": "L0.Eq", "params": ("a", "b"), "param_types": ("元素", "元素"), "expected_cid": "h_986b6090b2a3"},
-    "poly_map": {"name_zh": "映射", "layer": "L0", "cat": "D", "seed_key": "", "params": ("A", "B"), "param_types": ("集合", "集合"), "expected_cid": "h_e7160d0f5851"},
-    "poly_entails": {"name_zh": "蕴涵", "layer": "L0", "cat": "D", "seed_key": "", "params": ("T", "P"), "param_types": ("集合", "命题"), "expected_cid": "h_63eb6a8876a7"},
-    "poly_undetermined": {"name_zh": "语义待定状态", "layer": "L0", "cat": "D", "seed_key": "", "params": ("T", "P"), "param_types": ("集合", "命题"), "expected_cid": "h_a14bf031dcb3"},
-    "thm_forall_antitone": {"name_zh": "全称量词论域反变性", "layer": "L0", "cat": "T", "seed_key": "", "params": ("A", "B", "P"), "param_types": ("集合", "集合", "命题"), "expected_cid": "h_b427c1732520"},
-    "thm_subordinate_conjunction": {"name_zh": "下位附加约束合取反驳界", "layer": "L0", "cat": "T", "seed_key": "", "params": ("T", "U", "S"), "param_types": ("集合", "命题", "命题"), "expected_cid": "h_90bac4c0df18"},
-    # L1 (15)
-    "poly_ordered_domain": {"name_zh": "有序值域", "layer": "L1", "cat": "P", "seed_key": "L1.OrderedDomain", "params": (), "param_types": (), "expected_cid": "h_67562b27535e"},
-    "poly_zero": {"name_zh": "零元", "layer": "L1", "cat": "P", "seed_key": "L1.Zero", "params": (), "param_types": (), "expected_cid": "h_d9900eed1ea9"},
-    "concrete_int": {"name_zh": "整数", "layer": "L1", "cat": "P", "seed_key": "L1.Int", "params": (), "param_types": (), "expected_cid": "h_cfd26ff262cb"},
-    "poly_le": {"name_zh": "小于等于", "layer": "L1", "cat": "P", "seed_key": "L1.Le", "params": ("a", "b"), "param_types": ("有序值域", "有序值域"), "expected_cid": "h_75bde5661c94"},
-    "poly_region": {"name_zh": "空间区域", "layer": "L1", "cat": "P", "seed_key": "L1.Region", "params": (), "param_types": (), "expected_cid": "h_37723fc49670"},
-    "poly_state": {"name_zh": "状态", "layer": "L1", "cat": "P", "seed_key": "L1.State", "params": (), "param_types": (), "expected_cid": "h_66c1787f3acf"},
-    "poly_metric": {"name_zh": "度量", "layer": "L1", "cat": "D", "seed_key": "", "params": ("S", "d"), "param_types": ("集合", "映射"), "expected_cid": "h_1ae4372631f4"},
-    "poly_functional": {"name_zh": "泛函", "layer": "L1", "cat": "D", "seed_key": "", "params": ("S",), "param_types": ("集合",), "expected_cid": "h_861fd4ca6f23"},
-    "sublevel_step": {"name_zh": "泛函单步不增", "layer": "L1", "cat": "D", "seed_key": "", "params": ("phi", "u0", "u1"), "param_types": ("泛函", "状态", "状态"), "expected_cid": "h_1d8a3785f913"},
-    "inverse_stability": {"name_zh": "离散算子逆有界性", "layer": "L1", "cat": "D", "seed_key": "", "params": ("d", "g", "r", "e"), "param_types": ("度量", "映射", "有序值域", "有序值域"), "expected_cid": "h_c1daf44910be"},
-    "residual_bound": {"name_zh": "局部截断残差界", "layer": "L1", "cat": "D", "seed_key": "", "params": ("d", "r", "b"), "param_types": ("度量", "有序值域", "有序值域"), "expected_cid": "h_aff6e1e89d3f"},
-    "thm_error_bound": {"name_zh": "离散解误差上界", "layer": "L1", "cat": "T", "seed_key": "", "params": ("d", "g", "e", "b"), "param_types": ("度量", "映射", "有序值域", "有序值域"), "expected_cid": "h_e64b8f21fa08"},
-    "thm_coercive_bridge": {"name_zh": "泛函误差强制转换条件", "layer": "L1", "cat": "T", "seed_key": "", "params": ("D", "phi", "err", "g", "u0", "u1"), "param_types": ("集合", "泛函", "泛函", "映射", "状态", "状态"), "expected_cid": "h_417176ddb439"},
-    "thm_idempotent_proj": {"name_zh": "幂等线性投影零空间保持", "layer": "L1", "cat": "T", "seed_key": "", "params": ("P", "u", "w"), "param_types": ("映射", "状态", "状态"), "expected_cid": "h_68491667da91"},
-    "thm_antisym_cancel": {"name_zh": "反对称对偶项求和抵消恒等式", "layer": "L1", "cat": "T", "seed_key": "", "params": ("a1", "a2", "f", "nf"), "param_types": ("元素", "元素", "元素", "元素"), "expected_cid": "h_90cc97f4a554"},
-    # L2H (8)
-    "hyp_additive_region": {"name_zh": "有限区域广延量可加假设", "layer": "L2H", "cat": "H", "seed_key": "", "params": ("K",), "param_types": ("空间区域",), "expected_cid": "h_55e1e5034c0b"},
-    "hyp_galilean": {"name_zh": "正质量伽利略变换不变性假设", "layer": "L2H", "cat": "H", "seed_key": "", "params": ("K",), "param_types": ("空间区域",), "expected_cid": "h_db9ddb911819"},
-    "thm_flux_cancel": {
-        "name_zh": "相邻控制体界面通量抵消",
-        "layer": "L2H",
-        "cat": "T",
-        "seed_key": "",
-        "params": ("K",),
-        "param_types": ("空间区域",),
-        "expected_cid": "h_e9dd8b9f8d95",
-        "required_hyp_bindings": frozenset({"hyp_additive_region", "hyp_galilean"}),
-    },
-    "div_free": {"name_zh": "速度场无散条件", "layer": "L2H", "cat": "D", "seed_key": "", "params": ("K", "D", "v"), "param_types": ("空间区域", "映射", "映射"), "expected_cid": "h_13e7ce841109"},
-    "hyp_incompressible": {"name_zh": "不可压缩流动简化假设", "layer": "L2H", "cat": "H", "seed_key": "", "params": ("K",), "param_types": ("空间区域",), "expected_cid": "h_06087b34510a"},
-    "hyp_measurable_eos": {"name_zh": "可测状态方程与输运符号假设", "layer": "L2H", "cat": "H", "seed_key": "", "params": ("K",), "param_types": ("空间区域",), "expected_cid": "h_20040cd35d57"},
-    "hyp_phase_jump_balance": {
-        "name_zh": "相变界面法向动量平衡假设",
-        "layer": "L2H",
-        "cat": "H",
-        "seed_key": "",
-        "params": ("K",),
-        "param_types": ("空间区域",),
-        "expected_cid": "h_28652b0b011a",
-        "required_hyp_bindings": frozenset({"hyp_additive_region", "hyp_galilean", "hyp_phase_jump_balance"}),
-    },
-    "thm_phase_jump": {
-        "name_zh": "相变界面法向动量跳跃条件",
-        "layer": "L2H",
-        "cat": "T",
-        "seed_key": "",
-        "params": ("K", "j", "r1", "r2", "dp"),
-        "param_types": ("空间区域", "元素", "元素", "元素", "元素"),
-        "expected_cid": "h_a1a8a844d547",
-        "required_hyp_bindings": frozenset({"hyp_additive_region", "hyp_galilean", "hyp_phase_jump_balance"}),
-    },
-    # L2E (5)
-    "thm_many_to_one": {"name_zh": "多对一映射不可区分性", "layer": "L2E", "cat": "T", "seed_key": "", "params": ("f", "t", "p", "a", "b"), "param_types": ("映射", "命题", "命题", "元素", "元素"), "expected_cid": "h_699f612e1542"},
-    "disjoint_sets": {"name_zh": "标定数据与确认数据分离条件", "layer": "L2E", "cat": "D", "seed_key": "", "params": ("A", "B"), "param_types": ("集合", "集合"), "expected_cid": "h_0162a4b5d440"},
-    "thm_multi_agent_repr": {"name_zh": "同源有损表征多代理合取不可分性", "layer": "L2E", "cat": "T", "seed_key": "", "params": ("I", "f", "P"), "param_types": ("集合", "映射", "映射"), "expected_cid": "h_a5d8c1eaefb0"},
-    "thm_duhem_quine": {"name_zh": "复合假设观测失配归因非唯一性", "layer": "L2E", "cat": "T", "seed_key": "", "params": ("B", "U", "S", "p", "c", "o"), "param_types": ("集合", "命题", "命题", "映射", "映射", "元素"), "expected_cid": "h_d8b96f79dbbd"},
-    "thm_full_lifecycle_cost": {
-        "name_zh": "全周期总计算成本比较条件",
-        "layer": "L2E",
-        "cat": "T",
-        "seed_key": "",
-        "params": ("T", "q1", "q2", "co", "cd", "cn", "cb"),
-        "param_types": ("集合", "命题", "命题", "有序值域", "有序值域", "有序值域", "有序值域"),
-        "expected_cid": "h_f7aeace8c355",
-    },
-}
-
-PD_LEAN_BINDINGS = frozenset(k for k, v in LEAN_BINDING_SPECS.items() if v["cat"] in ("P", "D"))
-HYP_LEAN_BINDINGS = frozenset(k for k, v in LEAN_BINDING_SPECS.items() if v["cat"] == "H")
-THM_LEAN_BINDINGS = frozenset(k for k, v in LEAN_BINDING_SPECS.items() if v["cat"] == "T")
-
-# CoreSignatures.lean 中公开定理的层级登记表（防止低层案例越级绑定高层定理）
+# CoreSignatures.lean 中全部公开定理的层级登记表（98 条，防止低层案例越级绑定高层定理）
 CORE_THEOREM_LAYERS: dict[str, str] = {
+    # L0
     "CaeAxioms.Core.semantic_trichotomy_exhaustive": "L0",
     "CaeAxioms.Core.semantic_trichotomy_disjoint": "L0",
     "CaeAxioms.Core.open_variable_undetermined_witness": "L0",
     "CaeAxioms.Core.forall_domain_antitone": "L0",
     "CaeAxioms.Core.forall_domain_overreach_counterexample": "L0",
     "CaeAxioms.Core.empty_domain_forall_not_entails_exists": "L0",
+    "CaeAxioms.Core.exists_forall_implies_forall_exists": "L0",
+    "CaeAxioms.Core.forall_exists_not_implies_exists_forall_witness": "L0",
+    "CaeAxioms.Core.conjunction_contrapositive": "L0",
     "CaeAxioms.Core.subordinate_conjunction_refutation_scope": "L0",
     "CaeAxioms.Core.subordinate_realization_failure_preserves_upper": "L0",
     "CaeAxioms.Core.subordinate_failure_not_refutes_upper_witness": "L0",
+    "CaeAxioms.Core.factorsThrough_indexed_forall": "L0",
+    "CaeAxioms.Core.manyToOneChannel_nonempty": "L0",
+    "CaeAxioms.Core.many_to_one_indistinguishable": "L0",
+    "CaeAxioms.Core.objectiveRoleSpec_nonempty": "L0",
+    "CaeAxioms.Core.objective_role_exhaustive_and_independent_exclusive": "L0",
+    "CaeAxioms.Core.carrierErratumSpec_nonempty": "L0",
+    "CaeAxioms.Core.carrier_erratum_not_refutes_target": "L0",
+    # L1
     "CaeAxioms.Core.orderedValueDomain_nonempty": "L1",
     "CaeAxioms.Core.additiveCancelGroup_nonempty": "L1",
+    "CaeAxioms.Core.antisymmetric_pair_sum_cancels": "L1",
+    "CaeAxioms.Core.antisym_contact_exchange_cancels": "L1",
+    "CaeAxioms.Core.integralDomain_nonempty": "L1",
+    "CaeAxioms.Core.integral_domain_mul_nonzero": "L1",
+    "CaeAxioms.Core.sumList_nonneg": "L1",
+    "CaeAxioms.Core.nonneg_sum_dominates_parts": "L1",
+    "CaeAxioms.Core.nonneg_list_sum_dominates_member": "L1",
+    "CaeAxioms.Core.linearSubspaceSpec_nonempty": "L1",
+    "CaeAxioms.Core.idempotentLinearProj_nonempty": "L1",
+    "CaeAxioms.Core.idempotent_proj_preserves_component": "L1",
+    "CaeAxioms.Core.idempotent_proj_fixes_image_with_kernel_perturbation": "L1",
+    "CaeAxioms.Core.subspaceResidualPairing_nonempty": "L1",
+    "CaeAxioms.Core.subspace_orthog_sum_zero": "L1",
+    "CaeAxioms.Core.constantModeConservationSpec_nonempty": "L1",
+    "CaeAxioms.Core.constant_mode_yields_conservation": "L1",
+    "CaeAxioms.Core.connectedConvexSpec_nonempty": "L1",
+    "CaeAxioms.Core.connected_convex_jensen_bound": "L1",
+    "CaeAxioms.Core.sampledPositivitySpec_nonempty": "L1",
+    "CaeAxioms.Core.sampled_positivity_with_oscillation_bound": "L1",
+    "CaeAxioms.Core.piecewiseJumpPairingSpec_nonempty": "L1",
+    "CaeAxioms.Core.piecewise_telescoping_jump_identity": "L1",
+    "CaeAxioms.Core.piecewise_pairing_equals_outer_when_zero_jump": "L1",
+    "CaeAxioms.Core.piecewise_pairing_equals_outer_iff_zero_jump": "L1",
     "CaeAxioms.Core.sublevel_step_intro": "L1",
     "CaeAxioms.Core.coerciveBridge_nonempty": "L1",
     "CaeAxioms.Core.coercive_sublevel_to_error_bound": "L1",
@@ -146,42 +151,67 @@ CORE_THEOREM_LAYERS: dict[str, str] = {
     "CaeAxioms.Core.inverseStability_nonempty": "L1",
     "CaeAxioms.Core.discrete_error_upper_bound": "L1",
     "CaeAxioms.Core.zero_residual_nonunique_counterexample": "L1",
+    "CaeAxioms.Core.uniformMeshConvergenceSpec_nonempty": "L1",
+    "CaeAxioms.Core.uniform_mesh_family_error_bound": "L1",
     "CaeAxioms.Core.pointwise_not_uniform_quantifier_order": "L1",
     "CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence": "L1",
-    "CaeAxioms.Core.idempotentLinearProj_nonempty": "L1",
-    "CaeAxioms.Core.idempotent_proj_preserves_component": "L1",
-    "CaeAxioms.Core.idempotent_proj_fixes_image_with_kernel_perturbation": "L1",
+    "CaeAxioms.Core.operatorCommutatorSpec_nonempty": "L1",
+    "CaeAxioms.Core.nonzero_commutator_breaks_operator_exchange": "L1",
+    "CaeAxioms.Core.postStepSplittingSpec_nonempty": "L1",
+    "CaeAxioms.Core.post_step_splitting_ejects_fixed_point": "L1",
+    "CaeAxioms.Core.post_step_commutator_breaks_step_invariance": "L1",
+    "CaeAxioms.Core.subspaceApproxLowerBoundSpec_nonempty": "L1",
+    "CaeAxioms.Core.subspace_approx_not_below_best_bound": "L1",
+    "CaeAxioms.Core.manifoldRetractionSpec_nonempty": "L1",
+    "CaeAxioms.Core.tangent_step_drifts_off_curved_manifold": "L1",
+    "CaeAxioms.Core.manifold_retraction_stays_on_manifold": "L1",
     "CaeAxioms.Core.curved_parabola_chord_off_manifold_counterexample": "L1",
-    "CaeAxioms.Core.antisymmetric_pair_sum_cancels": "L1",
-    "CaeAxioms.Core.antisym_contact_exchange_cancels": "L1",
+    "CaeAxioms.Core.approxNonAssocAddSpec_nonempty": "L1",
+    "CaeAxioms.Core.approx_add_nonzero_gap_breaks_assoc": "L1",
+    "CaeAxioms.Core.repeatAdd_nonneg": "L1",
+    # L2H
     "CaeAxioms.Core.positiveVolumeRegion_nonempty": "L2H",
     "CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero": "L2H",
-    "CaeAxioms.Core.galileanBoost_nonempty": "L2H",
-    "CaeAxioms.Core.galilean_boost_rel_velocity_invariant": "L2H",
+    "CaeAxioms.Core.partitionedAdditiveBalanceHyp_nonempty": "L2H",
     "CaeAxioms.Core.adjacent_control_volume_flux_cancels": "L2H",
-    "CaeAxioms.Core.measurableEosTransportHyp_nonempty": "L2H",
-    "CaeAxioms.Core.measurable_eos_determines_closure": "L2H",
-    "CaeAxioms.Core.phaseChangeJumpAssumptions_nonempty": "L2H",
-    "CaeAxioms.Core.phase_change_blocks_zero_pressure_jump": "L2H",
-    "CaeAxioms.Core.phase_change_jump_assumptions_nonzero": "L2H",
-    "CaeAxioms.Core.phase_change_pressure_jump_nonzero_witness": "L2H",
-    "CaeAxioms.Core.phase_change_pressure_jump_squared_flux_witness": "L2H",
-    "CaeAxioms.Core.manyToOneMap_nonempty": "L2E",
-    "CaeAxioms.Core.many_to_one_indistinguishable": "L2E",
-    "CaeAxioms.Core.multi_agent_same_repr_conjunction_still_factored": "L2E",
-    "CaeAxioms.Core.multi_agent_same_repr_still_indistinguishable": "L2E",
-    "CaeAxioms.Core.holisticTestBundle_nonempty": "L2E",
-    "CaeAxioms.Core.duhem_quine_conjunction_refutation_only": "L2E",
-    "CaeAxioms.Core.duhem_quine_mismatch_not_unique_to_hyp": "L2E",
-    "CaeAxioms.Core.full_lifecycle_discovery_cost_comparison": "L2E",
-    "CaeAxioms.Core.online_only_speedup_not_full_lifecycle_advantage": "L2E",
+    "CaeAxioms.Core.galileanParallelAxisHyp_nonempty": "L2H",
+    "CaeAxioms.Core.galilean_scaled_internal_energy_invariant": "L2H",
+    "CaeAxioms.Core.movingSurfaceJumpHyp_nonempty": "L2H",
+    "CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump": "L2H",
+    "CaeAxioms.Core.incompressibleFlowHyp_nonempty": "L2H",
+    "CaeAxioms.Core.incompressible_flow_region_sum_zero": "L2H",
+    "CaeAxioms.Core.measurableEosClosureHyp_nonempty": "L2H",
+    "CaeAxioms.Core.measurable_eos_factors_through_obs_state": "L2H",
+    "CaeAxioms.Core.semidefiniteTransportHyp_nonempty": "L2H",
+    "CaeAxioms.Core.semidefinite_transport_integrated_nonneg": "L2H",
+    "CaeAxioms.Core.convexEntropyDissipationHyp_nonempty": "L2H",
+    "CaeAxioms.Core.convex_entropy_step_dissipates": "L2H",
+    "CaeAxioms.Core.positiveMeasureRevHyp_nonempty": "L2H",
+    "CaeAxioms.Core.positive_rev_excludes_subscale_volume": "L2H",
+    # L2E
+    "CaeAxioms.Core.same_repr_multi_checker_nonseparable": "L2E",
+    "CaeAxioms.Core.holisticAblationBundle_nonempty": "L2E",
+    "CaeAxioms.Core.holistic_mismatch_negates_conjunction": "L2E",
+    "CaeAxioms.Core.single_factor_ablation_isolates_fault": "L2E",
+    "CaeAxioms.Core.calibrationValidationSeparation_nonempty": "L2E",
+    "CaeAxioms.Core.validation_sample_not_in_calibration": "L2E",
+    "CaeAxioms.Core.symmetricBaselineSpec_nonempty": "L2E",
+    "CaeAxioms.Core.symmetric_baseline_preserves_qualification": "L2E",
+    "CaeAxioms.Core.amortizedLifecycleCostSpec_nonempty": "L2E",
+    "CaeAxioms.Core.amortized_lifecycle_cost_bounds": "L2E",
+    "CaeAxioms.Core.amortized_n_query_cost_bounds": "L2E",
 }
 
 _CONCRETE_BINDING_TOKEN_RE = re.compile(r"(?:^|_)(?:int|nat|bool|concrete)(?:$|_)", re.I)
 
 # 上游公共层反下位课题污染规则（区分 URI 与本机盘符，覆盖中文相邻标识与扩展源码后缀）
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060]")
-_WHITELISTED_PUBLIC_FILES = frozenset({"CoreSignatures.lean", "GeneratedLexicon.lean", "KernelAudit.lean"})
+_WHITELISTED_PUBLIC_FILES = frozenset({
+    "CoreSignatures.lean",
+    "GeneratedLexicon.lean",
+    "CaseWitnesses.lean",
+    "KernelAudit.lean",
+})
 _HTTP_URI_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&*+=%]+", re.I)
 _CODE_FILE_EXTS = (
     r"py|c|cc|cpp|h|hpp|f90|f|jl|m|rs|go|js|jsx|ts|tsx|vue|kt|swift|rb|php|lua|sql|cu|cuh|hip|"
@@ -304,6 +334,7 @@ _ANCHOR_BANNED_TERMS: tuple[str, ...] = (
     "\u552f\u4e00\u771f\u6e90", "\u5355\u6e90\u771f\u6e90", "\u7248\u672c\u771f\u6e90",
     "\u5bf9\u7b49\u5de5\u5175", "\u6307\u5b9a\u5f02\u7aef", "\u5f02\u7aef\u534f\u4f5c",
     "\u8584\u5165\u53e3", "\u951a\u5b9a", "\u9ed1\u6d1e", "\u5de1\u68c0", "\u5957\u5a03",
+    "\u5192\u5145", "\u6293\u624b", "\u62cd\u677f", "\u53f0\u8d26", "\u9500\u8d26",
 )
 
 
@@ -357,8 +388,50 @@ def _is_concrete_carrier_binding(binding: str) -> bool:
     return bool(binding and _CONCRETE_BINDING_TOKEN_RE.search(binding))
 
 
+def _normalize_lean_sig(raw: Any) -> dict[str, Any]:
+    """将概念的声明式 Lean 签名规范化为确定性字典，供结构摘要哈希与单源导出共享。"""
+    if not isinstance(raw, dict):
+        return {}
+    kind = str(raw.get("kind") or "").strip()
+    binders_raw = raw.get("binders")
+    binders: list[dict[str, str]] = []
+    if isinstance(binders_raw, list):
+        for b in binders_raw:
+            if isinstance(b, dict):
+                binders.append({
+                    "name": str(b.get("name") or "").strip(),
+                    "type": str(b.get("type") or "").strip(),
+                })
+    core_refs_raw = raw.get("core_refs")
+    core_refs = sorted(
+        {str(r).strip() for r in (core_refs_raw if isinstance(core_refs_raw, list) else []) if str(r).strip()}
+    )
+    out: dict[str, Any] = {
+        "kind": kind,
+        "binders": binders,
+        "core_refs": core_refs,
+    }
+    if kind in ("abbrev", "theorem"):
+        out["result_type"] = str(raw.get("result_type") or "").strip()
+        out["body"] = str(raw.get("body") or "").strip()
+    elif kind == "structure":
+        fields_raw = raw.get("fields")
+        fields: list[dict[str, str]] = []
+        if isinstance(fields_raw, list):
+            for f in fields_raw:
+                if isinstance(f, dict):
+                    fields.append({
+                        "name": str(f.get("name") or "").strip(),
+                        "type": str(f.get("type") or "").strip(),
+                    })
+        out["fields"] = fields
+        out["nonempty_type"] = str(raw.get("nonempty_type") or "").strip()
+        out["nonempty_body"] = str(raw.get("nonempty_body") or "").strip()
+    return out
+
+
 def compute_concept_cid(node: dict[str, Any]) -> str:
-    """按概念的规范化结构计算截断 SHA-256 摘要 h_<12hex>（不纳入自然语言词面字符串）。"""
+    """按概念的规范化结构与声明式 Lean 签名计算截断 SHA-256 摘要 h_<12hex>（不纳入自然语言词面字符串）。"""
     cat = str(node.get("cat") or "")
     raw_params = node.get("params")
     params_list = raw_params if isinstance(raw_params, list) else []
@@ -382,6 +455,7 @@ def compute_concept_cid(node: dict[str, Any]) -> str:
         "conditions": sorted(str(x) for x in conds_list),
         "unspecified": sorted(str(x) for x in unspec_list),
         "def_tokens": [str(x) for x in dtoks_list],
+        "lean_sig": _normalize_lean_sig(node.get("lean_sig")) if cat != "X" else {},
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "h_" + hashlib.sha256(raw).hexdigest()[:12]
@@ -755,75 +829,96 @@ def verify_lexicon(lexicon_dir: Path) -> dict[str, Any]:
             if gclass == "G5" and not params:
                 errors.append({"code": "G5_REQUIRES_EXPLICIT_PARAMS", "cid": cid, "name_zh": name_zh})
 
-        # 显式 Lean 绑定注册表核验（锁定层级、类别、种子键、参数签名与唯一性，禁止错误互换）
-        spec = LEAN_BINDING_SPECS.get(lean_binding)
-        if spec is None:
-            errors.append({"code": "UNKNOWN_LEAN_BINDING", "cid": cid, "name_zh": name_zh, "cat": cat, "lean_binding": lean_binding})
+        # 声明式 Lean 签名与唯一绑定核验（取代硬编码分支模板，零隐式参数，严格隔离具体载体）
+        if not lean_binding:
+            errors.append({"code": "MISSING_LEAN_BINDING", "cid": cid, "name_zh": name_zh, "cat": cat})
+        elif lean_binding in seen_lean_bindings:
+            errors.append({
+                "code": "DUPLICATE_LEAN_BINDING",
+                "cid": cid,
+                "duplicate_of": seen_lean_bindings[lean_binding],
+                "lean_binding": lean_binding,
+            })
         else:
-            if lean_binding in seen_lean_bindings:
-                errors.append({
-                    "code": "DUPLICATE_LEAN_BINDING",
-                    "cid": cid,
-                    "duplicate_of": seen_lean_bindings[lean_binding],
-                    "lean_binding": lean_binding,
-                })
-            else:
-                seen_lean_bindings[lean_binding] = cid
+            seen_lean_bindings[lean_binding] = cid
 
-            param_names = tuple(str(p.get("name") or "") for p in params if isinstance(p, dict))
-            actual_param_types = tuple(
-                str(by_cid.get(str(p.get("type_cid") or ""), {}).get("name_zh") or "").strip()
-                for p in params
-                if isinstance(p, dict)
-            )
-            node_struct_cid = compute_concept_cid(node)
-            if spec["name_zh"] != name_zh or spec["layer"] != layer or spec["cat"] != cat:
+        raw_sig = node.get("lean_sig")
+        expected_sig_kind = CATEGORY_LEAN_SIG_KIND.get(cat, "")
+        if not isinstance(raw_sig, dict):
+            errors.append({"code": "INVALID_LEAN_SIG", "cid": cid, "name_zh": name_zh, "detail": "缺少 lean_sig 声明对象"})
+        else:
+            sig_kind = str(raw_sig.get("kind") or "").strip()
+            if sig_kind not in VALID_LEAN_SIG_KINDS or sig_kind != expected_sig_kind:
                 errors.append({
-                    "code": "LEAN_BINDING_SPEC_MISMATCH",
+                    "code": "LEAN_SIG_KIND_MISMATCH",
                     "cid": cid,
                     "name_zh": name_zh,
-                    "lean_binding": lean_binding,
-                    "expected_name_zh": spec["name_zh"],
-                    "expected_layer": spec["layer"],
-                    "actual_layer": layer,
-                    "expected_cat": spec["cat"],
-                    "actual_cat": cat,
+                    "cat": cat,
+                    "expected": expected_sig_kind,
+                    "actual": sig_kind,
                 })
-            elif spec["seed_key"] and spec["seed_key"] != seed_key:
+            binders = raw_sig.get("binders")
+            if not isinstance(binders, list):
+                errors.append({"code": "INVALID_LEAN_SIG", "cid": cid, "field": "binders"})
+                binders = []
+            sig_text_parts: list[str] = []
+            for b in binders:
+                if not isinstance(b, dict):
+                    errors.append({"code": "INVALID_LEAN_SIG", "cid": cid, "field": "binders"})
+                    continue
+                bname = str(b.get("name") or "").strip()
+                btype = str(b.get("type") or "").strip()
+                if not bname or not btype or not _LEAN_IDENT_SIMPLE_RE.match(bname):
+                    errors.append({"code": "INVALID_LEAN_SIG_BINDER", "cid": cid, "binder": b})
+                if _LEAN_FORBIDDEN_IMPLICIT_RE.search(btype):
+                    errors.append({"code": "LEAN_SIG_IMPLICIT_BINDER", "cid": cid, "binder": bname, "type": btype})
+                sig_text_parts.append(btype)
+
+            core_refs = raw_sig.get("core_refs")
+            if not isinstance(core_refs, list) or not all(isinstance(r, str) and r.strip() for r in core_refs):
+                errors.append({"code": "INVALID_LEAN_SIG", "cid": cid, "field": "core_refs"})
+
+            if sig_kind in ("abbrev", "theorem"):
+                rtype = str(raw_sig.get("result_type") or "").strip()
+                body = str(raw_sig.get("body") or "").strip()
+                if not rtype or not body:
+                    errors.append({"code": "INVALID_LEAN_SIG", "cid": cid, "detail": "abbrev/theorem 缺少 result_type 或 body"})
+                if _LEAN_FORBIDDEN_IMPLICIT_RE.search(rtype) or _LEAN_FORBIDDEN_IMPLICIT_RE.search(body):
+                    errors.append({"code": "LEAN_SIG_IMPLICIT_BINDER", "cid": cid, "detail": "result_type 或 body 含隐式或类型类参数"})
+                sig_text_parts.extend([rtype, body])
+            elif sig_kind == "structure":
+                fields = raw_sig.get("fields")
+                ne_type = str(raw_sig.get("nonempty_type") or "").strip()
+                ne_body = str(raw_sig.get("nonempty_body") or "").strip()
+                if not isinstance(fields, list) or not fields or not ne_type or not ne_body:
+                    errors.append({"code": "INVALID_LEAN_SIG", "cid": cid, "detail": "structure 缺少 fields、nonempty_type 或 nonempty_body"})
+                else:
+                    if _LEAN_FORBIDDEN_IMPLICIT_RE.search(ne_type) or _LEAN_FORBIDDEN_IMPLICIT_RE.search(ne_body):
+                        errors.append({"code": "LEAN_SIG_IMPLICIT_BINDER", "cid": cid, "detail": "nonempty_type 或 nonempty_body 含隐式或类型类参数"})
+                    for f in fields:
+                        if not isinstance(f, dict) or not str(f.get("name") or "").strip() or not str(f.get("type") or "").strip():
+                            errors.append({"code": "INVALID_LEAN_SIG", "cid": cid, "field": "fields"})
+                            continue
+                        ftype = str(f.get("type") or "").strip()
+                        if _LEAN_FORBIDDEN_IMPLICIT_RE.search(ftype):
+                            errors.append({"code": "LEAN_SIG_IMPLICIT_BINDER", "cid": cid, "field": f.get("name"), "type": ftype})
+                        sig_text_parts.append(ftype)
+
+            joined_sig = "\n".join(sig_text_parts)
+            if layer == "L0" and _LEAN_L0_CARRIER_RE.search(joined_sig):
                 errors.append({
-                    "code": "LEAN_BINDING_SPEC_MISMATCH",
+                    "code": "L0_CONCRETE_CARRIER_POLLUTION",
                     "cid": cid,
                     "name_zh": name_zh,
-                    "lean_binding": lean_binding,
-                    "expected_seed_key": spec["seed_key"],
-                    "actual_seed_key": seed_key,
+                    "detail": "L0 lean_sig 含 Int/Nat/Bool 具体载体",
                 })
-            elif param_names != spec["params"]:
+            elif not (seed_key == "L1.Int" and layer == "L1" and cat == "P") and _LEAN_INT_CARRIER_RE.search(joined_sig):
                 errors.append({
-                    "code": "LEAN_BINDING_PARAM_MISMATCH",
+                    "code": "CONCRETE_CARRIER_POLLUTION",
                     "cid": cid,
                     "name_zh": name_zh,
-                    "lean_binding": lean_binding,
-                    "expected_params": list(spec["params"]),
-                    "actual_params": list(param_names),
-                })
-            elif actual_param_types != spec["param_types"]:
-                errors.append({
-                    "code": "LEAN_BINDING_PARAM_TYPE_MISMATCH",
-                    "cid": cid,
-                    "name_zh": name_zh,
-                    "lean_binding": lean_binding,
-                    "expected_param_types": list(spec["param_types"]),
-                    "actual_param_types": list(actual_param_types),
-                })
-            if spec["expected_cid"] != node_struct_cid:
-                errors.append({
-                    "code": "LEAN_BINDING_STRUCTURE_MISMATCH",
-                    "cid": cid,
-                    "name_zh": name_zh,
-                    "lean_binding": lean_binding,
-                    "expected_cid": spec["expected_cid"],
-                    "actual_cid": node_struct_cid,
+                    "layer": layer,
+                    "detail": "非 L1.Int 概念的 lean_sig 主声明含 Int 具体载体",
                 })
 
         # L0 层严禁绑定任何具体算术/布尔载体或在定义句中引用“整数”
@@ -918,6 +1013,26 @@ def verify_lexicon(lexicon_dir: Path) -> dict[str, Any]:
                         if not is_allowed_dependency(grammar, layer, rank, str(dep.get("layer") or "").strip(), int(dep["rank"])):
                             errors.append({"code": "DEPENDENCY_ORDER_VIOLATION", "cid": cid, "dep_cid": tok, "field": "def_tokens"})
 
+            # 强制核验全部声明参数与约束变元在受控定义词元中真实受绑（杜绝悬空参数与脱节约束变元）
+            for p_idx, p_obj in enumerate(params):
+                if f"param:{p_idx}" not in def_tokens:
+                    errors.append({
+                        "code": "UNUSED_CONCEPT_PARAM",
+                        "cid": cid,
+                        "name_zh": name_zh,
+                        "param": p_obj.get("name", "") if isinstance(p_obj, dict) else str(p_idx),
+                    })
+            bvars = node.get("bound_vars") if isinstance(node.get("bound_vars"), list) else []
+            for v_idx, v_name in enumerate(bvars):
+                if def_tokens.count(f"var:{v_idx}") < 2:
+                    errors.append({
+                        "code": "DANGLING_BOUND_VAR",
+                        "cid": cid,
+                        "name_zh": name_zh,
+                        "bound_var": str(v_name),
+                        "occurrences": def_tokens.count(f"var:{v_idx}"),
+                    })
+
     # 表面词索引与一词多义消歧核验
     surface_index: dict[str, list[str]] = {}
     rejected_surface_index: dict[str, str] = {}
@@ -1011,20 +1126,39 @@ def verify_lexicon(lexicon_dir: Path) -> dict[str, Any]:
                     "concrete_deps": int_refs,
                 })
 
-        # 校验带假设角色要求的绑定
-        lb = str(node.get("lean_binding") or "").strip()
-        spec = LEAN_BINDING_SPECS.get(lb)
-        if spec and "required_hyp_bindings" in spec:
-            hyp_bindings = {str(by_cid[h].get("lean_binding") or "").strip() for h in hyps}
-            if hyp_bindings != set(spec["required_hyp_bindings"]):
-                errors.append({
-                    "code": "THEOREM_HYPOTHESIS_ROLE_MISMATCH",
-                    "cid": cid,
-                    "name_zh": node.get("name_zh", ""),
-                    "lean_binding": lb,
-                    "expected_hyp_bindings": sorted(spec["required_hyp_bindings"]),
-                    "actual_hyp_bindings": sorted(hyp_bindings),
-                })
+        # 校验声明式 lean_sig 引用的 Hyp_<cid> 假设结构体与词表直接/传递假设闭包一致（杜绝伪依赖或隐蔽假设）
+        raw_sig = node.get("lean_sig")
+        if isinstance(raw_sig, dict) and node.get("cat") in ("T", "H"):
+            sig_blob = "\n".join([
+                *(str(b.get("type") or "") for b in (raw_sig.get("binders") or []) if isinstance(b, dict)),
+                *(str(f.get("type") or "") for f in (raw_sig.get("fields") or []) if isinstance(f, dict)),
+                str(raw_sig.get("result_type") or ""),
+                str(raw_sig.get("body") or ""),
+            ])
+            sig_hyps = set(_LEAN_HYP_REF_RE.findall(sig_blob))
+            if node.get("cat") == "T":
+                direct_h_conds = {
+                    str(c) for c in (node.get("conditions") or [])
+                    if by_cid.get(str(c), {}).get("cat") == "H"
+                }
+                if sig_hyps != direct_h_conds:
+                    errors.append({
+                        "code": "THEOREM_HYPOTHESIS_ROLE_MISMATCH",
+                        "cid": cid,
+                        "name_zh": node.get("name_zh", ""),
+                        "expected_hyp_cids": sorted(direct_h_conds),
+                        "actual_lean_sig_hyps": sorted(sig_hyps),
+                    })
+            elif node.get("cat") == "H":
+                upstream_hyps = {h for h in hyps if h != cid}
+                if not sig_hyps.issubset(upstream_hyps):
+                    errors.append({
+                        "code": "THEOREM_HYPOTHESIS_ROLE_MISMATCH",
+                        "cid": cid,
+                        "name_zh": node.get("name_zh", ""),
+                        "expected_upstream_hyps": sorted(upstream_hyps),
+                        "actual_lean_sig_hyps": sorted(sig_hyps),
+                    })
 
     return {
         "ok": len(errors) == 0,
@@ -1053,8 +1187,13 @@ def _safe_lean_comment(text: str, field: str) -> str:
     return text
 
 
+def _indent_lean_block(text: str, spaces: int = 2) -> list[str]:
+    prefix = " " * spaces
+    return [f"{prefix}{ln}" if ln.strip() else "" for ln in text.replace("\r\n", "\n").splitlines()]
+
+
 def render_generated_lean(lexicon_dir: Path) -> str:
-    """从 concepts.jsonl 单源确定性导出全显式多态参数的 GeneratedLexicon.lean（零静默退化、零自定义公理）。"""
+    """从 concepts.jsonl 声明式 lean_sig 单源确定性导出全显式多态参数的 GeneratedLexicon.lean（零硬编码分支、零自定义公理）。"""
     state = verify_lexicon(lexicon_dir)
     if not state["ok"]:
         raise ValueError(f"词表核验未通过，禁止导出 Lean: {state['errors'][:3]}")
@@ -1068,9 +1207,9 @@ def render_generated_lean(lexicon_dir: Path) -> str:
         "-- SPDX-License-Identifier: Apache-2.0",
         "/-",
         "  GeneratedLexicon.lean",
-        "  由 runtime/axioms/lexicon_engine.py 依据 lexicon/concepts.jsonl 自动生成，请勿手工修改。",
+        "  由 runtime/axioms/lexicon_engine.py 依据 lexicon/concepts.jsonl 声明式 lean_sig 自动生成，请勿手工修改。",
         "  所有公开声明均仅使用显式圆括号参数 (x : T)，不含隐式参数、类型类参数或自定义全局公理。",
-        "  L1 抽象空间区域不引用 L2H 正体积假设；除 L1.Int 与 Nonempty 见证外，全部上位概念均采用多态显式承载类型。",
+        "  L0 零具体算术载体；L1 抽象点集区域不引用 L2H 正体积假设；除 L1.Int 与 Nonempty 见证外，全部上位概念均采用多态显式承载类型。",
         "-/",
         "",
         "import CoreSignatures",
@@ -1087,363 +1226,293 @@ def render_generated_lean(lexicon_dir: Path) -> str:
         cat = _safe_lean_comment(str(node["cat"]), "cat")
         layer = _safe_lean_comment(str(node["layer"]), "layer")
         name_zh = _safe_lean_comment(str(node["name_zh"]), "name_zh")
-        lean_kind = str(node.get("lean_binding") or "").strip()
 
         if cat == "X":
             reason = _safe_lean_comment(str(node.get("rejection_reason") or ""), "rejection_reason")
             lines.append(f"-- [X 禁用含混词] {name_zh} ({cid}): {reason}")
             continue
 
-        if cat in ("P", "D"):
+        sig = node.get("lean_sig")
+        if not isinstance(sig, dict):
+            raise ValueError(f"概念缺少声明式 lean_sig: {cid} ({name_zh})")
+        sig_kind = str(sig.get("kind") or "").strip()
+        binders = sig.get("binders") or []
+        binder_parts = [f"({str(b['name']).strip()} : {str(b['type']).strip()})" for b in binders]
+        binder_clause = (" " + " ".join(binder_parts)) if binder_parts else ""
+
+        if cat in ("P", "D") and sig_kind == "abbrev":
+            rtype = str(sig.get("result_type") or "").strip()
+            body = str(sig.get("body") or "").strip()
             lines.append(f"/-- [{layer}/{cat}] {name_zh} ({cid}) -/")
-            if lean_kind == "poly_set":
-                lines.append(f"abbrev Concept_{ident} (α : Type) : Type := α → Prop")
-            elif lean_kind == "poly_elem":
-                lines.append(f"abbrev Concept_{ident} (α : Type) : Type := α")
-            elif lean_kind == "poly_prop":
-                lines.append(f"abbrev Concept_{ident} : Type := Prop")
-            elif lean_kind == "poly_mem":
-                lines.append(f"abbrev Concept_{ident} (α : Type) (x : α) (S : α → Prop) : Prop := S x")
-            elif lean_kind == "poly_eq":
-                lines.append(f"abbrev Concept_{ident} (α : Type) (a : α) (b : α) : Prop := a = b")
-            elif lean_kind == "poly_map":
-                lines.append(f"abbrev Concept_{ident} (α : Type) (β : Type) : Type := α → β")
-            elif lean_kind == "poly_entails":
-                lines.append(
-                    f"abbrev Concept_{ident} (M : Type) (T : M → Prop) (P : M → Prop) : Prop :="
-                )
-                lines.append("  CaeAxioms.Core.Entails M T P")
-            elif lean_kind == "poly_undetermined":
-                lines.append(
-                    f"abbrev Concept_{ident} (M : Type) (T : M → Prop) (P : M → Prop) : Prop :="
-                )
-                lines.append("  CaeAxioms.Core.SemanticallyUndetermined M T P")
-            elif lean_kind == "poly_ordered_domain":
-                lines.append(f"abbrev Concept_{ident} (V : Type) : Type := CaeAxioms.Core.OrderedValueDomain V")
-            elif lean_kind == "poly_zero":
-                lines.append(
-                    f"abbrev Concept_{ident} (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) : V := O.zero"
-                )
-            elif lean_kind == "concrete_int":
-                lines.append(f"abbrev Concept_{ident} : Type := Int")
-            elif lean_kind == "poly_le":
-                lines.append(
-                    f"abbrev Concept_{ident} (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (a : V) (b : V) : Prop :="
-                )
-                lines.append("  O.le a b")
-            elif lean_kind == "poly_region":
-                lines.append(
-                    f"abbrev Concept_{ident} (Pt : Type) : Type := CaeAxioms.Core.AbstractRegion Pt"
-                )
-            elif lean_kind == "poly_state":
-                lines.append(f"abbrev Concept_{ident} (α : Type) : Type := α")
-            elif lean_kind == "poly_metric":
-                lines.append(
-                    f"abbrev Concept_{ident} (α : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (d : α → α → V) : Prop :="
-                )
-                lines.append("  CaeAxioms.Core.IsMetric α V O d")
-            elif lean_kind == "poly_functional":
-                lines.append(f"abbrev Concept_{ident} (α : Type) (V : Type) : Type := α → V")
-            elif lean_kind == "sublevel_step":
-                lines.append(
-                    f"abbrev Concept_{ident} (α : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (dom : α → Prop) (phi : α → V) (u1 : α) (u0 : α) : Prop :="
-                )
-                lines.append("  CaeAxioms.Core.SublevelStep α V O dom phi u1 u0")
-            elif lean_kind == "inverse_stability":
-                lines.append(
-                    f"abbrev Concept_{ident} (α : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) : Type :="
-                )
-                lines.append("  CaeAxioms.Core.InverseStability α V O")
-            elif lean_kind == "residual_bound":
-                lines.append(
-                    f"abbrev Concept_{ident} (α : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (res : α → V) (u : α) (b : V) : Prop :="
-                )
-                lines.append("  O.le (res u) b")
-            elif lean_kind == "div_free":
-                lines.append(
-                    f"abbrev Concept_{ident} (X : Type) (Vel : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (inRegion : CaeAxioms.Core.AbstractRegion X) (divOp : (X → Vel) → X → V) (vel : X → Vel) : Prop :="
-                )
-                lines.append("  CaeAxioms.Core.DivergenceFreeOn X Vel V O inRegion divOp vel")
-            elif lean_kind == "disjoint_sets":
-                lines.append(
-                    f"abbrev Concept_{ident} (α : Type) (A : α → Prop) (B : α → Prop) : Prop := ∀ (x : α), A x → ¬ B x"
-                )
+            if "\n" not in body and len(binder_clause) + len(rtype) + len(body) <= 84:
+                lines.append(f"abbrev Concept_{ident}{binder_clause} : {rtype} := {body}")
             else:
-                raise ValueError(f"未登记的 P/D 类 lean_binding: {lean_kind!r} ({cid})")
+                lines.append(f"abbrev Concept_{ident}{binder_clause} : {rtype} :=")
+                lines.extend(_indent_lean_block(body, 2))
             lines.append("")
             continue
 
-        if cat == "H":
+        if cat == "H" and sig_kind == "structure":
             unspec_items = [_safe_lean_comment(str(x), "unspecified") for x in (node.get("unspecified") or [])]
             unspec = "、".join(unspec_items)
             lines.append(f"/-- [{layer}/H 可选建模假设] {name_zh} ({cid})；待定项：{unspec} -/")
-            if lean_kind == "hyp_additive_region":
-                lines.extend([
-                    f"structure Hyp_{ident}",
-                    "    (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V)",
-                    "    (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G) where",
-                    "  region : CaeAxioms.Core.PositiveVolumeRegion V O",
-                    "  qLeft : G",
-                    "  qRight : G",
-                    "  qTotal : G",
-                    "  additive : qTotal = A.add qLeft qRight",
-                    "",
-                    f"theorem hyp_{ident}_nonempty :",
-                    f"    Nonempty (Hyp_{ident} Int CaeAxioms.Core.intOrderedValueDomain Int CaeAxioms.Core.intAdditiveCancelGroup) :=",
-                    "  ⟨{",
-                    "    region := { vol := 2, vmin := 1, vmin_pos := by decide, vol_ge_vmin := by decide }",
-                    "    qLeft := 1",
-                    "    qRight := 2",
-                    "    qTotal := 3",
-                    "    additive := rfl",
-                    "  }⟩",
-                    "",
-                ])
-            elif lean_kind == "hyp_galilean":
-                lines.extend([
-                    f"structure Hyp_{ident}",
-                    "    (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V)",
-                    "    (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G) where",
-                    "  region : CaeAxioms.Core.PositiveVolumeRegion V O",
-                    "  boost : CaeAxioms.Core.GalileanBoost V O G A",
-                    "",
-                    f"theorem hyp_{ident}_nonempty :",
-                    f"    Nonempty (Hyp_{ident} Int CaeAxioms.Core.intOrderedValueDomain Int CaeAxioms.Core.intAdditiveCancelGroup) :=",
-                    "  ⟨{",
-                    "    region := { vol := 2, vmin := 1, vmin_pos := by decide, vol_ge_vmin := by decide }",
-                    "    boost := { mass := 1, mass_pos := by decide, shift := 0 }",
-                    "  }⟩",
-                    "",
-                ])
-            elif lean_kind == "hyp_incompressible":
-                lines.extend([
-                    f"structure Hyp_{ident}",
-                    "    (X : Type) (Vel : Type)",
-                    "    (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where",
-                    "  region : CaeAxioms.Core.PositiveVolumeRegion V O",
-                    "  inRegion : CaeAxioms.Core.AbstractRegion X",
-                    "  region_nonempty : ∃ (x : X), inRegion x",
-                    "  divOp : (X → Vel) → X → V",
-                    "  vel : X → Vel",
-                    "  div_free : CaeAxioms.Core.DivergenceFreeOn X Vel V O inRegion divOp vel",
-                    "",
-                    f"theorem hyp_{ident}_nonempty :",
-                    f"    Nonempty (Hyp_{ident} Int Int Int CaeAxioms.Core.intOrderedValueDomain) :=",
-                    "  ⟨{",
-                    "    region := { vol := 2, vmin := 1, vmin_pos := by decide, vol_ge_vmin := by decide }",
-                    "    inRegion := fun x => (0 : Int) < x",
-                    "    region_nonempty := ⟨1, by decide⟩",
-                    "    divOp := fun _ _ => 0",
-                    "    vel := fun x => x",
-                    "    div_free := fun _ _ => rfl",
-                    "  }⟩",
-                    "",
-                ])
-            elif lean_kind == "hyp_measurable_eos":
-                lines.extend([
-                    f"structure Hyp_{ident}",
-                    "    (X : Type) (Z : Type) (Y : Type)",
-                    "    (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where",
-                    "  region : CaeAxioms.Core.PositiveVolumeRegion V O",
-                    "  eosTransport : CaeAxioms.Core.MeasurableEosTransportHyp X Z Y V O",
-                    "",
-                    f"theorem hyp_{ident}_nonempty :",
-                    f"    Nonempty (Hyp_{ident} Int Int Int Int CaeAxioms.Core.intOrderedValueDomain) :=",
-                    "  match CaeAxioms.Core.measurableEosTransportHyp_nonempty with",
-                    "  | ⟨hEos⟩ =>",
-                    "    ⟨{",
-                    "      region := { vol := 2, vmin := 1, vmin_pos := by decide, vol_ge_vmin := by decide }",
-                    "      eosTransport := hEos",
-                    "    }⟩",
-                    "",
-                ])
-            elif lean_kind == "hyp_phase_jump_balance":
-                lines.extend([
-                    f"structure Hyp_{ident}",
-                    "    (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V)",
-                    "    (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G) where",
-                    "  region : CaeAxioms.Core.PositiveVolumeRegion V O",
-                    "  jump : CaeAxioms.Core.PhaseChangeJumpAssumptions G A",
-                    "",
-                    f"theorem hyp_{ident}_nonempty :",
-                    f"    Nonempty (Hyp_{ident} Int CaeAxioms.Core.intOrderedValueDomain Int CaeAxioms.Core.intAdditiveCancelGroup) :=",
-                    "  match CaeAxioms.Core.phaseChangeJumpAssumptions_nonempty with",
-                    "  | ⟨hJump⟩ =>",
-                    "    ⟨{",
-                    "      region := { vol := 2, vmin := 1, vmin_pos := by decide, vol_ge_vmin := by decide }",
-                    "      jump := hJump",
-                    "    }⟩",
-                    "",
-                ])
-            else:
-                raise ValueError(f"未登记的 H 类 lean_binding: {lean_kind!r} ({cid})")
+            lines.append(f"structure Hyp_{ident}{binder_clause} where")
+            for f in sig.get("fields") or []:
+                lines.append(f"  {str(f['name']).strip()} : {str(f['type']).strip()}")
+            lines.append("")
+            ne_type = str(sig.get("nonempty_type") or "").strip().replace("<self>", ident)
+            ne_body = str(sig.get("nonempty_body") or "").strip().replace("<self>", ident)
+            lines.append(f"theorem hyp_{ident}_nonempty :")
+            lines.append(f"    Nonempty ({ne_type}) :=")
+            lines.extend(_indent_lean_block(ne_body, 2))
+            lines.append("")
             continue
 
-        if cat == "T":
+        if cat == "T" and sig_kind == "theorem":
             hyps = closure[cid]["inherited_hypotheses"]
             hyp_desc = (
                 "、".join(_safe_lean_comment(by_cid[h]["name_zh"], "hyp_name") for h in hyps)
                 if hyps
                 else "无（纯逻辑或纯数学定理）"
             )
+            rtype = str(sig.get("result_type") or "").strip()
+            body = str(sig.get("body") or "").strip()
             lines.append(f"/-- [{layer}/T 定理] {name_zh} ({cid})；传递依赖假设：{hyp_desc} -/")
-            if lean_kind == "thm_forall_antitone":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (α : Type) (A : α → Prop) (B : α → Prop) (P : α → Prop)",
-                    "    (hSub : ∀ (x : α), A x → B x)",
-                    "    (hAllB : ∀ (x : α), B x → P x) :",
-                    "    ∀ (x : α), A x → P x :=",
-                    "  CaeAxioms.Core.forall_domain_antitone α A B P hSub hAllB",
-                    "",
-                ])
-            elif lean_kind == "thm_subordinate_conjunction":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (M : Type) (Upper : M → Prop) (Sub : M → Prop)",
-                    "    (hConjUnsat : CaeAxioms.Core.Unsat M (CaeAxioms.Core.WithProp M Upper Sub))",
-                    "    (m : M) (hUpper : Upper m) :",
-                    "    ¬ Sub m ∧ CaeAxioms.Core.Satisfiable M Upper :=",
-                    "  CaeAxioms.Core.subordinate_conjunction_refutation_scope M Upper Sub hConjUnsat m hUpper",
-                    "",
-                ])
-            elif lean_kind == "thm_error_bound":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (α : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V)",
-                    "    (S : CaeAxioms.Core.InverseStability α V O)",
-                    "    (u : α) (resBound : V)",
-                    "    (hDom : S.dom u)",
-                    "    (hRes : O.le (S.resNorm u) resBound) :",
-                    "    O.le (S.errNorm u) (S.gain resBound) :=",
-                    "  CaeAxioms.Core.discrete_error_upper_bound α V O S u resBound hDom hRes",
-                    "",
-                ])
-            elif lean_kind == "thm_coercive_bridge":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (α : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V)",
-                    "    (B : CaeAxioms.Core.CoerciveBridge α V O)",
-                    "    (u0 : α) (u1 : α)",
-                    "    (hStep : CaeAxioms.Core.SublevelStep α V O B.dom B.phi u1 u0) :",
-                    "    O.le (B.err u1) (B.gap (B.phi u0)) :=",
-                    "  CaeAxioms.Core.coercive_sublevel_to_error_bound α V O B u0 u1 hStep",
-                    "",
-                ])
-            elif lean_kind == "thm_idempotent_proj":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (S : Type) (V : Type) (P : CaeAxioms.Core.IdempotentLinearProj S V)",
-                    "    (u : V) (w : V) (hw : P.proj w = P.zero) :",
-                    "    P.proj (P.add (P.proj u) w) = P.proj u :=",
-                    "  CaeAxioms.Core.idempotent_proj_fixes_image_with_kernel_perturbation S V P u w hw",
-                    "",
-                ])
-            elif lean_kind == "thm_antisym_cancel":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G)",
-                    "    (a1 : G) (a2 : G) (f : G) :",
-                    "    A.add (A.add a1 f) (A.add a2 (A.neg f)) = A.add a1 a2 :=",
-                    "  CaeAxioms.Core.antisymmetric_pair_sum_cancels G A a1 a2 f",
-                    "",
-                ])
-            elif lean_kind == "thm_flux_cancel":
-                hyp_by_role = {str(by_cid[h].get("lean_binding") or "").strip(): h for h in hyps}
-                h_add = hyp_by_role["hyp_additive_region"]
-                h_gal = hyp_by_role["hyp_galilean"]
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V)",
-                    "    (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G)",
-                    f"    (hAdd : Hyp_{_lean_ident(h_add)} V O G A)",
-                    f"    (hGal : Hyp_{_lean_ident(h_gal)} V O G A)",
-                    "    (flux : G) :",
-                    "    hAdd.region.vol ≠ O.zero ∧",
-                    "    hGal.region.vol ≠ O.zero ∧",
-                    "    O.lt O.zero hGal.boost.mass ∧",
-                    "    A.add (A.add hAdd.qLeft flux) (A.add hAdd.qRight (A.neg flux)) = A.add hAdd.qLeft hAdd.qRight :=",
-                    "  CaeAxioms.Core.adjacent_control_volume_flux_cancels",
-                    "    V O G A hAdd.region hGal.region hGal.boost hAdd.qLeft hAdd.qRight flux",
-                    "",
-                ])
-            elif lean_kind == "thm_phase_jump":
-                hyp_by_role = {str(by_cid[h].get("lean_binding") or "").strip(): h for h in hyps}
-                h_add = hyp_by_role["hyp_additive_region"]
-                h_gal = hyp_by_role["hyp_galilean"]
-                h_jmp = hyp_by_role["hyp_phase_jump_balance"]
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V)",
-                    "    (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G)",
-                    f"    (hAdd : Hyp_{_lean_ident(h_add)} V O G A)",
-                    f"    (hGal : Hyp_{_lean_ident(h_gal)} V O G A)",
-                    f"    (hJump : Hyp_{_lean_ident(h_jmp)} V O G A) :",
-                    "    hAdd.region.vol ≠ O.zero ∧ O.lt O.zero hGal.boost.mass ∧ hJump.jump.dp ≠ A.zero :=",
-                    "  ⟨CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero V O hAdd.region,",
-                    "   ⟨hGal.boost.mass_pos,",
-                    "    CaeAxioms.Core.phase_change_jump_assumptions_nonzero G A hJump.jump⟩⟩",
-                    "",
-                ])
-            elif lean_kind == "thm_many_to_one":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (X : Type) (R : Type)",
-                    "    (M : CaeAxioms.Core.ManyToOneMap X R)",
-                    "    (pred : X → Prop)",
-                    "    (hFac : CaeAxioms.Core.FactorsThrough X R M.proj pred)",
-                    "    (xPos : X) (xNeg : X)",
-                    "    (hEq : M.proj xPos = M.proj xNeg)",
-                    "    (hPos : M.target xPos)",
-                    "    (hNeg : ¬ M.target xNeg) :",
-                    "    ¬ (∀ (x : X), pred x ↔ M.target x) :=",
-                    "  CaeAxioms.Core.many_to_one_indistinguishable X R M pred hFac xPos xNeg hEq hPos hNeg",
-                    "",
-                ])
-            elif lean_kind == "thm_multi_agent_repr":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (Idx : Type) (X : Type) (R : Type)",
-                    "    (proj : X → R) (preds : Idx → X → Prop)",
-                    "    (hEach : ∀ (i : Idx), CaeAxioms.Core.FactorsThrough X R proj (preds i)) :",
-                    "    CaeAxioms.Core.FactorsThrough X R proj (fun x => ∀ (i : Idx), preds i x) :=",
-                    "  CaeAxioms.Core.multi_agent_same_repr_conjunction_still_factored Idx X R proj preds hEach",
-                    "",
-                ])
-            elif lean_kind == "thm_duhem_quine":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (U : Type) (A : Type) (Obs : Type)",
-                    "    (B : CaeAxioms.Core.HolisticTestBundle U A Obs)",
-                    "    (u : U) (a : A)",
-                    "    (hMismatch : ¬ B.compatible (B.predict u a) B.observed) :",
-                    "    ¬ (B.hypValid u ∧ B.auxValid a) :=",
-                    "  CaeAxioms.Core.duhem_quine_conjunction_refutation_only U A Obs B u a hMismatch",
-                    "",
-                ])
-            elif lean_kind == "thm_full_lifecycle_cost":
-                lines.extend([
-                    f"theorem thm_{ident}",
-                    "    (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (Task : Type)",
-                    "    (qualNew : Task → Prop) (qualBase : Task → Prop)",
-                    "    (offline : V) (discovery : V) (online : V) (baseTotal : V)",
-                    "    (hAdv : CaeAxioms.Core.FullLifecycleAdvantage V O Task qualNew qualBase offline discovery online baseTotal) :",
-                    "    (∃ (t0 : Task), qualNew t0) ∧",
-                    "    (∀ (t : Task), qualBase t → qualNew t) ∧",
-                    "    O.le online baseTotal ∧",
-                    "    O.le (O.add offline discovery) baseTotal ∧",
-                    "    O.le offline baseTotal ∧",
-                    "    O.le discovery baseTotal :=",
-                    "  CaeAxioms.Core.full_lifecycle_discovery_cost_comparison",
-                    "    V O Task qualNew qualBase offline discovery online baseTotal hAdv",
-                    "",
-                ])
-            else:
-                raise ValueError(f"未登记的 T 类 lean_binding: {lean_kind!r} ({cid})")
+            lines.append(f"theorem thm_{ident}{binder_clause} :")
+            lines.extend(_indent_lean_block(rtype + " :=", 4))
+            lines.extend(_indent_lean_block(body, 2))
+            lines.append("")
+            continue
+
+        raise ValueError(f"声明式 lean_sig 类别不匹配: cat={cat!r}, kind={sig_kind!r} ({cid})")
 
     lines.append("end CaeAxioms.Generated")
     lines.append("")
     return "\n".join(lines)
+
+
+def _core_top_symbol(const_name: str) -> str | None:
+    """将 CaeAxioms.Core.<Top>[.<proj>] 归一为顶层核心声明名 CaeAxioms.Core.<Top>。"""
+    prefix = "CaeAxioms.Core."
+    if not const_name.startswith(prefix):
+        return None
+    tail = const_name[len(prefix):]
+    top = tail.split(".", 1)[0]
+    return f"{prefix}{top}" if top else None
+
+
+def verify_lean_dependency_alignment(
+    lexicon_dir: Path,
+    kernel_report: dict[str, Any],
+    lean_dir: Path | None = None,
+) -> dict[str, Any]:
+    """将词表 concepts.jsonl 声明的 core_refs 与假设条件，与 KernelAudit.lean 输出的内核级 decl_used_constants 双向核对，并校验 CoreSignatures 层级单向偏序。"""
+    state = verify_lexicon(lexicon_dir)
+    if not state["ok"]:
+        return {"ok": False, "errors": [{"code": "LEXICON_INVALID", "errors": state["errors"]}]}
+
+    gen_mod: dict[str, Any] | None = None
+    core_mod: dict[str, Any] | None = None
+    if isinstance(kernel_report, dict):
+        if kernel_report.get("module") == "GeneratedLexicon":
+            gen_mod = kernel_report
+        else:
+            for mod in kernel_report.get("modules") or []:
+                if not isinstance(mod, dict):
+                    continue
+                if mod.get("module") == "GeneratedLexicon":
+                    gen_mod = mod
+                elif mod.get("module") == "CoreSignatures":
+                    core_mod = mod
+    if gen_mod is None or not isinstance(gen_mod.get("decl_used_constants"), dict):
+        return {
+            "ok": False,
+            "errors": [{"code": "MISSING_GENERATED_DECL_USED_CONSTANTS"}],
+        }
+
+    grammar = state["grammar"]
+    order_map: dict[str, int] = grammar.get("layers_order") or {}
+    eff_lean_dir = lean_dir
+    if eff_lean_dir is None:
+        candidate_lean = lexicon_dir.resolve().parent / "lean"
+        if (candidate_lean / "CoreSignatures.lean").is_file():
+            eff_lean_dir = candidate_lean
+
+    core_decl_layers: dict[str, str] = {}
+    if eff_lean_dir is not None and (eff_lean_dir / "CoreSignatures.lean").is_file():
+        all_decl_layers = extract_lean_public_decl_layers(eff_lean_dir)
+        core_decl_layers = {
+            k: v for k, v in all_decl_layers.items()
+            if k.startswith("CaeAxioms.Core.") and v
+        }
+
+    decl_used: dict[str, list[str]] = gen_mod["decl_used_constants"]
+    by_cid: dict[str, dict[str, Any]] = state["by_cid"]
+    closure: dict[str, dict[str, list[str]]] = state["closure"]
+    errors: list[dict[str, Any]] = []
+    checked = 0
+
+    # 1. 核验 CoreSignatures.lean 内核声明间的单向层级偏序与 L2H/L2E 分支隔离
+    if core_mod is not None and isinstance(core_mod.get("decl_used_constants"), dict) and core_decl_layers:
+        core_used_map: dict[str, list[str]] = core_mod["decl_used_constants"]
+        for cdecl, cused in core_used_map.items():
+            d_top = _core_top_symbol(str(cdecl))
+            if not d_top or d_top not in core_decl_layers:
+                continue
+            d_layer = core_decl_layers[d_top]
+            if d_layer not in order_map:
+                continue
+            for u in cused or []:
+                u_top = _core_top_symbol(str(u))
+                if not u_top or u_top == d_top or u_top not in core_decl_layers:
+                    continue
+                u_layer = core_decl_layers[u_top]
+                if u_layer not in order_map:
+                    continue
+                if int(order_map[u_layer]) > int(order_map[d_layer]) or _is_disjoint_branch(grammar, d_layer, u_layer):
+                    errors.append({
+                        "code": "CORE_LAYER_DEPENDENCY_VIOLATION",
+                        "decl": cdecl,
+                        "decl_layer": d_layer,
+                        "used_core": u_top,
+                        "used_layer": u_layer,
+                    })
+
+    # 2. 核验 GeneratedLexicon 与词表 concepts.jsonl 的双向 core_refs 与假设依赖对齐
+    for node in state["nodes"]:
+        cat = str(node.get("cat") or "")
+        if cat == "X":
+            continue
+        cid = str(node["cid"])
+        node_layer = str(node.get("layer") or "").strip()
+        ident = _lean_ident(cid)
+        if cat in ("P", "D"):
+            decl_name = f"CaeAxioms.Generated.Concept_{ident}"
+        elif cat == "H":
+            decl_name = f"CaeAxioms.Generated.Hyp_{ident}"
+        else:
+            decl_name = f"CaeAxioms.Generated.thm_{ident}"
+
+        if decl_name not in decl_used:
+            errors.append({"code": "DECL_MISSING_IN_KERNEL_REPORT", "cid": cid, "decl": decl_name})
+            continue
+        checked += 1
+        used_set = {str(u) for u in (decl_used.get(decl_name) or [])}
+        sig = node.get("lean_sig") or {}
+
+        # 正向校验：声明的每项 core_refs 均在内核表达式中实际使用
+        own_declared_tops: set[str] = set()
+        for ref in sig.get("core_refs") or []:
+            rstr = str(ref).strip()
+            if not rstr:
+                continue
+            rtop = _core_top_symbol(rstr)
+            if rtop:
+                own_declared_tops.add(rtop)
+            if rstr not in used_set and not any(u.startswith(rstr + ".") for u in used_set):
+                errors.append({
+                    "code": "KERNEL_CORE_REF_UNUSED",
+                    "cid": cid,
+                    "name_zh": node.get("name_zh", ""),
+                    "decl": decl_name,
+                    "declared_ref": rstr,
+                    "actual_used": sorted(used_set),
+                })
+
+        # 反向校验：内核实际使用的全部 CaeAxioms.Core.<Top> 须落入本概念或其上游闭包声明的 core_refs，且遵守单向层级偏序
+        upstream_cids = set(closure.get(cid, {}).get("upstream_cids") or [])
+        upstream_declared_tops: set[str] = set()
+        for up_cid in upstream_cids:
+            up_sig = (by_cid.get(up_cid) or {}).get("lean_sig") or {}
+            for uref in up_sig.get("core_refs") or []:
+                utop = _core_top_symbol(str(uref).strip())
+                if utop:
+                    upstream_declared_tops.add(utop)
+        allowed_core_tops = own_declared_tops | upstream_declared_tops
+        actual_core_tops = {t for u in used_set if (t := _core_top_symbol(u))}
+        undeclared_tops = sorted(actual_core_tops - allowed_core_tops)
+        if undeclared_tops:
+            errors.append({
+                "code": "KERNEL_UNDECLARED_CORE_REF",
+                "cid": cid,
+                "name_zh": node.get("name_zh", ""),
+                "decl": decl_name,
+                "undeclared_core_refs": undeclared_tops,
+                "allowed_core_refs": sorted(allowed_core_tops),
+            })
+
+        if core_decl_layers and node_layer in order_map:
+            for ctop in sorted(actual_core_tops):
+                clayer = core_decl_layers.get(ctop, "")
+                if clayer and clayer in order_map:
+                    if int(order_map[clayer]) > int(order_map[node_layer]) or _is_disjoint_branch(grammar, node_layer, clayer):
+                        errors.append({
+                            "code": "KERNEL_CORE_REF_LAYER_VIOLATION",
+                            "cid": cid,
+                            "name_zh": node.get("name_zh", ""),
+                            "decl": decl_name,
+                            "node_layer": node_layer,
+                            "core_ref": ctop,
+                            "core_layer": clayer,
+                        })
+
+        # 校验 GeneratedLexicon 内部跨声明引用不越出词表上游闭包，且 Hyp_<cid> 仅与声明一致
+        actual_hyps: set[str] = set()
+        for u in used_set:
+            m_gen = re.match(r"^CaeAxioms\.Generated\.(Concept|Hyp|thm)_(h_[0-9a-f]{12})(?:\.|$)", u)
+            if not m_gen:
+                continue
+            gkind, gcid = m_gen.group(1), m_gen.group(2)
+            if gcid == cid:
+                continue
+            if gcid not in upstream_cids:
+                errors.append({
+                    "code": "KERNEL_UNDECLARED_GENERATED_DEP",
+                    "cid": cid,
+                    "name_zh": node.get("name_zh", ""),
+                    "decl": decl_name,
+                    "undeclared_dep_cid": gcid,
+                    "used_const": u,
+                })
+            if gkind == "Hyp":
+                actual_hyps.add(gcid)
+
+        if cat == "T":
+            direct_h_conds = {
+                str(c) for c in (node.get("conditions") or [])
+                if by_cid.get(str(c), {}).get("cat") == "H"
+            }
+            if actual_hyps != direct_h_conds:
+                errors.append({
+                    "code": "KERNEL_HYPOTHESIS_DEPENDENCY_MISMATCH",
+                    "cid": cid,
+                    "name_zh": node.get("name_zh", ""),
+                    "decl": decl_name,
+                    "lexicon_hyp_cids": sorted(direct_h_conds),
+                    "kernel_hyp_cids": sorted(actual_hyps),
+                })
+        elif cat == "H":
+            upstream_hyps = {h for h in (closure.get(cid, {}).get("inherited_hypotheses") or []) if h != cid}
+            if not actual_hyps.issubset(upstream_hyps):
+                errors.append({
+                    "code": "KERNEL_HYPOTHESIS_DEPENDENCY_MISMATCH",
+                    "cid": cid,
+                    "name_zh": node.get("name_zh", ""),
+                    "decl": decl_name,
+                    "expected_upstream_hyps": sorted(upstream_hyps),
+                    "kernel_hyp_cids": sorted(actual_hyps),
+                })
+        elif actual_hyps:
+            errors.append({
+                "code": "KERNEL_HYPOTHESIS_DEPENDENCY_MISMATCH",
+                "cid": cid,
+                "name_zh": node.get("name_zh", ""),
+                "decl": decl_name,
+                "lexicon_hyp_cids": [],
+                "kernel_hyp_cids": sorted(actual_hyps),
+            })
+
+    return {"ok": len(errors) == 0, "checked_declarations": checked, "errors": errors}
 
 
 def _strip_lean_comments_and_strings(src: str) -> str:
@@ -1499,17 +1568,49 @@ def _strip_lean_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
-def extract_lean_public_theorems(lean_dir: Path) -> set[str]:
-    """从 CoreSignatures.lean（及可选 GeneratedLexicon.lean）提取全部公开定理的完整限定名。"""
-    theorems: set[str] = set()
-    for fname in ("CoreSignatures.lean", "GeneratedLexicon.lean"):
+_LEAN_ANY_DECL_RE = re.compile(
+    r"^\s*(?:(private|protected)\s+)?(?:noncomputable\s+)?(theorem|lemma|structure|inductive|def|abbrev)\s+([A-Za-z_][A-Za-z0-9_'.]*)(?=\s|[:(\[{]|$)"
+)
+
+
+def _extract_lean_decl_layers_with_re(lean_dir: Path, decl_re: re.Pattern[str]) -> dict[str, str]:
+    """从 CoreSignatures.lean、GeneratedLexicon.lean 与 CaseWitnesses.lean 提取匹配声明及其文档标注层级。"""
+    out: dict[str, str] = {}
+    for fname in ("CoreSignatures.lean", "GeneratedLexicon.lean", "CaseWitnesses.lean"):
         fpath = lean_dir / fname
         if not fpath.is_file():
             continue
-        cleaned = _strip_lean_comments_and_strings(core.read_bounded_bytes(fpath, 4 * 1024 * 1024).decode("utf-8-sig"))
+        raw_src = core.read_bounded_bytes(fpath, 4 * 1024 * 1024).decode("utf-8-sig").replace("\r\n", "\n")
+        raw_lines = raw_src.splitlines()
+        cleaned_lines = _strip_lean_comments_and_strings(raw_src).splitlines()
+
+        doc_layer_by_end_line: dict[int, str] = {}
+        i = 0
+        n = len(raw_lines)
+        while i < n:
+            ln = raw_lines[i]
+            if re.match(r"^\s*/--", ln):
+                buf = [ln]
+                end_idx = i
+                if "-/" not in ln[ln.find("/--") + 3:]:
+                    j = i + 1
+                    while j < n:
+                        buf.append(raw_lines[j])
+                        end_idx = j
+                        if "-/" in raw_lines[j]:
+                            break
+                        j += 1
+                joined = " ".join(buf)
+                m_ly = _LEAN_DOC_LAYER_RE.search(joined)
+                if m_ly:
+                    doc_layer_by_end_line[end_idx + 1] = m_ly.group(1)
+                i = end_idx + 1
+            else:
+                i += 1
+
         scope_stack: list[tuple[str, list[str]]] = []
         pending_vis = ""
-        for line in cleaned.splitlines():
+        for lineno, line in enumerate(cleaned_lines, start=1):
             stripped = line.strip()
             if not stripped:
                 continue
@@ -1536,7 +1637,7 @@ def extract_lean_public_theorems(lean_dir: Path) -> set[str]:
                 if scope_stack:
                     scope_stack.pop()
                 continue
-            m_decl = _LEAN_DECL_RE.match(line)
+            m_decl = decl_re.match(line)
             if m_decl:
                 vis = m_decl.group(1) or pending_vis
                 pending_vis = ""
@@ -1546,11 +1647,38 @@ def extract_lean_public_theorems(lean_dir: Path) -> set[str]:
                 prefix = ".".join(
                     p for kind, grp in scope_stack if kind == "namespace" for p in grp
                 )
-                theorems.add(f"{prefix}.{name}" if prefix else name)
+                qname = f"{prefix}.{name}" if prefix else name
+                doc_layer = ""
+                cur = lineno - 1
+                while cur >= 1:
+                    if cur in doc_layer_by_end_line:
+                        doc_layer = doc_layer_by_end_line[cur]
+                        break
+                    r_st = raw_lines[cur - 1].strip()
+                    if not r_st or r_st.startswith("@[") or r_st in ("private", "protected", "noncomputable"):
+                        cur -= 1
+                        continue
+                    break
+                out[qname] = doc_layer
             else:
                 if not stripped.startswith("@[") and stripped not in ("noncomputable", "unsafe", "partial"):
                     pending_vis = ""
-    return theorems
+    return out
+
+
+def extract_lean_theorem_layers(lean_dir: Path) -> dict[str, str]:
+    """从 CoreSignatures.lean、GeneratedLexicon.lean 与 CaseWitnesses.lean 提取公开定理及其标注层级。"""
+    return _extract_lean_decl_layers_with_re(lean_dir, _LEAN_DECL_RE)
+
+
+def extract_lean_public_decl_layers(lean_dir: Path) -> dict[str, str]:
+    """从 CoreSignatures.lean、GeneratedLexicon.lean 与 CaseWitnesses.lean 提取全部公开声明（定理、结构体、定义与缩写）及其标注层级。"""
+    return _extract_lean_decl_layers_with_re(lean_dir, _LEAN_ANY_DECL_RE)
+
+
+def extract_lean_public_theorems(lean_dir: Path) -> set[str]:
+    """从 CoreSignatures.lean、GeneratedLexicon.lean 与 CaseWitnesses.lean 提取全部公开定理的完整限定名。"""
+    return set(extract_lean_theorem_layers(lean_dir).keys())
 
 
 def _load_cases_raw(cases_path: Path) -> list[dict[str, Any]]:
@@ -1572,7 +1700,11 @@ def _normalize_claim_key(text: str) -> str:
     return _CLAIM_STRIP_PUNCT_RE.sub("", _normalize_scan_text(text))
 
 
-def _resolve_theorem_layer(thm: str, by_cid: dict[str, dict[str, Any]]) -> str | None:
+def _resolve_theorem_layer(
+    thm: str,
+    by_cid: dict[str, dict[str, Any]],
+    extracted_layers: dict[str, str] | None = None,
+) -> str | None:
     if thm in CORE_THEOREM_LAYERS:
         return CORE_THEOREM_LAYERS[thm]
     if thm.startswith("CaeAxioms.Generated."):
@@ -1582,7 +1714,67 @@ def _resolve_theorem_layer(thm: str, by_cid: dict[str, dict[str, Any]]) -> str |
             node = by_cid.get(m_thm.group(1))
             if node:
                 return str(node.get("layer") or "").strip()
+    if extracted_layers and thm in extracted_layers and extracted_layers[thm]:
+        return extracted_layers[thm]
     return None
+
+
+def compile_case_packs(packs_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按确定性层序与编号编译合并 cases/packs/<layer>/*.jsonl 全部机制分册。"""
+    layer_sort = {"L0": 0, "L1": 1, "L2H": 2, "L2E": 3}
+    errors: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    if not packs_dir.is_dir():
+        return [], [{"code": "MISSING_CASE_PACKS_DIR", "path": str(packs_dir)}]
+
+    pack_files = sorted(packs_dir.glob("*/*.jsonl"), key=lambda p: (layer_sort.get(p.parent.name, 99), p.name))
+    if not pack_files:
+        return [], [{"code": "EMPTY_CASE_PACKS_DIR", "path": str(packs_dir)}]
+
+    for pfile in pack_files:
+        dir_layer = pfile.parent.name
+        if dir_layer not in layer_sort:
+            errors.append({"code": "INVALID_PACK_LAYER_DIR", "path": str(pfile), "dir_layer": dir_layer})
+            continue
+        expected_pack = re.sub(r"^\d+_", "", pfile.stem)
+        if expected_pack not in VALID_MECHANISM_PACKS:
+            errors.append({"code": "UNKNOWN_PACK_FILENAME", "path": str(pfile), "pack": expected_pack})
+        try:
+            prows = _load_cases_raw(pfile)
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
+            errors.append({"code": "INVALID_PACK_JSONL", "path": str(pfile), "detail": str(exc)})
+            continue
+        for idx, row in enumerate(prows, start=1):
+            if str(row.get("layer") or "").strip() != dir_layer:
+                errors.append({
+                    "code": "PACK_LAYER_MISMATCH",
+                    "file": pfile.name,
+                    "line": idx,
+                    "case_id": row.get("case_id", ""),
+                    "expected_layer": dir_layer,
+                    "actual_layer": row.get("layer", ""),
+                })
+            if str(row.get("mechanism_pack") or "").strip() != expected_pack:
+                errors.append({
+                    "code": "PACK_NAME_MISMATCH",
+                    "file": pfile.name,
+                    "line": idx,
+                    "case_id": row.get("case_id", ""),
+                    "expected_pack": expected_pack,
+                    "actual_pack": row.get("mechanism_pack", ""),
+                })
+            rows.append(row)
+
+    rows.sort(key=lambda r: (layer_sort.get(str(r.get("layer") or ""), 99), str(r.get("case_id") or "")))
+    return rows, errors
+
+
+def render_compiled_cases_jsonl(packs_dir: Path) -> str:
+    """将 cases/packs/ 机制分册确定性编译为单一紧凑 LF JSONL 文本。"""
+    rows, errs = compile_case_packs(packs_dir)
+    if errs:
+        raise ValueError(f"机制案例分册编译失败: {errs[:3]}")
+    return "\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in rows) + "\n"
 
 
 def verify_cases(
@@ -1592,7 +1784,7 @@ def verify_cases(
     *,
     include_local: bool = True,
 ) -> dict[str, Any]:
-    """核验公理案例库结构、词表概念外键、Lean 公开定理层级与存在性、上下位防污染、两级去重与无环性。"""
+    """核验公理案例库（Schema v2 五元分类）、词表外键、Lean 三模块公开定理层级与存在性、脱敏防污染、两级去重与无环性。"""
     state = verify_lexicon(lexicon_dir)
     if not state["ok"]:
         return {
@@ -1602,6 +1794,8 @@ def verify_cases(
             "local_case_count": 0,
             "by_layer": {},
             "by_kind": {},
+            "by_pack": {},
+            "by_axis": {},
             "errors": [{"code": "LEXICON_INVALID", "errors": state["errors"]}],
             "warnings": [],
             "cases": [],
@@ -1615,6 +1809,8 @@ def verify_cases(
             "local_case_count": 0,
             "by_layer": {},
             "by_kind": {},
+            "by_pack": {},
+            "by_axis": {},
             "errors": [{"code": "MISSING_CASES_FILE", "path": str(cases_path)}],
             "warnings": [],
             "cases": [],
@@ -1630,6 +1826,8 @@ def verify_cases(
             "local_case_count": 0,
             "by_layer": {},
             "by_kind": {},
+            "by_pack": {},
+            "by_axis": {},
             "errors": [{"code": "INVALID_CASES_JSONL", "path": str(cases_path), "detail": str(exc)}],
             "warnings": [],
             "cases": [],
@@ -1643,6 +1841,8 @@ def verify_cases(
             "local_case_count": 0,
             "by_layer": {},
             "by_kind": {},
+            "by_pack": {},
+            "by_axis": {},
             "errors": [{"code": "EMPTY_CASES_BASELINE", "path": str(cases_path)}],
             "warnings": [],
             "cases": [],
@@ -1661,6 +1861,8 @@ def verify_cases(
                 "local_case_count": 0,
                 "by_layer": {},
                 "by_kind": {},
+                "by_pack": {},
+                "by_axis": {},
                 "errors": [{"code": "INVALID_LOCAL_CASES_JSONL", "path": str(local_path), "detail": str(exc)}],
                 "warnings": [],
                 "cases": [],
@@ -1681,6 +1883,7 @@ def verify_cases(
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
+    lean_theorem_layers: dict[str, str] | None = None
     lean_theorems_set: set[str] | None = None
     if lean_dir is not None:
         core_lean = lean_dir / "CoreSignatures.lean"
@@ -1688,7 +1891,23 @@ def verify_cases(
             errors.append({"code": "MISSING_CORE_SIGNATURES", "path": str(core_lean)})
         else:
             try:
-                lean_theorems_set = extract_lean_public_theorems(lean_dir)
+                lean_theorem_layers = extract_lean_theorem_layers(lean_dir)
+                lean_theorems_set = set(lean_theorem_layers.keys())
+                # 核验 CoreSignatures.lean 源码文档层级标注与 CORE_THEOREM_LAYERS 登记表严格一致（零遗漏、零矛盾）
+                extracted_core = {k: v for k, v in lean_theorem_layers.items() if k.startswith("CaeAxioms.Core.")}
+                for cthm, doc_ly in sorted(extracted_core.items()):
+                    if cthm not in CORE_THEOREM_LAYERS:
+                        errors.append({"code": "CORE_THEOREM_LAYER_UNREGISTERED", "theorem": cthm, "doc_layer": doc_ly})
+                    elif not doc_ly or doc_ly != CORE_THEOREM_LAYERS[cthm]:
+                        errors.append({
+                            "code": "CORE_THEOREM_LAYER_DOC_MISMATCH",
+                            "theorem": cthm,
+                            "registered_layer": CORE_THEOREM_LAYERS[cthm],
+                            "doc_layer": doc_ly,
+                        })
+                for reg_thm in sorted(CORE_THEOREM_LAYERS):
+                    if reg_thm not in extracted_core:
+                        errors.append({"code": "CORE_THEOREM_LAYER_STALE", "theorem": reg_thm})
             except (UnicodeDecodeError, OSError, ValueError) as exc:
                 errors.append({"code": "INVALID_LEAN_SOURCE", "path": str(lean_dir), "detail": str(exc)})
 
@@ -1697,12 +1916,20 @@ def verify_cases(
     source_by_case_id: dict[str, str] = {}
     by_layer: dict[str, int] = {}
     by_kind: dict[str, int] = {}
+    by_pack: dict[str, int] = {}
+    by_axis: dict[str, int] = {}
     seen_claim_sigs: dict[tuple[str, str, str], str] = {}
     seen_tuple_sigs: dict[tuple[str, str, tuple[str, ...], tuple[str, ...]], str] = {}
 
     for idx, (source_tag, row) in enumerate(tagged_cases):
-        if row.get("schema") != 1:
-            errors.append({"code": "INVALID_CASE_SCHEMA", "index": idx, "source": source_tag, "schema": row.get("schema")})
+        row_schema = row.get("schema")
+        if source_tag == "baseline":
+            if row_schema != 2:
+                errors.append({"code": "INVALID_CASE_SCHEMA", "index": idx, "source": source_tag, "schema": row_schema, "expected": 2})
+        else:
+            if row_schema not in (1, 2):
+                errors.append({"code": "INVALID_CASE_SCHEMA", "index": idx, "source": source_tag, "schema": row_schema})
+
         raw_cid = str(row.get("case_id") or "")
         raw_layer = str(row.get("layer") or "")
         raw_kind = str(row.get("kind") or "")
@@ -1737,8 +1964,22 @@ def verify_cases(
 
         if kind not in VALID_CASE_KINDS:
             errors.append({"code": "INVALID_CASE_KIND", "case_id": case_id, "kind": kind})
+        elif row_schema == 1 and kind not in ("positive", "counterexample", "fallacy"):
+            errors.append({"code": "INVALID_CASE_KIND_FOR_SCHEMA_V1", "case_id": case_id, "kind": kind})
         else:
             by_kind[kind] = by_kind.get(kind, 0) + 1
+
+        if row_schema == 2:
+            pack = str(row.get("mechanism_pack") or "").strip()
+            if pack not in VALID_MECHANISM_PACKS:
+                errors.append({"code": "INVALID_MECHANISM_PACK", "case_id": case_id, "mechanism_pack": pack})
+            else:
+                by_pack[pack] = by_pack.get(pack, 0) + 1
+            vstatus = str(row.get("verification_status") or "").strip()
+            if vstatus not in VALID_VERIFICATION_STATUSES:
+                errors.append({"code": "INVALID_VERIFICATION_STATUS", "case_id": case_id, "verification_status": vstatus})
+            elif source_tag == "baseline" and vstatus != "KERNEL_VERIFIED":
+                errors.append({"code": "BASELINE_REQUIRES_KERNEL_VERIFIED", "case_id": case_id, "verification_status": vstatus})
 
         for field in ("title", "claim", "provenance"):
             val = row.get(field)
@@ -1754,16 +1995,71 @@ def verify_cases(
 
         if not isinstance(repair, str):
             errors.append({"code": "INVALID_CASE_REPAIR", "case_id": case_id})
-        elif kind in ("counterexample", "fallacy") and not repair.strip():
+        elif kind in ("counterexample", "fallacy", "paradox", "carrier_erratum") and not repair.strip():
             errors.append({"code": "CASE_REQUIRES_REPAIR", "case_id": case_id, "kind": kind})
 
-        # 上游公共层防课题细节污染检查（L0/L1/L2H/L2E 禁止混入课题文件路径、提交哈希与实验批次号）
+        # Schema v2 五元分类专属结构化字段校验（严格互斥：非归属形态严禁携带其他形态专属字段）
+        paradox_texts: list[tuple[str, str]] = []
+        if row_schema == 2:
+            exclusive_fields: dict[str, tuple[str, ...]] = {
+                "counterexample": ("countermodel_scope",),
+                "fallacy": ("failure_locus",),
+                "paradox": ("paradox_anatomy",),
+                "carrier_erratum": ("erratum_kind", "target_truth_impact"),
+            }
+            for owner_kind, fnames in exclusive_fields.items():
+                if kind != owner_kind:
+                    for fname in fnames:
+                        if fname in row and row.get(fname) is not None:
+                            errors.append({
+                                "code": "FORBIDDEN_KIND_EXCLUSIVE_FIELD",
+                                "case_id": case_id,
+                                "kind": kind,
+                                "field": fname,
+                            })
+            if kind == "counterexample":
+                cm_scope = str(row.get("countermodel_scope") or "").strip()
+                if cm_scope not in VALID_COUNTERMODEL_SCOPES:
+                    errors.append({"code": "INVALID_COUNTERMODEL_SCOPE", "case_id": case_id, "countermodel_scope": cm_scope})
+            elif kind == "fallacy":
+                flocus = str(row.get("failure_locus") or "").strip()
+                if flocus not in VALID_FAILURE_LOCI:
+                    errors.append({"code": "INVALID_FAILURE_LOCUS", "case_id": case_id, "failure_locus": flocus})
+            elif kind == "paradox":
+                pa = row.get("paradox_anatomy")
+                if not isinstance(pa, dict):
+                    errors.append({"code": "MISSING_PARADOX_ANATOMY", "case_id": case_id})
+                else:
+                    for pkey in ("thesis_a", "thesis_b", "resolution_axis", "thesis_a_valid_under", "thesis_b_valid_under", "resolution"):
+                        pval = pa.get(pkey)
+                        if not isinstance(pval, str) or not pval.strip():
+                            errors.append({"code": "INVALID_PARADOX_FIELD", "case_id": case_id, "field": pkey})
+                        else:
+                            paradox_texts.append((f"paradox_anatomy.{pkey}", pval))
+                    raxis = str(pa.get("resolution_axis") or "").strip()
+                    if raxis not in VALID_RESOLUTION_AXES:
+                        errors.append({"code": "INVALID_RESOLUTION_AXIS", "case_id": case_id, "resolution_axis": raxis})
+                    else:
+                        by_axis[raxis] = by_axis.get(raxis, 0) + 1
+            elif kind == "carrier_erratum":
+                ekind = str(row.get("erratum_kind") or "").strip()
+                if ekind not in VALID_ERRATUM_KINDS:
+                    errors.append({"code": "INVALID_ERRATUM_KIND", "case_id": case_id, "erratum_kind": ekind})
+                if str(row.get("target_truth_impact") or "").strip() != "independent":
+                    errors.append({
+                        "code": "CARRIER_ERRATUM_MUST_BE_TRUTH_INDEPENDENT",
+                        "case_id": case_id,
+                        "target_truth_impact": row.get("target_truth_impact"),
+                    })
+
+        # 上游公共层防课题细节污染与语体禁用词检查
         if layer != "L3":
             pollute_fields: list[tuple[str, str]] = [
                 ("title", str(row.get("title") or "")),
                 ("claim", str(row.get("claim") or "")),
                 ("repair", str(row.get("repair") or "")),
                 ("provenance", str(row.get("provenance") or "")),
+                *paradox_texts,
             ]
             for mp in (missing_premises if isinstance(missing_premises, list) else []):
                 pollute_fields.append(("missing_premises", str(mp)))
@@ -1777,6 +2073,16 @@ def verify_cases(
                         "field": fname,
                         "signals": hits,
                     })
+                if source_tag == "baseline":
+                    clean_fval = _normalize_scan_text(fval)
+                    for bterm in _ANCHOR_BANNED_TERMS:
+                        if bterm in clean_fval:
+                            errors.append({
+                                "code": "CASE_BANNED_TERM",
+                                "case_id": case_id,
+                                "field": fname,
+                                "term": bterm,
+                            })
 
         if layer == "L0" and _L0_CONCRETE_CLAIM_RE.search(_normalize_scan_text(str(row.get("claim") or ""))):
             errors.append({"code": "L0_CONCRETE_CARRIER_POLLUTION", "case_id": case_id, "field": "claim"})
@@ -1823,7 +2129,7 @@ def verify_cases(
                 missing_in_lean = lean_theorems_set is not None and thm not in lean_theorems_set
                 if missing_in_lean:
                     errors.append({"code": "UNKNOWN_CASE_LEAN_THEOREM", "case_id": case_id, "theorem": thm})
-                thm_layer = _resolve_theorem_layer(thm, by_cid)
+                thm_layer = _resolve_theorem_layer(thm, by_cid, lean_theorem_layers)
                 if thm_layer is None:
                     if not missing_in_lean:
                         errors.append({"code": "UNREGISTERED_CASE_LEAN_THEOREM", "case_id": case_id, "theorem": thm})
@@ -1841,7 +2147,6 @@ def verify_cases(
         if not isinstance(deps, list) or not all(isinstance(d, str) and d.strip() for d in deps):
             errors.append({"code": "INVALID_CASE_DEPENDS", "case_id": case_id})
 
-        # 两级重复案例检查：同规范化 (layer, kind, claim) 判为错误；仅对不重复 ID 且不同规范命题的同 4 元组发告警
         is_dup_claim = False
         claim_norm = _normalize_claim_key(str(row.get("claim") or ""))
         if claim_norm:
@@ -1910,7 +2215,6 @@ def verify_cases(
             valid_deps.append(dep_id)
         adj[case_id] = valid_deps
 
-    # 显式栈三色深度优先搜索检测有向环（避免长无环链触发 RecursionError）
     color: dict[str, int] = {cid: 0 for cid in by_case_id}
     reported_cycles: set[tuple[str, ...]] = set()
     for start in sorted(by_case_id.keys()):
@@ -1948,9 +2252,297 @@ def verify_cases(
         "local_case_count": len(local_cases),
         "by_layer": by_layer,
         "by_kind": by_kind,
+        "by_pack": by_pack,
+        "by_axis": by_axis,
         "errors": errors,
         "warnings": warnings,
         "cases": cases,
+    }
+
+
+_REDACTION_DRIVE_URL_RE = re.compile(r"drive\.google\.com|docs\.google\.com", re.I)
+_REDACTION_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@(?!(?:example\.org|example\.com|localhost)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+_REDACTION_SECRET_RE = re.compile(
+    r"(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b|\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b)"
+)
+
+
+def verify_redaction(text: str, denylist_path: Path | None = None) -> list[dict[str, Any]]:
+    """对拟公开文本执行内置隐私与污染脱敏检查，并可加载仓外私有脱敏黑名单（JSON）。"""
+    hits: list[dict[str, Any]] = []
+    norm = _normalize_scan_text(text)
+    if _REDACTION_DRIVE_URL_RE.search(norm):
+        hits.append({"code": "REDACTION_DRIVE_URL"})
+    for m in _REDACTION_EMAIL_RE.finditer(norm):
+        hits.append({"code": "REDACTION_EMAIL", "match": m.group(0)})
+    if _REDACTION_SECRET_RE.search(norm):
+        hits.append({"code": "REDACTION_SECRET_TOKEN"})
+    norm_no_http = _HTTP_URI_RE.sub("", norm)
+    norm_no_pub = norm_no_http
+    for wf in _WHITELISTED_PUBLIC_FILES:
+        norm_no_pub = norm_no_pub.replace(wf, "")
+    if _UPSTREAM_ABS_PATH_RE.search(norm_no_http):
+        hits.append({"code": "REDACTION_ABSOLUTE_PATH"})
+    if _UPSTREAM_LINE_CITE_RE.search(norm_no_pub):
+        hits.append({"code": "REDACTION_CODE_LINE_CITATION"})
+    if _UPSTREAM_COMMIT_RE.search(norm_no_http):
+        hits.append({"code": "REDACTION_GIT_COMMIT"})
+    if _UPSTREAM_BATCH_ID_RE.search(norm_no_http):
+        hits.append({"code": "REDACTION_BATCH_ID"})
+
+    if denylist_path is not None:
+        if not denylist_path.is_file():
+            hits.append({"code": "REDACTION_DENYLIST_NOT_FOUND", "path": str(denylist_path)})
+        else:
+            try:
+                dl = json.loads(core.read_bounded_bytes(denylist_path, 512 * 1024).decode("utf-8-sig"))
+                if not isinstance(dl, dict):
+                    raise ValueError("脱敏黑名单根节点必须为 JSON 对象")
+                exact_terms = dl.get("exact_terms") if dl.get("exact_terms") is not None else []
+                icase_terms = dl.get("case_insensitive_terms") if dl.get("case_insensitive_terms") is not None else []
+                regex_pats = dl.get("regex_patterns") if dl.get("regex_patterns") is not None else []
+                if not (isinstance(exact_terms, list) and isinstance(icase_terms, list) and isinstance(regex_pats, list)):
+                    raise ValueError("脱敏黑名单字段 exact_terms/case_insensitive_terms/regex_patterns 必须为数组")
+                for term in exact_terms:
+                    t = str(term)
+                    if t and t in norm:
+                        hits.append({"code": "REDACTION_DENYLIST_EXACT", "term_len": len(t)})
+                low = norm.lower()
+                for term in icase_terms:
+                    t = str(term)
+                    if t and t.lower() in low:
+                        hits.append({"code": "REDACTION_DENYLIST_ICASE", "term_len": len(t)})
+                for pat in regex_pats:
+                    pstr = str(pat)
+                    if pstr and re.search(pstr, norm, re.I):
+                        hits.append({"code": "REDACTION_DENYLIST_REGEX", "pattern": pstr[:40]})
+            except (OSError, UnicodeDecodeError, ValueError, re.error) as exc:
+                hits.append({"code": "REDACTION_DENYLIST_INVALID", "path": str(denylist_path), "detail": str(exc)})
+    return hits
+
+
+_COLUMN_SCALAR_KEYS = frozenset({"article_id", "title", "verification_status"})
+_COLUMN_LIST_KEYS = frozenset({"mechanisms", "layers", "concept_cids", "case_ids", "lean_theorems"})
+_COLUMN_ALLOWED_KEYS = _COLUMN_SCALAR_KEYS | _COLUMN_LIST_KEYS
+_COLUMN_BODY_LEAN_RE = re.compile(r"\bCaeAxioms\.(?:Core|Generated|Witnesses)\.[A-Za-z_][A-Za-z0-9_']*")
+_COLUMN_BODY_CASE_RE = re.compile(r"\bCAE-(?:L0|L1|L2H|L2E|L3)-\d{4}\b")
+
+
+def _parse_column_frontmatter(raw_text: str) -> tuple[dict[str, Any], str, list[str]]:
+    """严格解析专栏 Markdown 头部 YAML 元数据（区分标量键与列表键，拒绝重复键、未知键与类型混写）。"""
+    norm = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}, norm, ["缺少 YAML 头部起始分隔线 ---"]
+    close_idx = -1
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            close_idx = i
+            break
+    if close_idx < 0:
+        return {}, norm, ["YAML 头部缺少结束分隔线 ---"]
+
+    meta: dict[str, Any] = {}
+    errs: list[str] = []
+    seen_keys: set[str] = set()
+    cur_list_key = ""
+    for i in range(1, close_idx):
+        raw_ln = lines[i]
+        st = raw_ln.strip()
+        if not st or st.startswith("#"):
+            continue
+        if st.startswith("- "):
+            if not cur_list_key:
+                errs.append(f"第 {i + 1} 行出现无归属列表项: {st[:60]}")
+                continue
+            val = st[2:].strip().strip('"').strip("'")
+            if not val:
+                errs.append(f"第 {i + 1} 行列表项为空")
+            else:
+                meta[cur_list_key].append(val)
+            continue
+        m_kv = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$", st)
+        if not m_kv:
+            errs.append(f"第 {i + 1} 行 YAML 元数据格式无效: {st[:60]}")
+            cur_list_key = ""
+            continue
+        k, v = m_kv.group(1), m_kv.group(2).strip()
+        if k not in _COLUMN_ALLOWED_KEYS:
+            errs.append(f"第 {i + 1} 行出现未登记专栏元数据键: {k}")
+            cur_list_key = ""
+            continue
+        if k in seen_keys:
+            errs.append(f"第 {i + 1} 行重复声明专栏元数据键: {k}")
+            cur_list_key = ""
+            continue
+        seen_keys.add(k)
+        if k in _COLUMN_SCALAR_KEYS:
+            cur_list_key = ""
+            if not v or v.startswith("[") or v.startswith("{"):
+                errs.append(f"第 {i + 1} 行标量键 {k} 必须给定非空标量值")
+                meta[k] = ""
+            else:
+                meta[k] = v.strip('"').strip("'")
+        else:
+            if not v:
+                meta[k] = []
+                cur_list_key = k
+            elif v.startswith("[") and v.endswith("]"):
+                inner = v[1:-1].strip()
+                meta[k] = [x.strip().strip('"').strip("'") for x in inner.split(",") if x.strip()] if inner else []
+                cur_list_key = ""
+            else:
+                errs.append(f"第 {i + 1} 行列表键 {k} 必须使用 YAML 数组或缩进连字符列表")
+                meta[k] = []
+                cur_list_key = ""
+    body = "\n".join(lines[close_idx + 1:])
+    return meta, body, errs
+
+
+def verify_column_articles(
+    column_dir: Path,
+    lexicon_dir: Path,
+    cases_path: Path,
+    lean_dir: Path,
+    *,
+    denylist_path: Path | None = None,
+) -> dict[str, Any]:
+    """核验公理机器专栏文稿的 YAML 外键绑定、正文引用一致性、层级覆盖、Lean 定理存在性、验证等级、书面语禁用词与双层脱敏合规性。"""
+    lex_state = verify_lexicon(lexicon_dir)
+    if not lex_state["ok"]:
+        return {"ok": False, "article_count": 0, "articles": [], "errors": [{"code": "LEXICON_INVALID"}]}
+    case_state = verify_cases(lexicon_dir, cases_path, lean_dir=lean_dir, include_local=False)
+    if not case_state["ok"]:
+        return {"ok": False, "article_count": 0, "articles": [], "errors": [{"code": "CASES_INVALID"}]}
+    if not column_dir.is_dir():
+        return {"ok": False, "article_count": 0, "articles": [], "errors": [{"code": "MISSING_COLUMN_DIR", "path": str(column_dir)}]}
+
+    md_files = sorted(column_dir.glob("*.md"))
+    if not md_files:
+        return {"ok": False, "article_count": 0, "articles": [], "errors": [{"code": "EMPTY_COLUMN_DIR", "path": str(column_dir)}]}
+
+    by_cid = lex_state["by_cid"]
+    by_case_id = {str(c.get("case_id") or ""): c for c in case_state["cases"]}
+    lean_thm_layers = extract_lean_theorem_layers(lean_dir)
+    lean_theorems = set(lean_thm_layers.keys())
+    lean_all_decls = set(extract_lean_public_decl_layers(lean_dir).keys())
+    errors: list[dict[str, Any]] = []
+    articles_out: list[dict[str, Any]] = []
+    seen_article_ids: set[str] = set()
+
+    for md in md_files:
+        raw_text = core.read_bounded_bytes(md, 2 * 1024 * 1024).decode("utf-8-sig")
+        meta, body, fm_errs = _parse_column_frontmatter(raw_text)
+        for fe in fm_errs:
+            errors.append({"code": "COLUMN_FRONTMATTER_ERROR", "file": md.name, "detail": fe})
+
+        aid = str(meta.get("article_id") or "").strip()
+        title = str(meta.get("title") or "").strip()
+        vstatus = str(meta.get("verification_status") or "").strip()
+        if not aid:
+            errors.append({"code": "COLUMN_MISSING_ARTICLE_ID", "file": md.name})
+        elif aid in seen_article_ids:
+            errors.append({"code": "COLUMN_DUPLICATE_ARTICLE_ID", "file": md.name, "article_id": aid})
+        else:
+            seen_article_ids.add(aid)
+        if not title:
+            errors.append({"code": "COLUMN_MISSING_TITLE", "file": md.name})
+        if vstatus != "KERNEL_VERIFIED":
+            errors.append({"code": "COLUMN_REQUIRES_KERNEL_VERIFIED", "file": md.name, "verification_status": vstatus})
+
+        mechanisms = meta.get("mechanisms") if isinstance(meta.get("mechanisms"), list) else []
+        layers = meta.get("layers") if isinstance(meta.get("layers"), list) else []
+        concept_cids = meta.get("concept_cids") if isinstance(meta.get("concept_cids"), list) else []
+        case_ids = meta.get("case_ids") if isinstance(meta.get("case_ids"), list) else []
+        lean_thms = meta.get("lean_theorems") if isinstance(meta.get("lean_theorems"), list) else []
+        layer_set = set(layers)
+        case_id_set = set(case_ids)
+        lean_thm_set = set(lean_thms)
+
+        if not mechanisms or not all(m in VALID_MECHANISM_PACKS for m in mechanisms):
+            errors.append({"code": "COLUMN_INVALID_MECHANISMS", "file": md.name, "mechanisms": mechanisms})
+        if not layers or not all(ly in ("L0", "L1", "L2H", "L2E") for ly in layers):
+            errors.append({"code": "COLUMN_INVALID_LAYERS", "file": md.name, "layers": layers})
+        if not concept_cids:
+            errors.append({"code": "COLUMN_EMPTY_CONCEPT_CIDS", "file": md.name})
+        for cid in concept_cids:
+            node = by_cid.get(cid)
+            if node is None or node.get("cat") == "X":
+                errors.append({"code": "COLUMN_UNKNOWN_CONCEPT_CID", "file": md.name, "cid": cid})
+        if not case_ids:
+            errors.append({"code": "COLUMN_EMPTY_CASE_IDS", "file": md.name})
+        for case_id in case_ids:
+            crow = by_case_id.get(case_id)
+            if crow is None:
+                errors.append({"code": "COLUMN_UNKNOWN_CASE_ID", "file": md.name, "case_id": case_id})
+            else:
+                clay = str(crow.get("layer") or "").strip()
+                if clay and layer_set and clay not in layer_set:
+                    errors.append({
+                        "code": "COLUMN_LAYER_COVERAGE_GAP",
+                        "file": md.name,
+                        "source": case_id,
+                        "missing_layer": clay,
+                    })
+        if not lean_thms:
+            errors.append({"code": "COLUMN_EMPTY_LEAN_THEOREMS", "file": md.name})
+        for thm in lean_thms:
+            if thm not in lean_theorems:
+                errors.append({"code": "COLUMN_UNKNOWN_LEAN_THEOREM", "file": md.name, "theorem": thm})
+            else:
+                tlay = _resolve_theorem_layer(thm, by_cid, lean_thm_layers)
+                if tlay and layer_set and tlay not in layer_set:
+                    errors.append({
+                        "code": "COLUMN_LAYER_COVERAGE_GAP",
+                        "file": md.name,
+                        "source": thm,
+                        "missing_layer": tlay,
+                    })
+
+        # 核对正文显式引用的全部案例编号与 CaeAxioms.* 标识符均已登记于头部元数据并真实存在
+        for body_case in sorted(set(_COLUMN_BODY_CASE_RE.findall(body))):
+            if body_case not in by_case_id:
+                errors.append({"code": "COLUMN_UNKNOWN_BODY_CASE_ID", "file": md.name, "case_id": body_case})
+            elif body_case not in case_id_set:
+                errors.append({"code": "COLUMN_UNLISTED_BODY_CASE_ID", "file": md.name, "case_id": body_case})
+
+        for body_sym in sorted(set(_COLUMN_BODY_LEAN_RE.findall(body))):
+            if body_sym in lean_theorems:
+                if body_sym not in lean_thm_set:
+                    errors.append({"code": "COLUMN_UNLISTED_BODY_THEOREM", "file": md.name, "theorem": body_sym})
+            elif body_sym not in lean_all_decls:
+                errors.append({"code": "COLUMN_UNKNOWN_BODY_LEAN_SYMBOL", "file": md.name, "symbol": body_sym})
+
+        if len(body.strip()) < 200:
+            errors.append({"code": "COLUMN_BODY_TOO_SHORT", "file": md.name})
+
+        norm_full = _normalize_scan_text(raw_text)
+        for bterm in _ANCHOR_BANNED_TERMS:
+            if bterm in norm_full:
+                errors.append({"code": "COLUMN_BANNED_TERM", "file": md.name, "term": bterm})
+
+        for rhit in verify_redaction(raw_text, denylist_path):
+            errors.append({"file": md.name, **rhit})
+
+        articles_out.append({
+            "file": md.name,
+            "article_id": aid,
+            "title": title,
+            "mechanisms": mechanisms,
+            "layers": layers,
+            "concept_count": len(concept_cids),
+            "case_count": len(case_ids),
+            "theorem_count": len(lean_thms),
+            "verification_status": vstatus,
+        })
+
+    return {
+        "ok": len(errors) == 0,
+        "article_count": len(articles_out),
+        "articles": articles_out,
+        "errors": errors,
     }
 
 
@@ -2980,8 +3572,13 @@ def slice_lexicon(
     query_text: str,
     cases_path: Path | None = None,
     lean_dir: Path | None = None,
+    *,
+    kind_filter: str = "",
+    pack_filter: str = "",
+    axis_filter: str = "",
+    limit: int = 10,
 ) -> dict[str, Any]:
-    """按输入文本或查询词抽取相关概念、上游依赖子图及经联合核验的最多 5 条关联逻辑案例。"""
+    """按输入文本、逻辑形态、机制分册或消解轴抽取相关概念、上游依赖子图及经联合核验的关联逻辑案例。"""
     state = verify_lexicon(lexicon_dir)
     if not state["ok"]:
         return {"ok": False, "errors": state["errors"], "matched": [], "subgraph": [], "matched_cases": []}
@@ -3053,29 +3650,55 @@ def slice_lexicon(
         })
 
     matched_cases: list[dict[str, Any]] = []
+    kf = kind_filter.strip()
+    pf = pack_filter.strip()
+    af = axis_filter.strip()
+    has_struct_filter = bool(kf or pf or af)
+    eff_limit = max(1, int(limit)) if limit else 10
     if raw_cases:
         matched_set = set(matched_cids)
         scored: list[tuple[int, str, dict[str, Any]]] = []
+        q_strip = query_text.strip()
         for row in raw_cases:
+            if kf and str(row.get("kind") or "") != kf:
+                continue
+            if pf and str(row.get("mechanism_pack") or "") != pf:
+                continue
+            if af:
+                pa = row.get("paradox_anatomy") if isinstance(row.get("paradox_anatomy"), dict) else {}
+                if str(pa.get("resolution_axis") or "") != af:
+                    continue
             c_cids = {str(x) for x in (row.get("concept_cids") or [])}
             score = 3 * len(c_cids & matched_set) + len(c_cids & (keep - matched_set))
             title = str(row.get("title") or "")
-            if query_text.strip() and query_text.strip() in title:
+            claim = str(row.get("claim") or "")
+            if q_strip and (q_strip in title or q_strip in claim):
                 score += 4
-            if score > 0:
+            if score > 0 or (has_struct_filter and (not q_strip or q_strip == "*")):
                 scored.append((score, str(row.get("case_id") or ""), row))
         scored.sort(key=lambda item: (-item[0], item[1]))
-        for _, _, row in scored[:5]:
-            matched_cases.append({
+        for _, _, row in scored[:eff_limit]:
+            item: dict[str, Any] = {
                 "case_id": row.get("case_id", ""),
                 "layer": row.get("layer", ""),
                 "kind": row.get("kind", ""),
+                "mechanism_pack": row.get("mechanism_pack", ""),
+                "verification_status": row.get("verification_status", ""),
                 "title": row.get("title", ""),
                 "claim": row.get("claim", ""),
                 "lean_theorems": row.get("lean_theorems", []),
                 "missing_premises": row.get("missing_premises", []),
                 "repair": row.get("repair", ""),
-            })
+            }
+            if row.get("countermodel_scope"):
+                item["countermodel_scope"] = row["countermodel_scope"]
+            if row.get("failure_locus"):
+                item["failure_locus"] = row["failure_locus"]
+            if isinstance(row.get("paradox_anatomy"), dict):
+                item["paradox_anatomy"] = row["paradox_anatomy"]
+            if row.get("erratum_kind"):
+                item["erratum_kind"] = row["erratum_kind"]
+            matched_cases.append(item)
 
     return {
         "ok": True,
@@ -3197,31 +3820,90 @@ def audit_document(
     rejected_index: dict[str, str] = state["rejected_surface_index"]
     closure = state["closure"]
 
-    raw_bytes = core.read_bounded_bytes(doc_path, 4 * 1024 * 1024)
+    if not doc_path.is_file():
+        return {"ok": False, "doc_path": str(doc_path), "violation_count": 1, "violations": [{"code": "DOC_NOT_FOUND", "path": str(doc_path)}]}
+    try:
+        raw_bytes = core.read_bounded_bytes(doc_path, 4 * 1024 * 1024)
+        text = raw_bytes.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return {"ok": False, "doc_path": str(doc_path), "violation_count": 1, "violations": [{"code": "INVALID_DOC_FILE", "detail": str(exc)}]}
     doc_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    text = raw_bytes.decode("utf-8-sig")
 
     lock_data: dict[str, Any] = {}
     violations: list[dict[str, Any]] = []
-    if lexlock_path is not None and lexlock_path.is_file():
-        lock_data = json.loads(core.read_bounded_bytes(lexlock_path, 4 * 1024 * 1024).decode("utf-8-sig"))
+    if lexlock_path is not None:
+        if not lexlock_path.is_file():
+            return {
+                "ok": False,
+                "doc_path": str(doc_path),
+                "doc_sha256": doc_sha256,
+                "violation_count": 1,
+                "violations": [{"code": "LEXLOCK_NOT_FOUND", "path": str(lexlock_path)}],
+            }
+        try:
+            parsed_lock = json.loads(core.read_bounded_bytes(lexlock_path, 4 * 1024 * 1024).decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "doc_path": str(doc_path),
+                "doc_sha256": doc_sha256,
+                "violation_count": 1,
+                "violations": [{"code": "INVALID_LEXLOCK_JSON", "path": str(lexlock_path), "detail": str(exc)}],
+            }
+        if not isinstance(parsed_lock, dict):
+            return {
+                "ok": False,
+                "doc_path": str(doc_path),
+                "doc_sha256": doc_sha256,
+                "violation_count": 1,
+                "violations": [{"code": "INVALID_LEXLOCK_JSON", "path": str(lexlock_path), "detail": "根节点必须为 JSON 对象"}],
+            }
+        lock_data = parsed_lock
         declared_sha = str(lock_data.get("doc_sha256") or "").strip()
-        if declared_sha and declared_sha != doc_sha256:
+        if not declared_sha:
+            violations.append({"code": "MISSING_DOC_SHA256", "actual": doc_sha256})
+        elif declared_sha != doc_sha256:
             violations.append({
                 "code": "DOC_SHA256_MISMATCH",
                 "declared": declared_sha,
                 "actual": doc_sha256,
             })
 
-    scope = lock_data.get("scope") if isinstance(lock_data.get("scope"), dict) else {}
-    scope_params = scope.get("params") if isinstance(scope.get("params"), dict) else {}
+    raw_scope = lock_data.get("scope")
+    if raw_scope is not None and not isinstance(raw_scope, dict):
+        violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "scope", "expected": "dict"})
+        scope: dict[str, Any] = {}
+    else:
+        scope = raw_scope or {}
+    raw_scope_params = scope.get("params")
+    if raw_scope_params is not None and not isinstance(raw_scope_params, dict):
+        violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "scope.params", "expected": "dict"})
+        scope_params: dict[str, Any] = {}
+    else:
+        scope_params = raw_scope_params or {}
     scope_hyps: set[str] = set()
-    for h_ref in scope.get("hypotheses") or []:
-        hs = str(h_ref).strip()
-        if hs in by_cid:
-            scope_hyps.add(hs)
-        elif hs in surface_index and len(surface_index[hs]) == 1:
-            scope_hyps.add(surface_index[hs][0])
+    raw_scope_hyps = scope.get("hypotheses")
+    if raw_scope_hyps is not None and not isinstance(raw_scope_hyps, list):
+        violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "scope.hypotheses", "expected": "list"})
+    else:
+        for h_ref in raw_scope_hyps or []:
+            if not isinstance(h_ref, str) or not h_ref.strip():
+                violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": h_ref})
+                continue
+            hs = h_ref.strip()
+            if hs in by_cid:
+                if by_cid[hs].get("cat") == "H":
+                    scope_hyps.add(hs)
+                else:
+                    violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": hs, "reason": "not_category_H"})
+            elif hs in surface_index:
+                cands_h = surface_index[hs]
+                if len(cands_h) == 1 and by_cid[cands_h[0]].get("cat") == "H":
+                    scope_hyps.add(cands_h[0])
+                else:
+                    violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": hs, "reason": "ambiguous_or_not_H"})
+            else:
+                violations.append({"code": "INVALID_SCOPE_HYPOTHESIS_REF", "ref": hs, "reason": "unknown"})
 
     # 1. 原文直接扫描禁用无定量程度修饰词与含混介词短语（不重叠计数）
     deg_terms = [str(x) for x in (grammar.get("banned_degree_modifiers") or [])]
@@ -3250,12 +3932,23 @@ def audit_document(
 
     # 3. 索引配套核对文件中的显式绑定
     bindings_by_span: dict[tuple[int, int], dict[str, Any]] = {}
-    for b in lock_data.get("bindings") or []:
+    raw_bindings = lock_data.get("bindings")
+    if raw_bindings is not None and not isinstance(raw_bindings, list):
+        violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "bindings", "expected": "list"})
+        bindings_list: list[Any] = []
+    else:
+        bindings_list = raw_bindings or []
+    for b in bindings_list:
         if not isinstance(b, dict):
+            violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "bindings[]", "expected": "dict"})
             continue
         sp = b.get("span")
-        if not (isinstance(sp, list) and len(sp) == 2 and all(isinstance(x, int) for x in sp)):
+        if not (isinstance(sp, list) and len(sp) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in sp)):
             violations.append({"code": "INVALID_BINDING_SPAN", "binding": b})
+            continue
+        b_cid = str(b.get("cid") or "").strip()
+        if not b_cid or b_cid not in by_cid or by_cid[b_cid].get("cat") == "X":
+            violations.append({"code": "INVALID_BINDING_CID", "span": sp, "cid": b_cid})
             continue
         s, e = sp[0], sp[1]
         surface = str(b.get("surface") or "")
@@ -3390,6 +4083,46 @@ def audit_document(
             "inherited_hypotheses_names": [by_cid[h]["name_zh"] for h in inh_hyps],
             "inherited_unspecified": inh_unspec,
         })
+
+    # 5. 核对 .lexlock.json 中可选声明的反例三级作用域与形式化验证状态（防越权放大与未编译误称已证）
+    raw_cms = lock_data.get("counterexamples")
+    if raw_cms is not None and not isinstance(raw_cms, list):
+        violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "counterexamples", "expected": "list"})
+        cms_list: list[Any] = []
+    else:
+        cms_list = raw_cms or []
+    for cm in cms_list:
+        if not isinstance(cm, dict):
+            violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "counterexamples[]", "expected": "dict"})
+            continue
+        cm_scope = str(cm.get("scope") or "").strip()
+        if cm_scope not in VALID_COUNTERMODEL_SCOPES:
+            violations.append({"code": "INVALID_COUNTERMODEL_SCOPE", "label": cm.get("label", ""), "scope": cm_scope})
+        elif cm_scope in ("open_premise_guard", "intermediate_lemma") and cm.get("claims_target_refutation") is True:
+            violations.append({
+                "code": "INVALID_COUNTERMODEL_SCOPE_ESCALATION",
+                "label": cm.get("label", ""),
+                "scope": cm_scope,
+            })
+    raw_fcs = lock_data.get("formal_claims")
+    if raw_fcs is not None and not isinstance(raw_fcs, list):
+        violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "formal_claims", "expected": "list"})
+        fcs_list: list[Any] = []
+    else:
+        fcs_list = raw_fcs or []
+    for fc in fcs_list:
+        if not isinstance(fc, dict):
+            violations.append({"code": "INVALID_LEXLOCK_FIELD", "field": "formal_claims[]", "expected": "dict"})
+            continue
+        vstat = str(fc.get("verification_status") or "").strip()
+        if vstat not in VALID_VERIFICATION_STATUSES:
+            violations.append({"code": "INVALID_VERIFICATION_STATUS", "label": fc.get("label", ""), "verification_status": vstat})
+        elif fc.get("claimed_proved") is True and vstat != "KERNEL_VERIFIED":
+            violations.append({
+                "code": "UNVERIFIED_FORMAL_PROOF_CLAIM",
+                "label": fc.get("label", ""),
+                "verification_status": vstat,
+            })
 
     used_hyps_list = [
         {"cid": h, "name_zh": by_cid[h]["name_zh"]}

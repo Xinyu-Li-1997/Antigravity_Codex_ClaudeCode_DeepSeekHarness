@@ -108,7 +108,7 @@ function Quote-WindowsArg {
 }
 
 $fullArgs = @($launcherArgs) + @('-B', '-X', 'utf8', "$PSScriptRoot\install.py") + @($args)
-$captureJsonStdout = [bool](@($args) | Where-Object { $_ -in @('--probe-apps', '--audit-upgrade', '--full-scan', '--verify-charter') })
+$captureJsonStdout = [bool](@($args) | Where-Object { $_ -in @('--probe-apps', '--audit-upgrade', '--full-scan', '--verify-charter', '--export-panorama') })
 $installerExitCode = 1
 $proc = [System.Diagnostics.Process]::new()
 try {

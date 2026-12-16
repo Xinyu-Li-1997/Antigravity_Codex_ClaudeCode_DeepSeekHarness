@@ -25,6 +25,10 @@ QUESTION_CARD_REMINDER = (
     "【user-guard】检测到本轮需向用户弹出选择题卡片但未发出 ask_question 工具调用；"
     "请立即以零前置正文直接调用 ask_question 工具（将简短说明放入 question 题干，勿先输出正文段落）。"
 )
+PLAN_EXIT_REMINDER = (
+    "【user-guard】检测到本轮拟调用 exit_plan_mode 移交执行计划但未发出工具调用；"
+    "请立即以零前置正文直接调用 exit_plan_mode 工具。"
+)
 NON_CONTINUABLE_REASONS = frozenset({
     "USER_CANCELED",
     "USER_CANCELLED",
@@ -43,6 +47,9 @@ _DANGLING_QUESTION_LEAD_RE = re.compile(
     r"|下方(?:的)?(?:选项|选型卡|提问卡|卡片)"
     r"|(?:立即|下面|接下来)补发[^\n。]{0,40}(?:选型卡|提问卡|卡片)"
     r"|请确认(?:你倾向|您倾向|第\s*\d+\s*项|授权范围|顶层方案|是否采纳)[^。\n]{0,80}[。.]\s*$)"
+)
+_DANGLING_PLAN_EXIT_RE = re.compile(
+    r"(?:(?:现|现在|下面|接下来|立即)(?:(?!不要|不能|不可|无需|不用|无法|禁止|勿|并未|未|已经|已)[^\n。；？！]){0,24}(?:通过|调用)\s*`?exit_plan_mode`?[^\n。；？！]{0,220}[。.]\s*$)"
 )
 
 
@@ -108,7 +115,7 @@ def _claim_single_stop_nudge(state_dir: Path, client: str, sid: str, turn_sig: s
             core.atomic_write_json(marker, {"turn_sig": turn_sig, "kind": kind}, reject_hardlink=True, dir_mode=0o700)
             return True
     except OSError:
-        return True
+        return False
 
 
 def check_stop_incomplete_reply(
@@ -158,7 +165,7 @@ def check_stop_incomplete_reply(
     reminder = ""
     turn_sig = ""
     user_off = -1
-    sid = str(payload.get("session_id") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
+    sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
     if not visible and has_reasoning:
         kind = "empty_reply"
         reminder = EMPTY_REPLY_REMINDER
@@ -183,6 +190,11 @@ def check_stop_incomplete_reply(
             reminder = QUESTION_CARD_REMINDER
             if tp_path is not None and user_off >= 0:
                 turn_sig = f"uoff_{user_off}"
+        elif fence_balanced and _DANGLING_PLAN_EXIT_RE.search(visible[-400:]):
+            kind = "dangling_plan_exit"
+            reminder = PLAN_EXIT_REMINDER
+            if tp_path is not None and user_off >= 0:
+                turn_sig = f"uoff_{user_off}"
 
     if not kind:
         if visible and state_dir is not None and tp_path is not None:
@@ -193,6 +205,7 @@ def check_stop_incomplete_reply(
                 act["turn_tool_steps"] >= recovery.STOP_RECONCILE_TOOL_THRESHOLD
                 and act["substantive_user_turns"] >= 2
                 and not act.get("checklist_in_progress", False)
+                and not act.get("turn_is_readonly_plan", False)
                 and int(st.get("last_injected_user_turn", 0)) != act["user_turn_count"]
             ):
                 phase_sig = f"phase_u{act['user_turn_count']}"
@@ -206,10 +219,15 @@ def check_stop_incomplete_reply(
                         max_total_chars=1400,
                     )
                     if ledger:
+                        if sid:
+                            st["last_injected_user_turn"] = act["user_turn_count"]
+                            st["cursor"] = recovery._cursor_snapshot(act)
+                            recovery.save_phase_anchor_state(state_dir, sid, st)
                         return (
                             "【user-guard 阶段收尾核对（本轮单次）】本轮已执行多步阶段性操作。"
                             "结束前请逐条核对以下本会话用户历轮指令与约束是否有遗漏；"
-                            "若已全部落实请直接给出最终回复，若有漏项请立即补齐：\n\n" + ledger
+                            "若核对无漏项，请输出完整自包含的最终交付结论，勿仅回复简短确认句以免前序正文被界面折叠；"
+                            "若有漏项请立即补齐：\n\n" + ledger
                         )
         return None
 
@@ -218,7 +236,7 @@ def check_stop_incomplete_reply(
             turn_sig = hashlib.sha256(f"{client}:{kind}:{tp_size}:{visible}".encode("utf-8")).hexdigest()[:16]
         if (
             client == "antigravity"
-            and kind in ("trailing_colon", "grill_me_missing_card", "dangling_question_lead")
+            and kind in ("trailing_colon", "grill_me_missing_card", "dangling_question_lead", "dangling_plan_exit")
             and user_off >= 0
             and not _claim_single_stop_nudge(state_dir, client, sid, f"uoff_{user_off}", "agy_reply_continue")
         ):

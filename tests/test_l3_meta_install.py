@@ -360,6 +360,37 @@ class TestL3MetaInstall(unittest.TestCase):
             self.assertEqual(inst_mod.main(["--audit-upgrade", "--app", "codex", "--codex-home", str(REPO_ROOT / "tmp_sb")]), 0)
             self.assertEqual(captured_cmds, [])
 
+    def test_antigravity_uninstall_preserves_custom_rules_and_toml_escapes(self) -> None:
+        # 1. render._toml_str 正确转义回车与制表符且可通过 tomllib 解析
+        escaped = render._toml_str("第一行\r\n第二行\t缩进\"引号\"")
+        parsed = tomllib.loads(f"v = {escaped}\n")
+        self.assertEqual(parsed["v"], "第一行\r\n第二行\t缩进\"引号\"")
+
+        # 2. Antigravity 卸载保留受管区段外的用户自定义规则；无自定义内容时清空文件
+        with tempfile.TemporaryDirectory(prefix="test-l3-agy-uninst-") as tmp:
+            root = Path(tmp).resolve()
+            targets = deploy.ClientTargets(
+                antigravity=root / ".gemini" / "config" / "plugins" / "user-guard",
+                codex=root / ".codex",
+                claude=root / ".claude",
+                dsh=root / ".dsh",
+            )
+            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["antigravity"], no_zotero=True)
+            res = deploy.apply_plan(plan, dry_run=False, sandbox=True)
+            self.assertTrue(res["ok"])
+
+            rules_file = targets.antigravity / "rules" / "AGENTS.md"
+            self.assertTrue(rules_file.is_file())
+            custom_note = "\n# 本机自定义补充规则\n- 仅保留在受管区段之外。\n"
+            rules_file.write_text(rules_file.read_text(encoding="utf-8") + custom_note, encoding="utf-8")
+
+            uninst = deploy.uninstall_clients(REPO_ROOT, targets, clients=["antigravity"], dry_run=False)
+            self.assertTrue(uninst["ok"])
+            self.assertTrue(rules_file.is_file())
+            remaining = rules_file.read_text(encoding="utf-8")
+            self.assertIn("本机自定义补充规则", remaining)
+            self.assertNotIn(render.MANAGED_START, remaining)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,8 +25,10 @@ def detect_zotero_mcp(explicit: str = "") -> str | None:
     candidates = [
         home / ".local/bin/zotero-mcp",
         home / ".local/bin/zotero-mcp.exe",
-        Path(os.environ.get("APPDATA") or "") / "Python/Scripts/zotero-mcp.exe",
     ]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "Python/Scripts/zotero-mcp.exe")
     for cand in candidates:
         if cand.is_file():
             return str(cand)

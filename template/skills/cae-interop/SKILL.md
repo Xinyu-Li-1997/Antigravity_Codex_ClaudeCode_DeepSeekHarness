@@ -27,7 +27,7 @@ description: >
 {{PEER_CMD}} --discover --json
 ```
 
-`--discover` 以只读方式探测四端 CLI 路径、版本、本地模型目录与凭据就绪状态，并通过临时副本读取 `~/.cc-switch/cc-switch.db` 与 `~/.claude/settings.json` 识别当前激活的供应商配置，不修改任何客户端配置或数据库。个人私有模型覆盖存放在 `{{SKILLS_DIR}}/cae-interop/fleet_profile.local.json`（不提交 Git）。
+`--discover` 以只读方式探测四端 CLI 路径、版本、本地模型目录与凭据就绪状态，并通过临时副本读取 `~/.cc-switch/cc-switch.db` 与 `~/.claude/settings.json` 识别当前激活的供应商配置，不修改任何客户端配置或数据库。本机私有模型配置文件存放在 `{{SKILLS_DIR}}/cae-interop/fleet_profile.local.json`（不提交 Git）。
 
 ## 跨端调用参数与生命周期保障
 

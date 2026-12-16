@@ -50,7 +50,7 @@ def _extract_version(text: str) -> str:
     return m.group(1) if m else ""
 
 
-def _version_rank(ver: str) -> tuple[tuple[int, ...], int, tuple[int, ...]] | None:
+def _version_rank(ver: str) -> tuple[tuple[int, ...], int, str, tuple[int, ...]] | None:
     if not ver or not isinstance(ver, str):
         return None
     m = _SEMVER_RANK_RE.search(ver.strip())
@@ -58,9 +58,10 @@ def _version_rank(ver: str) -> tuple[tuple[int, ...], int, tuple[int, ...]] | No
         return None
     nums = tuple(int(x) for x in m.group(1).split("."))
     nums_pad = nums + (0,) * max(0, 4 - len(nums))
-    is_release = 0 if m.group(2) else 1
+    pre_tag = (m.group(2) or "").lower()
+    is_release = 0 if pre_tag else 1
     pre_nums = tuple(int(x) for x in m.group(3).split(".")) if m.group(3) else ()
-    return nums_pad, is_release, pre_nums
+    return nums_pad, is_release, pre_tag, pre_nums
 
 
 def _probe_binary_version(exe: str) -> str:
@@ -193,7 +194,7 @@ def resolve_client_binary(canon: str) -> dict[str, Any]:
         return {"client": c, "installed": False, "path": None, "version": "", "candidates": []}
     best_idx = 0
     best_ver = ""
-    best_rank: tuple[tuple[int, ...], int, tuple[int, ...]] | None = None
+    best_rank: tuple[tuple[int, ...], int, str, tuple[int, ...]] | None = None
     for idx, cand in enumerate(candidates):
         ver = _probe_binary_version(cand)
         rank = _version_rank(ver)

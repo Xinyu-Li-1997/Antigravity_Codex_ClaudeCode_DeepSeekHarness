@@ -78,15 +78,15 @@ def _find_history_cli() -> Path | None:
 
 
 def _trigger_history_stop(client: str, payload: dict[str, Any]) -> None:
-    """进程隔离地触发独立 cae-history 增量归档，失败静默放行。"""
-    if _in_peer_subagent() or not _history_config_enabled():
+    """进程隔离地触发独立 cae-history 增量归档，跳过子代理与嵌套跨端且失败静默放行。"""
+    if _in_peer_subagent() or transcript.is_subagent_payload(payload) or not _history_config_enabled():
         return
     cli = _find_history_cli()
     if cli is None:
         return
     tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript") or "")
     cwd = str(payload.get("cwd") or os.getcwd())
-    sid = str(payload.get("session_id") or payload.get("conversationId") or payload.get("thread_id") or "")
+    sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "")
     cmd = [
         sys.executable, "-I", "-B", "-X", "utf8", str(cli),
         "on-stop", "--client", client, "--cwd", cwd, "--session-id", sid,
@@ -115,7 +115,9 @@ def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) 
     if event in ("UserPromptSubmit", "PreInvocation"):
         return recovery.handle_prompt_submit(payload, client=client, state_dir=state_dir)
     if event == "PostCompact":
-        sid = str(payload.get("session_id") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
+        if transcript.is_subagent_payload(payload):
+            return {}
+        sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
         _count, notice = handoff.record_compaction(state_dir, sid)
         if client == "codex" and not recovery.resolve_user_words(payload, client=client, state_dir=state_dir):
             msg = "【user-guard】Codex 压缩后未检索到可恢复的用户原话，请核对近期指令。"

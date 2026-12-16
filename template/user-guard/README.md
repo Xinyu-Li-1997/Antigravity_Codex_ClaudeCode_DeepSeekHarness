@@ -1,6 +1,6 @@
 # user-guard 共用配置插件目录
 
-本目录由上游仓库 `Antigravity_Codex_ClaudeCode_DeepSeekHarness` 的 `install.py`（Python 3.14+ 纯标准库）生成并原子分发。插件版本以 [plugin.json](plugin.json) 为唯一基准；个人模型覆盖存放在各端 `skills/cae-interop/fleet_profile.local.json`，不提交到 Git。
+本目录由上游仓库 `Antigravity_Codex_ClaudeCode_DeepSeekHarness` 的 `install.py`（Python 3.14+ 纯标准库）生成并原子分发。插件版本以 [plugin.json](plugin.json) 为唯一基准；本机私有模型配置文件存放在各端 `skills/cae-interop/fleet_profile.local.json`，不提交到 Git。
 
 ## 安装内容概览
 

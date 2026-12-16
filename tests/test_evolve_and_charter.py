@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -17,13 +18,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from runtime.l3_meta import charter_check, deploy, evolve, runtime_panorama
+from runtime.l3_meta import charter_check, deploy, evolve, probe, runtime_panorama
 
 
 class TestEvolveAndCharter(unittest.TestCase):
     def test_version_comparison_semver_and_prerelease(self) -> None:
         self.assertEqual(evolve.compare_versions("1.5.30", "1.5.31"), "update_available")
         self.assertEqual(evolve.compare_versions("0.3.0-rc.1", "0.3.0-rc.2"), "update_available")
+        self.assertEqual(evolve.compare_versions("0.3.0-alpha.2", "0.3.0-beta.1"), "update_available")
+        self.assertEqual(evolve.compare_versions("0.3.0-beta.1", "0.3.0-rc.1"), "update_available")
+        self.assertEqual(evolve.compare_versions("0.3.0-rc.1", "0.3.0-alpha.2"), "newer_than_release")
         self.assertEqual(evolve.compare_versions("0.3.0-rc.2", "0.3.0"), "update_available")
         self.assertEqual(evolve.compare_versions("4.0.55", "4.0.55"), "current")
         self.assertEqual(evolve.compare_versions("2.2.0", "2.1.347"), "newer_than_release")
@@ -316,19 +320,32 @@ class TestEvolveAndCharter(unittest.TestCase):
             "init_decls": [],
             "implicit_binder_decls": [],
             "vacuous_decls": [],
+            "dead_struct_fields": [],
+            "unused_premise_decls": [],
+            "decl_used_constants": {},
             "all_axioms": ["propext"],
             "inductives": ["S"],
             "nonempty_targets": ["S:S_nonempty"],
             "theorem_names": ["S_nonempty"],
         }
 
+        three_mods = [
+            {**good_mod, "module": "CoreSignatures"},
+            {**good_mod, "module": "GeneratedLexicon"},
+            {**good_mod, "module": "CaseWitnesses"},
+        ]
+
         bad_lean_scenarios = [
-            ("rc_ver", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0-rc1)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures"}, {**good_mod, "module": "GeneratedLexicon"}]}})),
-            ("contradictory_ver", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0-rc1), expected 4.36.0", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures"}, {**good_mod, "module": "GeneratedLexicon"}]}})),
-            ("str_false_exec", json.dumps({"ok": True, "lean_executed": "false", "lean_version": "Lean (version 4.36.0)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures"}, {**good_mod, "module": "GeneratedLexicon"}]}})),
-            ("missing_imports_allowed", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures"}, {k: v for k, v in {**good_mod, "module": "GeneratedLexicon"}.items() if k != "imports_allowed"}]}})),
-            ("ghost_nonempty_witness", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures", "theorem_names": [], "nonempty_targets": ["S:ghost"]}, {**good_mod, "module": "GeneratedLexicon"}]}})),
-            ("dup_overwrite", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures", "replay_ok": False}, {**good_mod, "module": "CoreSignatures"}, {**good_mod, "module": "GeneratedLexicon"}]}})),
+            ("rc_ver", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0-rc1)", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": three_mods}})),
+            ("contradictory_ver", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0-rc1), expected 4.36.0", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": three_mods}})),
+            ("str_false_exec", json.dumps({"ok": True, "lean_executed": "false", "lean_version": "Lean (version 4.36.0)", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": three_mods}})),
+            ("missing_third_mod", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": three_mods[:2]}})),
+            ("missing_imports_allowed", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": [three_mods[0], {k: v for k, v in three_mods[1].items() if k != "imports_allowed"}, three_mods[2]]}})),
+            ("dead_field_nonempty", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": [{**three_mods[0], "dead_struct_fields": ["S.unused"]}, three_mods[1], three_mods[2]]}})),
+            ("unused_premise_nonempty", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": [three_mods[0], three_mods[1], {**three_mods[2], "unused_premise_decls": ["T:h"]}]}})),
+            ("dep_align_failed", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "dependency_alignment": {"ok": False}, "kernel_report": {"ok": True, "modules": three_mods}})),
+            ("ghost_nonempty_witness", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures", "theorem_names": [], "nonempty_targets": ["S:ghost"]}, three_mods[1], three_mods[2]]}})),
+            ("dup_overwrite", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "dependency_alignment": {"ok": True}, "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures", "replay_ok": False}, three_mods[0], three_mods[1]]}})),
             ("json_null", "null"),
             ("timeout", None),
         ]
@@ -815,6 +832,10 @@ class TestEvolveAndCharter(unittest.TestCase):
                 REPO_ROOT / "template" / "skills" / "cae-axioms",
                 fake_repo / "template" / "skills" / "cae-axioms",
             )
+            shutil.copytree(
+                REPO_ROOT / "docs" / "axiom-column",
+                fake_repo / "docs" / "axiom-column",
+            )
             pano_dst = fake_repo / "docs" / "assets" / "axiom-machine-panorama.html"
             pano_svg_dst = fake_repo / "docs" / "assets" / "axiom-machine-panorama.svg"
             pano_dst.parent.mkdir(parents=True)
@@ -1128,6 +1149,27 @@ class TestEvolveAndCharter(unittest.TestCase):
         )
         codes = {w["code"] for w in res_cfg["warnings"]}
         self.assertEqual(codes, {"claude_dual_side_config_mismatch"})
+
+    def test_probe_zotero_ignores_empty_appdata_relative_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-probe-zotero-") as tmp:
+            tdir = Path(tmp).resolve()
+            fake_exe = tdir / "Python" / "Scripts" / ("zotero-mcp.exe" if os.name == "nt" else "zotero-mcp")
+            fake_exe.parent.mkdir(parents=True)
+            fake_exe.write_bytes(b"stub")
+            fake_home = tdir / "empty_home"
+            fake_home.mkdir()
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(tdir)
+                with (
+                    mock.patch.dict(os.environ, {"APPDATA": "", "LOCALAPPDATA": ""}, clear=False),
+                    mock.patch.object(Path, "home", return_value=fake_home),
+                    mock.patch.object(probe.shutil, "which", return_value=None),
+                ):
+                    zinfo = probe.detect_zotero_mcp()
+            finally:
+                os.chdir(orig_cwd)
+            self.assertIsNone(zinfo)
 
 
 if __name__ == "__main__":

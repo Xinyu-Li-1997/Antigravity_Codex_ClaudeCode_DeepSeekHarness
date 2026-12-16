@@ -2,6 +2,22 @@
 
 本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一基准文件；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
+## [6.3.0] - 2026-12-17
+
+### 公理机器、机制分册与专题专栏升级
+
+- 将 `cae-axioms` 机制案例库升级为 Schema v2 五元互斥形态（`positive`、`counterexample`、`fallacy`、`paradox`、`carrier_erratum`）与八大跨学科机制分册（`cases/packs/L0..L2E/`，共 62 条公共基线案例），由 `cae_axioms.py export-cases` 单源确定性编译为 `cases/cases.jsonl` 并联合核验可选本地 `cases.local.jsonl`。
+- 完善受控词表（75 条概念，含 71 条现役概念与 4 条禁用含混词 `X`）的声明式 `lean_sig`、参数与约束变元全受绑核验，并将 `L1.Int` 置于 `L1` 末尾且不作为任何上位或同层概念的依赖项。同步补全 `CoreSignatures.lean`（98 条公开定理、34 个结构体）、单源导出的 `GeneratedLexicon.lean`（37 条公开定理、9 个结构体）与构造性见证模块 `CaseWitnesses.lean`（19 条公开定理），全库共 154 条公开定理通过固定版本 Lean 4.36.0 与 `KernelAudit.lean` 内核重放（零自定义公理、全显式参数、零孤立死字段、零未使用前提、公开 `Nonempty` 实例及词表常量一致校验），并支持 `--target <Mod>=<File.lean>` 审计外部课题模块。
+- 新增 8 篇全脱敏机制专题专栏 `docs/axiom-column/` 与 `cae_axioms.py verify-column`（核查 YAML 外键、书面语体与可选仓外 `--denylist` 脱敏清单）；升级 `cae_axioms.py export-panorama` 离线交互视图以完整展示五元案例与佯谬双命题结构。
+- 强化 `runtime/axioms/cae_axioms.py` 容错边界：新增 `detect_upstream_repo_root()`（支持从仓库根目录及各级子目录向上定位）使已安装技能在仓库目录内自动定位 `cases/packs/` 与 `docs/axiom-column/`、在仓库外返回结构化 JSON 错误并退出码 `1`，且在上游仓库启用 `export-panorama --include-local` 时禁止覆盖公开受管视图 `docs/assets/axiom-machine-panorama.{html,svg}`；为全部 Lean 子进程调用补齐 `_run_lean_subprocess` 超时与异常封装；在 `lexicon_engine.py` 中对 Schema v2 五元专属字段实施严格互斥校验。
+
+### 运行域缺陷修复、规划模式适配与正交测试补强
+
+- **L0 基础核心与 L1 连续性钩子**：修复 `core.iter_jsonl_lf_lines` 超长行偏移单调性与换行标记，加固 `read_bounded_first_line` 的符号链接与普通文件校验，并为 `atomic_write_bytes` 新增 `allow_zero_nlink` 参数使虚拟挂载盘写入保留硬链接拒绝检查。在 `transcript.py` 中以 `_row_tool_calls` 统一任务清单与提问工具提取，修复精确尾窗行边界定位，拦截临时计划路径中的 `..` 越界遍历，为访谈结束短语增加否定词前置保护，尊重自定义 `quote_threshold` 并补全 `response_item`、`event_msg` 与 SQLite 列回退解析；强化 Antigravity 只读规划回合识别与规划退出悬空续接；在 `uguard_hook.py` 为 `_trigger_history_stop` 与 `PostCompact` 补齐子代理隔离及 `sessionId` 回退，加固 `recovery.py` 游标写入路径校验，并令 `handoff._claim_single_stop_nudge` 在 `OSError` 时安全返回 `False` 以防循环续接。
+- **独立私人历史库（`cae-history`）**：修复 `cae_history.decompress_zstd_lines` 超长行跳过循环未累加总字节数导致的解压放大绕过缺陷；收紧 `history_store._SECRET` 凭据脱敏规则（覆盖 `+/=~`、`xox[baprs]-` 及区分大小写的 `AKIA`/`AIza`）；在 `_cloud_atomic_write_bytes` 中启用 `reject_hardlink=True` 与 `allow_zero_nlink`；以 `fstat`/`samestat` 与打开后一致性复核加固 `_verify_clean_readonly_sqlite` 与 `_open_readonly`。
+- **L2 跨端协作与 L3 装配核查**：移除 `peer_agent.py` 未公开的 `--resume` 参数及四端会话续接分支，统一实行单次无状态原子后台调用，防止跨端后台任务污染客户端对话列表与 `cae-history`（`codex` 无头固定启用 `--ephemeral`，`claude` 无头固定启用 `--no-session-persistence`，`dsh` 无头经临时 `--patch` 将 `session-persistence-jsonl` 与 `spill-local` 重定向至随 `finally` 自动销毁的进程独占临时目录，`agy` 无头校准 `stream-json` 标准输入 `"event": "user"` 协议并在 `finally` 按流式 `conversation_id` 调用 `conversations clean --yes` 精确回收单次临时会话）；修复 `peer_agent.py` 在读取源码或规则文本时误触发 `_STOP_ERROR_PATTERNS` 停机的线上缺陷，改为通过 `_detect_stop_error` 严格区分结构化协议错误事件、实时标准错误诊断与正常工具返回或助手正文，并将标准输入写入移至独立线程以避免大输入阻塞超时判定；修正 `catalog.py` 与 `evolve.py` 语义版本预发布标签排序（`alpha < beta < rc < 正式版`）；在 `select_card.py` 补充 `persistent` 挡位选项；将 `fleet_profile.json` 四端实测命令行版本基线更新至 `agy 1.5.32`、`codex 0.178.0`、`claude 2.1.348` 与 `dsh 0.3.0-rc.3`；保护 `probe.detect_zotero_mcp` 免受空 `APPDATA` 影响；在 `render.py` 补全 TOML `\r` 与 `\t` 转义及 CRLF 归一；改进 `deploy.py` 卸载规则文件时的路径安全校验并仅剥离受管区段以保留用户自定义规则；统一 `charter_check.py` 行内 `lean_theorems` 模块路由核验；在 `install.ps1` 补齐 `--export-panorama` JSON 输出捕获，并将 `verify-cases`、`export-cases --check` 与 `verify-column` 纳入 `.github/workflows/ci.yml`。
+- **全仓书面语终校、行尾统一、单测扩充与历史证据追加**：按 `cae-writing` 书面语基准校核文档、专栏与技能说明，统一 `CHARTER.md`、`AGENTS.md`、`docs/` 与技能文档中的 `--full-scan`、钩子触发条件与 `since` 回退表述；在 `.gitattributes` 增补 `*.jsonl`、`*.tmpl`、`*.html` LF 规则并将仓库全部非 `.ps1` 受管文本文件统一为 UTF-8 LF 行尾；扩充全部 8 套标准库单元测试的正交正反例与边界覆盖并同步重导出双域交互全貌视图；按 `.timestamps/README.md` 规程在 `.timestamps/` 中追加 `V6.2.0` 的 Zenodo 归档摘要、Sectigo 时间戳凭证与软件遗产目录核验记录。
+
 ## [6.2.0] - 2026-12-16
 
 ### 架构精简与单一 Python 3.14 基线

@@ -60,17 +60,17 @@ _LLM_CANDIDATE_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 
-def _parse_version_key(raw: str | None) -> tuple[tuple[int, ...], int, tuple[int, ...]] | None:
+def _parse_version_key(raw: str | None) -> tuple[tuple[int, ...], int, str, tuple[int, ...]] | None:
     if not raw or not isinstance(raw, str):
         return None
     m = _SEMVER_RE.search(raw.strip())
     if not m:
         return None
     nums = tuple(int(x) for x in m.group(1).split("."))
-    pre_tag = m.group(2)
+    pre_tag = (m.group(2) or "").lower()
     is_release = 0 if pre_tag else 1
     pre_nums = tuple(int(x) for x in m.group(3).split(".")) if m.group(3) else ()
-    return nums, is_release, pre_nums
+    return nums, is_release, pre_tag, pre_nums
 
 
 def compare_versions(installed: str | None, target: str | None) -> str:
@@ -82,8 +82,8 @@ def compare_versions(installed: str | None, target: str | None) -> str:
     max_len = max(len(a[0]), len(b[0]))
     a_pad = a[0] + (0,) * (max_len - len(a[0]))
     b_pad = b[0] + (0,) * (max_len - len(b[0]))
-    a_norm = (a_pad, a[1], a[2])
-    b_norm = (b_pad, b[1], b[2])
+    a_norm = (a_pad, a[1], a[2], a[3])
+    b_norm = (b_pad, b[1], b[2], b[3])
     if a_norm == b_norm:
         return "current"
     return "update_available" if a_norm < b_norm else "newer_than_release"

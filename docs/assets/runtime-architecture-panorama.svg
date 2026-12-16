@@ -53,7 +53,7 @@
 <rect width="1200" height="604" rx="12" fill="var(--bg)"/>
 
 <rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="52" class="title">单仓双域架构与四端分发拓扑（Python 3.14+ 标准库 · V6.2.0）</text>
+<text x="42" y="52" class="title">单仓双域架构与四端分发拓扑（Python 3.14+ 标准库 · V6.3.0）</text>
 <rect x="744" y="30" width="416" height="32" rx="8" fill="var(--blue-bg)"/>
 <text x="952" y="51" text-anchor="middle" class="kpi">23 Python 模块 · 4 受管技能 · 8 项总控规范</text>
 
@@ -68,13 +68,13 @@
 <rect x="584" y="92" width="592" height="34" rx="10" fill="var(--green-bg)"/>
 <text x="600" y="114" class="h2">四客户端对称分发（完整 4 技能 ｜ 仅运行域 2 技能）</text>
 <rect x="600" y="138" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="737" y="156" text-anchor="middle" class="body">antigravity: 3钩子 · 6卡片 · 62项</text>
+<text x="737" y="156" text-anchor="middle" class="body">antigravity: 3钩子 · 6卡片 · 63项</text>
 <rect x="886" y="138" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="1023" y="156" text-anchor="middle" class="body">codex: 4钩子 · 6卡片 · 58项</text>
+<text x="1023" y="156" text-anchor="middle" class="body">codex: 4钩子 · 6卡片 · 59项</text>
 <rect x="600" y="174" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="737" y="192" text-anchor="middle" class="body">claude: 4钩子 · 6卡片 · 57项</text>
+<text x="737" y="192" text-anchor="middle" class="body">claude: 4钩子 · 6卡片 · 58项</text>
 <rect x="886" y="174" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="1023" y="192" text-anchor="middle" class="body">dsh: 0钩子 · 原生沙箱 · 44项</text>
+<text x="1023" y="192" text-anchor="middle" class="body">dsh: 0钩子 · 原生沙箱 · 45项</text>
 
 <line x1="160" y1="214" x2="160" y2="258" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
 <path d="M 300 214 L 300 236 L 453 236 L 453 258" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
@@ -116,7 +116,7 @@
 <text x="919" y="316" class="body">模块数: 3 ｜ 技能: cae-axioms</text>
 <text x="919" y="341" class="body">cae_axioms · lexicon_engine</text>
 <text x="919" y="366" class="body">panorama</text>
-<text x="919" y="391" class="body">子命令: 8 项 ｜ Lean 4.36.0</text>
+<text x="919" y="391" class="body">子命令: 10 项 ｜ Lean 4.36.0</text>
 <text x="919" y="416" class="body">与 L1/L2/history 零交叉导入</text>
 
 <line x1="160" y1="438" x2="160" y2="478" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>

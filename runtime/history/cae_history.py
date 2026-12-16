@@ -49,15 +49,19 @@ def decompress_zstd_lines(path: Path, issues: list[str]) -> Iterator[bytes]:
                 line = stream.readline(core.CODEX_META_MAX_LINE_BYTES + 1)
                 if not line:
                     return
-                if len(line) > core.CODEX_META_MAX_LINE_BYTES:
-                    issues.append("oversize_record")
-                    while line and not line.endswith(b"\n"):
-                        line = stream.readline(core.CODEX_META_MAX_LINE_BYTES + 1)
-                    continue
                 total += len(line)
                 if total > limit:
                     issues.append("oversize_session")
                     return
+                if len(line) > core.CODEX_META_MAX_LINE_BYTES:
+                    issues.append("oversize_record")
+                    while line and not line.endswith(b"\n"):
+                        line = stream.readline(core.CODEX_META_MAX_LINE_BYTES + 1)
+                        total += len(line)
+                        if total > limit:
+                            issues.append("oversize_session")
+                            return
+                    continue
                 yield line
     except (OSError, ValueError, zstd.ZstdError):
         issues.append("unreadable_compressed")

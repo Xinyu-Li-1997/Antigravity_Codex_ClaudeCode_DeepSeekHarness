@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -101,6 +102,65 @@ class TestL0Core(unittest.TestCase):
             local.write_text(json.dumps({"a": {"y": 99}, "c": "ok"}), encoding="utf-8")
             merged = core.load_profile_with_local(base)
             self.assertEqual(merged, {"a": {"x": 1, "y": 99}, "b": 3, "c": "ok"})
+
+    def test_oversize_jsonl_monotonic_offset_hardened_first_line_and_utils(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l0-orth-") as tmp:
+            root = Path(tmp)
+            # 1. 非首行超长行（带换行与不带换行）保持单调偏移且不阻断后续行扫描
+            p = root / "oversize.jsonl"
+            line1 = b'{"ok":1}\n'
+            big_line = b'{"x":"' + (b"A" * 64) + b'"}\n'
+            line3 = b'{"ok":3}\n'
+            p.write_bytes(line1 + big_line + line3)
+            with p.open("rb") as fp:
+                rows = list(core.iter_jsonl_lf_lines(fp, max_line_bytes=32))
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[0], (0, len(line1), line1, True))
+            self.assertEqual(rows[1], (len(line1), len(line1) + len(big_line), b"", True))
+            self.assertEqual(rows[2], (len(line1) + len(big_line), len(line1) + len(big_line) + len(line3), line3, True))
+
+            p_part = root / "oversize_partial.jsonl"
+            p_part.write_bytes(line1 + b'{"x":"' + (b"B" * 64))
+            with p_part.open("rb") as fp:
+                rows_p = list(core.iter_jsonl_lf_lines(fp, max_line_bytes=32))
+            self.assertEqual(len(rows_p), 2)
+            self.assertEqual(rows_p[1][0], len(line1))
+            self.assertEqual(rows_p[1][2], b"")
+            self.assertFalse(rows_p[1][3])
+
+            # 2. read_bounded_first_line 拒绝目录，正常读取首行字节
+            self.assertIsNone(core.read_bounded_first_line(root))
+            first_f = root / "first.txt"
+            first_f.write_text("首行内容\n第二行\n", encoding="utf-8", newline="\n")
+            self.assertEqual(core.read_bounded_first_line(first_f), "首行内容\n".encode("utf-8"))
+
+            # 3. sanitize_surrogates 替换孤立代理码点为安全字符
+            self.assertEqual(core.sanitize_surrogates("正常\ud800片段\udfff"), "正常?片段?")
+
+            # 4. allow_zero_nlink=True 仍拒绝真实硬链接 (st_nlink >= 2)
+            norm_f = root / "norm.txt"
+            core.atomic_write_bytes(norm_f, b"v1\n", reject_hardlink=True, allow_zero_nlink=True)
+            self.assertEqual(norm_f.read_bytes(), b"v1\n")
+            hl_f = root / "hl.txt"
+            try:
+                os.link(norm_f, hl_f)
+            except OSError:
+                hl_f = None
+            if hl_f is not None:
+                with self.assertRaises(ValueError):
+                    core.atomic_write_bytes(hl_f, b"v2\n", reject_hardlink=True, allow_zero_nlink=True)
+
+            # 5. load_profile_with_local 环境变量覆盖与损坏 JSON 拒绝
+            base = root / "fleet_profile.json"
+            env_local = root / "custom.local.json"
+            base.write_text(json.dumps({"k": 1}), encoding="utf-8")
+            env_local.write_text(json.dumps({"k": 2, "extra": True}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE_LOCAL": str(env_local)}, clear=False):
+                self.assertEqual(core.load_profile_with_local(base), {"k": 2, "extra": True})
+            env_local.write_text("{broken json", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CAE_FLEET_PROFILE_LOCAL": str(env_local)}, clear=False):
+                with self.assertRaises(ValueError):
+                    core.load_profile_with_local(base)
 
 
 if __name__ == "__main__":

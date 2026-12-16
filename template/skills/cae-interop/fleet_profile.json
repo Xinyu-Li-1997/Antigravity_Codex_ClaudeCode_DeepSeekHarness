@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profile_id": "fleet-snapshot-v6",
-  "evaluated_at": "2026-12-16",
+  "evaluated_at": "2026-12-17",
   "symmetric_master_clients": [
     "antigravity",
     "codex",
@@ -446,11 +446,11 @@
     }
   },
   "capability_ledger": {
-    "last_online_refresh_at": "2026-12-16",
+    "last_online_refresh_at": "2026-12-17",
     "local_bench_verified_at": "2026-12-10",
     "online_refresh_module": "runtime.l3_meta.evolve",
     "dispatch_online_lookup": false,
-    "local_inventory_at": "2026-12-16",
+    "local_inventory_at": "2026-12-17",
     "verification_scope": "发行源与本机测试分别登记。最新版本只用于比较。已在 Windows、WSL 核对本机版本、目录和帮助，DSH 分别为桌面内置和独立命令行。未据此确认模型执行、界面交互或新版本兼容性。",
     "auxiliary_releases": {
       "cc_switch": {
@@ -467,14 +467,14 @@
       "kimi": "https://platform.kimi.com/docs/guide/agent-support",
       "deepseek": "https://api-docs.deepseek.com/quick_start/pricing/"
     },
-    "cli_protocol_checked_at": "2026-12-16"
+    "cli_protocol_checked_at": "2026-12-17"
   },
   "client_capability_baselines": {
     "schema_version": 1,
     "mode_guide_doc": "docs/workflow-guide.md",
     "clients": {
       "antigravity": {
-        "tested_cli_version": "1.5.31",
+        "tested_cli_version": "1.5.32",
         "tested_desktop_version": "2.41.1",
         "command_reference": "https://antigravity.google/docs/slash-commands/",
         "documented_commands": {
@@ -571,13 +571,13 @@
           "plugin validate": "already_adapted",
           "usage": "already_adapted"
         },
-        "latest_cli_version": "1.5.31",
+        "latest_cli_version": "1.5.32",
         "release_source": "https://antigravity.google/cli/install.sh",
         "latest_desktop_version": "2.41.1",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "codex": {
-        "tested_cli_version": "0.177.4",
+        "tested_cli_version": "0.178.0",
         "tested_desktop_version": "26.1212.4238.0",
         "command_reference": "https://learn.chatgpt.com/docs/developer-commands",
         "documented_commands": {
@@ -631,12 +631,12 @@
           "PostToolUse": "deferred_phase2",
           "SubagentStop": "deferred_phase2"
         },
-        "latest_cli_version": "0.177.4",
-        "release_source": "https://github.com/openai/codex/releases/tag/rust-v0.177.4",
+        "latest_cli_version": "0.178.0",
+        "release_source": "https://github.com/openai/codex/releases/tag/rust-v0.178.0",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "claude": {
-        "tested_cli_version": "2.1.347",
+        "tested_cli_version": "2.1.348",
         "command_reference": "https://code.claude.com/docs/en/commands",
         "documented_commands": {
           "cli": [
@@ -686,12 +686,12 @@
           "plugin": "deferred_phase2",
           "PostToolUse": "deferred_phase2"
         },
-        "latest_cli_version": "2.1.347",
-        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.347",
+        "latest_cli_version": "2.1.348",
+        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.348",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "dsh": {
-        "tested_cli_version": "0.3.0-rc.2",
+        "tested_cli_version": "0.3.0-rc.3",
         "version_alert_policy": "major_or_signal",
         "hook_protocol": "no_lifecycle_hooks",
         "sandbox_enforced": "native_file_sandbox",
@@ -732,10 +732,10 @@
           "--dump-default-config": "already_observed",
           "--dump-config-schema": "already_observed"
         },
-        "latest_cli_version": "0.3.0-rc.2",
-        "latest_desktop_version": "0.3.0-rc.2",
+        "latest_cli_version": "0.3.0-rc.3",
+        "latest_desktop_version": "0.3.0-rc.3",
         "release_source": "https://registry.npmjs.org/@deepseek-ai/dsh/latest",
-        "tested_desktop_version": "0.3.0-rc.2",
+        "tested_desktop_version": "0.3.0-rc.3",
         "tested_scope": "isolated_windows_wsl_version_help",
         "desktop_release_source": "https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml"
       }

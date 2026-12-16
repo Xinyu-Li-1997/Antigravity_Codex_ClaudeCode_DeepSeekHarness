@@ -50,6 +50,23 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn(f"## [{plugin_ver}]", changelog)
         self.assertRegex(citation, rf'(?m)^version:\s*"{re.escape(plugin_ver)}"\s*$')
 
+    def test_managed_non_ps1_files_use_lf_line_endings(self) -> None:
+        crlf_files: list[str] = []
+        for path in sorted(REPO_ROOT.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(REPO_ROOT)
+            if any(part in _IGNORE_DIRS for part in rel.parts):
+                continue
+            if path.suffix.lower() == ".ps1":
+                continue
+            raw = path.read_bytes()
+            if b"\x00" in raw:
+                continue
+            if b"\r" in raw:
+                crlf_files.append(rel.as_posix())
+        self.assertEqual(crlf_files, [], f"检出非 .ps1 受管文本文件含 CR/CRLF 行尾: {crlf_files}")
+
 
 if __name__ == "__main__":
     unittest.main()

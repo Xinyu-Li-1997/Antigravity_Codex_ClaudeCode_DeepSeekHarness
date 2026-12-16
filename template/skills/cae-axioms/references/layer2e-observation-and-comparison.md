@@ -1,36 +1,19 @@
-# 第 2E 层：观测推断、复合假设归因与全周期模型比较准则
+# 第 2E 层速查表：观测辨识、实验确认与对称评估
 
-第 2E 层（`L2E`）与 `L2H` 并行，互不交叉引用。本分册用于核查数值实验评估、多代理协作审读、观测失配归因、代码验证与实验确认分离，以及降阶、代理与自适应结构发现方法的全周期计算成本比较。
+第 2E 层（`L2E`）承载多组分系统观测可辨识性、复合假设受控消融归因、标定与确认分离以及同度量强基线全周期成本核算模型。本层单向依赖 `L0` 与 `L1`，与平级分支 `L2H` 严格互不引用，严禁混入任何流体力学、连续介质或热力学下位术语。案例细目见 `cases/cases.jsonl`，跨案例推导见 `docs/axiom-column/07-lossy-representations-ablation-and-fair-cost.md`。
 
-## 一、多对一映射不可区分性与同源有损表征多代理合取不可分性
+## 一、L2E 结构、定理与上游依赖表
 
-1. **单通道多对一不可区分性（`many_to_one_indistinguishable`）**：若评价判据仅经由多对一压缩映射 $f : X \to R$ 分解（`FactorsThrough X R f pred`），而原始对象空间中存在目标性质相反却落入同一像点的两个样本 $f(x_+) = f(x_-)$，则任何仅依赖像空间 $R$ 的判定谓词均不可能与目标性质等价。
-2. **多代理同源有损表征合取不可分性（`multi_agent_same_repr_conjunction_still_factored` 与 `multi_agent_same_repr_still_indistinguishable`）**：
-   - 在零公理构造性证明下，若多个独立审读代理（任意指标集 `Idx`）各自仅读取同一有损压缩映射 `proj : X → R` 的像，则这些代理的合取一致判定 `fun x => ∀ i, preds i x` 仍然经由同一个有损映射 `proj` 分解；
-   - 因此，让多个客户端代理在同一份压缩摘要上反复互审并形成一致意见，仅能检查格式与表述自洽，无法消除同像异质冲突；实质验收必须回查未压缩的原始源码、完整网格参数、原始数据或正交的编译与核验通道。
+| 概念与类别 | 上位依赖 | 核心签名与定理（`CoreSignatures.lean`） | 配套见证（`CaseWitnesses.lean`） |
+| --- | --- | --- | --- |
+| 同源有损表征多检验器不可分定理（`T`） | `L0` `factorsThrough_indexed_forall`、`many_to_one_indistinguishable` | `same_repr_multi_checker_nonseparable` | `scalar_sum_obs_collapses_component_fiber`（`(0, 1)` 与 `(1, 0)` 在加总观测通道下像值同为 `1`） |
+| 复合假设与多辅助通道观测失配模型（`D`） | `L0` `Entails` | `HolisticAblationBundle`、`holistic_mismatch_negates_conjunction` | `confounded_two_factor_change_blocks_unique_attribution` |
+| 单因子受控消融归因定理（`T`） | `L0` `conjunction_contrapositive` + `HolisticAblationBundle` | `single_factor_ablation_isolates_fault` | — |
+| 标定集与确认集严格分离准则（`D`） | `L0` `Disjoint` | `CalibrationValidationSeparation`、`validation_sample_not_in_calibration` | 配合 `L0` `forall_domain_overreach_counterexample` 阻断域外推广 |
+| 同度量标准强基线覆盖准则（`D`） | `L0` `Subset` | `SymmetricBaselineSpec`、`symmetric_baseline_preserves_qualification` | 配合 `L1` `subspace_approx_not_below_best_bound` 消解比较参照基线佯谬 |
+| 多查询全周期摊销成本比较定理（`T`） | `L1` `nonneg_list_sum_dominates_member` + `SymmetricBaselineSpec` | `AmortizedLifecycleCostSpec`、`amortized_lifecycle_cost_bounds`、`amortized_n_query_cost_bounds` | `weak_baseline_inflates_apparent_speedup_and_breakeven` |
 
-## 二、标定数据与确认数据分离条件
+## 二、本层禁入边界
 
-在计算流体力学与工程仿真评估中，必须严格区分两类独立活动并保持所用数据集合不相交（`disjoint_sets`）：
-
-1. **代码验证（Verification）**：核对离散程序是否按预期收敛阶求解所选定的偏微分方程，常用制造解方法、网格加密收敛阶与离散守恒误差检验。
-2. **实验确认（Validation）**：检验所选数学物理模型及本构假设对真实物理观测的吻合程度。
-
-用于调参、拟合或标定经验系数的样本集合不得再次充当独立确认样本；受限工况子集上的抽样通过亦不可违背第 0 层 `全称量词论域反变性` 无条件外推至未测超域。
-
-## 三、复合假设观测失配归因非唯一性
-
-- 在数值算例与物理观测比对中，预测结果由上位数学物理模型 $U$ 与辅助实现通道 $A$（离散格式、局部坐标选图、边值实现、本构闭合与数值参数）联合生成（见多态结构 `HolisticTestBundle U A Obs`）。
-- 观测或算例失配仅否定“上位模型有效 ∧ 辅助通道有效”的合取式（`duhem_quine_conjunction_refutation_only`），而同一观测失配既可能源于辅助通道故障（此时上位模型仍有效），也可能源于上位模型失效（此时辅助通道有效，见双侧有限见证 `duhem_quine_mismatch_not_unique_to_hyp`）。
-- 在尚未通过代码验证与受控消融独立排除辅助通道误差前，严禁由单次算例偏差直接断言上位数学物理模型不成立。
-
-## 四、全周期总计算成本比较条件
-
-本概念保留历史别名 `降阶与代理模型总计算成本比较条件` 与 `total_cost_comparison`，并推广覆盖所有降阶、代理、自适应与结构发现方法：
-
-- 当研究仅讨论逼近误差、泛化误差或结构性质而不主张总体计算效率优势时，不强制要求补充全周期成本核算。
-- 一旦文稿主张新方法具备总体计算效率优势或全周期加速比，总成本比较必须建立在**非空且存在基准达标任务的相同任务集**（$\exists t_0 \in T,\ Q_{\mathrm{base}}(t_0)$）与**不低于基准的精度质量达标前提**之上（见 `FullLifecycleAdvantage`），并在一般有序值域上显式登记全部非负开销分项：
-  1. 离线样本制备、特征提取、训练与超参搜索开销（`offline`）；
-  2. 结构发现、失败试探、回滚重算与独立验证开销（`discovery`）；
-  3. 在线求解或推理开销（`online`）。
-- 当上述非空达标前提成立且全周期总开销满足 $\mathrm{offline} + \mathrm{discovery} + \mathrm{online} \le \mathrm{baseTotal}$ 时，即可**充分推出**新方法非空达标，且在线开销、离线加发现总开销以及各单项均受基准全周期开销控制（见 `full_lifecycle_discovery_cost_comparison`）；反之，仅在线单步推理更快无法推出全周期成本优势（见有限反例 `online_only_speedup_not_full_lifecycle_advantage`）。
+- 严禁在 `L2E` 概念、定理名、见证构造与案例说明中引入阻力、流场、动量、压力、黏性、状态方程、伽利略变换、代表体元等 `L2H` 领域术语。
+- 严禁将仅在单一有损观测通道或弱基线上达标的经验结论放大为全域通用优势。

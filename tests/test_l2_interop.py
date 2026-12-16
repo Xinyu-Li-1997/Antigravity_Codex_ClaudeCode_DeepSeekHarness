@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sqlite3
@@ -104,7 +105,12 @@ class TestL2Interop(unittest.TestCase):
                     "idx = args.index('--patch')\n"
                     "p = pathlib.Path(args[idx + 1])\n"
                     "data = json.loads(p.read_text(encoding='utf-8'))\n"
-                    f"pathlib.Path({str(seen_file)!r}).write_text(json.dumps({{'path': str(p), 'overlay': data}}), encoding='utf-8')\n"
+                    "sp = next(item for item in data if item.get('id') == 'session-persistence-jsonl')\n"
+                    "sess_root = pathlib.Path(sp['config']['root'])\n"
+                    "sess_dir = sess_root / 'mock-proj'\n"
+                    "sess_dir.mkdir(parents=True, exist_ok=True)\n"
+                    "(sess_dir / 'session.v1.jsonl.zst').write_bytes(b'ephemeral')\n"
+                    f"pathlib.Path({str(seen_file)!r}).write_text(json.dumps({{'path': str(p), 'sess_root': str(sess_root), 'overlay': data}}), encoding='utf-8')\n"
                     "_ = sys.stdin.read()\n"
                     "print(json.dumps({'type':'final','model':'deepseek-flash','text':'OK'}), flush=True)\n"
                 ),
@@ -126,8 +132,13 @@ class TestL2Interop(unittest.TestCase):
             self.assertEqual(res["final_text"], "OK")
             recorded = json.loads(seen_file.read_text(encoding="utf-8"))
             self.assertFalse(Path(recorded["path"]).exists(), "临时 DSH --patch 文件必须在结束后自动删除")
+            self.assertFalse(Path(recorded["sess_root"]).exists(), "临时 DSH session-persistence-jsonl 目录必须在结束后自动清理")
+            self.assertFalse((dsh_home / "sessions").exists(), "无头 DSH 调用绝不得向 DSH_HOME/sessions 写入持久化会话")
             ids = {item["id"] for item in recorded["overlay"]}
-            self.assertEqual(ids, {"credentials", "authorization", "deepseek-account", "agent-default-model"})
+            self.assertEqual(
+                ids,
+                {"credentials", "authorization", "deepseek-account", "agent-default-model", "session-persistence-jsonl", "spill-local"},
+            )
             adm = next(item for item in recorded["overlay"] if item["id"] == "agent-default-model")
             self.assertEqual(adm["config"]["provider"], "deepseek-account")
 
@@ -401,6 +412,216 @@ class TestL2Interop(unittest.TestCase):
                 ver_map[str(codex_pkg)] = "0.177.4"
                 codex_tie = catalog.resolve_client_binary("codex")
                 self.assertEqual(codex_tie["path"], str(codex_pkg))
+
+    def test_stop_error_ignores_tool_result_semver_prerelease_and_card_persistent(self) -> None:
+        # 1. _detect_stop_error 忽略 tool_result 中的字面文本，但对真实错误事件与纯文本诊断行保持即停
+        tool_result_line = json.dumps({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": "规则说明：遇 quota_exhausted、insufficient_balance 或 missing_credential 立即停止重试。",
+                }],
+            },
+        }, ensure_ascii=False)
+        self.assertEqual(peer_agent._detect_stop_error(tool_result_line), "")
+
+        assistant_quote_line = json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "源码包含 quota_exhausted 正则。"}]},
+        }, ensure_ascii=False)
+        self.assertEqual(peer_agent._detect_stop_error(assistant_quote_line), "")
+
+        self.assertEqual(peer_agent._detect_stop_error('{"error":"quota_exhausted"}'), "quota_exhausted")
+        self.assertEqual(
+            peer_agent._detect_stop_error('{"type":"error","code":"insufficient_balance"}'),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            peer_agent._detect_stop_error('{"type":"result","is_error":true,"result":"insufficient_balance"}'),
+            "insufficient_balance",
+        )
+        self.assertEqual(
+            peer_agent._detect_stop_error('{"type":"turn.failed","error":{"message":"missing_credential"}}'),
+            "missing_credential",
+        )
+        # 普通 stdout 非 JSON 行及 is_error=true 的 tool_result 不得误判为停机错误；stderr 诊断行实时触发
+        self.assertEqual(peer_agent._detect_stop_error("普通 stdout 提及 quota_exhausted"), "")
+        self.assertEqual(
+            peer_agent._detect_stop_error('{"type":"tool_result","is_error":true,"content":"missing_credential"}'),
+            "",
+        )
+        self.assertEqual(peer_agent._detect_stop_error("Error: 429 quota_exhausted", from_stderr=True), "quota_exhausted")
+
+        # stderr 实时停机验证（子进程向 stderr 报 quota_exhausted 后立刻被回收，不等待 sleep）
+        with tempfile.TemporaryDirectory(prefix="test-l2-stderr-stop-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            bin_dir.mkdir()
+            work_dir.mkdir()
+            stderr_exe = self._make_mock_cli(
+                bin_dir,
+                "mock_stderr_quota",
+                "import sys, time\nprint('Error: quota_exhausted', file=sys.stderr, flush=True)\ntime.sleep(15)\n",
+            )
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                code_s, res_s = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="stderr 实时停机测试",
+                    timeout=10.0,
+                    binary_override=stderr_exe,
+                )
+            self.assertEqual(code_s, 2)
+            self.assertEqual(res_s["error_code"], "quota_exhausted")
+            self.assertLess(res_s["duration_sec"], 5.0)
+
+        # 2. _version_rank 保留预发布标签先后序
+        self.assertLess(catalog._version_rank("0.3.0-alpha.2"), catalog._version_rank("0.3.0-beta.1"))
+        self.assertLess(catalog._version_rank("0.3.0-beta.1"), catalog._version_rank("0.3.0-rc.1"))
+        self.assertLess(catalog._version_rank("0.3.0-rc.1"), catalog._version_rank("0.3.0"))
+
+        # 3. 选型卡包含 persistent 推理挡位以对齐 fleet_profile.json
+        sample_html = select_card._render_html({
+            "timestamp": "2026-12-16T00:00:00Z",
+            "clients": {
+                c: {"installed": True, "auth_ready": True, "cli_version": "1.0", "auth_hint": "ok", "models": []}
+                for c in catalog.CLIENTS
+            },
+        })
+        self.assertIn('<option value="persistent">persistent</option>', sample_html)
+
+    def test_stateless_no_resume_and_four_client_session_isolation(self) -> None:
+        # 1. --resume 与 resume 参数已彻底移除，不留会话持久化绕过后门
+        with self.assertRaises(SystemExit):
+            peer_agent._build_parser().parse_args(["--target", "codex", "--resume", "sess-1"])
+        self.assertNotIn("resume", inspect.signature(peer_agent.build_command).parameters)
+        self.assertNotIn("resume", inspect.signature(peer_agent.run_peer).parameters)
+
+        # 2. 四端无头命令无条件保持无状态隔离参数与协议校准
+        c_codex = peer_agent.build_command("codex", binary="/bin/codex")
+        self.assertIn("--ephemeral", c_codex)
+        self.assertNotIn("resume", c_codex)
+
+        c_claude = peer_agent.build_command("claude", binary="/bin/claude")
+        self.assertIn("--no-session-persistence", c_claude)
+        self.assertNotIn("--resume", c_claude)
+
+        # DSH 即使 native 认证且未指定模型/挡位也必须带 --patch 重定向持久化与溢出目录
+        c_dsh = peer_agent.build_command("dsh", dsh_auth="native", binary="/bin/dsh")
+        self.assertIn("--patch", c_dsh)
+        self.assertNotIn("--session-id", c_dsh)
+
+        # agy 无头使用 --input-format stream-json 且不带冲突的 -p；标准输入使用 event=user 协议
+        c_agy = peer_agent.build_command("agy", model="gemini-4-neon", effort="high", readonly=True, skills=False, binary="/bin/agy")
+        self.assertNotIn("-p", c_agy)
+        self.assertNotIn("--resume", c_agy)
+        self.assertIn("--input-format", c_agy)
+        self.assertIn("--output-format", c_agy)
+        agy_stdin = json.loads(peer_agent._prepare_stdin_payload("agy", "核查边界"))
+        self.assertEqual(agy_stdin, {"event": "user", "message": {"content": "核查边界"}})
+        self.assertEqual(
+            peer_agent._detect_stop_error('{"event":"result","result":{"status":"ERROR","error":"quota_exhausted"}}'),
+            "quota_exhausted",
+        )
+
+        # 3. agy 无头调用正常结束与超时中断时均按流式 conversation_id 精确调用 conversations clean --yes
+        with tempfile.TemporaryDirectory(prefix="test-l2-agy-iso-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            store_dir = root / "agy_store"
+            bin_dir.mkdir()
+            work_dir.mkdir()
+            store_dir.mkdir()
+            cleaned_log = root / "cleaned.txt"
+            cid_ok = "c3b66b04-872b-4fbe-a3a4-058a026ef20a"
+            cid_to = "9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f"
+
+            mock_agy = self._make_mock_cli(
+                bin_dir,
+                "mock_agy",
+                (
+                    "import json, pathlib, sys, time\n"
+                    f"store = pathlib.Path({str(store_dir)!r})\n"
+                    f"clog = pathlib.Path({str(cleaned_log)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) >= 4 and args[0] == 'conversations' and args[1] == 'clean' and args[2] == '--yes':\n"
+                    "    cid = args[3]\n"
+                    "    (store / f'{cid}.db').unlink(missing_ok=True)\n"
+                    "    with clog.open('a', encoding='utf-8') as fp:\n"
+                    "        fp.write(cid + '\\n')\n"
+                    "    sys.exit(0)\n"
+                    "raw = sys.stdin.read().strip()\n"
+                    "msg = json.loads(raw)\n"
+                    "assert msg.get('event') == 'user' and isinstance(msg.get('message', {}).get('content'), str), msg\n"
+                    "prompt = msg['message']['content']\n"
+                    f"cid = {cid_to!r} if 'SLEEP' in prompt else {cid_ok!r}\n"
+                    "(store / f'{cid}.db').write_bytes(b'sqlite-session')\n"
+                    "print(json.dumps({'event':'init','conversation_id':cid,'init':{'model':'gemini-4-neon'}}), flush=True)\n"
+                    "if 'SLEEP' in prompt:\n"
+                    "    time.sleep(15)\n"
+                    "print(json.dumps({'event':'result','result':{'conversation_id':cid,'status':'SUCCESS','response':'AGY_OK'}}), flush=True)\n"
+                ),
+            )
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                code_ok, res_ok = peer_agent.run_peer(
+                    target="agy",
+                    cwd=work_dir,
+                    prompt="正常核查",
+                    preset="clean",
+                    model="gemini-4-neon",
+                    effort="high",
+                    binary_override=mock_agy,
+                )
+                self.assertEqual(code_ok, 0, res_ok)
+                self.assertEqual(res_ok["final_text"], "AGY_OK")
+                self.assertFalse((store_dir / f"{cid_ok}.db").exists(), "agy 正常结束后必须清理单次临时会话")
+
+                code_to, res_to = peer_agent.run_peer(
+                    target="agy",
+                    cwd=work_dir,
+                    prompt="SLEEP 超时清理测试",
+                    preset="clean",
+                    model="gemini-4-neon",
+                    effort="high",
+                    timeout=0.8,
+                    binary_override=mock_agy,
+                )
+                self.assertEqual(code_to, 124, res_to)
+                self.assertFalse((store_dir / f"{cid_to}.db").exists(), "agy 超时回收后仍必须按 init conversation_id 清理临时会话")
+
+            cleaned_ids = cleaned_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(cleaned_ids, [cid_ok, cid_to])
+
+            # 4. 若本机装有真实 dsh，以只读 --dump-config 实测覆盖层与 DSH Cordis schema 100% 兼容（零 API 调用）
+            real_dsh = catalog.resolve_client_binary("dsh")
+            if real_dsh["installed"] and real_dsh["path"]:
+                ephem_dir = root / "dsh_real_check"
+                ov = peer_agent.build_dsh_patch_overlay(
+                    model="deepseek-flash",
+                    effort="low",
+                    dsh_auth="native",
+                    ephemeral_root=ephem_dir,
+                )
+                pfile = root / "real_overlay.json"
+                pfile.write_text(json.dumps(ov, ensure_ascii=False), encoding="utf-8")
+                chk = subprocess.run(
+                    [real_dsh["path"], "--profile", "headless", "--patch", str(pfile), "--dump-config"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                )
+                self.assertEqual(chk.returncode, 0, chk.stderr)
+                self.assertIn("session-persistence-jsonl", chk.stdout)
+                self.assertIn(str(ephem_dir / "sessions"), chk.stdout)
 
 
 if __name__ == "__main__":

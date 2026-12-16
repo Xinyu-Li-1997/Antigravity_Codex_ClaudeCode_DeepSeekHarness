@@ -1,7 +1,7 @@
 {
   "repository": "Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
   "workflow": ".github/workflows/ci.yml",
-  "through": "V6.1.3",
+  "through": "V6.2.0",
   "missing_evidence": null,
   "versions": [
     {
@@ -1405,6 +1405,57 @@
         "source": "zenodo",
         "compared_to": "archive",
         "verified_files": 189,
+        "checks": [
+          "path",
+          "size",
+          "sha1_git",
+          "sha256"
+        ]
+      }
+    },
+    {
+      "tag": "V6.2.0",
+      "commit": "eede0d828f78b0c216b1f080ad7af58e98e8a6b8",
+      "tag_object": "5b2e4717e87e3ee67f95d3a41ae3ecd65c470492",
+      "tree": "1b6aa21d3423eac6f7b2decaeb069407aec86b5c",
+      "release_id": 484638928,
+      "immutable": true,
+      "published_at": "2026-12-16T10:46:51Z",
+      "plugin_version": "6.2.0",
+      "github_tag_verified": true,
+      "github_commit_verified": true,
+      "main": {
+        "run_id": 49776915382,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 49777793961,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "archive": {
+        "doi": "10.5281/zenodo.25285189",
+        "size": 682907,
+        "sha256": "a47137b0bab0aa45e12ed5b88b8cfd67ee8c92940d99b50f401a86bbedc36f12",
+        "file_count": 106,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "timestamp": {
+        "tsa": "sectigo",
+        "issued_at": "2026-12-16T10:52:03Z",
+        "archive_sha256": "a47137b0bab0aa45e12ed5b88b8cfd67ee8c92940d99b50f401a86bbedc36f12",
+        "request_sha256": "b886ba4d5e07cedf5b5c01745405d4496bccb93a97b5ff2636312db9db4e9eb3",
+        "response_sha256": "51ad9cdc6a3cf5dd84de4fd59aae2a37d930325a3055fac6a6968496b9a5a5fc"
+      },
+      "software_heritage": {
+        "swhid": "swh:1:dir:477c90086fc1e785ffc0d8d5a0d90df2ffb680f1;origin=https://doi.org/10.5281/zenodo.24293507;visit=swh:1:snp:3c909b0be118517bda9a2360cc10374c95f0b2de;anchor=swh:1:rel:fd71dec68167daa45fb82b568b036bdefa36d4b2;path=Xinyu-Li-1997-Antigravity_Codex_ClaudeCode_DeepSeekHarness-5b2e471",
+        "source": "zenodo",
+        "compared_to": "archive",
+        "verified_files": 106,
         "checks": [
           "path",
           "size",

@@ -41,7 +41,7 @@ last_reorganized_at: 2026-12-15T18:00:00Z
 ### 四客户端读取约定
 
 - **Codex、Claude Code**：首轮 `UserPromptSubmit` 与 `SessionStart`（压缩或恢复）自动静默注入 `.cae/project_anchors.md` 与本会话历轮原话。
-- **Antigravity**：仅在新 `CHECKPOINT` 压缩恢复、任务清单全部完成或 `[plan review]` 收尾前单次静默注入 `.cae/project_anchors.md` 与核对清单，清单推进过程中不重复打扰。
+- **Antigravity**：仅在新 `CHECKPOINT` 压缩恢复、任务清单全部完成或 `[plan review]` 收尾前单次静默注入 `.cae/project_anchors.md` 与核对清单，清单推进过程中不重复干扰。
 - **DeepSeek Harness（DSH）**：不注册外部生命周期钩子；开启新课题会话或手动压缩上下文后，请显式提示 DSH 手动读取 `.cae/project_anchors.md`（例如：“请先读取 `.cae/project_anchors.md` 再开始本轮任务”）。
 
 ## 二、四客户端原生交互对照
@@ -56,6 +56,19 @@ last_reorganized_at: 2026-12-15T18:00:00Z
 | DeepSeek Harness（DSH） | `plan`、`goal`、`compact`、`subagent`、`workflow`、`ask_user` | `~/.dsh/skills/` |
 
 前三端默认提供三类只读子代理卡片（`readonly-reader`、`readonly-collaborator`、`readonly-auditor`）与指向其他三端的跨端卡片（`peer-*`）。
+
+### 四客户端原生规划模式临时计划机制对比
+
+四款客户端在复杂多阶段任务中均具备独立的规划模式与会话级临时计划能力，用于避免在课题仓库内堆叠一次性的计划草稿文件：
+
+| 客户端 | 规划入口 | 临时计划载体与可见位置 | 生命周期与转正方式 |
+| --- | --- | --- | --- |
+| **Antigravity** | `/plan` | 会话专属产出目录中的 `implementation_plan.md` 与 `walkthrough.md`，自动展示于对话侧边栏 Artifacts 列表 | 随当前会话独立留存，不污染课题工作区；仅在用户明确要求入库时另存为仓库文档 |
+| **Codex** | `/plan` | 规划模式只读回合内输出结构化计划并由 `update_plan` 维护实时进度列表 | 仅存于当前会话状态，不写入课题仓库；确认后转入执行阶段 |
+| **Claude Code** | `/plan` | 客户端内置规划目录中的会话级临时计划文档，切入执行前呈交用户审阅 | 随会话独立管理，不污染课题仓库目录；按需由用户决定是否整理为正式文档 |
+| **DeepSeek Harness（DSH）** | `plan` | 会话上下文内只读生成分步计划与核验清单 | 随当前会话维护，不自动落入仓库源码树；确认后执行 |
+
+本仓库连续性钩子（`L1`）已针对 Antigravity 只读规划回合完成兼容适配，规划期间不插入干扰性收尾提示，并保留对规划引出句悬空中断的确定性单次续接。
 
 ## 三、零上下文跨端选型与调用
 
@@ -84,8 +97,8 @@ last_reorganized_at: 2026-12-15T18:00:00Z
 ![受控术语公理机器与双层活档案单向结构](assets/axiom-machine-panorama.svg)
 
 - **论文与技术文档写作**：启用 `cae-writing` 技能，遵循“科学问题提纲 → 完整前提与图表事实清单 → 独立上下文连贯成稿”三阶段流程，按体裁加载 `references/` 中的专业参考手册，成稿后回查源码与实验数据。
-- **核心推导前提核验**：在需要严格区分纯数学定理与可选建模假设的学术论文或核心推导章节中，按需调用 `cae-axioms` 执行 `verify`、`verify-cases`、`export-lean --check`、`slice`、`audit-doc`、`audit-anchors` 与 `audit-lean --run-lean`。其中 `verify-cases` 联合核验公共案例库 `cases/cases.jsonl` 与可选本地 `cases/cases.local.jsonl`。核验流程生成《前提假设与待定项核对表》，并经固定版本 **Lean 4.36.0** 内核重放；已安装技能的完整命令见各端 `cae-axioms/SKILL.md`。
-- **跨设备历史归档**：按[私人历史库指南](private-history.md)独立接入 `cae-history`，在各设备分别同步与本机检索；只读时间窗口增量盘点与离线诊断细则见[私人历史库指南](private-history.md#四只读时间窗口增量盘点since)。
+- **核心推导前提核验与专题专栏**：在需要严格区分纯数学定理与可选建模假设的学术论文或核心推导章节中，按需调用 `cae-axioms` 执行 `verify`、`verify-cases`、`export-lean --check`、`export-cases --check`、`slice`（支持 `--kind`、`--pack`、`--axis`、`--limit` 多维筛选）、`audit-doc`、`audit-anchors`、`verify-column` 与 `audit-lean --run-lean`（支持通过 `--target <Mod>=<File.lean>` 审计外部课题 Lean 模块）。其中 `verify-cases` 联合核验由八大机制分册单源编译的公共案例库 `cases/cases.jsonl` 与可选本地 `cases/cases.local.jsonl`。系统性的跨学科机制辨析与 Lean 4.36.0 构造性见证对照请参阅[公理机器专栏总序](axiom-column/00-index-and-methodology.md)；已安装技能的完整命令见各端 `cae-axioms/SKILL.md`。
+- **跨设备历史归档**：按[私人历史库指南](private-history.md)独立接入 `cae-history`，在各设备分别同步与本机检索；离线只读诊断细则见[私人历史库指南第三节](private-history.md#三日常同步全量回填关键词检索与定时补扫)，只读时间窗口增量盘点细则见[第四节](private-history.md#四只读时间窗口增量盘点since)。
 
 ### 双层活档案按需点名重整流程
 
@@ -108,7 +121,7 @@ last_reorganized_at: 2026-12-15T18:00:00Z
 4. **分层确定性核验**：按实际改动范围运行校验脚本：
 
    ```powershell
-   # 仅修订课题活档案时，必跑四节结构、单源指针与防污染核验
+   # 仅修订课题活档案时，须运行四节结构、单源指针与防污染核验
    <Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-axioms/scripts/cae_axioms.py" audit-anchors --file .cae/project_anchors.draft.md --repo-root .
 
    # 若同步扩充本地 cases.local.jsonl 或修订上游词表与 Lean 定理，追加执行：

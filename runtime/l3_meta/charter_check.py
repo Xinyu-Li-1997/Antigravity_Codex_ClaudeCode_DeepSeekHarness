@@ -43,7 +43,7 @@ _BANNED_TERMS: tuple[str, ...] = (
     "造轮子", "明牌", "裸用", "野字", "雪崩", "伪证万物", "实跑", "真内核", "强检",
     "硬契约", "事件契约", "预设契约", "钩子契约", "唯一真源", "单源真源", "版本真源",
     "对等工兵", "指定异端", "异端协作", "薄入口",
-    "锚定", "黑洞", "巡检", "套娃",
+    "锚定", "黑洞", "巡检", "套娃", "冒充",
 )
 
 _RETIRED_TOKENS: tuple[str, ...] = (
@@ -265,7 +265,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
         r"(?<![A-Za-z0-9_.:/-])/(?:plan|grill-me|goal|boost|teamwork|swarm|browser|schedule|compact|review|code-review|agents|hooks|skills|run-workflow|cae-[a-z-]+)\b"
     )
     client_exclusive_tokens: dict[str, tuple[str, ...]] = {
-        "antigravity": ("ask_question", "invoke_subagent", "run_workflow", "PreInvocation"),
+        "antigravity": ("ask_question", "exit_plan_mode", "invoke_subagent", "run_workflow", "PreInvocation"),
         "codex": ("spawn_agent", "skip_host_skill_discovery", "$cae-"),
         "claude": ("--worktree", "CC Switch 激活卡片"),
         "dsh": ("native_file_sandbox",),
@@ -351,7 +351,12 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         "skills/cae-axioms/lexicon/concepts.jsonl",
                         "skills/cae-axioms/lean/CoreSignatures.lean",
                         "skills/cae-axioms/lean/GeneratedLexicon.lean",
+                        "skills/cae-axioms/lean/CaseWitnesses.lean",
                         "skills/cae-axioms/lean/KernelAudit.lean",
+                        "skills/cae-axioms/references/layer0-logic-and-grammar.md",
+                        "skills/cae-axioms/references/layer1-math-and-computation.md",
+                        "skills/cae-axioms/references/layer2h-optional-hypotheses.md",
+                        "skills/cae-axioms/references/layer2e-observation-and-comparison.md",
                     ])
                 else:
                     leaked_research = [
@@ -801,8 +806,8 @@ def _check_l0_carrier_purity(repo: Path) -> list[str]:
                 issues.append(f"GeneratedLexicon.lean 缺少 L0 概念导出声明 [{cid} {name}]")
                 continue
             for match in matches:
-                if re.search(r"\b(?:Int|Nat)\b", match.group(0)):
-                    issues.append(f"GeneratedLexicon.lean 中 L0 概念含具体算术载体 [{cid} {name}]")
+                if re.search(r"\b(?:Int|Nat|Bool)\b", match.group(0)):
+                    issues.append(f"GeneratedLexicon.lean 中 L0 概念含具体算术或布尔载体 [{cid} {name}]")
     return issues
 
 
@@ -853,6 +858,8 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
 
     for script_path, subcmd, sub_flags, label in (
         (cli, "audit-anchors", ("--file", "--repo-root"), "cae_axioms.py"),
+        (cli, "export-cases", ("--packs-dir", "--output", "--check"), "cae_axioms.py"),
+        (cli, "verify-column", ("--column-dir", "--denylist"), "cae_axioms.py"),
         (cli, "export-panorama", ("--output", "--check"), "cae_axioms.py"),
         (hist_cli, "since", ("--after", "--until", "--cwd", "--with-user-turns"), "cae_history.py"),
     ):
@@ -888,7 +895,14 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
         issues.extend(local_errs)
         all_case_rows.extend(local_rows)
 
-    for args in (["verify"], ["verify-cases"], ["export-lean", "--check"], ["export-panorama", "--check"]):
+    for args in (
+        ["verify"],
+        ["verify-cases"],
+        ["export-lean", "--check"],
+        ["export-cases", "--check"],
+        ["verify-column"],
+        ["export-panorama", "--check"],
+    ):
         proc, perr = _run_checked_subprocess([sys.executable, "-B", "-X", "utf8", str(cli), *args], repo, 30)
         if proc is None:
             issues.append(f"cae_axioms.py {' '.join(args)} 异常: {perr}")
@@ -926,7 +940,16 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
         issues.append("缺少 KernelAudit.lean")
     else:
         ka_txt = ka.read_text(encoding="utf-8-sig")
-        for token in ("Kernel.Environment.replay", "Lean.collectAxioms", "implicit_binder_decls", "hasNonDefaultBinderInForallSpine", "theorem_names"):
+        for token in (
+            "Kernel.Environment.replay",
+            "Lean.collectAxioms",
+            "implicit_binder_decls",
+            "hasNonDefaultBinderInForallSpine",
+            "dead_struct_fields",
+            "unused_premise_decls",
+            "decl_used_constants",
+            "theorem_names",
+        ):
             if token not in ka_txt:
                 issues.append(f"KernelAudit.lean 缺少关键审计项: {token}")
 
@@ -960,21 +983,24 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
                     ver_val = lres.get("lean_version")
                     ver_str = ver_val if isinstance(ver_val, str) else ""
                     kr = lres.get("kernel_report")
+                    dep_align = lres.get("dependency_alignment")
                     if (
                         lres.get("ok") is not True
                         or lres.get("lean_executed") is not True
                         or not _is_exact_lean_436_version(ver_str)
                         or not isinstance(kr, dict)
                         or kr.get("ok") is not True
+                        or not isinstance(dep_align, dict)
+                        or dep_align.get("ok") is not True
                     ):
-                        issues.append(f"Lean 4.36.0 内核重放未达标: {ver_str or lres.get('error')}")
+                        issues.append(f"Lean 4.36.0 内核重放或依赖一致核对未达标: {ver_str or lres.get('error')}")
                     else:
                         raw_mods = kr.get("modules")
                         replay_issues: list[str] = []
                         seen_mods: dict[str, dict[str, Any]] = {}
-                        if not isinstance(raw_mods, list) or len(raw_mods) != 2:
+                        if not isinstance(raw_mods, list) or len(raw_mods) != 3:
                             replay_issues.append(
-                                f"Lean 内核重放 modules 必须恰含 2 项: actual={len(raw_mods) if isinstance(raw_mods, list) else type(raw_mods).__name__}"
+                                f"Lean 内核重放 modules 必须恰含 3 项: actual={len(raw_mods) if isinstance(raw_mods, list) else type(raw_mods).__name__}"
                             )
                         else:
                             for m in raw_mods:
@@ -988,8 +1014,9 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
                                 seen_mods[mkey] = m
 
                         replayed_core_thms: set[str] = set()
+                        replayed_witness_thms: set[str] = set()
                         replayed_all_thms: set[str] = set()
-                        for mname in ("CoreSignatures", "GeneratedLexicon"):
+                        for mname in ("CoreSignatures", "GeneratedLexicon", "CaseWitnesses"):
                             mobj = seen_mods.get(mname)
                             if not isinstance(mobj, dict):
                                 replay_issues.append(f"Lean 内核重放报告缺少必需模块: {mname}")
@@ -1008,6 +1035,8 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
                                 "init_decls",
                                 "implicit_binder_decls",
                                 "vacuous_decls",
+                                "dead_struct_fields",
+                                "unused_premise_decls",
                             ):
                                 if mobj.get(empty_list_key) != []:
                                     replay_issues.append(f"Lean 模块 {mname} {empty_list_key} 非空列表: {mobj.get(empty_list_key)}")
@@ -1041,12 +1070,63 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
                             replayed_all_thms.update(mthms)
                             if mname == "CoreSignatures":
                                 replayed_core_thms.update(mthms)
+                            elif mname == "CaseWitnesses":
+                                replayed_witness_thms.update(mthms)
 
                         for crow in all_case_rows:
                             for thm in crow.get("lean_theorems") or []:
-                                target_set = replayed_core_thms if str(thm).startswith("CaeAxioms.Core.") else replayed_all_thms
-                                if thm not in target_set:
+                                tstr = str(thm)
+                                if tstr.startswith("CaeAxioms.Core."):
+                                    target_set = replayed_core_thms
+                                elif tstr.startswith("CaeAxioms.Witnesses."):
+                                    target_set = replayed_witness_thms
+                                else:
+                                    target_set = replayed_all_thms
+                                if tstr not in target_set:
                                     replay_issues.append(f"案例 {crow.get('case_id')} 引用的定理未通过 Lean 4.36.0 内核重放: {thm}")
+
+                        col_dir = repo / "docs" / "axiom-column"
+                        if col_dir.is_dir():
+                            for col_md in sorted(col_dir.glob("*.md")):
+                                col_lines = col_md.read_text(encoding="utf-8-sig").replace("\r\n", "\n").split("\n")
+                                in_thms = False
+                                if col_lines and col_lines[0].strip() == "---":
+                                    for cln in col_lines[1:]:
+                                        cst = cln.strip()
+                                        if cst == "---":
+                                            break
+                                        if cst.startswith("lean_theorems:"):
+                                            rest = cst[len("lean_theorems:"):].strip()
+                                            if rest.startswith("[") and rest.endswith("]"):
+                                                for item in rest[1:-1].split(","):
+                                                    tstr = item.strip().strip('"').strip("'")
+                                                    if tstr:
+                                                        if tstr.startswith("CaeAxioms.Core."):
+                                                            tset = replayed_core_thms
+                                                        elif tstr.startswith("CaeAxioms.Witnesses."):
+                                                            tset = replayed_witness_thms
+                                                        else:
+                                                            tset = replayed_all_thms
+                                                        if tstr not in tset:
+                                                            replay_issues.append(f"专栏 {col_md.name} 引用的定理未通过 Lean 4.36.0 内核重放: {tstr}")
+                                                in_thms = False
+                                            else:
+                                                in_thms = True
+                                            continue
+                                        if in_thms:
+                                            if cst.startswith("- "):
+                                                tstr = cst[2:].strip().strip('"').strip("'")
+                                                if tstr:
+                                                    if tstr.startswith("CaeAxioms.Core."):
+                                                        tset = replayed_core_thms
+                                                    elif tstr.startswith("CaeAxioms.Witnesses."):
+                                                        tset = replayed_witness_thms
+                                                    else:
+                                                        tset = replayed_all_thms
+                                                    if tstr not in tset:
+                                                        replay_issues.append(f"专栏 {col_md.name} 引用的定理未通过 Lean 4.36.0 内核重放: {tstr}")
+                                            elif cst and not cst.startswith("#"):
+                                                in_thms = False
 
                         if replay_issues:
                             issues.extend(replay_issues)

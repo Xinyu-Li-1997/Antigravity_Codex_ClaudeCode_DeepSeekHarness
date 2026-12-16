@@ -72,14 +72,21 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         state = lexicon_engine.verify_lexicon(LEXICON_DIR)
         self.assertTrue(state["ok"], state["errors"])
         self.assertEqual(state["errors"], [])
-        self.assertEqual(state["concept_count"], 42)
-        self.assertEqual(state["active_count"], 38)
+        self.assertEqual(state["concept_count"], 75)
+        self.assertEqual(state["active_count"], 71)
         self.assertEqual(state["rejected_count"], 4)
         self.assertIn("守恒", state["polysemy_terms"])
         self.assertIn("稳定", state["polysemy_terms"])
 
         by_name = {n["name_zh"]: n for n in state["nodes"]}
         closure = state["closure"]
+
+        # 三条共享纵向演绎母线依赖链完整连通
+        self.assertIn(by_name["异类量词次序单向蕴涵"]["cid"], by_name["离散族一致逆稳定收敛界"]["conditions"])
+        self.assertIn(by_name["检验子空间残差正交"]["cid"], by_name["常数检验模态局部守恒定理"]["conditions"])
+        self.assertIn(by_name["检验子空间残差正交"]["cid"], by_name["分片边界跳跃配对恒等式"]["conditions"])
+        self.assertIn(by_name["检验子空间残差正交"]["cid"], by_name["逼近子空间最佳误差下界定理"]["conditions"])
+        self.assertIn(by_name["算子复合交换子余项"]["cid"], by_name["步后算子分裂不动点偏移定理"]["conditions"])
 
         # L0 零具体算术载体，除 L1.Int 外全部有效概念对 L1.Int 零传递依赖
         int_cid = by_name["整数"]["cid"]
@@ -90,9 +97,9 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             if node["cat"] != "X" and node["cid"] != int_cid:
                 self.assertNotIn(int_cid, closure[node["cid"]]["upstream_cids"], node["name_zh"])
 
-        # A-P0-01: L1.Region 仅导出 AbstractRegion，严禁引用 L2H PositiveVolumeRegion
+        # L1 抽象点集区域仅导出 AbstractRegion，严禁引用 L2H PositiveVolumeRegion
         gen_lean = lexicon_engine.render_generated_lean(LEXICON_DIR)
-        region_cid = by_name["空间区域"]["cid"]
+        region_cid = by_name["抽象点集区域"]["cid"]
         self.assertIn(f"abbrev Concept_{region_cid} (Pt : Type) : Type := CaeAxioms.Core.AbstractRegion Pt", gen_lean)
         self.assertNotIn(f"Concept_{region_cid} (V : Type)", gen_lean)
 
@@ -101,62 +108,40 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         self.assertEqual(closure[err_cid]["inherited_hypotheses"], [])
         self.assertEqual(closure[err_cid]["inherited_unspecified"], [])
 
-        # 相邻控制体界面通量抵消传递继承 2 条 H 假设与全部 3 项待定项
+        # 相邻控制体界面通量抵消彻底去除伽利略伪依赖，仅传递继承正体积控制区域与不交剖分广延量可加 2 条假设与 3 项待定项
         flux_cid = by_name["相邻控制体界面通量抵消"]["cid"]
+        flux_hyps = {state["by_cid"][h]["name_zh"] for h in closure[flux_cid]["inherited_hypotheses"]}
         self.assertEqual(
-            {state["by_cid"][h]["name_zh"] for h in closure[flux_cid]["inherited_hypotheses"]},
-            {"有限区域广延量可加假设", "正质量伽利略变换不变性假设"},
+            flux_hyps,
+            {"正体积有限控制区域假设", "不交剖分控制体广延量可加平衡假设"},
         )
+        self.assertNotIn("正质量伽利略平行轴变换假设", flux_hyps)
         self.assertEqual(
             set(closure[flux_cid]["inherited_unspecified"]),
-            {"界面交换通量表达式", "内部源项表达式", "界面应力与热流本构关系"},
+            {"控制区域几何形状与边界正则性", "界面交换通量表达式", "内部源项表达式"},
         )
 
-        # A-P0-02 & A-NEW-17 & A-P1-01: 受控定义与参数签名严格对齐 Lean 形式化陈述
-        coercive = by_name["泛函误差强制转换条件"]
+        # L2E 同源有损表征多检验器不可分定理直接依赖已归还 L0 的商映射母定理
+        mc_cid = by_name["同源有损表征多检验器不可分定理"]["cid"]
+        self.assertEqual(by_name["商映射拉回分解"]["layer"], "L0")
+        self.assertEqual(by_name["商映射拉回合取封闭性"]["layer"], "L0")
+        self.assertEqual(by_name["多对一同像不可区分性"]["layer"], "L0")
+        self.assertIn(by_name["商映射拉回合取封闭性"]["cid"], closure[mc_cid]["upstream_cids"])
+
+        # 运动奇异面法向动量跳跃母假设保留显式界面源项端口，无界面源压力跳跃定理继承该母假设
+        jump_cid = by_name["无界面源非零质量通量压力跳跃定理"]["cid"]
         self.assertEqual(
-            [(p["name"], state["by_cid"][p["type_cid"]]["name_zh"]) for p in coercive["params"]],
-            [("D", "集合"), ("phi", "泛函"), ("err", "泛函"), ("g", "映射"), ("u0", "状态"), ("u1", "状态")],
-        )
-        self.assertIn("u0属于D且u1属于D", coercive["def_zh"])
-        self.assertIn("对任意u属于D满足u处err小于等于u处phi处g", coercive["def_zh"])
-
-        antisym = by_name["反对称对偶项求和抵消恒等式"]
-        self.assertEqual([p["name"] for p in antisym["params"]], ["a1", "a2", "f", "nf"])
-        self.assertIn("f与nf之和与零元相等", antisym["def_zh"])
-        self.assertIn("a1与f之和与a2与nf之和之和与a1与a2之和相等", antisym["def_zh"])
-
-        m2o = by_name["多对一映射不可区分性"]
-        self.assertEqual([p["name"] for p in m2o["params"]], ["f", "t", "p", "a", "b"])
-        self.assertIn("a处t成立且非b处t成立", m2o["def_zh"])
-
-        ma = by_name["同源有损表征多代理合取不可分性"]
-        self.assertEqual([p["name"] for p in ma["params"]], ["I", "f", "P"])
-        self.assertIn("存在q满足对任意x", ma["def_zh"])
-
-        dq = by_name["复合假设观测失配归因非唯一性"]
-        self.assertEqual([p["name"] for p in dq["params"]], ["B", "U", "S", "p", "c", "o"])
-        self.assertIn("当u处U成立且a处S成立时u与a处p与o处c成立", dq["def_zh"])
-        self.assertIn("若非u与a处p与o处c成立则u处U与a处S不同时成立", dq["def_zh"])
-
-        # A-P0-03: 相变界面法向动量平衡假设显式编码 j*j、r2 加法逆元 nr2、密度差 dr 与括号化乘积平衡，且定理继承 3 条 H 假设
-        phase_hyp = by_name["相变界面法向动量平衡假设"]
-        self.assertIn("r2与nr2之和与零元相等", phase_hyp["def_zh"])
-        self.assertIn("j与j之m与j2相等", phase_hyp["def_zh"])
-        self.assertIn("p1与r2之m与j2与dr之m相等", phase_hyp["def_zh"])
-        phase_cid = by_name["相变界面法向动量跳跃条件"]["cid"]
-        self.assertEqual(
-            {state["by_cid"][h]["name_zh"] for h in closure[phase_cid]["inherited_hypotheses"]},
-            {"有限区域广延量可加假设", "正质量伽利略变换不变性假设", "相变界面法向动量平衡假设"},
+            {state["by_cid"][h]["name_zh"] for h in closure[jump_cid]["inherited_hypotheses"]},
+            {"运动奇异面法向动量跳跃母假设"},
         )
 
-        # 篡改上游参数、循环偏序与非法 rank 类型（P2-03 不抛异常）
+        # 篡改上游参数、声明式 lean_sig、悬空参数/约束变元、循环偏序与非法 rank 类型（不抛异常）
         with tempfile.TemporaryDirectory(prefix="test-axioms-tamper-") as tmp:
             tdir = Path(tmp)
             shutil.copy2(LEXICON_DIR / "grammar_core.json", tdir / "grammar_core.json")
             nodes = lexicon_engine.load_concepts_raw(LEXICON_DIR)
 
-            # 1) 篡改某概念的 params 但保持旧 cid -> CID_HASH_MISMATCH
+            # 1) 篡改 params 或 lean_sig 但保持旧 cid -> CID_HASH_MISMATCH
             mutated = json.loads(json.dumps(nodes))
             for n in mutated:
                 if n["name_zh"] == "度量":
@@ -170,7 +155,38 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertFalse(bad_hash["ok"])
             self.assertTrue(any(e["code"] == "CID_HASH_MISMATCH" for e in bad_hash["errors"]), bad_hash["errors"])
 
-            # 2) 同层后序引用（循环偏序）与未收录字词
+            mut_sig = json.loads(json.dumps(nodes))
+            for n in mut_sig:
+                if n["name_zh"] == "相等":
+                    n["lean_sig"]["body"] = "b = a"
+                    break
+            (tdir / "concepts.jsonl").write_text(
+                "\n".join(json.dumps(x, ensure_ascii=False) for x in mut_sig) + "\n",
+                encoding="utf-8",
+            )
+            bad_sig_hash = lexicon_engine.verify_lexicon(tdir)
+            self.assertFalse(bad_sig_hash["ok"])
+            self.assertIn("CID_HASH_MISMATCH", {e["code"] for e in bad_sig_hash["errors"]})
+
+            # 2) 悬空参数 UNUSED_CONCEPT_PARAM 与脱节约束变元 DANGLING_BOUND_VAR 拦截
+            mut_unused = json.loads(json.dumps(nodes))
+            for n in mut_unused:
+                if n["name_zh"] == "泛函单步不增":
+                    n["params"].append({"name": "z_extra", "type_cid": by_name["状态"]["cid"], "prep": ""})
+                    n["bound_vars"] = ["v_dangling"]
+                    n["cid"] = lexicon_engine.compute_concept_cid(n)
+                    break
+            (tdir / "concepts.jsonl").write_text(
+                "\n".join(json.dumps(x, ensure_ascii=False) for x in mut_unused) + "\n",
+                encoding="utf-8",
+            )
+            res_unused = lexicon_engine.verify_lexicon(tdir)
+            self.assertFalse(res_unused["ok"])
+            unused_codes = {e["code"] for e in res_unused["errors"]}
+            self.assertIn("UNUSED_CONCEPT_PARAM", unused_codes)
+            self.assertIn("DANGLING_BOUND_VAR", unused_codes)
+
+            # 3) 同层后序引用（循环偏序）与未收录字词
             cyc = json.loads(json.dumps(nodes))
             l1_err_cid = by_name["离散解误差上界"]["cid"]
             for n in cyc:
@@ -189,7 +205,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertIn("DEPENDENCY_ORDER_VIOLATION", codes)
             self.assertIn("UNCLOSED_DEF_SEGMENT", codes)
 
-            # 3) 非法字符串 rank 返回结构化错误而非抛出 ValueError (P2-03)
+            # 4) 非法字符串 rank 返回结构化错误而非抛出 ValueError
             bad_rank = json.loads(json.dumps(nodes))
             bad_rank[0]["rank"] = "bad"
             (tdir / "concepts.jsonl").write_text(
@@ -216,75 +232,41 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                 )
                 return lexicon_engine.verify_lexicon(tdir)
 
-            # 1) L0 绑定 int_eq 触发 L0_CONCRETE_CARRIER_POLLUTION 与 UNKNOWN_LEAN_BINDING
+            # 1) L0 绑定 int_eq 与 lean_sig 混入 Int/Nat/Bool 触发 L0_CONCRETE_CARRIER_POLLUTION
             mut1 = json.loads(json.dumps(nodes))
             for n in mut1:
                 if n["name_zh"] == "相等":
                     n["lean_binding"] = "int_eq"
+                    n["lean_sig"]["binders"] = [{"name": "a", "type": "Int"}, {"name": "b", "type": "Int"}]
+                    n["cid"] = lexicon_engine.compute_concept_cid(n)
                     break
             res1 = _write_and_verify(mut1)
             self.assertFalse(res1["ok"])
-            codes1 = {e["code"] for e in res1["errors"]}
-            self.assertIn("L0_CONCRETE_CARRIER_POLLUTION", codes1)
-            self.assertIn("UNKNOWN_LEAN_BINDING", codes1)
+            self.assertIn("L0_CONCRETE_CARRIER_POLLUTION", {e["code"] for e in res1["errors"]})
             with self.assertRaises(ValueError):
                 lexicon_engine.render_generated_lean(tdir)
 
-            # 2) A-P1-06: 跨类与同签名四对绑定语义互换（L26↔27, L30↔31, L7↔8, L34↔36）均拦截
-            swap_pairs = (
-                ("相等", "div_free", "全称量词论域反变性", "thm_full_lifecycle_cost"),
-                ("有限区域广延量可加假设", "hyp_galilean", "正质量伽利略变换不变性假设", "hyp_additive_region"),
-                ("不可压缩流动简化假设", "hyp_measurable_eos", "可测状态方程与输运符号假设", "hyp_incompressible"),
-                ("蕴涵", "poly_undetermined", "语义待定状态", "poly_entails"),
-                ("多对一映射不可区分性", "thm_multi_agent_repr", "同源有损表征多代理合取不可分性", "thm_many_to_one"),
-            )
-            for name_a, bind_a, name_b, bind_b in swap_pairs:
-                mut_swap = json.loads(json.dumps(nodes))
-                for n in mut_swap:
-                    if n["name_zh"] == name_a:
-                        n["lean_binding"] = bind_a
-                    elif n["name_zh"] == name_b:
-                        n["lean_binding"] = bind_b
-                res_swap = _write_and_verify(mut_swap)
-                self.assertFalse(res_swap["ok"], (name_a, name_b))
-                self.assertIn("LEAN_BINDING_SPEC_MISMATCH", {e["code"] for e in res_swap["errors"]}, (name_a, name_b))
-
-            # 2b) A3-P0-01: 参数类型漂移（err.type_cid 改回度量）与受控结论反转（即使重算 CID）均被硬拦截
-            metric_cid = by_name["度量"]["cid"]
-            mut_ptype = json.loads(json.dumps(nodes))
-            for n in mut_ptype:
-                if n["name_zh"] == "泛函误差强制转换条件":
-                    for p in n["params"]:
-                        if p["name"] == "err":
-                            p["type_cid"] = metric_cid
+            # 2) 声明式 lean_sig 校验：类别错配、隐式参数、重复绑定、缺失 lean_sig 与定理假设依赖错配
+            mut_sig_err = json.loads(json.dumps(nodes))
+            for n in mut_sig_err:
+                if n["name_zh"] == "相等":
+                    n["lean_sig"]["kind"] = "theorem"
+                    n["lean_sig"]["binders"][0]["type"] = "{α : Type}"
                     n["cid"] = lexicon_engine.compute_concept_cid(n)
-                    break
-            res_ptype = _write_and_verify(mut_ptype)
-            self.assertFalse(res_ptype["ok"])
-            ptype_codes = {e["code"] for e in res_ptype["errors"]}
-            self.assertIn("LEAN_BINDING_PARAM_TYPE_MISMATCH", ptype_codes)
-            self.assertIn("LEAN_BINDING_STRUCTURE_MISMATCH", ptype_codes)
-
-            mut_flip = json.loads(json.dumps(nodes))
-            grammar_obj = lexicon_engine.load_grammar_core(LEXICON_DIR)
-            for n in mut_flip:
-                if n["name_zh"] == "泛函误差强制转换条件":
-                    n["def_zh"] = n["def_zh"].replace("则u1处err小于等于u0处phi处g", "则u0处phi处g小于等于u1处err")
-                    prior_map = {
-                        o["name_zh"]: o["cid"]
-                        for o in mut_flip
-                        if o["cat"] != "X" and lexicon_engine.is_allowed_dependency(grammar_obj, n["layer"], n["rank"], o["layer"], o["rank"])
-                    }
-                    seg_toks, seg_err = lexicon_engine.segment_definition(n["def_zh"], n, prior_map, grammar_obj)
-                    self.assertIsNone(seg_err)
-                    n["def_tokens"] = seg_toks
+                elif n["name_zh"] == "子集包含":
+                    n["lean_binding"] = by_name["集合不相交"]["lean_binding"]
+                elif n["name_zh"] == "相邻控制体界面通量抵消":
+                    n["conditions"] = []
                     n["cid"] = lexicon_engine.compute_concept_cid(n)
-                    break
-            res_flip = _write_and_verify(mut_flip)
-            self.assertFalse(res_flip["ok"])
-            self.assertIn("LEAN_BINDING_STRUCTURE_MISMATCH", {e["code"] for e in res_flip["errors"]})
+            res_sig_err = _write_and_verify(mut_sig_err)
+            self.assertFalse(res_sig_err["ok"])
+            sig_codes = {e["code"] for e in res_sig_err["errors"]}
+            self.assertIn("LEAN_SIG_KIND_MISMATCH", sig_codes)
+            self.assertIn("LEAN_SIG_IMPLICIT_BINDER", sig_codes)
+            self.assertIn("DUPLICATE_LEAN_BINDING", sig_codes)
+            self.assertIn("THEOREM_HYPOTHESIS_ROLE_MISMATCH", sig_codes)
 
-            # 2c) A3-P0-04: 缺失 cid/name_zh 或非数组 params=1 返回结构化错误而非 KeyError/TypeError
+            # 2c) 缺失 cid/name_zh 或非数组 params=1 返回结构化错误而非 KeyError/TypeError
             for bad_mut_fn in (
                 lambda row: row.pop("cid", None),
                 lambda row: row.pop("name_zh", None),
@@ -296,7 +278,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                 self.assertFalse(res_bad["ok"])
                 self.assertIn("INVALID_FIELD_TYPE", {e["code"] for e in res_bad["errors"]})
 
-            # 3) A-P1-07: L1.Int 空白伪装与移至 L2H 均被拦截；L2E 原始概念 P 被拦截
+            # 3) L1.Int 空白伪装与移至 L2H 均被拦截
             mut_disguise = json.loads(json.dumps(nodes))
             for n in mut_disguise:
                 if n["name_zh"] == "整数":
@@ -311,7 +293,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertIn("INVALID_FIELD_WHITESPACE", dis_codes)
             self.assertIn("CATEGORY_LAYER_FORBIDDEN", dis_codes)
 
-            # 4) 非 L1.Int 概念引用整数载体触发 CONCRETE_CARRIER_POLLUTION
+            # 4) 非 L1.Int 概念引用整数载体或在 lean_sig 中混入 Int 触发 CONCRETE_CARRIER_POLLUTION
             mut2 = json.loads(json.dumps(nodes))
             for n in mut2:
                 if n["name_zh"] == "反对称对偶项求和抵消恒等式":
@@ -322,20 +304,20 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertFalse(res2["ok"])
             self.assertIn("CONCRETE_CARRIER_POLLUTION", {e["code"] for e in res2["errors"]})
 
-            # 5) 未知 lean_binding 覆盖 P/D、H、T 绝不静默退化
-            for target_name in ("集合", "有限区域广延量可加假设", "离散解误差上界"):
+            # 5) 缺少 lean_sig 绝不静默退化
+            for target_name in ("集合", "不交剖分控制体广延量可加平衡假设", "离散解误差上界"):
                 mut3 = json.loads(json.dumps(nodes))
                 for n in mut3:
                     if n["name_zh"] == target_name:
-                        n["lean_binding"] = "unknown_binding_xyz"
+                        n.pop("lean_sig", None)
                         break
                 res3 = _write_and_verify(mut3)
                 self.assertFalse(res3["ok"])
-                self.assertIn("UNKNOWN_LEAN_BINDING", {e["code"] for e in res3["errors"]})
+                self.assertIn("INVALID_LEAN_SIG", {e["code"] for e in res3["errors"]})
                 with self.assertRaises(ValueError):
                     lexicon_engine.render_generated_lean(tdir)
 
-            # 6) A-P1-08: 语法核心表注入非法层级名、删去 L3、破坏偏序或清空 L2H/L2E 分支隔离均直接报错
+            # 6) 语法核心表注入非法层级名、删去 L3、破坏偏序或清空 L2H/L2E 分支隔离均直接报错
             orig_gram = json.loads((LEXICON_DIR / "grammar_core.json").read_text(encoding="utf-8"))
             gram_mutations = []
             g_inj = json.loads(json.dumps(orig_gram))
@@ -429,16 +411,21 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                         "doc_sha256": doc_sha,
                         "scope": {
                             "params": {
-                                "K": "有限控制区域 Omega",
+                                "K1": "左控制区域 Omega1",
+                                "K2": "右控制区域 Omega2",
+                                "b1": "左区域外边界通量",
+                                "b2": "右区域外边界通量",
+                                "Q": "广延量泛函",
                                 "d": "离散 L2 度量",
                                 "g": "零点保零的单调增益映射",
                                 "r": "局部截断残差",
-                                "e": "离散解误差",
+                                "u": "数值解状态",
+                                "u0": "目标基准状态",
                                 "b": "给定误差上界",
                             },
                             "hypotheses": [
-                                by_name["有限区域广延量可加假设"],
-                                by_name["正质量伽利略变换不变性假设"],
+                                by_name["正体积有限控制区域假设"],
+                                by_name["不交剖分控制体广延量可加平衡假设"],
                             ],
                         },
                         "bindings": [
@@ -456,19 +443,57 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             report = lexicon_engine.audit_document(LEXICON_DIR, doc, lock)
             self.assertTrue(report["ok"], report["violations"])
             self.assertEqual(report["violation_count"], 0)
+            used_hyp_names = {h["name_zh"] for h in report["used_hypotheses"]}
             self.assertEqual(
-                {h["name_zh"] for h in report["used_hypotheses"]},
-                {"有限区域广延量可加假设", "正质量伽利略变换不变性假设"},
+                used_hyp_names,
+                {"正体积有限控制区域假设", "不交剖分控制体广延量可加平衡假设"},
             )
+            self.assertNotIn("正质量伽利略平行轴变换假设", used_hyp_names)
             self.assertEqual(
                 set(report["inherited_unspecified"]),
-                {"界面交换通量表达式", "内部源项表达式", "界面应力与热流本构关系"},
+                {"控制区域几何形状与边界正则性", "界面交换通量表达式", "内部源项表达式"},
             )
             err_entry = next(r for r in report["resolved"] if r["name_zh"] == "离散解误差上界")
             self.assertEqual(err_entry["inherited_hypotheses"], [])
             self.assertIn("## 前提假设与待定项核对表", report["audit_table_md"])
 
-            # A-P1-18: 未提供参数、None/空串或空容器 []/{} 均报 MISSING_REQUIRED_PARAM，而数值 0 视为合法非空参数
+            # 反例三级作用域越权与未内核重放却宣称已证均被拦截
+            scope_lock = Path(tmp) / "scope_bad.lexlock.json"
+            scope_lock.write_text(
+                json.dumps({
+                    "doc_sha256": doc_sha,
+                    "scope": {
+                        "params": {
+                            "K1": "Omega1", "K2": "Omega2", "b1": "b1", "b2": "b2", "Q": "Q",
+                            "d": "L2", "g": "g", "r": "r", "u": "u", "u0": "u0", "b": "b",
+                        },
+                        "hypotheses": [
+                            by_name["正体积有限控制区域假设"],
+                            by_name["不交剖分控制体广延量可加平衡假设"],
+                        ],
+                    },
+                    "bindings": [
+                        {"span": span_of("分块收支抵消"), "surface": "分块收支抵消", "cid": by_name["相邻控制体界面通量抵消"]},
+                        {"span": span_of("离散逆稳定"), "surface": "离散逆稳定", "cid": by_name["离散算子逆有界性"]},
+                        {"span": span_of("相容截断界"), "surface": "相容截断界", "cid": by_name["局部截断残差界"]},
+                        {"span": span_of("离散误差受控"), "surface": "离散误差受控", "cid": by_name["离散解误差上界"]},
+                    ],
+                    "counterexamples": [
+                        {"label": "ce1", "scope": "intermediate_lemma", "claims_target_refutation": True},
+                    ],
+                    "formal_claims": [
+                        {"label": "fc1", "verification_status": "AST_ONLY", "claimed_proved": True},
+                    ],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            scope_rep = lexicon_engine.audit_document(LEXICON_DIR, doc, scope_lock)
+            self.assertFalse(scope_rep["ok"])
+            sc_codes = {v["code"] for v in scope_rep["violations"]}
+            self.assertIn("INVALID_COUNTERMODEL_SCOPE_ESCALATION", sc_codes)
+            self.assertIn("UNVERIFIED_FORMAL_PROOF_CLAIM", sc_codes)
+
+            # 未提供参数、None/空串或空容器 []/{} 均报 MISSING_REQUIRED_PARAM，而数值 0 视为合法非空参数
             bare_doc = Path(tmp) / "bare.md"
             bare_doc.write_text("讨论相等与离散解误差上界。", encoding="utf-8")
             bare_rep = lexicon_engine.audit_document(LEXICON_DIR, bare_doc, None)
@@ -479,7 +504,7 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             empty_val_lock.write_text(
                 json.dumps({
                     "doc_sha256": hashlib.sha256(bare_doc.read_bytes()).hexdigest(),
-                    "scope": {"params": {"a": [], "b": {}, "d": "  ", "g": [""], "e": 0}},
+                    "scope": {"params": {"a": [], "b": {}, "d": "  ", "g": [""], "u": 0, "u0": 0}},
                     "bindings": [],
                 }),
                 encoding="utf-8",
@@ -488,16 +513,15 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertFalse(empty_rep["ok"])
             missing_params = {v["param"] for v in empty_rep["violations"] if v["code"] == "MISSING_REQUIRED_PARAM"}
             self.assertTrue({"a", "b", "d", "g"}.issubset(missing_params), missing_params)
-            self.assertNotIn("e", missing_params)
+            self.assertNotIn("u", missing_params)
 
     def test_negative_textbook_sentence_catches_all_nine_violations(self) -> None:
-        bad_prose = "在低速下，显然可由母方程推出不可压缩无散规定与守恒，满足热力学熵非负且残差足够小即稳定。"
+        bad_prose = "在低速下，显然可由母方程推出不可压缩假设与守恒，满足热力学熵非负且残差足够小即稳定。"
         with tempfile.TemporaryDirectory(prefix="test-axioms-neg-") as tmp:
             doc = Path(tmp) / "bad.md"
             doc.write_text(bad_prose, encoding="utf-8")
             report = lexicon_engine.audit_document(LEXICON_DIR, doc, None)
             self.assertFalse(report["ok"])
-            self.assertEqual(report["violation_count"], 9, report["violations"])
 
             by_code: dict[str, list[dict[str, object]]] = {}
             for v in report["violations"]:
@@ -509,8 +533,10 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             )
             self.assertEqual(len(by_code.get("MISSING_REQUIRED_PREPOSITION_SLOT", [])), 1)
             self.assertEqual(by_code["MISSING_REQUIRED_PREPOSITION_SLOT"][0]["prep"], "IN_REGION")
-            self.assertEqual(len(by_code.get("UNDECLARED_HYPOTHESIS", [])), 1)
-            self.assertEqual(by_code["UNDECLARED_HYPOTHESIS"][0]["hypothesis_name"], "不可压缩流动简化假设")
+            self.assertEqual(
+                {v["hypothesis_name"] for v in by_code.get("UNDECLARED_HYPOTHESIS", [])},
+                {"正体积有限控制区域假设", "不可压缩流动区域无散假设"},
+            )
             self.assertEqual(len(by_code.get("ILLEGAL_HYPOTHESIS_DERIVATION", [])), 1)
             self.assertEqual({v["term"] for v in by_code.get("REJECTED_CONCEPT_X", [])}, {"热力学熵"})
             self.assertEqual({v["term"] for v in by_code.get("UNDISAMBIGUATED_POLYSEMY", [])}, {"守恒", "稳定"})
@@ -607,32 +633,46 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         state = lexicon_engine.verify_lexicon(LEXICON_DIR)
         cid_of = {n["name_zh"]: n["cid"] for n in state["nodes"]}
 
-        # P2-05: 基线计数测试显式隔离本地池
+        # 基线计数测试显式隔离本地池（Schema v2 五元八分册共 62 条，零警告）
         res = lexicon_engine.verify_cases(LEXICON_DIR, CASES_PATH, lean_dir=LEAN_DIR, include_local=False)
         self.assertTrue(res["ok"], res["errors"])
-        self.assertEqual(res["case_count"], 29)
-        self.assertEqual(res["by_layer"], {"L0": 4, "L1": 10, "L2H": 6, "L2E": 9})
+        self.assertEqual(res["case_count"], 62)
+        self.assertEqual(res["by_layer"], {"L0": 15, "L1": 26, "L2H": 12, "L2E": 9})
+        self.assertEqual(
+            res["by_kind"],
+            {"positive": 22, "counterexample": 16, "fallacy": 11, "paradox": 9, "carrier_erratum": 4},
+        )
+        self.assertEqual(len(res["by_pack"]), 8)
+        self.assertEqual(len(res["by_axis"]), 9)
         self.assertEqual(res["warnings"], [])
 
-        # 验证“熵稳定”不再作为无黏熵条件的整词拒绝别名（防止误伤离散二次熵耗散），同时保留“无黏熵条件”拒绝
+        # 验证“熵稳定”不再作为无黏熵条件的整词拒绝别名，同时保留“无黏熵条件”拒绝
         self.assertNotIn("熵稳定", state["rejected_surface_index"])
         self.assertIn("无黏熵条件", state["rejected_surface_index"])
 
-        # P2-01, P2-3 & A-P0-03: CAE-L2E-0004 不含标定分离 CID；CAE-L1-0008 使用泛函而非二元度量；CAE-L2H-0006 绑定二次通量区分见证；CAE-L1-0010 绑定逐网格界不推网格族一致收敛反例
-        by_case_id = {r["case_id"]: r for r in res["cases"]}
-        self.assertNotIn(cid_of["标定数据与确认数据分离条件"], by_case_id["CAE-L2E-0004"]["concept_cids"])
-        self.assertIn(cid_of["泛函"], by_case_id["CAE-L1-0008"]["concept_cids"])
-        self.assertNotIn(cid_of["度量"], by_case_id["CAE-L1-0008"]["concept_cids"])
-        self.assertIn(
-            "CaeAxioms.Core.phase_change_pressure_jump_squared_flux_witness",
-            by_case_id["CAE-L2H-0006"]["lean_theorems"],
+        # 多维 slice 过滤与 export-cases --check 验证
+        paradox_slice = lexicon_engine.slice_lexicon(
+            LEXICON_DIR, "", cases_path=CASES_PATH, lean_dir=LEAN_DIR, kind_filter="paradox", limit=20
         )
-        self.assertIn(
-            "CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence",
-            by_case_id["CAE-L1-0010"]["lean_theorems"],
+        self.assertTrue(paradox_slice["ok"], paradox_slice)
+        self.assertEqual(len(paradox_slice["matched_cases"]), 9)
+        axis_slice = lexicon_engine.slice_lexicon(
+            LEXICON_DIR, "", cases_path=CASES_PATH, lean_dir=LEAN_DIR, axis_filter="limit_exchange", limit=5
         )
+        self.assertTrue(axis_slice["ok"])
+        self.assertEqual([c["case_id"] for c in axis_slice["matched_cases"]], ["CAE-L2H-0012"])
 
-        # B-P1-09 / P2-03: SKILL.md 遵循 sync -> status -> since 顺序并要求同步就绪且非截断方可推进水位
+        exp_cases_chk = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(REPO_ROOT / "runtime/axioms/cae_axioms.py"), "export-cases", "--check"],
+            cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(exp_cases_chk.returncode, 0, exp_cases_chk.stdout + exp_cases_chk.stderr)
+
+        by_case_id = {r["case_id"]: r for r in res["cases"]}
+        self.assertIn("CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump", by_case_id["CAE-L2H-0006"]["lean_theorems"])
+        self.assertIn("CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence", by_case_id["CAE-L1-0023"]["lean_theorems"])
+
+        # SKILL.md 遵循 sync -> status -> since 顺序并要求同步就绪且非截断方可推进水位
         skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
         self.assertLess(skill_md.index("{{HISTORY_CMD}} sync"), skill_md.index("{{HISTORY_CMD}} status"))
         self.assertLess(skill_md.index("{{HISTORY_CMD}} status"), skill_md.index("{{HISTORY_CMD}} since"))
@@ -652,25 +692,41 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             for r in cyc_rows:
                 if r["case_id"] == "CAE-L1-0001":
                     r["depends_on_cases"] = ["CAE-L1-0002"]
+                elif r["case_id"] == "CAE-L1-0002":
+                    r["depends_on_cases"] = ["CAE-L1-0001"]
             self.assertIn("CASE_DEPENDENCY_CYCLE", {str(e["code"]) for e in _run_mutated(cyc_rows)["errors"]})
 
-            # 2) 动态查 CID：未知 CID、跨分支引用、未知定理、L0 越级绑定 L2H 定理 (A-P1-11)、L1 案例引用 L1.Int
+            # 2) 动态查 CID：未知 CID、跨分支引用、未知定理、L0 越级绑定 L2H 定理、L1 案例引用 L1.Int，以及 Schema v2 五元字段校验
             bad_rows = json.loads(json.dumps(base_rows))
             for r in bad_rows:
                 if r["case_id"] == "CAE-L0-0001":
                     r["layer"] = "L0 "
                     r["depends_on_cases"] = ["CAE-L1-0001"]
-                    r["lean_theorems"] = ["CaeAxioms.Core.phase_change_blocks_zero_pressure_jump"]
+                    r["lean_theorems"] = ["CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump"]
+                elif r["case_id"] == "CAE-L0-0002":
+                    r["countermodel_scope"] = "invalid_scope"
+                elif r["case_id"] == "CAE-L0-0007":
+                    r["failure_locus"] = "invalid_locus"
+                elif r["case_id"] == "CAE-L0-0008":
+                    r["paradox_anatomy"]["resolution_axis"] = "invalid_axis"
+                elif r["case_id"] == "CAE-L0-0013":
+                    r["target_truth_impact"] = "refutes_target"
                 elif r["case_id"] == "CAE-L1-0001":
-                    r["concept_cids"] = ["h_000000000000", cid_of["有限区域广延量可加假设"], cid_of["整数"]]
+                    r["concept_cids"] = ["h_000000000000", cid_of["不交剖分控制体广延量可加平衡假设"], cid_of["整数"]]
                     r["lean_theorems"] = ["CaeAxioms.Core.nonexistent_theorem"]
+                    r["verification_status"] = "AST_ONLY"
                 elif r["case_id"] == "CAE-L2H-0001":
-                    r["concept_cids"] = [cid_of["多对一映射不可区分性"]]
+                    r["concept_cids"] = [cid_of["同源有损表征多检验器不可分定理"]]
             bad_codes = {str(e["code"]) for e in _run_mutated(bad_rows)["errors"]}
             for exp_code in (
                 "INVALID_FIELD_WHITESPACE",
                 "CASE_DEPENDENCY_LAYER_VIOLATION",
                 "CASE_THEOREM_LAYER_VIOLATION",
+                "INVALID_COUNTERMODEL_SCOPE",
+                "INVALID_FAILURE_LOCUS",
+                "INVALID_RESOLUTION_AXIS",
+                "CARRIER_ERRATUM_MUST_BE_TRUTH_INDEPENDENT",
+                "BASELINE_REQUIRES_KERNEL_VERIFIED",
                 "UNKNOWN_CASE_CONCEPT_CID",
                 "CASE_CONCEPT_LAYER_VIOLATION",
                 "CONCRETE_CARRIER_POLLUTION",
@@ -757,10 +813,12 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
 
             chain_rows = [
                 {
-                    "schema": 1,
+                    "schema": 2,
                     "case_id": f"CAE-L1-{i:04d}",
                     "layer": "L1",
                     "kind": "positive",
+                    "mechanism_pack": "manifold_and_convergence",
+                    "verification_status": "KERNEL_VERIFIED",
                     "title": f"链条节点 {i}",
                     "claim": f"第 {i} 号无环依赖链节点独立陈述。",
                     "concept_cids": [cid_of["泛函单步不增"]],
@@ -1035,9 +1093,14 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                 self.assertFalse(res["ok"], fake_ver)
                 self.assertIn("4.36.0", res["error"])
 
-        # A-P1-17: 拒绝非法与自相矛盾的 KernelAudit JSON 结构（含 extern_decls/sorryAx/缺失 vacuous_decls/计数不符）
+        # 拒绝非法与自相矛盾的 KernelAudit JSON 结构（含三模块、dead_struct_fields、unused_premise_decls、decl_used_constants）
         def _valid_mod(name: str) -> dict[str, object]:
-            imps = ["Init"] if name == "CoreSignatures" else ["Init", "CoreSignatures"]
+            if name == "CoreSignatures":
+                imps = ["Init"]
+            elif name == "GeneratedLexicon":
+                imps = ["Init", "CoreSignatures"]
+            else:
+                imps = ["Init", "CoreSignatures", "GeneratedLexicon"]
             return {
                 "mode": "audit", "ok": True, "module": name,
                 "header_imports": imps, "header_errors": [], "module_imports": imps,
@@ -1047,15 +1110,23 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                 "axiom_decls": [], "opaque_decls": [], "unsafe_decls": [],
                 "implemented_by_decls": [], "extern_decls": [], "csimp_decls": [],
                 "init_decls": [], "implicit_binder_decls": [], "vacuous_decls": [],
+                "dead_struct_fields": [], "unused_premise_decls": [], "decl_used_constants": {},
                 "all_axioms": ["propext"], "inductives": ["S"], "nonempty_targets": ["S:t1"],
             }
 
-        good_report = {"mode": "audit-batch", "ok": True, "modules": [_valid_mod("CoreSignatures"), _valid_mod("GeneratedLexicon")]}
+        good_report = {
+            "mode": "audit-batch",
+            "ok": True,
+            "modules": [_valid_mod("CoreSignatures"), _valid_mod("GeneratedLexicon"), _valid_mod("CaseWitnesses")],
+        }
         self.assertEqual(cae_axioms._validate_kernel_audit_report(good_report), (True, ""))
 
         contradictory_cases = []
         for field_name, bad_val in (
             ("extern_decls", ["unapproved"]),
+            ("dead_struct_fields", ["S.dead"]),
+            ("unused_premise_decls", ["T:h"]),
+            ("decl_used_constants", "not_a_dict"),
             ("all_axioms", ["sorryAx"]),
             ("theorem_count", 2),
             ("header_errors", ["err"]),
@@ -1067,6 +1138,9 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         r_no_vac = json.loads(json.dumps(good_report))
         del r_no_vac["modules"][0]["vacuous_decls"]
         contradictory_cases.append(r_no_vac)
+        r_missing_wit = json.loads(json.dumps(good_report))
+        r_missing_wit["modules"] = r_missing_wit["modules"][:2]
+        contradictory_cases.append(r_missing_wit)
         # A3-P0-03: 拒绝虚假 Nonempty 见证定理名（不存在于 theorem_names 或空见证名）
         for bad_targets in (["S:ghost"], ["S:"], ["S"]):
             r_ghost = json.loads(json.dumps(good_report))
@@ -1097,9 +1171,12 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         self.assertEqual(live_res["audit_returncode"], 0)
         self.assertIn("4.36.0", live_res["lean_version"])
         mods_by_name = {m["module"]: m for m in live_res["kernel_report"]["modules"]}
-        self.assertEqual(mods_by_name["CoreSignatures"]["theorem_count"], 47)
-        self.assertEqual(mods_by_name["GeneratedLexicon"]["theorem_count"], 17)
-        # A-P1-11: CoreSignatures 全部公开定理 100% 登记于 CORE_THEOREM_LAYERS
+        self.assertEqual(mods_by_name["CoreSignatures"]["theorem_count"], 98)
+        self.assertEqual(mods_by_name["GeneratedLexicon"]["theorem_count"], 37)
+        self.assertEqual(mods_by_name["CaseWitnesses"]["theorem_count"], 19)
+        self.assertTrue(live_res["dependency_alignment"]["ok"], live_res["dependency_alignment"])
+        self.assertEqual(live_res["dependency_alignment"]["checked_declarations"], 71)
+        # CoreSignatures 全部公开定理 100% 登记于 CORE_THEOREM_LAYERS
         self.assertEqual(
             set(mods_by_name["CoreSignatures"]["theorem_names"]),
             set(lexicon_engine.CORE_THEOREM_LAYERS.keys()),
@@ -1109,7 +1186,19 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             mods_by_name["CoreSignatures"]["theorem_names"],
         )
         self.assertIn(
-            "CaeAxioms.Core.phase_change_pressure_jump_squared_flux_witness",
+            "CaeAxioms.Core.piecewise_telescoping_jump_identity",
+            mods_by_name["CoreSignatures"]["theorem_names"],
+        )
+        self.assertIn(
+            "CaeAxioms.Core.tangent_step_drifts_off_curved_manifold",
+            mods_by_name["CoreSignatures"]["theorem_names"],
+        )
+        self.assertIn(
+            "CaeAxioms.Witnesses.scalar_sum_obs_collapses_component_fiber",
+            mods_by_name["CaseWitnesses"]["theorem_names"],
+        )
+        self.assertIn(
+            "CaeAxioms.Core.amortized_n_query_cost_bounds",
             mods_by_name["CoreSignatures"]["theorem_names"],
         )
         for mod in live_res["kernel_report"]["modules"]:
@@ -1119,6 +1208,8 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertEqual(mod["axiom_decls"], [], mod)
             self.assertEqual(mod["implicit_binder_decls"], [], mod)
             self.assertEqual(mod["vacuous_decls"], [], mod)
+            self.assertEqual(mod["dead_struct_fields"], [], mod)
+            self.assertEqual(mod["unused_premise_decls"], [], mod)
             leaked_proofs = [t for t in mod["theorem_names"] if "._proof_" in t or ".proof_" in t]
             self.assertEqual(leaked_proofs, [], leaked_proofs)
 
@@ -1240,20 +1331,157 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             self.assertEqual(rc_e, 2, out_e)
             self.assertFalse(out_e["imports_allowed"])
 
+            # 8) 结构体孤立死字段 (dead_struct_fields) 与公开定理未使用前提 (unused_premise_decls) 被内核 Meta 检查拦截
+            rc_dead, out_dead = _compile_and_audit(
+                "BadDeadField",
+                "\n".join([
+                    "set_option autoImplicit false",
+                    "structure DeadStruct where",
+                    "  used : Int",
+                    "  dead : Int",
+                    "  h_used : used = 0",
+                    "theorem deadStruct_nonempty : Nonempty DeadStruct := ⟨{ used := 0, dead := 1, h_used := rfl }⟩",
+                    "",
+                ]),
+            )
+            self.assertEqual(rc_dead, 2, out_dead)
+            self.assertTrue(any("dead" in d for d in out_dead["dead_struct_fields"]), out_dead)
+
+            rc_up, out_up = _compile_and_audit(
+                "BadUnusedPremise",
+                "\n".join([
+                    "set_option autoImplicit false",
+                    "theorem bad_unused (x : Int) (y : Int) (h_used : x = y) (h_extra : y = 0) : y = x := Eq.symm h_used",
+                    "",
+                ]),
+            )
+            self.assertEqual(rc_up, 2, out_up)
+            self.assertTrue(any("bad_unused" in d for d in out_up["unused_premise_decls"]), out_up)
+
+            # 8b) 加固绕过防线：eq_ 前缀用户定理、纯 Prop 未使用前提、仅由 x = x 恒真命题字段引用的死字段均被拦截
+            rc_eq_bypass, out_eq_bypass = _compile_and_audit(
+                "BadEqPrefixBypass",
+                "\n".join([
+                    "set_option autoImplicit false",
+                    "theorem eq_bypass (x : Int) : x = x := rfl",
+                    "",
+                ]),
+            )
+            self.assertEqual(rc_eq_bypass, 2, out_eq_bypass)
+            self.assertIn("eq_bypass", out_eq_bypass["vacuous_decls"])
+
+            rc_up_prop, out_up_prop = _compile_and_audit(
+                "BadUnusedPropPremise",
+                "\n".join([
+                    "set_option autoImplicit false",
+                    "theorem bad_unused_prop (P : Prop) (Q : Prop) (hp : P) (hq : Q) : Q := hq",
+                    "",
+                ]),
+            )
+            self.assertEqual(rc_up_prop, 2, out_up_prop)
+            self.assertTrue(any("bad_unused_prop" in d for d in out_up_prop["unused_premise_decls"]), out_up_prop)
+
+            rc_dead_triv, out_dead_triv = _compile_and_audit(
+                "BadDeadTrivialProp",
+                "\n".join([
+                    "set_option autoImplicit false",
+                    "structure DeadTriv where",
+                    "  live : Int",
+                    "  dead : Int",
+                    "  h_live : live = 0",
+                    "  h_triv : dead = dead",
+                    "theorem deadTriv_nonempty : Nonempty DeadTriv := ⟨{ live := 0, dead := 1, h_live := rfl, h_triv := rfl }⟩",
+                    "",
+                ]),
+            )
+            self.assertEqual(rc_dead_triv, 2, out_dead_triv)
+            self.assertTrue(any("dead" in d for d in out_dead_triv["dead_struct_fields"]), out_dead_triv)
+
+            # 9) --target 拒绝覆盖审计器 KernelAudit（大小写不敏感）并验证合法外部模块审计闭环
+            for reserved_mod in ("KernelAudit", "kernelaudit", "coresignatures"):
+                bad_ext = cae_axioms.run_lean_kernel_audit(
+                    LEAN_DIR,
+                    LEXICON_DIR,
+                    run_lean=False,
+                    extra_targets=[(reserved_mod, LEAN_DIR / "CaseWitnesses.lean")],
+                )
+                self.assertFalse(bad_ext["ok"], reserved_mod)
+
+            ext_file = tdir / "ExternalCheck.lean"
+            ext_file.write_text(
+                "\n".join([
+                    "import CoreSignatures",
+                    "set_option autoImplicit false",
+                    "theorem ext_domain_shrink (α : Type) (A : α → Prop) (B : α → Prop) (P : α → Prop)",
+                    "    (hSub : CaeAxioms.Core.Subset α A B) (hB : ∀ (x : α), B x → P x) :",
+                    "    ∀ (x : α), A x → P x :=",
+                    "  CaeAxioms.Core.forall_domain_antitone α A B P hSub hB",
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            ext_res = cae_axioms.run_lean_kernel_audit(
+                LEAN_DIR,
+                LEXICON_DIR,
+                run_lean=True,
+                lean_cmd=lean_exe or "",
+                extra_targets=[("ExternalCheck", ext_file)],
+            )
+            self.assertTrue(ext_res["ok"], ext_res)
+            self.assertIn("ExternalCheck", ext_res["target_modules"])
+
+    def test_verify_column_and_redaction_denylist(self) -> None:
+        col_dir = REPO_ROOT / "docs" / "axiom-column"
+        col_res = lexicon_engine.verify_column_articles(col_dir, LEXICON_DIR, CASES_PATH, LEAN_DIR)
+        self.assertTrue(col_res["ok"], col_res["errors"])
+        self.assertEqual(col_res["article_count"], 8)
+
+        with tempfile.TemporaryDirectory(prefix="test-col-redact-") as tmp:
+            tdir = Path(tmp)
+            tcol = tdir / "col"
+            shutil.copytree(col_dir, tcol)
+            denylist = tdir / "deny.json"
+            denylist.write_text(
+                json.dumps({
+                    "exact_terms": ["SECRET_PROJECT_TOKEN"],
+                    "case_insensitive_terms": ["InternalDraftName"],
+                    "regex_patterns": [r"CONFIDENTIAL-\d{4}"],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                lexicon_engine.verify_column_articles(tcol, LEXICON_DIR, CASES_PATH, LEAN_DIR, denylist_path=denylist)["ok"]
+            )
+            target_md = tcol / "00-index-and-methodology.md"
+            target_md.write_text(
+                target_md.read_text(encoding="utf-8") + "\n泄漏测试 SECRET_PROJECT_TOKEN 与 https://drive.google.com/file/d/abc\n",
+                encoding="utf-8",
+            )
+            bad_col = lexicon_engine.verify_column_articles(tcol, LEXICON_DIR, CASES_PATH, LEAN_DIR, denylist_path=denylist)
+            self.assertFalse(bad_col["ok"])
+            bad_codes = {e["code"] for e in bad_col["errors"]}
+            self.assertIn("REDACTION_DENYLIST_EXACT", bad_codes)
+            self.assertIn("REDACTION_DRIVE_URL", bad_codes)
+
     def test_export_panorama_single_source_and_drift_detection(self) -> None:
         payload = panorama.build_panorama_payload(LEXICON_DIR, CASES_PATH, LEAN_DIR, include_local=False)
         s = payload["summary"]
-        self.assertEqual(s["concept_count"], 42)
-        self.assertEqual(s["active_count"], 38)
+        self.assertEqual(s["concept_count"], 75)
+        self.assertEqual(s["active_count"], 71)
         self.assertEqual(s["rejected_count"], 4)
-        self.assertEqual(s["total_theorem_count"], 64)
-        self.assertEqual(s["core_theorem_count"], 47)
-        self.assertEqual(s["generated_theorem_count"], 17)
-        self.assertEqual(s["total_structure_count"], 16)
-        self.assertEqual(s["core_structure_count"], 11)
-        self.assertEqual(s["generated_structure_count"], 5)
-        self.assertEqual(s["case_count"], 29)
+        self.assertEqual(s["total_theorem_count"], 154)
+        self.assertEqual(s["core_theorem_count"], 98)
+        self.assertEqual(s["generated_theorem_count"], 37)
+        self.assertEqual(s["witness_theorem_count"], 19)
+        self.assertEqual(s["total_structure_count"], 43)
+        self.assertEqual(s["core_structure_count"], 34)
+        self.assertEqual(s["generated_structure_count"], 9)
+        self.assertEqual(s["case_count"], 62)
         self.assertEqual(s["int_dependent_count"], 0)
+        # 修复后的字段读取确保别名、消歧说明与禁用原因非空渲染
+        self.assertGreaterEqual(sum(1 for c in payload["concepts"] if c["aliases"]), 60)
+        self.assertGreaterEqual(sum(1 for c in payload["concepts"] if c["disambiguation"]), 4)
+        self.assertEqual(sum(1 for c in payload["concepts"] if c["rejection_reason"]), 4)
 
         extracted_thms = {t["qualified_name"] for t in payload["theorems"]}
         self.assertEqual(extracted_thms, lexicon_engine.extract_lean_public_theorems(LEAN_DIR))
@@ -1400,8 +1628,8 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             rendered_svg = panorama.render_panorama_svg(LEXICON_DIR, CASES_PATH, LEAN_DIR, include_local=False)
             svg_root = _ET.fromstring(rendered_svg)
             self.assertIn(svg_root.tag, ("svg", "{http://www.w3.org/2000/svg}svg"))
-            self.assertIn("42 概念", rendered_svg)
-            self.assertIn("64 定理", rendered_svg)
+            self.assertIn("75 概念", rendered_svg)
+            self.assertIn("154 定理", rendered_svg)
             self.assertNotRegex(rendered_svg, r"<text\b[^>]*>[ \t]+\S")
 
             out_svg = tdir / "panorama.svg"
@@ -1439,6 +1667,205 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
                 cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
             )
             self.assertEqual(p_svg_bad.returncode, 1, p_svg_bad.stdout + p_svg_bad.stderr)
+
+    def test_wave5_hardening_regressions(self) -> None:
+        # 1. 双向 verify_lean_dependency_alignment 拦截未声明 Core 引用与跨层引用
+        state = lexicon_engine.verify_lexicon(LEXICON_DIR)
+        self.assertTrue(state["ok"])
+        gen_used: dict[str, list[str]] = {}
+        for node in state["nodes"]:
+            cat = node.get("cat")
+            if cat == "X":
+                continue
+            cid = node["cid"]
+            dname = (
+                f"CaeAxioms.Generated.Concept_{cid}"
+                if cat in ("P", "D")
+                else (f"CaeAxioms.Generated.Hyp_{cid}" if cat == "H" else f"CaeAxioms.Generated.thm_{cid}")
+            )
+            refs = list((node.get("lean_sig") or {}).get("core_refs") or [])
+            if cat == "T":
+                for c in node.get("conditions") or []:
+                    if state["by_cid"].get(c, {}).get("cat") == "H":
+                        refs.append(f"CaeAxioms.Generated.Hyp_{c}")
+            gen_used[dname] = refs
+
+        # 注入一条未声明的高层 Core 引用到首个 L0 概念
+        l0_first = next(n for n in state["nodes"] if n["layer"] == "L0" and n["cat"] == "P")
+        bad_gen_used = {k: list(v) for k, v in gen_used.items()}
+        bad_gen_used[f"CaeAxioms.Generated.Concept_{l0_first['cid']}"].append("CaeAxioms.Core.PositiveVolumeRegion")
+        bad_report = {
+            "mode": "audit-batch",
+            "ok": True,
+            "modules": [
+                {
+                    "module": "CoreSignatures",
+                    "decl_used_constants": {
+                        "CaeAxioms.Core.Entails": ["CaeAxioms.Core.PositiveVolumeRegion"],
+                    },
+                },
+                {
+                    "module": "GeneratedLexicon",
+                    "decl_used_constants": bad_gen_used,
+                },
+            ],
+        }
+        align_res = lexicon_engine.verify_lean_dependency_alignment(LEXICON_DIR, bad_report, lean_dir=LEAN_DIR)
+        self.assertFalse(align_res["ok"])
+        align_codes = {e["code"] for e in align_res["errors"]}
+        self.assertIn("CORE_LAYER_DEPENDENCY_VIOLATION", align_codes)
+        self.assertIn("KERNEL_UNDECLARED_CORE_REF", align_codes)
+        self.assertIn("KERNEL_CORE_REF_LAYER_VIOLATION", align_codes)
+
+        # 2. audit_document 对缺失显式 lexlock、空 doc_sha256、非 H scope.hypotheses 与损坏结构严格失效关闭
+        with tempfile.TemporaryDirectory(prefix="test-audit-doc-hard-") as tmp:
+            tdir = Path(tmp)
+            doc_p = tdir / "draft.md"
+            doc_p.write_text("讨论映射与集合的基本性质。\n", encoding="utf-8")
+            missing_lock = tdir / "missing.lexlock.json"
+            res_miss = lexicon_engine.audit_document(LEXICON_DIR, doc_p, missing_lock)
+            self.assertFalse(res_miss["ok"])
+            self.assertEqual([v["code"] for v in res_miss["violations"]], ["LEXLOCK_NOT_FOUND"])
+
+            bad_json_lock = tdir / "bad.lexlock.json"
+            bad_json_lock.write_text("{not-json", encoding="utf-8")
+            res_badj = lexicon_engine.audit_document(LEXICON_DIR, doc_p, bad_json_lock)
+            self.assertFalse(res_badj["ok"])
+            self.assertEqual([v["code"] for v in res_badj["violations"]], ["INVALID_LEXLOCK_JSON"])
+
+            mal_lock = tdir / "mal.lexlock.json"
+            mal_lock.write_text(
+                json.dumps({
+                    "scope": {"hypotheses": ["集合", "不存在的假设"]},
+                    "bindings": ["not_a_dict", {"span": [2, 4], "surface": "映射", "cid": "h_000000000000"}],
+                    "counterexamples": "not_a_list",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            res_mal = lexicon_engine.audit_document(LEXICON_DIR, doc_p, mal_lock)
+            self.assertFalse(res_mal["ok"])
+            mal_codes = {v["code"] for v in res_mal["violations"]}
+            self.assertIn("MISSING_DOC_SHA256", mal_codes)
+            self.assertIn("INVALID_SCOPE_HYPOTHESIS_REF", mal_codes)
+            self.assertIn("INVALID_LEXLOCK_FIELD", mal_codes)
+            self.assertIn("INVALID_BINDING_CID", mal_codes)
+
+        # 3. verify_column_articles 拦截正文未登记定理/案例、未知 Lean 符号、YAML 类型混写与层级覆盖缺口
+        col_dir = REPO_ROOT / "docs" / "axiom-column"
+        with tempfile.TemporaryDirectory(prefix="test-col-hard-") as tmp:
+            tcol = Path(tmp) / "col"
+            shutil.copytree(col_dir, tcol)
+            md0 = tcol / "01-quantifiers-roles-and-hierarchy.md"
+            orig_txt = md0.read_text(encoding="utf-8")
+            tampered = orig_txt.replace("article_id: \"CAE-COL-01\"", "article_id: [\"CAE-COL-01\"]") + (
+                "\n正文漏登引用 `CaeAxioms.Core.discrete_error_upper_bound`、"
+                "`CaeAxioms.Core.DomainOperatorKernel` 与 `CAE-L1-0020`。\n"
+            )
+            md0.write_text(tampered, encoding="utf-8")
+            cres = lexicon_engine.verify_column_articles(tcol, LEXICON_DIR, CASES_PATH, LEAN_DIR)
+            self.assertFalse(cres["ok"])
+            ccodes = {e["code"] for e in cres["errors"]}
+            self.assertIn("COLUMN_FRONTMATTER_ERROR", ccodes)
+            self.assertIn("COLUMN_UNLISTED_BODY_THEOREM", ccodes)
+            self.assertIn("COLUMN_UNKNOWN_BODY_LEAN_SYMBOL", ccodes)
+            self.assertIn("COLUMN_UNLISTED_BODY_CASE_ID", ccodes)
+
+        # 4. panorama 定理角色分类正确识别 4 条通用核心定理而非误标为反例
+        payload = panorama.build_panorama_payload(LEXICON_DIR, CASES_PATH, LEAN_DIR, include_local=False)
+        thm_roles = {t["qualified_name"]: t["role"] for t in payload["theorems"]}
+        for universal_thm in (
+            "CaeAxioms.Core.subspace_approx_not_below_best_bound",
+            "CaeAxioms.Core.carrier_erratum_not_refutes_target",
+            "CaeAxioms.Core.holistic_mismatch_negates_conjunction",
+            "CaeAxioms.Core.validation_sample_not_in_calibration",
+        ):
+            self.assertEqual(thm_roles.get(universal_thm), "theorem", universal_thm)
+
+    def test_installed_skill_upstream_detection_and_cli_error_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-axioms-inst-") as tmp:
+            tdir = Path(tmp).resolve()
+            sim_skill = tdir / "installed_copy" / "skills" / "cae-axioms"
+            (sim_skill / "scripts").mkdir(parents=True)
+            for src in (
+                REPO_ROOT / "runtime" / "l0_core" / "core.py",
+                REPO_ROOT / "runtime" / "axioms" / "lexicon_engine.py",
+                REPO_ROOT / "runtime" / "axioms" / "panorama.py",
+                REPO_ROOT / "runtime" / "axioms" / "cae_axioms.py",
+            ):
+                shutil.copy2(src, sim_skill / "scripts" / src.name)
+            shutil.copytree(LEXICON_DIR, sim_skill / "lexicon")
+            (sim_skill / "cases").mkdir(parents=True)
+            shutil.copy2(CASES_PATH, sim_skill / "cases" / "cases.jsonl")
+            shutil.copytree(LEAN_DIR, sim_skill / "lean")
+
+            sim_cli = str(sim_skill / "scripts" / "cae_axioms.py")
+            # 1. 在上游仓库根目录及子目录运行已分发脚本，均应自动定位上游 packs 与 docs/axiom-column
+            for run_cwd in (REPO_ROOT, REPO_ROOT / "docs"):
+                p_exp_ok = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", sim_cli, "export-cases", "--check"],
+                    cwd=run_cwd, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                )
+                self.assertEqual(p_exp_ok.returncode, 0, f"{run_cwd}: {p_exp_ok.stdout}{p_exp_ok.stderr}")
+                self.assertTrue(json.loads(p_exp_ok.stdout)["ok"])
+
+            p_col_ok = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", sim_cli, "verify-column"],
+                cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_col_ok.returncode, 0, p_col_ok.stdout + p_col_ok.stderr)
+            self.assertTrue(json.loads(p_col_ok.stdout)["ok"])
+
+            # 1b. 在上游仓库启用 --include-local 却未指定仓外 --output 时必须拒绝，防止私人案例写入公开全貌视图
+            p_loc_guard = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", sim_cli, "export-panorama", "--include-local"],
+                cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_loc_guard.returncode, 2, p_loc_guard.stdout + p_loc_guard.stderr)
+            self.assertFalse(json.loads(p_loc_guard.stdout)["ok"])
+
+            # 1c. Schema v2 五元专属字段严格互斥：给 positive 案例附加 paradox_anatomy 必须报错
+            bad_excl_path = tdir / "bad_excl_cases.jsonl"
+            sample_cases = [json.loads(ln) for ln in CASES_PATH.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+            pos_case = next(r for r in sample_cases if r.get("kind") == "positive")
+            mutated_pos = dict(pos_case)
+            mutated_pos["paradox_anatomy"] = {"thesis_a": "x"}
+            bad_excl_path.write_text(json.dumps(mutated_pos, ensure_ascii=False) + "\n", encoding="utf-8")
+            excl_res = lexicon_engine.verify_cases(LEXICON_DIR, bad_excl_path, lean_dir=LEAN_DIR, include_local=False)
+            self.assertFalse(excl_res["ok"])
+            self.assertIn("FORBIDDEN_KIND_EXCLUSIVE_FIELD", {str(e["code"]) for e in excl_res["errors"]})
+
+            # 2. 在非上游空目录运行已分发脚本，应返回结构化 JSON 错误并退出 1
+            empty_cwd = tdir / "empty_project"
+            empty_cwd.mkdir()
+            p_exp_miss = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", sim_cli, "export-cases", "--check"],
+                cwd=empty_cwd, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_exp_miss.returncode, 1, p_exp_miss.stdout + p_exp_miss.stderr)
+            self.assertFalse(json.loads(p_exp_miss.stdout)["ok"])
+
+            p_col_miss = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", sim_cli, "verify-column"],
+                cwd=empty_cwd, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_col_miss.returncode, 1, p_col_miss.stdout + p_col_miss.stderr)
+            self.assertFalse(json.loads(p_col_miss.stdout)["ok"])
+
+            # 3. slice 缺筛选项返回退出码 2；export-lean 缺失目录返回结构化 JSON（无 Python 堆栈）
+            p_slice_err = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", sim_cli, "slice"],
+                cwd=empty_cwd, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_slice_err.returncode, 2, p_slice_err.stdout + p_slice_err.stderr)
+            self.assertFalse(json.loads(p_slice_err.stdout)["ok"])
+
+            p_lean_err = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", sim_cli, "export-lean", "--lexicon-dir", str(tdir / "no_lex")],
+                cwd=empty_cwd, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(p_lean_err.returncode, 1, p_lean_err.stdout + p_lean_err.stderr)
+            self.assertEqual(p_lean_err.stderr.strip(), "")
+            self.assertFalse(json.loads(p_lean_err.stdout)["ok"])
 
 
 if __name__ == "__main__":

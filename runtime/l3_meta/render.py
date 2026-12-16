@@ -181,7 +181,13 @@ def strip_managed_fence(existing_text: str) -> str:
 
 
 def _toml_str(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
     return f'"{escaped}"'
 
 
@@ -247,7 +253,7 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
         elif client == "codex":
             cmeta = cfg.get("codex") or {}
             sandbox = str(cmeta.get("sandbox_mode") or "read-only")
-            safe_body = body.strip().replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+            safe_body = body.replace("\r\n", "\n").replace("\r", "\n").strip().replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
             lines = [
                 f"name = {_toml_str(name)}",
                 f"description = {_toml_str(summary)}",

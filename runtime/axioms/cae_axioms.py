@@ -39,6 +39,29 @@ _LEAN_VERSION_EXTRACT_RE = re.compile(
 )
 
 
+def detect_upstream_repo_root() -> Path | None:
+    """定位上游配置仓库根目录（优先脚本所属源码树，其次当前工作目录及其上级祖先目录，均经安全路径校验）。"""
+    candidates: list[Path] = [REPO_ROOT]
+    seen: set[Path] = {REPO_ROOT}
+    try:
+        cwd = Path.cwd().resolve()
+        for anc in (cwd, *cwd.parents):
+            if anc not in seen:
+                seen.add(anc)
+                candidates.append(anc)
+    except OSError:
+        pass
+    for cand in candidates:
+        if not core.is_safe_local_path(cand):
+            continue
+        if (
+            (cand / "CHARTER.md").is_file()
+            and (cand / "template" / "skills" / "cae-axioms" / "lexicon" / "concepts.jsonl").is_file()
+        ):
+            return cand
+    return None
+
+
 def default_skill_root() -> Path:
     """自动识别运行在仓库源码树还是已分发客户端技能目录。"""
     if (SCRIPT_DIR.parent / "lexicon" / "concepts.jsonl").is_file():
@@ -50,16 +73,18 @@ def default_skill_root() -> Path:
 
 
 def default_panorama_output() -> Path:
-    """仓库源码树默认输出至 docs/assets/axiom-machine-panorama.html，已分发目录默认输出至临时目录。"""
-    if (REPO_ROOT / "CHARTER.md").is_file():
-        return REPO_ROOT / "docs" / "assets" / "axiom-machine-panorama.html"
+    """仓库源码树或上游仓库工作目录默认输出至 docs/assets/axiom-machine-panorama.html，其余环境输出至临时目录。"""
+    upstream = detect_upstream_repo_root()
+    if upstream is not None:
+        return upstream / "docs" / "assets" / "axiom-machine-panorama.html"
     return Path(tempfile.gettempdir()) / "axiom-machine-panorama.html"
 
 
 def default_panorama_svg_output() -> Path:
-    """仓库源码树默认输出至 docs/assets/axiom-machine-panorama.svg，已分发目录默认输出至临时目录。"""
-    if (REPO_ROOT / "CHARTER.md").is_file():
-        return REPO_ROOT / "docs" / "assets" / "axiom-machine-panorama.svg"
+    """仓库源码树或上游仓库工作目录默认输出至 docs/assets/axiom-machine-panorama.svg，其余环境输出至临时目录。"""
+    upstream = detect_upstream_repo_root()
+    if upstream is not None:
+        return upstream / "docs" / "assets" / "axiom-machine-panorama.svg"
     return Path(tempfile.gettempdir()) / "axiom-machine-panorama.svg"
 
 
@@ -88,6 +113,8 @@ def _is_exact_pinned_lean_version(ver_line: str) -> bool:
 
 
 _ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+_BUILTIN_LEAN_MODULES: tuple[str, ...] = ("CoreSignatures", "GeneratedLexicon", "CaseWitnesses")
+_LEAN_MOD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FORBIDDEN_KERNEL_DECL_KEYS: tuple[str, ...] = (
     "axiom_decls",
     "opaque_decls",
@@ -98,6 +125,8 @@ _FORBIDDEN_KERNEL_DECL_KEYS: tuple[str, ...] = (
     "init_decls",
     "implicit_binder_decls",
     "vacuous_decls",
+    "dead_struct_fields",
+    "unused_premise_decls",
 )
 
 
@@ -105,8 +134,22 @@ def _is_str_list(val: Any) -> bool:
     return isinstance(val, list) and all(isinstance(x, str) for x in val)
 
 
-def _validate_kernel_audit_report(audit_json: Any) -> tuple[bool, str]:
-    """严格校验 KernelAudit.lean 输出的完整 JSON 结构、允许公理集、零禁止声明数组与双模块一致通过状态。"""
+def _allowed_imports_for_module(mname: str) -> set[str]:
+    if mname == "CoreSignatures":
+        return {"Init"}
+    if mname == "GeneratedLexicon":
+        return {"Init", "CoreSignatures"}
+    if mname == "CaseWitnesses":
+        return {"Init", "CoreSignatures", "GeneratedLexicon"}
+    return {"Init", "CoreSignatures", "GeneratedLexicon", "CaseWitnesses"}
+
+
+def _validate_kernel_audit_report(
+    audit_json: Any,
+    *,
+    expected_modules: tuple[str, ...] = _BUILTIN_LEAN_MODULES,
+) -> tuple[bool, str]:
+    """严格校验 KernelAudit.lean 输出的完整 JSON 结构、允许公理集、零禁止声明数组与多模块一致通过状态。"""
     if not isinstance(audit_json, dict):
         return False, "KernelAudit 输出根节点必须为 JSON 对象"
     if audit_json.get("mode") != "audit-batch":
@@ -114,8 +157,9 @@ def _validate_kernel_audit_report(audit_json: Any) -> tuple[bool, str]:
     if audit_json.get("ok") is not True:
         return False, "KernelAudit 顶层 ok 非布尔真值"
     modules = audit_json.get("modules")
-    if not isinstance(modules, list) or len(modules) != 2:
-        return False, "KernelAudit modules 必须精确包含 CoreSignatures 与 GeneratedLexicon 两项"
+    expected_set = set(expected_modules)
+    if not isinstance(modules, list) or len(modules) != len(expected_modules):
+        return False, f"KernelAudit modules 必须精确包含 {list(expected_modules)} 共 {len(expected_modules)} 项"
     seen_mods: set[str] = set()
     for mod in modules:
         if not isinstance(mod, dict):
@@ -123,7 +167,7 @@ def _validate_kernel_audit_report(audit_json: Any) -> tuple[bool, str]:
         if mod.get("mode") != "audit":
             return False, f"KernelAudit 模块项 mode 异常: {mod.get('mode')!r}"
         mname = mod.get("module")
-        if mname not in ("CoreSignatures", "GeneratedLexicon") or mname in seen_mods:
+        if mname not in expected_set or mname in seen_mods:
             return False, f"KernelAudit 模块名异常或重复: {mname!r}"
         seen_mods.add(mname)
         if mod.get("ok") is not True:
@@ -142,7 +186,7 @@ def _validate_kernel_audit_report(audit_json: Any) -> tuple[bool, str]:
         module_imports = mod.get("module_imports")
         if not _is_str_list(header_imports) or not _is_str_list(module_imports):
             return False, f"模块 {mname} 导入列表字段缺失或类型非法"
-        allowed_imps = {"Init"} if mname == "CoreSignatures" else {"Init", "CoreSignatures"}
+        allowed_imps = _allowed_imports_for_module(mname)
         if set(header_imports) != set(module_imports) or not set(module_imports).issubset(allowed_imps):
             return False, f"模块 {mname} 导入列表与允许白名单不一致: header={header_imports!r}, module={module_imports!r}"
 
@@ -156,6 +200,12 @@ def _validate_kernel_audit_report(audit_json: Any) -> tuple[bool, str]:
         all_axioms = mod.get("all_axioms")
         if not _is_str_list(all_axioms) or not set(all_axioms).issubset(_ALLOWED_LEAN_AXIOMS):
             return False, f"模块 {mname} 引入未允许公理: {all_axioms!r}"
+
+        decl_used = mod.get("decl_used_constants")
+        if not isinstance(decl_used, dict) or not all(
+            isinstance(k, str) and _is_str_list(v) for k, v in decl_used.items()
+        ):
+            return False, f"模块 {mname} 缺少或损坏 decl_used_constants 映射"
 
         const_count = mod.get("constant_count")
         thm_count = mod.get("theorem_count")
@@ -187,9 +237,36 @@ def _validate_kernel_audit_report(audit_json: Any) -> tuple[bool, str]:
         missing_inducts = [ind for ind in inductives if ind not in covered_inducts]
         if missing_inducts:
             return False, f"模块 {mname} 存在缺少 Nonempty 见证的归纳/结构类型: {missing_inducts!r}"
-    if seen_mods != {"CoreSignatures", "GeneratedLexicon"}:
-        return False, f"KernelAudit 缺少预期模块: {sorted(seen_mods)}"
+    if seen_mods != expected_set:
+        return False, f"KernelAudit 缺少预期模块: expected={sorted(expected_set)}, seen={sorted(seen_mods)}"
     return True, ""
+
+
+def _run_lean_subprocess(
+    cmd: list[str],
+    *,
+    timeout: int,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str] | None, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        return proc, ""
+    except subprocess.TimeoutExpired:
+        return None, f"Lean 子进程执行超时 ({timeout}s)"
+    except OSError as exc:
+        return None, f"Lean 子进程启动失败: {exc}"
 
 
 def run_lean_kernel_audit(
@@ -198,18 +275,36 @@ def run_lean_kernel_audit(
     *,
     run_lean: bool = False,
     lean_cmd: str = "",
+    extra_targets: list[tuple[str, Path]] | None = None,
 ) -> dict[str, Any]:
-    """核验单源生成的 GeneratedLexicon.lean 一致性，并在启用 --run-lean 时执行 Lean 4.36.0 内核重放。"""
+    """核验单源生成的 GeneratedLexicon.lean 一致性，并在启用 --run-lean 时执行 Lean 4.36.0 三内置模块及可选外部目标模块内核重放。"""
     core_file = lean_dir / "CoreSignatures.lean"
     gen_file = lean_dir / "GeneratedLexicon.lean"
+    wit_file = lean_dir / "CaseWitnesses.lean"
     audit_file = lean_dir / "KernelAudit.lean"
 
-    for req in (core_file, gen_file, audit_file):
+    for req in (core_file, gen_file, wit_file, audit_file):
         if not req.is_file():
             return {"ok": False, "error": f"缺少必要 Lean 文件: {req}"}
 
-    expected_gen = lexicon_engine.render_generated_lean(lexicon_dir)
-    actual_gen = gen_file.read_text(encoding="utf-8-sig")
+    norm_extras: list[tuple[str, Path]] = []
+    seen_extra_lower: set[str] = {m.lower() for m in (*_BUILTIN_LEAN_MODULES, "KernelAudit")}
+    for mod_name, fpath in (extra_targets or []):
+        mclean = str(mod_name).strip()
+        if not _LEAN_MOD_NAME_RE.match(mclean):
+            return {"ok": False, "error": f"外部目标模块名非法: {mod_name!r}"}
+        if mclean.lower() in seen_extra_lower:
+            return {"ok": False, "error": f"外部目标模块名与内置或保留审计模块冲突: {mclean!r}"}
+        if not fpath.is_file():
+            return {"ok": False, "error": f"外部目标 Lean 文件不存在: {fpath}"}
+        seen_extra_lower.add(mclean.lower())
+        norm_extras.append((mclean, fpath))
+
+    try:
+        expected_gen = lexicon_engine.render_generated_lean(lexicon_dir)
+        actual_gen = gen_file.read_text(encoding="utf-8-sig")
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return {"ok": False, "error": f"读取或校验单源导出失败: {exc}"}
     if actual_gen.replace("\r\n", "\n") != expected_gen.replace("\r\n", "\n"):
         return {
             "ok": False,
@@ -222,13 +317,22 @@ def run_lean_kernel_audit(
             "mode": "static-consistency-only",
             "generated_synced": True,
             "lean_executed": False,
+            "target_modules": [*_BUILTIN_LEAN_MODULES, *(m for m, _ in norm_extras)],
         }
 
     lean_exe = find_lean_executable(lean_cmd)
     if not lean_exe:
         return {"ok": False, "error": f"未找到 Lean {PINNED_LEAN_VERSION} 编译器，请安装或通过 --lean-cmd 指定路径。"}
 
-    ver_proc = subprocess.run([lean_exe, "--version"], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    ver_proc, ver_err = _run_lean_subprocess([lean_exe, "--version"], timeout=30)
+    if ver_proc is None:
+        return {
+            "ok": False,
+            "error": f"查询 Lean 版本失败: {ver_err}",
+            "lean_executable": lean_exe,
+            "generated_synced": True,
+            "lean_executed": False,
+        }
     ver_line = ver_proc.stdout.strip().splitlines()[0] if ver_proc.stdout.strip() else ""
     if ver_proc.returncode != 0 or not _is_exact_pinned_lean_version(ver_line):
         return {
@@ -239,31 +343,40 @@ def run_lean_kernel_audit(
             "generated_synced": True,
             "lean_executed": False,
         }
-    lib_proc = subprocess.run([lean_exe, "--print-libdir"], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    lib_proc, lib_err = _run_lean_subprocess([lean_exe, "--print-libdir"], timeout=30)
+    if lib_proc is None:
+        return {"ok": False, "error": f"获取 Lean 标准库路径失败: {lib_err}", "lean_executable": lean_exe}
     if lib_proc.returncode != 0 or not lib_proc.stdout.strip():
         return {"ok": False, "error": f"获取 Lean 标准库路径失败: {lib_proc.stderr.strip()}"}
     libdir = lib_proc.stdout.strip()
 
+    all_mod_names: tuple[str, ...] = (*_BUILTIN_LEAN_MODULES, *(m for m, _ in norm_extras))
+
     with tempfile.TemporaryDirectory(prefix="cae-axioms-lean-") as tmp:
         tmp_dir = Path(tmp)
-        for src in (core_file, gen_file, audit_file):
+        runner_dir = tmp_dir / "_runner"
+        runner_dir.mkdir(parents=True, exist_ok=True)
+        runner_audit = runner_dir / audit_file.name
+        shutil.copy2(audit_file, runner_audit)
+        for src in (core_file, gen_file, wit_file):
             shutil.copy2(src, tmp_dir / src.name)
+        for mod_name, fpath in norm_extras:
+            shutil.copy2(fpath, tmp_dir / f"{mod_name}.lean")
 
         env = dict(os.environ)
         lean_bin_dir = str(Path(lean_exe).resolve().parent)
         env["PATH"] = f"{lean_bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["LEAN_PATH"] = f"{tmp_dir}{os.pathsep}{libdir}"
 
-        for mod in ("CoreSignatures", "GeneratedLexicon"):
-            comp = subprocess.run(
+        for mod in all_mod_names:
+            comp, comp_err = _run_lean_subprocess(
                 [lean_exe, "-o", str(tmp_dir / f"{mod}.olean"), str(tmp_dir / f"{mod}.lean")],
                 cwd=tmp_dir,
                 env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
                 timeout=120,
             )
+            if comp is None:
+                return {"ok": False, "error": f"编译 {mod}.lean 异常: {comp_err}", "lean_executable": lean_exe}
             if comp.returncode != 0:
                 return {
                     "ok": False,
@@ -273,24 +386,23 @@ def run_lean_kernel_audit(
                     "stderr": comp.stderr,
                 }
 
-        audit_proc = subprocess.run(
-            [
-                lean_exe,
-                "--run",
-                str(tmp_dir / "KernelAudit.lean"),
-                "audit-batch",
-                "CoreSignatures",
-                str(tmp_dir / "CoreSignatures.lean"),
-                "GeneratedLexicon",
-                str(tmp_dir / "GeneratedLexicon.lean"),
-            ],
+        batch_args: list[str] = [
+            lean_exe,
+            "--run",
+            str(runner_audit),
+            "audit-batch",
+        ]
+        for mod in all_mod_names:
+            batch_args.extend([mod, str(tmp_dir / f"{mod}.lean")])
+
+        audit_proc, audit_err = _run_lean_subprocess(
+            batch_args,
             cwd=tmp_dir,
             env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
             timeout=120,
         )
+        if audit_proc is None:
+            return {"ok": False, "error": f"执行 KernelAudit.lean 异常: {audit_err}", "lean_executable": lean_exe}
         try:
             audit_json = json.loads(audit_proc.stdout.strip() or "{}")
         except ValueError:
@@ -302,25 +414,49 @@ def run_lean_kernel_audit(
                 "stderr": audit_proc.stderr,
             }
 
-        schema_ok, schema_err = _validate_kernel_audit_report(audit_json)
-        ok = audit_proc.returncode == 0 and schema_ok
+        schema_ok, schema_err = _validate_kernel_audit_report(audit_json, expected_modules=all_mod_names)
+        dep_align = (
+            lexicon_engine.verify_lean_dependency_alignment(lexicon_dir, audit_json, lean_dir=lean_dir)
+            if schema_ok
+            else {"ok": False, "checked_declarations": 0, "errors": [{"code": "SKIPPED_DUE_TO_SCHEMA_ERROR"}]}
+        )
+        ok = audit_proc.returncode == 0 and schema_ok and bool(dep_align.get("ok"))
         out: dict[str, Any] = {
             "ok": ok,
             "lean_executable": lean_exe,
             "lean_version": ver_line,
             "generated_synced": True,
             "lean_executed": True,
+            "target_modules": list(all_mod_names),
             "audit_returncode": audit_proc.returncode,
             "kernel_report": audit_json,
+            "dependency_alignment": dep_align,
             "stderr": audit_proc.stderr.strip(),
         }
         if not schema_ok:
             out["error"] = schema_err
+        elif not dep_align.get("ok"):
+            out["error"] = f"词表与内核依赖对齐未通过: {dep_align.get('errors', [])[:3]}"
         return out
 
 
 def main(argv: list[str] | None = None) -> int:
     root = default_skill_root()
+    upstream = detect_upstream_repo_root()
+    upstream_skill = (upstream / "template" / "skills" / "cae-axioms") if upstream is not None else root
+    default_packs_dir = (
+        (root / "cases" / "packs")
+        if (root / "cases" / "packs").is_dir()
+        else (upstream_skill / "cases" / "packs")
+    )
+    default_cases_out = (
+        (root / "cases" / "cases.jsonl")
+        if (root / "cases" / "packs").is_dir()
+        else (upstream_skill / "cases" / "cases.jsonl")
+    )
+    default_col_dir = (upstream / "docs" / "axiom-column") if upstream is not None else (REPO_ROOT / "docs" / "axiom-column")
+    col_skill_root = upstream_skill if upstream is not None else root
+
     parser = argparse.ArgumentParser(description="受控术语公理核验、课题活档案检查与 Lean 4.36.0 导出工具")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -340,6 +476,18 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--output", default=str(root / "lean" / "GeneratedLexicon.lean"))
     p_exp.add_argument("--check", action="store_true", help="仅核对输出文件是否与单源导出一致")
 
+    p_exp_cases = sub.add_parser("export-cases", help="将 cases/packs/ 机制分册确定性编译或校验为 cases/cases.jsonl")
+    p_exp_cases.add_argument("--packs-dir", default=str(default_packs_dir))
+    p_exp_cases.add_argument("--output", default=str(default_cases_out))
+    p_exp_cases.add_argument("--check", action="store_true", help="仅核对 cases.jsonl 是否与分册单源编译一致")
+
+    p_col = sub.add_parser("verify-column", help="核验公理机器专栏文稿外键绑定、定理存在性、书面语规范与脱敏合规性")
+    p_col.add_argument("--column-dir", default=str(default_col_dir))
+    p_col.add_argument("--lexicon-dir", default=str(col_skill_root / "lexicon"))
+    p_col.add_argument("--cases", default=str(col_skill_root / "cases" / "cases.jsonl"))
+    p_col.add_argument("--lean-dir", default=str(col_skill_root / "lean"))
+    p_col.add_argument("--denylist", default="", help="可选仓外私有脱敏黑名单 JSON 路径")
+
     p_pano = sub.add_parser("export-panorama", help="单源导出或校验零外链离线公理机器全貌 HTML 与极简结构 SVG")
     p_pano.add_argument("--lexicon-dir", default=str(root / "lexicon"))
     p_pano.add_argument("--cases", default="", help="可选指定 cases.jsonl 路径；留空时使用同级 cases/cases.jsonl")
@@ -349,11 +497,15 @@ def main(argv: list[str] | None = None) -> int:
     p_pano.add_argument("--check", action="store_true", help="仅核对输出全貌视图是否与单源导出完全一致")
     p_pano.add_argument("--include-local", action="store_true", help="导出本地视图时一并纳入同级 cases.local.jsonl（不可与 --check 联用）")
 
-    p_slice = sub.add_parser("slice", help="按文本或词项抽取上游依赖子图与经联合核验的关联逻辑案例")
+    p_slice = sub.add_parser("slice", help="按文本、逻辑形态、机制分册或消解轴抽取上游依赖子图与经联合核验的关联逻辑案例")
     p_slice.add_argument("--lexicon-dir", default=str(root / "lexicon"))
     p_slice.add_argument("--cases", default="", help="可选指定 cases.jsonl 路径；留空时核验并检索同级 cases/cases.jsonl")
     p_slice.add_argument("--lean-dir", default="", help="可选指定 Lean 目录用于联检案例定理引用")
-    p_slice.add_argument("--query", required=True)
+    p_slice.add_argument("--query", default="", help="检索文本；按 --kind/--pack/--axis 筛选时可留空或传 *")
+    p_slice.add_argument("--kind", default="", help="按逻辑形态筛选（positive/counterexample/fallacy/paradox/carrier_erratum）")
+    p_slice.add_argument("--pack", default="", help="按机制分册筛选（8 个受控 mechanism_pack 之一）")
+    p_slice.add_argument("--axis", default="", help="按佯谬消解轴筛选（9 个受控 resolution_axis 之一）")
+    p_slice.add_argument("--limit", type=int, default=10, help="最多返回的关联案例条数（默认 10）")
 
     p_doc = sub.add_parser("audit-doc", help="核对正文与配套 .lexlock.json")
     p_doc.add_argument("--lexicon-dir", default=str(root / "lexicon"))
@@ -366,11 +518,17 @@ def main(argv: list[str] | None = None) -> int:
     p_anchors.add_argument("--repo-root", default="", help="可选课题仓库根目录（用于约束相对链接边界）")
     p_anchors.add_argument("--lexicon-dir", default=str(root / "lexicon"))
 
-    p_lean = sub.add_parser("audit-lean", help="校验单源同步并可选执行 Lean 4.36.0 内核重放审计")
+    p_lean = sub.add_parser("audit-lean", help="校验单源同步并可选执行 Lean 4.36.0 内核重放审计（支持外部目标模块）")
     p_lean.add_argument("--lexicon-dir", default=str(root / "lexicon"))
     p_lean.add_argument("--lean-dir", default=str(root / "lean"))
     p_lean.add_argument("--run-lean", action="store_true")
     p_lean.add_argument("--lean-cmd", default="")
+    p_lean.add_argument(
+        "--target",
+        action="append",
+        default=[],
+        help="可选外部课题 Lean 模块（格式 ModName=path/to/File.lean），可重复指定",
+    )
 
     args = parser.parse_args(argv)
 
@@ -403,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
             summary["local_case_count"] = case_res["local_case_count"]
             summary["cases_by_layer"] = case_res["by_layer"]
             summary["cases_by_kind"] = case_res["by_kind"]
+            summary["cases_by_pack"] = case_res.get("by_pack", {})
+            summary["cases_by_axis"] = case_res.get("by_axis", {})
             summary["case_errors"] = case_res["errors"]
             summary["case_warnings"] = case_res["warnings"]
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -421,6 +581,8 @@ def main(argv: list[str] | None = None) -> int:
             "local_case_count": res["local_case_count"],
             "by_layer": res["by_layer"],
             "by_kind": res["by_kind"],
+            "by_pack": res.get("by_pack", {}),
+            "by_axis": res.get("by_axis", {}),
             "errors": res["errors"],
             "warnings": res["warnings"],
         }
@@ -428,15 +590,45 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ok"] else 1
 
     if args.cmd == "export-lean":
-        rendered = lexicon_engine.render_generated_lean(Path(args.lexicon_dir))
-        out_path = Path(args.output)
-        if args.check:
-            ok = out_path.is_file() and out_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered.replace("\r\n", "\n")
-            print(json.dumps({"ok": ok, "output": str(out_path), "mode": "check"}, ensure_ascii=False))
-            return 0 if ok else 1
-        core.atomic_write_text(out_path, rendered)
-        print(json.dumps({"ok": True, "output": str(out_path), "bytes": len(rendered.encode("utf-8"))}, ensure_ascii=False))
-        return 0
+        try:
+            rendered = lexicon_engine.render_generated_lean(Path(args.lexicon_dir))
+            out_path = Path(args.output)
+            if args.check:
+                ok = out_path.is_file() and out_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered.replace("\r\n", "\n")
+                print(json.dumps({"ok": ok, "output": str(out_path), "mode": "check"}, ensure_ascii=False))
+                return 0 if ok else 1
+            core.atomic_write_text(out_path, rendered)
+            print(json.dumps({"ok": True, "output": str(out_path), "bytes": len(rendered.encode("utf-8"))}, ensure_ascii=False))
+            return 0
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return 1
+
+    if args.cmd == "export-cases":
+        try:
+            rendered = lexicon_engine.render_compiled_cases_jsonl(Path(args.packs_dir))
+            out_path = Path(args.output)
+            if args.check:
+                ok = out_path.is_file() and out_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered.replace("\r\n", "\n")
+                print(json.dumps({"ok": ok, "output": str(out_path), "mode": "check"}, ensure_ascii=False))
+                return 0 if ok else 1
+            core.atomic_write_text(out_path, rendered)
+            print(json.dumps({"ok": True, "output": str(out_path), "bytes": len(rendered.encode("utf-8"))}, ensure_ascii=False))
+            return 0
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return 1
+
+    if args.cmd == "verify-column":
+        res = lexicon_engine.verify_column_articles(
+            Path(args.column_dir),
+            Path(args.lexicon_dir),
+            Path(args.cases),
+            Path(args.lean_dir),
+            denylist_path=Path(args.denylist) if args.denylist else None,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "export-panorama":
         if args.check and args.include_local:
@@ -454,6 +646,18 @@ def main(argv: list[str] | None = None) -> int:
 
         raw_out = str(args.output or "").strip()
         raw_svg = str(args.svg_output or "").strip()
+        upstream = detect_upstream_repo_root()
+        if args.include_local and upstream is not None and not raw_out and not raw_svg:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "在上游仓库中启用 --include-local 导出全貌时必须显式指定 --output（仓外或私有目录），禁止覆盖公开受管视图 docs/assets/axiom-machine-panorama.{html,svg}",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 2
         if not raw_out and not raw_svg:
             html_path: Path | None = default_panorama_output()
             svg_path: Path | None = default_panorama_svg_output()
@@ -463,6 +667,24 @@ def main(argv: list[str] | None = None) -> int:
         else:
             html_path = Path(raw_out) if raw_out else None
             svg_path = Path(raw_svg) if raw_svg else None
+
+        if args.include_local and upstream is not None and not args.check:
+            tracked_targets = {
+                (upstream / "docs" / "assets" / "axiom-machine-panorama.html").resolve(),
+                (upstream / "docs" / "assets" / "axiom-machine-panorama.svg").resolve(),
+            }
+            for target_p in (html_path, svg_path):
+                if target_p is not None and target_p.expanduser().resolve() in tracked_targets:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "error": f"启用 --include-local 时禁止写入上游公开受管视图: {target_p}",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 2
 
         try:
             rendered_html = (
@@ -525,6 +747,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "slice":
+        if not (args.query.strip() or args.kind.strip() or args.pack.strip() or args.axis.strip()):
+            print(json.dumps({"ok": False, "error": "请至少提供 --query、--kind、--pack 或 --axis 之一"}, ensure_ascii=False))
+            return 2
         lex_dir = Path(args.lexicon_dir)
         sibling_root = lex_dir.resolve().parent
         cases_path = Path(args.cases) if args.cases else (sibling_root / "cases" / "cases.jsonl")
@@ -534,14 +759,30 @@ def main(argv: list[str] | None = None) -> int:
             args.query,
             cases_path=cases_path,
             lean_dir=effective_lean_dir,
+            kind_filter=args.kind,
+            pack_filter=args.pack,
+            axis_filter=args.axis,
+            limit=args.limit,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
     if args.cmd == "audit-doc":
         doc_p = Path(args.doc)
-        lock_p = Path(args.lexlock) if args.lexlock else doc_p.with_suffix(".lexlock.json")
-        res = lexicon_engine.audit_document(Path(args.lexicon_dir), doc_p, lock_p if lock_p.is_file() else None)
+        if not doc_p.is_file():
+            res = {"ok": False, "doc_path": str(doc_p), "violation_count": 1, "violations": [{"code": "DOC_NOT_FOUND", "path": str(doc_p)}]}
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 1
+        if args.lexlock:
+            lock_p: Path | None = Path(args.lexlock)
+            if not lock_p.is_file():
+                res = {"ok": False, "doc_path": str(doc_p), "violation_count": 1, "violations": [{"code": "LEXLOCK_NOT_FOUND", "path": str(lock_p)}]}
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 1
+        else:
+            default_lock = doc_p.with_suffix(".lexlock.json")
+            lock_p = default_lock if default_lock.is_file() else None
+        res = lexicon_engine.audit_document(Path(args.lexicon_dir), doc_p, lock_p)
         if args.render_table:
             print(res.get("audit_table_md", ""))
         else:
@@ -560,11 +801,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "audit-lean":
+        extra_targets: list[tuple[str, Path]] = []
+        for spec in args.target or []:
+            if "=" not in spec:
+                print(json.dumps({"ok": False, "error": f"--target 格式必须为 ModName=path/to/File.lean: {spec!r}"}, ensure_ascii=False))
+                return 2
+            mod_name, raw_path = spec.split("=", 1)
+            extra_targets.append((mod_name.strip(), Path(raw_path.strip())))
         res = run_lean_kernel_audit(
             Path(args.lean_dir),
             Path(args.lexicon_dir),
             run_lean=args.run_lean,
             lean_cmd=args.lean_cmd,
+            extra_targets=extra_targets,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1

@@ -89,7 +89,7 @@ L0 runtime/l0_core/           路径与重解析点安全、原子写入、文�
 
 > 本地浏览器深度交互检索（支持全部概念依赖闭包、Lean 4.36.0 公开定理与分层正反案例跨页跳转）：[公理机器交互式全貌](docs/assets/axiom-machine-panorama.html)。
 
-- **受控术语与公理核验（`cae-axioms`）**：采用全显式多态类型隔离下位算术载体污染，将形式逻辑（`L0`）、纯数学与有限计算（`L1`）、连续介质可选建模假设（`L2H`）及观测推断与全周期成本比较（`L2E`）清晰分层。每个概念节点按规范化结构计算摘要 `cid = h_<12hex>`，核验无环偏序、受控定义切分、多义词消歧与上游防污染；配套 `L0–L2E` 分层逻辑案例库 `cases/cases.jsonl`（联合核验可选本地 `cases.local.jsonl`），提供文稿前提核对（`audit-doc`）与课题 `.cae/project_anchors.md` 四节核验（`audit-anchors`）。所有概念由源码单源导出为零隐式参数、零自定义公理的 `GeneratedLexicon.lean` 与离线[公理机器交互式全貌](docs/assets/axiom-machine-panorama.html)，并由固定版本 Lean 4.36.0 执行内核重放。
+- **受控术语与公理核验（`cae-axioms`）与专题专栏**：采用全显式多态类型隔离下位算术载体污染，将形式逻辑与集合映射（`L0`）、通用计算数学（`L1`）、连续介质可选建模假设（`L2H`）及观测辨识与对称评估（`L2E`）清晰分层。每个概念节点按规范化结构与声明式 `lean_sig` 计算摘要 `cid = h_<12hex>`，核验无环偏序、受控定义全受绑切分、多义词消歧与上游防污染；配套 Schema v2 五元（正例、反例、谬误、表观佯谬、载体勘误）八大机制分册 `cases/packs/` 单源编译为 `cases/cases.jsonl`（联合核验可选本地 `cases.local.jsonl`），并提供八篇全脱敏机制专题专栏[公理机器专栏](docs/axiom-column/00-index-and-methodology.md)、文稿前提与反例作用域核对（`audit-doc`）以及课题 `.cae/project_anchors.md` 四节核验（`audit-anchors`）。内置三模块（`CoreSignatures.lean`、`GeneratedLexicon.lean`、`CaseWitnesses.lean`）及可选外部课题模块（`--target`）均由固定版本 Lean 4.36.0 执行内核重放，并同步导出离线[公理机器交互式全貌](docs/assets/axiom-machine-panorama.html)。
 - **独立私人历史库与活档案按需重整（`cae-history`）**：按[私人历史库指南](docs/private-history.md)将脱敏后的可读 Markdown 增量归档至个人云盘，全文索引仅保留在本地，支持虚拟挂载盘安全覆写、离线只读诊断与双平台定时补扫。配合严格只读 `cae_history.py since` 与[使用指南](docs/workflow-guide.md)中的五步按需重整流程维护课题活档案，且 `history` 与 `axioms` 保持零交叉导入。
 
 ## 四、文档导航与目录结构
@@ -97,7 +97,8 @@ L0 runtime/l0_core/           路径与重解析点安全、原子写入、文�
 | 查阅内容 | 对应文档 |
 | --- | --- |
 | 日常课题工作流与跨端示例 | [使用指南](docs/workflow-guide.md) · [私人历史库](docs/private-history.md) · [科研项目知识产权自查](docs/research-ip-checklist.md) |
-| 分层架构、钩子约定与升级回退 | [架构与运维参考](docs/architecture-and-hooks.md) · [插件目录索引](template/user-guard/README.md) · [运行域与全仓架构交互式全貌](docs/assets/runtime-architecture-panorama.html) · [公理机器交互式全貌](docs/assets/axiom-machine-panorama.html) |
+| 公理机器专栏与机制案例体系 | [公理机器专栏总序（8 篇机制专题）](docs/axiom-column/00-index-and-methodology.md) · [公理机器交互式全貌](docs/assets/axiom-machine-panorama.html) |
+| 分层架构、钩子约定与升级回退 | [架构与运维参考](docs/architecture-and-hooks.md) · [插件目录索引](template/user-guard/README.md) · [运行域与全仓架构交互式全貌](docs/assets/runtime-architecture-panorama.html) |
 | 四项现役受管技能 | [cae-interop](template/skills/cae-interop/SKILL.md) · [cae-history](template/skills/cae-history/SKILL.md) · [cae-writing](template/skills/cae-writing/SKILL.md) · [cae-axioms](template/skills/cae-axioms/SKILL.md) |
 | 治理、维护规程与许可证据 | [仓库总纲](CHARTER.md) · [维护说明与封版规程](AGENTS.md) · [更新日志](CHANGELOG.md) · [引用信息](CITATION.cff) · [LEGAL.md](LEGAL.md) · [SECURITY.md](SECURITY.md) · [时间戳](.timestamps/README.md) |
 

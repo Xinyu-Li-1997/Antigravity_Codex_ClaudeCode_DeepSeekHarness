@@ -1,37 +1,26 @@
-# 第 2H 层：连续介质可选建模假设与条件结论
+# 第 2H 层速查表：连续介质与多物理场可选建模假设
 
-第 2H 层（`L2H`）记录连续介质力学与多相流体建模中人为选配的建模假设（`H`）、纯运动学定义缩写（`D`）及其条件推论（`T`）。本层全部结构建立在第 1 层多态载体 `OrderedValueDomain` 与 `AdditiveCancelGroup` 之上，严禁进入 `L0` 与 `L1`，也不得写作无条件数学真理。
+第 2H 层（`L2H`）仅存放面向连续介质力学与多物理场建模的**显式可选假设（`H` 类）**及其在相应假设前提下严格成立的**条件定理（`T` 类）**。本层单向依赖 `L0` 与 `L1`，与平级分支 `L2E` 严格互不引用。所有 `H` 类条目均附带显式待定项（`unspecified`），严禁将可选物理假设表述为纯数学定理。案例细目见 `cases/cases.jsonl`，跨案例推导见 `docs/axiom-column/06-continuum-jump-closure-and-scale.md`。
 
-## 一、禁止未证通的跨尺度定性推演
+## 一、L2H 假设载体、条件定理与传递依赖表
 
-在非线性耦合偏微分方程系统中，高速与低速、可压缩与不可压缩、微观弛豫与宏观演化之间并不存在无需全局一致误差证明即可直接跨越的自动推导链。凡数学上尚未给出定量误差界证明的跨层过渡（如宣称“低速极限自动导出”不可压缩无散方程、“连续极限自动闭合”多相本构），一律登记为禁用含混词 `X`（`定性跨尺度极限自动导出`），而应显式选用下述 `H` 类建模假设并列明待定项。
+| 概念与类别 | 上位依赖 | 核心签名与定理（`CoreSignatures.lean`） | 显式待定项（`unspecified`） |
+| --- | --- | --- | --- |
+| 正体积有限控制区域假设（`H`） | `L1` `AbstractRegion`、`OrderedValueDomain` | `PositiveVolumeRegion`、`positiveVolumeRegion_vol_ne_zero` | 控制区域几何形状与边界正则性 |
+| 不交剖分控制体广延量可加平衡假设（`H`） | 正体积有限控制区域假设、`L1` `AdditiveCancelGroup` | `PartitionedAdditiveBalanceHyp`（零伽利略依赖） | 界面交换通量表达式、内部源项表达式 |
+| 相邻控制体界面通量抵消（`T`） | 不交剖分广延量可加平衡假设、`L1` 反对称抵消恒等式 | `adjacent_control_volume_flux_cancels` | 继承平衡假设全部待定项（零伽利略待定项） |
+| 正质量伽利略平行轴变换假设（`H`） | `L1` `IntegralDomain`、`OrderedValueDomain` | `GalileanParallelAxisHyp` | 界面应力与热流本构关系 |
+| 伽利略变换缩放内能不变定理（`T`） | 正质量伽利略平行轴变换假设 | `scaledInternalEnergy`、`galilean_scaled_internal_energy_invariant` | 继承伽利略假设待定项 |
+| 运动奇异面法向动量跳跃母假设（`H`） | `L1` `IntegralDomain`、`OrderedValueDomain` | `MovingSurfaceJumpHyp`（保留 `surfaceSource` 端口且兼容 `j = 0`） | 界面毛细与黏性法向应力源项闭合、界面质量迁移速率表达式 |
+| 无界面源非零质量通量压力跳跃定理（`T`） | 运动奇异面法向动量跳跃母假设 | `sourceless_nonzero_flux_pressure_jump` | 继承跳跃母假设待定项 |
+| 不可压缩流动区域无散假设（`H`） | 正体积有限控制区域假设、`L1` `ZeroOnRegion` | `IncompressibleFlowHyp`、`incompressible_flow_region_sum_zero`（任意有限内点列表散度累加和为零且区域体积非零） | 压力边界闭合条件 |
+| 可测状态方程单值闭合假设（`H`） | 正体积有限控制区域假设 | `MeasurableEosClosureHyp`、`measurable_eos_factors_through_obs_state`（同可测状态跨点物态输出唯一相等） | 具体物态方程函数形式与有效温压区间 |
+| 半正定耗散输运符号假设（`H`） | 正体积有限控制区域假设、`L1` `sumList` | `SemidefiniteTransportHyp`、`semidefinite_transport_integrated_nonneg`（有限节点总耗散非负且支配各节点局部耗散） | 黏性张量、导热系数或磁扩散率具体函数形式 |
+| 凸数学熵对单步耗散假设（`H`） | `L1` `ConnectedConvexSpec`、`SublevelStep` | `ConvexEntropyDissipationHyp`、`convex_entropy_step_dissipates` | 具体凸数学熵泛函与数值熵通量构造 |
+| 正测度代表体元尺度分离假设（`H`） | 正体积有限控制区域假设 | `PositiveMeasureRevHyp`、`positive_rev_excludes_subscale_volume` | 代表体元最小正测度下界标定值与相间界面面积闭合 |
 
-## 二、核心可选假设、运动学定义与条件定理
+## 二、构造性尺度与极限见证及禁用含混词（`X`）
 
-所有 `H` 类假设均须列明尚未给定的**待定项（`unspecified`）**，由具体课题模型在下游 `L3` 层（如课题 `.cae/project_anchors.md` 与专项本构规范）补充闭合，绝不回灌至上游公共词表：
-
-1. **有限区域广延量可加假设（`H`）**：在多态正体积有限空间区域 `PositiveVolumeRegion V O`（体积严格非零元，见 `positiveVolumeRegion_vol_ne_zero`）上假设选定广延量满足区域分块可加记账结构（`qTotal = qLeft + qRight`）。
-   - 必有范围参数：`K`（`在[空间区域]上`）。
-   - 保留待定项：`界面交换通量表达式`、`内部源项表达式`。
-2. **正质量伽利略变换不变性假设（`H`）**：在正体积区域、正质量值域与任意维速度加法群 `GalileanBoost V O G A` 下选配伽利略速度平移变换不变性（相对速度差不变性见 `galilean_boost_rel_velocity_invariant`）。
-   - 必有范围参数：`K`（`在[空间区域]上`）。
-   - 保留待定项：`界面应力与热流本构关系`。
-3. **相邻控制体界面通量抵消（`T`）**：结合上述两项 `H` 类建模假设与第 1 层的反对称对偶项求和抵消恒等式（`adjacent_control_volume_flux_cancels`），得到相邻控制体合并时公共内界面反对称通量精确抵消的条件结论。该定理自动传递继承上述两项 `H` 假设及全部三项待定项（`界面交换通量表达式`、`内部源项表达式`、`界面应力与热流本构关系`），纯代数抵消本身不能替代任何物理本构闭合。
-4. **速度场无散条件（`D`）与不可压缩流动简化假设（`H`）**：
-   - `速度场无散条件` 登记为 `L2H` 下的纯运动学定义缩写（`D`），在区域 `K`、散度算子 `D` 与速度场 `v` 之间建立逐点关系 `DivergenceFreeOn`（$\forall x \in K,\ D(v)(x) = 0$），不含物理闭合假设；
-   - `不可压缩流动简化假设` 登记为可选建模假设（`H`），在正体积非空控制区域上引入 `DivergenceFreeOn`，须附带范围参数 `在[空间区域]上`，并保留待定项 `压力边界闭合条件`。
-5. **可测状态方程与输运符号假设（`H`）**：直接面向可观测、可测量的状态变量（如密度、速度、压力、温度、内能）在非空可容许状态集上声明状态方程关系的存在唯一性以及黏性、导热等输运系数的非负符号条件（见 `MeasurableEosTransportHyp` 与 `measurable_eos_determines_closure`），替代缺乏非平衡态存在唯一性证明的含混热力学熵表述。
-   - 必有范围参数：`K`（`在[空间区域]上`）。
-   - 保留待定项：`具体物态方程函数形式`、`黏性与导热系数表达式`。
-6. **相变界面法向动量平衡假设（`H`）与相变界面法向动量跳跃条件（`T`）**：
-   - `相变界面法向动量平衡假设` 显式登记在 `有限区域广延量可加假设` 与 `正质量伽利略变换不变性假设` 之上追加的界面法向动量平衡无分母关系（$\Delta p \cdot \rho_1 \cdot \rho_2 = j^2 \cdot (\rho_1 - \rho_2)$）、乘法无零因子前提、非零跨界面质量通量与两相密度不等（见 `PhaseChangeJumpAssumptions`），并保留待定项 `界面毛细应力与黏性应力本构闭合`；
-   - `相变界面法向动量跳跃条件`（`T`）传递依赖上述三项 `H` 假设，由此严格推出法向压力跳跃非零元（见 `phase_change_blocks_zero_pressure_jump`、`phase_change_jump_assumptions_nonzero`、无分母有限见证 `phase_change_pressure_jump_nonzero_witness` 以及严格区分二次通量项与线性乘积的见证 `phase_change_pressure_jump_squared_flux_witness`）。
-
-## 三、禁用含混词说明（类别 `X`）
-
-以下在传统教材或口头推导中常隐含未声明前提、缺乏普遍数学定义或跳过定量误差证明的词项登记为类别 `X`，禁止被有效概念或严谨文稿作为前提引用：
-
-- **热力学熵**：在偏离准静态可逆平衡路径的一般非平衡连续介质流动中，缺乏态函数存在性与唯一性的普遍证明。连续介质数值建模应直接选用 `可测状态方程与输运符号假设`。
-- **热力学第一性原理**：无法自行闭合连续介质偏微分方程组，不能替代显式列出的本构关系与边值条件。
-- **无黏熵条件**：属于零厚度无黏简化模型产生多解后用于挑选弱解的附加规定，不得表述为不依赖无黏假设的普遍自然定律。
-- **定性跨尺度极限自动导出**（含别名 `低速极限自动导出`、`连续极限自动闭合`）：在缺乏全局一致误差界证明的情况下，禁止以定性极限措辞掩盖跨尺度建模假设与未闭合待定项。
+- 尺度与双参极限见证（`CaseWitnesses.lean`）：`rev_positive_measure_blocks_pointwise_zero_volume_limit`（排除体平均向零体积点态退化）与 `relaxation_limit_order_sound_speed_inequality`（刻画全平衡声速 $c_e$、力学压力平衡下热质弛豫冻结的 Wood 声速 $c_W$ 与无压力弛豫纯相冻结声速 $c_f$ 之间的极限次序不可交换性）。
+- `X` 类禁用含混词（禁止被任何 `L2H` 条目引用）：`热力学熵`、`热力学第一性原理`、`无黏熵条件`、`定性跨尺度极限自动导出`。
+- 本层严禁引入任何 `L2E` 观测评估、标定确认或成本对比术语。

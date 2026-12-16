@@ -6,12 +6,20 @@
   1. `header` / `header-batch`：调用 Lean.Parser.parseHeader 解析文件头部导入与语法错误；
   2. `audit` / `audit-batch`：
      - 在 trustLevel := 0 与 loadExts := false 条件下加载现编 .olean；
-     - 校核头部与模块导入白名单（CoreSignatures 仅允许 Init；GeneratedLexicon 仅允许 Init 与 CoreSignatures）；
+     - 校核头部与模块导入白名单：
+       * CoreSignatures 仅允许 Init；
+       * GeneratedLexicon 仅允许 Init 与 CoreSignatures；
+       * CaseWitnesses 仅允许 Init、CoreSignatures 与 GeneratedLexicon；
+       * 外部课题目标模块允许 Init 与上述内置模块；
      - 对目标模块全部常量执行 Lean.Kernel.Environment.replay 内核重放；
      - 拦截自定义 axiomInfo、opaqueInfo、isUnsafe、implemented_by、extern、csimp 与初始化属性；
      - 运行 Lean.collectAxioms，要求公理闭包仅限于 {propext, Classical.choice, Quot.sound}；
-     - 在内核 Expr 层递归检查全部用户归纳类型、构造函数字段类型、定义类型与定义体（d.type 与 d.value）、以及定理类型（含 private 用户声明），要求全部绑定均为显式 BinderInfo.default（出现 {}、⦃⦄ 或 [] 即判不通过）；
-     - 校验每个归纳结构体存在公开零前提 Nonempty 可满足性定理（拒绝 private 定理），并在可判定的语法范围内拦截退化定理（恒假/显式互补矛盾前提，以及 True/Unit/反身等式 x = x /自等价 p ↔ p 等退化结论）。
+     - 在内核 Expr 层递归检查全部用户归纳类型、构造函数字段类型、定义类型与定义体、以及定理类型（含 private 用户声明），要求全部绑定均为显式 BinderInfo.default（出现 {}、⦃⦄ 或 [] 即判不通过）；
+     - 校验每个归纳结构体存在公开零前提 Nonempty 可满足性定理（拒绝 private 定理）；
+     - 校验结构体零孤立死字段（dead_struct_fields）：对含至少一个 Prop 约束字段的用户结构体，要求全部非 Prop 承载数据字段均直接或传递参与至少一个 Prop 约束字段；
+     - 校验公开定理零未使用值/前提参数（unused_premise_decls），拦截传入冗余假设参数拼凑伪依赖；
+     - 在可判定的语法范围内拦截退化定理（vacuous_decls）；
+     - 输出每个公开定义与定理在内核 Expr 中引用的 CaeAxioms.* 常量集合（decl_used_constants），供词表依赖核对。
   发现任一违规即输出 ok=false 并返回退出码 2。
 -/
 
@@ -45,6 +53,9 @@ private def jsonBool (b : Bool) : String :=
 
 private def jsonStrArray (xs : Array String) : String :=
   "[" ++ String.intercalate "," (xs.toList.map jsonStr) ++ "]"
+
+private def jsonStrMapOfArrays (entries : Array (String × Array String)) : String :=
+  "{" ++ String.intercalate "," (entries.toList.map fun (k, vs) => jsonStr k ++ ":" ++ jsonStrArray vs) ++ "}"
 
 private def dedupStrings (xs : Array String) : Array String :=
   xs.foldl (init := #[]) fun acc s =>
@@ -160,8 +171,10 @@ private def isAllowedImportForModule (modStr imp : String) : Bool :=
     imp == "Init"
   else if modStr == "GeneratedLexicon" then
     imp == "Init" || imp == "CoreSignatures"
+  else if modStr == "CaseWitnesses" then
+    imp == "Init" || imp == "CoreSignatures" || imp == "GeneratedLexicon"
   else
-    imp == "Init" || imp == "CoreSignatures"
+    imp == "Init" || imp == "CoreSignatures" || imp == "GeneratedLexicon" || imp == "CaseWitnesses"
 
 private def isForbiddenNonemptyWrapper (n : Name) : Bool :=
   n == ``Or || n == ``Sum || n == ``Option || n == ``List || n == ``Not || n == ``PUnit || n == ``Unit
@@ -284,11 +297,27 @@ private def isTrivialTrueConclusion (e : Expr) : Bool :=
   | .forallE _ _ body _ => isTrivialTrueConclusion body
   | _ => isTrivialTrueExpr 32 e
 
-private def isModulePrivate (modName cname : Name) : Bool :=
-  privatePrefix? cname == some (mkPrivateNameCore modName .anonymous)
+private def isModulePrivate (_modName cname : Name) : Bool :=
+  (privatePrefix? cname).isSome
+
+private def isInternalAuxComponent (s : String) : Bool :=
+  s.startsWith "match_"
+    || s.startsWith "_proof_"
+    || s.startsWith "_unsafe_rec"
+    || s.startsWith "_sunfold"
+    || s.startsWith "_unary"
+    || s.startsWith "_main"
+    || s == "_f"
+    || s.startsWith "eq_"
+
+private def hasInternalAuxPart : Name → Bool
+  | .anonymous => false
+  | .num parent _ => hasInternalAuxPart parent
+  | .str parent s => isInternalAuxComponent s || hasInternalAuxPart parent
 
 private def isCompilerAuxConst (env : Environment) (cname : Name) (val : Expr) : Bool :=
-  isAllowedAuxImplementedBy env cname
+  (hasInternalAuxPart cname && (declRangeExt.find? (level := .server) env cname).isNone)
+    || isAllowedAuxImplementedBy env cname
     || isAllowedAuxUnsafe env cname
     || isKernelStructProj env cname val
     || isInductiveCompilerAuxName env cname
@@ -300,6 +329,157 @@ private def sameStringSet (a : Array String) (b : Array String) : Bool :=
   let da := dedupStrings a
   let db := dedupStrings b
   da.size == db.size && da.all (fun x => db.contains x) && db.all (fun x => da.contains x)
+
+private def collectCaeConstsAux (env : Environment) (modName : Name) :
+    Nat → Array Name → Array String → Expr → (Array Name × Array String)
+  | 0, visited, acc, _ => (visited, acc)
+  | fuel + 1, visited, acc, e =>
+    e.getUsedConstants.foldl (init := (visited, acc)) fun (vis, out) n =>
+      let s := n.toString
+      let out1 := if s.startsWith "CaeAxioms." && !out.contains s then out.push s else out
+      if isModulePrivate modName n && !vis.contains n then
+        let vis1 := vis.push n
+        match env.find? n with
+        | some cinfo =>
+          let (vis2, out2) := collectCaeConstsAux env modName fuel vis1 out1 cinfo.type
+          match cinfo.value? with
+          | some v => collectCaeConstsAux env modName fuel vis2 out2 v
+          | none => (vis2, out2)
+        | none => (vis1, out1)
+      else
+        (vis, out1)
+
+private def collectCaeConsts (env : Environment) (modName : Name) (e : Expr) : Array String :=
+  (collectCaeConstsAux env modName 16 #[] #[] e).2
+
+private def exprUsesFVarLive (fv : FVarId) : Expr → Bool
+  | .fvar id => id == fv
+  | .app fn arg => exprUsesFVarLive fv fn || exprUsesFVarLive fv arg
+  | .lam _ t b _ => exprUsesFVarLive fv t || exprUsesFVarLive fv b
+  | .forallE _ t b _ => exprUsesFVarLive fv t || exprUsesFVarLive fv b
+  | .letE _ t v b _ =>
+    exprUsesFVarLive fv t
+      || (b.hasLooseBVar 0 && exprUsesFVarLive fv v)
+      || exprUsesFVarLive fv b
+  | .mdata _ inner => exprUsesFVarLive fv inner
+  | .proj _ _ inner => exprUsesFVarLive fv inner
+  | _ => false
+
+private def findDeadStructFieldsMeta (ind : InductiveVal) : MetaM (Array String) := do
+  match ind.ctors with
+  | [ctorName] =>
+    let env ← getEnv
+    match env.find? ctorName with
+    | some ctorCi =>
+      Meta.forallTelescope ctorCi.type fun xs _ => do
+        if xs.size <= ind.numParams then
+          return #[]
+        let fieldVars := xs[ind.numParams:].toArray
+        let m := fieldVars.size
+        let mut fieldNames : Array String := #[]
+        let mut fieldTypes : Array Expr := #[]
+        let mut isPropArr : Array Bool := #[]
+        let mut liveRoots : Array Bool := #[]
+        for i in [:m] do
+          let fv := fieldVars[i]!
+          let fdecl ← fv.fvarId!.getDecl
+          let ftype ← Meta.inferType fv
+          let isP ← Meta.isProp ftype
+          let isTriv := isP && isTrivialTrueConclusion ftype
+          fieldNames := fieldNames.push fdecl.userName.toString
+          fieldTypes := fieldTypes.push ftype
+          isPropArr := isPropArr.push isP
+          liveRoots := liveRoots.push (isP && !isTriv)
+        if !(isPropArr.any (fun b => b)) then
+          return #[]
+        let mut live : Array Bool := liveRoots
+        let mut changed := true
+        while changed do
+          changed := false
+          for k in [:m] do
+            if live[k]! then
+              let ftype := fieldTypes[k]!
+              for j in [:k] do
+                if !live[j]! && ftype.containsFVar fieldVars[j]!.fvarId! then
+                  live := live.set! j true
+                  changed := true
+        let mut dead : Array String := #[]
+        for j in [:m] do
+          if !live[j]! then
+            dead := dead.push (ind.name.toString ++ "." ++ fieldNames[j]!)
+        return dead
+    | none => return #[]
+  | _ => return #[]
+
+private def findDeadStructFieldsBatch (env : Environment) (inducts : Array InductiveVal) : IO (Array String) := do
+  let ctx : Core.Context := { fileName := "<kernel-audit>", fileMap := default }
+  let st : Core.State := { env := env }
+  let action : CoreM (Array String) := do
+    let mut out : Array String := #[]
+    for ind in inducts do
+      let deadFs ← (findDeadStructFieldsMeta ind).run'
+      for df in deadFs do
+        if !out.contains df then
+          out := out.push df
+    return out
+  let (res, _) ← action.toIO ctx st
+  return res
+
+private def isUserStructDomMeta (dom : Expr) : MetaM Bool := do
+  let env ← getEnv
+  let domW ← Meta.whnf dom
+  match domW.getAppFn.constName? with
+  | some n =>
+    match env.find? n with
+    | some (.inductInfo ind) =>
+      if ind.ctors.length != 1 then
+        return false
+      else
+        match env.getModuleIdxFor? n with
+        | none => return true
+        | some idx =>
+          let mname := env.header.moduleNames[idx.toNat]!.toString
+          return !(mname == "Init" || mname.startsWith "Init." || mname == "Std" || mname.startsWith "Std.")
+    | _ => return false
+  | none => return false
+
+private partial def hasUnusedPremiseMeta (e : Expr) : MetaM Bool := do
+  match e with
+  | .mdata _ inner => hasUnusedPremiseMeta inner
+  | .letE n t v body _ =>
+    Meta.withLetDecl n t v fun fv =>
+      hasUnusedPremiseMeta (body.instantiate1 fv)
+  | .lam _ _ _ _ =>
+    Meta.lambdaTelescope e fun xs body => do
+      for i in [:xs.size] do
+        let fv := xs[i]!
+        let dom ← Meta.inferType fv
+        let isP ← Meta.isProp dom
+        let isS ← if isP then pure false else isUserStructDomMeta dom
+        if isP || isS then
+          let mut used := exprUsesFVarLive fv.fvarId! body
+          if !used then
+            for j in [i + 1 : xs.size] do
+              let laterDom ← Meta.inferType xs[j]!
+              if exprUsesFVarLive fv.fvarId! laterDom then
+                used := true
+          if !used then
+            return true
+      return false
+  | _ => return false
+
+private def findUnusedPremisesBatch (env : Environment) (thms : Array (String × Expr)) : IO (Array String) := do
+  let ctx : Core.Context := { fileName := "<kernel-audit>", fileMap := default }
+  let st : Core.State := { env := env }
+  let action : CoreM (Array String) := do
+    let mut out : Array String := #[]
+    for (cnameStr, val) in thms do
+      let bad ← (hasUnusedPremiseMeta val).run'
+      if bad && !out.contains cnameStr then
+        out := out.push cnameStr
+    return out
+  let (res, _) ← action.toIO ctx st
+  return res
 
 private def runHeaderMode (filePath : String) : IO UInt32 := do
   let (imports, errs) ← parseHeaderReport filePath
@@ -380,6 +560,11 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
     let mut csimpDecls : Array String := #[]
     let mut initDecls : Array String := #[]
     let mut implicitBinderDecls : Array String := #[]
+    let mut deadStructFields : Array String := #[]
+    let mut userInducts : Array InductiveVal := #[]
+    let mut publicThmVals : Array (String × Expr) := #[]
+    let mut unusedPremiseDecls : Array String := #[]
+    let mut declUsedConsts : Array (String × Array String) := #[]
     let mut allAxioms : Array String := #[]
     let mut theoremCount : Nat := 0
     let mut theoremNames : Array String := #[]
@@ -431,6 +616,15 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
           if hasNonDefaultBinderInForallSpine ind.type then
             if !implicitBinderDecls.contains cnameStr then
               implicitBinderDecls := implicitBinderDecls.push cnameStr
+          userInducts := userInducts.push ind
+          if !isModulePrivate modName cname then
+            let usedInInd := match ind.ctors with
+              | [ctorName] =>
+                match env.find? ctorName with
+                | some ctorCi => dedupStrings (collectCaeConsts env modName ind.type ++ collectCaeConsts env modName ctorCi.type)
+                | none => collectCaeConsts env modName ind.type
+              | _ => collectCaeConsts env modName ind.type
+            declUsedConsts := declUsedConsts.push (cnameStr, usedInInd)
         | .ctorInfo ctor =>
           let fieldType := dropForallBinders ctor.numParams ctor.type
           if hasNonDefaultBinderInForallSpine fieldType then
@@ -441,12 +635,16 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
             if hasNonDefaultBinderInForallSpine d.type || hasNonDefaultBinderInForallSpine d.value then
               if !implicitBinderDecls.contains cnameStr then
                 implicitBinderDecls := implicitBinderDecls.push cnameStr
+            if !isModulePrivate modName cname then
+              let used := dedupStrings (collectCaeConsts env modName d.type ++ collectCaeConsts env modName d.value)
+              declUsedConsts := declUsedConsts.push (cnameStr, used)
         | .thmInfo t =>
           if !isCompilerAuxConst env cname t.value then
             if hasNonDefaultBinderInForallSpine cinfo.type then
               if !implicitBinderDecls.contains cnameStr then
                 implicitBinderDecls := implicitBinderDecls.push cnameStr
             if !isModulePrivate modName cname then
+              let isNonemptyWitness := (extractStrictNonemptyTarget cinfo.type).isSome
               if let some tgt := extractStrictNonemptyTarget cinfo.type then
                 nonemptyTargets := nonemptyTargets.push (tgt ++ ":" ++ cnameStr)
                 if !nonemptyTargetNames.contains tgt then
@@ -458,7 +656,14 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
               if falseHyp || trivTrue then
                 hasVacuousTheorem := true
                 vacuousDecls := vacuousDecls.push cnameStr
+              if !isNonemptyWitness then
+                publicThmVals := publicThmVals.push (cnameStr, t.value)
+              let used := dedupStrings (collectCaeConsts env modName t.type ++ collectCaeConsts env modName t.value)
+              declUsedConsts := declUsedConsts.push (cnameStr, used)
         | _ => pure ()
+
+    deadStructFields ← findDeadStructFieldsBatch env userInducts
+    unusedPremiseDecls ← findUnusedPremisesBatch env publicThmVals
 
     let allowedAxiomsOk := allAxioms.all (fun a => a == "propext" || a == "Classical.choice" || a == "Quot.sound")
     let noForbiddenDecls :=
@@ -470,6 +675,8 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
       && csimpDecls.isEmpty
       && initDecls.isEmpty
       && implicitBinderDecls.isEmpty
+      && deadStructFields.isEmpty
+      && unusedPremiseDecls.isEmpty
     let inductsOk := !hasEmptyInductive && !hasIndexedInductive && inductNames.all (fun n => nonemptyTargetNames.contains n)
     let ok :=
       headerErrs.isEmpty
@@ -503,10 +710,13 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
       ++ "\"csimp_decls\":" ++ jsonStrArray csimpDecls ++ ","
       ++ "\"init_decls\":" ++ jsonStrArray initDecls ++ ","
       ++ "\"implicit_binder_decls\":" ++ jsonStrArray implicitBinderDecls ++ ","
+      ++ "\"dead_struct_fields\":" ++ jsonStrArray deadStructFields ++ ","
+      ++ "\"unused_premise_decls\":" ++ jsonStrArray unusedPremiseDecls ++ ","
       ++ "\"vacuous_decls\":" ++ jsonStrArray vacuousDecls ++ ","
       ++ "\"all_axioms\":" ++ jsonStrArray allAxioms ++ ","
       ++ "\"inductives\":" ++ jsonStrArray inductNames ++ ","
-      ++ "\"nonempty_targets\":" ++ jsonStrArray nonemptyTargets
+      ++ "\"nonempty_targets\":" ++ jsonStrArray nonemptyTargets ++ ","
+      ++ "\"decl_used_constants\":" ++ jsonStrMapOfArrays declUsedConsts
       ++ "}"
     return (ok, jsonOut)
 

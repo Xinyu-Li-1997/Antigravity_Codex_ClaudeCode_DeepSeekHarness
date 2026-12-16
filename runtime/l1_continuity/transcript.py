@@ -43,7 +43,7 @@ _INTERRUPTED_STATUSES = frozenset({
     "length", "running", "in_progress", "streaming", "tool_use", "tool_calls",
 })
 _GRILL_ME_END_RE = re.compile(
-    r"(?:结束访谈|不用再问|无需提问|无需再问|不用问了|(?<!不要)(?<!别)(?<!勿)(?:直接出方案|直接执行))"
+    r"(?:(?<!不要)(?<!别)(?<!勿)结束访谈|不用再问|无需提问|无需再问|不用问了|(?<!不要)(?<!别)(?<!勿)(?:直接出方案|直接执行))"
 )
 _AGY_OBLIGATION_TAIL_BYTES = 524288
 _SQLITE_MAX_BYTES = 256 * 1024 * 1024
@@ -96,9 +96,11 @@ def condense_user_instruction(text: str, quote_threshold: int = 280) -> str:
             return match.group(0)
         return f'"{inner[:40]} …[转贴 {len(inner)} 字已折叠]… {inner[-30:]}"'
 
+    cn_re = _CN_QUOTE_BLOCK_RE if quote_threshold == 280 else re.compile(rf"“([^”]{{{max(1, quote_threshold)},}})”")
+    en_re = _EN_QUOTE_BLOCK_RE if quote_threshold == 280 else re.compile(rf'"([^"\n]{{{max(1, quote_threshold)},}})"')
     out = _FENCED_BLOCK_RE.sub(_fold_fence, out)
-    out = _CN_QUOTE_BLOCK_RE.sub(_fold_cn_quote, out)
-    out = _EN_QUOTE_BLOCK_RE.sub(_fold_en_quote, out)
+    out = cn_re.sub(_fold_cn_quote, out)
+    out = en_re.sub(_fold_en_quote, out)
     return out
 
 
@@ -184,7 +186,7 @@ def _record_user_text(row: dict[str, Any]) -> str:
         return ""
     if kind == "response_item":
         pay = row.get("payload")
-        if isinstance(pay, dict) and pay.get("type") == "message" and str(pay.get("role") or "").lower() == "user":
+        if isinstance(pay, dict) and pay.get("type") == "message" and str(pay.get("role") or "").lower() in ("user", "human"):
             return clean_user_text(_blocks_to_text(pay.get("content")))
         return ""
     msg = row.get("message")
@@ -286,7 +288,7 @@ def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = N
                                         txt = _record_user_text(parsed)
                                 except ValueError:
                                     pass
-                            else:
+                            if not txt:
                                 role = str(rec.get("role") or rec.get("sender") or ("user" if table in ("user_prompts", "prompts") else "")).lower()
                                 if role in ("user", "human"):
                                     raw = rec.get("prompt") or rec.get("content") or rec.get("text") or rec.get("body")
@@ -362,7 +364,7 @@ def _row_dispatches_tool(row: dict[str, Any]) -> bool:
         return str(pay.get("type") or "").lower() in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call")
     if kind in ("cortex_step_type_planner_response", "planner_response", "model_response") or isinstance(row.get("plannerResponse"), dict):
         pr = row.get("plannerResponse") if isinstance(row.get("plannerResponse"), dict) else row
-        return bool(pr.get("tool_calls") or pr.get("toolCalls"))
+        return bool(pr.get("tool_calls") or pr.get("toolCalls") or isinstance(pr.get("toolCall"), dict) or isinstance(row.get("toolCall"), dict))
     msg = row.get("message") if isinstance(row.get("message"), dict) else row
     if str(msg.get("role") or kind).lower() in ("assistant", "model", "agent"):
         if msg.get("tool_calls") or msg.get("toolCalls"):
@@ -374,39 +376,10 @@ def _row_dispatches_tool(row: dict[str, Any]) -> bool:
 
 
 def _extract_checklist_statuses(row: dict[str, Any]) -> list[str] | None:
-    """提取单条转录记录中 update_steps 清单工具调用的最新条目状态列表。"""
-    candidates: list[Any] = []
-    for key in ("tool_calls", "toolCalls"):
-        val = row.get(key)
-        if isinstance(val, list):
-            candidates.extend(val)
-    pr = row.get("plannerResponse")
-    if isinstance(pr, dict):
-        for key in ("tool_calls", "toolCalls"):
-            val = pr.get(key)
-            if isinstance(val, list):
-                candidates.extend(val)
-    single = row.get("toolCall")
-    if isinstance(single, dict):
-        candidates.append(single)
-
+    """提取单条转录记录中 update_steps 清单工具调用的最新条目状态列表（复用单源 _row_tool_calls）。"""
     latest_statuses: list[str] | None = None
-    for tc in candidates:
-        if not isinstance(tc, dict):
-            continue
-        if str(tc.get("name") or "").strip() != "update_steps":
-            continue
-        raw_args = tc.get("args")
-        if raw_args is None:
-            raw_args = tc.get("arguments")
-        if raw_args is None:
-            raw_args = tc.get("input")
-        if isinstance(raw_args, str):
-            try:
-                raw_args = json.loads(raw_args)
-            except ValueError:
-                continue
-        if not isinstance(raw_args, dict):
+    for tn, raw_args in _row_tool_calls(row):
+        if tn != "update_steps" or not isinstance(raw_args, dict):
             continue
         steps = raw_args.get("steps")
         if not isinstance(steps, list) or not steps:
@@ -421,12 +394,140 @@ def _extract_checklist_statuses(row: dict[str, Any]) -> list[str] | None:
     return latest_statuses
 
 
+_PLAN_ENTER_TOOLS = frozenset({"enter_plan_mode", "enterplanmode"})
+_PLAN_EXIT_TOOLS = frozenset({"exit_plan_mode", "exitplanmode"})
+_WORKSPACE_WRITE_TOOLS = frozenset({
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write",
+    "edit",
+    "multiedit",
+})
+
+
+def _tool_call_entry_args(tc: Any) -> Any:
+    """提取工具调用条目的参数负载（兼容 dict 与 JSON 字符串）。"""
+    if not isinstance(tc, dict):
+        return None
+    raw_args = tc.get("args")
+    if raw_args is None:
+        raw_args = tc.get("arguments")
+    if raw_args is None:
+        raw_args = tc.get("input")
+    if raw_args is None and isinstance(tc.get("function"), dict):
+        raw_args = tc["function"].get("arguments")
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except ValueError:
+            return None
+    return raw_args
+
+
+def _is_ephemeral_plan_file_target(raw_args: Any) -> bool:
+    """判定文件写入调用目标是否为 Antigravity 侧边栏或 Claude Code 会话级临时计划文件。"""
+    if not isinstance(raw_args, dict):
+        return False
+    for key in ("Path", "path", "file_path", "target_file", "TargetFile"):
+        val = raw_args.get(key)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        norm = val.strip().replace("\\", "/").lower()
+        if ".." in norm.split("/"):
+            continue
+        base = norm.rsplit("/", 1)[-1]
+        is_plan_basename = (
+            base in ("implementation_plan.md", "plan.md")
+            or base.startswith("plan_")
+            or base.endswith("_plan.md")
+        )
+        if "/.gemini/antigravity/brain/" in norm and is_plan_basename:
+            return True
+        if ("/.claude/plans/" in norm or norm.startswith(".claude/plans/")) and base.endswith(".md"):
+            return True
+    return False
+
+
+def _row_tool_calls(row: dict[str, Any]) -> list[tuple[str, Any]]:
+    """提取单条转录记录中所有工具调用的 (归一化名称, 参数对象) 列表。"""
+    candidates: list[Any] = []
+    for key in ("tool_calls", "toolCalls"):
+        val = row.get(key)
+        if isinstance(val, list):
+            candidates.extend(val)
+    pr = row.get("plannerResponse")
+    if isinstance(pr, dict):
+        for key in ("tool_calls", "toolCalls"):
+            val = pr.get(key)
+            if isinstance(val, list):
+                candidates.extend(val)
+        if isinstance(pr.get("toolCall"), dict):
+            candidates.append(pr["toolCall"])
+    if isinstance(row.get("toolCall"), dict):
+        candidates.append(row["toolCall"])
+    kind = str(row.get("type") or "").casefold()
+    if kind in ("tool_call", "cortex_step_type_tool_call"):
+        candidates.append(row)
+    elif kind == "response_item":
+        pay = row.get("payload")
+        if isinstance(pay, dict) and str(pay.get("type") or "").lower() in (
+            "function_call",
+            "custom_tool_call",
+            "local_shell_call",
+            "web_search_call",
+        ):
+            candidates.append(pay)
+    msg = row.get("message")
+    if isinstance(msg, dict):
+        for key in ("tool_calls", "toolCalls"):
+            val = msg.get(key)
+            if isinstance(val, list):
+                candidates.extend(val)
+        if isinstance(msg.get("toolCall"), dict):
+            candidates.append(msg["toolCall"])
+        content = msg.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and str(blk.get("type") or "").lower() in ("tool_use", "server_tool_use"):
+                    candidates.append(blk)
+    calls: list[tuple[str, Any]] = []
+    for tc in candidates:
+        nm = _tool_call_entry_name(tc).casefold()
+        if nm:
+            calls.append((nm.rsplit(":", 1)[-1].rsplit(".", 1)[-1], _tool_call_entry_args(tc)))
+    return calls
+
+
+def _row_tool_names(row: dict[str, Any]) -> list[str]:
+    """提取单条转录记录中所有工具调用的名称（小写归一化）。"""
+    return [name for name, _args in _row_tool_calls(row)]
+
+
+def _row_has_plan_marker(row: dict[str, Any]) -> bool:
+    """判定转录行是否处于原生规划模式（含 /plan、<PLAN> 与 Claude permissionMode==plan）。"""
+    if str(row.get("permissionMode") or "").strip().casefold() == "plan":
+        return True
+    ui = row.get("userInput") if isinstance(row.get("userInput"), dict) else row
+    raw_source = ui.get("items") or ui.get("content") or ui.get("text")
+    if not raw_source and ui is not row:
+        raw_source = row.get("items") or row.get("content") or row.get("text")
+    if not raw_source and isinstance(row.get("message"), dict):
+        raw_source = row["message"].get("content") or row["message"].get("text")
+    if not raw_source and isinstance(row.get("payload"), dict):
+        raw_source = row["payload"].get("content") or row["payload"].get("message")
+    raw_text = _all_raw_text(raw_source)
+    low = raw_text.casefold()
+    return "<plan>" in low or bool(re.search(r"(?:^|[\s>])/plan(?:\s|$|<)", low))
+
+
 def inspect_turn_activity(
     path: Path,
     session_id: str = "",
     prev_cursor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """单遍增量统计本会话用户轮次、工具步数、清单状态、CHECKPOINT 与 [plan review] 步号。"""
+    """单遍增量统计本会话用户轮次、工具步数、清单状态、规划只读态、CHECKPOINT 与 [plan review] 步号。"""
     empty: dict[str, Any] = {
         "user_turn_count": 0,
         "substantive_user_turns": 0,
@@ -436,6 +537,9 @@ def inspect_turn_activity(
         "checklist_seen_in_turn": False,
         "checklist_in_progress": False,
         "checklist_completed_seq": -1,
+        "plan_mode_requested": False,
+        "turn_has_write_or_exit": False,
+        "turn_is_readonly_plan": False,
         "file_size": 0,
         "scan_offset": 0,
         "last_user_text": "",
@@ -456,6 +560,8 @@ def inspect_turn_activity(
     checklist_seen_in_turn = False
     checklist_in_progress = False
     checklist_completed_seq = -1
+    plan_mode_requested = False
+    turn_has_write_or_exit = False
     last_user_text = ""
     start_offset = 0
 
@@ -471,6 +577,8 @@ def inspect_turn_activity(
             checklist_seen_in_turn = bool(prev_cursor.get("checklist_seen_in_turn", False))
             checklist_in_progress = bool(prev_cursor.get("checklist_in_progress", False))
             checklist_completed_seq = int(prev_cursor.get("checklist_completed_seq", -1))
+            plan_mode_requested = bool(prev_cursor.get("plan_mode_requested", False))
+            turn_has_write_or_exit = bool(prev_cursor.get("turn_has_write_or_exit", False))
             last_user_text = str(prev_cursor.get("last_user_text") or "")
             if start_offset == file_size:
                 return {
@@ -482,6 +590,9 @@ def inspect_turn_activity(
                     "checklist_seen_in_turn": checklist_seen_in_turn,
                     "checklist_in_progress": checklist_in_progress,
                     "checklist_completed_seq": checklist_completed_seq,
+                    "plan_mode_requested": plan_mode_requested,
+                    "turn_has_write_or_exit": turn_has_write_or_exit,
+                    "turn_is_readonly_plan": bool(plan_mode_requested and not turn_has_write_or_exit),
                     "file_size": file_size,
                     "scan_offset": start_offset,
                     "last_user_text": last_user_text,
@@ -522,7 +633,13 @@ def inspect_turn_activity(
                         if not is_low_signal_ping(utext):
                             substantive_user_turns += 1
                         last_user_text = utext
+                    perm_u = str(row.get("permissionMode") or "").strip().casefold()
+                    if _row_has_plan_marker(row):
+                        plan_mode_requested = True
+                    elif perm_u in ("default", "acceptedits", "bypasspermissions", "dontask"):
+                        plan_mode_requested = False
                     turn_tool_steps = 0
+                    turn_has_write_or_exit = False
                     latest_plan_review_step = -1
                     checklist_seen_in_turn = False
                     checklist_in_progress = False
@@ -536,8 +653,26 @@ def inspect_turn_activity(
                     if step > latest_plan_review_step:
                         latest_plan_review_step = step
                     continue
+                perm_mode = str(row.get("permissionMode") or "").strip().casefold()
+                if perm_mode == "plan":
+                    plan_mode_requested = True
+                elif perm_mode in ("default", "acceptedits", "bypasspermissions", "dontask"):
+                    plan_mode_requested = False
                 if _row_dispatches_tool(row):
                     turn_tool_steps += 1
+                tool_calls = _row_tool_calls(row)
+                if tool_calls:
+                    for tn, targs in tool_calls:
+                        if tn in _PLAN_EXIT_TOOLS:
+                            turn_has_write_or_exit = True
+                            plan_mode_requested = False
+                        elif tn in _WORKSPACE_WRITE_TOOLS:
+                            if not _is_ephemeral_plan_file_target(targs):
+                                turn_has_write_or_exit = True
+                                plan_mode_requested = False
+                        elif tn in _PLAN_ENTER_TOOLS:
+                            plan_mode_requested = True
+                            turn_has_write_or_exit = False
                 statuses = _extract_checklist_statuses(row)
                 if statuses is not None:
                     checklist_seen_in_turn = True
@@ -558,6 +693,9 @@ def inspect_turn_activity(
         "checklist_seen_in_turn": checklist_seen_in_turn,
         "checklist_in_progress": checklist_in_progress,
         "checklist_completed_seq": checklist_completed_seq,
+        "plan_mode_requested": plan_mode_requested,
+        "turn_has_write_or_exit": turn_has_write_or_exit,
+        "turn_is_readonly_plan": bool(plan_mode_requested and not turn_has_write_or_exit),
         "file_size": file_size,
         "scan_offset": scan_offset,
         "last_user_text": last_user_text,
@@ -577,7 +715,7 @@ def inspect_last_assistant_turn(path: Path) -> tuple[str, bool, bool, bool]:
         start = max(0, size - 262144)
         with path.open("rb") as fp:
             if start > 0:
-                fp.seek(start)
+                fp.seek(start - 1)
                 fp.readline()
             for _s, _e, raw_line, _c in core.iter_jsonl_lf_lines(fp, start_offset=fp.tell()):
                 if not raw_line.strip():
@@ -604,6 +742,8 @@ def inspect_last_assistant_turn(path: Path) -> tuple[str, bool, bool, bool]:
                     if pay.get("type") == "agent_message" and isinstance(pay.get("message"), str) and pay["message"].strip():
                         visible_parts.append(pay["message"].strip())
                         has_tool_call = False
+                    elif pay.get("type") == "agent_reasoning":
+                        has_thought = True
                     elif pay.get("type") == "turn_aborted":
                         interrupted = True
                 elif kind == "response_item" and pay:
@@ -621,7 +761,12 @@ def inspect_last_assistant_turn(path: Path) -> tuple[str, bool, bool, bool]:
                     pr = row.get("plannerResponse") if isinstance(row.get("plannerResponse"), dict) else row
                     if _has_reasoning(pr):
                         has_thought = True
-                    step_has_tool = bool(pr.get("tool_calls") or pr.get("toolCalls"))
+                    step_has_tool = bool(
+                        pr.get("tool_calls")
+                        or pr.get("toolCalls")
+                        or isinstance(pr.get("toolCall"), dict)
+                        or isinstance(row.get("toolCall"), dict)
+                    )
                     has_tool_call = step_has_tool
                     txt = str(pr.get("response") or pr.get("text") or _blocks_to_text(pr.get("content")) or "").strip()
                     if txt:
@@ -689,37 +834,8 @@ def _is_ask_question_name(raw_name: Any) -> bool:
 
 
 def _row_calls_ask_question(row: dict[str, Any]) -> bool:
-    """判定单条转录记录是否包含 ask_question 工具调用。"""
-    candidates: list[Any] = []
-    for key in ("tool_calls", "toolCalls"):
-        val = row.get(key)
-        if isinstance(val, list):
-            candidates.extend(val)
-    pr = row.get("plannerResponse")
-    if isinstance(pr, dict):
-        for key in ("tool_calls", "toolCalls"):
-            val = pr.get(key)
-            if isinstance(val, list):
-                candidates.extend(val)
-        if isinstance(pr.get("toolCall"), dict):
-            candidates.append(pr["toolCall"])
-    if isinstance(row.get("toolCall"), dict):
-        candidates.append(row["toolCall"])
-    kind = str(row.get("type") or "").casefold()
-    if kind in ("tool_call", "cortex_step_type_tool_call"):
-        candidates.append(row)
-    msg = row.get("message")
-    if isinstance(msg, dict):
-        for key in ("tool_calls", "toolCalls"):
-            val = msg.get(key)
-            if isinstance(val, list):
-                candidates.extend(val)
-        content = msg.get("content")
-        if isinstance(content, list):
-            for blk in content:
-                if isinstance(blk, dict) and str(blk.get("type") or "").lower() in ("tool_use", "server_tool_use"):
-                    candidates.append(blk)
-    return any(_is_ask_question_name(_tool_call_entry_name(tc)) for tc in candidates)
+    """判定单条转录记录是否包含 ask_question 工具调用（复用单源 _row_tool_calls）。"""
+    return any(tn == "ask_question" for tn, _args in _row_tool_calls(row))
 
 
 def inspect_agy_question_obligation(path: Path) -> tuple[bool, bool, int]:
@@ -734,7 +850,7 @@ def inspect_agy_question_obligation(path: Path) -> tuple[bool, bool, int]:
         start = max(0, size - _AGY_OBLIGATION_TAIL_BYTES)
         with path.open("rb") as fp:
             if start > 0:
-                fp.seek(start)
+                fp.seek(start - 1)
                 fp.readline()
             for line_start, _line_end, raw_line, _complete in core.iter_jsonl_lf_lines(fp, start_offset=fp.tell()):
                 if not raw_line.strip():

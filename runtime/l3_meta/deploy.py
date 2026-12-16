@@ -173,6 +173,7 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
             "cases/cases.jsonl": _read_repo_bytes(repo, "template/skills/cae-axioms/cases/cases.jsonl"),
             "lean/CoreSignatures.lean": _read_repo_bytes(repo, "template/skills/cae-axioms/lean/CoreSignatures.lean"),
             "lean/GeneratedLexicon.lean": _read_repo_bytes(repo, "template/skills/cae-axioms/lean/GeneratedLexicon.lean"),
+            "lean/CaseWitnesses.lean": _read_repo_bytes(repo, "template/skills/cae-axioms/lean/CaseWitnesses.lean"),
             "lean/KernelAudit.lean": _read_repo_bytes(repo, "template/skills/cae-axioms/lean/KernelAudit.lean"),
         }
         ref_dir = adir / "references"
@@ -456,7 +457,7 @@ def uninstall_clients(
 
     def _rm_file(p: Path) -> None:
         nonlocal removed
-        if not p.is_file():
+        if not core.is_safe_local_path(p) or not p.is_file():
             return
         removed += 1
         if dry_run:
@@ -466,7 +467,7 @@ def uninstall_clients(
 
     def _rm_tree_keep_local(d: Path) -> None:
         nonlocal removed
-        if not d.is_dir():
+        if not core.is_safe_local_path(d) or not d.is_dir():
             return
         for f in sorted(d.rglob("*"), reverse=True):
             if f.is_file():
@@ -486,15 +487,25 @@ def uninstall_clients(
             _rm_tree_keep_local(root / "skills" / sname)
 
         if client == "antigravity":
-            for rel in ("plugin.json", "README.md", "LICENSE", "NOTICE", "hooks.json", "assets/logo.svg", "rules/AGENTS.md"):
+            for rel in ("plugin.json", "README.md", "LICENSE", "NOTICE", "hooks.json", "assets/logo.svg"):
                 _rm_file(root / rel)
+            rules_file = root / "rules/AGENTS.md"
+            if core.is_safe_local_path(rules_file) and rules_file.is_file():
+                stripped = render.strip_managed_fence(rules_file.read_text(encoding="utf-8-sig"))
+                if stripped.strip():
+                    if dry_run:
+                        print(f"[Dry-Run UNINSTALL] 更新 {rules_file}")
+                    else:
+                        core.atomic_write_text(rules_file, stripped, reject_hardlink=True)
+                else:
+                    _rm_file(rules_file)
             for fname in render.render_agent_cards(agents_spec, "antigravity"):
                 _rm_file(root / "agents" / fname)
             for rel in (*_hook_payloads(repo).keys(), *RETIRED_HOOK_FILES):
                 _rm_file(root / "hooks" / rel)
             if root.parent.name == "plugins":
                 agy_cfg_path = root.parent.parent / "config.json"
-                if agy_cfg_path.is_file():
+                if core.is_safe_local_path(agy_cfg_path) and agy_cfg_path.is_file():
                     updated_cfg = render.merge_agy_plugin_enabled(
                         agy_cfg_path.read_text(encoding="utf-8-sig"),
                         remove_only=True,
@@ -515,7 +526,7 @@ def uninstall_clients(
 
         elif client in ("codex", "claude", "dsh"):
             rules_file = root / ("CLAUDE.md" if client == "claude" else "AGENTS.md")
-            if rules_file.is_file():
+            if core.is_safe_local_path(rules_file) and rules_file.is_file():
                 stripped = render.strip_managed_fence(rules_file.read_text(encoding="utf-8-sig"))
                 if stripped.strip():
                     if dry_run:
@@ -533,7 +544,7 @@ def uninstall_clients(
                 _rm_file(root / "hooks.json")
             if client == "claude":
                 sp = root / "settings.json"
-                if sp.is_file():
+                if core.is_safe_local_path(sp) and sp.is_file():
                     updated = render.merge_claude_settings_hooks(sp.read_text(encoding="utf-8-sig"), {}, remove_only=True)
                     if not dry_run:
                         core.atomic_write_text(sp, updated, reject_hardlink=True)

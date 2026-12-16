@@ -32,7 +32,9 @@ ANTIGRAVITY_PRODUCTS = ("antigravity", "antigravity-ide", "antigravity-cli")
 _HEX = re.compile(r"[0-9a-f]{24}")
 _MASK = "[REDACTED]"
 _SECRET = re.compile(
-    r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|glpat-|eyJ|hf_)[\w.-]{6,}|Bearer[ \t]+[\w.+/=-]+|"
+    r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|glpat-|eyJ|hf_|xox[baprs]-)[\w.+=/~-]{6,}|"
+    r"(?<![A-Za-z0-9_-])(?-i:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])|"
+    r"Bearer[ \t]+[\w.+/=~-]+|"
     r"""(?<![\w.-])['"]?[\w.-]{0,128}(?:token|password|secret|credential|api[_-]?key|"""
     r"authorization|auth_header|private[_-]?key|session[_-]?id|conversation[_-]?id|thread[_-]?id)"
     r"""['"]?[ \t]*[:=][ \t]*(?:"[^"\n]*"|'[^'\n]*'|[^\n,;]+)"""
@@ -293,9 +295,11 @@ def mounted(path: Path) -> bool:
 def _cloud_atomic_write_bytes(path: Path, data: bytes) -> None:
     """向云盘库目标原子写入字节；兼容虚拟挂载盘 st_nlink==0 且拒绝链接与硬链接。"""
     target = safe_path(path)
+    allow_zero = False
     if os.path.lexists(target):
-        regular(target, cloud=True)
-    core.atomic_write_bytes(target, data, reject_hardlink=False, dir_mode=0o700)
+        st = regular(target, cloud=True)
+        allow_zero = bool(st.st_nlink == 0 and st.st_ino and _virtual_drive(target))
+    core.atomic_write_bytes(target, data, reject_hardlink=True, allow_zero_nlink=allow_zero, dir_mode=0o700)
 
 
 def diagnose_offline_reason(cfg: dict) -> str:
@@ -1315,9 +1319,9 @@ def unescape_turn_text(text: str) -> str:
     return "\n".join(lines) if changed else text
 
 
-def _verify_clean_readonly_sqlite(index: Path) -> None:
+def _verify_clean_readonly_sqlite(index: Path) -> os.stat_result:
     """核验索引为无活动 WAL/日志旁文件且非 WAL 文件头的独立快照，防止只读查询触发旁文件创建。"""
-    regular(index)
+    before = regular(index)
     for ext in ("-wal", "-shm", "-journal"):
         sidecar = index.with_name(index.name + ext)
         if os.path.lexists(sidecar):
@@ -1325,6 +1329,8 @@ def _verify_clean_readonly_sqlite(index: Path) -> None:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(index, flags)
     try:
+        if not os.path.samestat(before, os.fstat(fd)):
+            raise sqlite3.DatabaseError("index_changed_during_verify")
         hdr = os.read(fd, 100)
     finally:
         os.close(fd)
@@ -1332,13 +1338,17 @@ def _verify_clean_readonly_sqlite(index: Path) -> None:
         raise sqlite3.DatabaseError("invalid_sqlite_header")
     if hdr[18] == 2 or hdr[19] == 2:
         raise sqlite3.DatabaseError("wal_mode_index_rejected")
+    return before
 
 
 def _open_readonly(index: Path, *, busy_timeout_ms: int = 2000) -> sqlite3.Connection:
     """先验证独立非 WAL 快照，再以不可变只读 URI 打开本机检索库，严格零写入、零旁文件创建。"""
-    _verify_clean_readonly_sqlite(index)
+    before = _verify_clean_readonly_sqlite(index)
     db = sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=busy_timeout_ms / 1000.0)
     try:
+        after = _verify_clean_readonly_sqlite(index)
+        if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise sqlite3.DatabaseError("index_changed_during_open")
         db.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")

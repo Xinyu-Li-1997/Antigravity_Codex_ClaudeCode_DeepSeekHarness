@@ -140,6 +140,7 @@ def atomic_write_bytes(
     data: bytes,
     *,
     reject_hardlink: bool = False,
+    allow_zero_nlink: bool = False,
     dir_mode: int | None = None,
 ) -> None:
     """写入同目录唯一临时文件并原子替换目标路径。"""
@@ -148,7 +149,9 @@ def atomic_write_bytes(
         raise ValueError(f"拒绝写入链接目标: {target}")
     if reject_hardlink and target.exists():
         st = target.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        if not stat.S_ISREG(st.st_mode) or (
+            st.st_nlink != 1 and not (allow_zero_nlink and st.st_nlink == 0 and st.st_ino)
+        ):
             raise ValueError(f"拒绝覆盖非普通文件或硬链接: {target}")
 
     tmp_name = f".tmp-{uuid.uuid4().hex[:12]}"
@@ -305,16 +308,16 @@ def iter_jsonl_lf_lines(
     fp.seek(start_offset)
     offset = start_offset
     while True:
+        line_start = offset
         chunk = fp.readline(max_line_bytes + 1)
         if not chunk:
             return
         if len(chunk) > max_line_bytes:
-            # 跳过超长行直到下一个换行符
+            # 跳过超长行直到下一个换行符，保持 [line_start, offset) 分帧区间单调连续
             while chunk and not chunk.endswith(b"\n"):
                 chunk = fp.readline(max_line_bytes + 1)
             offset = fp.tell()
-            yield (start_offset, offset, b"", False)
-            start_offset = offset
+            yield (line_start, offset, b"", bool(chunk.endswith(b"\n")))
             continue
         end = offset + len(chunk)
         complete = chunk.endswith(b"\n")
@@ -323,11 +326,18 @@ def iter_jsonl_lf_lines(
 
 
 def read_bounded_first_line(path: Path, max_bytes: int = CODEX_META_HEAD_BYTES) -> bytes | None:
-    """读取文件首行（不超过 max_bytes），用于快速探测会话头。"""
-    if not is_safe_local_path(path):
+    """读取普通文件首行（不超过 max_bytes），用于快速探测会话头并拒绝目录或管道节点。"""
+    target = path.expanduser().absolute()
+    if not is_safe_local_path(target):
         return None
     try:
-        with path.open("rb") as fp:
+        st = target.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(target, flags), "rb") as fp:
+            if not os.path.samestat(os.fstat(fp.fileno()), st):
+                return None
             line = fp.readline(max_bytes + 1)
     except OSError:
         return None
