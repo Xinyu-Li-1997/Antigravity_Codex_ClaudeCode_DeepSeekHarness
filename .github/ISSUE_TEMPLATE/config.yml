@@ -2,7 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: 私密报告软件漏洞
     url: https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/security/advisories/new
-    about: 私下报告越权访问、数据泄露、未授权执行或验证机制失效等安全问题。
+    about: 通过私密渠道报告越权访问、数据泄露、未授权执行或验证机制失效等安全问题。
   - name: 正式内容移除请求
     url: https://docs.github.com/en/site-policy/content-removal-policies/submitting-content-removal-requests
     about: 依据 GitHub 政策选择版权、商标或私人信息移除渠道。

@@ -40,7 +40,7 @@
 | --- | --- |
 | 用核验器审查自行编写的求解器、推导或论文 | 课题原件和独立创作的内容，按实际创作、适用法律与已有约定确定权利 |
 | 将仓内的代码、图示、模板或证明片段编入交付物 | 确认实际复制或改编的部分及其许可。分发相关内容时履行相应义务 |
-| 使用工具生成报告、案卷或复演材料 | 分别核对使用者输入、引用资料、所含模板文字及可能受限的第三方内容 |
+| 使用工具生成核验报告、回执或全貌视图 | 分别核对使用者输入、引用资料、所含模板文字及可能受限的第三方内容 |
 | 使用人工智能服务辅助写作或编程 | 按实际人工贡献、适用法律和服务协议核实权利及披露要求，保存必要的复核依据 |
 
 [《计算机软件保护条例》](https://ipc.court.gov.cn/zh-cn/news/view-6245.html)第六条规定的软件著作权保护范围不延及开发软件所用的思想、处理过程、操作方法或数学概念。公理机器的具体程序、分册文字、证明文件和图示应与其所述数学命题、算法原理分别考察。对技术方案还应单独核查专利、保密及公开时间。Git 记录、[版本归档和时间戳](.timestamps/README.md)可供核对版本、内容与时间，不能单独认定权属、学术首创或专利优先权。
@@ -82,10 +82,11 @@
 
 | 功能 | 处理的材料与边界 |
 | --- | --- |
-| 安装与配置维护 | 安装器更新用户目录中的受管文件。管理 CC Switch 供应商配置时，管理脚本可读写本地数据库。预演后仍须核对实际变更，勿公开配置备份和供应商卡片原件 |
-| 会话恢复与课题交接 | 钩子可将用户原话、课题基准和执行摘要交给客户端作为上下文。配置同步目标后，接入的结束事件可自动向该目录导出当前会话和课题基准。云盘软件可继续上传这些文件，手动扩大导出范围前应检查接收端及共享设置 |
-| 跨端调用与独立复演 | 客户端可能向模型服务发送指令、选定文件及复演包材料。普通回执优先写入 `.agents/subagent_receipts/`，无法创建该目录时尝试 `state/receipts/`。独立复演另行保存票据和回执，文件树前后摘要一致无法排除中间写入或范围外读取 |
-| 外部进程与在线查询 | 运行探针、Lean 证明和外部工具前应检查输入、执行权限和隔离条件。在线巡检查询公开发行源，发布核验访问托管与归档服务。申请时间戳时发送归档摘要和随机数。各项查询会向相应服务暴露请求信息 |
+| 安装与配置维护 | 安装器更新用户目录中的受管文件，并以临时只读副本方式识别本机 CC Switch 供应商卡片，不改写本地数据库。预演后仍须核对实际变更，勿公开配置备份和供应商卡片原件 |
+| 会话恢复与课题交接 | 连续性钩子可将本会话用户原话、课题基准和近期子代理回执作为上下文交给当前客户端，供压缩恢复与阶段复核使用。启用私人历史库后，结束事件可触发向选定目录增量导出脱敏会话记录。云盘软件可继续上传这些文件，手动扩大导出范围前应检查接收端及共享设置 |
+| 私人历史库 | 显式接入时回填多个项目和未归属会话，后续可按结束事件或另行登记的计划增量采集。Markdown 可由云盘获准者直接阅读。全文索引保存在本机。共享前应核对范围、访问权限与历史副本 |
+| 跨端调用与回执记录 | 用户指定调用其他客户端时，目标客户端可能向相应模型服务发送指令与选定范围内的材料。流式事件、完整答复与结构化回执优先写入 `.agents/subagent_receipts/`，无法创建该目录时尝试 `state/receipts/`。只读预设依托目标客户端原生沙箱执行 |
+| 外部进程与在线查询 | 运行环境探测、Lean 4.36.0 内核重放和外部工具前应检查输入、执行权限和隔离条件。运行上游版本核查（`--full-scan`）时查询公开发行源与官方模型文档。各项查询会向相应服务暴露请求信息 |
 
 客户端、云盘与模型服务的传输、保留期限、跨境处理及费用受各自条款和部署设置约束。未经授权，不得向外部服务提交私人材料、商业秘密、受限技术、同行评议中的他人稿件或基金申请书。自动脱敏仍需人工复核，尤其要检查自由文本、图件和附件元数据。
 
@@ -95,13 +96,12 @@
 
 ## 五、第三方材料与可选工具
 
-核心脚本依赖 Python 标准库。调用特定功能时，可能需要本机另行安装的程序和库。下列工具及服务的使用和再分发条件由各自的权利人规定。
+核心脚本仅依赖 Python 3.14 标准库。调用特定功能时，可能需要本机另行安装的客户端或外部工具。下列工具及服务的使用和再分发条件由各自的权利人规定。
 
 | 用途 | 涉及的组件 |
 | --- | --- |
 | 受管配置与科研协作 | 各客户端、模型服务、CC Switch、Zotero 及可选的 Zotero 接口 |
-| 图件内容核验 | 显式启用图件渲染时可用 Pillow，处理 PDF 时还需 pypdfium2 及其 PDFium 后端 |
-| 压缩会话读取 | 根据可用环境使用 Python 内置的 Zstandard 支持、第三方 zstandard 库、本地 zstd 命令或 Node.js |
+| 压缩归档与本地索引 | Python 3.14 标准库内置的 `compression.zstd` 模块与 `sqlite3` FTS5 全文检索组件 |
 | 形式证明与版本核验 | Lean 4、Git、签名验证工具及时间戳校验所需的 OpenSSL |
 | 持续集成与归档 | 工作流引用的 GitHub Actions、GitHub 托管服务、Zenodo 及时间戳服务 |
 
@@ -132,4 +132,4 @@ This declaration concerns the original work created during the stated period. Th
 
 Academic credit must reflect actual contributions. Anyone relying on this work in a thesis or a professional practice submission should identify the version used, distinguish existing work from their own contributions, and disclose assistance as required. Authorship, supervision, funding and degree assessment serve different purposes. The degree-awarding institution determines whether the submission meets its requirements.
 
-The software is provided "AS IS" subject to applicable law and written agreements. Verify engineering decisions independently. Check the intended recipients before enabling model calls, replay or cloud synchronization. Use the [public form](.github/ISSUE_TEMPLATE/compliance_and_ip_notice.md) for non-confidential corrections, [GitHub procedures](https://docs.github.com/en/site-policy/content-removal-policies/submitting-content-removal-requests) for formal removal requests and [private security reporting](SECURITY.md) for vulnerabilities.
+The software is provided "AS IS" subject to applicable law and written agreements. Verify engineering decisions independently. Check the intended recipients before enabling model calls or cloud synchronization. Use the [public form](.github/ISSUE_TEMPLATE/compliance_and_ip_notice.md) for non-confidential corrections, [GitHub procedures](https://docs.github.com/en/site-policy/content-removal-policies/submitting-content-removal-requests) for formal removal requests and [private security reporting](SECURITY.md) for vulnerabilities.

@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 564" role="img" aria-label="受控术语公理机器与双层活档案单向结构">
+<style>
+  :root {
+    --bg: #f8fafc;
+    --card: #ffffff;
+    --sub: #f1f5f9;
+    --border: #cbd5e1;
+    --fg: #0f172a;
+    --muted: #475569;
+    --blue: #1d4ed8;
+    --blue-bg: #dbeafe;
+    --amber: #b45309;
+    --amber-bg: #fef3c7;
+    --purple: #6d28d9;
+    --purple-bg: #ede9fe;
+    --green: #15803d;
+    --green-bg: #dcfce7;
+    --red: #b91c1c;
+    --red-bg: #fee2e2;
+    --line: #64748b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e141b;
+      --card: #151d27;
+      --sub: #1b2532;
+      --border: #2a3748;
+      --fg: #e7edf4;
+      --muted: #9aa9bc;
+      --blue: #60a5fa;
+      --blue-bg: #172554;
+      --amber: #fbbf24;
+      --amber-bg: #451a03;
+      --purple: #c084fc;
+      --purple-bg: #3b0764;
+      --green: #4ade80;
+      --green-bg: #052e16;
+      --red: #f87171;
+      --red-bg: #450a0a;
+      --line: #94a3b8;
+    }
+  }
+  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; fill: var(--fg); }
+  .title { font-size: 18px; font-weight: 700; }
+  .h2 { font-size: 14px; font-weight: 700; }
+  .body { font-size: 12px; fill: var(--muted); }
+  .mono { font-size: 11.5px; fill: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .kpi { font-size: 12.5px; font-weight: 600; fill: var(--blue); }
+  .badge { font-size: 11px; font-weight: 600; fill: var(--muted); }
+</style>
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--line)"/>
+  </marker>
+</defs>
+<rect width="1200" height="564" rx="12" fill="var(--bg)"/>
+
+<rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
+<text x="42" y="52" class="title">受控术语公理机器与双层活档案单向结构（Lean 4.36.0）</text>
+<rect x="752" y="30" width="408" height="32" rx="8" fill="var(--blue-bg)"/>
+<text x="956" y="51" text-anchor="middle" class="kpi">42 概念 · 64 定理 · 16 结构体 · 29 案例</text>
+
+<rect x="24" y="92" width="210" height="270" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
+<rect x="24" y="92" width="210" height="36" rx="10" fill="var(--blue-bg)"/>
+<text x="40" y="115" class="h2">L0 形式逻辑层</text>
+<text x="40" y="152" class="body">受控概念: 10 项</text>
+<text x="40" y="182" class="body">核心定理: 9 条</text>
+<text x="40" y="212" class="body">分层案例: 4 条</text>
+<text x="40" y="242" class="body">载体纯洁: 零算术载体</text>
+<text x="40" y="272" class="body">受控词类: G1-G5 (5 级)</text>
+
+<rect x="262" y="92" width="228" height="270" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
+<rect x="262" y="92" width="228" height="36" rx="10" fill="var(--blue-bg)"/>
+<text x="278" y="115" class="h2">L1 多态数学层</text>
+<text x="278" y="152" class="body">受控概念: 15 项</text>
+<text x="278" y="180" class="body">核心定理: 17 条</text>
+<text x="278" y="208" class="body">分层案例: 10 条</text>
+<text x="278" y="236" class="body">OrderedValueDomain</text>
+<text x="278" y="264" class="body">AdditiveCancelGroup</text>
+<text x="278" y="292" class="body">L1.Int 被依赖 = 0</text>
+
+<rect x="518" y="92" width="246" height="122" rx="10" fill="var(--card)" stroke="var(--amber)" stroke-width="1.5"/>
+<rect x="518" y="92" width="246" height="34" rx="10" fill="var(--amber-bg)"/>
+<text x="534" y="114" class="h2">L2H 连续介质可选假设</text>
+<text x="534" y="148" class="body">概念 8 · 核心定理 12 · 案例 6</text>
+<text x="534" y="172" class="body">H 类可选假设: 5 项（均含待定项）</text>
+<text x="534" y="196" class="body">广延量可加 · 伽利略 · 相变跳跃</text>
+
+<rect x="530" y="219" width="222" height="20" rx="6" fill="var(--sub)" stroke="var(--border)" stroke-dasharray="4 3"/>
+<text x="641" y="233" text-anchor="middle" class="badge">L2H ∥ L2E 并行（互不引用）</text>
+
+<rect x="518" y="244" width="246" height="118" rx="10" fill="var(--card)" stroke="var(--purple)" stroke-width="1.5"/>
+<rect x="518" y="244" width="246" height="34" rx="10" fill="var(--purple-bg)"/>
+<text x="534" y="266" class="h2">L2E 观测与全周期成本</text>
+<text x="534" y="298" class="body">概念 5 · 核心定理 9 · 案例 9</text>
+<text x="534" y="322" class="body">多对一不可分 · 同源多代理合取</text>
+<text x="534" y="346" class="body">复合假设归因 · 全周期总成本</text>
+
+<rect x="792" y="92" width="190" height="270" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
+<rect x="792" y="92" width="190" height="36" rx="10" fill="var(--green-bg)"/>
+<text x="808" y="115" class="h2">L3 课题活档案</text>
+<text x="808" y="152" class="body">.cae/project_anchors</text>
+<text x="808" y="182" class="body">四节单源指针结构</text>
+<text x="808" y="212" class="body">audit-anchors 核验</text>
+<text x="808" y="242" class="body">单向只进不出</text>
+<text x="808" y="272" class="body">禁止易老化计数</text>
+
+<rect x="1002" y="92" width="174" height="270" rx="10" fill="var(--card)" stroke="var(--red)" stroke-width="1.5" stroke-dasharray="5 3"/>
+<rect x="1002" y="92" width="174" height="36" rx="10" fill="var(--red-bg)"/>
+<text x="1018" y="115" class="h2">X 禁用隔离层</text>
+<text x="1018" y="156" class="body">禁用含混词: 4 项</text>
+<text x="1018" y="188" class="body">有效概念依赖 = 0</text>
+<text x="1018" y="220" class="body">文稿与切分期拦阻</text>
+<text x="1018" y="252" class="body">不参与有效推理</text>
+
+<line x1="234" y1="227" x2="260" y2="227" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M 490 190 L 504 190 L 504 153 L 516 153" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M 490 264 L 504 264 L 504 303 L 516 303" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M 764 153 L 778 153 L 778 205 L 790 205" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M 764 303 L 778 303 L 778 249 L 790 249" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+
+<rect x="24" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
+<text x="42" y="408" class="h2">Lean 4.36.0 KernelAudit 内核重放校验</text>
+<text x="42" y="434" class="body">公开定理: 核心 47 + 导出 17 = 64 ｜ 派生封闭切分: 27/27</text>
+<text x="42" y="458" class="body">多态结构体 Nonempty 见证: 核心 11 + 假设 5 = 16/16</text>
+<text x="42" y="482" class="body">允许公理: propext, Classical.choice, Quot.sound ｜ 自定义公理 = 0</text>
+
+<rect x="612" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
+<text x="630" y="408" class="h2">双层活档案五步按需点名重整（平时 100% 静默）</text>
+<text x="630" y="434" class="body">1. sync → status → since 严格只读时间窗盘点（不建写锁）</text>
+<text x="630" y="458" class="body">2. 四路单向分层分流 ｜ 3. 整篇草案重写（禁尾追补丁）</text>
+<text x="630" y="482" class="body">4. 分级确定性核验 ｜ 5. truncated=false 经审批原子替换</text>
+
+<rect x="24" y="522" width="1152" height="26" rx="6" fill="var(--sub)"/>
+<text x="600" y="539" text-anchor="middle" class="mono">单源机械同步: cae_axioms.py export-panorama [--check] ｜ 离线交互全貌: docs/assets/axiom-machine-panorama.html</text>
+</svg>

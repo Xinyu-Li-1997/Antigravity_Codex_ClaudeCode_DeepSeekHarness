@@ -1,8 +1,32 @@
 # 更新日志
 
-本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一真源；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
+本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一基准文件；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
 
-## [6.1.4] - 未发布
+## [6.2.0] - 2026-12-16
+
+### 架构精简与单一 Python 3.14 基线
+
+- 统一以 **Python 3.14+ 纯标准库**为唯一运行基线，移除旧版本兼容分支与外部 `zstd` 命令行回退，直接复用内置 `compression.zstd`、`sqlite3` 与 `tomllib`。持续集成收敛为 `ubuntu-latest` 与 `windows-latest` 两项作业，均配置 Python 3.14 与固定版本 Lean 4.36.0。
+- 重构为单仓双域与严格单向依赖结构：运行域自 `runtime/l0_core` 依次向上组织 `runtime/l1_continuity`、独立 `runtime/history`、`runtime/l2_interop` 与 `runtime/l3_meta`，科研域独立设于 `runtime/axioms`，统一由 `install.py` 调度。AST 导入边界测试与总控核验递归静态拦截非标准库导入与跨层反向依赖。
+- 建立根目录总纲 `CHARTER.md` 与单向总控核验器（`install.py --verify-charter`，涵盖八项基本规范），并将 `.timestamps/` 纳入断链与隐私脱敏扫描。Windows 下运行 `install.py` 安装、卸载与 `--audit-upgrade` 默认联动可达的 WSL 对侧（支持 `--local-only` 分侧执行），安装 Antigravity 时非破坏性在 `~/.gemini/config/config.json` 中启用 `user-guard`。新增双侧版本与配置核查入口 `install.py --full-scan`，涵盖版本比对（含 WSL `/opt/antigravity` ASAR 包头解析、Antigravity `ideVersion` 与双侧编辑器扩展版本）、CC Switch 只读诊断、四端配置与双侧 Claude、Codex 一致性检查（`agent_config_audit`）、命令行适配核查与模型更新建议；补齐 `~/.gemini/bin/agy`、`codex-package` 与多候选语义版本择优探测，为公开源查询增加瞬态重试，将 WSL 对侧版本纳入 `updates_available` 汇总，并按 `excluded_vendors`、`served_version` 与退役模式过滤旧代及未启用模型。
+- 退役未分发的 `template/skills/fleet-evolve/SKILL.md`，将 `template/skills/` 严格收敛为四项受管技能，由总控核验强制检查目录一一对应。上游版本核查要点与封版前 `L0–L2E` 四阶按需审校规程统一收归根目录 `AGENTS.md`，升级时自动备份并清理旧版 `skills/cae-harness/`、`skills/fleet-evolve/` 与 `skills/cae-axioms/` 遗留文件。
+
+### 受控术语公理核验模块重建与 Lean 4.36.0 内核重放
+
+- 以规范数学、现代汉语语法学与连续介质力学书面语重建 `cae-axioms` 技能（`runtime/axioms/` 与 `template/skills/cae-axioms/`），移除临时冻存目录 `isolated/`、旧版状态机及不规范热力学假设模块。
+- 清除 `L0`、`L1` 与 `L2H` 上位概念中的具体算术载体（`Int` 等整数类型）污染，建立全显式多态承载结构（`OrderedValueDomain`、`AdditiveCancelGroup` 与显式类型参数）。同步补齐下位附加约束合取反驳界、语义三分与开放变元待定性、全称量词论域反变性、泛函误差强制转换条件、弯曲流形弦中点偏离线性投影反例、可测状态方程与输运符号假设、相变界面法向动量跳跃非零见证、多代理同源有损表征合取不可分性、复合假设观测失配归因非唯一性，以及含发现与试探开销的全周期总计算成本比较条件。
+- 建立五级语法词类（`G1` 至 `G5`）与规范化结构摘要词表（`grammar_core.json`、`concepts.jsonl`），并配套 `L0–L2E` 分层可扩充逻辑案例库 `cases/cases.jsonl`（基线不少于 24 条，联合核验可选本地 `cases/cases.local.jsonl`，单向绑定词表 `cid` 与 `CoreSignatures.lean` 公开定理名并强制检验无环性）。新增 `L0` 载体污染与上游课题路径污染静态核验、科研文稿 `.lexlock.json` 核对（`audit-doc`），以及课题四节活档案 `.cae/project_anchors.md` 校验入口（`audit-anchors`）。
+- 实现从 `concepts.jsonl` 单源导出全显式多态参数的 `GeneratedLexicon.lean`，移除 `Int` 隐式回退生成器。按“单仓双域”建立运行域（`install.py --export-panorama`）与科研域（`cae_axioms.py export-panorama`）两对同源离线交互 HTML 与结构 SVG（`docs/assets/runtime-architecture-panorama.{html,svg}` 与 `docs/assets/axiom-machine-panorama.{html,svg}`），退役 `docs/assets/` 下 6 张手绘架构图（保留 `template/user-guard/assets/logo.svg`）并纳入总控核验与持续集成强制同步。
+- 在 `KernelAudit.lean` 中加强内核 `Expr` 层显式参数检查，拦截 `{}`、`⦃⦄` 与 `[]` 隐式或类型类参数；在 `cae_axioms.py` 中强制校验 Lean `4.36.0` 版本，结合 `Kernel.Environment.replay`、`collectAxioms` 与结构体零前提 `Nonempty` 见证，在 Windows、WSL 与 GitHub Actions 平台通过真实 Lean 4.36.0 内核重放。
+
+### 连续性钩子减负、零上下文跨端与独立私人历史库
+
+- 移除 `PreToolUse` 工具拦截、发布令牌状态机与自然语言猜题正则，权限边界回归各客户端原生沙箱。钩子改为单遍增量游标扫描并支持子代理 `rootConversationId` 识别，聚焦高信噪比用户原话记录、压缩静默恢复、Antigravity 任务清单全部完成或规划审查收尾前单次核对注入、Codex 与 Claude 常规轮次不额外注入以保护前缀缓存、无清单重度回合（`>= 20` 步工具）单次 `Stop` 核对，以及进程隔离的历史归档触发。
+- 强化确定性未完成回复续接（`handoff.py`）：除三端通用的空可见正文回复外，在 Antigravity 侧覆盖末尾悬空冒号引出句、`<GRILL_ME>` 轮次未调用 `ask_question` 工具，以及句尾悬空选项引出句三类情形，并按用户轮次偏移或文本指纹单次去重以杜绝循环。配套收紧 Antigravity 全局规则，要求需要用户作选择题决策时直接调用 `ask_question` 工具，不预先输出正文引出段落。
+- 新增 `cae-interop` 技能与 `peer_agent.py --card` 零上下文离线 HTML 选型卡（标准输出小于 `200` 字节），未点名其他客户端时默认使用当前客户端。将 `fleet_profile.json` 中 Claude Code 基线更新为 DeepSeek（`deepseek-flash[1m]`、`max` 挡位、`786432` 自动压缩窗口，补齐四端 `supported_efforts` 并登记 `DeepSeek-V4.1-Flash-1214` 的 `393216` 最大输出上限与 `served_version` 映射），`select_card.py` 按所选模型 `supported_efforts` 动态联动推理挡位下拉框，并以纯只读 SQLite 临时副本识别 CC Switch 卡片及非敏感参数。修复未关闭标准输入管道时 `--dry-run` 阻塞问题，补齐 DSH `--dsh-auth auto` 自动识别 `cordis.patch.yml` 与临时 `--patch` 文件传参，完善流式记录、完整答复输出、配额或凭据失败即停与超时进程树回收。
+- 拆分并独立维护轻量级 `cae-history` 私人历史归档模块，兼容既有本地状态目录与个人云盘历史库结构。修复 Google Drive 虚拟挂载盘（`st_nlink == 0`）下覆盖更新已有归档与同步清单的阻断缺陷，同时维持对符号链接、硬链接及本机 `st_nlink == 1` 的严格保护。离线状态下 `status` 与 `sync` 返回纯只读 `offline_reason` 诊断字段（自动识别 WSL DrvFS 未挂载为 `wsl_drvfs_unmounted`，后台不越权挂载）。`schedule status` 支持同机 Python 解释器软链与跨客户端同源 `cae_history.py` 副本的等价判定，避免重复提示升级，同时保留旧版 `cae_harness.py` 定时任务向 Python 3.14 新入口的平滑升级。
+- 新增严格只读 `cae_history.py since` 时间窗口增量提取子命令，跳过写锁 `history.lock` 且不隐式触发同步或重建索引，校验非 WAL 独立快照后以 `mode=ro&immutable=1` 打开本机 `index.sqlite3`。支持 UTC 半开区间 `[after, until)`、跨日同会话分卷聚合、正文受控标题可逆转义、Windows 与 WSL 跨侧 `--cwd` 词法路径匹配及有界 `--with-user-turns` 摘要，并在 `docs/workflow-guide.md` 中确立双层活档案四节模板、DSH 手动读取提示与五步按需重整流程。
+- 建立 4 客户端 × 2 平台 × 2 安装模式（`full` 与 `--runtime-only`）条件渲染机制，全局规则源模板独立为非 Markdown 文件 `template/rules/global_rules.tmpl`，清除四端全局规则中的斜杠命令硬编码与跨端串用。总控核验覆盖 `L0` 载体纯洁性、公共案例规模（`>= 24`）、`audit-anchors` 与 `since` 子命令可用性、宿主缺少 Lean 4.36.0 时强制失败，以及 `CoreSignatures` 与 `GeneratedLexicon` 双模块 `KernelAudit` 定理常量交叉核对；全仓由 8 套标准库单元测试覆盖核心路径。
 
 ### 首次作者声明
 
@@ -11,14 +35,8 @@ Xinyu Li 于 2026 年 12 月 13 日确认[作者声明](LEGAL.md#作者声明)�
 ### 署名、许可与科研实践
 
 - 明确个人生活费资助与项目研发经费的区别，说明使用者独立成果、软件许可、学位申请中实践成果的个人贡献与署名依据。
-- 保留四份科研项目简表，补充既有成果、研发记录、合作开发、后续改进和出版留权五份空白工作底稿。
-- 安装器从仓库根目录分发许可与归属文件，在插件和课题技能副本中核对内容及文件归属。
-
-### 存档与历史隐私
-
-- 保存 V6.1.3 的时间戳请求和签发响应。申请、验签与归档取证支持明确选择 FreeTSA 或 Sectigo，不自动切换服务。
-- 分别检查 Git 历史和单版源码快照的邮箱风险，核对提交身份覆盖及压缩包附加字段。
-- 取证时从 Zenodo 版本记录读取 Software Heritage 标识，核对快照、发布对象、目录和逐文件摘要。核验通过后单独保存凭证，保留已有报告。
+- 保留科研项目知识产权自查工作底稿（`docs/ip-templates/`）与 `V1.0.0`、`V6.1.3` 静态时间戳证据（`.timestamps/`）。
+- 安装器从仓库根目录分发 `LICENSE` 与 `NOTICE` 至插件与技能根目录。
 
 ## [6.1.3] - 2026-12-13
 

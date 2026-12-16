@@ -2,7 +2,8 @@ cff-version: 1.2.0
 title: "Antigravity_Codex_ClaudeCode_DeepSeekHarness: 面向科学计算与工程研发的双环境多客户端配置与验证工具"
 message: "If you use this software or workflow specification in academic research or engineering projects, please cite it using the metadata below."
 type: software
-version: "6.1.4"
+version: "6.2.0"
+date-released: "2026-12-16"
 authors:
   - family-names: Li
     given-names: Xinyu
@@ -11,16 +12,13 @@ url: "https://doi.org/10.5281/zenodo.24293507"
 doi: 10.5281/zenodo.24293507
 license: Apache-2.0
 abstract: >-
-  This toolkit distributes engineering rules and verification utilities for
-  scientific computing and high-performance computing (HPC) across
-  Antigravity, Codex, Claude Code and DeepSeek
-  Harness. It distinguishes locally discovered executables, model catalogs
-  and provider settings from observed execution. Installation records
-  managed assets and preserves user changes. Independent checks cover
-  simulation data lineage, document revisions, release evidence and
-  reproducible review of formal claims. The verification kernel supports
-  typed sequents, finite interpretations and optional Lean 4 proof checks.
-  The core tools use the Python standard library on Windows and Linux.
+  This toolkit distributes lightweight engineering rules, silent session
+  continuity hooks, zero-context cross-client selection cards and invocation,
+  and a standalone private cloud history archiver across Antigravity, Codex,
+  Claude Code, and DeepSeek Harness. All runtime utilities rely exclusively on
+  the Python 3.14 standard library on Windows and Linux, preserving user
+  customizations and keeping formal axiom verifiers isolated for independent
+  evolution.
 keywords:
   - scientific-computing
   - computer-aided-engineering

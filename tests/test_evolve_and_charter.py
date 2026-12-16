@@ -1,0 +1,1134 @@
+# Copyright 2026 Xinyu Li (Xinyu-Li-1997)
+# SPDX-License-Identifier: Apache-2.0
+"""L3 版本与适配核查（版本比较、更新适配、LLM 建议）与单向总控核验器（CHARTER）单元测试。"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from runtime.l3_meta import charter_check, deploy, evolve, runtime_panorama
+
+
+class TestEvolveAndCharter(unittest.TestCase):
+    def test_version_comparison_semver_and_prerelease(self) -> None:
+        self.assertEqual(evolve.compare_versions("1.5.30", "1.5.31"), "update_available")
+        self.assertEqual(evolve.compare_versions("0.3.0-rc.1", "0.3.0-rc.2"), "update_available")
+        self.assertEqual(evolve.compare_versions("0.3.0-rc.2", "0.3.0"), "update_available")
+        self.assertEqual(evolve.compare_versions("4.0.55", "4.0.55"), "current")
+        self.assertEqual(evolve.compare_versions("2.2.0", "2.1.347"), "newer_than_release")
+        self.assertEqual(evolve.compare_versions("", "1.0.0"), "unknown")
+
+    def test_adaptation_audit_detects_breaking_flags_and_new_signals(self) -> None:
+        profile = json.loads(
+            (REPO_ROOT / "template" / "skills" / "cae-interop" / "fleet_profile.json").read_text(encoding="utf-8-sig")
+        )
+        fake_fleet = {
+            "clients": {
+                "agy": {"installed": True, "cli_path": "/bin/agy", "cli_version": "1.5.31", "models": []},
+                "codex": {"installed": True, "cli_path": "/bin/codex", "cli_version": "0.177.4", "models": []},
+                "claude": {"installed": True, "cli_path": "/bin/claude", "cli_version": "2.1.347", "models": []},
+                "dsh": {"installed": True, "cli_path": "/bin/dsh", "cli_version": "0.3.0-rc.2", "models": []},
+            }
+        }
+        # 模拟 DSH 突然移除了 --patch（破坏性变更）同时新增了 --hooks（上游新信号）
+        help_map = {
+            "agy": "--output-format --mode --sandbox --model",
+            "codex": "exec --json --ephemeral --skip-git-repo-check",
+            "claude": "--output-format --permission-mode --tools --model",
+            "dsh": "--profile --permission-mode --json --hooks",
+        }
+        res = evolve.audit_client_adaptation(REPO_ROOT, fake_fleet, profile, help_overrides=help_map)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["breaking_flag_changes"][0]["client"], "dsh")
+        self.assertIn("--patch", res["breaking_flag_changes"][0]["missing_flags"])
+        self.assertEqual(res["new_capability_signals"][0]["client"], "dsh")
+        self.assertIn("--hooks", res["new_capability_signals"][0]["signals"])
+
+    def test_llm_recommendations_flags_unregistered_and_retiring_models(self) -> None:
+        profile = json.loads(
+            (REPO_ROOT / "template" / "skills" / "cae-interop" / "fleet_profile.json").read_text(encoding="utf-8-sig")
+        )
+        fake_fleet = {
+            "clients": {
+                "agy": {
+                    "models": [
+                        {"slug": "gemini-4-argon", "source": "local_catalog"},
+                        {"slug": "gemini-5-nova-pro", "source": "local_catalog"},
+                    ]
+                },
+                "codex": {"models": [{"slug": "gpt-6.4-nova", "source": "local_catalog"}]},
+                "claude": {"models": []},
+                "dsh": {"models": []},
+            }
+        }
+        rec = evolve.build_llm_recommendations(fake_fleet, profile, offline=True)
+        self.assertTrue(rec["requires_user_approval"])
+        unreg = {x["slug"] for x in rec["unregistered_local_models"]}
+        self.assertIn("gpt-6.4-nova", unreg)
+        self.assertIn("gemini-5-nova-pro", unreg)
+        retiring = {x["slug"] for x in rec["retiring_models_detected"]}
+        self.assertIn("gemini-4-argon", retiring)
+        kinds = {p["kind"] for p in rec["recommended_profile_updates"]}
+        self.assertIn("register_local_models", kinds)
+        self.assertIn("retire_legacy_models", kinds)
+
+        # 验证在线候选提取过滤 HTML 锚点误判、已登记退场型号及 excluded_vendors 排除的原生 Claude
+        sample_codex_html = "anchors gpt-61-sol gpt-62-astra and real gpt-6.4-nova"
+        self.assertEqual(evolve._LLM_CANDIDATE_PATTERNS["codex_models"].findall(sample_codex_html), ["gpt-6.4-nova"])
+        def _fake_model_doc(url: str, *a, **kw) -> tuple[str, str]:
+            low = url.lower()
+            if "openai" in low or "codex" in low:
+                return (sample_codex_html, "")
+            if "google" in low or "gemini" in low or "ai.google.dev" in low:
+                return ("gemini-4-neon-launch gemini-4-argon gemini-3.6-flash gemini-4.5-pro", "")
+            if "deepseek" in low:
+                return ("deepseek-v4-flash DeepSeek-V4.1-Flash-1214 deepseek-v4.2-pro", "")
+            return ("", "")
+
+        with mock.patch.object(evolve, "_fetch_url_text", side_effect=_fake_model_doc):
+            rec_online = evolve.build_llm_recommendations({"clients": {}}, profile, offline=False)
+        agy_cands = rec_online["online_source_checks"]["antigravity"]["new_candidates"]
+        self.assertIn("gemini-4.5-pro", agy_cands)
+        self.assertNotIn("gemini-4-neon-launch", agy_cands)
+        self.assertNotIn("gemini-4-argon", agy_cands)
+        self.assertNotIn("gemini-3.6-flash", agy_cands)
+        self.assertEqual(rec_online["online_source_checks"]["claude"]["status"], "excluded_by_policy")
+        ds_cands = rec_online["online_source_checks"]["deepseek"]["new_candidates"]
+        self.assertIn("deepseek-v4.2-pro", ds_cands)
+        self.assertNotIn("deepseek-v4-flash", ds_cands)
+        self.assertNotIn("DeepSeek-V4.1-Flash-1214", ds_cands)
+
+    def test_offline_full_scan_and_charter_master_check_pass(self) -> None:
+        targets = deploy.ClientTargets.resolve()
+        scan = evolve.full_scan(REPO_ROOT, targets, python_exe=sys.executable, offline=True, local_only=True)
+        for key in (
+            "summary",
+            "environments",
+            "releases",
+            "version_comparisons",
+            "cc_switch_audit",
+            "agent_config_audit",
+            "adaptation_audit",
+            "llm_recommendations",
+            "upgrade_audit",
+        ):
+            self.assertIn(key, scan)
+
+        for cname, cinfo in scan["adaptation_audit"]["clients"].items():
+            self.assertEqual(cinfo["missing_guide_highlights"], [], f"{cname} 存在未同步至指南的命令")
+
+        report = charter_check.verify_charter(REPO_ROOT)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["passed_count"], 8)
+        self.assertEqual(report["failed_checks"], [])
+
+        # 通过真实命令行入口运行 --verify-charter 并确认不写入 __pycache__
+        proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(REPO_ROOT / "install.py"), "--verify-charter"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=180,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        cli_json = json.loads(proc.stdout)
+        self.assertTrue(cli_json["ok"], cli_json)
+        self.assertTrue(cli_json["checks"]["4_axioms_and_lean_single_source"]["lean_kernel_replayed"])
+
+    def test_charter_detects_broken_anchor_and_tmpl_jsonl_banned_terms(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-charter-guard-") as tmp:
+            fake_repo = Path(tmp)
+            (fake_repo / "docs" / "assets").mkdir(parents=True)
+            (fake_repo / "docs" / "target.md").write_text("# 目标文档\n\n## 有效章节\n", encoding="utf-8")
+            (fake_repo / "docs" / "index.md").write_text(
+                "正常链接：[有效](target.md#有效章节)\n断裂锚点：[失效](target.md#不存在的章节)\n",
+                encoding="utf-8",
+            )
+            link_res = charter_check._check_docs_links_and_svgs(fake_repo)
+            self.assertFalse(link_res["ok"])
+            self.assertTrue(
+                any("断裂章节锚点" in item and "不存在的章节" in item for item in link_res["issues"]),
+                link_res["issues"],
+            )
+            self.assertFalse(
+                any("有效章节" in item for item in link_res["issues"]),
+                link_res["issues"],
+            )
+
+            (fake_repo / "template").mkdir(parents=True)
+            (fake_repo / "template" / "sample.tmpl").write_text("请核对落盘位置与重锚定状态。\n", encoding="utf-8")
+            (fake_repo / "template" / "cases.jsonl").write_text('{"note":"检查真解误差"}\n', encoding="utf-8")
+            term_res = charter_check._check_terminology_and_retired_residue(fake_repo)
+            self.assertFalse(term_res["ok"])
+            joined = "\n".join(term_res["issues"])
+            self.assertIn("sample.tmpl", joined)
+            self.assertIn("落盘", joined)
+            self.assertIn("锚定", joined)
+            self.assertIn("cases.jsonl", joined)
+            self.assertIn("真解误差", joined)
+
+    def test_charter_detects_l0_carrier_pollution_and_checks_since_cli(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-charter-l0-") as tmp:
+            fake_repo = Path(tmp)
+            lex_dir = fake_repo / "template" / "skills" / "cae-axioms" / "lexicon"
+            lean_dir = fake_repo / "template" / "skills" / "cae-axioms" / "lean"
+            lex_dir.mkdir(parents=True)
+            lean_dir.mkdir(parents=True)
+
+            # 1. L0 出现 int_eq 绑定及 Type := Int 退化时必须被拦截；L1.Int 合法导出不得误报
+            (lex_dir / "concepts.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"cid": "h_791b66a85564", "layer": "L0", "name_zh": "集合", "lean_binding": "poly_set"}),
+                    json.dumps({"cid": "h_986b6090b2a3", "layer": "L0", "name_zh": "相等", "lean_binding": "int_eq"}),
+                    json.dumps({"cid": "h_111111111111", "layer": "L0", "name_zh": "自然", "lean_binding": "poly_a"}),
+                    json.dumps({"cid": "h_222222222222", "layer": "L0", "name_zh": "括号", "lean_binding": "poly_b"}),
+                    json.dumps({"cid": "h_333333333333", "layer": "L0", "name_zh": "参污", "lean_binding": "poly_c"}),
+                    json.dumps({"cid": "h_444444444444", "layer": "L0", "name_zh": "缺失", "lean_binding": "poly_d"}),
+                    json.dumps({"cid": "h_555555555555", "layer": "L0", "name_zh": "注掩", "lean_binding": "poly_e"}),
+                    json.dumps({"cid": "h_666666666666", "layer": "L0", "name_zh": "注断", "lean_binding": "poly_f"}),
+                    json.dumps({"cid": "h_cfd26ff262cb", "layer": "L1", "name_zh": "整数", "lean_binding": ""}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (lean_dir / "GeneratedLexicon.lean").write_text(
+                "\n".join([
+                    "/-- [L0/P] 集合 -/",
+                    "abbrev Concept_h_791b66a85564 : Type := Int",
+                    "",
+                    "/-- [L0/P] 相等 -/",
+                    "abbrev Concept_h_986b6090b2a3 (α : Type) (a : α) (b : α) : Prop := a = b",
+                    "",
+                    "/-- [L0/P] 自然 -/",
+                    "abbrev Concept_h_111111111111 : Type := Nat",
+                    "",
+                    "/-- [L0/P] 括号 -/",
+                    "abbrev Concept_h_222222222222 : Type := (Int)",
+                    "",
+                    "/-- [L0/P] 参污 -/",
+                    "abbrev Concept_h_333333333333 (a : Int) (b : Int) : Prop := a = b",
+                    "",
+                    "/-",
+                    "abbrev Concept_h_555555555555 : Type := Prop",
+                    "-/",
+                    "",
+                    "abbrev Concept_h_666666666666 : Type :=",
+                    "-- [explanation]",
+                    "  Int",
+                    "",
+                    "/-- [L1/P] 整数 -/",
+                    "abbrev Concept_h_cfd26ff262cb : Type := Int",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            bad_issues = charter_check._check_l0_carrier_purity(fake_repo)
+            joined_bad = "\n".join(bad_issues)
+            for expected_cid in (
+                "h_791b66a85564",
+                "h_986b6090b2a3",
+                "h_111111111111",
+                "h_222222222222",
+                "h_333333333333",
+                "h_444444444444",
+                "h_555555555555",
+                "h_666666666666",
+            ):
+                self.assertIn(expected_cid, joined_bad)
+            self.assertNotIn("h_cfd26ff262cb", joined_bad)
+
+            # 2. 改为多态无算术载体后通过
+            (lex_dir / "concepts.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"cid": "h_791b66a85564", "layer": "L0", "name_zh": "集合", "lean_binding": "poly_set"}),
+                    json.dumps({"cid": "h_986b6090b2a3", "layer": "L0", "name_zh": "相等", "lean_binding": "poly_eq"}),
+                    json.dumps({"cid": "h_cfd26ff262cb", "layer": "L1", "name_zh": "整数", "lean_binding": "concrete_int"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (lean_dir / "GeneratedLexicon.lean").write_text(
+                "\n".join([
+                    "/-- [L0/P] 集合 -/",
+                    "abbrev Concept_h_791b66a85564 (α : Type) : Type := α → Prop",
+                    "",
+                    "/-- [L0/P] 相等 -/",
+                    "abbrev Concept_h_986b6090b2a3 (α : Type) (a : α) (b : α) : Prop := a = b",
+                    "",
+                    "/-- [L1/P] 整数 -/",
+                    "abbrev Concept_h_cfd26ff262cb : Type := Int",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(charter_check._check_l0_carrier_purity(fake_repo), [])
+
+        # 3. 校验 cae_history.py since --help 暴露必需参数
+        hist_proc = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(REPO_ROOT / "runtime" / "history" / "cae_history.py"), "since", "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(hist_proc.returncode, 0, hist_proc.stderr)
+        for flag in ("--after", "--until", "--cwd", "--with-user-turns"):
+            self.assertIn(flag, hist_proc.stdout)
+
+    def test_charter_hardened_guards_fail_closed(self) -> None:
+        # 1. B-02：缺少 Lean 4.36.0 时规范 4 必须判定 ok=False 且 lean_kernel_replayed=False
+        with tempfile.TemporaryDirectory(prefix="test-charter-nolean-") as fake_home:
+            with (
+                mock.patch.object(Path, "home", return_value=Path(fake_home)),
+                mock.patch.object(charter_check.shutil, "which", return_value=None),
+            ):
+                norm4_missing = charter_check._check_axioms_and_lean_single_source(REPO_ROOT)
+            self.assertFalse(norm4_missing["ok"], norm4_missing)
+            self.assertFalse(norm4_missing["lean_kernel_replayed"])
+            self.assertTrue(any("未安装" in it for it in norm4_missing["issues"]), norm4_missing["issues"])
+
+        # 2. B-P0-01 / B-P1-01 / B-P1-02 / P2-08：固定宿主 Lean 可用，验证字符串布尔、缺 imports_allowed、重复模块覆盖、
+        #    预发布版本 4.36.0-rc1、超时与非对象 JSON 报告均结构化拒绝且实际触发重放调用
+        real_run = charter_check.subprocess.run
+        good_mod = {
+            "ok": True,
+            "replay_ok": True,
+            "imports_match": True,
+            "imports_allowed": True,
+            "header_errors": [],
+            "axiom_decls": [],
+            "opaque_decls": [],
+            "unsafe_decls": [],
+            "implemented_by_decls": [],
+            "extern_decls": [],
+            "csimp_decls": [],
+            "init_decls": [],
+            "implicit_binder_decls": [],
+            "vacuous_decls": [],
+            "all_axioms": ["propext"],
+            "inductives": ["S"],
+            "nonempty_targets": ["S:S_nonempty"],
+            "theorem_names": ["S_nonempty"],
+        }
+
+        bad_lean_scenarios = [
+            ("rc_ver", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0-rc1)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures"}, {**good_mod, "module": "GeneratedLexicon"}]}})),
+            ("contradictory_ver", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0-rc1), expected 4.36.0", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures"}, {**good_mod, "module": "GeneratedLexicon"}]}})),
+            ("str_false_exec", json.dumps({"ok": True, "lean_executed": "false", "lean_version": "Lean (version 4.36.0)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures"}, {**good_mod, "module": "GeneratedLexicon"}]}})),
+            ("missing_imports_allowed", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures"}, {k: v for k, v in {**good_mod, "module": "GeneratedLexicon"}.items() if k != "imports_allowed"}]}})),
+            ("ghost_nonempty_witness", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures", "theorem_names": [], "nonempty_targets": ["S:ghost"]}, {**good_mod, "module": "GeneratedLexicon"}]}})),
+            ("dup_overwrite", json.dumps({"ok": True, "lean_executed": True, "lean_version": "Lean (version 4.36.0)", "kernel_report": {"ok": True, "modules": [{**good_mod, "module": "CoreSignatures", "replay_ok": False}, {**good_mod, "module": "CoreSignatures"}, {**good_mod, "module": "GeneratedLexicon"}]}})),
+            ("json_null", "null"),
+            ("timeout", None),
+        ]
+
+        for tag, payload_or_timeout in bad_lean_scenarios:
+            audit_invoked = {"n": 0}
+
+            def _fake_runner(cmd, *a, _payload=payload_or_timeout, _cnt=audit_invoked, **kw):
+                if isinstance(cmd, list) and "audit-lean" in cmd:
+                    _cnt["n"] += 1
+                    if _payload is None:
+                        raise subprocess.TimeoutExpired(cmd, 150)
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_payload, stderr="")
+                return real_run(cmd, *a, **kw)
+
+            with (
+                mock.patch.object(charter_check.shutil, "which", return_value="/usr/bin/lean"),
+                mock.patch.object(charter_check.subprocess, "run", side_effect=_fake_runner),
+            ):
+                res_bad = charter_check._check_axioms_and_lean_single_source(REPO_ROOT)
+            self.assertEqual(audit_invoked["n"], 1, tag)
+            self.assertFalse(res_bad["ok"], (tag, res_bad))
+            self.assertFalse(res_bad["lean_kernel_replayed"], (tag, res_bad))
+
+        # 3. I-10 / I-16 / P1-10 / P1-14 / M-03..06 / P2-04..05：隔离仓库反例测试
+        with tempfile.TemporaryDirectory(prefix="test-charter-hard-") as tmp:
+            fake = Path(tmp)
+            for layer in ("l0_core", "l1_continuity", "history", "l2_interop", "axioms", "l3_meta"):
+                (fake / "runtime" / layer).mkdir(parents=True)
+            (fake / "runtime" / "l3_meta" / "deploy.py").write_text("X = 1\n", encoding="utf-8")
+            (fake / "runtime" / "history" / "bad_rel.py").write_text(
+                "from .. import l3_meta\nimport deploy\nimport install\n",
+                encoding="utf-8",
+            )
+            (fake / "install.py").write_text("import json\n", encoding="utf-8")
+            (fake / "extra_tool.py").write_text("import thirdparty_nonexistent_pkg\n", encoding="utf-8")
+            ast_res = charter_check._check_one_way_ast_layers(fake)
+            self.assertFalse(ast_res["ok"])
+            ast_joined = "\n".join(ast_res["issues"])
+            self.assertIn("runtime.l3_meta", ast_joined)
+            self.assertIn("裸导入跨层模块 deploy", ast_joined)
+            self.assertIn("禁止反向导入顶层入口 install", ast_joined)
+            self.assertIn("thirdparty_nonexistent_pkg", ast_joined)
+
+            # I-16 / B-P1-14 / B3-11：反斜杠/正斜杠小写 users、含空格 Windows/Unix 用户名、sk-proj-、ghp_ 与安全占位符放行
+            (fake / "tmp_sub").mkdir()
+            for p_idx, (fname, snippet) in enumerate((
+                ("p1.md", 'C:\\\\Users\\\\' + 'user-name\\\\work\n'),
+                ("p2.md", 'C:/users/' + 'user-name/work\n'),
+                ("p3.md", 'C:\\Users\\' + 'User Smith\\work\n'),
+                ("p4.md", '/Users/' + 'User Smith/work\n'),
+                ("p5.md", '/home/' + 'user-name/x\n'),
+                ("p6.md", '/home/' + '张三\n'),
+            )):
+                sub_repo = fake / f"priv_case_{p_idx}"
+                sub_repo.mkdir()
+                (sub_repo / fname).write_text(snippet, encoding="utf-8")
+                sub_priv = charter_check._check_privacy_and_redaction(sub_repo)
+                self.assertFalse(sub_priv["ok"], (fname, snippet, sub_priv))
+            safe_priv_repo = fake / "priv_safe"
+            safe_priv_repo.mkdir()
+            (safe_priv_repo / "ok.md").write_text(
+                'C:\\Users\\' + 'demo\\work\n'
+                + 'C:\\Users\\' + 'demo user\\work\n'
+                + 'C:\\Users\\' + 'user\\work\n'
+                + '/home/' + 'demo/x\n'
+                + '/home/' + 'example/x\n'
+                + '/home/' + 'user/x\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(charter_check._check_privacy_and_redaction(safe_priv_repo)["ok"])
+
+            (fake / "tmp_sub" / "charter_check.py").write_text(
+                'p = "C:\\\\Users\\\\' + 'user-name\\\\work"\n'
+                + 'u = "/home/' + 'user-name/x"\n'
+                + 'k1 = "sk-proj-' + ('A' * 32) + '"\n'
+                + 'k2 = "ghp_' + ('B' * 36) + '"\n',
+                encoding="utf-8",
+            )
+            priv_res = charter_check._check_privacy_and_redaction(fake)
+            self.assertFalse(priv_res["ok"])
+            priv_joined = "\n".join(priv_res["issues"])
+            for lbl in ("windows_user_path", "unix_user_path", "real_sk_token", "github_pat_token"):
+                self.assertIn(lbl, priv_joined)
+
+            # M-03：大小写变体 Layer2M 拦截
+            (fake / "note.md").write_text("引用了旧分册 Layer2M 内容。\n", encoding="utf-8")
+            term_res = charter_check._check_terminology_and_retired_residue(fake)
+            self.assertFalse(term_res["ok"])
+            self.assertTrue(any("layer2m" in it for it in term_res["issues"]))
+
+            # M-04 / M-05 / P2-04 / P2-05：带标题/尖括号/引用链接、非 svg 根、NaN viewBox、&#x20;、&#50;M 与 12mm 非误报
+            (fake / "docs" / "assets").mkdir(parents=True)
+            (fake / "docs" / "known file.md").write_text("# ok\n", encoding="utf-8")
+            (fake / "docs" / "ref.md").write_text(
+                '[带标题](missing1.md "title")\n'
+                '[尖括号断链](<missing space.md> "quoted")\n'
+                '[尖括号有效](<known%20file.md>)\n'
+                '[ref1]: missing2.md\n',
+                encoding="utf-8",
+            )
+            for idx in range(6):
+                if idx == 0:
+                    (fake / "docs" / "assets" / f"d{idx}.svg").write_text("<notSvg/>", encoding="utf-8")
+                elif idx == 1:
+                    (fake / "docs" / "assets" / f"d{idx}.svg").write_text(
+                        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 NaN 100"><text x="1" y="1">&#x20;hi</text></svg>',
+                        encoding="utf-8",
+                    )
+                elif idx == 2:
+                    (fake / "docs" / "assets" / f"d{idx}.svg").write_text(
+                        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="1" y="1">&#50;M</text></svg>',
+                        encoding="utf-8",
+                    )
+                else:
+                    (fake / "docs" / "assets" / f"d{idx}.svg").write_text(
+                        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="1" y="1">厚度 12mm</text></svg>',
+                        encoding="utf-8",
+                    )
+            doc_svg_res = charter_check._check_docs_links_and_svgs(fake)
+            self.assertFalse(doc_svg_res["ok"])
+            ds_joined = "\n".join(doc_svg_res["issues"])
+            self.assertIn("missing1.md", ds_joined)
+            self.assertIn("missing space.md", ds_joined)
+            self.assertNotIn("known%20file.md", ds_joined)
+            self.assertIn("missing2.md", ds_joined)
+            self.assertIn("根元素非法", ds_joined)
+            self.assertIn("缺少有效 viewBox", ds_joined)
+            self.assertIn("前导空格", ds_joined)
+            self.assertIn("d2.svg", ds_joined)
+            self.assertNotIn("d3.svg", ds_joined)
+
+            # M-06：CHANGELOG 顶节版本不匹配与 source_extensions 放宽拦截
+            (fake / "CHARTER.md").write_text("# CHARTER\n", encoding="utf-8")
+            (fake / "template" / "user-guard").mkdir(parents=True)
+            (fake / "template" / "user-guard" / "plugin.json").write_text('{"version":"1.0.0"}\n', encoding="utf-8")
+            (fake / "CHANGELOG.md").write_text("## [2.0.0]\n\n## [1.0.0]\n", encoding="utf-8")
+            (fake / "CITATION.cff").write_text('version: "1.0.0"\n', encoding="utf-8")
+            (fake / "asset-licenses.json").write_text(
+                json.dumps({"source_extensions": [".py", ".md"], "project_files": [], "excluded_from_project_license": {}}),
+                encoding="utf-8",
+            )
+            ver_res = charter_check._check_version_and_asset_manifest(fake)
+            self.assertFalse(ver_res["ok"])
+            ver_joined = "\n".join(ver_res["issues"])
+            self.assertIn("最新版本节", ver_joined)
+            self.assertIn("source_extensions", ver_joined)
+
+            # I-15 / B3-09：非对象 JSONL 行与非整数 case_count 必须返回结构化问题而非未捕获异常
+            fake_cases = fake / "template" / "skills" / "cae-axioms" / "cases" / "cases.jsonl"
+            fake_cases.parent.mkdir(parents=True)
+            fake_cases.write_text(
+                "\n".join(json.dumps({"case_id": f"C-{i}", "lean_theorems": []}) for i in range(23)) + "\nnull\n",
+                encoding="utf-8",
+            )
+            cnt, _, case_errs = charter_check._count_jsonl_rows(fake_cases)
+            self.assertEqual(cnt, 23)
+            self.assertTrue(any("JSON 对象" in e for e in case_errs), case_errs)
+            fake_concepts = fake / "template" / "skills" / "cae-axioms" / "lexicon" / "concepts.jsonl"
+            fake_concepts.parent.mkdir(parents=True)
+            fake_concepts.write_text("null\n[]\n", encoding="utf-8")
+            (fake / "template" / "skills" / "cae-axioms" / "lean").mkdir(parents=True)
+            (fake / "template" / "skills" / "cae-axioms" / "lean" / "GeneratedLexicon.lean").write_text("", encoding="utf-8")
+            l0_errs = charter_check._check_l0_carrier_purity(fake)
+            self.assertGreaterEqual(len(l0_errs), 2, l0_errs)
+
+            def _fake_bad_verify(cmd, *a, **kw):
+                if isinstance(cmd, list) and cmd[-1:] == ["verify"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True, "case_count": [24]}), stderr="")
+                return real_run(cmd, *a, **kw)
+
+            with (
+                mock.patch.object(charter_check.shutil, "which", return_value=None),
+                mock.patch.object(charter_check.subprocess, "run", side_effect=_fake_bad_verify),
+            ):
+                bad_v_res = charter_check._check_axioms_and_lean_single_source(REPO_ROOT)
+            self.assertFalse(bad_v_res["ok"])
+            self.assertTrue(any("verify 案例库核验异常" in it for it in bad_v_res["issues"]), bad_v_res["issues"])
+
+            # B3-06 / B3-07 / B3-08：Norm 2 子进程超时/OSError、子串参数伪装 --verify-charter-other 与空 hooks.json {} 均结构化报错
+            with (
+                mock.patch.object(charter_check.subprocess, "run", side_effect=subprocess.TimeoutExpired(["install.py"], 15)),
+                mock.patch.object(charter_check.subprocess, "Popen", side_effect=OSError("spawn failed")),
+                mock.patch.object(charter_check, "_check_rendered_client_platform_matrix", return_value=[]),
+            ):
+                n2_err = charter_check._check_cli_and_preset_contracts(REPO_ROOT)
+            self.assertFalse(n2_err["ok"])
+            n2_joined = "\n".join(n2_err["issues"])
+            self.assertIn("超时", n2_joined)
+            self.assertIn("spawn failed", n2_joined)
+
+            fake_help = (
+                "--probe-apps --audit-upgrade --full-scan --offline --local-only "
+                "--verify-charter-other --runtime-only --dry-run --uninstall"
+            )
+            with (
+                mock.patch.object(
+                    charter_check.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["install.py", "--help"], 0, stdout=fake_help, stderr=""),
+                ),
+                mock.patch.object(charter_check, "_check_rendered_client_platform_matrix", return_value=[]),
+            ):
+                n2_sub = charter_check._check_cli_and_preset_contracts(REPO_ROOT)
+            self.assertFalse(n2_sub["ok"])
+            self.assertTrue(any("--verify-charter" in it for it in n2_sub["issues"]), n2_sub["issues"])
+
+            orig_build = charter_check.deploy.build_install_plan
+
+            def _empty_hooks_plan(*a, **kw):
+                plan = orig_build(*a, **kw)
+                for p in list(plan.writes):
+                    if p.name == "hooks.json":
+                        plan.writes[p] = b"{}"
+                return plan
+
+            with mock.patch.object(charter_check.deploy, "build_install_plan", side_effect=_empty_hooks_plan):
+                hook_issues = charter_check._check_rendered_client_platform_matrix(REPO_ROOT)
+            self.assertTrue(any("缺少合法 SessionStart 钩子命令结构" in it for it in hook_issues), hook_issues)
+
+        # 4. I-12 / B-P1-12：Norm 3 拦截 requires_user_approval=False 与空客户端记录
+        fake_scan = {
+            "summary": {},
+            "environments": [{}],
+            "releases": {k: {} for k in ("antigravity.cli:windows", "codex.cli", "claude.cli", "dsh.cli", "cc_switch")},
+            "version_comparisons": {},
+            "cc_switch_audit": {"warnings": []},
+            "agent_config_audit": {},
+            "adaptation_audit": {
+                "breaking_flag_changes": [],
+                "new_capability_signals": [],
+                "clients": {c: None for c in ("antigravity", "codex", "claude", "dsh")},
+            },
+            "llm_recommendations": {"requires_user_approval": False, "recommended_profile_updates": [{"kind": "x"}]},
+            "upgrade_audit": {},
+        }
+        with mock.patch.object(charter_check.evolve, "full_scan", return_value=fake_scan):
+            n3_res = charter_check._check_meta_evolve_hard_structures(REPO_ROOT)
+        self.assertFalse(n3_res["ok"])
+        self.assertTrue(any("requires_user_approval" in it for it in n3_res["issues"]))
+        self.assertTrue(any("缺少或非字典: codex" in it for it in n3_res["issues"]))
+
+        # 5. I-11 / B-P1-11：16 组合渲染矩阵拦截缺运行依赖及 runtime_only 泄露科研技能
+        fake_plan = mock.MagicMock()
+        fake_plan.writes = {
+            Path("C:/Users/demo user/sim_root/agy/plugins/user-guard/LICENSE"): b"Apache",
+            Path("C:/Users/demo user/sim_root/codex/skills/cae-axioms/SKILL.md"): b"# leaked",
+            Path("C:/Users/demo user/sim_root/claude/LICENSE"): b"Apache",
+            Path("C:/Users/demo user/sim_root/dsh/LICENSE"): b"Apache",
+            Path("/home/demo user/sim_root/agy/plugins/user-guard/LICENSE"): b"Apache",
+            Path("/home/demo user/sim_root/codex/LICENSE"): b"Apache",
+            Path("/home/demo user/sim_root/claude/LICENSE"): b"Apache",
+            Path("/home/demo user/sim_root/dsh/LICENSE"): b"Apache",
+        }
+        with mock.patch.object(charter_check.deploy, "build_install_plan", return_value=fake_plan):
+            mat_issues = charter_check._check_rendered_client_platform_matrix(REPO_ROOT)
+        self.assertTrue(any("缺少必需文件" in it and "history_core.py" in it for it in mat_issues), mat_issues)
+        self.assertTrue(any("--runtime-only 禁止分发科研技能文件" in it for it in mat_issues), mat_issues)
+
+    def test_fetch_retry_and_dual_side_wsl_version_comparison(self) -> None:
+        import urllib.error
+
+        class _FakeResp:
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_a: object) -> bool:
+                return False
+
+            def read(self, _n: int = -1) -> bytes:
+                return b'{"version":"1.5.31"}'
+
+        calls = {"n": 0}
+
+        def fake_urlopen(_req: object, timeout: float = 10.0) -> _FakeResp:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.URLError("transient")
+            return _FakeResp()
+
+        with (
+            mock.patch.object(evolve.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.object(evolve.time, "sleep", return_value=None),
+        ):
+            body, err = evolve._fetch_url_text("https://example.com/manifest.json")
+        self.assertEqual(body, '{"version":"1.5.31"}')
+        self.assertEqual(err, "")
+        self.assertEqual(calls["n"], 2)
+
+        fake_local_fleet = {
+            "python": "3.14.11",
+            "clients": {
+                "agy": {"installed": True, "cli_version": "1.5.31", "models": []},
+                "codex": {"installed": True, "cli_version": "0.177.4", "models": []},
+                "claude": {"installed": True, "cli_version": "2.1.347", "models": []},
+                "dsh": {"installed": True, "cli_version": "0.3.0-rc.2", "models": []},
+            },
+        }
+        fake_wsl_peer = {
+            "system": "wsl",
+            "ok": True,
+            "python": "3.14.11",
+            "clients": {
+                "antigravity": {"installed": True, "cli_version": "1.5.31"},
+                "codex": {"installed": True, "cli_version": "0.177.4"},
+                "claude": {"installed": True, "cli_version": "2.1.347"},
+                "dsh": {"installed": True, "cli_version": "0.2.2-rc.5"},
+            },
+            "desktop_apps": {"cc_switch": "4.0.52"},
+            "upgrade_audit_summary": {"all_aligned": True},
+            "breaking_flag_changes": [],
+        }
+        fake_releases = {
+            "antigravity.cli:windows": {"version": "1.5.31", "status": "verified"},
+            "antigravity.cli:linux": {"version": "1.5.31", "status": "verified"},
+            "antigravity.desktop": {"version": "2.41.1", "status": "verified"},
+            "codex.cli": {"version": "0.177.4", "status": "verified"},
+            "claude.cli": {"version": "2.1.347", "status": "verified"},
+            "dsh.cli": {"version": "0.3.0-rc.2", "status": "verified"},
+            "dsh.desktop": {"version": "0.3.0-rc.2", "status": "verified"},
+            "cc_switch": {"version": "4.0.56", "status": "verified"},
+        }
+        fake_cc = {
+            "db_present": True,
+            "schema_version": 31,
+            "active_card": "DeepSeek",
+            "active_model": "deepseek-flash[1M]",
+            "settings_model": "deepseek-flash[1M]",
+            "cards_by_app": {},
+            "enabled_prompts": [],
+            "proxy_takeover": [],
+            "warnings": [],
+        }
+        targets = deploy.ClientTargets.resolve()
+        with (
+            mock.patch.object(evolve, "_detect_system_name", return_value="windows"),
+            mock.patch.object(evolve.catalog, "discover_fleet", return_value=fake_local_fleet),
+            mock.patch.object(evolve.catalog, "read_ccswitch_readonly", return_value=fake_cc),
+            mock.patch.object(
+                evolve,
+                "_detect_desktop_and_extensions",
+                return_value={"desktop_apps": {"antigravity": "2.41.1", "dsh": "0.3.0-rc.2", "cc_switch": "4.0.56"}, "extensions": {}},
+            ),
+            mock.patch.object(evolve.deploy, "audit_upgrade", return_value={"summary": {"all_aligned": True}}),
+            mock.patch.object(evolve, "fetch_public_releases", return_value=fake_releases),
+            mock.patch.object(evolve, "audit_client_adaptation", return_value={"ok": True, "breaking_flag_changes": [], "new_capability_signals": [], "clients": {}}),
+            mock.patch.object(evolve, "build_llm_recommendations", return_value={"requires_user_approval": True, "recommended_profile_updates": []}),
+            mock.patch.object(evolve, "_scan_wsl_peer", return_value=fake_wsl_peer),
+        ):
+            scan = evolve.full_scan(REPO_ROOT, targets, python_exe=sys.executable, offline=False, local_only=False)
+        self.assertEqual(scan["version_comparisons"]["dsh.cli"]["status"], "current")
+        self.assertEqual(scan["version_comparisons"]["wsl:dsh.cli"]["status"], "update_available")
+        self.assertEqual(scan["version_comparisons"]["wsl:cc_switch"]["status"], "update_available")
+        self.assertIn("wsl:dsh.cli", scan["summary"]["updates_available"])
+        self.assertIn("wsl:cc_switch", scan["summary"]["updates_available"])
+
+    def test_agent_config_audit_catches_deepseek_effort_compact_and_codex_drift(self) -> None:
+        profile = json.loads(
+            (REPO_ROOT / "template" / "skills" / "cae-interop" / "fleet_profile.json").read_text(encoding="utf-8-sig")
+        )
+        suboptimal_cc = {
+            "active_card": "DeepSeek",
+            "active_model": "deepseek-flash[1M]",
+            "active_codex_card": "default",
+            "active_codex_card_model": "gpt-6.1-sol",
+            "active_card_tuning": {
+                "base_url": "https://api.deepseek.com/anthropic",
+                "model": "deepseek-flash[1M]",
+                "effort_level": "",
+                "settings_effort_level": "xhigh",
+                "always_enable_effort": "",
+                "auto_compact_window": "1000000",
+                "max_context_tokens": "1048576",
+                "max_output_tokens": "",
+                "subagent_model": "deepseek-flash",
+                "alias_models": {
+                    "opus": "deepseek-flash",
+                    "sonnet": "deepseek-flash",
+                    "haiku": "deepseek-flash",
+                    "fable": "deepseek-flash",
+                },
+                "alias_capabilities": {},
+            },
+            "claude_settings_tuning": {"settings_effort_level": "xhigh"},
+        }
+        suboptimal_codex = {
+            "present": True,
+            "model": "gpt-6.3-astra",
+            "reasoning_effort": "persistent",
+            "context_window": 872000,
+            "auto_compact_token_limit": None,
+        }
+        wsl_peer = [
+            {
+                "system": "wsl",
+                "codex_config": {
+                    "present": True,
+                    "model": "gpt-6.3-astra",
+                    "reasoning_effort": "max",
+                    "context_window": 872000,
+                    "auto_compact_token_limit": 650000,
+                },
+            }
+        ]
+        bad = evolve.audit_agent_configs(
+            {"clients": {}},
+            suboptimal_cc,
+            profile,
+            local_codex_cfg=suboptimal_codex,
+            local_dsh_prof={"provider": "deepseek-account", "model": "deepseek-flash", "effort": "max", "source": "desktop_profile"},
+            peer_envs=wsl_peer,
+        )
+        self.assertFalse(bad["ok"])
+        codes = {w["code"] for w in bad["warnings"]}
+        for expected in (
+            "claude_auto_compact_headroom_low",
+            "claude_deepseek_effort_suboptimal",
+            "claude_deepseek_effort_capability_unset",
+            "claude_custom_model_output_cap_default",
+            "claude_1m_suffix_inconsistent",
+            "codex_auto_compact_limit_unset",
+            "codex_persistent_effort_quota_notice",
+            "ccswitch_codex_card_model_mismatch",
+            "codex_dual_side_config_mismatch",
+        ):
+            self.assertIn(expected, codes)
+
+        optimal_cc = {
+            "active_card": "DeepSeek",
+            "active_model": "deepseek-flash[1m]",
+            "active_codex_card": "default",
+            "active_codex_card_model": "gpt-6.3-astra",
+            "active_card_tuning": {
+                "base_url": "https://api.deepseek.com/anthropic",
+                "model": "deepseek-flash[1m]",
+                "effort_level": "max",
+                "settings_effort_level": "max",
+                "always_enable_effort": "1",
+                "auto_compact_window": "786432",
+                "max_context_tokens": "1048576",
+                "max_output_tokens": "128000",
+                "subagent_model": "deepseek-flash",
+                "alias_models": {
+                    "opus": "deepseek-flash[1m]",
+                    "sonnet": "deepseek-flash[1m]",
+                    "haiku": "deepseek-flash",
+                    "fable": "deepseek-flash[1m]",
+                },
+                "alias_capabilities": {
+                    "opus": "effort,max_effort,thinking,adaptive_thinking,interleaved_thinking",
+                },
+            },
+            "claude_settings_tuning": {},
+        }
+        optimal_codex = {
+            "present": True,
+            "model": "gpt-6.3-astra",
+            "reasoning_effort": "max",
+            "context_window": 872000,
+            "auto_compact_token_limit": 650000,
+        }
+        good = evolve.audit_agent_configs(
+            {"clients": {}},
+            optimal_cc,
+            profile,
+            local_codex_cfg=optimal_codex,
+            local_dsh_prof={"provider": "deepseek-account", "model": "deepseek-flash", "effort": "max", "source": "desktop_profile"},
+            peer_envs=wsl_peer,
+        )
+        self.assertTrue(good["ok"], good["warnings"])
+        self.assertEqual(good["warnings"], [])
+
+    def test_charter_detects_panorama_drift_external_cdn_and_html_hygiene(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-charter-pano-") as tmp:
+            fake_repo = Path(tmp) / "repo"
+            fake_home = Path(tmp) / "empty_home"
+            fake_home.mkdir()
+            fake_repo.mkdir()
+            shutil.copy2(REPO_ROOT / "CHARTER.md", fake_repo / "CHARTER.md")
+            shutil.copytree(REPO_ROOT / "runtime" / "l0_core", fake_repo / "runtime" / "l0_core")
+            shutil.copytree(REPO_ROOT / "runtime" / "axioms", fake_repo / "runtime" / "axioms")
+            shutil.copytree(REPO_ROOT / "runtime" / "history", fake_repo / "runtime" / "history")
+            shutil.copytree(
+                REPO_ROOT / "template" / "skills" / "cae-axioms",
+                fake_repo / "template" / "skills" / "cae-axioms",
+            )
+            pano_dst = fake_repo / "docs" / "assets" / "axiom-machine-panorama.html"
+            pano_svg_dst = fake_repo / "docs" / "assets" / "axiom-machine-panorama.svg"
+            pano_dst.parent.mkdir(parents=True)
+            shutil.copy2(REPO_ROOT / "docs" / "assets" / "axiom-machine-panorama.html", pano_dst)
+            shutil.copy2(REPO_ROOT / "docs" / "assets" / "axiom-machine-panorama.svg", pano_svg_dst)
+
+            # 1) 漂移与外部 CDN 标签均必须被规范 4 拦截
+            pano_dst.write_text(
+                pano_dst.read_text(encoding="utf-8") + '<script src="https://cdn.example.com/bad.js"></script>\n',
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(Path, "home", return_value=fake_home),
+                mock.patch.object(charter_check.shutil, "which", return_value=None),
+            ):
+                bad_norm4 = charter_check._check_axioms_and_lean_single_source(fake_repo)
+            self.assertFalse(bad_norm4["ok"], bad_norm4)
+            self.assertTrue(any("export-panorama --check" in it for it in bad_norm4["issues"]), bad_norm4["issues"])
+            self.assertTrue(any("零外链离线规范" in it for it in bad_norm4["issues"]), bad_norm4["issues"])
+
+            # 2) 规范 5 与规范 8 均覆盖 .html 文件扫描
+            fake_win_path = "C:" + "\\Users" + "\\alice_secret\\repo"
+            (fake_repo / "docs" / "bad_sample.html").write_text(
+                f"<p>唯一真源 {fake_win_path}</p>\n",
+                encoding="utf-8",
+            )
+            bad_norm5 = charter_check._check_terminology_and_retired_residue(fake_repo)
+            self.assertFalse(bad_norm5["ok"])
+            self.assertTrue(any("docs/bad_sample.html" in it for it in bad_norm5["issues"]), bad_norm5["issues"])
+            bad_norm8 = charter_check._check_privacy_and_redaction(fake_repo)
+            self.assertFalse(bad_norm8["ok"])
+            self.assertTrue(any("docs/bad_sample.html" in it for it in bad_norm8["issues"]), bad_norm8["issues"])
+
+            # 3) 恢复干净单源 HTML 后，规范 4 中不再出现任何 export-panorama 或全貌视图错误
+            shutil.copy2(REPO_ROOT / "docs" / "assets" / "axiom-machine-panorama.html", pano_dst)
+            with (
+                mock.patch.object(Path, "home", return_value=fake_home),
+                mock.patch.object(charter_check.shutil, "which", return_value=None),
+            ):
+                clean_norm4 = charter_check._check_axioms_and_lean_single_source(fake_repo)
+            self.assertFalse(
+                any("export-panorama" in it or "axiom-machine-panorama.html" in it for it in clean_norm4["issues"]),
+                clean_norm4["issues"],
+            )
+
+    def test_runtime_panorama_dual_assets_and_retired_svg_rejection(self) -> None:
+        import re as _re
+        import xml.etree.ElementTree as _ET
+
+        payload = runtime_panorama.build_runtime_panorama_payload(REPO_ROOT)
+        s = payload["summary"]
+        self.assertEqual(s["layer_count"], 6)
+        self.assertEqual(s["client_count"], 4)
+        self.assertEqual(s["cli_entry_count"], 4)
+        self.assertEqual(s["norm_count"], 8)
+        self.assertGreaterEqual(s["module_count"], 20)
+        cli_labels = {c["label"] for c in payload["clis"]}
+        self.assertEqual(cli_labels, {"install.py", "peer_agent.py", "cae_history.py", "cae_axioms.py"})
+
+        rendered_html = runtime_panorama.render_runtime_panorama_html(REPO_ROOT)
+        rendered_svg = runtime_panorama.render_runtime_panorama_svg(REPO_ROOT)
+        self.assertIsNone(
+            _re.search(r"<(?:script|link|img|iframe)\b[^>]*\b(?:src|href)\s*=\s*['\"]https?://", rendered_html, _re.I)
+        )
+        self.assertIn("axiom-machine-panorama.html", rendered_html)
+        self.assertNotIn(str(REPO_ROOT), rendered_html)
+        for bad_word in charter_check._BANNED_TERMS:
+            self.assertNotIn(bad_word, rendered_html)
+            self.assertNotIn(bad_word, rendered_svg)
+        for bad_tok in charter_check._RETIRED_TOKENS:
+            self.assertNotIn(bad_tok.lower(), rendered_html.lower())
+        for bad_svg_tok in charter_check._SVG_RETIRED_TOKENS:
+            if bad_svg_tok != "2M":
+                self.assertNotIn(bad_svg_tok.lower(), rendered_svg.lower())
+
+        svg_root = _ET.fromstring(rendered_svg)
+        self.assertIn(svg_root.tag, ("svg", "{http://www.w3.org/2000/svg}svg"))
+        self.assertNotRegex(rendered_svg, r"<text\b[^>]*>[ \t]+\S")
+
+        # 现役仓库 --export-panorama --check 必须通过，篡改临时 HTML 或 SVG 后必须失败
+        inst = str(REPO_ROOT / "install.py")
+        p_repo = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", inst, "--export-panorama", "--check"],
+            cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(p_repo.returncode, 0, p_repo.stdout + p_repo.stderr)
+        self.assertTrue(json.loads(p_repo.stdout)["ok"])
+
+        with tempfile.TemporaryDirectory(prefix="test-rt-pano-") as tmp:
+            tdir = Path(tmp)
+            for fname in ("rt.html", "rt.svg"):
+                target = tdir / fname
+                p_w = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", inst, "--export-panorama", "--panorama-output", str(target)],
+                    cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                )
+                self.assertEqual(p_w.returncode, 0, p_w.stdout + p_w.stderr)
+                p_ok = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", inst, "--export-panorama", "--check", "--panorama-output", str(target)],
+                    cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                )
+                self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+                target.write_text(target.read_text(encoding="utf-8") + "<!-- drift -->\n", encoding="utf-8")
+                p_bad = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", inst, "--export-panorama", "--check", "--panorama-output", str(target)],
+                    cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                )
+                self.assertEqual(p_bad.returncode, 1, p_bad.stdout + p_bad.stderr)
+
+            # 含 CHARTER.md 的完整沙箱中，docs/assets/ 混入未登记手绘 SVG 必须被规范 6 拦截
+            sb = tdir / "sandbox_repo"
+            (sb / "docs" / "assets").mkdir(parents=True)
+            (sb / "CHARTER.md").write_text("# CHARTER\n", encoding="utf-8")
+            for asset_name in (
+                "axiom-machine-panorama.html",
+                "axiom-machine-panorama.svg",
+                "runtime-architecture-panorama.html",
+                "runtime-architecture-panorama.svg",
+            ):
+                shutil.copy2(REPO_ROOT / "docs" / "assets" / asset_name, sb / "docs" / "assets" / asset_name)
+            clean_docs = charter_check._check_docs_links_and_svgs(sb)
+            self.assertTrue(clean_docs["ok"], clean_docs["issues"])
+
+            (sb / "docs" / "assets" / "legacy-handdrawn.svg").write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="1" y="1">old</text></svg>\n',
+                encoding="utf-8",
+            )
+            dirty_docs = charter_check._check_docs_links_and_svgs(sb)
+            self.assertFalse(dirty_docs["ok"])
+            self.assertTrue(any("legacy-handdrawn.svg" in it for it in dirty_docs["issues"]), dirty_docs["issues"])
+
+    def test_charter_detects_stray_skill_dir_and_timestamps_issues(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-charter-skills-ts-") as tmp:
+            fake_repo = Path(tmp) / "repo"
+            for sname in deploy.ACTIVE_SKILLS:
+                (fake_repo / "template" / "skills" / sname).mkdir(parents=True)
+            (fake_repo / "template" / "rules").mkdir(parents=True)
+            (fake_repo / "template" / "rules" / "global_rules.tmpl").write_text("# rules\n", encoding="utf-8")
+            for req in (
+                "install.ps1",
+                "install.sh",
+                "runtime/l2_interop/peer_agent.py",
+                "runtime/history/cae_history.py",
+                "runtime/axioms/cae_axioms.py",
+            ):
+                p = fake_repo / req
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# stub\n", encoding="utf-8")
+
+            ok_help = (
+                "--probe-apps --audit-upgrade --full-scan --offline --local-only "
+                "--verify-charter --export-panorama --runtime-only --dry-run --uninstall"
+            )
+
+            class _FakeProc:
+                stdin = None
+                stdout = mock.MagicMock(read=mock.MagicMock(return_value=b'{"dry_run": true}'))
+                stderr = mock.MagicMock(read=mock.MagicMock(return_value=b""))
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            with (
+                mock.patch.object(
+                    charter_check,
+                    "_run_checked_subprocess",
+                    return_value=(subprocess.CompletedProcess(["install.py"], 0, stdout=ok_help, stderr=""), ""),
+                ),
+                mock.patch.object(charter_check.subprocess, "Popen", return_value=_FakeProc()),
+                mock.patch.object(charter_check, "_check_rendered_client_platform_matrix", return_value=[]),
+            ):
+                clean_cli = charter_check._check_cli_and_preset_contracts(fake_repo)
+                self.assertTrue(clean_cli["ok"], clean_cli["issues"])
+
+                stray = fake_repo / "template" / "skills" / "fleet-evolve"
+                stray.mkdir()
+                (stray / "SKILL.md").write_text("# orphan\n", encoding="utf-8")
+                dirty_cli = charter_check._check_cli_and_preset_contracts(fake_repo)
+                self.assertFalse(dirty_cli["ok"])
+                self.assertTrue(
+                    any("template/skills/" in it and "fleet-evolve" in it for it in dirty_cli["issues"]),
+                    dirty_cli["issues"],
+                )
+
+            # .timestamps/ 下的 Markdown 断链与 JSON 隐私路径均须被总控拦截
+            ts_dir = fake_repo / ".timestamps"
+            ts_dir.mkdir(parents=True)
+            (ts_dir / "README.md").write_text("[缺失规程](../template/skills/missing-orphan/SKILL.md)\n", encoding="utf-8")
+            ts_links = charter_check._check_docs_links_and_svgs(fake_repo)
+            self.assertFalse(ts_links["ok"])
+            self.assertTrue(
+                any(".timestamps/README.md" in it and "missing-orphan" in it for it in ts_links["issues"]),
+                ts_links["issues"],
+            )
+
+            leaked_path = "C:" + "\\Users" + "\\alice_secret\\archive.zip"
+            (ts_dir / "release-evidence.json").write_text(json.dumps({"path": leaked_path}), encoding="utf-8")
+            ts_priv = charter_check._check_privacy_and_redaction(fake_repo)
+            self.assertFalse(ts_priv["ok"])
+            self.assertTrue(
+                any(".timestamps/release-evidence.json" in it for it in ts_priv["issues"]),
+                ts_priv["issues"],
+            )
+
+            # deploy.build_install_plan 将宿主机遗留的 skills/fleet-evolve 纳入 retire_dirs
+            sandbox = Path(tmp) / "targets"
+            targets = deploy.ClientTargets(
+                antigravity=sandbox / "agy",
+                codex=sandbox / "codex",
+                claude=sandbox / "claude",
+                dsh=sandbox / "dsh",
+            )
+            legacy_fe = targets.codex / "skills" / "fleet-evolve"
+            legacy_fe.mkdir(parents=True)
+            (legacy_fe / "SKILL.md").write_text("# old\n", encoding="utf-8")
+            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["codex"], no_zotero=True)
+            self.assertIn(legacy_fe, plan.retire_dirs)
+
+    def test_asar_obsolete_extensions_deepseek_1214_and_settings_precedence(self) -> None:
+        import struct
+
+        # 1. ASAR 二进制包头解析与 .obsolete 扩展过滤
+        with tempfile.TemporaryDirectory(prefix="test-evolve-asar-") as tmp:
+            root = Path(tmp)
+            pkg_bytes = json.dumps({"name": "antigravity", "version": "2.40.0"}).encode("utf-8")
+            header_json = json.dumps({"files": {"package.json": {"size": len(pkg_bytes), "offset": "0"}}}).encode("utf-8")
+            pad = (4 - (len(header_json) % 4)) % 4
+            padded_hdr = header_json + (b"\x00" * pad)
+            asar_file = root / "app.asar"
+            asar_file.write_bytes(struct.pack("<IIII", 4, len(padded_hdr) + 8, len(padded_hdr) + 4, len(header_json)) + padded_hdr + pkg_bytes)
+            self.assertEqual(evolve._read_asar_pkg_version(asar_file), "2.40.0")
+
+            # .obsolete 过滤旧版扩展并保留最高活跃版本
+            fake_home = root / "home"
+            vsc_ext = fake_home / ".vscode" / "extensions"
+            (vsc_ext / "anthropic.claude-code-2.1.347").mkdir(parents=True)
+            (vsc_ext / "anthropic.claude-code-2.1.347" / "package.json").write_text('{"version":"2.1.347"}', encoding="utf-8")
+            (vsc_ext / "anthropic.claude-code-2.1.348").mkdir(parents=True)
+            (vsc_ext / "anthropic.claude-code-2.1.348" / "package.json").write_text('{"version":"2.1.348"}', encoding="utf-8")
+            (vsc_ext / ".obsolete").write_text('{"anthropic.claude-code-2.1.347": true}', encoding="utf-8")
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                surf = evolve._detect_desktop_and_extensions()
+            claude_exts = surf["extensions"].get("claude") or []
+            self.assertEqual(len(claude_exts), 1)
+            self.assertEqual(claude_exts[0]["version"], "2.1.348")
+
+        # 2. DeepSeek-V4.1-Flash-1214 既不被误判为退役旧模型，也不被重复判为未收录新候选
+        profile = json.loads(
+            (REPO_ROOT / "template" / "skills" / "cae-interop" / "fleet_profile.json").read_text(encoding="utf-8-sig")
+        )
+        self.assertEqual(profile["subscription_matrix"]["models"]["deepseek-flash"]["max_output_tokens"], 393216)
+        self.assertNotIn("lightweight", profile["subscription_matrix"]["models"]["deepseek-flash"])
+        rec_local = evolve.build_llm_recommendations(
+            {"clients": {"dsh": {"models": [{"slug": "DeepSeek-V4.1-Flash-1214", "source": "local_catalog"}]}}},
+            profile,
+            offline=True,
+        )
+        self.assertEqual(rec_local["retiring_models_detected"], [])
+        self.assertEqual(rec_local["unregistered_local_models"], [])
+
+        # 3. audit_agent_configs: 实效 settings.json 非空字段优先于 cc-switch.db 快照，且校验双侧 Claude 一致性
+        cc_with_live_override = {
+            "active_card": "DeepSeek",
+            "active_model": "deepseek-flash[1M]",
+            "active_codex_card": "default",
+            "active_codex_card_model": "gpt-6.3-astra",
+            "active_card_tuning": {
+                "base_url": "https://api.deepseek.com/anthropic",
+                "model": "deepseek-flash[1M]",
+                "effort_level": "",
+                "auto_compact_window": "1000000",
+                "max_context_tokens": "1048576",
+                "max_output_tokens": "",
+                "subagent_model": "deepseek-flash",
+                "alias_models": {"opus": "deepseek-flash", "sonnet": "deepseek-flash", "haiku": "deepseek-flash", "fable": "deepseek-flash"},
+            },
+            "claude_settings_tuning": {
+                "base_url": "https://api.deepseek.com/anthropic",
+                "model": "deepseek-flash[1M]",
+                "effort_level": "max",
+                "settings_effort_level": "max",
+                "always_enable_effort": "1",
+                "auto_compact_window": "786432",
+                "max_context_tokens": "1048576",
+                "max_output_tokens": "128000",
+                "subagent_model": "deepseek-flash",
+                "alias_models": {"opus": "deepseek-flash[1M]", "sonnet": "deepseek-flash[1M]", "haiku": "deepseek-flash", "fable": "deepseek-flash[1M]"},
+            },
+        }
+        wsl_mismatch_peer = [
+            {
+                "system": "wsl",
+                "codex_config": {"present": True, "model": "gpt-6.3-astra", "reasoning_effort": "max", "context_window": 872000, "auto_compact_token_limit": 650000},
+                "claude_settings_tuning": {
+                    "base_url": "https://api.deepseek.com/anthropic",
+                    "model": "deepseek-flash[1M]",
+                    "effort_level": "high",
+                    "always_enable_effort": "1",
+                    "auto_compact_window": "786432",
+                    "max_output_tokens": "128000",
+                },
+            }
+        ]
+        res_cfg = evolve.audit_agent_configs(
+            {"clients": {}},
+            cc_with_live_override,
+            profile,
+            local_codex_cfg={"present": True, "model": "gpt-6.3-astra", "reasoning_effort": "max", "context_window": 872000, "auto_compact_token_limit": 650000},
+            local_dsh_prof={"provider": "deepseek-account", "model": "deepseek-flash", "effort": "max", "source": "desktop_profile"},
+            peer_envs=wsl_mismatch_peer,
+        )
+        codes = {w["code"] for w in res_cfg["warnings"]}
+        self.assertEqual(codes, {"claude_dual_side_config_mismatch"})
+
+
+if __name__ == "__main__":
+    unittest.main()

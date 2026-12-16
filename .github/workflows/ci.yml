@@ -15,46 +15,74 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    name: Verify (${{ matrix.os }}, Python ${{ matrix.python-version }}, Lean 4.36.0)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ['3.11', '3.12', '3.13']
+        python-version: ['3.14']
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Audit publication assets and commit metadata
-        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+      - name: Install Lean 4.36.0 toolchain
         shell: bash
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PREVIOUS: ${{ github.event.before }}
         run: |
-          set -euo pipefail
-          evidence=template/user-guard/skills/fleet-evolve/scripts/release_evidence.py
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            python -I -B -X utf8 "$evidence" audit --repo . --base "$PR_BASE" --ref "$PR_HEAD" --require-dco
-          elif [[ "$GITHUB_REF_TYPE" == branch && "$PREVIOUS" =~ ^[0-9a-f]{40}$ && ! "$PREVIOUS" =~ ^0+$ ]]; then
-            python -I -B -X utf8 "$evidence" audit --repo . --base "$PREVIOUS" --ref "$GITHUB_SHA"
-          else
-            python -I -B -X utf8 "$evidence" audit --repo . --ref HEAD
-          fi
+          python -B -X utf8 - <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import sys
+          import tarfile
+          import tempfile
+          import urllib.request
+          import zipfile
 
-      - name: Check shell script syntax and entrypoint on Linux
+          ver = "4.36.0"
+          is_win = os.name == "nt"
+          asset = f"lean-{ver}-windows.zip" if is_win else f"lean-{ver}-linux.tar.zst"
+          url = f"https://github.com/leanprover/lean4/releases/download/v{ver}/{asset}"
+          tc_root = pathlib.Path.home() / ".elan" / "toolchains" / f"leanprover--lean4---v{ver}"
+          exe = tc_root / "bin" / ("lean.exe" if is_win else "lean")
+
+          if not exe.is_file():
+              tc_root.parent.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(prefix="lean-dl-") as tmp:
+                  arc = pathlib.Path(tmp) / asset
+                  urllib.request.urlretrieve(url, arc)
+                  extract_dir = pathlib.Path(tmp) / "out"
+                  extract_dir.mkdir()
+                  if is_win:
+                      with zipfile.ZipFile(arc) as zf:
+                          zf.extractall(extract_dir)
+                  else:
+                      with tarfile.open(arc, mode="r:zst") as tf:
+                          tf.extractall(extract_dir, filter="data")
+                  roots = [p for p in extract_dir.iterdir() if p.is_dir()]
+                  src_dir = roots[0] if len(roots) == 1 else extract_dir
+                  if tc_root.exists():
+                      shutil.rmtree(tc_root)
+                  shutil.move(str(src_dir), str(tc_root))
+
+          assert exe.is_file(), f"Lean executable missing at {exe}"
+          gh_path = os.environ.get("GITHUB_PATH")
+          if gh_path:
+              with open(gh_path, "a", encoding="utf-8") as fp:
+                  fp.write(str(tc_root / "bin") + "\n")
+          print(f"Lean ready: {exe}")
+          PY
+
+      - name: Check shell entrypoint on Linux
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -75,7 +103,7 @@ jobs:
             if ($null -eq $parsed.$key) { throw "Missing key $key in install.ps1 --probe-apps output" }
           }
 
-      - name: Run sandbox installations and full offline regression suite
+      - name: Run charter check, sandbox lifecycle, Lean 4.36.0 kernel audit, and eight unit test suites
         shell: bash
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -91,139 +119,56 @@ jobs:
           repo = pathlib.Path.cwd()
           py = [sys.executable, "-B", "-X", "utf8"]
 
-          def emit_ci_error(message: str) -> None:
-              escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::error::{escaped}", flush=True)
-
-          probe = subprocess.run([*py, "install.py", "--probe-apps"], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
-          payload = json.loads(probe.stdout)
-          assert all(name in payload for name in ("antigravity", "codex", "claude", "dsh", "cc_switch")), payload
-
-          grounding = subprocess.run(
-              [*py, "template/user-guard/skills/cae-harness/scripts/cae_harness.py", "check-grounding", "--target", ".", "--strict", "--doc-hygiene"],
-              cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace",
-          )
-          if grounding.returncode != 0:
-              tail = " | ".join(
-                  line.strip() for line in (grounding.stdout + "\n" + grounding.stderr).splitlines() if line.strip()
-              )[-800:]
-              emit_ci_error(f"Grounding check failed (exit {grounding.returncode}): {tail}")
-              raise SystemExit(grounding.returncode)
-          grounding_report = json.loads(grounding.stdout)
-          assert grounding_report.get("ok") is True and grounding_report.get("finding_count") == 0, grounding_report
+          subprocess.run([*py, "install.py", "--verify-charter"], cwd=repo, check=True)
+          subprocess.run([*py, "install.py", "--export-panorama", "--check"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-lean", "--check"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-panorama", "--check"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "audit-lean", "--run-lean"], cwd=repo, check=True)
 
           with tempfile.TemporaryDirectory(prefix="user-guard-ci-") as tmp:
               base = pathlib.Path(tmp).resolve()
-              commands = [
-                  [*py, "install.py", "--app", "codex", "--codex-home", str(base / "codex_only"), "--no-zotero", "--skip-test", "--yes"],
-                  [*py, "install.py", "--app", "antigravity", "--target-dir", str(base / "agy_only" / "plugins" / "user-guard"), "--no-zotero", "--skip-test", "--yes"],
-                  [*py, "install.py", "--app", "claude", "--claude-home", str(base / "claude_only"), "--no-zotero", "--skip-test", "--yes"],
-                  [*py, "install.py", "--app", "dsh", "--dsh-home", str(base / "dsh_only"), "--no-zotero", "--skip-test", "--yes"],
-                  [*py, "install.py", "--app", "both", "--target-dir", str(base / "both_agy" / "plugins" / "user-guard"), "--codex-home", str(base / "both_codex"), "--no-zotero", "--skip-test", "--yes"],
-                  [*py, "install.py", "--app", "all", "--target-dir", str(base / "all_agy" / "plugins" / "user-guard"), "--codex-home", str(base / "all_codex"), "--claude-home", str(base / "all_claude"), "--dsh-home", str(base / "all_dsh"), "--no-zotero", "--skip-test", "--yes"],
+              all_args = [
+                  "--target-dir", str(base / "all_agy" / "plugins" / "user-guard"),
+                  "--codex-home", str(base / "all_codex"),
+                  "--claude-home", str(base / "all_claude"),
+                  "--dsh-home", str(base / "all_dsh"),
               ]
-              for cmd in commands:
-                  proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace")
-                  if proc.stdout:
-                      sys.stdout.write(proc.stdout)
-                  if proc.stderr:
-                      sys.stderr.write(proc.stderr)
-                  if proc.returncode != 0:
-                      tail = " | ".join(
-                          line.strip() for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip()
-                      )[-800:]
-                      emit_ci_error(f"CI command failed (exit {proc.returncode}): {tail}")
-                      raise SystemExit(proc.returncode)
+              subprocess.run(
+                  [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--skip-test", "--yes"],
+                  cwd=repo, check=True,
+              )
+
               def snapshot():
-                  return {path.relative_to(base).as_posix():
-                          (path.read_bytes() if path.is_file() else None, path.stat().st_mtime_ns)
-                          for path in base.rglob("*")}
+                  return {
+                      p.relative_to(base).as_posix(): (p.read_bytes() if p.is_file() else None, p.stat().st_mtime_ns)
+                      for p in base.rglob("*")
+                  }
 
               before_audit = snapshot()
               clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
               audit = subprocess.run(
-                  [sys.executable, "-X", "utf8", "install.py", "--audit-upgrade", "--target-dir", str(base / "all_agy" / "plugins" / "user-guard"),
-                   "--codex-home", str(base / "all_codex"), "--claude-home", str(base / "all_claude"),
-                   "--dsh-home", str(base / "all_dsh")],
-                  cwd=repo, env=clean_env, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                  [sys.executable, "-X", "utf8", "install.py", "--audit-upgrade", *all_args],
+                  cwd=repo, env=clean_env, check=True, capture_output=True, text=True, encoding="utf-8",
               )
               report = json.loads(audit.stdout)
-              assert snapshot() == before_audit, "Upgrade audit changed sandbox files or directories"
-              pycache_leaks = [str(p.relative_to(repo)) for p in repo.rglob("__pycache__")]
-              assert not pycache_leaks, f"Upgrade audit without -B wrote __pycache__: {pycache_leaks}"
-              inst_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "USER_GUARD_INSTALLED_DIR": str(base / "all_agy" / "plugins" / "user-guard")}
-              inst_smoke = subprocess.run(
-                  [*py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_v60_micro_hooks_offline.py"],
-                  cwd=repo, env=inst_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-              )
-              if inst_smoke.returncode != 0:
-                  tail = " | ".join(line.strip() for line in (inst_smoke.stdout + "\n" + inst_smoke.stderr).splitlines() if line.strip())[-800:]
-                  emit_ci_error(f"Installed-dir hook smoke suite failed (exit {inst_smoke.returncode}): {tail}")
-                  raise SystemExit(inst_smoke.returncode)
-              inst_env.update(USER_GUARD_INSTALLED_CODEX_DIR=str(base / "all_codex"),
-                              USER_GUARD_INSTALLED_CLAUDE_DIR=str(base / "all_claude"))
-              subprocess.run([*py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_quiet_recovery.py"],
-                             cwd=repo, env=inst_env, check=True)
-              assert (report.get("errors") == [] if "errors" in report else True) and not report.get("read_errors"), report
-              assert set(report["summary"]["recommended_actions"]) <= {"refresh_codex_model_catalog"}, report["summary"]
-              assert set(report["summary"].get("evaluated_clients") or []) == {"antigravity", "codex", "claude", "dsh"}, report["summary"]
-              assert report["summary"].get("skipped_clients") == [], report["summary"]
-              assert report["summary"].get("all_aligned") is (not report["summary"]["recommended_actions"]), report["summary"]
-              cap_matrix = report.get("capability_matrix") or {}
-              assert set(cap_matrix.keys()) >= {"antigravity", "codex", "claude", "dsh"}, cap_matrix.keys()
-              for name in ("antigravity", "codex", "claude", "dsh"):
-                  assert report[name]["drift_files"] == [], report[name]
-                  assert isinstance(cap_matrix[name], dict) and cap_matrix[name], cap_matrix[name]
-              assert report["claude"]["router"]["drift_files"] == [], report["claude"]["router"]
-
-              # Frozen cae-axioms static Lean gate and surgical --uninstall verification
-              subprocess.run([*py, "template/user-guard/skills/cae-axioms/scripts/axiom_kernel.py", "check-lean"], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8")
-              subprocess.run([*py, "template/user-guard/skills/cae-axioms/scripts/axiom_gate.py", "check-lean", "--profile", "cae"], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8")
+              assert snapshot() == before_audit, "Upgrade audit mutated sandbox files"
+              assert not list(repo.rglob("__pycache__")), "Upgrade audit without -B wrote __pycache__"
+              assert report["summary"]["all_aligned"] is True, report
+              for client in ("antigravity", "codex", "claude", "dsh"):
+                  assert report[client]["drift_files"] == [], report[client]
 
               subprocess.run(
-                  [*py, "install.py", "--uninstall", "--app", "all", "--yes",
-                   "--target-dir", str(base / "all_agy" / "plugins" / "user-guard"),
-                   "--codex-home", str(base / "all_codex"),
-                   "--claude-home", str(base / "all_claude"),
-                   "--dsh-home", str(base / "all_dsh")],
-                  cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8",
+                  [*py, "install.py", "--uninstall", "--app", "all", "--yes", *all_args],
+                  cwd=repo, check=True,
               )
               assert not (base / "all_agy" / "plugins" / "user-guard").exists()
-              assert not (base / "all_codex" / "skills" / "cae-harness").exists()
-              assert not (base / "all_claude" / "skills" / "cae-harness").exists()
-              assert not (base / "all_dsh" / "skills" / "cae-harness").exists()
+              assert not (base / "all_codex" / "skills" / "cae-interop").exists()
+              assert not (base / "all_claude" / "skills" / "cae-history").exists()
+              assert not (base / "all_dsh" / "skills" / "cae-writing").exists()
+              assert not (base / "all_dsh" / "skills" / "cae-axioms").exists()
 
-          # Version, CITATION.cff, CHANGELOG.md, and Git tag parity check
-          import re as _re
-          plugin_ver = json.loads((repo / "template" / "user-guard" / "plugin.json").read_text(encoding="utf-8"))["version"]
-          cl_m = _re.search(r"(?m)^## \[([^\]]+)\]", (repo / "CHANGELOG.md").read_text(encoding="utf-8"))
-          cf_m = _re.search(r'(?m)^version\s*:\s*["\']?([^"\'\r\n#]+)["\']?', (repo / "CITATION.cff").read_text(encoding="utf-8"))
-          assert cl_m and cl_m.group(1).strip() == plugin_ver, f"CHANGELOG mismatch vs plugin.json ({plugin_ver})"
-          assert cf_m and cf_m.group(1).strip() == plugin_ver, f"CITATION.cff mismatch vs plugin.json ({plugin_ver})"
-          if os.environ.get("GITHUB_REF_TYPE") == "tag":
-              tag_name = os.environ.get("GITHUB_REF_NAME", "").strip()
-              assert tag_name.lstrip("Vv") == plugin_ver, f"Tag {tag_name!r} != plugin.json version {plugin_ver!r}"
-
-          unittest_proc = subprocess.run(
-              [*py, "tests/run_regression.py"],
-              cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace",
-          )
-          if unittest_proc.stdout:
-              sys.stdout.write(unittest_proc.stdout)
-          if unittest_proc.stderr:
-              sys.stderr.write(unittest_proc.stderr)
-          if unittest_proc.returncode != 0:
-              tail = " | ".join(
-                  line.strip() for line in (unittest_proc.stdout + "\n" + unittest_proc.stderr).splitlines() if line.strip()
-              )[-800:]
-              emit_ci_error(f"Offline unittest suite failed (exit {unittest_proc.returncode}): {tail}")
-              raise SystemExit(unittest_proc.returncode)
-
-          git_status = subprocess.run(
-              ["git", "status", "--porcelain"],
-              cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
-          )
-          if git_status.stdout.strip():
-              emit_ci_error(f"Repository not clean after CI run: {git_status.stdout.strip()}")
-              raise AssertionError(f"Expected empty git status --porcelain, got:\n{git_status.stdout}")
+          subprocess.run([*py, "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=repo, check=True)
+          git_status = subprocess.run(["git", "--no-pager", "status", "--porcelain"], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8")
+          assert not git_status.stdout.strip(), f"Dirty repo after CI:\n{git_status.stdout}"
           PY

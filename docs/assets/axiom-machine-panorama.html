@@ -1,0 +1,1054 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>受控术语公理机器全貌与双层活档案治理视图</title>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --surface-alt: #f0f4f9;
+    --border: #d7e0eb;
+    --border-strong: #b9c7da;
+    --text: #16202a;
+    --muted: #526171;
+    --primary: #1d4ed8;
+    --primary-soft: #e8f0fe;
+    --ok: #15803d;
+    --ok-soft: #e7f6ec;
+    --warn: #b45309;
+    --warn-soft: #fef3e2;
+    --danger: #b91c1c;
+    --danger-soft: #fdeaea;
+    --accent: #6d28d9;
+    --accent-soft: #f1ebfe;
+    --code-bg: #eef2f7;
+    --code-fg: #1e293b;
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0e141b;
+      --surface: #151d27;
+      --surface-alt: #1b2532;
+      --border: #2a3748;
+      --border-strong: #3b4d63;
+      --text: #e7edf4;
+      --muted: #9aa9bc;
+      --primary: #60a5fa;
+      --primary-soft: rgba(96, 165, 250, 0.14);
+      --ok: #4ade80;
+      --ok-soft: rgba(74, 222, 128, 0.14);
+      --warn: #fbbf24;
+      --warn-soft: rgba(251, 191, 36, 0.15);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.15);
+      --accent: #c084fc;
+      --accent-soft: rgba(192, 132, 252, 0.15);
+      --code-bg: #1e2938;
+      --code-fg: #dbe6f3;
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0e141b;
+    --surface: #151d27;
+    --surface-alt: #1b2532;
+    --border: #2a3748;
+    --border-strong: #3b4d63;
+    --text: #e7edf4;
+    --muted: #9aa9bc;
+    --primary: #60a5fa;
+    --primary-soft: rgba(96, 165, 250, 0.14);
+    --ok: #4ade80;
+    --ok-soft: rgba(74, 222, 128, 0.14);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.15);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.15);
+    --accent: #c084fc;
+    --accent-soft: rgba(192, 132, 252, 0.15);
+    --code-bg: #1e2938;
+    --code-fg: #dbe6f3;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    line-height: 1.55;
+    font-size: 14px;
+  }
+  code, pre, .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  code {
+    background: var(--code-bg);
+    color: var(--code-fg);
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    word-break: break-word;
+  }
+  pre {
+    margin: 0;
+    background: var(--code-bg);
+    color: var(--code-fg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .wrap {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 18px 20px 36px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+  }
+  .subcard {
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .stack > * + * { margin-top: 16px; }
+  .stack-sm > * + * { margin-top: 10px; }
+  .head-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+    color: var(--text);
+  }
+  .pill-primary { background: var(--primary-soft); color: var(--primary); border-color: transparent; }
+  .pill-ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .pill-warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .pill-danger { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+  .pill-accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.01em; }
+  h2 { margin: 0; font-size: 16px; }
+  h3 { margin: 0; font-size: 14px; }
+  p { margin: 0; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .theme-btn {
+    cursor: pointer;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-alt);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .theme-btn:hover { border-color: var(--primary); color: var(--primary); }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .kpi {
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 2px 0; }
+  .kpi-sub { font-size: 12px; color: var(--muted); }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .tab-btn {
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+  }
+  .tab-btn:hover { border-color: var(--primary); }
+  .tab-btn.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .split-2 { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+  .row-between { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .filters input, .filters select {
+    background: var(--surface-alt);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 13px;
+  }
+  .filters input { flex: 1 1 220px; min-width: 180px; }
+  .list-scroll {
+    max-height: 640px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-right: 4px;
+  }
+  .item-btn {
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    color: var(--text);
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+  .item-btn:hover { border-color: var(--primary); }
+  .item-btn.selected {
+    border-color: var(--primary);
+    background: var(--primary-soft);
+  }
+  .link-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--primary);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .link-chip:hover { border-color: var(--primary); background: var(--primary-soft); }
+  .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .kv-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .kv-table th, .kv-table td {
+    text-align: left;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  .kv-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  .detail-sticky { position: sticky; top: 14px; }
+  .highlight-card {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+  .empty { padding: 18px; text-align: center; color: var(--muted); }
+  @media (max-width: 1080px) {
+    .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .split-2 { grid-template-columns: 1fr; }
+    .detail-sticky { position: static; }
+  }
+  @media (max-width: 680px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap stack">
+  <header class="card">
+    <div class="head-top">
+      <div>
+        <div class="pills">
+          <span class="pill pill-primary">cae-axioms · 单源离线全貌</span>
+          <span class="pill pill-ok">公共基线单源同步</span>
+          <span class="pill pill-ok">Lean 4.36.0 纯 Init 内核重放</span>
+          <span class="pill">L1.Int 被依赖数 = 0</span>
+        </div>
+        <h1>受控术语公理机器与双层活档案治理全貌</h1>
+        <p class="muted">
+          本页面由 <code>cae_axioms.py export-panorama</code> 依据词表、Lean 4.36.0 公开声明与分层案例库单源确定性导出，零外部网络资源引用。
+          定位为前提显式化、上下位防污染与反例边界核验库，用于拦截概念偷换、条件遗漏与跨层倒灌。
+        </p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <a class="theme-btn" href="runtime-architecture-panorama.html" style="text-decoration:none;">← 运行域与全仓架构全貌</a>
+        <button type="button" class="theme-btn" id="themeToggle">切换浅色或深色主题</button>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">受控概念词表</div>
+        <div class="kpi-val">42</div>
+        <div class="kpi-sub">38 现役 · 4 禁用项</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Lean 4.36.0 公开定理</div>
+        <div class="kpi-val">64</div>
+        <div class="kpi-sub">核心 47 · 导出 17</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">多态结构体与非空见证</div>
+        <div class="kpi-val">16</div>
+        <div class="kpi-sub">核心 11 · 假设 5</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">分层正反案例库</div>
+        <div class="kpi-val">29</div>
+        <div class="kpi-sub">正例 10 · 反例 9 · 谬误 10</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">五级词类与封闭切分</div>
+        <div class="kpi-val">5 级</div>
+        <div class="kpi-sub">27 条派生定义全封闭</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">载体污染与自定义公理</div>
+        <div class="kpi-val" style="color: var(--ok);">0 / 0</div>
+        <div class="kpi-sub">零隐式参数 · 仅标准经典公理</div>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" id="tabBar">
+    <button type="button" class="tab-btn active" data-tab="arch">一、五层架构与确定性边界</button>
+    <button type="button" class="tab-btn" data-tab="concepts">二、受控词表与依赖闭包（42）</button>
+    <button type="button" class="tab-btn" data-tab="lean">三、Lean 4.36.0 定理与结构（64）</button>
+    <button type="button" class="tab-btn" data-tab="cases">四、分层正反案例库（29）</button>
+    <button type="button" class="tab-btn" data-tab="archive">五、双层活档案点名重整</button>
+  </nav>
+
+  <section id="panel-arch" class="panel active stack"></section>
+  <section id="panel-concepts" class="panel stack"></section>
+  <section id="panel-lean" class="panel stack"></section>
+  <section id="panel-cases" class="panel stack"></section>
+  <section id="panel-archive" class="panel stack"></section>
+</div>
+
+<script id="axiom-panorama-data" type="application/json">{"cases": [{"case_id": "CAE-L0-0001", "claim": "在特定局部坐标选图、特定离散表示或求根子步骤失败后，未经等价性证明便断言上位逼近或建模母理论本身不成立。", "concept_cids": ["h_90bac4c0df18", "h_63eb6a8876a7"], "depends_on_cases": [], "kind": "fallacy", "layer": "L0", "lean_theorems": ["CaeAxioms.Core.subordinate_conjunction_refutation_scope", "CaeAxioms.Core.subordinate_realization_failure_preserves_upper", "CaeAxioms.Core.subordinate_failure_not_refutes_upper_witness"], "missing_premises": ["下位具体表示约束与上位母理论之间的双向等价证明", "对全部其他合法表示与求根路径均不可行的全称否定证据"], "provenance": "公理机器上下位逻辑边界基准：区分局部表示失败与上位母理论反驳", "repair": "仅将失败归因为“上位母理论与下位附加表示约束”的合取失效，保留上位理论的可满足性并排查替代表示或求解路径，严禁将下位特设限制倒灌写入上位定义。", "source": "baseline", "title": "将下位局部选图或求根步骤失败误判为上位母理论不可能界"}, {"case_id": "CAE-L0-0002", "claim": "在前提集合既未蕴涵某自由变元取正值亦未蕴涵其否定的语义待定状态下，直接按常见经验惯例将其闭合为默认已知前提。", "concept_cids": ["h_a14bf031dcb3", "h_63eb6a8876a7"], "depends_on_cases": [], "kind": "fallacy", "layer": "L0", "lean_theorems": ["CaeAxioms.Core.semantic_trichotomy_disjoint", "CaeAxioms.Core.open_variable_undetermined_witness"], "missing_premises": ["对开放自由变元的显式补充假设声明或上游全称约束证明"], "provenance": "L0 语义三分规范：防止默认经验假设悄然替代显式前提声明", "repair": "维持开放变元的语义待定标记并在待定项清单中显式列出，须经研究者确认选配具体特例后方可作为显式建模假设引入。", "source": "baseline", "title": "对题设未指定的开放变元擅自按高频经验特例二值填死"}, {"case_id": "CAE-L0-0003", "claim": "仅在非空受限子集上验证了某性质对所有元素成立，便无条件断言该全称命题在严格包含该子集的更大论域上同样成立。", "concept_cids": ["h_791b66a85564", "h_2f5a7805af21", "h_b427c1732520"], "depends_on_cases": [], "kind": "counterexample", "layer": "L0", "lean_theorems": ["CaeAxioms.Core.forall_domain_antitone", "CaeAxioms.Core.forall_domain_overreach_counterexample"], "missing_premises": ["从超域到子域的反向包含证明或覆盖补集元素的独立验证与一致界估计"], "provenance": "L0 全称量词论域单调性审查：阻止子域结果无条件外推", "repair": "按全称量词论域反变性，仅允许将超域全称结论向子域收缩使用；向超域扩展时必须显式限定作用域或补充补集证明。", "source": "baseline", "title": "将受限非空子域上验证的全称性质无条件外推至更大超域"}, {"case_id": "CAE-L0-0004", "claim": "形式上证明了某条件集合中任意元素均满足目标性质，却未检验该条件集合本身非空，便断言满足目标性质的解必然存在。", "concept_cids": ["h_791b66a85564", "h_58eb1e83aad5", "h_2f5a7805af21"], "depends_on_cases": [], "kind": "counterexample", "layer": "L0", "lean_theorems": ["CaeAxioms.Core.empty_domain_forall_not_entails_exists"], "missing_premises": ["条件定义域的非空见证或可满足性存在证明"], "provenance": "L0 空前提防退化基准：要求结构与条件域附带非空可满足性见证", "repair": "在由全称蕴涵过渡到存在性或物理可实现性结论前，必须独立给出前提集合的非空实例见证，避免空前提退化推论。", "source": "baseline", "title": "空定义域上的全称成立不能推出存在满足性质的非空实例"}, {"case_id": "CAE-L1-0001", "claim": "若状态迭代在有序值域上满足目标泛函单步不增，则直接结论仅表明新状态维持在初值对应的子水平集内。", "concept_cids": ["h_861fd4ca6f23", "h_66c1787f3acf", "h_1d8a3785f913"], "depends_on_cases": [], "kind": "positive", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.sublevel_step_intro"], "missing_premises": [], "provenance": "数值格式稳定分析公理梳理：区分泛函单步子水平集保持与离散误差收敛", "repair": "", "source": "baseline", "title": "泛函单步不增仅推出子水平集保持"}, {"case_id": "CAE-L1-0002", "claim": "仅凭目标泛函在一步迭代中严格下降，便断言离散解误差已小于给定容差。", "concept_cids": ["h_1d8a3785f913", "h_1ae4372631f4", "h_e64b8f21fa08"], "depends_on_cases": ["CAE-L1-0001"], "kind": "counterexample", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.unbridged_decrease_not_error_bound"], "missing_premises": ["目标泛函与误差度量之间的显式单调强制转换或等价不等式", "共同定义域与参考解存在性前提", "离散算子逆有界性与可计算的局部截断残差界"], "provenance": "数值优化与迭代求解常见误推反例：泛函下降不等于误差收敛", "repair": "若仅验证泛函单步不增，只陈述新状态仍属于初值子水平集（若需有界性须另行声明强制性或子水平集有界前提）；如需断言离散解误差上界，必须补齐显式单调强制转换界，或同时补齐逆有界性与残差界前提。", "source": "baseline", "title": "泛函单步严格下降不能推出离散解误差受控"}, {"case_id": "CAE-L1-0003", "claim": "在给定度量与有序值域下，若离散算子逆映射满足零点保零的单调增益控制且局部截断残差满足指定上界 b，则离散解误差受该单调增益作用在 b 上的值控制。", "concept_cids": ["h_1ae4372631f4", "h_c1daf44910be", "h_aff6e1e89d3f", "h_e64b8f21fa08"], "depends_on_cases": [], "kind": "positive", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.discrete_error_upper_bound"], "missing_premises": [], "provenance": "偏微分方程数值离散经典误差分析（纯数学定理，不含物理建模假设）", "repair": "", "source": "baseline", "title": "离散算子逆有界性与残差界共同推出误差上界"}, {"case_id": "CAE-L1-0004", "claim": "非线性或退化离散方程在某状态处残差等于零元，即断言该数值解唯一且等同于参考解。", "concept_cids": ["h_e7160d0f5851", "h_d9900eed1ea9", "h_986b6090b2a3"], "depends_on_cases": [], "kind": "counterexample", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.zero_residual_nonunique_counterexample"], "missing_premises": ["离散残差映射在所考察状态集上的单射性或局部可逆性条件"], "provenance": "非线性求解器多解分支核查案例", "repair": "陈述残差满足收敛容差时，须显式说明算子单射性或给出选解分支的附加判据，避免以残差为零替代解唯一性。", "source": "baseline", "title": "残差为零在无单射条件下不能推出解唯一"}, {"case_id": "CAE-L1-0005", "claim": "对每个固定样本或空间点都存在使偏差小于容差的步数，遂断言存在统一阈值使全域同时满足容差。", "concept_cids": ["h_791b66a85564", "h_2f5a7805af21", "h_75bde5661c94"], "depends_on_cases": [], "kind": "counterexample", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.pointwise_not_uniform_quantifier_order"], "missing_premises": ["关于空间或参数变量一致成立的步数上界估计（交换全称与存在量词所需的紧性或一致有界条件）"], "provenance": "实分析与网格加密收敛阶审查中的无穷域量词交换反例", "repair": "明确区分逐点收敛与一致收敛的量词次序，涉及全域误差界时须给出与点位无关的统一阈值证明。", "source": "baseline", "title": "无穷域上逐点收敛不能推出一致收敛"}, {"case_id": "CAE-L1-0006", "claim": "在任意可交换可消去加法群中，单对反号耦合项与任意有限列表上的成对反对称接触交换总和均精确抵消为零元，该纯代数恒等式不依赖具体整数载体或物理建模假设。", "concept_cids": ["h_8bf6bdf1480d", "h_986b6090b2a3", "h_90cc97f4a554"], "depends_on_cases": [], "kind": "positive", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.antisymmetric_pair_sum_cancels", "CaeAxioms.Core.antisym_contact_exchange_cancels"], "missing_premises": [], "provenance": "将多态纯代数求和抵消从连续介质守恒律表述中分离并归入 L1", "repair": "", "source": "baseline", "title": "可交换加法群中反对称对偶项与成对接触交换求和精确抵消"}, {"case_id": "CAE-L1-0007", "claim": "在线性空间内，若投影映射满足线性可加性、齐次性与幂等性，则对原状态或投影像叠加投影零空间扰动分量后，再次投影仍精确保持原像不变。", "concept_cids": ["h_e7160d0f5851", "h_d9900eed1ea9", "h_68491667da91"], "depends_on_cases": [], "kind": "positive", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.idempotent_proj_preserves_component", "CaeAxioms.Core.idempotent_proj_fixes_image_with_kernel_perturbation"], "missing_premises": [], "provenance": "投影法与线性子空间分解的纯线性代数性质归档（仅限线性空间）", "repair": "", "source": "baseline", "title": "线性空间中幂等线性投影保持零空间分量扰动下的像不变"}, {"case_id": "CAE-L1-0008", "claim": "当目标泛函在共同定义域内单步不增，且误差泛函在该定义域上受目标泛函经由显式单调强制转换映射 g 控制时，新状态的误差严格受初值泛函对应的转换上界 g(Phi(u0)) 控制。", "concept_cids": ["h_861fd4ca6f23", "h_1d8a3785f913", "h_417176ddb439"], "depends_on_cases": ["CAE-L1-0001"], "kind": "positive", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.coercive_sublevel_to_error_bound"], "missing_premises": [], "provenance": "与 CAE-L1-0002 构成正反配对：明示由泛函下降导出误差界的充分转换条件", "repair": "", "source": "baseline", "title": "泛函子水平集保持配合显式单调强制转换界推出误差受控"}, {"case_id": "CAE-L1-0009", "claim": "将在平坦线性空间成立的线性组合或幂等线性投影性质直接套用于弯曲非线性约束流形，误以为流形上两点的弦中点或局部切向一步外推仍自动停留在流形上。", "concept_cids": ["h_e7160d0f5851", "h_66c1787f3acf", "h_68491667da91"], "depends_on_cases": ["CAE-L1-0007"], "kind": "counterexample", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.curved_parabola_chord_off_manifold_counterexample"], "missing_premises": ["约束流形的平坦线性结构证明，或每步更新后显式施加的流形回缩与非线性投影校正步骤"], "provenance": "弯曲流形数值积分与约束保持反例（整式无除法抛物线弦中点见证）", "repair": "将线性投影结论严格限定于平坦线性子空间；涉及弯曲约束流形时必须补充非线性回缩算子与曲率余项误差估计。", "source": "baseline", "title": "弯曲约束流形上两点的弦中点与平坦切向线性组合脱离流形"}, {"case_id": "CAE-L1-0010", "claim": "在每个固定网格尺度上均验证了单调保零逆有界控制且局部截断残差随网格加密趋于零，未检验稳定性增益关于网格加密族的一致有界性，便直接断言离散解误差随网格加密趋于零。", "concept_cids": ["h_c1daf44910be", "h_aff6e1e89d3f", "h_e64b8f21fa08"], "depends_on_cases": ["CAE-L1-0003", "CAE-L1-0005"], "kind": "counterexample", "layer": "L1", "lean_theorems": ["CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence"], "missing_premises": ["关于整个加密网格族一致成立且在零点连续趋零的统一增益上界（网格族一致稳定性）"], "provenance": "PDE 离散收敛性一致稳定边界反例（无除法整式无穷网格族构造性见证）", "repair": "区分固定单网格上的误差上界与跨网格族的渐近收敛性；由残差随加密趋零推导误差收敛前，必须证明逆有界增益映射对所考察网格加密族一致受控且在零点连续趋零。", "source": "baseline", "title": "逐网格成立逆有界误差控制但增益随加密发散时不能推出网格族误差收敛"}, {"case_id": "CAE-L2H-0001", "claim": "在有序值域上显式采用正体积有限控制区域假设的前提下，控制体体积严格不等于零元，可作为体积平均或分块记账的合法定义域。", "concept_cids": ["h_37723fc49670", "h_55e1e5034c0b"], "depends_on_cases": [], "kind": "positive", "layer": "L2H", "lean_theorems": ["CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero"], "missing_premises": [], "provenance": "连续介质有限控制体建模假设显式登记", "repair": "", "source": "baseline", "title": "正体积控制区域假设推出区域体积非零"}, {"case_id": "CAE-L2H-0002", "claim": "在显式选用正质量与任意维速度加法群上的伽利略平移假设的前提下，两状态经同一常速度平移后其相对速度差严格不变。", "concept_cids": ["h_66c1787f3acf", "h_db9ddb911819"], "depends_on_cases": [], "kind": "positive", "layer": "L2H", "lean_theorems": ["CaeAxioms.Core.galilean_boost_rel_velocity_invariant"], "missing_premises": [], "provenance": "时空对称群降格为显式可选建模假设的基准记录", "repair": "", "source": "baseline", "title": "正质量伽利略平移假设下相对速度差保持不变"}, {"case_id": "CAE-L2H-0003", "claim": "在显式声明有限区域广延量可加假设与正质量伽利略变换不变性假设，并结合 L1 反对称对偶项求和抵消恒等式后，相邻控制体公共界面的反对称数值通量在合并求和时精确抵消，但界面交换通量、内部源项与应力热流本构仍保持待定。", "concept_cids": ["h_90cc97f4a554", "h_55e1e5034c0b", "h_db9ddb911819", "h_e9dd8b9f8d95"], "depends_on_cases": ["CAE-L1-0006", "CAE-L2H-0001", "CAE-L2H-0002"], "kind": "positive", "layer": "L2H", "lean_theorems": ["CaeAxioms.Core.adjacent_control_volume_flux_cancels"], "missing_premises": [], "provenance": "有限体积法分块收支抵消与依赖假设传递核对基准", "repair": "", "source": "baseline", "title": "合并相邻控制体时内界面反对称通量精确抵消"}, {"case_id": "CAE-L2H-0004", "claim": "因有限体积离散求和中的通量项在代数上两两抵消，便宣称连续介质守恒律及其通量与本构闭合是不依赖人为建模假设的纯数学真理。", "concept_cids": ["h_90cc97f4a554", "h_55e1e5034c0b", "h_e9dd8b9f8d95"], "depends_on_cases": ["CAE-L0-0002", "CAE-L1-0006", "CAE-L2H-0003"], "kind": "fallacy", "layer": "L2H", "lean_theorems": ["CaeAxioms.Core.antisymmetric_pair_sum_cancels", "CaeAxioms.Core.open_variable_undetermined_witness"], "missing_premises": ["有限区域广延量可加假设（L2H）", "正质量伽利略变换不变性假设（L2H）", "具体界面通量、源项与本构关系闭合声明"], "provenance": "公理机器演进史高频纠偏：禁止用纯代数恒等式掩盖物理建模假设", "repair": "严格区分 L1 纯代数反对称项抵消恒等式与 L2H 有限控制体建模假设，在文稿与核对文件中明示所选假设及尚未闭合的通量与本构待定项。", "source": "baseline", "title": "将相邻控制体通量抵消误述为无物理假设纯数学定理"}, {"case_id": "CAE-L2H-0005", "claim": "在非平衡连续介质建模中，绕开缺乏态函数存在唯一性证明的含混表述，直接在可容许观测状态集上显式假设状态方程关系的唯一确定性与黏性、导热系数的非负符号，并明示具体函数形式待定。", "concept_cids": ["h_37723fc49670", "h_66c1787f3acf", "h_20040cd35d57"], "depends_on_cases": [], "kind": "positive", "layer": "L2H", "lean_theorems": ["CaeAxioms.Core.measurable_eos_determines_closure"], "missing_premises": [], "provenance": "连续介质闭合建模正面基准：以可测状态方程与输运符号替代含混熵表述", "repair": "", "source": "baseline", "title": "直接面向可测状态变量声明状态方程适定性与输运系数非负假设"}, {"case_id": "CAE-L2H-0006", "claim": "在显式采用相变界面法向动量平衡假设且存在非零跨相质量通量与两相密度不等时，忽略无分母动量跳跃项而沿用无相变两相流经验直接假设法向压力跨界面连续。", "concept_cids": ["h_55e1e5034c0b", "h_28652b0b011a", "h_a1a8a844d547"], "depends_on_cases": ["CAE-L2H-0001", "CAE-L2H-0002"], "kind": "counterexample", "layer": "L2H", "lean_theorems": ["CaeAxioms.Core.phase_change_blocks_zero_pressure_jump", "CaeAxioms.Core.phase_change_jump_assumptions_nonzero", "CaeAxioms.Core.phase_change_pressure_jump_nonzero_witness", "CaeAxioms.Core.phase_change_pressure_jump_squared_flux_witness"], "missing_premises": ["跨相质量通量为零或两相密度相等的显式退化条件", "界面毛细应力或黏性应力恰好抵消质量迁移反冲动量的独立界面本构平衡证明"], "provenance": "多相相变界面跳跃条件反例：显式动量平衡、非零质量通量与密度差排除零压力跳跃", "repair": "涉及蒸发、冷凝或相变质量迁移时必须显式声明相变界面法向动量平衡假设与界面应力本构，保留无分母法向动量跳跃项，禁止未经核对默认法向压力连续。", "source": "baseline", "title": "存在相变质量迁移与相密度不等时误设跨界面法向压力连续"}, {"case_id": "CAE-L2E-0001", "claim": "两个目标性质相反的真实状态经降维或压缩特征映射落到同一像点时，任何仅依赖该像空间特征的判定规则都必然与真实目标性质存在偏差。", "concept_cids": ["h_e7160d0f5851", "h_699f612e1542"], "depends_on_cases": [], "kind": "counterexample", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.many_to_one_indistinguishable"], "missing_premises": ["观测或特征映射在目标性质判定所需的等价类上的单射性（或互补观测通道）"], "provenance": "L2E 观测中介不可区分性基准案例", "repair": "在诊断与表征分析中显式核查特征映射是否将异类状态压入同像；存在同像冲突时必须补充可区分观测通道，而非调整像空间阈值。", "source": "baseline", "title": "多对一观测映射下同像样本的目标性质不可区分"}, {"case_id": "CAE-L2E-0002", "claim": "利用压缩后的低维观测指标在同一标定样本集上调参至高度吻合，即断言物理模型已完成独立实验确认且对未测工况具备外推可靠性。", "concept_cids": ["h_b427c1732520", "h_699f612e1542", "h_0162a4b5d440"], "depends_on_cases": ["CAE-L0-0003", "CAE-L2E-0001"], "kind": "fallacy", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.forall_domain_overreach_counterexample", "CaeAxioms.Core.many_to_one_indistinguishable"], "missing_premises": ["与标定集严格不相交的独立确认数据集", "对压缩特征通道同像冲突的排除证据"], "provenance": "CAE 代码验证与独立实验确认边界审查案例", "repair": "将代码校核、参数标定与独立实验确认严格分栏汇报，禁止用标定集拟合残差替代独立确认结论。", "source": "baseline", "title": "以同一批标定样本上的降维特征拟合度替代独立确认"}, {"case_id": "CAE-L2E-0003", "claim": "在对比传统求解器与降阶或代理模型时，仅引用在线推理耗时下降，同时忽略离线样本生成、训练调参及失效复算开销，并把训练损失下降等同于物理误差受控。", "concept_cids": ["h_1d8a3785f913", "h_1ae4372631f4", "h_f7aeace8c355"], "depends_on_cases": ["CAE-L1-0002"], "kind": "fallacy", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.online_only_speedup_not_full_lifecycle_advantage", "CaeAxioms.Core.unbridged_decrease_not_error_bound"], "missing_premises": ["包含高保真样本采样、训练、超参搜索与失败复算在内的全周期计算成本核算", "相同误差容限与任务核算范围下与参考解误差度量挂钩的独立误差界"], "provenance": "L2E 降阶与代理模型总成本四项核对历史案例", "repair": "按同一任务核算范围与精度标准汇总离线准备、结构探测与在线求解的全部非负计算开销，并独立核验参考解误差界，避免以训练损失下降代替求解精度。", "source": "baseline", "title": "仅凭代理模型单步推理加速宣称全周期计算成本更低"}, {"case_id": "CAE-L2E-0004", "claim": "求解器或代理模型在若干抽样工况子集上通过误差核查，便无条件宣称在包含未测区域的连续参数超域内任意工况均满足同一精度上界。", "concept_cids": ["h_791b66a85564", "h_b427c1732520"], "depends_on_cases": ["CAE-L0-0003", "CAE-L1-0005"], "kind": "fallacy", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.forall_domain_antitone", "CaeAxioms.Core.forall_domain_overreach_counterexample"], "missing_premises": ["覆盖连续参数区间的统一误差估计或明确标注仅在已测离散点集有效"], "provenance": "工程算例评审防过度外推案例（对应 L0 论域反变性与外推反例）", "repair": "将结论严格限定在已检验工况子域及其有效插值前提内，不得将受限抽样结果无条件外推为全域一致保证。", "source": "baseline", "title": "由若干离散工况逐点测试通过外推为全域工况一致可靠"}, {"case_id": "CAE-L2E-0005", "claim": "复杂非线性流场或结构屈曲算例迭代残差降至容差以下，即断言已获得唯一真实物理分支而无需独立初值或路径检验。", "concept_cids": ["h_e7160d0f5851", "h_d9900eed1ea9", "h_986b6090b2a3", "h_699f612e1542"], "depends_on_cases": ["CAE-L1-0004"], "kind": "fallacy", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.zero_residual_nonunique_counterexample"], "missing_premises": ["解分支唯一性证明或不同初值、网格与载荷路径下的多分支对比检验"], "provenance": "非线性多解算例验收防误判案例（对应 L1 残差为零非唯一反例）", "repair": "汇报非线性求解收敛时明确标注所采用初值与载荷路径，并在存在分岔可能时补充多分支灵敏度检验。", "source": "baseline", "title": "以非线性迭代残差降到容差替代多解分支物理辨识"}, {"case_id": "CAE-L2E-0006", "claim": "让多个审读代理仅基于同一份有损压缩摘要反复互审并达成多票一致，便宣称已获得独立复核证据而无需回查原始源码或原始数据。", "concept_cids": ["h_699f612e1542", "h_a5d8c1eaefb0"], "depends_on_cases": ["CAE-L2E-0001"], "kind": "fallacy", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.multi_agent_same_repr_conjunction_still_factored", "CaeAxioms.Core.multi_agent_same_repr_still_indistinguishable"], "missing_premises": ["至少一个独立于该有损摘要的原始源码、完整数据或正交观测通道核验"], "provenance": "多客户端协作审读谬误提纯：同源有损表征合取仍经由同一压缩映射分解", "repair": "多代理同源摘要审读仅能核查格式与表述自洽，涉及实质正确性验收时必须回查原始文件、独立编译重放或引入正交验证通道。", "source": "baseline", "title": "多代理共享同一有损压缩摘要互审无法消除同像不可区分性"}, {"case_id": "CAE-L2E-0007", "claim": "当数值算例结果与实验观测或基准数据出现偏差时，未独立核查离散格式、局部选图、边界实现与辅助闭合参数，便单向断定上位数学物理模型不成立。", "concept_cids": ["h_90bac4c0df18", "h_d8b96f79dbbd"], "depends_on_cases": ["CAE-L0-0001"], "kind": "fallacy", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.duhem_quine_conjunction_refutation_only", "CaeAxioms.Core.duhem_quine_mismatch_not_unique_to_hyp"], "missing_premises": ["对离散实现、网格收敛、边界条件与辅助参数的独立排除验证"], "provenance": "观测与数值算例失配归因规范：防止辅助实现故障被误判为上位理论错误", "repair": "将观测偏差先定性为“上位模型与辅助离散实现”合取失配，通过逐项受控消融与代码验证隔离辅助通道误差后再评估上位模型。", "source": "baseline", "title": "复合假设观测或算例失配时未核查辅助通道便单向否定上位模型"}, {"case_id": "CAE-L2E-0008", "claim": "汇报自适应求解或结构发现策略效率优势时，仅统计最终成功路径的在线求解步数，隐去前期结构探测、失败试探、回滚重算与独立验证所消耗的计算资源。", "concept_cids": ["h_67562b27535e", "h_f7aeace8c355"], "depends_on_cases": ["CAE-L2E-0003"], "kind": "fallacy", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.online_only_speedup_not_full_lifecycle_advantage"], "missing_premises": ["涵盖前期探索、失败试探、回滚重算与独立验证的非负全周期成本清单", "与同一任务集及相同精度标准下的零训练基准求解器的总成本对比"], "provenance": "结构发现与自适应求解评估纠偏：禁止选择性只计成功路径在线耗时", "repair": "全周期效率比较必须把探测、失败试探、回滚及验证全部计入总成本，并在相同精度达标条件下报告真实收支平衡查询规模。", "source": "baseline", "title": "自适应与结构发现算法漏计前期探测、失败试探与验证开销"}, {"case_id": "CAE-L2E-0009", "claim": "在非空且存在基准达标任务的相同任务集以及不低于基准的精度达标前提下，若包含离线制备训练、结构发现与失败试探以及在线求解与验证在内的全部非负开销总和仍不高于基准求解器总开销，则可充分推出新方法非空达标，且在线开销与离线加发现开销亦各自受基准总开销控制。", "concept_cids": ["h_67562b27535e", "h_d9900eed1ea9", "h_f7aeace8c355"], "depends_on_cases": [], "kind": "positive", "layer": "L2E", "lean_theorems": ["CaeAxioms.Core.full_lifecycle_discovery_cost_comparison"], "missing_premises": [], "provenance": "L2E 全周期成本比较正面充分条件核算基准（与 CAE-L2E-0003、0008 形成正反完整核算）", "repair": "", "source": "baseline", "title": "非空达标且计入全周期非负开销后的总计算成本优势充分条件核算"}], "concepts": [{"aliases_zh": [], "cat": "P", "cid": "h_791b66a85564", "conditions": [], "def_zh": "", "dependent_cids": ["h_0162a4b5d440", "h_06087b34510a", "h_13e7ce841109", "h_1ae4372631f4", "h_1d8a3785f913", "h_20040cd35d57", "h_28652b0b011a", "h_417176ddb439", "h_55e1e5034c0b", "h_58eb1e83aad5", "h_63eb6a8876a7", "h_68491667da91", "h_699f612e1542", "h_861fd4ca6f23", "h_90bac4c0df18", "h_a14bf031dcb3", "h_a1a8a844d547", "h_a5d8c1eaefb0", "h_aff6e1e89d3f", "h_b427c1732520", "h_c1daf44910be", "h_d8b96f79dbbd", "h_db9ddb911819", "h_e64b8f21fa08", "h_e7160d0f5851", "h_e9dd8b9f8d95", "h_f7aeace8c355"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "poly_set", "linked_case_ids": ["CAE-L0-0003", "CAE-L0-0004", "CAE-L1-0005", "CAE-L2E-0004"], "name_zh": "集合", "params": [], "rank": 1, "reject_reason": "", "seed_key": "L0.Set", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "P", "cid": "h_8bf6bdf1480d", "conditions": [], "def_zh": "", "dependent_cids": ["h_0162a4b5d440", "h_06087b34510a", "h_13e7ce841109", "h_1ae4372631f4", "h_1d8a3785f913", "h_20040cd35d57", "h_28652b0b011a", "h_417176ddb439", "h_55e1e5034c0b", "h_58eb1e83aad5", "h_63eb6a8876a7", "h_68491667da91", "h_699f612e1542", "h_861fd4ca6f23", "h_90bac4c0df18", "h_90cc97f4a554", "h_986b6090b2a3", "h_a14bf031dcb3", "h_a1a8a844d547", "h_a5d8c1eaefb0", "h_aff6e1e89d3f", "h_b427c1732520", "h_c1daf44910be", "h_d8b96f79dbbd", "h_db9ddb911819", "h_e64b8f21fa08", "h_e7160d0f5851", "h_e9dd8b9f8d95", "h_f7aeace8c355"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "poly_elem", "linked_case_ids": ["CAE-L1-0006"], "name_zh": "元素", "params": [], "rank": 2, "reject_reason": "", "seed_key": "L0.Element", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "P", "cid": "h_2f5a7805af21", "conditions": [], "def_zh": "", "dependent_cids": ["h_63eb6a8876a7", "h_699f612e1542", "h_90bac4c0df18", "h_a14bf031dcb3", "h_a5d8c1eaefb0", "h_b427c1732520", "h_d8b96f79dbbd", "h_f7aeace8c355"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "poly_prop", "linked_case_ids": ["CAE-L0-0003", "CAE-L0-0004", "CAE-L1-0005"], "name_zh": "命题", "params": [], "rank": 3, "reject_reason": "", "seed_key": "L0.Prop", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "P", "cid": "h_58eb1e83aad5", "conditions": [], "def_zh": "", "dependent_cids": ["h_0162a4b5d440", "h_06087b34510a", "h_13e7ce841109", "h_1ae4372631f4", "h_1d8a3785f913", "h_20040cd35d57", "h_28652b0b011a", "h_417176ddb439", "h_55e1e5034c0b", "h_63eb6a8876a7", "h_68491667da91", "h_699f612e1542", "h_861fd4ca6f23", "h_90bac4c0df18", "h_a14bf031dcb3", "h_a1a8a844d547", "h_a5d8c1eaefb0", "h_aff6e1e89d3f", "h_b427c1732520", "h_c1daf44910be", "h_d8b96f79dbbd", "h_db9ddb911819", "h_e64b8f21fa08", "h_e7160d0f5851", "h_e9dd8b9f8d95", "h_f7aeace8c355"], "disambig_zh": "", "gclass": "G3", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "poly_mem", "linked_case_ids": ["CAE-L0-0004"], "name_zh": "属于", "params": [{"name": "x", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "S", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}], "rank": 4, "reject_reason": "", "seed_key": "L0.Mem", "unspecified": [], "upstream_cids": ["h_791b66a85564", "h_8bf6bdf1480d"]}, {"aliases_zh": [], "cat": "P", "cid": "h_986b6090b2a3", "conditions": [], "def_zh": "", "dependent_cids": ["h_06087b34510a", "h_13e7ce841109", "h_1ae4372631f4", "h_28652b0b011a", "h_55e1e5034c0b", "h_68491667da91", "h_699f612e1542", "h_90cc97f4a554", "h_a1a8a844d547", "h_a5d8c1eaefb0", "h_aff6e1e89d3f", "h_c1daf44910be", "h_db9ddb911819", "h_e64b8f21fa08", "h_e9dd8b9f8d95"], "disambig_zh": "", "gclass": "G3", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "poly_eq", "linked_case_ids": ["CAE-L1-0004", "CAE-L1-0006", "CAE-L2E-0005"], "name_zh": "相等", "params": [{"name": "a", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "b", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}], "rank": 5, "reject_reason": "", "seed_key": "L0.Eq", "unspecified": [], "upstream_cids": ["h_8bf6bdf1480d"]}, {"aliases_zh": [], "cat": "D", "cid": "h_e7160d0f5851", "conditions": [], "def_zh": "从A到B满足对任意x属于A存在唯一y属于B", "dependent_cids": ["h_06087b34510a", "h_13e7ce841109", "h_1ae4372631f4", "h_1d8a3785f913", "h_20040cd35d57", "h_28652b0b011a", "h_417176ddb439", "h_55e1e5034c0b", "h_68491667da91", "h_699f612e1542", "h_861fd4ca6f23", "h_a1a8a844d547", "h_a5d8c1eaefb0", "h_aff6e1e89d3f", "h_c1daf44910be", "h_d8b96f79dbbd", "h_db9ddb911819", "h_e64b8f21fa08", "h_e9dd8b9f8d95"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "poly_map", "linked_case_ids": ["CAE-L1-0004", "CAE-L1-0007", "CAE-L1-0009", "CAE-L2E-0001", "CAE-L2E-0005"], "name_zh": "映射", "params": [{"name": "A", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "B", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}], "rank": 6, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_58eb1e83aad5", "h_791b66a85564", "h_8bf6bdf1480d"]}, {"aliases_zh": [], "cat": "D", "cid": "h_63eb6a8876a7", "conditions": [], "def_zh": "对任意m属于T有P成立", "dependent_cids": ["h_a14bf031dcb3", "h_b427c1732520"], "disambig_zh": "", "gclass": "G3", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "poly_entails", "linked_case_ids": ["CAE-L0-0001", "CAE-L0-0002"], "name_zh": "蕴涵", "params": [{"name": "T", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "P", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}], "rank": 7, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_2f5a7805af21", "h_58eb1e83aad5", "h_791b66a85564", "h_8bf6bdf1480d"]}, {"aliases_zh": [], "cat": "D", "cid": "h_a14bf031dcb3", "conditions": [], "def_zh": "给定T与P有非T蕴涵P且非T蕴涵非P", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "poly_undetermined", "linked_case_ids": ["CAE-L0-0002"], "name_zh": "语义待定状态", "params": [{"name": "T", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "P", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}], "rank": 8, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_2f5a7805af21", "h_58eb1e83aad5", "h_63eb6a8876a7", "h_791b66a85564", "h_8bf6bdf1480d"]}, {"aliases_zh": [], "cat": "T", "cid": "h_b427c1732520", "conditions": [], "def_zh": "若对任意x属于A有x属于B且B蕴涵P则A蕴涵P", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "thm_forall_antitone", "linked_case_ids": ["CAE-L0-0003", "CAE-L2E-0002", "CAE-L2E-0004"], "name_zh": "全称量词论域反变性", "params": [{"name": "A", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "B", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "P", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}], "rank": 9, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_2f5a7805af21", "h_58eb1e83aad5", "h_63eb6a8876a7", "h_791b66a85564", "h_8bf6bdf1480d"]}, {"aliases_zh": [], "cat": "T", "cid": "h_90bac4c0df18", "conditions": [], "def_zh": "对任意m属于T若m处U成立且非存在n属于T满足n处U与n处S成立则m处非S成立且存在n属于T满足n处U成立", "dependent_cids": ["h_d8b96f79dbbd"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L0", "lean_binding": "thm_subordinate_conjunction", "linked_case_ids": ["CAE-L0-0001", "CAE-L2E-0007"], "name_zh": "下位附加约束合取反驳界", "params": [{"name": "T", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "U", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}, {"name": "S", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}], "rank": 10, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_2f5a7805af21", "h_58eb1e83aad5", "h_791b66a85564", "h_8bf6bdf1480d"]}, {"aliases_zh": [], "cat": "P", "cid": "h_67562b27535e", "conditions": [], "def_zh": "", "dependent_cids": ["h_06087b34510a", "h_13e7ce841109", "h_1ae4372631f4", "h_1d8a3785f913", "h_20040cd35d57", "h_28652b0b011a", "h_417176ddb439", "h_55e1e5034c0b", "h_75bde5661c94", "h_861fd4ca6f23", "h_a1a8a844d547", "h_aff6e1e89d3f", "h_c1daf44910be", "h_db9ddb911819", "h_e64b8f21fa08", "h_e9dd8b9f8d95", "h_f7aeace8c355"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "poly_ordered_domain", "linked_case_ids": ["CAE-L2E-0008", "CAE-L2E-0009"], "name_zh": "有序值域", "params": [], "rank": 1, "reject_reason": "", "seed_key": "L1.OrderedDomain", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "P", "cid": "h_d9900eed1ea9", "conditions": [], "def_zh": "", "dependent_cids": ["h_06087b34510a", "h_13e7ce841109", "h_1ae4372631f4", "h_20040cd35d57", "h_28652b0b011a", "h_68491667da91", "h_90cc97f4a554", "h_a1a8a844d547", "h_aff6e1e89d3f", "h_c1daf44910be", "h_e64b8f21fa08", "h_e9dd8b9f8d95", "h_f7aeace8c355"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "poly_zero", "linked_case_ids": ["CAE-L1-0004", "CAE-L1-0007", "CAE-L2E-0005", "CAE-L2E-0009"], "name_zh": "零元", "params": [], "rank": 2, "reject_reason": "", "seed_key": "L1.Zero", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "P", "cid": "h_cfd26ff262cb", "conditions": [], "def_zh": "", "dependent_cids": [], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "concrete_int", "linked_case_ids": [], "name_zh": "整数", "params": [], "rank": 3, "reject_reason": "", "seed_key": "L1.Int", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "P", "cid": "h_75bde5661c94", "conditions": [], "def_zh": "", "dependent_cids": ["h_1ae4372631f4", "h_1d8a3785f913", "h_20040cd35d57", "h_417176ddb439", "h_aff6e1e89d3f", "h_c1daf44910be", "h_e64b8f21fa08", "h_f7aeace8c355"], "disambig_zh": "", "gclass": "G3", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "poly_le", "linked_case_ids": ["CAE-L1-0005"], "name_zh": "小于等于", "params": [{"name": "a", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}, {"name": "b", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}], "rank": 4, "reject_reason": "", "seed_key": "L1.Le", "unspecified": [], "upstream_cids": ["h_67562b27535e"]}, {"aliases_zh": [], "cat": "P", "cid": "h_37723fc49670", "conditions": [], "def_zh": "", "dependent_cids": ["h_06087b34510a", "h_13e7ce841109", "h_20040cd35d57", "h_28652b0b011a", "h_55e1e5034c0b", "h_a1a8a844d547", "h_db9ddb911819", "h_e9dd8b9f8d95"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "poly_region", "linked_case_ids": ["CAE-L2H-0001", "CAE-L2H-0005"], "name_zh": "空间区域", "params": [], "rank": 5, "reject_reason": "", "seed_key": "L1.Region", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "P", "cid": "h_66c1787f3acf", "conditions": [], "def_zh": "", "dependent_cids": ["h_1d8a3785f913", "h_20040cd35d57", "h_28652b0b011a", "h_417176ddb439", "h_55e1e5034c0b", "h_68491667da91", "h_a1a8a844d547", "h_db9ddb911819", "h_e9dd8b9f8d95"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "poly_state", "linked_case_ids": ["CAE-L1-0001", "CAE-L1-0009", "CAE-L2H-0002", "CAE-L2H-0005"], "name_zh": "状态", "params": [], "rank": 6, "reject_reason": "", "seed_key": "L1.State", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "D", "cid": "h_1ae4372631f4", "conditions": [], "def_zh": "在S上取值有序值域的映射d满足对任意x与y及z属于S有零元小于等于x与y处d且x与y处d与零元相等当且仅当x与y相等且x与y处d与y与x处d相等且x与z处d小于等于x与y处d与y与z处d之和", "dependent_cids": ["h_aff6e1e89d3f", "h_c1daf44910be", "h_e64b8f21fa08"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "poly_metric", "linked_case_ids": ["CAE-L1-0002", "CAE-L1-0003", "CAE-L2E-0003"], "name_zh": "度量", "params": [{"name": "S", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "d", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}], "rank": 7, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_58eb1e83aad5", "h_67562b27535e", "h_75bde5661c94", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "D", "cid": "h_861fd4ca6f23", "conditions": [], "def_zh": "从S到有序值域的映射", "dependent_cids": ["h_1d8a3785f913", "h_20040cd35d57", "h_28652b0b011a", "h_417176ddb439", "h_55e1e5034c0b", "h_a1a8a844d547", "h_db9ddb911819", "h_e9dd8b9f8d95"], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "poly_functional", "linked_case_ids": ["CAE-L1-0001", "CAE-L1-0008"], "name_zh": "泛函", "params": [{"name": "S", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}], "rank": 8, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_58eb1e83aad5", "h_67562b27535e", "h_791b66a85564", "h_8bf6bdf1480d", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "D", "cid": "h_1d8a3785f913", "conditions": [], "def_zh": "给定phi与u0及u1满足u1处phi小于等于u0处phi", "dependent_cids": ["h_417176ddb439"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "sublevel_step", "linked_case_ids": ["CAE-L1-0001", "CAE-L1-0002", "CAE-L1-0008", "CAE-L2E-0003"], "name_zh": "泛函单步不增", "params": [{"name": "phi", "prep": "", "type_cid": "h_861fd4ca6f23", "type_name_zh": "泛函"}, {"name": "u0", "prep": "", "type_cid": "h_66c1787f3acf", "type_name_zh": "状态"}, {"name": "u1", "prep": "", "type_cid": "h_66c1787f3acf", "type_name_zh": "状态"}], "rank": 9, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_58eb1e83aad5", "h_66c1787f3acf", "h_67562b27535e", "h_75bde5661c94", "h_791b66a85564", "h_861fd4ca6f23", "h_8bf6bdf1480d", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "D", "cid": "h_c1daf44910be", "conditions": [], "def_zh": "相对于d给定g满足对任意x与y若x小于等于y则x处g小于等于y处g且零元处g与零元相等且e小于等于r处g", "dependent_cids": ["h_e64b8f21fa08"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "inverse_stability", "linked_case_ids": ["CAE-L1-0003", "CAE-L1-0010"], "name_zh": "离散算子逆有界性", "params": [{"name": "d", "prep": "", "type_cid": "h_1ae4372631f4", "type_name_zh": "度量"}, {"name": "g", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "r", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}, {"name": "e", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}], "rank": 10, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_1ae4372631f4", "h_58eb1e83aad5", "h_67562b27535e", "h_75bde5661c94", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "D", "cid": "h_aff6e1e89d3f", "conditions": [], "def_zh": "相对于d满足r小于等于b", "dependent_cids": ["h_e64b8f21fa08"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "residual_bound", "linked_case_ids": ["CAE-L1-0003", "CAE-L1-0010"], "name_zh": "局部截断残差界", "params": [{"name": "d", "prep": "", "type_cid": "h_1ae4372631f4", "type_name_zh": "度量"}, {"name": "r", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}, {"name": "b", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}], "rank": 11, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_1ae4372631f4", "h_58eb1e83aad5", "h_67562b27535e", "h_75bde5661c94", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_e64b8f21fa08", "conditions": ["h_c1daf44910be", "h_aff6e1e89d3f"], "def_zh": "当离散算子逆有界性与局部截断残差界成立时相对于d有e小于等于b处g", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "thm_error_bound", "linked_case_ids": ["CAE-L1-0002", "CAE-L1-0003", "CAE-L1-0010"], "name_zh": "离散解误差上界", "params": [{"name": "d", "prep": "", "type_cid": "h_1ae4372631f4", "type_name_zh": "度量"}, {"name": "g", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "e", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}, {"name": "b", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}], "rank": 12, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_1ae4372631f4", "h_58eb1e83aad5", "h_67562b27535e", "h_75bde5661c94", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_aff6e1e89d3f", "h_c1daf44910be", "h_d9900eed1ea9", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_417176ddb439", "conditions": ["h_1d8a3785f913"], "def_zh": "当泛函单步不增成立时若u0属于D且u1属于D且对任意x与y满足x小于等于y则x处g小于等于y处g且对任意u属于D满足u处err小于等于u处phi处g则u1处err小于等于u0处phi处g", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "thm_coercive_bridge", "linked_case_ids": ["CAE-L1-0008"], "name_zh": "泛函误差强制转换条件", "params": [{"name": "D", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "phi", "prep": "", "type_cid": "h_861fd4ca6f23", "type_name_zh": "泛函"}, {"name": "err", "prep": "", "type_cid": "h_861fd4ca6f23", "type_name_zh": "泛函"}, {"name": "g", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "u0", "prep": "", "type_cid": "h_66c1787f3acf", "type_name_zh": "状态"}, {"name": "u1", "prep": "", "type_cid": "h_66c1787f3acf", "type_name_zh": "状态"}], "rank": 13, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_1d8a3785f913", "h_58eb1e83aad5", "h_66c1787f3acf", "h_67562b27535e", "h_75bde5661c94", "h_791b66a85564", "h_861fd4ca6f23", "h_8bf6bdf1480d", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_68491667da91", "conditions": [], "def_zh": "给定P与u及w若对任意x与y有x与y之和处P与x处P与y处P之和相等且对任意x有x处P处P与x处P相等且w处P与零元相等则u与w之和处P与u处P相等", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "thm_idempotent_proj", "linked_case_ids": ["CAE-L1-0007", "CAE-L1-0009"], "name_zh": "幂等线性投影零空间保持", "params": [{"name": "P", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "u", "prep": "", "type_cid": "h_66c1787f3acf", "type_name_zh": "状态"}, {"name": "w", "prep": "", "type_cid": "h_66c1787f3acf", "type_name_zh": "状态"}], "rank": 14, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_58eb1e83aad5", "h_66c1787f3acf", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_90cc97f4a554", "conditions": [], "def_zh": "给定a1与a2及f与nf若f与nf之和与零元相等则a1与f之和与a2与nf之和之和与a1与a2之和相等", "dependent_cids": ["h_e9dd8b9f8d95"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L1", "lean_binding": "thm_antisym_cancel", "linked_case_ids": ["CAE-L1-0006", "CAE-L2H-0003", "CAE-L2H-0004"], "name_zh": "反对称对偶项求和抵消恒等式", "params": [{"name": "a1", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "a2", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "f", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "nf", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}], "rank": 15, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9"]}, {"aliases_zh": [], "cat": "H", "cid": "h_55e1e5034c0b", "conditions": [], "def_zh": "在K上给定状态的泛函满足映射相等", "dependent_cids": ["h_28652b0b011a", "h_a1a8a844d547", "h_e9dd8b9f8d95"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": ["h_55e1e5034c0b"], "inherited_unspecified": ["内部源项表达式", "界面交换通量表达式"], "layer": "L2H", "lean_binding": "hyp_additive_region", "linked_case_ids": ["CAE-L2H-0001", "CAE-L2H-0003", "CAE-L2H-0004", "CAE-L2H-0006"], "name_zh": "有限区域广延量可加假设", "params": [{"name": "K", "prep": "IN_REGION", "type_cid": "h_37723fc49670", "type_name_zh": "空间区域"}], "rank": 1, "reject_reason": "", "seed_key": "", "unspecified": ["界面交换通量表达式", "内部源项表达式"], "upstream_cids": ["h_37723fc49670", "h_58eb1e83aad5", "h_66c1787f3acf", "h_67562b27535e", "h_791b66a85564", "h_861fd4ca6f23", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "H", "cid": "h_db9ddb911819", "conditions": [], "def_zh": "在K上给定状态与映射满足泛函相等", "dependent_cids": ["h_28652b0b011a", "h_a1a8a844d547", "h_e9dd8b9f8d95"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": ["h_db9ddb911819"], "inherited_unspecified": ["界面应力与热流本构关系"], "layer": "L2H", "lean_binding": "hyp_galilean", "linked_case_ids": ["CAE-L2H-0002", "CAE-L2H-0003"], "name_zh": "正质量伽利略变换不变性假设", "params": [{"name": "K", "prep": "IN_REGION", "type_cid": "h_37723fc49670", "type_name_zh": "空间区域"}], "rank": 2, "reject_reason": "", "seed_key": "", "unspecified": ["界面应力与热流本构关系"], "upstream_cids": ["h_37723fc49670", "h_58eb1e83aad5", "h_66c1787f3acf", "h_67562b27535e", "h_791b66a85564", "h_861fd4ca6f23", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_e9dd8b9f8d95", "conditions": ["h_55e1e5034c0b", "h_db9ddb911819", "h_90cc97f4a554"], "def_zh": "在K上由有限区域广延量可加假设与正质量伽利略变换不变性假设及反对称对偶项求和抵消恒等式共同确定", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": ["h_55e1e5034c0b", "h_db9ddb911819"], "inherited_unspecified": ["内部源项表达式", "界面交换通量表达式", "界面应力与热流本构关系"], "layer": "L2H", "lean_binding": "thm_flux_cancel", "linked_case_ids": ["CAE-L2H-0003", "CAE-L2H-0004"], "name_zh": "相邻控制体界面通量抵消", "params": [{"name": "K", "prep": "IN_REGION", "type_cid": "h_37723fc49670", "type_name_zh": "空间区域"}], "rank": 3, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_37723fc49670", "h_55e1e5034c0b", "h_58eb1e83aad5", "h_66c1787f3acf", "h_67562b27535e", "h_791b66a85564", "h_861fd4ca6f23", "h_8bf6bdf1480d", "h_90cc97f4a554", "h_986b6090b2a3", "h_d9900eed1ea9", "h_db9ddb911819", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "D", "cid": "h_13e7ce841109", "conditions": [], "def_zh": "在K上对任意x属于K满足v在x处之D取值有序值域与零元相等", "dependent_cids": ["h_06087b34510a"], "disambig_zh": "", "gclass": "G3", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L2H", "lean_binding": "div_free", "linked_case_ids": [], "name_zh": "速度场无散条件", "params": [{"name": "K", "prep": "IN_REGION", "type_cid": "h_37723fc49670", "type_name_zh": "空间区域"}, {"name": "D", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "v", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}], "rank": 4, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_37723fc49670", "h_58eb1e83aad5", "h_67562b27535e", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "H", "cid": "h_06087b34510a", "conditions": ["h_13e7ce841109"], "def_zh": "在K上满足速度场无散条件", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": ["h_06087b34510a"], "inherited_unspecified": ["压力边界闭合条件"], "layer": "L2H", "lean_binding": "hyp_incompressible", "linked_case_ids": [], "name_zh": "不可压缩流动简化假设", "params": [{"name": "K", "prep": "IN_REGION", "type_cid": "h_37723fc49670", "type_name_zh": "空间区域"}], "rank": 5, "reject_reason": "", "seed_key": "", "unspecified": ["压力边界闭合条件"], "upstream_cids": ["h_13e7ce841109", "h_37723fc49670", "h_58eb1e83aad5", "h_67562b27535e", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "H", "cid": "h_20040cd35d57", "conditions": [], "def_zh": "在K上给定状态满足存在唯一泛函且取值有序值域满足零元小于等于泛函", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": ["h_20040cd35d57"], "inherited_unspecified": ["具体物态方程函数形式", "黏性与导热系数表达式"], "layer": "L2H", "lean_binding": "hyp_measurable_eos", "linked_case_ids": ["CAE-L2H-0005"], "name_zh": "可测状态方程与输运符号假设", "params": [{"name": "K", "prep": "IN_REGION", "type_cid": "h_37723fc49670", "type_name_zh": "空间区域"}], "rank": 6, "reject_reason": "", "seed_key": "", "unspecified": ["具体物态方程函数形式", "黏性与导热系数表达式"], "upstream_cids": ["h_37723fc49670", "h_58eb1e83aad5", "h_66c1787f3acf", "h_67562b27535e", "h_75bde5661c94", "h_791b66a85564", "h_861fd4ca6f23", "h_8bf6bdf1480d", "h_d9900eed1ea9", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "H", "cid": "h_28652b0b011a", "conditions": ["h_55e1e5034c0b", "h_db9ddb911819"], "def_zh": "在K上由有限区域广延量可加假设与正质量伽利略变换不变性假设给定映射m满足对任意x有零元与x之m与零元相等且对任意x与y若x与y之m与零元相等则x与零元相等或y与零元相等且r2与nr2之和与零元相等且r1与nr2之和与dr相等且dp与r1之m与p1相等且j与j之m与j2相等且p1与r2之m与j2与dr之m相等且非j与零元相等且非dr与零元相等", "dependent_cids": ["h_a1a8a844d547"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": ["h_28652b0b011a", "h_55e1e5034c0b", "h_db9ddb911819"], "inherited_unspecified": ["内部源项表达式", "界面交换通量表达式", "界面应力与热流本构关系", "界面毛细应力与黏性应力本构闭合"], "layer": "L2H", "lean_binding": "hyp_phase_jump_balance", "linked_case_ids": ["CAE-L2H-0006"], "name_zh": "相变界面法向动量平衡假设", "params": [{"name": "K", "prep": "IN_REGION", "type_cid": "h_37723fc49670", "type_name_zh": "空间区域"}], "rank": 7, "reject_reason": "", "seed_key": "", "unspecified": ["界面毛细应力与黏性应力本构闭合"], "upstream_cids": ["h_37723fc49670", "h_55e1e5034c0b", "h_58eb1e83aad5", "h_66c1787f3acf", "h_67562b27535e", "h_791b66a85564", "h_861fd4ca6f23", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9", "h_db9ddb911819", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_a1a8a844d547", "conditions": ["h_55e1e5034c0b", "h_db9ddb911819", "h_28652b0b011a"], "def_zh": "在K上当相变界面法向动量平衡假设成立时若非j与零元相等且非r1与r2相等则非dp与零元相等", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": ["h_28652b0b011a", "h_55e1e5034c0b", "h_db9ddb911819"], "inherited_unspecified": ["内部源项表达式", "界面交换通量表达式", "界面应力与热流本构关系", "界面毛细应力与黏性应力本构闭合"], "layer": "L2H", "lean_binding": "thm_phase_jump", "linked_case_ids": ["CAE-L2H-0006"], "name_zh": "相变界面法向动量跳跃条件", "params": [{"name": "K", "prep": "IN_REGION", "type_cid": "h_37723fc49670", "type_name_zh": "空间区域"}, {"name": "j", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "r1", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "r2", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "dp", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}], "rank": 8, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_28652b0b011a", "h_37723fc49670", "h_55e1e5034c0b", "h_58eb1e83aad5", "h_66c1787f3acf", "h_67562b27535e", "h_791b66a85564", "h_861fd4ca6f23", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_d9900eed1ea9", "h_db9ddb911819", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_699f612e1542", "conditions": [], "def_zh": "给定f与t与p及a与b若存在h满足对任意x有x处p成立当且仅当x处f处h成立且a处f与b处f相等且a处t成立且非b处t成立则非对任意x有x处p成立当且仅当x处t成立", "dependent_cids": ["h_a5d8c1eaefb0"], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L2E", "lean_binding": "thm_many_to_one", "linked_case_ids": ["CAE-L2E-0001", "CAE-L2E-0002", "CAE-L2E-0005", "CAE-L2E-0006"], "name_zh": "多对一映射不可区分性", "params": [{"name": "f", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "t", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}, {"name": "p", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}, {"name": "a", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}, {"name": "b", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}], "rank": 1, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_2f5a7805af21", "h_58eb1e83aad5", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "D", "cid": "h_0162a4b5d440", "conditions": [], "def_zh": "对任意x属于A有非x属于B", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L2E", "lean_binding": "disjoint_sets", "linked_case_ids": ["CAE-L2E-0002"], "name_zh": "标定数据与确认数据分离条件", "params": [{"name": "A", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "B", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}], "rank": 2, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_58eb1e83aad5", "h_791b66a85564", "h_8bf6bdf1480d"]}, {"aliases_zh": [], "cat": "T", "cid": "h_a5d8c1eaefb0", "conditions": ["h_699f612e1542"], "def_zh": "当多对一映射不可区分性成立时给定I与f及P若对任意i属于I存在h满足对任意x有x处i处P成立当且仅当x处f处h成立则存在q满足对任意x有对任意i属于I有x处i处P成立当且仅当x处f处q成立", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L2E", "lean_binding": "thm_multi_agent_repr", "linked_case_ids": ["CAE-L2E-0006"], "name_zh": "同源有损表征多代理合取不可分性", "params": [{"name": "I", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "f", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "P", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}], "rank": 3, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_2f5a7805af21", "h_58eb1e83aad5", "h_699f612e1542", "h_791b66a85564", "h_8bf6bdf1480d", "h_986b6090b2a3", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_d8b96f79dbbd", "conditions": ["h_90bac4c0df18"], "def_zh": "当下位附加约束合取反驳界成立时给定B与p与c及o若对任意u与a属于B当u处U成立且a处S成立时u与a处p与o处c成立则对任意u与a属于B若非u与a处p与o处c成立则u处U与a处S不同时成立", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L2E", "lean_binding": "thm_duhem_quine", "linked_case_ids": ["CAE-L2E-0007"], "name_zh": "复合假设观测失配归因非唯一性", "params": [{"name": "B", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "U", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}, {"name": "S", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}, {"name": "p", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "c", "prep": "", "type_cid": "h_e7160d0f5851", "type_name_zh": "映射"}, {"name": "o", "prep": "", "type_cid": "h_8bf6bdf1480d", "type_name_zh": "元素"}], "rank": 4, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_2f5a7805af21", "h_58eb1e83aad5", "h_791b66a85564", "h_8bf6bdf1480d", "h_90bac4c0df18", "h_e7160d0f5851"]}, {"aliases_zh": [], "cat": "T", "cid": "h_f7aeace8c355", "conditions": [], "def_zh": "给定T与q1与q2及co与cd与cn与cb若存在t0属于T满足t0处q2成立且对任意t属于T若t处q2成立则t处q1成立且零元小于等于co且零元小于等于cd且零元小于等于cn且co与cd与cn之和小于等于cb则cn小于等于cb且co与cd之和小于等于cb", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "L2E", "lean_binding": "thm_full_lifecycle_cost", "linked_case_ids": ["CAE-L2E-0003", "CAE-L2E-0008", "CAE-L2E-0009"], "name_zh": "全周期总计算成本比较条件", "params": [{"name": "T", "prep": "", "type_cid": "h_791b66a85564", "type_name_zh": "集合"}, {"name": "q1", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}, {"name": "q2", "prep": "", "type_cid": "h_2f5a7805af21", "type_name_zh": "命题"}, {"name": "co", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}, {"name": "cd", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}, {"name": "cn", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}, {"name": "cb", "prep": "", "type_cid": "h_67562b27535e", "type_name_zh": "有序值域"}], "rank": 5, "reject_reason": "", "seed_key": "", "unspecified": [], "upstream_cids": ["h_2f5a7805af21", "h_58eb1e83aad5", "h_67562b27535e", "h_75bde5661c94", "h_791b66a85564", "h_8bf6bdf1480d", "h_d9900eed1ea9"]}, {"aliases_zh": [], "cat": "X", "cid": "h_4118fc2e5099", "conditions": [], "def_zh": "", "dependent_cids": [], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "X", "lean_binding": "", "linked_case_ids": [], "name_zh": "热力学熵", "params": [], "rank": 1, "reject_reason": "", "seed_key": "X.ThermodynamicEntropy", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "X", "cid": "h_b0fe11013b6a", "conditions": [], "def_zh": "", "dependent_cids": [], "disambig_zh": "", "gclass": "G2", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "X", "lean_binding": "", "linked_case_ids": [], "name_zh": "热力学第一性原理", "params": [], "rank": 2, "reject_reason": "", "seed_key": "X.ThermodynamicFirstPrinciple", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "X", "cid": "h_ebacf45b7b5e", "conditions": [], "def_zh": "", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "X", "lean_binding": "", "linked_case_ids": [], "name_zh": "无黏熵条件", "params": [], "rank": 3, "reject_reason": "", "seed_key": "X.InviscidEntropyCondition", "unspecified": [], "upstream_cids": []}, {"aliases_zh": [], "cat": "X", "cid": "h_4b986e45007d", "conditions": [], "def_zh": "", "dependent_cids": [], "disambig_zh": "", "gclass": "G5", "inherited_hypotheses": [], "inherited_unspecified": [], "layer": "X", "lean_binding": "", "linked_case_ids": [], "name_zh": "定性跨尺度极限自动导出", "params": [], "rank": 4, "reject_reason": "", "seed_key": "X.QualitativeCrossScaleLimit", "unspecified": [], "upstream_cids": []}], "grammar": {"banned_connectives": ["从而", "既然", "自然就", "可见"], "banned_degree_modifiers": ["足够小", "很大", "极小", "极大", "低速", "高速", "极快", "近似地", "显然", "天然", "本质上"], "banned_vague_under_phrases": ["在低速下", "在高速下", "在热力学下", "在宏观下", "在微观下", "在平衡态下", "在小扰动下"], "disjoint_sibling_layers": [["L2H", "L2E"]], "g1_logic_tokens": ["当且仅当", "存在唯一", "共同确定", "不同时", "之和", "对任意", "对一切", "满足", "成立", "使得", "取值", "给定", "存在", "若", "则", "且", "或", "非", "有", "与", "及", "为", "是", "不", "由", "的", "之", "内", "处"], "g4_prepositions": {"FROM_TO": {"label": "从[起点]到[终点]", "markers": ["从", "到"]}, "IN_REGION": {"label": "在[空间区域]上", "markers": ["在", "上"]}, "WHEN_COND": {"label": "当[条件]成立时", "markers": ["当", "成立时"]}, "WRT_BASE": {"label": "相对于[基准]", "markers": ["相对于"]}}, "illegal_hypothesis_derivation_verbs": ["推出", "导出", "证出", "推得"], "layers_order": {"L0": 0, "L1": 1, "L2E": 2, "L2H": 2, "L3": 3, "X": 99}, "schema": "cae_grammar_core_v1"}, "schema": "cae_axiom_panorama_v1", "sources": ["lexicon/grammar_core.json", "lexicon/concepts.jsonl", "lean/CoreSignatures.lean", "lean/GeneratedLexicon.lean", "cases/cases.jsonl"], "structures": [{"doc": "L1 多态载体：带零元、反对称偏序与单调加法的有序值域。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 218, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.OrderedValueDomain", "short_name": "OrderedValueDomain", "witness_line": 255, "witness_theorem": "CaeAxioms.Core.orderedValueDomain_nonempty"}, {"doc": "L1 多态载体：可交换可消去加法群（纯代数结构，不绑定具体物理量或整数载体）。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 267, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.AdditiveCancelGroup", "short_name": "AdditiveCancelGroup", "witness_line": 288, "witness_theorem": "CaeAxioms.Core.additiveCancelGroup_nonempty"}, {"doc": "L1 多态结构：目标泛函与误差度量之间的单调强制转换界。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 341, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.CoerciveBridge", "short_name": "CoerciveBridge", "witness_line": 349, "witness_theorem": "CaeAxioms.Core.coerciveBridge_nonempty"}, {"doc": "L1 多态结构：离散算子逆有界性（误差度量受关于残差度量的单调增益映射控制）。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 387, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.InverseStability", "short_name": "InverseStability", "witness_line": 396, "witness_theorem": "CaeAxioms.Core.inverseStability_nonempty"}, {"doc": "L1 多态结构：带标量乘法的幂等线性投影。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 453, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.IdempotentLinearProj", "short_name": "IdempotentLinearProj", "witness_line": 463, "witness_theorem": "CaeAxioms.Core.idempotentLinearProj_nonempty"}, {"doc": "L2H 可选建模假设载体：正体积有限控制区域（多态有序值域，绝不下放至 L1）。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 555, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.PositiveVolumeRegion", "short_name": "PositiveVolumeRegion", "witness_line": 561, "witness_theorem": "CaeAxioms.Core.positiveVolumeRegion_nonempty"}, {"doc": "L2H 可选建模假设载体：正质量伽利略速度平移（质量值域与速度加法群解耦）。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 586, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.GalileanBoost", "short_name": "GalileanBoost", "witness_line": 593, "witness_theorem": "CaeAxioms.Core.galileanBoost_nonempty"}, {"doc": "L2H 可选建模假设载体：面向可测状态变量的状态方程存在唯一性与输运系数非负符号假设。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 628, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.MeasurableEosTransportHyp", "short_name": "MeasurableEosTransportHyp", "witness_line": 643, "witness_theorem": "CaeAxioms.Core.measurableEosTransportHyp_nonempty"}, {"doc": "L2H 可选建模假设载体：相变界面无分母法向动量平衡及无零因子乘法前提。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 670, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.PhaseChangeJumpAssumptions", "short_name": "PhaseChangeJumpAssumptions", "witness_line": 682, "witness_theorem": "CaeAxioms.Core.phaseChangeJumpAssumptions_nonempty"}, {"doc": "L2E 观测推断结构：多对一表征映射及其目标性质。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 761, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.ManyToOneMap", "short_name": "ManyToOneMap", "witness_line": 765, "witness_theorem": "CaeAxioms.Core.manyToOneMap_nonempty"}, {"doc": "L2E 结构：上位模型与辅助通道联合参与观测检验的复合包。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 826, "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.HolisticTestBundle", "short_name": "HolisticTestBundle", "witness_line": 834, "witness_theorem": "CaeAxioms.Core.holisticTestBundle_nonempty"}, {"doc": "[L2H/H 可选建模假设] 有限区域广延量可加假设 (h_55e1e5034c0b)；待定项：界面交换通量表达式、内部源项表达式", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 130, "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.Hyp_h_55e1e5034c0b", "short_name": "Hyp_h_55e1e5034c0b", "witness_line": 139, "witness_theorem": "CaeAxioms.Generated.hyp_h_55e1e5034c0b_nonempty"}, {"doc": "[L2H/H 可选建模假设] 正质量伽利略变换不变性假设 (h_db9ddb911819)；待定项：界面应力与热流本构关系", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 150, "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.Hyp_h_db9ddb911819", "short_name": "Hyp_h_db9ddb911819", "witness_line": 156, "witness_theorem": "CaeAxioms.Generated.hyp_h_db9ddb911819_nonempty"}, {"doc": "[L2H/H 可选建模假设] 不可压缩流动简化假设 (h_06087b34510a)；待定项：压力边界闭合条件", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 182, "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.Hyp_h_06087b34510a", "short_name": "Hyp_h_06087b34510a", "witness_line": 192, "witness_theorem": "CaeAxioms.Generated.hyp_h_06087b34510a_nonempty"}, {"doc": "[L2H/H 可选建模假设] 可测状态方程与输运符号假设 (h_20040cd35d57)；待定项：具体物态方程函数形式、黏性与导热系数表达式", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 204, "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.Hyp_h_20040cd35d57", "short_name": "Hyp_h_20040cd35d57", "witness_line": 210, "witness_theorem": "CaeAxioms.Generated.hyp_h_20040cd35d57_nonempty"}, {"doc": "[L2H/H 可选建模假设] 相变界面法向动量平衡假设 (h_28652b0b011a)；待定项：界面毛细应力与黏性应力本构闭合", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 220, "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.Hyp_h_28652b0b011a", "short_name": "Hyp_h_28652b0b011a", "witness_line": 226, "witness_theorem": "CaeAxioms.Generated.hyp_h_28652b0b011a_nonempty"}], "summary": {"active_count": 38, "allowed_lean_axioms": ["propext", "Classical.choice", "Quot.sound"], "baseline_case_count": 29, "case_count": 29, "cases_by_kind": {"counterexample": 9, "fallacy": 10, "positive": 10}, "cases_by_layer": {"L0": 4, "L1": 10, "L2E": 9, "L2H": 6}, "concept_count": 42, "concepts_by_cat": {"D": 10, "H": 5, "P": 11, "T": 12, "X": 4}, "concepts_by_layer": {"L0": 10, "L1": 15, "L2E": 5, "L2H": 8, "X": 4}, "core_structure_count": 11, "core_theorem_count": 47, "core_theorems_by_layer": {"L0": 9, "L1": 17, "L2E": 9, "L2H": 12}, "gclass_count": 5, "generated_structure_count": 5, "generated_theorem_count": 17, "include_local": false, "int_dependent_count": 0, "local_case_count": 0, "polysemy_terms": ["conservation", "stability", "守恒", "稳定"], "rejected_count": 4, "segmented_def_count": 27, "theorems_by_layer": {"L0": 11, "L1": 21, "L2E": 13, "L2H": 19}, "total_structure_count": 16, "total_theorem_count": 64}, "theorems": [{"doc": "L0 定理：语义三分穷尽性（任何理论与目标命题必居正蕴涵、负蕴涵或语义待定三者之一）。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 108, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.semantic_trichotomy_exhaustive", "role": "theorem", "short_name": "semantic_trichotomy_exhaustive"}, {"doc": "L0 定理：在理论可满足前提下，正蕴涵、负蕴涵与语义待定三分支两两互斥。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 119, "linked_case_ids": ["CAE-L0-0002"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.semantic_trichotomy_disjoint", "role": "theorem", "short_name": "semantic_trichotomy_disjoint"}, {"doc": "L0 有限见证：未指定自由变元的开放状态严格处于语义待定分支，不可擅自二值闭合。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 131, "linked_case_ids": ["CAE-L0-0002", "CAE-L2H-0004"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.open_variable_undetermined_witness", "role": "counterexample", "short_name": "open_variable_undetermined_witness"}, {"doc": "L0 定理：全称量词论域反变性（超域上成立的全称命题向子域收缩保持成立）。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 141, "linked_case_ids": ["CAE-L0-0003", "CAE-L2E-0004"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.forall_domain_antitone", "role": "theorem", "short_name": "forall_domain_antitone"}, {"doc": "L0 反例：非空子域上的全称成立不能无条件外推至更大超域。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 149, "linked_case_ids": ["CAE-L0-0003", "CAE-L2E-0002", "CAE-L2E-0004"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.forall_domain_overreach_counterexample", "role": "counterexample", "short_name": "forall_domain_overreach_counterexample"}, {"doc": "L0 反例：空定义域上的全称命题恒真但并不蕴含存在实例。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 164, "linked_case_ids": ["CAE-L0-0004"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.empty_domain_forall_not_entails_exists", "role": "counterexample", "short_name": "empty_domain_forall_not_entails_exists"}, {"doc": "L0 定理：下位附加约束合取反驳界（合取不可满足且上位在模型 m 成立时，在 m 处否定附加约束且上位仍可满足）。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 173, "linked_case_ids": ["CAE-L0-0001"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.subordinate_conjunction_refutation_scope", "role": "theorem", "short_name": "subordinate_conjunction_refutation_scope"}, {"doc": "L0 定理：下位具体表示实例失效时，若存在同上位状态的替代实现，上位理论与可行实现族均保持可满足。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 181, "linked_case_ids": ["CAE-L0-0001"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.subordinate_realization_failure_preserves_upper", "role": "theorem", "short_name": "subordinate_realization_failure_preserves_upper"}, {"doc": "L0 有限非空见证：上位理论与下位约束各自可满足而合取不可满足时，上位理论并未被反驳。", "file": "lean/CoreSignatures.lean", "layer": "L0", "line": 197, "linked_case_ids": ["CAE-L0-0001"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.subordinate_failure_not_refutes_upper_witness", "role": "counterexample", "short_name": "subordinate_failure_not_refutes_upper_witness"}, {"doc": "结构体 OrderedValueDomain 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 255, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.orderedValueDomain_nonempty", "role": "nonempty", "short_name": "orderedValueDomain_nonempty"}, {"doc": "结构体 AdditiveCancelGroup 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 288, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.additiveCancelGroup_nonempty", "role": "nonempty", "short_name": "additiveCancelGroup_nonempty"}, {"doc": "", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 333, "linked_case_ids": ["CAE-L1-0001"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.sublevel_step_intro", "role": "theorem", "short_name": "sublevel_step_intro"}, {"doc": "结构体 CoerciveBridge 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 349, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.coerciveBridge_nonempty", "role": "nonempty", "short_name": "coerciveBridge_nonempty"}, {"doc": "L1 定理：泛函子水平集保持配合显式单调强制转换条件推出误差上界 E(u1) ≤ gap(Phi(u0))。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 360, "linked_case_ids": ["CAE-L1-0008"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.coercive_sublevel_to_error_bound", "role": "theorem", "short_name": "coercive_sublevel_to_error_bound"}, {"doc": "L1 反例：缺乏误差强制转换条件时，泛函严格下降不能推出离散误差满足给定上界。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 370, "linked_case_ids": ["CAE-L1-0002", "CAE-L2E-0003"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.unbridged_decrease_not_error_bound", "role": "counterexample", "short_name": "unbridged_decrease_not_error_bound"}, {"doc": "结构体 InverseStability 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 396, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.inverseStability_nonempty", "role": "nonempty", "short_name": "inverseStability_nonempty"}, {"doc": "L1 定理：由离散算子逆有界性与局部截断残差界 R(u) ≤ b 共同推出离散解误差上界 E(u) ≤ gain(b)（不含物理假设）。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 408, "linked_case_ids": ["CAE-L1-0003"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.discrete_error_upper_bound", "role": "theorem", "short_name": "discrete_error_upper_bound"}, {"doc": "L1 反例：无单射条件时，残差为零不能推出解唯一。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 418, "linked_case_ids": ["CAE-L1-0004", "CAE-L2E-0005"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.zero_residual_nonunique_counterexample", "role": "counterexample", "short_name": "zero_residual_nonunique_counterexample"}, {"doc": "L1 无穷域构造性反例（以 Nat 为指标）：无穷论域上的逐点收敛量词次序不蕴含一致收敛量词次序。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 424, "linked_case_ids": ["CAE-L1-0005"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.pointwise_not_uniform_quantifier_order", "role": "counterexample", "short_name": "pointwise_not_uniform_quantifier_order"}, {"doc": "L1 无穷网格族构造性反例（无除法整式尺度表示）：逐网格成立单调保零逆有界误差控制且残差随加密趋零，若增益因子随网格加密发散，仍不能推出误差随网格加密趋零。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 433, "linked_case_ids": ["CAE-L1-0010"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.per_mesh_bound_not_uniform_mesh_convergence", "role": "counterexample", "short_name": "per_mesh_bound_not_uniform_mesh_convergence"}, {"doc": "结构体 IdempotentLinearProj 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 463, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.idempotentLinearProj_nonempty", "role": "nonempty", "short_name": "idempotentLinearProj_nonempty"}, {"doc": "L1 定理：幂等线性投影在叠加核空间扰动时保持像不变。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 476, "linked_case_ids": ["CAE-L1-0007"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.idempotent_proj_preserves_component", "role": "theorem", "short_name": "idempotent_proj_preserves_component"}, {"doc": "L1 定理：对投影像叠加零空间扰动后再次投影，由幂等性与线性性仍回到原像。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 485, "linked_case_ids": ["CAE-L1-0007"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.idempotent_proj_fixes_image_with_kernel_perturbation", "role": "theorem", "short_name": "idempotent_proj_fixes_image_with_kernel_perturbation"}, {"doc": "L1 有限反例（无除法整式表示）：弯曲抛物线流形 y = x^2 上两点的弦中点脱离流形。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 498, "linked_case_ids": ["CAE-L1-0009"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.curved_parabola_chord_off_manifold_counterexample", "role": "counterexample", "short_name": "curved_parabola_chord_off_manifold_counterexample"}, {"doc": "L1 纯代数恒等式：任意可交换可消去加法群中反对称对偶项在相邻求和时精确抵消。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 508, "linked_case_ids": ["CAE-L1-0006", "CAE-L2H-0004"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.antisymmetric_pair_sum_cancels", "role": "theorem", "short_name": "antisymmetric_pair_sum_cancels"}, {"doc": "L1 纯代数定理：任意有限列表上的成对反对称接触交换总和恒为零元。", "file": "lean/CoreSignatures.lean", "layer": "L1", "line": 533, "linked_case_ids": ["CAE-L1-0006"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.antisym_contact_exchange_cancels", "role": "theorem", "short_name": "antisym_contact_exchange_cancels"}, {"doc": "结构体 PositiveVolumeRegion 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 561, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.positiveVolumeRegion_nonempty", "role": "nonempty", "short_name": "positiveVolumeRegion_nonempty"}, {"doc": "", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 570, "linked_case_ids": ["CAE-L2H-0001"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero", "role": "theorem", "short_name": "positiveVolumeRegion_vol_ne_zero"}, {"doc": "结构体 GalileanBoost 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 593, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.galileanBoost_nonempty", "role": "nonempty", "short_name": "galileanBoost_nonempty"}, {"doc": "L2H 定理：任意维速度加法群在常速度伽利略平移下相对速度差严格不变。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 602, "linked_case_ids": ["CAE-L2H-0002"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.galilean_boost_rel_velocity_invariant", "role": "theorem", "short_name": "galilean_boost_rel_velocity_invariant"}, {"doc": "L2H 定理：在正体积控制区域与正质量伽利略平移假设下，相邻控制体公共界面的反对称通量精确抵消。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 612, "linked_case_ids": ["CAE-L2H-0003"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.adjacent_control_volume_flux_cancels", "role": "theorem", "short_name": "adjacent_control_volume_flux_cancels"}, {"doc": "结构体 MeasurableEosTransportHyp 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 643, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.measurableEosTransportHyp_nonempty", "role": "nonempty", "short_name": "measurableEosTransportHyp_nonempty"}, {"doc": "L2H 定理：在可测状态方程与输运符号假设下，可容许状态的物态闭合唯一且黏性、导热系数非负。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 659, "linked_case_ids": ["CAE-L2H-0005"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.measurable_eos_determines_closure", "role": "theorem", "short_name": "measurable_eos_determines_closure"}, {"doc": "结构体 PhaseChangeJumpAssumptions 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 682, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.phaseChangeJumpAssumptions_nonempty", "role": "nonempty", "short_name": "phaseChangeJumpAssumptions_nonempty"}, {"doc": "L2H 定理（无分母形式）：在无界面应力抵消且乘法无零因子条件下，非零跨相质量通量与相密度不等排除零压力跳跃。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 698, "linked_case_ids": ["CAE-L2H-0006"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.phase_change_blocks_zero_pressure_jump", "role": "theorem", "short_name": "phase_change_blocks_zero_pressure_jump"}, {"doc": "L2H 定理：由显式相变界面法向动量平衡假设结构体直接推出法向压力跳跃非零元。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 725, "linked_case_ids": ["CAE-L2H-0006"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.phase_change_jump_assumptions_nonzero", "role": "theorem", "short_name": "phase_change_jump_assumptions_nonzero"}, {"doc": "L2H 有限见证（无分母形式）：存在正相密度、非零跨界面质量通量与法向动量跳跃满足 Δp·ρ1·ρ2 = j^2·(ρ1 - ρ2) 且 Δp ≠ 0。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 734, "linked_case_ids": ["CAE-L2H-0006"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.phase_change_pressure_jump_nonzero_witness", "role": "counterexample", "short_name": "phase_change_pressure_jump_nonzero_witness"}, {"doc": "L2H 区分见证（j=4, ρ1=2, ρ2=1, Δp=8）：严格区分二次通量跳跃 Δp·ρ1·ρ2 = j^2·(ρ1 - ρ2) 与误漏平方项的线性乘积 j·ρ1·ρ2。", "file": "lean/CoreSignatures.lean", "layer": "L2H", "line": 745, "linked_case_ids": ["CAE-L2H-0006"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.phase_change_pressure_jump_squared_flux_witness", "role": "counterexample", "short_name": "phase_change_pressure_jump_squared_flux_witness"}, {"doc": "结构体 ManyToOneMap 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 765, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.manyToOneMap_nonempty", "role": "nonempty", "short_name": "manyToOneMap_nonempty"}, {"doc": "L2E 定理：若两个样本在多对一映射下同像而目标性质相反，则任何仅经像空间判定的谓词无法与目标性质等价。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 773, "linked_case_ids": ["CAE-L2E-0001", "CAE-L2E-0002"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.many_to_one_indistinguishable", "role": "theorem", "short_name": "many_to_one_indistinguishable"}, {"doc": "L2E 构造性定理（零公理）：多个代理若仅观测同一有损表征映射的像，其合取判定仍经由同一映射分解。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 791, "linked_case_ids": ["CAE-L2E-0006"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.multi_agent_same_repr_conjunction_still_factored", "role": "theorem", "short_name": "multi_agent_same_repr_conjunction_still_factored"}, {"doc": "L2E 推论：两个以上代理共享同一有损表征时，其合取一致仍无法分辨同像异质样本。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 805, "linked_case_ids": ["CAE-L2E-0006"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.multi_agent_same_repr_still_indistinguishable", "role": "theorem", "short_name": "multi_agent_same_repr_still_indistinguishable"}, {"doc": "结构体 HolisticTestBundle 的公开零前提 Nonempty 可满足性见证。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 834, "linked_case_ids": [], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.holisticTestBundle_nonempty", "role": "nonempty", "short_name": "holisticTestBundle_nonempty"}, {"doc": "L2E 定理：复合假设观测失配仅否定“上位模型 ∧ 辅助通道”合取，不自动单向归咎于上位模型。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 845, "linked_case_ids": ["CAE-L2E-0007"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.duhem_quine_conjunction_refutation_only", "role": "theorem", "short_name": "duhem_quine_conjunction_refutation_only"}, {"doc": "L2E 有限双侧见证：同一观测检验包下，失配既可源于辅助通道失效（上位有效），也可源于上位失效（辅助有效）。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 853, "linked_case_ids": ["CAE-L2E-0007"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.duhem_quine_mismatch_not_unique_to_hyp", "role": "counterexample", "short_name": "duhem_quine_mismatch_not_unique_to_hyp"}, {"doc": "L2E 定理：全周期非负成本优势充分条件蕴含非空达标以及在线、离线加发现与各单项均不高于基准全周期开销。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 885, "linked_case_ids": ["CAE-L2E-0009"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.full_lifecycle_discovery_cost_comparison", "role": "theorem", "short_name": "full_lifecycle_discovery_cost_comparison"}, {"doc": "L2E 有限反例：仅在线单步开销低于基准不能推出含离线制备与结构发现/失败试探的全周期成本更优。", "file": "lean/CoreSignatures.lean", "layer": "L2E", "line": 932, "linked_case_ids": ["CAE-L2E-0003", "CAE-L2E-0008"], "module": "CoreSignatures", "qualified_name": "CaeAxioms.Core.online_only_speedup_not_full_lifecycle_advantage", "role": "counterexample", "short_name": "online_only_speedup_not_full_lifecycle_advantage"}, {"doc": "[L0/T 定理] 全称量词论域反变性 (h_b427c1732520)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L0", "line": 43, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_b427c1732520", "role": "theorem", "short_name": "thm_h_b427c1732520"}, {"doc": "[L0/T 定理] 下位附加约束合取反驳界 (h_90bac4c0df18)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L0", "line": 51, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_90bac4c0df18", "role": "theorem", "short_name": "thm_h_90bac4c0df18"}, {"doc": "[L1/T 定理] 离散解误差上界 (h_e64b8f21fa08)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L1", "line": 97, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_e64b8f21fa08", "role": "theorem", "short_name": "thm_h_e64b8f21fa08"}, {"doc": "[L1/T 定理] 泛函误差强制转换条件 (h_417176ddb439)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L1", "line": 107, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_417176ddb439", "role": "theorem", "short_name": "thm_h_417176ddb439"}, {"doc": "[L1/T 定理] 幂等线性投影零空间保持 (h_68491667da91)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L1", "line": 116, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_68491667da91", "role": "theorem", "short_name": "thm_h_68491667da91"}, {"doc": "[L1/T 定理] 反对称对偶项求和抵消恒等式 (h_90cc97f4a554)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L1", "line": 123, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_90cc97f4a554", "role": "theorem", "short_name": "thm_h_90cc97f4a554"}, {"doc": "结构体 Hyp_h_55e1e5034c0b 的公开零前提 Nonempty 可满足性见证。", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 139, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.hyp_h_55e1e5034c0b_nonempty", "role": "nonempty", "short_name": "hyp_h_55e1e5034c0b_nonempty"}, {"doc": "结构体 Hyp_h_db9ddb911819 的公开零前提 Nonempty 可满足性见证。", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 156, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.hyp_h_db9ddb911819_nonempty", "role": "nonempty", "short_name": "hyp_h_db9ddb911819_nonempty"}, {"doc": "[L2H/T 定理] 相邻控制体界面通量抵消 (h_e9dd8b9f8d95)；传递依赖假设：有限区域广延量可加假设、正质量伽利略变换不变性假设", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 164, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_e9dd8b9f8d95", "role": "theorem", "short_name": "thm_h_e9dd8b9f8d95"}, {"doc": "结构体 Hyp_h_06087b34510a 的公开零前提 Nonempty 可满足性见证。", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 192, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.hyp_h_06087b34510a_nonempty", "role": "nonempty", "short_name": "hyp_h_06087b34510a_nonempty"}, {"doc": "结构体 Hyp_h_20040cd35d57 的公开零前提 Nonempty 可满足性见证。", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 210, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.hyp_h_20040cd35d57_nonempty", "role": "nonempty", "short_name": "hyp_h_20040cd35d57_nonempty"}, {"doc": "结构体 Hyp_h_28652b0b011a 的公开零前提 Nonempty 可满足性见证。", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 226, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.hyp_h_28652b0b011a_nonempty", "role": "nonempty", "short_name": "hyp_h_28652b0b011a_nonempty"}, {"doc": "[L2H/T 定理] 相变界面法向动量跳跃条件 (h_a1a8a844d547)；传递依赖假设：相变界面法向动量平衡假设、有限区域广延量可加假设、正质量伽利略变换不变性假设", "file": "lean/GeneratedLexicon.lean", "layer": "L2H", "line": 236, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_a1a8a844d547", "role": "theorem", "short_name": "thm_h_a1a8a844d547"}, {"doc": "[L2E/T 定理] 多对一映射不可区分性 (h_699f612e1542)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L2E", "line": 248, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_699f612e1542", "role": "theorem", "short_name": "thm_h_699f612e1542"}, {"doc": "[L2E/T 定理] 同源有损表征多代理合取不可分性 (h_a5d8c1eaefb0)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L2E", "line": 264, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_a5d8c1eaefb0", "role": "theorem", "short_name": "thm_h_a5d8c1eaefb0"}, {"doc": "[L2E/T 定理] 复合假设观测失配归因非唯一性 (h_d8b96f79dbbd)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L2E", "line": 272, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_d8b96f79dbbd", "role": "theorem", "short_name": "thm_h_d8b96f79dbbd"}, {"doc": "[L2E/T 定理] 全周期总计算成本比较条件 (h_f7aeace8c355)；传递依赖假设：无（纯逻辑或纯数学定理）", "file": "lean/GeneratedLexicon.lean", "layer": "L2E", "line": 281, "linked_case_ids": [], "module": "GeneratedLexicon", "qualified_name": "CaeAxioms.Generated.thm_h_f7aeace8c355", "role": "theorem", "short_name": "thm_h_f7aeace8c355"}]}</script>
+<script>
+(() => {
+  const DATA = JSON.parse(document.getElementById("axiom-panorama-data").textContent);
+  const conceptByCid = new Map(DATA.concepts.map((c) => [c.cid, c]));
+  const theoremByName = new Map(DATA.theorems.map((t) => [t.qualified_name, t]));
+  const caseById = new Map(DATA.cases.map((c) => [c.case_id, c]));
+
+  const esc = (v) => String(v == null ? "" : v)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+  const layerPillClass = (layer) => {
+    if (layer === "L0" || layer === "L1") return "pill-primary";
+    if (layer === "L2H") return "pill-warn";
+    if (layer === "L2E") return "pill-accent";
+    if (layer === "X") return "pill-danger";
+    return "";
+  };
+
+  const kindLabel = (kind) => ({
+    positive: "正例",
+    counterexample: "反例",
+    fallacy: "谬误",
+  }[kind] || kind);
+
+  const kindPillClass = (kind) => ({
+    positive: "pill-ok",
+    counterexample: "pill-warn",
+    fallacy: "pill-danger",
+  }[kind] || "");
+
+  const roleLabel = (role) => ({
+    theorem: "核心或导出定理",
+    counterexample: "反例与区分见证",
+    nonempty: "Nonempty 可满足性见证",
+  }[role] || role);
+
+  const catLabel = (cat) => ({
+    P: "P · 原始概念",
+    D: "D · 等价定义",
+    T: "T · 已证定理",
+    H: "H · 可选假设",
+    X: "X · 禁用含混词",
+  }[cat] || cat);
+
+  // 主题切换
+  const rootEl = document.documentElement;
+  document.getElementById("themeToggle").addEventListener("click", () => {
+    const current = rootEl.getAttribute("data-theme");
+    if (current === "dark") {
+      rootEl.setAttribute("data-theme", "light");
+    } else if (current === "light") {
+      rootEl.setAttribute("data-theme", "dark");
+    } else {
+      const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      rootEl.setAttribute("data-theme", prefersDark ? "light" : "dark");
+    }
+  });
+
+  // 标签页切换
+  const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
+  const panels = Array.from(document.querySelectorAll(".panel"));
+  function activateTab(tabId) {
+    tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
+    panels.forEach((p) => p.classList.toggle("active", p.id === "panel-" + tabId));
+  }
+  tabBtns.forEach((btn) => btn.addEventListener("click", () => activateTab(btn.dataset.tab)));
+
+  // 跨页联动状态
+  const state = {
+    selectedCid: DATA.concepts.length ? DATA.concepts[0].cid : "",
+    conceptLayer: "ALL",
+    conceptCat: "ALL",
+    conceptQuery: "",
+    leanModule: "ALL",
+    leanLayer: "ALL",
+    leanRole: "ALL",
+    leanQuery: "",
+    highlightTheorem: "",
+    caseLayer: "ALL",
+    caseKind: "ALL",
+    caseQuery: "",
+    highlightCase: "",
+  };
+
+  function jumpToConcept(cid) {
+    if (!conceptByCid.has(cid)) return;
+    state.selectedCid = cid;
+    state.conceptLayer = "ALL";
+    state.conceptCat = "ALL";
+    state.conceptQuery = "";
+    renderConcepts();
+    activateTab("concepts");
+  }
+
+  function jumpToTheorem(qname) {
+    if (!theoremByName.has(qname)) return;
+    state.leanModule = "ALL";
+    state.leanLayer = "ALL";
+    state.leanRole = "ALL";
+    state.leanQuery = qname;
+    state.highlightTheorem = qname;
+    renderLean();
+    activateTab("lean");
+  }
+
+  function jumpToCase(caseId) {
+    if (!caseById.has(caseId)) return;
+    state.caseLayer = "ALL";
+    state.caseKind = "ALL";
+    state.caseQuery = caseId;
+    state.highlightCase = caseId;
+    renderCases();
+    activateTab("cases");
+  }
+
+  // 标签页一：五层架构、五级受控词类、内核检查与确定性边界
+  function renderArch() {
+    const s = DATA.summary;
+    const g = DATA.grammar;
+    const lc = s.concepts_by_layer;
+    const lt = s.core_theorems_by_layer;
+    const lcase = s.cases_by_layer;
+
+    const layerCards = [
+      {
+        key: "L0",
+        title: "形式逻辑与上下位边界",
+        meta: `${lc.L0 || 0} 概念 · ${lt.L0 || 0} 核心定理 · ${lcase.L0 || 0} 案例`,
+        desc: "全显式多态类型承载，零具体算术载体引用。覆盖集合、元素、命题、映射、蕴涵、语义三分待定状态、全称论域反变性与下位附加约束合取反驳界。",
+      },
+      {
+        key: "L1",
+        title: "多态纯数学与有限计算",
+        meta: `${lc.L1 || 0} 概念 · ${lt.L1 || 0} 核心定理 · ${lcase.L1 || 0} 案例`,
+        desc: "以 OrderedValueDomain、AdditiveCancelGroup 与抽象区域 AbstractRegion 为载体，区分泛函单步不增、强制转换界、逆有界误差上界、逐网格界与网格族一致收敛及幂等线性投影。L1.Int 仅用于计数与有限见证，被依赖数为 0。",
+      },
+      {
+        key: "L2H",
+        title: "连续介质可选建模假设（与 L2E 并行）",
+        meta: `${lc.L2H || 0} 概念 · ${lt.L2H || 0} 核心定理 · ${lcase.L2H || 0} 案例`,
+        desc: "与 L2E 互不引用。正体积广延量可加、正质量伽利略平移、不可压缩简化、可测状态方程与输运符号、相变界面法向动量平衡均登记为 H 类假设并显式列出待定项，不写作无条件数学定理。",
+      },
+      {
+        key: "L2E",
+        title: "观测推断与全周期成本（与 L2H 并行）",
+        meta: `${lc.L2E || 0} 概念 · ${lt.L2E || 0} 核心定理 · ${lcase.L2E || 0} 案例`,
+        desc: "覆盖多对一映射不可区分性、多代理同源有损表征合取不可分性、标定与确认数据分离、复合假设观测失配归因非唯一性以及含离线制备与结构发现的全周期总计算成本比较。",
+      },
+    ];
+
+    const prepsHtml = Object.entries(g.g4_prepositions || {}).map(([k, v]) =>
+      `<tr><td><code>${esc(k)}</code></td><td>${esc(v.label)}</td><td>${(v.markers || []).map((m) => `<code>${esc(m)}</code>`).join(" ")}</td></tr>`
+    ).join("");
+
+    const panel = document.getElementById("panel-arch");
+    panel.innerHTML = `
+      <div class="card stack-sm">
+        <div class="row-between">
+          <h2>五层单向偏序与防污染隔离边界</h2>
+          <span class="mono muted">L0 → L1 → (L2H ∥ L2E) → L3 ｜ 隔离层 X</span>
+        </div>
+        <div class="grid-4">
+          ${layerCards.map((c) => `
+            <div class="subcard stack-sm">
+              <div class="row-between">
+                <span class="pill ${layerPillClass(c.key)}">${esc(c.key)}</span>
+                <span class="muted">${esc(c.meta)}</span>
+              </div>
+              <h3>${esc(c.title)}</h3>
+              <p class="muted">${esc(c.desc)}</p>
+            </div>
+          `).join("")}
+        </div>
+        <div class="grid-2">
+          <div class="subcard stack-sm">
+            <div class="row-between">
+              <span class="pill">L3 · 下游课题专属层</span>
+              <span class="muted">单向只进不出 · 存放于课题仓库</span>
+            </div>
+            <p class="muted">承载具体课题的方程组、边界条件、现役数据批次与下位离散表示边界（<code>.cae/project_anchors.md</code>），严禁反向写入公共 <code>L0–L2E</code> 词表或基线案例库。</p>
+          </div>
+          <div class="subcard stack-sm">
+            <div class="row-between">
+              <span class="pill pill-danger">X · 禁用含混词隔离层（${lc.X || 0} 项）</span>
+              <span class="muted">禁止任何有效概念依赖</span>
+            </div>
+            <p class="muted">显式登记逻辑断裂、缺乏无条件闭合适定性或无定量跨尺度推演的含混词（如热力学熵、无黏熵条件、定性跨尺度极限自动导出），在文稿核查与词表切分阶段自动拦阻。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card stack-sm">
+          <h2>运行期 100% 确定性与外围三处语义边界</h2>
+          <p class="muted">公理机器的核心核验引擎由纯确定性脚本与 Lean 4.36.0 编译器执行，运行期间不调用大模型，不受概率采样或生成幻觉影响；但以下外围三处仍须研究者把关：</p>
+          <table class="kv-table">
+            <tbody>
+              <tr>
+                <th>内部核验期</th>
+                <td><code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-panorama --check</code>、<code>audit-anchors</code>、<code>audit-lean --run-lean</code> 均为确定性程序计算与内核重放，零模型参与。</td>
+              </tr>
+              <tr>
+                <th>边界一：启动与转述</th>
+                <td>命令是否实际触发以及对标准输出结果的转述仍依赖客户端或对话层；须直接查验命令行退出码与原始 JSON 输出。</td>
+              </tr>
+              <tr>
+                <th>边界二：自然语言起草</th>
+                <td>科研草案、<code>.lexlock.json</code> 声明表与 <code>project_anchors.draft.md</code> 的内容起草与归类属于语义决策，工具负责校验格式、指针、禁忌词与前提闭包，不能替研究者判断物理建模取舍。</td>
+              </tr>
+              <tr>
+                <th>边界三：上游定理语义</th>
+                <td>Lean 内核重放确保逻辑推导无漏洞且仅依赖允许标准公理，但手写 <code>CoreSignatures.lean</code> 定理陈述是否准确对应科学问题，仍需人工审定。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card stack-sm">
+          <h2>Lean 4.36.0 内核重放核查项（KernelAudit.lean）</h2>
+          <p class="muted">编译 <code>CoreSignatures.lean</code> 与单源导出的 <code>GeneratedLexicon.lean</code> 后，以 <code>trustLevel = 0</code>、<code>loadExts = false</code> 执行 <code>Kernel.Environment.replay</code>，并逐项核查：</p>
+          <table class="kv-table">
+            <tbody>
+              <tr><th>固定版本与白名单</th><td>精确匹配 Lean <code>4.36.0</code>；仅允许导入 <code>Init</code>（以及导出模块的 <code>CoreSignatures</code>）。</td></tr>
+              <tr><th>允许标准公理集</th><td>${(s.allowed_lean_axioms || []).map((a) => `<code>${esc(a)}</code>`).join(" ")}（严禁任何自定义 <code>axiom</code>）。</td></tr>
+              <tr><th>九项零容忍声明</th><td><code>axiom</code>、<code>opaque</code>、<code>unsafe</code>、<code>implemented_by</code>、<code>extern</code>、<code>csimp</code>、<code>init</code>、隐式或类型类绑定参数、空洞定理数组全部为空。</td></tr>
+              <tr><th>可满足性见证</th><td>全部 <strong>${s.total_structure_count}</strong> 个公开结构体均经内核确认附带公开零前提 <code>Nonempty</code> 定理。</td></tr>
+              <tr><th>机械同步锁</th><td><code>install.py --verify-charter</code> 与双平台持续集成同步核查 <code>export-lean --check</code> 与 <code>export-panorama --check</code>。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <div class="row-between">
+          <h2>五级受控词类与语法约束（grammar_core.json）</h2>
+          <span class="mono muted">schema: ${esc(g.schema)}</span>
+        </div>
+        <div class="grid-2">
+          <div class="subcard stack-sm">
+            <h3>G4 必有介词结构</h3>
+            <table class="kv-table">
+              <thead><tr><th>标记</th><th>结构模式</th><th>界定词</th></tr></thead>
+              <tbody>${prepsHtml}</tbody>
+            </table>
+          </div>
+          <div class="subcard stack-sm">
+            <h3>受控逻辑词与禁用跳跃词</h3>
+            <p class="muted"><strong>G1 受控逻辑词（${(g.g1_logic_tokens || []).length} 项）：</strong>${(g.g1_logic_tokens || []).map((w) => `<code>${esc(w)}</code>`).join(" ")}</p>
+            <p class="muted"><strong>禁用跳跃连接词：</strong>${(g.banned_connectives || []).map((w) => `<code>${esc(w)}</code>`).join(" ")}</p>
+            <p class="muted"><strong>禁用模糊程度副词：</strong>${(g.banned_degree_modifiers || []).map((w) => `<code>${esc(w)}</code>`).join(" ")}</p>
+            <p class="muted"><strong>禁用笼统语境短语：</strong>${(g.banned_vague_under_phrases || []).map((w) => `<code>${esc(w)}</code>`).join(" ")}</p>
+            <p class="muted"><strong>禁止对可选假设使用的强推演动词：</strong>${(g.illegal_hypothesis_derivation_verbs || []).map((w) => `<code>${esc(w)}</code>`).join(" ")}</p>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // 标签页二：受控词表与依赖闭包
+  function renderConcepts() {
+    const panel = document.getElementById("panel-concepts");
+    const q = state.conceptQuery.trim().toLowerCase();
+    const filtered = DATA.concepts.filter((c) => {
+      if (state.conceptLayer !== "ALL" && c.layer !== state.conceptLayer) return false;
+      if (state.conceptCat !== "ALL" && c.cat !== state.conceptCat) return false;
+      if (q) {
+        const hay = [
+          c.cid, c.name_zh, c.layer, c.cat, c.gclass, c.seed_key, c.lean_binding,
+          c.def_zh, c.disambig_zh, c.reject_reason, ...(c.aliases_zh || []),
+        ].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.some((c) => c.cid === state.selectedCid) && filtered.length) {
+      state.selectedCid = filtered[0].cid;
+    }
+    const sel = conceptByCid.get(state.selectedCid) || null;
+
+    const listHtml = filtered.length ? filtered.map((c) => `
+      <button type="button" class="item-btn ${c.cid === state.selectedCid ? "selected" : ""}" data-cid="${esc(c.cid)}">
+        <div class="row-between">
+          <strong>${esc(c.name_zh)}</strong>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <span class="pill ${layerPillClass(c.layer)}">${esc(c.layer)}</span>
+            <span class="pill">${esc(c.cat)}</span>
+            <span class="pill">${esc(c.gclass)}</span>
+          </div>
+        </div>
+        <div class="muted mono" style="margin-top:4px;">${esc(c.cid)} · rank ${c.rank}${c.lean_binding ? " · " + esc(c.lean_binding) : ""}</div>
+        ${c.def_zh ? `<div class="muted" style="margin-top:4px;">${esc(c.def_zh)}</div>` : (c.reject_reason ? `<div class="muted" style="margin-top:4px;">禁用原因：${esc(c.reject_reason)}</div>` : "")}
+      </button>
+    `).join("") : `<div class="empty">当前筛选条件下无匹配概念。</div>`;
+
+    let detailHtml = `<div class="empty">请从左侧选择概念以查看结构摘要、依赖闭包与关联案例。</div>`;
+    if (sel) {
+      const paramsHtml = (sel.params || []).length
+        ? sel.params.map((p) => `<code>${esc(p.name)} : ${esc(p.type_name_zh || p.type_cid)}${p.prep ? " [" + esc(p.prep) + "]" : ""}</code>`).join(" ")
+        : `<span class="muted">无显式形参</span>`;
+      const makeCidChips = (cids, emptyText) => cids.length
+        ? `<div class="chip-list">${cids.map((id) => {
+            const node = conceptByCid.get(id);
+            const label = node ? `${node.name_zh} (${node.layer}/${node.cat})` : id;
+            return `<button type="button" class="link-chip" data-jump-cid="${esc(id)}">${esc(label)}</button>`;
+          }).join("")}</div>`
+        : `<p class="muted">${esc(emptyText)}</p>`;
+      const caseChips = (sel.linked_case_ids || []).length
+        ? `<div class="chip-list">${sel.linked_case_ids.map((id) => `<button type="button" class="link-chip" data-jump-case="${esc(id)}">${esc(id)}</button>`).join("")}</div>`
+        : `<p class="muted">暂无直接绑定案例</p>`;
+      const unspecList = (sel.inherited_unspecified || []).length
+        ? `<ul style="margin:6px 0 0 18px;padding:0;">${sel.inherited_unspecified.map((u) => `<li>${esc(u)}</li>`).join("")}</ul>`
+        : `<p class="muted">无未闭合待定项（纯逻辑、纯数学定义或原始承载）</p>`;
+
+      detailHtml = `
+        <div class="stack-sm">
+          <div class="row-between">
+            <h2>${esc(sel.name_zh)}</h2>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <span class="pill ${layerPillClass(sel.layer)}">${esc(sel.layer)}</span>
+              <span class="pill">${esc(catLabel(sel.cat))}</span>
+              <span class="pill">${esc(sel.gclass)}</span>
+            </div>
+          </div>
+          <table class="kv-table">
+            <tbody>
+              <tr><th>结构摘要 CID</th><td><code>${esc(sel.cid)}</code>（序号 rank ${sel.rank}）</td></tr>
+              <tr><th>种子键与绑定</th><td>${sel.seed_key ? `<code>${esc(sel.seed_key)}</code> · ` : ""}${sel.lean_binding ? `<code>${esc(sel.lean_binding)}</code>` : `<span class="muted">无 Lean 导出绑定（禁用层）</span>`}</td></tr>
+              <tr><th>同义别名</th><td>${(sel.aliases_zh || []).length ? sel.aliases_zh.map((a) => `<code>${esc(a)}</code>`).join(" ") : `<span class="muted">无</span>`}</td></tr>
+              <tr><th>显式参数签名</th><td>${paramsHtml}</td></tr>
+              ${sel.def_zh ? `<tr><th>受控定义句</th><td>${esc(sel.def_zh)}</td></tr>` : ""}
+              ${sel.disambig_zh ? `<tr><th>消歧说明</th><td>${esc(sel.disambig_zh)}</td></tr>` : ""}
+              ${sel.reject_reason ? `<tr><th>禁用依据</th><td style="color:var(--danger);">${esc(sel.reject_reason)}</td></tr>` : ""}
+            </tbody>
+          </table>
+          <div class="subcard">
+            <h3>上游传递依赖概念（${sel.upstream_cids.length}）</h3>
+            ${makeCidChips(sel.upstream_cids, "无上游概念依赖（起始原始概念或禁用项）")}
+          </div>
+          <div class="subcard">
+            <h3>下游依赖本概念的条目（${sel.dependent_cids.length}）</h3>
+            ${makeCidChips(sel.dependent_cids, "当前无下游概念依赖本条目")}
+          </div>
+          <div class="subcard">
+            <h3>传递继承的可选建模假设（${sel.inherited_hypotheses.length}）</h3>
+            ${makeCidChips(sel.inherited_hypotheses, "无传递继承的 H 类物理或经验假设")}
+          </div>
+          <div class="subcard">
+            <h3>累计未闭合待定项（${sel.inherited_unspecified.length}）</h3>
+            ${unspecList}
+          </div>
+          <div class="subcard">
+            <h3>关联正反案例（${sel.linked_case_ids.length}）</h3>
+            ${caseChips}
+          </div>
+        </div>
+      `;
+    }
+
+    panel.innerHTML = `
+      <div class="card">
+        <div class="filters">
+          <input type="search" id="conceptSearch" placeholder="检索概念中文名、cid、别名、lean_binding 或定义句..." value="${esc(state.conceptQuery)}">
+          <select id="conceptLayer">
+            <option value="ALL">全部层级</option>
+            ${["L0", "L1", "L2H", "L2E", "X"].map((ly) => `<option value="${ly}" ${state.conceptLayer === ly ? "selected" : ""}>${ly}</option>`).join("")}
+          </select>
+          <select id="conceptCat">
+            <option value="ALL">全部类别</option>
+            ${["P", "D", "T", "H", "X"].map((ct) => `<option value="${ct}" ${state.conceptCat === ct ? "selected" : ""}>${catLabel(ct)}</option>`).join("")}
+          </select>
+          <span class="muted">匹配 <strong>${filtered.length}</strong> / ${DATA.concepts.length}</span>
+        </div>
+        <div class="split-2">
+          <div class="list-scroll">${listHtml}</div>
+          <div class="card detail-sticky">${detailHtml}</div>
+        </div>
+      </div>
+    `;
+
+    const searchEl = document.getElementById("conceptSearch");
+    searchEl.addEventListener("input", (e) => {
+      state.conceptQuery = e.target.value;
+      const pos = e.target.selectionStart;
+      renderConcepts();
+      const next = document.getElementById("conceptSearch");
+      next.focus();
+      if (pos != null) next.setSelectionRange(pos, pos);
+    });
+    document.getElementById("conceptLayer").addEventListener("change", (e) => { state.conceptLayer = e.target.value; renderConcepts(); });
+    document.getElementById("conceptCat").addEventListener("change", (e) => { state.conceptCat = e.target.value; renderConcepts(); });
+    panel.querySelectorAll("[data-cid]").forEach((btn) => btn.addEventListener("click", () => { state.selectedCid = btn.dataset.cid; renderConcepts(); }));
+    panel.querySelectorAll("[data-jump-cid]").forEach((btn) => btn.addEventListener("click", () => jumpToConcept(btn.dataset.jumpCid)));
+    panel.querySelectorAll("[data-jump-case]").forEach((btn) => btn.addEventListener("click", () => jumpToCase(btn.dataset.jumpCase)));
+  }
+
+  // 标签页三：Lean 4.36.0 公开定理与多态结构体
+  function renderLean() {
+    const panel = document.getElementById("panel-lean");
+    const q = state.leanQuery.trim().toLowerCase();
+    const filteredThms = DATA.theorems.filter((t) => {
+      if (state.leanModule !== "ALL" && t.module !== state.leanModule) return false;
+      if (state.leanLayer !== "ALL" && t.layer !== state.leanLayer) return false;
+      if (state.leanRole !== "ALL" && t.role !== state.leanRole) return false;
+      if (q) {
+        const hay = [t.qualified_name, t.short_name, t.module, t.layer, t.doc, ...(t.linked_case_ids || [])].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const structHtml = DATA.structures.map((st) => `
+      <div class="subcard stack-sm">
+        <div class="row-between">
+          <code style="font-weight:700;">${esc(st.short_name)}</code>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <span class="pill ${layerPillClass(st.layer)}">${esc(st.layer)}</span>
+            <span class="pill">${esc(st.module)}:${st.line}</span>
+          </div>
+        </div>
+        ${st.doc ? `<p class="muted">${esc(st.doc)}</p>` : ""}
+        <div class="muted">
+          非空见证：<button type="button" class="link-chip" data-jump-thm="${esc(st.witness_theorem)}">${esc(st.witness_theorem.split(".").pop())} (L${st.witness_line})</button>
+        </div>
+      </div>
+    `).join("");
+
+    const thmHtml = filteredThms.length ? filteredThms.map((t) => `
+      <div class="subcard stack-sm ${t.qualified_name === state.highlightTheorem ? "highlight-card" : ""}">
+        <div class="row-between">
+          <code style="font-weight:700;">${esc(t.qualified_name)}</code>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <span class="pill ${layerPillClass(t.layer)}">${esc(t.layer)}</span>
+            <span class="pill">${esc(t.module)}:${t.line}</span>
+            <span class="pill ${t.role === "counterexample" ? "pill-warn" : (t.role === "nonempty" ? "pill-ok" : "pill-primary")}">${esc(roleLabel(t.role))}</span>
+          </div>
+        </div>
+        ${t.doc ? `<p class="muted">${esc(t.doc)}</p>` : ""}
+        ${(t.linked_case_ids || []).length ? `
+          <div class="chip-list">
+            <span class="muted">关联案例：</span>
+            ${t.linked_case_ids.map((cid) => `<button type="button" class="link-chip" data-jump-case="${esc(cid)}">${esc(cid)}</button>`).join("")}
+          </div>
+        ` : ""}
+      </div>
+    `).join("") : `<div class="empty">当前筛选条件下无匹配 Lean 公开定理。</div>`;
+
+    panel.innerHTML = `
+      <div class="card stack-sm">
+        <div class="row-between">
+          <h2>多态承载与假设结构体（${DATA.structures.length} 项，100% 配对公开 Nonempty 见证）</h2>
+          <span class="muted">CoreSignatures ${DATA.summary.core_structure_count} · GeneratedLexicon ${DATA.summary.generated_structure_count}</span>
+        </div>
+        <div class="grid-3">${structHtml}</div>
+      </div>
+
+      <div class="card stack-sm">
+        <div class="row-between">
+          <h2>公开定理清单（${DATA.theorems.length} 条）</h2>
+          <span class="muted">匹配 <strong>${filteredThms.length}</strong> / ${DATA.theorems.length}</span>
+        </div>
+        <div class="filters">
+          <input type="search" id="leanSearch" placeholder="检索定理名、文档说明或关联案例编号..." value="${esc(state.leanQuery)}">
+          <select id="leanModule">
+            <option value="ALL">全部模块</option>
+            <option value="CoreSignatures" ${state.leanModule === "CoreSignatures" ? "selected" : ""}>CoreSignatures</option>
+            <option value="GeneratedLexicon" ${state.leanModule === "GeneratedLexicon" ? "selected" : ""}>GeneratedLexicon</option>
+          </select>
+          <select id="leanLayer">
+            <option value="ALL">全部层级</option>
+            ${["L0", "L1", "L2H", "L2E"].map((ly) => `<option value="${ly}" ${state.leanLayer === ly ? "selected" : ""}>${ly}</option>`).join("")}
+          </select>
+          <select id="leanRole">
+            <option value="ALL">全部角色</option>
+            <option value="theorem" ${state.leanRole === "theorem" ? "selected" : ""}>核心或导出定理</option>
+            <option value="counterexample" ${state.leanRole === "counterexample" ? "selected" : ""}>反例与区分见证</option>
+            <option value="nonempty" ${state.leanRole === "nonempty" ? "selected" : ""}>Nonempty 可满足性见证</option>
+          </select>
+        </div>
+        <div class="stack-sm">${thmHtml}</div>
+      </div>
+    `;
+
+    const searchEl = document.getElementById("leanSearch");
+    searchEl.addEventListener("input", (e) => {
+      state.leanQuery = e.target.value;
+      state.highlightTheorem = "";
+      const pos = e.target.selectionStart;
+      renderLean();
+      const next = document.getElementById("leanSearch");
+      next.focus();
+      if (pos != null) next.setSelectionRange(pos, pos);
+    });
+    document.getElementById("leanModule").addEventListener("change", (e) => { state.leanModule = e.target.value; state.highlightTheorem = ""; renderLean(); });
+    document.getElementById("leanLayer").addEventListener("change", (e) => { state.leanLayer = e.target.value; state.highlightTheorem = ""; renderLean(); });
+    document.getElementById("leanRole").addEventListener("change", (e) => { state.leanRole = e.target.value; state.highlightTheorem = ""; renderLean(); });
+    panel.querySelectorAll("[data-jump-thm]").forEach((btn) => btn.addEventListener("click", () => jumpToTheorem(btn.dataset.jumpThm)));
+    panel.querySelectorAll("[data-jump-case]").forEach((btn) => btn.addEventListener("click", () => jumpToCase(btn.dataset.jumpCase)));
+  }
+
+  // 标签页四：分层正反案例库
+  function renderCases() {
+    const panel = document.getElementById("panel-cases");
+    const q = state.caseQuery.trim().toLowerCase();
+    const filtered = DATA.cases.filter((c) => {
+      if (state.caseLayer !== "ALL" && c.layer !== state.caseLayer) return false;
+      if (state.caseKind !== "ALL" && c.kind !== state.caseKind) return false;
+      if (q) {
+        const hay = [
+          c.case_id, c.layer, c.kind, c.title, c.claim, c.repair, c.provenance,
+          ...(c.missing_premises || []), ...(c.concept_cids || []), ...(c.lean_theorems || []),
+        ].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const cardsHtml = filtered.length ? filtered.map((c) => `
+      <article class="subcard stack-sm ${c.case_id === state.highlightCase ? "highlight-card" : ""}">
+        <div class="row-between">
+          <div>
+            <code style="font-weight:700;">${esc(c.case_id)}</code>
+            <strong style="margin-left:8px;">${esc(c.title)}</strong>
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <span class="pill ${layerPillClass(c.layer)}">${esc(c.layer)}</span>
+            <span class="pill ${kindPillClass(c.kind)}">${esc(kindLabel(c.kind))}</span>
+            ${c.source === "local" ? `<span class="pill pill-warn">本地扩展</span>` : ""}
+          </div>
+        </div>
+        <p>${esc(c.claim)}</p>
+        ${(c.missing_premises || []).length ? `<p class="muted"><strong>缺失前提：</strong>${esc(c.missing_premises.join("；"))}</p>` : ""}
+        ${c.repair ? `<p class="muted"><strong>修正方式：</strong>${esc(c.repair)}</p>` : ""}
+        <div class="chip-list">
+          ${(c.concept_cids || []).map((cid) => {
+            const node = conceptByCid.get(cid);
+            const txt = node ? `${node.name_zh} (${cid})` : cid;
+            return `<button type="button" class="link-chip" data-jump-cid="${esc(cid)}">${esc(txt)}</button>`;
+          }).join("")}
+          ${(c.lean_theorems || []).map((thm) => `<button type="button" class="link-chip" data-jump-thm="${esc(thm)}">${esc(thm.split(".").pop())}</button>`).join("")}
+          ${(c.depends_on_cases || []).map((dep) => `<button type="button" class="link-chip" data-jump-case="${esc(dep)}">前置：${esc(dep)}</button>`).join("")}
+        </div>
+        ${c.provenance ? `<div class="muted">来源：${esc(c.provenance)}</div>` : ""}
+      </article>
+    `).join("") : `<div class="empty">当前筛选条件下无匹配案例。</div>`;
+
+    panel.innerHTML = `
+      <div class="card stack-sm">
+        <div class="row-between">
+          <h2>分层正反案例库（${DATA.cases.length} 条）</h2>
+          <span class="muted">匹配 <strong>${filtered.length}</strong> / ${DATA.cases.length}</span>
+        </div>
+        <div class="filters">
+          <input type="search" id="caseSearch" placeholder="检索案例编号、标题、命题陈述、缺失前提或绑定定理..." value="${esc(state.caseQuery)}">
+          <select id="caseLayer">
+            <option value="ALL">全部层级</option>
+            ${["L0", "L1", "L2H", "L2E", "L3"].map((ly) => `<option value="${ly}" ${state.caseLayer === ly ? "selected" : ""}>${ly}</option>`).join("")}
+          </select>
+          <select id="caseKind">
+            <option value="ALL">全部类型</option>
+            <option value="positive" ${state.caseKind === "positive" ? "selected" : ""}>正例（positive）</option>
+            <option value="counterexample" ${state.caseKind === "counterexample" ? "selected" : ""}>反例（counterexample）</option>
+            <option value="fallacy" ${state.caseKind === "fallacy" ? "selected" : ""}>谬误（fallacy）</option>
+          </select>
+        </div>
+        <div class="stack-sm">${cardsHtml}</div>
+      </div>
+    `;
+
+    const searchEl = document.getElementById("caseSearch");
+    searchEl.addEventListener("input", (e) => {
+      state.caseQuery = e.target.value;
+      state.highlightCase = "";
+      const pos = e.target.selectionStart;
+      renderCases();
+      const next = document.getElementById("caseSearch");
+      next.focus();
+      if (pos != null) next.setSelectionRange(pos, pos);
+    });
+    document.getElementById("caseLayer").addEventListener("change", (e) => { state.caseLayer = e.target.value; state.highlightCase = ""; renderCases(); });
+    document.getElementById("caseKind").addEventListener("change", (e) => { state.caseKind = e.target.value; state.highlightCase = ""; renderCases(); });
+    panel.querySelectorAll("[data-jump-cid]").forEach((btn) => btn.addEventListener("click", () => jumpToConcept(btn.dataset.jumpCid)));
+    panel.querySelectorAll("[data-jump-thm]").forEach((btn) => btn.addEventListener("click", () => jumpToTheorem(btn.dataset.jumpThm)));
+    panel.querySelectorAll("[data-jump-case]").forEach((btn) => btn.addEventListener("click", () => jumpToCase(btn.dataset.jumpCase)));
+  }
+
+  // 标签页五：双层活档案点名重整流程
+  function renderArchive() {
+    const panel = document.getElementById("panel-archive");
+    panel.innerHTML = `
+      <div class="grid-2">
+        <div class="card stack-sm">
+          <h2>双层活档案职责与防污染边界</h2>
+          <table class="kv-table">
+            <tbody>
+              <tr>
+                <th>上游公共层</th>
+                <td>位于 <code>cae-axioms</code> 技能内（<code>lexicon/concepts.jsonl</code>、<code>cases/cases.jsonl</code>、<code>lean/CoreSignatures.lean</code>），仅收录与具体课题无关的通用概念、多态定理与分层正反例，严禁混入课题路径、提交哈希与实验批次号。</td>
+              </tr>
+              <tr>
+                <th>本地候选池</th>
+                <td>位于同目录可选文件 <code>cases/cases.local.jsonl</code>，与基线案例库按同一标准联合核验且升级时自动保留；允许暂存 <code>L3</code> 专属经验，但拟晋升 <code>L0–L2E</code> 的条目仍受上游防污染核查约束。</td>
+              </tr>
+              <tr>
+                <th>下游课题正本</th>
+                <td>位于各课题仓库 <code>.cae/project_anchors.md</code>，头部仅保留 <code>active_batch_id</code> 与带时区 ISO-8601 时间戳 <code>last_reorganized_at</code>，正文严格采用四节单源结构并由 <code>audit-anchors</code> 核验。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card stack-sm">
+          <h2>课题正本规范四节结构</h2>
+          <table class="kv-table">
+            <tbody>
+              <tr><th>第一节</th><td><strong>一、上位问题与核心建模假设</strong>：纯问题陈述与显式假设，禁止夹带源码行号、命令行与无定量跨尺度推演词。</td></tr>
+              <tr><th>第二节</th><td><strong>二、现役数据批次与单源指针</strong>：全部相对链接相对 <code>.cae/</code> 目录解析且指向真实文件，严禁手写易老化的单测与断言计数。</td></tr>
+              <tr><th>第三节</th><td><strong>三、下位实现约定与表示边界</strong>：显式标注局部坐标、离散格式与代码限制，防止下位表示受限被误读为上位理论不可能。</td></tr>
+              <tr><th>第四节</th><td><strong>四、已否决支线与待提纯反例</strong>：每条保留一行失效结论与证据指针，防止重蹈已否决支线。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <h2>五步按需点名重整流程与防丢失三项铁律</h2>
+        <div class="grid-3">
+          <div class="subcard stack-sm">
+            <h3>步骤 1–2：只读增量盘点与分层分流</h3>
+            <p class="muted">记录起始时间 <code>scan_until</code>，按 <code>sync → status → since</code> 顺序提取 <code>[last_reorganized_at, scan_until)</code> 内本课题多端用户发言与 <code>.agents/subagent_receipts/</code> 近期回执，将通用候选、课题正本与淘汰备注严格分流。</p>
+          </div>
+          <div class="subcard stack-sm">
+            <h3>步骤 3–4：整篇重写与确定性核验</h3>
+            <p class="muted">生成整篇草案 <code>.cae/project_anchors.draft.md</code>（严禁在尾部堆叠补丁标题），按改动范围依次执行 <code>audit-anchors</code>、<code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-panorama --check</code> 与 <code>audit-lean --run-lean</code>。</p>
+          </div>
+          <div class="subcard stack-sm">
+            <h3>步骤 5：防丢失三项铁律与人工审批</h3>
+            <p class="muted">（1）仅当 <code>sync</code> 与 <code>status</code> 均为 <code>ok</code> 且全量清单满足 <code>truncated: false</code> 时方可推进 <code>last_reorganized_at</code>；（2）强上下文指代发言须按 <code>paths</code> 回读完整归档原文；（3）附旧版有效条目去向对照（保留、替代或撤销），经人工确认后原子替换。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <h2>公理机器确定性核验与单源导出命令速查</h2>
+        <pre><code># 词表、案例库与单源资产核验
+python -B -X utf8 runtime/axioms/cae_axioms.py verify
+python -B -X utf8 runtime/axioms/cae_axioms.py verify-cases
+python -B -X utf8 runtime/axioms/cae_axioms.py export-lean --check
+python -B -X utf8 runtime/axioms/cae_axioms.py export-panorama --check
+python -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
+
+# 课题文稿与四节活档案核验
+python -B -X utf8 runtime/axioms/cae_axioms.py audit-doc --doc draft.md --lexlock draft.lexlock.json --render-table
+python -B -X utf8 runtime/axioms/cae_axioms.py audit-anchors --file .cae/project_anchors.md --repo-root .
+
+# 仓库八项单向总控核验
+python -B -X utf8 install.py --verify-charter</code></pre>
+      </div>
+    `;
+  }
+
+  renderArch();
+  renderConcepts();
+  renderLean();
+  renderCases();
+  renderArchive();
+})();
+</script>
+</body>
+</html>

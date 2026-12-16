@@ -18,6 +18,7 @@ _gemini_handoff/
 # Subagent run receipts
 subagent_receipts/
 .agents/subagent_receipts/
+**/state/receipts/
 
 # Integration evidence & temporary drive sync artifacts
 .integration-evidence/
@@ -31,6 +32,7 @@ template/user-guard/hooks/logs/
 
 # Local per-machine profile overlay (never commit host-private card/model choices)
 fleet_profile.local.json
+**/fleet_profile.local.json
 
 # OS / Editor files
 .DS_Store

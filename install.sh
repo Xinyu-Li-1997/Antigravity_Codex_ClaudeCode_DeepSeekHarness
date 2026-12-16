@@ -1,38 +1,45 @@
 #!/usr/bin/env bash
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-# Antigravity, Codex, Claude Code & DeepSeek Harness 统一安装脚本 (Linux / WSL2)
+# 在 Linux 或 WSL 中自动定位独立 Python 3.14+ 并将参数传递给同目录 install.py。
 set -euo pipefail
 
-# 清空 CDPATH，防止 cd 的额外输出混入安装器路径。
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 export PYTHONDONTWRITEBYTECODE=1
 
-printf '%s\n' "[*] 启动四端统一配置安装器 (Antigravity / Codex / Claude Code / DSH)..." >&2
+try_python() {
+    local exe="$1"
+    shift
+    [[ -n "${exe}" && -x "${exe}" ]] || return 1
+    if [[ "${exe}" == /mnt/[a-zA-Z]/* || "${exe}" == *.[eE][xX][eE] || "${exe}" == *.[cC][mM][dD] ]]; then
+        return 1
+    fi
+    local resolved
+    resolved="$(readlink -f -- "${exe}" 2>/dev/null || printf '%s' "${exe}")"
+    if [[ "${resolved}" == /mnt/[a-zA-Z]/* || "${resolved}" == *.[eE][xX][eE] || "${resolved}" == *.[cC][mM][dD] ]]; then
+        return 1
+    fi
+    local probe_out
+    if probe_out="$("${exe}" -I -B -c 'import sys; print("user-guard-py314-ok"); raise SystemExit(0 if sys.version_info >= (3, 14) else 1)' 2>/dev/null)" &&
+        [[ "${probe_out}" == "user-guard-py314-ok" ]]; then
+        exec "${exe}" -B -X utf8 "${SCRIPT_DIR}/install.py" "$@"
+    fi
+    return 1
+}
 
-seen_executables=$'\n'
-for candidate in python3 python python3.14 python3.13 python3.12 python3.11; do
+# 1. 优先检查用户态独立 Python 3.14（含 uv 安装目录，不触碰系统 /usr/bin/python3）
+for direct in "${HOME}/.local/bin/python3.14" "${HOME}"/.local/share/uv/python/cpython-3.14*/bin/python3.14; do
+    try_python "${direct}" "$@" || true
+done
+
+# 2. 检查 PATH 中的 python3.14 / python3 / python
+for candidate in python3.14 python3 python; do
     candidates_out="$(type -ap "${candidate}" 2>/dev/null || true)"
     [[ -n "${candidates_out}" ]] || continue
     while IFS= read -r executable; do
-        [[ -n "${executable}" ]] || continue
-        if [[ "${seen_executables}" == *$'\n'"${executable}"$'\n'* ]]; then
-            continue
-        fi
-        seen_executables+="${executable}"$'\n'
-        if [[ "${executable}" == /mnt/[a-zA-Z]/* || "${executable}" == *.[eE][xX][eE] || "${executable}" == *.[cC][mM][dD] || "${executable}" == *.[bB][aA][tT] ]]; then
-            continue
-        fi
-        resolved_exe="$(readlink -f -- "${executable}" 2>/dev/null || printf '%s' "${executable}")"
-        if [[ "${resolved_exe}" == /mnt/[a-zA-Z]/* || "${resolved_exe}" == *.[eE][xX][eE] || "${resolved_exe}" == *.[cC][mM][dD] || "${resolved_exe}" == *.[bB][aA][tT] ]]; then
-            continue
-        fi
-        if probe_output="$("${executable}" -I -B -c 'import sys; print("user-guard-python-ok"); raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null)" &&
-            [[ "${probe_output}" == "user-guard-python-ok" ]]; then
-            exec "${executable}" -B -X utf8 "${SCRIPT_DIR}/install.py" "$@"
-        fi
+        try_python "${executable}" "$@" || true
     done <<< "${candidates_out}"
 done
 
-printf '%s\n' "[!] 错误：未找到可执行的 Python 3.11+，请检查 PATH (Python 3.11+ not found in PATH)." >&2
+printf '%s\n' "[!] 错误：未找到可执行的 Python 3.14+。请运行 'uv python install 3.14' 后重试。" >&2
 exit 1

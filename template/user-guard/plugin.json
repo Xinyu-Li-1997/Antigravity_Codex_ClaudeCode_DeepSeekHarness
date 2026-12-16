@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "6.1.4",
-  "description": "Cross-client engineering configuration and verification for scientific computing, CFD, FEA and high-performance computing (HPC). Includes version-aware CLI and model discovery, ownership-aware installation, lifecycle hooks, coverage and release checks, project-scoped exports, and independent replay for the typed-sequent and Lean verification tools.",
+  "version": "6.2.0",
+  "description": "Lightweight Python 3.14 standard-library runtime for Antigravity, Codex, Claude Code, and DeepSeek Harness. Provides silent compaction recovery, zero-context cross-client selection cards and invocation, standalone cloud private history archiving, scientific writing standards, and controlled-lexicon Lean 4.36.0 axiom verification.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
     "url": "https://github.com/Xinyu-Li-1997"
@@ -13,19 +13,20 @@
   "license": "Apache-2.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "检查 Windows 与 WSL 的客户端版本、模型来源和已安装配置，列出未确认项",
-    "运行 peer-agent 开展跨端只读审查，或按 cae-axioms 执行核心公理核验",
-    "全仓运行 check-grounding --strict --doc-hygiene 核查文档事实与卫生"
+    "运行 peer_agent.py --card 生成零上下文跨端选型卡",
+    "检查本机 cae-history 私人历史归档状态与定时补扫任务",
+    "按 cae-writing 规范起草或审校科学计算技术文档",
+    "运行 cae_axioms.py verify 与 audit-lean 核验受控词表与 Lean 4.36.0 内核"
   ],
   "keywords": [
     "scientific-computing",
     "cae",
     "cfd",
     "fea",
-    "hooks",
-    "verification",
-    "formal-verification",
+    "python-3.14",
     "lean4",
-    "axioms"
+    "hooks",
+    "interop",
+    "history"
   ]
 }

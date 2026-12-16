@@ -31,7 +31,7 @@
 
 ## 四、违规举报
 
-如在本仓库互动区发现违反本准则的内容或涉及个人隐私泄露，请通过 GitHub 平台自带的举报功能向平台反馈，或参考 [LEGAL.md](LEGAL.md) 第六节指引联系维护者及时清理。
+发现骚扰或其他违规内容时，请使用 GitHub 的举报功能。涉及私人信息、权利争议或软件漏洞时，按[相应渠道](LEGAL.md)处理。不要在公开讨论中重复披露私人资料。
 
 ---
 
@@ -39,4 +39,4 @@
 
 This English summary is provided for convenience only; in case of discrepancy, the Chinese text prevails.
 
-Participants in this repository must keep discussions technical, objective, and respectful. Harassment (including targeting affiliated institutions or funding agencies), personal attacks, defamation, doxxing, spam, disruptive legal intimidation unrelated to good-faith rights notices under [LEGAL.md](LEGAL.md) Section 6, malicious payloads, leaked credentials or confidential materials, and unlawful content are strictly prohibited. Maintainers reserve the right to edit, hide, remove, lock, or block violating content and accounts without prior notice without admitting liability; report violations via GitHub's built-in reporting tools or the channels listed in [LEGAL.md](LEGAL.md) Section 6.
+Participants in this repository must keep discussions technical, objective, and respectful. Harassment (including targeting affiliated institutions or funding agencies), personal attacks, defamation, doxxing, spam, disruptive legal intimidation unrelated to good-faith rights notices under [LEGAL.md](LEGAL.md) Section 6, malicious payloads, leaked credentials or confidential materials, and unlawful content are strictly prohibited. Maintainers reserve the right to edit, hide, remove, lock, or block violating content and accounts without prior notice without admitting liability; report abuse through GitHub. For privacy or rights concerns, follow the procedures in [LEGAL.md](LEGAL.md). Do not repeat private information in public discussions.

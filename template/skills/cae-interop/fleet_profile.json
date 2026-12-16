@@ -1,0 +1,1037 @@
+{
+  "schema_version": 1,
+  "profile_id": "fleet-snapshot-v6",
+  "evaluated_at": "2026-12-16",
+  "symmetric_master_clients": [
+    "antigravity",
+    "codex",
+    "claude",
+    "dsh"
+  ],
+  "symmetric_master_policy": "四个客户端都可独立主持课题。默认使用本端原生能力。只有明确指定其他端时才跨端调用。可用性依据本机安装、模型目录、供应商设置和实际执行结果分别判断。",
+  "evaluation_policy": {
+    "bidirectional_strength_and_defect_audit": true,
+    "all_roles_dynamic": true,
+    "dynamic_tunables_enabled": true,
+    "dynamic_matrix_policy": "主会话和跨端调用分别核对模型、推理强度、可见性和订阅限制。最新模型缺少本侧目录依据时明确报告，不得以旧版本替代。",
+    "defect_veto_priority": "存在权限、来源、验证或可用性问题时，保留对应限制。客户端版本和缓存条目不能证明任务质量或账号额度。",
+    "user_approval_required_before_apply": true,
+    "approval_checkpoints": [
+      "生成或调整推荐的客户端 × 模型 × 推理强度配置表及运行期定量参数（runtime_tunables）时须停下请用户审定",
+      "向宿主机全局目录写入配置（install.py 正式执行）或切换主会话客户端时须先获用户批准（R4）",
+      "涉及系统级 Python 跨次版本、CUDA 跨大版本或 WSL 跨 LTS 发行版等 ABI 强耦合升级时须发出警告并交由用户决定",
+      "执行 git push 推送远端仓库前须停下等待用户明确指令"
+    ]
+  },
+  "roles": {
+    "orchestrator": {
+      "candidates": [
+        "agy:@orchestrator",
+        "codex:@orchestrator",
+        "claude:@orchestrator",
+        "dsh:@orchestrator"
+      ],
+      "recommended_client": "antigravity",
+      "recommended_model_family": "neon",
+      "recommended_tier": "high",
+      "strengths": "负责规划、协调原生代理和整理课题证据。",
+      "defects_and_mitigations": "控制跨端调用范围。关键判断须复查原始数据、源码和验证记录。"
+    },
+    "math": {
+      "candidates": [
+        "codex:math",
+        "codex:code",
+        "agy:@math",
+        "dsh:math",
+        "claude:math"
+      ],
+      "recommended_client": "codex",
+      "recommended_model_family": "astra",
+      "recommended_tier": "max",
+      "strengths": "用于离散格式推导、守恒与耗散分析、反例构造。",
+      "defects_and_mitigations": "先明确适用域、边界条件和前提，再分别核对推导及数值试验。"
+    },
+    "code": {
+      "candidates": [
+        "codex:code",
+        "codex:math",
+        "agy:@code",
+        "claude:code",
+        "dsh:code"
+      ],
+      "recommended_client": "codex",
+      "recommended_model_family": "astra",
+      "recommended_tier": "max",
+      "strengths": "用于跨模块代码实现和测试。",
+      "defects_and_mitigations": "涉及求解器时保留既有收敛阶、守恒和误差判据。"
+    },
+    "review": {
+      "candidates": [
+        "codex:review",
+        "dsh:review",
+        "agy:@review",
+        "claude:review"
+      ],
+      "recommended_client": "codex",
+      "recommended_model_family": "astra",
+      "recommended_tier": "high",
+      "strengths": "用于独立核对代码、论文和实验数据。",
+      "defects_and_mitigations": "报告须区分已复现缺陷、静态风险和未核实事项。跨端摘要不能替代确定性核验与源码回查。"
+    },
+    "fast": {
+      "candidates": [
+        "dsh:fast",
+        "claude:fast",
+        "agy:@fast",
+        "codex:@fast"
+      ],
+      "recommended_client": "dsh",
+      "recommended_model_family": "deepseek-flash",
+      "recommended_tier": "low",
+      "strengths": "用于短任务、资料整理和初步核查。",
+      "defects_and_mitigations": "对数值结论和正式文稿另行核验。模型能力取决于服务端和账号实际可用性。"
+    }
+  },
+  "native_agent_profiles": {
+    "antigravity": {
+      "main_model_family": "neon",
+      "main_tier": "high",
+      "fallback_model_family": "carbon",
+      "coding_agent_model_family": "neon",
+      "coding_agent_tier": "xhigh",
+      "swarm_worker_model_family": "neon",
+      "swarm_worker_tier": "high",
+      "swarm_worker_kinds": [
+        "code",
+        "gate"
+      ],
+      "swarm_verifier_model_family": "carbon",
+      "swarm_verifier_tier": "high",
+      "swarm_verifier_kinds": [
+        "review",
+        "math"
+      ],
+      "subagent_mechanisms": [
+        "invoke_subagent",
+        "run_workflow",
+        "swarm"
+      ],
+      "native_modes": [
+        "plan",
+        "grill-me",
+        "teamwork",
+        "boost",
+        "swarm",
+        "run_workflow",
+        "goal",
+        "compact",
+        "browser",
+        "schedule",
+        "automation",
+        "learn",
+        "plugin"
+      ],
+      "subagent_model_policy": "inherit",
+      "readonly_agents": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader"
+      ],
+      "hook_protocol": "plugin_lifecycle_hooks",
+      "notes": "优先采用当前目录中的 Neon。显式指定 Carbon 等模型时按原请求处理。未确认可用性时不擅自更换。"
+    },
+    "codex": {
+      "main_model": "gpt-6.3-astra",
+      "main_tier": "max",
+      "context_window": 872000,
+      "auto_compact_token_limit": 650000,
+      "subagent_mechanisms": [
+        "spawn_agent"
+      ],
+      "native_modes": [
+        "review",
+        "sandbox",
+        "plugin",
+        "agents",
+        "doctor"
+      ],
+      "subagent_model_policy": "inherit",
+      "readonly_agents": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader"
+      ],
+      "hook_protocol": "hooks_json_lifecycle",
+      "notes": "主会话可保留已选择的受支持挡位。跨端默认使用单模型挡位，ultra 和 persistent 仅按明确要求并核实支持后采用。"
+    },
+    "claude": {
+      "main_model": "deepseek-flash[1m]",
+      "subagent_model": "deepseek-flash",
+      "main_tier": "max",
+      "subagent_tier": "high",
+      "context_window": 1048576,
+      "auto_compact_window": 786432,
+      "max_output_tokens": 128000,
+      "model_max_output_tokens": 393216,
+      "client_max_output_tokens_cap": 128000,
+      "subagent_mechanisms": [
+        "Agent",
+        "Task"
+      ],
+      "native_modes": [
+        "agents",
+        "worktree",
+        "autocompact",
+        "bg"
+      ],
+      "subagent_model_policy": "card_env_or_frontmatter",
+      "readonly_agents": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader"
+      ],
+      "hook_protocol": "settings_json_lifecycle",
+      "notes": "默认对接 CC Switch 中的 DeepSeek 卡片（deepseek-flash[1m]，服务端对应 DeepSeek-V4.1-Flash-1214，1M 上下文、384K 即 393216 最大输出，推理强度 max，自动压缩窗口 786432，Claude Code 客户端环境变量发包上限 128000，主线程思考请求由服务端在剩余上下文内自动放宽）。版本更新不切换供应商，不改动认证。"
+    },
+    "dsh": {
+      "main_model": "deepseek-flash",
+      "headless_default_model": "deepseek-flash",
+      "main_tier": "max",
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "subagent_mechanisms": [
+        "subagent",
+        "subagent_fork",
+        "workflow",
+        "cordis_plugin_bundle"
+      ],
+      "native_modes": [
+        "plan",
+        "goal",
+        "compact",
+        "subagent",
+        "workflow",
+        "ask_user",
+        "plugin",
+        "patch",
+        "dump-config"
+      ],
+      "hook_protocol": "no_lifecycle_hooks",
+      "sandbox_enforced": "native_file_sandbox",
+      "notes": "采用官方 Flash 模型的现役别名，原 Pro 仍可点名。原生沙箱及内置协作能力与生命周期钩子分别判断。"
+    }
+  },
+  "excluded_or_retiring": {
+    "excluded_vendors": [
+      {
+        "vendor": "anthropic_native_claude",
+        "status": "excluded_until_policy_relaxed",
+        "reason": "受平台区域访问限制与订阅会话及周度配额上限影响，当前暂不默认接入 Claude 原生系列模型；仅复用本地 Claude Code 客户端的生命周期钩子与结构化输出能力连接兼容协议的官方接口。"
+      }
+    ],
+    "agy_retiring_patterns": [
+      "claude(?:[- ]+(?:sonnet|opus|haiku))?[- ]?4[.-]6",
+      "gpt[- ]oss[- ]120b",
+      "(?:gemini[- ]?4[- ]?|orchestrator[- (]+)argon",
+      "gemini[- ]?3(?:[.-]\\d+)?[- ]?(?:flash|pro)",
+      "deepseek[- ]?v4[- ]?flash(?:-vision-exp)?"
+    ]
+  },
+  "client_catalog_rules": {
+    "agy": {
+      "family_priority": [
+        "neon",
+        "carbon",
+        "pro"
+      ],
+      "code_families": [
+        "neon"
+      ],
+      "deep_families": [
+        "carbon"
+      ],
+      "fast_tags": [
+        "lite",
+        "mini",
+        "fast",
+        "flash",
+        "hydrogen"
+      ],
+      "blocked_auto_tokens": [
+        "orchestrator",
+        "router",
+        "claude",
+        "sonnet",
+        "opus",
+        "haiku",
+        "gpt",
+        "oss"
+      ],
+      "prefer_latest": true
+    },
+    "codex": {
+      "workhorse_families": [
+        "astra",
+        "sol",
+        "terra"
+      ],
+      "deep_tags": [
+        "astra"
+      ],
+      "fast_tags": [
+        "lite",
+        "mini",
+        "fast",
+        "flash",
+        "luna"
+      ],
+      "prefer_latest": true
+    },
+    "claude": {
+      "default_fallback_alias": "deepseek",
+      "default_interactive_effort": "max",
+      "router_primary_model": "deepseek-flash[1m]",
+      "router_subagent_model": "deepseek-flash",
+      "max_context_tokens": 1048576,
+      "auto_compact_window": 786432,
+      "model_max_output_tokens": 393216,
+      "recommended_max_output_tokens": 128000,
+      "router_card_name": "PrimaryRouter",
+      "managed_cards": [
+        "DeepSeek",
+        "Kimi",
+        "PrimaryRouter"
+      ],
+      "alias_map": {
+        "deepseek": "deepseek-flash[1m]",
+        "ds": "deepseek-flash[1m]",
+        "flash": "deepseek-flash[1m]",
+        "pro": "deepseek-v4-pro[1m]",
+        "deepseek-v4-pro": "deepseek-v4-pro[1m]",
+        "kimi": "k3.1-pro[1m]",
+        "k3": "k3.1-pro[1m]"
+      },
+      "prefer_latest": true
+    },
+    "dsh": {
+      "default_model": "deepseek-flash",
+      "headless_auth": "native",
+      "fast_model": "deepseek-flash",
+      "builtin_models": [
+        {
+          "slug": "deepseek-v4-pro",
+          "display_name": "DeepSeek-V4-Pro",
+          "served_version": "DeepSeek-V4-Pro-0813",
+          "context_window": 1048576,
+          "max_context_window": 1048576,
+          "max_output_tokens": 393216,
+          "supported_efforts": [
+            "off",
+            "low",
+            "high",
+            "max"
+          ]
+        },
+        {
+          "slug": "deepseek-flash",
+          "display_name": "DeepSeek-V4.1-Flash",
+          "served_version": "DeepSeek-V4.1-Flash-1214",
+          "context_window": 1048576,
+          "max_context_window": 1048576,
+          "max_output_tokens": 393216,
+          "supported_efforts": [
+            "off",
+            "low",
+            "high",
+            "max"
+          ]
+        }
+      ],
+      "alias_map": {
+        "deepseek": "deepseek-flash",
+        "flash": "deepseek-flash",
+        "pro": "deepseek-v4-pro"
+      },
+      "prefer_latest": true
+    }
+  },
+  "peer_fallback_order": {
+    "antigravity": [
+      "codex",
+      "claude",
+      "dsh"
+    ],
+    "codex": [
+      "agy",
+      "claude",
+      "dsh"
+    ],
+    "claude": [
+      "codex",
+      "agy",
+      "dsh"
+    ],
+    "dsh": [
+      "codex",
+      "agy",
+      "claude"
+    ]
+  },
+  "runtime_tunables": {
+    "cloud_sync_dir": "",
+    "machine_tag": "desktop",
+    "compaction_recovery": {
+      "calibration_note": "恢复上限取自当前端与模型策略，合并提示后仍不超过 8000 字符。优先保留初始约束与最近指令，按来源区分用户正文、课题记录和代理回执。",
+      "defaults": {
+        "inline_total_chars": 8000,
+        "inline_user_item_chars": 1200,
+        "inline_guaranteed_head_turns": 1,
+        "recent_subagent_returns": 4,
+        "recent_subagent_window": 12,
+        "min_substantive_subagent_chars": 64,
+        "priority_subagent_keywords": [
+          "auditor",
+          "collaborator",
+          "reader",
+          "review",
+          "math",
+          "audit"
+        ],
+        "subagent_head_ratio": 0.58,
+        "inline_subagent_total_chars": 1400,
+        "inline_subagent_item_chars": 280
+      },
+      "per_client": {
+        "antigravity": {
+          "inline_total_chars": 7600,
+          "inline_user_item_chars": 1200,
+          "inline_guaranteed_head_turns": 1,
+          "recent_subagent_returns": 4,
+          "recent_subagent_window": 12,
+          "min_substantive_subagent_chars": 64,
+          "inline_subagent_total_chars": 1400,
+          "inline_subagent_item_chars": 280
+        },
+        "codex": {
+          "inline_total_chars": 8000,
+          "inline_user_item_chars": 1400,
+          "inline_guaranteed_head_turns": 2,
+          "recent_subagent_returns": 5,
+          "recent_subagent_window": 15,
+          "min_substantive_subagent_chars": 64,
+          "inline_subagent_total_chars": 1700,
+          "inline_subagent_item_chars": 320
+        },
+        "claude": {
+          "inline_total_chars": 8000,
+          "inline_user_item_chars": 1400,
+          "inline_guaranteed_head_turns": 2,
+          "recent_subagent_returns": 5,
+          "recent_subagent_window": 15,
+          "min_substantive_subagent_chars": 64,
+          "inline_subagent_total_chars": 1700,
+          "inline_subagent_item_chars": 320
+        }
+      }
+    },
+    "handoff_thresholds": {
+      "codex": {
+        "default_mode": "advisory",
+        "default_compact_limit": 0
+      },
+      "claude": {
+        "default_mode": "advisory",
+        "default_compact_limit": 0
+      }
+    }
+  },
+  "capability_ledger": {
+    "last_online_refresh_at": "2026-12-16",
+    "local_bench_verified_at": "2026-12-10",
+    "online_refresh_module": "runtime.l3_meta.evolve",
+    "dispatch_online_lookup": false,
+    "local_inventory_at": "2026-12-16",
+    "verification_scope": "发行源与本机测试分别登记。最新版本只用于比较。已在 Windows、WSL 核对本机版本、目录和帮助，DSH 分别为桌面内置和独立命令行。未据此确认模型执行、界面交互或新版本兼容性。",
+    "auxiliary_releases": {
+      "cc_switch": {
+        "version": "4.0.56",
+        "tested_version": "4.0.56",
+        "schema_version": 31,
+        "source": "https://github.com/farion1231/cc-switch/releases/tag/v4.0.56"
+      }
+    },
+    "reference_sources": {
+      "codex_models": "https://developers.openai.com/codex/models/",
+      "antigravity": "https://antigravity.google/docs/changelog/",
+      "claude": "https://code.claude.com/docs/en/changelog",
+      "kimi": "https://platform.kimi.com/docs/guide/agent-support",
+      "deepseek": "https://api-docs.deepseek.com/quick_start/pricing/"
+    },
+    "cli_protocol_checked_at": "2026-12-16"
+  },
+  "client_capability_baselines": {
+    "schema_version": 1,
+    "mode_guide_doc": "docs/workflow-guide.md",
+    "clients": {
+      "antigravity": {
+        "tested_cli_version": "1.5.31",
+        "tested_desktop_version": "2.41.1",
+        "command_reference": "https://antigravity.google/docs/slash-commands/",
+        "documented_commands": {
+          "app": [
+            "/plan",
+            "/grill-me",
+            "/goal",
+            "/boost",
+            "/teamwork",
+            "/browser",
+            "/schedule",
+            "/swarm",
+            "/run-workflow",
+            "/automation"
+          ],
+          "cli": [
+            "/plan",
+            "/grill-me",
+            "/goal",
+            "/boost",
+            "/teamwork",
+            "/browser",
+            "/schedule",
+            "/swarm",
+            "/run-workflow"
+          ],
+          "ide_extension": [
+            "/plan",
+            "/grill-me",
+            "/goal",
+            "/boost",
+            "/teamwork",
+            "/browser",
+            "/schedule"
+          ],
+          "web": [
+            "/swarm",
+            "/automation"
+          ]
+        },
+        "version_alert_policy": "major_or_signal",
+        "hook_protocol": "plugin_lifecycle_hooks",
+        "adapted_hook_events": [
+          "SessionStart",
+          "PreInvocation",
+          "Stop"
+        ],
+        "subagent_format": "markdown_frontmatter",
+        "adapted_subagent_mechanisms": [
+          "invoke_subagent",
+          "run_workflow",
+          "swarm"
+        ],
+        "adapted_native_modes": [
+          "plan",
+          "grill-me",
+          "teamwork",
+          "boost",
+          "swarm",
+          "run_workflow",
+          "goal",
+          "compact",
+          "browser",
+          "schedule",
+          "automation",
+          "learn",
+          "plugin"
+        ],
+        "probe_watch_signals": [
+          "PostToolUse",
+          "PostInvocation",
+          "SubagentStart",
+          "SubagentStop",
+          "PostCompact",
+          "--settings",
+          "--mode",
+          "--sandbox",
+          "--effort",
+          "--remote-agent",
+          "plugin validate",
+          "usage"
+        ],
+        "deferred_or_excluded_capabilities": {
+          "PostToolUse": "deferred_phase2",
+          "PostInvocation": "deferred_phase2",
+          "SubagentStart": "deferred_phase2",
+          "SubagentStop": "deferred_phase2",
+          "PostCompact": "deferred_phase2",
+          "--settings": "already_observed",
+          "--mode": "already_observed",
+          "--sandbox": "already_observed",
+          "--effort": "already_observed",
+          "--remote-agent": "already_observed",
+          "plugin validate": "already_adapted",
+          "usage": "already_adapted"
+        },
+        "latest_cli_version": "1.5.31",
+        "release_source": "https://antigravity.google/cli/install.sh",
+        "latest_desktop_version": "2.41.1",
+        "tested_scope": "isolated_windows_wsl_version_help"
+      },
+      "codex": {
+        "tested_cli_version": "0.177.4",
+        "tested_desktop_version": "26.1212.4238.0",
+        "command_reference": "https://learn.chatgpt.com/docs/developer-commands",
+        "documented_commands": {
+          "cli": [
+            "/agents",
+            "/goal",
+            "/plan",
+            "/review",
+            "/hooks",
+            "/skills"
+          ]
+        },
+        "version_alert_policy": "major_or_signal",
+        "hook_protocol": "hooks_json_lifecycle",
+        "adapted_hook_events": [
+          "SessionStart",
+          "PostCompact",
+          "UserPromptSubmit",
+          "Stop"
+        ],
+        "subagent_format": "toml_agent_file",
+        "adapted_subagent_mechanisms": [
+          "spawn_agent"
+        ],
+        "adapted_native_modes": [
+          "review",
+          "sandbox",
+          "plugin",
+          "agents",
+          "doctor"
+        ],
+        "probe_watch_signals": [
+          "plugin",
+          "doctor",
+          "review",
+          "sandbox",
+          "agents",
+          "default_permissions",
+          "--cloud",
+          "PostToolUse",
+          "SubagentStop"
+        ],
+        "deferred_or_excluded_capabilities": {
+          "plugin": "deferred_phase2",
+          "doctor": "already_observed",
+          "review": "already_observed",
+          "sandbox": "already_observed",
+          "agents": "already_observed",
+          "default_permissions": "already_adapted",
+          "--cloud": "already_observed",
+          "PostToolUse": "deferred_phase2",
+          "SubagentStop": "deferred_phase2"
+        },
+        "latest_cli_version": "0.177.4",
+        "release_source": "https://github.com/openai/codex/releases/tag/rust-v0.177.4",
+        "tested_scope": "isolated_windows_wsl_version_help"
+      },
+      "claude": {
+        "tested_cli_version": "2.1.347",
+        "command_reference": "https://code.claude.com/docs/en/commands",
+        "documented_commands": {
+          "cli": [
+            "/agents",
+            "/goal",
+            "/plan",
+            "/code-review",
+            "/review",
+            "/compact",
+            "/hooks"
+          ]
+        },
+        "version_alert_policy": "major_or_signal",
+        "hook_protocol": "settings_json_lifecycle",
+        "adapted_hook_events": [
+          "SessionStart",
+          "PostCompact",
+          "UserPromptSubmit",
+          "Stop"
+        ],
+        "subagent_format": "markdown_frontmatter",
+        "adapted_subagent_mechanisms": [
+          "Agent",
+          "Task"
+        ],
+        "adapted_native_modes": [
+          "agents",
+          "worktree",
+          "autocompact",
+          "bg"
+        ],
+        "probe_watch_signals": [
+          "--agents",
+          "--autocompact",
+          "--bg",
+          "--bare",
+          "--worktree",
+          "plugin",
+          "PostToolUse"
+        ],
+        "deferred_or_excluded_capabilities": {
+          "--agents": "already_observed",
+          "--autocompact": "already_observed",
+          "--bg": "already_observed",
+          "--bare": "already_adapted",
+          "--worktree": "already_observed",
+          "plugin": "deferred_phase2",
+          "PostToolUse": "deferred_phase2"
+        },
+        "latest_cli_version": "2.1.347",
+        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.347",
+        "tested_scope": "isolated_windows_wsl_version_help"
+      },
+      "dsh": {
+        "tested_cli_version": "0.3.0-rc.2",
+        "version_alert_policy": "major_or_signal",
+        "hook_protocol": "no_lifecycle_hooks",
+        "sandbox_enforced": "native_file_sandbox",
+        "adapted_hook_events": [],
+        "subagent_format": "cordis_plugin_bundle",
+        "adapted_subagent_mechanisms": [
+          "subagent",
+          "subagent_fork",
+          "workflow",
+          "cordis_plugin_bundle"
+        ],
+        "adapted_native_modes": [
+          "plan",
+          "goal",
+          "compact",
+          "subagent",
+          "workflow",
+          "ask_user",
+          "plugin",
+          "patch",
+          "dump-config"
+        ],
+        "probe_watch_signals": [
+          "PreToolUse",
+          "SessionStart",
+          "hooks.json",
+          "--hooks",
+          "plugin",
+          "--patch",
+          "--dump-config",
+          "--dump-default-config",
+          "--dump-config-schema"
+        ],
+        "deferred_or_excluded_capabilities": {
+          "plugin": "already_observed",
+          "--patch": "already_observed",
+          "--dump-config": "already_observed",
+          "--dump-default-config": "already_observed",
+          "--dump-config-schema": "already_observed"
+        },
+        "latest_cli_version": "0.3.0-rc.2",
+        "latest_desktop_version": "0.3.0-rc.2",
+        "release_source": "https://registry.npmjs.org/@deepseek-ai/dsh/latest",
+        "tested_desktop_version": "0.3.0-rc.2",
+        "tested_scope": "isolated_windows_wsl_version_help",
+        "desktop_release_source": "https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml"
+      }
+    }
+  },
+  "subscription_matrix": {
+    "decided_at": "2026-12-16",
+    "agents": {
+      "agy": {
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_7d",
+        "quota_label": "5 小时与 7 天滚动订阅配额"
+      },
+      "codex": {
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "quota_label": "5 小时与周度滚动窗口配额（读取本地 rollout rate_limits）"
+      },
+      "claude": {
+        "enabled": true,
+        "quota_scheme": "ccswitch_card_dependent",
+        "quota_label": "按 CC Switch 卡片计费类型（token_plan、balance 或日月限额）"
+      },
+      "dsh": {
+        "enabled": true,
+        "quota_scheme": "api_balance_or_account",
+        "quota_label": "官方 API 余额按量或账号配额"
+      }
+    },
+    "models": {
+      "gpt-6.3-astra": {
+        "agent": "codex",
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "context_window": 872000,
+        "catalog_default_context_window": 272000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra",
+          "persistent"
+        ],
+        "offline_perf_note": "已在本侧目录核对标识、窗口和挡位。执行前另核对目标环境的实际目录。"
+      },
+      "gpt-6.2-sol": {
+        "agent": "codex",
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "offline_perf_note": "保留已登记型号，兼容用户明确指定和历史任务。",
+        "context_window": 872000,
+        "catalog_default_context_window": 500000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      "gpt-6.2-astra": {
+        "agent": "codex",
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "offline_perf_note": "保留已登记型号，兼容用户明确指定和历史任务。",
+        "context_window": 872000,
+        "catalog_default_context_window": 272000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      "gpt-6.1-terra": {
+        "agent": "codex",
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "offline_perf_note": "本机目录可见的 500K 默认窗口主力候选型号，兼容按需点名。",
+        "context_window": 872000,
+        "catalog_default_context_window": 500000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      "gpt-6.1-sol": {
+        "agent": "codex",
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "offline_perf_note": "保留已登记型号，兼容用户明确指定和历史任务。",
+        "context_window": 872000,
+        "catalog_default_context_window": 500000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      "gpt-6-astra": {
+        "agent": "codex",
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "offline_perf_note": "保留已登记型号，兼容用户明确指定和历史任务。",
+        "context_window": 872000,
+        "catalog_default_context_window": 272000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      "gpt-6-sol": {
+        "agent": "codex",
+        "enabled": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "offline_perf_note": "本机目录可见的 6 代兼容型号，按需点名使用。",
+        "context_window": 872000,
+        "catalog_default_context_window": 272000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ]
+      },
+      "gpt-6-luna": {
+        "agent": "codex",
+        "enabled": true,
+        "lightweight": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "offline_perf_note": "Codex 6 代轻量快速型号，适用于短任务与初步筛选。",
+        "context_window": 272000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "gpt-5.6-luna": {
+        "agent": "codex",
+        "enabled": false,
+        "lightweight": true,
+        "quota_scheme": "rolling_window_5h_weekly",
+        "offline_perf_note": "上一代轻量型号，默认停用（优先使用 gpt-6-luna），仅保留目录兼容登记。",
+        "context_window": 272000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "k3.1-pro[1m]": {
+        "agent": "claude",
+        "enabled": true,
+        "quota_scheme": "token_plan",
+        "card": "Kimi",
+        "offline_perf_note": "保留目录兼容登记，供显式切换 Kimi 卡片时使用。",
+        "context_window": 1048576,
+        "supported_efforts": [
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "deepseek-v4-pro": {
+        "agent": "dsh",
+        "enabled": true,
+        "quota_scheme": "api_balance",
+        "served_version": "DeepSeek-V4-Pro-0813",
+        "offline_perf_note": "保留 Pro 型号，须明确指定或通过私有配置选择。",
+        "context_window": 1048576,
+        "max_output_tokens": 393216,
+        "supported_efforts": [
+          "off",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "deepseek-flash[1m]": {
+        "agent": "claude",
+        "enabled": true,
+        "quota_scheme": "balance",
+        "card": "DeepSeek",
+        "served_version": "DeepSeek-V4.1-Flash-1214",
+        "offline_perf_note": "Claude Code 接入 DeepSeek 官方接口的现役主力型号（服务端对应 DeepSeek-V4.1-Flash-1214，1M 上下文、384K 即 393216 最大输出，支持视觉与工具延迟加载）。",
+        "context_window": 1048576,
+        "auto_compact_window": 786432,
+        "max_output_tokens": 393216,
+        "supported_efforts": [
+          "off",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "deepseek-v4-pro[1m]": {
+        "agent": "claude",
+        "enabled": true,
+        "quota_scheme": "balance",
+        "card": "DeepSeek",
+        "served_version": "DeepSeek-V4-Pro-0813",
+        "offline_perf_note": "Claude Code 接入 DeepSeek V4 Pro（服务端对应 DeepSeek-V4-Pro-0813，1M 上下文、384K 即 393216 最大输出，不支持视觉），供按需显式切换。",
+        "context_window": 1048576,
+        "auto_compact_window": 786432,
+        "max_output_tokens": 393216,
+        "supported_efforts": [
+          "off",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "gemini-4-neon": {
+        "agent": "agy",
+        "enabled": true,
+        "context_window": 512000,
+        "quota_scheme": "rolling_window_5h_7d",
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "offline_perf_note": "优先用于原生规划与工程实现。"
+      },
+      "gemini-4-carbon": {
+        "agent": "agy",
+        "enabled": true,
+        "context_window": 512000,
+        "quota_scheme": "rolling_window_5h_7d",
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "offline_perf_note": "保留为显式选择和独立复核候选。"
+      },
+      "gemini-4-hydrogen": {
+        "agent": "agy",
+        "enabled": true,
+        "context_window": 512000,
+        "quota_scheme": "rolling_window_5h_7d",
+        "lightweight": true,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "offline_perf_note": "同代轻量快速系列，仅用于省额度或表面格式初筛"
+      },
+      "deepseek-flash": {
+        "agent": "dsh",
+        "enabled": true,
+        "served_version": "DeepSeek-V4.1-Flash-1214",
+        "context_window": 1048576,
+        "max_output_tokens": 393216,
+        "quota_scheme": "api_balance",
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "supported_efforts": [
+          "off",
+          "low",
+          "high",
+          "max"
+        ],
+        "offline_perf_note": "DeepSeek-V4.1-Flash-1214 的现役服务端别名（552B 总参 / 16B 激活 MoE，1M 上下文、384K 即 393216 最大输出，支持文本与图像输入），按本端实际配置使用。"
+      }
+    }
+  }
+}

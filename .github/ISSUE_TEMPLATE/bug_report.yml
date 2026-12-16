@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        本表单填写的内容将公开。请使用合成示例，检查正文、文件名、截图和附件元数据。
+        表单内容将公开。请用合成材料复现问题。提交前检查正文、路径、截图和附件元数据，不要粘贴原始会话或配置文件。
         安全漏洞请使用[私密报告](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/security/advisories/new)。
         署名、许可或私人信息移除请参阅[法律说明](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/LEGAL.md)第六节。
   - type: dropdown

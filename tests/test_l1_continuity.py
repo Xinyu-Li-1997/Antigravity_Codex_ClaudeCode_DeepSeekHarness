@@ -1,0 +1,763 @@
+# Copyright 2026 Xinyu Li (Xinyu-Li-1997)
+# SPDX-License-Identifier: Apache-2.0
+"""L1 连续性钩子（原话提取、Codex 只读 SQLite 快照、压缩静默恢复、空回复检测）单元测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from runtime.l1_continuity import handoff, recovery, transcript, uguard_hook
+
+
+class TestL1Continuity(unittest.TestCase):
+    def test_extract_user_words_and_clean_blocks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-words-") as tmp:
+            tp = Path(tmp) / "transcript.jsonl"
+            lines = [
+                json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>先核对有限体积通量守恒</USER_REQUEST><ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"}),
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第二轮指令：导出收敛阶表格"}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "第三轮：检查边界条件"}]}}),
+            ]
+            tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            words = transcript.extract_user_words_from_jsonl(tp)
+            self.assertEqual([w["content"] for w in words], [
+                "先核对有限体积通量守恒",
+                "第二轮指令：导出收敛阶表格",
+                "第三轮：检查边界条件",
+            ])
+
+    def test_codex_sqlite_readonly_recovery_without_history_module(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-codex-") as tmp:
+            codex_home = Path(tmp) / ".codex"
+            codex_home.mkdir()
+            db = codex_home / "thread_history_1.sqlite"
+            conn = sqlite3.connect(db)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE thread_items (thread_id TEXT, rollout_ordinal INTEGER, item_json TEXT)")
+            conn.execute(
+                "INSERT INTO thread_items VALUES (?, ?, ?)",
+                ("thr-001", 1, json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "验证网格独立性"}})),
+            )
+            conn.commit()
+            conn.close()
+
+            mtime_before = db.stat().st_mtime_ns
+            records = transcript.extract_codex_sqlite_user_words("thr-001", codex_home=codex_home)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["content"], "验证网格独立性")
+            self.assertEqual(db.stat().st_mtime_ns, mtime_before)
+            # 在独立干净子进程中导入 L1，确保不拉入 runtime.history
+            probe = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", "-c", "import sys, runtime.l1_continuity.uguard_hook; assert 'runtime.history' not in sys.modules"],
+                cwd=REPO_ROOT,
+                check=True,
+            )
+            self.assertEqual(probe.returncode, 0)
+
+    def test_quiet_session_start_for_codex_and_claude(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-quiet-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            cwd = root / "proj"
+            (cwd / ".cae").mkdir(parents=True)
+            (cwd / ".cae" / "project_anchors.md").write_text("核心指标：二阶空间收敛，rtol=1e-8", encoding="utf-8")
+            recovery.append_user_prompt(state_dir, "sess-42", "保留守恒通量格式")
+
+            for client in ("codex", "claude"):
+                resp = uguard_hook.dispatch(
+                    client,
+                    "SessionStart",
+                    {"session_id": "sess-42", "source": "compact", "cwd": str(cwd)},
+                    state_dir,
+                )
+                self.assertNotIn("systemMessage", resp)
+                ctx = resp.get("hookSpecificOutput", {}).get("additionalContext", "")
+                self.assertIn("保留守恒通量格式", ctx)
+                self.assertIn("二阶空间收敛", ctx)
+
+    def test_antigravity_checkpoint_recovery_protojson_and_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-agy-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            cwd = root / "proj"
+            cwd.mkdir()
+            tp = root / "transcript.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>保持单一 Python 3.14 基线</USER_REQUEST>"}),
+                    # 系统消息里含旧版误判关键词也不得触发任何异常行为
+                    json.dumps({"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "note: this conversation grew too large"}),
+                    json.dumps({"type": "CHECKPOINT", "step_index": 255}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            payload = {"conversationId": "conv-9", "cwd": str(cwd), "transcriptPath": str(tp)}
+            first = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
+            steps = first.get("injectSteps", [])
+            self.assertEqual(len(steps), 1)
+            msg_text = steps[0]["systemMessage"]["systemMessage"]
+            self.assertIn("保持单一 Python 3.14 基线", msg_text)
+
+            # 同一 checkpoint step 不重复注入
+            second = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
+            self.assertEqual(second, {"injectSteps": []})
+
+    def test_stop_empty_reply_vs_normal_chinese_and_pretooluse_noop(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-stop-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            empty_tp = root / "empty.jsonl"
+            empty_tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "检查代码"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "thinking": "正在思考……", "response": ""}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                agy_empty = uguard_hook.dispatch("antigravity", "Stop", {"transcriptPath": str(empty_tp)}, state_dir)
+                self.assertEqual(agy_empty.get("decision"), "continue")
+                self.assertEqual(set(agy_empty.keys()), {"decision", "reason"})
+
+                codex_empty = uguard_hook.dispatch("codex", "Stop", {"transcript_path": str(empty_tp)}, state_dir)
+                self.assertEqual(codex_empty.get("decision"), "block")
+
+                # 取消态直接放行
+                agy_cancel = uguard_hook.dispatch(
+                    "antigravity",
+                    "Stop",
+                    {"transcriptPath": str(empty_tp), "terminationReason": "USER_CANCELED"},
+                    state_dir,
+                )
+                self.assertEqual(agy_cancel, {"decision": "allow"})
+
+                # Codex 纯文本冒号提示正常放行（命令行模式未必具备交互提问工具）
+                codex_prompt_payload = {
+                    "transcript_path": str(empty_tp),
+                    "last_assistant_message": "可选方案如下：\n1. 方案 A\n2. 方案 B\n请确认：",
+                }
+                self.assertEqual(uguard_hook.dispatch("codex", "Stop", codex_prompt_payload, state_dir), {})
+
+                # Antigravity 正常中文句号回复直接放行
+                agy_normal = {
+                    "conversationId": "conv-normal",
+                    "latestAssistantText": "已完成全部检查并输出核对结果。",
+                }
+                self.assertEqual(uguard_hook.dispatch("antigravity", "Stop", agy_normal, state_dir), {"decision": "allow"})
+
+                # Antigravity 悬空冒号结尾且无工具调用：单次触发 continue，同轮第二次去重放行
+                colon_payload = {
+                    "conversationId": "conv-colon",
+                    "latestAssistantText": "下面我们逐项确认两处关键取舍：",
+                }
+                first_colon = uguard_hook.dispatch("antigravity", "Stop", colon_payload, state_dir)
+                self.assertEqual(first_colon.get("decision"), "continue")
+                self.assertIn("ask_question", first_colon.get("reason", ""))
+                second_colon = uguard_hook.dispatch("antigravity", "Stop", colon_payload, state_dir)
+                self.assertEqual(second_colon, {"decision": "allow"})
+
+                # continuationActive 与 MAX_FORCED_INVOCATIONS 绝不循环触发
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {"conversationId": "conv-c2", "latestAssistantText": "请确认：", "continuationActive": True},
+                        state_dir,
+                    ),
+                    {"decision": "allow"},
+                )
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {"conversationId": "conv-c3", "latestAssistantText": "请确认：", "terminationReason": "MAX_FORCED_INVOCATIONS"},
+                        state_dir,
+                    ),
+                    {"decision": "allow"},
+                )
+
+                # 已包含工具调用或位于未闭合代码块内的冒号不误触发
+                tool_tp = root / "with_tool.jsonl"
+                tool_tp.write_text(
+                    "\n".join([
+                        json.dumps({"type": "USER_INPUT", "content": "继续"}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "response": "请确认：", "toolCalls": [{"name": "ask_question"}]}),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {"conversationId": "conv-tool", "transcriptPath": str(tool_tp), "latestAssistantText": "请确认："},
+                        state_dir,
+                    ),
+                    {"decision": "allow"},
+                )
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {"conversationId": "conv-fence", "latestAssistantText": "示例：\n```python\ndef f():"},
+                        state_dir,
+                    ),
+                    {"decision": "allow"},
+                )
+
+                # 任何遗留 PreToolUse 事件直接静默放行
+                self.assertEqual(uguard_hook.dispatch("codex", "PreToolUse", {"tool_name": "Bash"}, state_dir), {})
+
+    def test_handoff_compaction_counter(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-handoff-") as tmp:
+            state_dir = Path(tmp) / "state"
+            policy = state_dir / "handoff" / "policy.json"
+            policy.parent.mkdir(parents=True)
+            policy.write_text(json.dumps({"mode": "advisory", "compact_limit": 2}), encoding="utf-8")
+            c1, n1 = handoff.record_compaction(state_dir, "s-1")
+            self.assertEqual((c1, n1), (1, ""))
+            c2, n2 = handoff.record_compaction(state_dir, "s-1")
+            self.assertEqual(c2, 2)
+            self.assertIn("已压缩 2 次", n2)
+
+    def test_high_signal_user_window_preserves_middle_constraints_past_long_quotes_and_pings(self) -> None:
+        records = [
+            {"content": "第1轮：理解本仓库整体架构并开始整理。", "timestamp": ""},
+            {"content": "第2轮：保持 Python 3.14 单一基线，代码尽量减少。", "timestamp": ""},
+            {"content": "第3轮：私人历史库独立成轻量模块。", "timestamp": ""},
+            {"content": "第4轮：参考这段外部文稿“" + ("背景材料示例" * 500) + "”再结合讨论。", "timestamp": ""},
+            {"content": "继续", "timestamp": ""},
+            {"content": "第6轮：审查公理词表用词，不要出现自造词。", "timestamp": ""},
+            {"content": "好的", "timestamp": ""},
+            {"content": "第8轮：严禁在全局插件里写死 Antigravity 独有斜杠命令！", "timestamp": ""},
+            {"content": "第9轮：建立单向总控核验器防止返工。", "timestamp": ""},
+            {"content": "第10轮：地毯式排查生硬直译词如契约。", "timestamp": ""},
+            {"content": "第11轮：公理案例库必须支持本地长期扩充，升级不得误删。", "timestamp": ""},
+            {"content": "没卡死吧？", "timestamp": ""},
+            {"content": "第13轮：把四端无感调用与挂起缺陷一并修好。", "timestamp": ""},
+        ]
+        window = recovery._format_user_window(records, limit=2200)
+        self.assertLessEqual(len(window), 2200)
+        self.assertIn("转贴", window)
+        self.assertIn("严禁在全局插件里写死 Antigravity 独有斜杠命令", window)
+        self.assertIn("公理案例库必须支持本地长期扩充", window)
+        self.assertIn("把四端无感调用与挂起缺陷一并修好", window)
+
+    def test_phase_boundary_reanchoring_and_single_latch_stop_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-phase-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            cwd = root / "proj"
+            (cwd / ".cae").mkdir(parents=True)
+            (cwd / ".cae" / "project_anchors.md").write_text("基准：零斜杠命令，零隐式参数", encoding="utf-8")
+
+            # 0. Antigravity 子代理载荷（rootConversationId != conversationId）必须完全静默
+            self.assertTrue(
+                transcript.is_subagent_payload({"conversationId": "sub-1", "rootConversationId": "root-1"})
+            )
+            self.assertEqual(
+                uguard_hook.dispatch(
+                    "antigravity",
+                    "PreInvocation",
+                    {"conversationId": "sub-1", "rootConversationId": "root-1", "cwd": str(cwd)},
+                    state_dir,
+                ),
+                {"injectSteps": []},
+            )
+
+            # 1. Antigravity PreInvocation：清单进行中即使连续调用 12+ 步工具也必须零中途打扰
+            tp = root / "agy_phase.jsonl"
+            rows: list[str] = [
+                json.dumps({"type": "USER_INPUT", "content": "第1轮：严禁把斜杠命令写入全局插件。"}),
+                json.dumps({"type": "PLANNER_RESPONSE", "response": "明白。"}),
+                json.dumps({"type": "USER_INPUT", "content": "第2轮：开始分步重构并保护本地案例文件。"}),
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{
+                        "name": "update_steps",
+                        "args": {
+                            "steps": [
+                                {"title": "步骤一", "status": "done"},
+                                {"title": "步骤二", "status": "in_progress"},
+                                {"title": "步骤三", "status": "pending"},
+                            ]
+                        },
+                    }],
+                }),
+            ]
+            for i in range(14):
+                rows.append(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": f"tool_{i}"}]}))
+            tp.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            payload = {"conversationId": "conv-phase", "rootConversationId": "conv-phase", "cwd": str(cwd), "transcriptPath": str(tp)}
+            # 首轮仅注入一次课题基准，随后工具推进中途完全静默（绝不触发 phase-reanchor）
+            r_first = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
+            self.assertEqual(len(r_first.get("injectSteps", [])), 1)
+            self.assertIn("零斜杠命令", r_first["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertNotIn("phase-reanchor", r_first["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "tool_14"}]}) + "\n")
+            r_mid = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
+            self.assertEqual(r_mid, {"injectSteps": []})
+
+            # 清单全部变为 done/skipped 后，紧随其后的 PreInvocation 精确单次触发核对清单
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{
+                        "name": "update_steps",
+                        "args": {
+                            "steps": [
+                                {"title": "步骤一", "status": "done"},
+                                {"title": "步骤二", "status": "done"},
+                                {"title": "步骤三", "status": "skipped"},
+                            ]
+                        },
+                    }],
+                }) + "\n")
+            r_done = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
+            self.assertEqual(len(r_done.get("injectSteps", [])), 1)
+            body_done = r_done["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("phase-reanchor", body_done)
+            self.assertIn("严禁把斜杠命令写入全局插件", body_done)
+            self.assertIn("零斜杠命令", body_done)
+
+            # 同一清单完成后重复调用不再注入
+            self.assertEqual(uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir), {"injectSteps": []})
+
+            # 清单完成后刚在 PreInvocation 做过核对，随后 Stop 直接放行，不引发二次回复
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "PLANNER_RESPONSE", "response": "阶段已完成。"}) + "\n")
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                stop_recent = uguard_hook.dispatch(
+                    "antigravity",
+                    "Stop",
+                    {"conversationId": "conv-phase", "cwd": str(cwd), "transcriptPath": str(tp), "latestAssistantText": "阶段已完成。"},
+                    state_dir,
+                )
+            self.assertEqual(stop_recent, {"decision": "allow"})
+
+            # 收到 [plan review] 时仍精确触发一次核对注入
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "SYSTEM_MESSAGE", "step_index": 88, "content": "[plan review] Plan mode is on"}) + "\n")
+            r_rev = uguard_hook.dispatch("antigravity", "PreInvocation", payload, state_dir)
+            self.assertEqual(len(r_rev.get("injectSteps", [])), 1)
+            self.assertIn("严禁把斜杠命令写入全局插件", r_rev["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # 2. Codex：未满 20 步工具不打扰 Stop；满 20 步重度无清单回合 Stop 严格单次触发，同轮第二次无条件放行
+            codex_tp = root / "codex_phase.jsonl"
+            crows = [
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第1轮：所有全局规则禁写斜杠命令。"}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "已记录。"}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第2轮：升级 deploy 保护本地案例文件。"}}),
+            ]
+            for i in range(12):
+                crows.append(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": f"cmd_{i}"}}))
+            crows.append(json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "中等回合已完成。"}}))
+            codex_tp.write_text("\n".join(crows) + "\n", encoding="utf-8")
+            cpay = {"session_id": "codex-p1", "cwd": str(cwd), "transcript_path": str(codex_tp), "last_assistant_message": "中等回合已完成。"}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                self.assertEqual(uguard_hook.dispatch("codex", "Stop", cpay, state_dir), {})
+
+            # 追加至 20 步重度无清单回合
+            with codex_tp.open("a", encoding="utf-8") as fp:
+                for i in range(12, 20):
+                    fp.write(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": f"cmd_{i}"}}) + "\n")
+                fp.write(json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "已全部改完。"}}) + "\n")
+            cpay_heavy = {**cpay, "last_assistant_message": "已全部改完。"}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                s1 = uguard_hook.dispatch("codex", "Stop", cpay_heavy, state_dir)
+                self.assertEqual(s1.get("decision"), "block")
+                self.assertIn("所有全局规则禁写斜杠命令", s1.get("reason", ""))
+                # 同用户轮次第二次 Stop 无论正文怎么变都无条件放行（0% 死锁）
+                s2 = uguard_hook.dispatch("codex", "Stop", {**cpay_heavy, "last_assistant_message": "再次确认已核对全部条目。"}, state_dir)
+                self.assertEqual(s2, {})
+
+            # 3. Codex 与 Claude UserPromptSubmit：首轮注入课题基准后，后续常规轮次保持零额外注入以保护前缀缓存
+            for cli_name in ("codex", "claude"):
+                big_tp = root / f"{cli_name}_big.jsonl"
+                brows = [
+                    json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第1轮：保留本地私有覆盖。"}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第2轮：核对双侧环境。"}}),
+                ]
+                big_tp.write_text("\n".join(brows) + "\n", encoding="utf-8")
+                u_first = uguard_hook.dispatch(
+                    cli_name,
+                    "UserPromptSubmit",
+                    {"session_id": f"{cli_name}-b1", "cwd": str(cwd), "transcript_path": str(big_tp), "prompt": "核对双侧环境"},
+                    state_dir,
+                )
+                self.assertIn("零斜杠命令", u_first["hookSpecificOutput"]["additionalContext"])
+                with big_tp.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "日志" + ("A" * 52000)}}) + "\n")
+                u_next = uguard_hook.dispatch(
+                    cli_name,
+                    "UserPromptSubmit",
+                    {"session_id": f"{cli_name}-b1", "cwd": str(cwd), "transcript_path": str(big_tp), "prompt": "继续下一阶段"},
+                    state_dir,
+                )
+                self.assertEqual(u_next, {})
+
+    def test_incremental_transcript_cursor_and_truncation_reset(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-cursor-") as tmp:
+            tp = Path(tmp) / "inc.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "第1轮：核对通量守恒"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}),
+                    json.dumps({"type": "CHECKPOINT", "step_index": 42}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            a1 = transcript.inspect_turn_activity(tp)
+            self.assertEqual(a1["user_turn_count"], 1)
+            self.assertEqual(a1["turn_tool_steps"], 1)
+            self.assertEqual(a1["latest_checkpoint_step"], 42)
+            self.assertEqual(a1["scan_offset"], tp.stat().st_size)
+
+            # 文件无增长时传入游标直接 O(1) 返回，不再打开文件读取
+            with mock.patch.object(Path, "open", side_effect=AssertionError("未变化文件不应重读")):
+                a_same = transcript.inspect_turn_activity(tp, prev_cursor=a1)
+            self.assertEqual(a_same["latest_checkpoint_step"], 42)
+            self.assertEqual(a_same["turn_tool_steps"], 1)
+
+            # 追加新行后仅从 scan_offset 增量解析
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command"}]}) + "\n")
+            a2 = transcript.inspect_turn_activity(tp, prev_cursor=a1)
+            self.assertEqual(a2["turn_tool_steps"], 2)
+            self.assertEqual(a2["latest_checkpoint_step"], 42)
+            self.assertGreater(a2["scan_offset"], a1["scan_offset"])
+
+            # 文件被截断缩小后自动安全回退全量重扫
+            tp.write_text(json.dumps({"type": "USER_INPUT", "content": "全新会话"}) + "\n", encoding="utf-8")
+            a3 = transcript.inspect_turn_activity(tp, prev_cursor=a2)
+            self.assertEqual(a3["user_turn_count"], 1)
+            self.assertEqual(a3["turn_tool_steps"], 0)
+            self.assertEqual(a3["latest_checkpoint_step"], -1)
+
+    def test_unflushed_current_prompt_and_missing_transcript_path_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-timing-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            cwd = root / "proj"
+            cwd.mkdir()
+
+            # 1. transcript.jsonl 已有前 2 轮但尚未刷入当轮第 3 轮提交原话时，resolve_user_words 须补齐第 3 轮且不重复第 2 轮
+            tp = root / "lagging.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第1轮：固定使用 Python 3.14 标准库。"}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第2轮：保持 Lean 4.36.0 全显式参数。"}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            payload = {
+                "session_id": "sess-lag",
+                "cwd": str(cwd),
+                "transcript_path": str(tp),
+                "prompt": "第3轮：核查边界通量守恒。",
+            }
+            recovery.append_user_prompt(state_dir, "sess-lag", payload["prompt"])
+            resolved = recovery.resolve_user_words(payload, client="codex", state_dir=state_dir)
+            self.assertEqual(
+                [r["content"] for r in resolved],
+                [
+                    "第1轮：固定使用 Python 3.14 标准库。",
+                    "第2轮：保持 Lean 4.36.0 全显式参数。",
+                    "第3轮：核查边界通量守恒。",
+                ],
+            )
+            # 当 transcript 已含全部 3 轮而本地记录只停留在第 2 轮时，不得把旧的第 2 轮重复追加到末尾
+            recovery.append_user_prompt(state_dir, "sess-lag-stale", "第1轮：固定使用 Python 3.14 标准库。")
+            recovery.append_user_prompt(state_dir, "sess-lag-stale", "第2轮：保持 Lean 4.36.0 全显式参数。")
+            with tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第3轮：核查边界通量守恒。"}}) + "\n")
+            resolved_no_dup = recovery.resolve_user_words(
+                {"session_id": "sess-lag-stale", "cwd": str(cwd), "transcript_path": str(tp)},
+                client="antigravity",
+                state_dir=state_dir,
+            )
+            self.assertEqual(len(resolved_no_dup), 3)
+            self.assertEqual(resolved_no_dup[-1]["content"], "第3轮：核查边界通量守恒。")
+
+            # 2. UserPromptSubmit 省略 transcript_path 时：常规提问静默记录至 user-words/{sid}.jsonl（零额外注入），压缩恢复时完整召回
+            r1 = uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "sess-notp", "cwd": str(cwd), "prompt": "第1轮：严禁写入全局斜杠命令。"},
+                state_dir,
+            )
+            self.assertEqual(r1, {})
+            r2 = uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "sess-notp", "cwd": str(cwd), "prompt": "第2轮：长上下文补充说明 " + ("B" * 52000)},
+                state_dir,
+            )
+            self.assertEqual(r2, {})
+            rec = uguard_hook.dispatch(
+                "codex",
+                "SessionStart",
+                {"session_id": "sess-notp", "source": "compact", "cwd": str(cwd)},
+                state_dir,
+            )
+            ctx_rec = rec.get("hookSpecificOutput", {}).get("additionalContext", "")
+            self.assertIn("严禁写入全局斜杠命令", ctx_rec)
+            self.assertIn("长上下文补充说明", ctx_rec)
+
+    def test_agy_grill_me_missing_ask_question_continues_once_without_loop(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-grill-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            tp = root / "grill.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>先帮我理清重构方案</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>interview</GRILL_ME></ADDITIONAL_METADATA>",
+                    }),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "我将逐项核对核心设计取舍。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            has_gm, called_aq, uoff = transcript.inspect_agy_question_obligation(tp)
+            self.assertTrue(has_gm)
+            self.assertFalse(called_aq)
+            self.assertEqual(uoff, 0)
+
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                first = uguard_hook.dispatch(
+                    "antigravity",
+                    "Stop",
+                    {
+                        "conversationId": "conv-grill-1",
+                        "transcriptPath": str(tp),
+                        "latestAssistantText": "我将逐项核对核心设计取舍。",
+                    },
+                    state_dir,
+                )
+                self.assertEqual(first, {"decision": "continue", "reason": handoff.QUESTION_CARD_REMINDER})
+
+                # 同轮追加新文本导致转录体积增长后，再次 Stop 必须返回 None / allow 不循环
+                with tp.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps({"type": "PLANNER_RESPONSE", "response": "补充一段新的正文说明。"}) + "\n")
+                second_rem = handoff.check_stop_incomplete_reply(
+                    {
+                        "conversationId": "conv-grill-1",
+                        "transcriptPath": str(tp),
+                        "latestAssistantText": "补充一段新的正文说明。",
+                    },
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+                self.assertIsNone(second_rem)
+                second_disp = uguard_hook.dispatch(
+                    "antigravity",
+                    "Stop",
+                    {
+                        "conversationId": "conv-grill-1",
+                        "transcriptPath": str(tp),
+                        "latestAssistantText": "补充一段新的正文说明。",
+                    },
+                    state_dir,
+                )
+                self.assertEqual(second_disp, {"decision": "allow"})
+
+                # 用户显式结束访谈时，即使元数据仍含 <GRILL_ME> 也不应强制要求提问卡
+                with tp.open("a", encoding="utf-8") as fp:
+                    fp.write(
+                        json.dumps({
+                            "type": "USER_INPUT",
+                            "content": "<USER_REQUEST>结束访谈，直接出方案</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>interview</GRILL_ME></ADDITIONAL_METADATA>",
+                        }) + "\n"
+                    )
+                    fp.write(json.dumps({"type": "PLANNER_RESPONSE", "response": "以下为完整实施方案。"}) + "\n")
+                has_gm_end, called_aq_end, uoff_end = transcript.inspect_agy_question_obligation(tp)
+                self.assertFalse(has_gm_end)
+                self.assertFalse(called_aq_end)
+                self.assertGreater(uoff_end, 0)
+                self.assertIsNone(
+                    handoff.check_stop_incomplete_reply(
+                        {
+                            "conversationId": "conv-grill-1",
+                            "transcriptPath": str(tp),
+                            "latestAssistantText": "以下为完整实施方案。",
+                        },
+                        client="antigravity",
+                        state_dir=state_dir,
+                    )
+                )
+
+    def test_agy_dangling_question_lead_period_triggers_once(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-lead-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            tp = root / "lead.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "请给出顶层路线供我选择"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "请先在下方确认顶层路线。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                # 1) 句号结尾“请先在下方确认顶层路线。”（带转录路径）触发单次 continue，同轮追加文本后不再触发
+                r1 = uguard_hook.dispatch(
+                    "antigravity",
+                    "Stop",
+                    {
+                        "conversationId": "conv-lead-1",
+                        "transcriptPath": str(tp),
+                        "latestAssistantText": "请先在下方确认顶层路线。",
+                    },
+                    state_dir,
+                )
+                self.assertEqual(r1, {"decision": "continue", "reason": handoff.QUESTION_CARD_REMINDER})
+
+                with tp.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps({"type": "PLANNER_RESPONSE", "response": "请先在下方确认顶层路线，随后继续。"}) + "\n")
+                r1_repeat = uguard_hook.dispatch(
+                    "antigravity",
+                    "Stop",
+                    {
+                        "conversationId": "conv-lead-1",
+                        "transcriptPath": str(tp),
+                        "latestAssistantText": "请先在下方确认顶层路线，随后继续。",
+                    },
+                    state_dir,
+                )
+                self.assertEqual(r1_repeat, {"decision": "allow"})
+
+                # 2) 句号结尾“请确认你倾向采用哪种方式。”（无转录路径回退 visible 哈希）触发单次 continue
+                p2 = {
+                    "conversationId": "conv-lead-2",
+                    "latestAssistantText": "请确认你倾向采用哪种方式。",
+                }
+                r2 = uguard_hook.dispatch("antigravity", "Stop", p2, state_dir)
+                self.assertEqual(r2, {"decision": "continue", "reason": handoff.QUESTION_CARD_REMINDER})
+                self.assertEqual(uguard_hook.dispatch("antigravity", "Stop", p2, state_dir), {"decision": "allow"})
+
+                # 未闭合代码块内与非 Antigravity 客户端均不触发
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {"conversationId": "conv-lead-fence", "latestAssistantText": "```text\n请先在下方确认顶层路线。"},
+                        state_dir,
+                    ),
+                    {"decision": "allow"},
+                )
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "codex",
+                        "Stop",
+                        {"session_id": "codex-lead", "last_assistant_message": "请先在下方确认顶层路线。"},
+                        state_dir,
+                    ),
+                    {},
+                )
+
+    def test_agy_turn_with_prior_ask_question_does_not_retrigger(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-asked-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            tool_variants = [
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "ask_question"}]},
+                {"type": "PLANNER_RESPONSE", "toolCalls": [{"name": "ask_question"}]},
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": {"tool_calls": [{"name": "ask_question"}]}},
+                {"type": "PLANNER_RESPONSE", "toolCall": {"name": "ask_question"}},
+                {"type": "cortex_step_type_tool_call", "name": "ask_question"},
+            ]
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                for idx, tool_step in enumerate(tool_variants):
+                    tp = root / f"asked_{idx}.jsonl"
+                    tp.write_text(
+                        "\n".join([
+                            json.dumps({
+                                "type": "cortex_step_type_user_input",
+                                "userInput": {
+                                    "items": [
+                                        {"text": "<USER_REQUEST>继续访谈确认需求</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME></ADDITIONAL_METADATA>"}
+                                    ]
+                                },
+                            }),
+                            json.dumps(tool_step),
+                            json.dumps({"type": "PLANNER_RESPONSE", "response": "已收到你的选择，接下来按所选方向推进。"}),
+                        ]) + "\n",
+                        encoding="utf-8",
+                    )
+                    has_gm, called_aq, uoff = transcript.inspect_agy_question_obligation(tp)
+                    self.assertTrue(has_gm, f"variant {idx} should detect <GRILL_ME>")
+                    self.assertTrue(called_aq, f"variant {idx} should detect ask_question")
+                    self.assertEqual(uoff, 0)
+                    disp = uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {
+                            "conversationId": f"conv-asked-{idx}",
+                            "transcriptPath": str(tp),
+                            "latestAssistantText": "已收到你的选择，接下来按所选方向推进。",
+                        },
+                        state_dir,
+                    )
+                    self.assertEqual(disp, {"decision": "allow"})
+
+    def test_agy_normal_declarative_reply_does_not_trigger_question_card(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-decl-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            tp = root / "decl.jsonl"
+            tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "核对有限体积法网格收敛阶并总结结果"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "已完成网格收敛阶核对，二阶空间精度与理论预期一致。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                self.assertIsNone(
+                    handoff.check_stop_incomplete_reply(
+                        {
+                            "conversationId": "conv-decl-1",
+                            "transcriptPath": str(tp),
+                            "latestAssistantText": "已完成网格收敛阶核对，二阶空间精度与理论预期一致。",
+                        },
+                        client="antigravity",
+                        state_dir=state_dir,
+                    )
+                )
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {
+                            "conversationId": "conv-decl-2",
+                            "latestAssistantText": "全部静态校验与单元测试均已执行完毕，详见上述结果。",
+                        },
+                        state_dir,
+                    ),
+                    {"decision": "allow"},
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

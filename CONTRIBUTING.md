@@ -31,27 +31,20 @@
 
 ## 三、技术验证与审查
 
-核心工具只依赖 Python 3.11 及以上版本的标准库。引入可选工具时，请说明启用条件、许可、可访问的数据及缺失时的行为。新增 Python、Shell、PowerShell 或 Lean 源文件须在文件开头保留适用的版权声明与 `SPDX-License-Identifier: Apache-2.0` 标识。同步核对非源码资产的来源和[授权记录](asset-licenses.json)。
+核心工具统一依赖 **Python 3.14 及以上版本纯标准库**，形式化公理核验配套固定版本 **Lean 4.36.0** 内置 `Init` 核心。引入可选工具时，请说明启用条件、许可、可访问的数据及缺失时的行为。新增 Python、Shell、PowerShell 或 Lean 源文件须在文件开头保留适用的版权声明与 `SPDX-License-Identifier: Apache-2.0` 标识。同步核对非源码资产的来源和[授权记录](asset-licenses.json)。
 
-推送前，按[上游维护规程](template/user-guard/skills/fleet-evolve/SKILL.md)检查暂存区、提交身份和拟公开的说明。注明问题位置即可，不要复制被拦截的原文。
-
-请在仓库根目录执行以下命令。Windows 使用 `python`，WSL 和 Linux 将其替换为 `python3`。
+推送前，请按[仓库总纲](CHARTER.md)与[仓库维护说明](AGENTS.md)核对工作区改动、提交身份与拟公开的说明，并在仓库根目录执行核心总控核验与单元测试（Windows 使用独立 Python 3.14，WSL 与 Linux 替换为 `python3.14`）：
 
 ```powershell
-python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py check-grounding --target . --strict --doc-hygiene
-python -B -X utf8 tests/run_regression.py
+python -B -X utf8 install.py --verify-charter
+python -B -X utf8 -m unittest discover -s tests -v
 ```
+
+公理词表检验、双域全貌同步检查、Lean 4.36.0 内核重放及安装预演等完整分项命令，请统一参阅[本地验收命令](AGENTS.md#本地验收命令)。
 
 报告执行环境、退出码、实际执行数及跳过原因。修复缺陷时补充能够重现原问题的测试。不得放宽容差、降低守恒或收敛要求、修改既有断言以掩盖失败。缺少实机或工程算例验证时，请说明未验证的范围。
 
-涉及已获批准的形式化核验资产变更时，另在具备 Lean 4 的环境运行以下命令，分别报告静态检查、内核编译及具体课题证明的结果。
-
-```powershell
-python -B -X utf8 template/user-guard/skills/cae-axioms/scripts/axiom_kernel.py check-lean --run-lean
-python -B -X utf8 template/user-guard/skills/cae-axioms/scripts/axiom_gate.py check-lean --profile cae --run-lean
-```
-
-按[文档分工](AGENTS.md)更新使用说明和技术依据。提交 PR 时说明预期行为、实际影响、复现步骤和未决风险。维护者可要求补充证据、拒绝合并或在发现权属及安全问题后撤回有关变更。提交贡献不产生合并、后续支持或维护的承诺。
+按[仓库维护说明](AGENTS.md)更新使用说明和技术依据。提交 PR 时说明预期行为、实际影响、复现步骤和未决风险。维护者可要求补充证据、拒绝合并或在发现权属及安全问题后撤回有关变更。提交贡献不产生合并、后续支持或维护的承诺。
 
 ## English summary
 

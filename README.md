@@ -1,197 +1,115 @@
-# 面向科学计算与工程研发的多客户端配置与验证工具
+# 面向科学计算与工程研发的多客户端配置工具
 
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24293507-blue.svg)](https://doi.org/10.5281/zenodo.24293507)
 [![CI](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/actions/workflows/ci.yml/badge.svg)](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness)](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B_stdlib-3776AB.svg)](install.py)
+[![Python 3.14](https://img.shields.io/badge/Python-3.14_stdlib-3776AB.svg)](install.py)
 
-本仓库为 **Google Antigravity、OpenAI Codex、Claude Code 和 DeepSeek Harness** 提供一套共用的工程配置与科研核验工具。研究人员可以在任一客户端中独立开展课题，需要交叉复核时再调用另一端。切换客户端或计算环境后，仍可依据同一份课题基准审查推导、程序和计算结果。
+本仓库面向科学计算、计算机辅助工程（CAE）与高可靠系统软件研发，统一适配 **Google Antigravity、OpenAI Codex、Claude Code 与 DeepSeek Harness（DSH）**。全部运行期脚本基于单一基线 **Python 3.14+ 纯标准库**，提供共用工程规则、会话连续性钩子、零上下文跨端协作、独立私人历史归档，以及基于受控词表与 **Lean 4.36.0** 内核的公理核验模块。
 
-本项目面向科学计算、计算机辅助工程（CAE）和高可靠性软件研发，适用于计算流体力学（CFD）、有限元分析（FEA）、偏微分方程（PDE）数值求解及高性能计算（HPC）。以有限体积求解器为例，从界面通量的守恒推导到论文中的收敛曲线，研究人员需要分别核实推导、计算与表述三个环节。
+安装任一客户端即可独立推进课题；用户未点名其他客户端时，默认使用当前客户端的原生能力与内置子代理。全部脚本零第三方依赖，支持 Windows、WSL 2 与 Linux。
 
-- **推导的适用条件**。公理机器检查推导步骤能否衔接，指出结论依赖的未证前提，并可用有限模型检验反例或调用 Lean 核验指定的项目证明。
-- **程序与算例的一致性**。客户端依据共用规则审查离散算子和边界条件。独立脚本核对计划中的算例、对比方法和图表是否齐全，并追溯每项结果的原始输入与计算批次。
-- **论文和交接资料的可复核性**。文稿检查器比较改稿前后的数值、单位和定理条件。跨设备协作时，可将选定的课题记录和交接材料导出至云盘，保留原始数据与代码的独立管理方式。
+[安装与升级](#一安装与升级) · [四端协作与选型卡](#二四端协作与零上下文选型卡) · [分层架构与受控公理核验](#三分层架构与受控公理核验) · [文档导航](#四文档导航与目录结构) · [致谢与许可](#五资助致谢english-overview-与开源许可)
 
-核心脚本仅使用 Python 3.11 及以上版本的标准库，可在 Windows、WSL 2 和 Linux 上运行。离线检查可单独使用。调用模型需要相应客户端和账号，编译形式化证明另需本地 Lean 4 工具链。
+## 一、安装与升级
 
-[安装与基本使用](#一安装与基本使用流程) · [四端协作](#二多客户端配置与跨端协作) · [科研核验体系](#三核心模块与科研核验体系) · [文档与目录](#四文档导航与目录结构) · [致谢与许可](#五资助致谢english-overview-与开源许可)
+### 1. 准备 Python 3.14（不影响系统 Python）
 
-## 一、安装与基本使用流程
-
-<a id="一先试跑一次"></a>
-
-### 1. 离线检查与环境验证
-
-下载[发行版源码](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/releases)并解压，或克隆本仓库。在包含 `install.py` 与 `template/` 的**配置仓库根目录**打开终端。下列命令检查本页的文档规范，无须安装客户端或修改用户配置。
-
-Windows PowerShell 使用以下命令。
+运行期统一使用 Python 3.14 标准库（直接利用内置 `compression.zstd`、`sqlite3` 与 `tomllib`）。建议通过 `uv` 在用户态安装独立解释器，无需修改系统或 Conda 环境：
 
 ```powershell
-python --version
-python -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py check-grounding --target README.md --strict --doc-hygiene
+# Windows、WSL 与 Linux 通用
+uv python install 3.14
 ```
 
-WSL 2 与 Linux 使用以下命令。
+`install.ps1` 与 `install.sh` 会自动定位用户态独立 Python 3.14。
 
-```bash
-python3 --version
-python3 -B -X utf8 template/user-guard/skills/cae-harness/scripts/cae_harness.py check-grounding --target README.md --strict --doc-hygiene
+### 2. 探测、预演与安装
+
+在仓库根目录执行（WSL 与 Linux 将 `.\install.ps1` 换为 `./install.sh`）：
+
+```powershell
+# 探测四客户端命令行、只读 CC Switch 状态与 Zotero MCP
+.\install.ps1 --probe-apps
+
+# 预演安装计划（不写入任何文件）
+.\install.ps1 --app all --dry-run --yes
 ```
 
-原版首页的预期结果为 `checked_file_count` 等于 1、`finding_count` 等于 0，退出码为 0。找不到脚本时先检查当前目录。检查报告列出问题时，按其中的文件名和行号复核。
+确认拟写入、迁移与清理清单后，执行安装与一致性复核：
 
-<a id="二安装到一个客户端"></a>
+```powershell
+.\install.ps1 --app all --yes
+.\install.ps1 --audit-upgrade
+```
 
-### 2. 客户端选择与配置安装
+- 单端安装可将 `--app all` 改为 `antigravity`、`codex`、`claude`、`dsh` 或 `both`。
+- 仅安装运行域（跳过 `cae-writing` 与 `cae-axioms`）可附加 `--runtime-only`。
+- 卸载受管内容：先运行 `.\install.ps1 --uninstall --app all --dry-run`，核对后去掉 `--dry-run`。升级与卸载均保留受管区段外的用户自定义规则与 `fleet_profile.local.json`；升级时自动备份并清理旧版 `skills/cae-harness/`、`skills/fleet-evolve/` 与 `skills/cae-axioms/` 遗留文件。
 
-先通过厂商提供的渠道安装并登录所需客户端。仓库安装器将规则、技能及相应的辅助程序分发到本侧用户目录，默认保留已有模型偏好。若同时使用 Windows 和 WSL 内的客户端，须在两个环境中分别安装配置。
+## 二、四端协作与零上下文选型卡
 
-| 安装范围 | 选项 | 适用情形 |
+| 客户端 | 默认配置目录 | 适配内容与权限边界 |
 | --- | --- | --- |
-| 单个客户端 | `--app antigravity`、`--app codex`、`--app claude` 或 `--app dsh` | 首次使用，或只更新指定端 |
-| 本机已安装的客户端 | `--app auto`，可省略 | 根据本侧探测结果选择目标 |
-| Antigravity 和 Codex | `--app both` | 固定的双端组合 |
-| 多端统一分发 | `--app all` | 同步前三端，检测到 DSH 程序或配置目录时一并处理 |
+| **Antigravity**（`agy`） | `~/.gemini/config/plugins/user-guard` | 插件清单、规则、动态生成 `agents/*.md`、3 事件连续性钩子与 4 项技能，不改 `GEMINI.md` |
+| **Codex**（`codex`） | `~/.codex` | 按受管区段合并 `AGENTS.md`、动态生成 `agents/*.toml`、4 事件连续性钩子与 4 项技能，权限交由原生沙箱 |
+| **Claude Code**（`claude`） | `~/.claude` | 按受管区段合并 `CLAUDE.md`、动态生成 `agents/*.md`、4 事件连续性钩子与 4 项技能，只读识别 CC Switch |
+| **DeepSeek Harness**（`dsh`） | `~/.dsh` | 按受管区段合并 `AGENTS.md` 与 4 项技能，不注册外部钩子，不触碰 `.credentials.yaml` |
 
-以下以 Codex 为例。WSL 和 Linux 将命令开头的 `python` 换为 `python3`。选择其他安装范围时，预演、安装与核验使用相同的 `--app` 选项。
-
-```powershell
-python -B -X utf8 install.py --probe-apps
-python -B -X utf8 install.py --app codex --dry-run
-```
-
-核对预演列出的目标路径与文件变化，备份个人配置。确认范围后执行安装，并检查已分发的配置。
+当需要跨端调用但尚未指定完整模型与模式时，运行各端已安装的 `cae-interop` 选型卡脚本。安装完成后，各客户端的 `cae-interop/SKILL.md` 已自动渲染为绑定独立 Python 3.14 与本机技能路径的可直接运行命令：
 
 ```powershell
-python -B -X utf8 install.py --app codex
-python -B -X utf8 install.py --app codex --audit-upgrade
+<Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-interop/scripts/peer_agent.py" --card
 ```
 
-重开客户端，首次使用 Codex 时通过 `/hooks` 核对钩子命令和来源并确认信任。巡检报告中的 `summary.evaluated_clients` 应包含所选端。若 `drift_files` 中仍有文件，或 `summary.recommended_actions` 列出了待处理项，参见[安装与升级说明](docs/architecture-and-hooks.md#二安装与升级)。
+该命令生成一次性离线 HTML 选型卡，标准输出仅打印 `<200` 字节的 `file:///` 链接，避免把四端模型清单写入对话上下文。在浏览器中点选后复制短参数（如 `--target codex --preset clean --model ... --effort high`）发回主会话即可触发跨端执行：
 
-<a id="三回到自己的课题"></a>
+- 原始流式事件记录至 `.agents/subagent_receipts/*.stream.jsonl`，完整答复写入 `.md`，结构化回执写入 `.json`。
+- 自动注入 `UGUARD_PEER_DEPTH=1` 防止嵌套递归；超时跨平台级联回收进程树；遇配额耗尽或凭据缺失立即停止重试。
 
-### 3. 课题初始化与首次审查
+## 三、分层架构与受控公理核验
 
-在客户端中打开待研究的**课题根目录**。求解器、论文和数据继续保存在课题中，无须复制本仓库的配置模板。在 `.cae/project_anchors.md` 中记录控制方程与验收指标、已排除的方案以及当前采用的数据批次。
+核心代码按单仓双域与严格单向依赖组织，由 `tests/test_l3_meta_install.py` 的 AST 导入边界测试与 `install.py --verify-charter` 静态校验。以下两幅架构图均由源码单源确定性导出，并纳入持续集成同步核查：
 
-首次审查可以在对话框中提交一项范围明确的任务。
+![单仓双域架构与四端分发拓扑](docs/assets/runtime-architecture-panorama.svg)
 
-> 请只读检查课题说明与边界通量实现，列出控制方程、初始条件和边界条件所对应的文件与行号。将需要运行算例才能确认的性质单独列出。
+> 本地浏览器深度交互检索（支持模块文档注释、公开函数签名、四端文件清单与命令行参数搜索）：[运行域与全仓架构交互式全貌](docs/assets/runtime-architecture-panorama.html)。
 
-依据原文件核对结论，再决定是否修改程序或运行算例。[日常使用指南](docs/workflow-guide.md)以二维可压缩流动为例，说明如何从上述审查继续完成推导、交叉复核、数据验收和论文修订。
-
-<a id="四检查更新和卸载"></a>
-
-### 4. 更新与卸载
-
-在配置仓库执行 `python -B -X utf8 install.py --full-scan`，可按客户端和运行环境分别核对应用程序、命令行工具、编辑器扩展、远程服务与受管配置。该命令会查询公开发行源。仅查看本机记录时加 `--offline`，只检查当前系统时加 `--local-only`。
-
-先看 `summary.inventory_complete` 与 `summary.incomplete_environments`，再核对 `summary.updates`、`summary.conflicts` 和 `summary.needs_review`。已列入清单的项目仍可能需要人工核实。配置更新沿用安装流程，客户端程序按各自的发行渠道升级。
-
-卸载前先预演，明确选择要移除配置的客户端。
-
-```powershell
-python -B -X utf8 install.py --app codex --uninstall --dry-run
+```text
+L0 runtime/l0_core/           路径与重解析点安全、原子写入、文件锁、有界 JSONL、配置合并
+├── L1 runtime/l1_continuity/ 四端会话连续性钩子（原话记录、压缩静默恢复、未完成回复与漏发提问卡单次续接，无 PreToolUse）
+├── 独立 runtime/history/     面向个人云盘的轻量归档（含虚拟盘安全覆写与离线诊断）、本地 FTS5 检索、只读 since 盘点与定时补扫（cae-history）
+├── L2 runtime/l2_interop/    四端探测、纯只读 CC Switch、零上下文 --card 与跨端执行（cae-interop）
+├── 科研 runtime/axioms/      五级词类与多态结构摘要词表、文稿前提与课题活档案核验（audit-anchors）及 Lean 4.36.0 内核重放（cae-axioms）
+└── L3 runtime/l3_meta/       动态代理卡片渲染、四端原子部署、一致性核对与入口脚本 install.py
 ```
 
-确认预演成功且目标无误后，单独执行卸载命令。
+![受控术语公理机器与双层活档案单向结构](docs/assets/axiom-machine-panorama.svg)
 
-```powershell
-python -B -X utf8 install.py --app codex --uninstall
-```
+> 本地浏览器深度交互检索（支持全部概念依赖闭包、Lean 4.36.0 公开定理与分层正反案例跨页跳转）：[公理机器交互式全貌](docs/assets/axiom-machine-panorama.html)。
 
-安装器按受管清单和规则标记确定移除范围。个人规则、本机覆盖和其他设置的保留方式见[运维参考](docs/architecture-and-hooks.md)。
-
-## 二、多客户端配置与跨端协作
-
-### 1. 客户端原生功能与仓库适配
-
-规划、交互审批、子代理调度与工具权限由各客户端提供。仓库统一工程规则和核验方法，按客户端支持的接口安装辅助功能。下表列出默认位置及常用入口，具体命令以本机客户端提供的功能为准。
-
-| 客户端 | 默认配置位置 | 原生功能示例 | 仓库提供的适配 |
-| --- | --- | --- | --- |
-| Antigravity（`agy`） | `~/.gemini/config/plugins/user-guard` | `/plan`、`/teamwork`、工作流 | 插件、课题技能、代理卡片和四类钩子事件 |
-| Codex（`codex`） | `~/.codex` | `/plan`、`/review`、原生子代理和沙箱 | 用户规则、课题技能、代理卡片和钩子，交接策略单独保存 |
-| Claude Code（`claude`） | `~/.claude` | `/plan`、`/agents`、工作树隔离 | 用户规则、课题技能、代理卡片、钩子及可选的 CC Switch 管理工具 |
-| DeepSeek Harness（DSH，`dsh`） | `~/.dsh` | 规划、子代理、工作流和文件沙箱 | 用户规则和课题技能，沿用原生代理机制，当前不注册本仓库的生命周期钩子 |
-
-![四客户端的配置范围、本端研发、跨端协作与科研核验](docs/assets/user-panorama-overview.svg)
-
-### 2. 研发分工与权限设置
-
-日常任务默认由当前客户端完成。Antigravity、Codex 和 Claude Code 均可使用三类只读代理，分别承担原文提取、独立推导和验收复核。DSH 通过原生子代理承担相应任务。需要其他客户端参与时，应明确指定目标端和可供审查的材料。
-
-跨端调用使用 `peer_agent.py`，复用目标端在当前环境的登录状态。默认请求后台只读审查并允许技能。可以指定模型和推理强度，也可以分别选择交互方式、工作区权限和技能设置。各端支持的参数组合不同，执行前须核对[调用预演与回执](docs/workflow-guide.md#三跨端调用与权限设置)。
-
-| 研发场景 | 任务分工 | 主要核验依据 |
-| --- | --- | --- |
-| 离散格式推导 | 主会话列出假设，独立审查者核对符号、适用域和遗漏条件 | 原文、推导图、反例或项目证明 |
-| 求解器修改 | 实现人员修改已授权的模块，审查者核对界面通量和边界处理 | 源码差异、单元测试、守恒残差与网格收敛记录 |
-| 论文修订 | 先核查图表和数据，再组织论证与文字 | 同批次输入、计算产物和改稿前后的差异 |
-| 跨设备交接 | 保存阶段结论、未决问题及原始证据位置，按需导出交接文本 | 课题基准、代码版本、数据批次与实际导出文件 |
-
-课题开发与配置维护分别进行。日常工作调用安装后的工具。需要检查四端软件版本、调整公共配置或准备发布时，才回到配置仓库。
-
-![日常课题研发与上游配置维护的工作流程](docs/assets/user-and-evolution-flow.svg)
-
-<a id="三核心模块与单向分层结构"></a>
-
-## 三、核心模块与科研核验体系
-
-### 1. 公理机器与数学推导核验
-
-公理机器（`cae-axioms`）从目标结论反查给定推导所依赖的前提。若这条推导存在缺口，报告会指出缺少的条件，其他可能的证明仍需单独核验。例如，证明周期边界下的半离散熵守恒性质后，若要把结论推广到带耗散的重构或全离散时间推进，还需给出相应推导。
-
-研究人员将待审命题、前提和推导步骤写成带类型的推导图。核验器逐步检查输入与输出的类型、变量范围和公式是否相符。有限模型可用于寻找满足前提而违反结论的赋值。项目若提供 Lean 证明，还可核对指定定理是否与待证命题一致，并调用 Lean 真内核编译。
-
-公理机器也支持按阶段保存案卷，供独立会话复演。原文与推导图的对应关系、形式推导的有效性、程序的数值表现和物理预测的准确性各有不同的核验依据。
-
-![公理分册、相继式核验、项目证明与独立复演的关系](docs/assets/axiom-machine-architecture.svg)
-
-### 2. 算例、论文与多设备交接
-
-`coverage_gate.py` 根据预先锁定的规格检查算例和方法的各个组合，并核对产物与上游数据的摘要。计算程序仍须给出误差范数、守恒残差或收敛阶等数值证据。需要确认物理预测时，还应提供适用工况下独立的实验或观测数据。
-
-`cae-writing` 将科学问题、前提与图表事实、成稿组织分阶段处理。`check-grounding` 可对照旧稿检查数值、物理单位和定理量词的变化，供作者回到原始资料复核。
-
-多设备协作时，先在云盘软件中排除客户端私有目录和版本库。`sync-mirror` 按设备、运行环境和课题路径分开导出文本资料。跨课题的会话历史和供应商卡片需要单独选择导出范围。
-
-### 3. 软件组成与依赖关系
-
-| 层级 | 主要职责 |
-| --- | --- |
-| L4 配置分发与巡检 | 组织安装、升级、卸载、模型发现与手动全量扫描 |
-| L3 客户端适配 | 将跨端请求转换为目标端命令，记录执行结果和独立复演证据 |
-| L2 生命周期钩子 | 在已接入的客户端中恢复上下文、检查工具请求并按需导出记录 |
-| L1 科研与发布核验 | 提供公理核验、算例覆盖、文稿一致性和发布条件检查 |
-| L0 基础库 | 提供路径检查、原子写入、状态锁和进程保护等共用功能 |
-
-上层可按需调用低层。L1 与 L2 各自使用 L0，彼此独立，因此科研检查器可脱离交互会话运行。公理分册按形式逻辑、数学、力学或经验观测及课题专属前提组织。分册的逻辑依赖与软件的模块依赖分别核对。
+- **受控术语与公理核验（`cae-axioms`）**：采用全显式多态类型隔离下位算术载体污染，将形式逻辑（`L0`）、纯数学与有限计算（`L1`）、连续介质可选建模假设（`L2H`）及观测推断与全周期成本比较（`L2E`）清晰分层。每个概念节点按规范化结构计算摘要 `cid = h_<12hex>`，核验无环偏序、受控定义切分、多义词消歧与上游防污染；配套 `L0–L2E` 分层逻辑案例库 `cases/cases.jsonl`（联合核验可选本地 `cases.local.jsonl`），提供文稿前提核对（`audit-doc`）与课题 `.cae/project_anchors.md` 四节核验（`audit-anchors`）。所有概念由源码单源导出为零隐式参数、零自定义公理的 `GeneratedLexicon.lean` 与离线[公理机器交互式全貌](docs/assets/axiom-machine-panorama.html)，并由固定版本 Lean 4.36.0 执行内核重放。
+- **独立私人历史库与活档案按需重整（`cae-history`）**：按[私人历史库指南](docs/private-history.md)将脱敏后的可读 Markdown 增量归档至个人云盘，全文索引仅保留在本地，支持虚拟挂载盘安全覆写、离线只读诊断与双平台定时补扫。配合严格只读 `cae_history.py since` 与[使用指南](docs/workflow-guide.md)中的五步按需重整流程维护课题活档案，且 `history` 与 `axioms` 保持零交叉导入。
 
 ## 四、文档导航与目录结构
 
-| 读者与任务 | 参考资料 |
+| 查阅内容 | 对应文档 |
 | --- | --- |
-| 课题研究人员使用四端、复核算例和交接资料 | [科学计算与工程研发使用指南](docs/workflow-guide.md) |
-| 维护者检查安装行为、目录保护和信任记录 | [架构与运维参考](docs/architecture-and-hooks.md) · [模板索引](template/user-guard/README.md) |
-| 查询核验命令、写作规范和证明要求 | [cae-harness](template/user-guard/skills/cae-harness/SKILL.md) · [cae-writing](template/user-guard/skills/cae-writing/SKILL.md) · [cae-axioms](template/user-guard/skills/cae-axioms/SKILL.md) |
-| 上游维护、版本更新和归档核对 | [fleet-evolve](template/user-guard/skills/fleet-evolve/SKILL.md) · [科研项目知识产权自查](docs/research-ip-checklist.md) · [维护约定](AGENTS.md) · [更新日志](CHANGELOG.md) · [时间戳与版本证据](.timestamps/README.md) |
+| 日常课题工作流与跨端示例 | [使用指南](docs/workflow-guide.md) · [私人历史库](docs/private-history.md) · [科研项目知识产权自查](docs/research-ip-checklist.md) |
+| 分层架构、钩子约定与升级回退 | [架构与运维参考](docs/architecture-and-hooks.md) · [插件目录索引](template/user-guard/README.md) · [运行域与全仓架构交互式全貌](docs/assets/runtime-architecture-panorama.html) · [公理机器交互式全貌](docs/assets/axiom-machine-panorama.html) |
+| 四项现役受管技能 | [cae-interop](template/skills/cae-interop/SKILL.md) · [cae-history](template/skills/cae-history/SKILL.md) · [cae-writing](template/skills/cae-writing/SKILL.md) · [cae-axioms](template/skills/cae-axioms/SKILL.md) |
+| 治理、维护规程与许可证据 | [仓库总纲](CHARTER.md) · [维护说明与封版规程](AGENTS.md) · [更新日志](CHANGELOG.md) · [引用信息](CITATION.cff) · [LEGAL.md](LEGAL.md) · [SECURITY.md](SECURITY.md) · [时间戳](.timestamps/README.md) |
 
 ```text
 .
-├── install.py、install.ps1、install.sh       安装与巡检入口
-├── docs/                                    使用指南、运维参考与技术框图
-├── template/
-│   ├── _shared/                             共用代理规格
-│   ├── user-guard/
-│   │   ├── rules/、agents/、hooks/           工程规则、代理与生命周期钩子
-│   │   └── skills/                          三项课题技能及上游维护规程
-│   └── codex/、claude/                       客户端适配文件
-├── tests/                                   离线测试与跳过原因登记
-└── .github/workflows/                       持续集成工作流
+├── CHARTER.md                             仓库总纲与八项单向总控基本规范
+├── install.py, install.ps1, install.sh    Python 3.14+ 统一安装、总控核验与环境核查入口
+├── runtime/                               L0 至 L3 运行库、独立 history 模块与 axioms 引擎
+├── template/                              共用规则、agents_spec.json 与四项受管技能模板
+├── docs/                                  使用指南、架构参考、双域单源全貌视图（2 HTML + 2 SVG）与知识产权表格
+├── tests/                                 8 套标准库单元测试（含单向总控与 Lean 4.36.0 内核重放）
+└── .github/workflows/ci.yml               Linux 与 Windows（Python 3.14 + Lean 4.36.0）双平台 CI
 ```
 
 ## 五、资助致谢、English Overview 与开源许可
@@ -204,16 +122,14 @@ python -B -X utf8 install.py --app codex --uninstall
 
 ### 2. English Overview
 
-This repository provides shared engineering conventions and verification tools for scientific computing and computer-aided engineering. Researchers can work in Antigravity, Codex, Claude Code or DeepSeek Harness and request a second review from another client when needed. The tools run on Windows, WSL 2 and Linux using the Python 3.11+ standard library.
+This repository provides a lightweight engineering configuration runtime for **Antigravity, Codex, Claude Code, and DeepSeek Harness (DSH)**, built solely on the Python 3.14 standard library. Each client operates independently by default using its native tools and sandbox. When cross-client review is explicitly requested, `cae-interop` generates a zero-context offline HTML selection card (`--card`) and dispatches peer runs with untruncated receipts and process-tree cleanup. Session continuity hooks handle quiet compaction recovery and deterministic continuation for incomplete replies or omitted question cards, without `PreToolUse` heuristics.
 
-For a numerical solver, the workflow connects the assumptions in a derivation to the implementation, test cases, figures and manuscript. The formal checker identifies missing premises, evaluates finite models and can use Lean 4 to check a project theorem against the intended statement. Separate checks trace computational results to their inputs and flag changes in numerical claims during editing. Physical validation requires independent observations.
+A standalone `cae-history` module archives filtered transcripts to user-selected cloud storage (including virtual drives), using native `compression.zstd`, local SQLite FTS5 search, read-only offline diagnostics, and a read-only `since` command for bounded time-window review. On the research side, `cae-axioms` maintains a polymorphic, carrier-free concept DAG across layers `L0–L2E` with structural SHA-256 digests and a layered case library. It verifies `.cae/project_anchors.md` archives (`audit-anchors`) and document assumptions (`audit-doc`), then replays exported modules through the Lean 4.36.0 kernel (`Init` only) with explicit binders and zero custom axioms.
 
-See the [workflow guide](docs/workflow-guide.md) for an example in compressible flow and the [maintenance guide](docs/architecture-and-hooks.md) for installation and upgrades. I thank the China Scholarship Council for supporting my living expenses while studying abroad. This support covered personal living expenses only and was unrelated to the development, funding or ownership of this project. See the [author’s declaration](LEGAL.md#english-summary). This independent project is unaffiliated with the vendors and is provided "AS IS" under the [Apache License 2.0](LICENSE).
+See the [workflow guide](docs/workflow-guide.md) and [architecture reference](docs/architecture-and-hooks.md). I thank the China Scholarship Council for supporting my living expenses while studying abroad; this support covered personal living expenses only and was unrelated to the development, funding, or ownership of this project. See the [author's declaration](LEGAL.md#english-summary). Provided "AS IS" under the [Apache License 2.0](LICENSE).
 
 ### 3. 开源许可、商标声明与免责边界
 
 Copyright 2026 Xinyu Li (Xinyu-Li-1997)。引用本项目时请参阅 [CITATION.cff](CITATION.cff)。再分发时请遵守 [Apache License 2.0](LICENSE) 并按第 4(d) 条保留 [NOTICE](NOTICE) 中适用的归属声明。
 
-本项目与各厂商无官方关联，相关商标归各自权利人所有。软件按现状提供。使用者负责管理账号、数据备份与操作授权。安全关键决策须经独立核验及法定审定。
-
-[LEGAL.md](LEGAL.md) 说明许可与责任边界，[SECURITY.md](SECURITY.md) 说明如何私下报告漏洞。参与开发前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+本项目与各厂商无官方关联，相关商标归各自权利人所有。软件按现状提供；使用者负责账号管理、数据备份与操作授权。安全关键决策须经独立核验及法定审定。参阅 [LEGAL.md](LEGAL.md)、[SECURITY.md](SECURITY.md)、[CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
