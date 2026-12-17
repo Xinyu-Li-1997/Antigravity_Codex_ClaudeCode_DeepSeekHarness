@@ -304,7 +304,11 @@ def _cursor_snapshot(act: dict[str, Any]) -> dict[str, Any]:
         "plan_mode_requested": bool(act.get("plan_mode_requested", False)),
         "turn_has_write_or_exit": bool(act.get("turn_has_write_or_exit", False)),
         "turn_is_readonly_plan": bool(act.get("turn_is_readonly_plan", False)),
-        "last_user_text": str(act.get("last_user_text") or ""),
+        "last_user_digest": str(act.get("last_user_digest") or ""),
+        "file_id": str(act.get("file_id") or ""),
+        "mtime_ns": int(act.get("mtime_ns", 0)),
+        "ctime_ns": int(act.get("ctime_ns", 0)),
+        "boundary_digest": str(act.get("boundary_digest") or ""),
     }
 
 
@@ -374,11 +378,13 @@ def handle_prompt_submit(payload: dict[str, Any], *, client: str, state_dir: Pat
 
     if tp_path is not None and tp_path.is_file() and core.is_safe_local_path(tp_path):
         act = transcript.inspect_turn_activity(tp_path, sid, prev_cursor=prev_cursor)
-        if prev_offset > 0 and act["file_size"] < prev_offset:
+        if act.get("cursor_reset"):
             truncated = True
             st["last_checkpoint_step"] = -1
             st["last_plan_review_step"] = -1
             st["last_checklist_completed_seq"] = -1
+            st["last_injected_user_turn"] = 0
+            st["last_injected_tool_steps"] = 0
         st["cursor"] = _cursor_snapshot(act)
     else:
         act = {
@@ -392,7 +398,7 @@ def handle_prompt_submit(payload: dict[str, Any], *, client: str, state_dir: Pat
             "checklist_completed_seq": -1,
             "file_size": 0,
             "scan_offset": 0,
-            "last_user_text": "",
+            "last_user_digest": "",
         }
         if sid:
             uw_path = _user_words_file(state_dir, sid)

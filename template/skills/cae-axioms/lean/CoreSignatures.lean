@@ -2299,7 +2299,7 @@ theorem convex_entropy_step_dissipates
   ⟨⟨H.u0_adm, ⟨H.u1_adm, H.step_dissip⟩⟩,
    H.convexEntropy.jensen H.u0 H.u1 H.u0_adm H.u1_adm⟩
 
-/-- L2H 开放端口本构闭合定理：将单场本构通量算子 fluxLaw 在演化态 hEnt.u1 处无损插入 L2H.1 开放控制体通量端口，并联立半正定耗散输运、凸数学熵单步耗散与共享定义域及熵泛函的 L1 强制转换桥接，由同一演化态同步导出并域广延量精确守恒、有限节点总耗散非负支配、初值熵子水平集保持及末态解误差强制上界。 -/
+/-- L2H 联合估计：在末态计算界面通量，按给定的区域可加性、输运符号、熵不等式及同一泛函的误差控制条件，分别得到合并收支、有限求和与末态误差的结论。 -/
 theorem coupled_balance_transport_entropy_error_bound
     (Pt : Type u) (X : Type u) (V : Type v) (O : OrderedValueDomain V)
     (G : Type w) (A : AdditiveCancelGroup G)
@@ -2542,7 +2542,7 @@ theorem readonly_schedule_trajectory_invariance
       (congrArg (fun st => runDiagnosticSchedule State Obs Ch rest st) (Ch.zero_feedback emit s0).1)
       (readonly_schedule_trajectory_invariance State Obs Ch rest (Ch.evolve s0))
 
-/-- L2E 有限反例：当诊断或重映反馈向状态演化写回非零扰动时，同等步数的不同诊断频次表产生严格分叉的终态轨迹。 -/
+/-- L2E 有限反例：存在一个诊断写回规则和一个初态，使两张等长的输出时刻表给出不同终态。 -/
 theorem feedback_perturbation_breaks_schedule_invariance_witness :
     ∃ (stepWithFeedback : Bool → Int → Int) (s0 : Int),
       List.foldl (fun st emit => stepWithFeedback emit st) s0 [true, true] ≠

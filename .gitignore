@@ -33,6 +33,8 @@ template/user-guard/hooks/logs/
 # Local per-machine profile overlay (never commit host-private card/model choices)
 fleet_profile.local.json
 **/fleet_profile.local.json
+template/skills/**/*.local.*
+.cae/axiom-panorama.html
 
 # OS / Editor files
 .DS_Store

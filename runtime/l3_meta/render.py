@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 import os
 import re
+import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -151,33 +152,43 @@ def render_client_rules(template_text: str, client_or_ctx: str | RenderContext) 
     return rendered
 
 
+def _managed_bounds(text: str) -> tuple[int, int] | None:
+    """只接受一对独占整行且次序正确的标记，损坏时保留文件供人工检查。"""
+    if MANAGED_START not in text and MANAGED_END not in text:
+        return None
+    start = text.find(MANAGED_START)
+    end = text.find(MANAGED_END) + len(MANAGED_END)
+    if (text.count(MANAGED_START) != 1 or text.count(MANAGED_END) != 1 or end <= start
+            or (start and text[start - 1] not in "\r\n\ufeff")
+            or (end < len(text) and text[end] not in "\r\n")):
+        raise ValueError("规则文件的受管标记不完整、重复或顺序错误")
+    return start, end
+
+
 def merge_managed_fence(existing_text: str | None, managed_block: str) -> str:
-    """非破坏性合并受管区段，保留起止标记外的用户自定义规则且重复合并完全幂等。"""
-    block = managed_block.strip()
-    if not existing_text or not existing_text.strip():
-        return block + "\n"
-    norm = existing_text.replace("\r\n", "\n").replace("\r", "\n")
-    s_idx = norm.find(MANAGED_START)
-    e_idx = norm.find(MANAGED_END, s_idx) if s_idx >= 0 else -1
-    if s_idx >= 0 and e_idx >= 0:
-        before = norm[:s_idx].strip()
-        after = norm[e_idx + len(MANAGED_END) :].strip()
-        parts = [p for p in (before, block, after) if p]
-        return "\n\n".join(parts) + "\n"
-    return block + "\n\n" + norm.strip() + "\n"
+    """仅替换标记之间的规则，保留原编码标记、行尾及正文空白。"""
+    original = existing_text or ""
+    bounds = _managed_bounds(original)
+    line_end = re.search(r"\r\n|\r|\n", original)
+    nl = line_end.group() if line_end else "\n"
+    block = managed_block.strip().replace("\r\n", "\n").replace("\n", nl)
+    if _managed_bounds(block) != (0, len(block)):
+        raise ValueError("规则模板缺少完整的受管区段")
+    if bounds:
+        start, end = bounds
+        return original[:start] + block + original[end:]
+    prefix = "\ufeff" if original.startswith("\ufeff") else ""
+    return prefix + block + nl + original[len(prefix):]
 
 
 def strip_managed_fence(existing_text: str) -> str:
     """卸载时精确移除受管区段，完整保留用户自定义内容。"""
-    norm = existing_text.replace("\r\n", "\n").replace("\r", "\n")
-    s_idx = norm.find(MANAGED_START)
-    e_idx = norm.find(MANAGED_END, s_idx) if s_idx >= 0 else -1
-    if s_idx < 0 or e_idx < 0:
-        return norm
-    before = norm[:s_idx].rstrip()
-    after = norm[e_idx + len(MANAGED_END) :].lstrip()
-    parts = [p for p in (before, after) if p]
-    return ("\n\n".join(parts) + "\n") if parts else ""
+    bounds = _managed_bounds(existing_text)
+    if bounds is None:
+        return existing_text
+    start, end = bounds
+    suffix = re.sub(r"^(?:\r\n|\r|\n)", "", existing_text[end:], count=1)
+    return existing_text[:start] + suffix
 
 
 def _toml_str(value: str) -> str:
@@ -332,88 +343,181 @@ def render_hooks_json(client: str, python_exe: str, client_home: Path | None = N
     }
 
 
-def merge_claude_settings_hooks(existing_raw: str | None, desired_hooks: dict[str, Any], *, remove_only: bool = False) -> str:
-    """在 Claude settings.json 中精准更新受管钩子（清除旧 PreToolUse），保留用户供应商配置与自定义钩子。"""
-    data = json.loads(existing_raw) if (existing_raw and existing_raw.strip()) else {}
+_HOOK_SCRIPTS = {
+    "uguard_hook.py", "status_guard.py", "reply_repeat_guard.py", "handoff_gate.py",
+    "session_context_loader.py", "user_words.py",
+}
+
+
+def _read_settings(raw: str | None) -> dict[str, Any]:
+    """修改配置前拒绝重复字段或非标准常量，避免重新序列化时丢失原意。"""
+    def object_fields(pairs):
+        values = {}
+        for key, value in pairs:
+            if key in values:
+                raise ValueError("JSON 配置中含有重复字段")
+            values[key] = value
+        return values
+
+    def invalid_constant(token):
+        raise ValueError(f"配置中的常量 {token} 不符合 JSON 格式")
+
+    if raw is None or not raw.strip():
+        return {}
+    data = json.loads(raw, object_pairs_hook=object_fields, parse_constant=invalid_constant)
     if not isinstance(data, dict):
-        raise ValueError("Claude settings.json 根节点必须为 JSON 对象")
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        hooks = {}
+        raise ValueError("JSON 配置的根节点必须为对象")
+    return data
 
-    managed_cmd_re = re.compile(
-        r'(?:^|[\s"\'/\\])(?:hooks[/\\])?(?:uguard_hook|status_guard|reply_repeat_guard|handoff_gate|session_context_loader|user_words)\.py(?=$|[\s"\'])',
-        re.I,
-    )
-    python_invoker_re = re.compile(r'(?:^|[\s"\'/\\])(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)(?=$|[\s"\'])', re.I)
 
-    def _extract_commands(node: Any) -> list[str]:
-        cmds: list[str] = []
-        if isinstance(node, dict):
-            if isinstance(node.get("command"), str):
-                cmds.append(node["command"])
-            for v in node.values():
-                if isinstance(v, (dict, list)):
-                    cmds.extend(_extract_commands(v))
-        elif isinstance(node, list):
-            for it in node:
-                cmds.extend(_extract_commands(it))
-        return cmds
-
-    def _is_managed_item(item: Any) -> bool:
-        for cmd in _extract_commands(item):
-            norm = cmd.replace("\\", "/")
-            if not managed_cmd_re.search(norm):
-                continue
-            if "hooks/" in norm.lower() or python_invoker_re.search(norm):
-                return True
+def _managed_command(command: Any, hooks_dir: Path | None) -> bool:
+    """识别由 Python 直接执行的受管脚本，忽略参数或提示文字中的同名词。"""
+    if not isinstance(command, str):
         return False
-
-    cleaned: dict[str, list[Any]] = {}
-    for ev, entries in hooks.items():
-        if not isinstance(entries, list):
+    try:
+        tokens = shlex.split(command.replace("\\", "/"))
+    except ValueError:
+        return False
+    if not tokens or not re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?", Path(tokens[0]).name, re.I):
+        return False
+    it = iter(tokens[1:])
+    for token in it:
+        if token in ("-X", "-W"):
+            next(it, None)
             continue
-        kept = [it for it in entries if not _is_managed_item(it)]
-        if kept:
-            cleaned[ev] = kept
+        if token in ("-c", "-m"):
+            return False
+        if token.startswith("-"):
+            continue
+        script = Path(token)
+        if script.name.lower() not in _HOOK_SCRIPTS:
+            return False
+        return (script.parent in (Path("."), Path("hooks"))
+                or (hooks_dir is not None and script.parent == hooks_dir))
+    return False
+
+
+def merge_settings_hooks(
+    existing_raw: str | None,
+    desired_hooks: dict[str, Any],
+    *,
+    remove_only: bool = False,
+    hooks_dir: Path | None = None,
+    section: str = "hooks",
+) -> str:
+    """逐条更新命令，保留同一匹配组中的个人钩子、匹配条件和其他配置。"""
+    data = _read_settings(existing_raw)
+    if not isinstance(data.get(section, {}), dict):
+        raise ValueError(f"钩子配置根节点和 {section} 必须为 JSON 对象")
+    if remove_only and not data.get(section):
+        return existing_raw if existing_raw is not None else "{}"
+    cleaned: dict[str, list[Any]] = {}
+    for event, groups in data.get(section, {}).items():
+        if not isinstance(groups, list):
+            raise ValueError(f"事件 {event} 的钩子配置须为列表")
+        kept = []
+        for group in groups:
+            if not isinstance(group, dict):
+                raise ValueError(f"事件 {event} 的钩子条目须为对象")
+            if "hooks" not in group:
+                if not _managed_command(group.get("command"), hooks_dir):
+                    kept.append(group)
+                continue
+            entries = group["hooks"]
+            if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+                raise ValueError(f"事件 {event} 的 hooks 须为对象列表")
+            custom = [e for e in entries if not _managed_command(e.get("command"), hooks_dir)]
+            if custom or not entries:
+                kept.append({**group, "hooks": custom})
+        if kept or not groups:
+            cleaned[event] = kept
 
     if not remove_only:
-        for ev, entries in (desired_hooks.get("hooks") or {}).items():
-            cleaned.setdefault(ev, []).extend(entries)
-
+        for event, groups in desired_hooks.get(section, {}).items():
+            cleaned.setdefault(event, []).extend(groups)
+    result = dict(data)
     if cleaned:
-        data["hooks"] = cleaned
+        result[section] = cleaned
     else:
-        data.pop("hooks", None)
-    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        result.pop(section, None)
+    if existing_raw is not None and data == result:
+        return existing_raw
+    return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+
+
+def _add_codex_hooks(text: str, parsed: dict[str, Any], nl: str) -> str:
+    """以 TOML 解析结果检查表头、带引号的键和点号键，保留原文注释。"""
+    features = parsed.get("features", {})
+    if not isinstance(features, dict):
+        raise ValueError("Codex features 必须为 TOML 表")
+    if "codex_hooks" in features:
+        return text
+    expected = {**parsed, "features": {**features, "codex_hooks": True}}
+    candidates = []
+    for match in re.finditer(r"""(?m)^[ \t]*\[[ \t]*(?:features|'features'|"features")[ \t]*\][ \t]*(?:#[^\r\n]*)?(?=\r?$)""", text):
+        pos = match.end()
+        candidates.append(text[:pos] + nl + "codex_hooks = true" + text[pos:])
+    if "features" not in parsed:
+        candidates.append(text + (nl if text else "") + "[features]" + nl + "codex_hooks = true" + nl)
+    else:
+        candidates.append("features.codex_hooks = true" + nl + text)
+        for match in re.finditer(r"""(?m)^[ \t]*(?:features|'features'|"features")[ \t]*=[ \t]*\{""", text):
+            candidates.append(text[:match.end()] + "codex_hooks = true" +
+                              (", " if features else "") + text[match.end():])
+    for candidate in candidates:
+        try:
+            if tomllib.loads(candidate) == expected:
+                return candidate
+        except tomllib.TOMLDecodeError:
+            continue
+    raise ValueError("无法在保留现有 Codex 配置的前提下补齐 features.codex_hooks")
+
+
+def _codex_inline_zotero_table(zotero_exe: str) -> str:
+    env = ", ".join(f"{k} = {_toml_str(v)}" for k, v in ZOTERO_ENV.items())
+    return f"{{command = {_toml_str(zotero_exe)}, env = {{{env}}}}}"
 
 
 def merge_codex_config_toml(existing_raw: str | None, *, zotero_exe: str | None = None) -> str:
-    """非破坏性确保 Codex config.toml 开启 codex_hooks 并在缺失时补齐 Zotero MCP。"""
-    text = (existing_raw or "").replace("\r\n", "\n").replace("\r", "\n")
-    if not re.search(r"(?m)^\s*codex_hooks\s*=", text):
-        if re.search(r"(?m)^\[features\]\s*$", text):
-            text = re.sub(r"(?m)^(\[features\]\s*)$", r"\1\ncodex_hooks = true", text, count=1)
-        else:
-            text = (text.rstrip() + "\n\n[features]\ncodex_hooks = true\n").lstrip()
-
-    if zotero_exe and not re.search(r"(?m)^\[mcp_servers\.zotero\]\s*$", text):
-        env_lines = "\n".join(f"{k} = {_toml_str(v)}" for k, v in ZOTERO_ENV.items())
-        block = f"\n[mcp_servers.zotero]\ncommand = {_toml_str(zotero_exe)}\n\n[mcp_servers.zotero.env]\n{env_lines}\n"
-        text = text.rstrip() + "\n" + block
-
-    return text.rstrip() + "\n"
+    """保留显式选择，仅补齐缺少的配置，提交前重新解析并核对内容。"""
+    original = existing_raw or ""
+    nl = "\r\n" if "\r\n" in original else "\n"
+    parsed = tomllib.loads(original)
+    text = _add_codex_hooks(original, parsed, nl)
+    servers = parsed.get("mcp_servers", {})
+    if zotero_exe and "mcp_servers" in parsed and not isinstance(servers, dict):
+        raise ValueError("Codex 的 mcp_servers 必须为 TOML 表")
+    if zotero_exe and isinstance(servers, dict) and "zotero" not in servers:
+        expected = tomllib.loads(text)
+        expected["mcp_servers"] = {**servers, "zotero": {"command": zotero_exe, "env": dict(ZOTERO_ENV)}}
+        env_lines = nl.join(f"{k} = {_toml_str(v)}" for k, v in ZOTERO_ENV.items())
+        candidates = [
+            text + nl + "[mcp_servers.zotero]" + nl + f"command = {_toml_str(zotero_exe)}" + nl
+            + nl + "[mcp_servers.zotero.env]" + nl + env_lines + nl,
+        ]
+        inline = _codex_inline_zotero_table(zotero_exe)
+        for match in re.finditer(r"""(?m)^[ \t]*(?:mcp_servers|'mcp_servers'|"mcp_servers")[ \t]*=[ \t]*\{""", text):
+            pos = match.end()
+            candidates.append(text[:pos] + "zotero = " + inline + (", " if servers else "") + text[pos:])
+        for candidate in candidates:
+            try:
+                if tomllib.loads(candidate) == expected:
+                    return candidate
+            except tomllib.TOMLDecodeError:
+                continue
+        raise ValueError("无法在保留现有 Codex 配置的前提下补齐 mcp_servers.zotero")
+    return text
 
 
 def merge_agy_zotero_mcp(existing_raw: str | None, zotero_exe: str | None) -> str | None:
     """仅在 Antigravity mcp_config.json 尚未配置 zotero 时补齐，已有则保持不动。"""
     if not zotero_exe:
         return None
-    data = json.loads(existing_raw) if (existing_raw and existing_raw.strip()) else {}
-    if not isinstance(data, dict):
-        raise ValueError("mcp_config.json 根节点必须为对象")
+    data = _read_settings(existing_raw)
     servers = data.setdefault("mcpServers", {})
-    if not isinstance(servers, dict) or servers.get("zotero"):
+    if not isinstance(servers, dict):
+        raise ValueError("mcpServers 必须为对象")
+    if "zotero" in servers:
         return None
     servers["zotero"] = {"command": zotero_exe, "args": [], "env": dict(ZOTERO_ENV)}
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
@@ -421,29 +525,26 @@ def merge_agy_zotero_mcp(existing_raw: str | None, zotero_exe: str | None) -> st
 
 def merge_agy_plugin_enabled(existing_raw: str | None, *, remove_only: bool = False) -> str | None:
     """在 Antigravity config.json 中非破坏性确保 user-guard 插件启用状态，已有显式设置则保持原样。"""
-    data = json.loads(existing_raw) if (existing_raw and existing_raw.strip()) else {}
-    if not isinstance(data, dict):
-        raise ValueError("Antigravity config.json 根节点必须为对象")
-    plugins = data.get("plugins")
+    data = _read_settings(existing_raw)
+    plugins = data.get("plugins", {})
+    if not isinstance(plugins, dict) or not isinstance(plugins.get("user-guard", {}), dict):
+        raise ValueError("Antigravity 的 plugins 与 user-guard 须为对象")
+    ug = plugins.get("user-guard", {})
+    if "enabled" in ug and type(ug["enabled"]) is not bool:
+        raise ValueError("user-guard.enabled 须为布尔值")
 
     if remove_only:
-        if not isinstance(plugins, dict) or "user-guard" not in plugins:
+        if "enabled" not in ug:
             return None
-        updated_plugins = dict(plugins)
-        updated_plugins.pop("user-guard", None)
-        if updated_plugins:
-            data["plugins"] = updated_plugins
-        else:
+        ug.pop("enabled")
+        if not ug:
+            plugins.pop("user-guard")
+        if not plugins:
             data.pop("plugins", None)
         return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
-    if not isinstance(plugins, dict):
-        plugins = {}
-        data["plugins"] = plugins
-    ug = plugins.get("user-guard")
-    if isinstance(ug, dict) and isinstance(ug.get("enabled"), bool):
+    if "enabled" in ug:
         return None
-    merged_ug = dict(ug) if isinstance(ug, dict) else {}
-    merged_ug["enabled"] = True
-    plugins["user-guard"] = merged_ug
+    data["plugins"] = plugins
+    plugins["user-guard"] = {**ug, "enabled": True}
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"

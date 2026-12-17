@@ -22,6 +22,42 @@ from runtime.l3_meta import charter_check, deploy, evolve, probe, runtime_panora
 
 
 class TestEvolveAndCharter(unittest.TestCase):
+    def test_marketplace_platform_versions_are_independent_of_cli(self) -> None:
+        rows = [
+            {"version": "5.0.0", "targetPlatform": "win32-x64", "properties": [
+                {"key": "Microsoft.VisualStudio.Code.PreRelease", "value": "true"}]},
+            {"version": "4.0.0", "targetPlatform": "win32-x64"},
+            {"version": "3.9.0", "targetPlatform": "linux-x64"},
+            {"version": "3.8.0"},
+        ]
+        self.assertEqual(evolve._gallery_version(rows, "win32-x64"), "4.0.0")
+        self.assertEqual(evolve._gallery_version(rows, "linux-x64"), "3.9.0")
+        self.assertEqual(evolve._gallery_version(rows, "linux-arm64"), "3.8.0")
+        payload = {"results": [{"extensions": [{
+            "publisher": {"publisherName": "Anthropic"}, "extensionName": "claude-code", "versions": rows,
+        }]}]}
+        environments = [
+            {"ok": True, "extensions": {"claude": [
+                {"host": "vscode", "target_platform": "win32-x64", "version": "4.0.0"}]}},
+            {"ok": True, "extensions": {"claude": [
+                {"host": "vscode_server", "target_platform": "linux-x64", "version": "3.8.0"}]}},
+        ]
+        with mock.patch.object(evolve.urllib.request, "urlopen") as fetch:
+            fetch.return_value.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+            comparisons = {}
+            releases = {"claude.cli": {"version": "9.0.0"}}
+            evolve._compare_extensions(environments, releases, comparisons, offline=False)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(comparisons["vscode:claude.extension"]["status"], "current")
+            self.assertEqual(comparisons["wsl:vscode_server:claude.extension"]["latest"], "3.9.0")
+            fetch.reset_mock()
+            evolve._compare_extensions(environments, {}, comparisons, offline=True)
+            self.assertEqual(comparisons["vscode:claude.extension"]["status"], "unknown")
+            fetch.assert_not_called()
+            fetch.side_effect = OSError("离线")
+            evolve._compare_extensions(environments, {"claude.cli": {"version": "9.0.0"}}, comparisons, offline=False)
+            self.assertEqual(comparisons["vscode:claude.extension"]["status"], "unknown")
+
     def test_version_comparison_semver_and_prerelease(self) -> None:
         self.assertEqual(evolve.compare_versions("1.5.30", "1.5.31"), "update_available")
         self.assertEqual(evolve.compare_versions("0.3.0-rc.1", "0.3.0-rc.2"), "update_available")

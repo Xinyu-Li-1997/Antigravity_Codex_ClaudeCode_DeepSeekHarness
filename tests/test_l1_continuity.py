@@ -412,6 +412,60 @@ class TestL1Continuity(unittest.TestCase):
                 )
                 self.assertEqual(u_next, {})
 
+    def test_stop_cursor_reset_clears_stale_phase_markers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-reset-") as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            cwd = root / "proj"
+            cwd.mkdir()
+            tp = root / "codex_reset.jsonl"
+            tp.write_text(
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "旧会话内容"}}) + "\n",
+                encoding="utf-8",
+            )
+            old_act = transcript.inspect_turn_activity(tp, "codex-reset")
+            stale = recovery.load_phase_anchor_state(state_dir, "codex-reset")
+            stale.update({
+                "last_checkpoint_step": 99,
+                "last_plan_review_step": 99,
+                "last_checklist_completed_seq": 99,
+                "last_injected_tool_steps": 99,
+                "last_injected_user_turn": 0,
+                "cursor": recovery._cursor_snapshot(old_act),
+            })
+            recovery.save_phase_anchor_state(state_dir, "codex-reset", stale)
+
+            rows = [
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第1轮：所有全局规则禁写斜杠命令。"}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "已记录。"}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第2轮：核对双侧环境并保留私有文件。"}}),
+            ]
+            for i in range(20):
+                rows.append(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": f"cmd_{i}"}}))
+            rows.append(json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "全部完成。"}}))
+            tp.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                reminder = handoff.check_stop_incomplete_reply(
+                    {
+                        "session_id": "codex-reset",
+                        "cwd": str(cwd),
+                        "transcript_path": str(tp),
+                        "last_assistant_message": "全部完成。",
+                    },
+                    client="codex",
+                    state_dir=state_dir,
+                )
+            self.assertIsNotNone(reminder)
+            self.assertIn("所有全局规则禁写斜杠命令", reminder)
+            saved = recovery.load_phase_anchor_state(state_dir, "codex-reset")
+            self.assertEqual(saved["last_checkpoint_step"], -1)
+            self.assertEqual(saved["last_plan_review_step"], -1)
+            self.assertEqual(saved["last_checklist_completed_seq"], -1)
+            self.assertEqual(saved["last_injected_tool_steps"], 0)
+            self.assertEqual(saved["last_injected_user_turn"], 2)
+
     def test_incremental_transcript_cursor_and_truncation_reset(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-l1-cursor-") as tmp:
             tp = Path(tmp) / "inc.jsonl"
@@ -449,6 +503,78 @@ class TestL1Continuity(unittest.TestCase):
             self.assertEqual(a3["user_turn_count"], 1)
             self.assertEqual(a3["turn_tool_steps"], 0)
             self.assertEqual(a3["latest_checkpoint_step"], -1)
+
+    def test_cursor_replacement_long_turn_and_session_identity(self) -> None:
+        def row(**kw):
+            return (json.dumps(kw, ensure_ascii=False) + "\n").encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tp = root / "turn.jsonl"
+            long = "核查边界收支及收敛阶" * 3000
+            original = row(type="USER_INPUT", content=long, thread_id="thread-A")
+            tp.write_bytes(original)
+            first = transcript.inspect_turn_activity(tp, "thread-A")
+            state = {"cursor": recovery._cursor_snapshot(first)}
+            recovery.save_phase_anchor_state(root, "thread-A", state)
+            mark = recovery._phase_anchor_file(root, "thread-A")
+            self.assertLess(mark.stat().st_size, 2048)
+            self.assertNotIn(long[:12], mark.read_text(encoding="utf-8"))
+            prev = recovery.load_phase_anchor_state(root, "thread-A")["cursor"]
+            self.assertEqual(prev["scan_offset"], len(original))
+            with tp.open("ab") as fp:
+                fp.write(original)
+            dup = transcript.inspect_turn_activity(tp, "thread-A", prev_cursor=prev)
+            self.assertEqual(dup["user_turn_count"], 1)
+            self.assertFalse(dup["cursor_reset"])
+            other = transcript.inspect_turn_activity(tp, "thread-B", prev_cursor=dup)
+            self.assertTrue(other["cursor_reset"])
+            self.assertEqual(other["user_turn_count"], 0)
+            self.assertEqual(transcript.extract_user_words_from_jsonl(tp, "thread-B"), [])
+
+            # 长度相同的替换，以及同一文件被截断后在两次检查之间增长。
+            replacement = root / "new.jsonl"
+            cp = row(type="CHECKPOINT", step_index=3)
+            replacement.write_bytes(cp.rstrip() + b" " * (tp.stat().st_size - len(cp)) + b"\n")
+            replacement.replace(tp)
+            reset = transcript.inspect_turn_activity(tp, "thread-A", prev_cursor=dup)
+            self.assertTrue(reset["cursor_reset"])
+            self.assertEqual(reset["user_turn_count"], 0)
+            self.assertEqual(reset["latest_checkpoint_step"], 3)
+            tp.write_bytes(original * 3)
+            final = transcript.inspect_turn_activity(tp, "thread-A", prev_cursor=reset)
+            self.assertTrue(final["cursor_reset"])
+            self.assertEqual(final["latest_checkpoint_step"], -1)
+            self.assertEqual(final["user_turn_count"], 1)
+            with tp.open("ab") as fp:
+                fp.write(cp[:-1])
+            partial = transcript.inspect_turn_activity(tp, "thread-A", prev_cursor=final)
+            self.assertEqual(partial["scan_offset"], final["scan_offset"])
+            with tp.open("ab") as fp:
+                fp.write(b"\n")
+            self.assertEqual(transcript.inspect_turn_activity(tp, "thread-A", partial)["latest_checkpoint_step"], 3)
+
+            # 等长替换保留修改时间时仍触发重读；等长分支同时核对系统记录的变更或创建时间
+            same = root / "same_len.jsonl"
+            a_row = row(type="USER_INPUT", content="第一轮：核对通量", thread_id="thread-S")
+            b_row = row(type="USER_INPUT", content="第二轮：核对正性", thread_id="thread-S")
+            self.assertEqual(len(a_row), len(b_row))
+            same.write_bytes(a_row)
+            before_stat = same.stat()
+            c_before = transcript.inspect_turn_activity(same, "thread-S")
+            self.assertEqual(recovery._cursor_snapshot(c_before)["ctime_ns"], before_stat.st_ctime_ns)
+            stale_ctime = {**c_before, "ctime_ns": c_before["ctime_ns"] + 1}
+            c_stale = transcript.inspect_turn_activity(same, "thread-S", prev_cursor=stale_ctime)
+            self.assertTrue(c_stale["cursor_reset"])
+            repl = root / "same_len_repl.jsonl"
+            repl.write_bytes(b_row)
+            os.utime(repl, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+            repl.replace(same)
+            self.assertEqual(same.stat().st_size, before_stat.st_size)
+            self.assertEqual(same.stat().st_mtime_ns, before_stat.st_mtime_ns)
+            c_after = transcript.inspect_turn_activity(same, "thread-S", prev_cursor=c_before)
+            self.assertTrue(c_after["cursor_reset"])
+            self.assertNotEqual(c_after["last_user_digest"], c_before["last_user_digest"])
+            self.assertEqual(c_after["user_turn_count"], 1)
 
     def test_unflushed_current_prompt_and_missing_transcript_path_fallback(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-l1-timing-") as tmp:

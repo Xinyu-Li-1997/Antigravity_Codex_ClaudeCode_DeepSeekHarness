@@ -1,7 +1,7 @@
 {
   "repository": "Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness",
   "workflow": ".github/workflows/ci.yml",
-  "through": "V6.2.0",
+  "through": "V6.3.0",
   "missing_evidence": null,
   "versions": [
     {
@@ -1463,6 +1463,46 @@
           "sha256"
         ]
       }
+    },
+    {
+      "tag": "V6.3.0",
+      "commit": "6eb176a2e5f830621ea50d6d5d06bdd3e4e403a6",
+      "tag_object": "ecd1a03146bc3d58cae6b59c60637901614519d2",
+      "tree": "34d9edca9a6b10aa8238dccd350c0a23b0600fa5",
+      "release_id": 485372154,
+      "immutable": true,
+      "published_at": "2026-12-16T19:48:22Z",
+      "plugin_version": "6.3.0",
+      "github_tag_verified": true,
+      "github_commit_verified": true,
+      "main": {
+        "run_id": 49885077493,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "tag_run": {
+        "run_id": 49887212884,
+        "attempt": 1,
+        "conclusion": "success"
+      },
+      "archive": {
+        "doi": "10.5281/zenodo.25305096",
+        "size": 960488,
+        "sha256": "7e06414cc2558931643146351b61bfcd67f7aef9749f0b1e8aaafba4701cc585",
+        "file_count": 126,
+        "missing": 0,
+        "added": 0,
+        "changed": 0,
+        "crlf_count": 1
+      },
+      "timestamp": {
+        "tsa": "sectigo",
+        "issued_at": "2026-12-16T19:51:05Z",
+        "archive_sha256": "7e06414cc2558931643146351b61bfcd67f7aef9749f0b1e8aaafba4701cc585",
+        "request_sha256": "0dfd51478159eae93e9db00b8a36afdb3f24db2280266dc0ea14ab9f62c8f1f9",
+        "response_sha256": "a93805d0890701f600c6ddc5c92b43b802b38411afa9a68361def3631ccb81f5"
+      },
+      "software_heritage": null
     }
   ]
 }

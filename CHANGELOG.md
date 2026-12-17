@@ -1,13 +1,48 @@
 # 更新日志
 
-本文件记录双环境多客户端共用工程规则、单入口生命周期钩子、无头验证套件与上游维护工具的版本演进。当前插件版本以 `template/user-guard/plugin.json` 为唯一基准文件；常驻文档仅说明现行机制与配置键，不重复记录历史版本号与静态日期。
+版本号以 `template/user-guard/plugin.json` 为准。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
+
+## [6.3.1] - 2026-12-17
+
+### 安装、迁移与环境核对
+
+- 安装、预演、卸载、`--audit-upgrade` 和 `--full-scan` 使用一致的客户端范围和安装模式。精简安装的检查不再把跳过的科研技能列为缺失。Windows 联动 WSL 时先核对对侧预演，分侧操作使用 `--local-only`。
+- 规则更新和卸载保留受管区段外的编码标记、空格和换行。安装器按 TOML 表的实际含义识别 Codex 特性开关与 Zotero 设置，受管钩子和个人钩子共用事件时逐条处理。内联 `mcp_servers` 表下也能补齐或拒绝 Zotero 配置；空白 JSON 配置按空对象处理，畸形 JSON 与重复字段仍拒绝。
+- 各端配置在修改前统一检查。按清单备份并移除旧文件，保留自建文件和私有扩展。发生异常时按改动顺序逆向恢复；对侧联动失败时本地自动回滚，回滚未能全部恢复时仍输出备份位置与失败清单。非交互写入必须显式使用 `--yes`。指定自定义路径时，每个选中客户端都须使用独立目标目录，预演同样适用。历史升级清单补入 V6.0.x 的 `cae-harness/scripts/_harness/catalog.py`，审计与预演同时报告空遗留目录。
+- 扩展版本按编辑器市场和目标平台分别查询。扫描报告显示同一命令行的多个副本和版本差异。Linux 入口保留可执行权限，压缩包解压后也可使用 `bash ./install.sh`。
+
+### 会话与跨端协作
+
+- 转录游标核对会话、文件标识、修改时间、系统记录的变更或创建时间及已读边界。替换、截短或样本变化时重新读取，用户长输入只在游标内保留内容摘要。收尾路径在游标重置时同步清理旧阶段标记。
+- 后台回执区分实际退出码、可见答复、失败事件和会话清理状态，并记录 `launch_failed`、`stream_failed`、`process_failed` 等启动、事件流与进程执行失败。标准错误与中间进度不能替代答复。无有效正文时即使子进程返回零，调用仍返回非零状态。Codex 的配置类 `item.completed` 告警不计为失败，真实错误与中止事件按失败处理。
+- 默认安装和精简安装均保留完整的安装前自测。执行自测需 Python 3.14 及以上版本和 Lean 4.36.0。
+
+### 数学推导与科研文档
+
+- `check-ir` 只在具有实际重放依据时报告签名已核验。重复前提按类型语境和约束变元的等价关系合并，保留来源节点。新增全部标准规则及兼容名称的正反例检查。
+- `verify-column` 逐项检查公共案例表，核对类别、反例作用域、错误位置、佯谬消解依据、勘误类型、分册和定理登记，并要求每行恰为四列。`slice --query` 可直接使用完整案例编号。
+- 订正专题表中的 12 处类别差异。明确语义三态互斥所需的可满足条件、无源压力跳跃的充分条件、网格族误差界与收敛的区别，以及写回规则和双参数极限见证的适用范围。恢复 CAE-L2E-0011 的留出确认与摊销联合表述，补齐 CAE-L2E-0008 的达标覆盖与在线成本非负条件，移除 CAE-L2E-0006 的无关强基线登记；专题补明在线成本非负前提并修正 `U∧S` 不可满足时的归因表述。
+- 首页分别介绍有限体积收支检查和多项式正性反例，压缩至 6,000 字符以内；维护参数、实际恢复方法和科研规格移至相应指南。补录 V6.3.0 的签名、工作流、固定归档与 RFC 3161 时间戳核对结果，以及 Save Code Now 仓库快照取得情况（未与 Zenodo 归档逐文件比对），并将时间戳凭证登记入资产清单。
+
+### 受控概念引用的迁移
+
+校正下列四个词条的中文定义、参数或依赖引用后，按现有摘要算法重新生成了标识。原 Lean 定理的前提和结论保持不变，案例编号保持不变。
+
+| 受控概念 | V6.3.0 标识 | V6.3.1 标识 | 复核重点 |
+| --- | --- | --- | --- |
+| 多查询全周期摊销成本比较定理 | `h_35adf4d3a941` | `h_3338f39d4e56` | 增补基准达标集 B，核对查询非空、任务覆盖和分项成本 |
+| 无泄漏强基线全周期摊销达标定理 | `h_3307b2d82628` | `h_6e239ffaef49` | 补齐候选集 A、离线成本列表 L 和基准集 B，核对留出查询与累计成本 |
+| 开放端口本构插入与强制桥接误差界定理 | `h_6253787d63eb` | `h_6e58268fd26b` | 核对区域 K、耗散率 d 和共同定义域 D |
+| 正测度代表体元尺度分离假设 | `h_54e3924d2129` | `h_d3779f803a7a` | 代表体元下界须严格小于宏观上界 |
+
+只在课题实际引用旧编号时迁移。先回查原假设和参数绑定，再更新 `concept_cids`、`.lexlock.json`、本地案例或外部 Lean 模块中的相应引用。按材料类型重新执行 `check-ir`、`audit-doc`、`verify-cases` 或 `audit-lean --run-lean --target`。缺少条件时保留待核状态，不得仅替换编号沿用旧结论。安装器不自动改写课题文件。
 
 ## [6.3.0] - 2026-12-17
 
 ### 公理机器、分步相继式演算核与形式规格汇编升级
 
 - 新增纯函数式带类型相继式推导图演算核 `runtime/axioms/sequent_engine.py`（由 `deploy.py` 同步打包至四端 `skills/cae-axioms/scripts/`），并在统一入口 `cae_axioms.py` 上暴露 `check-ir`（含 `--self-test` 7 项自测、`--run-lean`、`--output-md`）与 `export-packet`（净室翻译保真包导出）。演算核实现严格 JSON 解析、定义域限定前提（`domain_conditions`，兼容旧键 `guards` 并拦截同对象重复声明）、保守谓词与带 `exists_unique` 存在唯一性义务的保守函数无环展开、22 条标准逻辑与等式规则、端口 α-全等拼装、受控词表概念绑定与跨层越界拦截（`concept_cids`）、传递依赖闭包与前提赤字清算（$\Delta_{\mathrm{deficit}} = \Gamma_{\mathrm{actual}} \setminus \Gamma_{\mathrm{claimed}}$）、降格相继式生成、严格限定于 `declared_finite_model` 作用域的声明式有限模型求值（拒绝脚本执行），以及直接对接固定版本 Lean 4.36.0 `KernelAudit.lean`（100% 显式圆括号参数）的对象级证明绑定与层级常量越界审计（同时支持 `builtin_lean_theorem` 内置定理直绑与 `lean_file` 外部定理文件）；不恢复任何 S0–S4 票据审批状态机，并将 `check-ir --self-test` 纳入 `charter_check.py` 与持续集成。
-- 按“防早绑最小生成元定阶、开放端口本构无损插入与只读观测零回灌”重构公理机器为十四级严格单向演绎生长序，并在 `lexicon_engine.py` 中接入内核 `decl_used_constants` 子层越界校验：`L0.1–L0.3` 增补下位推论不可反推上位假设见证；`L1.1–L1.2` 纯代数与非结合算术层彻底剥离空间区域与度量早绑，将 `AbstractRegion`/`ZeroOnRegion` 收归 `L1.3` 无物理区域与流形层、`IsMetric` 收归 `L1.4` 度量与一致收敛层；`L2H.1` 在控制体可加平衡上显式暴露无本构开放通量端口 `plugOpenFluxPort` 与 `open_port_flux_insertion_conserves`；`L2H.2` 泛化 `MeasurableEosClosureHyp` 为跨固体、流体与电磁通用的可测状态本构单值闭合，显式二分可逆零耗散分支（`reversible_transport_zero_integrated_dissipation`）与半正定耗散分支，并以开放端口本构插入定理 `coupled_balance_transport_entropy_error_bound`（词条 `h_6253787d63eb`）将演化末态本构通量直接插入 `L2H.1` 开放端口导出并域守恒与强制桥接误差界；`L2H.3` 将代表体元 `PositiveMeasureRevHyp` 与跨学科通用的受限定连续介质约化子模型假设 `GuardedRegimeReductionHyp`（词条 `h_cf39d4e6c415`，替代原先局限于流体且早绑于中游的特定无散约化假设）统一收归末端叶节点；`L2E.1` 新增只读观测通道 `ReadOnlyObservationChannel` 与零回灌轨迹不变性定理 `readonly_schedule_trajectory_invariance`（词条 `h_8065ca426096`）并单向连通至 `L2E.4` `readonly_heldout_amortized_qualification`。
+- 按“防早绑最小生成元定阶、开放端口本构无损插入与只读观测零回灌”重构公理机器为十四级严格单向演绎生长序，并在 `lexicon_engine.py` 中接入内核 `decl_used_constants` 子层越界校验：`L0.1–L0.3` 增补下位推论不可反推上位假设见证；`L1.1–L1.2` 纯代数与非结合算术层彻底剥离空间区域与度量早绑，将 `AbstractRegion`/`ZeroOnRegion` 收归 `L1.3` 无物理区域与流形层、`IsMetric` 收归 `L1.4` 度量与一致收敛层；`L2H.1` 在控制体可加平衡上显式暴露无本构开放通量端口 `plugOpenFluxPort` 与 `open_port_flux_insertion_conserves`；`L2H.2` 泛化 `MeasurableEosClosureHyp` 为跨固体、流体与电磁通用的可测状态本构单值闭合，显式二分可逆零耗散分支（`reversible_transport_zero_integrated_dissipation`）与半正定耗散分支，并以开放端口本构插入定理 `coupled_balance_transport_entropy_error_bound`（词条 `h_6253787d63eb`，V6.3.1 迁移为 `h_6e58268fd26b`）将演化末态本构通量直接插入 `L2H.1` 开放端口导出并域守恒与强制桥接误差界；`L2H.3` 将代表体元 `PositiveMeasureRevHyp` 与跨学科通用的受限定连续介质约化子模型假设 `GuardedRegimeReductionHyp`（词条 `h_cf39d4e6c415`，替代原先局限于流体且早绑于中游的特定无散约化假设）统一收归末端叶节点；`L2E.1` 新增只读观测通道 `ReadOnlyObservationChannel` 与零回灌轨迹不变性定理 `readonly_schedule_trajectory_invariance`（词条 `h_8065ca426096`）并单向连通至 `L2E.4` `readonly_heldout_amortized_qualification`。
 - 将 `cae-axioms` 机制案例库升级为 Schema v2 五元互斥形态（`positive`、`counterexample`、`fallacy`、`paradox`、`carrier_erratum`）与八大跨学科机制分册（`cases/packs/L0..L2E/`，共 66 条公共基线案例），由 `cae_axioms.py export-cases` 单源确定性编译为 `cases/cases.jsonl` 并联合核验可选本地 `cases.local.jsonl`。
 - 完善受控词表（79 条概念，含 75 条现役概念与 4 条禁用含混词 `X`）的声明式 `lean_sig`、参数与约束变元全受绑核验，并将 `L1.Int` 置于 `L1` 末尾且不作为任何上位或同层概念的依赖项。同步补全 `CoreSignatures.lean`（121 条公开定理、36 个结构体）、单源导出的 `GeneratedLexicon.lean`（41 条公开定理、9 个结构体）与构造性见证模块 `CaseWitnesses.lean`（19 条公开定理），全库共 181 条公开定理与 45 个结构体通过固定版本 Lean 4.36.0 与 `KernelAudit.lean` 内核重放（零自定义公理、全显式参数、零孤立死字段、零未使用前提、公开 `Nonempty` 实例及十四级子层常量单向一致校验），并支持 `--target <Mod>=<File.lean>` 审计外部课题模块。
 - 重写 `README.md` 公理机器入口说明，将四份 `template/skills/cae-axioms/references/layer{0,1,2h,2e}-*.md` 扩写为高密度形式规格说明书（涵盖相继式规则、前提赤字、共享根最小不可满足核、七分条件角色判定矩阵与多态载体边界），并将 8 篇全脱敏汇编 `docs/axiom-column/00..07.md` 统一重构为“形式签名与前提域 → 定理与纵向推导关系 → 构造性反模型与佯谬坐标分解表 → 核验判据”四段式规格条目，经 `cae_axioms.py verify-column` 核查 YAML 外键、书面语体与可选仓外 `--denylist` 脱敏清单；升级 `cae_axioms.py export-panorama` 离线交互视图以完整展示相继式演算核、五元案例与佯谬双命题结构。

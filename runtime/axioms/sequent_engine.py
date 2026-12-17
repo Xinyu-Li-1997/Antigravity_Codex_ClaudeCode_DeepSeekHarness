@@ -1731,6 +1731,12 @@ def compute_countermodel_scope(ir: dict[str, Any], result: dict[str, Any]) -> di
     }
 
 
+def _premise_key(record: dict[str, Any]) -> tuple[Any, ...]:
+    """自由变元及其类别保留，约束变元按 α 全等比较，语境声明顺序不计。"""
+    ctx = {entry["var"]: entry["sort"] for entry in record["context"]}
+    return frozenset(ctx.items()), to_debruijn(record["formula"], ctx)
+
+
 def _summarize_result(
     target_id: str,
     step_records: dict[str, dict[str, Any]],
@@ -1784,7 +1790,7 @@ def _summarize_result(
     )
     claim_check: dict[str, Any] | None = None
     active_gaps = [g for g in unbridged_gaps if g["step_id"] in target_cone]
-    deficit = [
+    occurrences = [
         *[
             {
                 "kind": "UNDECLARED_OPEN_PREMISE",
@@ -1799,8 +1805,15 @@ def _summarize_result(
                 for c_items, c_db in claimed_specs
             )
         ],
-        *[{"kind": "UNBRIDGED_GAP", **g} for g in active_gaps],
+        *active_gaps,
     ]
+    # 按逻辑前提计数，不按推导图中引用它的节点数计数。原断口明细仍逐条保留。
+    distinct: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for occurrence in occurrences:
+        item = distinct.setdefault(_premise_key(occurrence), {**occurrence, "step_ids": []})
+        if occurrence["step_id"] not in item["step_ids"]:
+            item["step_ids"].append(occurrence["step_id"])
+    deficit = list(distinct.values())
 
     if target_id not in refuted_direct and model_digest is not None:
         try:
@@ -1834,13 +1847,14 @@ def _summarize_result(
     else:
         verdict = "KERNEL_VERIFIED" if compiled else "GRAPH_TYPECHECKED_UNCOMPILED"
 
-    public_claims = [{"context": p["context"], "formula": p["formula"]} for p in claimed_list]
+    public_claims = {_premise_key(p): {"context": p["context"], "formula": p["formula"]} for p in claimed_list}
     downgraded = None if (not deficit or target_id in affected_downstream) else {
         "original_claim_status": "UNPROVED_AS_CLAIMED_RELOCKED",
         "context": [{"var": v, "sort": s} for v, s in step_records[target_id]["ctx"].items()],
         "augmented_premises": [
-            *public_claims,
-            *[{"context": d["context"], "formula": d["formula"]} for d in deficit],
+            *public_claims.values(),
+            *[{"context": d["context"], "formula": d["formula"]} for key, d in distinct.items()
+              if key not in public_claims],
         ],
         "conclusion": step_records[target_id]["out_exp"],
     }
@@ -1860,7 +1874,6 @@ def _summarize_result(
         "refuted_steps": [v for k, v in sorted(refuted_direct.items()) if k in target_cone],
         "affected_downstream_steps": sorted(affected_downstream & target_cone),
         "downgraded_sequent": downgraded,
-        "lean_signature_verified": True,
     }
 
 
@@ -1872,6 +1885,7 @@ def _ill_formed(code: str, msg: str, gaps: list[dict[str, Any]] | None = None) -
     return {
         "ok": False,
         "verdict": "ILL_FORMED_GRAPH",
+        "lean_signature_verified": False,
         "error_code": code,
         "error": msg,
         "deficit_count": 0,
@@ -2452,13 +2466,22 @@ def evaluate_sequent_ir(
             and st["proof"].get("kind") in ("lean_file", "builtin_lean_theorem")
             for st in steps_by_id.values()
         )
+        replayed = False
+        if run_lean and lean_runner is None:
+            return _ill_formed("LEAN_RUNNER_REQUIRED", "请求内核重放时必须提供 Lean 核验入口")
         if lean_runner is not None and (run_lean or has_lean_object_proof):
             builtin_audit = lean_runner(run_lean=(run_lean and not has_lean_object_proof))
-            if not builtin_audit.get("ok"):
+            if builtin_audit.get("ok") is not True:
                 return _ill_formed(
                     "LEAN_SIGNATURE_AUDIT_FAILED",
                     f"内置 Lean 4.36.0 签名模块未通过一致性校验: {builtin_audit.get('error', '')}",
                 )
+            if run_lean and not has_lean_object_proof:
+                kernel = builtin_audit.get("kernel_report")
+                replayed = (builtin_audit.get("lean_executed") is True and isinstance(kernel, dict)
+                            and kernel.get("ok") is True)
+                if not replayed:
+                    return _ill_formed("LEAN_SIGNATURE_AUDIT_FAILED", "缺少实际内核重放成功的证据")
 
         builtin_hashes = _collect_builtin_lean_hashes(eff_lean_dir)
         target_object_compiled = False
@@ -2610,6 +2633,7 @@ def evaluate_sequent_ir(
             open_premises, claimed_specs, claimed_list, target_object_compiled, model_digest,
         )
         result["witness_diagnostics"] = diagnostics
+        result["lean_signature_verified"] = replayed or bool(result["lean_object_bindings"])
         if validated_cids:
             result["validated_concept_cids"] = sorted(validated_cids)
         if result.get("refuted_steps"):
@@ -2776,6 +2800,7 @@ def render_markdown_report(res: dict[str, Any]) -> str:
         f"- **判定终态**：`{res.get('verdict', '')}`",
         f"- **目标节点**：`{res.get('target_step_id', '')}`",
         f"- **前提赤字条数**：`{res.get('deficit_count', 0)}`",
+        f"- **Lean 签名重放通过**：{'是' if res.get('lean_signature_verified') else '否'}",
         f"- **未衔接前提断口数**：`{len(res.get('unbridged_gaps', []))}`",
         f"- **反模型证伪节点数**：`{len(res.get('refuted_steps', []))}`",
         "",
@@ -2805,10 +2830,11 @@ def render_markdown_report(res: dict[str, Any]) -> str:
         lines.append("## 二、前提赤字清单（Δ_deficit = Γ_actual \\ Γ_claimed）")
         for idx, d in enumerate(res["deficit"], 1):
             detail = d.get("reason") or json.dumps(d.get("formula"), ensure_ascii=False)
-            lines.append(f"{idx}. `{d['kind']}`（步骤 `{d['step_id']}`）：{detail}")
+            steps = "、".join(d.get("step_ids") or [d["step_id"]])
+            lines.append(f"{idx}. `{d['kind']}`（步骤 `{steps}`）：{detail}")
         lines.append("")
     if res.get("downgraded_sequent"):
-        lines.append("## 三、按增广前提生成的唯一合法降格相继式")
+        lines.append("## 三、增补前提后的相继式")
         lines.append("```json")
         lines.append(json.dumps(res["downgraded_sequent"], ensure_ascii=False, indent=2))
         lines.append("```")
@@ -2834,7 +2860,7 @@ def run_sequent_self_test(
         proj.mkdir()
         (proj / "draft.md").write_text("若 P(x) 且 P(x) -> Q(x)，则 Q(x)。\n", encoding="utf-8")
 
-        # 1. 正向多步端口 α-全等拼装与全称引入（无前提赤字）
+        # 1. 多步蕴涵消去与端口匹配（无前提赤字）
         ir_ok = {
             "schema": "typed_sequent_dag_ir_v1",
             "layer_scope": ["L0"],
@@ -2976,7 +3002,7 @@ def run_sequent_self_test(
             lexicon_dir=eff_lexicon_dir,
         )
         r6_hi = evaluate_sequent_ir(
-            {**ir_ok, "concept_cids": ["h_6253787d63eb"]},
+            {**ir_ok, "concept_cids": ["h_6e58268fd26b"]},
             proj,
             lean_dir=eff_lean_dir,
             lexicon_dir=eff_lexicon_dir,

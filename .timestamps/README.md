@@ -52,7 +52,7 @@ read -r -p '与版本 DOI 对应的完整标签 ' tag
 openssl ts -verify -data "$archive" -in ".timestamps/$tag/response.tsr" -CAfile "<独立核验的根证书路径>"
 ```
 
-核对退出码为 `0` 且 `Verification: OK`，并与清单中的 `archive.sha256` 对照。若本机信任库缺少指定根证书，请在仓库外准备经独立核验的根证书目录并按[仓库维护说明](../AGENTS.md)执行离线复核，请勿从签发响应中自动接受新根证书。
+核对退出码为 `0` 且 `Verification: OK`，并与清单中的 `archive.sha256` 对照。若本机证书库缺少所需根证书，请在仓库外准备经独立核验的根证书 PEM 文件，并将 `-CAfile` 指向该文件，请勿从签发响应中自动接受新根证书。
 
 ### 软件遗产存档
 
@@ -60,7 +60,7 @@ openssl ts -verify -data "$archive" -in ".timestamps/$tag/response.tsr" -CAfile 
 
 该目录与原始 ZIP 的 189 份文件逐一对应，路径、大小、Git 文件对象标识和 SHA-256 均相符。归档目录标识与 Git 提交、Git 树及 ZIP 文件摘要属于不同的核验对象。这里确认的是单版源码快照，不能据此推断整仓 Git 历史的收录情况。按 GitHub 地址检索不到记录时，也应检查 Zenodo 版本记录中的标识。
 
-维护者可按[仓库维护说明](../AGENTS.md)核对已有归档标识与发布记录；标识尚未生成或服务暂不可用时，保留原始归档，稍后重新核对。
+维护者可核对已有归档标识与发布记录；标识尚未生成或服务暂不可用时，保留原始归档，稍后重新核对。
 
 ## 版本与检查记录
 
@@ -72,7 +72,9 @@ openssl ts -verify -data "$archive" -in ".timestamps/$tag/response.tsr" -CAfile 
 
 `archive` 仅记录在本项目的 Zenodo 版本列表中找到并核对过的压缩包。`sha256` 对应原始下载字节，`file_count` 为文件数。`missing`、`added` 和 `changed` 分别记录缺失、新增和实质变更的文件数，`crlf_count` 单列按仓库规则检查的换行差异。没有匹配项时保留 `null`，不能据此断言相应制品从未存在。
 
-最新正式版的归档在发布后才生成。维护者先在仓外保存可复核的证据包，下一次正常提交再追加历史清单。时间戳另行使用 OpenSSL 离线验签，未取得凭证的历史版本不追认签发时间。本地核验与维护要求见[仓库维护说明](../AGENTS.md)。
+最新正式版的归档在发布后才生成。维护者先在仓外保存可复核的证据包，下一次正常提交再追加历史清单。时间戳另行使用 OpenSSL 离线验签，未取得凭证的历史版本不追认签发时间。
+
+[V6.3.0 的固定版本归档](https://zenodo.org/records/25305096)已按标签逐文件核对，原始压缩包的摘要、文件数量和换行差异见[版本证据清单](release-evidence.json)。该版本已取得 Sectigo RFC 3161 时间戳（签发时间见证据清单，请求与响应凭证保存在 `.timestamps/V6.3.0/`）。Software Heritage 方面仅取得 Save Code Now 仓库快照 `swh:1:snp:5cd2056e0dcefb8902cb5d19110a0a2a22a53831`（任务 2770055，任务状态 succeeded，访问状态 full），未与 Zenodo 归档逐文件比对，因此 `software_heritage` 字段保留为 `null`。
 
 ## DOI 体系与后续发版
 

@@ -110,7 +110,7 @@ def _fetch_url_text(
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "user-guard-evolve/6.2",
+            "User-Agent": "user-guard-evolve",
             "Accept": "application/json, text/plain, text/html;q=0.8",
         },
     )
@@ -191,6 +191,92 @@ def fetch_public_releases(*, offline: bool = False) -> dict[str, dict[str, Any]]
         for k, rec in pool.map(_query, RELEASE_URLS.items()):
             out[k] = rec
     return out
+
+
+def _gallery_version(rows: list[dict[str, Any]], target: str) -> str | None:
+    """按安装平台选取最新稳定版，通用包适用于任一平台。"""
+    available = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        version = str(item.get("version") or "")
+        platform_id = item.get("targetPlatform") or "universal"
+        if platform_id not in ("universal", target) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            continue
+        props = item.get("properties") or []
+        if any(isinstance(p, dict) and p.get("key") == "Microsoft.VisualStudio.Code.PreRelease"
+               and str(p.get("value")).lower() == "true" for p in props):
+            continue
+        available.append(version)
+    return max(available, key=_parse_version_key, default=None)
+
+
+def _extension_release(ext_id: str, market: str, *, offline: bool) -> dict[str, Any]:
+    """只发送公开扩展标识，不向扩展市场提交本机目录、版本或配置。"""
+    url = ("https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery"
+           if market == "vscode" else "https://open-vsx.org/vscode/gallery/extensionquery")
+    result = {"source": url, "extension": ext_id, "status": "offline_skipped", "platforms": {}}
+    if offline:
+        return result
+    body = {"filters": [{"criteria": [{"filterType": 7, "value": ext_id}], "pageNumber": 1, "pageSize": 1}],
+            "flags": 1 | 16 | 128}
+    req = urllib.request.Request(url, json.dumps(body).encode(), headers={
+        "Content-Type": "application/json", "Accept": "application/json;api-version=7.2-preview.1",
+        "User-Agent": "user-guard-evolve",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            data = json.loads(response.read(16 * 1024 * 1024))
+        candidates = data["results"][0]["extensions"]
+        entry = next(e for e in candidates
+                     if f"{e['publisher']['publisherName']}.{e['extensionName']}".casefold() == ext_id.casefold())
+        versions = entry["versions"]
+        for target in ("win32-x64", "linux-x64", "win32-arm64", "linux-arm64", "universal"):
+            result["platforms"][target] = _gallery_version(versions, target)
+        result["status"] = "verified" if any(result["platforms"].values()) else "parse_unknown"
+    except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration, TimeoutError) as exc:
+        result.update(status="unavailable", error=type(exc).__name__)
+    return result
+
+
+def _compare_extensions(environments, releases, comparisons, *, offline: bool) -> None:
+    for idx, env in enumerate(environments):
+        if not env.get("ok"):
+            continue
+        for client, entries in env.get("extensions", {}).items():
+            if client not in VSIX_EXTENSION_IDS:
+                continue
+            for entry in entries:
+                host = entry.get("host")
+                if not host or not entry.get("version"):
+                    continue
+                market = "vscode" if host in ("vscode", "vscode_server") else "open-vsx"
+                key = f"{market}:{client}.extension"
+                if key not in releases:
+                    releases[key] = _extension_release(VSIX_EXTENSION_IDS[client], market, offline=offline)
+                target = entry.get("target_platform") or "universal"
+                versions = releases[key].get("platforms") or {}
+                latest = versions.get(target) or versions.get("universal")
+                prefix = "wsl:" if idx else ""
+                comparisons[f"{prefix}{host}:{client}.extension"] = {
+                    "installed": entry["version"], "latest": latest,
+                    "status": compare_versions(entry["version"], latest), "market": market,
+                    "target_platform": target,
+                }
+
+
+def _extension_registry(root: Path) -> dict[str, dict[str, Any]]:
+    index = root / "extensions.json"
+    if index.is_file():
+        try:
+            rows = json.loads(core.read_bounded_bytes(index, 4 * 1024 * 1024).decode("utf-8-sig"))
+            if isinstance(rows, list):
+                return {str(row["identifier"]["id"]).casefold(): row for row in rows
+                        if isinstance(row, dict) and isinstance(row.get("identifier"), dict)
+                        and row["identifier"].get("id")}
+        except (OSError, ValueError):
+            pass
+    return {}
 
 
 def _read_pkg_json_version(path: Path) -> str:
@@ -425,6 +511,7 @@ def _detect_desktop_and_extensions() -> dict[str, Any]:
     for host, root in ext_roots:
         if not root.is_dir() or not core.is_safe_local_path(root):
             continue
+        registry = _extension_registry(root)
         obsolete: dict[str, Any] = {}
         obs_path = root / ".obsolete"
         if obs_path.is_file() and core.is_safe_local_path(obs_path):
@@ -442,8 +529,19 @@ def _detect_desktop_and_extensions() -> dict[str, Any]:
                 for client, ext_id in VSIX_EXTENSION_IDS.items():
                     prefix = ext_id.casefold() + "-"
                     if low.startswith(prefix):
+                        item = registry.get(ext_id.casefold(), {})
+                        if item.get("relativeLocation") and item["relativeLocation"] != child.name:
+                            continue
                         ver = _read_pkg_json_version(child / "package.json") or child.name[len(prefix) :]
-                        rec = {"host": host, "extension": ext_id, "version": ver}
+                        if item.get("version") and item["version"] != ver:
+                            continue
+                        meta = item.get("metadata")
+                        target = meta.get("targetPlatform") if isinstance(meta, dict) else ""
+                        if not target or target in ("undefined", "universal"):
+                            os_name = "win32" if os.name == "nt" else "linux"
+                            arch = "arm64" if platform.machine().lower() in ("aarch64", "arm64") else "x64"
+                            target = f"{os_name}-{arch}"
+                        rec = {"host": host, "extension": ext_id, "version": ver, "target_platform": target}
                         vkey = _parse_version_key(ver)
                         pair = (host, client)
                         prev = best_by_host_client.get(pair)
@@ -932,12 +1030,14 @@ def audit_agent_configs(
     }
 
 
-def _scan_wsl_peer(repo: Path) -> dict[str, Any] | None:
+def _scan_wsl_peer(repo: Path, *, app: str, runtime_only: bool, no_zotero: bool) -> dict[str, Any] | None:
     if os.name != "nt" or not shutil.which("wsl"):
         return None
     try:
         proc = subprocess.run(
-            ["wsl", "--cd", str(repo), "-e", "bash", "./install.sh", "--full-scan", "--offline", "--local-only"],
+            ["wsl", "--cd", str(repo), "-e", "bash", "./install.sh", "--full-scan", "--offline",
+             "--local-only", "--app", app, *(["--runtime-only"] if runtime_only else []),
+             *(["--no-zotero"] if no_zotero else [])],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -969,6 +1069,9 @@ def full_scan(
     offline: bool = False,
     local_only: bool = False,
     probe_cli_help: bool = True,
+    app: str = "all",
+    runtime_only: bool = False,
+    no_zotero: bool = False,
 ) -> dict[str, Any]:
     """统一执行双侧四客户端、CC Switch、公开版本、更新适配与全 LLM 模型更新建议核查。"""
     profile_path = repo / "template/skills/cae-interop/fleet_profile.json"
@@ -980,7 +1083,8 @@ def full_scan(
     local_codex_cfg = catalog.read_codex_config_readonly()
     local_dsh_prof = catalog.probe_dsh_profile_readonly()
     surfaces = _detect_desktop_and_extensions()
-    upgrade_audit = deploy.audit_upgrade(repo, targets, python_exe=python_exe)
+    upgrade_audit = deploy.audit_upgrade(repo, targets, python_exe=python_exe, clients=deploy.expand_apps(app),
+                                         runtime_only=runtime_only, no_zotero=no_zotero)
     releases = fetch_public_releases(offline=offline)
     adaptation = audit_client_adaptation(
         repo,
@@ -1009,7 +1113,7 @@ def full_scan(
     }
     environments = [local_env]
     if not local_only and system == "windows":
-        peer = _scan_wsl_peer(repo)
+        peer = _scan_wsl_peer(repo, app=app, runtime_only=runtime_only, no_zotero=no_zotero)
         if peer is not None:
             environments.append(peer)
 
@@ -1052,27 +1156,13 @@ def full_scan(
             "status": compare_versions(surfaces["desktop_apps"].get("cc_switch"), (releases.get("cc_switch") or {}).get("version")),
         },
     }
-    ext_release_map = {
-        "claude": (releases.get("claude.cli") or {}).get("version"),
-        "codex": (releases.get("codex.cli") or {}).get("version"),
-    }
-    for ext_client, latest_ext_v in ext_release_map.items():
-        for ext_item in surfaces["extensions"].get(ext_client) or []:
-            host = str(ext_item.get("host") or "").strip()
-            inst_v = str(ext_item.get("version") or "").strip()
-            if host and inst_v:
-                comparisons[f"{host}:{ext_client}.extension"] = {
-                    "installed": inst_v,
-                    "latest": latest_ext_v,
-                    "status": compare_versions(inst_v, latest_ext_v),
-                }
+    _compare_extensions(environments, releases, comparisons, offline=offline)
 
     for peer_env in environments[1:]:
         if peer_env.get("system") != "wsl" or not peer_env.get("ok"):
             continue
         p_clients = peer_env.get("clients") or {}
         p_desktop = peer_env.get("desktop_apps") or {}
-        p_exts = peer_env.get("extensions") or {}
         wsl_pairs = (
             ("wsl:antigravity.cli", (p_clients.get("antigravity") or {}).get("cli_version") or "", (releases.get("antigravity.cli:linux") or {}).get("version")),
             ("wsl:codex.cli", (p_clients.get("codex") or {}).get("cli_version") or "", (releases.get("codex.cli") or {}).get("version")),
@@ -1101,16 +1191,16 @@ def full_scan(
                 "latest": latest_cc,
                 "status": compare_versions(wsl_cc, latest_cc),
             }
-        for ext_client, latest_ext_v in ext_release_map.items():
-            for ext_item in p_exts.get(ext_client) or []:
-                host = str(ext_item.get("host") or "").strip()
-                inst_v = str(ext_item.get("version") or "").strip()
-                if host and inst_v:
-                    comparisons[f"wsl:{host}:{ext_client}.extension"] = {
-                        "installed": inst_v,
-                        "latest": latest_ext_v,
-                        "status": compare_versions(inst_v, latest_ext_v),
-                    }
+
+    multiple_cli = []
+    for env in environments:
+        for client, details in (env.get("clients") or {}).items():
+            copies = details.get("cli_installations") or []
+            if len(copies) > 1:
+                versions = [item["version"] for item in copies]
+                multiple_cli.append({"system": env["system"], "client": client,
+                                     "versions": versions, "selected": details.get("cli_version"),
+                                     "version_mismatch": len(set(versions)) > 1})
 
     agent_cfg_audit = audit_agent_configs(
         fleet,
@@ -1179,6 +1269,7 @@ def full_scan(
     summary_block: dict[str, Any] = {
         "environments_checked": [e.get("system") for e in environments],
         "updates_available": updates_available,
+        "multiple_cli_installations": multiple_cli,
         "cc_switch_warning_count": len(cc_warnings),
         "agent_config_warning_count": agent_cfg_audit["warning_count"],
         "breaking_cli_changes": len(adaptation["breaking_flag_changes"]) + peer_breaking,

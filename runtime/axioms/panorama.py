@@ -528,7 +528,7 @@ def render_panorama_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>受控术语公理机器全貌与双层活档案治理视图</title>
+<title>科研核验 · 术语、定理与案例</title>
 <style>
   :root {{
     --bg: #f6f8fb;
@@ -836,19 +836,19 @@ def render_panorama_html(
     <div class="head-top">
       <div>
         <div class="pills">
-          <span class="pill pill-primary">cae-axioms · 单源离线全貌</span>
+          <span class="pill pill-primary">cae-axioms · 离线查询</span>
           {local_badge}
-          <span class="pill pill-ok">Lean 4.36.0 纯 Init 内核重放</span>
+          <span class="pill pill-ok">证明环境 · Lean 4.36.0</span>
           <span class="pill">L1.Int 被依赖数 = {int_dep}</span>
         </div>
-        <h1>受控术语公理机器与双层活档案治理全貌</h1>
+        <h1>科研核验 · 术语、定理与案例</h1>
         <p class="muted">
-          本页面由 <code>cae_axioms.py export-panorama</code> 依据词表、Lean 4.36.0 公开声明与分层案例库单源确定性导出，零外部网络资源引用。
-          定位为前提显式化、上下位防污染与反例边界核验库，用于拦截概念偷换、条件遗漏与跨层倒灌。
+          按概念名称、定理或案例编号检索，逐项核对假设和结论。
+          本页由源码导出。核对实际重放结果请运行 <code>audit-lean --run-lean</code>。
         </p>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <a class="theme-btn" href="runtime-architecture-panorama.html" style="text-decoration:none;">← 运行域与全仓架构全貌</a>
+        <a class="theme-btn" href="runtime-architecture-panorama.html" style="text-decoration:none;">← 运行架构与客户端配置</a>
         <button type="button" class="theme-btn" id="themeToggle">切换浅色或深色主题</button>
       </div>
     </div>
@@ -1116,7 +1116,7 @@ def render_panorama_html(
     panel.innerHTML = `
       <div class="card stack-sm">
         <div class="row-between">
-          <h2>五层单向偏序与防污染隔离边界</h2>
+          <h2>概念层级和引用方向</h2>
           <span class="mono muted">L0 → L1 → (L2H ∥ L2E) → L3 ｜ 隔离层 X</span>
         </div>
         <div class="grid-4">
@@ -1135,7 +1135,7 @@ def render_panorama_html(
           <div class="subcard stack-sm">
             <div class="row-between">
               <span class="pill">L3 · 下游课题专属层</span>
-              <span class="muted">单向只进不出 · 存放于课题仓库</span>
+              <span class="muted">课题数据与公共案例分开保存</span>
             </div>
             <p class="muted">承载具体课题的方程组、边界条件、现役数据批次与下位离散表示边界（<code>.cae/project_anchors.md</code>），严禁反向写入公共 <code>L0–L2E</code> 词表或基线案例库。</p>
           </div>
@@ -1151,25 +1151,25 @@ def render_panorama_html(
 
       <div class="grid-2">
         <div class="card stack-sm">
-          <h2>运行期 100% 确定性与外围三处语义边界</h2>
-          <p class="muted">公理机器的核心核验引擎由纯确定性脚本与 Lean 4.36.0 编译器执行，运行期间不调用大模型，不受概率采样或生成幻觉影响；但以下外围三处仍须研究者把关：</p>
+          <h2>程序检查和人工复核的范围</h2>
+          <p class="muted">脚本核对已编码的条件，研究人员核对原文、数据及模型解释。</p>
           <table class="kv-table">
             <tbody>
               <tr>
-                <th>内部核验期</th>
-                <td><code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code>、<code>export-panorama --check</code>、<code>audit-anchors</code>、<code>audit-lean --run-lean</code> 均为确定性程序计算与内核重放，零模型参与。</td>
+                <th>程序核查</th>
+                <td><code>verify</code> 检查词表和案例。<code>verify-column</code> 检查专题引用、分类和作用域。内核重放须另行执行。</td>
               </tr>
               <tr>
-                <th>边界一：启动与转述</th>
-                <td>命令是否实际触发以及对标准输出结果的转述仍依赖客户端或对话层；须直接查验命令行退出码与原始 JSON 输出。</td>
+                <th>执行记录</th>
+                <td>核对实际执行的命令、退出码和原始 JSON 报告。</td>
               </tr>
               <tr>
-                <th>边界二：自然语言起草</th>
-                <td>科研草案、<code>.lexlock.json</code> 声明表与 <code>project_anchors.draft.md</code> 的内容起草与归类属于语义决策，工具负责校验格式、指针、禁忌词与前提闭包，不能替研究者判断物理建模取舍。</td>
+                <th>原文与假设</th>
+                <td>科研草案、<code>.lexlock.json</code> 声明表与 <code>project_anchors.draft.md</code> 须与原文逐项比对，尤其要检查量词、论域和待定参数。</td>
               </tr>
               <tr>
-                <th>边界三：上游定理语义</th>
-                <td>Lean 内核重放确保逻辑推导无漏洞且仅依赖允许标准公理，但手写 <code>CoreSignatures.lean</code> 定理陈述是否准确对应科学问题，仍需人工审定。</td>
+                <th>定理的适用范围</th>
+                <td>内核重放检查指定证明及其公理依赖。 <code>CoreSignatures.lean</code> 定理陈述是否准确对应科学问题，仍需人工审定。</td>
               </tr>
             </tbody>
           </table>
@@ -1182,9 +1182,9 @@ def render_panorama_html(
             <tbody>
               <tr><th>固定版本与白名单</th><td>精确匹配 Lean <code>4.36.0</code>；内置三模块按单向导入链受控，外部目标模块仅允许导入内置核心与 <code>Init</code>。</td></tr>
               <tr><th>允许标准公理集</th><td>${{(s.allowed_lean_axioms || []).map((a) => `<code>${{esc(a)}}</code>`).join(" ")}}（严禁任何自定义 <code>axiom</code>）。</td></tr>
-              <tr><th>十一项零容忍声明</th><td><code>axiom</code>、<code>opaque</code>、<code>unsafe</code>、<code>implemented_by</code>、<code>extern</code>、<code>csimp</code>、<code>init</code>、隐式或类型类绑定参数、空洞定理、结构体孤立死字段与冗余未使用前提数组全部为空。</td></tr>
+              <tr><th>声明检查</th><td><code>axiom</code>、<code>opaque</code>、<code>unsafe</code>、<code>implemented_by</code>、<code>extern</code>、<code>csimp</code>、<code>init</code>、隐式或类型类绑定参数、空洞定理、结构体孤立死字段与冗余未使用前提数组全部为空。</td></tr>
               <tr><th>可满足性与依赖同步</th><td>全部 <strong>${{s.total_structure_count}}</strong> 个公开结构体附带公开零前提 <code>Nonempty</code> 定理，且词表 <code>lean_sig</code> 与内核 <code>decl_used_constants</code> 双向一致。</td></tr>
-              <tr><th>机械同步锁</th><td><code>install.py --verify-charter</code> 同步核查 <code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code> 与 <code>export-panorama --check</code>。</td></tr>
+              <tr><th>导出一致性</th><td><code>install.py --verify-charter</code> 同步核查 <code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code> 与 <code>export-panorama --check</code>。</td></tr>
             </tbody>
           </table>
         </div>
@@ -1487,8 +1487,8 @@ def render_panorama_html(
       const paradoxHtml = pa ? `
         <div class="subcard stack-sm" style="background:var(--surface);border-style:dashed;">
           <div class="row-between">
-            <strong>表观佯谬双命题解剖</strong>
-            <span class="pill pill-accent">消解轴：${{esc(axisLabel(pa.resolution_axis))}}</span>
+            <strong>两项陈述及其适用条件</strong>
+            <span class="pill pill-accent">判别依据 · ${{esc(axisLabel(pa.resolution_axis))}}</span>
           </div>
           <p class="muted"><strong>命题甲：</strong>${{esc(pa.thesis_a)}}（有效域：${{esc(pa.thesis_a_valid_under)}}）</p>
           <p class="muted"><strong>命题乙：</strong>${{esc(pa.thesis_b)}}（有效域：${{esc(pa.thesis_b_valid_under)}}）</p>
@@ -1616,44 +1616,44 @@ def render_panorama_html(
       </div>
 
       <div class="card stack-sm">
-        <h2>五步按需点名重整流程与防丢失三项约束</h2>
+        <h2>课题基准更新与记录完整性</h2>
         <div class="grid-3">
           <div class="subcard stack-sm">
-            <h3>步骤 1–2：只读增量盘点与分层分流</h3>
+            <h3>步骤 1–2　核对记录与适用范围</h3>
             <p class="muted">记录起始时间 <code>scan_until</code>，按 <code>sync → status → since</code> 顺序提取 <code>[last_reorganized_at, scan_until)</code> 内本课题多端用户发言与 <code>.agents/subagent_receipts/</code> 近期回执，将通用候选、课题正本与淘汰备注严格分流。</p>
           </div>
           <div class="subcard stack-sm">
-            <h3>步骤 3–4：整篇重写与确定性核验</h3>
-            <p class="muted">生成整篇草案 <code>.cae/project_anchors.draft.md</code>（严禁在尾部堆叠补丁标题），按改动范围依次执行 <code>audit-anchors</code>、<code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code>、<code>export-panorama --check</code> 与 <code>audit-lean --run-lean</code>。</p>
+            <h3>步骤 3–4　撰写与检查草案</h3>
+            <p class="muted">撰写完整草案 <code>.cae/project_anchors.draft.md</code>，按改动范围依次执行 <code>audit-anchors</code>、<code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code>、<code>export-panorama --check</code> 与 <code>audit-lean --run-lean</code>。</p>
           </div>
           <div class="subcard stack-sm">
             <h3>步骤 5：防丢失三项约束与人工审批</h3>
-            <p class="muted">（1）仅当 <code>sync</code> 与 <code>status</code> 均为 <code>ok</code> 且全量清单满足 <code>truncated: false</code> 时方可推进 <code>last_reorganized_at</code>；（2）强上下文指代发言须按 <code>paths</code> 回读完整归档原文；（3）附旧版有效条目去向对照（保留、替代或撤销），经人工确认后原子替换。</p>
+            <p class="muted">（1）仅当 <code>sync</code> 与 <code>status</code> 均为 <code>ok</code>，<code>since</code> 返回 <code>ok</code> 或确无匹配记录，且清单满足 <code>truncated: false</code> 与 <code>omitted_sessions: 0</code> 时方可推进 <code>last_reorganized_at</code>；（2）强上下文指代发言须按 <code>paths</code> 回读完整归档原文；（3）附旧版有效条目去向对照（保留、替代或撤销），经人工确认后原子替换。</p>
           </div>
         </div>
       </div>
 
       <div class="card stack-sm">
-        <h2>公理机器确定性核验与单源导出命令速查</h2>
+        <h2>科研核验与导出命令</h2>
         <pre><code># 词表、五类机制案例分册、专栏与三模块 Lean 4.36.0 核验
-python -B -X utf8 runtime/axioms/cae_axioms.py verify
-python -B -X utf8 runtime/axioms/cae_axioms.py verify-cases
-python -B -X utf8 runtime/axioms/cae_axioms.py export-lean --check
-python -B -X utf8 runtime/axioms/cae_axioms.py export-cases --check
-python -B -X utf8 runtime/axioms/cae_axioms.py verify-column
-python -B -X utf8 runtime/axioms/cae_axioms.py export-panorama --check
-python -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py verify
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py verify-cases
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py export-lean --check
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py export-cases --check
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py verify-column
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py export-panorama --check
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
 
 # 按形态、机制分册或消解轴抽取案例，以及外部课题 Lean 模块内核审计
-python -B -X utf8 runtime/axioms/cae_axioms.py slice --kind paradox --limit 10
-python -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean --target ProjectCheck=path/to/ProjectCheck.lean
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py slice --kind paradox --limit 10
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean --target ProjectCheck=path/to/ProjectCheck.lean
 
 # 课题文稿与四节活档案核验
-python -B -X utf8 runtime/axioms/cae_axioms.py audit-doc --doc draft.md --lexlock draft.lexlock.json --render-table
-python -B -X utf8 runtime/axioms/cae_axioms.py audit-anchors --file .cae/project_anchors.md --repo-root .
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-doc --doc draft.md --lexlock draft.lexlock.json --render-table
+python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-anchors --file .cae/project_anchors.md --repo-root .
 
 # 仓库八项单向总控核验
-python -B -X utf8 install.py --verify-charter</code></pre>
+python3.14 -B -X utf8 install.py --verify-charter</code></pre>
       </div>
     `;
   }}
@@ -1703,7 +1703,7 @@ def render_panorama_svg(
     def _t(text: str, max_w: float, fs: float) -> str:
         return _assert_svg_text_fits(text, max_w, fs)
 
-    title_txt = _t("受控术语公理机器与双层活档案单向结构（Lean 4.36.0）", 700, 18)
+    title_txt = _t("术语、数学推导与课题证据的关系（Lean 4.36.0）", 700, 18)
     kpi_txt = _t(
         f"{s['concept_count']} 概念 · {s['total_theorem_count']} 定理 · "
         f"{s['total_structure_count']} 结构体 · {s['case_count']} 案例",
@@ -1716,7 +1716,7 @@ def render_panorama_svg(
         _t(f"核心定理: {lt.get('L0', 0)} 条", 210, 12),
         _t(f"机制案例: {lcase.get('L0', 0)} 条", 210, 12),
         _t("商映射 · 条件角色 · 勘误", 210, 12),
-        _t(f"受控词类: G1-G{s['gclass_count']} · 零载体", 210, 12),
+        _t(f"词类 G1 至 G{s['gclass_count']} · 类型多态", 210, 12),
     ]
     l1_lines = [
         _t(f"受控概念: {lc.get('L1', 0)} 项", 228, 12),
@@ -1740,13 +1740,13 @@ def render_panorama_svg(
         _t(".cae/project_anchors", 190, 12),
         _t("四节单源指针结构", 190, 12),
         _t("audit-anchors 核验", 190, 12),
-        _t("单向只进不出", 190, 12),
-        _t("禁止易老化计数", 190, 12),
+        _t("课题证据单独保存", 190, 12),
+        _t("指向现役数据清单", 190, 12),
     ]
     x_lines = [
         _t(f"禁用含混词: {s['rejected_count']} 项", 174, 12),
         _t("有效概念依赖 = 0", 174, 12),
-        _t("文稿与切分期拦阻", 174, 12),
+        _t("文稿与词表检查", 174, 12),
         _t("不参与有效推理", 174, 12),
     ]
     kernel_lines = [
@@ -1757,7 +1757,7 @@ def render_panorama_svg(
             11.5,
         ),
         _t(
-            "相继式演算核: check-ir (α全等/前提赤字/有限反模型) · export-packet",
+            "check-ir · 规则、缺失前提和有限模型　　 export-packet · 原文核对",
             564,
             11.5,
         ),
@@ -1768,12 +1768,12 @@ def render_panorama_svg(
         ),
     ]
     archive_lines = [
-        _t("1. sync → status → since 严格只读时间窗盘点（不建写锁）", 564, 12),
-        _t("2. 四路单向分层分流 ｜ 3. 整篇草案重写（禁尾追补丁）", 564, 12),
-        _t("4. 分级确定性核验 ｜ 5. truncated=false 经审批原子替换", 564, 12),
+        _t("1. 先同步并核对状态，再用 since 只读查阅指定时间段", 564, 12),
+        _t("2. 区分公共假设和课题数据　　 3. 整理四节草案", 564, 12),
+        _t("4. 核查草案和证据完整性　　 5. 经用户确认后替换正本", 564, 12),
     ]
     footer_txt = _t(
-        "单源机械同步: cae_axioms.py export-panorama [--check] ｜ 离线交互全貌: docs/assets/axiom-machine-panorama.html",
+        "导出核对 · cae_axioms.py export-panorama --check　　 离线查询 · docs/assets/axiom-machine-panorama.html",
         1152,
         11.5,
     )
@@ -1784,7 +1784,7 @@ def render_panorama_svg(
             for i, txt in enumerate(lines_list)
         )
 
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 564" role="img" aria-label="受控术语公理机器与双层活档案单向结构">
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 564" role="img" aria-label="术语、数学推导与课题证据的关系">
 <style>
   :root {{
     --bg: #f8fafc;
@@ -1890,7 +1890,7 @@ def render_panorama_svg(
 {_render_lines(42, 434, 24, kernel_lines)}
 
 <rect x="612" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="630" y="408" class="h2">{_t("双层活档案五步按需点名重整（平时 100% 静默）", 564, 14)}</text>
+<text x="630" y="408" class="h2">{_t("课题基准更新流程", 564, 14)}</text>
 {_render_lines(630, 434, 24, archive_lines)}
 
 <rect x="24" y="522" width="1152" height="26" rx="6" fill="var(--sub)"/>

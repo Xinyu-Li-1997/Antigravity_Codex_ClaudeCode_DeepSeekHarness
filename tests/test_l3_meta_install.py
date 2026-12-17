@@ -171,10 +171,13 @@ class TestL3MetaInstall(unittest.TestCase):
             old_local = targets.codex / "skills" / "cae-harness" / "fleet_profile.local.json"
             old_local.parent.mkdir(parents=True)
             old_local.write_text('{"runtime_tunables":{"machine_tag":"mybox"}}\n', encoding="utf-8")
+            legacy_catalog = targets.codex / "skills" / "cae-harness" / "scripts" / "_harness" / "catalog.py"
+            legacy_catalog.parent.mkdir(parents=True)
+            legacy_catalog.write_text("# V6.0.x legacy catalog\n", encoding="utf-8")
             legacy_axiom_gate = targets.codex / "skills" / "cae-axioms" / "scripts" / "axiom_gate.py"
             legacy_axiom_gate.parent.mkdir(parents=True)
             legacy_axiom_gate.write_text("# legacy gate\n", encoding="utf-8")
-            legacy_axiom_lib = targets.codex / "skills" / "cae-axioms" / "scripts" / "_axiom_lib" / "old.py"
+            legacy_axiom_lib = targets.codex / "skills" / "cae-axioms" / "scripts" / "_axiom_lib" / "case.py"
             legacy_axiom_lib.parent.mkdir(parents=True)
             legacy_axiom_lib.write_text("# legacy lib\n", encoding="utf-8")
             user_local_cases = targets.codex / "skills" / "cae-axioms" / "cases" / "cases.local.jsonl"
@@ -203,6 +206,7 @@ class TestL3MetaInstall(unittest.TestCase):
             new_local = targets.codex / "skills" / "cae-interop" / "fleet_profile.local.json"
             self.assertTrue(new_local.is_file())
             self.assertIn("mybox", new_local.read_text(encoding="utf-8"))
+            self.assertFalse(legacy_catalog.exists())
             self.assertFalse((targets.codex / "skills" / "cae-harness").exists())
             self.assertFalse(legacy_axiom_gate.exists())
             self.assertFalse(legacy_axiom_lib.parent.exists())
@@ -220,7 +224,7 @@ class TestL3MetaInstall(unittest.TestCase):
             clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             audit_proc = subprocess.run(
                 [
-                    sys.executable, "-X", "utf8", str(REPO_ROOT / "install.py"), "--audit-upgrade",
+                    sys.executable, "-X", "utf8", str(REPO_ROOT / "install.py"), "--audit-upgrade", "--no-zotero",
                     "--target-dir", str(targets.antigravity),
                     "--codex-home", str(targets.codex),
                     "--claude-home", str(targets.claude),
@@ -360,6 +364,46 @@ class TestL3MetaInstall(unittest.TestCase):
             self.assertEqual(inst_mod.main(["--audit-upgrade", "--app", "codex", "--codex-home", str(REPO_ROOT / "tmp_sb")]), 0)
             self.assertEqual(captured_cmds, [])
 
+            # 预演同样要求每个选定客户端指定独立自定义目录
+            partial_out = io.StringIO()
+            with contextlib.redirect_stdout(partial_out):
+                rc_partial = inst_mod.main(
+                    ["--app", "all", "--target-dir", str(REPO_ROOT / "tmp_sb"), "--dry-run"]
+                )
+            self.assertEqual(rc_partial, 1)
+            self.assertIn("自定义安装目录时，须为每个选定客户端指定目录", partial_out.getvalue())
+
+            # WSL 联动失败且本地回滚未能全部恢复时，仍输出备份位置与回滚错误
+            class _PartialUndo:
+                def rollback(self) -> None:
+                    raise RuntimeError("部分文件无法自动恢复，请按备份清单核对: ['demo']")
+
+            wsl_results = [
+                subprocess.CompletedProcess(["wsl"], 0, stdout=json.dumps({"ok": True}), stderr=""),
+                subprocess.CompletedProcess(["wsl"], 1, stdout="", stderr="sync failed"),
+            ]
+            rollback_out = io.StringIO()
+            with (
+                mock.patch.object(inst_mod, "_should_cascade_wsl", return_value=True),
+                mock.patch.object(inst_mod.subprocess, "run", side_effect=wsl_results),
+                mock.patch.object(deploy, "build_install_plan", return_value=deploy.DeployPlan()),
+                mock.patch.object(
+                    deploy,
+                    "apply_plan",
+                    return_value={"ok": True, "dry_run": False, "written": 1, "backup_dir": "C:/bk/demo"},
+                ),
+                mock.patch.object(deploy, "ChangeSet", return_value=_PartialUndo()),
+                contextlib.redirect_stdout(rollback_out),
+            ):
+                rc_rollback = inst_mod.main(["--app", "codex", "--yes", "--skip-test"])
+            self.assertEqual(rc_rollback, 1)
+            rollback_payload = json.loads(rollback_out.getvalue())
+            self.assertFalse(rollback_payload["ok"])
+            self.assertEqual(rollback_payload["backup_dir"], "C:/bk/demo")
+            self.assertFalse(rollback_payload["local_rolled_back"])
+            self.assertIn("无法自动恢复", rollback_payload["rollback_error"])
+            self.assertFalse(rollback_payload["wsl_sync"]["ok"])
+
     def test_antigravity_uninstall_preserves_custom_rules_and_toml_escapes(self) -> None:
         # 1. render._toml_str 正确转义回车与制表符且可通过 tomllib 解析
         escaped = render._toml_str("第一行\r\n第二行\t缩进\"引号\"")
@@ -390,6 +434,269 @@ class TestL3MetaInstall(unittest.TestCase):
             remaining = rules_file.read_text(encoding="utf-8")
             self.assertIn("本机自定义补充规则", remaining)
             self.assertNotIn(render.MANAGED_START, remaining)
+
+
+    def test_rules_toml_and_mixed_hooks_roundtrip(self) -> None:
+        block = f"{render.MANAGED_START}\n受管正文\n{render.MANAGED_END}\n"
+        for text in ("  前言  \r\n\r\n  后记  ", "\ufeff# 原文\n\n末行", "  \n", "\ufeff\r\n"):
+            merged = render.merge_managed_fence(text, block)
+            self.assertEqual(render.merge_managed_fence(merged, block), merged)
+            self.assertEqual(render.strip_managed_fence(merged), text)
+        for broken in (render.MANAGED_START, render.MANAGED_END, block + block,
+                       render.MANAGED_END + "\n" + render.MANAGED_START):
+            with self.assertRaises(ValueError):
+                render.merge_managed_fence(broken, block)
+            with self.assertRaises(ValueError):
+                render.strip_managed_fence(broken)
+
+        for original in (
+            "[features] # 私有设置\nother=true\n", '["features"] # 引号\nother=true\n',
+            "features.other = true\n", "features = {other=true}\n",
+            "[other]\ncodex_hooks=false\n", "features.codex_hooks=false\n",
+            '[mcp_servers.zotero] # 用户设置\ncommand="personal"\n',
+            'mcp_servers = {other = {command="x"}}\n',
+            'mcp_servers = {}\n',
+            'mcp_servers.other = {command="x"}\n',
+            '[mcp_servers]\nother = {command="x"}\n',
+            'note = """\n[features]\n"""\n',
+        ):
+            parsed = tomllib.loads(original)
+            merged = render.merge_codex_config_toml(original, zotero_exe="test")
+            expected = parsed.setdefault("features", {}).setdefault("codex_hooks", True)
+            result = tomllib.loads(merged)
+            self.assertEqual(result["features"]["codex_hooks"], expected)
+            self.assertEqual(result["features"], parsed["features"])
+            self.assertEqual(result["mcp_servers"]["zotero"]["command"], "personal" if "personal" in original else "test")
+            self.assertEqual(
+                {k: v for k, v in result["mcp_servers"].items() if k != "zotero"},
+                {k: v for k, v in parsed.get("mcp_servers", {}).items() if k != "zotero"},
+            )
+            self.assertEqual(render.merge_codex_config_toml(merged, zotero_exe="test"), merged)
+            if "note" in parsed:
+                self.assertEqual(result["note"], parsed["note"])
+        with self.assertRaises(tomllib.TOMLDecodeError):
+            render.merge_codex_config_toml("[features")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            clients = list(deploy.ALL_CLIENTS)
+            targets = deploy.ClientTargets(*(root / name for name in clients))
+            private = {"type": "command", "command": "python personal/uguard_hook.py"}
+            personal = {"matcher": "*", "hooks": [private]}
+            for name in ("codex", "claude"):
+                home = getattr(targets, name)
+                home.mkdir()
+                target = home / ("hooks.json" if name == "codex" else "settings.json")
+                target.write_text(json.dumps({"extra": "personal", "hooks": {"Stop": [
+                    {"matcher": "*", "hooks": [private, {"type": "command", "command": "python hooks/uguard_hook.py"}]}
+                ]}}), encoding="utf-8")
+            before = b"\xef\xbb\xbf  # Personal\r\n\r\nKeep.  "
+            (targets.codex / "AGENTS.md").write_bytes(before)
+            config = targets.codex / "config.toml"
+            config.write_bytes(b"\xef\xbb\xbf[features] # comment\r\nother = true\r\n")
+            settings = targets.claude / "settings.json"
+            settings.write_bytes(b"\xef\xbb\xbf" + settings.read_bytes() + b"\r\n")
+            for idx in range(2):
+                plan = deploy.build_install_plan(REPO_ROOT, targets, clients=clients, no_zotero=True)
+                applied = deploy.apply_plan(plan, sandbox=True)
+                self.assertEqual(config.read_bytes(), b"\xef\xbb\xbf[features] # comment\r\ncodex_hooks = true\r\nother = true\r\n")
+                self.assertTrue(settings.read_bytes().startswith(b"\xef\xbb\xbf"))
+                self.assertNotIn(b"\n", settings.read_bytes().replace(b"\r\n", b""))
+                if idx:
+                    self.assertEqual(applied["written"], 0)
+                for path in (targets.codex / "hooks.json", targets.claude / "settings.json"):
+                    current = json.loads(path.read_bytes())
+                    self.assertEqual(current["hooks"]["Stop"][0], personal)
+                    self.assertEqual(len(current["hooks"]["Stop"]), 2)
+            deploy.uninstall_clients(REPO_ROOT, targets, clients=clients)
+            for path in (targets.codex / "hooks.json", targets.claude / "settings.json"):
+                self.assertEqual(json.loads(path.read_bytes()), {"extra": "personal", "hooks": {"Stop": [personal]}})
+            self.assertEqual((targets.codex / "AGENTS.md").read_bytes(), before)
+            self.assertTrue(settings.read_bytes().startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\n", settings.read_bytes().replace(b"\r\n", b""))
+
+    def test_audit_and_dry_run_report_empty_legacy_directories(self) -> None:
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            targets = deploy.ClientTargets(*(root / name for name in deploy.ALL_CLIENTS))
+            legacy_dir = targets.codex / "skills" / "cae-harness"
+            legacy_dir.mkdir(parents=True)
+            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["codex"], no_zotero=True)
+            self.assertIn(legacy_dir, plan.retire_dirs)
+            report = deploy.audit_upgrade(REPO_ROOT, targets, clients=["codex"], no_zotero=True)
+            self.assertIn(str(legacy_dir), report["codex"]["legacy_files"])
+            self.assertFalse(report["summary"]["all_aligned"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                deploy.apply_plan(plan, dry_run=True, sandbox=True)
+            self.assertIn(f"[Dry-Run RETIRE DIR] {legacy_dir}", out.getvalue().splitlines())
+
+    def test_runtime_only_audit_full_scan_and_private_files(self) -> None:
+        from runtime.l3_meta import evolve
+        from unittest import mock
+        for runtime_only in (False, True):
+            with self.subTest(runtime_only=runtime_only), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                clients = list(deploy.ALL_CLIENTS)
+                targets = deploy.ClientTargets(*(root / name for name in clients))
+                extra_files = (
+                    targets.claude / "skills/cae-history/scripts/personal.py",
+                    targets.codex / "skills/cae-axioms/scripts/_axiom_lib/old.py",
+                    targets.codex / "skills/cae-axioms/scripts/_axiom_lib/notes.local.txt",
+                    targets.codex / "skills/cae-interop/extra.local.yaml",
+                    targets.dsh / "skills/fleet-evolve/work.txt",
+                    targets.antigravity / "hooks/_lib/local_module.py",
+                )
+                for p in extra_files:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"custom")
+                opts = dict(clients=clients, runtime_only=runtime_only, no_zotero=True)
+                plan = deploy.build_install_plan(REPO_ROOT, targets, **opts)
+                deploy.apply_plan(plan, sandbox=True)
+                before = {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+                check = deploy.audit_upgrade(REPO_ROOT, targets, **opts)
+                self.assertTrue(check["summary"]["all_aligned"], check)
+                self.assertEqual(check["summary"]["runtime_only"], runtime_only)
+                with mock.patch.object(evolve.catalog, "discover_fleet", return_value={
+                    "python": "3.14", "clients": {n: {} for n in ("agy", "claude", "codex", "dsh")}
+                }):
+                    scan = evolve.full_scan(REPO_ROOT, targets, app="codex", local_only=True, offline=True,
+                                            runtime_only=runtime_only, no_zotero=opts['no_zotero'], probe_cli_help=False)
+                self.assertTrue(scan["summary"]["local_upgrade_aligned"])
+                self.assertEqual(scan["upgrade_audit"]["summary"]["evaluated_clients"], ["codex"])
+                self.assertEqual(before, {p: p.stat().st_mtime_ns for p in root.rglob("*")})
+                if runtime_only:
+                    self.assertFalse(deploy.audit_upgrade(REPO_ROOT, targets, no_zotero=True)["summary"]["all_aligned"])
+                deploy.uninstall_clients(REPO_ROOT, targets, clients=clients, runtime_only=runtime_only)
+                for p in extra_files:
+                    self.assertEqual(p.read_bytes(), b"custom")
+
+    def test_preflight_rollback_and_backup_manifest(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            targets = deploy.ClientTargets(*(root / name for name in deploy.ALL_CLIENTS))
+            targets.dsh.mkdir()
+            invalid = targets.dsh / "AGENTS.md"
+            invalid.write_text(render.MANAGED_END, encoding="utf-8")
+            for dry in (True, False):
+                with self.assertRaises(ValueError):
+                    deploy.build_install_plan(REPO_ROOT, targets, clients=["codex", "dsh"], no_zotero=True)
+                self.assertFalse(targets.codex.exists())
+                targets.codex.mkdir()
+                marker = targets.codex / "hooks.json"
+                marker.write_bytes(b"{}")
+                with self.assertRaises(ValueError):
+                    deploy.uninstall_clients(REPO_ROOT, targets, clients=["codex", "dsh"], dry_run=dry)
+                self.assertEqual(marker.read_bytes(), b"{}")
+                marker.unlink()
+                targets.codex.rmdir()
+            invalid.write_bytes(b"original")
+            new = root / "nested/test"
+            later = root / "will-fail"
+            plan = deploy.DeployPlan(writes={invalid: b"updated", new: b"created", later: b"unreachable"})
+            writer = deploy.core.atomic_write_bytes
+
+            def fail_once(path, data, **kwargs):
+                if path == later:
+                    raise OSError("模拟后续文件写入失败")
+                return writer(path, data, **kwargs)
+
+            with mock.patch.object(deploy.core, "atomic_write_bytes", side_effect=fail_once):
+                with self.assertRaises(OSError):
+                    deploy.apply_plan(plan, sandbox=True)
+            self.assertEqual(invalid.read_bytes(), b"original")
+            self.assertFalse(new.parent.exists())
+            self.assertFalse(later.exists())
+            with mock.patch.object(deploy, "_backup_root", return_value=root / "backup"):
+                res = deploy.apply_plan(plan, sandbox=True)
+            backup = Path(res["backup_dir"])
+            manifest = json.loads((backup / "manifest.json").read_bytes())
+            self.assertEqual((backup / manifest[0]["original"]).read_bytes(), b"original")
+            self.assertIsNone(manifest[1]["original"])
+
+    def test_shared_configuration_validation_and_legacy_hook_preservation(self) -> None:
+        self.assertIsNone(render.merge_agy_zotero_mcp('{"mcpServers":{"zotero":{}}}', "test"))
+        for config in ('{"plugins":[]}', '{"plugins":{"user-guard":1}}',
+                       '{"plugins":{"user-guard":{"enabled":"no"}}}', '{"a":1,"a":2}', '{"v":NaN}'):
+            with self.assertRaises(ValueError):
+                render.merge_agy_plugin_enabled(config)
+        with self.assertRaises(ValueError):
+            render.merge_settings_hooks('{"hooks":{"Stop":[]},"hooks":{}}', {})
+        for blank in ("", "  \n"):
+            merged = render.merge_settings_hooks(blank, {"hooks": {"Stop": [{"hooks": []}]}})
+            self.assertEqual(json.loads(merged), {"hooks": {"Stop": [{"hooks": []}]}})
+            self.assertIn("mcpServers", json.loads(render.merge_agy_zotero_mcp(blank, "test")))
+            self.assertTrue(json.loads(render.merge_agy_plugin_enabled(blank))["plugins"]["user-guard"]["enabled"])
+        keep = {"plugins": {"user-guard": {"other": 1}}}
+        enabled = render.merge_agy_plugin_enabled(json.dumps(keep))
+        self.assertEqual(json.loads(render.merge_agy_plugin_enabled(enabled, remove_only=True)), keep)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            targets = deploy.ClientTargets(*(base / name for name in deploy.ALL_CLIENTS))
+            targets.claude.mkdir()
+            legacy = targets.claude / "hooks.json"
+            user = {"type": "command", "command": "python my_custom.py"}
+            group = {"hooks": {"Stop": [{"matcher": ".*", "hooks": [user, {"command": "python status_guard.py"}]}]}}
+            legacy.write_text(json.dumps(group), encoding="utf-8")
+            plan = deploy.build_install_plan(REPO_ROOT, targets, clients=["claude"], no_zotero=True)
+            deploy.apply_plan(plan, sandbox=True)
+            group["hooks"]["Stop"][0]["hooks"] = [user]
+            self.assertEqual(json.loads(legacy.read_bytes()), group)
+            deploy.uninstall_clients(REPO_ROOT, targets, clients=["claude"])
+            self.assertEqual(json.loads(legacy.read_bytes()), group)
+
+    def test_zotero_optional_components_follow_same_mode(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(deploy.probe, "detect_zotero_mcp", return_value="demo-zotero"):
+            base = Path(tmp).resolve()
+            targets = deploy.ClientTargets(base / "agy/plugins/user-guard", base / "codex", base / "claude", base / "dsh")
+            clients = ["codex", "antigravity"]
+            without = deploy.build_install_plan(REPO_ROOT, targets, clients=clients, no_zotero=True)
+            deploy.apply_plan(without, sandbox=True)
+            self.assertTrue(deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, no_zotero=True)["summary"]["all_aligned"])
+            default = deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, no_zotero=False)
+            from runtime.l3_meta import evolve
+            with mock.patch.object(evolve.catalog, "discover_fleet", return_value={
+                "python": "3.14", "clients": {n: {} for n in ("agy", "claude", "codex", "dsh")}
+            }):
+                report = evolve.full_scan(REPO_ROOT, targets, app="codex", local_only=True, offline=True, probe_cli_help=False)
+                self.assertFalse(report["summary"]["local_upgrade_aligned"])
+                self.assertIn(str(targets.codex / "config.toml"), report["upgrade_audit"]["codex"]["drift_files"])
+            self.assertFalse(default["summary"]["all_aligned"])
+            self.assertIn(str(base / "agy/mcp_config.json"), default["antigravity"]["missing_files"])
+            self.assertIn(str(targets.codex / "config.toml"), default["codex"]["drift_files"])
+            with_mcp = deploy.build_install_plan(REPO_ROOT, targets, clients=clients, no_zotero=False)
+            deploy.apply_plan(with_mcp, sandbox=True)
+            self.assertTrue(deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, no_zotero=False)["summary"]["all_aligned"])
+
+    def test_cascade_modes_and_noninteractive_safety(self) -> None:
+        import contextlib
+        import io
+        import install
+        from unittest import mock
+        with (mock.patch.object(install, "_should_cascade_wsl", return_value=True),
+              mock.patch.object(install, "_run_wsl_cascade", return_value={"ok": True}) as peer,
+              mock.patch.object(deploy, "audit_upgrade", return_value={"summary": {"all_aligned": True}}),
+              mock.patch.object(install.sys, "stdin", io.StringIO()), contextlib.redirect_stdout(io.StringIO())):
+            args = ["--app", "codex", "--runtime-only", "--no-zotero"]
+            self.assertEqual(install.main(["--audit-upgrade", *args]), 0)
+            self.assertIn("--runtime-only", peer.call_args.args[0])
+            self.assertIn("--no-zotero", peer.call_args.args[0])
+            for flags in ([], ["--uninstall"], ["--check"], ["--offline"]):
+                self.assertNotEqual(install.main(flags), 0)
+            self.assertEqual(peer.call_count, 1)
+            with tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp).resolve() / "file"
+                target.write_bytes(b"original")
+                plan = deploy.DeployPlan(writes={target: b"change"})
+                peer.side_effect = [{"ok": True}, {"ok": False}]
+                with (mock.patch.object(deploy, "build_install_plan", return_value=plan),
+                      mock.patch.object(deploy, "_backup_root", return_value=target.parent / "backups")):
+                    self.assertNotEqual(install.main([*args, "--yes", "--skip-test"]), 0)
+                self.assertEqual(target.read_bytes(), b"original")
 
 
 if __name__ == "__main__":

@@ -28,14 +28,14 @@ body:
     id: env
     attributes:
       label: 运行环境
-      description: 仅填写与问题有关的操作系统、解释器、客户端及可选工具版本。未涉及运行环境时填“不适用”。
+      description: 请区分 Windows 与 WSL、完整与精简安装，注明有关的 Python、Lean、客户端及扩展版本。未涉及运行环境时填“不适用”。
     validations:
       required: true
   - type: textarea
     id: description
     attributes:
       label: 复现步骤或使用场景
-      description: 请提供最小示例，说明预期结果和实际行为。涉及科学计算时请补充适用前提与判断依据。
+      description: 请提供最小示例、预期结果和实际行为。安装问题可附脱敏命令、退出码及差异计数。科研核验问题请注明案例编号、适用前提、判定等级及依据。
     validations:
       required: true
   - type: checkboxes

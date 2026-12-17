@@ -2693,6 +2693,48 @@ def _parse_column_frontmatter(raw_text: str) -> tuple[dict[str, Any], str, list[
     return meta, body, errs
 
 
+def _case_classification(case: dict[str, Any]) -> str:
+    """取分册中的反例作用域、错误位置、佯谬的消解依据或勘误类型。"""
+    return (case.get("countermodel_scope") or case.get("failure_locus")
+            or (case.get("paradox_anatomy") or {}).get("resolution_axis")
+            or case.get("erratum_kind") or "—")
+
+
+def _check_case_table(
+    body: str, file: str, line_offset: int, cases: dict[str, dict[str, Any]],
+    seen: set[str], mechanisms: list[str], theorems: set[str],
+) -> list[dict[str, Any]]:
+    """按案例编号核对专题表格的前三列，正文论证仍须人工回查原定理。"""
+    errors = []
+    for number, line in enumerate(body.splitlines(), line_offset + 1):
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [v.strip().strip("`") for v in line.strip().strip("|").split("|")]
+        if not cells or not _COLUMN_BODY_CASE_RE.fullmatch(cells[0]):
+            continue
+        case_id = cells[0]
+        case = cases.get(case_id)
+        if case is None:
+            continue
+        location = {"file": file, "line": number, "case_id": case_id}
+        if case_id in seen:
+            errors.append({"code": "COLUMN_DUPLICATE_CASE_ROW", **location})
+        seen.add(case_id)
+        if len(cells) != 4 or not cells[3]:
+            errors.append({"code": "COLUMN_INVALID_CASE_ROW", **location})
+            continue
+        if cells[1] != case["kind"]:
+            errors.append({"code": "COLUMN_CASE_KIND_MISMATCH", **location, "expected": case["kind"]})
+        expected = _case_classification(case)
+        if cells[2] != expected:
+            errors.append({"code": "COLUMN_CASE_SCOPE_MISMATCH", **location, "expected": expected})
+        if case.get("mechanism_pack") not in mechanisms:
+            errors.append({"code": "COLUMN_CASE_MECHANISM_MISSING", **location})
+        for theorem in sorted(set(case.get("lean_theorems", [])) - theorems):
+            errors.append({"code": "COLUMN_CASE_THEOREM_MISSING", **location, "theorem": theorem})
+    return errors
+
+
 def verify_column_articles(
     column_dir: Path,
     lexicon_dir: Path,
@@ -2723,6 +2765,7 @@ def verify_column_articles(
     errors: list[dict[str, Any]] = []
     articles_out: list[dict[str, Any]] = []
     seen_article_ids: set[str] = set()
+    seen_case_rows: set[str] = set()
 
     for md in md_files:
         raw_text = core.read_bounded_bytes(md, 2 * 1024 * 1024).decode("utf-8-sig")
@@ -2793,6 +2836,9 @@ def verify_column_articles(
                         "missing_layer": tlay,
                     })
 
+        offset = len(raw_text.splitlines()) - len(body.splitlines())
+        errors.extend(_check_case_table(body, md.name, offset, by_case_id, seen_case_rows, mechanisms, lean_thm_set))
+
         # 核对正文显式引用的全部案例编号与 CaeAxioms.* 标识符均已登记于头部元数据并真实存在
         for body_case in sorted(set(_COLUMN_BODY_CASE_RE.findall(body))):
             if body_case not in by_case_id:
@@ -2830,9 +2876,12 @@ def verify_column_articles(
             "verification_status": vstatus,
         })
 
+    for case_id in sorted(set(by_case_id) - seen_case_rows):
+        errors.append({"code": "COLUMN_MISSING_CASE_ROW", "case_id": case_id})
     return {
         "ok": len(errors) == 0,
         "article_count": len(articles_out),
+        "case_row_count": len(seen_case_rows),
         "articles": articles_out,
         "errors": errors,
     }
@@ -3964,6 +4013,8 @@ def slice_lexicon(
             score = 3 * len(c_cids & matched_set) + len(c_cids & (keep - matched_set))
             title = str(row.get("title") or "")
             claim = str(row.get("claim") or "")
+            if q_strip and q_strip.casefold() == str(row.get("case_id") or "").casefold():
+                score += 4
             if q_strip and (q_strip in title or q_strip in claim):
                 score += 4
             if score > 0 or (has_struct_filter and (not q_strip or q_strip == "*")):

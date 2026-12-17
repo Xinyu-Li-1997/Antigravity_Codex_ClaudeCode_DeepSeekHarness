@@ -307,8 +307,8 @@ theorem thm_h_2e387e4fe5ca (R : Type) (D : CaeAxioms.Core.IntegralDomain R) (O :
     hJump.jump.rho1 ≠ D.zero ∧ hJump.jump.rho2 ≠ D.zero ∧ hJump.jump.dp ≠ D.zero :=
   CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump R D O hJump.jump hNoSource hFlux hDensityDiff
 
-/-- [L2E/T 定理] 多查询全周期摊销成本比较定理 (h_35adf4d3a941)；传递依赖假设：无（纯逻辑或纯数学定理） -/
-theorem thm_h_35adf4d3a941 (Task : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (C : CaeAxioms.Core.AmortizedLifecycleCostSpec Task V O) :
+/-- [L2E/T 定理] 多查询全周期摊销成本比较定理 (h_3338f39d4e56)；传递依赖假设：无（纯逻辑或纯数学定理） -/
+theorem thm_h_3338f39d4e56 (Task : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (C : CaeAxioms.Core.AmortizedLifecycleCostSpec Task V O) :
     (∀ (q : Task), List.Mem q C.queries → C.baseline.qualNew q) ∧ O.le (CaeAxioms.Core.sumList V O C.offlineCosts) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ O.le (CaeAxioms.Core.sumList V O (List.map C.onlineCost C.queries)) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ (∀ (c : V), List.Mem c C.offlineCosts → O.le c (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries))) :=
   CaeAxioms.Core.amortized_lifecycle_cost_bounds Task V O C
 
@@ -321,8 +321,8 @@ theorem hyp_h_4eea26b1f7d4_nonempty :
   match CaeAxioms.Core.measurableEosClosureHyp_nonempty with
   | ⟨e⟩ => ⟨{ eos := e }⟩
 
-/-- [L2E/T 定理] 无泄漏强基线全周期摊销达标定理 (h_3307b2d82628)；传递依赖假设：无（纯逻辑或纯数学定理） -/
-theorem thm_h_3307b2d82628 (Task : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (Sep : CaeAxioms.Core.CalibrationValidationSeparation Task) (C : CaeAxioms.Core.AmortizedLifecycleCostSpec Task V O) (hHeldOut : ∀ (q : Task), List.Mem q C.queries → Sep.valSet q) :
+/-- [L2E/T 定理] 无泄漏强基线全周期摊销达标定理 (h_6e239ffaef49)；传递依赖假设：无（纯逻辑或纯数学定理） -/
+theorem thm_h_6e239ffaef49 (Task : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (Sep : CaeAxioms.Core.CalibrationValidationSeparation Task) (C : CaeAxioms.Core.AmortizedLifecycleCostSpec Task V O) (hHeldOut : ∀ (q : Task), List.Mem q C.queries → Sep.valSet q) :
     (∀ (q : Task), List.Mem q C.queries → ¬ Sep.calSet q ∧ C.baseline.qualNew q) ∧ O.le (CaeAxioms.Core.sumList V O C.offlineCosts) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ O.le (CaeAxioms.Core.sumList V O (List.map C.onlineCost C.queries)) (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries)) ∧ (∀ (c : V), List.Mem c C.offlineCosts → O.le c (CaeAxioms.Core.sumList V O (List.map C.baseCost C.queries))) :=
   CaeAxioms.Core.leakage_free_amortized_qualification Task V O Sep C hHeldOut
 
@@ -344,17 +344,17 @@ theorem hyp_h_0164f547b236_nonempty :
   match CaeAxioms.Core.convexEntropyDissipationHyp_nonempty with
   | ⟨e⟩ => ⟨{ entropy := e }⟩
 
-/-- [L2H/T 定理] 开放端口本构插入与强制桥接误差界定理 (h_6253787d63eb)；传递依赖假设：凸数学熵对单步耗散假设、不交剖分控制体广延量可加平衡假设、正体积有限控制区域假设、半正定耗散输运符号假设 -/
-theorem thm_h_6253787d63eb (Pt : Type) (X : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G) (hReg1 : Hyp_h_ca81afc2b2a4 Pt V O) (hReg2 : Hyp_h_ca81afc2b2a4 Pt V O) (hDisj : CaeAxioms.Core.Disjoint Pt hReg1.region.inRegion hReg2.region.inRegion) (extOf : CaeAxioms.Core.AbstractRegion Pt → G) (hAdd : extOf (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion) = A.add (extOf hReg1.region.inRegion) (extOf hReg2.region.inRegion)) (fluxLaw : X → G) (hTrans : Hyp_h_db522ce4d434 Pt V O) (hEnt : Hyp_h_0164f547b236 X V O) (hBridge : CaeAxioms.Core.CoerciveBridge X V O) (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → hTrans.transport.region.inRegion p) (hDomEq : hBridge.dom = hEnt.entropy.convexEntropy.inDom) (hPhiEq : hBridge.phi = hEnt.entropy.convexEntropy.phi) :
+/-- [L2H/T 定理] 开放端口本构插入与强制桥接误差界定理 (h_6e58268fd26b)；传递依赖假设：凸数学熵对单步耗散假设、不交剖分控制体广延量可加平衡假设、正体积有限控制区域假设、半正定耗散输运符号假设 -/
+theorem thm_h_6e58268fd26b (Pt : Type) (X : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) (G : Type) (A : CaeAxioms.Core.AdditiveCancelGroup G) (hReg1 : Hyp_h_ca81afc2b2a4 Pt V O) (hReg2 : Hyp_h_ca81afc2b2a4 Pt V O) (hDisj : CaeAxioms.Core.Disjoint Pt hReg1.region.inRegion hReg2.region.inRegion) (extOf : CaeAxioms.Core.AbstractRegion Pt → G) (hAdd : extOf (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion) = A.add (extOf hReg1.region.inRegion) (extOf hReg2.region.inRegion)) (fluxLaw : X → G) (hTrans : Hyp_h_db522ce4d434 Pt V O) (hEnt : Hyp_h_0164f547b236 X V O) (hBridge : CaeAxioms.Core.CoerciveBridge X V O) (pts : List Pt) (hPts : ∀ (p : Pt), List.Mem p pts → hTrans.transport.region.inRegion p) (hDomEq : hBridge.dom = hEnt.entropy.convexEntropy.inDom) (hPhiEq : hBridge.phi = hEnt.entropy.convexEntropy.phi) :
     A.add (CaeAxioms.Core.plugOpenFluxPort Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hEnt.entropy.u1).bal1 (CaeAxioms.Core.plugOpenFluxPort Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hEnt.entropy.u1).bal2 = extOf (CaeAxioms.Core.DisjointUnion Pt hReg1.region.inRegion hReg2.region.inRegion) ∧ O.le O.zero (CaeAxioms.Core.sumList V O (List.map hTrans.transport.dissRate pts)) ∧ (∀ (q : Pt), List.Mem q pts → O.le (hTrans.transport.dissRate q) (CaeAxioms.Core.sumList V O (List.map hTrans.transport.dissRate pts))) ∧ CaeAxioms.Core.SublevelStep X V O hEnt.entropy.convexEntropy.inDom hEnt.entropy.convexEntropy.phi hEnt.entropy.u1 hEnt.entropy.u0 ∧ O.le (hBridge.err hEnt.entropy.u1) (hBridge.gap (hEnt.entropy.convexEntropy.phi hEnt.entropy.u0)) :=
   CaeAxioms.Core.coupled_balance_transport_entropy_error_bound Pt X V O G A hReg1.region hReg2.region hDisj extOf hAdd fluxLaw hTrans.transport hEnt.entropy hBridge pts hPts hDomEq hPhiEq
 
-/-- [L2H/H 可选建模假设] 正测度代表体元尺度分离假设 (h_54e3924d2129)；待定项：代表体元最小正测度下界标定值与相间界面面积闭合 -/
-structure Hyp_h_54e3924d2129 (Pt : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where
+/-- [L2H/H 可选建模假设] 正测度代表体元尺度分离假设 (h_d3779f803a7a)；待定项：代表体元最小正测度下界标定值与相间界面面积闭合 -/
+structure Hyp_h_d3779f803a7a (Pt : Type) (V : Type) (O : CaeAxioms.Core.OrderedValueDomain V) where
   rev : CaeAxioms.Core.PositiveMeasureRevHyp Pt V O
 
-theorem hyp_h_54e3924d2129_nonempty :
-    Nonempty (Hyp_h_54e3924d2129 Int Int CaeAxioms.Core.intOrderedValueDomain) :=
+theorem hyp_h_d3779f803a7a_nonempty :
+    Nonempty (Hyp_h_d3779f803a7a Int Int CaeAxioms.Core.intOrderedValueDomain) :=
   match CaeAxioms.Core.positiveMeasureRevHyp_nonempty with
   | ⟨r⟩ => ⟨{ rev := r }⟩
 

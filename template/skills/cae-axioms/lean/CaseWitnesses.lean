@@ -75,7 +75,7 @@ theorem disconnected_piecewise_convex_violates_jensen :
 private def lobattoScaledPoly (t : Int) : Int :=
   48 * t * t * t * t + (-171) * t * t + 112
 
-/-- [L1] 有限求积节点正性与连续内点负值佯谬消解见证（分母 280 整式缩放：节点 196/112/196 全正，内点 -11 为负）。 -/
+/-- [L1] 给定四次整式在三个求积节点处分别取 196、112 和 196，在两个非采样内点均取 -11。 -/
 theorem lobatto_nodes_positive_interior_negative_witness :
     0 < lobattoScaledPoly (-2) ∧
     0 < lobattoScaledPoly 0 ∧
@@ -182,7 +182,7 @@ theorem saddle_pressure_residual_zero_not_divergence_free :
 private def nonsmoothNewtonMap (x : Int) : Int :=
   if 0 ≤ x then -1 else 1
 
-/-- [L1] 非光滑限制器斜率跳变导致牛顿更新陷入二周期极限环的构造性见证。 -/
+/-- [L1] 分段迭代映射在 1 与 -1 之间形成二周期，应用于具体限制器时须另证更新式。 -/
 theorem nonsmooth_limiter_newton_two_cycle_witness :
     nonsmoothNewtonMap 1 = -1 ∧
     nonsmoothNewtonMap (-1) = 1 ∧
@@ -301,7 +301,7 @@ theorem nonassoc_rounding_breaks_reflection_symmetry :
 private def twoParamStiffness (m n : Nat) : Nat :=
   if m ≤ n then 9 else 4
 
-/-- [L2H] 双参函数于同一无穷端点换序取极限严格不等（固定弛豫率 m 令高频指标 n → ∞ 趋于冻结刚度 9；固定高频指标 n 令快弛豫指标 m → ∞ 趋于平衡刚度 4）。 -/
+/-- [L2H] 双参数函数的两种累次极限分别为 9 和 4。物理声速与该构造的对应关系须由模型另证。 -/
 theorem relaxation_limit_order_sound_speed_inequality :
     (∀ (m : Nat), ∃ (N : Nat), ∀ (n : Nat), N ≤ n → twoParamStiffness m n = 9) ∧
     (∀ (n : Nat), ∃ (M : Nat), ∀ (m : Nat), M ≤ m → twoParamStiffness m n = 4) ∧

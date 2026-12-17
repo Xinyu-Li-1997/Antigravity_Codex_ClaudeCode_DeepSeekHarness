@@ -8,9 +8,7 @@
 2. 单层防递归（UGUARD_PEER_DEPTH=1），启动前预检可执行文件、工作目录与凭据就绪态；
 3. 子进程原始 stream-json 写入独立日志，不向调用方 stdout 输出原始流，最终答复完整保存不截断；
 4. 超时或中断时跨平台级联回收进程树；遇配额耗尽或凭据缺失立即终止子进程；
-5. 四端无头后台调用坚持单次无状态原子隔离（无 --resume 续接后门，codex 固定 --ephemeral，
-   claude 固定 --no-session-persistence，dsh 经临时 --patch 重定向会话与溢出目录并自动销毁，
-   agy 按流式 conversation_id 精确清理单次临时会话），不污染客户端对话列表与 cae-history。
+5. 后台调用使用各端的临时会话机制，DSH 和 Antigravity 的清理结果单独记入回执。
 """
 
 from __future__ import annotations
@@ -63,6 +61,16 @@ _STOP_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("missing_credential", re.compile(r"\b(?:missing_credential|authentication_error|invalid_api_key|not logged in)\b", re.I)),
 )
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_CODEX_BENIGN_ERROR_PREFIXES: tuple[str, ...] = (
+    "Codex is ignoring ",
+    "`[features].codex_hooks` is deprecated",
+    "Under-development features enabled:",
+)
+
+
+def _is_benign_codex_error(message: str) -> bool:
+    """Codex 0.178 启动时以 item.completed/error 输出配置告警，不能当作失败事件。"""
+    return any(message.lstrip().startswith(prefix) for prefix in _CODEX_BENIGN_ERROR_PREFIXES)
 
 
 def apply_preset(
@@ -330,7 +338,7 @@ def _extract_stream_info(
     confirmed_model = ""
     answers: list[str] = []
     error_code = ""
-    plain_lines: list[str] = []
+    terminal_error = False
 
     tagged: list[tuple[bool, str]] = [(False, ln) for ln in raw_lines]
     if stderr_lines:
@@ -342,11 +350,11 @@ def _extract_stream_info(
             continue
         if not error_code:
             error_code = _detect_stop_error(s, from_stderr=is_stderr)
+        if is_stderr:
+            continue
         try:
             obj = json.loads(s)
         except ValueError:
-            if not is_stderr:
-                plain_lines.append(s)
             continue
         if not isinstance(obj, dict):
             continue
@@ -364,34 +372,62 @@ def _extract_stream_info(
         # 提取最终文本
         ev = obj.get("event")
         kind = obj.get("type")
+        if kind in ("turn.failed", "fatal", "stream_error", "api_error", "error") or ev in ("error", "failed"):
+            terminal_error = True
+            continue
         if canon == "agy" and ev == "result" and isinstance(obj.get("result"), dict):
+            status = str(obj["result"].get("status") or "").upper()
+            if status and status not in ("SUCCESS", "OK", "COMPLETED"):
+                terminal_error = True
+                continue
             resp = obj["result"].get("response")
             if isinstance(resp, str) and resp.strip():
                 answers.append(resp.strip())
         elif canon == "codex":
-            if kind == "item.completed" and isinstance(obj.get("item"), dict) and obj["item"].get("type") == "agent_message":
-                txt = obj["item"].get("text")
-                if isinstance(txt, str) and txt.strip():
-                    answers.append(txt.strip())
-            elif kind == "event_msg" and isinstance(obj.get("payload"), dict) and obj["payload"].get("type") == "agent_message":
-                txt = obj["payload"].get("message")
-                if isinstance(txt, str) and txt.strip():
-                    answers.append(txt.strip())
+            if kind == "item.completed" and isinstance(obj.get("item"), dict):
+                item = obj["item"]
+                itype = item.get("type")
+                if itype == "error":
+                    if not _is_benign_codex_error(str(item.get("message") or "")):
+                        terminal_error = True
+                    continue
+                if itype == "agent_message":
+                    if item.get("phase") == "commentary":
+                        continue
+                    txt = item.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        answers.append(txt.strip())
+            elif kind == "event_msg" and isinstance(obj.get("payload"), dict):
+                payload = obj["payload"]
+                ptype = str(payload.get("type") or "").strip().lower()
+                if ptype in ("error", "turn_aborted", "stream_error", "failed"):
+                    terminal_error = True
+                    continue
+                if ptype == "agent_message":
+                    if payload.get("phase") == "commentary":
+                        continue
+                    txt = payload.get("message")
+                    if isinstance(txt, str) and txt.strip():
+                        answers.append(txt.strip())
         elif canon == "claude":
-            if kind == "result" and isinstance(obj.get("result"), str) and obj["result"].strip():
-                answers.append(obj["result"].strip())
-            elif kind == "assistant" and isinstance(obj.get("message"), dict):
-                content = obj["message"].get("content")
-                if isinstance(content, list):
-                    txt = "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text").strip()
-                    if txt:
-                        answers.append(txt)
+            if kind == "result":
+                if obj.get("is_error") is True or str(obj.get("subtype") or "").startswith("error"):
+                    terminal_error = True
+                elif isinstance(obj.get("result"), str) and obj["result"].strip():
+                    answers.append(obj["result"].strip())
         elif canon == "dsh" and kind == "final":
+            reason = obj.get("reason")
+            reason = reason.get("kind") if isinstance(reason, dict) else reason
+            if reason in ("error", "failed", "cancelled", "canceled", "aborted", "interrupted"):
+                terminal_error = True
+                continue
             txt = obj.get("text")
             if isinstance(txt, str) and txt.strip():
                 answers.append(txt.strip())
 
-    final_text = answers[-1] if answers else "\n".join(plain_lines).strip()
+    final_text = answers[-1] if answers else ""
+    if not error_code and terminal_error:
+        error_code = "peer_error"
     return {
         "confirmed_model": confirmed_model,
         "final_text": final_text,
@@ -516,34 +552,6 @@ def run_peer(
         return 2, {"ok": False, "error": "empty_prompt", "reason": "后台跨端调用必须提供非空指令"}
 
     tmp_dsh_dir: Path | None = None
-    if canon == "dsh":
-        tmp_dsh_dir = Path(tempfile.mkdtemp(prefix="dsh-peer-ephemeral-"))
-        (tmp_dsh_dir / "sessions").mkdir(parents=True, exist_ok=True)
-        (tmp_dsh_dir / "spills").mkdir(parents=True, exist_ok=True)
-        dsh_overlay = build_dsh_patch_overlay(
-            model=resolved_model,
-            effort=resolved_effort,
-            dsh_auth=effective_dsh_auth,
-            ephemeral_root=tmp_dsh_dir,
-        )
-        tmp_patch_file = tmp_dsh_dir / "overlay.dsh-patch.json"
-        core.atomic_write_json(tmp_patch_file, dsh_overlay, reject_hardlink=True)
-        cmd = build_command(
-            canon,
-            "",
-            binary=exe,
-            model=resolved_model,
-            effort=resolved_effort,
-            headed=False,
-            skills=eff_skills,
-            readonly=eff_readonly,
-            cwd=str(work_dir),
-            timeout=timeout,
-            dsh_auth=effective_dsh_auth,
-            dsh_patch_path=str(tmp_patch_file),
-            dsh_ephemeral_root=str(tmp_dsh_dir),
-        )
-
     rid = uuid.uuid4().hex[:8]
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
     rdir = _receipt_dir(work_dir)
@@ -564,7 +572,38 @@ def run_peer(
     err_thread: threading.Thread | None = None
     out_thread: threading.Thread | None = None
     in_thread: threading.Thread | None = None
+    cleanup_status = "not_required"
+    failure = ""
     try:
+        core.write_new_bytes(stream_path, b"")
+        if canon == "dsh":
+            tmp_dsh_dir = Path(tempfile.mkdtemp(prefix="dsh-peer-ephemeral-"))
+            (tmp_dsh_dir / "sessions").mkdir(parents=True, exist_ok=True)
+            (tmp_dsh_dir / "spills").mkdir(parents=True, exist_ok=True)
+            dsh_overlay = build_dsh_patch_overlay(
+                model=resolved_model,
+                effort=resolved_effort,
+                dsh_auth=effective_dsh_auth,
+                ephemeral_root=tmp_dsh_dir,
+            )
+            tmp_patch_file = tmp_dsh_dir / "overlay.dsh-patch.json"
+            core.atomic_write_json(tmp_patch_file, dsh_overlay, reject_hardlink=True)
+            cmd = build_command(
+                canon,
+                "",
+                binary=exe,
+                model=resolved_model,
+                effort=resolved_effort,
+                headed=False,
+                skills=eff_skills,
+                readonly=eff_readonly,
+                cwd=str(work_dir),
+                timeout=timeout,
+                dsh_auth=effective_dsh_auth,
+                dsh_patch_path=str(tmp_patch_file),
+                dsh_ephemeral_root=str(tmp_dsh_dir),
+            )
+
         proc = subprocess.Popen(
             cmd,
             cwd=work_dir,
@@ -653,6 +692,11 @@ def run_peer(
                     proc_code = 124
             else:
                 proc_code = proc.returncode if proc.returncode is not None else 1
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if proc is not None:
+            _kill_and_reap(proc)
+        failure = "launch_failed" if proc is None else "stream_failed"
+        proc_code = 1
     except KeyboardInterrupt:
         if proc is not None:
             _kill_and_reap(proc)
@@ -670,10 +714,16 @@ def run_peer(
         if err_thread is not None:
             err_thread.join(timeout=1.0)
         if tmp_dsh_dir is not None:
-            shutil.rmtree(tmp_dsh_dir, ignore_errors=True)
+            try:
+                shutil.rmtree(tmp_dsh_dir)
+                cleanup_status = "removed"
+            except OSError:
+                cleanup_status = "failed"
+        if canon == "agy" and proc is not None:
+            cleanup_status = "missing_conversation_id"
         if canon == "agy" and eff_headless and agy_conv_id:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
+            try:
+                cleanup = subprocess.run(
                     [exe, "conversations", "clean", "--yes", agy_conv_id],
                     cwd=work_dir,
                     env=env,
@@ -683,12 +733,25 @@ def run_peer(
                     timeout=10.0,
                     check=False,
                 )
+                cleanup_status = "removed" if cleanup.returncode == 0 else "failed"
+            except (OSError, subprocess.SubprocessError):
+                cleanup_status = "failed"
 
     duration = round(time.monotonic() - start_t, 2)
     parsed = _extract_stream_info(canon, raw_lines, stderr_lines=stderr_lines)
     final_text = parsed["final_text"]
-    error_code = "timeout" if timed_out else parsed["error_code"]
-    exit_code = 124 if timed_out else (2 if error_code in ("quota_exhausted", "insufficient_balance", "missing_credential") else proc_code)
+    error_code = "timeout" if timed_out else (failure or parsed["error_code"])
+    if not error_code:
+        if proc_code:
+            error_code = "process_failed"
+        elif not final_text:
+            error_code = "no_output"
+        elif cleanup_status in ("failed", "missing_conversation_id"):
+            error_code = "cleanup_incomplete"
+    if error_code in ("quota_exhausted", "insufficient_balance", "missing_credential"):
+        exit_code = 2
+    else:
+        exit_code = proc_code or int(bool(error_code))
 
     core.atomic_write_text(answer_path, (final_text or "（目标端未返回可见正文）") + "\n", reject_hardlink=True)
     receipt: dict[str, Any] = {
@@ -702,6 +765,9 @@ def run_peer(
         "effort": resolved_effort or None,
         "duration_sec": duration,
         "exit_code": exit_code,
+        "process_exit_code": proc.returncode if proc is not None else None,
+        "cleanup_status": cleanup_status,
+        "stderr_line_count": len(stderr_lines),
         "error_code": error_code or None,
         "summary": (final_text[:300] + ("..." if len(final_text) > 300 else "")) if final_text else (error_code or "no_output"),
         "answer_file": str(answer_path),

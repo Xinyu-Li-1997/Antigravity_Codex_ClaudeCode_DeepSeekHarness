@@ -197,6 +197,13 @@ def _record_user_text(row: dict[str, Any]) -> str:
     return ""
 
 
+def _same_session(row: dict[str, Any], session_id: str) -> bool:
+    if not session_id:
+        return True
+    return all(not isinstance(v, str) or not v.strip() or v.strip() == session_id
+               for v in (row.get(k) for k in ("sessionId", "session_id", "conversationId", "thread_id")))
+
+
 def extract_user_words_from_jsonl(path: Path, session_id: str = "") -> list[dict[str, str]]:
     """按严格 LF 分帧扫描 JSONL 转录，提取去重后的用户发言列表。"""
     if not path or not path.is_file() or not core.is_safe_local_path(path):
@@ -214,10 +221,8 @@ def extract_user_words_from_jsonl(path: Path, session_id: str = "") -> list[dict
                     continue
                 if not isinstance(row, dict):
                     continue
-                if session_id:
-                    declared = row.get("sessionId") or row.get("session_id") or row.get("conversationId")
-                    if isinstance(declared, str) and declared.strip() and declared.strip() != session_id:
-                        continue
+                if not _same_session(row, session_id):
+                    continue
                 text = _record_user_text(row)
                 if text and text != last_text:
                     records.append({"content": text, "timestamp": str(row.get("timestamp") or "")})
@@ -522,6 +527,14 @@ def _row_has_plan_marker(row: dict[str, Any]) -> bool:
     return "<plan>" in low or bool(re.search(r"(?:^|[\s>])/plan(?:\s|$|<)", low))
 
 
+def _boundary_digest(fp: Any, end: int) -> str:
+    """只抽取已读区间的首尾各 512 字节，识别截断后重新增长的转录。"""
+    fp.seek(0)
+    first = fp.read(min(512, end))
+    fp.seek(max(len(first), end - 512))
+    return hashlib.sha256(first + fp.read(end - fp.tell())).hexdigest()
+
+
 def inspect_turn_activity(
     path: Path,
     session_id: str = "",
@@ -542,13 +555,14 @@ def inspect_turn_activity(
         "turn_is_readonly_plan": False,
         "file_size": 0,
         "scan_offset": 0,
-        "last_user_text": "",
+        "last_user_digest": "",
     }
     if not path or not path.is_file() or not core.is_safe_local_path(path):
         return empty
 
     try:
-        file_size = path.stat().st_size
+        stat = path.stat()
+        file_size = stat.st_size
     except OSError:
         return empty
 
@@ -562,12 +576,28 @@ def inspect_turn_activity(
     checklist_completed_seq = -1
     plan_mode_requested = False
     turn_has_write_or_exit = False
-    last_user_text = ""
+    last_user_digest = ""
+    file_id = hashlib.sha256(os.fsencode(os.path.normcase(str(path.absolute()))) +
+                             f":{stat.st_dev}:{stat.st_ino}:{session_id}".encode()).hexdigest()
+    identity = {"file_id": file_id, "mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns}
+    reset = False
     start_offset = 0
 
     if isinstance(prev_cursor, dict):
         prev_off = prev_cursor.get("scan_offset")
-        if isinstance(prev_off, int) and 0 < prev_off <= file_size:
+        valid = (type(prev_off) is int and 0 < prev_off <= file_size
+                 and prev_cursor.get("file_id") == file_id)
+        if valid and prev_off == file_size:
+            valid = (prev_cursor.get("mtime_ns") == stat.st_mtime_ns
+                     and prev_cursor.get("ctime_ns") == stat.st_ctime_ns)
+        elif valid:
+            try:
+                with path.open("rb") as probe:
+                    valid = _boundary_digest(probe, prev_off) == prev_cursor.get("boundary_digest")
+            except OSError:
+                return empty
+        reset = bool(prev_off and not valid)
+        if valid:
             start_offset = prev_off
             user_turn_count = int(prev_cursor.get("user_turn_count", 0))
             substantive_user_turns = int(prev_cursor.get("substantive_user_turns", 0))
@@ -579,7 +609,7 @@ def inspect_turn_activity(
             checklist_completed_seq = int(prev_cursor.get("checklist_completed_seq", -1))
             plan_mode_requested = bool(prev_cursor.get("plan_mode_requested", False))
             turn_has_write_or_exit = bool(prev_cursor.get("turn_has_write_or_exit", False))
-            last_user_text = str(prev_cursor.get("last_user_text") or "")
+            last_user_digest = str(prev_cursor.get("last_user_digest") or "")
             if start_offset == file_size:
                 return {
                     "user_turn_count": user_turn_count,
@@ -595,7 +625,10 @@ def inspect_turn_activity(
                     "turn_is_readonly_plan": bool(plan_mode_requested and not turn_has_write_or_exit),
                     "file_size": file_size,
                     "scan_offset": start_offset,
-                    "last_user_text": last_user_text,
+                    "last_user_digest": last_user_digest,
+                    "boundary_digest": prev_cursor.get("boundary_digest", ""),
+                    "cursor_reset": False,
+                    **identity,
                 }
 
     scan_offset = start_offset
@@ -613,10 +646,8 @@ def inspect_turn_activity(
                     continue
                 if not isinstance(row, dict):
                     continue
-                if session_id:
-                    declared = row.get("sessionId") or row.get("session_id") or row.get("conversationId")
-                    if isinstance(declared, str) and declared.strip() and declared.strip() != session_id:
-                        continue
+                if not _same_session(row, session_id):
+                    continue
                 kind_u = str(row.get("type") or "").upper()
                 if kind_u == "CHECKPOINT":
                     try:
@@ -628,11 +659,12 @@ def inspect_turn_activity(
                     continue
                 utext = _record_user_text(row)
                 if utext:
-                    if utext != last_user_text:
+                    digest = hashlib.sha256(utext.encode("utf-8", errors="replace")).hexdigest()
+                    if digest != last_user_digest:
                         user_turn_count += 1
                         if not is_low_signal_ping(utext):
                             substantive_user_turns += 1
-                        last_user_text = utext
+                        last_user_digest = digest
                     perm_u = str(row.get("permissionMode") or "").strip().casefold()
                     if _row_has_plan_marker(row):
                         plan_mode_requested = True
@@ -682,6 +714,7 @@ def inspect_turn_activity(
                     elif all(s in ("done", "skipped", "failed") for s in statuses):
                         checklist_in_progress = False
                         checklist_completed_seq = line_end
+            boundary = _boundary_digest(fp, scan_offset)
     except OSError:
         return empty
     return {
@@ -698,7 +731,10 @@ def inspect_turn_activity(
         "turn_is_readonly_plan": bool(plan_mode_requested and not turn_has_write_or_exit),
         "file_size": file_size,
         "scan_offset": scan_offset,
-        "last_user_text": last_user_text,
+        "last_user_digest": last_user_digest,
+        "boundary_digest": boundary,
+        "cursor_reset": reset,
+        **identity,
     }
 
 

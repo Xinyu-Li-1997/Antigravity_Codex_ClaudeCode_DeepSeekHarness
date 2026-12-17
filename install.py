@@ -129,8 +129,21 @@ def _run_wsl_cascade(extra_args: list[str], *, timeout: int = 90) -> dict[str, A
     return {"ok": bool(parsed.get("ok", True)), "returncode": proc.returncode, "result": parsed}
 
 
-def main(argv: list[str] | None = None) -> int:
+def _wsl_options(args: argparse.Namespace) -> list[str]:
+    flags = ["--app", args.app, "--local-only"]
+    if args.runtime_only:
+        flags.append("--runtime-only")
+    if args.no_zotero:
+        flags.append("--no-zotero")
+    return flags
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if (args.check or args.panorama_output) and not args.export_panorama:
+        raise ValueError("--check 和 --panorama-output 须与 --export-panorama 一同使用")
+    if args.offline and not args.full_scan:
+        raise ValueError("--offline 须与 --full-scan 一同使用")
     targets = deploy.ClientTargets.resolve(
         target_dir=args.target_dir,
         codex_home=args.codex_home,
@@ -145,9 +158,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.audit_upgrade:
-        report = deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, python_exe=sys.executable)
+        report = deploy.audit_upgrade(REPO_ROOT, targets, clients=clients, python_exe=sys.executable,
+                                      runtime_only=args.runtime_only, no_zotero=args.no_zotero)
         if _should_cascade_wsl(args, sandbox=sandbox):
-            wsl_res = _run_wsl_cascade(["--audit-upgrade", "--app", args.app, "--local-only"], timeout=45)
+            wsl_res = _run_wsl_cascade(["--audit-upgrade", *_wsl_options(args)], timeout=45)
             report["wsl"] = wsl_res
             wsl_aligned = bool(
                 wsl_res.get("ok")
@@ -231,69 +245,74 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.full_scan:
         report = evolve.full_scan(
-            REPO_ROOT,
-            targets,
-            python_exe=sys.executable,
-            offline=args.offline,
-            local_only=args.local_only,
+            REPO_ROOT, targets, python_exe=sys.executable, offline=args.offline,
+            local_only=args.local_only or sandbox, app=args.app,
+            runtime_only=args.runtime_only, no_zotero=args.no_zotero,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    if args.uninstall:
-        if not args.dry_run and not args.yes and sys.stdin.isatty():
-            ans = input(f"确认卸载受管配置 ({', '.join(clients)})？[y/N] ").strip().lower()
-            if ans not in ("y", "yes"):
-                print("已取消。")
-                return 0
-        res = deploy.uninstall_clients(REPO_ROOT, targets, clients=clients, dry_run=args.dry_run)
-        if _should_cascade_wsl(args, sandbox=sandbox):
-            wsl_flags = ["--uninstall", "--app", args.app, "--local-only", "--yes"]
-            if args.dry_run:
-                wsl_flags.append("--dry-run")
-            wsl_res = _run_wsl_cascade(wsl_flags, timeout=90)
-            res["wsl_sync"] = wsl_res
-            if not wsl_res.get("ok"):
-                res["ok"] = False
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0 if res.get("ok") else 1
+    if sandbox:
+        overrides = dict(antigravity=args.target_dir, codex=args.codex_home,
+                         claude=args.claude_home, dsh=args.dsh_home)
+        if not all(overrides[c] for c in clients):
+            raise ValueError("自定义安装目录时，须为每个选定客户端指定目录或通过 --app 缩小范围")
+    if not args.dry_run and not args.yes and not sys.stdin.isatty():
+        raise ValueError("非交互安装或卸载须明确指定 --yes，可先运行 --dry-run")
+    if not args.uninstall and not args.dry_run and not args.skip_test and not _run_offline_tests():
+        sys.stderr.write("[!] 安装前离线单测未通过，已中止写入。\n")
+        return 1
 
-    if not args.dry_run and not args.skip_test:
-        if not _run_offline_tests():
-            sys.stderr.write("[!] 安装前离线单测未通过，已中止写入。\n")
+    cascade = _should_cascade_wsl(args, sandbox=sandbox)
+    flags = _wsl_options(args)
+    flags += ["--uninstall"] if args.uninstall else ["--skip-test"]
+    flags.append("--yes")
+    if cascade and not args.dry_run:
+        preview = _run_wsl_cascade([*flags, "--dry-run"])
+        if not preview.get("ok"):
+            print(json.dumps({"ok": False, "wsl_preflight": preview}, ensure_ascii=False))
             return 1
 
-    plan = deploy.build_install_plan(
-        REPO_ROOT,
-        targets,
-        clients=clients,
-        python_exe=sys.executable,
-        runtime_only=args.runtime_only,
-        no_zotero=args.no_zotero,
+    plan = None if args.uninstall else deploy.build_install_plan(
+        REPO_ROOT, targets, clients=clients, python_exe=sys.executable,
+        runtime_only=args.runtime_only, no_zotero=args.no_zotero,
     )
-
-    if not args.dry_run and not args.yes and sys.stdin.isatty():
-        print(f"目标客户端: {', '.join(clients)} | 待写 {len(plan.writes)} 项 | 迁移 {len(plan.migrations)} 项 | 退役 {len(plan.retire_files) + len(plan.retire_dirs)} 项")
-        ans = input("确认写入宿主机配置？[y/N] ").strip().lower()
+    if not args.dry_run and not args.yes:
+        action = "卸载" if args.uninstall else "安装或升级"
+        side = "当前系统和 WSL" if cascade else "当前系统"
+        ans = input(f"确认在{side}{action}受管配置 ({', '.join(clients)})？[y/N] ").strip().lower()
         if ans not in ("y", "yes"):
             print("已取消。")
             return 0
 
-    res = deploy.apply_plan(plan, dry_run=args.dry_run, sandbox=sandbox)
-    if _should_cascade_wsl(args, sandbox=sandbox):
-        wsl_flags = ["--app", args.app, "--local-only", "--skip-test", "--yes"]
-        if args.dry_run:
-            wsl_flags.append("--dry-run")
-        if args.runtime_only:
-            wsl_flags.append("--runtime-only")
-        if args.no_zotero:
-            wsl_flags.append("--no-zotero")
-        wsl_res = _run_wsl_cascade(wsl_flags, timeout=90)
+    undo = deploy.ChangeSet()
+    if plan is None:
+        res = deploy.uninstall_clients(REPO_ROOT, targets, clients=clients, dry_run=args.dry_run,
+                                       runtime_only=args.runtime_only, sandbox=sandbox, undo=undo)
+    else:
+        res = deploy.apply_plan(plan, dry_run=args.dry_run, sandbox=sandbox, undo=undo)
+    if cascade:
+        wsl_res = _run_wsl_cascade([*flags, *(["--dry-run"] if args.dry_run else [])])
         res["wsl_sync"] = wsl_res
         if not wsl_res.get("ok"):
             res["ok"] = False
+            if not args.dry_run:
+                try:
+                    undo.rollback()
+                    res["local_rolled_back"] = True
+                except RuntimeError as exc:
+                    res["local_rolled_back"] = False
+                    res["rollback_error"] = str(exc)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
 
 
 if __name__ == "__main__":

@@ -502,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     p_slice.add_argument("--lexicon-dir", default=str(root / "lexicon"))
     p_slice.add_argument("--cases", default="", help="可选指定 cases.jsonl 路径；留空时核验并检索同级 cases/cases.jsonl")
     p_slice.add_argument("--lean-dir", default="", help="可选指定 Lean 目录用于联检案例定理引用")
-    p_slice.add_argument("--query", default="", help="检索文本；按 --kind/--pack/--axis 筛选时可留空或传 *")
+    p_slice.add_argument("--query", default="", help="检索文本或完整案例编号，使用分类条件时可留空或传 *")
     p_slice.add_argument("--kind", default="", help="按逻辑形态筛选（positive/counterexample/fallacy/paradox/carrier_erratum）")
     p_slice.add_argument("--pack", default="", help="按机制分册筛选（8 个受控 mechanism_pack 之一）")
     p_slice.add_argument("--axis", default="", help="按佯谬消解轴筛选（9 个受控 resolution_axis 之一）")
@@ -539,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ir.add_argument("--run-lean", action="store_true", help="启用固定版本 Lean 4.36.0 与 KernelAudit.lean 核验对象级证明绑定")
     p_ir.add_argument("--lean-cmd", default="", help="可选显式指定 lean 4.36.0 可执行文件路径")
     p_ir.add_argument("--output-md", default="", help="可选将清算报告原子写入指定 Markdown 文件（禁止覆盖输入 IR）")
-    p_ir.add_argument("--self-test", action="store_true", help="运行 5 组内置确定性相继式演算与保真包自测")
+    p_ir.add_argument("--self-test", action="store_true", help="运行内置相继式规则、有限模型和核对包自测")
 
     p_pkt = sub.add_parser("export-packet", help="导出剥离内核判定与反例结果的净室翻译保真核对包")
     p_pkt.add_argument("--ir", required=True, help="待审 typed_sequent_dag_ir_v1 JSON 文件路径")

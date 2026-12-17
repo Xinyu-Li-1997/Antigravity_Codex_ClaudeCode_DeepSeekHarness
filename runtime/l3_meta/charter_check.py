@@ -344,6 +344,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         "skills/cae-axioms/SKILL.md",
                         "skills/cae-axioms/scripts/core.py",
                         "skills/cae-axioms/scripts/lexicon_engine.py",
+                        "skills/cae-axioms/scripts/sequent_engine.py",
                         "skills/cae-axioms/scripts/panorama.py",
                         "skills/cae-axioms/scripts/cae_axioms.py",
                         "skills/cae-axioms/cases/cases.jsonl",
@@ -911,10 +912,20 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
             issues.append(f"cae_axioms.py {' '.join(args)} 异常: {perr}")
         elif proc.returncode != 0:
             issues.append(f"cae_axioms.py {' '.join(args)} 失败 (rc={proc.returncode}): {(proc.stdout + proc.stderr).strip()[:200]}")
+        elif args == ["verify-column"]:
+            try:
+                column = json.loads(proc.stdout)
+                if (not isinstance(column, dict) or column.get("ok") is not True
+                        or column.get("case_row_count") != baseline_case_count or column.get("errors")):
+                    issues.append("专题案例表未完整覆盖公共案例库")
+            except ValueError as exc:
+                issues.append(f"verify-column 输出非合法 JSON: {exc}")
         elif args == ["check-ir", "--self-test"]:
             try:
                 ir_self = json.loads(proc.stdout)
-                if not isinstance(ir_self, dict) or ir_self.get("ok") is not True or ir_self.get("cases_passed", 0) < 5:
+                if (not isinstance(ir_self, dict) or ir_self.get("ok") is not True
+                        or type(ir_self.get("cases_passed")) is not int or ir_self["cases_passed"] < 7
+                        or ir_self["cases_passed"] != ir_self.get("cases_total")):
                     issues.append(f"cae_axioms.py check-ir --self-test 结果异常: {str(ir_self)[:200]}")
             except ValueError as exc:
                 issues.append(f"cae_axioms.py check-ir --self-test 输出非合法 JSON: {exc}")

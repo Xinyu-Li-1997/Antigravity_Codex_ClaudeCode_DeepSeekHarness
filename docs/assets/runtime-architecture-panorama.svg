@@ -53,7 +53,7 @@
 <rect width="1200" height="604" rx="12" fill="var(--bg)"/>
 
 <rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="52" class="title">单仓双域架构与四端分发拓扑（Python 3.14+ 标准库 · V6.3.0）</text>
+<text x="42" y="52" class="title">单仓双域架构与四端分发拓扑（Python 3.14+ 标准库 · V6.3.1）</text>
 <rect x="744" y="30" width="416" height="32" rx="8" fill="var(--blue-bg)"/>
 <text x="952" y="51" text-anchor="middle" class="kpi">24 Python 模块 · 4 受管技能 · 8 项总控规范</text>
 
@@ -97,7 +97,7 @@
 <text x="333" y="282" class="h2">独立 runtime/history</text>
 <text x="333" y="316" class="body">模块数: 5 ｜ 技能: cae-history</text>
 <text x="333" y="341" class="body">cae_history · history_core</text>
-<text x="333" y="366" class="body">history_store · schedule</text>
+<text x="333" y="366" class="body">history_store · history_schedule</text>
 <text x="333" y="391" class="body">子命令: 11 项（含只读 since）</text>
 <text x="333" y="416" class="body">内置 zstd · 本机 SQLite FTS5</text>
 
@@ -115,9 +115,9 @@
 <text x="919" y="282" class="h2">科研 runtime/axioms</text>
 <text x="919" y="316" class="body">模块数: 4 ｜ 技能: cae-axioms</text>
 <text x="919" y="341" class="body">cae_axioms · lexicon_engine</text>
-<text x="919" y="366" class="body">panorama</text>
+<text x="919" y="366" class="body">sequent_engine · panorama</text>
 <text x="919" y="391" class="body">子命令: 12 项 ｜ Lean 4.36.0</text>
-<text x="919" y="416" class="body">与 L1/L2/history 零交叉导入</text>
+<text x="919" y="416" class="body">仅依赖 L0 和标准库</text>
 
 <line x1="160" y1="438" x2="160" y2="478" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
 <line x1="453" y1="438" x2="453" y2="478" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
@@ -129,5 +129,5 @@
 <text x="42" y="534" class="body12">公开原语 (14 项): ensure_utf8_stdio · sanitize_surrogates · is_reparse_or_link · is_safe_local_path · read_bounded_bytes · atomic_write_bytes</text>
 
 <rect x="24" y="564" width="1152" height="26" rx="6" fill="var(--sub)"/>
-<text x="600" y="581" text-anchor="middle" class="mono">单源机械同步: install.py --export-panorama [--check] ｜ 离线交互全貌: docs/assets/runtime-architecture-panorama.html</text>
+<text x="600" y="581" text-anchor="middle" class="mono">导出核对 · install.py --export-panorama --check 离线查询 · docs/assets/runtime-architecture-panorama.html</text>
 </svg>

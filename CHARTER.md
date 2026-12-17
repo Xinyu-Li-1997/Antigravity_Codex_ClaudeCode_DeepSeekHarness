@@ -22,19 +22,19 @@
 ## 三、版本与适配核查、CC Switch 诊断及模型建议（规范 3）
 
 1. `runtime/l3_meta/evolve.py`（入口 `install.py --full-scan`）稳定输出原始探测汇总（`summary`、`environments`、`releases`）及六项核心只读核查板块：
-   - `version_comparisons`：基于固定官方 HTTPS 公开源与双侧探测结果（含本机四客户端 CLI、桌面端、编辑器扩展与可达 WSL 对侧）比较四客户端与 CC Switch 版本（支持 `--offline` 与 `--local-only`）；
+   - `version_comparisons` 按客户端和平台区分命令行、桌面端与编辑器扩展，使用对应的公开版本来源。多个命令行副本分别保留探测结果，未获得扩展市场版本时不得以命令行版本替代。支持 `--offline` 与 `--local-only`。
    - `cc_switch_audit`：纯只读临时 SQLite 副本诊断 `cc-switch.db` 架构版本、多端卡片、已启用提示词覆盖风险、旧技能残留及 Claude 与 Codex 卡片模型不一致告警，绝不改写数据库或输出密钥；
    - `agent_config_audit`：纯只读核查四客户端模型、推理挡位、自动压缩窗口余量、单次输出上限、槽位完整度及双侧 Claude、Codex 配置一致性；
    - `adaptation_audit`：探测已装客户端 `--help` 输出，检查本仓所依赖核心参数的兼容性断层（`breaking_flag_changes`）及上游新特性信号（`new_capability_signals`）；
    - `llm_recommendations`：对照本机目录、CC Switch 卡片与官方模型文档（遵循 `excluded_vendors` 与退役模式过滤），生成待用户审定的模型更新建议（`requires_user_approval: true`，严禁未经批准自动改写 `fleet_profile.json`）；
-   - `upgrade_audit`：零写入核对四客户端受管目录的文件差异、缺失项与待清理遗留项。
+   - `upgrade_audit` 按指定客户端和安装模式只读核对内容差异、缺失文件及待清理的旧版文件。
 
 ## 四、受控术语公理核验、双层活档案边界与 Lean 4.36.0 单源同步（规范 4）
 
 1. `template/skills/cae-axioms/lexicon/` 维护五级语法词类表 `grammar_core.json` 与核心种子概念 `concepts.jsonl`（每条现役概念附带声明式 `lean_sig`，结构内容摘要 `cid = h_<12hex>` 不纳入自然语言词面字符串）。
 2. `L0` 形式逻辑层零具体算术载体污染（禁止 `int`、`nat` 或 `bool` 绑定及缺失绑定，且 `GeneratedLexicon.lean` 中零 `L0` 概念含 `Int`、`Nat` 或缺失导出）；`L0` 与 `L1` 严禁混入物理或经验建模假设 `H`，`L1` 通用概念建立在多态有序值域而非硬编码 `Int` 之上，`L1.Int` 置于 `L1` 末尾且不作为任何上位或同层概念的依赖项；`L2H` 与 `L2E` 互不引用；上游公共词表、案例库与专栏严禁混入具体课题路径、提交哈希与批次号；所有非原始有效概念的中文定义句须 100% 通过无剩余封闭切分且全部声明参数与约束变元真实受绑；多义词须具备非空消歧说明。
 3. `lean/GeneratedLexicon.lean` 必须由 `concepts.jsonl` 声明式 `lean_sig` 单源确定性导出，与 `CoreSignatures.lean`、`CaseWitnesses.lean`（及按需指定的外部 `--target` 课题模块）一并经固定版本 **Lean 4.36.0**（精确版本匹配，宿主缺少 Lean 或任一内置模块未通过重放时规范 4 必须判定不通过）与 `KernelAudit.lean` 执行真实内核重放，确保零自定义全局公理、零隐式或类型类参数、结构体零孤立死字段、公开定理零冗余未使用前提、全部假设结构体具备公开零前提 `Nonempty` 实例，并按十四级防早绑开放端口演绎子层（`L0.1–L0.3`、`L1.1–L1.4`、`L2H.1–L2H.3`、`L2E.1–L2E.4`）核验词表声明依赖及 `CoreSignatures.lean` 内部依赖与内核 `decl_used_constants` 单向一致；交互式离线全貌页 `docs/assets/axiom-machine-panorama.html` 与配套极简结构图 `docs/assets/axiom-machine-panorama.svg` 必须由 `cae_axioms.py export-panorama` 同源确定性导出（零外部网络资源引用），并由 `export-panorama --check` 纳入规范 4 同步核查。
-4. `template/skills/cae-axioms/cases/packs/` 按 `L0`、`L1`、`L2H`、`L2E` 维护八大机制分册（Schema v2 五元分类：`positive`、`counterexample`、`fallacy`、`paradox`、`carrier_erratum`），由 `cae_axioms.py export-cases` 单源编译为紧凑分发文件 `cases/cases.jsonl`（公共基线不少于 24 条，联合核验同目录可选本地扩展 `cases.local.jsonl`），单向绑定词表 `cid` 与内置三模块经内核重放确认的公开定理名，满足层级单向偏序与依赖无环性；配套匿名化专题专栏 `docs/axiom-column/` 须通过 `cae_axioms.py verify-column` 外键、书面语与脱敏校验；升级与卸载时按已知旧清单退役并保护用户自建的 `*.local.*` 案例文件。
+4. `template/skills/cae-axioms/cases/packs/` 按 `L0`、`L1`、`L2H`、`L2E` 维护八大机制分册（Schema v2 五元分类：`positive`、`counterexample`、`fallacy`、`paradox`、`carrier_erratum`），由 `cae_axioms.py export-cases` 单源编译为紧凑分发文件 `cases/cases.jsonl`（公共基线不少于 24 条，联合核验同目录可选本地扩展 `cases.local.jsonl`），单向绑定词表 `cid` 与内置三模块经内核重放确认的公开定理名，满足层级单向偏序与依赖无环性；配套匿名化专题专栏 `docs/axiom-column/` 须通过 `cae_axioms.py verify-column` 的外键、分类、书面语与脱敏检查。每个公共案例在专题表中各出现一次，类别、专属字段、分册与所引定理须与案例库相符。升级与卸载按清单保护个人扩展。
 5. 带类型相继式推导图与声明式有限反模型核验：`runtime/axioms/sequent_engine.py` 以纯函数方式提供端口 α-全等拼装、定义域限定前提校验、保守定义无环性与存在唯一性检查、词表概念引用与跨层越界校验（`concept_cids`）、前提赤字清算（$\Delta_{\mathrm{deficit}} = \Gamma_{\mathrm{actual}} \setminus \Gamma_{\mathrm{claimed}}$）、降格相继式生成、声明式有限模型求值（严格限定于 `declared_finite_model` 作用域）及对象级 Lean 4.36.0 `KernelAudit.lean` 绑定与层级常量越界审计（支持 `builtin_lean_theorem` 内置定理直绑与 `lean_file` 外部定理文件），并由 `cae_axioms.py` 暴露 `check-ir`（含 `--self-test`）与 `export-packet` 子命令；不引入任何 S0–S4 票据审批状态机，且由 `install.py --verify-charter` 强制运行 `check-ir --self-test` 校验。
 6. 双层活档案按需重整命令隔离：`runtime/axioms/cae_axioms.py audit-anchors --help` 必须暴露 `--file` 与 `--repo-root` 核验参数，`runtime/history/cae_history.py since --help` 必须暴露 `--after`、`--until`、`--cwd` 与 `--with-user-turns`（严格只读、拒绝 WAL 未恢复索引、以 `mode=ro&immutable=1` 打开独立快照、不建写锁、不触发同步或索引重建），二者维持零交叉导入。
 

@@ -863,18 +863,18 @@ def render_runtime_panorama_html(repo: Path) -> str:
     <div class="head-top">
       <div>
         <div class="pills">
-          <span class="pill pill-primary">V{html.escape(s["version"])} · 单源 AST 与配置内省</span>
+          <span class="pill pill-primary">V{html.escape(s["version"])} · 源码与配置索引</span>
           <span class="pill pill-ok">Python {html.escape(s["python_baseline"])} 纯标准库</span>
           <span class="pill pill-accent">科研域配套 Lean {html.escape(s["lean_version"])}</span>
-          <span class="pill">零外部网络资源引用</span>
+          <span class="pill">可离线使用</span>
         </div>
-        <h1>单仓双域运行架构、四端分发与总控规范全貌</h1>
+        <h1>运行架构与客户端配置</h1>
         <p class="muted">
-          本页面由 <code>install.py --export-panorama</code> 直接从全仓 Python 抽象语法树、模块头文档注释、内存四端部署计划、代理规格表、模型基线与 <code>CHARTER.md</code> 单源确定性导出，纳入 <code>--verify-charter</code> 与持续集成同步校验。
+          查阅模块职责、各客户端的分发文件和命令行选项。本页根据仓库源码和模拟安装计划生成，实际安装结果请用 <code>--audit-upgrade</code> 核对。
         </p>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <a class="theme-btn" href="axiom-machine-panorama.html">科研域：公理机器全貌 →</a>
+        <a class="theme-btn" href="axiom-machine-panorama.html">术语、定理与案例 →</a>
         <button type="button" class="theme-btn" id="themeToggle">切换浅色或深色主题</button>
       </div>
     </div>
@@ -1423,7 +1423,7 @@ def render_runtime_panorama_svg(repo: Path) -> str:
     col2_lines = [
         _t(f"模块数: {hist_cnt} ｜ 技能: cae-history", 273, 11.5),
         _t("cae_history · history_core", 273, 11.5),
-        _t("history_store · schedule", 273, 11.5),
+        _t("history_store · history_schedule", 273, 11.5),
         _t(f"子命令: {hist_sub_cnt} 项（含只读 since）", 273, 11.5),
         _t("内置 zstd · 本机 SQLite FTS5", 273, 11.5),
     ]
@@ -1437,15 +1437,15 @@ def render_runtime_panorama_svg(repo: Path) -> str:
     col4_lines = [
         _t(f"模块数: {ax_cnt} ｜ 技能: cae-axioms", 273, 11.5),
         _t("cae_axioms · lexicon_engine", 273, 11.5),
-        _t("panorama", 273, 11.5),
+        _t("sequent_engine · panorama", 273, 11.5),
         _t(f"子命令: {ax_sub_cnt} 项 ｜ Lean {s['lean_version']}", 273, 11.5),
-        _t("与 L1/L2/history 零交叉导入", 273, 11.5),
+        _t("仅依赖 L0 和标准库", 273, 11.5),
     ]
 
     l0_title = _t(f"L0 runtime/l0_core（{l0_cnt} 模块 · 仅依赖 Python {s['python_baseline']} 标准库，全仓统一基础原语）", 1120, 14)
     l0_sub = _t(f"公开原语 ({len(l0_fns)} 项): " + " · ".join(l0_fns[:6]), 1120, 12)
     footer_txt = _t(
-        "单源机械同步: install.py --export-panorama [--check] ｜ 离线交互全貌: docs/assets/runtime-architecture-panorama.html",
+        "导出核对 · install.py --export-panorama --check　　 离线查询 · docs/assets/runtime-architecture-panorama.html",
         1152,
         11.5,
     )

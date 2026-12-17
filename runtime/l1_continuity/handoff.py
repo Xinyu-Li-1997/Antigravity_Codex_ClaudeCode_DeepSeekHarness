@@ -206,9 +206,9 @@ def check_stop_incomplete_reply(
                 and act["substantive_user_turns"] >= 2
                 and not act.get("checklist_in_progress", False)
                 and not act.get("turn_is_readonly_plan", False)
-                and int(st.get("last_injected_user_turn", 0)) != act["user_turn_count"]
+                and (act.get("cursor_reset") or int(st.get("last_injected_user_turn", 0)) != act["user_turn_count"])
             ):
-                phase_sig = f"phase_u{act['user_turn_count']}"
+                phase_sig = f"phase_u{act['user_turn_count']}:{act.get('file_id')}:{act.get('last_user_digest')}"
                 if _claim_single_stop_nudge(state_dir, client, sid, phase_sig, "phase_reconcile"):
                     cwd = Path(str(payload.get("cwd") or payload.get("workspace") or ".")).expanduser()
                     ledger = recovery.build_phase_reconcile_context(
@@ -220,6 +220,11 @@ def check_stop_incomplete_reply(
                     )
                     if ledger:
                         if sid:
+                            if act.get("cursor_reset"):
+                                st["last_checkpoint_step"] = -1
+                                st["last_plan_review_step"] = -1
+                                st["last_checklist_completed_seq"] = -1
+                                st["last_injected_tool_steps"] = 0
                             st["last_injected_user_turn"] = act["user_turn_count"]
                             st["cursor"] = recovery._cursor_snapshot(act)
                             recovery.save_phase_anchor_state(state_dir, sid, st)

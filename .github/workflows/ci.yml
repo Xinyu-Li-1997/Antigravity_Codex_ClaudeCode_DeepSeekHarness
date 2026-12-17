@@ -87,6 +87,7 @@ jobs:
         shell: bash
         run: |
           bash -n install.sh
+          test -x ./install.sh
           bash ./install.sh --probe-apps | python3 -B -X utf8 -c 'import json, sys; p = json.load(sys.stdin); assert all(k in p for k in ("antigravity", "codex", "claude", "dsh", "cc_switch")), p'
 
       - name: Check PowerShell entrypoint on Windows
@@ -152,7 +153,7 @@ jobs:
               before_audit = snapshot()
               clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
               audit = subprocess.run(
-                  [sys.executable, "-X", "utf8", "install.py", "--audit-upgrade", *all_args],
+                  [sys.executable, "-X", "utf8", "install.py", "--audit-upgrade", "--no-zotero", *all_args],
                   cwd=repo, env=clean_env, check=True, capture_output=True, text=True, encoding="utf-8",
               )
               report = json.loads(audit.stdout)
@@ -161,6 +162,12 @@ jobs:
               assert report["summary"]["all_aligned"] is True, report
               for client in ("antigravity", "codex", "claude", "dsh"):
                   assert report[client]["drift_files"] == [], report[client]
+              repeat = subprocess.run(
+                  [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--skip-test", "--yes"],
+                  cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8",
+              )
+              assert json.loads(repeat.stdout)["written"] == 0, repeat.stdout
+              assert snapshot() == before_audit, "Repeated installation altered existing files"
 
               subprocess.run(
                   [*py, "install.py", "--uninstall", "--app", "all", "--yes", *all_args],
@@ -171,6 +178,17 @@ jobs:
               assert not (base / "all_claude" / "skills" / "cae-history").exists()
               assert not (base / "all_dsh" / "skills" / "cae-writing").exists()
               assert not (base / "all_dsh" / "skills" / "cae-axioms").exists()
+
+              for mode in ("--dry-run", "--skip-test", "--audit-upgrade"):
+                  cmd = [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--runtime-only", "--yes", mode]
+                  check = subprocess.run(cmd, cwd=repo, check=True, text=True, encoding="utf-8", capture_output=True)
+                  if mode == "--audit-upgrade":
+                      summary = json.loads(check.stdout)["summary"]
+                      assert summary["runtime_only"] and summary["all_aligned"], summary
+              for home in map(pathlib.Path, all_args[1::2]):
+                  assert (home / "skills/cae-interop/SKILL.md").is_file()
+                  assert not (home / "skills/cae-axioms").exists()
+                  assert not (home / "skills/cae-writing").exists()
 
           subprocess.run([*py, "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=repo, check=True)
           git_status = subprocess.run(["git", "--no-pager", "status", "--porcelain"], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8")

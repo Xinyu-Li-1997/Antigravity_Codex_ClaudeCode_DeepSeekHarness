@@ -98,7 +98,10 @@ def _candidate_binaries(canon: str) -> list[str]:
         if path.name.lower() != "antigravity":
             return False
         try:
-            head = path.read_bytes()[:1024]
+            if (path.resolve().parent / "resources/app.asar").is_file():
+                return True
+            with path.open("rb") as fp:
+                head = fp.read(1024)
             return head.startswith(b"#!") and (b"ELECTRON_RUN_AS_NODE" in head or b"fcitx5" in head)
         except OSError:
             return False
@@ -191,12 +194,14 @@ def resolve_client_binary(canon: str) -> dict[str, Any]:
     c = canonical_target(canon)
     candidates = _candidate_binaries(c)
     if not candidates:
-        return {"client": c, "installed": False, "path": None, "version": "", "candidates": []}
+        return {"client": c, "installed": False, "path": None, "version": "", "candidates": [], "installations": []}
     best_idx = 0
     best_ver = ""
     best_rank: tuple[tuple[int, ...], int, str, tuple[int, ...]] | None = None
+    installations = []
     for idx, cand in enumerate(candidates):
         ver = _probe_binary_version(cand)
+        installations.append({"path": cand, "version": ver})
         rank = _version_rank(ver)
         if rank is not None and (best_rank is None or rank > best_rank):
             best_idx = idx
@@ -210,6 +215,7 @@ def resolve_client_binary(canon: str) -> dict[str, Any]:
         "path": candidates[best_idx],
         "version": best_ver,
         "candidates": candidates,
+        "installations": installations,
     }
 
 
@@ -746,6 +752,7 @@ def discover_fleet(profile_path: Path | None = None) -> dict[str, Any]:
             "installed": bin_info["installed"],
             "cli_path": bin_info["path"],
             "cli_version": bin_info["version"],
+            "cli_installations": bin_info.get("installations", []),
             "cache_client_version": cache_ver,
             "auth_ready": auth_info["ready"],
             "auth_hint": auth_info["hint"],

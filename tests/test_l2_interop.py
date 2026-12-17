@@ -410,6 +410,8 @@ class TestL2Interop(unittest.TestCase):
                 self.assertTrue(codex_res["installed"])
                 self.assertEqual(codex_res["path"], str(codex_path))
                 self.assertEqual(codex_res["version"], "0.177.4")
+                found = {i["version"] for i in codex_res["installations"]}
+                self.assertTrue({"0.177.3", "0.177.4"} <= found)
 
                 ver_map[str(codex_pkg)] = "0.177.4"
                 codex_tie = catalog.resolve_client_binary("codex")
@@ -496,6 +498,68 @@ class TestL2Interop(unittest.TestCase):
             },
         })
         self.assertIn('<option value="persistent">persistent</option>', sample_html)
+
+    def test_empty_output_protocol_failure_and_diagnostics(self) -> None:
+        events = [
+            ("codex", {"type": "item.completed", "item": {
+                "type": "agent_message", "text": "still reading", "phase": "commentary"}}, "no_output"),
+            ("codex", {"type": "turn.failed", "error": {"message": "closed"}}, "peer_error"),
+            ("codex", {"type": "item.completed", "item": {"type": "error", "message": "server failed"}}, "peer_error"),
+            ("claude", {"type": "result", "subtype": "error_max_turns", "is_error": True,
+                        "result": "maximum reached"}, "peer_error"),
+            ("dsh", {"type": "final", "text": "diagnostic", "reason": {"kind": "failed"}}, "peer_error"),
+            ("agy", {"event": "result", "result": {"status": "ERROR", "response": "diagnostic"}}, "peer_error"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            clean = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+            for idx, (target, event, expected) in enumerate(events):
+                with self.subTest(target=target, idx=idx), mock.patch.dict(os.environ, clean, clear=True):
+                    program = self._make_mock_cli(root, f"mock_empty_{idx}", (
+                        "import sys, json\n"
+                        "sys.stdin.read()\n"
+                        "print('startup diagnostic')\n"
+                        f"print({json.dumps(event)!r})\n"
+                        "print('diagnostic', file=sys.stderr)\n"
+                    ))
+                    rc, result = peer_agent.run_peer(target=target, cwd=root, prompt="复核",
+                                                      model="test", preset="review", binary_override=program)
+                    self.assertNotEqual(rc, 0)
+                    saved = json.loads(Path(result["receipt_file"]).read_bytes())
+                    self.assertEqual(saved["error_code"], expected)
+                    self.assertEqual(saved["exit_code"], rc)
+                    self.assertEqual(saved["process_exit_code"], 0)
+                    self.assertGreaterEqual(saved["stderr_line_count"], 1)
+                    self.assertFalse(result["final_text"])
+                    self.assertTrue(Path(saved["stream_log"]).is_file())
+                    self.assertIn("未返回可见正文", Path(saved["answer_file"]).read_text(encoding="utf-8"))
+                    if target == "dsh":
+                        self.assertEqual(saved["cleanup_status"], "removed")
+
+        def answer(text):
+            return json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+
+        parsed = peer_agent._extract_stream_info("codex", [answer("正文")], stderr_lines=[answer("诊断")])
+        self.assertEqual(parsed["final_text"], "正文")
+
+        # Codex 0.178 启动时会以 item.completed/error 输出配置告警，不得误判为失败
+        benign = [
+            json.dumps({"type": "item.completed", "item": {
+                "type": "error", "message": "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings."}}),
+            json.dumps({"type": "item.completed", "item": {
+                "type": "error", "message": "`[features].codex_hooks` is deprecated. Use `[features].hooks` instead."}}),
+            json.dumps({"type": "item.completed", "item": {
+                "type": "error", "message": "Under-development features enabled: skip_host_skill_discovery."}}),
+            answer("正常结论"),
+        ]
+        benign_info = peer_agent._extract_stream_info("codex", benign)
+        self.assertEqual(benign_info["error_code"], "")
+        self.assertEqual(benign_info["final_text"], "正常结论")
+        # 真正的失败或中止事件即使已有正文也应判失败
+        fatal_item = [answer("正文"), json.dumps({"type": "item.completed", "item": {"type": "error", "message": "server failed"}})]
+        self.assertEqual(peer_agent._extract_stream_info("codex", fatal_item)["error_code"], "peer_error")
+        aborted = [answer("正文"), json.dumps({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})]
+        self.assertEqual(peer_agent._extract_stream_info("codex", aborted)["error_code"], "peer_error")
 
     def test_stateless_no_resume_and_four_client_session_isolation(self) -> None:
         # 1. --resume 与 resume 参数已彻底移除，不留会话持久化绕过后门

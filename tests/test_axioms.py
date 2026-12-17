@@ -1449,6 +1449,8 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
         col_res = lexicon_engine.verify_column_articles(col_dir, LEXICON_DIR, CASES_PATH, LEAN_DIR)
         self.assertTrue(col_res["ok"], col_res["errors"])
         self.assertEqual(col_res["article_count"], 8)
+        by_id = lexicon_engine.slice_lexicon(LEXICON_DIR, "CAE-L1-0004", cases_path=CASES_PATH, lean_dir=LEAN_DIR)
+        self.assertEqual([c["case_id"] for c in by_id["matched_cases"]], ["CAE-L1-0004"])
 
         with tempfile.TemporaryDirectory(prefix="test-col-redact-") as tmp:
             tdir = Path(tmp)
@@ -1476,6 +1478,74 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             bad_codes = {e["code"] for e in bad_col["errors"]}
             self.assertIn("REDACTION_DENYLIST_EXACT", bad_codes)
             self.assertIn("REDACTION_DRIVE_URL", bad_codes)
+
+    def test_column_case_classification_scope_and_full_coverage(self) -> None:
+        public = REPO_ROOT / "docs" / "axiom-column"
+        cases = {row["case_id"]: row for row in map(json.loads, CASES_PATH.read_text(encoding="utf-8").splitlines())}
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp) / "column"
+            shutil.copytree(public, docs)
+            result = lexicon_engine.verify_column_articles(docs, LEXICON_DIR, CASES_PATH, LEAN_DIR)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["case_row_count"], len(cases))
+            self.assertEqual(result["case_row_count"], 66)
+            # 每一行均需校验类别和专属字段，即使编号与页首元数据都有效。
+            observed = set()
+            for path in sorted(docs.glob("*.md")):
+                lines = path.read_text(encoding="utf-8").splitlines()
+                for i, line in enumerate(lines):
+                    if not line.startswith("| `CAE-"):
+                        continue
+                    parts = line.split("|", 4)
+                    case_id = parts[1].strip(" `")
+                    row = cases[case_id]
+                    self.assertNotIn(case_id, observed)
+                    observed.add(case_id)
+                    self.assertEqual(parts[2].strip(" `"), row["kind"])
+                    tag = (row.get("countermodel_scope") or row.get("failure_locus")
+                           or row.get("paradox_anatomy", {}).get("resolution_axis") or row.get("erratum_kind") or "—")
+                    self.assertEqual(parts[3].strip(" `"), tag)
+                    parts[2:4] = [" `wrong` ", " `wrong` "]
+                    lines[i] = "|".join(parts)
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.assertEqual(set(cases), observed)
+            bad = lexicon_engine.verify_column_articles(docs, LEXICON_DIR, CASES_PATH, LEAN_DIR)
+            self.assertFalse(bad["ok"])
+            for code in ("COLUMN_CASE_KIND_MISMATCH", "COLUMN_CASE_SCOPE_MISMATCH"):
+                self.assertEqual({e["case_id"] for e in bad["errors"] if e["code"] == code}, observed)
+            first = next(docs.glob("01-*.md"))
+            lines = first.read_text(encoding="utf-8").splitlines()
+            indexes = [i for i, line in enumerate(lines) if line.startswith("| `CAE-")]
+            lines[indexes[0]] = lines[indexes[1]]
+            first.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            bad = lexicon_engine.verify_column_articles(docs, LEXICON_DIR, CASES_PATH, LEAN_DIR)
+            self.assertTrue({"COLUMN_MISSING_CASE_ROW", "COLUMN_DUPLICATE_CASE_ROW"} <= {e["code"] for e in bad["errors"]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp) / "column"
+            shutil.copytree(public, docs)
+            target = next(docs.glob("01-*.md"))
+            lines = target.read_text(encoding="utf-8").splitlines()
+            idx = next(i for i, line in enumerate(lines) if line.startswith("| `CAE-"))
+            lines[idx] = lines[idx] + " 额外列 |"
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            invalid = lexicon_engine.verify_column_articles(docs, LEXICON_DIR, CASES_PATH, LEAN_DIR)
+            self.assertTrue(any(e["code"] == "COLUMN_INVALID_CASE_ROW" for e in invalid["errors"]), invalid)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp) / "column"
+            shutil.copytree(public, docs)
+            doc = next(docs.glob("01-*.md"))
+            text = doc.read_text(encoding="utf-8")
+            text = text.replace("  - quantifiers_and_roles\n", "", 1)
+            sample = next(row for row in cases.values() if row["mechanism_pack"] == "quantifiers_and_roles")
+            theorem = sample["lean_theorems"][0]
+            text = text.replace(f"  - {theorem}\n", "", 1)
+            doc.write_text(text, encoding="utf-8")
+            missing = lexicon_engine.verify_column_articles(docs, LEXICON_DIR, CASES_PATH, LEAN_DIR)
+            codes = {e["code"] for e in missing["errors"]}
+            self.assertIn("COLUMN_CASE_MECHANISM_MISSING", codes)
+            self.assertIn("COLUMN_CASE_THEOREM_MISSING", codes)
 
     def test_export_panorama_single_source_and_drift_detection(self) -> None:
         payload = panorama.build_panorama_payload(LEXICON_DIR, CASES_PATH, LEAN_DIR, include_local=False)
@@ -1931,6 +2001,160 @@ class TestSequentEngineAndPacket(unittest.TestCase):
             "target_step_id": "s_mp",
         }
 
+    def test_distinct_open_premises_and_replay_evidence(self) -> None:
+        ir = self._base_mp_ir()
+        result = sequent_engine.evaluate_sequent_ir(ir, REPO_ROOT)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["lean_signature_verified"])
+        self.assertEqual(result["verdict"], "GRAPH_TYPECHECKED_UNCOMPILED")
+        missing = sequent_engine.evaluate_sequent_ir(ir, REPO_ROOT, run_lean=True)
+        self.assertEqual(missing["error_code"], "LEAN_RUNNER_REQUIRED")
+        static = sequent_engine.evaluate_sequent_ir(ir, REPO_ROOT, run_lean=True,
+                                                   lean_runner=lambda **kw: {"ok": True, "lean_executed": False})
+        self.assertFalse(static["ok"])
+        self.assertFalse(static["lean_signature_verified"])
+        steps = ir["steps"]
+        first = ["forall", "u", "Elem", None, ["app", "P", ["u"]]]
+        alpha = ["forall", "v", "Elem", None, ["app", "P", ["v"]]]
+        steps[0].update(output=first)
+        steps[1].update(output=alpha)
+        steps[2].update(rule="and_intro", inputs=[first, alpha], output=["and", first, alpha])
+        ir["claimed_premises"] = []
+        missing = sequent_engine.evaluate_sequent_ir(ir, REPO_ROOT)
+        self.assertEqual(missing["verdict"], "PREMISE_DEFICIT_DETERMINED")
+        self.assertEqual(missing["deficit_count"], 1)
+        self.assertEqual(missing["deficit"][0]["step_ids"], ["p1", "p2"])
+        self.assertEqual(len(missing["downgraded_sequent"]["augmented_premises"]), 1)
+        self.assertIn("p1、p2", sequent_engine.render_markdown_report(missing))
+        ir["claimed_premises"] = [{"context": [], "formula": alpha}]
+        self.assertEqual(sequent_engine.evaluate_sequent_ir(ir, REPO_ROOT)["deficit_count"], 0)
+        ir["claimed_premises"] = []
+        steps[1]["output"] = ["app", "P", ["x"]]
+        steps[2].update(inputs=[first, steps[1]["output"]], output=["and", first, steps[1]["output"]])
+        self.assertEqual(sequent_engine.evaluate_sequent_ir(ir, REPO_ROOT)["deficit_count"], 2)
+
+    def test_every_standard_rule_with_valid_and_invalid_conclusion(self) -> None:
+        def ctx(*names):
+            return [{"var": name, "sort": "A"} for name in names]
+
+        def app(name, var):
+            return ["app", name, [var]]
+
+        def quantify(kind, body, guard=None):
+            return [kind, "u", "A", guard, body]
+
+        def standard(name, inputs, output, refs, context, **kwargs):
+            return dict(id="target", source="standard_sig", rule=name, inputs=inputs, output=output,
+                        input_steps=refs, context=context, **kwargs)
+
+        base = dict(schema="typed_sequent_dag_ir_v1", layer_scope=["L0"], sorts=[{"name": "A"}],
+                    operators=[dict(name=k, params=ctx("x"), ret_sort="Prop") for k in ("P", "Q", "G")],
+                    target_step_id="target")
+        a, b, c = (app("P", var) for var in ("x", "y", "z"))
+        d, e = ["eq", "x", "y"], ["eq", "y", "z"]
+        p, q, g = (app(name, "u") for name in ("P", "Q", "G"))
+        cases = [
+            ("id", [a], a),
+            ("and_intro", [a, b], ["and", a, b]),
+            ("and_elim_left", [["and", a, b]], a),
+            ("and_elim_right", [["and", a, b]], b),
+            ("or_intro_left", [a], ["or", a, b]),
+            ("or_intro_right", [b], ["or", a, b]),
+            ("modus_ponens", [a, ["imp", a, b]], b),
+            ("imp_trans", [["imp", a, b], ["imp", b, c]], ["imp", a, c]),
+            ("contrapositive", [["imp", a, b]], ["imp", ["not", b], ["not", a]]),
+            ("iff_elim_mp", [a, ["iff", a, b]], b),
+            ("iff_elim_mpr", [b, ["iff", a, b]], a),
+            ("iff_intro", [["imp", a, b], ["imp", b, a]], ["iff", a, b]),
+            ("eq_refl", [], ["eq", "x", "x"]),
+            ("eq_symm", [d], ["eq", "y", "x"]),
+            ("eq_trans", [d, e], ["eq", "x", "z"]),
+            ("eq_subst", [d, a], b, dict(schema_var="v", schema_pattern=app("P", "v"))),
+            ("forall_elim", [quantify("forall", p)], a, dict(witness_term="x")),
+            ("exists_intro", [a], quantify("exists", p), dict(witness_term="x")),
+            ("forall_to_exists_inhabited", [quantify("forall", p), quantify("exists", g)], quantify("exists", p)),
+        ]
+        for rule in ("forall_domain_narrow", "forall_guard_narrow"):
+            cases.append((rule, [quantify("forall", ["imp", g, q]), quantify("forall", p, q)],
+                          quantify("forall", p, g)))
+        context = ctx("x", "y", "z")
+        samples = {}
+        for rule, inputs, out, *options in cases:
+            upstream = [dict(id=f"h{i}", context=context, output=v, source="open_premise")
+                        for i, v in enumerate(inputs)]
+            target = standard(rule, inputs, out, [h["id"] for h in upstream], context, **(options[0] if options else {}))
+            samples[rule] = dict(**base, claimed_premises=[dict(context=context, formula=v) for v in inputs],
+                                 steps=[*upstream, target])
+        samples["forall_intro"] = dict(**base, steps=[
+            {**standard("eq_refl", [], ["eq", "x", "x"], [], ctx("x")), "id": "h"},
+            standard("forall_intro", [], quantify("forall", ["eq", "u", "u"]), ["h"], []),
+        ])
+        unique = quantify("exists_unique", ["eq", "u", "x"])
+        samples["def_spec_intro"] = dict(
+            **base, definitions=[dict(kind="function", name="F", params=ctx("x"), ret_sort="A", result_var="u",
+                                     spec_body=["eq", "u", "x"], uniqueness_step_id="h")],
+            claimed_premises=[dict(context=ctx("x"), formula=unique)],
+            steps=[dict(id="h", context=ctx("x"), output=unique, source="open_premise"),
+                   standard("def_spec_intro", [], ["eq", app("F", "x"), "x"], ["h"], ctx("x"),
+                            def_name="F", def_args=["x"])],
+        )
+        self.assertEqual(set(samples), sequent_engine._STANDARD_RULES)
+        for rule, sample in samples.items():
+            with self.subTest(rule=rule):
+                valid = sequent_engine.evaluate_sequent_ir(sample, REPO_ROOT)
+                self.assertTrue(valid["ok"], valid)
+                self.assertEqual(valid["verdict"], "GRAPH_TYPECHECKED_UNCOMPILED")
+                self.assertFalse(valid["lean_signature_verified"])
+                target = sample["steps"][-1]
+                target["output"] = ["not", target["output"]]
+                invalid = sequent_engine.evaluate_sequent_ir(sample, REPO_ROOT)
+                self.assertFalse(invalid["ok"], invalid)
+                self.assertTrue(any(g["kind"] == "RULE_PORT_MISMATCH" for g in invalid["unbridged_gaps"]), invalid)
+
+    def test_guarded_quantifier_rule_branches(self) -> None:
+        def ctx(*names):
+            return [{"var": name, "sort": "A"} for name in names]
+
+        def app(name, var):
+            return ["app", name, [var]]
+
+        def quantify(kind, body, guard=None):
+            return [kind, "u", "A", guard, body]
+
+        def standard(name, inputs, output, refs, context, **kwargs):
+            return dict(id="target", source="standard_sig", rule=name, inputs=inputs, output=output,
+                        input_steps=refs, context=context, **kwargs)
+
+        base = dict(schema="typed_sequent_dag_ir_v1", layer_scope=["L0"], sorts=[{"name": "A"}],
+                    operators=[dict(name=k, params=ctx("x"), ret_sort="Prop") for k in ("P", "Q", "G")],
+                    target_step_id="target")
+        px, gx = app("P", "x"), app("G", "x")
+        forall_g = quantify("forall", app("P", "u"), app("G", "u"))
+        exists_g = quantify("exists", app("P", "u"), app("G", "u"))
+        exists_gx = quantify("exists", app("G", "u"))
+        context = ctx("x")
+        cases = {
+            "forall_elim": standard("forall_elim", [forall_g, gx], px, ["h0", "h1"], context,
+                                    witness_term="x"),
+            "exists_intro": standard("exists_intro", [gx, px], exists_g, ["h0", "h1"], context,
+                                     witness_term="x"),
+            "forall_to_exists_inhabited": standard("forall_to_exists_inhabited", [forall_g, exists_gx],
+                                                    exists_g, ["h0", "h1"], []),
+        }
+        for rule, target in cases.items():
+            with self.subTest(rule=rule):
+                upstream = [dict(id=f"h{i}", context=target["context"], output=v, source="open_premise")
+                            for i, v in enumerate(target["inputs"])]
+                sample = dict(**base, claimed_premises=[dict(context=target["context"], formula=v) for v in target["inputs"]],
+                              steps=[*upstream, target])
+                valid = sequent_engine.evaluate_sequent_ir(sample, REPO_ROOT)
+                self.assertTrue(valid["ok"], valid)
+                self.assertFalse(valid["lean_signature_verified"])
+                target["output"] = ["not", target["output"]]
+                invalid = sequent_engine.evaluate_sequent_ir(sample, REPO_ROOT)
+                self.assertFalse(invalid["ok"], invalid)
+                self.assertTrue(any(g["kind"] == "RULE_PORT_MISMATCH" for g in invalid["unbridged_gaps"]), invalid)
+
     def test_strict_json_rejects_bom_duplicate_keys_and_nonfinite(self) -> None:
         with self.assertRaises(sequent_engine.SequentError) as cm_bom:
             sequent_engine.load_strict_json(b"\xef\xbb\xbf{}")
@@ -2363,6 +2587,7 @@ class TestSequentEngineAndPacket(unittest.TestCase):
             )
             self.assertTrue(r_bi["ok"], r_bi)
             self.assertEqual(r_bi["verdict"], "KERNEL_VERIFIED")
+            self.assertTrue(r_bi["lean_signature_verified"])
             self.assertEqual(r_bi["lean_object_bindings"]["t_anti"]["builtin_theorem_layer"], "L0")
 
             # 2) lean_file：带 exists_unique 的宇宙多态显式圆括号定理 -> KERNEL_VERIFIED
@@ -2403,6 +2628,7 @@ class TestSequentEngineAndPacket(unittest.TestCase):
             )
             self.assertTrue(r_eu["ok"], r_eu)
             self.assertEqual(r_eu["verdict"], "KERNEL_VERIFIED")
+            self.assertTrue(r_eu["lean_signature_verified"])
 
             # 3) lean_file 通过 open CaeAxioms.Core 偷引 L2H 定理 -> 内核常量校验拦截 PROOF_EXCEEDS_LAYER_SCOPE
             proof_sneak = proj / "SneakLayer.lean"
