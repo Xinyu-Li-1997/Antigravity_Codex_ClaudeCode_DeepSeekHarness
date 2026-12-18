@@ -698,6 +698,14 @@ class TestL3MetaInstall(unittest.TestCase):
                     self.assertNotEqual(install.main([*args, "--yes", "--skip-test"]), 0)
                 self.assertEqual(target.read_bytes(), b"original")
 
+    def test_v631_toml_str_escapes_backspace_and_formfeed(self) -> None:
+        raw = "a\bb\fc\td\ne\\f\"g"
+        escaped = render._toml_str(raw)
+        self.assertIn(r"\b", escaped)
+        self.assertIn(r"\f", escaped)
+        parsed = render.tomllib.loads(f"v = {escaped}\n")
+        self.assertEqual(parsed["v"], raw)
+
 
 if __name__ == "__main__":
     unittest.main()

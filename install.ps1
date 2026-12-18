@@ -108,24 +108,45 @@ function Quote-WindowsArg {
 }
 
 $fullArgs = @($launcherArgs) + @('-B', '-X', 'utf8', "$PSScriptRoot\install.py") + @($args)
-$captureJsonStdout = [bool](@($args) | Where-Object { $_ -in @('--probe-apps', '--audit-upgrade', '--full-scan', '--verify-charter', '--export-panorama') })
+$jsonOutputFlags = @(
+    '--probe-apps', '--audit-upgrade', '--full-scan', '--verify-charter', '--export-panorama'
+)
+$capturesJsonOutput = $false
+foreach ($a in $args) {
+    if ($jsonOutputFlags -contains ([string]$a)) {
+        $capturesJsonOutput = $true
+        break
+    }
+}
+# 仅输出 JSON 的子命令截获标准输出；安装与预演在交互终端中直接继承控制台，实时显示进度。
+$inheritConsole = (-not [Console]::IsInputRedirected) -and (-not $capturesJsonOutput)
 $installerExitCode = 1
 $proc = [System.Diagnostics.Process]::new()
 try {
     $proc.StartInfo.FileName = $exePath
     $proc.StartInfo.Arguments = ($fullArgs | ForEach-Object { Quote-WindowsArg ([string]$_) }) -join ' '
     $proc.StartInfo.UseShellExecute = $false
-    if ($captureJsonStdout) {
+    if ($inheritConsole) {
+        $proc.StartInfo.RedirectStandardOutput = $false
+        $proc.StartInfo.RedirectStandardError = $false
+        $null = $proc.Start()
+        $proc.WaitForExit()
+    } else {
         $proc.StartInfo.RedirectStandardOutput = $true
+        $proc.StartInfo.RedirectStandardError = $true
         $proc.StartInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    }
-    $null = $proc.Start()
-    if ($captureJsonStdout) {
+        $proc.StartInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        $null = $proc.Start()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
         $stdoutText = $proc.StandardOutput.ReadToEnd()
         $proc.WaitForExit()
-        if ($stdoutText.Length -gt 0) { Write-Output $stdoutText.TrimEnd("`r", "`n") }
-    } else {
-        $proc.WaitForExit()
+        $stderrText = $stderrTask.GetAwaiter().GetResult()
+        if ($stderrText.Length -gt 0) {
+            [Console]::Error.Write($stderrText)
+        }
+        if ($stdoutText.Length -gt 0) {
+            Write-Output $stdoutText.TrimEnd("`r", "`n")
+        }
     }
     $installerExitCode = $proc.ExitCode
 } catch {

@@ -67,6 +67,8 @@ def _parse_version_key(raw: str | None) -> tuple[tuple[int, ...], int, str, tupl
     if not m:
         return None
     nums = tuple(int(x) for x in m.group(1).split("."))
+    if len(nums) < 4:
+        nums = nums + (0,) * (4 - len(nums))
     pre_tag = (m.group(2) or "").lower()
     is_release = 0 if pre_tag else 1
     pre_nums = tuple(int(x) for x in m.group(3).split(".")) if m.group(3) else ()
@@ -337,7 +339,7 @@ def _read_asar_pkg_version(asar_path: Path) -> str:
 def _detect_server_bin_version(bin_dir: Path) -> str:
     if not bin_dir.is_dir() or not core.is_safe_local_path(bin_dir):
         return ""
-    best_key: tuple[tuple[int, ...], int, tuple[int, ...]] | None = None
+    best_key: tuple[tuple[int, ...], int, str, tuple[int, ...]] | None = None
     best_ver = ""
     try:
         for child in sorted(bin_dir.iterdir()):
@@ -507,7 +509,7 @@ def _detect_desktop_and_extensions() -> dict[str, Any]:
         ("antigravity_ide_server", home / ".antigravity-ide-server/extensions"),
         ("antigravity", home / ".antigravity/extensions"),
     )
-    best_by_host_client: dict[tuple[str, str], tuple[tuple[tuple[int, ...], int, tuple[int, ...]] | None, dict[str, str]]] = {}
+    best_by_host_client: dict[tuple[str, str], tuple[tuple[tuple[int, ...], int, str, tuple[int, ...]] | None, dict[str, str]]] = {}
     for host, root in ext_roots:
         if not root.is_dir() or not core.is_safe_local_path(root):
             continue
@@ -572,6 +574,13 @@ def _run_help_text(exe: str, extra_args: tuple[str, ...]) -> str:
         return ""
 
 
+def _help_has_token(help_txt: str, token: str) -> bool:
+    """按独立命令行标志边界匹配 --help 文本，避免 --mode 被 --model 子串误命中。"""
+    if not help_txt or not token:
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9_-]){re.escape(token)}(?![A-Za-z0-9_-])", help_txt))
+
+
 def audit_client_adaptation(
     repo: Path,
     fleet: dict[str, Any],
@@ -606,7 +615,7 @@ def audit_client_adaptation(
         missing_required: list[str] = []
         if help_txt:
             for alt_group in REQUIRED_CLI_FLAGS.get(canon, ()):
-                if not any(flag in help_txt for flag in alt_group):
+                if not any(_help_has_token(help_txt, flag) for flag in alt_group):
                     missing_required.append(" / ".join(alt_group))
             if missing_required:
                 breaking_changes.append({"client": bname, "missing_flags": missing_required})
@@ -619,13 +628,13 @@ def audit_client_adaptation(
         detected_new: list[str] = []
         if help_txt:
             for sig in base.get("probe_watch_signals") or []:
-                if sig in help_txt and sig not in known:
+                if _help_has_token(help_txt, sig) and sig not in known:
                     detected_new.append(sig)
             if detected_new:
                 new_signals.append({"client": bname, "signals": detected_new})
 
         documented_cmds = (base.get("documented_commands") or {}).get("cli") or []
-        missing_in_guide = [cmd for cmd in documented_cmds if guide_text and cmd not in guide_text]
+        missing_in_guide = [cmd for cmd in documented_cmds if (not guide_text) or (cmd not in guide_text)]
 
         per_client[bname] = {
             "cli_inspected": bool(help_txt),
@@ -800,20 +809,36 @@ def audit_agent_configs(
     native = profile.get("native_agent_profiles") or {}
     matrix_models = (profile.get("subscription_matrix") or {}).get("models") or {}
 
-    # 1. Claude Code 与 CC Switch 卡片参数健康核查（实效 settings.json 非空项优先于 cc-switch.db 快照）
+    # 1. Claude Code 与 CC Switch 卡片参数健康核查（区分是否启用 proxy_takeover，防止跨供应商幽灵继承）
     card_tuning = cc_info.get("active_card_tuning") if isinstance(cc_info.get("active_card_tuning"), dict) else {}
     set_tuning = cc_info.get("claude_settings_tuning") if isinstance(cc_info.get("claude_settings_tuning"), dict) else {}
-    tuning: dict[str, Any] = dict(card_tuning)
-    for k, v in set_tuning.items():
-        if isinstance(v, dict):
-            merged_sub = dict(tuning.get(k)) if isinstance(tuning.get(k), dict) else {}
-            for sk, sv in v.items():
-                if sv:
-                    merged_sub[sk] = sv
-            if merged_sub:
-                tuning[k] = merged_sub
-        elif v:
-            tuning[k] = v
+    proxy_active = "claude" in (cc_info.get("proxy_takeover") or [])
+    set_has_provider = bool(str(set_tuning.get("model") or "").strip() or str(set_tuning.get("base_url") or "").strip())
+    same_provider = (
+        str(set_tuning.get("base_url") or "").strip().casefold()
+        == str(card_tuning.get("base_url") or "").strip().casefold()
+        and bool(str(set_tuning.get("base_url") or "").strip())
+    )
+    if proxy_active:
+        tuning: dict[str, Any] = dict(card_tuning)
+        for k, v in set_tuning.items():
+            if not tuning.get(k) and v:
+                tuning[k] = v
+    elif set_has_provider:
+        tuning = dict(set_tuning)
+        if same_provider:
+            for k, v in card_tuning.items():
+                if isinstance(v, dict):
+                    merged_sub = dict(tuning.get(k)) if isinstance(tuning.get(k), dict) else {}
+                    for sk, sv in v.items():
+                        if sv and not merged_sub.get(sk):
+                            merged_sub[sk] = sv
+                    if merged_sub:
+                        tuning[k] = merged_sub
+                elif v and not tuning.get(k):
+                    tuning[k] = v
+    else:
+        tuning = dict(card_tuning)
     if not tuning.get("settings_effort_level") and set_tuning.get("settings_effort_level"):
         tuning["settings_effort_level"] = set_tuning["settings_effort_level"]
 
@@ -822,7 +847,7 @@ def audit_agent_configs(
     claude_max_ctx = _parse_token_count(tuning.get("max_context_tokens")) or claude_base_ctx
     claude_compact = _parse_token_count(tuning.get("auto_compact_window"))
     base_url = str(tuning.get("base_url") or "").strip()
-    claude_model = str(tuning.get("model") or cc_info.get("active_model") or "").strip()
+    claude_model = str(tuning.get("model") or cc_info.get("effective_model") or cc_info.get("active_model") or "").strip()
     is_deepseek = "deepseek" in base_url.casefold() or "deepseek" in claude_model.casefold()
 
     if claude_compact is not None and claude_compact > int(claude_max_ctx * 0.85):
@@ -855,7 +880,7 @@ def audit_agent_configs(
             warnings.append({
                 "client": "claude",
                 "code": "claude_deepseek_effort_capability_unset",
-                "detail": "Claude Code 使用自定义模型名 deepseek-flash 时未设置 CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1 或能力声明，可能未发送最高推理挡位参数。",
+                "detail": f"Claude Code 使用自定义模型名 {claude_model} 时未设置 CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1 或能力声明，可能未发送最高推理挡位参数。",
                 "recommended": {"CLAUDE_CODE_ALWAYS_ENABLE_EFFORT": "1"},
             })
 
@@ -883,7 +908,7 @@ def audit_agent_configs(
 
     if base_url and "api.anthropic.com" not in base_url.casefold():
         alias_models = tuning.get("alias_models") if isinstance(tuning.get("alias_models"), dict) else {}
-        missing_slots = [k for k in ("opus", "sonnet", "haiku", "fable") if not str(alias_models.get(k) or "").strip()]
+        missing_slots = [k for k in ("opus", "sonnet", "haiku") if not str(alias_models.get(k) or "").strip()]
         if not str(tuning.get("subagent_model") or "").strip():
             missing_slots.append("subagent_model")
         if missing_slots:
@@ -895,7 +920,7 @@ def audit_agent_configs(
             })
         if "[1m]" in claude_model.casefold():
             inconsistent_1m = [
-                k for k in ("opus", "sonnet", "fable")
+                k for k in ("opus", "sonnet")
                 if str(alias_models.get(k) or "").strip() and "[1m]" not in str(alias_models.get(k) or "").casefold()
             ]
             if inconsistent_1m:

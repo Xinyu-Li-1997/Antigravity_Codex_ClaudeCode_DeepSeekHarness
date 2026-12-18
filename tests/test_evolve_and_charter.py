@@ -228,36 +228,36 @@ class TestEvolveAndCharter(unittest.TestCase):
             lex_dir.mkdir(parents=True)
             lean_dir.mkdir(parents=True)
 
-            # 1. L0 出现 int_eq 绑定及 Type := Int 退化时必须被拦截；L1.Int 合法导出不得误报
+            # 1. 纯逻辑根扇区出现 int_eq 绑定及 Type := Int 退化时必须被拦截；finite_machine_arith 整数载体合法导出不得误报
             (lex_dir / "concepts.jsonl").write_text(
                 "\n".join([
-                    json.dumps({"cid": "h_791b66a85564", "layer": "L0", "name_zh": "集合", "lean_binding": "poly_set"}),
-                    json.dumps({"cid": "h_986b6090b2a3", "layer": "L0", "name_zh": "相等", "lean_binding": "int_eq"}),
-                    json.dumps({"cid": "h_111111111111", "layer": "L0", "name_zh": "自然", "lean_binding": "poly_a"}),
-                    json.dumps({"cid": "h_222222222222", "layer": "L0", "name_zh": "括号", "lean_binding": "poly_b"}),
-                    json.dumps({"cid": "h_333333333333", "layer": "L0", "name_zh": "参污", "lean_binding": "poly_c"}),
-                    json.dumps({"cid": "h_444444444444", "layer": "L0", "name_zh": "缺失", "lean_binding": "poly_d"}),
-                    json.dumps({"cid": "h_555555555555", "layer": "L0", "name_zh": "注掩", "lean_binding": "poly_e"}),
-                    json.dumps({"cid": "h_666666666666", "layer": "L0", "name_zh": "注断", "lean_binding": "poly_f"}),
-                    json.dumps({"cid": "h_cfd26ff262cb", "layer": "L1", "name_zh": "整数", "lean_binding": ""}),
+                    json.dumps({"cid": "h_791b66a85564", "facets": ["logic_identifiability"], "name_zh": "集合", "lean_binding": "poly_set"}),
+                    json.dumps({"cid": "h_986b6090b2a3", "facets": ["logic_identifiability"], "name_zh": "相等", "lean_binding": "int_eq"}),
+                    json.dumps({"cid": "h_111111111111", "facets": ["logic_identifiability"], "name_zh": "自然", "lean_binding": "poly_a"}),
+                    json.dumps({"cid": "h_222222222222", "facets": ["logic_identifiability"], "name_zh": "括号", "lean_binding": "poly_b"}),
+                    json.dumps({"cid": "h_333333333333", "facets": ["logic_identifiability"], "name_zh": "参污", "lean_binding": "poly_c"}),
+                    json.dumps({"cid": "h_444444444444", "facets": ["logic_identifiability"], "name_zh": "缺失", "lean_binding": "poly_d"}),
+                    json.dumps({"cid": "h_555555555555", "facets": ["logic_identifiability"], "name_zh": "注掩", "lean_binding": "poly_e"}),
+                    json.dumps({"cid": "h_666666666666", "facets": ["logic_identifiability"], "name_zh": "注断", "lean_binding": "poly_f"}),
+                    json.dumps({"cid": "h_cfd26ff262cb", "facets": ["finite_machine_arith"], "name_zh": "整数", "lean_binding": ""}),
                 ]) + "\n",
                 encoding="utf-8",
             )
             (lean_dir / "GeneratedLexicon.lean").write_text(
                 "\n".join([
-                    "/-- [L0/P] 集合 -/",
+                    "/-- [logic_identifiability/P] 集合 -/",
                     "abbrev Concept_h_791b66a85564 : Type := Int",
                     "",
-                    "/-- [L0/P] 相等 -/",
+                    "/-- [logic_identifiability/P] 相等 -/",
                     "abbrev Concept_h_986b6090b2a3 (α : Type) (a : α) (b : α) : Prop := a = b",
                     "",
-                    "/-- [L0/P] 自然 -/",
+                    "/-- [logic_identifiability/P] 自然 -/",
                     "abbrev Concept_h_111111111111 : Type := Nat",
                     "",
-                    "/-- [L0/P] 括号 -/",
+                    "/-- [logic_identifiability/P] 括号 -/",
                     "abbrev Concept_h_222222222222 : Type := (Int)",
                     "",
-                    "/-- [L0/P] 参污 -/",
+                    "/-- [logic_identifiability/P] 参污 -/",
                     "abbrev Concept_h_333333333333 (a : Int) (b : Int) : Prop := a = b",
                     "",
                     "/-",
@@ -268,12 +268,12 @@ class TestEvolveAndCharter(unittest.TestCase):
                     "-- [explanation]",
                     "  Int",
                     "",
-                    "/-- [L1/P] 整数 -/",
+                    "/-- [finite_machine_arith/P] 整数 -/",
                     "abbrev Concept_h_cfd26ff262cb : Type := Int",
                 ]) + "\n",
                 encoding="utf-8",
             )
-            bad_issues = charter_check._check_l0_carrier_purity(fake_repo)
+            bad_issues = charter_check._check_logic_root_carrier_purity(fake_repo)
             joined_bad = "\n".join(bad_issues)
             for expected_cid in (
                 "h_791b66a85564",
@@ -291,26 +291,26 @@ class TestEvolveAndCharter(unittest.TestCase):
             # 2. 改为多态无算术载体后通过
             (lex_dir / "concepts.jsonl").write_text(
                 "\n".join([
-                    json.dumps({"cid": "h_791b66a85564", "layer": "L0", "name_zh": "集合", "lean_binding": "poly_set"}),
-                    json.dumps({"cid": "h_986b6090b2a3", "layer": "L0", "name_zh": "相等", "lean_binding": "poly_eq"}),
-                    json.dumps({"cid": "h_cfd26ff262cb", "layer": "L1", "name_zh": "整数", "lean_binding": "concrete_int"}),
+                    json.dumps({"cid": "h_791b66a85564", "facets": ["logic_identifiability"], "name_zh": "集合", "lean_binding": "poly_set"}),
+                    json.dumps({"cid": "h_986b6090b2a3", "facets": ["logic_identifiability"], "name_zh": "相等", "lean_binding": "poly_eq"}),
+                    json.dumps({"cid": "h_cfd26ff262cb", "facets": ["finite_machine_arith"], "name_zh": "整数", "lean_binding": "concrete_int"}),
                 ]) + "\n",
                 encoding="utf-8",
             )
             (lean_dir / "GeneratedLexicon.lean").write_text(
                 "\n".join([
-                    "/-- [L0/P] 集合 -/",
+                    "/-- [logic_identifiability/P] 集合 -/",
                     "abbrev Concept_h_791b66a85564 (α : Type) : Type := α → Prop",
                     "",
-                    "/-- [L0/P] 相等 -/",
+                    "/-- [logic_identifiability/P] 相等 -/",
                     "abbrev Concept_h_986b6090b2a3 (α : Type) (a : α) (b : α) : Prop := a = b",
                     "",
-                    "/-- [L1/P] 整数 -/",
+                    "/-- [finite_machine_arith/P] 整数 -/",
                     "abbrev Concept_h_cfd26ff262cb : Type := Int",
                 ]) + "\n",
                 encoding="utf-8",
             )
-            self.assertEqual(charter_check._check_l0_carrier_purity(fake_repo), [])
+            self.assertEqual(charter_check._check_logic_root_carrier_purity(fake_repo), [])
 
         # 3. 校验 cae_history.py since --help 暴露必需参数
         hist_proc = subprocess.run(
@@ -545,7 +545,7 @@ class TestEvolveAndCharter(unittest.TestCase):
             fake_concepts.write_text("null\n[]\n", encoding="utf-8")
             (fake / "template" / "skills" / "cae-axioms" / "lean").mkdir(parents=True)
             (fake / "template" / "skills" / "cae-axioms" / "lean" / "GeneratedLexicon.lean").write_text("", encoding="utf-8")
-            l0_errs = charter_check._check_l0_carrier_purity(fake)
+            l0_errs = charter_check._check_logic_root_carrier_purity(fake)
             self.assertGreaterEqual(len(l0_errs), 2, l0_errs)
 
             def _fake_bad_verify(cmd, *a, **kw):
@@ -1123,7 +1123,10 @@ class TestEvolveAndCharter(unittest.TestCase):
             (REPO_ROOT / "template" / "skills" / "cae-interop" / "fleet_profile.json").read_text(encoding="utf-8-sig")
         )
         self.assertEqual(profile["subscription_matrix"]["models"]["deepseek-flash"]["max_output_tokens"], 393216)
-        self.assertNotIn("lightweight", profile["subscription_matrix"]["models"]["deepseek-flash"])
+        self.assertIs(profile["subscription_matrix"]["models"]["deepseek-flash"].get("lightweight"), True)
+        self.assertIs(profile["subscription_matrix"]["models"]["deepseek-flash[1m]"].get("lightweight"), True)
+        self.assertEqual(profile["roles"]["review"]["candidates"][:2], ["codex:review", "agy:@review"])
+        self.assertEqual(profile["roles"]["writing"]["recommended_client"], "antigravity")
         rec_local = evolve.build_llm_recommendations(
             {"clients": {"dsh": {"models": [{"slug": "DeepSeek-V4.1-Flash-1214", "source": "local_catalog"}]}}},
             profile,
@@ -1206,6 +1209,45 @@ class TestEvolveAndCharter(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
             self.assertIsNone(zinfo)
+
+    def test_v631_charter_detects_tampered_notice_and_asset_licenses_sha256(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-charter-asset-") as tmp:
+            fake_repo = Path(tmp).resolve()
+            (fake_repo / "template" / "user-guard").mkdir(parents=True)
+            copied = ("CHARTER.md", "template/user-guard/plugin.json", "CHANGELOG.md", "CITATION.cff", "NOTICE", "LICENSE")
+            for rel in copied:
+                src = REPO_ROOT / rel
+                dst = fake_repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(src.read_bytes())
+            # 构造仅覆盖当前临时仓非源码文件的最小 asset-licenses.json，篡改 LICENSE 的 SHA-256 须触发摘要不一致
+            base_al = {
+                "schema": 1,
+                "source_extensions": [".py", ".lean", ".ps1", ".sh"],
+                "project_license": "Apache-2.0",
+                "attribution": "NOTICE",
+                "excluded_from_project_license": {
+                    "LICENSE": {"kind": "apache-license", "sha256": "0" * 64},
+                },
+                "project_files": ["CHARTER.md", "template/user-guard/plugin.json", "CHANGELOG.md", "CITATION.cff", "NOTICE", "asset-licenses.json"],
+            }
+            (fake_repo / "asset-licenses.json").write_text(json.dumps(base_al, ensure_ascii=False, indent=2), encoding="utf-8")
+            res_bad_sha = charter_check._check_version_and_asset_manifest(fake_repo)
+            self.assertFalse(res_bad_sha["ok"])
+            self.assertTrue(any("摘要不一致" in str(i) and "LICENSE" in str(i) for i in res_bad_sha["issues"]), res_bad_sha)
+
+            # 移除 NOTICE 文件时 asset-licenses.json 废项校验须显式报错
+            (fake_repo / "NOTICE").unlink()
+            res_missing_notice = charter_check._check_version_and_asset_manifest(fake_repo)
+            self.assertFalse(res_missing_notice["ok"])
+            self.assertTrue(any("NOTICE" in str(i) for i in res_missing_notice["issues"]), res_missing_notice)
+
+        # _parse_version_key 补零后 1.2 严格高于 1.2.0-rc.1，避免跨段数直接比较误序
+        k_rel = evolve._parse_version_key("1.2")
+        k_rc = evolve._parse_version_key("1.2.0-rc.1")
+        self.assertIsNotNone(k_rel)
+        self.assertIsNotNone(k_rc)
+        self.assertGreater(k_rel, k_rc)
 
 
 if __name__ == "__main__":

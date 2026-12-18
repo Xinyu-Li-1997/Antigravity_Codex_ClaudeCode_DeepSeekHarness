@@ -13,6 +13,8 @@ from compression import zstd
 from pathlib import Path
 from typing import Iterator
 
+sys.dont_write_bytecode = True
+
 _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))

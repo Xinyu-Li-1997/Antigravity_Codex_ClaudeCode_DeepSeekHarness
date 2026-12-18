@@ -192,14 +192,28 @@ def strip_managed_fence(existing_text: str) -> str:
 
 
 def _toml_str(value: str) -> str:
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\r", "\\r")
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
-    )
-    return f'"{escaped}"'
+    out: list[str] = ['"']
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
 
 
 def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> dict[str, str]:
@@ -389,11 +403,17 @@ def _managed_command(command: Any, hooks_dir: Path | None) -> bool:
             return False
         if token.startswith("-"):
             continue
-        script = Path(token)
+        script = Path(token).expanduser()
         if script.name.lower() not in _HOOK_SCRIPTS:
             return False
-        return (script.parent in (Path("."), Path("hooks"))
-                or (hooks_dir is not None and script.parent == hooks_dir))
+        if script.parent in (Path("."), Path("hooks")):
+            return True
+        if hooks_dir is not None:
+            norm_parent = str(script.parent).replace("\\", "/").rstrip("/").casefold()
+            norm_hooks = str(hooks_dir.expanduser()).replace("\\", "/").rstrip("/").casefold()
+            if norm_parent == norm_hooks:
+                return True
+        return False
     return False
 
 

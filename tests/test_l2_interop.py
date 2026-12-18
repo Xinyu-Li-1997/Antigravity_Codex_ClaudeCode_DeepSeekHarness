@@ -689,6 +689,44 @@ class TestL2Interop(unittest.TestCase):
                 self.assertIn("session-persistence-jsonl", chk.stdout)
                 self.assertIn(str(ephem_dir / "sessions"), chk.stdout)
 
+    def test_v631_compatible_agents_writing_role_and_ccswitch_effective_model(self) -> None:
+        profile = json.loads(catalog.default_profile_path().read_text(encoding="utf-8"))
+        # 1. compatible_agents 使 deepseek-flash 同时服务 claude 与 dsh，且两款 flash 均标记 lightweight: true
+        matrix_models = (profile.get("subscription_matrix") or {}).get("models") or {}
+        ds_flash = matrix_models["deepseek-flash"]
+        ds_flash_1m = matrix_models["deepseek-flash[1m]"]
+        self.assertTrue(ds_flash.get("lightweight"), ds_flash)
+        self.assertTrue(catalog.model_supports_client(ds_flash, "claude"))
+        self.assertTrue(catalog.model_supports_client(ds_flash, "dsh"))
+        self.assertTrue(ds_flash_1m.get("lightweight"), ds_flash_1m)
+        self.assertTrue(catalog.model_supports_client(ds_flash_1m, "claude"))
+        # 2. roles 包含锁定至 antigravity 的 writing 角色
+        roles = profile.get("roles") or {}
+        self.assertIn("writing", roles)
+        self.assertEqual(roles["writing"].get("recommended_client"), "antigravity")
+
+        # 3. read_ccswitch_readonly 同时保留 active_model 并输出 effective_model
+        with tempfile.TemporaryDirectory(prefix="test-l2-eff-") as tmp:
+            home = Path(tmp).resolve()
+            claude_dir = home / ".claude"
+            claude_dir.mkdir(parents=True)
+            (claude_dir / "settings.json").write_text(
+                json.dumps({"env": {"ANTHROPIC_MODEL": "deepseek-flash[1m]", "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic"}}),
+                encoding="utf-8",
+            )
+            info = catalog.read_ccswitch_readonly(claude_home=claude_dir, db_path=home / "no-cc-switch.db")
+            self.assertEqual(info.get("effective_model"), "deepseek-flash[1m]")
+            self.assertEqual(info.get("active_model"), "deepseek-flash[1m]")
+
+        # 4. 默认/auto 选型路径同样拦截所选模型不支持的显式 --effort 挡位
+        with mock.patch.object(
+            catalog,
+            "_load_models_for_client",
+            return_value=([{"slug": "deepseek-flash", "display": "deepseek-flash", "source": "profile", "efforts": ["off", "low", "high", "max"], "active": True}], ""),
+        ):
+            with self.assertRaises(ValueError):
+                catalog.resolve_model_and_effort("dsh", "auto", "persistent")
+
 
 if __name__ == "__main__":
     unittest.main()

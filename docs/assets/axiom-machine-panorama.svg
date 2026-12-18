@@ -1,136 +1,91 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 564" role="img" aria-label="术语、数学推导与课题证据的关系">
-<style>
-  :root {
-    --bg: #f8fafc;
-    --card: #ffffff;
-    --sub: #f1f5f9;
-    --border: #cbd5e1;
-    --fg: #0f172a;
-    --muted: #475569;
-    --blue: #1d4ed8;
-    --blue-bg: #dbeafe;
-    --amber: #b45309;
-    --amber-bg: #fef3c7;
-    --purple: #6d28d9;
-    --purple-bg: #ede9fe;
-    --green: #15803d;
-    --green-bg: #dcfce7;
-    --red: #b91c1c;
-    --red-bg: #fee2e2;
-    --line: #64748b;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0e141b;
-      --card: #151d27;
-      --sub: #1b2532;
-      --border: #2a3748;
-      --fg: #e7edf4;
-      --muted: #9aa9bc;
-      --blue: #60a5fa;
-      --blue-bg: #172554;
-      --amber: #fbbf24;
-      --amber-bg: #451a03;
-      --purple: #c084fc;
-      --purple-bg: #3b0764;
-      --green: #4ade80;
-      --green-bg: #052e16;
-      --red: #f87171;
-      --red-bg: #450a0a;
-      --line: #94a3b8;
-    }
-  }
-  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; fill: var(--fg); }
-  .title { font-size: 18px; font-weight: 700; }
-  .h2 { font-size: 14px; font-weight: 700; }
-  .body { font-size: 12px; fill: var(--muted); }
-  .mono { font-size: 11.5px; fill: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .kpi { font-size: 12.5px; font-weight: 600; fill: var(--blue); }
-  .badge { font-size: 11px; font-weight: 600; fill: var(--muted); }
-</style>
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 780" width="1320" height="780" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
 <defs>
-  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--line)"/>
-  </marker>
+<marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+<path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+</marker>
+<marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+<path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+</marker>
 </defs>
-<rect width="1200" height="564" rx="12" fill="var(--bg)"/>
-
-<rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="52" class="title">术语、数学推导与课题证据的关系（Lean 4.36.0）</text>
-<rect x="752" y="30" width="408" height="32" rx="8" fill="var(--blue-bg)"/>
-<text x="956" y="51" text-anchor="middle" class="kpi">79 概念 · 181 定理 · 45 结构体 · 66 案例</text>
-
-<rect x="24" y="92" width="210" height="270" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
-<rect x="24" y="92" width="210" height="36" rx="10" fill="var(--blue-bg)"/>
-<text x="40" y="115" class="h2">L0 形式逻辑层</text>
-<text x="40" y="152" class="body">受控概念: 22 项</text>
-<text x="40" y="182" class="body">核心定理: 20 条</text>
-<text x="40" y="212" class="body">机制案例: 15 条</text>
-<text x="40" y="242" class="body">商映射 · 条件角色 · 勘误</text>
-<text x="40" y="272" class="body">词类 G1 至 G5 · 类型多态</text>
-
-<rect x="262" y="92" width="228" height="270" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
-<rect x="262" y="92" width="228" height="36" rx="10" fill="var(--blue-bg)"/>
-<text x="278" y="115" class="h2">L1 多态数学层</text>
-<text x="278" y="152" class="body">受控概念: 32 项</text>
-<text x="278" y="180" class="body">核心定理: 60 条</text>
-<text x="278" y="208" class="body">机制案例: 27 条</text>
-<text x="278" y="236" class="body">凸域 · 投影 · 分裂 · 流形</text>
-<text x="278" y="264" class="body">一致稳定 · 近似非结合</text>
-<text x="278" y="292" class="body">L1.Int 被依赖 = 0</text>
-
-<rect x="518" y="92" width="246" height="122" rx="10" fill="var(--card)" stroke="var(--amber)" stroke-width="1.5"/>
-<rect x="518" y="92" width="246" height="34" rx="10" fill="var(--amber-bg)"/>
-<text x="534" y="114" class="h2">L2H 连续介质可选假设</text>
-<text x="534" y="148" class="body">概念 13 · 核心定理 24 · 案例 13</text>
-<text x="534" y="172" class="body">H 类可选假设: 9 项（均含待定项）</text>
-<text x="534" y="196" class="body">控制体 · 跳跃 · 闭合 · REV</text>
-
-<rect x="530" y="219" width="222" height="20" rx="6" fill="var(--sub)" stroke="var(--border)" stroke-dasharray="4 3"/>
-<text x="641" y="233" text-anchor="middle" class="badge">L2H ∥ L2E 并行（互不引用）</text>
-
-<rect x="518" y="244" width="246" height="118" rx="10" fill="var(--card)" stroke="var(--purple)" stroke-width="1.5"/>
-<rect x="518" y="244" width="246" height="34" rx="10" fill="var(--purple-bg)"/>
-<text x="534" y="266" class="h2">L2E 观测与全周期成本</text>
-<text x="534" y="298" class="body">概念 8 · 核心定理 17 · 案例 11</text>
-<text x="534" y="322" class="body">同源不可分 · 单因子消融</text>
-<text x="534" y="346" class="body">强基线覆盖 · N 次摊销成本</text>
-
-<rect x="792" y="92" width="190" height="270" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
-<rect x="792" y="92" width="190" height="36" rx="10" fill="var(--green-bg)"/>
-<text x="808" y="115" class="h2">L3 课题活档案</text>
-<text x="808" y="152" class="body">.cae/project_anchors</text>
-<text x="808" y="182" class="body">四节单源指针结构</text>
-<text x="808" y="212" class="body">audit-anchors 核验</text>
-<text x="808" y="242" class="body">课题证据单独保存</text>
-<text x="808" y="272" class="body">指向现役数据清单</text>
-
-<rect x="1002" y="92" width="174" height="270" rx="10" fill="var(--card)" stroke="var(--red)" stroke-width="1.5" stroke-dasharray="5 3"/>
-<rect x="1002" y="92" width="174" height="36" rx="10" fill="var(--red-bg)"/>
-<text x="1018" y="115" class="h2">X 禁用隔离层</text>
-<text x="1018" y="156" class="body">禁用含混词: 4 项</text>
-<text x="1018" y="188" class="body">有效概念依赖 = 0</text>
-<text x="1018" y="220" class="body">文稿与词表检查</text>
-<text x="1018" y="252" class="body">不参与有效推理</text>
-
-<line x1="234" y1="227" x2="260" y2="227" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 490 190 L 504 190 L 504 153 L 516 153" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 490 264 L 504 264 L 504 303 L 516 303" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 764 153 L 778 153 L 778 205 L 790 205" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 764 303 L 778 303 L 778 249 L 790 249" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-
-<rect x="24" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="408" class="h2">Lean 4.36.0 内核重放与带类型相继式演算核</text>
-<text x="42" y="434" class="body">三模块定理: 核心 121 + 导出 41 + 见证 19 = 181 ｜ Nonempty 45/45</text>
-<text x="42" y="458" class="body">check-ir · 规则、缺失前提和有限模型 export-packet · 原文核对</text>
-<text x="42" y="482" class="body">允许公理: propext, Classical.choice, Quot.sound ｜ 自定义公理 = 0</text>
-
-<rect x="612" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="630" y="408" class="h2">课题基准更新流程</text>
-<text x="630" y="434" class="body">1. 先同步并核对状态，再用 since 只读查阅指定时间段</text>
-<text x="630" y="458" class="body">2. 区分公共假设和课题数据 3. 整理四节草案</text>
-<text x="630" y="482" class="body">4. 核查草案和证据完整性 5. 经用户确认后替换正本</text>
-
-<rect x="24" y="522" width="1152" height="26" rx="6" fill="var(--sub)"/>
-<text x="600" y="539" text-anchor="middle" class="mono">导出核对 · cae_axioms.py export-panorama --check 离线查询 · docs/assets/axiom-machine-panorama.html</text>
+<rect x="0" y="0" width="1320" height="780" fill="#0b1120"/>
+<text x="36" y="38" fill="#f8fafc" font-size="20" font-weight="700">三维单向无环公理图（cae-axioms · 13 学科扇区 × 4 贯穿底线）</text>
+<text x="36" y="60" fill="#94a3b8" font-size="12">125 现役概念（P/D/T/H）· 585 条单向边（Z=0..7）· 135 案例 · Lean 4.36.0 内核重放 349 公开定理 / 78 多态结构</text>
+<line x1="68" y1="95" x2="68" y2="625" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-gray)"/>
+<text x="60" y="118" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">逻辑根</text>
+<text x="60" y="212" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">纯数学</text>
+<text x="60" y="368" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">物理机器</text>
+<text x="60" y="532" text-anchor="end" fill="#818cf8" font-size="10.5" font-weight="700">深层合流</text>
+<g><rect x="90" y="86" width="860" height="56" rx="8" fill="#111827" stroke="#2563eb" stroke-width="1.6"/><rect x="90" y="86" width="6" height="56" rx="3" fill="#2563eb"/><text x="104" y="108" fill="#f1f5f9" font-size="12.5" font-weight="700">数理逻辑与商映射可辨识</text><text x="104" y="128" fill="#94a3b8" font-size="10.5">25 词条 · Z=0..4 · 零 Int/Nat/Bool · 语义三态 · 爆炸原理 · 商映射可辨识</text></g>
+<g><rect x="90" y="176" width="164" height="62" rx="8" fill="#111827" stroke="#0891b2" stroke-width="1.6"/><rect x="90" y="176" width="6" height="62" rx="3" fill="#0891b2"/><text x="102" y="196" fill="#f1f5f9" font-size="11.5" font-weight="700">代数、预层与非对易</text><text x="102" y="214" fill="#94a3b8" font-size="10">18 词条 · Z=0..5</text><text x="102" y="229" fill="#cbd5e1" font-size="10">预层粘合与导子</text></g>
+<g><rect x="264" y="176" width="164" height="62" rx="8" fill="#111827" stroke="#0d9488" stroke-width="1.6"/><rect x="264" y="176" width="6" height="62" rx="3" fill="#0d9488"/><text x="276" y="196" fill="#f1f5f9" font-size="11.5" font-weight="700">微分流形与黎曼分岔</text><text x="276" y="214" fill="#94a3b8" font-size="10">8 词条 · Z=0..4</text><text x="276" y="229" fill="#cbd5e1" font-size="10">斯托克斯与黎曼</text></g>
+<g><rect x="438" y="176" width="164" height="62" rx="8" fill="#111827" stroke="#0e7490" stroke-width="1.6"/><rect x="438" y="176" width="6" height="62" rx="3" fill="#0e7490"/><text x="450" y="196" fill="#f1f5f9" font-size="11.5" font-weight="700">测度、滤子鞅与随机</text><text x="450" y="214" fill="#94a3b8" font-size="10">7 词条 · Z=4..7</text><text x="450" y="229" fill="#cbd5e1" font-size="10">鞅塔律与伊藤 SDE</text></g>
+<g><rect x="612" y="176" width="164" height="62" rx="8" fill="#111827" stroke="#059669" stroke-width="1.6"/><rect x="612" y="176" width="6" height="62" rx="3" fill="#059669"/><text x="624" y="196" fill="#f1f5f9" font-size="11.5" font-weight="700">参数流形与广义规划</text><text x="624" y="214" fill="#94a3b8" font-size="10">10 词条 · Z=0..5</text><text x="624" y="229" fill="#cbd5e1" font-size="10">流形与全局下界</text></g>
+<g><rect x="786" y="176" width="164" height="62" rx="8" fill="#111827" stroke="#16a34a" stroke-width="1.6"/><rect x="786" y="176" width="6" height="62" rx="3" fill="#16a34a"/><text x="798" y="196" fill="#f1f5f9" font-size="11.5" font-weight="700">泛函分析与赋距空间</text><text x="798" y="214" fill="#94a3b8" font-size="10">9 词条 · Z=3..5</text><text x="798" y="229" fill="#cbd5e1" font-size="10">正定赋距与收敛</text></g>
+<g><rect x="90" y="286" width="198" height="62" rx="8" fill="#111827" stroke="#ca8a04" stroke-width="1.6"/><rect x="90" y="286" width="6" height="62" rx="3" fill="#ca8a04"/><text x="102" y="306" fill="#f1f5f9" font-size="11.5" font-weight="700">广义相对论与动态度规</text><text x="102" y="324" fill="#94a3b8" font-size="10">3 词条 · Z=3..5</text><text x="102" y="339" fill="#cbd5e1" font-size="10">动态弯曲度规</text></g>
+<g><rect x="310" y="286" width="198" height="62" rx="8" fill="#111827" stroke="#d97706" stroke-width="1.6"/><rect x="310" y="286" width="6" height="62" rx="3" fill="#d97706"/><text x="322" y="306" fill="#f1f5f9" font-size="11.5" font-weight="700">量子力学与投影反作用</text><text x="322" y="324" fill="#94a3b8" font-size="10">2 词条 · Z=4..5</text><text x="322" y="339" fill="#cbd5e1" font-size="10">投影测量反作用</text></g>
+<g><rect x="531" y="286" width="198" height="62" rx="8" fill="#111827" stroke="#ea580c" stroke-width="1.6"/><rect x="531" y="286" width="6" height="62" rx="3" fill="#ea580c"/><text x="543" y="306" fill="#f1f5f9" font-size="11.5" font-weight="700">理性力学与本构端口</text><text x="543" y="324" fill="#94a3b8" font-size="10">18 词条 · Z=3..7</text><text x="543" y="339" fill="#cbd5e1" font-size="10">外通量与本构端口</text></g>
+<g><rect x="752" y="286" width="198" height="62" rx="8" fill="#111827" stroke="#dc2626" stroke-width="1.6"/><rect x="752" y="286" width="6" height="62" rx="3" fill="#dc2626"/><text x="764" y="306" fill="#f1f5f9" font-size="11.5" font-weight="700">混沌与正李雅普诺夫</text><text x="764" y="324" fill="#94a3b8" font-size="10">4 词条 · Z=4..6</text><text x="764" y="339" fill="#cbd5e1" font-size="10">正李雅普诺夫拉伸</text></g>
+<g><rect x="90" y="384" width="418" height="58" rx="8" fill="#111827" stroke="#db2777" stroke-width="1.6"/><rect x="90" y="384" width="6" height="58" rx="3" fill="#db2777"/><text x="104" y="406" fill="#f1f5f9" font-size="12.5" font-weight="700">连续 DAE/PDE 演化约束系统</text><text x="104" y="426" fill="#94a3b8" font-size="10.5">4 词条 · Z=3..4 · 连续 DAE/PDE 演化与代数约束残差系</text></g>
+<g><rect x="531" y="384" width="419" height="58" rx="8" fill="#111827" stroke="#7c3aed" stroke-width="1.6"/><rect x="531" y="384" width="6" height="58" rx="3" fill="#7c3aed"/><text x="545" y="406" fill="#f1f5f9" font-size="12.5" font-weight="700">冯·诺依曼有限计算机器算术</text><text x="545" y="426" fill="#94a3b8" font-size="10.5">2 词条 · Z=3..4 · 非结合截断破缺与整数格点精确超累加器</text></g>
+<g><rect x="90" y="496" width="860" height="62" rx="8" fill="#111827" stroke="#4f46e5" stroke-width="1.6"/><rect x="90" y="496" width="6" height="62" rx="3" fill="#4f46e5"/><text x="104" y="518" fill="#f1f5f9" font-size="12.5" font-weight="700">晚绑定求积载体、C0 错开参考与全成本</text><text x="104" y="538" fill="#94a3b8" font-size="10.5">15 词条 · Z=3..6 · 网格仅在此深层晚绑定 · 预层斯托克斯与 C0 零跃度错开参考汇合 · 只读观测与全周期成本</text></g>
+<line x1="172" y1="142" x2="172" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="346" y1="142" x2="346" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="520" y1="142" x2="520" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="694" y1="142" x2="694" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="868" y1="142" x2="868" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="172" y1="238" x2="189" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="346" y1="238" x2="409" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="520" y1="238" x2="590" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="694" y1="238" x2="650" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="868" y1="238" x2="851" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+<line x1="189" y1="348" x2="189" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>
+<line x1="409" y1="348" x2="409" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>
+<line x1="630" y1="348" x2="630" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>
+<line x1="851" y1="348" x2="851" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>
+<line x1="299" y1="442" x2="360" y2="492" stroke="#10b981" stroke-width="2" marker-end="url(#arr-ok)"/>
+<line x1="740" y1="442" x2="680" y2="492" stroke="#10b981" stroke-width="2" marker-end="url(#arr-ok)"/>
+<line x1="289" y1="317" x2="293" y2="317" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2,2"/>
+<circle cx="296" cy="317" r="2.5" fill="#0b1120" stroke="#f59e0b" stroke-width="1.5"/>
+<circle cx="303" cy="317" r="2.5" fill="#0b1120" stroke="#f59e0b" stroke-width="1.5"/>
+<line x1="306" y1="317" x2="309" y2="317" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2,2"/>
+<rect x="980" y="86" width="304" height="472" rx="10" fill="#111827" stroke="#263249" stroke-width="1.4"/>
+<text x="998" y="110" fill="#38bdf8" font-size="14" font-weight="700">四态逻辑与防倒灌判据</text>
+<line x1="998" y1="132" x2="1058" y2="132" stroke="#10b981" stroke-width="2.6" marker-end="url(#arr-ok)"/>
+<text x="1068" y="136" fill="#a7f3d0" font-size="12" font-weight="700">无矛盾单向多路径</text>
+<text x="998" y="154" fill="#cbd5e1" font-size="10.5">跨扇区路径严格满足 Z_上 &lt; Z_下，允许汇合</text>
+<line x1="998" y1="180" x2="1020" y2="180" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>
+<circle cx="1024" cy="180" r="3.8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.8"/>
+<circle cx="1038" cy="180" r="3.8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.8"/>
+<line x1="1042" y1="180" x2="1062" y2="180" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>
+<text x="1068" y="184" fill="#fde68a" font-size="12" font-weight="700">认识论不完备断口（3 处）</text>
+<text x="998" y="202" fill="#cbd5e1" font-size="10.5">GR∩QM 统一、DAE/PDE 误差、混沌超视界</text>
+<text x="998" y="218" fill="#fbbf24" font-size="10.5">可接受且保持语义待定，不触发矛盾</text>
+<line x1="998" y1="246" x2="1060" y2="246" stroke="#a855f7" stroke-width="2.2" stroke-dasharray="3,4"/>
+<circle cx="1029" cy="246" r="7.5" fill="#3b0764" stroke="#d8b4fe" stroke-width="1.4"/>
+<text x="1025" y="250" fill="#f3e8ff" font-size="10" font-weight="700">⊬</text>
+<text x="1068" y="250" fill="#e9d5ff" font-size="12" font-weight="700">已证数学非蕴涵（3 处）</text>
+<text x="998" y="268" fill="#cbd5e1" font-size="10.5">驻点⊬全局最优、求积⊬凸包、边缘⊬扩散律</text>
+<text x="998" y="284" fill="#d8b4fe" font-size="10.5">存在严格构造反例，须补齐独立前提证书</text>
+<line x1="998" y1="312" x2="1060" y2="312" stroke="#ef4444" stroke-width="2.6"/>
+<circle cx="1029" cy="312" r="7.5" fill="#7f1d1d" stroke="#fca5a5" stroke-width="1.4"/>
+<text x="1025" y="316" fill="#fecaca" font-size="10" font-weight="700">X</text>
+<text x="1068" y="316" fill="#fca5a5" font-size="12" font-weight="700">互斥冲突触发爆炸原理（4 对）</text>
+<text x="998" y="336" fill="#cbd5e1" font-size="10.5">GR 动态度规 ✕ 无源刚性平直时空背景</text>
+<text x="998" y="352" fill="#cbd5e1" font-size="10.5">量子投影反作用 ✕ 经典零反作用只读</text>
+<text x="998" y="368" fill="#cbd5e1" font-size="10.5">正李雅普诺夫发散 ✕ 全域一致收缩</text>
+<text x="998" y="384" fill="#cbd5e1" font-size="10.5">光滑零二次变差 ✕ 布朗正二次变差</text>
+<text x="998" y="402" fill="#fca5a5" font-size="10.5">同链共现即按 H1∧H2⊢⊥⊢∀Q 强制阻断</text>
+<line x1="998" y1="418" x2="1266" y2="418" stroke="#263249" stroke-width="1"/>
+<text x="998" y="438" fill="#93c5fd" font-size="12" font-weight="700">与配置仓库运行期代码解耦</text>
+<text x="998" y="458" fill="#94a3b8" font-size="10.5">本仓库 runtime/l0_core..l3_meta 仅是</text>
+<text x="998" y="476" fill="#94a3b8" font-size="10.5">有限上下文有损信道下的一条工程逻辑链。</text>
+<text x="998" y="498" fill="#94a3b8" font-size="10.5">交互版默认全收起 13 宏簇，支持按需展开、</text>
+<text x="998" y="516" fill="#94a3b8" font-size="10.5">逻辑锥折叠、多选合并拖动与回初始视角。</text>
+<rect x="90" y="590" width="1194" height="154" rx="10" fill="#111827" stroke="#263249" stroke-width="1.4"/>
+<text x="110" y="616" fill="#38bdf8" font-size="13.5" font-weight="700">四条底层全线贯穿脉络（跨全部 13 学科扇区）</text>
+<g><rect x="110" y="632" width="280" height="92" rx="8" fill="#0f172a" stroke="#0284c7" stroke-width="1.5"/><text x="122" y="660" fill="#f8fafc" font-size="12" font-weight="700">可知与不可知边界（86 词条）</text><text x="122" y="684" fill="#cbd5e1" font-size="11">可知、不可知与语义待定边界</text><text x="122" y="706" fill="#0284c7" font-size="10.5">knowability</text></g>
+<g><rect x="404" y="632" width="280" height="92" rx="8" fill="#0f172a" stroke="#7c3aed" stroke-width="1.5"/><text x="416" y="660" fill="#f8fafc" font-size="12" font-weight="700">有限计算机器与多项式收拢（8 词条）</text><text x="416" y="684" fill="#cbd5e1" font-size="11">冯·诺依曼有限机器与精确超累加</text><text x="416" y="706" fill="#7c3aed" font-size="10.5">finite_machine</text></g>
+<g><rect x="698" y="632" width="280" height="92" rx="8" fill="#0f172a" stroke="#059669" stroke-width="1.5"/><text x="710" y="660" fill="#f8fafc" font-size="12" font-weight="700">分层误差、可测残差与 C0 对照（80 词条）</text><text x="710" y="684" fill="#cbd5e1" font-size="11">残差、C0 错开参考与误差分层</text><text x="710" y="706" fill="#059669" font-size="10.5">error_residual</text></g>
+<g><rect x="992" y="632" width="272" height="92" rx="8" fill="#0f172a" stroke="#d97706" stroke-width="1.5"/><text x="1004" y="660" fill="#f8fafc" font-size="12" font-weight="700">合格证书达标与全生命周期成本（19 词条）</text><text x="1004" y="684" fill="#cbd5e1" font-size="11">合格证书达标与全生命周期成本</text><text x="1004" y="706" fill="#d97706" font-size="10.5">cost_vs_cert</text></g>
 </svg>

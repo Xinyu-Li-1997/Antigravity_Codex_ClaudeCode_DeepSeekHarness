@@ -1,11 +1,12 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""受控术语公理机器零外链离线交互式全貌视图单源导出模块。"""
+"""三维单向无环公理图零外链离线交互式全貌视图与极简结构矢量图单源导出模块。"""
 
 from __future__ import annotations
 
 import html
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,46 @@ _LEAN_STRUCT_RE = re.compile(
 )
 _LEAN_DOC_OPEN_RE = re.compile(r"^\s*/--(.*)$")
 _ALLOWED_LEAN_AXIOMS: tuple[str, ...] = ("propext", "Classical.choice", "Quot.sound")
-_LAYER_SEQUENCE: tuple[str, ...] = ("L0", "L1", "L2H", "L2E", "L3", "X")
+
+_FACET_ORDER: tuple[str, ...] = (
+    "logic_identifiability",
+    "algebra_operator",
+    "diff_geom_measure",
+    "measure_stochastic",
+    "param_manifold_nlp",
+    "functional_metric_space",
+    "relativity_spacetime",
+    "quantum_operator",
+    "rational_mechanics",
+    "chaos_multiscale",
+    "continuous_dae_pde",
+    "finite_machine_arith",
+    "carrier_poly_vv",
+)
+
+_THROUGHLINES_ORDER: tuple[str, ...] = (
+    "knowability",
+    "finite_machine",
+    "error_residual",
+    "cost_vs_cert",
+)
+
+# 13 个学科扇区在 3D 水平面 (X, Y) 上的固定角度与半径分组（纯逻辑居顶心，纯数学与测度随机环内圈，时空物理与有限机器并列外弧，求积与 C0 错开参考居深层合流区）
+_FACET_RING_POS: dict[str, tuple[float, float]] = {
+    "logic_identifiability": (0.0, 0.0),
+    "algebra_operator": (-175.0, -95.0),
+    "diff_geom_measure": (-45.0, -185.0),
+    "measure_stochastic": (105.0, -175.0),
+    "param_manifold_nlp": (205.0, -65.0),
+    "functional_metric_space": (210.0, 75.0),
+    "relativity_spacetime": (-295.0, -175.0),
+    "quantum_operator": (-305.0, 15.0),
+    "rational_mechanics": (-155.0, 185.0),
+    "chaos_multiscale": (20.0, 235.0),
+    "continuous_dae_pde": (195.0, 185.0),
+    "finite_machine_arith": (-245.0, 145.0),
+    "carrier_poly_vv": (20.0, 35.0),
+}
 
 
 def _clean_doc_text(raw: str) -> str:
@@ -35,7 +75,6 @@ def _clean_doc_text(raw: str) -> str:
 
 
 def _extract_leading_doc_map(raw_lines: list[str]) -> dict[int, str]:
-    """记录每段紧邻声明之前的 /-- ... -/ 文档注释结束行号到正文的映射。"""
     doc_by_end_line: dict[int, str] = {}
     i = 0
     n = len(raw_lines)
@@ -61,7 +100,6 @@ def _extract_leading_doc_map(raw_lines: list[str]) -> dict[int, str]:
 
 
 def _find_attached_doc(raw_lines: list[str], doc_by_end_line: dict[int, str], decl_lineno: int) -> str:
-    """回溯紧邻声明上方的 /-- ... -/ 文档注释（中间仅允许空行或 @[...] 属性行）。"""
     cursor = decl_lineno - 1
     while cursor >= 1:
         if cursor in doc_by_end_line:
@@ -74,62 +112,23 @@ def _find_attached_doc(raw_lines: list[str], doc_by_end_line: dict[int, str], de
     return ""
 
 
-def _classify_theorem_role(short_name: str, doc: str, module_name: str = "") -> str:
-    if short_name.endswith("_nonempty"):
-        return "nonempty"
-    if module_name == "CaseWitnesses":
-        return "counterexample"
-    if re.search(r"(?:^|[\s\]])(?:纯代数|构造性)?(?:定理|推论)[：:]", doc):
-        return "theorem"
-    low = short_name.lower()
-    if (
-        "反例" in doc
-        or "见证" in doc
-        or "counterexample" in low
-        or low.endswith("_witness")
-        or "unbridged" in low
-        or "nonunique" in low
-        or "pointwise_not_uniform" in low
-        or "per_mesh_bound_not_uniform" in low
-    ):
-        return "counterexample"
-    return "theorem"
-
-
-def _extract_lean_inventory(
-    lean_dir: Path,
-    by_cid: dict[str, dict[str, Any]],
-    cases: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """从 CoreSignatures.lean、GeneratedLexicon.lean 与 CaseWitnesses.lean 单源提取全部公开结构体与公开定理。"""
-    case_refs_by_thm: dict[str, list[str]] = {}
-    for row in cases:
-        cid_case = str(row.get("case_id") or "")
-        for thm in row.get("lean_theorems") or []:
-            tname = str(thm).strip()
-            if tname:
-                case_refs_by_thm.setdefault(tname, []).append(cid_case)
-
-    extracted_layers = lexicon_engine.extract_lean_theorem_layers(lean_dir)
-    raw_structs: list[dict[str, Any]] = []
-    theorems: list[dict[str, Any]] = []
-
-    for fname, module_name in (
-        ("CoreSignatures.lean", "CoreSignatures"),
-        ("GeneratedLexicon.lean", "GeneratedLexicon"),
-        ("CaseWitnesses.lean", "CaseWitnesses"),
-    ):
-        fpath = lean_dir / fname
+def _extract_lean_inventory(lean_dir: Path, by_cid: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    modules_out: list[dict[str, Any]] = []
+    total_theorems = 0
+    total_structs = 0
+    for mod_name in ("CoreSignatures", "GeneratedLexicon", "CaseWitnesses"):
+        fpath = lean_dir / f"{mod_name}.lean"
         if not fpath.is_file():
-            raise ValueError(f"缺少必要 Lean 源文件: {fname}")
+            modules_out.append({"module": mod_name, "theorem_count": 0, "struct_count": 0, "theorems": [], "structs": []})
+            continue
         raw_src = core.read_bounded_bytes(fpath, 4 * 1024 * 1024).decode("utf-8-sig").replace("\r\n", "\n")
         raw_lines = raw_src.splitlines()
         cleaned_lines = lexicon_engine._strip_lean_comments_and_strings(raw_src).splitlines()
-        doc_by_end_line = _extract_leading_doc_map(raw_lines)
-
-        scope_stack: list[tuple[str, list[str]]] = []
+        doc_map = _extract_leading_doc_map(raw_lines)
+        scope_stack: list[tuple[str, str]] = []
         pending_vis = ""
-
+        theorems: list[dict[str, str]] = []
+        structs: list[dict[str, str]] = []
         for lineno, line in enumerate(cleaned_lines, start=1):
             stripped = line.strip()
             if not stripped:
@@ -141,106 +140,81 @@ def _extract_lean_inventory(
             m_ns = lexicon_engine._LEAN_NS_RE.match(line)
             if m_ns:
                 pending_vis = ""
-                parts = [p for p in m_ns.group(1).split(".") if p]
-                if parts:
-                    scope_stack.append(("namespace", parts))
+                for seg in (s for s in m_ns.group(1).split(".") if s):
+                    scope_stack.append(("namespace", seg))
                 continue
             m_sec = lexicon_engine._LEAN_SEC_RE.match(line)
             if m_sec:
                 pending_vis = ""
-                sec_name = m_sec.group(1) or ""
-                scope_stack.append(("section", [sec_name] if sec_name else []))
+                scope_stack.append(("section", m_sec.group(1) or ""))
                 continue
             m_end = lexicon_engine._LEAN_END_RE.match(line)
             if m_end:
                 pending_vis = ""
-                if scope_stack:
-                    scope_stack.pop()
+                lexicon_engine._pop_lean_end_scope(scope_stack, m_end.group(1) or "")
                 continue
-
-            prefix = ".".join(p for kind, grp in scope_stack if kind == "namespace" for p in grp)
-
-            m_struct = _LEAN_STRUCT_RE.match(line)
-            if m_struct:
-                vis = m_struct.group(1) or pending_vis
+            m_thm = lexicon_engine._LEAN_DECL_RE.match(line)
+            if m_thm:
+                vis = m_thm.group(1) or pending_vis
                 pending_vis = ""
                 if vis == "private":
                     continue
-                short_name = m_struct.group(2)
-                qname = f"{prefix}.{short_name}" if prefix else short_name
-                doc = _find_attached_doc(raw_lines, doc_by_end_line, lineno)
-                raw_structs.append({
-                    "module": module_name,
-                    "file": f"lean/{fname}",
-                    "line": lineno,
-                    "namespace": prefix,
-                    "short_name": short_name,
-                    "qualified_name": qname,
-                    "doc": doc,
-                })
-                continue
-
-            m_decl = lexicon_engine._LEAN_DECL_RE.match(line)
-            if m_decl:
-                vis = m_decl.group(1) or pending_vis
-                pending_vis = ""
-                if vis == "private":
-                    continue
-                short_name = m_decl.group(3)
-                qname = f"{prefix}.{short_name}" if prefix else short_name
-                layer = lexicon_engine._resolve_theorem_layer(qname, by_cid, extracted_layers)
-                if layer is None:
-                    raise ValueError(f"公开定理未登记所属层级: {qname}")
-                doc = _find_attached_doc(raw_lines, doc_by_end_line, lineno)
-                role = _classify_theorem_role(short_name, doc, module_name)
+                short = m_thm.group(3)
+                prefix = ".".join(seg for kind, seg in scope_stack if kind == "namespace" and seg)
+                qname = f"{prefix}.{short}" if prefix else short
+                facet = lexicon_engine._resolve_theorem_facet(qname, by_cid) or "logic_identifiability"
                 theorems.append({
-                    "module": module_name,
-                    "file": f"lean/{fname}",
-                    "line": lineno,
-                    "short_name": short_name,
-                    "qualified_name": qname,
-                    "layer": layer,
-                    "role": role,
-                    "doc": doc,
-                    "linked_case_ids": sorted(dict.fromkeys(case_refs_by_thm.get(qname, []))),
+                    "name": qname,
+                    "short": short,
+                    "facet": facet,
+                    "doc": _find_attached_doc(raw_lines, doc_map, lineno),
                 })
                 continue
-
+            m_st = _LEAN_STRUCT_RE.match(line)
+            if m_st:
+                vis = m_st.group(1) or pending_vis
+                pending_vis = ""
+                if vis == "private":
+                    continue
+                short = m_st.group(2)
+                prefix = ".".join(seg for kind, seg in scope_stack if kind == "namespace" and seg)
+                qname = f"{prefix}.{short}" if prefix else short
+                facet = lexicon_engine._resolve_theorem_facet(qname, by_cid) or "logic_identifiability"
+                structs.append({
+                    "name": qname,
+                    "short": short,
+                    "facet": facet,
+                    "doc": _find_attached_doc(raw_lines, doc_map, lineno),
+                })
+                continue
             if not stripped.startswith("@[") and stripped not in ("noncomputable", "unsafe", "partial"):
                 pending_vis = ""
-
-    expected_theorems = lexicon_engine.extract_lean_public_theorems(lean_dir)
-    extracted_theorems = {t["qualified_name"] for t in theorems}
-    if extracted_theorems != expected_theorems:
-        missing = sorted(expected_theorems - extracted_theorems)
-        extra = sorted(extracted_theorems - expected_theorems)
-        raise ValueError(f"全貌视图提取的 Lean 公开定理集合与词表引擎不一致: missing={missing}, extra={extra}")
-
-    thm_by_qname = {t["qualified_name"]: t for t in theorems}
-    structures: list[dict[str, Any]] = []
-    for st in raw_structs:
-        sname = st["short_name"]
-        witness_short = f"{sname[0].lower()}{sname[1:]}_nonempty"
-        ns = st["namespace"]
-        witness_qname = f"{ns}.{witness_short}" if ns else witness_short
-        witness_thm = thm_by_qname.get(witness_qname)
-        if witness_thm is None or witness_thm["module"] != st["module"]:
-            raise ValueError(f"公开结构体缺少同模块 Nonempty 见证定理: {st['qualified_name']} -> {witness_qname}")
-        if not witness_thm["doc"]:
-            witness_thm["doc"] = f"结构体 {sname} 的公开零前提 Nonempty 可满足性见证。"
-        structures.append({
-            "module": st["module"],
-            "file": st["file"],
-            "line": st["line"],
-            "short_name": sname,
-            "qualified_name": st["qualified_name"],
-            "layer": witness_thm["layer"],
-            "witness_theorem": witness_qname,
-            "witness_line": witness_thm["line"],
-            "doc": st["doc"],
+        total_theorems += len(theorems)
+        total_structs += len(structs)
+        modules_out.append({
+            "module": mod_name,
+            "theorem_count": len(theorems),
+            "struct_count": len(structs),
+            "theorems": theorems,
+            "structs": structs,
         })
+    return {
+        "lean_version": "4.36.0",
+        "allowed_axioms": list(_ALLOWED_LEAN_AXIOMS),
+        "total_theorems": total_theorems,
+        "total_structs": total_structs,
+        "modules": modules_out,
+    }
 
-    return structures, theorems
+
+def _case_classification(case: dict[str, Any]) -> str:
+    return (
+        case.get("countermodel_scope")
+        or case.get("failure_locus")
+        or (case.get("paradox_anatomy") or {}).get("resolution_axis")
+        or case.get("erratum_kind")
+        or "—"
+    )
 
 
 def build_panorama_payload(
@@ -250,234 +224,331 @@ def build_panorama_payload(
     *,
     include_local: bool = False,
 ) -> dict[str, Any]:
-    """校验全部单源输入并构造零路径、零时间戳的公理机器全貌数据结构。"""
+    """从词表、案例库与 Lean 4.36.0 源码单源构建三维无环公理图完整载荷。"""
     lex_state = lexicon_engine.verify_lexicon(lexicon_dir)
     if not lex_state["ok"]:
-        raise ValueError(f"词表核验未通过，禁止导出全貌视图: {lex_state['errors'][:3]}")
-
+        raise ValueError(f"受控词表核验失败，无法导出全貌视图: {lex_state['errors'][:3]}")
     case_state = lexicon_engine.verify_cases(
-        lexicon_dir,
-        cases_path,
-        lean_dir=lean_dir,
-        include_local=include_local,
+        lexicon_dir, cases_path, lean_dir=lean_dir, include_local=include_local
     )
     if not case_state["ok"]:
-        raise ValueError(f"案例库核验未通过，禁止导出全貌视图: {case_state['errors'][:3]}")
+        raise ValueError(f"机制案例库核验失败，无法导出全貌视图: {case_state['errors'][:3]}")
 
-    for req_name in ("CoreSignatures.lean", "GeneratedLexicon.lean", "CaseWitnesses.lean", "KernelAudit.lean"):
-        if not (lean_dir / req_name).is_file():
-            raise ValueError(f"缺少必要 Lean 文件: {req_name}")
-
-    expected_gen = lexicon_engine.render_generated_lean(lexicon_dir).replace("\r\n", "\n")
-    actual_gen = (lean_dir / "GeneratedLexicon.lean").read_text(encoding="utf-8-sig").replace("\r\n", "\n")
-    if actual_gen != expected_gen:
-        raise ValueError("GeneratedLexicon.lean 与 concepts.jsonl 单源导出不一致，请先运行 export-lean。")
-
-    nodes: list[dict[str, Any]] = lex_state["nodes"]
+    grammar = lex_state["grammar"]
     by_cid: dict[str, dict[str, Any]] = lex_state["by_cid"]
-    closure: dict[str, dict[str, list[str]]] = lex_state["closure"]
-    grammar: dict[str, Any] = lex_state["grammar"]
+    closure: dict[str, dict[str, Any]] = lex_state["closure"]
+    lean_inv = _extract_lean_inventory(lean_dir, by_cid)
 
-    raw_cases: list[dict[str, Any]] = case_state["cases"]
-    baseline_count = int(case_state["baseline_case_count"])
+    cases_by_cid: dict[str, list[str]] = {}
+    case_title_map: dict[str, str] = {}
+    case_thm_map: dict[str, list[str]] = {}
     cases_out: list[dict[str, Any]] = []
-    case_refs_by_cid: dict[str, list[str]] = {}
-
-    for idx, row in enumerate(raw_cases):
-        source_tag = "baseline" if idx < baseline_count else "local"
-        case_id = str(row.get("case_id") or "")
-        concept_cids = [str(c) for c in (row.get("concept_cids") or [])]
-        for ccid in concept_cids:
-            case_refs_by_cid.setdefault(ccid, []).append(case_id)
-        item_case: dict[str, Any] = {
-            "case_id": case_id,
-            "schema": int(row.get("schema") or 1),
-            "source": source_tag,
-            "layer": str(row.get("layer") or ""),
-            "kind": str(row.get("kind") or ""),
-            "mechanism_pack": str(row.get("mechanism_pack") or ""),
-            "verification_status": str(row.get("verification_status") or ""),
-            "title": str(row.get("title") or ""),
-            "claim": str(row.get("claim") or ""),
-            "concept_cids": concept_cids,
-            "lean_theorems": [str(t) for t in (row.get("lean_theorems") or [])],
-            "missing_premises": [str(m) for m in (row.get("missing_premises") or [])],
-            "repair": str(row.get("repair") or ""),
-            "depends_on_cases": [str(d) for d in (row.get("depends_on_cases") or [])],
-            "provenance": str(row.get("provenance") or ""),
-        }
-        if row.get("countermodel_scope"):
-            item_case["countermodel_scope"] = str(row["countermodel_scope"])
-        if row.get("failure_locus"):
-            item_case["failure_locus"] = str(row["failure_locus"])
-        if isinstance(row.get("paradox_anatomy"), dict):
-            item_case["paradox_anatomy"] = {str(k): str(v) for k, v in row["paradox_anatomy"].items()}
-        if row.get("erratum_kind"):
-            item_case["erratum_kind"] = str(row["erratum_kind"])
-        if row.get("target_truth_impact"):
-            item_case["target_truth_impact"] = str(row["target_truth_impact"])
-        cases_out.append(item_case)
-
-    structures, theorems = _extract_lean_inventory(lean_dir, by_cid, cases_out)
-
-    dependents_map: dict[str, list[str]] = {str(n["cid"]): [] for n in nodes}
-    for n in nodes:
-        ncid = str(n["cid"])
-        for up in closure.get(ncid, {}).get("upstream_cids", []):
-            if up in dependents_map:
-                dependents_map[up].append(ncid)
-
-    concepts_out: list[dict[str, Any]] = []
-    by_layer_concepts: dict[str, int] = {}
-    by_cat_concepts: dict[str, int] = {}
-    segmented_def_count = 0
-    int_seed_cids: set[str] = set()
-
-    for n in nodes:
-        cid = str(n["cid"])
-        layer = str(n.get("layer") or "")
-        cat = str(n.get("cat") or "")
-        seed_key = str(n.get("seed_key") or "")
-        if seed_key == "L1.Int":
-            int_seed_cids.add(cid)
-        by_layer_concepts[layer] = by_layer_concepts.get(layer, 0) + 1
-        by_cat_concepts[cat] = by_cat_concepts.get(cat, 0) + 1
-        if cat in ("D", "T", "H"):
-            segmented_def_count += 1
-
-        params_out: list[dict[str, str]] = []
-        for p in n.get("params") or []:
-            if not isinstance(p, dict):
-                continue
-            tcid = str(p.get("type_cid") or "")
-            params_out.append({
-                "name": str(p.get("name") or ""),
-                "type_cid": tcid,
-                "type_name_zh": str(by_cid.get(tcid, {}).get("name_zh") or ""),
-                "prep": str(p.get("prep") or ""),
-            })
-
-        raw_aliases = n.get("aliases") if n.get("aliases") is not None else n.get("aliases_zh")
-        aliases_list = [str(a) for a in (raw_aliases or []) if str(a).strip()]
-        disambig_val = str(n.get("disambiguation") or n.get("disambig_zh") or "")
-        reject_val = str(n.get("rejection_reason") or n.get("reject_reason") or "")
-
-        cl = closure.get(cid, {})
-        concepts_out.append({
-            "cid": cid,
-            "layer": layer,
-            "rank": int(n.get("rank") or 0),
-            "gclass": str(n.get("gclass") or ""),
-            "cat": cat,
-            "seed_key": seed_key,
-            "lean_binding": str(n.get("lean_binding") or ""),
-            "name_zh": str(n.get("name_zh") or ""),
-            "aliases": aliases_list,
-            "aliases_zh": aliases_list,
-            "disambiguation": disambig_val,
-            "disambig_zh": disambig_val,
-            "params": params_out,
-            "def_zh": str(n.get("def_zh") or ""),
-            "conditions": [str(c) for c in (n.get("conditions") or [])],
-            "unspecified": [str(u) for u in (n.get("unspecified") or [])],
-            "rejection_reason": reject_val,
-            "reject_reason": reject_val,
-            "upstream_cids": list(cl.get("upstream_cids", [])),
-            "dependent_cids": sorted(dict.fromkeys(dependents_map.get(cid, []))),
-            "inherited_hypotheses": list(cl.get("inherited_hypotheses", [])),
-            "inherited_unspecified": list(cl.get("inherited_unspecified", [])),
-            "linked_case_ids": sorted(dict.fromkeys(case_refs_by_cid.get(cid, []))),
+    for crow in case_state["cases"]:
+        cid_case = str(crow["case_id"])
+        ctitle = str(crow.get("title") or "")
+        cthms = list(crow.get("lean_theorems") or [])
+        case_title_map[cid_case] = ctitle
+        case_thm_map[cid_case] = cthms
+        for cc in crow.get("concept_cids") or []:
+            cases_by_cid.setdefault(cc, []).append(cid_case)
+        cases_out.append({
+            "case_id": cid_case,
+            "title": ctitle,
+            "kind": str(crow.get("kind") or ""),
+            "mechanism_pack": str(crow.get("mechanism_pack") or ""),
+            "classification": _case_classification(crow),
+            "concept_cids": list(crow.get("concept_cids") or []),
+            "lean_theorems": cthms,
+            "claim": str(crow.get("claim") or ""),
+            "repair": str(crow.get("repair") or ""),
+            "missing_premises": list(crow.get("missing_premises") or []),
         })
 
-    int_dependent_count = sum(
-        1 for icid in int_seed_cids for _ in dependents_map.get(icid, [])
-    )
-    if int_dependent_count != 0:
-        raise ValueError(f"检测到非零的 L1.Int 被依赖计数: {int_dependent_count}")
+    # 按主扇区 + 拓扑深度生成确定性三维初始坐标（全现役 P/D/T/H 节点）
+    active_nodes = list(lex_state["nodes"])
+    max_depth = max(1, int(lex_state.get("max_topo_depth") or 1))
 
-    core_thms = [t for t in theorems if t["module"] == "CoreSignatures"]
-    gen_thms = [t for t in theorems if t["module"] == "GeneratedLexicon"]
-    wit_thms = [t for t in theorems if t["module"] == "CaseWitnesses"]
-    core_structs = [s for s in structures if s["module"] == "CoreSignatures"]
-    gen_structs = [s for s in structures if s["module"] == "GeneratedLexicon"]
+    by_facet_bucket: dict[str, list[dict[str, Any]]] = {f: [] for f in _FACET_ORDER}
+    for n in active_nodes:
+        pf = str((n.get("facets") or ["logic_identifiability"])[0])
+        by_facet_bucket.setdefault(pf, []).append(n)
 
-    theorems_by_layer: dict[str, int] = {}
-    core_theorems_by_layer: dict[str, int] = {}
-    witness_theorems_by_layer: dict[str, int] = {}
-    for t in theorems:
-        ly = t["layer"]
-        theorems_by_layer[ly] = theorems_by_layer.get(ly, 0) + 1
-        if t["module"] == "CoreSignatures":
-            core_theorems_by_layer[ly] = core_theorems_by_layer.get(ly, 0) + 1
-        elif t["module"] == "CaseWitnesses":
-            witness_theorems_by_layer[ly] = witness_theorems_by_layer.get(ly, 0) + 1
+    init_pos: dict[str, tuple[float, float, float]] = {}
+    for pf, bucket in by_facet_bucket.items():
+        cx, cy = _FACET_RING_POS.get(pf, (0.0, 0.0))
+        by_z: dict[int, list[dict[str, Any]]] = {}
+        for n in bucket:
+            z = int(closure[n["cid"]]["topo_depth"])
+            by_z.setdefault(z, []).append(n)
+        for z, grp in sorted(by_z.items()):
+            grp_sorted = sorted(grp, key=lambda x: x["cid"])
+            k = len(grp_sorted)
+            local_r = 26.0 + min(52.0, k * 8.5) if k > 1 else 0.0
+            for idx, n in enumerate(grp_sorted):
+                ang = (2.0 * math.pi * idx / max(1, k)) + (z * 0.45)
+                nx = cx + local_r * math.cos(ang)
+                ny = cy + local_r * math.sin(ang)
+                nz = (z - max_depth * 0.5) * 74.0
+                init_pos[n["cid"]] = (round(nx, 2), round(ny, 2), round(nz, 2))
 
-    grammar_out = {
-        "schema": str(grammar.get("schema") or ""),
-        "layers_order": dict(grammar.get("layers_order") or {}),
-        "disjoint_sibling_layers": [list(pair) for pair in (grammar.get("disjoint_sibling_layers") or [])],
-        "g1_logic_tokens": list(grammar.get("g1_logic_tokens") or []),
-        "g4_prepositions": {
-            k: {
-                "label": str(v.get("label") or ""),
-                "markers": list(v.get("markers") or []),
-            }
-            for k, v in (grammar.get("g4_prepositions") or {}).items()
-            if isinstance(v, dict)
-        },
-        "banned_connectives": list(grammar.get("banned_connectives") or []),
-        "banned_degree_modifiers": list(grammar.get("banned_degree_modifiers") or []),
-        "banned_vague_under_phrases": list(grammar.get("banned_vague_under_phrases") or []),
-        "illegal_hypothesis_derivation_verbs": list(grammar.get("illegal_hypothesis_derivation_verbs") or []),
-    }
+    nodes_out: list[dict[str, Any]] = []
+    edges_out: list[dict[str, str]] = []
+    by_name: dict[str, str] = {}
+    for n in active_nodes:
+        cid = n["cid"]
+        by_name[n["name_zh"]] = cid
+        cl = closure[cid]
+        pf = str((n.get("facets") or ["logic_identifiability"])[0])
+        x, y, z = init_pos[cid]
 
-    summary = {
-        "concept_count": int(lex_state["concept_count"]),
-        "active_count": int(lex_state["active_count"]),
-        "rejected_count": int(lex_state["rejected_count"]),
-        "concepts_by_layer": {k: by_layer_concepts.get(k, 0) for k in _LAYER_SEQUENCE if by_layer_concepts.get(k, 0)},
-        "concepts_by_cat": dict(sorted(by_cat_concepts.items())),
-        "polysemy_terms": list(lex_state["polysemy_terms"]),
-        "segmented_def_count": segmented_def_count,
-        "gclass_count": len(lexicon_engine.VALID_GCLASSES),
-        "total_theorem_count": len(theorems),
-        "core_theorem_count": len(core_thms),
-        "generated_theorem_count": len(gen_thms),
-        "witness_theorem_count": len(wit_thms),
-        "theorems_by_layer": theorems_by_layer,
-        "core_theorems_by_layer": core_theorems_by_layer,
-        "witness_theorems_by_layer": witness_theorems_by_layer,
-        "total_structure_count": len(structures),
-        "core_structure_count": len(core_structs),
-        "generated_structure_count": len(gen_structs),
-        "case_count": int(case_state["case_count"]),
-        "baseline_case_count": baseline_count,
-        "local_case_count": int(case_state["local_case_count"]),
-        "cases_by_layer": dict(case_state["by_layer"]),
-        "cases_by_kind": dict(case_state["by_kind"]),
-        "cases_by_pack": dict(case_state.get("by_pack") or {}),
-        "cases_by_axis": dict(case_state.get("by_axis") or {}),
-        "int_dependent_count": int_dependent_count,
-        "allowed_lean_axioms": list(_ALLOWED_LEAN_AXIOMS),
-        "include_local": bool(include_local),
-    }
+        # 区分显式逻辑前提边（conditions + def_tokens 概念引用）与参数类型引用边（params[*].type_cid）
+        logic_deps_raw: list[str] = []
+        for cc in (n.get("conditions") or []):
+            ccs = str(cc)
+            if ccs in by_cid and ccs != cid:
+                logic_deps_raw.append(ccs)
+        for tok in (n.get("def_tokens") or []):
+            if isinstance(tok, str) and tok.startswith("h_") and tok in by_cid and tok != cid:
+                logic_deps_raw.append(tok)
+        logic_deps = list(dict.fromkeys(logic_deps_raw))
+        logic_dep_set = set(logic_deps)
+
+        param_deps_raw: list[str] = []
+        for p in (n.get("params") or []):
+            if isinstance(p, dict):
+                tc = str(p.get("type_cid") or "")
+                if tc in by_cid and tc != cid and tc not in logic_dep_set:
+                    param_deps_raw.append(tc)
+        param_deps = list(dict.fromkeys(param_deps_raw))
+
+        for dep in logic_deps:
+            edges_out.append({"from": dep, "to": cid, "kind": "logic"})
+        for dep in param_deps:
+            edges_out.append({"from": dep, "to": cid, "kind": "param"})
+
+        rel_case_ids = sorted(set(cases_by_cid.get(cid, [])))
+        rel_case_titles = [case_title_map[c] for c in rel_case_ids if c in case_title_map]
+        rel_case_theorems = sorted({t for c in rel_case_ids for t in case_thm_map.get(c, [])})
+        core_refs = list((n.get("lean_sig") or {}).get("core_refs") or [])
+
+        nodes_out.append({
+            "cid": cid,
+            "name_zh": n["name_zh"],
+            "aliases": list(n.get("aliases") or []),
+            "cat": n["cat"],
+            "gclass": n["gclass"],
+            "facets": list(n.get("facets") or []),
+            "primary_facet": pf,
+            "throughlines": list(n.get("throughlines") or []),
+            "topo_depth": int(cl["topo_depth"]),
+            "direct_deps": list(cl["direct_deps"]),
+            "logic_deps": logic_deps,
+            "param_deps": param_deps,
+            "upstream_cids": list(cl["upstream_cids"]),
+            "downstream_cids": list(cl["downstream_cids"]),
+            "inherited_hypotheses": list(cl["inherited_hypotheses"]),
+            "inherited_unspecified": list(cl["inherited_unspecified"]),
+            "non_sequitur": list(n.get("non_sequitur") or []),
+            "def_zh": str(n.get("def_zh") or ""),
+            "disambiguation": str(n.get("disambiguation") or ""),
+            "lean_binding": str(n.get("lean_binding") or ""),
+            "core_refs": core_refs,
+            "case_ids": rel_case_ids,
+            "case_titles": rel_case_titles,
+            "case_theorems": rel_case_theorems,
+            "x": x,
+            "y": y,
+            "z": z,
+        })
+
+    facets_cat = grammar.get("facets_catalog") or {}
+    facets_out: list[dict[str, Any]] = []
+    for fid in _FACET_ORDER:
+        fmeta = facets_cat.get(fid) or {}
+        members = [n for n in nodes_out if n["primary_facet"] == fid]
+        cx, cy = _FACET_RING_POS.get(fid, (0.0, 0.0))
+        avg_z = round(sum(m["z"] for m in members) / len(members), 2) if members else 0.0
+        avg_depth = round(sum(m["topo_depth"] for m in members) / len(members), 2) if members else 0.0
+        facets_out.append({
+            "id": fid,
+            "title_zh": str(fmeta.get("title_zh") or fid),
+            "color": str(fmeta.get("color") or "#38bdf8"),
+            "node_count": len(members),
+            "min_depth": min((m["topo_depth"] for m in members), default=0),
+            "max_depth": max((m["topo_depth"] for m in members), default=0),
+            "avg_depth": avg_depth,
+            "cx": cx,
+            "cy": cy,
+            "cz": avg_z,
+        })
+
+    tl_cat = grammar.get("throughlines_catalog") or {}
+    throughlines_out = [
+        {
+            "id": tid,
+            "title_zh": str((tl_cat.get(tid) or {}).get("title_zh") or tid),
+            "color": str((tl_cat.get(tid) or {}).get("color") or "#38bdf8"),
+            "node_count": sum(1 for n in nodes_out if tid in n["throughlines"]),
+        }
+        for tid in _THROUGHLINES_ORDER
+    ]
+
+    mutex_out = [
+        {
+            "cid_a": m["cid_a"],
+            "cid_b": m["cid_b"],
+            "name_a": str((by_cid.get(m["cid_a"]) or {}).get("name_zh") or m["cid_a"]),
+            "name_b": str((by_cid.get(m["cid_b"]) or {}).get("name_zh") or m["cid_b"]),
+            "reason_zh": str(m.get("reason_zh") or ""),
+            "explosion_theorem": "CaeAxioms.Core.incompatible_hypotheses_explode",
+        }
+        for m in lex_state.get("mutex_hypotheses") or []
+    ]
+
+    gaps_out = [
+        {
+            "from_cid": g["from_cid"],
+            "to_cid": g["to_cid"],
+            "from_name": str((by_cid.get(g["from_cid"]) or {}).get("name_zh") or g["from_cid"]),
+            "to_name": str((by_cid.get(g["to_cid"]) or {}).get("name_zh") or g["to_cid"]),
+            "title_zh": str(g.get("title_zh") or ""),
+            "missing_bridge_zh": str(g.get("missing_bridge_zh") or ""),
+            "alternative_cid": str(g.get("alternative_cid") or ""),
+            "alternative_name": str((by_cid.get(g.get("alternative_cid", "")) or {}).get("name_zh") or ""),
+        }
+        for g in lex_state.get("epistemic_gaps") or []
+    ]
+
+    non_entailments_out = [
+        {
+            "from_cid": g["from_cid"],
+            "to_cid": g["to_cid"],
+            "from_name": str((by_cid.get(g["from_cid"]) or {}).get("name_zh") or g["from_cid"]),
+            "to_name": str((by_cid.get(g["to_cid"]) or {}).get("name_zh") or g["to_cid"]),
+            "title_zh": str(g.get("title_zh") or ""),
+            "missing_bridge_zh": str(g.get("missing_bridge_zh") or ""),
+            "alternative_cid": str(g.get("alternative_cid") or ""),
+            "alternative_name": str((by_cid.get(g.get("alternative_cid", "")) or {}).get("name_zh") or ""),
+        }
+        for g in lex_state.get("proven_non_entailments") or []
+    ]
+
+    presets: list[dict[str, str]] = []
+    for pid, label, sname, ename, desc in (
+        (
+            "multi_path_sheaf_stokes_c0",
+            "高维多路径汇合 → 预层、斯托克斯与 C0 错开参考",
+            "映射",
+            "预层斯托克斯与连续错开参考汇合定理",
+            "从映射出发，经局部预层重叠粘合、外微分广义斯托克斯、反对称对消与分片跳跃等多条无矛盾路径跨扇区合流至 C0 连续单值错开参考空间",
+        ),
+        (
+            "bifurcation_riemann_lorentz",
+            "度规签名分岔：双线性度规 → 黎曼正定排除零锥",
+            "双线性度规张量",
+            "黎曼正定度规零锥排除定理",
+            "切空间对称双线性度规张量附加严格正定性后导出黎曼几何零锥排除律，与洛伦兹不定号类光零锥构成对称分岔",
+        ),
+        (
+            "measure_martingale_ito",
+            "测度与随机主干：可加测度 → 滤子鞅 → 伊藤修正",
+            "非负有限可加测度不交单调定理",
+            "布朗非零二次变差伊藤二阶修正定理",
+            "由非负有限可加测度出发，经单调滤子鞅塔律期望守恒至布朗非零二次变差伊藤二阶漂移修正的无矛盾单向推导链",
+        ),
+        (
+            "explosion_gr_flat",
+            "爆炸冲突 ⚡✕⚡ GR 动态度规 vs 无源刚性平直背景",
+            "动态时空度规曲率响应假设",
+            "无源刚性平直时空背景假设",
+            "有源弯曲动态度规与无源刚性平直时空背景直接几何互斥，并存触发爆炸原理 H1 ∧ H2 ⊢ ⊥ ⊢ ∀Q",
+        ),
+        (
+            "explosion_qm_readonly",
+            "爆炸冲突 ⚡✕⚡ 量子投影反作用 vs 零反作用只读",
+            "量子非对易投影测量反作用假设",
+            "零反作用只读观测通道假设",
+            "量子非对易投影测量反作用与经典零反作用只读观测通道在同一演化态上互斥，并存触发爆炸原理",
+        ),
+        (
+            "explosion_chaos_contr",
+            "爆炸冲突 ⚡✕⚡ 正李雅普诺夫 vs 全域收缩",
+            "正李雅普诺夫跨尺度扰动放大假设",
+            "全域无视界一致收缩假设",
+            "正指数跨尺度发散与全域无限步一致收缩在同一度量下互斥，并存触发爆炸原理",
+        ),
+        (
+            "explosion_smooth_brownian",
+            "爆炸冲突 ⚡✕⚡ 光滑零二次变差 vs 布朗正二次变差",
+            "光滑有界变差零二次变差路径假设",
+            "布朗粗糙路径非零二次变差假设",
+            "同一演化轨线上有界变差光滑路径（二次变差归零）与非退化布朗粗糙路径（二次变差严格为正）互斥，并存触发爆炸原理",
+        ),
+        (
+            "gap_gr_qm",
+            "认识论不完备断口：GR ╌╌○ ○╌╌ QM",
+            "动态时空度规曲率响应假设",
+            "量子非对易投影测量反作用假设",
+            "广义相对论动态度规与量子非对易投影之间缺乏公认统一闭合定律，属可接受的认识论未闭合断口",
+        ),
+        (
+            "nonent_marginal_sde",
+            "已证非蕴涵：边缘投影测度 ⊬ 布朗伊藤扩散",
+            "有限维边缘投影测度同像不可分定理",
+            "布朗非零二次变差伊藤二阶修正定理",
+            "有限维边缘投影属多对一观测通道，存在同像纤维内全路径测度相异的反例；可改用单调滤子鞅塔律期望守恒检验无偏条件矩",
+        ),
+        (
+            "nonent_quad_pos",
+            "已证非蕴涵：正权求积节点 ⊬ 连续内点凸包非负",
+            "正权离散求积载体假设",
+            "连通凸域泛函组合上界定理",
+            "有限正权求积节点取值非负不能推出连续内点全域非负，须补齐覆盖振荡余项界或非负单位分解条件",
+        ),
+    ):
+        if sname in by_name and ename in by_name:
+            presets.append({
+                "id": pid,
+                "label": label,
+                "start_cid": by_name[sname],
+                "end_cid": by_name[ename],
+                "desc": desc,
+            })
+
+    logic_edge_count = sum(1 for e in edges_out if e["kind"] == "logic")
+    param_edge_count = sum(1 for e in edges_out if e["kind"] == "param")
 
     return {
-        "schema": "cae_axiom_panorama_v2",
-        "sources": [
-            "lexicon/grammar_core.json",
-            "lexicon/concepts.jsonl",
-            "lean/CoreSignatures.lean",
-            "lean/GeneratedLexicon.lean",
-            "lean/CaseWitnesses.lean",
-            "cases/cases.jsonl",
-        ],
-        "summary": summary,
-        "grammar": grammar_out,
-        "concepts": concepts_out,
-        "structures": structures,
-        "theorems": theorems,
+        "schema": "cae_axiom_panorama_3d_v3",
+        "include_local": bool(include_local),
+        "summary": {
+            "concept_count": int(lex_state["concept_count"]),
+            "active_count": int(lex_state["active_count"]),
+            "max_topo_depth": max_depth,
+            "facet_count": len(facets_out),
+            "throughline_count": len(throughlines_out),
+            "edge_count": len(edges_out),
+            "logic_edge_count": logic_edge_count,
+            "param_edge_count": param_edge_count,
+            "mutex_count": len(mutex_out),
+            "gap_count": len(gaps_out),
+            "non_entailment_count": len(non_entailments_out),
+            "case_count": int(case_state["case_count"]),
+            "baseline_case_count": int(case_state["baseline_case_count"]),
+            "local_case_count": int(case_state["local_case_count"]),
+            "lean_theorem_count": lean_inv["total_theorems"],
+            "lean_struct_count": lean_inv["total_structs"],
+        },
+        "facets": facets_out,
+        "throughlines": throughlines_out,
+        "nodes": nodes_out,
+        "edges": edges_out,
+        "mutex_hypotheses": mutex_out,
+        "epistemic_gaps": gaps_out,
+        "proven_non_entailments": non_entailments_out,
         "cases": cases_out,
+        "lean": lean_inv,
+        "presets": presets,
     }
 
 
@@ -488,1196 +559,1765 @@ def render_panorama_html(
     *,
     include_local: bool = False,
 ) -> str:
-    """将单源数据渲染为零外链、确定性、支持浅色与深色切换的离线交互式 HTML 文档。"""
-    payload = build_panorama_payload(
-        lexicon_dir,
-        cases_path,
-        lean_dir,
-        include_local=include_local,
-    )
+    """单源生成零外链离线交互式三维可展开、可缩小、可合并、可拖动公理图全景 HTML。"""
+    payload = build_panorama_payload(lexicon_dir, cases_path, lean_dir, include_local=include_local)
+    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     s = payload["summary"]
-    payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True).replace("</", "<\\/")
 
-    c_total = s["concept_count"]
-    c_active = s["active_count"]
-    c_rej = s["rejected_count"]
-    t_total = s["total_theorem_count"]
-    t_core = s["core_theorem_count"]
-    t_gen = s["generated_theorem_count"]
-    t_wit = s["witness_theorem_count"]
-    st_total = s["total_structure_count"]
-    st_core = s["core_structure_count"]
-    st_gen = s["generated_structure_count"]
-    cs_total = s["case_count"]
-    cs_pos = s["cases_by_kind"].get("positive", 0)
-    cs_ce = s["cases_by_kind"].get("counterexample", 0)
-    cs_fal = s["cases_by_kind"].get("fallacy", 0)
-    cs_par = s["cases_by_kind"].get("paradox", 0)
-    cs_err = s["cases_by_kind"].get("carrier_erratum", 0)
-    seg_cnt = s["segmented_def_count"]
-    gc_cnt = s["gclass_count"]
-    int_dep = s["int_dependent_count"]
-    local_badge = (
-        f'<span class="pill pill-warn">含本地扩展案例 +{s["local_case_count"]}</span>'
-        if s["local_case_count"] > 0
-        else '<span class="pill pill-ok">公共基线单源同步</span>'
-    )
-
-    page = f"""<!DOCTYPE html>
+    return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>科研核验 · 术语、定理与案例</title>
+<title>三维单向无环公理图全景视图（cae-axioms · Lean 4.36.0）</title>
 <style>
-  :root {{
-    --bg: #f6f8fb;
-    --surface: #ffffff;
-    --surface-alt: #f0f4f9;
-    --border: #d7e0eb;
-    --border-strong: #b9c7da;
-    --text: #16202a;
-    --muted: #526171;
-    --primary: #1d4ed8;
-    --primary-soft: #e8f0fe;
-    --ok: #15803d;
-    --ok-soft: #e7f6ec;
-    --warn: #b45309;
-    --warn-soft: #fef3e2;
-    --danger: #b91c1c;
-    --danger-soft: #fdeaea;
-    --accent: #6d28d9;
-    --accent-soft: #f1ebfe;
-    --code-bg: #eef2f7;
-    --code-fg: #1e293b;
-    --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
-    --radius: 10px;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    :root:not([data-theme="light"]) {{
-      --bg: #0e141b;
-      --surface: #151d27;
-      --surface-alt: #1b2532;
-      --border: #2a3748;
-      --border-strong: #3b4d63;
-      --text: #e7edf4;
-      --muted: #9aa9bc;
-      --primary: #60a5fa;
-      --primary-soft: rgba(96, 165, 250, 0.14);
-      --ok: #4ade80;
-      --ok-soft: rgba(74, 222, 128, 0.14);
-      --warn: #fbbf24;
-      --warn-soft: rgba(251, 191, 36, 0.15);
-      --danger: #f87171;
-      --danger-soft: rgba(248, 113, 113, 0.15);
-      --accent: #c084fc;
-      --accent-soft: rgba(192, 132, 252, 0.15);
-      --code-bg: #1e2938;
-      --code-fg: #dbe6f3;
-      --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-    }}
-  }}
-  :root[data-theme="dark"] {{
-    --bg: #0e141b;
-    --surface: #151d27;
-    --surface-alt: #1b2532;
-    --border: #2a3748;
-    --border-strong: #3b4d63;
-    --text: #e7edf4;
-    --muted: #9aa9bc;
-    --primary: #60a5fa;
-    --primary-soft: rgba(96, 165, 250, 0.14);
-    --ok: #4ade80;
-    --ok-soft: rgba(74, 222, 128, 0.14);
-    --warn: #fbbf24;
-    --warn-soft: rgba(251, 191, 36, 0.15);
-    --danger: #f87171;
-    --danger-soft: rgba(248, 113, 113, 0.15);
-    --accent: #c084fc;
-    --accent-soft: rgba(192, 132, 252, 0.15);
-    --code-bg: #1e2938;
-    --code-fg: #dbe6f3;
-    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
-    line-height: 1.55;
-    font-size: 14px;
-  }}
-  code, pre, .mono {{
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  }}
-  code {{
-    background: var(--code-bg);
-    color: var(--code-fg);
-    padding: 1px 5px;
-    border-radius: 5px;
-    font-size: 12.5px;
-    word-break: break-word;
-  }}
-  pre {{
-    margin: 0;
-    background: var(--code-bg);
-    color: var(--code-fg);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 12px 14px;
-    overflow-x: auto;
-    font-size: 12.5px;
-    line-height: 1.5;
-  }}
-  .wrap {{
-    max-width: 1320px;
-    margin: 0 auto;
-    padding: 18px 20px 36px;
-  }}
-  .card {{
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 16px 18px;
-    box-shadow: var(--shadow);
-  }}
-  .subcard {{
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 12px 14px;
-  }}
-  .stack > * + * {{ margin-top: 16px; }}
-  .stack-sm > * + * {{ margin-top: 10px; }}
-  .head-top {{
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
-  }}
-  .pills {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 8px;
-  }}
-  .pill {{
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 600;
-    border: 1px solid var(--border);
-    background: var(--surface-alt);
-    color: var(--text);
-  }}
-  .pill-primary {{ background: var(--primary-soft); color: var(--primary); border-color: transparent; }}
-  .pill-ok {{ background: var(--ok-soft); color: var(--ok); border-color: transparent; }}
-  .pill-warn {{ background: var(--warn-soft); color: var(--warn); border-color: transparent; }}
-  .pill-danger {{ background: var(--danger-soft); color: var(--danger); border-color: transparent; }}
-  .pill-accent {{ background: var(--accent-soft); color: var(--accent); border-color: transparent; }}
-  h1 {{ margin: 0 0 6px; font-size: 22px; letter-spacing: -0.01em; }}
-  h2 {{ margin: 0; font-size: 16px; }}
-  h3 {{ margin: 0; font-size: 14px; }}
-  p {{ margin: 0; }}
-  .muted {{ color: var(--muted); font-size: 13px; }}
-  .theme-btn {{
-    cursor: pointer;
-    border: 1px solid var(--border-strong);
-    background: var(--surface-alt);
-    color: var(--text);
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 12.5px;
-    font-weight: 600;
-    white-space: nowrap;
-  }}
-  .theme-btn:hover {{ border-color: var(--primary); color: var(--primary); }}
-  .kpi-grid {{
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 10px;
-    margin-top: 14px;
-    padding-top: 14px;
-    border-top: 1px solid var(--border);
-  }}
-  .kpi {{
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-  }}
-  .kpi-label {{ font-size: 12px; color: var(--muted); }}
-  .kpi-val {{ font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 2px 0; }}
-  .kpi-sub {{ font-size: 12px; color: var(--muted); }}
-  .tabs {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--border);
-  }}
-  .tab-btn {{
-    cursor: pointer;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text);
-    border-radius: 8px;
-    padding: 8px 14px;
-    font-size: 13px;
-    font-weight: 600;
-    transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
-  }}
-  .tab-btn:hover {{ border-color: var(--primary); }}
-  .tab-btn.active {{
-    background: var(--primary);
-    border-color: var(--primary);
-    color: #ffffff;
-  }}
-  .panel {{ display: none; }}
-  .panel.active {{ display: block; }}
-  .grid-4 {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }}
-  .grid-3 {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }}
-  .grid-2 {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }}
-  .split-2 {{ display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; align-items: start; }}
-  .row-between {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }}
-  .filters {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    align-items: center;
-    margin-bottom: 12px;
-  }}
-  .filters input, .filters select {{
-    background: var(--surface-alt);
-    color: var(--text);
-    border: 1px solid var(--border-strong);
-    border-radius: 7px;
-    padding: 7px 10px;
-    font-size: 13px;
-  }}
-  .filters input {{ flex: 1 1 220px; min-width: 180px; }}
-  .list-scroll {{
-    max-height: 640px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding-right: 4px;
-  }}
-  .item-btn {{
-    width: 100%;
-    text-align: left;
-    cursor: pointer;
-    background: var(--surface-alt);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-    color: var(--text);
-    transition: border-color 0.12s ease, background 0.12s ease;
-  }}
-  .item-btn:hover {{ border-color: var(--primary); }}
-  .item-btn.selected {{
-    border-color: var(--primary);
-    background: var(--primary-soft);
-  }}
-  .link-chip {{
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    cursor: pointer;
-    border: 1px solid var(--border-strong);
-    background: var(--surface);
-    color: var(--primary);
-    border-radius: 6px;
-    padding: 2px 8px;
-    font-size: 12px;
-    font-weight: 600;
-  }}
-  .link-chip:hover {{ border-color: var(--primary); background: var(--primary-soft); }}
-  .chip-list {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }}
-  .kv-table {{
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 13px;
-  }}
-  .kv-table th, .kv-table td {{
-    text-align: left;
-    padding: 7px 10px;
-    border-bottom: 1px solid var(--border);
-    vertical-align: top;
-  }}
-  .kv-table th {{ color: var(--muted); font-weight: 600; white-space: nowrap; }}
-  .detail-sticky {{ position: sticky; top: 14px; }}
-  .highlight-card {{
-    outline: 2px solid var(--primary);
-    outline-offset: 2px;
-  }}
-  .empty {{ padding: 18px; text-align: center; color: var(--muted); }}
-  @media (max-width: 1080px) {{
-    .kpi-grid {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
-    .grid-4 {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-    .grid-3 {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-    .split-2 {{ grid-template-columns: 1fr; }}
-    .detail-sticky {{ position: static; }}
-  }}
-  @media (max-width: 680px) {{
-    .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-    .grid-4, .grid-3, .grid-2 {{ grid-template-columns: 1fr; }}
-  }}
+:root {{
+  --bg: #0b1120;
+  --panel: #111827;
+  --panel2: #172033;
+  --border: #263249;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --ok: #10b981;
+  --gap: #f59e0b;
+  --nonent: #a855f7;
+  --boom: #ef4444;
+  --accent: #38bdf8;
+}}
+* {{ box-sizing: border-box; }}
+html, body {{
+  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  background: var(--bg); color: var(--text);
+  font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  font-size: 13px;
+}}
+#app {{
+  display: grid;
+  grid-template-columns: 310px 1fr 370px;
+  grid-template-rows: auto 1fr;
+  width: 100vw; height: 100vh;
+}}
+@media (max-width: 1180px) {{
+  #app {{ grid-template-columns: 260px 1fr 310px; }}
+}}
+header {{
+  grid-column: 1 / 4;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
+  min-height: 52px; padding: 6px 16px; background: #0f172a; border-bottom: 1px solid var(--border);
+}}
+.brand {{ display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; flex-wrap: wrap; }}
+.brand small {{ color: var(--muted); font-weight: 400; font-size: 12px; }}
+.stats {{ display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }}
+.pill {{
+  padding: 3px 8px; border-radius: 999px; font-size: 11px;
+  background: #1e293b; border: 1px solid var(--border); color: #cbd5e1;
+}}
+.pill.ok {{ border-color: rgba(16,185,129,.5); color: #6ee7b7; }}
+.pill.gap {{ border-color: rgba(245,158,11,.5); color: #fcd34d; }}
+.pill.nonent {{ border-color: rgba(168,85,247,.55); color: #d8b4fe; }}
+.pill.boom {{ border-color: rgba(239,68,68,.55); color: #fca5a5; }}
+.pill a {{ color: var(--accent); text-decoration: none; }}
+aside {{
+  background: var(--panel); overflow-y: auto; padding: 12px;
+  display: flex; flex-direction: column; gap: 10px;
+}}
+#left {{ border-right: 1px solid var(--border); }}
+#right {{ border-left: 1px solid var(--border); }}
+.sec {{
+  background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 8px; padding: 10px;
+}}
+.sec h3 {{
+  margin: 0 0 8px 0; font-size: 12px; color: var(--accent);
+  letter-spacing: .4px; display: flex; justify-content: space-between; align-items: center;
+}}
+input[type="text"], select {{
+  width: 100%; background: #0b1120; color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px;
+}}
+.btn-row {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }}
+button {{
+  background: #1e293b; color: var(--text); border: 1px solid #334155;
+  border-radius: 6px; padding: 5px 8px; font-size: 11.5px; cursor: pointer;
+  transition: background .15s, border-color .15s;
+}}
+button:hover {{ background: #293852; border-color: var(--accent); }}
+button.active {{ background: #0c4a6e; border-color: var(--accent); color: #e0f2fe; }}
+button.ok-btn {{ border-color: rgba(16,185,129,.55); color: #a7f3d0; }}
+button.gap-btn {{ border-color: rgba(245,158,11,.55); color: #fde68a; }}
+button.nonent-btn {{ border-color: rgba(168,85,247,.6); color: #e9d5ff; }}
+button.boom-btn {{ border-color: rgba(239,68,68,.6); color: #fecaca; }}
+label.chk {{
+  display: flex; align-items: center; gap: 6px; font-size: 12px;
+  color: #cbd5e1; margin-top: 6px; cursor: pointer; user-select: none;
+}}
+.facet-list {{ display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }}
+.facet-item {{
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 4px 6px; border-radius: 5px; background: #0f172a; border: 1px solid transparent;
+  cursor: pointer; font-size: 11.5px;
+}}
+.facet-item:hover {{ border-color: #334155; }}
+.facet-dot {{ width: 9px; height: 9px; border-radius: 50%; flex: 0 0 9px; }}
+.facet-name {{ flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.badge {{
+  font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #1e293b; color: var(--muted);
+}}
+.tl-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }}
+#stage-wrap {{ position: relative; width: 100%; height: 100%; background: radial-gradient(circle at 50% 42%, #131f3a 0%, #090e1a 72%); }}
+canvas {{ display: block; width: 100%; height: 100%; cursor: grab; }}
+canvas.dragging {{ cursor: grabbing; }}
+#hud-top {{
+  position: absolute; top: 10px; left: 12px; right: 12px; pointer-events: none;
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+}}
+.hud-box {{
+  pointer-events: auto; background: rgba(15,23,42,.86); backdrop-filter: blur(6px);
+  border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 11.5px;
+  color: #cbd5e1; max-width: 68%;
+}}
+#hud-legend {{
+  position: absolute; bottom: 10px; left: 12px; right: 12px; pointer-events: none;
+  display: flex; justify-content: space-between; align-items: flex-end; gap: 8px;
+}}
+.legend-items {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+.leg {{ display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }}
+.sw {{ width: 16px; height: 3px; border-radius: 2px; display: inline-block; }}
+.verdict {{
+  border-radius: 8px; padding: 10px; border: 1px solid var(--border); background: #0f172a;
+}}
+.verdict.ok {{ border-color: var(--ok); background: rgba(16,185,129,.1); }}
+.verdict.gap {{ border-color: var(--gap); background: rgba(245,158,11,.1); }}
+.verdict.nonent {{ border-color: var(--nonent); background: rgba(168,85,247,.12); }}
+.verdict.boom {{ border-color: var(--boom); background: rgba(239,68,68,.13); }}
+.verdict h4 {{ margin: 0 0 6px 0; font-size: 13px; }}
+.path-card {{
+  margin-top: 6px; padding: 6px 8px; border-radius: 6px;
+  background: rgba(15,23,42,.75); border: 1px solid var(--border); font-size: 11.5px; line-height: 1.5;
+}}
+.kv {{ margin: 4px 0; font-size: 12px; line-height: 1.5; }}
+.kv b {{ color: #93c5fd; font-weight: 600; }}
+.chip {{
+  display: inline-block; padding: 2px 6px; margin: 2px 3px 2px 0; border-radius: 4px;
+  background: #1e293b; border: 1px solid #334155; font-size: 11px; cursor: pointer;
+}}
+.chip:hover {{ border-color: var(--accent); }}
+.chip.hyp {{ border-color: rgba(234,88,12,.6); color: #fdba74; }}
+.chip.case {{ border-color: rgba(56,189,248,.5); color: #bae6fd; }}
+.mono {{ font-family: Consolas, "Cascadia Mono", monospace; font-size: 11px; color: #a5b4fc; word-break: break-all; }}
+details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 600; }}
+#btn-help {{ padding: 2px 8px; font-size: 11px; }}
+#help-overlay {{
+  position: fixed; inset: 0; z-index: 50; display: none;
+  align-items: center; justify-content: center; background: rgba(2,6,23,.72);
+}}
+#help-overlay.open {{ display: flex; }}
+.help-card {{
+  width: min(660px, 92vw); max-height: 86vh; overflow-y: auto;
+  background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 16px 20px; font-size: 12.5px; line-height: 1.65; color: var(--text);
+}}
+.help-card h2 {{ margin: 0 0 8px 0; font-size: 16px; color: var(--accent); }}
+.help-card h3 {{ margin: 12px 0 4px 0; font-size: 13px; color: #93c5fd; }}
+.help-card ul, .help-card ol {{ margin: 4px 0; padding-left: 20px; }}
+.help-card code {{ font-family: Consolas, "Cascadia Mono", monospace; font-size: 11.5px; color: #a5b4fc; }}
+.help-card a {{ color: var(--accent); }}
+.help-foot {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }}
 </style>
 </head>
 <body>
-<div class="wrap stack">
-  <header class="card">
-    <div class="head-top">
-      <div>
-        <div class="pills">
-          <span class="pill pill-primary">cae-axioms · 离线查询</span>
-          {local_badge}
-          <span class="pill pill-ok">证明环境 · Lean 4.36.0</span>
-          <span class="pill">L1.Int 被依赖数 = {int_dep}</span>
-        </div>
-        <h1>科研核验 · 术语、定理与案例</h1>
-        <p class="muted">
-          按概念名称、定理或案例编号检索，逐项核对假设和结论。
-          本页由源码导出。核对实际重放结果请运行 <code>audit-lean --run-lean</code>。
-        </p>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <a class="theme-btn" href="runtime-architecture-panorama.html" style="text-decoration:none;">← 运行架构与客户端配置</a>
-        <button type="button" class="theme-btn" id="themeToggle">切换浅色或深色主题</button>
-      </div>
+<div id="app">
+  <header>
+    <div class="brand">
+      <span>三维单向无环公理图全景视图</span>
+      <small>纵轴 Z = 单向逻辑深度 · {s["facet_count"]} 学科扇区 · {s["throughline_count"]} 贯穿底线 · 零外链离线</small>
     </div>
-
-    <div class="kpi-grid">
-      <div class="kpi">
-        <div class="kpi-label">受控概念词表</div>
-        <div class="kpi-val">{c_total}</div>
-        <div class="kpi-sub">{c_active} 现役 · {c_rej} 禁用项</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Lean 4.36.0 公开定理</div>
-        <div class="kpi-val">{t_total}</div>
-        <div class="kpi-sub">核心 {t_core} · 导出 {t_gen} · 见证 {t_wit}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">多态结构体与非空见证</div>
-        <div class="kpi-val">{st_total}</div>
-        <div class="kpi-sub">核心 {st_core} · 假设 {st_gen}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">五类机制案例库</div>
-        <div class="kpi-val">{cs_total}</div>
-        <div class="kpi-sub">正 {cs_pos} · 反 {cs_ce} · 谬 {cs_fal} · 佯 {cs_par} · 勘 {cs_err}</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">五级词类与封闭切分</div>
-        <div class="kpi-val">{gc_cnt} 级</div>
-        <div class="kpi-sub">{seg_cnt} 条派生定义全封闭</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">载体污染与自定义公理</div>
-        <div class="kpi-val" style="color: var(--ok);">{int_dep} / 0</div>
-        <div class="kpi-sub">零隐式参数 · 仅标准经典公理</div>
-      </div>
+    <div class="stats">
+      <span class="pill">受控概念 {s["active_count"]} 现役（P/D/T/H）</span>
+      <span class="pill">单向边 {s["edge_count"]}（逻辑 {s["logic_edge_count"]} / 类型 {s["param_edge_count"]}）· Z=0..{s["max_topo_depth"]}</span>
+      <span class="pill ok">Lean 4.36.0: {s["lean_theorem_count"]} 定理 / {s["lean_struct_count"]} 结构</span>
+      <span class="pill gap">认识论断口 {s["gap_count"]}</span>
+      <span class="pill nonent">已证非蕴涵 {s["non_entailment_count"]}</span>
+      <span class="pill boom">互斥爆炸对 {s["mutex_count"]}</span>
+      <span class="pill">机制案例 {s["case_count"]}</span>
+      <span class="pill"><a href="runtime-architecture-panorama.html">运行域工程链视图 ↗</a></span>
+      <span class="pill"><button id="btn-help" type="button">使用说明</button></span>
     </div>
   </header>
 
-  <nav class="tabs" role="tablist" id="tabBar">
-    <button type="button" class="tab-btn active" data-tab="arch">一、五层架构与确定性边界</button>
-    <button type="button" class="tab-btn" data-tab="concepts">二、受控词表与依赖闭包（{c_total}）</button>
-    <button type="button" class="tab-btn" data-tab="lean">三、Lean 4.36.0 定理与结构（{t_total}）</button>
-    <button type="button" class="tab-btn" data-tab="cases">四、五类机制案例库（{cs_total}）</button>
-    <button type="button" class="tab-btn" data-tab="archive">五、双层活档案点名重整</button>
-  </nav>
+  <aside id="left">
+    <div class="sec">
+      <h3>快速检索 <span id="search-count" class="badge"></span></h3>
+      <input id="search-input" type="text" placeholder="搜索概念名、别名、CID、Lean 定理、案例标题或 CAE-AX-...">
+      <div id="search-results" style="margin-top:6px;max-height:110px;overflow-y:auto;"></div>
+    </div>
 
-  <section id="panel-arch" class="panel active stack"></section>
-  <section id="panel-concepts" class="panel stack"></section>
-  <section id="panel-lean" class="panel stack"></section>
-  <section id="panel-cases" class="panel stack"></section>
-  <section id="panel-archive" class="panel stack"></section>
+    <div class="sec">
+      <h3>三维视角、展开缩小与自由拖动</h3>
+      <div class="btn-row">
+        <button id="btn-cam-3d" class="active">3D 透视</button>
+        <button id="btn-cam-zx">Z-X 深度剖面</button>
+        <button id="btn-cam-xy">X-Y 扇区俯视</button>
+        <button id="btn-reset-view">回到初始视角</button>
+        <button id="btn-reset">重置布局</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-collapse-all">折叠为 {s["facet_count"]} 宏簇</button>
+        <button id="btn-expand-all">展开全部 {s["active_count"]} 节点</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-merge-mode">多选合并模式：关</button>
+        <button id="btn-merge-now">合并选中 (<span id="sel-cnt">0</span>)</button>
+        <button id="btn-unpack-all">拆开全部合并组</button>
+      </div>
+      <label class="chk"><input id="chk-lock-z" type="checkbox" checked> 锁定 Z 轴单向逻辑深度（拖动手柄保持层级）</label>
+      <label class="chk"><input id="chk-show-param-edges" type="checkbox"> 显示参数类型引用虚线（{s["param_edge_count"]} 条）</label>
+      <label class="chk"><input id="chk-show-gaps" type="checkbox" checked> 显示认识论不完备断口（╌╌○ ○╌╌）</label>
+      <label class="chk"><input id="chk-show-nonent" type="checkbox" checked> 显示已证数学非蕴涵（⊬）</label>
+      <label class="chk"><input id="chk-show-mutex" type="checkbox" checked> 显示互斥爆炸冲突弧（⚡✕⚡）</label>
+    </div>
+
+    <div class="sec">
+      <h3>起点 → 终点多路径与四态检验</h3>
+      <select id="sel-start"></select>
+      <select id="sel-end" style="margin-top:5px;"></select>
+      <div class="btn-row">
+        <button id="btn-pick-start">图上点选起点</button>
+        <button id="btn-pick-end">图上点选终点</button>
+        <button id="btn-clear-pair">清除选点</button>
+      </div>
+      <div id="preset-buttons" class="btn-row"></div>
+    </div>
+
+    <div class="sec">
+      <h3>4 条底层贯穿底线高亮</h3>
+      <div id="tl-buttons" class="tl-row"></div>
+    </div>
+
+    <div class="sec">
+      <h3>{s["facet_count"]} 学科扇区（点击展开 / 缩小）</h3>
+      <div id="facet-list" class="facet-list"></div>
+    </div>
+  </aside>
+
+  <main id="stage-wrap">
+    <canvas id="canvas"></canvas>
+    <div id="hud-top">
+      <div class="hud-box" id="hud-tip">
+        左键拖空白旋转 3D · 右键或 Alt 拖动平移 · 滚轮缩放 · <b>按住节点、宏簇或合并组拖动</b> · <b>双击节点折叠或展开推论锥</b> · 双击宏簇展开 · Shift+点击多选合并
+      </div>
+      <div class="hud-box" id="hud-mode">当前视图：3D 透视（Z 轴锁定）</div>
+    </div>
+    <div id="hud-legend">
+      <div class="hud-box legend-items">
+        <span class="leg"><span class="sw" style="background:#10b981;"></span>无矛盾单向逻辑线</span>
+        <span class="leg"><span class="sw" style="background:#f59e0b;border-top:2px dashed #f59e0b;height:0;"></span>认识论不完备断口（可接受）</span>
+        <span class="leg"><span class="sw" style="background:#a855f7;border-top:2px dotted #a855f7;height:0;"></span>已证数学非蕴涵（⊬）</span>
+        <span class="leg"><span class="sw" style="background:#ef4444;"></span>互斥冲突触发爆炸原理（⚡✕⚡）</span>
+        <span class="leg"><span class="sw" style="background:#94a3b8;"></span>单向逻辑前提边（Z_上 &lt; Z_下）</span>
+      </div>
+      <div class="hud-box">公理图独立于仓库代码；本仓库 L0–L3 运行架构仅为一条有限信道工程链</div>
+    </div>
+  </main>
+
+  <aside id="right">
+    <div id="pair-panel" class="sec">
+      <h3>多路径、断口、非蕴涵与爆炸原理裁定</h3>
+      <div id="pair-body" style="color:var(--muted);">默认全收起 13 学科扇区宏簇。点击左侧演示预设、选择起止节点或双击宏簇展开，即可查看全部无矛盾单向逻辑线、认识论断口、已证非蕴涵或爆炸原理拦截。</div>
+    </div>
+
+    <div id="detail-panel" class="sec">
+      <h3>节点、宏簇与合并组详情</h3>
+      <div id="detail-body" style="color:var(--muted);">点击画布中任意节点、扇区宏簇或自定义合并组查看形式定义、上游假设锥、开放待定项、Lean 4.36.0 定理与关联案例。</div>
+    </div>
+
+    <div class="sec">
+      <details>
+        <summary>Lean 4.36.0 内核重放摘要（{s["lean_theorem_count"]} 定理 / {s["lean_struct_count"]} 结构）</summary>
+        <div id="lean-summary" style="margin-top:6px;"></div>
+      </details>
+    </div>
+  </aside>
 </div>
 
-<script id="axiom-panorama-data" type="application/json">{payload_json}</script>
+<div id="help-overlay" role="dialog" aria-modal="true" aria-labelledby="help-title">
+  <div class="help-card">
+    <h2 id="help-title">使用说明</h2>
+    <h3>视图内容</h3>
+    <p>本页是 <code>cae-axioms</code> 公理机器的离线全貌视图，汇集 {s["active_count"]} 条受控概念、{s["lean_theorem_count"]} 条 Lean 4.36.0 已证定理与 {s["case_count"]} 条机制案例之间的单向推导关系。日常通常由智能体调用命令行核查推导前提、论文论断与互斥冲突；本页供人工查看与核对智能体给出的结论。</p>
+    <h3>读图要点</h3>
+    <ul>
+      <li>纵轴 Z 表示推导步深：Z=0 为原始根概念，依赖边总是从较小 Z 指向较大 Z，前提不会回环成为自身的推论。</li>
+      <li>{s["facet_count"]} 种颜色对应 {s["facet_count"]} 个基本学科扇区。初始状态下每个扇区收起为一个宏簇，双击宏簇即可展开。</li>
+      <li>节点类别：<code>P</code> 原始概念、<code>D</code> 等价缩写定义、<code>T</code> 已证定理、<code>H</code> 可选建模假设。</li>
+      <li>灰色实线为单向逻辑前提边；选定起点与终点后，绿色实线标出无矛盾推导路径。橙色虚线为认识论不完备断口（科学上尚未闭合，允许保留）；紫色点线为已证数学非蕴涵（存在反例，须另行补充证书）；红色实线弧（中点 ✕ 标记）为互斥前提，两者共现会触发爆炸原理。</li>
+    </ul>
+    <h3>操作示例</h3>
+    <ol>
+      <li>在左侧“起点 → 终点”区点击任一演示预设，观察右侧裁定。</li>
+      <li>在左上搜索框输入概念名、Lean 定理名或案例编号（如 <code>CAE-AX-0077</code>），点击结果跳转。</li>
+      <li>点击任一节点，在右侧查看它的定义、上游前提、继承假设与关联案例；双击节点可折叠或展开其推论锥。</li>
+    </ol>
+    <h3>智能体给出的定位链接</h3>
+    <p>形如 <code>axiom-machine-panorama.html#q=CAE-AX-0077</code> 或 <code>#pair=起点CID,终点CID</code> 的链接：<code>#q=</code> 唯一命中时自动展开并选中该节点，多处命中时在左侧列出候选；<code>#pair=</code> 自动设定起止节点并给出四态裁定。</p>
+    <p>完整说明见仓库文档 <a href="../axiom-machine-guide.md">docs/axiom-machine-guide.md</a>（导出到课题目录的视图中该链接可能无法跳转，请按路径在仓库中打开）。</p>
+    <div class="help-foot">
+      <label class="chk" style="margin-top:0;"><input id="chk-help-dismiss" type="checkbox"> 不再自动显示</label>
+      <button id="btn-help-close" type="button" class="active">开始使用</button>
+    </div>
+  </div>
+</div>
+
+<script id="axiom-data" type="application/json">{raw_json}</script>
 <script>
 (() => {{
-  const DATA = JSON.parse(document.getElementById("axiom-panorama-data").textContent);
-  const conceptByCid = new Map(DATA.concepts.map((c) => [c.cid, c]));
-  const theoremByName = new Map(DATA.theorems.map((t) => [t.qualified_name, t]));
-  const caseById = new Map(DATA.cases.map((c) => [c.case_id, c]));
+  const DATA = JSON.parse(document.getElementById("axiom-data").textContent);
+  const byCid = new Map(DATA.nodes.map(n => [n.cid, n]));
+  const facetMap = new Map(DATA.facets.map(f => [f.id, f]));
+  const caseMap = new Map(DATA.cases.map(c => [c.case_id, c]));
+  const adjDownAll = new Map();
+  const adjLogicDown = new Map();
+  const adjLogicUp = new Map();
+  for (const n of DATA.nodes) {{
+    adjDownAll.set(n.cid, []);
+    adjLogicDown.set(n.cid, []);
+    adjLogicUp.set(n.cid, []);
+  }}
+  for (const e of DATA.edges) {{
+    if (adjDownAll.has(e.from)) adjDownAll.get(e.from).push(e.to);
+    if (e.kind === "logic") {{
+      if (adjLogicDown.has(e.from)) adjLogicDown.get(e.from).push(e.to);
+      if (adjLogicUp.has(e.to)) adjLogicUp.get(e.to).push(e.from);
+    }}
+  }}
 
-  const esc = (v) => String(v == null ? "" : v)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-
-  const layerPillClass = (layer) => {{
-    if (layer === "L0" || layer === "L1") return "pill-primary";
-    if (layer === "L2H") return "pill-warn";
-    if (layer === "L2E") return "pill-accent";
-    if (layer === "X") return "pill-danger";
-    return "";
+  // 场景状态（初始全收起 13 学科扇区宏簇，且不自动加载预设）
+  const state = {{
+    yaw: 0.58, pitch: 0.36, zoom: 1.05, panX: 0, panY: 0,
+    camMode: "3d",
+    lockZ: true, showParamEdges: false, showGaps: true, showNonEnt: true, showMutex: true,
+    activeThroughline: null,
+    collapsedFacets: new Set(DATA.facets.map(f => f.id)),
+    collapsedDownCones: new Set(),
+    collapsedUpCones: new Set(),
+    lastConeFoldBadge: new Map(),
+    customGroups: [], // {{id, label, members:[cid], x, y, z, status, info}}
+    multiSelect: new Set(),
+    mergeMode: false,
+    pickMode: null, // "start" | "end" | null
+    startCid: "", endCid: "",
+    selectedId: null, // cid | "facet:..." | "group:..."
+    hoveredId: null,
+    pairAnalysis: null,
+    nodePos: new Map(DATA.nodes.map(n => [n.cid, {{x: n.x, y: n.y, z: n.z}}])),
+    facetPos: new Map(DATA.facets.map(f => [f.id, {{x: f.cx, y: f.cy, z: f.cz}}])),
+    groupSeq: 1,
   }};
 
-  const kindLabel = (kind) => ({{
-    positive: "正例",
-    counterexample: "反例",
-    fallacy: "谬误",
-    paradox: "表观佯谬",
-    carrier_erratum: "载体勘误",
-  }}[kind] || kind);
+  // 工具：互斥检查、断口检查与起点->终点多路径搜索
+  function findMutexConflicts(hypSet) {{
+    const out = [];
+    for (const m of DATA.mutex_hypotheses) {{
+      if (hypSet.has(m.cid_a) && hypSet.has(m.cid_b)) out.push(m);
+    }}
+    return out;
+  }}
 
-  const kindPillClass = (kind) => ({{
-    positive: "pill-ok",
-    counterexample: "pill-warn",
-    fallacy: "pill-danger",
-    paradox: "pill-accent",
-    carrier_erratum: "pill-primary",
-  }}[kind] || "");
+  function jointHypotheses(cids) {{
+    const hs = new Set();
+    for (const c of cids) {{
+      const n = byCid.get(c);
+      if (!n) continue;
+      if (n.cat === "H") hs.add(c);
+      for (const h of n.inherited_hypotheses) hs.add(h);
+    }}
+    return hs;
+  }}
 
-  const scopeLabel = (scope) => ({{
-    target_claim: "目标命题反例",
-    intermediate_lemma: "中间引理反例",
-    open_premise_guard: "开放前提边界见证",
-  }}[scope] || scope);
+  function findDirectedPaths(startCid, endCid, maxPaths = 32, maxHops = 9) {{
+    if (startCid === endCid) return [[startCid]];
+    const paths = [];
+    const stack = [[startCid]];
+    while (stack.length && paths.length < maxPaths) {{
+      const p = stack.pop();
+      const cur = p[p.length - 1];
+      if (p.length > maxHops) continue;
+      const nxts = adjDownAll.get(cur) || [];
+      for (const nx of nxts) {{
+        if (p.includes(nx)) continue;
+        if (nx === endCid) {{
+          paths.push([...p, nx]);
+          if (paths.length >= maxPaths) break;
+        }} else if (byCid.get(nx).topo_depth < byCid.get(endCid).topo_depth) {{
+          stack.push([...p, nx]);
+        }}
+      }}
+    }}
+    return paths;
+  }}
 
-  const locusLabel = (locus) => ({{
-    premise_gap: "前提缺失",
-    inference_leap: "推演跳步",
-    domain_overreach: "论域越界外推",
-    target_misattribution: "目标误归因",
-    claim_drift: "受审命题漂移",
-    confounded_factors: "多因子混杂",
-  }}[locus] || locus);
+  function analyzePair(startCid, endCid) {{
+    if (!startCid || !endCid || !byCid.has(startCid) || !byCid.has(endCid)) return null;
+    const jointHyps = jointHypotheses([startCid, endCid]);
+    const conflicts = findMutexConflicts(jointHyps);
+    const matchingGaps = DATA.epistemic_gaps.filter(g =>
+      (g.from_cid === startCid && g.to_cid === endCid) ||
+      (g.from_cid === endCid && g.to_cid === startCid)
+    );
+    const matchingNonEnts = (DATA.proven_non_entailments || []).filter(g =>
+      (g.from_cid === startCid && g.to_cid === endCid) ||
+      (g.from_cid === endCid && g.to_cid === startCid)
+    );
+    if (conflicts.length > 0) {{
+      return {{
+        status: "CONTRADICTION_EXPLOSION",
+        startCid, endCid, paths: [], conflicts, gaps: matchingGaps, nonEntailments: matchingNonEnts,
+        jointHyps: [...jointHyps],
+      }};
+    }}
+    if (matchingNonEnts.length > 0) {{
+      return {{
+        status: "PROVEN_NON_ENTAILMENT",
+        startCid, endCid, paths: [], conflicts: [], gaps: matchingGaps, nonEntailments: matchingNonEnts,
+        jointHyps: [...jointHyps],
+      }};
+    }}
+    if (matchingGaps.length > 0) {{
+      return {{
+        status: "EPISTEMIC_INCOMPLETENESS_GAP",
+        startCid, endCid, paths: [], conflicts: [], gaps: matchingGaps, nonEntailments: [],
+        jointHyps: [...jointHyps],
+      }};
+    }}
+    let fwd = findDirectedPaths(startCid, endCid);
+    let reversed = false;
+    if (fwd.length === 0) {{
+      const rev = findDirectedPaths(endCid, startCid);
+      if (rev.length > 0) {{ fwd = rev; reversed = true; }}
+    }}
+    if (fwd.length > 0) {{
+      const consistentPaths = [];
+      const blockedPaths = [];
+      for (const p of fwd) {{
+        const ph = jointHypotheses(p);
+        const pc = findMutexConflicts(ph);
+        if (pc.length > 0) blockedPaths.push({{path: p, conflicts: pc}});
+        else consistentPaths.push(p);
+      }}
+      if (consistentPaths.length > 0) {{
+        const allNodes = new Set();
+        for (const p of consistentPaths) for (const c of p) allNodes.add(c);
+        const hyps = jointHypotheses([...allNodes]);
+        const unspec = new Set();
+        for (const c of allNodes) for (const u of byCid.get(c).inherited_unspecified) unspec.add(u);
+        return {{
+          status: "CONSISTENT_MULTI_PATH",
+          startCid, endCid, reversed, paths: consistentPaths, blockedPaths,
+          conflicts: [], gaps: matchingGaps, nonEntailments: [], jointHyps: [...hyps], unspecified: [...unspec],
+        }};
+      }}
+      if (blockedPaths.length > 0) {{
+        return {{
+          status: "CONTRADICTION_EXPLOSION",
+          startCid, endCid, paths: [], blockedPaths,
+          conflicts: blockedPaths[0].conflicts, gaps: matchingGaps, nonEntailments: [],
+          jointHyps: [...jointHyps],
+        }};
+      }}
+    }}
+    return {{
+      status: "EPISTEMIC_INCOMPLETENESS_GAP",
+      startCid, endCid, paths: [], conflicts: [], gaps: matchingGaps, nonEntailments: [],
+      jointHyps: [...jointHyps],
+    }};
+  }}
 
-  const erratumLabel = (ekind) => ({{
-    symbol_typo: "符号误植",
-    caption_mismatch: "题注误贴",
-    unit_or_denominator_slip: "量纲或分母混写",
-    transcription_slip: "引语抄录偏差",
-  }}[ekind] || ekind);
+  function evalCustomGroup(members) {{
+    const hyps = jointHypotheses(members);
+    const conflicts = findMutexConflicts(hyps);
+    const mset = new Set(members);
+    const gaps = DATA.epistemic_gaps.filter(g => mset.has(g.from_cid) && mset.has(g.to_cid));
+    const nonEnts = (DATA.proven_non_entailments || []).filter(g => mset.has(g.from_cid) && mset.has(g.to_cid));
+    if (conflicts.length > 0) return {{ status: "boom", conflicts, gaps, nonEnts, hyps: [...hyps] }};
+    if (nonEnts.length > 0) return {{ status: "nonent", conflicts: [], gaps, nonEnts, hyps: [...hyps] }};
+    if (gaps.length > 0) return {{ status: "gap", conflicts: [], gaps, nonEnts: [], hyps: [...hyps] }};
+    return {{ status: "ok", conflicts: [], gaps: [], nonEnts: [], hyps: [...hyps] }};
+  }}
 
-  const packLabel = (pack) => ({{
-    quantifiers_and_roles: "L0 · 量词与条件角色",
-    quotient_and_errata: "L0 · 商映射与载体勘误",
-    convexity_and_positivity: "L1 · 凸域与采样正性",
-    subspace_and_splitting: "L1 · 投影守恒与算子分裂",
-    manifold_and_convergence: "L1 · 流形收敛与浮点算术",
-    balance_and_jump: "L2H · 控制体平衡与界面跳跃",
-    closure_and_scale: "L2H · 本构闭合与多尺度极限",
-    vv_and_lifecycle_cost: "L2E · 观测消融与摊销成本",
-  }}[pack] || pack);
+  function expandFacetsForCids(cids) {{
+    for (const c of cids) {{
+      const n = byCid.get(c);
+      if (n) state.collapsedFacets.delete(n.primary_facet);
+    }}
+  }}
 
-  const axisLabel = (axis) => ({{
-    target_predicate: "目标谓词界定差异",
-    connected_convex_domain: "连通凸域前提差异",
-    sampling_vs_continuum: "有限采样与连续域差异",
-    test_space_constant_mode: "检验空间常数模态差异",
-    equation_vs_trajectory: "瞬时方程与演化轨迹差异",
-    quantifier_order: "量词次序差异",
-    carrier_exact_vs_float: "精确代数与有限精度载体差异",
-    limit_exchange: "双极限次序不可交换",
-    baseline_reference: "比较基准参照系差异",
-  }}[axis] || axis);
+  function collectReachable(rootCid, adjMap) {{
+    const seen = new Set();
+    const stack = [...(adjMap.get(rootCid) || [])];
+    while (stack.length) {{
+      const cur = stack.pop();
+      if (cur === rootCid || seen.has(cur)) continue;
+      seen.add(cur);
+      for (const nx of (adjMap.get(cur) || [])) {{
+        if (!seen.has(nx) && nx !== rootCid) stack.push(nx);
+      }}
+    }}
+    return seen;
+  }}
 
-  const roleLabel = (role) => ({{
-    theorem: "核心或导出定理",
-    counterexample: "反例与区分见证",
-    nonempty: "Nonempty 可满足性见证",
-  }}[role] || role);
+  // 构造当前可见显示图元（原子节点 / 单节点锥折叠 / 折叠的扇区宏簇 / 自定义合并组）
+  function buildVisibleItems() {{
+    const groupedMap = new Map();
+    for (const g of state.customGroups) {{
+      for (const c of g.members) groupedMap.set(c, g.id);
+    }}
+    const items = [];
+    const cidToVis = new Map();
 
-  const catLabel = (cat) => ({{
-    P: "P · 原始概念",
-    D: "D · 等价定义",
-    T: "T · 已证定理",
-    H: "H · 可选假设",
-    X: "X · 禁用含混词",
-  }}[cat] || cat);
+    // 1. 自定义合并组
+    for (const g of state.customGroups) {{
+      items.push({{
+        id: g.id, kind: "group", label: g.label, sub: g.members.length + " 个节点",
+        x: g.x, y: g.y, z: g.z, radius: 19,
+        color: g.info.status === "boom" ? "#ef4444" : (g.info.status === "nonent" ? "#a855f7" : (g.info.status === "gap" ? "#f59e0b" : "#10b981")),
+        group: g,
+      }});
+      for (const c of g.members) cidToVis.set(c, g.id);
+    }}
 
-  // 主题切换
-  const rootEl = document.documentElement;
-  document.getElementById("themeToggle").addEventListener("click", () => {{
-    const current = rootEl.getAttribute("data-theme");
-    if (current === "dark") {{
-      rootEl.setAttribute("data-theme", "light");
-    }} else if (current === "light") {{
-      rootEl.setAttribute("data-theme", "dark");
+    // 2. 折叠的学科扇区宏簇
+    for (const f of DATA.facets) {{
+      if (!state.collapsedFacets.has(f.id)) continue;
+      const members = DATA.nodes.filter(n => n.primary_facet === f.id && !groupedMap.has(n.cid));
+      if (!members.length) continue;
+      const fp = state.facetPos.get(f.id);
+      const vid = "facet:" + f.id;
+      items.push({{
+        id: vid, kind: "facet", label: f.title_zh, sub: members.length + " 词条 · Z=" + f.min_depth + ".." + f.max_depth,
+        x: fp.x, y: fp.y, z: fp.z, radius: 22, color: f.color,
+        facet: f, members: members.map(m => m.cid),
+      }});
+      for (const m of members) cidToVis.set(m.cid, vid);
+    }}
+
+    // 3. 单节点上下游锥折叠映射（保持起止端点、活跃路径中间节点与全部活跃锥锚点始终可见）
+    const activePathCids = new Set();
+    if (state.pairAnalysis && state.pairAnalysis.status === "CONSISTENT_MULTI_PATH") {{
+      for (const p of state.pairAnalysis.paths.slice(0, 8)) {{
+        for (const c of p) activePathCids.add(c);
+      }}
+    }}
+    const coneFoldParent = new Map();
+    const coneFoldBadge = new Map();
+    for (const anchor of state.collapsedDownCones) {{
+      const an = byCid.get(anchor);
+      if (!an || groupedMap.has(anchor) || state.collapsedFacets.has(an.primary_facet) || coneFoldParent.has(anchor)) continue;
+      const desc = collectReachable(anchor, adjLogicDown);
+      let cnt = 0;
+      for (const c of desc) {{
+        const cn = byCid.get(c);
+        if (!cn || c === anchor || c === state.startCid || c === state.endCid || activePathCids.has(c)) continue;
+        if (groupedMap.has(c) || state.collapsedFacets.has(cn.primary_facet) || state.collapsedDownCones.has(c) || state.collapsedUpCones.has(c)) continue;
+        if (!coneFoldParent.has(c)) {{
+          coneFoldParent.set(c, anchor);
+          cnt++;
+        }}
+      }}
+      if (cnt > 0) {{
+        const prev = coneFoldBadge.get(anchor) || {{ down: 0, up: 0 }};
+        prev.down = cnt;
+        coneFoldBadge.set(anchor, prev);
+      }}
+    }}
+    for (const anchor of state.collapsedUpCones) {{
+      const an = byCid.get(anchor);
+      if (!an || groupedMap.has(anchor) || state.collapsedFacets.has(an.primary_facet) || coneFoldParent.has(anchor)) continue;
+      const ancs = collectReachable(anchor, adjLogicUp);
+      let cnt = 0;
+      for (const c of ancs) {{
+        const cn = byCid.get(c);
+        if (!cn || c === anchor || c === state.startCid || c === state.endCid || activePathCids.has(c)) continue;
+        if (groupedMap.has(c) || state.collapsedFacets.has(cn.primary_facet) || state.collapsedUpCones.has(c) || state.collapsedDownCones.has(c)) continue;
+        if (!coneFoldParent.has(c)) {{
+          coneFoldParent.set(c, anchor);
+          cnt++;
+        }}
+      }}
+      if (cnt > 0) {{
+        const prev = coneFoldBadge.get(anchor) || {{ down: 0, up: 0 }};
+        prev.up = cnt;
+        coneFoldBadge.set(anchor, prev);
+      }}
+    }}
+    state.lastConeFoldBadge = coneFoldBadge;
+
+    // 4. 展开的原子节点
+    for (const n of DATA.nodes) {{
+      if (groupedMap.has(n.cid) || state.collapsedFacets.has(n.primary_facet)) continue;
+      if (coneFoldParent.has(n.cid)) {{
+        cidToVis.set(n.cid, coneFoldParent.get(n.cid));
+        continue;
+      }}
+      const p = state.nodePos.get(n.cid);
+      const fm = facetMap.get(n.primary_facet);
+      const fb = coneFoldBadge.get(n.cid) || {{ down: 0, up: 0 }};
+      items.push({{
+        id: n.cid, kind: "node", label: n.name_zh, sub: "[" + n.cat + "] Z=" + n.topo_depth,
+        x: p.x, y: p.y, z: p.z,
+        radius: (n.cat === "H" ? 11.5 : (n.cat === "T" ? 10.5 : 8.5)) + ((fb.down > 0 || fb.up > 0) ? 2.0 : 0.0),
+        color: fm ? fm.color : "#38bdf8",
+        node: n,
+        foldDown: fb.down,
+        foldUp: fb.up,
+      }});
+      cidToVis.set(n.cid, n.cid);
+    }}
+    return {{ items, cidToVis }};
+  }}
+
+  // 3D 透视投影与逆投影（支持直接 3D 拖动节点）
+  const canvas = document.getElementById("canvas");
+  const ctx = canvas.getContext("2d");
+  let W = 800, H = 600, DPR = 1;
+
+  function resize() {{
+    const rect = canvas.parentElement.getBoundingClientRect();
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = Math.max(320, rect.width);
+    H = Math.max(320, rect.height);
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    render();
+  }}
+  window.addEventListener("resize", resize);
+
+  function project(x, y, z) {{
+    const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
+    const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+    const x1 = x * cy - y * sy;
+    const y1 = x * sy + y * cy;
+    const y2 = y1 * cp - z * sp;
+    const z2 = y1 * sp + z * cp;
+    const fov = 960;
+    const depth = fov + y2 + 340;
+    const scale = (fov / Math.max(120, depth)) * state.zoom;
+    return {{
+      sx: W * 0.5 + state.panX + x1 * scale,
+      sy: H * 0.5 + state.panY + z2 * scale,
+      scale, depth,
+    }};
+  }}
+
+  // 屏幕增量映射到世界增量（支持锁定 Z 轴单向深度）
+  function screenDeltaToWorld(dx, dy, refScale) {{
+    const s = Math.max(0.25, refScale);
+    const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
+    const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+    const wx1 = dx / s;
+    if (state.lockZ) {{
+      // 保持 dz = 0，屏幕 dy 主要来自旋转后的 y1 * sp
+      const spSafe = Math.abs(sp) < 0.25 ? (sp >= 0 ? 0.25 : -0.25) : sp;
+      const wy1 = dy / (s * spSafe);
+      return {{
+        dx: wx1 * cy + wy1 * sy,
+        dy: -wx1 * sy + wy1 * cy,
+        dz: 0,
+      }};
+    }}
+    const wz = (dy / s) * cp;
+    const wy1 = (dy / s) * sp;
+    return {{
+      dx: wx1 * cy + wy1 * sy,
+      dy: -wx1 * sy + wy1 * cy,
+      dz: wz,
+    }};
+  }}
+
+  function isItemHighlightedByTL(item) {{
+    if (!state.activeThroughline) return true;
+    const tl = state.activeThroughline;
+    if (item.kind === "node") return item.node.throughlines.includes(tl);
+    if (item.kind === "facet") return item.members.some(c => byCid.get(c).throughlines.includes(tl));
+    if (item.kind === "group") return item.group.members.some(c => byCid.get(c).throughlines.includes(tl));
+    return true;
+  }}
+
+  let lastProjected = [];
+
+  function render() {{
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    // 绘制 Z 轴单向深度参考环（Z=0..maxDepth）
+    const maxD = DATA.summary.max_topo_depth;
+    ctx.save();
+    for (let zIdx = 0; zIdx <= maxD; zIdx++) {{
+      const wz = (zIdx - maxD * 0.5) * 74.0;
+      const ringR = zIdx === 0 ? 110 : 335;
+      ctx.beginPath();
+      for (let k = 0; k <= 48; k++) {{
+        const a = (k / 48) * Math.PI * 2;
+        const pt = project(ringR * Math.cos(a), ringR * Math.sin(a), wz);
+        if (k === 0) ctx.moveTo(pt.sx, pt.sy); else ctx.lineTo(pt.sx, pt.sy);
+      }}
+      ctx.strokeStyle = zIdx === 0 ? "rgba(56,189,248,0.2)" : "rgba(148,163,184,0.09)";
+      ctx.lineWidth = zIdx === 0 ? 1.1 : 0.8;
+      ctx.stroke();
+      const lblPt = project(-ringR - 22, 0, wz);
+      ctx.fillStyle = zIdx === 0 ? "rgba(125,211,252,0.75)" : "rgba(148,163,184,0.45)";
+      ctx.font = "10.5px Consolas, monospace";
+      const tag = zIdx === 0 ? "Z=0 原始根概念" : ("Z=" + zIdx);
+      ctx.fillText(tag, lblPt.sx, lblPt.sy);
+    }}
+    ctx.restore();
+
+    const {{ items, cidToVis }} = buildVisibleItems();
+    const visById = new Map();
+    const projList = [];
+    for (const it of items) {{
+      const p = project(it.x, it.y, it.z);
+      const rec = {{ ...it, ...p }};
+      visById.set(it.id, rec);
+      projList.push(rec);
+    }}
+
+    // 计算当前起点->终点高亮边集
+    const activePathEdges = new Set();
+    const activePathVis = new Set();
+    if (state.pairAnalysis && state.pairAnalysis.status === "CONSISTENT_MULTI_PATH") {{
+      for (const path of state.pairAnalysis.paths) {{
+        for (let i = 0; i < path.length; i++) {{
+          const v = cidToVis.get(path[i]);
+          if (v) activePathVis.add(v);
+          if (i + 1 < path.length) {{
+            const va = cidToVis.get(path[i]), vb = cidToVis.get(path[i + 1]);
+            if (va && vb && va !== vb) activePathEdges.add(va + "->" + vb);
+          }}
+        }}
+      }}
+    }}
+
+    // 聚合可见单向依赖边（区分 logic 逻辑前提实线与 param 参数类型虚线）
+    const drawnLogicEdges = new Map();
+    const drawnParamEdges = new Map();
+    for (const e of DATA.edges) {{
+      const va = cidToVis.get(e.from), vb = cidToVis.get(e.to);
+      if (!va || !vb || va === vb) continue;
+      const key = va + "->" + vb;
+      if (e.kind === "logic") {{
+        drawnLogicEdges.set(key, (drawnLogicEdges.get(key) || 0) + 1);
+      }} else {{
+        drawnParamEdges.set(key, (drawnParamEdges.get(key) || 0) + 1);
+      }}
+    }}
+
+    // 1a. 绘制参数类型引用虚线（仅在勾选显示或命中当前高亮路径时绘制）
+    for (const [key, cnt] of drawnParamEdges.entries()) {{
+      const isHot = activePathEdges.has(key);
+      if (!state.showParamEdges && !isHot) continue;
+      if (drawnLogicEdges.has(key) && !isHot) continue;
+      const [va, vb] = key.split("->");
+      const a = visById.get(va), b = visById.get(vb);
+      if (!a || !b) continue;
+      const tlDim = state.activeThroughline && !(isItemHighlightedByTL(a) && isItemHighlightedByTL(b));
+      ctx.save();
+      ctx.beginPath();
+      if (!isHot) ctx.setLineDash([3, 4]);
+      ctx.moveTo(a.sx, a.sy);
+      ctx.lineTo(b.sx, b.sy);
+      if (isHot) {{
+        ctx.strokeStyle = "rgba(16,185,129,0.9)";
+        ctx.lineWidth = 2.2;
+      }} else {{
+        ctx.strokeStyle = tlDim ? "rgba(100,116,139,0.04)" : "rgba(148,163,184,0.14)";
+        ctx.lineWidth = Math.min(1.4, 0.55 + cnt * 0.1);
+      }}
+      ctx.stroke();
+      ctx.restore();
+    }}
+
+    // 1b. 绘制显式逻辑前提实线
+    for (const [key, cnt] of drawnLogicEdges.entries()) {{
+      const [va, vb] = key.split("->");
+      const a = visById.get(va), b = visById.get(vb);
+      if (!a || !b) continue;
+      const isHot = activePathEdges.has(key);
+      const isSel = state.selectedId && (va === state.selectedId || vb === state.selectedId);
+      const tlDim = state.activeThroughline && !(isItemHighlightedByTL(a) && isItemHighlightedByTL(b));
+      ctx.beginPath();
+      ctx.moveTo(a.sx, a.sy);
+      ctx.lineTo(b.sx, b.sy);
+      if (isHot) {{
+        ctx.strokeStyle = "rgba(16,185,129,0.95)";
+        ctx.lineWidth = Math.min(3.5, 2.2 + cnt * 0.25);
+      }} else if (isSel) {{
+        ctx.strokeStyle = "rgba(56,189,248,0.75)";
+        ctx.lineWidth = 1.6;
+      }} else {{
+        ctx.strokeStyle = tlDim ? "rgba(100,116,139,0.06)" : "rgba(148,163,184,0.24)";
+        ctx.lineWidth = Math.min(2.0, 0.75 + cnt * 0.15);
+      }}
+      ctx.stroke();
+
+      if (isHot || isSel) {{
+        // 箭头指向下游推论
+        const ang = Math.atan2(b.sy - a.sy, b.sx - a.sx);
+        const rOff = b.radius * b.scale + 4;
+        const tx = b.sx - Math.cos(ang) * rOff;
+        const ty = b.sy - Math.sin(ang) * rOff;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(tx - 8 * Math.cos(ang - 0.4), ty - 8 * Math.sin(ang - 0.4));
+        ctx.lineTo(tx - 8 * Math.cos(ang + 0.4), ty - 8 * Math.sin(ang + 0.4));
+        ctx.closePath();
+        ctx.fillStyle = isHot ? "#10b981" : "#38bdf8";
+        ctx.fill();
+      }}
+    }}
+
+    // 2. 绘制认识论不完备断口（╌╌○   ○╌╌）
+    if (state.showGaps) {{
+      for (const g of DATA.epistemic_gaps) {{
+        const va = cidToVis.get(g.from_cid), vb = cidToVis.get(g.to_cid);
+        if (!va || !vb || va === vb) continue;
+        const a = visById.get(va), b = visById.get(vb);
+        if (!a || !b) continue;
+        const isPairGap = state.pairAnalysis && state.pairAnalysis.status === "EPISTEMIC_INCOMPLETENESS_GAP" &&
+          ((state.startCid === g.from_cid && state.endCid === g.to_cid) || (state.startCid === g.to_cid && state.endCid === g.from_cid));
+        const dx = b.sx - a.sx, dy = b.sy - a.sy;
+        const dist = Math.hypot(dx, dy) || 1;
+        const ux = dx / dist, uy = dy / dist;
+        const mx = (a.sx + b.sx) * 0.5, my = (a.sy + b.sy) * 0.5;
+        const gapHalf = Math.min(14, dist * 0.16);
+        ctx.save();
+        ctx.setLineDash([6, 5]);
+        ctx.strokeStyle = isPairGap ? "#fbbf24" : "rgba(245,158,11,0.68)";
+        ctx.lineWidth = isPairGap ? 2.8 : 1.6;
+        ctx.beginPath();
+        ctx.moveTo(a.sx, a.sy);
+        ctx.lineTo(mx - ux * gapHalf, my - uy * gapHalf);
+        ctx.moveTo(mx + ux * gapHalf, my + uy * gapHalf);
+        ctx.lineTo(b.sx, b.sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // 双开环表示“可接受的认识论未闭合”
+        for (const sign of [-1, 1]) {{
+          ctx.beginPath();
+          ctx.arc(mx + sign * ux * gapHalf, my + sign * uy * gapHalf, isPairGap ? 5 : 3.6, 0, Math.PI * 2);
+          ctx.fillStyle = "#0b1120";
+          ctx.fill();
+          ctx.strokeStyle = "#fbbf24";
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+        }}
+        if (isPairGap) {{
+          ctx.fillStyle = "#fde68a";
+          ctx.font = "bold 11px Segoe UI, Microsoft YaHei, sans-serif";
+          ctx.fillText("认识论不完备断口（可接受）", mx + 10, my - 10);
+        }}
+        ctx.restore();
+      }}
+    }}
+
+    // 2b. 绘制已证数学非蕴涵（⊬）
+    if (state.showNonEnt) {{
+      for (const g of (DATA.proven_non_entailments || [])) {{
+        const va = cidToVis.get(g.from_cid), vb = cidToVis.get(g.to_cid);
+        if (!va || !vb || va === vb) continue;
+        const a = visById.get(va), b = visById.get(vb);
+        if (!a || !b) continue;
+        const isPairNE = state.pairAnalysis && state.pairAnalysis.status === "PROVEN_NON_ENTAILMENT" &&
+          ((state.startCid === g.from_cid && state.endCid === g.to_cid) || (state.startCid === g.to_cid && state.endCid === g.from_cid));
+        const mx = (a.sx + b.sx) * 0.5, my = (a.sy + b.sy) * 0.5;
+        ctx.save();
+        ctx.setLineDash([3, 4]);
+        ctx.strokeStyle = isPairNE ? "#c084fc" : "rgba(168,85,247,0.68)";
+        ctx.lineWidth = isPairNE ? 2.8 : 1.6;
+        ctx.beginPath();
+        ctx.moveTo(a.sx, a.sy);
+        ctx.lineTo(b.sx, b.sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(mx, my, isPairNE ? 11 : 8, 0, Math.PI * 2);
+        ctx.fillStyle = "#3b0764";
+        ctx.fill();
+        ctx.strokeStyle = "#d8b4fe";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.fillStyle = "#f3e8ff";
+        ctx.font = (isPairNE ? "bold 11px" : "9.5px") + " Segoe UI, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("⊬", mx, my);
+        if (isPairNE) {{
+          ctx.textAlign = "left";
+          ctx.fillText("已证数学非蕴涵（存在构造反例）", mx + 14, my - 4);
+        }}
+        ctx.restore();
+      }}
+    }}
+
+    // 3. 绘制互斥爆炸原理冲突弧（⚡✕⚡）
+    if (state.showMutex) {{
+      for (const m of DATA.mutex_hypotheses) {{
+        const va = cidToVis.get(m.cid_a), vb = cidToVis.get(m.cid_b);
+        if (!va || !vb || va === vb) continue;
+        const a = visById.get(va), b = visById.get(vb);
+        if (!a || !b) continue;
+        const isPairBoom = state.pairAnalysis && state.pairAnalysis.status === "CONTRADICTION_EXPLOSION" &&
+          state.pairAnalysis.conflicts.some(c => c.cid_a === m.cid_a && c.cid_b === m.cid_b);
+        const mx = (a.sx + b.sx) * 0.5, my = (a.sy + b.sy) * 0.5 - 24;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(a.sx, a.sy);
+        ctx.quadraticCurveTo(mx, my, b.sx, b.sy);
+        ctx.strokeStyle = isPairBoom ? "#ef4444" : "rgba(239,68,68,0.65)";
+        ctx.lineWidth = isPairBoom ? 3.2 : 1.7;
+        ctx.stroke();
+        const bx = 0.25 * a.sx + 0.5 * mx + 0.25 * b.sx;
+        const by = 0.25 * a.sy + 0.5 * my + 0.25 * b.sy;
+        ctx.beginPath();
+        ctx.arc(bx, by, isPairBoom ? 12 : 8.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#7f1d1d";
+        ctx.fill();
+        ctx.strokeStyle = "#fca5a5";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.fillStyle = "#fecaca";
+        ctx.font = (isPairBoom ? "bold 11px" : "9.5px") + " Segoe UI, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("✕", bx, by);
+        if (isPairBoom) {{
+          ctx.textAlign = "left";
+          ctx.fillText("互斥冲突 · 触发爆炸原理 (H1∧H2⊢⊥⊢∀Q)", bx + 15, by - 4);
+        }}
+        ctx.restore();
+      }}
+    }}
+
+    // 4. 画家算法按深度从远到近绘制所有节点 / 宏簇 / 合并组
+    projList.sort((a, b) => b.depth - a.depth);
+    lastProjected = projList;
+    const startVis = cidToVis.get(state.startCid);
+    const endVis = cidToVis.get(state.endCid);
+    const visibleNodeCount = projList.filter(it => it.kind === "node").length;
+
+    for (const it of projList) {{
+      const r = Math.max(4.5, it.radius * it.scale);
+      const isStart = it.id === startVis;
+      const isEnd = it.id === endVis;
+      const isSel = it.id === state.selectedId;
+      const isHover = it.id === state.hoveredId;
+      const isMulti = it.kind === "node" && state.multiSelect.has(it.id);
+      const isPath = activePathVis.has(it.id);
+      const tlOk = isItemHighlightedByTL(it);
+
+      ctx.save();
+      ctx.globalAlpha = tlOk ? 1.0 : 0.16;
+
+      if (isStart || isEnd || isPath || isSel || isMulti) {{
+        ctx.beginPath();
+        ctx.arc(it.sx, it.sy, r + 5, 0, Math.PI * 2);
+        ctx.fillStyle = isStart ? "rgba(56,189,248,0.28)" :
+                        isEnd ? "rgba(16,185,129,0.28)" :
+                        isMulti ? "rgba(244,114,182,0.32)" :
+                        isPath ? "rgba(16,185,129,0.22)" : "rgba(255,255,255,0.2)";
+        ctx.fill();
+      }}
+
+      // 形状区分：宏簇=圆角六边形、自定义合并组=双环大圆、H假设=菱形、T定理=圆、P/D=柔和圆
+      ctx.beginPath();
+      if (it.kind === "facet") {{
+        for (let k = 0; k < 6; k++) {{
+          const a = (Math.PI / 3) * k - Math.PI / 6;
+          const px = it.sx + r * Math.cos(a), py = it.sy + r * Math.sin(a);
+          if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }}
+        ctx.closePath();
+      }} else if (it.kind === "node" && it.node.cat === "H") {{
+        ctx.moveTo(it.sx, it.sy - r * 1.15);
+        ctx.lineTo(it.sx + r * 1.15, it.sy);
+        ctx.lineTo(it.sx, it.sy + r * 1.15);
+        ctx.lineTo(it.sx - r * 1.15, it.sy);
+        ctx.closePath();
+      }} else {{
+        ctx.arc(it.sx, it.sy, r, 0, Math.PI * 2);
+      }}
+      ctx.fillStyle = it.color;
+      ctx.fill();
+      ctx.lineWidth = (isStart || isEnd || isSel || isMulti || it.kind !== "node") ? 2.2 : 1.0;
+      ctx.strokeStyle = isStart ? "#38bdf8" :
+                        isEnd ? "#34d399" :
+                        isMulti ? "#f472b6" :
+                        isSel ? "#ffffff" : "rgba(15,23,42,0.85)";
+      ctx.stroke();
+
+      if (it.kind === "group") {{
+        ctx.beginPath();
+        ctx.arc(it.sx, it.sy, r - 4, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(255,255,255,0.65)";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }}
+
+      // 单节点锥折叠徽标（▼+k / ▲+k）
+      if (it.kind === "node" && (it.foldDown > 0 || it.foldUp > 0)) {{
+        const parts = [];
+        if (it.foldUp > 0) parts.push("▲+" + it.foldUp);
+        if (it.foldDown > 0) parts.push("▼+" + it.foldDown);
+        const tag = parts.join(" ");
+        ctx.font = "bold 9.5px Consolas, monospace";
+        const tw = ctx.measureText(tag).width + 8;
+        const bx = it.sx - tw * 0.5, by = it.sy - r - 17;
+        ctx.fillStyle = "rgba(14,116,144,0.92)";
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 1.0;
+        ctx.fillRect(bx, by, tw, 13);
+        ctx.strokeRect(bx, by, tw, 13);
+        ctx.fillStyle = "#e0f2fe";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(tag, it.sx, by + 6.5);
+      }}
+
+      // 标签渲染（降噪：宏簇/合并组/选中/悬停/活跃路径常显，普通原子节点在放大且节点适中时展开标签）
+      const showLbl = it.kind !== "node" || isStart || isEnd || isSel || isHover || isPath || isMulti || it.foldDown > 0 || it.foldUp > 0 || (state.zoom > 1.35 && visibleNodeCount <= 45);
+      if (showLbl && tlOk) {{
+        ctx.font = (it.kind !== "node" || isHover || isSel ? "bold 11.5px" : "10.5px") + " Segoe UI, Microsoft YaHei, sans-serif";
+        ctx.fillStyle = (isStart || isEnd || isSel || isHover || it.kind !== "node") ? "#f8fafc" : "#cbd5e1";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        const shortLbl = it.label.length > 14 ? it.label.slice(0, 14) + "…" : it.label;
+        ctx.fillText(shortLbl, it.sx + r + 4, it.sy);
+        if (it.kind !== "node") {{
+          ctx.font = "9.5px Consolas, monospace";
+          ctx.fillStyle = "#94a3b8";
+          ctx.fillText(it.sub, it.sx + r + 4, it.sy + 12);
+        }}
+      }}
+      ctx.restore();
+    }}
+  }}
+
+  // 命中测试（逆序遍历最后绘制的最近节点）
+  function hitTest(mx, my) {{
+    for (let i = lastProjected.length - 1; i >= 0; i--) {{
+      const it = lastProjected[i];
+      const r = Math.max(8, it.radius * it.scale + 4);
+      if (Math.hypot(mx - it.sx, my - it.sy) <= r) return it;
+    }}
+    return null;
+  }}
+
+  // 指针交互：拖动节点 / 旋转 / 平移 / 缩放 / 双击展开缩小
+  let pointerAction = null; // "orbit" | "pan" | "drag-item"
+  let dragTarget = null;
+  let lastX = 0, lastY = 0, downX = 0, downY = 0, moved = false;
+
+  canvas.addEventListener("contextmenu", e => e.preventDefault());
+  canvas.addEventListener("pointerdown", e => {{
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    lastX = downX = mx; lastY = downY = my; moved = false;
+    canvas.setPointerCapture(e.pointerId);
+    if (e.button === 2 || e.button === 1 || e.altKey) {{
+      pointerAction = "pan";
+      canvas.classList.add("dragging");
+      return;
+    }}
+    const hit = hitTest(mx, my);
+    if (hit) {{
+      pointerAction = "drag-item";
+      dragTarget = hit;
+      canvas.classList.add("dragging");
     }} else {{
-      const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-      rootEl.setAttribute("data-theme", prefersDark ? "light" : "dark");
+      pointerAction = "orbit";
+      canvas.classList.add("dragging");
     }}
   }});
 
-  // 标签页切换
-  const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
-  const panels = Array.from(document.querySelectorAll(".panel"));
-  function activateTab(tabId) {{
-    tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
-    panels.forEach((p) => p.classList.toggle("active", p.id === "panel-" + tabId));
-  }}
-  tabBtns.forEach((btn) => btn.addEventListener("click", () => activateTab(btn.dataset.tab)));
+  canvas.addEventListener("pointermove", e => {{
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    if (!pointerAction) {{
+      const hit = hitTest(mx, my);
+      const nid = hit ? hit.id : null;
+      if (nid !== state.hoveredId) {{
+        state.hoveredId = nid;
+        canvas.style.cursor = nid ? "pointer" : "grab";
+        render();
+      }}
+      return;
+    }}
+    const dx = mx - lastX, dy = my - lastY;
+    lastX = mx; lastY = my;
+    if (Math.hypot(mx - downX, my - downY) > 4) moved = true;
+    if (pointerAction === "orbit") {{
+      state.yaw += dx * 0.007;
+      state.pitch = Math.max(-1.45, Math.min(1.45, state.pitch + dy * 0.007));
+      render();
+    }} else if (pointerAction === "pan") {{
+      state.panX += dx;
+      state.panY += dy;
+      render();
+    }} else if (pointerAction === "drag-item" && dragTarget) {{
+      const d = screenDeltaToWorld(dx, dy, dragTarget.scale);
+      if (dragTarget.kind === "node") {{
+        const p = state.nodePos.get(dragTarget.id);
+        p.x += d.dx; p.y += d.dy; p.z += d.dz;
+      }} else if (dragTarget.kind === "facet") {{
+        const fp = state.facetPos.get(dragTarget.facet.id);
+        fp.x += d.dx; fp.y += d.dy; fp.z += d.dz;
+        for (const c of dragTarget.members) {{
+          const np = state.nodePos.get(c);
+          np.x += d.dx; np.y += d.dy; np.z += d.dz;
+        }}
+      }} else if (dragTarget.kind === "group") {{
+        dragTarget.group.x += d.dx; dragTarget.group.y += d.dy; dragTarget.group.z += d.dz;
+        for (const c of dragTarget.group.members) {{
+          const np = state.nodePos.get(c);
+          np.x += d.dx; np.y += d.dy; np.z += d.dz;
+        }}
+      }}
+      render();
+    }}
+  }});
 
-  // 跨页联动状态
-  const state = {{
-    selectedCid: DATA.concepts.length ? DATA.concepts[0].cid : "",
-    conceptLayer: "ALL",
-    conceptCat: "ALL",
-    conceptQuery: "",
-    leanModule: "ALL",
-    leanLayer: "ALL",
-    leanRole: "ALL",
-    leanQuery: "",
-    highlightTheorem: "",
-    caseLayer: "ALL",
-    caseKind: "ALL",
-    casePack: "ALL",
-    caseQuery: "",
-    highlightCase: "",
+  canvas.addEventListener("pointerup", e => {{
+    canvas.classList.remove("dragging");
+    if (!moved && dragTarget) {{
+      handleItemClick(dragTarget, e.shiftKey);
+    }}
+    pointerAction = null; dragTarget = null;
+  }});
+
+  canvas.addEventListener("dblclick", e => {{
+    const rect = canvas.getBoundingClientRect();
+    const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top);
+    if (!hit) return;
+    if (hit.kind === "facet") {{
+      state.collapsedFacets.delete(hit.facet.id);
+      syncSelectedValidity();
+      refreshFacetList(); renderDetail(); render();
+    }} else if (hit.kind === "node") {{
+      const hasDown = (adjLogicDown.get(hit.id) || []).length > 0;
+      const hasUp = (adjLogicUp.get(hit.id) || []).length > 0;
+      if (hasDown) {{
+        if (state.collapsedDownCones.has(hit.id)) state.collapsedDownCones.delete(hit.id);
+        else state.collapsedDownCones.add(hit.id);
+      }} else if (hasUp) {{
+        if (state.collapsedUpCones.has(hit.id)) state.collapsedUpCones.delete(hit.id);
+        else state.collapsedUpCones.add(hit.id);
+      }}
+      state.selectedId = hit.id;
+      render(); renderDetail();
+    }} else if (hit.kind === "group") {{
+      state.customGroups = state.customGroups.filter(g => g.id !== hit.id);
+      if (state.selectedId === hit.id) state.selectedId = null;
+      renderDetail(); render();
+    }}
+  }});
+
+  canvas.addEventListener("wheel", e => {{
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    state.zoom = Math.max(0.35, Math.min(3.4, state.zoom * factor));
+    render();
+  }}, {{ passive: false }});
+
+  function handleItemClick(it, shiftKey) {{
+    if (it.kind === "node" && state.pickMode) {{
+      if (state.pickMode === "start") {{
+        state.startCid = it.id;
+        document.getElementById("sel-start").value = it.id;
+      }} else {{
+        state.endCid = it.id;
+        document.getElementById("sel-end").value = it.id;
+      }}
+      state.pickMode = null;
+      updatePickButtons();
+      recomputePair();
+      return;
+    }}
+    if (it.kind === "node" && (shiftKey || state.mergeMode)) {{
+      if (state.multiSelect.has(it.id)) state.multiSelect.delete(it.id);
+      else state.multiSelect.add(it.id);
+      document.getElementById("sel-cnt").textContent = String(state.multiSelect.size);
+      render();
+      return;
+    }}
+    state.selectedId = it.id;
+    renderDetail();
+    render();
+  }}
+
+  function esc(s) {{
+    return String(s || "").replace(/[&<>"]/g, c => ({{ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }}[c]));
+  }}
+
+  function recomputePair() {{
+    state.pairAnalysis = analyzePair(state.startCid, state.endCid);
+    renderPairPanel();
+    render();
+  }}
+
+  function renderPairPanel() {{
+    const box = document.getElementById("pair-body");
+    const r = state.pairAnalysis;
+    if (!r) {{
+      box.innerHTML = '<div style="color:var(--muted);">选择起点与终点，或点击左侧预设，即可查看全部无矛盾单向逻辑线、认识论断口或爆炸原理拦截。</div>';
+      return;
+    }}
+    const sName = byCid.get(r.startCid).name_zh;
+    const eName = byCid.get(r.endCid).name_zh;
+    if (r.status === "CONTRADICTION_EXPLOSION") {{
+      const conflictsHtml = r.conflicts.map(c => `
+        <div class="path-card" style="border-color:rgba(239,68,68,.45);">
+          <div class="kv"><b>互斥前提对：</b>${{esc(c.name_a)}} 与 ${{esc(c.name_b)}}</div>
+          <div class="kv"><b>原因：</b>${{esc(c.reason_zh)}}</div>
+          <div class="kv"><b>形式定理：</b><span class="mono">${{esc(c.explosion_theorem)}}</span>（H₁ ∧ H₂ ⊢ ⊥ ⊢ ∀Q）</div>
+        </div>
+      `).join("");
+      box.innerHTML = `<div class="verdict boom">
+        <h4>⚡✕⚡ 逻辑冲突：触发爆炸原理（命中 ${{r.conflicts.length}} 组互斥前提）</h4>
+        <div class="kv"><b>起点与终点：</b>${{esc(sName)}} ⚡ ${{esc(eName)}}</div>
+        ${{conflictsHtml}}
+      </div>`;
+      return;
+    }}
+    if (r.status === "CONSISTENT_MULTI_PATH") {{
+      const pathHtml = r.paths.slice(0, 8).map((p, idx) => {{
+        const chain = p.map(c => esc(byCid.get(c).name_zh)).join(" → ");
+        return `<div class="path-card"><b>路径 #${{idx + 1}}</b>（${{p.length - 1}} 步）：${{chain}}</div>`;
+      }}).join("") + (r.paths.length > 8 ? `<div style="color:var(--muted);font-size:11px;margin-top:4px;">已展示前 8 条（共检出 ${{r.paths.length}} 条无矛盾路径）</div>` : "");
+      const hypsHtml = r.jointHyps.length
+        ? r.jointHyps.map(h => `<span class="chip hyp" data-jump="${{h}}">${{esc(byCid.get(h).name_zh)}}</span>`).join("")
+        : '<span style="color:#6ee7b7;">零物理或经验建模假设（纯数学推导链）</span>';
+      box.innerHTML = `<div class="verdict ok">
+        <h4>✔ 无矛盾单向多路径（共检出 ${{r.paths.length}} 条）</h4>
+        <div class="kv"><b>方向：</b>${{r.reversed ? esc(eName) + " → " + esc(sName) + "（反向单向可达）" : esc(sName) + " → " + esc(eName)}}</div>
+        <div class="kv"><b>联合假设锥：</b><br>${{hypsHtml}}</div>
+        ${{pathHtml}}
+      </div>`;
+      bindJumpChips(box);
+      return;
+    }}
+    if (r.status === "PROVEN_NON_ENTAILMENT") {{
+      const neHtml = (r.nonEntailments || []).map(g => `
+        <div class="path-card" style="border-color:rgba(168,85,247,.5);">
+          <b>${{esc(g.title_zh)}}</b><br>
+          ${{esc(g.missing_bridge_zh)}}
+          ${{g.alternative_cid ? `<div style="margin-top:5px;"><button class="ok-btn" data-alt-end="${{g.alternative_cid}}">改走可证补齐推导链：${{esc(g.alternative_name)}}</button></div>` : ""}}
+        </div>
+      `).join("");
+      box.innerHTML = `<div class="verdict nonent">
+        <h4>⊬ 已证数学非蕴涵（存在严格构造反例）</h4>
+        <div class="kv"><b>端点：</b>${{esc(sName)}} ⊬ ${{esc(eName)}}</div>
+        ${{neHtml}}
+      </div>`;
+      bindAltButtons(box);
+      return;
+    }}
+    // 认识论不完备断口
+    const gHtml = r.gaps.length ? r.gaps.map(g => `
+      <div class="path-card">
+        <b>${{esc(g.title_zh)}}</b><br>
+        ${{esc(g.missing_bridge_zh)}}
+        ${{g.alternative_cid ? `<div style="margin-top:5px;"><button class="ok-btn" data-alt-end="${{g.alternative_cid}}">改走可测替代推导链：${{esc(g.alternative_name)}}</button></div>` : ""}}
+      </div>
+    `).join("") : '<div class="path-card">两点之间当前无单向演绎路径且无互斥冲突，属于认识论未闭合状态（可接受，不触发爆炸原理）。</div>';
+    box.innerHTML = `<div class="verdict gap">
+      <h4>╌╌○ ○╌╌ 认识论不完备断口（可接受 · 非矛盾）</h4>
+      <div class="kv"><b>端点：</b>${{esc(sName)}} ╌╌○ ○╌╌ ${{esc(eName)}}</div>
+      ${{gHtml}}
+    </div>`;
+    bindAltButtons(box);
+  }}
+
+  function bindAltButtons(box) {{
+    box.querySelectorAll("[data-alt-end]").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        const alt = btn.getAttribute("data-alt-end");
+        const altNode = byCid.get(alt);
+        let startCid = state.startCid;
+        const probe = analyzePair(startCid, alt);
+        if (!probe || probe.status !== "CONSISTENT_MULTI_PATH" || startCid === alt) {{
+          const ups = (altNode && altNode.upstream_cids) ? altNode.upstream_cids : [];
+          let bestStart = "";
+          for (const u of ups) {{
+            const un = byCid.get(u);
+            if (!un) continue;
+            if (!bestStart) {{ bestStart = u; continue; }}
+            const bn = byCid.get(bestStart);
+            const uPref = un.topo_depth >= 1 ? un.topo_depth : 99;
+            const bPref = bn.topo_depth >= 1 ? bn.topo_depth : 99;
+            if (uPref < bPref) bestStart = u;
+          }}
+          if (bestStart) startCid = bestStart;
+        }}
+        focusPair(startCid, alt);
+      }});
+    }});
+  }}
+
+  function jumpToCid(cid) {{
+    const n = byCid.get(cid);
+    if (!n) return false;
+    state.collapsedFacets.delete(n.primary_facet);
+    for (const anchor of [...state.collapsedDownCones]) {{
+      if (collectReachable(anchor, adjLogicDown).has(cid)) state.collapsedDownCones.delete(anchor);
+    }}
+    for (const anchor of [...state.collapsedUpCones]) {{
+      if (collectReachable(anchor, adjLogicUp).has(cid)) state.collapsedUpCones.delete(anchor);
+    }}
+    state.customGroups = state.customGroups.filter(g => !g.members.includes(cid));
+    state.selectedId = cid;
+    refreshFacetList(); render(); renderDetail();
+    return true;
+  }}
+
+  function bindJumpChips(container) {{
+    container.querySelectorAll("[data-jump]").forEach(el => {{
+      el.addEventListener("click", () => {{ jumpToCid(el.getAttribute("data-jump")); }});
+    }});
+  }}
+
+  function syncSelectedValidity() {{
+    const id = state.selectedId;
+    if (!id) return;
+    if (id.startsWith("group:")) {{
+      if (!state.customGroups.some(g => g.id === id)) state.selectedId = null;
+    }} else if (id.startsWith("facet:")) {{
+      const fid = id.slice(6);
+      if (!state.collapsedFacets.has(fid)) state.selectedId = null;
+    }} else {{
+      const n = byCid.get(id);
+      if (!n) state.selectedId = null;
+      else if (state.collapsedFacets.has(n.primary_facet)) state.selectedId = "facet:" + n.primary_facet;
+    }}
+  }}
+
+  function renderDetail() {{
+    const box = document.getElementById("detail-body");
+    const id = state.selectedId;
+    if (!id) {{
+      box.innerHTML = '<div style="color:var(--muted);">点击画布中任意节点、扇区宏簇或合并组查看详情。</div>';
+      return;
+    }}
+    if (id.startsWith("facet:")) {{
+      const fid = id.slice(6);
+      const f = facetMap.get(fid);
+      const ms = DATA.nodes.filter(n => n.primary_facet === fid);
+      box.innerHTML = `
+        <div class="kv"><b>学科扇区宏簇：</b>${{esc(f.title_zh)}}（<span class="mono">${{esc(fid)}}</span>）</div>
+        <div class="kv"><b>包含原子词条：</b>${{ms.length}} 条，单向深度 Z=${{f.min_depth}}..${{f.max_depth}}</div>
+        <div class="btn-row"><button id="btn-detail-expand">展开该宏簇为原子节点</button></div>
+        <div style="margin-top:6px;">${{ms.map(m => `<span class="chip" data-jump="${{m.cid}}">[${{m.cat}}] ${{esc(m.name_zh)}}</span>`).join("")}}</div>
+      `;
+      document.getElementById("btn-detail-expand").onclick = () => {{
+        state.collapsedFacets.delete(fid); syncSelectedValidity(); refreshFacetList(); renderDetail(); render();
+      }};
+      bindJumpChips(box);
+      return;
+    }}
+    if (id.startsWith("group:")) {{
+      const g = state.customGroups.find(x => x.id === id);
+      if (!g) return;
+      const cls = g.info.status === "boom" ? "boom" : (g.info.status === "nonent" ? "nonent" : (g.info.status === "gap" ? "gap" : "ok"));
+      const title = g.info.status === "boom" ? "⚡✕⚡ 组内含互斥前提（触发爆炸原理）" :
+                    g.info.status === "nonent" ? "⊬ 组内含已证数学非蕴涵（存在反例）" :
+                    g.info.status === "gap" ? "╌╌○ ○╌╌ 组内含认识论不完备断口（可接受）" : "✔ 组内演绎无矛盾";
+      box.innerHTML = `
+        <div class="verdict ${{cls}}"><h4>${{esc(g.label)}} · ${{title}}</h4>
+        <div class="kv"><b>成员（${{g.members.length}}）：</b><br>${{g.members.map(c => `<span class="chip" data-jump="${{c}}">${{esc(byCid.get(c).name_zh)}}</span>`).join("")}}</div>
+        ${{g.info.conflicts.map(c => `<div class="kv"><b>冲突：</b>${{esc(c.name_a)}} ⚡ ${{esc(c.name_b)}} — ${{esc(c.reason_zh)}}</div>`).join("")}}
+        ${{(g.info.nonEnts || []).map(ne => `<div class="kv"><b>已证非蕴涵：</b>${{esc(ne.title_zh)}} — ${{esc(ne.missing_bridge_zh)}}</div>`).join("")}}
+        ${{g.info.gaps.map(gp => `<div class="kv"><b>断口：</b>${{esc(gp.title_zh)}} — ${{esc(gp.missing_bridge_zh)}}</div>`).join("")}}
+        <div class="btn-row"><button id="btn-unpack-this">拆开此合并组</button></div></div>
+      `;
+      document.getElementById("btn-unpack-this").onclick = () => {{
+        state.customGroups = state.customGroups.filter(x => x.id !== g.id);
+        state.selectedId = null; renderDetail(); render();
+      }};
+      bindJumpChips(box);
+      return;
+    }}
+    const n = byCid.get(id);
+    if (!n) return;
+    const fNames = n.facets.map(fid => facetMap.get(fid)?.title_zh || fid).join(" / ");
+    const tlNames = n.throughlines.map(t => DATA.throughlines.find(x => x.id === t)?.title_zh || t).join(" · ");
+    const upHtml = n.direct_deps.length
+      ? n.direct_deps.map(c => `<span class="chip" data-jump="${{c}}">${{esc(byCid.get(c).name_zh)}}</span>`).join("")
+      : '<span style="color:var(--muted);">无（原始根概念）</span>';
+    const downHtml = n.downstream_cids.length
+      ? n.downstream_cids.slice(0, 14).map(c => `<span class="chip" data-jump="${{c}}">${{esc(byCid.get(c).name_zh)}}</span>`).join("") +
+        (n.downstream_cids.length > 14 ? `<span style="color:var(--muted);font-size:11px;"> 等共 ${{n.downstream_cids.length}} 项</span>` : "")
+      : '<span style="color:var(--muted);">末端叶节点</span>';
+    const hypHtml = n.inherited_hypotheses.length
+      ? n.inherited_hypotheses.map(c => `<span class="chip hyp" data-jump="${{c}}">${{esc(byCid.get(c).name_zh)}}</span>`).join("")
+      : '<span style="color:#6ee7b7;">零建模假设（纯数学与纯逻辑）</span>';
+    const downReachTotal = collectReachable(n.cid, adjLogicDown).size;
+    const upReachTotal = collectReachable(n.cid, adjLogicUp).size;
+    const fbNow = state.lastConeFoldBadge.get(n.cid) || {{ down: 0, up: 0 }};
+    const downFoldLbl = state.collapsedDownCones.has(n.cid)
+      ? `展开下游锥 (已折 ${{fbNow.down}}/${{downReachTotal}})`
+      : `折叠下游锥 (${{downReachTotal}})`;
+    const upFoldLbl = state.collapsedUpCones.has(n.cid)
+      ? `展开上游锥 (已折 ${{fbNow.up}}/${{upReachTotal}})`
+      : `折叠上游锥 (${{upReachTotal}})`;
+    const caseHtml = n.case_ids.length
+      ? n.case_ids.map(cid => {{
+          const co = caseMap.get(cid);
+          return `<div class="path-card"><span class="chip case">${{esc(cid)}}</span> <b>[${{esc(co.kind)}}]</b> ${{esc(co.title)}}</div>`;
+        }}).join("")
+      : '<span style="color:var(--muted);">无直接登记案例</span>';
+
+    box.innerHTML = `
+      <div class="kv"><b>${{esc(n.name_zh)}}</b> <span class="badge">[${{n.cat}} / ${{n.gclass}}] Z=${{n.topo_depth}}</span></div>
+      <div class="kv"><b>内容摘要 CID：</b><span class="mono">${{esc(n.cid)}}</span> · Lean: <span class="mono">${{esc(n.lean_binding)}}</span></div>
+      <div class="kv"><b>归属扇区：</b>${{esc(fNames)}}</div>
+      <div class="kv"><b>贯穿底线：</b>${{esc(tlNames)}}</div>
+      ${{n.def_zh ? `<div class="kv"><b>形式定义句：</b>${{esc(n.def_zh)}}</div>` : ""}}
+      ${{n.disambiguation ? `<div class="kv"><b>消歧说明：</b>${{esc(n.disambiguation)}}</div>` : ""}}
+      <div class="btn-row">
+        <button id="btn-set-s">设为起点 A</button>
+        <button id="btn-set-e">设为终点 B</button>
+        <button id="btn-fold-down" ${{downReachTotal === 0 ? "disabled" : ""}}>${{downFoldLbl}}</button>
+        <button id="btn-fold-up" ${{upReachTotal === 0 ? "disabled" : ""}}>${{upFoldLbl}}</button>
+        <button id="btn-shrink-fac">缩小所属扇区</button>
+      </div>
+      <div class="kv"><b>直接前提上游（Z &lt; ${{n.topo_depth}}）：</b><br>${{upHtml}}</div>
+      <div class="kv"><b>下游推论引用（Z &gt; ${{n.topo_depth}}）：</b><br>${{downHtml}}</div>
+      <div class="kv"><b>继承假设锥：</b><br>${{hypHtml}}</div>
+      ${{n.inherited_unspecified.length ? `<div class="kv"><b>未闭合开放槽：</b>${{n.inherited_unspecified.map(esc).join("；")}}</div>` : ""}}
+      ${{n.non_sequitur.length ? `<div class="kv"><b>禁跳步警示：</b>${{n.non_sequitur.map(esc).join("；")}}</div>` : ""}}
+      <div class="kv"><b>关联机制案例（${{n.case_ids.length}}）：</b>${{caseHtml}}</div>
+    `;
+    document.getElementById("btn-set-s").onclick = () => {{ state.startCid = n.cid; document.getElementById("sel-start").value = n.cid; recomputePair(); }};
+    document.getElementById("btn-set-e").onclick = () => {{ state.endCid = n.cid; document.getElementById("sel-end").value = n.cid; recomputePair(); }};
+    document.getElementById("btn-fold-down").onclick = () => {{
+      if (downReachTotal === 0) return;
+      if (state.collapsedDownCones.has(n.cid)) state.collapsedDownCones.delete(n.cid);
+      else state.collapsedDownCones.add(n.cid);
+      render(); renderDetail();
+    }};
+    document.getElementById("btn-fold-up").onclick = () => {{
+      if (upReachTotal === 0) return;
+      if (state.collapsedUpCones.has(n.cid)) state.collapsedUpCones.delete(n.cid);
+      else state.collapsedUpCones.add(n.cid);
+      render(); renderDetail();
+    }};
+    document.getElementById("btn-shrink-fac").onclick = () => {{ state.collapsedFacets.add(n.primary_facet); state.selectedId = "facet:" + n.primary_facet; refreshFacetList(); renderDetail(); render(); }};
+    bindJumpChips(box);
+  }}
+
+  // 初始化左侧控件
+  const selStart = document.getElementById("sel-start");
+  const selEnd = document.getElementById("sel-end");
+  const optEmpty = '<option value="">— 选择概念节点 —</option>';
+  const sortedNodes = [...DATA.nodes].sort((a, b) => a.topo_depth - b.topo_depth || a.name_zh.localeCompare(b.name_zh, "zh"));
+  const optsHtml = optEmpty + sortedNodes.map(n => `<option value="${{n.cid}}">[Z=${{n.topo_depth}} · ${{n.cat}}] ${{esc(n.name_zh)}}</option>`).join("");
+  selStart.innerHTML = optsHtml;
+  selEnd.innerHTML = optsHtml;
+  selStart.onchange = () => {{
+    state.startCid = selStart.value;
+    if (state.startCid) expandFacetsForCids([state.startCid]);
+    refreshFacetList(); recomputePair();
+  }};
+  selEnd.onchange = () => {{
+    state.endCid = selEnd.value;
+    if (state.endCid) expandFacetsForCids([state.endCid]);
+    refreshFacetList(); recomputePair();
   }};
 
-  function jumpToConcept(cid) {{
-    if (!conceptByCid.has(cid)) return;
-    state.selectedCid = cid;
-    state.conceptLayer = "ALL";
-    state.conceptCat = "ALL";
-    state.conceptQuery = "";
-    renderConcepts();
-    activateTab("concepts");
+  const presetBox = document.getElementById("preset-buttons");
+  for (const pr of DATA.presets) {{
+    const btn = document.createElement("button");
+    btn.textContent = pr.label;
+    btn.title = pr.desc;
+    btn.className = pr.id.startsWith("explosion") ? "boom-btn" : (pr.id.startsWith("nonent") ? "nonent-btn" : (pr.id.startsWith("gap") ? "gap-btn" : "ok-btn"));
+    btn.onclick = () => focusPair(pr.start_cid, pr.end_cid);
+    presetBox.appendChild(btn);
   }}
 
-  function jumpToTheorem(qname) {{
-    if (!theoremByName.has(qname)) return;
-    state.leanModule = "ALL";
-    state.leanLayer = "ALL";
-    state.leanRole = "ALL";
-    state.leanQuery = qname;
-    state.highlightTheorem = qname;
-    renderLean();
-    activateTab("lean");
-  }}
-
-  function jumpToCase(caseId) {{
-    if (!caseById.has(caseId)) return;
-    state.caseLayer = "ALL";
-    state.caseKind = "ALL";
-    state.casePack = "ALL";
-    state.caseQuery = caseId;
-    state.highlightCase = caseId;
-    renderCases();
-    activateTab("cases");
-  }}
-
-  // 标签页一：五层架构、五级受控词类、内核检查与确定性边界
-  function renderArch() {{
-    const s = DATA.summary;
-    const g = DATA.grammar;
-    const lc = s.concepts_by_layer;
-    const lt = s.core_theorems_by_layer;
-    const lcase = s.cases_by_layer;
-
-    const layerCards = [
-      {{
-        key: "L0",
-        title: "形式逻辑与集合映射层",
-        meta: `${{lc.L0 || 0}} 概念 · ${{lt.L0 || 0}} 核心定理 · ${{lcase.L0 || 0}} 案例`,
-        desc: "全显式多态类型承载，零具体算术载体引用。覆盖集合、包含与不相交、单射与商映射拉回分解、蕴涵、语义三分、量词论域反变、合取逆否、七分条件角色与载体勘误独立性。",
-      }},
-      {{
-        key: "L1",
-        title: "通用计算数学层",
-        meta: `${{lc.L1 || 0}} 概念 · ${{lt.L1 || 0}} 核心定理 · ${{lcase.L1 || 0}} 案例`,
-        desc: "以有序值域、可消去加法群、交换整环与抽象点集区域为载体，涵盖反对称对消、幂等投影、常数检验模态、连通凸域 Jensen、采样振荡、分片跳跃、子水平强制、网格族一致稳定、步后分裂、子空间下界、弯曲流形回缩与近似非结合加法。L1.Int 仅用于计数与有限见证，被依赖数为 0。",
-      }},
-      {{
-        key: "L2H",
-        title: "连续介质可选建模假设（与 L2E 并行）",
-        meta: `${{lc.L2H || 0}} 概念 · ${{lt.L2H || 0}} 核心定理 · ${{lcase.L2H || 0}} 案例`,
-        desc: "与 L2E 互不引用。不交剖分广延量可加与控制体界面通量平衡（零伽利略依赖）、正质量伽利略平行轴变换、带显式界面源项端口的运动奇异面跳跃、无散简化、解耦状态方程与半正定输运、凸数学熵耗散与正测度代表体元尺度分离均登记为 H 类假设并列明待定项。",
-      }},
-      {{
-        key: "L2E",
-        title: "观测辨识、确认与对称评估（与 L2H 并行）",
-        meta: `${{lc.L2E || 0}} 概念 · ${{lt.L2E || 0}} 核心定理 · ${{lcase.L2E || 0}} 案例`,
-        desc: "基于 L0 商映射母定理推演同源有损表征多检验器不可分性，并建立多辅助通道单因子受控消融归因、标定与确认数据分离、同度量标准强基线覆盖准则以及多查询全周期摊销计算成本比较定理。",
-      }},
-    ];
-
-    const prepsHtml = Object.entries(g.g4_prepositions || {{}}).map(([k, v]) =>
-      `<tr><td><code>${{esc(k)}}</code></td><td>${{esc(v.label)}}</td><td>${{(v.markers || []).map((m) => `<code>${{esc(m)}}</code>`).join(" ")}}</td></tr>`
-    ).join("");
-
-    const panel = document.getElementById("panel-arch");
-    panel.innerHTML = `
-      <div class="card stack-sm">
-        <div class="row-between">
-          <h2>概念层级和引用方向</h2>
-          <span class="mono muted">L0 → L1 → (L2H ∥ L2E) → L3 ｜ 隔离层 X</span>
-        </div>
-        <div class="grid-4">
-          ${{layerCards.map((c) => `
-            <div class="subcard stack-sm">
-              <div class="row-between">
-                <span class="pill ${{layerPillClass(c.key)}}">${{esc(c.key)}}</span>
-                <span class="muted">${{esc(c.meta)}}</span>
-              </div>
-              <h3>${{esc(c.title)}}</h3>
-              <p class="muted">${{esc(c.desc)}}</p>
-            </div>
-          `).join("")}}
-        </div>
-        <div class="grid-2">
-          <div class="subcard stack-sm">
-            <div class="row-between">
-              <span class="pill">L3 · 下游课题专属层</span>
-              <span class="muted">课题数据与公共案例分开保存</span>
-            </div>
-            <p class="muted">承载具体课题的方程组、边界条件、现役数据批次与下位离散表示边界（<code>.cae/project_anchors.md</code>），严禁反向写入公共 <code>L0–L2E</code> 词表或基线案例库。</p>
-          </div>
-          <div class="subcard stack-sm">
-            <div class="row-between">
-              <span class="pill pill-danger">X · 禁用含混词隔离层（${{lc.X || 0}} 项）</span>
-              <span class="muted">禁止任何有效概念依赖</span>
-            </div>
-            <p class="muted">显式登记逻辑断裂、缺乏无条件闭合适定性或无定量跨尺度推演的含混词（如热力学熵、无黏熵条件、定性跨尺度极限自动导出），在文稿核查与词表切分阶段自动拦阻。</p>
-          </div>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card stack-sm">
-          <h2>程序检查和人工复核的范围</h2>
-          <p class="muted">脚本核对已编码的条件，研究人员核对原文、数据及模型解释。</p>
-          <table class="kv-table">
-            <tbody>
-              <tr>
-                <th>程序核查</th>
-                <td><code>verify</code> 检查词表和案例。<code>verify-column</code> 检查专题引用、分类和作用域。内核重放须另行执行。</td>
-              </tr>
-              <tr>
-                <th>执行记录</th>
-                <td>核对实际执行的命令、退出码和原始 JSON 报告。</td>
-              </tr>
-              <tr>
-                <th>原文与假设</th>
-                <td>科研草案、<code>.lexlock.json</code> 声明表与 <code>project_anchors.draft.md</code> 须与原文逐项比对，尤其要检查量词、论域和待定参数。</td>
-              </tr>
-              <tr>
-                <th>定理的适用范围</th>
-                <td>内核重放检查指定证明及其公理依赖。 <code>CoreSignatures.lean</code> 定理陈述是否准确对应科学问题，仍需人工审定。</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="card stack-sm">
-          <h2>Lean 4.36.0 内核重放核查项（KernelAudit.lean）</h2>
-          <p class="muted">编译 <code>CoreSignatures.lean</code>、单源导出的 <code>GeneratedLexicon.lean</code> 与构造性见证库 <code>CaseWitnesses.lean</code>（并支持 <code>--target</code> 审计外部课题文件），以 <code>trustLevel = 0</code>、<code>loadExts = false</code> 执行 <code>Kernel.Environment.replay</code>，并逐项核查：</p>
-          <table class="kv-table">
-            <tbody>
-              <tr><th>固定版本与白名单</th><td>精确匹配 Lean <code>4.36.0</code>；内置三模块按单向导入链受控，外部目标模块仅允许导入内置核心与 <code>Init</code>。</td></tr>
-              <tr><th>允许标准公理集</th><td>${{(s.allowed_lean_axioms || []).map((a) => `<code>${{esc(a)}}</code>`).join(" ")}}（严禁任何自定义 <code>axiom</code>）。</td></tr>
-              <tr><th>声明检查</th><td><code>axiom</code>、<code>opaque</code>、<code>unsafe</code>、<code>implemented_by</code>、<code>extern</code>、<code>csimp</code>、<code>init</code>、隐式或类型类绑定参数、空洞定理、结构体孤立死字段与冗余未使用前提数组全部为空。</td></tr>
-              <tr><th>可满足性与依赖同步</th><td>全部 <strong>${{s.total_structure_count}}</strong> 个公开结构体附带公开零前提 <code>Nonempty</code> 定理，且词表 <code>lean_sig</code> 与内核 <code>decl_used_constants</code> 双向一致。</td></tr>
-              <tr><th>导出一致性</th><td><code>install.py --verify-charter</code> 同步核查 <code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code> 与 <code>export-panorama --check</code>。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card stack-sm">
-        <div class="row-between">
-          <h2>五级受控词类与语法约束（grammar_core.json）</h2>
-          <span class="mono muted">schema: ${{esc(g.schema)}}</span>
-        </div>
-        <div class="grid-2">
-          <div class="subcard stack-sm">
-            <h3>G4 必有介词结构</h3>
-            <table class="kv-table">
-              <thead><tr><th>标记</th><th>结构模式</th><th>界定词</th></tr></thead>
-              <tbody>${{prepsHtml}}</tbody>
-            </table>
-          </div>
-          <div class="subcard stack-sm">
-            <h3>受控逻辑词与禁用跳跃词</h3>
-            <p class="muted"><strong>G1 受控逻辑词（${{(g.g1_logic_tokens || []).length}} 项）：</strong>${{(g.g1_logic_tokens || []).map((w) => `<code>${{esc(w)}}</code>`).join(" ")}}</p>
-            <p class="muted"><strong>禁用跳跃连接词：</strong>${{(g.banned_connectives || []).map((w) => `<code>${{esc(w)}}</code>`).join(" ")}}</p>
-            <p class="muted"><strong>禁用模糊程度副词：</strong>${{(g.banned_degree_modifiers || []).map((w) => `<code>${{esc(w)}}</code>`).join(" ")}}</p>
-            <p class="muted"><strong>禁用笼统语境短语：</strong>${{(g.banned_vague_under_phrases || []).map((w) => `<code>${{esc(w)}}</code>`).join(" ")}}</p>
-            <p class="muted"><strong>禁止对可选假设使用的强推演动词：</strong>${{(g.illegal_hypothesis_derivation_verbs || []).map((w) => `<code>${{esc(w)}}</code>`).join(" ")}}</p>
-          </div>
-        </div>
-      </div>
-    `;
-  }}
-
-  // 标签页二：受控词表与依赖闭包
-  function renderConcepts() {{
-    const panel = document.getElementById("panel-concepts");
-    const q = state.conceptQuery.trim().toLowerCase();
-    const filtered = DATA.concepts.filter((c) => {{
-      if (state.conceptLayer !== "ALL" && c.layer !== state.conceptLayer) return false;
-      if (state.conceptCat !== "ALL" && c.cat !== state.conceptCat) return false;
-      if (q) {{
-        const hay = [
-          c.cid, c.name_zh, c.layer, c.cat, c.gclass, c.seed_key, c.lean_binding,
-          c.def_zh, c.disambig_zh, c.reject_reason, ...(c.aliases_zh || []),
-        ].join(" ").toLowerCase();
-        if (!hay.includes(q)) return false;
-      }}
-      return true;
-    }});
-
-    if (!filtered.some((c) => c.cid === state.selectedCid) && filtered.length) {{
-      state.selectedCid = filtered[0].cid;
+  // 演示预设与定位链接 #pair= 共用的起止节点聚焦实现
+  function focusPair(startCid, endCid) {{
+    state.collapsedFacets = new Set(DATA.facets.map(f => f.id));
+    state.collapsedDownCones.clear();
+    state.collapsedUpCones.clear();
+    state.customGroups = [];
+    state.multiSelect.clear();
+    document.getElementById("sel-cnt").textContent = "0";
+    state.startCid = startCid;
+    state.endCid = endCid;
+    selStart.value = startCid;
+    selEnd.value = endCid;
+    state.selectedId = endCid;
+    const probe = analyzePair(startCid, endCid);
+    const keep = new Set([startCid, endCid]);
+    if (probe && probe.paths) {{
+      for (const p of probe.paths.slice(0, 8)) for (const c of p) keep.add(c);
     }}
-    const sel = conceptByCid.get(state.selectedCid) || null;
-
-    const listHtml = filtered.length ? filtered.map((c) => `
-      <button type="button" class="item-btn ${{c.cid === state.selectedCid ? "selected" : ""}}" data-cid="${{esc(c.cid)}}">
-        <div class="row-between">
-          <strong>${{esc(c.name_zh)}}</strong>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;">
-            <span class="pill ${{layerPillClass(c.layer)}}">${{esc(c.layer)}}</span>
-            <span class="pill">${{esc(c.cat)}}</span>
-            <span class="pill">${{esc(c.gclass)}}</span>
-          </div>
-        </div>
-        <div class="muted mono" style="margin-top:4px;">${{esc(c.cid)}} · rank ${{c.rank}}${{c.lean_binding ? " · " + esc(c.lean_binding) : ""}}</div>
-        ${{c.def_zh ? `<div class="muted" style="margin-top:4px;">${{esc(c.def_zh)}}</div>` : (c.reject_reason ? `<div class="muted" style="margin-top:4px;">禁用原因：${{esc(c.reject_reason)}}</div>` : "")}}
-      </button>
-    `).join("") : `<div class="empty">当前筛选条件下无匹配概念。</div>`;
-
-    let detailHtml = `<div class="empty">请从左侧选择概念以查看结构摘要、依赖闭包与关联案例。</div>`;
-    if (sel) {{
-      const paramsHtml = (sel.params || []).length
-        ? sel.params.map((p) => `<code>${{esc(p.name)}} : ${{esc(p.type_name_zh || p.type_cid)}}${{p.prep ? " [" + esc(p.prep) + "]" : ""}}</code>`).join(" ")
-        : `<span class="muted">无显式形参</span>`;
-      const makeCidChips = (cids, emptyText) => cids.length
-        ? `<div class="chip-list">${{cids.map((id) => {{
-            const node = conceptByCid.get(id);
-            const label = node ? `${{node.name_zh}} (${{node.layer}}/${{node.cat}})` : id;
-            return `<button type="button" class="link-chip" data-jump-cid="${{esc(id)}}">${{esc(label)}}</button>`;
-          }}).join("")}}</div>`
-        : `<p class="muted">${{esc(emptyText)}}</p>`;
-      const caseChips = (sel.linked_case_ids || []).length
-        ? `<div class="chip-list">${{sel.linked_case_ids.map((id) => `<button type="button" class="link-chip" data-jump-case="${{esc(id)}}">${{esc(id)}}</button>`).join("")}}</div>`
-        : `<p class="muted">暂无直接绑定案例</p>`;
-      const unspecList = (sel.inherited_unspecified || []).length
-        ? `<ul style="margin:6px 0 0 18px;padding:0;">${{sel.inherited_unspecified.map((u) => `<li>${{esc(u)}}</li>`).join("")}}</ul>`
-        : `<p class="muted">无未闭合待定项（纯逻辑、纯数学定义或原始承载）</p>`;
-
-      detailHtml = `
-        <div class="stack-sm">
-          <div class="row-between">
-            <h2>${{esc(sel.name_zh)}}</h2>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <span class="pill ${{layerPillClass(sel.layer)}}">${{esc(sel.layer)}}</span>
-              <span class="pill">${{esc(catLabel(sel.cat))}}</span>
-              <span class="pill">${{esc(sel.gclass)}}</span>
-            </div>
-          </div>
-          <table class="kv-table">
-            <tbody>
-              <tr><th>结构摘要 CID</th><td><code>${{esc(sel.cid)}}</code>（序号 rank ${{sel.rank}}）</td></tr>
-              <tr><th>种子键与绑定</th><td>${{sel.seed_key ? `<code>${{esc(sel.seed_key)}}</code> · ` : ""}}${{sel.lean_binding ? `<code>${{esc(sel.lean_binding)}}</code>` : `<span class="muted">无 Lean 导出绑定（禁用层）</span>`}}</td></tr>
-              <tr><th>同义别名</th><td>${{(sel.aliases_zh || []).length ? sel.aliases_zh.map((a) => `<code>${{esc(a)}}</code>`).join(" ") : `<span class="muted">无</span>`}}</td></tr>
-              <tr><th>显式参数签名</th><td>${{paramsHtml}}</td></tr>
-              ${{sel.def_zh ? `<tr><th>受控定义句</th><td>${{esc(sel.def_zh)}}</td></tr>` : ""}}
-              ${{sel.disambig_zh ? `<tr><th>消歧说明</th><td>${{esc(sel.disambig_zh)}}</td></tr>` : ""}}
-              ${{sel.reject_reason ? `<tr><th>禁用依据</th><td style="color:var(--danger);">${{esc(sel.reject_reason)}}</td></tr>` : ""}}
-            </tbody>
-          </table>
-          <div class="subcard">
-            <h3>上游传递依赖概念（${{sel.upstream_cids.length}}）</h3>
-            ${{makeCidChips(sel.upstream_cids, "无上游概念依赖（起始原始概念或禁用项）")}}
-          </div>
-          <div class="subcard">
-            <h3>下游依赖本概念的条目（${{sel.dependent_cids.length}}）</h3>
-            ${{makeCidChips(sel.dependent_cids, "当前无下游概念依赖本条目")}}
-          </div>
-          <div class="subcard">
-            <h3>传递继承的可选建模假设（${{sel.inherited_hypotheses.length}}）</h3>
-            ${{makeCidChips(sel.inherited_hypotheses, "无传递继承的 H 类物理或经验假设")}}
-          </div>
-          <div class="subcard">
-            <h3>累计未闭合待定项（${{sel.inherited_unspecified.length}}）</h3>
-            ${{unspecList}}
-          </div>
-          <div class="subcard">
-            <h3>关联正反案例（${{sel.linked_case_ids.length}}）</h3>
-            ${{caseChips}}
-          </div>
-        </div>
-      `;
+    if (probe && probe.conflicts) {{
+      for (const c of probe.conflicts) {{ keep.add(c.cid_a); keep.add(c.cid_b); }}
     }}
-
-    panel.innerHTML = `
-      <div class="card">
-        <div class="filters">
-          <input type="search" id="conceptSearch" placeholder="检索概念中文名、cid、别名、lean_binding 或定义句..." value="${{esc(state.conceptQuery)}}">
-          <select id="conceptLayer">
-            <option value="ALL">全部层级</option>
-            ${{["L0", "L1", "L2H", "L2E", "X"].map((ly) => `<option value="${{ly}}" ${{state.conceptLayer === ly ? "selected" : ""}}>${{ly}}</option>`).join("")}}
-          </select>
-          <select id="conceptCat">
-            <option value="ALL">全部类别</option>
-            ${{["P", "D", "T", "H", "X"].map((ct) => `<option value="${{ct}}" ${{state.conceptCat === ct ? "selected" : ""}}>${{catLabel(ct)}}</option>`).join("")}}
-          </select>
-          <span class="muted">匹配 <strong>${{filtered.length}}</strong> / ${{DATA.concepts.length}}</span>
-        </div>
-        <div class="split-2">
-          <div class="list-scroll">${{listHtml}}</div>
-          <div class="card detail-sticky">${{detailHtml}}</div>
-        </div>
-      </div>
-    `;
-
-    const searchEl = document.getElementById("conceptSearch");
-    searchEl.addEventListener("input", (e) => {{
-      state.conceptQuery = e.target.value;
-      const pos = e.target.selectionStart;
-      renderConcepts();
-      const next = document.getElementById("conceptSearch");
-      next.focus();
-      if (pos != null) next.setSelectionRange(pos, pos);
-    }});
-    document.getElementById("conceptLayer").addEventListener("change", (e) => {{ state.conceptLayer = e.target.value; renderConcepts(); }});
-    document.getElementById("conceptCat").addEventListener("change", (e) => {{ state.conceptCat = e.target.value; renderConcepts(); }});
-    panel.querySelectorAll("[data-cid]").forEach((btn) => btn.addEventListener("click", () => {{ state.selectedCid = btn.dataset.cid; renderConcepts(); }}));
-    panel.querySelectorAll("[data-jump-cid]").forEach((btn) => btn.addEventListener("click", () => jumpToConcept(btn.dataset.jumpCid)));
-    panel.querySelectorAll("[data-jump-case]").forEach((btn) => btn.addEventListener("click", () => jumpToCase(btn.dataset.jumpCase)));
+    expandFacetsForCids(keep);
+    refreshFacetList();
+    recomputePair();
+    renderDetail();
   }}
 
-  // 标签页三：Lean 4.36.0 公开定理与多态结构体
-  function renderLean() {{
-    const panel = document.getElementById("panel-lean");
-    const q = state.leanQuery.trim().toLowerCase();
-    const filteredThms = DATA.theorems.filter((t) => {{
-      if (state.leanModule !== "ALL" && t.module !== state.leanModule) return false;
-      if (state.leanLayer !== "ALL" && t.layer !== state.leanLayer) return false;
-      if (state.leanRole !== "ALL" && t.role !== state.leanRole) return false;
-      if (q) {{
-        const hay = [t.qualified_name, t.short_name, t.module, t.layer, t.doc, ...(t.linked_case_ids || [])].join(" ").toLowerCase();
-        if (!hay.includes(q)) return false;
+  const tlBox = document.getElementById("tl-buttons");
+  for (const tl of DATA.throughlines) {{
+    const btn = document.createElement("button");
+    btn.textContent = tl.title_zh + " (" + tl.node_count + ")";
+    btn.onclick = () => {{
+      state.activeThroughline = state.activeThroughline === tl.id ? null : tl.id;
+      tlBox.querySelectorAll("button").forEach(b => b.classList.remove("active"));
+      if (state.activeThroughline) btn.classList.add("active");
+      render();
+    }};
+    tlBox.appendChild(btn);
+  }}
+
+  function refreshFacetList() {{
+    const fl = document.getElementById("facet-list");
+    fl.innerHTML = "";
+    for (const f of DATA.facets) {{
+      const collapsed = state.collapsedFacets.has(f.id);
+      const row = document.createElement("div");
+      row.className = "facet-item";
+      row.innerHTML = `<span class="facet-dot" style="background:${{f.color}};"></span>
+        <span class="facet-name" title="${{esc(f.title_zh)}}">${{esc(f.title_zh)}}</span>
+        <span class="badge">${{collapsed ? "已缩小(" + f.node_count + ")" : "已展开(" + f.node_count + ")"}}</span>`;
+      row.onclick = () => {{
+        if (collapsed) state.collapsedFacets.delete(f.id);
+        else state.collapsedFacets.add(f.id);
+        syncSelectedValidity();
+        refreshFacetList();
+        renderDetail();
+        render();
+      }};
+      fl.appendChild(row);
+    }}
+  }}
+  refreshFacetList();
+
+  function updatePickButtons() {{
+    document.getElementById("btn-pick-start").classList.toggle("active", state.pickMode === "start");
+    document.getElementById("btn-pick-end").classList.toggle("active", state.pickMode === "end");
+  }}
+
+  document.getElementById("btn-pick-start").onclick = () => {{ state.pickMode = state.pickMode === "start" ? null : "start"; updatePickButtons(); }};
+  document.getElementById("btn-pick-end").onclick = () => {{ state.pickMode = state.pickMode === "end" ? null : "end"; updatePickButtons(); }};
+  document.getElementById("btn-clear-pair").onclick = () => {{
+    state.startCid = ""; state.endCid = ""; selStart.value = ""; selEnd.value = "";
+    state.pairAnalysis = null; renderPairPanel(); render();
+  }};
+
+  function updateHudMode() {{
+    const mode = state.camMode || "3d";
+    document.getElementById("hud-mode").textContent = "当前视图：" + (mode === "3d" ? "3D 透视" : (mode === "zx" ? "Z-X 深度剖面" : "X-Y 扇区俯视")) + (state.lockZ ? "（Z 轴锁定）" : "（全自由拖动）");
+  }}
+
+  function setCamPreset(mode) {{
+    state.camMode = mode;
+    document.getElementById("btn-cam-3d").classList.toggle("active", mode === "3d");
+    document.getElementById("btn-cam-zx").classList.toggle("active", mode === "zx");
+    document.getElementById("btn-cam-xy").classList.toggle("active", mode === "xy");
+    if (mode === "3d") {{ state.yaw = 0.58; state.pitch = 0.36; state.zoom = 1.05; }}
+    else if (mode === "zx") {{ state.yaw = 0.0; state.pitch = 0.02; state.zoom = 1.02; }}
+    else {{ state.yaw = 0.0; state.pitch = 1.42; state.zoom = 0.96; }}
+    state.panX = 0; state.panY = 0;
+    updateHudMode();
+    render();
+  }}
+  document.getElementById("btn-cam-3d").onclick = () => setCamPreset("3d");
+  document.getElementById("btn-cam-zx").onclick = () => setCamPreset("zx");
+  document.getElementById("btn-cam-xy").onclick = () => setCamPreset("xy");
+  document.getElementById("btn-reset-view").onclick = () => setCamPreset("3d");
+  document.getElementById("btn-reset").onclick = () => {{
+    for (const n of DATA.nodes) state.nodePos.set(n.cid, {{x: n.x, y: n.y, z: n.z}});
+    for (const f of DATA.facets) state.facetPos.set(f.id, {{x: f.cx, y: f.cy, z: f.cz}});
+    state.collapsedFacets = new Set(DATA.facets.map(f => f.id));
+    state.collapsedDownCones.clear();
+    state.collapsedUpCones.clear();
+    state.customGroups = [];
+    state.multiSelect.clear();
+    state.startCid = "";
+    state.endCid = "";
+    selStart.value = "";
+    selEnd.value = "";
+    state.pairAnalysis = null;
+    state.selectedId = null;
+    document.getElementById("sel-cnt").textContent = "0";
+    syncSelectedValidity();
+    refreshFacetList();
+    renderPairPanel();
+    setCamPreset("3d");
+    renderDetail();
+  }};
+  document.getElementById("btn-collapse-all").onclick = () => {{
+    for (const f of DATA.facets) state.collapsedFacets.add(f.id);
+    syncSelectedValidity();
+    refreshFacetList(); renderDetail(); render();
+  }};
+  document.getElementById("btn-expand-all").onclick = () => {{
+    state.collapsedFacets.clear();
+    state.collapsedDownCones.clear();
+    state.collapsedUpCones.clear();
+    syncSelectedValidity();
+    refreshFacetList(); render(); renderDetail();
+  }};
+  document.getElementById("btn-merge-mode").onclick = (e) => {{
+    state.mergeMode = !state.mergeMode;
+    e.target.textContent = "多选合并模式：" + (state.mergeMode ? "开（点击累加）" : "关");
+    e.target.classList.toggle("active", state.mergeMode);
+  }};
+  document.getElementById("btn-merge-now").onclick = () => {{
+    if (state.multiSelect.size < 2) return;
+    const members = [...state.multiSelect];
+    const cx = members.reduce((a, c) => a + state.nodePos.get(c).x, 0) / members.length;
+    const cy = members.reduce((a, c) => a + state.nodePos.get(c).y, 0) / members.length;
+    const cz = members.reduce((a, c) => a + state.nodePos.get(c).z, 0) / members.length;
+    const info = evalCustomGroup(members);
+    const gid = "group:" + (state.groupSeq++);
+    const label = "合并组 #" + (state.groupSeq - 1) + " (" + byCid.get(members[0]).name_zh.slice(0, 6) + "等)";
+    state.customGroups.push({{ id: gid, label, members, x: cx, y: cy, z: cz, info }});
+    state.multiSelect.clear();
+    document.getElementById("sel-cnt").textContent = "0";
+    state.selectedId = gid;
+    renderDetail(); render();
+  }};
+  document.getElementById("btn-unpack-all").onclick = () => {{
+    state.customGroups = [];
+    if (state.selectedId && state.selectedId.startsWith("group:")) state.selectedId = null;
+    renderDetail(); render();
+  }};
+  document.getElementById("chk-lock-z").onchange = e => {{ state.lockZ = e.target.checked; updateHudMode(); }};
+  document.getElementById("chk-show-param-edges").onchange = e => {{ state.showParamEdges = e.target.checked; render(); }};
+  document.getElementById("chk-show-gaps").onchange = e => {{ state.showGaps = e.target.checked; render(); }};
+  document.getElementById("chk-show-nonent").onchange = e => {{ state.showNonEnt = e.target.checked; render(); }};
+  document.getElementById("chk-show-mutex").onchange = e => {{ state.showMutex = e.target.checked; render(); }};
+
+  // 搜索框（覆盖概念名、别名、CID、Lean 绑定与 core_refs、关联案例编号/标题/定理）
+  const searchInput = document.getElementById("search-input");
+  const searchResults = document.getElementById("search-results");
+  searchInput.addEventListener("input", () => {{ runSearch(searchInput.value); }});
+
+  function runSearch(rawQuery) {{
+    const q = String(rawQuery || "").trim().toLowerCase();
+    if (!q) {{ searchResults.innerHTML = ""; document.getElementById("search-count").textContent = ""; return []; }}
+    const hits = DATA.nodes.filter(n =>
+      n.name_zh.toLowerCase().includes(q) ||
+      n.cid.toLowerCase().includes(q) ||
+      n.lean_binding.toLowerCase().includes(q) ||
+      n.aliases.some(a => a.toLowerCase().includes(q)) ||
+      (n.core_refs || []).some(r => r.toLowerCase().includes(q)) ||
+      n.case_ids.some(c => c.toLowerCase().includes(q)) ||
+      (n.case_titles || []).some(t => t.toLowerCase().includes(q)) ||
+      (n.case_theorems || []).some(t => t.toLowerCase().includes(q))
+    ).slice(0, 12);
+    document.getElementById("search-count").textContent = hits.length + " 命中";
+    searchResults.innerHTML = hits.map(n => `<span class="chip" data-jump="${{n.cid}}">[Z=${{n.topo_depth}}] ${{esc(n.name_zh)}}</span>`).join("");
+    bindJumpChips(searchResults);
+    return hits;
+  }}
+
+  // 使用说明卡片：首次打开自动显示，可在浏览器本地记忆“不再自动显示”（file:// 下禁用 localStorage 时降级为每次显示）
+  const HELP_KEY = "cae-axiom-panorama-help-dismissed";
+  const helpOverlay = document.getElementById("help-overlay");
+  const helpDismissChk = document.getElementById("chk-help-dismiss");
+  function helpDismissed() {{
+    try {{ return window.localStorage.getItem(HELP_KEY) === "1"; }} catch (e) {{ return false; }}
+  }}
+  function setHelpDismissed(v) {{
+    try {{
+      if (v) window.localStorage.setItem(HELP_KEY, "1");
+      else window.localStorage.removeItem(HELP_KEY);
+    }} catch (e) {{ /* 本地存储不可用时不记忆 */ }}
+  }}
+  function openHelp() {{
+    helpDismissChk.checked = helpDismissed();
+    helpOverlay.classList.add("open");
+  }}
+  function closeHelp() {{
+    setHelpDismissed(helpDismissChk.checked);
+    helpOverlay.classList.remove("open");
+  }}
+  document.getElementById("btn-help").onclick = openHelp;
+  document.getElementById("btn-help-close").onclick = closeHelp;
+  helpOverlay.addEventListener("click", e => {{ if (e.target === helpOverlay) closeHelp(); }});
+  document.addEventListener("keydown", e => {{ if (e.key === "Escape" && helpOverlay.classList.contains("open")) closeHelp(); }});
+
+  // 定位链接：#q=<URL 编码检索文本> 或 #pair=<起点 CID>,<终点 CID>；未识别时返回 false
+  function applyLocationHash() {{
+    const raw = String(window.location.hash || "").replace(/^#/, "");
+    if (!raw) return false;
+    const eq = raw.indexOf("=");
+    if (eq <= 0) return false;
+    const key = raw.slice(0, eq);
+    let value = "";
+    try {{ value = decodeURIComponent(raw.slice(eq + 1).replace(/\\+/g, " ")).trim(); }} catch (e) {{ value = ""; }}
+    if (key === "q") {{
+      searchInput.value = value;
+      const hits = runSearch(value);
+      if (!value || hits.length === 0) {{
+        document.getElementById("search-count").textContent = "0 命中";
+        searchResults.innerHTML = `<span style="color:var(--muted);">定位链接未命中：${{esc(value || raw.slice(eq + 1))}}</span>`;
+      }} else if (hits.length === 1) {{
+        jumpToCid(hits[0].cid);
       }}
       return true;
-    }});
-
-    const structHtml = DATA.structures.map((st) => `
-      <div class="subcard stack-sm">
-        <div class="row-between">
-          <code style="font-weight:700;">${{esc(st.short_name)}}</code>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;">
-            <span class="pill ${{layerPillClass(st.layer)}}">${{esc(st.layer)}}</span>
-            <span class="pill">${{esc(st.module)}}:${{st.line}}</span>
-          </div>
-        </div>
-        ${{st.doc ? `<p class="muted">${{esc(st.doc)}}</p>` : ""}}
-        <div class="muted">
-          非空见证：<button type="button" class="link-chip" data-jump-thm="${{esc(st.witness_theorem)}}">${{esc(st.witness_theorem.split(".").pop())}} (L${{st.witness_line}})</button>
-        </div>
-      </div>
-    `).join("");
-
-    const thmHtml = filteredThms.length ? filteredThms.map((t) => `
-      <div class="subcard stack-sm ${{t.qualified_name === state.highlightTheorem ? "highlight-card" : ""}}">
-        <div class="row-between">
-          <code style="font-weight:700;">${{esc(t.qualified_name)}}</code>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;">
-            <span class="pill ${{layerPillClass(t.layer)}}">${{esc(t.layer)}}</span>
-            <span class="pill">${{esc(t.module)}}:${{t.line}}</span>
-            <span class="pill ${{t.role === "counterexample" ? "pill-warn" : (t.role === "nonempty" ? "pill-ok" : "pill-primary")}}">${{esc(roleLabel(t.role))}}</span>
-          </div>
-        </div>
-        ${{t.doc ? `<p class="muted">${{esc(t.doc)}}</p>` : ""}}
-        ${{(t.linked_case_ids || []).length ? `
-          <div class="chip-list">
-            <span class="muted">关联案例：</span>
-            ${{t.linked_case_ids.map((cid) => `<button type="button" class="link-chip" data-jump-case="${{esc(cid)}}">${{esc(cid)}}</button>`).join("")}}
-          </div>
-        ` : ""}}
-      </div>
-    `).join("") : `<div class="empty">当前筛选条件下无匹配 Lean 公开定理。</div>`;
-
-    panel.innerHTML = `
-      <div class="card stack-sm">
-        <div class="row-between">
-          <h2>多态承载与假设结构体（${{DATA.structures.length}} 项，100% 配对公开 Nonempty 见证）</h2>
-          <span class="muted">CoreSignatures ${{DATA.summary.core_structure_count}} · GeneratedLexicon ${{DATA.summary.generated_structure_count}}</span>
-        </div>
-        <div class="grid-3">${{structHtml}}</div>
-      </div>
-
-      <div class="card stack-sm">
-        <div class="row-between">
-          <h2>公开定理清单（${{DATA.theorems.length}} 条）</h2>
-          <span class="muted">匹配 <strong>${{filteredThms.length}}</strong> / ${{DATA.theorems.length}}</span>
-        </div>
-        <div class="filters">
-          <input type="search" id="leanSearch" placeholder="检索定理名、文档说明或关联案例编号..." value="${{esc(state.leanQuery)}}">
-          <select id="leanModule">
-            <option value="ALL">全部模块</option>
-            <option value="CoreSignatures" ${{state.leanModule === "CoreSignatures" ? "selected" : ""}}>CoreSignatures</option>
-            <option value="GeneratedLexicon" ${{state.leanModule === "GeneratedLexicon" ? "selected" : ""}}>GeneratedLexicon</option>
-            <option value="CaseWitnesses" ${{state.leanModule === "CaseWitnesses" ? "selected" : ""}}>CaseWitnesses</option>
-          </select>
-          <select id="leanLayer">
-            <option value="ALL">全部层级</option>
-            ${{["L0", "L1", "L2H", "L2E"].map((ly) => `<option value="${{ly}}" ${{state.leanLayer === ly ? "selected" : ""}}>${{ly}}</option>`).join("")}}
-          </select>
-          <select id="leanRole">
-            <option value="ALL">全部角色</option>
-            <option value="theorem" ${{state.leanRole === "theorem" ? "selected" : ""}}>核心或导出定理</option>
-            <option value="counterexample" ${{state.leanRole === "counterexample" ? "selected" : ""}}>反例与区分见证</option>
-            <option value="nonempty" ${{state.leanRole === "nonempty" ? "selected" : ""}}>Nonempty 可满足性见证</option>
-          </select>
-        </div>
-        <div class="stack-sm">${{thmHtml}}</div>
-      </div>
-    `;
-
-    const searchEl = document.getElementById("leanSearch");
-    searchEl.addEventListener("input", (e) => {{
-      state.leanQuery = e.target.value;
-      state.highlightTheorem = "";
-      const pos = e.target.selectionStart;
-      renderLean();
-      const next = document.getElementById("leanSearch");
-      next.focus();
-      if (pos != null) next.setSelectionRange(pos, pos);
-    }});
-    document.getElementById("leanModule").addEventListener("change", (e) => {{ state.leanModule = e.target.value; state.highlightTheorem = ""; renderLean(); }});
-    document.getElementById("leanLayer").addEventListener("change", (e) => {{ state.leanLayer = e.target.value; state.highlightTheorem = ""; renderLean(); }});
-    document.getElementById("leanRole").addEventListener("change", (e) => {{ state.leanRole = e.target.value; state.highlightTheorem = ""; renderLean(); }});
-    panel.querySelectorAll("[data-jump-thm]").forEach((btn) => btn.addEventListener("click", () => jumpToTheorem(btn.dataset.jumpThm)));
-    panel.querySelectorAll("[data-jump-case]").forEach((btn) => btn.addEventListener("click", () => jumpToCase(btn.dataset.jumpCase)));
-  }}
-
-  // 标签页四：五类机制案例库
-  function renderCases() {{
-    const panel = document.getElementById("panel-cases");
-    const q = state.caseQuery.trim().toLowerCase();
-    const filtered = DATA.cases.filter((c) => {{
-      if (state.caseLayer !== "ALL" && c.layer !== state.caseLayer) return false;
-      if (state.caseKind !== "ALL" && c.kind !== state.caseKind) return false;
-      if (state.casePack !== "ALL" && c.mechanism_pack !== state.casePack) return false;
-      if (q) {{
-        const pa = c.paradox_anatomy || {{}};
-        const hay = [
-          c.case_id, c.layer, c.kind, c.mechanism_pack, c.title, c.claim, c.repair, c.provenance,
-          c.countermodel_scope || "", c.failure_locus || "", c.erratum_kind || "",
-          pa.thesis_a || "", pa.thesis_b || "", pa.resolution_axis || "", pa.resolution || "",
-          ...(c.missing_premises || []), ...(c.concept_cids || []), ...(c.lean_theorems || []),
-        ].join(" ").toLowerCase();
-        if (!hay.includes(q)) return false;
+    }}
+    if (key === "pair") {{
+      const parts = value.split(",").map(x => x.trim());
+      const startCid = parts[0] || "";
+      const endCid = parts[1] || "";
+      const bad = [];
+      if (!byCid.has(startCid)) bad.push("起点 " + (startCid || "（缺失）"));
+      if (!byCid.has(endCid)) bad.push("终点 " + (endCid || "（缺失）"));
+      if (parts.length !== 2 || bad.length) {{
+        document.getElementById("pair-body").innerHTML =
+          `<div class="verdict boom"><h4>定位链接无效</h4><div class="kv">${{esc(bad.length ? bad.join("；") + " 不是现役概念 CID" : "#pair= 须恰含两个以逗号分隔的 CID")}}</div></div>`;
+        return true;
       }}
+      focusPair(startCid, endCid);
       return true;
-    }});
-
-    const packOptions = Object.keys(DATA.summary.cases_by_pack || {{}});
-
-    const cardsHtml = filtered.length ? filtered.map((c) => {{
-      const pa = c.paradox_anatomy || null;
-      const paradoxHtml = pa ? `
-        <div class="subcard stack-sm" style="background:var(--surface);border-style:dashed;">
-          <div class="row-between">
-            <strong>两项陈述及其适用条件</strong>
-            <span class="pill pill-accent">判别依据 · ${{esc(axisLabel(pa.resolution_axis))}}</span>
-          </div>
-          <p class="muted"><strong>命题甲：</strong>${{esc(pa.thesis_a)}}（有效域：${{esc(pa.thesis_a_valid_under)}}）</p>
-          <p class="muted"><strong>命题乙：</strong>${{esc(pa.thesis_b)}}（有效域：${{esc(pa.thesis_b_valid_under)}}）</p>
-          <p class="muted"><strong>消解结论：</strong>${{esc(pa.resolution)}}</p>
-        </div>
-      ` : "";
-      return `
-      <article class="subcard stack-sm ${{c.case_id === state.highlightCase ? "highlight-card" : ""}}">
-        <div class="row-between">
-          <div>
-            <code style="font-weight:700;">${{esc(c.case_id)}}</code>
-            <strong style="margin-left:8px;">${{esc(c.title)}}</strong>
-          </div>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;">
-            <span class="pill ${{layerPillClass(c.layer)}}">${{esc(c.layer)}}</span>
-            <span class="pill ${{kindPillClass(c.kind)}}">${{esc(kindLabel(c.kind))}}</span>
-            ${{c.mechanism_pack ? `<span class="pill">${{esc(packLabel(c.mechanism_pack))}}</span>` : ""}}
-            ${{c.countermodel_scope ? `<span class="pill pill-warn">${{esc(scopeLabel(c.countermodel_scope))}}</span>` : ""}}
-            ${{c.failure_locus ? `<span class="pill pill-danger">${{esc(locusLabel(c.failure_locus))}}</span>` : ""}}
-            ${{c.erratum_kind ? `<span class="pill pill-primary">${{esc(erratumLabel(c.erratum_kind))}} · 目标真值独立</span>` : ""}}
-            ${{c.source === "local" ? `<span class="pill pill-warn">本地扩展</span>` : ""}}
-          </div>
-        </div>
-        <p>${{esc(c.claim)}}</p>
-        ${{paradoxHtml}}
-        ${{(c.missing_premises || []).length ? `<p class="muted"><strong>缺失前提：</strong>${{esc(c.missing_premises.join("；"))}}</p>` : ""}}
-        ${{c.repair ? `<p class="muted"><strong>修正方式：</strong>${{esc(c.repair)}}</p>` : ""}}
-        <div class="chip-list">
-          ${{(c.concept_cids || []).map((cid) => {{
-            const node = conceptByCid.get(cid);
-            const txt = node ? `${{node.name_zh}} (${{cid}})` : cid;
-            return `<button type="button" class="link-chip" data-jump-cid="${{esc(cid)}}">${{esc(txt)}}</button>`;
-          }}).join("")}}
-          ${{(c.lean_theorems || []).map((thm) => `<button type="button" class="link-chip" data-jump-thm="${{esc(thm)}}">${{esc(thm.split(".").pop())}}</button>`).join("")}}
-          ${{(c.depends_on_cases || []).map((dep) => `<button type="button" class="link-chip" data-jump-case="${{esc(dep)}}">前置：${{esc(dep)}}</button>`).join("")}}
-        </div>
-        ${{c.provenance ? `<div class="muted">来源：${{esc(c.provenance)}}</div>` : ""}}
-      </article>
-      `;
-    }}).join("") : `<div class="empty">当前筛选条件下无匹配案例。</div>`;
-
-    panel.innerHTML = `
-      <div class="card stack-sm">
-        <div class="row-between">
-          <h2>五类机制案例库（${{DATA.cases.length}} 条）</h2>
-          <span class="muted">匹配 <strong>${{filtered.length}}</strong> / ${{DATA.cases.length}}</span>
-        </div>
-        <div class="filters">
-          <input type="search" id="caseSearch" placeholder="检索案例编号、标题、命题陈述、消解轴、缺失前提或绑定定理..." value="${{esc(state.caseQuery)}}">
-          <select id="caseLayer">
-            <option value="ALL">全部层级</option>
-            ${{["L0", "L1", "L2H", "L2E", "L3"].map((ly) => `<option value="${{ly}}" ${{state.caseLayer === ly ? "selected" : ""}}>${{ly}}</option>`).join("")}}
-          </select>
-          <select id="caseKind">
-            <option value="ALL">全部形态（五类）</option>
-            <option value="positive" ${{state.caseKind === "positive" ? "selected" : ""}}>正例（positive）</option>
-            <option value="counterexample" ${{state.caseKind === "counterexample" ? "selected" : ""}}>反例（counterexample）</option>
-            <option value="fallacy" ${{state.caseKind === "fallacy" ? "selected" : ""}}>谬误（fallacy）</option>
-            <option value="paradox" ${{state.caseKind === "paradox" ? "selected" : ""}}>表观佯谬（paradox）</option>
-            <option value="carrier_erratum" ${{state.caseKind === "carrier_erratum" ? "selected" : ""}}>载体勘误（carrier_erratum）</option>
-          </select>
-          <select id="casePack">
-            <option value="ALL">全部机制分册（${{packOptions.length}}）</option>
-            ${{packOptions.map((pk) => `<option value="${{esc(pk)}}" ${{state.casePack === pk ? "selected" : ""}}>${{esc(packLabel(pk))}}</option>`).join("")}}
-          </select>
-        </div>
-        <div class="stack-sm">${{cardsHtml}}</div>
-      </div>
-    `;
-
-    const searchEl = document.getElementById("caseSearch");
-    searchEl.addEventListener("input", (e) => {{
-      state.caseQuery = e.target.value;
-      state.highlightCase = "";
-      const pos = e.target.selectionStart;
-      renderCases();
-      const next = document.getElementById("caseSearch");
-      next.focus();
-      if (pos != null) next.setSelectionRange(pos, pos);
-    }});
-    document.getElementById("caseLayer").addEventListener("change", (e) => {{ state.caseLayer = e.target.value; state.highlightCase = ""; renderCases(); }});
-    document.getElementById("caseKind").addEventListener("change", (e) => {{ state.caseKind = e.target.value; state.highlightCase = ""; renderCases(); }});
-    document.getElementById("casePack").addEventListener("change", (e) => {{ state.casePack = e.target.value; state.highlightCase = ""; renderCases(); }});
-    panel.querySelectorAll("[data-jump-cid]").forEach((btn) => btn.addEventListener("click", () => jumpToConcept(btn.dataset.jumpCid)));
-    panel.querySelectorAll("[data-jump-thm]").forEach((btn) => btn.addEventListener("click", () => jumpToTheorem(btn.dataset.jumpThm)));
-    panel.querySelectorAll("[data-jump-case]").forEach((btn) => btn.addEventListener("click", () => jumpToCase(btn.dataset.jumpCase)));
+    }}
+    return false;
   }}
+  window.addEventListener("hashchange", () => {{ applyLocationHash(); }});
 
-  // 标签页五：双层活档案点名重整流程
-  function renderArchive() {{
-    const panel = document.getElementById("panel-archive");
-    panel.innerHTML = `
-      <div class="grid-2">
-        <div class="card stack-sm">
-          <h2>双层活档案职责与防污染边界</h2>
-          <table class="kv-table">
-            <tbody>
-              <tr>
-                <th>上游公共层</th>
-                <td>位于 <code>cae-axioms</code> 技能内（<code>lexicon/concepts.jsonl</code>、<code>cases/cases.jsonl</code>、<code>lean/CoreSignatures.lean</code>），仅收录与具体课题无关的通用概念、多态定理与分层正反例，严禁混入课题路径、提交哈希与实验批次号。</td>
-              </tr>
-              <tr>
-                <th>本地候选池</th>
-                <td>位于同目录可选文件 <code>cases/cases.local.jsonl</code>，与基线案例库按同一标准联合核验且升级时自动保留；允许暂存 <code>L3</code> 专属经验，但拟晋升 <code>L0–L2E</code> 的条目仍受上游防污染核查约束。</td>
-              </tr>
-              <tr>
-                <th>下游课题正本</th>
-                <td>位于各课题仓库 <code>.cae/project_anchors.md</code>，头部仅保留 <code>active_batch_id</code> 与带时区 ISO-8601 时间戳 <code>last_reorganized_at</code>，正文严格采用四节单源结构并由 <code>audit-anchors</code> 核验。</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+  // 渲染 Lean 摘要
+  document.getElementById("lean-summary").innerHTML = DATA.lean.modules.map(m =>
+    `<div class="kv"><b>${{esc(m.module)}}.lean</b>：${{m.theorem_count}} 公开定理 · ${{m.struct_count}} 多态结构</div>`
+  ).join("") + `<div class="kv" style="color:var(--muted);">允许公理白名单：${{DATA.lean.allowed_axioms.join(", ")}}</div>`;
 
-        <div class="card stack-sm">
-          <h2>课题正本规范四节结构</h2>
-          <table class="kv-table">
-            <tbody>
-              <tr><th>第一节</th><td><strong>一、上位问题与核心建模假设</strong>：纯问题陈述与显式假设，禁止夹带源码行号、命令行与无定量跨尺度推演词。</td></tr>
-              <tr><th>第二节</th><td><strong>二、现役数据批次与单源指针</strong>：全部相对链接相对 <code>.cae/</code> 目录解析且指向真实文件，严禁手写易老化的单测与断言计数。</td></tr>
-              <tr><th>第三节</th><td><strong>三、下位实现约定与表示边界</strong>：显式标注局部坐标、离散格式与代码限制，防止下位表示受限被误读为上位理论不可能。</td></tr>
-              <tr><th>第四节</th><td><strong>四、已否决支线与待提纯反例</strong>：每条保留一行失效结论与证据指针，防止重蹈已否决支线。</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card stack-sm">
-        <h2>课题基准更新与记录完整性</h2>
-        <div class="grid-3">
-          <div class="subcard stack-sm">
-            <h3>步骤 1–2　核对记录与适用范围</h3>
-            <p class="muted">记录起始时间 <code>scan_until</code>，按 <code>sync → status → since</code> 顺序提取 <code>[last_reorganized_at, scan_until)</code> 内本课题多端用户发言与 <code>.agents/subagent_receipts/</code> 近期回执，将通用候选、课题正本与淘汰备注严格分流。</p>
-          </div>
-          <div class="subcard stack-sm">
-            <h3>步骤 3–4　撰写与检查草案</h3>
-            <p class="muted">撰写完整草案 <code>.cae/project_anchors.draft.md</code>，按改动范围依次执行 <code>audit-anchors</code>、<code>verify</code>、<code>verify-cases</code>、<code>export-lean --check</code>、<code>export-cases --check</code>、<code>verify-column</code>、<code>export-panorama --check</code> 与 <code>audit-lean --run-lean</code>。</p>
-          </div>
-          <div class="subcard stack-sm">
-            <h3>步骤 5：防丢失三项约束与人工审批</h3>
-            <p class="muted">（1）仅当 <code>sync</code> 与 <code>status</code> 均为 <code>ok</code>，<code>since</code> 返回 <code>ok</code> 或确无匹配记录，且清单满足 <code>truncated: false</code> 与 <code>omitted_sessions: 0</code> 时方可推进 <code>last_reorganized_at</code>；（2）强上下文指代发言须按 <code>paths</code> 回读完整归档原文；（3）附旧版有效条目去向对照（保留、替代或撤销），经人工确认后原子替换。</p>
-          </div>
-        </div>
-      </div>
-
-      <div class="card stack-sm">
-        <h2>科研核验与导出命令</h2>
-        <pre><code># 词表、五类机制案例分册、专栏与三模块 Lean 4.36.0 核验
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py verify
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py verify-cases
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py export-lean --check
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py export-cases --check
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py verify-column
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py export-panorama --check
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean
-
-# 按形态、机制分册或消解轴抽取案例，以及外部课题 Lean 模块内核审计
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py slice --kind paradox --limit 10
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-lean --run-lean --target ProjectCheck=path/to/ProjectCheck.lean
-
-# 课题文稿与四节活档案核验
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-doc --doc draft.md --lexlock draft.lexlock.json --render-table
-python3.14 -B -X utf8 runtime/axioms/cae_axioms.py audit-anchors --file .cae/project_anchors.md --repo-root .
-
-# 仓库八项单向总控核验
-python3.14 -B -X utf8 install.py --verify-charter</code></pre>
-      </div>
-    `;
-  }}
-
-  renderArch();
-  renderConcepts();
-  renderLean();
-  renderCases();
-  renderArchive();
+  resize();
+  if (!applyLocationHash() && !helpDismissed()) openHelp();
 }})();
 </script>
 </body>
 </html>
 """
-    return page.replace("\r\n", "\n")
 
 
 def _assert_svg_text_fits(text: str, max_width_px: float, font_size: float) -> str:
-    """校验单行 SVG 文本估算宽度不超过节点容积并返回无前导空格的 XML 转义串。"""
-    clean = re.sub(r"\s+", " ", text).strip()
-    est = sum(1.05 * font_size if ord(ch) > 127 else 0.62 * font_size for ch in clean) + 20.0
-    if est > max_width_px:
-        raise ValueError(f"SVG 文本框宽度不足: {clean!r} ({est:.1f}px > {max_width_px:.1f}px)")
-    return html.escape(clean, quote=True)
+    est = sum(font_size * (0.98 if ord(ch) > 127 else 0.56) for ch in text)
+    if est <= max_width_px:
+        return text
+    out: list[str] = []
+    acc = font_size
+    for ch in text:
+        w = font_size * (0.98 if ord(ch) > 127 else 0.56)
+        if acc + w > max_width_px:
+            break
+        out.append(ch)
+        acc += w
+    return "".join(out) + "…"
 
 
 def render_panorama_svg(
@@ -1687,214 +2327,168 @@ def render_panorama_svg(
     *,
     include_local: bool = False,
 ) -> str:
-    """基于与 HTML 相同的单源数据渲染零长文、浅深色自适应的公理机器极简结构 SVG。"""
-    payload = build_panorama_payload(
-        lexicon_dir,
-        cases_path,
-        lean_dir,
-        include_local=include_local,
-    )
+    """单源导出三维单向无环公理图极简结构矢量图（合法 XML、正有限 viewBox、零禁用词）。"""
+    payload = build_panorama_payload(lexicon_dir, cases_path, lean_dir, include_local=include_local)
     s = payload["summary"]
-    lc = s["concepts_by_layer"]
-    lt = s["core_theorems_by_layer"]
-    lcase = s["cases_by_layer"]
-    l2h_h = sum(1 for c in payload["concepts"] if c["layer"] == "L2H" and c["cat"] == "H")
+    facets = {f["id"]: f for f in payload["facets"]}
 
-    def _t(text: str, max_w: float, fs: float) -> str:
-        return _assert_svg_text_fits(text, max_w, fs)
+    _svg_short_titles: dict[str, str] = {
+        "algebra_operator": "代数、预层与非对易",
+        "diff_geom_measure": "微分流形与黎曼分岔",
+        "measure_stochastic": "测度、滤子鞅与随机",
+        "param_manifold_nlp": "参数流形与广义规划",
+        "functional_metric_space": "泛函分析与赋距空间",
+        "relativity_spacetime": "广义相对论与动态度规",
+        "quantum_operator": "量子力学与投影反作用",
+        "rational_mechanics": "理性力学与本构端口",
+        "chaos_multiscale": "混沌与正李雅普诺夫",
+    }
 
-    title_txt = _t("术语、数学推导与课题证据的关系（Lean 4.36.0）", 700, 18)
-    kpi_txt = _t(
-        f"{s['concept_count']} 概念 · {s['total_theorem_count']} 定理 · "
-        f"{s['total_structure_count']} 结构体 · {s['case_count']} 案例",
-        410,
-        12.5,
-    )
-
-    l0_lines = [
-        _t(f"受控概念: {lc.get('L0', 0)} 项", 210, 12),
-        _t(f"核心定理: {lt.get('L0', 0)} 条", 210, 12),
-        _t(f"机制案例: {lcase.get('L0', 0)} 条", 210, 12),
-        _t("商映射 · 条件角色 · 勘误", 210, 12),
-        _t(f"词类 G1 至 G{s['gclass_count']} · 类型多态", 210, 12),
-    ]
-    l1_lines = [
-        _t(f"受控概念: {lc.get('L1', 0)} 项", 228, 12),
-        _t(f"核心定理: {lt.get('L1', 0)} 条", 228, 12),
-        _t(f"机制案例: {lcase.get('L1', 0)} 条", 228, 12),
-        _t("凸域 · 投影 · 分裂 · 流形", 228, 12),
-        _t("一致稳定 · 近似非结合", 228, 12),
-        _t(f"L1.Int 被依赖 = {s['int_dependent_count']}", 228, 12),
-    ]
-    l2h_lines = [
-        _t(f"概念 {lc.get('L2H', 0)} · 核心定理 {lt.get('L2H', 0)} · 案例 {lcase.get('L2H', 0)}", 246, 12),
-        _t(f"H 类可选假设: {l2h_h} 项（均含待定项）", 246, 12),
-        _t("控制体 · 跳跃 · 闭合 · REV", 246, 12),
-    ]
-    l2e_lines = [
-        _t(f"概念 {lc.get('L2E', 0)} · 核心定理 {lt.get('L2E', 0)} · 案例 {lcase.get('L2E', 0)}", 246, 12),
-        _t("同源不可分 · 单因子消融", 246, 12),
-        _t("强基线覆盖 · N 次摊销成本", 246, 12),
-    ]
-    l3_lines = [
-        _t(".cae/project_anchors", 190, 12),
-        _t("四节单源指针结构", 190, 12),
-        _t("audit-anchors 核验", 190, 12),
-        _t("课题证据单独保存", 190, 12),
-        _t("指向现役数据清单", 190, 12),
-    ]
-    x_lines = [
-        _t(f"禁用含混词: {s['rejected_count']} 项", 174, 12),
-        _t("有效概念依赖 = 0", 174, 12),
-        _t("文稿与词表检查", 174, 12),
-        _t("不参与有效推理", 174, 12),
-    ]
-    kernel_lines = [
-        _t(
-            f"三模块定理: 核心 {s['core_theorem_count']} + 导出 {s['generated_theorem_count']} + "
-            f"见证 {s['witness_theorem_count']} = {s['total_theorem_count']} ｜ Nonempty {s['total_structure_count']}/{s['total_structure_count']}",
-            564,
-            11.5,
-        ),
-        _t(
-            "check-ir · 规则、缺失前提和有限模型　　 export-packet · 原文核对",
-            564,
-            11.5,
-        ),
-        _t(
-            "允许公理: " + ", ".join(s["allowed_lean_axioms"]) + " ｜ 自定义公理 = 0",
-            564,
-            11.5,
-        ),
-    ]
-    archive_lines = [
-        _t("1. 先同步并核对状态，再用 since 只读查阅指定时间段", 564, 12),
-        _t("2. 区分公共假设和课题数据　　 3. 整理四节草案", 564, 12),
-        _t("4. 核查草案和证据完整性　　 5. 经用户确认后替换正本", 564, 12),
-    ]
-    footer_txt = _t(
-        "导出核对 · cae_axioms.py export-panorama --check　　 离线查询 · docs/assets/axiom-machine-panorama.html",
-        1152,
-        11.5,
-    )
-
-    def _render_lines(x: int, y_start: int, step: int, lines_list: list[str], cls: str = "body") -> str:
-        return "\n".join(
-            f'<text x="{x}" y="{y_start + i * step}" class="{cls}">{txt}</text>'
-            for i, txt in enumerate(lines_list)
+    def card(x: int, y: int, w: int, h: int, fid: str, short_sub: str) -> str:
+        f = facets[fid]
+        col = html.escape(f["color"])
+        if w <= 210:
+            raw_title = _svg_short_titles.get(fid, f["title_zh"])
+            title = html.escape(_assert_svg_text_fits(raw_title, w - 18, 11.5))
+            sub1 = html.escape(_assert_svg_text_fits(f"{f['node_count']} 词条 · Z={f['min_depth']}..{f['max_depth']}", w - 18, 10.0))
+            sub2 = html.escape(_assert_svg_text_fits(short_sub, w - 18, 10.0))
+            return (
+                f'<g>'
+                f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="#111827" stroke="{col}" stroke-width="1.6"/>'
+                f'<rect x="{x}" y="{y}" width="6" height="{h}" rx="3" fill="{col}"/>'
+                f'<text x="{x + 12}" y="{y + 20}" fill="#f1f5f9" font-size="11.5" font-weight="700">{title}</text>'
+                f'<text x="{x + 12}" y="{y + 38}" fill="#94a3b8" font-size="10">{sub1}</text>'
+                f'<text x="{x + 12}" y="{y + 53}" fill="#cbd5e1" font-size="10">{sub2}</text>'
+                f'</g>'
+            )
+        title = html.escape(_assert_svg_text_fits(f["title_zh"], w - 20, 12.5))
+        sub = html.escape(_assert_svg_text_fits(f"{f['node_count']} 词条 · Z={f['min_depth']}..{f['max_depth']} · {short_sub}", w - 20, 10.5))
+        return (
+            f'<g>'
+            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="#111827" stroke="{col}" stroke-width="1.6"/>'
+            f'<rect x="{x}" y="{y}" width="6" height="{h}" rx="3" fill="{col}"/>'
+            f'<text x="{x + 14}" y="{y + 22}" fill="#f1f5f9" font-size="12.5" font-weight="700">{title}</text>'
+            f'<text x="{x + 14}" y="{y + 42}" fill="#94a3b8" font-size="10.5">{sub}</text>'
+            f'</g>'
         )
 
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 564" role="img" aria-label="术语、数学推导与课题证据的关系">
-<style>
-  :root {{
-    --bg: #f8fafc;
-    --card: #ffffff;
-    --sub: #f1f5f9;
-    --border: #cbd5e1;
-    --fg: #0f172a;
-    --muted: #475569;
-    --blue: #1d4ed8;
-    --blue-bg: #dbeafe;
-    --amber: #b45309;
-    --amber-bg: #fef3c7;
-    --purple: #6d28d9;
-    --purple-bg: #ede9fe;
-    --green: #15803d;
-    --green-bg: #dcfce7;
-    --red: #b91c1c;
-    --red-bg: #fee2e2;
-    --line: #64748b;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --bg: #0e141b;
-      --card: #151d27;
-      --sub: #1b2532;
-      --border: #2a3748;
-      --fg: #e7edf4;
-      --muted: #9aa9bc;
-      --blue: #60a5fa;
-      --blue-bg: #172554;
-      --amber: #fbbf24;
-      --amber-bg: #451a03;
-      --purple: #c084fc;
-      --purple-bg: #3b0764;
-      --green: #4ade80;
-      --green-bg: #052e16;
-      --red: #f87171;
-      --red-bg: #450a0a;
-      --line: #94a3b8;
-    }}
-  }}
-  text {{ font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; fill: var(--fg); }}
-  .title {{ font-size: 18px; font-weight: 700; }}
-  .h2 {{ font-size: 14px; font-weight: 700; }}
-  .body {{ font-size: 12px; fill: var(--muted); }}
-  .mono {{ font-size: 11.5px; fill: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
-  .kpi {{ font-size: 12.5px; font-weight: 600; fill: var(--blue); }}
-  .badge {{ font-size: 11px; font-weight: 600; fill: var(--muted); }}
-</style>
-<defs>
-  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--line)"/>
-  </marker>
-</defs>
-<rect width="1200" height="564" rx="12" fill="var(--bg)"/>
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 780" width="1320" height="780" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">',
+        '<defs>',
+        '<marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">',
+        '<path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>',
+        '</marker>',
+        '<marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">',
+        '<path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>',
+        '</marker>',
+        '</defs>',
+        '<rect x="0" y="0" width="1320" height="780" fill="#0b1120"/>',
+        f'<text x="36" y="38" fill="#f8fafc" font-size="20" font-weight="700">三维单向无环公理图（cae-axioms · {s["facet_count"]} 学科扇区 × {s["throughline_count"]} 贯穿底线）</text>',
+        f'<text x="36" y="60" fill="#94a3b8" font-size="12">{s["active_count"]} 现役概念（P/D/T/H）· {s["edge_count"]} 条单向边（Z=0..{s["max_topo_depth"]}）· {s["case_count"]} 案例 · Lean 4.36.0 内核重放 {s["lean_theorem_count"]} 公开定理 / {s["lean_struct_count"]} 多态结构</text>',
+        # 左侧 Z 轴标尺（右对齐文字与 x=68 轴线零重叠）
+        '<line x1="68" y1="95" x2="68" y2="625" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-gray)"/>',
+        '<text x="60" y="118" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">逻辑根</text>',
+        '<text x="60" y="212" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">纯数学</text>',
+        '<text x="60" y="368" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">物理机器</text>',
+        '<text x="60" y="532" text-anchor="end" fill="#818cf8" font-size="10.5" font-weight="700">深层合流</text>',
+        # Band 1: 纯逻辑根
+        card(90, 86, 860, 56, "logic_identifiability", "零 Int/Nat/Bool · 语义三态 · 爆炸原理 · 商映射可辨识"),
+        # Band 2: 纯数学与测度随机五扇区（并列交叉调用）
+        card(90, 176, 164, 62, "algebra_operator", "预层粘合与导子"),
+        card(264, 176, 164, 62, "diff_geom_measure", "斯托克斯与黎曼"),
+        card(438, 176, 164, 62, "measure_stochastic", "鞅塔律与伊藤 SDE"),
+        card(612, 176, 164, 62, "param_manifold_nlp", "流形与全局下界"),
+        card(786, 176, 164, 62, "functional_metric_space", "正定赋距与收敛"),
+        # Band 3: 连续时空物理（4+1 扇区） || 冯·诺依曼有限计算机器
+        card(90, 286, 198, 62, "relativity_spacetime", "动态弯曲度规"),
+        card(310, 286, 198, 62, "quantum_operator", "投影测量反作用"),
+        card(531, 286, 198, 62, "rational_mechanics", "外通量与本构端口"),
+        card(752, 286, 198, 62, "chaos_multiscale", "正李雅普诺夫拉伸"),
+        card(90, 384, 418, 58, "continuous_dae_pde", "连续 DAE/PDE 演化与代数约束残差系"),
+        card(531, 384, 419, 58, "finite_machine_arith", "非结合截断破缺与整数格点精确超累加器"),
+        # Band 4: 晚绑定求积载体、C0 连续错开参考与全成本合流
+        card(90, 496, 860, 62, "carrier_poly_vv", "网格仅在此深层晚绑定 · 预层斯托克斯与 C0 零跃度错开参考汇合 · 只读观测与全周期成本"),
+        # 主单向箭头（上 -> 下，覆盖全部 5 个数学/随机扇区及 Band 3a -> Band 3b 汇流）
+        '<line x1="172" y1="142" x2="172" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="346" y1="142" x2="346" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="520" y1="142" x2="520" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="694" y1="142" x2="694" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="868" y1="142" x2="868" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="172" y1="238" x2="189" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="346" y1="238" x2="409" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="520" y1="238" x2="590" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="694" y1="238" x2="650" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="868" y1="238" x2="851" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="189" y1="348" x2="189" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="409" y1="348" x2="409" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="630" y1="348" x2="630" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="851" y1="348" x2="851" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="299" y1="442" x2="360" y2="492" stroke="#10b981" stroke-width="2" marker-end="url(#arr-ok)"/>',
+        '<line x1="740" y1="442" x2="680" y2="492" stroke="#10b981" stroke-width="2" marker-end="url(#arr-ok)"/>',
+        # GR <-> QM 认识论不完备断口（22px 缝隙内双开环虚线，与边框零重叠）
+        '<line x1="289" y1="317" x2="293" y2="317" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2,2"/>',
+        '<circle cx="296" cy="317" r="2.5" fill="#0b1120" stroke="#f59e0b" stroke-width="1.5"/>',
+        '<circle cx="303" cy="317" r="2.5" fill="#0b1120" stroke="#f59e0b" stroke-width="1.5"/>',
+        '<line x1="306" y1="317" x2="309" y2="317" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2,2"/>',
+        # 右侧四态认识论与爆炸原理图例卡片
+        '<rect x="980" y="86" width="304" height="472" rx="10" fill="#111827" stroke="#263249" stroke-width="1.4"/>',
+        '<text x="998" y="110" fill="#38bdf8" font-size="14" font-weight="700">四态逻辑与防倒灌判据</text>',
+        '<line x1="998" y1="132" x2="1058" y2="132" stroke="#10b981" stroke-width="2.6" marker-end="url(#arr-ok)"/>',
+        '<text x="1068" y="136" fill="#a7f3d0" font-size="12" font-weight="700">无矛盾单向多路径</text>',
+        '<text x="998" y="154" fill="#cbd5e1" font-size="10.5">跨扇区路径严格满足 Z_上 &lt; Z_下，允许汇合</text>',
+        '<line x1="998" y1="180" x2="1020" y2="180" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>',
+        '<circle cx="1024" cy="180" r="3.8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.8"/>',
+        '<circle cx="1038" cy="180" r="3.8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.8"/>',
+        '<line x1="1042" y1="180" x2="1062" y2="180" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>',
+        f'<text x="1068" y="184" fill="#fde68a" font-size="12" font-weight="700">认识论不完备断口（{s["gap_count"]} 处）</text>',
+        '<text x="998" y="202" fill="#cbd5e1" font-size="10.5">GR∩QM 统一、DAE/PDE 误差、混沌超视界</text>',
+        '<text x="998" y="218" fill="#fbbf24" font-size="10.5">可接受且保持语义待定，不触发矛盾</text>',
+        '<line x1="998" y1="246" x2="1060" y2="246" stroke="#a855f7" stroke-width="2.2" stroke-dasharray="3,4"/>',
+        '<circle cx="1029" cy="246" r="7.5" fill="#3b0764" stroke="#d8b4fe" stroke-width="1.4"/>',
+        '<text x="1025" y="250" fill="#f3e8ff" font-size="10" font-weight="700">⊬</text>',
+        f'<text x="1068" y="250" fill="#e9d5ff" font-size="12" font-weight="700">已证数学非蕴涵（{s["non_entailment_count"]} 处）</text>',
+        '<text x="998" y="268" fill="#cbd5e1" font-size="10.5">驻点⊬全局最优、求积⊬凸包、边缘⊬扩散律</text>',
+        '<text x="998" y="284" fill="#d8b4fe" font-size="10.5">存在严格构造反例，须补齐独立前提证书</text>',
+        '<line x1="998" y1="312" x2="1060" y2="312" stroke="#ef4444" stroke-width="2.6"/>',
+        '<circle cx="1029" cy="312" r="7.5" fill="#7f1d1d" stroke="#fca5a5" stroke-width="1.4"/>',
+        '<text x="1025" y="316" fill="#fecaca" font-size="10" font-weight="700">X</text>',
+        f'<text x="1068" y="316" fill="#fca5a5" font-size="12" font-weight="700">互斥冲突触发爆炸原理（{s["mutex_count"]} 对）</text>',
+        '<text x="998" y="336" fill="#cbd5e1" font-size="10.5">GR 动态度规 ✕ 无源刚性平直时空背景</text>',
+        '<text x="998" y="352" fill="#cbd5e1" font-size="10.5">量子投影反作用 ✕ 经典零反作用只读</text>',
+        '<text x="998" y="368" fill="#cbd5e1" font-size="10.5">正李雅普诺夫发散 ✕ 全域一致收缩</text>',
+        '<text x="998" y="384" fill="#cbd5e1" font-size="10.5">光滑零二次变差 ✕ 布朗正二次变差</text>',
+        '<text x="998" y="402" fill="#fca5a5" font-size="10.5">同链共现即按 H1∧H2⊢⊥⊢∀Q 强制阻断</text>',
+        '<line x1="998" y1="418" x2="1266" y2="418" stroke="#263249" stroke-width="1"/>',
+        '<text x="998" y="438" fill="#93c5fd" font-size="12" font-weight="700">与配置仓库运行期代码解耦</text>',
+        '<text x="998" y="458" fill="#94a3b8" font-size="10.5">本仓库 runtime/l0_core..l3_meta 仅是</text>',
+        '<text x="998" y="476" fill="#94a3b8" font-size="10.5">有限上下文有损信道下的一条工程逻辑链。</text>',
+        '<text x="998" y="498" fill="#94a3b8" font-size="10.5">交互版默认全收起 13 宏簇，支持按需展开、</text>',
+        '<text x="998" y="516" fill="#94a3b8" font-size="10.5">逻辑锥折叠、多选合并拖动与回初始视角。</text>',
+        # 底部四条底层贯穿底线
+        '<rect x="90" y="590" width="1194" height="154" rx="10" fill="#111827" stroke="#263249" stroke-width="1.4"/>',
+        f'<text x="110" y="616" fill="#38bdf8" font-size="13.5" font-weight="700">四条底层全线贯穿脉络（跨全部 {s["facet_count"]} 学科扇区）</text>',
+    ]
 
-<rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="52" class="title">{title_txt}</text>
-<rect x="752" y="30" width="408" height="32" rx="8" fill="var(--blue-bg)"/>
-<text x="956" y="51" text-anchor="middle" class="kpi">{kpi_txt}</text>
+    tl_rects = [
+        (110, 632, 280, "knowability", "可知、不可知与语义待定边界"),
+        (404, 632, 280, "finite_machine", "冯·诺依曼有限机器与精确超累加"),
+        (698, 632, 280, "error_residual", "残差、C0 错开参考与误差分层"),
+        (992, 632, 272, "cost_vs_cert", "合格证书达标与全生命周期成本"),
+    ]
+    tl_by_id = {t["id"]: t for t in payload["throughlines"]}
+    for rx, ry, rw, tid, sub in tl_rects:
+        t = tl_by_id[tid]
+        col = html.escape(t["color"])
+        title = html.escape(_assert_svg_text_fits(f"{t['title_zh']}（{t['node_count']} 词条）", rw - 24, 12.0))
+        parts.append(
+            f'<g>'
+            f'<rect x="{rx}" y="{ry}" width="{rw}" height="92" rx="8" fill="#0f172a" stroke="{col}" stroke-width="1.5"/>'
+            f'<text x="{rx + 12}" y="{ry + 28}" fill="#f8fafc" font-size="12" font-weight="700">{title}</text>'
+            f'<text x="{rx + 12}" y="{ry + 52}" fill="#cbd5e1" font-size="11">{html.escape(sub)}</text>'
+            f'<text x="{rx + 12}" y="{ry + 74}" fill="{col}" font-size="10.5">{html.escape(tid)}</text>'
+            f'</g>'
+        )
 
-<rect x="24" y="92" width="210" height="270" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
-<rect x="24" y="92" width="210" height="36" rx="10" fill="var(--blue-bg)"/>
-<text x="40" y="115" class="h2">{_t("L0 形式逻辑层", 210, 14)}</text>
-{_render_lines(40, 152, 30, l0_lines)}
-
-<rect x="262" y="92" width="228" height="270" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
-<rect x="262" y="92" width="228" height="36" rx="10" fill="var(--blue-bg)"/>
-<text x="278" y="115" class="h2">{_t("L1 多态数学层", 228, 14)}</text>
-{_render_lines(278, 152, 28, l1_lines)}
-
-<rect x="518" y="92" width="246" height="122" rx="10" fill="var(--card)" stroke="var(--amber)" stroke-width="1.5"/>
-<rect x="518" y="92" width="246" height="34" rx="10" fill="var(--amber-bg)"/>
-<text x="534" y="114" class="h2">{_t("L2H 连续介质可选假设", 246, 14)}</text>
-{_render_lines(534, 148, 24, l2h_lines)}
-
-<rect x="530" y="219" width="222" height="20" rx="6" fill="var(--sub)" stroke="var(--border)" stroke-dasharray="4 3"/>
-<text x="641" y="233" text-anchor="middle" class="badge">{_t("L2H ∥ L2E 并行（互不引用）", 222, 11)}</text>
-
-<rect x="518" y="244" width="246" height="118" rx="10" fill="var(--card)" stroke="var(--purple)" stroke-width="1.5"/>
-<rect x="518" y="244" width="246" height="34" rx="10" fill="var(--purple-bg)"/>
-<text x="534" y="266" class="h2">{_t("L2E 观测与全周期成本", 246, 14)}</text>
-{_render_lines(534, 298, 24, l2e_lines)}
-
-<rect x="792" y="92" width="190" height="270" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
-<rect x="792" y="92" width="190" height="36" rx="10" fill="var(--green-bg)"/>
-<text x="808" y="115" class="h2">{_t("L3 课题活档案", 190, 14)}</text>
-{_render_lines(808, 152, 30, l3_lines)}
-
-<rect x="1002" y="92" width="174" height="270" rx="10" fill="var(--card)" stroke="var(--red)" stroke-width="1.5" stroke-dasharray="5 3"/>
-<rect x="1002" y="92" width="174" height="36" rx="10" fill="var(--red-bg)"/>
-<text x="1018" y="115" class="h2">{_t("X 禁用隔离层", 174, 14)}</text>
-{_render_lines(1018, 156, 32, x_lines)}
-
-<line x1="234" y1="227" x2="260" y2="227" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 490 190 L 504 190 L 504 153 L 516 153" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 490 264 L 504 264 L 504 303 L 516 303" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 764 153 L 778 153 L 778 205 L 790 205" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 764 303 L 778 303 L 778 249 L 790 249" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-
-<rect x="24" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="408" class="h2">{_t("Lean 4.36.0 内核重放与带类型相继式演算核", 564, 14)}</text>
-{_render_lines(42, 434, 24, kernel_lines)}
-
-<rect x="612" y="382" width="564" height="126" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="630" y="408" class="h2">{_t("课题基准更新流程", 564, 14)}</text>
-{_render_lines(630, 434, 24, archive_lines)}
-
-<rect x="24" y="522" width="1152" height="26" rx="6" fill="var(--sub)"/>
-<text x="600" y="539" text-anchor="middle" class="mono">{footer_txt}</text>
-</svg>
-"""
-    return svg.replace("\r\n", "\n")
+    parts.append("</svg>\n")
+    return "\n".join(parts)

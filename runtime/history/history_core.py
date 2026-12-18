@@ -200,7 +200,7 @@ def _decode(rec, *envelopes):
 def _denied_cwd(paths, exclusions):
     # 路径来自会话元数据，只作词法比较。不得跟随链接或打开记录中提到的目录。
     return bool(exclusions) and any(
-        Path(os.path.normpath(p)).is_relative_to(blocked)
+        store.path_is_relative_to(p, blocked)
         for p in paths if _text(p) for blocked in exclusions)
 
 
@@ -491,7 +491,7 @@ def _git_project(remote):
 def _match_project(target, projects):
     norm = Path(os.path.normpath(Path(target).absolute()))
     for directory in sorted(projects, key=len, reverse=True):
-        if norm.is_relative_to(directory):
+        if store.path_is_relative_to(norm, directory):
             return directory
     return None
 
@@ -502,13 +502,13 @@ def project(meta, cfg):
     # 转录中的路径只用于比对，不能据此打开任意本机目录。
     if path and path.is_absolute():
         for directory, alias in sorted(cfg['projects'].items(), key=lambda kv: -len(kv[0])):
-            if path.is_relative_to(directory):
+            if store.path_is_relative_to(path, directory):
                 return '项目', alias + '-' + store.digest("alias", alias)
     remote = _git_project(meta.get('remote'))
     if remote:
         return '项目', 'git-' + store.digest('origin', remote)
     if cwd:
-        return '待确认项目', 'case-' + store.digest(cfg['device'], cfg['side'], os.path.normcase(str(path)))
+        return '待确认项目', 'case-' + store.digest(cfg['device'], cfg['side'], store.lexical_path_key(path))
     return '独立对话', 'unassigned'
 
 
@@ -552,7 +552,7 @@ def session_doc(cfg, meta, client, events, fallback, *, extra_ids=()):
 
 def _legacy(src, cfg, issues):
     src = store.policy_path(src)
-    if private_session_tree(src) or any(src.is_relative_to(p) for p in cfg['exclude']):
+    if private_session_tree(src) or any(store.path_is_relative_to(src, p) for p in cfg['exclude']):
         raise ValueError("excluded_source")
     source = store.safe_path(src)
     if not source.is_dir():
@@ -577,7 +577,7 @@ def _legacy(src, cfg, issues):
 
 
 def _project_docs(root, cfg, issues, *, small=False):
-    if private_session_tree(root) or any(root.is_relative_to(p) for p in cfg['exclude']):
+    if private_session_tree(root) or any(store.path_is_relative_to(root, p) for p in cfg['exclude']):
         return
     root = store.safe_path(root)
     if not root.is_dir():
@@ -589,7 +589,7 @@ def _project_docs(root, cfg, issues, *, small=False):
         sources.extend(_walk(root / '.agents/subagent_receipts', cfg, issues))
         sources.extend(_walk(root / 'state/receipts', cfg, issues))
     for p in sources:
-        if any(p.is_relative_to(x) for x in cfg['exclude']):
+        if any(store.path_is_relative_to(p, x) for x in cfg['exclude']):
             continue
         if p.suffix.lower() not in ('.md', '.txt', '.json', '.csv', '.diff', '.patch'):
             continue
@@ -1086,7 +1086,7 @@ def _sql_sessions(codex, cfg, issues, seen=None):
     for name in ("thread_history_1.sqlite", "codex.db", "state_5.sqlite"):
         db = codex / name
         paths = [db.with_name(name + ext) for ext in ("", "-wal", "-shm", "-journal")]
-        if any(p.is_relative_to(x) for p in paths for x in cfg["exclude"]):
+        if any(store.path_is_relative_to(p, x) for p in paths for x in cfg["exclude"]):
             continue
         try:
             if not os.path.lexists(store.safe_path(db)):
@@ -1094,8 +1094,8 @@ def _sql_sessions(codex, cfg, issues, seen=None):
             base = store.home_state()
             if not base.is_dir():
                 base = store.safe_path(Path(tempfile.gettempdir()))
-            if (cfg.get("dest") and base.is_relative_to(cfg["dest"])) or any(
-                    base.is_relative_to(x) for x in cfg["exclude"]):
+            if (cfg.get("dest") and store.path_is_relative_to(base, cfg["dest"])) or any(
+                    store.path_is_relative_to(base, x) for x in cfg["exclude"]):
                 raise ValueError("unsafe_sqlite_temp")
             with tempfile.TemporaryDirectory(dir=base) as tmp:
                 # 活动客户端可能恰好提交了新记录。放弃发生变化的整份副本，最多重新取样两次。
@@ -1129,7 +1129,7 @@ def _transcripts(cfg, issues):
                      if client == "dsh" and p.name == "sessions"), None)
     if headless and cfg.get("include_dsh_headless"):
         folders.append(("dsh", headless))
-    elif headless and not any(headless.is_relative_to(x) for x in cfg["exclude"]):
+    elif headless and not any(store.path_is_relative_to(headless, x) for x in cfg["exclude"]):
         try:
             if store.safe_path(headless).is_dir():
                 issues.append("dsh_headless_not_selected")
@@ -1157,7 +1157,7 @@ def _transcripts(cfg, issues):
                 if (client == 'antigravity' and root.name == 'conversations'
                         and re.fullmatch(r'[A-Za-z0-9_-]+', path.stem)):
                     directory = root.parent / "brain" / path.stem / ".system_generated"
-                    if not any(directory.is_relative_to(p) for p in cfg["exclude"]):
+                    if not any(store.path_is_relative_to(directory, p) for p in cfg["exclude"]):
                         alternate = any(f.name == "transcript.jsonl" and f.is_file() and not f.is_symlink()
                                         for f in _walk(directory, cfg, issues))
                 issues.append("binary_with_transcript" if alternate else "unsupported_binary")
@@ -1296,7 +1296,7 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
         selected = (path and client == "dsh" and cfg.get("include_dsh_headless")
                     and _DSH_TRANSCRIPT.fullmatch(path.name))
         if (path and not private_session_tree(path, allow_headless=selected)
-                and not any(path.absolute().is_relative_to(x) or cwd.absolute().is_relative_to(x) for x in cfg['exclude'])):
+                and not any(store.path_is_relative_to(path.absolute(), x) or store.path_is_relative_to(cwd.absolute(), x) for x in cfg['exclude'])):
             allowed = any(path.absolute().is_relative_to(r.absolute()) for _, r in roots())
             if selected:
                 allowed = allowed or path.absolute().is_relative_to(_dsh_home() / "headless-sessions")
@@ -1543,7 +1543,7 @@ def _config(state):
 
 def _overlap(a, b):
     a, b = store.policy_path(a), store.policy_path(b)
-    return a.is_relative_to(b) or b.is_relative_to(a)
+    return store.path_is_relative_to(a, b) or store.path_is_relative_to(b, a)
 
 
 def _enable(state, args, prev, side, denied):
@@ -1577,7 +1577,7 @@ def _enable(state, args, prev, side, denied):
         if not sep or not folder or len(name) > 28:
             raise ValueError("bad_project")
         root = store.policy_path(folder)
-        if any(root.is_relative_to(x) for x in denied):
+        if any(store.path_is_relative_to(root, x) for x in denied):
             raise ValueError("denied")
         root = store.safe_path(root)
         if (not root.is_dir() or root == Path.home() or root == Path(root.anchor)

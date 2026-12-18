@@ -16,6 +16,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -207,6 +209,14 @@ def _validate_kernel_audit_report(
             isinstance(k, str) and _is_str_list(v) for k, v in decl_used.items()
         ):
             return False, f"模块 {mname} 缺少或损坏 decl_used_constants 映射"
+        if "decl_used_arith_carriers" in mod:
+            arith_map = mod.get("decl_used_arith_carriers")
+            if not isinstance(arith_map, dict) or not all(
+                isinstance(k, str) and _is_str_list(v) for k, v in arith_map.items()
+            ):
+                return False, f"模块 {mname} 的 decl_used_arith_carriers 映射类型非法"
+        if "unreferenced_prop_fields" in mod and not _is_str_list(mod.get("unreferenced_prop_fields")):
+            return False, f"模块 {mname} 的 unreferenced_prop_fields 字段类型非法"
 
         const_count = mod.get("constant_count")
         thm_count = mod.get("theorem_count")
@@ -417,7 +427,12 @@ def run_lean_kernel_audit(
 
         schema_ok, schema_err = _validate_kernel_audit_report(audit_json, expected_modules=all_mod_names)
         dep_align = (
-            lexicon_engine.verify_lean_dependency_alignment(lexicon_dir, audit_json, lean_dir=lean_dir)
+            lexicon_engine.verify_lean_dependency_alignment(
+                lexicon_dir,
+                audit_json,
+                lean_dir=lean_dir,
+                extra_target_files=dict(norm_extras),
+            )
             if schema_ok
             else {"ok": False, "checked_declarations": 0, "errors": [{"code": "SKIPPED_DUE_TO_SCHEMA_ERROR"}]}
         )
@@ -489,6 +504,11 @@ def main(argv: list[str] | None = None) -> int:
     p_col.add_argument("--lean-dir", default=str(col_skill_root / "lean"))
     p_col.add_argument("--denylist", default="", help="可选仓外私有脱敏黑名单 JSON 路径")
 
+    p_ref = sub.add_parser("verify-references", help="确定性核验 references/01..04-*.md 反引号 Lean 声明、CID 引用、书面语规范与公开脱敏")
+    p_ref.add_argument("--references-dir", default=str(root / "references"))
+    p_ref.add_argument("--lexicon-dir", default=str(root / "lexicon"))
+    p_ref.add_argument("--lean-dir", default=str(root / "lean"))
+
     p_pano = sub.add_parser("export-panorama", help="单源导出或校验零外链离线公理机器全貌 HTML 与极简结构 SVG")
     p_pano.add_argument("--lexicon-dir", default=str(root / "lexicon"))
     p_pano.add_argument("--cases", default="", help="可选指定 cases.jsonl 路径；留空时使用同级 cases/cases.jsonl")
@@ -504,8 +524,8 @@ def main(argv: list[str] | None = None) -> int:
     p_slice.add_argument("--lean-dir", default="", help="可选指定 Lean 目录用于联检案例定理引用")
     p_slice.add_argument("--query", default="", help="检索文本或完整案例编号，使用分类条件时可留空或传 *")
     p_slice.add_argument("--kind", default="", help="按逻辑形态筛选（positive/counterexample/fallacy/paradox/carrier_erratum）")
-    p_slice.add_argument("--pack", default="", help="按机制分册筛选（8 个受控 mechanism_pack 之一）")
-    p_slice.add_argument("--axis", default="", help="按佯谬消解轴筛选（9 个受控 resolution_axis 之一）")
+    p_slice.add_argument("--pack", default="", help="按机制分册筛选（10 个受控 mechanism_pack 之一）")
+    p_slice.add_argument("--axis", default="", help="按佯谬消解轴筛选（13 个受控 resolution_axis 之一）")
     p_slice.add_argument("--limit", type=int, default=10, help="最多返回的关联案例条数（默认 10）")
 
     p_doc = sub.add_parser("audit-doc", help="核对正文与配套 .lexlock.json")
@@ -553,6 +573,7 @@ def main(argv: list[str] | None = None) -> int:
         res = lexicon_engine.verify_lexicon(lex_dir)
         sibling_root = lex_dir.resolve().parent
         case_res: dict[str, Any] | None = None
+        ref_res: dict[str, Any] | None = None
         if not args.lexicon_only:
             cases_path = Path(args.cases) if args.cases else (sibling_root / "cases" / "cases.jsonl")
             effective_lean_dir = Path(args.lean_dir) if args.lean_dir else (sibling_root / "lean")
@@ -561,13 +582,27 @@ def main(argv: list[str] | None = None) -> int:
                 cases_path,
                 lean_dir=effective_lean_dir,
             )
-        overall_ok = bool(res["ok"]) and (True if case_res is None else bool(case_res["ok"]))
+            refs_dir = sibling_root / "references"
+            if refs_dir.is_dir():
+                ref_res = lexicon_engine.verify_reference_manuals(
+                    refs_dir,
+                    lex_dir,
+                    effective_lean_dir,
+                )
+        overall_ok = (
+            bool(res["ok"])
+            and (True if case_res is None else bool(case_res["ok"]))
+            and (True if ref_res is None else bool(ref_res["ok"]))
+        )
         summary: dict[str, Any] = {
             "ok": overall_ok,
             "mode": "lexicon-only" if args.lexicon_only else "full",
             "concept_count": res["concept_count"],
             "active_count": res["active_count"],
-            "rejected_count": res["rejected_count"],
+            "max_topo_depth": res.get("max_topo_depth", 0),
+            "mutex_hypotheses_count": len(res.get("mutex_hypotheses", [])),
+            "epistemic_gaps_count": len(res.get("epistemic_gaps", [])),
+            "proven_non_entailments_count": len(res.get("proven_non_entailments", [])),
             "polysemy_terms": res["polysemy_terms"],
             "errors": res["errors"],
         }
@@ -575,12 +610,17 @@ def main(argv: list[str] | None = None) -> int:
             summary["case_count"] = case_res["case_count"]
             summary["baseline_case_count"] = case_res["baseline_case_count"]
             summary["local_case_count"] = case_res["local_case_count"]
-            summary["cases_by_layer"] = case_res["by_layer"]
+            summary["cases_by_facet"] = case_res.get("by_facet", {})
+            summary["cases_by_throughline"] = case_res.get("by_throughline", {})
             summary["cases_by_kind"] = case_res["by_kind"]
             summary["cases_by_pack"] = case_res.get("by_pack", {})
             summary["cases_by_axis"] = case_res.get("by_axis", {})
             summary["case_errors"] = case_res["errors"]
             summary["case_warnings"] = case_res["warnings"]
+        if ref_res is not None:
+            summary["reference_file_count"] = ref_res["file_count"]
+            summary["reference_checked_symbols"] = ref_res["checked_symbols"]
+            summary["reference_errors"] = ref_res["errors"]
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0 if overall_ok else 1
 
@@ -595,7 +635,8 @@ def main(argv: list[str] | None = None) -> int:
             "case_count": res["case_count"],
             "baseline_case_count": res["baseline_case_count"],
             "local_case_count": res["local_case_count"],
-            "by_layer": res["by_layer"],
+            "by_facet": res.get("by_facet", {}),
+            "by_throughline": res.get("by_throughline", {}),
             "by_kind": res["by_kind"],
             "by_pack": res.get("by_pack", {}),
             "by_axis": res.get("by_axis", {}),
@@ -646,6 +687,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
+    if args.cmd == "verify-references":
+        res = lexicon_engine.verify_reference_manuals(
+            Path(args.references_dir),
+            Path(args.lexicon_dir),
+            Path(args.lean_dir),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
     if args.cmd == "export-panorama":
         if args.check and args.include_local:
             print(
@@ -685,17 +735,28 @@ def main(argv: list[str] | None = None) -> int:
             svg_path = Path(raw_svg) if raw_svg else None
 
         if args.include_local and upstream is not None and not args.check:
-            tracked_targets = {
-                (upstream / "docs" / "assets" / "axiom-machine-panorama.html").resolve(),
-                (upstream / "docs" / "assets" / "axiom-machine-panorama.svg").resolve(),
-            }
+            upstream_resolved = upstream.resolve()
             for target_p in (html_path, svg_path):
-                if target_p is not None and target_p.expanduser().resolve() in tracked_targets:
+                if target_p is None:
+                    continue
+                if not core.is_safe_local_path(target_p):
                     print(
                         json.dumps(
                             {
                                 "ok": False,
-                                "error": f"启用 --include-local 时禁止写入上游公开受管视图: {target_p}",
+                                "error": f"启用 --include-local 时拒绝不安全目标路径: {target_p}",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 2
+                resolved_target = target_p.expanduser().resolve()
+                if resolved_target.is_relative_to(upstream_resolved):
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "error": f"启用 --include-local 时禁止写入上游仓库目录内任何路径: {target_p}",
                             },
                             ensure_ascii=False,
                         )

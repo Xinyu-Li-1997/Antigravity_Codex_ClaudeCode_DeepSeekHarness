@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "6.3.1",
-  "description": "Shared engineering workflows for Antigravity, Codex, Claude Code, and DeepSeek Harness. The toolkit supports session recovery, cross-client reviews, optional private history, scientific writing, and mathematical checks with Lean 4.36.0.",
+  "version": "6.4.0",
+  "description": "Shared engineering workflows for Antigravity, Codex, Claude Code, and DeepSeek Harness. Includes session recovery, cross-client reviews, optional private history, scientific writing, and a decoupled 3D unidirectional axiom graph verified by Lean 4.36.0.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",
     "url": "https://github.com/Xinyu-Li-1997"

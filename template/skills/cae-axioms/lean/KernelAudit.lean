@@ -292,10 +292,15 @@ private def hasFalseHypothesisAux (seenHyps : Array Expr) : Expr → Bool
 private def hasFalseHypothesis (e : Expr) : Bool :=
   hasFalseHypothesisAux #[] e
 
+private def isTrivialTrueConclusionAux (seenHyps : Array Expr) : Expr → Bool
+  | .forallE _ dom body _ =>
+    let merged := seenHyps.push dom
+    let lifted := merged.map (fun h => h.liftLooseBVars 0 1)
+    isTrivialTrueConclusionAux lifted body
+  | e => isTrivialTrueExpr 32 e || seenHyps.any (fun h => h == e)
+
 private def isTrivialTrueConclusion (e : Expr) : Bool :=
-  match e with
-  | .forallE _ _ body _ => isTrivialTrueConclusion body
-  | _ => isTrivialTrueExpr 32 e
+  isTrivialTrueConclusionAux #[] e
 
 private def isModulePrivate (_modName cname : Name) : Bool :=
   (privatePrefix? cname).isSome
@@ -329,6 +334,92 @@ private def sameStringSet (a : Array String) (b : Array String) : Bool :=
   let da := dedupStrings a
   let db := dedupStrings b
   da.size == db.size && da.all (fun x => db.contains x) && db.all (fun x => da.contains x)
+
+private def isArithCarrierName (s : String) : Bool :=
+  s == "Int" || s.startsWith "Int."
+    || s == "Nat" || s.startsWith "Nat."
+    || s == "Float" || s.startsWith "Float."
+    || s == "UInt8" || s == "UInt16" || s == "UInt32" || s == "UInt64" || s == "USize"
+
+private def collectArithCarriersAux (env : Environment) (modName : Name) :
+    Nat → Array Name → Array String → Expr → (Array Name × Array String)
+  | 0, visited, acc, _ => (visited, acc)
+  | fuel + 1, visited, acc, e =>
+    e.getUsedConstants.foldl (init := (visited, acc)) fun (vis, out) n =>
+      let s := n.toString
+      let out1 := if isArithCarrierName s && !out.contains s then out.push s else out
+      if isModulePrivate modName n && !vis.contains n then
+        let vis1 := vis.push n
+        match env.find? n with
+        | some cinfo =>
+          let (vis2, out2) := collectArithCarriersAux env modName fuel vis1 out1 cinfo.type
+          match cinfo.value? with
+          | some v => collectArithCarriersAux env modName fuel vis2 out2 v
+          | none => (vis2, out2)
+        | none => (vis1, out1)
+      else
+        (vis, out1)
+
+private def collectArithCarriers (env : Environment) (modName : Name) (e : Expr) : Array String :=
+  (collectArithCarriersAux env modName 16 #[] #[] e).2
+
+private partial def collectExprStructProjs (env : Environment) (acc : Array String) : Expr → Array String
+  | .proj sName idx inner =>
+    let tag := sName.toString ++ "#" ++ toString idx
+    let acc1 := if !acc.contains tag then acc.push tag else acc
+    collectExprStructProjs env acc1 inner
+  | .const cName _ =>
+    match env.getProjectionFnInfo? cName with
+    | some pinfo =>
+      let indName := match env.find? pinfo.ctorName with
+        | some (.ctorInfo ci) => ci.induct
+        | _ => cName.getPrefix
+      let tag := indName.toString ++ "#" ++ toString pinfo.i
+      if !acc.contains tag then acc.push tag else acc
+    | none => acc
+  | .app fn arg => collectExprStructProjs env (collectExprStructProjs env acc fn) arg
+  | .lam _ t b _ => collectExprStructProjs env (collectExprStructProjs env acc t) b
+  | .forallE _ t b _ => collectExprStructProjs env (collectExprStructProjs env acc t) b
+  | .letE _ t v b _ => collectExprStructProjs env (collectExprStructProjs env (collectExprStructProjs env acc t) v) b
+  | .mdata _ inner => collectExprStructProjs env acc inner
+  | _ => acc
+
+private def findUnreferencedPropFieldsMeta (ind : InductiveVal) (usedProjTags : Array String) : MetaM (Array String) := do
+  match ind.ctors with
+  | [ctorName] =>
+    let env ← getEnv
+    match env.find? ctorName with
+    | some ctorCi =>
+      Meta.forallTelescope ctorCi.type fun xs _ => do
+        if xs.size <= ind.numParams then
+          return #[]
+        let fieldVars := xs[ind.numParams:].toArray
+        let mut unref : Array String := #[]
+        for i in [:fieldVars.size] do
+          let fv := fieldVars[i]!
+          let fdecl ← fv.fvarId!.getDecl
+          let ftype ← Meta.inferType fv
+          if ← Meta.isProp ftype then
+            let tag := ind.name.toString ++ "#" ++ toString i
+            if !usedProjTags.contains tag then
+              unref := unref.push (ind.name.toString ++ "." ++ fdecl.userName.toString)
+        return unref
+    | none => return #[]
+  | _ => return #[]
+
+private def findUnreferencedPropFieldsBatch (env : Environment) (inducts : Array InductiveVal) (usedProjTags : Array String) : IO (Array String) := do
+  let ctx : Core.Context := { fileName := "<kernel-audit>", fileMap := default }
+  let st : Core.State := { env := env }
+  let action : CoreM (Array String) := do
+    let mut out : Array String := #[]
+    for ind in inducts do
+      let unrefs ← (findUnreferencedPropFieldsMeta ind usedProjTags).run'
+      for u in unrefs do
+        if !out.contains u then
+          out := out.push u
+    return out
+  let (res, _) ← action.toIO ctx st
+  return res
 
 private def collectCaeConstsAux (env : Environment) (modName : Name) :
     Nat → Array Name → Array String → Expr → (Array Name × Array String)
@@ -565,6 +656,9 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
     let mut publicThmVals : Array (String × Expr) := #[]
     let mut unusedPremiseDecls : Array String := #[]
     let mut declUsedConsts : Array (String × Array String) := #[]
+    let mut declUsedArith : Array (String × Array String) := #[]
+    let mut usedProjTags : Array String := #[]
+    let mut unreferencedPropFields : Array String := #[]
     let mut allAxioms : Array String := #[]
     let mut theoremCount : Nat := 0
     let mut theoremNames : Array String := #[]
@@ -638,6 +732,10 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
             if !isModulePrivate modName cname then
               let used := dedupStrings (collectCaeConsts env modName d.type ++ collectCaeConsts env modName d.value)
               declUsedConsts := declUsedConsts.push (cnameStr, used)
+              let arith := dedupStrings (collectArithCarriers env modName d.type ++ collectArithCarriers env modName d.value)
+              if !arith.isEmpty then
+                declUsedArith := declUsedArith.push (cnameStr, arith)
+              usedProjTags := collectExprStructProjs env (collectExprStructProjs env usedProjTags d.type) d.value
         | .thmInfo t =>
           if !isCompilerAuxConst env cname t.value then
             if hasNonDefaultBinderInForallSpine cinfo.type then
@@ -660,9 +758,15 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
                 publicThmVals := publicThmVals.push (cnameStr, t.value)
               let used := dedupStrings (collectCaeConsts env modName t.type ++ collectCaeConsts env modName t.value)
               declUsedConsts := declUsedConsts.push (cnameStr, used)
+              let arith := dedupStrings (collectArithCarriers env modName t.type ++ collectArithCarriers env modName t.value)
+              if !arith.isEmpty then
+                declUsedArith := declUsedArith.push (cnameStr, arith)
+              if !isNonemptyWitness then
+                usedProjTags := collectExprStructProjs env (collectExprStructProjs env usedProjTags t.type) t.value
         | _ => pure ()
 
     deadStructFields ← findDeadStructFieldsBatch env userInducts
+    unreferencedPropFields ← findUnreferencedPropFieldsBatch env userInducts usedProjTags
     unusedPremiseDecls ← findUnusedPremisesBatch env publicThmVals
 
     let allowedAxiomsOk := allAxioms.all (fun a => a == "propext" || a == "Classical.choice" || a == "Quot.sound")
@@ -711,12 +815,14 @@ private def auditSingleModuleJson (modStr : String) (filePath : String) : IO (Bo
       ++ "\"init_decls\":" ++ jsonStrArray initDecls ++ ","
       ++ "\"implicit_binder_decls\":" ++ jsonStrArray implicitBinderDecls ++ ","
       ++ "\"dead_struct_fields\":" ++ jsonStrArray deadStructFields ++ ","
+      ++ "\"unreferenced_prop_fields\":" ++ jsonStrArray unreferencedPropFields ++ ","
       ++ "\"unused_premise_decls\":" ++ jsonStrArray unusedPremiseDecls ++ ","
       ++ "\"vacuous_decls\":" ++ jsonStrArray vacuousDecls ++ ","
       ++ "\"all_axioms\":" ++ jsonStrArray allAxioms ++ ","
       ++ "\"inductives\":" ++ jsonStrArray inductNames ++ ","
       ++ "\"nonempty_targets\":" ++ jsonStrArray nonemptyTargets ++ ","
-      ++ "\"decl_used_constants\":" ++ jsonStrMapOfArrays declUsedConsts
+      ++ "\"decl_used_constants\":" ++ jsonStrMapOfArrays declUsedConsts ++ ","
+      ++ "\"decl_used_arith_carriers\":" ++ jsonStrMapOfArrays declUsedArith
       ++ "}"
     return (ok, jsonOut)
 

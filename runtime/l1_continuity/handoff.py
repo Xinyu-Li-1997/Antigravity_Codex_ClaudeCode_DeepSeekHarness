@@ -43,13 +43,15 @@ NON_CONTINUABLE_REASONS = frozenset({
 })
 _TRAILING_COLON_RE = re.compile(r"[^\s：:][：:]\s*$")
 _DANGLING_QUESTION_LEAD_RE = re.compile(
-    r"(?:(?:请在下方|在下方)(?:选择|确认|勾选|点选)"
-    r"|下方(?:的)?(?:选项|选型卡|提问卡|卡片)"
-    r"|(?:立即|下面|接下来)补发[^\n。]{0,40}(?:选型卡|提问卡|卡片)"
+    r"(?:(?:请在下方|在下方)(?:选择|确认|勾选|点选)[^\n。]{0,60}[：:。.]\s*$"
+    r"|下方(?:的)?(?:选项|选型卡|提问卡|卡片)[^\n。]{0,60}[：:。.]\s*$"
+    r"|(?:立即|下面|接下来)补发[^\n。]{0,40}(?:选型卡|提问卡|卡片)[^\n。]{0,40}[：:。.]\s*$"
     r"|请确认(?:你倾向|您倾向|第\s*\d+\s*项|授权范围|顶层方案|是否采纳)[^。\n]{0,80}[。.]\s*$)"
 )
+# 仅豁免跨端选型卡链接（peer-card-*.html）与 --card 命令，普通文件引用链接不影响悬空选项检测。
+_CARD_LINK_RE = re.compile(r"file:///[^\s)]*peer-card[-\w]*\.html|--card\b", re.I)
 _DANGLING_PLAN_EXIT_RE = re.compile(
-    r"(?:(?:现|现在|下面|接下来|立即)(?:(?!不要|不能|不可|无需|不用|无法|禁止|勿|并未|未|已经|已)[^\n。；？！]){0,24}(?:通过|调用)\s*`?exit_plan_mode`?[^\n。；？！]{0,220}[。.]\s*$)"
+    r"(?:(?:现|现在|下面|接下来|立即)(?:(?!不要|不能|不可|无需|不用|无法|禁止|勿|并未|尚未|未调用|已经调用|已调用|已移交|已经通过|已通过)[^\n。；？！]){0,24}(?:通过|调用)\s*`?exit_plan_mode`?[^\n。；？！]{0,220}[。.]\s*$)"
 )
 
 
@@ -185,7 +187,7 @@ def check_stop_incomplete_reply(
             reminder = QUESTION_CARD_REMINDER
             if user_off >= 0:
                 turn_sig = f"uoff_{user_off}"
-        elif fence_balanced and _DANGLING_QUESTION_LEAD_RE.search(visible[-180:]):
+        elif fence_balanced and not _CARD_LINK_RE.search(visible[-260:]) and _DANGLING_QUESTION_LEAD_RE.search(visible[-180:]):
             kind = "dangling_question_lead"
             reminder = QUESTION_CARD_REMINDER
             if tp_path is not None and user_off >= 0:

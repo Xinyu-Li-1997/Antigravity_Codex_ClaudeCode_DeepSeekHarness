@@ -1,6 +1,6 @@
 # Antigravity 工程配置插件
 
-本插件由上游仓库的安装器生成。版本见 [plugin.json](plugin.json)。可在上游[安装与升级说明](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/README.md#一安装与升级)查阅环境要求和安装步骤。
+本插件由上游仓库的安装器生成。版本见 [plugin.json](plugin.json)。可在上游[环境准备与安装说明](https://github.com/Xinyu-Li-1997/Antigravity_Codex_ClaudeCode_DeepSeekHarness/blob/main/README.md#一环境准备与安装)查阅环境要求和安装步骤。
 
 ## 文件和用途
 

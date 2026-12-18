@@ -21,6 +21,16 @@ except ImportError:
     from _lib import core  # type: ignore[no-redef]
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_AGY_SYSTEM_WRAPPER_RE = re.compile(
+    r"The following is a\s*<SYSTEM_MESSAGE>\s*not actually sent by the user\.[^\n]*\n*"
+    r"(?:<SYSTEM_MESSAGE\b[^>]*>.*?(?:</SYSTEM_MESSAGE\s*>|\Z))?",
+    re.I | re.S,
+)
+_AGY_SYSTEM_PREFIX_RE = re.compile(
+    r"^The following is a\s+not actually sent by the user\.\s*"
+    r"It is provided by the system as important information to pay attention to\.?\s*$",
+    re.I | re.S,
+)
 _HOST_BLOCK_RE = re.compile(
     r"<(think|thinking|analysis|reasoning|ide_opened_file|ide_selection|ide_diagnostics|"
     r"local-command-(?:stdout|stderr|caveat)|system-reminder|task-notification|"
@@ -128,8 +138,9 @@ def clean_user_text(raw: Any) -> str:
     m = _USER_REQ_RE.search(text)
     if m:
         text = m.group(1)
+    text = _AGY_SYSTEM_WRAPPER_RE.sub("", text)
     text = _HOST_BLOCK_RE.sub("", text).strip()
-    if not text:
+    if not text or _AGY_SYSTEM_PREFIX_RE.fullmatch(text):
         return ""
     if text.startswith(("# AGENTS.md instructions", "<!-- user-guard:managed:start -->", "Side conversation boundary.")):
         return ""
@@ -406,6 +417,8 @@ _WORKSPACE_WRITE_TOOLS = frozenset({
     "edit_file",
     "replace_file_content",
     "multi_replace_file_content",
+    "apply_patch",
+    "patch",
     "write",
     "edit",
     "multiedit",
@@ -677,13 +690,20 @@ def inspect_turn_activity(
                     checklist_in_progress = False
                     checklist_completed_seq = -1
                     continue
-                if kind_u == "SYSTEM_MESSAGE" and "[plan review]" in str(row.get("content") or ""):
-                    try:
-                        step = int(row.get("step_index", line_end))
-                    except (TypeError, ValueError):
-                        step = line_end
-                    if step > latest_plan_review_step:
-                        latest_plan_review_step = step
+                if kind_u == "SYSTEM_MESSAGE":
+                    sys_content = str(row.get("content") or "")
+                    sys_low = sys_content.casefold()
+                    if "plan mode is off" in sys_low:
+                        plan_mode_requested = False
+                    elif "plan mode is on" in sys_low or "<plan_execute_protocol>" in sys_low:
+                        plan_mode_requested = True
+                    if "[plan review]" in sys_content:
+                        try:
+                            step = int(row.get("step_index", line_end))
+                        except (TypeError, ValueError):
+                            step = line_end
+                        if step > latest_plan_review_step:
+                            latest_plan_review_step = step
                     continue
                 perm_mode = str(row.get("permissionMode") or "").strip().casefold()
                 if perm_mode == "plan":
@@ -874,12 +894,25 @@ def _row_calls_ask_question(row: dict[str, Any]) -> bool:
     return any(tn == "ask_question" for tn, _args in _row_tool_calls(row))
 
 
+_GRILL_ME_META_RE = re.compile(
+    r"<ADDITIONAL_METADATA\b[^>]*>(?:(?!</ADDITIONAL_METADATA>)[\s\S])*?<GRILL_ME\b[^>]*>",
+    re.I,
+)
+_GRILL_ME_SLASH_RE = re.compile(r"(?:^|[\s>])/grill-me(?:\s|$|<)", re.I)
+_TEAMWORK_META_RE = re.compile(
+    r"<ADDITIONAL_METADATA\b[^>]*>(?:(?!</ADDITIONAL_METADATA>)[\s\S])*?<TEAMWORK\b[^>]*>",
+    re.I,
+)
+
+
 def inspect_agy_question_obligation(path: Path) -> tuple[bool, bool, int]:
     """扫描 Antigravity 转录尾部，返回 (turn_has_grill_me, turn_called_ask_question, latest_user_offset)。"""
     if not path or not path.is_file() or not core.is_safe_local_path(path):
         return False, False, -1
     turn_has_grill_me = False
+    turn_has_teamwork = False
     turn_called_ask_question = False
+    turn_called_teamwork = False
     latest_user_offset = -1
     try:
         size = path.stat().st_size
@@ -913,14 +946,25 @@ def inspect_agy_question_obligation(path: Path) -> tuple[bool, bool, int]:
                         raw_source = row.get("items") or row.get("content") or row.get("text")
                     raw_text = _all_raw_text(raw_source)
                     cleaned = clean_user_text(_blocks_to_text(raw_source))
-                    has_grill_tag = "<grill_me>" in raw_text.casefold()
+                    has_grill_tag = bool(_GRILL_ME_META_RE.search(raw_text) or _GRILL_ME_SLASH_RE.search(cleaned))
+                    has_tw_tag = bool(_TEAMWORK_META_RE.search(raw_text))
                     if cleaned or has_grill_tag:
                         latest_user_offset = line_start
                         turn_has_grill_me = has_grill_tag and not bool(_GRILL_ME_END_RE.search(cleaned))
+                        turn_has_teamwork = has_tw_tag
                         turn_called_ask_question = False
+                        turn_called_teamwork = False
                         continue
                 if _row_calls_ask_question(row):
                     turn_called_ask_question = True
+                if turn_has_teamwork and any(
+                    tn == "invoke_subagent" and isinstance(targs, dict)
+                    and str(targs.get("TypeName") or "").strip().casefold() == "teamwork"
+                    for tn, targs in _row_tool_calls(row)
+                ):
+                    turn_called_teamwork = True
     except OSError:
         return False, False, -1
+    if turn_has_teamwork and turn_called_teamwork:
+        return False, turn_called_ask_question, latest_user_offset
     return turn_has_grill_me, turn_called_ask_question, latest_user_offset

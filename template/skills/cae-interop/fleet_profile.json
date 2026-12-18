@@ -40,22 +40,22 @@
     "math": {
       "candidates": [
         "codex:math",
-        "codex:code",
         "agy:@math",
+        "codex:code",
         "dsh:math",
         "claude:math"
       ],
       "recommended_client": "codex",
       "recommended_model_family": "astra",
       "recommended_tier": "max",
-      "strengths": "用于离散格式推导、守恒与耗散分析、反例构造。",
+      "strengths": "用于离散格式推导、守恒与耗散分析、反例构造，严格数学审查优先采用 Codex 与 Antigravity（Carbon）。",
       "defects_and_mitigations": "先明确适用域、边界条件和前提，再分别核对推导及数值试验。"
     },
     "code": {
       "candidates": [
         "codex:code",
-        "codex:math",
         "agy:@code",
+        "codex:math",
         "claude:code",
         "dsh:code"
       ],
@@ -68,15 +68,26 @@
     "review": {
       "candidates": [
         "codex:review",
-        "dsh:review",
         "agy:@review",
+        "dsh:review",
         "claude:review"
       ],
       "recommended_client": "codex",
       "recommended_model_family": "astra",
       "recommended_tier": "high",
-      "strengths": "用于独立核对代码、论文和实验数据。",
+      "strengths": "用于独立核对代码、论文和实验数据；严格审查优先采用 Codex 与 Antigravity（Carbon）。",
       "defects_and_mitigations": "报告须区分已复现缺陷、静态风险和未核实事项。跨端摘要不能替代确定性核验与源码回查。"
+    },
+    "writing": {
+      "candidates": [
+        "agy:@writing",
+        "agy:@orchestrator"
+      ],
+      "recommended_client": "antigravity",
+      "recommended_model_family": "carbon",
+      "recommended_tier": "high",
+      "strengths": "用于学术论文、专著章节、正式技术手册、公理专栏与仓库首页文档撰写，锁定 Gemini 系列保证结构连贯与语体一致。",
+      "defects_and_mitigations": "遵循审写分离流程，成稿后回查源码、数据与 Lean 形式签名，不得交由轻量辅助模型代写正式文稿。"
     },
     "fast": {
       "candidates": [
@@ -88,8 +99,8 @@
       "recommended_client": "dsh",
       "recommended_model_family": "deepseek-flash",
       "recommended_tier": "low",
-      "strengths": "用于短任务、资料整理和初步核查。",
-      "defects_and_mitigations": "对数值结论和正式文稿另行核验。模型能力取决于服务端和账号实际可用性。"
+      "strengths": "用于批量初筛、资料整理与轻量辅助任务（与 Gemini Hydrogen 同级定位）。",
+      "defects_and_mitigations": "不承担严肃数学推导、核心架构评审或正式文稿撰写；任何产出均须经高阶模型或主会话复核。"
     }
   },
   "native_agent_profiles": {
@@ -306,6 +317,8 @@
         "deepseek": "deepseek-flash[1m]",
         "ds": "deepseek-flash[1m]",
         "flash": "deepseek-flash[1m]",
+        "deepseek-reasoner": "deepseek-reasoner",
+        "deepseek-chat": "deepseek-chat",
         "pro": "deepseek-v4-pro[1m]",
         "deepseek-v4-pro": "deepseek-v4-pro[1m]",
         "kimi": "k3.1-pro[1m]",
@@ -636,7 +649,7 @@
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "claude": {
-        "tested_cli_version": "2.1.348",
+        "tested_cli_version": "2.1.351",
         "command_reference": "https://code.claude.com/docs/en/commands",
         "documented_commands": {
           "cli": [
@@ -686,8 +699,8 @@
           "plugin": "deferred_phase2",
           "PostToolUse": "deferred_phase2"
         },
-        "latest_cli_version": "2.1.348",
-        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.348",
+        "latest_cli_version": "2.1.351",
+        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.351",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "dsh": {
@@ -924,10 +937,14 @@
       },
       "deepseek-v4-pro": {
         "agent": "dsh",
+        "compatible_agents": [
+          "dsh",
+          "claude"
+        ],
         "enabled": true,
         "quota_scheme": "api_balance",
         "served_version": "DeepSeek-V4-Pro-0813",
-        "offline_perf_note": "保留 Pro 型号，须明确指定或通过私有配置选择。",
+        "offline_perf_note": "保留 Pro 型号，须明确指定或通过私有配置选择（同时兼容 DSH 与 Claude Code 无 [1m] 槽位引用）。",
         "context_window": 1048576,
         "max_output_tokens": 393216,
         "supported_efforts": [
@@ -940,10 +957,52 @@
       "deepseek-flash[1m]": {
         "agent": "claude",
         "enabled": true,
+        "lightweight": true,
         "quota_scheme": "balance",
         "card": "DeepSeek",
         "served_version": "DeepSeek-V4.1-Flash-1214",
-        "offline_perf_note": "Claude Code 接入 DeepSeek 官方接口的现役主力型号（服务端对应 DeepSeek-V4.1-Flash-1214，1M 上下文、384K 即 393216 最大输出，支持视觉与工具延迟加载）。",
+        "offline_perf_note": "Claude Code 接入 DeepSeek 官方接口的轻量快速型号（与 Gemini Hydrogen 同级定位，适用于批量辅助与表面初筛，不承担正式写作或核心数学审查；服务端对应 DeepSeek-V4.1-Flash-1214，1M 上下文、384K 即 393216 最大输出）。",
+        "context_window": 1048576,
+        "auto_compact_window": 786432,
+        "max_output_tokens": 393216,
+        "supported_efforts": [
+          "off",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "deepseek-reasoner": {
+        "agent": "claude",
+        "compatible_agents": [
+          "claude",
+          "dsh"
+        ],
+        "enabled": true,
+        "quota_scheme": "balance",
+        "card": "DeepSeek",
+        "offline_perf_note": "DeepSeek 官方兼容推理别名，供显式点名或卡片槽位映射核查使用。",
+        "context_window": 1048576,
+        "auto_compact_window": 786432,
+        "max_output_tokens": 393216,
+        "supported_efforts": [
+          "off",
+          "low",
+          "high",
+          "max"
+        ]
+      },
+      "deepseek-chat": {
+        "agent": "claude",
+        "compatible_agents": [
+          "claude",
+          "dsh"
+        ],
+        "enabled": true,
+        "lightweight": true,
+        "quota_scheme": "balance",
+        "card": "DeepSeek",
+        "offline_perf_note": "DeepSeek 官方兼容对话轻量别名，供显式点名或卡片槽位映射核查使用。",
         "context_window": 1048576,
         "auto_compact_window": 786432,
         "max_output_tokens": 393216,
@@ -1012,7 +1071,12 @@
       },
       "deepseek-flash": {
         "agent": "dsh",
+        "compatible_agents": [
+          "dsh",
+          "claude"
+        ],
         "enabled": true,
+        "lightweight": true,
         "served_version": "DeepSeek-V4.1-Flash-1214",
         "context_window": 1048576,
         "max_output_tokens": 393216,
@@ -1030,7 +1094,7 @@
           "high",
           "max"
         ],
-        "offline_perf_note": "DeepSeek-V4.1-Flash-1214 的现役服务端别名（552B 总参 / 16B 激活 MoE，1M 上下文、384K 即 393216 最大输出，支持文本与图像输入），按本端实际配置使用。"
+        "offline_perf_note": "DeepSeek-V4.1-Flash-1214 的现役服务端别名（轻量快速辅助定位，与 Gemini Hydrogen 同级，支持 DSH 与 Claude Code 共享槽位；552B 总参 / 16B 激活 MoE，1M 上下文、384K 即 393216 最大输出）。"
       }
     }
   }

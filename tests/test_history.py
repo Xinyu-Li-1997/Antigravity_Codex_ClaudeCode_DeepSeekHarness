@@ -1410,6 +1410,21 @@ class TestHistoryModule(unittest.TestCase):
             self.assertNotIn("xoxb-123456789012", masked)
             self.assertNotIn("abc+def/ghi=123~xyz", masked)
 
+            # 2b. 链接在括号处截断后，残余查询串仍整段遮蔽；无敏感信息的普通链接与 Markdown 链接保持原样
+            masked_link = history_store.redact("see https://h.example/cb(1)?code=XYZ&state=abc end")
+            self.assertNotIn("code=XYZ", masked_link)
+            self.assertNotIn("state=abc", masked_link)
+            self.assertEqual(history_store.redact("[doc](https://example.org/a/b) ok"), "[doc](https://example.org/a/b) ok")
+            self.assertEqual(history_store.redact("x https://example.org/path ok"), "x https://example.org/path ok")
+            self.assertEqual(
+                history_store.redact("Did you read [the guide](https://example.org/guide)?"),
+                "Did you read [the guide](https://example.org/guide)?",
+            )
+
+            # 2c. WSL UNC 家目录在正斜杠与反斜杠两种写法下均遮蔽用户名
+            for unc in ("//wsl.localhost/Ubuntu/home/alice/proj", "\\\\wsl.localhost\\Ubuntu\\home\\alice\\proj", "\\\\wsl$\\Ubuntu\\home\\alice\\proj", "\\\\\\\\wsl.localhost\\\\Ubuntu\\\\home\\\\alice\\\\proj"):
+                self.assertNotIn("alice", history_store.redact(unc), unc)
+
             # 3. since 半开区间 [after, until) 精确时间戳边界校验
             state_dir = base / "state_bounds"
             proj_dir = base / "proj_bounds"
@@ -1436,6 +1451,31 @@ class TestHistoryModule(unittest.TestCase):
             wal_file.write_bytes(b"fake-wal")
             with self.assertRaises(sqlite3.DatabaseError):
                 history_store._open_readonly(state_dir / "index.sqlite3")
+
+    def test_v631_readonly_status_creates_zero_dirs_and_since_reports_cwd_unmatched(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-hist-v631-") as tmp:
+            base = Path(tmp).resolve()
+            missing_state = base / "never_created_state"
+            with mock.patch.dict(os.environ, {"UGUARD_HISTORY_STATE_DIR": str(missing_state)}, clear=False):
+                rc, res = self._run_cli(["status"])
+                self.assertEqual(rc, 0, res)
+                self.assertFalse(missing_state.exists(), "只读 status 不得创建缺失的状态目录")
+
+            # since --cwd 指向未登记目录时返回 reason=cwd_unmatched
+            state_dir = base / "state_cwd"
+            proj_dir = base / "known_proj"
+            proj_dir.mkdir()
+            other_dir = base / "unknown_proj"
+            other_dir.mkdir()
+            proj_id = "kn-" + history_store.digest("alias", "kn")
+            body = f"# codex 会话 k1\n\n项目 `{proj_id}`　设备 `box`　环境 `win`\n\n## 2026-12-14T00:00:00Z　用户\n\n测试内容。\n"
+            rows = [(f"项目/{proj_id}/box/win/codex/2026-12/k1.md", proj_id, "box", "codex", "2026-12-14T00:00:00Z", 0, "sk1", "box-win", body)]
+            self._seed_since_state(state_dir, {str(proj_dir): "kn"}, rows, with_meta=True)
+            with mock.patch.dict(os.environ, {"UGUARD_HISTORY_STATE_DIR": str(state_dir)}, clear=False):
+                rc2, res2 = self._run_cli(["since", "--after", "2026-12-14T00:00:00Z", "--cwd", str(other_dir)])
+                self.assertEqual(rc2, 0, res2)
+                self.assertEqual(res2.get("status"), "no_match")
+                self.assertEqual(res2.get("reason"), "cwd_unmatched")
 
 
 if __name__ == "__main__":

@@ -519,7 +519,7 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
     ]
     native_profiles = {
         cname: {
-            "main_model_family": str(pinfo.get("main_model_family") or ""),
+            "main_model_family": str(pinfo.get("main_model_family") or pinfo.get("main_model") or ""),
             "main_tier": str(pinfo.get("main_tier") or ""),
             "subagent_mechanisms": list(pinfo.get("subagent_mechanisms") or []),
             "native_modes": list(pinfo.get("native_modes") or []),

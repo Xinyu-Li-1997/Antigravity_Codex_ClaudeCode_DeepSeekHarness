@@ -60,6 +60,10 @@ RETIRED_AXIOM_FILES = (
     "references/layer1-math-computation.md",
     "references/layer2e-epistemology-reflexive.md",
     "references/layer2m-rational-mechanics.md",
+    "references/layer0-logic-and-grammar.md",
+    "references/layer1-math-and-computation.md",
+    "references/layer2e-observation-and-comparison.md",
+    "references/layer2h-optional-hypotheses.md",
 )
 # V6.1.3 分发清单。旧目录仍可含课题扩充文件，只删除清单内的文件并尝试移除空目录。
 _RETIRED_SKILL_FILES = (
@@ -553,7 +557,7 @@ def apply_plan(plan: DeployPlan, *, dry_run: bool = False, sandbox: bool = False
         for src, dst in plan.migrations:
             print(f"[Dry-Run MIGRATE] {src} -> {dst}")
     for note in plan.preserved_notes:
-        print(f"[*] {note}")
+        print(f"[*] {note}", file=sys.stderr)
     changed = sum(path in plan.writes for path in changes)
     return {
         "ok": True,

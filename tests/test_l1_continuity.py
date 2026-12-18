@@ -26,14 +26,14 @@ class TestL1Continuity(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="test-l1-words-") as tmp:
             tp = Path(tmp) / "transcript.jsonl"
             lines = [
-                json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>先核对有限体积通量守恒</USER_REQUEST><ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"}),
+                json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>先核对 Galerkin 有限元弱形式通量守恒</USER_REQUEST><ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"}),
                 json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第二轮指令：导出收敛阶表格"}}),
                 json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "第三轮：检查边界条件"}]}}),
             ]
             tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
             words = transcript.extract_user_words_from_jsonl(tp)
             self.assertEqual([w["content"] for w in words], [
-                "先核对有限体积通量守恒",
+                "先核对 Galerkin 有限元弱形式通量守恒",
                 "第二轮指令：导出收敛阶表格",
                 "第三轮：检查边界条件",
             ])
@@ -853,7 +853,7 @@ class TestL1Continuity(unittest.TestCase):
             tp = root / "decl.jsonl"
             tp.write_text(
                 "\n".join([
-                    json.dumps({"type": "USER_INPUT", "content": "核对有限体积法网格收敛阶并总结结果"}),
+                    json.dumps({"type": "USER_INPUT", "content": "核对 Galerkin 有限元网格收敛阶并总结结果"}),
                     json.dumps({"type": "PLANNER_RESPONSE", "response": "已完成网格收敛阶核对，二阶空间精度与理论预期一致。"}),
                 ]) + "\n",
                 encoding="utf-8",
@@ -1090,6 +1090,8 @@ class TestL1Continuity(unittest.TestCase):
                     "现在不要调用 exit_plan_mode。",
                     "现在不能调用 exit_plan_mode。",
                     "现在已调用 exit_plan_mode。",
+                    "现已通过 `exit_plan_mode` 提交计划。",
+                    "现在已经通过 exit_plan_mode 移交计划。",
                     "现在调用 exit_plan_mode。已取消。",
                 ):
                     self.assertIsNone(
@@ -1218,6 +1220,85 @@ class TestL1Continuity(unittest.TestCase):
             # 8. _claim_single_stop_nudge 写入 OSError 时返回 False（防无限循环）
             with mock.patch.object(handoff.core, "atomic_write_json", side_effect=OSError("disk full")):
                 self.assertFalse(handoff._claim_single_stop_nudge(state_dir, "antigravity", "s-err", "tag", "fp"))
+
+    def test_v631_peer_subagent_bypass_clean_system_msg_apply_patch_and_card_exemption(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-v631-") as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "state"
+
+            # 1. UGUARD_PEER_DEPTH=1 时 uguard_hook._in_peer_subagent 短路放行
+            with mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "1"}, clear=False):
+                self.assertTrue(uguard_hook._in_peer_subagent())
+                self.assertEqual(
+                    uguard_hook.dispatch("antigravity", "Stop", {"conversationId": "p1", "latestAssistantText": ""}, state_dir),
+                    {"decision": "allow"},
+                )
+                self.assertEqual(
+                    uguard_hook.dispatch("claude", "Stop", {"session_id": "p2", "last_assistant_message": ""}, state_dir),
+                    {},
+                )
+
+            # 2. clean_user_text 剥离尾部注入的 <SYSTEM_MESSAGE>
+            cleaned = transcript.clean_user_text("请核查收敛阶\n<SYSTEM_MESSAGE>hook injected</SYSTEM_MESSAGE>")
+            self.assertEqual(cleaned, "请核查收敛阶")
+
+            # 3. apply_patch 计入写工具调用
+            self.assertIn("apply_patch", transcript._WORKSPACE_WRITE_TOOLS)
+            tp_patch = root / "patch.jsonl"
+            tp_patch.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "应用补丁"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "apply_patch", "args": {"input": "*** Begin Patch"}}]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            act_patch = transcript.inspect_turn_activity(tp_patch, "conv-patch")
+            self.assertTrue(act_patch["turn_has_write_or_exit"])
+
+            # 4. <GRILL_ME> 与 <TEAMWORK> 并存且调用 teamwork 子代理时不强制触发未调用 ask_question 续接
+            tp_gt = root / "grill_team.jsonl"
+            tp_gt.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>/grill-me /teamwork 请梳理仓库问题</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME><TEAMWORK>on</TEAMWORK></ADDITIONAL_METADATA>",
+                    }),
+                    json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": "teamwork"}}]}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "已完成第一轮全面盘点并输出结论。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            has_gm, called_aq, _ = transcript.inspect_agy_question_obligation(tp_gt)
+            self.assertFalse(has_gm)
+            self.assertFalse(called_aq)
+
+            # 5. --card 返回的离线选型卡 file:/// 链接豁免末尾悬空续接
+            card_reply = "已生成离线跨端选型卡，请点击打开选型：\nfile:///C:/Users/demo/AppData/Local/Temp/peer-card.html"
+            self.assertIsNone(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "conv-card", "latestAssistantText": card_reply},
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+            )
+            card_lead = "已生成选型卡 file:///C:/Users/demo/AppData/Local/Temp/peer-card-20261218-a1b2c3.html ，请在下方选择组合。"
+            self.assertIsNone(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "conv-card-lead", "latestAssistantText": card_lead},
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+            )
+
+            # 6. 普通文件引用链接不得豁免句尾悬空选项引出检测
+            file_ref_lead = "修改详情见 [notes.md](file:///D:/repo/docs/notes.md)。请在下方选择处理方式。"
+            self.assertIsNotNone(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "conv-file-ref-lead", "latestAssistantText": file_ref_lead},
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+            )
 
 
 if __name__ == "__main__":

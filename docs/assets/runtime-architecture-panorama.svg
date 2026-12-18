@@ -53,7 +53,7 @@
 <rect width="1200" height="604" rx="12" fill="var(--bg)"/>
 
 <rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="52" class="title">单仓双域架构与四端分发拓扑（Python 3.14+ 标准库 · V6.3.1）</text>
+<text x="42" y="52" class="title">单仓双域架构与四端分发拓扑（Python 3.14+ 标准库 · V6.4.0）</text>
 <rect x="744" y="30" width="416" height="32" rx="8" fill="var(--blue-bg)"/>
 <text x="952" y="51" text-anchor="middle" class="kpi">24 Python 模块 · 4 受管技能 · 8 项总控规范</text>
 
@@ -116,7 +116,7 @@
 <text x="919" y="316" class="body">模块数: 4 ｜ 技能: cae-axioms</text>
 <text x="919" y="341" class="body">cae_axioms · lexicon_engine</text>
 <text x="919" y="366" class="body">sequent_engine · panorama</text>
-<text x="919" y="391" class="body">子命令: 12 项 ｜ Lean 4.36.0</text>
+<text x="919" y="391" class="body">子命令: 13 项 ｜ Lean 4.36.0</text>
 <text x="919" y="416" class="body">仅依赖 L0 和标准库</text>
 
 <line x1="160" y1="438" x2="160" y2="478" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>

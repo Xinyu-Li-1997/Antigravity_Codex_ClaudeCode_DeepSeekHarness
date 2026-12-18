@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True
+
 HOOKS_DIR = Path(__file__).resolve().parent
 if str(HOOKS_DIR) not in sys.path:
     sys.path.insert(0, str(HOOKS_DIR))
@@ -110,6 +112,8 @@ def _read_stdin_payload() -> dict[str, Any]:
 
 
 def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) -> dict[str, Any]:
+    if _in_peer_subagent():
+        return {"decision": "allow"} if (client == "antigravity" and event == "Stop") else {}
     if event == "SessionStart":
         return recovery.handle_session_start(payload, client=client, state_dir=state_dir)
     if event in ("UserPromptSubmit", "PreInvocation"):

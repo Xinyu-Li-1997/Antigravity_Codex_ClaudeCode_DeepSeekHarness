@@ -2,6 +2,7 @@ Antigravity_Codex_ClaudeCode_DeepSeekHarness
 Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 
 Xinyu Li (https://github.com/Xinyu-Li-1997) developed the original
-engineering rules and client integrations, the verification tools
-(cae-harness), the formal reasoning and proof checks (cae-axioms),
-and the scientific writing guidance (cae-writing) in this project.
+engineering rules and client integrations (user-guard), the cross-client
+and history tools (cae-interop, cae-history), the formal reasoning and
+proof checks (cae-axioms), and the scientific writing guidance
+(cae-writing) in this project.

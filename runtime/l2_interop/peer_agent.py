@@ -31,6 +31,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True
+
 _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
@@ -266,9 +268,14 @@ def _detect_stop_error(line: str, *, from_stderr: bool = False) -> str:
     kind = str(obj.get("type") or "").strip().lower()
     ev = str(obj.get("event") or "").strip().lower()
     sub = str(obj.get("subtype") or "").strip().lower()
-    # 工具返回与普通用户消息即使携带 is_error=true 也属于工具执行结果，绝非 API 配额/凭据停机错误
-    if kind in ("tool_result", "user") or obj.get("tool_use_id") is not None:
+    # 工具返回、中间工具事件与普通用户消息即使携带 is_error=true 也属于工具执行结果，绝非 API 配额/凭据停机错误
+    if kind in ("tool_result", "user", "item.started", "item.updated") or obj.get("tool_use_id") is not None:
         return ""
+    if kind == "item.completed" and isinstance(obj.get("item"), dict):
+        item_type = str(obj["item"].get("type") or "").lower()
+        if item_type != "error":
+            return ""
+        return _match_stop_error_text(json.dumps(obj["item"], ensure_ascii=False))
     err_val = obj.get("error")
     if err_val:
         err_txt = err_val if isinstance(err_val, str) else json.dumps(err_val, ensure_ascii=False)
@@ -293,10 +300,6 @@ def _detect_stop_error(line: str, *, from_stderr: bool = False) -> str:
         res_obj = obj["result"]
         if str(res_obj.get("status") or "").strip().upper() == "ERROR":
             return _match_stop_error_text(json.dumps(res_obj, ensure_ascii=False))
-    if kind == "item.completed" and isinstance(obj.get("item"), dict):
-        item = obj["item"]
-        if str(item.get("type") or "").lower() == "error":
-            return _match_stop_error_text(json.dumps(item, ensure_ascii=False))
     if kind == "event_msg" and isinstance(obj.get("payload"), dict):
         pay = obj["payload"]
         if str(pay.get("type") or "").lower() in ("error", "turn_aborted", "stream_error"):
@@ -444,6 +447,8 @@ def _receipt_dir(cwd: Path) -> Path:
     except OSError:
         pass
     fallback = cwd / "state" / "receipts"
+    if not core.is_safe_local_path(fallback):
+        raise ValueError(f"不安全的回执目录路径: {fallback}")
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 

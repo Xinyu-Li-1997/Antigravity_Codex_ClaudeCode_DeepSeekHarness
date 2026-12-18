@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import os
@@ -86,6 +87,24 @@ _PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"""|(?!(?:demo(?:[ ]+user)?|example|user|u)(?:/|["'`\s),;]|$)|<)[^\s"'`\\/:<>|,;()\[\]，。；：]+(?=$|[\s"'`),;]))"""
         ),
     ),
+    (
+        "wsl_mnt_windows_user_path",
+        re.compile(
+            r"""(?<![A-Za-z0-9_])/mnt/[A-Za-z]/Users/"""
+            r"""(?:(?!(?:demo(?:[ ]+user)?|example|user|u)/|<)[^\s"'`\\/:<>|,;()\[\]，。；：]+(?:[ ]+[^\s"'`\\/:<>|,;()\[\]，。；：]+){0,3}/"""
+            r"""|(?!(?:demo(?:[ ]+user)?|example|user|u)(?:/|["'`\s),;]|$)|<)[^\s"'`\\/:<>|,;()\[\]，。；：]+(?=$|[\s"'`),;]))""",
+            re.I,
+        ),
+    ),
+    (
+        "wsl_unc_home_path",
+        re.compile(
+            r"""(?:\\{2}|/{2})wsl(?:\.localhost|\$)(?:\\{1,2}|/+)[^\\/\s]+(?:\\{1,2}|/+)home(?:\\{1,2}|/+)"""
+            r"""(?:(?!(?:demo(?:[ ]+user)?|example|user|u)(?:\\{1,2}|/+)|<)[^\s"'`\\/:<>|,;()\[\]，。；：]+(?:[ ]+[^\s"'`\\/:<>|,;()\[\]，。；：]+){0,3}(?:\\{1,2}|/+)"""
+            r"""|(?!(?:demo(?:[ ]+user)?|example|user|u)(?:\\{1,2}|/+|["'`\s),;]|$)|<)[^\s"'`\\/:<>|,;()\[\]，。；：]+)""",
+            re.I,
+        ),
+    ),
     ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("real_sk_token", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b")),
     ("github_pat_token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b")),
@@ -93,6 +112,14 @@ _PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _IGNORE_DIRS = {".git", "__pycache__", ".timestamps", ".agents", "state", "tmp_handoff"}
 _TEXT_EXTS = {".py", ".md", ".tmpl", ".json", ".jsonl", ".tsv", ".lean", ".yml", ".yaml", ".ps1", ".sh", ".cff", ".toml", ".svg", ".html"}
+_EXTENSIONLESS_TEXT_FILES = frozenset({"NOTICE", "LICENSE"})
+_CLI_ENTRYPOINTS = (
+    "install.py",
+    "runtime/l1_continuity/uguard_hook.py",
+    "runtime/history/cae_history.py",
+    "runtime/l2_interop/peer_agent.py",
+    "runtime/axioms/cae_axioms.py",
+)
 _ALLOWED_SOURCE_EXTS = frozenset({".py", ".lean", ".ps1", ".sh"})
 _LEAN_VERSION_HEADER_RE = re.compile(r"^\s*Lean\s*\(\s*version\s+([0-9A-Za-z.+_-]+)(?:[,\s)]|$)")
 _ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
@@ -251,6 +278,13 @@ def _check_one_way_ast_layers(repo: Path) -> dict[str, Any]:
             continue
         _check_stdlib_only(pf, _imported_modules(pf, repo), allow_top_entries=True)
 
+    for rel_entry in _CLI_ENTRYPOINTS:
+        ep = repo / rel_entry
+        if ep.is_file():
+            ep_txt = ep.read_text(encoding="utf-8-sig", errors="replace")
+            if "sys.dont_write_bytecode = True" not in ep_txt:
+                issues.append(f"CLI 入口脚本缺少字节码禁写防护 (sys.dont_write_bytecode = True): {rel_entry}")
+
     caches = [p.relative_to(repo).as_posix() for p in repo.rglob("__pycache__") if ".git" not in p.parts]
     if caches:
         issues.append(f"仓库残留 __pycache__: {caches[:5]}")
@@ -354,10 +388,10 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         "skills/cae-axioms/lean/GeneratedLexicon.lean",
                         "skills/cae-axioms/lean/CaseWitnesses.lean",
                         "skills/cae-axioms/lean/KernelAudit.lean",
-                        "skills/cae-axioms/references/layer0-logic-and-grammar.md",
-                        "skills/cae-axioms/references/layer1-math-and-computation.md",
-                        "skills/cae-axioms/references/layer2h-optional-hypotheses.md",
-                        "skills/cae-axioms/references/layer2e-observation-and-comparison.md",
+                        "skills/cae-axioms/references/01-logic-grammar-and-identifiability.md",
+                        "skills/cae-axioms/references/02-pure-math-and-generalized-nlp.md",
+                        "skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md",
+                        "skills/cae-axioms/references/04-finite-machine-c0-reference-and-cost.md",
                     ])
                 else:
                     leaked_research = [
@@ -760,15 +794,15 @@ def _strip_lean_comments_lex(src: str) -> str:
     return "".join(out)
 
 
-def _check_l0_carrier_purity(repo: Path) -> list[str]:
-    """核查 L0 形式逻辑层零具体算术载体污染（先词法去注释再匹配导出声明，禁止 Int/Nat 与缺失导出）。"""
+def _check_logic_root_carrier_purity(repo: Path) -> list[str]:
+    """核查纯逻辑根扇区（logic_identifiability）零具体算术载体污染，且受控词表彻底不含旧层号/rank 字段。"""
     issues: list[str] = []
     concepts_file = repo / "template" / "skills" / "cae-axioms" / "lexicon" / "concepts.jsonl"
     gen_lean = repo / "template" / "skills" / "cae-axioms" / "lean" / "GeneratedLexicon.lean"
     if not concepts_file.is_file():
         return ["缺少词表文件 template/skills/cae-axioms/lexicon/concepts.jsonl"]
 
-    l0_cids: dict[str, str] = {}
+    root_cids: dict[str, str] = {}
     for idx, line in enumerate(concepts_file.read_text(encoding="utf-8-sig").splitlines(), start=1):
         if not line.strip():
             continue
@@ -780,22 +814,26 @@ def _check_l0_carrier_purity(repo: Path) -> list[str]:
         if not isinstance(row, dict):
             issues.append(f"concepts.jsonl 第 {idx} 行必须为 JSON 对象，实际为 {type(row).__name__}")
             continue
-        if row.get("layer") != "L0":
+        if "layer" in row or "rank" in row:
+            issues.append(f"concepts.jsonl 第 {idx} 行残留已废除的仓库层号或 rank 字段: {row.get('cid')}")
+        if row.get("facets") != ["logic_identifiability"]:
             continue
         cid = str(row.get("cid") or "")
         name = str(row.get("name_zh") or cid)
         binding = str(row.get("lean_binding") or "").strip()
-        l0_cids[cid] = name
+        root_cids[cid] = name
         if not binding:
-            issues.append(f"L0 概念缺少显式多态 lean_binding [{cid} {name}]")
+            issues.append(f"纯逻辑根概念缺少显式多态 lean_binding [{cid} {name}]")
         elif re.search(r"(?:^|_)(?:int|nat|bool)(?:_|$)", binding, re.I):
-            issues.append(f"L0 概念存在算术载体绑定污染 [{cid} {name}]: lean_binding={binding!r}")
+            issues.append(f"纯逻辑根概念存在算术载体绑定污染 [{cid} {name}]: lean_binding={binding!r}")
 
+    if not root_cids:
+        issues.append("concepts.jsonl 中未检出任何纯逻辑根扇区（logic_identifiability）概念")
     if not gen_lean.is_file():
         issues.append("缺少单源导出文件 template/skills/cae-axioms/lean/GeneratedLexicon.lean")
     else:
         clean_gen = _strip_lean_comments_lex(gen_lean.read_text(encoding="utf-8-sig"))
-        for cid, name in l0_cids.items():
+        for cid, name in root_cids.items():
             if not cid:
                 continue
             decl_re = re.compile(
@@ -804,11 +842,11 @@ def _check_l0_carrier_purity(repo: Path) -> list[str]:
             )
             matches = list(decl_re.finditer(clean_gen))
             if not matches:
-                issues.append(f"GeneratedLexicon.lean 缺少 L0 概念导出声明 [{cid} {name}]")
+                issues.append(f"GeneratedLexicon.lean 缺少纯逻辑根概念导出声明 [{cid} {name}]")
                 continue
             for match in matches:
                 if re.search(r"\b(?:Int|Nat|Bool)\b", match.group(0)):
-                    issues.append(f"GeneratedLexicon.lean 中 L0 概念含具体算术或布尔载体 [{cid} {name}]")
+                    issues.append(f"GeneratedLexicon.lean 中纯逻辑根概念含具体算术或布尔载体 [{cid} {name}]")
     return issues
 
 
@@ -884,7 +922,7 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
                 if not _has_cli_token(sproc.stdout, fl):
                     issues.append(f"{label} {subcmd} --help 缺少必需参数 {fl}")
 
-    issues.extend(_check_l0_carrier_purity(repo))
+    issues.extend(_check_logic_root_carrier_purity(repo))
 
     cases_file = repo / "template" / "skills" / "cae-axioms" / "cases" / "cases.jsonl"
     local_cases_file = repo / "template" / "skills" / "cae-axioms" / "cases" / "cases.local.jsonl"
@@ -1184,7 +1222,7 @@ def _check_terminology_and_retired_residue(repo: Path) -> dict[str, Any]:
         rel = f.relative_to(repo).as_posix()
         if any(part in _IGNORE_DIRS for part in f.relative_to(repo).parts):
             continue
-        if f.suffix.lower() not in _TEXT_EXTS:
+        if f.suffix.lower() not in _TEXT_EXTS and f.name not in _EXTENSIONLESS_TEXT_FILES:
             continue
         txt = f.read_text(encoding="utf-8-sig", errors="replace")
         if rel not in skip_buzz_files and not rel.startswith("tests/"):
@@ -1196,6 +1234,8 @@ def _check_terminology_and_retired_residue(repo: Path) -> dict[str, Any]:
             for tok in _RETIRED_TOKENS:
                 if tok.lower() in low_txt:
                     issues.append(f"退役残留 [{rel}]: 命中旧模块 '{tok}'")
+            if f.name == "NOTICE" and "cae-harness" in low_txt:
+                issues.append(f"退役残留 [{rel}]: 命中旧项目名 'cae-harness'")
     return {"ok": not issues, "issues": issues}
 
 
@@ -1412,6 +1452,22 @@ def _check_version_and_asset_manifest(repo: Path) -> dict[str, Any]:
     if stale:
         issues.append(f"asset-licenses.json 含已不存在的废项: {stale}")
 
+    excluded_map = al.get("excluded_from_project_license") or {}
+    if isinstance(excluded_map, dict):
+        for rel_path, meta in sorted(excluded_map.items()):
+            if not isinstance(meta, dict):
+                continue
+            expected_sha = str(meta.get("sha256") or "").strip().lower()
+            if not expected_sha:
+                continue
+            target = repo / rel_path
+            if target.is_file():
+                actual_sha = hashlib.sha256(target.read_bytes()).hexdigest().lower()
+                if actual_sha != expected_sha:
+                    issues.append(
+                        f"asset-licenses.json 摘要不一致 [{rel_path}]: 声明 {expected_sha[:12]} != 实测 {actual_sha[:12]}"
+                    )
+
     stray_locals = [
         p.relative_to(repo).as_posix()
         for p in (repo / "template").rglob("fleet_profile.local.json")
@@ -1437,7 +1493,7 @@ def _check_privacy_and_redaction(repo: Path) -> dict[str, Any]:
         rel = f.relative_to(repo).as_posix()
         if rel in skip_rel_paths or (f.name == "fleet_profile.local.json" and not rel.startswith("template/")):
             continue
-        if f.suffix.lower() not in _TEXT_EXTS:
+        if f.suffix.lower() not in _TEXT_EXTS and f.name not in _EXTENSIONLESS_TEXT_FILES:
             continue
         txt = f.read_text(encoding="utf-8-sig", errors="replace")
         for label, pat in _PRIVACY_PATTERNS:

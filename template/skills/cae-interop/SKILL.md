@@ -11,13 +11,13 @@ description: >
 
 ## 选择和预演
 
-用户尚未指定完整组合时，运行以下命令，向用户返回本机选型卡的 `file:///` 链接。选型卡留在本地，勿将模型和账号清单发往其他客户端。
+用户尚未指定完整组合时，运行以下命令，向用户返回本机选型卡的 `file:///` 链接（标准输出只有一行链接与各端就绪摘要，不足 200 字节）。选型卡留在本地，勿将模型和账号清单发往其他客户端。
 
 ```{{SHELL}}
 {{PEER_CMD}} --card
 ```
 
-如需核对客户端路径及版本，可用 `--discover` 查看简表，或用 `--discover --json` 读取各副本、版本、模型目录及认证就绪状态。探测通过只读方式读取 CC Switch 与本机配置。私人模型偏好存放在 `{{SKILLS_DIR}}/cae-interop/fleet_profile.local.json`，不要把原始配置提交到仓库。
+如需核对客户端路径及版本，可用 `--discover` 查看简表，或用 `--discover --json` 读取各副本、版本、模型目录及认证就绪状态。探测以临时副本只读打开 CC Switch 数据库，并有界只读解析 Claude Code 的 `settings.json`，同时返回兼容字段 `active_model` 与生效模型 `effective_model`，不修改任何客户端配置或数据库。私人模型偏好存放在 `{{SKILLS_DIR}}/cae-interop/fleet_profile.local.json`，不要把原始配置提交到仓库。
 
 以只读审查为例，先在课题根目录预演。使用选型卡时，将其返回的型号和挡位一同传入。
 
@@ -38,12 +38,19 @@ description: >
 | `work` | 后台可写 | 保留 | 用户已确认材料范围和写入范围 |
 | `interactive` | 前台交互 | 保留 | 用户接管操作，不能按后台完成回执验收 |
 
-后台调用设置 `UGUARD_PEER_DEPTH=1`，不允许嵌套跨端。DSH 的 `--dsh-auth auto` 读取现有认证方式，以临时配置指定本次会话与输出目录。遇 `quota_exhausted`、`insufficient_balance` 或 `missing_credential` 时立即停止，不重试。
+后台调用设置 `UGUARD_PEER_DEPTH=1`，不允许嵌套跨端。`--timeout <秒>` 超时后回收整个进程树。DSH 的 `--dsh-auth auto` 读取现有认证方式，以临时配置指定本次会话与输出目录。遇 `quota_exhausted`、`insufficient_balance` 或 `missing_credential` 时立即停止，不重试。
+
+## 模型配置表与角色顺序
+
+`fleet_profile.json` 通过 `compatible_agents` 让多个客户端共享同一模型条目（例如 Claude Code 与 DeepSeek Harness 共享 DeepSeek 模型定义），并将 `deepseek-flash` 与 `deepseek-flash[1m]` 标记为轻量级（`lightweight: true`）。按任务角色的推荐顺序如下：
+
+- 独立代码审查（`review`）、数学建模（`math`）与工程编码（`code`）：优先推荐 Codex 与 Antigravity 的主力推理模型，其余已就绪客户端按需补充。
+- 学术与技术文档写作（`writing`）：默认使用 Antigravity 的 Gemini 系列模型，以保持长文语体一致。
 
 ## 回执与错误处理
 
-`.agents/subagent_receipts/` 中同一编号的 `.stream.jsonl`、`.md` 和 `.json` 分别记录标准输出事件、可见答复和结构化回执。无法创建或写入 `.agents/subagent_receipts/` 时，回执改存 `state/receipts/`。这些文件保存在本机。标准错误用于诊断，不能代替可见答复。
+`.agents/subagent_receipts/` 中同一编号的 `.stream.jsonl`、`.md` 和 `.json` 分别记录标准输出事件、可见答复和结构化回执。无法创建 `.agents/subagent_receipts/` 目录或该路径不安全时，回执改存 `state/receipts/`；主、备目录均不可用时，调用以结构化错误与退出码 2 结束。这些文件保存在本机。标准错误用于诊断，不能代替可见答复。
 
-- 用 `exit_code` 判断本次调用是否成功，`process_exit_code` 另记子进程状态。即使进程正常退出，缺少正文、收到失败事件或无法确认临时会话清理时，也要按失败处理。超时返回 124，进程未能启动、事件流解析异常或进程执行失败分别记录 `launch_failed`、`stream_failed`、`process_failed`。
+- 用 `exit_code` 判断本次调用是否成功，`process_exit_code` 另记子进程状态。即使进程正常退出，缺少正文、收到失败事件或无法确认临时会话清理时，也要按失败处理。超时返回 124，进程未能启动、启动后事件流读写异常或进程执行失败分别记录 `launch_failed`、`stream_failed`、`process_failed`；无法解析的单行事件被跳过，不单独计为失败。
 - 查看 `error_code`、`cleanup_status` 和完整答复，必要时回查同次标准输出事件。结构化回执中的摘要字段只用于检索。不得把进度提示、内部推理或错误文本作为最终结论。Codex 启动时的配置类 `item.completed` 告警不计为失败，真实错误与中止事件按失败处理。
 - 采纳建议前，由主会话亲自打开原文件，核对行号、前提和验证结果。对无法复核的内容，说明资料缺口。

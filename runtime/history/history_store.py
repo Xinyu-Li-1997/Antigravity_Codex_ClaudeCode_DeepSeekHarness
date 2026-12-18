@@ -41,16 +41,52 @@ _SECRET = re.compile(
 )
 _LABEL = re.compile(r"[\w][\w .-]{0,59}")
 _UUID = re.compile(r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")
-_HOME = re.compile(r"(?i)(?:[a-z]:[\\/]+users[\\/]+|/(?:home|Users)/)[^\\/\s]+")
+_HOME = re.compile(
+    r"(?i)(?:[a-z]:[\\/]+users[\\/]+|/mnt/[a-z]/users/|/(?:home|Users)/|[\\/]{2,4}wsl(?:\.localhost|\$)[\\/]{1,2}[^\\/\s]+[\\/]{1,2}home[\\/]{1,2})[^\\/\s)]+"
+)
 _LOCATION = re.compile(
     r"(?i)(?<!\d)(?:10|127|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}\b"
     r"|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+"
 )
 _PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.S)
-_LINK = re.compile(r"(?i)\b[a-z]+://[^\s<>]+")
+# 链接主体遇括号、方括号或引号即止；紧随其后的成对圆括号段及其后续字符一并纳入，避免截断后的查询串逃脱遮蔽，
+# 同时不吞并 Markdown 链接末尾的单个右括号。
+_LINK = re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^\s<>()\[\]"'`]+(?:\([^\s()<>"'`]*\)[^\s<>()\[\]"'`]*)*""")
+_SENSITIVE_FRAGMENT_RE = re.compile(
+    r"(?i)#.*(?:token|secret|key|password|passwd|auth|code|state|session|credential|signature|sig|jwt)\s*="
+)
+_CASE_INSENSITIVE_POSIX_RE = re.compile(r"^(?:/mnt/[a-zA-Z](?:/|$)|//wsl(?:\.localhost|\$)/)", re.I)
 _METADATA = re.compile(r"(?i)<(?:system_message|environment_context|user_settings_change|additional_metadata)>")
 _EMAIL = re.compile(r"(?i)[\w.+-]{1,100}@[a-z0-9.-]+\.[a-z]{2,}\b")
 _FIELD = re.compile(r"(?i)key|token|secret|password|auth|credential|private|bearer|pass|hash|(?:session|thread|conversation)[_-]?id")
+
+
+def lexical_path_key(raw: str | Path) -> str:
+    """生成用于路径排除与项目标识比较的规范词法键（在 Windows 与 WSL 跨盘路径上大小写不敏感）。"""
+    text = os.path.normpath(str(raw)).replace("\\", "/")
+    if os.name == "nt" or _CASE_INSENSITIVE_POSIX_RE.match(text):
+        return text.casefold()
+    return text
+
+
+def path_is_relative_to(path: str | Path, base: str | Path) -> bool:
+    """词法判断 path 是否位于 base 目录之内，在 Windows 与 WSL /mnt/<drive> 挂载路径上大小写不敏感。"""
+    p_str = lexical_path_key(path)
+    b_str = lexical_path_key(base)
+    if p_str == b_str:
+        return True
+    p_norm = p_str.rstrip("/")
+    b_norm = b_str.rstrip("/")
+    if not b_norm:
+        return p_str.startswith("/")
+    return p_norm == b_norm or p_norm.startswith(b_norm + "/")
+
+
+def _redact_link(match: re.Match[str]) -> str:
+    url = match.group(0)
+    if "@" in url or "?" in url or _SENSITIVE_FRAGMENT_RE.search(url):
+        return _MASK
+    return url
 
 
 def redact(text: str, identifiers=()) -> str:
@@ -59,7 +95,7 @@ def redact(text: str, identifiers=()) -> str:
     if "PRIVATE KEY-----" in text or "\x00" in text:
         raise ValueError("unsafe_text")
     text.encode("utf8")
-    text = _LINK.sub(lambda m: _MASK if any(c in m[0] for c in "@?#") else m[0], text)
+    text = _LINK.sub(_redact_link, text)
     for pattern in (_SECRET, _HOME, _LOCATION, _EMAIL, _UUID):
         text = pattern.sub(_MASK, text)
     for value in identifiers:
@@ -484,7 +520,7 @@ def _permitted_origins(packet, exclude, blocked_dsh_home):
             or (packet.get("origins_format") != 2 and (exclude or blocked_dsh_home is not None))):
         return None
     origins = [Path(os.path.normpath(value)) for value in raw]
-    if any(p.is_relative_to(x) for p in origins for x in exclude):
+    if any(path_is_relative_to(p, x) for p in origins for x in exclude):
         return None
     dsh_files = set()
     if packet["item"]["client"] == "dsh":

@@ -2,6 +2,51 @@
 
 版本号以 `template/user-guard/plugin.json` 为准。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
 
+## [6.4.0] - 2026-12-18
+
+### 公理机器第一性原理重构：无仓库层号三维单向无环公理图与四态逻辑
+
+- **公理机器与配置仓库分层脱钩**：废除受控词表、案例包、专栏元数据与相继式演算核中耦合仓库运行架构的 `layer`（`L0/L1/L2H/L2E/L3`）与 `rank` 字段，将 `grammar_core.json` 升级为 `cae_grammar_core_v2`。公理图与本仓库运行域代码之间无导入依赖，由 AST 边界测试校验。
+- **纵轴单向深度 × 13 基本学科扇区 × 4 贯穿底线**：全图自动计算严格无环纵轴拓扑深度 $Z = \mathrm{topo\_depth} \in [0, 7]$（任意依赖边严格满足 $Z_{\mathrm{up}} < Z_{\mathrm{down}}$，前提永不回环为推论），水平展开 13 个可交叉调用的基本学科扇区（纯逻辑根 `logic_identifiability` 强制零 `Int/Nat/Bool`、代数算子与局部预层、微分流形与外微分及双线性度规张量、测度论与滤子鞅及随机微分 `measure_stochastic`、参数流形与广义非线性规划、泛函赋距空间、广义相对论动态时空度规、量子非对易投影测量、理性力学开放端口、混沌与正李雅普诺夫跨尺度、连续 DAE/PDE 演化约束残差系、冯·诺依曼有限计算机器算术、晚绑定求积载体与 $C^0$ 错开参考及全成本），并贯通 4 条底层脉络（`knowability`、`finite_machine`、`error_residual`、`cost_vs_cert`）。
+- **词类收纯与全词类防倒灌**：顶层词类收纯为正向构造四元组 `P`、`D`、`T`、`H`，移除第 5 类 `X` 禁用词与伪扇区 `isolated_dogma`，缺前提跳步的具体误用统一归位至案例库，由相继式前提赤字判定，不再依赖有限黑名单；清退语法核中的学科工况短语黑名单，`non_sequitur` 字段仅以本层及上游受控术语表述；移除不可连线的 $Z=0$ 孤点 `Core.Int`。`anti_backflow_rules` 扩展为全部 11 个上游纯逻辑、纯数学、连续物理与连续 DAE/PDE 扇区的全部词类均严禁依赖或混挂下游有限计算机器算术与晚绑定求积载体扇区；同时剥离若干上游概念误挂的下游扇区标签，并将泛函赋距扇区的网格族收敛结构去网格化为索引族一致逆稳定收敛界（`UniformFamilyConvergenceSpec`）。Lean 内核依赖对齐同时检查 `GeneratedLexicon` 声明实际使用的 Core 声明：纯逻辑根词条只能使用逻辑根扇区声明，上游 11 个扇区的词条不得使用离散载体扇区声明（`KERNEL_CORE_REF_FACET_VIOLATION`）。
+- **四态逻辑与爆炸原理**：任意节点组合严格区分四态：无矛盾单向多路径、认识论不完备断口（`epistemic_gaps`，3 处：广义相对论与量子力学统一边界、一般非线性 DAE/PDE 全局解唯一性与相对连续精确解误差、正李雅普诺夫混沌超视界点态轨线）、已证数学非蕴涵（`proven_non_entailments`，3 处：局部一阶驻点与全局最优、正权求积节点非负与连续内点全域非负、有限维边缘投影测度同像与非平稳扩散全路径概率律，均显式关联替代证书链）以及互斥爆炸（`mutex_hypotheses`，4 组：动态时空度规曲率响应与无源刚性平直时空背景、量子非对易投影反作用与零反作用只读观测、正李雅普诺夫无视界发散与全域一致收缩、零二次变差光滑路径与非退化布朗扩散）。词表核验、案例库核验、相继式演算核（`check-ir`，9 项自测）与文稿核对（`audit-doc`）均对互斥前提共现执行常驻阻断；断口与非蕴涵登记项按两端继承假设锥做传递互斥检查，杜绝把间接互斥对误登记为断口。
+- **跨扇区显式前提边与母公设去特例化**：补齐只读观测通道零回灌轨迹不变定理向无泄漏强基线全周期摊销达标定理、全称量词论域反变性向广义非线性规划全局下界证书定理与子集非负覆盖振荡余项界定理的单向前提边；新增几何层面的无源刚性平直时空背景假设（伽利略平行轴变换下沉为其下位力学推论）与跨学科运动奇异面通量跃度平衡假设；在测度论扇区新增有限维边缘投影测度同像不可分定理，承载有限边缘投影与全路径测度之间的已证非蕴涵边界。
+
+### Lean 4.36.0 内核扩展、普适机制提纯与反空洞审查
+
+- **三模块规模**：`CoreSignatures.lean` 193 条公开定理、60 个多态结构体；`GeneratedLexicon.lean` 90 条公开定理、18 个假设结构体；`CaseWitnesses.lean` 66 条构造性见证。总计 **349** 条公开定理与 **78** 个结构体全量通过 `KernelAudit.lean` 重放，125 条词表声明依赖全部对齐。
+- **普适机制提纯**：对照若干科研文稿中的推导，提纯 25 项与具体工程对象无关的普适机制并完成内核证明，包括乘积域截面冻结次优上界、等变算子唯一解对称保持、守恒总能量耗散与分项逆号恢复并存、加性基准平移差值不变与比值破缺、常数模态配对归零非蕴涵点态归零、单向必要条件反例必存与选支充要补齐、可测状态子域本构闭合保持、隐式多值约束单支选择次优上界、乘积包络下界松弛非对称裕度、守恒库存全视界安全保持与前段截断非蕴涵、代表体元尺度分离与半正定各向异性张量耗散保持、串联分层冻结可行域投影与下游有损匹配裕度保持、异尺度归一化加权序不变与未归一化加和序反转、大基数垫高相对误差稀释等定理，并为若干原无下游定理的 `H` 假设补齐下游 `T` 节点。
+- **反空洞审查修订**：经两轮独立只读审查，修正 7 项严重与 14 项一般问题，消除结论前置于结构体字段、未消费中间前提、跨类型脱钩与退化伪见证（例如改为构造性存在量词见证、在闭区间上证明局部极小点的截断次优见证、将耦合预测量与参数显式绑定）；相关 9 条概念的内容寻址摘要 `cid` 随之重算。
+
+### 带类型相继式演算核与核验工具加固
+
+- **多步推导图编译（`sequent_engine.py`）**：`check-ir` 对未满足的有限模型定义域前置条件显式返回 `FINITE_DOMAIN_PRECONDITION_VIOLATED`；新增 `binder_order` 与经白名单校验的 `lean_adapter` 结构体构造适配器（支持 `builtin_lean_theorem` 与 `lean_file`）；`_compile_dag_to_lean` 将覆盖 `open_premise`、`object_proof` 及全部 23 项标准逻辑与等式规则的多步有向无环推导图编译为组合 Lean 4.36.0 模块，经内核重放后可获得 `KERNEL_VERIFIED`。
+- **Lean 宇宙多态与内核审计**：`CoreSignatures.lean` 使用独立宇宙变量 `universe u v w r s`，`GeneratedLexicon.lean` 按多宇宙参数（`universe u0..u5`）导出；`KernelAudit.lean` 新增公开声明算术载体统计（`decl_used_arith_carriers`）与未引用命题字段检测（`unreferenced_prop_fields`），`lexicon_engine.py` 据此校验纯逻辑根声明零算术载体（`LOGIC_ROOT_KERNEL_ARITH_POLLUTION`），覆盖 `CaseWitnesses` 与外部 `--target` 模块。
+- **文稿与档案核验**：`audit-doc` 增加零宽字符索引映射、代码块与公式掩蔽、数学极值专名与否定推演句式豁免，以及 `ORPHAN_LEXLOCK_BINDING`；`audit-anchors` 增加路径安全校验与 `ANCHOR_SEC2_MIXES_RETIRED_BATCH`；`verify-column` 支持转义竖线与行内公式的表格拆列，新增 `COLUMN_MALFORMED_CASE_ID` 与 `COLUMN_ORPHAN_FRONTMATTER_CASE_ID`；`export-panorama --include-local` 拒绝写入上游仓库内的任何路径。
+
+### 案例库、参考手册、专栏与离线三维展示系统
+
+- **平铺十分册机制案例库**：`cases/packs/01..10_*.jsonl` 单源编译为 `cases/cases.jsonl`，共 **135** 条 `KERNEL_VERIFIED` 基线案例（统一编号 `CAE-AX-0001..0135`；正例 41、反例 38、谬误 38、佯谬 14、载体勘误 4，佯谬覆盖全部 13 条消解轴），全部为与具体工程对象无关的普适机制表述。
+- **参考手册与专栏**：4 份去层号参考手册 `references/01..04-*.md`（旧 4 份 `layer*.md` 列入 `deploy.py` 退役清理清单），新增 `verify-references` 对手册中 112 个反引号 Lean 声明执行确定性静态核验；10 篇全脱敏专栏 `docs/axiom-column/00..09-*.md`（新增专题八与专题九）经 `verify-column` 逐项核对 135 条案例。
+- **检索增强**：`slice` 支持中英文受控分词与尾缀（定理、假设、条件、准则、律）剥离容错评分，命中案例时将其 `concept_cids` 及上游闭包回填至子图；精确案例编号查询仅返回对应案例。
+- **离线三维展示系统（`cae_axiom_panorama_3d_v3`）**：`runtime/axioms/panorama.py` 导出零外链原生 HTML5 `<canvas>` 交互视图 `docs/assets/axiom-machine-panorama.html` 与矢量图 `docs/assets/axiom-machine-panorama.svg`。首屏默认全收起为 13 个扇区宏簇，“回到初始视角”与“重置布局”分设；纵轴如实标注原始根概念与推导步深；逻辑前提边为主干实线并主导锥体折叠，参数类型承载边默认隐藏；展开态对选中、路径、悬停与近景节点显示标签（超长截断）；搜索覆盖真实 Lean 定理名与案例标题；组合分析命中断口或已证非蕴涵时置顶显示裁定；提供 10 组一键演示预设（含全部 4 组互斥预设）。
+- **使用说明与定位链接**：全貌网页首次打开时自动显示使用说明卡片（说明视图内容、读图要点与操作示例，可勾选“不再自动显示”；经定位链接打开时不弹出，直接定位），顶栏常驻“使用说明”按钮；支持 `#q=<检索词>` 与 `#pair=<起点 CID>,<终点 CID>` 定位链接：`#q=` 唯一命中时自动展开并选中节点，多处命中时列出候选；`#pair=` 设定起止节点并给出四态裁定。演示预设、替代终点与定位链接共用同一聚焦实现。新增 `docs/axiom-machine-guide.md`，按“智能体发起核查、网页人工核对”的方式说明提问示例、读图、典型核对任务、操作速查与命令对照；`cae-axioms/SKILL.md` 规定智能体在结论涉及具体概念、案例或四态裁定时导出课题内视图并附定位链接。
+
+### 运行域稳定化与工具链基线更新
+
+- **L1 连续性钩子**：`uguard_hook.py` 检测到 `UGUARD_PEER_DEPTH` 时直接放行跨端后台子进程；`transcript.py` 剥离用户文本尾部注入的 `<SYSTEM_MESSAGE>` 块，将 `apply_patch` 计入工具调用步数，且仅在 `<ADDITIONAL_METADATA>` 块内识别 `<GRILL_ME>` 与 `<TEAMWORK>` 宿主标记；`handoff.py` 的悬空选项引出判据限定于句末，豁免选型卡链接（`peer-card-*.html` 或 `--card`），并在两类宿主标记并存的规划交付轮次避免重复续接。
+- **私人历史库（`cae-history`）**：只读 `status` 在云盘目录缺失或离线时不创建目录；`since` 显式区分 `cwd_unmatched` 并阻止推进 `last_reorganized_at`；路径排除与项目标识比较在 Windows 与 WSL `/mnt/<盘符>` 路径上大小写不敏感；链接脱敏对含查询串、凭据或敏感片段的链接整段遮蔽（含括号截断后的残余查询串），并覆盖正反斜杠两种 WSL UNC 家目录写法。
+- **L2 跨端协作**：`catalog.py` 在保留 `active_model` 的同时输出生效模型 `effective_model`，默认路径同样校验推理挡位；`peer_agent.py` 主、备回执目录均不可用时输出结构化错误并以退出码 2 结束；`cae-interop/SKILL.md` 保留完整回执判读规则。`fleet_profile.json` 启用 `compatible_agents`，使 Claude Code 与 DeepSeek Harness 共享 DeepSeek 模型定义，将 `deepseek-flash` 与 `deepseek-flash[1m]` 标记为轻量级，调整 `review`、`math`、`code` 角色的推荐顺序并新增 `writing` 角色（经用户批准）。
+- **L3 装配与核验**：`charter_check.py` 将 `NOTICE` 与 `LICENSE` 纳入隐私扫描，核对 `asset-licenses.json` 的 SHA-256，并识别 WSL 家目录路径；`render.py` 补全 `\b` 与 `\f` 的 TOML 字符串转义；`deploy.py` 将保留提示改写至标准错误；`evolve.py` 版本号比较补零，指南缺失时显式报出；`install.ps1` 保护 `PSNativeCommandUseErrorActionPreference` 与参数原样传递，仅对输出 JSON 的子命令截获标准输出，安装与预演直接显示进度。
+- 将 `template/skills/cae-interop/fleet_profile.json` 中 Claude Code 实测命令行基线同步至 `2.1.351`；在根目录 `AGENTS.md` 中沉淀公理机器“大逻辑层 → 次逻辑层 → 表达与双域全景单源重导出”自顶向下维护规程，并将封版前四阶审校规程更新为去层号命名。
+- 全部非 `.ps1` 受管文本文件统一为 LF 换行；持续集成单任务限时由 15 分钟放宽至 30 分钟，以容纳 349 条定理的 Lean 内核重放与 8 套单元测试。
+
+### 迁移说明
+
+- 本机 `cases.local.jsonl` 须移除 `layer` 与 `rank` 字段，并改用新的平铺编号与现行概念 `cid`；升级后运行 `cae_axioms.py verify-cases` 定位失效的概念引用。
+- 课题文稿或推导图如引用旧 `X` 类禁用词条、旧网格族收敛结构名或已改名的奇异面跳跃母假设，须按新词表改写后重新运行 `audit-doc` 与 `check-ir`。
+- 私人历史库在 Windows 侧“待确认项目”的归档标识改用新的路径键算法，升级后同一来源会生成新的 `case-` 标识，云盘中可能留下按旧标识归档的重复目录；核对内容一致后可手动删除旧目录，或保留待下一版迁移工具处理。
+
 ## [6.3.1] - 2026-12-17
 
 ### 安装、迁移与环境核对

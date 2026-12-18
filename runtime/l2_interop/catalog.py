@@ -227,7 +227,14 @@ def _extract_claude_tuning(cfg_obj: dict[str, Any]) -> dict[str, Any]:
         val = mapping.get(key)
         return str(val).strip() if isinstance(val, (str, int, float)) and not isinstance(val, bool) else ""
 
-    model = _s(cfg_obj, "model") or _s(cfg_obj, "primaryModel") or _s(env, "ANTHROPIC_MODEL")
+    model = (
+        _s(cfg_obj, "model")
+        or _s(cfg_obj, "primaryModel")
+        or _s(env, "ANTHROPIC_MODEL")
+        or _s(env, "ANTHROPIC_DEFAULT_SONNET_MODEL")
+        or _s(env, "ANTHROPIC_DEFAULT_OPUS_MODEL")
+        or _s(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL")
+    )
     return {
         "base_url": _s(env, "ANTHROPIC_BASE_URL"),
         "model": model,
@@ -244,13 +251,12 @@ def _extract_claude_tuning(cfg_obj: dict[str, Any]) -> dict[str, Any]:
             "opus": _s(env, "ANTHROPIC_DEFAULT_OPUS_MODEL"),
             "sonnet": _s(env, "ANTHROPIC_DEFAULT_SONNET_MODEL"),
             "haiku": _s(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-            "fable": _s(env, "ANTHROPIC_DEFAULT_FABLE_MODEL"),
+            "small_fast": _s(env, "ANTHROPIC_SMALL_FAST_MODEL"),
         },
         "alias_capabilities": {
             "opus": _s(env, "ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES"),
             "sonnet": _s(env, "ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES"),
             "haiku": _s(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES"),
-            "fable": _s(env, "ANTHROPIC_DEFAULT_FABLE_MODEL_SUPPORTED_CAPABILITIES"),
         },
     }
 
@@ -309,6 +315,7 @@ def read_ccswitch_readonly(
         "settings_model": "",
         "active_card": "",
         "active_model": "",
+        "effective_model": "",
         "active_codex_card": "",
         "active_codex_card_model": "",
         "claude_settings_tuning": {},
@@ -336,6 +343,7 @@ def read_ccswitch_readonly(
 
     if not db.is_file() or not core.is_safe_local_path(db):
         info["active_model"] = info["settings_model"]
+        info["effective_model"] = info["settings_model"]
         return info
 
     info["db_present"] = True
@@ -410,7 +418,6 @@ def read_ccswitch_readonly(
                                         info["active_card_tuning"] = card_tuning
                                     if card_model:
                                         active_card_model = card_model
-                                        info["active_model"] = card_model
 
                 if "prompts" in tables:
                     pcols = {r[1] for r in conn.execute("PRAGMA table_info(prompts)")}
@@ -440,8 +447,11 @@ def read_ccswitch_readonly(
     except (OSError, sqlite3.Error, ValueError):
         pass
 
-    if not info["active_model"]:
-        info["active_model"] = info["settings_model"]
+    info["active_model"] = active_card_model or info["settings_model"]
+    if "claude" in info["proxy_takeover"]:
+        info["effective_model"] = active_card_model or info["settings_model"]
+    else:
+        info["effective_model"] = info["settings_model"] or active_card_model
 
     if info["enabled_prompts"]:
         info["warnings"].append({
@@ -625,6 +635,16 @@ def default_profile_path() -> Path:
     return candidates[0]
 
 
+def model_supports_client(meta: Any, canon: str) -> bool:
+    """判断模型配置条目是否适用于指定规范客户端（支持单端 agent 与多端 compatible_agents）。"""
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("agent") == canon:
+        return True
+    compat = meta.get("compatible_agents")
+    return isinstance(compat, list) and canon in compat
+
+
 def _load_models_for_client(canon: str, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
     home = Path.home()
     models: dict[str, dict[str, Any]] = {}
@@ -648,7 +668,7 @@ def _load_models_for_client(canon: str, profile: dict[str, Any]) -> tuple[list[d
 
     matrix = profile.get("subscription_matrix", {}).get("models", {})
     for slug, meta in matrix.items():
-        if isinstance(meta, dict) and meta.get("agent") == canon and meta.get("enabled", True):
+        if model_supports_client(meta, canon) and meta.get("enabled", True):
             register(slug, "profile", levels=list(meta.get("supported_efforts") or []))
 
     rules = profile.get("client_catalog_rules", {}).get(canon, {})
@@ -700,11 +720,22 @@ def _load_models_for_client(canon: str, profile: dict[str, Any]) -> tuple[list[d
 
     elif canon == "claude":
         cc = read_ccswitch_readonly()
-        if cc["active_model"]:
-            register(cc["active_model"], "provider_card" if cc["active_card"] else "client_config", active=True)
+        eff_model = cc.get("effective_model") or cc["active_model"]
+        if eff_model:
+            active_src = "provider_card" if ("claude" in cc["proxy_takeover"] and cc["active_card"]) else "client_config"
+            register(eff_model, active_src, active=True)
+        tuning = cc.get("claude_settings_tuning") or {}
+        if tuning.get("subagent_model"):
+            register(str(tuning["subagent_model"]), "client_config")
+        for slot_model in (tuning.get("alias_models") or {}).values():
+            if slot_model:
+                register(str(slot_model), "client_config")
         for card in cc["cards"]:
             if card.get("model"):
-                register(card["model"], "provider_card", active=bool(card.get("active")))
+                card_active = bool(card.get("active")) and (
+                    "claude" in cc["proxy_takeover"] or not cc["settings_model"]
+                )
+                register(card["model"], "provider_card", active=card_active)
 
     elif canon == "dsh":
         dsh_home = Path(os.environ.get("DSH_HOME") or (home / ".dsh"))
@@ -793,6 +824,8 @@ def resolve_model_and_effort(
         chosen = active or (models[0] if models else None)
         if not chosen:
             return "", effort, "client_default"
+        if effort and chosen["efforts"] and effort not in chosen["efforts"]:
+            raise ValueError(f"模型 {chosen['slug']} 未声明支持挡位 {effort}")
         eff = effort or (next((e for e in AUTO_EFFORTS if e in chosen["efforts"]), "") if chosen["efforts"] else "")
         return chosen["slug"], eff, chosen["source"]
 
