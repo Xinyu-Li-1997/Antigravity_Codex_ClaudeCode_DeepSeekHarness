@@ -1,23 +1,29 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""按用户环境登记与平滑迁移私人历史补扫定时任务（Windows 计划任务 / Linux systemd-user）。"""
+"""按用户环境登记与平滑迁移私人历史补扫定时任务（Windows 计划任务与 Linux systemd-user）。"""
 
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import json
 import os
 import re
-import secrets
+import shutil
+import stat
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 try:
     from runtime.l0_core import core
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     import core  # type: ignore[no-redef]
 
 
@@ -69,9 +75,18 @@ def _interpreters_equivalent(task_bin: str, cur_bin: str, *, windows: bool) -> b
     if not task_bin or not cur_bin:
         return False
     try:
-        p_task = Path(task_bin)
-        p_cur = Path(cur_bin)
-        if not (p_task.is_file() and p_cur.is_file()):
+        p_task = core.strip_win_extended_drive(Path(task_bin))
+        if not p_task.is_absolute():
+            return False
+        p_cur = core.strip_win_extended_drive(Path(cur_bin))
+        if not p_cur.is_absolute():
+            found_cur = shutil.which(cur_bin)
+            if not found_cur:
+                return False
+            p_cur = core.strip_win_extended_drive(Path(found_cur))
+            if not p_cur.is_absolute():
+                return False
+        if not (core.win_fs_path(p_task).is_file() and core.win_fs_path(p_cur).is_file()):
             return False
         r_task = p_task.resolve()
         r_cur = p_cur.resolve()
@@ -195,6 +210,17 @@ def _split_systemd_exec(exec_line: str) -> list[str] | None:
     return tokens
 
 
+def _opencode_config_root(home: Path) -> Path:
+    override = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.name != "nt":
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg:
+            return Path(xdg).expanduser() / "opencode"
+    return home / ".config" / "opencode"
+
+
 def _managed_history_script_paths() -> set[Path]:
     home = Path.home()
     roots = (
@@ -202,6 +228,7 @@ def _managed_history_script_paths() -> set[Path]:
         Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser(),
         Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser(),
         Path(os.environ.get("DSH_HOME") or (home / ".dsh")).expanduser(),
+        _opencode_config_root(home),
     )
     paths: set[Path] = set()
     for root in roots:
@@ -214,24 +241,65 @@ def _managed_history_script_paths() -> set[Path]:
     return paths
 
 
+_HISTORY_SCRIPT_BUNDLE = (
+    "cae_history.py",
+    "history_core.py",
+    "history_store.py",
+    "history_schedule.py",
+    "transcript_events.py",
+    "core.py",
+)
+
+
+def _resolve_history_bundle_file(script_dir: Path, mod_name: str) -> Path | None:
+    direct = core.strip_win_extended_drive(script_dir / mod_name).expanduser().absolute()
+    if core.is_safe_local_path(direct) and core.win_fs_path(direct).is_file():
+        return direct
+    if mod_name == "core.py":
+        repo_l0 = core.strip_win_extended_drive(script_dir.parent / "l0_core" / "core.py").expanduser().absolute()
+        if core.is_safe_local_path(repo_l0) and core.win_fs_path(repo_l0).is_file():
+            return repo_l0
+    return None
+
+
+def _file_sha256(path: Path) -> bytes:
+    return hashlib.sha256(core.read_bounded_bytes(path)).digest()
+
+
 def _scripts_equivalent(raw_script: str, cur_script: Path) -> bool:
-    """纯只读判定任务脚本为安全普通文件、属于同源或四端受管目录且与当前脚本字节一致。"""
+    """纯只读判定任务脚本及其平铺运行期模块均属于同源或五端受管目录且字节内容一致。"""
     if not raw_script:
         return False
-    cand = Path(raw_script)
+    cand = core.strip_win_extended_drive(Path(raw_script))
     if not cand.is_absolute() or cand.name != "cae_history.py":
         return False
-    if not (core.is_safe_local_path(cand) and cand.is_file()):
+    cur_clean = core.strip_win_extended_drive(cur_script).expanduser().absolute()
+    if not (core.is_safe_local_path(cand) and core.win_fs_path(cand).is_file()):
+        return False
+    if not (core.is_safe_local_path(cur_clean) and core.win_fs_path(cur_clean).is_file()):
         return False
     try:
         cand_res = cand.resolve()
         cur_res = Path(cur_script).resolve()
-        if cand_res.name != "cae_history.py":
+        if cand_res.name != "cae_history.py" or cur_res.name != "cae_history.py":
             return False
-        if cand_res != cur_res and cand_res not in _managed_history_script_paths():
+        if cand_res == cur_res:
+            return True
+        if cand_res not in _managed_history_script_paths():
             return False
-        return cand_res.read_bytes() == cur_res.read_bytes()
-    except OSError:
+        if _file_sha256(cand_res) != _file_sha256(cur_res):
+            return False
+        cur_siblings = {m: _resolve_history_bundle_file(cur_res.parent, m) for m in _HISTORY_SCRIPT_BUNDLE[1:]}
+        cand_siblings = {m: _resolve_history_bundle_file(cand_res.parent, m) for m in _HISTORY_SCRIPT_BUNDLE[1:]}
+        for mod_name in _HISTORY_SCRIPT_BUNDLE[1:]:
+            p_cur = cur_siblings[mod_name]
+            p_cand = cand_siblings[mod_name]
+            if p_cur is None or p_cand is None:
+                return False
+            if _file_sha256(p_cand) != _file_sha256(p_cur):
+                return False
+        return True
+    except (OSError, ValueError):
         return False
 
 
@@ -409,7 +477,7 @@ def _windows(
                 "needs_upgrade": needs_command_upgrade,
             }
         if enabled and not needs_command_upgrade and requested in (None, current):
-            return {**result, **current, "state": "registered"}
+            return {**result, **current, "state": "registered", "needs_upgrade": False}
         requested = requested or current
 
     desired = requested or _timing(300)
@@ -458,15 +526,44 @@ def _timer_timing(data: bytes) -> dict[str, int | str | None]:
     return timing
 
 
+_MAX_UNIT_BYTES = 64 * 1024
+
+
 def _unit_bytes(path: Path) -> bytes | None:
     if os.path.lexists(path.with_name(path.name + ".d")):
         raise ValueError("计划任务另有覆盖设置")
     if not os.path.lexists(path):
         return None
     info = path.lstat()
-    if path.is_symlink() or not path.is_file() or info.st_nlink != 1 or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or (hasattr(os, "getuid") and info.st_uid != os.getuid())
+    ):
         raise ValueError("现有计划任务归属不符")
-    return path.read_bytes()
+    if info.st_size > _MAX_UNIT_BYTES:
+        raise ValueError("计划任务文件体积超限")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", -1):
+            raise ValueError("现有计划任务归属不符") from exc
+        raise
+    with os.fdopen(fd, "rb") as fp:
+        opened = os.fstat(fp.fileno())
+        if (
+            not os.path.samestat(info, opened)
+            or not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or (hasattr(os, "getuid") and opened.st_uid != os.getuid())
+        ):
+            raise ValueError("现有计划任务归属不符")
+        data = fp.read(_MAX_UNIT_BYTES + 1)
+    if len(data) > _MAX_UNIT_BYTES:
+        raise ValueError("计划任务文件体积超限")
+    return data
 
 
 def _is_managed_service_bytes(data: bytes) -> bool:
@@ -517,8 +614,12 @@ def _systemd(operation: str, script: Path, dry_run: bool, requested: dict[str, i
         return {**result, **_EMPTY, "state": "removed"}
 
     if operation == "install":
-        base.mkdir(parents=True, exist_ok=True)
         data = _timer(desired)
+        if existing is not None and not needs_upgrade and old_timer == data:
+            cur_status = _systemd("status", script, False)
+            if cur_status["state"] == "active":
+                return cur_status
+        base.mkdir(parents=True, exist_ok=True)
         if existing != content:
             core.atomic_write_bytes(service, content, reject_hardlink=True)
         if old_timer != data:

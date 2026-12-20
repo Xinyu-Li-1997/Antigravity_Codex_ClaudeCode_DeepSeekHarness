@@ -1,54 +1,56 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""带类型相继式推导图拼装、前提赤字清算、声明式有限模型求值与净室保真包导出模块（纯 Python 3.14 标准库）。"""
+"""带类型相继式标准规则检核、反驳探针求值、前提赤字汇总与保真包导出引擎（纯 Python 3.14 标准库）。"""
 
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
-import math
-import re
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
+sys.dont_write_bytecode = True
+
 try:
     from runtime.l0_core import core
-    from runtime.axioms import lexicon_engine
-except ImportError:
+    from runtime.axioms import lexicon_core, sequent_ast, sequent_finite, sequent_lean
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     import core  # type: ignore[no-redef]
-    import lexicon_engine  # type: ignore[no-redef]
+    import lexicon_core  # type: ignore[no-redef]
+    import sequent_ast  # type: ignore[no-redef]
+    import sequent_finite  # type: ignore[no-redef]
+    import sequent_lean  # type: ignore[no-redef]
 
-# ---------------------------------------------------------------------------
-# 异常、常量与严格 JSON 解析
-# ---------------------------------------------------------------------------
-
-class SequentError(ValueError):
-    """带结构化错误码的相继式内核校验异常。"""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*\Z")
-_LEAN_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*\Z")
-
-RESERVED_HEADS = frozenset({
-    "var", "app", "eq", "not", "and", "or", "imp", "iff",
-    "forall", "exists", "exists_unique",
-})
-MAX_AST_DEPTH = 64
-
-MAX_FINITE_SORTS = 32
-MAX_DOMAIN_SIZE = 256
-MAX_TABLE_ROWS = 50000
-MAX_EVALUATION_STEPS = 100000
-
-BUILTIN_LEAN_MODULES = frozenset({"CoreSignatures", "GeneratedLexicon", "CaseWitnesses", "KernelAudit"})
-_CAE_SYMBOL_RE = re.compile(r"\bCaeAxioms\.(?:Core|Generated|Witnesses)\.[A-Za-z0-9_'.]+")
+MAX_AST_DEPTH = sequent_ast.MAX_AST_DEPTH
+SequentError = sequent_ast.SequentError
+_extract_domain_conditions = sequent_ast._extract_domain_conditions
+_require_safe_path = sequent_ast._require_safe_path
+check_prop_eq_rule = sequent_ast.check_prop_eq_rule
+chk_id = sequent_ast.chk_id
+collect_conj_dbs = sequent_ast.collect_conj_dbs
+expand_and_check = sequent_ast.expand_and_check
+fresh_var = sequent_ast.fresh_var
+load_strict_json = sequent_ast.load_strict_json
+parse_ctx = sequent_ast.parse_ctx
+seq_formula = sequent_ast.seq_formula
+subst_expr = sequent_ast.subst_expr
+to_debruijn = sequent_ast.to_debruijn
+vars_in = sequent_ast.vars_in
+FiniteModel = sequent_finite.FiniteModel
+evaluate_finite_sequent = sequent_finite.evaluate_finite_sequent
+validate_finite_model = sequent_finite.validate_finite_model
+build_lean_witness = sequent_lean.build_lean_witness
+_check_chain_explosion = sequent_lean._check_chain_explosion
+_collect_builtin_lean_hashes = sequent_lean._collect_builtin_lean_hashes
+_compile_dag_to_lean = sequent_lean._compile_dag_to_lean
+_load_axiom_catalog = sequent_lean._load_axiom_catalog
+_resolve_axiom_dirs = sequent_lean._resolve_axiom_dirs
+_validate_concept_cids = sequent_lean._validate_concept_cids
+_verify_object_proof_step = sequent_lean._verify_object_proof_step
 
 _STEP_SOURCES = frozenset({"standard_sig", "object_proof", "open_premise"})
 _STEP_KEYS = frozenset({
@@ -71,1779 +73,6 @@ _HYP_DOMAIN_RULES = frozenset({
     "forall_elim", "exists_intro", "forall_to_exists_inhabited",
 })
 
-
-def _reject_nonfinite_const(token: str) -> Any:
-    raise SequentError("NON_FINITE_NUMBER", f"JSON 禁止包含非有限数值字面量: {token!r}")
-
-
-def _parse_strict_float(token: str) -> float:
-    val = float(token)
-    if not math.isfinite(val):
-        raise SequentError("NON_FINITE_NUMBER", f"JSON 数值字面量溢出为非有限浮点数: {token!r}")
-    return val
-
-
-def load_strict_json(raw_bytes: bytes, label: str = "IR") -> dict[str, Any]:
-    """严格解析无 BOM UTF-8 JSON 对象，拒绝重复键与非有限数字字面量。"""
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise SequentError("INVALID_UTF8", f"{label} 必须为有效 UTF-8 编码: {exc}") from exc
-    if text.startswith("\ufeff"):
-        raise SequentError("BOM_REJECTED", f"{label} 禁止包含 UTF-8 BOM")
-
-    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise SequentError("DUPLICATE_JSON_KEY", f"{label} 存在重复 JSON 键: {k!r}")
-            out[k] = v
-        return out
-
-    try:
-        doc = json.loads(
-            text,
-            object_pairs_hook=_no_dup_pairs,
-            parse_constant=_reject_nonfinite_const,
-            parse_float=_parse_strict_float,
-        )
-    except SequentError:
-        raise
-    except (ValueError, RecursionError) as exc:
-        raise SequentError("INVALID_JSON", f"{label} JSON 解析失败: {exc}") from exc
-    if not isinstance(doc, dict):
-        raise SequentError("INVALID_SCHEMA", f"{label} 顶层必须为 JSON 对象")
-    return doc
-
-
-def _require_safe_path(path: Path, label: str) -> Path:
-    if not core.is_safe_local_path(path):
-        raise SequentError("UNSAFE_PATH", f"{label} 包含符号链接、重解析点或非法路径: {path}")
-    return path
-
-
-def _extract_domain_conditions(entry: dict[str, Any], label: str) -> list[Any]:
-    """读取规范字段 domain_conditions（兼容旧别名 guards），禁止同时出现。"""
-    has_dc = "domain_conditions" in entry
-    has_g = "guards" in entry
-    if has_dc and has_g:
-        raise SequentError("DUPLICATE_DOMAIN_CONDITION_KEY", f"{label} 禁止同时声明 domain_conditions 与 guards")
-    raw = entry.get("domain_conditions" if has_dc else "guards", [])
-    if not isinstance(raw, list):
-        raise SequentError("ILL_FORMED_DOMAIN_CONDITION", f"{label} 定义域限定前提必须为数组")
-    return raw
-
-
-# ---------------------------------------------------------------------------
-# 语法树、避捕获代换、保守展开与 De Bruijn 规范化
-# ---------------------------------------------------------------------------
-
-def _chk_depth(depth: int) -> int:
-    if depth > MAX_AST_DEPTH:
-        raise SequentError("AST_DEPTH_EXCEEDED", f"语法树嵌套深度超出安全上限 {MAX_AST_DEPTH}")
-    return depth + 1
-
-
-def chk_id(val: Any, label: str, *, allow_prop: bool = False) -> str:
-    if (
-        not isinstance(val, str)
-        or not _IDENT_RE.match(val)
-        or val in RESERVED_HEADS
-        or (not allow_prop and val == "Prop")
-    ):
-        raise SequentError("INVALID_IDENTIFIER", f"{label} 必须为非保留合法标识符，实际为: {val!r}")
-    return val
-
-
-def fresh_var(used: set[str], counter: list[int]) -> str:
-    while f"_bv{counter[0]}" in used:
-        counter[0] += 1
-    name = f"_bv{counter[0]}"
-    counter[0] += 1
-    return name
-
-
-def seq_formula(ins: list[Any], out: Any) -> Any:
-    if not ins:
-        return out
-    if len(ins) == 1:
-        return ["imp", ins[0], out]
-    return ["imp", ["and", *ins], out]
-
-
-def parse_ctx(raw: Any, sorts: set[str], label: str) -> dict[str, str]:
-    if not isinstance(raw, list):
-        raise SequentError("INVALID_CONTEXT", f"{label} 语境必须为数组")
-    ctx: dict[str, str] = {}
-    for item in raw:
-        if not isinstance(item, dict) or set(item.keys()) != {"var", "sort"}:
-            raise SequentError("INVALID_CONTEXT", f"{label} 语境项必须仅含 var 与 sort")
-        v = chk_id(item["var"], "语境变元")
-        s = chk_id(item["sort"], "语境类别")
-        if s not in sorts or v in ctx:
-            raise SequentError("INVALID_CONTEXT", f"{label} 变元 {v!r} 类别未声明或重复声明")
-        ctx[v] = s
-    return ctx
-
-
-def vars_in(
-    expr: Any,
-    bound: frozenset[str] = frozenset(),
-    free_only: bool = True,
-    depth: int = 0,
-) -> set[str]:
-    nd = _chk_depth(depth)
-    if isinstance(expr, str):
-        return {expr} if (not free_only or expr not in bound) else set()
-    if not isinstance(expr, list) or not expr:
-        return set()
-    hd = expr[0]
-    if hd == "var" and len(expr) == 2 and isinstance(expr[1], str):
-        return {expr[1]} if (not free_only or expr[1] not in bound) else set()
-    if hd == "app" and len(expr) == 3 and isinstance(expr[2], list):
-        return set().union(*(vars_in(a, bound, free_only, nd) for a in expr[2])) if expr[2] else set()
-    if hd in ("forall", "exists", "exists_unique") and len(expr) == 5 and isinstance(expr[1], str):
-        nb = bound | {expr[1]}
-        base = set() if free_only else {expr[1]}
-        dom_v = vars_in(expr[3], nb, free_only, nd) if expr[3] is not None else set()
-        return base | dom_v | vars_in(expr[4], nb, free_only, nd)
-    return set().union(*(vars_in(x, bound, free_only, nd) for x in expr[1:] if x is not None))
-
-
-def subst_expr(expr: Any, mapping: dict[str, Any], counter: list[int], depth: int = 0) -> Any:
-    nd = _chk_depth(depth)
-    if not mapping:
-        return expr
-    if isinstance(expr, str):
-        return mapping.get(expr, ["var", expr])
-    if not isinstance(expr, list) or not expr:
-        return expr
-    hd = expr[0]
-    if hd == "var":
-        return mapping.get(expr[1], expr)
-    if hd == "app":
-        return ["app", expr[1], [subst_expr(a, mapping, counter, nd) for a in expr[2]]]
-    if hd in ("forall", "exists", "exists_unique"):
-        bv, bsort, dom_cond, body = expr[1], expr[2], expr[3], expr[4]
-        sub_map = {k: v for k, v in mapping.items() if k != bv}
-        if not sub_map:
-            return expr
-        rhs_fv = set().union(*(vars_in(v) for v in sub_map.values()))
-        if bv in rhs_fv:
-            used = (
-                rhs_fv
-                | vars_in(dom_cond, free_only=False)
-                | vars_in(body, free_only=False)
-                | set(sub_map.keys())
-            )
-            fresh = fresh_var(used, counter)
-            dom_cond = subst_expr(dom_cond, {bv: ["var", fresh]}, counter, nd) if dom_cond is not None else None
-            body = subst_expr(body, {bv: ["var", fresh]}, counter, nd)
-            bv = fresh
-        new_dom = subst_expr(dom_cond, sub_map, counter, nd) if dom_cond is not None else None
-        return [hd, bv, bsort, new_dom, subst_expr(body, sub_map, counter, nd)]
-    return [hd, *[subst_expr(x, mapping, counter, nd) for x in expr[1:]]]
-
-
-def _fold_assoc_db(hd: str, nodes: list[tuple[Any, ...]]) -> tuple[Any, ...]:
-    flat: list[tuple[Any, ...]] = []
-    stack = list(reversed(nodes))
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, tuple) and len(cur) == 3 and cur[0] == hd:
-            stack.append(cur[2])
-            stack.append(cur[1])
-        else:
-            flat.append(cur)
-    acc = flat[-1]
-    for prev in reversed(flat[:-1]):
-        acc = (hd, prev, acc)
-    return acc
-
-
-def to_debruijn(
-    expr: Any,
-    ctx: dict[str, str],
-    bstack: tuple[tuple[str, str], ...] = (),
-    depth: int = 0,
-) -> tuple[Any, ...]:
-    nd = _chk_depth(depth)
-    if isinstance(expr, str):
-        expr = ["var", expr]
-    hd = expr[0]
-    if hd == "var":
-        v = expr[1]
-        for idx in range(len(bstack) - 1, -1, -1):
-            if bstack[idx][0] == v:
-                return ("bvar", len(bstack) - 1 - idx, bstack[idx][1])
-        return ("fvar", v, ctx[v])
-    if hd == "app":
-        return ("app", expr[1], tuple(to_debruijn(a, ctx, bstack, nd) for a in expr[2]))
-    if hd in ("and", "or"):
-        return _fold_assoc_db(hd, [to_debruijn(x, ctx, bstack, nd) for x in expr[1:]])
-    if hd in ("forall", "exists", "exists_unique"):
-        bv, bs, dom_cond, body = expr[1], expr[2], expr[3], expr[4]
-        nb = (*bstack, (bv, bs))
-        db_dom = to_debruijn(dom_cond, ctx, nb, nd) if dom_cond is not None else None
-        return (hd, bs, db_dom, to_debruijn(body, ctx, nb, nd))
-    return (hd, *(to_debruijn(x, ctx, bstack, nd) for x in expr[1:]))
-
-
-def shift_db(node: Any, delta: int = 1, cutoff: int = 0, depth: int = 0) -> Any:
-    nd = _chk_depth(depth)
-    if not isinstance(node, tuple) or not node:
-        return node
-    hd = node[0]
-    if hd == "bvar":
-        return ("bvar", node[1] + delta, node[2]) if node[1] >= cutoff else node
-    if hd == "fvar":
-        return node
-    if hd == "app":
-        return ("app", node[1], tuple(shift_db(a, delta, cutoff, nd) for a in node[2]))
-    if hd in ("forall", "exists", "exists_unique"):
-        shifted_dom = shift_db(node[2], delta, cutoff + 1, nd) if node[2] is not None else None
-        return (hd, node[1], shifted_dom, shift_db(node[3], delta, cutoff + 1, nd))
-    return (hd, *(shift_db(x, delta, cutoff, nd) for x in node[1:]))
-
-
-def collect_conj_dbs(db_node: tuple[Any, ...]) -> set[tuple[Any, ...]]:
-    out: set[tuple[Any, ...]] = set()
-    stack = [db_node]
-    while stack:
-        cur = stack.pop()
-        out.add(cur)
-        if isinstance(cur, tuple) and len(cur) == 3 and cur[0] == "and":
-            stack.append(cur[2])
-            stack.append(cur[1])
-    return out
-
-
-def _domain_condition_satisfied(c_db: tuple[Any, ...], avail_conds: set[tuple[Any, ...]]) -> bool:
-    if c_db in avail_conds:
-        return True
-    atoms = [n for n in collect_conj_dbs(c_db) if not (isinstance(n, tuple) and len(n) == 3 and n[0] == "and")]
-    return bool(atoms) and all(a in avail_conds for a in atoms)
-
-
-def check_prop_eq_rule(rule: str, in_dbs: list[tuple[Any, ...]], out_db: tuple[Any, ...]) -> bool | None:
-    """校验无量词命题联结词与等词标准规则；不属于此类规则时返回 None。"""
-    checks = {
-        "id": lambda: len(in_dbs) == 1 and in_dbs[0] == out_db,
-        "and_intro": lambda: len(in_dbs) >= 2 and _fold_assoc_db("and", in_dbs) == out_db,
-        "and_elim_left": lambda: len(in_dbs) == 1 and in_dbs[0][0] == "and" and in_dbs[0][1] == out_db,
-        "and_elim_right": lambda: len(in_dbs) == 1 and in_dbs[0][0] == "and" and in_dbs[0][2] == out_db,
-        "or_intro_left": lambda: len(in_dbs) == 1 and out_db[0] == "or" and in_dbs[0] == out_db[1],
-        "or_intro_right": lambda: len(in_dbs) == 1 and out_db[0] == "or" and in_dbs[0] == out_db[2],
-        "modus_ponens": lambda: len(in_dbs) == 2 and in_dbs[1] == ("imp", in_dbs[0], out_db),
-        "imp_trans": lambda: (
-            len(in_dbs) == 2
-            and in_dbs[0][0] == "imp"
-            and in_dbs[1][0] == "imp"
-            and in_dbs[0][2] == in_dbs[1][1]
-            and out_db == ("imp", in_dbs[0][1], in_dbs[1][2])
-        ),
-        "contrapositive": lambda: (
-            len(in_dbs) == 1
-            and in_dbs[0][0] == "imp"
-            and out_db == ("imp", ("not", in_dbs[0][2]), ("not", in_dbs[0][1]))
-        ),
-        "iff_elim_mp": lambda: len(in_dbs) == 2 and in_dbs[1][0] == "iff" and in_dbs[0] == in_dbs[1][1] and out_db == in_dbs[1][2],
-        "iff_elim_mpr": lambda: len(in_dbs) == 2 and in_dbs[1][0] == "iff" and in_dbs[0] == in_dbs[1][2] and out_db == in_dbs[1][1],
-        "iff_intro": lambda: (
-            len(in_dbs) == 2
-            and out_db[0] == "iff"
-            and in_dbs[0] == ("imp", out_db[1], out_db[2])
-            and in_dbs[1] == ("imp", out_db[2], out_db[1])
-        ),
-        "eq_refl": lambda: len(in_dbs) == 0 and out_db[0] == "eq" and out_db[1] == out_db[2],
-        "eq_symm": lambda: len(in_dbs) == 1 and in_dbs[0][0] == "eq" and out_db == ("eq", in_dbs[0][2], in_dbs[0][1]),
-        "eq_trans": lambda: (
-            len(in_dbs) == 2
-            and in_dbs[0][0] == "eq"
-            and in_dbs[1][0] == "eq"
-            and in_dbs[0][2] == in_dbs[1][1]
-            and out_db == ("eq", in_dbs[0][1], in_dbs[1][2])
-        ),
-    }
-    return checks[rule]() if rule in checks else None
-
-
-def expand_and_check(
-    expr: Any,
-    ctx: dict[str, str],
-    sorts: set[str],
-    ops: dict[str, dict[str, Any]],
-    pred_defs: dict[str, dict[str, Any]],
-    func_defs: dict[str, dict[str, Any]],
-    avail_conds: set[tuple[Any, ...]],
-    used_funcs: set[str],
-    counter: list[int],
-    bstack: tuple[tuple[str, str], ...] = (),
-    fn_calls: list[tuple[str, list[Any], tuple[tuple[str, str], ...]]] | None = None,
-    depth: int = 0,
-) -> tuple[Any, str]:
-    nd = _chk_depth(depth)
-    if isinstance(expr, str):
-        expr = ["var", expr]
-    if not isinstance(expr, list) or not expr or not isinstance(expr[0], str):
-        raise SequentError("ILL_FORMED_EXPR", f"非法表达式结构: {expr!r}")
-    hd = expr[0]
-    if hd == "var":
-        if len(expr) != 2:
-            raise SequentError("ILL_FORMED_EXPR", f"非法变元节点: {expr!r}")
-        v = chk_id(expr[1], "变元引用")
-        for idx in range(len(bstack) - 1, -1, -1):
-            if bstack[idx][0] == v:
-                return ["var", v], bstack[idx][1]
-        if v not in ctx:
-            raise SequentError("UNBOUND_FREE_VAR", f"自由变元 {v!r} 未在当前语境 {sorted(ctx)} 中声明")
-        return ["var", v], ctx[v]
-    if hd == "app":
-        if len(expr) != 3 or not isinstance(expr[2], list):
-            raise SequentError("ILL_FORMED_EXPR", f"非法算子调用节点: {expr!r}")
-        name = chk_id(expr[1], "算子调用名")
-        exp_args: list[Any] = []
-        arg_sorts: list[str] = []
-        for a in expr[2]:
-            ea, sa = expand_and_check(
-                a, ctx, sorts, ops, pred_defs, func_defs,
-                avail_conds, used_funcs, counter, bstack, fn_calls, nd,
-            )
-            exp_args.append(ea)
-            arg_sorts.append(sa)
-        if name in pred_defs:
-            pdef = pred_defs[name]
-            if arg_sorts != pdef["arg_sorts"]:
-                raise SequentError("SORT_MISMATCH", f"保守谓词 {name!r} 参数类型不匹配")
-            pmap = dict(zip(pdef["param_vars"], exp_args))
-            for dc_pat in pdef.get("expanded_domain_conditions", ()):
-                dc_inst = subst_expr(dc_pat, pmap, counter)
-                if not _domain_condition_satisfied(to_debruijn(dc_inst, ctx, bstack), avail_conds):
-                    raise SequentError(
-                        "MISSING_DOMAIN_CONDITION",
-                        f"保守谓词 {name!r} 缺失定义域限定前提: {dc_inst!r}",
-                    )
-            return expand_and_check(
-                subst_expr(pdef["expanded_body"], pmap, counter),
-                ctx, sorts, ops, pred_defs, func_defs,
-                avail_conds, used_funcs, counter, bstack, fn_calls, nd,
-            )
-        sig = func_defs.get(name) or ops.get(name)
-        if sig is None or arg_sorts != sig["arg_sorts"]:
-            raise SequentError(
-                "SORT_MISMATCH" if sig else "UNKNOWN_OPERATOR",
-                f"算子 {name!r} 未声明或入参类型不匹配",
-            )
-        if name in func_defs:
-            used_funcs.add(name)
-            used_funcs.update(func_defs[name]["transitive_funcs"])
-            if fn_calls is not None:
-                fn_calls.append((name, exp_args, bstack))
-        pmap = dict(zip(sig["param_vars"], exp_args))
-        for dc_pat in sig.get("expanded_domain_conditions", ()):
-            dc_inst = subst_expr(dc_pat, pmap, counter)
-            if not _domain_condition_satisfied(to_debruijn(dc_inst, ctx, bstack), avail_conds):
-                raise SequentError(
-                    "MISSING_DOMAIN_CONDITION",
-                    f"偏算子 {name!r} 缺失定义域限定前提: {dc_inst!r}",
-                )
-        return ["app", name, exp_args], sig["ret_sort"]
-    if hd == "eq":
-        if len(expr) != 3:
-            raise SequentError("ILL_FORMED_EXPR", "等词节点必须含两个子项")
-        el, sl = expand_and_check(
-            expr[1], ctx, sorts, ops, pred_defs, func_defs,
-            avail_conds, used_funcs, counter, bstack, fn_calls, nd,
-        )
-        er, sr = expand_and_check(
-            expr[2], ctx, sorts, ops, pred_defs, func_defs,
-            avail_conds, used_funcs, counter, bstack, fn_calls, nd,
-        )
-        if sl != sr or sl == "Prop":
-            raise SequentError("SORT_MISMATCH", f"等词两侧须为同一非命题类别，实际为 {sl!r} 与 {sr!r}")
-        return ["eq", el, er], "Prop"
-    if hd == "not":
-        if len(expr) != 2:
-            raise SequentError("ILL_FORMED_EXPR", "否定节点必须含单一子公式")
-        ep, sp = expand_and_check(
-            expr[1], ctx, sorts, ops, pred_defs, func_defs,
-            avail_conds, used_funcs, counter, bstack, fn_calls, nd,
-        )
-        if sp != "Prop":
-            raise SequentError("SORT_MISMATCH", "否定仅作用于 Prop")
-        return ["not", ep], "Prop"
-    if hd in ("and", "or"):
-        if len(expr) < 3:
-            raise SequentError("ILL_FORMED_EXPR", f"{hd} 至少需要两个子公式")
-        subs: list[Any] = []
-        local_c = set(avail_conds)
-        for sub in expr[1:]:
-            es, ss = expand_and_check(
-                sub, ctx, sorts, ops, pred_defs, func_defs,
-                local_c if hd == "and" else avail_conds,
-                used_funcs, counter, bstack, fn_calls, nd,
-            )
-            if ss != "Prop":
-                raise SequentError("SORT_MISMATCH", f"{hd} 子项必须为 Prop")
-            subs.append(es)
-            if hd == "and":
-                local_c |= collect_conj_dbs(to_debruijn(es, ctx, bstack))
-        return [hd, *subs], "Prop"
-    if hd in ("imp", "iff"):
-        if len(expr) != 3:
-            raise SequentError("ILL_FORMED_EXPR", f"{hd} 必须含两个子公式")
-        ea, sa = expand_and_check(
-            expr[1], ctx, sorts, ops, pred_defs, func_defs,
-            avail_conds, used_funcs, counter, bstack, fn_calls, nd,
-        )
-        rhs_c = avail_conds | (collect_conj_dbs(to_debruijn(ea, ctx, bstack)) if hd == "imp" else set())
-        eb, sb = expand_and_check(
-            expr[2], ctx, sorts, ops, pred_defs, func_defs,
-            rhs_c, used_funcs, counter, bstack, fn_calls, nd,
-        )
-        if sa != "Prop" or sb != "Prop":
-            raise SequentError("SORT_MISMATCH", f"{hd} 两侧必须为 Prop")
-        return [hd, ea, eb], "Prop"
-    if hd in ("forall", "exists", "exists_unique"):
-        if len(expr) != 5:
-            raise SequentError("ILL_FORMED_EXPR", f"量词节点 {hd} 长度必须为 5")
-        bv = chk_id(expr[1], "约束变元")
-        bs = chk_id(expr[2], "约束类别")
-        if bs not in sorts:
-            raise SequentError("UNKNOWN_SORT", f"量词约束类别 {bs!r} 未声明")
-        shifted_c = {shift_db(g, 1, 0) for g in avail_conds}
-        nb = (*bstack, (bv, bs))
-        body_c = set(shifted_c)
-        ed: Any = None
-        if expr[3] is not None:
-            ed, sd = expand_and_check(
-                expr[3], ctx, sorts, ops, pred_defs, func_defs,
-                shifted_c, used_funcs, counter, nb, fn_calls, nd,
-            )
-            if sd != "Prop":
-                raise SequentError("SORT_MISMATCH", "量词定义域限定前提必须为 Prop")
-            body_c |= collect_conj_dbs(to_debruijn(ed, ctx, nb))
-        eb, sb = expand_and_check(
-            expr[4], ctx, sorts, ops, pred_defs, func_defs,
-            body_c, used_funcs, counter, nb, fn_calls, nd,
-        )
-        if sb != "Prop":
-            raise SequentError("SORT_MISMATCH", "量词主体必须为 Prop")
-        return [hd, bv, bs, ed, eb], "Prop"
-    raise SequentError("UNKNOWN_AST_HEAD", f"未知语法树节点类型: {hd!r}")
-
-
-# ---------------------------------------------------------------------------
-# 声明式有限模型求值器（作用域严格限于 declared_finite_model）
-# ---------------------------------------------------------------------------
-
-def _fm_fail(message: str, code: str = "INVALID_FINITE_MODEL") -> None:
-    raise SequentError(code, message)
-
-
-def _fm_atom(value: Any) -> tuple[str, str]:
-    if type(value) not in (str, int, bool):
-        _fm_fail("有限域元素只支持字符串、整数和布尔值")
-    if isinstance(value, str) and len(value) > 1024:
-        _fm_fail("有限域元素标记过长")
-    return type(value).__name__, json.dumps(value, ensure_ascii=False)
-
-
-class FiniteModel:
-    """独立求值器：在有界笛卡尔积解释表上核验相继式与具体反模型。"""
-
-    def __init__(self, model: Any, *, sorts: list[str], operators: dict[str, Any]) -> None:
-        self.work = 0
-        self.empty_restricted_quantifiers = 0
-        if not isinstance(model, dict) or set(model) != {"domains", "operators"}:
-            _fm_fail("有限模型必须仅含 domains 和 operators")
-        if not isinstance(sorts, (list, tuple, set)) or len(sorts) > MAX_FINITE_SORTS:
-            _fm_fail("有限模型类别声明非法或过多")
-        if len(set(sorts)) != len(sorts) or not all(isinstance(s, str) for s in sorts):
-            _fm_fail("有限模型类别名称重复或非法")
-        if not isinstance(model["domains"], dict) or set(model["domains"]) != set(sorts):
-            _fm_fail("domains 必须精确覆盖全部声明类别")
-        if not isinstance(operators, dict) or not isinstance(model["operators"], dict):
-            _fm_fail("算子签名与解释表必须为对象")
-        if set(model["operators"]) != set(operators):
-            _fm_fail("operators 必须精确覆盖全部声明算子")
-
-        self.domains: dict[str, list[Any]] = {}
-        self.domain_keys: dict[str, set[tuple[str, str]]] = {}
-        for sort in sorts:
-            chk_id(sort, "有限模型类别")
-            domain = model["domains"][sort]
-            if not isinstance(domain, list) or not (1 <= len(domain) <= MAX_DOMAIN_SIZE):
-                _fm_fail("每个声明类别必须具有非空且有界的完整有限域")
-            keys = [_fm_atom(value) for value in domain]
-            if len(set(keys)) != len(keys):
-                _fm_fail("有限域包含重复元素")
-            self.domains[sort] = sorted(domain, key=_fm_atom)
-            self.domain_keys[sort] = set(keys)
-
-        self.operators = operators
-        self.tables: dict[str, dict[tuple[tuple[str, str], ...], Any]] = {}
-        canonical: dict[str, Any] = {"domains": self.domains, "operators": {}}
-        total_rows = 0
-        for name, signature in operators.items():
-            chk_id(name, "有限模型算子")
-            if not isinstance(signature, dict):
-                _fm_fail("算子签名必须为对象")
-            args = signature.get("arg_sorts")
-            params = signature.get("param_vars")
-            ret = signature.get("ret_sort")
-            if (
-                not isinstance(args, list)
-                or not isinstance(params, list)
-                or len(params) != len(args)
-                or len(set(params)) != len(params)
-                or any(s not in self.domains for s in args)
-                or ret not in {*self.domains, "Prop"}
-            ):
-                _fm_fail("有限模型算子参数或返回类别非法")
-            for param in params:
-                chk_id(param, "有限模型形参")
-            required_rows = math.prod(len(self.domains[s]) for s in args)
-            total_rows += required_rows
-            if total_rows > MAX_TABLE_ROWS:
-                _fm_fail("有限模型完整解释表超过工作量上限", "FINITE_MODEL_BUDGET_EXCEEDED")
-            declaration = model["operators"][name]
-            if not isinstance(declaration, dict) or set(declaration) != {"table"}:
-                _fm_fail("每个算子解释必须仅含 table")
-            rows = declaration["table"]
-            if not isinstance(rows, list) or len(rows) != required_rows:
-                _fm_fail("算子解释表必须完整覆盖参数有限域的笛卡尔积")
-            table: dict[tuple[tuple[str, str], ...], Any] = {}
-            for row in rows:
-                self.tick()
-                if not isinstance(row, dict) or set(row) != {"args", "value"}:
-                    _fm_fail("解释表行必须仅含 args 和 value")
-                actual = row["args"]
-                if not isinstance(actual, list) or len(actual) != len(args):
-                    _fm_fail("解释表行的参数数目错误")
-                for value, sort in zip(actual, args):
-                    self.require_member(value, sort)
-                if ret == "Prop":
-                    if type(row["value"]) is not bool:
-                        _fm_fail("命题算子必须返回严格布尔值")
-                else:
-                    self.require_member(row["value"], ret)
-                key = tuple(_fm_atom(value) for value in actual)
-                if key in table:
-                    _fm_fail("解释表存在重复参数行")
-                table[key] = row["value"]
-            self.tables[name] = table
-            canonical["operators"][name] = {
-                "table": sorted(rows, key=lambda r: tuple(_fm_atom(v) for v in r["args"]))
-            }
-
-        self.table_rows = total_rows
-        raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        self.model_sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-        for name, signature in operators.items():
-            context = dict(zip(signature["param_vars"], signature["arg_sorts"]))
-            for dc in signature.get("expanded_domain_conditions", []):
-                if self.infer(dc, context) != "Prop":
-                    _fm_fail("算子定义域限定前提必须为命题")
-            if "expanded_spec" in signature:
-                result = chk_id(signature.get("result_var"), "保守函数结果变元")
-                if result in context or signature["ret_sort"] == "Prop":
-                    _fm_fail("保守函数结果变元或类别非法")
-                if self.infer(signature["expanded_spec"], {**context, result: signature["ret_sort"]}) != "Prop":
-                    _fm_fail("保守函数特征公式必须为命题")
-                for values in itertools.product(*(self.domains[s] for s in signature["arg_sorts"])):
-                    assignment = dict(zip(context, values))
-                    if not all(self.evaluate(g, assignment) for g in signature.get("expanded_domain_conditions", [])):
-                        continue
-                    witnesses = []
-                    for candidate in self.domains[signature["ret_sort"]]:
-                        if self.evaluate(signature["expanded_spec"], {**assignment, result: candidate}):
-                            witnesses.append(candidate)
-                    actual = self.tables[name][tuple(_fm_atom(v) for v in values)]
-                    if len(witnesses) != 1 or _fm_atom(witnesses[0]) != _fm_atom(actual):
-                        _fm_fail("有限模型未满足保守函数的唯一特征公式")
-        self.empty_restricted_quantifiers = 0
-
-    def tick(self, depth: int = 0) -> None:
-        self.work += 1
-        if depth > MAX_AST_DEPTH or self.work > MAX_EVALUATION_STEPS:
-            _fm_fail("有限模型求值超过深度或工作量上限", "FINITE_MODEL_BUDGET_EXCEEDED")
-
-    def require_member(self, value: Any, sort: str) -> None:
-        if sort not in self.domain_keys or _fm_atom(value) not in self.domain_keys[sort]:
-            _fm_fail("赋值或运算结果不属于声明的有限类别")
-
-    def infer(self, expr: Any, context: dict[str, str], depth: int = 0) -> str:
-        self.tick(depth)
-        if isinstance(expr, str):
-            expr = ["var", expr]
-        if not isinstance(expr, list) or not expr:
-            _fm_fail("有限模型表达式必须为合法语法树")
-        head = expr[0]
-        if head == "var" and len(expr) == 2:
-            name = chk_id(expr[1], "有限模型变元")
-            if name not in context:
-                _fm_fail("有限模型表达式含未绑定变元")
-            return context[name]
-        if head == "app" and len(expr) == 3 and isinstance(expr[2], list):
-            name = chk_id(expr[1], "有限模型算子引用")
-            if name not in self.operators:
-                _fm_fail("有限模型表达式引用未知算子")
-            signature = self.operators[name]
-            if [self.infer(a, context, depth + 1) for a in expr[2]] != signature["arg_sorts"]:
-                _fm_fail("有限模型表达式的算子参数类型错误")
-            return signature["ret_sort"]
-        if head == "eq" and len(expr) == 3:
-            left, right = [self.infer(e, context, depth + 1) for e in expr[1:]]
-            if left != right or left == "Prop":
-                _fm_fail("等词必须连接同一非命题类别")
-            return "Prop"
-        if head in ("forall", "exists", "exists_unique") and len(expr) == 5:
-            variable, sort = chk_id(expr[1], "量词变元"), expr[2]
-            if sort not in self.domains:
-                _fm_fail("量词类别没有完整有限域")
-            nested = {**context, variable: sort}
-            if expr[3] is not None and self.infer(expr[3], nested, depth + 1) != "Prop":
-                _fm_fail("量词定义域限定前提必须为命题")
-            if self.infer(expr[4], nested, depth + 1) != "Prop":
-                _fm_fail("量词主体必须为命题")
-            return "Prop"
-        arity_ok = (
-            (head == "not" and len(expr) == 2)
-            or (head in ("imp", "iff") and len(expr) == 3)
-            or (head in ("and", "or") and len(expr) >= 3)
-        )
-        if arity_ok and all(self.infer(e, context, depth + 1) == "Prop" for e in expr[1:]):
-            return "Prop"
-        _fm_fail("未知、类型错误或参数数目错误的有限模型表达式")
-        return "Prop"
-
-    def evaluate(self, expr: Any, assignment: dict[str, Any], depth: int = 0) -> Any:
-        self.tick(depth)
-        if isinstance(expr, str):
-            expr = ["var", expr]
-        head = expr[0]
-        if head == "var":
-            return assignment[expr[1]]
-        if head == "app":
-            values = [self.evaluate(a, assignment, depth + 1) for a in expr[2]]
-            signature = self.operators[expr[1]]
-            bound = dict(zip(signature["param_vars"], values))
-            if not all(self.evaluate(g, bound, depth + 1) for g in signature.get("expanded_domain_conditions", [])):
-                _fm_fail("具体赋值未满足被调用算子的定义域限定前提", "UNSATISFIED_FINITE_DOMAIN_CONDITION")
-            return self.tables[expr[1]][tuple(_fm_atom(v) for v in values)]
-        if head == "eq":
-            return _fm_atom(self.evaluate(expr[1], assignment, depth + 1)) == _fm_atom(
-                self.evaluate(expr[2], assignment, depth + 1)
-            )
-        if head == "not":
-            return not self.evaluate(expr[1], assignment, depth + 1)
-        if head == "and":
-            return all(self.evaluate(e, assignment, depth + 1) for e in expr[1:])
-        if head == "or":
-            result = False
-            for e in expr[1:]:
-                if self.evaluate(e, assignment, depth + 1):
-                    result = True
-            return result
-        if head == "imp":
-            return (not self.evaluate(expr[1], assignment, depth + 1)) or self.evaluate(expr[2], assignment, depth + 1)
-        if head == "iff":
-            return self.evaluate(expr[1], assignment, depth + 1) == self.evaluate(expr[2], assignment, depth + 1)
-        variable, sort, dom_cond, body = expr[1:]
-        admissible = 0
-        satisfied = 0
-        for value in self.domains[sort]:
-            bound = {**assignment, variable: value}
-            if dom_cond is not None and not self.evaluate(dom_cond, bound, depth + 1):
-                continue
-            admissible += 1
-            truth = self.evaluate(body, bound, depth + 1)
-            satisfied += bool(truth)
-            if head == "forall" and not truth:
-                return False
-            if head == "exists" and truth:
-                return True
-            if head == "exists_unique" and satisfied > 1:
-                return False
-        if head == "forall":
-            if admissible == 0:
-                self.empty_restricted_quantifiers += 1
-            return True
-        return satisfied == 1 if head == "exists_unique" else False
-
-    def report(self) -> dict[str, Any]:
-        return {
-            "model_sha256": self.model_sha256,
-            "scope": "declared_finite_model",
-            "domain_sizes": {name: len(values) for name, values in self.domains.items()},
-            "table_rows": self.table_rows,
-            "work_used": self.work,
-        }
-
-
-def validate_finite_model(model: Any, *, sorts: list[str], operators: dict[str, Any]) -> dict[str, Any]:
-    return FiniteModel(model, sorts=sorts, operators=operators).report()
-
-
-def evaluate_finite_sequent(
-    model: Any,
-    rec: dict[str, Any],
-    *,
-    assignment: Any = None,
-    exhaustive: bool = False,
-) -> dict[str, Any]:
-    interpreter = FiniteModel(model, sorts=rec["sorts"], operators=rec["operators"])
-    context = rec["ctx"]
-    if not isinstance(context, dict) or any(sort not in interpreter.domains for sort in context.values()):
-        _fm_fail("相继式语境类别非法")
-    for variable in context:
-        chk_id(variable, "相继式语境变元")
-    for formula in [*rec["in_exps"], rec["out_exp"]]:
-        if interpreter.infer(formula, context) != "Prop":
-            _fm_fail("相继式前提与结论必须为命题")
-    if exhaustive:
-        count = math.prod(len(interpreter.domains[sort]) for sort in context.values())
-        if count > MAX_EVALUATION_STEPS:
-            _fm_fail("自由变元赋值空间超过工作量上限", "FINITE_MODEL_BUDGET_EXCEEDED")
-        assignments = (
-            dict(zip(context, values))
-            for values in itertools.product(*(interpreter.domains[sort] for sort in context.values()))
-        )
-    else:
-        if not isinstance(assignment, dict) or set(assignment) != set(context):
-            _fm_fail("反模型赋值必须精确覆盖相继式自由变元", "INVALID_FINITE_ASSIGNMENT")
-        for variable, sort in context.items():
-            interpreter.require_member(assignment[variable], sort)
-        assignments = iter([assignment])
-    checked = 0
-    satisfying = 0
-    counterexample = None
-    for values in assignments:
-        interpreter.tick()
-        checked += 1
-        if not all(interpreter.evaluate(premise, values) for premise in rec["in_exps"]):
-            continue
-        satisfying += 1
-        if not interpreter.evaluate(rec["out_exp"], values):
-            counterexample = values
-            break
-    vacuous = satisfying == 0 or interpreter.empty_restricted_quantifiers > 0
-    return {
-        **interpreter.report(),
-        "checked_assignments": checked,
-        "satisfying_assignments": satisfying,
-        "countermodel_found": counterexample is not None,
-        "assignment": counterexample,
-        "sequent_holds": counterexample is None,
-        "vacuous": vacuous,
-        "exhaustive": exhaustive,
-        "positive_verified": exhaustive and counterexample is None and not vacuous,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Lean 4.36.0 全显式对象级证明类型绑定（与 KernelAudit.lean 无缝对接）
-# ---------------------------------------------------------------------------
-
-def checked_lean_name(value: Any) -> str:
-    if not isinstance(value, str) or not _LEAN_NAME_RE.fullmatch(value):
-        raise SequentError("INVALID_LEAN_BINDING", "Lean 定理须为普通标识符组成的完整限定名")
-    return value
-
-
-def _strip_lean_comments_and_strings(src: str) -> str:
-    out: list[str] = []
-    i, n = 0, len(src)
-    depth = 0
-    in_str = False
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if depth > 0:
-            if ch == "/" and nxt == "-":
-                depth += 1
-                i += 2
-            elif ch == "-" and nxt == "/":
-                depth -= 1
-                i += 2
-            else:
-                if ch == "\n":
-                    out.append("\n")
-                i += 1
-            continue
-        if in_str:
-            if ch == "\\" and i + 1 < n:
-                if nxt == "\n":
-                    out.append("\n")
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-                out.append('"')
-            elif ch == "\n":
-                out.append("\n")
-            else:
-                out.append(" ")
-            i += 1
-            continue
-        if ch == '"':
-            in_str = True
-            out.append('"')
-            i += 1
-        elif ch == "/" and nxt == "-":
-            depth = 1
-            i += 2
-        elif ch == "-" and nxt == "-":
-            while i < n and src[i] != "\n":
-                i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
-_FORBIDDEN_ADAPTER_KW_RE = re.compile(
-    r"\b(?:sorry|admit|axiom|opaque|unsafe|implemented_by|extern|theorem|lemma|def|abbrev|structure|inductive|class|instance|import|namespace|section|end|set_option|open|variable|universe|macro|syntax|elab)\b"
-)
-_ADAPTER_PLACEHOLDER_RE = re.compile(r"\{(theorem|(?:sort|op|def|var):[A-Za-z_][A-Za-z0-9_]*)\}")
-
-
-def _validate_and_render_lean_adapter(
-    adapter: str,
-    *,
-    theorem: str,
-    sort_names: dict[str, str],
-    operator_names: dict[str, str],
-    def_names: dict[str, str],
-    variable_names: dict[str, str],
-) -> str:
-    """校验并展开对象级证明的受控 Lean 适配表达式模板（禁止注释、声明注入与未声明占位符）。"""
-    if not isinstance(adapter, str) or not adapter.strip():
-        raise SequentError("INVALID_LEAN_ADAPTER", "lean_adapter 必须为非空字符串")
-    if len(adapter) > 2048:
-        raise SequentError("INVALID_LEAN_ADAPTER", "lean_adapter 超过 2048 字符上限")
-    if "--" in adapter or "/-" in adapter or "-/" in adapter or "\x00" in adapter:
-        raise SequentError("INVALID_LEAN_ADAPTER", "lean_adapter 禁止包含注释或空字节")
-    if _FORBIDDEN_ADAPTER_KW_RE.search(_ADAPTER_PLACEHOLDER_RE.sub("__PH__", adapter)):
-        raise SequentError("INVALID_LEAN_ADAPTER", "lean_adapter 禁止包含声明关键字、sorry 或不安全原语")
-    if re.search(r"(?:^|[\s(])(?:\{|⦃|\[[^,\]]*:)", adapter) and ":=" not in adapter:
-        pass  # 结构体字面量 { f := v } 允许，最终仍由 KernelAudit.lean 拦截隐式参数
-
-    def _sub(m: re.Match[str]) -> str:
-        tok = m.group(1)
-        if tok == "theorem":
-            return f"_root_.{theorem}"
-        kind, key = tok.split(":", 1)
-        if kind == "sort":
-            if key not in sort_names:
-                raise SequentError("INVALID_LEAN_ADAPTER", f"lean_adapter 引用未知类别占位符: {tok}")
-            return sort_names[key]
-        if kind == "op":
-            if key not in operator_names:
-                raise SequentError("INVALID_LEAN_ADAPTER", f"lean_adapter 引用未知算子占位符: {tok}")
-            return operator_names[key]
-        if kind == "def":
-            if key not in def_names:
-                raise SequentError("INVALID_LEAN_ADAPTER", f"lean_adapter 引用未知保守函数定义占位符: {tok}")
-            return def_names[key]
-        if kind == "var":
-            if key not in variable_names:
-                raise SequentError("INVALID_LEAN_ADAPTER", f"lean_adapter 引用未知自由变元占位符: {tok}")
-            return variable_names[key]
-        raise SequentError("INVALID_LEAN_ADAPTER", f"lean_adapter 未知占位符: {tok}")
-
-    rendered = _ADAPTER_PLACEHOLDER_RE.sub(_sub, adapter).strip()
-    if f"_root_.{theorem}" not in rendered and theorem not in rendered:
-        raise SequentError("INVALID_LEAN_ADAPTER", f"lean_adapter 必须实际引用目标定理 {theorem!r}")
-    return rendered
-
-
-def build_lean_witness(
-    record: dict[str, Any],
-    theorem: str,
-    project_module: str,
-    *,
-    curried_inputs: bool = False,
-    binder_order: list[str] | None = None,
-    lean_adapter: str | None = None,
-) -> dict[str, str]:
-    """将已类型检查的相继式渲染为全显式圆括号绑定的闭合多态 Lean 4.36.0 类型及绑定验证片段（支持显式 binder_order 与受控 lean_adapter）。"""
-    theorem = checked_lean_name(theorem)
-    project_module = chk_id(project_module, "项目 Lean 模块")
-    raw_sorts, operators, context = record.get("sorts"), record.get("operators"), record.get("ctx")
-    if not isinstance(raw_sorts, list) or not isinstance(operators, dict) or not isinstance(context, dict):
-        raise SequentError("INVALID_LEAN_BINDING", "缺少已经类型检查的类别、算子或语境信息")
-    sorts = {chk_id(name, "类别") for name in raw_sorts}
-    if len(sorts) != len(raw_sorts):
-        raise SequentError("INVALID_LEAN_BINDING", "类别签名重复")
-    for variable, sort in context.items():
-        chk_id(variable, "语境变元")
-        if sort not in sorts:
-            raise SequentError("INVALID_LEAN_BINDING", "语境包含未声明类别")
-    inputs = record.get("in_exps")
-    if not isinstance(inputs, list):
-        raise SequentError("INVALID_LEAN_BINDING", "缺少已经检查的相继式输入")
-
-    expanded_inputs: list[Any] = []
-    available: set[tuple[Any, ...]] = set()
-    for expression in inputs:
-        expanded, sort = expand_and_check(expression, context, sorts, operators, {}, {}, available, set(), [0])
-        if sort != "Prop":
-            raise SequentError("INVALID_LEAN_BINDING", "相继式输入必须为命题")
-        expanded_inputs.append(expanded)
-        available |= collect_conj_dbs(to_debruijn(expanded, context))
-    output, sort = expand_and_check(record.get("out_exp"), context, sorts, operators, {}, {}, available, set(), [0])
-    if sort != "Prop":
-        raise SequentError("INVALID_LEAN_BINDING", "相继式输出必须为命题")
-    if curried_inputs:
-        formula: Any = output
-        for inp in reversed(expanded_inputs):
-            formula = ["imp", inp, formula]
-    else:
-        formula = seq_formula(expanded_inputs, output)
-
-    used_operators: set[str] = set()
-    used_sorts: set[str] = set()
-    quantifiers: set[str] = set()
-
-    def collect(expression: Any) -> None:
-        head = expression[0]
-        if head == "var":
-            return
-        if head == "app":
-            used_operators.add(expression[1])
-            children = expression[2]
-        elif head in {"forall", "exists", "exists_unique"}:
-            quantifiers.add(head)
-            used_sorts.add(expression[2])
-            children = [expression[3], expression[4]]
-        else:
-            children = expression[1:]
-        for child in children:
-            if child is not None:
-                collect(child)
-
-    collect(formula)
-    free_variables = sorted(set(context.keys()) | vars_in(formula))
-    used_sorts.update(context[name] for name in free_variables)
-
-    def_axioms: dict[str, Any] = {}
-    unclosed_defs = set(record.get("unclosed_def_funcs") or ())
-    processed_ops: set[str] = set()
-    spec_counter = [0]
-    while True:
-        pending_ops = sorted(used_operators - processed_ops)
-        if not pending_ops:
-            break
-        for name in pending_ops:
-            processed_ops.add(name)
-            signature = operators[name]
-            if signature.get("expanded_domain_conditions"):
-                raise SequentError("UNSUPPORTED_LEAN_BINDING", "偏算子的 Lean 证明绑定需要显式依赖类型，当前禁止按全函数绑定")
-            if name in unclosed_defs:
-                raise SequentError("UNSUPPORTED_LEAN_BINDING", "依赖未闭合开放前提的保守函数禁止按全域规格绑定至 Lean 证明")
-            used_sorts.update(signature["arg_sorts"])
-            if signature["ret_sort"] != "Prop":
-                used_sorts.add(signature["ret_sort"])
-            if signature.get("expanded_spec") is not None:
-                param_vars = [chk_id(pv, "定义形参") for pv in signature["param_vars"]]
-                result_var = chk_id(signature.get("result_var"), "定义结果变元")
-                fn_call = ["app", name, [["var", pv] for pv in param_vars]]
-                axiom_expr = subst_expr(signature["expanded_spec"], {result_var: fn_call}, spec_counter)
-                for pv, ps in reversed(list(zip(param_vars, signature["arg_sorts"]))):
-                    axiom_expr = ["forall", pv, ps, None, axiom_expr]
-                def_axioms[name] = axiom_expr
-                collect(axiom_expr)
-    if not (used_sorts <= sorts):
-        raise SequentError("INVALID_LEAN_BINDING", "算子签名引用未声明类别")
-
-    sort_list = sorted(used_sorts)
-    sort_names = {name: f"sort_{index}" for index, name in enumerate(sort_list)}
-    operator_names = {name: f"op_{index}" for index, name in enumerate(sorted(used_operators))}
-    def_names = {name: f"def_{index}" for index, name in enumerate(sorted(def_axioms))}
-    variable_names = {name: f"var_{index}" for index, name in enumerate(free_variables)}
-    bound_counter = [0]
-
-    def fresh_bound() -> str:
-        name = f"bound_{bound_counter[0]}"
-        bound_counter[0] += 1
-        return name
-
-    def render(expression: Any, bindings: dict[str, str]) -> str:
-        head = expression[0]
-        if head == "var":
-            return bindings[expression[1]]
-        if head == "app":
-            args = [render(arg, bindings) for arg in expression[2]]
-            return "(" + " ".join([operator_names[expression[1]], *args]) + ")" if args else operator_names[expression[1]]
-        if head == "eq":
-            return f"(_root_.Eq {render(expression[1], bindings)} {render(expression[2], bindings)})"
-        if head == "not":
-            return f"(_root_.Not {render(expression[1], bindings)})"
-        if head in {"and", "or"}:
-            connective = "_root_.And" if head == "and" else "_root_.Or"
-            flat_items: list[Any] = []
-            stack = list(reversed(expression[1:]))
-            while stack:
-                cur = stack.pop()
-                if isinstance(cur, list) and len(cur) >= 3 and cur[0] == head:
-                    stack.extend(reversed(cur[1:]))
-                else:
-                    flat_items.append(cur)
-            values = [render(item, bindings) for item in flat_items]
-            result = values[-1]
-            for value in reversed(values[:-1]):
-                result = f"({connective} {value} {result})"
-            return result
-        if head in {"imp", "iff"}:
-            left, right = render(expression[1], bindings), render(expression[2], bindings)
-            return f"({left} → {right})" if head == "imp" else f"(_root_.Iff {left} {right})"
-        if head not in {"forall", "exists", "exists_unique"}:
-            raise SequentError("UNSUPPORTED_LEAN_BINDING", f"不支持的 Lean 绑定语法: {head}")
-        variable, sort, dom_cond, body = expression[1:]
-        bound = fresh_bound()
-        local = {**bindings, variable: bound}
-        predicate = render(body, local)
-        if dom_cond is not None:
-            dom_text = render(dom_cond, local)
-            predicate = f"({dom_text} → {predicate})" if head == "forall" else f"(_root_.And {dom_text} {predicate})"
-        domain = sort_names[sort]
-        if head == "forall":
-            return f"(∀ ({bound} : {domain}), {predicate})"
-        if head == "exists":
-            return f"(_root_.Exists (fun ({bound} : {domain}) => {predicate}))"
-        return f"(binding_exists_unique {domain} (fun ({bound} : {domain}) => {predicate}))"
-
-    univ_names = [f"sb_u_{index}" for index in range(len(sort_list))]
-    binder_map: dict[str, str] = {}
-    default_order: list[str] = []
-    for index, name in enumerate(sort_list):
-        key = f"sort:{name}"
-        binder_map[key] = f"({sort_names[name]} : Type {univ_names[index]})"
-        default_order.append(key)
-    for name, lean_name in operator_names.items():
-        signature = operators[name]
-        argument_types = [sort_names[value] for value in signature["arg_sorts"]]
-        result_type = "Prop" if signature["ret_sort"] == "Prop" else sort_names[signature["ret_sort"]]
-        key = f"op:{name}"
-        binder_map[key] = f"({lean_name} : {' → '.join([*argument_types, result_type])})"
-        default_order.append(key)
-    for name in sorted(def_axioms):
-        key = f"def:{name}"
-        binder_map[key] = f"({def_names[name]} : {render(def_axioms[name], {})})"
-        default_order.append(key)
-    for name in free_variables:
-        key = f"var:{name}"
-        binder_map[key] = f"({variable_names[name]} : {sort_names[context[name]]})"
-        default_order.append(key)
-
-    if binder_order is not None:
-        if not isinstance(binder_order, list) or not all(isinstance(k, str) for k in binder_order):
-            raise SequentError("INVALID_LEAN_BINDING", "binder_order 必须为字符串数组")
-        if len(binder_order) != len(default_order) or set(binder_order) != set(default_order):
-            raise SequentError(
-                "INVALID_LEAN_BINDING",
-                f"binder_order 必须为全部绑定键的排列: expected={default_order}, actual={binder_order}",
-            )
-        ordered_keys = list(binder_order)
-    else:
-        ordered_keys = default_order
-    binders = [binder_map[k] for k in ordered_keys]
-
-    body_type = render(formula, variable_names)
-    expected_type = ("∀ " + " ".join(binders) + ", " + body_type) if binders else body_type
-    adapter_expr: str | None = None
-    if lean_adapter is not None:
-        adapter_expr = _validate_and_render_lean_adapter(
-            lean_adapter,
-            theorem=theorem,
-            sort_names=sort_names,
-            operator_names=operator_names,
-            def_names=def_names,
-            variable_names=variable_names,
-        )
-
-    hash_src = expected_type if adapter_expr is None else f"{expected_type}\n--adapter--\n{adapter_expr}"
-    digest = hashlib.sha256(hash_src.encode("utf-8")).hexdigest()
-    ns_name = f"SequentBoundCheck_{digest[:12]}"
-    bound_mod_name = f"SequentBound_{digest[:12]}"
-    univ_suffix = ".{" + ", ".join(univ_names) + "}" if univ_names else ""
-    unique_def = ""
-    if "exists_unique" in quantifiers:
-        unique_def = (
-            "def binding_exists_unique.{sb_uniq_u} (domain : Type sb_uniq_u) (predicate : domain → Prop) : Prop :=\n"
-            "  _root_.Exists (fun (value : domain) => _root_.And (predicate value) "
-            "(∀ (other : domain), predicate other → (_root_.Eq other value)))\n"
-        )
-    if adapter_expr is not None:
-        binder_clause = (" " + " ".join(binders)) if binders else ""
-        thm_decl = f"theorem bound_sequent{univ_suffix}{binder_clause} : {body_type} :=\n  {adapter_expr}\n"
-    else:
-        thm_decl = f"theorem bound_sequent{univ_suffix} : {expected_type} := _root_.{theorem}\n"
-    snippet = (
-        f"\nnamespace {ns_name}\n"
-        f"{unique_def}"
-        f"{thm_decl}"
-        f"end {ns_name}\n"
-    )
-    return {
-        "module": bound_mod_name,
-        "namespace": ns_name,
-        "theorem": theorem,
-        "expected_type": expected_type,
-        "expected_type_sha256": digest,
-        "witness_theorem": f"{ns_name}.bound_sequent",
-        "snippet": snippet,
-    }
-
-
-def _check_project_lean_source(path: Path) -> bool:
-    if not core.is_safe_local_path(path) or not path.is_file() or path.suffix != ".lean":
-        return False
-    if path.stem in BUILTIN_LEAN_MODULES:
-        return False
-    try:
-        raw_text = path.read_bytes().decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-    if raw_text.startswith("\ufeff"):
-        return False
-    cleaned = _strip_lean_comments_and_strings(raw_text)
-    if not re.search(r"(?m)^\s*set_option\s+autoImplicit\s+false\s*$", cleaned):
-        return False
-    if re.search(r"\b(?:namespace\s+CaeAxioms|SequentBoundCheck_|ObjectSequentBinding_)", cleaned):
-        return False
-    return True
-
-
-def _audit_project_lean_proof(
-    lean_file: Path,
-    *,
-    record: dict[str, Any],
-    theorem: str,
-    run_lean: bool,
-    lean_runner: Callable[..., dict[str, Any]] | None,
-    binder_order: list[str] | None = None,
-    lean_adapter: str | None = None,
-) -> dict[str, Any]:
-    binding = build_lean_witness(
-        record,
-        theorem,
-        lean_file.stem,
-        binder_order=binder_order,
-        lean_adapter=lean_adapter,
-    )
-    if not _check_project_lean_source(lean_file):
-        return {"ok": False, "compiled_lean_binding": False}
-    if not run_lean or lean_runner is None:
-        return {
-            "ok": True,
-            "compiled_lean_binding": False,
-            "lean_binding": {k: v for k, v in binding.items() if k != "snippet"},
-        }
-    orig_text = lean_file.read_text(encoding="utf-8")
-    with tempfile.TemporaryDirectory(prefix="cae-sequent-lean-") as td:
-        bound_file = Path(td) / f"{binding['module']}.lean"
-        bound_file.write_text(orig_text.rstrip() + "\n" + binding["snippet"], encoding="utf-8", newline="\n")
-        audit = lean_runner(
-            run_lean=True,
-            extra_targets=[(lean_file.stem, lean_file), (binding["module"], bound_file)],
-        )
-        kr = audit.get("kernel_report") if isinstance(audit, dict) else None
-        mod_map: dict[str, dict[str, Any]] = {}
-        if isinstance(kr, dict) and isinstance(kr.get("modules"), list):
-            for entry in kr["modules"]:
-                if isinstance(entry, dict) and isinstance(entry.get("module"), str):
-                    mod_map[entry["module"]] = entry
-        proj_mod = mod_map.get(lean_file.stem) or {}
-        bound_mod = mod_map.get(binding["module"]) or {}
-        proj_thms = set(proj_mod.get("theorem_names") or ())
-        bound_thms = set(bound_mod.get("theorem_names") or ())
-        compiled_ok = bool(
-            audit.get("ok") is True
-            and audit.get("lean_executed") is True
-            and proj_mod.get("ok") is True
-            and bound_mod.get("ok") is True
-            and theorem in proj_thms
-            and binding["witness_theorem"] in bound_thms
-        )
-        used_cae_consts: set[str] = set()
-        for mod_entry in (proj_mod, bound_mod):
-            du = mod_entry.get("decl_used_constants")
-            if isinstance(du, dict):
-                for clist in du.values():
-                    if isinstance(clist, list):
-                        for cname in clist:
-                            if isinstance(cname, str) and cname.startswith("CaeAxioms."):
-                                used_cae_consts.add(cname)
-        return {
-            "ok": bool(audit.get("ok")),
-            "compiled_lean_binding": compiled_ok,
-            "lean_binding": {k: v for k, v in binding.items() if k != "snippet"},
-            "audit_error": audit.get("error", ""),
-            "used_cae_constants": sorted(used_cae_consts),
-        }
-
-
-def _audit_builtin_lean_proof(
-    *,
-    record: dict[str, Any],
-    theorem: str,
-    run_lean: bool,
-    lean_runner: Callable[..., dict[str, Any]] | None,
-    binder_order: list[str] | None = None,
-    lean_adapter: str | None = None,
-) -> dict[str, Any]:
-    """对内置 Lean 4.36.0 公开定理执行精确类型绑定并在启用 --run-lean 时做内核重放。"""
-    binding = build_lean_witness(
-        record,
-        theorem,
-        "BuiltinBind",
-        curried_inputs=True,
-        binder_order=binder_order,
-        lean_adapter=lean_adapter,
-    )
-    bound_mod_name = f"SequentBuiltinBind_{binding['expected_type_sha256'][:12]}"
-    binding_meta = {k: v for k, v in binding.items() if k != "snippet"}
-    binding_meta["module"] = bound_mod_name
-    if not run_lean or lean_runner is None:
-        return {
-            "ok": True,
-            "compiled_lean_binding": False,
-            "lean_binding": binding_meta,
-            "audit_error": "",
-            "used_cae_constants": [],
-        }
-    header = (
-        "import CoreSignatures\n"
-        "import GeneratedLexicon\n"
-        "import CaseWitnesses\n\n"
-        "set_option autoImplicit false\n"
-    )
-    with tempfile.TemporaryDirectory(prefix="cae-sequent-builtin-") as td:
-        bound_file = Path(td) / f"{bound_mod_name}.lean"
-        bound_file.write_text(header + binding["snippet"], encoding="utf-8", newline="\n")
-        audit = lean_runner(
-            run_lean=True,
-            extra_targets=[(bound_mod_name, bound_file)],
-        )
-        kr = audit.get("kernel_report") if isinstance(audit, dict) else None
-        mod_map: dict[str, dict[str, Any]] = {}
-        if isinstance(kr, dict) and isinstance(kr.get("modules"), list):
-            for entry in kr["modules"]:
-                if isinstance(entry, dict) and isinstance(entry.get("module"), str):
-                    mod_map[entry["module"]] = entry
-        bound_mod = mod_map.get(bound_mod_name) or {}
-        bound_thms = set(bound_mod.get("theorem_names") or ())
-        compiled_ok = bool(
-            audit.get("ok") is True
-            and audit.get("lean_executed") is True
-            and bound_mod.get("ok") is True
-            and binding["witness_theorem"] in bound_thms
-        )
-        used_cae_consts: set[str] = set()
-        du = bound_mod.get("decl_used_constants")
-        if isinstance(du, dict):
-            for clist in du.values():
-                if isinstance(clist, list):
-                    for cname in clist:
-                        if isinstance(cname, str) and cname.startswith("CaeAxioms."):
-                            used_cae_consts.add(cname)
-        return {
-            "ok": bool(audit.get("ok")),
-            "compiled_lean_binding": compiled_ok,
-            "lean_binding": binding_meta,
-            "audit_error": audit.get("error", ""),
-            "used_cae_constants": sorted(used_cae_consts),
-        }
-
-
-def _resolve_axiom_dirs(
-    lean_dir: Path | None,
-    lexicon_dir: Path | None,
-) -> tuple[Path | None, Path | None]:
-    """补齐缺省的 lean_dir 与 lexicon_dir（优先互推，其次已分发技能目录或仓库模板目录）。"""
-    here = Path(__file__).resolve()
-    eff_lex = lexicon_dir
-    if eff_lex is None and lean_dir is not None:
-        cand = lean_dir.resolve().parent / "lexicon"
-        if (cand / "concepts.jsonl").is_file():
-            eff_lex = cand
-    if eff_lex is None:
-        for cand in (
-            here.parent.parent / "lexicon",
-            here.parent.parent.parent / "template" / "skills" / "cae-axioms" / "lexicon",
-        ):
-            if (cand / "concepts.jsonl").is_file():
-                eff_lex = cand
-                break
-
-    eff_lean = lean_dir
-    if eff_lean is None and eff_lex is not None:
-        cand = eff_lex.resolve().parent / "lean"
-        if (cand / "CoreSignatures.lean").is_file():
-            eff_lean = cand
-    if eff_lean is None:
-        for cand in (
-            here.parent.parent / "lean",
-            here.parent.parent.parent / "template" / "skills" / "cae-axioms" / "lean",
-        ):
-            if (cand / "CoreSignatures.lean").is_file():
-                eff_lean = cand
-                break
-    return eff_lean, eff_lex
-
-
-def _load_axiom_catalog(
-    lean_dir: Path | None,
-    lexicon_dir: Path | None,
-) -> dict[str, Any]:
-    """加载受控词条索引、单向传递假设锥、互斥爆炸规则与内置 Lean 4.36.0 公开定理及声明的扇区映射。"""
-    by_cid: dict[str, dict[str, Any]] = {}
-    closure: dict[str, dict[str, Any]] = {}
-    mutex_hypotheses: list[dict[str, Any]] = []
-    if lexicon_dir is not None and (lexicon_dir / "concepts.jsonl").is_file():
-        vlex = lexicon_engine.verify_lexicon(lexicon_dir)
-        by_cid = dict(vlex.get("by_cid") or {})
-        closure = dict(vlex.get("closure") or {})
-        mutex_hypotheses = list(vlex.get("mutex_hypotheses") or [])
-
-    theorem_facets: dict[str, str] = {}
-    decl_facets: dict[str, str] = dict(lexicon_engine.CORE_DECL_FACETS)
-    decl_hyp_cones: dict[str, set[str]] = {}
-
-    gen_re = re.compile(r"^(?:Concept|Pred|Hyp|thm|hyp)_(h_[0-9a-f]{12})(?:_nonempty)?$")
-    for cid, node in by_cid.items():
-        cat = str(node.get("cat") or "").strip()
-        facets = list(node.get("facets") or [])
-        primary_facet = facets[0] if facets else ""
-        if primary_facet not in lexicon_engine.VALID_ACTIVE_FACETS:
-            continue
-        n_hyps = set(closure.get(cid, {}).get("inherited_hypotheses", ()))
-        if cat == "H":
-            n_hyps.add(cid)
-
-        if cat == "T":
-            qname = f"CaeAxioms.Generated.thm_{cid}"
-            theorem_facets[qname] = primary_facet
-            decl_facets[qname] = primary_facet
-            decl_hyp_cones[qname] = set(n_hyps)
-        elif cat == "H":
-            qhyp = f"CaeAxioms.Generated.Hyp_{cid}"
-            qne = f"CaeAxioms.Generated.hyp_{cid}_nonempty"
-            decl_facets[qhyp] = primary_facet
-            theorem_facets[qne] = primary_facet
-            decl_facets[qne] = primary_facet
-            decl_hyp_cones[qhyp] = set(n_hyps)
-            decl_hyp_cones[qne] = set(n_hyps)
-        elif cat in ("P", "D"):
-            for qd in (f"CaeAxioms.Generated.Concept_{cid}", f"CaeAxioms.Generated.Pred_{cid}"):
-                decl_facets[qd] = primary_facet
-                decl_hyp_cones[qd] = set(n_hyps)
-
-        # 单源回溯 CoreSignatures 中的 H 结构体与 T 定理主调用符号的假设锥
-        lsig = node.get("lean_sig") if isinstance(node.get("lean_sig"), dict) else {}
-        if cat == "H":
-            for fld in lsig.get("fields") or ():
-                ftype = str(fld.get("type") or "")
-                for sym in _CAE_SYMBOL_RE.findall(ftype):
-                    if sym.startswith("CaeAxioms.Core."):
-                        decl_hyp_cones.setdefault(sym, set()).update(n_hyps)
-        elif cat == "T" and n_hyps:
-            body_head = str(lsig.get("body") or "").strip().split(" ", 1)[0]
-            if body_head.startswith("CaeAxioms.Core."):
-                decl_hyp_cones.setdefault(body_head, set()).update(n_hyps)
-
-    if lean_dir is not None and lean_dir.is_dir():
-        extracted_thms = lexicon_engine.extract_lean_public_theorems(lean_dir)
-        for thm in extracted_thms:
-            resolved = lexicon_engine._resolve_theorem_facet(thm, by_cid)
-            if resolved in lexicon_engine.VALID_ACTIVE_FACETS:
-                theorem_facets[thm] = resolved
-                decl_facets.setdefault(thm, resolved)
-        extracted_decls = lexicon_engine.extract_lean_public_decls(lean_dir)
-        for dname in extracted_decls:
-            resolved = lexicon_engine._resolve_theorem_facet(dname, by_cid)
-            if resolved in lexicon_engine.VALID_ACTIVE_FACETS:
-                decl_facets.setdefault(dname, resolved)
-
-    return {
-        "by_cid": by_cid,
-        "closure": closure,
-        "mutex_hypotheses": mutex_hypotheses,
-        "theorem_facets": theorem_facets,
-        "decl_facets": decl_facets,
-        "decl_hyp_cones": decl_hyp_cones,
-    }
-
-
-def _resolve_cae_symbol_meta(symbol: str, catalog: dict[str, Any]) -> tuple[str | None, set[str]]:
-    """将 CaeAxioms.* 常量名（含结构体字段投影或构造函数）映射至其归属扇区与关联假设锥。"""
-    decl_facets: dict[str, str] = catalog.get("decl_facets") or {}
-    decl_hyps: dict[str, set[str]] = catalog.get("decl_hyp_cones") or {}
-    if symbol in decl_facets or symbol in decl_hyps:
-        return decl_facets.get(symbol), set(decl_hyps.get(symbol, ()))
-    parts = symbol.split(".")
-    while len(parts) > 3:
-        parts = parts[:-1]
-        parent = ".".join(parts)
-        if parent in decl_facets or parent in decl_hyps:
-            return decl_facets.get(parent), set(decl_hyps.get(parent, ()))
-    return None, set()
-
-
-def _enforce_policy_on_symbol(
-    sym: str,
-    facet: str | None,
-    hyps: set[str],
-    label: str,
-    *,
-    logic_root_only: bool,
-    pure_math_only: bool,
-    allowed_hypotheses: set[str] | None,
-    referenced_facets: set[str],
-    referenced_hyps: set[str],
-) -> None:
-    if facet is not None:
-        referenced_facets.add(facet)
-        if logic_root_only and facet != lexicon_engine.LOGIC_ROOT_FACET:
-            raise SequentError(
-                "LOGIC_ROOT_CARRIER_LEAK",
-                f"{label} 声明了 logic_root_only，禁止引用非纯逻辑根扇区 ({facet}) 的内置符号 {sym!r}",
-            )
-    if hyps:
-        referenced_hyps.update(hyps)
-        if pure_math_only:
-            raise SequentError(
-                "PURE_MATH_HYPOTHESIS_LEAK",
-                f"{label} 声明了 pure_math_only，禁止引入经验/建模假设锥 {sorted(hyps)}（来自 {sym!r}）",
-            )
-        if allowed_hypotheses is not None:
-            undeclared = sorted(hyps - allowed_hypotheses)
-            if undeclared:
-                raise SequentError(
-                    "UNDECLARED_HYPOTHESIS_CONE",
-                    f"{label} 的内置符号 {sym!r} 引入未在 allowed_hypotheses 中声明的假设 {undeclared}",
-                )
-
-
-def _validate_concept_cids(
-    raw_cids: Any,
-    label: str,
-    catalog: dict[str, Any],
-    *,
-    logic_root_only: bool,
-    pure_math_only: bool,
-    allowed_hypotheses: set[str] | None,
-    referenced_facets: set[str],
-    referenced_hyps: set[str],
-) -> list[str]:
-    """校验 IR 顶层或步骤级 concept_cids：存在性、纯逻辑根/纯数学与假设锥约束。"""
-    if not isinstance(raw_cids, list) or not all(isinstance(x, str) and x.strip() for x in raw_cids):
-        raise SequentError("INVALID_SCHEMA", f"{label} concept_cids 必须为非空字符串数组")
-    by_cid: dict[str, dict[str, Any]] = catalog.get("by_cid") or {}
-    closure: dict[str, dict[str, Any]] = catalog.get("closure") or {}
-    validated: list[str] = []
-    for raw_cid in raw_cids:
-        cid = raw_cid.strip()
-        node = by_cid.get(cid)
-        if node is None:
-            raise SequentError("UNKNOWN_CONCEPT_CID", f"{label} 引用未知受控词条 CID: {cid!r}")
-        cat = str(node.get("cat") or "").strip()
-        facets = list(node.get("facets") or [])
-        if logic_root_only and facets != [lexicon_engine.LOGIC_ROOT_FACET]:
-            raise SequentError(
-                "LOGIC_ROOT_CARRIER_LEAK",
-                f"{label} 声明了 logic_root_only，禁止引用非纯逻辑根词条 {cid!r}（{node.get('name_zh', '')}，facets={facets}）",
-            )
-        referenced_facets.update(facets)
-        n_hyps = set(closure.get(cid, {}).get("inherited_hypotheses", ()))
-        if cat == "H":
-            n_hyps.add(cid)
-        if n_hyps:
-            referenced_hyps.update(n_hyps)
-            if pure_math_only:
-                raise SequentError(
-                    "PURE_MATH_HYPOTHESIS_LEAK",
-                    f"{label} 声明了 pure_math_only，禁止引用带建模假设锥 {sorted(n_hyps)} 的词条 {cid!r}（{node.get('name_zh', '')}）",
-                )
-            if allowed_hypotheses is not None:
-                undeclared = sorted(n_hyps - allowed_hypotheses)
-                if undeclared:
-                    raise SequentError(
-                        "UNDECLARED_HYPOTHESIS_CONE",
-                        f"{label} 引用词条 {cid!r}（{node.get('name_zh', '')}）携带未在 allowed_hypotheses 中声明的假设 {undeclared}",
-                    )
-        validated.append(cid)
-    return validated
-
-
-def _check_chain_explosion(referenced_hyps: set[str], catalog: dict[str, Any] | None) -> None:
-    """检查当前推导链联合假设锥是否命中互斥前提对；命中则按爆炸原理立即阻断。"""
-    if not referenced_hyps or not catalog:
-        return
-    conflicts = lexicon_engine.find_mutex_conflicts(
-        referenced_hyps,
-        {"mutex_hypotheses": catalog.get("mutex_hypotheses") or []},
-    )
-    if conflicts:
-        by_cid = catalog.get("by_cid") or {}
-        c0 = conflicts[0]
-        na = str((by_cid.get(c0["cid_a"]) or {}).get("name_zh") or c0["cid_a"])
-        nb = str((by_cid.get(c0["cid_b"]) or {}).get("name_zh") or c0["cid_b"])
-        raise SequentError(
-            "CHAIN_HYPOTHESIS_CONTRADICTION",
-            f"推导链联合假设锥同时包含互斥前提 {na} ({c0['cid_a']}) 与 {nb} ({c0['cid_b']})，触发爆炸原理: {c0.get('reason_zh', '')}",
-        )
-
-
-def _verify_object_proof_step(
-    sid: str,
-    st: dict[str, Any],
-    rec: dict[str, Any],
-    proj: Path,
-    builtin_hashes: set[str],
-    *,
-    run_lean: bool,
-    lean_runner: Callable[..., dict[str, Any]] | None,
-    catalog: dict[str, Any] | None = None,
-    logic_root_only: bool = False,
-    pure_math_only: bool = False,
-    allowed_hypotheses: set[str] | None = None,
-    referenced_facets: set[str] | None = None,
-    referenced_hyps: set[str] | None = None,
-) -> tuple[dict[str, Any] | None, bool]:
-    """校验 object_proof 节点；返回 (可选未衔接断口, 是否完成 Lean 4.36.0 内核编译绑定)。"""
-    op_spec = st.get("proof") if isinstance(st.get("proof"), dict) else {}
-    raw_mod = op_spec.get("lean_module")
-    if raw_mod is not None and not isinstance(raw_mod, str):
-        raise SequentError("INVALID_LEAN_BINDING", f"步骤 {sid!r} lean_module 必须为字符串")
-    mod_name = raw_mod or ""
-    kind = op_spec.get("kind")
-    if not isinstance(kind, str):
-        raise SequentError("UNKNOWN_PROOF_KIND", f"步骤 {sid!r} 缺少合法字符串类型的 object_proof kind")
-    st_ctx_raw = st.get("context", [])
-    eff_catalog = catalog or {
-        "by_cid": {},
-        "closure": {},
-        "mutex_hypotheses": [],
-        "theorem_facets": {},
-        "decl_facets": dict(lexicon_engine.CORE_DECL_FACETS),
-        "decl_hyp_cones": {},
-    }
-    ref_facets = referenced_facets if referenced_facets is not None else set()
-    ref_hyps = referenced_hyps if referenced_hyps is not None else set()
-
-    if mod_name in BUILTIN_LEAN_MODULES:
-        raise SequentError(
-            "BUILTIN_MODULE_SUBSTITUTION_BLOCKED",
-            f"禁止以内置签名模块 {mod_name!r} 替代独立对象级证明",
-        )
-    if kind == "builtin_lean_theorem":
-        if set(op_spec) - {"kind", "theorem", "binder_order", "lean_adapter"} or "theorem" not in op_spec:
-            raise SequentError("INVALID_LEAN_BINDING", "builtin_lean_theorem 仅允许声明 kind、theorem 与可选 binder_order/lean_adapter 字段")
-        thm = checked_lean_name(op_spec.get("theorem"))
-        thm_facet = (eff_catalog.get("theorem_facets") or {}).get(thm)
-        if not thm_facet:
-            raise SequentError("UNKNOWN_BUILTIN_THEOREM", f"内置 Lean 4.36.0 公开定理目录中不存在: {thm!r}")
-        _, thm_hyps = _resolve_cae_symbol_meta(thm, eff_catalog)
-        _enforce_policy_on_symbol(
-            thm, thm_facet, thm_hyps, f"步骤 {sid!r} 内置定理",
-            logic_root_only=logic_root_only,
-            pure_math_only=pure_math_only,
-            allowed_hypotheses=allowed_hypotheses,
-            referenced_facets=ref_facets,
-            referenced_hyps=ref_hyps,
-        )
-        raw_adapter = op_spec.get("lean_adapter")
-        if raw_adapter is not None:
-            if not isinstance(raw_adapter, str):
-                raise SequentError("INVALID_LEAN_ADAPTER", "lean_adapter 必须为字符串")
-            for sym in _CAE_SYMBOL_RE.findall(raw_adapter):
-                sym_fac, sym_hyps = _resolve_cae_symbol_meta(sym, eff_catalog)
-                _enforce_policy_on_symbol(
-                    sym, sym_fac, sym_hyps, f"步骤 {sid!r} lean_adapter",
-                    logic_root_only=logic_root_only,
-                    pure_math_only=pure_math_only,
-                    allowed_hypotheses=allowed_hypotheses,
-                    referenced_facets=ref_facets,
-                    referenced_hyps=ref_hyps,
-                )
-        laud = _audit_builtin_lean_proof(
-            record=rec,
-            theorem=thm,
-            run_lean=run_lean,
-            lean_runner=lean_runner,
-            binder_order=op_spec.get("binder_order"),
-            lean_adapter=raw_adapter,
-        )
-        for used_c in laud.get("used_cae_constants") or ():
-            sym_fac, sym_hyps = _resolve_cae_symbol_meta(used_c, eff_catalog)
-            _enforce_policy_on_symbol(
-                used_c, sym_fac, sym_hyps, f"步骤 {sid!r} 内核重放依赖",
-                logic_root_only=logic_root_only,
-                pure_math_only=pure_math_only,
-                allowed_hypotheses=allowed_hypotheses,
-                referenced_facets=ref_facets,
-                referenced_hyps=ref_hyps,
-            )
-        rec["static_lean_ok"] = bool(laud.get("ok"))
-        if not laud.get("compiled_lean_binding"):
-            return (
-                {
-                    "gap_id": f"gap:{sid}:lean_proof",
-                    "step_id": sid,
-                    "kind": "UNVERIFIED_OBJECT_PROOF",
-                    "reason": "所指内置定理尚未通过受审相继式精确类型绑定与 Lean 4.36.0 内核重放审计",
-                    "context": st_ctx_raw,
-                    "formula": seq_formula(rec["in_exps"], rec["out_exp"]),
-                },
-                False,
-            )
-        rec["lean_binding"] = {**laud["lean_binding"], "builtin_theorem_facet": thm_facet}
-        rec["_lean_proof_info"] = {
-            "kind": "builtin_lean_theorem",
-            "theorem": thm,
-            "curried_inputs": True,
-            "binder_order": op_spec.get("binder_order"),
-            "lean_adapter": raw_adapter,
-        }
-        return None, True
-
-    if kind == "lean_file":
-        if set(op_spec) - {"kind", "file", "theorem", "lean_module", "binder_order", "lean_adapter"}:
-            raise SequentError("INVALID_LEAN_BINDING", "Lean 证明仅允许文件、定理名、模块标识与可选 binder_order/lean_adapter，禁止自行重定义受审类型")
-        rel_f = str(op_spec.get("file") or "")
-        thm = checked_lean_name(op_spec.get("theorem"))
-        if not rel_f or ".." in Path(rel_f).parts or Path(rel_f).is_absolute():
-            raise SequentError("INVALID_PROOF_FILE", f"非法证明文件路径: {rel_f!r}")
-        proj_res = _require_safe_path(proj, "项目根目录").resolve()
-        lf = _require_safe_path(proj_res / rel_f, "项目 Lean 证明").resolve()
-        if not lf.is_relative_to(proj_res) or not lf.is_file() or lf.suffix != ".lean":
-            raise SequentError("INVALID_PROOF_FILE", f"缺失、非 .lean 或越界证明文件: {rel_f!r}")
-        if mod_name and mod_name != lf.stem:
-            raise SequentError("INVALID_LEAN_BINDING", "证明模块标识与文件名不一致")
-        raw_b = lf.read_bytes()
-        try:
-            cleaned_l = _strip_lean_comments_and_strings(raw_b.decode("utf-8"))
-        except UnicodeDecodeError as uexc:
-            raise SequentError("INVALID_UTF8", f"证明文件 {rel_f!r} 非有效 UTF-8: {uexc}") from uexc
-        file_sha = hashlib.sha256(raw_b).hexdigest()
-        if (
-            lf.stem in BUILTIN_LEAN_MODULES
-            or file_sha in builtin_hashes
-            or re.search(r"\b(?:namespace\s+CaeAxioms|SequentBoundCheck_|ObjectSequentBinding_)", cleaned_l)
-        ):
-            raise SequentError(
-                "BUILTIN_MODULE_SUBSTITUTION_BLOCKED",
-                f"检测到复用内置命名空间或复制内置模块替代对象级证明: {rel_f!r}",
-            )
-        raw_adapter = op_spec.get("lean_adapter")
-        if raw_adapter is not None and not isinstance(raw_adapter, str):
-            raise SequentError("INVALID_LEAN_ADAPTER", "lean_adapter 必须为字符串")
-        for sym in _CAE_SYMBOL_RE.findall(cleaned_l + "\n" + (raw_adapter or "")):
-            sym_fac, sym_hyps = _resolve_cae_symbol_meta(sym, eff_catalog)
-            _enforce_policy_on_symbol(
-                sym, sym_fac, sym_hyps, f"证明文件 {rel_f!r}",
-                logic_root_only=logic_root_only,
-                pure_math_only=pure_math_only,
-                allowed_hypotheses=allowed_hypotheses,
-                referenced_facets=ref_facets,
-                referenced_hyps=ref_hyps,
-            )
-        laud = _audit_project_lean_proof(
-            lf,
-            record=rec,
-            theorem=thm,
-            run_lean=run_lean,
-            lean_runner=lean_runner,
-            binder_order=op_spec.get("binder_order"),
-            lean_adapter=raw_adapter,
-        )
-        for used_c in laud.get("used_cae_constants") or ():
-            sym_fac, sym_hyps = _resolve_cae_symbol_meta(used_c, eff_catalog)
-            _enforce_policy_on_symbol(
-                used_c, sym_fac, sym_hyps, f"对象证明 {thm!r} 内核重放依赖",
-                logic_root_only=logic_root_only,
-                pure_math_only=pure_math_only,
-                allowed_hypotheses=allowed_hypotheses,
-                referenced_facets=ref_facets,
-                referenced_hyps=ref_hyps,
-            )
-        rec["static_lean_ok"] = bool(laud.get("ok"))
-        if not laud.get("compiled_lean_binding"):
-            return (
-                {
-                    "gap_id": f"gap:{sid}:lean_proof",
-                    "step_id": sid,
-                    "kind": "UNVERIFIED_OBJECT_PROOF",
-                    "reason": "所指定理尚未通过受审相继式精确类型绑定与 Lean 4.36.0 内核重放审计",
-                    "context": st_ctx_raw,
-                    "formula": seq_formula(rec["in_exps"], rec["out_exp"]),
-                },
-                False,
-            )
-        rec["lean_binding"] = laud["lean_binding"]
-        rec["_lean_proof_info"] = {
-            "kind": "lean_file",
-            "file": lf,
-            "theorem": thm,
-            "curried_inputs": False,
-            "binder_order": op_spec.get("binder_order"),
-            "lean_adapter": raw_adapter,
-        }
-        return None, True
-
-    if kind == "finite_exhaustive_probe":
-        return (
-            {
-                "gap_id": f"gap:{sid}:script",
-                "step_id": sid,
-                "kind": "UNTRUSTED_SCRIPT_PROOF",
-                "reason": "外部脚本探针请求不执行且不提供证明效力，须改用顶层声明式有限模型",
-                "context": st_ctx_raw,
-                "formula": seq_formula(rec["in_exps"], rec["out_exp"]),
-            },
-            False,
-        )
-
-    if kind == "finite_model":
-        if set(op_spec) != {"kind"} or rec.get("finite_model") is None:
-            return (
-                {
-                    "gap_id": f"gap:{sid}:finite_binding",
-                    "step_id": sid,
-                    "kind": "MISSING_FINITE_MODEL_BINDING",
-                    "reason": "声明有限模型正证须绑定顶层 finite_model，单步自带模型不能证明任意类别上的命题",
-                    "context": st_ctx_raw,
-                    "formula": seq_formula(rec["in_exps"], rec["out_exp"]),
-                },
-                False,
-            )
-        result = evaluate_finite_sequent(rec["finite_model"], rec, exhaustive=True)
-        rec["finite_model_verification"] = result
-        if not result["positive_verified"]:
-            return (
-                {
-                    "gap_id": f"gap:{sid}:finite_check",
-                    "step_id": sid,
-                    "kind": "FINITE_MODEL_COUNTEREXAMPLE" if result["countermodel_found"] else "FINITE_MODEL_VACUOUS",
-                    "reason": "声明有限解释下未取得非空真穷举有效结论",
-                    "context": st_ctx_raw,
-                    "formula": seq_formula(rec["in_exps"], rec["out_exp"]),
-                },
-                False,
-            )
-        return None, False
-
-    raise SequentError("UNKNOWN_PROOF_KIND", f"未知 object_proof 类型: {kind!r}")
-
-
-# ---------------------------------------------------------------------------
-# 反模型探针、作用域隔离与前提赤字汇总
-# ---------------------------------------------------------------------------
 
 def _target_claim_record(
     target_id: str,
@@ -2143,10 +372,6 @@ def _summarize_result(
     }
 
 
-# ---------------------------------------------------------------------------
-# 标准签名规则与主拼装内核
-# ---------------------------------------------------------------------------
-
 def _ill_formed(code: str, msg: str, gaps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return {
         "ok": False,
@@ -2316,560 +541,6 @@ def _check_standard_rule(
     return f"未知标准签名规则: {rule!r}"
 
 
-def _compile_dag_to_lean(
-    target_id: str,
-    topo_steps: list[str],
-    steps_by_id: dict[str, dict[str, Any]],
-    step_records: dict[str, dict[str, Any]],
-    open_premises: dict[str, dict[str, Any]],
-    claimed_specs: list[tuple[set[tuple[str, str]], tuple[Any, ...]]],
-    claimed_list: list[dict[str, Any]],
-    ops: dict[str, dict[str, Any]],
-    func_defs: dict[str, dict[str, Any]],
-    lean_runner: Callable[..., dict[str, Any]],
-) -> dict[str, Any]:
-    """将无前提赤字的多步 standard_sig / object_proof 推导图综合编译为单一 Lean 4.36.0 定理并经 KernelAudit.lean 内核重放。"""
-    target_cone: set[str] = set()
-    stack = [target_id]
-    while stack:
-        cur = stack.pop()
-        if cur in target_cone:
-            continue
-        target_cone.add(cur)
-        stack.extend(step_records[cur]["deps"])
-    cone_topo = [sid for sid in topo_steps if sid in target_cone]
-
-    # 若包含带定义域条件的偏算子，保守跳过组合编译（偏算子需显式依赖类型编码）
-    used_ops: set[str] = set()
-    used_sorts: set[str] = set()
-    used_quantifiers: set[str] = set()
-    used_def_funcs: set[str] = set()
-
-    def _collect_ast(expr: Any) -> None:
-        if not isinstance(expr, list) or not expr:
-            return
-        head = expr[0]
-        if head == "var":
-            return
-        if head == "app":
-            opn = expr[1]
-            if opn in func_defs:
-                used_def_funcs.add(opn)
-            else:
-                used_ops.add(opn)
-            for arg in expr[2]:
-                _collect_ast(arg)
-        elif head in {"forall", "exists", "exists_unique"}:
-            used_quantifiers.add(head)
-            used_sorts.add(expr[2])
-            if expr[3] is not None:
-                _collect_ast(expr[3])
-            _collect_ast(expr[4])
-        else:
-            for child in expr[1:]:
-                if isinstance(child, list):
-                    _collect_ast(child)
-
-    # 仅收集目标锥内实际引用的开放前提及其对应的宣称前提，避免 unused_premise_decls
-    op_to_cp_idx: dict[str, int] = {}
-    used_cp_indices: list[int] = []
-    for sid in cone_topo:
-        if sid in open_premises:
-            op = open_premises[sid]
-            matched_idx = next(
-                (
-                    i
-                    for i, (c_items, c_db) in enumerate(claimed_specs)
-                    if op["sequent_db"] == c_db and c_items.issubset(set(op["ctx_map"].items()))
-                ),
-                None,
-            )
-            if matched_idx is None:
-                return {"compiled": False, "reason": f"开放前提 {sid!r} 未匹配宣称前提"}
-            op_to_cp_idx[sid] = matched_idx
-            if matched_idx not in used_cp_indices:
-                used_cp_indices.append(matched_idx)
-
-    # 汇总共享自由变元语境（目标语境中被目标锥自由使用或见证引用的变元 + 已用开放前提的自由变元）
-    cone_referenced_vars: set[str] = set(vars_in(step_records[target_id]["out_exp"]))
-    for oid in op_to_cp_idx:
-        cone_referenced_vars |= vars_in(open_premises[oid]["sequent_expr"])
-    for sid in cone_topo:
-        srec = step_records[sid]
-        cone_referenced_vars |= set(srec.get("free_vars") or ())
-        if srec.get("exp_witness") is not None:
-            cone_referenced_vars |= vars_in(srec["exp_witness"])
-        if srec.get("exp_schema_pat") is not None:
-            cone_referenced_vars |= vars_in(srec["exp_schema_pat"])
-        for da in srec.get("exp_def_args") or ():
-            cone_referenced_vars |= vars_in(da)
-    shared_ctx: dict[str, str] = {}
-    for v, s in step_records[target_id]["ctx"].items():
-        if v in cone_referenced_vars:
-            shared_ctx[v] = s
-    for oid in op_to_cp_idx:
-        op = open_premises[oid]
-        for v in sorted(vars_in(op["sequent_expr"])):
-            s = op["ctx_map"][v]
-            if shared_ctx.setdefault(v, s) != s:
-                return {"compiled": False, "reason": "共享自由变元存在同名异类冲突"}
-
-    for sid in cone_topo:
-        rec = step_records[sid]
-        for v, s in rec["ctx"].items():
-            if v in rec["free_vars"] or v in shared_ctx:
-                used_sorts.add(s)
-        for inp in rec["in_exps"]:
-            _collect_ast(inp)
-        _collect_ast(rec["out_exp"])
-        if rec.get("exp_witness") is not None:
-            _collect_ast(rec["exp_witness"])
-        if rec.get("exp_schema_pat") is not None:
-            _collect_ast(rec["exp_schema_pat"])
-        for da in rec.get("exp_def_args") or ():
-            _collect_ast(da)
-
-    for fn in list(used_def_funcs):
-        fdef = func_defs[fn]
-        if fdef.get("expanded_domain_conditions"):
-            return {"compiled": False, "reason": f"带定义域前提的保守函数 {fn!r} 暂不支持组合 DAG 编译"}
-        used_sorts.update(fdef["arg_sorts"])
-        used_sorts.add(fdef["ret_sort"])
-        _collect_ast(fdef["expanded_spec"])
-
-    for opn in sorted(used_ops):
-        sig = ops[opn]
-        if sig.get("expanded_domain_conditions"):
-            return {"compiled": False, "reason": f"偏算子 {opn!r} 暂不支持组合 DAG 编译"}
-        used_sorts.update(sig["arg_sorts"])
-        if sig["ret_sort"] != "Prop":
-            used_sorts.add(sig["ret_sort"])
-
-    for v, s in shared_ctx.items():
-        used_sorts.add(s)
-
-    sort_list = sorted(used_sorts)
-    sort_names = {name: f"sort_{i}" for i, name in enumerate(sort_list)}
-    op_list = sorted(used_ops)
-    op_names = {name: f"op_{i}" for i, name in enumerate(op_list)}
-    def_fn_names = {name: f"fn_{i}" for i, name in enumerate(sorted(used_def_funcs))}
-    shared_var_list = sorted(shared_ctx.keys())
-    var_names = {name: f"var_{i}" for i, name in enumerate(shared_var_list)}
-    bound_counter = [0]
-
-    def _fresh_b() -> str:
-        nm = f"b_{bound_counter[0]}"
-        bound_counter[0] += 1
-        return nm
-
-    def _render(expr: Any, env: dict[str, str]) -> str:
-        head = expr[0]
-        if head == "var":
-            return env[expr[1]]
-        if head == "app":
-            fn = expr[1]
-            head_sym = def_fn_names[fn] if fn in def_fn_names else op_names[fn]
-            args = [_render(a, env) for a in expr[2]]
-            return "(" + " ".join([head_sym, *args]) + ")" if args else head_sym
-        if head == "eq":
-            return f"(_root_.Eq {_render(expr[1], env)} {_render(expr[2], env)})"
-        if head == "not":
-            return f"(_root_.Not {_render(expr[1], env)})"
-        if head in {"and", "or"}:
-            conn = "_root_.And" if head == "and" else "_root_.Or"
-            flat: list[Any] = []
-            st_items = list(reversed(expr[1:]))
-            while st_items:
-                cur_it = st_items.pop()
-                if isinstance(cur_it, list) and len(cur_it) >= 3 and cur_it[0] == head:
-                    st_items.extend(reversed(cur_it[1:]))
-                else:
-                    flat.append(cur_it)
-            vals = [_render(it, env) for it in flat]
-            res = vals[-1]
-            for val in reversed(vals[:-1]):
-                res = f"({conn} {val} {res})"
-            return res
-        if head in {"imp", "iff"}:
-            l_s, r_s = _render(expr[1], env), _render(expr[2], env)
-            return f"({l_s} → {r_s})" if head == "imp" else f"(_root_.Iff {l_s} {r_s})"
-        if head in {"forall", "exists", "exists_unique"}:
-            bv, bs, dom_c, body = expr[1:]
-            bname = _fresh_b()
-            loc = {**env, bv: bname}
-            pred = _render(body, loc)
-            if dom_c is not None:
-                d_txt = _render(dom_c, loc)
-                pred = f"({d_txt} → {pred})" if head == "forall" else f"(_root_.And {d_txt} {pred})"
-            dom = sort_names[bs]
-            if head == "forall":
-                return f"(∀ ({bname} : {dom}), {pred})"
-            if head == "exists":
-                return f"(_root_.Exists (fun ({bname} : {dom}) => {pred}))"
-            return f"(dag_exists_unique {dom} (fun ({bname} : {dom}) => {pred}))"
-        raise SequentError("UNSUPPORTED_LEAN_BINDING", f"组合 DAG 编译不支持的表达式节点: {head}")
-
-    def _flatten_and_list(expr: Any) -> list[Any]:
-        if isinstance(expr, list) and len(expr) >= 3 and expr[0] == "and":
-            out_a: list[Any] = []
-            for ch in expr[1:]:
-                out_a.extend(_flatten_and_list(ch))
-            return out_a
-        return [expr]
-
-    def _build_conj_proof(terms: list[str]) -> str:
-        res = terms[-1]
-        for t in reversed(terms[:-1]):
-            res = f"(_root_.And.intro {t} {res})"
-        return res
-
-    # 收集外部 lean_file 源码片段（若目标锥含 lean_file 节点）
-    inlined_sources: list[str] = []
-    seen_files: set[Path] = set()
-    for sid in cone_topo:
-        pinfo = step_records[sid].get("_lean_proof_info")
-        if isinstance(pinfo, dict) and pinfo.get("kind") == "lean_file":
-            lf = pinfo.get("file")
-            if isinstance(lf, Path) and lf not in seen_files:
-                seen_files.add(lf)
-                src_lines = [
-                    ln for ln in lf.read_text(encoding="utf-8").splitlines()
-                    if not re.match(r"^\s*(?:import\s+|set_option\s+autoImplicit\s+false\s*$)", ln)
-                ]
-                inlined_sources.append("\n".join(src_lines))
-
-    # 构造逐步 let/have 证明体
-    step_lean_names: dict[str, str] = {}
-    step_extra_vars: dict[str, list[str]] = {}
-    proof_lines: list[str] = []
-    defined_funcs_emitted: set[str] = set()
-    cp_lean_names = {cp_i: f"cp_{idx}" for idx, cp_i in enumerate(used_cp_indices)}
-
-    def _emit_ready_func_defs() -> None:
-        for fn in sorted(used_def_funcs - defined_funcs_emitted):
-            uid = func_defs[fn]["uniqueness_step_id"]
-            if uid in step_lean_names:
-                fdef = func_defs[fn]
-                u_extra = step_extra_vars[uid]
-                p_binders = " ".join(f"(fp_{k} : {sort_names[ps]})" for k, ps in enumerate(fdef["arg_sorts"]))
-                u_args = []
-                # uid 的 context 顺序与 fdef["param_vars"] 对齐
-                u_ctx_keys = list(step_records[uid]["ctx"].keys())
-                idx_by_uvar = {uv: k for k, uv in enumerate(u_ctx_keys)}
-                for ev in u_extra:
-                    u_args.append(f"fp_{idx_by_uvar[ev]}")
-                u_call = "(" + " ".join([step_lean_names[uid], *u_args]) + ")" if u_args else step_lean_names[uid]
-                fn_type = " → ".join([*(sort_names[s] for s in fdef["arg_sorts"]), sort_names[fdef["ret_sort"]]])
-                if p_binders:
-                    proof_lines.append(
-                        f"  let {def_fn_names[fn]} : {fn_type} := fun {p_binders} => _root_.Classical.choose {u_call}"
-                    )
-                else:
-                    proof_lines.append(
-                        f"  let {def_fn_names[fn]} : {fn_type} := _root_.Classical.choose {u_call}"
-                    )
-                defined_funcs_emitted.add(fn)
-
-    for s_idx, sid in enumerate(cone_topo):
-        _emit_ready_func_defs()
-        st = steps_by_id[sid]
-        rec = step_records[sid]
-        sname = f"step_{s_idx}"
-        step_lean_names[sid] = sname
-        extra_vars = [v for v in rec["ctx"] if v not in shared_ctx]
-        step_extra_vars[sid] = extra_vars
-        local_env = {**var_names, **{v: f"lv_{s_idx}_{k}" for k, v in enumerate(extra_vars)}}
-        extra_binders = [f"({local_env[v]} : {sort_names[rec['ctx'][v]]})" for v in extra_vars]
-
-        # 构造上游实参调用表达式
-        up_terms: list[str] = []
-        for idx_u, up_id in enumerate(rec["up_ids"]):
-            smap = rec["port_insts"][idx_u][0] if idx_u < len(rec.get("port_insts") or ()) else {}
-            up_extra = step_extra_vars[up_id]
-            call_args = []
-            for ev in up_extra:
-                if ev in smap:
-                    call_args.append(_render(smap[ev], local_env))
-                else:
-                    call_args.append(local_env[ev])
-            up_ref = step_lean_names[up_id]
-            up_terms.append("(" + " ".join([up_ref, *call_args]) + ")" if call_args else up_ref)
-
-        src_kind = st["source"]
-        body_term = ""
-        if src_kind == "open_premise":
-            body_term = cp_lean_names[op_to_cp_idx[sid]]
-        elif src_kind == "object_proof":
-            pinfo = rec.get("_lean_proof_info")
-            if not isinstance(pinfo, dict):
-                return {"compiled": False, "reason": f"步骤 {sid!r} 缺少已编译对象证明元数据"}
-            # 直接调用该步骤对应的独立绑定构造，对齐当前 DAG 的符号与上下文
-            local_sort_list = sorted(
-                {s for v, s in rec["ctx"].items() if v in rec["free_vars"]}
-                | {s for opn in used_ops for s in ops[opn]["arg_sorts"]}
-            )
-            # 复用 build_lean_witness 相同顺序：收集该步骤自身用到的 sort/op/var
-            st_sorts: set[str] = set()
-            st_ops: set[str] = set()
-
-            def _c_st(ex: Any) -> None:
-                if not isinstance(ex, list) or not ex:
-                    return
-                if ex[0] == "app":
-                    st_ops.add(ex[1])
-                    for a in ex[2]:
-                        _c_st(a)
-                elif ex[0] in {"forall", "exists", "exists_unique"}:
-                    st_sorts.add(ex[2])
-                    if ex[3] is not None:
-                        _c_st(ex[3])
-                    _c_st(ex[4])
-                else:
-                    for ch in ex[1:]:
-                        if isinstance(ch, list):
-                            _c_st(ch)
-
-            for ie in rec["in_exps"]:
-                _c_st(ie)
-            _c_st(rec["out_exp"])
-            st_fvs = sorted(set(rec["ctx"].keys()) | vars_in(seq_formula(rec["in_exps"], rec["out_exp"])))
-            for v in st_fvs:
-                st_sorts.add(rec["ctx"][v])
-            for opn in list(st_ops):
-                if opn in func_defs:
-                    return {"compiled": False, "reason": f"组合 DAG 中带保守函数规格的 object_proof {sid!r} 暂不内联"}
-                sig_o = ops[opn]
-                st_sorts.update(sig_o["arg_sorts"])
-                if sig_o["ret_sort"] != "Prop":
-                    st_sorts.add(sig_o["ret_sort"])
-
-            st_sort_names = {nm: sort_names[nm] for nm in sorted(st_sorts)}
-            st_op_names = {nm: op_names[nm] for nm in sorted(st_ops)}
-            st_var_names = {nm: local_env[nm] for nm in st_fvs}
-            if pinfo.get("lean_adapter"):
-                ad_term = _validate_and_render_lean_adapter(
-                    pinfo["lean_adapter"],
-                    theorem=pinfo["theorem"],
-                    sort_names=st_sort_names,
-                    operator_names=st_op_names,
-                    def_names={},
-                    variable_names=st_var_names,
-                )
-                if pinfo.get("curried_inputs") and up_terms:
-                    body_term = f"(({ad_term}) {' '.join(up_terms)})"
-                elif up_terms:
-                    body_term = f"(({ad_term}) {_build_conj_proof(up_terms)})"
-                else:
-                    body_term = f"({ad_term})"
-            else:
-                bmap = {
-                    **{f"sort:{nm}": st_sort_names[nm] for nm in sorted(st_sorts)},
-                    **{f"op:{nm}": st_op_names[nm] for nm in sorted(st_ops)},
-                    **{f"var:{nm}": st_var_names[nm] for nm in st_fvs},
-                }
-                def_ord = [
-                    *(f"sort:{nm}" for nm in sorted(st_sorts)),
-                    *(f"op:{nm}" for nm in sorted(st_ops)),
-                    *(f"var:{nm}" for nm in st_fvs),
-                ]
-                ord_keys = pinfo.get("binder_order") or def_ord
-                call_parts = [f"_root_.{pinfo['theorem']}", *(bmap[k] for k in ord_keys)]
-                if pinfo.get("curried_inputs"):
-                    call_parts.extend(up_terms)
-                elif up_terms:
-                    call_parts.append(_build_conj_proof(up_terms))
-                body_term = "(" + " ".join(call_parts) + ")"
-        elif src_kind == "standard_sig":
-            rule = str(st.get("rule") or "")
-            if rule == "id":
-                body_term = up_terms[0]
-            elif rule == "and_intro":
-                body_term = _build_conj_proof(up_terms)
-            elif rule == "and_elim_left":
-                body_term = f"({up_terms[0]}).1"
-            elif rule == "and_elim_right":
-                body_term = f"({up_terms[0]}).2"
-            elif rule == "or_intro_left":
-                body_term = f"(_root_.Or.inl {up_terms[0]})"
-            elif rule == "or_intro_right":
-                body_term = f"(_root_.Or.inr {up_terms[0]})"
-            elif rule == "modus_ponens":
-                body_term = f"({up_terms[1]} {up_terms[0]})"
-            elif rule == "imp_trans":
-                body_term = f"(fun h_tr => {up_terms[1]} ({up_terms[0]} h_tr))"
-            elif rule == "contrapositive":
-                body_term = f"(fun h_nb h_a => h_nb ({up_terms[0]} h_a))"
-            elif rule == "iff_elim_mp":
-                body_term = f"(({up_terms[1]}).mp {up_terms[0]})"
-            elif rule == "iff_elim_mpr":
-                body_term = f"(({up_terms[1]}).mpr {up_terms[0]})"
-            elif rule == "iff_intro":
-                body_term = f"(_root_.Iff.intro {up_terms[0]} {up_terms[1]})"
-            elif rule == "eq_refl":
-                body_term = f"(_root_.Eq.refl {_render(rec['out_exp'][1], local_env)})"
-            elif rule == "eq_symm":
-                body_term = f"(_root_.Eq.symm {up_terms[0]})"
-            elif rule == "eq_trans":
-                body_term = f"(_root_.Eq.trans {up_terms[0]} {up_terms[1]})"
-            elif rule == "eq_subst":
-                sv = rec["schema_var"]
-                pat = rec["exp_schema_pat"]
-                sv_b = _fresh_b()
-                sv_sort = sort_names[rec["ctx"][rec["in_exps"][0][1][1]]] if rec["in_exps"][0][1][0] == "var" and rec["in_exps"][0][1][1] in rec["ctx"] else ""
-                motive_body = _render(pat, {**local_env, sv: sv_b})
-                motive_lam = f"(fun ({sv_b} : {sv_sort}) => {motive_body})" if sv_sort else f"(fun {sv_b} => {motive_body})"
-                body_term = f"(@_root_.Eq.subst _ {motive_lam} _ _ {up_terms[0]} {up_terms[1]})"
-            elif rule == "forall_intro":
-                up_id = rec["up_ids"][0]
-                up_rec = step_records[up_id]
-                eig = next(iter(set(up_rec["ctx"]) - set(rec["ctx"])))
-                eig_b = _fresh_b()
-                eig_s = sort_names[up_rec["ctx"][eig]]
-                up_extra = step_extra_vars[up_id]
-                call_args = [eig_b if ev == eig else local_env[ev] for ev in up_extra]
-                up_call = "(" + " ".join([step_lean_names[up_id], *call_args]) + ")" if call_args else step_lean_names[up_id]
-                body_term = f"(fun ({eig_b} : {eig_s}) => {up_call})"
-            elif rule == "forall_elim":
-                w_txt = _render(rec["exp_witness"], local_env)
-                if len(up_terms) == 1:
-                    body_term = f"({up_terms[0]} {w_txt})"
-                else:
-                    body_term = f"({up_terms[0]} {w_txt} {up_terms[1]})"
-            elif rule in ("forall_domain_narrow", "forall_guard_narrow"):
-                vo, so, _go, _bo = rec["out_exp"][1:]
-                u_b = _fresh_b()
-                body_term = f"(fun ({u_b} : {sort_names[so]}) h_gn => {up_terms[1]} {u_b} ({up_terms[0]} {u_b} h_gn))"
-            elif rule == "exists_intro":
-                w_txt = _render(rec["exp_witness"], local_env)
-                if len(up_terms) == 1:
-                    body_term = f"(_root_.Exists.intro {w_txt} {up_terms[0]})"
-                else:
-                    body_term = f"(_root_.Exists.intro {w_txt} (_root_.And.intro {up_terms[0]} {up_terms[1]}))"
-            elif rule == "forall_to_exists_inhabited":
-                _vf, _sf, gf, _bf = rec["in_exps"][0][1:]
-                _ve, _se, ge, _be = rec["in_exps"][1][1:]
-                if gf is None:
-                    body_term = f"(match {up_terms[1]} with | _root_.Exists.intro w_ex _ => _root_.Exists.intro w_ex ({up_terms[0]} w_ex))"
-                elif ge is None:
-                    body_term = f"(match {up_terms[1]} with | _root_.Exists.intro w_ex h_ex => _root_.Exists.intro w_ex (_root_.And.intro h_ex ({up_terms[0]} w_ex h_ex)))"
-                else:
-                    body_term = f"(match {up_terms[1]} with | _root_.Exists.intro w_ex h_ex => _root_.Exists.intro w_ex (_root_.And.intro h_ex.1 ({up_terms[0]} w_ex h_ex.1)))"
-            elif rule == "def_spec_intro":
-                fn = rec["def_name"]
-                uid = func_defs[fn]["uniqueness_step_id"]
-                u_extra = step_extra_vars[uid]
-                u_ctx_keys = list(step_records[uid]["ctx"].keys())
-                arg_by_uvar = dict(zip(u_ctx_keys, rec["exp_def_args"]))
-                u_args = [_render(arg_by_uvar[ev], local_env) for ev in u_extra]
-                u_call = "(" + " ".join([step_lean_names[uid], *u_args]) + ")" if u_args else step_lean_names[uid]
-                body_term = f"(_root_.Classical.choose_spec {u_call}).1"
-            else:
-                return {"compiled": False, "reason": f"未支持的组合 DAG 标准规则: {rule}"}
-        else:
-            return {"compiled": False, "reason": f"未支持的组合 DAG 步骤来源: {src_kind}"}
-
-        out_type_str = _render(rec["out_exp"], local_env)
-        if extra_binders:
-            step_type_str = "∀ " + " ".join(extra_binders) + ", " + out_type_str
-            step_val_str = "fun " + " ".join(extra_binders) + " => " + body_term
-        else:
-            step_type_str = out_type_str
-            step_val_str = body_term
-        proof_lines.append(f"  have {sname} : {step_type_str} := {step_val_str}")
-
-    _emit_ready_func_defs()
-    proof_lines.append(f"  exact {step_lean_names[target_id]}")
-
-    # 顶层定理声明
-    univ_names = [f"dag_u_{i}" for i in range(len(sort_list))]
-    top_binders: list[str] = [f"({sort_names[nm]} : Type {univ_names[i]})" for i, nm in enumerate(sort_list)]
-    for opn in op_list:
-        sig = ops[opn]
-        arg_ts = [sort_names[s] for s in sig["arg_sorts"]]
-        ret_t = "Prop" if sig["ret_sort"] == "Prop" else sort_names[sig["ret_sort"]]
-        top_binders.append(f"({op_names[opn]} : {' → '.join([*arg_ts, ret_t])})")
-    for v in shared_var_list:
-        top_binders.append(f"({var_names[v]} : {sort_names[shared_ctx[v]]})")
-    for cp_i in used_cp_indices:
-        cp_obj = claimed_list[cp_i]
-        top_binders.append(f"({cp_lean_names[cp_i]} : {_render(cp_obj['formula'], var_names)})")
-
-    target_type_str = _render(step_records[target_id]["out_exp"], var_names)
-    univ_suffix = ".{" + ", ".join(univ_names) + "}" if univ_names else ""
-    binder_clause = (" " + " ".join(top_binders)) if top_binders else ""
-    unique_def = ""
-    if "exists_unique" in used_quantifiers or used_def_funcs:
-        unique_def = (
-            "def dag_exists_unique.{dag_uniq_u} (domain : Type dag_uniq_u) (predicate : domain → Prop) : Prop :=\n"
-            "  _root_.Exists (fun (value : domain) => _root_.And (predicate value) "
-            "(∀ (other : domain), predicate other → (_root_.Eq other value)))\n"
-        )
-
-    thm_src = (
-        f"theorem dag_target_verified{univ_suffix}{binder_clause} : {target_type_str} := by\n"
-        + "\n".join(proof_lines)
-        + "\n"
-    )
-    digest = hashlib.sha256(thm_src.encode("utf-8")).hexdigest()[:12]
-    mod_name = f"SequentDag_{digest}"
-    ns_name = f"SequentDagCheck_{digest}"
-    header = (
-        "import CoreSignatures\n"
-        "import GeneratedLexicon\n"
-        "import CaseWitnesses\n\n"
-        "set_option autoImplicit false\n"
-    )
-    inlined_block = ("\n" + "\n\n".join(inlined_sources) + "\n") if inlined_sources else ""
-    full_src = (
-        header
-        + inlined_block
-        + f"\nnamespace {ns_name}\n"
-        + unique_def
-        + thm_src
-        + f"end {ns_name}\n"
-    )
-    expected_thm = f"{ns_name}.dag_target_verified"
-
-    with tempfile.TemporaryDirectory(prefix="cae-sequent-dag-") as td:
-        dag_file = Path(td) / f"{mod_name}.lean"
-        dag_file.write_text(full_src, encoding="utf-8", newline="\n")
-        audit = lean_runner(run_lean=True, extra_targets=[(mod_name, dag_file)])
-        kr = audit.get("kernel_report") if isinstance(audit, dict) else None
-        mod_map: dict[str, dict[str, Any]] = {}
-        if isinstance(kr, dict) and isinstance(kr.get("modules"), list):
-            for entry in kr["modules"]:
-                if isinstance(entry, dict) and isinstance(entry.get("module"), str):
-                    mod_map[entry["module"]] = entry
-        dag_mod = mod_map.get(mod_name) or {}
-        dag_thms = set(dag_mod.get("theorem_names") or ())
-        compiled_ok = bool(
-            audit.get("ok") is True
-            and audit.get("lean_executed") is True
-            and dag_mod.get("ok") is True
-            and expected_thm in dag_thms
-        )
-        return {
-            "compiled": compiled_ok,
-            "module": mod_name,
-            "witness_theorem": expected_thm,
-            "dag_sha256": digest,
-            "audit_error": "" if compiled_ok else str(audit.get("error") or ""),
-            "vacuous_decls": list(dag_mod.get("vacuous_decls") or []),
-            "unused_premise_decls": list(dag_mod.get("unused_premise_decls") or []),
-        }
-
-
-def _collect_builtin_lean_hashes(lean_dir: Path | None) -> set[str]:
-    hashes: set[str] = set()
-    if lean_dir is None or not lean_dir.is_dir():
-        return hashes
-    for fname in ("CoreSignatures.lean", "GeneratedLexicon.lean", "CaseWitnesses.lean", "KernelAudit.lean"):
-        fp = lean_dir / fname
-        if fp.is_file():
-            hashes.add(hashlib.sha256(fp.read_bytes()).hexdigest())
-    return hashes
-
-
 def evaluate_sequent_ir(
     ir: dict[str, Any],
     project_root: Path,
@@ -2930,6 +601,15 @@ def evaluate_sequent_ir(
                 hnode = (catalog.get("by_cid") or {}).get(hcid)
                 if hnode is None or hnode.get("cat") != "H":
                     raise SequentError("INVALID_ALLOWED_HYPOTHESIS", f"allowed_hypotheses 含未知或非 H 类词条: {hcid!r}")
+            # 传递展开允许假设锥，并在入口立即阻断直接或跨层级互斥冲突
+            allowed_hypotheses = set(
+                lexicon_core.expand_hypothesis_cone(
+                    allowed_hypotheses,
+                    catalog.get("closure") or {},
+                    catalog.get("by_cid") or {},
+                )
+            )
+            _check_chain_explosion(allowed_hypotheses, catalog)
         referenced_facets: set[str] = set()
         referenced_hyps: set[str] = set()
         validated_cids: set[str] = set()
@@ -3110,7 +790,7 @@ def evaluate_sequent_ir(
                         referenced_hyps=referenced_hyps,
                     )
                 )
-        _check_chain_explosion(referenced_hyps, catalog)
+        _check_chain_explosion(referenced_hyps | (allowed_hypotheses or set()), catalog)
 
         target_id = chk_id(ir.get("target_step_id"), "目标步骤 ID")
         if target_id not in steps_by_id:
@@ -3228,7 +908,7 @@ def evaluate_sequent_ir(
                 )
                 if sp != "Prop":
                     raise SequentError("SORT_MISMATCH", "eq_subst 模式必须为 Prop")
-                rec["schema_var"], rec["exp_schema_pat"] = sv, epat
+                rec["schema_var"], rec["exp_schema_pat"], rec["eq_sort"] = sv, epat, eq_s
             if st["source"] == "standard_sig" and st.get("rule") == "def_spec_intro":
                 fn = chk_id(st.get("def_name"), "保守函数名")
                 dargs = st.get("def_args")
@@ -3443,7 +1123,7 @@ def evaluate_sequent_ir(
             step_open_cones[sid] = cone
             step_finite_cones[sid] = f_cone
 
-        _check_chain_explosion(referenced_hyps, catalog)
+        _check_chain_explosion(referenced_hyps | (allowed_hypotheses or set()), catalog)
 
         claimed_specs: list[tuple[set[tuple[str, str]], tuple[Any, ...]]] = []
         claimed_list: list[dict[str, Any]] = []
@@ -3492,6 +1172,29 @@ def evaluate_sequent_ir(
                 func_defs,
                 lean_runner,
             )
+            dag_cae_consts = dag_res.get("used_cae_constants") or ()
+            if dag_cae_consts:
+                dag_catalog = catalog if catalog is not None else _load_axiom_catalog(eff_lean_dir, eff_lexicon_dir)
+                for used_c in dag_cae_consts:
+                    sym_fac, sym_hyps = sequent_lean._resolve_cae_symbol_meta(used_c, dag_catalog)
+                    sequent_lean._enforce_policy_on_symbol(
+                        used_c,
+                        sym_fac,
+                        sym_hyps,
+                        "组合 DAG 内核重放依赖",
+                        logic_root_only=logic_root_only,
+                        pure_math_only=pure_math_only,
+                        allowed_hypotheses=allowed_hypotheses,
+                        referenced_facets=referenced_facets,
+                        referenced_hyps=referenced_hyps,
+                        catalog=dag_catalog,
+                    )
+                _check_chain_explosion(referenced_hyps | (allowed_hypotheses or set()), dag_catalog)
+            if logic_root_only and dag_res.get("used_arith_carriers"):
+                raise SequentError(
+                    "LOGIC_ROOT_CARRIER_LEAK",
+                    f"组合 DAG 内核重放检测到算术或有限载体泄露: {dag_res['used_arith_carriers']}",
+                )
             result["lean_dag_proof"] = dag_res
             if dag_res.get("compiled"):
                 dag_compiled = True
@@ -3500,6 +1203,52 @@ def evaluate_sequent_ir(
         result["lean_signature_verified"] = replayed or dag_compiled or bool(result["lean_object_bindings"])
         if validated_cids:
             result["validated_concept_cids"] = sorted(validated_cids)
+        referenced_obj_cids: set[str] = set()
+        for st_obj in steps_by_id.values():
+            if st_obj.get("source") == "object_proof" and isinstance(st_obj.get("proof"), dict):
+                pr_obj = st_obj["proof"]
+                for sym_str in (str(pr_obj.get("theorem") or ""), str(pr_obj.get("lean_adapter") or "")):
+                    for cae_sym in sequent_lean._CAE_SYMBOL_RE.findall(sym_str):
+                        referenced_obj_cids.update(sequent_lean._resolve_cae_symbol_cids(cae_sym, catalog))
+        for sid_rec in step_records.values():
+            pinfo_rec = sid_rec.get("_lean_proof_info")
+            if isinstance(pinfo_rec, dict) and isinstance(pinfo_rec.get("source_text"), str):
+                no_c_txt = sequent_lean._strip_lean_comments_only(pinfo_rec["source_text"])
+                for cae_sym in sequent_lean._CAE_SYMBOL_RE.findall(no_c_txt):
+                    referenced_obj_cids.update(sequent_lean._resolve_cae_symbol_cids(cae_sym, catalog))
+        if isinstance(result.get("lean_dag_proof"), dict):
+            for used_c in result["lean_dag_proof"].get("used_cae_constants") or ():
+                referenced_obj_cids.update(sequent_lean._resolve_cae_symbol_cids(str(used_c), catalog))
+        diag_cids = set(validated_cids) | set(referenced_hyps) | referenced_obj_cids
+        if diag_cids and catalog is not None:
+            c_closure = catalog.get("closure") or {}
+            c_up = {
+                c: set(
+                    (c_closure.get(c) or {}).get(
+                        "logic_upstream_cids",
+                        (c_closure.get(c) or {}).get("upstream_cids") or (),
+                    )
+                ) | {c}
+                for c in diag_cids
+            }
+            hit_gaps: list[dict[str, str]] = []
+            for g in catalog.get("epistemic_gaps") or ():
+                fc, tc = g["from_cid"], g["to_cid"]
+                if any(fc in c_up[a] and tc not in c_up[a] for a in diag_cids) and any(
+                    tc in c_up[b] and fc not in c_up[b] for b in diag_cids
+                ):
+                    hit_gaps.append(g)
+            hit_non_ents: list[dict[str, str]] = []
+            for ne in catalog.get("proven_non_entailments") or ():
+                fc, tc = ne["from_cid"], ne["to_cid"]
+                if any(fc in c_up[a] and tc not in c_up[a] for a in diag_cids) and any(
+                    tc in c_up[b] and fc not in c_up[b] for b in diag_cids
+                ):
+                    hit_non_ents.append(ne)
+            if hit_gaps:
+                result["epistemic_gap_diagnostics"] = hit_gaps
+            if hit_non_ents:
+                result["proven_non_entailment_diagnostics"] = hit_non_ents
         if referenced_facets:
             result["referenced_facets"] = sorted(referenced_facets)
         if referenced_hyps:
@@ -3510,10 +1259,6 @@ def evaluate_sequent_ir(
     except SequentError as exc:
         return _ill_formed(exc.code, exc.message)
 
-
-# ---------------------------------------------------------------------------
-# 净室翻译保真包导出与 Markdown 报告渲染
-# ---------------------------------------------------------------------------
 
 def _packet_target(ir: dict[str, Any]) -> str:
     for key in ("sorts", "operators", "definitions", "claimed_premises", "steps"):
@@ -3563,12 +1308,22 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
         raise SequentError("PACKET_OVERLAPS_PROJECT", "净室保真包输出目录禁止与项目目录重叠或互为父子")
     if out_root.exists() and (not out_root.is_dir() or any(out_root.iterdir())):
         raise SequentError("NON_EMPTY_PACKET_DIR", "净室保真包输出目录必须为全新或空目录，防止残留旧文件")
-    if not ir_file.is_file():
+    if not core.win_fs_path(ir_file).is_file():
         raise SequentError("MISSING_IR_FILE", f"IR 文件不存在: {ir_file}")
 
-    ir = load_strict_json(ir_file.read_bytes(), label="IR 文件")
-    if ir.get("schema") != "typed_sequent_dag_ir_v1":
-        raise SequentError("INVALID_SCHEMA", "IR 文件 schema 必须为 typed_sequent_dag_ir_v1")
+    try:
+        ir_raw = core.read_bounded_bytes(ir_file, 8 * 1024 * 1024)
+    except (ValueError, OSError) as exc:
+        raise SequentError("INVALID_IR_FILE", f"IR 文件不可安全读取或超过 8 MiB 上限: {exc}") from exc
+    ir = load_strict_json(ir_raw, label="IR 文件")
+    allowed_top = {
+        "schema", "subject", "logic_root_only", "pure_math_only", "allowed_hypotheses",
+        "concept_cids", "sorts", "operators", "definitions",
+        "claimed_premises", "steps", "target_step_id", "refutation_probes",
+        "source_files", "finite_model",
+    }
+    if (set(ir.keys()) - allowed_top) or ir.get("schema") != "typed_sequent_dag_ir_v1":
+        raise SequentError("INVALID_SCHEMA", "IR 文件顶层键或 schema 非法（须为 typed_sequent_dag_ir_v1）")
     target = _packet_target(ir)
 
     src_files = ir.get("source_files", [])
@@ -3593,21 +1348,88 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
         "instantiations", "witness_term", "schema_var", "schema_pattern",
         "def_name", "def_args", "concept_cids",
     )
+    pkt_sorts: set[str] = set()
+    norm_sorts: list[dict[str, str]] = []
+    for s_item in ir.get("sorts", []):
+        if set(s_item.keys()) != {"name"}:
+            raise SequentError("INVALID_SORT", "类别声明必须仅含 name 字段")
+        sname = chk_id(s_item.get("name"), "类别名")
+        if sname in pkt_sorts:
+            raise SequentError("INVALID_SORT", f"重复类别声明: {sname!r}")
+        pkt_sorts.add(sname)
+        norm_sorts.append({"name": sname})
+
+    pkt_symbols: dict[str, dict[str, Any]] = {}
+    norm_ops: list[dict[str, Any]] = []
+    for op in ir.get("operators", []):
+        if not (set(op.keys()) <= set(kept_op_keys)):
+            raise SequentError("INVALID_OPERATOR", "算子声明包含未允许字段")
+        norm_op = _normalize_public_entry_domain_conditions(op, kept_op_keys)
+        norm_ops.append(norm_op)
+        if "finite_model" in ir:
+            oname = chk_id(op.get("name"), "算子名")
+            p_ctx = parse_ctx(op.get("params", []), pkt_sorts, "算子")
+            ret_s = chk_id(op.get("ret_sort"), "返回类别", allow_prop=True)
+            if oname in pkt_symbols or (ret_s != "Prop" and ret_s not in pkt_sorts):
+                raise SequentError("INVALID_OPERATOR", f"算子 {oname!r} 命名冲突或返回类别未声明")
+            pkt_symbols[oname] = {
+                "param_vars": list(p_ctx.keys()),
+                "arg_sorts": list(p_ctx.values()),
+                "ret_sort": ret_s,
+            }
+
+    norm_defs: list[dict[str, Any]] = []
+    for d in ir.get("definitions", []):
+        if not (set(d.keys()) <= set(kept_def_keys)):
+            raise SequentError("INVALID_DEF", "保守定义包含未允许字段")
+        norm_defs.append(_normalize_public_entry_domain_conditions(d, kept_def_keys))
+        if "finite_model" in ir and d.get("kind") == "function":
+            dname = chk_id(d.get("name"), "保守定义名")
+            p_ctx = parse_ctx(d.get("params", []), pkt_sorts, f"定义 {dname}")
+            ret_s = chk_id(d.get("ret_sort"), "返回类别")
+            if dname in pkt_symbols or ret_s not in pkt_sorts:
+                raise SequentError("ILL_FORMED_DEF", f"函数定义 {dname!r} 命名冲突或返回类别非法")
+            pkt_symbols[dname] = {
+                "param_vars": list(p_ctx.keys()),
+                "arg_sorts": list(p_ctx.values()),
+                "ret_sort": ret_s,
+            }
+
+    norm_claimed: list[dict[str, Any]] = []
+    for cp in ir.get("claimed_premises", []):
+        if not (set(cp.keys()) <= {"context", "formula"}) or "formula" not in cp:
+            raise SequentError("INVALID_CLAIMED_PREMISE", "claimed_premises 条目包含未允许字段或缺失 formula")
+        norm_claimed.append({"context": cp.get("context", []), "formula": cp.get("formula")})
+
+    norm_steps: list[dict[str, Any]] = []
+    for st in ir["steps"]:
+        if set(st.keys()) - _STEP_KEYS:
+            raise SequentError("INVALID_STEP", f"步骤 {st.get('id')!r} 包含未允许字段")
+        norm_steps.append({k: v for k, v in st.items() if k in kept_step_keys})
+
     public_ir: dict[str, Any] = {
         "schema": "typed_sequent_dag_ir_v1",
-        "sorts": [{"name": s.get("name")} for s in ir.get("sorts", [])],
-        "operators": [_normalize_public_entry_domain_conditions(op, kept_op_keys) for op in ir.get("operators", [])],
-        "definitions": [_normalize_public_entry_domain_conditions(d, kept_def_keys) for d in ir.get("definitions", [])],
-        "claimed_premises": [
-            {"context": cp.get("context", []), "formula": cp.get("formula")}
-            for cp in ir.get("claimed_premises", [])
-        ],
+        "sorts": norm_sorts,
+        "operators": norm_ops,
+        "definitions": norm_defs,
+        "claimed_premises": norm_claimed,
         "target_step_id": target,
-        "steps": [{k: v for k, v in st.items() if k in kept_step_keys} for st in ir["steps"]],
+        "steps": norm_steps,
     }
-    for opt_k in ("logic_root_only", "pure_math_only", "allowed_hypotheses", "concept_cids", "finite_model"):
-        if opt_k in ir:
-            public_ir[opt_k] = ir[opt_k]
+    for bool_k in ("logic_root_only", "pure_math_only"):
+        if bool_k in ir:
+            if not isinstance(ir[bool_k], bool):
+                raise SequentError("INVALID_SCHEMA", f"{bool_k} 必须为布尔值")
+            public_ir[bool_k] = ir[bool_k]
+    for list_k in ("allowed_hypotheses", "concept_cids"):
+        if list_k in ir:
+            val = ir[list_k]
+            if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                raise SequentError("INVALID_SCHEMA", f"{list_k} 必须为非空字符串数组")
+            public_ir[list_k] = [x.strip() for x in val]
+    if "finite_model" in ir:
+        fm_obj = FiniteModel(ir["finite_model"], sorts=sorted(pkt_sorts), operators=pkt_symbols)
+        public_ir["finite_model"] = fm_obj.canonical
 
     checklist = {
         "audit_protocol": "clean_room_ir_faithfulness_v1",
@@ -3632,7 +1454,10 @@ def export_faithfulness_packet(ir_path: Path, project_root: Path, output_dir: Pa
     blob_entries: list[dict[str, Any]] = []
     written: set[str] = set()
     for rel, src_p in sources:
-        raw = _require_safe_path(src_p, "原文文件").read_bytes()
+        try:
+            raw = core.read_bounded_bytes(_require_safe_path(src_p, "原文文件"), 8 * 1024 * 1024)
+        except (ValueError, OSError) as exc:
+            raise SequentError("INVALID_SOURCE_FILE", f"原文文件 {rel!r} 不可安全读取或超过 8 MiB 上限: {exc}") from exc
         sha = hashlib.sha256(raw).hexdigest()
         if sha not in written:
             with _require_safe_path(blobs_dir / sha, "原文数据块").open("xb") as blob:
@@ -3707,10 +1532,6 @@ def render_markdown_report(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# 确定性内置自测套件（check-ir --self-test）
-# ---------------------------------------------------------------------------
-
 def run_sequent_self_test(
     *,
     lexicon_dir: Path | None = None,
@@ -3720,7 +1541,7 @@ def run_sequent_self_test(
     eff_lean_dir, eff_lexicon_dir = _resolve_axiom_dirs(lean_dir, lexicon_dir)
     by_name: dict[str, str] = {}
     if eff_lexicon_dir is not None and (eff_lexicon_dir / "concepts.jsonl").is_file():
-        vlex = lexicon_engine.verify_lexicon(eff_lexicon_dir)
+        vlex = lexicon_core.verify_lexicon(eff_lexicon_dir)
         by_name = {str(n.get("name_zh")): cid for cid, n in (vlex.get("by_cid") or {}).items()}
     checks: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="cae-sequent-selftest-") as tmp:

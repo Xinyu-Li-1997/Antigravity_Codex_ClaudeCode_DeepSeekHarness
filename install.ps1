@@ -1,5 +1,5 @@
 ﻿# Copyright 2026 Xinyu Li (Xinyu-Li-1997) | SPDX-License-Identifier: Apache-2.0
-# Antigravity, Codex, Claude Code & DeepSeek Harness Windows 安装入口（自动定位 Python 3.14+）。
+# Antigravity, Codex, Claude Code, DeepSeek Harness & OpenCode Windows 安装入口（自动定位 Python 3.14+）。
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch [System.IO.IOException] {} catch [System.Security.SecurityException] {}
@@ -49,7 +49,9 @@ if ($env:APPDATA) {
     $uvRoot = Join-Path $env:APPDATA "uv\python"
     if (Test-Path -LiteralPath $uvRoot -PathType Container) {
         $directCandidates += Get-ChildItem -LiteralPath $uvRoot -Directory -Filter "cpython-3.14*" -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
+            Sort-Object `
+                @{ Expression = { if ($_.Name -match '^cpython-(\d+\.\d+(?:\.\d+)?)') { [version]$Matches[1] } else { [version]'0.0' } }; Descending = $true }, `
+                @{ Expression = 'Name'; Descending = $true } |
             ForEach-Object { Join-Path $_.FullName "python.exe" }
     }
 }
@@ -119,7 +121,7 @@ foreach ($a in $args) {
     }
 }
 # 仅输出 JSON 的子命令截获标准输出；安装与预演在交互终端中直接继承控制台，实时显示进度。
-$inheritConsole = (-not [Console]::IsInputRedirected) -and (-not $capturesJsonOutput)
+$inheritConsole = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) -and (-not $capturesJsonOutput)
 $installerExitCode = 1
 $proc = [System.Diagnostics.Process]::new()
 try {
@@ -132,11 +134,13 @@ try {
         $null = $proc.Start()
         $proc.WaitForExit()
     } else {
+        $proc.StartInfo.RedirectStandardInput = $true
         $proc.StartInfo.RedirectStandardOutput = $true
         $proc.StartInfo.RedirectStandardError = $true
         $proc.StartInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $proc.StartInfo.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
         $null = $proc.Start()
+        $proc.StandardInput.Close()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
         $stdoutText = $proc.StandardOutput.ReadToEnd()
         $proc.WaitForExit()

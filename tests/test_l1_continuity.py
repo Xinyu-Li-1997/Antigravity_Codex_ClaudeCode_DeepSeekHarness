@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1195,11 +1196,11 @@ class TestL1Continuity(unittest.TestCase):
                 act_big = transcript.inspect_turn_activity(tp_big, "conv-big")
             self.assertTrue(act_big["turn_has_write_or_exit"])
 
-            # 7. 原生子代理 Stop 与 PostCompact 跳过历史归档子进程触发与压缩恢复注入
+            # 7. 原生子代理 Stop 与 PostCompact 跳过历史归档子进程触发与压缩恢复注入，主会话采用非阻塞 Popen
             with (
                 mock.patch.object(uguard_hook, "_history_config_enabled", return_value=True),
                 mock.patch.object(uguard_hook, "_find_history_cli", return_value=root / "fake_hist.py"),
-                mock.patch.object(uguard_hook.subprocess, "run") as mock_sub_run,
+                mock.patch.object(uguard_hook.subprocess, "Popen") as mock_sub_popen,
             ):
                 sub_stop = uguard_hook.dispatch(
                     "claude",
@@ -1208,7 +1209,18 @@ class TestL1Continuity(unittest.TestCase):
                     state_dir,
                 )
                 self.assertEqual(sub_stop, {})
-                mock_sub_run.assert_not_called()
+                mock_sub_popen.assert_not_called()
+
+                main_stop = uguard_hook.dispatch(
+                    "claude",
+                    "Stop",
+                    {"session_id": "main-1", "cwd": str(root), "last_assistant_message": "任务已完成。"},
+                    state_dir,
+                )
+                self.assertEqual(main_stop, {})
+                mock_sub_popen.assert_called_once()
+                self.assertIs(mock_sub_popen.call_args.kwargs.get("close_fds"), True)
+                self.assertIs(mock_sub_popen.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
             sub_pc = uguard_hook.dispatch(
                 "claude",
                 "PostCompact",
@@ -1299,6 +1311,989 @@ class TestL1Continuity(unittest.TestCase):
                     state_dir=state_dir,
                 )
             )
+
+    def test_wave1b_swarm_workflow_reactive_wakeups_api_request_and_concurrency(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import io
+
+        with tempfile.TemporaryDirectory(prefix="test-l1-w1b-") as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "state"
+            cwd = root / "proj"
+            (cwd / ".cae").mkdir(parents=True)
+            (cwd / ".cae" / "project_anchors.md").write_text("基准：保持单向依赖边界", encoding="utf-8")
+
+            # 1. 惰性导入 sqlite3：干净子进程加载 uguard_hook 不提前载入 sqlite3
+            lazy_probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-X",
+                    "utf8",
+                    "-c",
+                    "import sys, runtime.l1_continuity.uguard_hook; assert 'sqlite3' not in sys.modules",
+                ],
+                cwd=REPO_ROOT,
+                check=True,
+            )
+            self.assertEqual(lazy_probe.returncode, 0)
+
+            # 2. _in_peer_subagent 在 main() 早期快速返回，不读取标准输入
+            with (
+                mock.patch.dict(os.environ, {"UGUARD_PEER_DEPTH": "1"}, clear=False),
+                mock.patch.object(uguard_hook, "_read_stdin_payload", side_effect=AssertionError("不得读取 stdin")),
+            ):
+                out_buf = io.StringIO()
+                with mock.patch("sys.stdout", out_buf):
+                    rc = uguard_hook.main(["--client", "antigravity", "--event", "Stop"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out_buf.getvalue()), {"decision": "allow"})
+
+            # 3. _find_history_cli 遵循 CODEX_HOME 与 CLAUDE_CONFIG_DIR
+            custom_codex = root / "custom_codex"
+            hist_script = custom_codex / "skills" / "cae-history" / "scripts" / "cae_history.py"
+            hist_script.parent.mkdir(parents=True)
+            hist_script.write_text("# stub\n", encoding="utf-8")
+            with (
+                mock.patch.object(uguard_hook, "HOOKS_DIR", root / "isolated_hooks"),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "CODEX_HOME": str(custom_codex),
+                        "CLAUDE_CONFIG_DIR": str(root / "empty_claude"),
+                        "DSH_HOME": str(root / "empty_dsh"),
+                    },
+                    clear=False,
+                ),
+            ):
+                self.assertEqual(uguard_hook._find_history_cli(), hist_script)
+
+            # 4. is_delegated_agy_transcript（含 >4KB 长任务书）与 is_subagent_payload 联动静默放行
+            delegated_tp = root / "swarm_worker.jsonl"
+            long_brief = "任务细则 " * 1200
+            delegated_tp.write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": (
+                            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                            "<SYSTEM_MESSAGE>\n"
+                            "[Message] timestamp=2026-12-19T00:36:06Z sender=573e54b4-75f4-4ead-843c-defc5b1c50b6 "
+                            f"priority=HIGH content=You have just started. {long_brief}\n"
+                            "</SYSTEM_MESSAGE>"
+                        ),
+                    }, ensure_ascii=False),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "检查结论如下："}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(transcript.is_delegated_agy_transcript(delegated_tp))
+            delegated_payload = {
+                "conversationId": "wf-1",
+                "rootConversationId": "wf-1",
+                "transcriptPath": str(delegated_tp),
+                "latestAssistantText": "检查结论如下：",
+            }
+            self.assertTrue(transcript.is_subagent_payload(delegated_payload))
+            with mock.patch.object(uguard_hook.subprocess, "Popen") as mock_popen:
+                self.assertEqual(
+                    uguard_hook.dispatch("antigravity", "PreInvocation", delegated_payload, state_dir),
+                    {"injectSteps": []},
+                )
+                self.assertEqual(
+                    uguard_hook.dispatch("antigravity", "Stop", delegated_payload, state_dir),
+                    {"decision": "allow"},
+                )
+                mock_popen.assert_not_called()
+
+            # 5. 异步 [Message] timestamp= SYSTEM_MESSAGE 唤醒重置 inspect_last_assistant_turn 与 <GRILL_ME>
+            wakeup_tp = root / "reactive_wakeup.jsonl"
+            wakeup_tp.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>/grill-me 先访谈再启动</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME></ADDITIONAL_METADATA>",
+                    }),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "上一轮悬空冒号："}),
+                    json.dumps({
+                        "type": "SYSTEM_MESSAGE",
+                        "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T01:00:00Z sender=0cf51f43-1111-2222-3333-444455556666 content=@coordinator [done]\n</SYSTEM_MESSAGE>",
+                    }),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "已汇总后台节点结果。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            vis, _th, _tc, _intr = transcript.inspect_last_assistant_turn(wakeup_tp)
+            self.assertEqual(vis, "已汇总后台节点结果。")
+            has_gm_w, _aq_w, uoff_w = transcript.inspect_agy_question_obligation(wakeup_tp)
+            self.assertFalse(has_gm_w)
+            self.assertGreater(uoff_w, 0)
+
+            # 6. _GRILL_ME_SLASH_RE 仅匹配命令起始位置，正文提及 /grill-me 不误触；多代理与规划移交工具清除访谈义务
+            prose_tp = root / "prose_grill.jsonl"
+            prose_tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "Audit how /grill-me hooks behave under swarm"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "已完成审查。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(transcript.inspect_agy_question_obligation(prose_tp)[:2], (False, False))
+
+            for idx, tool_row in enumerate([
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "swarm", "args": {"action": "add"}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "swarm_wait", "args": {"since": 1}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "post_message", "args": {"text": "ok"}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_workflow", "args": {"Script": "pass"}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "exit_plan_mode", "args": {}}]},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": "deep_coder"}}]},
+            ]):
+                orch_tp = root / f"orch_{idx}.jsonl"
+                orch_tp.write_text(
+                    "\n".join([
+                        json.dumps({
+                            "type": "USER_INPUT",
+                            "content": "<USER_REQUEST>先推进任务</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME><BOOST>on</BOOST></ADDITIONAL_METADATA>",
+                        }),
+                        json.dumps(tool_row),
+                        json.dumps({"type": "PLANNER_RESPONSE", "response": "已启动执行。"}),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertFalse(transcript.inspect_agy_question_obligation(orch_tp)[0], f"orch {idx}")
+
+            # 7. _is_ephemeral_plan_file_target 豁免 brain/<id>/scratch/* 与 task.md，保持 explanation.md 为 False
+            self.assertTrue(
+                transcript._is_ephemeral_plan_file_target(
+                    {"Path": "C:/Users/demo/.gemini/antigravity/brain/conv-1/scratch/wave1.md"}
+                )
+            )
+            self.assertTrue(
+                transcript._is_ephemeral_plan_file_target(
+                    {"Path": "/home/demo/.gemini/antigravity/brain/conv-1/task.md"}
+                )
+            )
+            self.assertFalse(
+                transcript._is_ephemeral_plan_file_target(
+                    {"Path": "/home/demo/.gemini/antigravity/brain/conv-1/explanation.md"}
+                )
+            )
+
+            # 8. Claude api-request-* 遥测行在原话提取、工具步统计与末轮检查中全部忽略
+            cc_api_tp = root / "claude_api_req.jsonl"
+            cc_api_tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "user", "message": {"role": "user", "content": "真实用户指令"}}),
+                    json.dumps({
+                        "type": "assistant",
+                        "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Read", "input": {}}]},
+                    }),
+                    json.dumps({
+                        "type": "api-request-blob",
+                        "error": True,
+                        "message": {"role": "user", "content": "缓存请求遥测伪用户文本"},
+                    }),
+                    json.dumps({
+                        "type": "api-request-shape",
+                        "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash", "input": {}}]},
+                    }),
+                    json.dumps({
+                        "type": "assistant",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "最终可见答复。"}]},
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual([r["content"] for r in transcript.extract_user_words_from_jsonl(cc_api_tp)], ["真实用户指令"])
+            act_cc_api = transcript.inspect_turn_activity(cc_api_tp, "cc-api-1")
+            self.assertEqual(act_cc_api["user_turn_count"], 1)
+            self.assertEqual(act_cc_api["turn_tool_steps"], 1)
+            self.assertEqual(transcript.inspect_last_assistant_turn(cc_api_tp), ("最终可见答复。", False, False, False))
+
+            # 9. lastUserInput 提取、invocationNum > 0 跳过原话写锁与 O(1) 尾部去重
+            self.assertEqual(transcript.submitted_user_text({"lastUserInput": "<USER_REQUEST>驼峰输入</USER_REQUEST>"}), "驼峰输入")
+            uguard_hook.dispatch(
+                "antigravity",
+                "PreInvocation",
+                {"conversationId": "conv-inv", "cwd": str(cwd), "lastUserInput": "不应写入", "invocationNum": 2},
+                state_dir,
+            )
+            self.assertEqual(recovery.load_recorded_user_words(state_dir, "conv-inv"), [])
+            uguard_hook.dispatch(
+                "antigravity",
+                "PreInvocation",
+                {"conversationId": "conv-inv", "cwd": str(cwd), "lastUserInput": "首步写入", "invocationNum": 0},
+                state_dir,
+            )
+            self.assertEqual([x["content"] for x in recovery.load_recorded_user_words(state_dir, "conv-inv")], ["首步写入"])
+            self.assertFalse(recovery.append_user_prompt(state_dir, "conv-inv", "首步写入"))
+            self.assertTrue(recovery.append_user_prompt(state_dir, "conv-inv", "第二步写入"))
+            self.assertEqual(
+                [x["content"] for x in recovery.load_recorded_user_words(state_dir, "conv-inv")],
+                ["首步写入", "第二步写入"],
+            )
+
+            # 10. 空 sid 按 transcriptPath 哈希隔离，避免碰撞到 default；fullyIdle=False 抑制 grill_me 与 phase_reconcile
+            tp_a = root / "no_sid_a.jsonl"
+            tp_b = root / "no_sid_b.jsonl"
+            for tp_x in (tp_a, tp_b):
+                tp_x.write_text(
+                    "\n".join([
+                        json.dumps({"type": "USER_INPUT", "content": "测试"}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "response": "悬空冒号："}),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+            self.assertNotEqual(transcript.safe_session_key("", str(tp_a)), transcript.safe_session_key("", str(tp_b)))
+            self.assertIsNotNone(
+                handoff.check_stop_incomplete_reply({"transcriptPath": str(tp_a)}, client="antigravity", state_dir=state_dir)
+            )
+            self.assertIsNotNone(
+                handoff.check_stop_incomplete_reply({"transcriptPath": str(tp_b)}, client="antigravity", state_dir=state_dir)
+            )
+
+            tp_idle = root / "not_idle.jsonl"
+            idle_rows = [
+                json.dumps({
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>第一轮实质任务</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME></ADDITIONAL_METADATA>",
+                }),
+                json.dumps({
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>第二轮启动后台工作并等待</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME></ADDITIONAL_METADATA>",
+                }),
+            ]
+            for i in range(21):
+                idle_rows.append(json.dumps({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": f"read_{i}"}]}))
+            idle_rows.append(json.dumps({"type": "PLANNER_RESPONSE", "response": "后台任务运行中，等待异步完成通知。"}))
+            tp_idle.write_text("\n".join(idle_rows) + "\n", encoding="utf-8")
+            self.assertIsNone(
+                handoff.check_stop_incomplete_reply(
+                    {
+                        "conversationId": "conv-not-idle",
+                        "cwd": str(cwd),
+                        "transcriptPath": str(tp_idle),
+                        "fullyIdle": False,
+                    },
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+            )
+            # fullyIdle=False 仍保留 trailing_colon 检测
+            self.assertEqual(
+                handoff.check_stop_incomplete_reply(
+                    {
+                        "conversationId": "conv-not-idle-colon",
+                        "latestAssistantText": "等待中：",
+                        "fullyIdle": False,
+                    },
+                    client="antigravity",
+                    state_dir=state_dir,
+                ),
+                handoff.TRAILING_COLON_REMINDER,
+            )
+
+            # 11. phase_anchor_lock 并发读改写互斥（20 轮屏障同步压测），不丢失各自更新字段
+            for round_idx in range(20):
+                race_sid = f"race-sid-{round_idx}"
+                barrier = threading.Barrier(2)
+
+                def _worker_a(sid_val: str = race_sid, bar: threading.Barrier = barrier) -> None:
+                    bar.wait(timeout=2.0)
+                    with recovery.phase_anchor_lock(state_dir, sid_val):
+                        s = recovery.load_phase_anchor_state(state_dir, sid_val)
+                        s["last_checkpoint_step"] = 77 + round_idx
+                        recovery.save_phase_anchor_state(state_dir, sid_val, s)
+
+                def _worker_b(sid_val: str = race_sid, bar: threading.Barrier = barrier) -> None:
+                    bar.wait(timeout=2.0)
+                    with recovery.phase_anchor_lock(state_dir, sid_val):
+                        s = recovery.load_phase_anchor_state(state_dir, sid_val)
+                        s["last_injected_user_turn"] = 5 + round_idx
+                        recovery.save_phase_anchor_state(state_dir, sid_val, s)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fa = pool.submit(_worker_a)
+                    fb = pool.submit(_worker_b)
+                    fa.result()
+                    fb.result()
+                merged_st = recovery.load_phase_anchor_state(state_dir, race_sid)
+                self.assertEqual(merged_st["last_checkpoint_step"], 77 + round_idx)
+                self.assertEqual(merged_st["last_injected_user_turn"], 5 + round_idx)
+
+            with self.assertRaises(ValueError):
+                with recovery.phase_anchor_lock(state_dir, "err-prop-sid"):
+                    raise ValueError("调用方异常应原样抛出而非触发二次 yield")
+
+    def test_stage2b_lock_failclosed_retry_clear_quoted_req_agy_failopen_and_dash_args(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory(prefix="test-l1-s2b-") as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "state"
+            cwd = root / "proj"
+            (cwd / ".cae").mkdir(parents=True)
+            (cwd / ".cae" / "project_anchors.md").write_text("基准：守恒格式与单向依赖", encoding="utf-8")
+
+            # 1. phase_anchor_lock 超时或符号链接异常必须 fail-closed（绝不无锁进入临界区），
+            #    而上层调用方在锁超时下 fail-open 返回且不覆写既有状态文件
+            recovery.save_phase_anchor_state(
+                state_dir,
+                "locked-sid",
+                {**recovery.load_phase_anchor_state(state_dir, "locked-sid"), "last_checkpoint_step": 42},
+            )
+            with mock.patch.object(recovery.core, "advisory_file_lock", side_effect=TimeoutError("lock busy")):
+                entered = False
+                with self.assertRaises(TimeoutError):
+                    with recovery.phase_anchor_lock(state_dir, "other-locked-sid"):
+                        entered = True
+                self.assertFalse(entered)
+
+                res_ps = recovery.handle_prompt_submit(
+                    {"conversationId": "locked-sid", "cwd": str(cwd), "lastUserInput": "测试锁超时"},
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+                self.assertEqual(res_ps, {"injectSteps": []})
+                self.assertEqual(
+                    recovery.load_phase_anchor_state(state_dir, "locked-sid")["last_checkpoint_step"],
+                    42,
+                )
+                self.assertIsNone(
+                    handoff.check_stop_incomplete_reply(
+                        {
+                            "conversationId": "locked-sid",
+                            "cwd": str(cwd),
+                            "transcriptPath": str(cwd / ".cae" / "project_anchors.md"),
+                            "latestAssistantText": "正常完成。",
+                        },
+                        client="antigravity",
+                        state_dir=state_dir,
+                    )
+                )
+
+            with mock.patch.object(handoff.core, "advisory_file_lock", side_effect=TimeoutError("handoff busy")):
+                self.assertEqual(handoff.record_compaction(state_dir, "locked-sid"), (0, ""))
+
+            with mock.patch.object(recovery.core, "advisory_file_lock", side_effect=ValueError("reparse rejected")):
+                with self.assertRaises(ValueError):
+                    with recovery.phase_anchor_lock(state_dir, "reparse-sid"):
+                        pass
+                out_reparse = io.StringIO()
+                in_reparse = io.BytesIO(json.dumps({"conversationId": "reparse-sid", "cwd": str(cwd)}).encode("utf-8"))
+                fake_stdin = mock.MagicMock()
+                fake_stdin.isatty.return_value = False
+                fake_stdin.buffer = in_reparse
+                with mock.patch("sys.stdout", out_reparse), mock.patch("sys.stdin", fake_stdin):
+                    rc_rep = uguard_hook.main(
+                        ["--client", "antigravity", "--event", "PreInvocation", "--state-dir", str(state_dir)]
+                    )
+                self.assertEqual(rc_rep, 0)
+                self.assertEqual(json.loads(out_reparse.getvalue()), {"injectSteps": []})
+
+            # 2. inspect_last_assistant_turn：中途 HTTP 429 ERROR_MESSAGE 或 tool_use 后恢复 DONE 步骤必须清除 interrupted，
+            #    而末尾真实 ERROR_MESSAGE 仍保持 interrupted=True
+            tp_recovered = root / "recovered_retry.jsonl"
+            tp_recovered.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "计算残差范数"}),
+                    json.dumps({
+                        "type": "ERROR_MESSAGE",
+                        "source": "SYSTEM",
+                        "status": "DONE",
+                        "error": "API error (attempt 1): Error 429 rate limit",
+                    }),
+                    json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "status": "DONE",
+                        "response": "重试成功，请确认参数：",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            vis_r, th_r, tc_r, intr_r = transcript.inspect_last_assistant_turn(tp_recovered)
+            self.assertEqual((vis_r, th_r, tc_r, intr_r), ("重试成功，请确认参数：", False, False, False))
+            self.assertEqual(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "conv-rec", "transcriptPath": str(tp_recovered)},
+                    client="antigravity",
+                    state_dir=state_dir,
+                ),
+                handoff.TRAILING_COLON_REMINDER,
+            )
+
+            tp_terminal_err = root / "terminal_err.jsonl"
+            tp_terminal_err.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "继续计算"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "response": "半截输出："}),
+                    json.dumps({"type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "Fatal upstream disconnect"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(transcript.inspect_last_assistant_turn(tp_terminal_err)[3])
+            self.assertIsNone(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "conv-term-err", "transcriptPath": str(tp_terminal_err)},
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+            )
+
+            # 3. latest_user_turn_offset 绑定 empty_reply turn_sig：同轮追加推理不重复触发，新用户轮次正常重新触发
+            tp_empty_turns = root / "empty_turns.jsonl"
+            tp_empty_turns.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "第一轮提问"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "thinking": "思考片段一", "response": ""}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(transcript.latest_user_turn_offset(tp_empty_turns), 0)
+            self.assertEqual(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "conv-emp-uoff", "transcriptPath": str(tp_empty_turns)},
+                    client="antigravity",
+                    state_dir=state_dir,
+                ),
+                handoff.EMPTY_REPLY_REMINDER,
+            )
+            with tp_empty_turns.open("a", encoding="utf-8", newline="\n") as afp:
+                afp.write(json.dumps({"type": "PLANNER_RESPONSE", "thinking": "同轮追加思考片段二", "response": ""}) + "\n")
+            self.assertIsNone(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "conv-emp-uoff", "transcriptPath": str(tp_empty_turns)},
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+            )
+            with tp_empty_turns.open("a", encoding="utf-8", newline="\n") as afp:
+                afp.write(json.dumps({"type": "USER_INPUT", "content": "第二轮新提问"}) + "\n")
+                afp.write(json.dumps({"type": "PLANNER_RESPONSE", "thinking": "第二轮仅思考", "response": ""}) + "\n")
+            self.assertGreater(transcript.latest_user_turn_offset(tp_empty_turns), 0)
+            self.assertEqual(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "conv-emp-uoff", "transcriptPath": str(tp_empty_turns)},
+                    client="antigravity",
+                    state_dir=state_dir,
+                ),
+                handoff.EMPTY_REPLY_REMINDER,
+            )
+
+            # 4. clean_user_text 仅剥离外层完整匹配 <USER_REQUEST> 信封，完整保留正文内引用的 <USER_REQUEST> 示例
+            raw_quoted = "请排查 <USER_REQUEST>示例</USER_REQUEST> 在解析后丢失前后文的问题"
+            self.assertEqual(transcript.clean_user_text(raw_quoted), raw_quoted)
+            agy_quoted = (
+                f"<USER_REQUEST>{raw_quoted}</USER_REQUEST>"
+                "<ADDITIONAL_METADATA><GRILL_ME>off</GRILL_ME></ADDITIONAL_METADATA>"
+            )
+            self.assertEqual(transcript.clean_user_text(agy_quoted), raw_quoted)
+            two_siblings = "<USER_REQUEST>甲</USER_REQUEST> 对比 <USER_REQUEST>乙</USER_REQUEST>"
+            self.assertEqual(transcript.clean_user_text(two_siblings), two_siblings)
+
+            # 5. Antigravity JSON fail-open 协议（跨端嵌套 SessionStart 与 PreInvocation 事件、损坏或超限标准输入与 _lib 平铺隔离部署）
+            flat_hooks = root / "deployed_hooks"
+            (flat_hooks / "_lib").mkdir(parents=True)
+            (flat_hooks / "uguard_hook.py").write_bytes((REPO_ROOT / "runtime" / "l1_continuity" / "uguard_hook.py").read_bytes())
+            (flat_hooks / "_lib" / "core.py").write_bytes((REPO_ROOT / "runtime" / "l0_core" / "core.py").read_bytes())
+            for mod_n in ("handoff.py", "recovery.py", "transcript.py"):
+                (flat_hooks / "_lib" / mod_n).write_bytes((REPO_ROOT / "runtime" / "l1_continuity" / mod_n).read_bytes())
+
+            for ev_name, expected_json in (
+                ("SessionStart", {"injectSteps": []}),
+                ("PreInvocation", {"injectSteps": []}),
+                ("Stop", {"decision": "allow"}),
+            ):
+                p_peer = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        "-X",
+                        "utf8",
+                        str(flat_hooks / "uguard_hook.py"),
+                        "--client",
+                        "antigravity",
+                        "--event",
+                        ev_name,
+                    ],
+                    cwd=flat_hooks,
+                    env={**os.environ, "UGUARD_PEER_DEPTH": "1"},
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=True,
+                )
+                self.assertEqual(json.loads(p_peer.stdout), expected_json, ev_name)
+
+                p_bad = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        "-X",
+                        "utf8",
+                        str(flat_hooks / "uguard_hook.py"),
+                        "--client",
+                        "antigravity",
+                        "--event",
+                        ev_name,
+                    ],
+                    cwd=flat_hooks,
+                    input="{malformed json",
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=True,
+                )
+                self.assertEqual(json.loads(p_bad.stdout), expected_json, ev_name)
+
+            oversize_stdin = mock.MagicMock()
+            oversize_stdin.isatty.return_value = False
+            oversize_stdin.buffer = io.BytesIO(b'{"a":"' + (b"x" * (4 * 1024 * 1024 + 32)) + b'"}')
+            out_over = io.StringIO()
+            with mock.patch("sys.stdin", oversize_stdin), mock.patch("sys.stdout", out_over):
+                self.assertEqual(uguard_hook.main(["--client", "antigravity", "--event", "Stop"]), 0)
+            self.assertEqual(json.loads(out_over.getvalue()), {"decision": "allow"})
+            self.assertEqual(oversize_stdin.buffer.read(), b"")
+            self.assertFalse((flat_hooks / "__pycache__").exists())
+            self.assertFalse((flat_hooks / "_lib" / "__pycache__").exists())
+
+            # 6. valid_session_id 保留名拒绝、{"subagent": None} 语义、_is_auxiliary_row 与 --session-id=-leading-dash 参数保护
+            for bad_sid in (".", "..", ".hidden", "foo.", "CON", "nul", "COM1", "LPT9", "aux.json"):
+                self.assertFalse(transcript.valid_session_id(bad_sid), bad_sid)
+                self.assertRegex(transcript.safe_session_key(bad_sid), r"^[0-9a-f]{16}$")
+            self.assertFalse(transcript.is_subagent_payload({"source": {"subagent": None}}))
+            self.assertFalse(transcript.is_subagent_payload({"source": {"subagent": False}}))
+            self.assertTrue(transcript.is_subagent_payload({"source": {"subagent": "reviewer"}}))
+            for aux_type in (
+                "CHECKPOINT",
+                "CORTEX_STEP_TYPE_CHECKPOINT",
+                "SYSTEM_MESSAGE",
+                "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            ):
+                self.assertTrue(transcript._is_auxiliary_row({"type": aux_type}), aux_type)
+            self.assertTrue(transcript._is_auxiliary_row({"type": "assistant", "isSidechain": True}))
+
+            tp_side_cp = root / "sidechain_cp.jsonl"
+            tp_side_cp.write_text(
+                "\n".join([
+                    json.dumps({"type": "CORTEX_STEP_TYPE_USER_INPUT", "content": "主任务"}),
+                    json.dumps({"type": "CORTEX_STEP_TYPE_CHECKPOINT", "step_index": 7}),
+                    json.dumps({
+                        "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+                        "step_index": 9,
+                        "content": "[plan review] 请核对方案",
+                    }),
+                    json.dumps({
+                        "type": "assistant",
+                        "isSidechain": True,
+                        "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash", "input": {}}]},
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            act_sc = transcript.inspect_turn_activity(tp_side_cp, "sc-1")
+            self.assertEqual(act_sc["latest_checkpoint_step"], 7)
+            self.assertEqual(act_sc["latest_plan_review_step"], 9)
+            self.assertEqual(act_sc["turn_tool_steps"], 0)
+
+            with (
+                mock.patch.object(uguard_hook, "_history_config_enabled", return_value=True),
+                mock.patch.object(uguard_hook, "_find_history_cli", return_value=REPO_ROOT / "runtime" / "history" / "cae_history.py"),
+                mock.patch.object(uguard_hook.subprocess, "Popen") as mock_dash_popen,
+            ):
+                uguard_hook._trigger_history_stop(
+                    "codex",
+                    {
+                        "workspace": str(cwd),
+                        "session_id": "-leading-dash-sid",
+                        "transcript_path": "-leading-dash-tp.jsonl",
+                    },
+                )
+                mock_dash_popen.assert_called_once()
+                spawned_cmd = mock_dash_popen.call_args.args[0]
+                self.assertIn(f"--cwd={cwd}", spawned_cmd)
+                self.assertIn("--session-id=-leading-dash-sid", spawned_cmd)
+                self.assertIn("--transcript=-leading-dash-tp.jsonl", spawned_cmd)
+                if os.name == "nt":
+                    flags = mock_dash_popen.call_args.kwargs.get("creationflags", 0)
+                    self.assertTrue(flags & getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                    self.assertFalse(flags & getattr(subprocess, "DETACHED_PROCESS", 0))
+
+    def test_long_path_continuity_bool_guard_and_swarm_grill_boundaries(self) -> None:
+        from runtime.l0_core import core
+
+        with tempfile.TemporaryDirectory(prefix="test-l1-lp-") as tmp:
+            root = Path(tmp).resolve()
+            deep = root
+            idx = 0
+            while len(str(deep)) < 265:
+                deep = deep / f"连续性钩子长路径核验{idx:02d}_数值求解"
+                idx += 1
+            state_dir = deep / "状态目录"
+            cwd = deep / "课题工作区"
+            self.assertGreaterEqual(len(str(state_dir)), 260)
+
+            # 1. 深层中文长路径下连续追加原话不得覆盖前序记录，课题基准与子代理回执正常加载
+            core.atomic_write_text(cwd / ".cae" / "project_anchors.md", "基准：二阶守恒离散格式\n")
+            core.atomic_write_json(
+                cwd / ".agents" / "subagent_receipts" / "rcpt-01.json",
+                {"target": "codex", "receipt_id": "rcpt-01", "exit_code": 0, "summary": "长路径回执核验通过"},
+            )
+            self.assertTrue(recovery.append_user_prompt(state_dir, "lp-sess", "第一轮深层长路径指令"))
+            self.assertFalse(recovery.append_user_prompt(state_dir, "lp-sess", "第一轮深层长路径指令"))
+            self.assertTrue(recovery.append_user_prompt(state_dir, "lp-sess", "第二轮深层长路径补充"))
+            recorded = recovery.load_recorded_user_words(state_dir, "lp-sess")
+            self.assertEqual([r["content"] for r in recorded], ["第一轮深层长路径指令", "第二轮深层长路径补充"])
+            self.assertIn("二阶守恒离散格式", recovery.load_project_anchors(cwd))
+            self.assertIn("长路径回执核验通过", recovery.collect_recent_receipts(cwd))
+
+            # 2. 长路径下阶段状态读写、Stop 单次去重与 /swarm 委托子会话检测全链路有效
+            st = recovery.load_phase_anchor_state(state_dir, "lp-sess")
+            st["last_checkpoint_step"] = 18
+            recovery.save_phase_anchor_state(state_dir, "lp-sess", st)
+            self.assertEqual(recovery.load_phase_anchor_state(state_dir, "lp-sess")["last_checkpoint_step"], 18)
+
+            self.assertTrue(handoff._claim_single_stop_nudge(state_dir, "antigravity", "lp-sess", "uoff_0", "trailing_colon"))
+            self.assertFalse(handoff._claim_single_stop_nudge(state_dir, "antigravity", "lp-sess", "uoff_0", "trailing_colon"))
+
+            swarm_tp = deep / "swarm_worker_long.jsonl"
+            core.atomic_write_text(
+                swarm_tp,
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "type": "SYSTEM_MESSAGE",
+                        "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-19T10:00:00Z sender=11111111-2222-3333-4444-555555555555 content=You have just started.\n</SYSTEM_MESSAGE>",
+                    }),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "等待汇总："}),
+                ]) + "\n",
+            )
+            self.assertTrue(transcript.is_delegated_agy_transcript(swarm_tp))
+            self.assertIsNone(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "lp-swarm", "transcriptPath": str(swarm_tp), "latestAssistantText": "等待汇总："},
+                    client="antigravity",
+                    state_dir=state_dir,
+                )
+            )
+
+            # 3. Windows \\?\ 扩展前缀路径在 load_project_anchors、phase_anchor_lock 与 transcript 解析中完全等价
+            if os.name == "nt":
+                ext_cwd = Path("\\\\?\\" + os.path.normpath(str(cwd)))
+                ext_state = Path("\\\\?\\" + os.path.normpath(str(state_dir)))
+                ext_tp = Path("\\\\?\\" + os.path.normpath(str(swarm_tp)))
+                self.assertIn("二阶守恒离散格式", recovery.load_project_anchors(ext_cwd))
+                self.assertTrue(transcript.is_delegated_agy_transcript(ext_tp))
+                self.assertEqual(transcript.safe_session_key("", str(swarm_tp)), transcript.safe_session_key("", str(ext_tp)))
+                with recovery.phase_anchor_lock(state_dir, "lp-reenter"):
+                    with recovery.phase_anchor_lock(ext_state, "lp-reenter"):
+                        self.assertEqual(recovery.load_phase_anchor_state(ext_state, "lp-sess")["last_checkpoint_step"], 18)
+
+            # 4. <GRILL_ME> 同轮先命中 trailing_colon 后，续接回复未调 ask_question 须被 agy_reply_continue 去重放行
+            grill_tp = deep / "grill_cross_kind.jsonl"
+            core.atomic_write_text(
+                grill_tp,
+                "\n".join([
+                    json.dumps({
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>/grill-me 梳理接口边界</USER_REQUEST><ADDITIONAL_METADATA><GRILL_ME>on</GRILL_ME></ADDITIONAL_METADATA>",
+                    }),
+                    json.dumps({"type": "PLANNER_RESPONSE", "response": "先核对以下两项取舍："}),
+                ]) + "\n",
+            )
+            r_first = handoff.check_stop_incomplete_reply(
+                {"conversationId": "lp-grill", "transcriptPath": str(grill_tp), "latestAssistantText": "先核对以下两项取舍："},
+                client="antigravity",
+                state_dir=state_dir,
+            )
+            self.assertEqual(r_first, handoff.TRAILING_COLON_REMINDER)
+            r_second = handoff.check_stop_incomplete_reply(
+                {"conversationId": "lp-grill", "transcriptPath": str(grill_tp), "latestAssistantText": "我将继续补充设计说明。"},
+                client="antigravity",
+                state_dir=state_dir,
+            )
+            self.assertIsNone(r_second)
+
+            # 5. policy.json 与压缩计数拒绝以布尔值替代整数
+            core.atomic_write_json(state_dir / "handoff" / "policy.json", {"mode": "advisory", "compact_limit": True})
+            self.assertEqual(handoff.load_handoff_policy(state_dir), ("advisory", 0))
+            core.atomic_write_json(state_dir / "handoff" / "bool-sess.json", {"session_id": "bool-sess", "compactions": True})
+            cnt, notice = handoff.record_compaction(state_dir, "bool-sess")
+            self.assertEqual((cnt, notice), (1, ""))
+
+    def test_wave4_multistep_empty_reply_repeated_digest_session_anchors_truncation_and_cli_failopen(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory(prefix="test-l1-w4-") as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "state"
+            cwd = root / "proj"
+            (cwd / ".cae").mkdir(parents=True)
+            (cwd / ".cae" / "project_anchors.md").write_text("基准：零静默降级，守恒通量核验", encoding="utf-8")
+
+            # 1. 三端“工具调用（附带冒号结尾过渡语）+ 工具回执 + 末步仅推理无可见正文”均须检出空回复而非残留前序文本或跳过
+            agy_multi = root / "agy_multi_empty.jsonl"
+            agy_multi.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "检查配置文件"}),
+                    json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "response": "我先读取配置文件：",
+                        "toolCalls": [{"name": "read_file", "args": {"Path": "cfg.toml"}}],
+                    }),
+                    json.dumps({"type": "CORTEX_STEP_TYPE_TOOL_RESPONSE", "output": "ok"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "thinking": "已确认内容，准备回答但未输出正文", "response": ""}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(transcript.inspect_last_assistant_turn(agy_multi), ("", True, False, False))
+            self.assertEqual(
+                handoff.check_stop_incomplete_reply(
+                    {"conversationId": "w4-agy-m1", "transcriptPath": str(agy_multi)},
+                    client="antigravity",
+                    state_dir=state_dir,
+                ),
+                handoff.EMPTY_REPLY_REMINDER,
+            )
+
+            codex_multi = root / "codex_multi_empty.jsonl"
+            codex_multi.write_text(
+                "\n".join([
+                    json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "运行核验"}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "我先执行检查："}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": "shell"}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "output": "rc=0"}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "agent_reasoning", "text": "仅推理无可见消息"}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(transcript.inspect_last_assistant_turn(codex_multi), ("", True, False, False))
+            self.assertEqual(
+                handoff.check_stop_incomplete_reply(
+                    {"session_id": "w4-codex-m1", "transcript_path": str(codex_multi)},
+                    client="codex",
+                    state_dir=state_dir,
+                ),
+                handoff.EMPTY_REPLY_REMINDER,
+            )
+
+            # Codex 缺少显式 function_call_output 行而直接进入末步 agent_reasoning 时同样须复位 has_tool_call
+            codex_no_out = root / "codex_no_out_empty.jsonl"
+            codex_no_out.write_text(
+                "\n".join([
+                    json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "再次运行核验"}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": "shell"}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "agent_reasoning", "text": "末步推理"}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(transcript.inspect_last_assistant_turn(codex_no_out), ("", True, False, False))
+
+            claude_multi = root / "claude_multi_empty.jsonl"
+            claude_multi.write_text(
+                "\n".join([
+                    json.dumps({"type": "user", "message": {"role": "user", "content": "核对单元测试"}}),
+                    json.dumps({
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "text", "text": "我先读取测试文件："},
+                                {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"file_path": "t.py"}},
+                            ],
+                        },
+                    }),
+                    json.dumps({
+                        "type": "user",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "content"}],
+                        },
+                    }),
+                    json.dumps({
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "thinking", "thinking": "仅内部思考无正文块"}],
+                        },
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(transcript.inspect_last_assistant_turn(claude_multi), ("", True, False, False))
+            self.assertEqual(
+                handoff.check_stop_incomplete_reply(
+                    {"session_id": "w4-claude-m1", "transcript_path": str(claude_multi)},
+                    client="claude",
+                    state_dir=state_dir,
+                ),
+                handoff.EMPTY_REPLY_REMINDER,
+            )
+
+            # 2. inspect_turn_activity 跨轮重复相同用户指令在经过助手消息或工具派发后正常递增轮次，同轮相邻重复仍合并
+            rep_tp = root / "repeat_turns.jsonl"
+            rep_rows = [
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "执行边界通量核验"}}),
+                json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "执行边界通量核验"}}),
+                json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": "cmd_0"}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "第一轮核验完成。"}}),
+            ]
+            rep_tp.write_text("\n".join(rep_rows) + "\n", encoding="utf-8")
+            c1 = transcript.inspect_turn_activity(rep_tp, "rep-sid")
+            self.assertEqual(c1["user_turn_count"], 1)
+            self.assertEqual(c1["substantive_user_turns"], 1)
+            self.assertEqual(c1["last_user_digest"], "")
+
+            with rep_tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "执行边界通量核验"}}) + "\n")
+                for i in range(20):
+                    fp.write(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": f"step_{i}"}}) + "\n")
+                fp.write(json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "第二轮重度核验完成。"}}) + "\n")
+            c2 = transcript.inspect_turn_activity(rep_tp, "rep-sid", prev_cursor=recovery._cursor_snapshot(c1))
+            self.assertEqual(c2["user_turn_count"], 2)
+            self.assertEqual(c2["substantive_user_turns"], 2)
+            self.assertEqual(c2["turn_tool_steps"], 20)
+
+            # 假定上一轮 user_turn_count==1 已触发过核对，第二轮输入相同指令满 20 步时仍须单次触发阶段收尾核对
+            recovery.save_phase_anchor_state(
+                state_dir,
+                "rep-sid",
+                {
+                    **recovery.load_phase_anchor_state(state_dir, "rep-sid"),
+                    "last_injected_user_turn": 1,
+                    "cursor": recovery._cursor_snapshot(c1),
+                },
+            )
+            reconcile_msg = handoff.check_stop_incomplete_reply(
+                {
+                    "session_id": "rep-sid",
+                    "cwd": str(cwd),
+                    "transcript_path": str(rep_tp),
+                    "last_assistant_message": "第二轮重度核验完成。",
+                },
+                client="codex",
+                state_dir=state_dir,
+            )
+            self.assertIsNotNone(reconcile_msg)
+            self.assertIn("阶段收尾核对", reconcile_msg or "")
+
+            # 3. SessionStart 已注入课题基准声明后同步持久化 anchors_injected=True，首轮 UserPromptSubmit 不重复注入
+            ss_resp = uguard_hook.dispatch(
+                "claude",
+                "SessionStart",
+                {"session_id": "ss-dedup-1", "cwd": str(cwd)},
+                state_dir,
+            )
+            self.assertIn("守恒通量核验", ss_resp.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertTrue(recovery.load_phase_anchor_state(state_dir, "ss-dedup-1")["anchors_injected"])
+
+            with mock.patch.object(recovery, "load_recorded_user_words", side_effect=AssertionError("无转录路径不应全量重读 user-words")):
+                ups_resp = uguard_hook.dispatch(
+                    "claude",
+                    "UserPromptSubmit",
+                    {"session_id": "ss-dedup-1", "cwd": str(cwd), "prompt": "首轮提问"},
+                    state_dir,
+                )
+            self.assertEqual(ups_resp, {})
+            self.assertNotIn("last_injected_bytes", recovery.load_phase_anchor_state(state_dir, "ss-dedup-1"))
+
+            # 若 SessionStart(compact) 时工作区尚无 project_anchors.md（仅恢复原话），后续新建 project_anchors.md 后首轮仍可正常注入
+            bare_cwd = root / "bare_proj"
+            bare_cwd.mkdir()
+            recovery.append_user_prompt(state_dir, "ss-no-anchor", "历史原话约束")
+            ss_words_only = uguard_hook.dispatch(
+                "codex",
+                "SessionStart",
+                {"session_id": "ss-no-anchor", "source": "compact", "cwd": str(bare_cwd)},
+                state_dir,
+            )
+            self.assertIn("历史原话约束", ss_words_only.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertFalse(recovery.load_phase_anchor_state(state_dir, "ss-no-anchor")["anchors_injected"])
+            (bare_cwd / "project_anchors.md").write_text("后补课题基准", encoding="utf-8")
+            ups_after_add = uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "ss-no-anchor", "cwd": str(bare_cwd), "prompt": "继续推进"},
+                state_dir,
+            )
+            self.assertIn("后补课题基准", ups_after_add.get("hookSpecificOutput", {}).get("additionalContext", ""))
+
+            # 4. 转录文件截断或轮转后已写入新发言时，resolve_user_words 保留本地已记录的前序原话前缀与未刷入尾项
+            rot_tp = root / "rotated.jsonl"
+            for item in (
+                "第1轮：保留单向依赖边界。",
+                "继续",
+                "第3轮：严禁弱化数值容差。",
+                "继续",
+                "第5轮：轮转后已刷入转录的新指令。",
+                "第6轮：尚未刷入转录的尾部新指令。",
+            ):
+                recovery.append_user_prompt(state_dir, "rot-sid", item)
+            rot_tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "继续"}),
+                    json.dumps({"type": "USER_INPUT", "content": "第5轮：轮转后已刷入转录的新指令。"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            merged_rot = recovery.resolve_user_words(
+                {"session_id": "rot-sid", "transcriptPath": str(rot_tp)},
+                client="antigravity",
+                state_dir=state_dir,
+            )
+            self.assertEqual(
+                [r["content"] for r in merged_rot],
+                [
+                    "第1轮：保留单向依赖边界。",
+                    "继续",
+                    "第3轮：严禁弱化数值容差。",
+                    "继续",
+                    "第5轮：轮转后已刷入转录的新指令。",
+                    "第6轮：尚未刷入转录的尾部新指令。",
+                ],
+            )
+
+            # 轮转后新转录发言尚未同步至 user-words 时，同样保留 user-words 全部历史前缀
+            rot_unrecorded = root / "rotated_unrec.jsonl"
+            recovery.append_user_prompt(state_dir, "rot-unrec", "前序第1轮约束")
+            recovery.append_user_prompt(state_dir, "rot-unrec", "前序第2轮约束")
+            rot_unrecorded.write_text(
+                json.dumps({"type": "USER_INPUT", "content": "轮转后独立新轮次"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                [
+                    r["content"]
+                    for r in recovery.resolve_user_words(
+                        {"session_id": "rot-unrec", "transcriptPath": str(rot_unrecorded)},
+                        client="antigravity",
+                        state_dir=state_dir,
+                    )
+                ],
+                ["前序第1轮约束", "前序第2轮约束", "轮转后独立新轮次"],
+            )
+
+            # 5. uguard_hook.main 命令行参数缺失或非法时，走 _infer_cli_client_event 回退放行并返回退出码 0
+            for bad_argv, expected_obj in (
+                (["--client", "antigravity", "--event", "Stop", "--state-dir"], {"decision": "allow"}),
+                (["--event=PreInvocation", "--state-dir"], {"injectSteps": []}),
+                (["--client", "invalid-client", "--event", "Stop"], None),
+                (["--client", "antigravity"], None),
+            ):
+                out_cli = io.StringIO()
+                err_cli = io.StringIO()
+                with mock.patch("sys.stdout", out_cli), mock.patch("sys.stderr", err_cli):
+                    rc_cli = uguard_hook.main(bad_argv)
+                self.assertEqual(rc_cli, 0, f"argv={bad_argv}")
+                if expected_obj is None:
+                    self.assertEqual(out_cli.getvalue().strip(), "", f"argv={bad_argv}")
+                else:
+                    self.assertEqual(json.loads(out_cli.getvalue()), expected_obj, f"argv={bad_argv}")
 
 
 if __name__ == "__main__":

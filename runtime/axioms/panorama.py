@@ -8,13 +8,19 @@ import html
 import json
 import math
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True
+
 try:
     from runtime.l0_core import core
-    from runtime.axioms import lexicon_engine
-except ImportError:
+    from runtime.axioms import case_audit, lexicon_engine
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
+    import case_audit  # type: ignore[no-redef]
     import core  # type: ignore[no-redef]
     import lexicon_engine  # type: ignore[no-redef]
 
@@ -34,6 +40,7 @@ _FACET_ORDER: tuple[str, ...] = (
     "relativity_spacetime",
     "quantum_operator",
     "rational_mechanics",
+    "statistical_thermodynamics",
     "chaos_multiscale",
     "continuous_dae_pde",
     "finite_machine_arith",
@@ -47,21 +54,22 @@ _THROUGHLINES_ORDER: tuple[str, ...] = (
     "cost_vs_cert",
 )
 
-# 13 个学科扇区在 3D 水平面 (X, Y) 上的固定角度与半径分组（纯逻辑居顶心，纯数学与测度随机环内圈，时空物理与有限机器并列外弧，求积与 C0 错开参考居深层合流区）
+# 14 个学科扇区在 3D 水平面 (X, Y) 上的四环镜像对称坐标（顶心 1 + 内环正五边形 5 + 外环交错正六边形 6 + 深层双侧合流 2）
 _FACET_RING_POS: dict[str, tuple[float, float]] = {
     "logic_identifiability": (0.0, 0.0),
-    "algebra_operator": (-175.0, -95.0),
-    "diff_geom_measure": (-45.0, -185.0),
-    "measure_stochastic": (105.0, -175.0),
-    "param_manifold_nlp": (205.0, -65.0),
-    "functional_metric_space": (210.0, 75.0),
-    "relativity_spacetime": (-295.0, -175.0),
-    "quantum_operator": (-305.0, 15.0),
-    "rational_mechanics": (-155.0, 185.0),
-    "chaos_multiscale": (20.0, 235.0),
-    "continuous_dae_pde": (195.0, 185.0),
-    "finite_machine_arith": (-245.0, 145.0),
-    "carrier_poly_vv": (20.0, 35.0),
+    "algebra_operator": (-157.0, -51.0),
+    "diff_geom_measure": (0.0, -165.0),
+    "measure_stochastic": (157.0, -51.0),
+    "param_manifold_nlp": (97.0, 133.5),
+    "functional_metric_space": (-97.0, 133.5),
+    "relativity_spacetime": (-150.0, -260.0),
+    "quantum_operator": (-300.0, 0.0),
+    "rational_mechanics": (150.0, -260.0),
+    "statistical_thermodynamics": (300.0, 0.0),
+    "chaos_multiscale": (-150.0, 260.0),
+    "continuous_dae_pde": (150.0, 260.0),
+    "finite_machine_arith": (-90.0, 20.0),
+    "carrier_poly_vv": (90.0, 20.0),
 }
 
 
@@ -207,16 +215,6 @@ def _extract_lean_inventory(lean_dir: Path, by_cid: dict[str, dict[str, Any]]) -
     }
 
 
-def _case_classification(case: dict[str, Any]) -> str:
-    return (
-        case.get("countermodel_scope")
-        or case.get("failure_locus")
-        or (case.get("paradox_anatomy") or {}).get("resolution_axis")
-        or case.get("erratum_kind")
-        or "—"
-    )
-
-
 def build_panorama_payload(
     lexicon_dir: Path,
     cases_path: Path,
@@ -256,7 +254,7 @@ def build_panorama_payload(
             "title": ctitle,
             "kind": str(crow.get("kind") or ""),
             "mechanism_pack": str(crow.get("mechanism_pack") or ""),
-            "classification": _case_classification(crow),
+            "classification": case_audit._case_classification(crow),
             "concept_cids": list(crow.get("concept_cids") or []),
             "lean_theorems": cthms,
             "claim": str(crow.get("claim") or ""),
@@ -345,6 +343,7 @@ def build_panorama_payload(
             "logic_deps": logic_deps,
             "param_deps": param_deps,
             "upstream_cids": list(cl["upstream_cids"]),
+            "logic_upstream_cids": list(cl.get("logic_upstream_cids", cl["upstream_cids"])),
             "downstream_cids": list(cl["downstream_cids"]),
             "inherited_hypotheses": list(cl["inherited_hypotheses"]),
             "inherited_unspecified": list(cl["inherited_unspecified"]),
@@ -437,10 +436,10 @@ def build_panorama_payload(
     for pid, label, sname, ename, desc in (
         (
             "multi_path_sheaf_stokes_c0",
-            "高维多路径汇合 → 预层、斯托克斯与 C0 错开参考",
+            "高维多路径汇合 → 预层、斯托克斯与全局连续参考空间",
             "映射",
-            "预层斯托克斯与连续错开参考汇合定理",
-            "从映射出发，经局部预层重叠粘合、外微分广义斯托克斯、反对称对消与分片跳跃等多条无矛盾路径跨扇区合流至 C0 连续单值错开参考空间",
+            "预层斯托克斯与全局连续参考空间汇合定理",
+            "从映射出发，经局部预层重叠粘合、外微分广义斯托克斯、反对称对消与分片跳跃等多条无矛盾路径跨扇区合流至全局连续单值参考空间",
         ),
         (
             "bifurcation_riemann_lorentz",
@@ -505,6 +504,20 @@ def build_panorama_payload(
             "连通凸域泛函组合上界定理",
             "有限正权求积节点取值非负不能推出连续内点全域非负，须补齐覆盖振荡余项界或非负单位分解条件",
         ),
+        (
+            "branch_b_stat_thermo_mutex",
+            "双支线与尺度下界爆炸 ⚡✕⚡ 静态系综正样本测度 vs 零测度点态直接代入",
+            "静态平衡统计系综正样本测度假设",
+            "零测度点态极限本构直接代入假设",
+            "平衡统计热力学支线要求最小正统计样本测度下界且无宏观时间算子，与控制体测度趋零点态本构直接代入同链共现触发爆炸原理",
+        ),
+        (
+            "identifiable_discrepancy_nonentailment",
+            "已证非蕴涵：有限孔径与观测窗不可确认 ⊬ 一致逆稳定收敛界",
+            "有限孔径与有限观测窗下未适定或混沌系统不可确认定理",
+            "索引族一致逆稳定收敛界定理",
+            "多对一有限孔径商映射与有限观测窗重排同分布下局部数据吻合不蕴涵真值确认，须转向有限视界利普希茨受控与五层可识别偏差窗口合成",
+        ),
     ):
         if sname in by_name and ename in by_name:
             presets.append({
@@ -558,9 +571,11 @@ def render_panorama_html(
     lean_dir: Path,
     *,
     include_local: bool = False,
+    payload: dict[str, Any] | None = None,
 ) -> str:
     """单源生成零外链离线交互式三维可展开、可缩小、可合并、可拖动公理图全景 HTML。"""
-    payload = build_panorama_payload(lexicon_dir, cases_path, lean_dir, include_local=include_local)
+    if payload is None:
+        payload = build_panorama_payload(lexicon_dir, cases_path, lean_dir, include_local=include_local)
     raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     s = payload["summary"]
 
@@ -690,6 +705,7 @@ canvas.dragging {{ cursor: grabbing; }}
 .verdict.gap {{ border-color: var(--gap); background: rgba(245,158,11,.1); }}
 .verdict.nonent {{ border-color: var(--nonent); background: rgba(168,85,247,.12); }}
 .verdict.boom {{ border-color: var(--boom); background: rgba(239,68,68,.13); }}
+.verdict.indep {{ border-color: #64748b; background: rgba(100,116,139,.12); }}
 .verdict h4 {{ margin: 0 0 6px 0; font-size: 13px; }}
 .path-card {{
   margin-top: 6px; padding: 6px 8px; border-radius: 6px;
@@ -795,7 +811,7 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
     </div>
 
     <div class="sec">
-      <h3>{s["facet_count"]} 学科扇区（点击展开 / 缩小）</h3>
+      <h3>{s["facet_count"]} 学科扇区（点击展开或收起）</h3>
       <div id="facet-list" class="facet-list"></div>
     </div>
   </aside>
@@ -823,7 +839,7 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
   <aside id="right">
     <div id="pair-panel" class="sec">
       <h3>多路径、断口、非蕴涵与爆炸原理裁定</h3>
-      <div id="pair-body" style="color:var(--muted);">默认全收起 13 学科扇区宏簇。点击左侧演示预设、选择起止节点或双击宏簇展开，即可查看全部无矛盾单向逻辑线、认识论断口、已证非蕴涵或爆炸原理拦截。</div>
+      <div id="pair-body" style="color:var(--muted);">默认全收起 {s["facet_count"]} 学科扇区宏簇。点击左侧演示预设、选择起止节点或双击宏簇展开，即可查看全部无矛盾单向逻辑线、认识论断口、已证非蕴涵或爆炸原理拦截。</div>
     </div>
 
     <div id="detail-panel" class="sec">
@@ -890,8 +906,9 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
       if (adjLogicUp.has(e.to)) adjLogicUp.get(e.to).push(e.from);
     }}
   }}
+  for (const arr of adjLogicDown.values()) arr.sort();
 
-  // 场景状态（初始全收起 13 学科扇区宏簇，且不自动加载预设）
+  // 场景状态（初始全收起全部学科扇区宏簇，且不自动加载预设）
   const state = {{
     yaw: 0.58, pitch: 0.36, zoom: 1.05, panX: 0, panY: 0,
     camMode: "3d",
@@ -923,32 +940,55 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
     return out;
   }}
 
+  function upstreamCone(cid) {{
+    const n = byCid.get(cid);
+    const s = new Set();
+    if (!n) return s;
+    for (const u of (n.upstream_cids || [])) s.add(u);
+    s.add(cid);
+    return s;
+  }}
+
+  function logicUpstreamCone(cid) {{
+    const n = byCid.get(cid);
+    const s = new Set();
+    if (!n) return s;
+    for (const u of (n.logic_upstream_cids || n.upstream_cids || [])) s.add(u);
+    s.add(cid);
+    return s;
+  }}
+
   function jointHypotheses(cids) {{
     const hs = new Set();
     for (const c of cids) {{
       const n = byCid.get(c);
       if (!n) continue;
       if (n.cat === "H") hs.add(c);
-      for (const h of n.inherited_hypotheses) hs.add(h);
+      for (const h of (n.inherited_hypotheses || [])) hs.add(h);
     }}
     return hs;
   }}
 
-  function findDirectedPaths(startCid, endCid, maxPaths = 32, maxHops = 9) {{
-    if (startCid === endCid) return [[startCid]];
+  function findDirectedPaths(startCid, endCid, maxPaths = 24) {{
+    if (!startCid || !endCid || startCid === endCid) return [];
+    const endNode = byCid.get(endCid);
+    if (!endNode) return [];
+    const endUp = logicUpstreamCone(endCid);
+    if (!endUp.has(startCid)) return [];
     const paths = [];
     const stack = [[startCid]];
     while (stack.length && paths.length < maxPaths) {{
       const p = stack.pop();
       const cur = p[p.length - 1];
-      if (p.length > maxHops) continue;
-      const nxts = adjDownAll.get(cur) || [];
-      for (const nx of nxts) {{
-        if (p.includes(nx)) continue;
-        if (nx === endCid) {{
-          paths.push([...p, nx]);
-          if (paths.length >= maxPaths) break;
-        }} else if (byCid.get(nx).topo_depth < byCid.get(endCid).topo_depth) {{
+      if (cur === endCid) {{
+        paths.push(p);
+        continue;
+      }}
+      const nxts = adjLogicDown.get(cur) || [];
+      for (let i = nxts.length - 1; i >= 0; i--) {{
+        const nx = nxts[i];
+        if (!endUp.has(nx) || p.includes(nx)) continue;
+        if (nx === endCid || byCid.get(nx).topo_depth < endNode.topo_depth) {{
           stack.push([...p, nx]);
         }}
       }}
@@ -960,74 +1000,107 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
     if (!startCid || !endCid || !byCid.has(startCid) || !byCid.has(endCid)) return null;
     const jointHyps = jointHypotheses([startCid, endCid]);
     const conflicts = findMutexConflicts(jointHyps);
-    const matchingGaps = DATA.epistemic_gaps.filter(g =>
-      (g.from_cid === startCid && g.to_cid === endCid) ||
-      (g.from_cid === endCid && g.to_cid === startCid)
-    );
-    const matchingNonEnts = (DATA.proven_non_entailments || []).filter(g =>
-      (g.from_cid === startCid && g.to_cid === endCid) ||
-      (g.from_cid === endCid && g.to_cid === startCid)
-    );
-    if (conflicts.length > 0) {{
+    const startUp = logicUpstreamCone(startCid);
+    const endUp = logicUpstreamCone(endCid);
+
+    const directGaps = [];
+    const relatedGaps = [];
+    if (startCid !== endCid) {{
+      for (const g of (DATA.epistemic_gaps || [])) {{
+        const fc = g.from_cid, tc = g.to_cid;
+        if ((fc === startCid && tc === endCid) || (fc === endCid && tc === startCid)) {{
+          directGaps.push(g);
+          relatedGaps.push(g);
+        }} else if (
+          (startUp.has(fc) && endUp.has(tc) && !startUp.has(tc) && !endUp.has(fc)) ||
+          (startUp.has(tc) && endUp.has(fc) && !startUp.has(fc) && !endUp.has(tc))
+        ) {{
+          relatedGaps.push(g);
+        }}
+      }}
+    }}
+
+    const directNonEnts = [];
+    const relatedNonEnts = [];
+    const reverseNonEnts = [];
+    if (startCid !== endCid) {{
+      for (const g of (DATA.proven_non_entailments || [])) {{
+        const fc = g.from_cid, tc = g.to_cid;
+        if (fc === startCid && tc === endCid) {{
+          directNonEnts.push(g);
+          relatedNonEnts.push(g);
+        }} else if (startUp.has(fc) && endUp.has(tc) && !startUp.has(tc) && !endUp.has(fc)) {{
+          relatedNonEnts.push(g);
+        }} else if (
+          (fc === endCid && tc === startCid) ||
+          (endUp.has(fc) && startUp.has(tc) && !endUp.has(tc) && !startUp.has(fc))
+        ) {{
+          reverseNonEnts.push(g);
+        }}
+      }}
+    }}
+
+    const fwd = findDirectedPaths(startCid, endCid);
+    const revRaw = findDirectedPaths(endCid, startCid);
+    const consistentPaths = [];
+    const blockedPaths = [];
+    for (const p of fwd) {{
+      const ph = jointHypotheses(p);
+      const pc = findMutexConflicts(ph);
+      if (pc.length > 0) blockedPaths.push({{path: p, conflicts: pc}});
+      else consistentPaths.push(p);
+    }}
+    const reversePaths = revRaw.filter(p => findMutexConflicts(jointHypotheses(p)).length === 0);
+
+    let status = "INDEPENDENT_UNCONNECTED";
+    if (conflicts.length > 0 || blockedPaths.length > 0) {{
+      status = "CONTRADICTION_EXPLOSION";
+    }} else if (directGaps.length > 0) {{
+      status = "EPISTEMIC_INCOMPLETENESS_GAP";
+    }} else if (directNonEnts.length > 0) {{
+      status = "PROVEN_NON_ENTAILMENT";
+    }} else if (consistentPaths.length > 0) {{
+      status = "CONSISTENT_MULTI_PATH";
+    }} else if (relatedGaps.length > 0) {{
+      status = "EPISTEMIC_INCOMPLETENESS_GAP";
+    }} else if (relatedNonEnts.length > 0) {{
+      status = "PROVEN_NON_ENTAILMENT";
+    }}
+
+    if (status === "CONTRADICTION_EXPLOSION") {{
+      const allConf = [];
+      const seenConf = new Set();
+      for (const c of conflicts) {{
+        const k = c.cid_a + "|" + c.cid_b;
+        if (!seenConf.has(k)) {{ seenConf.add(k); allConf.push(c); }}
+      }}
+      for (const bp of blockedPaths) {{
+        for (const c of (bp.conflicts || [])) {{
+          const k = c.cid_a + "|" + c.cid_b;
+          if (!seenConf.has(k)) {{ seenConf.add(k); allConf.push(c); }}
+        }}
+      }}
       return {{
-        status: "CONTRADICTION_EXPLOSION",
-        startCid, endCid, paths: [], conflicts, gaps: matchingGaps, nonEntailments: matchingNonEnts,
+        status, startCid, endCid, paths: [], blockedPaths, reversePaths,
+        conflicts: allConf, gaps: relatedGaps, nonEntailments: relatedNonEnts, reverseNonEntailments: reverseNonEnts,
         jointHyps: [...jointHyps],
       }};
     }}
-    if (matchingNonEnts.length > 0) {{
+    if (status === "CONSISTENT_MULTI_PATH") {{
+      const allNodes = new Set();
+      for (const p of consistentPaths) for (const c of p) allNodes.add(c);
+      const hyps = jointHypotheses([...allNodes]);
+      const unspec = new Set();
+      for (const c of allNodes) for (const u of (byCid.get(c).inherited_unspecified || [])) unspec.add(u);
       return {{
-        status: "PROVEN_NON_ENTAILMENT",
-        startCid, endCid, paths: [], conflicts: [], gaps: matchingGaps, nonEntailments: matchingNonEnts,
-        jointHyps: [...jointHyps],
+        status, startCid, endCid, reversed: false, paths: consistentPaths, blockedPaths, reversePaths,
+        conflicts: [], gaps: relatedGaps, nonEntailments: relatedNonEnts, reverseNonEntailments: reverseNonEnts,
+        jointHyps: [...hyps], unspecified: [...unspec],
       }};
-    }}
-    if (matchingGaps.length > 0) {{
-      return {{
-        status: "EPISTEMIC_INCOMPLETENESS_GAP",
-        startCid, endCid, paths: [], conflicts: [], gaps: matchingGaps, nonEntailments: [],
-        jointHyps: [...jointHyps],
-      }};
-    }}
-    let fwd = findDirectedPaths(startCid, endCid);
-    let reversed = false;
-    if (fwd.length === 0) {{
-      const rev = findDirectedPaths(endCid, startCid);
-      if (rev.length > 0) {{ fwd = rev; reversed = true; }}
-    }}
-    if (fwd.length > 0) {{
-      const consistentPaths = [];
-      const blockedPaths = [];
-      for (const p of fwd) {{
-        const ph = jointHypotheses(p);
-        const pc = findMutexConflicts(ph);
-        if (pc.length > 0) blockedPaths.push({{path: p, conflicts: pc}});
-        else consistentPaths.push(p);
-      }}
-      if (consistentPaths.length > 0) {{
-        const allNodes = new Set();
-        for (const p of consistentPaths) for (const c of p) allNodes.add(c);
-        const hyps = jointHypotheses([...allNodes]);
-        const unspec = new Set();
-        for (const c of allNodes) for (const u of byCid.get(c).inherited_unspecified) unspec.add(u);
-        return {{
-          status: "CONSISTENT_MULTI_PATH",
-          startCid, endCid, reversed, paths: consistentPaths, blockedPaths,
-          conflicts: [], gaps: matchingGaps, nonEntailments: [], jointHyps: [...hyps], unspecified: [...unspec],
-        }};
-      }}
-      if (blockedPaths.length > 0) {{
-        return {{
-          status: "CONTRADICTION_EXPLOSION",
-          startCid, endCid, paths: [], blockedPaths,
-          conflicts: blockedPaths[0].conflicts, gaps: matchingGaps, nonEntailments: [],
-          jointHyps: [...jointHyps],
-        }};
-      }}
     }}
     return {{
-      status: "EPISTEMIC_INCOMPLETENESS_GAP",
-      startCid, endCid, paths: [], conflicts: [], gaps: matchingGaps, nonEntailments: [],
+      status, startCid, endCid, paths: [], blockedPaths, reversePaths,
+      conflicts: [], gaps: relatedGaps, nonEntailments: relatedNonEnts, reverseNonEntailments: reverseNonEnts,
       jointHyps: [...jointHyps],
     }};
   }}
@@ -1035,12 +1108,18 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
   function evalCustomGroup(members) {{
     const hyps = jointHypotheses(members);
     const conflicts = findMutexConflicts(hyps);
-    const mset = new Set(members);
-    const gaps = DATA.epistemic_gaps.filter(g => mset.has(g.from_cid) && mset.has(g.to_cid));
-    const nonEnts = (DATA.proven_non_entailments || []).filter(g => mset.has(g.from_cid) && mset.has(g.to_cid));
+    const cones = members.map(m => logicUpstreamCone(m));
+    const gaps = (DATA.epistemic_gaps || []).filter(g =>
+      cones.some(c1 => c1.has(g.from_cid) && !c1.has(g.to_cid)) &&
+      cones.some(c2 => c2.has(g.to_cid) && !c2.has(g.from_cid))
+    );
+    const nonEnts = (DATA.proven_non_entailments || []).filter(g =>
+      cones.some(c1 => c1.has(g.from_cid) && !c1.has(g.to_cid)) &&
+      cones.some(c2 => c2.has(g.to_cid) && !c2.has(g.from_cid))
+    );
     if (conflicts.length > 0) return {{ status: "boom", conflicts, gaps, nonEnts, hyps: [...hyps] }};
-    if (nonEnts.length > 0) return {{ status: "nonent", conflicts: [], gaps, nonEnts, hyps: [...hyps] }};
-    if (gaps.length > 0) return {{ status: "gap", conflicts: [], gaps, nonEnts: [], hyps: [...hyps] }};
+    if (gaps.length > 0) return {{ status: "gap", conflicts: [], gaps, nonEnts, hyps: [...hyps] }};
+    if (nonEnts.length > 0) return {{ status: "nonent", conflicts: [], gaps: [], nonEnts, hyps: [...hyps] }};
     return {{ status: "ok", conflicts: [], gaps: [], nonEnts: [], hyps: [...hyps] }};
   }}
 
@@ -1100,7 +1179,7 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
       for (const m of members) cidToVis.set(m.cid, vid);
     }}
 
-    // 3. 单节点上下游锥折叠映射（保持起止端点、活跃路径中间节点与全部活跃锥锚点始终可见）
+    // 3. 单节点上下游锥折叠映射（保持起止端点、活跃路径中间节点与全部活跃锥折叠根节点始终可见）
     const activePathCids = new Set();
     if (state.pairAnalysis && state.pairAnalysis.status === "CONSISTENT_MULTI_PATH") {{
       for (const p of state.pairAnalysis.paths.slice(0, 8)) {{
@@ -1383,7 +1462,7 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
         const a = visById.get(va), b = visById.get(vb);
         if (!a || !b) continue;
         const isPairGap = state.pairAnalysis && state.pairAnalysis.status === "EPISTEMIC_INCOMPLETENESS_GAP" &&
-          ((state.startCid === g.from_cid && state.endCid === g.to_cid) || (state.startCid === g.to_cid && state.endCid === g.from_cid));
+          (state.pairAnalysis.gaps || []).some(x => x.from_cid === g.from_cid && x.to_cid === g.to_cid);
         const dx = b.sx - a.sx, dy = b.sy - a.sy;
         const dist = Math.hypot(dx, dy) || 1;
         const ux = dx / dist, uy = dy / dist;
@@ -1427,7 +1506,7 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
         const a = visById.get(va), b = visById.get(vb);
         if (!a || !b) continue;
         const isPairNE = state.pairAnalysis && state.pairAnalysis.status === "PROVEN_NON_ENTAILMENT" &&
-          ((state.startCid === g.from_cid && state.endCid === g.to_cid) || (state.startCid === g.to_cid && state.endCid === g.from_cid));
+          (state.pairAnalysis.nonEntailments || []).some(x => x.from_cid === g.from_cid && x.to_cid === g.to_cid);
         const mx = (a.sx + b.sx) * 0.5, my = (a.sy + b.sy) * 0.5;
         ctx.save();
         ctx.setLineDash([3, 4]);
@@ -1820,20 +1899,45 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
       bindAltButtons(box);
       return;
     }}
-    // 认识论不完备断口
-    const gHtml = r.gaps.length ? r.gaps.map(g => `
-      <div class="path-card">
-        <b>${{esc(g.title_zh)}}</b><br>
-        ${{esc(g.missing_bridge_zh)}}
-        ${{g.alternative_cid ? `<div style="margin-top:5px;"><button class="ok-btn" data-alt-end="${{g.alternative_cid}}">改走可测替代推导链：${{esc(g.alternative_name)}}</button></div>` : ""}}
-      </div>
-    `).join("") : '<div class="path-card">两点之间当前无单向演绎路径且无互斥冲突，属于认识论未闭合状态（可接受，不触发爆炸原理）。</div>';
-    box.innerHTML = `<div class="verdict gap">
-      <h4>╌╌○ ○╌╌ 认识论不完备断口（可接受 · 非矛盾）</h4>
-      <div class="kv"><b>端点：</b>${{esc(sName)}} ╌╌○ ○╌╌ ${{esc(eName)}}</div>
-      ${{gHtml}}
+    if (r.status === "EPISTEMIC_INCOMPLETENESS_GAP") {{
+      const gHtml = (r.gaps || []).map(g => `
+        <div class="path-card">
+          <b>${{esc(g.title_zh)}}</b><br>
+          ${{esc(g.missing_bridge_zh)}}
+          ${{g.alternative_cid ? `<div style="margin-top:5px;"><button class="ok-btn" data-alt-end="${{g.alternative_cid}}">改走可测替代推导链：${{esc(g.alternative_name)}}</button></div>` : ""}}
+        </div>
+      `).join("");
+      box.innerHTML = `<div class="verdict gap">
+        <h4>╌╌○ ○╌╌ 认识论不完备断口（可接受 · 非矛盾）</h4>
+        <div class="kv"><b>端点：</b>${{esc(sName)}} ╌╌○ ○╌╌ ${{esc(eName)}}</div>
+        ${{gHtml}}
+      </div>`;
+      bindAltButtons(box);
+      return;
+    }}
+    // 相互独立无逻辑推导路径（INDEPENDENT_UNCONNECTED）
+    const revPathHtml = (r.reversePaths && r.reversePaths.length > 0)
+      ? `<div class="path-card">反向存在 ${{r.reversePaths.length}} 条单向逻辑路径（${{esc(eName)}} → ${{esc(sName)}}），当前正向不成立。<div style="margin-top:5px;"><button class="ok-btn" id="btn-swap-pair-dir">切换为反向查询</button></div></div>`
+      : "";
+    const revNeHtml = (r.reverseNonEntailments && r.reverseNonEntailments.length > 0)
+      ? `<div class="path-card">提示：已登记反向数学非蕴涵（${{esc(eName)}} ⊬ ${{esc(sName)}}），但正向方向未登记非蕴涵反例。</div>`
+      : "";
+    const selfNote = r.startCid === r.endCid
+      ? '<div class="path-card">起点与终点为同一词条，不构成跨词条单向推导链。</div>'
+      : '<div class="path-card">正向不存在无矛盾单向逻辑推导路径，且未命中认识论断口、已证非蕴涵或互斥前提对（相互独立，非冲突）。</div>';
+    box.innerHTML = `<div class="verdict indep">
+      <h4>◇ 相互独立无逻辑路径（非冲突 · 非断口）</h4>
+      <div class="kv"><b>端点：</b>${{esc(sName)}} ◇ ${{esc(eName)}}</div>
+      ${{selfNote}}
+      ${{revPathHtml}}
+      ${{revNeHtml}}
     </div>`;
-    bindAltButtons(box);
+    const swapBtn = document.getElementById("btn-swap-pair-dir");
+    if (swapBtn) {{
+      swapBtn.addEventListener("click", () => {{
+        focusPair(state.endCid, state.startCid);
+      }});
+    }}
   }}
 
   function bindAltButtons(box) {{
@@ -2037,7 +2141,8 @@ details summary {{ cursor: pointer; color: var(--accent); font-size: 12px; font-
     const btn = document.createElement("button");
     btn.textContent = pr.label;
     btn.title = pr.desc;
-    btn.className = pr.id.startsWith("explosion") ? "boom-btn" : (pr.id.startsWith("nonent") ? "nonent-btn" : (pr.id.startsWith("gap") ? "gap-btn" : "ok-btn"));
+    const pStatus = (analyzePair(pr.start_cid, pr.end_cid) || {{}}).status;
+    btn.className = pStatus === "CONTRADICTION_EXPLOSION" ? "boom-btn" : (pStatus === "PROVEN_NON_ENTAILMENT" ? "nonent-btn" : (pStatus === "EPISTEMIC_INCOMPLETENESS_GAP" ? "gap-btn" : "ok-btn"));
     btn.onclick = () => focusPair(pr.start_cid, pr.end_cid);
     presetBox.appendChild(btn);
   }}
@@ -2326,9 +2431,11 @@ def render_panorama_svg(
     lean_dir: Path,
     *,
     include_local: bool = False,
+    payload: dict[str, Any] | None = None,
 ) -> str:
     """单源导出三维单向无环公理图极简结构矢量图（合法 XML、正有限 viewBox、零禁用词）。"""
-    payload = build_panorama_payload(lexicon_dir, cases_path, lean_dir, include_local=include_local)
+    if payload is None:
+        payload = build_panorama_payload(lexicon_dir, cases_path, lean_dir, include_local=include_local)
     s = payload["summary"]
     facets = {f["id"]: f for f in payload["facets"]}
 
@@ -2338,10 +2445,14 @@ def render_panorama_svg(
         "measure_stochastic": "测度、滤子鞅与随机",
         "param_manifold_nlp": "参数流形与广义规划",
         "functional_metric_space": "泛函分析与赋距空间",
-        "relativity_spacetime": "广义相对论与动态度规",
+        "relativity_spacetime": "时空叶状与动态度规",
         "quantum_operator": "量子力学与投影反作用",
-        "rational_mechanics": "理性力学与本构端口",
+        "rational_mechanics": "理性力学与守恒支线A",
+        "statistical_thermodynamics": "平衡统计热力支线B",
         "chaos_multiscale": "混沌与正李雅普诺夫",
+    }
+    _svg_tl_short_titles: dict[str, str] = {
+        "error_residual": "偏差、残差与全局连续参考空间",
     }
 
     def card(x: int, y: int, w: int, h: int, fid: str, short_sub: str) -> str:
@@ -2388,83 +2499,88 @@ def render_panorama_svg(
         f'<text x="36" y="60" fill="#94a3b8" font-size="12">{s["active_count"]} 现役概念（P/D/T/H）· {s["edge_count"]} 条单向边（Z=0..{s["max_topo_depth"]}）· {s["case_count"]} 案例 · Lean 4.36.0 内核重放 {s["lean_theorem_count"]} 公开定理 / {s["lean_struct_count"]} 多态结构</text>',
         # 左侧 Z 轴标尺（右对齐文字与 x=68 轴线零重叠）
         '<line x1="68" y1="95" x2="68" y2="625" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-gray)"/>',
-        '<text x="60" y="118" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">逻辑根</text>',
-        '<text x="60" y="212" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">纯数学</text>',
-        '<text x="60" y="368" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">物理机器</text>',
-        '<text x="60" y="532" text-anchor="end" fill="#818cf8" font-size="10.5" font-weight="700">深层合流</text>',
-        # Band 1: 纯逻辑根
-        card(90, 86, 860, 56, "logic_identifiability", "零 Int/Nat/Bool · 语义三态 · 爆炸原理 · 商映射可辨识"),
-        # Band 2: 纯数学与测度随机五扇区（并列交叉调用）
-        card(90, 176, 164, 62, "algebra_operator", "预层粘合与导子"),
-        card(264, 176, 164, 62, "diff_geom_measure", "斯托克斯与黎曼"),
-        card(438, 176, 164, 62, "measure_stochastic", "鞅塔律与伊藤 SDE"),
-        card(612, 176, 164, 62, "param_manifold_nlp", "流形与全局下界"),
-        card(786, 176, 164, 62, "functional_metric_space", "正定赋距与收敛"),
-        # Band 3: 连续时空物理（4+1 扇区） || 冯·诺依曼有限计算机器
-        card(90, 286, 198, 62, "relativity_spacetime", "动态弯曲度规"),
-        card(310, 286, 198, 62, "quantum_operator", "投影测量反作用"),
-        card(531, 286, 198, 62, "rational_mechanics", "外通量与本构端口"),
-        card(752, 286, 198, 62, "chaos_multiscale", "正李雅普诺夫拉伸"),
-        card(90, 384, 418, 58, "continuous_dae_pde", "连续 DAE/PDE 演化与代数约束残差系"),
-        card(531, 384, 419, 58, "finite_machine_arith", "非结合截断破缺与整数格点精确超累加器"),
-        # Band 4: 晚绑定求积载体、C0 连续错开参考与全成本合流
-        card(90, 496, 860, 62, "carrier_poly_vv", "网格仅在此深层晚绑定 · 预层斯托克斯与 C0 零跃度错开参考汇合 · 只读观测与全周期成本"),
-        # 主单向箭头（上 -> 下，覆盖全部 5 个数学/随机扇区及 Band 3a -> Band 3b 汇流）
-        '<line x1="172" y1="142" x2="172" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="346" y1="142" x2="346" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="520" y1="142" x2="520" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="694" y1="142" x2="694" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="868" y1="142" x2="868" y2="172" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="172" y1="238" x2="189" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="346" y1="238" x2="409" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="520" y1="238" x2="590" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="694" y1="238" x2="650" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="868" y1="238" x2="851" y2="282" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
-        '<line x1="189" y1="348" x2="189" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
-        '<line x1="409" y1="348" x2="409" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
-        '<line x1="630" y1="348" x2="630" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
-        '<line x1="851" y1="348" x2="851" y2="380" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
-        '<line x1="299" y1="442" x2="360" y2="492" stroke="#10b981" stroke-width="2" marker-end="url(#arr-ok)"/>',
-        '<line x1="740" y1="442" x2="680" y2="492" stroke="#10b981" stroke-width="2" marker-end="url(#arr-ok)"/>',
-        # GR <-> QM 认识论不完备断口（22px 缝隙内双开环虚线，与边框零重叠）
-        '<line x1="289" y1="317" x2="293" y2="317" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2,2"/>',
-        '<circle cx="296" cy="317" r="2.5" fill="#0b1120" stroke="#f59e0b" stroke-width="1.5"/>',
-        '<circle cx="303" cy="317" r="2.5" fill="#0b1120" stroke="#f59e0b" stroke-width="1.5"/>',
-        '<line x1="306" y1="317" x2="309" y2="317" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2,2"/>',
+        '<text x="60" y="116" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">逻辑根</text>',
+        '<text x="60" y="204" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">数学测度</text>',
+        '<text x="60" y="346" text-anchor="end" fill="#38bdf8" font-size="10.5" font-weight="700">物理演化</text>',
+        '<text x="60" y="530" text-anchor="end" fill="#818cf8" font-size="10.5" font-weight="700">深层载体</text>',
+        # Band 0: 顶心 1 纯逻辑根
+        card(90, 86, 860, 54, "logic_identifiability", "零 Int/Nat/Bool · 语义三态 · 爆炸原理 · 商映射可辨识"),
+        # Band 1: 内环 5 纯数学核心四扇区与测度随机扇区
+        card(90, 170, 164, 62, "algebra_operator", "预层粘合与导子"),
+        card(264, 170, 164, 62, "diff_geom_measure", "度规体积与斯托克斯"),
+        card(438, 170, 164, 62, "measure_stochastic", "鞅塔律与伊藤修正"),
+        card(612, 170, 164, 62, "param_manifold_nlp", "流形松弛与全局下界"),
+        card(786, 170, 164, 62, "functional_metric_space", "正定赋距与收敛"),
+        # Band 2a: 外环 5 并行物理与双支线扇区（时空、量子、理性力学支线 A、平衡统计支线 B、混沌）
+        card(90, 272, 160, 62, "relativity_spacetime", "叶状同时与弯曲度规"),
+        card(265, 272, 160, 62, "quantum_operator", "投影测量反作用"),
+        card(440, 272, 160, 62, "rational_mechanics", "外通量与开放端口"),
+        card(615, 272, 160, 62, "statistical_thermodynamics", "零阶强度势与正测度"),
+        card(790, 272, 160, 62, "chaos_multiscale", "视界拉伸与孔径不可辨"),
+        # Band 2b: 外环第 6 扇区（正测度双支线交汇连续 DAE/PDE）
+        card(90, 374, 860, 56, "continuous_dae_pde", "正测度双支线交汇（支线 A 广延端口 + 支线 B 平衡强度态闭合）· 演化残差系与相对完备取舍"),
+        # Band 3: 深层 2 扇区（有限字长机器算术 || 晚绑定求积载体与可识别偏差确认）
+        card(90, 496, 422, 62, "finite_machine_arith", "非结合舍入破缺 · 精确超累加与全链路复杂度"),
+        card(528, 496, 422, 62, "carrier_poly_vv", "晚绑定求积 · 全局连续参考空间与五层可识别偏差"),
+        # 主单向箭头（上 -> 下，严格满足 Z_上 < Z_下 三级防倒灌）
+        '<line x1="172" y1="140" x2="172" y2="166" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="346" y1="140" x2="346" y2="166" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="520" y1="140" x2="520" y2="166" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="694" y1="140" x2="694" y2="166" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="868" y1="140" x2="868" y2="166" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="172" y1="232" x2="170" y2="268" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="346" y1="232" x2="345" y2="268" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="520" y1="232" x2="520" y2="268" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="694" y1="232" x2="695" y2="268" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="868" y1="232" x2="870" y2="268" stroke="#64748b" stroke-width="1.5" marker-end="url(#arr-gray)"/>',
+        '<line x1="170" y1="334" x2="170" y2="370" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="345" y1="334" x2="345" y2="370" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="520" y1="334" x2="520" y2="370" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="695" y1="334" x2="695" y2="370" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="870" y1="334" x2="870" y2="370" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-gray)"/>',
+        '<line x1="301" y1="430" x2="301" y2="492" stroke="#10b981" stroke-width="2" marker-end="url(#arr-ok)"/>',
+        '<line x1="739" y1="430" x2="739" y2="492" stroke="#10b981" stroke-width="2" marker-end="url(#arr-ok)"/>',
+        # GR <-> QM 认识论不完备断口（15px 净缝内双开环虚线，与两侧边框零重叠）
+        '<line x1="251" y1="303" x2="253" y2="303" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="1.5,1.5"/>',
+        '<circle cx="255.2" cy="303" r="2.0" fill="#0b1120" stroke="#f59e0b" stroke-width="1.3"/>',
+        '<circle cx="259.8" cy="303" r="2.0" fill="#0b1120" stroke="#f59e0b" stroke-width="1.3"/>',
+        '<line x1="262" y1="303" x2="264" y2="303" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="1.5,1.5"/>',
         # 右侧四态认识论与爆炸原理图例卡片
         '<rect x="980" y="86" width="304" height="472" rx="10" fill="#111827" stroke="#263249" stroke-width="1.4"/>',
-        '<text x="998" y="110" fill="#38bdf8" font-size="14" font-weight="700">四态逻辑与防倒灌判据</text>',
-        '<line x1="998" y1="132" x2="1058" y2="132" stroke="#10b981" stroke-width="2.6" marker-end="url(#arr-ok)"/>',
-        '<text x="1068" y="136" fill="#a7f3d0" font-size="12" font-weight="700">无矛盾单向多路径</text>',
-        '<text x="998" y="154" fill="#cbd5e1" font-size="10.5">跨扇区路径严格满足 Z_上 &lt; Z_下，允许汇合</text>',
-        '<line x1="998" y1="180" x2="1020" y2="180" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>',
-        '<circle cx="1024" cy="180" r="3.8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.8"/>',
-        '<circle cx="1038" cy="180" r="3.8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.8"/>',
-        '<line x1="1042" y1="180" x2="1062" y2="180" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>',
-        f'<text x="1068" y="184" fill="#fde68a" font-size="12" font-weight="700">认识论不完备断口（{s["gap_count"]} 处）</text>',
-        '<text x="998" y="202" fill="#cbd5e1" font-size="10.5">GR∩QM 统一、DAE/PDE 误差、混沌超视界</text>',
-        '<text x="998" y="218" fill="#fbbf24" font-size="10.5">可接受且保持语义待定，不触发矛盾</text>',
-        '<line x1="998" y1="246" x2="1060" y2="246" stroke="#a855f7" stroke-width="2.2" stroke-dasharray="3,4"/>',
-        '<circle cx="1029" cy="246" r="7.5" fill="#3b0764" stroke="#d8b4fe" stroke-width="1.4"/>',
-        '<text x="1025" y="250" fill="#f3e8ff" font-size="10" font-weight="700">⊬</text>',
-        f'<text x="1068" y="250" fill="#e9d5ff" font-size="12" font-weight="700">已证数学非蕴涵（{s["non_entailment_count"]} 处）</text>',
-        '<text x="998" y="268" fill="#cbd5e1" font-size="10.5">驻点⊬全局最优、求积⊬凸包、边缘⊬扩散律</text>',
-        '<text x="998" y="284" fill="#d8b4fe" font-size="10.5">存在严格构造反例，须补齐独立前提证书</text>',
-        '<line x1="998" y1="312" x2="1060" y2="312" stroke="#ef4444" stroke-width="2.6"/>',
-        '<circle cx="1029" cy="312" r="7.5" fill="#7f1d1d" stroke="#fca5a5" stroke-width="1.4"/>',
-        '<text x="1025" y="316" fill="#fecaca" font-size="10" font-weight="700">X</text>',
-        f'<text x="1068" y="316" fill="#fca5a5" font-size="12" font-weight="700">互斥冲突触发爆炸原理（{s["mutex_count"]} 对）</text>',
-        '<text x="998" y="336" fill="#cbd5e1" font-size="10.5">GR 动态度规 ✕ 无源刚性平直时空背景</text>',
-        '<text x="998" y="352" fill="#cbd5e1" font-size="10.5">量子投影反作用 ✕ 经典零反作用只读</text>',
-        '<text x="998" y="368" fill="#cbd5e1" font-size="10.5">正李雅普诺夫发散 ✕ 全域一致收缩</text>',
-        '<text x="998" y="384" fill="#cbd5e1" font-size="10.5">光滑零二次变差 ✕ 布朗正二次变差</text>',
-        '<text x="998" y="402" fill="#fca5a5" font-size="10.5">同链共现即按 H1∧H2⊢⊥⊢∀Q 强制阻断</text>',
-        '<line x1="998" y1="418" x2="1266" y2="418" stroke="#263249" stroke-width="1"/>',
-        '<text x="998" y="438" fill="#93c5fd" font-size="12" font-weight="700">与配置仓库运行期代码解耦</text>',
-        '<text x="998" y="458" fill="#94a3b8" font-size="10.5">本仓库 runtime/l0_core..l3_meta 仅是</text>',
-        '<text x="998" y="476" fill="#94a3b8" font-size="10.5">有限上下文有损信道下的一条工程逻辑链。</text>',
-        '<text x="998" y="498" fill="#94a3b8" font-size="10.5">交互版默认全收起 13 宏簇，支持按需展开、</text>',
-        '<text x="998" y="516" fill="#94a3b8" font-size="10.5">逻辑锥折叠、多选合并拖动与回初始视角。</text>',
+        '<text x="998" y="109" fill="#38bdf8" font-size="14" font-weight="700">四态逻辑与三级防倒灌判据</text>',
+        '<line x1="998" y1="129" x2="1058" y2="129" stroke="#10b981" stroke-width="2.6" marker-end="url(#arr-ok)"/>',
+        '<text x="1068" y="133" fill="#a7f3d0" font-size="12" font-weight="700">无矛盾单向多路径</text>',
+        '<text x="998" y="150" fill="#cbd5e1" font-size="10.5">跨扇区路径严格满足 Z_上 &lt; Z_下，允许汇合</text>',
+        '<line x1="998" y1="173" x2="1020" y2="173" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>',
+        '<circle cx="1024" cy="173" r="3.8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.8"/>',
+        '<circle cx="1038" cy="173" r="3.8" fill="#0b1120" stroke="#f59e0b" stroke-width="1.8"/>',
+        '<line x1="1042" y1="173" x2="1062" y2="173" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3"/>',
+        f'<text x="1068" y="177" fill="#fde68a" font-size="12" font-weight="700">认识论不完备断口（{s["gap_count"]} 处）</text>',
+        '<text x="998" y="194" fill="#cbd5e1" font-size="10.5">GR∩QM、微观多体至连续、DAE/PDE、超视界</text>',
+        '<text x="998" y="209" fill="#fbbf24" font-size="10.5">可接受且保持语义待定，单列模型形式偏差</text>',
+        '<line x1="998" y1="234" x2="1060" y2="234" stroke="#a855f7" stroke-width="2.2" stroke-dasharray="3,4"/>',
+        '<circle cx="1029" cy="234" r="7.5" fill="#3b0764" stroke="#d8b4fe" stroke-width="1.4"/>',
+        '<text x="1025" y="238" fill="#f3e8ff" font-size="10" font-weight="700">⊬</text>',
+        f'<text x="1068" y="238" fill="#e9d5ff" font-size="12" font-weight="700">已证数学非蕴涵（{s["non_entailment_count"]} 处）</text>',
+        '<text x="998" y="255" fill="#cbd5e1" font-size="10.5">驻点⊬全局、求积⊬凸包、孔径⊬混沌真值、</text>',
+        '<text x="998" y="270" fill="#d8b4fe" font-size="10.5">单步⊬全链路、单极限⊬双极限（须补证书）</text>',
+        '<line x1="998" y1="295" x2="1060" y2="295" stroke="#ef4444" stroke-width="2.6"/>',
+        '<circle cx="1029" cy="295" r="7.5" fill="#7f1d1d" stroke="#fca5a5" stroke-width="1.4"/>',
+        '<text x="1025" y="299" fill="#fecaca" font-size="10" font-weight="700">X</text>',
+        f'<text x="1068" y="299" fill="#fca5a5" font-size="12" font-weight="700">互斥冲突触发爆炸原理（{s["mutex_count"]} 对）</text>',
+        '<text x="998" y="315" fill="#cbd5e1" font-size="10.5">GR 动态度规 ✕ 无源刚性平直时空背景</text>',
+        '<text x="998" y="329" fill="#cbd5e1" font-size="10.5">GR 动态弯曲度规 ✕ 叶状伽利略绝对同时</text>',
+        '<text x="998" y="343" fill="#cbd5e1" font-size="10.5">量子投影反作用 ✕ 经典零反作用只读</text>',
+        '<text x="998" y="357" fill="#cbd5e1" font-size="10.5">正李雅普诺夫发散 ✕ 全域一致收缩</text>',
+        '<text x="998" y="371" fill="#cbd5e1" font-size="10.5">光滑零二次变差 ✕ 布朗正二次变差</text>',
+        '<text x="998" y="385" fill="#cbd5e1" font-size="10.5">平衡正统计样本测度 ✕ 零测度点态直接代入</text>',
+        '<text x="998" y="401" fill="#fca5a5" font-size="10.5">同链共现即按 H1∧H2⊢⊥⊢∀Q 强制阻断</text>',
+        '<line x1="998" y1="415" x2="1266" y2="415" stroke="#263249" stroke-width="1"/>',
+        '<text x="998" y="435" fill="#93c5fd" font-size="12" font-weight="700">与配置仓库运行期代码解耦</text>',
+        '<text x="998" y="454" fill="#94a3b8" font-size="10.5">本仓库 runtime/l0_core..l3_meta 仅是</text>',
+        '<text x="998" y="471" fill="#94a3b8" font-size="10.5">有限上下文有损信道下的一条工程逻辑链。</text>',
+        f'<text x="998" y="492" fill="#94a3b8" font-size="10.5">交互版默认全收起 {s["facet_count"]} 宏簇，支持按需展开、</text>',
+        '<text x="998" y="509" fill="#94a3b8" font-size="10.5">逻辑锥折叠、多选合并拖动与回初始视角。</text>',
         # 底部四条底层贯穿底线
         '<rect x="90" y="590" width="1194" height="154" rx="10" fill="#111827" stroke="#263249" stroke-width="1.4"/>',
         f'<text x="110" y="616" fill="#38bdf8" font-size="13.5" font-weight="700">四条底层全线贯穿脉络（跨全部 {s["facet_count"]} 学科扇区）</text>',
@@ -2473,14 +2589,15 @@ def render_panorama_svg(
     tl_rects = [
         (110, 632, 280, "knowability", "可知、不可知与语义待定边界"),
         (404, 632, 280, "finite_machine", "冯·诺依曼有限机器与精确超累加"),
-        (698, 632, 280, "error_residual", "残差、C0 错开参考与误差分层"),
+        (698, 632, 280, "error_residual", "可识别偏差窗口、残差与全局连续参考空间"),
         (992, 632, 272, "cost_vs_cert", "合格证书达标与全生命周期成本"),
     ]
     tl_by_id = {t["id"]: t for t in payload["throughlines"]}
     for rx, ry, rw, tid, sub in tl_rects:
         t = tl_by_id[tid]
         col = html.escape(t["color"])
-        title = html.escape(_assert_svg_text_fits(f"{t['title_zh']}（{t['node_count']} 词条）", rw - 24, 12.0))
+        raw_tl_title = _svg_tl_short_titles.get(tid, t["title_zh"])
+        title = html.escape(_assert_svg_text_fits(f"{raw_tl_title}（{t['node_count']} 词条）", rw - 24, 12.0))
         parts.append(
             f'<g>'
             f'<rect x="{rx}" y="{ry}" width="{rw}" height="92" rx="8" fill="#0f172a" stroke="{col}" stroke-width="1.5"/>'

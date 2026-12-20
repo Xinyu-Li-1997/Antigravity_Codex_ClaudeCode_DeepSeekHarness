@@ -1,14 +1,15 @@
 {
   "schema_version": 1,
   "profile_id": "fleet-snapshot-v6",
-  "evaluated_at": "2026-12-17",
+  "evaluated_at": "2026-12-20",
   "symmetric_master_clients": [
     "antigravity",
     "codex",
     "claude",
-    "dsh"
+    "dsh",
+    "opencode"
   ],
-  "symmetric_master_policy": "四个客户端都可独立主持课题。默认使用本端原生能力。只有明确指定其他端时才跨端调用。可用性依据本机安装、模型目录、供应商设置和实际执行结果分别判断。",
+  "symmetric_master_policy": "五个客户端都可独立主持课题。默认使用本端原生能力。只有明确指定其他端时才跨端调用。可用性依据本机安装、模型目录、供应商设置和实际执行结果分别判断。",
   "evaluation_policy": {
     "bidirectional_strength_and_defect_audit": true,
     "all_roles_dynamic": true,
@@ -28,6 +29,7 @@
       "candidates": [
         "agy:@orchestrator",
         "codex:@orchestrator",
+        "opencode:@orchestrator",
         "claude:@orchestrator",
         "dsh:@orchestrator"
       ],
@@ -40,6 +42,7 @@
     "math": {
       "candidates": [
         "codex:math",
+        "opencode:math",
         "agy:@math",
         "codex:code",
         "dsh:math",
@@ -48,12 +51,13 @@
       "recommended_client": "codex",
       "recommended_model_family": "astra",
       "recommended_tier": "max",
-      "strengths": "用于离散格式推导、守恒与耗散分析、反例构造，严格数学审查优先采用 Codex 与 Antigravity（Carbon）。",
+      "strengths": "用于离散格式推导、守恒与耗散分析、反例构造，严格数学审查优先采用 Codex、OpenCode（Astra/Carbon）与 Antigravity（Carbon）。",
       "defects_and_mitigations": "先明确适用域、边界条件和前提，再分别核对推导及数值试验。"
     },
     "code": {
       "candidates": [
         "codex:code",
+        "opencode:code",
         "agy:@code",
         "codex:math",
         "claude:code",
@@ -68,6 +72,7 @@
     "review": {
       "candidates": [
         "codex:review",
+        "opencode:review",
         "agy:@review",
         "dsh:review",
         "claude:review"
@@ -75,7 +80,7 @@
       "recommended_client": "codex",
       "recommended_model_family": "astra",
       "recommended_tier": "high",
-      "strengths": "用于独立核对代码、论文和实验数据；严格审查优先采用 Codex 与 Antigravity（Carbon）。",
+      "strengths": "用于独立核对代码、论文和实验数据；严格审查优先采用 Codex、OpenCode 与 Antigravity（Carbon）。",
       "defects_and_mitigations": "报告须区分已复现缺陷、静态风险和未核实事项。跨端摘要不能替代确定性核验与源码回查。"
     },
     "writing": {
@@ -92,6 +97,7 @@
     "fast": {
       "candidates": [
         "dsh:fast",
+        "opencode:fast",
         "claude:fast",
         "agy:@fast",
         "codex:@fast"
@@ -99,7 +105,7 @@
       "recommended_client": "dsh",
       "recommended_model_family": "deepseek-flash",
       "recommended_tier": "low",
-      "strengths": "用于批量初筛、资料整理与轻量辅助任务（与 Gemini Hydrogen 同级定位）。",
+      "strengths": "用于批量初筛、资料整理与轻量辅助任务（与 Gemini Hydrogen 及 OpenCode 内置免费 Flash 同级定位）。",
       "defects_and_mitigations": "不承担严肃数学推导、核心架构评审或正式文稿撰写；任何产出均须经高阶模型或主会话复核。"
     }
   },
@@ -130,10 +136,10 @@
       "native_modes": [
         "plan",
         "grill-me",
-        "teamwork",
         "boost",
         "swarm",
         "run_workflow",
+        "btw",
         "goal",
         "compact",
         "browser",
@@ -149,7 +155,7 @@
         "readonly-reader"
       ],
       "hook_protocol": "plugin_lifecycle_hooks",
-      "notes": "优先采用当前目录中的 Neon。显式指定 Carbon 等模型时按原请求处理。未确认可用性时不擅自更换。"
+      "notes": "优先采用当前目录中的 Neon；显式指定 Carbon 等模型时按原请求处理，未确认可用性时不擅自更换。teamwork 因内部固定角色路由导致子代理模型降级且隔离外部项目目录，已从推荐模式移除并停用。多阶段大任务按拓扑分工：swarm 用于广度独立分片并逐成员锁定最高档模型；run_workflow 用于百文件统一清单并行扇出普查；boost 用于单点高耦合难题的多轮挑战与突破；btw 用于中途独立旁路追问而不干扰主会话上下文。"
     },
     "codex": {
       "main_model": "gpt-6.3-astra",
@@ -213,6 +219,7 @@
       "subagent_mechanisms": [
         "subagent",
         "subagent_fork",
+        "agent_team",
         "workflow",
         "cordis_plugin_bundle"
       ],
@@ -221,8 +228,10 @@
         "goal",
         "compact",
         "subagent",
+        "agent_team",
         "workflow",
         "ask_user",
+        "ask_user_question",
         "plugin",
         "patch",
         "dump-config"
@@ -230,6 +239,47 @@
       "hook_protocol": "no_lifecycle_hooks",
       "sandbox_enforced": "native_file_sandbox",
       "notes": "采用官方 Flash 模型的现役别名，原 Pro 仍可点名。原生沙箱及内置协作能力与生命周期钩子分别判断。"
+    },
+    "opencode": {
+      "main_model": "openai/gpt-6.3-astra",
+      "main_tier": "max",
+      "secondary_models": [
+        "google-ai-plan/gemini-4-neon",
+        "google-ai-plan/gemini-4-carbon",
+        "deepseek/deepseek-flash"
+      ],
+      "free_model": "opencode/deepseek-v4.1-flash-free",
+      "context_window": 1050000,
+      "input_window": 922000,
+      "max_output_tokens": 128000,
+      "subagent_depth": 1,
+      "compaction_buffer": "15%",
+      "subagent_mechanisms": [
+        "subagent"
+      ],
+      "native_modes": [
+        "plan",
+        "build",
+        "models",
+        "connect",
+        "question",
+        "subagent",
+        "browse",
+        "grill-me",
+        "review",
+        "clean-review",
+        "peer-card",
+        "self-check"
+      ],
+      "subagent_model_policy": "inherit",
+      "readonly_agents": [
+        "readonly-auditor",
+        "readonly-collaborator",
+        "readonly-reader",
+        "readonly-clean"
+      ],
+      "hook_protocol": "no_lifecycle_hooks",
+      "notes": "多供应商完整上下文配置覆盖三大独立额度来源：OpenAI API 赠金通过禁用内置 272K 限制插件解锁 gpt-6.3-astra 1.05M 上下文与 922K 输入；3 个 Google AI Ultra 独立月度第三方配额池提供 1M 上下文的 Neon 与 Carbon（试点协议适用于非保密公开任务，单账号额度耗尽后按需显式切换）；官方 DeepSeek 提供 1M 上下文与 384K 输出，未禁用免费模型时可显式点名内置 opencode/deepseek-v4.1-flash-free。不注册外部生命周期钩子，依托 opencode.json 与 agents/*.md 声明式权限列表执行只读约束，无头跨端调用强制附加 --standalone --format json --archived 并在结束后删除临时会话。"
     }
   },
   "excluded_or_retiring": {
@@ -241,9 +291,10 @@
       }
     ],
     "agy_retiring_patterns": [
-      "claude(?:[- ]+(?:sonnet|opus|haiku))?[- ]?4[.-]6",
+      "claude(?:[- ]+(?:sonnet|opus|haiku))?(?:[- ]?\\d+(?:[.-]\\d+)*)?",
       "gpt[- ]oss[- ]120b",
-      "(?:gemini[- ]?4[- ]?|orchestrator[- (]+)argon",
+      "(?:gemini[- ]?(?:pro[- ]?)?)?orchestrator(?:[- (]+[a-z0-9]+)?",
+      "(?:gemini[- ]?(?:4[- ]?)?|orchestrator[- (]+)argon",
       "gemini[- ]?3(?:[.-]\\d+)?[- ]?(?:flash|pro)",
       "deepseek[- ]?v4[- ]?flash(?:-vision-exp)?"
     ]
@@ -253,7 +304,7 @@
       "family_priority": [
         "neon",
         "carbon",
-        "pro"
+        "hydrogen"
       ],
       "code_families": [
         "neon"
@@ -276,7 +327,9 @@
         "opus",
         "haiku",
         "gpt",
-        "oss"
+        "oss",
+        "argon",
+        "helium"
       ],
       "prefer_latest": true
     },
@@ -330,40 +383,52 @@
       "default_model": "deepseek-flash",
       "headless_auth": "native",
       "fast_model": "deepseek-flash",
-      "builtin_models": [
-        {
-          "slug": "deepseek-v4-pro",
-          "display_name": "DeepSeek-V4-Pro",
-          "served_version": "DeepSeek-V4-Pro-0813",
-          "context_window": 1048576,
-          "max_context_window": 1048576,
-          "max_output_tokens": 393216,
-          "supported_efforts": [
-            "off",
-            "low",
-            "high",
-            "max"
-          ]
-        },
-        {
-          "slug": "deepseek-flash",
-          "display_name": "DeepSeek-V4.1-Flash",
-          "served_version": "DeepSeek-V4.1-Flash-1214",
-          "context_window": 1048576,
-          "max_context_window": 1048576,
-          "max_output_tokens": 393216,
-          "supported_efforts": [
-            "off",
-            "low",
-            "high",
-            "max"
-          ]
-        }
-      ],
       "alias_map": {
         "deepseek": "deepseek-flash",
         "flash": "deepseek-flash",
         "pro": "deepseek-v4-pro"
+      },
+      "prefer_latest": true
+    },
+    "opencode": {
+      "default_model": "openai/gpt-6.3-astra",
+      "fast_model": "opencode/deepseek-v4.1-flash-free",
+      "provider_priority": [
+        "openai",
+        "google-ai-plan",
+        "deepseek",
+        "opencode"
+      ],
+      "alias_map": {
+        "gpt": "openai/gpt-6.3-astra",
+        "openai": "openai/gpt-6.3-astra",
+        "astra": "openai/gpt-6.3-astra",
+        "gpt-6.3-astra": "openai/gpt-6.3-astra",
+        "gpt-6.2-astra": "openai/gpt-6.2-astra",
+        "gpt-6.2-sol": "openai/gpt-6.2-sol",
+        "sol": "openai/gpt-6.1-sol",
+        "gpt-6.1-sol": "openai/gpt-6.1-sol",
+        "terra": "openai/gpt-6.1-terra",
+        "gpt-6.1-terra": "openai/gpt-6.1-terra",
+        "luna": "openai/gpt-6-luna",
+        "gpt-6-luna": "openai/gpt-6-luna",
+        "gemini": "google-ai-plan/gemini-4-neon",
+        "ultra": "google-ai-plan/gemini-4-neon",
+        "google": "google-ai-plan/gemini-4-neon",
+        "google-ai-plan": "google-ai-plan/gemini-4-neon",
+        "neon": "google-ai-plan/gemini-4-neon",
+        "gemini-4-neon": "google-ai-plan/gemini-4-neon",
+        "carbon": "google-ai-plan/gemini-4-carbon",
+        "gemini-4-carbon": "google-ai-plan/gemini-4-carbon",
+        "hydrogen": "google-ai-plan/gemini-4-hydrogen",
+        "gemini-4-hydrogen": "google-ai-plan/gemini-4-hydrogen",
+        "deepseek": "deepseek/deepseek-flash",
+        "flash": "deepseek/deepseek-flash",
+        "deepseek-flash": "deepseek/deepseek-flash",
+        "pro": "deepseek/deepseek-v4-pro",
+        "deepseek-v4-pro": "deepseek/deepseek-v4-pro",
+        "deepseek-free": "opencode/deepseek-v4.1-flash-free",
+        "free": "opencode/deepseek-v4.1-flash-free"
       },
       "prefer_latest": true
     }
@@ -371,23 +436,33 @@
   "peer_fallback_order": {
     "antigravity": [
       "codex",
+      "opencode",
       "claude",
       "dsh"
     ],
     "codex": [
       "agy",
+      "opencode",
       "claude",
       "dsh"
     ],
     "claude": [
       "codex",
+      "opencode",
       "agy",
       "dsh"
     ],
     "dsh": [
       "codex",
+      "opencode",
       "agy",
       "claude"
+    ],
+    "opencode": [
+      "codex",
+      "agy",
+      "claude",
+      "dsh"
     ]
   },
   "runtime_tunables": {
@@ -459,18 +534,18 @@
     }
   },
   "capability_ledger": {
-    "last_online_refresh_at": "2026-12-17",
+    "last_online_refresh_at": "2026-12-20",
     "local_bench_verified_at": "2026-12-10",
     "online_refresh_module": "runtime.l3_meta.evolve",
     "dispatch_online_lookup": false,
-    "local_inventory_at": "2026-12-17",
-    "verification_scope": "发行源与本机测试分别登记。最新版本只用于比较。已在 Windows、WSL 核对本机版本、目录和帮助，DSH 分别为桌面内置和独立命令行。未据此确认模型执行、界面交互或新版本兼容性。",
+    "local_inventory_at": "2026-12-20",
+    "verification_scope": "发行源与本机测试分别登记。最新版本只用于比较。已在 Windows、WSL 核对本机版本、目录和帮助，DSH 分别为桌面内置和独立命令行，OpenCode 核对独立 CLI 与本地只读配置。未据此确认模型执行、界面交互或新版本兼容性。",
     "auxiliary_releases": {
       "cc_switch": {
-        "version": "4.0.56",
-        "tested_version": "4.0.56",
+        "version": "4.0.59",
+        "tested_version": "4.0.59",
         "schema_version": 31,
-        "source": "https://github.com/farion1231/cc-switch/releases/tag/v4.0.56"
+        "source": "https://github.com/farion1231/cc-switch/releases/tag/v4.0.59"
       }
     },
     "reference_sources": {
@@ -478,9 +553,10 @@
       "antigravity": "https://antigravity.google/docs/changelog/",
       "claude": "https://code.claude.com/docs/en/changelog",
       "kimi": "https://platform.kimi.com/docs/guide/agent-support",
-      "deepseek": "https://api-docs.deepseek.com/quick_start/pricing/"
+      "deepseek": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "opencode": "https://github.com/anomalyco/opencode/releases"
     },
-    "cli_protocol_checked_at": "2026-12-17"
+    "cli_protocol_checked_at": "2026-12-20"
   },
   "client_capability_baselines": {
     "schema_version": 1,
@@ -488,7 +564,8 @@
     "clients": {
       "antigravity": {
         "tested_cli_version": "1.5.32",
-        "tested_desktop_version": "2.41.1",
+        "tested_desktop_version": "2.42.0",
+        "tested_ide_version": "2.10.0",
         "command_reference": "https://antigravity.google/docs/slash-commands/",
         "documented_commands": {
           "app": [
@@ -496,7 +573,7 @@
             "/grill-me",
             "/goal",
             "/boost",
-            "/teamwork",
+            "/btw",
             "/browser",
             "/schedule",
             "/swarm",
@@ -508,7 +585,7 @@
             "/grill-me",
             "/goal",
             "/boost",
-            "/teamwork",
+            "/btw",
             "/browser",
             "/schedule",
             "/swarm",
@@ -519,7 +596,7 @@
             "/grill-me",
             "/goal",
             "/boost",
-            "/teamwork",
+            "/btw",
             "/browser",
             "/schedule"
           ],
@@ -544,10 +621,10 @@
         "adapted_native_modes": [
           "plan",
           "grill-me",
-          "teamwork",
           "boost",
           "swarm",
           "run_workflow",
+          "btw",
           "goal",
           "compact",
           "browser",
@@ -571,6 +648,7 @@
           "usage"
         ],
         "deferred_or_excluded_capabilities": {
+          "teamwork": "excluded_subagent_model_degradation",
           "PostToolUse": "deferred_phase2",
           "PostInvocation": "deferred_phase2",
           "SubagentStart": "deferred_phase2",
@@ -586,12 +664,12 @@
         },
         "latest_cli_version": "1.5.32",
         "release_source": "https://antigravity.google/cli/install.sh",
-        "latest_desktop_version": "2.41.1",
+        "latest_desktop_version": "2.42.0",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "codex": {
         "tested_cli_version": "0.178.0",
-        "tested_desktop_version": "26.1212.4238.0",
+        "tested_desktop_version": "26.1215.4371.0",
         "command_reference": "https://learn.chatgpt.com/docs/developer-commands",
         "documented_commands": {
           "cli": [
@@ -631,7 +709,15 @@
           "default_permissions",
           "--cloud",
           "PostToolUse",
-          "SubagentStop"
+          "SubagentStop",
+          "--effort",
+          "--reasoning-effort",
+          "--no-skills",
+          "--disable-skills",
+          "--strict-config",
+          "--ignore-user-config",
+          "--dangerously-bypass-hook-trust",
+          "-o"
         ],
         "deferred_or_excluded_capabilities": {
           "plugin": "deferred_phase2",
@@ -642,14 +728,16 @@
           "default_permissions": "already_adapted",
           "--cloud": "already_observed",
           "PostToolUse": "deferred_phase2",
-          "SubagentStop": "deferred_phase2"
+          "SubagentStop": "deferred_phase2",
+          "--dangerously-bypass-hook-trust": "excluded_security",
+          "-o": "already_observed"
         },
         "latest_cli_version": "0.178.0",
         "release_source": "https://github.com/openai/codex/releases/tag/rust-v0.178.0",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "claude": {
-        "tested_cli_version": "2.1.351",
+        "tested_cli_version": "2.1.352",
         "command_reference": "https://code.claude.com/docs/en/commands",
         "documented_commands": {
           "cli": [
@@ -686,6 +774,9 @@
           "--autocompact",
           "--bg",
           "--bare",
+          "--permission-prompts",
+          "--restricted",
+          "--safe-mode",
           "--worktree",
           "plugin",
           "PostToolUse"
@@ -694,13 +785,16 @@
           "--agents": "already_observed",
           "--autocompact": "already_observed",
           "--bg": "already_observed",
-          "--bare": "already_adapted",
+          "--bare": "excluded_breaks_settings_auth",
+          "--permission-prompts": "already_adapted",
+          "--restricted": "excluded_ignores_user_settings",
+          "--safe-mode": "excluded_disables_hooks_and_customizations",
           "--worktree": "already_observed",
           "plugin": "deferred_phase2",
           "PostToolUse": "deferred_phase2"
         },
-        "latest_cli_version": "2.1.351",
-        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.351",
+        "latest_cli_version": "2.1.352",
+        "release_source": "https://github.com/anthropics/claude-code/releases/tag/v2.1.352",
         "tested_scope": "isolated_windows_wsl_version_help"
       },
       "dsh": {
@@ -713,6 +807,7 @@
         "adapted_subagent_mechanisms": [
           "subagent",
           "subagent_fork",
+          "agent_team",
           "workflow",
           "cordis_plugin_bundle"
         ],
@@ -721,8 +816,10 @@
           "goal",
           "compact",
           "subagent",
+          "agent_team",
           "workflow",
           "ask_user",
+          "ask_user_question",
           "plugin",
           "patch",
           "dump-config"
@@ -751,11 +848,75 @@
         "tested_desktop_version": "0.3.0-rc.3",
         "tested_scope": "isolated_windows_wsl_version_help",
         "desktop_release_source": "https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml"
+      },
+      "opencode": {
+        "tested_cli_version": "2.6.5",
+        "latest_cli_version": "2.6.5",
+        "release_source": "https://github.com/anomalyco/opencode/releases/tag/v2.6.5",
+        "command_reference": "https://opencode.ai/docs/cli/",
+        "documented_commands": {
+          "cli": [
+            "/plan",
+            "/models",
+            "/connect",
+            "/grill-me",
+            "/review",
+            "/clean-review",
+            "/peer-card",
+            "/self-check"
+          ]
+        },
+        "version_alert_policy": "major_or_signal",
+        "hook_protocol": "no_lifecycle_hooks",
+        "adapted_hook_events": [],
+        "subagent_format": "markdown_frontmatter_v2",
+        "adapted_subagent_mechanisms": [
+          "subagent"
+        ],
+        "adapted_native_modes": [
+          "plan",
+          "build",
+          "models",
+          "connect",
+          "question",
+          "subagent",
+          "browse",
+          "grill-me",
+          "review",
+          "clean-review",
+          "peer-card",
+          "self-check"
+        ],
+        "probe_watch_signals": [
+          "--standalone",
+          "--format",
+          "--archived",
+          "--agent",
+          "--auto",
+          "--model",
+          "--worktree",
+          "session",
+          "debug",
+          "acp"
+        ],
+        "deferred_or_excluded_capabilities": {
+          "--standalone": "already_adapted",
+          "--format": "already_adapted",
+          "--archived": "already_adapted",
+          "--agent": "already_adapted",
+          "--auto": "already_adapted",
+          "--model": "already_adapted",
+          "--worktree": "already_observed",
+          "session": "already_adapted",
+          "debug": "already_observed",
+          "acp": "deferred_phase2"
+        },
+        "tested_scope": "isolated_windows_version_help"
       }
     }
   },
   "subscription_matrix": {
-    "decided_at": "2026-12-16",
+    "decided_at": "2026-12-20",
     "agents": {
       "agy": {
         "enabled": true,
@@ -776,6 +937,11 @@
         "enabled": true,
         "quota_scheme": "api_balance_or_account",
         "quota_label": "官方 API 余额按量或账号配额"
+      },
+      "opencode": {
+        "enabled": true,
+        "quota_scheme": "multi_provider_pool",
+        "quota_label": "OpenAI API 赠金 1.05M 完整上下文 + 3 个 Google AI Ultra 1M 独立月度配额池 + 官方与免费 DeepSeek"
       }
     },
     "models": {
@@ -924,10 +1090,10 @@
       },
       "k3.1-pro[1m]": {
         "agent": "claude",
-        "enabled": true,
+        "enabled": false,
         "quota_scheme": "token_plan",
         "card": "Kimi",
-        "offline_perf_note": "保留目录兼容登记，供显式切换 Kimi 卡片时使用。",
+        "offline_perf_note": "默认停用，不进入 DeepSeek 锁定目录；仅在用户显式切换 Kimi 卡片或本地多路路由时兼容保留。",
         "context_window": 1048576,
         "supported_efforts": [
           "low",
@@ -937,6 +1103,7 @@
       },
       "deepseek-v4-pro": {
         "agent": "dsh",
+        "display_name": "DeepSeek-V4-Pro",
         "compatible_agents": [
           "dsh",
           "claude"
@@ -1067,10 +1234,24 @@
           "high",
           "xhigh"
         ],
-        "offline_perf_note": "同代轻量快速系列，仅用于省额度或表面格式初筛"
+        "offline_perf_note": "同代轻量快速系列，仅用于省额度或表面格式初筛。"
+      },
+      "gemini-helium": {
+        "agent": "agy",
+        "enabled": false,
+        "context_window": 512000,
+        "quota_scheme": "rolling_window_5h_7d",
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "offline_perf_note": "通用补充型号，默认停用且不进入启用模型树，仅保留显式点名原样传递兼容。"
       },
       "deepseek-flash": {
         "agent": "dsh",
+        "display_name": "DeepSeek-V4.1-Flash",
         "compatible_agents": [
           "dsh",
           "claude"
@@ -1094,7 +1275,198 @@
           "high",
           "max"
         ],
-        "offline_perf_note": "DeepSeek-V4.1-Flash-1214 的现役服务端别名（轻量快速辅助定位，与 Gemini Hydrogen 同级，支持 DSH 与 Claude Code 共享槽位；552B 总参 / 16B 激活 MoE，1M 上下文、384K 即 393216 最大输出）。"
+        "offline_perf_note": "DeepSeek-V4.1-Flash-1214 的现役服务端别名（轻量快速辅助定位，与 Gemini Hydrogen 同级，支持 DSH 与 Claude Code 共享槽位；总参数 552B、激活参数 16B 的 MoE 架构，1M 上下文、384K 即 393216 最大输出）。"
+      },
+      "openai/gpt-6.3-astra": {
+        "agent": "opencode",
+        "display_name": "GPT-6.3 Astra (OpenAI API)",
+        "enabled": true,
+        "quota_scheme": "openai_api_credit",
+        "context_window": 1050000,
+        "input_window": 922000,
+        "max_output_tokens": 128000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "persistent"
+        ],
+        "offline_perf_note": "OpenCode 接入 OpenAI API 赠金池的主力重型型号，配置禁用内置 272K 限流插件后提供 1.05M 上下文与 922K 输入窗口，默认推荐 max 挡位。"
+      },
+      "openai/gpt-6.2-astra": {
+        "agent": "opencode",
+        "display_name": "GPT-6.2 Astra (OpenAI API)",
+        "enabled": true,
+        "quota_scheme": "openai_api_credit",
+        "context_window": 1050000,
+        "max_output_tokens": 128000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "offline_perf_note": "OpenCode 接入 OpenAI API 的兼容 Astra 型号，按需显式点名。"
+      },
+      "openai/gpt-6.2-sol": {
+        "agent": "opencode",
+        "display_name": "GPT-6.2 Sol (OpenAI API)",
+        "enabled": true,
+        "quota_scheme": "openai_api_credit",
+        "context_window": 1050000,
+        "max_output_tokens": 128000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "offline_perf_note": "OpenCode 接入 OpenAI API 的兼容 Sol 型号，按需显式点名。"
+      },
+      "openai/gpt-6.1-sol": {
+        "agent": "opencode",
+        "display_name": "GPT-6.1 Sol (OpenAI API)",
+        "enabled": true,
+        "quota_scheme": "openai_api_credit",
+        "context_window": 1050000,
+        "max_output_tokens": 128000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "offline_perf_note": "OpenCode 接入 OpenAI API 的 Sol 候选型号，按需显式点名。"
+      },
+      "openai/gpt-6.1-terra": {
+        "agent": "opencode",
+        "display_name": "GPT-6.1 Terra (OpenAI API)",
+        "enabled": true,
+        "quota_scheme": "openai_api_credit",
+        "context_window": 1050000,
+        "max_output_tokens": 128000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "offline_perf_note": "OpenCode 接入 OpenAI API 的 Terra 候选型号，按需显式点名。"
+      },
+      "openai/gpt-6-luna": {
+        "agent": "opencode",
+        "display_name": "GPT-6 Luna (OpenAI API)",
+        "enabled": true,
+        "lightweight": true,
+        "quota_scheme": "openai_api_credit",
+        "context_window": 272000,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "offline_perf_note": "OpenCode 接入 OpenAI API 的轻量快速型号，适用于短任务初筛。"
+      },
+      "google-ai-plan/gemini-4-neon": {
+        "agent": "opencode",
+        "display_name": "Gemini 4 Neon (Google AI Plan)",
+        "enabled": true,
+        "quota_scheme": "google_ultra_monthly_pool",
+        "context_window": 1048576,
+        "max_output_tokens": 65536,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "offline_perf_note": "OpenCode 接入 3 个独立 Google AI Ultra 月度第三方配额池的 1M 上下文主力工程型号（适用于非保密公开任务）。"
+      },
+      "google-ai-plan/gemini-4-carbon": {
+        "agent": "opencode",
+        "display_name": "Gemini 4 Carbon (Google AI Plan)",
+        "enabled": true,
+        "quota_scheme": "google_ultra_monthly_pool",
+        "context_window": 1048576,
+        "max_output_tokens": 65536,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "offline_perf_note": "OpenCode 接入 Google AI Ultra 月度第三方配额池的 1M 上下文深度复核型号（最高支持 high 挡位）。"
+      },
+      "google-ai-plan/gemini-4-hydrogen": {
+        "agent": "opencode",
+        "display_name": "Gemini 4 Hydrogen (Google AI Plan)",
+        "enabled": true,
+        "lightweight": true,
+        "quota_scheme": "google_ultra_monthly_pool",
+        "context_window": 1048576,
+        "max_output_tokens": 65536,
+        "supported_efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "offline_perf_note": "OpenCode 接入 Google AI Ultra 月度第三方配额池的轻量快速型号，仅用于初步筛选。"
+      },
+      "deepseek/deepseek-flash": {
+        "agent": "opencode",
+        "display_name": "DeepSeek-V4.1-Flash (Official API)",
+        "enabled": true,
+        "lightweight": true,
+        "served_version": "DeepSeek-V4.1-Flash-1214",
+        "quota_scheme": "api_balance",
+        "context_window": 1048576,
+        "max_output_tokens": 393216,
+        "supported_efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "offline_perf_note": "OpenCode 经 OpenAI 兼容协议接入官方 DeepSeek 的 1M 上下文轻量快速型号（依赖 DEEPSEEK_API_KEY）。"
+      },
+      "deepseek/deepseek-v4-pro": {
+        "agent": "opencode",
+        "display_name": "DeepSeek-V4-Pro (Official API)",
+        "enabled": true,
+        "served_version": "DeepSeek-V4-Pro-0813",
+        "quota_scheme": "api_balance",
+        "context_window": 1048576,
+        "max_output_tokens": 393216,
+        "supported_efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "offline_perf_note": "OpenCode 经 OpenAI 兼容协议接入官方 DeepSeek V4 Pro（1M 上下文、384K 输出，依赖 DEEPSEEK_API_KEY）。"
+      },
+      "opencode/deepseek-v4.1-flash-free": {
+        "agent": "opencode",
+        "display_name": "DeepSeek-V4.1-Flash (OpenCode Free)",
+        "enabled": true,
+        "lightweight": true,
+        "quota_scheme": "opencode_free_tier",
+        "context_window": 200000,
+        "max_output_tokens": 32000,
+        "supported_efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "offline_perf_note": "OpenCode 内置免费 Flash 型号（200K 上下文、32K 输出，未设置 OPENCODE_DISABLE_FREE_MODELS 时可用，仅限非保密轻量任务）。"
       }
     }
   }

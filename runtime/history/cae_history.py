@@ -24,7 +24,9 @@ if (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file() and st
 try:
     from runtime.l0_core import core
     from runtime.history import history_core, history_schedule, history_store
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     import core  # type: ignore[no-redef]
     import history_core  # type: ignore[no-redef]
     import history_schedule  # type: ignore[no-redef]
@@ -43,34 +45,41 @@ def _detect_side() -> str:
 
 def decompress_zstd_lines(path: Path, issues: list[str]) -> Iterator[bytes]:
     """使用 Python 3.14 标准库 compression.zstd 流式解压，强制单文档体积上限防压缩炸弹。"""
-    limit = history_store.MAX_DOCUMENT
-    total = 0
+    yielded = False
+    start_len = len(issues)
     try:
-        with zstd.open(path, "rb") as stream:
-            while True:
-                line = stream.readline(core.CODEX_META_MAX_LINE_BYTES + 1)
-                if not line:
-                    return
-                total += len(line)
-                if total > limit:
-                    issues.append("oversize_session")
-                    return
-                if len(line) > core.CODEX_META_MAX_LINE_BYTES:
-                    issues.append("oversize_record")
-                    while line and not line.endswith(b"\n"):
-                        line = stream.readline(core.CODEX_META_MAX_LINE_BYTES + 1)
-                        total += len(line)
-                        if total > limit:
-                            issues.append("oversize_session")
-                            return
-                    continue
-                yield line
-    except (OSError, ValueError, zstd.ZstdError):
+        target = history_store.safe_path(path)
+        st = history_store.regular(target)
+        fs_path = core.win_fs_path(target)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(fs_path, flags), "rb") as raw_fp:
+            opened = os.fstat(raw_fp.fileno())
+            if not os.path.samestat(st, opened) or opened.st_nlink != st.st_nlink:
+                raise ValueError("source_changed")
+            with zstd.open(raw_fp, "rb") as stream:
+                for line in history_store.stream_bounded_lines(
+                    stream,
+                    issues,
+                    max_line_bytes=core.CODEX_META_MAX_LINE_BYTES,
+                    max_total_bytes=history_store.MAX_DOCUMENT,
+                ):
+                    yielded = True
+                    yield line
+    except (OSError, ValueError, EOFError, zstd.ZstdError) as exc:
         issues.append("unreadable_compressed")
+        if yielded:
+            raise ValueError("unreadable_compressed") from exc
+        return
+    if yielded and "oversize_session" in issues[start_len:]:
+        raise ValueError("oversize_session")
+
+
+def _normalize_since_client(value: str) -> str:
+    return history_store._CLIENT_ALIASES.get(value, value)
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="私人科研工作历史库（Google Drive / 跨设备只读归档）")
+    p = argparse.ArgumentParser(description="私人科研工作历史库（Google Drive 与跨设备只读归档）")
     sub = p.add_subparsers(dest="action", required=True)
 
     p_init = sub.add_parser("init", help="接入或创建私人历史库并首次回填")
@@ -109,7 +118,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_since.add_argument("--until", default=None, help="截止时间（可选），YYYY-MM-DD 按含当日处理，时间戳按半开区间处理")
     p_since.add_argument("--project", default=None, help="按项目别名或完整项目标识筛选")
     p_since.add_argument("--cwd", default=None, help="按课题目录词法匹配项目（支持 Windows 与 WSL 跨侧路径）")
-    p_since.add_argument("--client", default=None, choices=("codex", "claude", "antigravity", "dsh"), help="按客户端筛选")
+    p_since.add_argument(
+        "--client",
+        default=None,
+        type=_normalize_since_client,
+        choices=history_store._CHAT_CLIENTS,
+        help="按客户端筛选（支持 opencode 及短别名 oc）",
+    )
     p_since.add_argument("--limit", type=int, default=30, help="返回会话上限（1 至 200，默认 30）")
     p_since.add_argument("--with-user-turns", action="store_true", help="提取每条会话在时间窗口内的有界用户发言摘要")
     p_since.add_argument("--include-revisions", action="store_true", help="包含历史修订与已重分类旧副本")
@@ -140,13 +155,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.action == "on-stop":
         tp = Path(args.transcript) if args.transcript else None
-        res = history_core.on_stop(tp, Path(args.cwd), args.client, args.session_id, decompress_zstd_lines, {})
+        try:
+            res = history_core.on_stop(tp, Path(args.cwd), args.client, args.session_id, decompress_zstd_lines)
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+            return 2
         if res is not None:
             print(json.dumps(res, ensure_ascii=False))
         return 0
 
     try:
-        res = history_core.run(args, _detect_side(), decompress_zstd_lines, {})
+        res = history_core.run(args, _detect_side(), decompress_zstd_lines)
     except (ValueError, OSError) as exc:
         print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
         return 2

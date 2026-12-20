@@ -7,10 +7,10 @@
 | 相对路径 | 用途 |
 | --- | --- |
 | `rules/AGENTS.md` | 共用工程规则，区段外可保留个人补充 |
-| `agents/` | 只读代理及指向其他客户端的协作卡片 |
+| `agents/` | 只读代理及指向其他受管客户端（Codex、Claude Code、DeepSeek Harness、OpenCode）的协作卡片 |
 | `hooks.json`、`hooks/` | 会话恢复、未完成回复检查和可选的历史归档触发 |
-| `skills/cae-interop/` | 本机选型卡、客户端探测、跨端调用和回执 |
-| `skills/cae-history/` | 私人历史归档、本地检索和时间窗口盘点 |
+| `skills/cae-interop/` | 五客户端选型卡、客户端探测、跨端调用和回执 |
+| `skills/cae-history/` | 五客户端私人历史归档、本地检索和时间窗口盘点 |
 | `skills/cae-writing/` | 完整安装提供的科研写作和技术文档规范 |
 | `skills/cae-axioms/` | 完整安装提供的受控词表、案例、推导图及 Lean 证明核验 |
 

@@ -1,27 +1,32 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""四客户端原子分发、旧受管资产平滑退役、个人配置迁移保护与只读一致性核对。"""
+"""五客户端原子分发、旧受管资产平滑退役、个人配置迁移保护与只读一致性核对。"""
 
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
+import re
+import shlex
 import stat
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from runtime.l0_core import core
+from runtime.l2_interop import catalog
 from runtime.l3_meta import probe, render
 
-ALL_CLIENTS = ("antigravity", "codex", "claude", "dsh")
+ALL_CLIENTS = ("antigravity", "codex", "claude", "dsh", "opencode")
 ACTIVE_SKILLS = ("cae-interop", "cae-history", "cae-writing", "cae-axioms")
 RUNTIME_SKILLS = ("cae-interop", "cae-history")
 
-# 旧版受管钩子与冗余文件（升级时先备份再移除；绝不包含 fleet_profile.local.json）
+# 旧版受管钩子与冗余文件（升级时先备份再移除；保留 _lib/__init__.py 空包标记，绝不包含 fleet_profile.local.json）
 RETIRED_HOOK_FILES = (
     "status_guard.py",
     "reply_repeat_guard.py",
@@ -29,6 +34,10 @@ RETIRED_HOOK_FILES = (
     "session_context_loader.py",
     "handoff_gate.py",
     "ccswitch_admin.py",
+    "background_status.py",
+    "read_delegation_guard.py",
+    "receipts_stop.py",
+    "_lib/shell_lex.py",
     "_lib/uguard_core.py",
     "_lib/fs_safety.py",
     "_lib/adaptive_policy.py",
@@ -41,20 +50,38 @@ RETIRED_HOOK_FILES = (
     "_lib/history_store.py",
     "_lib/action_grants.py",
     "_lib/grant_git.py",
+    "state/handoff/policy.json",
+    ".user-guard-owned.json",
+    ".user-guard-wip.jsonl",
 )
 
-# 旧版 cae-axioms 遗留受管文件与目录（白名单精准退役，绝不触碰用户新增的 *.local.* 私有案例或配置）
+# 旧版 cae-axioms 遗留受管文件（白名单精准退役，绝不触碰用户新增的 *.local.* 私有案例或配置）
 RETIRED_AXIOM_FILES = (
     "scripts/axiom_gate.py",
     "scripts/axiom_kernel.py",
+    "scripts/restore_lean_files.py",
+    "lean_sha256_manifest.json",
     "lean/ConvexDirectSum.lean",
+    "lean/ConvexDirectSum.lean.txt",
     "lean/DissipationGeneric.lean",
+    "lean/DissipationGeneric.lean.txt",
     "lean/EpistemicSignatures.lean",
+    "lean/EpistemicSignatures.lean.txt",
     "lean/GalileanBox.lean",
+    "lean/GalileanBox.lean.txt",
     "lean/LogicCore.lean",
+    "lean/LogicCore.lean.txt",
     "lean/MathSignatures.lean",
+    "lean/MathSignatures.lean.txt",
     "lean/MechanicsSignatures.lean",
+    "lean/MechanicsSignatures.lean.txt",
     "lean/SequentCore.lean",
+    "lean/SequentCore.lean.txt",
+    "extensions/StrictObservation.lean",
+    "extensions/StrictProjection.lean",
+    "references/layer1-logic-epistemology.md",
+    "references/layer1_5-math-computation.md",
+    "references/layer2-domain-audit.md",
     "references/layer-citations.md",
     "references/layer0-sequent-kernel.md",
     "references/layer1-math-computation.md",
@@ -64,10 +91,22 @@ RETIRED_AXIOM_FILES = (
     "references/layer1-math-and-computation.md",
     "references/layer2e-observation-and-comparison.md",
     "references/layer2h-optional-hypotheses.md",
+    "cases/packs/L0/01_quantifiers_and_roles.jsonl",
+    "cases/packs/L0/02_quotient_and_errata.jsonl",
+    "cases/packs/L1/03_convexity_and_positivity.jsonl",
+    "cases/packs/L1/04_subspace_and_splitting.jsonl",
+    "cases/packs/L1/05_manifold_and_convergence.jsonl",
+    "cases/packs/L2H/06_balance_and_jump.jsonl",
+    "cases/packs/L2H/07_closure_and_scale.jsonl",
+    "cases/packs/L2E/08_vv_and_lifecycle_cost.jsonl",
+    ".user-guard-owned.json",
+    ".user-guard-wip.jsonl",
 )
-# V6.1.3 分发清单。旧目录仍可含课题扩充文件，只删除清单内的文件并尝试移除空目录。
+
+# V1.0.0 至 V6.3.x 历史技能分发清单（仅清理已知受管文件，严格保留 *.local.* 与用户私有 layer3-*.md）
 _RETIRED_SKILL_FILES = (
     "cae-axioms/scripts/_axiom_lib/KernelAudit.lean",
+    "cae-axioms/scripts/_axiom_lib/KernelAudit.lean.txt",
     "cae-axioms/scripts/_axiom_lib/__init__.py",
     "cae-axioms/scripts/_axiom_lib/case.py",
     "cae-axioms/scripts/_axiom_lib/contract.py",
@@ -75,6 +114,7 @@ _RETIRED_SKILL_FILES = (
     "cae-axioms/scripts/_axiom_lib/faithfulness_packet.py",
     "cae-axioms/scripts/_axiom_lib/finite_model.py",
     "cae-axioms/scripts/_axiom_lib/lean_gate.py",
+    "cae-axioms/scripts/_axiom_lib/output_guard.py",
     "cae-axioms/scripts/_axiom_lib/portfolio.py",
     "cae-axioms/scripts/_axiom_lib/replay.py",
     "cae-axioms/scripts/_axiom_lib/rules.py",
@@ -82,31 +122,120 @@ _RETIRED_SKILL_FILES = (
     "cae-axioms/scripts/_axiom_lib/sequent_kernel.py",
     "cae-axioms/scripts/_axiom_lib/sequent_lean_proof.py",
     "cae-axioms/scripts/_axiom_lib/sequent_result.py",
+    "cae-axioms/scripts/_axiom_lib/strict_projection.py",
     "cae-axioms/scripts/_axiom_lib/uguard_core.py",
     "cae-harness/SKILL.md",
+    "cae-harness/LICENSE",
+    "cae-harness/NOTICE",
+    "cae-harness/.user-guard-owned.json",
+    "cae-harness/.user-guard-wip.jsonl",
     "cae-harness/fleet_profile.json",
+    "cae-harness/references/global-rules-gemini.md",
+    "cae-harness/references/readonly-subagents.md",
+    "cae-harness/references/packet-replay.md",
     "cae-harness/scripts/_harness/__init__.py",
+    "cae-harness/scripts/_harness/_facade.py",
     "cae-harness/scripts/_harness/_uguard.py",
+    "cae-harness/scripts/_harness/card_events.py",
     "cae-harness/scripts/_harness/catalog.py",
     "cae-harness/scripts/_harness/client_binary.py",
     "cae-harness/scripts/_harness/config.py",
+    "cae-harness/scripts/_harness/dispatch.py",
+    "cae-harness/scripts/_harness/drivers.py",
+    "cae-harness/scripts/_harness/engines.py",
     "cae-harness/scripts/_harness/grounding.py",
+    "cae-harness/scripts/_harness/history.py",
+    "cae-harness/scripts/_harness/history_schedule.py",
+    "cae-harness/scripts/_harness/history_store.py",
+    "cae-harness/scripts/_harness/observability.py",
+    "cae-harness/scripts/_harness/output_guard.py",
+    "cae-harness/scripts/_harness/read_plan.py",
+    "cae-harness/scripts/_harness/reconcile.py",
+    "cae-harness/scripts/_harness/settings_board.py",
+    "cae-harness/scripts/_harness/settings_page.py",
+    "cae-harness/scripts/_harness/sync_mirror.py",
+    "cae-harness/scripts/_harness/uguard_core.py",
     "cae-harness/scripts/_harness/upstream_audit.py",
+    "cae-harness/scripts/_harness/worktree.py",
     "cae-harness/scripts/cae_harness.py",
+    "cae-harness/scripts/cloud_handoff_guard.py",
     "cae-harness/scripts/coverage_gate.py",
     "cae-harness/scripts/packet_review.py",
     "cae-harness/scripts/peer_agent.py",
     "cae-harness/scripts/release_gate.py",
     "cae-harness/scripts/release_privacy.py",
     "fleet-evolve/SKILL.md",
+    "fleet-evolve/LICENSE",
+    "fleet-evolve/NOTICE",
+    "fleet-evolve/.user-guard-owned.json",
+    "fleet-evolve/.user-guard-wip.jsonl",
+    "fleet-evolve/references/release-archive.md",
     "fleet-evolve/scripts/archive_tsa.py",
     "fleet-evolve/scripts/fleet_scan.py",
     "fleet-evolve/scripts/fleet_state.py",
+    "fleet-evolve/scripts/history_privacy.py",
     "fleet-evolve/scripts/release_audit.py",
     "fleet-evolve/scripts/release_evidence.py",
+    "fleet-evolve/scripts/software_heritage.py",
     "fleet-evolve/scripts/surface_inventory.py",
     "fleet-evolve/scripts/surface_releases.py",
+    "fleet-evolve/scripts/uguard_core.py",
+    "cfd-sciml-research-dossier/SKILL.md",
+    "cfd-sciml-research-dossier/references/layer3-harness-methodology.md",
+    "cfd-sciml-research-dossier/references/layer-citations.md",
+    "cfd-sciml-research-dossier/references/layer0-sequent-kernel.md",
+    "cfd-sciml-research-dossier/references/layer1-logic-epistemology.md",
+    "cfd-sciml-research-dossier/references/layer1-math-computation.md",
+    "cfd-sciml-research-dossier/references/layer1_5-math-computation.md",
+    "cfd-sciml-research-dossier/references/layer2-domain-audit.md",
+    "cfd-sciml-research-dossier/references/layer2e-epistemology-reflexive.md",
+    "cfd-sciml-research-dossier/references/layer2m-rational-mechanics.md",
+    "cae-writing/.user-guard-owned.json",
+    "cae-writing/.user-guard-wip.jsonl",
 )
+
+# V1.0.0 至 V5.1.1 Claude 本地路由器受管模板文件（不含用户可能修改过的 router.json）
+RETIRED_CLAUDE_ROUTER_FILES = (
+    "router.py",
+    "ccswitch_admin.py",
+    "uguard_core.py",
+    "launch-cc-switch-wsl.sh",
+    "update-cc-switch-wsl.sh",
+    "router.windows.json",
+    "router.wsl.json",
+    "router.example.json",
+    "claude-cc.sh",
+    "claude-cc.ps1",
+    "claude-cc.cmd",
+    "README.md",
+)
+
+_CLAUDE_ROUTER_SIGNATURE_FILES = (
+    "ccswitch_admin.py",
+    "uguard_core.py",
+    "launch-cc-switch-wsl.sh",
+    "update-cc-switch-wsl.sh",
+    "router.windows.json",
+    "router.wsl.json",
+    "claude-cc.sh",
+    "claude-cc.ps1",
+    "claude-cc.cmd",
+)
+
+_RETIRED_CLIENT_EXTRA_FILES: dict[str, tuple[str, ...]] = {
+    "antigravity": ("agents/peer-agy.md", ".user-guard-owned.json", ".user-guard-wip.jsonl"),
+    "codex": ("agents/peer-codex.toml", "agents/.user-guard-owned.json", "agents/.user-guard-wip.jsonl"),
+    "claude": ("agents/peer-claude.md", "agents/.user-guard-owned.json", "agents/.user-guard-wip.jsonl"),
+    "dsh": (),
+    "opencode": ("agents/peer-opencode.md",),
+}
+
+_SHA256_DIR_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def default_opencode_home(home: Path | None = None) -> Path:
+    """解析 OpenCode 默认配置目录（单源复用 catalog.resolve_opencode_config_dir）。"""
+    return core.strip_win_extended_drive(catalog.resolve_opencode_config_dir(home=home)).expanduser().absolute()
 
 
 @dataclass
@@ -115,6 +244,7 @@ class ClientTargets:
     codex: Path
     claude: Path
     dsh: Path
+    opencode: Path
 
     @classmethod
     def resolve(
@@ -124,13 +254,35 @@ class ClientTargets:
         codex_home: str = "",
         claude_home: str = "",
         dsh_home: str = "",
+        opencode_home: str = "",
     ) -> "ClientTargets":
         home = Path.home()
         return cls(
-            antigravity=Path(target_dir).expanduser().absolute() if target_dir else (home / ".gemini/config/plugins/user-guard"),
-            codex=Path(codex_home).expanduser().absolute() if codex_home else Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser().absolute(),
-            claude=Path(claude_home).expanduser().absolute() if claude_home else Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser().absolute(),
-            dsh=Path(dsh_home).expanduser().absolute() if dsh_home else Path(os.environ.get("DSH_HOME") or (home / ".dsh")).expanduser().absolute(),
+            antigravity=(
+                core.strip_win_extended_drive(Path(target_dir)).expanduser().absolute()
+                if target_dir
+                else (home / ".gemini/config/plugins/user-guard")
+            ),
+            codex=(
+                core.strip_win_extended_drive(Path(codex_home)).expanduser().absolute()
+                if codex_home
+                else core.strip_win_extended_drive(Path(os.environ.get("CODEX_HOME") or (home / ".codex"))).expanduser().absolute()
+            ),
+            claude=(
+                core.strip_win_extended_drive(Path(claude_home)).expanduser().absolute()
+                if claude_home
+                else core.strip_win_extended_drive(Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude"))).expanduser().absolute()
+            ),
+            dsh=(
+                core.strip_win_extended_drive(Path(dsh_home)).expanduser().absolute()
+                if dsh_home
+                else core.strip_win_extended_drive(Path(os.environ.get("DSH_HOME") or (home / ".dsh"))).expanduser().absolute()
+            ),
+            opencode=(
+                core.strip_win_extended_drive(Path(opencode_home)).expanduser().absolute()
+                if opencode_home
+                else default_opencode_home()
+            ),
         )
 
 
@@ -144,19 +296,90 @@ class DeployPlan:
     observed: dict[Path, bytes | None] = field(default_factory=dict)
 
 
-def expand_apps(app: str) -> list[str]:
-    a = (app or "all").strip().lower()
-    if a == "all":
+_APP_TOKEN_ALIASES: dict[str, tuple[str, ...]] = {
+    "all": ALL_CLIENTS,
+    "both": ("antigravity", "codex"),
+    "antigravity": ("antigravity",),
+    "agy": ("antigravity",),
+    "codex": ("codex",),
+    "claude": ("claude",),
+    "dsh": ("dsh",),
+    "opencode": ("opencode",),
+    "oc": ("opencode",),
+}
+
+
+def expand_apps(app: str | None) -> list[str]:
+    if app is None:
         return list(ALL_CLIENTS)
-    if a == "both":
-        return ["antigravity", "codex"]
-    if a in ALL_CLIENTS:
-        return [a]
-    raise ValueError(f"不支持的 --app 目标: {app}")
+    raw = str(app).strip().lower()
+    if not raw:
+        raise ValueError("不支持空的 --app 参数")
+    parts = [p.strip() for p in raw.split(",")]
+    if any(not p for p in parts):
+        raise ValueError(f"不支持的 --app 目标（含空项）: {app}")
+    picked: set[str] = set()
+    for token in parts:
+        mapped = _APP_TOKEN_ALIASES.get(token)
+        if mapped is None:
+            raise ValueError(
+                f"不支持的 --app 目标: {app}（可选: all, antigravity, agy, codex, claude, dsh, opencode, oc 或逗号分隔组合；兼容旧别名 both）"
+            )
+        picked.update(mapped)
+    return [c for c in ALL_CLIENTS if c in picked]
+
+
+def iter_flat_layer_scripts(repo: Path, rel_layer_dir: str) -> list[Path]:
+    """按字典序枚举指定运行库层目录下的平铺 .py 脚本（排除 __init__.py 与 *.local.*）。"""
+    ldir = core.strip_win_extended_drive(repo) / rel_layer_dir
+    fs_ldir = core.win_fs_path(ldir)
+    if not fs_ldir.is_dir() or not core.is_safe_local_path(ldir):
+        return []
+    out: list[Path] = []
+    for f_fs in sorted(fs_ldir.glob("*.py")):
+        f = ldir / f_fs.name
+        if f_fs.is_file() and core.is_safe_local_path(f) and f.name != "__init__.py" and ".local." not in f.name:
+            out.append(f)
+    return out
+
+
+def _queue_retire_candidate_dirs(plan: DeployPlan, candidate_dirs: set[Path]) -> None:
+    """仅对显式候选旧目录按自底向上归纳回收空化目录，严格排除含活跃写入/迁移目标、*.local.* 或用户自建条目的目录。"""
+    active_targets = set(plan.writes) | {dst for _, dst in plan.migrations}
+    retire_file_set = set(plan.retire_files)
+    retire_dir_set = set(plan.retire_dirs)
+    for d in sorted(candidate_dirs, key=lambda p: len(p.parts), reverse=True):
+        fs_d = core.win_fs_path(d)
+        if d in retire_dir_set or not fs_d.is_dir() or not core.is_safe_local_path(d):
+            continue
+        if any(d == act or d in act.parents for act in active_targets):
+            continue
+        try:
+            entries = [d / e.name for e in fs_d.iterdir()]
+        except OSError:
+            continue
+        if all((e in retire_file_set or e in retire_dir_set) for e in entries):
+            plan.retire_dirs.append(d)
+            retire_dir_set.add(d)
+
+
+def _retire_matching_pyc(plan: DeployPlan, py_path: Path) -> None:
+    """仅清理已退役或卸载的受管 .py 模块对应的 __pycache__/<stem>.*.pyc，不触碰用户自建脚本字节码。"""
+    if py_path.suffix.lower() != ".py":
+        return
+    cache_dir = py_path.parent / "__pycache__"
+    fs_cache = core.win_fs_path(cache_dir)
+    if not fs_cache.is_dir() or not core.is_safe_local_path(cache_dir):
+        return
+    for pyc_fs in sorted(fs_cache.glob(f"{py_path.stem}.*.pyc")):
+        pyc = cache_dir / pyc_fs.name
+        if ".local." not in pyc.name and pyc_fs.is_file() and pyc not in plan.retire_files:
+            plan.retire_files.append(pyc)
+    _queue_retire_candidate_dirs(plan, {cache_dir})
 
 
 def _read_repo_bytes(repo: Path, rel: str) -> bytes:
-    return (repo / rel).read_bytes()
+    return core.win_fs_path(repo / rel).read_bytes()
 
 
 def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, bytes]]:
@@ -167,8 +390,9 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
     legal_files: dict[str, bytes] = {}
     for lname in ("LICENSE", "NOTICE"):
         lp = repo / lname
-        if lp.is_file():
-            legal_files[lname] = lp.read_bytes()
+        fs_lp = core.win_fs_path(lp)
+        if fs_lp.is_file():
+            legal_files[lname] = fs_lp.read_bytes()
 
     if "cae-interop" in skills:
         out["cae-interop"] = {
@@ -195,22 +419,26 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
 
     if "cae-writing" in skills:
         wdir = repo / "template/skills/cae-writing"
+        fs_wdir = core.win_fs_path(wdir)
         wmap: dict[str, bytes] = dict(legal_files)
-        for f in sorted(wdir.rglob("*.md")):
-            if ".local." not in f.name:
-                wmap[f.relative_to(wdir).as_posix()] = f.read_bytes()
+        for f_fs in sorted(fs_wdir.rglob("*.md")):
+            if ".local." not in f_fs.name:
+                wmap[f_fs.relative_to(fs_wdir).as_posix()] = f_fs.read_bytes()
         out["cae-writing"] = wmap
 
     if "cae-axioms" in skills:
         adir = repo / "template/skills/cae-axioms"
+        axiom_scripts = {
+            f"scripts/{f.name}": core.win_fs_path(f).read_bytes()
+            for f in iter_flat_layer_scripts(repo, "runtime/axioms")
+        }
+        if "scripts/cae_axioms.py" not in axiom_scripts:
+            raise ValueError("runtime/axioms/ 缺少入口脚本 cae_axioms.py")
         amap: dict[str, bytes] = {
             **legal_files,
             "SKILL.md": _read_repo_bytes(repo, "template/skills/cae-axioms/SKILL.md"),
             "scripts/core.py": core_bytes,
-            "scripts/lexicon_engine.py": _read_repo_bytes(repo, "runtime/axioms/lexicon_engine.py"),
-            "scripts/sequent_engine.py": _read_repo_bytes(repo, "runtime/axioms/sequent_engine.py"),
-            "scripts/panorama.py": _read_repo_bytes(repo, "runtime/axioms/panorama.py"),
-            "scripts/cae_axioms.py": _read_repo_bytes(repo, "runtime/axioms/cae_axioms.py"),
+            **axiom_scripts,
             "lexicon/grammar_core.json": _read_repo_bytes(repo, "template/skills/cae-axioms/lexicon/grammar_core.json"),
             "lexicon/concepts.jsonl": _read_repo_bytes(repo, "template/skills/cae-axioms/lexicon/concepts.jsonl"),
             "cases/cases.jsonl": _read_repo_bytes(repo, "template/skills/cae-axioms/cases/cases.jsonl"),
@@ -220,9 +448,10 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
             "lean/KernelAudit.lean": _read_repo_bytes(repo, "template/skills/cae-axioms/lean/KernelAudit.lean"),
         }
         ref_dir = adir / "references"
-        for f in sorted(ref_dir.glob("*.md")):
-            if ".local." not in f.name:
-                amap[f.relative_to(adir).as_posix()] = f.read_bytes()
+        fs_ref = core.win_fs_path(ref_dir)
+        for f_fs in sorted(fs_ref.glob("*.md")):
+            if ".local." not in f_fs.name:
+                amap[f"references/{f_fs.name}"] = f_fs.read_bytes()
         out["cae-axioms"] = amap
 
     return out
@@ -239,22 +468,27 @@ def _hook_payloads(repo: Path) -> dict[str, bytes]:
     }
 
 
+_MANAGED_FILE_MAX_BYTES = 32 * 1024 * 1024
+
+
 def _read_file(path: Path) -> bytes | None:
     if not core.is_safe_local_path(path):
         raise ValueError(f"受管路径含有链接或无效目录: {path}")
     try:
-        st = path.stat()
+        return core.read_bounded_bytes(path, limit=_MANAGED_FILE_MAX_BYTES)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise ValueError(f"受管目标必须是独立的普通文件: {path}")
-    return path.read_bytes()
 
 
 def _config_text(plan: DeployPlan, path: Path) -> str | None:
     raw = _read_file(path)
     plan.observed[path] = raw
-    return None if raw is None else raw.decode("utf-8-sig")
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"配置文件 UTF-8 解码失败 ({path}): {exc}") from exc
 
 
 def _config_write(plan: DeployPlan, path: Path, text: str) -> None:
@@ -268,11 +502,17 @@ def _config_write(plan: DeployPlan, path: Path, text: str) -> None:
 def _rules(plan: DeployPlan, path: Path, block: str | None) -> None:
     original = _read_file(path)
     plan.observed[path] = original
-    text = (original or b"").decode("utf-8")
-    if block is not None:
-        plan.writes[path] = render.merge_managed_fence(text, block).encode("utf-8")
-        return
-    stripped = render.strip_managed_fence(text)
+    try:
+        text = (original or b"").decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"规则文件 UTF-8 解码失败 ({path}): {exc}") from exc
+    try:
+        if block is not None:
+            plan.writes[path] = render.merge_managed_fence(text, block).encode("utf-8")
+            return
+        stripped = render.strip_managed_fence(text)
+    except ValueError as exc:
+        raise ValueError(f"规则文件解析失败 ({path}): {exc}") from exc
     if stripped == text:
         return
     if stripped:
@@ -288,8 +528,11 @@ def _hooks(plan: DeployPlan, root: Path, client: str, desired: dict[str, Any] | 
     if raw is None and desired is None:
         return
     section = "user-guard-lifecycle" if client == "antigravity" else "hooks"
-    result = render.merge_settings_hooks(raw, desired or {}, remove_only=desired is None,
-                                         hooks_dir=root / "hooks", section=section)
+    try:
+        result = render.merge_settings_hooks(raw, desired or {}, remove_only=desired is None,
+                                             hooks_dir=root / "hooks", section=section)
+    except ValueError as exc:
+        raise ValueError(f"钩子配置文件解析失败 ({path}): {exc}") from exc
     if desired is None and raw == result:
         return
     if desired is None and path.name == "hooks.json" and not json.loads(result):
@@ -298,34 +541,333 @@ def _hooks(plan: DeployPlan, root: Path, client: str, desired: dict[str, Any] | 
         _config_write(plan, path, result)
 
 
-def _retire_legacy(plan: DeployPlan, root: Path, client: str, runtime_only: bool) -> None:
-    skills = root / "skills"
-    if client == "claude" and (root / "hooks.json").is_file():
-        _hooks(plan, root, client, None, standalone=True)
-    paths = [skills / s for s in _RETIRED_SKILL_FILES
-             if not (runtime_only and s.startswith("cae-axioms/"))]
-    if not runtime_only:
-        paths.extend(skills / "cae-axioms" / s for s in RETIRED_AXIOM_FILES)
-    if client != "dsh":
-        paths.extend(root / "hooks" / s for s in RETIRED_HOOK_FILES)
-    for path in paths:
-        if path.is_file():
-            plan.retire_files.append(path)
-    for name in ("cae-harness", "fleet-evolve", "cae-axioms/scripts/_axiom_lib"):
-        if name.startswith("cae-axioms/") and runtime_only:
+_HISTORICAL_DEFAULT_ROUTER_CONFIGS: tuple[dict[str, Any], ...] = (
+    {
+        "listen": "127.0.0.1",
+        "port": 8240,
+        "default_upstream": "https://api.kimi.com/coding",
+        "routes": [{"prefix": "deepseek", "upstream": "https://api.deepseek.com/anthropic", "key_from_card": "DeepSeek", "force_effort": "max"}],
+        "kimi_effort_map": {"xhigh": "max"},
+        "ccswitch_db": "~/.cc-switch/cc-switch.db",
+        "log": "~/.claude/router/logs/router.log",
+        "default_key_from_card": "Kimi",
+    },
+    {
+        "listen": "127.0.0.1",
+        "port": 8240,
+        "default_upstream": "https://api.kimi.com/coding",
+        "routes": [{"prefix": "deepseek", "upstream": "https://api.deepseek.com/anthropic", "key_from_card": "DeepSeek", "force_effort": "max"}],
+        "kimi_effort_map": {"xhigh": "max"},
+        "ccswitch_db": "~/.cc-switch/cc-switch.db",
+        "log": "~/.claude/router/logs/router.log",
+        "timeout_s": 900,
+        "default_key_from_card": "Kimi",
+    },
+    {
+        "listen": "127.0.0.1",
+        "port": 8241,
+        "follow_windows_proxy": True,
+        "default_upstream": "https://api.kimi.com/coding",
+        "routes": [{"prefix": "deepseek", "upstream": "https://api.deepseek.com/anthropic", "key_from_card": "DeepSeek", "force_effort": "max"}],
+        "kimi_effort_map": {"xhigh": "max"},
+        "ccswitch_db": "~/.cc-switch/cc-switch.db",
+        "log": "~/.claude/router/logs/router.log",
+        "default_key_from_card": "Kimi",
+    },
+    {
+        "listen": "127.0.0.1",
+        "port": 8241,
+        "follow_windows_proxy": True,
+        "default_upstream": "https://api.kimi.com/coding",
+        "routes": [{"prefix": "deepseek", "upstream": "https://api.deepseek.com/anthropic", "key_from_card": "DeepSeek", "force_effort": "max"}],
+        "kimi_effort_map": {"xhigh": "max"},
+        "ccswitch_db": "~/.cc-switch/cc-switch.db",
+        "log": "~/.claude/router/logs/router.log",
+        "timeout_s": 900,
+        "default_key_from_card": "Kimi",
+    },
+)
+
+_KNOWN_AGY_MARKERS = (
+    ".user-guard-owned.json",
+    "hooks/uguard_hook.py",
+    "hooks.json",
+    "rules/AGENTS.md",
+    "skills/cae-interop/SKILL.md",
+    "skills/cae-history/SKILL.md",
+    "skills/cae-writing/SKILL.md",
+    "skills/cae-axioms/SKILL.md",
+    "skills/cae-harness/SKILL.md",
+    "skills/fleet-evolve/SKILL.md",
+)
+
+
+def _verify_antigravity_target_ownership(root: Path, *, for_uninstall: bool = False) -> None:
+    """校验 Antigravity 目标目录归属，拒绝覆盖或卸载其他插件目录及无受管指纹的非空目录。"""
+    pj = root / "plugin.json"
+    if os.path.lexists(core.win_fs_path(pj)):
+        raw = _read_file(pj)
+        if raw is None:
+            raise ValueError(f"无法读取 Antigravity plugin.json: {pj}")
+        try:
+            parsed = json.loads(raw.decode("utf-8-sig"))
+        except ValueError as exc:
+            raise ValueError(f"Antigravity plugin.json 格式无效: {pj}") from exc
+        if not isinstance(parsed, dict) or parsed.get("name") != "user-guard":
+            raise ValueError(f"拒绝操作非 user-guard 插件目录（plugin.json name 不匹配）: {root}")
+        return
+    fs_root = core.win_fs_path(root)
+    if not fs_root.exists():
+        return
+    has_marker = any(core.win_fs_path(root / rel).is_file() for rel in _KNOWN_AGY_MARKERS)
+    if has_marker:
+        return
+    if for_uninstall:
+        if any(fs_root.iterdir()):
+            raise ValueError(f"拒绝卸载缺少 user-guard 受管指纹的非空目录: {root}")
+        return
+    if core.win_fs_path(root / ".git").exists():
+        raise ValueError(f"拒绝在含 .git 的非受管目录覆盖安装 Antigravity 插件: {root}")
+    for generic_doc in ("README.md", "LICENSE", "NOTICE"):
+        gpath = root / generic_doc
+        if core.win_fs_path(gpath).is_file():
+            if generic_doc == "README.md" and b"user-guard" in (_read_file(gpath) or b""):
+                continue
+            raise ValueError(f"拒绝在归属不明的非空目录覆盖已有文件 ({gpath}): {root}")
+
+
+def _effective_hook_cfg_text(plan: DeployPlan, path: Path) -> str | None:
+    """只读提取合并后的计划配置文本（无计划写入时回退读取磁盘，不污染 plan.observed）。"""
+    if path in plan.retire_files:
+        return None
+    if path in plan.writes:
+        try:
+            return plan.writes[path].decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return None
+    raw = _read_file(path)
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+
+
+def _custom_referenced_hook_names(plan: DeployPlan, root: Path, client: str) -> set[str]:
+    """提取合并后仍保留在配置中的用户自定义钩子命令所引用的 hooks/ 下同名脚本，防止升级误删。"""
+    if client in ("dsh", "opencode"):
+        return set()
+    if client == "antigravity":
+        cfg_specs = ((root / "hooks.json", "user-guard-lifecycle"),)
+    elif client == "claude":
+        cfg_specs = ((root / "settings.json", "hooks"), (root / "hooks.json", "hooks"))
+    else:
+        cfg_specs = ((root / "hooks.json", "hooks"),)
+
+    hooks_dir = root / "hooks"
+    norm_hooks = str(hooks_dir.expanduser()).replace("\\", "/").rstrip("/").casefold()
+    rel_lookup = {rel.casefold(): rel for rel in RETIRED_HOOK_FILES}
+    referenced: set[str] = set()
+
+    for cfg_path, section in cfg_specs:
+        raw = _effective_hook_cfg_text(plan, cfg_path)
+        if not raw:
             continue
-        directory = skills / name
-        if directory.is_dir() and (any(directory in p.parents for p in plan.retire_files)
-                                   or not any(directory.iterdir())):
-            plan.retire_dirs.append(directory)
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        events = doc.get(section)
+        if not isinstance(events, dict):
+            continue
+        for groups in events.values():
+            if not isinstance(groups, list):
+                continue
+            for grp in groups:
+                if not isinstance(grp, dict):
+                    continue
+                entries = grp.get("hooks") if isinstance(grp.get("hooks"), list) else [grp]
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    cmd = entry.get("command")
+                    if not isinstance(cmd, str) or render._managed_command(cmd, hooks_dir):
+                        continue
+                    norm_cmd = cmd.replace("\\", "/")
+                    try:
+                        tokens = shlex.split(norm_cmd)
+                    except ValueError:
+                        tokens = norm_cmd.split()
+                    if not tokens or Path(tokens[0]).name.lower() in ("echo", "printf", "rem"):
+                        continue
+                    for tok in tokens:
+                        if tok.startswith("-"):
+                            if "=" not in tok:
+                                continue
+                            tok = tok.split("=", 1)[1]
+                        tok_clean = tok.strip("\"'")
+                        if not tok_clean:
+                            continue
+                        raw_posix = tok_clean.replace("\\", "/")
+                        if raw_posix.startswith("./"):
+                            raw_posix = raw_posix[2:]
+                        low_posix = raw_posix.casefold()
+                        if low_posix.startswith("hooks/"):
+                            hit = rel_lookup.get(low_posix[6:])
+                            if hit is not None:
+                                referenced.add(hit)
+                                continue
+                        exp_posix = str(Path(tok_clean).expanduser()).replace("\\", "/").casefold()
+                        prefix = norm_hooks + "/"
+                        if exp_posix.startswith(prefix):
+                            hit = rel_lookup.get(exp_posix[len(prefix):])
+                            if hit is not None:
+                                referenced.add(hit)
+    return referenced
+
+
+def _retire_claude_router(plan: DeployPlan, root: Path) -> set[Path]:
+    """安全清理 V1-V5 Claude 本地路由器受管文件；保护无关自建目录与用户已修改的 router.json。"""
+    router_dir = root / "router"
+    fs_router = core.win_fs_path(router_dir)
+    if not fs_router.is_dir() or not core.is_safe_local_path(router_dir):
+        return set()
+    rpy = router_dir / "router.py"
+    if core.win_fs_path(rpy).is_file():
+        raw_py = _read_file(rpy) or b""
+        txt_py = raw_py.decode("utf-8", errors="replace")
+        stripped = "\n".join(ln for ln in txt_py.splitlines() if ln.strip() and not ln.lstrip().startswith("#")).strip()
+        if stripped and not any(
+            sig in txt_py
+            for sig in ("ccswitch_db", "kimi_effort_map", "Xinyu Li", "Claude Code 本地轻量路由器", "default_upstream")
+        ):
+            plan.preserved_notes.append(f"保留归属不明的自定义路由目录: {router_dir}")
+            return set()
+    elif not any(core.win_fs_path(router_dir / s).is_file() for s in _CLAUDE_ROUTER_SIGNATURE_FILES):
+        return set()
+
+    sample_docs: list[dict[str, Any]] = list(_HISTORICAL_DEFAULT_ROUTER_CONFIGS)
+    for ex_name in ("router.windows.json", "router.wsl.json", "router.example.json"):
+        ex_path = router_dir / ex_name
+        if core.win_fs_path(ex_path).is_file():
+            try:
+                ex_obj = json.loads((_read_file(ex_path) or b"").decode("utf-8-sig"))
+                if isinstance(ex_obj, dict) and ex_obj not in sample_docs:
+                    sample_docs.append(ex_obj)
+            except ValueError:
+                pass
+
+    rjson = router_dir / "router.json"
+    if core.win_fs_path(rjson).is_file():
+        is_default = False
+        try:
+            cur_obj = json.loads((_read_file(rjson) or b"").decode("utf-8-sig"))
+            is_default = isinstance(cur_obj, dict) and cur_obj in sample_docs
+        except ValueError:
+            is_default = False
+        if is_default:
+            if rjson not in plan.retire_files:
+                plan.retire_files.append(rjson)
+        else:
+            plan.preserved_notes.append(f"保留用户已修改的旧路由配置: {rjson}")
+
+    for rname in RETIRED_CLAUDE_ROUTER_FILES:
+        rfp = router_dir / rname
+        if core.win_fs_path(rfp).is_file() and rfp not in plan.retire_files:
+            plan.retire_files.append(rfp)
+        _retire_matching_pyc(plan, rfp)
+    return {router_dir}
+
+
+def _retire_verified_inline_backups(plan: DeployPlan, container: Path) -> set[Path]:
+    """回收 V6.1.0-V6.1.3 在受管目录内生成的 .user-guard-backup/<sha256>/<rel>（仅限内容摘要严格吻合项）。"""
+    bdir = container / ".user-guard-backup"
+    fs_bdir = core.win_fs_path(bdir)
+    if not fs_bdir.is_dir() or not core.is_safe_local_path(bdir):
+        return set()
+    cand_dirs: set[Path] = {bdir}
+    for sub_fs in sorted(fs_bdir.iterdir()):
+        sub = bdir / sub_fs.name
+        if not sub_fs.is_dir() or not _SHA256_DIR_RE.fullmatch(sub.name) or not core.is_safe_local_path(sub):
+            continue
+        cand_dirs.add(sub)
+        for item_fs in sorted(sub_fs.rglob("*")):
+            rel_parts = item_fs.relative_to(sub_fs).parts
+            clean_item = sub.joinpath(*rel_parts)
+            if item_fs.is_dir() and core.is_safe_local_path(clean_item):
+                cand_dirs.add(clean_item)
+            elif item_fs.is_file() and core.is_safe_local_path(clean_item):
+                raw = _read_file(clean_item)
+                if raw is not None and hashlib.sha256(raw).hexdigest() == sub.name and clean_item not in plan.retire_files:
+                    plan.retire_files.append(clean_item)
+    return cand_dirs
+
+
+def _retire_legacy(plan: DeployPlan, root: Path, client: str) -> None:
+    skills = root / "skills"
+    if client == "claude" and core.win_fs_path(root / "hooks.json").is_file():
+        _hooks(plan, root, client, None, standalone=True)
+    paths = [skills / s for s in _RETIRED_SKILL_FILES]
+    paths.extend(skills / "cae-axioms" / s for s in RETIRED_AXIOM_FILES)
+    paths.extend(root / s for s in _RETIRED_CLIENT_EXTRA_FILES.get(client, ()))
+    if client not in ("dsh", "opencode"):
+        protected_hooks = _custom_referenced_hook_names(plan, root, client)
+        for s in RETIRED_HOOK_FILES:
+            hp = root / "hooks" / s
+            if s in protected_hooks and core.win_fs_path(hp).is_file():
+                plan.preserved_notes.append(f"保留仍被自定义钩子引用的同名脚本: {hp}")
+                continue
+            paths.append(hp)
+    for path in paths:
+        if core.win_fs_path(path).is_file() and path not in plan.retire_files:
+            plan.retire_files.append(path)
+        _retire_matching_pyc(plan, path)
+
+    legacy_dirs: set[Path] = {
+        skills / name
+        for name in (
+            "cae-harness",
+            "cae-harness/scripts",
+            "cae-harness/scripts/_harness",
+            "cae-harness/references",
+            "fleet-evolve",
+            "fleet-evolve/scripts",
+            "fleet-evolve/references",
+            "cfd-sciml-research-dossier",
+            "cfd-sciml-research-dossier/references",
+            "cae-axioms/scripts/_axiom_lib",
+            "cae-axioms/extensions",
+        )
+    }
+    pack_layer_dirs = {
+        skills / f"cae-axioms/cases/packs/{lvl}"
+        for lvl in ("L0", "L1", "L2H", "L2E")
+    }
+    legacy_dirs.update(pack_layer_dirs)
+    if any(core.win_fs_path(d).exists() for d in pack_layer_dirs):
+        legacy_dirs.add(skills / "cae-axioms/cases/packs")
+    if client not in ("dsh", "opencode"):
+        legacy_dirs.add(root / "hooks" / "state" / "handoff")
+    if client == "claude":
+        legacy_dirs.update(_retire_claude_router(plan, root))
+    if client == "antigravity":
+        legacy_dirs.update(_retire_verified_inline_backups(plan, root))
+    for sk_name in ("cae-harness", "cae-axioms", "cae-writing", "fleet-evolve"):
+        legacy_dirs.update(_retire_verified_inline_backups(plan, skills / sk_name))
+    _queue_retire_candidate_dirs(plan, legacy_dirs)
 
 
 def _validate_roots(targets: ClientTargets, clients: list[str]) -> None:
     roots: list[Path] = []
     for client in clients:
-        root = getattr(targets, client).absolute()
-        if not core.is_safe_local_path(root) or (root.exists() and not root.is_dir()):
-            raise ValueError(f"客户端配置目录无效: {root}")
+        raw_root = getattr(targets, client)
+        root = core.strip_win_extended_drive(raw_root).absolute()
+        fs_root = core.win_fs_path(root)
+        if not core.is_safe_local_path(raw_root) or (fs_root.exists() and not fs_root.is_dir()):
+            raise ValueError(f"客户端配置目录无效: {raw_root}")
         if any(root == other or root in other.parents or other in root.parents for other in roots):
             raise ValueError("所选客户端的配置目录不能相同或互相包含")
         roots.append(root)
@@ -344,15 +886,28 @@ def build_install_plan(
     _validate_roots(targets, clients)
     plan = DeployPlan()
     py_exe = python_exe or sys.executable
-    rules_tpl = (repo / "template/rules/global_rules.tmpl").read_text(encoding="utf-8-sig")
-    agents_spec = repo / "template/_shared/agents_spec.json"
+    rules_tpl = core.win_fs_path(repo / "template/rules/global_rules.tmpl").read_text(encoding="utf-8-sig")
+    agents_spec = core.win_fs_path(repo / "template/_shared/agents_spec.json")
+    commands_dir = core.win_fs_path(repo / "template/commands")
     skills = RUNTIME_SKILLS if runtime_only else ACTIVE_SKILLS
     skill_map = _skill_payloads(repo, skills)
+    research_map = _skill_payloads(repo, ("cae-writing", "cae-axioms")) if runtime_only else {}
     hook_map = _hook_payloads(repo)
     zotero_exe = None if no_zotero else probe.detect_zotero_mcp()
+    default_targets = ClientTargets.resolve()
+    cc_owns_zotero: bool | None = None
 
     for client in clients:
-        root = getattr(targets, client)
+        root = core.strip_win_extended_drive(getattr(targets, client))
+        if client == "antigravity":
+            _verify_antigravity_target_ownership(root, for_uninstall=False)
+        is_default_host_root = (root == getattr(default_targets, client))
+        client_zotero_exe = zotero_exe
+        if client_zotero_exe and client in ("antigravity", "codex") and is_default_host_root:
+            if cc_owns_zotero is None:
+                cc_owns_zotero = probe.ccswitch_owns_zotero_mcp()
+            if cc_owns_zotero:
+                client_zotero_exe = None
         skills_dir = root / "skills"
         ctx = render.make_render_context(
             client,
@@ -365,9 +920,9 @@ def build_install_plan(
         # 1. 迁移个人 fleet_profile.local.json（cae-harness -> cae-interop）
         old_local = skills_dir / "cae-harness" / "fleet_profile.local.json"
         new_local = skills_dir / "cae-interop" / "fleet_profile.local.json"
-        if old_local.is_file() and not new_local.exists():
+        if core.win_fs_path(old_local).is_file() and not core.win_fs_path(new_local).exists():
             plan.migrations.append((old_local, new_local))
-        elif new_local.is_file():
+        elif core.win_fs_path(new_local).is_file():
             plan.preserved_notes.append(f"保留本机私有覆盖: {new_local}")
 
         # 2. 写入现役技能（对各技能 SKILL.md 按目标客户端与平台渲染解释器及实际安装路径）
@@ -380,48 +935,109 @@ def build_install_plan(
                 )
                 plan.writes[skills_dir / sname / rel] = payload
 
-        # 3. 旧资产仅按历史分发清单处理，保留未登记的个人文件。
-        _retire_legacy(plan, root, client, runtime_only)
-        if old_local.is_file() and (not new_local.exists() or _read_file(old_local) == _read_file(new_local)):
-            plan.retire_files.append(old_local)
-            if old_local.parent not in plan.retire_dirs:
-                plan.retire_dirs.append(old_local.parent)
-        elif old_local.is_file():
-            plan.preserved_notes.append(f"新旧个人配置不同，保留两份供核对: {old_local}")
-        for sname in skills:
-            skill = skills_dir / sname
-            if skill.is_dir() and core.is_safe_local_path(skill):
-                for extra in sorted(skill.rglob("*.local.*")):
-                    if extra.is_file() and extra != new_local:
-                        plan.preserved_notes.append(f"保留本机私有扩展: {extra}")
-
-        # 4. 规则区段与事件钩子采用同一套安装和卸载判据。
+        # 3. 规则区段、代理卡片、自定义命令与事件钩子按客户端职责分发
         rules_name = {"antigravity": "rules/AGENTS.md", "claude": "CLAUDE.md"}.get(client, "AGENTS.md")
         _rules(plan, root / rules_name, render.render_client_rules(rules_tpl, ctx))
         if client != "dsh":
             for fname, text in render.render_agent_cards(agents_spec, ctx).items():
                 plan.writes[root / "agents" / fname] = text.encode("utf-8")
+        if client not in ("dsh", "opencode"):
             for rel, content in hook_map.items():
                 plan.writes[root / "hooks" / rel] = content
             _hooks(plan, root, client, render.render_hooks_json(client, py_exe, root))
+        if client in ("claude", "opencode"):
+            for cname, ctext in render.render_command_templates(commands_dir, ctx).items():
+                cpath = root / "commands" / cname
+                existing_cmd = _read_file(cpath)
+                plan.observed[cpath] = existing_cmd
+                if existing_cmd is not None:
+                    if render.MANAGED_COMMAND_MARKER not in existing_cmd.decode("utf-8-sig", errors="replace"):
+                        plan.preserved_notes.append(f"保留同名用户自建命令文件: {cpath}")
+                        continue
+                plan.writes[cpath] = ctext.encode("utf-8")
+
         if client == "antigravity":
-            for name in ("plugin.json", "README.md", "assets/logo.svg"):
+            plugin_bytes = _read_repo_bytes(repo, "template/user-guard/plugin.json")
+            if runtime_only:
+                plugin_obj = json.loads(plugin_bytes.decode("utf-8-sig"))
+                prompts = plugin_obj.get("suggestedPrompts")
+                if isinstance(prompts, list):
+                    plugin_obj["suggestedPrompts"] = [
+                        item
+                        for item in prompts
+                        if not (
+                            isinstance(item, str)
+                            and ("cae-writing" in item or "cae_axioms.py" in item)
+                        )
+                    ]
+                plugin_bytes = (json.dumps(plugin_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            plan.writes[root / "plugin.json"] = plugin_bytes
+            for name in ("README.md", "assets/logo.svg"):
                 plan.writes[root / name] = _read_repo_bytes(repo, f"template/user-guard/{name}")
             for name in ("LICENSE", "NOTICE"):
                 plan.writes[root / name] = _read_repo_bytes(repo, name)
             if root.parent.name == "plugins":
                 mcp = root.parent.parent / "mcp_config.json"
-                if zotero_exe:
-                    merged = render.merge_agy_zotero_mcp(_config_text(plan, mcp), zotero_exe)
+                if client_zotero_exe:
+                    try:
+                        merged = render.merge_agy_zotero_mcp(_config_text(plan, mcp), client_zotero_exe)
+                    except ValueError as exc:
+                        raise ValueError(f"配置文件解析失败 ({mcp}): {exc}") from exc
                     if merged is not None:
                         _config_write(plan, mcp, merged)
                 config = root.parent.parent / "config.json"
-                enabled = render.merge_agy_plugin_enabled(_config_text(plan, config))
+                try:
+                    enabled = render.merge_agy_plugin_enabled(_config_text(plan, config))
+                except ValueError as exc:
+                    raise ValueError(f"配置文件解析失败 ({config}): {exc}") from exc
                 if enabled is not None:
                     _config_write(plan, config, enabled)
         elif client == "codex":
             cfg = root / "config.toml"
-            _config_write(plan, cfg, render.merge_codex_config_toml(_config_text(plan, cfg), zotero_exe=zotero_exe))
+            try:
+                merged_toml = render.merge_codex_config_toml(_config_text(plan, cfg), zotero_exe=client_zotero_exe)
+            except ValueError as exc:
+                raise ValueError(f"配置文件解析失败 ({cfg}): {exc}") from exc
+            _config_write(plan, cfg, merged_toml)
+        elif client == "opencode":
+            oc_cfg = root / "opencode.json"
+            oc_own = root / render.OPENCODE_OWNERSHIP_FILE
+            raw_oc = _config_text(plan, oc_cfg)
+            raw_own = _config_text(plan, oc_own)
+            try:
+                merged_oc, ownership_text = render.build_opencode_ownership(raw_oc, raw_own)
+            except ValueError as exc:
+                raise ValueError(f"配置文件解析失败 ({oc_cfg}): {exc}") from exc
+            _config_write(plan, oc_cfg, merged_oc)
+            _config_write(plan, oc_own, ownership_text)
+
+        # 4. 旧资产与 --runtime-only 切换退役均仅按已知受管清单处理，保留未登记的个人文件与 *.local.*。
+        if core.win_fs_path(old_local).is_file() and (
+            not core.win_fs_path(new_local).exists() or _read_file(old_local) == _read_file(new_local)
+        ):
+            if old_local not in plan.retire_files:
+                plan.retire_files.append(old_local)
+        elif core.win_fs_path(old_local).is_file():
+            plan.preserved_notes.append(f"新旧个人配置不同，保留两份供核对: {old_local}")
+        _retire_legacy(plan, root, client)
+        if runtime_only:
+            cand_dirs: set[Path] = set()
+            for rname, rfiles in research_map.items():
+                for rrel in rfiles:
+                    rcand = skills_dir / rname / rrel
+                    if core.win_fs_path(rcand).is_file() and rcand not in plan.retire_files:
+                        plan.retire_files.append(rcand)
+                    _retire_matching_pyc(plan, rcand)
+                    cand_dirs.update(d for d in rcand.parents if skills_dir in d.parents or d == skills_dir / rname)
+            _queue_retire_candidate_dirs(plan, cand_dirs)
+        for sname in ACTIVE_SKILLS:
+            skill = skills_dir / sname
+            fs_skill = core.win_fs_path(skill)
+            if fs_skill.is_dir() and core.is_safe_local_path(skill):
+                for extra_fs in sorted(fs_skill.rglob("*.local.*")):
+                    extra = skill.joinpath(*extra_fs.relative_to(fs_skill).parts)
+                    if extra_fs.is_file() and extra != new_local:
+                        plan.preserved_notes.append(f"保留本机私有扩展: {extra}")
 
     return plan
 
@@ -429,15 +1045,31 @@ def build_install_plan(
 def _backup_root(sandbox: bool) -> Path:
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
     if sandbox:
-        base = Path(tempfile.gettempdir()) / "cae-runtime-sandbox-backups"
+        dir_name = (
+            f"cae-runtime-sandbox-backups-{os.getuid()}"
+            if os.name != "nt" and hasattr(os, "getuid")
+            else "cae-runtime-sandbox-backups"
+        )
+        base = Path(tempfile.gettempdir()) / dir_name
     else:
         state = (Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
                  if os.name == "nt" else Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")))
         base = state / "cae-runtime" / "backups"
     if not core.is_safe_local_path(base):
         raise ValueError("备份目录包含无效路径")
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix=ts + "_", dir=base))
+    core.win_fs_path(base).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != "nt":
+        st = base.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"备份根目录不是普通目录: {base}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError(f"备份根目录归属异常 (uid={st.st_uid}): {base}")
+        if (st.st_mode & 0o077) != 0:
+            os.chmod(base, 0o700)
+            st = base.lstat()
+            if (st.st_mode & 0o077) != 0:
+                raise ValueError(f"备份根目录权限过宽 ({oct(st.st_mode & 0o777)}): {base}")
+    return core.strip_win_extended_drive(Path(tempfile.mkdtemp(prefix=ts + "_", dir=core.win_fs_path(base))))
 
 
 @dataclass
@@ -457,7 +1089,7 @@ class ChangeSet:
                     failed.append(str(path))
                     continue
                 if before is None:
-                    path.unlink()
+                    _unlink_file(path)
                 else:
                     core.atomic_write_bytes(path, before, reject_hardlink=True)
             except (OSError, ValueError):
@@ -467,15 +1099,42 @@ class ChangeSet:
             raise RuntimeError(f"部分文件无法自动恢复，请按备份清单核对: {failed}")
 
 
+_WIN_TRANSIENT_FS_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.15)
+
+
+def _unlink_file(path: Path) -> None:
+    """删除单个普通文件；遇 Windows 文件监听或安全扫描短暂句柄占用时执行有界退避重试。"""
+    fs_path = core.win_fs_path(path)
+    for idx, delay in enumerate((*_WIN_TRANSIENT_FS_DELAYS, 0.0)):
+        try:
+            fs_path.unlink()
+            return
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) in (5, 32) and idx < len(_WIN_TRANSIENT_FS_DELAYS):
+                time.sleep(delay)
+                continue
+            raise
+
+
 def _prune_empty(directories: set[Path]) -> None:
     for d in sorted(directories, key=lambda p: len(p.parts), reverse=True):
         if not core.is_safe_local_path(d):
             continue
-        try:
-            d.rmdir()
-        except OSError:
-            # 用户文件、会话状态或并发写入使目录非空时保留目录。
-            continue
+        fs_d = core.win_fs_path(d)
+        for idx, delay in enumerate((*_WIN_TRANSIENT_FS_DELAYS, 0.0)):
+            try:
+                fs_d.rmdir()
+                break
+            except OSError as exc:
+                if (
+                    os.name == "nt"
+                    and getattr(exc, "winerror", None) in (5, 32, 145)
+                    and idx < len(_WIN_TRANSIENT_FS_DELAYS)
+                ):
+                    time.sleep(delay)
+                    continue
+                # 用户文件、会话状态或并发写入使目录非空时保留目录。
+                break
 
 
 def _changes(plan: DeployPlan) -> dict[Path, tuple[bytes | None, bytes | None]]:
@@ -538,10 +1197,10 @@ def apply_plan(plan: DeployPlan, *, dry_run: bool = False, sandbox: bool = False
                 raise ValueError(f"配置在核对后发生变化: {path}")
             journal.files[path] = (before, after)
             if after is None:
-                path.unlink()
+                _unlink_file(path)
             else:
                 for parent in path.parents:
-                    if parent.exists():
+                    if core.win_fs_path(parent).exists():
                         break
                     journal.created_dirs.add(parent)
                 core.atomic_write_bytes(path, after, reject_hardlink=True)
@@ -552,7 +1211,7 @@ def apply_plan(plan: DeployPlan, *, dry_run: bool = False, sandbox: bool = False
         raise
     if dry_run:
         for dpath in sorted(retire_dirs):
-            if dpath.is_dir():
+            if core.win_fs_path(dpath).is_dir():
                 print(f"[Dry-Run RETIRE DIR] {dpath}")
         for src, dst in plan.migrations:
             print(f"[Dry-Run MIGRATE] {src} -> {dst}")
@@ -584,33 +1243,71 @@ def uninstall_clients(
     """先解析全部配置，再按分发清单精确卸载。未知文件与个人扩展留在原位。"""
     _validate_roots(targets, clients)
     plan = DeployPlan()
-    payloads = _skill_payloads(repo, RUNTIME_SKILLS if runtime_only else ACTIVE_SKILLS)
-    agents_spec = repo / "template/_shared/agents_spec.json"
+    payloads = _skill_payloads(repo, ACTIVE_SKILLS)
+    agents_spec = core.win_fs_path(repo / "template/_shared/agents_spec.json")
     for client in clients:
-        root = getattr(targets, client)
-        if not root.exists():
+        root = core.strip_win_extended_drive(getattr(targets, client))
+        if not core.win_fs_path(root).exists():
             continue
+        if client == "antigravity":
+            _verify_antigravity_target_ownership(root, for_uninstall=True)
         files = [root / "skills" / name / rel for name, entries in payloads.items() for rel in entries]
         rules_name = {"antigravity": "rules/AGENTS.md", "claude": "CLAUDE.md"}.get(client, "AGENTS.md")
         _rules(plan, root / rules_name, None)
-        _retire_legacy(plan, root, client, runtime_only)
         if client != "dsh":
-            _hooks(plan, root, client, None)
             files.extend(root / "agents" / name for name in render.render_agent_cards(agents_spec, client))
+        if client not in ("dsh", "opencode"):
+            _hooks(plan, root, client, None)
             files.extend(root / "hooks" / rel for rel in _hook_payloads(repo))
+        if client in ("claude", "opencode"):
+            for name in render.MANAGED_COMMAND_FILES:
+                cpath = root / "commands" / name
+                existing_cmd = _read_file(cpath)
+                plan.observed[cpath] = existing_cmd
+                if existing_cmd is None:
+                    continue
+                if render.MANAGED_COMMAND_MARKER in existing_cmd.decode("utf-8-sig", errors="replace"):
+                    files.append(cpath)
+                else:
+                    plan.preserved_notes.append(f"卸载时保留同名用户自建命令文件: {cpath}")
+        if client == "opencode":
+            oc_cfg = root / "opencode.json"
+            oc_own = root / render.OPENCODE_OWNERSHIP_FILE
+            raw_oc = _config_text(plan, oc_cfg)
+            raw_own = _config_text(plan, oc_own)
+            if raw_oc is not None:
+                try:
+                    stripped_oc, should_delete = render.strip_opencode_config_with_ownership(raw_oc, raw_own)
+                except ValueError as exc:
+                    raise ValueError(f"配置文件解析失败 ({oc_cfg}): {exc}") from exc
+                if should_delete:
+                    plan.retire_files.append(oc_cfg)
+                elif stripped_oc != raw_oc:
+                    _config_write(plan, oc_cfg, stripped_oc)
+            if core.win_fs_path(oc_own).is_file() and oc_own not in plan.retire_files:
+                plan.retire_files.append(oc_own)
+        _retire_legacy(plan, root, client)
+        cand_dirs: set[Path] = set()
         if client == "antigravity":
             files.extend(root / rel for rel in ("plugin.json", "README.md", "LICENSE", "NOTICE", "assets/logo.svg"))
             if root.parent.name == "plugins":
                 cfg = root.parent.parent / "config.json"
-                updated = render.merge_agy_plugin_enabled(_config_text(plan, cfg), remove_only=True)
+                try:
+                    updated = render.merge_agy_plugin_enabled(_config_text(plan, cfg), remove_only=True)
+                except ValueError as exc:
+                    raise ValueError(f"配置文件解析失败 ({cfg}): {exc}") from exc
                 if updated is not None:
                     if json.loads(updated):
                         _config_write(plan, cfg, updated)
                     else:
                         plan.retire_files.append(cfg)
-            plan.retire_dirs.extend((root / "rules", root))
-        plan.retire_files.extend(p for p in files if p.is_file())
-        plan.retire_dirs.extend({d for p in files for d in p.parents if root in d.parents})
+            cand_dirs.update((root / "rules", root))
+        for p in files:
+            if core.win_fs_path(p).is_file() and p not in plan.retire_files:
+                plan.retire_files.append(p)
+            _retire_matching_pyc(plan, p)
+        cand_dirs.update(d for p in files for d in p.parents if root in d.parents)
+        _queue_retire_candidate_dirs(plan, cand_dirs)
     result = apply_plan(plan, dry_run=dry_run, sandbox=sandbox, undo=undo)
     return {**result, "removed": result["retired"]}
 
@@ -624,7 +1321,7 @@ def audit_upgrade(
     no_zotero: bool = False,
     runtime_only: bool = False,
 ) -> dict[str, Any]:
-    """只读一致性核对：零写入检查四客户端受管文件是否与当前源码一致。"""
+    """只读一致性核对：零写入检查五客户端受管文件是否与当前源码一致。"""
     selected = clients or list(ALL_CLIENTS)
     _validate_roots(targets, selected)
     report: dict[str, Any] = {}
@@ -639,13 +1336,14 @@ def audit_upgrade(
             if after is None:
                 continue
             (missing if before is None else drift).append(str(path))
-        legacy = [str(p) for p in plan.retire_files if p.is_file()]
-        legacy += [str(p) for p in plan.retire_dirs if p.exists()]
+        legacy = [str(p) for p in plan.retire_files if core.win_fs_path(p).is_file()]
+        legacy += [str(p) for p in plan.retire_dirs if core.win_fs_path(p).exists()]
+        clean_root = core.strip_win_extended_drive(getattr(targets, client))
         aligned = not (drift or missing or legacy)
         if not aligned:
             all_aligned = False
         report[client] = {
-            "installed_root": str(getattr(targets, client)),
+            "installed_root": str(clean_root),
             "aligned": aligned,
             "drift_files": drift,
             "missing_files": missing,

@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""L2 跨端协作（四端命令构造、纯只读 CC Switch、零上下文选型卡、全生命周期子进程管控）测试。"""
+"""L2 跨端协作（五端命令构造、纯只读 CC Switch 与 OpenCode、零上下文选型卡、全生命周期子进程管控）测试。"""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from runtime.l0_core import core
 from runtime.l2_interop import catalog, peer_agent, select_card
 
 
@@ -29,16 +30,26 @@ class TestL2Interop(unittest.TestCase):
         c_agy = peer_agent.build_command("agy", model="gemini-4-neon", effort="high", readonly=True, skills=False, binary="/bin/agy")
         self.assertIn("--disable-slash-commands", c_agy)
         self.assertIn("--sandbox", c_agy)
+        c_agy_off = peer_agent.build_command("agy", model="gemini-4-neon", effort="off", readonly=True, skills=True, binary="/bin/agy")
+        self.assertEqual(c_agy_off[c_agy_off.index("--effort") + 1], "none")
 
         c_codex = peer_agent.build_command("codex", model="gpt-6.3-astra", effort="high", readonly=True, skills=False, cwd="/tmp/w", binary="/bin/codex")
         self.assertIn("exec", c_codex)
+        self.assertIn("-a", c_codex)
+        self.assertEqual(c_codex[c_codex.index("-a") + 1], "never")
+        self.assertLess(c_codex.index("-a"), c_codex.index("exec"))
+        self.assertNotIn('approval_policy="never"', c_codex)
+        self.assertIn('model_reasoning_effort="high"', c_codex)
         self.assertIn("skip_host_skill_discovery", c_codex)
         self.assertIn("read-only", c_codex)
 
-        c_claude = peer_agent.build_command("claude", model="k3.1-pro[1m]", readonly=False, skills=True, binary="/bin/claude")
+        c_claude = peer_agent.build_command("claude", model="deepseek-flash[1m]", readonly=False, skills=True, binary="/bin/claude")
         self.assertIn("stream-json", c_claude)
         self.assertIn("acceptEdits", c_claude)
-        self.assertNotIn("--bare", c_claude)
+        self.assertIn("--permission-prompts", c_claude)
+        self.assertEqual(c_claude[c_claude.index("--permission-prompts") + 1], "none")
+        for forbidden in ("--bare", "--restricted", "--safe-mode"):
+            self.assertNotIn(forbidden, c_claude)
 
         c_dsh = peer_agent.build_command(
             "dsh",
@@ -53,9 +64,18 @@ class TestL2Interop(unittest.TestCase):
         self.assertEqual(c_dsh[c_dsh.index("--patch") + 1], "/tmp/demo.patch.json")
         self.assertIn("read-only", c_dsh)
 
-        # DSH 不支持无技能 clean 组合，无头与前台模式均必须显式报错拒绝
-        with self.assertRaises(ValueError):
-            peer_agent.build_command("dsh", model="deepseek-flash", readonly=True, skills=False, headed=False, binary="/bin/dsh")
+        # DSH 后台模式经临时 --patch 支持 clean（禁用技能插件），仅前台交互 web 模式拒绝 skills=False
+        c_dsh_clean = peer_agent.build_command(
+            "dsh",
+            model="deepseek-flash",
+            readonly=True,
+            skills=False,
+            headed=False,
+            dsh_patch_path="/tmp/clean.patch.json",
+            binary="/bin/dsh",
+        )
+        self.assertIn("--patch", c_dsh_clean)
+        self.assertEqual(c_dsh_clean[c_dsh_clean.index("--patch") + 1], "/tmp/clean.patch.json")
         with self.assertRaises(ValueError):
             peer_agent.build_command("dsh", model="deepseek-flash", readonly=True, skills=False, headed=True, binary="/bin/dsh")
 
@@ -139,7 +159,15 @@ class TestL2Interop(unittest.TestCase):
             ids = {item["id"] for item in recorded["overlay"]}
             self.assertEqual(
                 ids,
-                {"credentials", "authorization", "deepseek-account", "agent-default-model", "session-persistence-jsonl", "spill-local"},
+                {
+                    "credentials",
+                    "authorization",
+                    "deepseek-account",
+                    "agent-default-model",
+                    "session-persistence-jsonl",
+                    "spill-local",
+                    "storage-json",
+                },
             )
             adm = next(item for item in recorded["overlay"] if item["id"] == "agent-default-model")
             self.assertEqual(adm["config"]["provider"], "deepseek-account")
@@ -489,7 +517,7 @@ class TestL2Interop(unittest.TestCase):
         self.assertLess(catalog._version_rank("0.3.0-beta.1"), catalog._version_rank("0.3.0-rc.1"))
         self.assertLess(catalog._version_rank("0.3.0-rc.1"), catalog._version_rank("0.3.0"))
 
-        # 3. 选型卡包含 persistent 推理挡位以对齐 fleet_profile.json
+        # 3. 选型卡包含 persistent 推理挡位，与 fleet_profile.json 保持一致
         sample_html = select_card._render_html({
             "timestamp": "2026-12-16T00:00:00Z",
             "clients": {
@@ -665,15 +693,29 @@ class TestL2Interop(unittest.TestCase):
             cleaned_ids = cleaned_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(cleaned_ids, [cid_ok, cid_to])
 
-            # 4. 若本机装有真实 dsh，以只读 --dump-config 实测覆盖层与 DSH Cordis schema 100% 兼容（零 API 调用）
+            # 4. 若本机装有真实 dsh 且在当前测试环境下可正常启动，以只读 --dump-config 实测覆盖层与 DSH Cordis schema 100% 兼容（零 API 调用）
             real_dsh = catalog.resolve_client_binary("dsh")
+            dsh_runnable = False
             if real_dsh["installed"] and real_dsh["path"]:
+                try:
+                    ver_chk = subprocess.run(
+                        [real_dsh["path"], "--version"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    dsh_runnable = ver_chk.returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    dsh_runnable = False
+            if dsh_runnable and real_dsh["path"]:
                 ephem_dir = root / "dsh_real_check"
                 ov = peer_agent.build_dsh_patch_overlay(
                     model="deepseek-flash",
                     effort="low",
                     dsh_auth="native",
                     ephemeral_root=ephem_dir,
+                    skills=False,
                 )
                 pfile = root / "real_overlay.json"
                 pfile.write_text(json.dumps(ov, ensure_ascii=False), encoding="utf-8")
@@ -687,6 +729,8 @@ class TestL2Interop(unittest.TestCase):
                 )
                 self.assertEqual(chk.returncode, 0, chk.stderr)
                 self.assertIn("session-persistence-jsonl", chk.stdout)
+                self.assertIn("storage-json", chk.stdout)
+                self.assertIn("deepseek-official", chk.stdout)
                 self.assertIn(str(ephem_dir / "sessions"), chk.stdout)
 
     def test_v631_compatible_agents_writing_role_and_ccswitch_effective_model(self) -> None:
@@ -726,6 +770,1976 @@ class TestL2Interop(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 catalog.resolve_model_and_effort("dsh", "auto", "persistent")
+
+    def test_dsh_clean_overlay_native_provider_web_fallback_and_auth_stop_errors(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-dsh-clean-") as tmp:
+            root = Path(tmp).resolve()
+            ov = peer_agent.build_dsh_patch_overlay(
+                model="deepseek-flash",
+                effort="low",
+                dsh_auth="native",
+                ephemeral_root=root / "ephem",
+                skills=False,
+            )
+            by_id = {item["id"]: item for item in ov}
+            self.assertEqual(by_id["agent-default-model"]["config"]["provider"], "deepseek-official")
+            self.assertEqual(by_id["storage-json"]["config"]["root"], str((root / "ephem") / "storages"))
+            for plugin_id in ("skill", "skill-filesystem", "tool-skill", "upstream-skills"):
+                self.assertIn(plugin_id, by_id)
+                self.assertTrue(by_id[plugin_id]["disabled"])
+
+            # web profile fallback
+            dsh_home = root / ".dsh"
+            web_dir = dsh_home / "profiles" / "web"
+            web_dir.mkdir(parents=True)
+            (web_dir / "cordis.patch.yml").write_text(
+                "- id: agent-default-model\n  config:\n    provider: deepseek-account\n    model: deepseek-flash\n",
+                encoding="utf-8",
+            )
+            prof = catalog.probe_dsh_profile_readonly(dsh_home)
+            self.assertEqual(prof["source"], "web_profile")
+            self.assertEqual(prof["provider"], "deepseek-account")
+
+        # 实机 DSH 认证停机错误匹配
+        self.assertEqual(
+            peer_agent._detect_stop_error("Error: ACCOUNT_SIGN_IN_REQUIRED", from_stderr=True),
+            "missing_credential",
+        )
+        self.assertEqual(
+            peer_agent._detect_stop_error('{"type":"error","message":"Authentication Fails (governor)"}'),
+            "missing_credential",
+        )
+
+    def test_agy_flat_terminal_envelope_and_hex_semver(self) -> None:
+        cid = "c3b66b04-872b-4fbe-a3a4-058a026ef20a"
+        flat_ok = json.dumps({"conversation_id": cid, "status": "SUCCESS", "response": "FLAT_OK", "model": "gemini-4-neon"})
+        self.assertEqual(peer_agent._extract_agy_conversation_id(flat_ok), cid)
+        info_ok = peer_agent._extract_stream_info("agy", [flat_ok])
+        self.assertEqual(info_ok["final_text"], "FLAT_OK")
+        self.assertEqual(info_ok["confirmed_model"], "gemini-4-neon")
+        self.assertEqual(info_ok["error_code"], "")
+
+        # 正常终态正文引用停机错误关键词不得误报
+        flat_quote = json.dumps({"conversation_id": cid, "status": "SUCCESS", "response": "规则包含 quota_exhausted"})
+        self.assertEqual(peer_agent._detect_stop_error(flat_quote), "")
+
+        flat_err = json.dumps({"conversation_id": cid, "status": "ERROR", "error": "quota_exhausted"})
+        self.assertEqual(peer_agent._detect_stop_error(flat_err), "quota_exhausted")
+        self.assertEqual(peer_agent._extract_stream_info("agy", [flat_err])["error_code"], "quota_exhausted")
+
+        flat_cancel = json.dumps({"conversation_id": cid, "status": "CANCELED", "response": "aborted"})
+        self.assertEqual(peer_agent._extract_stream_info("agy", [flat_cancel])["error_code"], "peer_error")
+
+        # 十六进制提交哈希后缀不得被当作预发布版
+        self.assertEqual(catalog._version_rank("2.10.0-e712547946"), catalog._version_rank("2.10.0"))
+        self.assertLess(catalog._version_rank("0.179.0-alpha.5.1"), catalog._version_rank("0.179.0"))
+
+    def test_redact_ccswitch_label_and_extended_ccswitch_readonly(self) -> None:
+        self.assertEqual(catalog.redact_ccswitch_label("K3.1主+DS子代理"), "K3.1主+DS子代理")
+        self.assertEqual(catalog.redact_ccswitch_label("OpenAI · Alice Smith"), "OpenAI · <REDACTED>")
+        self.assertEqual(catalog.redact_ccswitch_label("alice@example.com"), "<EMAIL>")
+        self.assertIn("<PHONE>", catalog.redact_ccswitch_label("账号 13800138000"))
+        self.assertIn("<REDACTED_KEY>", catalog.redact_ccswitch_label("key sk-proj-abc1234567890"))
+        self.assertIn("<USER_HOME>", catalog.redact_ccswitch_label(r"C:\Users\demo\cfg"))
+        self.assertIn("<USER_HOME>", catalog.redact_ccswitch_label("/home/demo/cfg"))
+        self.assertEqual(catalog.redact_ccswitch_label("张三个人"), "<REDACTED>个人")
+        self.assertEqual(catalog.redact_ccswitch_label("PersonalProfile", "codex-acct-999"), "<REDACTED>")
+        self.assertEqual(catalog.redact_ccswitch_label("managed:secretuser"), "managed:<REDACTED>")
+
+        with tempfile.TemporaryDirectory(prefix="test-l2-cc-ext-") as tmp:
+            root = Path(tmp).resolve()
+            claude_home = root / ".claude"
+            claude_home.mkdir()
+            (claude_home / "settings.json").write_text(
+                json.dumps({
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                        "ANTHROPIC_MODEL": "deepseek-flash[1m]",
+                        "ANTHROPIC_DEFAULT_FABLE_MODEL": "deepseek-flash[1m]",
+                        "ANTHROPIC_DEFAULT_FABLE_MODEL_SUPPORTED_CAPABILITIES": "effort,max_effort",
+                    },
+                    "modelSettings": {
+                        "deepseek-flash[1m]": {"effortLevel": "max"},
+                        "deepseek-flash": {"effortLevel": "high"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            db = root / "cc-switch.db"
+            conn = sqlite3.connect(db)
+            conn.execute("PRAGMA user_version = 31")
+            conn.execute("CREATE TABLE providers (id TEXT, name TEXT, app_type TEXT, is_current INTEGER, settings_config TEXT, category TEXT)")
+            conn.execute(
+                "INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?)",
+                ("p-ds", "DeepSeek", "claude", 1, json.dumps({"env": {"ANTHROPIC_MODEL": "deepseek-flash[1m]", "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic"}}), "third_party"),
+            )
+            conn.execute(
+                "INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?)",
+                ("codex-acct-1", "Codex · Bob Lee", "codex", 1, json.dumps({"config": 'model = "gpt-6.3-astra"\n'}), "official"),
+            )
+            conn.execute(
+                "INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?)",
+                ("default", "Google Official", "agy", 1, json.dumps({"env": {}, "config": {"model": {"name": "Gemini 4 Carbon (High)"}}}), "official"),
+            )
+            conn.execute("CREATE TABLE mcp_servers (id TEXT, name TEXT, server_config TEXT, enabled_claude INTEGER, enabled_codex INTEGER)")
+            conn.execute(
+                "INSERT INTO mcp_servers VALUES (?, ?, ?, ?, ?)",
+                ("zotero", "zotero", json.dumps({"type": "stdio", "command": r"C:\Users\demo\bin\uvx.exe", "env": {"API_KEY": "sk-secret12345678"}}), 1, 1),
+            )
+            conn.execute("CREATE TABLE proxy_config (app_type TEXT, enabled INTEGER, proxy_enabled INTEGER, live_takeover_active INTEGER, auto_failover_enabled INTEGER)")
+            conn.execute("INSERT INTO proxy_config VALUES ('claude', 1, 1, 0, 0)")
+            conn.execute("INSERT INTO proxy_config VALUES ('agy', 0, 0, 0, 0)")
+            conn.commit()
+            conn.close()
+
+            info = catalog.read_ccswitch_readonly(claude_home=claude_home, db_path=db)
+            self.assertEqual(info["read_error"], "")
+            self.assertEqual(info["claude_settings_tuning"]["alias_models"]["fable"], "deepseek-flash[1m]")
+            self.assertEqual(info["claude_settings_tuning"]["alias_capabilities"]["fable"], "effort,max_effort")
+            self.assertEqual(info["claude_settings_tuning"]["model_settings_efforts"]["deepseek-flash"], "high")
+            self.assertEqual(info["active_codex_card"], "Codex · <REDACTED>")
+            self.assertEqual(info["active_agy_card"], "Google Official")
+            self.assertEqual(info["active_agy_card_model"], "Gemini 4 Carbon (High)")
+            self.assertFalse(info["agy_takeover_active"])
+            # proxy_takeover 严格只看 live_takeover_active != 0
+            self.assertEqual(info["proxy_takeover"], [])
+            self.assertTrue(info["proxy_configs"]["claude"]["proxy_enabled"])
+            self.assertFalse(info["proxy_configs"]["claude"]["live_takeover_active"])
+            self.assertEqual(len(info["mcp_servers"]), 1)
+            self.assertEqual(info["mcp_servers"][0]["command_name"], "uvx.exe")
+            self.assertEqual(info["mcp_servers"][0]["enabled_apps"], ["claude", "codex"])
+            self.assertNotIn("sk-secret", json.dumps(info, ensure_ascii=False))
+            self.assertNotIn("Bob Lee", json.dumps(info, ensure_ascii=False))
+
+            # 损坏 DB 触发重试并报告 read_error + ccswitch_db_read_failed 告警
+            bad_db = root / "corrupt.db"
+            bad_db.write_bytes(b"not-a-valid-sqlite-database-file")
+            bad_info = catalog.read_ccswitch_readonly(claude_home=claude_home, db_path=bad_db)
+            self.assertTrue(bad_info["db_present"])
+            self.assertTrue(bad_info["read_error"])
+            self.assertIn("ccswitch_db_read_failed", {w["code"] for w in bad_info["warnings"]})
+
+            # read_codex_config_readonly 提取 features 布尔表
+            codex_home = root / ".codex"
+            codex_home.mkdir()
+            (codex_home / "config.toml").write_text(
+                'model = "gpt-6.3-astra"\n[features]\nhooks = true\nskip_host_skill_discovery = false\n',
+                encoding="utf-8",
+            )
+            ccfg = catalog.read_codex_config_readonly(codex_home)
+            self.assertEqual(ccfg["features"], {"hooks": True, "skip_host_skill_discovery": False})
+
+    def test_codex_and_agy_auth_dual_state_tree_lock_and_claude_family_lock(self) -> None:
+        profile_path = REPO_ROOT / "template" / "skills" / "cae-interop" / "fleet_profile.json"
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(prefix="test-l2-dual-") as tmp:
+            root = Path(tmp).resolve()
+            codex_home = root / ".codex"
+            codex_home.mkdir()
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("CODEX_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI")
+            }
+            base_env["CODEX_HOME"] = str(codex_home)
+            base_env["XDG_CONFIG_HOME"] = str(root / ".config")
+
+            # 1. Codex 认证就绪：仅 OPENAI_API_KEY 不可就绪并给明确提示；CODEX_API_KEY 或 auth.json 就绪
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                self.assertFalse(catalog.probe_auth_readiness("codex")["ready"])
+            with mock.patch.dict(os.environ, {**base_env, "OPENAI_API_KEY": "sk-only-openai"}, clear=True):
+                r_oai = catalog.probe_auth_readiness("codex")
+                self.assertFalse(r_oai["ready"])
+                self.assertIn("CODEX_API_KEY", r_oai["hint"])
+            with mock.patch.dict(os.environ, {**base_env, "CODEX_API_KEY": "sk-codex"}, clear=True):
+                self.assertTrue(catalog.probe_auth_readiness("codex")["ready"])
+
+            # 2. AGY 空目录不得假阳性 ready=True
+            (root / ".gemini" / "antigravity").mkdir(parents=True)
+            (root / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            empty_cc = {"agy_takeover_active": False}
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                st_empty = catalog.probe_agy_auth_dual_state_readonly(home=root, cc_snapshot=empty_cc)
+                self.assertFalse(st_empty["ready"])
+                self.assertEqual(st_empty["auth_mode"], "none")
+
+                # Windows cmdkey 原始字节（含非 UTF-8 GBK 中文头字节）双态识别（跨平台安全，不覆盖全局 os.name）
+                gbk_cmdkey = "目标: LegacyGeneric:target=gemini:antigravity-unified\r\n目标: LegacyGeneric:target=antigravity.byok:gemini_api_key\r\n".encode("gbk")
+                parsed_targets = catalog._parse_windows_cmdkey_bytes(gbk_cmdkey)
+                self.assertEqual(parsed_targets, (True, True))
+                if os.name == "nt":
+                    fake_proc = subprocess.CompletedProcess(["cmdkey", "/list"], 0, stdout=gbk_cmdkey, stderr=b"")
+                    with mock.patch.object(catalog.subprocess, "run", return_value=fake_proc):
+                        st_win = catalog.probe_agy_auth_dual_state_readonly(home=root, cc_snapshot=empty_cc, check_win_cred=True)
+                else:
+                    with mock.patch.object(catalog, "_probe_windows_cmdkey_targets", return_value=parsed_targets):
+                        st_win = catalog.probe_agy_auth_dual_state_readonly(home=root, cc_snapshot=empty_cc, check_win_cred=True)
+                self.assertTrue(st_win["ready"])
+                self.assertTrue(st_win["account_oauth_present"])
+                self.assertTrue(st_win["api_override_active"])
+                self.assertIn("desktop_app_byok", st_win["api_override_sources"])
+                self.assertEqual(st_win["auth_mode"], "temporary_api_override")
+
+                # Linux/WSL byok-secrets.json 体积判定（<=2 字节不视为 BYOK，>2 字节触发）
+                byok_path = root / ".config" / "antigravity" / "byok-secrets.json"
+                byok_path.parent.mkdir(parents=True, exist_ok=True)
+                byok_path.write_text("{}", encoding="utf-8")
+                self.assertFalse(catalog.probe_agy_auth_dual_state_readonly(home=root, cc_snapshot=empty_cc)["api_override_active"])
+                byok_path.write_text('{"gemini":"x"}', encoding="utf-8")
+                st_lin = catalog.probe_agy_auth_dual_state_readonly(home=root, cc_snapshot=empty_cc)
+                self.assertTrue(st_lin["api_override_active"])
+                self.assertIn("desktop_app_byok", st_lin["api_override_sources"])
+
+                # 3. AGY 目录树锁定：api_override_active=True 冻结 local_catalog；常规 OAuth 态清洗后缀与禁用项并锁定 Neon->Carbon->Hydrogen
+                (root / ".gemini" / "antigravity" / "model_catalog.json").write_text(
+                    json.dumps({
+                        "models": [
+                            {"slug": "gemini-9-api-only"},
+                            {"slug": "gemini-helium-high"},
+                            {"slug": "claude-opus-5-5-high"},
+                            {"slug": "gemini-pro-orchestrator"},
+                            {"slug": "gemini-api://gemini-2.5-pro"},
+                            {"slug": "gemini-4-hydrogen-high"},
+                            {"slug": "gemini-4-neon-xhigh"},
+                        ]
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(catalog.Path, "home", return_value=root):
+                    frozen_models, _ = catalog._load_models_for_client("agy", profile, agy_auth={"api_override_active": True})
+                    self.assertEqual([m["slug"] for m in frozen_models], ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"])
+
+                    oauth_models, _ = catalog._load_models_for_client("agy", profile, agy_auth={"api_override_active": False})
+                    self.assertEqual([m["slug"] for m in oauth_models[:3]], ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"])
+                    slugs_set = {m["slug"] for m in oauth_models}
+                    for excluded in ("gemini-helium", "gemini-helium-high", "claude-opus-5-5", "claude-opus-5-5-high", "gemini-pro-orchestrator", "gemini-4-neon-xhigh"):
+                        self.assertNotIn(excluded, slugs_set)
+                    # local_catalog 不得抹空 profile supported_efforts
+                    neon_row = next(m for m in oauth_models if m["slug"] == "gemini-4-neon")
+                    self.assertIn("high", neon_row["efforts"])
+                    self.assertIn("xhigh", neon_row["efforts"])
+
+                    # 默认解析偏好 main_tier="high"；停用模型 gemini-helium 原样传递并校验挡位
+                    with mock.patch.object(catalog, "probe_agy_auth_dual_state_readonly", return_value={"api_override_active": True}):
+                        m_def, e_def, _ = catalog.resolve_model_and_effort("agy", "", "", profile_path=profile_path)
+                        self.assertEqual((m_def, e_def), ("gemini-4-neon", "high"))
+                        m_he, e_he, src_he = catalog.resolve_model_and_effort("agy", "gemini-helium", "high", profile_path=profile_path)
+                        self.assertEqual((m_he, e_he, src_he), ("gemini-helium", "high", "explicit_passthrough"))
+                        with self.assertRaises(ValueError):
+                            catalog.resolve_model_and_effort("agy", "gemini-helium", "persistent", profile_path=profile_path)
+
+            # 4. Claude DeepSeek 家族锁定：排除未激活 Kimi 卡片、拦截已知跨供应商模型，保留 model="test" 原样传递
+            ds_cc = {
+                "settings_model": "deepseek-flash[1m]",
+                "active_card": "DeepSeek",
+                "active_model": "deepseek-flash[1m]",
+                "effective_model": "deepseek-flash[1m]",
+                "proxy_takeover": [],
+                "agy_takeover_active": False,
+                "claude_settings_tuning": {
+                    "base_url": "https://api.deepseek.com/anthropic",
+                    "model": "deepseek-flash[1m]",
+                    "subagent_model": "deepseek-flash",
+                    "alias_models": {"opus": "deepseek-flash[1m]", "sonnet": "deepseek-flash[1m]", "haiku": "deepseek-flash"},
+                },
+                "active_card_tuning": {"base_url": "https://api.deepseek.com/anthropic", "model": "deepseek-flash[1m]"},
+                "cards": [
+                    {"name": "DeepSeek", "model": "deepseek-flash[1m]", "active": True},
+                    {"name": "Kimi", "model": "k3.1-pro[1m]", "active": False},
+                ],
+            }
+            with mock.patch.object(catalog, "read_ccswitch_readonly", return_value=ds_cc):
+                cl_models, _ = catalog._load_models_for_client("claude", profile, cc_snapshot=ds_cc)
+                cl_slugs = {m["slug"] for m in cl_models}
+                self.assertIn("deepseek-flash[1m]", cl_slugs)
+                self.assertNotIn("k3.1-pro[1m]", cl_slugs)
+                for blocked in ("kimi", "k3.1-pro[1m]", "claude-sonnet-4-6", "gpt-6.3-astra", "gemini-4-neon"):
+                    with self.assertRaises(ValueError, msg=blocked):
+                        catalog.resolve_model_and_effort("claude", blocked, "", profile_path=profile_path)
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("claude", "test", "", profile_path=profile_path),
+                    ("test", "", "explicit_passthrough"),
+                )
+
+            # 5. discover_fleet 单次读取 CC Switch 并暴露 agy/dsh 认证字段；select_card 剥离 cc_switch 与 auth_hint 卡片名并开放 DSH clean 与 none 挡位
+            ds_cc_with_leak = {
+                **ds_cc,
+                "active_card": "SECRET_CARD_LEAK_MARKER · alice@example.com sk-proj-abc1234567890",
+            }
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch.object(catalog, "read_ccswitch_readonly", return_value=ds_cc_with_leak) as m_cc,
+                mock.patch.object(catalog, "resolve_client_binary", return_value={"installed": False, "path": None, "version": "", "installations": []}),
+                mock.patch.object(catalog, "_probe_windows_cmdkey_targets", return_value=(False, False)),
+                mock.patch.object(catalog.Path, "home", return_value=root),
+            ):
+                fleet = catalog.discover_fleet(profile_path=profile_path)
+            self.assertEqual(m_cc.call_count, 1)
+            self.assertIn("auth_mode", fleet["clients"]["agy"])
+            self.assertIn("api_override_active", fleet["clients"]["agy"])
+            self.assertIn("api_override_sources", fleet["clients"]["agy"])
+            self.assertIn("auth_mode", fleet["clients"]["dsh"])
+            self.assertIn("auth_source", fleet["clients"]["dsh"])
+            self.assertIn("auth_provider", fleet["clients"]["dsh"])
+            self.assertNotIn("alice@example.com", fleet["clients"]["claude"]["auth_hint"])
+            self.assertNotIn("sk-proj-abc1234567890", fleet["clients"]["claude"]["auth_hint"])
+
+            fleet["clients"]["claude"]["cc_switch"] = {"active_card": "SECRET_CARD_LEAK_MARKER", "cards": [{"name": "alice@example.com"}]}
+            fleet["clients"]["claude"]["auth_hint"] = "CC Switch: SECRET_CARD_LEAK_MARKER alice@example.com sk-proj-abc1234567890"
+            fleet["clients"]["agy"]["cli_path"] = r"C:\Users\demo\.gemini\bin\agy.exe"
+            html_out = select_card._render_html(fleet)
+            self.assertNotIn("SECRET_CARD_LEAK_MARKER", html_out)
+            self.assertNotIn("alice@example.com", html_out)
+            self.assertNotIn("sk-proj-abc1234567890", html_out)
+            self.assertNotIn(r"\.gemini\bin\agy.exe", html_out)
+            self.assertIn('<option value="none">none</option>', html_out)
+            self.assertNotIn('option value="clean" disabled', html_out)
+
+            # 6. Windows GUI wrapper 排除 antigravity.cmd 与 antigravity-ide*（跨平台安全，不覆盖全局 os.name）
+            local_app = root / "AppData" / "Local"
+            gui_dir = local_app / "Programs" / "Antigravity" / "bin"
+            ide_dir = local_app / "Programs" / "Antigravity IDE" / "bin"
+            gui_dir.mkdir(parents=True, exist_ok=True)
+            ide_dir.mkdir(parents=True, exist_ok=True)
+            (gui_dir / "antigravity.cmd").write_bytes(b"gui")
+            (ide_dir / "antigravity-ide.cmd").write_bytes(b"gui")
+            real_agy = root / ".gemini" / "bin" / ("agy.exe" if os.name == "nt" else "agy")
+            real_agy.parent.mkdir(parents=True, exist_ok=True)
+            real_agy.write_bytes(b"cli")
+            self.assertTrue(catalog._is_gui_wrapper_path(gui_dir / "antigravity.cmd", is_windows=True))
+            self.assertTrue(catalog._is_gui_wrapper_path(ide_dir / "antigravity-ide.cmd", is_windows=True))
+            self.assertTrue(catalog._is_gui_wrapper_path(ide_dir / "antigravity-ide.exe", is_windows=True))
+            self.assertFalse(catalog._is_gui_wrapper_path(real_agy, is_windows=True))
+            if os.name == "nt":
+                with (
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local_app), "APPDATA": str(root / "AppData" / "Roaming")}, clear=False),
+                    mock.patch.object(catalog.Path, "home", return_value=root),
+                    mock.patch.object(catalog.shutil, "which", return_value=str(ide_dir / "antigravity-ide.cmd")),
+                ):
+                    cands = catalog._candidate_binaries("agy")
+                self.assertIn(str(real_agy), cands)
+                self.assertFalse(any(Path(c).name.lower() in ("antigravity.cmd", "antigravity-ide.cmd") for c in cands))
+                self.assertFalse(any("antigravity ide" in c.lower() for c in cands))
+            else:
+                npm_codex = root / ".npm-global" / "bin" / "codex"
+                npm_codex.parent.mkdir(parents=True, exist_ok=True)
+                npm_codex.write_bytes(b"cli")
+                with (
+                    mock.patch.object(catalog.Path, "home", return_value=root),
+                    mock.patch.object(catalog.shutil, "which", return_value=None),
+                ):
+                    cands_agy = catalog._candidate_binaries("agy")
+                    cands_codex = catalog._candidate_binaries("codex")
+                self.assertIn(str(real_agy), cands_agy)
+                self.assertIn(str(npm_codex), cands_codex)
+
+    def test_p0_1_model_effort_validation_codex_separator_and_cmd_shim_hardening(self) -> None:
+        # 1. 模型标识允许 [1m] 方括号后缀，拒绝前导连字符与 shell/控制元字符
+        for ok_model in ("deepseek-flash[1m]", "deepseek-v4-pro[1m]", "k3.1-pro[1m]", "gpt-6.3-astra", "gemini-4-neon"):
+            self.assertEqual(catalog.validate_model_name(ok_model), ok_model)
+        for bad_model in (
+            "--dangerously-skip-permissions",
+            "-m",
+            'm"&echo SPLIT>x&rem ',
+            "model\ninjected",
+            "model;id",
+        ):
+            with self.assertRaises(ValueError, msg=bad_model):
+                peer_agent.build_command("claude", "hi", model=bad_model, binary="/bin/claude")
+            with self.assertRaises(ValueError, msg=bad_model):
+                catalog.resolve_model_and_effort("claude", bad_model, "")
+
+        # 2. 推理挡位拒绝 TOML/控制字符注入，同时放行合法挡位含 persistent 与 agy off->none
+        for bad_effort in ('high"\nmodel="x', "--flag", "high&calc", "unknown_tier"):
+            with self.assertRaises(ValueError, msg=bad_effort):
+                peer_agent.build_command("codex", "hi", effort=bad_effort, binary="/bin/codex")
+        c_codex_pers = peer_agent.build_command("codex", model="gpt-6.3-astra", effort="persistent", binary="/bin/codex")
+        self.assertIn('model_reasoning_effort="persistent"', c_codex_pers)
+
+        # 3. Codex 前台交互模式在提示词前插入 "--" 阻断选项注入
+        c_headed = peer_agent.build_command(
+            "codex",
+            "--dangerously-bypass-approvals-and-sandbox",
+            headed=True,
+            binary="/bin/codex",
+        )
+        self.assertEqual(c_headed[-2:], ["--", "--dangerously-bypass-approvals-and-sandbox"])
+
+        # 4. Windows .cmd 包装器：拦截 cmd.exe 元字符；标准 npm .cmd shim 直接解析为 [node_exe, entry_js]
+        with tempfile.TemporaryDirectory(prefix="test-l2-cmd-") as tmp:
+            root = Path(tmp).resolve()
+            plain_cmd = root / "mock_peer.cmd"
+            plain_cmd.write_text("@echo off\r\necho ARGS=%*\r\n", encoding="utf-8")
+
+            # 非 npm .cmd 拒绝含 cmd.exe 元字符的 headed prompt、cwd 与 dsh_patch_path
+            with self.assertRaises(ValueError):
+                peer_agent.build_command("codex", 'hello"&echo SPLIT>m&rem ', headed=True, binary=str(plain_cmd))
+            with self.assertRaises(ValueError):
+                peer_agent.build_command("agy", "hi&calc", headed=True, binary=str(plain_cmd))
+            with self.assertRaises(ValueError):
+                peer_agent.build_command("codex", "hi", cwd=str(root / "bad&dir"), binary=str(plain_cmd))
+            with self.assertRaises(ValueError):
+                peer_agent.build_command("dsh", "", dsh_patch_path=str(root / "bad&patch.json"), binary=str(plain_cmd))
+            # 合法 codex effort="high" 与 dry-run 占位符在 .cmd 下继续放行
+            c_safe_cmd = peer_agent.build_command("codex", model="gpt-6.3-astra", effort="high", cwd=str(root), binary=str(plain_cmd))
+            self.assertIn('model_reasoning_effort="high"', c_safe_cmd)
+            c_dsh_dry = peer_agent.build_command("dsh", model="deepseek-flash", effort="high", cwd=str(root), binary=str(plain_cmd))
+            self.assertIn("<temp_dsh_overlay.json>", c_dsh_dry)
+
+            # 标准 npm .cmd shim 直接解析为 [node_exe, entry_js] 绕过 cmd.exe
+            npm_dir = root / "npm"
+            entry_js = npm_dir / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+            entry_js.parent.mkdir(parents=True, exist_ok=True)
+            entry_js.write_text("console.log('ok');\n", encoding="utf-8")
+            fake_node = npm_dir / "node.exe"
+            fake_node.write_bytes(b"node")
+            npm_shim = npm_dir / "codex.cmd"
+            npm_shim.write_text(
+                "\r\n".join([
+                    "@ECHO off",
+                    "GOTO start",
+                    ":find_dp0",
+                    "SET dp0=%~dp0",
+                    "EXIT /b",
+                    ":start",
+                    "SETLOCAL",
+                    "CALL :find_dp0",
+                    'IF EXIST "%dp0%\\node.exe" (',
+                    '  SET "_prog=%dp0%\\node.exe"',
+                    ") ELSE (",
+                    '  SET "_prog=node"',
+                    "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+                    ")",
+                    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*',
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            c_npm = peer_agent.build_command("codex", "hello&world", headed=True, cwd=str(root), binary=str(npm_shim))
+            self.assertEqual(c_npm[0], str(fake_node))
+            self.assertEqual(c_npm[1], str(entry_js.resolve()))
+            self.assertEqual(c_npm[-2:], ["--", "hello&world"])
+
+            # Electron dsh.cmd（含 ELECTRON_RUN_AS_NODE）不得被误解析为纯 Node shim
+            electron_cmd = npm_dir / "dsh.cmd"
+            electron_cmd.write_text(
+                '@echo off\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"%~dp0\\node.exe" "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+                encoding="utf-8",
+            )
+            self.assertIsNone(peer_agent._resolve_npm_cmd_shim(str(electron_cmd)))
+
+    def test_p0_2_sqlite_column_injection_blocked_and_url_redacted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-sqli-") as tmp:
+            root = Path(tmp).resolve()
+            claude_home = root / ".claude"
+            claude_home.mkdir()
+            (claude_home / "settings.json").write_text(
+                json.dumps({
+                    "env": {
+                        "ANTHROPIC_BASE_URL": "https://user:topsecret@proxy.example.invalid:8443/v1?api_key=sk-fake987654321#frag",
+                        "ANTHROPIC_MODEL": "deepseek-flash[1m]",
+                    }
+                }),
+                encoding="utf-8",
+            )
+            db = root / "cc-switch.db"
+            conn = sqlite3.connect(db)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA user_version = 31")
+            conn.execute("CREATE TABLE providers (id TEXT, name TEXT, app_type TEXT, is_current INTEGER, settings_config TEXT, category TEXT)")
+            conn.execute(
+                "INSERT INTO providers VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "p1",
+                    "DeepSeek Official",
+                    "claude",
+                    1,
+                    json.dumps({
+                        "env": {
+                            "ANTHROPIC_AUTH_TOKEN": "CUSTOM_SECRET_VAL_XYZ987654",
+                            "ANTHROPIC_BASE_URL": "https://alice:pw123@relay.example.invalid/sk-proj-abc1234567890/anthropic?token=secret",
+                            "ANTHROPIC_MODEL": "deepseek-flash[1m]",
+                        }
+                    }),
+                    "third_party",
+                ),
+            )
+            # 在 skills 与 mcp_servers 中注入恶意 enabled_* 列名企图 UNION SELECT providers.settings_config
+            conn.execute(
+                'CREATE TABLE skills (name TEXT, directory TEXT, enabled_claude INTEGER, '
+                '"enabled_1 FROM skills UNION SELECT name,settings_config,1,1 FROM providers --" INTEGER)'
+            )
+            conn.execute("INSERT INTO skills VALUES ('safe-skill', 'safe-dir', 1, 1)")
+            conn.execute(
+                'CREATE TABLE mcp_servers (id TEXT, name TEXT, server_config TEXT, enabled_claude INTEGER, '
+                '"enabled_1 FROM mcp_servers UNION SELECT id,settings_config,\'{}\',1,1 FROM providers --" INTEGER)'
+            )
+            conn.execute("INSERT INTO mcp_servers VALUES ('m1', 'zotero', '{\"type\":\"stdio\",\"command\":\"uvx\"}', 1, 1)")
+            conn.commit()
+            conn.close()
+
+            info = catalog.read_ccswitch_readonly(claude_home=claude_home, db_path=db)
+            dumped = json.dumps(info, ensure_ascii=False)
+            self.assertEqual(info["read_error"], "")
+            self.assertNotIn("CUSTOM_SECRET_VAL_XYZ987654", dumped)
+            self.assertNotIn("topsecret", dumped)
+            self.assertNotIn("pw123", dumped)
+            self.assertNotIn("sk-fake987654321", dumped)
+            self.assertNotIn("sk-proj-abc1234567890", dumped)
+            self.assertEqual(info["claude_settings_tuning"]["base_url"], "https://proxy.example.invalid:8443/v1")
+            self.assertEqual(info["active_card_tuning"]["base_url"], "https://relay.example.invalid/<REDACTED_KEY>/anthropic")
+            self.assertEqual(info["active_cards_by_app"]["claude"]["base_url"], "https://relay.example.invalid/<REDACTED_KEY>/anthropic")
+            self.assertEqual(len(info["enabled_skills"]), 1)
+            self.assertEqual(info["enabled_skills"][0]["enabled_apps"], ["claude"])
+            self.assertEqual(len(info["mcp_servers"]), 1)
+            self.assertEqual(info["mcp_servers"][0]["enabled_apps"], ["claude"])
+
+            # 复用 L0 core.readonly_sqlite_snapshot 与 core.quote_sqlite_ident，删除 catalog 本地重复实现
+            self.assertFalse(hasattr(catalog, "_copy_bounded_safe_file"))
+            self.assertFalse(hasattr(catalog, "_qident"))
+            self.assertFalse(hasattr(catalog, "_SEMVER_RANK_RE"))
+
+            # 超出大小上限的只读副本复制必须拒绝，且默认上限提升至 512 MiB 以容纳含代理日志的真实 cc-switch.db
+            self.assertEqual(catalog._MAX_CCSWITCH_DB_BYTES, 512 * 1024 * 1024)
+            with self.assertRaises(ValueError):
+                with core.readonly_sqlite_snapshot(db, max_bytes=32):
+                    pass
+
+            # read_error 仅脱敏密钥与邮箱，绝不将中文排障正文与本机诊断路径损毁为 <REDACTED>副<REDACTED>
+            fake_sk = "sk-proj-" + ("X" * 24)
+            diag_err = (
+                r"文件超出只读副本上限 (67108864 字节): C:\Users\demo\cc-switch.db "
+                f"owner=alice@example.com key={fake_sk}"
+            )
+            with mock.patch.object(core, "readonly_sqlite_snapshot", side_effect=ValueError(diag_err)):
+                err_info = catalog.read_ccswitch_readonly(claude_home=claude_home, db_path=db)
+            self.assertIn("文件超出只读副本上限 (67108864 字节)", err_info["read_error"])
+            self.assertIn(r"C:\Users\demo\cc-switch.db", err_info["read_error"])
+            self.assertNotIn("<REDACTED>副<REDACTED>", err_info["read_error"])
+            self.assertNotIn("alice@example.com", err_info["read_error"])
+            self.assertNotIn(fake_sk, err_info["read_error"])
+            self.assertIn("<EMAIL>", err_info["read_error"])
+            self.assertIn("<REDACTED_KEY>", err_info["read_error"])
+
+    def test_p1_wsl_wrapper_redaction_agy_off_and_card_limits(self) -> None:
+        # 1. 非 Windows GUI 包装器与 WSL /mnt/[a-z]/ 路径过滤
+        with tempfile.TemporaryDirectory(prefix="test-l2-p1-") as tmp:
+            root = Path(tmp).resolve()
+            app_root = root / "opt" / "Antigravity"
+            (app_root / "bin").mkdir(parents=True)
+            (app_root / "resources").mkdir(parents=True)
+            (app_root / "resources" / "app.asar").write_bytes(b"asar")
+            bin_agy_gui = app_root / "bin" / "antigravity"
+            bin_agy_gui.write_bytes(b"#!/bin/sh\necho gui\n")
+            self.assertTrue(catalog._is_gui_wrapper_path(bin_agy_gui, is_windows=False))
+
+            wsl_sh = root / "win_agy" / "agy"
+            wsl_sh.parent.mkdir(parents=True)
+            wsl_sh.write_bytes(b"#!/bin/sh\nexec ../Antigravity.exe \"$@\"\n")
+            self.assertTrue(catalog._is_gui_wrapper_path(wsl_sh, is_windows=False))
+            self.assertTrue(catalog._is_gui_wrapper_path(root / "codex.cmd", is_windows=False))
+            self.assertTrue(catalog._is_gui_wrapper_path(root / "codex.exe", is_windows=False))
+            self.assertTrue(catalog._is_gui_wrapper_path(Path("/mnt/c/Users/demo/AppData/Roaming/npm/codex"), is_windows=False))
+            self.assertTrue(catalog._is_gui_wrapper_path(Path("/mnt/c/Users/demo/AppData/Local/Programs/Antigravity/bin/antigravity"), is_windows=False))
+
+            native_agy = root / ".gemini" / "bin" / "agy"
+            native_agy.parent.mkdir(parents=True)
+            native_agy.write_bytes(b"\x7fELFnative")
+            self.assertFalse(catalog._is_gui_wrapper_path(native_agy, is_windows=False))
+
+            # 2. redact_ccswitch_label 四项确定性补充，且不误伤合法 ASCII 标签
+            self.assertEqual(catalog.redact_ccswitch_label("DeepSeek Official"), "DeepSeek Official")
+            self.assertEqual(catalog.redact_ccswitch_label("Primary Router"), "Primary Router")
+            self.assertEqual(catalog.redact_ccswitch_label("OpenAI · Alice Marie Smith"), "OpenAI · <REDACTED>")
+            self.assertEqual(catalog.redact_ccswitch_label("Codex · Alice Smith (Plus)", "codex-acct-1"), "Codex · <REDACTED>")
+            self.assertEqual(catalog.redact_ccswitch_label(r"C:\Users" + r"\Alice Smith\cfg"), r"<USER_HOME>\cfg")
+            self.assertEqual(catalog.redact_ccswitch_label("/mnt/c/" + "Users/Alice Smith/cfg"), "<USER_HOME>/cfg")
+            self.assertEqual(
+                catalog.redact_ccswitch_label(r"\\wsl.localhost\Ubuntu-24.04\home" + r"\alice\cc-switch.db"),
+                r"<USER_HOME>\cc-switch.db",
+            )
+            self.assertEqual(catalog.redact_ccswitch_label("//wsl$/Ubuntu/home" + "/alice/cfg"), "<USER_HOME>/cfg")
+            for tok in (
+                "AKIAIOSFODNN7EXAMPLE",
+                "glpat-fake1234567890123456",
+                "hf_fake12345678901234567890",
+                "xoxb-123456789012-abcdef",
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.fakesig123456",
+            ):
+                self.assertEqual(catalog.redact_ccswitch_label(tok), "<REDACTED_KEY>", tok)
+
+            # 3. agy off -> none 在 resolve_model_and_effort 前置校验前归一化
+            with mock.patch.object(
+                catalog,
+                "_load_models_for_client",
+                return_value=([{"slug": "gemini-4-neon", "display": "gemini-4-neon", "source": "local_catalog", "efforts": ["none", "low", "high"], "active": True}], ""),
+            ):
+                m_slug, m_eff, _m_src = catalog.resolve_model_and_effort("agy", "gemini-4-neon", "off")
+                self.assertEqual((m_slug, m_eff), ("gemini-4-neon", "none"))
+                m_pass, e_pass, s_pass = catalog.resolve_model_and_effort("agy", "custom-agy-model", "off")
+                self.assertEqual((m_pass, e_pass, s_pass), ("custom-agy-model", "none", "explicit_passthrough"))
+
+            # 4. select_card 中文深层路径仍严格保证 stdout < 200 UTF-8 字节，POSIX 默认目录按 UID 隔离且 0o700
+            fake_fleet = {
+                "timestamp": "2026-12-19T12:00:00+00:00",
+                "python": "3.14.11",
+                "clients": {
+                    c: {
+                        "installed": True,
+                        "cli_path": f"/usr/bin/{c}",
+                        "cli_version": "1.0.0",
+                        "auth_ready": True,
+                        "auth_hint": "CC Switch: SECRET_SHOULD_NOT_LEAK",
+                        "models": [],
+                    }
+                    for c in catalog.CLIENTS
+                },
+            }
+            cjk_dir = root / "中文超长选型卡输出目录测试路径"
+            with mock.patch.object(catalog, "discover_fleet", return_value=fake_fleet):
+                c_path, c_uri, c_line = select_card.generate_selection_card(out_dir=cjk_dir)
+                self.assertTrue(c_path.is_file())
+                self.assertLess(len(c_line.encode("utf-8")), 200)
+                self.assertNotIn("SECRET_SHOULD_NOT_LEAK", c_path.read_text(encoding="utf-8"))
+                if len(c_uri.encode("utf-8")) <= 198:
+                    self.assertTrue(c_line.startswith("file:///"))
+
+                if os.name == "posix" and hasattr(os, "getuid"):
+                    fake_tmp = root / "posix_tmp"
+                    fake_tmp.mkdir()
+                    with mock.patch.object(select_card.tempfile, "gettempdir", return_value=str(fake_tmp)):
+                        d_path, _d_uri, d_line = select_card.generate_selection_card()
+                    self.assertEqual(d_path.parent.name, f"cae-peer-cards-{os.getuid()}")
+                    self.assertEqual(d_path.parent.stat().st_mode & 0o777, 0o700)
+                    self.assertLess(len(d_line.encode("utf-8")), 200)
+
+            # 5. probe_agy_auth_dual_state_readonly 在指定沙箱 home 时忽略宿主 XDG_CONFIG_HOME
+            host_xdg = root / "host_xdg"
+            host_byok = host_xdg / "antigravity" / "byok-secrets.json"
+            host_byok.parent.mkdir(parents=True)
+            host_byok.write_text('{"gemini":"secret"}', encoding="utf-8")
+            sandbox_home = root / "sandbox_home"
+            sandbox_home.mkdir()
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(host_xdg)}, clear=False):
+                st_iso = catalog.probe_agy_auth_dual_state_readonly(
+                    home=sandbox_home,
+                    cc_snapshot={"agy_takeover_active": False},
+                    check_win_cred=False,
+                )
+            self.assertFalse(st_iso["api_override_active"])
+
+    def test_p1_p2_process_tree_depth_snapshot_reuse_bounded_buf_and_secret_summary(self) -> None:
+        # 1. Fail-closed 嵌套深度解析
+        self.assertEqual(peer_agent._parse_peer_depth(None), 0)
+        self.assertEqual(peer_agent._parse_peer_depth(""), 0)
+        self.assertEqual(peer_agent._parse_peer_depth("0"), 0)
+        self.assertEqual(peer_agent._parse_peer_depth("2"), 2)
+        self.assertEqual(peer_agent._parse_peer_depth("abc"), 1)
+        self.assertEqual(peer_agent._parse_peer_depth("-3"), 1)
+
+        # 2. 有界内存缓冲按字节上限淘汰旧行但保持精确总计数
+        buf = peer_agent._BoundedLineBuffer(max_bytes=1024)
+        for idx in range(40):
+            buf.append(f"line-{idx:02d}-" + ("A" * 60) + "\n")
+        self.assertEqual(buf.total_count, 40)
+        self.assertLessEqual(buf.total_bytes, 1024)
+        self.assertIn("line-39-", buf.lines[-1])
+
+        # 3. Windows taskkill 路径、超时与 CREATE_NO_WINDOW；POSIX 孤立孙进程组 SIGKILL 回收
+        if sys.platform == "win32":
+            with mock.patch.object(peer_agent.subprocess, "run") as m_run:
+                peer_agent.terminate_process_tree(424242)
+            self.assertEqual(m_run.call_count, 1)
+            argv_called = m_run.call_args.args[0]
+            self.assertTrue(argv_called[0].lower().endswith("taskkill.exe"))
+            self.assertEqual(m_run.call_args.kwargs.get("timeout"), 5.0)
+            self.assertEqual(
+                m_run.call_args.kwargs.get("creationflags"),
+                getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            with tempfile.TemporaryDirectory(prefix="test-l2-pgid-") as tmp:
+                pid_file = Path(tmp) / "grandchild.pid"
+                # 首进程响应 SIGTERM 立即退出，孙进程忽略 SIGTERM 继续驻留；_kill_and_reap 必须仍向 pgid 发送 SIGKILL
+                script = (
+                    "import os, pathlib, signal, subprocess, sys, time\n"
+                    f"pf = pathlib.Path({str(pid_file)!r})\n"
+                    "gc = subprocess.Popen([sys.executable, '-B', '-c', "
+                    "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+                    "pf.write_text(str(gc.pid), encoding='utf-8')\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                    "time.sleep(30)\n"
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-c", script],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    start_new_session=True,
+                )
+                import time as _t
+
+                deadline = _t.monotonic() + 5.0
+                while not pid_file.is_file() and _t.monotonic() < deadline:
+                    _t.sleep(0.05)
+                self.assertTrue(pid_file.is_file())
+                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                peer_agent._kill_and_reap(proc)
+                # 等待内核完成 SIGKILL 回收（短轮询 2s）
+                alive = True
+                for _ in range(40):
+                    try:
+                        os.kill(gc_pid, 0)
+                        _t.sleep(0.05)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                self.assertFalse(alive, f"孤立孙进程 {gc_pid} 未被进程组 SIGKILL 回收")
+
+        # 4. run_peer 单次快照复用、异常 DEPTH 拦截及回执 summary 仅脱敏密钥而保留本地路径与中文
+        with tempfile.TemporaryDirectory(prefix="test-l2-p2-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            bin_dir.mkdir()
+            work_dir.mkdir()
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+
+            # 非数字 UGUARD_PEER_DEPTH 对真实执行阻断，对 dry-run 不崩溃
+            with mock.patch.dict(os.environ, {**clean_env, "UGUARD_PEER_DEPTH": "abc"}, clear=True):
+                rc_bad, res_bad = peer_agent.run_peer(target="codex", cwd=work_dir, prompt="检查", binary_override="/bin/codex")
+                self.assertEqual(rc_bad, 2)
+                self.assertEqual(res_bad["error"], "nested_peer_blocked")
+                rc_dry, res_dry = peer_agent.run_peer(target="codex", cwd=work_dir, prompt="", dry_run=True, binary_override="/bin/codex")
+                self.assertEqual(rc_dry, 0)
+                self.assertTrue(res_dry["dry_run"])
+
+            # 单次快照复用（claude 仅读 1 次 cc-switch.db；agy 仅读 1 次 cc-switch.db 与 1 次双态探测）
+            fake_cc = {
+                "settings_model": "deepseek-flash[1m]",
+                "active_card": "DeepSeek Official",
+                "active_model": "deepseek-flash[1m]",
+                "effective_model": "deepseek-flash[1m]",
+                "proxy_takeover": [],
+                "agy_takeover_active": False,
+                "claude_settings_tuning": {"base_url": "https://api.deepseek.com/anthropic", "model": "deepseek-flash[1m]"},
+                "active_card_tuning": {},
+                "cards": [{"name": "DeepSeek Official", "model": "deepseek-flash[1m]", "active": True}],
+            }
+            fake_agy_auth = {
+                "ready": True,
+                "hint": "Antigravity 账号 OAuth 登录态",
+                "auth_mode": "account_oauth",
+                "account_oauth_present": True,
+                "api_override_active": False,
+                "api_override_sources": [],
+            }
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(catalog, "read_ccswitch_readonly", return_value=fake_cc) as m_cc_cl,
+            ):
+                rc_cl, _ = peer_agent.run_peer(target="claude", cwd=work_dir, prompt="", dry_run=True, binary_override="/bin/claude")
+                self.assertEqual(rc_cl, 0)
+                self.assertEqual(m_cc_cl.call_count, 1)
+
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(catalog, "read_ccswitch_readonly", return_value=fake_cc) as m_cc_ag,
+                mock.patch.object(catalog, "probe_agy_auth_dual_state_readonly", return_value=fake_agy_auth) as m_ag_auth,
+            ):
+                rc_ag, res_ag = peer_agent.run_peer(
+                    target="agy",
+                    cwd=work_dir,
+                    prompt="",
+                    model="custom-agy",
+                    effort="off",
+                    dry_run=True,
+                    binary_override="/bin/agy",
+                )
+                self.assertEqual(rc_ag, 0)
+                self.assertEqual(m_cc_ag.call_count, 1)
+                self.assertEqual(m_ag_auth.call_count, 1)
+                self.assertEqual(res_ag["effort"], "none")
+                self.assertEqual(res_ag["cmd"][res_ag["cmd"].index("--effort") + 1], "none")
+
+            # 回执 summary 仅脱敏密钥（保留中文正文与精确本地路径）
+            secret_exe = self._make_mock_cli(
+                bin_dir,
+                "mock_secret_summary",
+                (
+                    "import json, sys\n"
+                    "sys.stdin.read()\n"
+                    "print(json.dumps({'type':'init','model':'gpt-6.3-astra'}), flush=True)\n"
+                    "msg = r'审查完成：检查 C:\\Users\\demo\\proj 发现 sk-proj-abc1234567890 与 AKIAIOSFODNN7EXAMPLE'\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':msg}}, ensure_ascii=False), flush=True)\n"
+                ),
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_sec, res_sec = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="核对密钥",
+                    model="gpt-6.3-astra",
+                    binary_override=secret_exe,
+                )
+            self.assertEqual(rc_sec, 0, res_sec)
+            self.assertNotIn("sk-proj-abc1234567890", res_sec["summary"])
+            self.assertNotIn("AKIAIOSFODNN7EXAMPLE", res_sec["summary"])
+            self.assertIn("<REDACTED_KEY>", res_sec["summary"])
+            self.assertIn("审查完成", res_sec["summary"])
+            self.assertIn(r"C:\Users\demo\proj", res_sec["summary"])
+            self.assertTrue(Path(res_sec["answer_file"]).is_file())
+            self.assertTrue(Path(res_sec["stream_log"]).is_file())
+            self.assertTrue(Path(res_sec["receipt_file"]).is_file())
+
+            # 5. 渲染后的 peer-* 代理卡片使用 --no-headless 与 --no-readonly，且 CLI --dry-run 返回 rc=0
+            from runtime.l3_meta import render
+
+            spec_path = REPO_ROOT / "template" / "_shared" / "agents_spec.json"
+            spec_data = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+            peer_spec_count = sum(1 for k in (spec_data.get("agents") or {}) if k.startswith("peer-"))
+            host_clients = ("antigravity", "codex", "claude", "opencode")
+            seen_peer_cards = 0
+            for host_client in host_clients:
+                for card_name, card_text in render.render_agent_cards(spec_path, host_client).items():
+                    if not card_name.startswith("peer-"):
+                        continue
+                    seen_peer_cards += 1
+                    self.assertIn("--no-headless", card_text, f"{host_client}/{card_name}")
+                    self.assertIn("--no-readonly", card_text, f"{host_client}/{card_name}")
+                    self.assertNotIn("--headed", card_text, f"{host_client}/{card_name}")
+                    self.assertNotIn("--writable", card_text, f"{host_client}/{card_name}")
+            self.assertEqual(seen_peer_cards, len(host_clients) * (peer_spec_count - 1))
+
+            dry_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                contextlib.redirect_stdout(dry_buf),
+            ):
+                rc_cli = peer_agent.main(
+                    ["--target", "codex", "--cwd", str(work_dir), "--no-headless", "--no-readonly", "--dry-run"]
+                )
+            self.assertEqual(rc_cli, 0)
+            dry_payload = json.loads(dry_buf.getvalue())
+            self.assertTrue(dry_payload["dry_run"])
+            self.assertFalse(dry_payload["headless"])
+            self.assertFalse(dry_payload["readonly"])
+            for legacy_flag in ("--headed", "--writable"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                    peer_agent.main(["--target", "codex", "--cwd", str(work_dir), legacy_flag, "--dry-run"])
+                self.assertEqual(cm.exception.code, 2)
+
+            # 6. 深层中文目录（Windows >= 260 字符回执流路径与只读 CC Switch / 选型卡）
+            deep_sub = Path(tmp).resolve() / ("深层跨端路径验证_" * 9)
+            core.win_fs_path(deep_sub).mkdir(parents=True, exist_ok=True)
+            card_p, card_u, card_s = select_card.generate_selection_card(out_dir=core.win_fs_path(deep_sub))
+            self.assertTrue(core.win_fs_path(card_p).is_file())
+            self.assertTrue(card_u.startswith("file:///"))
+            self.assertLessEqual(len(card_s.encode("utf-8")), 200)
+            self.assertNotIn("\\\\?\\", card_s)
+
+            # 当 cwd 本身小于 Win32 CreateProcessW MAX_PATH 限制、但回执流路径 >= 260 字符时，run_peer 仍可正常创建流与回执
+            med_cwd = Path(tmp).resolve()
+            while len(str(med_cwd / ".agents" / "subagent_receipts" / "20261219_185105_codex_81ea3120.stream.jsonl")) < 268:
+                next_cand = med_cwd / "跨端回执长路径子层"
+                if os.name == "nt" and len(str(next_cand)) >= 242:
+                    break
+                med_cwd = next_cand
+            core.win_fs_path(med_cwd).mkdir(parents=True, exist_ok=True)
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_long, res_long = peer_agent.run_peer(
+                    target="codex",
+                    cwd=med_cwd,
+                    prompt="核对长路径回执",
+                    model="gpt-6.3-astra",
+                    binary_override=secret_exe,
+                )
+            self.assertEqual(rc_long, 0, res_long)
+            self.assertTrue(core.win_fs_path(Path(res_long["stream_log"])).is_file())
+            self.assertTrue(core.win_fs_path(Path(res_long["receipt_file"])).is_file())
+
+    def test_opencode_binary_discovery_gui_filter_and_model_variant_validation(self) -> None:
+        self.assertEqual(catalog.CLIENTS, ("agy", "codex", "claude", "dsh", "opencode"))
+        self.assertEqual(catalog.canonical_target("opencode"), "opencode")
+        self.assertEqual(catalog.canonical_target("oc"), "opencode")
+        self.assertEqual(catalog.canonical_target("OC"), "opencode")
+        self.assertEqual(catalog._extract_version("opencode v2.6.5\n"), "2.6.5")
+        self.assertEqual(catalog._extract_version("v0.3.0-rc.3"), "0.3.0-rc.3")
+        self.assertEqual(catalog._extract_version("codex-cli 0.178.0"), "0.178.0")
+
+        # 合法 provider/model 与可选 #variant 校验，严格拦截非法变体与元字符
+        for ok_m in (
+            "openai/gpt-6.3-astra",
+            "openai/gpt-6.3-astra#max",
+            "google-ai-plan/gemini-4-neon#xhigh",
+            "deepseek/deepseek-flash#none",
+            "opencode/deepseek-v4.1-flash-free#high",
+        ):
+            self.assertEqual(catalog.validate_model_name(ok_m), ok_m)
+        self.assertEqual(
+            catalog.split_model_and_variant("openai/gpt-6.3-astra#xhigh", "opencode"),
+            ("openai/gpt-6.3-astra", "xhigh"),
+        )
+        for bad_m in (
+            "--model",
+            "-m",
+            "#high",
+            "openai/gpt-6.3-astra#",
+            "openai/gpt-6.3-astra#bogus",
+            "openai/gpt-6.3-astra#high#low",
+            "openai/gpt-6.3-astra;id",
+            "openai/gpt-6.3-astra\n#high",
+            "openai/gpt-6.3-astra\x00#high",
+        ):
+            with self.assertRaises(ValueError, msg=bad_m):
+                catalog.validate_model_name(bad_m)
+
+        # GUI 过滤器拦截 opencode-desktop.exe / .cmd / AppImage 与 WSL /mnt/[a-z]/ 路径，放行 opencode-cli.exe / opencode.exe / opencode
+        with tempfile.TemporaryDirectory(prefix="test-l2-oc-bin-") as tmp:
+            root = Path(tmp).resolve()
+            local_app = root / "AppData" / "Local"
+            roaming = root / "AppData" / "Roaming"
+            desk_dir = local_app / "Programs" / "ai.opencode.desktop"
+            desk_dir.mkdir(parents=True, exist_ok=True)
+            oc_cli = desk_dir / "opencode-cli.exe"
+            oc_gui = desk_dir / "opencode-desktop.exe"
+            oc_home = root / ".opencode" / "bin" / "opencode.exe"
+            oc_npm = roaming / "npm" / "opencode.cmd"
+            oc_scoop = root / "scoop" / "shims" / "opencode.exe"
+            for fp in (oc_cli, oc_gui, oc_home, oc_npm, oc_scoop):
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(b"stub")
+
+            self.assertTrue(catalog._is_gui_wrapper_path(oc_gui, is_windows=True))
+            self.assertTrue(catalog._is_gui_wrapper_path(desk_dir / "opencode-desktop.cmd", is_windows=True))
+            self.assertFalse(catalog._is_gui_wrapper_path(oc_cli, is_windows=True))
+            self.assertFalse(catalog._is_gui_wrapper_path(oc_home, is_windows=True))
+            self.assertTrue(catalog._is_gui_wrapper_path(Path("/mnt/c/Users/demo/.opencode/bin/opencode.exe"), is_windows=False))
+            self.assertTrue(catalog._is_gui_wrapper_path(root / "opencode-desktop", is_windows=False))
+            self.assertTrue(catalog._is_gui_wrapper_path(root / "OpenCode.AppImage", is_windows=False))
+
+            posix_bin = root / ".opencode" / "bin" / "opencode"
+            posix_bin.parent.mkdir(parents=True, exist_ok=True)
+            posix_bin.write_bytes(b"\x7fELF")
+            self.assertFalse(catalog._is_gui_wrapper_path(posix_bin, is_windows=False))
+
+            if os.name == "nt":
+                with (
+                    mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local_app), "APPDATA": str(roaming)}, clear=False),
+                    mock.patch.object(catalog.Path, "home", return_value=root),
+                    mock.patch.object(catalog.shutil, "which", return_value=str(oc_gui)),
+                ):
+                    cands = catalog._candidate_binaries("opencode")
+                self.assertEqual(cands[0], str(oc_cli))
+                self.assertIn(str(oc_home), cands)
+                self.assertIn(str(oc_npm), cands)
+                self.assertIn(str(oc_scoop), cands)
+                self.assertNotIn(str(oc_gui), cands)
+            else:
+                bun_bin = root / ".bun" / "bin" / "opencode"
+                bun_bin.parent.mkdir(parents=True, exist_ok=True)
+                bun_bin.write_bytes(b"\x7fELF")
+                with (
+                    mock.patch.object(catalog.Path, "home", return_value=root),
+                    mock.patch.object(catalog.shutil, "which", return_value="/mnt/c/Users/demo/opencode.exe"),
+                ):
+                    cands = catalog._candidate_binaries("opencode")
+                self.assertEqual(cands[0], str(posix_bin))
+                self.assertIn(str(bun_bin), cands)
+                self.assertFalse(any(c.startswith("/mnt/") for c in cands))
+
+    def test_opencode_readonly_credentials_provider_models_and_strict_efforts(self) -> None:
+        profile_path = REPO_ROOT / "template" / "skills" / "cae-interop" / "fleet_profile.json"
+        profile = json.loads(profile_path.read_text(encoding="utf-8-sig"))
+        with tempfile.TemporaryDirectory(prefix="test-l2-oc-auth-") as tmp:
+            root = Path(tmp).resolve()
+            data_dir = root / "oc_data"
+            cfg_dir = root / "oc_cfg"
+            data_dir.mkdir()
+            cfg_dir.mkdir()
+
+            db_path = data_dir / "opencode.db"
+            fake_secret = "sk-proj-" + ("S" * 24)
+            fake_oauth = "ya29." + ("T" * 24)
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, active INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO credential VALUES (?, ?, ?, ?, ?)",
+                ("c1", "openai", "Personal · alice@example.com", json.dumps({"type": "key", "key": fake_secret}), 1),
+            )
+            conn.execute(
+                "INSERT INTO credential VALUES (?, ?, ?, ?, ?)",
+                ("c2", "google-ai-plan", "Ultra · bob@example.com", json.dumps({"type": "oauth", "access": fake_oauth}), 1),
+            )
+            conn.execute(
+                "INSERT INTO credential VALUES (?, ?, ?, ?, ?)",
+                ("c3", "anthropic", "Disabled · carol@example.com", json.dumps({"type": "oauth", "access": fake_oauth}), 0),
+            )
+            conn.commit()
+            conn.close()
+
+            (cfg_dir / "opencode.json").write_text(
+                json.dumps({
+                    "providers": {
+                        "deepseek": {
+                            "baseURL": "https://user:pw@api.deepseek.com/v1?key=secret",
+                            "env": ["DEEPSEEK_API_KEY"],
+                            "models": {
+                                "deepseek-flash": {"limit": {"context": 1048576, "output": 393216}},
+                            },
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in (
+                    "OPENAI_API_KEY",
+                    "DEEPSEEK_API_KEY",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_GENERATIVE_AI_API_KEY",
+                    "OPENCODE_API_KEY",
+                    "OPENCODE_DISABLE_FREE_MODELS",
+                    "OPENCODE_DATA_DIR",
+                    "OPENCODE_CONFIG_DIR",
+                )
+            }
+            clean_env["OPENCODE_DATA_DIR"] = str(data_dir)
+            clean_env["OPENCODE_CONFIG_DIR"] = str(cfg_dir)
+
+            mtime_before = db_path.stat().st_mtime_ns
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                auth = catalog.probe_opencode_auth_readonly()
+                models, _ = catalog._load_models_for_client("opencode", profile, opencode_auth=auth)
+            self.assertEqual(db_path.stat().st_mtime_ns, mtime_before)
+            self.assertTrue(auth["ready"])
+            self.assertTrue(auth["db_present"])
+            self.assertEqual(auth["ready_providers"], ["google-ai-plan", "openai", "opencode"])
+            self.assertEqual(auth["db_credentials"]["openai"]["types"], ["key"])
+            self.assertEqual(auth["db_credentials"]["google-ai-plan"]["types"], ["oauth"])
+            self.assertEqual(auth["db_credentials"]["anthropic"]["active_count"], 0)
+            # 绝不泄露密钥、令牌、邮箱或账号标签原文
+            dumped = json.dumps(auth, ensure_ascii=False)
+            for forbidden in (fake_secret, fake_oauth, "alice@example.com", "bob@example.com", "carol@example.com", "Personal", "pw"):
+                self.assertNotIn(forbidden, dumped)
+
+            by_slug = {m["slug"]: m for m in models}
+            self.assertIn("openai/gpt-6.3-astra", by_slug)
+            self.assertIn("openai/gpt-6.1-sol", by_slug)
+            self.assertIn("persistent", by_slug["openai/gpt-6.3-astra"]["efforts"])
+            self.assertIn("google-ai-plan/gemini-4-neon", by_slug)
+            self.assertEqual(by_slug["google-ai-plan/gemini-4-carbon"]["efforts"], ["low", "medium", "high"])
+            self.assertIn("opencode/deepseek-v4.1-flash-free", by_slug)
+            # DEEPSEEK_API_KEY 未设置时不得导出 deepseek 模型
+            self.assertNotIn("deepseek/deepseek-flash", by_slug)
+
+            # 注入 DEEPSEEK_API_KEY 并禁用免费模型：deepseek 就绪、opencode free 退出
+            with mock.patch.dict(
+                os.environ,
+                {**clean_env, "DEEPSEEK_API_KEY": "sk-test-ds", "OPENCODE_DISABLE_FREE_MODELS": "1"},
+                clear=True,
+            ):
+                auth_ds = catalog.probe_opencode_auth_readonly()
+                models_ds, _ = catalog._load_models_for_client("opencode", profile, opencode_auth=auth_ds)
+                slugs_ds = {m["slug"]: m for m in models_ds}
+                self.assertIn("deepseek/deepseek-flash", slugs_ds)
+                self.assertIn("deepseek/deepseek-v4-pro", slugs_ds)
+                self.assertEqual(slugs_ds["deepseek/deepseek-flash"]["efforts"], ["none", "low", "high", "max"])
+                self.assertNotIn("opencode/deepseek-v4.1-flash-free", slugs_ds)
+
+            # 无 DB、无环境变量且禁用免费模型 -> auth_ready=False、models=[]；仅 GEMINI_API_KEY -> 导出 Google 模型
+            empty_data = root / "empty_data"
+            empty_cfg = root / "empty_cfg"
+            empty_data.mkdir()
+            empty_cfg.mkdir()
+            empty_env = {**clean_env, "OPENCODE_DATA_DIR": str(empty_data), "OPENCODE_CONFIG_DIR": str(empty_cfg)}
+            with mock.patch.dict(os.environ, {**empty_env, "OPENCODE_DISABLE_FREE_MODELS": "1"}, clear=True):
+                auth_none = catalog.probe_opencode_auth_readonly()
+                self.assertFalse(auth_none["ready"])
+                self.assertEqual(auth_none["ready_providers"], [])
+                m_none, _ = catalog._load_models_for_client("opencode", profile, opencode_auth=auth_none)
+                self.assertEqual(m_none, [])
+            with mock.patch.dict(
+                os.environ,
+                {**empty_env, "GEMINI_API_KEY": "test-gem-key", "OPENCODE_DISABLE_FREE_MODELS": "1"},
+                clear=True,
+            ):
+                auth_gem = catalog.probe_opencode_auth_readonly()
+                self.assertTrue(auth_gem["ready"])
+                self.assertTrue(catalog.is_opencode_provider_ready("google-ai-plan", auth_gem))
+                m_gem, _ = catalog._load_models_for_client("opencode", profile, opencode_auth=auth_gem)
+                gem_slugs = {m["slug"] for m in m_gem}
+                self.assertTrue(
+                    {"google-ai-plan/gemini-4-neon", "google-ai-plan/gemini-4-carbon", "google-ai-plan/gemini-4-hydrogen"} <= gem_slugs
+                )
+
+            # 别名映射、默认最高稳定挡位、内联 #variant 与 R3.1.1 严禁静默降级
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "astra", "", profile_path=profile_path)[:2],
+                    ("openai/gpt-6.3-astra", "max"),
+                )
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "neon", "", profile_path=profile_path)[:2],
+                    ("google-ai-plan/gemini-4-neon", "xhigh"),
+                )
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "carbon", "", profile_path=profile_path)[:2],
+                    ("google-ai-plan/gemini-4-carbon", "high"),
+                )
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "deepseek-free", "", profile_path=profile_path)[:2],
+                    ("opencode/deepseek-v4.1-flash-free", "max"),
+                )
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "astra#persistent", "", profile_path=profile_path)[:2],
+                    ("openai/gpt-6.3-astra", "persistent"),
+                )
+                # 不支持的显式挡位必须直接报错拒绝
+                for q_bad, eff_bad in (
+                    ("carbon", "xhigh"),
+                    ("carbon", "max"),
+                    ("google-ai-plan/gemini-4-neon#max", ""),
+                    ("deepseek-free", "persistent"),
+                    ("astra#low", "high"),
+                ):
+                    with self.assertRaises(ValueError, msg=(q_bad, eff_bad)):
+                        catalog.resolve_model_and_effort("opencode", q_bad, eff_bad, profile_path=profile_path)
+
+    def test_opencode_four_presets_bare_metal_overlay_and_missing_credential(self) -> None:
+        # 1. 四种预设精确命令构造
+        c_review = peer_agent.build_command(
+            "opencode",
+            model="openai/gpt-6.3-astra",
+            effort="max",
+            headed=False,
+            readonly=True,
+            skills=True,
+            binary="/bin/opencode",
+        )
+        self.assertEqual(
+            c_review,
+            [
+                "/bin/opencode",
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "--archived",
+                "--agent",
+                "readonly-auditor",
+                "--model",
+                "openai/gpt-6.3-astra#max",
+            ],
+        )
+
+        c_clean = peer_agent.build_command(
+            "oc",
+            model="google-ai-plan/gemini-4-carbon",
+            effort="high",
+            headed=False,
+            readonly=True,
+            skills=False,
+            binary="/bin/opencode",
+        )
+        self.assertEqual(
+            c_clean,
+            [
+                "/bin/opencode",
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "--archived",
+                "--agent",
+                "readonly-clean",
+                "--model",
+                "google-ai-plan/gemini-4-carbon#high",
+            ],
+        )
+
+        c_work = peer_agent.build_command(
+            "opencode",
+            model="openai/gpt-6.3-astra",
+            effort="xhigh",
+            headed=False,
+            readonly=False,
+            skills=True,
+            binary="/bin/opencode",
+        )
+        self.assertEqual(
+            c_work,
+            [
+                "/bin/opencode",
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "--archived",
+                "--agent",
+                "build",
+                "--auto",
+                "--model",
+                "openai/gpt-6.3-astra#xhigh",
+            ],
+        )
+
+        c_inter = peer_agent.build_command(
+            "opencode",
+            "核查边界条件",
+            model="openai/gpt-6.3-astra",
+            effort="max",
+            headed=True,
+            binary="/bin/opencode",
+        )
+        self.assertEqual(c_inter, ["/bin/opencode", "--prompt", "核查边界条件"])
+        self.assertNotIn("--model", c_inter)
+        c_inter_dash = peer_agent.build_command(
+            "opencode",
+            "-leading-dash",
+            model="openai/gpt-6.3-astra",
+            effort="max",
+            headed=True,
+            binary="/bin/opencode",
+        )
+        self.assertEqual(c_inter_dash, ["/bin/opencode", "--prompt=-leading-dash"])
+
+        # 2. 裸机（未部署受管代理卡片）自动注入 V2 Permission.Ruleset 列表 overlay；交互模式经 OPENCODE_CONFIG_CONTENT 传递模型
+        with tempfile.TemporaryDirectory(prefix="test-l2-oc-bare-") as tmp:
+            root = Path(tmp).resolve()
+            bare_cfg = root / "bare_cfg"
+            bare_data = root / "bare_data"
+            work_dir = root / "work"
+            for d in (bare_cfg, bare_data, work_dir):
+                d.mkdir()
+
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if k not in (
+                    "UGUARD_PEER_DEPTH",
+                    "CAE_HARNESS_DEPTH",
+                    "OPENAI_API_KEY",
+                    "DEEPSEEK_API_KEY",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_GENERATIVE_AI_API_KEY",
+                    "OPENCODE_API_KEY",
+                    "OPENCODE_DISABLE_FREE_MODELS",
+                    "OPENCODE_CONFIG_DIR",
+                    "OPENCODE_DATA_DIR",
+                    "OPENCODE_CONFIG_CONTENT",
+                )
+            }
+            base_env["OPENCODE_CONFIG_DIR"] = str(bare_cfg)
+            base_env["OPENCODE_DATA_DIR"] = str(bare_data)
+
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                env_inter, ov_inter = peer_agent._build_opencode_env_overlay(
+                    headless=False,
+                    readonly=False,
+                    skills=True,
+                    model_selector="openai/gpt-6.3-astra#max",
+                    base_env={"OPENCODE_CONFIG_CONTENT": '{"share":"disabled"}'},
+                )
+                self.assertEqual(ov_inter, {"model": "openai/gpt-6.3-astra#max"})
+                self.assertEqual(
+                    json.loads(env_inter["OPENCODE_CONFIG_CONTENT"]),
+                    {"share": "disabled", "model": "openai/gpt-6.3-astra#max"},
+                )
+
+                env_rev, ov_rev = peer_agent._build_opencode_env_overlay(headless=True, readonly=True, skills=True)
+                self.assertIn("OPENCODE_CONFIG_CONTENT", env_rev)
+                self.assertIsNotNone(ov_rev)
+                rev_perms = ov_rev["agents"]["readonly-auditor"]["permissions"]
+                self.assertIsInstance(rev_perms, list)
+                self.assertIn({"action": "edit", "resource": "*", "effect": "deny"}, rev_perms)
+                self.assertIn({"action": "subagent", "resource": "*", "effect": "deny"}, rev_perms)
+                self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, rev_perms)
+                self.assertIn({"action": "skill", "resource": "*", "effect": "allow"}, rev_perms)
+                self.assertIn({"action": "read", "resource": "*", "effect": "allow"}, rev_perms)
+
+                env_clean, ov_clean = peer_agent._build_opencode_env_overlay(headless=True, readonly=True, skills=False)
+                self.assertEqual(env_clean.get("OPENCODE_DISABLE_PROJECT_CONFIG"), "1")
+                self.assertEqual(env_clean.get("OPENCODE_DISABLE_CLAUDE_CODE"), "1")
+                self.assertIn("OPENCODE_CONFIG_CONTENT", env_clean)
+                clean_perms = ov_clean["agents"]["readonly-clean"]["permissions"]
+                self.assertIn({"action": "skill", "resource": "*", "effect": "deny"}, clean_perms)
+                self.assertIn({"action": "edit", "resource": "*", "effect": "deny"}, clean_perms)
+                self.assertIn({"action": "subagent", "resource": "*", "effect": "deny"}, clean_perms)
+                self.assertIn({"action": "shell", "resource": "*", "effect": "deny"}, clean_perms)
+
+                # 对应供应商凭据未就绪时（即使内置 free 可用），点名 openai/* 必须直接以 missing_credential 退出码 2 拒绝
+                rc_miss, res_miss = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="只读核查",
+                    preset="clean",
+                    model="openai/gpt-6.3-astra",
+                    binary_override="/bin/opencode",
+                )
+                self.assertEqual(rc_miss, 2)
+                self.assertEqual(res_miss["error"], "missing_credential")
+                self.assertEqual(res_miss["provider"], "openai")
+
+                # 前台交互模式在就绪凭据下启动：argv 不带顶层 --model，而是通过 OPENCODE_CONFIG_CONTENT 传递模型与挡位
+                with (
+                    mock.patch.dict(os.environ, {**base_env, "OPENAI_API_KEY": "sk-test-openai-inter"}, clear=True),
+                    mock.patch.object(peer_agent.subprocess, "Popen") as m_popen,
+                ):
+                    rc_idry, res_idry = peer_agent.run_peer(
+                        target="opencode",
+                        cwd=work_dir,
+                        prompt="交互审查",
+                        preset="interactive",
+                        model="astra",
+                        dry_run=True,
+                        binary_override="/bin/opencode",
+                    )
+                    self.assertEqual(rc_idry, 0)
+                    self.assertEqual(res_idry["cmd"], ["/bin/opencode", "--prompt", "交互审查"])
+                    self.assertEqual(res_idry["opencode_config_overlay"], {"model": "openai/gpt-6.3-astra#max"})
+                    self.assertIn("OPENCODE_CONFIG_CONTENT", res_idry["opencode_env_overlay_keys"])
+
+                    rc_i, res_i = peer_agent.run_peer(
+                        target="opencode",
+                        cwd=work_dir,
+                        prompt="交互审查",
+                        preset="interactive",
+                        model="astra",
+                        binary_override="/bin/opencode",
+                    )
+                    self.assertEqual(rc_i, 0)
+                    self.assertTrue(res_i["launched_interactive"])
+                    self.assertEqual(res_i["cmd"], ["/bin/opencode", "--prompt", "交互审查"])
+                    self.assertEqual(m_popen.call_count, 1)
+                    popen_env = m_popen.call_args.kwargs["env"]
+                    self.assertEqual(json.loads(popen_env["OPENCODE_CONFIG_CONTENT"]), {"model": "openai/gpt-6.3-astra#max"})
+
+                # 部署了 readonly-auditor.md 后不再重复注入 OPENCODE_CONFIG_CONTENT
+                (bare_cfg / "agents").mkdir()
+                (bare_cfg / "agents" / "readonly-auditor.md").write_text("---\nmode: all\n---\n", encoding="utf-8")
+                env_dep, ov_dep = peer_agent._build_opencode_env_overlay(headless=True, readonly=True, skills=True)
+                self.assertNotIn("OPENCODE_CONFIG_CONTENT", env_dep)
+                self.assertIsNone(ov_dep)
+
+    def test_opencode_stream_parsing_and_session_cleanup_lifecycle(self) -> None:
+        # 1. OpenCode JSON 流解析：同 messageID 增量拼接、忽略 reasoning 与 tool_use 内部错误、取末步正文
+        sid = "ses_019a2b3c4d5e6f7a8b9c"
+        lines = [
+            json.dumps({"type": "step_start", "sessionID": sid, "part": {"type": "step-start", "messageID": "m1"}}),
+            json.dumps({"type": "reasoning", "sessionID": sid, "part": {"type": "reasoning", "messageID": "m1", "text": "内部思考"}}),
+            json.dumps({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": "m1", "text": "正在读取文件..."}}),
+            json.dumps({
+                "type": "tool_use",
+                "sessionID": sid,
+                "part": {"type": "tool", "messageID": "m1", "tool": "read", "state": {"status": "error", "error": "missing_credential in sample text"}},
+            }),
+            json.dumps({"type": "step_finish", "sessionID": sid, "part": {"type": "step-finish", "messageID": "m1", "reason": "tool-calls"}}),
+            json.dumps({"type": "step_start", "sessionID": sid, "part": {"type": "step-start", "messageID": "m2"}}),
+            json.dumps({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": "m2", "text": "最终结论："}}),
+            json.dumps({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": "m2", "text": "边界条件一致。"}}),
+            json.dumps({"type": "step_finish", "sessionID": sid, "part": {"type": "step-finish", "messageID": "m2", "reason": "stop"}}),
+        ]
+        for ln in lines:
+            self.assertEqual(peer_agent._detect_stop_error(ln), "")
+        self.assertEqual(peer_agent._extract_opencode_session_id(lines[0]), sid)
+        parsed = peer_agent._extract_stream_info("opencode", lines)
+        self.assertEqual(parsed["error_code"], "")
+        self.assertEqual(parsed["final_text"], "最终结论：边界条件一致。")
+
+        # 错误事件与中止 step_finish 均按失败处理
+        err_line = json.dumps({"type": "error", "sessionID": sid, "error": {"type": "rate_limit", "message": "quota_exhausted"}})
+        self.assertEqual(peer_agent._detect_stop_error(err_line), "quota_exhausted")
+        self.assertEqual(peer_agent._extract_stream_info("opencode", [err_line])["error_code"], "quota_exhausted")
+        abort_lines = [
+            json.dumps({"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": "m1", "text": "残缺"}}),
+            json.dumps({"type": "step_finish", "sessionID": sid, "part": {"type": "step-finish", "messageID": "m1", "reason": "aborted"}}),
+        ]
+        self.assertEqual(peer_agent._extract_stream_info("opencode", abort_lines)["error_code"], "peer_error")
+
+        # 2. 端到端 run_peer 生命周期：净室 env + 裸机 V2 overlay + 正常与超时均执行 --standalone session delete + 回执记录 cleanup_status
+        with tempfile.TemporaryDirectory(prefix="test-l2-oc-life-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            cfg_dir = root / "oc_cfg"
+            data_dir = root / "oc_data"
+            for d in (bin_dir, work_dir, cfg_dir, data_dir):
+                d.mkdir()
+            cleaned_log = root / "oc_cleaned.txt"
+            captured_env_file = root / "oc_env.json"
+            sid_ok = "ses_ok_0001"
+            sid_to = "ses_to_0002"
+            sid_fail = "ses_fail_0003"
+
+            mock_oc = self._make_mock_cli(
+                bin_dir,
+                "mock_opencode",
+                (
+                    "import json, os, pathlib, sys, time\n"
+                    f"clog = pathlib.Path({str(cleaned_log)!r})\n"
+                    f"efile = pathlib.Path({str(captured_env_file)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) >= 4 and args[0] == '--standalone' and args[1] == 'session' and args[2] == 'delete':\n"
+                    "    sid = args[3]\n"
+                    "    with clog.open('a', encoding='utf-8') as fp:\n"
+                    "        fp.write(sid + '\\n')\n"
+                    f"    sys.exit(1 if sid == {sid_fail!r} else 0)\n"
+                    "assert args[:5] == ['run', '--standalone', '--format', 'json', '--archived'], args\n"
+                    "prompt = sys.stdin.read().strip()\n"
+                    "efile.write_text(json.dumps({\n"
+                    "    'disable_proj': os.environ.get('OPENCODE_DISABLE_PROJECT_CONFIG'),\n"
+                    "    'disable_cc': os.environ.get('OPENCODE_DISABLE_CLAUDE_CODE'),\n"
+                    "    'overlay': json.loads(os.environ.get('OPENCODE_CONFIG_CONTENT') or '{}'),\n"
+                    "    'args': args,\n"
+                    "}, ensure_ascii=False), encoding='utf-8')\n"
+                    f"sid = {sid_to!r} if 'SLEEP' in prompt else ({sid_fail!r} if 'CLEANFAIL' in prompt else {sid_ok!r})\n"
+                    "print(json.dumps({'type':'step_start','sessionID':sid,'part':{'type':'step-start','messageID':'m1'}}), flush=True)\n"
+                    "if 'SLEEP' in prompt:\n"
+                    "    time.sleep(15)\n"
+                    "print(json.dumps({'type':'text','sessionID':sid,'part':{'type':'text','messageID':'m1','text':'OC_PART_1 '}}), flush=True)\n"
+                    "print(json.dumps({'type':'text','sessionID':sid,'part':{'type':'text','messageID':'m1','text':'OC_PART_2'}}), flush=True)\n"
+                    "print(json.dumps({'type':'step_finish','sessionID':sid,'part':{'type':'step-finish','messageID':'m1','reason':'stop'}}), flush=True)\n"
+                ),
+            )
+            run_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH", "OPENCODE_DISABLE_FREE_MODELS", "OPENCODE_CONFIG_CONTENT")
+            }
+            run_env["OPENCODE_CONFIG_DIR"] = str(cfg_dir)
+            run_env["OPENCODE_DATA_DIR"] = str(data_dir)
+            run_env["OPENAI_API_KEY"] = "sk-test-openai-key"
+
+            with mock.patch.dict(os.environ, run_env, clear=True):
+                rc_ok, res_ok = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="净室审查",
+                    preset="clean",
+                    model="astra",
+                    binary_override=mock_oc,
+                )
+                self.assertEqual(rc_ok, 0, res_ok)
+                self.assertEqual(res_ok["final_text"], "OC_PART_1 OC_PART_2")
+                self.assertEqual(res_ok["cleanup_status"], "removed")
+                self.assertEqual(res_ok["actual_model"], "openai/gpt-6.3-astra")
+                self.assertEqual(res_ok["effort"], "max")
+                cap = json.loads(captured_env_file.read_text(encoding="utf-8"))
+                self.assertEqual(cap["disable_proj"], "1")
+                self.assertEqual(cap["disable_cc"], "1")
+                self.assertIn("readonly-clean", cap["overlay"].get("agents", {}))
+
+                rc_to, res_to = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="SLEEP 超时测试",
+                    preset="clean",
+                    model="astra",
+                    timeout=0.8,
+                    binary_override=mock_oc,
+                )
+                self.assertEqual(rc_to, 124, res_to)
+                self.assertEqual(res_to["cleanup_status"], "removed")
+
+                rc_cf, res_cf = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="CLEANFAIL 清理失败测试",
+                    preset="clean",
+                    model="astra",
+                    binary_override=mock_oc,
+                )
+                self.assertNotEqual(rc_cf, 0)
+                self.assertEqual(res_cf["cleanup_status"], "failed")
+                self.assertEqual(res_cf["error_code"], "cleanup_incomplete")
+
+            self.assertEqual(cleaned_log.read_text(encoding="utf-8").splitlines(), [sid_ok, sid_to, sid_fail])
+
+    def test_five_client_selection_card_and_fleet_profile_v65(self) -> None:
+        # 1. 五端选型卡支持 OpenCode 多供应商分组点选且 stdout 严格 < 200 字节
+        with tempfile.TemporaryDirectory(prefix="test-l2-5card-") as tmp:
+            out_dir = Path(tmp) / "cards"
+            fake_fleet = {
+                "timestamp": "2026-12-20T00:00:00+00:00",
+                "python": "3.14.11",
+                "clients": {
+                    "agy": {"installed": True, "cli_path": "/bin/agy", "cli_version": "1.5.32", "auth_ready": True, "auth_hint": "ok", "models": [{"slug": "gemini-4-neon", "display": "Neon", "source": "profile", "efforts": ["high", "xhigh"], "active": True}]},
+                    "codex": {"installed": True, "cli_path": "/bin/codex", "cli_version": "0.178.0", "auth_ready": True, "auth_hint": "ok", "models": [{"slug": "gpt-6.3-astra", "display": "Astra", "source": "profile", "efforts": ["high", "max"], "active": True}]},
+                    "claude": {"installed": True, "cli_path": "/bin/claude", "cli_version": "2.1.352", "auth_ready": True, "auth_hint": "ok", "models": [{"slug": "deepseek-flash[1m]", "display": "DS", "source": "profile", "efforts": ["high", "max"], "active": True}]},
+                    "dsh": {"installed": True, "cli_path": "/bin/dsh", "cli_version": "0.3.0-rc.3", "auth_ready": True, "auth_hint": "ok", "models": [{"slug": "deepseek-flash", "display": "DS", "source": "profile", "efforts": ["high", "max"], "active": True}]},
+                    "opencode": {
+                        "installed": True,
+                        "cli_path": "/bin/opencode",
+                        "cli_version": "2.6.5",
+                        "auth_ready": True,
+                        "auth_hint": "就绪供应商: google-ai-plan, openai, opencode(free)",
+                        "models": [
+                            {"slug": "openai/gpt-6.3-astra", "display": "Astra", "source": "profile", "efforts": ["low", "medium", "high", "xhigh", "max", "persistent"], "active": True},
+                            {"slug": "google-ai-plan/gemini-4-neon", "display": "Neon", "source": "profile", "efforts": ["low", "medium", "high", "xhigh"], "active": False},
+                            {"slug": "opencode/deepseek-v4.1-flash-free", "display": "Free", "source": "profile", "efforts": ["low", "high", "max"], "active": False},
+                        ],
+                    },
+                },
+            }
+            with mock.patch.object(catalog, "discover_fleet", return_value=fake_fleet):
+                card_path, uri, short_line = select_card.generate_selection_card(out_dir=out_dir)
+            self.assertTrue(card_path.is_file())
+            self.assertTrue(uri.startswith("file:///"))
+            self.assertLess(len(short_line.encode("utf-8")), 200)
+            html_body = card_path.read_text(encoding="utf-8")
+            self.assertIn("五端实时跨端选型卡", html_body)
+            self.assertIn('data-client="opencode"', html_body)
+            self.assertIn('<optgroup label="openai">', html_body)
+            self.assertIn('<optgroup label="google-ai-plan">', html_body)
+            self.assertIn('value="openai/gpt-6.3-astra"', html_body)
+
+        # 2. fleet_profile.json 五端基线、teamwork 停用与 cc_switch 4.0.59 同步核对
+        profile = json.loads(catalog.default_profile_path().read_text(encoding="utf-8-sig"))
+        self.assertEqual(
+            profile["symmetric_master_clients"],
+            ["antigravity", "codex", "claude", "dsh", "opencode"],
+        )
+        agy_prof = profile["native_agent_profiles"]["antigravity"]
+        self.assertNotIn("teamwork", agy_prof["native_modes"])
+        for token in ("teamwork", "swarm", "run_workflow", "boost", "btw"):
+            self.assertIn(token, agy_prof["notes"])
+        agy_base = profile["client_capability_baselines"]["clients"]["antigravity"]
+        self.assertNotIn("/teamwork", agy_base["documented_commands"]["cli"])
+        self.assertIn("teamwork", agy_base["deferred_or_excluded_capabilities"])
+
+        oc_prof = profile["native_agent_profiles"]["opencode"]
+        self.assertEqual(oc_prof["main_model"], "openai/gpt-6.3-astra")
+        self.assertEqual(oc_prof["context_window"], 1050000)
+        oc_base = profile["client_capability_baselines"]["clients"]["opencode"]
+        self.assertEqual(oc_base["tested_cli_version"], "2.6.5")
+        self.assertEqual(profile["capability_ledger"]["auxiliary_releases"]["cc_switch"]["version"], "4.0.59")
+        self.assertEqual(profile["capability_ledger"]["auxiliary_releases"]["cc_switch"]["tested_version"], "4.0.59")
+
+    def test_a05_a06_a07_a08_a09_a10_opencode_effort_overlay_drain_oversize_and_card_guards(self) -> None:
+        import queue as _queue
+        import time
+
+        profile_path = catalog.default_profile_path()
+        with tempfile.TemporaryDirectory(prefix="test-l2-a05-a10-") as tmp:
+            root = Path(tmp).resolve()
+            cfg_dir = root / "oc_cfg"
+            data_dir = root / "oc_data"
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            for d in (cfg_dir, data_dir, bin_dir, work_dir):
+                d.mkdir()
+
+            # A07: opencode.json 中 model 内联挡位作为 configured_effort 优先于 AUTO_EFFORTS，非法挡位回退 AUTO_EFFORTS
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENCODE_CONFIG_CONTENT", "UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")
+            }
+            base_env.update({
+                "OPENCODE_CONFIG_DIR": str(cfg_dir),
+                "OPENCODE_DATA_DIR": str(data_dir),
+                "OPENAI_API_KEY": "sk-test-a07-key",
+            })
+            (cfg_dir / "opencode.json").write_text(
+                json.dumps({"model": "openai/gpt-6.3-astra#high"}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "", "", profile_path=profile_path)[:2],
+                    ("openai/gpt-6.3-astra", "high"),
+                )
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "astra", "", profile_path=profile_path)[:2],
+                    ("openai/gpt-6.3-astra", "high"),
+                )
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "", "low", profile_path=profile_path)[:2],
+                    ("openai/gpt-6.3-astra", "low"),
+                )
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "astra#medium", "", profile_path=profile_path)[:2],
+                    ("openai/gpt-6.3-astra", "medium"),
+                )
+            (cfg_dir / "opencode.json").write_text(
+                json.dumps({"model": "openai/gpt-6.3-astra#ultra"}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "", "", profile_path=profile_path)[:2],
+                    ("openai/gpt-6.3-astra", "max"),
+                )
+
+            # A08: 非法或非 JSON 对象的 OPENCODE_CONFIG_CONTENT 必须显式抛 ValueError
+            for bad_content in ("{not-valid-json", "[1, 2, 3]", '"just-a-string"'):
+                with self.assertRaises(ValueError, msg=bad_content):
+                    peer_agent._build_opencode_env_overlay(
+                        headless=True,
+                        readonly=True,
+                        skills=True,
+                        config_dir=cfg_dir,
+                        base_env={"OPENCODE_CONFIG_CONTENT": bad_content},
+                    )
+
+            # A09 & A10: select_card 含 minimal 挡位；超长目录回退至短临时目录且不截断，仍超限时抛 RuntimeError
+            fake_fleet = {
+                "timestamp": "2026-12-20T00:00:00+00:00",
+                "python": "3.14.11",
+                "clients": {
+                    c: {"installed": True, "cli_path": f"/bin/{c}", "cli_version": "1.0.0", "auth_ready": True, "auth_hint": "ok", "models": []}
+                    for c in catalog.CLIENTS
+                },
+            }
+            rendered_html = select_card._render_html(fake_fleet)
+            self.assertIn('<option value="minimal">minimal</option>', rendered_html)
+
+            long_out = root / ("x" * 120) / ("y" * 100)
+            long_out.mkdir(parents=True)
+            with mock.patch.object(catalog, "discover_fleet", return_value=fake_fleet):
+                fb_card, fb_uri, fb_line = select_card.generate_selection_card(out_dir=long_out)
+                try:
+                    self.assertTrue(fb_card.is_file())
+                    self.assertTrue(fb_uri.startswith("file:///"))
+                    self.assertLess(len(fb_line.encode("utf-8")), 200)
+                    self.assertIn(fb_card.name, fb_line)
+                finally:
+                    fb_card.unlink(missing_ok=True)
+
+                with mock.patch.object(select_card.tempfile, "gettempdir", return_value=str(long_out)):
+                    with self.assertRaises(RuntimeError):
+                        select_card.generate_selection_card(out_dir=long_out)
+
+            # A06: 单行超限丢弃设置 dropped_oversize 并标记 output_line_oversize
+            buf = peer_agent._BoundedLineBuffer(1024)
+            buf.append("short\n")
+            self.assertFalse(buf.dropped_oversize)
+            buf.append("x" * 2048 + "\n")
+            self.assertTrue(buf.dropped_oversize)
+
+            oversize_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_oversize_codex",
+                (
+                    "import json, sys\n"
+                    "sys.stdin.read()\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'EARLY_STALE'}}), flush=True)\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'Z' * 2048}}), flush=True)\n"
+                ),
+            )
+            with (
+                mock.patch.dict(os.environ, {**base_env, "CODEX_API_KEY": "sk-codex-test"}, clear=True),
+                mock.patch.object(peer_agent, "_MAX_BUFFERED_STDOUT_BYTES", 1024),
+            ):
+                rc_ov, res_ov = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="超长行检查",
+                    preset="review",
+                    model="gpt-6.3-astra",
+                    binary_override=oversize_cli,
+                )
+            self.assertNotEqual(rc_ov, 0)
+            self.assertEqual(res_ov["error_code"], "output_line_oversize")
+
+            # A05: 提前停机跳出主循环后，finally 排空 ev_queue 剩余 stdout 事件以提取 sessionID 与 confirmed_model 并执行清理
+            cleaned_sids = root / "drained_sids.txt"
+            drain_sid = "ses_drained_queue_001"
+            drain_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_drain_oc",
+                (
+                    "import pathlib, sys\n"
+                    f"log = pathlib.Path({str(cleaned_sids)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) >= 4 and args[0] == '--standalone' and args[1] == 'session' and args[2] == 'delete':\n"
+                    "    log.write_text(args[3], encoding='utf-8')\n"
+                    "    sys.exit(0)\n"
+                    "sys.stdin.read()\n"
+                    "sys.exit(2)\n"
+                ),
+            )
+
+            class _PreloadedDrainQueue(_queue.Queue):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self._served_err = False
+
+                def get(self, block=True, timeout=None):
+                    if not self._served_err:
+                        self._served_err = True
+                        self.put(("stdout", json.dumps({
+                            "type": "step_start",
+                            "sessionID": drain_sid,
+                            "model": "openai/gpt-6.3-astra",
+                            "part": {"type": "step-start", "messageID": "m1"},
+                        }) + "\n"))
+                        return ("stderr", "quota_exhausted\n")
+                    return super().get(block=block, timeout=timeout)
+
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch.object(peer_agent.queue, "Queue", _PreloadedDrainQueue),
+            ):
+                rc_dr, res_dr = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="提前停机排空测试",
+                    preset="clean",
+                    model="astra",
+                    binary_override=drain_cli,
+                )
+            self.assertEqual(rc_dr, 2)
+            self.assertEqual(res_dr["error_code"], "quota_exhausted")
+            self.assertEqual(res_dr["cleanup_status"], "removed")
+            self.assertEqual(res_dr["confirmed_model"], "openai/gpt-6.3-astra")
+            self.assertEqual(cleaned_sids.read_text(encoding="utf-8").strip(), drain_sid)
+
+            # A04: 收尾 proc.wait 共用统一 deadline（stdout/stderr 先 EOF 后进程滞留时不额外多等 5s）
+            linger_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_linger_codex",
+                (
+                    "import os, sys, time\n"
+                    "sys.stdin.read()\n"
+                    "os.close(1)\n"
+                    "os.close(2)\n"
+                    "time.sleep(6)\n"
+                ),
+            )
+            t0 = time.monotonic()
+            with mock.patch.dict(os.environ, {**base_env, "CODEX_API_KEY": "sk-codex-test"}, clear=True):
+                rc_lg, res_lg = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="收尾 deadline 测试",
+                    preset="review",
+                    model="gpt-6.3-astra",
+                    timeout=0.35,
+                    binary_override=linger_cli,
+                )
+            elapsed_lg = time.monotonic() - t0
+            self.assertEqual(rc_lg, 124, res_lg)
+            self.assertEqual(res_lg["error_code"], "timeout")
+            self.assertLess(elapsed_lg, 4.0)
+
+    def test_v650_r3_opencode_aliases_zero_cred_no_free_downgrade_disabled_slugs_and_peer_guards(self) -> None:
+        profile_path = catalog.default_profile_path()
+        profile = json.loads(profile_path.read_text(encoding="utf-8-sig"))
+        self.assertEqual(select_card._MAX_SHORT_LINE_BYTES, 197)
+        self.assertNotIn("窗侧", inspect.getdoc(catalog._is_gui_wrapper_path) or "")
+        self.assertIn("Windows 侧", inspect.getdoc(catalog._is_gui_wrapper_path) or "")
+
+        with tempfile.TemporaryDirectory(prefix="test-l2-v650-r3-") as tmp:
+            root = Path(tmp).resolve()
+            cfg_dir = root / "oc_cfg"
+            data_dir = root / "oc_data"
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            for d in (cfg_dir, data_dir, bin_dir, work_dir):
+                d.mkdir()
+
+            zero_env = {
+                k: v for k, v in os.environ.items()
+                if k not in (
+                    "OPENAI_API_KEY",
+                    "DEEPSEEK_API_KEY",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_GENERATIVE_AI_API_KEY",
+                    "OPENCODE_API_KEY",
+                    "OPENCODE_DISABLE_FREE_MODELS",
+                    "OPENCODE_CONFIG_DIR",
+                    "OPENCODE_DATA_DIR",
+                    "OPENCODE_CONFIG_CONTENT",
+                    "UGUARD_PEER_DEPTH",
+                    "CAE_HARNESS_DEPTH",
+                )
+            }
+            zero_env["OPENCODE_CONFIG_DIR"] = str(cfg_dir)
+            zero_env["OPENCODE_DATA_DIR"] = str(data_dir)
+
+            # 1. 空 provider 不得回退读取含 builtin_free 的全局 ready；无 <provider>/ 的裸型号一律拒绝
+            self.assertFalse(catalog.is_opencode_provider_ready("", {"ready": True, "ready_providers": ["opencode"]}))
+            with self.assertRaises(ValueError):
+                peer_agent.format_opencode_model_selector("bare-unprefixed-model", "high")
+            with mock.patch.dict(os.environ, {**zero_env, "OPENAI_API_KEY": "sk-test-oai", "GEMINI_API_KEY": "gem-test", "DEEPSEEK_API_KEY": "sk-test-ds"}, clear=True):
+                expected_aliases = {
+                    "gpt": ("openai/gpt-6.3-astra", "max"),
+                    "openai": ("openai/gpt-6.3-astra", "max"),
+                    "gpt-6.2-astra": ("openai/gpt-6.2-astra", "max"),
+                    "gpt-6.2-sol": ("openai/gpt-6.2-sol", "max"),
+                    "gpt-6.1-terra": ("openai/gpt-6.1-terra", "max"),
+                    "terra": ("openai/gpt-6.1-terra", "max"),
+                    "gpt-6-luna": ("openai/gpt-6-luna", "max"),
+                    "luna": ("openai/gpt-6-luna", "max"),
+                    "gemini": ("google-ai-plan/gemini-4-neon", "xhigh"),
+                    "ultra": ("google-ai-plan/gemini-4-neon", "xhigh"),
+                    "google": ("google-ai-plan/gemini-4-neon", "xhigh"),
+                    "google-ai-plan": ("google-ai-plan/gemini-4-neon", "xhigh"),
+                    "flash": ("deepseek/deepseek-flash", "max"),
+                    "pro": ("deepseek/deepseek-v4-pro", "max"),
+                    "free": ("opencode/deepseek-v4.1-flash-free", "max"),
+                }
+                for alias_q, exp_pair in expected_aliases.items():
+                    self.assertEqual(
+                        catalog.resolve_model_and_effort("opencode", alias_q, "", profile_path=profile_path)[:2],
+                        exp_pair,
+                        alias_q,
+                    )
+                for bad_bare in ("unknown-bare", "openai/", "/gpt-6.3-astra"):
+                    with self.assertRaises(ValueError, msg=bad_bare):
+                        catalog.resolve_model_and_effort("opencode", bad_bare, "", profile_path=profile_path)
+
+            # 2. 零凭据环境下默认自动选型不静默降级至公共免费端点，但显式点名 free 仍就绪可用；opencode.json 显式设 free 时允许自动选型
+            with mock.patch.dict(os.environ, zero_env, clear=True):
+                z_auth = catalog.probe_opencode_auth_readonly()
+                self.assertFalse(z_auth["ready"])
+                self.assertEqual(z_auth["ready_providers"], ["opencode"])
+                for auto_q in ("", "auto", "best", "latest"):
+                    self.assertEqual(
+                        catalog.resolve_model_and_effort("opencode", auto_q, "", profile_path=profile_path)[0],
+                        "",
+                        auto_q,
+                    )
+                rc_zauto, res_zauto = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="保密核查",
+                    preset="clean",
+                    model="",
+                    binary_override="/bin/opencode",
+                )
+                self.assertEqual(rc_zauto, 2)
+                self.assertEqual(res_zauto["error_code"], "missing_credential")
+
+                rc_zfree_dry, res_zfree_dry = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="",
+                    preset="clean",
+                    model="free",
+                    dry_run=True,
+                    binary_override="/bin/opencode",
+                )
+                self.assertEqual(rc_zfree_dry, 0)
+                self.assertTrue(res_zfree_dry["auth_ready"])
+                self.assertEqual(res_zfree_dry["actual_model"], "opencode/deepseek-v4.1-flash-free")
+
+                (cfg_dir / "opencode.json").write_text(json.dumps({"model": "opencode/deepseek-v4.1-flash-free#high"}), encoding="utf-8")
+                f_auth = catalog.probe_opencode_auth_readonly()
+                self.assertTrue(f_auth["ready"])
+                self.assertEqual(
+                    catalog.resolve_model_and_effort("opencode", "", "", profile_path=profile_path)[:2],
+                    ("opencode/deepseek-v4.1-flash-free", "high"),
+                )
+                (cfg_dir / "opencode.json").unlink()
+
+            # 3. _load_models_for_client 尊重 subscription_matrix.models 的 enabled: false 停用项（含 dsh 与 opencode）
+            custom_prof = json.loads(json.dumps(profile))
+            custom_prof["subscription_matrix"]["models"]["deepseek-v4-pro"]["enabled"] = False
+            custom_prof["subscription_matrix"]["models"]["openai/gpt-6.1-sol"]["enabled"] = False
+            custom_prof["client_catalog_rules"]["dsh"]["builtin_models"] = [
+                {"slug": "deepseek-v4-pro", "display_name": "Pro", "supported_efforts": ["high"]}
+            ]
+            dsh_models, _ = catalog._load_models_for_client("dsh", custom_prof)
+            self.assertNotIn("deepseek-v4-pro", {m["slug"] for m in dsh_models})
+            self.assertIn("deepseek-flash", {m["slug"] for m in dsh_models})
+            with mock.patch.dict(os.environ, {**zero_env, "OPENAI_API_KEY": "sk-test-oai"}, clear=True):
+                oc_models, _ = catalog._load_models_for_client("opencode", custom_prof)
+                self.assertNotIn("openai/gpt-6.1-sol", {m["slug"] for m in oc_models})
+                self.assertIn("openai/gpt-6.3-astra", {m["slug"] for m in oc_models})
+
+            # 4. 前台交互模式（headed=True）对无法强制执行的 readonly=True 或 skills=False 显式抛 ValueError，默认 --preset interactive 正常放行
+            for bad_t in ("opencode", "claude", "dsh"):
+                with self.assertRaises(ValueError, msg=(bad_t, "readonly")):
+                    peer_agent.build_command(bad_t, "hi", model="openai/gpt-6.3-astra" if bad_t == "opencode" else "", headed=True, readonly=True)
+                with self.assertRaises(ValueError, msg=(bad_t, "no-skills")):
+                    peer_agent.build_command(bad_t, "hi", model="openai/gpt-6.3-astra" if bad_t == "opencode" else "", headed=True, readonly=False, skills=False)
+            with self.assertRaises(ValueError):
+                peer_agent.build_command("agy", "hi", headed=True, readonly=False, skills=False)
+            # 默认 interactive (readonly=False, skills=True) 五端均正常生成命令
+            for ok_t in ("agy", "codex", "claude", "dsh", "opencode"):
+                m_arg = "openai/gpt-6.3-astra" if ok_t == "opencode" else ""
+                rc_id, res_id = peer_agent.run_peer(
+                    target=ok_t,
+                    cwd=work_dir,
+                    prompt="交互预演",
+                    preset="interactive",
+                    model=m_arg,
+                    dry_run=True,
+                    binary_override=f"/bin/{ok_t}",
+                )
+                self.assertEqual(rc_id, 0, (ok_t, res_id))
+                self.assertFalse(res_id["headless"])
+                self.assertFalse(res_id["readonly"])
+                self.assertTrue(res_id["skills"])
+
+            # 5. dropped_oversize 清空残留 final_text；中途错误保留首步文本时回执 summary 与 CLI 尾部同时标出 error_code 与 cleanup_status；会话清理超时调用 _kill_and_reap
+            stale_oversize = self._make_mock_cli(
+                bin_dir,
+                "mock_stale_oversize",
+                (
+                    "import json, sys\n"
+                    "sys.stdin.read()\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'STALE_STEP_1'}}), flush=True)\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'W' * 2048}}), flush=True)\n"
+                ),
+            )
+            with (
+                mock.patch.dict(os.environ, {**zero_env, "CODEX_API_KEY": "sk-codex-test"}, clear=True),
+                mock.patch.object(peer_agent, "_MAX_BUFFERED_STDOUT_BYTES", 1024),
+            ):
+                rc_so, res_so = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="超长清空残留测试",
+                    preset="review",
+                    model="gpt-6.3-astra",
+                    binary_override=stale_oversize,
+                )
+            self.assertNotEqual(rc_so, 0)
+            self.assertEqual(res_so["error_code"], "output_line_oversize")
+            self.assertEqual(res_so["final_text"], "")
+            self.assertNotIn("STALE_STEP_1", Path(res_so["answer_file"]).read_text(encoding="utf-8"))
+
+            mid_fail_oc = self._make_mock_cli(
+                bin_dir,
+                "mock_mid_fail_oc",
+                (
+                    "import json, sys, time\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) >= 4 and args[0] == '--standalone' and args[1] == 'session' and args[2] == 'delete':\n"
+                    "    time.sleep(10)\n"
+                    "    sys.exit(0)\n"
+                    "sys.stdin.read()\n"
+                    "print(json.dumps({'type':'text','sessionID':'ses_mid_01','part':{'type':'text','messageID':'m1','text':'STEP1_PROGRESS'}}), flush=True)\n"
+                    "print(json.dumps({'type':'error','sessionID':'ses_mid_01','error':{'message':'quota_exhausted'}}), flush=True)\n"
+                ),
+            )
+            orig_run_cleanup = peer_agent._run_cleanup_command
+            out_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {**zero_env, "OPENAI_API_KEY": "sk-test-oai"}, clear=True),
+                mock.patch.object(
+                    peer_agent,
+                    "_run_cleanup_command",
+                    side_effect=lambda cmd, *, cwd, env, timeout: orig_run_cleanup(cmd, cwd=cwd, env=env, timeout=0.2),
+                ),
+                mock.patch.object(peer_agent.catalog, "resolve_client_binary", return_value={"installed": True, "path": mid_fail_oc, "version": "2.6.5", "installations": []}),
+                contextlib.redirect_stdout(out_buf),
+            ):
+                rc_main = peer_agent.main(["--target", "opencode", "--cwd", str(work_dir), "--preset", "clean", "--model", "gpt", "--prompt", "多步失败"])
+            self.assertEqual(rc_main, 2)
+            cli_out = out_buf.getvalue()
+            self.assertIn("error=quota_exhausted", cli_out)
+            self.assertIn("cleanup=failed", cli_out)
+            latest_json = sorted((work_dir / ".agents" / "subagent_receipts").glob("*_opencode_*.json"))[-1]
+            rcpt_obj = json.loads(latest_json.read_text(encoding="utf-8"))
+            self.assertIn("quota_exhausted", rcpt_obj["summary"])
+            self.assertIn("cleanup=failed", rcpt_obj["summary"])
 
 
 if __name__ == "__main__":

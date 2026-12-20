@@ -11,45 +11,54 @@ facets:
   - diff_geom_measure
   - functional_metric_space
   - logic_identifiability
+  - measure_stochastic
   - param_manifold_nlp
   - rational_mechanics
+  - statistical_thermodynamics
 throughlines:
   - cost_vs_cert
   - error_residual
+  - finite_machine
   - knowability
 concept_cids:
-  - h_df7fe1f38a24
-  - h_3ec7b40404a9
-  - h_e136455a55e0
-  - h_1f36fc81e960
-  - h_554e34ca71b8
-  - h_a71e7749a099
-  - h_719277e032df
-  - h_c4c75041dee4
-  - h_64c26f9ab2d1
-  - h_9998e7f566c9
-  - h_3e4f70e9792f
-  - h_e38e456e6c39
-  - h_e7d159b35804
+  - h_89630f8982a9
+  - h_0058269026a7
+  - h_964a359c6c06
+  - h_70cefabb32d5
+  - h_3f60c3a806f8
+  - h_e857475a3a7d
+  - h_fd2b8a313c3a
+  - h_688e75054fe1
+  - h_43e7967df328
+  - h_e6c89b70a379
+  - h_dfe7d9373465
+  - h_1d448ba32dd8
+  - h_34e83f50df1b
   - h_6b5d2ce61a8e
-  - h_d46cd8ceb2ee
-  - h_f1caa7be57ac
-  - h_446cc53cf11d
-  - h_061ec788b693
-  - h_9b284c897341
-  - h_b170913cc7db
+  - h_237f8bdffb7b
+  - h_577956824fcf
+  - h_9f3409eeb62c
+  - h_c8b09008c714
+  - h_b4aeac3d367a
+  - h_1e2bf52df66d
+  - h_03cc434b9b5c
   - h_b05fd8db5d24
   - h_5d1fef0e3246
   - h_ed257c2aebd5
-  - h_618ba85c37cf
-  - h_e203101461d0
-  - h_e77307d08b02
-  - h_b8a68392f518
-  - h_242e04334352
-  - h_6d6ba318ddb6
-  - h_db447337a75e
-  - h_921e38066df9
-  - h_6adfbdb8451d
+  - h_4f705c58d190
+  - h_044f9f617e6f
+  - h_4cdf3d511a30
+  - h_c3876c93bfb1
+  - h_149911eb4fe1
+  - h_a36fd58c4efc
+  - h_8d3d40596e5b
+  - h_b1aee88d80fa
+  - h_bfbe3ee17b31
+  - h_714f7e488b69
+  - h_575cdbf8a7e4
+  - h_59f433edc5ac
+  - h_668ba258d549
+  - h_c12701497d29
 case_ids:
   - CAE-AX-0045
   - CAE-AX-0046
@@ -82,6 +91,11 @@ case_ids:
   - CAE-AX-0121
   - CAE-AX-0122
   - CAE-AX-0123
+  - CAE-AX-0149
+  - CAE-AX-0150
+  - CAE-AX-0151
+  - CAE-AX-0152
+  - CAE-AX-0153
 lean_theorems:
   - CaeAxioms.Core.positiveVolumeRegion_vol_ne_zero
   - CaeAxioms.Core.adjacent_control_volume_flux_cancels
@@ -112,33 +126,46 @@ lean_theorems:
   - CaeAxioms.Core.measurable_eos_subdomain_closure_preservation
   - CaeAxioms.Core.rev_scale_separated_anisotropic_tensor_dissipation
   - CaeAxioms.Witnesses.conserved_energy_subterm_recovery_vs_loss_witness
-  - CaeAxioms.Generated.thm_h_618ba85c37cf
+  - CaeAxioms.Generated.thm_h_4f705c58d190
   - CaeAxioms.Core.many_to_one_indistinguishable
   - CaeAxioms.Witnesses.conjugate_one_sided_boundary_nonclosure_witness
   - CaeAxioms.Witnesses.conserved_inventory_prefix_safe_horizon_breach_witness
-  - CaeAxioms.Generated.thm_h_b8a68392f518
+  - CaeAxioms.Generated.thm_h_c3876c93bfb1
   - CaeAxioms.Witnesses.intervened_pulse_trajectory_not_autonomous_stability_witness
   - CaeAxioms.Core.piecewise_telescoping_jump_identity
   - CaeAxioms.Witnesses.discontinuous_weight_inside_divergence_spurious_jump_witness
   - CaeAxioms.Witnesses.zero_interior_viscosity_loses_second_order_shear_witness
-  - CaeAxioms.Generated.thm_h_6d6ba318ddb6
+  - CaeAxioms.Generated.thm_h_a36fd58c4efc
   - CaeAxioms.Witnesses.double_counted_equivalence_source_term_breaks_conservation_witness
   - CaeAxioms.Witnesses.inviscid_multivalued_weak_solution_selection_witness
   - CaeAxioms.Witnesses.overdetermined_similarity_groups_low_dof_witness
   - CaeAxioms.Witnesses.degenerate_steady_slice_argmin_false_dynamic_equiv_witness
   - CaeAxioms.Witnesses.disjoint_eos_subdomain_cross_regime_mismatch_witness
-  - CaeAxioms.Generated.thm_h_db447337a75e
+  - CaeAxioms.Generated.thm_h_8d3d40596e5b
   - CaeAxioms.Witnesses.small_margin_perturbation_exits_safe_subdomain_witness
   - CaeAxioms.Witnesses.oblique_rank_one_tensor_truncation_and_negative_inv_dissipation_witness
-  - CaeAxioms.Generated.thm_h_6adfbdb8451d
+  - CaeAxioms.Generated.thm_h_bfbe3ee17b31
   - CaeAxioms.Witnesses.non_exact_path_integral_breaks_state_function_witness
   - CaeAxioms.Witnesses.two_distinct_closures_same_balance_witness
+  - CaeAxioms.Core.static_ensemble_and_zero_measure_pointwise_contradict
+  - CaeAxioms.Core.incompatible_hypotheses_explode
+  - CaeAxioms.Witnesses.static_ensemble_time_derivative_domain_mismatch_witness
+  - CaeAxioms.Core.phase_reference_affine_shift_intensive_diff_invariant
+  - CaeAxioms.Generated.thm_h_668ba258d549
+  - CaeAxioms.Witnesses.phase_reference_shift_corrupts_energy_jump_preserves_intensive_diff_witness
+  - CaeAxioms.Witnesses.sub_vmin_mesh_refinement_pointwise_eos_violation_witness
+  - CaeAxioms.Core.homogeneous_concave_entropy_intensive_potential_duality
+  - CaeAxioms.Generated.thm_h_59f433edc5ac
+  - CaeAxioms.Witnesses.conjugate_intensive_potential_psd_dissipation_and_duality_witness
+  - CaeAxioms.Core.conjugate_intensive_gradient_psd_vs_raw_mismatch
+  - CaeAxioms.Generated.thm_h_c12701497d29
+  - CaeAxioms.Witnesses.nonuniform_stiffness_raw_gradient_spurious_negative_dissipation_witness
 verification_status: "KERNEL_VERIFIED"
 ---
 
 # 专题六：连续介质子区域无伽利略依赖收支、运动奇异面跳跃与多相三类声速极限
 
-本专题汇编理性力学扇区（`rational_mechanics`）连续介质与多物理场可选建模假设（`H` 类）的形式签名、纵向推导与构造性反模型。全部 `H` 类结构均保留显式待定项，且与 `carrier_poly_vv` 严格正交隔离。上位 `rational_mechanics` 假设边界与禁入规则见 `template/skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md`。
+本专题汇编理性力学支线 A（`rational_mechanics`）与平衡统计热力学支线 B（`statistical_thermodynamics`）连续介质与多物理场可选建模假设（`H` 类）的形式签名、纵向推导与构造性反模型。双支线在上游严格正交并汇流于正测度闭合连续方程扇区（`continuous_dae_pde`）；全部 `H` 类结构均保留显式待定项，且与 `carrier_poly_vv` 严格正交隔离。上位双支线假设边界与防倒灌规则见 `template/skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md`。
 
 ## 一、连续介质子区域积分收支与伽利略不变性解耦
 
@@ -168,25 +195,27 @@ verification_status: "KERNEL_VERIFIED"
 
 - 凡推导控制体内部通量抵消的相继式，必须在 `H` 假设中登记 `PartitionedAdditiveBalanceHyp`，且禁止要求 `GalileanParallelAxisHyp`。
 
-## 二、运动奇异面法向动量跳跃
+## 二、运动奇异面通量跃度与法向动量跳跃
 
 ### 1. 形式签名与前提域
 
-- `MovingSurfaceJumpHyp`：建立在纯数学扇区的交换整环上，显式保留界面毛细与黏性法向应力源项端口 `surfaceSource`（$s_\sigma$），不将 $j \neq 0$ 硬编码进结构体：
+- `MovingSingularSurfaceFluxJumpHyp G A`（其中 `A : AdditiveCancelGroup G`）：建立在纯数学扇区的可消去交换加法群之上，统摄流体间断、固体应力波与电磁界面通量跃度，显式保留界面奇异源项 `surfaceSource`（$s_\sigma$）与法向扫掠项 `normalSweepTerm`（$W_n$）开放端口，不将非零迁移或零源条件硬编码进结构体：
 
-$$(\Delta p + s_\sigma)\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$$
+$$\mathrm{normalFluxJump} + \mathrm{surfaceSource} = \mathrm{normalSweepTerm} + \mathrm{extJump}$$
+
+- 在下游流体特化定理 `CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump` 中，将母假设实例化到交换整环 `IntegralDomain R` 与有序值域 `OrderedValueDomain R` 之上，令 $\mathrm{normalFluxJump} = \Delta p\,\rho_1\,\rho_2$、$\mathrm{normalSweepTerm} = 0$、$\mathrm{extJump} = j^2(\rho_1 - \rho_2)$，在 $s_\sigma = 0$ 时化为无分母一维无黏法向动量跳跃关系 $\Delta p\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$。
 
 ### 2. 定理与纵向推导关系
 
-- **零迁移相变极限兼容非空性**（`CaeAxioms.Core.movingSingularSurfaceFluxJumpHyp_nonempty`，`CAE-AX-0049`）：$j = 0,\ \Delta p = 0,\ s_\sigma = 0$ 为合法见证，无相变接触界面与该母假设完全兼容。
-- **无源非零通量异密度压力跳跃**（`CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump`，`CAE-AX-0050`）：当显式附加 $s_\sigma = 0$、$j \neq 0$、$\rho_1 \neq \rho_2$（且 $\rho_1, \rho_2$ 均为正密度）时，由整环无零因子律充分导出 $\rho_1 \neq 0,\ \rho_2 \neq 0$ 且 $\Delta p \neq 0$（从而反驳忽略对流项的静态等压断言 $\Delta p = 0$）。
+- **母假设非空见证与无源通量跃度恒等式**（`CaeAxioms.Core.movingSingularSurfaceFluxJumpHyp_nonempty`、`CaeAxioms.Core.singular_surface_flux_jump_identity`，`CAE-AX-0049`）：`movingSingularSurfaceFluxJumpHyp_nonempty` 在整数可消去加法群上以 $(\mathrm{extJump}, \mathrm{normalSweepTerm}, \mathrm{normalFluxJump}, \mathrm{surfaceSource}) = (2, 1, 3, 0)$（$3 + 0 = 1 + 2$）给出非空实例，同时该结构完全兼容 $j = 0,\ \Delta p = 0,\ s_\sigma = 0$ 的无相变接触界面极限；`singular_surface_flux_jump_identity` 导出无界面源时 $\mathrm{normalFluxJump} = \mathrm{normalSweepTerm} + \mathrm{extJump}$，以及一般情形下 $\mathrm{normalFluxJump} - (\mathrm{normalSweepTerm} + \mathrm{extJump}) = -\mathrm{surfaceSource}$。
+- **无源非零通量异密度压力跳跃**（`CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump`，`CAE-AX-0050`）：在交换整环与有序值域特化下，当显式附加 $s_\sigma = 0$、$j \neq 0$、$\rho_1 \neq \rho_2$（且 $\rho_1, \rho_2$ 均为正密度）时，由整环无零因子律充分导出 $\rho_1 \neq 0,\ \rho_2 \neq 0$ 且 $\Delta p \neq 0$（从而反驳忽略对流项的静态等压断言 $\Delta p = 0$）。
 
 ### 3. 构造性反模型与佯谬坐标分解表
 
 | 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
 | --- | --- | --- | --- |
-| `CAE-AX-0049` | `positive` | `—` | 兼容 $j = 0$ 接触间断的母假设非空见证：`CaeAxioms.Core.movingSingularSurfaceFluxJumpHyp_nonempty`、`CaeAxioms.Core.singular_surface_flux_jump_identity` |
-| `CAE-AX-0050` | `counterexample` | `target_claim` | 无源非零通量反驳静态等压断言：`CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump`——在 $s_\sigma = 0,\ j \neq 0,\ \rho_1 \neq \rho_2$ 充分条件下必然存在非零法向压跳 $\Delta p \neq 0$ |
+| `CAE-AX-0049` | `positive` | `—` | 可消去交换加法群运动奇异面通量跃度平衡母假设非空见证与零源跃度恒等式（兼容 $j = 0$ 接触间断极限）：`CaeAxioms.Core.movingSingularSurfaceFluxJumpHyp_nonempty`、`CaeAxioms.Core.singular_surface_flux_jump_identity` |
+| `CAE-AX-0050` | `counterexample` | `target_claim` | 交换整环特化无源非零通量反驳静态等压断言：`CaeAxioms.Core.sourceless_nonzero_flux_pressure_jump`——在 $s_\sigma = 0,\ j \neq 0,\ \rho_1 \neq \rho_2$ 充分条件下由 $\Delta p\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$ 导出非零法向压跳 $\Delta p \neq 0$ |
 
 ### 4. 核验判据
 
@@ -196,13 +225,13 @@ $$(\Delta p + s_\sigma)\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$$
 
 ### 1. 形式签名与前提域
 
-- `MeasurableEosClosureHyp`：可测状态映射 `obs` 下的单值本构闭合（同时覆盖固体应力—应变本构、流体物态方程与电磁介电本构），与输运黏性完全解耦。
+- `MeasurableEosClosureHyp`：可测状态映射 `obsState` 下的单值本构闭合（同时覆盖固体应力—应变本构、流体物态方程与电磁介电本构），与输运黏性完全解耦。
 - `SemidefiniteTransportHyp`：逐点耗散率非负，独立于状态本构，同时覆盖可逆零耗散分支与不可逆耗散分支。
 - `ConvexEntropyDissipationHyp`：基于纯数学扇区 `ConnectedConvexSpec` 的凸数学熵对单步耗散假设，用以替代含混的“热力学熵”表述。
 
 ### 2. 定理与纵向推导关系
 
-- **本构响应经可测态单值分解与商拉回桥接**（`CaeAxioms.Core.measurable_eos_factors_through_obs_state`、`CaeAxioms.Core.measurable_eos_induces_factors_through`）：若 $\mathrm{obs}(s(p_1)) = \mathrm{obs}(s(p_2))$，则闭合输出存在且两点输出严格相等，且闭合像谓词满足 `logic_identifiability` `FactorsThrough` 因式分解性质，排除同可测态隐蔽多值滞回。
+- **本构响应经可测态单值分解与商拉回桥接**（`CaeAxioms.Core.measurable_eos_factors_through_obs_state`、`CaeAxioms.Core.measurable_eos_induces_factors_through`）：若 $\mathrm{obsState}(s(p_1)) = \mathrm{obsState}(s(p_2))$，则闭合输出存在且两点输出严格相等，且闭合像谓词满足 `logic_identifiability` `FactorsThrough` 因式分解性质，排除同可测态隐蔽多值滞回。
 - **有限节点总耗散非负支配与可逆零耗散分支**（`CaeAxioms.Core.semidefinite_transport_integrated_nonneg`，`CAE-AX-0053`；`CaeAxioms.Core.reversible_transport_zero_integrated_dissipation`）：不可逆分支联合纯数学扇区的有限非负求和支配律证得总耗散非负且支配每点局部耗散（总耗散归零蕴涵每点局部耗散归零）；可逆零耗散分支在局部耗散率恒为零元时经微分几何扇区的区域零核求和引理 `zero_on_region_list_sum_zero` 直接推出积分耗散恒为零元（覆盖无黏可逆流动与超弹性可逆固体）。
 - **凸数学熵对单步耗散与开放端口本构插入误差界**（`CaeAxioms.Core.convex_entropy_step_dissipates`，`CAE-AX-0054`；`CaeAxioms.Core.coupled_balance_transport_entropy_error_bound`，`CAE-AX-0058`）：新状态停留在初值熵子水平集内且两点凸组合受加权均值控制；将演化末态本构通量 `fluxLaw u1` 插入开放通量端口 `plugOpenFluxPort` 并联合纯数学扇区 `CoerciveBridge` 强制转换后，由同一演化态同步导出并域广延量守恒、总耗散非负支配、熵子水平集保持与末态状态误差上界 $e(u_1) \le g(\phi(u_0))$。
 
@@ -212,7 +241,7 @@ $$(\Delta p + s_\sigma)\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$$
 | --- | --- | --- | --- |
 | `CAE-AX-0053` | `positive` | `—` | 状态本构与耗散输运正交解耦：`CaeAxioms.Core.measurable_eos_factors_through_obs_state`、`CaeAxioms.Core.measurable_eos_induces_factors_through`、`CaeAxioms.Core.semidefinite_transport_integrated_nonneg`、`CaeAxioms.Core.reversible_transport_zero_integrated_dissipation` |
 | `CAE-AX-0054` | `positive` | `—` | 凸数学熵对替代含混热力学熵：`CaeAxioms.Core.convex_entropy_step_dissipates`（可逆与不可逆分支由 `CaeAxioms.Core.reversible_transport_zero_integrated_dissipation` 显式区分） |
-| `CAE-AX-0058` | `positive` | `—` | 开放端口本构插入与强制桥接误差界：`CaeAxioms.Core.open_port_flux_insertion_conserves`、`CaeAxioms.Core.coupled_balance_transport_entropy_error_bound`——在输运定义域包含前提 `hTransSub` 下将演化态本构通量插入 `plugOpenFluxPort` 开放端口并联立非负输运耗散、凸数学熵与 `CoerciveBridge` 导出耦合误差上界（词条 `h_3e4f70e9792f`） |
+| `CAE-AX-0058` | `positive` | `—` | 开放端口本构插入与强制桥接误差界：`CaeAxioms.Core.open_port_flux_insertion_conserves`、`CaeAxioms.Core.coupled_balance_transport_entropy_error_bound`——在输运定义域包含前提 `hTransSub` 下将演化态本构通量插入 `plugOpenFluxPort` 开放端口并联立非负输运耗散、凸数学熵与 `CoerciveBridge` 导出耦合误差上界（词条 `h_dfe7d9373465`） |
 
 ### 4. 核验判据
 
@@ -223,7 +252,7 @@ $$(\Delta p + s_\sigma)\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$$
 ### 1. 形式签名与前提域
 
 - `PositiveMeasureRevHyp`：显式声明三尺度严格偏序 $0 < v_{\mathrm{micro}} < v_{\mathrm{REV}} \le V(K) \le v_{\mathrm{macro}}$。
-- `GuardedRegimeReductionHyp`（词条 `h_e7d159b35804`）：末端受限定工况约化叶节点假设（母平衡系统在显式区域约束零核限定条件 `regimeGuard` 下单向导出约化控制方程 `reducedEq`，统一覆盖等容无散、平面应变与准静态简化，严禁倒灌至开放通量端口或单场本构闭合假设）。
+- `GuardedRegimeReductionHyp`（词条 `h_34e83f50df1b`）：末端受限定工况约化叶节点假设（母平衡系统在显式区域约束零核限定条件 `regimeGuard` 下单向导出约化控制方程 `reducedEq`，统一覆盖等容无散、平面应变与准静态简化，严禁倒灌至开放通量端口或单场本构闭合假设）。
 - 两相可压缩混合物双弛豫通道参数：力学压力弛豫速率 $r_p$、相间热质迁移弛豫速率 $r_T$ 与波动频率 $\omega$。三类特征波速按极限次序严格分立：
   1. **全平衡声速 $c_e$**：$r_p \to \infty,\ r_T \to \infty$（相平衡曲面传播）；
   2. **Wood 声速 $c_W$**：$r_p \to \infty,\ r_T = 0$（力平衡且相间热质迁移冻结，满足 $c_e \le c_W$）；
@@ -261,20 +290,48 @@ $$(\Delta p + s_\sigma)\,\rho_1\,\rho_2 = j^2(\rho_1 - \rho_2)$$
 
 | 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
 | --- | --- | --- | --- |
-| `CAE-AX-0107` | `paradox` | `target_predicate` | 总机械能沿程净耗散非负与势能或静压分项顺流严格递增的表观冲突消解：`CaeAxioms.Core.conserved_total_dissipation_allows_subterm_recovery`、`CaeAxioms.Witnesses.conserved_energy_subterm_recovery_vs_loss_witness`、`CaeAxioms.Generated.thm_h_618ba85c37cf`——守恒总能量耗散与分项逆号恢复并存定理及总能 12→9、分项 2→5 构造见证 |
+| `CAE-AX-0107` | `paradox` | `target_predicate` | 总机械能沿程净耗散非负与势能或静压分项顺流严格递增的表观冲突消解：`CaeAxioms.Core.conserved_total_dissipation_allows_subterm_recovery`、`CaeAxioms.Witnesses.conserved_energy_subterm_recovery_vs_loss_witness`、`CaeAxioms.Generated.thm_h_4f705c58d190`——守恒总能量耗散与分项逆号恢复并存定理及总能 12→9、分项 2→5 构造见证 |
 | `CAE-AX-0108` | `fallacy` | `target_misattribution` | 误将含可逆动势能转换的单分项静压差当作纯不可逆阻力损失标定：`CaeAxioms.Core.conserved_total_dissipation_allows_subterm_recovery`、`CaeAxioms.Witnesses.conserved_energy_subterm_recovery_vs_loss_witness`——守恒总能量耗散与分项逆号恢复并存定理及分项差 -3 与净耗散 3 相异见证 |
 | `CAE-AX-0109` | `counterexample` | `target_claim` | 双域共轭系统仅匹配单侧边界端点值无法闭合内部传输与蓄热参数：`CaeAxioms.Core.many_to_one_indistinguishable`、`CaeAxioms.Witnesses.conjugate_one_sided_boundary_nonclosure_witness`——两组相异内部参数 (1, 2) 与 (4, 8) 生成相同单侧边界端点值的构造见证 |
-| `CAE-AX-0110` | `counterexample` | `target_claim` | 开放累积消耗守恒库存于短前段安全达标而于全任务视界后期击穿下界：`CaeAxioms.Core.conserved_inventory_horizon_safety_and_prefix_nonentailment`、`CaeAxioms.Witnesses.conserved_inventory_prefix_safe_horizon_breach_witness`、`CaeAxioms.Generated.thm_h_b8a68392f518`——守恒库存全视界安全与前段截断非蕴涵定理及 I(t)=10-3t 在 t=3 击穿下界 2 的反例 |
+| `CAE-AX-0110` | `counterexample` | `target_claim` | 开放累积消耗守恒库存于短前段安全达标而于全任务视界后期击穿下界：`CaeAxioms.Core.conserved_inventory_horizon_safety_and_prefix_nonentailment`、`CaeAxioms.Witnesses.conserved_inventory_prefix_safe_horizon_breach_witness`、`CaeAxioms.Generated.thm_h_c3876c93bfb1`——守恒库存全视界安全与前段截断非蕴涵定理及 I(t)=10-3t 在 t=3 击穿下界 2 的反例 |
 | `CAE-AX-0111` | `fallacy` | `premise_gap` | 将注入外部稳定控制脉冲后的有界轨迹宣称为无干预自治系统稳定性证明：`CaeAxioms.Core.conserved_inventory_horizon_safety_and_prefix_nonentailment`、`CaeAxioms.Witnesses.intervened_pulse_trajectory_not_autonomous_stability_witness`——自治倍增轨线越界与外部干预脉冲稳态有界分岔的构造性见证 |
 | `CAE-AX-0112` | `counterexample` | `target_claim` | 跨分段常数阶跃界面将间断权重直接移入散度算子内部产生伪界面跃度残差：`CaeAxioms.Core.piecewise_telescoping_jump_identity`、`CaeAxioms.Core.singular_surface_flux_jump_identity`、`CaeAxioms.Witnesses.discontinuous_weight_inside_divergence_spurious_jump_witness`——分片边界跳跃配对恒等式、运动奇异面通量跃度恒等式与权重阶跃伪残差构造见证 |
-| `CAE-AX-0113` | `fallacy` | `premise_gap` | 内部正测度子域将二阶扩散算子归零后仍宣称保持二阶椭圆剪切与无滑移边值相容性：`CaeAxioms.Core.guarded_regime_reduction_forward`、`CaeAxioms.Witnesses.zero_interior_viscosity_loses_second_order_shear_witness`、`CaeAxioms.Generated.thm_h_6d6ba318ddb6`——受限定约化子模型正向导出定理与二阶系数归零退化见证 |
+| `CAE-AX-0113` | `fallacy` | `premise_gap` | 内部正测度子域将二阶扩散算子归零后仍宣称保持二阶椭圆剪切与无滑移边值相容性：`CaeAxioms.Core.guarded_regime_reduction_forward`、`CaeAxioms.Witnesses.zero_interior_viscosity_loses_second_order_shear_witness`、`CaeAxioms.Generated.thm_h_a36fd58c4efc`——受限定约化子模型正向导出定理与二阶系数归零退化见证 |
 | `CAE-AX-0114` | `fallacy` | `premise_gap` | 等价守恒表征切换后重复叠加变量代换附加项注入伪源破坏广延量守恒：`CaeAxioms.Core.adjacent_control_volume_flux_cancels`、`CaeAxioms.Witnesses.double_counted_equivalence_source_term_breaks_conservation_witness`——相邻控制体界面通量抵消定理与重复叠加源项破坏零残差守恒构造见证 |
 | `CAE-AX-0115` | `fallacy` | `premise_gap` | 将零厚度无黏简化产生多解后的附加选解规定表述为无条件物理定律：`CaeAxioms.Core.singular_surface_flux_jump_identity`、`CaeAxioms.Witnesses.inviscid_multivalued_weak_solution_selection_witness`——运动奇异面通量跃度平衡与双弱解分支共存的构造性见证 |
 | `CAE-AX-0116` | `counterexample` | `target_claim` | 受限本构自由度约束高维独立无量纲相似群导致超定失配无法同时无畸变：`CaeAxioms.Core.measurable_eos_subdomain_closure_preservation`、`CaeAxioms.Witnesses.overdetermined_similarity_groups_low_dof_witness`——单自由度受双矛盾相似等式约束无解的构造性反例 |
 | `CAE-AX-0117` | `fallacy` | `domain_overreach` | 将零时间导数退化切片上的离散最优点重合误判为非稳态动态演化等价：`CaeAxioms.Core.many_to_one_indistinguishable`、`CaeAxioms.Witnesses.degenerate_steady_slice_argmin_false_dynamic_equiv_witness`——稳态切片极小元均为 1 而非零时刻最优点与轨线严格分岔的构造见证 |
-| `CAE-AX-0118` | `counterexample` | `target_claim` | 跨不相交状态子域直接套用局部有效单值本构闭合律必然产生跨区失配：`CaeAxioms.Core.measurable_eos_subdomain_closure_preservation`、`CaeAxioms.Witnesses.disjoint_eos_subdomain_cross_regime_mismatch_witness`、`CaeAxioms.Generated.thm_h_db447337a75e`——可测状态子域本构闭合保持定理与不相交区间跨区本构失配反例 |
+| `CAE-AX-0118` | `counterexample` | `target_claim` | 跨不相交状态子域直接套用局部有效单值本构闭合律必然产生跨区失配：`CaeAxioms.Core.measurable_eos_subdomain_closure_preservation`、`CaeAxioms.Witnesses.disjoint_eos_subdomain_cross_regime_mismatch_witness`、`CaeAxioms.Generated.thm_h_8d3d40596e5b`——可测状态子域本构闭合保持定理与不相交区间跨区本构失配反例 |
 | `CAE-AX-0119` | `counterexample` | `target_claim` | 标称状态位于安全子域内部但边界裕度小于局部摄动幅值时即刻越出有效域：`CaeAxioms.Core.measurable_eos_subdomain_closure_preservation`、`CaeAxioms.Witnesses.small_margin_perturbation_exits_safe_subdomain_witness`——标称值 9 距上界 10 裕度为 1、受幅值 2 摄动越界至 11 的构造反例 |
-| `CAE-AX-0120` | `counterexample` | `target_claim` | 二维斜向各向异性秩一方向张量截断非对角交叉项后丧失方向选择性：`CaeAxioms.Core.rev_scale_separated_anisotropic_tensor_dissipation`、`CaeAxioms.Witnesses.oblique_rank_one_tensor_truncation_and_negative_inv_dissipation_witness`、`CaeAxioms.Generated.thm_h_6adfbdb8451d`——代表体元各向异性张量耗散保持定理与秩一张量 (u1+u2)^2 截断交叉项破坏正交零阻力的反例 |
-| `CAE-AX-0121` | `counterexample` | `target_claim` | 从总耗散系数中扣减单坐标反比项在流向折转或亚阈值区间产生奇异负耗散：`CaeAxioms.Core.rev_scale_separated_anisotropic_tensor_dissipation`、`CaeAxioms.Witnesses.oblique_rank_one_tensor_truncation_and_negative_inv_dissipation_witness`——二次耗散扣减常数或反比项在亚阈值区产生负耗散 -4 < 0 的构造见证 |
+| `CAE-AX-0120` | `counterexample` | `target_claim` | 二维斜向各向异性秩一方向张量截断非对角交叉项后丧失方向选择性：`CaeAxioms.Core.rev_scale_separated_anisotropic_tensor_dissipation`、`CaeAxioms.Witnesses.oblique_rank_one_tensor_truncation_and_negative_inv_dissipation_witness`、`CaeAxioms.Generated.thm_h_bfbe3ee17b31`——代表体元各向异性张量耗散保持定理与秩一张量 (u1+u2)^2 截断交叉项破坏正交零阻力的反例 |
+| `CAE-AX-0121` | `counterexample` | `target_claim` | 从总耗散系数中扣减单坐标反比项在流向折转或亚阈值区间产生奇异负耗散：`CaeAxioms.Core.rev_scale_separated_anisotropic_tensor_dissipation`、`CaeAxioms.Witnesses.oblique_rank_one_tensor_truncation_and_negative_inv_dissipation_witness`——二次耗散扣减常数或反比项在亚阈值区产生负耗散 -3 < 0 的构造见证 |
 | `CAE-AX-0122` | `fallacy` | `premise_gap` | 脱离准静态平衡路径与本构闭合直接假定全局单值非平衡态函数存在唯一：`CaeAxioms.Core.measurable_eos_subdomain_closure_preservation`、`CaeAxioms.Witnesses.non_exact_path_integral_breaks_state_function_witness`——两相异路径积分值相异阻断单值势函数存在的构造性见证 |
 | `CAE-AX-0123` | `fallacy` | `premise_gap` | 宣称仅凭通用守恒第一性原理即可自行闭合连续介质控制方程而无需本构假设：`CaeAxioms.Core.adjacent_control_volume_flux_cancels`、`CaeAxioms.Witnesses.two_distinct_closures_same_balance_witness`——同一零残差守恒骨架同时相容两条相异本构通量律的构造性见证 |
+
+## 六、双支线正交边界、静态平衡正样本测度、参考零点不变性与共轭强度势耗散
+
+### 1. 形式签名与前提域
+
+- `StaticEquilibriumEnsembleMeasureHyp`（词条 `h_714f7e488b69`）：平衡统计热力学支线 B 起点假设，定义于无宏观时间演化算子的静态平衡系综之上，要求样本测度满足最小正下界 $0 < v_{\min} \le \mu(K)$，与理性力学支线 A 上游严格正交。
+- `ZeroMeasurePointwiseConstitutiveHyp`（词条 `h_575cdbf8a7e4`）：将控制体测度收缩至零测度点态极限仍直接套用平衡本构或直接代入非平衡时间偏导的假设，与 `StaticEquilibriumEnsembleMeasureHyp` 构成第 5 组互斥前提对。
+- `HomogeneousConcaveEntropyDualSpec`（词条 `h_59f433edc5ac`）、`PhaseReferenceAffineGaugeSpec`（词条 `h_668ba258d549`）与 `ConjugateGradientDissipationMismatchSpec`（词条 `h_c12701497d29`）：分别刻画一次齐次凹熵勒让德共轭强度势的零阶齐次与保测剪切不变性、分相独立广延参考偏移下共轭强度势差零点不变性，以及非均匀背景刚度下共轭强度势梯度对称半正定耗散与原始变量梯度失配负余项。
+
+### 2. 定理与纵向推导关系
+
+- **静态平衡系综与零测度点态互斥爆炸**（`CaeAxioms.Core.static_ensemble_and_zero_measure_pointwise_contradict`、`CaeAxioms.Core.incompatible_hypotheses_explode`，`CAE-AX-0149`、`CAE-AX-0151`）：在同一测度空间与同一区域上联立静态平衡正样本测度下界与零测度点态极限本构直接代入可直接导出逻辑矛盾；将无时间算子的静态平衡系综广延期望直接代入非平衡偏微分时间偏导或将网格加密至低于最小正样本测度下界均触发越域失效。
+- **分相参考零点仿射平移强度差不变**（`CaeAxioms.Core.phase_reference_affine_shift_intensive_diff_invariant`、`CaeAxioms.Generated.thm_h_668ba258d549`，`CAE-AX-0150`）：当各相广延势存在相异参考偏移差（$a_2 - a_1 \neq 0$）时，跨相比内能绝对跳量必然被偏移污染，但共轭强度势差在共同仿射平移下严格不变。
+- **凹熵共轭强度势对称半正定耗散与原始梯度失配**（`CaeAxioms.Core.homogeneous_concave_entropy_intensive_potential_duality`、`CaeAxioms.Generated.thm_h_59f433edc5ac`、`CaeAxioms.Core.conjugate_intensive_gradient_psd_vs_raw_mismatch`、`CaeAxioms.Generated.thm_h_c12701497d29`，`CAE-AX-0152`、`CAE-AX-0153`）：由一次齐次凹熵的欧拉恒等式、全局凹超梯度不等式与内点双侧能量扰动条件纯代数导出任意正尺度下的零阶齐次不变性、保测剪切不变性与勒让德对偶上界；对称半正定输运张量作用于凹熵共轭强度势梯度时二次型恒非负；在非均匀背景刚度下改用原始状态变量梯度与共轭强度势梯度交叉配对将引入刚度失配负余项，致使表观混合耗散配对严格取负。
+
+### 3. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-AX-0149` | `fallacy` | `domain_overreach` | 将无时间算子的静态平衡统计系综广延期望直接代入非平衡时间偏导算子造成定义域错置：`CaeAxioms.Core.static_ensemble_and_zero_measure_pointwise_contradict`、`CaeAxioms.Core.incompatible_hypotheses_explode`、`CaeAxioms.Witnesses.static_ensemble_time_derivative_domain_mismatch_witness`——静态系综时间变率为 0，非平衡轨线 $2+3t$ 变率 $3\neq 0$ 越出静态系综定义域 |
+| `CAE-AX-0150` | `counterexample` | `target_claim` | 分相参考零点仿射平移污染跨相比内能绝对跳量而共轭强度势差严格保持零点不变：`CaeAxioms.Core.phase_reference_affine_shift_intensive_diff_invariant`、`CaeAxioms.Generated.thm_h_668ba258d549`、`CaeAxioms.Witnesses.phase_reference_shift_corrupts_energy_jump_preserves_intensive_diff_witness`——异相偏移 10 与 80 使比内能跳量由 4 污染为 $74\neq 4$，而共同平移下共轭强度势差恒为 2 |
+| `CAE-AX-0151` | `counterexample` | `target_claim` | 网格加密跨越最小正统计样本测度下界后点态调用平衡物性库触发越域失效：`CaeAxioms.Core.static_ensemble_and_zero_measure_pointwise_contradict`、`CaeAxioms.Core.positive_rev_excludes_subscale_volume`、`CaeAxioms.Witnesses.sub_vmin_mesh_refinement_pointwise_eos_violation_witness`——加密单元体积 $1 < 4 = v_{\min}$ 越域，且同区域联立零测度点态假设直接导出逻辑矛盾 |
+| `CAE-AX-0152` | `positive` | `—` | 静态平衡凹熵零阶齐次共轭强度势保测剪切不变与对称半正定耗散二次型保持：`CaeAxioms.Core.homogeneous_concave_entropy_intensive_potential_duality`、`CaeAxioms.Generated.thm_h_59f433edc5ac`、`CaeAxioms.Witnesses.conjugate_intensive_potential_psd_dissipation_and_duality_witness`——二维非对角对称半正定输运二次型 $(2g_1 - g_2)^2 + g_2^2 \ge 0$ 在 $(-3, 2)$ 取 $68 > 0$ |
+| `CAE-AX-0153` | `counterexample` | `target_claim` | 非均匀背景刚度下原始变量梯度离散违背链式法则产生伪负耗散：`CaeAxioms.Core.conjugate_intensive_gradient_psd_vs_raw_mismatch`、`CaeAxioms.Generated.thm_h_c12701497d29`、`CaeAxioms.Witnesses.nonuniform_stiffness_raw_gradient_spurious_negative_dissipation_witness`——由同一空间差分算子在四斜率凹熵邻点上生成共轭强度势梯度与原始广延能量梯度，其混合配对分子 $41 + (-48) = -7 < 0$（对应 $-7/192 < 0$），同一输运张量共轭强度势梯度二次型分子 $+13 > 0$（对应 $+13/192 > 0$） |
+
+### 4. 核验判据
+
+- 平衡统计热力学支线 B 的任何命题不得隐式调用偏微分时间演化和时空度规；跨异相驱动与非均匀变刚度输运离散须统一采用零点不变的共轭强度势变量，并显式校核控制体测度不低于最小正统计样本测度下界。

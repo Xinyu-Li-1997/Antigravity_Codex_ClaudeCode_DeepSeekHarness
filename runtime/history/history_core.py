@@ -12,22 +12,29 @@ import re
 import secrets
 import sqlite3
 import sys
-import tempfile
-from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-if __package__:
-    from . import transcript_events as card_events, history_store as store
-else:
-    import transcript_events as card_events
-    import history_store as store
+sys.dont_write_bytecode = True
 
-_CLIENTS = ("codex", "claude", "antigravity", "dsh")
+try:
+    from runtime.history import history_store as store, transcript_events as card_events
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
+    import history_store as store  # type: ignore[no-redef]
+    import transcript_events as card_events  # type: ignore[no-redef]
+
+_CLIENTS = ("codex", "claude", "antigravity", "dsh", "opencode")
 _EXTENSIONS = (".jsonl", ".jsonl.zstd", ".zstd", ".zst", ".json")
 _hidden = card_events.hidden
 _DSH_TRANSCRIPT = re.compile(r"session(?:\.v[0-9]+)?\.jsonl(?:\.zstd?)?", re.I)
 _DSH_VISIBLE = {"user/message", "assistant/message", "tool/call"}
+_DSH_HUMAN_USER_SOURCES = frozenset({"", "user", "user-question-reply"})
+_DSH_RECEIPT_SOURCES = frozenset({"subagent-settled", "agent-message", "team-message"})
+_AGY_DELEGATED_SYS_RE = re.compile(
+    r"\[Message\]\s+timestamp=\S+\s+sender=([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\b"
+)
 _SAFE_FAILURES = (ValueError, OSError, TypeError, KeyError, RecursionError, sqlite3.Error)
 
 
@@ -54,7 +61,7 @@ def _safe_message(text, issues):
     """保留可核实的正文。私钥和示例中残缺的分隔符都不作为正文导出。"""
     if "PRIVATE KEY-----" not in text and "\x00" not in text:
         return text
-    stripped = store._PRIVATE_KEY.sub("[REDACTED]", text)
+    stripped = store.PRIVATE_KEY_RE.sub("[REDACTED]", text)
     if re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", stripped, re.I):
         # 未闭合的密钥可能跨越多轮，后续内容也不能放行。
         raise ValueError("unsafe_text")
@@ -70,6 +77,7 @@ _HOST_BLOCK = re.compile(
     r"local-command-(?:stdout|stderr|caveat)|system-reminder|task-notification|"
     r"codex_internal_context|turn_aborted|developer_instructions|ADDITIONAL_METADATA|"
     r"USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|environment_context)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.I | re.S)
+_METADATA = re.compile(r"(?i)<(?:system_message|environment_context|user_settings_change|additional_metadata)>")
 
 
 def _clean(text, issues=None):
@@ -78,7 +86,7 @@ def _clean(text, issues=None):
         return ""
     envelope = text.lstrip().startswith("<USER_REQUEST>") and "</USER_REQUEST>" in text
     if envelope:
-        text = text.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0]
+        text = text.split("<USER_REQUEST>", 1)[1].rsplit("</USER_REQUEST>", 1)[0]
     def strip_host(m):
         if not re.search(r"</" + re.escape(m[1]) + r"\s*>\Z", m[0], re.I) and issues is not None:
             issues.append("masked_message")
@@ -86,7 +94,7 @@ def _clean(text, issues=None):
     text = _HOST_BLOCK.sub(strip_host, text)
     if text.lstrip().startswith(("# AGENTS.md instructions", "<!-- user-guard:managed:start -->")):
         return ""
-    unmatched = store._METADATA.search(text)
+    unmatched = _METADATA.search(text)
     if unmatched:
         if not envelope or not text[:unmatched.start()].strip():
             return ""
@@ -153,37 +161,62 @@ def _decode(rec, *envelopes):
         if payload.get('type') in ('function_call', 'custom_tool_call', 'function_call_output', 'custom_tool_call_output'):
             return _blocks([payload])
         return _decode(payload, rec) if payload.get('type') in ('message', None) else []
-    if msg:
-        raw = msg.get('content')
+    if msg and card_events.kind(rec) in ("", "user", "assistant", "human", "model", "agent", "message"):
+        raw = msg.get("content")
         role = _text(msg.get("role") or kind).lower()
         if _hidden(msg):
             return []
-    elif card_events.kind(rec) in ("planner_response", "model_response") or rec.get('plannerResponse'):
-        pr = _mapping(rec.get('plannerResponse'))
+    elif card_events.kind(rec) in ("planner_response", "model_response") or rec.get("plannerResponse"):
+        pr = _mapping(rec.get("plannerResponse"))
         if _hidden(pr):
             return []
-        parts = [("assistant", _text(pr.get("response") or pr.get("text") or raw or rec.get('text')))]
-        for tool in (pr.get("toolCalls") or rec.get('toolCalls') or []):
-            parts.append(('tool', _text(_mapping(tool).get('name') or _mapping(tool).get('toolName'))))
+        parts = [("assistant", _text(pr.get("response") or pr.get("text") or pr.get("content") or raw or rec.get("text")))]
+        raw_tools = next(
+            (
+                val
+                for val in (pr.get("toolCalls"), pr.get("tool_calls"), rec.get("toolCalls"), rec.get("tool_calls"))
+                if isinstance(val, list) and val
+            ),
+            [],
+        )
+        tool_list = list(raw_tools)
+        if not tool_list and isinstance(pr.get("toolCall") or rec.get("toolCall"), dict):
+            tool_list = [pr.get("toolCall") or rec.get("toolCall")]
+        for tool in tool_list:
+            tmap = _mapping(tool)
+            fn = _mapping(tmap.get("function"))
+            parts.append(("tool", _text(tmap.get("name") or tmap.get("toolName") or tmap.get("tool_name") or fn.get("name"))))
         return parts
     elif kind in _DSH_VISIBLE:
-        obj = _mapping(rec.get('data'))
+        obj = _mapping(rec.get("data"))
         if _hidden(obj) or _hidden(_mapping(obj.get("message"))):
             return []
-        if kind == 'tool/call':
-            return [('tool', _text(obj.get('name')))]
-        role = kind.split('/')[0]
+        if kind == "tool/call":
+            return [("tool", _text(obj.get("name")))]
+        role = kind.split("/")[0]
+        if kind == "user/message":
+            src_kind = _text(_mapping(obj.get("source")).get("kind")).strip().casefold()
+            if src_kind in _DSH_RECEIPT_SOURCES:
+                role = "receipt"
+            elif src_kind not in _DSH_HUMAN_USER_SOURCES:
+                return []
         msg = _mapping(obj.get("message"))
         envelopes = (*envelopes, obj)
-        raw = msg.get("content", obj.get("content", obj.get("message")))
+        raw = msg.get("content")
+        if raw is None:
+            raw = obj.get("content")
+        if raw is None and not isinstance(obj.get("message"), dict):
+            raw = obj.get("message")
+        if raw is None and role == "receipt":
+            raw = obj.get("summary")
     elif "user_prompt" in rec:
-        role, raw = 'user', rec["user_prompt"]
-    elif 'assistant_response' in rec:
-        role, raw = 'assistant', rec["assistant_response"]
-    elif not role and kind in ('user', 'assistant', 'human'):
+        role, raw = "user", rec["user_prompt"]
+    elif "assistant_response" in rec:
+        role, raw = "assistant", rec["assistant_response"]
+    elif not role and kind in ("user", "assistant", "human"):
         role = kind
-    role = {'human': 'user', 'model': 'assistant', 'agent': 'assistant'}.get(role, role)
-    if role not in ("user", "assistant"):
+    role = {"human": "user", "model": "assistant", "agent": "assistant"}.get(role, role)
+    if role not in ("user", "assistant", "receipt"):
         return []
     parts = []
     sources = (*envelopes, rec, msg) if role == "user" else ()
@@ -241,6 +274,8 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
     previous = None
     inherited = None
     foreign = False
+    saw_human_user = False
+    non_subagent_fork = False
     cards = card_events.CardTracker(meta.get("sid", ""))
     issue_count = len(issues)
     for row in records:
@@ -252,9 +287,9 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
             cards.reset()
             issues.append("invalid_event")
             continue
-        kind = row.get('type')
-        header = _mapping(row.get('payload')) if kind == 'session_meta' else {}
-        detail = _mapping(row.get('data'))
+        kind = row.get("type")
+        header = _mapping(row.get("payload")) if kind == "session_meta" else {}
+        detail = _mapping(row.get("data"))
         directories = (header.get("cwd"), *_event_directories(row))
         if _denied_cwd(directories, exclusions):
             meta["_denied"] = True
@@ -269,47 +304,84 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
             continue
         if foreign and (not sid or kind != "session_meta"):
             continue
-        if sid and meta.setdefault('sid', sid) != sid:
+        if sid and meta.setdefault("sid", sid) != sid:
             cards.reset()
             # 父头须与原始会话目录一致。登记的项目根和 Stop 事件目录都不能充当父链证据。
-            if (kind == 'session_meta' and sid == inherited
-                    and all(_text(value) and meta.get('cwd') and Path(value) == Path(meta['cwd'])
+            if (kind == "session_meta" and sid == inherited
+                    and all(_text(value) and meta.get("cwd") and Path(value) == Path(meta["cwd"])
                             for value in directories if value)):
-                inherited = _text(header.get('forked_from_id') or header.get('parent_thread_id'))
+                inherited = _text(header.get("forked_from_id") or header.get("parent_thread_id"))
                 continue
-            issues.append('mixed_session')
+            issues.append("mixed_session")
             inherited = None
-            if kind == 'session_meta':
+            if kind == "session_meta":
                 foreign = True
             continue
         foreign = False
-        inherited = (_text(header.get('forked_from_id') or header.get('parent_thread_id'))
-                     if kind == 'session_meta' else None)
+        inherited = (_text(header.get("forked_from_id") or header.get("parent_thread_id"))
+                     if kind == "session_meta" else None)
         # 首个工作目录供父链和全局转录归属核对。交付时复查所有后续目录。
         for directory in directories:
             if _text(directory):
                 meta.setdefault("_directories", {})[os.path.normpath(directory)] = None
         origin = {} if with_origin else None
         for key, values in {
-            'cwd': directories,
-            'remote': [_mapping(header.get('git')).get('repository_url'), row.get('repository_url')],
-            'branch': [_mapping(header.get('git')).get('branch'), row.get('gitBranch'), row.get('branch')],
-            'parent': [header.get('parent_thread_id'), header.get('forked_from_id'), row.get('parentSessionId'), row.get("parent_session_id")],
+            "cwd": directories,
+            "remote": [_mapping(header.get("git")).get("repository_url"), row.get("repository_url")],
+            "branch": [_mapping(header.get("git")).get("branch"), row.get("gitBranch"), row.get("branch")],
+            "parent": [
+                header.get("parent_thread_id"),
+                header.get("forked_from_id"),
+                row.get("parentSessionId"),
+                row.get("parent_session_id"),
+                row.get("parentSession"),
+            ],
         }.items():
             value = next((_text(x) for x in values if _text(x)), None)
             if value:
                 if with_origin and key in ("cwd", "remote"):
                     origin[key] = value
-                if key == 'branch':
+                if key == "branch":
                     meta[key] = value
                 else:
                     meta.setdefault(key, value)
-        if row.get('isSidechain') or meta.get('parent') or _mapping(header.get('source')).get('subagent'):
-            meta['subagent'] = True
-        stamp = _time(row.get("timestamp") or header.get('timestamp') or row.get('created_at_ms') or row.get("created_at") or detail.get('timestamp'))
+        dsh_origin = _text(row.get("origin")).strip().casefold() if kind == "session" else ""
+        dsh_depth = row.get("delegationDepth") if kind == "session" else 0
+        dsh_is_subagent = (
+            dsh_origin == "subagent"
+            or (isinstance(dsh_depth, int) and not isinstance(dsh_depth, bool) and dsh_depth > 0)
+        )
+        if kind == "session" and dsh_origin in ("side", "rewind") and not dsh_is_subagent:
+            non_subagent_fork = True
+        parent_implies_subagent = bool(meta.get("parent")) and not non_subagent_fork
+        if (
+            row.get("isSidechain")
+            or row.get("agentId")
+            or row.get("agent_id")
+            or dsh_is_subagent
+            or parent_implies_subagent
+            or _mapping(header.get("source")).get("subagent")
+        ):
+            meta["subagent"] = True
+        if not saw_human_user and card_events.kind(row) == "system_message":
+            sys_txt = _text(row.get("content") or row.get("message") or row.get("text"))
+            if "<SYSTEM_MESSAGE>" in sys_txt or "You have just started. Your assignment" in sys_txt or row.get("step_index", 0) in (0, "0"):
+                m_sys = _AGY_DELEGATED_SYS_RE.search(sys_txt)
+                if m_sys:
+                    meta["subagent"] = True
+                    meta.setdefault("parent", m_sys.group(1))
+        stamp = _time(
+            row.get("timestamp")
+            or row.get("time")
+            or row.get("createdAt")
+            or header.get("timestamp")
+            or row.get("created_at_ms")
+            or row.get("created_at")
+            or detail.get("timestamp")
+        )
         if stamp:
-            meta.setdefault('stamp', stamp)
-        branch = card_events.sidechain(row)
+            meta.setdefault("stamp", stamp)
+        branch = card_events.sidechain(row) or card_events.subagent(row)
         fallback = None if branch else echoes.observe(row)
         try:
             reply = cards.observe(row)
@@ -332,10 +404,12 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
                 continue
             if role == "user" and branch:
                 role = "agent_input"
-            if role == 'user' and body.startswith("<subagent_notification>"):
-                role = 'receipt'
-            if (role == "assistant" and kind in ('event_msg', 'response_item') and previous and
-                    previous[0] in ('event_msg', 'response_item') and previous[0] != kind and previous[1:] == (role, body)):
+            if role == "user" and body.startswith("<subagent_notification>"):
+                role = "receipt"
+            if role == "user":
+                saw_human_user = True
+            if (role == "assistant" and kind in ("event_msg", "response_item") and previous and
+                    previous[0] in ("event_msg", "response_item") and previous[0] != kind and previous[1:] == (role, body)):
                 previous = None
                 continue
             previous = (kind, role, body)
@@ -343,37 +417,27 @@ def _visible_events(records, meta, issues, exclusions, echoes, with_origin):
             yield fallback, (*event, origin) if with_origin else event
 
 
-def _stream_lines(f, issues):
-    while True:
-        raw = f.readline(store.core.CODEX_META_MAX_LINE_BYTES + 1)
-        if not raw:
-            return
-        if len(raw) > store.core.CODEX_META_MAX_LINE_BYTES:
-            issues.append("oversize_record")
-            while raw and not raw.endswith(b"\n"):
-                raw = f.readline(store.core.CODEX_META_MAX_LINE_BYTES + 1)
-            continue
-        yield raw
-
-
 def read_events(path, decompress, issues):
-    before = store.regular(path)
-    suffix = path.suffix.casefold()
-    if suffix == '.json':
-        doc = json.loads(store.read_bytes(path).decode('utf-8-sig'))
+    target = store.safe_path(path)
+    fs_target = store.core.win_fs_path(target)
+    before = store.regular(target)
+    suffix = target.suffix.casefold()
+    if suffix == ".json":
+        doc = json.loads(store.read_bytes(target).decode("utf-8-sig"))
         if isinstance(doc, dict):
             yield doc
-            for field in ('messages', 'steps', 'events'):
+            for field in ("messages", "steps", "events"):
                 if isinstance(doc.get(field), list):
                     yield from doc[field]
                     break
         elif isinstance(doc, list):
             yield from doc
         else:
-            issues.append('invalid_transcript')
+            issues.append("invalid_transcript")
         return
-    if suffix in ('.zstd', '.zst'):
-        lines = decompress(path, issues)
+    issue_mark = len(issues)
+    if suffix in (".zstd", ".zst"):
+        lines = decompress(target, issues)
     else:
         lines = None
     def decode(lines):
@@ -385,48 +449,36 @@ def read_events(path, decompress, issues):
             except (ValueError, UnicodeError, RecursionError):
                 issues.append("malformed_record")
     if lines is None:
-        with path.open("rb") as stream:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(fs_target, flags), "rb") as stream:
             if not os.path.samestat(before, os.fstat(stream.fileno())):
                 raise ValueError("source_changed")
-            yield from decode(_stream_lines(stream, issues))
+            yield from decode(store.stream_bounded_lines(stream, issues, max_total_bytes=store.MAX_DOCUMENT))
     else:
         yield from decode(lines)
-    after = store.regular(path)
+    new_issues = issues[issue_mark:]
+    if "oversize_session" in new_issues:
+        raise ValueError("oversize_session")
+    if "unreadable_compressed" in new_issues:
+        raise ValueError("unreadable_compressed")
+    after = store.regular(target)
     if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise ValueError("source_changed")
 
 
-def turns(path, decompress, *, issues=None, expected_sid="", exclusions=()):
-    result = []
-    if issues is None:
-        issues = []
-    meta = {}
-    start = len(issues)
-    for role, body, _, _ in parse(read_events(path, decompress, issues), meta, issues, exclusions=exclusions):
-        if role == 'user' or not result:
-            result.append({"user": "", "assistant": "", "tools": []})
-        turn = result[-1]
-        if role == 'user':
-            turn['user'] = body
-        elif role == 'assistant':
-            turn['assistant'] = (turn['assistant'] + '\n\n' + body) if turn['assistant'] else body
-        elif role == "agent_input":
-            turn["tools"].append("子代理输入: " + body)
-        elif role == 'receipt':
-            turn['tools'].append("子代理回执: " + body)
-        else:
-            turn['tools'].append(body)
-    # 后段的目录记录和会话头同样约束前面的正文。全部读完后才可交付。
-    if expected_sid and meta.get("sid") and meta["sid"] != expected_sid:
-        issues.append("session_mismatch")
-        return []
-    if meta.get("_denied") or "mixed_session" in issues[start:]:
-        return []
-    return result
-
-
 def _dsh_home():
     return store.policy_path(os.environ.get('DSH_HOME') or Path.home() / '.dsh')
+
+
+def _opencode_data_dir():
+    override = os.environ.get("OPENCODE_DATA_DIR", "").strip()
+    if override:
+        return store.policy_path(override)
+    if os.name != "nt":
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg:
+            return store.policy_path(Path(xdg) / "opencode")
+    return store.policy_path(Path.home() / ".local/share/opencode")
 
 
 def roots():
@@ -446,7 +498,7 @@ def private_session_tree(path, *, allow_headless=False):
     if store.is_antigravity_scratch(path):
         return True
     home = _dsh_home()
-    if allow_headless and path.absolute().is_relative_to(home / "headless-sessions"):
+    if allow_headless and store.path_is_relative_to(path.absolute(), home / "headless-sessions"):
         return False
     return store.is_dsh_headless(path, home)
 
@@ -458,14 +510,21 @@ def _walk(root, cfg, issues, *, allow_headless=False):
     def excluded(p):
         absolute = p.absolute()
         return (private_session_tree(absolute, allow_headless=allow_headless)
-                or any(absolute.is_relative_to(x) for x in paths))
+                or any(store.path_is_relative_to(absolute, x) for x in paths))
     if excluded(root):
         return
     try:
-        if not store.safe_path(root).is_dir():
+        safe_root = store.safe_path(root)
+        fs_root = store.core.win_fs_path(safe_root)
+        if not fs_root.is_dir():
             return
-        for folder, dirs, names in os.walk(root, onerror=lambda _: issues.append("unreadable_directory")):
-            p = Path(folder)
+        walk_root = fs_root
+        if os.name == "nt":
+            norm_root = os.path.normpath(str(safe_root))
+            if store.core._WIN_NORMAL_DRIVE_RE.match(norm_root) and ".." not in Path(norm_root).parts:
+                walk_root = Path("\\\\?\\" + norm_root)
+        for folder, dirs, names in os.walk(walk_root, onerror=lambda _: issues.append("unreadable_directory")):
+            p = store.core.strip_win_extended_drive(Path(folder))
             dirs[:] = sorted(n for n in dirs if n.casefold() not in {'.git', 'node_modules', 'hooks', '__pycache__'}
                            and not excluded(p / n) and not store.core.is_reparse_or_link(p / n))
             for name in sorted(names):
@@ -489,7 +548,7 @@ def _git_project(remote):
 
 
 def _match_project(target, projects):
-    norm = Path(os.path.normpath(Path(target).absolute()))
+    norm = store.policy_path(target)
     for directory in sorted(projects, key=len, reverse=True):
         if store.path_is_relative_to(norm, directory):
             return directory
@@ -555,7 +614,7 @@ def _legacy(src, cfg, issues):
     if private_session_tree(src) or any(store.path_is_relative_to(src, p) for p in cfg['exclude']):
         raise ValueError("excluded_source")
     source = store.safe_path(src)
-    if not source.is_dir():
+    if not store.core.win_fs_path(source).is_dir():
         raise ValueError("missing_legacy")
     for path in _walk(source, cfg, issues):
         if path.parent.name.lower() != 'conversations' or path.suffix.lower() != '.md':
@@ -580,7 +639,7 @@ def _project_docs(root, cfg, issues, *, small=False):
     if private_session_tree(root) or any(store.path_is_relative_to(root, p) for p in cfg['exclude']):
         return
     root = store.safe_path(root)
-    if not root.is_dir():
+    if not store.core.win_fs_path(root).is_dir():
         issues.append("project_unavailable")
         return
     sources = [root / '.cae/project_anchors.md', root / 'project_anchors.md']
@@ -591,14 +650,17 @@ def _project_docs(root, cfg, issues, *, small=False):
     for p in sources:
         if any(store.path_is_relative_to(p, x) for x in cfg['exclude']):
             continue
-        if p.suffix.lower() not in ('.md', '.txt', '.json', '.csv', '.diff', '.patch'):
+        is_receipt = p.is_relative_to(root / '.agents') or p.is_relative_to(root / 'state/receipts')
+        if is_receipt:
+            if p.suffix.lower() != '.json':
+                continue
+        elif p.suffix.lower() not in ('.md', '.txt', '.json', '.csv', '.diff', '.patch'):
             continue
         try:
-            if not store.safe_path(p).is_file():
+            if not store.core.win_fs_path(store.safe_path(p)).is_file():
                 continue
             identifier = ''
             text = store.read_bytes(p, store.core.CODEX_META_MAX_LINE_BYTES).decode('utf-8-sig')
-            is_receipt = p.is_relative_to(root / '.agents') or p.is_relative_to(root / 'state/receipts')
             if is_receipt:
                 doc = json.loads(text)
                 if not isinstance(doc, dict) or not isinstance(doc.get('summary'), str):
@@ -620,132 +682,6 @@ def _project_docs(root, cfg, issues, *, small=False):
             yield item, body if not is_receipt and p.suffix.lower() == ".json" else store.redact(body, [identifier])
         except _SAFE_FAILURES:
             issues.append("unreadable_project_document")
-
-
-_SQL_MAX_SNAPSHOT = 512 * 1024 * 1024
-
-
-def _sql_stamps(db):
-    """只检查源文件身份。禁止打开链接、回滚中的库或被重定向的旁路文件。"""
-    stamps = {}
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        path = store.safe_path(db.with_name(db.name + suffix))
-        if not os.path.lexists(path) and suffix:
-            continue
-        st = store.regular(path)
-        if suffix == "-journal" and st.st_size:
-            raise ValueError("sqlite_pending_journal")
-        stamps[suffix] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-    if sum(s[2] for s in stamps.values()) > _SQL_MAX_SNAPSHOT:
-        raise ValueError("sqlite_oversize")
-    return stamps
-
-
-def _sql_digest(source, stamp, dest=None):
-    """有界复制并按原长度取摘要，文件增长时不跟随源文件继续读。"""
-    digest = hashlib.sha256()
-    with source.open("rb") as src:
-        st = os.fstat(src.fileno())
-        if (st.st_dev, st.st_ino, st.st_size) != stamp[:3] or st.st_nlink != 1:
-            raise ValueError("sqlite_source_changed")
-        remaining = stamp[2]
-        while remaining:
-            chunk = src.read(min(remaining, 1 << 20))
-            if not chunk:
-                raise ValueError("sqlite_source_changed")
-            if dest is not None and dest.write(chunk) != len(chunk):
-                raise OSError("sqlite_copy_failed")
-            digest.update(chunk)
-            remaining -= len(chunk)
-    return digest.digest()
-
-
-def _sql_index_header(db, stamps):
-    """仅无缓冲读取两份 48 字节索引头，避免跨入活动共享内存的锁区。"""
-    if "-shm" not in stamps:
-        return None
-    path = db.with_name(db.name + "-shm")
-    with path.open("rb", buffering=0) as stream:
-        tag = os.fstat(stream.fileno())
-        if (tag.st_dev, tag.st_ino, tag.st_size) != stamps["-shm"][:3] or tag.st_nlink != 1:
-            raise ValueError("sqlite_source_changed")
-        return stream.read(96)
-
-
-def _sql_index_matches(source, rebuilt):
-    if (not source or len(source) != 96 or source[:48] != source[48:] or
-            source[:4] != rebuilt[:4] or source[12:40] != rebuilt[12:40]):
-        return False
-    # 原索引的变更计数独立于副本。以本机字节序核算校验和，另比对页数、提交帧及其校验和与盐。
-    a = b = 0
-    for offset in range(0, 40, 8):
-        a = (a + int.from_bytes(source[offset:offset+4], sys.byteorder) + b) & 0xffffffff
-        b = (b + int.from_bytes(source[offset+4:offset+8], sys.byteorder) + a) & 0xffffffff
-    return source[40:48] == a.to_bytes(4, sys.byteorder) + b.to_bytes(4, sys.byteorder)
-
-
-def _sql_snapshot(db, copy):
-    # 始终让 SQLite 从独立副本重建 WAL 索引，绝不打开原库连接或复制活动的 -shm。
-    stamps = _sql_stamps(db)
-    source_header = _sql_index_header(db, stamps)
-    hashes = {}
-    for suffix in ("", "-wal"):
-        if suffix and not stamps.get(suffix, (0, 0, 0))[2]:
-            continue
-        src = db.with_name(db.name + suffix)
-        dst = copy.with_name(copy.name + suffix)
-        with dst.open("xb") as out:
-            hashes[suffix] = _sql_digest(src, stamps[suffix], out)
-    if _sql_stamps(db) != stamps:
-        raise ValueError("sqlite_source_changed")
-    for suffix, digest in hashes.items():
-        if digest != _sql_digest(db.with_name(db.name + suffix), stamps[suffix]):
-            raise ValueError("sqlite_source_changed")
-    if _sql_stamps(db) != stamps:
-        raise ValueError("sqlite_source_changed")
-    if _sql_index_header(db, stamps) != source_header:
-        raise ValueError("sqlite_source_changed")
-    # 完成截断检查点后提交帧号为零。仍指向已提交帧时，不能只读主库。
-    if "-wal" not in hashes and source_header and (
-            len(source_header) != 96 or source_header[:48] != source_header[48:]
-            or int.from_bytes(source_header[16:20], sys.byteorder)):
-        raise ValueError("sqlite_invalid_wal")
-    return "-wal" in hashes, source_header
-
-
-def _sql_wal_check(con, copy, source_header):
-    """SQLite 恢复会在首个损坏帧停下。用副本重建的索引核实最后提交帧和尾部。"""
-    page = con.execute("PRAGMA page_size").fetchone()[0]
-    count = con.execute("PRAGMA page_count").fetchone()[0]
-    with copy.with_name(copy.name + "-shm").open("rb") as shm:
-        header = shm.read(96)
-    frame = int.from_bytes(header[16:20], sys.byteorder)
-    if (len(header) != 96 or header[:48] != header[48:] or header[12] != 1 or not frame
-            or int.from_bytes(header[:4], sys.byteorder) != 3007000
-            or int.from_bytes(header[20:24], sys.byteorder) != count or page * count > _SQL_MAX_SNAPSHOT):
-        raise ValueError("sqlite_invalid_wal")
-    # 缺失一次完整提交的日志也可能恢复成可读的旧库。原索引存在时必须与副本提交位置一致。
-    if source_header is not None and not _sql_index_matches(source_header, header):
-        raise ValueError("sqlite_invalid_wal")
-    wal = copy.with_name(copy.name + "-wal")
-    frames, tail = divmod(wal.stat().st_size - 32, 24 + page)
-    with wal.open("rb") as stream:
-        data = stream.read(32)
-        if (tail or frame > frames or int.from_bytes(data[8:12], "big") != page
-                or data[16:24] != header[32:40]):
-            raise ValueError("sqlite_invalid_wal")
-        if frame < frames:
-            # 检查点之后 SQLite 会复用 WAL。只允许旧代帧留在末尾，当前代未提交或损坏均拒绝。
-            salt = int.from_bytes(data[16:20], "big")
-            generation = int.from_bytes(data[12:16], "big")
-            stream.seek(32 + (24 + page) * frame)
-            while chunk := stream.read(24 + page):
-                older = int.from_bytes(chunk[8:12], "big")
-                # 重开连接后检查点计数可能重置。跨越计数范围的旧帧必须另有原索引与副本双重确认。
-                age = (salt - older) & 0xffffffff
-                if (not 0 < age < 0x80000000 or chunk[12:16] == data[20:24] or
-                        (age > generation and source_header is None)):
-                    raise ValueError("sqlite_invalid_wal")
 
 
 def _sql_seen(meta, cfg, sessions):
@@ -874,9 +810,10 @@ _SQL_VISIBLE = (*_SQL_ROLES, "message", "response_item", "event_msg")
 
 
 def _sql_rows(con, table, keys, sid_col, order, sid, issues, *, echoes=None):
+    q = store.core.quote_sqlite_ident
     fields = ",".join(map(card_events.UserEchoes.sql_column, keys))
-    where = f" WHERE {sid_col} COLLATE BINARY=?" if sid_col else ""
-    query = f"SELECT {fields} FROM {table}{where} ORDER BY {order}"
+    where = f" WHERE {q(sid_col)} COLLATE BINARY=?" if sid_col else ""
+    query = f"SELECT {fields} FROM {q(table)}{where} ORDER BY {order}"
     echoes = echoes or card_events.UserEchoes()
     for row in con.execute(query, (sid,) if sid_col else ()):
         value = dict(zip(keys, row))
@@ -926,11 +863,6 @@ def _sql_rows(con, table, keys, sid_col, order, sid, issues, *, echoes=None):
         except ValueError:
             issues.append("mixed_session")
             continue
-        if not sid_col and declared:
-            # 旧表可能只在 JSON 消息中声明线程。出现第二个线程时丢弃本次恢复的全部候选。
-            if sid and declared != sid:
-                raise ValueError("mixed_session")
-            sid = declared
         if sid and declared and declared != sid:
             issues.append("mixed_session")
             continue
@@ -1004,20 +936,21 @@ def _sql_group(rows, sid, db, cfg, issues, reference, *, echoes=None):
         yield item, doc
 
 
-def _sql_layouts(con, db, issues, *, unscoped=False):
+def _sql_layouts(con, db, issues):
     """恢复与归档共用表优先级、会话键和列白名单。不从视图或虚拟表取正文。"""
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND rootpage>0")}
     candidates = ("thread_items", "messages", "user_prompts", "prompts")
     if not tables.intersection(candidates) and db.name != "state_5.sqlite":
         issues.append("unsupported_sqlite")
+    q = store.core.quote_sqlite_ident
     for table in candidates:
         if table not in tables:
             continue
-        columns = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        columns = {r[1] for r in con.execute(f"PRAGMA table_info({q(table)})")}
         sid_col = next((x for x in ("thread_id", "session_id") if x in columns), None)
         has_prompt = table in ("user_prompts", "prompts") and columns.intersection({"prompt", "content", "text"})
         plain = columns.intersection({"role", "sender"}) and columns.intersection({"content", "text", "body"})
-        if (not sid_col and not unscoped) or not ("item_json" in columns or plain or has_prompt):
+        if not sid_col or not ("item_json" in columns or plain or has_prompt):
             issues.append("unsupported_sqlite")
             continue
         keys = [k for k in ("item_json", "item_type", "role", "sender", "content", "prompt", "text", "body",
@@ -1025,32 +958,16 @@ def _sql_layouts(con, db, issues, *, unscoped=False):
                             "hidden", "isHidden", "isMeta", "isCompactSummary", "isSidechain", "thought", "visible",
                             "visibility", "channel", "source", "author") if k in columns]
         keys.extend(k for k in card_events.UserEchoes.sql_fields if k in columns and k not in keys)
-        order = ",".join(k for k in ("rollout_ordinal", "created_at_ms", "timestamp") if k in columns) or "rowid"
+        order = ",".join(q(k) for k in ("rollout_ordinal", "created_at_ms", "timestamp") if k in columns) or "rowid"
         yield table, keys, sid_col, order
 
 
-def sql_session_rows(con, db, sid, echoes):
-    """只读目标会话首个已有记录的表。整表被遮蔽时也不能改用低优先级副本。"""
-    issues = []
-    for table, keys, sid_col, order in _sql_layouts(con, db, issues, unscoped=not sid):
-        if sid_col and not sid:
-            ids = con.execute(f"SELECT DISTINCT {sid_col} COLLATE BINARY FROM {table} LIMIT 2").fetchall()
-            if not ids:
-                continue
-            if len(ids) != 1 or not _text(ids[0][0]):
-                return
-            sid = ids[0][0]
-        where = f" WHERE {sid_col} COLLATE BINARY=?" if sid_col else ""
-        if con.execute(f"SELECT 1 FROM {table}{where} LIMIT 1", (sid,) if sid_col else ()).fetchone():
-            yield from _sql_rows(con, table, keys, sid_col, order, sid, issues, echoes=echoes)
-            return
-
-
 def _sql_documents(con, db, cfg, issues, seen):
+    q = store.core.quote_sqlite_ident
     restricted = _restricted_sql(cfg)
     claimed = set()
     for table, keys, sid_col, order in _sql_layouts(con, db, issues):
-        for (sid,) in con.execute(f"SELECT DISTINCT {sid_col} COLLATE BINARY FROM {table}"):
+        for (sid,) in con.execute(f"SELECT DISTINCT {q(sid_col)} COLLATE BINARY FROM {q(table)}"):
             if not _text(sid):
                 issues.append("invalid_sqlite_session")
                 continue
@@ -1078,8 +995,19 @@ def _sql_documents(con, db, cfg, issues, seen):
                               "unreadable_sqlite_session")
 
 
+def _classify_external_sqlite_issue(error: Exception) -> str:
+    code = str(error)
+    if "超出体积上限" in code:
+        return "sqlite_oversize"
+    if "身份变化" in code:
+        return "sqlite_source_changed"
+    if code in {"sqlite_source_changed", "sqlite_oversize", "sqlite_pending_journal", "sqlite_invalid_wal", "sqlite_integrity"}:
+        return code
+    return "unreadable_sqlite"
+
+
 def _sql_sessions(codex, cfg, issues, seen=None):
-    """仅在私有临时副本读取已提交的消息，不在源库创建日志、索引或锁。"""
+    """经 L0 只读快照原语在私有临时副本读取 Codex 已提交消息，不在源库创建日志、索引或锁。"""
     codex = store.policy_path(codex)
     if private_session_tree(codex):
         return
@@ -1089,38 +1017,400 @@ def _sql_sessions(codex, cfg, issues, seen=None):
         if any(store.path_is_relative_to(p, x) for p in paths for x in cfg["exclude"]):
             continue
         try:
-            if not os.path.lexists(store.safe_path(db)):
+            if not os.path.lexists(store.core.win_fs_path(store.safe_path(db))):
                 continue
-            base = store.home_state()
-            if not base.is_dir():
-                base = store.safe_path(Path(tempfile.gettempdir()))
-            if (cfg.get("dest") and store.path_is_relative_to(base, cfg["dest"])) or any(
-                    store.path_is_relative_to(base, x) for x in cfg["exclude"]):
-                raise ValueError("unsafe_sqlite_temp")
-            with tempfile.TemporaryDirectory(dir=base) as tmp:
-                # 活动客户端可能恰好提交了新记录。放弃发生变化的整份副本，最多重新取样两次。
-                for attempt in range(3):
-                    copy = store.safe_path(Path(tmp) / f"history-{attempt}.sqlite")
-                    try:
-                        has_wal, source_header = _sql_snapshot(db, copy)
-                        break
-                    except ValueError as error:
-                        if str(error) != "sqlite_source_changed" or attempt == 2:
-                            raise
-                with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as con:
-                    con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, store.MAX_DOCUMENT)
-                    con.execute("PRAGMA trusted_schema=OFF")
-                    con.execute("PRAGMA query_only=ON")
-                    con.execute("PRAGMA temp_store=MEMORY")
-                    if has_wal:
-                        _sql_wal_check(con, copy, source_header)
-                    if con.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
-                        raise ValueError("sqlite_integrity")
-                    yield from _sql_documents(con, db, cfg, issues, seen or {})
+            with store.open_external_sqlite(db) as con:
+                yield from _sql_documents(con, db, cfg, issues, seen or {})
         except _SAFE_FAILURES as error:
-            code = str(error)
-            issues.append(code if code in {"sqlite_source_changed", "sqlite_oversize", "sqlite_pending_journal",
-                                           "sqlite_invalid_wal", "sqlite_integrity"} else "unreadable_sqlite")
+            issues.append(_classify_external_sqlite_issue(error))
+
+
+def _opencode_is_archived(raw) -> bool:
+    if raw is None or raw is False or raw == 0:
+        return False
+    if isinstance(raw, str):
+        s = raw.strip()
+        return bool(s) and s != "0"
+    return bool(raw)
+
+
+def _opencode_flag_true(raw) -> bool:
+    if raw is None or raw is False or raw == 0:
+        return False
+    if isinstance(raw, str):
+        return raw.strip().casefold() not in ("", "0", "false", "no", "off")
+    return bool(raw)
+
+
+def _opencode_parse_json_dict(raw, issues=None) -> dict | None:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            if issues is not None:
+                issues.append("invalid_sqlite_message")
+            return None
+    if not isinstance(raw, str):
+        if issues is not None:
+            issues.append("invalid_sqlite_message")
+        return None
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        parsed = None
+    if not isinstance(parsed, dict):
+        if issues is not None:
+            issues.append("invalid_sqlite_message")
+        return None
+    return parsed
+
+
+def _opencode_extract_session_events(con, sid, msg_cols, part_cols, sess_stamp, issues, *, meta=None, exclusions=()):
+    """按 time_created ASC, seq ASC 与 ordinal ASC 提取单条 OpenCode 会话的可见事件。"""
+    q = store.core.quote_sqlite_ident
+    msg_want = [
+        c
+        for c in ("id", "role", "type", "seq", "synthetic", "ignored", "hidden", "time_created", "time_updated", "data")
+        if c in msg_cols
+    ]
+    msg_order_parts = []
+    if "time_created" in msg_cols:
+        msg_order_parts.append(f"COALESCE({q('time_created')}, 0) ASC")
+    if "seq" in msg_cols:
+        msg_order_parts.append(f"COALESCE({q('seq')}, 0) ASC")
+    msg_order_parts.append("rowid ASC")
+    msg_sql = (
+        f"SELECT {','.join(q(c) for c in msg_want)} FROM {q('session_message')} "
+        f"WHERE {q('session_id')} COLLATE BINARY=? ORDER BY {', '.join(msg_order_parts)}"
+    )
+    msg_rows = con.execute(msg_sql, (sid,)).fetchall()
+    if not msg_rows:
+        return []
+
+    part_want = [
+        c
+        for c in (
+            "message_id",
+            "seq",
+            "ordinal",
+            "type",
+            "synthetic",
+            "ignored",
+            "hidden",
+            "call_id",
+            "time_created",
+            "time_updated",
+            "data",
+        )
+        if c in part_cols
+    ]
+    part_order_parts = []
+    if "ordinal" in part_cols:
+        part_order_parts.append(f"COALESCE({q('ordinal')}, 0) ASC")
+    if "seq" in part_cols:
+        part_order_parts.append(f"COALESCE({q('seq')}, 0) ASC")
+    if "time_created" in part_cols:
+        part_order_parts.append(f"COALESCE({q('time_created')}, 0) ASC")
+    part_order_parts.append("rowid ASC")
+    part_sql = (
+        f"SELECT {','.join(q(c) for c in part_want)} FROM {q('session_part')} "
+        f"WHERE {q('session_id')} COLLATE BINARY=? ORDER BY {', '.join(part_order_parts)}"
+    )
+    parts_by_msg: dict[str, list[dict]] = {}
+    for prow in con.execute(part_sql, (sid,)):
+        prec = dict(zip(part_want, prow))
+        mid = _text(prec.get("message_id")).strip()
+        if mid:
+            parts_by_msg.setdefault(mid, []).append(prec)
+
+    events = []
+    for mrow in msg_rows:
+        mrec = dict(zip(msg_want, mrow))
+        mid = _text(mrec.get("id")).strip()
+        mdata = _opencode_parse_json_dict(mrec.get("data"), issues)
+        if mdata is None:
+            continue
+        mpath = _mapping(mdata.get("path"))
+        raw_msg_dirs = (mpath.get("cwd"), mpath.get("root"), *_event_directories(mdata))
+        if any(isinstance(d, str) and "\x00" in d for d in raw_msg_dirs):
+            raise ValueError("invalid_directory")
+        clean_msg_dirs = [
+            d.strip()
+            for d in raw_msg_dirs
+            if isinstance(d, str) and d.strip() and d.strip() not in ("/", "\\")
+        ]
+        if clean_msg_dirs:
+            if _denied_cwd(clean_msg_dirs, exclusions):
+                if isinstance(meta, dict):
+                    meta["_denied"] = True
+                return []
+            if isinstance(meta, dict):
+                dir_map = meta.setdefault("_directories", {})
+                for d_item in clean_msg_dirs:
+                    norm_d = os.path.normpath(d_item)
+                    dir_map[norm_d] = None
+                    if Path(norm_d).is_absolute():
+                        meta.setdefault("cwd", d_item)
+        if (
+            _opencode_flag_true(mrec.get("synthetic"))
+            or _opencode_flag_true(mrec.get("ignored"))
+            or _opencode_flag_true(mrec.get("hidden"))
+        ):
+            continue
+        merged_mdata = {
+            **{k: mrec[k] for k in ("role", "type") if mrec.get(k) is not None and k not in mdata},
+            **mdata,
+        }
+        if card_events.opencode_hidden(merged_mdata) or mdata.get("summary") is True:
+            continue
+        raw_role = _text(mdata.get("role") or mrec.get("role") or mrec.get("type") or mdata.get("type")).strip().casefold()
+        role = {"human": "user", "model": "assistant", "agent": "assistant"}.get(raw_role, raw_role)
+        if role not in ("user", "assistant"):
+            continue
+        mtime_obj = _mapping(mdata.get("time"))
+        msg_stamp = _time(
+            mrec.get("time_created")
+            or mtime_obj.get("created")
+            or mrec.get("time_updated")
+            or sess_stamp
+        ) or sess_stamp
+
+        msg_parts = parts_by_msg.get(mid, [])
+        emitted: list[tuple[str, str, str, str]] = []
+        if msg_parts:
+            for prec in msg_parts:
+                if (
+                    _opencode_flag_true(prec.get("synthetic"))
+                    or _opencode_flag_true(prec.get("ignored"))
+                    or _opencode_flag_true(prec.get("hidden"))
+                ):
+                    continue
+                pdata = _opencode_parse_json_dict(prec.get("data"), issues)
+                if pdata is None:
+                    continue
+                ptype = _text(pdata.get("type") or prec.get("type")).strip().casefold()
+                is_tool = ptype in ("tool", "tool-invocation", "tool_call", "tool_use")
+                merged_pdata = {**({"type": ptype} if ptype and "type" not in pdata else {}), **pdata}
+                if card_events.opencode_hidden(merged_pdata, allow_tool_role=is_tool):
+                    continue
+                ptime_obj = _mapping(pdata.get("time"))
+                part_stamp = _time(
+                    prec.get("time_created")
+                    or ptime_obj.get("start")
+                    or ptime_obj.get("created")
+                    or prec.get("time_updated")
+                ) or msg_stamp
+                if ptype in ("text", "input_text", "output_text"):
+                    raw_txt = _text(pdata.get("text"))
+                    cleaned = _safe_message(_clean(raw_txt, issues), issues)
+                    if not cleaned:
+                        continue
+                    if emitted and emitted[-1][0] == role:
+                        prev_role, prev_body, prev_stamp, prev_branch = emitted[-1]
+                        emitted[-1] = (prev_role, prev_body + "\n" + cleaned, prev_stamp, prev_branch)
+                    else:
+                        emitted.append((role, cleaned, part_stamp, ""))
+                elif is_tool:
+                    tname = card_events.opencode_tool_name(pdata)
+                    clean_tool = _safe_message(_clean(tname, issues), issues) if tname else ""
+                    tool_label = clean_tool if re.fullmatch(r"[\w.-]{1,100}", clean_tool) else "工具"
+                    emitted.append(("tool", "调用工具: " + tool_label, part_stamp, ""))
+        else:
+            raw_fallback = mdata.get("text")
+            if raw_fallback is None:
+                raw_fallback = mdata.get("content")
+            for btype, btext in _blocks(raw_fallback):
+                cleaned = _safe_message(_clean(btext, issues), issues)
+                if btype == "tool":
+                    tool_label = cleaned if re.fullmatch(r"[\w.-]{1,100}", cleaned) else "工具"
+                    emitted.append(("tool", "调用工具: " + tool_label if cleaned else "工具返回结果", msg_stamp, ""))
+                elif cleaned:
+                    if emitted and emitted[-1][0] == role:
+                        prev_role, prev_body, prev_stamp, prev_branch = emitted[-1]
+                        emitted[-1] = (prev_role, prev_body + "\n" + cleaned, prev_stamp, prev_branch)
+                    else:
+                        emitted.append((role, cleaned, msg_stamp, ""))
+        events.extend(emitted)
+    return events
+
+
+def _opencode_sessions(data_dir, cfg, issues, *, include_meta: bool = False):
+    """经 L0 只读快照原语增量读取 OpenCode v2.6.5 会话库（opencode.db）。"""
+    data_dir = store.policy_path(data_dir)
+    if private_session_tree(data_dir):
+        return
+    db = data_dir / "opencode.db"
+    paths = [db.with_name(db.name + ext) for ext in ("", "-wal", "-shm", "-journal")]
+    if any(store.path_is_relative_to(p, x) for p in paths for x in cfg["exclude"]):
+        return
+    try:
+        if not os.path.lexists(store.core.win_fs_path(store.safe_path(db))):
+            return
+        with store.open_external_sqlite(db) as con:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND rootpage>0")}
+            if not {"session_v2", "session_message", "session_part"}.issubset(tables):
+                return
+            q = store.core.quote_sqlite_ident
+            project_worktrees: dict[str, str] = {}
+            if "project" in tables:
+                proj_cols = {r[1] for r in con.execute(f"PRAGMA table_info({q('project')})")}
+                if {"id", "worktree"}.issubset(proj_cols):
+                    for pid, wt in con.execute(f"SELECT {q('id')}, {q('worktree')} FROM {q('project')}"):
+                        pid_s = _text(pid).strip()
+                        wt_s = _text(wt).strip()
+                        if pid_s and wt_s:
+                            project_worktrees[pid_s] = wt_s
+
+            scols = {r[1] for r in con.execute(f"PRAGMA table_info({q('session_v2')})")}
+            mcols = {r[1] for r in con.execute(f"PRAGMA table_info({q('session_message')})")}
+            pcols = {r[1] for r in con.execute(f"PRAGMA table_info({q('session_part')})")}
+            if (
+                "id" not in scols
+                or not {"id", "session_id", "data"}.issubset(mcols)
+                or not {"message_id", "session_id", "data"}.issubset(pcols)
+            ):
+                issues.append("unsupported_sqlite")
+                return
+
+            sess_want = [
+                c for c in ("id", "project_id", "parent_id", "directory", "time_created", "time_updated", "time_archived")
+                if c in scols
+            ]
+            sess_order = (
+                f"COALESCE({q('time_created')}, 0) ASC, rowid ASC"
+                if "time_created" in scols
+                else "rowid ASC"
+            )
+            sess_rows = con.execute(
+                f"SELECT {','.join(q(c) for c in sess_want)} FROM {q('session_v2')} ORDER BY {sess_order}"
+            ).fetchall()
+
+            for srow in sess_rows:
+                srec = dict(zip(sess_want, srow))
+                sid = _text(srec.get("id")).strip()
+                if not sid:
+                    continue
+                if _text(srec.get("parent_id")).strip():
+                    continue
+                if _opencode_is_archived(srec.get("time_archived")):
+                    continue
+                proj_id = _text(srec.get("project_id")).strip()
+                raw_dir = _text(srec.get("directory")).strip()
+                worktree = project_worktrees.get(proj_id, "")
+                if "\x00" in raw_dir or "\x00" in worktree:
+                    issues.append("sqlite_invalid_directory")
+                    continue
+                if raw_dir in ("/", "\\"):
+                    raw_dir = ""
+                if worktree in ("/", "\\"):
+                    worktree = ""
+                candidate_dirs = [d for d in (raw_dir, worktree) if d]
+                if _denied_cwd(candidate_dirs, cfg["exclude"]):
+                    continue
+                chosen_dir = raw_dir or worktree
+                sess_stamp = _time(srec.get("time_created") or srec.get("time_updated"))
+                meta = {"sid": sid, "file": str(db)}
+                if sess_stamp:
+                    meta["stamp"] = sess_stamp
+                if chosen_dir:
+                    meta["cwd"] = chosen_dir
+                    meta["_directories"] = {os.path.normpath(d): None for d in candidate_dirs}
+                    chosen_norm = Path(os.path.normpath(chosen_dir))
+                    if chosen_norm.is_absolute():
+                        matched_root = _match_project(chosen_norm, cfg["projects"])
+                        if matched_root is not None:
+                            meta["_project_root"] = matched_root
+                sess_issue_start = len(issues)
+                try:
+                    events = _opencode_extract_session_events(
+                        con, sid, mcols, pcols, sess_stamp, issues, meta=meta, exclusions=cfg["exclude"]
+                    )
+                    if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
+                        continue
+                    if not meta.get("_project_root") and meta.get("cwd"):
+                        cwd_norm = Path(os.path.normpath(meta["cwd"]))
+                        if cwd_norm.is_absolute():
+                            matched_root = _match_project(cwd_norm, cfg["projects"])
+                            if matched_root is not None:
+                                meta["_project_root"] = matched_root
+                    if not events:
+                        issues.append("no_visible_turns")
+                        continue
+                    data: dict[str, list[tuple[str, str, str, str]]] = {}
+                    size = 0
+                    day = ""
+                    for ev in events:
+                        size += len(ev[1].encode("utf8")) + 128
+                        if size > store.MAX_DOCUMENT:
+                            raise ValueError("oversize_session")
+                        day = ev[2][:10] or day or sess_stamp[:10]
+                        data.setdefault(day, []).append(ev)
+                    extra_ids = (proj_id,) if len(proj_id) >= 12 else ()
+                    meta["_clean"] = len(issues) == sess_issue_start
+                    for ev_day, day_events in data.items():
+                        item, doc = session_doc(
+                            cfg,
+                            {**meta, "stamp": day_events[0][2] or ev_day or sess_stamp},
+                            "opencode",
+                            day_events,
+                            sid,
+                            extra_ids=extra_ids,
+                        )
+                        if ev_day:
+                            item["key"] = ev_day + "-" + item["key"]
+                        if include_meta:
+                            yield item, doc, meta
+                        else:
+                            yield item, doc
+                except _SAFE_FAILURES as error:
+                    cause = str(error)
+                    issues.append(
+                        "sqlite_" + cause
+                        if cause in {"unsafe_text", "oversize_session", "invalid_directory", "project_mismatch"}
+                        else "unreadable_sqlite_session"
+                    )
+    except _SAFE_FAILURES as error:
+        issues.append(_classify_external_sqlite_issue(error))
+
+
+def _is_valid_agy_full_transcript(full_path: Path) -> bool:
+    """校验 Antigravity transcript_full.jsonl 为非空安全普通文件、首行合法 JSON 且不含超 8 MiB 单行。"""
+    if not store.core.is_safe_local_path(full_path):
+        return False
+    try:
+        target = store.safe_path(full_path)
+        fs_target = store.core.win_fs_path(target)
+        st = store.regular(target)
+        if st.st_size <= 0:
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        max_line = store.core.CODEX_META_MAX_LINE_BYTES
+        with os.fdopen(os.open(fs_target, flags), "rb") as fp:
+            if not os.path.samestat(st, os.fstat(fp.fileno())):
+                return False
+            saw_json = False
+            while True:
+                chunk = fp.readline(max_line + 1)
+                if not chunk:
+                    break
+                if len(chunk) > max_line:
+                    return False
+                if not saw_json and chunk.strip():
+                    obj = json.loads(chunk.decode("utf-8", errors="replace"))
+                    if not isinstance(obj, dict):
+                        return False
+                    saw_json = True
+                    if st.st_size <= max_line:
+                        break
+        return saw_json
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return False
 
 
 def _transcripts(cfg, issues):
@@ -1131,7 +1421,7 @@ def _transcripts(cfg, issues):
         folders.append(("dsh", headless))
     elif headless and not any(store.path_is_relative_to(headless, x) for x in cfg["exclude"]):
         try:
-            if store.safe_path(headless).is_dir():
+            if store.core.win_fs_path(store.safe_path(headless)).is_dir():
                 issues.append("dsh_headless_not_selected")
         except (OSError, ValueError):
             issues.append("dsh_headless_not_selected")
@@ -1158,14 +1448,34 @@ def _transcripts(cfg, issues):
                         and re.fullmatch(r'[A-Za-z0-9_-]+', path.stem)):
                     directory = root.parent / "brain" / path.stem / ".system_generated"
                     if not any(store.path_is_relative_to(directory, p) for p in cfg["exclude"]):
-                        alternate = any(f.name == "transcript.jsonl" and f.is_file() and not f.is_symlink()
-                                        for f in _walk(directory, cfg, issues))
+                        alternate = any(
+                            f.name.casefold() in ("transcript.jsonl", "transcript_full.jsonl")
+                            and store.core.win_fs_path(f).is_file()
+                            and not store.core.is_reparse_or_link(f)
+                            for f in _walk(directory, cfg, issues)
+                        )
                 issues.append("binary_with_transcript" if alternate else "unsupported_binary")
                 continue
-            if not fname.endswith(_EXTENSIONS) or fname.endswith("_user_prompts.jsonl"):
+            if not fname.endswith(_EXTENSIONS) or fname.endswith("_user_prompts.jsonl") or fname == "journal.jsonl":
                 continue
-            if client == 'antigravity' and '/brain/' in root.as_posix() + '/' and not fname.startswith('transcript'):
-                continue
+            if client == 'antigravity' and '/brain/' in root.as_posix().casefold() + '/':
+                if not fname.startswith('transcript'):
+                    continue
+                if fname == 'transcript.jsonl':
+                    sibling_full = path.with_name('transcript_full.jsonl')
+                    if (
+                        not any(store.path_is_relative_to(sibling_full.absolute(), p) for p in cfg["exclude"])
+                        and _is_valid_agy_full_transcript(sibling_full)
+                    ):
+                        continue
+                elif fname == 'transcript_full.jsonl':
+                    sibling_compact = path.with_name('transcript.jsonl')
+                    if (
+                        store.core.is_safe_local_path(sibling_compact)
+                        and store.core.win_fs_path(sibling_compact).is_file()
+                        and not _is_valid_agy_full_transcript(path)
+                    ):
+                        continue
             if fname.endswith('.json') and not (fname.startswith(('session', 'conversation', 'transcript'))
                     or root.name == 'conversations'):
                 continue
@@ -1175,7 +1485,7 @@ def _transcripts(cfg, issues):
 def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
     meta["file"] = str(path)
     meta["_project_root"] = _match_project(path, cfg["projects"])
-    headless = path.absolute().is_relative_to(_dsh_home() / "headless-sessions")
+    headless = store.path_is_relative_to(path.absolute(), _dsh_home() / "headless-sessions")
     if headless and (not cfg.get("include_dsh_headless") or client != "dsh"
                      or not _DSH_TRANSCRIPT.fullmatch(path.name)):
         return
@@ -1203,7 +1513,7 @@ def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
                             raise ValueError("mixed_session")
                     elif kind not in _DSH_VISIBLE:
                         continue
-                if len(observed) < 32:
+                if len(observed) < 128:
                     observed.add(kind)
             yield row
 
@@ -1222,12 +1532,37 @@ def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
         if expected_sid and not meta.get("sid") and not meta.get("_denied"):
             store.mask_stop_ids("", path, cfg, expected_sid)
         known = {
-            "claude": {"started", "launched", "result", "failed"},
+            "claude": {
+                "started", "launched", "result", "failed", "ai-title", "api-request",
+                "api-request-blob", "api-request-route", "api-request-shape", "atis-latch",
+                "attachment", "call-started", "cost-state", "file-history-delta",
+                "file-history-snapshot", "last-prompt", "mode", "queue-operation",
+                "summary", "system", "tools-used",
+            },
             "antigravity": {"SYSTEM_MESSAGE", "PLANNER_RESPONSE", "GENERIC", "CHECKPOINT", "ERROR_MESSAGE"},
-            "dsh": {"session", "session/end-seed", "permission/preset", "sandbox/mode", "approval/policy",
-                    "agent-preset/selected", "command/run", "command/done", "team/mode",
-                    "agent/inbox/spliced", "model/selection"},
-            "codex": {"session_meta", "response_item", "event_msg", "turn_context"}
+            "dsh": {
+                "session", "action-cards/decision", "agent-preset/selected", "agent/inbox/spliced",
+                "approval/asked", "approval/decided", "approval/policy", "assistant/attempt",
+                "assistant/message", "command/done", "command/run", "compaction/end",
+                "compaction/prune", "compaction/start", "compaction/summary", "deliverables/presented",
+                "developer/message", "feedback/message-delete", "feedback/message-put", "feedback/record",
+                "goal/change", "hook/invoked", "hook/result", "image/offload",
+                "job/registered", "job/settled", "llm/retry", "llm/retry-started",
+                "model/selection", "permission/preset", "plan/mode", "request/context",
+                "request/header", "sandbox/mode", "schedule/change", "session-log-deepseek/delivery-accepted",
+                "session/end-seed", "session/title", "session/title-llm-request", "step/end",
+                "step/start", "subagent/catalog", "subagent/descriptor", "subagent/model-selection-policy",
+                "system/message", "team/member", "team/message/delivered", "team/message/queued",
+                "team/mode", "team/task", "todo/write", "tool-workflow/agent-end",
+                "tool-workflow/agent-start", "tool-workflow/run-end", "tool-workflow/run-start", "tool/call",
+                "tool/ptc-dispatch", "tool/ptc-dispatch-start", "tool/result", "turn/end",
+                "turn/start", "user/message", "web/deepseek-search-llm-request", "working-directory/change",
+                "workspace-root/change", "workspace/changes",
+            },
+            "codex": {
+                "session_meta", "response_item", "event_msg", "turn_context",
+                "compacted", "token_usage_record", "world_state", "inter_agent_communication_metadata",
+            },
         }
         if observed and observed <= known.get(client, set()):
             issues.append("no_visible_turns")
@@ -1242,7 +1577,15 @@ def _session(path, cfg, client, decompress, meta, issues, expected_sid=''):
     fallback = store.digest(os.path.normcase(str(path)))
     if client == 'codex' and path.name.startswith('rollout-'):
         fallback = path.name
-    stem_id = path.stem if len(path.stem) >= 12 else ""
+    raw_stem = path.stem
+    stem_id = (
+        raw_stem
+        if len(raw_stem) >= 12
+        and raw_stem.casefold() not in ("transcript", "transcript_full")
+        and not _DSH_TRANSCRIPT.fullmatch(path.name)
+        and not _DSH_TRANSCRIPT.fullmatch(raw_stem)
+        else ""
+    )
     for day, events in sessions.items():
         metadata = {**meta, "stamp": events[0][2] or day}
         item, doc = session_doc(cfg, metadata, client, events, fallback, extra_ids=(stem_id,) if stem_id else ())
@@ -1269,7 +1612,7 @@ def _project_moves(cfg, meta, item, text, previous):
         if item["project"] != alias + "-" + store.digest("alias", alias):
             return
     for parent, name in cfg["projects"].items():
-        if parent == root or not Path(root).is_relative_to(parent):
+        if parent == root or not store.path_is_relative_to(root, parent):
             continue
         old_project = name + "-" + store.digest("alias", name)
         if old_project == item["project"]:
@@ -1285,64 +1628,84 @@ def _project_moves(cfg, meta, item, text, previous):
         moves[old] = proposal if moves.get(old, proposal) == proposal else None
 
 
+def _stop_documents(cfg: dict, issues: list[str], decompress, stop: tuple):
+    """处理 on-stop 钩子触发的单会话快速增量采集与同项目轻量文档更新。"""
+    path, cwd, client, sid = stop
+    path = store.policy_path(path) if path else None
+    cwd = store.policy_path(cwd)
+    selected = (path and client == "dsh" and cfg.get("include_dsh_headless")
+                and _DSH_TRANSCRIPT.fullmatch(path.name))
+    if (path and not private_session_tree(path, allow_headless=selected)
+            and not any(store.path_is_relative_to(path.absolute(), x) or store.path_is_relative_to(cwd.absolute(), x) for x in cfg["exclude"])):
+        if client == "antigravity" and path.name.casefold() == "transcript.jsonl":
+            sibling_full = path.with_name("transcript_full.jsonl")
+            if (
+                not any(store.path_is_relative_to(sibling_full.absolute(), x) for x in cfg["exclude"])
+                and _is_valid_agy_full_transcript(sibling_full)
+                and store.regular(sibling_full).st_size <= store.core.CODEX_META_MAX_LINE_BYTES
+            ):
+                path = sibling_full
+        allowed = any(store.path_is_relative_to(path.absolute(), r.absolute()) for _, r in roots())
+        if selected:
+            allowed = allowed or store.path_is_relative_to(path.absolute(), _dsh_home() / "headless-sessions")
+        allowed = allowed or any(store.path_is_relative_to(path.absolute(), Path(x) / sub)
+                                 for x in cfg["projects"] for sub in
+                                 ("sessions", "transcripts", ".codex/sessions", ".codex/archived_sessions",
+                                  ".claude/projects", ".dsh/sessions", ".gemini/antigravity/brain"))
+        if not allowed or not path.name.casefold().endswith(_EXTENSIONS):
+            issues.append("unregistered_source")
+        elif store.regular(path).st_size > store.core.CODEX_META_MAX_LINE_BYTES:
+            store.mask_stop_ids("", path, cfg, sid)
+            issues.append("deferred_to_sync")
+        else:
+            try:
+                meta = {"_directories": {str(cwd): None}}
+                yield from _session(path, cfg, client, decompress, meta, issues, sid)
+            except _SAFE_FAILURES:
+                issues.append("unreadable_transcript")
+    matched_cwd = _match_project(cwd, cfg["projects"])
+    if matched_cwd is not None:
+        yield from _project_docs(Path(matched_cwd), cfg, issues, small=True)
+
+
 def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, available):
     if legacy is not None:
         yield from _legacy(legacy, cfg, issues)
         return
     if stop is not None:
-        path, cwd, client, sid = stop
-        path = store.policy_path(path) if path else None
-        cwd = store.policy_path(cwd)
-        selected = (path and client == "dsh" and cfg.get("include_dsh_headless")
-                    and _DSH_TRANSCRIPT.fullmatch(path.name))
-        if (path and not private_session_tree(path, allow_headless=selected)
-                and not any(store.path_is_relative_to(path.absolute(), x) or store.path_is_relative_to(cwd.absolute(), x) for x in cfg['exclude'])):
-            allowed = any(path.absolute().is_relative_to(r.absolute()) for _, r in roots())
-            if selected:
-                allowed = allowed or path.absolute().is_relative_to(_dsh_home() / "headless-sessions")
-            allowed = allowed or any(path.absolute().is_relative_to(Path(x) / sub)
-                                   for x in cfg['projects'] for sub in
-                                   ("sessions", "transcripts", ".codex/sessions", ".codex/archived_sessions",
-                                    ".claude/projects", ".dsh/sessions", ".gemini/antigravity/brain"))
-            if not allowed or not path.name.casefold().endswith(_EXTENSIONS):
-                issues.append("unregistered_source")
-            elif store.regular(path).st_size > store.core.CODEX_META_MAX_LINE_BYTES:
-                store.mask_stop_ids("", path, cfg, sid)
-                issues.append("deferred_to_sync")
-            else:
-                meta = {"_directories": {str(cwd): None}}
-                yield from _session(path, cfg, client, decompress, meta, issues, sid)
-        matched_cwd = _match_project(cwd, cfg["projects"])
-        if matched_cwd is not None:
-            yield from _project_docs(Path(matched_cwd), cfg, issues, small=True)
+        yield from _stop_documents(cfg, issues, decompress, stop)
         return
     # 数量较大的会话依次处理，不将整台设备的原文汇集在内存中。
     claimed = {}
     sql_seen = {}
     inputs = sorted(cfg["projects"].items()), sorted(cfg["exclude"])
-    # 环境说明与用户回显的区分只涉及 Codex。其他客户端沿用已有缓存。
-    policy = store.digest("visibility-v10", *inputs)
-    codex_policy = store.digest("visibility-v11", *inputs)
+    policy = store.digest("visibility-v12", *inputs)
     prior = cfg.get("_prior_cache", cache)
     present = set()
     for client, path, meta in _transcripts(cfg, issues):
         try:
-            # 全文件摘要还可检出字节数与修改时间都未变的历史修订。
             key = store.digest(client, os.path.normcase(str(path.absolute())))
             present.add(key)
             before = store.regular(path)
-            with path.open('rb') as raw:
-                if not os.path.samestat(before, os.fstat(raw.fileno())):
-                    raise ValueError('source_changed')
-                fingerprint = hashlib.file_digest(raw, 'sha256').hexdigest()
+            stat_sig = [before.st_size, before.st_mtime_ns, before.st_ctime_ns]
             prev = cache.get(key, {})
+            if prev.get("stat") == stat_sig and isinstance(prev.get("sha256"), str):
+                fingerprint = prev["sha256"]
+            else:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(store.core.win_fs_path(path), flags), "rb") as raw:
+                    if not os.path.samestat(before, os.fstat(raw.fileno())):
+                        raise ValueError("source_changed")
+                    fingerprint = hashlib.file_digest(raw, "sha256").hexdigest()
             masking = cfg.get("_stop_masks", {}).get(store.stop_mask_key(path))
-            visible = codex_policy if client == "codex" else policy
+            visible = policy
             if masking is not None:
                 visible = store.digest(visible, masking)
-            if (prev.get('sha256') == fingerprint and prev.get("documents")
+            if (prev.get("sha256") == fingerprint and prev.get("documents")
                     and prev.get("policy") == visible and (client != "codex" or "sql_seen" in prev)
-                    and all(available.get(k, {}).get('sha256') == v for k, v in prev["documents"].items())):
+                    and all(available.get(k, {}).get("sha256") == v for k, v in prev["documents"].items())):
+                if prev.get("stat") != stat_sig:
+                    cache[key] = {**prev, "stat": stat_sig}
                 claimed.update(prev["documents"])
                 if client == "codex":
                     _sql_merge(sql_seen, prev["sql_seen"])
@@ -1371,16 +1734,40 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                                    old.get("documents", {}) if old.get("sha256") == fingerprint else {})
                 yield item, text
             if client == "codex" and meta.get("sid"):
-                if meta.get("_denied") or _denied_cwd([meta.get('cwd')], cfg["exclude"]):
+                if meta.get("_denied") or _denied_cwd([meta.get("cwd")], cfg["exclude"]):
                     sql_seen[store.digest("codex", meta["sid"])] = None
                 else:
                     _sql_merge(sql_seen, meta.get("_sql_seen"))
             if documents and len(issues) == start:
-                cache[key] = {'sha256': fingerprint, 'documents': documents, 'policy': visible}
+                cache[key] = {"sha256": fingerprint, "stat": stat_sig, "documents": documents, "policy": visible}
                 if client == "codex":
                     cache[key]["sql_seen"] = meta.get("_sql_seen")
         except _SAFE_FAILURES:
-            issues.append('unreadable_transcript')
+            issues.append("unreadable_transcript")
+    oc_sessions_docs: dict[str, dict[str, str]] = {}
+    for item, text, oc_meta in _opencode_sessions(_opencode_data_dir(), cfg, issues, include_meta=True):
+        rel = store.make_path(item)
+        checksum = store.fingerprint(text.encode("utf8"))
+        sid = oc_meta.get("sid", "")
+        oc_key = store.digest("opencode-db", sid) if sid else ""
+        if oc_key:
+            present.add(oc_key)
+        if rel in claimed:
+            if checksum == claimed[rel]:
+                if oc_key and oc_meta.get("_clean"):
+                    oc_sessions_docs.setdefault(oc_key, {})[rel] = checksum
+                continue
+            item = {**item, "revision": True, "sha256": checksum}
+            rel = store.make_path(item)
+        claimed[rel] = checksum
+        if oc_key and oc_meta.get("_clean"):
+            oc_sessions_docs.setdefault(oc_key, {})[rel] = checksum
+            old_docs = prior.get(oc_key, {}).get("documents", {})
+            _project_moves(cfg, oc_meta, item, text, old_docs)
+        yield item, text
+    for oc_key, docs_map in oc_sessions_docs.items():
+        if docs_map:
+            cache[oc_key] = {"documents": docs_map, "policy": policy}
     # 仍有独立现役来源的父项目文档不能按旧副本处理。
     if "_moves" in cfg:
         for old in claimed:
@@ -1388,13 +1775,22 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
                 cfg["_moves"][old] = None
     # 已删除本地转录时，仍可用本机先前验证过的发言摘要去重，不读取已排除的来源。
     if not cfg["exclude"]:
-        old_policies = {store.digest(label, *inputs) for label in (
-            "visibility-v6", "visibility-v7", "visibility-v8", "visibility-v9")}
+        old_policies = {
+            store.digest(label, *inputs)
+            for label in (
+                "visibility-v6",
+                "visibility-v7",
+                "visibility-v8",
+                "visibility-v9",
+                "visibility-v10",
+                "visibility-v11",
+            )
+        }
         previous_docs = cfg.get("_prior_docs", available)
         for key, saved in prior.items():
             old = saved.get("sql_seen")
             if (key not in present and old and old["id"] not in sql_seen
-                    and (saved.get("policy") in (codex_policy, policy) or saved.get("policy") in old_policies)
+                    and (saved.get("policy") == policy or saved.get("policy") in old_policies)
                     and saved.get("documents")
                     and all(previous_docs.get(k, {}).get("sha256") == v for k, v in saved["documents"].items())):
                 # 旧归属不再可靠，只使用可回证的发言计数。新增数据库消息自行判定归属。
@@ -1408,7 +1804,7 @@ def _documents(cfg, issues, decompress, legacy=None, stop=None, *, cache, availa
             continue
         if rel not in claimed:
             yield item, text
-    for root in cfg['projects']:
+    for root in cfg["projects"]:
         yield from _project_docs(Path(root), cfg, issues)
 
 
@@ -1423,6 +1819,13 @@ def _source_cache(path, issues):
             docs = item["documents"]
             if not isinstance(docs, dict) or not all(isinstance(v, str) for v in docs.values()):
                 raise ValueError("bad_cache_documents")
+            stat_val = item.get("stat")
+            if stat_val is not None and (
+                not isinstance(stat_val, list)
+                or len(stat_val) != 3
+                or not all(type(n) is int for n in stat_val)
+            ):
+                raise ValueError("bad_cache_stat")
             sql = item.get("sql_seen")
             if sql is not None:
                 scope, counts = sql["scope"], sql["counts"]
@@ -1456,7 +1859,7 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
     if online and stop is None and legacy is None:
         if len(cfg["projects"]) > 1:
             cfg["_moves"] = {}
-        if cache_path.exists():
+        if store.core.win_fs_path(cache_path).exists():
             previous = _source_cache(cache_path, issues)
             ledger_docs = dict(store.load_ledger(cfg, store.owner(cfg))['docs'])
             # 离线期间出现 A→B→A 时，云端旧 A 不能替代暂存 B 后的当前快照。
@@ -1502,7 +1905,7 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
             except _SAFE_FAILURES:
                 issues.append("sync_incomplete")
                 online = store.check_destination(cfg)
-        pending = len(list(store.safe_path(state / 'pending').glob('*.json')))
+        pending = len(list(store.core.win_fs_path(store.safe_path(state / 'pending')).glob('*.json')))
     result = {"status": 'offline' if not online and not dry else 'partial' if issues else 'ok',
             "observations": dict(observations),
             "dry_run": dry, "discovered": candidates, "written": written, "pending": pending,
@@ -1516,7 +1919,7 @@ def _sync(state, cfg, decompress, *, dry=False, legacy=None, stop=None, full=Fal
 
 def _config(state):
     path = store.safe_path(state / 'config.json')
-    if not path.exists():
+    if not store.core.win_fs_path(path).exists():
         return None
     cfg = store.read_json(path)
     if (cfg.get("schema") != 1 or type(cfg.get("enabled")) is not bool or
@@ -1538,6 +1941,7 @@ def _config(state):
             any(not Path(p).is_absolute() or _overlap(Path(p), state) or _overlap(Path(p), Path(cfg['dest']))
                 for p in cfg['projects'])):
         raise ValueError("unsafe_configuration")
+    cfg['exclude'] = sorted({str(store.policy_path(x)) for x in cfg['exclude']})
     return cfg
 
 
@@ -1546,9 +1950,10 @@ def _overlap(a, b):
     return store.path_is_relative_to(a, b) or store.path_is_relative_to(b, a)
 
 
-def _enable(state, args, prev, side, denied):
+def _enable(state, args, prev, side):
     dest = store.safe_path(store.policy_path(args.dest))
     headless = _dsh_home() / "headless-sessions"
+    opencode_data = _opencode_data_dir()
     include = getattr(args, "include_dsh_headless", None)
     if include is None:
         include = (prev or {}).get("include_dsh_headless", False)
@@ -1563,8 +1968,8 @@ def _enable(state, args, prev, side, denied):
             raise ValueError("wrong_library")
         expected = requested.lower()
     if (_overlap(dest, state) or dest == Path.home() or dest == Path(dest.anchor)
-            or {p.casefold() for p in dest.parts}.intersection({".codex", ".claude", ".gemini", ".dsh", ".git"})
-            or _overlap(dest, headless) or any(_overlap(dest, x) for _, x in roots())):
+            or {p.casefold() for p in dest.parts}.intersection({".codex", ".claude", ".gemini", ".dsh", ".opencode", ".git"})
+            or _overlap(dest, headless) or _overlap(dest, opencode_data) or any(_overlap(dest, x) for _, x in roots())):
         raise ValueError("unsafe_destination")
     label = store.label(args.device)
     if len(label) > 28:
@@ -1576,12 +1981,10 @@ def _enable(state, args, prev, side, denied):
         name, sep, folder = item.partition('=')
         if not sep or not folder or len(name) > 28:
             raise ValueError("bad_project")
-        root = store.policy_path(folder)
-        if any(store.path_is_relative_to(root, x) for x in denied):
-            raise ValueError("denied")
-        root = store.safe_path(root)
-        if (not root.is_dir() or root == Path.home() or root == Path(root.anchor)
+        root = store.safe_path(store.policy_path(folder))
+        if (not store.core.win_fs_path(root).is_dir() or root == Path.home() or root == Path(root.anchor)
                 or _overlap(root, state) or _overlap(root, dest) or _overlap(root, headless)
+                or _overlap(root, opencode_data)
                 or any(_overlap(root, p) for _, p in roots())):
             raise ValueError("unsafe_project")
         projects[str(root)] = store.label(name)
@@ -1602,60 +2005,35 @@ def _enable(state, args, prev, side, denied):
     return cfg
 
 
-def _apply_policy(cfg, guards, state):
-    if not isinstance(guards, dict):
-        raise ValueError('invalid_policy')
-    raw_exclude = cfg.get('exclude')
-    if not isinstance(raw_exclude, list) or any(not isinstance(x, str) or not x.strip() or "\x00" in x for x in raw_exclude):
-        raise ValueError('invalid_config')
-    blocked = {str(store.policy_path(x)) for x in raw_exclude}
-    for key in ('deny_read_paths', 'deny_write_paths'):
-        values = guards.get(key, [])
-        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
-            raise ValueError('invalid_policy')
-        for raw in values:
-            path = store.policy_path(raw)
-            if _overlap(state, path) or _overlap(Path(cfg['dest']), path):
-                raise ValueError('denied')
-            if key == 'deny_read_paths':
-                blocked.add(str(path))
-    cfg['exclude'] = list(blocked)
+def _checked_state() -> Path:
+    return store.safe_path(store.state_path())
 
 
-def _checked_state(guards):
-    state = store.state_path()
-    _apply_policy({'dest': str(state), 'exclude': []}, guards, state)
-    return store.safe_path(state)
-
-
-def run(args, side, decompress, guards):
+def run(args, side, decompress):
     if args.action == "since":
         store.validate_since_args(args)
-    state = _checked_state(guards)
-    if args.action != "init" and not store.safe_path(state / "config.json").is_file():
+    state = _checked_state()
+    if args.action != "init" and not store.core.win_fs_path(store.safe_path(state / "config.json")).is_file():
         return {"status": "skipped", "reason": "not_enabled"}
     dry = bool(getattr(args, 'dry_run', False))
-    readonly_action = args.action == "since"
+    readonly_action = args.action in ("since", "status")
     def execute():
         cfg = _config(state)
         if args.action == 'init':
-            limits = {'dest': str(store.policy_path(args.dest)), 'exclude': []}
-            _apply_policy(limits, guards, state)
-            cfg = _enable(state, args, cfg, side, limits["exclude"])
+            cfg = _enable(state, args, cfg, side)
         if args.action == 'disable' and cfg:
             store.save(state / 'config.json', {**cfg, 'enabled': False})
             return {"status": "disabled"}
+        if args.action == 'status' and cfg:
+            return store.status(state, cfg)
         if not cfg or not cfg["enabled"]:
             return {"status": "skipped", "reason": "not_enabled"}
-        _apply_policy(cfg, guards, state)
         if args.action == 'since':
             return store.since(state, cfg, args)
-        if args.action == 'status':
-            return store.status(state, cfg)
         if args.action in ('reindex', 'search'):
             issues = []
             online = store.check_destination(cfg)
-            initialize = args.action == 'reindex' or not (state / 'index.sqlite3').is_file()
+            initialize = args.action == 'reindex' or not store.core.win_fs_path(state / 'index.sqlite3').is_file()
             count = store.reindex(state, cfg, issues, force=True) if online and initialize else 0
             if args.action == 'search':
                 try:
@@ -1675,25 +2053,27 @@ def run(args, side, decompress, guards):
                     'indexed': count, 'issues': issues}
         legacy = Path(args.source) if args.action == 'import-legacy' else None
         return _sync(state, cfg, decompress, dry=dry, legacy=legacy, full=args.action in ("init", "backfill"))
-    if dry or readonly_action or (not state.exists() and args.action != 'init'):
+    if dry or readonly_action or (not store.core.win_fs_path(state).exists() and args.action != 'init'):
         return execute()
     with store.core.advisory_file_lock(state / 'history.lock', dir_mode=0o700):
         return execute()
 
 
-def on_stop(path, cwd, client, sid, decompress, guards):
-    state = _checked_state(guards)
-    if not state.is_dir():
+def on_stop(path, cwd, client, sid, decompress):
+    state = _checked_state()
+    if not store.core.win_fs_path(state).is_dir():
         return None
     if client not in _CLIENTS:
         client = 'generic'
-    with store.core.advisory_file_lock(state / 'history.lock', dir_mode=0o700, timeout_sec=0.05):
-        # 等锁期间可能已经停用采集或新增排除目录。
-        cfg = _config(state)
-        if cfg is None:
-            return None
-        if not cfg['enabled']:
-            return {'status': 'skipped', 'total_exported': 0}
-        _apply_policy(cfg, guards, state)
-        data = _sync(state, cfg, decompress, stop=(path, cwd, client, sid))
-        return {**data, "total_exported": data["written"]}
+    try:
+        with store.core.advisory_file_lock(state / 'history.lock', dir_mode=0o700, timeout_sec=0.05):
+            # 等锁期间可能已经停用采集或新增排除目录。
+            cfg = _config(state)
+            if cfg is None:
+                return None
+            if not cfg['enabled']:
+                return {'status': 'skipped', 'total_exported': 0}
+            data = _sync(state, cfg, decompress, stop=(path, cwd, client, sid))
+            return {**data, "total_exported": data["written"]}
+    except TimeoutError:
+        return {"status": "skipped", "reason": "lock_busy", "total_exported": 0}

@@ -27,10 +27,22 @@ try_python() {
     return 1
 }
 
-# 1. 优先检查用户态独立 Python 3.14（含 uv 安装目录，不触碰系统 /usr/bin/python3）
-for direct in "${HOME}/.local/bin/python3.14" "${HOME}"/.local/share/uv/python/cpython-3.14*/bin/python3.14; do
-    try_python "${direct}" "$@" || true
-done
+# 1. 优先检查用户态独立 Python 3.14（含 uv 安装目录，按补丁版本降序优先选择新版本，不触碰系统 /usr/bin/python3）
+try_python "${HOME}/.local/bin/python3.14" "$@" || true
+shopt -s nullglob
+uv_py_candidates=( "${HOME}"/.local/share/uv/python/cpython-3.14*/bin/python3.14 )
+shopt -u nullglob
+if (( ${#uv_py_candidates[@]} > 0 )); then
+    if sorted_uv="$(printf '%s\n' "${uv_py_candidates[@]}" | sort -Vr 2>/dev/null)" && [[ -n "${sorted_uv}" ]]; then
+        while IFS= read -r uv_exe; do
+            try_python "${uv_exe}" "$@" || true
+        done <<< "${sorted_uv}"
+    else
+        for (( idx=${#uv_py_candidates[@]}-1; idx>=0; idx-- )); do
+            try_python "${uv_py_candidates[idx]}" "$@" || true
+        done
+    fi
+fi
 
 # 2. 检查 PATH 中的 python3.14 / python3 / python
 for candidate in python3.14 python3 python; do

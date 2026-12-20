@@ -37,6 +37,13 @@ _AST_LAYER_RULES: dict[str, set[str]] = {
     },
 }
 
+_STAGGERED_C0_BANNED: tuple[str, ...] = (
+    "Staggered" + "C0",
+    "staggered_c0_" + "reference",
+    "错开" + "参考",
+    "C0 " + "错开",
+)
+
 _BANNED_TERMS: tuple[str, ...] = (
     "守卫", "混合纤维", "窄输出", "双桥", "桥接态射", "传染闭包", "假设血统",
     "开放缺口", "判死废义", "状态元", "伴生核销", "真解误差", "距离度量",
@@ -45,6 +52,9 @@ _BANNED_TERMS: tuple[str, ...] = (
     "硬契约", "事件契约", "预设契约", "钩子契约", "唯一真源", "单源真源", "版本真源",
     "对等工兵", "指定异端", "异端协作", "薄入口",
     "锚定", "黑洞", "巡检", "套娃", "冒充",
+    "单一真源", "配置矩阵", "配置漂移", "受管围栏", "抓手", "拍板", "台账", "销账", "透传", "赋能",
+    "方法族", "掉阶", "守门测试", "玩具算例", "上游锥起点",
+    *_STAGGERED_C0_BANNED,
 )
 
 _RETIRED_TOKENS: tuple[str, ...] = (
@@ -62,6 +72,7 @@ _RETIRED_TOKENS: tuple[str, ...] = (
 
 _SVG_RETIRED_TOKENS: tuple[str, ...] = (
     *_RETIRED_TOKENS,
+    *_STAGGERED_C0_BANNED,
     "PreToolUse",
     "cae-harness",
     "cae_harness",
@@ -206,18 +217,88 @@ def _imported_modules(py_file: Path, repo: Path | None = None) -> set[str]:
     return found
 
 
+_IMPORT_FALLBACK_EXCEPTIONS = frozenset({"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
+
+
+def _handler_catches_import_error(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    if isinstance(handler.type, ast.Name):
+        return handler.type.id in _IMPORT_FALLBACK_EXCEPTIONS
+    if isinstance(handler.type, ast.Tuple):
+        return any(
+            isinstance(elt, ast.Name) and elt.id in _IMPORT_FALLBACK_EXCEPTIONS
+            for elt in handler.type.elts
+        )
+    return False
+
+
+def _has_deployed_dual_import_fallback(tree: ast.Module) -> bool:
+    """检查包含 runtime.* 导入的平铺部署模块中每一处 runtime.* 导入是否均位于捕获 ImportError 的 try 主体中。"""
+    saw_rt_import = False
+
+    def _walk(node: ast.AST, in_import_fallback: bool) -> bool:
+        nonlocal saw_rt_import
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for child in ast.iter_child_nodes(node):
+                if not _walk(child, False):
+                    return False
+            return True
+        if isinstance(node, ast.Try):
+            catches = any(_handler_catches_import_error(h) for h in node.handlers)
+            for stmt in node.body:
+                if not _walk(stmt, in_import_fallback or catches):
+                    return False
+            for handler in node.handlers:
+                if not _walk(handler, in_import_fallback):
+                    return False
+            for stmt in node.orelse:
+                if not _walk(stmt, in_import_fallback):
+                    return False
+            for stmt in node.finalbody:
+                if not _walk(stmt, in_import_fallback):
+                    return False
+            return True
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "runtime" or alias.name.startswith("runtime."):
+                    saw_rt_import = True
+                    if not in_import_fallback:
+                        return False
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level > 0 or mod == "runtime" or mod.startswith("runtime."):
+                saw_rt_import = True
+                if not in_import_fallback:
+                    return False
+        for child in ast.iter_child_nodes(node):
+            if not _walk(child, in_import_fallback):
+                return False
+        return True
+
+    return _walk(tree, False) and saw_rt_import
+
+
 def _check_one_way_ast_layers(repo: Path) -> dict[str, Any]:
     issues: list[str] = []
     stem_layers: dict[str, set[str]] = {}
+    stdlib_names = sys.stdlib_module_names
     for layer in _AST_LAYER_RULES:
         ldir = repo / "runtime" / layer
         if ldir.is_dir():
+            for sub in sorted(ldir.iterdir()):
+                if sub.is_dir() and sub.name != "__pycache__":
+                    issues.append(f"runtime/{layer}/ 必须保持平铺结构，禁止嵌套子目录: {sub.relative_to(repo).as_posix()}")
             for pf in ldir.rglob("*.py"):
                 if "__pycache__" not in pf.parts:
                     stem_layers.setdefault(pf.stem, set()).add(f"runtime.{layer}")
+    for stem, owners in sorted(stem_layers.items()):
+        if stem == "__init__":
+            continue
+        if len(owners) > 1:
+            issues.append(f"runtime/* 存在跨层同名模块词干冲突 ({stem}): {sorted(owners)}")
     runtime_allowed_tops = set(stem_layers) | {"runtime", "_lib"}
     general_allowed_tops = runtime_allowed_tops | {"install", "tests"}
-    stdlib_names = sys.stdlib_module_names
 
     def _check_stdlib_only(py_file: Path, imports: set[str], *, allow_top_entries: bool = False) -> None:
         rel = py_file.relative_to(repo).as_posix()
@@ -231,6 +312,7 @@ def _check_one_way_ast_layers(repo: Path) -> dict[str, Any]:
                 issues.append(f"{rel} 存在非标准库或越层顶层导入: {imp}")
 
     checked_files: set[Path] = set()
+    flat_deployed_layers = frozenset({"l1_continuity", "history", "l2_interop", "axioms"})
     for layer, allowed in _AST_LAYER_RULES.items():
         ldir = repo / "runtime" / layer
         if not ldir.is_dir():
@@ -241,8 +323,19 @@ def _check_one_way_ast_layers(repo: Path) -> dict[str, Any]:
                 continue
             checked_files.add(pf.resolve())
             rel = pf.relative_to(repo).as_posix()
+            if pf.name != "__init__.py" and pf.stem in stdlib_names:
+                issues.append(f"{rel} 模块词干与 Python 标准库同名，平铺部署会遮蔽标准库: {pf.stem}")
+            src_txt = pf.read_text(encoding="utf-8-sig")
+            tree = ast.parse(src_txt, filename=str(pf))
             imports = _imported_modules(pf, repo)
             _check_stdlib_only(pf, imports, allow_top_entries=False)
+            if (
+                layer in flat_deployed_layers
+                and pf.name != "__init__.py"
+                and any(imp == "runtime" or imp.startswith("runtime.") for imp in imports)
+                and not _has_deployed_dual_import_fallback(tree)
+            ):
+                issues.append(f"{rel} 包含仓内 runtime.* 导入但缺少部署态 except ImportError 或 ModuleNotFoundError 回退分支")
             for imp in imports:
                 if imp == "isolated" or imp.startswith("isolated."):
                     issues.append(f"{rel} 禁止导入 isolated: {imp}")
@@ -292,19 +385,20 @@ def _check_one_way_ast_layers(repo: Path) -> dict[str, Any]:
 
 
 def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
-    """在内存中校验 4 客户端 × 2 平台 × 2 模式（16 组合，含空格路径）的全部渲染产物，强制零斜杠命令与四向对称隔离。"""
+    """在内存中校验 5 客户端 × 2 平台 × 2 模式（20 组合，含空格路径）的全部渲染产物，强制零斜杠命令与五向对称隔离。"""
     issues: list[str] = []
     rel_script_re = re.compile(r"(?<![/\w.-])(?:skills/cae-(?:interop|history|axioms)|scripts/cae_axioms\.py)")
     slash_cmd_re = re.compile(
-        r"(?<![A-Za-z0-9_.:/-])/(?:plan|grill-me|goal|boost|teamwork|swarm|browser|schedule|compact|review|code-review|agents|hooks|skills|run-workflow|cae-[a-z-]+)\b"
+        r"(?<![A-Za-z0-9_.:/-])/(?:plan|grill-me|goal|boost|teamwork|swarm|browser|schedule|compact|review|code-review|clean-review|peer-card|self-check|agents|hooks|skills|run-workflow|cae-[a-z-]+)\b"
     )
     client_exclusive_tokens: dict[str, tuple[str, ...]] = {
         "antigravity": ("ask_question", "exit_plan_mode", "invoke_subagent", "run_workflow", "PreInvocation"),
-        "codex": ("spawn_agent", "skip_host_skill_discovery", "$cae-"),
-        "claude": ("--worktree", "CC Switch 激活卡片"),
-        "dsh": ("native_file_sandbox",),
+        "codex": ("request_user_input", "spawn_agent", "skip_host_skill_discovery", "$cae-"),
+        "claude": ("AskUserQuestion", "--worktree", "CC Switch 激活卡片"),
+        "dsh": ("native_file_sandbox", "ask_user_question", "agent_team"),
+        "opencode": ("subagent_depth=1", "opencode.json` 声明式权限"),
     }
-    dsh_forbidden_hook_tokens = (
+    no_hook_forbidden_tokens = (
         "hooks.json",
         "PreInvocation",
         "SessionStart",
@@ -312,8 +406,15 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
         "PostCompact",
         "`Stop`",
         "自动注入的历轮原话",
+        "连续性钩子与子代理卡片",
     )
-    self_cli_map = {"antigravity": "agy", "codex": "codex", "claude": "claude", "dsh": "dsh"}
+    self_cli_map = {
+        "antigravity": "agy",
+        "codex": "codex",
+        "claude": "claude",
+        "dsh": "dsh",
+        "opencode": "opencode",
+    }
 
     for runtime_only in (False, True):
         mode_tag = "runtime_only" if runtime_only else "full"
@@ -329,6 +430,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                 codex=base / "codex",
                 claude=base / "claude",
                 dsh=base / "dsh",
+                opencode=base / "opencode",
             )
             try:
                 plan = deploy.build_install_plan(
@@ -341,7 +443,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                     target_platform=plat,
                 )
             except Exception as exc:
-                issues.append(f"渲染矩阵失败 (platform={plat}, mode={mode_tag}): {exc}")
+                issues.append(f"多端配置渲染失败 (platform={plat}, mode={mode_tag}): {exc}")
                 continue
 
             for client in deploy.ALL_CLIENTS:
@@ -355,7 +457,13 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                     issues.append(f"渲染产物为空: {client}/{plat}/{mode_tag}")
                     continue
 
-                rules_rel = {"antigravity": "rules/AGENTS.md", "codex": "AGENTS.md", "claude": "CLAUDE.md", "dsh": "AGENTS.md"}[client]
+                rules_rel = {
+                    "antigravity": "rules/AGENTS.md",
+                    "codex": "AGENTS.md",
+                    "claude": "CLAUDE.md",
+                    "dsh": "AGENTS.md",
+                    "opencode": "AGENTS.md",
+                }[client]
                 required_rels = [
                     rules_rel,
                     "skills/cae-interop/SKILL.md",
@@ -373,14 +481,18 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                     "skills/cae-history/scripts/cae_history.py",
                 ]
                 if not runtime_only:
+                    expected_axiom_scripts = [
+                        f"skills/cae-axioms/scripts/{f.name}"
+                        for f in deploy.iter_flat_layer_scripts(repo, "runtime/axioms")
+                    ]
+                    if "skills/cae-axioms/scripts/cae_axioms.py" not in expected_axiom_scripts:
+                        issues.append("runtime/axioms/ 缺少必需入口 cae_axioms.py")
                     required_rels.extend([
                         "skills/cae-writing/SKILL.md",
+                        "skills/cae-writing/references/prose-baseline.md",
                         "skills/cae-axioms/SKILL.md",
                         "skills/cae-axioms/scripts/core.py",
-                        "skills/cae-axioms/scripts/lexicon_engine.py",
-                        "skills/cae-axioms/scripts/sequent_engine.py",
-                        "skills/cae-axioms/scripts/panorama.py",
-                        "skills/cae-axioms/scripts/cae_axioms.py",
+                        *expected_axiom_scripts,
                         "skills/cae-axioms/cases/cases.jsonl",
                         "skills/cae-axioms/lexicon/grammar_core.json",
                         "skills/cae-axioms/lexicon/concepts.jsonl",
@@ -393,12 +505,23 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         "skills/cae-axioms/references/03-spacetime-quantum-continuum-and-chaos.md",
                         "skills/cae-axioms/references/04-finite-machine-c0-reference-and-cost.md",
                     ])
+                    actual_ax_scripts = sorted(
+                        rel for rel in cfiles
+                        if rel.startswith("skills/cae-axioms/scripts/") and rel.endswith(".py")
+                    )
+                    expected_ax_set = sorted(["skills/cae-axioms/scripts/core.py", *expected_axiom_scripts])
+                    if actual_ax_scripts and actual_ax_scripts != expected_ax_set:
+                        issues.append(
+                            f"cae-axioms/scripts/ 分发集合与 runtime/axioms/ 平铺源码不一致 ({client}/{plat}): "
+                            f"actual={actual_ax_scripts}, expected={expected_ax_set}"
+                        )
                 else:
                     leaked_research = [
                         rel for rel in cfiles if rel.startswith(("skills/cae-writing/", "skills/cae-axioms/"))
                     ]
                     if leaked_research:
                         issues.append(f"--runtime-only 禁止分发科研技能文件 ({client}/{plat}): {leaked_research[:5]}")
+
                 if client == "antigravity":
                     required_rels.extend([
                         "plugin.json",
@@ -411,6 +534,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                     ])
                 elif client == "codex":
                     required_rels.extend([
+                        "config.toml",
                         "hooks.json",
                         "hooks/uguard_hook.py",
                         "hooks/_lib/core.py",
@@ -426,20 +550,78 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         "hooks/_lib/transcript.py",
                         "hooks/_lib/recovery.py",
                         "hooks/_lib/handoff.py",
+                        *(f"commands/{cname}" for cname in render.MANAGED_COMMAND_FILES),
                     ])
+                elif client == "opencode":
+                    required_rels.extend([
+                        "opencode.json",
+                        render.OPENCODE_OWNERSHIP_FILE,
+                        "agents/readonly-clean.md",
+                        *(f"commands/{cname}" for cname in render.MANAGED_COMMAND_FILES),
+                    ])
+
                 for req_rel in required_rels:
                     if req_rel not in cfiles:
                         issues.append(f"渲染产物缺少必需文件 ({client}/{plat}/{mode_tag}): {req_rel}")
 
                 if client == "dsh":
-                    bad_dsh = [rel for rel in cfiles if rel == "hooks.json" or rel.startswith(("hooks/", "agents/"))]
+                    bad_dsh = [rel for rel in cfiles if rel == "hooks.json" or rel.startswith(("hooks/", "agents/", "commands/"))]
                     if bad_dsh:
-                        issues.append(f"DSH 禁止分发外部钩子或代理卡片 ({plat}/{mode_tag}): {bad_dsh[:5]}")
+                        issues.append(f"DSH 禁止分发外部钩子、代理卡片或命令模板 ({plat}/{mode_tag}): {bad_dsh[:5]}")
                 else:
+                    if client == "opencode":
+                        bad_oc = [rel for rel in cfiles if rel in ("hooks.json", "settings.json") or rel.startswith("hooks/")]
+                        if bad_oc:
+                            issues.append(f"OpenCode 禁止分发外部钩子文件 ({plat}/{mode_tag}): {bad_oc[:5]}")
+                        try:
+                            oc_obj = json.loads(cfiles["opencode.json"].decode("utf-8"))
+                            if oc_obj.get("subagent_depth") != 1 or "-opencode.provider.openai-context-caps" not in (oc_obj.get("plugins") or []):
+                                issues.append(f"OpenCode opencode.json 缺少受管基线字段 ({plat}/{mode_tag})")
+                        except (KeyError, ValueError) as exc:
+                            issues.append(f"OpenCode opencode.json 校验失败 ({plat}/{mode_tag}): {exc}")
+                        try:
+                            own_raw = cfiles[render.OPENCODE_OWNERSHIP_FILE].decode("utf-8")
+                            own_obj = render.parse_opencode_ownership(own_raw)
+                            if (
+                                not isinstance(own_obj, dict)
+                                or own_obj.get("created_file") is not True
+                                or not own_obj.get("added_plugin")
+                                or not own_obj.get("added_paths")
+                            ):
+                                issues.append(f"OpenCode {render.OPENCODE_OWNERSHIP_FILE} 归属清单内容异常 ({plat}/{mode_tag})")
+                        except (KeyError, ValueError) as exc:
+                            issues.append(f"OpenCode {render.OPENCODE_OWNERSHIP_FILE} 校验失败 ({plat}/{mode_tag}): {exc}")
+                        for ro_rel in (
+                            "agents/readonly-auditor.md",
+                            "agents/readonly-collaborator.md",
+                            "agents/readonly-reader.md",
+                            "agents/readonly-clean.md",
+                        ):
+                            ro_txt = cfiles.get(ro_rel, b"").decode("utf-8", errors="replace")
+                            if (
+                                '  - action: "*"\n    resource: "*"\n    effect: deny\n' not in ro_txt
+                                or '  - action: read\n    resource: "*.env"\n    effect: deny\n' not in ro_txt
+                                or '  - action: read\n    resource: "*.env.*"\n    effect: deny\n' not in ro_txt
+                                or '  - action: read\n    resource: "*.env.example"\n    effect: allow\n' not in ro_txt
+                            ):
+                                issues.append(f"OpenCode 只读卡片缺少默认全拒或 *.env 凭据读取保护 ({plat}/{mode_tag}/{ro_rel})")
+                            if ro_rel in ("agents/readonly-auditor.md", "agents/readonly-clean.md") and "\nmode: all\n" not in ro_txt:
+                                issues.append(f"OpenCode 顶层可调用只读卡片须声明 mode: all ({plat}/{mode_tag}/{ro_rel})")
+                    elif client in ("antigravity", "codex"):
+                        leaked_cmds = [rel for rel in cfiles if rel.startswith("commands/")]
+                        if leaked_cmds:
+                            issues.append(f"{client} 不应分发 commands/*.md ({plat}/{mode_tag}): {leaked_cmds}")
+
                     agent_cards = [rel for rel in cfiles if rel.startswith("agents/")]
-                    if len(agent_cards) < 6:
-                        issues.append(f"{client}/{plat}/{mode_tag} 代理卡片数量不足: {len(agent_cards)}")
-                    self_card = {"antigravity": "agents/peer-agy.md", "codex": "agents/peer-codex.toml", "claude": "agents/peer-claude.md"}[client]
+                    min_cards = 8 if client == "opencode" else 7
+                    if len(agent_cards) < min_cards:
+                        issues.append(f"{client}/{plat}/{mode_tag} 代理卡片数量不足: {len(agent_cards)} < {min_cards}")
+                    self_card = {
+                        "antigravity": "agents/peer-agy.md",
+                        "codex": "agents/peer-codex.toml",
+                        "claude": "agents/peer-claude.md",
+                        "opencode": "agents/peer-opencode.md",
+                    }[client]
                     if self_card in cfiles:
                         issues.append(f"{client}/{plat}/{mode_tag} 禁止分发指向自身的跨端卡片: {self_card}")
                     if client == "codex":
@@ -449,24 +631,25 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                                     tomllib.loads(raw.decode("utf-8"))
                                 except Exception as exc:
                                     issues.append(f"Codex 卡片 TOML 语法错误 ({plat}/{mode_tag}/{rel}): {exc}")
-                    hooks_key = "settings.json" if client == "claude" else "hooks.json"
-                    if hooks_key in cfiles:
-                        h_txt = cfiles[hooks_key].decode("utf-8")
-                        if "PreToolUse" in h_txt:
-                            issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 禁止包含 PreToolUse")
-                        try:
-                            h_obj = json.loads(h_txt)
-                        except ValueError as exc:
-                            issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 非合法 JSON: {exc}")
-                        else:
-                            sample_cmd = _extract_sample_hook_command(client, h_obj)
-                            if sample_cmd is None:
-                                issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 缺少合法 SessionStart 钩子命令结构")
+                    if client in ("antigravity", "codex", "claude"):
+                        hooks_key = "settings.json" if client == "claude" else "hooks.json"
+                        if hooks_key in cfiles:
+                            h_txt = cfiles[hooks_key].decode("utf-8")
+                            if "PreToolUse" in h_txt:
+                                issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 禁止包含 PreToolUse")
+                            try:
+                                h_obj = json.loads(h_txt)
+                            except ValueError as exc:
+                                issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 非合法 JSON: {exc}")
                             else:
-                                if f'"{py_sim}"' not in sample_cmd:
-                                    issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 未正确引用带空格 Python 3.14 路径")
-                                if f'"{croot.as_posix()}/hooks/uguard_hook.py"' not in sample_cmd:
-                                    issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 未正确引用带空格钩子脚本路径")
+                                sample_cmd = _extract_sample_hook_command(client, h_obj)
+                                if sample_cmd is None:
+                                    issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 缺少合法 SessionStart 钩子命令结构")
+                                else:
+                                    if f'"{py_sim}"' not in sample_cmd:
+                                        issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 未正确引用带空格 Python 3.14 路径")
+                                    if f'"{croot.as_posix()}/hooks/uguard_hook.py"' not in sample_cmd:
+                                        issues.append(f"{client}/{plat}/{mode_tag}/{hooks_key} 未正确引用带空格钩子脚本路径")
 
                 for rel, raw in cfiles.items():
                     if not rel.endswith((".md", ".toml", ".json")):
@@ -476,9 +659,11 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         issues.append(f"渲染产物残留条件标记或占位符 ({client}/{plat}/{mode_tag}/{rel})")
 
                     is_rules_doc = rel in ("rules/AGENTS.md", "AGENTS.md", "CLAUDE.md")
-                    is_rendered_doc = is_rules_doc or rel.endswith("/SKILL.md") or rel.startswith("agents/")
+                    is_rendered_doc = is_rules_doc or rel.endswith("/SKILL.md") or rel.startswith(("agents/", "commands/"))
                     if not is_rendered_doc:
                         continue
+                    if rel.startswith("commands/") and render.MANAGED_COMMAND_MARKER not in txt:
+                        issues.append(f"受管命令产物缺少 MANAGED_COMMAND_MARKER ({client}/{plat}/{mode_tag}/{rel})")
 
                     if rel_script_re.search(txt):
                         issues.append(f"渲染产物残留仓内相对脚本路径 ({client}/{plat}/{mode_tag}/{rel})")
@@ -488,7 +673,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                     if plat == "windows" and "```bash" in txt:
                         issues.append(f"Windows 产物残留 bash 代码块 ({client}/{mode_tag}/{rel})")
 
-                    # 四端全局规则严禁硬编码客户端斜杠命令列举与宿主内部标记
+                    # 五端全局规则严禁硬编码客户端斜杠命令列举与宿主内部标记
                     if is_rules_doc:
                         m_slash = slash_cmd_re.search(txt)
                         if m_slash:
@@ -498,7 +683,7 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                         if runtime_only and ("cae-writing" in txt or "cae-axioms" in txt):
                             issues.append(f"--runtime-only 全局规则残留未安装技能引用 ({client}/{plat}/{rel})")
 
-                    # 四向对称跨端专属词隔离检查
+                    # 五向对称跨端专属词隔离检查
                     for owner, tokens in client_exclusive_tokens.items():
                         if client == owner:
                             continue
@@ -506,10 +691,10 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                             if tok in txt:
                                 issues.append(f"跨端泄露: {owner} 专属词 '{tok}' 出现在 {client}/{plat}/{mode_tag}/{rel}")
 
-                    if client == "dsh" and rel == "AGENTS.md":
-                        for tok in dsh_forbidden_hook_tokens:
+                    if client in ("dsh", "opencode") and rel == "AGENTS.md":
+                        for tok in no_hook_forbidden_tokens:
                             if tok in txt:
-                                issues.append(f"DSH 全局规则泄露外部钩子承诺 '{tok}' ({plat}/{mode_tag}/{rel})")
+                                issues.append(f"{client} 全局规则泄露外部钩子承诺 '{tok}' ({plat}/{mode_tag}/{rel})")
 
                     if rel == "skills/cae-interop/SKILL.md":
                         self_cli = self_cli_map[client]
@@ -531,7 +716,19 @@ def _check_cli_and_preset_contracts(repo: Path) -> dict[str, Any]:
     elif help_proc.returncode != 0:
         issues.append(f"install.py --help 执行失败 (rc={help_proc.returncode}): {help_proc.stderr.strip()[:160]}")
     else:
-        for flag in ("--probe-apps", "--audit-upgrade", "--full-scan", "--offline", "--local-only", "--verify-charter", "--export-panorama", "--runtime-only", "--dry-run", "--uninstall"):
+        for flag in (
+            "--probe-apps",
+            "--audit-upgrade",
+            "--full-scan",
+            "--offline",
+            "--local-only",
+            "--verify-charter",
+            "--export-panorama",
+            "--runtime-only",
+            "--dry-run",
+            "--uninstall",
+            "--opencode-home",
+        ):
             if not _has_cli_token(help_proc.stdout, flag):
                 issues.append(f"install.py --help 缺少必需参数 {flag}")
 
@@ -573,12 +770,36 @@ def _check_cli_and_preset_contracts(repo: Path) -> dict[str, Any]:
             issues.append(
                 f"template/skills/ 子目录集合须严格等于 deploy.ACTIVE_SKILLS（多出: {extra_skills}，缺少: {missing_skills}）"
             )
+
+    commands_tpl_root = repo / "template" / "commands"
+    if not commands_tpl_root.is_dir():
+        issues.append("缺少命令模板目录 template/commands/")
+    else:
+        actual_cmd_files = {p.name for p in commands_tpl_root.iterdir() if not p.name.startswith(".")}
+        expected_cmd_files = set(render.MANAGED_COMMAND_FILES)
+        if actual_cmd_files != expected_cmd_files:
+            extra_cmds = sorted(actual_cmd_files - expected_cmd_files)
+            missing_cmds = sorted(expected_cmd_files - actual_cmd_files)
+            issues.append(
+                f"template/commands/ 文件集合须严格等于受管命令模板清单（多出: {extra_cmds}，缺少: {missing_cmds}）"
+            )
+        else:
+            valid_cmd_agents = {"plan", "build", "readonly-auditor", "readonly-clean"}
+            for cname in render.MANAGED_COMMAND_FILES:
+                cpath = commands_tpl_root / cname
+                try:
+                    cmeta, _cbody = render.parse_command_template(cpath.read_text(encoding="utf-8-sig"), cname)
+                    if cmeta.get("agent") not in valid_cmd_agents:
+                        issues.append(f"template/commands/{cname} agent 取值非法: {cmeta.get('agent')!r}")
+                except ValueError as exc:
+                    issues.append(f"template/commands/{cname} 校验失败: {exc}")
+
     if not (repo / "template" / "rules" / "global_rules.tmpl").is_file():
         issues.append("缺少全局规则模板 template/rules/global_rules.tmpl")
     if (repo / "template" / "rules" / "AGENTS.md").exists():
         issues.append("禁止在 template/rules/ 下以 AGENTS.md 命名未渲染源模板，须统一使用 global_rules.tmpl")
 
-    # 校验全仓所有 .md 文档零未渲染 HTML 条件块残留（防止预览四端混排）
+    # 校验全仓所有 .md 文档零未渲染 HTML 条件块残留（防止预览五端混排）
     for md in sorted(repo.rglob("*.md")):
         if any(part in _IGNORE_DIRS for part in md.relative_to(repo).parts):
             continue
@@ -589,13 +810,43 @@ def _check_cli_and_preset_contracts(repo: Path) -> dict[str, Any]:
         if render._LEFTOVER_DIRECTIVE_RE.search(md_txt):
             issues.append(f"Markdown 文档禁止包含未渲染条件注释块: {rel}")
 
-    # 验证 DSH 在无头与前台模式均显式拒绝无技能 clean 组合
-    for headed_flag in (False, True):
-        try:
-            peer_agent.build_command("dsh", "check", skills=False, headed=headed_flag)
-            issues.append(f"peer_agent.build_command('dsh', skills=False, headed={headed_flag}) 未拒绝无技能组合")
-        except ValueError:
-            pass
+    # 验证 DSH 无头模式经 --patch 禁用四项技能插件支持 clean 预设，而前台 web 模式显式拒绝无技能组合
+    try:
+        peer_agent.build_command("dsh", "check", skills=False, headed=True)
+        issues.append("peer_agent.build_command('dsh', skills=False, headed=True) 未拒绝前台无技能组合")
+    except ValueError:
+        pass
+
+    try:
+        dsh_clean_overlay = peer_agent.build_dsh_patch_overlay(
+            model="deepseek-flash",
+            effort="high",
+            dsh_auth="account",
+            skills=False,
+        )
+        disabled_ids = {
+            item.get("id")
+            for item in dsh_clean_overlay
+            if isinstance(item, dict) and item.get("disabled") is True
+        }
+        if not {"skill", "skill-filesystem", "tool-skill", "upstream-skills"} <= disabled_ids:
+            issues.append(f"DSH 无技能 overlay 未完整禁用四项技能插件: {sorted(x for x in disabled_ids if isinstance(x, str))}")
+        dsh_clean_cmd = peer_agent.build_command(
+            "dsh",
+            "check",
+            model="deepseek-flash",
+            effort="high",
+            readonly=True,
+            skills=False,
+            headed=False,
+            dsh_auth="account",
+            dsh_patch_path="/tmp/dsh-clean.json",
+            binary="/bin/dsh",
+        )
+        if "--patch" not in dsh_clean_cmd:
+            issues.append("peer_agent.build_command('dsh', skills=False, headed=False) 缺少 --patch 参数")
+    except (TypeError, ValueError) as exc:
+        issues.append(f"DSH 无头 clean 预设构造失败: {exc}")
 
     # 验证 DSH --patch 使用文件路径而非行内 JSON 字符串
     dsh_overlay = peer_agent.build_dsh_patch_overlay(model="deepseek-flash", effort="high", dsh_auth="account")
@@ -618,17 +869,18 @@ def _check_cli_and_preset_contracts(repo: Path) -> dict[str, Any]:
         if patch_arg.startswith(("[", "{")) or patch_arg != "/tmp/dsh-overlay.json":
             issues.append(f"DSH --patch 必须传入临时文件路径而非行内 JSON: {patch_arg!r}")
 
-    # 验证选型卡精确在 DSH 卡片内禁用 clean，而 Codex 卡片保留 clean
+    # 验证选型卡在五端（含 DSH、Codex 与 OpenCode）卡片内均保留可用 clean 选项
     sample_html = select_card._render_html({
         "timestamp": "2026-01-01T00:00:00Z",
-        "clients": {c: {"installed": True, "auth_ready": True, "cli_version": "1.0", "auth_hint": "ok", "models": []} for c in ("agy", "codex", "claude", "dsh")},
+        "clients": {
+            c: {"installed": True, "auth_ready": True, "cli_version": "1.0", "auth_hint": "ok", "models": []}
+            for c in ("agy", "codex", "claude", "dsh", "opencode")
+        },
     })
-    m_dsh = re.search(r'<section\b[^>]*data-client="dsh"[^>]*>([\s\S]*?)</section>', sample_html)
-    m_codex = re.search(r'<section\b[^>]*data-client="codex"[^>]*>([\s\S]*?)</section>', sample_html)
-    if not m_dsh or 'value="clean" disabled' not in m_dsh.group(1):
-        issues.append("select_card.py 未在 data-client=\"dsh\" 卡片内禁用 clean 选项")
-    if not m_codex or 'value="clean" disabled' in m_codex.group(1):
-        issues.append("select_card.py 不应在 Codex 卡片中禁用 clean 选项")
+    for req_card in ("dsh", "codex", "opencode"):
+        m_card = re.search(rf'<section\b[^>]*data-client="{req_card}"[^>]*>([\s\S]*?)</section>', sample_html)
+        if not m_card or 'value="clean"' not in m_card.group(1) or 'value="clean" disabled' in m_card.group(1):
+            issues.append(f"select_card.py 未在 data-client=\"{req_card}\" 卡片内启用 clean 选项")
 
     # 验证未关闭标准输入管道时 peer_agent.py --dry-run 不阻塞挂起
     proc: subprocess.Popen[bytes] | None = None
@@ -706,7 +958,7 @@ def _check_meta_evolve_hard_structures(repo: Path) -> dict[str, Any]:
         if not isinstance(val, expected_type) or (expected_type is list and not val):
             issues.append(f"evolve.full_scan 缺少必需板块或类型错误: {k}")
     releases = scan.get("releases") if isinstance(scan.get("releases"), dict) else {}
-    for rel_key in ("antigravity.cli:windows", "codex.cli", "claude.cli", "dsh.cli", "cc_switch"):
+    for rel_key in ("antigravity.cli:windows", "codex.cli", "claude.cli", "dsh.cli", "opencode.cli", "cc_switch"):
         if rel_key not in releases:
             issues.append(f"evolve.full_scan releases 缺少关键源: {rel_key}")
     cc_audit = scan.get("cc_switch_audit") if isinstance(scan.get("cc_switch_audit"), dict) else {}
@@ -723,7 +975,8 @@ def _check_meta_evolve_hard_structures(repo: Path) -> dict[str, Any]:
     if llm_rec.get("requires_user_approval") is not True:
         issues.append("llm_recommendations 必须声明 requires_user_approval=True")
     adapt_clients = adapt.get("clients") if isinstance(adapt.get("clients"), dict) else {}
-    for req_client in ("antigravity", "codex", "claude", "dsh"):
+    req_five = ("antigravity", "codex", "claude", "dsh", "opencode")
+    for req_client in req_five:
         cinfo = adapt_clients.get(req_client)
         if not isinstance(cinfo, dict):
             issues.append(f"adaptation_audit.clients 缺少或非字典: {req_client}")
@@ -734,7 +987,7 @@ def _check_meta_evolve_hard_structures(repo: Path) -> dict[str, Any]:
         elif miss:
             issues.append(f"docs/workflow-guide.md 缺少 {req_client} 已登记命令: {miss}")
     for cname, cinfo in adapt_clients.items():
-        if cname in ("antigravity", "codex", "claude", "dsh"):
+        if cname in req_five:
             continue
         if isinstance(cinfo, dict) and cinfo.get("missing_guide_highlights"):
             issues.append(f"docs/workflow-guide.md 缺少 {cname} 已登记命令: {cinfo['missing_guide_highlights']}")
@@ -795,14 +1048,16 @@ def _strip_lean_comments_lex(src: str) -> str:
 
 
 def _check_logic_root_carrier_purity(repo: Path) -> list[str]:
-    """核查纯逻辑根扇区（logic_identifiability）零具体算术载体污染，且受控词表彻底不含旧层号/rank 字段。"""
+    """核查纯逻辑根扇区（logic_identifiability）单扇区纯正性与零具体算术或布尔载体污染，且词表彻底不含旧层号或 rank 字段。"""
     issues: list[str] = []
     concepts_file = repo / "template" / "skills" / "cae-axioms" / "lexicon" / "concepts.jsonl"
     gen_lean = repo / "template" / "skills" / "cae-axioms" / "lean" / "GeneratedLexicon.lean"
+    core_lean = repo / "template" / "skills" / "cae-axioms" / "lean" / "CoreSignatures.lean"
     if not concepts_file.is_file():
         return ["缺少词表文件 template/skills/cae-axioms/lexicon/concepts.jsonl"]
 
     root_cids: dict[str, str] = {}
+    root_core_decls: set[str] = set()
     for idx, line in enumerate(concepts_file.read_text(encoding="utf-8-sig").splitlines(), start=1):
         if not line.strip():
             continue
@@ -816,16 +1071,27 @@ def _check_logic_root_carrier_purity(repo: Path) -> list[str]:
             continue
         if "layer" in row or "rank" in row:
             issues.append(f"concepts.jsonl 第 {idx} 行残留已废除的仓库层号或 rank 字段: {row.get('cid')}")
-        if row.get("facets") != ["logic_identifiability"]:
+        facets = row.get("facets")
+        if not isinstance(facets, list) or not facets or facets[0] != "logic_identifiability":
             continue
         cid = str(row.get("cid") or "")
         name = str(row.get("name_zh") or cid)
+        if facets != ["logic_identifiability"]:
+            issues.append(f"纯逻辑根扇区（logic_identifiability）作为主扇区时严禁混标其他扇区 [{cid} {name}]: facets={facets!r}")
         binding = str(row.get("lean_binding") or "").strip()
         root_cids[cid] = name
         if not binding:
             issues.append(f"纯逻辑根概念缺少显式多态 lean_binding [{cid} {name}]")
         elif re.search(r"(?:^|_)(?:int|nat|bool)(?:_|$)", binding, re.I):
             issues.append(f"纯逻辑根概念存在算术载体绑定污染 [{cid} {name}]: lean_binding={binding!r}")
+        lean_sig = row.get("lean_sig")
+        if isinstance(lean_sig, dict):
+            for cref in lean_sig.get("core_refs") or []:
+                cstr = str(cref).strip()
+                if cstr.startswith("CaeAxioms.Core."):
+                    root_core_decls.add(cstr.removeprefix("CaeAxioms.Core."))
+            for m_ref in re.finditer(r"\bCaeAxioms\.Core\.([A-Za-z0-9_']+)\b", json.dumps(lean_sig, ensure_ascii=False)):
+                root_core_decls.add(m_ref.group(1))
 
     if not root_cids:
         issues.append("concepts.jsonl 中未检出任何纯逻辑根扇区（logic_identifiability）概念")
@@ -847,6 +1113,34 @@ def _check_logic_root_carrier_purity(repo: Path) -> list[str]:
             for match in matches:
                 if re.search(r"\b(?:Int|Nat|Bool)\b", match.group(0)):
                     issues.append(f"GeneratedLexicon.lean 中纯逻辑根概念含具体算术或布尔载体 [{cid} {name}]")
+
+    if core_lean.is_file():
+        raw_core = core_lean.read_text(encoding="utf-8-sig")
+        clean_core = _strip_lean_comments_lex(raw_core)
+        m_sec = re.search(
+            r"--\s*纯逻辑根扇区：[\s\S]*?(?=\n--\s*={10,}\n--\s*(?!纯逻辑根扇区)|\Z)",
+            raw_core,
+        )
+        if m_sec:
+            clean_sec = _strip_lean_comments_lex(m_sec.group(0))
+            for m_decl in re.finditer(
+                r"(?ms)^[ \t]*(?:private\s+)?(?:abbrev|def|theorem|structure|inductive)\s+([A-Za-z0-9_']+)\b.*?"
+                r"(?=\n[ \t]*(?:end\s+|(?:private\s+)?(?:abbrev|def|theorem|structure|inductive)\s+|namespace\s+)|\Z)",
+                clean_sec,
+            ):
+                dname = m_decl.group(1)
+                if re.search(r"\b(?:Int|Nat|Bool)\b", m_decl.group(0)):
+                    issues.append(f"CoreSignatures.lean 纯逻辑根扇区声明含具体算术或布尔载体 [CaeAxioms.Core.{dname}]")
+        for dname in sorted(root_core_decls):
+            d_re = re.compile(
+                rf"(?ms)^[ \t]*(?:private\s+)?(?:abbrev|def|theorem|structure|inductive)\s+{re.escape(dname)}\b.*?"
+                rf"(?=\n[ \t]*(?:end\s+|(?:private\s+)?(?:abbrev|def|theorem|structure|inductive)\s+|namespace\s+)|\Z)"
+            )
+            for m_d in d_re.finditer(clean_core):
+                if re.search(r"\b(?:Int|Nat|Bool)\b", m_d.group(0)):
+                    msg = f"CoreSignatures.lean 纯逻辑根扇区声明含具体算术或布尔载体 [CaeAxioms.Core.{dname}]"
+                    if msg not in issues:
+                        issues.append(msg)
     return issues
 
 
@@ -897,6 +1191,7 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
 
     for script_path, subcmd, sub_flags, label in (
         (cli, "audit-anchors", ("--file", "--repo-root"), "cae_axioms.py"),
+        (cli, "verify-references", ("--references-dir", "--lexicon-dir", "--lean-dir"), "cae_axioms.py"),
         (cli, "export-cases", ("--packs-dir", "--output", "--check"), "cae_axioms.py"),
         (cli, "verify-column", ("--column-dir", "--denylist"), "cae_axioms.py"),
         (cli, "check-ir", ("--ir", "--project-root", "--run-lean", "--self-test"), "cae_axioms.py"),
@@ -939,6 +1234,7 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
     for args in (
         ["verify"],
         ["verify-cases"],
+        ["verify-references"],
         ["export-lean", "--check"],
         ["export-cases", "--check"],
         ["verify-column"],
@@ -950,6 +1246,21 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
             issues.append(f"cae_axioms.py {' '.join(args)} 异常: {perr}")
         elif proc.returncode != 0:
             issues.append(f"cae_axioms.py {' '.join(args)} 失败 (rc={proc.returncode}): {(proc.stdout + proc.stderr).strip()[:200]}")
+        elif args == ["verify-references"]:
+            try:
+                ref_res = json.loads(proc.stdout)
+                if (
+                    not isinstance(ref_res, dict)
+                    or ref_res.get("ok") is not True
+                    or type(ref_res.get("file_count")) is not int
+                    or ref_res["file_count"] < 4
+                    or type(ref_res.get("checked_symbols")) is not int
+                    or ref_res["checked_symbols"] < 1
+                    or ref_res.get("errors")
+                ):
+                    issues.append(f"cae_axioms.py verify-references 结果异常: {str(ref_res)[:200]}")
+            except ValueError as exc:
+                issues.append(f"cae_axioms.py verify-references 输出非合法 JSON: {exc}")
         elif args == ["verify-column"]:
             try:
                 column = json.loads(proc.stdout)
@@ -1096,6 +1407,7 @@ def _check_axioms_and_lean_single_source(repo: Path) -> dict[str, Any]:
                                 "vacuous_decls",
                                 "dead_struct_fields",
                                 "unused_premise_decls",
+                                "unreferenced_prop_fields",
                             ):
                                 if mobj.get(empty_list_key) != []:
                                     replay_issues.append(f"Lean 模块 {mname} {empty_list_key} 非空列表: {mobj.get(empty_list_key)}")
@@ -1216,6 +1528,7 @@ def _check_terminology_and_retired_residue(repo: Path) -> dict[str, Any]:
         "runtime/l3_meta/deploy.py",
         "runtime/l3_meta/render.py",
     }
+    hist_changelog_re = re.compile(r"(?m)^##\s+\[6\.4\.0\]")
     for f in sorted(repo.rglob("*")):
         if not f.is_file():
             continue
@@ -1229,6 +1542,29 @@ def _check_terminology_and_retired_residue(repo: Path) -> dict[str, Any]:
             for word in _BANNED_TERMS:
                 if word in txt:
                     issues.append(f"语体违规 [{rel}]: 命中禁用词 '{word}'")
+        elif rel == "CHANGELOG.md":
+            m_hist = hist_changelog_re.search(txt)
+            active_changelog = txt[: m_hist.start()] if m_hist else txt
+            for word in _BANNED_TERMS:
+                if word in active_changelog:
+                    issues.append(f"语体违规 [{rel} 现役节]: 命中禁用词 '{word}'")
+        elif rel == "CHARTER.md":
+            for word in _STAGGERED_C0_BANNED:
+                if word in txt:
+                    issues.append(f"语体违规 [{rel}]: 命中已废止简称 '{word}'")
+        elif rel == "template/skills/cae-writing/references/prose-baseline.md":
+            kept_prose_lines: list[str] = []
+            for ln in txt.splitlines():
+                lstripped = ln.lstrip()
+                if lstripped.startswith("|") and lstripped.count("|") >= 3:
+                    tparts = lstripped.split("|")
+                    kept_prose_lines.append("| " + " | ".join(tparts[2:]))
+                else:
+                    kept_prose_lines.append(ln)
+            non_left_col_txt = "\n".join(kept_prose_lines)
+            for word in _STAGGERED_C0_BANNED:
+                if word in non_left_col_txt:
+                    issues.append(f"语体违规 [{rel} 非左栏反例区]: 命中已废止简称 '{word}'")
         if rel not in skip_retired_files and not rel.startswith("tests/"):
             low_txt = txt.lower()
             for tok in _RETIRED_TOKENS:

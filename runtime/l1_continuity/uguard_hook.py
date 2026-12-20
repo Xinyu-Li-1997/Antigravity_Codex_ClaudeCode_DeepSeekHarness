@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -24,7 +25,9 @@ if (HOOKS_DIR.parent.parent / "runtime" / "l0_core" / "core.py").is_file() and s
 try:
     from runtime.l0_core import core
     from runtime.l1_continuity import handoff, recovery, transcript
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     from _lib import core, handoff, recovery, transcript  # type: ignore[no-redef]
 
 core.ensure_utf8_stdio()
@@ -39,7 +42,7 @@ def _default_state_dir(client: str, explicit: str) -> Path:
         return Path(explicit).expanduser()
     if client == "antigravity":
         data_root = os.environ.get("ANTIGRAVITY_PLUGIN_DATA") or os.environ.get("PLUGIN_DATA")
-        return (Path(data_root) / "state") if data_root else (HOOKS_DIR / "state")
+        return (Path(data_root).expanduser() / "state") if data_root else (HOOKS_DIR / "state")
     if client == "claude":
         home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")).expanduser()
         return home / "hooks" / "state"
@@ -50,13 +53,13 @@ def _default_state_dir(client: str, explicit: str) -> Path:
 def _history_config_enabled() -> bool:
     override = os.environ.get("UGUARD_HISTORY_STATE_DIR", "").strip()
     if override:
-        base = Path(override)
+        base = Path(override).expanduser()
     elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
         base = Path(os.environ["LOCALAPPDATA"]) / "cae-harness" / "history"
     else:
         base = Path.home() / ".local" / "state" / "cae-harness" / "history"
-    cfg_path = base / "config.json"
-    if not cfg_path.is_file() or not core.is_safe_local_path(cfg_path):
+    cfg_path = core.strip_win_extended_drive(base / "config.json").expanduser().absolute()
+    if not (core.is_safe_local_path(cfg_path) and core.win_fs_path(cfg_path).is_file()):
         return False
     try:
         data = json.loads(core.read_bounded_bytes(cfg_path, 65536).decode("utf-8-sig"))
@@ -66,45 +69,98 @@ def _history_config_enabled() -> bool:
 
 
 def _find_history_cli() -> Path | None:
+    home = Path.home()
+    codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
+    claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
+    dsh_home = Path(os.environ.get("DSH_HOME") or (home / ".dsh")).expanduser()
     candidates = [
         HOOKS_DIR.parent / "skills" / "cae-history" / "scripts" / "cae_history.py",
-        Path.home() / ".codex" / "skills" / "cae-history" / "scripts" / "cae_history.py",
-        Path.home() / ".claude" / "skills" / "cae-history" / "scripts" / "cae_history.py",
-        Path.home() / ".gemini" / "config" / "plugins" / "user-guard" / "skills" / "cae-history" / "scripts" / "cae_history.py",
+        codex_home / "skills" / "cae-history" / "scripts" / "cae_history.py",
+        claude_home / "skills" / "cae-history" / "scripts" / "cae_history.py",
+        home / ".gemini" / "config" / "plugins" / "user-guard" / "skills" / "cae-history" / "scripts" / "cae_history.py",
+        dsh_home / "skills" / "cae-history" / "scripts" / "cae_history.py",
         HOOKS_DIR.parent / "history" / "cae_history.py",
     ]
     for cand in candidates:
-        if cand.is_file() and core.is_safe_local_path(cand):
-            return cand
+        clean_cand = core.strip_win_extended_drive(cand).expanduser().absolute()
+        fs_cand = core.win_fs_path(clean_cand)
+        if not (core.is_safe_local_path(clean_cand) and fs_cand.is_file()):
+            continue
+        if os.name != "nt" and hasattr(os, "getuid"):
+            cur_uid = os.getuid()
+            if cur_uid != 0:
+                try:
+                    if fs_cand.lstat().st_uid != cur_uid:
+                        continue
+                except OSError:
+                    continue
+        return clean_cand
     return None
 
 
 def _trigger_history_stop(client: str, payload: dict[str, Any]) -> None:
-    """进程隔离地触发独立 cae-history 增量归档，跳过子代理与嵌套跨端且失败静默放行。"""
+    """以非阻塞分离后台子进程触发独立 cae-history 增量归档，跳过子代理与嵌套跨端且失败静默放行。"""
     if _in_peer_subagent() or transcript.is_subagent_payload(payload) or not _history_config_enabled():
         return
     cli = _find_history_cli()
     if cli is None:
         return
     tp = str(payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript") or "")
-    cwd = str(payload.get("cwd") or os.getcwd())
+    cwd = str(payload.get("cwd") or payload.get("workspace") or os.getcwd())
     sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "")
     cmd = [
         sys.executable, "-I", "-B", "-X", "utf8", str(cli),
-        "on-stop", "--client", client, "--cwd", cwd, "--session-id", sid,
+        "on-stop", "--client", client, f"--cwd={cwd}", f"--session-id={sid}",
     ]
     if tp:
-        cmd.extend(["--transcript", tp])
+        cmd.append(f"--transcript={tp}")
+    creationflags = (
+        (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        if os.name == "nt"
+        else 0
+    )
     try:
-        subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0, check=False)
-    except (OSError, subprocess.SubprocessError):
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=(os.name != "nt"),
+            creationflags=creationflags,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
+
+
+_MAX_HOOK_STDIN_BYTES = 4 * 1024 * 1024
+
+
+def _agy_noop_response(event: str) -> dict[str, Any]:
+    if event == "Stop":
+        return {"decision": "allow"}
+    if event in ("SessionStart", "PreInvocation", "UserPromptSubmit"):
+        return {"injectSteps": []}
+    return {}
+
+
+def _emit_json(response: dict[str, Any]) -> None:
+    if not response:
+        return
+    with contextlib.suppress(OSError):
+        sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
 def _read_stdin_payload() -> dict[str, Any]:
     if sys.stdin is None or sys.stdin.isatty():
         return {}
-    raw = sys.stdin.buffer.read(4 * 1024 * 1024)
+    raw = sys.stdin.buffer.read(_MAX_HOOK_STDIN_BYTES + 1)
+    if len(raw) > _MAX_HOOK_STDIN_BYTES:
+        with contextlib.suppress(OSError):
+            while sys.stdin.buffer.read(65536):
+                pass
+        raise ValueError("钩子标准输入超出 4 MiB 上限")
     if not raw.strip():
         return {}
     obj = json.loads(raw.decode("utf-8-sig", errors="replace"))
@@ -113,7 +169,7 @@ def _read_stdin_payload() -> dict[str, Any]:
 
 def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) -> dict[str, Any]:
     if _in_peer_subagent():
-        return {"decision": "allow"} if (client == "antigravity" and event == "Stop") else {}
+        return _agy_noop_response(event) if client == "antigravity" else {}
     if event == "SessionStart":
         return recovery.handle_session_start(payload, client=client, state_dir=state_dir)
     if event in ("UserPromptSubmit", "PreInvocation"):
@@ -144,24 +200,45 @@ def dispatch(client: str, event: str, payload: dict[str, Any], state_dir: Path) 
     return {}
 
 
+def _infer_cli_client_event(raw_argv: list[str]) -> tuple[str, str]:
+    client = "antigravity"
+    event = ""
+    for idx, tok in enumerate(raw_argv):
+        if tok == "--client" and idx + 1 < len(raw_argv):
+            client = raw_argv[idx + 1]
+        elif tok.startswith("--client="):
+            client = tok.split("=", 1)[1]
+        elif tok == "--event" and idx + 1 < len(raw_argv):
+            event = raw_argv[idx + 1]
+        elif tok.startswith("--event="):
+            event = tok.split("=", 1)[1]
+    return client, event
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="user-guard 轻量连续性钩子")
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    inferred_client, inferred_event = _infer_cli_client_event(raw_argv)
+    args: argparse.Namespace | None = None
+    parser = argparse.ArgumentParser(description="user-guard 轻量连续性钩子", exit_on_error=False)
     parser.add_argument("--client", default="antigravity", choices=("antigravity", "codex", "claude"))
     parser.add_argument("--event", required=True)
     parser.add_argument("--state-dir", default="")
     parser.add_argument("--log-dir", default="")
-    args, _unknown = parser.parse_known_args(argv)
 
     try:
+        args, _unknown = parser.parse_known_args(raw_argv)
+        if _in_peer_subagent():
+            if args.client == "antigravity":
+                _emit_json(_agy_noop_response(args.event))
+            return 0
         payload = _read_stdin_payload()
         state_dir = _default_state_dir(args.client, args.state_dir)
         response = dispatch(args.client, args.event, payload, state_dir)
-        if response:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-    except Exception:
+        _emit_json(response)
+    except (Exception, SystemExit):
         # 钩子异常时按失败放行处理，不阻断正常科研对话
-        pass
+        if (getattr(args, "client", None) or inferred_client) == "antigravity":
+            _emit_json(_agy_noop_response(getattr(args, "event", None) or inferred_event))
     return 0
 
 

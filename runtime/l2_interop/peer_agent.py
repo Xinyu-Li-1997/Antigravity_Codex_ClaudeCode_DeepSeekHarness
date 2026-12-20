@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""四端跨端协作命令行入口（Python 3.14 标准库）。
+"""五端跨端协作命令行入口（Python 3.14 标准库）。
 
 核心行为：
 1. --card 生成零上下文离线临时 HTML 选型卡，stdout 严格小于 200 字节；
 2. 单层防递归（UGUARD_PEER_DEPTH=1），启动前预检可执行文件、工作目录与凭据就绪态；
 3. 子进程原始 stream-json 写入独立日志，不向调用方 stdout 输出原始流，最终答复完整保存不截断；
 4. 超时或中断时跨平台级联回收进程树；遇配额耗尽或凭据缺失立即终止子进程；
-5. 后台调用使用各端的临时会话机制，DSH 和 Antigravity 的清理结果单独记入回执。
+5. 后台调用使用各端的临时会话机制，DSH、Antigravity 与 OpenCode 的清理结果单独记入回执。
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,9 @@ if (_SCRIPTS.parent.parent / "runtime" / "l0_core" / "core.py").is_file() and st
 try:
     from runtime.l0_core import core
     from runtime.l2_interop import catalog, select_card
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     import catalog  # type: ignore[no-redef]
     import core  # type: ignore[no-redef]
     import select_card  # type: ignore[no-redef]
@@ -60,14 +63,145 @@ PRESETS: dict[str, tuple[bool, bool, bool]] = {
 _STOP_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("quota_exhausted", re.compile(r"\b(?:quota_exhausted|rate_limit_exceeded|insufficient_quota|usage limit reached)\b", re.I)),
     ("insufficient_balance", re.compile(r"\b(?:insufficient_balance|balance_insufficient|payment required)\b", re.I)),
-    ("missing_credential", re.compile(r"\b(?:missing_credential|authentication_error|invalid_api_key|not logged in)\b", re.I)),
+    (
+        "missing_credential",
+        re.compile(
+            r"\b(?:missing_credential|authentication_error|invalid_api_key|not logged in|account_sign_in_required|authentication fails)\b",
+            re.I,
+        ),
+    ),
 )
+_DSH_SKILL_PLUGINS: tuple[str, ...] = ("skill", "skill-filesystem", "tool-skill", "upstream-skills")
+_OPENCODE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$")
+_OPENCODE_CLEAN_ENV_FLAGS: dict[str, str] = {
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+    "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "1",
+    "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT": "1",
+}
+_AGY_TERMINAL_OK_STATUSES: frozenset[str] = frozenset({"SUCCESS", "OK", "COMPLETED"})
+_AGY_TERMINAL_ERR_STATUSES: frozenset[str] = frozenset({"ERROR", "CANCELED", "CANCELLED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"})
+_AGY_TERMINAL_ALL_STATUSES: frozenset[str] = _AGY_TERMINAL_OK_STATUSES | _AGY_TERMINAL_ERR_STATUSES
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _CODEX_BENIGN_ERROR_PREFIXES: tuple[str, ...] = (
     "Codex is ignoring ",
     "`[features].codex_hooks` is deprecated",
     "Under-development features enabled:",
 )
+_CMD_META_RE = re.compile(r'[&|<>^%"!\r\n\x00]')
+_SAFE_CODEX_EFFORT_ARG_RE = re.compile(r'model_reasoning_effort="[a-z]+"')
+_NPM_SHIM_SCRIPT_RE = re.compile(
+    r'(?:"%_prog%"|"(?:%~dp0|%dp0%)[\\/]*node\.exe"|\bnode(?:\.exe)?)\s+'
+    r'"(?:%~dp0|%dp0%)[\\/]*([^"\r\n]+\.(?:js|mjs|cjs))"\s+%\*',
+    re.I,
+)
+_NPM_SHIM_SET_LINE_RE = re.compile(r"^\s*@?set\s+", re.I)
+_NPM_SHIM_ALLOWED_SET_RE = re.compile(r'^\s*@?set\s+"?(?:dp0|_prog|pathext)=', re.I)
+_MAX_BUFFERED_STDOUT_BYTES = 16 * 1024 * 1024
+_MAX_BUFFERED_STDERR_BYTES = 2 * 1024 * 1024
+
+
+class _BoundedLineBuffer:
+    """有界内存行缓冲（超预算时淘汰最旧行，保留完整磁盘日志与精确行计数）。"""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max(1024, max_bytes)
+        self.lines: deque[str] = deque()
+        self._sizes: deque[int] = deque()
+        self.total_bytes = 0
+        self.total_count = 0
+        self.dropped_oversize = False
+
+    def append(self, line: str) -> None:
+        self.total_count += 1
+        sz = len(line.encode("utf-8", errors="replace"))
+        if sz > self.max_bytes:
+            self.dropped_oversize = True
+            return
+        while self.lines and (self.total_bytes + sz) > self.max_bytes:
+            self.lines.popleft()
+            self.total_bytes -= self._sizes.popleft()
+        self.lines.append(line)
+        self._sizes.append(sz)
+        self.total_bytes += sz
+
+
+def _is_batch_wrapper(exe: str) -> bool:
+    return Path(exe).suffix.lower() in (".cmd", ".bat")
+
+
+def _resolve_npm_cmd_shim(exe: str) -> list[str] | None:
+    """将标准 npm `.cmd` 包装脚本直接解析为 [node_exe, entry_js]，绕开 cmd.exe 解释层。"""
+    if not exe or not _is_batch_wrapper(exe):
+        return None
+    cmd_path = Path(exe)
+    if not core.is_safe_local_path(cmd_path) or not cmd_path.is_file():
+        return None
+    try:
+        text = core.read_bounded_bytes(cmd_path, 64 * 1024).decode("utf-8-sig", errors="replace")
+    except (OSError, ValueError):
+        return None
+    if re.search(r"(?i)ELECTRON_RUN_AS_NODE", text):
+        return None
+    for ln in text.splitlines():
+        if _NPM_SHIM_SET_LINE_RE.match(ln) and not _NPM_SHIM_ALLOWED_SET_RE.match(ln):
+            return None
+    m = _NPM_SHIM_SCRIPT_RE.search(text)
+    if not m:
+        return None
+    rel_script = m.group(1).strip().replace("\\", "/")
+    if not rel_script or "\x00" in rel_script:
+        return None
+    try:
+        entry_js = (cmd_path.parent / rel_script).resolve()
+    except OSError:
+        return None
+    if not core.is_safe_local_path(entry_js) or not entry_js.is_file():
+        return None
+    node_candidates: list[Path] = [cmd_path.parent / "node.exe"]
+    if os.name != "nt":
+        node_candidates.append(cmd_path.parent / "node")
+    for name in (("node.exe", "node") if os.name == "nt" else ("node", "node.exe")):
+        found = shutil.which(name)
+        if found:
+            node_candidates.append(Path(found))
+    for cand in node_candidates:
+        if core.is_safe_local_path(cand) and cand.is_file() and not _is_batch_wrapper(str(cand)):
+            return [str(cand), str(entry_js)]
+    return None
+
+
+def _validate_batch_argv(cmd: list[str], *, allow_dry_placeholder: bool = False) -> None:
+    """调用 Windows `.cmd` 或 `.bat` 包装器时拦截一切含 cmd.exe 元字符的非白名单参数。"""
+    if not cmd or not _is_batch_wrapper(cmd[0]):
+        return
+    for arg in cmd[1:]:
+        if _SAFE_CODEX_EFFORT_ARG_RE.fullmatch(arg):
+            continue
+        if allow_dry_placeholder and arg == "<temp_dsh_overlay.json>":
+            continue
+        if _CMD_META_RE.search(arg):
+            raise ValueError(f"Windows 批处理包装器拒绝包含 cmd.exe 元字符的参数: {arg!r}")
+
+
+def _parse_peer_depth(raw: str | None) -> int:
+    """Fail-closed 解析跨端调用嵌套深度：空值或 0 返回 0，正整数返回原值，非法或负值按 1 阻断。"""
+    val = (raw or "").strip()
+    if not val:
+        return 0
+    try:
+        num = int(val, 10)
+    except ValueError:
+        return 1
+    if num == 0:
+        return 0
+    return num if num > 0 else 1
+
+
+def _win_taskkill_exe() -> str:
+    sys_root = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+    cand = sys_root / "System32" / "taskkill.exe"
+    return str(cand) if cand.is_file() else "taskkill.exe"
 
 
 def _is_benign_codex_error(message: str) -> bool:
@@ -93,26 +227,84 @@ def terminate_process_tree(pid: int) -> None:
     if not isinstance(pid, int) or pid <= 0:
         return
     if sys.platform == "win32":
-        with contextlib.suppress(OSError):
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                [_win_taskkill_exe(), "/F", "/T", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
     else:
-        with contextlib.suppress(OSError, ProcessLookupError):
+        try:
             pgid = os.getpgid(pid)
             os.killpg(pgid, signal.SIGTERM) if pgid == pid else os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def _kill_and_reap(proc: subprocess.Popen[str]) -> None:
+    pgid: int | None = None
+    if os.name == "posix":
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (OSError, ProcessLookupError):
+            pgid = proc.pid
     terminate_process_tree(proc.pid)
     try:
         proc.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
         with contextlib.suppress(OSError):
             proc.kill()
-        if os.name == "posix":
+        if os.name == "posix" and pgid == proc.pid:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-        with contextlib.suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             proc.wait(timeout=2.0)
+    else:
+        if os.name == "posix" and pgid == proc.pid:
+            # 即使首进程已响应 SIGTERM 退出，仍向进程组补发 SIGKILL 回收滞留孙进程
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+
+
+def _run_cleanup_command(
+    clean_cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+) -> bool:
+    """以独立会话启动临时会话清理子进程，超时或异常时级联回收整个清理进程树。"""
+    cproc: subprocess.Popen[str] | None = None
+    try:
+        _validate_batch_argv(clean_cmd, allow_dry_placeholder=False)
+        cproc = subprocess.Popen(
+            clean_cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=(os.name != "nt"),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        )
+        rc = cproc.wait(timeout=timeout)
+        return rc == 0
+    except subprocess.TimeoutExpired:
+        if cproc is not None:
+            _kill_and_reap(cproc)
+        return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if cproc is not None and cproc.poll() is None:
+            _kill_and_reap(cproc)
+        return False
 
 
 def build_dsh_patch_overlay(
@@ -121,8 +313,11 @@ def build_dsh_patch_overlay(
     effort: str = "",
     dsh_auth: str = "native",
     ephemeral_root: str | Path = "",
+    skills: bool = True,
 ) -> list[dict[str, Any]]:
-    """构造供 DSH `0.2.2+ / 0.3.0+` `--patch <file.json>` 使用的覆盖层数组。"""
+    """构造供 DSH `0.2.2+` 与 `0.3.0+` `--patch <file.json>` 使用的覆盖层数组。"""
+    model_clean = catalog.validate_model_name(model)
+    effort_clean = catalog.validate_effort(effort, "dsh")
     overlay: list[dict[str, Any]] = []
     patch_cfg: dict[str, Any] = {}
     if dsh_auth == "account":
@@ -131,20 +326,113 @@ def build_dsh_patch_overlay(
     elif dsh_auth == "saved":
         overlay.extend({"id": name, "disabled": False} for name in ("credentials", "authorization"))
         patch_cfg["provider"] = "deepseek-official"
-    if model:
-        patch_cfg["model"] = model
-    if effort:
-        patch_cfg["reasoningEffort"] = effort
+    if model_clean:
+        patch_cfg["model"] = model_clean
+    if effort_clean:
+        patch_cfg["reasoningEffort"] = effort_clean
     if patch_cfg:
-        if ("reasoningEffort" in patch_cfg or "provider" in patch_cfg) and not model:
+        if ("reasoningEffort" in patch_cfg or "provider" in patch_cfg) and not model_clean:
             raise ValueError("DSH 指定推理挡位或认证覆盖时必须同时指定 --model")
+        if "provider" not in patch_cfg:
+            patch_cfg["provider"] = "deepseek-official"
         overlay.append({"id": "agent-default-model", "config": patch_cfg})
+    if not skills:
+        overlay.extend({"id": name, "disabled": True} for name in _DSH_SKILL_PLUGINS)
     root_text = str(ephemeral_root).strip()
     if root_text:
         base_root = Path(root_text)
         overlay.append({"id": "session-persistence-jsonl", "config": {"root": str(base_root / "sessions")}})
         overlay.append({"id": "spill-local", "config": {"root": str(base_root / "spills")}})
+        overlay.append({"id": "storage-json", "config": {"root": str(base_root / "storages")}})
     return overlay
+
+
+def format_opencode_model_selector(model: str, effort: str = "") -> str:
+    """组装 OpenCode `<provider>/<model>` 与可选 `#<effort>` 选择器，冲突、无供应商前缀或非法字符直接报错拒绝。"""
+    base, inline_var = catalog.split_model_and_variant(model, "opencode")
+    eff_clean = catalog.validate_effort(effort, "opencode")
+    if inline_var and eff_clean and inline_var != eff_clean:
+        raise ValueError(f"OpenCode 模型内联挡位 #{inline_var} 与显式 --effort {eff_clean} 冲突")
+    eff = eff_clean or inline_var
+    if not base:
+        return ""
+    prov_part, sep, mod_part = base.partition("/")
+    if not sep or not prov_part.strip() or not mod_part.strip():
+        raise ValueError(f"OpenCode 模型选择器必须包含 <provider>/<model>: {model!r}")
+    return f"{base}#{eff}" if eff else base
+
+
+def build_opencode_readonly_overlay(agent_name: str, *, skills: bool = True) -> dict[str, Any]:
+    """构造 OpenCode V2 `OPENCODE_CONFIG_CONTENT` 只读代理覆盖配置（采用 Permission.Ruleset 列表格式）。"""
+    permissions: list[dict[str, str]] = [
+        {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": "read", "resource": "*", "effect": "allow"},
+        {"action": "read", "resource": "*.env", "effect": "deny"},
+        {"action": "read", "resource": "*.env.*", "effect": "deny"},
+        {"action": "read", "resource": "*.env.example", "effect": "allow"},
+        {"action": "grep", "resource": "*", "effect": "allow"},
+        {"action": "glob", "resource": "*", "effect": "allow"},
+        {"action": "edit", "resource": "*", "effect": "deny"},
+        {"action": "subagent", "resource": "*", "effect": "deny"},
+        {"action": "shell", "resource": "*", "effect": "deny"},
+        {"action": "skill", "resource": "*", "effect": "allow" if skills else "deny"},
+    ]
+    desc = (
+        "Temporary read-only auditor overlay (skills enabled)"
+        if skills
+        else "Temporary cleanroom read-only auditor overlay (skills disabled)"
+    )
+    return {
+        "agents": {
+            agent_name: {
+                "description": desc,
+                "mode": "all",
+                "hidden": True,
+                "permissions": permissions,
+            }
+        }
+    }
+
+
+def _opencode_agent_card_present(agent_name: str, config_dir: Path | None = None) -> bool:
+    cdir = catalog.resolve_opencode_config_dir(config_dir)
+    card = cdir / "agents" / f"{agent_name}.md"
+    return catalog._nonempty_safe_file(card, min_bytes=1)
+
+
+def _build_opencode_env_overlay(
+    *,
+    headless: bool,
+    readonly: bool,
+    skills: bool,
+    model_selector: str = "",
+    config_dir: Path | None = None,
+    base_env: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, Any] | None]:
+    """生成 OpenCode 子进程隔离环境变量，按需写入裸机只读代理 V2 覆盖配置及交互模式模型选择。"""
+    extra_env: dict[str, str] = {}
+    overlay: dict[str, Any] | None = None
+    if not skills:
+        extra_env.update(_OPENCODE_CLEAN_ENV_FLAGS)
+    if headless and readonly:
+        agent_name = "readonly-auditor" if skills else "readonly-clean"
+        if not _opencode_agent_card_present(agent_name, config_dir=config_dir):
+            overlay = build_opencode_readonly_overlay(agent_name, skills=skills)
+    elif not headless and model_selector:
+        overlay = {"model": model_selector}
+    if overlay is not None:
+        existing_raw = str((base_env if base_env is not None else os.environ).get("OPENCODE_CONFIG_CONTENT") or "").strip()
+        merged_overlay: dict[str, Any] = overlay
+        if existing_raw:
+            try:
+                existing_obj = json.loads(existing_raw)
+            except ValueError as exc:
+                raise ValueError("OPENCODE_CONFIG_CONTENT 必须为合法 JSON 对象") from exc
+            if not isinstance(existing_obj, dict):
+                raise ValueError("OPENCODE_CONFIG_CONTENT 必须为 JSON 对象")
+            merged_overlay = core.deep_merge_dict(existing_obj, overlay)
+        extra_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged_overlay, ensure_ascii=False, separators=(",", ":"))
+    return extra_env, overlay
 
 
 def build_command(
@@ -156,7 +444,7 @@ def build_command(
     effort: str = "",
     headed: bool = False,
     skills: bool = True,
-    readonly: bool = True,
+    readonly: bool | None = None,
     cwd: str = ".",
     timeout: float = 0,
     dsh_auth: str = "native",
@@ -164,77 +452,109 @@ def build_command(
     dsh_ephemeral_root: str = "",
 ) -> list[str]:
     canon = catalog.canonical_target(target)
+    eff_readonly = (not headed) if readonly is None else bool(readonly)
+    model_clean = catalog.validate_model_name(model)
+    effort_clean = catalog.validate_effort(effort, canon)
     exe = binary or canon
-    cmd: list[str] = [exe]
+    resolved_prefix = _resolve_npm_cmd_shim(exe)
+    cmd: list[str] = list(resolved_prefix) if resolved_prefix else [exe]
 
     if canon == "agy":
-        if not headed:
+        if headed:
+            if not skills:
+                raise ValueError("Antigravity 交互窗口模式不支持禁用技能（--disable-slash-commands 仅限无头打印模式），请改用后台 --preset clean 或保留技能启动交互模式。")
+        else:
             cmd.extend(["--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", f"{int(timeout)}s" if timeout > 0 else "0s"])
             if not skills:
                 cmd.append("--disable-slash-commands")
-        cmd.extend(["--mode", "plan", "--sandbox"] if readonly else ["--mode", "accept-edits"])
-        if model:
-            cmd.extend(["--model", model])
-        if effort:
-            cmd.extend(["--effort", effort])
+        cmd.extend(["--mode", "plan", "--sandbox"] if eff_readonly else ["--mode", "accept-edits"])
+        if model_clean:
+            cmd.extend(["--model", model_clean])
+        if effort_clean:
+            cmd.extend(["--effort", effort_clean])
         if headed and prompt:
             cmd.extend(["-i=" + prompt] if prompt.startswith("-") else ["-i", prompt])
 
     elif canon == "codex":
         if headed:
-            cmd.extend(["-C", str(cwd), "-s", "read-only" if readonly else "workspace-write"])
+            cmd.extend(["-C", str(cwd), "-s", "read-only" if eff_readonly else "workspace-write"])
             if not skills:
                 cmd.extend(["--enable", "skip_host_skill_discovery"])
-            if model:
-                cmd.extend(["-m", model])
-            if effort:
-                cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            if model_clean:
+                cmd.extend(["-m", model_clean])
+            if effort_clean:
+                cmd.extend(["-c", f'model_reasoning_effort="{effort_clean}"'])
             if prompt:
-                cmd.append(prompt)
+                cmd.extend(["--", prompt])
         else:
-            cmd.extend(["exec", "--json", "-s", "read-only" if readonly else "workspace-write", "-c", 'approval_policy="never"', "--skip-git-repo-check", "-C", str(cwd)])
-            if effort:
-                cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
-            if model:
-                cmd.extend(["-m", model])
+            cmd.extend(["-a", "never", "exec", "--json", "-s", "read-only" if eff_readonly else "workspace-write", "--skip-git-repo-check", "-C", str(cwd)])
+            if effort_clean:
+                cmd.extend(["-c", f'model_reasoning_effort="{effort_clean}"'])
+            if model_clean:
+                cmd.extend(["-m", model_clean])
             if not skills:
                 cmd.extend(["--enable", "skip_host_skill_discovery"])
             cmd.append("--ephemeral")
 
     elif canon == "claude":
         if headed:
+            if eff_readonly or not skills:
+                raise ValueError("Claude Code 桌面交互模式（--desktop）不支持强制只读或禁用技能，请改用后台无头模式或使用默认 --preset interactive。")
             cmd.append("--desktop")
         else:
-            cmd.extend(["-p", "--output-format", "stream-json", "--verbose"])
+            cmd.extend(["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none"])
             if not skills:
                 cmd.append("--disable-slash-commands")
-            if readonly:
+            if eff_readonly:
                 cmd.extend(["--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob"])
             else:
                 cmd.extend(["--permission-mode", "acceptEdits"])
-            if model:
-                cmd.extend(["--model", model])
-            if effort:
-                cmd.extend(["--effort", effort])
+            if model_clean:
+                cmd.extend(["--model", model_clean])
+            if effort_clean:
+                cmd.extend(["--effort", effort_clean])
             cmd.append("--no-session-persistence")
 
     elif canon == "dsh":
-        if not skills:
-            raise ValueError("DSH 当前命令行接口不支持禁用技能，无法执行无技能 clean 组合；请改用 --preset review 或显式附加 --skills。")
         if headed:
+            if eff_readonly or not skills:
+                raise ValueError("DSH 交互窗口模式（dsh web）不支持强制只读或禁用技能，请改用后台无头模式或使用默认 --preset interactive。")
             cmd.append("web")
         else:
             cmd.extend(["--profile", "headless"])
             overlay = build_dsh_patch_overlay(
-                model=model,
-                effort=effort,
+                model=model_clean,
+                effort=effort_clean,
                 dsh_auth=dsh_auth,
                 ephemeral_root=dsh_ephemeral_root or "<temp_dsh_ephemeral_dir>",
+                skills=skills,
             )
             if overlay:
                 cmd.extend(["--patch", dsh_patch_path or "<temp_dsh_overlay.json>"])
-            cmd.extend(["--json", "--permission-mode", "read-only" if readonly else "workspace-write", "--approval-policy", "never"])
+            cmd.extend(["--json", "--permission-mode", "read-only" if eff_readonly else "workspace-write", "--approval-policy", "never"])
             cmd.append("-")
+
+    elif canon == "opencode":
+        selector = format_opencode_model_selector(model_clean, effort_clean)
+        if headed:
+            if eff_readonly or not skills:
+                raise ValueError("OpenCode 交互窗口模式不支持强制只读或禁用技能，请改用后台无头模式或使用默认 --preset interactive。")
+            # OpenCode v2.6.5 顶层交互命令不接受 --model，模型与挡位经 OPENCODE_CONFIG_CONTENT 传入
+            if prompt:
+                cmd.extend(["--prompt=" + prompt] if prompt.startswith("-") else ["--prompt", prompt])
+        else:
+            cmd.extend(["run", "--standalone", "--format", "json", "--archived"])
+            if eff_readonly:
+                cmd.extend(["--agent", "readonly-auditor" if skills else "readonly-clean"])
+            else:
+                cmd.extend(["--agent", "build", "--auto"])
+            if selector:
+                cmd.extend(["--model", selector])
+
+    if _is_batch_wrapper(cmd[0]):
+        if _CMD_META_RE.search(str(cwd)):
+            raise ValueError(f"Windows 批处理包装器拒绝包含 cmd.exe 元字符的工作目录: {cwd!r}")
+        _validate_batch_argv(cmd, allow_dry_placeholder=(not dsh_patch_path))
 
     return cmd
 
@@ -268,8 +588,11 @@ def _detect_stop_error(line: str, *, from_stderr: bool = False) -> str:
     kind = str(obj.get("type") or "").strip().lower()
     ev = str(obj.get("event") or "").strip().lower()
     sub = str(obj.get("subtype") or "").strip().lower()
-    # 工具返回、中间工具事件与普通用户消息即使携带 is_error=true 也属于工具执行结果，绝非 API 配额/凭据停机错误
-    if kind in ("tool_result", "user", "item.started", "item.updated") or obj.get("tool_use_id") is not None:
+    # 工具返回、中间工具事件、推理块与普通用户消息即使携带 is_error=true 也属于工具执行结果，绝非 API 配额/凭据停机错误
+    if (
+        kind in ("tool_result", "tool_use", "user", "item.started", "item.updated", "reasoning", "step_start", "background_wait")
+        or obj.get("tool_use_id") is not None
+    ):
         return ""
     if kind == "item.completed" and isinstance(obj.get("item"), dict):
         item_type = str(obj["item"].get("type") or "").lower()
@@ -298,8 +621,11 @@ def _detect_stop_error(line: str, *, from_stderr: bool = False) -> str:
         return _match_stop_error_text("\n".join(candidates))
     if ev == "result" and isinstance(obj.get("result"), dict):
         res_obj = obj["result"]
-        if str(res_obj.get("status") or "").strip().upper() == "ERROR":
+        if str(res_obj.get("status") or "").strip().upper() in _AGY_TERMINAL_ERR_STATUSES:
             return _match_stop_error_text(json.dumps(res_obj, ensure_ascii=False))
+    if not ev and not kind and isinstance(obj.get("status"), str):
+        if obj["status"].strip().upper() in _AGY_TERMINAL_ERR_STATUSES:
+            return _match_stop_error_text(json.dumps(obj, ensure_ascii=False))
     if kind == "event_msg" and isinstance(obj.get("payload"), dict):
         pay = obj["payload"]
         if str(pay.get("type") or "").lower() in ("error", "turn_aborted", "stream_error"):
@@ -331,15 +657,63 @@ def _extract_agy_conversation_id(line: str) -> str:
     return ""
 
 
+def _extract_opencode_session_id(line: str) -> str:
+    """从 OpenCode `--format json` 事件行提取安全格式的 sessionID，用于结束后执行 `--standalone session delete` 清理。"""
+    s = (line or "").strip()
+    if not s:
+        return ""
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+    for cand in (obj.get("sessionID"), obj.get("session_id"), part.get("sessionID"), part.get("session_id")):
+        if isinstance(cand, str):
+            val = cand.strip()
+            if _OPENCODE_SESSION_ID_RE.fullmatch(val):
+                return val
+    return ""
+
+
+def _extract_confirmed_model_from_line(line: str) -> str:
+    s = (line or "").strip()
+    if not s:
+        return ""
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+    for candidate in (
+        obj.get("model"),
+        obj.get("modelID"),
+        part.get("model"),
+        part.get("modelID"),
+        (obj.get("init") or {}).get("model") if isinstance(obj.get("init"), dict) else None,
+        (obj.get("message") or {}).get("model") if isinstance(obj.get("message"), dict) else None,
+        (obj.get("response") or {}).get("model") if isinstance(obj.get("response"), dict) else None,
+        (obj.get("result") or {}).get("model") if isinstance(obj.get("result"), dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return ""
+
+
 def _extract_stream_info(
     canon: str,
-    raw_lines: list[str],
+    raw_lines: list[str] | deque[str],
     *,
-    stderr_lines: list[str] | None = None,
+    stderr_lines: list[str] | deque[str] | None = None,
 ) -> dict[str, Any]:
-    """解析四端 stream-json 日志，提取最终可见答复、确认型号与终态错误码。"""
+    """解析五端 stream-json 日志，提取最终可见答复、确认型号与终态错误码。"""
     confirmed_model = ""
     answers: list[str] = []
+    oc_msg_order: list[str] = []
+    oc_msg_chunks: dict[str, list[str]] = {}
     error_code = ""
     terminal_error = False
 
@@ -363,11 +737,16 @@ def _extract_stream_info(
             continue
 
         # 提取确认型号
+        part_obj = obj.get("part") if isinstance(obj.get("part"), dict) else {}
         for candidate in (
             obj.get("model"),
+            obj.get("modelID"),
+            part_obj.get("model"),
+            part_obj.get("modelID"),
             (obj.get("init") or {}).get("model") if isinstance(obj.get("init"), dict) else None,
             (obj.get("message") or {}).get("model") if isinstance(obj.get("message"), dict) else None,
             (obj.get("response") or {}).get("model") if isinstance(obj.get("response"), dict) else None,
+            (obj.get("result") or {}).get("model") if isinstance(obj.get("result"), dict) else None,
         ):
             if isinstance(candidate, str) and candidate.strip():
                 confirmed_model = candidate.strip()
@@ -378,14 +757,28 @@ def _extract_stream_info(
         if kind in ("turn.failed", "fatal", "stream_error", "api_error", "error") or ev in ("error", "failed"):
             terminal_error = True
             continue
-        if canon == "agy" and ev == "result" and isinstance(obj.get("result"), dict):
-            status = str(obj["result"].get("status") or "").upper()
-            if status and status not in ("SUCCESS", "OK", "COMPLETED"):
-                terminal_error = True
-                continue
-            resp = obj["result"].get("response")
-            if isinstance(resp, str) and resp.strip():
-                answers.append(resp.strip())
+        if canon == "agy":
+            agy_res: dict[str, Any] | None = None
+            if ev == "result" and isinstance(obj.get("result"), dict):
+                agy_res = obj["result"]
+            elif not ev and not kind and isinstance(obj.get("status"), str) and (
+                obj["status"].strip().upper() in _AGY_TERMINAL_ALL_STATUSES
+                or "response" in obj
+                or "error" in obj
+                or "conversation_id" in obj
+            ):
+                agy_res = obj
+            if agy_res is not None:
+                status = str(agy_res.get("status") or "").strip().upper()
+                if status and status not in _AGY_TERMINAL_OK_STATUSES:
+                    terminal_error = True
+                    continue
+                if agy_res.get("error") and not status:
+                    terminal_error = True
+                    continue
+                resp = agy_res.get("response")
+                if isinstance(resp, str) and resp.strip():
+                    answers.append(resp.strip())
         elif canon == "codex":
             if kind == "item.completed" and isinstance(obj.get("item"), dict):
                 item = obj["item"]
@@ -427,8 +820,29 @@ def _extract_stream_info(
             txt = obj.get("text")
             if isinstance(txt, str) and txt.strip():
                 answers.append(txt.strip())
+        elif canon == "opencode":
+            if kind == "text":
+                txt = part_obj.get("text") if isinstance(part_obj.get("text"), str) else (obj.get("text") if isinstance(obj.get("text"), str) else "")
+                if txt:
+                    mid = str(part_obj.get("messageID") or obj.get("messageID") or "")
+                    if mid not in oc_msg_chunks:
+                        oc_msg_order.append(mid)
+                        oc_msg_chunks[mid] = []
+                    oc_msg_chunks[mid].append(txt)
+            elif kind == "step_finish":
+                fin_reason = str(part_obj.get("reason") or obj.get("reason") or "").strip().lower()
+                if fin_reason in ("error", "failed", "aborted", "cancelled", "canceled", "interrupted"):
+                    terminal_error = True
 
-    final_text = answers[-1] if answers else ""
+    if canon == "opencode":
+        oc_answers = [
+            "".join(oc_msg_chunks[mid]).strip()
+            for mid in oc_msg_order
+            if "".join(oc_msg_chunks[mid]).strip()
+        ]
+        final_text = oc_answers[-1] if oc_answers else ""
+    else:
+        final_text = answers[-1] if answers else ""
     if not error_code and terminal_error:
         error_code = "peer_error"
     return {
@@ -439,17 +853,18 @@ def _extract_stream_info(
 
 
 def _receipt_dir(cwd: Path) -> Path:
-    primary = cwd / ".agents" / "subagent_receipts"
+    base_cwd = core.strip_win_extended_drive(cwd)
+    primary = base_cwd / ".agents" / "subagent_receipts"
     try:
         if core.is_safe_local_path(primary):
-            primary.mkdir(parents=True, exist_ok=True)
+            core.win_fs_path(primary).mkdir(parents=True, exist_ok=True)
             return primary
     except OSError:
         pass
-    fallback = cwd / "state" / "receipts"
+    fallback = base_cwd / "state" / "receipts"
     if not core.is_safe_local_path(fallback):
         raise ValueError(f"不安全的回执目录路径: {fallback}")
-    fallback.mkdir(parents=True, exist_ok=True)
+    core.win_fs_path(fallback).mkdir(parents=True, exist_ok=True)
     return fallback
 
 
@@ -472,11 +887,14 @@ def run_peer(
     """执行跨端调用，将原始流与完整答复写入回执目录，返回 (exit_code, receipt_dict)。"""
     canon = catalog.canonical_target(target)
     eff_headless, eff_readonly, eff_skills = apply_preset(preset, headless=headless, readonly=readonly, skills=skills)
-    work_dir = cwd.expanduser().resolve()
-    if not work_dir.is_dir() or not core.is_safe_local_path(work_dir):
+    work_dir = core.strip_win_extended_drive(core.win_fs_path(cwd.expanduser()).resolve())
+    if not core.is_safe_local_path(work_dir) or not core.win_fs_path(work_dir).is_dir():
         raise ValueError(f"工作目录不可用或不安全: {cwd}")
 
-    depth = max(int(os.environ.get("UGUARD_PEER_DEPTH") or 0), int(os.environ.get("CAE_HARNESS_DEPTH") or 0))
+    depth = max(
+        _parse_peer_depth(os.environ.get("UGUARD_PEER_DEPTH")),
+        _parse_peer_depth(os.environ.get("CAE_HARNESS_DEPTH")),
+    )
     if depth >= 1 and not dry_run:
         return 2, {"ok": False, "error": "nested_peer_blocked", "reason": "跨端调用限单层，禁止嵌套递归"}
 
@@ -496,14 +914,45 @@ def run_peer(
             exe = binfo["path"]
             cli_ver = binfo["version"]
 
-    resolved_model, resolved_effort, model_source = catalog.resolve_model_and_effort(canon, model, effort)
-    effective_dsh_auth = catalog.resolve_dsh_auth_mode(dsh_auth) if canon == "dsh" else dsh_auth
+    cc_snap = catalog.read_ccswitch_readonly() if canon in ("claude", "agy") else None
+    auth_info = catalog.probe_auth_readiness(canon, cc_snapshot=cc_snap)
+    resolved_model, resolved_effort, model_source = catalog.resolve_model_and_effort(
+        canon,
+        model,
+        effort,
+        cc_snapshot=cc_snap,
+        agy_auth=auth_info if canon == "agy" else None,
+        opencode_auth=auth_info if canon == "opencode" else None,
+    )
+    opencode_provider = ""
+    opencode_provider_ready = True
+    oc_selector = ""
+    oc_extra_env: dict[str, str] = {}
+    oc_overlay: dict[str, Any] | None = None
+    if canon == "opencode":
+        opencode_provider = resolved_model.split("/", 1)[0].strip().lower() if "/" in resolved_model else ""
+        opencode_provider_ready = catalog.is_opencode_provider_ready(opencode_provider, auth_info)
+        oc_selector = format_opencode_model_selector(resolved_model, resolved_effort)
+        oc_extra_env, oc_overlay = _build_opencode_env_overlay(
+            headless=eff_headless,
+            readonly=eff_readonly,
+            skills=eff_skills,
+            model_selector=oc_selector if not eff_headless else "",
+        )
+    if canon == "dsh":
+        if (dsh_auth or "auto").strip().lower() == "auto":
+            effective_dsh_auth = str(auth_info.get("auth_mode") or catalog.resolve_dsh_auth_mode(dsh_auth))
+        else:
+            effective_dsh_auth = catalog.resolve_dsh_auth_mode(dsh_auth)
+    else:
+        effective_dsh_auth = dsh_auth
     dsh_overlay = (
         build_dsh_patch_overlay(
             model=resolved_model,
             effort=resolved_effort,
             dsh_auth=effective_dsh_auth,
             ephemeral_root="<temp_dsh_ephemeral_dir>",
+            skills=eff_skills,
         )
         if (canon == "dsh" and eff_headless)
         else []
@@ -521,7 +970,6 @@ def run_peer(
         timeout=timeout,
         dsh_auth=effective_dsh_auth,
     )
-    auth_info = catalog.probe_auth_readiness(canon)
 
     if dry_run:
         dry_res: dict[str, Any] = {
@@ -537,7 +985,7 @@ def run_peer(
             "actual_model": resolved_model,
             "effort": resolved_effort,
             "model_source": model_source,
-            "auth_ready": auth_info["ready"],
+            "auth_ready": auth_info["ready"] if canon != "opencode" else opencode_provider_ready,
             "auth_hint": auth_info["hint"],
             "cmd": cmd,
         }
@@ -546,12 +994,42 @@ def run_peer(
             dry_res["auth_source"] = auth_info.get("auth_source", "none")
             dry_res["auth_verified"] = False
             dry_res["dsh_patch_overlay"] = dsh_overlay
+        elif canon == "opencode":
+            dry_res["provider"] = opencode_provider
+            dry_res["provider_ready"] = opencode_provider_ready
+            dry_res["ready_providers"] = list(auth_info.get("ready_providers") or [])
+            dry_res["model_selector"] = oc_selector
+            dry_res["opencode_agent"] = (
+                ("readonly-auditor" if eff_skills else "readonly-clean")
+                if (eff_headless and eff_readonly)
+                else ("build" if eff_headless else "")
+            )
+            dry_res["opencode_env_overlay_keys"] = sorted(oc_extra_env.keys())
+            dry_res["opencode_config_overlay"] = oc_overlay
+            dry_res["opencode_readonly_overlay"] = oc_overlay if (eff_headless and eff_readonly) else None
         return 0, dry_res
 
+    if canon == "opencode" and not opencode_provider_ready:
+        prov_label = opencode_provider or "default"
+        return 2, {
+            "ok": False,
+            "error": "missing_credential",
+            "error_code": "missing_credential",
+            "target": canon,
+            "provider": opencode_provider or None,
+            "actual_model": resolved_model,
+            "reason": f"OpenCode 供应商 {prov_label} 凭据未就绪（{auth_info['hint']}）",
+        }
+
     if not eff_headless:
-        env = {**os.environ, "UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1"}
+        _validate_batch_argv(cmd, allow_dry_placeholder=False)
+        env = {**os.environ, "UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1", **oc_extra_env}
         subprocess.Popen(cmd, cwd=work_dir, env=env, start_new_session=(os.name != "nt"))
-        return 0, {"ok": True, "target": canon, "preset": preset, "launched_interactive": True, "cmd": cmd}
+        inter_res: dict[str, Any] = {"ok": True, "target": canon, "preset": preset, "launched_interactive": True, "cmd": cmd}
+        if canon == "opencode":
+            inter_res["model_selector"] = oc_selector
+            inter_res["opencode_env_overlay_keys"] = sorted(oc_extra_env.keys())
+        return 0, inter_res
 
     if not prompt.strip():
         return 2, {"ok": False, "error": "empty_prompt", "reason": "后台跨端调用必须提供非空指令"}
@@ -564,32 +1042,54 @@ def run_peer(
     answer_path = rdir / f"{ts}_{canon}_{rid}.md"
     json_path = rdir / f"{ts}_{canon}_{rid}.json"
 
-    env = {**os.environ, "UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1"}
+    env = {**os.environ, "UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1", **oc_extra_env}
     start_t = time.monotonic()
-    raw_lines: list[str] = []
-    stderr_lines: list[str] = []
+    raw_buf = _BoundedLineBuffer(_MAX_BUFFERED_STDOUT_BYTES)
+    stderr_buf = _BoundedLineBuffer(_MAX_BUFFERED_STDERR_BYTES)
+    early_confirmed_model = ""
+    early_stop_error = ""
     proc_code = 1
     timed_out = False
     stopped_early = False
     agy_conv_id = ""
+    opencode_session_id = ""
 
     proc: subprocess.Popen[str] | None = None
+    log_fp = None
     err_thread: threading.Thread | None = None
     out_thread: threading.Thread | None = None
     in_thread: threading.Thread | None = None
+    ev_queue: queue.Queue[tuple[str, str | None]] | None = None
     cleanup_status = "not_required"
     failure = ""
     try:
-        core.write_new_bytes(stream_path, b"")
+        if not core.is_safe_local_path(stream_path.parent) or os.path.lexists(core.win_fs_path(stream_path)):
+            raise ValueError(f"不安全或已存在的流日志路径: {stream_path}")
+        stream_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        stream_fd = os.open(core.win_fs_path(stream_path), stream_flags, 0o600 if os.name != "nt" else 0o666)
+        try:
+            log_fp = os.fdopen(stream_fd, "w", encoding="utf-8", newline="\n")
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(stream_fd)
+            raise
         if canon == "dsh":
             tmp_dsh_dir = Path(tempfile.mkdtemp(prefix="dsh-peer-ephemeral-"))
             (tmp_dsh_dir / "sessions").mkdir(parents=True, exist_ok=True)
             (tmp_dsh_dir / "spills").mkdir(parents=True, exist_ok=True)
+            (tmp_dsh_dir / "storages").mkdir(parents=True, exist_ok=True)
             dsh_overlay = build_dsh_patch_overlay(
                 model=resolved_model,
                 effort=resolved_effort,
                 dsh_auth=effective_dsh_auth,
                 ephemeral_root=tmp_dsh_dir,
+                skills=eff_skills,
             )
             tmp_patch_file = tmp_dsh_dir / "overlay.dsh-patch.json"
             core.atomic_write_json(tmp_patch_file, dsh_overlay, reject_hardlink=True)
@@ -609,6 +1109,7 @@ def run_peer(
                 dsh_ephemeral_root=str(tmp_dsh_dir),
             )
 
+        _validate_batch_argv(cmd, allow_dry_placeholder=False)
         proc = subprocess.Popen(
             cmd,
             cwd=work_dir,
@@ -622,7 +1123,7 @@ def run_peer(
             start_new_session=(os.name != "nt"),
         )
 
-        ev_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+        ev_queue = queue.Queue()
 
         def _drain_stderr() -> None:
             assert proc is not None and proc.stderr is not None
@@ -656,48 +1157,55 @@ def run_peer(
         deadline = (start_t + timeout) if timeout > 0 else None
         stdout_done = False
         stderr_done = False
-        with stream_path.open("w", encoding="utf-8", newline="\n") as log_fp:
-            while not (stdout_done and stderr_done):
-                if deadline is not None and time.monotonic() >= deadline:
-                    timed_out = True
-                    _kill_and_reap(proc)
-                    proc_code = 124
-                    break
-                wait_slice = 0.05 if deadline is None else min(0.05, max(0.005, deadline - time.monotonic()))
-                try:
-                    src, line = ev_queue.get(timeout=wait_slice)
-                except queue.Empty:
-                    continue
-                if line is None:
-                    if src == "stdout":
-                        stdout_done = True
-                    else:
-                        stderr_done = True
-                    continue
+        while not (stdout_done and stderr_done):
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                _kill_and_reap(proc)
+                proc_code = 124
+                break
+            wait_slice = 0.05 if deadline is None else min(0.05, max(0.005, deadline - time.monotonic()))
+            try:
+                src, line = ev_queue.get(timeout=wait_slice)
+            except queue.Empty:
+                continue
+            if line is None:
                 if src == "stdout":
-                    log_fp.write(line)
-                    raw_lines.append(line)
-                    if canon == "agy" and not agy_conv_id:
-                        agy_conv_id = _extract_agy_conversation_id(line)
+                    stdout_done = True
                 else:
-                    stderr_lines.append(line)
-                # 实时检查结构化错误事件（stdout）与诊断行（stderr），命中配额/凭据失败立即干净停机
-                if _detect_stop_error(line, from_stderr=(src == "stderr")):
-                    stopped_early = True
-                    _kill_and_reap(proc)
-                    proc_code = proc.returncode if proc.returncode not in (None, 0) else 2
-                    break
+                    stderr_done = True
+                continue
+            if src == "stdout":
+                log_fp.write(line)
+                raw_buf.append(line)
+                cm = _extract_confirmed_model_from_line(line)
+                if cm:
+                    early_confirmed_model = cm
+                if canon == "agy" and not agy_conv_id:
+                    agy_conv_id = _extract_agy_conversation_id(line)
+                elif canon == "opencode" and not opencode_session_id:
+                    opencode_session_id = _extract_opencode_session_id(line)
+            else:
+                stderr_buf.append(line)
+            # 实时检查结构化错误事件（stdout）与诊断行（stderr），命中配额或凭据失败立即干净停机
+            stop_hit = _detect_stop_error(line, from_stderr=(src == "stderr"))
+            if stop_hit:
+                early_stop_error = stop_hit
+                stopped_early = True
+                _kill_and_reap(proc)
+                proc_code = proc.returncode if proc.returncode not in (None, 0) else 2
+                break
         if not timed_out and not stopped_early:
             if proc.poll() is None:
                 try:
-                    proc_code = proc.wait(timeout=5.0)
+                    wait_rem = 5.0 if deadline is None else max(0.05, deadline - time.monotonic())
+                    proc_code = proc.wait(timeout=wait_rem)
                 except subprocess.TimeoutExpired:
                     timed_out = True
                     _kill_and_reap(proc)
                     proc_code = 124
             else:
                 proc_code = proc.returncode if proc.returncode is not None else 1
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError):
         if proc is not None:
             _kill_and_reap(proc)
         failure = "launch_failed" if proc is None else "stream_failed"
@@ -707,17 +1215,47 @@ def run_peer(
             _kill_and_reap(proc)
         proc_code = 130
     finally:
-        if proc is not None:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    with contextlib.suppress(OSError):
-                        stream.close()
+        if proc is not None and proc.poll() is None:
+            _kill_and_reap(proc)
         if in_thread is not None:
             in_thread.join(timeout=0.5)
+        if proc is not None and proc.stdin is not None:
+            with contextlib.suppress(OSError, ValueError, RuntimeError, BufferError):
+                proc.stdin.close()
         if out_thread is not None:
             out_thread.join(timeout=1.0)
         if err_thread is not None:
             err_thread.join(timeout=1.0)
+        if proc is not None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError, RuntimeError, BufferError):
+                        stream.close()
+        if ev_queue is not None:
+            for _ in range(4096):
+                try:
+                    src, line = ev_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if line is None:
+                    continue
+                if src == "stdout":
+                    if log_fp is not None:
+                        with contextlib.suppress(OSError):
+                            log_fp.write(line)
+                    raw_buf.append(line)
+                    cm = _extract_confirmed_model_from_line(line)
+                    if cm:
+                        early_confirmed_model = cm
+                    if canon == "agy" and not agy_conv_id:
+                        agy_conv_id = _extract_agy_conversation_id(line)
+                    elif canon == "opencode" and not opencode_session_id:
+                        opencode_session_id = _extract_opencode_session_id(line)
+                else:
+                    stderr_buf.append(line)
+        if log_fp is not None:
+            with contextlib.suppress(OSError):
+                log_fp.close()
         if tmp_dsh_dir is not None:
             try:
                 shutil.rmtree(tmp_dsh_dir)
@@ -727,31 +1265,31 @@ def run_peer(
         if canon == "agy" and proc is not None:
             cleanup_status = "missing_conversation_id"
         if canon == "agy" and eff_headless and agy_conv_id:
-            try:
-                cleanup = subprocess.run(
-                    [exe, "conversations", "clean", "--yes", agy_conv_id],
-                    cwd=work_dir,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10.0,
-                    check=False,
-                )
-                cleanup_status = "removed" if cleanup.returncode == 0 else "failed"
-            except (OSError, subprocess.SubprocessError):
-                cleanup_status = "failed"
+            clean_prefix = _resolve_npm_cmd_shim(exe) or [exe]
+            clean_cmd = [*clean_prefix, "conversations", "clean", "--yes", agy_conv_id]
+            ok_clean = _run_cleanup_command(clean_cmd, cwd=work_dir, env=env, timeout=10.0)
+            cleanup_status = "removed" if ok_clean else "failed"
+        if canon == "opencode" and proc is not None:
+            cleanup_status = "missing_session_id"
+        if canon == "opencode" and eff_headless and opencode_session_id:
+            clean_prefix = _resolve_npm_cmd_shim(exe) or [exe]
+            clean_cmd = [*clean_prefix, "--standalone", "session", "delete", opencode_session_id]
+            ok_clean = _run_cleanup_command(clean_cmd, cwd=work_dir, env=env, timeout=15.0)
+            cleanup_status = "removed" if ok_clean else "failed"
 
     duration = round(time.monotonic() - start_t, 2)
-    parsed = _extract_stream_info(canon, raw_lines, stderr_lines=stderr_lines)
-    final_text = parsed["final_text"]
-    error_code = "timeout" if timed_out else (failure or parsed["error_code"])
+    parsed = _extract_stream_info(canon, raw_buf.lines, stderr_lines=stderr_buf.lines)
+    confirmed_model = parsed["confirmed_model"] or early_confirmed_model
+    final_text = "" if raw_buf.dropped_oversize else parsed["final_text"]
+    error_code = "timeout" if timed_out else (failure or early_stop_error or parsed["error_code"])
     if not error_code:
         if proc_code:
             error_code = "process_failed"
+        elif raw_buf.dropped_oversize:
+            error_code = "output_line_oversize"
         elif not final_text:
             error_code = "no_output"
-        elif cleanup_status in ("failed", "missing_conversation_id"):
+        elif cleanup_status in ("failed", "missing_conversation_id", "missing_session_id"):
             error_code = "cleanup_incomplete"
     if error_code in ("quota_exhausted", "insufficient_balance", "missing_credential"):
         exit_code = 2
@@ -759,6 +1297,13 @@ def run_peer(
         exit_code = proc_code or int(bool(error_code))
 
     core.atomic_write_text(answer_path, (final_text or "（目标端未返回可见正文）") + "\n", reject_hardlink=True)
+    if final_text:
+        redacted_head = catalog._CC_SECRET_RE.sub("<REDACTED_KEY>", final_text[:1024])
+        body_summary = redacted_head[:300] + ("..." if (len(redacted_head) > 300 or len(final_text) > 1024) else "")
+        summary_text = f"[{error_code} | cleanup={cleanup_status}] {body_summary}" if error_code else body_summary
+    else:
+        err_tag = error_code or "no_output"
+        summary_text = f"[{err_tag} | cleanup={cleanup_status}]"
     receipt: dict[str, Any] = {
         "schema_version": 2,
         "receipt_id": rid,
@@ -766,15 +1311,15 @@ def run_peer(
         "target": canon,
         "preset": preset,
         "actual_model": resolved_model,
-        "confirmed_model": parsed["confirmed_model"] or None,
+        "confirmed_model": confirmed_model or None,
         "effort": resolved_effort or None,
         "duration_sec": duration,
         "exit_code": exit_code,
         "process_exit_code": proc.returncode if proc is not None else None,
         "cleanup_status": cleanup_status,
-        "stderr_line_count": len(stderr_lines),
+        "stderr_line_count": stderr_buf.total_count,
         "error_code": error_code or None,
-        "summary": (final_text[:300] + ("..." if len(final_text) > 300 else "")) if final_text else (error_code or "no_output"),
+        "summary": summary_text,
         "answer_file": str(answer_path),
         "stream_log": str(stream_path),
         "receipt_file": str(json_path),
@@ -784,11 +1329,11 @@ def run_peer(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="四端轻量互调与零上下文临时选型卡")
-    p.add_argument("--discover", action="store_true", help="探测四端 CLI、模型目录与只读 CC Switch 状态")
+    p = argparse.ArgumentParser(description="五端轻量互调与零上下文临时选型卡")
+    p.add_argument("--discover", action="store_true", help="探测五端 CLI、模型目录与只读凭据状态")
     p.add_argument("--json", action="store_true", help="以 JSON 输出 --discover 结果")
     p.add_argument("--card", action="store_true", help="生成零上下文离线临时 HTML 选型卡（stdout <200 字节）")
-    p.add_argument("--target", default="", help="目标端: agy | codex | claude | dsh")
+    p.add_argument("--target", default="", help="目标端: agy | codex | claude | dsh | opencode")
     p.add_argument("--cwd", default=".", help="任务工作目录")
     p.add_argument("--preset", default="review", choices=tuple(PRESETS.keys()))
     p.add_argument("--model", default="")
@@ -821,7 +1366,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"- {c}: {ver} | 认证:{auth} | 模型:{mnames}")
         return 0
     if not args.target:
-        print("请指定 --target <agy|codex|claude|dsh>，或使用 --card / --discover", file=sys.stderr)
+        print("请指定 --target <agy|codex|claude|dsh|opencode>，或使用 --card / --discover", file=sys.stderr)
         return 2
     eff_headless, _, _ = apply_preset(args.preset, headless=args.headless, readonly=args.readonly, skills=args.skills)
     if args.prompt is not None:
@@ -851,11 +1396,19 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2
 
-    if args.dry_run or result.get("launched_interactive") or code != 0 and not result.get("final_text"):
+    if args.dry_run or result.get("launched_interactive") or (code != 0 and not result.get("final_text")):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(result.get("final_text") or "")
-        print(f"\n[peer_agent] target={result['target']} exit={code} model={result.get('confirmed_model') or result.get('actual_model')} receipt={result.get('receipt_file')}")
+        tail = (
+            f"\n[peer_agent] target={result['target']} exit={code} "
+            f"model={result.get('confirmed_model') or result.get('actual_model')} "
+            f"cleanup={result.get('cleanup_status') or 'not_required'}"
+        )
+        if result.get("error_code"):
+            tail += f" error={result['error_code']}"
+        tail += f" receipt={result.get('receipt_file')}"
+        print(tail)
     return code
 
 

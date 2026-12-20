@@ -1,9 +1,10 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""受管规则区段合并、动态子代理卡片生成与无 PreToolUse 钩子配置渲染。"""
+"""受管规则区段合并、动态子代理卡片、自定义命令渲染与无破坏客户端配置合并。"""
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import json
 import os
@@ -14,9 +15,21 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from runtime.l0_core import core
+from runtime.l2_interop import catalog
+
 MANAGED_START = "<!-- user-guard:managed:start -->"
 MANAGED_END = "<!-- user-guard:managed:end -->"
+MANAGED_COMMAND_MARKER = "<!-- user-guard:managed-command -->"
+OPENCODE_OWNERSHIP_FILE = ".user-guard-opencode.json"
 ZOTERO_ENV = {"ZOTERO_LOCAL": "true", "PYTHON_DOTENV_DISABLED": "1", "NO_PROXY": "localhost,127.0.0.1"}
+MANAGED_COMMAND_FILES: tuple[str, ...] = (
+    "grill-me.md",
+    "review.md",
+    "clean-review.md",
+    "peer-card.md",
+    "self-check.md",
+)
 
 _CLIENT_BLOCK_RE = re.compile(r"<!--\s*@client:([A-Za-z,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/client\s*-->")
 _PLATFORM_BLOCK_RE = re.compile(r"<!--\s*@platform:([A-Za-z,|\s]+?)\s*-->([\s\S]*?)<!--\s*@/platform\s*-->")
@@ -24,7 +37,7 @@ _MODE_BLOCK_RE = re.compile(r"<!--\s*@mode:([A-Za-z_,|\s]+?)\s*-->([\s\S]*?)<!--
 _LEFTOVER_DIRECTIVE_RE = re.compile(r"<!--\s*@/?(?:client|platform|mode)\b")
 _LEFTOVER_PLACEHOLDER_RE = re.compile(r"\{\{[A-Za-z0-9_:]+\}\}")
 
-_VALID_CLIENT_TAGS = frozenset({"antigravity", "agy", "codex", "claude", "dsh", "hooks"})
+_VALID_CLIENT_TAGS = frozenset({"antigravity", "agy", "codex", "claude", "dsh", "opencode", "oc", "hooks"})
 _VALID_PLATFORM_TAGS = frozenset({"windows", "posix", "linux", "wsl"})
 _VALID_MODE_TAGS = frozenset({"full", "runtime_only"})
 
@@ -33,6 +46,56 @@ _CLIENT_SCOPES: dict[str, set[str]] = {
     "codex": {"codex", "hooks"},
     "claude": {"claude", "hooks"},
     "dsh": {"dsh"},
+    "opencode": {"opencode", "oc"},
+}
+
+_OPENCODE_MANAGED_PLUGIN = "-opencode.provider.openai-context-caps"
+_OPENCODE_MANAGED_DEFAULTS: dict[str, Any] = {
+    "$schema": "https://opencode.ai/config.json",
+    "share": "disabled",
+    "warming": False,
+    "subagent_depth": 1,
+    "compaction": {
+        "auto": True,
+        "buffer": "15%",
+    },
+    "providers": {
+        "openai": {
+            "models": {
+                "gpt-6.3-astra": {
+                    "limit": {"context": 1050000, "input": 922000, "output": 128000},
+                },
+            },
+        },
+        "google-ai-plan": {
+            "models": {
+                "gemini-4-neon": {"limit": {"context": 1048576, "output": 65536}},
+                "gemini-4-carbon": {"limit": {"context": 1048576, "output": 65536}},
+                "gemini-4-hydrogen": {"limit": {"context": 1048576, "output": 65536}},
+            },
+        },
+        "deepseek": {
+            "package": "@opencode/ai/providers/openai-compatible",
+            "baseURL": "https://api.deepseek.com/v1",
+            "env": ["DEEPSEEK_API_KEY"],
+            "compatibility": {
+                "reasoningField": "reasoning_content",
+                "requireReasoning": True,
+                "maxTokensField": "max_tokens",
+            },
+            "models": {
+                "deepseek-flash": {"limit": {"context": 1048576, "output": 393216}},
+                "deepseek-v4-pro": {"limit": {"context": 1048576, "output": 393216}},
+            },
+        },
+        "opencode": {
+            "models": {
+                "deepseek-v4.1-flash-free": {
+                    "limit": {"context": 200000, "output": 32000},
+                },
+            },
+        },
+    },
 }
 
 
@@ -60,16 +123,19 @@ def make_render_context(
         plat = "posix"
     if plat not in ("windows", "posix"):
         raise ValueError(f"不支持的目标平台: {platform_name}")
-    default_home = (
-        Path.home() / ".gemini/config/plugins/user-guard"
-        if client == "antigravity"
-        else Path.home() / f".{client}"
-    )
+    if client_home is not None:
+        resolved_home = client_home
+    elif client == "antigravity":
+        resolved_home = Path.home() / ".gemini/config/plugins/user-guard"
+    elif client == "opencode":
+        resolved_home = core.strip_win_extended_drive(catalog.resolve_opencode_config_dir()).expanduser().absolute()
+    else:
+        resolved_home = Path.home() / f".{client}"
     return RenderContext(
         client=client,
         platform=plat,
         python_exe=python_exe or sys.executable,
-        client_home=client_home or default_home,
+        client_home=resolved_home,
         runtime_only=runtime_only,
     )
 
@@ -216,6 +282,23 @@ def _toml_str(value: str) -> str:
     return "".join(out)
 
 
+def _format_opencode_permissions_yaml(perms: list[dict[str, Any]]) -> list[str]:
+    if not perms:
+        return []
+    lines = ["permissions:"]
+    for rule in perms:
+        act = str(rule.get("action") or "*").strip()
+        act_yaml = act if re.fullmatch(r"[A-Za-z0-9_.-]+", act) else json.dumps(act, ensure_ascii=False)
+        res = str(rule.get("resource") or "*").strip()
+        eff = str(rule.get("effect") or "deny").strip()
+        lines.extend([
+            f"  - action: {act_yaml}",
+            f"    resource: {json.dumps(res, ensure_ascii=False)}",
+            f"    effect: {eff}",
+        ])
+    return lines
+
+
 def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> dict[str, str]:
     """从唯一基准文件 agents_spec.json 动态生成各端代理卡片，按目标环境渲染命令并校验 TOML 合法性。"""
     ctx = _as_context(client_or_ctx)
@@ -224,7 +307,12 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
         return {}
     spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
     agents: dict[str, Any] = spec.get("agents") or {}
-    self_peer = {"antigravity": "peer-agy", "codex": "peer-codex", "claude": "peer-claude"}[client]
+    self_peer = {
+        "antigravity": "peer-agy",
+        "codex": "peer-codex",
+        "claude": "peer-claude",
+        "opencode": "peer-opencode",
+    }[client]
     files: dict[str, str] = {}
 
     for name, cfg in agents.items():
@@ -295,21 +383,157 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
             tomllib.loads(toml_text)
             files[f"{name}.toml"] = toml_text
 
+        elif client == "opencode":
+            cmeta = cfg.get("opencode") or {}
+            mode = str(cmeta.get("mode") or "subagent").strip()
+            fm = [
+                "---",
+                f"description: {json.dumps(summary, ensure_ascii=False)}",
+                f"mode: {mode}",
+            ]
+            if cmeta.get("hidden") is True:
+                fm.append("hidden: true")
+            perms = [p for p in (cmeta.get("permissions") or []) if isinstance(p, dict)]
+            fm.extend(_format_opencode_permissions_yaml(perms))
+            fm.extend(["---", ""])
+            files[f"{name}.md"] = "\n".join(fm) + body
+
+    if client == "opencode":
+        clean_desc = "零技能净室只读核查。拒绝文件写入、技能加载、命令行执行与嵌套子代理，仅依据原始文件执行独立缺陷排查"
+        clean_perms = [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "read", "resource": "*", "effect": "allow"},
+            {"action": "read", "resource": "*.env", "effect": "deny"},
+            {"action": "read", "resource": "*.env.*", "effect": "deny"},
+            {"action": "read", "resource": "*.env.example", "effect": "allow"},
+            {"action": "grep", "resource": "*", "effect": "allow"},
+            {"action": "glob", "resource": "*", "effect": "allow"},
+            {"action": "edit", "resource": "*", "effect": "deny"},
+            {"action": "subagent", "resource": "*", "effect": "deny"},
+            {"action": "shell", "resource": "*", "effect": "deny"},
+            {"action": "skill", "resource": "*", "effect": "deny"},
+        ]
+        clean_fm = [
+            "---",
+            f"description: {json.dumps(clean_desc, ensure_ascii=False)}",
+            "mode: all",
+            "hidden: true",
+            *_format_opencode_permissions_yaml(clean_perms),
+            "---",
+            "",
+        ]
+        clean_body = (
+            "你是严格零技能先验、零写入的净室只读审查代理。\n\n"
+            "- 仅凭目标源码、公式推导、配置文件与测试原文开展第一性原理缺陷排查，不加载任何外部技能包或上游模板先验。\n"
+            "- 严禁创建、修改或删除任何文件，严禁运行命令行脚本或派发子代理；需要编译、运行测试或算例才能确认的事项统一列入“未验证”清单交回调用方。\n"
+            "- 每条审查结论必须附带精确文件路径与行号范围（如 #L10-L25）及原文摘录，严格区分逻辑或守恒律硬缺陷、显式前提下的工程近似与未验证边界。\n"
+            "- 统一使用准确平实的简体中文及所属领域的标准专业术语返回结构化审查报告。\n"
+        )
+        files["readonly-clean.md"] = "\n".join(clean_fm) + clean_body
+
     return files
 
 
+def parse_command_template(raw_text: str, source_name: str = "") -> tuple[dict[str, Any], str]:
+    """解析受管命令模板顶部的 YAML 元数据块（description、agent、subagent）与正文。"""
+    norm = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if not norm.startswith("---\n"):
+        raise ValueError(f"命令模板缺少顶部 YAML 元数据块: {source_name}")
+    end_idx = norm.find("\n---\n", 4)
+    if end_idx < 0:
+        raise ValueError(f"命令模板 YAML 元数据块未闭合: {source_name}")
+    header_raw = norm[4:end_idx]
+    body_raw = norm[end_idx + 5:]
+    meta: dict[str, Any] = {}
+    for raw_line in header_raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in line:
+            raise ValueError(f"命令模板元数据行格式非法 ({source_name}): {raw_line!r}")
+        key, val_raw = line.split(":", 1)
+        k = key.strip()
+        v = val_raw.strip()
+        if not k or not v:
+            raise ValueError(f"命令模板元数据键值不能为空 ({source_name}): {raw_line!r}")
+        if v.startswith('"') and v.endswith('"'):
+            meta[k] = json.loads(v)
+        elif v in ("true", "false"):
+            meta[k] = (v == "true")
+        else:
+            meta[k] = v
+    if not isinstance(meta.get("description"), str) or not meta["description"].strip():
+        raise ValueError(f"命令模板缺少非空 description: {source_name}")
+    if not isinstance(meta.get("agent"), str) or not meta["agent"].strip():
+        raise ValueError(f"命令模板缺少非空 agent: {source_name}")
+    if type(meta.get("subagent")) is not bool:
+        raise ValueError(f"命令模板 subagent 须为布尔值: {source_name}")
+    if not body_raw.strip():
+        raise ValueError(f"命令模板正文不能为空: {source_name}")
+    return meta, body_raw
+
+
+def render_command_templates(commands_dir: Path, client_or_ctx: str | RenderContext) -> dict[str, str]:
+    """为 OpenCode（完整 V2 frontmatter）与 Claude Code 渲染受管自定义斜杠命令模板。"""
+    ctx = _as_context(client_or_ctx)
+    if ctx.client not in ("opencode", "claude"):
+        return {}
+    out: dict[str, str] = {}
+    for fname in MANAGED_COMMAND_FILES:
+        fpath = commands_dir / fname
+        if not fpath.is_file():
+            raise ValueError(f"缺少受管命令模板: {fpath}")
+        meta, body_raw = parse_command_template(fpath.read_text(encoding="utf-8-sig"), fname)
+        rendered_body = render_text(body_raw, ctx)
+        desc_json = json.dumps(str(meta["description"]).strip(), ensure_ascii=False)
+        if ctx.client == "opencode":
+            fm = [
+                "---",
+                f"description: {desc_json}",
+                f"agent: {meta['agent']}",
+                f"subagent: {'true' if meta['subagent'] else 'false'}",
+                "---",
+                "",
+            ]
+        else:
+            fm = [
+                "---",
+                f"description: {desc_json}",
+                "---",
+                "",
+            ]
+        body_norm = rendered_body if rendered_body.endswith("\n") else (rendered_body + "\n")
+        out[fname] = "\n".join(fm) + body_norm + "\n" + MANAGED_COMMAND_MARKER + "\n"
+    return out
+
+
+_UNSAFE_CMD_PATH_CHARS = frozenset({"\x00", "\r", "\n", '"'})
+_SHELL_QUOTE_CHARS = frozenset(" ~:()&;$'`|<>!*?[]{}")
+
+
+def _validate_cmd_path(value: str, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or any(ch in value for ch in _UNSAFE_CMD_PATH_CHARS):
+        raise ValueError(f"{label}包含非法控制字符或引号: {value!r}")
+    return value
+
+
 def _quoted_cmd(python_exe: str, script_path: str, extra: str) -> str:
+    _validate_cmd_path(python_exe, "Python 解释器路径")
+    _validate_cmd_path(script_path, "钩子脚本路径")
     py_norm = python_exe.replace("\\", "/")
     sc_norm = script_path.replace("\\", "/")
-    py = f'"{py_norm}"' if any(ch in py_norm for ch in (" ", "/", ":")) else py_norm
-    sc = f'"{sc_norm}"' if any(ch in sc_norm for ch in (" ", "~", ":")) else sc_norm
+    py = f'"{py_norm}"' if any(ch in py_norm for ch in (*_SHELL_QUOTE_CHARS, "/")) else py_norm
+    sc = f'"{sc_norm}"' if any(ch in sc_norm for ch in _SHELL_QUOTE_CHARS) else sc_norm
     return f"{py} -X utf8 -I -B {sc} {extra}".strip()
 
 
 def render_hooks_json(client: str, python_exe: str, client_home: Path | None = None) -> dict[str, Any]:
-    """生成仅含会话连续性与历史归档事件的钩子配置（彻底移除 PreToolUse；DSH 显式返回空对象）。"""
-    if client == "dsh":
+    """生成仅含会话连续性与历史归档事件的钩子配置（彻底移除 PreToolUse；DSH 与 OpenCode 显式返回空对象）。"""
+    if client in ("dsh", "opencode"):
         return {}
+    _validate_cmd_path(python_exe, "Python 解释器路径")
+    if client_home is not None:
+        _validate_cmd_path(str(client_home), "客户端目录路径")
     if client == "antigravity":
         agy_hook = f"{client_home.as_posix()}/hooks/uguard_hook.py" if client_home else "./hooks/uguard_hook.py"
         return {
@@ -339,6 +563,7 @@ def render_hooks_json(client: str, python_exe: str, client_home: Path | None = N
         }
 
     base = str((client_home or Path(f"~/.{client}")).as_posix())
+    _validate_cmd_path(base, "客户端目录路径")
     hook_script = f"{base}/hooks/uguard_hook.py"
     state_dir = f"{base}/hooks/state"
     log_dir = f"{base}/hooks/logs"
@@ -360,7 +585,14 @@ def render_hooks_json(client: str, python_exe: str, client_home: Path | None = N
 _HOOK_SCRIPTS = {
     "uguard_hook.py", "status_guard.py", "reply_repeat_guard.py", "handoff_gate.py",
     "session_context_loader.py", "user_words.py",
+    "background_status.py", "read_delegation_guard.py", "receipts_stop.py",
 }
+
+_CROSS_MACHINE_HOOKS_DIR_RE = re.compile(
+    r"^(?:[a-z]:/users/[^/]+|/home/[^/]+|/users/[^/]+|/root|~)"
+    r"/(?:\.claude|\.codex|\.gemini/config/plugins/user-guard)/hooks$",
+    re.I,
+)
 
 
 def _read_settings(raw: str | None) -> dict[str, Any]:
@@ -403,11 +635,15 @@ def _managed_command(command: Any, hooks_dir: Path | None) -> bool:
             return False
         if token.startswith("-"):
             continue
-        script = Path(token).expanduser()
-        if script.name.lower() not in _HOOK_SCRIPTS:
+        raw_script = Path(token)
+        if raw_script.name.lower() not in _HOOK_SCRIPTS:
             return False
-        if script.parent in (Path("."), Path("hooks")):
+        raw_parent = str(raw_script.parent).replace("\\", "/").rstrip("/")
+        if raw_script.parent in (Path("."), Path("hooks")):
             return True
+        if _CROSS_MACHINE_HOOKS_DIR_RE.fullmatch(raw_parent):
+            return True
+        script = raw_script.expanduser()
         if hooks_dir is not None:
             norm_parent = str(script.parent).replace("\\", "/").rstrip("/").casefold()
             norm_hooks = str(hooks_dir.expanduser()).replace("\\", "/").rstrip("/").casefold()
@@ -465,24 +701,301 @@ def merge_settings_hooks(
     return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
 
 
+def _merge_defaults_dict(target: dict[str, Any], defaults: dict[str, Any], *, path_prefix: str = "") -> dict[str, Any]:
+    out = copy.deepcopy(target)
+    for key, def_val in defaults.items():
+        cur_path = f"{path_prefix}.{key}" if path_prefix else key
+        if isinstance(def_val, dict):
+            if key not in out:
+                out[key] = copy.deepcopy(def_val)
+            elif isinstance(out[key], dict):
+                out[key] = _merge_defaults_dict(out[key], def_val, path_prefix=cur_path)
+            else:
+                raise ValueError(f"opencode.json 字段 {cur_path} 必须为 JSON 对象")
+        else:
+            if key not in out:
+                out[key] = copy.deepcopy(def_val)
+    return out
+
+
+def _strip_defaults_dict(target: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(target)
+    for key, def_val in defaults.items():
+        if key not in out:
+            continue
+        cur_val = out[key]
+        if isinstance(def_val, dict):
+            if isinstance(cur_val, dict):
+                cleaned_sub = _strip_defaults_dict(cur_val, def_val)
+                if cleaned_sub:
+                    out[key] = cleaned_sub
+                else:
+                    out.pop(key)
+        else:
+            if type(cur_val) is type(def_val) and cur_val == def_val:
+                out.pop(key)
+    return out
+
+
+def merge_opencode_config(existing_text: str | None, *, strip: bool = False) -> str:
+    """非破坏性合并或精确剥离 OpenCode opencode.json 受管基线（保留用户 MCP、自定义供应商与显式覆盖值，零密钥写入）。"""
+    data = _read_settings(existing_text)
+    if "plugins" in data and (
+        not isinstance(data["plugins"], list) or not all(isinstance(x, str) for x in data["plugins"])
+    ):
+        raise ValueError("opencode.json 的 plugins 必须为字符串列表")
+    if "compaction" in data and not isinstance(data["compaction"], dict):
+        raise ValueError("opencode.json 的 compaction 必须为 JSON 对象")
+    if "providers" in data and not isinstance(data["providers"], dict):
+        raise ValueError("opencode.json 的 providers 必须为 JSON 对象")
+
+    if strip:
+        if existing_text is None:
+            return "{}\n"
+        result = _strip_defaults_dict(data, _OPENCODE_MANAGED_DEFAULTS)
+        if "plugins" in result and isinstance(result["plugins"], list):
+            if _OPENCODE_MANAGED_PLUGIN in result["plugins"]:
+                kept_plugins = [p for p in result["plugins"] if p != _OPENCODE_MANAGED_PLUGIN]
+                if kept_plugins:
+                    result["plugins"] = kept_plugins
+                else:
+                    result.pop("plugins")
+        if data == result:
+            return existing_text
+        return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+
+    result = _merge_defaults_dict(data, _OPENCODE_MANAGED_DEFAULTS)
+    plugins = list(result.get("plugins") or [])
+    if _OPENCODE_MANAGED_PLUGIN not in plugins:
+        plugins.append(_OPENCODE_MANAGED_PLUGIN)
+    result["plugins"] = plugins
+    if existing_text is not None and data == result:
+        return existing_text
+    return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+
+
+def _collect_all_leaf_paths(defaults: dict[str, Any], prefix: tuple[str, ...] = ()) -> list[list[str]]:
+    out: list[list[str]] = []
+    for key, val in defaults.items():
+        cur = (*prefix, key)
+        if isinstance(val, dict):
+            out.extend(_collect_all_leaf_paths(val, cur))
+        else:
+            out.append(list(cur))
+    return out
+
+
+def _collect_added_leaf_paths(
+    existing: dict[str, Any],
+    defaults: dict[str, Any],
+    prefix: tuple[str, ...] = (),
+) -> list[list[str]]:
+    out: list[list[str]] = []
+    for key, def_val in defaults.items():
+        cur = (*prefix, key)
+        if isinstance(def_val, dict):
+            if key not in existing:
+                out.extend(_collect_all_leaf_paths(def_val, cur))
+            elif isinstance(existing[key], dict):
+                out.extend(_collect_added_leaf_paths(existing[key], def_val, cur))
+        elif key not in existing:
+            out.append(list(cur))
+    return sorted(out)
+
+
+def _lookup_default_leaf(path_segs: list[str]) -> tuple[bool, Any]:
+    cur: Any = _OPENCODE_MANAGED_DEFAULTS
+    for seg in path_segs:
+        if not isinstance(cur, dict) or seg not in cur:
+            return False, None
+        cur = cur[seg]
+    if isinstance(cur, dict):
+        return False, None
+    return True, cur
+
+
+def parse_opencode_ownership(raw_text: str | None) -> dict[str, Any] | None:
+    """解析并校验 .user-guard-opencode.json 归属清单。"""
+    if raw_text is None:
+        return None
+    obj = _read_settings(raw_text)
+    created_file = obj.get("created_file")
+    added_plugin = obj.get("added_plugin")
+    added_paths = obj.get("added_paths")
+    if type(created_file) is not bool or type(added_plugin) is not bool or not isinstance(added_paths, list):
+        raise ValueError("OpenCode 归属清单字段类型无效")
+    norm_paths: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for entry in added_paths:
+        if not isinstance(entry, list) or not entry or not all(isinstance(s, str) and s for s in entry):
+            raise ValueError("OpenCode 归属清单 added_paths 条目格式无效")
+        key = tuple(entry)
+        if key not in seen:
+            seen.add(key)
+            norm_paths.append(list(entry))
+    norm_paths.sort()
+    return {
+        "schema": 1,
+        "created_file": created_file,
+        "added_paths": norm_paths,
+        "added_plugin": added_plugin,
+    }
+
+
+def build_opencode_ownership(
+    existing_oc_raw: str | None,
+    existing_ownership_raw: str | None = None,
+) -> tuple[str, str]:
+    """合并 opencode.json 并生成或增量并集更新独立归属清单（绝不向 opencode.json 写入未知键）。"""
+    existing_data = _read_settings(existing_oc_raw)
+    merged_oc = merge_opencode_config(existing_oc_raw, strip=False)
+    new_paths = _collect_added_leaf_paths(existing_data, _OPENCODE_MANAGED_DEFAULTS)
+    existing_plugins = existing_data.get("plugins") or []
+    new_plugin = _OPENCODE_MANAGED_PLUGIN not in existing_plugins
+
+    prev = parse_opencode_ownership(existing_ownership_raw)
+    if prev is None or existing_oc_raw is None:
+        ownership_obj = {
+            "schema": 1,
+            "created_file": existing_oc_raw is None,
+            "added_paths": new_paths,
+            "added_plugin": new_plugin,
+        }
+    else:
+        union_set = {tuple(p) for p in prev["added_paths"]} | {tuple(p) for p in new_paths}
+        ownership_obj = {
+            "schema": 1,
+            "created_file": prev["created_file"],
+            "added_paths": [list(p) for p in sorted(union_set)],
+            "added_plugin": prev["added_plugin"] or new_plugin,
+        }
+    if existing_ownership_raw is not None and _read_settings(existing_ownership_raw) == ownership_obj:
+        return merged_oc, existing_ownership_raw
+    return merged_oc, json.dumps(ownership_obj, ensure_ascii=False, indent=2) + "\n"
+
+
+def strip_opencode_config_with_ownership(
+    existing_text: str,
+    ownership_raw: str | None,
+) -> tuple[str, bool]:
+    """按独立归属清单精确剥离本安装器写入的默认字段与插件；无清单时兼容回退 strip=True。"""
+    if ownership_raw is None:
+        stripped = merge_opencode_config(existing_text, strip=True)
+        should_delete = stripped != existing_text and not json.loads(stripped)
+        return stripped, should_delete
+
+    own = parse_opencode_ownership(ownership_raw)
+    assert own is not None
+    data = _read_settings(existing_text)
+    if "plugins" in data and (
+        not isinstance(data["plugins"], list) or not all(isinstance(x, str) for x in data["plugins"])
+    ):
+        raise ValueError("opencode.json 的 plugins 必须为字符串列表")
+    if "compaction" in data and not isinstance(data["compaction"], dict):
+        raise ValueError("opencode.json 的 compaction 必须为 JSON 对象")
+    if "providers" in data and not isinstance(data["providers"], dict):
+        raise ValueError("opencode.json 的 providers 必须为 JSON 对象")
+
+    result = copy.deepcopy(data)
+    for path_segs in own["added_paths"]:
+        ok_def, def_val = _lookup_default_leaf(path_segs)
+        if not ok_def:
+            continue
+        trail: list[tuple[dict[str, Any], str]] = []
+        cur: Any = result
+        found = True
+        for seg in path_segs[:-1]:
+            if not isinstance(cur, dict) or seg not in cur or not isinstance(cur[seg], dict):
+                found = False
+                break
+            trail.append((cur, seg))
+            cur = cur[seg]
+        leaf_key = path_segs[-1]
+        if not found or not isinstance(cur, dict) or leaf_key not in cur:
+            continue
+        cur_val = cur[leaf_key]
+        if type(cur_val) is type(def_val) and cur_val == def_val:
+            cur.pop(leaf_key)
+            for parent_dict, parent_key in reversed(trail):
+                if isinstance(parent_dict.get(parent_key), dict) and not parent_dict[parent_key]:
+                    parent_dict.pop(parent_key)
+                else:
+                    break
+
+    if own["added_plugin"] and "plugins" in result and isinstance(result["plugins"], list):
+        if _OPENCODE_MANAGED_PLUGIN in result["plugins"]:
+            kept_plugins = [p for p in result["plugins"] if p != _OPENCODE_MANAGED_PLUGIN]
+            if kept_plugins:
+                result["plugins"] = kept_plugins
+            else:
+                result.pop("plugins")
+
+    should_delete = bool(own["created_file"] and not result)
+    if data == result:
+        return existing_text, should_delete
+    return json.dumps(result, ensure_ascii=False, indent=2) + "\n", should_delete
+
+
 def _add_codex_hooks(text: str, parsed: dict[str, Any], nl: str) -> str:
-    """以 TOML 解析结果检查表头、带引号的键和点号键，保留原文注释。"""
+    """以 TOML 解析结果检查表头、带引号的键和点号键，支持遗留 codex_hooks -> hooks 无损迁移并保留原文注释。"""
     features = parsed.get("features", {})
     if not isinstance(features, dict):
         raise ValueError("Codex features 必须为 TOML 表")
-    if "codex_hooks" in features:
+    if "hooks" in features:
         return text
-    expected = {**parsed, "features": {**features, "codex_hooks": True}}
+    section_re = re.compile(
+        r"""(?m)^[ \t]*\[[ \t]*(?:features|'features'|"features")[ \t]*\][ \t]*(?:#[^\r\n]*)?(?=\r?$)"""
+    )
+    if "codex_hooks" in features:
+        if features["codex_hooks"] is not True:
+            return text
+        migrated_features = {k: v for k, v in features.items() if k != "codex_hooks"}
+        migrated_features["hooks"] = True
+        expected_migrated = {**parsed, "features": migrated_features}
+        migrate_candidates: list[str] = []
+        key_true_re = re.compile(
+            r"""(?m)^([ \t]*)(?:codex_hooks|'codex_hooks'|"codex_hooks")([ \t]*=[ \t]*true\b)"""
+        )
+        for match in section_re.finditer(text):
+            pos = match.end()
+            migrate_candidates.append(text[:pos] + key_true_re.sub(r"\1hooks\2", text[pos:], count=1))
+        dotted_re = re.compile(
+            r"""(?m)^([ \t]*(?:features|'features'|"features")[ \t]*\.[ \t]*)(?:codex_hooks|'codex_hooks'|"codex_hooks")([ \t]*=[ \t]*true\b)"""
+        )
+        for match in dotted_re.finditer(text):
+            migrate_candidates.append(
+                text[:match.start()] + match.group(1) + "hooks" + match.group(2) + text[match.end():]
+            )
+        inline_re = re.compile(
+            r"""(?m)^([ \t]*(?:features|'features'|"features")[ \t]*=[ \t]*\{[^\r\n]*?)(?:codex_hooks|'codex_hooks'|"codex_hooks")([ \t]*=[ \t]*true\b)"""
+        )
+        for match in inline_re.finditer(text):
+            migrate_candidates.append(
+                text[:match.start()] + match.group(1) + "hooks" + match.group(2) + text[match.end():]
+            )
+        migrate_candidates.append(key_true_re.sub(r"\1hooks\2", text, count=1))
+        for candidate in migrate_candidates:
+            if candidate == text:
+                continue
+            try:
+                if tomllib.loads(candidate) == expected_migrated:
+                    return candidate
+            except tomllib.TOMLDecodeError:
+                continue
+        return text
+
+    expected = {**parsed, "features": {**features, "hooks": True}}
     candidates = []
-    for match in re.finditer(r"""(?m)^[ \t]*\[[ \t]*(?:features|'features'|"features")[ \t]*\][ \t]*(?:#[^\r\n]*)?(?=\r?$)""", text):
+    for match in section_re.finditer(text):
         pos = match.end()
-        candidates.append(text[:pos] + nl + "codex_hooks = true" + text[pos:])
+        candidates.append(text[:pos] + nl + "hooks = true" + text[pos:])
     if "features" not in parsed:
-        candidates.append(text + (nl if text else "") + "[features]" + nl + "codex_hooks = true" + nl)
+        sep = "" if not text else (nl if text.endswith(("\n", "\r")) else nl + nl)
+        candidates.append(text + sep + "[features]" + nl + "hooks = true" + nl)
     else:
-        candidates.append("features.codex_hooks = true" + nl + text)
+        candidates.append("features.hooks = true" + nl + text)
         for match in re.finditer(r"""(?m)^[ \t]*(?:features|'features'|"features")[ \t]*=[ \t]*\{""", text):
-            candidates.append(text[:match.end()] + "codex_hooks = true" +
+            candidates.append(text[:match.end()] + "hooks = true" +
                               (", " if features else "") + text[match.end():])
     for candidate in candidates:
         try:
@@ -490,7 +1003,16 @@ def _add_codex_hooks(text: str, parsed: dict[str, Any], nl: str) -> str:
                 return candidate
         except tomllib.TOMLDecodeError:
             continue
-    raise ValueError("无法在保留现有 Codex 配置的前提下补齐 features.codex_hooks")
+    raise ValueError("无法在保留现有 Codex 配置的前提下补齐 features.hooks")
+
+
+def _has_zotero_server(servers: dict[str, Any]) -> bool:
+    for key, val in servers.items():
+        if str(key).strip().casefold() in ("zotero", "zotero-mcp", "zotero_mcp"):
+            return True
+        if isinstance(val, dict) and "zotero-mcp" in str(val.get("command") or "").casefold():
+            return True
+    return False
 
 
 def _codex_inline_zotero_table(zotero_exe: str) -> str:
@@ -507,12 +1029,13 @@ def merge_codex_config_toml(existing_raw: str | None, *, zotero_exe: str | None 
     servers = parsed.get("mcp_servers", {})
     if zotero_exe and "mcp_servers" in parsed and not isinstance(servers, dict):
         raise ValueError("Codex 的 mcp_servers 必须为 TOML 表")
-    if zotero_exe and isinstance(servers, dict) and "zotero" not in servers:
+    if zotero_exe and isinstance(servers, dict) and not _has_zotero_server(servers):
         expected = tomllib.loads(text)
         expected["mcp_servers"] = {**servers, "zotero": {"command": zotero_exe, "env": dict(ZOTERO_ENV)}}
         env_lines = nl.join(f"{k} = {_toml_str(v)}" for k, v in ZOTERO_ENV.items())
+        sep = "" if not text else (nl if text.endswith(("\n", "\r")) else nl + nl)
         candidates = [
-            text + nl + "[mcp_servers.zotero]" + nl + f"command = {_toml_str(zotero_exe)}" + nl
+            text + sep + "[mcp_servers.zotero]" + nl + f"command = {_toml_str(zotero_exe)}" + nl
             + nl + "[mcp_servers.zotero.env]" + nl + env_lines + nl,
         ]
         inline = _codex_inline_zotero_table(zotero_exe)
@@ -537,7 +1060,7 @@ def merge_agy_zotero_mcp(existing_raw: str | None, zotero_exe: str | None) -> st
     servers = data.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError("mcpServers 必须为对象")
-    if "zotero" in servers:
+    if _has_zotero_server(servers):
         return None
     servers["zotero"] = {"command": zotero_exe, "args": [], "env": dict(ZOTERO_ENV)}
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"

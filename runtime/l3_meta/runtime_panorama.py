@@ -11,7 +11,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-from runtime.l0_core import core
 from runtime.l2_interop import peer_agent
 from runtime.l3_meta import charter_check, deploy, render
 
@@ -401,13 +400,14 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
             "modules": mod_list,
         })
 
-    # 四客户端内存部署矩阵（使用固定 POSIX 虚拟路径，确保 Windows 与 WSL 输出字节 100% 一致）
+    # 五客户端内存部署矩阵（使用固定 POSIX 虚拟路径，确保 Windows 与 WSL 输出字节 100% 一致）
     sim_base = Path("/home/demo/sim")
     sim_targets = deploy.ClientTargets(
         antigravity=sim_base / "agy" / "plugins" / "user-guard",
         codex=sim_base / "codex",
         claude=sim_base / "claude",
         dsh=sim_base / "dsh",
+        opencode=sim_base / "opencode",
     )
     plan_full = deploy.build_install_plan(
         repo,
@@ -433,12 +433,14 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
         "codex": "AGENTS.md",
         "claude": "CLAUDE.md",
         "dsh": "AGENTS.md",
+        "opencode": "AGENTS.md",
     }
     default_dir_map = {
         "antigravity": "~/.gemini/config/plugins/user-guard",
         "codex": "~/.codex",
         "claude": "~/.claude",
         "dsh": "~/.dsh",
+        "opencode": "~/.config/opencode",
     }
     clients_out: list[dict[str, Any]] = []
     for client in deploy.ALL_CLIENTS:
@@ -461,6 +463,7 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
         else:
             hook_events = []
         agent_files = [r for r in full_rels if r.startswith("agents/")]
+        command_files = [r for r in full_rels if r.startswith("commands/")]
         full_skills = sorted({r.split("/")[1] for r in full_rels if r.startswith("skills/") and len(r.split("/")) > 1})
         rt_skills = sorted({r.split("/")[1] for r in rt_rels if r.startswith("skills/") and len(r.split("/")) > 1})
         clients_out.append({
@@ -469,6 +472,7 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
             "rules_file": rules_file_map[client],
             "hook_events": hook_events,
             "agent_cards": agent_files,
+            "command_templates": command_files,
             "full_skills": full_skills,
             "runtime_only_skills": rt_skills,
             "full_file_count": len(full_rels),
@@ -477,7 +481,7 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
             "runtime_only_files": rt_rels,
         })
 
-    # 动态代理规格与跨端预设、四端模型基线
+    # 动态代理规格与跨端预设、五端模型基线
     agents_raw = json.loads((repo / "template" / "_shared" / "agents_spec.json").read_text(encoding="utf-8-sig"))
     agents_out: list[dict[str, Any]] = []
     for aname, spec in (agents_raw.get("agents") or {}).items():
@@ -489,6 +493,7 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
             "invariants": list(spec.get("core_invariants") or []),
             "codex_sandbox": str((spec.get("codex") or {}).get("sandbox_mode") or ""),
             "claude_permission": str((spec.get("claude") or {}).get("permissionMode") or ""),
+            "opencode_mode": str((spec.get("opencode") or {}).get("mode") or ""),
             "antigravity_tools": list((spec.get("antigravity") or {}).get("tools") or []),
         })
 
@@ -498,7 +503,8 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
             "headless": bool(is_headless),
             "readonly": bool(is_readonly),
             "skills": bool(with_skills),
-            "dsh_supported": pname != "clean",
+            "dsh_supported": True,
+            "dsh_note": "DSH 经临时 --patch 禁用技能插件，OpenCode 经 readonly-clean 净室隔离（仅前台交互拒绝无技能）" if not with_skills else "五端均支持",
         }
         for pname, (is_headless, is_readonly, with_skills) in peer_agent.PRESETS.items()
     ]
@@ -550,6 +556,7 @@ def build_runtime_panorama_payload(repo: Path) -> dict[str, Any]:
         "client_count": len(clients_out),
         "active_skills": list(deploy.ACTIVE_SKILLS),
         "runtime_only_skills": list(deploy.RUNTIME_SKILLS),
+        "managed_commands": list(render.MANAGED_COMMAND_FILES),
         "agent_card_role_count": len(agents_out),
         "preset_count": len(presets_out),
         "cli_entry_count": len(cli_specs),
@@ -789,6 +796,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
   .tab-btn.active {{ background: var(--primary); border-color: var(--primary); color: #ffffff; }}
   .panel {{ display: none; }}
   .panel.active {{ display: block; }}
+  .grid-5 {{ display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }}
   .grid-4 {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }}
   .grid-3 {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }}
   .grid-2 {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }}
@@ -846,6 +854,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
   .empty {{ padding: 18px; text-align: center; color: var(--muted); }}
   @media (max-width: 1080px) {{
     .kpi-grid {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+    .grid-5 {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
     .grid-4 {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
     .grid-3 {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
     .split-2 {{ grid-template-columns: 1fr; }}
@@ -853,7 +862,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
   }}
   @media (max-width: 680px) {{
     .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
-    .grid-4, .grid-3, .grid-2 {{ grid-template-columns: 1fr; }}
+    .grid-5, .grid-4, .grid-3, .grid-2 {{ grid-template-columns: 1fr; }}
   }}
 </style>
 </head>
@@ -870,7 +879,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
         </div>
         <h1>运行架构与客户端配置</h1>
         <p class="muted">
-          查阅模块职责、各客户端的分发文件和命令行选项。本页根据仓库源码和模拟安装计划生成，实际安装结果请用 <code>--audit-upgrade</code> 核对。
+          查阅模块职责、五客户端的分发文件和命令行选项。本页根据仓库源码和模拟安装计划生成，实际安装结果请用 <code>--audit-upgrade</code> 核对。
         </p>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
@@ -915,7 +924,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
 
   <nav class="tabs" role="tablist" id="tabBar">
     <button type="button" class="tab-btn active" data-tab="layers">一、双域分层与 AST 依赖（{s["module_count"]}）</button>
-    <button type="button" class="tab-btn" data-tab="clients">二、四端分发与连续性钩子（{s["client_count"]}）</button>
+    <button type="button" class="tab-btn" data-tab="clients">二、五端分发与连续性钩子（{s["client_count"]}）</button>
     <button type="button" class="tab-btn" data-tab="agents">三、子代理规格与模型基线（{s["agent_card_role_count"]}）</button>
     <button type="button" class="tab-btn" data-tab="clis">四、命令行入口参数速查（{s["cli_entry_count"]}）</button>
     <button type="button" class="tab-btn" data-tab="charter">五、总纲八项规范与资产清单（{s["norm_count"]}）</button>
@@ -1108,7 +1117,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
     panel.querySelectorAll("[data-file]").forEach((btn) => btn.addEventListener("click", () => {{ state.selectedFile = btn.dataset.file; renderLayers(); }}));
   }}
 
-  // 二、四端分发与连续性钩子
+  // 二、五端分发与连续性钩子
   function renderClients() {{
     const panel = document.getElementById("panel-clients");
     const sel = DATA.clients.find((c) => c.client === state.selectedClient) || DATA.clients[0];
@@ -1122,18 +1131,18 @@ def render_runtime_panorama_html(repo: Path) -> str:
         </div>
         <div class="muted mono" style="margin-top:4px;">${{esc(c.default_home)}}</div>
         <div class="muted" style="margin-top:4px;">规则：<code>${{esc(c.rules_file)}}</code></div>
-        <div class="muted" style="margin-top:4px;">钩子事件：${{c.hook_events.length ? c.hook_events.join(" · ") : "无外部钩子（原生沙箱）"}}</div>
-        <div class="muted" style="margin-top:4px;">子代理卡片：${{c.agent_cards.length}} 张 ｜ 仅运行域：${{c.runtime_only_file_count}} 文件</div>
+        <div class="muted" style="margin-top:4px;">钩子事件：${{c.hook_events.length ? c.hook_events.join(" · ") : "无外部钩子（原生权限）"}}</div>
+        <div class="muted" style="margin-top:4px;">卡片：${{c.agent_cards.length}} ｜ 命令：${{(c.command_templates || []).length}} ｜ 精简：${{c.runtime_only_file_count}}</div>
       </button>
     `).join("");
 
     panel.innerHTML = `
       <div class="card stack-sm">
         <div class="row-between">
-          <h2>四客户端内存部署计划对照（源自 deploy.build_install_plan）</h2>
+          <h2>五客户端内存部署计划对照（源自 deploy.build_install_plan）</h2>
           <span class="muted">点击任一客户端卡片展开受管文件清单</span>
         </div>
-        <div class="grid-4">${{overviewCards}}</div>
+        <div class="grid-5">${{overviewCards}}</div>
       </div>
 
       <div class="grid-2">
@@ -1141,6 +1150,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
           <h2><code>${{esc(sel.client)}}</code> · 完整安装（${{sel.full_file_count}} 项）</h2>
           <div class="muted">受管技能：${{sel.full_skills.map((k) => `<code>${{esc(k)}}</code>`).join(" ")}}</div>
           <div class="muted">钩子事件：${{sel.hook_events.length ? sel.hook_events.map((h) => `<code>${{esc(h)}}</code>`).join(" ") : "无外部生命周期钩子"}}</div>
+          <div class="muted">自定义命令：${{(sel.command_templates || []).length ? sel.command_templates.map((m) => `<code>${{esc(m)}}</code>`).join(" ") : "不分发受管命令模板"}}</div>
           <div class="file-box mono">${{sel.full_files.map((f) => esc(f)).join("<br>")}}</div>
         </div>
         <div class="card stack-sm">
@@ -1179,7 +1189,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
           <span class="pill ${{a.kind === "readonly" ? "pill-ok" : "pill-warn"}}">${{a.kind === "readonly" ? "本端只读" : "显式跨端"}}</span>
         </div>
         <p class="muted">${{esc(a.summary)}}</p>
-        <div class="muted">Codex 沙箱：<code>${{esc(a.codex_sandbox)}}</code> ｜ Claude 权限：<code>${{esc(a.claude_permission)}}</code></div>
+        <div class="muted">Codex 沙箱：<code>${{esc(a.codex_sandbox)}}</code> ｜ Claude 权限：<code>${{esc(a.claude_permission)}}</code> ｜ OpenCode 模式：<code>${{esc(a.opencode_mode)}}</code></div>
         <div class="muted">Antigravity 工具：${{a.antigravity_tools.map((t) => `<code>${{esc(t)}}</code>`).join(" ")}}</div>
       </div>
     `).join("");
@@ -1190,7 +1200,7 @@ def render_runtime_panorama_html(repo: Path) -> str:
         <td>${{p.headless ? "后台无头" : "前台交互"}}</td>
         <td>${{p.readonly ? "只读" : "可写"}}</td>
         <td>${{p.skills ? "保留技能" : "禁用技能"}}</td>
-        <td>${{p.dsh_supported ? `<span class="pill pill-ok">支持</span>` : `<span class="pill pill-danger">DSH 显式拒绝</span>`}}</td>
+        <td>${{p.dsh_supported ? `<span class="pill pill-ok">${{esc(p.dsh_note || "支持")}}</span>` : `<span class="pill pill-danger">${{esc(p.dsh_note || "不支持")}}</span>`}}</td>
       </tr>
     `).join("");
 
@@ -1213,12 +1223,12 @@ def render_runtime_panorama_html(repo: Path) -> str:
         <div class="card stack-sm">
           <h2>跨端执行预设（peer_agent.PRESETS）</h2>
           <table class="kv-table">
-            <thead><tr><th>预设</th><th>运行方式</th><th>读写边界</th><th>技能加载</th><th>DSH 兼容</th></tr></thead>
+            <thead><tr><th>预设</th><th>运行方式</th><th>读写边界</th><th>技能加载</th><th>五端兼容</th></tr></thead>
             <tbody>${{presetRows}}</tbody>
           </table>
         </div>
         <div class="card stack-sm">
-          <h2>四端对称策略与审批边界（fleet_profile.json）</h2>
+          <h2>五端对称策略与审批边界（fleet_profile.json）</h2>
           <p class="muted">${{esc(DATA.fleet.policy)}}</p>
           <ul style="margin:6px 0 0 18px;padding:0;" class="muted">
             ${{DATA.fleet.approval_checkpoints.map((cp) => `<li>${{esc(cp)}}</li>`).join("")}}
@@ -1359,17 +1369,53 @@ def render_runtime_panorama_html(repo: Path) -> str:
     return page.replace("\r\n", "\n")
 
 
+def _estimate_svg_text_px(text: str, font_size: float) -> float:
+    clean = re.sub(r"\s+", " ", text).strip()
+    return sum(1.05 * font_size if ord(ch) > 127 else 0.62 * font_size for ch in clean) + 20.0
+
+
 def _assert_svg_text_fits(text: str, max_width_px: float, font_size: float) -> str:
     """校验单行 SVG 文本估算宽度不超过框宽并返回零前导空格的 XML 转义串。"""
     clean = re.sub(r"\s+", " ", text).strip()
-    est = sum(1.05 * font_size if ord(ch) > 127 else 0.62 * font_size for ch in clean) + 20.0
+    est = _estimate_svg_text_px(clean, font_size)
     if est > max_width_px:
         raise ValueError(f"SVG 文本框宽度不足: {clean!r} ({est:.1f}px > {max_width_px:.1f}px)")
     return html.escape(clean, quote=True)
 
 
+def _pack_svg_module_lines(
+    stems: list[str],
+    priority: tuple[str, ...],
+    *,
+    max_width_px: float = 273.0,
+    font_size: float = 11.5,
+) -> tuple[str, str]:
+    """按优先级将平铺模块词干自适应排入两行 SVG 文本，超出框宽时以 (+N) 精确折叠。"""
+    ordered = [s for s in priority if s in stems] + [s for s in stems if s not in priority]
+    if not ordered:
+        return "-", "-"
+    line1_items: list[str] = []
+    idx = 0
+    while idx < len(ordered) and len(line1_items) < 2:
+        cand = " · ".join([*line1_items, ordered[idx]])
+        if line1_items and _estimate_svg_text_px(cand, font_size) > max_width_px:
+            break
+        line1_items.append(ordered[idx])
+        idx += 1
+    rest = ordered[idx:]
+    if not rest:
+        return " · ".join(line1_items), f"共 {len(ordered)} 个平铺模块"
+    for take in range(min(len(rest), 3), 0, -1):
+        rem = len(rest) - take
+        suffix = f" (+{rem})" if rem > 0 else ""
+        cand2 = " · ".join(rest[:take]) + suffix
+        if _estimate_svg_text_px(cand2, font_size) <= max_width_px:
+            return " · ".join(line1_items), cand2
+    return " · ".join(line1_items), f"+{len(rest)} 个平铺子模块"
+
+
 def render_runtime_panorama_svg(repo: Path) -> str:
-    """复用同一份 AST 与部署计划载荷，自动渲染零长文、浅深色自适应的极简全仓架构拓扑 SVG。"""
+    """复用同一份 AST 与部署计划载荷，自动渲染零长文、浅深色自适应的极简全仓五端架构拓扑 SVG。"""
     payload = build_runtime_panorama_payload(repo)
     s = payload["summary"]
     by_layer = {ly["layer"]: ly for ly in payload["layers"]}
@@ -1379,7 +1425,7 @@ def render_runtime_panorama_svg(repo: Path) -> str:
     def _t(text: str, max_w: float, fs: float) -> str:
         return _assert_svg_text_fits(text, max_w, fs)
 
-    title_txt = _t(f"单仓双域架构与四端分发拓扑（Python {s['python_baseline']} 标准库 · V{s['version']}）", 700, 18)
+    title_txt = _t(f"单仓双域架构与五端分发拓扑（Python {s['python_baseline']} 标准库 · V{s['version']}）", 700, 18)
     kpi_txt = _t(
         f"{s['module_count']} Python 模块 · {len(s['active_skills'])} 受管技能 · {s['norm_count']} 项总控规范",
         412,
@@ -1391,6 +1437,7 @@ def render_runtime_panorama_svg(repo: Path) -> str:
     l3_lines = [
         _t("核心模块: " + " · ".join(l3_stems[:l3_mid]), 536, 12),
         _t("总控全貌: " + " · ".join(l3_stems[l3_mid:]), 536, 12),
+        _t(f"渲染矩阵: {s['client_count']} 端 × 2 平台 × 2 模式 = {s['client_count'] * 4} 组合", 536, 12),
         _t(f"总控核验: {s['norm_count']} 项基本规范 ｜ {s['cli_entry_count']} 大命令行入口", 536, 12),
     ]
 
@@ -1403,6 +1450,13 @@ def render_runtime_panorama_svg(repo: Path) -> str:
             desc = f"{cname}: 0钩子 · 原生沙箱 · {ci['full_file_count']}项"
         client_pills.append((cname, _t(desc, 274, 11.5)))
 
+    oc_info = by_client["opencode"]
+    oc_pill_txt = _t(
+        f"opencode: 0钩子 · 声明式权限 opencode.json · {len(oc_info['agent_cards'])}卡片 · {len(oc_info['command_templates'])}命令 · {oc_info['full_file_count']}项",
+        560,
+        11.5,
+    )
+
     l1_cnt = by_layer["l1_continuity"]["module_count"]
     hist_cnt = by_layer["history"]["module_count"]
     l2_cnt = by_layer["l2_interop"]["module_count"]
@@ -1413,31 +1467,59 @@ def render_runtime_panorama_svg(repo: Path) -> str:
     ax_sub_cnt = len(by_cli["cae_axioms.py"]["subcommands"])
     l0_fns = [fn["name"] for m in by_layer["l0_core"]["modules"] for fn in m["public_functions"]]
 
+    l1_stems = [m["stem"] for m in by_layer["l1_continuity"]["modules"]]
+    l1_line1, l1_line2 = _pack_svg_module_lines(
+        l1_stems,
+        ("uguard_hook", "transcript", "recovery", "handoff"),
+        max_width_px=273,
+        font_size=11.5,
+    )
     col1_lines = [
         _t(f"模块数: {l1_cnt} ｜ 域: 运行域", 273, 11.5),
-        _t("uguard_hook · transcript", 273, 11.5),
-        _t("recovery · handoff", 273, 11.5),
+        _t(l1_line1, 273, 11.5),
+        _t(l1_line2, 273, 11.5),
         _t("原话记录 · 压缩静默恢复", 273, 11.5),
         _t("无工具拦截 · 单次续接", 273, 11.5),
     ]
+    hist_stems = [m["stem"] for m in by_layer["history"]["modules"]]
+    hist_line1, hist_line2 = _pack_svg_module_lines(
+        hist_stems,
+        ("cae_history", "history_core", "transcript_events", "history_store", "history_schedule"),
+        max_width_px=273,
+        font_size=11.5,
+    )
     col2_lines = [
         _t(f"模块数: {hist_cnt} ｜ 技能: cae-history", 273, 11.5),
-        _t("cae_history · history_core", 273, 11.5),
-        _t("history_store · history_schedule", 273, 11.5),
+        _t(hist_line1, 273, 11.5),
+        _t(hist_line2, 273, 11.5),
         _t(f"子命令: {hist_sub_cnt} 项（含只读 since）", 273, 11.5),
-        _t("内置 zstd · 本机 SQLite FTS5", 273, 11.5),
+        _t("五端会话归档 · 本机 SQLite FTS5", 273, 11.5),
     ]
+    l2_stems = [m["stem"] for m in by_layer["l2_interop"]["modules"]]
+    l2_line1, l2_line2 = _pack_svg_module_lines(
+        l2_stems,
+        ("peer_agent", "catalog", "select_card"),
+        max_width_px=273,
+        font_size=11.5,
+    )
     col3_lines = [
         _t(f"模块数: {l2_cnt} ｜ 技能: cae-interop", 273, 11.5),
-        _t("peer_agent · catalog", 273, 11.5),
-        _t("select_card", 273, 11.5),
+        _t(l2_line1, 273, 11.5),
+        _t(l2_line2, 273, 11.5),
         _t(f"预设: {s['preset_count']} 档 ｜ --card <200B", 273, 11.5),
-        _t("纯只读 CC Switch · 进程树回收", 273, 11.5),
+        _t("五端只读探测 · 进程树回收", 273, 11.5),
     ]
+    ax_stems = [m["stem"] for m in by_layer["axioms"]["modules"]]
+    ax_line1, ax_line2 = _pack_svg_module_lines(
+        ax_stems,
+        ("cae_axioms", "lexicon_engine", "sequent_engine", "panorama"),
+        max_width_px=273,
+        font_size=11.5,
+    )
     col4_lines = [
         _t(f"模块数: {ax_cnt} ｜ 技能: cae-axioms", 273, 11.5),
-        _t("cae_axioms · lexicon_engine", 273, 11.5),
-        _t("sequent_engine · panorama", 273, 11.5),
+        _t(ax_line1, 273, 11.5),
+        _t(ax_line2, 273, 11.5),
         _t(f"子命令: {ax_sub_cnt} 项 ｜ Lean {s['lean_version']}", 273, 11.5),
         _t("仅依赖 L0 和标准库", 273, 11.5),
     ]
@@ -1456,7 +1538,7 @@ def render_runtime_panorama_svg(repo: Path) -> str:
             for i, txt in enumerate(lines_list)
         )
 
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 604" role="img" aria-label="单仓双域架构与四端分发拓扑">
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 638" role="img" aria-label="单仓双域架构与五端分发拓扑">
 <style>
   :root {{
     --bg: #f8fafc;
@@ -1508,21 +1590,21 @@ def render_runtime_panorama_svg(repo: Path) -> str:
     <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--line)"/>
   </marker>
 </defs>
-<rect width="1200" height="604" rx="12" fill="var(--bg)"/>
+<rect width="1200" height="638" rx="12" fill="var(--bg)"/>
 
 <rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
 <text x="42" y="52" class="title">{title_txt}</text>
 <rect x="744" y="30" width="416" height="32" rx="8" fill="var(--blue-bg)"/>
 <text x="952" y="51" text-anchor="middle" class="kpi">{kpi_txt}</text>
 
-<rect x="24" y="92" width="536" height="122" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
+<rect x="24" y="92" width="536" height="156" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
 <rect x="24" y="92" width="536" height="34" rx="10" fill="var(--blue-bg)"/>
 <text x="40" y="114" class="h2">{_t(f"L3 顶层装配与单向总控（install.py + {by_layer['l3_meta']['module_count']} 模块）", 536, 14)}</text>
-{_render_lines(40, 148, 24, l3_lines, cls="body12")}
+{_render_lines(40, 150, 26, l3_lines, cls="body12")}
 
-<rect x="584" y="92" width="592" height="122" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
+<rect x="584" y="92" width="592" height="156" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
 <rect x="584" y="92" width="592" height="34" rx="10" fill="var(--green-bg)"/>
-<text x="600" y="114" class="h2">{_t(f"四客户端对称分发（完整 {len(s['active_skills'])} 技能 ｜ 仅运行域 {len(s['runtime_only_skills'])} 技能）", 592, 14)}</text>
+<text x="600" y="114" class="h2">{_t(f"五客户端对称分发（完整 {len(s['active_skills'])} 技能 ｜ 仅运行域 {len(s['runtime_only_skills'])} 技能）", 592, 14)}</text>
 <rect x="600" y="138" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
 <text x="737" y="156" text-anchor="middle" class="body">{client_pills[0][1]}</text>
 <rect x="886" y="138" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
@@ -1531,45 +1613,47 @@ def render_runtime_panorama_svg(repo: Path) -> str:
 <text x="737" y="192" text-anchor="middle" class="body">{client_pills[2][1]}</text>
 <rect x="886" y="174" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
 <text x="1023" y="192" text-anchor="middle" class="body">{client_pills[3][1]}</text>
+<rect x="600" y="210" width="560" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
+<text x="880" y="228" text-anchor="middle" class="body">{oc_pill_txt}</text>
 
-<line x1="160" y1="214" x2="160" y2="258" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 300 214 L 300 236 L 453 236 L 453 258" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 440 214 L 440 230 L 746 230 L 746 258" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<path d="M 520 214 L 520 224 L 1039 224 L 1039 258" fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr)"/>
-<rect x="772" y="216" width="214" height="18" rx="5" fill="var(--bg)"/>
-<text x="879" y="229" text-anchor="middle" class="badge">{_t("文件打包与子进程核验（零导入）", 214, 11)}</text>
+<line x1="160" y1="248" x2="160" y2="292" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M 300 248 L 300 270 L 453 270 L 453 292" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M 440 248 L 440 264 L 746 264 L 746 292" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M 520 248 L 520 258 L 1039 258 L 1039 292" fill="none" stroke="var(--purple)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr)"/>
+<rect x="772" y="250" width="214" height="18" rx="5" fill="var(--bg)"/>
+<text x="879" y="263" text-anchor="middle" class="badge">{_t("文件打包与子进程核验（零导入）", 214, 11)}</text>
 
-<rect x="24" y="260" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
-<rect x="24" y="260" width="273" height="34" rx="10" fill="var(--blue-bg)"/>
-<text x="40" y="282" class="h2">{_t("L1 runtime/l1_continuity", 273, 14)}</text>
-{_render_lines(40, 316, 25, col1_lines)}
+<rect x="24" y="294" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--blue)" stroke-width="1.5"/>
+<rect x="24" y="294" width="273" height="34" rx="10" fill="var(--blue-bg)"/>
+<text x="40" y="316" class="h2">{_t("L1 runtime/l1_continuity", 273, 14)}</text>
+{_render_lines(40, 350, 25, col1_lines)}
 
-<rect x="317" y="260" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
-<rect x="317" y="260" width="273" height="34" rx="10" fill="var(--green-bg)"/>
-<text x="333" y="282" class="h2">{_t("独立 runtime/history", 273, 14)}</text>
-{_render_lines(333, 316, 25, col2_lines)}
+<rect x="317" y="294" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.5"/>
+<rect x="317" y="294" width="273" height="34" rx="10" fill="var(--green-bg)"/>
+<text x="333" y="316" class="h2">{_t("独立 runtime/history", 273, 14)}</text>
+{_render_lines(333, 350, 25, col2_lines)}
 
-<rect x="610" y="260" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--amber)" stroke-width="1.5"/>
-<rect x="610" y="260" width="273" height="34" rx="10" fill="var(--amber-bg)"/>
-<text x="626" y="282" class="h2">{_t("L2 runtime/l2_interop", 273, 14)}</text>
-{_render_lines(626, 316, 25, col3_lines)}
+<rect x="610" y="294" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--amber)" stroke-width="1.5"/>
+<rect x="610" y="294" width="273" height="34" rx="10" fill="var(--amber-bg)"/>
+<text x="626" y="316" class="h2">{_t("L2 runtime/l2_interop", 273, 14)}</text>
+{_render_lines(626, 350, 25, col3_lines)}
 
-<rect x="903" y="260" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--purple)" stroke-width="1.5" stroke-dasharray="5 3"/>
-<rect x="903" y="260" width="273" height="34" rx="10" fill="var(--purple-bg)"/>
-<text x="919" y="282" class="h2">{_t("科研 runtime/axioms", 273, 14)}</text>
-{_render_lines(919, 316, 25, col4_lines)}
+<rect x="903" y="294" width="273" height="178" rx="10" fill="var(--card)" stroke="var(--purple)" stroke-width="1.5" stroke-dasharray="5 3"/>
+<rect x="903" y="294" width="273" height="34" rx="10" fill="var(--purple-bg)"/>
+<text x="919" y="316" class="h2">{_t("科研 runtime/axioms", 273, 14)}</text>
+{_render_lines(919, 350, 25, col4_lines)}
 
-<line x1="160" y1="438" x2="160" y2="478" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<line x1="453" y1="438" x2="453" y2="478" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<line x1="746" y1="438" x2="746" y2="478" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
-<line x1="1039" y1="438" x2="1039" y2="478" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<line x1="160" y1="472" x2="160" y2="512" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<line x1="453" y1="472" x2="453" y2="512" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<line x1="746" y1="472" x2="746" y2="512" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
+<line x1="1039" y1="472" x2="1039" y2="512" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
 
-<rect x="24" y="480" width="1152" height="72" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.5"/>
-<text x="42" y="508" class="h2">{l0_title}</text>
-<text x="42" y="534" class="body12">{l0_sub}</text>
+<rect x="24" y="514" width="1152" height="72" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.5"/>
+<text x="42" y="542" class="h2">{l0_title}</text>
+<text x="42" y="568" class="body12">{l0_sub}</text>
 
-<rect x="24" y="564" width="1152" height="26" rx="6" fill="var(--sub)"/>
-<text x="600" y="581" text-anchor="middle" class="mono">{footer_txt}</text>
+<rect x="24" y="598" width="1152" height="26" rx="6" fill="var(--sub)"/>
+<text x="600" y="615" text-anchor="middle" class="mono">{footer_txt}</text>
 </svg>
 """
     return svg.replace("\r\n", "\n")

@@ -1,6 +1,6 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""独立轻量 Google Drive 私人历史归档（Python 3.14 compression.zstd / SQLite FTS5 / 定时任务升级）测试。"""
+"""独立轻量 Google Drive 私人历史归档（Python 3.14 compression.zstd、SQLite FTS5 与定时任务升级）测试。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import io
 import json
 import os
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -25,7 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from runtime.l0_core import core
-from runtime.history import cae_history, history_core, history_schedule, history_store
+from runtime.history import cae_history, history_core, history_schedule, history_store, transcript_events
 
 
 class TestHistoryModule(unittest.TestCase):
@@ -740,7 +739,7 @@ class TestHistoryModule(unittest.TestCase):
                 (
                     f"项目/{proj_id}/box/win/codex/2026-12/2026-12-15-{vol_key}.md",
                     proj_id, "box", "codex", "2026-12-15T10:00:00Z", 0, "sv3", "box-win",
-                    f"# codex 会话 {vol_key}\n\n项目 `{proj_id}`　设备 `box`　环境 `win`\n\n## 2026-12-15T10:00:00Z　用户\n\n十五日最新收口。\n",
+                    f"# codex 会话 {vol_key}\n\n项目 `{proj_id}`　设备 `box`　环境 `win`\n\n## 2026-12-15T10:00:00Z　用户\n\n十五日最新收尾。\n",
                 ),
             ]
             all_rows = [
@@ -894,7 +893,7 @@ class TestHistoryModule(unittest.TestCase):
                     self.assertNotIn("ASSISTANT_ONLY", json.dumps(res, ensure_ascii=False))
                     self.assertIn("[REDACTED]", item["user_turns"][1]["excerpt"])
 
-            # 3. B3-03：同项目/设备/客户端下篡改 doc_meta.logical_key 合并两场无关会话必须 fail-closed
+            # 3. B3-03：同项目、同设备且同客户端下篡改 doc_meta.logical_key 合并两场无关会话必须 fail-closed
             s1_events = [("user", "会话一内容", "2026-12-14T10:00:00Z", "")]
             s2_events = [("user", "会话二内容", "2026-12-14T11:00:00Z", "")]
             i1, d1 = history_core.session_doc(cfg, {"sid": "sid-m1", "cwd": str(proj_dir), "stamp": "2026-12-14T10:00:00Z"}, "codex", s1_events, "fm1")
@@ -1119,6 +1118,8 @@ class TestHistoryModule(unittest.TestCase):
             ):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(content)
+                for sib_name in history_schedule._HISTORY_SCRIPT_BUNDLE[1:]:
+                    (p.parent / sib_name).write_bytes(f"# sibling {sib_name}\n".encode("utf-8"))
 
             real_dir = base / "uv_py"
             shim_dir = base / "shim_py"
@@ -1184,7 +1185,7 @@ class TestHistoryModule(unittest.TestCase):
                     self.assertEqual(st_ok["state"], "registered")
                     self.assertFalse(st_ok["needs_upgrade"], st_ok)
 
-                    # 字节漂移的跨客户端脚本 => needs_upgrade=True
+                    # 字节内容不一致的跨客户端脚本 => needs_upgrade=True
                     xml_drift = _win_task_xml(
                         str(link_win_pyw),
                         subprocess.list2cmdline(["-B", "-X", "utf8", str(claude_drifted), "sync"]),
@@ -1203,7 +1204,7 @@ class TestHistoryModule(unittest.TestCase):
                             st_neg = history_schedule._windows("status", agy_script, False)
                         self.assertTrue(st_neg["needs_upgrade"], st_neg)
 
-                # 2. Linux systemd-user 路径：软链解释器 + 跨客户端同字节脚本 => needs_upgrade=False；漂移或单元改动 => True
+                # 2. Linux systemd-user 路径：软链解释器 + 跨客户端同字节脚本 => needs_upgrade=False；内容差异或单元改动 => True
                 with mock.patch.object(history_schedule.sys, "executable", str(real_posix_py)):
                     unit_dir = base / "xdg_config" / "systemd" / "user"
                     unit_dir.mkdir(parents=True, exist_ok=True)
@@ -1228,7 +1229,7 @@ class TestHistoryModule(unittest.TestCase):
                     self.assertEqual(sd_ok["state"], "active")
                     self.assertFalse(sd_ok["needs_upgrade"], sd_ok)
 
-                    # 字节漂移脚本 => needs_upgrade=True
+                    # 字节内容不一致的脚本 => needs_upgrade=True
                     svc_drift = (
                         history_schedule._SERVICE_UNIT_PREFIX
                         + " ".join([
@@ -1476,6 +1477,1990 @@ class TestHistoryModule(unittest.TestCase):
                 self.assertEqual(rc2, 0, res2)
                 self.assertEqual(res2.get("status"), "no_match")
                 self.assertEqual(res2.get("reason"), "cwd_unmatched")
+
+    def test_wave1b_4client_v12_compat_dedup_perf_and_flat_deploy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-hist-w1b-") as tmp:
+            base = Path(tmp).resolve()
+            dest_parent = base / "cloud_dest"
+            dest_parent.mkdir()
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_dir = base / "proj_sim"
+            proj_dir.mkdir(parents=True)
+
+            # 1. H-COMPAT-1: Codex 0.178.0 session_meta / token_usage_record 双标识不触发 mixed_session，且识别新非对话事件
+            codex_sess_dir = fake_home / ".codex" / "sessions" / "2026" / "12" / "18"
+            codex_sess_dir.mkdir(parents=True)
+            codex_rollout = codex_sess_dir / "rollout-2026-12-18T10-00-00-thr-0178.jsonl"
+            codex_rollout.write_text(
+                "\n".join([
+                    json.dumps({
+                        "timestamp": "2026-12-18T10:00:00Z",
+                        "type": "session_meta",
+                        "payload": {
+                            "id": "thr-0178",
+                            "session_id": "outer-runtime-proc-999",
+                            "cwd": str(proj_dir),
+                            "forked_from_id": "parent-thr-0001",
+                        },
+                    }),
+                    json.dumps({
+                        "timestamp": "2026-12-18T10:00:01Z",
+                        "type": "session_meta",
+                        "payload": {
+                            "id": "parent-thr-0001",
+                            "session_id": "outer-runtime-proc-000",
+                            "cwd": str(proj_dir),
+                        },
+                    }),
+                    json.dumps({
+                        "timestamp": "2026-12-18T10:00:02Z",
+                        "type": "token_usage_record",
+                        "payload": {"thread_id": "thr-0178", "session_id": "outer-runtime-proc-999"},
+                    }),
+                    json.dumps({
+                        "timestamp": "2026-12-18T10:00:03Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Codex 0.178.0 双标识兼容核验"}],
+                        },
+                    }),
+                    json.dumps({
+                        "timestamp": "2026-12-18T10:00:04Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "双标识解析正常。"}],
+                        },
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            codex_meta_only = codex_sess_dir / "rollout-2026-12-18T10-05-00-thr-meta.jsonl"
+            codex_meta_only.write_text(
+                "\n".join([
+                    json.dumps({"type": "session_meta", "payload": {"id": "thr-meta", "session_id": "rt-1", "cwd": str(proj_dir)}}),
+                    json.dumps({"type": "world_state", "payload": {}}),
+                    json.dumps({"type": "compacted", "payload": {}}),
+                    json.dumps({"type": "inter_agent_communication_metadata", "payload": {}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            # 2. H-COMPAT-2: Claude 2.1.352 api-request-* 过滤、subagents/agentId 归类与 journal.jsonl 跳过
+            claude_proj = fake_home / ".claude" / "projects" / "p_sim"
+            (claude_proj / "subagents").mkdir(parents=True)
+            (claude_proj / "subagents" / "journal.jsonl").write_text('{"unknown_journal_entry": 1}\n', encoding="utf-8")
+            claude_main = claude_proj / "cc-main.jsonl"
+            claude_main.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-18T11:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "cc-main-1",
+                        "message": {"role": "user", "content": "Claude 主会话唯一用户提问"},
+                    }),
+                    json.dumps({
+                        "type": "api-request-blob",
+                        "timestamp": "2026-12-18T11:00:01Z",
+                        "sessionId": "cc-main-1",
+                        "message": {"role": "user", "content": "绝不应重复归档的请求缓存副本"},
+                    }),
+                    json.dumps({
+                        "type": "assistant",
+                        "timestamp": "2026-12-18T11:00:02Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "cc-main-1",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "Claude 主会话答复。"}]},
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            claude_sub = claude_proj / "subagents" / "agent-sub1.jsonl"
+            claude_sub.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "api-request-blob",
+                        "timestamp": "2026-12-18T11:01:00Z",
+                        "sessionId": "cc-sub-1",
+                        "agentId": "sub1",
+                        "cwd": str(proj_dir),
+                        "message": {"role": "user", "content": "遥测伪输入"},
+                    }),
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-18T11:01:01Z",
+                        "sessionId": "cc-sub-1",
+                        "agentId": "sub1",
+                        "cwd": str(proj_dir),
+                        "message": {"role": "user", "content": "子代理委托输入"},
+                    }),
+                    json.dumps({
+                        "type": "assistant",
+                        "timestamp": "2026-12-18T11:01:02Z",
+                        "sessionId": "cc-sub-1",
+                        "agentId": "sub1",
+                        "cwd": str(proj_dir),
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "子代理完成核查。"}]},
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            # 3. H-COMPAT-3: DSH 0.3.0-rc.3 createdAt/time 毫秒时间戳、source.kind 三分法、subagent vs rewind 分支及提问卡跟踪
+            self.assertIn("ask_user_question", transcript_events.QUESTION_CARD_TOOLS)
+            tracker = transcript_events.CardTracker("session-dsh-card")
+            self.assertIsNone(
+                tracker.observe({"type": "tool/call", "data": {"callId": "c1", "name": "ask_user_question"}})
+            )
+            card_done = tracker.observe(
+                {"type": "tool/result", "data": {"message": {"role": "tool", "toolCallId": "c1", "content": "ok"}}}
+            )
+            self.assertIsNotNone(card_done)
+            self.assertEqual(card_done.status, "completed")
+
+            # 2026-12-18T12:00:00Z = 1797595200000
+            ts_base = 1797595200000
+            dsh_rewind_dir = fake_home / ".dsh" / "sessions" / "session-dsh-rewind"
+            dsh_sub_dir = fake_home / ".dsh" / "sessions" / "session-dsh-sub"
+            dsh_meta_dir = fake_home / ".dsh" / "sessions" / "session-dsh-meta"
+            for d in (dsh_rewind_dir, dsh_sub_dir, dsh_meta_dir):
+                d.mkdir(parents=True)
+
+            (dsh_rewind_dir / "session.v4.jsonl.zstd").write_bytes(
+                zstd.compress(
+                    (
+                        "\n".join([
+                            json.dumps({
+                                "type": "session",
+                                "version": 4,
+                                "id": "session-dsh-rewind",
+                                "createdAt": ts_base,
+                                "cwd": str(proj_dir),
+                                "parentSession": "session-dsh-orig",
+                                "origin": "rewind",
+                            }),
+                            json.dumps({
+                                "type": "user/message",
+                                "seq": 1,
+                                "time": ts_base + 1000,
+                                "data": {
+                                    "source": {"kind": "agent-instructions"},
+                                    "message": {"role": "user", "content": "宿主注入系统规则不应成为用户发言"},
+                                },
+                            }),
+                            json.dumps({
+                                "type": "user/message",
+                                "seq": 2,
+                                "time": ts_base + 2000,
+                                "data": {
+                                    "source": {"kind": "skill-invocation"},
+                                    "message": {"role": "user", "content": "宿主注入技能调用不应成为用户发言"},
+                                },
+                            }),
+                            json.dumps({
+                                "type": "user/message",
+                                "seq": 3,
+                                "time": ts_base + 3000,
+                                "data": {
+                                    "source": {"kind": "user"},
+                                    "message": {"role": "user", "content": "DSH 真人回退分支提问"},
+                                },
+                            }),
+                            json.dumps({
+                                "type": "user/message",
+                                "seq": 4,
+                                "time": ts_base + 4000,
+                                "data": {
+                                    "source": {"kind": "subagent-settled"},
+                                    "message": {"role": "user", "content": "DSH 子代理完成通知回执"},
+                                },
+                            }),
+                            json.dumps({
+                                "type": "user/message",
+                                "seq": 5,
+                                "time": ts_base + 5000,
+                                "data": {
+                                    "source": {"kind": "user-question-reply"},
+                                    "message": {"role": "user", "content": "DSH 提问卡真人作答"},
+                                },
+                            }),
+                            json.dumps({
+                                "type": "tool/call",
+                                "seq": 6,
+                                "time": ts_base + 6000,
+                                "data": {"callId": "tc1", "name": "ask_user_question"},
+                            }),
+                            json.dumps({
+                                "type": "assistant/message",
+                                "seq": 7,
+                                "time": ts_base + 7000,
+                                "data": {"message": {"role": "assistant", "content": "DSH 助手最终答复。"}},
+                            }),
+                        ])
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            )
+            (dsh_sub_dir / "session.v4.jsonl.zstd").write_bytes(
+                zstd.compress(
+                    (
+                        "\n".join([
+                            json.dumps({
+                                "type": "session",
+                                "version": 4,
+                                "id": "session-dsh-sub",
+                                "createdAt": ts_base + 10000,
+                                "cwd": str(proj_dir),
+                                "parentSession": "session-dsh-rewind",
+                                "origin": "subagent",
+                                "delegationDepth": 1,
+                            }),
+                            json.dumps({
+                                "type": "user/message",
+                                "seq": 1,
+                                "time": ts_base + 11000,
+                                "data": {
+                                    "source": {"kind": "agent-message"},
+                                    "message": {"role": "user", "content": "DSH 跨代理任务消息"},
+                                },
+                            }),
+                            json.dumps({
+                                "type": "assistant/message",
+                                "seq": 2,
+                                "time": ts_base + 12000,
+                                "data": {"message": {"role": "assistant", "content": "DSH 子代理执行完毕。"}},
+                            }),
+                        ])
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            )
+            (dsh_meta_dir / "session.v4.jsonl.zstd").write_bytes(
+                zstd.compress(
+                    (
+                        "\n".join([
+                            json.dumps({"type": "session", "version": 4, "id": "session-dsh-meta", "createdAt": ts_base}),
+                            json.dumps({"type": "plan/mode", "seq": 1, "time": ts_base, "data": {"active": True}}),
+                            json.dumps({"type": "compaction/summary", "seq": 2, "time": ts_base, "data": {}}),
+                            json.dumps({"type": "goal/change", "seq": 3, "time": ts_base, "data": {}}),
+                            json.dumps({"type": "team/task", "seq": 4, "time": ts_base, "data": {}}),
+                        ])
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            )
+
+            # 4. H-COMPAT-4: Antigravity 2.42.0 snake_case tool_calls 与 /swarm 工作节点子代理归属
+            agy_coord_dir = fake_home / ".gemini" / "antigravity" / "brain" / "11111111-2222-3333-4444-555555555555" / ".system_generated" / "logs"
+            agy_worker_dir = fake_home / ".gemini" / "antigravity" / "brain" / "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" / ".system_generated" / "logs"
+            agy_coord_dir.mkdir(parents=True)
+            agy_worker_dir.mkdir(parents=True)
+            (agy_coord_dir / "transcript.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "timestamp": "2026-12-18T13:00:00Z",
+                        "cwd": str(proj_dir),
+                        "content": "<USER_REQUEST>启动主控核验任务</USER_REQUEST>",
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": "2026-12-18T13:00:02Z",
+                        "content": "正在派发节点。",
+                        "tool_calls": [{"name": "swarm", "args": {"action": "add"}}],
+                    }),
+                    json.dumps({
+                        "step_index": 2,
+                        "type": "SYSTEM_MESSAGE",
+                        "timestamp": "2026-12-18T13:01:00Z",
+                        "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T13:01:00Z sender=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee content=@coordinator [done]\n</SYSTEM_MESSAGE>",
+                    }),
+                    json.dumps({
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": "2026-12-18T13:01:05Z",
+                        "content": "主控汇总完成。",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (agy_worker_dir / "transcript.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "timestamp": "2026-12-18T13:00:10Z",
+                        "cwd": str(proj_dir),
+                        "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T13:00:10Z sender=11111111-2222-3333-4444-555555555555 content=You have just started. Your assignment (recorded on the board as #2):\nCheck files.\n</SYSTEM_MESSAGE>",
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": "2026-12-18T13:00:20Z",
+                        "content": "",
+                        "tool_calls": [{"name": "post_message", "args": {"text": "@coordinator [done]"}}, {"name": "swarm_wait", "args": {"since": 2}}],
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            iso_env = {
+                "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                "DSH_HOME": str(fake_home / ".dsh"),
+            }
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_init, res_init = self._run_cli([
+                    "init", "--dest", str(dest_parent), "--device", "w1bbox", "--project", f"sim={proj_dir}",
+                ])
+                self.assertEqual(rc_init, 0, res_init)
+                self.assertEqual(res_init["status"], "ok", res_init)
+                self.assertEqual(res_init["issues"], {})
+                self.assertGreaterEqual(res_init["observations"].get("no_visible_turns", 0), 2)
+
+                # 验证 since 精确召回全部四端主会话（Codex 1 + Claude 1 + DSH rewind 1 + AGY coord 1 = 4），
+                # 同时过滤无真人发言的子代理（Claude sub 1 + DSH sub 1 + AGY worker 1 = 3）
+                rc_since, res_since = self._run_cli([
+                    "since", "--after", "2026-12-18", "--project", "sim", "--with-user-turns",
+                ])
+                self.assertEqual(rc_since, 0, res_since)
+                self.assertEqual(res_since["status"], "ok", res_since)
+                self.assertEqual(res_since["count"], 4, res_since)
+                self.assertEqual(res_since["filtered_stats"]["subagent_without_user_turns"], 3)
+
+                by_client = {it["client"]: it for it in res_since["items"]}
+                self.assertEqual(set(by_client.keys()), {"codex", "claude", "dsh", "antigravity"})
+                self.assertEqual(by_client["claude"]["user_turn_count"], 1)
+                self.assertEqual(
+                    [t["excerpt"] for t in by_client["dsh"]["user_turns"]],
+                    ["DSH 真人回退分支提问", "DSH 提问卡真人作答"],
+                )
+                self.assertEqual(
+                    [t["excerpt"] for t in by_client["antigravity"]["user_turns"]],
+                    ["启动主控核验任务"],
+                )
+
+                # 验证云盘归档内 AGY snake_case tool_calls 已解码，且 DSH 子代理回执未混入用户轮次
+                rc_tool_s, res_tool_s = self._run_cli(["search", "调用工具: swarm"])
+                self.assertEqual(rc_tool_s, 0, res_tool_s)
+                self.assertEqual(res_tool_s["count"], 2)  # 命中主控 swarm 与工作节点 swarm_wait
+                rc_post_s, res_post_s = self._run_cli(["search", "调用工具: post_message"])
+                self.assertEqual(rc_post_s, 0, res_post_s)
+                self.assertEqual(res_post_s["count"], 1)
+                rc_worker_s, res_worker_s = self._run_cli(["search", "调用工具: swarm_wait"])
+                self.assertEqual(rc_worker_s, 0, res_worker_s)
+                self.assertEqual(res_worker_s["count"], 1)
+                rc_rcpt_s, res_rcpt_s = self._run_cli(["search", "DSH 子代理完成通知回执"])
+                self.assertEqual(rc_rcpt_s, 0, res_rcpt_s)
+                self.assertEqual(res_rcpt_s["count"], 1)
+
+                # 5. H-PERF-1: 增量 sync 对全部已缓存会话命中 stat 签名跳过整文件 file_digest（仅重读 2 份无可见轮次小文件），backfill 仍全量校验全部 9 份
+                orig_file_digest = history_core.hashlib.file_digest
+                with mock.patch.object(history_core.hashlib, "file_digest", wraps=orig_file_digest) as spy_inc:
+                    rc_inc, res_inc = self._run_cli(["sync"])
+                self.assertEqual(rc_inc, 0, res_inc)
+                self.assertEqual(res_inc["status"], "ok")
+                self.assertEqual(spy_inc.call_count, 2)
+
+                with mock.patch.object(history_core.hashlib, "file_digest", wraps=orig_file_digest) as spy_full:
+                    rc_bf, res_bf = self._run_cli(["backfill"])
+                self.assertEqual(rc_bf, 0, res_bf)
+                self.assertEqual(spy_full.call_count, 9)
+
+                # 6. visibility-v11 旧策略在 sources.json 中存在时：自动刷新现存文件并保留已删 Codex 转录的 sql_seen 证明
+                sources_path = state_dir / "sources.json"
+                saved_cache = json.loads(sources_path.read_text(encoding="utf-8"))
+                inputs = sorted(history_core._config(state_dir)["projects"].items()), sorted(history_core._config(state_dir)["exclude"])
+                v11_policy = history_store.digest("visibility-v11", *inputs)
+                codex_cache_key = history_store.digest("codex", os.path.normcase(str(codex_rollout.absolute())))
+                self.assertIn(codex_cache_key, saved_cache)
+                saved_cache[codex_cache_key]["policy"] = v11_policy
+                sources_path.write_text(json.dumps(saved_cache, ensure_ascii=False), encoding="utf-8")
+                codex_rollout.unlink()
+                rc_v12, res_v12 = self._run_cli(["sync"])
+                self.assertEqual(rc_v12, 0, res_v12)
+                refreshed_cache = json.loads(sources_path.read_text(encoding="utf-8"))
+                self.assertIn(codex_cache_key, refreshed_cache)
+
+            # 7. 平铺部署隔离导入验证：脱离 REPO_ROOT 在临时目录以 python -I -B -X utf8 运行 cae_history.py --help
+            flat_dir = base / "deployed_flat_scripts"
+            flat_dir.mkdir()
+            (flat_dir / "core.py").write_bytes((REPO_ROOT / "runtime" / "l0_core" / "core.py").read_bytes())
+            for name in ("cae_history.py", "history_core.py", "history_store.py", "history_schedule.py", "transcript_events.py"):
+                (flat_dir / name).write_bytes((REPO_ROOT / "runtime" / "history" / name).read_bytes())
+            flat_proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", str(flat_dir / "cae_history.py"), "--help"],
+                cwd=flat_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            self.assertIn("since", flat_proc.stdout)
+            self.assertFalse((flat_dir / "__pycache__").exists())
+
+    def test_stage2b_agy_full_dedup_codex_card_dsh_tool_role_schedule_bundle_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-hist-s2b-") as tmp:
+            base = Path(tmp).resolve()
+            dest_parent = base / "cloud"
+            dest_parent.mkdir()
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_dir = base / "workspace" / "cfd_s2b"
+            proj_dir.mkdir(parents=True)
+
+            # 1. [P1-1] AGY transcript.jsonl 与 transcript_full.jsonl 同目录并存：优先采用有效 transcript_full.jsonl 且零历史修订降级；
+            #    若 transcript_full.jsonl 损坏或为空，则平稳回退至 transcript.jsonl
+            agy_pair_logs = (
+                fake_home
+                / ".gemini"
+                / "antigravity"
+                / "brain"
+                / "22222222-3333-4444-5555-666666666666"
+                / ".system_generated"
+                / "logs"
+            )
+            agy_fallback_logs = (
+                fake_home
+                / ".gemini"
+                / "antigravity"
+                / "brain"
+                / "33333333-4444-5555-6666-777777777777"
+                / ".system_generated"
+                / "logs"
+            )
+            agy_pair_logs.mkdir(parents=True)
+            agy_fallback_logs.mkdir(parents=True)
+            (agy_pair_logs / "transcript.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "timestamp": "2026-12-19T08:00:00Z",
+                        "cwd": str(proj_dir),
+                        "content": "<USER_REQUEST>精简版截断提问</USER_REQUEST>",
+                        "truncated_fields": ["content"],
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": "2026-12-19T08:00:05Z",
+                        "content": "精简版截断回复",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (agy_pair_logs / "transcript_full.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "timestamp": "2026-12-19T08:00:00Z",
+                        "cwd": str(proj_dir),
+                        "content": "<USER_REQUEST>完整版未截断长提问正文</USER_REQUEST>",
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": "2026-12-19T08:00:05Z",
+                        "content": "完整版未截断助手答复正文。",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (agy_fallback_logs / "transcript.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "timestamp": "2026-12-19T08:10:00Z",
+                        "cwd": str(proj_dir),
+                        "content": "<USER_REQUEST>损坏全量副本时的精简版回退提问</USER_REQUEST>",
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": "2026-12-19T08:10:05Z",
+                        "content": "精简版回退正常。",
+                        "tool_calls": "malformed_non_list_tool_calls",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (agy_fallback_logs / "transcript_full.jsonl").write_text("{corrupt_full_line\n", encoding="utf-8")
+
+            iso_env = {
+                "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                "DSH_HOME": str(fake_home / ".dsh"),
+            }
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_init, res_init = self._run_cli([
+                    "init", "--dest", str(dest_parent), "--device", "s2bbox", "--project", f"cfd={proj_dir}",
+                ])
+                self.assertEqual(rc_init, 0, res_init)
+                self.assertEqual(res_init["status"], "ok", res_init)
+                self.assertEqual(res_init["issues"], {})
+
+                lib_root = dest_parent / history_store.LIBRARY
+                rev_files = list(lib_root.rglob("历史修订/*.md"))
+                self.assertEqual(rev_files, [])
+
+                rc_since, res_since = self._run_cli([
+                    "since", "--after", "2026-12-19", "--project", "cfd", "--with-user-turns", "--include-revisions",
+                ])
+                self.assertEqual(rc_since, 0, res_since)
+                self.assertEqual(res_since["count"], 2, res_since)
+                excerpts = [t["excerpt"] for it in res_since["items"] for t in it["user_turns"]]
+                self.assertIn("完整版未截断长提问正文", excerpts)
+                self.assertNotIn("精简版截断提问", excerpts)
+                self.assertIn("损坏全量副本时的精简版回退提问", excerpts)
+
+                # 非列表 tool_calls 不应生成伪造的“工具返回结果”段落
+                rc_bogus, res_bogus = self._run_cli(["search", "工具返回结果"])
+                self.assertEqual(rc_bogus, 0)
+                self.assertEqual(res_bogus["count"], 0)
+
+                # (a) on-stop 传入 transcript.jsonl 且 --session-id 与 brain/<uuid> 一致时，自动优选更新后的有效 transcript_full.jsonl
+                with (agy_pair_logs / "transcript_full.jsonl").open("a", encoding="utf-8", newline="\n") as afp:
+                    afp.write(
+                        json.dumps({
+                            "step_index": 2,
+                            "type": "USER_INPUT",
+                            "timestamp": "2026-12-19T08:05:00Z",
+                            "cwd": str(proj_dir),
+                            "content": "<USER_REQUEST>on-stop 优选全量副本新增第二轮提问</USER_REQUEST>",
+                        }) + "\n"
+                    )
+                rc_stop, res_stop = self._run_cli([
+                    "on-stop",
+                    "--client",
+                    "antigravity",
+                    f"--cwd={proj_dir}",
+                    "--session-id=22222222-3333-4444-5555-666666666666",
+                    f"--transcript={agy_pair_logs / 'transcript.jsonl'}",
+                ])
+                self.assertEqual(rc_stop, 0, res_stop)
+                self.assertEqual(res_stop["written"], 1, res_stop)
+                self.assertEqual(res_stop["issues"], {}, res_stop)
+                agy_archived_texts = [
+                    p.read_text(encoding="utf-8")
+                    for p in lib_root.rglob("*.md")
+                    if "/antigravity/" in p.as_posix()
+                ]
+                self.assertTrue(
+                    any("on-stop 优选全量副本新增第二轮提问" in body for body in agy_archived_texts),
+                    agy_archived_texts,
+                )
+
+                # (b) 不含内置 sid 的普通转录传入前导连字符 --session-id 时，真实持久化 stop-masks.json 并完成遮蔽
+                dash_tp = fake_home / ".codex" / "sessions" / "rollout-2026-12-19-dash.jsonl"
+                dash_tp.parent.mkdir(parents=True, exist_ok=True)
+                dash_tp.write_text(
+                    "\n".join([
+                        json.dumps({
+                            "timestamp": "2026-12-19T08:20:00Z",
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "user_message",
+                                "message": "核对无头标识 -leading-dash-stop-sid 的归档遮蔽效果",
+                            },
+                        }),
+                        json.dumps({
+                            "timestamp": "2026-12-19T08:20:05Z",
+                            "type": "event_msg",
+                            "payload": {"type": "agent_message", "message": "已核对。"},
+                        }),
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+                rc_dash, res_dash = self._run_cli([
+                    "on-stop",
+                    "--client",
+                    "codex",
+                    f"--cwd={proj_dir}",
+                    "--session-id=-leading-dash-stop-sid",
+                    f"--transcript={dash_tp}",
+                ])
+                self.assertEqual(rc_dash, 0, res_dash)
+                self.assertEqual(res_dash["written"], 1, res_dash)
+                mask_file = state_dir / "redactions" / "stop-masks.json"
+                self.assertTrue(mask_file.is_file())
+                loaded_masks = history_store.load_stop_masks(mask_file)
+                self.assertTrue(bool(loaded_masks))
+                codex_archived = "\n".join(
+                    p.read_text(encoding="utf-8") for p in lib_root.rglob("*.md") if "/codex/" in p.as_posix()
+                )
+                self.assertNotIn("-leading-dash-stop-sid", codex_archived)
+
+            # 2. [P1-2] & [P1-3] & [P2-4] DSH role=="tool" 提问卡闭合、Codex 0.178.0 双标识 CardTracker 与 subagent 布尔值
+            self.assertFalse(transcript_events.subagent({"source": {"subagent": False}}))
+            self.assertFalse(transcript_events.subagent({"source": {"subagent": None}}))
+            self.assertTrue(transcript_events.subagent({"source": {"subagent": {"parent_thread_id": "t1"}}}))
+
+            dsh_hidden_tracker = transcript_events.CardTracker("dsh-hid")
+            dsh_hidden_tracker.observe({"type": "tool/call", "data": {"callId": "c2", "name": "ask_user_question"}})
+            self.assertIsNone(
+                dsh_hidden_tracker.observe({
+                    "type": "tool/result",
+                    "data": {"hidden": True, "message": {"role": "tool", "toolCallId": "c2", "content": "x"}},
+                })
+            )
+            self.assertEqual(
+                dsh_hidden_tracker.observe({
+                    "type": "tool/result",
+                    "data": {"message": {"role": "tool", "toolCallId": "c2", "content": "ok"}},
+                }),
+                transcript_events.CardReply("completed"),
+            )
+
+            for init_sid in ("thr-0178", ""):
+                codex_tracker = transcript_events.CardTracker(init_sid)
+                codex_tracker.observe({
+                    "type": "session_meta",
+                    "payload": {"id": "thr-0178", "session_id": "outer-proc-1"},
+                })
+                codex_tracker.observe({
+                    "type": "response_item",
+                    "payload": {"type": "function_call", "call_id": "fc-1", "name": "request_user_input"},
+                })
+                self.assertIsNone(
+                    codex_tracker.observe({
+                        "type": "token_usage_record",
+                        "payload": {"thread_id": "thr-0178", "session_id": "outer-proc-1"},
+                    })
+                )
+                self.assertIsNone(
+                    codex_tracker.observe({
+                        "type": "session_meta",
+                        "payload": {"id": "thr-0178", "session_id": "outer-proc-2"},
+                    })
+                )
+                self.assertEqual(
+                    codex_tracker.observe({
+                        "type": "response_item",
+                        "payload": {"type": "function_call_output", "call_id": "fc-1", "output": "done"},
+                    }),
+                    transcript_events.CardReply("completed"),
+                )
+
+            # 3. [P1-4] & [P2-5] _scripts_equivalent 校验全部 6 个同目录模块、拒绝相对路径 task_bin、Windows 无变更 install 含 needs_upgrade=False
+            agy_dir = fake_home / ".gemini" / "config" / "plugins" / "user-guard" / "skills" / "cae-history" / "scripts"
+            codex_dir = fake_home / ".codex" / "skills" / "cae-history" / "scripts"
+            agy_dir.mkdir(parents=True, exist_ok=True)
+            codex_dir.mkdir(parents=True, exist_ok=True)
+            bundle_names = (
+                "cae_history.py",
+                "history_core.py",
+                "history_store.py",
+                "history_schedule.py",
+                "transcript_events.py",
+                "core.py",
+            )
+            for mname in bundle_names:
+                content_b = f"# module {mname} v6.5\n".encode("utf-8")
+                (agy_dir / mname).write_bytes(content_b)
+                (codex_dir / mname).write_bytes(content_b)
+
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                self.assertTrue(history_schedule._scripts_equivalent(str(codex_dir / "cae_history.py"), agy_dir / "cae_history.py"))
+                (codex_dir / "transcript_events.py").write_bytes(b"# drifted sibling\n")
+                self.assertFalse(history_schedule._scripts_equivalent(str(codex_dir / "cae_history.py"), agy_dir / "cae_history.py"))
+                (codex_dir / "transcript_events.py").unlink()
+                self.assertFalse(history_schedule._scripts_equivalent(str(codex_dir / "cae_history.py"), agy_dir / "cae_history.py"))
+
+                py_stub = base / "py_bin" / "python.exe"
+                py_stub.parent.mkdir(parents=True, exist_ok=True)
+                py_stub.write_bytes(b"stub")
+                self.assertFalse(history_schedule._interpreters_equivalent("python.exe", str(py_stub), windows=True))
+
+                noop_xml = (
+                    '<?xml version="1.0" encoding="UTF-16"?>'
+                    '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+                    "<Principals><Principal><UserId>DOMAIN\\demo</UserId><LogonType>InteractiveToken</LogonType>"
+                    "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
+                    "<Triggers><TimeTrigger><Enabled>true</Enabled>"
+                    "<Repetition><Interval>PT300M</Interval></Repetition></TimeTrigger></Triggers>"
+                    "<Settings><Enabled>true</Enabled></Settings>"
+                    f"<Actions><Exec><Command>{py_stub}</Command>"
+                    f"<Arguments>{subprocess.list2cmdline(['-B', '-X', 'utf8', str(agy_dir / 'cae_history.py'), 'sync'])}</Arguments>"
+                    "</Exec></Actions></Task>"
+                )
+
+                def _fake_win_invoke(cmd_args: list[str]) -> str:
+                    if cmd_args[0].lower().endswith("whoami.exe"):
+                        return '"DOMAIN\\demo","S-1-5-21-1000"\r\n'
+                    return noop_xml
+
+                with (
+                    mock.patch.object(history_schedule.sys, "executable", str(py_stub)),
+                    mock.patch.object(history_schedule, "_invoke", side_effect=_fake_win_invoke),
+                ):
+                    inst_noop = history_schedule._windows("install", agy_dir / "cae_history.py", False)
+                self.assertEqual(inst_noop["state"], "registered")
+                self.assertIs(inst_noop["needs_upgrade"], False)
+
+            # 4. [P2] 含空格 Windows/DrvFS 用户名脱敏与 _virtual_drive 本地 NTFS vs 远程/FAT32 区分
+            win_users_prefix = "C:\\" + "Users\\"
+            wsl_users_prefix = "/mnt/c/" + "Users/"
+            self.assertEqual(
+                history_store.redact(win_users_prefix + r"Alice Smith\proj\solver.py"),
+                r"[REDACTED]\proj\solver.py",
+            )
+            self.assertEqual(
+                history_store.redact(wsl_users_prefix + "Alice Marie Smith/proj/solver.py"),
+                "[REDACTED]/proj/solver.py",
+            )
+            self.assertEqual(
+                history_store.redact("我们在 " + win_users_prefix + r"demo 里查看了 mesh\grid.msh"),
+                r"我们在 [REDACTED] 里查看了 mesh\grid.msh",
+            )
+            self.assertEqual(
+                history_store.redact("See " + wsl_users_prefix + "demo in src/main.py"),
+                "See [REDACTED] in src/main.py",
+            )
+
+            if os.name == "nt":
+                self.assertFalse(history_store._virtual_drive(base / "local_ntfs_probe.md"))
+                self.assertTrue(history_store._virtual_drive(base / "My Drive" / "cloud_doc.md"))
+                with mock.patch.object(history_store, "_win_volume_is_virtual", return_value=False):
+                    self.assertFalse(history_store._virtual_drive(Path(r"D:\workspace\doc.md")))
+                with mock.patch.object(history_store, "_win_volume_is_virtual", return_value=True):
+                    self.assertTrue(history_store._virtual_drive(Path(r"G:\archive\doc.md")))
+
+            import ctypes as ctypes_mod
+
+            def _mock_k32(dtype: int, fs_name: str, vol_name: str = "Local"):
+                fake_k32 = mock.MagicMock()
+                fake_k32.GetDriveTypeW.return_value = dtype
+
+                def _vol_info(_root, vbuf, _vlen, _s, _m, _f, fbuf, _flen):
+                    vbuf.value = vol_name
+                    fbuf.value = fs_name
+                    return 1
+
+                fake_k32.GetVolumeInformationW.side_effect = _vol_info
+                return fake_k32
+
+            with mock.patch.object(ctypes_mod, "windll", mock.MagicMock(kernel32=_mock_k32(3, "NTFS", "Data")), create=True):
+                self.assertFalse(history_store._win_volume_is_virtual("D:\\"))
+            with mock.patch.object(ctypes_mod, "windll", mock.MagicMock(kernel32=_mock_k32(3, "FAT32", "Google Drive")), create=True):
+                self.assertTrue(history_store._win_volume_is_virtual("G:\\"))
+            with mock.patch.object(ctypes_mod, "windll", mock.MagicMock(kernel32=_mock_k32(4, "NTFS", "NetShare")), create=True):
+                self.assertTrue(history_store._win_volume_is_virtual("Z:\\"))
+
+    def test_long_path_extended_drive_agy_user_items_and_on_stop_lock_busy(self) -> None:
+        # 1. Antigravity ProtoJSON userInput.items 正常解码（不再静默丢失）
+        agy_proto_row = {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "userInput": {"items": [{"text": "<USER_REQUEST>核对双曲守恒律特征通量分裂</USER_REQUEST>"}]},
+        }
+        decoded_agy = transcript_events.agy_input(agy_proto_row)
+        self.assertIsNotNone(decoded_agy)
+        self.assertEqual(decoded_agy.role, "user")
+        self.assertIn("核对双曲守恒律特征通量分裂", decoded_agy.text)
+
+        # 2. _cross_side_path_parts 兼容合法 Windows \\?\X:\ 前缀并拒绝 UNC、驱动器相对路径与 ..
+        self.assertEqual(
+            history_store._cross_side_path_parts(r"\\?\D:\科研项目\多相流求解"),
+            ("drv", ("d", "科研项目", "多相流求解")),
+        )
+        for bad_ext_cwd in (
+            r"\\?\UNC\server\share\proj",
+            r"\\?\D:relative\proj",
+            r"\\?\D:\科研项目\..\其他",
+        ):
+            with self.assertRaises(ValueError, msg=bad_ext_cwd):
+                history_store._cross_side_path_parts(bad_ext_cwd)
+
+        # 3. 真实 >=260 字符深层中文路径全链路：init、sync、search 与 since（含 zstd 与 AGY userInput.items）以及 on-stop 锁忙静默跳过
+        with tempfile.TemporaryDirectory(prefix="test-hist-lp-") as tmp:
+            base = Path(tmp).resolve()
+            deep = base
+            idx = 0
+            while len(str(deep)) < 260:
+                deep = deep / f"历史库深层中文路径核验{idx:02d}_网格收敛"
+                idx += 1
+            dest_parent = deep / "我的云端硬盘"
+            fake_home = deep / "宿主目录"
+            proj_dir = deep / "课题工作区"
+            # POSIX SQLite os_unix.c MAX_PATHNAME 为 512 UTF-8 字节，state_dir 保持 >=260 字符且在 POSIX 下低于 512 字节
+            state_dir = base / "本地状态"
+            sidx = 0
+            while len(str(state_dir)) < 265:
+                state_dir = state_dir / f"hist_state_seg_{sidx:02d}_longpath"
+                sidx += 1
+            self.assertGreaterEqual(len(str(dest_parent)), 260)
+            self.assertGreaterEqual(len(str(proj_dir)), 260)
+            self.assertGreaterEqual(len(str(state_dir)), 260)
+
+            agy_logs = (
+                fake_home
+                / ".gemini"
+                / "antigravity"
+                / "brain"
+                / "44444444-5555-6666-7777-888888888888"
+                / ".system_generated"
+                / "logs"
+            )
+            dsh_sess_dir = fake_home / ".dsh" / "sessions" / "sess-lp-dsh"
+            for d in (dest_parent, proj_dir, agy_logs, dsh_sess_dir, fake_home / ".codex", fake_home / ".claude"):
+                core.win_fs_path(d).mkdir(parents=True, exist_ok=True)
+            self.assertGreaterEqual(len(str(agy_logs / "transcript.jsonl")), 260)
+
+            core.atomic_write_text(
+                agy_logs / "transcript.jsonl",
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "timestamp": "2026-12-19T12:00:00Z",
+                        "cwd": str(proj_dir),
+                        "userInput": {"items": [{"text": "<USER_REQUEST>深层长路径下验证 AGY 提问提取</USER_REQUEST>"}]},
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": "2026-12-19T12:00:05Z",
+                        "content": "已验证深层长路径提取正常。",
+                    }),
+                ]) + "\n",
+            )
+            ts_dsh = 1797681660000
+            dsh_payload = (
+                "\n".join([
+                    json.dumps({"type": "session", "version": 4, "id": "sess-lp-dsh", "createdAt": ts_dsh, "cwd": str(proj_dir)}),
+                    json.dumps({
+                        "type": "user/message",
+                        "seq": 1,
+                        "time": ts_dsh + 1000,
+                        "data": {"source": {"kind": "user"}, "message": {"role": "user", "content": "深层长路径 DSH 压缩流测试"}},
+                    }),
+                    json.dumps({
+                        "type": "assistant/message",
+                        "seq": 2,
+                        "time": ts_dsh + 2000,
+                        "data": {"message": {"role": "assistant", "content": "DSH 长路径解压归档成功。"}},
+                    }),
+                ]) + "\n"
+            ).encode("utf-8")
+            core.atomic_write_bytes(dsh_sess_dir / "session.v4.jsonl.zstd", zstd.compress(dsh_payload))
+
+            if os.name == "nt":
+                ext_dest = Path("\\\\?\\" + os.path.normpath(str(dest_parent)))
+                self.assertEqual(history_store.safe_path(ext_dest), dest_parent)
+                self.assertTrue(history_store._virtual_drive(ext_dest / "file.md"))
+                self.assertTrue(
+                    history_store.is_dsh_headless(
+                        Path("\\\\?\\" + os.path.normpath(str(fake_home / ".dsh" / "headless-sessions" / "a.jsonl"))),
+                        fake_home / ".dsh",
+                    )
+                )
+
+            iso_env = {
+                "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                "DSH_HOME": str(fake_home / ".dsh"),
+            }
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_init, res_init = self._run_cli([
+                    "init", "--dest", str(dest_parent), "--device", "lpbox", "--project", f"lp={proj_dir}",
+                ])
+                self.assertEqual(rc_init, 0, res_init)
+                self.assertEqual(res_init["status"], "ok", res_init)
+                self.assertEqual(res_init["issues"], {})
+                self.assertGreaterEqual(res_init["written"], 2)
+
+                rc_srch, res_srch = self._run_cli(["search", "深层长路径下验证"])
+                self.assertEqual(rc_srch, 0, res_srch)
+                self.assertEqual(res_srch["count"], 1, res_srch)
+
+                cwd_arg = ("\\\\?\\" + os.path.normpath(str(proj_dir))) if os.name == "nt" else str(proj_dir)
+                rc_since, res_since = self._run_cli([
+                    "since", "--after", "2026-12-19", "--cwd", cwd_arg, "--with-user-turns",
+                ])
+                self.assertEqual(rc_since, 0, res_since)
+                self.assertEqual(res_since["status"], "ok", res_since)
+                self.assertEqual(res_since["count"], 2, res_since)
+                excerpts = [t["excerpt"] for it in res_since["items"] for t in it["user_turns"]]
+                self.assertIn("深层长路径下验证 AGY 提问提取", excerpts)
+                self.assertIn("深层长路径 DSH 压缩流测试", excerpts)
+
+                # on-stop 遇到 history.lock 被并发占用时须静默返回 lock_busy 且不抛出未捕获异常
+                with core.advisory_file_lock(state_dir / "history.lock", timeout_sec=1.0, dir_mode=0o700):
+                    rc_busy, res_busy = self._run_cli([
+                        "on-stop", "--client", "antigravity", f"--cwd={proj_dir}", "--session-id=lp-busy",
+                    ])
+                self.assertEqual(rc_busy, 0, res_busy)
+                self.assertEqual(res_busy["status"], "skipped")
+                self.assertEqual(res_busy["reason"], "lock_busy")
+                self.assertEqual(res_busy["total_exported"], 0)
+
+    def test_opencode_v265_wal_incremental_redaction_filtering_since_and_schedule(self) -> None:
+        self.assertIn("question", transcript_events.QUESTION_CARD_TOOLS)
+
+        with tempfile.TemporaryDirectory(prefix="test-hist-opencode-") as tmp:
+            base = Path(tmp).resolve()
+            dest_parent = base / "cloud_dest"
+            dest_parent.mkdir()
+            state_dir = base / "state"
+            fake_home = base / "home"
+            oc_data = base / "opencode_data"
+            oc_cfg = base / "opencode_cfg"
+            proj_ok = base / "proj_fem"
+            proj_excl = base / "proj_secret"
+            for d in (
+                fake_home / ".codex",
+                fake_home / ".claude",
+                fake_home / ".dsh",
+                oc_data,
+                oc_cfg,
+                proj_ok,
+                proj_excl,
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 1. 构造实测 OpenCode v2.6.5 表结构的 opencode.db 并保持未 checkpoint WAL 帧
+            db_path = oc_data / "opencode.db"
+            ts_base = 1797681600000  # 2026-12-19T12:00:00Z
+            writer = sqlite3.connect(db_path)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute(
+                    "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, vcs TEXT, name TEXT, time_created INTEGER, time_updated INTEGER)"
+                )
+                writer.execute(
+                    "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT, version TEXT, agent TEXT, model TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
+                )
+                writer.execute(
+                    "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)"
+                )
+                writer.execute(
+                    "CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)"
+                )
+
+                writer.execute(
+                    "INSERT INTO project VALUES (?, ?, ?, ?, ?, ?)",
+                    ("proj_oc_fem_123456", str(proj_ok), "git", "fem", ts_base, ts_base),
+                )
+                writer.execute(
+                    "INSERT INTO project VALUES (?, ?, ?, ?, ?, ?)",
+                    ("proj_oc_sec_123456", str(proj_excl), "git", "sec", ts_base, ts_base),
+                )
+
+                # 会话 1：正常主会话（通过 session_v2.directory 匹配，含敏感凭据、用户路径、隐藏推理、工具调用与合成段）
+                writer.execute(
+                    "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("ses_oc_main_000001", "proj_oc_fem_123456", None, str(proj_ok), "主会话", "2.6.5", "build", "openai/gpt-6.3-astra", ts_base, ts_base + 5000, None),
+                )
+                writer.execute(
+                    "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_u1", "ses_oc_main_000001", "message", 1, ts_base + 1000, ts_base + 1000, json.dumps({"role": "user", "model": "openai/gpt-6.3-astra"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_u1", "ses_oc_main_000001", 0, "text", None, ts_base + 1000, ts_base + 1000, json.dumps({"type": "text", "text": "合成提示不应导出", "synthetic": True})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "msg_u1",
+                        "ses_oc_main_000001",
+                        1,
+                        "text",
+                        None,
+                        ts_base + 1000,
+                        ts_base + 1000,
+                        json.dumps({
+                            "type": "text",
+                            "text": (
+                                "核对高阶间断有限元通量守恒，令牌 sk-opencode1234567890abcd "
+                                r"路径 C:\Users\alice\work\solver.py 会话 ses_oc_main_000001"
+                            ),
+                        }),
+                    ),
+                )
+                writer.execute(
+                    "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_a1", "ses_oc_main_000001", "message", 2, ts_base + 2000, ts_base + 2000, json.dumps({"role": "assistant", "providerID": "openai", "modelID": "gpt-6.3-astra"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_a1", "ses_oc_main_000001", 0, "reasoning", None, ts_base + 2000, ts_base + 2000, json.dumps({"type": "reasoning", "text": "内部隐藏推理链绝不可导出"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "msg_a1",
+                        "ses_oc_main_000001",
+                        1,
+                        "tool",
+                        "call_01",
+                        ts_base + 2100,
+                        ts_base + 2100,
+                        json.dumps({
+                            "type": "tool",
+                            "tool": "read",
+                            "state": {"status": "completed", "output": "Bearer secret-tool-output-999999"},
+                        }),
+                    ),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "msg_a1",
+                        "ses_oc_main_000001",
+                        2,
+                        "tool-invocation",
+                        "call_02",
+                        ts_base + 2200,
+                        ts_base + 2200,
+                        json.dumps({"type": "tool-invocation", "toolInvocation": {"toolName": "grep", "args": {"q": "flux"}}}),
+                    ),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_a1", "ses_oc_main_000001", 3, "text", None, ts_base + 2300, ts_base + 2300, json.dumps({"type": "text", "text": "已完成数值通量守恒性核查。"})),
+                )
+
+                # 会话 2：directory 为空，通过 project.worktree 回退匹配已配置课题
+                writer.execute(
+                    "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("ses_oc_wt_000002", "proj_oc_fem_123456", "", "", "工作树回退会话", "2.6.5", "build", "google-ai-plan/gemini-4-neon", ts_base + 10000, ts_base + 12000, 0),
+                )
+                writer.execute(
+                    "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_wt_u1", "ses_oc_wt_000002", "user", 1, ts_base + 10000, ts_base + 10000, json.dumps({"role": "user"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_wt_u1", "ses_oc_wt_000002", 0, "text", None, ts_base + 10000, ts_base + 10000, json.dumps({"type": "text", "text": "通过 project.worktree 匹配课题的网格检查提问"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_wt_a1", "ses_oc_wt_000002", "assistant", 2, ts_base + 11000, ts_base + 11000, json.dumps({"role": "assistant"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_wt_a1", "ses_oc_wt_000002", 0, "text", None, ts_base + 11000, ts_base + 11000, json.dumps({"type": "text", "text": "工作树回退会话回复正常。"})),
+                )
+
+                # 会话 3：内部子代理子会话（parent_id 非空，必须跳过）
+                writer.execute(
+                    "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("ses_oc_sub_000003", "proj_oc_fem_123456", "ses_oc_main_000001", str(proj_ok), "内部子代理", "2.6.5", "explore", "openai/gpt-6.3-astra", ts_base + 20000, ts_base + 21000, None),
+                )
+                writer.execute(
+                    "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_sub_u1", "ses_oc_sub_000003", "user", 1, ts_base + 20000, ts_base + 20000, json.dumps({"role": "user"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_sub_u1", "ses_oc_sub_000003", 0, "text", None, ts_base + 20000, ts_base + 20000, json.dumps({"type": "text", "text": "内部子代理独有标记不可归档"})),
+                )
+
+                # 会话 4：临时归档探针会话（time_archived 非空，默认必须跳过）
+                writer.execute(
+                    "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("ses_oc_arch_00004", "proj_oc_fem_123456", None, str(proj_ok), "探针", "2.6.5", "readonly-clean", "openai/gpt-6.3-astra", ts_base + 30000, ts_base + 31000, ts_base + 32000),
+                )
+                writer.execute(
+                    "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_arch_u1", "ses_oc_arch_00004", "user", 1, ts_base + 30000, ts_base + 30000, json.dumps({"role": "user"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_arch_u1", "ses_oc_arch_00004", 0, "text", None, ts_base + 30000, ts_base + 30000, json.dumps({"type": "text", "text": "临时归档探针标记不可归档"})),
+                )
+
+                # 会话 5：位于 --exclude 目录下的会话（必须排除）
+                writer.execute(
+                    "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("ses_oc_excl_00005", "proj_oc_sec_123456", None, str(proj_excl), "排除课题", "2.6.5", "build", "openai/gpt-6.3-astra", ts_base + 40000, ts_base + 41000, None),
+                )
+                writer.execute(
+                    "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_excl_u1", "ses_oc_excl_00005", "user", 1, ts_base + 40000, ts_base + 40000, json.dumps({"role": "user"})),
+                )
+                writer.execute(
+                    "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg_excl_u1", "ses_oc_excl_00005", 0, "text", None, ts_base + 40000, ts_base + 40000, json.dumps({"type": "text", "text": "排除目录机密讨论不可归档"})),
+                )
+                writer.commit()
+
+                # 确认未 checkpoint WAL 存在
+                wal_path = Path(str(db_path) + "-wal")
+                self.assertTrue(wal_path.is_file())
+                self.assertGreater(wal_path.stat().st_size, 0)
+
+                iso_env = {
+                    "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+                    "HOME": str(fake_home),
+                    "USERPROFILE": str(fake_home),
+                    "CODEX_HOME": str(fake_home / ".codex"),
+                    "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                    "DSH_HOME": str(fake_home / ".dsh"),
+                    "OPENCODE_DATA_DIR": str(oc_data),
+                    "OPENCODE_CONFIG_DIR": str(oc_cfg),
+                }
+                with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                    # 路径保护：拒绝向包含 .opencode 的目录初始化历史库
+                    oc_bad_dest = base / ".opencode" / "archive"
+                    oc_bad_dest.mkdir(parents=True)
+                    rc_bad_dest, res_bad_dest = self._run_cli([
+                        "init", "--dest", str(oc_bad_dest), "--device", "ocbox",
+                    ])
+                    self.assertEqual(rc_bad_dest, 2, res_bad_dest)
+                    self.assertEqual(res_bad_dest["error"], "unsafe_destination")
+
+                    # 首次初始化归档（OpenCode WAL 活跃未 checkpoint）
+                    rc_init, res_init = self._run_cli([
+                        "init", "--dest", str(dest_parent), "--device", "ocbox",
+                        "--project", f"fem={proj_ok}",
+                        "--exclude", str(proj_excl),
+                    ])
+                    self.assertEqual(rc_init, 0, res_init)
+                    self.assertEqual(res_init["status"], "ok", res_init)
+                    self.assertEqual(res_init["issues"], {})
+                    self.assertEqual(res_init["written"], 2, res_init)
+
+                    lib_root = dest_parent / history_store.LIBRARY
+                    oc_docs = sorted(lib_root.rglob("opencode/**/*.md"))
+                    self.assertEqual(len(oc_docs), 2, oc_docs)
+                    combined = "\n".join(p.read_text(encoding="utf-8") for p in oc_docs)
+                    self.assertIn("核对高阶间断有限元通量守恒", combined)
+                    self.assertIn("已完成数值通量守恒性核查。", combined)
+                    self.assertIn("调用工具: read", combined)
+                    self.assertIn("调用工具: grep", combined)
+                    self.assertIn("通过 project.worktree 匹配课题的网格检查提问", combined)
+                    # 脱敏与过滤核验
+                    for forbidden in (
+                        "sk-opencode1234567890abcd",
+                        "alice",
+                        "ses_oc_main_000001",
+                        "合成提示不应导出",
+                        "内部隐藏推理链绝不可导出",
+                        "secret-tool-output-999999",
+                        "内部子代理独有标记不可归档",
+                        "临时归档探针标记不可归档",
+                        "排除目录机密讨论不可归档",
+                    ):
+                        self.assertNotIn(forbidden, combined, forbidden)
+
+                    # 2. WAL 增量追加第二轮发言，sync 增量更新且无多余历史修订
+                    writer.execute(
+                        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("msg_u2", "ses_oc_main_000001", "message", 3, ts_base + 50000, ts_base + 50000, json.dumps({"role": "user"})),
+                    )
+                    writer.execute(
+                        "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("msg_u2", "ses_oc_main_000001", 0, "text", None, ts_base + 50000, ts_base + 50000, json.dumps({"type": "text", "text": "追加第二轮：校验刚度矩阵条件数"})),
+                    )
+                    writer.execute(
+                        "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("msg_a2", "ses_oc_main_000001", "message", 4, ts_base + 51000, ts_base + 51000, json.dumps({"role": "assistant"})),
+                    )
+                    writer.execute(
+                        "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("msg_a2", "ses_oc_main_000001", 0, "text", None, ts_base + 51000, ts_base + 51000, json.dumps({"type": "text", "text": "条件数处于稳定区间。"})),
+                    )
+                    writer.commit()
+
+                    rc_sync, res_sync = self._run_cli(["sync"])
+                    self.assertEqual(rc_sync, 0, res_sync)
+                    self.assertEqual(res_sync["status"], "ok", res_sync)
+                    self.assertEqual(res_sync["written"], 1, res_sync)
+                    self.assertEqual(list(lib_root.rglob("历史修订/*.md")), [])
+
+                    # 3. FTS5 search 与 since（支持 --client opencode 与短别名 --client oc）
+                    rc_srch, res_srch = self._run_cli(["search", "刚度矩阵条件数", "--client", "opencode"])
+                    self.assertEqual(rc_srch, 0, res_srch)
+                    self.assertEqual(res_srch["count"], 1, res_srch)
+
+                    rc_srch_oc, res_srch_oc = self._run_cli(["search", "刚度矩阵条件数", "--client", "oc"])
+                    self.assertEqual(rc_srch_oc, 0, res_srch_oc)
+                    self.assertEqual(res_srch_oc["count"], 1, res_srch_oc)
+
+                    before_since_snap = self._snapshot_dir(state_dir)
+                    rc_since, res_since = self._run_cli([
+                        "since", "--after", "2026-12-19", "--project", "fem", "--client", "opencode", "--with-user-turns",
+                    ])
+                    self.assertEqual(rc_since, 0, res_since)
+                    self.assertEqual(res_since["status"], "ok", res_since)
+                    self.assertEqual(res_since["count"], 2, res_since)
+                    self.assertEqual(res_since["filters"]["client"], "opencode")
+                    self.assertEqual(sorted(it["user_turn_count"] for it in res_since["items"]), [1, 2])
+                    excerpts = [t["excerpt"] for it in res_since["items"] for t in it["user_turns"]]
+                    self.assertTrue(any("追加第二轮：校验刚度矩阵条件数" in e for e in excerpts))
+                    self.assertTrue(any("通过 project.worktree 匹配课题的网格检查提问" in e for e in excerpts))
+                    self.assertFalse(any("sk-opencode1234567890abcd" in e for e in excerpts))
+
+                    rc_since_oc, res_since_oc = self._run_cli([
+                        "since", "--after", "2026-12-19", "--cwd", str(proj_ok), "--client", "oc",
+                    ])
+                    self.assertEqual(rc_since_oc, 0, res_since_oc)
+                    self.assertEqual(res_since_oc["count"], 2, res_since_oc)
+                    self.assertEqual(res_since_oc["filters"]["client"], "opencode")
+                    self.assertEqual(before_since_snap, self._snapshot_dir(state_dir))
+
+                    # 4. history_schedule 受管路径包含 OpenCode（OPENCODE_CONFIG_DIR / XDG_CONFIG_HOME / ~/.config/opencode）
+                    agy_dir = fake_home / ".gemini" / "config" / "plugins" / "user-guard" / "skills" / "cae-history" / "scripts"
+                    oc_dir = oc_cfg / "skills" / "cae-history" / "scripts"
+                    agy_dir.mkdir(parents=True, exist_ok=True)
+                    oc_dir.mkdir(parents=True, exist_ok=True)
+                    for mname in history_schedule._HISTORY_SCRIPT_BUNDLE:
+                        payload_b = f"# bundle {mname} v6.5\n".encode("utf-8")
+                        (agy_dir / mname).write_bytes(payload_b)
+                        (oc_dir / mname).write_bytes(payload_b)
+                    self.assertTrue(
+                        history_schedule._scripts_equivalent(str(oc_dir / "cae_history.py"), agy_dir / "cae_history.py")
+                    )
+            finally:
+                writer.close()
+
+            # 5. OpenCode 数据目录与配置目录 POSIX XDG 回退优先级核验
+            class _PosixOsProxy:
+                name = "posix"
+
+                def __getattr__(self, attr: str):
+                    return getattr(os, attr)
+
+            xdg_data = base / "xdg_data"
+            xdg_cfg = base / "xdg_cfg"
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"OPENCODE_DATA_DIR": "", "XDG_DATA_HOME": str(xdg_data), "OPENCODE_CONFIG_DIR": "", "XDG_CONFIG_HOME": str(xdg_cfg)},
+                    clear=False,
+                ),
+                mock.patch.object(history_core, "os", _PosixOsProxy()),
+                mock.patch.object(history_schedule, "os", _PosixOsProxy()),
+                mock.patch.object(Path, "home", return_value=fake_home),
+            ):
+                self.assertEqual(history_core._opencode_data_dir(), history_store.policy_path(xdg_data / "opencode"))
+                self.assertEqual(history_schedule._opencode_config_root(fake_home), xdg_cfg / "opencode")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"OPENCODE_DATA_DIR": "", "XDG_DATA_HOME": "", "OPENCODE_CONFIG_DIR": "", "XDG_CONFIG_HOME": ""},
+                    clear=False,
+                ),
+                mock.patch.object(Path, "home", return_value=fake_home),
+            ):
+                self.assertEqual(
+                    history_core._opencode_data_dir(),
+                    history_store.policy_path(fake_home / ".local" / "share" / "opencode"),
+                )
+                self.assertEqual(
+                    history_schedule._opencode_config_root(fake_home),
+                    fake_home / ".config" / "opencode",
+                )
+
+    def test_a15_a16_pending_packet_budget_unit_bytes_cap_and_opencode_reclassification(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-hist-a15-a16-") as tmp:
+            base = Path(tmp).resolve()
+
+            # 1. history_schedule._unit_bytes 拒绝超过 64 KiB 的单元文件
+            big_unit = base / "oversize.service"
+            big_unit.write_bytes(b"A" * (64 * 1024 + 1))
+            with self.assertRaises(ValueError):
+                history_schedule._unit_bytes(big_unit)
+
+            # 2. A15: 近上限正文经 JSON 转义后 pending/*.json 超过 MAX_DOCUMENT 但 <= MAX_PENDING_PACKET 仍可正常 queue/flush
+            dest_a15 = base / "dest_a15"
+            dest_a15.mkdir()
+            state_a15 = base / "state_a15"
+            (state_a15 / "pending").mkdir(parents=True)
+            lib_key = history_store.enroll(dest_a15, None, False)
+            cfg_a15 = {
+                "schema": 1,
+                "enabled": True,
+                "device": "box-0123456789abcdef",
+                "alias": "box",
+                "side": "win",
+                "dest": str(dest_a15),
+                "projects": {},
+                "library": lib_key,
+                "exclude": [],
+            }
+            src_origin = str(base / "src_rollout.jsonl")
+            item_a15 = {
+                "kind": "独立对话",
+                "project": "unassigned",
+                "device": cfg_a15["device"],
+                "side": cfg_a15["side"],
+                "client": "codex",
+                "stamp": "2026-12-20T01:00:00Z",
+                "month": "2026-12",
+                "key": "2026-12-20-a15test000001",
+                "_sources": [src_origin],
+            }
+            escaped_body = '"\n' * 2000  # 4000 字节纯正文，JSON 转义后约 8200+ 字节
+            self.assertEqual(len(escaped_body.encode("utf-8")), 4000)
+            with (
+                mock.patch.object(history_store, "MAX_DOCUMENT", 4096),
+                mock.patch.object(history_store, "MAX_PENDING_PACKET", 4096 * 2 + 1024),
+            ):
+                info_q = history_store.queue(state_a15, item_a15, escaped_body, False)
+                pending_files = list((state_a15 / "pending").glob("*.json"))
+                self.assertEqual(len(pending_files), 1)
+                self.assertGreater(pending_files[0].stat().st_size, 4096)
+                self.assertIn(info_q["path"], history_store.pending_paths(state_a15))
+                issues_a15: list[str] = []
+                written_a15 = history_store.flush(state_a15, cfg_a15, issues_a15)
+                self.assertEqual(written_a15, 1)
+                self.assertEqual(issues_a15, [])
+                delivered = dest_a15 / history_store.LIBRARY / info_q["path"]
+                self.assertEqual(delivered.read_text(encoding="utf-8"), escaped_body)
+
+                # 超过纯正文上限 MAX_DOCUMENT 仍严格拒绝
+                with self.assertRaises(ValueError):
+                    history_store.queue(state_a15, item_a15, "x" * 4097, False)
+
+            # 3. A16: OpenCode 项目会话接入 _project_moves 与 sources.json cache，新增子项目映射后消除跨项目重复现行副本
+            dest_a16 = base / "dest_a16"
+            dest_a16.mkdir()
+            state_a16 = base / "state_a16"
+            fake_home = base / "home_a16"
+            oc_data = base / "oc_data_a16"
+            oc_data.mkdir(parents=True)
+            parent_proj = base / "work_parent"
+            child_proj = parent_proj / "sub_fem"
+            child_proj.mkdir(parents=True)
+
+            db_path = oc_data / "opencode.db"
+            ts_base = 1797724800000
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL)")
+                con.execute(
+                    "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, "
+                    "directory TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
+                )
+                con.execute(
+                    "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+                    "role TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, "
+                    "seq INTEGER, type TEXT, synthetic INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)"
+                )
+                con.execute("INSERT INTO project VALUES ('proj_p', ?)", (str(parent_proj),))
+                # 会话 1：位于子目录 parent/sub_fem，后续新增 sub_fem 项目后须重归属至 sub_fem
+                con.execute(
+                    "INSERT INTO session_v2 VALUES ('ses_oc_child_move', 'proj_p', NULL, ?, ?, ?, NULL)",
+                    (str(child_proj), ts_base, ts_base + 2000),
+                )
+                con.execute(
+                    "INSERT INTO session_message VALUES ('m_c1', 'ses_oc_child_move', 'user', 1, ?, ?, ?)",
+                    (ts_base, ts_base, json.dumps({"role": "user"})),
+                )
+                con.execute(
+                    "INSERT INTO session_part VALUES ('m_c1', 'ses_oc_child_move', 0, 'text', 0, ?, ?, ?)",
+                    (ts_base, ts_base, json.dumps({"type": "text", "text": "子课题网格自适应唯一检索标记 A16_CHILD_TOKEN"})),
+                )
+                # 会话 2：位于父目录 parent，须保留在父项目中不被误重归属
+                con.execute(
+                    "INSERT INTO session_v2 VALUES ('ses_oc_parent_stay', 'proj_p', NULL, ?, ?, ?, NULL)",
+                    (str(parent_proj), ts_base + 5000, ts_base + 6000),
+                )
+                con.execute(
+                    "INSERT INTO session_message VALUES ('m_p1', 'ses_oc_parent_stay', 'user', 1, ?, ?, ?)",
+                    (ts_base + 5000, ts_base + 5000, json.dumps({"role": "user"})),
+                )
+                con.execute(
+                    "INSERT INTO session_part VALUES ('m_p1', 'ses_oc_parent_stay', 0, 'text', 0, ?, ?, ?)",
+                    (ts_base + 5000, ts_base + 5000, json.dumps({"type": "text", "text": "父课题保留会话标记 A16_PARENT_TOKEN"})),
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            iso_env = {
+                "UGUARD_HISTORY_STATE_DIR": str(state_a16),
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                "DSH_HOME": str(fake_home / ".dsh"),
+                "OPENCODE_DATA_DIR": str(oc_data),
+            }
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc1, res1 = self._run_cli([
+                    "init", "--dest", str(dest_a16), "--device", "ocmove", "--project", f"parent={parent_proj}",
+                ])
+                self.assertEqual(rc1, 0, res1)
+                self.assertEqual(res1["written"], 2, res1)
+                sources_cache = json.loads((state_a16 / "sources.json").read_text(encoding="utf-8"))
+                self.assertIn(history_store.digest("opencode-db", "ses_oc_child_move"), sources_cache)
+
+                # 新增子项目映射并执行 init（重归属证明）
+                rc2, res2 = self._run_cli([
+                    "init", "--dest", str(dest_a16), "--device", "ocmove", "--project", f"subfem={child_proj}",
+                ])
+                self.assertEqual(rc2, 0, res2)
+                self.assertEqual(res2["status"], "ok", res2)
+                self.assertEqual(res2["observations"].get("project_reclassified"), 1, res2)
+
+                # 检索 A16_CHILD_TOKEN 仅命中子项目的 1 条现行副本（无跨项目重复）
+                rc_s, res_s = self._run_cli(["search", "A16_CHILD_TOKEN", "--client", "opencode"])
+                self.assertEqual(rc_s, 0, res_s)
+                self.assertEqual(res_s["count"], 1, res_s)
+                self.assertIn("subfem-", res_s["items"][0]["project"])
+
+                # 父课题会话仍在 parent 中正常可见
+                rc_p, res_p = self._run_cli(["search", "A16_PARENT_TOKEN", "--client", "opencode"])
+                self.assertEqual(rc_p, 0, res_p)
+                self.assertEqual(res_p["count"], 1, res_p)
+                self.assertIn("parent-", res_p["items"][0]["project"])
+
+    def test_wave4_zstd_eof_abort_opencode_cols_redaction_stop_masks_search_status_and_systemd_noop(self) -> None:
+        import inspect
+        import stat as stat_mod
+
+        with tempfile.TemporaryDirectory(prefix="test-hist-w4-") as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "dest_w4"
+            dest.mkdir()
+            state_dir = base / "state_w4"
+            fake_home = base / "home_w4"
+            proj_ok = base / "proj_ok"
+            proj_secret = proj_ok / "forbidden_sub"
+            proj_secret.mkdir(parents=True)
+            oc_data = base / "oc_data_w4"
+            oc_data.mkdir(parents=True)
+
+            # 1. DSH .zstd 截断流（EOFError）、中途损坏帧（ZstdError）与中途超限（oversize_session）必须整场中止，严禁半截正文入队
+            dsh_sessions = fake_home / ".dsh" / "sessions"
+            (dsh_sessions / "dsh_eof_sess").mkdir(parents=True)
+            valid_dsh_prefix = (
+                json.dumps({
+                    "type": "user/message",
+                    "timestamp": "2026-12-20T01:00:00Z",
+                    "data": {"cwd": str(proj_ok), "content": "HALF_BAKED_EOF_TOKEN 绝不可写入云盘"},
+                })
+                + "\n"
+            ).encode("utf-8")
+            full_frame = zstd.compress(valid_dsh_prefix + (b'{"type":"assistant/message","data":{"content":"' + b"X" * 512 + b'"}}\n'))
+            # 截去帧尾制造未闭合截断流（触发 DecompressReader EOFError 或 ZstdError）
+            eof_zst = dsh_sessions / "dsh_eof_sess" / "session.v4.jsonl.zstd"
+            eof_zst.write_bytes(full_frame[:-6])
+
+            # 两个拼接帧：首帧合法产出 1 行，第二帧损坏，必须在产出首行后抛出 ValueError 中止整场会话
+            (dsh_sessions / "dsh_mid_corrupt").mkdir(parents=True)
+            mid_corrupt_zst = dsh_sessions / "dsh_mid_corrupt" / "session.v4.jsonl.zstd"
+            frame1 = zstd.compress(
+                (
+                    json.dumps({
+                        "type": "user/message",
+                        "timestamp": "2026-12-20T01:05:00Z",
+                        "data": {"cwd": str(proj_ok), "content": "HALF_BAKED_MID_CORRUPT_TOKEN 绝不可写入云盘"},
+                    })
+                    + "\n"
+                ).encode("utf-8")
+            )
+            mid_corrupt_zst.write_bytes(frame1 + b"\x28\xb5\x2f\xfd\xff\x00\x01corrupt_tail")
+
+            mid_issues: list[str] = []
+            gen = cae_history.decompress_zstd_lines(mid_corrupt_zst, mid_issues)
+            first_yielded = next(gen)
+            self.assertIn(b"HALF_BAKED_MID_CORRUPT_TOKEN", first_yielded)
+            with self.assertRaises(ValueError):
+                list(gen)
+            self.assertIn("unreadable_compressed", mid_issues)
+
+            # 合法 DSH 会话（同时验证 session.v4.jsonl 与 session.jsonl 固定文件名不被误脱敏）
+            (dsh_sessions / "dsh_clean_sess").mkdir(parents=True)
+            clean_dsh_zst = dsh_sessions / "dsh_clean_sess" / "session.v4.jsonl.zstd"
+            clean_dsh_zst.write_bytes(
+                zstd.compress(
+                    (
+                        json.dumps({
+                            "type": "user/message",
+                            "timestamp": "2026-12-20T01:10:00Z",
+                            "data": {
+                                "cwd": str(proj_ok),
+                                "content": "请检查 session.v4.jsonl 与 session.jsonl 的日志切分格式",
+                            },
+                        })
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            )
+
+            # 2. AGY transcript_full.jsonl：内联 </USER_REQUEST> 不提前截断，且 transcript_full 字面量不被误脱敏
+            agy_logs = (
+                fake_home
+                / ".gemini"
+                / "antigravity"
+                / "brain"
+                / "88888888-4444-4444-8888-999999999999"
+                / ".system_generated"
+                / "logs"
+            )
+            agy_logs.mkdir(parents=True)
+            (agy_logs / "transcript_full.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "timestamp": "2026-12-20T02:00:00Z",
+                        "cwd": str(proj_ok),
+                        "content": (
+                            "<USER_REQUEST>排查内联 </USER_REQUEST> 之后在 transcript_full 中的完整保留文本</USER_REQUEST>"
+                            "<ADDITIONAL_METADATA><GRILL_ME>off</GRILL_ME></ADDITIONAL_METADATA>"
+                        ),
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": "2026-12-20T02:00:05Z",
+                        "content": "已确认保留。",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            # 3. OpenCode opencode.db：表级 role、seq 排序、表级 synthetic/ignored 过滤、消息级 path.cwd 禁区排除与损坏 JSON 标记
+            oc_db = oc_data / "opencode.db"
+            ts0 = 1797811200000
+            con = sqlite3.connect(oc_db)
+            try:
+                con.execute("CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL)")
+                con.execute(
+                    "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, "
+                    "directory TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
+                )
+                con.execute(
+                    "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+                    "role TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, "
+                    "seq INTEGER, type TEXT, synthetic INTEGER, ignored INTEGER, "
+                    "time_created INTEGER, time_updated INTEGER, data TEXT)"
+                )
+                con.execute("INSERT INTO project VALUES ('proj_ok', ?)", (str(proj_ok),))
+
+                # 会话 A：仅表列声明 role，分段乱序写入但按 seq=1,2 排序，且含列级 synthetic=1 与 ignored=1 及一条损坏消息 JSON
+                con.execute(
+                    "INSERT INTO session_v2 VALUES ('oc_col_seq', 'proj_ok', NULL, ?, ?, ?, NULL)",
+                    (str(proj_ok), ts0, ts0 + 1000),
+                )
+                con.execute(
+                    "INSERT INTO session_message VALUES ('m1', 'oc_col_seq', 'user', 1, ?, ?, ?)",
+                    (ts0, ts0, "{}"),
+                )
+                # 先插入 seq=2，再插入 seq=1（相同 time_created），同时插入列级 synthetic=1 与 ignored=1
+                con.execute(
+                    "INSERT INTO session_part VALUES ('m1', 'oc_col_seq', 2, 'text', 0, 0, ?, ?, ?)",
+                    (ts0, ts0, json.dumps({"text": "SEQ_SECOND_PART"})),
+                )
+                con.execute(
+                    "INSERT INTO session_part VALUES ('m1', 'oc_col_seq', 1, 'text', 0, 0, ?, ?, ?)",
+                    (ts0, ts0, json.dumps({"text": "SEQ_FIRST_PART"})),
+                )
+                con.execute(
+                    "INSERT INTO session_part VALUES ('m1', 'oc_col_seq', 0, 'text', 1, 0, ?, ?, ?)",
+                    (ts0, ts0, json.dumps({"text": "COL_SYNTHETIC_LEAK"})),
+                )
+                con.execute(
+                    "INSERT INTO session_part VALUES ('m1', 'oc_col_seq', 3, 'text', 0, 1, ?, ?, ?)",
+                    (ts0, ts0, json.dumps({"text": "COL_IGNORED_LEAK"})),
+                )
+                con.execute(
+                    "INSERT INTO session_message VALUES ('m_bad_json', 'oc_col_seq', 'assistant', 2, ?, ?, ?)",
+                    (ts0 + 500, ts0 + 500, "{corrupt_json_payload"),
+                )
+
+                # 会话 B：会话头 directory 为允许的 proj_ok，但消息 mdata.path.cwd 切入禁区 proj_secret，必须整场排除
+                con.execute(
+                    "INSERT INTO session_v2 VALUES ('oc_msg_excl', 'proj_ok', NULL, ?, ?, ?, NULL)",
+                    (str(proj_ok), ts0 + 2000, ts0 + 3000),
+                )
+                con.execute(
+                    "INSERT INTO session_message VALUES ('me1', 'oc_msg_excl', 'user', 1, ?, ?, ?)",
+                    (ts0 + 2000, ts0 + 2000, json.dumps({"role": "user", "path": {"cwd": str(proj_secret)}})),
+                )
+                con.execute(
+                    "INSERT INTO session_part VALUES ('me1', 'oc_msg_excl', 1, 'text', 0, 0, ?, ?, ?)",
+                    (ts0 + 2000, ts0 + 2000, json.dumps({"text": "FORBIDDEN_MSG_PATH_CWD_LEAK"})),
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            # 4. 预先创建空的 state/redactions 目录（无 stop-masks.json），验证 load_stop_masks 与 init/sync 不抛 FileNotFoundError
+            (state_dir / "redactions").mkdir(parents=True, exist_ok=True)
+            self.assertEqual(history_store.load_stop_masks(state_dir / "redactions" / "stop-masks.json"), {})
+
+            iso_env = {
+                "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                "DSH_HOME": str(fake_home / ".dsh"),
+                "OPENCODE_DATA_DIR": str(oc_data),
+            }
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_init, res_init = self._run_cli([
+                    "init",
+                    "--dest",
+                    str(dest),
+                    "--device",
+                    "w4box",
+                    "--project",
+                    f"w4p={proj_ok}",
+                    "--exclude",
+                    str(proj_secret),
+                ])
+                self.assertEqual(rc_init, 0, res_init)
+                self.assertIn("unreadable_compressed", res_init["issues"])
+                self.assertIn("invalid_sqlite_message", res_init["issues"])
+
+                # 含损坏 JSON 的 OpenCode 会话不得标为 _clean 写入 sources.json
+                sources_data = json.loads((state_dir / "sources.json").read_text(encoding="utf-8"))
+                self.assertNotIn(history_store.digest("opencode-db", "oc_col_seq"), sources_data)
+
+                lib_root = dest / history_store.LIBRARY
+                all_md = "\n".join(p.read_text(encoding="utf-8") for p in lib_root.rglob("*.md"))
+                self.assertNotIn("HALF_BAKED_EOF_TOKEN", all_md)
+                self.assertNotIn("HALF_BAKED_MID_CORRUPT_TOKEN", all_md)
+                self.assertNotIn("COL_SYNTHETIC_LEAK", all_md)
+                self.assertNotIn("COL_IGNORED_LEAK", all_md)
+                self.assertNotIn("FORBIDDEN_MSG_PATH_CWD_LEAK", all_md)
+                self.assertIn("session.v4.jsonl 与 session.jsonl", all_md)
+                self.assertIn("排查内联 </USER_REQUEST> 之后在 transcript_full 中的完整保留文本", all_md)
+                self.assertLess(all_md.index("SEQ_FIRST_PART"), all_md.index("SEQ_SECOND_PART"))
+
+                # 5. search 空字节拦截（退出码 2）与 WAL 旁文件拒绝（_open_readonly -> index_unreadable，退出码 1）
+                rc_nul, res_nul = self._run_cli(["search", "SEQ\x00FIRST"])
+                self.assertEqual(rc_nul, 2, res_nul)
+                self.assertEqual(res_nul["error"], "invalid_query")
+
+                wal_sidecar = state_dir / "index.sqlite3-wal"
+                wal_sidecar.write_bytes(b"unexpected-wal")
+                try:
+                    rc_wal_s, res_wal_s = self._run_cli(["search", "SEQ_FIRST_PART"])
+                    self.assertEqual(rc_wal_s, 1, res_wal_s)
+                    self.assertEqual(res_wal_s["status"], "index_unreadable")
+                finally:
+                    wal_sidecar.unlink()
+
+                # 6. status 不争抢 history.lock，且在 disable 后仍如实返回 enabled=False 状态摘要
+                with core.advisory_file_lock(state_dir / "history.lock", timeout_sec=1.0, dir_mode=0o700):
+                    rc_st_locked, res_st_locked = self._run_cli(["status"])
+                self.assertEqual(rc_st_locked, 0, res_st_locked)
+                self.assertIs(res_st_locked["enabled"], True)
+
+                rc_dis, res_dis = self._run_cli(["disable"])
+                self.assertEqual(rc_dis, 0, res_dis)
+                self.assertEqual(res_dis["status"], "disabled")
+
+                with core.advisory_file_lock(state_dir / "history.lock", timeout_sec=1.0, dir_mode=0o700):
+                    rc_st_dis, res_st_dis = self._run_cli(["status"])
+                self.assertEqual(rc_st_dis, 0, res_st_dis)
+                self.assertIs(res_st_dis["enabled"], False)
+                self.assertIn("pending", res_st_dis)
+
+            # 7. PII 与凭据脱敏规则核验：保留 10.2.0 三段版本号，遮蔽四段内网/CGNAT/链路本地 IP、MAC、闭合定界符路径及 ya29./ASIA/passwd
+            win_u = "C:\\" + "Users\\"
+            nix_h = "/" + "home/"
+            mac_u = "/" + "Users/"
+            wsl_h = "//wsl.localhost/Ubuntu/" + "home/"
+            redact_sample = (
+                "ver=10.2.0 tag=v10.15.7 public_cgnat_edge=100.63.1.1/100.128.1.1 "
+                "priv10=10.20.30.40 loop=127.0.0.1 ts_ip=100.100.12.34 ll=169.254.169.254 "
+                "mac1=00:1a:2b:3c:4d:5e mac2=AA-BB-CC-DD-EE-FF "
+                f'code=`{win_u}alice` json={{"home":"{nix_h}bob"}} list=[\'{mac_u}carol\', {wsl_h}dave;] '
+                "oauth=ya29.a0AfH6SMBx1234567890_token sts=ASIA0123456789ABCDEF db_passwd=S3cr3tPass!"
+            )
+            redacted = history_store.redact(redact_sample)
+            self.assertIn("ver=10.2.0", redacted)
+            self.assertIn("tag=v10.15.7", redacted)
+            self.assertIn("100.63.1.1/100.128.1.1", redacted)
+            for secret_piece in (
+                "10.20.30.40",
+                "127.0.0.1",
+                "100.100.12.34",
+                "169.254.169.254",
+                "00:1a:2b:3c:4d:5e",
+                "AA-BB-CC-DD-EE-FF",
+                "alice",
+                "bob",
+                "carol",
+                "dave",
+                "ya29.a0AfH6SMBx",
+                "ASIA0123456789ABCDEF",
+                "S3cr3tPass!",
+            ):
+                self.assertNotIn(secret_piece, redacted, secret_piece)
+            self.assertIn("`[REDACTED]`", redacted)
+            self.assertIn('{"home":"[REDACTED]"}', redacted)
+            self.assertIn("['[REDACTED]', [REDACTED];]", redacted)
+
+            # 8. checked_write 使用 mode=0o700 创建各级目录，且 _cloud_atomic_write_bytes 兼容不支持 chmod 的虚拟云盘挂载点
+            fuse_dest = base / "My Drive" / "fuse_parent"
+            fuse_dest.mkdir(parents=True)
+            fuse_key = history_store.enroll(fuse_dest, None, False)
+            fuse_cfg = {
+                "schema": 1,
+                "enabled": True,
+                "device": "box-0123456789abcdef",
+                "alias": "box",
+                "side": "linux",
+                "dest": str(fuse_dest),
+                "projects": {},
+                "library": fuse_key,
+                "include_dsh_headless": False,
+                "exclude": [],
+            }
+            mkdir_modes: list[int] = []
+            orig_mkdir = Path.mkdir
+
+            def _spy_mkdir(path_self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+                mkdir_modes.append(mode)
+                orig_mkdir(path_self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+            with mock.patch.object(Path, "mkdir", _spy_mkdir):
+                history_store.checked_write(
+                    fuse_cfg,
+                    "独立对话/box-0123456789abcdef/linux/codex/2026-12/fuse_doc.md",
+                    b"# fuse ok\n",
+                )
+            self.assertTrue(mkdir_modes)
+            self.assertTrue(all(m == 0o700 for m in mkdir_modes), mkdir_modes)
+
+            # 模拟 POSIX FUSE 挂载层固定返回 0o755 且忽略 chmod：云盘路径仍允许合法写入
+            fuse_doc_path = fuse_dest / history_store.LIBRARY / "独立对话/box-0123456789abcdef/linux/codex/2026-12/fuse_doc.md"
+
+            class _FuseDirStat:
+                st_mode = stat_mod.S_IFDIR | 0o755
+                st_uid = 1000
+                st_file_attributes = 0
+
+            class _FusePosixOs:
+                name = "posix"
+
+                @staticmethod
+                def getuid() -> int:
+                    return 1000
+
+                @staticmethod
+                def chmod(_p, _m) -> None:
+                    return None
+
+                def __getattr__(self, attr: str):
+                    return getattr(os, attr)
+
+            orig_lstat = Path.lstat
+
+            def _fuse_lstat(p: Path):
+                clean_p = core.strip_win_extended_drive(p).resolve()
+                if clean_p == fuse_doc_path.parent.resolve():
+                    return _FuseDirStat()
+                return orig_lstat(p)
+
+            with (
+                mock.patch.object(history_store, "os", _FusePosixOs()),
+                mock.patch.object(core, "os", _FusePosixOs()),
+                mock.patch.object(history_store, "_virtual_drive", return_value=True),
+                mock.patch.object(Path, "lstat", _fuse_lstat),
+            ):
+                history_store._cloud_atomic_write_bytes(fuse_doc_path, b"# fuse chmod unsupported ok\n")
+            self.assertEqual(fuse_doc_path.read_bytes(), b"# fuse chmod unsupported ok\n")
+
+            # 9. history_schedule._systemd install 等价且 active 时无操作返回，且 _scripts_equivalent 拒绝缺失同目录模块的单文件目录
+            bare_a = fake_home / ".gemini" / "config" / "plugins" / "user-guard" / "skills" / "cae-history" / "scripts"
+            bare_b = fake_home / ".codex" / "skills" / "cae-history" / "scripts"
+            bare_a.mkdir(parents=True, exist_ok=True)
+            bare_b.mkdir(parents=True, exist_ok=True)
+            (bare_a / "cae_history.py").write_bytes(b"# bare\n")
+            (bare_b / "cae_history.py").write_bytes(b"# bare\n")
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                self.assertFalse(
+                    history_schedule._scripts_equivalent(str(bare_b / "cae_history.py"), bare_a / "cae_history.py")
+                )
+                for mname in history_schedule._HISTORY_SCRIPT_BUNDLE:
+                    (bare_a / mname).write_bytes(f"# full {mname}\n".encode("utf-8"))
+                    (bare_b / mname).write_bytes(f"# full {mname}\n".encode("utf-8"))
+                self.assertTrue(
+                    history_schedule._scripts_equivalent(str(bare_b / "cae_history.py"), bare_a / "cae_history.py")
+                )
+
+                py_posix = base / "py_posix" / "python3.14"
+                py_posix.parent.mkdir(parents=True, exist_ok=True)
+                py_posix.write_bytes(b"stub")
+                xdg_sd = base / "xdg_sd"
+                unit_dir = xdg_sd / "systemd" / "user"
+                unit_dir.mkdir(parents=True, exist_ok=True)
+                with (
+                    mock.patch.dict(os.environ, {**iso_env, "XDG_CONFIG_HOME": str(xdg_sd)}, clear=False),
+                    mock.patch.object(history_schedule.sys, "executable", str(py_posix)),
+                ):
+                    t_name, _ = history_schedule._identity(bare_a / "cae_history.py")
+                    svc_p = unit_dir / f"{t_name}.service"
+                    tmr_p = unit_dir / f"{t_name}.timer"
+                    equiv_svc_bytes = (
+                        history_schedule._SERVICE_UNIT_PREFIX
+                        + " ".join([
+                            history_schedule._unit_arg(str(py_posix)),
+                            "-B -X utf8",
+                            history_schedule._unit_arg(str(bare_b / "cae_history.py")),
+                            "sync",
+                        ])
+                        + "\n"
+                    ).encode("utf-8")
+                    svc_p.write_bytes(equiv_svc_bytes)
+                    tmr_p.write_bytes(history_schedule._timer({"interval_minutes": 300, "daily": None}))
+                    ctl_calls: list[list[str]] = []
+
+                    def _spy_ctl(cmd_list: list[str]) -> str:
+                        ctl_calls.append(list(cmd_list))
+                        return "active\n"
+
+                    with mock.patch.object(history_schedule, "_invoke", side_effect=_spy_ctl):
+                        sd_noop = history_schedule._systemd("install", bare_a / "cae_history.py", False)
+                    self.assertEqual(sd_noop["state"], "active")
+                    self.assertIs(sd_noop["needs_upgrade"], False)
+                    self.assertEqual(svc_p.read_bytes(), equiv_svc_bytes, "跨端等价且已激活的服务单元不得被覆写")
+                    self.assertFalse(any("daemon-reload" in c or "enable" in c for c in ctl_calls), ctl_calls)
+
+            # 10. transcript_events.tool_calls 已清理未使用的 include_summary 参数与汇总字段分支
+            self.assertNotIn("include_summary", inspect.signature(transcript_events.tool_calls).parameters)
+            self.assertEqual(list(transcript_events.tool_calls({"calledToolsInTurn": ["ask_question"]})), [])
+
+    def test_subagent_receipt_companion_md_skipped_without_exclude(self) -> None:
+        """课题仓含 .agents/subagent_receipts/xxx.{json,md,stream.jsonl} 且未配置 exclude 时 init/sync 返回 status=='ok' 且 issues=={}。"""
+        with tempfile.TemporaryDirectory(prefix="test-hist-rcpt-md-") as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "gdrive_dest"
+            dest.mkdir()
+            state_dir = base / "local_state"
+            fake_home = base / "home"
+            oc_data = base / "oc_data"
+            proj_dir = base / "proj_cfd_work"
+            for d in (
+                fake_home / ".claude" / "projects" / "p1",
+                fake_home / ".codex",
+                fake_home / ".dsh",
+                oc_data,
+                proj_dir / ".cae",
+                proj_dir / "handoff",
+                proj_dir / ".agents" / "subagent_receipts",
+                proj_dir / "state" / "receipts",
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            (proj_dir / ".cae" / "project_anchors.md").write_text("# 课题活档案\n\n周期通量基准。\n", encoding="utf-8")
+            (proj_dir / "handoff" / "stage1.md").write_text("# 阶段交接\n\n已完成一阶迎风核对。\n", encoding="utf-8")
+
+            rcpt_dir = proj_dir / ".agents" / "subagent_receipts"
+            (rcpt_dir / "14b78708.json").write_text(
+                json.dumps({
+                    "receipt_id": "14b78708",
+                    "summary": "已完成离散通量周期守恒残差核算",
+                    "exit_code": 0,
+                    "timestamp": "2026-12-20T10:00:00Z",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (rcpt_dir / "14b78708.md").write_text("# 子代理答复正文\n\n非 JSON 伴生 Markdown 报告。\n", encoding="utf-8")
+            (rcpt_dir / "14b78708.stream.jsonl").write_text('{"type":"text","text":"OK"}\n', encoding="utf-8")
+
+            state_rcpt_dir = proj_dir / "state" / "receipts"
+            (state_rcpt_dir / "25c89819.json").write_text(
+                json.dumps({
+                    "receipt_id": "25c89819",
+                    "summary": "已完成状态回执复核",
+                    "exit_code": 0,
+                    "timestamp": "2026-12-20T10:05:00Z",
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (state_rcpt_dir / "25c89819.md").write_text("# 状态回执伴生说明\n", encoding="utf-8")
+            (state_rcpt_dir / "25c89819.stream.jsonl").write_text('{"type":"done"}\n', encoding="utf-8")
+
+            iso_env = {
+                "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "APPDATA": str(fake_home / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(fake_home / "AppData" / "Local"),
+                "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                "DSH_HOME": str(fake_home / ".dsh"),
+                "OPENCODE_DATA_DIR": str(oc_data),
+            }
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_init, res_init = self._run_cli([
+                    "init",
+                    "--dest",
+                    str(dest),
+                    "--device",
+                    "rcptbox",
+                    "--project",
+                    f"cfd={proj_dir}",
+                ])
+                self.assertEqual(rc_init, 0, res_init)
+                self.assertEqual(res_init["status"], "ok", res_init)
+                self.assertEqual(res_init["issues"], {}, res_init)
+                self.assertEqual(res_init["written"], 4, res_init)
+
+                (rcpt_dir / "36d9a92a.json").write_text(
+                    json.dumps({
+                        "receipt_id": "36d9a92a",
+                        "summary": "已完成增量回执同步校验",
+                        "exit_code": 0,
+                        "timestamp": "2026-12-20T10:10:00Z",
+                    }, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                (rcpt_dir / "36d9a92a.md").write_text("# 增量伴生 Markdown\n", encoding="utf-8")
+                (rcpt_dir / "36d9a92a.stream.jsonl").write_text('{"type":"done"}\n', encoding="utf-8")
+
+                rc_sync, res_sync = self._run_cli(["sync"])
+                self.assertEqual(rc_sync, 0, res_sync)
+                self.assertEqual(res_sync["status"], "ok", res_sync)
+                self.assertEqual(res_sync["issues"], {}, res_sync)
+                self.assertEqual(res_sync["written"], 1, res_sync)
+
+                lib_root = dest / history_store.LIBRARY
+                archived_md = "\n".join(p.read_text(encoding="utf-8") for p in lib_root.rglob("*.md"))
+                self.assertIn("已完成离散通量周期守恒残差核算", archived_md)
+                self.assertIn("已完成状态回执复核", archived_md)
+                self.assertIn("已完成增量回执同步校验", archived_md)
+                self.assertIn("已完成一阶迎风核对", archived_md)
+                self.assertNotIn("非 JSON 伴生 Markdown 报告", archived_md)
+
+                # 真实损坏的 .json 回执仍须失败闭合并计入 unreadable_project_document
+                (rcpt_dir / "corrupt.json").write_text("{broken-json", encoding="utf-8")
+                rc_bad, res_bad = self._run_cli(["sync"])
+                self.assertEqual(rc_bad, 0, res_bad)
+                self.assertEqual(res_bad["status"], "partial", res_bad)
+                self.assertEqual(res_bad["issues"].get("unreadable_project_document"), 1, res_bad)
 
 
 if __name__ == "__main__":

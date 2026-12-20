@@ -5,38 +5,47 @@ mechanisms:
   - subspace_and_splitting
 facets:
   - algebra_operator
-  - continuous_dae_pde
   - diff_geom_measure
+  - functional_metric_space
   - logic_identifiability
   - param_manifold_nlp
-  - quantum_operator
 throughlines:
   - error_residual
+  - finite_machine
   - knowability
 concept_cids:
-  - h_14b7fbb1f427
+  - h_ff37f7224b25
   - h_329cac2f3577
-  - h_c251c47a294a
-  - h_b170913cc7db
-  - h_2a05c0307f7b
-  - h_e3ba137ca5e5
-  - h_242e04334352
-  - h_b2e0ca9298cf
+  - h_8ea8ed2415f0
+  - h_03cc434b9b5c
+  - h_501bfcc468b2
+  - h_a7ace99d6cb1
+  - h_237f8bdffb7b
+  - h_167914706aa2
+  - h_86467109972b
+  - h_698c9a838bb8
+  - h_9e7627febe6d
 case_ids:
   - CAE-AX-0028
   - CAE-AX-0029
   - CAE-AX-0030
   - CAE-AX-0031
   - CAE-AX-0098
+  - CAE-AX-0143
 lean_theorems:
   - CaeAxioms.Core.nonzero_commutator_breaks_operator_exchange
   - CaeAxioms.Core.post_step_splitting_ejects_fixed_point
   - CaeAxioms.Witnesses.post_filter_shifts_fixed_point_with_step_size
   - CaeAxioms.Witnesses.dg_zeroth_moment_eq_unmodified_yet_trajectory_coupled
   - CaeAxioms.Witnesses.saddle_pressure_residual_zero_not_divergence_free
+  - CaeAxioms.Core.equivariant_zero_kernel_unique_root_preserves_symmetry
   - CaeAxioms.Core.equivariant_unique_solution_preserves_symmetry
   - CaeAxioms.Witnesses.equivariant_symmetry_breaking_double_root_witness
-  - CaeAxioms.Generated.thm_h_b2e0ca9298cf
+  - CaeAxioms.Generated.thm_h_167914706aa2
+  - CaeAxioms.Core.zeroth_mode_unfiltered_conservation_direct_sum
+  - CaeAxioms.Generated.thm_h_9e7627febe6d
+  - CaeAxioms.Witnesses.dg_zeroth_mode_unfiltered_direct_sum_conservation_witness
+  - CaeAxioms.Witnesses.coupled_all_mode_post_filter_breaks_zeroth_conservation_witness
 verification_status: "KERNEL_VERIFIED"
 ---
 
@@ -48,16 +57,16 @@ verification_status: "KERNEL_VERIFIED"
 
 ### 1. 形式签名与前提域
 
-- `OperatorCommutatorSpec X G`：状态空间 $X$、可消去交换加法群 $(G, +, 0, -)$、两个算子 $A, B : X \to X$ 以及满足同一性的群值状态差 $\mathrm{diff} : X \times X \to G$（$\mathrm{diff}(x, y) = 0 \iff x = y$）。交换子定义为：
+- `OperatorCommutatorSpec X G A`（其中 `A : AdditiveCancelGroup G`）：状态空间 $X$、可消去交换加法群 $(G, +, 0, -)$、两个算子 $A, B : X \to X$ 以及满足同一性的群值状态差 $\mathrm{diff} : X \times X \to G$（$\mathrm{diff}(x, y) = 0 \iff x = y$）。交换子定义为：
 
 $$\mathcal{C}_{B,A}(u) := \mathrm{diff}\bigl(B(A(u)),\, A(B(u))\bigr)$$
 
-- `PostStepSplittingSpec`：主演化算子 $A$ 存在不动点 $u^*$（$A(u^*) = u^*$），步后修正算子 $B$ 满足 $\mathrm{diff}(B(u^*), u^*) \neq 0$。
+- `PostStepSplittingSpec`：主演化算子 $A$ 在 $u^*$ 处满足不动点条件 $A(u^*) = u^*$，步后修正算子 $B$ 与 $A$ 构成非对易复合对（不含对 $B(u^*) \neq u^*$ 的前置假定）。
 
 ### 2. 定理与纵向推导关系
 
 - **非零交换子阻断复合换序**（`CaeAxioms.Core.nonzero_commutator_breaks_operator_exchange`）：$\mathcal{C}_{B,A}(u) \neq 0 \Longrightarrow B(A(u)) \neq A(B(u))$。
-- **步后非恒等算子逐出原不动点**（`CaeAxioms.Core.post_step_splitting_ejects_fixed_point`，`CAE-AX-0028`）：由 $A(u^*) = u^*$ 与 $\mathrm{diff}(B(u^*), u^*) \neq 0$ 导出 $B(A(u^*)) \neq u^*$。当主步进算子含时间步长参数 $A_{\Delta t}(u) = u + \Delta t \cdot R(u)$ 而步后算子 $B$ 为定常偏移时，新复合不动点方程 $B(u + \Delta t \cdot R(u)) = u$ 显式依赖 $\Delta t$。
+- **步后非交换分裂算子逐出原不动点**（`CaeAxioms.Core.post_step_splitting_ejects_fixed_point`，`CAE-AX-0028`）：由 $A(u^*) = u^*$ 与该处非零交换子 $\mathcal{C}_{B,A}(u^*) \neq 0$ 出发，导出 $B(A(u^*)) \neq A(B(u^*))$ 并经反证法证得 $B(A(u^*)) \neq u^*$。当主步进算子含时间步长参数 $A_{\Delta t}(u) = u + \Delta t \cdot R(u)$ 而步后算子 $B$ 为定常偏移时，新复合不动点方程 $B(u + \Delta t \cdot R(u)) = u$ 显式依赖 $\Delta t$。
 
 ### 3. 构造性反模型与佯谬坐标分解表
 
@@ -83,12 +92,14 @@ $$E(s_0, s_1) = (s_0 + s_1,\, s_1), \qquad F_\alpha(s_0, s_1) = (s_0,\, s_1 - \a
 ### 2. 定理与纵向推导关系
 
 - $\forall \alpha, s,\ (F_\alpha(s))_0 = s_0$ 仅刻画单步方程行结构；由于 $F_\alpha \circ E \neq E \circ F_\alpha$，高阶分量衰减在第 2 步起经耦合项 $s_0 + s_1$ 回传至零阶分量，单步不变性不蕴涵多步轨迹不变性。
+- **零阶常数模态无滤波守恒与高阶核空间耗散直和解耦**（`CaeAxioms.Core.ZerothModeFilterDecouplingSpec`、`CaeAxioms.Core.zeroth_mode_unfiltered_conservation_direct_sum`、`CaeAxioms.Generated.thm_h_9e7627febe6d`，`CAE-AX-0143`）：依托保零幂等线性投影将离散空间直和分解为零阶常数像空间与高阶零均值核空间后，仅对高阶核空间分量施加阻尼耗散在单步内精确保持零阶守恒均值与常数检验模态配对不变，而跨模态耦合的全模态步后滤波直接破坏单步零阶守恒。
 
 ### 3. 构造性反模型与佯谬坐标分解表
 
 | 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
 | --- | --- | --- | --- |
 | `CAE-AX-0030` | `paradox` | `equation_vs_trajectory` | 单步方程形式与多步复合轨迹消解：`CaeAxioms.Witnesses.dg_zeroth_moment_eq_unmodified_yet_trajectory_coupled`——初值 $(0, 2)$ 执行两步 $(F_\alpha \circ E)^2(0, 2)$；$\alpha = 0$ 时轨迹 $(0, 2) \mapsto (2, 2) \mapsto (4, 2)$（零阶分量 $4$）；$\alpha = 1$ 时轨迹 $(0, 2) \mapsto (2, 0) \mapsto (2, 0)$（零阶分量 $2 \neq 4$），而单步恒有 $(F_\alpha(s))_0 = s_0$ |
+| `CAE-AX-0143` | `positive` | `—` | 零阶常数模态无滤波守恒与高阶核空间耗散直和解耦：`CaeAxioms.Core.zeroth_mode_unfiltered_conservation_direct_sum`、`CaeAxioms.Generated.thm_h_9e7627febe6d`、`CaeAxioms.Witnesses.dg_zeroth_mode_unfiltered_direct_sum_conservation_witness` 对比 `CaeAxioms.Witnesses.coupled_all_mode_post_filter_breaks_zeroth_conservation_witness`——直和核空间阻尼在 $(4, 6)$ 上精确保持零阶均值 $4 = 4$ 并衰减高阶平方能量 $9 < 36$，而全模态耦合滤波令零阶守恒分量漂移 $4 \to 1$（净亏损 $-3 \neq 0$） |
 
 ### 4. 核验判据
 
@@ -126,10 +137,10 @@ $$B(u) = \underbrace{\bigl(B(u^*) - \tilde{S}(p)\bigr)}_{\text{压力方程残�
 
 ### 1. 定理与核验边界
 
-- **等变唯一解保对称与多解对称破缺**（`CaeAxioms.Core.equivariant_unique_solution_preserves_symmetry`、`CaeAxioms.Witnesses.equivariant_symmetry_breaking_double_root_witness`，`CAE-AX-0098`）：算子与方程满足群等变性仅在解唯一的前提下导出解落在对称不动点子空间内；一旦缺失全局唯一性前提，对称问题仍可产生非对称解支且对称子空间本身无解。
+- **等变唯一解保对称与多解对称破缺**（`CaeAxioms.Core.EquivariantZeroKernelSpec`、`CaeAxioms.Core.equivariant_zero_kernel_unique_root_preserves_symmetry`、`CaeAxioms.Core.equivariant_unique_solution_preserves_symmetry`、`CaeAxioms.Witnesses.equivariant_symmetry_breaking_double_root_witness`，`CAE-AX-0098`）：算子与方程满足群等变性仅在零核解唯一的前提下导出解落在对称不动点子空间内；一旦缺失全局唯一性前提，对称问题仍可产生非对称解支且对称子空间本身无解。
 
 ### 2. 构造性反模型与佯谬坐标分解表
 
 | 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
 | --- | --- | --- | --- |
-| `CAE-AX-0098` | `counterexample` | `target_claim` | 非线性等变方程在缺乏全局唯一性时发生对称破缺且对称子空间无解：`CaeAxioms.Core.equivariant_unique_solution_preserves_symmetry`、`CaeAxioms.Witnesses.equivariant_symmetry_breaking_double_root_witness`、`CaeAxioms.Generated.thm_h_b2e0ca9298cf`——等变算子唯一解对称保持定理与整数双根方程 u^2-1=0 对称不动点无解反例 |
+| `CAE-AX-0098` | `counterexample` | `target_claim` | 非线性等变方程在缺乏全局唯一性时发生对称破缺且对称子空间无解：`CaeAxioms.Core.equivariant_zero_kernel_unique_root_preserves_symmetry`、`CaeAxioms.Core.equivariant_unique_solution_preserves_symmetry`、`CaeAxioms.Witnesses.equivariant_symmetry_breaking_double_root_witness`、`CaeAxioms.Generated.thm_h_167914706aa2`——等变算子唯一解对称保持定理与整数双根方程 $u^2 - 1 = 0$ 对称不动点无解反例 |

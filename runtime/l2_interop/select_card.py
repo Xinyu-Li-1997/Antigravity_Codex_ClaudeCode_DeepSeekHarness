@@ -7,7 +7,9 @@ from __future__ import annotations
 import datetime
 import html
 import json
+import os
 import secrets
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,9 @@ from typing import Any
 try:
     from runtime.l0_core import core
     from runtime.l2_interop import catalog
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     import catalog  # type: ignore[no-redef]
     import core  # type: ignore[no-redef]
 
@@ -24,6 +28,7 @@ _CLIENT_LABELS = {
     "codex": "Codex CLI (codex)",
     "claude": "Claude Code (claude)",
     "dsh": "DeepSeek Harness (dsh)",
+    "opencode": "OpenCode (opencode)",
 }
 
 _PRESETS = [
@@ -34,31 +39,74 @@ _PRESETS = [
 ]
 
 
+def _sanitize_fleet_for_html(fleet: dict[str, Any]) -> dict[str, Any]:
+    """仅向离线选型卡脚本序列化五端模型与挡位清单，剥离 CC Switch 明细、凭据来源与本机路径元数据。"""
+    safe_clients: dict[str, Any] = {}
+    raw_clients = fleet.get("clients") if isinstance(fleet.get("clients"), dict) else {}
+    for cid in catalog.CLIENTS:
+        info = raw_clients.get(cid)
+        if not isinstance(info, dict):
+            continue
+        safe_clients[cid] = {
+            "installed": bool(info.get("installed")),
+            "cli_version": str(info.get("cli_version") or ""),
+            "auth_ready": bool(info.get("auth_ready")),
+            "models": [
+                {
+                    "slug": str(m.get("slug") or ""),
+                    "display": str(m.get("display") or ""),
+                    "source": str(m.get("source") or ""),
+                    "efforts": list(m.get("efforts") or []),
+                    "active": bool(m.get("active")),
+                }
+                for m in (info.get("models") or [])
+                if isinstance(m, dict)
+            ],
+        }
+    return {
+        "timestamp": str(fleet.get("timestamp") or ""),
+        "clients": safe_clients,
+    }
+
+
 def _render_html(fleet: dict[str, Any]) -> str:
-    payload_json = json.dumps(fleet, ensure_ascii=False).replace("</", "<\\/")
+    sanitized = _sanitize_fleet_for_html(fleet)
+    payload_json = json.dumps(sanitized, ensure_ascii=False).replace("</", "<\\/")
     cards_html: list[str] = []
     for cid in catalog.CLIENTS:
-        info = fleet["clients"].get(cid, {})
+        info = sanitized["clients"].get(cid, {})
         installed = bool(info.get("installed"))
         auth_ok = bool(info.get("auth_ready"))
         badge = "就绪" if (installed and auth_ok) else ("缺凭据" if installed else "未安装")
         badge_cls = "ok" if (installed and auth_ok) else ("warn" if installed else "err")
         ver = html.escape(str(info.get("cli_version") or "未知"))
-        hint = html.escape(str(info.get("auth_hint") or ""))
+        hint = "已就绪" if auth_ok else "待认证"
         models = info.get("models") or []
-        opts = []
-        for m in models:
-            slug = html.escape(str(m.get("slug") or ""))
-            tag = " [当前]" if m.get("active") else ""
-            opts.append(f'<option value="{slug}">{slug}{tag}</option>')
+        opts: list[str] = []
+        if cid == "opencode" and any("/" in str(m.get("slug") or "") for m in models):
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for m in models:
+                raw_slug = str(m.get("slug") or "")
+                prov = raw_slug.split("/", 1)[0] if "/" in raw_slug else "default"
+                grouped.setdefault(prov, []).append(m)
+            for prov, items in grouped.items():
+                group_opts = []
+                for m in items:
+                    slug = html.escape(str(m.get("slug") or ""))
+                    tag = " [当前]" if m.get("active") else ""
+                    group_opts.append(f'<option value="{slug}">{slug}{tag}</option>')
+                opts.append(f'<optgroup label="{html.escape(prov)}">{"".join(group_opts)}</optgroup>')
+        else:
+            for m in models:
+                slug = html.escape(str(m.get("slug") or ""))
+                tag = " [当前]" if m.get("active") else ""
+                opts.append(f'<option value="{slug}">{slug}{tag}</option>')
         if not opts:
             opts.append('<option value="">（沿用客户端默认）</option>')
-        preset_opts = []
-        for k, v in _PRESETS:
-            if cid == "dsh" and k == "clean":
-                preset_opts.append('<option value="clean" disabled>clean - DSH 暂不支持禁用技能</option>')
-            else:
-                preset_opts.append(f'<option value="{k}">{k} - {html.escape(v)}</option>')
+        preset_opts = [
+            f'<option value="{k}">{k} - {html.escape(v)}</option>'
+            for k, v in _PRESETS
+        ]
         cards_html.append(
             f"""
             <section class="card" data-client="{cid}">
@@ -71,7 +119,9 @@ def _render_html(fleet: dict[str, Any]) -> str:
               <label>推理挡位：
                 <select class="sel-effort">
                   <option value="">默认</option>
+                  <option value="none">none</option>
                   <option value="off">off</option>
+                  <option value="minimal">minimal</option>
                   <option value="low">low</option>
                   <option value="medium">medium</option>
                   <option value="high">high</option>
@@ -119,8 +169,8 @@ def _render_html(fleet: dict[str, Any]) -> str:
 </style>
 </head>
 <body>
-  <h1>四端实时跨端选型卡</h1>
-  <p class="sub">探测时间：{html.escape(str(fleet.get("timestamp") or ""))} ｜ 本页完全离线，选好后复制下方一行短指令回复主会话即可。</p>
+  <h1>五端实时跨端选型卡</h1>
+  <p class="sub">探测时间：{html.escape(str(sanitized.get("timestamp") or ""))} ｜ 本页完全离线，选好后复制下方一行短指令回复主会话即可。</p>
   <div class="grid">{''.join(cards_html)}</div>
   <div id="result">
     <strong>已选组合（复制后直接发回对话）：</strong>
@@ -170,6 +220,59 @@ def _render_html(fleet: dict[str, Any]) -> str:
 """
 
 
+_MAX_SHORT_LINE_BYTES = 197
+
+
+def _try_format_short_line(uri: str, ready: list[str], fallback_path: Path) -> str | None:
+    status_tag = "/".join(ready) if ready else "none"
+    clean_fallback = str(core.strip_win_extended_drive(fallback_path.resolve()))
+    for candidate in (
+        f"{uri} [ready:{status_tag}]",
+        f"{uri} [{status_tag}]",
+        f"{uri} [r:{len(ready)}]",
+        uri,
+        clean_fallback,
+    ):
+        if len(candidate.encode("utf-8")) <= _MAX_SHORT_LINE_BYTES:
+            return candidate
+    return None
+
+
+def _format_short_line(uri: str, ready: list[str], fallback_path: Path) -> str:
+    line = _try_format_short_line(uri, ready, fallback_path)
+    if line is None:
+        clean_fallback = str(core.strip_win_extended_drive(fallback_path.resolve()))
+        raise RuntimeError(f"选型卡输出路径超过 {_MAX_SHORT_LINE_BYTES} 字节，拒绝截断文件名: {clean_fallback}")
+    return line
+
+
+def _check_managed_temp_dir(target_dir: Path, *, strict: bool) -> bool:
+    if not core.is_safe_local_path(target_dir):
+        if strict:
+            raise ValueError(f"临时选型卡目录路径不安全: {target_dir}")
+        return False
+    if os.name == "posix" and hasattr(os, "getuid") and target_dir.exists():
+        st = target_dir.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+            if strict:
+                raise ValueError(f"临时选型卡目录权限或归属不安全: {target_dir}")
+            return False
+    return True
+
+
+def _pick_card_path(target_dir: Path, ts: str, token: str, ready: list[str]) -> Path | None:
+    status_tag = "/".join(ready) if ready else "none"
+    long_path = target_dir / f"peer-card-{ts}-{token}.html"
+    long_uri = long_path.resolve().as_uri()
+    if len(f"{long_uri} [ready:{status_tag}]".encode("utf-8")) <= _MAX_SHORT_LINE_BYTES:
+        return long_path
+    short_path = target_dir / f"c-{token}.html"
+    short_uri = short_path.resolve().as_uri()
+    if _try_format_short_line(short_uri, ready, short_path) is not None:
+        return short_path
+    return None
+
+
 def generate_selection_card(
     *,
     profile_path: Path | None = None,
@@ -177,12 +280,49 @@ def generate_selection_card(
 ) -> tuple[Path, str, str]:
     """生成离线临时选型卡，返回 (文件路径, file URI, <200字节的极简标准输出行)。"""
     fleet = catalog.discover_fleet(profile_path=profile_path)
-    target_dir = out_dir or (Path(tempfile.gettempdir()) / "cae-peer-cards")
+    temp_root = Path(tempfile.gettempdir())
+    if os.name == "posix" and hasattr(os, "getuid"):
+        uid = os.getuid()
+        default_temp_dir = temp_root / f"cae-peer-cards-{uid}"
+        short_temp_dir = temp_root / f"c-{uid}"
+    else:
+        default_temp_dir = temp_root / "cae-peer-cards"
+        short_temp_dir = temp_root / "c"
+
+    candidates: list[tuple[Path, bool, bool]] = []
+    if out_dir is not None:
+        candidates.append((core.strip_win_extended_drive(out_dir), False, True))
+        candidates.append((default_temp_dir, True, False))
+        candidates.append((short_temp_dir, True, False))
+    else:
+        candidates.append((default_temp_dir, True, True))
+        candidates.append((short_temp_dir, True, False))
+
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
-    card_path = target_dir / f"peer-card-{ts}-{secrets.token_hex(3)}.html"
-    core.atomic_write_text(card_path, _render_html(fleet), reject_hardlink=True)
-    uri = card_path.resolve().as_uri()
+    token = secrets.token_hex(3)
     ready = [c for c in catalog.CLIENTS if fleet["clients"][c]["installed"] and fleet["clients"][c]["auth_ready"]]
-    status_tag = "/".join(ready) if ready else "none"
-    short_line = f"{uri} [ready:{status_tag}]"
+
+    card_path: Path | None = None
+    seen_dirs: set[Path] = set()
+    for cand_dir, is_managed_temp, is_primary in candidates:
+        norm_dir = cand_dir.expanduser().absolute()
+        if norm_dir in seen_dirs:
+            continue
+        seen_dirs.add(norm_dir)
+        if is_managed_temp:
+            if not _check_managed_temp_dir(cand_dir, strict=is_primary):
+                continue
+        elif not core.is_safe_local_path(cand_dir):
+            raise ValueError(f"选型卡输出目录路径不安全: {cand_dir}")
+        picked = _pick_card_path(cand_dir, ts, token, ready)
+        if picked is not None:
+            card_path = picked
+            break
+
+    if card_path is None:
+        raise RuntimeError(f"选型卡输出路径与回退临时目录均超过 {_MAX_SHORT_LINE_BYTES} 字节，无法生成完整短路径")
+
+    core.atomic_write_text(card_path, _render_html(fleet), reject_hardlink=True, dir_mode=0o700)
+    uri = card_path.resolve().as_uri()
+    short_line = _format_short_line(uri, ready, card_path)
     return card_path, uri, short_line

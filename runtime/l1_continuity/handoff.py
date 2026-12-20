@@ -7,13 +7,18 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+sys.dont_write_bytecode = True
 
 try:
     from runtime.l0_core import core
     from runtime.l1_continuity import recovery, transcript
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     from _lib import core, recovery, transcript  # type: ignore[no-redef]
 
 EMPTY_REPLY_REMINDER = "【user-guard】检测到本轮回复为空或仅有思考过程，未输出可见正文，请立即补充可见正文回复。"
@@ -57,8 +62,8 @@ _DANGLING_PLAN_EXIT_RE = re.compile(
 
 def load_handoff_policy(state_dir: Path) -> tuple[str, int]:
     """读取交接策略（handoff/policy.json），默认 ('advisory', 0)。"""
-    policy_file = state_dir / "handoff" / "policy.json"
-    if not policy_file.is_file() or not core.is_safe_local_path(policy_file):
+    policy_file = core.strip_win_extended_drive(state_dir / "handoff" / "policy.json").expanduser().absolute()
+    if not (core.is_safe_local_path(policy_file) and core.win_fs_path(policy_file).is_file()):
         return "advisory", 0
     try:
         data = json.loads(core.read_bounded_bytes(policy_file, 16384).decode("utf-8-sig"))
@@ -70,7 +75,7 @@ def load_handoff_policy(state_dir: Path) -> tuple[str, int]:
     if mode not in ("advisory", "off"):
         mode = "advisory"
     limit = data.get("compact_limit", 0)
-    return mode, limit if isinstance(limit, int) and limit >= 0 else 0
+    return mode, limit if type(limit) is int and limit >= 0 else 0
 
 
 def record_compaction(state_dir: Path, session_id: str) -> tuple[int, str]:
@@ -78,36 +83,48 @@ def record_compaction(state_dir: Path, session_id: str) -> tuple[int, str]:
     mode, limit = load_handoff_policy(state_dir)
     if mode == "off" or not transcript.valid_session_id(session_id):
         return 0, ""
-    counter_file = state_dir / "handoff" / f"{session_id}.json"
+    counter_file = core.strip_win_extended_drive(state_dir / "handoff" / f"{session_id}.json").expanduser().absolute()
     lock_file = state_dir / "handoff" / f".{session_id}.lock"
     count = 1
-    with core.advisory_file_lock(lock_file, timeout_sec=1.0, dir_mode=0o700):
-        if counter_file.is_file() and core.is_safe_local_path(counter_file):
-            try:
-                prev = json.loads(core.read_bounded_bytes(counter_file, 16384).decode("utf-8-sig"))
-                if isinstance(prev, dict) and isinstance(prev.get("compactions"), int):
-                    count = prev["compactions"] + 1
-            except (OSError, ValueError):
-                count = 1
-        core.atomic_write_json(counter_file, {"session_id": session_id, "compactions": count}, reject_hardlink=True, dir_mode=0o700)
+    try:
+        with core.advisory_file_lock(lock_file, timeout_sec=1.0, dir_mode=0o700):
+            if core.is_safe_local_path(counter_file) and core.win_fs_path(counter_file).is_file():
+                try:
+                    prev = json.loads(core.read_bounded_bytes(counter_file, 16384).decode("utf-8-sig"))
+                    if isinstance(prev, dict) and type(prev.get("compactions")) is int and prev["compactions"] >= 0:
+                        count = prev["compactions"] + 1
+                except (OSError, ValueError):
+                    count = 1
+            core.atomic_write_json(
+                counter_file,
+                {"session_id": session_id, "compactions": count},
+                reject_hardlink=True,
+                dir_mode=0o700,
+            )
+    except (TimeoutError, OSError):
+        return 0, ""
     if limit > 0 and count >= limit:
         return count, f"【user-guard】当前会话已压缩 {count} 次（阈值 {limit}），建议适时整理交接摘要并开启新会话。"
     return count, ""
 
 
-def _safe_sid(raw: Any) -> str:
-    return transcript.safe_session_key(raw)
-
-
-def _claim_single_stop_nudge(state_dir: Path, client: str, sid: str, turn_sig: str, kind: str) -> bool:
+def _claim_single_stop_nudge(
+    state_dir: Path,
+    client: str,
+    sid: str,
+    turn_sig: str,
+    kind: str,
+    *,
+    transcript_path: Any = "",
+) -> bool:
     """记录单次 Stop 续接状态；同类型同一轮次指纹已提醒过则返回 False，数学上杜绝循环。"""
     nudge_dir = state_dir / "stop_nudge"
-    safe = _safe_sid(sid)
-    marker = nudge_dir / f"{client}_{safe}_{kind}.json"
+    safe = transcript.safe_session_key(sid, transcript_path)
+    marker = core.strip_win_extended_drive(nudge_dir / f"{client}_{safe}_{kind}.json").expanduser().absolute()
     lock_file = nudge_dir / f".{client}_{safe}_{kind}.lock"
     try:
         with core.advisory_file_lock(lock_file, timeout_sec=1.0, dir_mode=0o700):
-            if marker.is_file() and core.is_safe_local_path(marker):
+            if core.is_safe_local_path(marker) and core.win_fs_path(marker).is_file():
                 try:
                     prev = json.loads(core.read_bounded_bytes(marker, 8192).decode("utf-8-sig"))
                     if isinstance(prev, dict) and prev.get("turn_sig") == turn_sig:
@@ -149,14 +166,18 @@ def check_stop_incomplete_reply(
 
     tp_raw = payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript")
     if isinstance(tp_raw, str) and tp_raw.strip():
-        cand = Path(tp_raw)
-        if cand.is_file() and core.is_safe_local_path(cand):
+        cand = core.strip_win_extended_drive(Path(tp_raw)).expanduser().absolute()
+        fs_cand = core.win_fs_path(cand)
+        if core.is_safe_local_path(cand) and fs_cand.is_file():
             tp_path = cand
             try:
-                tp_size = tp_path.stat().st_size
+                tp_size = fs_cand.stat().st_size
             except OSError:
                 tp_size = 0
-            tp_visible, has_reasoning, tp_tool, interrupted = transcript.inspect_last_assistant_turn(tp_path)
+            tp_visible, has_reasoning, tp_tool, interrupted = transcript.inspect_last_assistant_turn(
+                tp_path,
+                _path_verified=True,
+            )
             has_tool_call = has_tool_call or tp_tool
 
     if interrupted or has_tool_call:
@@ -168,21 +189,30 @@ def check_stop_incomplete_reply(
     turn_sig = ""
     user_off = -1
     sid = str(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId") or payload.get("thread_id") or "").strip()
+    tp_key_source = str(tp_path) if tp_path is not None else (tp_raw if isinstance(tp_raw, str) else "")
+    not_fully_idle = payload.get("fullyIdle") is False
     if not visible and has_reasoning:
         kind = "empty_reply"
         reminder = EMPTY_REPLY_REMINDER
+        if tp_path is not None:
+            user_off = transcript.latest_user_turn_offset(tp_path, _path_verified=True)
+            if user_off >= 0:
+                turn_sig = f"uoff_{user_off}"
     elif client == "antigravity" and visible:
         fence_balanced = visible.count("```") % 2 == 0
         has_grill_me = False
         called_ask_q = False
         if tp_path is not None:
-            has_grill_me, called_ask_q, user_off = transcript.inspect_agy_question_obligation(tp_path)
+            has_grill_me, called_ask_q, user_off = transcript.inspect_agy_question_obligation(
+                tp_path,
+                _path_verified=True,
+            )
         if fence_balanced and _TRAILING_COLON_RE.search(visible):
             kind = "trailing_colon"
             reminder = TRAILING_COLON_REMINDER
             if tp_path is not None and user_off >= 0:
                 turn_sig = f"uoff_{user_off}"
-        elif has_grill_me and not called_ask_q:
+        elif not not_fully_idle and has_grill_me and not called_ask_q:
             kind = "grill_me_missing_card"
             reminder = QUESTION_CARD_REMINDER
             if user_off >= 0:
@@ -199,43 +229,60 @@ def check_stop_incomplete_reply(
                 turn_sig = f"uoff_{user_off}"
 
     if not kind:
-        if visible and state_dir is not None and tp_path is not None:
-            st = recovery.load_phase_anchor_state(state_dir, sid) if sid else {}
-            prev_cursor = st.get("cursor") if isinstance(st.get("cursor"), dict) else None
-            act = transcript.inspect_turn_activity(tp_path, sid, prev_cursor=prev_cursor)
-            if (
-                act["turn_tool_steps"] >= recovery.STOP_RECONCILE_TOOL_THRESHOLD
-                and act["substantive_user_turns"] >= 2
-                and not act.get("checklist_in_progress", False)
-                and not act.get("turn_is_readonly_plan", False)
-                and (act.get("cursor_reset") or int(st.get("last_injected_user_turn", 0)) != act["user_turn_count"])
-            ):
-                phase_sig = f"phase_u{act['user_turn_count']}:{act.get('file_id')}:{act.get('last_user_digest')}"
-                if _claim_single_stop_nudge(state_dir, client, sid, phase_sig, "phase_reconcile"):
-                    cwd = Path(str(payload.get("cwd") or payload.get("workspace") or ".")).expanduser()
-                    ledger = recovery.build_phase_reconcile_context(
-                        cwd,
-                        payload,
-                        client=client,
-                        state_dir=state_dir,
-                        max_total_chars=1400,
+        if visible and not not_fully_idle and state_dir is not None and tp_path is not None:
+            try:
+                with recovery.phase_anchor_lock(state_dir, sid, tp_key_source):
+                    st = recovery.load_phase_anchor_state(state_dir, sid, tp_key_source)
+                    prev_cursor = st.get("cursor") if isinstance(st.get("cursor"), dict) else None
+                    act = transcript.inspect_turn_activity(
+                        tp_path,
+                        sid,
+                        prev_cursor=prev_cursor,
+                        _path_verified=True,
                     )
-                    if ledger:
-                        if sid:
-                            if act.get("cursor_reset"):
-                                st["last_checkpoint_step"] = -1
-                                st["last_plan_review_step"] = -1
-                                st["last_checklist_completed_seq"] = -1
-                                st["last_injected_tool_steps"] = 0
-                            st["last_injected_user_turn"] = act["user_turn_count"]
-                            st["cursor"] = recovery._cursor_snapshot(act)
-                            recovery.save_phase_anchor_state(state_dir, sid, st)
-                        return (
-                            "【user-guard 阶段收尾核对（本轮单次）】本轮已执行多步阶段性操作。"
-                            "结束前请逐条核对以下本会话用户历轮指令与约束是否有遗漏；"
-                            "若核对无漏项，请输出完整自包含的最终交付结论，勿仅回复简短确认句以免前序正文被界面折叠；"
-                            "若有漏项请立即补齐：\n\n" + ledger
-                        )
+                    if (
+                        act["turn_tool_steps"] >= recovery.STOP_RECONCILE_TOOL_THRESHOLD
+                        and act["substantive_user_turns"] >= 2
+                        and not act.get("checklist_in_progress", False)
+                        and not act.get("turn_is_readonly_plan", False)
+                        and not act.get("turn_launched_async_orchestration", False)
+                        and (act.get("cursor_reset") or int(st.get("last_injected_user_turn", 0)) != act["user_turn_count"])
+                    ):
+                        phase_sig = f"phase_u{act['user_turn_count']}:{act.get('file_id')}:{act.get('last_user_digest')}"
+                        if _claim_single_stop_nudge(
+                            state_dir,
+                            client,
+                            sid,
+                            phase_sig,
+                            "phase_reconcile",
+                            transcript_path=tp_key_source,
+                        ):
+                            cwd = Path(str(payload.get("cwd") or payload.get("workspace") or ".")).expanduser()
+                            ledger = recovery.build_phase_reconcile_context(
+                                cwd,
+                                payload,
+                                client=client,
+                                state_dir=state_dir,
+                                max_total_chars=1400,
+                            )
+                            if ledger:
+                                if sid or tp_key_source:
+                                    if act.get("cursor_reset"):
+                                        st["last_checkpoint_step"] = -1
+                                        st["last_plan_review_step"] = -1
+                                        st["last_checklist_completed_seq"] = -1
+                                        st["last_injected_tool_steps"] = 0
+                                    st["last_injected_user_turn"] = act["user_turn_count"]
+                                    st["cursor"] = recovery._cursor_snapshot(act)
+                                    recovery.save_phase_anchor_state(state_dir, sid, st, tp_key_source)
+                                return (
+                                    "【user-guard 阶段收尾核对（本轮单次）】本轮已执行多步阶段性操作。"
+                                    "结束前请逐条核对以下本会话用户历轮指令与约束是否有遗漏；"
+                                    "若核对无漏项，请输出完整自包含的最终交付结论，勿仅回复简短确认句以免前序正文被界面折叠；"
+                                    "若有漏项请立即补齐：\n\n" + ledger
+                                )
+            except (TimeoutError, OSError):
+                return None
         return None
 
     if state_dir is not None:
@@ -245,14 +292,16 @@ def check_stop_incomplete_reply(
             client == "antigravity"
             and kind in ("trailing_colon", "grill_me_missing_card", "dangling_question_lead", "dangling_plan_exit")
             and user_off >= 0
-            and not _claim_single_stop_nudge(state_dir, client, sid, f"uoff_{user_off}", "agy_reply_continue")
+            and not _claim_single_stop_nudge(
+                state_dir,
+                client,
+                sid,
+                f"uoff_{user_off}",
+                "agy_reply_continue",
+                transcript_path=tp_key_source,
+            )
         ):
             return None
-        if not _claim_single_stop_nudge(state_dir, client, sid, turn_sig, kind):
+        if not _claim_single_stop_nudge(state_dir, client, sid, turn_sig, kind, transcript_path=tp_key_source):
             return None
     return reminder
-
-
-def check_stop_empty_reply(payload: dict[str, Any]) -> str | None:
-    """兼容旧调用入口：仅检测确定性空回复。"""
-    return check_stop_incomplete_reply(payload, client="codex")

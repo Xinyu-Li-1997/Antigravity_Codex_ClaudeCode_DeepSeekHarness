@@ -1,26 +1,36 @@
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""四端会话转录与 Codex 只读 SQLite 快照解析（不依赖云盘历史模块）。"""
+"""三端（Antigravity、Codex、Claude Code）连续性钩子会话转录与 Codex 只读 SQLite 快照解析（不依赖云盘历史模块）。"""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import re
-import shutil
-import sqlite3
-import tempfile
-from contextlib import closing
+import stat
+import sys
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True
+
 try:
     from runtime.l0_core import core
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     from _lib import core  # type: ignore[no-redef]
 
-_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_WIN_RESERVED_SESSION_STEMS = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"{p}{n}" for p in ("COM", "LPT") for n in (*"0123456789", "\u00b9", "\u00b2", "\u00b3")),
+})
 _AGY_SYSTEM_WRAPPER_RE = re.compile(
     r"The following is a\s*<SYSTEM_MESSAGE>\s*not actually sent by the user\.[^\n]*\n*"
     r"(?:<SYSTEM_MESSAGE\b[^>]*>.*?(?:</SYSTEM_MESSAGE\s*>|\Z))?",
@@ -39,7 +49,8 @@ _HOST_BLOCK_RE = re.compile(
     r"collaboration_mode|app-context|subagent_notification)\b[^>]*>.*?(?:</\1\s*>|\Z)",
     re.I | re.S,
 )
-_USER_REQ_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.I | re.S)
+_USER_REQ_ENVELOPE_RE = re.compile(r"\A\s*<USER_REQUEST>([\s\S]*)</USER_REQUEST>\s*\Z", re.I)
+_USER_REQ_TAG_RE = re.compile(r"<(/?)USER_REQUEST\b[^>]*>", re.I)
 _LOW_SIGNAL_PING_RE = re.compile(
     r"^(?:继续|好|好的|可以|行|收到|没卡死吧|在吗|嗯|ok|yes|go|continue)[!！?？。，,\s]*$",
     re.I,
@@ -53,8 +64,17 @@ _INTERRUPTED_STATUSES = frozenset({
     "length", "running", "in_progress", "streaming", "tool_use", "tool_calls",
 })
 _GRILL_ME_END_RE = re.compile(
-    r"(?:(?<!不要)(?<!别)(?<!勿)结束访谈|不用再问|无需提问|无需再问|不用问了|(?<!不要)(?<!别)(?<!勿)(?:直接出方案|直接执行))"
+    r"(?:(?<!不要)(?<!别)(?<!勿)结束访谈"
+    r"|不用再问|无需提问|无需再问|不用问了"
+    r"|(?<!不要)(?<!别)(?<!勿)(?:直接出方案|直接执行|开始执行|开始实施"
+    r"|(?:启动|开启)\s*(?:swarm|工作流|执行)"
+    r"|按(?:此|上述|照)?(?:方案|计划)(?:执行|推进|启动|实施)))",
+    re.I,
 )
+_DELEGATED_AGY_MSG_RE = re.compile(
+    r"\[Message\]\s+timestamp=\S+\s+sender=[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b"
+)
+_REACTIVE_WAKEUP_RE = re.compile(r"\[Message\]\s+timestamp=\S+")
 _AGY_OBLIGATION_TAIL_BYTES = 524288
 _SQLITE_MAX_BYTES = 256 * 1024 * 1024
 
@@ -63,15 +83,29 @@ def valid_session_id(session_id: Any) -> bool:
     if not isinstance(session_id, str):
         return False
     sid = session_id.strip()
-    return bool(sid) and ".." not in sid and bool(_SESSION_ID_RE.fullmatch(sid))
+    if not sid or ".." in sid or sid.endswith(".") or not _SESSION_ID_RE.fullmatch(sid):
+        return False
+    stem = sid.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_SESSION_STEMS:
+        return False
+    isreserved = getattr(ntpath, "isreserved", None)
+    if isreserved and isreserved(sid):
+        return False
+    return True
 
 
-def safe_session_key(session_id: Any) -> str:
-    """将任意会话标识规范化为安全文件名键，供 L1 状态文件共用。"""
+def safe_session_key(session_id: Any, transcript_path: Any = "") -> str:
+    """将任意会话标识规范化为安全文件名键；缺省会话标识时按转录路径取摘要以避免碰撞。"""
     sid = str(session_id or "").strip()
     if valid_session_id(sid):
         return sid
-    return hashlib.sha256(sid.encode("utf-8")).hexdigest()[:16] if sid else "default"
+    if sid:
+        return hashlib.sha256(sid.encode("utf-8")).hexdigest()[:16]
+    tp = str(transcript_path or "").strip()
+    if tp:
+        norm_tp = os.path.normcase(os.path.normpath(str(core.strip_win_extended_drive(Path(tp)))))
+        return "tp_" + hashlib.sha256(norm_tp.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return "default"
 
 
 def is_low_signal_ping(text: str) -> bool:
@@ -114,20 +148,92 @@ def condense_user_instruction(text: str, quote_threshold: int = 280) -> str:
     return out
 
 
+def is_delegated_agy_transcript(path: Path | None) -> bool:
+    """以 4KB 有界首行读取判定 Antigravity 转录是否为系统委托子会话（如原生协作工作节点或工作流子代理）。"""
+    if path is None:
+        return False
+    clean = core.strip_win_extended_drive(path)
+    if ".." in clean.parts:
+        return False
+    target = clean.expanduser().absolute()
+    if not core.is_safe_local_path(target):
+        return False
+    fs_target = core.win_fs_path(target)
+    try:
+        st = fs_target.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(fs_target, flags), "rb") as fp:
+            if not os.path.samestat(os.fstat(fp.fileno()), st):
+                return False
+            line = fp.readline(4097)
+            if not line:
+                return False
+            if len(line) > 4096:
+                if b"[Message]" not in line and b"SYSTEM_MESSAGE" not in line and b"system_message" not in line:
+                    return False
+                rest = fp.readline(core.CODEX_META_HEAD_BYTES - len(line) + 1)
+                line += rest
+                if len(line) > core.CODEX_META_HEAD_BYTES:
+                    return False
+    except OSError:
+        return False
+    try:
+        row = json.loads(line.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(row, dict):
+        return False
+    if row.get("step_index", 0) not in (0, "0"):
+        return False
+    kind_u = str(row.get("type") or "").strip().upper()
+    if kind_u not in ("SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"):
+        return False
+    content = _all_raw_text(row.get("content") or row.get("message") or row.get("text"))
+    return bool(_DELEGATED_AGY_MSG_RE.search(content))
+
+
+def _is_reactive_wakeup_row(row: dict[str, Any]) -> bool:
+    """判定转录记录是否为 Antigravity 异步看板或后台任务完成的 SYSTEM_MESSAGE 唤醒边界。"""
+    kind_u = str(row.get("type") or "").strip().upper()
+    if kind_u not in ("SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"):
+        return False
+    content = _all_raw_text(row.get("content") or row.get("message") or row.get("text"))
+    return bool(_REACTIVE_WAKEUP_RE.search(content))
+
+
 def is_subagent_payload(payload: dict[str, Any]) -> bool:
-    path = str(payload.get("transcript_path") or payload.get("transcriptPath") or "")
+    path_raw = str(payload.get("transcript_path") or payload.get("transcriptPath") or payload.get("transcript") or "").strip()
     source = payload.get("source")
     conv_id = str(payload.get("conversationId") or "").strip()
     root_id = str(payload.get("rootConversationId") or "").strip()
     if conv_id and root_id and conv_id != root_id:
         return True
-    return bool(
+    if (
         payload.get("agent_id")
         or payload.get("agentId")
+        or payload.get("parentConversationId")
+        or payload.get("workflowId")
+        or payload.get("swarmId")
         or payload.get("isSidechain")
-        or (isinstance(source, dict) and "subagent" in source)
-        or "subagents" in re.split(r"[\\/]", path.casefold())
-    )
+        or (isinstance(source, dict) and bool(source.get("subagent")))
+        or "subagents" in re.split(r"[\\/]", path_raw.casefold())
+    ):
+        return True
+    if path_raw:
+        return is_delegated_agy_transcript(Path(path_raw))
+    return False
+
+
+def _is_single_user_request_envelope(inner: str) -> bool:
+    depth = 0
+    min_depth = 0
+    for m in _USER_REQ_TAG_RE.finditer(inner):
+        depth += -1 if m.group(1) else 1
+        if depth < min_depth:
+            min_depth = depth
+    return not (min_depth < 0 and depth == 0)
 
 
 def clean_user_text(raw: Any) -> str:
@@ -135,11 +241,11 @@ def clean_user_text(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
-    m = _USER_REQ_RE.search(text)
-    if m:
-        text = m.group(1)
     text = _AGY_SYSTEM_WRAPPER_RE.sub("", text)
     text = _HOST_BLOCK_RE.sub("", text).strip()
+    m = _USER_REQ_ENVELOPE_RE.match(text)
+    if m and _is_single_user_request_envelope(m.group(1)):
+        text = _HOST_BLOCK_RE.sub("", m.group(1)).strip()
     if not text or _AGY_SYSTEM_PREFIX_RE.fullmatch(text):
         return ""
     if text.startswith(("# AGENTS.md instructions", "<!-- user-guard:managed:start -->", "Side conversation boundary.")):
@@ -167,7 +273,7 @@ def _blocks_to_text(content: Any) -> str:
 
 def submitted_user_text(payload: dict[str, Any]) -> str:
     """从 UserPromptSubmit 或 PreInvocation 钩子载荷提取当前轮次用户输入。"""
-    for key in ("prompt", "user_prompt", "userPrompt", "message", "text"):
+    for key in ("prompt", "user_prompt", "userPrompt", "message", "text", "lastUserInput"):
         val = payload.get(key)
         if isinstance(val, str):
             cleaned = clean_user_text(val)
@@ -183,8 +289,28 @@ def submitted_user_text(payload: dict[str, Any]) -> str:
     return ""
 
 
-def _record_user_text(row: dict[str, Any]) -> str:
+_AUXILIARY_STEP_TYPES = frozenset({
+    "checkpoint",
+    "cortex_step_type_checkpoint",
+    "system_message",
+    "cortex_step_type_system_message",
+})
+
+
+def _is_auxiliary_row(row: dict[str, Any], *, include_host_steps: bool = True) -> bool:
+    """判定转录记录是否为旁路子链、压缩摘要或非对话宿主步骤。"""
     if row.get("isMeta") or row.get("isSidechain") or row.get("isCompactSummary") or row.get("hidden"):
+        return True
+    kind = str(row.get("type") or "").strip().casefold()
+    if kind.startswith("api-request"):
+        return True
+    if include_host_steps and kind in _AUXILIARY_STEP_TYPES:
+        return True
+    return False
+
+
+def _record_user_text(row: dict[str, Any]) -> str:
+    if _is_auxiliary_row(row, include_host_steps=True):
         return ""
     kind = str(row.get("type") or "").casefold()
     if kind in ("cortex_step_type_user_input", "user_input"):
@@ -217,12 +343,16 @@ def _same_session(row: dict[str, Any], session_id: str) -> bool:
 
 def extract_user_words_from_jsonl(path: Path, session_id: str = "") -> list[dict[str, str]]:
     """按严格 LF 分帧扫描 JSONL 转录，提取去重后的用户发言列表。"""
-    if not path or not path.is_file() or not core.is_safe_local_path(path):
+    if not path:
+        return []
+    target = core.strip_win_extended_drive(Path(path)).expanduser().absolute()
+    fs_target = core.win_fs_path(target)
+    if not (core.is_safe_local_path(target) and fs_target.is_file()):
         return []
     records: list[dict[str, str]] = []
     last_text = ""
     try:
-        with path.open("rb") as fp:
+        with fs_target.open("rb") as fp:
             for _start, _end, raw_line, _complete in core.iter_jsonl_lf_lines(fp):
                 if not raw_line.strip():
                     continue
@@ -244,77 +374,71 @@ def extract_user_words_from_jsonl(path: Path, session_id: str = "") -> list[dict
 
 
 def extract_codex_sqlite_user_words(session_id: str, codex_home: Path | None = None) -> list[dict[str, str]]:
-    """自包含的 Codex 只读 SQLite 临时副本原话回溯（绝不直接写锁源库，不依赖 history 模块）。"""
+    """复用 L0 只读 SQLite 快照原语执行 Codex 原话回溯（绝不直接写锁源库，不依赖 history 模块）。"""
     if not valid_session_id(session_id):
         return []
-    home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    if not home.is_dir() or not core.is_safe_local_path(home):
+    import sqlite3
+
+    home = core.strip_win_extended_drive(
+        codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    ).expanduser().absolute()
+    if not (core.is_safe_local_path(home) and core.win_fs_path(home).is_dir()):
         return []
 
     for db_name in ("thread_history_1.sqlite", "codex.db", "state_5.sqlite"):
         db = home / db_name
-        if not db.is_file() or not core.is_safe_local_path(db):
-            continue
         try:
-            if db.stat().st_size > _SQLITE_MAX_BYTES:
-                continue
-            with tempfile.TemporaryDirectory(prefix="cae-codex-ro-") as tmp:
-                copy_db = Path(tmp) / db_name
-                shutil.copy2(db, copy_db)
-                for ext in ("-wal", "-shm"):
-                    side = db.with_name(db_name + ext)
-                    if side.is_file() and core.is_safe_local_path(side) and side.stat().st_size <= _SQLITE_MAX_BYTES:
-                        shutil.copy2(side, copy_db.with_name(db_name + ext))
-                with closing(sqlite3.connect(copy_db.as_uri() + "?mode=ro", uri=True)) as conn:
-                    conn.execute("PRAGMA trusted_schema=OFF")
-                    conn.execute("PRAGMA query_only=ON")
-                    conn.execute("PRAGMA temp_store=MEMORY")
-                    tables = {
-                        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND rootpage>0")
-                    }
-                    for table in ("thread_items", "messages", "user_prompts", "prompts"):
-                        if table not in tables:
-                            continue
-                        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-                        sid_col = next((c for c in ("thread_id", "session_id") if c in cols), None)
-                        if not sid_col:
-                            continue
-                        order_col = next((c for c in ("rollout_ordinal", "created_at_ms", "timestamp") if c in cols), "rowid")
-                        want = [
-                            c for c in ("item_json", "role", "sender", "content", "prompt", "text", "body", "timestamp", "created_at_ms")
-                            if c in cols
-                        ]
-                        if not want:
-                            continue
-                        rows = conn.execute(
-                            f"SELECT {','.join(want)} FROM {table} WHERE {sid_col}=? ORDER BY {order_col}",
-                            (session_id,),
-                        ).fetchall()
-                        if not rows:
-                            continue
-                        out: list[dict[str, str]] = []
-                        last_txt = ""
-                        for tup in rows:
-                            rec = dict(zip(want, tup))
-                            txt = ""
-                            if isinstance(rec.get("item_json"), str):
-                                try:
-                                    parsed = json.loads(rec["item_json"])
-                                    if isinstance(parsed, dict):
-                                        txt = _record_user_text(parsed)
-                                except ValueError:
-                                    pass
-                            if not txt:
-                                role = str(rec.get("role") or rec.get("sender") or ("user" if table in ("user_prompts", "prompts") else "")).lower()
-                                if role in ("user", "human"):
-                                    raw = rec.get("prompt") or rec.get("content") or rec.get("text") or rec.get("body")
-                                    txt = clean_user_text(raw)
-                            if txt and txt != last_txt:
-                                out.append({"content": txt, "timestamp": str(rec.get("timestamp") or rec.get("created_at_ms") or "")})
-                                last_txt = txt
-                        if out:
-                            return out
-        except (OSError, sqlite3.Error, ValueError):
+            with core.readonly_sqlite_snapshot(db, max_bytes=_SQLITE_MAX_BYTES) as conn:
+                tables = {
+                    r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND rootpage>0")
+                }
+                for table in ("thread_items", "messages", "user_prompts", "prompts"):
+                    if table not in tables:
+                        continue
+                    q_table = core.quote_sqlite_ident(table)
+                    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({q_table})")}
+                    sid_col = next((c for c in ("thread_id", "session_id") if c in cols), None)
+                    if not sid_col:
+                        continue
+                    order_col = next((c for c in ("rollout_ordinal", "created_at_ms", "timestamp") if c in cols), "rowid")
+                    want = [
+                        c for c in ("item_json", "role", "sender", "content", "prompt", "text", "body", "timestamp", "created_at_ms")
+                        if c in cols
+                    ]
+                    if not want:
+                        continue
+                    q_want = ",".join(core.quote_sqlite_ident(c) for c in want)
+                    q_sid = core.quote_sqlite_ident(sid_col)
+                    q_order = "rowid" if order_col == "rowid" else core.quote_sqlite_ident(order_col)
+                    rows = conn.execute(
+                        f"SELECT {q_want} FROM {q_table} WHERE {q_sid}=? ORDER BY {q_order}",
+                        (session_id,),
+                    ).fetchall()
+                    if not rows:
+                        continue
+                    out: list[dict[str, str]] = []
+                    last_txt = ""
+                    for tup in rows:
+                        rec = dict(zip(want, tup))
+                        txt = ""
+                        if isinstance(rec.get("item_json"), str):
+                            try:
+                                parsed = json.loads(rec["item_json"])
+                                if isinstance(parsed, dict):
+                                    txt = _record_user_text(parsed)
+                            except ValueError:
+                                pass
+                        if not txt:
+                            role = str(rec.get("role") or rec.get("sender") or ("user" if table in ("user_prompts", "prompts") else "")).lower()
+                            if role in ("user", "human"):
+                                raw = rec.get("prompt") or rec.get("content") or rec.get("text") or rec.get("body")
+                                txt = clean_user_text(raw)
+                        if txt and txt != last_txt:
+                            out.append({"content": txt, "timestamp": str(rec.get("timestamp") or rec.get("created_at_ms") or "")})
+                            last_txt = txt
+                    if out:
+                        return out
+        except (FileNotFoundError, OSError, sqlite3.Error, ValueError):
             continue
     return []
 
@@ -344,35 +468,68 @@ def _row_interrupted(row: dict[str, Any]) -> bool:
     return False
 
 
-def latest_agy_checkpoint_step(path: Path) -> int:
-    """扫描 Antigravity JSONL 转录，返回最新 CHECKPOINT 的 step_index（无则返回 -1）。"""
-    if not path or not path.is_file() or not core.is_safe_local_path(path):
-        return -1
-    latest = -1
-    try:
-        with path.open("rb") as fp:
-            for _s, _e, raw_line, _c in core.iter_jsonl_lf_lines(fp):
-                if not raw_line.strip():
-                    continue
-                try:
-                    row = json.loads(raw_line.decode("utf-8", errors="replace"))
-                except (ValueError, RecursionError):
-                    continue
-                if isinstance(row, dict) and str(row.get("type") or "").upper() == "CHECKPOINT":
-                    try:
-                        step = int(row.get("step_index", -1))
-                    except (TypeError, ValueError):
-                        continue
-                    if step > latest:
-                        latest = step
-    except OSError:
-        return -1
-    return latest
+def _row_is_assistant_step(row: dict[str, Any]) -> bool:
+    """判定单条转录记录是否为非旁路助手消息或推理步骤。"""
+    kind = str(row.get("type") or "").casefold()
+    if kind.startswith("api-request"):
+        return False
+    pay = row.get("payload") if isinstance(row.get("payload"), dict) else None
+    if kind == "event_msg" and pay:
+        return str(pay.get("type") or "").lower() in ("agent_message", "agent_reasoning")
+    if kind == "response_item" and pay:
+        pay_type = str(pay.get("type") or "").lower()
+        if pay_type == "reasoning":
+            return True
+        return pay_type == "message" and str(pay.get("role") or "").lower() in ("assistant", "model", "agent")
+    if kind in ("cortex_step_type_planner_response", "planner_response", "model_response") or isinstance(
+        row.get("plannerResponse"), dict
+    ):
+        return True
+    msg = row.get("message") if isinstance(row.get("message"), dict) else row
+    return str(msg.get("role") or kind).lower() in ("assistant", "model", "agent")
+
+
+def _is_tool_response_row(row: dict[str, Any]) -> bool:
+    """判定单条转录记录是否为工具执行回执记录。"""
+    kind = str(row.get("type") or "").casefold()
+    if kind in (
+        "tool_response",
+        "cortex_step_type_tool_response",
+        "tool_result",
+        "cortex_step_type_tool_result",
+        "function_call_output",
+        "custom_tool_call_output",
+    ) or isinstance(row.get("toolResponse"), dict):
+        return True
+    pay = row.get("payload") if isinstance(row.get("payload"), dict) else None
+    if kind == "response_item" and pay:
+        pay_type = str(pay.get("type") or "").lower()
+        if pay_type in (
+            "function_call_output",
+            "custom_tool_call_output",
+            "local_shell_call_output",
+            "web_search_call_output",
+            "tool_search_output",
+        ) or pay_type.endswith("_call_output"):
+            return True
+    msg = row.get("message") if isinstance(row.get("message"), dict) else row
+    role = str(msg.get("role") or kind).lower()
+    if role == "tool":
+        return True
+    content = msg.get("content")
+    if isinstance(content, list):
+        return any(
+            isinstance(blk, dict) and str(blk.get("type") or "").lower() in ("tool_result", "server_tool_result")
+            for blk in content
+        )
+    return False
 
 
 def _row_dispatches_tool(row: dict[str, Any]) -> bool:
     """判定单条转录记录是否为一次工具派发步骤（仅计派发不重复计回执）。"""
     kind = str(row.get("type") or "").casefold()
+    if kind.startswith("api-request"):
+        return False
     pay = row.get("payload") if isinstance(row.get("payload"), dict) else None
     if kind in ("cortex_step_type_tool_call", "tool_call"):
         return True
@@ -445,7 +602,7 @@ def _tool_call_entry_args(tc: Any) -> Any:
 
 
 def _is_ephemeral_plan_file_target(raw_args: Any) -> bool:
-    """判定文件写入调用目标是否为 Antigravity 侧边栏或 Claude Code 会话级临时计划文件。"""
+    """判定文件写入调用目标是否为 Antigravity 侧边栏、会话草稿或 Claude Code 会话级临时计划文件。"""
     if not isinstance(raw_args, dict):
         return False
     for key in ("Path", "path", "file_path", "target_file", "TargetFile"):
@@ -461,8 +618,13 @@ def _is_ephemeral_plan_file_target(raw_args: Any) -> bool:
             or base.startswith("plan_")
             or base.endswith("_plan.md")
         )
-        if "/.gemini/antigravity/brain/" in norm and is_plan_basename:
-            return True
+        if "/.gemini/antigravity/brain/" in norm or norm.startswith(".gemini/antigravity/brain/"):
+            if is_plan_basename or base == "task.md":
+                return True
+            after_brain = norm.split(".gemini/antigravity/brain/", 1)[1]
+            brain_parts = [p for p in after_brain.split("/") if p]
+            if len(brain_parts) >= 3 and brain_parts[1] == "scratch":
+                return True
         if ("/.claude/plans/" in norm or norm.startswith(".claude/plans/")) and base.endswith(".md"):
             return True
     return False
@@ -470,6 +632,9 @@ def _is_ephemeral_plan_file_target(raw_args: Any) -> bool:
 
 def _row_tool_calls(row: dict[str, Any]) -> list[tuple[str, Any]]:
     """提取单条转录记录中所有工具调用的 (归一化名称, 参数对象) 列表。"""
+    kind = str(row.get("type") or "").casefold()
+    if kind.startswith("api-request"):
+        return []
     candidates: list[Any] = []
     for key in ("tool_calls", "toolCalls"):
         val = row.get(key)
@@ -485,7 +650,6 @@ def _row_tool_calls(row: dict[str, Any]) -> list[tuple[str, Any]]:
             candidates.append(pr["toolCall"])
     if isinstance(row.get("toolCall"), dict):
         candidates.append(row["toolCall"])
-    kind = str(row.get("type") or "").casefold()
     if kind in ("tool_call", "cortex_step_type_tool_call"):
         candidates.append(row)
     elif kind == "response_item":
@@ -518,11 +682,6 @@ def _row_tool_calls(row: dict[str, Any]) -> list[tuple[str, Any]]:
     return calls
 
 
-def _row_tool_names(row: dict[str, Any]) -> list[str]:
-    """提取单条转录记录中所有工具调用的名称（小写归一化）。"""
-    return [name for name, _args in _row_tool_calls(row)]
-
-
 def _row_has_plan_marker(row: dict[str, Any]) -> bool:
     """判定转录行是否处于原生规划模式（含 /plan、<PLAN> 与 Claude permissionMode==plan）。"""
     if str(row.get("permissionMode") or "").strip().casefold() == "plan":
@@ -552,6 +711,8 @@ def inspect_turn_activity(
     path: Path,
     session_id: str = "",
     prev_cursor: dict[str, Any] | None = None,
+    *,
+    _path_verified: bool = False,
 ) -> dict[str, Any]:
     """单遍增量统计本会话用户轮次、工具步数、清单状态、规划只读态、CHECKPOINT 与 [plan review] 步号。"""
     empty: dict[str, Any] = {
@@ -566,16 +727,21 @@ def inspect_turn_activity(
         "plan_mode_requested": False,
         "turn_has_write_or_exit": False,
         "turn_is_readonly_plan": False,
+        "turn_launched_async_orchestration": False,
         "file_size": 0,
         "scan_offset": 0,
         "last_user_digest": "",
     }
-    if not path or not path.is_file() or not core.is_safe_local_path(path):
+    if not path:
+        return empty
+    target = core.strip_win_extended_drive(Path(path)).expanduser().absolute()
+    fs_target = core.win_fs_path(target)
+    if not (_path_verified or (core.is_safe_local_path(target) and fs_target.is_file())):
         return empty
 
     try:
-        stat = path.stat()
-        file_size = stat.st_size
+        st_info = fs_target.stat()
+        file_size = st_info.st_size
     except OSError:
         return empty
 
@@ -589,10 +755,11 @@ def inspect_turn_activity(
     checklist_completed_seq = -1
     plan_mode_requested = False
     turn_has_write_or_exit = False
+    turn_launched_async_orchestration = False
     last_user_digest = ""
-    file_id = hashlib.sha256(os.fsencode(os.path.normcase(str(path.absolute()))) +
-                             f":{stat.st_dev}:{stat.st_ino}:{session_id}".encode()).hexdigest()
-    identity = {"file_id": file_id, "mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns}
+    file_id = hashlib.sha256(os.fsencode(os.path.normcase(str(target))) +
+                             f":{st_info.st_dev}:{st_info.st_ino}:{session_id}".encode()).hexdigest()
+    identity = {"file_id": file_id, "mtime_ns": st_info.st_mtime_ns, "ctime_ns": st_info.st_ctime_ns}
     reset = False
     start_offset = 0
 
@@ -601,11 +768,11 @@ def inspect_turn_activity(
         valid = (type(prev_off) is int and 0 < prev_off <= file_size
                  and prev_cursor.get("file_id") == file_id)
         if valid and prev_off == file_size:
-            valid = (prev_cursor.get("mtime_ns") == stat.st_mtime_ns
-                     and prev_cursor.get("ctime_ns") == stat.st_ctime_ns)
+            valid = (prev_cursor.get("mtime_ns") == st_info.st_mtime_ns
+                     and prev_cursor.get("ctime_ns") == st_info.st_ctime_ns)
         elif valid:
             try:
-                with path.open("rb") as probe:
+                with fs_target.open("rb") as probe:
                     valid = _boundary_digest(probe, prev_off) == prev_cursor.get("boundary_digest")
             except OSError:
                 return empty
@@ -622,6 +789,7 @@ def inspect_turn_activity(
             checklist_completed_seq = int(prev_cursor.get("checklist_completed_seq", -1))
             plan_mode_requested = bool(prev_cursor.get("plan_mode_requested", False))
             turn_has_write_or_exit = bool(prev_cursor.get("turn_has_write_or_exit", False))
+            turn_launched_async_orchestration = bool(prev_cursor.get("turn_launched_async_orchestration", False))
             last_user_digest = str(prev_cursor.get("last_user_digest") or "")
             if start_offset == file_size:
                 return {
@@ -636,6 +804,7 @@ def inspect_turn_activity(
                     "plan_mode_requested": plan_mode_requested,
                     "turn_has_write_or_exit": turn_has_write_or_exit,
                     "turn_is_readonly_plan": bool(plan_mode_requested and not turn_has_write_or_exit),
+                    "turn_launched_async_orchestration": turn_launched_async_orchestration,
                     "file_size": file_size,
                     "scan_offset": start_offset,
                     "last_user_digest": last_user_digest,
@@ -646,7 +815,7 @@ def inspect_turn_activity(
 
     scan_offset = start_offset
     try:
-        with path.open("rb") as fp:
+        with fs_target.open("rb") as fp:
             for _s, line_end, raw_line, complete in core.iter_jsonl_lf_lines(fp, start_offset=start_offset):
                 if not complete:
                     break
@@ -661,8 +830,11 @@ def inspect_turn_activity(
                     continue
                 if not _same_session(row, session_id):
                     continue
-                kind_u = str(row.get("type") or "").upper()
-                if kind_u == "CHECKPOINT":
+                if _is_auxiliary_row(row, include_host_steps=False):
+                    continue
+                kind_raw = str(row.get("type") or "").strip()
+                kind_u = kind_raw.upper()
+                if kind_u in ("CHECKPOINT", "CORTEX_STEP_TYPE_CHECKPOINT"):
                     try:
                         cp_step = int(row.get("step_index", -1))
                     except (TypeError, ValueError):
@@ -685,12 +857,13 @@ def inspect_turn_activity(
                         plan_mode_requested = False
                     turn_tool_steps = 0
                     turn_has_write_or_exit = False
+                    turn_launched_async_orchestration = False
                     latest_plan_review_step = -1
                     checklist_seen_in_turn = False
                     checklist_in_progress = False
                     checklist_completed_seq = -1
                     continue
-                if kind_u == "SYSTEM_MESSAGE":
+                if kind_u in ("SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"):
                     sys_content = str(row.get("content") or "")
                     sys_low = sys_content.casefold()
                     if "plan mode is off" in sys_low:
@@ -710,8 +883,11 @@ def inspect_turn_activity(
                     plan_mode_requested = True
                 elif perm_mode in ("default", "acceptedits", "bypasspermissions", "dontask"):
                     plan_mode_requested = False
-                if _row_dispatches_tool(row):
+                dispatches_tool = _row_dispatches_tool(row)
+                if dispatches_tool:
                     turn_tool_steps += 1
+                if dispatches_tool or _row_is_assistant_step(row):
+                    last_user_digest = ""
                 tool_calls = _row_tool_calls(row)
                 if tool_calls:
                     for tn, targs in tool_calls:
@@ -725,6 +901,14 @@ def inspect_turn_activity(
                         elif tn in _PLAN_ENTER_TOOLS:
                             plan_mode_requested = True
                             turn_has_write_or_exit = False
+                        elif tn in ("swarm_wait", "run_workflow", "schedule"):
+                            turn_launched_async_orchestration = True
+                        elif tn == "swarm":
+                            action = str(targs.get("action") or "").strip().casefold() if isinstance(targs, dict) else ""
+                            if action == "add":
+                                turn_launched_async_orchestration = True
+                            elif action == "kill":
+                                turn_launched_async_orchestration = False
                 statuses = _extract_checklist_statuses(row)
                 if statuses is not None:
                     checklist_seen_in_turn = True
@@ -749,6 +933,7 @@ def inspect_turn_activity(
         "plan_mode_requested": plan_mode_requested,
         "turn_has_write_or_exit": turn_has_write_or_exit,
         "turn_is_readonly_plan": bool(plan_mode_requested and not turn_has_write_or_exit),
+        "turn_launched_async_orchestration": turn_launched_async_orchestration,
         "file_size": file_size,
         "scan_offset": scan_offset,
         "last_user_digest": last_user_digest,
@@ -758,18 +943,61 @@ def inspect_turn_activity(
     }
 
 
-def inspect_last_assistant_turn(path: Path) -> tuple[str, bool, bool, bool]:
+def latest_user_turn_offset(path: Path, *, _path_verified: bool = False) -> int:
+    """扫描转录尾部最近一条非旁路用户输入或异步唤醒记录的字节偏移（未命中返回 -1）。"""
+    if not path:
+        return -1
+    target = core.strip_win_extended_drive(Path(path)).expanduser().absolute()
+    fs_target = core.win_fs_path(target)
+    if not (_path_verified or (core.is_safe_local_path(target) and fs_target.is_file())):
+        return -1
+    latest_offset = -1
+    try:
+        size = fs_target.stat().st_size
+        start = max(0, size - _AGY_OBLIGATION_TAIL_BYTES)
+        with fs_target.open("rb") as fp:
+            if start > 0:
+                fp.seek(start - 1)
+                fp.readline()
+            for line_start, _line_end, raw_line, _complete in core.iter_jsonl_lf_lines(fp, start_offset=fp.tell()):
+                if not raw_line.strip():
+                    continue
+                try:
+                    row = json.loads(raw_line.decode("utf-8", errors="replace"))
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(row, dict) or _is_auxiliary_row(row, include_host_steps=False):
+                    continue
+                if _record_user_text(row) or _is_reactive_wakeup_row(row):
+                    latest_offset = line_start
+    except OSError:
+        return -1
+    return latest_offset
+
+
+def inspect_last_assistant_turn(path: Path, *, _path_verified: bool = False) -> tuple[str, bool, bool, bool]:
     """检查转录最后一轮助手回复，返回 (visible_text, has_reasoning, has_tool_call, was_interrupted)。"""
-    if not path or not path.is_file() or not core.is_safe_local_path(path):
+    if not path:
+        return "", False, False, False
+    target = core.strip_win_extended_drive(Path(path)).expanduser().absolute()
+    fs_target = core.win_fs_path(target)
+    if not (_path_verified or (core.is_safe_local_path(target) and fs_target.is_file())):
         return "", False, False, False
     visible_parts: list[str] = []
     has_thought = False
     has_tool_call = False
     interrupted = False
+
+    def _reset_after_tool() -> None:
+        nonlocal has_thought, has_tool_call
+        visible_parts.clear()
+        has_thought = False
+        has_tool_call = False
+
     try:
-        size = path.stat().st_size
+        size = fs_target.stat().st_size
         start = max(0, size - 262144)
-        with path.open("rb") as fp:
+        with fs_target.open("rb") as fp:
             if start > 0:
                 fp.seek(start - 1)
                 fp.readline()
@@ -782,40 +1010,75 @@ def inspect_last_assistant_turn(path: Path) -> tuple[str, bool, bool, bool]:
                     continue
                 if not isinstance(row, dict):
                     continue
-                if _record_user_text(row):
-                    visible_parts.clear()
-                    has_thought = False
-                    has_tool_call = False
+                if _is_auxiliary_row(row, include_host_steps=False):
+                    continue
+                if _record_user_text(row) or _is_reactive_wakeup_row(row):
+                    _reset_after_tool()
                     interrupted = False
                     continue
-                if _row_interrupted(row):
-                    interrupted = True
+                if _is_auxiliary_row(row, include_host_steps=True):
+                    continue
                 kind = str(row.get("type") or "").casefold()
+                row_intr = _row_interrupted(row)
+                if row_intr:
+                    interrupted = True
+                if _is_tool_response_row(row):
+                    _reset_after_tool()
+                    if not row_intr:
+                        interrupted = False
+                    continue
                 pay = row.get("payload") if isinstance(row.get("payload"), dict) else None
                 if kind in ("cortex_step_type_tool_call", "tool_call"):
                     has_tool_call = True
+                    if not row_intr:
+                        interrupted = False
                 elif kind == "event_msg" and pay:
-                    if pay.get("type") == "agent_message" and isinstance(pay.get("message"), str) and pay["message"].strip():
+                    pay_kind = str(pay.get("type") or "").lower()
+                    if pay_kind == "agent_message" and isinstance(pay.get("message"), str) and pay["message"].strip():
+                        if has_tool_call:
+                            _reset_after_tool()
                         visible_parts.append(pay["message"].strip())
                         has_tool_call = False
-                    elif pay.get("type") == "agent_reasoning":
+                        if not row_intr:
+                            interrupted = False
+                    elif pay_kind == "agent_reasoning":
+                        if has_tool_call:
+                            _reset_after_tool()
                         has_thought = True
-                    elif pay.get("type") == "turn_aborted":
+                        if not row_intr:
+                            interrupted = False
+                    elif pay_kind == "turn_aborted":
                         interrupted = True
                 elif kind == "response_item" and pay:
-                    if _has_reasoning(pay):
-                        has_thought = True
                     pay_type = str(pay.get("type") or "").lower()
                     if pay_type in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call"):
+                        if _has_reasoning(pay):
+                            has_thought = True
                         has_tool_call = True
+                        if not row_intr:
+                            interrupted = False
                     elif pay_type == "message" and str(pay.get("role") or "").lower() == "assistant":
+                        if has_tool_call:
+                            _reset_after_tool()
+                        if _has_reasoning(pay):
+                            has_thought = True
                         txt = _blocks_to_text(pay.get("content")).strip()
                         if txt:
                             visible_parts.append(txt)
-                            has_tool_call = False
+                        has_tool_call = False
+                        if not row_intr:
+                            interrupted = False
+                    elif pay_type == "reasoning" or _has_reasoning(pay):
+                        if has_tool_call:
+                            _reset_after_tool()
+                        has_thought = True
+                        if not row_intr:
+                            interrupted = False
                 elif kind in ("cortex_step_type_planner_response", "planner_response", "model_response") or isinstance(row.get("plannerResponse"), dict):
+                    if has_tool_call:
+                        _reset_after_tool()
                     pr = row.get("plannerResponse") if isinstance(row.get("plannerResponse"), dict) else row
-                    if _has_reasoning(pr):
+                    if _has_reasoning(pr) or (pr is not row and _has_reasoning(row)):
                         has_thought = True
                     step_has_tool = bool(
                         pr.get("tool_calls")
@@ -824,13 +1087,21 @@ def inspect_last_assistant_turn(path: Path) -> tuple[str, bool, bool, bool]:
                         or isinstance(row.get("toolCall"), dict)
                     )
                     has_tool_call = step_has_tool
+                    if not row_intr:
+                        interrupted = False
                     txt = str(pr.get("response") or pr.get("text") or _blocks_to_text(pr.get("content")) or "").strip()
                     if txt:
                         visible_parts.append(txt)
                 else:
                     msg = row.get("message") if isinstance(row.get("message"), dict) else row
                     if str(msg.get("role") or kind).lower() in ("assistant", "model", "agent"):
-                        step_has_tool = bool(msg.get("tool_calls") or msg.get("toolCalls"))
+                        if has_tool_call:
+                            _reset_after_tool()
+                        if _has_reasoning(msg) or (msg is not row and _has_reasoning(row)):
+                            has_thought = True
+                        step_has_tool = bool(
+                            msg.get("tool_calls") or msg.get("toolCalls") or isinstance(msg.get("toolCall"), dict)
+                        )
                         content = msg.get("content")
                         if isinstance(content, list):
                             for blk in content:
@@ -840,6 +1111,8 @@ def inspect_last_assistant_turn(path: Path) -> tuple[str, bool, bool, bool]:
                                     if str(blk.get("type") or "").lower() in ("tool_use", "server_tool_use"):
                                         step_has_tool = True
                         has_tool_call = step_has_tool
+                        if not row_intr:
+                            interrupted = False
                         txt = _blocks_to_text(content).strip()
                         if txt:
                             visible_parts.append(txt)
@@ -882,42 +1155,46 @@ def _tool_call_entry_name(entry: Any) -> str:
     return ""
 
 
-def _is_ask_question_name(raw_name: Any) -> bool:
-    if not isinstance(raw_name, str):
-        return False
-    name = raw_name.strip().casefold()
-    return name == "ask_question" or name.endswith(":ask_question") or name.endswith(".ask_question")
-
-
-def _row_calls_ask_question(row: dict[str, Any]) -> bool:
-    """判定单条转录记录是否包含 ask_question 工具调用（复用单源 _row_tool_calls）。"""
-    return any(tn == "ask_question" for tn, _args in _row_tool_calls(row))
-
-
 _GRILL_ME_META_RE = re.compile(
     r"<ADDITIONAL_METADATA\b[^>]*>(?:(?!</ADDITIONAL_METADATA>)[\s\S])*?<GRILL_ME\b[^>]*>",
     re.I,
 )
-_GRILL_ME_SLASH_RE = re.compile(r"(?:^|[\s>])/grill-me(?:\s|$|<)", re.I)
-_TEAMWORK_META_RE = re.compile(
-    r"<ADDITIONAL_METADATA\b[^>]*>(?:(?!</ADDITIONAL_METADATA>)[\s\S])*?<TEAMWORK\b[^>]*>",
+_GRILL_ME_SLASH_RE = re.compile(r"\A\s*(?:/[A-Za-z0-9_.-]+\s+)*/grill-me(?:\s|\Z)", re.I)
+_DELEGATED_MODE_META_RE = re.compile(
+    r"(?:<ADDITIONAL_METADATA\b[^>]*>(?:(?!</ADDITIONAL_METADATA>)[\s\S])*?<(?:TEAMWORK|BOOST|SWARM)\b[^>]*>"
+    r"|native_swarm[\\/]SKILL\.md)",
     re.I,
 )
+_DELEGATED_MODE_SLASH_RE = re.compile(
+    r"\A\s*(?:/[A-Za-z0-9_.-]+\s+)*/(?:teamwork|boost|swarm)(?:\s|\Z)",
+    re.I,
+)
+_ORCHESTRATION_OR_HANDOFF_TOOLS = frozenset({
+    "swarm",
+    "swarm_wait",
+    "post_message",
+    "run_workflow",
+    "exit_plan_mode",
+    "exitplanmode",
+})
 
 
-def inspect_agy_question_obligation(path: Path) -> tuple[bool, bool, int]:
+def inspect_agy_question_obligation(path: Path, *, _path_verified: bool = False) -> tuple[bool, bool, int]:
     """扫描 Antigravity 转录尾部，返回 (turn_has_grill_me, turn_called_ask_question, latest_user_offset)。"""
-    if not path or not path.is_file() or not core.is_safe_local_path(path):
+    if not path:
+        return False, False, -1
+    target = core.strip_win_extended_drive(Path(path)).expanduser().absolute()
+    fs_target = core.win_fs_path(target)
+    if not (_path_verified or (core.is_safe_local_path(target) and fs_target.is_file())):
         return False, False, -1
     turn_has_grill_me = False
-    turn_has_teamwork = False
+    turn_has_delegated_mode = False
     turn_called_ask_question = False
-    turn_called_teamwork = False
     latest_user_offset = -1
     try:
-        size = path.stat().st_size
+        size = fs_target.stat().st_size
         start = max(0, size - _AGY_OBLIGATION_TAIL_BYTES)
-        with path.open("rb") as fp:
+        with fs_target.open("rb") as fp:
             if start > 0:
                 fp.seek(start - 1)
                 fp.readline()
@@ -930,16 +1207,16 @@ def inspect_agy_question_obligation(path: Path) -> tuple[bool, bool, int]:
                     continue
                 if not isinstance(row, dict):
                     continue
+                if _is_auxiliary_row(row, include_host_steps=False):
+                    continue
+                if _is_reactive_wakeup_row(row):
+                    latest_user_offset = line_start
+                    turn_has_grill_me = False
+                    turn_has_delegated_mode = False
+                    turn_called_ask_question = False
+                    continue
                 kind = str(row.get("type") or "").casefold()
-                if (
-                    kind in ("cortex_step_type_user_input", "user_input")
-                    and not (
-                        row.get("isMeta")
-                        or row.get("isSidechain")
-                        or row.get("isCompactSummary")
-                        or row.get("hidden")
-                    )
-                ):
+                if kind in ("cortex_step_type_user_input", "user_input"):
                     ui = row.get("userInput") if isinstance(row.get("userInput"), dict) else row
                     raw_source = ui.get("items") or ui.get("content") or ui.get("text")
                     if not raw_source and ui is not row:
@@ -947,24 +1224,34 @@ def inspect_agy_question_obligation(path: Path) -> tuple[bool, bool, int]:
                     raw_text = _all_raw_text(raw_source)
                     cleaned = clean_user_text(_blocks_to_text(raw_source))
                     has_grill_tag = bool(_GRILL_ME_META_RE.search(raw_text) or _GRILL_ME_SLASH_RE.search(cleaned))
-                    has_tw_tag = bool(_TEAMWORK_META_RE.search(raw_text))
+                    has_delegated_tag = bool(
+                        _DELEGATED_MODE_META_RE.search(raw_text) or _DELEGATED_MODE_SLASH_RE.search(cleaned)
+                    )
                     if cleaned or has_grill_tag:
                         latest_user_offset = line_start
                         turn_has_grill_me = has_grill_tag and not bool(_GRILL_ME_END_RE.search(cleaned))
-                        turn_has_teamwork = has_tw_tag
+                        turn_has_delegated_mode = has_delegated_tag
                         turn_called_ask_question = False
-                        turn_called_teamwork = False
                         continue
-                if _row_calls_ask_question(row):
+                if _is_auxiliary_row(row, include_host_steps=True):
+                    continue
+                row_calls = _row_tool_calls(row)
+                if any(tn == "ask_question" for tn, _args in row_calls):
                     turn_called_ask_question = True
-                if turn_has_teamwork and any(
-                    tn == "invoke_subagent" and isinstance(targs, dict)
-                    and str(targs.get("TypeName") or "").strip().casefold() == "teamwork"
-                    for tn, targs in _row_tool_calls(row)
-                ):
-                    turn_called_teamwork = True
+                if turn_has_grill_me and row_calls:
+                    for tn, targs in row_calls:
+                        if tn in _ORCHESTRATION_OR_HANDOFF_TOOLS:
+                            turn_has_grill_me = False
+                            break
+                        if tn == "invoke_subagent":
+                            sub_type = (
+                                str(targs.get("TypeName") or "").strip().casefold()
+                                if isinstance(targs, dict)
+                                else ""
+                            )
+                            if turn_has_delegated_mode or sub_type in ("teamwork", "project_orchestrator"):
+                                turn_has_grill_me = False
+                                break
     except OSError:
         return False, False, -1
-    if turn_has_teamwork and turn_called_teamwork:
-        return False, turn_called_ask_question, latest_user_offset
     return turn_has_grill_me, turn_called_ask_question, latest_user_offset

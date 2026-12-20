@@ -29,6 +29,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -39,18 +41,30 @@ jobs:
         shell: bash
         run: |
           python -B -X utf8 - <<'PY'
+          import hashlib
           import os
           import pathlib
           import shutil
           import sys
           import tarfile
           import tempfile
+          import time
+          import urllib.error
           import urllib.request
           import zipfile
 
           ver = "4.36.0"
           is_win = os.name == "nt"
-          asset = f"lean-{ver}-windows.zip" if is_win else f"lean-{ver}-linux.tar.zst"
+          if is_win:
+              asset = f"lean-{ver}-windows.zip"
+              expected_sha256 = "5af5f955df6cfe37082d71c56c7d47fe620faa9f59e14b917b43976c08dc676b"
+              expected_size = 889655772
+              expected_magic = b"PK\x03\x04"
+          else:
+              asset = f"lean-{ver}-linux.tar.zst"
+              expected_sha256 = "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb"
+              expected_size = 607649028
+              expected_magic = b"\x28\xb5\x2f\xfd"
           url = f"https://github.com/leanprover/lean4/releases/download/v{ver}/{asset}"
           tc_root = pathlib.Path.home() / ".elan" / "toolchains" / f"leanprover--lean4---v{ver}"
           exe = tc_root / "bin" / ("lean.exe" if is_win else "lean")
@@ -59,7 +73,42 @@ jobs:
               tc_root.parent.mkdir(parents=True, exist_ok=True)
               with tempfile.TemporaryDirectory(prefix="lean-dl-") as tmp:
                   arc = pathlib.Path(tmp) / asset
-                  urllib.request.urlretrieve(url, arc)
+                  last_exc: Exception | None = None
+                  for attempt in range(3):
+                      try:
+                          req = urllib.request.Request(url, headers={"User-Agent": "cae-ci-lean-fetch/1.0"})
+                          h = hashlib.sha256()
+                          total = 0
+                          head = b""
+                          with urllib.request.urlopen(req, timeout=60) as resp, open(arc, "wb") as out_fp:
+                              while True:
+                                  chunk = resp.read(1024 * 1024)
+                                  if not chunk:
+                                      break
+                                  if len(head) < 4:
+                                      head += chunk[: 4 - len(head)]
+                                  out_fp.write(chunk)
+                                  h.update(chunk)
+                                  total += len(chunk)
+                          if total != expected_size or not head.startswith(expected_magic):
+                              raise ValueError(
+                                  f"Unexpected Lean archive size/header: size={total} (expected {expected_size}), magic={head.hex()}"
+                              )
+                          digest = h.hexdigest()
+                          if digest != expected_sha256:
+                              raise ValueError(
+                                  f"Lean archive SHA-256 mismatch: got {digest}, expected {expected_sha256}"
+                              )
+                          last_exc = None
+                          break
+                      except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                          last_exc = exc
+                          if arc.exists():
+                              arc.unlink()
+                          if attempt < 2:
+                              time.sleep(1 << attempt)
+                  if last_exc is not None:
+                      raise RuntimeError(f"Failed to download {url} after 3 attempts: {last_exc}") from last_exc
                   extract_dir = pathlib.Path(tmp) / "out"
                   extract_dir.mkdir()
                   if is_win:
@@ -88,7 +137,7 @@ jobs:
         run: |
           bash -n install.sh
           test -x ./install.sh
-          bash ./install.sh --probe-apps | python3 -B -X utf8 -c 'import json, sys; p = json.load(sys.stdin); assert all(k in p for k in ("antigravity", "codex", "claude", "dsh", "cc_switch")), p'
+          bash ./install.sh --probe-apps | python3 -B -X utf8 -c 'import json, sys; p = json.load(sys.stdin); assert all(k in p for k in ("antigravity", "codex", "claude", "dsh", "opencode", "cc_switch")), p'
 
       - name: Check PowerShell entrypoint on Windows
         if: runner.os == 'Windows'
@@ -100,7 +149,7 @@ jobs:
           $probeJson = & pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --probe-apps
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 --probe-apps exited with $LASTEXITCODE" }
           $parsed = $probeJson | ConvertFrom-Json
-          foreach ($key in @('antigravity', 'codex', 'claude', 'dsh', 'cc_switch')) {
+          foreach ($key in @('antigravity', 'codex', 'claude', 'dsh', 'opencode', 'cc_switch')) {
             if ($null -eq $parsed.$key) { throw "Missing key $key in install.ps1 --probe-apps output" }
           }
 
@@ -124,6 +173,7 @@ jobs:
           subprocess.run([*py, "install.py", "--export-panorama", "--check"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-cases"], cwd=repo, check=True)
+          subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-references"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-lean", "--check"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "export-cases", "--check"], cwd=repo, check=True)
           subprocess.run([*py, "runtime/axioms/cae_axioms.py", "verify-column"], cwd=repo, check=True)
@@ -138,6 +188,7 @@ jobs:
                   "--codex-home", str(base / "all_codex"),
                   "--claude-home", str(base / "all_claude"),
                   "--dsh-home", str(base / "all_dsh"),
+                  "--opencode-home", str(base / "all_opencode"),
               ]
               subprocess.run(
                   [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--skip-test", "--yes"],
@@ -160,7 +211,7 @@ jobs:
               assert snapshot() == before_audit, "Upgrade audit mutated sandbox files"
               assert not list(repo.rglob("__pycache__")), "Upgrade audit without -B wrote __pycache__"
               assert report["summary"]["all_aligned"] is True, report
-              for client in ("antigravity", "codex", "claude", "dsh"):
+              for client in ("antigravity", "codex", "claude", "dsh", "opencode"):
                   assert report[client]["drift_files"] == [], report[client]
               repeat = subprocess.run(
                   [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--skip-test", "--yes"],
@@ -178,11 +229,37 @@ jobs:
               assert not (base / "all_claude" / "skills" / "cae-history").exists()
               assert not (base / "all_dsh" / "skills" / "cae-writing").exists()
               assert not (base / "all_dsh" / "skills" / "cae-axioms").exists()
+              assert not (base / "all_opencode" / "skills" / "cae-interop").exists()
+              assert not (base / "all_opencode" / "agents").exists()
+              assert not (base / "all_opencode" / "commands").exists()
+              assert not (base / "all_opencode" / "opencode.json").exists()
+              assert not (base / "all_opencode" / ".user-guard-opencode.json").exists()
 
-              for mode in ("--dry-run", "--skip-test", "--audit-upgrade"):
-                  cmd = [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--runtime-only", "--yes", mode]
-                  check = subprocess.run(cmd, cwd=repo, check=True, text=True, encoding="utf-8", capture_output=True)
-                  if mode == "--audit-upgrade":
+              import shutil as _shutil
+
+              lean_free_home = base / "lean_free_home"
+              lean_free_home.mkdir(parents=True, exist_ok=True)
+              lean_free_env = dict(os.environ)
+              lean_free_env["HOME"] = str(lean_free_home)
+              lean_free_env["USERPROFILE"] = str(lean_free_home)
+              lean_free_env["ELAN_HOME"] = str(lean_free_home / ".elan")
+              lean_bins = ("lean.exe", "lean", "elan.exe", "elan", "lake.exe", "lake")
+              lean_free_env["PATH"] = os.pathsep.join(
+                  p for p in lean_free_env.get("PATH", "").split(os.pathsep)
+                  if p and ".elan" not in p.lower() and not any((pathlib.Path(p) / lb).is_file() for lb in lean_bins)
+              )
+              assert _shutil.which("lean", path=lean_free_env["PATH"]) is None, "lean still on PATH"
+
+              charter_no_lean = subprocess.run(
+                  [*py, "install.py", "--verify-charter"],
+                  cwd=repo, env=lean_free_env, capture_output=True, text=True, encoding="utf-8",
+              )
+              assert charter_no_lean.returncode != 0, "Charter check must fail when Lean 4.36.0 is absent"
+
+              for extra_flags in (["--dry-run"], [], ["--audit-upgrade"]):
+                  cmd = [*py, "install.py", "--app", "all", *all_args, "--no-zotero", "--runtime-only", "--yes", *extra_flags]
+                  check = subprocess.run(cmd, cwd=repo, env=lean_free_env, check=True, text=True, encoding="utf-8", capture_output=True)
+                  if extra_flags == ["--audit-upgrade"]:
                       summary = json.loads(check.stdout)["summary"]
                       assert summary["runtime_only"] and summary["all_aligned"], summary
               for home in map(pathlib.Path, all_args[1::2]):

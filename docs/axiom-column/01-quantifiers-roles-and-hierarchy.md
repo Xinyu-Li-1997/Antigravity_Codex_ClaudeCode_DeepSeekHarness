@@ -5,26 +5,40 @@ mechanisms:
   - quantifiers_and_roles
   - quotient_and_errata
 facets:
+  - algebra_operator
+  - carrier_poly_vv
+  - continuous_dae_pde
+  - diff_geom_measure
+  - functional_metric_space
   - logic_identifiability
+  - rational_mechanics
 throughlines:
+  - cost_vs_cert
+  - error_residual
   - knowability
 concept_cids:
   - h_b5eb77056c71
   - h_2442a93433de
   - h_1c008dda7548
-  - h_eb8c45dcc30f
-  - h_b9caa3320e96
-  - h_e77307d08b02
+  - h_5cc4ecb5943f
+  - h_8c42223214ce
+  - h_4cdf3d511a30
   - h_3870666fd774
   - h_33ae72602d02
   - h_ed257c2aebd5
-  - h_b08e37e26cf6
-  - h_cbc28e218fc9
+  - h_ba02d7a07c7a
+  - h_24bde078eaa0
   - h_30d6690eb69b
   - h_e8bc76b3f32f
   - h_b04c55393e5c
-  - h_14b7fbb1f427
-  - h_3fd41ec7aec8
+  - h_ff37f7224b25
+  - h_fa2d3717dd50
+  - h_044f9f617e6f
+  - h_c8b09008c714
+  - h_03cc434b9b5c
+  - h_34e83f50df1b
+  - h_e7e831d9bee6
+  - h_9a9ef4e1216b
 case_ids:
   - CAE-AX-0001
   - CAE-AX-0003
@@ -41,6 +55,9 @@ case_ids:
   - CAE-AX-0014
   - CAE-AX-0015
   - CAE-AX-0093
+  - CAE-AX-0136
+  - CAE-AX-0137
+  - CAE-AX-0138
 lean_theorems:
   - CaeAxioms.Core.forall_domain_antitone
   - CaeAxioms.Core.empty_domain_forall_not_entails_exists
@@ -63,13 +80,20 @@ lean_theorems:
   - CaeAxioms.Core.carrier_erratum_not_refutes_target
   - CaeAxioms.Core.necessary_only_countermodel_and_branch_equiv_completion
   - CaeAxioms.Witnesses.necessary_only_branch_countermodel_witness
-  - CaeAxioms.Generated.thm_h_3fd41ec7aec8
+  - CaeAxioms.Generated.thm_h_fa2d3717dd50
+  - CaeAxioms.Core.many_to_one_indistinguishable
+  - CaeAxioms.Core.multi_hop_premise_stripping_breaks_entailment
+  - CaeAxioms.Core.guarded_regime_reduction_forward
+  - CaeAxioms.Core.singular_perturbation_double_limit_noncommuting
+  - CaeAxioms.Witnesses.definitional_submanifold_postulate_not_asymptotic_derivation_witness
+  - CaeAxioms.Witnesses.multi_hop_premise_stripping_distorts_claim_witness
+  - CaeAxioms.Witnesses.formula_denominator_caption_erratum_truth_independent_witness
 verification_status: "KERNEL_VERIFIED"
 ---
 
 # 专题一：量词次序、七分条件角色、上下位反驳界与载体勘误隔离
 
-本专题汇编纯逻辑根扇区（`logic_identifiability`）五组纯一阶逻辑与集合论机制的形式签名、推导关系与构造性反模型。上位 `logic_identifiability` 语法与相继式规则定义见 `template/skills/cae-axioms/references/01-logic-grammar-and-identifiability.md`。全部 `logic_identifiability` 主声明在任意类型参数 $\alpha, \beta$ 上多态成立，零绑定 `Int`、`Nat`、`Bool`。
+本专题汇编纯逻辑根扇区（`logic_identifiability`）五组纯一阶逻辑与集合论机制的形式签名、推导关系与构造性反模型，并在第六节给出条件角色与多跳前提剥离向下游约化模型及基准传播的审校投射。上位 `logic_identifiability` 语法与相继式规则定义见 `template/skills/cae-axioms/references/01-logic-grammar-and-identifiability.md`。全部 `logic_identifiability` 主声明在任意类型参数 $\alpha, \beta$ 上多态成立，零绑定 `Int`、`Nat`、`Bool`。
 
 ## 一、全称论域反变、空论域退化与异类量词不可逆（母线 A 源头）
 
@@ -89,9 +113,9 @@ verification_status: "KERNEL_VERIFIED"
 | 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
 | --- | --- | --- | --- |
 | `CAE-AX-0001` | `positive` | `—` | 论域反变收缩：`CaeAxioms.Core.forall_domain_antitone` |
-| `CAE-AX-0002` | `counterexample` | `target_claim` | 超域外推证伪：`CaeAxioms.Core.forall_domain_overreach_counterexample`——论域 `Bool`，取 $A(x) \equiv (x = \mathrm{true})$、$B(x) \equiv \mathrm{True}$、$P(x) \equiv (x = \mathrm{true})$；$P$ 在 $A$ 上全真，在 $B$ 的点 $\mathrm{false}$ 处失败 |
+| `CAE-AX-0002` | `counterexample` | `target_claim` | 超域外推证伪：`CaeAxioms.Core.forall_domain_overreach_counterexample`——纯二点论域 `LogicTwoPoint`，取 $A(x) \equiv (x = \mathrm{left})$、$B(x) \equiv \mathrm{True}$、$P(x) \equiv (x = \mathrm{left})$；$P$ 在 $A$ 上全真，在 $B$ 的点 $\mathrm{right}$ 处失败 |
 | `CAE-AX-0003` | `counterexample` | `target_claim` | 空论域虚真证伪：`CaeAxioms.Core.empty_domain_forall_not_entails_exists`——空域 $\mathrm{False}$ 上全称恒真但存在见证为空 |
-| `CAE-AX-0004` | `counterexample` | `target_claim` | 量词换序反向证伪：`CaeAxioms.Core.exists_forall_implies_forall_exists` 与 `CaeAxioms.Core.forall_exists_not_implies_exists_forall_witness`——二元论域 `Bool` 上取 $R(x, y) \equiv (x = y)$；$\forall x\,\exists y,\, x = y$ 成立，而不存在统一 $y$ 满足 $y = \mathrm{true} \wedge y = \mathrm{false}$ |
+| `CAE-AX-0004` | `counterexample` | `target_claim` | 量词换序反向证伪：`CaeAxioms.Core.exists_forall_implies_forall_exists` 与 `CaeAxioms.Core.forall_exists_not_implies_exists_forall_witness`——纯二点论域 `LogicTwoPoint` 上取 $R(x, y) \equiv (x = y)$；$\forall x\,\exists y,\, x = y$ 成立，而不存在统一 $y$ 满足 $y = \mathrm{left} \wedge y = \mathrm{right}$ |
 | `CAE-AX-0072` | `positive` | `—` | 互斥前提爆炸原理：`CaeAxioms.Core.incompatible_hypotheses_explode` 与 `CaeAxioms.Generated.thm_h_30d6690eb69b`——当两条前提谓词合取不可满足却同链并存时，可导出任意命题，整条推演链失去真值辨别力 |
 
 ### 4. 核验判据
@@ -130,7 +154,7 @@ verification_status: "KERNEL_VERIFIED"
 
 ### 1. 形式签名与前提域
 
-- `ObjectiveRoleSpec M C T`：模型空间 $M$ 上两个非退化谓词（$C$ 与 $T$ 各自存在真假样本），将 $C$ 相对目标 $T$ 划分为 `RoleEquiv`、`RoleSufficientOnly`、`RoleNecessaryOnly`、`RoleVetoOnly`、`RoleComplementaryVeto`、`RoleNegEstablishes`、`RoleIndependent` 七类（详见 `references/01-logic-grammar-and-identifiability.md` 第二节）。
+- `ObjectiveRoleSpec M`（含谓词字段 `cond` 与 `target`）：在模型空间 $M$ 上给定两个非退化谓词（条件 $C = \mathrm{cond}$ 与目标 $T = \mathrm{target}$ 各自存在真假样本），将 $C$ 相对目标 $T$ 划分为 `RoleEquiv`、`RoleSufficientOnly`、`RoleNecessaryOnly`、`RoleVetoOnly`、`RoleComplementaryVeto`、`RoleNegEstablishes`、`RoleIndependent` 七类（详见 `references/01-logic-grammar-and-identifiability.md` 第二节）。
 
 ### 2. 定理与纵向推导关系
 
@@ -140,7 +164,7 @@ verification_status: "KERNEL_VERIFIED"
 
 | 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
 | --- | --- | --- | --- |
-| `CAE-AX-0008` | `paradox` | `target_predicate` | 目标谓词切换消解：`CaeAxioms.Core.objective_role_exhaustive_and_independent_exclusive` 与 `CaeAxioms.Witnesses.source_openness_necessary_for_audit_independent_of_truth`——在 `Bool × Bool` 上取 $C(p) \equiv (p_1 = \mathrm{true})$；相对 $T_1(p) \equiv (p_1 = \mathrm{true} \wedge p_2 = \mathrm{true})$ 为 `RoleNecessaryOnly`，相对 $T_2(p) \equiv (p_2 = \mathrm{true})$ 为 `RoleIndependent` |
+| `CAE-AX-0008` | `paradox` | `target_predicate` | 目标谓词切换消解：`CaeAxioms.Core.objective_role_exhaustive_and_independent_exclusive` 与 `CaeAxioms.Witnesses.source_openness_necessary_for_audit_independent_of_truth`——在 `LogicTwoPoint × LogicTwoPoint` 上取 $C(p) \equiv (p_1 = \mathrm{left})$；相对 $T_1(p) \equiv (p_1 = \mathrm{left} \wedge p_2 = \mathrm{left})$ 为 `RoleNecessaryOnly`，相对 $T_2(p) \equiv (p_2 = \mathrm{left})$ 为 `RoleIndependent` |
 
 ### 4. 核验判据
 
@@ -150,11 +174,11 @@ verification_status: "KERNEL_VERIFIED"
 
 ### 1. 形式签名与前提域
 
-- `CarrierErratumSpec M hasErratum targetHolds`：记录文本或符号载体差错（`hasErratum`）与目标科学命题真值（`targetHolds`）的解耦模型空间，要求存在“有勘误且目标真”与“有勘误且目标假”两类样本。
+- `CarrierErratumSpec M Sem`（含语义投影 `semProj`、承载差错谓词 `hasErratum` 与经语义投影确定的目标真值 `targetHolds`）：将载体形式介质与目标命题语义层显式分离，并要求在两类语义真值纤维内均存在有勘误与无勘误四象限样本。
 
 ### 2. 定理与纵向推导关系
 
-- **载体勘误真值独立性**（`CaeAxioms.Core.carrier_erratum_not_refutes_target`）：给定 `CarrierErratumSpec`，`hasErratum` 相对 `targetHolds` 严格处于 `SemanticallyUndetermined` 状态，不蕴涵 $\neg \mathrm{targetHolds}$。
+- **载体勘误真值独立性**（`CaeAxioms.Core.carrier_erratum_not_refutes_target`）：给定 `CarrierErratumSpec`，`targetHolds` 满足沿 `semProj` 的商映射拉回分解（`FactorsThrough`），且 `hasErratum` 相对 `targetHolds` 严格满足双向语义独立（`SemanticallyUndetermined` 与 `RoleIndependent`），不蕴涵 $\neg \mathrm{targetHolds}$。
 
 ### 3. 构造性反模型与佯谬坐标分解表
 
@@ -164,6 +188,7 @@ verification_status: "KERNEL_VERIFIED"
 | `CAE-AX-0013` | `carrier_erratum` | `symbol_typo` | 符号与公式笔误隔离：`CaeAxioms.Core.carrier_erratum_not_refutes_target`——证明公式符号笔误不反驳目标命题真值 |
 | `CAE-AX-0014` | `carrier_erratum` | `caption_mismatch` | 图表与题注错配隔离：`CaeAxioms.Core.carrier_erratum_not_refutes_target`——题注误贴归入载体修订，禁止升格为理论证伪 |
 | `CAE-AX-0015` | `carrier_erratum` | `transcription_slip` | 转述与抄录偏差隔离：`CaeAxioms.Core.carrier_erratum_not_refutes_target`——抄录或索引偏差先忠实勘误再对原主张执行独立核验 |
+| `CAE-AX-0138` | `carrier_erratum` | `unit_or_denominator_slip` | 分母比例因子与图注抄录差错真值独立：`CaeAxioms.Core.carrier_erratum_not_refutes_target`、`CaeAxioms.Witnesses.formula_denominator_caption_erratum_truth_independent_witness`——在四态纯逻辑直积论域上同时证得载体抄录疏漏相对底层目标真值处于 `SemanticallyUndetermined` 与七分 `RoleIndependent` |
 
 ### 4. 核验判据
 
@@ -180,4 +205,18 @@ verification_status: "KERNEL_VERIFIED"
 
 | 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
 | --- | --- | --- | --- |
-| `CAE-AX-0093` | `fallacy` | `inference_leap` | 将单向必要条件逆向充当目标成立的充分判据：`CaeAxioms.Core.necessary_only_countermodel_and_branch_equiv_completion`、`CaeAxioms.Witnesses.necessary_only_branch_countermodel_witness`、`CaeAxioms.Generated.thm_h_3fd41ec7aec8`——纯逻辑根七分条件角色与单向必要条件反例必存定理（无具体算术载体） |
+| `CAE-AX-0093` | `fallacy` | `inference_leap` | 将单向必要条件逆向充当目标成立的充分判据：`CaeAxioms.Core.necessary_only_countermodel_and_branch_equiv_completion`、`CaeAxioms.Witnesses.necessary_only_branch_countermodel_witness`、`CaeAxioms.Generated.thm_h_fa2d3717dd50`——纯逻辑根七分条件角色与单向必要条件反例必存定理（无具体算术载体） |
+
+## 六、定义性零核公设角色辨析与多跳传播前提剥离
+
+### 1. 定理与跨扇区角色边界
+
+- **定义性零核子流形公设与小参数微扰推论分离**（`CaeAxioms.Witnesses.definitional_submanifold_postulate_not_asymptotic_derivation_witness`、`CaeAxioms.Core.guarded_regime_reduction_forward`、`CaeAxioms.Core.singular_perturbation_double_limit_noncommuting`，`CAE-AX-0136`）：在四态纯逻辑直积论域 `LogicTwoPoint × LogicTwoPoint` 上，合取 $(P \wedge M_{\mathrm{Sub}}) \models Q$ 成立并不蕴涵 $P \models M_{\mathrm{Sub}}$ 或 $P \models Q$；未经未约化母系统在小参数奇异极限下含初边值层的一致适定性与双极限对易收敛证明，禁止将上游定义性无散零核子流形建模公设包装为微扰渐近推论。
+- **多跳有损传播前提剥离失真**（`CaeAxioms.Core.MultiHopPremiseStrippingSpec`、`CaeAxioms.Core.multi_hop_premise_stripping_breaks_entailment`、`CaeAxioms.Witnesses.multi_hop_premise_stripping_distorts_claim_witness`，`CAE-AX-0137`）：一手报告在双限定条件 $(C_1 \wedge C_2)$（受限工况子集与显式参照基线）下蕴涵目标结论；经第一跳二次传播剥离基线条件 $C_2$ 后，单条件 $C_1$ 相对目标退化为 `SemanticallyUndetermined`；经第二跳继续剥离工况条件 $C_1$ 后，补域蕴涵与全域无条件断言均被构造样本严格证否。
+
+### 2. 构造性反模型与佯谬坐标分解表
+
+| 案例编号 | 类别 | 失效位置或消解坐标轴 | 核验见证与核心构造 |
+| --- | --- | --- | --- |
+| `CAE-AX-0136` | `fallacy` | `premise_gap` | 上游定义性无散零核子流形公设误作微扰推论：`CaeAxioms.Core.guarded_regime_reduction_forward`、`CaeAxioms.Core.singular_perturbation_double_limit_noncommuting`、`CaeAxioms.Witnesses.definitional_submanifold_postulate_not_asymptotic_derivation_witness`——四态纯逻辑直积论域上样本 $(\mathrm{left}, \mathrm{left})$ 满足 $(P \wedge M_{\mathrm{Sub}} \wedge Q)$ 而 $(\mathrm{left}, \mathrm{right})$ 满足 $P$ 却否定 $M_{\mathrm{Sub}}$ 与 $Q$ |
+| `CAE-AX-0137` | `fallacy` | `claim_drift` | 多跳二次传播逐级剥离适用前提与评测基线：`CaeAxioms.Core.multi_hop_premise_stripping_breaks_entailment`、`CaeAxioms.Core.forall_domain_antitone`、`CaeAxioms.Core.many_to_one_indistinguishable`、`CaeAxioms.Witnesses.multi_hop_premise_stripping_distorts_claim_witness`——耦合 `CaeAxioms.Core.MultiHopPremiseStrippingSpec` 证得一跳剥离基线陷入语义待定、二跳剥离适用域后全域断言失效 |

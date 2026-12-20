@@ -3,11 +3,13 @@
 """L0 底层安全原语基础模块（Python 3.14 标准库）。
 
 职责仅限：
-1. 路径与重解析点安全判定（放行已知 OneDrive/Cloud/WOF 非链接标记，其余按链接拒绝）；
+1. 路径与重解析点安全判定（放行已知 OneDrive、Cloud 与 WOF 非链接标记，其余按链接拒绝）；
 2. 同目录唯一临时文件原子读写与新建独占写；
-3. 跨平台劝告文件锁（Windows msvcrt / POSIX fcntl，云盘路径自动映射至本机锁目录）；
+3. 跨平台劝告文件锁（Windows msvcrt 与 POSIX fcntl，云盘路径自动映射至本机锁目录）；
 4. 严格 LF 分帧有界 JSONL 读取；
-5. `fleet_profile.json` 与 `fleet_profile.local.json` 非破坏性深度合并。
+5. `fleet_profile.json` 与 `fleet_profile.local.json` 非破坏性深度合并；
+6. 语义版本排序键解析与带前置杂讯标准输出的尾部 JSON 对象提取；
+7. SQLite 标识符安全转义与私有临时目录只读快照读取。
 """
 
 from __future__ import annotations
@@ -18,12 +20,18 @@ import errno
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
+
+if TYPE_CHECKING:
+    import sqlite3
+
+sys.dont_write_bytecode = True
 
 CODEX_META_HEAD_BYTES = 65536
 CODEX_META_MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -35,6 +43,39 @@ _WIN_SAFE_NONLINK_REPARSE_TAGS = frozenset({
 })
 
 _CLOUD_SYNC_MARKERS = (".tmp.driveupload", ".tmp.drivedownload")
+_WIN_EXT_DRIVE_RE = re.compile(r"^\\\\\?\\([A-Za-z]:\\.*)$")
+_WIN_NORMAL_DRIVE_RE = re.compile(r"^[A-Za-z]:\\")
+_WIN_LONG_PATH_THRESHOLD = 240
+
+
+def strip_win_extended_drive(path: Path) -> Path:
+    """仅剥离合法的 Windows 本地盘符扩展前缀 \\\\?\\X:\\...（严格拒绝驱动器相对路径 \\\\?\\X:、UNC 与 '..'）。"""
+    if os.name != "nt":
+        return path
+    raw = str(path)
+    if raw.startswith("\\\\?\\"):
+        if ".." in path.parts:
+            return path
+        m = _WIN_EXT_DRIVE_RE.match(raw)
+        if m:
+            stripped = Path(m.group(1))
+            if ".." not in stripped.parts:
+                return stripped
+    return path
+
+
+def win_fs_path(path: Path) -> Path:
+    """对已归一化无 '..' 的 Windows 超长本地盘符绝对路径附加 \\\\?\\ 前缀，确保长路径系统调用稳健。"""
+    p = strip_win_extended_drive(path)
+    if os.name != "nt":
+        return p
+    raw = str(p)
+    if raw.startswith(("//", "\\\\")) or ".." in p.parts:
+        return p
+    norm = os.path.normpath(raw)
+    if len(norm) >= _WIN_LONG_PATH_THRESHOLD and _WIN_NORMAL_DRIVE_RE.match(norm) and ".." not in Path(norm).parts:
+        return Path("\\\\?\\" + norm)
+    return p
 
 
 def ensure_utf8_stdio() -> None:
@@ -49,7 +90,7 @@ def ensure_utf8_stdio() -> None:
 
 
 def sanitize_surrogates(text: str) -> str:
-    """替换孤立 UTF-16 代理项，保证 JSON/UTF-8 编码不会崩溃。"""
+    """替换孤立 UTF-16 代理项，保证 JSON 与 UTF-8 编码不会崩溃。"""
     if not isinstance(text, str):
         return str(text)
     try:
@@ -62,7 +103,7 @@ def sanitize_surrogates(text: str) -> str:
 def is_reparse_or_link(path: Path) -> bool:
     """判定路径是否为符号链接、目录联接或未知重解析点（fail-closed）。"""
     try:
-        st = path.lstat()
+        st = win_fs_path(path).lstat()
     except FileNotFoundError:
         return False
     except OSError:
@@ -79,9 +120,12 @@ def is_reparse_or_link(path: Path) -> bool:
 
 
 def is_safe_local_path(path: Path) -> bool:
-    """确认路径为非远程 UNC、无 '..' 且整条祖先链与自身均无链接/重解析点。"""
+    """确认路径为非远程 UNC、无 '..' 且整条祖先链与自身均无符号链接或非白名单重解析点。"""
     try:
-        p = path.expanduser().absolute()
+        clean = strip_win_extended_drive(path)
+        if ".." in clean.parts:
+            return False
+        p = clean.expanduser().absolute()
         raw = str(p)
         if raw.startswith(("//", "\\\\")) or ".." in p.parts:
             return False
@@ -90,44 +134,121 @@ def is_safe_local_path(path: Path) -> bool:
         return False
 
 
+def _is_posix_drvfs_path(path: Path) -> bool:
+    parts = path.parts
+    return (
+        os.name != "nt"
+        and len(parts) >= 3
+        and parts[0] == "/"
+        and parts[1] == "mnt"
+        and len(parts[2]) == 1
+        and parts[2].isascii()
+        and parts[2].isalpha()
+    )
+
+
 def _ensure_safe_parent(path: Path, dir_mode: int | None = None) -> Path:
-    target = path.expanduser().absolute()
-    if str(target).startswith(("//", "\\\\")) or ".." in target.parts:
+    clean = strip_win_extended_drive(path)
+    target = clean.expanduser().absolute()
+    if ".." in clean.parts or str(target).startswith(("//", "\\\\")) or ".." in target.parts:
         raise ValueError(f"拒绝不安全的路径: {path}")
     for ancestor in reversed(target.parents):
         if is_reparse_or_link(ancestor):
             raise ValueError(f"父目录链路包含链接或重解析点: {ancestor}")
-    if target.parent and not target.parent.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if dir_mode is not None and os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.chmod(target.parent, dir_mode)
-    if is_reparse_or_link(target.parent):
-        raise ValueError(f"父目录为链接或重解析点: {target.parent}")
+    parent = target.parent
+    if parent:
+        fs_parent = win_fs_path(parent)
+        if not os.path.lexists(fs_parent):
+            if dir_mode is not None and os.name != "nt":
+                missing: list[Path] = []
+                cur = parent
+                while cur != cur.parent and not os.path.lexists(win_fs_path(cur)):
+                    missing.append(cur)
+                    cur = cur.parent
+                cur_uid = os.getuid() if hasattr(os, "getuid") else None
+                for created in reversed(missing):
+                    fs_created = win_fs_path(created)
+                    try:
+                        os.mkdir(fs_created, dir_mode)
+                    except FileExistsError:
+                        pass
+                    st_c = fs_created.lstat()
+                    if stat.S_ISLNK(st_c.st_mode) or is_reparse_or_link(created):
+                        raise ValueError(f"父目录为链接或重解析点: {created}")
+                    if not stat.S_ISDIR(st_c.st_mode):
+                        raise ValueError(f"父路径不是目录: {created}")
+                    if cur_uid is not None and st_c.st_uid != cur_uid:
+                        raise ValueError(f"私有父目录归属不符: {created}")
+                    if not _is_posix_drvfs_path(created):
+                        with contextlib.suppress(OSError):
+                            os.chmod(fs_created, dir_mode)
+                        if (dir_mode & 0o077) == 0 and (fs_created.lstat().st_mode & 0o077) != 0:
+                            raise ValueError(f"私有父目录权限过宽: {created}")
+            else:
+                fs_parent.mkdir(parents=True, exist_ok=True)
+        if is_reparse_or_link(parent):
+            raise ValueError(f"父目录为链接或重解析点: {parent}")
+        if dir_mode is not None and os.name != "nt" and hasattr(os, "getuid"):
+            st = fs_parent.lstat()
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"父路径不是目录: {parent}")
+            if st.st_uid != os.getuid():
+                raise ValueError(f"私有父目录归属不符: {parent}")
+            if (dir_mode & 0o077) == 0 and (st.st_mode & 0o077) != 0 and not _is_posix_drvfs_path(parent):
+                sticky_container = False
+                if parent.parent != parent:
+                    with contextlib.suppress(OSError):
+                        sticky_container = bool(parent.parent.lstat().st_mode & stat.S_ISVTX)
+                if (st.st_mode & 0o022) != 0 or sticky_container:
+                    raise ValueError(f"私有父目录权限过宽: {parent}")
+                with contextlib.suppress(OSError):
+                    os.chmod(parent, dir_mode)
+                if (fs_parent.lstat().st_mode & 0o077) != 0:
+                    raise ValueError(f"私有父目录权限过宽: {parent}")
     return target
 
 
-def read_bounded_bytes(path: Path, limit: int = CODEX_META_MAX_LINE_BYTES) -> bytes:
+def _valid_regular_nlink(st: os.stat_result, *, allow_zero_nlink: bool) -> bool:
+    return stat.S_ISREG(st.st_mode) and (
+        st.st_nlink == 1 or (allow_zero_nlink and st.st_nlink == 0 and bool(st.st_ino))
+    )
+
+
+def read_bounded_bytes(
+    path: Path,
+    limit: int = CODEX_META_MAX_LINE_BYTES,
+    *,
+    allow_zero_nlink: bool = False,
+) -> bytes:
     """安全有界读取独立普通文件，校验读取前后身份不变。"""
-    target = path.expanduser().absolute()
+    clean = strip_win_extended_drive(path)
+    if ".." in clean.parts:
+        raise ValueError(f"文件路径不安全: {path}")
+    target = clean.expanduser().absolute()
     if not is_safe_local_path(target):
         raise ValueError(f"文件路径不安全: {path}")
-    anchor = target.lstat()
-    if not stat.S_ISREG(anchor.st_mode) or anchor.st_nlink != 1:
+    fs_target = win_fs_path(target)
+    anchor = fs_target.lstat()
+    if not _valid_regular_nlink(anchor, allow_zero_nlink=allow_zero_nlink):
         raise ValueError(f"目标须为无硬链接的普通文件: {path}")
     if anchor.st_size > limit:
         raise ValueError(f"文件超出读取上限 ({limit} 字节): {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(target, flags), "rb") as fp:
+    with os.fdopen(os.open(fs_target, flags), "rb") as fp:
         opened = os.fstat(fp.fileno())
-        if not os.path.samestat(opened, anchor) or opened.st_nlink != 1:
+        if (
+            not os.path.samestat(opened, anchor)
+            or opened.st_nlink != anchor.st_nlink
+            or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)
+        ):
             raise ValueError(f"读取前文件身份变化: {path}")
         raw = fp.read(limit + 1)
-    final = target.lstat()
+    final = fs_target.lstat()
     if (
         len(raw) > limit
         or not os.path.samestat(final, anchor)
-        or final.st_nlink != 1
+        or final.st_nlink != anchor.st_nlink
+        or not _valid_regular_nlink(final, allow_zero_nlink=allow_zero_nlink)
         or final.st_size != len(raw)
         or final.st_mtime_ns != anchor.st_mtime_ns
     ):
@@ -147,27 +268,29 @@ def atomic_write_bytes(
     target = _ensure_safe_parent(path, dir_mode=dir_mode)
     if is_reparse_or_link(target):
         raise ValueError(f"拒绝写入链接目标: {target}")
-    if reject_hardlink and target.exists():
-        st = target.lstat()
+    fs_target = win_fs_path(target)
+    if reject_hardlink and fs_target.exists():
+        st = fs_target.lstat()
         if not stat.S_ISREG(st.st_mode) or (
             st.st_nlink != 1 and not (allow_zero_nlink and st.st_nlink == 0 and st.st_ino)
         ):
             raise ValueError(f"拒绝覆盖非普通文件或硬链接: {target}")
 
-    tmp_name = f".tmp-{uuid.uuid4().hex[:12]}"
+    tmp_name = f".t{uuid.uuid4().hex[:10]}"
     tmp_path = target.with_name(tmp_name)
+    fs_tmp = win_fs_path(tmp_path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(tmp_path, flags, 0o600 if os.name != "nt" else 0o666)
+        fd = os.open(fs_tmp, flags, 0o600 if os.name != "nt" else 0o666)
         with os.fdopen(fd, "wb") as fp:
             fp.write(data)
             fp.flush()
             with contextlib.suppress(OSError):
                 os.fsync(fp.fileno())
-        os.replace(tmp_path, target)
+        os.replace(fs_tmp, fs_target)
     except Exception:
         with contextlib.suppress(OSError):
-            tmp_path.unlink()
+            fs_tmp.unlink()
         raise
 
 
@@ -196,17 +319,18 @@ def atomic_write_json(
 def write_new_bytes(path: Path, data: bytes, *, dir_mode: int | None = None) -> None:
     """严格独占创建新文件，禁止覆盖既有目标或穿过链接。"""
     target = _ensure_safe_parent(path, dir_mode=dir_mode)
-    if os.path.lexists(target):
+    fs_target = win_fs_path(target)
+    if os.path.lexists(fs_target):
         raise FileExistsError(f"目标文件已存在: {target}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(target, flags, 0o600 if os.name != "nt" else 0o666)
+    fd = os.open(fs_target, flags, 0o600 if os.name != "nt" else 0o666)
     try:
         with os.fdopen(fd, "wb") as fp:
             fp.write(data)
             fp.flush()
     except Exception:
         with contextlib.suppress(OSError):
-            target.unlink()
+            fs_target.unlink()
         raise
 
 
@@ -219,17 +343,33 @@ def _local_lock_root() -> Path:
 
 
 def _is_cloud_sync_path(path: Path) -> bool:
-    for part in (path.parent, *path.parent.parents):
-        if any((part / marker).exists() for marker in _CLOUD_SYNC_MARKERS):
+    clean = strip_win_extended_drive(path)
+    for part in (clean.parent, *clean.parent.parents):
+        if any(win_fs_path(part / marker).exists() for marker in _CLOUD_SYNC_MARKERS):
             return True
         name = part.name.casefold()
-        if any(tok in name for tok in ("google drive", "我的云端硬盘", "onedrive", "dropbox", "icloud")):
+        if any(
+            tok in name
+            for tok in (
+                "google drive",
+                "my drive",
+                "shared drives",
+                "我的云端硬盘",
+                "共享云端硬盘",
+                "onedrive",
+                "dropbox",
+                "icloud",
+            )
+        ):
             return True
     return False
 
 
 def _effective_lock_path(lock_path: Path) -> Path:
-    target = lock_path.expanduser().absolute()
+    clean = strip_win_extended_drive(lock_path)
+    if ".." in clean.parts:
+        raise ValueError(f"拒绝不安全的路径: {lock_path}")
+    target = clean.expanduser().absolute()
     if _is_cloud_sync_path(target):
         key = hashlib.sha256(os.fsencode(os.path.normcase(str(target)))).hexdigest()[:24]
         return _local_lock_root() / f"{key}.lock"
@@ -248,16 +388,26 @@ def advisory_file_lock(
     effective = _ensure_safe_parent(_effective_lock_path(lock_path), dir_mode=dir_mode)
     if is_reparse_or_link(effective):
         raise ValueError(f"锁文件路径为链接: {effective}")
+    fs_eff = win_fs_path(effective)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(effective, flags, 0o600 if os.name != "nt" else 0o666)
+    fd = os.open(fs_eff, flags, 0o600 if os.name != "nt" else 0o666)
     locked = False
     deadline = time.monotonic() + max(0.0, timeout_sec)
     try:
+        opened_st = os.fstat(fd)
+        path_st = os.lstat(fs_eff)
+        nlink_ok = (opened_st.st_nlink == 1) if os.name != "nt" else (opened_st.st_nlink <= 1)
+        if (
+            stat.S_ISLNK(path_st.st_mode)
+            or is_reparse_or_link(effective)
+            or not stat.S_ISREG(opened_st.st_mode)
+            or not nlink_ok
+            or not os.path.samestat(opened_st, path_st)
+        ):
+            raise ValueError(f"锁文件身份校验未通过: {effective}")
         if os.name == "nt":
             import msvcrt
 
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"0")
             while True:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
@@ -327,15 +477,19 @@ def iter_jsonl_lf_lines(
 
 def read_bounded_first_line(path: Path, max_bytes: int = CODEX_META_HEAD_BYTES) -> bytes | None:
     """读取普通文件首行（不超过 max_bytes），用于快速探测会话头并拒绝目录或管道节点。"""
-    target = path.expanduser().absolute()
+    clean = strip_win_extended_drive(path)
+    if ".." in clean.parts:
+        return None
+    target = clean.expanduser().absolute()
     if not is_safe_local_path(target):
         return None
+    fs_target = win_fs_path(target)
     try:
-        st = target.lstat()
+        st = fs_target.lstat()
         if not stat.S_ISREG(st.st_mode):
             return None
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(target, flags), "rb") as fp:
+        with os.fdopen(os.open(fs_target, flags), "rb") as fp:
             if not os.path.samestat(os.fstat(fp.fileno()), st):
                 return None
             line = fp.readline(max_bytes + 1)
@@ -366,9 +520,335 @@ def load_profile_with_local(
     if not isinstance(base, dict):
         raise ValueError(f"配置文件必须为 JSON 对象: {profile_path}")
     env_override = os.environ.get("CAE_FLEET_PROFILE_LOCAL", "").strip()
-    local_path = Path(env_override) if env_override else (local_override_path or profile_path.with_name("fleet_profile.local.json"))
-    if local_path.is_file() and is_safe_local_path(local_path):
-        overlay = json.loads(read_bounded_bytes(local_path, 4 * 1024 * 1024).decode("utf-8-sig"))
+    local_path = (
+        Path(env_override).expanduser()
+        if env_override
+        else (
+            local_override_path.expanduser()
+            if local_override_path is not None
+            else profile_path.with_name("fleet_profile.local.json").expanduser()
+        )
+    )
+    local_abs = strip_win_extended_drive(local_path).expanduser().absolute()
+    if is_safe_local_path(local_abs) and win_fs_path(local_abs).is_file():
+        overlay = json.loads(read_bounded_bytes(local_abs, 4 * 1024 * 1024).decode("utf-8-sig"))
         if isinstance(overlay, dict):
             return deep_merge_dict(base, overlay)
     return base
+
+
+_TRAILING_GIT_SHA_RE = re.compile(r"-[0-9a-fA-F]{7,64}(?=$|[\s)+])")
+_SEMVER_KEY_RE = re.compile(
+    r"(?<![0-9A-Za-z._])v?(\d+(?:\.\d+){1,3})(?:-(?![0-9a-f]{7,64}\b)([A-Za-z]+)[.-]?(\d+(?:\.\d+)*)?)?",
+    re.I,
+)
+_EARLY_PRERELEASE_TAGS = frozenset({"dev", "nightly", "canary"})
+
+
+def parse_version_key(raw: str | None) -> tuple[tuple[int, ...], int, str, tuple[int, ...]] | None:
+    """解析语义版本比较键，剥离末尾十六进制提交哈希并保持 dev/nightly < alpha < beta < rc < 正式版序。"""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = _TRAILING_GIT_SHA_RE.sub("", raw.strip())
+    m = _SEMVER_KEY_RE.search(cleaned)
+    if not m:
+        return None
+    nums = tuple(int(x) for x in m.group(1).split("."))
+    if len(nums) < 4:
+        nums = nums + (0,) * (4 - len(nums))
+    pre_tag = (m.group(2) or "").lower()
+    if not pre_tag:
+        stage_rank = 1
+    elif pre_tag in _EARLY_PRERELEASE_TAGS:
+        stage_rank = -1
+    else:
+        stage_rank = 0
+    pre_nums = tuple(int(x) for x in m.group(3).split(".")) if m.group(3) else ()
+    return nums, stage_rank, pre_tag, pre_nums
+
+
+def extract_trailing_json_object(stdout_text: str) -> dict[str, Any] | None:
+    """从可能包含前置提示文本的标准输出末尾提取最后一个完整 JSON 字典对象。"""
+    if not isinstance(stdout_text, str):
+        return None
+    text = stdout_text.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        pass
+    dec = json.JSONDecoder()
+    pos = len(text)
+    while True:
+        idx = text.rfind("{", 0, pos)
+        if idx < 0:
+            return None
+        try:
+            obj, end = dec.raw_decode(text, idx)
+            if isinstance(obj, dict) and not text[end:].strip():
+                return obj
+        except ValueError:
+            pass
+        pos = idx
+
+
+_SQLITE_SNAPSHOT_CHUNK = 65536
+_WIN_SNAP_CLEANUP_DELAYS = (0.01, 0.03, 0.08)
+
+
+def quote_sqlite_ident(name: str) -> str:
+    """将 SQLite 标识符以双引号安全转义。"""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _sqlite_stat_sig(path: Path, *, optional: bool) -> tuple[int, int, int] | None:
+    """采集源文件 (st_ino, st_mtime_ns, st_size) 快照指纹，缺失且 optional=True 时返回 None。"""
+    try:
+        st = win_fs_path(path).lstat()
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _rmtree_snap_dir(snap_dir: Path) -> None:
+    """清理私有快照临时目录，Windows 下对短暂句柄占用按 (0.01, 0.03, 0.08) 退避重试。"""
+    import shutil
+
+    fs_dir = win_fs_path(snap_dir)
+    for idx, delay in enumerate((*_WIN_SNAP_CLEANUP_DELAYS, 0.0)):
+        try:
+            if not fs_dir.exists():
+                return
+            shutil.rmtree(fs_dir)
+            return
+        except OSError as exc:
+            if (
+                os.name == "nt"
+                and (getattr(exc, "winerror", None) in (5, 32, 145) or isinstance(exc, PermissionError))
+                and idx < len(_WIN_SNAP_CLEANUP_DELAYS)
+            ):
+                time.sleep(delay)
+                continue
+            shutil.rmtree(fs_dir, ignore_errors=True)
+            return
+
+
+def _copy_sqlite_member(
+    src: Path,
+    dst: Path,
+    *,
+    max_bytes: int,
+    allow_zero_nlink: bool,
+    optional: bool,
+    allow_lock_skip: bool = False,
+) -> int:
+    """以 O_NOFOLLOW 与 fstat 身份校验分块流式有界复制单个 SQLite 主库或旁文件，返回实际复制字节数。"""
+    if not is_safe_local_path(src):
+        raise ValueError(f"SQLite 路径不安全: {src}")
+    fs_src = win_fs_path(src)
+    try:
+        anchor = fs_src.lstat()
+    except FileNotFoundError:
+        if optional:
+            return 0
+        raise
+    if not _valid_regular_nlink(anchor, allow_zero_nlink=allow_zero_nlink):
+        raise ValueError(f"SQLite 目标须为无硬链接的普通文件: {src}")
+    if anchor.st_size > max_bytes:
+        raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
+
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        rfd = os.open(fs_src, rflags)
+    except FileNotFoundError:
+        if optional:
+            return 0
+        raise
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", -1):
+            raise ValueError(f"SQLite 路径为符号链接: {src}") from exc
+        raise
+
+    fs_dst = win_fs_path(dst)
+    wflags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    wfd: int | None = None
+    total = 0
+    try:
+        opened = os.fstat(rfd)
+        if (
+            not os.path.samestat(opened, anchor)
+            or opened.st_nlink != anchor.st_nlink
+            or not _valid_regular_nlink(opened, allow_zero_nlink=allow_zero_nlink)
+        ):
+            raise ValueError(f"读取前 SQLite 文件身份变化: {src}")
+        if opened.st_size > max_bytes:
+            raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
+        wfd = os.open(fs_dst, wflags, 0o600 if os.name != "nt" else 0o666)
+        while True:
+            try:
+                chunk = os.read(rfd, _SQLITE_SNAPSHOT_CHUNK)
+            except OSError as exc:
+                if allow_lock_skip and (
+                    exc.errno in (errno.EACCES, errno.EAGAIN)
+                    or getattr(exc, "winerror", None) in (32, 33)
+                ):
+                    os.close(wfd)
+                    wfd = None
+                    with contextlib.suppress(OSError):
+                        fs_dst.unlink()
+                    return 0
+                raise
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
+            view = memoryview(chunk)
+            off = 0
+            while off < len(chunk):
+                off += os.write(wfd, view[off:])
+    except Exception:
+        if wfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(wfd)
+            wfd = None
+        with contextlib.suppress(OSError):
+            fs_dst.unlink()
+        raise
+    finally:
+        if wfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(wfd)
+        with contextlib.suppress(OSError):
+            os.close(rfd)
+    return total
+
+
+@contextlib.contextmanager
+def readonly_sqlite_snapshot(
+    db_path: Path,
+    *,
+    max_bytes: int = 512 * 1024 * 1024,
+    allow_zero_nlink: bool = False,
+) -> Iterator[sqlite3.Connection]:
+    """将 SQLite 主库及实际存在的 -wal/-shm 旁文件按总字节预算 max_bytes（三者合计）复制到私有临时目录并只读打开。
+
+    复制主库、-wal 与 -shm 前后核对源文件 (st_ino, st_mtime_ns, st_size)；若主库或 -wal 期间发生并发写提交或 checkpoint，
+    清理当前临时子目录并在新临时目录重试 1 次（共最多 2 次尝试）；若仅 -shm 发生变化或只读打开校验因 -shm 失配抛出
+    OperationalError，则移除快照临时 -shm 后重新以 ?mode=ro 打开。绝不对源库加写锁或写源目录旁文件，退出时退避清理临时目录。
+    """
+    import sqlite3
+    import tempfile
+
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError(f"SQLite 体积上限非法: {max_bytes}")
+    raw_clean = strip_win_extended_drive(Path(db_path))
+    if ".." in raw_clean.parts:
+        raise ValueError(f"SQLite 路径不安全: {db_path}")
+    clean = raw_clean.expanduser().absolute()
+    if not is_safe_local_path(clean):
+        raise ValueError(f"SQLite 路径不安全: {db_path}")
+    fs_clean = win_fs_path(clean)
+    st = fs_clean.lstat()
+    if not _valid_regular_nlink(st, allow_zero_nlink=allow_zero_nlink):
+        raise ValueError(f"SQLite 目标须为无硬链接的普通文件: {db_path}")
+    if st.st_size > max_bytes:
+        raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {db_path}")
+
+    def _open_ro_validated(target_db: Path) -> sqlite3.Connection:
+        c = sqlite3.connect(target_db.as_uri() + "?mode=ro", uri=True)
+        try:
+            c.execute("PRAGMA trusted_schema = OFF")
+            c.execute("PRAGMA query_only = ON")
+            c.execute("PRAGMA temp_store = MEMORY")
+            c.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        except Exception:
+            with contextlib.suppress(sqlite3.Error, OSError):
+                c.close()
+            raise
+        return c
+
+    wal_src = Path(str(clean) + "-wal")
+    shm_src = Path(str(clean) + "-shm")
+    snap_dir: Path | None = None
+    conn: sqlite3.Connection | None = None
+    try:
+        for attempt in range(2):
+            snap_dir = Path(tempfile.mkdtemp(prefix="ug_sql_"))
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(snap_dir, 0o700)
+            snap_db = snap_dir / clean.name
+            snap_wal = snap_dir / (clean.name + "-wal")
+            snap_shm = snap_dir / (clean.name + "-shm")
+            remaining = max_bytes
+            before_db = _sqlite_stat_sig(clean, optional=False)
+            before_wal = _sqlite_stat_sig(wal_src, optional=True)
+            before_shm = _sqlite_stat_sig(shm_src, optional=True)
+            copied_db = _copy_sqlite_member(
+                clean,
+                snap_db,
+                max_bytes=remaining,
+                allow_zero_nlink=allow_zero_nlink,
+                optional=False,
+            )
+            remaining -= copied_db
+            copied_wal = _copy_sqlite_member(
+                wal_src,
+                snap_wal,
+                max_bytes=remaining,
+                allow_zero_nlink=allow_zero_nlink,
+                optional=True,
+                allow_lock_skip=False,
+            )
+            remaining -= copied_wal
+            copied_shm = _copy_sqlite_member(
+                shm_src,
+                snap_shm,
+                max_bytes=remaining,
+                allow_zero_nlink=allow_zero_nlink,
+                optional=True,
+                allow_lock_skip=True,
+            )
+            remaining -= copied_shm
+            after_db = _sqlite_stat_sig(clean, optional=False)
+            after_wal = _sqlite_stat_sig(wal_src, optional=True)
+            after_shm = _sqlite_stat_sig(shm_src, optional=True)
+            if after_db != before_db or after_wal != before_wal:
+                _rmtree_snap_dir(snap_dir)
+                snap_dir = None
+                if attempt == 0:
+                    continue
+                raise ValueError(f"复制期间 SQLite 文件身份变化: {db_path}")
+            fs_snap_shm = win_fs_path(snap_shm)
+            if after_shm != before_shm and fs_snap_shm.exists():
+                with contextlib.suppress(OSError):
+                    fs_snap_shm.unlink()
+            if fs_snap_shm.exists():
+                try:
+                    conn = _open_ro_validated(snap_db)
+                except sqlite3.OperationalError:
+                    with contextlib.suppress(OSError):
+                        fs_snap_shm.unlink()
+                    conn = _open_ro_validated(snap_db)
+            else:
+                conn = _open_ro_validated(snap_db)
+            break
+        assert conn is not None
+        yield conn
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error, OSError):
+                conn.close()
+        if snap_dir is not None:
+            _rmtree_snap_dir(snap_dir)

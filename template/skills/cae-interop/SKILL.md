@@ -1,7 +1,7 @@
 ---
 name: cae-interop
 description: >
-  用户点名其他客户端或要求查看模型组合时，用于选择 Antigravity、Codex、Claude Code 或 DeepSeek Harness，
+  用户点名其他客户端或要求查看模型组合时，用于选择 Antigravity、Codex、Claude Code、DeepSeek Harness 或 OpenCode，
   预演跨端命令，执行已指定任务并核对本机回执。
 ---
 
@@ -17,7 +17,7 @@ description: >
 {{PEER_CMD}} --card
 ```
 
-如需核对客户端路径及版本，可用 `--discover` 查看简表，或用 `--discover --json` 读取各副本、版本、模型目录及认证就绪状态。探测以临时副本只读打开 CC Switch 数据库，并有界只读解析 Claude Code 的 `settings.json`，同时返回兼容字段 `active_model` 与生效模型 `effective_model`，不修改任何客户端配置或数据库。私人模型偏好存放在 `{{SKILLS_DIR}}/cae-interop/fleet_profile.local.json`，不要把原始配置提交到仓库。
+如需核对客户端路径及版本，可用 `--discover` 查看简表，或用 `--discover --json` 读取各副本、版本、模型目录及认证就绪状态。探测通过只读临时快照打开 CC Switch 与 OpenCode 数据库并自动脱敏标签中的账号信息，有界只读解析 Claude Code 的 `settings.json`、Antigravity 双态认证（区分账号登录与临时接口覆盖）以及 OpenCode 供应商凭据就绪态与 `opencode.json`（仅读取供应商标识、启用状态与认证类型，不读取或输出密钥、令牌、邮箱或账号标签），同时返回兼容字段 `active_model` 与生效模型 `effective_model`，不修改任何客户端配置或数据库。私人模型偏好存放在 `{{SKILLS_DIR}}/cae-interop/fleet_profile.local.json`，不要把原始配置提交到仓库。
 
 以只读审查为例，先在课题根目录预演。使用选型卡时，将其返回的型号和挡位一同传入。
 
@@ -33,18 +33,18 @@ description: >
 
 | 预设 | 默认方式 | 技能 | 使用条件 |
 | --- | --- | --- | --- |
-| `review` | 后台只读 | 保留 | 四端均可用 |
-| `clean` | 后台只读 | 禁用 | 仅用于支持禁用技能的客户端。DSH 明确拒绝此组合 |
-| `work` | 后台可写 | 保留 | 用户已确认材料范围和写入范围 |
-| `interactive` | 前台交互 | 保留 | 用户接管操作，不能按后台完成回执验收 |
+| `review` | 后台只读 | 保留 | 五端均可用（OpenCode 使用 `--standalone --format json --archived --agent readonly-auditor`，未部署受管代理文件时自动注入默认全拒只读权限覆盖） |
+| `clean` | 后台只读 | 禁用 | 五端后台模式均可用（DSH 经临时 `--patch` 文件禁用技能插件；OpenCode 使用 `--agent readonly-clean` 并设置 `OPENCODE_DISABLE_PROJECT_CONFIG=1` 与 `OPENCODE_DISABLE_CLAUDE_CODE=1` 隔离项目与外部配置） |
+| `work` | 后台可写 | 保留 | 用户已确认材料范围和写入范围（OpenCode 使用 `--agent build --auto`） |
+| `interactive` | 前台交互 | 保留 | 用户接管操作，不能按后台完成回执验收（OpenCode、Claude Code 与 DSH 前台交互模式不支持强制只读或禁用技能，Antigravity 前台交互模式不支持禁用技能） |
 
-后台调用设置 `UGUARD_PEER_DEPTH=1`，不允许嵌套跨端。`--timeout <秒>` 超时后回收整个进程树。DSH 的 `--dsh-auth auto` 读取现有认证方式，以临时配置指定本次会话与输出目录。遇 `quota_exhausted`、`insufficient_balance` 或 `missing_credential` 时立即停止，不重试。
+后台调用设置 `UGUARD_PEER_DEPTH=1`，不允许嵌套跨端。`--timeout <秒>` 超时后回收整个进程树。目标端支持 `agy`、`codex`、`claude`、`dsh` 与 `opencode`（简称 `oc`）。DSH 的 `--dsh-auth auto` 读取现有认证方式，以临时 `--patch` 文件隔离本次会话、溢出与存储目录。OpenCode 接受 `<provider>/<model>` 与可选 `#<effort>` 选择器及常用别名（`gpt`、`openai`、`astra`、`gemini`、`ultra`、`neon`、`carbon`、`deepseek`、`flash`、`pro`、`free`、`deepseek-free` 等），拒绝未映射的无供应商前缀型号，默认自动选型仅从已配置凭据供应商中选择而不静默降级至公共免费端点（内置免费模型仍可显式点名），显式指定型号不支持的挡位时直接拒绝而不静默降级；启动前按目标供应商校验凭据就绪态，缺失时按 `missing_credential` 立即停止，不重试；无头调用始终以 `--standalone` 启动私有进程树并在结束后执行 `--standalone session delete <sessionID>` 清理临时会话。遇 `quota_exhausted`、`insufficient_balance` 或 `missing_credential` 时立即停止，不重试。
 
 ## 模型配置表与角色顺序
 
-`fleet_profile.json` 通过 `compatible_agents` 让多个客户端共享同一模型条目（例如 Claude Code 与 DeepSeek Harness 共享 DeepSeek 模型定义），并将 `deepseek-flash` 与 `deepseek-flash[1m]` 标记为轻量级（`lightweight: true`）。按任务角色的推荐顺序如下：
+`fleet_profile.json` 通过 `compatible_agents` 让多个客户端共享同一模型条目（例如 Claude Code 与 DeepSeek Harness 共享 DeepSeek 模型定义），并将 `deepseek-flash`、`deepseek-flash[1m]` 与 `opencode/deepseek-v4.1-flash-free` 标记为轻量级（`lightweight: true`）。按任务角色的推荐顺序如下：
 
-- 独立代码审查（`review`）、数学建模（`math`）与工程编码（`code`）：优先推荐 Codex 与 Antigravity 的主力推理模型，其余已就绪客户端按需补充。
+- 独立代码审查（`review`）、数学建模（`math`）与工程编码（`code`）：优先推荐 Codex、OpenCode（已就绪的 OpenAI 与 Google 供应商池）与 Antigravity 的主力推理模型，其余已就绪客户端按需补充。
 - 学术与技术文档写作（`writing`）：默认使用 Antigravity 的 Gemini 系列模型，以保持长文语体一致。
 
 ## 回执与错误处理

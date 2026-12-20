@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import datetime as dt
 import hashlib
 from itertools import islice
@@ -15,40 +16,56 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Iterator
+
+sys.dont_write_bytecode = True
 
 try:
     from runtime.l0_core import core
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     import core  # type: ignore[no-redef]
 
 
 LIBRARY = "科研工作历史"
 MARKER = "library.json"
 MAX_DOCUMENT = 64 * 1024 * 1024
+MAX_PENDING_PACKET = MAX_DOCUMENT * 2 + 1024 * 1024
 ANTIGRAVITY_PRODUCTS = ("antigravity", "antigravity-ide", "antigravity-cli")
 _HEX = re.compile(r"[0-9a-f]{24}")
 _MASK = "[REDACTED]"
 _SECRET = re.compile(
-    r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|glpat-|eyJ|hf_|xox[baprs]-)[\w.+=/~-]{6,}|"
-    r"(?<![A-Za-z0-9_-])(?-i:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])|"
+    r"(?i)\b(?:sk-|gh[pousr]_|github_pat_|glpat-|eyJ|hf_|xox[baprs]-|ya29\.)[\w.+=/~-]{6,}|"
+    r"(?<![A-Za-z0-9_-])(?-i:(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])|"
     r"Bearer[ \t]+[\w.+/=~-]+|"
-    r"""(?<![\w.-])['"]?[\w.-]{0,128}(?:token|password|secret|credential|api[_-]?key|"""
+    r"""(?<![\w.-])['"]?[\w.-]{0,128}(?:token|password|passwd|secret|credential|api[_-]?key|"""
     r"authorization|auth_header|private[_-]?key|session[_-]?id|conversation[_-]?id|thread[_-]?id)"
     r"""['"]?[ \t]*[:=][ \t]*(?:"[^"\n]*"|'[^'\n]*'|[^\n,;]+)"""
 )
 _LABEL = re.compile(r"[\w][\w .-]{0,59}")
 _UUID = re.compile(r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")
+_HOME_PREP_STOP = r"(?:in|at|on|to|for|with|from|and|or|of|by|as|is|into|under|vs)"
+_HOME_SEG = r"""[^\\/\s`"')\]}>,;]+"""
 _HOME = re.compile(
-    r"(?i)(?:[a-z]:[\\/]+users[\\/]+|/mnt/[a-z]/users/|/(?:home|Users)/|[\\/]{2,4}wsl(?:\.localhost|\$)[\\/]{1,2}[^\\/\s]+[\\/]{1,2}home[\\/]{1,2})[^\\/\s)]+"
+    rf"(?i)(?:"
+    rf"[a-z]:\\+users\\+(?:{_HOME_SEG}(?: (?!{_HOME_PREP_STOP}\b)[a-z\u00c0-\u024f0-9._'-]+){{1,4}}(?=\\)|{_HOME_SEG})"
+    rf"|(?:[a-z]:/+users/+|/mnt/[a-z]/users/|/Users/)(?:{_HOME_SEG}(?: (?!{_HOME_PREP_STOP}\b)[a-z\u00c0-\u024f0-9._'-]+){{1,4}}(?=/)|{_HOME_SEG})"
+    rf"|/home/(?:{_HOME_SEG})"
+    rf"|[\\/]{{2,4}}wsl(?:\.localhost|\$)[\\/]{{1,2}}{_HOME_SEG}[\\/]{{1,2}}home[\\/]{{1,2}}{_HOME_SEG}"
+    rf")"
 )
 _LOCATION = re.compile(
-    r"(?i)(?<!\d)(?:10|127|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}\b"
+    r"(?i)(?<![\d.])(?:(?:10|127)(?:\.\d{1,3}){3}"
+    r"|(?:192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2})\b(?!\.\d)"
     r"|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+"
+    r"|(?<![0-9a-f:-])[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}(?![0-9a-f:-])"
 )
-_PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.S)
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.S)
 # 链接主体遇括号、方括号或引号即止；紧随其后的成对圆括号段及其后续字符一并纳入，避免截断后的查询串逃脱遮蔽，
 # 同时不吞并 Markdown 链接末尾的单个右括号。
 _LINK = re.compile(r"""(?i)\b[a-z][a-z0-9+.-]*://[^\s<>()\[\]"'`]+(?:\([^\s()<>"'`]*\)[^\s<>()\[\]"'`]*)*""")
@@ -56,14 +73,44 @@ _SENSITIVE_FRAGMENT_RE = re.compile(
     r"(?i)#.*(?:token|secret|key|password|passwd|auth|code|state|session|credential|signature|sig|jwt)\s*="
 )
 _CASE_INSENSITIVE_POSIX_RE = re.compile(r"^(?:/mnt/[a-zA-Z](?:/|$)|//wsl(?:\.localhost|\$)/)", re.I)
-_METADATA = re.compile(r"(?i)<(?:system_message|environment_context|user_settings_change|additional_metadata)>")
 _EMAIL = re.compile(r"(?i)[\w.+-]{1,100}@[a-z0-9.-]+\.[a-z]{2,}\b")
 _FIELD = re.compile(r"(?i)key|token|secret|password|auth|credential|private|bearer|pass|hash|(?:session|thread|conversation)[_-]?id")
 
 
+def stream_bounded_lines(
+    stream,
+    issues: list[str],
+    *,
+    max_line_bytes: int | None = None,
+    max_total_bytes: int | None = None,
+):
+    """按 LF 有界流式读取字节行；超长单行跳过至行尾并登记 oversize_record，超总上限登记 oversize_session。"""
+    line_limit = core.CODEX_META_MAX_LINE_BYTES if max_line_bytes is None else max_line_bytes
+    total = 0
+    while True:
+        line = stream.readline(line_limit + 1)
+        if not line:
+            return
+        total += len(line)
+        if max_total_bytes is not None and total > max_total_bytes:
+            issues.append("oversize_session")
+            return
+        if len(line) > line_limit:
+            issues.append("oversize_record")
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(line_limit + 1)
+                total += len(line)
+                if max_total_bytes is not None and total > max_total_bytes:
+                    issues.append("oversize_session")
+                    return
+            continue
+        yield line
+
+
 def lexical_path_key(raw: str | Path) -> str:
     """生成用于路径排除与项目标识比较的规范词法键（在 Windows 与 WSL 跨盘路径上大小写不敏感）。"""
-    text = os.path.normpath(str(raw)).replace("\\", "/")
+    val = core.strip_win_extended_drive(Path(raw)) if os.name == "nt" else raw
+    text = os.path.normpath(str(val)).replace("\\", "/")
     if os.name == "nt" or _CASE_INSENSITIVE_POSIX_RE.match(text):
         return text.casefold()
     return text
@@ -91,16 +138,17 @@ def _redact_link(match: re.Match[str]) -> str:
 
 def redact(text: str, identifiers=()) -> str:
     """只导出可见文本。未闭合的私钥块或不可解码字节不能作为安全文本处理。"""
-    text = _PRIVATE_KEY.sub(_MASK, text)
+    text = PRIVATE_KEY_RE.sub(_MASK, text)
     if "PRIVATE KEY-----" in text or "\x00" in text:
         raise ValueError("unsafe_text")
     text.encode("utf8")
     text = _LINK.sub(_redact_link, text)
     for pattern in (_SECRET, _HOME, _LOCATION, _EMAIL, _UUID):
         text = pattern.sub(_MASK, text)
-    for value in identifiers:
-        if value:
-            text = re.sub(r"(?<![\w-])" + re.escape(value) + r"(?![\w-])", _MASK, text)
+    ids = [v for v in dict.fromkeys(identifiers) if isinstance(v, str) and v and v in text]
+    if ids:
+        joined = "|".join(re.escape(v) for v in sorted(ids, key=len, reverse=True))
+        text = re.sub(rf"(?<![\w-])(?:{joined})(?![\w-])", _MASK, text)
     return text
 
 
@@ -109,7 +157,7 @@ _STOP_ID_COUNT = 8
 
 
 def stop_mask_key(path):
-    p = Path(path)
+    p = core.strip_win_extended_drive(Path(path))
     # 与 Codex 无头回退身份一致，归档移动不应解除遮蔽。
     source = p.name if p.name.startswith("rollout-") else str(p.absolute())
     return digest(os.path.normcase(source))
@@ -120,9 +168,10 @@ def _mask_checksum(entries):
 
 
 def load_stop_masks(path):
-    if not path.parent.exists():
+    target = safe_path(path)
+    if not os.path.lexists(core.win_fs_path(target)):
         return {}
-    payload = read_json(path)
+    payload = read_json(target)
     entries = payload.get("entries")
     if (payload.get("schema") != 1 or not isinstance(entries, dict)
             or payload.get("sha256") != _mask_checksum(entries)):
@@ -226,7 +275,10 @@ def label(value: str) -> str:
 
 
 def safe_path(p: Path) -> Path:
-    p = p.expanduser().absolute()
+    clean = core.strip_win_extended_drive(p)
+    if ".." in clean.parts:
+        raise ValueError("unsafe_path")
+    p = clean.expanduser().absolute()
     if (".." in p.parts or str(p).startswith(("//", "\\\\")) or
             any(core.is_reparse_or_link(x) for x in (*reversed(p.parents), p))):
         raise ValueError("unsafe_path")
@@ -235,12 +287,13 @@ def safe_path(p: Path) -> Path:
 
 def policy_path(value: str | Path) -> Path:
     """只作词法归一化，比较禁区时不访问规则中指定的目录。"""
-    return Path(os.path.normpath(Path(value).expanduser().absolute()))
+    p = core.strip_win_extended_drive(Path(value))
+    return Path(os.path.normpath(p.expanduser().absolute()))
 
 
 def is_antigravity_scratch(path: Path) -> bool:
     """只匹配会话目录下的临时子树。检查路径组件，不跟随链接或访问来源。"""
-    parts = path.absolute().parts
+    parts = core.strip_win_extended_drive(path).absolute().parts
     for i in range(4, len(parts)):
         if (parts[i].casefold() == "scratch" and parts[i - 2].casefold() == "brain"
                 and parts[i - 3].casefold() in ANTIGRAVITY_PRODUCTS
@@ -251,46 +304,125 @@ def is_antigravity_scratch(path: Path) -> bool:
 
 def is_dsh_headless(path: Path, dsh_home: Path, *, dsh_source=False) -> bool:
     """已知是 DSH 的源文件还可能来自以前指定的客户端目录。"""
-    path = path.absolute()
+    path = core.strip_win_extended_drive(path).absolute()
+    dsh_abs = core.strip_win_extended_drive(dsh_home).absolute()
     return any(p.name.casefold() == "headless-sessions"
-               and (dsh_source or p.parent.name.casefold() == ".dsh" or p.parent == dsh_home.absolute())
+               and (dsh_source or p.parent.name.casefold() == ".dsh" or p.parent == dsh_abs)
                for p in (path, *path.parents))
 
 
+def _win_volume_is_virtual(drive_root: str) -> bool:
+    """通过 Win32 卷类型与文件系统名称识别远程挂载盘或非本地 NTFS 与 ReFS 虚拟云盘（如 Google DriveFS FAT32）。"""
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        dtype = int(k32.GetDriveTypeW(ctypes.c_wchar_p(drive_root)))
+        if dtype in (0, 1):  # DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR
+            return False
+        if dtype == 4:  # DRIVE_REMOTE
+            return True
+        fs_buf = ctypes.create_unicode_buffer(64)
+        vol_buf = ctypes.create_unicode_buffer(261)
+        ok = k32.GetVolumeInformationW(
+            ctypes.c_wchar_p(drive_root),
+            vol_buf,
+            len(vol_buf),
+            None,
+            None,
+            None,
+            fs_buf,
+            len(fs_buf),
+        )
+        if not ok:
+            return False
+        fs_name = fs_buf.value.strip().upper()
+        if fs_name not in ("NTFS", "REFS"):
+            return True
+        vol_name = vol_buf.value.strip().casefold()
+        return any(tok in vol_name for tok in ("google drive", "onedrive", "dropbox", "icloud"))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _posix_mount_is_virtual(target: Path) -> bool:
+    """在 POSIX 下通过 /proc/self/mounts 识别 FUSE、DrvFS、9P 或网络云盘挂载点。"""
+    best_len = -1
+    best_fstype = ""
+    target_str = str(target)
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8", errors="replace") as fp:
+            for line in fp:
+                cols = line.split()
+                if len(cols) < 3:
+                    continue
+                mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), cols[1])
+                if target_str == mp or target_str.startswith(mp.rstrip("/") + "/") or mp == "/":
+                    if len(mp) > best_len:
+                        best_len = len(mp)
+                        best_fstype = cols[2].lower()
+    except OSError:
+        return False
+    return best_fstype.startswith("fuse") or best_fstype in {
+        "drvfs",
+        "9p",
+        "cifs",
+        "smbfs",
+        "davfs",
+        "vboxsf",
+        "vmhgfs",
+    }
+
+
 def _virtual_drive(path: Path) -> bool:
-    # DriveFS 经 Windows 盘符和 WSL 的 DrvFS 都可能为有效文件返回零个链接。
+    # DriveFS 经 Windows 盘符、WSL DrvFS 与 Linux FUSE 云盘挂载均可能返回零链接计数或固定挂载权限。
+    target = core.strip_win_extended_drive(path).expanduser().absolute()
     if os.name == 'nt':
-        return bool(re.fullmatch(r'[A-Za-z]:', path.drive) and Path(path.anchor).is_mount())
-    return (len(path.parts) >= 4 and path.parts[1] == 'mnt'
-            and bool(re.fullmatch('[a-zA-Z]', path.parts[2])) and mounted(path))
+        if not re.fullmatch(r'[A-Za-z]:', target.drive):
+            return False
+        return core._is_cloud_sync_path(target) or _win_volume_is_virtual(f"{target.drive}\\")
+    if len(target.parts) >= 4 and target.parts[1] == 'mnt' and bool(re.fullmatch('[a-zA-Z]', target.parts[2])):
+        return mounted(target)
+    return core._is_cloud_sync_path(target) or _posix_mount_is_virtual(target)
 
 
 def regular(path: Path, *, cloud=False) -> os.stat_result:
-    st = safe_path(path).lstat()
+    target = safe_path(path)
+    st = core.win_fs_path(target).lstat()
     if not stat.S_ISREG(st.st_mode) or (st.st_nlink != 1 and not (
-            cloud and st.st_nlink == 0 and st.st_ino and _virtual_drive(path))):
+            cloud and st.st_nlink == 0 and st.st_ino and _virtual_drive(target))):
         raise ValueError("unsafe_file")
     return st
 
 
-def read_bytes(path: Path, limit: int = MAX_DOCUMENT, *, cloud=False) -> bytes:
-    st = regular(path, cloud=cloud)
-    if st.st_size > limit:
+def read_bytes(
+    path: Path,
+    limit: int = MAX_DOCUMENT,
+    *,
+    max_bytes: int | None = None,
+    cloud=False,
+) -> bytes:
+    effective_limit = limit if max_bytes is None else max_bytes
+    target = safe_path(path)
+    fs_path = core.win_fs_path(target)
+    st = regular(target, cloud=cloud)
+    if st.st_size > effective_limit:
         raise ValueError("oversize")
-    with path.open('rb') as f:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(fs_path, flags), "rb") as f:
         opened = os.fstat(f.fileno())
         if not os.path.samestat(st, opened) or opened.st_nlink != st.st_nlink:
             raise ValueError("source_changed")
         data = f.read(st.st_size + 1)
-    after = regular(path, cloud=cloud)
+    after = regular(target, cloud=cloud)
     if (not os.path.samestat(st, after) or len(data) != st.st_size
             or (st.st_size, st.st_mtime_ns, st.st_nlink) != (after.st_size, after.st_mtime_ns, after.st_nlink)):
         raise ValueError("source_changed")
     return data
 
 
-def read_json(path: Path, *, cloud=False) -> dict:
-    value = json.loads(read_bytes(path, cloud=cloud).decode("utf-8-sig"))
+def read_json(path: Path, *, max_bytes: int = MAX_DOCUMENT, cloud=False) -> dict:
+    value = json.loads(read_bytes(path, max_bytes=max_bytes, cloud=cloud).decode("utf-8-sig"))
     if not isinstance(value, dict):
         raise ValueError("invalid_metadata")
     return value
@@ -316,10 +448,6 @@ def state_path() -> Path:
     return policy_path(base / "cae-harness/history")
 
 
-def home_state() -> Path:
-    return safe_path(state_path())
-
-
 def mounted(path: Path) -> bool:
     """WSL 的驱动器路径未挂载时，不能用本地目录代替云盘。"""
     if os.name == "posix" and len(path.parts) >= 3 and path.parts[1] == "mnt" and len(path.parts[2]) == 1:
@@ -329,13 +457,33 @@ def mounted(path: Path) -> bool:
 
 
 def _cloud_atomic_write_bytes(path: Path, data: bytes) -> None:
-    """向云盘库目标原子写入字节；兼容虚拟挂载盘 st_nlink==0 且拒绝链接与硬链接。"""
+    """向云盘库目标原子写入字节；兼容虚拟挂载盘 st_nlink==0 与不支持 POSIX chmod 的挂载层，拒绝链接与硬链接。"""
     target = safe_path(path)
+    fs_target = core.win_fs_path(target)
+    is_cloud_mount = _virtual_drive(target)
     allow_zero = False
-    if os.path.lexists(target):
+    if os.path.lexists(fs_target):
         st = regular(target, cloud=True)
-        allow_zero = bool(st.st_nlink == 0 and st.st_ino and _virtual_drive(target))
-    core.atomic_write_bytes(target, data, reject_hardlink=True, allow_zero_nlink=allow_zero, dir_mode=0o700)
+        allow_zero = bool(st.st_nlink == 0 and st.st_ino and is_cloud_mount)
+    eff_dir_mode: int | None = 0o700
+    if os.name != "nt" and is_cloud_mount:
+        fs_parent = core.win_fs_path(target.parent)
+        if os.path.lexists(fs_parent):
+            try:
+                pst = fs_parent.lstat()
+                if (
+                    stat.S_ISDIR(pst.st_mode)
+                    and not stat.S_ISLNK(pst.st_mode)
+                    and (not hasattr(os, "getuid") or pst.st_uid == os.getuid())
+                    and (pst.st_mode & 0o077) != 0
+                ):
+                    with contextlib.suppress(OSError):
+                        os.chmod(fs_parent, 0o700)
+                    if (fs_parent.lstat().st_mode & 0o077) != 0:
+                        eff_dir_mode = None
+            except OSError:
+                pass
+    core.atomic_write_bytes(target, data, reject_hardlink=True, allow_zero_nlink=allow_zero, dir_mode=eff_dir_mode)
 
 
 def diagnose_offline_reason(cfg: dict) -> str:
@@ -343,7 +491,7 @@ def diagnose_offline_reason(cfg: dict) -> str:
     raw_dest = cfg.get("dest")
     if not isinstance(raw_dest, str) or not raw_dest.strip():
         return "destination_missing"
-    dest = Path(raw_dest)
+    dest = core.strip_win_extended_drive(Path(raw_dest))
     if (
         os.name == "posix"
         and len(dest.parts) >= 3
@@ -362,7 +510,7 @@ def diagnose_offline_reason(cfg: dict) -> str:
         if not is_mounted:
             return "wsl_drvfs_unmounted"
     try:
-        st = dest.lstat()
+        st = core.win_fs_path(dest).lstat()
     except FileNotFoundError:
         return "destination_missing"
     except OSError:
@@ -370,7 +518,7 @@ def diagnose_offline_reason(cfg: dict) -> str:
     if not stat.S_ISDIR(st.st_mode):
         return "destination_missing"
     try:
-        has_marker = (dest / LIBRARY / MARKER).exists()
+        has_marker = core.win_fs_path(dest / LIBRARY / MARKER).exists()
     except OSError:
         return "destination_unreachable"
     if not has_marker:
@@ -380,11 +528,13 @@ def diagnose_offline_reason(cfg: dict) -> str:
 
 def enroll(dest: Path, expected: str | None, dry: bool, *, expected_sha256=None) -> str:
     dest = safe_path(dest)
-    if not mounted(dest) or not dest.is_dir():
+    if not mounted(dest) or not core.win_fs_path(dest).is_dir():
         raise ValueError("missing_destination")
     base = safe_path(dest / LIBRARY)
     marker = base / MARKER
-    if marker.exists():
+    fs_base = core.win_fs_path(base)
+    fs_marker = core.win_fs_path(marker)
+    if fs_marker.exists():
         raw = read_bytes(marker, cloud=True)
         if expected_sha256 is not None and fingerprint(raw) != expected_sha256:
             raise ValueError("wrong_library")
@@ -396,11 +546,11 @@ def enroll(dest: Path, expected: str | None, dry: bool, *, expected_sha256=None)
                 or expected and key != expected):
             raise ValueError("wrong_library")
         return key
-    if expected_sha256 is not None or expected or base.exists():
+    if expected_sha256 is not None or expected or fs_base.exists():
         raise ValueError("unrecognized_library")
     key = secrets.token_hex(12)
     if not dry:
-        base.mkdir()
+        fs_base.mkdir(mode=0o700)
         marker_bytes = (json.dumps({"schema": 1, "library": key}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         _cloud_atomic_write_bytes(marker, marker_bytes)
         readme_text = (
@@ -424,13 +574,13 @@ def check_destination(cfg):
 def checked_write(cfg, rel, data):
     if not check_destination(cfg):
         raise OSError("offline")
-    root = Path(cfg['dest']) / LIBRARY
+    root = safe_path(Path(cfg['dest']) / LIBRARY)
     p = safe_path(root / rel)
     if not p.is_relative_to(root):
         raise ValueError("outside_library")
     for component in reversed(p.parents):
         if component.is_relative_to(root) and component != root:
-            component.mkdir(exist_ok=True)
+            core.win_fs_path(component).mkdir(mode=0o700, exist_ok=True)
     if not check_destination(cfg):
         raise OSError("offline")
     _cloud_atomic_write_bytes(p, data)
@@ -465,9 +615,10 @@ def make_path(item):
 def pending_paths(state):
     """待交付路径即使与上次在线摘要相同，本轮仍须核对最新正文。"""
     paths = set()
-    for file in safe_path(state / "pending").glob("*.json"):
+    for raw_file in core.win_fs_path(safe_path(state / "pending")).glob("*.json"):
+        file = core.strip_win_extended_drive(raw_file)
         try:
-            paths.add(make_path(read_json(file)["item"]))
+            paths.add(make_path(read_json(file, max_bytes=MAX_PENDING_PACKET)["item"]))
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             # 交付阶段统一报告损坏的暂存记录。
             continue
@@ -477,15 +628,16 @@ def pending_paths(state):
 def _next_order(state):
     """在历史库写锁内分配序号，避免时钟回拨、文件时间精度和重复内容改变交付顺序。"""
     clock = safe_path(state / "pending-order.json")
-    if clock.exists():
+    if core.win_fs_path(clock).exists():
         previous = read_json(clock)["order"]
         if type(previous) is not int or previous < 0:
             raise ValueError("invalid_pending_order")
     else:
         previous = 0
-        for file in safe_path(state / "pending").glob("*.json"):
+        for raw_file in core.win_fs_path(safe_path(state / "pending")).glob("*.json"):
+            file = core.strip_win_extended_drive(raw_file)
             try:
-                order = read_json(file).get("order", file.lstat().st_mtime_ns)
+                order = read_json(file, max_bytes=MAX_PENDING_PACKET).get("order", core.win_fs_path(file).lstat().st_mtime_ns)
                 if type(order) is int:
                     previous = max(previous, order)
             except (OSError, ValueError, TypeError, RecursionError):
@@ -544,8 +696,8 @@ def queue(state, item, text, dry, *, exclude=(), blocked_dsh_home=None):
         raise ValueError("excluded_source")
     if not dry:
         # 不同来源或工作目录需要独立核对。旧式文件名仍由 flush 遍历，原件不改写。
-        target = state / 'pending' / (digest(info['path'], info['sha256'], origins) + ".json")
-        old = read_json(target) if target.exists() else None
+        target = safe_path(state / 'pending' / (digest(info['path'], info['sha256'], origins) + ".json"))
+        old = read_json(target, max_bytes=MAX_PENDING_PACKET) if core.win_fs_path(target).exists() else None
         if old is not None:
             if (old["body"] != text or old["item"] != info or old.get("origins_format") != 2
                     or _pending_origins(old) != (origins, origins[:1])):
@@ -562,9 +714,9 @@ def owner(cfg):
 
 
 def load_ledger(cfg, source):
-    root = Path(cfg['dest']) / LIBRARY
+    root = safe_path(Path(cfg['dest']) / LIBRARY)
     name = safe_path(root / '同步状态' / (source + '.json'))
-    if not name.is_file() and source == owner(cfg):
+    if not core.win_fs_path(name).is_file() and source == owner(cfg):
         return {"schema": 1, "library": cfg['library'], "docs": {}, "readback": {}}
     ledger = read_json(name, cloud=True)
     if (ledger.get("schema") != 1 or ledger.get("library") != cfg["library"]
@@ -581,7 +733,8 @@ def load_ledger(cfg, source):
 
 def _sources(cfg):
     root = safe_path(Path(cfg['dest']) / LIBRARY / '同步状态')
-    return sorted(path.stem for path in root.glob("*.json")) if root.is_dir() else []
+    fs_root = core.win_fs_path(root)
+    return sorted(path.stem for path in fs_root.glob("*.json")) if fs_root.is_dir() else []
 
 
 def _checkpoint(state, cfg):
@@ -599,7 +752,7 @@ def _ledger_digest(ledger):
 
 def _index_preserved(db, cfg, docs):
     """升级时允许正常的追加及有旧版原文可回读的改写，拒绝同路径的内容回退。"""
-    root = Path(cfg["dest"]) / LIBRARY
+    root = safe_path(Path(cfg["dest"]) / LIBRARY)
     for path, text in db.execute("SELECT path,body FROM docs WHERE owner=?", (owner(cfg),)):
         row = docs.get(path)
         if row is None:
@@ -621,16 +774,18 @@ def _index_preserved(db, cfg, docs):
 def _can_publish(state, cfg, ledger, issues, *, rebuild_from=None, readonly=False, prior=None):
     """来源由一个环境独占。云盘回退或清单未到齐时，连回读回执也不能覆盖。"""
     checkpoint = _checkpoint(state, cfg)
+    fs_checkpoint = core.win_fs_path(checkpoint)
     current = _hashes(ledger)
-    present = safe_path(Path(cfg["dest"]) / LIBRARY / "同步状态" / (owner(cfg) + ".json")).is_file()
+    present = core.win_fs_path(safe_path(Path(cfg["dest"]) / LIBRARY / "同步状态" / (owner(cfg) + ".json"))).is_file()
     intent = safe_path(checkpoint.with_suffix(".publishing"))
-    if present and intent.exists() and read_json(intent).get("sha256") == _ledger_digest(ledger):
+    fs_intent = core.win_fs_path(intent)
+    if present and fs_intent.exists() and read_json(intent).get("sha256") == _ledger_digest(ledger):
         # 已写出清单而本机确认中断。只接受与本次拟写内容完全一致的回读。
         if not readonly:
             save(checkpoint, current)
-            intent.unlink()
+            fs_intent.unlink()
         return True
-    if checkpoint.exists():
+    if fs_checkpoint.exists():
         previous = read_json(checkpoint)
         if previous == current and present:
             return True
@@ -647,7 +802,7 @@ def _can_publish(state, cfg, ledger, issues, *, rebuild_from=None, readonly=Fals
         if not _index_preserved(prior, cfg, ledger["docs"]):
             issues.append("owner_manifest_regressed")
             return False
-    elif index.exists():
+    elif core.win_fs_path(index).exists():
         db = _open_existing(index)
         try:
             # 查询状态只检查索引路径，不读取跨项目正文。
@@ -678,81 +833,111 @@ def _publish(state, cfg, ledger, original):
     if load_ledger(cfg, source) != ledger:
         raise ValueError("owner_manifest_unconfirmed")
     save(checkpoint, _hashes(ledger))
-    intent.unlink()
+    core.win_fs_path(intent).unlink()
+
+
+def _deliver_pending_doc(cfg: dict, root: Path, docs: dict, file: Path, packet: dict, rel: str) -> tuple[Path, dict, int]:
+    """向云盘目标交付单份暂存文档；仅并发不同目标路径，清单状态由主线程汇总更新。"""
+    row = packet["item"]
+    raw = packet["body"].encode("utf8")
+    changes = {}
+    content = safe_path(root / rel)
+    prev = docs.get(rel)
+    if core.win_fs_path(content).exists():
+        previous = read_bytes(content, cloud=True)
+        if previous == raw:
+            # 上次可能在正文写入后、清单发布前中断。须能回证旧正文。
+            if prev and prev["sha256"] != row["sha256"]:
+                size = packet.get("append_base_bytes")
+                if not (type(size) is int and 0 <= size < len(raw)
+                        and fingerprint(raw[:size]) == prev["sha256"]):
+                    archived = {**prev, "revision": True}
+                    version = make_path(archived)
+                    old = safe_path(root / version)
+                    if not core.win_fs_path(old).exists():
+                        raise ValueError("missing_previous_document")
+                    if fingerprint(read_bytes(old, cloud=True)) != prev["sha256"]:
+                        raise ValueError("revision_changed")
+                    changes[version] = {**archived, "path": version}
+            return file, {**changes, rel: row}, 0
+        if not prev or fingerprint(previous) != prev["sha256"]:
+            raise ValueError("destination_changed")
+        if raw.startswith(previous):
+            # 仅在本机记录追加前的长度，恢复时仍须用旧清单摘要核实前缀。
+            save(file, {**packet, "append_base_bytes": len(previous)})
+        else:
+            old_record = {**prev, "revision": True}
+            version = make_path(old_record)
+            old = safe_path(root / version)
+            if not core.win_fs_path(old).exists():
+                checked_write(cfg, version, previous)
+            if read_bytes(old, cloud=True) != previous:
+                raise ValueError("revision_changed")
+            changes[version] = {**old_record, "path": version}
+    elif prev and prev["sha256"] != row["sha256"]:
+        # 云端原件暂缺时，不能把改写或可能的追加当作首次写入。
+        raise ValueError("missing_previous_document")
+    checked_write(cfg, rel, raw)
+    if read_bytes(content, cloud=True) != raw:
+        raise ValueError("destination_changed")
+    changes[rel] = row
+    return file, changes, 1
+
+
+def _apply_project_reclassifications(
+    docs: dict,
+    moves: dict,
+    verified_sources: dict | None,
+    observations,
+) -> None:
+    """仅在本端来源已重新核对且新旧清单摘要均吻合时声明课题归属变更，旧文件原位保留。"""
+    for old, move in moves.items():
+        row = docs.get(old)
+        if not row:
+            continue
+        if move is None:
+            if "reclassified_to" in row:
+                docs[old] = {k: v for k, v in row.items() if k != "reclassified_to"}
+            continue
+        target, proof = move
+        if row.get("reclassified_to") == target:
+            continue
+        if (proof == row["sha256"] and verified_sources and target in verified_sources
+                and docs.get(target, {}).get("sha256") == verified_sources[target]):
+            docs[old] = {**row, "reclassified_to": target}
+            if observations is not None:
+                observations["project_reclassified"] += 1
+        elif observations is not None:
+            observations["project_reclassification_unverified"] += 1
 
 
 def flush(state, cfg, issues, *, selected=None, verified_sql=None, verified_sources=None, rebuild=False,
           blocked_dsh_home=None, observations=None):
     """先保存本地副本，再向已核实的设备目录写入。任何失败均保留待补数据。"""
-    root = Path(cfg['dest']) / LIBRARY
+    root = safe_path(Path(cfg["dest"]) / LIBRARY)
     src = owner(cfg)
     ledger = load_ledger(cfg, src)
     if not _can_publish(state, cfg, ledger, issues, rebuild_from=verified_sources if rebuild else None):
         return 0
     original = {**ledger, "docs": ledger["docs"].copy()}
     docs = ledger["docs"]
-    pending = safe_path(state / 'pending')
+    pending = safe_path(state / "pending")
     dirty = []
     written = 0
     invalid = (ValueError, KeyError, OSError, TypeError, RecursionError)
     superseded_sql = []
     files = []
-    for file in pending.glob("*.json"):
+    for raw_file in core.win_fs_path(pending).glob("*.json"):
+        file = core.strip_win_extended_drive(raw_file)
         try:
-            order = read_json(file).get("order", file.lstat().st_mtime_ns)
+            packet = read_json(file, max_bytes=MAX_PENDING_PACKET)
+            order = packet.get("order", core.win_fs_path(file).lstat().st_mtime_ns)
             if type(order) is not int or order < 0:
                 raise ValueError("invalid_pending_order")
-            files.append((order, file))
+            files.append((order, str(file), file, packet))
         except invalid:
             issues.append("pending_or_destination_invalid")
-    files.sort()
-
-    def deliver(file, packet, rel):
-        # 仅并发不同目标。清单更新和暂存交付确认始终由当前设备的主线程完成。
-        row = packet["item"]
-        raw = packet["body"].encode("utf8")
-        changes = {}
-        content = safe_path(root / rel)
-        prev = docs.get(rel)
-        if content.exists():
-            previous = read_bytes(content, cloud=True)
-            if previous == raw:
-                # 上次可能在正文写入后、清单发布前中断。须能回证旧正文。
-                if prev and prev["sha256"] != row["sha256"]:
-                    size = packet.get("append_base_bytes")
-                    if not (type(size) is int and 0 <= size < len(raw)
-                            and fingerprint(raw[:size]) == prev["sha256"]):
-                        archived = {**prev, "revision": True}
-                        version = make_path(archived)
-                        old = safe_path(root / version)
-                        if not old.exists():
-                            raise ValueError("missing_previous_document")
-                        if fingerprint(read_bytes(old, cloud=True)) != prev["sha256"]:
-                            raise ValueError("revision_changed")
-                        changes[version] = {**archived, "path": version}
-                return file, {**changes, rel: row}, 0
-            if not prev or fingerprint(previous) != prev['sha256']:
-                raise ValueError("destination_changed")
-            if raw.startswith(previous):
-                # 仅在本机记录追加前的长度，恢复时仍须用旧清单摘要核实前缀。
-                save(file, {**packet, "append_base_bytes": len(previous)})
-            else:
-                old_record = {**prev, "revision": True}
-                version = make_path(old_record)
-                old = safe_path(root / version)
-                if not old.exists():
-                    checked_write(cfg, version, previous)
-                if read_bytes(old, cloud=True) != previous:
-                    raise ValueError("revision_changed")
-                changes[version] = {**old_record, "path": version}
-        elif prev and prev["sha256"] != row["sha256"]:
-            # 云端原件暂缺时，不能把改写或可能的追加当作首次写入。
-            raise ValueError("missing_previous_document")
-        checked_write(cfg, rel, raw)
-        if read_bytes(content, cloud=True) != raw:
-            raise ValueError("destination_changed")
-        changes[rel] = row
-        return file, changes, 1
+    files.sort(key=lambda entry: (entry[0], entry[1]))
 
     batch = {}
     failed_groups = set()
@@ -788,17 +973,18 @@ def flush(state, cfg, issues, *, selected=None, verified_sql=None, verified_sour
             raise ValueError("owner_manifest_unconfirmed")
         for file in dirty:
             regular(file)
-            file.unlink()
+            core.win_fs_path(file).unlink()
         dirty.clear()
         staged.clear()
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         volume = 0
-        for order, file in files:
+        for order, _fname, file, packet in files:
             try:
-                packet = read_json(file)
-                row = packet['item']
-                raw = packet['body'].encode("utf8")
+                row = packet["item"]
+                raw = packet["body"].encode("utf8")
+                if len(raw) > MAX_DOCUMENT:
+                    raise ValueError("document_oversize")
                 rel = make_path(row)
                 if selected is not None and rel not in selected:
                     continue
@@ -812,8 +998,8 @@ def flush(state, cfg, issues, *, selected=None, verified_sql=None, verified_sour
                     # 已有离线副本若缺少新识别的遮蔽，保留在本机等待单独复核。
                     issues.append("pending_excluded")
                     continue
-                if (row['path'] != rel or owner(row) != src or row['sha256'] != fingerprint(raw)
-                        or packet.get("order", file.lstat().st_mtime_ns) != order):
+                if (row["path"] != rel or owner(row) != src or row["sha256"] != fingerprint(raw)
+                        or packet.get("order", core.win_fs_path(file).lstat().st_mtime_ns) != order):
                     raise ValueError("damaged_pending")
                 # 转录缺失后，旧暂存的项目归属也须由本次补录独立核实。
                 if (row["client"] == "codex" and row["key"].partition("sql-")[2] in cfg.get("_missing_sql_sessions", ())
@@ -826,7 +1012,7 @@ def flush(state, cfg, issues, *, selected=None, verified_sql=None, verified_sour
                     # 不发布不能按当前权限复核的旧正文。若它逐字包含在已验明的新记录内，
                     # 可在新记录交付并回读后完成该暂存项的核对。
                     if rel in verified_sql:
-                        superseded_sql.append((file, rel, row["sha256"]))
+                        superseded_sql.append((file, rel, row["sha256"], raw))
                     else:
                         issues.append("pending_excluded")
                     continue
@@ -845,42 +1031,22 @@ def flush(state, cfg, issues, *, selected=None, verified_sql=None, verified_sour
             # 其他路径仍合并发布。重建不能提交部分清单。
             if rel in staged and not rebuilding:
                 commit()
-            batch[group] = pool.submit(deliver, file, packet, rel)
+            batch[group] = pool.submit(_deliver_pending_doc, cfg, root, docs, file, packet, rel)
             volume += len(raw)
         written += finish()
     if rebuilding and issues:
         # 原件可读并不保证交付成功。失败时不得以部分清单替换检查点或删除待传项。
         issues.append("owner_manifest_incomplete")
         return written
-    # 只在本端来源已重新核对且新旧清单摘要均吻合时声明归属变更。
-    # 旧文件与路径原位保留，旧读取器忽略可选字段仍能读取两份。
-    for old, move in cfg.get("_moves", {}).items():
-        row = docs.get(old)
-        if not row:
-            continue
-        if move is None:
-            if "reclassified_to" in row:
-                docs[old] = {k: v for k, v in row.items() if k != "reclassified_to"}
-            continue
-        target, proof = move
-        if row.get("reclassified_to") == target:
-            continue
-        if (proof == row["sha256"] and verified_sources and target in verified_sources
-                and docs.get(target, {}).get("sha256") == verified_sources[target]):
-            docs[old] = {**row, "reclassified_to": target}
-            if observations is not None:
-                observations["project_reclassified"] += 1
-        elif observations is not None:
-            observations["project_reclassification_unverified"] += 1
+    _apply_project_reclassifications(docs, cfg.get("_moves", {}), verified_sources, observations)
     commit()
-    for file, rel, expected in superseded_sql:
+    for file, rel, expected, old in superseded_sql:
         try:
             if docs.get(rel, {}).get("sha256") == verified_sql[rel]:
                 latest = read_bytes(root / rel, cloud=True)
-                old = read_json(file)["body"].encode("utf8")
                 if old and fingerprint(old) == expected and fingerprint(latest) == verified_sql[rel] and latest.startswith(old):
                     regular(file)
-                    file.unlink()
+                    core.win_fs_path(file).unlink()
                     continue
         except (OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError):
             pass
@@ -926,19 +1092,60 @@ def status(state, cfg):
             if generation is not None and ledger["readback"].get(own) == generation:
                 ack_count += 1
                 mutual += local_ack.get(source) == _generation(ledger)
-    previous = state / 'last.json'
+    previous = safe_path(state / 'last.json')
     result = {"status": "partial" if issues else "ok" if online else "offline",
               "issues": dict.fromkeys(issues, 1), "enabled": cfg.get('enabled', False),
               "device": cfg['device'], "side": cfg['side'], "devices": len(sources), "readback": ack_count,
               "verified_sources": verified, "mutual_readback": mutual, "other_device_aliases": len(others),
-              "cloud_visible": online, "pending": len(list(safe_path(state / 'pending').glob('*.json'))),
-              "last_sync": read_json(previous) if previous.exists() else {}}
+              "cloud_visible": online, "pending": len(list(core.win_fs_path(safe_path(state / 'pending')).glob('*.json'))),
+              "last_sync": read_json(previous) if core.win_fs_path(previous).exists() else {}}
     if not online:
         result["offline_reason"] = diagnose_offline_reason(cfg)
     return result
 
 
 _INDEX_SCHEMA = 1
+SQL_MAX_SNAPSHOT = 512 * 1024 * 1024
+
+
+@contextlib.contextmanager
+def open_external_sqlite(
+    db_path: Path,
+    *,
+    max_bytes: int = SQL_MAX_SNAPSHOT,
+) -> Iterator[sqlite3.Connection]:
+    """经 L0 只读快照原语打开外部客户端 SQLite 会话源，拒绝活动回滚日志并校验单文档长度与库完整性。"""
+    target = safe_path(db_path)
+    journal = safe_path(target.with_name(target.name + "-journal"))
+    fs_journal = core.win_fs_path(journal)
+    if os.path.lexists(fs_journal):
+        jst = regular(journal)
+        if jst.st_size:
+            raise ValueError("sqlite_pending_journal")
+    with contextlib.ExitStack() as stack:
+        conn: sqlite3.Connection | None = None
+        for attempt in range(3):
+            try:
+                sub = contextlib.ExitStack()
+                try:
+                    candidate = sub.enter_context(core.readonly_sqlite_snapshot(target, max_bytes=max_bytes))
+                    candidate.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_DOCUMENT)
+                    if candidate.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                        raise ValueError("sqlite_integrity")
+                except Exception:
+                    sub.close()
+                    raise
+                stack.push(sub)
+                conn = candidate
+                break
+            except (ValueError, sqlite3.DatabaseError) as exc:
+                msg = str(exc)
+                if attempt < 2 and ("身份变化" in msg or msg in {"sqlite_source_changed", "sqlite_integrity"}):
+                    time.sleep(0.05)
+                    continue
+                raise
+        assert conn is not None
+        yield conn
 
 
 def _new_database(con):
@@ -957,8 +1164,9 @@ def _new_database(con):
 
 
 def _open_existing(index):
-    regular(index)
-    db = sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)
+    target = safe_path(index)
+    regular(target)
+    db = sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
@@ -1163,11 +1371,12 @@ def _record_readback(state, cfg, ack, issues):
 def reindex(state, cfg, issues, *, acknowledge=False, force=False):
     """在本地副本核验各设备的清单，只有全份读回成功才更新对应回执。"""
     index = safe_path(state / "index.sqlite3")
+    fs_index = core.win_fs_path(index)
     if not check_destination(cfg):
         raise OSError("offline")
-    root = Path(cfg["dest"]) / LIBRARY
+    root = safe_path(Path(cfg["dest"]) / LIBRARY)
     # 无变化时只对照清单、文件状态和已有索引，避免定时补扫重复复制完整数据库。
-    if index.exists() and not force:
+    if fs_index.exists() and not force:
         before = _open_existing(index)
         try:
             if (
@@ -1183,14 +1392,15 @@ def reindex(state, cfg, issues, *, acknowledge=False, force=False):
                     return before.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
         finally:
             before.close()
-    with tempfile.TemporaryDirectory(dir=state) as tmp:
-        new = Path(tmp) / "index.sqlite3"
-        con = sqlite3.connect(new)
+    with tempfile.TemporaryDirectory(dir=core.win_fs_path(safe_path(state))) as tmp:
+        new = core.strip_win_extended_drive(Path(tmp)) / "index.sqlite3"
+        fs_new = core.win_fs_path(new)
+        con = sqlite3.connect(fs_new)
         before = prior = None
         preserve = False
         try:
             fresh = True
-            if index.exists():
+            if fs_index.exists():
                 try:
                     before = _open_existing(index)
                     if before.execute("PRAGMA user_version").fetchone()[0] == _INDEX_SCHEMA:
@@ -1220,16 +1430,18 @@ def reindex(state, cfg, issues, *, acknowledge=False, force=False):
             con.close()
         if changed:
             saved = None
-            if index.exists():
+            fs_saved = None
+            if fs_index.exists():
                 regular(index)
                 if preserve:
                     saved = index.with_name(f"index-unreadable-{secrets.token_hex(12)}.sqlite3")
-                    index.rename(saved)
+                    fs_saved = core.win_fs_path(saved)
+                    fs_index.rename(fs_saved)
             try:
-                os.replace(new, index)
+                os.replace(fs_new, fs_index)
             except OSError:
-                if saved is not None and not index.exists():
-                    saved.rename(index)
+                if fs_saved is not None and not fs_index.exists():
+                    fs_saved.rename(fs_index)
                 raise
     if acknowledge:
         _record_readback(state, cfg, ack, issues)
@@ -1238,16 +1450,16 @@ def reindex(state, cfg, issues, *, acknowledge=False, force=False):
 
 def search(state, args):
     index = safe_path(state / 'index.sqlite3')
-    if not args.query.strip() or not 1 <= args.limit <= 500:
+    if not args.query.strip() or "\x00" in args.query or not 1 <= args.limit <= 500:
         raise ValueError("invalid_query")
-    if not index.is_file():
+    if not core.win_fs_path(index).is_file():
         return []
     for value in (args.since, args.until):
         if value and dt.date.fromisoformat(value).isoformat() != value:
             raise ValueError("invalid_dates")
     if args.since and args.until and args.until < args.since:
         raise ValueError("invalid_dates")
-    conn = _open_existing(index)
+    conn = _open_readonly(index)
     try:
         clauses = ["instr(lower(body),lower(?))>0"]
         values = [args.query]
@@ -1265,7 +1477,7 @@ def search(state, args):
             values.extend([args.device, args.device])
         if args.client:
             clauses.append("client=?")
-            values.append(args.client)
+            values.append(_CLIENT_ALIASES.get(args.client, args.client))
         for cmp, value in [('>=', args.since), ('<=', args.until)]:
             if value:
                 clauses.append("stamp!='' AND substr(stamp,1,10)" + cmp + "?")
@@ -1290,7 +1502,8 @@ SINCE_MAX_LIMIT = 200
 SINCE_TURN_MAX_CHARS = 600
 SINCE_SESSION_MAX_TURNS = 6
 SINCE_TOTAL_EXCERPT_BUDGET = 24000
-_CHAT_CLIENTS = ("codex", "claude", "antigravity", "dsh")
+_CHAT_CLIENTS = ("codex", "claude", "antigravity", "dsh", "opencode")
+_CLIENT_ALIASES = {"oc": "opencode"}
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TZ_OFFSET_PART = r"(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)"
 _ISO_TZ_DT_RE = re.compile(
@@ -1356,14 +1569,16 @@ def unescape_turn_text(text: str) -> str:
 
 
 def _verify_clean_readonly_sqlite(index: Path) -> os.stat_result:
-    """核验索引为无活动 WAL/日志旁文件且非 WAL 文件头的独立快照，防止只读查询触发旁文件创建。"""
-    before = regular(index)
+    """核验索引为无活动 WAL 或日志旁文件且非 WAL 文件头的独立快照，防止只读查询触发旁文件创建。"""
+    target = safe_path(index)
+    fs_index = core.win_fs_path(target)
+    before = regular(target)
     for ext in ("-wal", "-shm", "-journal"):
-        sidecar = index.with_name(index.name + ext)
+        sidecar = fs_index.with_name(fs_index.name + ext)
         if os.path.lexists(sidecar):
             raise sqlite3.DatabaseError("wal_or_journal_sidecar_present")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(index, flags)
+    fd = os.open(fs_index, flags)
     try:
         if not os.path.samestat(before, os.fstat(fd)):
             raise sqlite3.DatabaseError("index_changed_during_verify")
@@ -1379,10 +1594,11 @@ def _verify_clean_readonly_sqlite(index: Path) -> os.stat_result:
 
 def _open_readonly(index: Path, *, busy_timeout_ms: int = 2000) -> sqlite3.Connection:
     """先验证独立非 WAL 快照，再以不可变只读 URI 打开本机检索库，严格零写入、零旁文件创建。"""
-    before = _verify_clean_readonly_sqlite(index)
-    db = sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=busy_timeout_ms / 1000.0)
+    target = safe_path(index)
+    before = _verify_clean_readonly_sqlite(target)
+    db = sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=busy_timeout_ms / 1000.0)
     try:
-        after = _verify_clean_readonly_sqlite(index)
+        after = _verify_clean_readonly_sqlite(target)
         if not os.path.samestat(before, after) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise sqlite3.DatabaseError("index_changed_during_open")
         db.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
@@ -1469,7 +1685,10 @@ def validate_since_args(args) -> tuple[dt.datetime, dt.datetime | None]:
         raise ValueError("invalid_limit")
     client = getattr(args, "client", None)
     if client is not None:
-        if not isinstance(client, str) or not client.strip() or client not in _CHAT_CLIENTS:
+        if not isinstance(client, str) or not client.strip():
+            raise ValueError("invalid_client")
+        norm_client = _CLIENT_ALIASES.get(client, client)
+        if norm_client not in _CHAT_CLIENTS:
             raise ValueError("invalid_client")
     project_arg = getattr(args, "project", None)
     if project_arg is not None:
@@ -1479,7 +1698,7 @@ def validate_since_args(args) -> tuple[dt.datetime, dt.datetime | None]:
     if cwd is not None:
         if not isinstance(cwd, str) or not cwd.strip():
             raise ValueError("invalid_cwd")
-        _lexical_path_key(cwd)
+        _cross_side_path_parts(cwd)
     return after_dt, until_dt
 
 
@@ -1502,13 +1721,18 @@ def _parse_record_timestamp(raw: str) -> tuple[dt.datetime | None, bool]:
     return None, False
 
 
-def _lexical_path_key(raw: str) -> tuple[str, tuple[str, ...]]:
-    """纯词法归一化目录路径，跨匹配 Windows 盘符与 WSL /mnt/<drive> 而不访问文件系统。"""
+def _cross_side_path_parts(raw: str) -> tuple[str, tuple[str, ...]]:
+    """纯词法归一化目录路径组件，跨匹配 Windows 盘符与 WSL /mnt/<drive> 而不访问文件系统。"""
     if not isinstance(raw, str):
         raise ValueError("invalid_cwd")
     text = raw.strip()
     if not text or "\x00" in text:
         raise ValueError("invalid_cwd")
+    if text.startswith("\\\\?\\"):
+        m_ext = re.match(r"^\\\\\?\\([A-Za-z]:\\.*)$", text)
+        if not m_ext or ".." in m_ext.group(1).replace("/", "\\").split("\\"):
+            raise ValueError("invalid_cwd")
+        text = m_ext.group(1)
     if text.startswith(("\\\\", "//")):
         raise ValueError("invalid_cwd")
     if re.match(r"^[A-Za-z]:(?![/\\]|$)", text):
@@ -1532,19 +1756,19 @@ def _lexical_path_key(raw: str) -> tuple[str, tuple[str, ...]]:
         expanded = os.path.expanduser(text)
         if expanded == text:
             raise ValueError("invalid_cwd")
-        return _lexical_path_key(expanded)
-    return _lexical_path_key(os.path.join(os.getcwd(), text))
+        return _cross_side_path_parts(expanded)
+    return _cross_side_path_parts(os.path.join(os.getcwd(), text))
 
 
 def _resolve_cwd_project(cwd_raw: str, projects: dict[str, str]) -> tuple[str, str] | None:
-    target_kind, target_parts = _lexical_path_key(cwd_raw)
+    target_kind, target_parts = _cross_side_path_parts(cwd_raw)
     best_depth = -1
     best_aliases: set[str] = set()
     for root_raw, alias in projects.items():
         if not isinstance(root_raw, str) or not isinstance(alias, str) or not alias:
             continue
         try:
-            cand_kind, cand_parts = _lexical_path_key(root_raw)
+            cand_kind, cand_parts = _cross_side_path_parts(root_raw)
         except ValueError:
             continue
         if cand_kind != target_kind or len(cand_parts) > len(target_parts):
@@ -1838,21 +2062,15 @@ def _since_empty_response(status_code: str, reason: str, window: dict, filters_m
     }
 
 
-def since(state: Path, cfg: dict, args) -> dict:
-    """纯只读按时间窗口提取本机历史索引增量会话与有界用户发言摘要。"""
-    after_dt, until_dt = validate_since_args(args)
-    queried_at = now()
-    window = {
-        "after": after_dt.isoformat(),
-        "until": until_dt.isoformat() if until_dt is not None else None,
-        "queried_at": queried_at,
-    }
+def _resolve_since_filters(cfg: dict, args) -> tuple[list[str], dict, tuple[str, str] | None]:
+    """解析 since 子命令的项目、目录与客户端过滤条件；目录未匹配时返回早退状态码。"""
     raw_cwd = getattr(args, "cwd", None)
     raw_project = getattr(args, "project", None)
     raw_client = getattr(args, "client", None)
     cwd_raw = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
     project_arg = raw_project.strip() if isinstance(raw_project, str) else ""
     client_arg = raw_client.strip() if isinstance(raw_client, str) else ""
+    client_arg = _CLIENT_ALIASES.get(client_arg, client_arg)
     include_revisions = bool(getattr(args, "include_revisions", False))
     with_user_turns = bool(getattr(args, "with_user_turns", False))
 
@@ -1866,12 +2084,12 @@ def since(state: Path, cfg: dict, args) -> dict:
             resolved_project = matched[1]
             project_candidates = [matched[1]]
         elif matched is None:
-            return _since_empty_response("no_match", "cwd_unmatched", window, {
+            return [], {
                 "project": "",
                 "client": client_arg,
                 "include_revisions": include_revisions,
                 "with_user_turns": with_user_turns,
-            })
+            }, ("no_match", "cwd_unmatched")
         else:
             resolved_project = matched[1]
             project_candidates = [matched[1]]
@@ -1885,13 +2103,256 @@ def since(state: Path, cfg: dict, args) -> dict:
         "include_revisions": include_revisions,
         "with_user_turns": with_user_turns,
     }
+    return project_candidates, filters_meta, None
+
+
+def _scan_since_sessions(
+    conn: sqlite3.Connection,
+    project_candidates: list[str],
+    client_arg: str,
+    include_revisions: bool,
+    in_window,
+) -> tuple[dict[tuple, dict], dict[str, int], set[str]]:
+    """第一遍仅扫描持久化 doc_meta 聚合逻辑会话（旧无表索引自动只读回退），不提前读取全部正文。"""
+    filtered_stats = {
+        "revisions_skipped": 0,
+        "non_chat_skipped": 0,
+        "subagent_without_user_turns": 0,
+    }
+    notes_set: set[str] = set()
+    sessions_map: dict[tuple, dict] = {}
+    has_meta = bool(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_meta'").fetchone()
+    )
+    clauses: list[str] = []
+    values: list = []
+    if project_candidates:
+        placeholders = ",".join("?" for _ in project_candidates)
+        col = "d.project" if has_meta else "project"
+        clauses.append(f"{col} IN ({placeholders})")
+        values.extend(project_candidates)
+    if client_arg:
+        col = "d.client" if has_meta else "client"
+        clauses.append(f"{col}=?")
+        values.append(client_arg)
+
+    if has_meta:
+        sql = (
+            "SELECT d.path,d.project,d.device,d.client,d.stamp,d.revision,"
+            "m.logical_key,m.user_turns,m.is_subagent_no_user,m.turn_stamps "
+            "FROM docs d LEFT JOIN doc_meta m ON d.path=m.path"
+        )
+    else:
+        sql = "SELECT path,project,device,client,stamp,revision,body FROM docs"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+
+    for row in conn.execute(sql, values):
+        if has_meta:
+            if len(row) != 10:
+                raise sqlite3.DatabaseError("corrupt_index_schema")
+            rel_path, proj_id, device, client, stamp, revision, m_lkey, m_user_turns, m_subagent, m_turn_stamps = row
+            if not all(isinstance(v, str) for v in (rel_path, proj_id, device, client, stamp)):
+                raise sqlite3.DatabaseError("corrupt_index_row_types")
+        else:
+            if len(row) != 7:
+                raise sqlite3.DatabaseError("corrupt_index_schema")
+            rel_path, proj_id, device, client, stamp, revision, raw_body = row
+            if not all(isinstance(v, str) for v in (rel_path, proj_id, device, client, stamp, raw_body)):
+                raise sqlite3.DatabaseError("corrupt_index_row_types")
+        if type(revision) is not int or revision not in (0, 1, 2):
+            raise sqlite3.DatabaseError("corrupt_index_revision")
+        if not _validate_index_row_identity(rel_path, proj_id, device, client):
+            raise sqlite3.DatabaseError("corrupt_index_path")
+        if not include_revisions and revision:
+            filtered_stats["revisions_skipped"] += 1
+            continue
+        if not client_arg and client not in _CHAT_CLIENTS:
+            filtered_stats["non_chat_skipped"] += 1
+            continue
+
+        doc_dt, doc_assumed = _parse_record_timestamp(stamp)
+        if has_meta and m_lkey is not None:
+            lkey, vol_user_count, is_subagent_no_user, turns_meta = _decode_doc_meta_fields(
+                rel_path, proj_id, device, client, revision, m_lkey, m_user_turns, m_subagent, m_turn_stamps
+            )
+        else:
+            if has_meta:
+                fetched = conn.execute("SELECT body FROM docs WHERE path=?", (rel_path,)).fetchone()
+                if not fetched or not isinstance(fetched[0], str):
+                    raise sqlite3.DatabaseError("corrupt_index_row_types")
+                body_text = fetched[0]
+            else:
+                body_text = raw_body
+            parsed_turns = _parse_session_turns(body_text, include_text=False)
+            turns_meta = [
+                (t["dt"], t["role"] == "用户", bool(t["assumed_utc"]))
+                for t in parsed_turns
+            ]
+            vol_user_count = sum(1 for _, is_u, _ in turns_meta if is_u)
+            first_line = body_text.replace("\r\n", "\n").replace("\r", "\n").partition("\n")[0]
+            is_subagent_no_user = "子代理会话" in first_line and vol_user_count == 0
+            lkey = _logical_session_key(rel_path, proj_id, device, client, revision, first_line)
+
+        if is_subagent_no_user:
+            filtered_stats["subagent_without_user_turns"] += 1
+            continue
+
+        all_dts = [d for d in (doc_dt, *(tdt for tdt, _, _ in turns_meta)) if d is not None]
+        in_window_dts = [d for d in all_dts if in_window(d)]
+        vol_assumed = doc_assumed or any(assumed for _, _, assumed in turns_meta)
+        vol_first = min(all_dts) if all_dts else None
+        vol_last = max(all_dts) if all_dts else None
+        vol_act = max(in_window_dts) if in_window_dts else None
+        in_win_user_count = sum(
+            1 for tdt, is_user, _ in turns_meta
+            if is_user and (
+                (tdt is not None and in_window(tdt))
+                or (tdt is None and doc_dt is not None and in_window(doc_dt))
+            )
+        )
+        vol_entry = (
+            0 if vol_first is None else 1,
+            vol_first if vol_first is not None else dt.datetime.min.replace(tzinfo=dt.timezone.utc),
+            rel_path,
+            doc_dt,
+            vol_user_count,
+            in_win_user_count > 0,
+        )
+
+        agg = sessions_map.get(lkey)
+        if agg is None:
+            sessions_map[lkey] = {
+                "project": proj_id,
+                "device": device,
+                "client": client,
+                "revision": revision,
+                "first_dt": vol_first,
+                "last_dt": vol_last,
+                "activity_dt": vol_act,
+                "has_in_window": bool(in_window_dts),
+                "has_assumed": vol_assumed,
+                "user_turn_count": vol_user_count,
+                "in_window_user_turn_count": in_win_user_count,
+                "volumes": [vol_entry],
+            }
+        else:
+            if vol_first is not None and (agg["first_dt"] is None or vol_first < agg["first_dt"]):
+                agg["first_dt"] = vol_first
+            if vol_last is not None and (agg["last_dt"] is None or vol_last > agg["last_dt"]):
+                agg["last_dt"] = vol_last
+            if vol_act is not None and (agg["activity_dt"] is None or vol_act > agg["activity_dt"]):
+                agg["activity_dt"] = vol_act
+            if in_window_dts:
+                agg["has_in_window"] = True
+            if vol_assumed:
+                agg["has_assumed"] = True
+            agg["user_turn_count"] += vol_user_count
+            agg["in_window_user_turn_count"] += in_win_user_count
+            agg["volumes"].append(vol_entry)
+
+    return sessions_map, filtered_stats, notes_set
+
+
+def _render_since_user_turns(
+    conn: sqlite3.Connection,
+    agg: dict,
+    in_window,
+    remaining_budget: int,
+) -> tuple[list[dict], int, bool, int, bool]:
+    """第二遍仅对选中的逻辑会话中含窗口内用户发言的分卷按路径回读正文并执行预算摘录。"""
+    in_win_users: list[dict] = []
+    running_idx = 0
+    for _, _, vpath, vdoc_dt, vol_user_count, vol_has_in_win_users in agg["volumes"]:
+        if not vol_has_in_win_users:
+            running_idx += vol_user_count
+            continue
+        fetched = conn.execute("SELECT body FROM docs WHERE path=?", (vpath,)).fetchone()
+        if not fetched or not isinstance(fetched[0], str):
+            raise sqlite3.DatabaseError("corrupt_index_body_refetch")
+        vturns = [t for t in _parse_session_turns(fetched[0], include_text=True) if t["role"] == "用户"]
+        for turn in vturns:
+            running_idx += 1
+            tdt = turn["dt"]
+            if (tdt is not None and in_window(tdt)) or (
+                tdt is None and vdoc_dt is not None and in_window(vdoc_dt)
+            ):
+                in_win_users.append({
+                    "index": running_idx,
+                    "time": tdt.isoformat() if tdt is not None else (vdoc_dt.isoformat() if vdoc_dt is not None else ""),
+                    "text": turn["text"],
+                })
+
+    if len(in_win_users) > SINCE_SESSION_MAX_TURNS:
+        picked = [in_win_users[0], *in_win_users[-(SINCE_SESSION_MAX_TURNS - 1):]]
+        omitted_turns = len(in_win_users) - len(picked)
+        item_truncated = True
+    else:
+        picked = in_win_users
+        omitted_turns = 0
+        item_truncated = False
+
+    budget_exhausted = False
+    rendered_turns: list[dict] = []
+    for turn in picked:
+        excerpt, orig_len, turn_trunc, blobs_folded = _format_turn_excerpt(
+            turn["text"], SINCE_TURN_MAX_CHARS
+        )
+        if remaining_budget <= 0:
+            omitted_turns += 1
+            item_truncated = True
+            budget_exhausted = True
+            continue
+        if len(excerpt) > remaining_budget:
+            if remaining_budget >= 80:
+                excerpt = excerpt[: remaining_budget - 1].rstrip() + "…"
+                turn_trunc = True
+                item_truncated = True
+                budget_exhausted = True
+                remaining_budget = 0
+            else:
+                omitted_turns += 1
+                item_truncated = True
+                budget_exhausted = True
+                remaining_budget = 0
+                continue
+        else:
+            remaining_budget -= len(excerpt)
+        if turn_trunc or blobs_folded > 0:
+            item_truncated = True
+        turn_obj = {
+            "index": turn["index"],
+            "time": turn["time"],
+            "source_kind": "ask_user_card" if turn["text"].lstrip().startswith("【提问卡选择】") else "user",
+            "excerpt": excerpt,
+            "chars_original": orig_len,
+            "chars_kept": len(excerpt),
+            "truncated": turn_trunc,
+        }
+        if blobs_folded > 0:
+            turn_obj["blobs_folded"] = blobs_folded
+        rendered_turns.append(turn_obj)
+    return rendered_turns, omitted_turns, item_truncated, remaining_budget, budget_exhausted
+
+
+def since(state: Path, cfg: dict, args) -> dict:
+    """纯只读按时间窗口提取本机历史索引增量会话与有界用户发言摘要。"""
+    after_dt, until_dt = validate_since_args(args)
+    window = {
+        "after": after_dt.isoformat(),
+        "until": until_dt.isoformat() if until_dt is not None else None,
+        "queried_at": now(),
+    }
+    project_candidates, filters_meta, early = _resolve_since_filters(cfg, args)
+    if early is not None:
+        return _since_empty_response(early[0], early[1], window, filters_meta)
 
     try:
         index = safe_path(state / "index.sqlite3")
     except (OSError, ValueError):
         return _since_empty_response("index_unreadable", "index_unreadable", window, filters_meta)
 
-    if not os.path.lexists(index):
+    if not os.path.lexists(core.win_fs_path(index)):
         return _since_empty_response("index_missing", "index_missing", window, filters_meta)
 
     def _in_window(stamp_dt: dt.datetime) -> bool:
@@ -1902,144 +2363,16 @@ def since(state: Path, cfg: dict, args) -> dict:
         "non_chat_skipped": 0,
         "subagent_without_user_turns": 0,
     }
-    notes_set: set[str] = set()
-    sessions_map: dict[tuple, dict] = {}
     conn: sqlite3.Connection | None = None
-
     try:
         conn = _open_readonly(index, busy_timeout_ms=2000)
-        has_meta = bool(
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_meta'").fetchone()
+        sessions_map, filtered_stats, notes_set = _scan_since_sessions(
+            conn,
+            project_candidates,
+            filters_meta["client"],
+            filters_meta["include_revisions"],
+            _in_window,
         )
-        clauses: list[str] = []
-        values: list = []
-        if project_candidates:
-            placeholders = ",".join("?" for _ in project_candidates)
-            col = "d.project" if has_meta else "project"
-            clauses.append(f"{col} IN ({placeholders})")
-            values.extend(project_candidates)
-        if client_arg:
-            col = "d.client" if has_meta else "client"
-            clauses.append(f"{col}=?")
-            values.append(client_arg)
-
-        if has_meta:
-            sql = (
-                "SELECT d.path,d.project,d.device,d.client,d.stamp,d.revision,"
-                "m.logical_key,m.user_turns,m.is_subagent_no_user,m.turn_stamps "
-                "FROM docs d LEFT JOIN doc_meta m ON d.path=m.path"
-            )
-        else:
-            sql = "SELECT path,project,device,client,stamp,revision,body FROM docs"
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
-
-        # 第一遍优先仅扫描持久化 doc_meta（零正文读取）；旧版无 doc_meta 索引自动只读回退。
-        # 先按逻辑会话聚合全部跨日分卷，再按窗口命中筛选，保证 paths 与总轮次完整不丢失早期分卷。
-        for row in conn.execute(sql, values):
-            if has_meta:
-                if len(row) != 10:
-                    raise sqlite3.DatabaseError("corrupt_index_schema")
-                rel_path, proj_id, device, client, stamp, revision, m_lkey, m_user_turns, m_subagent, m_turn_stamps = row
-                if not all(isinstance(v, str) for v in (rel_path, proj_id, device, client, stamp)):
-                    raise sqlite3.DatabaseError("corrupt_index_row_types")
-            else:
-                if len(row) != 7:
-                    raise sqlite3.DatabaseError("corrupt_index_schema")
-                rel_path, proj_id, device, client, stamp, revision, raw_body = row
-                if not all(isinstance(v, str) for v in (rel_path, proj_id, device, client, stamp, raw_body)):
-                    raise sqlite3.DatabaseError("corrupt_index_row_types")
-            if type(revision) is not int or revision not in (0, 1, 2):
-                raise sqlite3.DatabaseError("corrupt_index_revision")
-            if not _validate_index_row_identity(rel_path, proj_id, device, client):
-                raise sqlite3.DatabaseError("corrupt_index_path")
-            if not include_revisions and revision:
-                filtered_stats["revisions_skipped"] += 1
-                continue
-            if not client_arg and client not in _CHAT_CLIENTS:
-                filtered_stats["non_chat_skipped"] += 1
-                continue
-
-            doc_dt, doc_assumed = _parse_record_timestamp(stamp)
-            if has_meta and m_lkey is not None:
-                lkey, vol_user_count, is_subagent_no_user, turns_meta = _decode_doc_meta_fields(
-                    rel_path, proj_id, device, client, revision, m_lkey, m_user_turns, m_subagent, m_turn_stamps
-                )
-            else:
-                if has_meta:
-                    fetched = conn.execute("SELECT body FROM docs WHERE path=?", (rel_path,)).fetchone()
-                    if not fetched or not isinstance(fetched[0], str):
-                        raise sqlite3.DatabaseError("corrupt_index_row_types")
-                    body_text = fetched[0]
-                else:
-                    body_text = raw_body
-                parsed_turns = _parse_session_turns(body_text, include_text=False)
-                turns_meta = [
-                    (t["dt"], t["role"] == "用户", bool(t["assumed_utc"]))
-                    for t in parsed_turns
-                ]
-                vol_user_count = sum(1 for _, is_u, _ in turns_meta if is_u)
-                first_line = body_text.replace("\r\n", "\n").replace("\r", "\n").partition("\n")[0]
-                is_subagent_no_user = "子代理会话" in first_line and vol_user_count == 0
-                lkey = _logical_session_key(rel_path, proj_id, device, client, revision, first_line)
-
-            if is_subagent_no_user:
-                filtered_stats["subagent_without_user_turns"] += 1
-                continue
-
-            all_dts = [d for d in (doc_dt, *(tdt for tdt, _, _ in turns_meta)) if d is not None]
-            in_window_dts = [d for d in all_dts if _in_window(d)]
-            vol_assumed = doc_assumed or any(assumed for _, _, assumed in turns_meta)
-            vol_first = min(all_dts) if all_dts else None
-            vol_last = max(all_dts) if all_dts else None
-            vol_act = max(in_window_dts) if in_window_dts else None
-            in_win_user_count = sum(
-                1 for tdt, is_user, _ in turns_meta
-                if is_user and (
-                    (tdt is not None and _in_window(tdt))
-                    or (tdt is None and doc_dt is not None and _in_window(doc_dt))
-                )
-            )
-            vol_entry = (
-                0 if vol_first is None else 1,
-                vol_first if vol_first is not None else dt.datetime.min.replace(tzinfo=dt.timezone.utc),
-                rel_path,
-                doc_dt,
-                vol_user_count,
-                in_win_user_count > 0,
-            )
-
-            agg = sessions_map.get(lkey)
-            if agg is None:
-                sessions_map[lkey] = {
-                    "project": proj_id,
-                    "device": device,
-                    "client": client,
-                    "revision": revision,
-                    "first_dt": vol_first,
-                    "last_dt": vol_last,
-                    "activity_dt": vol_act,
-                    "has_in_window": bool(in_window_dts),
-                    "has_assumed": vol_assumed,
-                    "user_turn_count": vol_user_count,
-                    "in_window_user_turn_count": in_win_user_count,
-                    "volumes": [vol_entry],
-                }
-            else:
-                if vol_first is not None and (agg["first_dt"] is None or vol_first < agg["first_dt"]):
-                    agg["first_dt"] = vol_first
-                if vol_last is not None and (agg["last_dt"] is None or vol_last > agg["last_dt"]):
-                    agg["last_dt"] = vol_last
-                if vol_act is not None and (agg["activity_dt"] is None or vol_act > agg["activity_dt"]):
-                    agg["activity_dt"] = vol_act
-                if in_window_dts:
-                    agg["has_in_window"] = True
-                if vol_assumed:
-                    agg["has_assumed"] = True
-                agg["user_turn_count"] += vol_user_count
-                agg["in_window_user_turn_count"] += in_win_user_count
-                agg["volumes"].append(vol_entry)
-
         matched_aggs = [agg for agg in sessions_map.values() if agg["has_in_window"]]
         total_matched = len(matched_aggs)
         if total_matched == 0:
@@ -2052,28 +2385,20 @@ def since(state: Path, cfg: dict, args) -> dict:
             if agg["has_assumed"]:
                 notes_set.add("assumed_utc")
             agg["volumes"].sort(key=lambda item: (item[0], item[1], item[2]))
-            latest_path = agg["volumes"][-1][2]
-            ordered_sessions.append((agg["activity_dt"], latest_path, agg))
+            ordered_sessions.append((agg["activity_dt"], agg["volumes"][-1][2], agg))
         ordered_sessions.sort(key=lambda row: (row[0], row[1]))
 
-        omitted_sessions = 0
-        if total_matched > args.limit:
-            omitted_sessions = total_matched - args.limit
-            selected_sessions = ordered_sessions[-args.limit:]
-        else:
-            selected_sessions = ordered_sessions
-
+        omitted_sessions = max(0, total_matched - args.limit)
+        selected_sessions = ordered_sessions[-args.limit:] if omitted_sessions else ordered_sessions
         top_truncated = omitted_sessions > 0
         budget_exhausted = False
         remaining_budget = SINCE_TOTAL_EXCERPT_BUDGET
         items: list[dict] = []
 
-        # 第二遍仅对最终选中的 <= limit 个逻辑会话中含窗口内用户轮次的分卷按路径回读正文并预算摘录。
         for _, latest_path, agg in selected_sessions:
-            vol_paths = [v[2] for v in agg["volumes"]]
             entry: dict = {
                 "path": latest_path,
-                "paths": vol_paths,
+                "paths": [v[2] for v in agg["volumes"]],
                 "project": agg["project"],
                 "device": agg["device"],
                 "client": agg["client"],
@@ -2084,82 +2409,17 @@ def since(state: Path, cfg: dict, args) -> dict:
                 "user_turn_count": agg["user_turn_count"],
                 "in_window_user_turn_count": agg["in_window_user_turn_count"],
             }
-            if with_user_turns:
-                in_win_users: list[dict] = []
-                running_idx = 0
-                for _, _, vpath, vdoc_dt, vol_user_count, vol_has_in_win_users in agg["volumes"]:
-                    if not vol_has_in_win_users:
-                        running_idx += vol_user_count
-                        continue
-                    fetched = conn.execute("SELECT body FROM docs WHERE path=?", (vpath,)).fetchone()
-                    if not fetched or not isinstance(fetched[0], str):
-                        raise sqlite3.DatabaseError("corrupt_index_body_refetch")
-                    vturns = [t for t in _parse_session_turns(fetched[0], include_text=True) if t["role"] == "用户"]
-                    for turn in vturns:
-                        running_idx += 1
-                        tdt = turn["dt"]
-                        if (tdt is not None and _in_window(tdt)) or (
-                            tdt is None and vdoc_dt is not None and _in_window(vdoc_dt)
-                        ):
-                            in_win_users.append({
-                                "index": running_idx,
-                                "time": tdt.isoformat() if tdt is not None else (vdoc_dt.isoformat() if vdoc_dt is not None else ""),
-                                "text": turn["text"],
-                            })
-
-                if len(in_win_users) > SINCE_SESSION_MAX_TURNS:
-                    picked = [in_win_users[0], *in_win_users[-(SINCE_SESSION_MAX_TURNS - 1):]]
-                    omitted_turns = len(in_win_users) - len(picked)
-                    item_truncated = True
-                else:
-                    picked = in_win_users
-                    omitted_turns = 0
-                    item_truncated = False
-
-                rendered_turns: list[dict] = []
-                for turn in picked:
-                    excerpt, orig_len, turn_trunc, blobs_folded = _format_turn_excerpt(
-                        turn["text"], SINCE_TURN_MAX_CHARS
-                    )
-                    if remaining_budget <= 0:
-                        omitted_turns += 1
-                        item_truncated = True
-                        budget_exhausted = True
-                        continue
-                    if len(excerpt) > remaining_budget:
-                        if remaining_budget >= 80:
-                            excerpt = excerpt[: remaining_budget - 1].rstrip() + "…"
-                            turn_trunc = True
-                            item_truncated = True
-                            budget_exhausted = True
-                            remaining_budget = 0
-                        else:
-                            omitted_turns += 1
-                            item_truncated = True
-                            budget_exhausted = True
-                            remaining_budget = 0
-                            continue
-                    else:
-                        remaining_budget -= len(excerpt)
-                    if turn_trunc or blobs_folded > 0:
-                        item_truncated = True
-                    turn_obj = {
-                        "index": turn["index"],
-                        "time": turn["time"],
-                        "source_kind": "ask_user_card" if turn["text"].lstrip().startswith("【提问卡选择】") else "user",
-                        "excerpt": excerpt,
-                        "chars_original": orig_len,
-                        "chars_kept": len(excerpt),
-                        "truncated": turn_trunc,
-                    }
-                    if blobs_folded > 0:
-                        turn_obj["blobs_folded"] = blobs_folded
-                    rendered_turns.append(turn_obj)
-                if item_truncated:
+            if filters_meta["with_user_turns"]:
+                rendered_turns, omitted_turns, item_trunc, remaining_budget, hit_budget = _render_since_user_turns(
+                    conn, agg, _in_window, remaining_budget
+                )
+                if hit_budget:
+                    budget_exhausted = True
+                if item_trunc:
                     top_truncated = True
                 entry["user_turns"] = rendered_turns
                 entry["omitted_turns"] = omitted_turns
-                entry["truncated"] = item_truncated
+                entry["truncated"] = item_trunc
             items.append(entry)
 
         if budget_exhausted:

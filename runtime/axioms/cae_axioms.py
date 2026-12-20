@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,16 +20,19 @@ from typing import Any
 sys.dont_write_bytecode = True
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
 REPO_ROOT = SCRIPT_DIR.parent.parent
-if (REPO_ROOT / "runtime" / "l0_core" / "core.py").is_file() and str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+if (REPO_ROOT / "runtime" / "l0_core" / "core.py").is_file():
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+elif str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 try:
     from runtime.l0_core import core
     from runtime.axioms import lexicon_engine, panorama, sequent_engine
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if not (_exc.name == "runtime" or (_exc.name or "").startswith("runtime.")):
+        raise
     import core  # type: ignore[no-redef]
     import lexicon_engine  # type: ignore[no-redef]
     import panorama  # type: ignore[no-redef]
@@ -75,20 +79,39 @@ def default_skill_root() -> Path:
     return SCRIPT_DIR.parent
 
 
+def _fallback_panorama_temp_dir() -> Path:
+    """为仓外默认全貌导出构造私有临时子目录（POSIX 下按 UID 隔离并核验 0o700 权限与归属）。"""
+    subdir_name = f"cae-axioms-{os.getuid()}" if hasattr(os, "getuid") else "cae-axioms"
+    tdir = Path(tempfile.gettempdir()) / subdir_name
+    if core.is_reparse_or_link(tdir):
+        raise ValueError(f"临时全貌输出目录不可为符号链接或重解析点: {tdir}")
+    if not tdir.exists():
+        tdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(tdir, 0o700)
+    if os.name != "nt" and hasattr(os, "getuid"):
+        st = tdir.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError(f"临时全貌输出目录类型或归属不安全: {tdir}")
+        if (st.st_mode & 0o077) != 0 and not core._is_posix_drvfs_path(tdir):
+            raise ValueError(f"临时全貌输出目录权限过宽: {tdir}")
+    return tdir
+
+
 def default_panorama_output() -> Path:
-    """仓库源码树或上游仓库工作目录默认输出至 docs/assets/axiom-machine-panorama.html，其余环境输出至临时目录。"""
+    """仓库源码树或上游仓库工作目录默认输出至 docs/assets/axiom-machine-panorama.html，其余环境输出至隔离临时子目录。"""
     upstream = detect_upstream_repo_root()
     if upstream is not None:
         return upstream / "docs" / "assets" / "axiom-machine-panorama.html"
-    return Path(tempfile.gettempdir()) / "axiom-machine-panorama.html"
+    return _fallback_panorama_temp_dir() / "axiom-machine-panorama.html"
 
 
 def default_panorama_svg_output() -> Path:
-    """仓库源码树或上游仓库工作目录默认输出至 docs/assets/axiom-machine-panorama.svg，其余环境输出至临时目录。"""
+    """仓库源码树或上游仓库工作目录默认输出至 docs/assets/axiom-machine-panorama.svg，其余环境输出至隔离临时子目录。"""
     upstream = detect_upstream_repo_root()
     if upstream is not None:
         return upstream / "docs" / "assets" / "axiom-machine-panorama.svg"
-    return Path(tempfile.gettempdir()) / "axiom-machine-panorama.svg"
+    return _fallback_panorama_temp_dir() / "axiom-machine-panorama.svg"
 
 
 def find_lean_executable(explicit: str = "") -> str | None:
@@ -130,6 +153,7 @@ _FORBIDDEN_KERNEL_DECL_KEYS: tuple[str, ...] = (
     "vacuous_decls",
     "dead_struct_fields",
     "unused_premise_decls",
+    "unreferenced_prop_fields",
 )
 
 
@@ -247,7 +271,7 @@ def _validate_kernel_audit_report(
                 covered_inducts.add(tgt)
         missing_inducts = [ind for ind in inductives if ind not in covered_inducts]
         if missing_inducts:
-            return False, f"模块 {mname} 存在缺少 Nonempty 见证的归纳/结构类型: {missing_inducts!r}"
+            return False, f"模块 {mname} 存在缺少 Nonempty 见证的归纳或结构体类型: {missing_inducts!r}"
     if seen_mods != expected_set:
         return False, f"KernelAudit 缺少预期模块: expected={sorted(expected_set)}, seen={sorted(seen_mods)}"
     return True, ""
@@ -294,8 +318,12 @@ def run_lean_kernel_audit(
     wit_file = lean_dir / "CaseWitnesses.lean"
     audit_file = lean_dir / "KernelAudit.lean"
 
+    if not core.is_safe_local_path(lean_dir):
+        return {"ok": False, "error": f"内置 Lean 目录路径不安全: {lean_dir}"}
     for req in (core_file, gen_file, wit_file, audit_file):
-        if not req.is_file():
+        if not core.is_safe_local_path(req):
+            return {"ok": False, "error": f"内置 Lean 文件路径不安全: {req}"}
+        if not core.win_fs_path(req).is_file():
             return {"ok": False, "error": f"缺少必要 Lean 文件: {req}"}
 
     norm_extras: list[tuple[str, Path]] = []
@@ -306,14 +334,16 @@ def run_lean_kernel_audit(
             return {"ok": False, "error": f"外部目标模块名非法: {mod_name!r}"}
         if mclean.lower() in seen_extra_lower:
             return {"ok": False, "error": f"外部目标模块名与内置或保留审计模块冲突: {mclean!r}"}
-        if not fpath.is_file():
+        if not core.is_safe_local_path(fpath):
+            return {"ok": False, "error": f"外部目标 Lean 文件路径不安全: {fpath}"}
+        if not core.win_fs_path(fpath).is_file():
             return {"ok": False, "error": f"外部目标 Lean 文件不存在: {fpath}"}
         seen_extra_lower.add(mclean.lower())
         norm_extras.append((mclean, fpath))
 
     try:
         expected_gen = lexicon_engine.render_generated_lean(lexicon_dir)
-        actual_gen = gen_file.read_text(encoding="utf-8-sig")
+        actual_gen = core.read_bounded_bytes(gen_file, 16 * 1024 * 1024).decode("utf-8-sig")
     except (ValueError, OSError, UnicodeDecodeError) as exc:
         return {"ok": False, "error": f"读取或校验单源导出失败: {exc}"}
     if actual_gen.replace("\r\n", "\n") != expected_gen.replace("\r\n", "\n"):
@@ -368,11 +398,26 @@ def run_lean_kernel_audit(
         runner_dir = tmp_dir / "_runner"
         runner_dir.mkdir(parents=True, exist_ok=True)
         runner_audit = runner_dir / audit_file.name
-        shutil.copy2(audit_file, runner_audit)
-        for src in (core_file, gen_file, wit_file):
-            shutil.copy2(src, tmp_dir / src.name)
-        for mod_name, fpath in norm_extras:
-            shutil.copy2(fpath, tmp_dir / f"{mod_name}.lean")
+        try:
+            core.atomic_write_bytes(
+                runner_audit,
+                core.read_bounded_bytes(audit_file, 16 * 1024 * 1024),
+                reject_hardlink=True,
+            )
+            for src in (core_file, gen_file, wit_file):
+                core.atomic_write_bytes(
+                    tmp_dir / src.name,
+                    core.read_bounded_bytes(src, 16 * 1024 * 1024),
+                    reject_hardlink=True,
+                )
+            for mod_name, fpath in norm_extras:
+                core.atomic_write_bytes(
+                    tmp_dir / f"{mod_name}.lean",
+                    core.read_bounded_bytes(fpath, 16 * 1024 * 1024),
+                    reject_hardlink=True,
+                )
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": f"安全复制 Lean 源码至隔离编译目录失败: {exc}"}
 
         env = dict(os.environ)
         lean_bin_dir = str(Path(lean_exe).resolve().parent)
@@ -452,7 +497,7 @@ def run_lean_kernel_audit(
         if not schema_ok:
             out["error"] = schema_err
         elif not dep_align.get("ok"):
-            out["error"] = f"词表与内核依赖对齐未通过: {dep_align.get('errors', [])[:3]}"
+            out["error"] = f"词表与内核依赖一致性核验未通过: {dep_align.get('errors', [])[:3]}"
         return out
 
 
@@ -513,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pano.add_argument("--lexicon-dir", default=str(root / "lexicon"))
     p_pano.add_argument("--cases", default="", help="可选指定 cases.jsonl 路径；留空时使用同级 cases/cases.jsonl")
     p_pano.add_argument("--lean-dir", default="", help="可选指定 Lean 目录；留空时使用同级 lean/")
-    p_pano.add_argument("--output", default="", help="可选指定 HTML（或 .svg）输出路径；留空时同步导出/校验默认 HTML 与 SVG")
+    p_pano.add_argument("--output", default="", help="可选指定 HTML（或 .svg）输出路径；留空时同步导出或校验默认 HTML 与 SVG")
     p_pano.add_argument("--svg-output", default="", help="可选指定配套极简结构 SVG 输出路径")
     p_pano.add_argument("--check", action="store_true", help="仅核对输出全貌视图是否与单源导出完全一致")
     p_pano.add_argument("--include-local", action="store_true", help="导出本地视图时一并纳入同级 cases.local.jsonl（不可与 --check 联用）")
@@ -589,6 +634,14 @@ def main(argv: list[str] | None = None) -> int:
                     lex_dir,
                     effective_lean_dir,
                 )
+            else:
+                ref_res = {
+                    "ok": False,
+                    "file_count": 0,
+                    "files": [],
+                    "checked_symbols": 0,
+                    "errors": [{"code": "MISSING_REFERENCES_DIR", "path": str(refs_dir)}],
+                }
         overall_ok = (
             bool(res["ok"])
             and (True if case_res is None else bool(case_res["ok"]))
@@ -625,10 +678,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if overall_ok else 1
 
     if args.cmd == "verify-cases":
+        lex_dir = Path(args.lexicon_dir)
+        effective_lean_dir = Path(args.lean_dir) if args.lean_dir else (lex_dir.resolve().parent / "lean")
         res = lexicon_engine.verify_cases(
-            Path(args.lexicon_dir),
+            lex_dir,
             Path(args.cases),
-            lean_dir=Path(args.lean_dir) if args.lean_dir else None,
+            lean_dir=effective_lean_dir,
         )
         summary = {
             "ok": res["ok"],
@@ -646,13 +701,32 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
 
+    def _check_rendered_output(target_path: Path, expected_text: str, max_bytes: int = 32 * 1024 * 1024) -> tuple[bool, str]:
+        if not core.is_safe_local_path(target_path):
+            return False, f"unsafe_path: {target_path}"
+        fs_target = core.win_fs_path(target_path)
+        if not fs_target.exists():
+            return False, "missing_file"
+        if not fs_target.is_file():
+            return False, "not_regular_file"
+        try:
+            actual = core.read_bounded_bytes(target_path, max_bytes).decode("utf-8-sig")
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
+            return False, f"read_failed: {exc}"
+        if actual.replace("\r\n", "\n") != expected_text.replace("\r\n", "\n"):
+            return False, "content_mismatch"
+        return True, "matched"
+
     if args.cmd == "export-lean":
         try:
             rendered = lexicon_engine.render_generated_lean(Path(args.lexicon_dir))
             out_path = Path(args.output)
             if args.check:
-                ok = out_path.is_file() and out_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered.replace("\r\n", "\n")
-                print(json.dumps({"ok": ok, "output": str(out_path), "mode": "check"}, ensure_ascii=False))
+                ok, reason = _check_rendered_output(out_path, rendered)
+                payload_out: dict[str, Any] = {"ok": ok, "output": str(out_path), "mode": "check"}
+                if not ok:
+                    payload_out["reason"] = reason
+                print(json.dumps(payload_out, ensure_ascii=False))
                 return 0 if ok else 1
             core.atomic_write_text(out_path, rendered)
             print(json.dumps({"ok": True, "output": str(out_path), "bytes": len(rendered.encode("utf-8"))}, ensure_ascii=False))
@@ -666,8 +740,11 @@ def main(argv: list[str] | None = None) -> int:
             rendered = lexicon_engine.render_compiled_cases_jsonl(Path(args.packs_dir))
             out_path = Path(args.output)
             if args.check:
-                ok = out_path.is_file() and out_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered.replace("\r\n", "\n")
-                print(json.dumps({"ok": ok, "output": str(out_path), "mode": "check"}, ensure_ascii=False))
+                ok, reason = _check_rendered_output(out_path, rendered)
+                payload_out = {"ok": ok, "output": str(out_path), "mode": "check"}
+                if not ok:
+                    payload_out["reason"] = reason
+                print(json.dumps(payload_out, ensure_ascii=False))
                 return 0 if ok else 1
             core.atomic_write_text(out_path, rendered)
             print(json.dumps({"ok": True, "output": str(out_path), "bytes": len(rendered.encode("utf-8"))}, ensure_ascii=False))
@@ -724,108 +801,121 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 2
-        if not raw_out and not raw_svg:
-            html_path: Path | None = default_panorama_output()
-            svg_path: Path | None = default_panorama_svg_output()
-        elif raw_out and raw_out.lower().endswith(".svg"):
-            html_path = None
-            svg_path = Path(raw_out)
-        else:
-            html_path = Path(raw_out) if raw_out else None
-            svg_path = Path(raw_svg) if raw_svg else None
-
-        if args.include_local and upstream is not None and not args.check:
-            upstream_resolved = upstream.resolve()
-            for target_p in (html_path, svg_path):
-                if target_p is None:
-                    continue
-                if not core.is_safe_local_path(target_p):
-                    print(
-                        json.dumps(
-                            {
-                                "ok": False,
-                                "error": f"启用 --include-local 时拒绝不安全目标路径: {target_p}",
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                    return 2
-                resolved_target = target_p.expanduser().resolve()
-                if resolved_target.is_relative_to(upstream_resolved):
-                    print(
-                        json.dumps(
-                            {
-                                "ok": False,
-                                "error": f"启用 --include-local 时禁止写入上游仓库目录内任何路径: {target_p}",
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                    return 2
-
+        using_temp_fallback = False
         try:
+            if not raw_out and not raw_svg:
+                using_temp_fallback = upstream is None
+                html_path: Path | None = default_panorama_output()
+                svg_path: Path | None = default_panorama_svg_output()
+            elif raw_out and raw_out.lower().endswith(".svg"):
+                html_path = None
+                svg_path = Path(raw_out)
+            else:
+                html_path = Path(raw_out) if raw_out else None
+                svg_path = Path(raw_svg) if raw_svg else None
+
+            if args.include_local and upstream is not None and not args.check:
+                upstream_resolved = upstream.resolve()
+                for target_p in (html_path, svg_path):
+                    if target_p is None:
+                        continue
+                    if not core.is_safe_local_path(target_p):
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": f"启用 --include-local 时拒绝不安全目标路径: {target_p}",
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        return 2
+                    resolved_target = target_p.expanduser().resolve()
+                    if resolved_target.is_relative_to(upstream_resolved):
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": f"启用 --include-local 时禁止写入上游仓库目录内任何路径: {target_p}",
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        return 2
+
+            payload = (
+                panorama.build_panorama_payload(lex_dir, cases_path, lean_dir, include_local=bool(args.include_local))
+                if (html_path is not None or svg_path is not None)
+                else None
+            )
             rendered_html = (
-                panorama.render_panorama_html(lex_dir, cases_path, lean_dir, include_local=bool(args.include_local))
+                panorama.render_panorama_html(
+                    lex_dir, cases_path, lean_dir, include_local=bool(args.include_local), payload=payload
+                )
                 if html_path is not None
                 else None
             )
             rendered_svg = (
-                panorama.render_panorama_svg(lex_dir, cases_path, lean_dir, include_local=bool(args.include_local))
+                panorama.render_panorama_svg(
+                    lex_dir, cases_path, lean_dir, include_local=bool(args.include_local), payload=payload
+                )
                 if svg_path is not None
                 else None
             )
-        except ValueError as exc:
+
+            if args.check:
+                html_ok, html_reason = (
+                    (True, "skipped")
+                    if html_path is None or rendered_html is None
+                    else _check_rendered_output(html_path, rendered_html)
+                )
+                svg_ok, svg_reason = (
+                    (True, "skipped")
+                    if svg_path is None or rendered_svg is None
+                    else _check_rendered_output(svg_path, rendered_svg)
+                )
+                ok = html_ok and svg_ok
+                res_obj: dict[str, Any] = {"ok": ok, "mode": "check"}
+                if html_path is not None:
+                    res_obj["output"] = str(html_path)
+                    res_obj["html_ok"] = html_ok
+                    if not html_ok:
+                        res_obj["html_reason"] = html_reason
+                elif svg_path is not None:
+                    res_obj["output"] = str(svg_path)
+                if svg_path is not None:
+                    res_obj["svg_output"] = str(svg_path)
+                    res_obj["svg_ok"] = svg_ok
+                    if not svg_ok:
+                        res_obj["svg_reason"] = svg_reason
+                print(json.dumps(res_obj, ensure_ascii=False))
+                return 0 if ok else 1
+
+            write_dir_mode = 0o700 if using_temp_fallback else None
+            res_write: dict[str, Any] = {"ok": True}
+            if html_path is not None and rendered_html is not None:
+                core.atomic_write_text(html_path, rendered_html, dir_mode=write_dir_mode)
+                res_write["output"] = str(html_path)
+                res_write["bytes"] = len(rendered_html.encode("utf-8"))
+            if svg_path is not None and rendered_svg is not None:
+                core.atomic_write_text(svg_path, rendered_svg, dir_mode=write_dir_mode)
+                res_write["svg_output"] = str(svg_path)
+                res_write["svg_bytes"] = len(rendered_svg.encode("utf-8"))
+                if "output" not in res_write:
+                    res_write["output"] = str(svg_path)
+                    res_write["bytes"] = res_write["svg_bytes"]
+            print(json.dumps(res_write, ensure_ascii=False))
+            return 0
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             return 1
-
-        if args.check:
-            html_ok = (
-                True
-                if html_path is None or rendered_html is None
-                else (
-                    html_path.is_file()
-                    and html_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered_html.replace("\r\n", "\n")
-                )
-            )
-            svg_ok = (
-                True
-                if svg_path is None or rendered_svg is None
-                else (
-                    svg_path.is_file()
-                    and svg_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n") == rendered_svg.replace("\r\n", "\n")
-                )
-            )
-            ok = html_ok and svg_ok
-            res_obj: dict[str, Any] = {"ok": ok, "mode": "check"}
-            if html_path is not None:
-                res_obj["output"] = str(html_path)
-                res_obj["html_ok"] = html_ok
-            elif svg_path is not None:
-                res_obj["output"] = str(svg_path)
-            if svg_path is not None:
-                res_obj["svg_output"] = str(svg_path)
-                res_obj["svg_ok"] = svg_ok
-            print(json.dumps(res_obj, ensure_ascii=False))
-            return 0 if ok else 1
-
-        res_write: dict[str, Any] = {"ok": True}
-        if html_path is not None and rendered_html is not None:
-            core.atomic_write_text(html_path, rendered_html)
-            res_write["output"] = str(html_path)
-            res_write["bytes"] = len(rendered_html.encode("utf-8"))
-        if svg_path is not None and rendered_svg is not None:
-            core.atomic_write_text(svg_path, rendered_svg)
-            res_write["svg_output"] = str(svg_path)
-            res_write["svg_bytes"] = len(rendered_svg.encode("utf-8"))
-            if "output" not in res_write:
-                res_write["output"] = str(svg_path)
-                res_write["bytes"] = res_write["svg_bytes"]
-        print(json.dumps(res_write, ensure_ascii=False))
-        return 0
 
     if args.cmd == "slice":
         if not (args.query.strip() or args.kind.strip() or args.pack.strip() or args.axis.strip()):
             print(json.dumps({"ok": False, "error": "请至少提供 --query、--kind、--pack 或 --axis 之一"}, ensure_ascii=False))
+            return 2
+        if args.limit < 1:
+            print(json.dumps({"ok": False, "error": "--limit 必须为不小于 1 的正整数"}, ensure_ascii=False))
             return 2
         lex_dir = Path(args.lexicon_dir)
         sibling_root = lex_dir.resolve().parent
@@ -872,7 +962,7 @@ def main(argv: list[str] | None = None) -> int:
         res = lexicon_engine.audit_project_anchors(
             Path(args.file),
             repo_root=repo_p,
-            lexicon_dir=lex_p if (lex_p and lex_p.is_dir()) else None,
+            lexicon_dir=lex_p,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
@@ -884,7 +974,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": f"--target 格式必须为 ModName=path/to/File.lean: {spec!r}"}, ensure_ascii=False))
                 return 2
             mod_name, raw_path = spec.split("=", 1)
-            extra_targets.append((mod_name.strip(), Path(raw_path.strip())))
+            target_path = Path(raw_path.strip())
+            if not core.is_safe_local_path(target_path):
+                print(
+                    json.dumps(
+                        {"ok": False, "error": f"外部目标 Lean 文件路径不安全: {target_path}"},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 1
+            extra_targets.append((mod_name.strip(), target_path))
         res = run_lean_kernel_audit(
             Path(args.lean_dir),
             Path(args.lexicon_dir),
@@ -917,9 +1017,13 @@ def main(argv: list[str] | None = None) -> int:
             ir_path = Path(raw_ir_arg)
             if not core.is_safe_local_path(ir_path):
                 raise sequent_engine.SequentError("UNSAFE_PATH", f"IR 文件包含符号链接或非法路径: {ir_path}")
-            if not ir_path.is_file():
+            if not core.win_fs_path(ir_path).is_file():
                 raise sequent_engine.SequentError("MISSING_IR_FILE", f"IR 文件不存在: {ir_path}")
-            ir_doc = sequent_engine.load_strict_json(ir_path.read_bytes(), label="IR 文件")
+            try:
+                ir_raw = core.read_bounded_bytes(ir_path, 8 * 1024 * 1024)
+            except (ValueError, OSError) as exc:
+                raise sequent_engine.SequentError("INVALID_IR_FILE", f"IR 文件不可安全读取或超过 8 MiB 上限: {exc}") from exc
+            ir_doc = sequent_engine.load_strict_json(ir_raw, label="IR 文件")
             lean_dir_p = Path(args.lean_dir)
             lex_dir_p = Path(args.lexicon_dir)
 

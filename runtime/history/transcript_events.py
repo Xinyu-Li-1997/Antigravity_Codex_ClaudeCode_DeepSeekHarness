@@ -5,12 +5,16 @@
 from __future__ import annotations
 
 import re
+import sys
 from typing import NamedTuple
+
+sys.dont_write_bytecode = True
 
 
 QUESTION_CARD_TOOLS = frozenset({
     "ask_question", "AskUserQuestion", "request_user_input", "request_user_input_async",
-    "ask_user", "askUser", "ask_followup_question", "AskFollowupQuestion", "request_user_decision",
+    "ask_user", "askUser", "ask_user_question", "ask_followup_question", "AskFollowupQuestion",
+    "request_user_decision", "question",
 })
 CARD_NAMES = frozenset(name.casefold() for name in QUESTION_CARD_TOOLS)
 _INTERNAL = {"system", "developer", "hook", "tool", "reasoning", "analysis", "system_message"}
@@ -49,11 +53,18 @@ def sidechain(row: dict) -> bool:
 
 def subagent(row: dict) -> bool:
     """核查会话、消息与元数据中显式标注的子代理来源。"""
+    if kind(row) == "session":
+        depth = row.get("delegationDepth")
+        if (
+            str(row.get("origin") or "").strip().casefold() == "subagent"
+            or (isinstance(depth, int) and not isinstance(depth, bool) and depth > 0)
+        ):
+            return True
     for record in carriers(row):
         for obj in _metadata(record):
             source = obj.get("source")
             if (obj.get("isSidechain") or obj.get("agent_id") or obj.get("agentId")
-                    or isinstance(source, dict) and "subagent" in source
+                    or (isinstance(source, dict) and bool(source.get("subagent")))
                     or any(str(obj.get(k)).strip().casefold() in {"agent", "subagent"}
                            for k in ("source", "role", "author"))):
                 return True
@@ -72,18 +83,49 @@ def _session_carriers(row: dict):
                 yield from (call for call in record[key] if isinstance(call, dict))
 
 
+_CODEX_THREAD_SCOPED_TAGS = frozenset({
+    "token_usage_record",
+    "turn_context",
+    "world_state",
+    "compacted",
+    "inter_agent_communication_metadata",
+})
+
+
 def _session_values(row: dict, *, include_thread=False):
+    tag = kind(row)
+    pay = row.get("payload") if isinstance(row.get("payload"), dict) else None
+    codex_thread_scoped = (
+        pay is not None
+        and (
+            (tag == "session_meta" and bool(pay.get("id")))
+            or (tag in _CODEX_THREAD_SCOPED_TAGS and bool(pay.get("thread_id") or pay.get("threadId")))
+        )
+    )
     fields = ("conversationId", "conversation_id", "sessionId", "session_id")
-    records = _session_carriers(row)
+    records = list(_session_carriers(row))
     if include_thread:
         fields += ("thread_id", "threadId")
         if isinstance(row.get("data"), dict):
-            records = (*records, row["data"])
+            records.append(row["data"])
     for record in records:
         for obj in _metadata(record):
-            yield from (obj[k] for k in fields if k in obj)
-    if include_thread and kind(row) == "session_meta" and isinstance(row.get("payload"), dict):
-        yield row["payload"].get("id")
+            for k in fields:
+                if k in obj:
+                    if codex_thread_scoped and obj is pay and k in ("session_id", "sessionId"):
+                        continue
+                    yield obj[k]
+    if codex_thread_scoped and pay is not None:
+        if tag == "session_meta":
+            yield pay.get("id")
+        elif not include_thread:
+            for k in ("thread_id", "threadId"):
+                if k in pay:
+                    yield pay[k]
+    elif include_thread and tag == "session_meta" and pay is not None:
+        yield pay.get("id")
+    if include_thread and tag == "session" and "id" in row and "data" not in row and "payload" not in row:
+        yield row.get("id")
 
 
 def session_ids(row: dict) -> tuple[str, ...]:
@@ -101,14 +143,6 @@ def declared_session_id(row: dict) -> str:
             raise ValueError("mixed_session")
         sid = value
     return sid
-
-
-def native_turn_id(row: dict) -> str:
-    values = {obj[key] for record in carriers(row) for obj in _metadata(record)
-              for key in ("turn_id", "turnId") if obj.get(key)}
-    if len(values) > 1 or any(not isinstance(v, str) or not v.strip() for v in values):
-        raise ValueError("轮次标识冲突")
-    return next(iter(values), "")
 
 
 class UserEchoes:
@@ -205,36 +239,53 @@ class UserEchoes:
                 or bool(turn and "" not in self.primary and turn not in self.primary))
 
 
-def hidden(row: dict) -> bool:
-    return any(_hidden_fields(obj) for obj in _metadata(row))
+def hidden(row: dict, *, allow_tool_role: bool = False) -> bool:
+    return any(_hidden_fields(obj, allow_tool_role=allow_tool_role) for obj in _metadata(row))
 
 
-def main_assistant(row: dict) -> bool:
-    """外层、内层和文本块的来源均须与主会话助手相容。"""
-    if subagent(row):
-        return False
-    for record in carriers(row):
-        if (hidden(record) or kind(record) in _CALL_TYPES | {"tool_result", "function_call_output", "custom_tool_call_output"}
-                or any(key in record for key in ("toolResult", "tool_result", "functionCall", "userInput"))):
-            return False
-        for obj in _metadata(record):
-            if (str(obj.get("role") or "").casefold() not in ("", "assistant", "model")
-                    or any(str(obj.get(key)).strip().casefold() in {"user", "human", "user_explicit"}
-                           for key in ("source", "author"))):
-                return False
-    return True
-
-
-def _hidden_fields(row: dict) -> bool:
+def _hidden_fields(row: dict, *, allow_tool_role: bool = False) -> bool:
     """含独立思考文本的记录仍可有可见回复，布尔思考标记则作用于整条记录。"""
     thought = row.get("thought")
+    tag = kind(row)
+    internal = (_INTERNAL - {"tool"}) if allow_tool_role else _INTERNAL
     return (bool(thought) and (not isinstance(thought, str) or thought.strip().lower() in {"true", "1"})
             or any(row.get(k) for k in ("hidden", "isHidden", "isMeta", "isCompactSummary"))
             or row.get("visible") == 0 or str(row.get("visible")).strip().lower() in {"0", "false", "no", "off"}
             or str(row.get("visibility")).strip().lower() in {"hidden", "internal", "private"}
             or str(row.get("channel")).strip().lower() in {"analysis", "thinking", "reasoning", "internal"}
-            or kind(row) in {"analysis", "thinking", "reasoning", "redacted_thinking"}
-            or any(str(row.get(k)).strip().lower() in _INTERNAL for k in ("role", "author", "source")))
+            or tag in {"analysis", "thinking", "reasoning", "redacted_thinking"}
+            or tag.startswith("api-request")
+            or any(str(row.get(k)).strip().lower() in internal for k in ("role", "author", "source")))
+
+
+def opencode_hidden(row: dict, *, allow_tool_role: bool = False) -> bool:
+    """判定 OpenCode 消息或分段载荷是否为隐藏、思考或宿主合成注入内容。"""
+    if not isinstance(row, dict):
+        return True
+    if hidden(row, allow_tool_role=allow_tool_role) or sidechain(row) or subagent(row):
+        return True
+    if row.get("ignored") or row.get("synthetic"):
+        return True
+    part_type = str(row.get("type") or "").strip().casefold()
+    return part_type in {"reasoning", "thinking", "analysis", "redacted_thinking"}
+
+
+def opencode_tool_name(part: dict) -> str:
+    """从 OpenCode tool 或 tool-invocation 分段提取工具名，不读取原始参数或返回正文。"""
+    if not isinstance(part, dict):
+        return ""
+    for key in ("tool", "toolName", "tool_name", "name"):
+        val = part.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for nested_key in ("toolInvocation", "tool_invocation", "function"):
+        nested = part.get(nested_key)
+        if isinstance(nested, dict):
+            for key in ("toolName", "tool_name", "name", "tool"):
+                val = nested.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
 
 
 def receipt(text: str):
@@ -253,11 +304,11 @@ def _agent_source(record: dict) -> bool:
                for obj in _metadata(record) for key in ("source", "role", "author"))
 
 
-def _visible_blocks(raw, records, *, assistant: bool):
+def _visible_blocks(raw, records):
     """逐块核对所有层次声明的来源。长度不符时无法安全地按位置配对。"""
     origins = []
     for record in records:
-        if not assistant and _agent_source(record):
+        if _agent_source(record):
             return []
         for meta in _metadata(record):
             if "content_item_metadata" not in meta:
@@ -273,8 +324,6 @@ def _visible_blocks(raw, records, *, assistant: bool):
         if not isinstance(item, dict) or not isinstance(item.get("provenance"), dict):
             return False
         source = item["provenance"]
-        if assistant:
-            return source.get("type") in ("assistant", "model") and main_assistant(item) and main_assistant(source)
         return source.get("type") == "user" and not any(
             hidden(src) or sidechain(src) or _agent_source(src) for src in (item, source))
 
@@ -282,11 +331,7 @@ def _visible_blocks(raw, records, *, assistant: bool):
 
 
 def user_blocks(raw, *records):
-    return _visible_blocks(raw, records, assistant=False)
-
-
-def assistant_blocks(raw, row: dict):
-    return _visible_blocks(raw, carriers(row), assistant=True)
+    return _visible_blocks(raw, records)
 
 
 def user_texts(raw):
@@ -313,7 +358,7 @@ def agy_input(row: dict) -> AgyInput | None:
     if sidechain(row) or hidden(row) or hidden(ui):
         return AgyInput("", "")
     raw = (row.get("content") or row.get("parts") or row.get("text") or row.get("prompt") or ui.get("userResponse")
-           or ui.get("query") or ui.get("text") or ui.get("content"))
+           or ui.get("query") or ui.get("items") or ui.get("text") or ui.get("content"))
     raw = "\n".join(user_texts(user_blocks(raw, row, ui)))
     if not raw.strip():
         return AgyInput("", "")
@@ -352,8 +397,8 @@ def _tool_names(row: dict) -> list[str]:
     return [n.strip() if isinstance(n, str) else "" for n in names]
 
 
-def tool_calls(row: dict, *, include_summary=False):
-    """汇总字段仅供 Stop 判断有无调用，不能据此绑定用户答复。"""
+def tool_calls(row: dict):
+    """提取单条记录中的具名工具调用与调用标识。"""
     tag = kind(row)
     if (tag in {"generic", "tool_result", "user_input", "system_message", "error", "error_message"}
             or "userInput" in row or row.get("role") in ("user", "human")
@@ -379,9 +424,7 @@ def tool_calls(row: dict, *, include_summary=False):
         if not isinstance(container, dict) or (container is not row and (
                 subagent(container) or hidden(container) or _failed(container))):
             continue
-        for key in ("tool_calls", "toolCalls", "calledToolsInTurn", "tools_called"):
-            if not include_summary and key in ("calledToolsInTurn", "tools_called"):
-                continue
+        for key in ("tool_calls", "toolCalls"):
             if isinstance(container.get(key), list):
                 calls.extend(container[key])
     owners = [row]
@@ -405,11 +448,16 @@ class CardReply(NamedTuple):
 
 
 def _native_tool_events(row: dict):
-    """识别 Codex、Claude 的具名调用和工具返回。返回内容本身不作为真人作答。"""
-    if hidden(row) or subagent(row):
-        return
+    """识别 Codex、Claude 与 DSH 的具名提问调用和工具返回。返回内容本身不作为真人作答。"""
     payload = row.get("payload") if kind(row) == "response_item" else row
-    if not isinstance(payload, dict) or hidden(payload):
+    allow_tool_role = isinstance(payload, dict) and kind(payload) in {
+        "tool/result",
+        "function_call_output",
+        "custom_tool_call_output",
+    }
+    if hidden(row, allow_tool_role=allow_tool_role) or subagent(row):
+        return
+    if not isinstance(payload, dict) or hidden(payload, allow_tool_role=allow_tool_role):
         return
     tag = kind(payload)
     if tag in {"function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"}:
@@ -418,6 +466,26 @@ def _native_tool_events(row: dict):
         if ident and (tag != call_type or any(
                 name.casefold() in CARD_NAMES for name, _ in tool_calls(payload))):
             yield (call_type, ident), tag == call_type
+        return
+    if tag == "tool/call" and isinstance(row.get("data"), dict):
+        data = row["data"]
+        if not hidden(data):
+            ident = _call_id(data, call=True)
+            name = str(data.get("name") or "").strip()
+            if ident and name.casefold() in CARD_NAMES:
+                yield ("dsh_tool_call", ident), True
+        return
+    if tag == "tool/result" and isinstance(row.get("data"), dict):
+        data = row["data"]
+        msg = data.get("message") if isinstance(data.get("message"), dict) else data
+        if (
+            isinstance(msg, dict)
+            and not hidden(data, allow_tool_role=True)
+            and not hidden(msg, allow_tool_role=True)
+        ):
+            ident = _call_id(data, msg)
+            if ident:
+                yield ("dsh_tool_call", ident), False
         return
     message = row.get("message", row)
     if not isinstance(message, dict) or hidden(message):

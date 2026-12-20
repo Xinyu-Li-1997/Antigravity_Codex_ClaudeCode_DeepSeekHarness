@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Xinyu Li (Xinyu-Li-1997)
 # SPDX-License-Identifier: Apache-2.0
-"""四客户端统一配置安装、只读一致性核对与全量环境核查入口脚本（Python 3.14+ 纯标准库）。"""
+"""五客户端统一配置安装、只读一致性核对与全量环境核查入口脚本（Python 3.14+ 纯标准库）。"""
 
 from __future__ import annotations
 
@@ -36,16 +36,21 @@ core.ensure_utf8_stdio()
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Antigravity / Codex / Claude Code / DSH 四端轻量配置安装器")
-    p.add_argument("--app", default="all", choices=("all", "both", "antigravity", "codex", "claude", "dsh"))
+    p = argparse.ArgumentParser(description="Antigravity、Codex、Claude Code、DeepSeek Harness 与 OpenCode 五客户端轻量配置安装器")
+    p.add_argument(
+        "--app",
+        default="all",
+        metavar="TARGETS",
+        help="目标客户端：all（默认）、antigravity（或 agy）、codex、claude、dsh、opencode（或 oc），支持逗号分隔组合（兼容历史别名 both）",
+    )
     p.add_argument("--dry-run", action="store_true", help="只读预演，不写入宿主机配置")
     p.add_argument("--yes", action="store_true", help="跳过交互确认直接执行")
     p.add_argument("--skip-test", action="store_true", help="跳过安装前离线自测")
     p.add_argument("--runtime-only", action="store_true", help="仅安装运行域（规则、钩子、cae-interop 与 cae-history），跳过 cae-writing 与 cae-axioms")
     p.add_argument("--no-zotero", action="store_true", help="跳过 Zotero MCP 自动探测补齐")
-    p.add_argument("--probe-apps", action="store_true", help="只读探测四端 CLI、CC Switch 与 Zotero MCP 状态并输出 JSON")
-    p.add_argument("--audit-upgrade", action="store_true", help="只读核对四端受管文件差异与旧资产残留并输出 JSON")
-    p.add_argument("--full-scan", action="store_true", help="只读全量核查四端载体、公开最新版本、CC Switch 诊断、更新适配与全 LLM 模型建议")
+    p.add_argument("--probe-apps", action="store_true", help="只读探测五端 CLI、CC Switch 与 Zotero MCP 状态并输出 JSON")
+    p.add_argument("--audit-upgrade", action="store_true", help="只读核对五端受管文件差异与旧资产残留并输出 JSON")
+    p.add_argument("--full-scan", action="store_true", help="只读全量核查五端载体、公开最新版本、CC Switch 诊断、更新适配与全 LLM 模型建议")
     p.add_argument("--offline", action="store_true", help="配合 --full-scan 使用：跳过联网查询，仅核对本机与仓库基线")
     p.add_argument("--local-only", action="store_true", help="仅在当前宿主侧执行（适用于安装、卸载、--audit-upgrade 与 --full-scan），不跨侧联动 WSL")
     p.add_argument("--verify-charter", action="store_true", help="运行单向总控核验器，校验 CHARTER.md 规定的八项基本规范")
@@ -57,15 +62,32 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--codex-home", default="", help="Codex 配置目录（默认 ~/.codex）")
     p.add_argument("--claude-home", default="", help="Claude Code 配置目录（默认 ~/.claude）")
     p.add_argument("--dsh-home", default="", help="DeepSeek Harness 配置目录（默认 ~/.dsh）")
+    p.add_argument("--opencode-home", default="", help="OpenCode 配置目录（默认 ~/.config/opencode，优先遵循 OPENCODE_CONFIG_DIR）")
     return p
 
 
-def _run_offline_tests() -> bool:
+_RUNTIME_ONLY_TEST_TARGETS: tuple[str, ...] = (
+    "tests.test_l0_core",
+    "tests.test_l1_continuity",
+    "tests.test_l2_interop",
+    "tests.test_history",
+    "tests.test_l3_meta_install",
+    "tests.test_repo_hygiene",
+    "tests.test_evolve_and_charter.TestRuntimeEvolveAndGuards",
+)
+
+
+def _run_offline_tests(*, runtime_only: bool = False) -> bool:
     tests_dir = REPO_ROOT / "tests"
     if not tests_dir.is_dir():
         return True
+    cmd = [sys.executable, "-B", "-X", "utf8", "-m", "unittest"]
+    if runtime_only:
+        cmd.extend(_RUNTIME_ONLY_TEST_TARGETS)
+    else:
+        cmd.extend(["discover", "-s", str(tests_dir)])
     proc = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", "-m", "unittest", "discover", "-s", str(tests_dir)],
+        cmd,
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -80,30 +102,6 @@ def _run_offline_tests() -> bool:
 
 def _should_cascade_wsl(args: argparse.Namespace, *, sandbox: bool) -> bool:
     return os.name == "nt" and not sandbox and not args.local_only and bool(shutil.which("wsl"))
-
-
-def _extract_trailing_json_object(stdout_text: str) -> dict[str, Any] | None:
-    text = (stdout_text or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else None
-    except ValueError:
-        pass
-    dec = json.JSONDecoder()
-    pos = len(text)
-    while True:
-        idx = text.rfind("{", 0, pos)
-        if idx < 0:
-            return None
-        try:
-            obj, end = dec.raw_decode(text, idx)
-            if isinstance(obj, dict) and not text[end:].strip():
-                return obj
-        except ValueError:
-            pass
-        pos = idx
 
 
 def _run_wsl_cascade(extra_args: list[str], *, timeout: int = 90) -> dict[str, Any]:
@@ -122,15 +120,18 @@ def _run_wsl_cascade(extra_args: list[str], *, timeout: int = 90) -> dict[str, A
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "returncode": -1, "error": type(exc).__name__}
 
-    parsed = _extract_trailing_json_object(proc.stdout)
+    parsed = core.extract_trailing_json_object(proc.stdout)
     if proc.returncode != 0 or parsed is None:
-        err = (proc.stderr or proc.stdout or "wsl_cascade_failed").strip()[:240]
+        raw_err = (proc.stderr or proc.stdout or "wsl_cascade_failed").strip()[:4096]
+        err = evolve.redact_secret_tokens(raw_err)[:240]
         return {"ok": False, "returncode": proc.returncode, "error": err, "result": parsed}
     return {"ok": bool(parsed.get("ok", True)), "returncode": proc.returncode, "result": parsed}
 
 
 def _wsl_options(args: argparse.Namespace) -> list[str]:
-    flags = ["--app", args.app, "--local-only"]
+    expanded = deploy.expand_apps(args.app)
+    norm_app = "all" if tuple(expanded) == deploy.ALL_CLIENTS else ",".join(expanded)
+    flags = ["--app", norm_app, "--local-only"]
     if args.runtime_only:
         flags.append("--runtime-only")
     if args.no_zotero:
@@ -149,8 +150,9 @@ def _main(argv: list[str] | None = None) -> int:
         codex_home=args.codex_home,
         claude_home=args.claude_home,
         dsh_home=args.dsh_home,
+        opencode_home=args.opencode_home,
     )
-    sandbox = any((args.target_dir, args.codex_home, args.claude_home, args.dsh_home))
+    sandbox = any((args.target_dir, args.codex_home, args.claude_home, args.dsh_home, args.opencode_home))
     clients = deploy.expand_apps(args.app)
 
     if args.probe_apps:
@@ -253,13 +255,18 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     if sandbox:
-        overrides = dict(antigravity=args.target_dir, codex=args.codex_home,
-                         claude=args.claude_home, dsh=args.dsh_home)
+        overrides = dict(
+            antigravity=args.target_dir,
+            codex=args.codex_home,
+            claude=args.claude_home,
+            dsh=args.dsh_home,
+            opencode=args.opencode_home,
+        )
         if not all(overrides[c] for c in clients):
             raise ValueError("自定义安装目录时，须为每个选定客户端指定目录或通过 --app 缩小范围")
-    if not args.dry_run and not args.yes and not sys.stdin.isatty():
+    if not args.dry_run and not args.yes and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError("非交互安装或卸载须明确指定 --yes，可先运行 --dry-run")
-    if not args.uninstall and not args.dry_run and not args.skip_test and not _run_offline_tests():
+    if not args.uninstall and not args.dry_run and not args.skip_test and not _run_offline_tests(runtime_only=args.runtime_only):
         sys.stderr.write("[!] 安装前离线单测未通过，已中止写入。\n")
         return 1
 
@@ -292,7 +299,10 @@ def _main(argv: list[str] | None = None) -> int:
     else:
         res = deploy.apply_plan(plan, dry_run=args.dry_run, sandbox=sandbox, undo=undo)
     if cascade:
-        wsl_res = _run_wsl_cascade([*flags, *(["--dry-run"] if args.dry_run else [])])
+        wsl_res = _run_wsl_cascade(
+            [*flags, *(["--dry-run"] if args.dry_run else [])],
+            timeout=90 if args.dry_run else 180,
+        )
         res["wsl_sync"] = wsl_res
         if not wsl_res.get("ok"):
             res["ok"] = False
