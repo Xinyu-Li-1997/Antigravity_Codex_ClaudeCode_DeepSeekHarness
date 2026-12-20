@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import os
 import re
@@ -140,6 +142,8 @@ def _is_exact_pinned_lean_version(ver_line: str) -> bool:
 
 _ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 _BUILTIN_LEAN_MODULES: tuple[str, ...] = ("CoreSignatures", "GeneratedLexicon", "CaseWitnesses")
+_BUILTIN_LEAN_AUDIT_CACHE: dict[tuple[object, ...], dict[str, Any]] = {}
+_BUILTIN_LEAN_AUDIT_CACHE_MAX = 2
 _LEAN_MOD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FORBIDDEN_KERNEL_DECL_KEYS: tuple[str, ...] = (
     "axiom_decls",
@@ -392,113 +396,194 @@ def run_lean_kernel_audit(
     libdir = lib_proc.stdout.strip()
 
     all_mod_names: tuple[str, ...] = (*_BUILTIN_LEAN_MODULES, *(m for m, _ in norm_extras))
+    builtin_files: dict[str, Path] = {
+        "CoreSignatures": core_file,
+        "GeneratedLexicon": gen_file,
+        "CaseWitnesses": wit_file,
+    }
+    try:
+        audit_bytes = core.read_bounded_bytes(audit_file, 16 * 1024 * 1024)
+        builtin_src_bytes = {
+            bm: core.read_bounded_bytes(bf, 16 * 1024 * 1024)
+            for bm, bf in builtin_files.items()
+        }
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": f"读取内置 Lean 源码失败: {exc}"}
 
-    with tempfile.TemporaryDirectory(prefix="cae-axioms-lean-") as tmp:
-        tmp_dir = Path(tmp)
-        runner_dir = tmp_dir / "_runner"
-        runner_dir.mkdir(parents=True, exist_ok=True)
-        runner_audit = runner_dir / audit_file.name
-        try:
-            core.atomic_write_bytes(
-                runner_audit,
-                core.read_bounded_bytes(audit_file, 16 * 1024 * 1024),
-                reject_hardlink=True,
+    cache_key: tuple[object, ...] = (
+        id(_run_lean_subprocess),
+        str(Path(lean_exe).resolve()),
+        ver_line,
+        libdir,
+        hashlib.sha256(builtin_src_bytes["CoreSignatures"]).hexdigest(),
+        hashlib.sha256(builtin_src_bytes["GeneratedLexicon"]).hexdigest(),
+        hashlib.sha256(builtin_src_bytes["CaseWitnesses"]).hexdigest(),
+        hashlib.sha256(audit_bytes).hexdigest(),
+    )
+    cached_builtin = _BUILTIN_LEAN_AUDIT_CACHE.get(cache_key)
+
+    if cached_builtin is not None and not norm_extras:
+        audit_returncode = 0
+        audit_stderr = ""
+        audit_json: Any = {
+            "mode": "audit-batch",
+            "ok": True,
+            "modules": copy.deepcopy(cached_builtin["modules"]),
+        }
+    else:
+        with tempfile.TemporaryDirectory(prefix="cae-axioms-lean-") as tmp:
+            tmp_dir = Path(tmp)
+            runner_dir = tmp_dir / "_runner"
+            runner_dir.mkdir(parents=True, exist_ok=True)
+            runner_audit = runner_dir / audit_file.name
+            try:
+                core.atomic_write_bytes(runner_audit, audit_bytes, reject_hardlink=True)
+                for bm, bbytes in builtin_src_bytes.items():
+                    core.atomic_write_bytes(tmp_dir / f"{bm}.lean", bbytes, reject_hardlink=True)
+                if cached_builtin is not None:
+                    for bm, obytes in cached_builtin["oleans"].items():
+                        core.atomic_write_bytes(tmp_dir / f"{bm}.olean", obytes, reject_hardlink=True)
+                for mod_name, fpath in norm_extras:
+                    core.atomic_write_bytes(
+                        tmp_dir / f"{mod_name}.lean",
+                        core.read_bounded_bytes(fpath, 16 * 1024 * 1024),
+                        reject_hardlink=True,
+                    )
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": f"安全复制 Lean 源码至隔离编译目录失败: {exc}"}
+
+            env = dict(os.environ)
+            lean_bin_dir = str(Path(lean_exe).resolve().parent)
+            env["PATH"] = f"{lean_bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            env["LEAN_PATH"] = f"{tmp_dir}{os.pathsep}{libdir}"
+
+            mods_to_build: tuple[str, ...] = (
+                tuple(m for m, _ in norm_extras) if cached_builtin is not None else all_mod_names
             )
-            for src in (core_file, gen_file, wit_file):
-                core.atomic_write_bytes(
-                    tmp_dir / src.name,
-                    core.read_bounded_bytes(src, 16 * 1024 * 1024),
-                    reject_hardlink=True,
+            for mod in mods_to_build:
+                comp, comp_err = _run_lean_subprocess(
+                    [lean_exe, "-o", str(tmp_dir / f"{mod}.olean"), str(tmp_dir / f"{mod}.lean")],
+                    cwd=tmp_dir,
+                    env=env,
+                    timeout=120,
                 )
-            for mod_name, fpath in norm_extras:
-                core.atomic_write_bytes(
-                    tmp_dir / f"{mod_name}.lean",
-                    core.read_bounded_bytes(fpath, 16 * 1024 * 1024),
-                    reject_hardlink=True,
-                )
-        except (ValueError, OSError) as exc:
-            return {"ok": False, "error": f"安全复制 Lean 源码至隔离编译目录失败: {exc}"}
+                if comp is None:
+                    return {"ok": False, "error": f"编译 {mod}.lean 异常: {comp_err}", "lean_executable": lean_exe}
+                if comp.returncode != 0:
+                    return {
+                        "ok": False,
+                        "error": f"编译 {mod}.lean 失败",
+                        "returncode": comp.returncode,
+                        "stdout": comp.stdout,
+                        "stderr": comp.stderr,
+                    }
 
-        env = dict(os.environ)
-        lean_bin_dir = str(Path(lean_exe).resolve().parent)
-        env["PATH"] = f"{lean_bin_dir}{os.pathsep}{env.get('PATH', '')}"
-        env["LEAN_PATH"] = f"{tmp_dir}{os.pathsep}{libdir}"
+            batch_args: list[str] = [
+                lean_exe,
+                "--run",
+                str(runner_audit),
+                "audit-batch",
+            ]
+            for mod in mods_to_build:
+                batch_args.extend([mod, str(tmp_dir / f"{mod}.lean")])
 
-        for mod in all_mod_names:
-            comp, comp_err = _run_lean_subprocess(
-                [lean_exe, "-o", str(tmp_dir / f"{mod}.olean"), str(tmp_dir / f"{mod}.lean")],
+            audit_proc, audit_err = _run_lean_subprocess(
+                batch_args,
                 cwd=tmp_dir,
                 env=env,
                 timeout=120,
             )
-            if comp is None:
-                return {"ok": False, "error": f"编译 {mod}.lean 异常: {comp_err}", "lean_executable": lean_exe}
-            if comp.returncode != 0:
+            if audit_proc is None:
+                return {"ok": False, "error": f"执行 KernelAudit.lean 异常: {audit_err}", "lean_executable": lean_exe}
+            try:
+                raw_audit_json = json.loads(audit_proc.stdout.strip() or "{}")
+            except ValueError:
                 return {
                     "ok": False,
-                    "error": f"编译 {mod}.lean 失败",
-                    "returncode": comp.returncode,
-                    "stdout": comp.stdout,
-                    "stderr": comp.stderr,
+                    "error": "KernelAudit.lean 未返回合法 JSON",
+                    "returncode": audit_proc.returncode,
+                    "stdout": audit_proc.stdout,
+                    "stderr": audit_proc.stderr,
                 }
 
-        batch_args: list[str] = [
-            lean_exe,
-            "--run",
-            str(runner_audit),
-            "audit-batch",
-        ]
-        for mod in all_mod_names:
-            batch_args.extend([mod, str(tmp_dir / f"{mod}.lean")])
+            if cached_builtin is not None:
+                if (
+                    isinstance(raw_audit_json, dict)
+                    and raw_audit_json.get("mode") == "audit-batch"
+                    and isinstance(raw_audit_json.get("modules"), list)
+                ):
+                    combined_mods = [*copy.deepcopy(cached_builtin["modules"]), *raw_audit_json["modules"]]
+                    combined_ok = (raw_audit_json.get("ok") is True) and all(
+                        isinstance(m, dict) and m.get("ok") is True for m in combined_mods
+                    )
+                    audit_json = {
+                        "mode": "audit-batch",
+                        "ok": combined_ok,
+                        "modules": combined_mods,
+                    }
+                else:
+                    audit_json = raw_audit_json
+            else:
+                audit_json = raw_audit_json
+                if isinstance(audit_json, dict) and isinstance(audit_json.get("modules"), list):
+                    by_mod = {
+                        m.get("module"): m
+                        for m in audit_json["modules"]
+                        if isinstance(m, dict) and m.get("module") in _BUILTIN_LEAN_MODULES
+                    }
+                    if len(by_mod) == len(_BUILTIN_LEAN_MODULES):
+                        ordered_builtins = [by_mod[bm] for bm in _BUILTIN_LEAN_MODULES]
+                        b_ok, _ = _validate_kernel_audit_report(
+                            {"mode": "audit-batch", "ok": True, "modules": ordered_builtins},
+                            expected_modules=_BUILTIN_LEAN_MODULES,
+                        )
+                        if b_ok:
+                            try:
+                                olean_blobs = {
+                                    bm: core.read_bounded_bytes(tmp_dir / f"{bm}.olean", 64 * 1024 * 1024)
+                                    for bm in _BUILTIN_LEAN_MODULES
+                                }
+                                if len(_BUILTIN_LEAN_AUDIT_CACHE) >= _BUILTIN_LEAN_AUDIT_CACHE_MAX:
+                                    _BUILTIN_LEAN_AUDIT_CACHE.pop(next(iter(_BUILTIN_LEAN_AUDIT_CACHE)))
+                                _BUILTIN_LEAN_AUDIT_CACHE[cache_key] = {
+                                    "oleans": olean_blobs,
+                                    "modules": copy.deepcopy(ordered_builtins),
+                                }
+                            except (ValueError, OSError):
+                                pass
 
-        audit_proc, audit_err = _run_lean_subprocess(
-            batch_args,
-            cwd=tmp_dir,
-            env=env,
-            timeout=120,
-        )
-        if audit_proc is None:
-            return {"ok": False, "error": f"执行 KernelAudit.lean 异常: {audit_err}", "lean_executable": lean_exe}
-        try:
-            audit_json = json.loads(audit_proc.stdout.strip() or "{}")
-        except ValueError:
-            return {
-                "ok": False,
-                "error": "KernelAudit.lean 未返回合法 JSON",
-                "returncode": audit_proc.returncode,
-                "stdout": audit_proc.stdout,
-                "stderr": audit_proc.stderr,
-            }
+            audit_returncode = audit_proc.returncode
+            audit_stderr = audit_proc.stderr.strip()
 
-        schema_ok, schema_err = _validate_kernel_audit_report(audit_json, expected_modules=all_mod_names)
-        dep_align = (
-            lexicon_engine.verify_lean_dependency_alignment(
-                lexicon_dir,
-                audit_json,
-                lean_dir=lean_dir,
-                extra_target_files=dict(norm_extras),
-            )
-            if schema_ok
-            else {"ok": False, "checked_declarations": 0, "errors": [{"code": "SKIPPED_DUE_TO_SCHEMA_ERROR"}]}
+    schema_ok, schema_err = _validate_kernel_audit_report(audit_json, expected_modules=all_mod_names)
+    dep_align = (
+        lexicon_engine.verify_lean_dependency_alignment(
+            lexicon_dir,
+            audit_json,
+            lean_dir=lean_dir,
+            extra_target_files=dict(norm_extras),
         )
-        ok = audit_proc.returncode == 0 and schema_ok and bool(dep_align.get("ok"))
-        out: dict[str, Any] = {
-            "ok": ok,
-            "lean_executable": lean_exe,
-            "lean_version": ver_line,
-            "generated_synced": True,
-            "lean_executed": True,
-            "target_modules": list(all_mod_names),
-            "audit_returncode": audit_proc.returncode,
-            "kernel_report": audit_json,
-            "dependency_alignment": dep_align,
-            "stderr": audit_proc.stderr.strip(),
-        }
-        if not schema_ok:
-            out["error"] = schema_err
-        elif not dep_align.get("ok"):
-            out["error"] = f"词表与内核依赖一致性核验未通过: {dep_align.get('errors', [])[:3]}"
-        return out
+        if schema_ok
+        else {"ok": False, "checked_declarations": 0, "errors": [{"code": "SKIPPED_DUE_TO_SCHEMA_ERROR"}]}
+    )
+    ok = audit_returncode == 0 and schema_ok and bool(dep_align.get("ok"))
+    out: dict[str, Any] = {
+        "ok": ok,
+        "lean_executable": lean_exe,
+        "lean_version": ver_line,
+        "generated_synced": True,
+        "lean_executed": True,
+        "target_modules": list(all_mod_names),
+        "audit_returncode": audit_returncode,
+        "kernel_report": audit_json,
+        "dependency_alignment": dep_align,
+        "stderr": audit_stderr,
+    }
+    if not schema_ok:
+        out["error"] = schema_err
+    elif not dep_align.get("ok"):
+        out["error"] = f"词表与内核依赖一致性核验未通过: {dep_align.get('errors', [])[:3]}"
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

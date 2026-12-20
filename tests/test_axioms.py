@@ -5727,6 +5727,31 @@ class TestSequentEngineAndPacket(unittest.TestCase):
             )
             self.assertTrue(rep_pos["ok"], rep_pos)
 
+            # 4) 同进程内置模块内容寻址缓存与非缓存结果完全一致，改动返回对象或内置源码均隔离且立即失效
+            self.assertGreaterEqual(len(cae_axioms._BUILTIN_LEAN_AUDIT_CACHE), 1)
+            rep_cached_builtin = cae_axioms.run_lean_kernel_audit(
+                LEAN_DIR, LEXICON_DIR, run_lean=True, lean_cmd=lean_exe or ""
+            )
+            self.assertTrue(rep_cached_builtin["ok"], rep_cached_builtin)
+            rep_cached_builtin["kernel_report"]["modules"][0]["theorem_names"].clear()
+            rep_cached_builtin_2 = cae_axioms.run_lean_kernel_audit(
+                LEAN_DIR, LEXICON_DIR, run_lean=True, lean_cmd=lean_exe or ""
+            )
+            self.assertEqual(rep_cached_builtin_2["kernel_report"]["modules"][0]["theorem_count"], 246)
+            self.assertEqual(len(rep_cached_builtin_2["kernel_report"]["modules"][0]["theorem_names"]), 246)
+
+            mut_lean_dir = td / "mut_lean"
+            shutil.copytree(LEAN_DIR, mut_lean_dir)
+            mut_wit = mut_lean_dir / "CaseWitnesses.lean"
+            mut_wit.write_text(
+                mut_wit.read_text(encoding="utf-8") + "\ntheorem broken_cache_invalidation_probe : False := by trivial\n",
+                encoding="utf-8",
+            )
+            rep_mut = cae_axioms.run_lean_kernel_audit(
+                mut_lean_dir, LEXICON_DIR, run_lean=True, lean_cmd=lean_exe or ""
+            )
+            self.assertFalse(rep_mut["ok"], rep_mut)
+
 
 if __name__ == "__main__":
     unittest.main()
