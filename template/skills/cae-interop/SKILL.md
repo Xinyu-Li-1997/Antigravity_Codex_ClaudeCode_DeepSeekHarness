@@ -34,11 +34,11 @@ description: >
 | 预设 | 默认方式 | 技能 | 使用条件 |
 | --- | --- | --- | --- |
 | `review` | 后台只读 | 保留 | 五端均可用（OpenCode 使用 `--standalone --format json --archived --agent readonly-auditor`，未部署受管代理文件时自动注入默认全拒只读权限覆盖） |
-| `clean` | 后台只读 | 禁用 | 五端后台模式均可用（DSH 经临时 `--patch` 文件禁用技能插件；OpenCode 使用 `--agent readonly-clean` 并设置 `OPENCODE_DISABLE_PROJECT_CONFIG=1` 与 `OPENCODE_DISABLE_CLAUDE_CODE=1` 隔离项目与外部配置） |
+| `clean` | 后台只读 | 禁用 | 五端后台模式均可用（DSH 经临时 `--patch` 文件禁用技能插件；OpenCode 使用 `--agent readonly-clean` 并设置 `OPENCODE_DISABLE_PROJECT_CONFIG=1` 与 `OPENCODE_DISABLE_CLAUDE_CODE=1` 隔离项目与外部配置，且默认拒绝读取 `--cwd` 工作区外路径 `external_directory`——如需审查仓外计划或材料，先将只读副本暂存至工作区内已忽略的 `.agents/subagent_receipts/` 子目录并在审毕后清理） |
 | `work` | 后台可写 | 保留 | 用户已确认材料范围和写入范围（OpenCode 使用 `--agent build --auto`） |
 | `interactive` | 前台交互 | 保留 | 用户接管操作，不能按后台完成回执验收（OpenCode、Claude Code 与 DSH 前台交互模式不支持强制只读或禁用技能，Antigravity 前台交互模式不支持禁用技能） |
 
-后台调用设置 `UGUARD_PEER_DEPTH=1`，不允许嵌套跨端。`--timeout <秒>` 超时后回收整个进程树。目标端支持 `agy`、`codex`、`claude`、`dsh` 与 `opencode`（简称 `oc`）。DSH 的 `--dsh-auth auto` 读取现有认证方式，以临时 `--patch` 文件隔离本次会话、溢出与存储目录。OpenCode 接受 `<provider>/<model>` 与可选 `#<effort>` 选择器及常用别名（`gpt`、`openai`、`astra`、`gemini`、`ultra`、`neon`、`carbon`、`deepseek`、`flash`、`pro`、`free`、`deepseek-free` 等），拒绝未映射的无供应商前缀型号，默认自动选型仅从已配置凭据供应商中选择而不静默降级至公共免费端点（内置免费模型仍可显式点名），显式指定型号不支持的挡位时直接拒绝而不静默降级；启动前按目标供应商校验凭据就绪态，缺失时按 `missing_credential` 立即停止，不重试；无头调用始终以 `--standalone` 启动私有进程树并在结束后执行 `--standalone session delete <sessionID>` 清理临时会话。遇 `quota_exhausted`、`insufficient_balance` 或 `missing_credential` 时立即停止，不重试。
+后台调用设置 `UGUARD_PEER_DEPTH=1`，不允许嵌套跨端。`--timeout <秒>` 超时后回收整个进程树。目标端支持 `agy`、`codex`、`claude`、`dsh` 与 `opencode`（简称 `oc`）。DSH 的 `--dsh-auth auto` 读取现有认证方式，以临时 `--patch` 文件隔离本次会话、溢出与存储目录。OpenCode 接受 `<provider>/<model>` 与可选 `#<effort>` 选择器及常用别名（`gpt`、`openai`、`astra`、`gemini`、`ultra`、`neon`、`carbon`、`deepseek`、`flash`、`pro`、`free`、`deepseek-free` 等），拒绝未映射的无供应商前缀型号，默认自动选型仅从已配置凭据供应商中选择而不静默降级至公共免费端点（内置免费模型仍可显式点名，但受 OpenCode Zen 免费期数据留存条款约束仅限非保密公开任务），显式指定型号不支持的挡位时直接拒绝而不静默降级；启动前按目标供应商校验凭据就绪态，缺失时按 `missing_credential` 立即停止，不重试；无头调用始终以 `--standalone` 启动私有进程树并在结束后执行 `--standalone session delete <sessionID>` 清理临时会话。遇 `quota_exhausted`、`insufficient_balance` 或 `missing_credential` 时立即停止，不重试。
 
 ## 模型配置表与角色顺序
 

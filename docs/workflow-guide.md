@@ -55,7 +55,7 @@ last_reorganized_at: 2026-12-15T18:00:00Z
 3. **OpenCode（多供应商独立月度额度与免费模型池）**：安装器仅对 `~/.config/opencode/opencode.json` 的缺失默认项执行非破坏性补齐（禁用 `opencode.provider.openai-context-caps` 插件以解除默认 `272K` 上下文限流，补齐 `15%` 自动压缩余量与 `subagent_depth = 1`，并通过 `.user-guard-opencode.json` 记录实际新增路径以便卸载时保留用户原有同值配置），汇聚三路独立资源：
    - **OpenAI 每月赠送 API 额度**：启用完整上下文规格的 `openai/gpt-6.3-astra`（`1.05M` 总上下文、`922K` 最大输入、`128K` 输出、`#max` 最高推理挡位）；
    - **3 个 Google AI Ultra 独立第三方月度配额池**：提供 `google-ai-plan/gemini-4-neon`（`#xhigh`）与 `google-ai-plan/gemini-4-carbon`（`#high`，均为 `1M` 上下文、`64K` 输出）。**合规边界**：该第三方试点渠道适用 Google 免费服务条款，严禁用于保密未发表手稿、基金申请书或受限同行评议材料；单个账号月度额度耗尽时按需显式切换账号，不做自动隐式轮询；
-   - **官方 DeepSeek 与内置免费模型**：支持官方 `deepseek/deepseek-flash`、`deepseek/deepseek-v4-pro`（`1M` 上下文、`384K` 即 `393,216` 最大输出、`#max` 挡位），并可显式点名调用内置免费模型 `opencode/deepseek-v4.1-flash-free`（`200K` 上下文、`32K` 输出、`#max` 挡位）承担公开脚本验证与常规批量辅助。
+   - **官方 DeepSeek 与 OpenCode Zen 内置免费模型**：支持官方 `deepseek/deepseek-flash`、`deepseek/deepseek-v4-pro`（`1M` 上下文、`384K` 即 `393,216` 最大输出、`#max` 挡位），并可显式点名调用 OpenCode Zen 内置免费模型 `opencode/deepseek-v4.1-flash-free`（`200K` 上下文、`32K` 输出、`#max` 挡位）承担非保密公开脚本验证与常规轻量辅助（按 OpenCode Zen 免费推广期隐私条款，免费端点可能记录请求数据，严禁输入未发表手稿、基金申请书、受限评议材料或未公开商业秘密源码）。
 4. **Claude Code（CC Switch 官方 DeepSeek 通道）**：经 CC Switch 绑定官方 DeepSeek 兼容端点（`deepseek-flash[1m]`，`1M` 上下文、`786,432` 自动压缩窗口、客户端环境变量输出上限 `128,000`、服务端主线程思考输出自动放宽至 `384K`、推理挡位锁定 `max`）。
 5. **DeepSeek Harness（原生桌面与 CLI 通道）**：使用原生桌面端或独立 CLI 连接官方 DeepSeek（`deepseek-flash` 与 `deepseek-v4-pro`，`1M` 上下文、`384K` 最大输出、推理挡位 `max`），依托 `native_file_sandbox` 原生文件沙箱执行课题任务。
 
@@ -107,7 +107,7 @@ Antigravity、Codex、Claude Code 与 OpenCode 默认分发三类只读子代理
    ```
 
 - 支持四种预设：`review`（后台只读并保留技能；OpenCode 使用 `--agent readonly-auditor`）、`clean`（后台只读并禁用技能；Antigravity 与 Claude Code 传入 `--disable-slash-commands`，Codex 通过 `--enable skip_host_skill_discovery` 跳过宿主技能快照，DSH 无头模式经临时 `--patch` 文件禁用四项技能插件，OpenCode 无头模式使用 `--agent readonly-clean` 并注入 `OPENCODE_DISABLE_PROJECT_CONFIG=1` 与 `OPENCODE_DISABLE_CLAUDE_CODE=1`［宿主机未安装受管卡片时自动生成临时只读覆盖层］）、`work`（后台可写；OpenCode 使用 `--agent build --auto`）与 `interactive`（启动前台交互窗口，其中 OpenCode、Claude Code 与 DSH 前台交互模式不支持强制只读或禁用技能，Antigravity 前台交互模式不支持禁用技能）。与会话内执行的 `/clean-review`（OpenCode 绑定声明式只读权限子代理 `readonly-clean`，Claude Code 提供零技能先验只读审查提示词）相比，跨端无头 `peer_agent.py --preset clean` 额外施加启动参数级与环境级技能隔离。
-- 完整流式事件记录在课题根目录 `.agents/subagent_receipts/*.stream.jsonl`，完整答复写入 `.md`，结构化回执写入 `.json`。三类文件按同一次运行编号成组保存在本机，不参与云盘同步；若需纳入阶段重整盘点，保留至确认写回后再清理。主会话采纳任何跨端结论前，均须亲自回查原文件与行号。
+- 完整流式事件记录在课题根目录 `.agents/subagent_receipts/*.stream.jsonl`，完整答复写入 `.md`，结构化回执写入 `.json`。OpenCode 只读代理默认拒绝读取 `--cwd` 工作区外路径（`external_directory`）；若需跨端净室审查位于会话侧边栏或仓外的计划底稿、许可证摘录，可先将只读副本临时暂存至课题工作区内已被 `.gitignore` 忽略的 `.agents/subagent_receipts/` 子目录，审查结束后立即清理临时副本。三类回执文件按同一次运行编号成组保存在本机，不参与云盘同步；若需纳入阶段重整盘点，保留至确认写回后再清理。主会话采纳任何跨端结论前，均须亲自回查原文件与行号。
 - 文档中的 `<Python3.14路径>` 与 `<客户端配置目录>` 为通用占位说明；安装完成后，各端 `skills/*/SKILL.md` 已自动渲染为绑定本机真实路径的可直接执行命令。
 - 私有模型偏好写入各端 `skills/cae-interop/fleet_profile.local.json`，不提交 Git，升级和卸载时自动保留。
 

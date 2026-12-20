@@ -1466,7 +1466,7 @@
           "high",
           "max"
         ],
-        "offline_perf_note": "OpenCode 内置免费 Flash 型号（200K 上下文、32K 输出，未设置 OPENCODE_DISABLE_FREE_MODELS 时可用，仅限非保密轻量任务）。"
+        "offline_perf_note": "OpenCode Zen 内置免费 Flash 型号（200K 上下文、32K 输出，未设置 OPENCODE_DISABLE_FREE_MODELS 时可显式点名，受免费期数据留存条款约束仅限非保密公开轻量任务）。"
       }
     }
   }
