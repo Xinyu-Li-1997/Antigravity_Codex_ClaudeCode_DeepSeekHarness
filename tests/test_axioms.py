@@ -938,6 +938,35 @@ class TestAxiomsLexiconAndLean(unittest.TestCase):
             tpl_res = lexicon_engine.audit_project_anchors(tpl_anchor, repo_root=tpl_repo, lexicon_dir=LEXICON_DIR)
             self.assertTrue(tpl_res["ok"], tpl_res["violations"])
             self.assertEqual(tpl_res["violation_count"], 0)
+            self.assertEqual(tpl_res["warnings"], [])
+
+            # V6.5.1: 规范化正文 <= 2048 字符合规活档案零警告且恢复零折叠；> 2048 字符发出 ANCHOR_RECOVERY_TRUNCATION_WARNING 且 ok 保持 True
+            from runtime.l1_continuity import recovery
+
+            base_valid = _make_valid_anchor_text()
+            base_stripped_len = len(base_valid.strip())
+            for exact_len, expect_warn in ((1900, False), (2048, False), (2049, True), (2500, True)):
+                pad_delta = exact_len - base_stripped_len
+                self.assertGreater(pad_delta, 10)
+                filler = ("；边界通量局部配对说明" * ((pad_delta // 9) + 3))[:pad_delta]
+                sized_text = _make_valid_anchor_text(
+                    sec3="- 局部坐标选图仅属于本层表示约定，不代表上位母理论存在障碍" + filler + "。\n"
+                    "> ## 引用块内伪标题不应破坏四节结构\n\n"
+                    "<!--\n## 多行注释内伪标题不应破坏四节结构\n-->\n\n"
+                    "```text\n## 围栏代码块内伪标题不应破坏四节结构\n```"
+                )
+                self.assertEqual(len(sized_text.strip()), exact_len)
+                anchors.write_text(sized_text, encoding="utf-8")
+                sized_res = lexicon_engine.audit_project_anchors(anchors, repo_root=repo, lexicon_dir=LEXICON_DIR)
+                self.assertTrue(sized_res["ok"], (exact_len, sized_res["violations"]))
+                loaded_anc = recovery.load_project_anchors(repo)
+                warn_codes = [w["code"] for w in sized_res["warnings"]]
+                if expect_warn:
+                    self.assertIn("ANCHOR_RECOVERY_TRUNCATION_WARNING", warn_codes, exact_len)
+                    self.assertIn("中段已折叠", loaded_anc, exact_len)
+                else:
+                    self.assertEqual(sized_res["warnings"], [], exact_len)
+                    self.assertNotIn("中段已折叠", loaded_anc, exact_len)
 
     def test_audit_project_anchors_isolated_single_violation_regressions(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-anchors-iso-") as tmp:

@@ -76,6 +76,8 @@ openssl ts -verify -data "$archive" -in ".timestamps/$tag/response.tsr" -CAfile 
 
 [V6.3.0 的固定版本归档](https://zenodo.org/records/25305096)已按标签逐文件核对，原始压缩包的摘要、文件数量和换行差异见[版本证据清单](release-evidence.json)。该版本已取得 Sectigo RFC 3161 时间戳（签发时间见证据清单，请求与响应凭证保存在 `.timestamps/V6.3.0/`）。Software Heritage 方面仅取得 Save Code Now 仓库快照 `swh:1:snp:5cd2056e0dcefb8902cb5d19110a0a2a22a53831`（任务 2770055，任务状态 succeeded，访问状态 full），未与 Zenodo 归档逐文件比对，因此 `software_heritage` 字段保留为 `null`。
 
+[V6.5.0 的固定版本归档](https://zenodo.org/records/25454266)已按标签逐文件核对（共 146 份文件），原始压缩包的摘要、文件数量和换行差异见[版本证据清单](release-evidence.json)。该版本已取得 Sectigo RFC 3161 时间戳（签发时间见证据清单，请求与响应凭证保存在 `.timestamps/V6.5.0/`），其 [Software Heritage 目录标识](https://archive.softwareheritage.org/swh:1:dir:127fcd6fa06d58d1d629567553f4839d91601c1b/)已与原始 ZIP 的 146 份文件按路径、大小、Git 文件对象标识与 SHA-256 逐一核对相符。
+
 ## DOI 体系与后续发版
 
 - **Concept DOI** `10.5281/zenodo.24293507`：代表整个项目，始终解析到最新版本。根目录 `README.md` 的徽章使用它，发布新版本后无需修改徽章。

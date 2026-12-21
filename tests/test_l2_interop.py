@@ -2741,6 +2741,1168 @@ class TestL2Interop(unittest.TestCase):
             self.assertIn("quota_exhausted", rcpt_obj["summary"])
             self.assertIn("cleanup=failed", rcpt_obj["summary"])
 
+    def test_v651_1_opencode_non_terminal_retry_does_not_abort(self) -> None:
+        sid = "ses_v651_retry_01"
+        retry_line = json.dumps({
+            "type": "retry",
+            "sessionID": sid,
+            "attempt": 2,
+            "nextRetryAt": 1797774792775,
+            "error": {
+                "type": "provider.rate-limit",
+                "message": (
+                    "rate_limit_exceeded: Rate limit reached for gpt-6.3-astra on tokens per min (TPM): "
+                    "Limit 4000000, Used 3719309, Requested 715606. Please try again in 6.524s."
+                ),
+            },
+        })
+        self.assertEqual(peer_agent._detect_stop_error(retry_line), "")
+
+        with tempfile.TemporaryDirectory(prefix="test-l2-v651-retry-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            cfg_dir = root / "oc_cfg"
+            data_dir = root / "oc_data"
+            for d in (bin_dir, work_dir, cfg_dir, data_dir):
+                d.mkdir()
+            mock_oc = self._make_mock_cli(
+                bin_dir,
+                "mock_oc_retry",
+                (
+                    "import json, sys, time\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) >= 4 and args[:3] == ['--standalone', 'session', 'delete']:\n"
+                    "    sys.exit(0)\n"
+                    "sys.stdin.read()\n"
+                    f"sid = {sid!r}\n"
+                    "print(json.dumps({'type':'step_start','sessionID':sid,'part':{'type':'step-start','messageID':'m1'}}), flush=True)\n"
+                    f"print({retry_line!r}, flush=True)\n"
+                    "time.sleep(0.15)\n"
+                    "print(json.dumps({'type':'text','sessionID':sid,'part':{'type':'text','messageID':'m1','text':'RETRY_RECOVERED_OK'}}), flush=True)\n"
+                    "print(json.dumps({'type':'step_finish','sessionID':sid,'part':{'type':'step-finish','messageID':'m1','reason':'stop'}}), flush=True)\n"
+                ),
+            )
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH", "OPENCODE_CONFIG_CONTENT")
+            }
+            env["OPENCODE_CONFIG_DIR"] = str(cfg_dir)
+            env["OPENCODE_DATA_DIR"] = str(data_dir)
+            env["OPENAI_API_KEY"] = "sk-test-oai"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc, res = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="验证非终态 retry 不中断",
+                    preset="clean",
+                    model="astra",
+                    binary_override=mock_oc,
+                )
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIsNone(res["error_code"])
+            self.assertEqual(res["final_text"], "RETRY_RECOVERED_OK")
+            self.assertEqual(res["cleanup_status"], "removed")
+
+    def test_v651_2_opencode_provider_quota_402_redacted_error_detail_and_summary(self) -> None:
+        sid = "ses_v651_quota_402"
+        fake_email = "user@example.com"
+        fake_tok = "ya29." + "secret_tok_12345678901234567890"
+        err_event = json.dumps({
+            "type": "error",
+            "sessionID": sid,
+            "error": {
+                "type": "provider.quota",
+                "status": 402,
+                "message": (
+                    f"Your Google account ({fake_email}) doesn't have an eligible Google AI Ultra plan. "
+                    f"Bearer token {fake_tok} rejected with HTTP 402."
+                ),
+            },
+        })
+        self.assertEqual(peer_agent._detect_stop_error(err_event), "quota_exhausted")
+
+        with tempfile.TemporaryDirectory(prefix="test-l2-v651-q402-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            cfg_dir = root / "oc_cfg"
+            data_dir = root / "oc_data"
+            for d in (bin_dir, work_dir, cfg_dir, data_dir):
+                d.mkdir()
+            mock_oc = self._make_mock_cli(
+                bin_dir,
+                "mock_oc_402",
+                (
+                    "import json, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) >= 4 and args[:3] == ['--standalone', 'session', 'delete']:\n"
+                    "    sys.exit(0)\n"
+                    "prompt = sys.stdin.read()\n"
+                    f"sid = {sid!r}\n"
+                    "print(json.dumps({'type':'step_start','sessionID':sid,'part':{'type':'step-start','messageID':'m1'}}), flush=True)\n"
+                    "if 'WITH_TEXT' in prompt:\n"
+                    "    print(json.dumps({'type':'text','sessionID':sid,'part':{'type':'text','messageID':'m1','text':'前序可见阶段输出'}}), flush=True)\n"
+                    f"print({err_event!r}, flush=True)\n"
+                ),
+            )
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH", "OPENCODE_CONFIG_CONTENT")
+            }
+            env["OPENCODE_CONFIG_DIR"] = str(cfg_dir)
+            env["OPENCODE_DATA_DIR"] = str(data_dir)
+            env["GEMINI_API_KEY"] = "gem-test-key"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_empty, res_empty = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="NO_TEXT 402 测试",
+                    preset="clean",
+                    model="neon",
+                    binary_override=mock_oc,
+                )
+                rc_partial, res_partial = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="WITH_TEXT 402 测试",
+                    preset="clean",
+                    model="neon",
+                    binary_override=mock_oc,
+                )
+
+            for rc_cur, res_cur in ((rc_empty, res_empty), (rc_partial, res_partial)):
+                self.assertEqual(rc_cur, 2, res_cur)
+                self.assertEqual(res_cur["exit_code"], 2)
+                self.assertEqual(res_cur["error_code"], "quota_exhausted")
+                detail = res_cur.get("error_detail") or ""
+                self.assertTrue(detail)
+                self.assertIn("eligible Google AI Ultra plan", detail)
+                self.assertNotIn(fake_email, detail)
+                self.assertNotIn(fake_tok, detail)
+                self.assertNotIn("secret_tok_1234567890", detail)
+                saved_disk = json.loads(Path(res_cur["receipt_file"]).read_text(encoding="utf-8"))
+                self.assertEqual(saved_disk["error_detail"], detail)
+                self.assertNotIn(fake_email, json.dumps(saved_disk, ensure_ascii=False))
+                self.assertNotIn("secret_tok_1234567890", json.dumps(saved_disk, ensure_ascii=False))
+
+            # 无可见正文时 summary 同样保留可读原因并脱敏
+            self.assertIn("eligible Google AI Ultra plan", res_empty["summary"])
+            self.assertNotIn(fake_email, res_empty["summary"])
+            self.assertNotIn("secret_tok_1234567890", res_empty["summary"])
+            # 前几步有可见正文、末步触发 402 时保留正文与脱敏 error_detail
+            self.assertEqual(res_partial["final_text"], "前序可见阶段输出")
+
+    def test_v651_3_opencode_readonly_mcp_servers_disable_overlay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-v651-mcp-") as tmp:
+            root = Path(tmp).resolve()
+            cfg_dir = root / "oc_cfg"
+            data_dir = root / "oc_data"
+            work_dir = root / "work"
+            for d in (cfg_dir, data_dir, work_dir):
+                d.mkdir()
+            browse_cfg = {
+                "type": "local",
+                "command": ["browse.exe", "mcp"],
+                "cwd": "/tmp/demo-browse",
+            }
+            orig_cfg = {
+                "model": "openai/gpt-6.3-astra#high",
+                "mcp": {
+                    "servers": {
+                        "browse": browse_cfg,
+                        "already_off": {"type": "local", "command": ["off.exe"], "disabled": True},
+                    }
+                },
+            }
+            cfg_file = cfg_dir / "opencode.json"
+            cfg_file.write_text(json.dumps(orig_cfg, indent=2), encoding="utf-8")
+            orig_bytes = cfg_file.read_bytes()
+
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH", "OPENCODE_CONFIG_CONTENT")
+            }
+            env["OPENCODE_CONFIG_DIR"] = str(cfg_dir)
+            env["OPENCODE_DATA_DIR"] = str(data_dir)
+            env["OPENAI_API_KEY"] = "sk-test-oai"
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                # 1) 裸机（无 readonly-*.md）+ 启用态 mcp.servers.browse：同时注入只读代理覆盖与 MCP disabled 覆盖
+                for preset_name in ("clean", "review"):
+                    rc_dry, res_dry = peer_agent.run_peer(
+                        target="opencode",
+                        cwd=work_dir,
+                        prompt="",
+                        preset=preset_name,
+                        model="astra",
+                        dry_run=True,
+                        binary_override="/bin/opencode",
+                    )
+                    self.assertEqual(rc_dry, 0)
+                    self.assertIsNotNone(res_dry["opencode_readonly_overlay"])
+                    self.assertEqual(
+                        res_dry["opencode_config_overlay"]["mcp"]["servers"]["browse"],
+                        {**browse_cfg, "disabled": True},
+                    )
+                    self.assertNotIn("already_off", res_dry["opencode_config_overlay"]["mcp"]["servers"])
+
+                # 2) 已部署 agents/readonly-*.md + 启用态 mcp.servers.browse：opencode_readonly_overlay 为 None，opencode_config_overlay 仍注入 MCP 停用覆盖
+                agents_dir = cfg_dir / "agents"
+                agents_dir.mkdir()
+                (agents_dir / "readonly-auditor.md").write_text("---\nmode: all\n---\n", encoding="utf-8")
+                (agents_dir / "readonly-clean.md").write_text("---\nmode: all\n---\n", encoding="utf-8")
+
+                for preset_name, skills_flag in (("clean", False), ("review", True)):
+                    env_ov, ov = peer_agent._build_opencode_env_overlay(
+                        headless=True,
+                        readonly=True,
+                        skills=skills_flag,
+                    )
+                    self.assertIn("OPENCODE_CONFIG_CONTENT", env_ov)
+                    self.assertEqual(
+                        json.loads(env_ov["OPENCODE_CONFIG_CONTENT"]),
+                        {"mcp": {"servers": {"browse": {**browse_cfg, "disabled": True}}}},
+                    )
+                    self.assertEqual(ov, {"mcp": {"servers": {"browse": {**browse_cfg, "disabled": True}}}})
+
+                    rc_dry2, res_dry2 = peer_agent.run_peer(
+                        target="opencode",
+                        cwd=work_dir,
+                        prompt="",
+                        preset=preset_name,
+                        model="astra",
+                        dry_run=True,
+                        binary_override="/bin/opencode",
+                    )
+                    self.assertEqual(rc_dry2, 0)
+                    self.assertIsNone(res_dry2["opencode_readonly_overlay"])
+                    self.assertEqual(
+                        res_dry2["opencode_config_overlay"],
+                        {"mcp": {"servers": {"browse": {**browse_cfg, "disabled": True}}}},
+                    )
+
+                # 3) work 与 interactive 预设绝不注入 MCP 停启覆盖
+                _, res_work = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="",
+                    preset="work",
+                    model="astra",
+                    dry_run=True,
+                    binary_override="/bin/opencode",
+                )
+                self.assertIsNone(res_work["opencode_config_overlay"])
+                self.assertNotIn("OPENCODE_CONFIG_CONTENT", res_work["opencode_env_overlay_keys"])
+
+                _, res_inter = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=work_dir,
+                    prompt="交互",
+                    preset="interactive",
+                    model="astra",
+                    dry_run=True,
+                    binary_override="/bin/opencode",
+                )
+                self.assertNotIn("mcp", res_inter["opencode_config_overlay"] or {})
+
+                self.assertEqual(cfg_file.read_bytes(), orig_bytes)
+
+                # 4) 无活动 mcp.servers 且卡片存在时，不注入 OPENCODE_CONFIG_CONTENT
+                cfg_file.write_text(
+                    json.dumps({"mcp": {"servers": {"browse": {**browse_cfg, "disabled": True}}}}),
+                    encoding="utf-8",
+                )
+                for skills_flag in (False, True):
+                    env_idle, ov_idle = peer_agent._build_opencode_env_overlay(
+                        headless=True,
+                        readonly=True,
+                        skills=skills_flag,
+                    )
+                    self.assertNotIn("OPENCODE_CONFIG_CONTENT", env_idle)
+                    self.assertIsNone(ov_idle)
+
+    def test_v651_4_prewritten_running_receipt_and_completed_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-v651-running-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            bin_dir.mkdir()
+            work_dir.mkdir()
+            mid_capture = root / "mid_receipt.json"
+
+            mock_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_codex_mid_rcpt",
+                (
+                    "import json, pathlib, sys\n"
+                    "sys.stdin.read()\n"
+                    f"rdir = pathlib.Path({str(work_dir / '.agents' / 'subagent_receipts')!r})\n"
+                    "rcpts = sorted(rdir.glob('*_codex_*.json'))\n"
+                    "if rcpts:\n"
+                    f"    pathlib.Path({str(mid_capture)!r}).write_bytes(rcpts[-1].read_bytes())\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'DONE_OK'}}), flush=True)\n"
+                ),
+            )
+
+            pre_popen_snapshots: list[dict[str, object]] = []
+            real_popen = peer_agent.subprocess.Popen
+
+            def _checked_popen(*args, **kwargs):
+                rdir = work_dir / ".agents" / "subagent_receipts"
+                streams = list(rdir.glob("*_codex_*.stream.jsonl"))
+                jsons = list(rdir.glob("*_codex_*.json"))
+                if streams and jsons:
+                    pre_popen_snapshots.append(json.loads(jsons[-1].read_text(encoding="utf-8")))
+                return real_popen(*args, **kwargs)
+
+            env = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+            env["CODEX_API_KEY"] = "sk-test-codex"
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(peer_agent.subprocess, "Popen", side_effect=_checked_popen),
+            ):
+                rc, res = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="检查运行期占位回执",
+                    preset="review",
+                    model="gpt-6.3-astra",
+                    binary_override=mock_cli,
+                )
+
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(len(pre_popen_snapshots), 1)
+            self.assertEqual(pre_popen_snapshots[0]["status"], "running")
+            self.assertIsInstance(pre_popen_snapshots[0]["pid"], int)
+            self.assertGreater(int(pre_popen_snapshots[0]["pid"]), 0)
+
+            self.assertTrue(mid_capture.is_file())
+            mid_data = json.loads(mid_capture.read_text(encoding="utf-8"))
+            self.assertEqual(mid_data["status"], "running")
+            self.assertIsInstance(mid_data["pid"], int)
+            self.assertGreater(mid_data["pid"], 0)
+
+            final_disk = json.loads(Path(res["receipt_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(final_disk["status"], "completed")
+            self.assertEqual(res["status"], "completed")
+
+            # 验证 main() 注册的温和终止信号转发走完 finally 会话清理、写出 completed 回执并恢复原信号处理器
+            sig_cleaned = root / "sig_cleaned.txt"
+            sig_sid = "ses_sigterm_01"
+            mock_sig_oc = self._make_mock_cli(
+                bin_dir,
+                "mock_oc_sigterm",
+                (
+                    "import json, pathlib, sys, time\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) >= 4 and args[:3] == ['--standalone', 'session', 'delete']:\n"
+                    f"    pathlib.Path({str(sig_cleaned)!r}).write_text(args[3], encoding='utf-8')\n"
+                    "    sys.exit(0)\n"
+                    "sys.stdin.read()\n"
+                    f"print(json.dumps({{'type':'step_start','sessionID':{sig_sid!r},'part':{{'type':'step-start','messageID':'m1'}}}}), flush=True)\n"
+                    "time.sleep(10)\n"
+                ),
+            )
+            import signal as _signal
+            import threading as _threading
+
+            oc_cfg = root / "sig_oc_cfg"
+            oc_data = root / "sig_oc_data"
+            oc_cfg.mkdir()
+            oc_data.mkdir()
+            sig_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH", "OPENCODE_CONFIG_CONTENT")
+            }
+            sig_env["OPENCODE_CONFIG_DIR"] = str(oc_cfg)
+            sig_env["OPENCODE_DATA_DIR"] = str(oc_data)
+            sig_env["OPENAI_API_KEY"] = "sk-test-oai"
+            prev_sigterm = _signal.getsignal(_signal.SIGTERM)
+
+            sig_sent = _threading.Event()
+
+            def _fire_sigterm_once_running() -> None:
+                import time as _time
+
+                deadline = _time.monotonic() + 5.0
+                while _time.monotonic() < deadline:
+                    if sig_cleaned.exists():
+                        return
+                    streams = list((work_dir / ".agents" / "subagent_receipts").glob("*_opencode_*.stream.jsonl"))
+                    if streams and streams[-1].stat().st_size > 10:
+                        sig_sent.set()
+                        _signal.raise_signal(_signal.SIGTERM)
+                        return
+                    _time.sleep(0.03)
+
+            before_sig_jsons = set((work_dir / ".agents" / "subagent_receipts").glob("*_opencode_*.json"))
+            t_sig = _threading.Thread(target=_fire_sigterm_once_running, daemon=True)
+            t_sig.start()
+            with (
+                mock.patch.dict(os.environ, sig_env, clear=True),
+                mock.patch.object(
+                    peer_agent.catalog,
+                    "resolve_client_binary",
+                    return_value={"installed": True, "path": mock_sig_oc, "version": "2.6.6", "installations": []},
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_sig = peer_agent.main([
+                    "--target", "opencode",
+                    "--cwd", str(work_dir),
+                    "--preset", "clean",
+                    "--model", "astra",
+                    "--prompt", "温和终止清理验证",
+                ])
+            t_sig.join(timeout=2.0)
+            self.assertEqual(_signal.getsignal(_signal.SIGTERM), prev_sigterm)
+            self.assertTrue(sig_sent.is_set(), "流日志行缓冲开启后必须在子进程睡眠期间实际发出 SIGTERM")
+            self.assertEqual(rc_sig, 128 + int(_signal.SIGTERM))
+            self.assertEqual(sig_cleaned.read_text(encoding="utf-8").strip(), sig_sid)
+            new_sig_jsons = list(set((work_dir / ".agents" / "subagent_receipts").glob("*_opencode_*.json")) - before_sig_jsons)
+            self.assertEqual(len(new_sig_jsons), 1)
+            oc_rcpt = json.loads(new_sig_jsons[0].read_text(encoding="utf-8"))
+            self.assertEqual(oc_rcpt["status"], "completed")
+            self.assertEqual(oc_rcpt["error_code"], "interrupted")
+            self.assertEqual(oc_rcpt["cleanup_status"], "removed")
+
+    def test_v651_5_git_worktree_diff_audit_and_readonly_violation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l2-v651-git-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            git_dir = root / "git_work"
+            plain_dir = root / "plain_work"
+            for d in (bin_dir, git_dir, plain_dir):
+                d.mkdir()
+
+            subprocess.run(["git", "init"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "user@example.com"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Demo User"], cwd=git_dir, check=True, capture_output=True)
+            (git_dir / "tracked.txt").write_text("clean_base\n", encoding="utf-8")
+            (git_dir / "pre_dirty.txt").write_text("orig_000\n", encoding="utf-8")
+            (git_dir / "stay_dirty.txt").write_text("orig_keep\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=git_dir, check=True, capture_output=True)
+
+            # 执行前预先构造两处已脏文件（同字节长度二次改写用于检验 SHA-256 差分）
+            (git_dir / "pre_dirty.txt").write_text("dirty_v1\n", encoding="utf-8")
+            (git_dir / "stay_dirty.txt").write_text("dirty_ok\n", encoding="utf-8")
+
+            work_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_codex_git_mut",
+                (
+                    "import json, pathlib, sys\n"
+                    "prompt = sys.stdin.read()\n"
+                    "cwd = pathlib.Path.cwd()\n"
+                    "if 'MUTATE_WORK' in prompt:\n"
+                    "    (cwd / 'tracked.txt').write_text('modified_now\\n', encoding='utf-8')\n"
+                    "    (cwd / 'pre_dirty.txt').write_text('dirty_v2\\n', encoding='utf-8')\n"
+                    "    (cwd / 'added_new.txt').write_text('brand_new\\n', encoding='utf-8')\n"
+                    "    (cwd / 'state' / 'receipts').mkdir(parents=True, exist_ok=True)\n"
+                    "    (cwd / 'state' / 'receipts' / 'ignored.json').write_text('{}', encoding='utf-8')\n"
+                    "elif 'ROGUE_WRITE' in prompt:\n"
+                    "    (cwd / 'rogue_escape.txt').write_text('illegal\\n', encoding='utf-8')\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'GIT_STEP_DONE'}}), flush=True)\n"
+                ),
+            )
+            env = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+            env["CODEX_API_KEY"] = "sk-test-codex"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_w, res_w = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="MUTATE_WORK",
+                    preset="work",
+                    model="gpt-6.3-astra",
+                    binary_override=work_cli,
+                )
+                self.assertEqual(rc_w, 0, res_w)
+                self.assertEqual(res_w["changed_files"], ["added_new.txt", "pre_dirty.txt", "tracked.txt"])
+                self.assertEqual(res_w["changed_files_count"], 3)
+
+                # readonly=True（如 clean / review）下违规写文件必须返回非零退出码与 readonly_violation
+                rc_ro, res_ro = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="ROGUE_WRITE",
+                    preset="clean",
+                    model="gpt-6.3-astra",
+                    binary_override=work_cli,
+                )
+                self.assertNotEqual(rc_ro, 0)
+                self.assertEqual(res_ro["error_code"], "readonly_violation")
+                self.assertEqual(res_ro["changed_files"], ["rogue_escape.txt"])
+                self.assertEqual(res_ro["changed_files_count"], 1)
+
+                # 非 Git 目录 changed_files 为 None 且不报错
+                rc_ng, res_ng = peer_agent.run_peer(
+                    target="codex",
+                    cwd=plain_dir,
+                    prompt="PLAIN_CHECK",
+                    preset="review",
+                    model="gpt-6.3-astra",
+                    binary_override=work_cli,
+                )
+                self.assertEqual(rc_ng, 0, res_ng)
+                self.assertIsNone(res_ng["changed_files"])
+                self.assertIsNone(res_ng["changed_files_count"])
+
+    def test_v651_6_verify_cmd_dry_run_pass_fail_and_dirty_timeout_or_quota(self) -> None:
+        fake_email = "user@example.com"
+        fake_tok = "ya29." + "secret_tok_12345678901234567890"
+        with tempfile.TemporaryDirectory(prefix="test-l2-v651-vcmd-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            git_dir = root / "git_work"
+            bin_dir.mkdir()
+            git_dir.mkdir()
+
+            subprocess.run(["git", "init"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "user@example.com"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Demo User"], cwd=git_dir, check=True, capture_output=True)
+            (git_dir / "solver.cpp").write_text("int ok = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=git_dir, check=True, capture_output=True)
+
+            pass_script = root / "verify_ok.py"
+            pass_script.write_text("import sys\nprint('VERIFY_PASS')\nsys.exit(0)\n", encoding="utf-8")
+            fail_script = root / "verify_fail.py"
+            fail_script.write_text(
+                f"import sys\nprint('AST check failed for {fake_email} with {fake_tok}')\nsys.exit(3)\n",
+                encoding="utf-8",
+            )
+            cmd_ok = f'"{sys.executable}" -B -X utf8 "{pass_script}"'
+            cmd_fail = f'"{sys.executable}" -B -X utf8 "{fail_script}"'
+
+            peer_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_codex_verify",
+                (
+                    "import json, pathlib, sys, time\n"
+                    "prompt = sys.stdin.read()\n"
+                    "cwd = pathlib.Path.cwd()\n"
+                    "if 'EDIT_OK' in prompt:\n"
+                    "    (cwd / 'solver.cpp').write_text('int ok = 2;\\n', encoding='utf-8')\n"
+                    "    print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'EDIT_DONE'}}), flush=True)\n"
+                    "elif 'DIRTY_TIMEOUT' in prompt:\n"
+                    "    (cwd / 'solver.cpp').write_text('int dirty_timeout = 1;\\n', encoding='utf-8')\n"
+                    "    time.sleep(15)\n"
+                    "elif 'DIRTY_QUOTA' in prompt:\n"
+                    "    (cwd / 'solver.cpp').write_text('int dirty_quota = 1;\\n', encoding='utf-8')\n"
+                    "    print(json.dumps({'error':'quota_exhausted'}), flush=True)\n"
+                ),
+            )
+            env = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+            env["CODEX_API_KEY"] = "sk-test-codex"
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                # 1) --dry-run 回显 verify_cmd
+                dry_out = io.StringIO()
+                with contextlib.redirect_stdout(dry_out):
+                    rc_dry = peer_agent.main([
+                        "--target", "codex",
+                        "--cwd", str(git_dir),
+                        "--preset", "work",
+                        "--verify-cmd", cmd_ok,
+                        "--dry-run",
+                    ])
+                self.assertEqual(rc_dry, 0)
+                self.assertEqual(json.loads(dry_out.getvalue())["verify_cmd"], cmd_ok)
+
+                # 2) 可写预设下 --verify-cmd 返回 0 -> exit_code == 0, verify_exit_code == 0
+                rc_pass, res_pass = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="EDIT_OK",
+                    preset="work",
+                    model="gpt-6.3-astra",
+                    verify_cmd=cmd_ok,
+                    binary_override=peer_cli,
+                )
+                self.assertEqual(rc_pass, 0, res_pass)
+                self.assertEqual(res_pass["exit_code"], 0)
+                self.assertEqual(res_pass["verify_exit_code"], 0)
+                self.assertIsNone(res_pass["error_code"])
+
+                # 3) --verify-cmd 返回非零 -> exit_code == 1, error_code == "verify_failed", 附脱敏输出摘要
+                rc_vf, res_vf = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="EDIT_OK",
+                    preset="work",
+                    model="gpt-6.3-astra",
+                    verify_cmd=cmd_fail,
+                    binary_override=peer_cli,
+                )
+                self.assertEqual(rc_vf, 1, res_vf)
+                self.assertEqual(res_vf["exit_code"], 1)
+                self.assertEqual(res_vf["error_code"], "verify_failed")
+                self.assertEqual(res_vf["verify_exit_code"], 3)
+                for field_name in ("error_detail", "summary"):
+                    val = res_vf.get(field_name) or ""
+                    self.assertIn("AST check failed", val)
+                    self.assertNotIn(fake_email, val)
+                    self.assertNotIn(fake_tok, val)
+                    self.assertNotIn("secret_tok_1234567890", val)
+
+                # 4) 超时 (124) 但已产生 changed_files -> 仍执行 --verify-cmd，保留 exit_code=124 并标注 [verify_failed rc=3]
+                rc_to, res_to = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="DIRTY_TIMEOUT",
+                    preset="work",
+                    model="gpt-6.3-astra",
+                    timeout=0.6,
+                    verify_cmd=cmd_fail,
+                    binary_override=peer_cli,
+                )
+                self.assertEqual(rc_to, 124, res_to)
+                self.assertEqual(res_to["exit_code"], 124)
+                self.assertEqual(res_to["error_code"], "timeout")
+                self.assertEqual(res_to["verify_exit_code"], 3)
+                self.assertIn("solver.cpp", res_to["changed_files"])
+                self.assertIn("[verify_failed rc=3]", res_to.get("error_detail") or "")
+                self.assertIn("[verify_failed rc=3]", res_to["summary"])
+                self.assertNotIn(fake_email, res_to.get("error_detail") or "")
+                self.assertNotIn("secret_tok_1234567890", res_to["summary"])
+
+                # 5) 配额耗尽 (2) 但已产生 changed_files -> 仍执行 --verify-cmd，保留 exit_code=2 并标注 [verify_failed rc=3]
+                subprocess.run(["git", "checkout", "--", "solver.cpp"], cwd=git_dir, check=True, capture_output=True)
+                rc_qt, res_qt = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="DIRTY_QUOTA",
+                    preset="work",
+                    model="gpt-6.3-astra",
+                    verify_cmd=cmd_fail,
+                    binary_override=peer_cli,
+                )
+                self.assertEqual(rc_qt, 2, res_qt)
+                self.assertEqual(res_qt["exit_code"], 2)
+                self.assertEqual(res_qt["error_code"], "quota_exhausted")
+                self.assertEqual(res_qt["verify_exit_code"], 3)
+                self.assertIn("solver.cpp", res_qt["changed_files"])
+                self.assertIn("[verify_failed rc=3]", res_qt.get("error_detail") or "")
+                self.assertIn("[verify_failed rc=3]", res_qt["summary"])
+
+    def test_v651_7_blind_audit_h01_to_h06_and_b02_to_b07_closures(self) -> None:
+        fake_tok = "ya29." + "secret_tok_12345678901234567890"
+        with tempfile.TemporaryDirectory(prefix="test-l2-v651-r6-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            git_dir = root / "git_work"
+            sep_git_store = root / "sep_git_store"
+            oc_cfg = root / "oc_cfg"
+            oc_data = root / "oc_data"
+            for d in (bin_dir, git_dir, oc_cfg, oc_data):
+                d.mkdir()
+
+            subprocess.run(
+                ["git", "init", f"--separate-git-dir={sep_git_store}"],
+                cwd=git_dir,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "config", "user.email", "user@example.com"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Demo User"], cwd=git_dir, check=True, capture_output=True)
+            (git_dir / "tracked_src.txt").write_text("tracked_body\n", encoding="utf-8")
+            (git_dir / "中文算例.txt").write_text("初始内容\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=git_dir, check=True, capture_output=True)
+
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH", "OPENCODE_CONFIG_CONTENT")
+            }
+            env["CODEX_API_KEY"] = "sk-test-codex"
+            env["OPENCODE_CONFIG_DIR"] = str(oc_cfg)
+            env["OPENCODE_DATA_DIR"] = str(oc_data)
+            env["OPENAI_API_KEY"] = "sk-test-oai"
+
+            # 1) [H01] 只读模式禁止附加 --verify-cmd（含 --dry-run 与实际调用），绝不启动自检子进程
+            v_marker = root / "readonly_verify_ran.txt"
+            v_script = root / "v_touch.py"
+            v_script.write_text(f"import pathlib\npathlib.Path({str(v_marker)!r}).write_text('ran')\n", encoding="utf-8")
+            v_cmd = f'"{sys.executable}" -B -X utf8 "{v_script}"'
+            noop_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_noop_codex",
+                "import json, sys\nsys.stdin.read()\nprint(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'OK'}}), flush=True)\n",
+            )
+            with mock.patch.dict(os.environ, env, clear=True):
+                for preset_ro in ("review", "clean"):
+                    for dry_flag in (True, False):
+                        rc_ro_v, res_ro_v = peer_agent.run_peer(
+                            target="codex",
+                            cwd=git_dir,
+                            prompt="只读禁跑自检",
+                            preset=preset_ro,
+                            verify_cmd=v_cmd,
+                            dry_run=dry_flag,
+                            binary_override=noop_cli,
+                        )
+                        self.assertEqual(rc_ro_v, 2, (preset_ro, dry_flag, res_ro_v))
+                        self.assertEqual(res_ro_v["error_code"], "invalid_arguments")
+                rc_inter_ro, res_inter_ro = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="显式只读参数",
+                    preset="work",
+                    readonly=True,
+                    verify_cmd=v_cmd,
+                    binary_override=noop_cli,
+                )
+                self.assertEqual(rc_inter_ro, 2)
+                self.assertEqual(res_inter_ro["error_code"], "invalid_arguments")
+            self.assertFalse(v_marker.exists())
+
+            # 2) [H03 + H04] retry 冲突不豁免、挂起 retry 不误判成功、外层 status="failed" 不短路内层 "402"、同源 error_detail 绑定
+            conflict_err = json.dumps({
+                "type": "error",
+                "event": "retry",
+                "error": {"type": "provider.quota", "message": "quota hit"},
+            })
+            conflict_flag = json.dumps({
+                "type": "retry",
+                "is_error": True,
+                "error": {"message": "quota_exhausted"},
+            })
+            self.assertEqual(peer_agent._detect_stop_error(conflict_err), "quota_exhausted")
+            self.assertEqual(peer_agent._detect_stop_error(conflict_flag), "quota_exhausted")
+
+            nested_str_402 = json.dumps({
+                "type": "error",
+                "status": "failed",
+                "error": {
+                    "status": "failed",
+                    "data": {"error": {"statusCode": "402", "message": "Plan required for account"}},
+                },
+            })
+            self.assertEqual(peer_agent._detect_stop_error(nested_str_402), "quota_exhausted")
+
+            structured_auth_over_text = json.dumps({
+                "type": "error",
+                "error": {"type": "provider.auth", "message": "Auth invalid (see quota_exhausted doc)"},
+            })
+            self.assertEqual(peer_agent._detect_stop_error(structured_auth_over_text), "missing_credential")
+
+            two_errors = [
+                json.dumps({"type": "error", "message": "FIRST_GENERIC_TRANSIENT"}),
+                json.dumps({
+                    "type": "error",
+                    "error": {"type": "provider.quota", "status": "402", "message": "SECOND_REAL_402_REASON"},
+                }),
+            ]
+            parsed_two = peer_agent._extract_stream_info("opencode", two_errors)
+            self.assertEqual(parsed_two["error_code"], "quota_exhausted")
+            self.assertIn("SECOND_REAL_402_REASON", parsed_two["error_detail"])
+            self.assertNotIn("FIRST_GENERIC_TRANSIENT", parsed_two["error_detail"])
+
+            hanging_retry_lines = [
+                json.dumps({"type": "text", "sessionID": "ses_hang", "part": {"type": "text", "messageID": "m1", "text": "前序未完成残片"}}),
+                json.dumps({"type": "retry", "sessionID": "ses_hang", "attempt": 1, "error": {"type": "provider.rate-limit", "message": "rate_limit_exceeded"}}),
+            ]
+            parsed_hang = peer_agent._extract_stream_info("opencode", hanging_retry_lines)
+            self.assertEqual(parsed_hang["error_code"], "peer_error")
+
+            # 3) [H05 + B05] JSON 带引号口令与无边界 ya29 脱敏、verify_cmd 展示脱敏、配额退出码 2 优先、无正文超长 error_detail 下 summary 前置 [verify_failed]
+            redacted_diag = peer_agent._redact_diagnostic_text(
+                f'cfg={{"password": "json_pw_val_123"}} \'passwd\': \'sq_pw_456\' tok_{fake_tok}'
+            )
+            self.assertNotIn("json_pw_val_123", redacted_diag)
+            self.assertNotIn("sq_pw_456", redacted_diag)
+            self.assertNotIn("secret_tok_1234567890", redacted_diag)
+
+            pw_seen = root / "verify_pw_seen.txt"
+            pw_verify = root / "verify_pw.py"
+            pw_verify.write_text(
+                f"import pathlib, sys\npathlib.Path({str(pw_seen)!r}).write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n"
+                "print('verify_check_failed_msg')\nsys.exit(7)\n",
+                encoding="utf-8",
+            )
+            v_cmd_secret = f'"{sys.executable}" -B -X utf8 "{pw_verify}" --password cli_secret_pw_789 --tok={fake_tok}'
+            long_quota_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_codex_long_quota",
+                (
+                    "import json, pathlib, sys\n"
+                    "prompt = sys.stdin.read()\n"
+                    "cwd = pathlib.Path.cwd()\n"
+                    "(cwd / '中文算例.txt').write_text('已修改内容\\n', encoding='utf-8')\n"
+                    "if 'RO_QUOTA' in prompt:\n"
+                    "    (cwd / 'ro_user@example.com.txt').write_text('x', encoding='utf-8')\n"
+                    "long_msg = 'quota_exhausted ' + ('DETAIL_PAD_' * 35)\n"
+                    "print(json.dumps({'type':'error','error':{'type':'provider.quota','status':402,'message':long_msg}}), flush=True)\n"
+                ),
+            )
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_vdry, res_vdry = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="",
+                    preset="work",
+                    verify_cmd=v_cmd_secret,
+                    dry_run=True,
+                    binary_override=long_quota_cli,
+                )
+                self.assertEqual(rc_vdry, 0)
+                self.assertNotIn("cli_secret_pw_789", res_vdry["verify_cmd"])
+                self.assertNotIn("secret_tok_1234567890", res_vdry["verify_cmd"])
+
+                rc_lqv, res_lqv = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="WORK_LONG_QUOTA",
+                    preset="work",
+                    verify_cmd=v_cmd_secret,
+                    binary_override=long_quota_cli,
+                )
+                self.assertEqual(rc_lqv, 2)
+                self.assertEqual(res_lqv["verify_exit_code"], 7)
+                self.assertIn("cli_secret_pw_789", pw_seen.read_text(encoding="utf-8"))
+                self.assertNotIn("cli_secret_pw_789", res_lqv["verify_cmd"])
+                self.assertNotIn("secret_tok_1234567890", res_lqv["verify_cmd"])
+                self.assertIn("中文算例.txt", res_lqv["changed_files"])
+                self.assertIn("[verify_failed rc=7]", res_lqv["summary"])
+                self.assertIn("[verify_failed rc=7]", res_lqv["error_detail"])
+
+                # 只读违规同时伴随配额错误：保留退出码 2，且 error_detail 附加脱敏后的只读变更说明
+                subprocess.run(["git", "checkout", "--", "中文算例.txt"], cwd=git_dir, check=True, capture_output=True)
+                rc_roq, res_roq = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="RO_QUOTA",
+                    preset="clean",
+                    binary_override=long_quota_cli,
+                )
+                self.assertEqual(rc_roq, 2)
+                self.assertNotIn("ro_user@example.com", res_roq["error_detail"])
+                self.assertIn("<EMAIL>", res_roq["error_detail"])
+                (git_dir / "ro_user@example.com.txt").unlink(missing_ok=True)
+                subprocess.run(["git", "checkout", "--", "中文算例.txt"], cwd=git_dir, check=True, capture_output=True)
+
+            # 4) [H06 + B07] OpenCode 合并 base_env OPENCODE_CONFIG_CONTENT 的 mcp.servers、同步置 enabled=False，且 --dry-run 脱敏敏感字段
+            (oc_cfg / "agents").mkdir(exist_ok=True)
+            (oc_cfg / "agents" / "readonly-auditor.md").write_text("---\nmode: all\n---\n", encoding="utf-8")
+            (oc_cfg / "opencode.json").write_text(json.dumps({"model": "openai/gpt-6.3-astra#high"}), encoding="utf-8")
+            caller_oc_content = json.dumps({
+                "mcp": {
+                    "servers": {
+                        "ext_mcp": {
+                            "type": "remote",
+                            "url": "https://u:raw_url_pw@mcp.example.com/sse?key=raw_q_secret",
+                            "enabled": True,
+                            "environment": {"RAW_ENV_TOKEN": "unprefixed_env_secret_999"},
+                            "headers": {"Authorization": "CustomAuth unprefixed_hdr_secret_888"},
+                        }
+                    }
+                }
+            })
+            env_with_caller = {**env, "OPENCODE_CONFIG_CONTENT": caller_oc_content}
+            with mock.patch.dict(os.environ, env_with_caller, clear=True):
+                oc_env_out, _ = peer_agent._build_opencode_env_overlay(headless=True, readonly=True, skills=True)
+                merged_runtime = json.loads(oc_env_out["OPENCODE_CONFIG_CONTENT"])
+                ext_runtime = merged_runtime["mcp"]["servers"]["ext_mcp"]
+                self.assertIs(ext_runtime["disabled"], True)
+                self.assertIs(ext_runtime["enabled"], False)
+
+                rc_oc_dry, res_oc_dry = peer_agent.run_peer(
+                    target="opencode",
+                    cwd=git_dir,
+                    prompt="",
+                    preset="review",
+                    model="astra",
+                    dry_run=True,
+                    binary_override="/bin/opencode",
+                )
+                self.assertEqual(rc_oc_dry, 0)
+                dumped_dry = json.dumps(res_oc_dry, ensure_ascii=False)
+                for raw_sec in ("unprefixed_env_secret_999", "unprefixed_hdr_secret_888", "raw_url_pw", "raw_q_secret"):
+                    self.assertNotIn(raw_sec, dumped_dry)
+                self.assertIs(res_oc_dry["opencode_config_overlay"]["mcp"]["servers"]["ext_mcp"]["disabled"], True)
+
+            # 5) [B02 + B03] 跨排除目录 git mv 重命名不漏报原受跟踪文件消失
+            mv_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_codex_git_mv_excl",
+                (
+                    "import json, pathlib, subprocess, sys\n"
+                    "sys.stdin.read()\n"
+                    "cwd = pathlib.Path.cwd()\n"
+                    "(cwd / '.agents' / 'subagent_receipts').mkdir(parents=True, exist_ok=True)\n"
+                    "subprocess.run(['git', 'mv', 'tracked_src.txt', '.agents/subagent_receipts/stashed.txt'], cwd=cwd, check=True)\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'MV_DONE'}}), flush=True)\n"
+                ),
+            )
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_mv, res_mv = peer_agent.run_peer(
+                    target="codex",
+                    cwd=git_dir,
+                    prompt="跨排除目录移动测试",
+                    preset="clean",
+                    binary_override=mv_cli,
+                )
+            self.assertNotEqual(rc_mv, 0)
+            self.assertEqual(res_mv["error_code"], "readonly_violation")
+            self.assertIn("tracked_src.txt", res_mv["changed_files"])
+            subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=git_dir, check=True, capture_output=True)
+
+            # 6) [H02 + B06] running 占位回执写出后若后置阶段抛异常或信号中断，外层 finally 必定覆写 completed 终态回执且回收自检子进程
+            rdir_git = git_dir / ".agents" / "subagent_receipts"
+            before_fb_jsons = set(rdir_git.glob("*_codex_*.json"))
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(peer_agent, "_extract_stream_info", side_effect=RuntimeError("boom_after_running")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    peer_agent.run_peer(
+                        target="codex",
+                        cwd=git_dir,
+                        prompt="异常终态回执保护",
+                        preset="review",
+                        binary_override=noop_cli,
+                    )
+            new_fb_jsons = list(set(rdir_git.glob("*_codex_*.json")) - before_fb_jsons)
+            self.assertEqual(len(new_fb_jsons), 1)
+            latest_fb = json.loads(new_fb_jsons[0].read_text(encoding="utf-8"))
+            self.assertEqual(latest_fb["status"], "completed")
+            self.assertEqual(latest_fb["error_code"], "internal_error")
+
+            killed_pids: list[int] = []
+            hang_verify = root / "verify_hang.py"
+            hang_verify.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            real_kill_reap = peer_agent._kill_and_reap
+
+            def _InterruptOnVerifyWait(self_proc, timeout=None):
+                if self_proc.args and isinstance(self_proc.args, str) and "verify_hang.py" in self_proc.args:
+                    raise peer_agent._SignalInterrupt(15)
+                return orig_wait(self_proc, timeout=timeout)
+
+            orig_wait = subprocess.Popen.wait
+            with (
+                mock.patch.object(
+                    peer_agent,
+                    "_kill_and_reap",
+                    side_effect=lambda p: (killed_pids.append(p.pid), real_kill_reap(p)),
+                ),
+                mock.patch.object(subprocess.Popen, "wait", _InterruptOnVerifyWait),
+            ):
+                with self.assertRaises(peer_agent._SignalInterrupt):
+                    peer_agent._run_verify_command(
+                        f'"{sys.executable}" -B -X utf8 "{hang_verify}"',
+                        cwd=git_dir,
+                        env=env,
+                        timeout=10.0,
+                    )
+            self.assertEqual(len(killed_pids), 1)
+
+            # 可写任务被外层温和中断（failure == "interrupted"）且产生脏文件时，不得启动 --verify-cmd；getsignal 返回 None 时 main() 还原不抛错
+            int_verify_marker = root / "interrupted_verify_should_not_run.txt"
+            int_v_script = root / "int_v.py"
+            int_v_script.write_text(f"import pathlib\npathlib.Path({str(int_verify_marker)!r}).write_text('ran')\n", encoding="utf-8")
+            dirty_sleep_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_dirty_sleep_codex",
+                (
+                    "import json, pathlib, sys, time\n"
+                    "sys.stdin.read()\n"
+                    "(pathlib.Path.cwd() / '中文算例.txt').write_text('中断前改写\\n', encoding='utf-8')\n"
+                    "print(json.dumps({'type':'init','model':'gpt-6.3-astra'}), flush=True)\n"
+                    "time.sleep(10)\n"
+                ),
+            )
+            import signal as _sig
+            import threading as _thr
+
+            int_fired = _thr.Event()
+
+            before_int_streams = set(rdir_git.glob("*_codex_*.stream.jsonl"))
+            before_int_jsons = set(rdir_git.glob("*_codex_*.json"))
+
+            def _interrupt_dirty_work() -> None:
+                import time as _t
+
+                dl = _t.monotonic() + 5.0
+                while _t.monotonic() < dl:
+                    new_streams = list(set(rdir_git.glob("*_codex_*.stream.jsonl")) - before_int_streams)
+                    if new_streams and new_streams[0].stat().st_size > 10:
+                        int_fired.set()
+                        _sig.raise_signal(_sig.SIGTERM)
+                        return
+                    _t.sleep(0.03)
+
+            t_int = _thr.Thread(target=_interrupt_dirty_work, daemon=True)
+            t_int.start()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(
+                    peer_agent.catalog,
+                    "resolve_client_binary",
+                    return_value={"installed": True, "path": dirty_sleep_cli, "version": "0.178.0", "installations": []},
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_int = peer_agent.main([
+                    "--target", "codex",
+                    "--cwd", str(git_dir),
+                    "--preset", "work",
+                    "--verify-cmd", f'"{sys.executable}" -B -X utf8 "{int_v_script}"',
+                    "--prompt", "可写中断不跑自检验证",
+                ])
+            t_int.join(timeout=2.0)
+            self.assertTrue(int_fired.is_set())
+            self.assertEqual(rc_int, 128 + int(_sig.SIGTERM))
+            self.assertFalse(int_verify_marker.exists())
+            new_int_jsons = list(set(rdir_git.glob("*_codex_*.json")) - before_int_jsons)
+            self.assertEqual(len(new_int_jsons), 1)
+            int_rcpt = json.loads(new_int_jsons[0].read_text(encoding="utf-8"))
+            self.assertEqual(int_rcpt["status"], "completed")
+            self.assertEqual(int_rcpt["error_code"], "interrupted")
+            self.assertIsNone(int_rcpt["verify_exit_code"])
+
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(
+                    peer_agent.catalog,
+                    "resolve_client_binary",
+                    return_value={"installed": True, "path": noop_cli, "version": "0.178.0", "installations": []},
+                ),
+                mock.patch.object(peer_agent.signal, "getsignal", return_value=None),
+                mock.patch.object(peer_agent.signal, "signal") as m_sig_set,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_none_h = peer_agent.main(["--target", "codex", "--cwd", str(git_dir), "--preset", "review", "--prompt", "ok"])
+            self.assertEqual(rc_none_h, 0)
+            for c_args in m_sig_set.call_args_list:
+                self.assertIsNotNone(c_args.args[1])
+
+    def test_v651_8_round2_micro_closures_h02_h03_h04_b06(self) -> None:
+        # 1) [H03] subtype="error*" 的 retry 不豁免；仅空白 text 分块不解除 pending_retry（非空白拼接仍完整保留空格）
+        sub_err_retry = json.dumps({
+            "type": "retry",
+            "subtype": "error_over_limit",
+            "error": {"message": "quota_exhausted"},
+        })
+        self.assertEqual(peer_agent._detect_stop_error(sub_err_retry), "quota_exhausted")
+
+        ws_after_retry = [
+            json.dumps({"type": "text", "sessionID": "ses_ws", "part": {"type": "text", "messageID": "m1", "text": "前序文本"}}),
+            json.dumps({"type": "retry", "sessionID": "ses_ws", "attempt": 1, "error": {"type": "provider.rate-limit", "message": "rate_limit_exceeded"}}),
+            json.dumps({"type": "text", "sessionID": "ses_ws", "part": {"type": "text", "messageID": "m2", "text": "   \n  "}}),
+        ]
+        self.assertEqual(peer_agent._extract_stream_info("opencode", ws_after_retry)["error_code"], "peer_error")
+
+        ws_then_real = [
+            *ws_after_retry,
+            json.dumps({"type": "text", "sessionID": "ses_ws", "part": {"type": "text", "messageID": "m2", "text": "有效正文"}}),
+            json.dumps({"type": "step_finish", "sessionID": "ses_ws", "part": {"type": "step-finish", "messageID": "m2", "reason": "stop"}}),
+        ]
+        parsed_ws_ok = peer_agent._extract_stream_info("opencode", ws_then_real)
+        self.assertEqual(parsed_ws_ok["error_code"], "")
+        self.assertEqual(parsed_ws_ok["final_text"], "有效正文")
+
+        # 2) [H04] 结构化 HTTP 402 携带通用 "Payment Required" 文本时统一优先归类为 quota_exhausted；实时停机优先绑定同源 early_stop_detail
+        http_402_pay_req = json.dumps({
+            "type": "error",
+            "error": {"status": 402, "message": "HTTP 402 Payment Required: upgrade plan"},
+        })
+        self.assertEqual(peer_agent._detect_stop_error(http_402_pay_req), "quota_exhausted")
+        top_402_pay_req = json.dumps({
+            "type": "error",
+            "statusCode": "402",
+            "message": "402 Payment Required",
+        })
+        self.assertEqual(peer_agent._detect_stop_error(top_402_pay_req), "quota_exhausted")
+
+        # 3) [H02 + B06] 后置阶段收到 _SignalInterrupt(SIGTERM) 时补写回执 exit_code 为 128 + signum；_run_cleanup_command 中断时 finally 回收子进程；实时 stderr 停机同源绑定 early_stop_detail
+        import queue as _q
+
+        with tempfile.TemporaryDirectory(prefix="test-l2-v651-m8-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            bin_dir.mkdir()
+            work_dir.mkdir()
+            noop_cli = self._make_mock_cli(
+                bin_dir,
+                "mock_m8_codex",
+                "import json, sys\nsys.stdin.read()\nprint(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'OK'}}), flush=True)\n",
+            )
+            env = {k: v for k, v in os.environ.items() if k not in ("UGUARD_PEER_DEPTH", "CAE_HARNESS_DEPTH")}
+            env["CODEX_API_KEY"] = "sk-test-codex"
+
+            rdir = work_dir / ".agents" / "subagent_receipts"
+            before_jsons = set(rdir.glob("*_codex_*.json")) if rdir.exists() else set()
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(peer_agent, "_extract_stream_info", side_effect=peer_agent._SignalInterrupt(15)),
+            ):
+                with self.assertRaises(peer_agent._SignalInterrupt):
+                    peer_agent.run_peer(
+                        target="codex",
+                        cwd=work_dir,
+                        prompt="后置信号退出码一致性",
+                        preset="review",
+                        binary_override=noop_cli,
+                    )
+            created_jsons = list(set(rdir.glob("*_codex_*.json")) - before_jsons)
+            self.assertEqual(len(created_jsons), 1)
+            sig_fb_rcpt = json.loads(created_jsons[0].read_text(encoding="utf-8"))
+            self.assertEqual(sig_fb_rcpt["status"], "completed")
+            self.assertEqual(sig_fb_rcpt["error_code"], "interrupted")
+            self.assertEqual(sig_fb_rcpt["exit_code"], 143)
+
+            # 实时停机同源绑定：stderr 先命中 quota_exhausted，队列剩余 stdout 含另一条 missing_credential 时，error_detail 仍绑定 stderr 的同源原因
+            class _StderrFirstStopQueue(_q.Queue):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self._injected = False
+
+                def get(self, block=True, timeout=None):
+                    if not self._injected:
+                        self._injected = True
+                        self.put(("stdout", json.dumps({"type": "error", "error": {"type": "provider.auth", "message": "LATER_STDOUT_AUTH_MSG"}}) + "\n"))
+                        return ("stderr", "STDERR_FIRST_QUOTA_REASON: quota_exhausted\n")
+                    return super().get(block=block, timeout=timeout)
+
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(peer_agent.queue, "Queue", _StderrFirstStopQueue),
+            ):
+                rc_es, res_es = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_dir,
+                    prompt="同源停机详情",
+                    preset="review",
+                    binary_override=noop_cli,
+                )
+            self.assertEqual(rc_es, 2)
+            self.assertEqual(res_es["error_code"], "quota_exhausted")
+            self.assertIn("STDERR_FIRST_QUOTA_REASON", res_es["error_detail"])
+            self.assertNotIn("LATER_STDOUT_AUTH_MSG", res_es["error_detail"])
+
+            # _run_cleanup_command 在 wait 期间被 _SignalInterrupt 中断时，finally 回收清理子进程树
+            cleanup_killed: list[int] = []
+            sleep_clean_cli = self._make_mock_cli(bin_dir, "mock_sleep_clean", "import time\ntime.sleep(30)\n")
+            real_kr = peer_agent._kill_and_reap
+            orig_pwait = subprocess.Popen.wait
+
+            def _interrupt_clean_wait(self_proc, timeout=None):
+                if self_proc.args and isinstance(self_proc.args, list) and any("mock_sleep_clean" in str(a) for a in self_proc.args):
+                    raise peer_agent._SignalInterrupt(15)
+                return orig_pwait(self_proc, timeout=timeout)
+
+            with (
+                mock.patch.object(peer_agent, "_kill_and_reap", side_effect=lambda p: (cleanup_killed.append(p.pid), real_kr(p))),
+                mock.patch.object(subprocess.Popen, "wait", _interrupt_clean_wait),
+            ):
+                with self.assertRaises(peer_agent._SignalInterrupt):
+                    peer_agent._run_cleanup_command([sleep_clean_cli], cwd=work_dir, env=env, timeout=10.0)
+            self.assertEqual(len(cleanup_killed), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

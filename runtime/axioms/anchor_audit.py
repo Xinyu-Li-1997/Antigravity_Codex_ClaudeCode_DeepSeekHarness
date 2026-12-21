@@ -29,6 +29,7 @@ _normalize_scan_text = lexicon_core._normalize_scan_text
 load_grammar_core = lexicon_core.load_grammar_core
 
 # 课题层活档案 (.cae/project_anchors.md) 规范常量
+ANCHOR_RECOVERY_MAX_CHARS = 2048
 REQUIRED_ANCHOR_HEADINGS: tuple[str, ...] = (
     "一、上位问题与核心建模假设",
     "二、现役数据批次与单源指针",
@@ -1290,6 +1291,13 @@ def audit_project_anchors(
             if bword in clean_ln:
                 violations.append({"code": "ANCHOR_BANNED_TERM", "line": lineno, "term": bword})
 
+    norm_stripped_len = len(norm_text.strip())
+    if norm_stripped_len > ANCHOR_RECOVERY_MAX_CHARS:
+        warnings.append({
+            "code": "ANCHOR_RECOVERY_TRUNCATION_WARNING",
+            "chars": norm_stripped_len,
+            "max_chars": ANCHOR_RECOVERY_MAX_CHARS,
+        })
     if len(raw_bytes) > 8192:
         warnings.append({"code": "ANCHOR_LARGE_FILE_WARNING", "bytes": len(raw_bytes)})
 

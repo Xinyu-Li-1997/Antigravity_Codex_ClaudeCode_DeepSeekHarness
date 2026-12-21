@@ -707,6 +707,46 @@ def _boundary_digest(fp: Any, end: int) -> str:
     return hashlib.sha256(first + fp.read(end - fp.tell())).hexdigest()
 
 
+def _nonneg_int(val: Any) -> int:
+    return val if type(val) is int and val >= 0 else 0
+
+
+def _extract_row_context_tokens(row: dict[str, Any]) -> int | None:
+    """提取单步上下文窗口占用 token 数（Antigravity、Claude 与 Codex 单步口径，忽略累计计费字段）。"""
+    kind = str(row.get("type") or "").strip().casefold()
+    pay = row.get("payload") if isinstance(row.get("payload"), dict) else None
+    if kind == "token_count" or (
+        kind == "event_msg" and pay and str(pay.get("type") or "").strip().casefold() == "token_count"
+    ):
+        node = pay if (kind == "event_msg" and pay) else row
+        info = node.get("info")
+        if isinstance(info, dict):
+            last_u = info.get("last_token_usage")
+            if isinstance(last_u, dict) and type(last_u.get("input_tokens")) is int and last_u["input_tokens"] >= 0:
+                return last_u["input_tokens"]
+        return None
+    msg = row.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+        u = msg["usage"]
+        cc_keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+        if any(type(u.get(k)) is int and u[k] >= 0 for k in cc_keys):
+            return sum(_nonneg_int(u.get(k)) for k in cc_keys)
+    pr = row.get("plannerResponse") if isinstance(row.get("plannerResponse"), dict) else None
+    agy_sources = (row, pr) if pr is not None else (row,)
+    agy_keys = ("input_tokens", "cache_read_tokens", "inputTokens", "cacheReadTokens")
+    if any(type(src.get(k)) is int and src[k] >= 0 for src in agy_sources for k in agy_keys):
+        inp = max(
+            (_nonneg_int(src.get(k)) for src in agy_sources for k in ("input_tokens", "inputTokens")),
+            default=0,
+        )
+        cache_r = max(
+            (_nonneg_int(src.get(k)) for src in agy_sources for k in ("cache_read_tokens", "cacheReadTokens")),
+            default=0,
+        )
+        return inp + cache_r
+    return None
+
+
 def inspect_turn_activity(
     path: Path,
     session_id: str = "",
@@ -714,11 +754,14 @@ def inspect_turn_activity(
     *,
     _path_verified: bool = False,
 ) -> dict[str, Any]:
-    """单遍增量统计本会话用户轮次、工具步数、清单状态、规划只读态、CHECKPOINT 与 [plan review] 步号。"""
+    """单遍增量统计本会话用户轮次、工具步数、单步上下文 token、清单状态、规划只读态、CHECKPOINT 与 [plan review] 步号。"""
     empty: dict[str, Any] = {
         "user_turn_count": 0,
         "substantive_user_turns": 0,
         "turn_tool_steps": 0,
+        "total_tool_steps": 0,
+        "checkpoint_count": 0,
+        "latest_context_tokens": 0,
         "latest_plan_review_step": -1,
         "latest_checkpoint_step": -1,
         "checklist_seen_in_turn": False,
@@ -748,6 +791,9 @@ def inspect_turn_activity(
     user_turn_count = 0
     substantive_user_turns = 0
     turn_tool_steps = 0
+    total_tool_steps = 0
+    checkpoint_count = 0
+    latest_context_tokens = 0
     latest_plan_review_step = -1
     latest_checkpoint_step = -1
     checklist_seen_in_turn = False
@@ -765,6 +811,9 @@ def inspect_turn_activity(
 
     if isinstance(prev_cursor, dict):
         prev_off = prev_cursor.get("scan_offset")
+        has_v651_keys = all(
+            k in prev_cursor for k in ("total_tool_steps", "checkpoint_count", "latest_context_tokens")
+        )
         valid = (type(prev_off) is int and 0 < prev_off <= file_size
                  and prev_cursor.get("file_id") == file_id)
         if valid and prev_off == file_size:
@@ -777,11 +826,16 @@ def inspect_turn_activity(
             except OSError:
                 return empty
         reset = bool(prev_off and not valid)
+        if valid and not has_v651_keys:
+            valid = False
         if valid:
             start_offset = prev_off
             user_turn_count = int(prev_cursor.get("user_turn_count", 0))
             substantive_user_turns = int(prev_cursor.get("substantive_user_turns", 0))
             turn_tool_steps = int(prev_cursor.get("turn_tool_steps", 0))
+            total_tool_steps = int(prev_cursor.get("total_tool_steps", 0))
+            checkpoint_count = int(prev_cursor.get("checkpoint_count", 0))
+            latest_context_tokens = int(prev_cursor.get("latest_context_tokens", 0))
             latest_plan_review_step = int(prev_cursor.get("latest_plan_review_step", -1))
             latest_checkpoint_step = int(prev_cursor.get("latest_checkpoint_step", -1))
             checklist_seen_in_turn = bool(prev_cursor.get("checklist_seen_in_turn", False))
@@ -796,6 +850,9 @@ def inspect_turn_activity(
                     "user_turn_count": user_turn_count,
                     "substantive_user_turns": substantive_user_turns,
                     "turn_tool_steps": turn_tool_steps,
+                    "total_tool_steps": total_tool_steps,
+                    "checkpoint_count": checkpoint_count,
+                    "latest_context_tokens": latest_context_tokens,
                     "latest_plan_review_step": latest_plan_review_step,
                     "latest_checkpoint_step": latest_checkpoint_step,
                     "checklist_seen_in_turn": checklist_seen_in_turn,
@@ -839,9 +896,14 @@ def inspect_turn_activity(
                         cp_step = int(row.get("step_index", -1))
                     except (TypeError, ValueError):
                         cp_step = -1
+                    if cp_step < 0 or cp_step > latest_checkpoint_step:
+                        checkpoint_count += 1
                     if cp_step > latest_checkpoint_step:
                         latest_checkpoint_step = cp_step
                     continue
+                ctx_tok = _extract_row_context_tokens(row)
+                if ctx_tok is not None and ctx_tok > 0:
+                    latest_context_tokens = ctx_tok
                 utext = _record_user_text(row)
                 if utext:
                     digest = hashlib.sha256(utext.encode("utf-8", errors="replace")).hexdigest()
@@ -886,6 +948,7 @@ def inspect_turn_activity(
                 dispatches_tool = _row_dispatches_tool(row)
                 if dispatches_tool:
                     turn_tool_steps += 1
+                    total_tool_steps += 1
                 if dispatches_tool or _row_is_assistant_step(row):
                     last_user_digest = ""
                 tool_calls = _row_tool_calls(row)
@@ -925,6 +988,9 @@ def inspect_turn_activity(
         "user_turn_count": user_turn_count,
         "substantive_user_turns": substantive_user_turns,
         "turn_tool_steps": turn_tool_steps,
+        "total_tool_steps": total_tool_steps,
+        "checkpoint_count": checkpoint_count,
+        "latest_context_tokens": latest_context_tokens,
         "latest_plan_review_step": latest_plan_review_step,
         "latest_checkpoint_step": latest_checkpoint_step,
         "checklist_seen_in_turn": checklist_seen_in_turn,

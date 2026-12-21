@@ -52,6 +52,14 @@
     ".timestamps/V6.3.0/response.tsr": {
       "kind": "historical-evidence",
       "sha256": "a93805d0890701f600c6ddc5c92b43b802b38411afa9a68361def3631ccb81f5"
+    },
+    ".timestamps/V6.5.0/request.tsq": {
+      "kind": "historical-evidence",
+      "sha256": "7625cbd16dfe17beacfffeb95243a538edb362a7a00d3e48b00f37ff98e093f2"
+    },
+    ".timestamps/V6.5.0/response.tsr": {
+      "kind": "historical-evidence",
+      "sha256": "09360ab39d31a091a5a423285043d64d7d46332dcec453bcba2a2c4aaf03df80"
     }
   },
   "project_files": [

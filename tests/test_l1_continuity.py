@@ -2295,6 +2295,625 @@ class TestL1Continuity(unittest.TestCase):
                 else:
                     self.assertEqual(json.loads(out_cli.getvalue()), expected_obj, f"argv={bad_argv}")
 
+    def test_v651_default_handoff_policy_and_custom_override(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-v651-pol-") as tmp:
+            state_dir = Path(tmp) / "state"
+            # 1. 默认无 policy.json 时返回 ("advisory", 2)，第 2 次压缩返回交接建议
+            self.assertEqual(handoff.load_handoff_policy(state_dir), ("advisory", 2))
+            c1, n1 = handoff.record_compaction(state_dir, "def-sess")
+            self.assertEqual((c1, n1), (1, ""))
+            c2, n2 = handoff.record_compaction(state_dir, "def-sess")
+            self.assertEqual(c2, 2)
+            self.assertIn("已压缩 2 次", n2)
+
+            # 2. 显式自定义 policy.json (mode / compact_limit) 100% 兼容
+            policy_file = state_dir / "handoff" / "policy.json"
+            policy_file.parent.mkdir(parents=True, exist_ok=True)
+            policy_file.write_text(json.dumps({"mode": "advisory", "compact_limit": 4}), encoding="utf-8")
+            self.assertEqual(handoff.load_handoff_policy(state_dir), ("advisory", 4))
+            self.assertEqual(handoff.record_compaction(state_dir, "cust-sess"), (1, ""))
+            self.assertEqual(handoff.record_compaction(state_dir, "cust-sess"), (2, ""))
+            self.assertEqual(handoff.record_compaction(state_dir, "cust-sess"), (3, ""))
+            c4, n4 = handoff.record_compaction(state_dir, "cust-sess")
+            self.assertEqual(c4, 4)
+            self.assertIn("已压缩 4 次", n4)
+
+            policy_file.write_text(json.dumps({"mode": "advisory", "compact_limit": 0}), encoding="utf-8")
+            self.assertEqual(handoff.load_handoff_policy(state_dir), ("advisory", 0))
+            self.assertEqual(handoff.record_compaction(state_dir, "zero-sess"), (1, ""))
+            self.assertEqual(handoff.record_compaction(state_dir, "zero-sess"), (2, ""))
+
+            policy_file.write_text(json.dumps({"mode": "off", "compact_limit": 1}), encoding="utf-8")
+            self.assertEqual(handoff.load_handoff_policy(state_dir), ("off", 1))
+            self.assertEqual(handoff.record_compaction(state_dir, "off-sess"), (0, ""))
+
+            # 3. 存在显式 policy.json 但省略 compact_limit 时保持旧语义 ("advisory", 0)
+            policy_file.write_text(json.dumps({"mode": "advisory"}), encoding="utf-8")
+            self.assertEqual(handoff.load_handoff_policy(state_dir), ("advisory", 0))
+            self.assertEqual(handoff.record_compaction(state_dir, "omit-sess"), (1, ""))
+            self.assertEqual(handoff.record_compaction(state_dir, "omit-sess"), (2, ""))
+
+    def test_v651_activity_tokens_total_steps_and_nonblocking_saturation_advisories(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-v651-sat-") as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "state"
+            cwd = root / "proj"
+            (cwd / ".cae").mkdir(parents=True)
+            (cwd / ".cae" / "project_anchors.md").write_text("基准：二阶守恒离散与严格单向依赖", encoding="utf-8")
+            env_iso = {"UGUARD_HISTORY_STATE_DIR": str(root / "no-hist")}
+
+            # 1. 三端单步上下文 token 口径、跨轮累计 total_tool_steps、checkpoint_count、游标持久化与 cursor_reset
+            agy_tp = root / "agy_tokens.jsonl"
+            agy_tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "第1轮：检查边界通量"}),
+                    json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "input_tokens": 55_000,
+                        "cache_read_tokens": 120_000,
+                        "output_tokens": 900,
+                        "tool_calls": [{"name": "read_file"}],
+                    }),
+                    json.dumps({"type": "CHECKPOINT", "step_index": 10}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            a1 = transcript.inspect_turn_activity(agy_tp, "agy-t1")
+            self.assertEqual(a1["total_tool_steps"], 1)
+            self.assertEqual(a1["turn_tool_steps"], 1)
+            self.assertEqual(a1["checkpoint_count"], 1)
+            self.assertEqual(a1["latest_context_tokens"], 175_000)
+
+            snap1 = recovery._cursor_snapshot(a1)
+            self.assertEqual(snap1["total_tool_steps"], 1)
+            self.assertEqual(snap1["checkpoint_count"], 1)
+            self.assertEqual(snap1["latest_context_tokens"], 175_000)
+
+            with agy_tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "USER_INPUT", "content": "第2轮：补充验证收敛阶"}) + "\n")
+                fp.write(json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "input_tokens": 62_000,
+                    "cache_read_tokens": 310_000,
+                    "tool_calls": [{"name": "run_command"}],
+                }) + "\n")
+                fp.write(json.dumps({"type": "PLANNER_RESPONSE", "response": "已完成单步验证。"}) + "\n")
+            a2 = transcript.inspect_turn_activity(agy_tp, "agy-t1", prev_cursor=snap1)
+            self.assertEqual(a2["turn_tool_steps"], 1)
+            self.assertEqual(a2["total_tool_steps"], 2)
+            self.assertEqual(a2["checkpoint_count"], 1)
+            self.assertEqual(a2["latest_context_tokens"], 372_000)
+
+            # Claude message.usage 口径: input_tokens + cache_read_input_tokens + cache_creation_input_tokens
+            cc_tp = root / "claude_tokens.jsonl"
+            cc_tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "user", "message": {"role": "user", "content": "核对算子谱半径"}}),
+                    json.dumps({
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "usage": {
+                                "input_tokens": 8_000,
+                                "cache_read_input_tokens": 330_000,
+                                "cache_creation_input_tokens": 25_000,
+                                "output_tokens": 1_200,
+                            },
+                            "content": [{"type": "text", "text": "谱半径已核对。"}],
+                        },
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            act_cc = transcript.inspect_turn_activity(cc_tp, "cc-t1")
+            self.assertEqual(act_cc["latest_context_tokens"], 363_000)
+
+            # Codex token_count 口径: 仅取 info.last_token_usage.input_tokens，绝不误取累计计费 total_token_usage
+            cx_tp = root / "codex_tokens.jsonl"
+            cx_tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第1轮：检查时间推进"}}),
+                    json.dumps({
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 980_000, "output_tokens": 45_000},
+                                "last_token_usage": {"input_tokens": 140_000, "cached_input_tokens": 120_000, "output_tokens": 800},
+                            },
+                        },
+                    }),
+                    json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "第一轮正常完成。"}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            act_cx_below = transcript.inspect_turn_activity(cx_tp, "cx-t1")
+            self.assertEqual(act_cx_below["latest_context_tokens"], 140_000)
+
+            # cursor_reset 重置累计字段
+            agy_tp_reset = root / "agy_reset_chk.jsonl"
+            agy_tp_reset.write_text(json.dumps({"type": "USER_INPUT", "content": "新会话首轮"}) + "\n", encoding="utf-8")
+            act_reset = transcript.inspect_turn_activity(agy_tp_reset, "agy-t1", prev_cursor=recovery._cursor_snapshot(a2))
+            self.assertTrue(act_reset["cursor_reset"])
+            self.assertEqual(act_reset["total_tool_steps"], 0)
+            self.assertEqual(act_reset["checkpoint_count"], 0)
+            self.assertEqual(act_reset["latest_context_tokens"], 0)
+
+            # 2. 跨越阈值时普通 Stop (< 20 步) 绝不单独强行触发 continue/block 额外模型轮次
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "antigravity",
+                        "Stop",
+                        {"conversationId": "agy-t1", "cwd": str(cwd), "transcriptPath": str(agy_tp), "latestAssistantText": "已完成单步验证。"},
+                        state_dir,
+                    ),
+                    {"decision": "allow"},
+                )
+                self.assertEqual(
+                    uguard_hook.dispatch(
+                        "claude",
+                        "Stop",
+                        {"session_id": "cc-t1", "cwd": str(cwd), "transcript_path": str(cc_tp), "last_assistant_message": "谱半径已核对。"},
+                        state_dir,
+                    ),
+                    {},
+                )
+
+            # 3. 当 Stop 已命中 20 步 phase_reconcile 且跨越阈值（如 >= 360k tokens 或 >= 400 步）时，交接提示附于核对尾部
+            heavy_tp = root / "codex_heavy_sat.jsonl"
+            h_rows = [
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第1轮：保持通量离散守恒。"}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "明白。"}}),
+                json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "第2轮：批量核查全部网格算例。"}}),
+            ]
+            for i in range(20):
+                h_rows.append(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": f"step_{i}"}}))
+            h_rows.append(json.dumps({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {"input_tokens": 1_200_000},
+                        "last_token_usage": {"input_tokens": 375_000},
+                    },
+                },
+            }))
+            h_rows.append(json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "全部算例已核查完毕。"}}))
+            heavy_tp.write_text("\n".join(h_rows) + "\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, env_iso, clear=False):
+                heavy_stop = uguard_hook.dispatch(
+                    "codex",
+                    "Stop",
+                    {
+                        "session_id": "cx-heavy-sat",
+                        "cwd": str(cwd),
+                        "transcript_path": str(heavy_tp),
+                        "last_assistant_message": "全部算例已核查完毕。",
+                    },
+                    state_dir,
+                )
+            self.assertEqual(heavy_stop.get("decision"), "block")
+            self.assertIn("<!-- user-guard:phase-reanchor -->", heavy_stop.get("reason", ""))
+            self.assertIn("<!-- user-guard:session-health -->", heavy_stop.get("reason", ""))
+            # H07 跨入口单会话去重：重度 Stop 已发出健康提示后，紧随的 UserPromptSubmit 不重复注入
+            self.assertTrue(
+                recovery.load_phase_anchor_state(state_dir, "cx-heavy-sat", str(heavy_tp))["saturation_advisory_emitted"]
+            )
+            post_heavy_ups = uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "cx-heavy-sat", "cwd": str(cwd), "transcript_path": str(heavy_tp), "prompt": "核对后继续"},
+                state_dir,
+            )
+            # 首轮尚未注入课题基准时仅注入基准，不再重复附带 session-health；再下一轮完全静默
+            post_heavy_ctx = post_heavy_ups.get("hookSpecificOutput", {}).get("additionalContext", "")
+            self.assertNotIn("<!-- user-guard:session-health -->", post_heavy_ctx)
+            self.assertEqual(
+                uguard_hook.dispatch(
+                    "codex",
+                    "UserPromptSubmit",
+                    {"session_id": "cx-heavy-sat", "cwd": str(cwd), "transcript_path": str(heavy_tp), "prompt": "再下一轮"},
+                    state_dir,
+                ),
+                {},
+            )
+
+            # 4. Antigravity CHECKPOINT 同步调用 record_compaction，第 2 次压缩恢复在 build_recovery_context 中附带交接提示
+            cp_tp = root / "agy_two_cp.jsonl"
+            cp_tp.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "保持有限体积通量配对抵消"}),
+                    json.dumps({"type": "CHECKPOINT", "step_index": 50}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            cp_pay = {"conversationId": "agy-cp-2", "cwd": str(cwd), "transcriptPath": str(cp_tp)}
+            cp_r1 = uguard_hook.dispatch("antigravity", "PreInvocation", cp_pay, state_dir)
+            cp1_text = cp_r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("<!-- user-guard:recovery -->", cp1_text)
+            self.assertNotIn("<!-- user-guard:session-health -->", cp1_text)
+
+            with cp_tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "CHECKPOINT", "step_index": 120}) + "\n")
+                # B08: 重复 step_index 的 CHECKPOINT 不重复累加 checkpoint_count，且合并外层与 plannerResponse token
+                fp.write(json.dumps({"type": "CHECKPOINT", "step_index": 120}) + "\n")
+                fp.write(json.dumps({
+                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                    "input_tokens": 50_000,
+                    "plannerResponse": {"cacheReadTokens": 110_000, "response": "ok"},
+                }) + "\n")
+            act_merged = transcript.inspect_turn_activity(cp_tp, "agy-cp-2")
+            self.assertEqual(act_merged["checkpoint_count"], 2)
+            self.assertEqual(act_merged["latest_context_tokens"], 160_000)
+
+            cp_r2 = uguard_hook.dispatch("antigravity", "PreInvocation", cp_pay, state_dir)
+            cp2_text = cp_r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("<!-- user-guard:recovery -->", cp2_text)
+            self.assertIn("<!-- user-guard:session-health -->", cp2_text)
+            self.assertTrue(
+                recovery.load_phase_anchor_state(state_dir, "agy-cp-2", str(cp_tp))["saturation_advisory_emitted"]
+            )
+
+            # H07: 第 2 次压缩恢复已发出健康提示后，第 3 次 CHECKPOINT 仅恢复原话与基准，不重复附加健康提示
+            with cp_tp.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "CHECKPOINT", "step_index": 200}) + "\n")
+            cp_r3 = uguard_hook.dispatch("antigravity", "PreInvocation", cp_pay, state_dir)
+            cp3_text = cp_r3["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("<!-- user-guard:recovery -->", cp3_text)
+            self.assertNotIn("<!-- user-guard:session-health -->", cp3_text)
+
+            # H08: V6.5.0 旧游标缺少 3 个新增累计键且文件无增长时，不触发 cursor_reset 但从 0 完整补扫并立即持久化新游标
+            cur_after_cp3 = transcript.inspect_turn_activity(cp_tp, "agy-cp-2")
+            v650_legacy_cursor = {
+                k: v
+                for k, v in recovery._cursor_snapshot(cur_after_cp3).items()
+                if k not in ("total_tool_steps", "checkpoint_count", "latest_context_tokens")
+            }
+            migrated_act = transcript.inspect_turn_activity(cp_tp, "agy-cp-2", prev_cursor=v650_legacy_cursor)
+            self.assertFalse(migrated_act["cursor_reset"])
+            self.assertEqual(migrated_act["checkpoint_count"], 3)
+            self.assertEqual(migrated_act["latest_context_tokens"], 160_000)
+
+            st_legacy = recovery.load_phase_anchor_state(state_dir, "agy-cp-2", str(cp_tp))
+            st_legacy["cursor"] = v650_legacy_cursor
+            recovery.save_phase_anchor_state(state_dir, "agy-cp-2", st_legacy, str(cp_tp))
+            uguard_hook.dispatch("antigravity", "PreInvocation", cp_pay, state_dir)
+            persisted_cur = recovery.load_phase_anchor_state(state_dir, "agy-cp-2", str(cp_tp))["cursor"]
+            for req_k in ("total_tool_steps", "checkpoint_count", "latest_context_tokens"):
+                self.assertIn(req_k, persisted_cur)
+            self.assertEqual(persisted_cur["checkpoint_count"], 3)
+
+            # 5. handle_prompt_submit 首次跨越 latest_context_tokens >= 360_000 或 total_tool_steps >= 400 单次注入尾部提示，后续常规轮次恢复零注入
+            steps_tp = root / "codex_400_steps.jsonl"
+            s_rows = [json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "初始设置"}})]
+            for i in range(402):
+                s_rows.append(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": f"t_{i}"}}))
+            steps_tp.write_text("\n".join(s_rows) + "\n", encoding="utf-8")
+            # 先预设 anchors_injected=True 模拟会话中后段常规轮次
+            pre_st = recovery.load_phase_anchor_state(state_dir, "cx-400")
+            pre_st["anchors_injected"] = True
+            recovery.save_phase_anchor_state(state_dir, "cx-400", pre_st)
+
+            u_hit = uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "cx-400", "cwd": str(cwd), "transcript_path": str(steps_tp), "prompt": "继续推进下一子项"},
+                state_dir,
+            )
+            hit_ctx = u_hit.get("hookSpecificOutput", {}).get("additionalContext", "")
+            self.assertIn("<!-- user-guard:session-health -->", hit_ctx)
+            self.assertTrue(recovery.load_phase_anchor_state(state_dir, "cx-400")["saturation_advisory_emitted"])
+
+            # 后续常规轮次恢复零注入
+            u_after = uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "cx-400", "cwd": str(cwd), "transcript_path": str(steps_tp), "prompt": "再核对一处边界"},
+                state_dir,
+            )
+            self.assertEqual(u_after, {})
+
+            # H07: 普通提问已发出健康提示后，后续触发 SessionStart(compact/resume) 恢复上下文时不再重复附加健康提示
+            ss_after_hit = uguard_hook.dispatch(
+                "codex",
+                "SessionStart",
+                {"session_id": "cx-400", "source": "compact", "cwd": str(cwd), "transcript_path": str(steps_tp)},
+                state_dir,
+            )
+            ss_after_ctx = ss_after_hit.get("hookSpecificOutput", {}).get("additionalContext", "")
+            self.assertIn("<!-- user-guard:recovery -->", ss_after_ctx)
+            self.assertNotIn("<!-- user-guard:session-health -->", ss_after_ctx)
+
+            # H07: 非空 sid 会话内发生转录截断 cursor_reset 时，保留会话级 saturation_advisory_emitted 不重发
+            steps_tp.write_text("\n".join(s_rows) + "\n\n", encoding="utf-8")
+            with steps_tp.open("w", encoding="utf-8") as fp:
+                fp.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "轮转后新头部"}}) + "\n")
+                for i in range(401):
+                    fp.write(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": f"r_{i}"}}) + "\n")
+            u_rot = uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "cx-400", "cwd": str(cwd), "transcript_path": str(steps_tp), "prompt": "轮转后继续"},
+                state_dir,
+            )
+            self.assertEqual(u_rot, {})
+            self.assertTrue(recovery.load_phase_anchor_state(state_dir, "cx-400", str(steps_tp))["saturation_advisory_emitted"])
+
+            # B12: policy.json 设为 mode == "off" 时，即使跨越令牌与步数阈值也完全抑制健康度交接提示
+            (state_dir / "handoff").mkdir(parents=True, exist_ok=True)
+            (state_dir / "handoff" / "policy.json").write_text(json.dumps({"mode": "off"}), encoding="utf-8")
+            off_st = recovery.load_phase_anchor_state(state_dir, "cx-off-mode")
+            off_st["anchors_injected"] = True
+            recovery.save_phase_anchor_state(state_dir, "cx-off-mode", off_st)
+            u_off = uguard_hook.dispatch(
+                "codex",
+                "UserPromptSubmit",
+                {"session_id": "cx-off-mode", "cwd": str(cwd), "transcript_path": str(steps_tp), "prompt": "关闭交接建议模式"},
+                state_dir,
+            )
+            self.assertEqual(u_off, {})
+
+    def test_v651_agy_queued_interjection_prompt_digest_dedup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-v651-queue-") as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "state"
+            cwd = root / "proj"
+            cwd.mkdir()
+
+            # invocationNum == 0 记录初始原话并写入 last_recorded_prompt_digest
+            uguard_hook.dispatch(
+                "antigravity",
+                "PreInvocation",
+                {"conversationId": "agy-q1", "cwd": str(cwd), "invocationNum": 0, "prompt": "第一条：启动网格加密测试"},
+                state_dir,
+            )
+            st0 = recovery.load_phase_anchor_state(state_dir, "agy-q1")
+            self.assertTrue(st0.get("last_recorded_prompt_digest"))
+            self.assertEqual(
+                [r["content"] for r in recovery.load_recorded_user_words(state_dir, "agy-q1")],
+                ["第一条：启动网格加密测试"],
+            )
+
+            # invocationNum > 0 且 prompt 未变化：绝不重复写盘
+            with mock.patch.object(recovery, "append_user_prompt", side_effect=AssertionError("相同 prompt 不得重复写盘")):
+                uguard_hook.dispatch(
+                    "antigravity",
+                    "PreInvocation",
+                    {"conversationId": "agy-q1", "cwd": str(cwd), "invocationNum": 1, "prompt": "第一条：启动网格加密测试"},
+                    state_dir,
+                )
+
+            # invocationNum > 0 但等待期间用户发送新队列插话：摘要变化，立即记入 user-words
+            uguard_hook.dispatch(
+                "antigravity",
+                "PreInvocation",
+                {"conversationId": "agy-q1", "cwd": str(cwd), "invocationNum": 2, "prompt": "插话补充：严禁改动松弛系数"},
+                state_dir,
+            )
+            self.assertEqual(
+                [r["content"] for r in recovery.load_recorded_user_words(state_dir, "agy-q1")],
+                ["第一条：启动网格加密测试", "插话补充：严禁改动松弛系数"],
+            )
+
+            # 紧接着同插话的后续工具步 invocationNum == 3 仍去重跳过
+            with mock.patch.object(recovery, "append_user_prompt", side_effect=AssertionError("相同插话不得重复写盘")):
+                uguard_hook.dispatch(
+                    "antigravity",
+                    "PreInvocation",
+                    {"conversationId": "agy-q1", "cwd": str(cwd), "invocationNum": 3, "prompt": "插话补充：严禁改动松弛系数"},
+                    state_dir,
+                )
+
+            # B09: 单行超 16 KiB 历史原话且无缓存摘要时回退 load_recorded_user_words，仍能检测后续插话变化
+            long_prompt = "超长历史原话说明：" + ("甲乙丙丁" * 4500)
+            self.assertTrue(recovery.append_user_prompt(state_dir, "agy-long-q", long_prompt))
+            uguard_hook.dispatch(
+                "antigravity",
+                "PreInvocation",
+                {"conversationId": "agy-long-q", "cwd": str(cwd), "invocationNum": 2, "prompt": "超长原话后的新队列插话"},
+                state_dir,
+            )
+            self.assertEqual(
+                [r["content"] for r in recovery.load_recorded_user_words(state_dir, "agy-long-q")],
+                [long_prompt, "超长原话后的新队列插话"],
+            )
+
+    def test_v651_narrow_credential_masking_and_zero_false_positives(self) -> None:
+        pem_hdr = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+        pem_ftr = "-----END " + "OPENSSH PRIVATE KEY-----"
+        pem_block = f"{pem_hdr}\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n{pem_ftr}"
+        tok_sk = "sk-" + "proj-" + ("A9b8" * 7)
+        tok_ghp = "ghp_" + ("K7m2" * 9)
+        tok_gho = "gho_" + ("Q3p5" * 9)
+        tok_pat = "github_pat_" + ("Z8x1_" * 6)
+        tok_aiza = "AIza" + ("SyD4e5F" * 5)
+        tok_akia = "AKIA" + "IOSFODNN7EXAMPLE"
+        tok_ya29 = "ya29." + ("a0AfH6SM" * 4)
+        url_cred = "ssh://cfd_user:" + "Sup3rS3cret!" + "@198.51.100.10:2222/data/runs"
+        cn_pwd = "登录密码：" + "MyLab#2026"
+        cn_pass2 = "访问口令 = " + "Tok_998877"
+        en_pwd = "password: " + "SecValue_42"
+        en_passwd = "passwd=" + "RootPass_77"
+        json_pwd = '{"password": "' + "JsonSec_55" + '", "passwd": \'' + "SingleQ_66" + "'}"
+        spaced_pwd = '{"password": "' + "alpha beta" + '"}'
+        compact_pwd = '{"password":' + "123" + ',"name":"demo"}'
+
+        raw_secret_msg = (
+            f"请连接 {url_cred}，{cn_pwd}，{cn_pass2}，{en_pwd}，{en_passwd}，"
+            f"配置 {json_pwd} 与 {spaced_pwd} 及 {compact_pwd}；"
+            f"备用令牌 {tok_sk} / {tok_ghp} / {tok_gho} / {tok_pat} / {tok_aiza} / {tok_akia} / {tok_ya29}。\n"
+            f"密钥如下：\n{pem_block}\n"
+        )
+        masked = recovery.mask_sensitive_user_text(raw_secret_msg)
+        self.assertIn("<REDACTED_SECRET>", masked)
+        self.assertIn("ssh://cfd_user:<REDACTED_SECRET>@198.51.100.10:2222/data/runs", masked)
+        self.assertIn('{"password": "<REDACTED_SECRET>", "passwd": \'<REDACTED_SECRET>\'}', masked)
+        self.assertIn('{"password": "<REDACTED_SECRET>"}', masked)
+        self.assertIn('{"password":<REDACTED_SECRET>,"name":"demo"}', masked)
+        self.assertNotIn("alpha beta", masked)
+        for secret_piece in (
+            "OPENSSH PRIVATE KEY",
+            "b3BlbnNzaC1rZXktdjE",
+            tok_sk,
+            tok_ghp,
+            tok_gho,
+            tok_pat,
+            tok_aiza,
+            tok_akia,
+            tok_ya29,
+            "Sup3rS3cret!",
+            "MyLab#2026",
+            "Tok_998877",
+            "SecValue_42",
+            "RootPass_77",
+            "JsonSec_55",
+            "SingleQ_66",
+        ):
+            self.assertNotIn(secret_piece, masked)
+
+        # 对 RFC 5737 测试地址、端口、无口令 URL、合成 UUID、40 位 Git SHA、数学公式、函数调用与类型注解零误伤
+        benign_scientific = (
+            "节点 198.51.100.10:2222 与 http://203.0.113.8:8080/metrics 及 ssh://ubuntu@198.51.100.10:22 连通；"
+            "测试会话 UUID 00000000-0000-4000-8000-000000000001，基准提交 7625cbd16dfe17beacfffeb95243a538edb362a7；"
+            "收敛指标 ||u - u_h||_{L^2} <= C * h^2 (rtol=1e-8, alpha_k = beta_k / (1 + gamma_k))；"
+            "标识符 mask_sensitive_user_text、task-notification-dispatcher-v2、sk_learn_adapter、"
+            "password = getpass()、passwd = read_secret(ctx)、"
+            "def f(password: str, a: float, b: list, c: dict, d: set, e: tuple): pass、"
+            "password_retry_limit = 3、if password == expected_password: pass。"
+        )
+        self.assertEqual(recovery.mask_sensitive_user_text(benign_scientific), benign_scientific)
+
+        # 在 append_user_prompt 与 _format_user_window 均生效
+        with tempfile.TemporaryDirectory(prefix="test-l1-v651-mask-") as tmp:
+            state_dir = Path(tmp) / "state"
+            self.assertTrue(recovery.append_user_prompt(state_dir, "mask-s1", raw_secret_msg))
+            disk_raw = (state_dir / "user-words" / "mask-s1.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("MyLab#2026", disk_raw)
+            self.assertNotIn(tok_sk, disk_raw)
+            self.assertIn("<REDACTED_SECRET>", disk_raw)
+
+            win_out = recovery._format_user_window(
+                [{"content": f"直接从转录读取的原话：{tok_ghp}，口令: RawTok_123，测试地址 198.51.100.10:8080", "timestamp": ""}],
+                limit=1200,
+            )
+            self.assertNotIn(tok_ghp, win_out)
+            self.assertNotIn("RawTok_123", win_out)
+            self.assertIn("<REDACTED_SECRET>", win_out)
+            self.assertIn("198.51.100.10:8080", win_out)
+
+    def test_v651_project_anchors_2048_budget_and_receipt_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-v651-anc-rcpt-") as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "state"
+            cwd = root / "proj"
+            (cwd / ".cae").mkdir(parents=True)
+
+            # 1. H09: 同一份恰好 2048 字符与 2049 字符的四节活档案同时在 audit_project_anchors 与 load_project_anchors / build_recovery_context 零误差对齐
+            from runtime.axioms import anchor_audit
+
+            (cwd / "docs").mkdir(parents=True, exist_ok=True)
+            (cwd / "docs" / "spec.md").write_text("# 课题单源规范\n", encoding="utf-8")
+            sec_prefix = (
+                "---\nactive_batch_id: BATCH-2026-12-V651\nlast_reorganized_at: 2026-12-21T08:00:00Z\n---\n\n"
+                "# 课题活档案\n\n"
+                "## 一、上位问题与核心建模假设\n"
+            )
+            sec_tail = (
+                "\n\n## 二、现役数据批次与单源指针\n"
+                "- 现役批次 `BATCH-2026-12-V651`，规范见 [说明](../docs/spec.md)。\n\n"
+                "## 三、下位实现约定与表示边界\n"
+                "- 采用局部双线性参考单元与两级加密网格误差比核验。\n\n"
+                "## 四、已否决支线与待提纯反例\n"
+                "- [已否决] 弯曲流形切向显式单步外推支线（TAIL_SEC4_SENTINEL_KEEP_INTACT）。"
+            )
+            recovery.append_user_prompt(state_dir, "anc-2048-s", "核对第四节已否决支线是否完整保留")
+            anc_file = cwd / ".cae" / "project_anchors.md"
+            for body_len, expect_fold_and_warn in ((1900, False), (2048, False), (2049, True)):
+                pad_needed = body_len - len(sec_prefix) - len(sec_tail)
+                self.assertGreater(pad_needed, 100)
+                body_str = (
+                    sec_prefix
+                    + "- "
+                    + ("守恒变分弱形式假设条目说明" * ((pad_needed // 13) + 2))[: pad_needed - 2]
+                    + sec_tail
+                )
+                self.assertEqual(len(body_str), body_len)
+                anc_file.write_text(body_str + "\n", encoding="utf-8")
+
+                aud = anchor_audit.audit_project_anchors(anc_file, repo_root=cwd)
+                self.assertTrue(aud["ok"], (body_len, aud["violations"]))
+                loaded_anc = recovery.load_project_anchors(cwd)
+                rec_ctx = recovery.build_recovery_context(
+                    cwd,
+                    {"conversationId": "anc-2048-s"},
+                    client="antigravity",
+                    state_dir=state_dir,
+                    max_total_chars=7600,
+                )
+                if expect_fold_and_warn:
+                    self.assertIn("ANCHOR_RECOVERY_TRUNCATION_WARNING", [w["code"] for w in aud["warnings"]])
+                    self.assertIn("中段已折叠", loaded_anc)
+                else:
+                    self.assertEqual(aud["warnings"], [], body_len)
+                    self.assertNotIn("中段已折叠", loaded_anc)
+                    self.assertIn("TAIL_SEC4_SENTINEL_KEEP_INTACT", loaded_anc)
+                    self.assertNotIn("中段已折叠", rec_ctx)
+                    self.assertIn("TAIL_SEC4_SENTINEL_KEEP_INTACT", rec_ctx)
+
+            # B11: 超大损坏整数 PID 不触发 OverflowError，安全判为已退出
+            self.assertFalse(recovery._is_pid_alive(10**25))
+            self.assertFalse(recovery._is_pid_alive(0x80000000))
+
+            # 2. collect_recent_receipts 识别 running(存活/已退出)、孤儿 *.stream.jsonl 与 verify_exit_code != 0
+            rdir = cwd / ".agents" / "subagent_receipts"
+            rdir.mkdir(parents=True)
+            # (a) status=running 且 PID 存活 (当前测试进程自身 PID)
+            (rdir / "20261221_080001_opencode_alive01.json").write_text(
+                json.dumps({"target": "opencode", "receipt_id": "alive01", "status": "running", "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            (rdir / "20261221_080001_opencode_alive01.stream.jsonl").write_text('{"type":"start"}\n', encoding="utf-8")
+
+            # (b) status=running 但 PID 已退出
+            exited_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            exited_proc.wait(timeout=5)
+            dead_pid = exited_proc.pid
+            # 关闭底层句柄后验证已退出 PID
+            del exited_proc
+            (rdir / "20261221_080002_codex_dead02.json").write_text(
+                json.dumps({"target": "codex", "receipt_id": "dead02", "status": "running", "pid": dead_pid}),
+                encoding="utf-8",
+            )
+
+            # (c) 无配套 .json 的孤儿 *.stream.jsonl
+            (rdir / "20261221_080003_claude_orphan03.stream.jsonl").write_text('{"type":"chunk"}\n', encoding="utf-8")
+
+            # (d) verify_exit_code != 0
+            (rdir / "20261221_080004_codex_vfail04.json").write_text(
+                json.dumps({
+                    "target": "codex",
+                    "receipt_id": "vfail04",
+                    "status": "completed",
+                    "exit_code": 1,
+                    "verify_exit_code": 2,
+                    "summary": "修改后宿主自检未通过",
+                }),
+                encoding="utf-8",
+            )
+
+            rcpt_text = recovery.collect_recent_receipts(cwd, max_items=10)
+            self.assertIn("alive01", rcpt_text)
+            self.assertIn("运行中", rcpt_text)
+            # alive01 有配套 .json，其 .stream.jsonl 不得重复计为孤儿
+            self.assertEqual(rcpt_text.count("alive01"), 1)
+            self.assertIn("dead02", rcpt_text)
+            self.assertIn("中断未完成", rcpt_text)
+            self.assertIn("orphan03", rcpt_text)
+            self.assertIn("中断无终态回执", rcpt_text)
+            self.assertIn("vfail04", rcpt_text)
+            self.assertIn("自检失败 rc=2", rcpt_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,25 @@
 
 版本号以 `template/user-guard/plugin.json` 为准。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
 
+## [6.5.1] - 2026-12-21
+
+### L2 跨端协作加固、OpenCode 只读 MCP 隔离与 `--verify-cmd` 完工自检
+
+- **OpenCode 非终态退避豁免与 HTTP `402` 脱敏配额诊断（`peer_agent.py`）**：无头事件流仅对非错误态 `"type": "retry"` 速率限制退避予以豁免，等待客户端自动退避续跑而不误判失败（若退避后未再产生正常终态输出亦不将前序残片误判为完工）；多层级结构化 `"provider.quota"` 与整数或字符串状态码 `402` 精确归类为 `quota_exhausted`（退出码 `2`）停止，并在结构化回执 `error_detail`（无可见正文时同步写入 `summary`）中保留已脱敏邮箱与 `ya29.` 等令牌的可读错误原因。
+- **OpenCode 无头只读预设外部 `mcp.servers` 自动隔离（`peer_agent.py`）**：`clean` 与 `review` 无头只读预设合并解析全局 `opencode.json` 与调用方环境变量 `OPENCODE_CONFIG_CONTENT` 中的 `mcp.servers`，经环境变量覆盖层自动为各未停用服务注入 `"disabled": true`（并在 `--dry-run` 回显时脱敏服务内部字段），磁盘原 `opencode.json` 保持零改动，`work` 与 `interactive` 预设原样保留已配置服务。
+- **预写 `running` 占位回执、工作树变更差集与可选 `--verify-cmd` 完工自检（`peer_agent.py`）**：子进程启动前开启流日志行缓冲并向 `.json` 回执预写 `"status": "running"`（含 `pid`），通过外层 `try/finally` 与 `SIGTERM`（及 Windows `SIGBREAK`）温和信号转发保证正常结束、信号中断或异常退出时均原子写出 `"status": "completed"` 终态回执并清理临时会话与自检子进程树；在 Git 工作区内对比执行前后的 `git --no-optional-locks status --porcelain=v1 -z --untracked-files=all` 快照，将新增、重命名或复制文件及既有脏文件二次改写记入 `changed_files` 与 `changed_files_count`（排除回执自身目录，只读预设下检出违规写入即按 `readonly_violation` 判定失败并保持配额错误退出码优先）；新增可选 `--verify-cmd` 参数（只读预设与 `--readonly` 模式禁止附加并直接返回 `invalid_arguments` 与退出码 `2`；`--dry-run` 与回执同步回显脱敏后的 `verify_cmd`），在可写任务结束后（或超时 `124`、配额耗尽 `2` 但已产生 `changed_files` 且非外层中断时）运行宿主仓库确定性自检命令并记录 `verify_exit_code`，自检非零时将正常退出的调用判为 `verify_failed`（退出码 `1`）或在保留超时与配额退出码的同时前置标注 `[verify_failed rc=...]`。
+
+### L1 长会话衰减交接提示、原话窄域凭据掩码与活档案预算对齐
+
+- **跨入口单会话单次衰减交接提示与旧游标平滑迁移（`transcript.py`、`handoff.py`、`recovery.py`）**：无自定义策略文件时 `handoff.load_handoff_policy` 默认返回 `("advisory", 2)`（显式 `policy.json` 保留原缺省语义，设为 `"mode": "off"` 时全局静默），Antigravity 新 `CHECKPOINT` 压缩恢复同步计入压缩次数；`transcript.inspect_turn_activity` 单遍增量游标累计会话总工具步数 `total_tool_steps`、`checkpoint_count` 与单步上下文占用 `latest_context_tokens`（严格区分各端单步输入及缓存读取令牌与累计计费字段，并对缺少新增累计键的旧版游标自动从头补扫一次历史基数且不重置既有阶段标记）。当跨越长会话衰减阈值（单步上下文 `>= 360,000` 令牌、累计工具 `>= 400` 步或压缩 `>= 2` 次）时，在压缩恢复、20 步阶段收尾核对、清单收尾核对与新用户轮次首次越界之间共享状态锁内标志实现跨入口单会话单次去重交接提示，不在普通 `Stop` 强行触发额外模型轮次，后续常规轮次保持零注入以保护前缀缓存。
+- **队列插话增量记录与窄域高置信凭据掩码（`recovery.py`）**：修复 Antigravity `invocationNum > 0` 轮次的用户队列新插话记录，按 `last_recorded_prompt_digest` 摘要变化及时写入 `user-words`；新增 `mask_sensitive_user_text` 窄域凭据掩码，在原话记录与恢复窗口中遮蔽 PEM 私钥块、`sk-`/`gh[pousr]_`/`github_pat_`/`AIza`/`AKIA`/`ya29.` 标准令牌、URL 内嵌口令段与显式口令键值（含带引号配置键值，跳过函数调用与常规类型注解），避免误掩码常见测试地址、端口、UUID、Git 哈希、数学公式与常规代码标识符。
+- **四节活档案规范化正文 `2048` 字符配额对齐与运行态回执识别（`recovery.py`、`anchor_audit.py`）**：将 `DEFAULT_ANCHOR_BUDGET = 2048` 统一定义为规范化正文字符容量（标题前缀另计入外层总预算，压缩恢复配额设为 `min(2048, max(512, max_total_chars // 3))`），避免 `<= 2048` 字符的合规四节活档案第四节已否决支线被中段折叠；`anchor_audit.py` 对规范化正文超过 `2048` 字符的活档案发出 `ANCHOR_RECOVERY_TRUNCATION_WARNING` 告警。`recovery.collect_recent_receipts` 同步识别 `"status": "running"` 回执（安全区分进程存活与中断未完成）、无配套 `.json` 的孤儿 `*.stream.jsonl` 及非零 `verify_exit_code`。
+
+### 文档单源同步与 V6.5.0 发布存证归档
+
+- **跨端技能、只读子代理卡片与课题指南单源同步**：在 `template/skills/cae-interop/SKILL.md`、`template/_shared/agents_spec.json`、`docs/workflow-guide.md` 与 `CHARTER.md` 中同步只读子代理优先依据 `.cae/project_anchors.md` 单源指针定向读取与 `.gitignore`/`.ignore` 大目录隔离规范、HTTP `402` 多候选池按授权改派与唯一指定型号停机边界、Windows Codex 默认工作区沙箱阻断 `wsl.exe` 时的跨端源码修改与主会话 WSL2 编译解耦约定（以及 PowerShell 5.1 临时 `.py` 文件执行方式），并在 `peer-*` 卡片补充可写任务 `--verify-cmd` 说明；五端 `global_rules.tmpl` 保持 32 行零改动。
+- **V6.5.0 公开存证归档**：归档 V6.5.0 的 Zenodo 固定版本记录（`10.5281/zenodo.25454266`）、Sectigo RFC 3161 时间戳凭证（`.timestamps/V6.5.0/{request.tsq,response.tsr}`）与 Software Heritage 目录核验记录（146 份文件逐一比对一致）至 `.timestamps/release-evidence.json`、`.timestamps/README.md` 与 `asset-licenses.json`。
+
 ## [6.5.0] - 2026-12-20
 
 ### 第五客户端 OpenCode 对称纳管、L0 只读 SQLite 快照消重与五端动态编排

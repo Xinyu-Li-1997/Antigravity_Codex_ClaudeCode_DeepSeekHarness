@@ -4,7 +4,7 @@
 
 ## 一、课题初始化与四节活档案基准
 
-在客户端打开课题仓库根目录，无需复制本仓库的配置模板。建议在课题根目录维护受控活档案 `.cae/project_anchors.md`，使用普通 UTF-8 文件（禁用符号链接），体量控制在 `2048` 字节以内以便静默注入。日常运行中不自动改写，仅在用户明确提出重整时按需整篇修订。
+在客户端打开课题仓库根目录，无需复制本仓库的配置模板。建议在课题根目录维护受控活档案 `.cae/project_anchors.md`，使用普通 UTF-8 文件（禁用符号链接），规范化正文（去除首尾空白并统一 LF 换行后的正文）字符上限控制在 `2048` 字符以内以便完整注入与压缩恢复（规范化正文超过 `2048` 字符时 `audit-anchors` 会发出截断风险告警，防止第四节被中段折叠）；经旁路审视（如侧边对话 `/btw`）或阶段复核确认否决的退化支线，连同证据指针一并记入第四节。课题初始化时应同步使用 `.gitignore` 或 `.ignore` 隔离算例输出目录与大型只读参考源码目录，使主会话、只读子代理及跨端无头任务优先依据第二节单源指针定向读取，避免无界目录递归枚举。活档案在日常运行中不自动改写，仅在用户明确提出重整时按需整篇修订。
 
 ### 标准四节单源模板（`.cae/project_anchors.md`）
 
@@ -106,8 +106,8 @@ Antigravity、Codex、Claude Code 与 OpenCode 默认分发三类只读子代理
    <Python3.14路径> -B -X utf8 "<客户端配置目录>/skills/cae-interop/scripts/peer_agent.py" --target opencode --model openai/gpt-6.3-astra --effort max --cwd . --preset clean --prompt "只读审查指定模块"
    ```
 
-- 支持四种预设：`review`（后台只读并保留技能；OpenCode 使用 `--agent readonly-auditor`）、`clean`（后台只读并禁用技能；Antigravity 与 Claude Code 传入 `--disable-slash-commands`，Codex 通过 `--enable skip_host_skill_discovery` 跳过宿主技能快照，DSH 无头模式经临时 `--patch` 文件禁用四项技能插件，OpenCode 无头模式使用 `--agent readonly-clean` 并注入 `OPENCODE_DISABLE_PROJECT_CONFIG=1` 与 `OPENCODE_DISABLE_CLAUDE_CODE=1`［宿主机未安装受管卡片时自动生成临时只读覆盖层］）、`work`（后台可写；OpenCode 使用 `--agent build --auto`）与 `interactive`（启动前台交互窗口，其中 OpenCode、Claude Code 与 DSH 前台交互模式不支持强制只读或禁用技能，Antigravity 前台交互模式不支持禁用技能）。与会话内执行的 `/clean-review`（OpenCode 绑定声明式只读权限子代理 `readonly-clean`，Claude Code 提供零技能先验只读审查提示词）相比，跨端无头 `peer_agent.py --preset clean` 额外施加启动参数级与环境级技能隔离。
-- 完整流式事件记录在课题根目录 `.agents/subagent_receipts/*.stream.jsonl`，完整答复写入 `.md`，结构化回执写入 `.json`。OpenCode 只读代理默认拒绝读取 `--cwd` 工作区外路径（`external_directory`）；若需跨端净室审查位于会话侧边栏或仓外的计划底稿、许可证摘录，可先将只读副本临时暂存至课题工作区内已被 `.gitignore` 忽略的 `.agents/subagent_receipts/` 子目录，审查结束后立即清理临时副本。三类回执文件按同一次运行编号成组保存在本机，不参与云盘同步；若需纳入阶段重整盘点，保留至确认写回后再清理。主会话采纳任何跨端结论前，均须亲自回查原文件与行号。
+- 支持四种预设：`review`（后台只读并保留技能；OpenCode 使用 `--agent readonly-auditor`）、`clean`（后台只读并禁用技能；Antigravity 与 Claude Code 传入 `--disable-slash-commands`，Codex 通过 `--enable skip_host_skill_discovery` 跳过宿主技能快照，DSH 无头模式经临时 `--patch` 文件禁用四项技能插件，OpenCode 无头模式使用 `--agent readonly-clean` 并注入 `OPENCODE_DISABLE_PROJECT_CONFIG=1` 与 `OPENCODE_DISABLE_CLAUDE_CODE=1`［宿主机未安装受管卡片时自动生成临时只读覆盖层，且 `review` 与 `clean` 均经 `OPENCODE_CONFIG_CONTENT` 自动对全局 `opencode.json` 已配置的 `mcp.servers` 注入 `"disabled": true`］）、`work`（后台可写；OpenCode 使用 `--agent build --auto` 并原样保留 `mcp.servers`，支持附加 `--verify-cmd "<自检命令>"` 执行完工确定性自检［只读预设与 `--readonly` 模式禁止附加］）与 `interactive`（启动前台交互窗口，其中 OpenCode、Claude Code 与 DSH 前台交互模式不支持强制只读或禁用技能，Antigravity 前台交互模式不支持禁用技能）。与会话内执行的 `/clean-review`（OpenCode 绑定声明式只读权限子代理 `readonly-clean`，Claude Code 提供零技能先验只读审查提示词）相比，跨端无头 `peer_agent.py --preset clean` 额外施加启动参数级与环境级技能隔离。
+- 完整流式事件记录在课题根目录 `.agents/subagent_receipts/*.stream.jsonl`，完整答复写入 `.md`，结构化回执写入 `.json`。关于预写 `"status": "running"` 占位回执、`changed_files` 工作树变更差集与 `--verify-cmd` 完工自检、OpenCode 非终态 `"retry"` 退避豁免与 HTTP `402`（`quota_exhausted`）在多候选池下的按授权改派（唯一指定单型号时立即停机汇报），以及无头派工有界文件范围与 Windows Codex 默认工作区沙箱阻断 `wsl.exe` 时的修改源码和 WSL2 编译解耦规程，单源参阅 [cae-interop 技能规范](../template/skills/cae-interop/SKILL.md#回执与错误处理)。OpenCode 只读代理默认拒绝读取 `--cwd` 工作区外路径（`external_directory`）；若需跨端净室审查位于会话侧边栏或仓外的计划底稿、许可证摘录，可先将只读副本临时暂存至课题工作区内已被 `.gitignore` 忽略的 `.agents/subagent_receipts/` 子目录，审查结束后立即清理临时副本。三类回执文件按同一次运行编号成组保存在本机，不参与云盘同步；若需纳入阶段重整盘点，保留至确认写回后再清理。主会话采纳任何跨端结论前，均须亲自回查原文件与行号。
 - 文档中的 `<Python3.14路径>` 与 `<客户端配置目录>` 为通用占位说明；安装完成后，各端 `skills/*/SKILL.md` 已自动渲染为绑定本机真实路径的可直接执行命令。
 - 私有模型偏好写入各端 `skills/cae-interop/fleet_profile.local.json`，不提交 Git，升级和卸载时自动保留。
 

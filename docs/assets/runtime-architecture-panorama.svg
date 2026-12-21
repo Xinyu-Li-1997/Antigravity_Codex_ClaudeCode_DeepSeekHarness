@@ -53,7 +53,7 @@
 <rect width="1200" height="638" rx="12" fill="var(--bg)"/>
 
 <rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="52" class="title">单仓双域架构与五端分发拓扑（Python 3.14+ 标准库 · V6.5.0）</text>
+<text x="42" y="52" class="title">单仓双域架构与五端分发拓扑（Python 3.14+ 标准库 · V6.5.1）</text>
 <rect x="744" y="30" width="416" height="32" rx="8" fill="var(--blue-bg)"/>
 <text x="952" y="51" text-anchor="middle" class="kpi">31 Python 模块 · 4 受管技能 · 8 项总控规范</text>
 

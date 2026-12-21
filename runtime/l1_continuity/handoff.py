@@ -60,11 +60,14 @@ _DANGLING_PLAN_EXIT_RE = re.compile(
 )
 
 
+DEFAULT_COMPACT_LIMIT = 2
+
+
 def load_handoff_policy(state_dir: Path) -> tuple[str, int]:
-    """读取交接策略（handoff/policy.json），默认 ('advisory', 0)。"""
+    """读取交接策略（handoff/policy.json）；无文件时默认 ('advisory', 2)，显式文件省略 compact_limit 时保持 0。"""
     policy_file = core.strip_win_extended_drive(state_dir / "handoff" / "policy.json").expanduser().absolute()
     if not (core.is_safe_local_path(policy_file) and core.win_fs_path(policy_file).is_file()):
-        return "advisory", 0
+        return "advisory", DEFAULT_COMPACT_LIMIT
     try:
         data = json.loads(core.read_bounded_bytes(policy_file, 16384).decode("utf-8-sig"))
     except (OSError, ValueError):
@@ -76,6 +79,22 @@ def load_handoff_policy(state_dir: Path) -> tuple[str, int]:
         mode = "advisory"
     limit = data.get("compact_limit", 0)
     return mode, limit if type(limit) is int and limit >= 0 else 0
+
+
+def get_compaction_count(state_dir: Path, session_id: str) -> int:
+    """只读查询本会话已记录的压缩次数（未记录或异常时返回 0）。"""
+    if not transcript.valid_session_id(session_id):
+        return 0
+    counter_file = core.strip_win_extended_drive(state_dir / "handoff" / f"{session_id}.json").expanduser().absolute()
+    if not (core.is_safe_local_path(counter_file) and core.win_fs_path(counter_file).is_file()):
+        return 0
+    try:
+        prev = json.loads(core.read_bounded_bytes(counter_file, 16384).decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return 0
+    if isinstance(prev, dict) and type(prev.get("compactions")) is int and prev["compactions"] >= 0:
+        return prev["compactions"]
+    return 0
 
 
 def record_compaction(state_dir: Path, session_id: str) -> tuple[int, str]:
@@ -258,12 +277,17 @@ def check_stop_incomplete_reply(
                             transcript_path=tp_key_source,
                         ):
                             cwd = Path(str(payload.get("cwd") or payload.get("workspace") or ".")).expanduser()
+                            suppress_health = bool(st.get("saturation_advisory_emitted", False))
+                            if act.get("cursor_reset") and not sid:
+                                suppress_health = False
                             ledger = recovery.build_phase_reconcile_context(
                                 cwd,
                                 payload,
                                 client=client,
                                 state_dir=state_dir,
                                 max_total_chars=1400,
+                                _activity=act,
+                                _suppress_health=suppress_health,
                             )
                             if ledger:
                                 if sid or tp_key_source:
@@ -272,6 +296,10 @@ def check_stop_incomplete_reply(
                                         st["last_plan_review_step"] = -1
                                         st["last_checklist_completed_seq"] = -1
                                         st["last_injected_tool_steps"] = 0
+                                        if not sid:
+                                            st["saturation_advisory_emitted"] = False
+                                    if recovery.SESSION_HEALTH_MARKER in ledger:
+                                        st["saturation_advisory_emitted"] = True
                                     st["last_injected_user_turn"] = act["user_turn_count"]
                                     st["cursor"] = recovery._cursor_snapshot(act)
                                     recovery.save_phase_anchor_state(state_dir, sid, st, tp_key_source)
