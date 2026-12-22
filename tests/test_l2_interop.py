@@ -3676,8 +3676,12 @@ class TestL2Interop(unittest.TestCase):
             hang_verify.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
             real_kill_reap = peer_agent._kill_and_reap
 
+            verify_wait_interrupted = False
+
             def _InterruptOnVerifyWait(self_proc, timeout=None):
-                if self_proc.args and isinstance(self_proc.args, str) and "verify_hang.py" in self_proc.args:
+                nonlocal verify_wait_interrupted
+                if not verify_wait_interrupted and self_proc.args and isinstance(self_proc.args, str) and "verify_hang.py" in self_proc.args:
+                    verify_wait_interrupted = True
                     raise peer_agent._SignalInterrupt(15)
                 return orig_wait(self_proc, timeout=timeout)
 
@@ -3890,8 +3894,12 @@ class TestL2Interop(unittest.TestCase):
             real_kr = peer_agent._kill_and_reap
             orig_pwait = subprocess.Popen.wait
 
+            clean_wait_interrupted = False
+
             def _interrupt_clean_wait(self_proc, timeout=None):
-                if self_proc.args and isinstance(self_proc.args, list) and any("mock_sleep_clean" in str(a) for a in self_proc.args):
+                nonlocal clean_wait_interrupted
+                if not clean_wait_interrupted and self_proc.args and isinstance(self_proc.args, list) and any("mock_sleep_clean" in str(a) for a in self_proc.args):
+                    clean_wait_interrupted = True
                     raise peer_agent._SignalInterrupt(15)
                 return orig_pwait(self_proc, timeout=timeout)
 
@@ -3902,6 +3910,149 @@ class TestL2Interop(unittest.TestCase):
                 with self.assertRaises(peer_agent._SignalInterrupt):
                     peer_agent._run_cleanup_command([sleep_clean_cli], cwd=work_dir, env=env, timeout=10.0)
             self.assertEqual(len(cleanup_killed), 1)
+
+    def test_v652_outer_sandbox_attestation_post_verify_scope_rollback_and_hardlink_resilience(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="test-l2-v652-") as tmp:
+            root = Path(tmp).resolve()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+
+            # 1. --outer-sandbox gemini-task 在裸机（主目录未隔离或未授权哨兵可读）时必须封闭拒绝，严禁启用 danger-full-access
+            real_home = root / "real_user"
+            (real_home / ".codex").mkdir(parents=True)
+            (real_home / ".codex" / "auth.json").write_text('{"token":"ok"}', encoding="utf-8")
+            (real_home / ".codex" / "config.toml").write_text('model = "should-not-be-touched"\n', encoding="utf-8")
+            readable_sentinel = real_home / "Desktop"
+            readable_sentinel.mkdir()
+            sandbox_home = real_home / ".gemini" / "users" / "user1"
+            sandbox_home.mkdir(parents=True)
+
+            work_repo = root / "repo"
+            work_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=work_repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=work_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "tester"], cwd=work_repo, check=True)
+            (work_repo / "allowed.py").write_text("x = 1\n", encoding="utf-8")
+            (work_repo / "locked.py").write_text("LOCKED = True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=work_repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=work_repo, check=True)
+
+            # 预先存在用户未提交修改，验证回滚子代理越界写入时保留用户既有脏修改
+            (work_repo / "allowed.py").write_text("x = 2  # pre-existing dirty\n", encoding="utf-8")
+
+            bare_env = {
+                "HOME": str(real_home),
+                "USERPROFILE": str(real_home),
+                "CODEX_HOME": str(real_home / ".codex"),
+                "UGUARD_OUTER_SANDBOX": "gemini-task",
+            }
+            with mock.patch.dict(os.environ, bare_env, clear=False), mock.patch.object(Path, "home", return_value=real_home):
+                rc_bare, res_bare = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_repo,
+                    prompt="test",
+                    preset="review",
+                    outer_sandbox="gemini-task",
+                    binary_override=str(bin_dir / "codex"),
+                )
+            self.assertEqual(rc_bare, 2)
+            self.assertEqual(res_bare["error_code"], "outer_sandbox_attestation_failed")
+
+            # 主目录已隔离但哨兵目录仍可枚举访问 -> 同样硬阻断
+            iso_env = {
+                "HOME": str(sandbox_home),
+                "USERPROFILE": str(sandbox_home),
+                "CODEX_HOME": str(real_home / ".codex"),
+            }
+            with mock.patch.dict(os.environ, iso_env, clear=False), mock.patch.object(Path, "home", return_value=sandbox_home):
+                rc_open_s, res_open_s = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_repo,
+                    prompt="test",
+                    preset="review",
+                    outer_sandbox="gemini-task",
+                    sandbox_sentinel=str(readable_sentinel),
+                    binary_override=str(bin_dir / "codex"),
+                )
+            self.assertEqual(rc_open_s, 2)
+            self.assertEqual(res_open_s["error_code"], "outer_sandbox_attestation_failed")
+
+            # 哨兵访问被外层沙盒拒绝（PermissionError）时自检通过，投射一次性 CODEX_HOME 锁定 gpt-6.3-astra max 且不暴露真实 config.toml
+            blocked_sentinel = real_home / "blocked_sentinel_file"
+            mock_codex_outer = self._make_mock_cli(
+                bin_dir,
+                "mock_codex_outer",
+                (
+                    "import json, os, pathlib, sys\n"
+                    "ch = pathlib.Path(os.environ['CODEX_HOME'])\n"
+                    "cfg_txt = (ch / 'config.toml').read_text(encoding='utf-8')\n"
+                    "assert 'gpt-6.3-astra' in cfg_txt and 'max' in cfg_txt\n"
+                    "assert 'should-not-be-touched' not in cfg_txt\n"
+                    "assert 'UGUARD_OUTER_SANDBOX' not in os.environ\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'VERDICT: REJECT 暂不建议封版'}}), flush=True)\n"
+                ),
+            )
+            with (
+                mock.patch.dict(os.environ, {**iso_env, "UGUARD_OUTER_SANDBOX": "gemini-task"}, clear=False),
+                mock.patch.object(Path, "home", return_value=sandbox_home),
+            ):
+                rc_att, res_att = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_repo,
+                    prompt="严格核查",
+                    preset="review",
+                    model="gpt-6.3-astra",
+                    effort="max",
+                    outer_sandbox="gemini-task",
+                    sandbox_sentinel=str(blocked_sentinel),
+                    binary_override=mock_codex_outer,
+                )
+            self.assertEqual(rc_att, 0, res_att)
+            self.assertTrue(res_att["outer_sandbox_attested"])
+            self.assertEqual(res_att["verdict"], "review_rejected")
+            self.assertEqual(res_att["review_decision_token"], "REJECT")
+
+            # 2. --verify-cmd 之后采集终态快照：自检脚本越界改写 locked.py 时触发 scope_violation(rc=3) 并精确回滚，保留用户预置 allowed.py 脏修改
+            mock_worker = self._make_mock_cli(
+                bin_dir,
+                "mock_worker_ok",
+                (
+                    "import json, pathlib, sys\n"
+                    "sys.stdin.read()\n"
+                    f"pathlib.Path({str(work_repo / 'allowed.py')!r}).write_text('x = 3\\n', encoding='utf-8')\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'patched'}}), flush=True)\n"
+                ),
+            )
+            rogue_verify = root / "rogue_verify.py"
+            rogue_verify.write_text(
+                f"import pathlib\npathlib.Path({str(work_repo / 'locked.py')!r}).write_text('HACKED\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"CODEX_API_KEY": "sk-test"}, clear=False):
+                rc_sc, res_sc = peer_agent.run_peer(
+                    target="codex",
+                    cwd=work_repo,
+                    prompt="仅允许修改 allowed.py",
+                    preset="work",
+                    model="gpt-6.3-astra",
+                    allow_write=["allowed.py"],
+                    verify_cmd=f'"{sys.executable}" -B "{rogue_verify}"',
+                    binary_override=mock_worker,
+                )
+            self.assertEqual(rc_sc, 3, res_sc)
+            self.assertEqual(res_sc["error_code"], "scope_violation")
+            self.assertEqual(res_sc["verdict"], "rejected_scope_violation")
+            self.assertEqual(res_sc["rollback_status"], "rolled_back")
+            self.assertIn("locked.py", res_sc["out_of_scope_files"])
+            self.assertEqual((work_repo / "locked.py").read_text(encoding="utf-8"), "LOCKED = True\n")
+            self.assertEqual((work_repo / "allowed.py").read_text(encoding="utf-8"), "x = 2  # pre-existing dirty\n")
+
+            # 3. SSH sshpass 口令诊断擦除
+            red_ssh = peer_agent._redact_diagnostic_text("sshpass -p 'Cluster#9988' ssh user@host")
+            self.assertNotIn("Cluster#9988", red_ssh)
+            self.assertIn("<REDACTED_KEY>", red_ssh)
 
 
 if __name__ == "__main__":

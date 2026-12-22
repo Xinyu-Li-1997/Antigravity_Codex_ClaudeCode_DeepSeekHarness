@@ -18,6 +18,8 @@
         "tools": ["read_file", "search_web", "send_message", "finish"]
       },
       "codex": {
+        "model": "gpt-6.3-astra",
+        "model_reasoning_effort": "max",
         "sandbox_mode": "read-only",
         "features": {
           "request_permissions_tool": false,
@@ -66,6 +68,8 @@
         "tools": ["read_file", "search_web", "send_message", "finish"]
       },
       "codex": {
+        "model": "gpt-6.3-astra",
+        "model_reasoning_effort": "max",
         "sandbox_mode": "read-only",
         "features": {
           "request_permissions_tool": false,
@@ -113,6 +117,8 @@
         "tools": ["read_file", "search_web", "send_message", "finish"]
       },
       "codex": {
+        "model": "gpt-6.3-astra",
+        "model_reasoning_effort": "max",
         "sandbox_mode": "read-only",
         "features": {
           "request_permissions_tool": false,
@@ -160,6 +166,8 @@
         "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message", "finish"]
       },
       "codex": {
+        "model": "gpt-6.3-astra",
+        "model_reasoning_effort": "max",
         "sandbox_mode": "workspace-write",
         "features": {
           "request_permissions_tool": false,
@@ -196,6 +204,8 @@
         "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message", "finish"]
       },
       "codex": {
+        "model": "gpt-6.3-astra",
+        "model_reasoning_effort": "max",
         "sandbox_mode": "workspace-write",
         "features": {
           "request_permissions_tool": false,
@@ -232,6 +242,8 @@
         "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message", "finish"]
       },
       "codex": {
+        "model": "gpt-6.3-astra",
+        "model_reasoning_effort": "max",
         "sandbox_mode": "workspace-write",
         "features": {
           "request_permissions_tool": false,
@@ -268,6 +280,8 @@
         "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message", "finish"]
       },
       "codex": {
+        "model": "gpt-6.3-astra",
+        "model_reasoning_effort": "max",
         "sandbox_mode": "workspace-write",
         "features": {
           "request_permissions_tool": false,
@@ -304,6 +318,8 @@
         "tools": ["run_command", "read_file", "write_file", "edit_file", "send_message", "finish"]
       },
       "codex": {
+        "model": "gpt-6.3-astra",
+        "model_reasoning_effort": "max",
         "sandbox_mode": "workspace-write",
         "features": {
           "request_permissions_tool": false,

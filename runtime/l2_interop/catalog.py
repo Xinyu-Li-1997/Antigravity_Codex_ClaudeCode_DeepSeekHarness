@@ -1287,7 +1287,11 @@ def read_opencode_config_readonly(
         out["share"] = parsed["share"].strip()
     if isinstance(parsed.get("warming"), bool):
         out["warming"] = parsed["warming"]
-    if isinstance(parsed.get("subagent_depth"), int) and not isinstance(parsed.get("subagent_depth"), bool):
+    exp_obj = parsed.get("experimental")
+    exp_depth = exp_obj.get("subagent_depth") if isinstance(exp_obj, dict) else None
+    if isinstance(exp_depth, int) and not isinstance(exp_depth, bool):
+        out["subagent_depth"] = exp_depth
+    elif isinstance(parsed.get("subagent_depth"), int) and not isinstance(parsed.get("subagent_depth"), bool):
         out["subagent_depth"] = parsed["subagent_depth"]
     if isinstance(parsed.get("compaction"), dict):
         comp_safe: dict[str, Any] = {}

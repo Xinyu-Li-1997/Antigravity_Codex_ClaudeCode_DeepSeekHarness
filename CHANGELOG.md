@@ -2,6 +2,20 @@
 
 版本号以 `template/user-guard/plugin.json` 为准。下列各节保留对应版本的行为、修订原因和迁移说明。当前操作步骤见[首页](README.md)。
 
+## [6.5.2] - 2026-12-22
+
+### 任务模式外层沙盒协同、全链路最高档模型锁定与 Windows 作业对象进程树回收
+
+- **外层沙盒三因子负向探针证明与临时只读 `CODEX_HOME`（`peer_agent.py`）**：新增 `--outer-sandbox {none,gemini-task}`、`--sandbox-sentinel` 与可重复 `--allow-write <glob>` 参数，并在派生子进程前剥离外部环境变量 `UGUARD_OUTER_SANDBOX`。启用 `--outer-sandbox gemini-task` 时，先校验当前隔离用户目录与真实宿主机用户目录分离，并对未连接宿主机敏感目录（默认探测 `Desktop`、`Documents`、`Downloads` 或显式 `--sandbox-sentinel`）执行负向枚举与读取探测，确认外层沙盒访问拦截生效后，方为后台无头 `codex` 切换 `-s danger-full-access` 以消除双层 Windows AppContainer 嵌套冲突；同时在专用临时目录构造一次性 `CODEX_HOME`（仅有界只读复制 `auth.json` 与 `models_cache.json`，写出 `hooks = false` 的独立 `config.toml`，改用 `stdin=DEVNULL` 与 `-- <prompt>` 位置参数调用，对宿主机真实 `.codex` 目录保持零写入）。
+- **`--verify-cmd` 后置终态快照、白名单越界回滚与 Windows 作业对象级联终止（`peer_agent.py`）**：在配置 `--allow-write` 白名单的可写任务中，于任务启动前备份工作区既有脏文件，并在 `--verify-cmd` 执行完毕后重新采集 Git 工作树终态快照，对超出白名单的变更（含自检脚本产生的副作用变更）自动回滚至调用前状态（返回 `scope_violation` 与退出码 `3`），同时完整保留无 `--allow-write` 时对超时或配额早停脏工作树继续运行 `--verify-cmd` 的既有行为；在 Windows 平台通过标准库 `ctypes` 挂载内核作业对象（`CreateJobObjectW` 配合 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 与 `TerminateJobObject`），确保受限沙盒内 `.cmd` 包装脚本派生的子孙进程树可同步级联终止而不残留目录句柄。
+- **运行态与终态回执物理分离及全链路最高档锁定（`peer_agent.py`、`fleet_profile.json`、`agents_spec.json`、`render.py`）**：将启动占位文件拆分为独立的 `.running.json`（`O_CREAT | O_EXCL` 独占写入），终态回执写入 `.json` 并在云盘同步瞬态硬链接场景自动回退至 `.final.json` 或本机状态目录，同时在存在 `.cae/` 的课题工作区写出单次只读状态投射 `.cae/cloud_status/`，回执结构升级至 `schema_version: 3` 并记录结构化 `verdict`；将 `fleet_profile.json` 的主控 `orchestrator` 与 `antigravity.main_model_family` 锁定为 `carbon`（`high`），`swarm_worker_tier` 锁定为 `xhigh`，并在 `agents_spec.json` 全部 8 张 Codex 子代理规格卡、`render.py` 生成的 `.codex/agents/*.toml` 及临时 `CODEX_HOME` 中统一锁定 `gpt-6.3-astra` 与 `model_reasoning_effort = "max"`。
+
+### L1 连续性步号去重、提问卡结构化提取、私人历史归属修复与 OpenCode `v2.6.6` 迁移
+
+- **Antigravity `v2.42.0` 同步号重复输入过滤、提问卡答复提取与回执否决识别（`transcript.py`、`recovery.py`）**：在提问卡状态跟踪前先行按 `step_index` 过滤重复 `USER_INPUT` 记录，既保留 `CORTEX_STEP_TYPE_GENERIC` 中的 `A1:` 结构化提问卡答复与跨轮相同用户指令，又防止重复步号行重置待答提问卡或清零回合工具步数；在 `load_project_anchors` 标题与开头 YAML 分隔线之间补齐空行以避免 Setext 二级标题粘连；扩展 `collect_recent_receipts` 优先读取终态 `.final.json`、对超 `64 KiB` 或损坏回执回退流日志指针，并将 `exit_code == 0` 但含否决结论的审查回执归类为“审查否决”；在 `recovery.py` 与 `history_store.py` 同步增加 `sshpass -p`、命令行口令选项及 `expect` `send "...\r"` 脱敏规则。
+- **Antigravity 会话课题归属、工作流 `finish` 交付提取与 `brain` 规划文档归档（`history_core.py`、`history_store.py`、`cae_history.py`、`history_schedule.py`）**：通过 `redactions/stop-cwds.json`（带 SHA-256 校验）持久化 `on-stop --cwd` 会话目录记忆，结合工具调用绝对路径提取（`_agy_tool_paths`）解决无顶层 `cwd` 会话落入未归类目录的问题；支持提取工作流子代理 `finish` 工具的结构化 JSON 结论作为可见助手文本，自动索引 `brain/<sid>/{implementation_plan,task,walkthrough}.md` 规划文档，并在回执归档中补充目标端、预设、结论、模型、挡位、自检退出码与内联 `final_text` 摘录；补齐 `cae_history.py` 的 `--scheduled` 与 `schedule --resume` 命令行入口及双侧路径边界校验。
+- **OpenCode `v2.6.6` 配置键原地迁移与受管自检命令资源随附（`render.py`、`catalog.py`、`charter_check.py`、`deploy.py`、`self-check.md`）**：适配 OpenCode `v2.6.6` 配置规范，将受管默认项及升级合并中的顶层 `"subagent_depth": 1` 原地迁移至 `"experimental": {"subagent_depth": 1}` 并同步更新 `.user-guard-opencode.json` 路径记录，在缺失归属清单卸载时保护用户自配的 `"share"` 与 `"warming"` 字段；将 `docs/author-inquiry-checklist.md` 随附分发至各端 `skills/cae-interop/references/` 并更新 `self-check.md` 引用路径，重新生成 `docs/assets/runtime-architecture-panorama.{html,svg}`。
+
 ## [6.5.1] - 2026-12-21
 
 ### L2 跨端协作加固、OpenCode 只读 MCP 隔离与 `--verify-cmd` 完工自检

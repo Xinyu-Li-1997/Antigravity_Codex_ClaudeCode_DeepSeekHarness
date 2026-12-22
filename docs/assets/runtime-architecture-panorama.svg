@@ -53,7 +53,7 @@
 <rect width="1200" height="638" rx="12" fill="var(--bg)"/>
 
 <rect x="24" y="18" width="1152" height="56" rx="10" fill="var(--card)" stroke="var(--border)"/>
-<text x="42" y="52" class="title">单仓双域架构与五端分发拓扑（Python 3.14+ 标准库 · V6.5.1）</text>
+<text x="42" y="52" class="title">单仓双域架构与五端分发拓扑（Python 3.14+ 标准库 · V6.5.2）</text>
 <rect x="744" y="30" width="416" height="32" rx="8" fill="var(--blue-bg)"/>
 <text x="952" y="51" text-anchor="middle" class="kpi">31 Python 模块 · 4 受管技能 · 8 项总控规范</text>
 
@@ -69,15 +69,15 @@
 <rect x="584" y="92" width="592" height="34" rx="10" fill="var(--green-bg)"/>
 <text x="600" y="114" class="h2">五客户端对称分发（完整 4 技能 ｜ 仅运行域 2 技能）</text>
 <rect x="600" y="138" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="737" y="156" text-anchor="middle" class="body">antigravity: 3钩子 · 7卡片 · 72项</text>
+<text x="737" y="156" text-anchor="middle" class="body">antigravity: 3钩子 · 7卡片 · 73项</text>
 <rect x="886" y="138" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="1023" y="156" text-anchor="middle" class="body">codex: 4钩子 · 7卡片 · 68项</text>
+<text x="1023" y="156" text-anchor="middle" class="body">codex: 4钩子 · 7卡片 · 69项</text>
 <rect x="600" y="174" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="737" y="192" text-anchor="middle" class="body">claude: 4钩子 · 7卡片 · 72项</text>
+<text x="737" y="192" text-anchor="middle" class="body">claude: 4钩子 · 7卡片 · 73项</text>
 <rect x="886" y="174" width="274" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="1023" y="192" text-anchor="middle" class="body">dsh: 0钩子 · 原生沙箱 · 53项</text>
+<text x="1023" y="192" text-anchor="middle" class="body">dsh: 0钩子 · 原生沙箱 · 54项</text>
 <rect x="600" y="210" width="560" height="28" rx="6" fill="var(--sub)" stroke="var(--border)"/>
-<text x="880" y="228" text-anchor="middle" class="body">opencode: 0钩子 · 声明式权限 opencode.json · 8卡片 · 5命令 · 68项</text>
+<text x="880" y="228" text-anchor="middle" class="body">opencode: 0钩子 · 声明式权限 opencode.json · 8卡片 · 5命令 · 69项</text>
 
 <line x1="160" y1="248" x2="160" y2="292" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
 <path d="M 300 248 L 300 270 L 453 270 L 453 292" fill="none" stroke="var(--line)" stroke-width="1.8" marker-end="url(#arr)"/>
@@ -129,7 +129,7 @@
 
 <rect x="24" y="514" width="1152" height="72" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.5"/>
 <text x="42" y="542" class="h2">L0 runtime/l0_core（1 模块 · 仅依赖 Python 3.14+ 标准库，全仓统一基础原语）</text>
-<text x="42" y="568" class="body12">公开原语 (20 项): strip_win_extended_drive · win_fs_path · ensure_utf8_stdio · sanitize_surrogates · is_reparse_or_link · is_safe_local_path</text>
+<text x="42" y="568" class="body12">公开原语 (21 项): strip_win_extended_drive · win_fs_path · ensure_utf8_stdio · sanitize_surrogates · is_reparse_or_link · is_safe_local_path</text>
 
 <rect x="24" y="598" width="1152" height="26" rx="6" fill="var(--sub)"/>
 <text x="600" y="615" text-anchor="middle" class="mono">导出核对 · install.py --export-panorama --check 离线查询 · docs/assets/runtime-architecture-panorama.html</text>

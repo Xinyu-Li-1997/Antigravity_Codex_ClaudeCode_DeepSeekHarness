@@ -34,7 +34,7 @@
         "dsh:@orchestrator"
       ],
       "recommended_client": "antigravity",
-      "recommended_model_family": "neon",
+      "recommended_model_family": "carbon",
       "recommended_tier": "high",
       "strengths": "负责规划、协调原生代理和整理课题证据。",
       "defects_and_mitigations": "控制跨端调用范围。关键判断须复查原始数据、源码和验证记录。"
@@ -79,7 +79,7 @@
       ],
       "recommended_client": "codex",
       "recommended_model_family": "astra",
-      "recommended_tier": "high",
+      "recommended_tier": "max",
       "strengths": "用于独立核对代码、论文和实验数据；严格审查优先采用 Codex、OpenCode 与 Antigravity（Carbon）。",
       "defects_and_mitigations": "报告须区分已复现缺陷、静态风险和未核实事项。跨端摘要不能替代确定性核验与源码回查。"
     },
@@ -111,13 +111,13 @@
   },
   "native_agent_profiles": {
     "antigravity": {
-      "main_model_family": "neon",
+      "main_model_family": "carbon",
       "main_tier": "high",
-      "fallback_model_family": "carbon",
+      "fallback_model_family": "neon",
       "coding_agent_model_family": "neon",
       "coding_agent_tier": "xhigh",
       "swarm_worker_model_family": "neon",
-      "swarm_worker_tier": "high",
+      "swarm_worker_tier": "xhigh",
       "swarm_worker_kinds": [
         "code",
         "gate"
@@ -185,7 +185,7 @@
       "main_model": "deepseek-flash[1m]",
       "subagent_model": "deepseek-flash",
       "main_tier": "max",
-      "subagent_tier": "high",
+      "subagent_tier": "max",
       "context_window": 1048576,
       "auto_compact_window": 786432,
       "max_output_tokens": 128000,

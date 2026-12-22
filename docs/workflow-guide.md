@@ -52,7 +52,7 @@ last_reorganized_at: 2026-12-15T18:00:00Z
 
 1. **Antigravity（核心多代理主控）**：使用原生 Google AI Ultra 5 小时与 7 天滚动订阅配额，主力配置 `Carbon High`（严密数学推导、公理反空洞核查与正式学术写作）及 `Neon XHigh`（跨模块工程编码、重构与多代理总控），均提供 `1M` 上下文窗口。
 2. **Codex（异构只读审查与算法复核）**：使用 ChatGPT OAuth 主账号订阅配额，主力配置 `gpt-6.3-astra`（`max` 或显式点名 `ultra` 挡位，`872K` 上下文窗口、`650K` 自动压缩阈值），依托原生只读沙箱承担异构代码审查、离散格式稳定性复核与独立求解器实现。
-3. **OpenCode（多供应商独立月度额度与免费模型池）**：安装器仅对 `~/.config/opencode/opencode.json` 的缺失默认项执行非破坏性补齐（禁用 `opencode.provider.openai-context-caps` 插件以解除默认 `272K` 上下文限流，补齐 `15%` 自动压缩余量与 `subagent_depth = 1`，并通过 `.user-guard-opencode.json` 记录实际新增路径以便卸载时保留用户原有同值配置），汇聚三路独立资源：
+3. **OpenCode（多供应商独立月度额度与免费模型池）**：安装器仅对 `~/.config/opencode/opencode.json` 的缺失默认项执行非破坏性补齐（禁用 `opencode.provider.openai-context-caps` 插件以解除默认 `272K` 上下文限流，补齐 `15%` 自动压缩余量与 `experimental.subagent_depth = 1`，并通过 `.user-guard-opencode.json` 记录实际新增路径以便卸载时保留用户原有同值配置），汇聚三路独立资源：
    - **OpenAI 每月赠送 API 额度**：启用完整上下文规格的 `openai/gpt-6.3-astra`（`1.05M` 总上下文、`922K` 最大输入、`128K` 输出、`#max` 最高推理挡位）；
    - **3 个 Google AI Ultra 独立第三方月度配额池**：提供 `google-ai-plan/gemini-4-neon`（`#xhigh`）与 `google-ai-plan/gemini-4-carbon`（`#high`，均为 `1M` 上下文、`64K` 输出）。**合规边界**：该第三方试点渠道适用 Google 免费服务条款，严禁用于保密未发表手稿、基金申请书或受限同行评议材料；单个账号月度额度耗尽时按需显式切换账号，不做自动隐式轮询；
    - **官方 DeepSeek 与 OpenCode Zen 内置免费模型**：支持官方 `deepseek/deepseek-flash`、`deepseek/deepseek-v4-pro`（`1M` 上下文、`384K` 即 `393,216` 最大输出、`#max` 挡位），并可显式点名调用 OpenCode Zen 内置免费模型 `opencode/deepseek-v4.1-flash-free`（`200K` 上下文、`32K` 输出、`#max` 挡位）承担非保密公开脚本验证与常规轻量辅助（按 OpenCode Zen 免费推广期隐私条款，免费端点可能记录请求数据，严禁输入未发表手稿、基金申请书、受限评议材料或未公开商业秘密源码）。
@@ -156,7 +156,7 @@ Antigravity、Codex、Claude Code 与 OpenCode 默认分发三类只读子代理
 5. **人工审定与安全推进时间基准**：
    - 向用户汇总四节差异、旧版条目去向对照（保留、替代或撤销）、`active_batch_id` 变更与清单一致性、是否改动上游文件，以及步骤 4 各项核验的退出码；获用户明确批准后再原子替换 `.cae/project_anchors.md`。
    - 仅当下列条件同时成立时，方可将文件头 `last_reorganized_at` 推进至 `scan_until`：
-     1. 步骤 1 的 `sync` 与 `status` 均返回 `status: "ok"`，既非 `offline` 也非 `partial`；
+     1. 步骤 1 的 `sync` 与 `status` 均返回 `status: "ok"`，且前者满足 `index.current: true`、后者满足 `index_current: true`。遇到部分交付、回执待补或索引待恢复时，按[私人历史库指南](private-history.md#如何判断同步完成)处理；
      2. `since` 返回有效完成态，即 `status: "ok"`，或 `status: "no_match"` 且 `reason: "no_match"`（排除 `cwd_unmatched`、`skipped`、`index_missing`、`index_busy`、`index_unreadable` 与 `error`）；
      3. 返回结果满足 `truncated: false` 且 `omitted_sessions == 0`，无遗漏会话。
    - 严禁在 `truncated: true`、目录未匹配或同步不完整的情况下推进时间基准。若 `--with-user-turns` 触发了摘要截断（截断预算见[私人历史库指南](private-history.md#四只读时间窗口增量盘点since)），先按返回项 `paths` 直接查阅对应完整 Markdown 归档，再以相同的 `--after`、`--until`、项目筛选参数及 `--limit 200`（不带 `--with-user-turns`）重新运行一次 `since`；确认全量会话清单满足 `truncated: false` 且 `omitted_sessions == 0` 后，再推进 `last_reorganized_at`。

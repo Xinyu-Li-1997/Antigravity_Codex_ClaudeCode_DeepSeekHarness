@@ -13,9 +13,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from compression import zstd
-from contextlib import redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -3461,6 +3463,3482 @@ class TestHistoryModule(unittest.TestCase):
                 self.assertEqual(rc_bad, 0, res_bad)
                 self.assertEqual(res_bad["status"], "partial", res_bad)
                 self.assertEqual(res_bad["issues"].get("unreadable_project_document"), 1, res_bad)
+
+
+class TestHistoryDiskExhaustionFaults(unittest.TestCase):
+    """覆盖私人历史归档磁盘耗尽事故全部 16 类隔离故障复现与回归验证测试。"""
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cae_history.main(argv)
+        return code, json.loads(buf.getvalue())
+
+    def _iso_env(self, base: Path, state_dir: Path, fake_home: Path) -> dict[str, str]:
+        tmp_dir = base / "isolated_tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        return {
+            "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+            "UGUARD_HISTORY_HOST_MOUNT": "",
+            "HOME": str(fake_home),
+            "USERPROFILE": str(fake_home),
+            "LOCALAPPDATA": str(fake_home / "AppData" / "Local"),
+            "APPDATA": str(fake_home / "AppData" / "Roaming"),
+            "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+            "XDG_STATE_HOME": str(fake_home / ".local" / "state"),
+            "XDG_CONFIG_HOME": str(fake_home / ".config"),
+            "CODEX_HOME": str(fake_home / ".codex"),
+            "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+            "DSH_HOME": str(fake_home / ".dsh"),
+            "OPENCODE_DATA_DIR": str(fake_home / ".local" / "share" / "opencode"),
+            "OPENCODE_CONFIG_DIR": str(fake_home / ".config" / "opencode"),
+            "TEMP": str(tmp_dir),
+            "TMP": str(tmp_dir),
+            "TMPDIR": str(tmp_dir),
+        }
+
+    def _setup_workspace(self, base: Path, *, initial_sessions: int = 3) -> tuple[Path, Path, Path, Path]:
+        dest = base / "cloud_parent"
+        state_dir = base / "state_dir"
+        fake_home = base / "fake_home"
+        proj_dir = base / "proj_solver"
+        claude_dir = fake_home / ".claude" / "projects" / "p_main"
+        for d in (
+            dest,
+            fake_home / ".codex",
+            claude_dir,
+            fake_home / ".dsh",
+            fake_home / ".local" / "share" / "opencode",
+            proj_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        for idx in range(initial_sessions):
+            (claude_dir / f"sess-{idx:03d}.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": f"2026-12-20T0{idx % 9}:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": f"sess-{idx:03d}",
+                        "message": {"role": "user", "content": f"初始离散守恒测试会话 {idx:03d} 唯一标识 INIT_TOK_{idx:03d}"},
+                    }),
+                    json.dumps({
+                        "type": "assistant",
+                        "timestamp": f"2026-12-20T0{idx % 9}:01:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": f"sess-{idx:03d}",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": f"回复 {idx:03d}：残差收敛。" * 8}]},
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+        return dest, state_dir, fake_home, proj_dir
+
+    @contextmanager
+    def _library(self, count=2):
+        """隔离客户端来源、用户目录、状态目录与本地模拟云盘。"""
+        with tempfile.TemporaryDirectory(prefix="hist-recovery-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state, home, project = self._setup_workspace(base, initial_sessions=count)
+            with (
+                mock.patch.dict(os.environ, self._iso_env(base, state, home)),
+                mock.patch.object(Path, "home", return_value=home),
+            ):
+                rc, result = self._run_cli(["init", "--dest", str(dest), "--device", "lab", "--project", f"p={project}"])
+                self.assertEqual((rc, result["status"], result["written"]), (0, "ok", count))
+                yield state, dest / history_store.LIBRARY, home, project
+
+    def _add_remote_session(self, cloud: Path) -> str:
+        """第二台模拟设备向同一归档库交付一条会话，首台设备尚未回读。"""
+        base = cloud.parent.parent / "second"
+        _, state, home, project = self._setup_workspace(base, initial_sessions=1)
+        src = home / ".claude/projects/p_main/sess-000.jsonl"
+        src.write_text(src.read_text(encoding="utf-8").replace("INIT_TOK_000", "REMOTE_TOK_777"), encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, self._iso_env(base, state, home)),
+            mock.patch.object(Path, "home", return_value=home),
+        ):
+            rc, result = self._run_cli([
+                "init", "--dest", str(cloud.parent), "--device", "other", "--project", f"other={project}",
+                "--expect-library-sha256", hashlib.sha256((cloud / "library.json").read_bytes()).hexdigest(),
+            ])
+            self.assertEqual((rc, result["status"], result["written"]), (0, "ok", 1), result)
+            return history_store.owner(history_core._config(state))
+
+    def test_sync_interrupted_before_dirty_page_spill(self) -> None:
+        """真实增量事务在提交前退出，未刷出脏页的日志也必须由写入方恢复。"""
+        with self._library() as (state, cloud, home, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            remote = self._add_remote_session(cloud)
+            generations = {key: history_store._generation(history_store.load_ledger(cfg, key))
+                           for key in (local, remote)}
+            index = state / "index.sqlite3"
+            journal = state / "index.sqlite3-journal"
+            progress = state / "index_state.json"
+            original = index.read_bytes()
+            job = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from runtime.history import cae_history, history_store
+assert Path.home().resolve() == Path.cwd()
+assert Path(os.environ["UGUARD_HISTORY_STATE_DIR"]).resolve() == Path(sys.argv[2])
+update = history_store._update_database
+def stop_before_commit(con, *args, **kwargs):
+    result = update(con, *args, **kwargs)
+    if con.in_transaction and con.execute("SELECT COUNT(*) FROM docs").fetchone() == (3,):
+        os._exit(91)
+    return result
+history_store._update_database = stop_before_commit
+raise SystemExit(cae_history.main(["sync"]))
+"""
+            proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", job, str(REPO_ROOT), str(state)],
+                                  cwd=home, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 91, (proc.stdout, proc.stderr))
+            self.assertGreater(journal.stat().st_size, 512)
+            self.assertEqual(index.read_bytes(), original)
+            self.assertNotIn(remote, json.loads(progress.read_bytes()).get("generations", {}))
+            self.assertNotIn(remote, history_store.load_ledger(cfg, local)["readback"])
+            before = self._snapshot_tree(state)
+            for argv in (["search", "INIT_TOK_000"], ["since", "--after", "2026-12-19"]):
+                rc, refused = self._run_cli(argv)
+                self.assertEqual((rc, refused["status"]), (1, "index_unreadable"), refused)
+                self.assertEqual(self._snapshot_tree(state), before)
+            rc, done = self._run_cli(["sync"])
+            self.assertEqual((rc, done["status"]), (0, "ok"), done)
+            self.assertEqual((done["written"], done["index"]["current"], done["readback"]["status"]), (0, True, "ok"))
+            self.assertEqual(self._assert_three_tables_consistent(index), 3)
+            self.assertEqual(json.loads(progress.read_bytes())["generations"], generations)
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], {remote: generations[remote]})
+            for token in ("INIT_TOK_000", "INIT_TOK_001", "REMOTE_TOK_777"):
+                rc, found = self._run_cli(["search", token])
+                self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1), token)
+
+    def test_reindex_preserves_records_when_a_whole_manifest_is_unavailable(self) -> None:
+        for case in ("current", "old_local", "old_remote", "old_invalid_remote"):
+            with self.subTest(case=case), self._library() as (state, cloud, _, _):
+                cfg = history_core._config(state)
+                local = history_store.owner(cfg)
+                source = local
+                expected = 2
+                if "remote" in case:
+                    source = self._add_remote_session(cloud)
+                    self.assertEqual(self._run_cli(["sync"])[1]["status"], "ok")
+                    expected = 3
+                ack = history_store.load_ledger(cfg, local)["readback"]
+                index = state / "index.sqlite3"
+                if case != "current":
+                    with closing(sqlite3.connect(index)) as db:
+                        self.assertNotEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
+                        db.execute("PRAGMA user_version=0")
+                self.assertEqual(self._assert_three_tables_consistent(index), expected)
+                ledger = cloud / "同步状态" / (source + ".json")
+                saved = ledger.read_bytes()
+                if "invalid" in case:
+                    ledger.write_bytes(b"{}")
+                else:
+                    ledger.unlink()
+                rc, result = self._run_cli(["reindex"])
+                if case != "current" and rc == 2:
+                    self.assertEqual((result["status"], result["error"]), ("error", "incomplete_replacement"))
+                else:
+                    self.assertEqual((rc, result["status"]), (0, "partial"), result)
+                    self.assertFalse(result["index"]["current"])
+                self.assertEqual(self._assert_three_tables_consistent(index), expected)
+                rc, status = self._run_cli(["status"])
+                self.assertEqual((rc, status["status"], status["index_current"]), (0, "partial", False), status)
+                if source != local:
+                    self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+                ledger.write_bytes(saved)
+                rc, done = self._run_cli(["sync"])
+                self.assertEqual((rc, done["status"]), (0, "ok"), done)
+                self.assertEqual(self._assert_three_tables_consistent(index), expected)
+                self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+                self.assertTrue(self._run_cli(["status"])[1]["index_current"])
+
+    def test_scheduled_finish_save_failure_reports_partial_completion(self) -> None:
+        with self._library() as (state, _, home, _):
+            path = state / history_core._SCHEDULER_STATE_FILE
+            saves = []
+            save = history_store.save
+
+            def fail_on_finish(p, obj, *args, **kwargs):
+                if Path(p) == path:
+                    saves.append(obj["running"])
+                    if len(saves) == 2:
+                        raise OSError(errno.EIO, "调度结果保存失败")
+                return save(p, obj, *args, **kwargs)
+
+            args = ["sync", "--scheduled", "--interval-minutes", "300"]
+            host = home.as_posix().replace(" ", r"\040")
+            with (
+                mock.patch.dict(os.environ, {"UGUARD_HISTORY_HOST_MOUNT": str(home)}),
+                mock.patch.object(history_store, "_read_proc_mountinfo", return_value=(
+                    f"88 36 0:51 / {host} rw - drvfs E:\\ rw\n"
+                )),
+                mock.patch.object(history_store, "save", side_effect=fail_on_finish),
+            ):
+                rc, result = self._run_cli(args)
+            self.assertEqual(saves, [True, False])
+            self.assertEqual((rc, result["status"]), (0, "partial"), result)
+            self.assertTrue(result["issues"])
+            self.assertEqual(result["issues"]["schedule_state_save_failed"], 1)
+            self.assertTrue(result["archive"]["confirmed"])
+            self.assertTrue(result["index"]["current"])
+            self.assertTrue(json.loads(path.read_bytes())["running"])
+            rc, status = self._run_cli(["status"])
+            self.assertEqual((rc, status["last_sync"]["status"]), (0, "partial"))
+            self.assertEqual(status["last_sync"]["issues"], result["issues"])
+            rc, retry = self._run_cli(args)
+            self.assertEqual((rc, retry["status"], retry["reason"]), (0, "skipped", "schedule_backoff"))
+            self.assertFalse(json.loads(path.read_bytes())["running"])
+
+    def test_scheduled_low_space_and_backoff_save_failure_report_both_causes(self) -> None:
+        with self._library() as (state, _, _, _):
+            path = state / history_core._SCHEDULER_STATE_FILE
+            save = history_store.save
+            failures = []
+
+            def fail_on_backoff(p, obj, *args, **kwargs):
+                if Path(p) == path:
+                    failures.append(obj["last_failure"])
+                    raise OSError(errno.ENOSPC, "无法保存调度退避状态")
+                return save(p, obj, *args, **kwargs)
+
+            with (
+                mock.patch.object(history_store, "_volume_capacity_and_free", return_value=(1 << 40, 0)),
+                mock.patch.object(history_store, "save", side_effect=fail_on_backoff),
+                mock.patch.object(history_core, "_documents", side_effect=AssertionError("空间不足时不得扫描来源")),
+            ):
+                rc, result = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+            self.assertEqual(failures, ["insufficient_disk_space"])
+            self.assertEqual((rc, result["status"]), (0, "partial"), result)
+            self.assertEqual(result["issues"]["insufficient_disk_space"], 1)
+            self.assertEqual(result["issues"]["schedule_state_save_failed"], 1)
+            self.assertFalse(result["archive"]["confirmed"])
+            self.assertEqual(result["index"]["reason"], "insufficient_disk_space")
+            self.assertFalse(path.exists())
+
+    def test_enabled_but_stopped_timer_requires_explicit_resume(self) -> None:
+        with self._library() as (_, _, home, _):
+            script = home / "demo/cae_history.py"
+            script.parent.mkdir()
+            for module in history_schedule._HISTORY_SCRIPT_BUNDLE:
+                (script.parent / module).write_bytes(b"# demo\n")
+            active = True
+            calls = []
+
+            def systemctl(argv):
+                nonlocal active
+                self.assertEqual(argv[:2], ["systemctl", "--user"])
+                calls.append(argv[2])
+                if argv[2] == "is-active" and not active:
+                    raise subprocess.CalledProcessError(3, argv, output=b"inactive\n")
+                if argv[2] in ("start", "restart") or (argv[2] == "enable" and "--now" in argv):
+                    active = True
+                return "enabled\n" if argv[2] == "is-enabled" else "active\n"
+
+            with mock.patch.object(history_schedule, "_invoke", side_effect=systemctl):
+                self.assertEqual(history_schedule._systemd("install", script, False)["state"], "active")
+                active = False
+                calls.clear()
+                self.assertEqual(history_schedule._systemd("status", script, False)["state"], "inactive")
+                self.assertEqual(history_schedule._systemd("install", script, False)["state"], "inactive")
+                self.assertFalse(set(calls) & {"enable", "start", "restart"})
+                resumed = history_schedule._systemd("install", script, False, resume=True)
+                self.assertEqual((resumed["state"], resumed["scheduled_entry"]), ("active", True))
+                self.assertTrue(active)
+
+    def test_partial_opencode_schema_never_confirms_archive(self) -> None:
+        with self._library() as (_, _, home, _):
+            path = Path(os.environ["OPENCODE_DATA_DIR"]) / "opencode.db"
+            self.assertTrue(path.is_relative_to(home))
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE unrelated(id TEXT)")
+            rc, clean = self._run_cli(["sync"])
+            self.assertEqual((rc, clean["status"], clean["archive"]["confirmed"]), (0, "ok", True))
+            for sql in (
+                """CREATE TABLE session_v2(id TEXT);
+                   INSERT INTO session_v2 VALUES('s');
+                   CREATE TABLE session_message(id TEXT, session_id TEXT, data TEXT);
+                   INSERT INTO session_message VALUES('m', 's', '{"text":"example"}');""",
+                "CREATE TABLE session_part(invalid TEXT)",
+            ):
+                with self.subTest(sql=sql), closing(sqlite3.connect(path)) as db:
+                    db.executescript(sql)
+                    rc, result = self._run_cli(["sync"])
+                    self.assertEqual((rc, result["status"]), (0, "partial"), result)
+                    self.assertIn("unsupported_sqlite", result["issues"])
+                    self.assertFalse(result["archive"]["confirmed"])
+
+    def test_queries_between_quarantine_and_publication(self) -> None:
+        with self._library() as (state, _, _, _):
+            cfg = history_core._config(state)
+            index = state / "index.sqlite3"
+            history_store.save(state / ".index-publish.json", {
+                "schema": 1, "state_id": history_store._state_owner_digest(state), "library": cfg["library"],
+                "purpose": "cae-history-index-publish", "phase": "quarantining",
+                "old_file": history_store._index_identity(index),
+            })
+            history_store._quarantine_corrupt_index(state, cfg, index)
+            before = self._snapshot_tree(state)
+            rc, search = self._run_cli(["search", "INIT_TOK_000"])
+            self.assertEqual((rc, search["status"], search["reason"]), (0, "partial", "index_missing"))
+            rc, since = self._run_cli(["since", "--after", "2026-12-15"])
+            self.assertEqual((rc, since["status"]), (1, "index_missing"))
+            self.assertEqual(self._snapshot_tree(state), before)
+            rc, done = self._run_cli(["sync"])
+            self.assertEqual((rc, done["status"]), (0, "ok"), done)
+            rc, found = self._run_cli(["search", "INIT_TOK_000"])
+            self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1))
+
+    def test_reindex_requires_known_local_manifest_even_without_readable_index(self) -> None:
+        for damage in ("missing", "corrupt"):
+            with self.subTest(damage=damage), self._library() as (state, cloud, _, _):
+                cfg = history_core._config(state)
+                local = history_store.owner(cfg)
+                ledger = cloud / "同步状态" / (local + ".json")
+                saved = ledger.read_bytes()
+                checkpoint, = state.glob("manifest-*.json")
+                confirmed = checkpoint.read_bytes()
+                self.assertEqual(len(json.loads(confirmed)), 2)
+                index = state / "index.sqlite3"
+                if damage == "missing":
+                    index.unlink()
+                else:
+                    index.write_bytes(b"corrupt index")
+                ledger.unlink()
+                for attempt in range(2):
+                    rc, result = self._run_cli(["reindex"])
+                    if rc == 2:
+                        self.assertEqual(result["status"], "error", result)
+                        self.assertIn(result["error"], ("incomplete_replacement", "owner_manifest_regressed",
+                                                        "unavailable_manifest"), result)
+                    else:
+                        self.assertEqual((rc, result["status"]), (0, "partial"), result)
+                        self.assertFalse(result["index"]["current"])
+                    if damage == "missing":
+                        self.assertFalse(index.exists(), attempt)
+                    else:
+                        self.assertEqual(index.read_bytes(), b"corrupt index", attempt)
+                    self.assertEqual(checkpoint.read_bytes(), confirmed)
+                    self.assertFalse(ledger.exists())
+                    self.assertFalse(self._run_cli(["status"])[1]["index_current"])
+                ledger.write_bytes(saved)
+                rc, done = self._run_cli(["reindex"])
+                self.assertEqual((rc, done["status"]), (0, "ok"), done)
+                self.assertEqual(self._assert_three_tables_consistent(index), 2)
+                self.assertTrue(self._run_cli(["status"])[1]["index_current"])
+
+    def test_missing_remote_manifest_after_local_append_and_index_loss(self) -> None:
+        with self._library() as (state, cloud, home, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            remote = self._add_remote_session(cloud)
+            rc, initial = self._run_cli(["sync"])
+            self.assertEqual((rc, initial["status"]), (0, "ok"), initial)
+            expected = history_store._generation(history_store.load_ledger(cfg, remote))
+            ack = {remote: expected}
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+            ledger = cloud / "同步状态" / (remote + ".json")
+            saved = ledger.read_bytes()
+            ledger.unlink()
+            src = home / ".claude/projects/p_main"
+            extra = (src / "sess-000.jsonl").read_text(encoding="utf-8").replace("sess-000", "sess-888")
+            (src / "sess-888.jsonl").write_text(extra.replace("INIT_TOK_000", "LOCAL_TOK_888"), encoding="utf-8")
+            rc, pending = self._run_cli(["sync"])
+            self.assertEqual((rc, pending["status"], pending["written"]), (0, "partial", 1), pending)
+            self.assertTrue(pending["archive"]["confirmed"])
+            self.assertFalse(pending["index"]["current"])
+            progress = state / "index_state.json"
+            self.assertFalse(json.loads(progress.read_bytes())["current"])
+            confirmed = history_store.load_ledger(cfg, local)
+            self.assertEqual((len(confirmed["docs"]), confirmed["readback"]), (3, ack))
+
+            # 本机索引丢失且索引进度已标为待更新，仍可从本机来源清单中的回执识别缺失设备。
+            index = state / "index.sqlite3"
+            index.unlink()
+            rc, retry = self._run_cli(["sync"])
+            self.assertEqual((rc, retry["status"], retry["written"]), (0, "partial", 0), retry)
+            self.assertTrue(retry["archive"]["confirmed"])
+            self.assertFalse(retry["index"]["current"])
+            self.assertEqual(retry["readback"]["status"], "deferred")
+            self.assertFalse(index.exists())
+            self.assertFalse(json.loads(progress.read_bytes())["current"])
+            self.assertEqual(history_store.load_ledger(cfg, local), confirmed)
+            for rel, doc in confirmed["docs"].items():
+                self.assertEqual(hashlib.sha256((cloud / rel).read_bytes()).hexdigest(), doc["sha256"])
+            ledger.write_bytes(saved)
+            rc, done = self._run_cli(["sync"])
+            self.assertEqual((rc, done["status"], done["written"]), (0, "ok", 0), done)
+            self.assertEqual(self._assert_three_tables_consistent(index), 4)
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+            self.assertEqual(json.loads(progress.read_bytes())["generations"],
+                             {local: history_store._generation(confirmed), remote: expected})
+            for token in ("LOCAL_TOK_888", "REMOTE_TOK_777"):
+                rc, found = self._run_cli(["search", token])
+                self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1), token)
+
+    def test_missing_empty_remote_after_reindex_preserves_known_generations(self) -> None:
+        """空来源没有索引行，显式重建也未发回执，仍可依据已核验的代次识别清单缺失。"""
+        with self._library() as (state, cloud, _, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            remote = "empty-side"
+            ledger = cloud / "同步状态" / (remote + ".json")
+            empty = {"schema": 1, "library": cfg["library"], "docs": {}, "readback": {}}
+            ledger.write_text(json.dumps(empty), encoding="utf-8")
+            rc, built = self._run_cli(["reindex"])
+            self.assertEqual((rc, built["status"], built["indexed"]), (0, "ok", 2), built)
+            progress = state / "index_state.json"
+            known = json.loads(progress.read_bytes())["generations"]
+            self.assertEqual(known[remote], history_store._generation(empty))
+            self.assertNotIn(remote, history_store.load_ledger(cfg, local)["readback"])
+            ledger.unlink()
+            for action in ("reindex", "sync", "reindex"):
+                rc, result = self._run_cli([action])
+                self.assertEqual((rc, result["status"]), (0, "partial"), result)
+                self.assertFalse(result["index"]["current"])
+                pending = json.loads(progress.read_bytes())
+                self.assertEqual((pending["current"], pending["generations"]), (False, known))
+                self.assertNotIn(remote, history_store.load_ledger(cfg, local)["readback"])
+                self.assertFalse((state / ".reindex-staging").exists())
+                self.assertEqual(self._assert_three_tables_consistent(state / "index.sqlite3"), 2)
+            ledger.write_text(json.dumps(empty), encoding="utf-8")
+            rc, done = self._run_cli(["sync"])
+            self.assertEqual((rc, done["status"]), (0, "ok"), done)
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], {remote: known[remote]})
+            self.assertEqual(json.loads(progress.read_bytes())["generations"], known)
+
+    def test_empty_remote_regression_after_index_loss_keeps_receipt_and_generations(self) -> None:
+        with self._library() as (state, cloud, _, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            remote = self._add_remote_session(cloud)
+            rc, initial = self._run_cli(["sync"])
+            self.assertEqual((rc, initial["status"]), (0, "ok"), initial)
+            progress = state / "index_state.json"
+            known = json.loads(progress.read_bytes())["generations"]
+            ack = {remote: known[remote]}
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+            index = state / "index.sqlite3"
+            index.unlink()
+            ledger = cloud / "同步状态" / (remote + ".json")
+            saved = ledger.read_bytes()
+            original = json.loads(saved)
+            self.assertEqual(len(original["docs"]), 1)
+            ledger.write_text(json.dumps({**original, "docs": {}}), encoding="utf-8")
+            self.assertEqual(history_store.load_ledger(cfg, remote)["docs"], {})
+            for action in ("sync", "reindex"):
+                rc, result = self._run_cli([action])
+                self.assertEqual((rc, result["status"]), (0, "partial"), result)
+                self.assertFalse(result["index"]["current"])
+                self.assertFalse(index.exists())
+                self.assertFalse((state / ".reindex-staging").exists())
+                pending = json.loads(progress.read_bytes())
+                self.assertEqual((pending["current"], pending["generations"]), (False, known))
+                self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+            ledger.write_bytes(saved)
+            rc, done = self._run_cli(["sync"])
+            self.assertEqual((rc, done["status"], done["written"]), (0, "ok", 0), done)
+            self.assertEqual(self._assert_three_tables_consistent(index), 3)
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+            self.assertEqual(json.loads(progress.read_bytes())["generations"], known)
+            rc, found = self._run_cli(["search", "REMOTE_TOK_777"])
+            self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1))
+
+    def test_reindex_recovers_corruption_beyond_first_docs_page(self) -> None:
+        """首条记录可读不代表整表可读。只破坏隔离库中 docs 根页的最右子页。"""
+        with self._library(count=75) as (state, _, _, _):
+            index = state / "index.sqlite3"
+            with closing(sqlite3.connect(index)) as db:
+                page_size, = db.execute("PRAGMA page_size").fetchone()
+                root, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='docs'").fetchone()
+                original = db.execute("SELECT path, body FROM docs ORDER BY path").fetchall()
+            self.assertEqual(len(original), 75)
+            raw = bytearray(index.read_bytes())
+            self.assertGreater(root, 1)
+            offset = (root - 1) * page_size
+            # SQLite 表的内部页类型为 0x05，页首偏移 8 处存放最右子页的大端页号。
+            self.assertEqual(raw[offset], 0x05)
+            right = int.from_bytes(raw[offset + 8:offset + 12], "big")
+            self.assertTrue(1 < right <= len(raw) // page_size and right != root)
+            raw[(right - 1) * page_size] = 0
+            index.write_bytes(raw)
+            sql = "SELECT path,rowid,signature,owner FROM docs"
+            with closing(sqlite3.connect(index)) as db:
+                self.assertIsNotNone(db.execute(sql + " LIMIT 1").fetchone())
+                with self.assertRaises(sqlite3.DatabaseError) as raised:
+                    db.execute(sql).fetchall()
+                self.assertEqual(raised.exception.sqlite_errorcode & 0xFF, sqlite3.SQLITE_CORRUPT)
+            rc, done = self._run_cli(["reindex"])
+            self.assertEqual((rc, done["status"]), (0, "ok"), done)
+            self.assertTrue(done["index"]["current"])
+            self.assertEqual(self._assert_three_tables_consistent(index), 75)
+            with closing(sqlite3.connect(index)) as db:
+                self.assertEqual(db.execute("SELECT path, body FROM docs ORDER BY path").fetchall(), original)
+            self.assertEqual((state / ".index-quarantine/index.sqlite3").read_bytes(), raw)
+            self.assertFalse((state / ".reindex-staging").exists())
+
+    def test_continuously_changing_external_database_retries_only_in_snapshot(self) -> None:
+        with self._library() as (state, _, home, _):
+            source = home / ".codex/codex.db"
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("CREATE TABLE messages(thread_id TEXT, role TEXT, content TEXT)")
+            original = source.read_bytes()
+            workspace = state / ".ext-sqlite-snap"
+            copies = []
+            copy = core._copy_sqlite_member
+
+            def change_after_copy(src, dst, **kwargs):
+                copied = copy(src, dst, **kwargs)
+                if src == source:
+                    self.assertEqual(dst.parent, workspace)
+                    self.assertEqual(dst.read_bytes(), original)
+                    copies.append(copied)
+                    # 每次复制完成后推进隔离源库的修改时间，触发复制前后文件属性不一致。
+                    st = source.stat()
+                    os.utime(source, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+                return copied
+
+            with (
+                mock.patch.object(core, "_copy_sqlite_member", side_effect=change_after_copy),
+                mock.patch.object(core, "readonly_sqlite_snapshot", wraps=core.readonly_sqlite_snapshot) as snapshot,
+            ):
+                rc, result = self._run_cli(["sync"])
+            self.assertEqual(copies, [len(original), len(original)])
+            self.assertEqual(snapshot.call_count, 1)
+            self.assertEqual((rc, result["status"]), (0, "partial"), result)
+            self.assertEqual(result["issues"]["sqlite_source_changed"], 1)
+            self.assertFalse(result["archive"]["confirmed"])
+            self.assertEqual(source.read_bytes(), original)
+            self.assertFalse(workspace.exists())
+            rc, stable = self._run_cli(["sync"])
+            self.assertEqual((rc, stable["status"]), (0, "ok"), stable)
+            self.assertFalse(workspace.exists())
+
+    def test_remote_nonempty_rollback_after_index_loss_keeps_verified_receipt(self) -> None:
+        with self._library() as (state, cloud, _, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            remote = self._add_remote_session(cloud)
+            ledger = cloud / "同步状态" / (remote + ".json")
+            previous = ledger.read_bytes()
+            self.assertEqual(len(json.loads(previous)["docs"]), 1)
+            second = state.parent / "second"
+            other = second / "fake_home"
+            src = other / ".claude/projects/p_main"
+            extra = (src / "sess-000.jsonl").read_text(encoding="utf-8").replace("sess-000", "sess-888")
+            (src / "sess-888.jsonl").write_text(extra.replace("REMOTE_TOK_777", "REMOTE_TOK_888"), encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, self._iso_env(second, second / "state_dir", other)),
+                mock.patch.object(Path, "home", return_value=other),
+            ):
+                rc, added = self._run_cli(["sync"])
+                self.assertEqual((rc, added["status"], added["written"]), (0, "ok", 1), added)
+            latest = ledger.read_bytes()
+            self.assertEqual(len(json.loads(latest)["docs"]), 2)
+            rc, initial = self._run_cli(["sync"])
+            self.assertEqual((rc, initial["status"]), (0, "ok"), initial)
+            index = state / "index.sqlite3"
+            self.assertEqual(self._assert_three_tables_consistent(index), 4)
+            progress = state / "index_state.json"
+            known = json.loads(progress.read_bytes())["generations"]
+            ack = {remote: history_store._generation(json.loads(latest))}
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+
+            # 旧清单来自真实的上一次交付，仍有一条可验证的正文。
+            index.unlink()
+            ledger.write_bytes(previous)
+            self.assertEqual(len(history_store.load_ledger(cfg, remote)["docs"]), 1)
+            for action in ("sync", "reindex"):
+                rc, result = self._run_cli([action])
+                self.assertEqual((rc, result["status"]), (0, "partial"), result)
+                self.assertFalse(result["index"]["current"])
+                self.assertFalse(index.exists())
+                self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+                self.assertEqual(json.loads(progress.read_bytes())["generations"], known)
+            ledger.write_bytes(latest)
+            rc, restored = self._run_cli(["sync"])
+            self.assertEqual((rc, restored["status"], restored["written"]), (0, "ok", 0), restored)
+            self.assertEqual(self._assert_three_tables_consistent(index), 4)
+            for token in ("REMOTE_TOK_777", "REMOTE_TOK_888"):
+                rc, found = self._run_cli(["search", token])
+                self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1), token)
+
+    def test_unbound_wsl_host_limits_accumulated_pending_bytes(self) -> None:
+        with self._library(count=1) as (state, cloud, home, _):
+            src = home / ".claude/projects/p_main"
+            first = src / "sess-000.jsonl"
+            sample = first.read_text(encoding="utf-8").replace("INIT_TOK_000", "WSL_BURST_000")
+            first.write_text(sample, encoding="utf-8")
+            visible = home.as_posix().replace(" ", r"\040")
+            pending = state / "pending"
+            cloud_before = self._snapshot_tree(cloud)
+            with (
+                mock.patch.object(cae_history, "_detect_side", return_value="wsl"),
+                mock.patch.dict(os.environ, {"UGUARD_HISTORY_HOST_MOUNT": ""}),
+                mock.patch.object(history_store, "_read_proc_mountinfo", return_value=(
+                    f"80 36 0:50 / {visible} rw - drvfs E:\\ rw\n"
+                )),
+                mock.patch.object(history_store, "_volume_capacity_and_free", return_value=(1 << 40, 1 << 39)),
+                mock.patch.object(history_store, "check_destination", return_value=False),
+            ):
+                rc, seeded = self._run_cli(["sync"])
+                self.assertEqual((rc, seeded["status"], seeded["pending"]), (0, "offline", 1), seeded)
+                packet, = pending.glob("*.json")
+                saved = json.loads(packet.read_bytes())["body"]
+                size = packet.stat().st_size
+                # 实测一份暂存记录的字节数。五份等长输入各自低于门限，累计写入必然超限。
+                limit = size * 5 // 2
+                for i in range(1, 5):
+                    text = sample.replace("sess-000", f"sess-{i:03d}").replace("WSL_BURST_000", f"WSL_BURST_{i:03d}")
+                    (src / f"sess-{i:03d}.jsonl").write_text(text, encoding="utf-8")
+                with mock.patch.object(history_store, "_WSL_SMALL_WRITE_BYTES", limit):
+                    for _ in range(2):
+                        rc, result = self._run_cli(["sync"])
+                        self.assertEqual((rc, result["status"]), (0, "offline"), result)
+                        sizes = [p.stat().st_size for p in pending.glob("*.json")]
+                        self.assertEqual(result["pending"], len(sizes))
+                        self.assertLessEqual(sum(sizes), limit)
+                        self.assertIn("host_disk_unknown", result["issues"])
+                        self.assertEqual(json.loads(packet.read_bytes())["body"], saved)
+                self.assertEqual(self._snapshot_tree(cloud), cloud_before)
+            rc, done = self._run_cli(["sync"])
+            self.assertEqual((rc, done["status"], done["pending"]), (0, "ok", 0), done)
+            for i in range(5):
+                rc, found = self._run_cli(["search", f"WSL_BURST_{i:03d}"])
+                self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1))
+
+    def _seed_opencode_day(self, home: Path, project: Path) -> Path:
+        """一个 OpenCode 会话在同一天内有两条带可见正文的消息。"""
+        path = Path(os.environ["OPENCODE_DATA_DIR"]) / "opencode.db"
+        self.assertTrue(path.is_relative_to(home))
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER);
+                CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE session_part(message_id TEXT, session_id TEXT, data TEXT);
+                INSERT INTO session_message VALUES('m1', 'oc-day', 1797724800000, '{"role":"user"}');
+                INSERT INTO session_message VALUES('m2', 'oc-day', 1797724801000, '{"role":"assistant"}');
+                INSERT INTO session_part VALUES('m1', 'oc-day', '{"type":"text","text":"OC_FIRST_TOKEN"}');
+                INSERT INTO session_part VALUES('m2', 'oc-day', '{"type":"text","text":"OC_SECOND_TOKEN"}');
+            """)
+            db.execute("INSERT INTO session_v2 VALUES ('oc-day', ?, 1797724800000)", (str(project),))
+            db.commit()
+        return path
+
+    def test_opencode_orphan_visible_part_preserves_complete_session(self) -> None:
+        with self._library(count=1) as (state, cloud, home, project):
+            source = self._seed_opencode_day(home, project)
+            rc, initial = self._run_cli(["sync"])
+            self.assertEqual((rc, initial["status"], initial["written"]), (0, "ok", 1), initial)
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            confirmed = history_store.load_ledger(cfg, local)
+            rel, = (p for p, row in confirmed["docs"].items() if row["client"] == "opencode")
+            original = (cloud / rel).read_bytes()
+            self.assertIn(b"OC_FIRST_TOKEN", original)
+            self.assertIn(b"OC_SECOND_TOKEN", original)
+            with closing(sqlite3.connect(source)) as db:
+                missing = db.execute("SELECT * FROM session_message WHERE id='m2'").fetchone()
+                self.assertEqual(db.execute("DELETE FROM session_message WHERE id='m2'").rowcount, 1)
+                db.commit()
+                self.assertEqual(db.execute("SELECT message_id FROM session_part ORDER BY rowid").fetchall(),
+                                 [("m1",), ("m2",)])
+            rc, failed = self._run_cli(["sync"])
+            self.assertEqual((rc, failed["status"]), (0, "partial"), failed)
+            self.assertTrue(failed["issues"])
+            self.assertFalse(failed["archive"]["confirmed"])
+            self.assertEqual((failed["written"], failed["pending"]), (0, 0))
+            self.assertEqual((cloud / rel).read_bytes(), original)
+            self.assertEqual(history_store.load_ledger(cfg, local), confirmed)
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("INSERT INTO session_message VALUES(?,?,?,?)", missing)
+                db.commit()
+            rc, restored = self._run_cli(["sync"])
+            self.assertEqual((rc, restored["status"], restored["written"]), (0, "ok", 0), restored)
+            self.assertTrue(restored["archive"]["confirmed"])
+            self.assertEqual(self._assert_three_tables_consistent(state / "index.sqlite3"), 2)
+            for token in ("OC_FIRST_TOKEN", "OC_SECOND_TOKEN"):
+                rc, found = self._run_cli(["search", token])
+                self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1), token)
+
+    def test_reclassification_survives_unrelated_read_failure_after_timestamp_change(self) -> None:
+        with self._library(count=1) as (state, cloud, home, project):
+            child = project / "sub"
+            child.mkdir()
+            self._seed_opencode_day(home, child)
+            self.assertEqual(self._run_cli(["sync"])[1]["status"], "ok")
+            rc, moved = self._run_cli(["init", "--dest", str(cloud.parent), "--device", "lab",
+                                       "--project", f"child={child}"])
+            self.assertEqual((rc, moved["status"], moved["observations"]["project_reclassified"]), (0, "ok", 1))
+            cfg = history_core._config(state)
+            docs = history_store.load_ledger(cfg, history_store.owner(cfg))["docs"]
+            old, = (p for p, row in docs.items() if "reclassified_to" in row)
+            target = docs[old]["reclassified_to"]
+            unrelated, = (cloud / p for p, row in docs.items() if row["client"] == "claude")
+            index = state / "index.sqlite3"
+
+            def check_classification():
+                with closing(sqlite3.connect(index)) as db:
+                    revisions = dict(db.execute("SELECT path, revision FROM docs WHERE client='opencode'"))
+                self.assertEqual(revisions, {old: 2, target: 0})
+                rc, found = self._run_cli(["search", "OC_FIRST_TOKEN"])
+                self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1), found)
+                self.assertEqual(found["items"][0]["path"], target)
+
+            check_classification()
+            info = (cloud / old).stat()
+            os.utime(cloud / old, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+            self.assertNotEqual((cloud / old).stat().st_mtime_ns, info.st_mtime_ns)
+            regular = history_store.regular
+
+            def fail_unrelated(path, **kwargs):
+                if path == unrelated:
+                    raise OSError(errno.EIO, "同一来源的其他正文暂时不可读")
+                return regular(path, **kwargs)
+
+            with mock.patch.object(history_store, "regular", side_effect=fail_unrelated):
+                rc, partial = self._run_cli(["sync"])
+            self.assertEqual((rc, partial["status"]), (0, "partial"), partial)
+            self.assertIn("unverified_cloud_document", partial["issues"])
+            self.assertFalse(partial["index"]["current"])
+            rc, restored = self._run_cli(["sync"])
+            self.assertEqual((rc, restored["status"], restored["written"]), (0, "ok", 0), restored)
+            self.assertTrue(restored["index"]["current"])
+            check_classification()
+            self.assertEqual(self._assert_three_tables_consistent(index), 3)
+
+    def test_offline_rewrites_recover_after_body_write_and_source_reversion(self) -> None:
+        with self._library(count=1) as (state, cloud, home, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            initial = history_store.load_ledger(cfg, local)
+            rel, = initial["docs"]
+            content = cloud / rel
+            original = content.read_bytes()
+            self.assertIn(b"INIT_TOK_000", original)
+            source = home / ".claude/projects/p_main/sess-000.jsonl"
+            template = source.read_text(encoding="utf-8")
+            pending = state / "pending"
+            with mock.patch.object(history_store, "check_destination", return_value=False):
+                for n, token in enumerate(("REWRITE_B_TOKEN", "REWRITE_C_TOKEN"), start=1):
+                    source.write_text(template.replace("INIT_TOK_000", token), encoding="utf-8")
+                    rc, queued = self._run_cli(["sync"])
+                    self.assertEqual((rc, queued["status"], queued["pending"]), (0, "offline", n), queued)
+                    self.assertEqual(content.read_bytes(), original)
+            packets = sorted((json.loads(p.read_bytes()) for p in pending.glob("*.json")), key=lambda p: p["order"])
+            self.assertEqual([p["item"]["path"] for p in packets], [rel, rel])
+            body_b, body_c = (p["body"].encode("utf-8") for p in packets)
+            self.assertIn(b"REWRITE_B_TOKEN", body_b)
+            self.assertIn(b"REWRITE_C_TOKEN", body_c)
+
+            def interrupt_manifest(*args, **kwargs):
+                # 已写入 B，云端清单仍确认 A。此时尚未交付 C。
+                self.assertEqual(content.read_bytes(), body_b)
+                self.assertEqual(history_store.load_ledger(cfg, local), initial)
+                raise OSError(errno.EIO, "正文交付后清单发布中断")
+
+            with mock.patch.object(history_store, "_publish", side_effect=interrupt_manifest) as publish:
+                rc, failed = self._run_cli(["sync"])
+            self.assertEqual(publish.call_count, 1)
+            self.assertEqual((rc, failed["status"], failed["pending"]), (0, "partial", 2), failed)
+            self.assertFalse(failed["archive"]["confirmed"])
+            self.assertEqual(history_store.load_ledger(cfg, local), initial)
+
+            source.write_text(template.replace("INIT_TOK_000", "REWRITE_B_TOKEN"), encoding="utf-8")
+            for _ in range(3):
+                rc, restored = self._run_cli(["sync"])
+                self.assertEqual(rc, 0, restored)
+                if restored["status"] == "ok":
+                    break
+            self.assertEqual((restored["status"], restored["pending"]), ("ok", 0), restored)
+            self.assertTrue(restored["archive"]["confirmed"])
+            self.assertTrue(restored["index"]["current"])
+            self.assertEqual(content.read_bytes(), body_b)
+            confirmed = history_store.load_ledger(cfg, local)
+            revisions = set()
+            for path, row in confirmed["docs"].items():
+                body = (cloud / path).read_bytes()
+                self.assertEqual(hashlib.sha256(body).hexdigest(), row["sha256"])
+                if row.get("revision"):
+                    revisions.add(body)
+                else:
+                    self.assertEqual((path, body), (rel, body_b))
+            self.assertIn(original, revisions)
+            self.assertIn(body_c, revisions)
+            self.assertEqual(self._assert_three_tables_consistent(state / "index.sqlite3"), len(confirmed["docs"]))
+            for token, expected in (("INIT_TOK_000", 0), ("REWRITE_B_TOKEN", 1), ("REWRITE_C_TOKEN", 0)):
+                rc, found = self._run_cli(["search", token])
+                self.assertEqual((rc, found["status"], found["count"]), (0, "ok", expected), token)
+            rc, stable = self._run_cli(["sync"])
+            self.assertEqual((rc, stable["status"], stable["written"], stable["pending"]), (0, "ok", 0, 0), stable)
+            self.assertEqual(history_store.load_ledger(cfg, local), confirmed)
+
+    def test_staging_cleanup_preserves_same_name_replacement_after_validation(self) -> None:
+        with self._library() as (state, _, _, _):
+            cfg = history_core._config(state)
+            slot = history_store._recover_or_prepare_staging(state, cfg, prepare=True)
+            member = slot / "index.sqlite3"
+            member.write_bytes(b"managed")
+            other = state / "separate"
+            other.write_bytes(b"foreign")
+            replacement = other.stat()
+            self.assertFalse(os.path.samestat(member.stat(), replacement))
+            validate = history_store._validate_managed_slot_dir
+            changed = False
+
+            def replace_after_validation(*args, **kwargs):
+                nonlocal changed
+                result = validate(*args, **kwargs)
+                if not changed:
+                    os.replace(other, member)
+                    changed = True
+                return result
+
+            refused = False
+            with mock.patch.object(history_store, "_validate_managed_slot_dir", side_effect=replace_after_validation):
+                try:
+                    history_store._recover_or_prepare_staging(state, cfg, prepare=False)
+                except ValueError:
+                    refused = True
+            self.assertTrue(changed)
+            self.assertTrue(member.is_file(), "校验后换入的同名普通文件不得删除")
+            self.assertTrue(os.path.samestat(member.stat(), replacement))
+            self.assertEqual(member.read_bytes(), b"foreign")
+            self.assertTrue(refused)
+
+    def test_low_space_unchanged_sync_never_rewrites_source_cache(self) -> None:
+        with self._library() as (state, cloud, _, _):
+            cache = state / "sources.json"
+            original = cache.read_bytes()
+            self.assertEqual(len(json.loads(original)), 2)
+            before = cache.stat()
+            archived = self._snapshot_tree(cloud)
+            with (
+                mock.patch.object(history_store, "_volume_capacity_and_free",
+                                  return_value=(1 << 40, history_store.MIN_LOCAL_FREE_RESERVE)),
+                mock.patch.object(history_store, "save", wraps=history_store.save) as saves,
+                mock.patch.object(history_store, "_save_local_bytes", wraps=history_store._save_local_bytes) as writes,
+            ):
+                rc, result = self._run_cli(["sync"])
+            self.assertEqual((rc, result["written"], result["pending"]), (0, 0, 0), result)
+            self.assertTrue(result["archive"]["confirmed"])
+            self.assertFalse(any(call.args[0] == cache for call in writes.call_args_list))
+            self.assertTrue(os.path.samestat(before, cache.stat()))
+            self.assertEqual(cache.stat().st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(cache.read_bytes(), original)
+            self.assertEqual(self._snapshot_tree(cloud), archived)
+            # 无变化时可完全省去缓存保存。若已尝试保存，须报告阻止写入的空间原因。
+            if any(call.args[0] == cache for call in saves.call_args_list) or result["status"] != "ok":
+                self.assertEqual(result["status"], "partial", result)
+                self.assertIn("source_cache_save_failed", result["issues"])
+                self.assertIn("insufficient_disk_space", result["issues"])
+            for token in ("INIT_TOK_000", "INIT_TOK_001"):
+                rc, found = self._run_cli(["search", token])
+                self.assertEqual((rc, found["status"], found["count"]), (0, "ok", 1), token)
+
+    def test_same_day_append_and_equal_count_remote_rollback_after_index_loss(self) -> None:
+        with self._library() as (state, cloud, _, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            remote = self._add_remote_session(cloud)
+            ledger = cloud / "同步状态" / (remote + ".json")
+            earlier = ledger.read_bytes()
+            rel, = json.loads(earlier)["docs"]
+            document = cloud / rel
+            shorter = document.read_bytes()
+            self.assertEqual(self._run_cli(["sync"])[1]["status"], "ok")
+            old_ack = history_store.load_ledger(cfg, local)["readback"][remote]
+            second = state.parent / "second"
+            other = second / "fake_home"
+            with (other / ".claude/projects/p_main/sess-000.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "type": "user", "sessionId": "sess-000", "timestamp": "2026-12-20T00:02:00Z",
+                    "cwd": str(second / "proj_solver"), "message": {"role": "user", "content": "SAME_DAY_APPEND"},
+                }) + "\n")
+            with (
+                mock.patch.dict(os.environ, self._iso_env(second, second / "state_dir", other)),
+                mock.patch.object(Path, "home", return_value=other),
+            ):
+                rc, sent = self._run_cli(["sync"])
+                self.assertEqual((rc, sent["status"], sent["written"]), (0, "ok", 1), sent)
+            latest = ledger.read_bytes()
+            longer = document.read_bytes()
+            self.assertEqual(list(json.loads(latest)["docs"]), [rel])
+            self.assertTrue(longer.startswith(shorter))
+            self.assertIn(b"SAME_DAY_APPEND", longer[len(shorter):])
+            rc, accepted = self._run_cli(["sync"])
+            self.assertEqual((rc, accepted["status"], accepted["index"]["current"]), (0, "ok", True), accepted)
+            ack = {remote: history_store._generation(json.loads(latest))}
+            self.assertNotEqual(ack[remote], old_ack)
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+            self.assertEqual(self._run_cli(["search", "SAME_DAY_APPEND"])[1]["count"], 1)
+
+            # 旧清单的路径和条数不变，所列摘要也与回退后的短正文相符。
+            index = state / "index.sqlite3"
+            index.rename(state.parent / "saved-index.sqlite3")
+            document.write_bytes(shorter)
+            ledger.write_bytes(earlier)
+            for action in ("sync", "reindex"):
+                rc, failed = self._run_cli([action])
+                self.assertEqual((rc, failed["status"]), (0, "partial"), failed)
+                self.assertFalse(failed["index"]["current"])
+                self.assertFalse(index.exists())
+                self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+                progress = json.loads((state / "index_state.json").read_bytes())
+                self.assertEqual(progress["generations"][remote], ack[remote])
+            document.write_bytes(longer)
+            ledger.write_bytes(latest)
+            rc, restored = self._run_cli(["sync"])
+            self.assertEqual((rc, restored["status"], restored["written"]), (0, "ok", 0), restored)
+            self.assertEqual(self._assert_three_tables_consistent(index), 3)
+            self.assertEqual(self._run_cli(["search", "SAME_DAY_APPEND"])[1]["count"], 1)
+
+    def test_scheduled_nested_ext4_under_drvfs_checks_bound_host_volume(self) -> None:
+        with self._library() as (state, _, home, _):
+            outer, guest, host = (p.as_posix().replace(" ", r"\040") for p in (state.parent.parent, state.parent, home))
+            table = (
+                f"80 36 0:50 / {outer} rw - drvfs E:\\ rw\n"
+                f"81 80 8:32 / {guest} rw - ext4 /dev/sdc rw\n"
+                f"82 81 0:51 / {host} rw - drvfs D:\\ rw\n"
+            )
+            checked = []
+
+            def capacity(target, *, allow_parent_fallback=True):
+                checked.append(Path(target))
+                return 1 << 40, 0 if Path(target) == home else 1 << 39
+
+            with (
+                mock.patch.object(cae_history, "_detect_side", return_value="wsl"),
+                mock.patch.dict(os.environ, {"UGUARD_HISTORY_HOST_MOUNT": str(home)}),
+                mock.patch.object(history_store, "_read_proc_mountinfo", return_value=table),
+                mock.patch.object(history_store, "_volume_capacity_and_free", side_effect=capacity),
+                mock.patch.object(history_core, "_documents", wraps=history_core._documents) as scan,
+            ):
+                rc, result = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+            self.assertEqual((rc, result["status"]), (0, "partial"), result)
+            self.assertIn("host_disk_low", result["issues"])
+            self.assertIn(home, checked)
+            scan.assert_not_called()
+            self.assertEqual(self._assert_three_tables_consistent(state / "index.sqlite3"), 2)
+
+    def test_opencode_unresolved_visible_messages_do_not_replace_confirmed_day(self) -> None:
+        for damage in ("missing_session", "invalid_json", "missing_role"):
+            with self.subTest(damage=damage), self._library(count=1) as (state, cloud, home, project):
+                source = self._seed_opencode_day(home, project)
+                with closing(sqlite3.connect(source)) as db:
+                    db.executescript("""
+                        INSERT INTO session_message VALUES('m3','oc-day',1797724802000,'{"role":"system"}');
+                        INSERT INTO session_part VALUES('m3','oc-day','{"type":"text","text":"EXCLUDED_SYSTEM"}');
+                    """)
+                valid = source.read_bytes()
+                rc, initial = self._run_cli(["sync"])
+                self.assertEqual((rc, initial["status"], initial["written"]), (0, "ok", 1), initial)
+                cfg = history_core._config(state)
+                local = history_store.owner(cfg)
+                confirmed = history_store.load_ledger(cfg, local)
+                rel, = (p for p, row in confirmed["docs"].items() if row["client"] == "opencode")
+                original = (cloud / rel).read_bytes()
+                self.assertIn(b"OC_FIRST_TOKEN", original)
+                self.assertIn(b"OC_SECOND_TOKEN", original)
+                self.assertNotIn(b"EXCLUDED_SYSTEM", original)
+                with closing(sqlite3.connect(source)) as db:
+                    if damage == "missing_session":
+                        changed = db.execute("DELETE FROM session_v2 WHERE id='oc-day'")
+                    else:
+                        data = "{" if damage == "invalid_json" else "{}"
+                        changed = db.execute("UPDATE session_message SET data=? WHERE id='m2'", (data,))
+                    self.assertEqual(changed.rowcount, 1)
+                    db.commit()
+                    part, = db.execute("SELECT data FROM session_part WHERE message_id='m2'").fetchone()
+                    self.assertEqual(json.loads(part)["text"], "OC_SECOND_TOKEN")
+                rc, rejected = self._run_cli(["sync"])
+                self.assertEqual((rc, rejected["status"]), (0, "partial"), rejected)
+                self.assertFalse(rejected["archive"]["confirmed"])
+                self.assertTrue(rejected["issues"])
+                self.assertEqual((rejected["written"], rejected["pending"]), (0, 0))
+                self.assertEqual((cloud / rel).read_bytes(), original)
+                self.assertEqual(history_store.load_ledger(cfg, local), confirmed)
+                source.write_bytes(valid)
+                rc, restored = self._run_cli(["sync"])
+                self.assertEqual((rc, restored["status"], restored["written"]), (0, "ok", 0), restored)
+                self.assertEqual(self._run_cli(["search", "OC_SECOND_TOKEN"])[1]["count"], 1)
+                self.assertEqual(self._assert_three_tables_consistent(state / "index.sqlite3"), 2)
+
+    def test_hot_journal_restores_observed_dirty_main_file_page(self) -> None:
+        with self._library() as (state, _, home, _):
+            index = state / "index.sqlite3"
+            before = index.stat()
+            job = """
+import os, sqlite3
+from pathlib import Path
+index = Path(os.environ["UGUARD_HISTORY_STATE_DIR"]) / "index.sqlite3"
+assert index.parent.parent == Path.cwd().parent and index.is_file()
+db = sqlite3.connect(index, isolation_level=None)
+db.executescript("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA cache_size=4; "
+                 "PRAGMA cache_spill=ON; BEGIN IMMEDIATE; UPDATE docs SET body='UNCOMMITTED_HOT_MARKER'; "
+                 "CREATE TABLE spill(payload BLOB);")
+for _ in range(64):
+    db.execute("INSERT INTO spill VALUES(zeroblob(16384))")
+assert db.in_transaction
+os._exit(91)
+"""
+            proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", job], cwd=home,
+                                  capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode, 91, proc.stderr)
+            self.assertGreater((state / "index.sqlite3-journal").stat().st_size, 512)
+            # 恢复前不以 SQLite 打开主库，直接确认未提交的正文已实际写入主文件。
+            self.assertIn(b"UNCOMMITTED_HOT_MARKER", index.read_bytes())
+            rc, done = self._run_cli(["sync"])
+            self.assertEqual((rc, done["status"], done["written"]), (0, "ok", 0), done)
+            self.assertTrue(os.path.samestat(before, index.stat()))
+            self.assertNotIn(b"UNCOMMITTED_HOT_MARKER", index.read_bytes())
+            self.assertEqual(self._assert_three_tables_consistent(index), 2)
+
+    def test_backfill_denied_pending_scan_preserves_nonempty_checkpoint(self) -> None:
+        with self._library() as (state, cloud, home, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            ledger = cloud / "同步状态" / (local + ".json")
+            docs = history_store.load_ledger(cfg, local)["docs"]
+            marker, = state.glob("manifest-*.json")
+            confirmed = marker.read_bytes()
+            self.assertEqual(len(json.loads(confirmed)), 2)
+            ledger.unlink()
+            scan = os.scandir
+            denied = []
+
+            def deny_pending(path="."):
+                if not isinstance(path, int) and core.strip_win_extended_drive(Path(path)) == state / "pending":
+                    denied.append(path)
+                    raise PermissionError(errno.EACCES, "待交付目录暂时不可读")
+                return scan(path)
+
+            host = home.as_posix().replace(" ", r"\040")
+            with (
+                mock.patch.dict(os.environ, {"UGUARD_HISTORY_HOST_MOUNT": str(home)}),
+                mock.patch.object(history_store, "_read_proc_mountinfo", return_value=(
+                    f"78 18 0:22 / {host} rw - drvfs R:\\ rw\n"
+                )),
+            ):
+                with mock.patch.object(os, "scandir", side_effect=deny_pending):
+                    rc, failed = self._run_cli(["backfill"])
+                self.assertTrue(denied)
+                self.assertIn((rc, failed["status"]), ((0, "partial"), (2, "error")), failed)
+                self.assertEqual(marker.read_bytes(), confirmed)
+                if ledger.exists():
+                    self.assertEqual(history_store.load_ledger(cfg, local)["docs"], docs)
+                rc, restored = self._run_cli(["backfill"])
+            self.assertEqual((rc, restored["status"], restored["pending"]), (0, "ok", 0), restored)
+            self.assertEqual(history_store.load_ledger(cfg, local)["docs"], docs)
+            self.assertEqual(json.loads(marker.read_bytes()), json.loads(confirmed))
+            self.assertEqual(self._assert_three_tables_consistent(state / "index.sqlite3"), 2)
+
+    def test_snapshot_copy_enospc_reports_disk_space_for_both_sqlite_clients(self) -> None:
+        for client in ("codex", "opencode"):
+            with self.subTest(client=client), self._library() as (state, _, home, project):
+                if client == "opencode":
+                    source = self._seed_opencode_day(home, project)
+                else:
+                    source = home / ".codex/codex.db"
+                    with closing(sqlite3.connect(source)) as db:
+                        db.execute("CREATE TABLE messages(thread_id TEXT, role TEXT, content TEXT)")
+                original = source.read_bytes()
+                with mock.patch.object(core, "_copy_sqlite_member",
+                                       side_effect=OSError(errno.ENOSPC, "模拟快照复制时空间耗尽")) as copy:
+                    rc, result = self._run_cli(["sync"])
+                self.assertTrue(copy.called)
+                self.assertEqual(copy.call_args.args[0], source)
+                self.assertEqual((rc, result["status"]), (0, "partial"), result)
+                self.assertIn("insufficient_disk_space", result["issues"])
+                self.assertFalse(result["archive"]["confirmed"])
+                self.assertEqual(source.read_bytes(), original)
+                self.assertFalse((state / ".ext-sqlite-snap").exists())
+                rc, restored = self._run_cli(["sync"])
+                self.assertEqual((rc, restored["status"]), (0, "ok"), restored)
+                self.assertTrue(restored["archive"]["confirmed"])
+
+    def test_opencode_malformed_text_parts_preserve_confirmed_day_and_receipt(self) -> None:
+        for data, valid in (
+            (None, False),
+            ("", False),
+            ('{}', False),
+            ('{"text":"OC_SECOND_TOKEN"}', False),
+            ('{"type":"text"}', False),
+            ('{"type":"text","text":42}', False),
+            ('{"type":"text","text":', False),
+            ('{"type":"text","text":""}', True),
+            ('{"type":"text","hidden":true,"text":"HIDDEN_PART_TOKEN"}', True),
+            ('{"type":"step-start"}', True),
+        ):
+            with self.subTest(data=data), self._library(count=1) as (state, cloud, home, project):
+                remote = self._add_remote_session(cloud)
+                source = self._seed_opencode_day(home, project)
+                rc, initial = self._run_cli(["sync"])
+                self.assertEqual((rc, initial["status"], initial["written"]), (0, "ok", 1), initial)
+                cfg = history_core._config(state)
+                local = history_store.owner(cfg)
+                confirmed = history_store.load_ledger(cfg, local)
+                self.assertIn(remote, confirmed["readback"])
+                rel, = (p for p, row in confirmed["docs"].items() if row["client"] == "opencode")
+                document = cloud / rel
+                original = document.read_bytes()
+                self.assertIn(b"OC_FIRST_TOKEN", original)
+                self.assertIn(b"OC_SECOND_TOKEN", original)
+                with closing(sqlite3.connect(source)) as db:
+                    update = "UPDATE session_part SET data=? WHERE message_id='m2'"
+                    old, = db.execute("SELECT data FROM session_part WHERE message_id='m2'").fetchone()
+                    self.assertEqual(db.execute(update, (data,)).rowcount, 1)
+                    db.commit()
+                rc, result = self._run_cli(["sync"])
+                if valid:
+                    self.assertEqual((rc, result["status"], result["archive"]["confirmed"]), (0, "ok", True), result)
+                    self.assertNotIn(b"HIDDEN_PART_TOKEN", document.read_bytes())
+                    continue
+                self.assertEqual((rc, result["status"]), (0, "partial"), result)
+                self.assertFalse(result["archive"]["confirmed"])
+                self.assertTrue(result["issues"])
+                self.assertEqual((result["written"], result["pending"]), (0, 0))
+                self.assertEqual(document.read_bytes(), original)
+                self.assertEqual(history_store.load_ledger(cfg, local), confirmed)
+                with closing(sqlite3.connect(source)) as db:
+                    db.execute(update, (old,))
+                    db.commit()
+                rc, restored = self._run_cli(["sync"])
+                self.assertEqual((rc, restored["status"], restored["written"]), (0, "ok", 0), restored)
+                self.assertEqual(self._run_cli(["search", "OC_SECOND_TOKEN"])[1]["count"], 1)
+
+    def test_one_pending_read_error_cannot_make_offline_rewrite_current_after_reversion(self) -> None:
+        with self._library(count=1) as (state, cloud, home, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            rel, = history_store.load_ledger(cfg, local)["docs"]
+            document = cloud / rel
+            body_a = document.read_bytes()
+            source = home / ".claude/projects/p_main/sess-000.jsonl"
+            original = source.read_bytes()
+            source.write_bytes(original.replace(b"INIT_TOK_000", b"OFFLINE_VERSION_B"))
+            with mock.patch.object(history_store, "check_destination", return_value=False):
+                rc, queued = self._run_cli(["sync"])
+            self.assertEqual((rc, queued["status"], queued["pending"]), (0, "offline", 1), queued)
+            packet, = (state / "pending").glob("*.json")
+            body_b = json.loads(packet.read_bytes())["body"].encode("utf-8")
+            self.assertIn(b"OFFLINE_VERSION_B", body_b)
+            self.assertEqual(document.read_bytes(), body_a)
+            source.write_bytes(original)
+            read = history_store.read_json
+            injected = False
+
+            def fail_once(path, **kwargs):
+                nonlocal injected
+                if path == packet and not injected:
+                    injected = True
+                    raise OSError(errno.EIO, "首次读取离线暂存项失败")
+                return read(path, **kwargs)
+
+            with mock.patch.object(history_store, "read_json", side_effect=fail_once):
+                rc, first = self._run_cli(["sync"])
+            self.assertTrue(injected)
+            self.assertEqual(rc, 0, first)
+            if first["status"] == "ok" or first["archive"]["confirmed"]:
+                self.assertEqual(document.read_bytes(), body_a, "原件已回到 A，不能将离线版本 B 确认为当前正文")
+            rc, restored = self._run_cli(["sync"])
+            self.assertEqual((rc, restored["status"], restored["pending"]), (0, "ok", 0), restored)
+            self.assertTrue(restored["archive"]["confirmed"])
+            self.assertEqual(document.read_bytes(), body_a)
+            docs = history_store.load_ledger(cfg, local)["docs"]
+            self.assertEqual(docs[rel]["sha256"], hashlib.sha256(body_a).hexdigest())
+            self.assertIn(body_b, {(cloud / path).read_bytes() for path, row in docs.items() if row.get("revision")})
+            self.assertEqual(self._run_cli(["search", "INIT_TOK_000"])[1]["count"], 1)
+            self.assertEqual(self._run_cli(["search", "OFFLINE_VERSION_B"])[1]["count"], 0)
+
+    def test_oversize_readback_rejected_before_manifest_or_intent_write(self) -> None:
+        with self._library(count=4) as (state, cloud, _, _):
+            cfg = history_core._config(state)
+            local = history_store.owner(cfg)
+            remote = self._add_remote_session(cloud)
+            rc, built = self._run_cli(["reindex"])
+            self.assertEqual((rc, built["status"]), (0, "ok"), built)
+            ledger = cloud / "同步状态" / (local + ".json")
+            original = ledger.read_bytes()
+            before = ledger.stat()
+            limit = len(original)
+            checkpoint, = state.glob("manifest-*.json")
+            previous = checkpoint.read_bytes()
+            intent = checkpoint.with_suffix(".publishing")
+            self.assertFalse(intent.exists())
+            ack = {remote: history_store._generation(history_store.load_ledger(cfg, remote))}
+            proposed = {**json.loads(original), "readback": ack}
+            self.assertGreater(len(json.dumps(proposed, ensure_ascii=False).encode("utf-8")), limit)
+            # 同步调整函数定义时已绑定的读取默认值，构造原清单恰好可读、增加回执后超限的边界。
+            with (
+                mock.patch.object(history_store, "MAX_DOCUMENT", limit),
+                mock.patch.dict(history_store.read_json.__kwdefaults__, {"max_bytes": limit}),
+                mock.patch.object(history_store.read_bytes, "__defaults__", (limit,)),
+                mock.patch.object(history_store, "save", wraps=history_store.save) as saves,
+            ):
+                self.assertEqual(history_store.load_ledger(cfg, local), json.loads(original))
+                rc, result = self._run_cli(["sync"])
+                self.assertEqual((rc, result["status"], result["readback"]["status"]), (0, "partial", "deferred"), result)
+                self.assertTrue(result["issues"])
+                self.assertEqual(ledger.stat().st_size, limit)
+                self.assertTrue(os.path.samestat(before, ledger.stat()))
+                self.assertEqual(ledger.read_bytes(), original)
+                self.assertEqual(history_store.load_ledger(cfg, local), json.loads(original))
+                self.assertFalse(any(call.args[0] == intent for call in saves.call_args_list))
+                self.assertFalse(intent.exists())
+                self.assertEqual(checkpoint.read_bytes(), previous)
+            rc, restored = self._run_cli(["sync"])
+            self.assertEqual((rc, restored["status"], restored["written"]), (0, "ok", 0), restored)
+            self.assertEqual(history_store.load_ledger(cfg, local)["readback"], ack)
+
+    def test_opencode_inline_text_validation_preserves_confirmed_day_and_receipt(self) -> None:
+        for payload, valid in (
+            ({"content": [{"type": "text", "text": 42}]}, False),
+            ({"content": [{"type": "text"}]}, False),
+            ({"text": 42}, False),
+            ({"text": "INLINE_PLAIN"}, True),
+            ({"content": "INLINE_PLAIN"}, True),
+            ({"text": ""}, True),
+            ({"content": [{"type": "step-start"}]}, True),
+            ({"content": [{"type": "text", "hidden": True, "text": "HIDDEN_INLINE"}]}, True),
+        ):
+            with self.subTest(payload=payload), self._library(count=1) as (state, cloud, home, project):
+                remote = self._add_remote_session(cloud)
+                source = self._seed_opencode_day(home, project)
+                initial = {"content": [{"type": "text", "text": "OC_SECOND_TOKEN"}]}
+
+                def write_message(data, *, remove_part=False):
+                    with closing(sqlite3.connect(source)) as db:
+                        if remove_part:
+                            self.assertEqual(db.execute("DELETE FROM session_part WHERE message_id='m2'").rowcount, 1)
+                        raw = json.dumps({"role": "assistant", **data})
+                        self.assertEqual(db.execute("UPDATE session_message SET data=? WHERE id='m2'", (raw,)).rowcount, 1)
+                        db.commit()
+
+                write_message(initial, remove_part=True)
+                rc, first = self._run_cli(["sync"])
+                self.assertEqual((rc, first["status"], first["archive"]["confirmed"]), (0, "ok", True), first)
+                cfg = history_core._config(state)
+                local = history_store.owner(cfg)
+                confirmed = history_store.load_ledger(cfg, local)
+                self.assertIn(remote, confirmed["readback"])
+                rel, = (p for p, row in confirmed["docs"].items() if row["client"] == "opencode")
+                document = cloud / rel
+                original = document.read_bytes()
+                self.assertIn(b"OC_FIRST_TOKEN", original)
+                self.assertIn(b"OC_SECOND_TOKEN", original)
+                write_message(payload)
+                rc, result = self._run_cli(["sync"])
+                if valid:
+                    self.assertEqual((rc, result["status"], result["archive"]["confirmed"]), (0, "ok", True), result)
+                    self.assertNotIn(b"HIDDEN_INLINE", document.read_bytes())
+                    if "INLINE_PLAIN" in payload.values():
+                        self.assertIn(b"INLINE_PLAIN", document.read_bytes())
+                    continue
+                self.assertEqual((rc, result["status"], result["archive"]["confirmed"]), (0, "partial", False), result)
+                self.assertTrue(result["issues"])
+                self.assertEqual((result["written"], result["pending"]), (0, 0))
+                self.assertEqual(document.read_bytes(), original)
+                self.assertEqual(history_store.load_ledger(cfg, local), confirmed)
+                write_message(initial)
+                rc, restored = self._run_cli(["sync"])
+                self.assertEqual((rc, restored["status"], restored["written"]), (0, "ok", 0), restored)
+                self.assertEqual(self._run_cli(["search", "OC_SECOND_TOKEN"])[1]["count"], 1)
+
+    def test_antigravity_stop_defers_large_valid_full_transcript_without_downgrade(self) -> None:
+        with self._library(count=1) as (state, cloud, home, project):
+            sid = "22222222-3333-4444-5555-666666666666"
+            logs = home / ".gemini/antigravity/brain" / sid / ".system_generated/logs"
+            logs.mkdir(parents=True)
+            compact = logs / "transcript.jsonl"
+            full = logs / "transcript_full.jsonl"
+
+            def line(i, text):
+                return (json.dumps({
+                    "step_index": i, "type": "USER_INPUT", "timestamp": f"2026-12-19T08:00:{i:02d}Z",
+                    "cwd": str(project), "content": f"<USER_REQUEST>{text}</USER_REQUEST>",
+                }) + "\n").encode("utf-8")
+
+            compact.write_bytes(line(0, "COMPACT_ONLY"))
+            full.write_bytes(b"".join(line(i, f"FULL_ONLY_{i}") for i in range(9)))
+            # 全量转录每行均合规，只有文件总量超过 Stop 的快速处理上限。
+            with mock.patch.object(core, "CODEX_META_MAX_LINE_BYTES", 1024):
+                self.assertLess(compact.stat().st_size, 1024)
+                self.assertLess(max(map(len, full.read_bytes().splitlines(keepends=True))), 1024)
+                self.assertGreater(full.stat().st_size, 1024)
+                self.assertTrue(history_core._is_valid_agy_full_transcript(full))
+                rc, first = self._run_cli(["sync"])
+                self.assertEqual((rc, first["status"], first["written"]), (0, "ok", 1), first)
+                cfg = history_core._config(state)
+                ledger = history_store.load_ledger(cfg, history_store.owner(cfg))
+                rel, = (p for p, row in ledger["docs"].items() if row["client"] == "antigravity")
+                self.assertFalse(ledger["docs"][rel].get("revision"))
+                body = (cloud / rel).read_bytes()
+                for i in range(9):
+                    self.assertIn(f"FULL_ONLY_{i}".encode(), body)
+                self.assertNotIn(b"COMPACT_ONLY", body)
+                archived = self._snapshot_tree(cloud)
+                index = state / "index.sqlite3"
+                before = index.read_bytes()
+                rc, stop = self._run_cli(["on-stop", "--client", "antigravity", f"--cwd={project}",
+                                          f"--session-id={sid}", f"--transcript={compact}"])
+                self.assertEqual((rc, stop["status"], stop["written"]), (0, "partial", 0), stop)
+                self.assertIn("deferred_to_sync", stop["issues"])
+                self.assertEqual(self._snapshot_tree(cloud), archived)
+                self.assertEqual(index.read_bytes(), before)
+                rc, again = self._run_cli(["sync"])
+                self.assertEqual((rc, again["status"], again["written"], again["pending"]), (0, "ok", 0, 0), again)
+                self.assertEqual(self._snapshot_tree(cloud), archived)
+                self.assertEqual(self._assert_three_tables_consistent(index), 2)
+                self.assertEqual(self._run_cli(["search", "FULL_ONLY_8"])[1]["count"], 1)
+                self.assertEqual(self._run_cli(["search", "COMPACT_ONLY"])[1]["count"], 0)
+
+    def test_snapshot_member_validation_precedes_cleanup(self) -> None:
+        with self._library() as (state, _, home, _):
+            src = home / "source.db"
+            with closing(sqlite3.connect(src)) as db:
+                db.execute("CREATE TABLE example(n)")
+            ws = state / ".ext-sqlite-snap"
+            with self.assertRaises(ValueError):
+                with core.readonly_sqlite_snapshot(src, workspace_dir=ws) as snap:
+                    db_copy = Path(snap.execute("PRAGMA database_list").fetchone()[2])
+                    foreign = db_copy.with_name("unrelated.txt")
+                    foreign.write_bytes(b"keep")
+            self.assertEqual(foreign.read_bytes(), b"keep")
+            self.assertTrue(db_copy.exists())
+            with self.assertRaises(ValueError):
+                with core.readonly_sqlite_snapshot(src, workspace_dir=ws):
+                    self.fail("不得复用含未登记文件的快照目录")
+            self.assertEqual(foreign.read_bytes(), b"keep")
+            foreign.unlink()
+            with core.readonly_sqlite_snapshot(src, workspace_dir=ws) as snap:
+                self.assertEqual(snap.execute("SELECT count(*) FROM example").fetchone(), (0,))
+            self.assertFalse(ws.exists())
+
+    def test_snapshot_retry_holds_one_copy(self) -> None:
+        with self._library() as (state, _, home, _):
+            src = home / "source.db"
+            with closing(sqlite3.connect(src)) as db:
+                db.execute("CREATE TABLE example(n)")
+            ws = state / ".ext-sqlite-snap"
+            signatures = core._sqlite_stat_sig
+            samples = []
+
+            def change_once(path, *, optional):
+                sig = signatures(path, optional=optional)
+                if path == src:
+                    samples.append(sum(p.stat().st_size == src.stat().st_size for p in ws.rglob("*") if p.is_file()))
+                    if len(samples) == 2:
+                        return sig[0], sig[1] + 1, sig[2]
+                return sig
+
+            with mock.patch.object(core, "_sqlite_stat_sig", side_effect=change_once):
+                with core.readonly_sqlite_snapshot(src, workspace_dir=ws) as snap:
+                    self.assertEqual(snap.execute("SELECT count(*) FROM example").fetchone(), (0,))
+            self.assertGreaterEqual(len(samples), 4)
+            self.assertEqual(max(samples), 1)
+            self.assertFalse(ws.exists())
+
+    def test_unowned_recovery_inputs_are_preserved(self) -> None:
+        with self._library() as (state, _, _, _):
+            idx = state / "index.sqlite3"
+            cfg = history_core._config(state)
+            note = state / "pending/.staging-note.tmp"
+            note.write_bytes(b"keep")
+            self.assertEqual(self._run_cli(["sync"])[1]["status"], "ok")
+            self.assertEqual(note.read_bytes(), b"keep")
+            slot = state / ".reindex-staging"
+            slot.mkdir()
+            self.assertEqual(self._run_cli(["reindex"])[0], 2)
+            self.assertTrue(slot.is_dir())
+            (slot / "owner.json").write_text(json.dumps({
+                "schema": 1, "state_id": history_store._state_owner_digest(state), "purpose": "cae-history-reindex",
+            }), encoding="utf-8")
+            before = self._snapshot_tree(slot)
+            self.assertEqual(self._run_cli(["reindex"])[0], 2)
+            self.assertEqual(self._snapshot_tree(slot), before)
+            (slot / "owner.json").unlink()
+            slot.rmdir()
+            intent = state / ".index-publish.json"
+            history_store.save(intent, {
+                "schema": 1, "purpose": "cae-history-index-publish", "state_id": history_store._state_owner_digest(state),
+                "library": cfg["library"], "phase": "unknown",
+            })
+            self.assertEqual(self._run_cli(["reindex"])[0], 2)
+            self.assertTrue(intent.is_file())
+            intent.unlink()
+            idx.unlink()
+            journal = state / "index.sqlite3-journal"
+            journal.write_bytes(b"orphan")
+            self.assertEqual(self._run_cli(["reindex"])[0], 2)
+            self.assertEqual(journal.read_bytes(), b"orphan")
+            self.assertFalse(idx.exists())
+
+    def test_interrupted_packet_and_marker_writes_use_one_bounded_slot(self) -> None:
+        with self._library() as (state, cloud, home, _):
+            idx = state / "index.sqlite3"
+            original = os.replace
+            interrupted = []
+            transcript = next((home / ".claude/projects").rglob("*.jsonl"))
+            before = self._snapshot_tree(cloud)
+
+            def interrupt(src, dst):
+                if Path(dst).parent.name == "pending":
+                    interrupted.append(Path(src))
+                    raise KeyboardInterrupt()
+                return original(src, dst)
+
+            for turn in range(3):
+                with transcript.open("a", encoding="utf-8") as fp:
+                    fp.write(json.dumps({"type": "user", "timestamp": "2026-12-20T11:00:00Z",
+                                         "message": {"role": "user", "content": f"追加第 {turn} 条"}}) + "\n")
+                with mock.patch("os.replace", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                    self._run_cli(["sync"])
+                self.assertEqual(self._snapshot_tree(cloud), before)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 2)
+            self.assertEqual(len(interrupted), 3)
+            self.assertEqual(len(set(interrupted)), 1)
+            self.assertEqual(self._run_cli(["sync"])[1]["status"], "ok")
+            self.assertFalse(interrupted[-1].exists())
+            self.assertEqual(self._run_cli(["search", "追加第 2 条"])[1]["count"], 1)
+
+    def test_index_replacement_does_not_quarantine_transient_failure(self) -> None:
+        with self._library() as (state, _, _, _):
+            original = (state / "index.sqlite3").read_bytes()
+            for error in ("database is locked", "disk I/O error", "unable to open database file"):
+                with self.subTest(error=error), mock.patch.object(
+                    history_store, "_open_readonly", side_effect=sqlite3.OperationalError(error)
+                ):
+                    rc, result = self._run_cli(["reindex"])
+                    self.assertEqual(rc, 2, result)
+                    self.assertFalse((state / ".index-quarantine").exists())
+                    self.assertEqual((state / "index.sqlite3").read_bytes(), original)
+
+    def test_missing_mountinfo_never_trusts_guest_directory(self) -> None:
+        with self._library() as (state, _, home, _):
+            with (
+                mock.patch.dict(os.environ, {"UGUARD_HISTORY_HOST_MOUNT": str(home)}),
+                mock.patch.object(history_store, "_read_proc_mountinfo", return_value=""),
+                mock.patch.object(history_store, "_volume_capacity_and_free", return_value=(1 << 40, 1 << 39)),
+            ):
+                with self.assertRaises(history_store.StorageBudgetError) as cm:
+                    history_store.check_storage_budget(state, {}, side="wsl", required_bytes=4096, scheduled=True)
+                self.assertEqual(cm.exception.reason, "host_disk_unknown")
+
+    def test_dry_run_active_wal_never_spills_to_disk(self) -> None:
+        with self._library() as (state, cloud, home, _):
+            src = home / ".local/share/opencode/opencode.db"
+            with closing(sqlite3.connect(src)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+                db.execute("PRAGMA wal_autocheckpoint=0")
+                db.execute("CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT)")
+                db.commit()
+                self.assertGreater(src.with_name("opencode.db-wal").stat().st_size, 32)
+                roots = (state, cloud, home)
+                before = [self._snapshot_tree(p) for p in roots]
+                with (
+                    mock.patch("tempfile.mkdtemp", side_effect=AssertionError("预演禁止新建磁盘快照")),
+                    mock.patch.object(core, "readonly_sqlite_snapshot", side_effect=AssertionError("预演禁止复制外部库")),
+                ):
+                    for cmd in ("sync", "backfill"):
+                        rc, res = self._run_cli([cmd, "--dry-run"])
+                        self.assertEqual((rc, res["status"]), (0, "partial"), res)
+                        self.assertIn("sqlite_preview_requires_snapshot", res["issues"])
+                self.assertEqual([self._snapshot_tree(p) for p in roots], before)
+
+    def test_two_devices_index_and_readback_progress(self) -> None:
+        with self._library() as (state, cloud, _, _):
+            cfg = history_core._config(state)
+            with tempfile.TemporaryDirectory(prefix="hist-device-b-") as tmp:
+                base = Path(tmp).resolve()
+                _, remote_state, other, project = self._setup_workspace(base, initial_sessions=1)
+                with (
+                    mock.patch.dict(os.environ, self._iso_env(base, remote_state, other)),
+                    mock.patch.object(Path, "home", return_value=other),
+                ):
+                    rc, remote = self._run_cli([
+                        "init", "--dest", str(cloud.parent), "--device", "remote", "--project", f"other={project}",
+                        "--expect-library-sha256", hashlib.sha256((cloud / "library.json").read_bytes()).hexdigest(),
+                    ])
+                    self.assertEqual((rc, remote["status"]), (0, "ok"), remote)
+                    remote_id = history_store.owner(history_core._config(remote_state))
+            self.assertFalse(self._run_cli(["status"])[1]["index_current"])
+            ledger = history_store.load_ledger(cfg, remote_id)
+            expected = history_store._generation(ledger)
+            local_id = history_store.owner(cfg)
+            with mock.patch.object(history_store, "mark_index_current", side_effect=OSError(errno.EIO, "state")):
+                _, failed = self._run_cli(["sync"])
+            self.assertEqual(failed["status"], "partial")
+            self.assertNotIn(remote_id, history_store.load_ledger(cfg, local_id)["readback"])
+            with mock.patch.object(history_store, "publish_readback", side_effect=OSError(errno.EIO, "publish")):
+                _, incomplete = self._run_cli(["sync"])
+            self.assertEqual(incomplete["status"], "partial")
+            self.assertTrue(incomplete["index"]["current"])
+            self.assertNotIn(remote_id, history_store.load_ledger(cfg, local_id)["readback"])
+            self.assertEqual(self._run_cli(["status"])[1]["status"], "partial")
+            with mock.patch.object(history_store, "_open_index_writer", side_effect=AssertionError("已提交的索引不应重写")):
+                _, done = self._run_cli(["sync"])
+            self.assertEqual((done["status"], done["written"]), ("ok", 0))
+            self.assertEqual(history_store.load_ledger(cfg, local_id)["readback"].get(remote_id), expected)
+            self.assertEqual(self._run_cli(["status"])[1]["status"], "ok")
+            self.assertEqual(self._assert_three_tables_consistent(state / "index.sqlite3"), 3)
+
+    def test_concurrent_history_commands_and_failed_cross_thread_close(self) -> None:
+        with self._library() as (state, _, home, project):
+            started, release = threading.Event(), threading.Event()
+            source = next((home / ".claude/projects").rglob("*.jsonl"))
+            initial = history_core._documents
+
+            def hold_writer(*args, **kwargs):
+                started.set()
+                if not release.wait(15):
+                    raise TimeoutError("测试未按时释放同步线程")
+                yield from initial(*args, **kwargs)
+
+            def run(*args):
+                return history_core.run(cae_history._build_parser().parse_args(args), cae_history._detect_side(),
+                                        cae_history.decompress_zstd_lines)
+
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                with mock.patch.object(history_core, "_documents", side_effect=hold_writer):
+                    task = pool.submit(run, "sync")
+                    try:
+                        self.assertTrue(started.wait(5))
+                        write = pool.submit(run, "reindex")
+                        hook = pool.submit(history_core.on_stop, source, project, "claude", "sess-000",
+                                           cae_history.decompress_zstd_lines)
+                        since = pool.submit(run, "since", "--after", "2026-12-18")
+                        search = pool.submit(run, "search", "INIT_TOK_001")
+                        self.assertEqual(since.result(timeout=5)["count"], 2)
+                        self.assertEqual(search.result(timeout=5)["count"], 1)
+                        self.assertEqual(hook.result(timeout=5)["reason"], "lock_busy")
+                        self.assertIsInstance(write.exception(timeout=5), TimeoutError)
+                    finally:
+                        release.set()
+                    self.assertEqual(task.result(timeout=5)["status"], "ok")
+
+                idx = state / "index.sqlite3"
+                with closing(history_store._open_readonly(idx)) as reader:
+                    self.assertIsInstance(pool.submit(reader.close).exception(timeout=5), sqlite3.ProgrammingError)
+                    with self.assertRaises(sqlite3.OperationalError), history_store._exclusive_index_lock(idx, timeout_ms=30):
+                        self.fail("跨线程关闭失败时不得释放活动读锁")
+                    self.assertEqual(reader.execute("SELECT count(*) FROM docs").fetchone(), (2,))
+                self.assertEqual(run("reindex")["indexed"], 2)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 2)
+
+    def test_kill_during_snapshot_and_on_both_sides_of_publication(self) -> None:
+        with self._library() as (state, _, home, _):
+            src = home / ".codex/codex.db"
+            with closing(sqlite3.connect(src)) as db:
+                db.execute("CREATE TABLE example(n)")
+            idx = state / "index.sqlite3"
+            job = """
+import os, signal, sys
+from pathlib import Path
+from runtime.history import cae_history, history_store
+from runtime.l0_core import core
+phase, marker = sys.argv[1:]
+def terminate():
+    Path(marker).write_text(phase, encoding='utf-8')
+    if os.name == 'nt':
+        os._exit(91)
+    os.kill(os.getpid(), signal.SIGTERM if phase == 'snapshot' else signal.SIGKILL)
+if phase == 'snapshot':
+    copy = core._copy_sqlite_member
+    def stop_after_copy(*a, **kw):
+        n = copy(*a, **kw)
+        if n:
+            terminate()
+        return n
+    core._copy_sqlite_member = stop_after_copy
+    cae_history.main(['sync'])
+else:
+    replace = history_store._replace_with_bounded_retry
+    def stop_at_replace(src, dst):
+        if phase == 'before':
+            terminate()
+        replace(src, dst)
+        terminate()
+    history_store._replace_with_bounded_retry = stop_at_replace
+    cae_history.main(['reindex'])
+"""
+            for phase in ("snapshot", "before", "after"):
+                with self.subTest(phase=phase):
+                    marker = state.parent / phase
+                    old = idx.stat()
+                    proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", job, phase, str(marker)],
+                                          cwd=REPO_ROOT, capture_output=True, timeout=30)
+                    self.assertEqual(marker.read_text(encoding="utf-8"), phase, proc.stderr)
+                    self.assertEqual(proc.returncode, 91 if os.name == "nt" else (-15 if phase == "snapshot" else -9))
+                    self.assertEqual(os.path.samestat(old, idx.stat()), phase != "after")
+                    self.assertEqual(self._assert_three_tables_consistent(idx), 2)
+                    if phase == "snapshot":
+                        self.assertTrue((state / ".ext-sqlite-snap").is_dir())
+                        src.unlink()
+                    else:
+                        self.assertTrue((state / ".reindex-staging").is_dir())
+                    self.assertEqual(self._run_cli(["sync"])[1]["status"], "ok")
+                    self.assertFalse((state / ".ext-sqlite-snap").exists())
+                    self.assertFalse((state / ".reindex-staging").exists())
+                    self.assertEqual(self._assert_three_tables_consistent(idx), 2)
+
+    def test_disk_decline_before_commit_and_publication(self) -> None:
+        with self._library() as (state, _, home, _):
+            source = next((home / ".claude/projects").rglob("*.jsonl"))
+            with source.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "user", "timestamp": "2026-12-20T09:00:00Z",
+                                    "message": {"role": "user", "content": "SPACE_RECHECK_101"}}) + "\n")
+            idx = state / "index.sqlite3"
+            initial = idx.read_bytes()
+            real_update = history_store._update_database
+            real_check = history_store.check_storage_budget
+            for action in ("sync", "reindex"):
+                with self.subTest(action=action):
+                    filled = []
+
+                    def after_write(*a, **kw):
+                        result = real_update(*a, **kw)
+                        if not kw.get("probe"):
+                            filled.append("written")
+                        return result
+
+                    def check(*a, **kw):
+                        if filled:
+                            filled.append("blocked")
+                            raise history_store.StorageBudgetError("insufficient_disk_space")
+                        return real_check(*a, **kw)
+
+                    with (
+                        mock.patch.object(history_store, "_update_database", side_effect=after_write),
+                        mock.patch.object(history_store, "check_storage_budget", side_effect=check),
+                    ):
+                        rc, result = self._run_cli([action])
+                    self.assertEqual(filled, ["written", "blocked"], result)
+                    self.assertNotEqual(result["status"], "ok")
+                    self.assertEqual(rc, 0 if action == "sync" else 2)
+                    self.assertEqual(idx.read_bytes(), initial)
+                    self.assertEqual(self._assert_three_tables_consistent(idx), 2)
+            self.assertEqual(self._run_cli(["sync"])[1]["status"], "ok")
+            self.assertEqual(self._run_cli(["search", "SPACE_RECHECK_101"])[1]["count"], 1)
+
+    def test_uncertain_host_mount_does_not_authorize_large_wsl_writes(self) -> None:
+        with self._library() as (state, _, home, _):
+            known = home.as_posix().replace(" ", r"\040")
+            table = f"80 36 0:50 / {known} rw - drvfs E:\\ rw\n"
+            with (
+                mock.patch.object(history_store, "_read_proc_mountinfo", return_value=table),
+                mock.patch.object(history_store, "_volume_capacity_and_free", return_value=(1 << 40, 1 << 39)),
+            ):
+                # 可见一个盘符不能证明该卷承载 VHDX。
+                with self.assertRaises(history_store.StorageBudgetError) as unknown:
+                    history_store.check_storage_budget(state, {}, side="wsl", required_bytes=1 << 30, is_rebuild=True)
+                self.assertEqual(unknown.exception.reason, "host_disk_unknown")
+                with self.assertRaises(history_store.StorageBudgetError) as unbound:
+                    history_store.check_storage_budget(state, {}, side="wsl", required_bytes=4096, scheduled=True)
+                self.assertEqual(unbound.exception.reason, "host_disk_unknown")
+                history_store.check_storage_budget(state, {"wsl_host_mount": str(home)}, side="wsl",
+                                                   required_bytes=1 << 30, is_rebuild=True)
+
+    def test_rebuild_checks_file_identity_before_publication(self) -> None:
+        with self._library() as (state, _, _, _):
+            idx = state / "index.sqlite3"
+            original = history_store._update_database
+            displaced = state / "external.sqlite3"
+            displaced.write_bytes(idx.read_bytes())
+            replacement_id = displaced.stat()
+
+            def change_index(*args, **kw):
+                result = original(*args, **kw)
+                if not kw.get("probe"):
+                    # 读连接持有旧文件时，Windows 不允许替换。将替换延迟至该连接已关闭。
+                    changed.append(True)
+                return result
+
+            changed = []
+            real_check = history_store.check_storage_budget
+
+            def displace_after_close(*a, **kw):
+                if changed and len(changed) == 1:
+                    changed.append(True)
+                elif len(changed) == 2:
+                    os.replace(displaced, idx)
+                    changed.append(True)
+                return real_check(*a, **kw)
+
+            with (
+                mock.patch.object(history_store, "_update_database", side_effect=change_index),
+                mock.patch.object(history_store, "check_storage_budget", side_effect=displace_after_close),
+            ):
+                rc, result = self._run_cli(["reindex"])
+            self.assertEqual(len(changed), 3)
+            self.assertEqual(rc, 2, result)
+            self.assertTrue(os.path.samestat(idx.stat(), replacement_id))
+            self.assertEqual(self._assert_three_tables_consistent(idx), 2)
+
+    def test_missing_index_metadata_never_advances_on_partial_delivery(self) -> None:
+        with self._library() as (state, cloud, home, _):
+            transcript = next((home / ".claude/projects").rglob("*.jsonl"))
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "user", "timestamp": "2026-12-20T09:00:00Z",
+                                    "message": {"role": "user", "content": "CLOUD_RECOVERY_APPEND"}}) + "\n")
+            cfg = history_core._config(state)
+            before = history_store.load_ledger(cfg, history_store.owner(cfg))
+            original = history_store._publish
+            failures = []
+
+            def stop_before_manifest(*a, **kw):
+                failures.append("manifest")
+                raise OSError(errno.EIO, "cloud publish interrupted")
+
+            with mock.patch.object(history_store, "_publish", side_effect=stop_before_manifest):
+                _, res = self._run_cli(["sync"])
+            self.assertEqual(failures, ["manifest"])
+            self.assertEqual(res["status"], "partial")
+            self.assertFalse(res["archive"]["confirmed"])
+            self.assertGreater(res["pending"], 0)
+            self.assertFalse(self._run_cli(["status"])[1]["index_current"])
+            self.assertEqual(history_store.load_ledger(cfg, history_store.owner(cfg)), before)
+            self.assertTrue(any("CLOUD_RECOVERY_APPEND" in f.read_text(encoding="utf-8") for f in cloud.rglob("*.md")))
+
+            def fail_after_manifest(*a, **kw):
+                original(*a, **kw)
+                raise OSError(errno.EIO, "cloud readback interrupted")
+
+            with mock.patch.object(history_store, "_publish", side_effect=fail_after_manifest):
+                _, res = self._run_cli(["sync"])
+            self.assertEqual((res["status"], res["pending"]), ("partial", 1))
+            confirmed = history_store.load_ledger(cfg, history_store.owner(cfg))
+            self.assertNotEqual(confirmed["docs"], before["docs"])
+            with mock.patch.object(history_store, "_deliver_pending_doc", wraps=history_store._deliver_pending_doc), \
+                    mock.patch.object(history_store, "checked_write", side_effect=AssertionError("禁止重复提交已确认内容")):
+                _, done = self._run_cli(["sync"])
+            self.assertEqual((done["status"], done["written"], done["pending"]), ("ok", 0, 0))
+            self.assertEqual(self._run_cli(["search", "CLOUD_RECOVERY_APPEND"])[1]["count"], 1)
+
+    def _snapshot_tree(self, directory: Path) -> list[tuple[str, str, int, int, str]]:
+        if not directory.exists():
+            return []
+        snap: list[tuple[str, str, int, int, str]] = []
+        for p in sorted(directory.rglob("*"), key=lambda x: x.relative_to(directory).as_posix()):
+            rel = p.relative_to(directory).as_posix()
+            st = p.lstat()
+            if p.is_symlink():
+                kind = "link"
+                digest = ""
+            elif p.is_dir():
+                kind = "dir"
+                digest = ""
+            else:
+                kind = "file"
+                digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            snap.append((rel, kind, st.st_size, st.st_mtime_ns, digest))
+        return snap
+
+    def _assert_three_tables_consistent(self, index_path: Path) -> int:
+        self.assertTrue(index_path.is_file(), f"缺失正式索引: {index_path}")
+        for ext in ("-wal", "-shm", "-journal"):
+            self.assertFalse(index_path.with_name(index_path.name + ext).exists(), f"残留旁文件: {ext}")
+        con = sqlite3.connect(index_path)
+        try:
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            docs_rows = con.execute(
+                "SELECT rowid, path, project, device, client, stamp, revision, body FROM docs ORDER BY path"
+            ).fetchall()
+            meta_rows = con.execute(
+                "SELECT path, logical_key, first_ts, last_ts, user_turns, is_subagent_no_user, turn_stamps "
+                "FROM doc_meta ORDER BY path"
+            ).fetchall()
+            self.assertEqual([r[1] for r in docs_rows], [m[0] for m in meta_rows])
+            for drow, mrow in zip(docs_rows, meta_rows):
+                _rid, rel_p, proj_id, dev, cli, stmp, rev, body = drow
+                history_store._decode_doc_meta_fields(
+                    rel_p, proj_id, dev, cli, rev, mrow[1], mrow[4], mrow[5], mrow[6]
+                )
+                exp_meta = history_store._extract_doc_meta_row(
+                    rel_p, proj_id, dev, cli, stmp, 1 if rev == 1 else 0, body
+                )
+                self.assertEqual(mrow, exp_meta)
+            if con.execute("SELECT 1 FROM sqlite_master WHERE name='words'").fetchone():
+                words_rows = con.execute("SELECT rowid, body FROM words ORDER BY rowid").fetchall()
+                self.assertEqual(
+                    sorted((r[0], r[7]) for r in docs_rows),
+                    words_rows,
+                )
+            return len(docs_rows)
+        finally:
+            con.close()
+
+    def test_fault_01_unchanged_sync_and_stat_only_touch_avoid_full_rebuild(self) -> None:
+        """测试 1：无变化同步零写库，云盘文件仅时间戳变动时只刷新签名而不重写 FTS5 或复制全库。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f01-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=3)
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f01box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                idx = state_dir / "index.sqlite3"
+                st_before = idx.lstat()
+                sha_before = hashlib.sha256(idx.read_bytes()).hexdigest()
+
+                # 无变化 sync：数据库字节、大小、mtime 完全不变，不产生任何暂存目录
+                rc1, res1 = self._run_cli(["sync"])
+                self.assertEqual(rc1, 0, res1)
+                self.assertEqual(res1["status"], "ok")
+                st_after = idx.lstat()
+                self.assertEqual(
+                    (st_before.st_size, st_before.st_mtime_ns, sha_before),
+                    (st_after.st_size, st_after.st_mtime_ns, hashlib.sha256(idx.read_bytes()).hexdigest()),
+                )
+                self.assertFalse((state_dir / ".reindex-staging").exists())
+
+                # 仅触碰云盘一份已归档对话（非 README.md）的 mtime：只更新签名与元数据，零 FTS5 words 重写，零整库替换
+                md_file = [p for p in (dest / history_store.LIBRARY).rglob("*.md") if p.name != "README.md"][0]
+                os.utime(md_file, ns=(md_file.stat().st_atime_ns, md_file.stat().st_mtime_ns + 5_000_000_000))
+                replace_targets: list[str] = []
+                traced_sql: list[str] = []
+                orig_replace = os.replace
+                orig_writer = history_store._open_index_writer
+
+                def _spy_replace(src, dst):
+                    replace_targets.append(Path(dst).name)
+                    return orig_replace(src, dst)
+
+                def _traced_writer(p: Path):
+                    c = orig_writer(p)
+                    c.set_trace_callback(traced_sql.append)
+                    return c
+
+                with (
+                    mock.patch("os.replace", side_effect=_spy_replace),
+                    mock.patch.object(history_store, "_open_index_writer", side_effect=_traced_writer),
+                ):
+                    rc2, res2 = self._run_cli(["sync"])
+                self.assertEqual(rc2, 0, res2)
+                self.assertEqual(res2["status"], "ok")
+                self.assertNotIn("index.sqlite3", replace_targets)
+                self.assertTrue(any("UPDATE docs SET signature=" in s for s in traced_sql), traced_sql)
+                self.assertFalse(
+                    any("INSERT INTO words" in s or "DELETE FROM words" in s for s in traced_sql),
+                    f"仅文件时间戳变化时严禁重写 FTS5 倒排表: {traced_sql}",
+                )
+                self._assert_three_tables_consistent(idx)
+
+    def test_fault_02_incremental_update_never_clones_full_database(self) -> None:
+        """测试 2：少量新增或追加对话采用 SQLite 原地增量事务，严禁全库复制与 os.replace 整库替换。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f02-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=5)
+            env = self._iso_env(base, state_dir, fake_home)
+            claude_dir = fake_home / ".claude" / "projects" / "p_main"
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f02box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                idx = state_dir / "index.sqlite3"
+                con0 = sqlite3.connect(idx)
+                try:
+                    rowids_before = dict(con0.execute("SELECT path, rowid FROM docs").fetchall())
+                finally:
+                    con0.close()
+
+                # 新增 1 条小会话并向既有 sess-000 追加 1 轮发言
+                (claude_dir / "sess-new.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-20T12:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "sess-new",
+                        "message": {"role": "user", "content": "增量新增有限体积通量分裂关键字 INC_NEW_TOKEN_02"},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                with (claude_dir / "sess-000.jsonl").open("a", encoding="utf-8") as fp:
+                    fp.write(
+                        json.dumps({
+                            "type": "user",
+                            "timestamp": "2026-12-20T12:05:00Z",
+                            "cwd": str(proj_dir),
+                            "sessionId": "sess-000",
+                            "message": {"role": "user", "content": "既有会话追加轮次关键字 INC_APPEND_TOKEN_02"},
+                        }) + "\n"
+                    )
+
+                replace_targets: list[str] = []
+                orig_replace = os.replace
+
+                def _spy_replace(src, dst):
+                    replace_targets.append(Path(dst).name)
+                    return orig_replace(src, dst)
+
+                real_connect = sqlite3.connect
+                backup_called = 0
+
+                class _SpyBackupConn(sqlite3.Connection):
+                    def backup(self, *args, **kwargs):
+                        nonlocal backup_called
+                        backup_called += 1
+                        return super().backup(*args, **kwargs)
+
+                def _spy_connect(*args, **kwargs):
+                    custom_factory = kwargs.get("factory")
+                    if custom_factory is not None and issubclass(custom_factory, sqlite3.Connection):
+                        class _SubSpy(custom_factory):
+                            def backup(self, *b_args, **b_kw):
+                                nonlocal backup_called
+                                backup_called += 1
+                                return super().backup(*b_args, **b_kw)
+                        kwargs["factory"] = _SubSpy
+                    else:
+                        kwargs["factory"] = _SpyBackupConn
+                    return real_connect(*args, **kwargs)
+
+                with (
+                    mock.patch("os.replace", side_effect=_spy_replace),
+                    mock.patch("sqlite3.connect", side_effect=_spy_connect),
+                ):
+                    rc_inc, res_inc = self._run_cli(["sync"])
+
+                self.assertEqual(rc_inc, 0, res_inc)
+                self.assertEqual(res_inc["status"], "ok", res_inc)
+                self.assertEqual(backup_called, 0, "增量同步禁止调用 sqlite3 backup 全库复制")
+                self.assertNotIn("index.sqlite3", replace_targets, "增量同步禁止以新库副本 os.replace 替换正式库")
+                self.assertFalse((state_dir / ".reindex-staging").exists())
+                self.assertEqual(self._assert_three_tables_consistent(idx), 6)
+
+                # 既有文档更新后 rowid 保持稳定
+                con1 = sqlite3.connect(idx)
+                try:
+                    rowids_after = dict(con1.execute("SELECT path, rowid FROM docs").fetchall())
+                finally:
+                    con1.close()
+                for p_old, rid_old in rowids_before.items():
+                    self.assertEqual(rowids_after[p_old], rid_old)
+
+                for tok in ("INC_NEW_TOKEN_02", "INC_APPEND_TOKEN_02"):
+                    rc_s, res_s = self._run_cli(["search", tok])
+                    self.assertEqual(rc_s, 0, res_s)
+                    self.assertEqual(res_s["count"], 1, res_s)
+
+    def test_fault_03_bulk_backfill_and_forced_reindex_single_managed_staging(self) -> None:
+        """测试 3：大量数据回填与显式 reindex 使用唯一受管暂存目录并在发布后彻底回收。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f03-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=24)
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_init, res_init = self._run_cli(["init", "--dest", str(dest), "--device", "f03box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc_init, 0, res_init)
+                self.assertEqual(res_init["written"], 24)
+                idx = state_dir / "index.sqlite3"
+                self.assertEqual(self._assert_three_tables_consistent(idx), 24)
+
+                idx_steady_bytes = idx.stat().st_size
+                peak_state_bytes = 0
+                orig_update = history_store._update_database
+
+                def _sample_peak_update(*a, **kw):
+                    nonlocal peak_state_bytes
+                    res_u = orig_update(*a, **kw)
+                    cur_total = sum(p.lstat().st_size for p in state_dir.rglob("*") if p.is_file())
+                    peak_state_bytes = max(peak_state_bytes, cur_total)
+                    return res_u
+
+                with mock.patch.object(history_store, "_update_database", side_effect=_sample_peak_update):
+                    rc_bf, res_bf = self._run_cli(["backfill"])
+                    self.assertEqual(rc_bf, 0, res_bf)
+                    self.assertEqual(res_bf["status"], "ok", res_bf)
+
+                    rc_ri, res_ri = self._run_cli(["reindex"])
+                    self.assertEqual(rc_ri, 0, res_ri)
+                    self.assertEqual(res_ri["status"], "ok", res_ri)
+                    self.assertEqual(res_ri["indexed"], 24)
+                self.assertGreater(peak_state_bytes, idx_steady_bytes)
+                self.assertLessEqual(peak_state_bytes, idx_steady_bytes * 3 + 2 * 1024 * 1024)
+
+                # 状态目录中不存在任何 tmp* 随机目录，且受管 .reindex-staging 发布后已清理
+                leftovers = [p.name for p in state_dir.iterdir() if p.name.startswith("tmp") or p.name == ".reindex-staging"]
+                self.assertEqual(leftovers, [])
+                self._assert_three_tables_consistent(idx)
+
+    def test_fault_04_exception_injection_across_transaction_and_staging_phases(self) -> None:
+        """测试 4：在暂存建库、三表写入、提交前与原子替换阶段注入异常，验证完整回滚与三表一致性。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f04-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=3)
+            env = self._iso_env(base, state_dir, fake_home)
+            claude_dir = fake_home / ".claude" / "projects" / "p_main"
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f04box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                idx = state_dir / "index.sqlite3"
+                sha_initial = hashlib.sha256(idx.read_bytes()).hexdigest()
+
+                # 新增会话触发增量索引事务，在提取 doc_meta 后或写入 FTS5 前注入数据库错误
+                (claude_dir / "sess-inj.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-20T14:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "sess-inj",
+                        "message": {"role": "user", "content": "异常注入事务回滚测试 FAULT04_ROLLBACK_TOK"},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                orig_extract = history_store._extract_doc_meta_row
+                calls = 0
+
+                def _boom_on_meta(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        raise sqlite3.OperationalError("simulated mid-transaction disk I/O error")
+                    return orig_extract(*args, **kwargs)
+
+                with mock.patch.object(history_store, "_extract_doc_meta_row", side_effect=_boom_on_meta):
+                    rc_fail, res_fail = self._run_cli(["sync"])
+                self.assertEqual(rc_fail, 0, res_fail)
+                self.assertEqual(res_fail["status"], "partial", res_fail)
+                # 云盘已交付（written == 1），但本机索引完整回滚至原 3 条记录且无残缺表状态
+                self.assertEqual(res_fail["written"], 1)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 3)
+                self.assertEqual(hashlib.sha256(idx.read_bytes()).hexdigest(), sha_initial)
+
+                # 归档相对路径包含会话摘要。通过已写入 docs 的正文核实中断位置。
+                orig_writer = history_store._open_index_writer
+                interrupted = []
+
+                def _meta_abort_writer(p: Path):
+                    c = orig_writer(p)
+                    c.create_function("record_abort", 1, interrupted.append)
+                    c.execute(
+                        "CREATE TEMP TRIGGER _abort_on_meta_write BEFORE INSERT ON doc_meta "
+                        "WHEN EXISTS (SELECT 1 FROM docs WHERE path=NEW.path AND instr(body,'FAULT04_ROLLBACK_TOK')>0) "
+                        "BEGIN SELECT record_abort('doc_meta'); SELECT RAISE(ABORT, 'mid_three_table_write_abort'); END"
+                    )
+                    return c
+
+                with mock.patch.object(history_store, "_open_index_writer", side_effect=_meta_abort_writer):
+                    rc_mid, res_mid = self._run_cli(["sync"])
+                self.assertEqual(interrupted, ["doc_meta"])
+                self.assertEqual(rc_mid, 0, res_mid)
+                self.assertEqual(res_mid["status"], "partial", res_mid)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 3)
+
+                for phase in ("words", "COMMIT"):
+                    with self.subTest(phase=phase):
+                        denied = []
+
+                        def _writer_with_denial(p):
+                            conn = orig_writer(p)
+
+                            def deny(action, arg, *_):
+                                if (phase == "words" and action == sqlite3.SQLITE_INSERT and arg == phase) or (
+                                    phase == "COMMIT" and action == sqlite3.SQLITE_TRANSACTION and arg == phase
+                                ):
+                                    denied.append(arg)
+                                    return sqlite3.SQLITE_DENY
+                                return sqlite3.SQLITE_OK
+
+                            conn.set_authorizer(deny)
+                            return conn
+
+                        with mock.patch.object(history_store, "_open_index_writer", side_effect=_writer_with_denial):
+                            rc_denied, res_denied = self._run_cli(["sync"])
+                        self.assertEqual(denied, [phase])
+                        self.assertEqual((rc_denied, res_denied["status"]), (0, "partial"))
+                        self.assertFalse(res_denied["index"]["current"])
+                        self.assertEqual(self._assert_three_tables_consistent(idx), 3)
+                        self.assertEqual(hashlib.sha256(idx.read_bytes()).hexdigest(), sha_initial)
+
+                # 在原子替换之前拒绝发布。随后的正常同步应补齐第 4 条。
+                orig_replace = os.replace
+
+                def _fail_index_replace(src, dst):
+                    if Path(dst).name == "index.sqlite3":
+                        raise OSError(errno.EIO, "simulated replace failure")
+                    return orig_replace(src, dst)
+
+                with mock.patch("os.replace", side_effect=_fail_index_replace):
+                    rc_ri_err, res_ri_err = self._run_cli(["reindex"])
+                self.assertIn(rc_ri_err, (1, 2), res_ri_err)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 3)
+
+                rc_ok, res_ok = self._run_cli(["sync"])
+                self.assertEqual(rc_ok, 0, res_ok)
+                self.assertEqual(res_ok["status"], "ok", res_ok)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 4)
+
+    def test_fault_05_06_07_08_subprocess_forced_kills_bounded_staging_and_hot_journal_recovery(self) -> None:
+        """测试 5、6、7、8：独立子进程多轮强制终止（SIGKILL/TerminateProcess）验证暂存数 <=1、热日志先恢复后读取及正式库完整性。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f05-08-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=6)
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f05box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                idx = state_dir / "index.sqlite3"
+                self.assertEqual(self._assert_three_tables_consistent(idx), 6)
+
+            # A. 连续 5 轮在强制重建写库中途以独立子进程强制终止（无法执行任何 finally / atexit）
+            ready_flag = base / "worker_ready.flag"
+            worker_script = base / "kill_reindex_worker.py"
+            worker_script.write_text(
+                "\n".join([
+                    "import os, sqlite3, sys, time",
+                    "from pathlib import Path",
+                    f"sys.path.insert(0, {str(REPO_ROOT)!r})",
+                    "from runtime.history import cae_history, history_store",
+                    f"ready = Path({str(ready_flag)!r})",
+                    "orig_update = history_store._update_database",
+                    "def _hooked_update(con, *args, **kwargs):",
+                    "    if not kwargs.get('probe'):",
+                    "        con.execute('CREATE TABLE IF NOT EXISTS _crash_pad(x BLOB)')",
+                    "        con.execute('INSERT INTO _crash_pad VALUES (zeroblob(65536))')",
+                    "        ready.write_text('ready', encoding='utf-8')",
+                    "        time.sleep(30)",
+                    "    return orig_update(con, *args, **kwargs)",
+                    "history_store._update_database = _hooked_update",
+                    "cae_history.main(['reindex'])",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            for round_idx in range(5):
+                if ready_flag.exists():
+                    ready_flag.unlink()
+                proc = subprocess.Popen(
+                    [sys.executable, "-B", "-X", "utf8", str(worker_script)],
+                    env={**os.environ, **env},
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    deadline = os.times().elapsed if hasattr(os.times(), "elapsed") else 0.0
+                    waited = 0.0
+                    while not ready_flag.exists() and proc.poll() is None and waited < 15.0:
+                        import time as _t
+                        _t.sleep(0.05)
+                        waited += 0.05
+                    self.assertTrue(ready_flag.exists(), f"第 {round_idx} 轮子进程未进入建库检查点")
+                    proc.kill()
+                    proc.wait(timeout=10)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+                # 验证废弃临时数据库目录绝不随异常退出次数线性累加（始终 <= 1 且无随机 tmp* 目录）
+                random_tmps = [p.name for p in state_dir.iterdir() if p.is_dir() and p.name.startswith("tmp")]
+                managed_staging = [p.name for p in state_dir.iterdir() if p.is_dir() and p.name == ".reindex-staging"]
+                self.assertEqual(random_tmps, [], f"第 {round_idx} 轮产生无界随机临时目录: {random_tmps}")
+                self.assertLessEqual(len(managed_staging), 1)
+
+            # B. 独立子进程在正式库原地事务中刷出脏页并留下真实非空热回滚日志后被 proc.kill() 终止
+            hot_ready = base / "hot_journal_ready.flag"
+            hot_worker = base / "hot_journal_worker.py"
+            hot_worker.write_text(
+                "\n".join([
+                    "import sqlite3, time",
+                    "from pathlib import Path",
+                    f"idx = Path({str(idx)!r})",
+                    f"flag = Path({str(hot_ready)!r})",
+                    "con = sqlite3.connect(idx, isolation_level=None)",
+                    "con.execute('PRAGMA journal_mode=DELETE')",
+                    "con.execute('PRAGMA synchronous=FULL')",
+                    "con.execute('PRAGMA cache_size=4')",
+                    "con.execute('PRAGMA cache_spill=ON')",
+                    "con.execute('BEGIN IMMEDIATE')",
+                    "for i in range(40):",
+                    "    con.execute('INSERT INTO docs VALUES(?,?,?,?,?,?,?,?,?)', (",
+                    "        f'独立对话/f05box/win/codex/2026-12/uncommitted_{i}.md', 'unassigned', 'f05box', 'codex',",
+                    "        '2026-12-20T15:00:00Z', 0, 'sig', 'f05box-win', 'UNCOMMITTED_DIRTY_PAGE_' + ('X' * 8192)))",
+                    "flag.write_text('hot', encoding='utf-8')",
+                    "time.sleep(30)",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            hproc = subprocess.Popen(
+                [sys.executable, "-B", "-X", "utf8", str(hot_worker)],
+                env={**os.environ, **env},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                import time as _t
+                waited = 0.0
+                while not hot_ready.exists() and hproc.poll() is None and waited < 15.0:
+                    _t.sleep(0.05)
+                    waited += 0.05
+                self.assertTrue(hot_ready.exists(), "热日志子进程未到达刷脏页检查点")
+                hproc.kill()
+                hproc.wait(timeout=10)
+            finally:
+                if hproc.poll() is None:
+                    hproc.kill()
+                    hproc.wait(timeout=5)
+
+            journal_path = state_dir / "index.sqlite3-journal"
+            self.assertTrue(journal_path.is_file() and journal_path.stat().st_size > 0, "须产生真实非空热回滚日志")
+
+            # 移除本机 manifest 检查点，迫使下次 sync 在 _can_publish 中访问正式索引（验证恢复先于任何 immutable 读取）
+            for mf in state_dir.glob("manifest-*.json"):
+                mf.unlink()
+
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                # 恢复前只读 since 与 search 必须失败闭合为 index_unreadable 且零写入（不删除热日志、不读脏页）
+                snap_hot = self._snapshot_tree(state_dir)
+                rc_since_hot, res_since_hot = self._run_cli(["since", "--after", "2026-12-19"])
+                self.assertEqual(rc_since_hot, 1, res_since_hot)
+                self.assertEqual(res_since_hot["status"], "index_unreadable")
+                rc_srch_hot, res_srch_hot = self._run_cli(["search", "UNCOMMITTED_DIRTY_PAGE_"])
+                self.assertEqual(rc_srch_hot, 1, res_srch_hot)
+                self.assertEqual(res_srch_hot["status"], "index_unreadable")
+                self.assertEqual(snap_hot, self._snapshot_tree(state_dir))
+
+                # 下一次正常 sync 自动回滚热日志、回收 .reindex-staging 并完整恢复原有 6 条已提交记录
+                (fake_home / ".claude" / "projects" / "p_main" / "sess-after-crash.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-20T16:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "sess-after-crash",
+                        "message": {"role": "user", "content": "崩溃后恢复新增记录 RECOVERED_OK_TOK"},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                rc_rec, res_rec = self._run_cli(["sync"])
+                self.assertEqual(rc_rec, 0, res_rec)
+                self.assertEqual(res_rec["status"], "ok", res_rec)
+                self.assertFalse(journal_path.exists())
+                self.assertFalse((state_dir / ".reindex-staging").exists())
+                self.assertEqual(self._assert_three_tables_consistent(idx), 7)
+
+                rc_dirty, res_dirty = self._run_cli(["search", "UNCOMMITTED_DIRTY_PAGE_"])
+                self.assertEqual(rc_dirty, 0, res_dirty)
+                self.assertEqual(res_dirty["count"], 0)
+                rc_clean, res_clean = self._run_cli(["search", "RECOVERED_OK_TOK"])
+                self.assertEqual(rc_clean, 0, res_clean)
+                self.assertEqual(res_clean["count"], 1)
+
+    def test_fault_09_concurrent_readers_writers_and_on_stop_coordination(self) -> None:
+        """测试 9：并发 since、search、sync、on-stop 与 reindex 的快照生命周期协调与锁忙识别。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f09-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=4)
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f09box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                idx = state_dir / "index.sqlite3"
+
+                # 1. 当 on-stop 持有 history.lock 时，已有索引的 search 与 since 均不争抢 history.lock，正常只读返回
+                with core.advisory_file_lock(state_dir / "history.lock", timeout_sec=1.0, dir_mode=0o700):
+                    rc_s, res_s = self._run_cli(["search", "INIT_TOK_001"])
+                    self.assertEqual(rc_s, 0, res_s)
+                    self.assertEqual(res_s["count"], 1)
+                    rc_sn, res_sn = self._run_cli(["since", "--after", "2026-12-19", "--project", "sol"])
+                    self.assertEqual(rc_sn, 0, res_sn)
+                    self.assertEqual(res_sn["count"], 4)
+
+                # 2. 当不可变只读连接（_open_readonly）尚处于打开生命周期时，原地写入排他锁必须感知到活动读者并拒绝原地覆写
+                ro_conn = history_store._open_readonly(idx, busy_timeout_ms=200)
+                try:
+                    with self.assertRaises(sqlite3.OperationalError) as cm_busy:
+                        with history_store._exclusive_index_lock(idx, timeout_ms=100):
+                            pass
+                    self.assertEqual(history_store._classify_sqlite_error(cm_busy.exception), "index_busy")
+                finally:
+                    ro_conn.close()
+
+                # 3. 当写入方持有正式库排他锁期间，并发 since 与 search 快速返回 index_busy（退出码 1）且零写入
+                with history_store._exclusive_index_lock(idx, timeout_ms=500):
+                    with mock.patch.object(history_store, "READONLY_LOCK_TIMEOUT_MS", 80):
+                        rc_sb, res_sb = self._run_cli(["since", "--after", "2026-12-19"])
+                        self.assertEqual(rc_sb, 1, res_sb)
+                        self.assertEqual(res_sb["status"], "index_busy")
+                        rc_q, res_q = self._run_cli(["search", "INIT_TOK_001"])
+                        self.assertEqual(rc_q, 1, res_q)
+                        self.assertEqual(res_q["status"], "index_busy")
+
+                # 4. [P0-03] _open_readonly 在获取共享读锁后发生 KeyboardInterrupt（BaseException）时严禁泄漏 fd 或共享锁
+                orig_verify = history_store._verify_clean_readonly_sqlite
+                verify_calls = 0
+
+                def _interrupt_on_second_verify(p: Path):
+                    nonlocal verify_calls
+                    verify_calls += 1
+                    if verify_calls == 2:
+                        raise KeyboardInterrupt("simulated ctrl-c during readonly open")
+                    return orig_verify(p)
+
+                with mock.patch.object(history_store, "_verify_clean_readonly_sqlite", side_effect=_interrupt_on_second_verify):
+                    with self.assertRaises(KeyboardInterrupt):
+                        history_store._open_readonly(idx, busy_timeout_ms=200)
+                # 若共享锁被正确释放，排他写锁立即可获取而不超时
+                with history_store._exclusive_index_lock(idx, timeout_ms=150):
+                    pass
+
+                # 5. 多线程真实并发运行 search、since 与 on-stop：无死锁、无未捕获异常、三表保持一致
+                import threading as _th
+
+                conc_errors: list[BaseException] = []
+
+                def _reader_loop():
+                    try:
+                        for _ in range(4):
+                            c_r = history_store._open_readonly(idx, busy_timeout_ms=500)
+                            try:
+                                cnt = c_r.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+                                self.assertGreaterEqual(cnt, 4)
+                            finally:
+                                c_r.close()
+                    except BaseException as exc_r:
+                        conc_errors.append(exc_r)
+
+                stop_tp = fake_home / ".codex" / "sessions" / "rollout-2026-12-20-conc.jsonl"
+                stop_tp.parent.mkdir(parents=True, exist_ok=True)
+                stop_tp.write_text(
+                    json.dumps({
+                        "timestamp": "2026-12-20T16:30:00Z",
+                        "type": "event_msg",
+                        "payload": {"type": "user_message", "message": "并发 on-stop 验证"},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+
+                def _stop_worker():
+                    try:
+                        history_core.on_stop(stop_tp, proj_dir, "codex", "conc-sid-09", cae_history.decompress_zstd_lines)
+                    except BaseException as exc_s:
+                        conc_errors.append(exc_s)
+
+                threads = [_th.Thread(target=_reader_loop), _th.Thread(target=_reader_loop), _th.Thread(target=_stop_worker)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10.0)
+                self.assertEqual(conc_errors, [])
+                self._assert_three_tables_consistent(idx)
+
+    def test_fault_10_legacy_orphans_preserved_and_unsafe_staging_links_rejected(self) -> None:
+        """测试 10：旧版 tmp* 无归属残留只读报告并保留；受管暂存区遇未授权文件、链接或硬链接严禁误删或另建随机目录。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f10-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=2)
+            env = self._iso_env(base, state_dir, fake_home)
+            outside_sentinel = base / "outside_sentinel.txt"
+            outside_sentinel.write_text("DO_NOT_DELETE_EXTERNAL_DATA", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f10box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+
+                # 1. 构造旧版遗留的 tmpxxxxxxxx 目录与未知用户文件：status 报告数量与字节，sync 绝不盲删它们
+                leg1 = state_dir / "tmp12ab34cd"
+                leg2 = state_dir / "tmp99ef88aa"
+                user_tmp = state_dir / "tmp_user_notes"
+                for d in (leg1, leg2, user_tmp):
+                    d.mkdir()
+                (leg1 / "index.sqlite3").write_bytes(b"SQLite format 3\x00" + b"\x00" * 400)
+                (leg1 / "index.sqlite3-journal").write_bytes(b"\xd9\xd5\x05\xf9" + b"\x00" * 100)
+                (leg2 / "index.sqlite3").write_bytes(b"\x00" * 256)
+                (user_tmp / "keep.md").write_text("user private notes", encoding="utf-8")
+                leg_unreadable = state_dir / "index-unreadable-deadbeef0011223344556677.sqlite3"
+                leg_unreadable.write_bytes(b"corrupt-old")
+
+                rc_st, res_st = self._run_cli(["status"])
+                self.assertEqual(rc_st, 0, res_st)
+                self.assertEqual(res_st.get("warnings", {}).get("legacy_orphan_temp_dirs"), 2, res_st)
+                self.assertEqual(res_st.get("warnings", {}).get("legacy_unreadable_indexes"), 1, res_st)
+                self.assertGreaterEqual(res_st.get("storage", {}).get("legacy_temp_bytes", 0), 756)
+
+                rc_sy, res_sy = self._run_cli(["sync"])
+                self.assertEqual(rc_sy, 0, res_sy)
+                self.assertTrue((leg1 / "index.sqlite3").is_file())
+                self.assertTrue((leg2 / "index.sqlite3").is_file())
+                self.assertTrue((user_tmp / "keep.md").is_file())
+                self.assertTrue(leg_unreadable.is_file())
+
+                # 2. 在 .reindex-staging 中放入缺少合法 owner.json 的未知文件：拒绝清理、不另建第二个暂存目录、报告 unsafe_staging
+                staging = state_dir / ".reindex-staging"
+                staging.mkdir(exist_ok=True)
+                unknown_member = staging / "unknown_precious.dat"
+                unknown_member.write_text("keep-me", encoding="utf-8")
+                rc_ri_bad, res_ri_bad = self._run_cli(["reindex"])
+                self.assertIn(rc_ri_bad, (0, 1, 2), res_ri_bad)
+                self.assertNotEqual(res_ri_bad.get("status"), "ok", res_ri_bad)
+                self.assertTrue(unknown_member.is_file())
+                unknown_member.unlink()
+                staging.rmdir()
+
+                # 3. 含完全合法 owner.json 的 .reindex-staging 中分别注入未知成员、硬链接与符号链接：均报 unsafe_staging 且不误删外部数据
+                cfg_now = history_core._config(state_dir)
+                valid_owner_payload = {
+                    "schema": 1,
+                    "purpose": "cae-history-reindex",
+                    "state_id": history_store._state_owner_digest(state_dir),
+                    "library": cfg_now["library"],
+                    "operation_id": "deadbeef01020304",
+                    "created_at": history_store.now(),
+                }
+                staging.mkdir(exist_ok=True)
+                (staging / "owner.json").write_text(json.dumps(valid_owner_payload), encoding="utf-8")
+                unauth_in_owned = staging / "precious_extra.txt"
+                unauth_in_owned.write_text("must-survive", encoding="utf-8")
+                rc_uo, res_uo = self._run_cli(["reindex"])
+                self.assertEqual(rc_uo, 2, res_uo)
+                self.assertIn("unsafe_staging", str(res_uo), res_uo)
+                self.assertTrue(unauth_in_owned.is_file())
+                unauth_in_owned.unlink()
+
+                # 硬链接注入（含合法 owner.json；受限沙盒禁止 os.link 时回退模拟 st_nlink==2 校验）
+                try:
+                    os.link(outside_sentinel, staging / "index.sqlite3")
+                except PermissionError:
+                    (staging / "index.sqlite3").write_text("DO_NOT_DELETE_EXTERNAL_DATA", encoding="utf-8")
+                    real_lstat = Path.lstat
+
+                    class _HlStatProxy:
+                        def __init__(self, real_st: os.stat_result) -> None:
+                            self._real = real_st
+                            self.st_nlink = 2
+
+                        def __getattr__(self, name: str):
+                            return getattr(self._real, name)
+
+                    def _sandbox_hl_lstat(p_self: Path):
+                        st = real_lstat(p_self)
+                        if p_self.name == "index.sqlite3" and ".reindex-staging" in p_self.parts:
+                            return _HlStatProxy(st)
+                        return st
+
+                    with mock.patch.object(Path, "lstat", _sandbox_hl_lstat):
+                        rc_hl, res_hl = self._run_cli(["reindex"])
+                    self.assertEqual(rc_hl, 2, res_hl)
+                    self.assertIn("unsafe_staging", str(res_hl), res_hl)
+                else:
+                    rc_hl, res_hl = self._run_cli(["reindex"])
+                    self.assertEqual(rc_hl, 2, res_hl)
+                    self.assertIn("unsafe_staging", str(res_hl), res_hl)
+                self.assertEqual(outside_sentinel.read_text(encoding="utf-8"), "DO_NOT_DELETE_EXTERNAL_DATA")
+                (staging / "index.sqlite3").unlink()
+
+                # 符号链接注入（若当前平台权限允许创建软链）
+                try:
+                    os.symlink(outside_sentinel, staging / "index.sqlite3")
+                except OSError:
+                    pass
+                else:
+                    rc_sl, res_sl = self._run_cli(["reindex"])
+                    self.assertEqual(rc_sl, 2, res_sl)
+                    self.assertIn("unsafe_staging", str(res_sl), res_sl)
+                    self.assertEqual(outside_sentinel.read_text(encoding="utf-8"), "DO_NOT_DELETE_EXTERNAL_DATA")
+                    (staging / "index.sqlite3").unlink()
+                (staging / "owner.json").unlink()
+                staging.rmdir()
+
+                # 4. [P0-01] 外部 SQLite 快照工作目录 .ext-sqlite-snap 存在未经归属核验的文件或与源数据库重叠时，严禁递归删除
+                snap_ws = state_dir / ".ext-sqlite-snap"
+                snap_ws.mkdir()
+                unauth_snap_file = snap_ws / "foreign_note.txt"
+                unauth_snap_file.write_text("preserve-foreign-file", encoding="utf-8")
+                ext_db = base / "sample_ext.sqlite"
+                c_ext = sqlite3.connect(ext_db)
+                c_ext.execute("CREATE TABLE t(x INT)")
+                c_ext.commit()
+                c_ext.close()
+                with self.assertRaises(ValueError):
+                    with core.readonly_sqlite_snapshot(ext_db, workspace_dir=snap_ws):
+                        pass
+                self.assertTrue(unauth_snap_file.is_file(), "严禁递归删除无归属凭据的快照工作目录内容")
+                with self.assertRaises(ValueError):
+                    with core.readonly_sqlite_snapshot(ext_db, workspace_dir=base):
+                        pass
+                self.assertTrue(ext_db.is_file(), "快照工作目录与源库重叠时严禁误删源库")
+                unauth_snap_file.unlink()
+                snap_ws.rmdir()
+
+    def test_fault_11_disk_space_exhaustion_sqlite_full_and_replace_failure(self) -> None:
+        """测试 11：磁盘空间预算不足、创建 FTS5 或事务中途 SQLITE_FULL 以及替换受阻时的回滚与旧库保护。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f11-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=3)
+            env = self._iso_env(base, state_dir, fake_home)
+            claude_dir = fake_home / ".claude" / "projects" / "p_main"
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f11box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                idx = state_dir / "index.sqlite3"
+                sha0 = hashlib.sha256(idx.read_bytes()).hexdigest()
+
+                # 分别复现普通表和虚拟表的空间不足。只在开始创建 FTS5 时冻结页数，避开各版本的布局差异。
+                early = sqlite3.connect(":memory:")
+                try:
+                    early.execute("PRAGMA page_size=512")
+                    early.execute("PRAGMA max_page_count=4")
+                    with self.assertRaises(sqlite3.OperationalError) as cm_early:
+                        history_store._new_database(early)
+                    self.assertEqual(cm_early.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+                finally:
+                    early.close()
+
+                fts_attempts = []
+
+                class _FTSLimitedConnection(sqlite3.Connection):
+                    def execute(self, sql, *args):
+                        if sql.startswith("CREATE VIRTUAL TABLE words"):
+                            limit = super().execute("PRAGMA page_count").fetchone()[0]
+                            fts_attempts.append(super().execute(f"PRAGMA max_page_count={limit}").fetchone()[0])
+                        return super().execute(sql, *args)
+
+                mem_con = sqlite3.connect(":memory:", factory=_FTSLimitedConnection)
+                try:
+                    mem_con.execute("PRAGMA page_size=512")
+                    with self.assertRaises(sqlite3.OperationalError) as cm_fts_full:
+                        history_store._new_database(mem_con)
+                    self.assertEqual(len(fts_attempts), 1)
+                    self.assertEqual(cm_fts_full.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+                    self.assertIn("full", str(cm_fts_full.exception).lower())
+                    tables_built = {
+                        r[0] for r in mem_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    }
+                    self.assertEqual(tables_built, {"docs", "doc_meta"})
+                finally:
+                    mem_con.close()
+
+                # 2. 本地状态盘剩余空间低于安全余量预算：拒绝开启索引写事务，原有正式库字节不变
+                (claude_dir / "sess-lowdisk.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-20T17:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "sess-lowdisk",
+                        "message": {"role": "user", "content": "低空间保护测试 LOWDISK_TOK_11" * 4096},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                fake_usage = mock.Mock(total=100 * 1024**3, free=120 * 1024**2)
+                with mock.patch("shutil.disk_usage", return_value=fake_usage):
+                    rc_low, res_low = self._run_cli(["sync"])
+                self.assertEqual(rc_low, 0, res_low)
+                self.assertEqual(res_low["status"], "partial", res_low)
+                self.assertIn("insufficient_disk_space", res_low["issues"], res_low)
+                self.assertEqual(hashlib.sha256(idx.read_bytes()).hexdigest(), sha0)
+
+                # 3. 空间恢复但正式库 max_page_count 受限触发真实 SQLITE_FULL：完整回滚事务，正式库仍为原 3 条
+                con_cap = sqlite3.connect(idx)
+                try:
+                    cur_pages = con_cap.execute("PRAGMA page_count").fetchone()[0]
+                finally:
+                    con_cap.close()
+                orig_open_writer = getattr(history_store, "_open_index_writer", None)
+                self.assertIsNotNone(orig_open_writer, "须实现受控索引写连接入口 _open_index_writer")
+
+                def _tight_writer(p: Path, **kw):
+                    c = orig_open_writer(p, **kw)
+                    c.execute(f"PRAGMA max_page_count={cur_pages}")
+                    return c
+
+                with (
+                    mock.patch.object(history_store, "_open_index_writer", side_effect=_tight_writer),
+                    mock.patch.object(history_store, "classify_index_failure", wraps=history_store.classify_index_failure) as classify,
+                ):
+                    rc_full, res_full = self._run_cli(["sync"])
+                self.assertEqual(classify.call_args.args[0].sqlite_errorcode, sqlite3.SQLITE_FULL)
+                self.assertEqual(rc_full, 0, res_full)
+                self.assertEqual(res_full["status"], "partial", res_full)
+                self.assertIn("insufficient_disk_space", res_full["issues"], res_full)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 3)
+
+                # 4. [P0-04] 正式库旁若存在意外的 -wal/-shm 旁文件，显式 reindex 必须封闭拒绝并保持主库与旁文件原状，严禁只移走主库
+                wal_sidecar = state_dir / "index.sqlite3-wal"
+                wal_sidecar.write_bytes(b"unexpected-external-wal-frames")
+                sha_before_wal = hashlib.sha256(idx.read_bytes()).hexdigest()
+                rc_wal_ri, res_wal_ri = self._run_cli(["reindex"])
+                self.assertEqual(rc_wal_ri, 2, res_wal_ri)
+                self.assertTrue(idx.is_file())
+                self.assertEqual(hashlib.sha256(idx.read_bytes()).hexdigest(), sha_before_wal)
+                self.assertTrue(wal_sidecar.is_file())
+                wal_sidecar.unlink()
+
+                # 5. [P1-02] 损坏旧库移入隔离槽后，若新库替换与旧库回退同时失败，必须保留 .index-publish.json 供下次启动恢复
+                idx.write_bytes(b"corrupt-before-double-replace-fail")
+                orig_rep_retry = history_store._replace_with_bounded_retry
+                rep_calls = 0
+
+                def _double_fail_replace(src_p: Path, dst_p: Path):
+                    nonlocal rep_calls
+                    if dst_p.name == "index.sqlite3":
+                        rep_calls += 1
+                        raise OSError(errno.EACCES, "simulated double replace failure")
+                    return orig_rep_retry(src_p, dst_p)
+
+                with mock.patch.object(history_store, "_replace_with_bounded_retry", side_effect=_double_fail_replace):
+                    rc_df, res_df = self._run_cli(["reindex"])
+                self.assertEqual(rc_df, 2, res_df)
+                self.assertEqual(rep_calls, 2)
+                self.assertFalse(idx.exists())
+                self.assertTrue((state_dir / ".index-publish.json").is_file(), "双重替换失败时严禁提前删除恢复凭据")
+                self.assertTrue((state_dir / ".index-quarantine" / "index.sqlite3").is_file())
+
+                # 下一次正常 reindex 自动识别恢复凭据并重建完整 4 条记录
+                rc_after_df, res_after_df = self._run_cli(["reindex"])
+                self.assertEqual(rc_after_df, 0, res_after_df)
+                self.assertFalse((state_dir / ".index-publish.json").exists())
+                self.assertEqual(self._assert_three_tables_consistent(idx), 4)
+
+    def test_fault_12_wsl_guest_ample_vs_windows_host_low_or_unknown(self) -> None:
+        """测试 12：复现 WSL 来宾剩余 435 GiB 而 Windows 宿主卷不足 0.5 GiB 的真实生产事故比例，严禁硬编码盘符。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f12-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=2)
+            env = self._iso_env(base, state_dir, fake_home)
+            claude_dir = fake_home / ".claude" / "projects" / "p_main"
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(Path, "home", return_value=fake_home),
+                mock.patch.object(cae_history, "_detect_side", return_value="wsl"),
+            ):
+                initial_mount = base / "initial-volume"
+                initial_mount.mkdir()
+                with (
+                    mock.patch.dict(os.environ, {"UGUARD_HISTORY_HOST_MOUNT": str(initial_mount)}, clear=False),
+                    mock.patch.object(history_store, "_read_proc_mountinfo", return_value=(
+                        f"88 36 0:51 / {initial_mount.as_posix().replace(' ', r'\040')} rw - drvfs E:\\ rw\n"
+                    )),
+                ):
+                    rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f12box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                self.assertEqual(res0["status"], "ok", res0)
+                idx = state_dir / "index.sqlite3"
+
+                (claude_dir / "sess-wsl-incident.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-20T18:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "sess-wsl-incident",
+                        "message": {"role": "user", "content": "WSL 宿主盘耗尽拦截测试 WSL_HOST_LOW_TOK"},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+
+                def _fake_volume_stats(target_path: str | Path, *, allow_parent_fallback: bool = True) -> tuple[int, int]:
+                    s = str(target_path).replace("\\", "/")
+                    if s.endswith("/windrives/sysvol"):
+                        # 模拟生产事故：952.64 GiB 总容量，仅剩 0.40 GiB
+                        return (int(952.64 * 1024**3), int(0.40 * 1024**3))
+                    if s.endswith("/windrives/datavol"):
+                        # 另一块物理盘剩余 2835 GiB
+                        return (int(3726 * 1024**3), int(2835 * 1024**3))
+                    # WSL 来宾根文件系统：总计 1007 GiB，仍显示 435 GiB 可用
+                    return (int(1007 * 1024**3), int(435 * 1024**3))
+
+                mount_sys_dir = base / "windrives" / "sysvol"
+                mount_data_dir = base / "windrives" / "datavol"
+                unmounted_guest_dir = base / "windrives" / "unmounted_vol"
+                for md in (mount_sys_dir, mount_data_dir, unmounted_guest_dir):
+                    md.mkdir(parents=True, exist_ok=True)
+                sys_mp = mount_sys_dir.as_posix().replace(" ", r"\040")
+                data_mp = mount_data_dir.as_posix()
+                data_entry = data_mp.replace(" ", r"\040")
+                unmounted_mp = str(unmounted_guest_dir).replace("\\", "/")
+                mountinfo_two_drives = "\n".join([
+                    "36 25 8:32 / / rw,relatime - ext4 /dev/sdc rw",
+                    f"88 36 0:51 / {sys_mp} rw,relatime - 9p drvfs rw,dirsync,aname=drvfs;path=E:\\;uid=1000;gid=1000",
+                    f"89 36 0:52 / {data_entry} rw,relatime - drvfs D:\\ rw,uid=1000,gid=1000",
+                    "90 36 0:53 / /run/wsl rw,relatime - 9p tools rw,dirsync,aname=tools",
+                ]) + "\n"
+
+                with (
+                    mock.patch.object(cae_history, "_detect_side", return_value="wsl"),
+                    mock.patch.object(history_store, "_read_proc_mountinfo", return_value=mountinfo_two_drives),
+                    mock.patch.object(history_store, "_volume_capacity_and_free", side_effect=_fake_volume_stats),
+                ):
+                    # 1. 未显式固定承载卷时按全部已挂载本地宿主卷取保守下界（0.40 GiB），立即阻断索引大写入
+                    rc_blk, res_blk = self._run_cli(["sync"])
+                    self.assertEqual(rc_blk, 0, res_blk)
+                    self.assertEqual(res_blk["status"], "partial", res_blk)
+                    self.assertIn("host_disk_low", res_blk["issues"], res_blk)
+                    self.assertEqual(self._assert_three_tables_consistent(idx), 2)
+
+                    # 2. [P0-02] 显式指定了已卸载的空挂载目录（仅位于来宾卷，不在 drvfs mountinfo 中）：严禁回退采用来宾 435 GiB 余量
+                    with mock.patch.dict(os.environ, {"UGUARD_HISTORY_HOST_MOUNT": unmounted_mp}, clear=False):
+                        rc_stale, res_stale = self._run_cli(["sync"])
+                    self.assertEqual(rc_stale, 0, res_stale)
+                    self.assertEqual(res_stale["status"], "partial", res_stale)
+                    self.assertIn("host_disk_unknown", res_stale["issues"], res_stale)
+                    self.assertFalse(res_stale["index"]["current"])
+                    self.assertFalse(res_stale["archive"]["confirmed"])
+                    self.assertEqual(self._assert_three_tables_consistent(idx), 2)
+
+                    # 3. [P0-02] 多块 DrvFS 卷中有一块 stat 抛出 OSError、另一块充足：定时补扫与强制重建不得跳过失败卷放行
+                    def _partial_fail_stats(target_path: str | Path, *, allow_parent_fallback: bool = True) -> tuple[int, int]:
+                        s = str(target_path).replace("\\", "/")
+                        if s.endswith("/windrives/sysvol"):
+                            raise OSError(errno.EIO, "host mount stat failed")
+                        return _fake_volume_stats(target_path, allow_parent_fallback=allow_parent_fallback)
+
+                    with mock.patch.object(history_store, "_volume_capacity_and_free", side_effect=_partial_fail_stats):
+                        rc_pf, res_pf = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+                    self.assertEqual(rc_pf, 0, res_pf)
+                    self.assertEqual(res_pf["status"], "partial", res_pf)
+                    self.assertIn("host_disk_unknown", res_pf["issues"], res_pf)
+
+                    # 4. 用户显式确认 VHDX 位于真实已挂载的 datavol（2835 GiB 可用）：正常放行并完成第 3 条索引
+                    cfg_disk = json.loads((state_dir / "config.json").read_text(encoding="utf-8"))
+                    cfg_disk["wsl_host_mount"] = data_mp
+                    (state_dir / "config.json").write_text(json.dumps(cfg_disk), encoding="utf-8")
+                    rc_pass, res_pass = self._run_cli(["sync"])
+                    self.assertEqual(rc_pass, 0, res_pass)
+                    self.assertEqual(res_pass["status"], "ok", res_pass)
+                    self.assertEqual(self._assert_three_tables_consistent(idx), 3)
+
+                    # 重复执行 init 登记新课题时不得丢失既有 wsl_host_mount 配置
+                    rc_reinit, res_reinit = self._run_cli(["init", "--dest", str(dest), "--device", "f12box", "--project", f"sol={proj_dir}"])
+                    self.assertEqual(rc_reinit, 0, res_reinit)
+                    self.assertEqual(
+                        json.loads((state_dir / "config.json").read_text(encoding="utf-8")).get("wsl_host_mount"),
+                        data_mp,
+                    )
+
+                # 5. 无任何 DrvFS 挂载（宿主空间未知）：显式断言 host_disk_unknown 阻断定时任务与全量重建
+                mountinfo_no_drvfs = "36 25 8:32 / / rw,relatime - ext4 /dev/sdc rw\n"
+                cfg_clean = json.loads((state_dir / "config.json").read_text(encoding="utf-8"))
+                cfg_clean.pop("wsl_host_mount", None)
+                (state_dir / "config.json").write_text(json.dumps(cfg_clean), encoding="utf-8")
+                with (
+                    mock.patch.object(cae_history, "_detect_side", return_value="wsl"),
+                    mock.patch.object(history_store, "_read_proc_mountinfo", return_value=mountinfo_no_drvfs),
+                    mock.patch.object(history_store, "_volume_capacity_and_free", side_effect=_fake_volume_stats),
+                ):
+                    with self.assertRaises(history_store.StorageBudgetError) as cm_unk:
+                        history_store.check_storage_budget(
+                            state_dir, cfg_clean, side="wsl", required_bytes=4096, is_rebuild=True
+                        )
+                    self.assertEqual(cm_unk.exception.reason, "host_disk_unknown")
+                    # 第三种情形已触发退避；先核实保护，再模拟退避期结束。
+                    _, held = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+                    self.assertEqual(held["reason"], "schedule_backoff", held)
+                    schedule = state_dir / "scheduler_state.json"
+                    state = history_store.read_json(schedule)
+                    history_store.save(schedule, {**state, "next_allowed_at": "2000-01-01T00:00:00+00:00"})
+                    rc_unk, res_unk = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+                    self.assertEqual(rc_unk, 0, res_unk)
+                    self.assertEqual(res_unk["status"], "partial", res_unk)
+                    self.assertIn("host_disk_unknown", res_unk["issues"], res_unk)
+                    self.assertEqual(self._assert_three_tables_consistent(idx), 3)
+
+    def test_fault_13_wsl_short_session_cooldown_backoff_and_disabled_timer_preservation(self) -> None:
+        """测试 13：消除 OnStartupSec=1min 风暴、跨重启持久化冷却与退避，并严格保留用户主动暂停的定时任务状态。"""
+        # 1. 新生成的间隔 systemd 定时器严禁包含 OnStartupSec=1min，同时 _timer_timing 仍兼容识别旧版模板并提示升级
+        new_timer_bytes = history_schedule._timer({"interval_minutes": 300, "daily": None})
+        self.assertNotIn(b"OnStartupSec=1min", new_timer_bytes)
+        self.assertEqual(history_schedule._timer_timing(new_timer_bytes), {"interval_minutes": 300, "daily": None})
+        legacy_timer_bytes = (
+            b"[Unit]\nDescription=Refresh private project history\n[Timer]\n"
+            b"OnStartupSec=1min\nOnUnitActiveSec=300min\nAccuracySec=10s\n[Install]\nWantedBy=timers.target\n"
+        )
+        self.assertEqual(history_schedule._timer_timing(legacy_timer_bytes), {"interval_minutes": 300, "daily": None})
+
+        with tempfile.TemporaryDirectory(prefix="test-h1-f13-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=2)
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f13box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+
+                # 2. 已明确承载卷的定时入口首次成功后，冷却期内跳过重复唤醒。
+                host = fake_home.as_posix().replace(" ", r"\040")
+                with (
+                    mock.patch.dict(os.environ, {"UGUARD_HISTORY_HOST_MOUNT": str(fake_home)}),
+                    mock.patch.object(history_store, "_read_proc_mountinfo", return_value=(
+                        f"88 36 0:51 / {host} rw - drvfs E:\\ rw\n"
+                    )),
+                ):
+                    rc_sc1, res_sc1 = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+                self.assertEqual(rc_sc1, 0, res_sc1)
+                self.assertEqual(res_sc1["status"], "ok", res_sc1)
+
+                with mock.patch.object(history_core, "_documents", side_effect=AssertionError("冷却期内禁止扫描会话源")):
+                    rc_sc2, res_sc2 = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+                self.assertEqual(rc_sc2, 0, res_sc2)
+                self.assertEqual(res_sc2["status"], "skipped", res_sc2)
+                self.assertEqual(res_sc2["reason"], "schedule_cooldown", res_sc2)
+
+                # 手动 sync 不受定时成功冷却阻断
+                rc_manual, res_manual = self._run_cli(["sync"])
+                self.assertEqual(rc_manual, 0, res_manual)
+                self.assertEqual(res_manual["status"], "ok", res_manual)
+
+                # 模拟上一轮定时补扫运行中被 SIGTERM 强杀（scheduler_state.json 遗留 running=True）：下一轮自动计入中断退避
+                sched_file = state_dir / "scheduler_state.json"
+                self.assertTrue(sched_file.is_file())
+                st_sched = json.loads(sched_file.read_text(encoding="utf-8"))
+                st_sched["running"] = True
+                st_sched["attempt_id"] = "interrupted-attempt-01"
+                st_sched["last_success_at"] = "2026-12-01T00:00:00+00:00"
+                st_sched["next_allowed_at"] = None
+                sched_file.write_text(json.dumps(st_sched), encoding="utf-8")
+
+                with mock.patch.object(history_core, "_documents", side_effect=AssertionError("中断退避期内禁止重入大扫描")):
+                    rc_bo, res_bo = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+                self.assertEqual(rc_bo, 0, res_bo)
+                self.assertEqual(res_bo["status"], "skipped", res_bo)
+                self.assertEqual(res_bo["reason"], "schedule_backoff", res_bo)
+                updated_sched = json.loads(sched_file.read_text(encoding="utf-8"))
+                self.assertFalse(updated_sched["running"])
+                self.assertGreaterEqual(updated_sched["consecutive_failures"], 1)
+
+                # [P1-11] 超大失败计数指数退避有界（不发生大整数幂运算爆炸）且非法 next_allowed_at 识别为损坏状态跳过
+                self.assertEqual(history_core._bounded_backoff_minutes(300, 99_999_999), 1440)
+                bad_sched = {**updated_sched, "running": False, "next_allowed_at": "invalid-timestamp"}
+                sched_file.write_text(json.dumps(bad_sched), encoding="utf-8")
+                rc_corrupt_s, res_corrupt_s = self._run_cli(["sync", "--scheduled", "--interval-minutes", "300"])
+                self.assertEqual(rc_corrupt_s, 0, res_corrupt_s)
+                self.assertEqual(res_corrupt_s["reason"], "schedule_state_corrupt", res_corrupt_s)
+
+                # 3. Linux systemd 用户已主动停用（disabled）时，普通 schedule install 严禁执行 enable --now
+                script_dir = fake_home / ".codex" / "skills" / "cae-history" / "scripts"
+                script_dir.mkdir(parents=True, exist_ok=True)
+                for mname in history_schedule._HISTORY_SCRIPT_BUNDLE:
+                    (script_dir / mname).write_bytes(f"# {mname}\n".encode("utf-8"))
+                py_bin = base / "bin" / "python3.14"
+                py_bin.parent.mkdir(parents=True, exist_ok=True)
+                py_bin.write_bytes(b"stub")
+                unit_dir = fake_home / ".config" / "systemd" / "user"
+                unit_dir.mkdir(parents=True, exist_ok=True)
+                t_name, _ = history_schedule._identity(script_dir / "cae_history.py")
+                (unit_dir / f"{t_name}.service").write_bytes(
+                    (
+                        history_schedule._SERVICE_UNIT_PREFIX
+                        + " ".join([
+                            history_schedule._unit_arg(str(py_bin)),
+                            "-B -X utf8",
+                            history_schedule._unit_arg(str(script_dir / "cae_history.py")),
+                            "sync",
+                        ])
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                (unit_dir / f"{t_name}.timer").write_bytes(legacy_timer_bytes)
+
+                sd_calls: list[list[str]] = []
+
+                def _disabled_systemctl(cmd_args: list[str]) -> str:
+                    sd_calls.append(list(cmd_args))
+                    if len(cmd_args) >= 3 and cmd_args[2] == "is-enabled":
+                        raise subprocess.CalledProcessError(1, cmd_args, output=b"disabled\n")
+                    return "inactive\n"
+
+                with (
+                    mock.patch.object(history_schedule.sys, "executable", str(py_bin)),
+                    mock.patch.object(history_schedule, "_invoke", side_effect=_disabled_systemctl),
+                ):
+                    sd_inst = history_schedule._systemd("install", script_dir / "cae_history.py", False)
+                self.assertEqual(sd_inst["state"], "disabled", sd_inst)
+                self.assertFalse(any("enable" in c for c in sd_calls), sd_calls)
+
+                # 显式恢复时检查服务动作参数与定时器间隔，单独识别脚本同源但冷却参数失配。
+                with (
+                    mock.patch.object(history_schedule.sys, "executable", str(py_bin)),
+                    mock.patch.object(history_schedule, "_invoke", return_value="active\n") as cmd,
+                ):
+                    sd_new = history_schedule._systemd(
+                        "install", script_dir / "cae_history.py", False, {"interval_minutes": 300, "daily": None}, resume=True
+                    )
+                    self.assertTrue(sd_new["scheduled_entry"])
+                    svc = unit_dir / f"{t_name}.service"
+                    service = svc.read_bytes()
+                    self.assertIn(b"sync --scheduled --interval-minutes 300", service)
+                    self.assertTrue(any("daemon-reload" in a.args[0] for a in cmd.call_args_list))
+                    svc.write_bytes(service.replace(b"--interval-minutes 300", b"--interval-minutes 15"))
+                    mismatch = history_schedule._systemd("status", script_dir / "cae_history.py", False)
+                    self.assertTrue(mismatch["needs_upgrade"])
+
+                # 4. Windows 计划任务：分别验证任务级停用、触发器级停用、--resume 显式恢复以及 [P0-05] 新建命令完整包含 cae_history.py
+                py_win = base / "winbin" / "python.exe"
+                py_win.parent.mkdir(parents=True, exist_ok=True)
+                py_win.write_bytes(b"stub")
+
+                def _make_win_xml(*, settings_en: str, trig_en: str, args_list: list[str]) -> str:
+                    return (
+                        '<?xml version="1.0" encoding="UTF-16"?>'
+                        '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+                        "<Principals><Principal><UserId>DOMAIN\\demo</UserId><LogonType>InteractiveToken</LogonType>"
+                        "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
+                        f"<Triggers><TimeTrigger><Enabled>{trig_en}</Enabled>"
+                        "<Repetition><Interval>PT300M</Interval></Repetition></TimeTrigger></Triggers>"
+                        f"<Settings><Enabled>{settings_en}</Enabled></Settings>"
+                        f"<Actions><Exec><Command>{py_win}</Command>"
+                        f"<Arguments>{subprocess.list2cmdline(args_list)}</Arguments>"
+                        "</Exec></Actions></Task>"
+                    )
+
+                for settings_flag, trig_flag in (("false", "true"), ("true", "false")):
+                    xml_case = _make_win_xml(
+                        settings_en=settings_flag,
+                        trig_en=trig_flag,
+                        args_list=["-B", "-X", "utf8", str(script_dir / "cae_history.py"), "sync"],
+                    )
+                    win_calls: list[list[str]] = []
+
+                    def _disabled_win_invoke(cmd_args: list[str], _xml: str = xml_case) -> str:
+                        win_calls.append(list(cmd_args))
+                        if cmd_args[0].lower().endswith("whoami.exe"):
+                            return '"DOMAIN\\demo","S-1-5-21-1000"\r\n'
+                        return _xml
+
+                    with (
+                        mock.patch.object(history_schedule.sys, "executable", str(py_win)),
+                        mock.patch.object(history_schedule, "_invoke", side_effect=_disabled_win_invoke),
+                    ):
+                        win_st = history_schedule._windows("status", script_dir / "cae_history.py", False)
+                        self.assertEqual(win_st["state"], "disabled", win_st)
+                        win_inst = history_schedule._windows("install", script_dir / "cae_history.py", False)
+                        self.assertEqual(win_inst["state"], "disabled", win_inst)
+                    self.assertFalse(any("/Create" in c for c in win_calls), win_calls)
+
+                # 验证显式 --resume 创建的 /TR 命令完整携带 cae_history.py 与 sync --scheduled --interval-minutes 300
+                created_tr: list[str] = []
+                active_scheduled_xml = _make_win_xml(
+                    settings_en="true",
+                    trig_en="true",
+                    args_list=[
+                        "-B",
+                        "-X",
+                        "utf8",
+                        str((script_dir / "cae_history.py").resolve()),
+                        "sync",
+                        "--scheduled",
+                        "--interval-minutes",
+                        "300",
+                    ],
+                )
+                disabled_before_resume_xml = _make_win_xml(
+                    settings_en="false",
+                    trig_en="true",
+                    args_list=["-B", "-X", "utf8", str(script_dir / "cae_history.py"), "sync"],
+                )
+
+                def _resume_win_invoke(cmd_args: list[str]) -> str:
+                    if cmd_args[0].lower().endswith("whoami.exe"):
+                        return '"DOMAIN\\demo","S-1-5-21-1000"\r\n'
+                    if "/Create" in cmd_args:
+                        tr_idx = cmd_args.index("/TR")
+                        created_tr.append(cmd_args[tr_idx + 1])
+                        return ""
+                    return active_scheduled_xml if created_tr else disabled_before_resume_xml
+
+                with (
+                    mock.patch.object(history_schedule.sys, "executable", str(py_win)),
+                    mock.patch.object(history_schedule, "_invoke", side_effect=_resume_win_invoke),
+                ):
+                    resumed_win = history_schedule._windows(
+                        "install", script_dir / "cae_history.py", False, {"interval_minutes": 300, "daily": None}, resume=True
+                    )
+                self.assertEqual(resumed_win["state"], "registered", resumed_win)
+                self.assertTrue(resumed_win.get("scheduled_entry"), resumed_win)
+                self.assertEqual(len(created_tr), 1)
+                parsed_tr = history_schedule._split_windows_cmdline(created_tr[0])
+                self.assertIsNotNone(parsed_tr)
+                assert parsed_tr is not None
+                self.assertEqual(
+                    parsed_tr[1:],
+                    [
+                        "-B",
+                        "-X",
+                        "utf8",
+                        str((script_dir / "cae_history.py").resolve()),
+                        "sync",
+                        "--scheduled",
+                        "--interval-minutes",
+                        "300",
+                    ],
+                )
+
+                # 覆盖已暂停任务后回读到错误的冷却参数，须恢复原登记 XML 并重新核实暂停状态。
+                wrong_xml = active_scheduled_xml.replace("--interval-minutes 300", "--interval-minutes 15")
+                replacements = []
+
+                def _mismatch_win_invoke(cmd_args):
+                    if cmd_args[0].lower().endswith("whoami.exe"):
+                        return '"DOMAIN\\demo","S-1-5-21-1000"\r\n'
+                    if "/Create" in cmd_args:
+                        if "/XML" in cmd_args:
+                            xml = Path(cmd_args[cmd_args.index("/XML") + 1]).read_text(encoding="utf-16")
+                            self.assertEqual(xml, disabled_before_resume_xml)
+                            replacements.append("restore")
+                        else:
+                            replacements.append("replace")
+                        return ""
+                    return wrong_xml if replacements == ["replace"] else disabled_before_resume_xml
+
+                with (
+                    mock.patch.object(history_schedule.sys, "executable", str(py_win)),
+                    mock.patch.object(history_schedule, "_invoke", side_effect=_mismatch_win_invoke),
+                ):
+                    with self.assertRaises(ValueError):
+                        history_schedule._windows("install", script_dir / "cae_history.py", False, resume=True)
+                self.assertEqual(replacements, ["replace", "restore"])
+
+                def _access_denied_win(cmd_args: list[str]) -> str:
+                    raise subprocess.CalledProcessError(0x80070005, cmd_args)
+
+                with (
+                    mock.patch.object(history_schedule.sys, "executable", str(py_win)),
+                    mock.patch.object(history_schedule, "_invoke", side_effect=_access_denied_win),
+                ):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        history_schedule._windows("install", script_dir / "cae_history.py", False)
+
+    def test_fault_14_archive_cache_index_readback_decoupling_and_platform_parity(self) -> None:
+        """测试 14：云盘归档交付成功与本地索引失败解耦（保留已确认 sources.json、不虚报回执、status 如实标记待补索引）。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f14-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=2)
+            env = self._iso_env(base, state_dir, fake_home)
+            claude_dir = fake_home / ".claude" / "projects" / "p_main"
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f14box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                sources_path = state_dir / "sources.json"
+                cache_count_0 = len(json.loads(sources_path.read_text(encoding="utf-8")))
+
+                # 新增会话并在 reindex 处注入空间不足：云盘归档成功写出，sources.json 已更新为 3 条，status 返回 partial
+                (claude_dir / "sess-decouple.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-20T19:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "sess-decouple",
+                        "message": {"role": "user", "content": "归档与索引解耦验证 DECOUPLE_TOK_14"},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.object(history_store, "reindex", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    rc_part, res_part = self._run_cli(["sync"])
+                self.assertEqual(rc_part, 0, res_part)
+                self.assertEqual(res_part["status"], "partial", res_part)
+                self.assertEqual(res_part["written"], 1, res_part)
+                self.assertEqual(res_part.get("archive", {}).get("status"), "ok", res_part)
+                self.assertIn(res_part.get("index", {}).get("status"), ("deferred", "failed"), res_part)
+                self.assertEqual(len(json.loads(sources_path.read_text(encoding="utf-8"))), cache_count_0 + 1)
+
+                # 索引滞后期间 status 不得返回 ok（防止误推进活档案时间基准）
+                rc_st, res_st = self._run_cli(["status"])
+                self.assertEqual(rc_st, 0, res_st)
+                self.assertEqual(res_st["status"], "partial", res_st)
+                self.assertIs(res_st.get("index_current"), False, res_st)
+
+                # 下次正常 sync 无需重写云盘（written == 0），直接补建本地索引并恢复 status == ok
+                rc_fix, res_fix = self._run_cli(["sync"])
+                self.assertEqual(rc_fix, 0, res_fix)
+                self.assertEqual(res_fix["status"], "ok", res_fix)
+                self.assertEqual(res_fix["written"], 0, res_fix)
+                rc_st2, res_st2 = self._run_cli(["status"])
+                self.assertEqual(rc_st2, 0, res_st2)
+                self.assertEqual(res_st2["status"], "ok", res_st2)
+                self.assertIs(res_st2.get("index_current"), True, res_st2)
+                rc_srch, res_srch = self._run_cli(["search", "DECOUPLE_TOK_14"])
+                self.assertEqual(rc_srch, 0, res_srch)
+                self.assertEqual(res_srch["count"], 1, res_srch)
+
+                # [P1-05] 第四阶段回执发布失败不得把第三阶段已成功提交的本机索引误标为 deferred
+                (claude_dir / "sess-rb-fail.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-20T19:10:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "sess-rb-fail",
+                        "message": {"role": "user", "content": "回执独立失败隔离测试 READBACK_ISO_14"},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.object(history_store, "publish_readback", side_effect=OSError(errno.EIO, "cloud readback write failed")):
+                    rc_rbf, res_rbf = self._run_cli(["sync"])
+                self.assertEqual(rc_rbf, 0, res_rbf)
+                self.assertEqual(res_rbf["status"], "partial", res_rbf)
+                self.assertIn("readback_publish_failed", res_rbf["issues"], res_rbf)
+                self.assertEqual(res_rbf.get("index", {}).get("status"), "ok", res_rbf)
+                self.assertIs(res_rbf.get("index", {}).get("current"), True, res_rbf)
+
+                # [P1-04] 若云盘某份已登记正文暂缺导致索引不完整，严禁将 index.current 或 status.index_current 误标为 True
+                one_md = [p for p in (dest / history_store.LIBRARY).rglob("*.md") if p.name != "README.md"][0]
+                saved_md = one_md.read_bytes()
+                one_md.unlink()
+                try:
+                    rc_inc_idx, res_inc_idx = self._run_cli(["reindex"])
+                    self.assertEqual(rc_inc_idx, 0, res_inc_idx)
+                    self.assertEqual(res_inc_idx["status"], "partial", res_inc_idx)
+                    rc_st_inc, res_st_inc = self._run_cli(["status"])
+                    self.assertEqual(rc_st_inc, 0, res_st_inc)
+                    self.assertEqual(res_st_inc["status"], "partial", res_st_inc)
+                    self.assertIs(res_st_inc.get("index_current"), False, res_st_inc)
+                finally:
+                    one_md.write_bytes(saved_md)
+                rc_recover_full, res_recover_full = self._run_cli(["sync"])
+                self.assertEqual(rc_recover_full, 0, res_recover_full)
+                self.assertEqual(res_recover_full["status"], "ok", res_recover_full)
+
+    def test_fault_15_offline_partial_cloud_corrupt_quarantine_and_batched_meta_migration(self) -> None:
+        """测试 15：云盘缺件后备保留、损坏索引单槽隔离（禁止随机 index-unreadable-* 无限增长）与旧版无 doc_meta 分批迁移。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f15-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=75)
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f15box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                self.assertEqual(res0["written"], 75)
+                idx = state_dir / "index.sqlite3"
+
+                # 通过真实采集建立 75 条有效清单，旧副本失去重分类依据后须恢复为现行会话。
+                con = sqlite3.connect(idx)
+                try:
+                    self.assertEqual(con.execute(
+                        "UPDATE docs SET revision=2 WHERE path=(SELECT MIN(path) FROM docs)"
+                    ).rowcount, 1)
+                    con.execute("DROP TABLE doc_meta")
+                    con.commit()
+                finally:
+                    con.close()
+
+                trace = []
+                writer = history_store._open_index_writer
+
+                def traced_writer(path):
+                    db = writer(path)
+                    db.set_trace_callback(trace.append)
+                    return db
+
+                with mock.patch.object(history_store, "_open_index_writer", side_effect=traced_writer):
+                    rc_mig, res_mig = self._run_cli(["sync"])
+                self.assertEqual(rc_mig, 0, res_mig)
+                self.assertEqual(res_mig["status"], "ok", res_mig)
+                self.assertGreaterEqual(sum("ORDER BY d.path LIMIT 64" in sql for sql in trace), 2)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 75)
+                rc_sn_mig, res_sn_mig = self._run_cli(["since", "--after", "2026-12-18", "--project", "sol", "--limit", "100"])
+                self.assertEqual(rc_sn_mig, 0, res_sn_mig)
+                self.assertEqual(res_sn_mig["status"], "ok", res_sn_mig)
+                self.assertEqual(res_sn_mig["count"], 75)
+
+        # 缺件和损坏恢复使用独立的五条记录。不能为切换夹具而要求 reindex 丢弃未核实的旧正文。
+        with tempfile.TemporaryDirectory(prefix="test-h1-f15-recovery-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=5)
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                rc_seed, seed = self._run_cli(["init", "--dest", str(dest), "--device", "f15box", "--project", f"sol={proj_dir}"])
+                self.assertEqual((rc_seed, seed["written"]), (0, 5))
+                idx = state_dir / "index.sqlite3"
+                rc_clean5, res_clean5 = self._run_cli(["reindex"])
+                self.assertEqual(rc_clean5, 0, res_clean5)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 5)
+
+                # 2. 云盘某份已归档文件暂缺时执行显式 reindex：报告 partial 并从旧索引保留可读后备副本
+                md_files = sorted((dest / history_store.LIBRARY).rglob("*.md"))
+                target_md = [p for p in md_files if p.name != "README.md"][0]
+                saved_bytes = target_md.read_bytes()
+                target_md.unlink()
+                rc_part_ri, res_part_ri = self._run_cli(["reindex"])
+                self.assertEqual(rc_part_ri, 0, res_part_ri)
+                self.assertEqual(res_part_ri["status"], "partial", res_part_ri)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 5)
+                target_md.write_bytes(saved_bytes)
+
+                # 3. 连续 3 次人为破坏正式索引并执行 reindex：仅使用单一 .index-quarantine 槽位，不生成随机 index-unreadable-*
+                for k in range(3):
+                    idx.write_bytes(f"corrupt-sqlite-payload-{k}".encode("utf-8"))
+                    rc_rec, res_rec = self._run_cli(["reindex"])
+                    self.assertEqual(rc_rec, 0, res_rec)
+                    self.assertEqual(res_rec["status"], "ok", res_rec)
+                    self.assertEqual(self._assert_three_tables_consistent(idx), 5)
+                unreadable_random = list(state_dir.glob("index-unreadable-*.sqlite3"))
+                self.assertEqual(unreadable_random, [], f"禁止生成无界随机备份: {unreadable_random}")
+                # 4. 模拟隔离旧库后、新库替换前进程崩溃（遗留合法 .index-publish.json 且正式索引暂缺）：下次恢复完整找回旧库路径再正常重建
+                cfg_f15 = history_core._config(state_dir)
+                q_db = state_dir / ".index-quarantine" / "index.sqlite3"
+                os.replace(idx, q_db)
+                history_store.save(
+                    state_dir / ".index-publish.json",
+                    {
+                        "schema": 1,
+                        "purpose": "cae-history-index-publish",
+                        "state_id": history_store._state_owner_digest(state_dir),
+                        "library": cfg_f15["library"],
+                        "phase": "quarantining",
+                        "at": history_store.now(),
+                        "old_file": [q_db.stat().st_dev, q_db.stat().st_ino, q_db.stat().st_size, q_db.stat().st_mtime_ns],
+                    },
+                )
+                self.assertFalse(idx.exists())
+                history_store.recover_index_state(state_dir, cfg_f15, [])
+                self.assertTrue(idx.is_file())
+                self.assertFalse((state_dir / ".index-publish.json").exists())
+
+                # 5. [P1-06] 正式主库缺失但残留孤立 index.sqlite3-journal 时，search 必须返回 index_unreadable（退出码 1）而非 ok
+                saved_idx_bytes = idx.read_bytes()
+                idx.unlink()
+                orphan_j = state_dir / "index.sqlite3-journal"
+                orphan_j.write_bytes(b"orphan-journal")
+                rc_oj, res_oj = self._run_cli(["search", "INIT_TOK_000"])
+                self.assertEqual(rc_oj, 1, res_oj)
+                self.assertEqual(res_oj["status"], "index_unreadable", res_oj)
+                orphan_j.unlink()
+                idx.write_bytes(saved_idx_bytes)
+
+                rc_fin, res_fin = self._run_cli(["reindex"])
+                self.assertEqual(rc_fin, 0, res_fin)
+                self.assertEqual(self._assert_three_tables_consistent(idx), 5)
+
+    def test_fault_16_since_status_search_and_dry_run_strict_zero_write_counterexamples(self) -> None:
+        """测试 16：since、status、search（已建库）与各类 --dry-run 的全目录字节级零写入反例测试。"""
+        with tempfile.TemporaryDirectory(prefix="test-h1-f16-") as tmp:
+            base = Path(tmp).resolve()
+            dest, state_dir, fake_home, proj_dir = self._setup_workspace(base, initial_sessions=3)
+            env = self._iso_env(base, state_dir, fake_home)
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(Path, "home", return_value=fake_home):
+                # 1. init --dry-run 不创建 state_dir 或云盘库目录
+                rc_idry, res_idry = self._run_cli([
+                    "init", "--dest", str(dest), "--device", "f16box", "--project", f"sol={proj_dir}", "--dry-run",
+                ])
+                self.assertEqual(rc_idry, 0, res_idry)
+                self.assertFalse(state_dir.exists())
+                self.assertFalse((dest / history_store.LIBRARY).exists())
+
+                # 正式初始化后移除 history.lock，放入旧版 tmp 目录，拍摄全目录快照
+                rc0, res0 = self._run_cli(["init", "--dest", str(dest), "--device", "f16box", "--project", f"sol={proj_dir}"])
+                self.assertEqual(rc0, 0, res0)
+                lock_file = state_dir / "history.lock"
+                if lock_file.exists():
+                    lock_file.unlink()
+                orphan = state_dir / "tmp00112233"
+                orphan.mkdir()
+                (orphan / "index.sqlite3").write_bytes(b"\x00" * 128)
+
+                (fake_home / ".claude" / "projects" / "p_main" / "sess-dry.jsonl").write_text(
+                    json.dumps({
+                        "type": "user",
+                        "timestamp": "2026-12-20T20:00:00Z",
+                        "cwd": str(proj_dir),
+                        "sessionId": "sess-dry",
+                        "message": {"role": "user", "content": "预演模式零副作用测试 DRY_RUN_TOK_16"},
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+
+                # [P1-01] 同时放置真实外部 SQLite 数据库（opencode.db），并将系统临时目录重定向至受监控目录，
+                # 验证只读命令与 sync/backfill --dry-run 对状态目录、云盘目录及系统临时目录均零写入、零 mkdtemp 调用
+                oc_db = fake_home / ".local" / "share" / "opencode" / "opencode.db"
+                con_oc = sqlite3.connect(oc_db)
+                try:
+                    con_oc.execute("CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT)")
+                    con_oc.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, parent_id TEXT, title TEXT, time_created INT, time_updated INT, time_archived INT)")
+                    con_oc.execute("CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, time_created INT, data TEXT)")
+                    con_oc.execute("CREATE TABLE session_part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INT, data TEXT)")
+                    con_oc.execute("INSERT INTO project VALUES('p1', ?)", (str(proj_dir),))
+                    con_oc.execute("INSERT INTO session_v2 VALUES('oc-dry-1', 'p1', ?, NULL, 'dry', 1766220000000, 1766220005000, NULL)", (str(proj_dir),))
+                    con_oc.execute("INSERT INTO session_message VALUES('m1', 'oc-dry-1', 1766220000000, '{\"role\":\"user\"}')")
+                    con_oc.execute("INSERT INTO session_part VALUES('pt1', 'm1', 'oc-dry-1', 1766220000000, '{\"type\":\"text\",\"text\":\"OpenCode 预演零临时文件测试\"}')")
+                    con_oc.commit()
+                finally:
+                    con_oc.close()
+
+                monitored_sys_tmp = base / "monitored_sys_tmp"
+                monitored_sys_tmp.mkdir()
+                snap_state_before = self._snapshot_tree(state_dir)
+                snap_cloud_before = self._snapshot_tree(dest)
+                snap_tmp_before = self._snapshot_tree(monitored_sys_tmp)
+
+                mkdtemp_calls: list[tuple] = []
+                orig_mkdtemp = tempfile.mkdtemp
+
+                def _spy_mkdtemp(*a, **kw):
+                    mkdtemp_calls.append((a, kw))
+                    return orig_mkdtemp(*a, **kw)
+
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"TMPDIR": str(monitored_sys_tmp), "TEMP": str(monitored_sys_tmp), "TMP": str(monitored_sys_tmp)},
+                        clear=False,
+                    ),
+                    mock.patch("tempfile.mkdtemp", side_effect=_spy_mkdtemp),
+                ):
+                    for ro_argv in (
+                        ["status"],
+                        ["since", "--after", "2026-12-19", "--cwd", str(proj_dir), "--with-user-turns"],
+                        ["search", "INIT_TOK_000"],
+                        ["sync", "--dry-run"],
+                        ["backfill", "--dry-run"],
+                    ):
+                        rc_ro, res_ro = self._run_cli(ro_argv)
+                        self.assertEqual(rc_ro, 0, (ro_argv, res_ro))
+                        if "--dry-run" in ro_argv:
+                            self.assertEqual(res_ro["status"], "ok", res_ro)
+                            self.assertGreaterEqual(res_ro["discovered"], 2, res_ro)
+                        self.assertEqual(snap_state_before, self._snapshot_tree(state_dir), f"状态目录被改写: {ro_argv}")
+                        self.assertEqual(snap_cloud_before, self._snapshot_tree(dest), f"云盘目录被改写: {ro_argv}")
+                        self.assertEqual(snap_tmp_before, self._snapshot_tree(monitored_sys_tmp), f"系统临时目录遗留文件: {ro_argv}")
+                self.assertEqual(mkdtemp_calls, [], f"只读命令与无 WAL 预演不得创建临时快照目录: {mkdtemp_calls}")
+                self.assertFalse(lock_file.exists(), "只读与预演命令严禁创建 history.lock")
+
+    def test_v652_agy_stop_cwd_finish_json_brain_plans_and_cli_redaction(self) -> None:
+        # 1. 命令行凭据参数与自动化交互口令脱敏
+        scrubbed = history_store.redact("ssh" + "pass -p 'RawHostPass!88' ssh user@10.0.0.2\nsend \"ExpectSecret99\\r\"")
+        self.assertNotIn("RawHostPass!88", scrubbed)
+        self.assertNotIn("ExpectSecret99", scrubbed)
+
+        # 2. AGY finish 结构化交付、brain 规划文档采集、on-stop 目录记忆与工具路径归属
+        with tempfile.TemporaryDirectory(prefix="test-hist-v652-") as tmp:
+            base = Path(tmp).resolve()
+            dest_parent = base / "gdrive"
+            dest_parent.mkdir()
+            state_dir = base / "state"
+            fake_home = base / "home"
+            proj_a = base / "proj_alpha"
+            proj_b = base / "proj_beta"
+            proj_a.mkdir()
+            proj_b.mkdir()
+            (proj_b / "src").mkdir()
+            target_src = proj_b / "src" / "solver.py"
+            target_src.write_text("x = 1\n", encoding="utf-8")
+
+            sid_a = "agy-stop-cwd-session-0001"
+            sid_b = "agy-tool-path-session-0002"
+            bdir_a = fake_home / ".gemini" / "antigravity" / "brain" / sid_a
+            sgen_a = bdir_a / ".system_generated" / "logs"
+            sgen_a.mkdir(parents=True)
+            (bdir_a / "implementation_plan.md").write_text("# 离散守恒格式改造计划\n- 步骤一：验证边界通量\n", encoding="utf-8")
+            tp_a = sgen_a / "transcript_full.jsonl"
+            tp_a.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "timestamp": "2026-12-22T01:00:00Z",
+                                "content": "<USER_REQUEST>执行工作流子代理复核</USER_REQUEST>",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        json.dumps(
+                            {
+                                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                "timestamp": "2026-12-22T01:00:05Z",
+                                "plannerResponse": {
+                                    "response": "",
+                                    "toolCalls": [
+                                        {
+                                            "name": "finish",
+                                            "args": {"summary": "工作流子代理完成核验，守恒残差为 1.2e-14。"},
+                                        }
+                                    ],
+                                },
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            sgen_b = fake_home / ".gemini" / "antigravity" / "brain" / sid_b / ".system_generated" / "logs"
+            sgen_b.mkdir(parents=True)
+            tp_b = sgen_b / "transcript_full.jsonl"
+            tp_b.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                                "timestamp": "2026-12-22T01:10:00Z",
+                                "content": "<USER_REQUEST>检查求解器源码</USER_REQUEST>",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        json.dumps(
+                            {
+                                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                                "timestamp": "2026-12-22T01:10:05Z",
+                                "plannerResponse": {
+                                    "response": "已读取求解器文件。",
+                                    "toolCalls": [
+                                        {
+                                            "name": "view_file",
+                                            "args": {"AbsolutePath": str(target_src)},
+                                        }
+                                    ],
+                                },
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            env_patch = {
+                "UGUARD_HISTORY_STATE_DIR": str(state_dir),
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "APPDATA": str(fake_home / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(fake_home / "AppData" / "Local"),
+                "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
+                "CODEX_HOME": str(fake_home / ".codex"),
+                "CLAUDE_CONFIG_DIR": str(fake_home / ".claude"),
+                "DSH_HOME": str(fake_home / ".dsh"),
+                "OPENCODE_DATA_DIR": str(fake_home / ".local" / "share" / "opencode"),
+                "OPENCODE_CONFIG_DIR": str(fake_home / ".config" / "opencode"),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch("pathlib.Path.home", return_value=fake_home):
+                rc_init, res_init = self._run_cli(
+                    [
+                        "init",
+                        "--dest",
+                        str(dest_parent),
+                        "--device",
+                        "testdev",
+                        "--project",
+                        f"alpha={proj_a}",
+                        "--project",
+                        f"beta={proj_b}",
+                    ]
+                )
+                self.assertEqual(rc_init, 0, res_init)
+                rc_stop, res_stop = self._run_cli(
+                    [
+                        "on-stop",
+                        "--client",
+                        "antigravity",
+                        "--transcript",
+                        str(tp_a),
+                        "--cwd",
+                        str(proj_a),
+                        "--session-id",
+                        sid_a,
+                    ]
+                )
+                self.assertEqual(rc_stop, 0, res_stop)
+
+                rc_sync, res_sync = self._run_cli(["sync"])
+                self.assertEqual(rc_sync, 0, res_sync)
+
+                exported_files = list(dest_parent.rglob("*.md"))
+                exported_texts = "\n".join(p.read_text(encoding="utf-8") for p in exported_files)
+                exported_paths_str = "\n".join(p.as_posix() for p in exported_files)
+                self.assertIn("工作流子代理完成核验，守恒残差为 1.2e-14。", exported_texts)
+                self.assertIn("离散守恒格式改造计划", exported_texts)
+                self.assertIn("alpha-", exported_paths_str)
+                self.assertIn("beta-", exported_paths_str)
 
 
 if __name__ == "__main__":

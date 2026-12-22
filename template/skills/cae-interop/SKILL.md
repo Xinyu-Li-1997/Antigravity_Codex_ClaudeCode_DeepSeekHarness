@@ -40,8 +40,8 @@ description: >
 
 后台调用设置 `UGUARD_PEER_DEPTH=1`，不允许嵌套跨端。`--timeout <秒>` 超时后回收整个进程树。目标端支持 `agy`、`codex`、`claude`、`dsh` 与 `opencode`（简称 `oc`）。DSH 的 `--dsh-auth auto` 读取现有认证方式，以临时 `--patch` 文件隔离本次会话、溢出与存储目录。OpenCode 接受 `<provider>/<model>` 与可选 `#<effort>` 选择器及常用别名（`gpt`、`openai`、`astra`、`gemini`、`ultra`、`neon`、`carbon`、`deepseek`、`flash`、`pro`、`free`、`deepseek-free` 等），拒绝未映射的无供应商前缀型号，默认自动选型仅从已配置凭据供应商中选择而不静默降级至公共免费端点（内置免费模型仍可显式点名，但受 OpenCode Zen 免费期数据留存条款约束仅限非保密公开任务），显式指定型号不支持的挡位时直接拒绝而不静默降级；启动前按目标供应商校验凭据就绪态，缺失时按 `missing_credential` 立即停止，不重试；无头调用始终以 `--standalone` 启动私有进程树并在结束后执行 `--standalone session delete <sessionID>` 清理临时会话。遇 `quota_exhausted`、`insufficient_balance` 或 `missing_credential` 时立即停止，不自动重试。
 
-- **有界目标文件范围与超时边界**：无头派工须在提示词中显式指定有界目标文件或子目录范围（优先依据 `.cae/project_anchors.md` 单源指针定向读取，禁止对未忽略的算例输出或参考资料大目录做无界递归枚举）。可写任务建议将单次 `--timeout` 控制在 `1200~1800` 秒以内；超时（退出码 `124`）后须先结合回执中的 `changed_files` 与自检结果核实工作树状态，禁止未核查即继续执行。
-- **Windows 沙箱与 WSL2 编译解耦**：Windows 下 Codex 默认工作区沙箱阻断调用 `wsl.exe`，须将跨端工作区源码修改与主会话在 WSL2 内的编译、测试及算例运行解耦；在 Windows PowerShell 5.1 中如需执行临时 Python 辅助脚本，应写入临时 `.py` 文件后调用解释器执行并及时清理，禁止用多行管道通过标准输入传递代码至 `python -`。
+- **有界目标文件范围、写入白名单与超时边界**：无头派工须在提示词中显式指定有界目标文件或子目录范围（优先依据 `.cae/project_anchors.md` 单源指针定向读取，禁止对未忽略的算例输出或参考资料大目录做无界递归枚举）。可写任务可重复传入 `--allow-write "<相对通配路径>"` 限定允许修改的文件范围，终态快照在 `--verify-cmd` 结束后采集，一旦检出超出白名单的文件变更即自动回滚至调用前快照并返回 `scope_violation`（退出码 `3`）。建议将单次 `--timeout` 控制在 `1200~1800` 秒以内；超时（退出码 `124`）后须先结合回执中的 `changed_files`、`rollback_status` 与自检结果核实工作树状态，禁止未核查即继续执行。
+- **Windows 沙箱、外层任务模式沙盒与 WSL2 编译解耦**：Windows 下 Codex 默认工作区沙箱阻断调用 `wsl.exe`，须将跨端工作区源码修改与主会话在 WSL2 内的编译、测试及算例运行解耦；当外层宿主已处于具备目录白名单隔离的 Gemini 桌面任务模式沙盒且需调用本地无头 `codex` 时，可显式附加 `--outer-sandbox gemini-task`（可选配合 `--sandbox-sentinel <未授权路径>`），由脚本完成隔离主目录与负向访问探针证明并在一次性只读 `CODEX_HOME` 下执行。在 Windows PowerShell 5.1 中如需执行临时 Python 辅助脚本，应写入临时 `.py` 文件后调用解释器执行并及时清理，禁止用多行管道通过标准输入传递代码至 `python -`。
 
 ## 模型配置表与角色顺序
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from compression import zstd
 from pathlib import Path
@@ -91,9 +92,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--include-dsh-headless", action=argparse.BooleanOptionalAction, default=None)
     p_init.add_argument("--dry-run", action="store_true")
 
-    for name in ("sync", "backfill"):
-        ps = sub.add_parser(name, help="增量同步" if name == "sync" else "全量复查回填")
-        ps.add_argument("--dry-run", action="store_true")
+    p_sync = sub.add_parser("sync", help="增量同步")
+    p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--scheduled", action="store_true", help="定时补扫入口（启用跨重启冷却与失败退避保护）")
+    p_sync.add_argument("--interval-minutes", type=int, default=None, help="定时补扫间隔分钟数（1 至 1439）")
+    p_sync.add_argument("--daily", default=None, help="每日定时补扫时刻 HH:MM")
+
+    p_bf = sub.add_parser("backfill", help="全量复查回填")
+    p_bf.add_argument("--dry-run", action="store_true")
 
     p_imp = sub.add_parser("import-legacy", help="只读导入旧镜像目录")
     p_imp.add_argument("--source", required=True)
@@ -133,6 +139,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sched.add_argument("op", choices=("status", "install", "remove"))
     p_sched.add_argument("--interval-minutes", type=int, default=None)
     p_sched.add_argument("--daily", default=None)
+    p_sched.add_argument("--resume", action="store_true", help="显式恢复已暂停的受管定时补扫任务")
     p_sched.add_argument("--dry-run", action="store_true")
 
     p_stop = sub.add_parser("on-stop", help="内部入口：会话结束钩子增量归档")
@@ -152,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             interval_minutes=args.interval_minutes,
             daily=args.daily,
+            resume=args.resume,
         )
     if args.action == "on-stop":
         tp = Path(args.transcript) if args.transcript else None
@@ -166,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         res = history_core.run(args, _detect_side(), decompress_zstd_lines)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
         print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
         return 2
     print(json.dumps(res, ensure_ascii=False, indent=2))

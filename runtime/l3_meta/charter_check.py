@@ -575,7 +575,8 @@ def _check_rendered_client_platform_matrix(repo: Path) -> list[str]:
                             issues.append(f"OpenCode 禁止分发外部钩子文件 ({plat}/{mode_tag}): {bad_oc[:5]}")
                         try:
                             oc_obj = json.loads(cfiles["opencode.json"].decode("utf-8"))
-                            if oc_obj.get("subagent_depth") != 1 or "-opencode.provider.openai-context-caps" not in (oc_obj.get("plugins") or []):
+                            oc_exp = oc_obj.get("experimental") if isinstance(oc_obj.get("experimental"), dict) else {}
+                            if oc_exp.get("subagent_depth") != 1 or "-opencode.provider.openai-context-caps" not in (oc_obj.get("plugins") or []):
                                 issues.append(f"OpenCode opencode.json 缺少受管基线字段 ({plat}/{mode_tag})")
                         except (KeyError, ValueError) as exc:
                             issues.append(f"OpenCode opencode.json 校验失败 ({plat}/{mode_tag}): {exc}")

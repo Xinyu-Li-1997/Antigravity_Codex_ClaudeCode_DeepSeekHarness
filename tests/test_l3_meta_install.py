@@ -318,7 +318,7 @@ class TestL3MetaInstall(unittest.TestCase):
 
             oc_cfg = json.loads((targets.opencode / "opencode.json").read_text(encoding="utf-8"))
             self.assertEqual(oc_cfg["mcp"], user_oc_obj["mcp"])
-            self.assertEqual(oc_cfg["experimental"], user_oc_obj["experimental"])
+            self.assertEqual(oc_cfg["experimental"], {**user_oc_obj["experimental"], "subagent_depth": 1})
             self.assertEqual(oc_cfg["model"], user_oc_obj["model"])
             self.assertIn("my-custom-oc-plugin", oc_cfg["plugins"])
             self.assertIn("-opencode.provider.openai-context-caps", oc_cfg["plugins"])
@@ -1553,7 +1553,7 @@ class TestL3MetaInstall(unittest.TestCase):
         self.assertEqual(parsed_fresh["$schema"], "https://opencode.ai/config.json")
         self.assertEqual(parsed_fresh["share"], "disabled")
         self.assertIs(parsed_fresh["warming"], False)
-        self.assertEqual(parsed_fresh["subagent_depth"], 1)
+        self.assertEqual(parsed_fresh["experimental"], {"subagent_depth": 1})
         self.assertEqual(parsed_fresh["compaction"], {"auto": True, "buffer": "15%"})
         self.assertEqual(parsed_fresh["plugins"], ["-opencode.provider.openai-context-caps"])
         self.assertEqual(
@@ -1571,9 +1571,9 @@ class TestL3MetaInstall(unittest.TestCase):
         self.assertEqual(render.merge_opencode_config(fresh), fresh)
         self.assertEqual(json.loads(render.merge_opencode_config(fresh, strip=True)), {})
 
-        # 2. 用户已自定义 subagent_depth=2 与 baseURL 时，merge 不覆盖，strip 亦不误删用户修改项
+        # 2. 用户已自定义 experimental.subagent_depth=2 与 baseURL 时，merge 不覆盖，strip 亦不误删用户修改项
         user_override = {
-            "subagent_depth": 2,
+            "experimental": {"subagent_depth": 2},
             "mcp": {"browse": {"type": "local"}},
             "providers": {
                 "deepseek": {"baseURL": "https://custom-proxy.example/v1"},
@@ -1581,7 +1581,13 @@ class TestL3MetaInstall(unittest.TestCase):
         }
         merged_custom = render.merge_opencode_config(json.dumps(user_override))
         parsed_mc = json.loads(merged_custom)
-        self.assertEqual(parsed_mc["subagent_depth"], 2)
+        self.assertEqual(parsed_mc["experimental"]["subagent_depth"], 2)
+
+        # 缺失归属清单时，不得误删用户手写的 share 与 warming
+        user_manual_raw = json.dumps({"share": "disabled", "warming": False}, ensure_ascii=False, indent=2) + "\n"
+        kept_manual, del_manual = render.strip_opencode_config_with_ownership(user_manual_raw, None)
+        self.assertFalse(del_manual)
+        self.assertEqual(json.loads(kept_manual), {"share": "disabled", "warming": False})
         self.assertEqual(parsed_mc["providers"]["deepseek"]["baseURL"], "https://custom-proxy.example/v1")
         self.assertEqual(
             parsed_mc["providers"]["deepseek"]["models"]["deepseek-v4-pro"]["limit"]["output"],
@@ -1649,7 +1655,7 @@ class TestL3MetaInstall(unittest.TestCase):
             # A11: 用户原有 opencode.json 中与受管默认值同值的字段/插件在卸载后必须保留
             pre_oc = {
                 "share": "disabled",
-                "subagent_depth": 1,
+                "experimental": {"subagent_depth": 1},
                 "plugins": ["-opencode.provider.openai-context-caps", "user-plugin"],
                 "mcp": {"local_srv": {"type": "local"}},
             }
@@ -1687,7 +1693,7 @@ class TestL3MetaInstall(unittest.TestCase):
             self.assertFalse(own_data["created_file"])
             self.assertFalse(own_data["added_plugin"])
             self.assertNotIn(["share"], own_data["added_paths"])
-            self.assertNotIn(["subagent_depth"], own_data["added_paths"])
+            self.assertNotIn(["experimental", "subagent_depth"], own_data["added_paths"])
             self.assertIn(["warming"], own_data["added_paths"])
             self.assertIn(
                 ["providers", "opencode", "models", "deepseek-v4.1-flash-free", "limit", "context"],

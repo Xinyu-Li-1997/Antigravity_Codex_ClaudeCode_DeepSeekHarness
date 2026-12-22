@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "user-guard",
   "displayName": "User Guard & Scientific Standards",
-  "version": "6.5.1",
+  "version": "6.5.2",
   "description": "Shared engineering workflows for Antigravity, Codex, Claude Code, DeepSeek Harness, and OpenCode. Includes session recovery, cross-client reviews, optional private history, scientific writing, and a decoupled 14-sector 3D unidirectional axiom graph with global C0 continuous reference spaces verified by Lean 4.36.0.",
   "author": {
     "name": "Xinyu Li (Xinyu-Li-1997)",

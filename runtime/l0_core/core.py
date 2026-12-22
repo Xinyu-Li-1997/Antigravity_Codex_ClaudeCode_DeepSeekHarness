@@ -714,16 +714,18 @@ def _copy_sqlite_member(
             if total > max_bytes:
                 raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {src}")
             view = memoryview(chunk)
-            off = 0
-            while off < len(chunk):
-                off += os.write(wfd, view[off:])
-    except Exception:
+            while view:
+                n = os.write(wfd, view)
+                if n <= 0:
+                    raise OSError(errno.EIO, "SQLite 快照写入未取得进展")
+                view = view[n:]
+    except BaseException:
         if wfd is not None:
             with contextlib.suppress(OSError):
                 os.close(wfd)
             wfd = None
-        with contextlib.suppress(OSError):
-            fs_dst.unlink()
+            with contextlib.suppress(OSError):
+                fs_dst.unlink()
         raise
     finally:
         if wfd is not None:
@@ -734,18 +736,69 @@ def _copy_sqlite_member(
     return total
 
 
+_SNAP_DB = "snapshot.sqlite3"
+_SNAP_FILES = frozenset({_SNAP_DB, _SNAP_DB + "-wal", _SNAP_DB + "-shm"})
+
+
+def _snapshot_owner(workspace: Path) -> dict:
+    return {
+        "schema": 1,
+        "purpose": "uguard-readonly-sqlite-snapshot",
+        "workspace": os.path.normcase(str(workspace)),
+    }
+
+
+def clean_sqlite_snapshot_workspace(ws_abs: Path, *, remove: bool = True) -> None:
+    """调用方须独占工作目录。先核验归属和全部成员，再逐个删除固定名称的快照文件。"""
+    ws_abs = strip_win_extended_drive(ws_abs).expanduser().absolute()
+    if not is_safe_local_path(ws_abs):
+        raise ValueError("SQLite 快照目录路径异常")
+    fs_ws = win_fs_path(ws_abs)
+    if not os.path.lexists(fs_ws):
+        return
+    st = fs_ws.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or is_reparse_or_link(ws_abs):
+        raise ValueError(f"SQLite 快照工作目录不安全: {ws_abs}")
+    if os.name != "nt" and hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise ValueError(f"SQLite 快照工作目录归属不符: {ws_abs}")
+    members = {}
+    for entry in fs_ws.iterdir():
+        if entry.name != "owner.json" and entry.name not in _SNAP_FILES:
+            raise ValueError("SQLite 快照目录含未登记成员")
+        info = entry.lstat()
+        if is_reparse_or_link(strip_win_extended_drive(entry)) or not _valid_regular_nlink(info, allow_zero_nlink=False):
+            raise ValueError("SQLite 快照成员类型异常")
+        members[entry.name] = info
+    if "owner.json" not in members or json.loads(read_bounded_bytes(ws_abs / "owner.json", 16384)) != _snapshot_owner(ws_abs):
+        raise ValueError("SQLite 快照归属不符")
+    for name in sorted(members, key=lambda item: item == "owner.json"):
+        if name == "owner.json" and not remove:
+            continue
+        path = fs_ws / name
+        current = path.lstat()
+        if (not os.path.samestat(st, fs_ws.lstat()) or not os.path.samestat(members[name], current)
+                or not _valid_regular_nlink(current, allow_zero_nlink=False)
+                or not is_safe_local_path(ws_abs / name)):
+            raise ValueError("SQLite 快照成员身份已变化")
+        path.unlink()
+    if remove:
+        fs_ws.rmdir()
+
+
 @contextlib.contextmanager
 def readonly_sqlite_snapshot(
     db_path: Path,
     *,
     max_bytes: int = 512 * 1024 * 1024,
     allow_zero_nlink: bool = False,
+    workspace_dir: Path | None = None,
 ) -> Iterator[sqlite3.Connection]:
     """将 SQLite 主库及实际存在的 -wal/-shm 旁文件按总字节预算 max_bytes（三者合计）复制到私有临时目录并只读打开。
 
     复制主库、-wal 与 -shm 前后核对源文件 (st_ino, st_mtime_ns, st_size)；若主库或 -wal 期间发生并发写提交或 checkpoint，
     清理当前临时子目录并在新临时目录重试 1 次（共最多 2 次尝试）；若仅 -shm 发生变化或只读打开校验因 -shm 失配抛出
     OperationalError，则移除快照临时 -shm 后重新以 ?mode=ro 打开。绝不对源库加写锁或写源目录旁文件，退出时退避清理临时目录。
+    当调用方在独占写锁保护下传入 workspace_dir 时，复用该单一受管目录并在进入与退出时回收残留副本，防止进程强制终止导致临时目录累积。
     """
     import sqlite3
     import tempfile
@@ -764,6 +817,28 @@ def readonly_sqlite_snapshot(
         raise ValueError(f"SQLite 目标须为无硬链接的普通文件: {db_path}")
     if st.st_size > max_bytes:
         raise ValueError(f"SQLite 文件超出体积上限 ({max_bytes} 字节): {db_path}")
+
+    managed_root: Path | None = None
+    if workspace_dir is not None:
+        ws_raw = strip_win_extended_drive(Path(workspace_dir))
+        if ".." in ws_raw.parts:
+            raise ValueError(f"SQLite 快照工作目录不安全: {workspace_dir}")
+        ws_abs = ws_raw.expanduser().absolute()
+        if not is_safe_local_path(ws_abs) or is_reparse_or_link(ws_abs):
+            raise ValueError(f"SQLite 快照工作目录不安全: {workspace_dir}")
+        clean_nc = os.path.normcase(str(clean))
+        ws_nc = os.path.normcase(str(ws_abs))
+        if (
+            clean_nc == ws_nc
+            or clean_nc.startswith(ws_nc.rstrip("\\/") + os.sep)
+            or ws_nc.startswith(clean_nc.rstrip("\\/") + os.sep)
+        ):
+            raise ValueError(f"SQLite 快照工作目录不可与源数据库重叠: {workspace_dir}")
+        clean_sqlite_snapshot_workspace(ws_abs)
+        _ensure_safe_parent(ws_abs, dir_mode=0o700)
+        win_fs_path(ws_abs).mkdir(mode=0o700)
+        write_new_bytes(ws_abs / "owner.json", json.dumps(_snapshot_owner(ws_abs)).encode(), dir_mode=0o700)
+        managed_root = ws_abs
 
     def _open_ro_validated(target_db: Path) -> sqlite3.Connection:
         c = sqlite3.connect(target_db.as_uri() + "?mode=ro", uri=True)
@@ -784,13 +859,16 @@ def readonly_sqlite_snapshot(
     conn: sqlite3.Connection | None = None
     try:
         for attempt in range(2):
-            snap_dir = Path(tempfile.mkdtemp(prefix="ug_sql_"))
+            if managed_root is not None:
+                snap_dir = managed_root
+            else:
+                snap_dir = Path(tempfile.mkdtemp(prefix="ug_sql_"))
             if os.name != "nt":
                 with contextlib.suppress(OSError):
                     os.chmod(snap_dir, 0o700)
-            snap_db = snap_dir / clean.name
-            snap_wal = snap_dir / (clean.name + "-wal")
-            snap_shm = snap_dir / (clean.name + "-shm")
+            snap_db = snap_dir / (_SNAP_DB if managed_root is not None else clean.name)
+            snap_wal = snap_dir / (snap_db.name + "-wal")
+            snap_shm = snap_dir / (snap_db.name + "-shm")
             remaining = max_bytes
             before_db = _sqlite_stat_sig(clean, optional=False)
             before_wal = _sqlite_stat_sig(wal_src, optional=True)
@@ -825,7 +903,10 @@ def readonly_sqlite_snapshot(
             after_wal = _sqlite_stat_sig(wal_src, optional=True)
             after_shm = _sqlite_stat_sig(shm_src, optional=True)
             if after_db != before_db or after_wal != before_wal:
-                _rmtree_snap_dir(snap_dir)
+                if managed_root is not None:
+                    clean_sqlite_snapshot_workspace(managed_root, remove=False)
+                else:
+                    _rmtree_snap_dir(snap_dir)
                 snap_dir = None
                 if attempt == 0:
                     continue
@@ -850,5 +931,7 @@ def readonly_sqlite_snapshot(
         if conn is not None:
             with contextlib.suppress(sqlite3.Error, OSError):
                 conn.close()
-        if snap_dir is not None:
+        if managed_root is not None:
+            clean_sqlite_snapshot_workspace(managed_root)
+        elif snap_dir is not None:
             _rmtree_snap_dir(snap_dir)

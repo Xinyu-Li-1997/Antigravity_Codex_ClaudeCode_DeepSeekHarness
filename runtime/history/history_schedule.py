@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -303,6 +304,23 @@ def _scripts_equivalent(raw_script: str, cur_script: Path) -> bool:
         return False
 
 
+def _scheduled_sync_args(timing: dict[str, int | str | None]) -> list[str]:
+    if timing.get("daily"):
+        return ["sync", "--scheduled", "--daily", str(timing["daily"])]
+    return ["sync", "--scheduled", "--interval-minutes", str(timing["interval_minutes"])]
+
+
+def _is_valid_sync_tail(tail: list[str]) -> bool:
+    if tail == ["sync"]:
+        return True
+    if len(tail) == 4 and tail[:2] == ["sync", "--scheduled"]:
+        if tail[2] == "--interval-minutes" and re.fullmatch(r"[0-9]{1,4}", tail[3]):
+            return 1 <= int(tail[3]) <= 1439
+        if tail[2] == "--daily" and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", tail[3]):
+            return True
+    return False
+
+
 def _is_equivalent_windows_command(
     binary: str,
     arguments: str,
@@ -315,9 +333,9 @@ def _is_equivalent_windows_command(
     if working_dir:
         return False
     tokens = _split_windows_cmdline(arguments)
-    if tokens is None or len(tokens) != 5:
+    if tokens is None or len(tokens) < 5:
         return False
-    if tokens[:3] != ["-B", "-X", "utf8"] or tokens[4] != "sync":
+    if tokens[:3] != ["-B", "-X", "utf8"] or not _is_valid_sync_tail(tokens[4:]):
         return False
     if not any(_interpreters_equivalent(binary, cur_bin, windows=True) for cur_bin in cur_bins):
         return False
@@ -336,9 +354,9 @@ def _is_equivalent_systemd_service(data: bytes, *, cur_bin: str, script: Path) -
     if "\n" in exec_line or "\r" in exec_line:
         return False
     tokens = _split_systemd_exec(exec_line)
-    if tokens is None or len(tokens) != 6:
+    if tokens is None or len(tokens) < 6:
         return False
-    if tokens[1:4] != ["-B", "-X", "utf8"] or tokens[5] != "sync":
+    if tokens[1:4] != ["-B", "-X", "utf8"] or not _is_valid_sync_tail(tokens[5:]):
         return False
     if not _interpreters_equivalent(tokens[0], cur_bin, windows=False):
         return False
@@ -357,22 +375,23 @@ def _is_managed_history_command(binary: str, arguments: str) -> bool:
     )
 
 
-def _windows_timing(root: ET.Element) -> dict[str, int | str | None]:
+def _windows_timing_with_state(root: ET.Element) -> tuple[dict[str, int | str | None], bool]:
     triggers = root.findall("./{*}Triggers/*")
     if not triggers and root.findtext("./{*}Repetition/{*}Interval") == "PT5M":
-        return _timing(5)
+        return _timing(5), True
     if len(triggers) != 1:
         raise ValueError("任务触发器个数不符")
     trigger = triggers[0]
-    if trigger.find("{*}EndBoundary") is not None or trigger.findtext("{*}Enabled", "true") != "true":
-        raise ValueError("触发器已停用或存在截止时间")
+    if trigger.find("{*}EndBoundary") is not None:
+        raise ValueError("触发器存在截止时间")
+    trig_enabled = trigger.findtext("{*}Enabled", "true").strip().lower() == "true"
     kind = trigger.tag.split("}")[-1]
     if kind == "TimeTrigger" and trigger.find("{*}Repetition/{*}Duration") is None:
         repeat = trigger.findtext("{*}Repetition/{*}Interval", "")
         match = re.fullmatch(r"PT(?:([0-9]+)H)?(?:([0-9]+)M)?(?:0S)?", repeat)
         if match:
             hours, minutes = match.groups("0")
-            return _timing(int(hours) * 60 + int(minutes))
+            return _timing(int(hours) * 60 + int(minutes)), trig_enabled
     if (
         kind == "CalendarTrigger"
         and trigger.find("{*}Repetition") is None
@@ -382,7 +401,7 @@ def _windows_timing(root: ET.Element) -> dict[str, int | str | None]:
         start = trigger.findtext("{*}StartBoundary", "")
         match = re.fullmatch(r"\d{4}-\d\d-\d\dT(\d\d:\d\d):00(?:\.0+)?", start)
         if match:
-            return _timing(daily=match[1])
+            return _timing(daily=match[1]), trig_enabled
     raise ValueError("现有任务的触发条件不属于受管范围")
 
 
@@ -410,6 +429,7 @@ def _windows(
     requested: dict[str, int | str | None] | None = None,
     *,
     require_owner: bool = False,
+    resume: bool = False,
 ) -> dict:
     name, argv = _identity(script)
     result: dict = {"provider": "windows", "task": name}
@@ -426,12 +446,13 @@ def _windows(
     try:
         old_xml = _invoke(query)
     except subprocess.CalledProcessError as exc:
-        if operation != "install":
-            if exc.returncode & 0xFFFFFFFF == 0x80070002:
-                return {**result, **_EMPTY, "state": "not_registered"}
+        if exc.returncode & 0xFFFFFFFF != 0x80070002:
             raise
+        if operation != "install":
+            return {**result, **_EMPTY, "state": "not_registered"}
 
     needs_command_upgrade = False
+    scheduled_entry = False
     if old_xml is not None:
         root = ET.fromstring(old_xml)
         actions = root.findall("./{*}Actions/*")
@@ -453,11 +474,15 @@ def _windows(
             cur_bins=(executable, argv[0]),
             script=script,
         )
+        current, trig_enabled = _windows_timing_with_state(root)
         if not equivalent_match:
             if not _is_managed_history_command(binary, arguments):
                 raise ValueError("现有任务的命令不属于受管历史补扫任务")
             needs_command_upgrade = True
-        current = _windows_timing(root)
+        else:
+            tail = (_split_windows_cmdline(arguments) or [])[4:]
+            scheduled_entry = tail == _scheduled_sync_args(current)
+            needs_command_upgrade = not scheduled_entry and tail != ["sync"]
         if require_owner or operation != "status" or root.find("{*}Principals") is not None:
             _windows_account(root, directory)
         if operation == "remove":
@@ -468,16 +493,16 @@ def _windows(
             if removed["state"] != "not_registered":
                 raise ValueError("任务尚未移除")
             return {**removed, "state": "removed"}
-        enabled = root.findtext("{*}Settings/{*}Enabled", "true") == "true"
-        if operation == "status":
-            return {
-                **result,
-                **current,
-                "state": "registered" if enabled else "disabled",
-                "needs_upgrade": needs_command_upgrade,
-            }
-        if enabled and not needs_command_upgrade and requested in (None, current):
-            return {**result, **current, "state": "registered", "needs_upgrade": False}
+        settings_enabled = root.findtext("{*}Settings/{*}Enabled", "true").strip().lower() == "true"
+        enabled = settings_enabled and trig_enabled
+        existing = {
+            **result, **current, "state": "registered" if enabled else "disabled",
+            "needs_upgrade": needs_command_upgrade, "scheduled_entry": scheduled_entry,
+        }
+        if operation == "status" or (not enabled and not resume):
+            return existing
+        if enabled and not needs_command_upgrade and (requested is None or (requested == current and scheduled_entry)):
+            return existing
         requested = requested or current
 
     desired = requested or _timing(300)
@@ -486,12 +511,35 @@ def _windows(
         if desired["daily"]
         else ["/SC", "MINUTE", "/MO", str(desired["interval_minutes"])]
     )
-    command = subprocess.list2cmdline([executable, *argv[1:]])
-    _invoke([tool, "/Create", *timing, "/IT", "/RL", "LIMITED", "/TN", name, "/TR", command, *(["/F"] if old_xml is not None else [])])
-    actual = _windows("status", script, False)
-    if actual["state"] != "registered" or any(actual[k] != v for k, v in desired.items()):
-        raise ValueError("回读的时间与所选补扫计划不一致")
-    return actual
+    gen_arg_tokens = [*argv[1:5], *_scheduled_sync_args(desired)]
+    gen_args_str = subprocess.list2cmdline(gen_arg_tokens)
+    if (_split_windows_cmdline(gen_args_str) != gen_arg_tokens
+            or not _is_equivalent_windows_command(executable, gen_args_str, "", cur_bins=(executable, argv[0]), script=script)):
+        raise ValueError("生成的计划任务命令校验未通过")
+    command = subprocess.list2cmdline([executable, *gen_arg_tokens])
+    create = [tool, "/Create", *timing, "/IT", "/RL", "LIMITED", "/TN", name, "/TR", command]
+    with tempfile.TemporaryDirectory(prefix="history-task-") as temp:
+        backup = Path(temp) / "previous.xml"
+        if old_xml is not None:
+            core.write_new_bytes(backup, old_xml.encode("utf-16"), dir_mode=0o700)
+            create.append("/F")
+        _invoke(create)
+        try:
+            actual = _windows("status", script, False, require_owner=True)
+            if (actual["state"] != "registered" or not actual.get("scheduled_entry") or actual.get("needs_upgrade")
+                    or any(actual[k] != v for k, v in desired.items())):
+                raise ValueError("计划任务回读的命令或触发时间与请求不一致")
+            return actual
+        except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError) as exc:
+            if old_xml is None:
+                raise
+            try:
+                _invoke([tool, "/Create", "/TN", name, "/XML", str(backup), "/F"])
+                if _windows("status", script, False, require_owner=True) != existing:
+                    raise ValueError("原计划任务回读不符")
+            except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError) as restore_error:
+                raise RuntimeError("计划任务升级失败，且无法确认恢复结果") from restore_error
+            raise ValueError("计划任务回读失败，已恢复原计划") from exc
 
 
 def _unit_arg(arg: str) -> str:
@@ -500,11 +548,19 @@ def _unit_arg(arg: str) -> str:
     return '"' + arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
 
 
+def _legacy_interval_timer(interval_minutes: int) -> bytes:
+    return (
+        "[Unit]\nDescription=Refresh private project history\n[Timer]\n"
+        f"OnStartupSec=1min\nOnUnitActiveSec={interval_minutes}min\n"
+        "AccuracySec=10s\n[Install]\nWantedBy=timers.target\n"
+    ).encode("utf-8")
+
+
 def _timer(timing: dict[str, int | str | None]) -> bytes:
     if timing["daily"]:
         options = f"OnCalendar=*-*-* {timing['daily']}:00\nPersistent=true\n"
     else:
-        options = f"OnStartupSec=1min\nOnUnitActiveSec={timing['interval_minutes']}min\n"
+        options = f"OnActiveSec={timing['interval_minutes']}min\nOnUnitInactiveSec={timing['interval_minutes']}min\n"
     return (
         "[Unit]\nDescription=Refresh private project history\n[Timer]\n"
         + options
@@ -513,15 +569,20 @@ def _timer(timing: dict[str, int | str | None]) -> bytes:
 
 
 def _timer_timing(data: bytes) -> dict[str, int | str | None]:
-    interval = re.search(rb"\nOnUnitActiveSec=([0-9]{1,4})min\n", data)
+    inactive_interval = re.search(rb"\nOnUnitInactiveSec=([0-9]{1,4})min\n", data)
+    legacy_interval = re.search(rb"\nOnUnitActiveSec=([0-9]{1,4})min\n", data)
     daily = re.search(rb"\nOnCalendar=\*-\*-\* ([0-9]{2}:[0-9]{2}):00\n", data)
-    if interval:
-        timing = _timing(int(interval[1]))
+    if inactive_interval:
+        timing = _timing(int(inactive_interval[1]))
+    elif legacy_interval:
+        timing = _timing(int(legacy_interval[1]))
     elif daily:
         timing = _timing(daily=daily[1].decode("ascii"))
     else:
         raise ValueError("计划任务时刻无法识别")
-    if _timer(timing) != data:
+    if data != _timer(timing) and not (
+        timing["interval_minutes"] is not None and data == _legacy_interval_timer(int(timing["interval_minutes"]))
+    ):
         raise ValueError("计划任务内容不符")
     return timing
 
@@ -575,25 +636,62 @@ def _is_managed_service_bytes(data: bytes) -> bool:
     return ("cae_history.py" in line and "sync" in line) or ("cae_harness.py" in line and "history" in line and "sync" in line)
 
 
-def _systemd(operation: str, script: Path, dry_run: bool, requested: dict[str, int | str | None] | None = None) -> dict:
+def _query_systemd_timer_state(ctl: list[str], timer_name: str) -> str:
+    for probe, code, state in (("is-enabled", 1, "disabled"), ("is-active", 3, "inactive")):
+        try:
+            _invoke([*ctl, probe, timer_name])
+        except subprocess.CalledProcessError as exc:
+            out_token = (exc.stdout or b"").strip().decode("ascii", errors="replace")
+            if exc.returncode == code and out_token == state:
+                return state
+            if probe == "is-enabled" and out_token == "masked":
+                raise ValueError("定时器已被系统屏蔽（masked），拒绝自动修改") from exc
+            raise
+    return "active"
+
+
+def _systemd(
+    operation: str,
+    script: Path,
+    dry_run: bool,
+    requested: dict[str, int | str | None] | None = None,
+    *,
+    resume: bool = False,
+) -> dict:
     name, argv = _identity(script)
     base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "systemd" / "user"
     if not base.is_absolute():
         raise ValueError("用户配置目录须为绝对路径")
     service, timer = (base / (name + suffix) for suffix in (".service", ".timer"))
     result: dict = {"provider": "systemd-user", "task": name}
-    command = " ".join([_unit_arg(argv[0]), "-B -X utf8", _unit_arg(argv[4]), "sync"])
-    content = (_SERVICE_UNIT_PREFIX + command + "\n").encode("utf-8")
 
     existing, old_timer = _unit_bytes(service), _unit_bytes(timer)
+    current = _timer_timing(old_timer) if old_timer is not None else None
+    desired = requested or current or _timing(300)
+    command = " ".join(
+        [
+            _unit_arg(argv[0]),
+            "-B -X utf8",
+            _unit_arg(argv[4]),
+            *_scheduled_sync_args(desired),
+        ]
+    )
+    content = (_SERVICE_UNIT_PREFIX + command + "\n").encode("utf-8")
+
     needs_upgrade = False
-    if existing is not None and existing != content:
+    scheduled_entry = False
+    if existing is not None:
         if not _is_equivalent_systemd_service(existing, cur_bin=argv[0], script=script):
             if not _is_managed_service_bytes(existing):
                 raise ValueError("现有任务的命令不属于受管历史补扫任务")
             needs_upgrade = True
-    current = _timer_timing(old_timer) if old_timer is not None else None
-    desired = requested or current or _timing(300)
+        else:
+            tokens = _split_systemd_exec(existing.decode("utf-8")[len(_SERVICE_UNIT_PREFIX):-1])
+            tail = (tokens or [])[5:]
+            scheduled_entry = current is not None and tail == _scheduled_sync_args(current)
+            needs_upgrade = not scheduled_entry and tail != ["sync"]
+    if old_timer is not None and current is not None and old_timer != _timer(current):
+        needs_upgrade = True
     if operation != "status" and existing is None and current is not None:
         raise ValueError("定时器缺少对应服务，无法核对任务归属")
     if dry_run and operation != "status":
@@ -615,10 +713,21 @@ def _systemd(operation: str, script: Path, dry_run: bool, requested: dict[str, i
 
     if operation == "install":
         data = _timer(desired)
-        if existing is not None and not needs_upgrade and old_timer == data:
-            cur_status = _systemd("status", script, False)
-            if cur_status["state"] == "active":
-                return cur_status
+        if existing is not None and old_timer is not None and current is not None:
+            cur_state = _query_systemd_timer_state(ctl, timer.name)
+            if (cur_state in ("disabled", "inactive") and not resume) or (
+                cur_state == "active"
+                and not needs_upgrade
+                and old_timer == data
+                and (requested is None or scheduled_entry)
+            ):
+                return {
+                    **result,
+                    **current,
+                    "state": cur_state,
+                    "needs_upgrade": needs_upgrade,
+                    "scheduled_entry": scheduled_entry,
+                }
         base.mkdir(parents=True, exist_ok=True)
         if existing != content:
             core.atomic_write_bytes(service, content, reject_hardlink=True)
@@ -627,21 +736,15 @@ def _systemd(operation: str, script: Path, dry_run: bool, requested: dict[str, i
         _invoke([*ctl, "daemon-reload"])
         _invoke([*ctl, "enable", "--now", timer.name])
         actual = _systemd("status", script, False)
-        if actual["state"] != "active" or any(actual[k] != v for k, v in desired.items()):
+        if actual["state"] != "active" or not actual.get("scheduled_entry") or any(actual[k] != v for k, v in desired.items()):
             raise ValueError("任务启用状态或时间回读不符")
         return actual
 
     if existing is None or current is None:
         absent = existing is None and current is None
         return {**result, **_EMPTY, "state": "not_registered" if absent else "incomplete"}
-    for probe, code, state in (("is-enabled", 1, "disabled"), ("is-active", 3, "inactive")):
-        try:
-            _invoke([*ctl, probe, timer.name])
-        except subprocess.CalledProcessError as exc:
-            if exc.returncode == code and (exc.stdout or b"").strip() == state.encode("ascii"):
-                return {**result, **current, "state": state, "needs_upgrade": needs_upgrade}
-            raise
-    return {**result, **current, "state": "active", "needs_upgrade": needs_upgrade}
+    state = _query_systemd_timer_state(ctl, timer.name)
+    return {**result, **current, "state": state, "needs_upgrade": needs_upgrade, "scheduled_entry": scheduled_entry}
 
 
 def get_schedule(
@@ -651,9 +754,12 @@ def get_schedule(
     dry_run: bool = False,
     interval_minutes: int | None = None,
     daily: str | None = None,
+    resume: bool = False,
 ) -> dict:
     if operation not in {"install", "remove", "status"}:
         raise ValueError("未知操作")
+    if resume and operation != "install":
+        raise ValueError("仅安装或更新时可指定恢复已暂停任务")
     requested = None
     if interval_minutes is not None or daily is not None:
         if operation != "install":
@@ -666,7 +772,11 @@ def get_schedule(
         current = provider("status", script, False, require_owner=True)
         if requested is None and current["state"] in ("registered", "disabled"):
             requested = _timing(current["interval_minutes"], current["daily"])
-    outcome = provider(operation, script, dry_run, requested)
+    outcome = (
+        provider(operation, script, dry_run, requested, resume=resume)
+        if operation == "install"
+        else provider(operation, script, dry_run, requested)
+    )
     if operation == "install" and dry_run:
         outcome["keep_existing"] = interval_minutes is None and daily is None
     return {"ok": True, "operation": operation, "dry_run": dry_run, **outcome}

@@ -75,6 +75,24 @@ _PHASE_THREAD_LOCKS_GUARD = threading.Lock()
 _PHASE_THREAD_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
 
 
+_CLI_PASSWD_ARG_RE = re.compile(
+    r"((?:\bsshpass[ \t]+-p|(?<![A-Za-z0-9_-])--(?:password|passwd|api[_-]?key|secret|token))[ \t]+)"
+    r"(?!<REDACTED_SECRET>|[\"']<REDACTED_SECRET>[\"'])"
+    r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"',;})\]>]+)",
+    re.I,
+)
+_EXPECT_SEND_PASS_RE = re.compile(
+    r"(\bsend(?:[ \t]+--)?[ \t]+)"
+    r"(\"[^\"\r\n]*\\r\"|'[^'\r\n]*\\r')",
+    re.I,
+)
+_REVIEW_VETO_SUMMARY_RE = re.compile(
+    r"(?:暂不建议封版|不建议封版|审查否决|阻断放行|VERDICT:\s*REJECT\b|未通过审查)",
+    re.I,
+)
+_REVIEW_NEEDS_EVIDENCE_RE = re.compile(r"(?:VERDICT:\s*NEEDS_EVIDENCE\b|待补证据)", re.I)
+
+
 def _get_handoff() -> Any:
     try:
         from runtime.l1_continuity import handoff as _handoff
@@ -86,12 +104,14 @@ def _get_handoff() -> Any:
 
 
 def mask_sensitive_user_text(text: str) -> str:
-    """对用户文本中的高置信度私钥块、标准 API 令牌、URL 口令段与显式口令键值做窄域掩码。"""
+    """对用户文本中的高置信度私钥块、标准 API 令牌、URL 口令段、命令行口令参数与显式口令键值做窄域掩码。"""
     if not isinstance(text, str) or not text:
         return ""
     out = _PEM_KEY_BLOCK_RE.sub(REDACTED_SECRET_TOKEN, text)
     out = _URL_USERINFO_PASS_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}\3", out)
     out = _STD_SECRET_TOKEN_RE.sub(REDACTED_SECRET_TOKEN, out)
+    out = _CLI_PASSWD_ARG_RE.sub(rf"\1{REDACTED_SECRET_TOKEN}", out)
+    out = _EXPECT_SEND_PASS_RE.sub(rf'\1"{REDACTED_SECRET_TOKEN}\\r"', out)
 
     def _replace_kv(match: re.Match[str]) -> str:
         prefix, raw_val = match.group(1), match.group(2)
@@ -252,7 +272,7 @@ def load_recorded_user_words(state_dir: Path, session_id: str) -> list[dict[str,
 def load_project_anchors(cwd: Path, max_chars: int = DEFAULT_ANCHOR_BUDGET) -> str:
     """读取课题基准声明 `.cae/project_anchors.md` 或根目录 `project_anchors.md`（max_chars 为规范化正文字符容量）。"""
     base_cwd = core.strip_win_extended_drive(cwd).expanduser().absolute()
-    prefix = "### 课题基准声明\n"
+    prefix = "### 课题基准声明\n\n"
     for rel in (".cae/project_anchors.md", "project_anchors.md"):
         cand = base_cwd / rel
         if core.is_safe_local_path(cand) and core.win_fs_path(cand).is_file():
@@ -321,17 +341,66 @@ def _is_pid_alive(pid: Any) -> bool:
         return False
 
 
+def _classify_receipt_status(data: dict[str, Any], raw_summary: str) -> str:
+    verdict = str(data.get("verdict") or "").strip().lower()
+    rev_tok = str(data.get("review_decision_token") or "").strip().upper()
+    code = data.get("exit_code")
+    vcode = data.get("verify_exit_code")
+    if verdict == "rejected_scope_violation":
+        return "越界已拒绝"
+    if verdict == "rejected_timeout_dirty":
+        return "超时修改已回滚"
+    if verdict in ("rejected_verify_failed",) or (type(vcode) is int and vcode != 0):
+        if type(vcode) is int and vcode != 0:
+            if type(code) is int and code not in (0, vcode) and str(data.get("error_code") or "") != "verify_failed":
+                return f"退出码 {code}, 自检失败 rc={vcode}"
+            return f"自检失败 rc={vcode}"
+        return "自检失败"
+    if (
+        verdict in ("review_rejected", "vetoed", "rejected")
+        or rev_tok == "REJECT"
+        or (code == 0 and _REVIEW_VETO_SUMMARY_RE.search(raw_summary))
+    ):
+        return "审查否决"
+    if (
+        verdict == "needs_evidence"
+        or rev_tok == "NEEDS_EVIDENCE"
+        or (code == 0 and _REVIEW_NEEDS_EVIDENCE_RE.search(raw_summary))
+    ):
+        return "待补证据"
+    if verdict == "review_approved" or rev_tok == "APPROVE":
+        return "审查通过"
+    if code == 0:
+        return "成功"
+    return f"退出码 {code}" if type(code) is int else "未知"
+
+
+def _local_state_receipt_dir(base_cwd: Path) -> Path | None:
+    norm_key = os.path.normcase(os.path.normpath(str(base_cwd))).replace("\\", "/")
+    slug = hashlib.sha256(norm_key.encode("utf-8", errors="replace")).hexdigest()[:16]
+    override = os.environ.get("UGUARD_RECEIPT_STATE_DIR")
+    if override:
+        root = core.strip_win_extended_drive(Path(override)).expanduser().absolute()
+    elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        root = core.strip_win_extended_drive(Path(os.environ["LOCALAPPDATA"]) / "cae-harness" / "receipts").absolute()
+    else:
+        root = core.strip_win_extended_drive(Path.home() / ".local" / "state" / "cae-harness" / "receipts").absolute()
+    cand = root / slug
+    return cand if core.is_safe_local_path(cand) else None
+
+
 def collect_recent_receipts(cwd: Path, max_items: int = 5, max_chars: int = 1600) -> str:
-    """读取最近子代理回执摘要（含运行中占位回执、孤儿流日志与完工自检退出码诊断）。"""
+    """读取最近子代理回执摘要（含运行中占位回执、损坏或超限回退流日志及结构化审查结论诊断）。"""
     base_cwd = core.strip_win_extended_drive(cwd).expanduser().absolute()
     json_files: list[Path] = []
-    stream_candidates: list[tuple[str, Path]] = []
+    stream_map: dict[str, tuple[str, Path]] = {}
     seen_json: set[str] = set()
-    seen_stream: set[str] = set()
-    json_bases: set[str] = set()
     stream_suffix = ".stream.jsonl"
-    for rel in (".agents/subagent_receipts", "state/receipts"):
-        rdir = base_cwd / rel
+    cand_dirs: list[Path] = [base_cwd / ".agents/subagent_receipts", base_cwd / "state/receipts", base_cwd / ".cae/cloud_status"]
+    local_rdir = _local_state_receipt_dir(base_cwd)
+    if local_rdir is not None:
+        cand_dirs.insert(0, local_rdir)
+    for rdir in cand_dirs:
         fs_rdir = core.win_fs_path(rdir)
         if not (core.is_safe_local_path(rdir) and fs_rdir.is_dir()):
             continue
@@ -342,76 +411,100 @@ def collect_recent_receipts(cwd: Path, max_items: int = 5, max_chars: int = 1600
                     continue
                 low_name = clean_entry.name.lower()
                 if low_name.endswith(".json"):
-                    base_key = os.path.normcase(clean_entry.name[:-5])
-                    json_bases.add(base_key)
-                    if clean_entry.name not in seen_json:
-                        seen_json.add(clean_entry.name)
+                    norm_stem = clean_entry.name[:-5]
+                    for sfx in (".final", ".running", "_finished", "_started"):
+                        if norm_stem.lower().endswith(sfx):
+                            norm_stem = norm_stem[: -len(sfx)]
+                            break
+                    dedup_key = f"{os.path.normcase(norm_stem)}::{low_name}"
+                    if dedup_key not in seen_json:
+                        seen_json.add(dedup_key)
                         json_files.append(clean_entry)
                 elif low_name.endswith(stream_suffix):
                     base_raw = clean_entry.name[: -len(stream_suffix)]
-                    if base_raw and clean_entry.name not in seen_stream:
-                        seen_stream.add(clean_entry.name)
-                        stream_candidates.append((base_raw, clean_entry))
+                    base_key = os.path.normcase(base_raw)
+                    if base_raw and base_key not in stream_map:
+                        stream_map[base_key] = (base_raw, clean_entry)
         except OSError:
             continue
 
-    combined: list[tuple[str, str, Path]] = [("json", fp.stem, fp) for fp in json_files]
-    for base_raw, sfp in stream_candidates:
-        if os.path.normcase(base_raw) not in json_bases:
-            combined.append(("orphan_stream", base_raw, sfp))
-    if not combined:
-        return ""
-
-    def _safe_mtime(item: tuple[str, str, Path]) -> float:
+    def _safe_mtime_path(p: Path) -> float:
         try:
-            return core.win_fs_path(item[2]).stat().st_mtime
+            return core.win_fs_path(p).stat().st_mtime
         except OSError:
             return 0.0
 
-    combined.sort(key=_safe_mtime, reverse=True)
+    # 对同一运行标识优先采用终态文件（.final / _finished / 普通 .json），遮蔽对应 .running / _started 占位文件
+    parsed_entries: dict[str, tuple[float, str]] = {}
+    valid_json_bases: set[str] = set()
+    invalid_json_bases: set[str] = set()
+
+    def _json_priority(p: Path) -> tuple[int, float]:
+        ln = p.name.lower()
+        if ln.endswith((".final.json", "_finished.json")):
+            rank = 3
+        elif ln.endswith((".running.json", "_started.json")):
+            rank = 1
+        else:
+            rank = 2
+        return (rank, _safe_mtime_path(p))
+
+    for fp in sorted(json_files, key=_json_priority, reverse=True):
+        stem_clean = fp.name[:-5]
+        for sfx in (".final", ".running", "_finished", "_started"):
+            if stem_clean.lower().endswith(sfx):
+                stem_clean = stem_clean[: -len(sfx)]
+                break
+        if stem_clean.lower().startswith("receipt_"):
+            stem_clean = stem_clean[8:]
+        base_key = os.path.normcase(stem_clean)
+        if base_key in valid_json_bases:
+            continue
+        try:
+            data = json.loads(
+                core.read_bounded_bytes(
+                    fp,
+                    65536,
+                    allow_zero_nlink=core._is_cloud_sync_path(fp),
+                ).decode("utf-8-sig")
+            )
+        except (OSError, ValueError):
+            invalid_json_bases.add(base_key)
+            continue
+        if not isinstance(data, dict):
+            invalid_json_bases.add(base_key)
+            continue
+        valid_json_bases.add(base_key)
+        target = str(data.get("target") or "subagent")
+        rid = str(data.get("receipt_id") or stem_clean)
+        raw_status = str(data.get("status") or "").strip().lower()
+        if raw_status in ("running", "started"):
+            pid = data.get("pid")
+            status = "运行中" if _is_pid_alive(pid) else "中断未完成"
+            raw_summary = str(data.get("summary") or "").strip() or (
+                f"pid={pid}" if type(pid) is int else "未写入终态回执"
+            )
+        else:
+            raw_summary = str(data.get("summary") or data.get("error_detail") or "").strip()
+            status = _classify_receipt_status(data, raw_summary)
+        summary = _clip(mask_sensitive_user_text(raw_summary).replace("\n", " "), 240)
+        parsed_entries[base_key] = (_safe_mtime_path(fp), f"- [{target}] {rid} ({status}): {summary}")
+
+    for base_key, (base_raw, sfp) in stream_map.items():
+        if base_key in valid_json_bases:
+            continue
+        m_stem = _RECEIPT_STEM_RE.match(base_raw)
+        target = m_stem.group(1) if m_stem else "subagent"
+        rid = m_stem.group(2) if m_stem else base_raw
+        reason = "回执超限或损坏，回退流日志" if base_key in invalid_json_bases else "中断无终态回执"
+        parsed_entries[base_key] = (_safe_mtime_path(sfp), f"- [{target}] {rid} ({reason}): 流日志 {sfp.name}")
+
+    if not parsed_entries:
+        return ""
+    ordered = sorted(parsed_entries.values(), key=lambda kv: kv[0], reverse=True)
     lines: list[str] = ["### 近期子代理回执"]
     used = len(lines[0])
-    for kind, base_stem, fp in combined[:max_items]:
-        if kind == "orphan_stream":
-            m_stem = _RECEIPT_STEM_RE.match(base_stem)
-            target = m_stem.group(1) if m_stem else "subagent"
-            rid = m_stem.group(2) if m_stem else base_stem
-            item = f"- [{target}] {rid} (中断无终态回执): 流日志 {fp.name}"
-        else:
-            try:
-                data = json.loads(
-                    core.read_bounded_bytes(
-                        fp,
-                        65536,
-                        allow_zero_nlink=core._is_cloud_sync_path(fp),
-                    ).decode("utf-8-sig")
-                )
-            except (OSError, ValueError):
-                continue
-            if not isinstance(data, dict):
-                continue
-            target = str(data.get("target") or "subagent")
-            rid = str(data.get("receipt_id") or fp.stem)
-            raw_status = str(data.get("status") or "").strip().lower()
-            if raw_status == "running":
-                pid = data.get("pid")
-                status = "运行中" if _is_pid_alive(pid) else "中断未完成"
-                raw_summary = str(data.get("summary") or "").strip() or (
-                    f"pid={pid}" if type(pid) is int else "未写入终态回执"
-                )
-            else:
-                code = data.get("exit_code")
-                vcode = data.get("verify_exit_code")
-                if type(vcode) is int and vcode != 0:
-                    if type(code) is int and code not in (0, vcode) and str(data.get("error_code") or "") != "verify_failed":
-                        status = f"退出码 {code}, 自检失败 rc={vcode}"
-                    else:
-                        status = f"自检失败 rc={vcode}"
-                else:
-                    status = "成功" if code == 0 else (f"退出码 {code}" if type(code) is int else "未知")
-                raw_summary = str(data.get("summary") or data.get("error_detail") or "").strip()
-            summary = _clip(mask_sensitive_user_text(raw_summary).replace("\n", " "), 240)
-            item = f"- [{target}] {rid} ({status}): {summary}"
+    for _mt, item in ordered[:max_items]:
         if used + len(item) + 1 > max_chars:
             break
         lines.append(item)
@@ -736,6 +829,8 @@ def _cursor_snapshot(act: dict[str, Any]) -> dict[str, Any]:
         "turn_is_readonly_plan": bool(act.get("turn_is_readonly_plan", False)),
         "turn_launched_async_orchestration": bool(act.get("turn_launched_async_orchestration", False)),
         "last_user_digest": str(act.get("last_user_digest") or ""),
+        "seen_user_step_keys": list(act.get("seen_user_step_keys") or []),
+        "pending_card": act.get("pending_card"),
         "file_id": str(act.get("file_id") or ""),
         "mtime_ns": int(act.get("mtime_ns", 0)),
         "ctime_ns": int(act.get("ctime_ns", 0)),

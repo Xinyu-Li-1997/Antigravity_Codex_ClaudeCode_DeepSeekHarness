@@ -395,7 +395,7 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
             legal_files[lname] = fs_lp.read_bytes()
 
     if "cae-interop" in skills:
-        out["cae-interop"] = {
+        interop_map: dict[str, bytes] = {
             **legal_files,
             "SKILL.md": _read_repo_bytes(repo, "template/skills/cae-interop/SKILL.md"),
             "fleet_profile.json": _read_repo_bytes(repo, "template/skills/cae-interop/fleet_profile.json"),
@@ -404,6 +404,10 @@ def _skill_payloads(repo: Path, skills: tuple[str, ...]) -> dict[str, dict[str, 
             "scripts/select_card.py": _read_repo_bytes(repo, "runtime/l2_interop/select_card.py"),
             "scripts/peer_agent.py": _read_repo_bytes(repo, "runtime/l2_interop/peer_agent.py"),
         }
+        chk_path = repo / "docs/author-inquiry-checklist.md"
+        if core.win_fs_path(chk_path).is_file():
+            interop_map["references/author-inquiry-checklist.md"] = core.win_fs_path(chk_path).read_bytes()
+        out["cae-interop"] = interop_map
 
     if "cae-history" in skills:
         out["cae-history"] = {

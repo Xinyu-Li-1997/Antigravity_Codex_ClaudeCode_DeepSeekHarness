@@ -54,7 +54,9 @@ _OPENCODE_MANAGED_DEFAULTS: dict[str, Any] = {
     "$schema": "https://opencode.ai/config.json",
     "share": "disabled",
     "warming": False,
-    "subagent_depth": 1,
+    "experimental": {
+        "subagent_depth": 1,
+    },
     "compaction": {
         "auto": True,
         "buffer": "15%",
@@ -370,9 +372,15 @@ def render_agent_cards(spec_path: Path, client_or_ctx: str | RenderContext) -> d
             lines = [
                 f"name = {_toml_str(name)}",
                 f"description = {_toml_str(summary)}",
+            ]
+            if cmeta.get("model"):
+                lines.append(f"model = {_toml_str(str(cmeta['model']))}")
+            if cmeta.get("model_reasoning_effort"):
+                lines.append(f"model_reasoning_effort = {_toml_str(str(cmeta['model_reasoning_effort']))}")
+            lines.extend([
                 f"sandbox_mode = {_toml_str(sandbox)}",
                 f'developer_instructions = """\n{safe_body}\n"""',
-            ]
+            ])
             feats = cmeta.get("features") or {}
             if feats:
                 lines.append("")
@@ -744,6 +752,8 @@ def merge_opencode_config(existing_text: str | None, *, strip: bool = False) -> 
         not isinstance(data["plugins"], list) or not all(isinstance(x, str) for x in data["plugins"])
     ):
         raise ValueError("opencode.json 的 plugins 必须为字符串列表")
+    if "experimental" in data and not isinstance(data["experimental"], dict):
+        raise ValueError("opencode.json 的 experimental 必须为 JSON 对象")
     if "compaction" in data and not isinstance(data["compaction"], dict):
         raise ValueError("opencode.json 的 compaction 必须为 JSON 对象")
     if "providers" in data and not isinstance(data["providers"], dict):
@@ -753,6 +763,8 @@ def merge_opencode_config(existing_text: str | None, *, strip: bool = False) -> 
         if existing_text is None:
             return "{}\n"
         result = _strip_defaults_dict(data, _OPENCODE_MANAGED_DEFAULTS)
+        if type(result.get("subagent_depth")) is int and result.get("subagent_depth") == 1:
+            result.pop("subagent_depth", None)
         if "plugins" in result and isinstance(result["plugins"], list):
             if _OPENCODE_MANAGED_PLUGIN in result["plugins"]:
                 kept_plugins = [p for p in result["plugins"] if p != _OPENCODE_MANAGED_PLUGIN]
@@ -764,7 +776,15 @@ def merge_opencode_config(existing_text: str | None, *, strip: bool = False) -> 
             return existing_text
         return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
 
-    result = _merge_defaults_dict(data, _OPENCODE_MANAGED_DEFAULTS)
+    migrated_in = copy.deepcopy(data)
+    if type(migrated_in.get("subagent_depth")) is int:
+        legacy_depth = migrated_in.pop("subagent_depth")
+        exp_obj = migrated_in.get("experimental")
+        if not isinstance(exp_obj, dict):
+            exp_obj = {}
+            migrated_in["experimental"] = exp_obj
+        exp_obj.setdefault("subagent_depth", legacy_depth)
+    result = _merge_defaults_dict(migrated_in, _OPENCODE_MANAGED_DEFAULTS)
     plugins = list(result.get("plugins") or [])
     if _OPENCODE_MANAGED_PLUGIN not in plugins:
         plugins.append(_OPENCODE_MANAGED_PLUGIN)
@@ -863,6 +883,9 @@ def build_opencode_ownership(
         }
     else:
         union_set = {tuple(p) for p in prev["added_paths"]} | {tuple(p) for p in new_paths}
+        if ("subagent_depth",) in union_set:
+            union_set.discard(("subagent_depth",))
+            union_set.add(("experimental", "subagent_depth"))
         ownership_obj = {
             "schema": 1,
             "created_file": prev["created_file"],
@@ -878,23 +901,40 @@ def strip_opencode_config_with_ownership(
     existing_text: str,
     ownership_raw: str | None,
 ) -> tuple[str, bool]:
-    """按独立归属清单精确剥离本安装器写入的默认字段与插件；无清单时兼容回退 strip=True。"""
-    if ownership_raw is None:
-        stripped = merge_opencode_config(existing_text, strip=True)
-        should_delete = stripped != existing_text and not json.loads(stripped)
-        return stripped, should_delete
-
-    own = parse_opencode_ownership(ownership_raw)
-    assert own is not None
+    """按独立归属清单精确剥离本安装器写入的默认字段与插件；缺失归属清单时保留用户自配项且不误删文件。"""
     data = _read_settings(existing_text)
     if "plugins" in data and (
         not isinstance(data["plugins"], list) or not all(isinstance(x, str) for x in data["plugins"])
     ):
         raise ValueError("opencode.json 的 plugins 必须为字符串列表")
+    if "experimental" in data and not isinstance(data["experimental"], dict):
+        raise ValueError("opencode.json 的 experimental 必须为 JSON 对象")
     if "compaction" in data and not isinstance(data["compaction"], dict):
         raise ValueError("opencode.json 的 compaction 必须为 JSON 对象")
     if "providers" in data and not isinstance(data["providers"], dict):
         raise ValueError("opencode.json 的 providers 必须为 JSON 对象")
+
+    if ownership_raw is None:
+        plugins_cur = data.get("plugins") if isinstance(data.get("plugins"), list) else []
+        if _OPENCODE_MANAGED_PLUGIN not in plugins_cur:
+            return existing_text, False
+        safe_fallback_defaults = {
+            k: v for k, v in _OPENCODE_MANAGED_DEFAULTS.items() if k not in ("share", "warming", "$schema")
+        }
+        res_fb = _strip_defaults_dict(data, safe_fallback_defaults)
+        if type(res_fb.get("subagent_depth")) is int and res_fb.get("subagent_depth") == 1:
+            res_fb.pop("subagent_depth", None)
+        kept_p = [p for p in plugins_cur if p != _OPENCODE_MANAGED_PLUGIN]
+        if kept_p:
+            res_fb["plugins"] = kept_p
+        else:
+            res_fb.pop("plugins", None)
+        if res_fb == data:
+            return existing_text, False
+        return json.dumps(res_fb, ensure_ascii=False, indent=2) + "\n", False
+
+    own = parse_opencode_ownership(ownership_raw)
+    assert own is not None
 
     result = copy.deepcopy(data)
     for path_segs in own["added_paths"]:

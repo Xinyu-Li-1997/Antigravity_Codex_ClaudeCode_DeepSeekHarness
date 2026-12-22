@@ -119,8 +119,15 @@ _DIAG_PASSWD_KV_RE = re.compile(
     r"""(?i)(["']?(?:password|passwd|密码|口令)["']?\s*[:=：]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;})\]>]+)"""
 )
 _DIAG_CLI_SECRET_ARG_RE = re.compile(
-    r"""(?i)(--(?:password|passwd|api[-_]?key|access[-_]?token|auth[-_]?token)(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"""
+    r"""(?i)((?:\bsshpass[ \t]+-p|--(?:password|passwd|api[-_]?key|access[-_]?token|auth[-_]?token|secret|token))(?:=|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"""
 )
+_DIAG_EXPECT_SEND_RE = re.compile(
+    r"""(?i)(\bsend(?:[ \t]+--)?[ \t]+)(?:"[^"\r\n]*\\r"|'[^'\r\n]*\\r')"""
+)
+_OUTER_SANDBOX_MODES: tuple[str, ...] = ("none", "gemini-task")
+_REVIEW_VETO_RE = re.compile(r"(?:暂不建议封版|不建议封版|审查否决|阻断放行|VERDICT:\s*REJECT\b|未通过审查)", re.I)
+_REVIEW_APPROVE_RE = re.compile(r"(?:VERDICT:\s*APPROVE\b)", re.I)
+_REVIEW_NEEDS_EVIDENCE_RE = re.compile(r"(?:VERDICT:\s*NEEDS_EVIDENCE\b)", re.I)
 
 
 class _SignalInterrupt(BaseException):
@@ -140,7 +147,7 @@ def _mask_quoted_or_plain_kv(match: re.Match[str]) -> str:
 
 
 def _redact_diagnostic_text(text: str, *, max_chars: int = 320) -> str:
-    """对错误详情、摘要与自检命令展示串脱敏（擦除令牌、密钥、邮箱、手机号与口令字段，保留可读诊断原因）。"""
+    """对错误详情、摘要与自检命令展示串脱敏（擦除令牌、密钥、邮箱、手机号、SSH 命令行口令与口令字段）。"""
     raw = core.sanitize_surrogates(str(text or "")).strip()
     if not raw:
         return ""
@@ -148,6 +155,7 @@ def _redact_diagnostic_text(text: str, *, max_chars: int = 320) -> str:
     out = catalog._CC_SECRET_RE.sub("<REDACTED_KEY>", out)
     out = _DIAG_URL_CREDS_RE.sub(r"\1<REDACTED>@", out)
     out = _DIAG_CLI_SECRET_ARG_RE.sub(_mask_quoted_or_plain_kv, out)
+    out = _DIAG_EXPECT_SEND_RE.sub(r'\1"<REDACTED_KEY>\\r"', out)
     out = _DIAG_PASSWD_KV_RE.sub(_mask_quoted_or_plain_kv, out)
     out = catalog._CC_EMAIL_RE.sub("<EMAIL>", out)
     out = catalog._CC_PHONE_RE.sub("<PHONE>", out)
@@ -304,6 +312,106 @@ def terminate_process_tree(pid: int) -> None:
             pass
 
 
+def _attach_win_job(proc: subprocess.Popen[Any]) -> None:
+    """在 Windows 下将子进程挂载至内核作业对象（Job Object），确保受限沙盒内亦可同步级联终止整棵子孙进程树。"""
+    if sys.platform != "win32":
+        return
+    raw_h = getattr(proc, "_handle", None)
+    if raw_h is None:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_job = k32.CreateJobObjectW
+        create_job.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        create_job.restype = wintypes.HANDLE
+        set_info = k32.SetInformationJobObject
+        set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        set_info.restype = wintypes.BOOL
+        assign_job = k32.AssignProcessToJobObject
+        assign_job.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        assign_job.restype = wintypes.BOOL
+        close_h = k32.CloseHandle
+        close_h.argtypes = (wintypes.HANDLE,)
+        close_h.restype = wintypes.BOOL
+
+        h_job = create_job(None, None)
+        if not h_job:
+            return
+        info = _ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2800
+        if not set_info(h_job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            close_h(h_job)
+            return
+        if not assign_job(h_job, wintypes.HANDLE(int(raw_h))):
+            close_h(h_job)
+            return
+        setattr(proc, "_uguard_win_job", int(h_job))
+    except Exception:
+        return
+
+
+def _close_win_job(proc: subprocess.Popen[Any] | None, *, terminate: bool = False) -> None:
+    if sys.platform != "win32" or proc is None:
+        return
+    h_val = getattr(proc, "_uguard_win_job", None)
+    if not h_val:
+        return
+    setattr(proc, "_uguard_win_job", None)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        term_job = k32.TerminateJobObject
+        term_job.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        term_job.restype = wintypes.BOOL
+        close_h = k32.CloseHandle
+        close_h.argtypes = (wintypes.HANDLE,)
+        close_h.restype = wintypes.BOOL
+        h_job = wintypes.HANDLE(int(h_val))
+        if terminate:
+            term_job(h_job, 1)
+        close_h(h_job)
+    except Exception:
+        return
+
+
 def _kill_and_reap(proc: subprocess.Popen[str]) -> None:
     pgid: int | None = None
     if os.name == "posix":
@@ -311,6 +419,7 @@ def _kill_and_reap(proc: subprocess.Popen[str]) -> None:
             pgid = os.getpgid(proc.pid)
         except (OSError, ProcessLookupError):
             pgid = proc.pid
+    _close_win_job(proc, terminate=True)
     terminate_process_tree(proc.pid)
     try:
         proc.wait(timeout=2.0)
@@ -351,6 +460,7 @@ def _run_cleanup_command(
             start_new_session=(os.name != "nt"),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
         )
+        _attach_win_job(cproc)
         rc = cproc.wait(timeout=timeout)
         return rc == 0
     except subprocess.TimeoutExpired:
@@ -364,6 +474,7 @@ def _run_cleanup_command(
     finally:
         if cproc is not None and cproc.poll() is None:
             _kill_and_reap(cproc)
+        _close_win_job(cproc, terminate=True)
 
 
 def build_dsh_patch_overlay(
@@ -605,6 +716,110 @@ def _build_opencode_env_overlay(
     return extra_env, overlay
 
 
+def _infer_real_user_home(cur_home: Path, exe_path: str = "") -> Path | None:
+    env_codex = str(os.environ.get("CODEX_HOME") or "").strip()
+    if env_codex:
+        cand_ch = core.strip_win_extended_drive(Path(env_codex).expanduser()).absolute()
+        if cand_ch.name.casefold() == ".codex":
+            return cand_ch.parent
+    parts = cur_home.parts
+    low_parts = [p.casefold() for p in parts]
+    if ".gemini" in low_parts:
+        idx = low_parts.index(".gemini")
+        if idx >= 2:
+            return Path(*parts[:idx])
+    if exe_path:
+        ep = core.strip_win_extended_drive(Path(exe_path).expanduser()).absolute()
+        ep_low = [p.casefold() for p in ep.parts]
+        if ".local" in ep_low:
+            idx = ep_low.index(".local")
+            if idx >= 2:
+                return Path(*ep.parts[:idx])
+    return None
+
+
+def _attest_gemini_task_outer_sandbox(
+    *,
+    exe_path: str = "",
+    sentinel_path: str = "",
+) -> dict[str, Any]:
+    """执行三因子失败即阻断的外层沙盒运行期自检：隔离主目录特征 + 未授权宿主机哨兵路径拒绝访问实测。"""
+    cur_home = core.strip_win_extended_drive(Path.home()).absolute()
+    cur_up_raw = str(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(cur_home)).strip()
+    cur_up = core.strip_win_extended_drive(Path(cur_up_raw)).absolute()
+    real_home = _infer_real_user_home(cur_home, exe_path=exe_path)
+    if sentinel_path:
+        sp_clean = core.strip_win_extended_drive(Path(sentinel_path).expanduser()).absolute()
+        if real_home is None:
+            real_home = sp_clean.parent
+    if real_home is None:
+        raise PermissionError("outer_sandbox_attestation_failed: 无法定位真实宿主机主目录，拒绝启用内层沙盒绕过")
+    norm_cur_home = os.path.normcase(os.path.normpath(str(cur_home)))
+    norm_cur_up = os.path.normcase(os.path.normpath(str(cur_up)))
+    norm_real_home = os.path.normcase(os.path.normpath(str(real_home)))
+    if norm_cur_home == norm_real_home or norm_cur_up == norm_real_home:
+        raise PermissionError("outer_sandbox_attestation_failed: 当前进程主目录与真实用户目录一致，处于无外层隔离裸机环境")
+
+    probes = (
+        [core.strip_win_extended_drive(Path(sentinel_path).expanduser()).absolute()]
+        if sentinel_path
+        else [real_home / "Desktop", real_home / "Documents", real_home / "Downloads"]
+    )
+    last_errno: int | None = None
+    for p_cand in probes:
+        fs_p = core.win_fs_path(p_cand)
+        try:
+            if os.path.isdir(fs_p):
+                os.listdir(fs_p)
+                raise PermissionError(
+                    f"outer_sandbox_attestation_failed: 未授权宿主机目录 {p_cand.name} 仍可枚举访问，拒绝降级内层沙盒"
+                )
+            with open(fs_p, "rb") as fp:
+                fp.read(1)
+            raise PermissionError(
+                f"outer_sandbox_attestation_failed: 未授权宿主机哨兵路径 {p_cand.name} 仍可读取，拒绝降级内层沙盒"
+            )
+        except PermissionError as p_exc:
+            if str(p_exc).startswith("outer_sandbox_attestation_failed:"):
+                raise
+            last_errno = int(getattr(p_exc, "winerror", None) or getattr(p_exc, "errno", None) or 13)
+        except OSError as os_exc:
+            last_errno = int(getattr(os_exc, "winerror", None) or getattr(os_exc, "errno", None) or 2)
+    return {
+        "attested": True,
+        "outer_sandbox": "gemini-task",
+        "real_codex_home": str(real_home / ".codex"),
+        "sentinel_errno": last_errno,
+    }
+
+
+def _prepare_ephemeral_codex_home(real_codex_home: Path, *, model: str = "", effort: str = "") -> Path:
+    """构建一次性只读凭据投射 CODEX_HOME，仅复制鉴权与模型缓存文件并锁定最高档模型参数，物理隔离真实 ~/.codex 写风险。"""
+    tmp_home = Path(tempfile.mkdtemp(prefix="codex-peer-home-"))
+    src_home = core.strip_win_extended_drive(real_codex_home.expanduser()).absolute()
+    if core.is_safe_local_path(src_home) and core.win_fs_path(src_home).is_dir():
+        for fname in ("auth.json", "models_cache.json"):
+            src_f = src_home / fname
+            fs_src = core.win_fs_path(src_f)
+            with contextlib.suppress(OSError, ValueError):
+                if core.is_safe_local_path(src_f) and not core.is_reparse_or_link(src_f) and fs_src.is_file():
+                    raw_b = core.read_bounded_bytes(src_f, 4 * 1024 * 1024)
+                    core.atomic_write_bytes(tmp_home / fname, raw_b, reject_hardlink=True, dir_mode=0o700)
+    eff_model = catalog.validate_model_name(model) or "gpt-6.3-astra"
+    eff_effort = catalog.validate_effort(effort, "codex") or "max"
+    clean_toml = (
+        f'model = "{eff_model}"\n'
+        f'model_reasoning_effort = "{eff_effort}"\n'
+        'approval_policy = "never"\n\n'
+        "[features]\n"
+        "hooks = false\n"
+        "memories = false\n"
+        "chronicle = false\n"
+    )
+    core.atomic_write_text(tmp_home / "config.toml", clean_toml, reject_hardlink=True, dir_mode=0o700)
+    return tmp_home
+
+
 def build_command(
     target: str,
     prompt: str = "",
@@ -620,8 +835,14 @@ def build_command(
     dsh_auth: str = "native",
     dsh_patch_path: str = "",
     dsh_ephemeral_root: str = "",
+    outer_sandbox: str = "none",
 ) -> list[str]:
     canon = catalog.canonical_target(target)
+    norm_outer = (outer_sandbox or "none").strip().lower()
+    if norm_outer not in _OUTER_SANDBOX_MODES:
+        raise ValueError(f"不支持的 --outer-sandbox 模式: {outer_sandbox!r}")
+    if norm_outer == "gemini-task" and (canon != "codex" or headed):
+        raise ValueError("--outer-sandbox gemini-task 仅支持 codex 后台无头模式")
     eff_readonly = (not headed) if readonly is None else bool(readonly)
     model_clean = catalog.validate_model_name(model)
     effort_clean = catalog.validate_effort(effort, canon)
@@ -657,7 +878,8 @@ def build_command(
             if prompt:
                 cmd.extend(["--", prompt])
         else:
-            cmd.extend(["-a", "never", "exec", "--json", "-s", "read-only" if eff_readonly else "workspace-write", "--skip-git-repo-check", "-C", str(cwd)])
+            codex_sb = "danger-full-access" if norm_outer == "gemini-task" else ("read-only" if eff_readonly else "workspace-write")
+            cmd.extend(["-a", "never", "exec", "--json", "-s", codex_sb, "--skip-git-repo-check", "-C", str(cwd)])
             if effort_clean:
                 cmd.extend(["-c", f'model_reasoning_effort="{effort_clean}"'])
             if model_clean:
@@ -665,6 +887,8 @@ def build_command(
             if not skills:
                 cmd.extend(["--enable", "skip_host_skill_discovery"])
             cmd.append("--ephemeral")
+            if norm_outer == "gemini-task" and prompt:
+                cmd.extend(["--", prompt])
 
     elif canon == "claude":
         if headed:
@@ -1236,12 +1460,157 @@ def _is_excluded_receipt_relpath(rel_path: str, work_rel_prefix: str = "") -> bo
         p = p[2:]
     if os.name == "nt":
         p = p.lower()
-    prefixes = [".agents/subagent_receipts", "state/receipts"]
+    prefixes = [".agents/subagent_receipts", "state/receipts", ".cae/cloud_status"]
     if work_rel_prefix:
         wp = (work_rel_prefix.replace("\\", "/").lower() if os.name == "nt" else work_rel_prefix).strip("/")
         if wp:
-            prefixes.extend((f"{wp}/.agents/subagent_receipts", f"{wp}/state/receipts"))
+            prefixes.extend((f"{wp}/.agents/subagent_receipts", f"{wp}/state/receipts", f"{wp}/.cae/cloud_status"))
     return any(p == pref or p.startswith(pref + "/") for pref in prefixes)
+
+
+def _resolve_git_root(cwd: Path) -> Path | None:
+    base_cwd = core.strip_win_extended_drive(cwd)
+    cand = next(
+        (p for p in (base_cwd, *base_cwd.parents) if os.path.lexists(core.win_fs_path(p / ".git"))),
+        None,
+    )
+    if cand is not None:
+        return cand
+    try:
+        top = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(base_cwd), "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        )
+        if top.returncode == 0 and (top.stdout or "").strip():
+            return core.strip_win_extended_drive(Path(top.stdout.strip()).resolve())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _normalize_allow_write_globs(patterns: list[str] | tuple[str, ...] | None) -> list[str]:
+    if not patterns:
+        return []
+    out: list[str] = []
+    for raw in patterns:
+        for item in str(raw or "").split(","):
+            s = item.strip().replace("\\", "/")
+            while s.startswith("./"):
+                s = s[2:]
+            if not s:
+                continue
+            if "\x00" in s or s.startswith("/") or re.match(r"^[A-Za-z]:", s) or ".." in s.split("/"):
+                raise ValueError(f"无效的 --allow-write 相对路径白名单模式: {item!r}")
+            if s not in out:
+                out.append(s)
+    return out
+
+
+def _find_out_of_scope_files(changed_files: list[str] | None, allow_globs: list[str]) -> list[str]:
+    if not changed_files or not allow_globs:
+        return []
+    import fnmatch
+
+    violated: list[str] = []
+    for rel in changed_files:
+        norm_rel = rel.replace("\\", "/").lstrip("./")
+        cmp_rel = norm_rel.casefold() if os.name == "nt" else norm_rel
+        matched = False
+        for pat in allow_globs:
+            cmp_pat = pat.casefold() if os.name == "nt" else pat
+            if fnmatch.fnmatchcase(cmp_rel, cmp_pat) or (cmp_pat.endswith("/**") and cmp_rel.startswith(cmp_pat[:-2])):
+                matched = True
+                break
+        if not matched:
+            violated.append(rel)
+    return violated
+
+
+def _capture_dirty_file_backups(
+    cwd: Path,
+    snap_before: dict[str, tuple[str, int, int, str]] | None,
+) -> tuple[Path | None, dict[str, bytes | None]]:
+    if snap_before is None:
+        return None, {}
+    git_root = _resolve_git_root(cwd)
+    if git_root is None:
+        return None, {}
+    backups: dict[str, bytes | None] = {}
+    for rel_p, (_xy, size, _mt, _sha) in snap_before.items():
+        fpath = git_root / rel_p
+        fs_f = core.win_fs_path(fpath)
+        if not os.path.lexists(fs_f):
+            backups[rel_p] = None
+        elif 0 <= size <= _GIT_HASH_MAX_BYTES and core.is_safe_local_path(fpath) and not core.is_reparse_or_link(fpath):
+            with contextlib.suppress(OSError, ValueError):
+                if fs_f.is_file():
+                    backups[rel_p] = core.read_bounded_bytes(fpath, _GIT_HASH_MAX_BYTES)
+    return git_root, backups
+
+
+def _rollback_changed_files(
+    git_root: Path | None,
+    changed_files: list[str] | None,
+    snap_before: dict[str, tuple[str, int, int, str]] | None,
+    pre_backups: dict[str, bytes | None],
+) -> str:
+    if not changed_files:
+        return "not_required"
+    if git_root is None or snap_before is None:
+        return "unavailable"
+    all_ok = True
+    for rel_p in changed_files:
+        fpath = git_root / rel_p
+        fs_f = core.win_fs_path(fpath)
+        if not core.is_safe_local_path(fpath):
+            all_ok = False
+            continue
+        if rel_p in snap_before:
+            if rel_p in pre_backups:
+                raw_prev = pre_backups[rel_p]
+                try:
+                    if raw_prev is None:
+                        if os.path.lexists(fs_f) and not fs_f.is_dir():
+                            fs_f.unlink()
+                    else:
+                        core.atomic_write_bytes(fpath, raw_prev, reject_hardlink=True)
+                except (OSError, ValueError):
+                    all_ok = False
+            else:
+                all_ok = False
+            continue
+        try:
+            chk = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(git_root), "ls-files", "--error-unmatch", "--", rel_p],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=3,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+            )
+            if chk.returncode == 0:
+                co = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", str(git_root), "checkout", "-q", "HEAD", "--", rel_p],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+                )
+                if co.returncode != 0:
+                    all_ok = False
+            elif os.path.lexists(fs_f) and not fs_f.is_dir():
+                fs_f.unlink()
+        except (OSError, subprocess.SubprocessError):
+            all_ok = False
+    return "rolled_back" if all_ok else "partial_failed"
 
 
 def _git_worktree_snapshot(cwd: Path) -> dict[str, tuple[str, int, int, str]] | None:
@@ -1370,6 +1739,7 @@ def _run_verify_command(
             start_new_session=(os.name != "nt"),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
         )
+        _attach_win_job(vproc)
 
         def _drain() -> None:
             assert vproc is not None and vproc.stdout is not None
@@ -1392,6 +1762,7 @@ def _run_verify_command(
     finally:
         if vproc is not None and vproc.poll() is None:
             _kill_and_reap(vproc)
+        _close_win_job(vproc, terminate=True)
         if reader is not None:
             reader.join(timeout=1.0)
         if vproc is not None and vproc.stdout is not None:
@@ -1400,6 +1771,108 @@ def _run_verify_command(
     non_empty = [ln.strip() for ln in out_buf.lines if ln.strip()]
     joined = " | ".join(non_empty[-6:]) if non_empty else ""
     return rc, _redact_diagnostic_text(joined, max_chars=240)
+
+
+def _local_state_receipt_dir(cwd: Path) -> Path:
+    base_cwd = core.strip_win_extended_drive(cwd).expanduser().absolute()
+    norm_key = os.path.normcase(os.path.normpath(str(base_cwd))).replace("\\", "/")
+    slug = hashlib.sha256(norm_key.encode("utf-8", errors="replace")).hexdigest()[:16]
+    override = os.environ.get("UGUARD_RECEIPT_STATE_DIR")
+    if override:
+        root = core.strip_win_extended_drive(Path(override)).expanduser().absolute()
+    elif os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        root = core.strip_win_extended_drive(Path(os.environ["LOCALAPPDATA"]) / "cae-harness" / "receipts").absolute()
+    else:
+        root = core.strip_win_extended_drive(Path.home() / ".local" / "state" / "cae-harness" / "receipts").absolute()
+    cand = root / slug
+    if not core.is_safe_local_path(cand):
+        raise ValueError(f"不安全的本机状态回执目录: {cand}")
+    core.win_fs_path(cand).mkdir(parents=True, exist_ok=True)
+    return cand
+
+
+def _write_exclusive_json(target: Path, payload: dict[str, Any]) -> None:
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fs_target = core.win_fs_path(target)
+    core.win_fs_path(target.parent).mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(fs_target, flags, 0o600 if os.name != "nt" else 0o666)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+            fp.flush()
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def _safe_write_terminal_receipt(primary_json: Path, payload: dict[str, Any], *, work_dir: Path) -> Path:
+    """写入终态 JSON 回执；遇云盘同步瞬态硬链接 (st_nlink>=2) 时自动退避至不可变 .final.json 或本机状态目录。"""
+    try:
+        if not os.path.lexists(core.win_fs_path(primary_json)):
+            _write_exclusive_json(primary_json, payload)
+            return primary_json
+        core.atomic_write_json(primary_json, payload, reject_hardlink=True)
+        return primary_json
+    except (OSError, ValueError):
+        final_alt = primary_json.with_name(primary_json.stem + ".final.json")
+        with contextlib.suppress(OSError, ValueError):
+            if not os.path.lexists(core.win_fs_path(final_alt)):
+                alt_payload = {**payload, "receipt_file": str(final_alt)}
+                _write_exclusive_json(final_alt, alt_payload)
+                return final_alt
+        local_dir = _local_state_receipt_dir(work_dir)
+        local_target = local_dir / primary_json.name
+        loc_payload = {**payload, "receipt_file": str(local_target)}
+        core.atomic_write_json(local_target, loc_payload, reject_hardlink=True)
+        return local_target
+
+
+def _emit_cloud_status_projection(work_dir: Path, filename: str, payload: dict[str, Any]) -> None:
+    """若课题启用 .cae/cloud_status 目录，以零守护进程单次新建方式投射脱敏轻量状态供移动端离线查阅。"""
+    cdir = work_dir / ".cae" / "cloud_status"
+    if not (core.is_safe_local_path(cdir) and core.win_fs_path(cdir).is_dir()):
+        return
+    with contextlib.suppress(OSError, ValueError):
+        _write_exclusive_json(cdir / filename, payload)
+
+
+def _compute_receipt_verdict(
+    *,
+    eff_readonly: bool,
+    exit_code: int,
+    error_code: str,
+    verify_exit_code: int | None,
+    final_text: str,
+) -> tuple[str, str | None]:
+    rev_token: str | None = None
+    if eff_readonly and final_text:
+        if _REVIEW_VETO_RE.search(final_text):
+            rev_token = "REJECT"
+        elif _REVIEW_NEEDS_EVIDENCE_RE.search(final_text):
+            rev_token = "NEEDS_EVIDENCE"
+        elif _REVIEW_APPROVE_RE.search(final_text):
+            rev_token = "APPROVE"
+    if error_code in ("readonly_violation", "scope_violation"):
+        return "rejected_scope_violation", rev_token
+    if error_code == "timeout":
+        return "rejected_timeout_dirty", rev_token
+    if error_code == "verify_failed" or (type(verify_exit_code) is int and verify_exit_code != 0):
+        return "rejected_verify_failed", rev_token
+    if error_code in _QUOTA_AUTH_ERROR_CODES:
+        return "stopped_quota_or_auth", rev_token
+    if exit_code != 0 or error_code:
+        return "failed_process", rev_token
+    if eff_readonly:
+        if rev_token == "REJECT":
+            return "review_rejected", rev_token
+        if rev_token == "NEEDS_EVIDENCE":
+            return "needs_evidence", rev_token
+        return "review_approved", (rev_token or "APPROVE")
+    if verify_exit_code == 0:
+        return "accepted_verified", rev_token
+    return "accepted_pending_review", rev_token
 
 
 def _receipt_dir(cwd: Path) -> Path:
@@ -1434,14 +1907,35 @@ def run_peer(
     dry_run: bool = False,
     binary_override: str = "",
     verify_cmd: str = "",
+    outer_sandbox: str = "none",
+    sandbox_sentinel: str = "",
+    allow_write: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """执行跨端调用，将原始流与完整答复写入回执目录，返回 (exit_code, receipt_dict)。"""
     if "\x00" in (verify_cmd or ""):
         raise ValueError("无效的 --verify-cmd 参数")
+    norm_outer = (outer_sandbox or "none").strip().lower()
+    if norm_outer not in _OUTER_SANDBOX_MODES:
+        raise ValueError(f"不支持的 --outer-sandbox 模式: {outer_sandbox!r}")
+    allow_write_globs = _normalize_allow_write_globs(allow_write)
     clean_verify_cmd = (verify_cmd or "").strip()
     display_verify_cmd = _redact_diagnostic_text(clean_verify_cmd, max_chars=512) if clean_verify_cmd else None
     canon = catalog.canonical_target(target)
     eff_headless, eff_readonly, eff_skills = apply_preset(preset, headless=headless, readonly=readonly, skills=skills)
+    if norm_outer == "gemini-task" and (canon != "codex" or not eff_headless):
+        return 2, {
+            "ok": False,
+            "error": "invalid_arguments",
+            "error_code": "invalid_arguments",
+            "reason": "--outer-sandbox gemini-task 仅支持 codex 后台无头模式",
+        }
+    if allow_write_globs and eff_readonly:
+        return 2, {
+            "ok": False,
+            "error": "invalid_arguments",
+            "error_code": "invalid_arguments",
+            "reason": "只读模式不允许指定 --allow-write 写入白名单",
+        }
     if clean_verify_cmd and eff_readonly:
         return 2, {
             "ok": False,
@@ -1519,9 +2013,30 @@ def run_peer(
         if (canon == "dsh" and eff_headless)
         else []
     )
+    attestation_info: dict[str, Any] | None = None
+    if norm_outer == "gemini-task":
+        try:
+            attestation_info = _attest_gemini_task_outer_sandbox(exe_path=exe, sentinel_path=sandbox_sentinel)
+        except PermissionError as att_exc:
+            return 2, {
+                "ok": False,
+                "error": "outer_sandbox_attestation_failed",
+                "error_code": "outer_sandbox_attestation_failed",
+                "reason": str(att_exc),
+            }
+        if not auth_info["ready"]:
+            inferred_ch = Path(attestation_info["real_codex_home"])
+            auth_f = inferred_ch / "auth.json"
+            if (
+                core.is_safe_local_path(auth_f)
+                and core.win_fs_path(auth_f).is_file()
+                and core.win_fs_path(auth_f).stat().st_size > 2
+            ):
+                auth_info = {**auth_info, "ready": True, "hint": "isolated_outer_sandbox_codex_auth"}
+
     cmd = build_command(
         canon,
-        prompt if not eff_headless else "",
+        prompt if (not eff_headless or norm_outer == "gemini-task") else "",
         binary=exe,
         model=resolved_model,
         effort=resolved_effort,
@@ -1531,6 +2046,7 @@ def run_peer(
         cwd=str(work_dir),
         timeout=timeout,
         dsh_auth=effective_dsh_auth,
+        outer_sandbox=norm_outer,
     )
 
     if dry_run:
@@ -1550,6 +2066,9 @@ def run_peer(
             "auth_ready": auth_info["ready"] if canon != "opencode" else opencode_provider_ready,
             "auth_hint": auth_info["hint"],
             "verify_cmd": display_verify_cmd,
+            "outer_sandbox": norm_outer,
+            "outer_sandbox_attested": bool(attestation_info and attestation_info.get("attested")),
+            "allow_write": allow_write_globs or None,
             "cmd": cmd,
         }
         if canon == "dsh":
@@ -1602,15 +2121,19 @@ def run_peer(
         return 2, {"ok": False, "error": "empty_prompt", "reason": "后台跨端调用必须提供非空指令"}
 
     tmp_dsh_dir: Path | None = None
+    tmp_codex_home: Path | None = None
     rid = uuid.uuid4().hex[:8]
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
     rdir = _receipt_dir(work_dir)
     stream_path = rdir / f"{ts}_{canon}_{rid}.stream.jsonl"
     answer_path = rdir / f"{ts}_{canon}_{rid}.md"
+    running_json_path = rdir / f"{ts}_{canon}_{rid}.running.json"
     json_path = rdir / f"{ts}_{canon}_{rid}.json"
 
-    env = {**os.environ, "UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1", **oc_extra_env}
+    env = {k: v for k, v in os.environ.items() if k != "UGUARD_OUTER_SANDBOX"}
+    env.update({"UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1", **oc_extra_env})
     snap_before = _git_worktree_snapshot(work_dir)
+    git_root_for_rb, pre_dirty_backups = _capture_dirty_file_backups(work_dir, snap_before)
     start_t = time.monotonic()
     supervisor_pid = os.getpid()
     raw_buf = _BoundedLineBuffer(_MAX_BUFFERED_STDOUT_BYTES)
@@ -1639,6 +2162,13 @@ def run_peer(
     running_receipt: dict[str, Any] = {}
     try:
         try:
+            if norm_outer == "gemini-task" and attestation_info is not None:
+                tmp_codex_home = _prepare_ephemeral_codex_home(
+                    Path(attestation_info["real_codex_home"]),
+                    model=resolved_model,
+                    effort=resolved_effort,
+                )
+                env["CODEX_HOME"] = str(tmp_codex_home)
             if not core.is_safe_local_path(stream_path.parent) or os.path.lexists(core.win_fs_path(stream_path)):
                 raise ValueError(f"不安全或已存在的流日志路径: {stream_path}")
             stream_flags = (
@@ -1655,14 +2185,18 @@ def run_peer(
                 with contextlib.suppress(OSError):
                     os.close(stream_fd)
                 raise
+            started_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
             running_receipt = {
-                "schema_version": 2,
+                "schema_version": 3,
                 "status": "running",
+                "verdict": "running",
                 "pid": supervisor_pid,
                 "receipt_id": rid,
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                "timestamp": started_iso,
                 "target": canon,
                 "preset": preset,
+                "outer_sandbox": norm_outer,
+                "outer_sandbox_attested": bool(attestation_info and attestation_info.get("attested")),
                 "actual_model": resolved_model,
                 "confirmed_model": None,
                 "effort": resolved_effort or None,
@@ -1673,8 +2207,11 @@ def run_peer(
                 "stderr_line_count": 0,
                 "error_code": None,
                 "error_detail": None,
+                "allow_write": allow_write_globs or None,
                 "changed_files": None,
                 "changed_files_count": None,
+                "out_of_scope_files": None,
+                "rollback_status": "not_required",
                 "verify_cmd": display_verify_cmd,
                 "verify_exit_code": None,
                 "summary": f"[running | target={canon} | preset={preset}]",
@@ -1682,8 +2219,23 @@ def run_peer(
                 "stream_log": str(stream_path),
                 "receipt_file": str(json_path),
             }
-            core.atomic_write_json(json_path, running_receipt, reject_hardlink=True)
+            _write_exclusive_json(running_json_path, running_receipt)
             running_receipt_written = True
+            _emit_cloud_status_projection(
+                work_dir,
+                f"receipt_{ts}_{canon}_{rid}_started.json",
+                {
+                    "receipt_id": rid,
+                    "status": "running",
+                    "target": canon,
+                    "preset": preset,
+                    "actual_model": resolved_model,
+                    "effort": resolved_effort or None,
+                    "started_at_utc": started_iso,
+                    "timeout_sec": timeout,
+                    "allow_write": allow_write_globs or None,
+                },
+            )
             if canon == "dsh":
                 tmp_dsh_dir = Path(tempfile.mkdtemp(prefix="dsh-peer-ephemeral-"))
                 (tmp_dsh_dir / "sessions").mkdir(parents=True, exist_ok=True)
@@ -1715,11 +2267,12 @@ def run_peer(
                 )
 
             _validate_batch_argv(cmd, allow_dry_placeholder=False)
+            use_devnull_stdin = norm_outer == "gemini-task"
             proc = subprocess.Popen(
                 cmd,
                 cwd=work_dir,
                 env=env,
-                stdin=subprocess.PIPE,
+                stdin=subprocess.DEVNULL if use_devnull_stdin else subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -1727,6 +2280,7 @@ def run_peer(
                 errors="replace",
                 start_new_session=(os.name != "nt"),
             )
+            _attach_win_job(proc)
 
             ev_queue = queue.Queue()
 
@@ -1754,10 +2308,11 @@ def run_peer(
 
             err_thread = threading.Thread(target=_drain_stderr, daemon=True)
             out_thread = threading.Thread(target=_drain_stdout, daemon=True)
-            in_thread = threading.Thread(target=_feed_stdin, daemon=True)
             err_thread.start()
             out_thread.start()
-            in_thread.start()
+            if not use_devnull_stdin:
+                in_thread = threading.Thread(target=_feed_stdin, daemon=True)
+                in_thread.start()
 
             deadline = (start_t + timeout) if timeout > 0 else None
             stdout_done = False
@@ -1844,6 +2399,7 @@ def run_peer(
         finally:
             if proc is not None and proc.poll() is None:
                 _kill_and_reap(proc)
+            _close_win_job(proc, terminate=True)
             if in_thread is not None:
                 in_thread.join(timeout=0.5)
             if proc is not None and proc.stdin is not None:
@@ -1883,6 +2439,8 @@ def run_peer(
             if log_fp is not None:
                 with contextlib.suppress(OSError):
                     log_fp.close()
+            if tmp_codex_home is not None:
+                shutil.rmtree(tmp_codex_home, ignore_errors=True)
             if tmp_dsh_dir is not None:
                 try:
                     shutil.rmtree(tmp_dsh_dir)
@@ -1904,12 +2462,12 @@ def run_peer(
                 ok_clean = _run_cleanup_command(clean_cmd, cwd=work_dir, env=env, timeout=15.0)
                 cleanup_status = "removed" if ok_clean else "failed"
 
-        snap_after = _git_worktree_snapshot(work_dir) if snap_before is not None else None
+        snap_mid = _git_worktree_snapshot(work_dir) if snap_before is not None else None
         changed_files: list[str] | None = None
         changed_files_count: int | None = None
-        if snap_before is not None and snap_after is not None:
+        if snap_before is not None and snap_mid is not None:
             changed_files = sorted(
-                p for p in (set(snap_before) | set(snap_after)) if snap_before.get(p) != snap_after.get(p)
+                p for p in (set(snap_before) | set(snap_mid)) if snap_before.get(p) != snap_mid.get(p)
             )
             changed_files_count = len(changed_files)
 
@@ -1929,10 +2487,22 @@ def run_peer(
             if stderr_tail:
                 error_detail = _redact_diagnostic_text(stderr_tail)
         stream_error_detail = error_detail
+
+        out_of_scope_files = _find_out_of_scope_files(changed_files, allow_write_globs)
+        rollback_status = "not_required"
         if eff_readonly and changed_files:
             error_code = "readonly_violation"
+            rollback_status = _rollback_changed_files(git_root_for_rb, changed_files, snap_before, pre_dirty_backups)
             ro_note = f"只读预设下检测到工作区文件变更 ({len(changed_files)}): {', '.join(changed_files[:6])}"
             error_detail = f"{error_detail} | {ro_note}" if error_detail else ro_note
+        elif out_of_scope_files:
+            error_code = "scope_violation"
+            rollback_status = _rollback_changed_files(git_root_for_rb, changed_files, snap_before, pre_dirty_backups)
+            sc_note = f"检测到超出 --allow-write 白名单的文件变更 ({len(out_of_scope_files)}): {', '.join(out_of_scope_files[:6])}"
+            error_detail = f"{error_detail} | {sc_note}" if error_detail else sc_note
+        elif (timed_out or failure == "interrupted") and not eff_readonly and changed_files and allow_write_globs:
+            rollback_status = _rollback_changed_files(git_root_for_rb, changed_files, snap_before, pre_dirty_backups)
+
         if not error_code:
             if proc_code:
                 error_code = "process_failed"
@@ -1944,6 +2514,8 @@ def run_peer(
                 error_code = "cleanup_incomplete"
         if error_code in _QUOTA_AUTH_ERROR_CODES or base_quota_err:
             exit_code = 2
+        elif error_code == "scope_violation":
+            exit_code = 3
         elif error_code == "readonly_violation":
             exit_code = proc_code if proc_code not in (0, None) else 1
         else:
@@ -1956,15 +2528,34 @@ def run_peer(
             and not eff_readonly
             and failure != "interrupted"
             and proc_code != 130
-            and ((not error_code and exit_code == 0) or bool(changed_files))
+            and error_code not in ("readonly_violation", "scope_violation")
+            and rollback_status == "not_required"
+            and ((not error_code and exit_code == 0) or (bool(changed_files) and not allow_write_globs))
         ):
-            verify_env = {**os.environ, "UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1"}
+            verify_env = {k: v for k, v in os.environ.items() if k != "UGUARD_OUTER_SANDBOX"}
+            verify_env.update({"UGUARD_PEER_DEPTH": "1", "CAE_HARNESS_DEPTH": "1"})
             verify_exit_code, verify_out = _run_verify_command(
                 clean_verify_cmd,
                 cwd=work_dir,
                 env=verify_env,
                 timeout=_VERIFY_CMD_TIMEOUT_SEC,
             )
+            # 在 --verify-cmd 执行完毕后重新采集终态工作树快照，防止自检命令产生未审计的文件变更
+            if snap_before is not None:
+                snap_post_verify = _git_worktree_snapshot(work_dir)
+                if snap_post_verify is not None:
+                    changed_files = sorted(
+                        p for p in (set(snap_before) | set(snap_post_verify)) if snap_before.get(p) != snap_post_verify.get(p)
+                    )
+                    changed_files_count = len(changed_files)
+                    post_oos = _find_out_of_scope_files(changed_files, allow_write_globs)
+                    if post_oos:
+                        out_of_scope_files = post_oos
+                        rollback_status = _rollback_changed_files(git_root_for_rb, changed_files, snap_before, pre_dirty_backups)
+                        error_code = "scope_violation"
+                        exit_code = 3
+                        pv_note = f"自检命令产生了超出 --allow-write 白名单的变更 ({len(post_oos)}): {', '.join(post_oos[:6])}"
+                        error_detail = f"{error_detail} | {pv_note}" if error_detail else pv_note
             if verify_exit_code != 0:
                 v_tag = f"[verify_failed rc={verify_exit_code}]"
                 v_note = f"{v_tag} {verify_out}".strip() if verify_out else v_tag
@@ -1980,7 +2571,8 @@ def run_peer(
             error_detail = _redact_diagnostic_text(error_detail, max_chars=560)
 
         duration = round(time.monotonic() - start_t, 2)
-        core.atomic_write_text(answer_path, (final_text or "（目标端未返回可见正文）") + "\n", reject_hardlink=True)
+        with contextlib.suppress(OSError, ValueError):
+            core.atomic_write_text(answer_path, (final_text or "（目标端未返回可见正文）") + "\n", reject_hardlink=True)
         if final_text:
             redacted_head = _redact_diagnostic_text(final_text[:1024], max_chars=1024)
             body_summary = redacted_head[:300] + ("..." if (len(redacted_head) > 300 or len(final_text) > 1024) else "")
@@ -2000,14 +2592,27 @@ def run_peer(
                 summary_text = f"[{err_tag} | cleanup={cleanup_status}] {error_detail[:260]}"
             else:
                 summary_text = f"[{err_tag} | cleanup={cleanup_status}]"
+
+        verdict, rev_token = _compute_receipt_verdict(
+            eff_readonly=eff_readonly,
+            exit_code=exit_code,
+            error_code=error_code,
+            verify_exit_code=verify_exit_code,
+            final_text=final_text,
+        )
+        finished_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
         receipt: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": 3,
             "status": "completed",
+            "verdict": verdict,
+            "review_decision_token": rev_token,
             "pid": supervisor_pid,
             "receipt_id": rid,
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "timestamp": finished_iso,
             "target": canon,
             "preset": preset,
+            "outer_sandbox": norm_outer,
+            "outer_sandbox_attested": bool(attestation_info and attestation_info.get("attested")),
             "actual_model": resolved_model,
             "confirmed_model": confirmed_model or None,
             "effort": resolved_effort or None,
@@ -2018,8 +2623,13 @@ def run_peer(
             "stderr_line_count": stderr_buf.total_count,
             "error_code": error_code or None,
             "error_detail": error_detail or None,
+            "allow_write": allow_write_globs or None,
             "changed_files": changed_files,
             "changed_files_count": changed_files_count,
+            "out_of_scope_files": out_of_scope_files or None,
+            "scope_violation": bool(out_of_scope_files or (eff_readonly and changed_files)),
+            "snapshot_timing": "before_primary_and_after_verify",
+            "rollback_status": rollback_status,
             "verify_cmd": display_verify_cmd,
             "verify_exit_code": verify_exit_code,
             "summary": summary_text,
@@ -2027,8 +2637,32 @@ def run_peer(
             "stream_log": str(stream_path),
             "receipt_file": str(json_path),
         }
-        core.atomic_write_json(json_path, receipt, reject_hardlink=True)
+        written_rcpt_path = _safe_write_terminal_receipt(json_path, receipt, work_dir=work_dir)
+        receipt["receipt_file"] = str(written_rcpt_path)
         terminal_receipt_written = True
+        with contextlib.suppress(OSError):
+            core.win_fs_path(running_json_path).unlink(missing_ok=True)
+        _emit_cloud_status_projection(
+            work_dir,
+            f"receipt_{ts}_{canon}_{rid}_finished.json",
+            {
+                "receipt_id": rid,
+                "status": "completed",
+                "verdict": verdict,
+                "target": canon,
+                "preset": preset,
+                "confirmed_model": confirmed_model or resolved_model,
+                "effort": resolved_effort or None,
+                "finished_at_utc": finished_iso,
+                "duration_sec": duration,
+                "exit_code": exit_code,
+                "verify_exit_code": verify_exit_code,
+                "scope_violation": receipt["scope_violation"],
+                "changed_files_count": changed_files_count,
+                "rollback_status": rollback_status,
+                "summary": summary_text,
+            },
+        )
         return exit_code, {**receipt, "final_text": final_text}
     except (KeyboardInterrupt, _SignalInterrupt) as outer_sig:
         aborted_by_interrupt = True
@@ -2038,6 +2672,8 @@ def run_peer(
             aborted_sig_code = 130
         raise
     finally:
+        if tmp_codex_home is not None:
+            shutil.rmtree(tmp_codex_home, ignore_errors=True)
         if running_receipt_written and not terminal_receipt_written:
             fb_err = "interrupted" if (aborted_by_interrupt or failure == "interrupted") else "internal_error"
             if fb_err == "interrupted":
@@ -2051,6 +2687,7 @@ def run_peer(
             fallback_receipt: dict[str, Any] = {
                 **running_receipt,
                 "status": "completed",
+                "verdict": "failed_process",
                 "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                 "duration_sec": round(time.monotonic() - start_t, 2),
                 "exit_code": fb_rc,
@@ -2062,7 +2699,9 @@ def run_peer(
                 "summary": f"[{fb_err} | cleanup={cleanup_status}]",
             }
             with contextlib.suppress(OSError, ValueError):
-                core.atomic_write_json(json_path, fallback_receipt, reject_hardlink=True)
+                _safe_write_terminal_receipt(json_path, fallback_receipt, work_dir=work_dir)
+            with contextlib.suppress(OSError):
+                core.win_fs_path(running_json_path).unlink(missing_ok=True)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2079,6 +2718,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=0)
     p.add_argument("--dsh-auth", default="auto", choices=("auto", "native", "saved", "account"))
     p.add_argument("--verify-cmd", default="", help="可写跨端任务结束后在工作目录执行的确定性自检命令")
+    p.add_argument(
+        "--outer-sandbox",
+        default="none",
+        choices=_OUTER_SANDBOX_MODES,
+        help="外层操作系统沙盒桥接模式（gemini-task 执行未授权路径负向探针并投射一次性只读 CODEX_HOME）",
+    )
+    p.add_argument("--sandbox-sentinel", default="", help="外层沙盒自检使用的已知未授权宿主机哨兵路径")
+    p.add_argument("--allow-write", action="append", default=[], help="可写模式下允许修改的相对路径通配模式（可重复指定，越界自动回滚）")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--headless", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--readonly", action=argparse.BooleanOptionalAction, default=None)
@@ -2147,6 +2794,9 @@ def main(argv: list[str] | None = None) -> int:
             dsh_auth=args.dsh_auth,
             dry_run=args.dry_run,
             verify_cmd=args.verify_cmd,
+            outer_sandbox=args.outer_sandbox,
+            sandbox_sentinel=args.sandbox_sentinel,
+            allow_write=args.allow_write,
         )
     except (ValueError, OSError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

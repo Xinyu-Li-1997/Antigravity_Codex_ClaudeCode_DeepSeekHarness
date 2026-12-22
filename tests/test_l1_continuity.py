@@ -2902,7 +2902,8 @@ class TestL1Continuity(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            rcpt_text = recovery.collect_recent_receipts(cwd, max_items=10)
+            with mock.patch.dict(os.environ, {"UGUARD_RECEIPT_STATE_DIR": str(Path(tmp) / "empty_rstate")}, clear=False):
+                rcpt_text = recovery.collect_recent_receipts(cwd, max_items=10)
             self.assertIn("alive01", rcpt_text)
             self.assertIn("运行中", rcpt_text)
             # alive01 有配套 .json，其 .stream.jsonl 不得重复计为孤儿
@@ -2913,6 +2914,104 @@ class TestL1Continuity(unittest.TestCase):
             self.assertIn("中断无终态回执", rcpt_text)
             self.assertIn("vfail04", rcpt_text)
             self.assertIn("自检失败 rc=2", rcpt_text)
+
+    def test_v652_agy_step_dedup_question_card_setext_veto_and_cli_mask(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-l1-v652-") as tmp:
+            root = Path(tmp).resolve()
+            cwd = root / "proj"
+            (cwd / ".cae").mkdir(parents=True)
+            (cwd / ".agents" / "subagent_receipts").mkdir(parents=True)
+
+            # 1. 课题基准开头 YAML 分隔线不与标题粘连为 Setext 二级标题
+            (cwd / ".cae" / "project_anchors.md").write_text(
+                "---\nactive_batch_id: BATCH-V652\n---\n\n# 课题活档案\n- 守恒弱形式检验\n",
+                encoding="utf-8",
+            )
+            anc_loaded = recovery.load_project_anchors(cwd)
+            self.assertTrue(anc_loaded.startswith("### 课题基准声明\n\n---\n"), anc_loaded)
+
+            # 2. AGY v2.42.0 同 step_index 重复 USER_INPUT 去重、提问卡答复提取与跨轮同文保留
+            tp = root / "transcript_full.jsonl"
+            rows = [
+                {
+                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "step_index": 1,
+                    "content": "<USER_REQUEST>撤销</USER_REQUEST>",
+                },
+                {
+                    "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                    "step_index": 2,
+                    "plannerResponse": {
+                        "response": "请确认要撤销的范围",
+                        "toolCalls": [{"id": "call_q1", "name": "ask_question", "args": {}}],
+                    },
+                },
+                {
+                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "step_index": 1,
+                    "content": "<USER_REQUEST>撤销</USER_REQUEST>",
+                },
+                {
+                    "type": "CORTEX_STEP_TYPE_GENERIC",
+                    "step_index": 3,
+                    "tool_call_id": "call_q1",
+                    "name": "ask_question",
+                    "status": "done",
+                    "content": "Q1: 选择范围\nA1: 仅回退上一提交\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
+                },
+                {
+                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "step_index": 4,
+                    "content": "<USER_REQUEST>撤销</USER_REQUEST>",
+                },
+            ]
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows[:3]) + "\n", encoding="utf-8")
+            act = transcript.inspect_turn_activity(tp)
+            self.assertEqual(act["user_turn_count"], 1, act)
+            self.assertGreaterEqual(act["turn_tool_steps"], 1, act)
+
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            words = [w["content"] for w in transcript.extract_user_words_from_jsonl(tp)]
+            self.assertEqual(words, ["撤销", "【提问卡选择】\nA1: 仅回退上一提交", "撤销"])
+
+            # 3. 回执审查否决识别、.final.json 覆盖 .running.json 以及超大损坏 JSON 流日志回退
+            rdir = cwd / ".agents" / "subagent_receipts"
+            (rdir / "run_veto.running.json").write_text(
+                json.dumps({"receipt_id": "run_veto", "status": "running", "pid": os.getpid(), "target": "codex"}),
+                encoding="utf-8",
+            )
+            (rdir / "run_veto.final.json").write_text(
+                json.dumps(
+                    {
+                        "receipt_id": "run_veto",
+                        "target": "codex",
+                        "preset": "review",
+                        "exit_code": 0,
+                        "summary": "发现两处边界通量未配平，暂不建议封版。",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (rdir / "run_big.json").write_text("{" + ("x" * 70000), encoding="utf-8")
+            (rdir / "run_big.stream.jsonl").write_text(
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "流日志回退摘要已恢复"}}, ensure_ascii=False)
+                + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"UGUARD_RECEIPT_STATE_DIR": str(root / "rstate")}, clear=False):
+                rec_summary = recovery.collect_recent_receipts(cwd)
+            self.assertIn("审查否决", rec_summary)
+            self.assertNotIn("运行中", rec_summary)
+            self.assertIn("回执超限或损坏，回退流日志", rec_summary)
+            self.assertIn("run_big.stream.jsonl", rec_summary)
+
+            # 4. 命令行凭据参数与自动化交互口令掩码
+            masked = recovery.mask_sensitive_user_text(
+                "执行 ssh" + "pass -p 'S3cretCliPass#9' ssh host && send \"Exp3ctPass!2\\r\""
+            )
+            self.assertNotIn("S3cretCliPass#9", masked)
+            self.assertNotIn("Exp3ctPass!2", masked)
 
 
 if __name__ == "__main__":
